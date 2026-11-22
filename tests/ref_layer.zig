@@ -1,10 +1,14 @@
 //! A model or a probe of Inkling 2 Mini on the real weights, against the
 //! reference dumps: every named tensor of the reference, at every visit and
-//! every position of prompt p1, against the CPU twin; the logits; then the
+//! every position of a prompt, against the CPU twin; the logits; then the
 //! GPU kernels against the CPU twin, bit for bit.
 //!
 //! `zig build test-layer` runs it on the embedding and first layer,
 //! `zig build test-inkling` on the whole model (`harness_options.model`).
+//! `-Dref-model-prompt=p2` picks the prompt. The CPU twin takes about 10 s
+//! per token on the whole model: `-Dref-model-twin=false` runs the GPU alone
+//! and checks its logits only, which is how the 2048-token prompt is run
+//! (`-Dref-model-prompt=long1 -Dref-model-positions=2048`).
 //!
 //! Needs the weights file and the reference dumps (`-Dmodel`, `-Dref`);
 //! skipped when either is missing. Machine safety (AGENTS.md): the weights
@@ -110,6 +114,97 @@ const tap_name_index: [taps.len]u16 = blk: {
     for (taps, &out) |tap, *slot| slot.* = nameIndex(tap.name);
     break :blk out;
 };
+
+/// Largest mean KL from the reference's logits that still counts as a match,
+/// about three times what llama.cpp's own configurations are from each other
+/// on the same prompt (architecture.md section 12): up to 6.8e-4 on the plain
+/// prompts, 7.2e-3 on the prompt of chat tokens, 4.9e-3 at the end of the
+/// 2048-token one.
+const kl_limit: f64 = if (std.mem.eql(u8, harness.prompt, "p4") or std.mem.startsWith(u8, harness.prompt, "long")) 2e-2 else 2e-3;
+
+/// Runs of consecutive positions where position arithmetic changes regime:
+/// the window fills (1023) and its ring of 1025 cells wraps (1025, 2050),
+/// global layers go past the reach of the relative bias (1024), the context
+/// ends. Each run starts from an empty state: what is checked is that the
+/// CPU twin gets through with its safety checks on and that the GPU leaves
+/// the same bits, not the values.
+const edge_runs = [_]struct { first: u32, count: u32 }{
+    .{ .first = models.inkling2_mini.window - 3, .count = 6 },
+    .{ .first = 2 * models.inkling2_mini.window, .count = 4 },
+    .{ .first = models.inkling2_mini.limits.max_ctx - 3, .count = 3 },
+};
+
+/// The launches of one unfused token step.
+const plan = layout.launches(.ops);
+
+/// The distinct operation names of the plan, in order of first appearance.
+const op_names: []const []const u8 = blk: {
+    @setEvalBranchQuota(100_000_000);
+    var names: []const []const u8 = &.{};
+    for (plan) |launch| {
+        const name = layout.kernels[launch.kernel].phase.name;
+        var known = false;
+        for (names) |seen| known = known or std.mem.eql(u8, seen, name);
+        if (!known) names = names ++ [_][]const u8{name};
+    }
+    break :blk names;
+};
+
+/// Index of each launch's operation in `op_names`.
+const op_name_index: [plan.len]u16 = blk: {
+    @setEvalBranchQuota(100_000_000);
+    var out: [plan.len]u16 = undefined;
+    for (plan, &out) |launch, *slot| {
+        for (op_names, 0..) |name, idx| {
+            if (std.mem.eql(u8, name, layout.kernels[launch.kernel].phase.name)) slot.* = idx;
+        }
+    }
+    break :blk out;
+};
+
+/// Times every launch of the plan at position `context` and prints the
+/// operations by decreasing share of a token step. Each launch is queued
+/// `repeats` times back to back, so its time includes the gap to the next
+/// launch, as in a real step, and the sum should come close to the step time.
+/// The state is whatever the engine holds: timings, not values.
+fn profileOps(gpu: *engine.Engine(layout), context: u32) !void {
+    const repeats = 16;
+    try gpu.seek(context);
+    try gpu.run(.ops);
+    try gpu.seek(context);
+    var nanos: [op_names.len]u64 = @splat(0);
+    var count: [op_names.len]u32 = @splat(0);
+    @setEvalBranchQuota(100_000_000);
+    inline for (0..plan.len) |index| {
+        const start = std.Io.Timestamp.now(io, .awake);
+        try gpu.enqueueRepeated(.ops, index, repeats);
+        try gpu.wait();
+        nanos[op_name_index[index]] += @intCast(start.untilNow(io, .awake).toNanoseconds());
+        count[op_name_index[index]] += 1;
+    }
+    try gpu.reset();
+
+    var order: [op_names.len]u16 = undefined;
+    for (&order, 0..) |*slot, idx| slot.* = @intCast(idx);
+    std.mem.sort(u16, &order, &nanos, struct {
+        fn before(totals: *const [op_names.len]u64, lhs: u16, rhs: u16) bool {
+            return totals[lhs] > totals[rhs];
+        }
+    }.before);
+    var total: u64 = 0;
+    for (nanos) |value| total += value;
+    const step_us = @as(f64, @floatFromInt(total)) / repeats / 1000.0;
+    std.debug.print("  profile at position {d}: {d} launches, {d:.1} ms per token if nothing else costs\n", .{ context, plan.len, step_us / 1000.0 });
+    std.debug.print("  operation                     per token   us each   us per token   share   cumulated\n", .{});
+    var cumulated: f64 = 0;
+    for (order) |idx| {
+        const micros = @as(f64, @floatFromInt(nanos[idx])) / repeats / 1000.0;
+        cumulated += micros;
+        std.debug.print("  {s:<28} {d:>10} {d:>9.1} {d:>14.0} {d:>6.1}% {d:>10.1}%\n", .{
+            op_names[idx], count[idx], micros / @as(f64, @floatFromInt(count[idx])), micros, 100.0 * micros / step_us, 100.0 * cumulated / step_us,
+        });
+    }
+}
 
 /// The reference tensors of one position, by slot, in dump order.
 const Index = struct {
@@ -217,7 +312,7 @@ test "against the reference: every tensor, every visit, every position; then the
     const gpa = std.heap.page_allocator;
     const arena = try loadArena(gpa) orelse return error.SkipZigTest;
     defer gpa.free(arena);
-    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", "p1" });
+    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", harness.prompt });
     defer gpa.free(dump_path);
     var dump = validate.Dump.open(gpa, io, .cwd(), dump_path) catch |err| switch (err) {
         error.FileNotFound => {
@@ -229,10 +324,12 @@ test "against the reference: every tensor, every visit, every position; then the
     defer dump.deinit();
     const tokens = dump.manifest.tokens;
 
-    const twin = try runtime.cpu.Engine(layout).create(gpa, arena);
-    defer twin.destroy();
-
     const run_gpu = harness.gpu;
+    const run_twin = harness.twin;
+    if (!run_twin and !(run_gpu and whole_model)) return error.NothingToRun;
+    const twin = if (run_twin) try runtime.cpu.Engine(layout).create(gpa, arena) else undefined;
+    defer if (run_twin) twin.destroy();
+
     var gpu: engine.Engine(layout) = undefined;
     var context: cuda.Context = undefined;
     if (run_gpu) {
@@ -246,8 +343,8 @@ test "against the reference: every tensor, every visit, every position; then the
         gpu.deinit();
         release(context.destroy());
     };
-    std.debug.print("{s}: {d} visits, {d} ops per token, {d} MB of weights on the device, {d} reference tensors per position\n", .{
-        probe.desc.name, layout.visit_count, layout.launches(.ops).len, layout.weights_bytes / 1_000_000, taps.len,
+    std.debug.print("{s}, prompt {s}: {d} visits, {d} ops per token, {d} MB of weights on the device, {d} reference tensors per position\n", .{
+        probe.desc.name, harness.prompt, layout.visit_count, layout.launches(.ops).len, layout.weights_bytes / 1_000_000, taps.len,
     });
 
     const top_k = probe.dims.top_k;
@@ -267,6 +364,11 @@ test "against the reference: every tensor, every visit, every position; then the
     var kl_max: f64 = 0;
     var same_top: u32 = 0;
     var logit_positions: u32 = 0;
+    // Smallest probability the reference gives its own choice where the two
+    // sides choose differently: a near-tie is noise, a confident one is not.
+    var top_flips_max_prob: f64 = 0;
+    const device_logits = if (run_gpu and whole_model) try gpa.alloc(f32, (comptime layout.register("logits")).row_bytes / @sizeOf(f32)) else &.{};
+    defer if (run_gpu and whole_model) gpa.free(device_logits);
     const device_registers = if (run_gpu) try gpa.alloc(u8, layout.registers_bytes) else &.{};
     defer if (run_gpu) gpa.free(device_registers);
     const device_state = if (run_gpu) try gpa.alloc(u8, layout.state_bytes) else &.{};
@@ -275,6 +377,24 @@ test "against the reference: every tensor, every visit, every position; then the
     for (tokens[0..@min(tokens.len, harness.positions)], 0..) |token, index| {
         const position: u32 = @intCast(index);
         const token_id: u32 = @intCast(token);
+        if (!run_twin) {
+            // The GPU alone, as one CUDA graph per token: its logits against
+            // the reference wherever the dump has them.
+            try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
+            try gpu.enqueue(.ops_graph);
+            if (dump.logitsAt(position)) |want| {
+                try gpu.readRegister("logits", device_logits);
+                const result = validate.metrics.logitsDiff(want, device_logits);
+                logit_positions += 1;
+                kl_sum += result.kl_div;
+                kl_max = @max(kl_max, result.kl_div);
+                same_top += @intFromBool(result.sameTop());
+                if (!result.sameTop()) top_flips_max_prob = @max(top_flips_max_prob, result.ref_top_prob);
+                if (harness.trace) std.debug.print("  kl {d} {e:.3} {s}\n", .{ position, result.kl_div, if (result.sameTop()) "same" else "other" });
+            }
+            if (position % 256 == 255) std.debug.print("  position {d} done\n", .{position});
+            continue;
+        }
         var reference = try Index.build(gpa, &dump, position);
         defer reference.deinit(gpa);
 
@@ -362,6 +482,7 @@ test "against the reference: every tensor, every visit, every position; then the
                 kl_sum += result.kl_div;
                 kl_max = @max(kl_max, result.kl_div);
                 same_top += @intFromBool(result.sameTop());
+                if (!result.sameTop()) top_flips_max_prob = @max(top_flips_max_prob, result.ref_top_prob);
             }
         }
 
@@ -382,6 +503,38 @@ test "against the reference: every tensor, every visit, every position; then the
         std.debug.print("  position {d} done\n", .{position});
     }
 
+    if (harness.edges and run_twin) {
+        const token_id: u32 = @intCast(tokens[0]);
+        for (edge_runs) |edge| {
+            twin.reset();
+            twin.step.pos = edge.first;
+            if (run_gpu) {
+                try gpu.reset();
+                try gpu.seek(edge.first);
+            }
+            for (0..edge.count) |offset| {
+                const position: u32 = edge.first + @as(u32, @intCast(offset));
+                twin.register("tokens")[0] = @bitCast(token_id);
+                twin.run(.ops, 1);
+                if (run_gpu) {
+                    try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
+                    try gpu.run(.ops);
+                    try cuda.memory.copyDtoH(device_registers, gpu.registers);
+                    try gpu.readState(device_state);
+                    if (gpu_first_diff == null) {
+                        if (std.mem.findDiff(u8, twin.registers, device_registers)) |byte| {
+                            gpu_first_diff = .{ .position = position, .register = registerAt(byte) };
+                        } else if (std.mem.findDiff(u8, twin.state, device_state)) |_| {
+                            gpu_first_diff = .{ .position = position, .register = "(state)" };
+                        }
+                    }
+                }
+                std.debug.print("  edge position {d} done\n", .{position});
+            }
+        }
+        if (run_gpu) try gpu.reset();
+    }
+
     // Speed of the unfused plan, for the record: these operations are the
     // definition, written to be checked, not to be fast.
     if (run_gpu and whole_model) {
@@ -397,8 +550,11 @@ test "against the reference: every tensor, every visit, every position; then the
         }
     }
 
-    std.debug.print("  tensor                       n   rel RMS: mean      worst (pos, slot)   min cosine\n", .{});
+    if (run_gpu and whole_model and harness.profile) try profileOps(&gpu, harness.profile_context);
+
+    if (run_twin) std.debug.print("  tensor                       n   rel RMS: mean      worst (pos, slot)   min cosine\n", .{});
     for (tap_names, agreement) |name, seen| {
+        if (!run_twin) break;
         if (seen.compared == 0) {
             std.debug.print("  {s:<26}   -   not in the dump\n", .{name});
             continue;
@@ -414,16 +570,18 @@ test "against the reference: every tensor, every visit, every position; then the
         });
     }
     if (whole_model) {
-        std.debug.print("  layer outputs by reference slot (mean rel RMS, min cosine):\n", .{});
+        if (run_twin) std.debug.print("  layer outputs by reference slot (mean rel RMS, min cosine):\n", .{});
         for (by_slot, 0..) |depth, slot| {
             if (depth.compared == 0) continue;
             std.debug.print("    {d:>2}: {e:.2} {d:.4}{s}", .{ slot, depth.sum_rel_rms / @as(f64, @floatFromInt(depth.compared)), depth.worst_cosine, if (slot % 4 == 3) "\n" else "   " });
         }
-        std.debug.print("\n  logits over {d} positions: KL mean {e:.3}, max {e:.3}; same top-1 on {d}\n", .{
+        std.debug.print("\n  logits over {d} positions: KL mean {e:.3}, max {e:.3}; same top-1 on {d}", .{
             logit_positions, kl_sum / @as(f64, @floatFromInt(@max(logit_positions, 1))), kl_max, same_top,
         });
+        if (same_top != logit_positions) std.debug.print(" (reference at most {d:.3} sure of its choice where they differ)", .{top_flips_max_prob});
+        std.debug.print("\n", .{});
     }
-    if (run_gpu) {
+    if (run_gpu and run_twin) {
         if (gpu_first_diff) |diff| {
             std.debug.print("  GPU ops against the CPU twin: first difference at position {d} in {s}\n", .{ diff.position, diff.register });
         } else {
@@ -437,7 +595,7 @@ test "against the reference: every tensor, every visit, every position; then the
     // a KL of 1e-3 to 1e-2 on logits.
     if (whole_model) {
         try testing.expect(same_top == logit_positions);
-        try testing.expect(kl_sum / @as(f64, @floatFromInt(@max(logit_positions, 1))) < 5e-3);
+        try testing.expect(kl_sum / @as(f64, @floatFromInt(@max(logit_positions, 1))) < kl_limit);
     } else {
         for (agreement) |seen| {
             if (seen.int_total == 0 and seen.compared != 0) try testing.expect(seen.worst_rel_rms < 0.05 and seen.worst_cosine > 0.995);

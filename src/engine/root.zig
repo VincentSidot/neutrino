@@ -243,6 +243,23 @@ pub fn Engine(comptime Model: type) type {
             inline for (comptime Model.launches(level)[first..][0..count]) |launch| try self.launchOne(launch);
         }
 
+        /// Queues launch `index` of the plan at `level`, `count` times in a
+        /// row. For timing one operation: it runs on whatever the last step
+        /// left, and an operation that works in place is applied `count`
+        /// times, so the buffers need a `reset` afterwards.
+        pub fn enqueueRepeated(self: *Self, comptime level: runtime.Level, comptime index: usize, count: u32) Error!void {
+            for (0..count) |_| try self.launchOne(comptime Model.launches(level)[index]);
+        }
+
+        /// Moves to position `pos` without decoding up to it: the state keeps
+        /// whatever it holds. For timing a step at a given context length;
+        /// the values computed there mean nothing. Waits for queued work first.
+        pub fn seek(self: *Self, pos: u32) Error!void {
+            var step = try self.readStep();
+            step.pos = pos;
+            try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
+        }
+
         /// Writes row 0 of a register (inputs of a probe, token ids). Waits
         /// for queued work first.
         pub fn writeRegister(self: *Self, comptime name: []const u8, data: []const u8) Error!void {

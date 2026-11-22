@@ -281,11 +281,21 @@ pub fn build(b: *std.Build) void {
         harness_options.addOption([]const u8, "model", harness.model);
         harness_options.addOption(bool, "gpu", b.option(bool, b.fmt("{s}-gpu", .{harness.name}), "Run the GPU part of the harness") orelse true);
         harness_options.addOption(u32, "positions", b.option(u32, b.fmt("{s}-positions", .{harness.name}), "Positions of the prompt to run") orelse 8);
+        harness_options.addOption([]const u8, "prompt", b.option([]const u8, b.fmt("{s}-prompt", .{harness.name}), "Reference prompt to run (p1 to p4, long1)") orelse "p1");
+        harness_options.addOption(bool, "profile", b.option(bool, b.fmt("{s}-profile", .{harness.name}), "Time every operation of a token step on the GPU") orelse false);
+        harness_options.addOption(u32, "profile_context", b.option(u32, b.fmt("{s}-profile-context", .{harness.name}), "Position at which operations are timed") orelse 1024);
+        harness_options.addOption(bool, "edges", b.option(bool, b.fmt("{s}-edges", .{harness.name}), "Also run a few tokens around the positions where the window fills, the ring wraps and the context ends") orelse false);
+        harness_options.addOption(bool, "trace", b.option(bool, b.fmt("{s}-trace", .{harness.name}), "Print the KL of every position (GPU alone)") orelse false);
+        harness_options.addOption(bool, "twin", b.option(bool, b.fmt("{s}-twin", .{harness.name}), "Run the CPU twin; without it, only the logits of the GPU are checked") orelse true);
         const harness_mod = b.createModule(.{
             .root_source_file = b.path("tests/ref_layer.zig"),
             .target = target,
-            // The CPU twin of the whole model is tens of seconds per token.
-            .optimize = .ReleaseFast,
+            // The CPU twin of the whole model is tens of seconds per token:
+            // optimised, but with safety checks. The twin is the definition
+            // the kernels are compared with bit for bit, and kernels have no
+            // checks: an integer overflow must stop the twin, not give both
+            // the same wrong value (it did, see architecture.md section 16).
+            .optimize = .ReleaseSafe,
             .imports = &.{
                 .{ .name = "cuda", .module = cuda_mod },
                 .{ .name = "engine", .module = engine_mod },

@@ -514,6 +514,15 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const KvElem = f16;
         const kv_cells = span + 1;
 
+        /// Keys the query at `pos` sees: itself and up to `span - 1` before.
+        /// `@min` with a comptime bound returns the narrowest type that
+        /// holds the bound (`u10` for 1023): adding to it overflowed, and
+        /// without safety checks the window came out empty from position
+        /// `span - 1` on. Hence the explicit `u32` here and in `scores`.
+        inline fn visibleAt(pos: u32) u32 {
+            return @as(u32, @min(pos, span - 1)) + 1;
+        }
+
         inline fn cellOf(pos: u32) u32 {
             return if (global) pos else pos % kv_cells;
         }
@@ -560,7 +569,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             if (age > pos) return;
             const key = keys(b, pos - age) + (head / heads_per_kv) * head_dim;
             const dot = quant.float.dotRow(KvElem, key, b.reg("Qcur", token) + head * head_dim, head_dim);
-            b.reg("attn_score", token)[item] = @mulAdd(f32, dot, attn_scale, b.reg("rel_table", token)[@min(age, extent) * dims.n_head + head]);
+            b.reg("attn_score", token)[item] = @mulAdd(f32, dot, attn_scale, b.reg("rel_table", token)[@as(u32, @min(age, extent)) * dims.n_head + head]);
         }
 
         /// Per head: the largest score, counting the sink (a key with score 0
@@ -568,7 +577,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// key first, sink last.
         fn softmax(b: anytype, token: u32, head: u32) void {
             const pos = b.step().pos + token;
-            const visible = @min(pos, span - 1) + 1;
+            const visible = visibleAt(pos);
             const row = b.reg("attn_score", token) + head * span;
             var most: f32 = 0;
             var age: u32 = 0;
@@ -597,7 +606,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const column = (head / heads_per_kv) * head_dim + idx % head_dim;
             const row = b.reg("attn_w", token) + head * span;
             var acc: f32 = 0;
-            var age: u32 = @min(pos, span - 1) + 1;
+            var age = visibleAt(pos);
             while (age > 0) : (age -= 1) acc = @mulAdd(f32, row[age - 1], @as(f32, values(b, pos - (age - 1))[column]), acc);
             b.reg("kqv_out", token)[idx] = acc;
         }

@@ -59,14 +59,19 @@ pub const Traffic = struct {
     }
 };
 
+/// Bytes of K and V for one position of one slot. Each head is quantised on
+/// its own, so `head_dim` must be a whole number of blocks of `format`.
+fn kvPositionBytes(heads: u32, head_dim: u32, format: quant.Format) u64 {
+    return 2 * @as(u64, heads) * format.bytesFor(head_dim);
+}
+
 /// Bytes allocated for one state slot.
 pub fn stateBytes(kind: desc.StateKind, limits: Limits) u64 {
-    const kv_elem: u64 = limits.kv_format.geometry().block_bytes;
     return switch (kind) {
         // The ring keeps `window` committed positions plus one per row being
-        // written in the current step. K and V: factor 2.
-        .kv_ring => |ring| @as(u64, ring.window + limits.max_rows) * ring.heads * ring.head_dim * 2 * kv_elem,
-        .kv_full => |full| @as(u64, limits.max_ctx) * full.heads * full.head_dim * 2 * kv_elem,
+        // written in the current step.
+        .kv_ring => |ring| @as(u64, ring.window + limits.max_rows) * kvPositionBytes(ring.heads, ring.head_dim, limits.kv_format),
+        .kv_full => |full| @as(u64, limits.max_ctx) * kvPositionBytes(full.heads, full.head_dim, limits.kv_format),
         .shift => |shift| @as(u64, shift.lags) * shift.channels * @sizeOf(f32),
         .recurrent => |rec| rec.elems * @sizeOf(f32),
     };
@@ -74,10 +79,9 @@ pub fn stateBytes(kind: desc.StateKind, limits: Limits) u64 {
 
 /// Bytes of one state slot read by a step at context length `ctx`.
 fn stateTraffic(kind: desc.StateKind, ctx: u32, kv_format: quant.Format) struct { kv_cache: u64, other: u64 } {
-    const kv_elem: u64 = kv_format.geometry().block_bytes;
     return switch (kind) {
-        .kv_ring => |ring| .{ .kv_cache = @as(u64, @min(ctx, ring.window)) * ring.heads * ring.head_dim * 2 * kv_elem, .other = 0 },
-        .kv_full => |full| .{ .kv_cache = @as(u64, ctx) * full.heads * full.head_dim * 2 * kv_elem, .other = 0 },
+        .kv_ring => |ring| .{ .kv_cache = @as(u64, @min(ctx, ring.window)) * kvPositionBytes(ring.heads, ring.head_dim, kv_format), .other = 0 },
+        .kv_full => |full| .{ .kv_cache = @as(u64, ctx) * kvPositionBytes(full.heads, full.head_dim, kv_format), .other = 0 },
         .shift => |shift| .{ .kv_cache = 0, .other = @as(u64, shift.lags) * shift.channels * @sizeOf(f32) },
         .recurrent => |rec| .{ .kv_cache = 0, .other = rec.elems * @sizeOf(f32) },
     };
@@ -159,4 +163,12 @@ test "traffic: partial reads, shared weights read on every visit" {
     try std.testing.expectEqual(@as(u64, 0), read.state);
     try std.testing.expectEqual(read.weightTotal() + read.kv_cache, read.total());
     try std.testing.expectEqual(@as(f64, 2.0), (Traffic{ .weights = .initFill(0), .kv_cache = 50, .state = 0 }).ceiling(100.0));
+}
+
+test "kv cache in a block format" {
+    // Q8_0 stores 32 values in 34 bytes: 8 heads x 128 dims x (K, V) = 2176 bytes.
+    try std.testing.expectEqual(@as(u64, 2176), kvPositionBytes(8, 128, .q8_0));
+    try std.testing.expectEqual(@as(u64, 4096), kvPositionBytes(8, 128, .f16));
+    const full: desc.StateKind = .{ .kv_full = .{ .heads = 8, .head_dim = 128 } };
+    try std.testing.expectEqual(@as(u64, 1000 * 2176), stateBytes(full, .{ .max_ctx = 1000, .kv_format = .q8_0 }));
 }

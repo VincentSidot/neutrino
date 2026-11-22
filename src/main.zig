@@ -10,6 +10,12 @@ const inkling = neutrino.models.inkling2_mini;
 /// Memory bandwidth of the RTX 3090 in bytes per second (AGENTS.md).
 const bandwidth = 936e9;
 
+/// VRAM limit for the whole card, in GiB (AGENTS.md, Machine safety).
+const vram_limit_gib = 22.0;
+/// VRAM not ours, in bytes: desktop (1.45 GiB) and CUDA context (0.26 GiB),
+/// both measured on 2026-11-22. The desktop share varies; a report, not a guard.
+const held_by_others = 1.71 * 1024.0 * 1024.0 * 1024.0;
+
 const Error = error{ OutOfMemory, Unexpected, WriteFailed };
 
 /// Entry point.
@@ -56,6 +62,21 @@ fn budgetReport(out: *std.Io.Writer) std.Io.Writer.Error!void {
             asFloat(read.kv_cache) / 1e9,
             read.ceiling(bandwidth),
         });
+    }
+
+    // Long contexts are bounded by the global KV slots, so by their format.
+    // Card total = ours + what the desktop and the CUDA context hold.
+    try out.print("\n  Long context by KV format (1 row; card = ours + {d:.2} GiB held by others)\n", .{held_by_others / gib});
+    inline for (.{ quant.Format.f16, quant.Format.q8_0 }) |kv_format| {
+        inline for (.{ 131_072, 262_144 }) |ctx| {
+            const need = comptime model.budget.vram(bound, .{ .max_ctx = ctx, .kv_format = kv_format });
+            const read = comptime model.budget.traffic(bound, ctx, kv_format);
+            const card = (asFloat(need.total()) + held_by_others) / gib;
+            try out.print("    {s:<5} context {d:>6}: card {d:>5.2} GiB {s}, {d:.2} GB/token -> {d:.0} tok/s\n", .{
+                @tagName(kv_format),                                     ctx,                         card,
+                if (card <= vram_limit_gib) "(fits)  " else "(too big)", asFloat(read.total()) / 1e9, read.ceiling(bandwidth),
+            });
+        }
     }
 
     try out.writeAll("\n  Weights read per token, by format\n");

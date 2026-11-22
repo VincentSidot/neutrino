@@ -113,6 +113,55 @@ const Inputs = struct {
     }
 };
 
+/// Relative RMS error of the two products against the same products done in
+/// f64 on weights decoded by `quant.nvfp4.dequantize`, for a sample of rows
+/// of every selected expert.
+fn exactError(gpa: std.mem.Allocator, arena: []align(runtime.layout.buffer_align) u8, inputs: Inputs, hidden: []const f32, gate_up: []const f32, down: []const f32) !struct { gate_up: f64, down: f64 } {
+    const nvfp4 = @import("quant").nvfp4;
+    const layer = std.fmt.comptimePrint("blk.{d}.", .{probe.probed_layer});
+    const row = try gpa.alloc(f32, dims.d_model);
+    defer gpa.free(row);
+    var result: [2]f64 = undefined;
+    inline for (.{
+        .{ layer ++ "ffn_gate_up_exps.weight", layer ++ "ffn_gate_up_exps.scale", 2 * dims.d_ff, dims.d_model },
+        .{ layer ++ "ffn_down_exps.weight", layer ++ "ffn_down_exps.scale", dims.d_model, dims.d_ff },
+    }, 0..) |spec, which| {
+        const matrix = arenaBytes(arena, spec[0]);
+        const scales = arenaFloats(arena, spec[1]);
+        const rows: u32 = spec[2];
+        const cols: u32 = spec[3];
+        const row_bytes = nvfp4.block_bytes * cols / nvfp4.block_elems;
+        var err_sq: f64 = 0;
+        var ref_sq: f64 = 0;
+        for (inputs.topk, 0..) |expert, pick| {
+            var index: u32 = 0;
+            // Every 37th row: 62 rows per expert, spread over the matrix.
+            while (index < rows) : (index += 37) {
+                nvfp4.dequantize(matrix[(@as(usize, expert) * rows + index) * row_bytes ..][0..row_bytes], row[0..cols]);
+                var sum: f64 = 0;
+                for (row[0..cols], 0..) |weight, col| {
+                    const operand: f64 = if (which == 0) inputs.x[col] else hidden[pick * dims.d_ff + col];
+                    sum += @as(f64, weight) * operand;
+                }
+                sum *= scales[expert];
+                const got: f64 = if (which == 0) gate_up[pick * rows + index] else down[pick * rows + index];
+                err_sq += (got - sum) * (got - sum);
+                ref_sq += sum * sum;
+            }
+        }
+        result[which] = @sqrt(err_sq / ref_sq);
+    }
+    return .{ .gate_up = result[0], .down = result[1] };
+}
+
+/// A tensor of the arena as bytes, by file name.
+fn arenaBytes(arena: []align(runtime.layout.buffer_align) u8, comptime name: []const u8) []const u8 {
+    inline for (layout.placements) |placed| {
+        if (comptime std.mem.eql(u8, placed.tensor.name, name)) return arena[placed.arena_offset..][0..placed.tensor.bytes];
+    }
+    @compileError("the probe does not load " ++ name);
+}
+
 fn openDump(gpa: std.mem.Allocator) !?validate.Dump {
     const path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", "p1" });
     defer gpa.free(path);
@@ -150,7 +199,7 @@ test "experts: the CPU twin is within the reference's noise, the GPU gives the t
     const down = try gpa.alloc(f32, dims.top_k * dims.d_model);
     defer gpa.free(down);
 
-    std.debug.print("  position   CPU twin vs llama.cpp (rel RMS)      GPU vs CPU twin\n", .{});
+    std.debug.print("  position   CPU twin vs llama.cpp (rel RMS)      GPU vs twin   twin vs exact f64 product (rel RMS)\n", .{});
     for ([_]u32{ 0, 3, 7 }) |position| {
         const case = try caseAt(&dump, position);
         const inputs = Inputs.of(case, ffn_norm);
@@ -159,6 +208,11 @@ test "experts: the CPU twin is within the reference's noise, the GPU gives the t
         @memcpy(std.mem.sliceAsBytes(twin.register("moe_topk")), std.mem.asBytes(&inputs.topk));
         @memcpy(twin.register("moe_hidden"), case.hidden);
         twin.run(.ops, 1);
+
+        // Tier 0: against the exact product, in f64 on weights decoded by the
+        // reference decoder. What is left is the 16-bit quantisation of the
+        // operands and float rounding.
+        const exact_error = try exactError(gpa, arena, inputs, case.hidden, twin.register("moe_gate_up"), twin.register("moe_down"));
 
         // Tier 1: against the reference, which quantises activations to 8
         // bits: agreement within a few percent, never bit for bit (§12).
@@ -189,7 +243,10 @@ test "experts: the CPU twin is within the reference's noise, the GPU gives the t
             try testing.expectEqualSlices(u32, @ptrCast(want_down), @ptrCast(down));
         }
 
-        std.debug.print("  {d:>8}   gate_up {e:.2}, down {e:.2}            exact\n", .{ position, gate_up_diff.rel_rms, down_diff.rel_rms });
+        try testing.expect(exact_error.gate_up < 1e-4 and exact_error.down < 1e-4);
+        std.debug.print("  {d:>8}   gate_up {e:.2}, down {e:.2}            exact      gate_up {e:.1}, down {e:.1}\n", .{
+            position, gate_up_diff.rel_rms, down_diff.rel_rms, exact_error.gate_up, exact_error.down,
+        });
     }
 
     // Timing, on the inputs of the last position. Device time between two
@@ -233,7 +290,7 @@ fn timeLevels(gpu: *engine.Engine(layout), comptime steps: u32) !void {
     gpu.mega.lanes = 128;
 
     inline for (.{ runtime.Level.ops, runtime.Level.phases }) |level| {
-        inline for (.{ .{ "gate_up + down", 0, 2 }, .{ "gate_up", 0, 1 }, .{ "down", 1, 1 } }) |part| {
+        inline for (.{ .{ "all four phases", 0, 4 }, .{ "gate_up", 1, 1 }, .{ "down", 3, 1 }, .{ "quantise x", 0, 1 }, .{ "quantise hidden", 2, 1 } }) |part| {
             var micros: f64 = 0;
             for (0..2) |_| {
                 const start = try cuda.Event.create(.{});
@@ -246,14 +303,20 @@ fn timeLevels(gpu: *engine.Engine(layout), comptime steps: u32) !void {
                 try end.synchronize();
                 micros = @as(f64, try cuda.Event.elapsedMs(start, end)) * 1000.0 / steps;
             }
-            const bytes: f64 = switch (part[1] + part[2] * 10) {
-                20 => bytes_per_step,
-                10 => bytes_per_step * 2 / 3,
-                else => bytes_per_step / 3,
+            // Weight bytes the part reads: gate_up is two thirds of the pair.
+            const bytes: f64 = switch (part[1] * 10 + part[2]) {
+                4 => bytes_per_step,
+                11 => bytes_per_step * 2 / 3,
+                31 => bytes_per_step / 3,
+                else => 0,
             };
-            std.debug.print("  {t:<7} {s:<15} {d:>7.1} us   {d:>5.1} GB/s   {d:>4.1} % of {d:.0} GB/s\n", .{
-                level, part[0], micros, bytes / micros / 1e3, 100.0 * bytes / (micros * 1e-6) / bandwidth, bandwidth / 1e9,
-            });
+            if (bytes == 0) {
+                std.debug.print("  {t:<7} {s:<16} {d:>7.1} us\n", .{ level, part[0], micros });
+            } else {
+                std.debug.print("  {t:<7} {s:<16} {d:>7.1} us   {d:>5.1} GB/s   {d:>4.1} % of {d:.0} GB/s\n", .{
+                    level, part[0], micros, bytes / micros / 1e3, 100.0 * bytes / (micros * 1e-6) / bandwidth, bandwidth / 1e9,
+                });
+            }
         }
     }
 }

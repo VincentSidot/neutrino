@@ -17,7 +17,10 @@
 //! Shared by host and device code.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const group = @import("group.zig");
+
+const on_device = builtin.cpu.arch == .nvptx64;
 
 /// Elements per block.
 pub const block_elems = 64;
@@ -76,116 +79,237 @@ pub fn dequantize(src: []const u8, out: []f32) void {
 /// per row is latency-bound at ~18 % of the memory bandwidth).
 pub const row_lanes = 32;
 
-/// Sum over one 16-element sub-block, before its scale: byte by byte, low
-/// nibble then high nibble, fused multiply-adds from zero. `x` points at the
-/// sub-block's 16 operands in natural order.
-inline fn subSum(word0: u32, word1: u32, x: anytype) f32 {
-    var sum: f32 = 0;
-    inline for (.{ word0, word1 }, 0..) |word, word_idx| {
-        inline for (0..4) |byte_idx| {
-            const code = (word >> (8 * byte_idx)) & 0xff;
-            sum = @mulAdd(f32, code_values[code & 0xf], x[word_idx * 4 + byte_idx], sum);
-            sum = @mulAdd(f32, code_values[code >> 4], x[word_idx * 4 + byte_idx + 8], sum);
-        }
+// ---- Integer arithmetic of the row dot product ------------------------------
+//
+// Exact float arithmetic costs ~4 instructions per weight on sm_86, three
+// times what the memory bandwidth allows (measured 2026-11-22,
+// docs/design/architecture.md section 13). So, like llama.cpp, the product is
+// done in integers with the 4-way dot product instruction; unlike llama.cpp,
+// the other operand is quantised to 16 bits rather than 8, as two signed
+// 8-bit limbs. Per 16-element sub-block:
+//
+//   x[i] ~ q[i] * xscale,   q[i] = hi[i] * 256 + lo[i],   |q[i]| <= 32512
+//   sum  = (dot(w, hi) << 8) + dot(w, lo)          an exact 32-bit integer
+//   part += float(sum) * (wscale * xscale)
+//
+// |sum| <= 16 * 12 * 32512 < 2^24, so the conversion to float is exact, and
+// integer sums do not depend on the order of additions.
+
+/// Code values as integers, doubled, indexed by nibble.
+pub const code_ints: [16]i8 = .{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+
+/// Largest magnitude of a quantised operand: both limbs fit a signed byte.
+pub const act_max = 127 * 256;
+/// 32-bit words of quantised operands per sub-block: for each of the four
+/// groups of four elements, the high limbs then the low limbs.
+pub const act_words = 8;
+
+/// Byte permute (`prmt.b32`): byte j of the result is byte `sel.nibble[j]` of
+/// the eight bytes of `{b, a}`. Selector nibbles must be below 8.
+inline fn permute(a: u32, b: u32, sel: u32) u32 {
+    return asm volatile ("prmt.b32 %[out], %[a], %[b], %[sel];"
+        : [out] "=r" (-> u32),
+        : [a] "r" (a),
+          [b] "r" (b),
+          [sel] "r" (sel),
+    );
+}
+
+/// Decodes four codes (nibble j of the low 16 bits of `codes`) into four
+/// signed bytes (byte j of the result). On the device this is three byte
+/// permutes used as a table in registers, as in llama.cpp
+/// (`get_int_from_table_16`, `ggml-cuda/vecdotq.cuh`): no memory access.
+pub inline fn decode4(codes: u32) u32 {
+    if (on_device) {
+        const index = codes & 0x7777;
+        const plus = permute(0x03020100, 0x0c080604, index);
+        const minus = permute(0xfdfeff00, 0xf4f8fafc, index);
+        // Byte j comes from `minus` (bytes 4-7 of the pair) when code j has its sign bit.
+        return permute(plus, minus, 0x3210 | ((codes & 0x8888) >> 1));
+    }
+    var out: u32 = 0;
+    inline for (0..4) |idx| {
+        const value: u8 = @bitCast(code_ints[(codes >> (4 * idx)) & 0xf]);
+        out |= @as(u32, value) << (8 * idx);
+    }
+    return out;
+}
+
+/// `acc` plus the dot product of the four signed bytes of `lhs` and `rhs`
+/// (`dp4a`, SASS `IDP4A.S8.S8`).
+pub inline fn dot4(lhs: u32, rhs: u32, acc: i32) i32 {
+    if (on_device) {
+        return asm volatile ("dp4a.s32.s32 %[out], %[lhs], %[rhs], %[acc];"
+            : [out] "=r" (-> i32),
+            : [lhs] "r" (lhs),
+              [rhs] "r" (rhs),
+              [acc] "r" (acc),
+        );
+    }
+    var sum = acc;
+    inline for (0..4) |idx| {
+        const left: i8 = @bitCast(@as(u8, @truncate(lhs >> (8 * idx))));
+        const right: i8 = @bitCast(@as(u8, @truncate(rhs >> (8 * idx))));
+        sum += @as(i32, left) * right;
     }
     return sum;
 }
 
-/// `subSum` with its operands laid out for speed: `pairs` holds the 16
-/// operands permuted by `stagedIndex`, `lut[byte]` is `pairOf(byte)`. Same
-/// operations in the same order, so the same bits, with one table load per
-/// code byte instead of two per element.
-inline fn subSumStaged(word0: u32, word1: u32, pairs: anytype, lut: anytype) f32 {
-    var sum: f32 = 0;
-    inline for (.{ word0, word1 }, 0..) |word, word_idx| {
-        inline for (0..4) |byte_idx| {
-            const values = lut[(word >> (8 * byte_idx)) & 0xff];
-            sum = @mulAdd(f32, values[0], pairs[2 * (word_idx * 4 + byte_idx)], sum);
-            sum = @mulAdd(f32, values[1], pairs[2 * (word_idx * 4 + byte_idx) + 1], sum);
-        }
-    }
-    return sum;
-}
-
-/// What lane `member` of `row_lanes` contributes to a row dot product: the
-/// sub-blocks `member`, `member + row_lanes`, ..., each sum multiplied by its
-/// scale and accumulated in order with a fused multiply-add.
-///
-/// `words` is the row as little-endian 32-bit words (a row is a whole number
-/// of 36-byte blocks, so it is 4-byte aligned); `x` has `sub_blocks * 16`
-/// elements. The scale is applied once per 16 elements rather than per
-/// element: exact for the scale itself, up to the rounding of one
-/// multiply-add.
-pub inline fn rowPart(words: anytype, x: anytype, sub_blocks: u32, member: u32) f32 {
-    var acc: f32 = 0;
-    var sub = member;
-    while (sub < sub_blocks) : (sub += row_lanes) {
-        const base = (sub / 4) * block_words;
-        const within = sub % 4;
-        const scale = scale_table[(words[base] >> @intCast(8 * within)) & 0xff];
-        acc = @mulAdd(f32, subSum(words[base + 1 + 2 * within], words[base + 2 + 2 * within], x + sub * sub_elems), scale, acc);
-    }
-    return acc;
-}
-
-/// `rowPart` on staged operands (see `subSumStaged`).
-pub inline fn rowPartStaged(words: anytype, pairs: anytype, lut: anytype, sub_blocks: u32, member: u32) f32 {
-    var acc: f32 = 0;
-    var sub = member;
-    while (sub < sub_blocks) : (sub += row_lanes) {
-        const base = (sub / 4) * block_words;
-        const within = sub % 4;
-        const scale = scale_table[(words[base] >> @intCast(8 * within)) & 0xff];
-        acc = @mulAdd(f32, subSumStaged(words[base + 1 + 2 * within], words[base + 2 + 2 * within], pairs + sub * sub_elems, lut), scale, acc);
-    }
-    return acc;
-}
-
-/// Dot product of one NVFP4 row with `x`: the definition every kernel and the
-/// CPU twin must reproduce bit for bit. The butterfly sum of the `row_lanes`
-/// partial sums of `rowPart`. `x` has `blocks * 64` elements.
-pub inline fn dotRow(words: anytype, x: anytype, blocks: u32) f32 {
-    var parts: [row_lanes]f32 = undefined;
-    for (&parts, 0..) |*part, member| part.* = rowPart(words, x, blocks * 4, @intCast(member));
-    return group.sum(row_lanes, &parts);
-}
-
-/// Decoded values of the two elements a code byte holds: low nibble, then high.
-pub fn pairOf(byte: u8) [2]f32 {
-    return .{ code_values[byte & 0xf], code_values[byte >> 4] };
-}
-
-/// Where element `index` of a row goes when the row's other operand is staged
-/// for `rowPartStaged`: the two elements of a code byte side by side.
+/// Where element `index` of a sub-block sits among its quantised operands:
+/// the two elements of a code byte side by side, which is the order `decode4`
+/// produces weights in.
 pub fn stagedIndex(index: u32) u32 {
     const within = index % sub_elems;
     return index - within + if (within < 8) 2 * within else 2 * (within - 8) + 1;
 }
 
-test "staged partial sums give the bits of the plain ones" {
-    var prng: std.Random.DefaultPrng = .init(7);
+/// Quantises the 16 operands of one sub-block to 16 bits against their
+/// largest magnitude. Writes `act_words` words and the scale such that
+/// `x[i] ~ q[i] * scale`.
+///
+/// Rounding is "add a half towards the sign, then truncate": plain IEEE
+/// operations with the same result on the host and on the device.
+pub inline fn quantizeSub(x: anytype, words: anytype, scale: anytype) void {
+    var most: f32 = 0;
+    inline for (0..sub_elems) |idx| most = @max(most, @abs(x[idx]));
+    // Also taken for a sub-block of NaNs: `@max` ignores them.
+    if (!(most > 0)) {
+        inline for (0..act_words) |idx| words[idx] = 0;
+        scale.* = 0;
+        return;
+    }
+    const inverse = @as(f32, act_max) / most;
+    var out: [act_words]u32 = @splat(0);
+    inline for (0..sub_elems) |idx| {
+        const scaled = x[idx] * inverse;
+        const half: f32 = if (scaled < 0) -0.5 else 0.5;
+        const value: i32 = @intFromFloat(scaled + half);
+        const high = (value + 128) >> 8;
+        const low = value - (high << 8);
+        const pos = comptime stagedIndex(idx);
+        const shift = 8 * (pos % 4);
+        out[2 * (pos / 4)] |= (@as(u32, @bitCast(high)) & 0xff) << shift;
+        out[2 * (pos / 4) + 1] |= (@as(u32, @bitCast(low)) & 0xff) << shift;
+    }
+    inline for (0..act_words) |idx| words[idx] = out[idx];
+    scale.* = most / @as(f32, act_max);
+}
+
+/// What lane `member` of `row_lanes` contributes to a row dot product: a
+/// contiguous share of the row's sub-blocks (lane m takes sub-blocks
+/// `m * n / 32` up to `(m + 1) * n / 32`), each an exact integer sum converted
+/// to float, multiplied by the product of its two scales and accumulated in
+/// order with a fused multiply-add. Contiguous shares make the first loads of
+/// a warp touch the whole row, so that all its cache lines are requested at
+/// once.
+///
+/// `words` is the row as little-endian 32-bit words (a row is a whole number
+/// of 36-byte blocks, so it is 4-byte aligned). `acts` and `act_scales` are
+/// the other operand as written by `quantizeSub`: `act_words` words and one
+/// scale per sub-block.
+pub inline fn rowPart(words: anytype, acts: anytype, act_scales: anytype, sub_blocks: u32, member: u32) f32 {
+    var acc: f32 = 0;
+    var sub = member * sub_blocks / row_lanes;
+    const end = (member + 1) * sub_blocks / row_lanes;
+    while (sub < end) : (sub += 1) {
+        const base = (sub / 4) * block_words;
+        const within = sub % 4;
+        const scale = scale_table[(words[base] >> @intCast(8 * within)) & 0xff] * act_scales[sub];
+        var high: i32 = 0;
+        var low: i32 = 0;
+        inline for (0..2) |word_idx| {
+            const codes = words[base + 1 + 2 * within + word_idx];
+            inline for (0..2) |half| {
+                const weights = decode4(codes >> (16 * half));
+                const pos = sub * act_words + 2 * (2 * word_idx + half);
+                high = dot4(weights, acts[pos], high);
+                low = dot4(weights, acts[pos + 1], low);
+            }
+        }
+        acc = @mulAdd(f32, @floatFromInt((high << 8) + low), scale, acc);
+    }
+    return acc;
+}
+
+/// Dot product of one NVFP4 row with a quantised operand: the definition
+/// every kernel and the CPU twin must reproduce bit for bit. The butterfly sum
+/// of the `row_lanes` partial sums of `rowPart`.
+pub inline fn dotRow(words: anytype, acts: anytype, act_scales: anytype, sub_blocks: u32) f32 {
+    var parts: [row_lanes]f32 = undefined;
+    for (&parts, 0..) |*part, member| part.* = rowPart(words, acts, act_scales, sub_blocks, @intCast(member));
+    return group.sum(row_lanes, &parts);
+}
+
+test "decode4 and dot4 on the host follow the code table" {
+    // Codes 1, 7, 9, 15 -> 1, 12, -1, -12.
+    const decoded = decode4(0xf971);
+    try std.testing.expectEqual(@as(u32, 0xf4ff0c01), decoded);
+    // (1, 12, -1, -12) . (10, 1, 10, 1) = 10 + 12 - 10 - 12 = 0, plus 5.
+    try std.testing.expectEqual(@as(i32, 5), dot4(decoded, 0x010a010a, 5));
+    try std.testing.expectEqual(@as(i32, -127 * 127 * 4), dot4(0x81818181, 0x7f7f7f7f, 0));
+}
+
+test "quantizeSub: limbs rebuild the operands within half a step" {
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    var x: [sub_elems]f32 = undefined;
+    for (&x) |*value| value.* = random.floatNorm(f32) * 3;
+    x[5] = 0;
+    var words: [act_words]u32 = undefined;
+    var scale: f32 = undefined;
+    quantizeSub(&x, &words, &scale);
+
+    var largest: f32 = 0;
+    for (x) |value| largest = @max(largest, @abs(value));
+    try std.testing.expectEqual(largest / act_max, scale);
+    for (x, 0..) |value, idx| {
+        const pos = stagedIndex(@intCast(idx));
+        const high: i8 = @bitCast(@as(u8, @truncate(words[2 * (pos / 4)] >> @intCast(8 * (pos % 4)))));
+        const low: i8 = @bitCast(@as(u8, @truncate(words[2 * (pos / 4) + 1] >> @intCast(8 * (pos % 4)))));
+        const rebuilt = @as(f32, @floatFromInt(@as(i32, high) * 256 + low)) * scale;
+        try std.testing.expect(@abs(rebuilt - value) <= scale * 0.5001);
+    }
+
+    const zeros: [sub_elems]f32 = @splat(0);
+    quantizeSub(&zeros, &words, &scale);
+    try std.testing.expectEqual(@as(f32, 0), scale);
+    try std.testing.expectEqual(@as(u32, 0), words[3]);
+}
+
+test "dotRow is within the 16-bit quantisation error of the exact product" {
+    var prng: std.Random.DefaultPrng = .init(11);
     const random = prng.random();
     const blocks = 36;
     var row: [blocks * block_bytes]u8 align(4) = undefined;
     random.bytes(&row);
+    // Scales as in real rows (bytes 0x66 to 0x7b).
+    for (0..blocks) |block| {
+        for (0..4) |sub| row[block * block_bytes + sub] = random.intRangeAtMost(u8, 0x66, 0x7b);
+    }
     var x: [blocks * block_elems]f32 = undefined;
     for (&x) |*value| value.* = random.floatNorm(f32);
 
-    var pairs: [blocks * block_elems]f32 = undefined;
-    for (x, 0..) |value, index| pairs[stagedIndex(@intCast(index))] = value;
-    var lut: [256][2]f32 = undefined;
-    for (&lut, 0..) |*entry, byte| entry.* = pairOf(@intCast(byte));
+    var acts: [blocks * 4 * act_words]u32 = undefined;
+    var act_scales: [blocks * 4]f32 = undefined;
+    for (0..blocks * 4) |sub| quantizeSub(x[sub * sub_elems ..].ptr, acts[sub * act_words ..].ptr, &act_scales[sub]);
+
+    var weights: [blocks * block_elems]f32 = undefined;
+    dequantize(&row, &weights);
+    var exact: f64 = 0;
+    var magnitude: f64 = 0;
+    for (weights, x) |weight, value| {
+        exact += @as(f64, weight) * value;
+        magnitude += @abs(@as(f64, weight) * value);
+    }
 
     const words: [*]const u32 = @ptrCast(&row);
-    const x_ptr: [*]const f32 = &x;
-    const pairs_ptr: [*]const f32 = &pairs;
-    var parts: [row_lanes]f32 = undefined;
-    for (&parts, 0..) |*part, member| {
-        const plain = rowPart(words, x_ptr, blocks * 4, @intCast(member));
-        part.* = rowPartStaged(words, pairs_ptr, &lut, blocks * 4, @intCast(member));
-        try std.testing.expectEqual(@as(u32, @bitCast(plain)), @as(u32, @bitCast(part.*)));
-    }
-    try std.testing.expectEqual(dotRow(words, x_ptr, blocks), group.sum(row_lanes, &parts));
+    const acts_ptr: [*]const u32 = &acts;
+    const scales_ptr: [*]const f32 = &act_scales;
+    const got = dotRow(words, acts_ptr, scales_ptr, blocks * 4);
+    // Each operand is off by at most half a step of 1/32512 of its
+    // sub-block's largest: far below 1e-4 of the sum of magnitudes.
+    try std.testing.expect(@abs(got - exact) < 1e-4 * magnitude);
+    try std.testing.expect(@abs(exact) > 1);
 }
 
 test "scale decode: normal, subnormal, special bytes" {
@@ -219,30 +343,6 @@ test "dequantize: nibble order and scale per sub-block" {
     try std.testing.expectEqual(@as(f32, -1.0), out[16]);
     try std.testing.expectEqual(@as(f32, 0), out[1]);
     try std.testing.expectEqual(@as(f32, 0), out[32]);
-}
-
-test "dotRow agrees with dequantize-then-dot on values where both are exact" {
-    // Small integers and power-of-two scales: every product and sum is exact
-    // in f32, so the two orders of operations must give the same number.
-    var prng: std.Random.DefaultPrng = .init(42);
-    const random = prng.random();
-    const blocks = 3;
-    var row: [blocks * block_bytes]u8 align(4) = undefined;
-    random.bytes(&row);
-    for (0..blocks) |block| {
-        for (0..4) |sub| row[block * block_bytes + sub] = @as(u8, 0x30) + (@as(u8, random.int(u2)) << 3);
-    }
-    var x: [blocks * block_elems]f32 = undefined;
-    for (&x) |*value| value.* = @floatFromInt(random.intRangeAtMost(i8, -4, 4));
-
-    var weights: [blocks * block_elems]f32 = undefined;
-    dequantize(&row, &weights);
-    var expected: f32 = 0;
-    for (weights, x) |weight, value| expected += weight * value;
-
-    const words: [*]const u32 = @ptrCast(&row);
-    const x_ptr: [*]const f32 = &x;
-    try std.testing.expectEqual(expected, dotRow(words, x_ptr, blocks));
 }
 
 /// Compares `dequantize` with ggml's own decoder on a fixture, bit for bit

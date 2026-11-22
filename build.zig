@@ -189,8 +189,10 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
     }
     // Compiling the kernels is part of the CPU tests: a kernel that no longer
-    // builds must block a commit.
+    // builds must block a commit. So is assembling them where the toolkit is
+    // installed: inline PTX is only checked by ptxas.
     test_step.dependOn(&kernels.step);
+    if (b.findProgram(.{ .names = &.{"ptxas"} }) != null) test_step.dependOn(&ptxas.step);
 
     // `test-gpu` runs on the card. Machine safety (AGENTS.md) applies.
     const gpu_tests_mod = b.createModule(.{
@@ -237,6 +239,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "engine", .module = engine_mod },
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "validate", .module = validate_mod },
+            .{ .name = "quant", .module = quant.module(b, &cache) },
             .{ .name = "runtime", .module = runtime.module(b, &cache) },
             .{ .name = "models", .module = models.module(b, &cache) },
         },

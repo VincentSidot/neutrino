@@ -49,14 +49,22 @@ Facts that shaped the design. Details of the model are in
    `@atomicLoad` emits `MEMBAR.SC.SYS` per load, too heavy for a barrier spin
    loop; barriers will need inline PTX or weaker orderings.
 
-Budget, to keep orders of magnitude in mind [est]: bytes read per token at short
-context ≈ experts 1.74 GB + dense projections 1.37 GB + head 0.38 GB + loop
-controllers 0.23 GB + SWA KV 0.17 GB + router 0.06 GB ≈ **3.9 GB**, plus
-32 KiB per context token for the 8 global KV slots (0.7 GB at 21k, 2.7 GB at
-84k, assuming f16 KV). That is above the "~3 GB" of the model doc, which would
-put the ceiling nearer 240 tok/s than 300. The ceiling is the denominator of
-every result, so it must be *computed from the description* (§3, `model/budget`)
-rather than carried as a constant. At 240 tok/s a visit has ~87 µs.
+Budget, computed from the description bound to the default GGUF
+(`zig build run -- budget`, f16 KV, one row; added 2026-11-22, replaces the
+hand estimate of the first draft):
+
+| Context | Read per token | of which KV | Ceiling at 936 GB/s |
+|---|---|---|---|
+| 1 | 3.77 GB | 0.00 GB | 248 tok/s |
+| 1024 | 3.97 GB | 0.20 GB | 236 tok/s |
+| 21 000 | 4.62 GB | 0.86 GB | 202 tok/s |
+| 84 000 | 6.69 GB | 2.92 GB | 140 tok/s |
+
+Weights are 3.76 GB of it: NVFP4 experts 42 %, Q8_0 34 %, Q6_K 12 % (mostly
+the output head), F32 8 % (loop controllers, router), the five tail formats
+4 %. This is above the "~3 GB, ~300 tok/s" the project started from. It counts
+weight and KV reads only (no activations, no KV writes), so the true ceiling is
+slightly lower still. At 236 tok/s a layer visit has ~88 µs.
 
 ## 2. Vocabulary
 
@@ -86,20 +94,21 @@ src/
     graph.zig           CUDA graph capture / replay of a plan
     telemetry.zig       NVML: SM clock, temperature, VRAM, attached to every measurement
     watchdog.zig        VRAM limit + wall-clock timeout, raises the kernel abort word
+  quant/              Format enum + block geometry               (shared host/device)
   weights/
-    gguf.zig            parser (mmap), metadata, tensor directory
-    format.zig          Format enum + block layouts            (shared host/device)
-    bind.zig            description tensor slots ↔ file tensors; shape/format/companion checks
+    gguf.zig            header parser, digest, check of a file against a profile
     upload.zig          host → device, optional lossless repack
   model/              description format, pure comptime, no GPU code (shared host/device)
-    desc.zig            Desc, Program nodes, block interface, slots
-    schedule.zig        Program → visits, variants, slot numbering
-    budget.zig          VRAM and bytes-per-token from a description (the ceiling)
+    desc.zig            Desc, program nodes, Block, tensor/state slots, registers
+    schedule.zig        program → visits, state slots, reference slot numbering
+    profile.zig         quantisation profile schema (§4.3)
+    resolve.zig         description × profile → bound model; every mismatch is a build error
+    budget.zig          VRAM and bytes-per-token of a bound model (the ceiling)
   models/             one file per model: inkling2_mini.zig, later qwen….zig
     profiles/           generated quantisation profiles (.zon), one per GGUF file (§4.3)
-  blocks/             block kinds: op list (spec) + fused phase lists  (shared host/device)
-    embed.zig head.zig norm.zig resmix.zig attention.zig shortconv.zig moe.zig
-    inkling/layer.zig inkling/loopctrl.zig   dense/layer.zig (later)
+  blocks/             block kinds: declarations, then op list (spec) + fused phases  (shared)
+    inkling/            Embed, Layer, PassBoundary, Head
+    dense/ (later)
   kernels/            device code only
     root.zig            compilation root: exports every entry point of the selected models
     abi.zig             extern structs seen by both sides: Visit, StepState, Doorbell
@@ -123,15 +132,16 @@ tools/                reference dump driver (llama-eval-callback), nsys kernel c
 Dependency rules:
 
 - `cuda ← gpu ← engine ← {main, server, bench, validate}`. `model` depends on
-  nothing. `blocks` depends on `model`, `weights/format`, `kernels/prim`,
-  `kernels/abi`.
+  nothing. `blocks` depends on `model`, `quant`, `kernels/prim`, `kernels/abi`.
+  `build.zig` declares one Zig module per directory with its allowed imports,
+  so a forbidden dependency does not compile.
 - **Model-specific code lives only in `models/` and in model-family blocks**
   (`blocks/inkling/`). `engine`, `kernels/exec`, `kernels/mega`, `gpu` never
   name a model. A grep for "inkling" outside those two places must be empty.
-- Code shared between host and device (`model`, `blocks`, `weights/format`,
+- Code shared between host and device (`quant`, `model`, `blocks`, `models`,
   `kernels/abi`, `kernels/prim`) uses no allocator, no `std.fs`, no OS.
 - Who writes what (from CLAUDE.md): `blocks`, `kernels`, `model`, `engine/plan`,
-  the device layouts in `weights/format` are main-thread work. `cuda`, `gguf`,
+  the device layouts in `quant` are main-thread work. `cuda`, `gguf`,
   `telemetry`, `text`, `sample` (CPU), `server`, `tools`, the dump reader and
   bench plumbing are delegable, each with a pass/fail check from `validate`.
 
@@ -242,7 +252,7 @@ read-before-write, every tensor name pattern well-formed, VRAM for
 
 ### 4.3 Quantisation formats
 
-Three separate notions, kept apart in `weights/format.zig`:
+Three separate notions, kept apart:
 
 1. **File format**: the GGUF type of a tensor. Discovered at load.
 2. **Accepted set**: what a tensor slot's kernels can consume. Comptime.
@@ -535,7 +545,9 @@ table wins; a blank answer means the proposal stands until challenged.
 Decisions 2 and 5 interact: with formats pinned per tensor, layer variants
 multiply (formats change almost per physical layer in this file), so the
 table-driven and per-visit megakernel shapes end up closer in code size than
-the "~9 variants" count of §4.2 suggests. The general rule taken from these two
+the "~9 variants" count of §4.2 suggests: bound to the IQ4_XS file, the 53
+visits fall into 21 code variants (computed, `zig build run -- budget`), so
+per-visit specialisation is ~2.5× the code, not ~5×. The general rule taken from these two
 answers: when comptime specialisation and run-time generality conflict,
 specialise.
 
@@ -544,9 +556,9 @@ specialise.
 - `docs/models/inkling-2-mini.md` described the GGUF as "experts NVFP4 as
   shipped, 126 other tensors Q8_0". The header shows otherwise (fact 3, §1);
   the model doc was corrected on 2026-11-22.
-- The "~3 GB per token" ceiling there does not match the hand estimate here
-  (~3.9 GB at short context). One of the two is wrong; `model/budget` should
-  settle it. The model doc now flags the figure as to be recomputed.
+- The "~3 GB per token, ~300 tok/s" ceiling there was too optimistic:
+  `model/budget` computes 3.97 GB and 236 tok/s at context 1024 (§1). The
+  model doc carries the computed table since 2026-11-22.
 - Possible upstream issue [ref]: llama.cpp's Inkling graph calls the dense
   matmul without the per-tensor scale argument, so a dense `.scale` tensor
   would be loaded and ignored. This file has none; irrelevant today.

@@ -19,11 +19,18 @@ token, each surrounded by many small element-wise operations. llama.cpp launches
 | llama.cpp b12611 (T=0 / T=1) | 53 / 50 |
 | llama.cpp at 21k / 84k context | 45 / 36 |
 
-The "~3 GB read per token" behind the ceiling is to be recomputed: a hand
-estimate from the GGUF tensor table gives ~3.9 GB at short context (ceiling
-~240 tok/s), plus 32 KiB per context token for the global KV slots. Neither
-figure is measured; `model/budget` will compute it from the description (see
-`docs/design/architecture.md`).
+The first two rows were the starting assumption and are superseded: computed
+from the model description bound to the default GGUF (`zig build run -- budget`,
+weight and KV reads only, f16 KV, one row), the ceiling is
+
+| Context | Read per token | Ceiling at 936 GB/s |
+|---|---|---|
+| 1024 | 3.97 GB | 236 tok/s |
+| 21 000 | 4.62 GB | 202 tok/s |
+| 84 000 | 6.69 GB | 140 tok/s |
+
+The 8 global KV slots cost 32 KiB per context token, which is why throughput
+falls with context. Report results as a fraction of the row for their context.
 
 Raw measurements: `~/dev/inference/llamacpp/docs/mesures/ab-inkling.jsonl`.
 Speculation pays well here: on llama.cpp, verifying 4 tokens costs 1.6x one.

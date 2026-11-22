@@ -1,0 +1,334 @@
+//! Binds a model description to a quantisation profile, at comptime.
+//!
+//! This is where "silent numerical bug" classes are turned into build errors:
+//! a tensor the description needs but the file lacks, a format no kernel
+//! accepts, a shape that differs, a companion scale that is missing, and a
+//! tensor of the file that no block consumes (a forgotten operation).
+
+const std = @import("std");
+const quant = @import("quant");
+const desc = @import("desc.zig");
+const schedule = @import("schedule.zig");
+const profile = @import("profile.zig");
+
+/// Why a description and a profile do not match.
+pub const Code = enum {
+    arch_mismatch,
+    missing_tensor,
+    format_not_accepted,
+    shape_mismatch,
+    size_mismatch,
+    missing_companion,
+    unexpected_companion,
+    companion_mismatch,
+    unused_tensor,
+};
+
+/// A mismatch, with a message that names the tensor and the visit.
+pub const Failure = struct {
+    code: Code,
+    message: []const u8,
+};
+
+/// A tensor slot with the file tensor that fills it.
+pub const BoundTensor = struct {
+    slot: desc.TensorSlot,
+    tensor: profile.Tensor,
+    /// Parallel to `slot.companions`; null where the format does not need one.
+    companions: []const ?profile.Tensor,
+};
+
+/// A visit with its tensors resolved.
+pub const BoundVisit = struct {
+    visit: schedule.Visit,
+    tensors: []const BoundTensor,
+    /// Index of the code variant: visits with the same block type and the same
+    /// tensor formats share generated code.
+    variant: u32,
+};
+
+/// A model bound to one weights file.
+pub const Bound = struct {
+    model: desc.Desc,
+    prof: profile.Profile,
+    visits: []const BoundVisit,
+    variant_count: u32,
+    /// Bytes of all file tensors consumed by the model (each counted once).
+    weight_bytes: u64,
+};
+
+/// Outcome of `check`.
+pub const Result = union(enum) {
+    bound: Bound,
+    failure: Failure,
+};
+
+/// Options of `check` and `resolve`.
+pub const Options = struct {
+    /// File tensors the model deliberately does not consume.
+    ignore: []const []const u8 = &.{},
+};
+
+/// Binds `model` to `prof`, or stops the build with the mismatch.
+pub fn resolve(comptime model: desc.Desc, comptime prof: profile.Profile, comptime options: Options) Bound {
+    return switch (comptime check(model, prof, options)) {
+        .bound => |bound| bound,
+        .failure => |failure| @compileError(model.name ++ " does not match profile of " ++ prof.file ++ ": " ++ failure.message),
+    };
+}
+
+/// Binds `model` to `prof`. Comptime only; returns the first mismatch instead
+/// of failing the build, so that mismatches can be unit-tested.
+pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime options: Options) Result {
+    comptime {
+        // Sorting 744 names and ~2000 binary searches for the first target.
+        @setEvalBranchQuota(20_000_000);
+
+        if (!std.mem.eql(u8, model.arch, prof.arch)) return fail(.arch_mismatch, "description is for arch '{s}', file is '{s}'", .{ model.arch, prof.arch });
+
+        const index = Index.init(prof);
+        var used: [prof.tensors.len]bool = @splat(false);
+        var bound: []const BoundVisit = &.{};
+        var variants: []const BoundVisit = &.{};
+
+        for (schedule.flatten(model), 0..) |visit, visit_idx| {
+            var tensors: []const BoundTensor = &.{};
+            for (visit.block.tensors) |slot| {
+                const name = desc.expandName(slot.name, visit.layer);
+                // Only formatted on the error paths: formatting at comptime is slow.
+                const where: Where = .{ .name = name, .kind = visit.block.kind, .field = slot.field, .visit = visit_idx };
+                const pos = index.find(prof, name) orelse return fail(.missing_tensor, "tensor {s} is not in the file", .{where.text()});
+                const tensor = prof.tensors[pos];
+                used[pos] = true;
+                if (std.mem.findScalar(quant.Format, slot.accept, tensor.format) == null) {
+                    return fail(.format_not_accepted, "tensor {s} is {s}, which the block does not accept", .{ where.text(), @tagName(tensor.format) });
+                }
+                if (!std.mem.eql(u64, slot.shape, tensor.shape)) {
+                    return fail(.shape_mismatch, "tensor {s} has shape {any}, expected {any}", .{ where.text(), tensor.shape, slot.shape });
+                }
+                if (tensor.bytes != tensor.format.bytesFor(tensor.elems())) {
+                    return fail(.size_mismatch, "tensor {s} is {d} bytes, {s} of that shape takes {d}", .{ where.text(), tensor.bytes, @tagName(tensor.format), tensor.format.bytesFor(tensor.elems()) });
+                }
+
+                var companions: []const ?profile.Tensor = &.{};
+                for (slot.companions) |comp| {
+                    const comp_name = desc.expandName(comp.name, visit.layer);
+                    const needed = std.mem.findScalar(quant.Format, comp.required_for, tensor.format) != null;
+                    const found = index.find(prof, comp_name);
+                    if (needed) {
+                        const comp_pos = found orelse return fail(.missing_companion, "tensor {s} is {s} and needs companion '{s}', which is not in the file", .{ where.text(), @tagName(tensor.format), comp_name });
+                        const have = prof.tensors[comp_pos];
+                        used[comp_pos] = true;
+                        if (have.format != comp.format or !std.mem.eql(u64, have.shape, comp.shape)) {
+                            return fail(.companion_mismatch, "companion '{s}' is {s} {any}, expected {s} {any}", .{ comp_name, @tagName(have.format), have.shape, @tagName(comp.format), comp.shape });
+                        }
+                        companions = companions ++ [_]?profile.Tensor{have};
+                    } else {
+                        // A scale nobody applies is the #32704 bug seen from the other side.
+                        if (found != null) return fail(.unexpected_companion, "file has companion '{s}' but tensor {s} is {s}, which does not use it", .{ comp_name, where.text(), @tagName(tensor.format) });
+                        companions = companions ++ [_]?profile.Tensor{null};
+                    }
+                }
+                tensors = tensors ++ [_]BoundTensor{.{ .slot = slot, .tensor = tensor, .companions = companions }};
+            }
+
+            var variant: u32 = variants.len;
+            for (variants, 0..) |other, other_idx| {
+                if (sameVariant(other, visit, tensors)) {
+                    variant = other_idx;
+                    break;
+                }
+            }
+            const entry: BoundVisit = .{ .visit = visit, .tensors = tensors, .variant = variant };
+            if (variant == variants.len) variants = variants ++ [_]BoundVisit{entry};
+            bound = bound ++ [_]BoundVisit{entry};
+        }
+
+        var weight_bytes: u64 = 0;
+        for (prof.tensors, used) |tensor, was_used| {
+            if (was_used) {
+                weight_bytes += tensor.bytes;
+                continue;
+            }
+            var ignored = false;
+            for (options.ignore) |name| ignored = ignored or std.mem.eql(u8, name, tensor.name);
+            if (!ignored) return fail(.unused_tensor, "file tensor '{s}' is not consumed by any block", .{tensor.name});
+        }
+
+        return .{ .bound = .{
+            .model = model,
+            .prof = prof,
+            .visits = bound,
+            .variant_count = variants.len,
+            .weight_bytes = weight_bytes,
+        } };
+    }
+}
+
+const Where = struct {
+    name: []const u8,
+    kind: []const u8,
+    field: []const u8,
+    visit: usize,
+
+    fn text(comptime self: Where) []const u8 {
+        return std.fmt.comptimePrint("'{s}' ({s}.{s}, visit {d})", .{ self.name, self.kind, self.field, self.visit });
+    }
+};
+
+fn fail(comptime code: Code, comptime fmt: []const u8, comptime args: anytype) Result {
+    return .{ .failure = .{ .code = code, .message = std.fmt.comptimePrint(fmt, args) } };
+}
+
+fn sameVariant(comptime other: BoundVisit, comptime visit: schedule.Visit, comptime tensors: []const BoundTensor) bool {
+    if (other.visit.block.Impl != visit.block.Impl) return false;
+    // Same block type implies the same slots; only formats can differ.
+    for (other.tensors, tensors) |lhs, rhs| {
+        if (lhs.tensor.format != rhs.tensor.format) return false;
+    }
+    return true;
+}
+
+/// Tensor positions sorted by name, for binary search at comptime.
+const Index = struct {
+    order: []const u32,
+
+    fn init(comptime prof: profile.Profile) Index {
+        var order: [prof.tensors.len]u32 = undefined;
+        for (&order, 0..) |*slot, pos| slot.* = pos;
+        std.mem.sort(u32, &order, prof, struct {
+            fn lessThan(ctx: profile.Profile, lhs: u32, rhs: u32) bool {
+                return std.mem.order(u8, ctx.tensors[lhs].name, ctx.tensors[rhs].name) == .lt;
+            }
+        }.lessThan);
+        const frozen = order;
+        return .{ .order = &frozen };
+    }
+
+    fn find(comptime self: Index, comptime prof: profile.Profile, comptime name: []const u8) ?u32 {
+        var low: usize = 0;
+        var high: usize = self.order.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            switch (std.mem.order(u8, prof.tensors[self.order[mid]].name, name)) {
+                .eq => return self.order[mid],
+                .lt => low = mid + 1,
+                .gt => high = mid,
+            }
+        }
+        return null;
+    }
+};
+
+const toy = @import("toy.zig");
+const toy_profile: profile.Profile = @import("testdata/toy.zon");
+
+test "resolve: toy model binds to its profile" {
+    const bound = comptime resolve(toy.model, toy_profile, .{ .ignore = &.{"extra.weight"} });
+    try std.testing.expectEqual(@as(usize, 11), bound.visits.len);
+
+    // Layer 2 is visited twice with the same file tensors.
+    const first = bound.visits[4];
+    const again = bound.visits[7];
+    try std.testing.expectEqualStrings("blk.2.w.weight", first.tensors[0].tensor.name);
+    try std.testing.expectEqualStrings("blk.2.w.weight", again.tensors[0].tensor.name);
+    try std.testing.expectEqual(first.tensors[0].tensor.offset, again.tensors[0].tensor.offset);
+
+    // NVFP4 experts carry their scale on every visit; Q8_0 experts carry none.
+    try std.testing.expect(first.tensors[1].tensor.format == .nvfp4);
+    try std.testing.expect(first.tensors[1].companions[0] != null);
+    try std.testing.expect(again.tensors[1].companions[0] != null);
+    const requantised = bound.visits[9];
+    try std.testing.expect(requantised.tensors[1].tensor.format == .q8_0);
+    try std.testing.expect(requantised.tensors[1].companions[0] == null);
+
+    // Variants: embed, layer(nvfp4), layer(f32 mat), boundary x2, layer+ctrl, layer(q8 experts), head.
+    try std.testing.expectEqual(@as(u32, 8), bound.variant_count);
+    try std.testing.expectEqual(bound.visits[1].variant, bound.visits[4].variant);
+    try std.testing.expect(bound.visits[1].variant != bound.visits[2].variant);
+
+    var total: u64 = 0;
+    for (toy_profile.tensors) |tensor| {
+        if (!std.mem.eql(u8, tensor.name, "extra.weight")) total += tensor.bytes;
+    }
+    try std.testing.expectEqual(total, bound.weight_bytes);
+}
+
+fn mutated(comptime edit: fn (*[toy_profile.tensors.len]profile.Tensor) void) profile.Profile {
+    var tensors: [toy_profile.tensors.len]profile.Tensor = toy_profile.tensors[0..].*;
+    edit(&tensors);
+    const frozen = tensors;
+    var prof = toy_profile;
+    prof.tensors = &frozen;
+    return prof;
+}
+
+fn position(comptime name: []const u8) usize {
+    for (toy_profile.tensors, 0..) |tensor, pos| {
+        if (std.mem.eql(u8, tensor.name, name)) return pos;
+    }
+    @compileError("no such toy tensor: " ++ name);
+}
+
+fn expectFailure(comptime code: Code, comptime prof: profile.Profile, comptime options: Options) !void {
+    const result = comptime check(toy.model, prof, options);
+    switch (result) {
+        .bound => return error.TestExpectedFailure,
+        .failure => |failure| try std.testing.expectEqual(code, failure.code),
+    }
+}
+
+test "resolve: every mismatch class is caught" {
+    try expectFailure(.arch_mismatch, comptime blk: {
+        var prof = toy_profile;
+        prof.arch = "other";
+        break :blk prof;
+    }, .{});
+
+    try expectFailure(.missing_tensor, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("blk.3.w.weight")].name = "blk.3.renamed.weight";
+        }
+    }.edit), .{ .ignore = &.{"blk.3.renamed.weight"} });
+
+    try expectFailure(.format_not_accepted, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("blk.0.w.weight")].format = .q6_k;
+        }
+    }.edit), .{});
+
+    try expectFailure(.shape_mismatch, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("blk.0.w.weight")].shape = &.{ 64, 32 };
+        }
+    }.edit), .{});
+
+    try expectFailure(.size_mismatch, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("blk.0.w.weight")].bytes -= 34;
+        }
+    }.edit), .{});
+
+    // The #32704 class: an NVFP4 expert tensor whose per-expert scale is gone.
+    try expectFailure(.missing_companion, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("blk.2.exps.scale")].name = "blk.2.exps.lost";
+        }
+    }.edit), .{ .ignore = &.{"blk.2.exps.lost"} });
+
+    try expectFailure(.companion_mismatch, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("blk.2.exps.scale")].shape = &.{8};
+            tensors[position("blk.2.exps.scale")].bytes = 32;
+        }
+    }.edit), .{});
+
+    // ...and the reverse: a scale in the file that the kernels would not apply.
+    try expectFailure(.unexpected_companion, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("extra.weight")].name = "blk.4.exps.scale";
+        }
+    }.edit), .{});
+
+    try expectFailure(.unused_tensor, toy_profile, .{ .ignore = &.{} });
+}

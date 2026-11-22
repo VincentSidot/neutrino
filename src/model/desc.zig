@@ -1,0 +1,171 @@
+//! Comptime description of a model: registers and a program of block instances.
+//!
+//! A description is independent of any weights file: tensor slots declare the
+//! formats their kernels accept, and a quantisation profile (`profile.zig`)
+//! pins one format per tensor later (`resolve.zig`).
+//!
+//! Everything here is comptime-only data. See `docs/design/architecture.md` §4.
+
+const std = @import("std");
+const quant = @import("quant");
+
+/// How much of a tensor one token row reads during a decode step. Feeds the
+/// bandwidth ceiling (`budget.zig`); it does not affect execution.
+pub const Traffic = union(enum) {
+    /// Every element is read.
+    all,
+    /// Only this many slices along the outermost dimension are read: top-k
+    /// experts of an expert tensor, one row of an embedding table.
+    outer: u64,
+    /// Not read during decode.
+    none,
+};
+
+/// A tensor that must accompany another one for some formats.
+///
+/// Exists because of llama.cpp PR #32704: NVFP4 expert tensors carry a second,
+/// per-expert scale in a separate tensor, and losing it on some visits gives
+/// plausible garbage with no error. Declaring it here makes its absence a
+/// build error.
+pub const Companion = struct {
+    /// Field name used by kernels, e.g. `gate_up_scale`.
+    field: []const u8,
+    /// File name pattern, same placeholders as `TensorSlot.name`.
+    name: []const u8,
+    shape: []const u64,
+    format: quant.Format,
+    /// Formats of the main tensor that require this companion. For any other
+    /// format the companion must be absent from the file.
+    required_for: []const quant.Format,
+};
+
+/// A weight tensor a block needs. Bound to a physical layer, so visits of the
+/// same layer share it.
+pub const TensorSlot = struct {
+    /// Field name used by kernels, e.g. `attn_q`.
+    field: []const u8,
+    /// File name pattern. `{l}` is replaced by the physical layer index.
+    name: []const u8,
+    /// Shape in file order (ggml order: innermost dimension first).
+    shape: []const u64,
+    /// Formats the block's kernels can consume.
+    accept: []const quant.Format,
+    companions: []const Companion = &.{},
+    traffic: Traffic = .all,
+};
+
+/// Kind and geometry of a buffer that persists across tokens.
+pub const StateKind = union(enum) {
+    /// Sliding-window K and V: a ring of `window` positions (plus row slack).
+    kv_ring: struct { heads: u32, head_dim: u32, window: u32 },
+    /// Global-attention K and V: one entry per context position.
+    kv_full: struct { heads: u32, head_dim: u32 },
+    /// Last `lags` inputs of a short convolution, F32.
+    shift: struct { lags: u32, channels: u32 },
+    /// Opaque F32 state of a recurrent block.
+    recurrent: struct { elems: u64 },
+};
+
+/// A persistent buffer a block needs. Bound to a visit: two visits of the same
+/// physical layer do not share it.
+pub const StateSlot = struct {
+    field: []const u8,
+    kind: StateKind,
+};
+
+/// Named activation buffer that lives for one token step.
+pub const Register = struct {
+    name: []const u8,
+    /// Elements per entry, per token row.
+    width: u32,
+    /// Number of entries; more than one makes it a stack of vectors.
+    depth: u32 = 1,
+};
+
+/// One block variant, type-erased so that a program can hold different kinds.
+pub const Block = struct {
+    /// The instantiated block type. Its identity is the identity of the
+    /// variant (Zig memoises generic instantiations), and it is where ops and
+    /// phases will live.
+    Impl: type,
+    /// Human-readable kind, e.g. `inkling.Layer`.
+    kind: []const u8,
+    tensors: []const TensorSlot,
+    state: []const StateSlot,
+    /// Registers read before being written by this block.
+    reads: []const []const u8,
+    /// Registers written by this block.
+    writes: []const []const u8,
+
+    /// Erases a block type. `Impl` must declare `kind`; `tensors`, `state`,
+    /// `reads` and `writes` default to empty.
+    pub fn of(comptime Impl: type) Block {
+        return .{
+            .Impl = Impl,
+            .kind = Impl.kind,
+            .tensors = if (@hasDecl(Impl, "tensors")) Impl.tensors else &.{},
+            .state = if (@hasDecl(Impl, "state")) Impl.state else &.{},
+            .reads = if (@hasDecl(Impl, "reads")) Impl.reads else &.{},
+            .writes = if (@hasDecl(Impl, "writes")) Impl.writes else &.{},
+        };
+    }
+};
+
+/// A range of physical layers, each instantiating a block chosen by `make`.
+pub const Layers = struct {
+    /// First physical layer.
+    from: u32,
+    /// One past the last physical layer.
+    end: u32,
+    /// Block of physical layer `layer` on loop pass `pass` (0 outside loops).
+    make: fn (layer: u32, pass: u32) Block,
+};
+
+/// Repeats `each` `times` times. Weights are bound by layer, so they are
+/// shared between passes; state is bound by visit, so it is not.
+pub const Loop = struct {
+    times: u32,
+    each: []const Node,
+};
+
+/// Program node.
+pub const Node = union(enum) {
+    /// One block instance, not tied to a physical layer.
+    block: Block,
+    /// One block instance whose variant depends on the loop pass.
+    per_pass: fn (pass: u32) Block,
+    layers: Layers,
+    loop: Loop,
+};
+
+/// A model.
+pub const Desc = struct {
+    name: []const u8,
+    /// `general.architecture` expected in the weights file.
+    arch: []const u8,
+    registers: []const Register,
+    program: []const Node,
+    /// Slot index the numerical reference gives to `(layer, pass)`, used to
+    /// match its dumps. Null when the reference numbers visits in order.
+    refSlot: ?fn (layer: u32, pass: u32) u32 = null,
+
+    /// Looks a register up by name.
+    pub fn register(comptime self: Desc, comptime name: []const u8) ?Register {
+        for (self.registers) |reg| {
+            if (std.mem.eql(u8, reg.name, name)) return reg;
+        }
+        return null;
+    }
+};
+
+/// Replaces `{l}` in a tensor name pattern. A pattern with `{l}` needs a layer.
+pub fn expandName(comptime pattern: []const u8, comptime layer: ?u32) []const u8 {
+    const pos = std.mem.find(u8, pattern, "{l}") orelse return pattern;
+    const idx = layer orelse @compileError("tensor name '" ++ pattern ++ "' needs a layer, but its block is not in a layer range");
+    return pattern[0..pos] ++ std.fmt.comptimePrint("{d}", .{idx}) ++ pattern[pos + 3 ..];
+}
+
+test "expandName" {
+    try std.testing.expectEqualStrings("blk.17.attn_q.weight", comptime expandName("blk.{l}.attn_q.weight", 17));
+    try std.testing.expectEqualStrings("output.weight", comptime expandName("output.weight", null));
+}

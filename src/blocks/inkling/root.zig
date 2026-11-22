@@ -57,11 +57,13 @@ pub const LayerConfig = struct {
     control: bool,
 };
 
+/// The expert products of the mixture of experts.
+pub const moe = @import("moe.zig");
+/// Runs only the expert products of one layer.
+pub const ExpertProbe = moe.ExpertProbe;
+
 /// Formats the dense GEMV kernels are planned for.
 const dense: []const quant.Format = &.{ .q8_0, .q6_k, .q5_k };
-/// Formats the expert kernels are planned for: NVFP4 as shipped, and what the
-/// GGUF requantises the last layers to.
-const expert: []const quant.Format = &.{ .nvfp4, .q5_k, .q4_k, .iq4_xs, .q5_0, .iq4_nl };
 const float32: []const quant.Format = &.{.f32};
 const brain16: []const quant.Format = &.{.bf16};
 
@@ -153,8 +155,8 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             vec("ffn_gate_inp", "blk.{l}.ffn_gate_inp.weight", &.{ width, dims.n_expert }),
             vec("exp_probs_b", "blk.{l}.exp_probs_b.bias", &.{dims.n_expert}),
             // Gate and up projections share one tensor: 2 x d_ff rows per expert.
-            experts("ffn_gate_up_exps", &.{ width, 2 * dims.d_ff, dims.n_expert }),
-            experts("ffn_down_exps", &.{ dims.d_ff, width, dims.n_expert }),
+            moe.slot(dims, "ffn_gate_up_exps", &.{ width, 2 * dims.d_ff, dims.n_expert }),
+            moe.slot(dims, "ffn_down_exps", &.{ dims.d_ff, width, dims.n_expert }),
             vec("ffn_post_conv", "blk.{l}.ffn_post_conv.weight", &.{ dims.conv_taps, width }),
         };
 
@@ -189,23 +191,6 @@ pub fn Layer(comptime cfg: LayerConfig) type {
                 vec("loop_" ++ target ++ "_ctrl_down", prefix ++ "down.weight", &.{ 2 * width, dims.ctrl_rank }),
                 vec("loop_" ++ target ++ "_ctrl_gain", prefix ++ "gain.weight", &.{ dims.ctrl_rank, width }),
                 vec("loop_" ++ target ++ "_ctrl_forget", prefix ++ "forget.weight", &.{ dims.ctrl_rank, width }),
-            };
-        }
-
-        fn experts(comptime field: []const u8, comptime shape: []const u64) desc.TensorSlot {
-            return .{
-                .field = field,
-                .name = "blk.{l}." ++ field ++ ".weight",
-                .shape = shape,
-                .accept = expert,
-                .traffic = .{ .outer = dims.top_k },
-                .companions = &.{.{
-                    .field = field ++ "_scale",
-                    .name = "blk.{l}." ++ field ++ ".scale",
-                    .shape = &.{dims.n_expert},
-                    .format = .f32,
-                    .required_for = &.{.nvfp4},
-                }},
             };
         }
     };

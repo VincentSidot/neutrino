@@ -220,6 +220,34 @@ pub fn build(b: *std.Build) void {
     // The GPU tests must keep compiling even where they cannot run.
     test_step.dependOn(&levels_test.step);
 
+    // `test-ref` needs the model file, the reference dumps and the GPU.
+    const home = b.graph.environ_map.get("HOME") orelse "";
+    const ref_options = b.addOptions();
+    ref_options.addOption([]const u8, "model_path", b.option([]const u8, "model", "Weights file for test-ref") orelse
+        b.fmt("{s}/.local/share/llamacpp-models/inkling-2-mini-UD-IQ4_XS.gguf", .{home}));
+    ref_options.addOption([]const u8, "ref_dir", b.option([]const u8, "ref", "Reference dumps for test-ref") orelse
+        b.fmt("{s}/.local/share/neutrino/ref/inkling2_mini_ud_iq4_xs", .{home}));
+    const ref_mod = b.createModule(.{
+        .root_source_file = b.path("tests/ref_experts.zig"),
+        .target = target,
+        // The CPU twin runs tens of millions of multiply-adds per position.
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "engine", .module = engine_mod },
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "validate", .module = validate_mod },
+            .{ .name = "runtime", .module = runtime.module(b, &cache) },
+            .{ .name = "models", .module = models.module(b, &cache) },
+        },
+    });
+    ref_mod.addOptions("ref_options", ref_options);
+    ref_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
+    const ref_test = b.addTest(.{ .name = "ref-experts", .root_module = ref_mod });
+    const test_ref_step = b.step("test-ref", "Run tests against the real weights and the reference dumps (GPU)");
+    test_ref_step.dependOn(&b.addRunArtifact(ref_test).step);
+    test_step.dependOn(&ref_test.step);
+
     // ---- Formatting and lint ---------------------------------------------------
     // `zig build fmt` rewrites the sources in place; `zig build lint` only
     // reports (formatting is checked there by the `require_fmt` rule).

@@ -1,0 +1,88 @@
+//! CPU twin: runs the phases of a model on the host, on host memory laid out
+//! exactly like the device's. Same phase code, same visit table, same plans.
+//!
+//! It checks arithmetic, indexing and the plans without a GPU. It cannot see
+//! races or barrier bugs, and it is the same code as the kernels, so it is not
+//! an independent reference.
+
+const std = @import("std");
+const abi = @import("abi.zig");
+const exec = @import("exec.zig");
+const layout = @import("layout.zig");
+
+/// A model instance on the host. `Model` is a `layout.Layout`.
+pub fn Engine(comptime Model: type) type {
+    return struct {
+        gpa: std.mem.Allocator,
+        weights: []align(layout.buffer_align) u8,
+        state: []align(layout.buffer_align) u8,
+        registers: []align(layout.buffer_align) u8,
+        visits: [Model.visit_count]Model.Visit,
+        step: abi.Step,
+        ctx: abi.Ctx,
+
+        const Self = @This();
+        const alignment: std.mem.Alignment = .fromByteUnits(layout.buffer_align);
+
+        /// Allocates the arenas and copies `weights` (the data section of the
+        /// weights file) in. Heap-allocated: the tables hold its addresses.
+        pub fn create(gpa: std.mem.Allocator, weights: []const u8) std.mem.Allocator.Error!*Self {
+            std.debug.assert(weights.len <= Model.weights_bytes);
+            const self = try gpa.create(Self);
+            errdefer gpa.destroy(self);
+            self.gpa = gpa;
+            self.weights = try gpa.alignedAlloc(u8, alignment, Model.weights_bytes);
+            errdefer gpa.free(self.weights);
+            self.state = try gpa.alignedAlloc(u8, alignment, Model.state_bytes);
+            errdefer gpa.free(self.state);
+            self.registers = try gpa.alignedAlloc(u8, alignment, Model.registers_bytes);
+
+            @memset(self.weights, 0);
+            @memcpy(self.weights[0..weights.len], weights);
+            Model.fill(&self.visits, @intFromPtr(self.weights.ptr), @intFromPtr(self.state.ptr));
+            self.ctx = .{
+                .visits = @intFromPtr(&self.visits),
+                .step = @intFromPtr(&self.step),
+                .registers = @intFromPtr(self.registers.ptr),
+            };
+            self.reset();
+            return self;
+        }
+
+        /// Frees everything.
+        pub fn destroy(self: *Self) void {
+            const gpa = self.gpa;
+            gpa.free(self.weights);
+            gpa.free(self.state);
+            gpa.free(self.registers);
+            gpa.destroy(self);
+        }
+
+        /// Back to position 0 with empty state.
+        pub fn reset(self: *Self) void {
+            @memset(self.state, 0);
+            @memset(self.registers, 0);
+            self.step = .{};
+        }
+
+        /// Runs one token step at `level`, each phase by `thread_count`
+        /// emulated threads.
+        pub fn run(self: *Self, comptime level: layout.Level, thread_count: u32) void {
+            inline for (comptime Model.launches(level)) |launch| {
+                const kernel = Model.kernels[launch.kernel];
+                const binding: layout.Binding(Model, kernel.variant) = .{ .ctx = &self.ctx, .visit = &self.visits[launch.visit] };
+                var thread_index: u32 = 0;
+                while (thread_index < thread_count) : (thread_index += 1) {
+                    kernel.phase.run(exec.Thread{ .index = thread_index, .count = thread_count }, binding);
+                }
+            }
+        }
+
+        /// Row 0 of a register.
+        pub fn register(self: *Self, comptime name: []const u8) []f32 {
+            const info = comptime Model.register(name);
+            const bytes: []align(4) u8 = @alignCast(self.registers[info.offset..][0..info.row_bytes]);
+            return std.mem.bytesAsSlice(f32, bytes);
+        }
+    };
+}

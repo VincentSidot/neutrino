@@ -5,6 +5,13 @@
 /// Blocks of the Inkling 2 family (looped MoE, arch `inkling2_loop`).
 pub const inkling = @import("inkling/root.zig");
 
+/// Blocks that belong to no model family.
+pub const common = @import("common.zig");
+/// A toy family with real kernels, used to prove and measure the engine.
+pub const toy = @import("toy.zig");
+
 test {
     _ = inkling;
+    _ = common;
+    _ = toy;
 }

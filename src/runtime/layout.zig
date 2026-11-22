@@ -1,0 +1,326 @@
+//! Everything the host and the kernels must agree on for one bound model:
+//! the shape of the visit table, where registers and state live, which kernels
+//! exist and in which order they run at each fusion level.
+//!
+//! Computed once at comptime from the bound model; both compilations import
+//! this file, so they cannot disagree.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const quant = @import("quant");
+const model = @import("model");
+const abi = @import("abi.zig");
+
+/// Which implementation of the blocks a plan uses.
+pub const Level = enum {
+    /// One phase per op: the specification, every intermediate observable.
+    ops,
+    /// Hand-fused phases where a block provides them, its ops otherwise.
+    phases,
+};
+
+/// A kernel that runs one phase of one code variant on one visit.
+pub const Kernel = struct {
+    /// Exported symbol.
+    name: [:0]const u8,
+    variant: usize,
+    /// The list the phase comes from, and its index in it.
+    list: Level,
+    index: usize,
+    phase: model.desc.Phase,
+};
+
+/// One launch of a plan.
+pub const Launch = struct {
+    /// Index into `kernels`.
+    kernel: usize,
+    visit: usize,
+};
+
+/// Placement of a register in the register arena.
+pub const Register = struct {
+    name: []const u8,
+    /// Byte offset of row 0.
+    offset: u64,
+    /// Bytes of one token row (all entries of a stack).
+    row_bytes: u64,
+    /// Bytes of one entry of one row.
+    entry_bytes: u64,
+};
+
+/// Address space of everything a kernel reaches through the tables. On the
+/// device it must be spelled out: a pointer made from an integer is otherwise
+/// "generic", and the loads come out as `LD` (address-space check at run time)
+/// instead of `LDG`. On the host there is only one address space.
+pub const space: std.lang.AddressSpace = if (builtin.cpu.arch == .nvptx64) .global else .generic;
+
+/// Alignment of every device buffer and of every state slot: enough for
+/// 128-bit loads, and a whole number of 32-byte L2 sectors.
+pub const buffer_align = 256;
+
+/// The layout of `bound` sized for `limits`.
+pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget.Limits) type {
+    comptime {
+        @setEvalBranchQuota(20_000_000);
+
+        var first_visit: [bound.variant_count]usize = undefined;
+        var seen: [bound.variant_count]bool = @splat(false);
+        var most_tensors: usize = 0;
+        var most_state: usize = 0;
+        for (bound.visits, 0..) |entry, idx| {
+            if (!seen[entry.variant]) {
+                seen[entry.variant] = true;
+                first_visit[entry.variant] = idx;
+            }
+            var count: usize = 0;
+            for (entry.tensors) |item| count += 1 + item.companions.len;
+            most_tensors = @max(most_tensors, count);
+            most_state = @max(most_state, entry.visit.block.state.len);
+        }
+        const firsts = first_visit;
+
+        var regs: [bound.model.registers.len]Register = undefined;
+        var reg_bytes: u64 = 0;
+        for (bound.model.registers, 0..) |reg, idx| {
+            const entry_bytes = @as(u64, reg.width) * @sizeOf(f32);
+            const row_bytes = entry_bytes * reg.depth;
+            regs[idx] = .{ .name = reg.name, .offset = reg_bytes, .row_bytes = row_bytes, .entry_bytes = entry_bytes };
+            reg_bytes = std.mem.alignForward(u64, reg_bytes + row_bytes * limits.max_rows, buffer_align);
+        }
+        const reg_table = regs;
+
+        const state_width = @max(1, most_state);
+        var state_table: [bound.visits.len][state_width]u64 = @splat(@splat(0));
+        var state_total: u64 = 0;
+        for (bound.visits, 0..) |entry, idx| {
+            for (entry.visit.block.state, 0..) |slot, slot_idx| {
+                state_table[idx][slot_idx] = state_total;
+                state_total = std.mem.alignForward(u64, state_total + model.budget.stateBytes(slot.kind, limits), buffer_align);
+            }
+        }
+        const state_offsets = state_table;
+
+        var weights_extent: u64 = 0;
+        for (bound.prof.tensors) |tensor| weights_extent = @max(weights_extent, tensor.offset + tensor.bytes);
+
+        const prefix = symbolPrefix(bound.model.name);
+        var all_kernels: []const Kernel = &.{};
+        for (0..bound.variant_count) |variant| {
+            const block = bound.visits[firsts[variant]].visit.block;
+            for ([_]Level{ .ops, .phases }) |list| {
+                const phases: []const model.desc.Phase = switch (list) {
+                    .ops => block.ops,
+                    .phases => block.phases orelse continue,
+                };
+                for (phases, 0..) |phase, index| {
+                    all_kernels = all_kernels ++ [_]Kernel{.{
+                        .name = std.fmt.comptimePrint("{s}_v{d}_{c}{d}", .{ prefix, variant, @tagName(list)[0], index }),
+                        .variant = variant,
+                        .list = list,
+                        .index = index,
+                        .phase = phase,
+                    }};
+                }
+            }
+        }
+        const kernel_table = all_kernels;
+
+        return struct {
+            /// The model this layout is for.
+            pub const model_bound = bound;
+            /// The worst case its buffers are sized for.
+            pub const sized_for = limits;
+
+            /// Entries of the visit table.
+            pub const visit_count = bound.visits.len;
+            /// Distinct code variants.
+            pub const variant_count = bound.variant_count;
+            /// Device layout of one visit table entry.
+            pub const Visit = abi.Visit(most_tensors, most_state);
+
+            /// Bytes of the weights arena: the data section of the file, verbatim.
+            pub const weights_bytes = std.mem.alignForward(u64, weights_extent, buffer_align);
+            /// Bytes of the state arena.
+            pub const state_bytes = @max(buffer_align, state_total);
+            /// Bytes of the register arena.
+            pub const registers_bytes = @max(buffer_align, reg_bytes);
+            /// Bytes of device memory the model needs, weights included.
+            pub const device_bytes = weights_bytes + state_bytes + registers_bytes +
+                std.mem.alignForward(u64, @sizeOf(Visit) * visit_count, buffer_align) + 2 * buffer_align;
+
+            /// Every kernel of the model, megakernel excluded.
+            pub const kernels: []const Kernel = kernel_table;
+            /// Symbol of the megakernel.
+            pub const mega_name: [:0]const u8 = prefix ++ "_mega";
+            /// Grid barriers one megakernel step goes through: one per phase.
+            pub const barriers_per_step: u32 = launches(.phases).len;
+
+            /// The block of a variant.
+            pub fn blockOf(comptime variant: usize) model.desc.Block {
+                return bound.visits[firsts[variant]].visit.block;
+            }
+
+            /// The list a level uses for a variant: a block without hand-fused
+            /// phases runs its ops at every level.
+            pub fn listOf(comptime variant: usize, comptime level: Level) Level {
+                return if (level == .phases and blockOf(variant).phases != null) .phases else .ops;
+            }
+
+            /// The phases a level runs for a variant, in order.
+            pub fn phasesOf(comptime variant: usize, comptime level: Level) []const model.desc.Phase {
+                const block = blockOf(variant);
+                return switch (listOf(variant, level)) {
+                    .ops => block.ops,
+                    .phases => block.phases.?,
+                };
+            }
+
+            /// The launches of one token step at `level`, in order.
+            pub fn launches(comptime level: Level) []const Launch {
+                return comptime plan(level);
+            }
+
+            fn plan(comptime level: Level) []const Launch {
+                @setEvalBranchQuota(20_000_000);
+                var steps: []const Launch = &.{};
+                for (bound.visits, 0..) |entry, visit| {
+                    const list = listOf(entry.variant, level);
+                    for (0..phasesOf(entry.variant, level).len) |index| {
+                        steps = steps ++ [_]Launch{.{ .kernel = kernelIndex(entry.variant, list, index), .visit = visit }};
+                    }
+                }
+                const done = steps;
+                return done;
+            }
+
+            fn kernelIndex(comptime variant: usize, comptime list: Level, comptime index: usize) usize {
+                for (kernel_table, 0..) |kernel, pos| {
+                    if (kernel.variant == variant and kernel.list == list and kernel.index == index) return pos;
+                }
+                unreachable;
+            }
+
+            /// Position of a tensor (or companion) of a variant in `Visit.tensors`.
+            pub fn tensorIndex(comptime variant: usize, comptime field: []const u8) usize {
+                return findTensor(variant, field).index;
+            }
+
+            /// Pointer type of a tensor: typed for float formats, bytes otherwise.
+            pub fn TensorPtr(comptime variant: usize, comptime field: []const u8) type {
+                return switch (findTensor(variant, field).format) {
+                    .f32 => [*]addrspace(space) const f32,
+                    .f16 => [*]addrspace(space) const f16,
+                    else => [*]addrspace(space) const u8,
+                };
+            }
+
+            const Found = struct { index: usize, format: quant.Format };
+
+            fn findTensor(comptime variant: usize, comptime field: []const u8) Found {
+                comptime {
+                    var index: usize = 0;
+                    for (bound.visits[firsts[variant]].tensors) |item| {
+                        if (std.mem.eql(u8, item.slot.field, field)) return .{ .index = index, .format = item.tensor.format };
+                        index += 1;
+                        for (item.slot.companions) |comp| {
+                            if (std.mem.eql(u8, comp.field, field)) return .{ .index = index, .format = comp.format };
+                            index += 1;
+                        }
+                    }
+                    @compileError(blockOf(variant).kind ++ " has no tensor '" ++ field ++ "'");
+                }
+            }
+
+            /// Position of a state slot of a variant in `Visit.state`.
+            pub fn stateIndex(comptime variant: usize, comptime field: []const u8) usize {
+                for (blockOf(variant).state, 0..) |slot, index| {
+                    if (std.mem.eql(u8, slot.field, field)) return index;
+                }
+                @compileError(blockOf(variant).kind ++ " has no state '" ++ field ++ "'");
+            }
+
+            /// Placement of a register.
+            pub fn register(comptime name: []const u8) Register {
+                for (reg_table) |reg| {
+                    if (std.mem.eql(u8, reg.name, name)) return reg;
+                }
+                @compileError("model " ++ bound.model.name ++ " has no register '" ++ name ++ "'");
+            }
+
+            /// Writes the visit table for arenas at the given addresses. The
+            /// same code fills a table of device addresses for the GPU and of
+            /// host addresses for the CPU twin.
+            pub fn fill(table: *[visit_count]Visit, weights_base: u64, state_base: u64) void {
+                inline for (bound.visits, 0..) |entry, idx| {
+                    var visit: Visit = std.mem.zeroes(Visit);
+                    visit.variant = entry.variant;
+                    visit.pass = entry.visit.pass;
+                    visit.layer = entry.visit.layer orelse abi.no_layer;
+                    comptime var slot: usize = 0;
+                    inline for (entry.tensors) |item| {
+                        visit.tensors[slot] = weights_base + item.tensor.offset;
+                        slot += 1;
+                        inline for (item.companions) |maybe| {
+                            visit.tensors[slot] = if (maybe) |comp| weights_base + comp.offset else 0;
+                            slot += 1;
+                        }
+                    }
+                    inline for (0..entry.visit.block.state.len) |state_idx| {
+                        visit.state[state_idx] = state_base + state_offsets[idx][state_idx];
+                    }
+                    table[idx] = visit;
+                }
+            }
+        };
+    }
+}
+
+/// A model name as the start of a symbol: `inkling-2-mini` -> `inkling_2_mini`.
+fn symbolPrefix(comptime name: []const u8) []const u8 {
+    var out: [name.len]u8 = undefined;
+    for (name, 0..) |char, idx| out[idx] = if (std.ascii.isAlphanumeric(char)) char else '_';
+    const done = out;
+    return &done;
+}
+
+/// What a phase body uses to reach the data of the visit it runs on.
+/// Addresses come from the visit table; which entry is which is comptime.
+pub fn Binding(comptime Model: type, comptime variant: usize) type {
+    return struct {
+        ctx: *const abi.Ctx,
+        visit: *addrspace(space) const Model.Visit,
+
+        const Self = @This();
+
+        /// A weight tensor of the visit, by field name.
+        pub inline fn tensor(self: Self, comptime field: []const u8) Model.TensorPtr(variant, field) {
+            return @ptrFromInt(self.visit.tensors[comptime Model.tensorIndex(variant, field)]);
+        }
+
+        /// A state buffer of the visit, by field name.
+        pub inline fn state(self: Self, comptime field: []const u8) [*]addrspace(space) f32 {
+            return @ptrFromInt(self.visit.state[comptime Model.stateIndex(variant, field)]);
+        }
+
+        /// Entry `entry` of a register, for token row `row`.
+        pub inline fn regEntry(self: Self, comptime name: []const u8, row: u32, entry: u32) [*]addrspace(space) f32 {
+            const info = comptime Model.register(name);
+            return @ptrFromInt(self.ctx.registers + info.offset + @as(u64, row) * info.row_bytes + @as(u64, entry) * info.entry_bytes);
+        }
+
+        /// A register, for token row `row`.
+        pub inline fn reg(self: Self, comptime name: []const u8, row: u32) [*]addrspace(space) f32 {
+            return self.regEntry(name, row, 0);
+        }
+
+        /// The state of the decode step.
+        pub inline fn step(self: Self) *addrspace(space) abi.Step {
+            return @ptrFromInt(self.ctx.step);
+        }
+
+        /// Loop pass of the visit.
+        pub inline fn pass(self: Self) u32 {
+            return self.visit.pass;
+        }
+    };
+}

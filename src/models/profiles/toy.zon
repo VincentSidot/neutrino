@@ -1,0 +1,24 @@
+// Profile of the toy model. There is no file behind it: the weights are
+// generated (`models.toy.fillWeights`). Written by hand, offsets 32-aligned.
+.{
+    .arch = "toy",
+    .file = "(generated)",
+    .header_sha256 = "",
+    .data_offset = 0,
+    .tensors = .{
+        .{ .name = "embd.weight", .format = .f32, .shape = .{ 256, 16 }, .offset = 0, .bytes = 16384 },
+        .{ .name = "blk.0.mat.weight", .format = .f32, .shape = .{ 256, 256 }, .offset = 16384, .bytes = 262144 },
+        .{ .name = "blk.0.bias.weight", .format = .f32, .shape = .{256}, .offset = 278528, .bytes = 1024 },
+        .{ .name = "blk.1.mat.weight", .format = .f32, .shape = .{ 256, 256 }, .offset = 279552, .bytes = 262144 },
+        .{ .name = "blk.1.bias.weight", .format = .f32, .shape = .{256}, .offset = 541696, .bytes = 1024 },
+        .{ .name = "blk.2.mat.weight", .format = .f32, .shape = .{ 256, 256 }, .offset = 542720, .bytes = 262144 },
+        .{ .name = "blk.2.bias.weight", .format = .f32, .shape = .{256}, .offset = 804864, .bytes = 1024 },
+        .{ .name = "blk.2.ctrl.weight", .format = .f32, .shape = .{256}, .offset = 805888, .bytes = 1024 },
+        .{ .name = "blk.3.mat.weight", .format = .f32, .shape = .{ 256, 256 }, .offset = 806912, .bytes = 262144 },
+        .{ .name = "blk.3.bias.weight", .format = .f32, .shape = .{256}, .offset = 1069056, .bytes = 1024 },
+        .{ .name = "blk.3.ctrl.weight", .format = .f32, .shape = .{256}, .offset = 1070080, .bytes = 1024 },
+        .{ .name = "blk.4.mat.weight", .format = .f32, .shape = .{ 256, 256 }, .offset = 1071104, .bytes = 262144 },
+        .{ .name = "blk.4.bias.weight", .format = .f32, .shape = .{256}, .offset = 1333248, .bytes = 1024 },
+        .{ .name = "output.weight", .format = .f32, .shape = .{ 256, 16 }, .offset = 1334272, .bytes = 16384 },
+    },
+}

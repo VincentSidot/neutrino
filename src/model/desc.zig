@@ -82,6 +82,23 @@ pub const Register = struct {
     depth: u32 = 1,
 };
 
+/// One step of a block: the work every thread does between two
+/// synchronisation points. An op is a phase whose output the reference can
+/// dump; a fused phase does the work of several ops.
+pub const Phase = struct {
+    /// For an op, the name of the reference tensor it produces.
+    name: []const u8,
+    /// Threads per CTA when the phase is launched as a kernel of its own.
+    lanes: u32,
+    /// Work items for `rows` token rows; threads share them out.
+    items: fn (rows: u32) u32,
+    /// Body, run by every thread. `x` is an execution context (`thread()`,
+    /// `threads()`, `each(count)`), `b` gives access to the visit's tensors,
+    /// state and registers. No synchronisation inside: the result of an item
+    /// must not depend on which thread computes it, nor on how many there are.
+    run: fn (x: anytype, b: anytype) void,
+};
+
 /// One block variant, type-erased so that a program can hold different kinds.
 pub const Block = struct {
     /// The instantiated block type. Its identity is the identity of the
@@ -96,9 +113,13 @@ pub const Block = struct {
     reads: []const []const u8,
     /// Registers written by this block.
     writes: []const []const u8,
+    /// Fusion level 0: the specification, one phase per op.
+    ops: []const Phase,
+    /// Hand-fused implementation of the same block, if it has one.
+    phases: ?[]const Phase,
 
-    /// Erases a block type. `Impl` must declare `kind`; `tensors`, `state`,
-    /// `reads` and `writes` default to empty.
+    /// Erases a block type. `Impl` must declare `kind`; everything else
+    /// defaults to empty.
     pub fn of(comptime Impl: type) Block {
         return .{
             .Impl = Impl,
@@ -107,6 +128,8 @@ pub const Block = struct {
             .state = if (@hasDecl(Impl, "state")) Impl.state else &.{},
             .reads = if (@hasDecl(Impl, "reads")) Impl.reads else &.{},
             .writes = if (@hasDecl(Impl, "writes")) Impl.writes else &.{},
+            .ops = if (@hasDecl(Impl, "ops")) Impl.ops else &.{},
+            .phases = if (@hasDecl(Impl, "phases")) Impl.phases else null,
         };
     }
 };

@@ -1,71 +1,73 @@
-const std = @import("std");
-const Io = std.Io;
+//! neutrino command line. Sub-commands arrive with the roadmap steps.
 
+const std = @import("std");
 const neutrino = @import("neutrino");
 
-pub fn main(init: std.process.Init) !void {
-    // Prints to stderr, unbuffered, ignoring potential errors.
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
+const model = neutrino.model;
+const quant = neutrino.quant;
+const inkling = neutrino.models.inkling2_mini;
 
-    // This is appropriate for anything that lives as long as the process.
-    const arena: std.mem.Allocator = init.arena.allocator();
+/// Memory bandwidth of the RTX 3090 in bytes per second (AGENTS.md).
+const bandwidth = 936e9;
 
-    // Accessing command line arguments:
-    const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
+const Error = error{ OutOfMemory, Unexpected, WriteFailed };
+
+/// Entry point.
+pub fn main(init: std.process.Init) Error!void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var buffer: [4096]u8 = undefined;
+    var file_writer: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
+    const out = &file_writer.interface;
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "budget")) {
+        try budgetReport(out);
+    } else {
+        try out.writeAll("usage: neutrino budget\n");
+    }
+    try out.flush();
+}
+
+/// Prints what the bound model costs: VRAM for worst cases, and bytes read per
+/// token with the decode ceiling they imply. Everything is a comptime constant.
+fn budgetReport(out: *std.Io.Writer) std.Io.Writer.Error!void {
+    const bound = inkling.bound;
+    const gib = 1024.0 * 1024.0 * 1024.0;
+
+    try out.print("{s} on {s}\n", .{ inkling.desc.name, inkling.profile.file });
+    try out.print("  {d} visits, {d} code variants, weights {d:.2} GiB\n\n", .{
+        bound.visits.len, bound.variant_count, asFloat(bound.weight_bytes) / gib,
+    });
+
+    try out.writeAll("  VRAM (8 rows, f16 KV)\n");
+    inline for (.{ 8192, 21_000, 84_000, 131_072 }) |ctx| {
+        const need = comptime model.budget.vram(bound, .{ .max_ctx = ctx, .max_rows = 8 });
+        try out.print("    max context {d:>6}: state {d:>5.2} GiB, total {d:>5.2} GiB\n", .{
+            ctx, asFloat(need.state) / gib, asFloat(need.total()) / gib,
+        });
     }
 
-    // In order to do I/O operations need an `Io` instance.
-    const io = init.io;
+    try out.print("\n  Read per token (1 row, f16 KV), ceiling at {d:.0} GB/s\n", .{bandwidth / 1e9});
+    inline for (.{ 1, 1024, 21_000, 84_000 }) |ctx| {
+        const read = comptime model.budget.traffic(bound, ctx, .f16);
+        try out.print("    context {d:>5}: {d:.3} GB (weights {d:.3}, KV {d:.3}) -> {d:.0} tok/s\n", .{
+            ctx,
+            asFloat(read.total()) / 1e9,
+            asFloat(read.weightTotal()) / 1e9,
+            asFloat(read.kv_cache) / 1e9,
+            read.ceiling(bandwidth),
+        });
+    }
 
-    // Stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
-
-    try neutrino.printAnotherMessage(stdout_writer);
-
-    try stdout_writer.flush(); // Don't forget to flush!
+    try out.writeAll("\n  Weights read per token, by format\n");
+    const read = comptime model.budget.traffic(bound, 1024, .f16);
+    inline for (comptime std.enums.values(quant.Format)) |format| {
+        const bytes = read.weights.get(format);
+        if (bytes != 0) try out.print("    {s:<7} {d:>7.1} MB  {d:>4.1} %\n", .{
+            @tagName(format), asFloat(bytes) / 1e6, 100.0 * asFloat(bytes) / asFloat(read.weightTotal()),
+        });
+    }
 }
 
-test "simple test" {
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa); // Try commenting this out and see if zig detects the memory leak!
-    try list.append(gpa, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
-}
-
-test "fuzz example" {
-    try std.testing.fuzz({}, testOne, .{});
-}
-
-fn testOne(context: void, smith: *std.testing.Smith) !void {
-    _ = context;
-    // Try command `zig build test --fuzz -Doptimize=ReleaseFast` to see if it manages to fail this test case!
-
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    while (!smith.eos()) switch (smith.value(enum { add_data, dup_data })) {
-        .add_data => {
-            const slice = try list.addManyAsSlice(gpa, smith.value(u4));
-            smith.bytes(slice);
-        },
-        .dup_data => {
-            if (list.items.len == 0) continue;
-            if (list.items.len > std.math.maxInt(u32)) return error.SkipZigTest;
-            const len = smith.valueRangeAtMost(u32, 1, @min(32, list.items.len));
-            const off = smith.valueRangeAtMost(u32, 0, @intCast(list.items.len - len));
-            try list.appendSlice(gpa, list.items[off..][0..len]);
-            try std.testing.expectEqualSlices(
-                u8,
-                list.items[off..][0..len],
-                list.items[list.items.len - len ..],
-            );
-        },
-    };
+fn asFloat(value: u64) f64 {
+    return @floatFromInt(value);
 }

@@ -94,6 +94,14 @@ pub fn build(b: *std.Build) void {
     // would put its directory in RUNPATH. Link the driver's own libcuda.
     cuda_mod.linkSystemLibrary("cuda", .{ .use_pkg_config = .no });
 
+    const engine_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    engine_mod.addImport("cuda", cuda_mod);
+    engine_mod.addImport("runtime", runtime.module(b, &cache));
+
     const lib_mod = b.addModule("neutrino", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -102,6 +110,7 @@ pub fn build(b: *std.Build) void {
     for (shared_modules) |s| lib_mod.addImport(s.name, s.module(b, &cache));
     lib_mod.addImport("weights", weights_mod);
     lib_mod.addImport("cuda", cuda_mod);
+    lib_mod.addImport("engine", engine_mod);
     lib_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
 
     const exe = b.addExecutable(.{
@@ -177,12 +186,29 @@ pub fn build(b: *std.Build) void {
     const test_gpu_step = b.step("test-gpu", "Run tests that need the GPU");
     test_gpu_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "gpu", .root_module = gpu_tests_mod })).step);
 
+    const levels_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_levels.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "engine", .module = engine_mod },
+            .{ .name = "runtime", .module = runtime.module(b, &cache) },
+            .{ .name = "models", .module = models.module(b, &cache) },
+        },
+    });
+    levels_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
+    const levels_test = b.addTest(.{ .name = "gpu-levels", .root_module = levels_mod });
+    test_gpu_step.dependOn(&b.addRunArtifact(levels_test).step);
+    // The GPU tests must keep compiling even where they cannot run.
+    test_step.dependOn(&levels_test.step);
+
     // ---- Formatting and lint ---------------------------------------------------
     // `zig build fmt` rewrites the sources in place; `zig build lint` only
     // reports (formatting is checked there by the `require_fmt` rule).
     const fmt_step = b.step("fmt", "Format sources in place");
     fmt_step.dependOn(&b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("tools") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("tools"), b.path("tests") },
     }).step);
 
     const lint_step = b.step("lint", "Lint sources (zlinter)");

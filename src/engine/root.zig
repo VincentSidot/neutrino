@@ -1,0 +1,262 @@
+//! Host side of a decode: device buffers of one model instance, and one token
+//! step at each fusion level.
+//!
+//! Generic over the model: everything model-specific arrives through a
+//! `runtime.Layout`. The CPU twin (`runtime.cpu`) mirrors this file on host memory.
+
+const std = @import("std");
+const cuda = @import("cuda");
+const runtime = @import("runtime");
+const abi = runtime.abi;
+
+/// How one token step is executed. All modes must leave the same bits.
+pub const Mode = enum {
+    /// One kernel launch per op.
+    ops,
+    /// The same launches, captured once in a CUDA graph and replayed.
+    ops_graph,
+    /// One launch per fused phase.
+    phases,
+    /// The fused phases in a CUDA graph.
+    phases_graph,
+    /// One launch for the whole step: phases separated by grid barriers.
+    mega,
+
+    /// The block implementation the mode runs.
+    pub fn level(self: Mode) runtime.Level {
+        return switch (self) {
+            .ops, .ops_graph => .ops,
+            .phases, .phases_graph, .mega => .phases,
+        };
+    }
+};
+
+/// Errors of this module.
+pub const Error = cuda.Error || error{
+    /// Allocating the model would take the card past the VRAM limit.
+    VramBudgetExceeded,
+    /// The driver rejected the embedded PTX; the log was printed.
+    JitFailed,
+    /// A megakernel's grid barrier gave up: the grid was stuck or was told to stop.
+    KernelGaveUp,
+};
+
+/// Launch geometry of the megakernel.
+pub const MegaGrid = struct {
+    /// CTAs. All must be resident at once for the grid barrier to complete:
+    /// one per SM always is.
+    workers: u32,
+    /// Threads per CTA.
+    lanes: u32 = 128,
+};
+
+/// Options of `Engine.init`.
+pub const Options = struct {
+    /// Limit for the whole card, other processes included (AGENTS.md).
+    vram_limit: u64,
+    mega: MegaGrid,
+};
+
+/// A model instance on the device. `Model` is a `runtime.Layout`. The CUDA context
+/// that is current at `init` must be current for every other call.
+pub fn Engine(comptime Model: type) type {
+    return struct {
+        module: cuda.Module,
+        stream: cuda.Stream,
+        functions: [Model.kernels.len]cuda.Function,
+        mega_function: cuda.Function,
+        mega: MegaGrid,
+
+        weights: cuda.DevicePtr,
+        state: cuda.DevicePtr,
+        registers: cuda.DevicePtr,
+        visits: cuda.DevicePtr,
+        /// `abi.Step` followed by `abi.Ctx`, in one small buffer.
+        control: cuda.DevicePtr,
+
+        graphs: [2]?cuda.GraphExec = .{ null, null },
+        /// `Step.barrier` as the device will hold it when the queued work is done.
+        barrier_base: u32 = 0,
+        /// Rows of the current step; the host sizes grids with it.
+        rows: u32 = 1,
+        /// JIT time of the module, as reported by the driver, in ms.
+        jit_ms: f32 = 0,
+
+        const Self = @This();
+        const ctx_offset = std.mem.alignForward(u64, @sizeOf(abi.Step), 64);
+        const control_bytes = runtime.layout.buffer_align;
+        const visits_bytes = @sizeOf(Model.Visit) * Model.visit_count;
+
+        /// Loads the kernels, allocates every buffer of the model for its
+        /// worst case and uploads `weights` (the data section of the weights
+        /// file). Nothing is allocated afterwards.
+        pub fn init(ptx: [:0]const u8, weights: []const u8, options: Options) Error!Self {
+            std.debug.assert(weights.len <= Model.weights_bytes);
+            const info = try cuda.memInfo();
+            if (info.used() + Model.device_bytes > options.vram_limit) return error.VramBudgetExceeded;
+
+            var error_log: [4096]u8 = undefined;
+            var jit: cuda.Jit = .{ .error_log = &error_log };
+            const module = cuda.Module.loadPtx(ptx, &jit) catch |err| {
+                std.log.err("PTX rejected by the driver ({t}):\n{s}", .{ err, jit.errorText() });
+                return error.JitFailed;
+            };
+            errdefer release(module.unload());
+
+            var self: Self = .{
+                .module = module,
+                .stream = undefined,
+                .functions = undefined,
+                .mega_function = try module.function(Model.mega_name),
+                .mega = options.mega,
+                .weights = 0,
+                .state = 0,
+                .registers = 0,
+                .visits = 0,
+                .control = 0,
+                .jit_ms = jit.wall_time_ms,
+            };
+            inline for (Model.kernels, 0..) |kernel, index| self.functions[index] = try module.function(kernel.name);
+
+            self.stream = try cuda.Stream.create(.{});
+            errdefer release(self.stream.destroy());
+            errdefer self.freeBuffers();
+            self.weights = try cuda.memory.alloc(Model.weights_bytes);
+            self.state = try cuda.memory.alloc(Model.state_bytes);
+            self.registers = try cuda.memory.alloc(Model.registers_bytes);
+            self.visits = try cuda.memory.alloc(std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align));
+            self.control = try cuda.memory.alloc(control_bytes);
+
+            try cuda.memory.copyHtoD(self.weights, weights);
+            var table: [Model.visit_count]Model.Visit = undefined;
+            Model.fill(&table, self.weights, self.state);
+            try cuda.memory.copyHtoD(self.visits, std.mem.asBytes(&table));
+            const ctx: abi.Ctx = .{ .visits = self.visits, .step = self.control, .registers = self.registers };
+            try cuda.memory.copyHtoD(self.control + ctx_offset, std.mem.asBytes(&ctx));
+            try self.reset();
+            return self;
+        }
+
+        /// Frees everything. Waits for queued work first.
+        pub fn deinit(self: *Self) void {
+            release(self.stream.synchronize());
+            for (&self.graphs) |*slot| {
+                if (slot.*) |exec| release(exec.destroy());
+                slot.* = null;
+            }
+            self.freeBuffers();
+            release(self.stream.destroy());
+            release(self.module.unload());
+        }
+
+        fn freeBuffers(self: *Self) void {
+            for ([_]*cuda.DevicePtr{ &self.weights, &self.state, &self.registers, &self.visits, &self.control }) |ptr| {
+                if (ptr.* != 0) release(cuda.memory.free(ptr.*));
+                ptr.* = 0;
+            }
+        }
+
+        /// Back to position 0 with empty state. Waits for queued work first.
+        pub fn reset(self: *Self) Error!void {
+            try self.stream.synchronize();
+            try cuda.memory.memsetD8(self.state, 0, Model.state_bytes);
+            try cuda.memory.memsetD8(self.registers, 0, Model.registers_bytes);
+            const step: abi.Step = .{ .rows = self.rows };
+            try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
+            self.barrier_base = 0;
+        }
+
+        /// Queues one token step on the engine's stream. Does not wait.
+        pub fn enqueue(self: *Self, mode: Mode) Error!void {
+            switch (mode) {
+                .ops => try self.launchAll(.ops),
+                .phases => try self.launchAll(.phases),
+                .ops_graph => try (try self.graphFor(.ops)).launch(self.stream),
+                .phases_graph => try (try self.graphFor(.phases)).launch(self.stream),
+                .mega => {
+                    try cuda.launch(self.mega_function, .{
+                        .grid = .{ .x = self.mega.workers },
+                        .block = .{ .x = self.mega.lanes },
+                        .stream = self.stream,
+                    }, .{ self.control + ctx_offset, self.barrier_base });
+                    // Each CTA arrives once at each barrier of the step.
+                    self.barrier_base +%= self.mega.workers *% Model.barriers_per_step;
+                },
+            }
+        }
+
+        /// Runs one token step and waits for it. A megakernel that gave up is
+        /// reported; the buffers then need a `reset`.
+        pub fn run(self: *Self, mode: Mode) Error!void {
+            try self.enqueue(mode);
+            try self.stream.synchronize();
+            if (mode == .mega and (try self.readStep()).abort != 0) return error.KernelGaveUp;
+        }
+
+        /// Waits for everything queued.
+        pub fn wait(self: *Self) Error!void {
+            try self.stream.synchronize();
+        }
+
+        fn launchAll(self: *Self, comptime level: runtime.Level) Error!void {
+            inline for (comptime Model.launches(level)) |launch| {
+                const phase = Model.kernels[launch.kernel].phase;
+                const lanes: u32 = phase.lanes;
+                const items: u32 = @max(1, phase.items(self.rows));
+                try cuda.launch(self.functions[launch.kernel], .{
+                    .grid = .{ .x = (items + lanes - 1) / lanes },
+                    .block = .{ .x = lanes },
+                    .stream = self.stream,
+                }, .{ self.control + ctx_offset, @as(u32, launch.visit) });
+            }
+        }
+
+        /// The graph of one step at `level`, captured on first use. The step's
+        /// position lives in device memory, so one capture serves every token.
+        fn graphFor(self: *Self, comptime level: runtime.Level) Error!cuda.GraphExec {
+            const slot = &self.graphs[@backingInt(level)];
+            if (slot.*) |exec| return exec;
+            try self.stream.beginCapture(.global);
+            self.launchAll(level) catch |err| {
+                // Leave capture mode; the launch error is the one to report.
+                const partial = self.stream.endCapture() catch return err;
+                release(partial.destroy());
+                return err;
+            };
+            const captured = try self.stream.endCapture();
+            defer release(captured.destroy());
+            std.debug.assert(try captured.nodeCount() == Model.launches(level).len);
+            const exec = try captured.instantiate(.{});
+            slot.* = exec;
+            return exec;
+        }
+
+        /// Reads the device's step state. Waits for queued work first.
+        pub fn readStep(self: *Self) Error!abi.Step {
+            try self.stream.synchronize();
+            var step: abi.Step = undefined;
+            try cuda.memory.copyDtoH(std.mem.asBytes(&step), self.control);
+            return step;
+        }
+
+        /// Reads row 0 of a register. Waits for queued work first.
+        pub fn readRegister(self: *Self, comptime name: []const u8, out: []f32) Error!void {
+            const info = comptime Model.register(name);
+            std.debug.assert(out.len * @sizeOf(f32) == info.row_bytes);
+            try self.stream.synchronize();
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), self.registers + info.offset);
+        }
+
+        /// Reads the whole state arena. Waits for queued work first.
+        pub fn readState(self: *Self, out: []u8) Error!void {
+            std.debug.assert(out.len == Model.state_bytes);
+            try self.stream.synchronize();
+            try cuda.memory.copyDtoH(out, self.state);
+        }
+    };
+}
+
+/// Cleanup paths cannot fail upwards; a failed release is logged as an error.
+fn release(result: cuda.Error!void) void {
+    result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
+}

@@ -747,3 +747,88 @@ mismatch needs to be localised.
 Observed while dumping (8 tokens, first call included, not a benchmark):
 llama.cpp decodes at ~29 tok/s in plain mode and ~13 tok/s when every named
 tap is observed; the CUDA runs peaked at 17.8 GiB on the card.
+
+## 13. Step 3, first results: the expert products (2026-11-22)
+
+The first hot kernel is the pair of products of the mixture of experts: for the
+8 selected experts, `gate_up` (2304 rows of 2304) then `down` (2304 rows of
+1152), 35.8 MB of NVFP4 per layer visit, 38 µs at 936 GB/s.
+
+What was added to make it testable:
+
+- `quant/nvfp4.zig`: reference decoder, **bit-identical to ggml's** on real rows
+  and on every scale byte and code (`src/quant/testdata/`, fixtures for all nine
+  formats of the file, produced by `tools/refdump/dequant` and cross-checked
+  with gguf-py). The canonical row dot product is defined there.
+- A **weights arena** that holds only the tensors a model consumes, in order of
+  first use; `models/expert_probe.zig` runs the two products of one layer on
+  the real weights (573 MB) with inputs taken from the reference dumps.
+- Phases became per-item bodies. Two additions: a CTA's **scratch memory**,
+  filled before the items run (shared memory on the device), and **items
+  computed by a group of lanes** (a warp per row), whose partial results are
+  added in a fixed butterfly order, with shuffles on the device and the same
+  additions on the host.
+- `zig build test-ref` (needs the model, the dumps and the GPU).
+
+Correctness, at three positions of prompt p1:
+
+- CPU twin against llama.cpp's taps: relative RMS 0.5 % on `gate_up`, 0.9 % on
+  `down`: inside the reference's own noise (§12), which confirms the layout,
+  the nibble order, the scale decode, the per-expert scale and the row order.
+- Every execution gives the bits of the unfused CPU twin: fused CPU twin,
+  GPU ops, GPU phases, megakernel.
+
+Speed of the pair, device time over 200 runs, SM clock 1950-1965 MHz, 57-66 °C,
+weights at commit `6d6c5f9` plus the working tree:
+
+| Version | gate_up + down | Fraction of 936 GB/s |
+|---|---|---|
+| One thread per row, operands in global memory | 207-242 µs | 16-19 % |
+| + input vector and decode table in scratch memory | 197 µs | 19 % |
+| + a warp per row (current `phases`) | 130-133 µs | 29 % |
+| Megakernel, 82 × 1024 threads | 145 µs | 26 % |
+| **llama.cpp** (`nsys`, medians, plain decode) | **56-63 µs** | 57-64 % |
+| Bandwidth floor | 38 µs | 100 % |
+
+What the measurements say:
+
+- **One thread per row is latency-bound.** Each warp then waits for cache lines
+  one small group at a time (a row is 10 lines, crossed at different moments
+  by the 32 rows of a warp). A warp per row requests the lines of a row
+  together.
+- **The current kernel is bound by its arithmetic, not by memory**: making all
+  eight picks the same expert (4.5 MB, cached) does not change its time. It
+  executes about 4 instructions per weight, 0.7 of them shared-memory loads.
+  CTA size and the persistent grid change little once an SM has ~512 threads.
+- **Exact float arithmetic cannot reach the bandwidth on this card.** At the
+  rate the SMs sustain here (~0.5 warp instruction per cycle per SM, for us
+  and for llama.cpp), the floor needs ~1.4 instructions per weight. llama.cpp
+  gets near it by quantising the activations to 8 bits and using the 4-way
+  integer dot product (`IDP4A`), decoding eight codes at a time in registers
+  with `PRMT` (`vecdotq.cuh`, `get_int_from_table_16`): ~2 instructions per
+  weight, at the price of the ~1 % noise measured in §12.
+
+Open decision (arithmetic of the expert products):
+
+| | Activations | Error against exact | Expected speed |
+|---|---|---|---|
+| A | F32, as now | none (float rounding) | ~130 µs, perhaps 100 with tuning |
+| B | 8-bit integers, one `IDP4A` per 4 weights, as llama.cpp | ~1 % | llama.cpp's range, 55-65 µs or better |
+| C | 16-bit integers as two 8-bit limbs, two `IDP4A` per 4 weights | ~1e-5 [est] | between A and B, to be measured |
+
+B and C accumulate in integers, which are exact and order-free: every fusion
+level then gives the same bits without any rule on the order of sums inside a
+sub-block.
+
+Reference profile, for the record (llama.cpp `690b87d88`, plain decode, context
+~100, tokens 96-127, `nsys`):
+
+- 18.1 ms per token (55 tok/s); 7238 kernel launches in 24 CUDA graphs; the
+  device is idle 2.6 % of the time.
+- 5826 of those launches last under 2 µs and add up to 8.0 ms, 46 % of the
+  kernel time: small element-wise kernels whose duration is mostly fixed cost.
+  This refines §11: the time is in the kernels, and nearly half of it is in
+  kernels too small to do useful work for their cost. Fusing them is worth
+  about as much as everything else.
+- Expert products: 2.6-3.0 ms per token (15 %). The whole MoE block is 19
+  launches and ~92 µs per visit, 2.4× the bandwidth floor of its products.

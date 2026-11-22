@@ -199,16 +199,19 @@ pub fn Engine(comptime Model: type) type {
         }
 
         fn launchAll(self: *Self, comptime level: runtime.Level) Error!void {
-            inline for (comptime Model.launches(level)) |launch| {
-                const phase = Model.kernels[launch.kernel].phase;
-                const lanes: u32 = phase.lanes;
-                const items: u32 = @max(1, phase.items(self.rows));
-                try cuda.launch(self.functions[launch.kernel], .{
-                    .grid = .{ .x = (items + lanes - 1) / lanes },
-                    .block = .{ .x = lanes },
-                    .stream = self.stream,
-                }, .{ self.control + ctx_offset, @as(u32, launch.visit) });
-            }
+            inline for (comptime Model.launches(level)) |launch| try self.launchOne(launch);
+        }
+
+        fn launchOne(self: *Self, comptime launch: runtime.layout.Launch) Error!void {
+            const phase = Model.kernels[launch.kernel].phase;
+            const lanes: u32 = phase.lanes;
+            // One group of `width` threads per item.
+            const threads: u32 = @max(1, phase.items(self.rows)) * phase.width;
+            try cuda.launch(self.functions[launch.kernel], .{
+                .grid = .{ .x = (threads + lanes - 1) / lanes },
+                .block = .{ .x = lanes },
+                .stream = self.stream,
+            }, .{ self.control + ctx_offset, @as(u32, launch.visit) });
         }
 
         /// The graph of one step at `level`, captured on first use. The step's
@@ -229,6 +232,21 @@ pub fn Engine(comptime Model: type) type {
             const exec = try captured.instantiate(.{});
             slot.* = exec;
             return exec;
+        }
+
+        /// Queues `count` consecutive launches of the plan at `level`,
+        /// starting at launch `first`: one phase, or a few, for timing.
+        pub fn enqueuePart(self: *Self, comptime level: runtime.Level, comptime first: usize, comptime count: usize) Error!void {
+            inline for (comptime Model.launches(level)[first..][0..count]) |launch| try self.launchOne(launch);
+        }
+
+        /// Writes row 0 of a register (inputs of a probe, token ids). Waits
+        /// for queued work first.
+        pub fn writeRegister(self: *Self, comptime name: []const u8, data: []const u8) Error!void {
+            const info = comptime Model.register(name);
+            std.debug.assert(data.len == info.row_bytes);
+            try self.stream.synchronize();
+            try cuda.memory.copyHtoD(self.registers + info.offset, data);
         }
 
         /// Reads the device's step state. Waits for queued work first.

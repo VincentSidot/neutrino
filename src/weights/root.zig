@@ -5,6 +5,9 @@ pub const gguf = @import("gguf.zig");
 /// Profile to ZON text.
 pub const profile_zon = @import("profile_zon.zig");
 
+/// Filling a weights arena from a file.
+pub const arena = @import("arena.zig");
+
 /// See `gguf.Header`.
 pub const Header = gguf.Header;
 /// See `gguf.verify`.
@@ -13,5 +16,6 @@ pub const verify = gguf.verify;
 test {
     _ = gguf;
     _ = profile_zon;
+    _ = arena;
     _ = @import("gguf_test.zig");
 }

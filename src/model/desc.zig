@@ -80,23 +80,53 @@ pub const Register = struct {
     width: u32,
     /// Number of entries; more than one makes it a stack of vectors.
     depth: u32 = 1,
+    /// Written by the host before the step (token ids, test inputs): blocks
+    /// may read it without any block having written it.
+    input: bool = false,
 };
 
 /// One step of a block: the work every thread does between two
 /// synchronisation points. An op is a phase whose output the reference can
 /// dump; a fused phase does the work of several ops.
+///
+/// A phase is a set of independent items. `run` computes one item; whoever
+/// runs the phase (a kernel of its own, the megakernel, the CPU twin) decides
+/// which thread computes which item. The result of an item must not depend on
+/// that choice: this is what makes every execution give the same bits.
 pub const Phase = struct {
     /// For an op, the name of the reference tensor it produces.
     name: []const u8,
     /// Threads per CTA when the phase is launched as a kernel of its own.
+    /// Items are handed out in order, so a CTA always works on `lanes`
+    /// consecutive items starting at a multiple of its size.
     lanes: u32,
-    /// Work items for `rows` token rows; threads share them out.
+    /// Work items for `rows` token rows.
     items: fn (rows: u32) u32,
-    /// Body, run by every thread. `x` is an execution context (`thread()`,
-    /// `threads()`, `each(count)`), `b` gives access to the visit's tensors,
-    /// state and registers. No synchronisation inside: the result of an item
-    /// must not depend on which thread computes it, nor on how many there are.
-    run: fn (x: anytype, b: anytype) void,
+    /// Computes item `item`, alone. `x` says which thread this is and gives
+    /// the CTA's scratch memory; `b` gives the visit's tensors, state,
+    /// registers. Null for a phase whose items are computed by groups of
+    /// threads (`width`, `part`, `store`).
+    run: ?fn (x: anytype, b: anytype, item: u32) void = null,
+    /// Threads that compute one item together: 1, or a power of two up to a
+    /// warp (32). A group is `width` consecutive lanes of a CTA.
+    width: u32 = 1,
+    /// For `width > 1`: what member `member` of the group contributes to item
+    /// `item`. The item's value is the sum of the parts in butterfly order
+    /// (`quant.group.sum`), which is how a warp adds with shuffles.
+    part: ?fn (x: anytype, b: anytype, item: u32, member: u32) f32 = null,
+    /// For `width > 1`: stores item `item` given the sum of its parts. Called
+    /// by the first member of the group only.
+    store: ?fn (x: anytype, b: anytype, item: u32, total: f32) void = null,
+    /// Bytes of scratch memory shared by the threads of a CTA (shared memory
+    /// on the device). Only `prepare` may write it.
+    scratch_bytes: u32 = 0,
+    /// Fills the scratch memory for the items the CTA is about to run, the
+    /// first of which is `first` (a CTA runs `lanes / width` consecutive
+    /// items). Run by every thread of the CTA, each doing
+    /// its share (`x.lane` of `x.lanes`); a CTA barrier follows. What it
+    /// stores must be a pure copy or a table: never something that depends on
+    /// how the work is shared out.
+    prepare: ?fn (x: anytype, b: anytype, first: u32) void = null,
 };
 
 /// One block variant, type-erased so that a program can hold different kinds.

@@ -25,7 +25,7 @@ pub fn Mega(comptime Model: type) type {
                     inline 0...Model.variant_count - 1 => |variant| {
                         const binding: runtime.Binding(Model, variant) = .{ .ctx = ctx, .visit = visit };
                         inline for (comptime Model.phasesOf(variant, .phases)) |phase| {
-                            phase.run(exec.current(), binding);
+                            runtime.exec.runOnDevice(phase, exec.current(phase.scratch_bytes), binding, exec.ops(phase.width));
                             if (!gate.pass()) return;
                         }
                     },

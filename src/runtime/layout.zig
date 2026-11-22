@@ -100,9 +100,6 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
         }
         const state_offsets = state_table;
 
-        var weights_extent: u64 = 0;
-        for (bound.prof.tensors) |tensor| weights_extent = @max(weights_extent, tensor.offset + tensor.bytes);
-
         const prefix = symbolPrefix(bound.model.name);
         var all_kernels: []const Kernel = &.{};
         for (0..bound.variant_count) |variant| {
@@ -138,8 +135,10 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             /// Device layout of one visit table entry.
             pub const Visit = abi.Visit(most_tensors, most_state);
 
-            /// Bytes of the weights arena: the data section of the file, verbatim.
-            pub const weights_bytes = std.mem.alignForward(u64, weights_extent, buffer_align);
+            /// Bytes of the weights arena: the tensors the model consumes.
+            pub const weights_bytes = @max(buffer_align, std.mem.alignForward(u64, bound.arena_bytes, buffer_align));
+            /// Where each consumed file tensor goes in the weights arena.
+            pub const placements = bound.placements;
             /// Bytes of the state arena.
             pub const state_bytes = @max(buffer_align, state_total);
             /// Bytes of the register arena.
@@ -147,6 +146,13 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             /// Bytes of device memory the model needs, weights included.
             pub const device_bytes = weights_bytes + state_bytes + registers_bytes +
                 std.mem.alignForward(u64, @sizeOf(Visit) * visit_count, buffer_align) + 2 * buffer_align;
+
+            /// Largest scratch memory any phase asks for.
+            pub const scratch_bytes: u32 = blk: {
+                var most: u32 = 0;
+                for (kernel_table) |kernel| most = @max(most, kernel.phase.scratch_bytes);
+                break :blk most;
+            };
 
             /// Every kernel of the model, megakernel excluded.
             pub const kernels: []const Kernel = kernel_table;
@@ -202,7 +208,12 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
             /// Position of a tensor (or companion) of a variant in `Visit.tensors`.
             pub fn tensorIndex(comptime variant: usize, comptime field: []const u8) usize {
-                return findTensor(variant, field).index;
+                return comptime findTensor(variant, field).index;
+            }
+
+            /// Storage format of a tensor (or companion) of a variant.
+            pub fn formatOf(comptime variant: usize, comptime field: []const u8) quant.Format {
+                return comptime findTensor(variant, field).format;
             }
 
             /// Pointer type of a tensor: typed for float formats, bytes otherwise.
@@ -258,10 +269,10 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                     visit.layer = entry.visit.layer orelse abi.no_layer;
                     comptime var slot: usize = 0;
                     inline for (entry.tensors) |item| {
-                        visit.tensors[slot] = weights_base + item.tensor.offset;
+                        visit.tensors[slot] = weights_base + item.arena_offset;
                         slot += 1;
                         inline for (item.companions) |maybe| {
-                            visit.tensors[slot] = if (maybe) |comp| weights_base + comp.offset else 0;
+                            visit.tensors[slot] = if (maybe) |comp| weights_base + comp.arena_offset else 0;
                             slot += 1;
                         }
                     }
@@ -292,6 +303,12 @@ pub fn Binding(comptime Model: type, comptime variant: usize) type {
 
         const Self = @This();
 
+        /// Storage format of a tensor of the visit, known at comptime: a
+        /// phase body switches on it to pick its decoder.
+        pub fn format(comptime field: []const u8) quant.Format {
+            return Model.formatOf(variant, field);
+        }
+
         /// A weight tensor of the visit, by field name.
         pub inline fn tensor(self: Self, comptime field: []const u8) Model.TensorPtr(variant, field) {
             return @ptrFromInt(self.visit.tensors[comptime Model.tensorIndex(variant, field)]);
@@ -311,6 +328,11 @@ pub fn Binding(comptime Model: type, comptime variant: usize) type {
         /// A register, for token row `row`.
         pub inline fn reg(self: Self, comptime name: []const u8, row: u32) [*]addrspace(space) f32 {
             return self.regEntry(name, row, 0);
+        }
+
+        /// A register holding 32-bit integers (indices), for token row `row`.
+        pub inline fn regInts(self: Self, comptime name: []const u8, row: u32) [*]addrspace(space) u32 {
+            return @ptrCast(self.regEntry(name, row, 0));
         }
 
         /// The state of the decode step.

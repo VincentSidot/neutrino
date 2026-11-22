@@ -17,6 +17,8 @@ pub fn Engine(comptime Model: type) type {
         weights: []align(layout.buffer_align) u8,
         state: []align(layout.buffer_align) u8,
         registers: []align(layout.buffer_align) u8,
+        /// Stands for the scratch memory of whichever CTA is being emulated.
+        scratch: []align(exec.scratch_align) u8,
         visits: [Model.visit_count]Model.Visit,
         step: abi.Step,
         ctx: abi.Ctx,
@@ -36,6 +38,8 @@ pub fn Engine(comptime Model: type) type {
             self.state = try gpa.alignedAlloc(u8, alignment, Model.state_bytes);
             errdefer gpa.free(self.state);
             self.registers = try gpa.alignedAlloc(u8, alignment, Model.registers_bytes);
+            errdefer gpa.free(self.registers);
+            self.scratch = try gpa.alignedAlloc(u8, .fromByteUnits(exec.scratch_align), @max(exec.scratch_align, Model.scratch_bytes));
 
             @memset(self.weights, 0);
             @memcpy(self.weights[0..weights.len], weights);
@@ -55,6 +59,7 @@ pub fn Engine(comptime Model: type) type {
             gpa.free(self.weights);
             gpa.free(self.state);
             gpa.free(self.registers);
+            gpa.free(self.scratch);
             gpa.destroy(self);
         }
 
@@ -71,10 +76,7 @@ pub fn Engine(comptime Model: type) type {
             inline for (comptime Model.launches(level)) |launch| {
                 const kernel = Model.kernels[launch.kernel];
                 const binding: layout.Binding(Model, kernel.variant) = .{ .ctx = &self.ctx, .visit = &self.visits[launch.visit] };
-                var thread_index: u32 = 0;
-                while (thread_index < thread_count) : (thread_index += 1) {
-                    kernel.phase.run(exec.Thread{ .index = thread_index, .count = thread_count }, binding);
-                }
+                exec.runOnHost(kernel.phase, binding, thread_count, self.scratch.ptr);
             }
         }
 

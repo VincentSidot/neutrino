@@ -23,6 +23,9 @@ pub fn flatten(comptime model: desc.Desc) []const Visit {
     comptime {
         @setEvalBranchQuota(1_000_000);
         var walker: Walker = .{ .model = model };
+        for (model.registers) |reg| {
+            if (reg.input) walker.written = walker.written ++ [_][]const u8{reg.name};
+        }
         walker.walk(model.program, 0);
         const done = walker.visits;
         return done;

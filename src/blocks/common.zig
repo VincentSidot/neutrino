@@ -17,11 +17,8 @@ pub const advance = struct {
         return 1;
     }
 
-    fn bump(x: anytype, b: anytype) void {
-        var work = x.each(1);
-        while (work.next()) |_| {
-            const step = b.step();
-            step.pos += step.rows;
-        }
+    fn bump(_: anytype, b: anytype, _: u32) void {
+        const step = b.step();
+        step.pos += step.rows;
     }
 };

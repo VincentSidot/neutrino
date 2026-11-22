@@ -1,61 +1,133 @@
-//! What a phase body may ask of the code that runs it.
+//! How a phase is run, on the device and on the host.
 //!
-//! A phase is `fn run(x: anytype, b: anytype) void`, executed by every thread.
-//! `x` is a `Thread`: which thread this is, among how many. A phase never
-//! reads the grid position itself, so the same body runs in a kernel of its
-//! own, inside the megakernel and on the host.
+//! A phase (`model.desc.Phase`) computes independent items. The code here
+//! hands items to threads: thread `index` of `count` computes items `index`,
+//! `index + count`, ... one per round. Before each round the threads of a CTA
+//! fill their scratch memory together (`prepare`), behind a CTA barrier.
+//!
+//! The same phase bodies run in a kernel of their own, between two grid
+//! barriers of the megakernel, and serially on the host (the CPU twin).
 
-/// The work items of one thread: `first, first + stride, ...` below `end`.
-pub const Items = struct {
-    cur: u32,
-    end: u32,
-    stride: u32,
+const std = @import("std");
+const builtin = @import("builtin");
+const quant = @import("quant");
+const desc = @import("model").desc;
 
-    /// Next item of this thread, or null when done.
-    pub inline fn next(self: *Items) ?u32 {
-        if (self.cur >= self.end) return null;
-        const item = self.cur;
-        self.cur +|= self.stride;
-        return item;
-    }
-};
+const on_device = builtin.cpu.arch == .nvptx64;
 
-/// One thread among those running a phase. On the device it is built from the
-/// grid position (`kernels/exec.zig`); on the host the CPU twin calls a phase
-/// once per emulated thread, which is valid because phases have no
-/// intra-phase synchronisation.
+/// Address space of a CTA's scratch memory: shared memory on the device.
+pub const scratch_space: std.lang.AddressSpace = if (on_device) .shared else .generic;
+/// Alignment of the scratch memory.
+pub const scratch_align = 16;
+
+/// One thread among those running a phase.
 pub const Thread = struct {
     /// Index of this thread among all threads running the phase.
     index: u32,
     /// Number of threads running the phase.
     count: u32,
+    /// Index of this thread in its CTA.
+    lane: u32,
+    /// Threads in its CTA.
+    lanes: u32,
+    /// The CTA's scratch memory (`Phase.scratch_bytes` bytes).
+    scratch: [*]align(scratch_align) addrspace(scratch_space) u8,
 
-    /// Index of this thread.
-    pub inline fn thread(self: Thread) u32 {
-        return self.index;
-    }
-
-    /// Number of threads.
-    pub inline fn threads(self: Thread) u32 {
-        return self.count;
-    }
-
-    /// Items of this thread among `total`.
-    pub inline fn each(self: Thread, total: u32) Items {
-        return .{ .cur = self.index, .end = total, .stride = self.count };
+    /// The scratch memory from byte `offset`, as elements of `T`.
+    pub inline fn staged(self: Thread, comptime T: type, comptime offset: usize) [*]addrspace(scratch_space) T {
+        comptime std.debug.assert(offset % @alignOf(T) == 0 and @alignOf(T) <= scratch_align);
+        return @ptrCast(@alignCast(self.scratch + offset));
     }
 };
 
-test "items: every item exactly once, whatever the thread count" {
-    const std = @import("std");
-    for ([_]u32{ 1, 3, 8, 64, 1000 }) |thread_count| {
-        var seen: [100]u8 = @splat(0);
-        var thread_index: u32 = 0;
-        while (thread_index < thread_count) : (thread_index += 1) {
-            const one: Thread = .{ .index = thread_index, .count = thread_count };
-            var items = one.each(seen.len);
-            while (items.next()) |item| seen[item] += 1;
-        }
-        for (seen) |count| try std.testing.expectEqual(@as(u8, 1), count);
+/// Checks at comptime that a phase is well formed.
+fn check(comptime phase: desc.Phase) void {
+    if (phase.width == 1) {
+        if (phase.run == null or phase.part != null or phase.store != null) @compileError("phase '" ++ phase.name ++ "': a phase of width 1 has `run` only");
+    } else {
+        if (!std.math.isPowerOfTwo(phase.width) or phase.width > 32) @compileError("phase '" ++ phase.name ++ "': width must be a power of two up to 32");
+        if (phase.run != null or phase.part == null or phase.store == null) @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 has `part` and `store`");
     }
+    if (phase.lanes % @max(phase.width, 32) != 0) @compileError("phase '" ++ phase.name ++ "': lanes must be whole warps and whole groups");
+}
+
+/// What the device provides to `runOnDevice`.
+pub fn DeviceOps(comptime width: u32) type {
+    _ = width;
+    return struct {
+        /// Synchronises the threads of the CTA.
+        barrier: fn () callconv(.@"inline") void,
+        /// Sum over the calling thread's group of `width` lanes, in butterfly
+        /// order. Every lane of the warp must call it.
+        groupSum: fn (comptime width: u32, value: f32) callconv(.@"inline") f32,
+    };
+}
+
+/// Runs `phase` for the calling device thread. Every thread of a CTA makes
+/// the same calls to the barrier and to the group sum.
+pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, comptime ops: DeviceOps(phase.width)) void {
+    comptime check(phase);
+    const width = phase.width;
+    const total = phase.items(b.step().rows);
+    // Items handed out per round: one per group of `width` threads.
+    const per_round = x.count / width;
+    var first: u32 = 0;
+    while (first < total) : (first +|= per_round) {
+        if (phase.prepare) |prepare| {
+            prepare(x, b, first + (x.index - x.lane) / width);
+            ops.barrier();
+        }
+        const item = first + x.index / width;
+        if (width == 1) {
+            if (item < total) phase.run.?(x, b, item);
+        } else {
+            const member = x.index % width;
+            const value: f32 = if (item < total) phase.part.?(x, b, item, member) else 0;
+            const sum = ops.groupSum(width, value);
+            if (item < total and member == 0) phase.store.?(x, b, item, sum);
+        }
+        // The next round overwrites the scratch memory.
+        if (phase.prepare != null) ops.barrier();
+    }
+}
+
+/// Runs `phase` on the host with `threads` emulated threads (rounded up to
+/// whole CTAs), one after the other. `scratch` stands for each CTA's scratch
+/// memory in turn.
+pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: [*]align(scratch_align) u8) void {
+    comptime check(phase);
+    const lanes = phase.lanes;
+    const width = phase.width;
+    const count = std.mem.alignForward(u32, @max(threads, 1), lanes);
+    const per_round = count / width;
+    const per_cta = lanes / width;
+    const total = phase.items(b.step().rows);
+    var first: u32 = 0;
+    while (first < total) : (first +|= per_round) {
+        var cta: u32 = 0;
+        while (cta * per_cta < per_round and first + cta * per_cta < total) : (cta += 1) {
+            const cta_first = first + cta * per_cta;
+            if (phase.prepare) |prepare| {
+                for (0..lanes) |lane| prepare(thread(cta, @intCast(lane), lanes, count, scratch), b, cta_first);
+            }
+            for (0..per_cta) |slot| {
+                const item = cta_first + @as(u32, @intCast(slot));
+                if (item >= total) break;
+                const lane: u32 = @as(u32, @intCast(slot)) * width;
+                if (width == 1) {
+                    phase.run.?(thread(cta, lane, lanes, count, scratch), b, item);
+                } else {
+                    var parts: [width]f32 = undefined;
+                    for (&parts, 0..) |*part, member| {
+                        part.* = phase.part.?(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member));
+                    }
+                    phase.store.?(thread(cta, lane, lanes, count, scratch), b, item, quant.group.sum(width, &parts));
+                }
+            }
+        }
+    }
+}
+
+fn thread(cta: u32, lane: u32, lanes: u32, count: u32, scratch: [*]align(scratch_align) u8) Thread {
+    return .{ .index = cta * lanes + lane, .count = count, .lane = lane, .lanes = lanes, .scratch = scratch };
 }

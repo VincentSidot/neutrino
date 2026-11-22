@@ -30,12 +30,28 @@ pub const Failure = struct {
     message: []const u8,
 };
 
+/// A file tensor and where it lives in the weights arena.
+///
+/// The arena holds only the tensors the model consumes, each once, in order of
+/// first use by the program, so that a model which uses part of a file (a
+/// probe of one block) loads only that part. Tensor bytes are copied verbatim.
+pub const Placed = struct {
+    tensor: profile.Tensor,
+    /// Byte offset in the weights arena, a multiple of `arena_align`.
+    arena_offset: u64,
+};
+
+/// Alignment of every tensor in the weights arena: enough for 128-bit loads
+/// and a whole number of 32-byte L2 sectors.
+pub const arena_align = 64;
+
 /// A tensor slot with the file tensor that fills it.
 pub const BoundTensor = struct {
     slot: desc.TensorSlot,
     tensor: profile.Tensor,
+    arena_offset: u64,
     /// Parallel to `slot.companions`; null where the format does not need one.
-    companions: []const ?profile.Tensor,
+    companions: []const ?Placed,
 };
 
 /// A visit with its tensors resolved.
@@ -55,6 +71,10 @@ pub const Bound = struct {
     variant_count: u32,
     /// Bytes of all file tensors consumed by the model (each counted once).
     weight_bytes: u64,
+    /// The consumed tensors and their place in the weights arena.
+    placements: []const Placed,
+    /// Size of the weights arena.
+    arena_bytes: u64,
 };
 
 /// Outcome of `check`.
@@ -67,6 +87,9 @@ pub const Result = union(enum) {
 pub const Options = struct {
     /// File tensors the model deliberately does not consume.
     ignore: []const []const u8 = &.{},
+    /// Accept any number of unconsumed file tensors. Only for probes that
+    /// exercise one block of a model: a full model must consume its file.
+    allow_unused: bool = false,
 };
 
 /// Binds `model` to `prof`, or stops the build with the mismatch.
@@ -87,7 +110,11 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
         if (!std.mem.eql(u8, model.arch, prof.arch)) return fail(.arch_mismatch, "description is for arch '{s}', file is '{s}'", .{ model.arch, prof.arch });
 
         const index = Index.init(prof);
-        var used: [prof.tensors.len]bool = @splat(false);
+        // Arena offset of each file tensor, assigned at its first use.
+        const unplaced = std.math.maxInt(u64);
+        var arena_of: [prof.tensors.len]u64 = @splat(unplaced);
+        var arena_bytes: u64 = 0;
+        var placements: []const Placed = &.{};
         var bound: []const BoundVisit = &.{};
         var variants: []const BoundVisit = &.{};
 
@@ -99,7 +126,11 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                 const where: Where = .{ .name = name, .kind = visit.block.kind, .field = slot.field, .visit = visit_idx };
                 const pos = index.find(prof, name) orelse return fail(.missing_tensor, "tensor {s} is not in the file", .{where.text()});
                 const tensor = prof.tensors[pos];
-                used[pos] = true;
+                if (arena_of[pos] == unplaced) {
+                    arena_of[pos] = arena_bytes;
+                    arena_bytes = std.mem.alignForward(u64, arena_bytes + tensor.bytes, arena_align);
+                    placements = placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos] }};
+                }
                 if (std.mem.findScalar(quant.Format, slot.accept, tensor.format) == null) {
                     return fail(.format_not_accepted, "tensor {s} is {s}, which the block does not accept", .{ where.text(), @tagName(tensor.format) });
                 }
@@ -110,7 +141,7 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                     return fail(.size_mismatch, "tensor {s} is {d} bytes, {s} of that shape takes {d}", .{ where.text(), tensor.bytes, @tagName(tensor.format), tensor.format.bytesFor(tensor.elems()) });
                 }
 
-                var companions: []const ?profile.Tensor = &.{};
+                var companions: []const ?Placed = &.{};
                 for (slot.companions) |comp| {
                     const comp_name = desc.expandName(comp.name, visit.layer);
                     const needed = std.mem.findScalar(quant.Format, comp.required_for, tensor.format) != null;
@@ -118,18 +149,22 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                     if (needed) {
                         const comp_pos = found orelse return fail(.missing_companion, "tensor {s} is {s} and needs companion '{s}', which is not in the file", .{ where.text(), @tagName(tensor.format), comp_name });
                         const have = prof.tensors[comp_pos];
-                        used[comp_pos] = true;
+                        if (arena_of[comp_pos] == unplaced) {
+                            arena_of[comp_pos] = arena_bytes;
+                            arena_bytes = std.mem.alignForward(u64, arena_bytes + have.bytes, arena_align);
+                            placements = placements ++ [_]Placed{.{ .tensor = have, .arena_offset = arena_of[comp_pos] }};
+                        }
                         if (have.format != comp.format or !std.mem.eql(u64, have.shape, comp.shape)) {
                             return fail(.companion_mismatch, "companion '{s}' is {s} {any}, expected {s} {any}", .{ comp_name, @tagName(have.format), have.shape, @tagName(comp.format), comp.shape });
                         }
-                        companions = companions ++ [_]?profile.Tensor{have};
+                        companions = companions ++ [_]?Placed{.{ .tensor = have, .arena_offset = arena_of[comp_pos] }};
                     } else {
                         // A scale nobody applies is the #32704 bug seen from the other side.
                         if (found != null) return fail(.unexpected_companion, "file has companion '{s}' but tensor {s} is {s}, which does not use it", .{ comp_name, where.text(), @tagName(tensor.format) });
-                        companions = companions ++ [_]?profile.Tensor{null};
+                        companions = companions ++ [_]?Placed{null};
                     }
                 }
-                tensors = tensors ++ [_]BoundTensor{.{ .slot = slot, .tensor = tensor, .companions = companions }};
+                tensors = tensors ++ [_]BoundTensor{.{ .slot = slot, .tensor = tensor, .arena_offset = arena_of[pos], .companions = companions }};
             }
 
             var variant: u32 = variants.len;
@@ -145,11 +180,12 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
         }
 
         var weight_bytes: u64 = 0;
-        for (prof.tensors, used) |tensor, was_used| {
-            if (was_used) {
+        for (prof.tensors, arena_of) |tensor, place| {
+            if (place != unplaced) {
                 weight_bytes += tensor.bytes;
                 continue;
             }
+            if (options.allow_unused) continue;
             var ignored = false;
             for (options.ignore) |name| ignored = ignored or std.mem.eql(u8, name, tensor.name);
             if (!ignored) return fail(.unused_tensor, "file tensor '{s}' is not consumed by any block", .{tensor.name});
@@ -161,6 +197,8 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
             .visits = bound,
             .variant_count = variants.len,
             .weight_bytes = weight_bytes,
+            .placements = placements,
+            .arena_bytes = arena_bytes,
         } };
     }
 }
@@ -233,6 +271,7 @@ test "resolve: toy model binds to its profile" {
     try std.testing.expectEqualStrings("blk.2.w.weight", first.tensors[0].tensor.name);
     try std.testing.expectEqualStrings("blk.2.w.weight", again.tensors[0].tensor.name);
     try std.testing.expectEqual(first.tensors[0].tensor.offset, again.tensors[0].tensor.offset);
+    try std.testing.expectEqual(first.tensors[0].arena_offset, again.tensors[0].arena_offset);
 
     // NVFP4 experts carry their scale on every visit; Q8_0 experts carry none.
     try std.testing.expect(first.tensors[1].tensor.format == .nvfp4);
@@ -252,6 +291,22 @@ test "resolve: toy model binds to its profile" {
         if (!std.mem.eql(u8, tensor.name, "extra.weight")) total += tensor.bytes;
     }
     try std.testing.expectEqual(total, bound.weight_bytes);
+
+    // The arena holds each consumed tensor once, in order of first use, without overlap.
+    try std.testing.expectEqual(toy_profile.tensors.len - 1, bound.placements.len);
+    try std.testing.expectEqualStrings("embd.weight", bound.placements[0].tensor.name);
+    var end: u64 = 0;
+    for (bound.placements) |placed| {
+        try std.testing.expect(placed.arena_offset >= end);
+        try std.testing.expectEqual(@as(u64, 0), placed.arena_offset % arena_align);
+        end = placed.arena_offset + placed.tensor.bytes;
+    }
+    try std.testing.expect(bound.arena_bytes >= end);
+}
+
+test "resolve: a probe may consume part of a file" {
+    const bound = comptime resolve(toy.model, toy_profile, .{ .allow_unused = true });
+    try std.testing.expectEqual(toy_profile.tensors.len - 1, bound.placements.len);
 }
 
 fn mutated(comptime edit: fn (*[toy_profile.tensors.len]profile.Tensor) void) profile.Profile {

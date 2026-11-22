@@ -23,7 +23,7 @@ fn PhaseKernel(comptime Model: type, comptime index: usize) type {
         fn entry(ctx: *const runtime.abi.Ctx, visit: u32) callconv(.kernel) void {
             const visits: [*]addrspace(.global) const Model.Visit = @ptrFromInt(ctx.visits);
             const binding: runtime.Binding(Model, kernel.variant) = .{ .ctx = ctx, .visit = &visits[visit] };
-            kernel.phase.run(exec.current(), binding);
+            runtime.exec.runOnDevice(kernel.phase, exec.current(kernel.phase.scratch_bytes), binding, exec.ops(kernel.phase.width));
         }
     };
 }

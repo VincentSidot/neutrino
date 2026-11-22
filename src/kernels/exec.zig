@@ -12,7 +12,7 @@ inline fn gridSize() u32 {
 }
 
 /// Barrier across the threads of one CTA.
-inline fn blockBarrier() void {
+pub inline fn blockBarrier() void {
     asm volatile ("bar.sync 0;");
 }
 
@@ -21,12 +21,50 @@ inline fn fence() void {
     asm volatile ("membar.gl;");
 }
 
-/// This thread among those of the running one-dimensional grid: what a phase
-/// body receives, in a kernel of its own or between two grid barriers.
-pub inline fn current() runtime.exec.Thread {
+/// One butterfly step: the value of the lane whose index differs by `mask`.
+inline fn shuffleXor(bits: u32, mask: u32) u32 {
+    return asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+        : [out] "=r" (-> u32),
+        : [in] "r" (bits),
+          [mask] "r" (mask),
+    );
+}
+
+/// Sum over the calling lane's group of `width` lanes, in the butterfly order
+/// of `quant.group.sum`. Every lane of the warp must call it.
+pub inline fn groupSum(comptime width: u32, value: f32) f32 {
+    var sum = value;
+    comptime var step: u32 = 1;
+    inline while (step < width) : (step *= 2) {
+        const other: f32 = @bitCast(shuffleXor(@bitCast(sum), step));
+        sum += other;
+    }
+    return sum;
+}
+
+/// What `runtime.exec.runOnDevice` needs from the device.
+pub fn ops(comptime width: u32) runtime.exec.DeviceOps(width) {
+    return .{ .barrier = blockBarrier, .groupSum = groupSum };
+}
+
+/// Scratch memory of a phase: a static shared-memory array per size, so that
+/// a kernel only reserves what its own phase asks for.
+fn Scratch(comptime bytes: u32) type {
+    return struct {
+        var buffer: [bytes]u8 align(runtime.exec.scratch_align) addrspace(.shared) = undefined;
+    };
+}
+
+/// This thread among those of the running one-dimensional grid, with the
+/// scratch memory of a phase that asks for `scratch_bytes`.
+pub inline fn current(comptime scratch_bytes: u32) runtime.exec.Thread {
     return .{
         .index = @workGroupId(0) * @workGroupSize(0) + @workItemId(0),
         .count = gridSize() * @workGroupSize(0),
+        .lane = @workItemId(0),
+        .lanes = @workGroupSize(0),
+        // Never dereferenced when the phase has no scratch memory.
+        .scratch = if (scratch_bytes == 0) @ptrFromInt(runtime.exec.scratch_align) else &Scratch(scratch_bytes).buffer,
     };
 }
 

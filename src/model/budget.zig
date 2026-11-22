@@ -97,7 +97,7 @@ pub fn vram(comptime bound: resolve.Bound, comptime limits: Limits) Vram {
         }
         var registers: u64 = 0;
         for (bound.model.registers) |reg| registers += @as(u64, reg.width) * reg.depth * limits.max_rows * @sizeOf(f32);
-        return .{ .weights = bound.weight_bytes, .state = state, .registers = registers };
+        return .{ .weights = bound.arena_bytes, .state = state, .registers = registers };
     }
 }
 
@@ -121,7 +121,7 @@ pub fn traffic(comptime bound: resolve.Bound, comptime ctx: u32, comptime kv_for
                 };
                 result.weights.getPtr(tensor.format).* += read;
                 for (item.companions) |maybe| {
-                    if (maybe) |comp| result.weights.getPtr(comp.format).* += comp.bytes;
+                    if (maybe) |comp| result.weights.getPtr(comp.tensor.format).* += comp.tensor.bytes;
                 }
             }
             for (entry.visit.block.state) |slot| {
@@ -139,7 +139,7 @@ const toy_bound = resolve.resolve(toy.model, @import("testdata/toy.zon"), .{ .ig
 
 test "vram: weights once, state per visit, registers per row" {
     const need = comptime vram(toy_bound, .{ .max_ctx = 100, .max_rows = 2 });
-    try std.testing.expectEqual(toy_bound.weight_bytes, need.weights);
+    try std.testing.expectEqual(toy_bound.arena_bytes, need.weights);
     // 7 layer visits, each a ring of (4 + 2) positions x 2 heads x 8 dims x K,V x f16.
     try std.testing.expectEqual(@as(u64, 7 * 6 * 2 * 8 * 2 * 2), need.state);
     // cur 64 + bank 64 + logits 16 floats, two rows.

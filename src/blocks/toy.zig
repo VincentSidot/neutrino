@@ -47,16 +47,11 @@ pub fn Embed(comptime dims: Dims) type {
             return rows * dims.width;
         }
 
-        fn lookup(x: anytype, b: anytype) void {
-            const table = b.tensor("table");
-            const step = b.step();
-            var work = x.each(perElement(step.rows));
-            while (work.next()) |item| {
-                const row = item / dims.width;
-                const col = item % dims.width;
-                const token = (step.pos + row) % dims.vocab;
-                b.reg("cur", row)[col] = table[token * dims.width + col];
-            }
+        fn lookup(_: anytype, b: anytype, item: u32) void {
+            const row = item / dims.width;
+            const col = item % dims.width;
+            const token = (b.step().pos + row) % dims.vocab;
+            b.reg("cur", row)[col] = b.tensor("table")[token * dims.width + col];
         }
     };
 }
@@ -148,53 +143,36 @@ pub fn Layer(comptime dims: Dims, comptime control: bool) type {
 
         // ---- level 0 -------------------------------------------------------
 
-        fn gemv(x: anytype, b: anytype) void {
-            var work = x.each(perElement(b.step().rows));
-            while (work.next()) |item| {
-                const row = item / width;
-                b.reg("proj", row)[item % width] = dot(b.tensor("mat"), b.reg("cur", row), item % width);
-            }
+        fn gemv(_: anytype, b: anytype, item: u32) void {
+            const row = item / width;
+            b.reg("proj", row)[item % width] = dot(b.tensor("mat"), b.reg("cur", row), item % width);
         }
 
-        fn sumsqPartial(x: anytype, b: anytype) void {
-            var work = x.each(perChunk(b.step().rows));
-            while (work.next()) |item| {
-                const row = item / chunks;
-                const proj = b.reg("proj", row) + (item % chunks) * chunk;
-                var acc: f32 = 0;
-                for (0..chunk) |idx| acc = @mulAdd(f32, proj[idx], proj[idx], acc);
-                b.reg("partials", row)[item % chunks] = acc;
-            }
+        fn sumsqPartial(_: anytype, b: anytype, item: u32) void {
+            const row = item / chunks;
+            const proj = b.reg("proj", row) + (item % chunks) * chunk;
+            var acc: f32 = 0;
+            for (0..chunk) |idx| acc = @mulAdd(f32, proj[idx], proj[idx], acc);
+            b.reg("partials", row)[item % chunks] = acc;
         }
 
-        fn sumsqFinal(x: anytype, b: anytype) void {
-            var work = x.each(perRow(b.step().rows));
-            while (work.next()) |row| b.reg("scale", row)[0] = scaleOf(b.reg("partials", row));
+        fn sumsqFinal(_: anytype, b: anytype, row: u32) void {
+            b.reg("scale", row)[0] = scaleOf(b.reg("partials", row));
         }
 
-        fn normalise(x: anytype, b: anytype) void {
-            var work = x.each(perElement(b.step().rows));
-            while (work.next()) |item| {
-                const row = item / width;
-                b.reg("cur", row)[item % width] = normalised(b, row, item % width, b.reg("scale", row)[0]);
-            }
+        fn normalise(_: anytype, b: anytype, item: u32) void {
+            const row = item / width;
+            b.reg("cur", row)[item % width] = normalised(b, row, item % width, b.reg("scale", row)[0]);
         }
 
-        fn ringMix(x: anytype, b: anytype) void {
-            var work = x.each(perElement(b.step().rows));
-            while (work.next()) |item| {
-                b.reg("cur", item / width)[item % width] += ringMean(b.state("ring"), item % width);
-            }
+        fn ringMix(_: anytype, b: anytype, item: u32) void {
+            b.reg("cur", item / width)[item % width] += ringMean(b.state("ring"), item % width);
         }
 
-        fn ringWrite(x: anytype, b: anytype) void {
-            const step = b.step();
-            var work = x.each(perElement(step.rows));
-            while (work.next()) |item| {
-                const row = item / width;
-                const slot = (step.pos + row) % dims.lags;
-                b.state("ring")[slot * width + item % width] = b.reg("cur", row)[item % width];
-            }
+        fn ringWrite(_: anytype, b: anytype, item: u32) void {
+            const row = item / width;
+            const slot = (b.step().pos + row) % dims.lags;
+            b.state("ring")[slot * width + item % width] = b.reg("cur", row)[item % width];
         }
 
         // ---- level 1 -------------------------------------------------------
@@ -202,34 +180,27 @@ pub fn Layer(comptime dims: Dims, comptime control: bool) type {
         /// One item per norm chunk: its `chunk` rows of the product and their
         /// partial sum of squares, without the product going through memory
         /// twice.
-        fn gemvPartial(x: anytype, b: anytype) void {
-            var work = x.each(perChunk(b.step().rows));
-            while (work.next()) |item| {
-                const row = item / chunks;
-                const first = (item % chunks) * chunk;
-                var acc: f32 = 0;
-                for (0..chunk) |idx| {
-                    const value = dot(b.tensor("mat"), b.reg("cur", row), first + @as(u32, @intCast(idx)));
-                    b.reg("proj", row)[first + idx] = value;
-                    acc = @mulAdd(f32, value, value, acc);
-                }
-                b.reg("partials", row)[item % chunks] = acc;
+        fn gemvPartial(_: anytype, b: anytype, item: u32) void {
+            const row = item / chunks;
+            const first = (item % chunks) * chunk;
+            var acc: f32 = 0;
+            for (0..chunk) |idx| {
+                const value = dot(b.tensor("mat"), b.reg("cur", row), first + @as(u32, @intCast(idx)));
+                b.reg("proj", row)[first + idx] = value;
+                acc = @mulAdd(f32, value, value, acc);
             }
+            b.reg("partials", row)[item % chunks] = acc;
         }
 
         /// Everything after the norm's reduction is element-wise, so it is one
         /// phase and the value stays in a register until its two stores.
-        fn finish(x: anytype, b: anytype) void {
-            const step = b.step();
-            var work = x.each(perElement(step.rows));
-            while (work.next()) |item| {
-                const row = item / width;
-                const col = item % width;
-                const ring = b.state("ring");
-                const value = normalised(b, row, col, scaleOf(b.reg("partials", row))) + ringMean(ring, col);
-                b.reg("cur", row)[col] = value;
-                ring[((step.pos + row) % dims.lags) * width + col] = value;
-            }
+        fn finish(_: anytype, b: anytype, item: u32) void {
+            const row = item / width;
+            const col = item % width;
+            const ring = b.state("ring");
+            const value = normalised(b, row, col, scaleOf(b.reg("partials", row))) + ringMean(ring, col);
+            b.reg("cur", row)[col] = value;
+            ring[((b.step().pos + row) % dims.lags) * width + col] = value;
         }
     };
 }
@@ -253,15 +224,12 @@ pub fn Boundary(comptime dims: Dims, comptime pass: u32) type {
             return rows * dims.width;
         }
 
-        fn exchange(x: anytype, b: anytype) void {
-            var work = x.each(perElement(b.step().rows));
-            while (work.next()) |item| {
-                const cur = &b.reg("cur", item / dims.width)[item % dims.width];
-                const bank = &b.reg("bank", item / dims.width)[item % dims.width];
-                const received = cur.*;
-                if (pass != 0) cur.* = 0.5 * (received + bank.*);
-                bank.* = received;
-            }
+        fn exchange(_: anytype, b: anytype, item: u32) void {
+            const cur = &b.reg("cur", item / dims.width)[item % dims.width];
+            const bank = &b.reg("bank", item / dims.width)[item % dims.width];
+            const received = cur.*;
+            if (pass != 0) cur.* = 0.5 * (received + bank.*);
+            bank.* = received;
         }
     };
 }
@@ -288,16 +256,13 @@ pub fn Head(comptime dims: Dims) type {
             return rows * dims.vocab;
         }
 
-        fn project(x: anytype, b: anytype) void {
+        fn project(_: anytype, b: anytype, item: u32) void {
             const table = b.tensor("table");
-            var work = x.each(perLogit(b.step().rows));
-            while (work.next()) |item| {
-                const row = item / dims.vocab;
-                const cur = b.reg("cur", row);
-                var acc: f32 = 0;
-                for (0..dims.width) |col| acc = @mulAdd(f32, table[(item % dims.vocab) * dims.width + col], cur[col], acc);
-                b.reg("logits", row)[item % dims.vocab] = acc;
-            }
+            const row = item / dims.vocab;
+            const cur = b.reg("cur", row);
+            var acc: f32 = 0;
+            for (0..dims.width) |col| acc = @mulAdd(f32, table[(item % dims.vocab) * dims.width + col], cur[col], acc);
+            b.reg("logits", row)[item % dims.vocab] = acc;
         }
     };
 }

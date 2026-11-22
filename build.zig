@@ -102,6 +102,14 @@ pub fn build(b: *std.Build) void {
     engine_mod.addImport("cuda", cuda_mod);
     engine_mod.addImport("runtime", runtime.module(b, &cache));
 
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_mod.addImport("cuda", cuda_mod);
+    bench_mod.addImport("runtime", runtime.module(b, &cache));
+
     const lib_mod = b.addModule("neutrino", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -111,6 +119,7 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("weights", weights_mod);
     lib_mod.addImport("cuda", cuda_mod);
     lib_mod.addImport("engine", engine_mod);
+    lib_mod.addImport("bench", bench_mod);
     lib_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
 
     const exe = b.addExecutable(.{

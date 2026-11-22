@@ -17,5 +17,7 @@ pub const cuda = @import("cuda");
 pub const runtime = @import("runtime");
 /// Host side of a decode.
 pub const engine = @import("engine");
+/// Machine measurements.
+pub const bench = @import("bench");
 /// PTX of every kernel of the binary, NUL-terminated.
 pub const kernels_ptx: [:0]const u8 = @embedFile("kernels_ptx");

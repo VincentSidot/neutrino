@@ -16,7 +16,10 @@ const vram_limit_gib = 22.0;
 /// both measured on 2026-11-22. The desktop share varies; a report, not a guard.
 const held_by_others = 1.71 * 1024.0 * 1024.0 * 1024.0;
 
-const Error = error{ OutOfMemory, Unexpected, WriteFailed };
+const cuda = neutrino.cuda;
+const bench = neutrino.bench;
+
+const Error = error{ OutOfMemory, Unexpected, WriteFailed, VramBudgetExceeded } || bench.Error;
 
 /// Entry point.
 pub fn main(init: std.process.Init) Error!void {
@@ -27,8 +30,10 @@ pub fn main(init: std.process.Init) Error!void {
 
     if (args.len == 2 and std.mem.eql(u8, args[1], "budget")) {
         try budgetReport(out);
+    } else if (args.len == 2 and std.mem.eql(u8, args[1], "measure")) {
+        try measure(init.io, out);
     } else {
-        try out.writeAll("usage: neutrino budget\n");
+        try out.writeAll("usage: neutrino budget | measure\n");
     }
     try out.flush();
 }
@@ -91,4 +96,66 @@ fn budgetReport(out: *std.Io.Writer) std.Io.Writer.Error!void {
 
 fn asFloat(value: u64) f64 {
     return @floatFromInt(value);
+}
+
+fn release(result: cuda.Error!void) void {
+    result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
+}
+
+/// Machine measurements E1 to E3 of docs/design/architecture.md: grid barrier,
+/// empty kernel launches, JIT. Uses one CUDA context and under 1 MiB of device
+/// memory. The SM clock is not read here: record `nvidia-smi` around the run.
+fn measure(io: std.Io, out: *std.Io.Writer) (Error || std.Io.Writer.Error)!void {
+    try cuda.init();
+    const device = try cuda.Device.get(0);
+    const context = try cuda.Context.create(device, .{});
+    defer release(context.destroy());
+    const info = try cuda.memInfo();
+    if (asFloat(info.used()) / (1024.0 * 1024.0 * 1024.0) + 0.01 > vram_limit_gib) return error.VramBudgetExceeded;
+
+    var name_buffer: [128]u8 = undefined;
+    const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
+    try out.print("{s}, {d} SMs, {d} MiB used on the card\n", .{ try device.name(&name_buffer), sms, info.used() >> 20 });
+
+    const ptx = neutrino.kernels_ptx;
+    const jit = try bench.jit(io, ptx);
+    try out.print("\nE3  JIT of the embedded PTX ({d} bytes): {d:.1} ms (driver), {d:.1} ms (load call)\n", .{ jit.ptx_bytes, jit.driver_ms, jit.wall_ms });
+    try out.writeAll("    a driver time of 0 is a JIT cache hit: rerun with CUDA_CACHE_DISABLE=1\n");
+
+    var jit_info: cuda.Jit = .{};
+    const module = try cuda.Module.loadPtx(ptx, &jit_info);
+    defer release(module.unload());
+    const stream = try cuda.Stream.create(.{});
+    defer release(stream.destroy());
+    const control = try cuda.memory.alloc(256);
+    defer release(cuda.memory.free(control));
+    try cuda.memory.memsetD8(control, 0, 256);
+    var base: u32 = 0;
+
+    // Bring the SM clock up before anything is timed.
+    _ = try bench.barrier(module, stream, control, &base, sms, 128, true, 300_000);
+    try out.flush();
+
+    try out.writeAll("\nE1  grid barrier, device time per barrier (50 000 in a row, nothing between)\n");
+    try out.writeAll("    CTAs x threads     fenced      bare\n");
+    inline for (.{ 1, 2, 4 }) |per_sm| {
+        inline for (.{ 32, 128, 256 }) |lanes| {
+            const fenced = try bench.barrier(module, stream, control, &base, sms * per_sm, lanes, true, 50_000);
+            const bare = try bench.barrier(module, stream, control, &base, sms * per_sm, lanes, false, 50_000);
+            try out.print("    {d:>4} x {d:<3}     {d:>7.0} ns  {d:>7.0} ns\n", .{ fenced.workers, lanes, fenced.ns_each, bare.ns_each });
+            try out.flush();
+        }
+    }
+
+    try out.writeAll("\nE2  empty kernels, microseconds per kernel\n");
+    try out.writeAll("    grid          how                 queue    wall  device\n");
+    inline for (.{ .{ 1, 32 }, .{ sms, 128 } }) |shape| {
+        // First round warms the launch path up; the second is reported.
+        _ = try bench.launches(io, module, stream, shape[0], shape[1], 2000);
+        const direct = try bench.launches(io, module, stream, shape[0], shape[1], 2000);
+        try out.print("    {d:>3} x {d:<3}     2000 launches     {d:>6.2}  {d:>6.2}  {d:>6.2}\n", .{ direct.workers, direct.lanes, direct.queue_us, direct.wall_us, direct.device_us });
+        const replay = try bench.graphReplay(io, module, stream, shape[0], shape[1], 2000, 5);
+        try out.print("    {d:>3} x {d:<3}     graph, 2000 nodes {d:>6.2}  {d:>6.2}  {d:>6.2}   (built in {d:.1} ms)\n", .{ replay.workers, replay.lanes, replay.queue_us, replay.wall_us, replay.device_us, replay.build_ms });
+        try out.flush();
+    }
 }

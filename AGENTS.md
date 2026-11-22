@@ -40,6 +40,13 @@ Zig 0.17.1 is required (`minimum_zig_version` in `build.zig.zon`; `.zvm` pins it
 for the zvm launcher). Use whatever `zig` is on PATH; do not hard-code a path to
 a zig binary in scripts or hooks.
 
+**zvm trap:** the zvm launcher picks the Zig version from the `.zvm` file of the
+*current directory*. Outside the repo (a scratch directory, `/tmp`) `zig` may be
+another version: on this machine it falls back to 0.16.0, which fails on kernels
+with `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition`. Run
+`zig` from the repo root, or copy `.zvm` next to any experiment done elsewhere,
+and check `zig version` before trusting a compile error.
+
 ```sh
 zig build            # build
 zig build run -- …   # run

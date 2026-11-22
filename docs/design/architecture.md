@@ -808,17 +808,62 @@ What the measurements say:
   with `PRMT` (`vecdotq.cuh`, `get_int_from_table_16`): ~2 instructions per
   weight, at the price of the ~1 % noise measured in §12.
 
-Open decision (arithmetic of the expert products):
+Decision (2026-11-22): **C, 16-bit integer operands**, with B as the fallback
+had C stayed far from llama.cpp. It did not.
 
-| | Activations | Error against exact | Expected speed |
+| | Activations | Error against exact | Speed of the pair |
 |---|---|---|---|
-| A | F32, as now | none (float rounding) | ~130 µs, perhaps 100 with tuning |
-| B | 8-bit integers, one `IDP4A` per 4 weights, as llama.cpp | ~1 % | llama.cpp's range, 55-65 µs or better |
-| C | 16-bit integers as two 8-bit limbs, two `IDP4A` per 4 weights | ~1e-5 [est] | between A and B, to be measured |
+| A | F32 | float rounding | 130-133 µs |
+| B | 8-bit integers, as llama.cpp | ~1 % (§12) | llama.cpp: 56-63 µs |
+| **C** | 16-bit integers as two signed 8-bit limbs | **1.5e-5 to 2.9e-5 measured** | **68 µs** |
 
-B and C accumulate in integers, which are exact and order-free: every fusion
-level then gives the same bits without any rule on the order of sums inside a
-sub-block.
+How C works (`quant/nvfp4.zig`, `blocks/inkling/moe.zig`):
+
+- A small phase quantises the vector operand once, per 16-element sub-block,
+  against that sub-block's largest magnitude: `q = hi * 256 + lo`, both limbs
+  signed bytes. "Add a half towards the sign, then truncate": plain IEEE
+  operations, identical on host and device.
+- Eight codes are decoded at a time in registers with three byte permutes
+  (`PRMT`), the trick of llama.cpp's `get_int_from_table_16`: no table in
+  memory.
+- Per sub-block, two 4-way integer dot products per group of four weights
+  (`IDP4A`, one per limb), an exact 32-bit sum, one conversion to float (exact:
+  the sum is below 2^24), one multiply by the product of the two scales, one
+  fused multiply-add into the lane's partial sum. Lanes take contiguous shares
+  of a row; the 32 partial sums are added in butterfly order.
+- Integer sums are exact and order-free, so only the per-lane accumulation and
+  the butterfly are "ordered" operations.
+
+Measured on the real weights (layer 0, prompt p1, positions 0, 3, 7; device time
+over 200 runs; SM clock 1935-1950 MHz, 61-62 °C):
+
+| | gate_up | down | both, with the two quantise phases |
+|---|---|---|---|
+| neutrino, fused phases | 40.6 µs (63 % of 936 GB/s) | 25-27 µs (46-50 %) | 71.5 µs |
+| neutrino, same with one cached expert | 30.5 µs | 20.3 µs | 56.4 µs |
+| neutrino, megakernel 82 × 1024 | | | 88-90 µs |
+| llama.cpp | 34.2 µs (75 %) | 22.0-28.8 µs | 59-66 µs with its two `quantize_q8_1` |
+| bandwidth floor | 25.5 µs | 12.7 µs | 38 µs |
+
+- Every execution (CPU twin ops and phases, GPU ops, phases, megakernel) gives
+  the same bits.
+- Against llama.cpp's taps the CPU twin stays at 0.5 % / 0.9 % (the reference's
+  noise); against the exact product computed in f64 it is at 2e-5.
+- **Status against the reference kernel: 10-20 % slower, about 300 times more
+  accurate.** Roadmap step 3's criterion (validated, and benchmarked against
+  the reference engine's equivalent kernel) is met; parity or better is left to
+  the tuning below and to fusion (step 6).
+
+Known slack, in the order I would try it:
+
+1. The loop spends ~14 of its ~70 instructions per sub-block re-materialising
+   constants for the inline-PTX permutes, and more on index arithmetic.
+2. Codes are loaded as 32-bit words (blocks are 36 bytes, 4-byte aligned). A
+   lossless repack with the codes of a row contiguous would allow 128-bit loads.
+3. The two quantise phases cost 2.5 µs each for almost no work: launch cost.
+   They belong in the phase before them (the norm, the SITU activation).
+4. The megakernel needs ~1000 threads per SM to keep up, and pays one staging
+   per round.
 
 Reference profile, for the record (llama.cpp `690b87d88`, plain decode, context
 ~100, tokens 96-127, `nsys`):

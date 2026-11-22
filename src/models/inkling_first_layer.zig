@@ -28,7 +28,7 @@ fn first(idx: u32, _: u32) model.desc.Block {
 pub const desc: model.Desc = .{
     .name = "inkling-first-layer",
     .arch = inkling2_mini.desc.arch,
-    .registers = inkling.layer.registers(dims, inkling2_mini.window, inkling2_mini.n_layer / inkling2_mini.group),
+    .registers = inkling.layer.registers(dims, inkling2_mini.window, inkling2_mini.window, inkling2_mini.depth),
     .program = &.{
         .{ .block = .of(inkling.Embed(dims)) },
         .{ .layers = .{ .from = probed_layer, .end = probed_layer + 1, .make = first } },

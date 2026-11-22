@@ -35,7 +35,7 @@ const blocks: Shared = .{ .name = "blocks", .path = "src/blocks/root.zig", .deps
 const models: Shared = .{ .name = "models", .path = "src/models/root.zig", .deps = &.{ &quant, &model, &blocks, &runtime } };
 const shared_modules = [_]*const Shared{ &quant, &mathx, &model, &runtime, &blocks, &models };
 
-/// Build graph. Steps: run, test, test-gpu, profile, ptx, sass, fmt, lint.
+/// Build graph. Steps: run, test, test-gpu, test-ref, profile, ptx, sass, assemble, fmt, lint.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -48,33 +48,51 @@ pub fn build(b: *std.Build) void {
         .os_tag = .cuda,
         .cpu_model = .{ .explicit = &std.Target.nvptx.cpu.sm_86 },
     });
-    const kernels_mod = b.createModule(.{
-        .root_source_file = b.path("src/kernels/root.zig"),
-        .target = gpu_target,
-        // Kernels are always optimised: Debug kernels are not a supported mode.
-        .optimize = .ReleaseFast,
-    });
-    for (shared_modules) |s| kernels_mod.addImport(s.name, s.module(b, &cache));
-    const kernels = b.addObject(.{ .name = "kernels", .root_module = kernels_mod });
-    // The NVPTX backend only emits assembly; the "object" is never produced.
-    const ptx = kernels.getEmittedAsm();
-
+    // One PTX module per model: a test or a run loads (and the driver
+    // JIT-compiles) only the kernels it needs. The full model alone is 1839
+    // kernels and 13 MB of PTX.
     const ptx_step = b.step("ptx", "Install the kernels' PTX in zig-out/ for reading");
-    ptx_step.dependOn(&b.addInstallFile(ptx, "kernels.ptx").step);
+    const sass_step = b.step("sass", "Assemble the PTX with ptxas and install the SASS listings");
+    const assemble_step = b.step("assemble", "Assemble every PTX module with ptxas (checks inline PTX)");
+    const kernel_sets = [_][]const u8{ "toy", "expert_probe", "inkling_first_layer", "inkling2_mini" };
+    var ptx_of: [kernel_sets.len]std.Build.LazyPath = undefined;
+    var kernel_objects: [kernel_sets.len]*std.Build.Step.Compile = undefined;
+    for (kernel_sets, 0..) |set, idx| {
+        const set_options = b.addOptions();
+        set_options.addOption([]const u8, "model", set);
+        const kernels_mod = b.createModule(.{
+            .root_source_file = b.path("src/kernels/root.zig"),
+            .target = gpu_target,
+            // Kernels are always optimised: Debug kernels are not a supported mode.
+            .optimize = .ReleaseFast,
+        });
+        for (shared_modules) |s| kernels_mod.addImport(s.name, s.module(b, &cache));
+        kernels_mod.addOptions("kernel_options", set_options);
+        const kernels = b.addObject(.{ .name = b.fmt("kernels_{s}", .{set}), .root_module = kernels_mod });
+        // The NVPTX backend only emits assembly; the "object" is never produced.
+        const set_ptx = kernels.getEmittedAsm();
+        ptx_of[idx] = set_ptx;
+        kernel_objects[idx] = kernels;
+        ptx_step.dependOn(&b.addInstallFile(set_ptx, b.fmt("kernels_{s}.ptx", .{set})).step);
 
-    // Offline assembly with the toolkit's ptxas, for reading the SASS. The
-    // driver JIT-compiles the embedded PTX at run time, so this is not what
-    // runs unless the cubin itself gets embedded (architecture.md, choice 8).
-    const ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
-    ptxas.addFileArg(ptx);
-    ptxas.addArg("-o");
-    const cubin = ptxas.addOutputFileArg("kernels.cubin");
-    const cuobjdump = b.addSystemCommand(&.{ "cuobjdump", "-sass" });
-    cuobjdump.addFileArg(cubin);
-    const sass = cuobjdump.captureStdOut(.{});
-    const sass_step = b.step("sass", "Assemble the PTX with ptxas and install the SASS listing");
-    sass_step.dependOn(&b.addInstallFile(cubin, "kernels.cubin").step);
-    sass_step.dependOn(&b.addInstallFile(sass, "kernels.sass").step);
+        // Offline assembly with the toolkit's ptxas, for reading the SASS. The
+        // driver JIT-compiles the embedded PTX at run time, so this is not what
+        // runs unless the cubin itself gets embedded (architecture.md, choice 8).
+        const ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
+        ptxas.addFileArg(set_ptx);
+        ptxas.addArg("-o");
+        const cubin = ptxas.addOutputFileArg(b.fmt("kernels_{s}.cubin", .{set}));
+        assemble_step.dependOn(&ptxas.step);
+        const cuobjdump = b.addSystemCommand(&.{ "cuobjdump", "-sass" });
+        cuobjdump.addFileArg(cubin);
+        const sass = cuobjdump.captureStdOut(.{});
+        sass_step.dependOn(&b.addInstallFile(cubin, b.fmt("kernels_{s}.cubin", .{set})).step);
+        sass_step.dependOn(&b.addInstallFile(sass, b.fmt("kernels_{s}.sass", .{set})).step);
+    }
+    const ptx_toy = ptx_of[0];
+    const ptx_expert_probe = ptx_of[1];
+    const ptx_first_layer = ptx_of[2];
+    const ptx_model = ptx_of[3];
 
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
@@ -128,7 +146,7 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("engine", engine_mod);
     lib_mod.addImport("bench", bench_mod);
     lib_mod.addImport("validate", validate_mod);
-    lib_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
+    lib_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx_toy });
 
     const exe = b.addExecutable(.{
         .name = "neutrino",
@@ -192,8 +210,8 @@ pub fn build(b: *std.Build) void {
     // Compiling the kernels is part of the CPU tests: a kernel that no longer
     // builds must block a commit. So is assembling them where the toolkit is
     // installed: inline PTX is only checked by ptxas.
-    test_step.dependOn(&kernels.step);
-    if (b.findProgram(.{ .names = &.{"ptxas"} }) != null) test_step.dependOn(&ptxas.step);
+    for (kernel_objects) |kernels| test_step.dependOn(&kernels.step);
+    if (b.findProgram(.{ .names = &.{"ptxas"} }) != null) test_step.dependOn(assemble_step);
 
     // `test-gpu` runs on the card. Machine safety (AGENTS.md) applies.
     const gpu_tests_mod = b.createModule(.{
@@ -202,7 +220,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "cuda", .module = cuda_mod }},
     });
-    gpu_tests_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
+    gpu_tests_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx_toy });
     const test_gpu_step = b.step("test-gpu", "Run tests that need the GPU");
     test_gpu_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "gpu", .root_module = gpu_tests_mod })).step);
 
@@ -217,7 +235,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "models", .module = models.module(b, &cache) },
         },
     });
-    levels_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
+    levels_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx_toy });
     const levels_test = b.addTest(.{ .name = "gpu-levels", .root_module = levels_mod });
     test_gpu_step.dependOn(&b.addRunArtifact(levels_test).step);
     // The GPU tests must keep compiling even where they cannot run.
@@ -246,32 +264,45 @@ pub fn build(b: *std.Build) void {
         },
     });
     ref_mod.addOptions("ref_options", ref_options);
-    ref_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
+    ref_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx_expert_probe });
     const ref_test = b.addTest(.{ .name = "ref-experts", .root_module = ref_mod });
     const test_ref_step = b.step("test-ref", "Run tests against the real weights and the reference dumps (GPU)");
     test_ref_step.dependOn(&b.addRunArtifact(ref_test).step);
     test_step.dependOn(&ref_test.step);
 
-    const ref_layer_mod = b.createModule(.{
-        .root_source_file = b.path("tests/ref_layer.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-        .imports = &.{
-            .{ .name = "cuda", .module = cuda_mod },
-            .{ .name = "engine", .module = engine_mod },
-            .{ .name = "weights", .module = weights_mod },
-            .{ .name = "validate", .module = validate_mod },
-            .{ .name = "runtime", .module = runtime.module(b, &cache) },
-            .{ .name = "models", .module = models.module(b, &cache) },
-        },
-    });
-    ref_layer_mod.addOptions("ref_options", ref_options);
-    ref_layer_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
-    const ref_layer_test = b.addTest(.{ .name = "ref-layer", .root_module = ref_layer_mod });
-    const test_layer_step = b.step("test-layer", "Run the first-layer test against the reference dumps (GPU)");
-    test_layer_step.dependOn(&b.addRunArtifact(ref_layer_test).step);
-    test_ref_step.dependOn(&b.addRunArtifact(ref_layer_test).step);
-    test_step.dependOn(&ref_layer_test.step);
+    // The same harness on the first layer (quick) and on the whole model
+    // (17 GiB of weights, minutes of CPU twin).
+    const Harness = struct { name: []const u8, step: []const u8, about: []const u8, model: []const u8, ptx: std.Build.LazyPath, in_test_ref: bool };
+    for ([_]Harness{
+        .{ .name = "ref-layer", .step = "test-layer", .about = "First layer against the reference dumps (GPU)", .model = "inkling_first_layer", .ptx = ptx_first_layer, .in_test_ref = true },
+        .{ .name = "ref-model", .step = "test-inkling", .about = "Whole model against the reference dumps (GPU, 17.5 GiB)", .model = "inkling2_mini", .ptx = ptx_model, .in_test_ref = false },
+    }) |harness| {
+        const harness_options = b.addOptions();
+        harness_options.addOption([]const u8, "model", harness.model);
+        harness_options.addOption(bool, "gpu", b.option(bool, b.fmt("{s}-gpu", .{harness.name}), "Run the GPU part of the harness") orelse true);
+        harness_options.addOption(u32, "positions", b.option(u32, b.fmt("{s}-positions", .{harness.name}), "Positions of the prompt to run") orelse 8);
+        const harness_mod = b.createModule(.{
+            .root_source_file = b.path("tests/ref_layer.zig"),
+            .target = target,
+            // The CPU twin of the whole model is tens of seconds per token.
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "weights", .module = weights_mod },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "runtime", .module = runtime.module(b, &cache) },
+                .{ .name = "models", .module = models.module(b, &cache) },
+            },
+        });
+        harness_mod.addOptions("ref_options", ref_options);
+        harness_mod.addOptions("harness_options", harness_options);
+        harness_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = harness.ptx });
+        const harness_test = b.addTest(.{ .name = harness.name, .root_module = harness_mod });
+        b.step(harness.step, harness.about).dependOn(&b.addRunArtifact(harness_test).step);
+        if (harness.in_test_ref) test_ref_step.dependOn(&b.addRunArtifact(harness_test).step);
+        test_step.dependOn(&harness_test.step);
+    }
 
     // ---- Formatting and lint ---------------------------------------------------
     // `zig build fmt` rewrites the sources in place; `zig build lint` only

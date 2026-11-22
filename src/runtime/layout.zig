@@ -101,6 +101,10 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
         const state_offsets = state_table;
 
         const prefix = symbolPrefix(bound.model.name);
+        // First kernel of each (variant, list); `no_kernels` when the block
+        // has no such list.
+        const no_kernels = std.math.maxInt(usize);
+        var kernel_base: [bound.variant_count][2]usize = @splat(.{ no_kernels, no_kernels });
         var all_kernels: []const Kernel = &.{};
         for (0..bound.variant_count) |variant| {
             const block = bound.visits[firsts[variant]].visit.block;
@@ -109,17 +113,22 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                     .ops => block.ops,
                     .phases => block.phases orelse continue,
                 };
-                for (phases, 0..) |phase, index| {
-                    all_kernels = all_kernels ++ [_]Kernel{.{
+                kernel_base[variant][@backingInt(list)] = all_kernels.len;
+                var batch: [phases.len]Kernel = undefined;
+                for (phases, &batch, 0..) |phase, *kernel, index| {
+                    kernel.* = .{
                         .name = std.fmt.comptimePrint("{s}_v{d}_{c}{d}", .{ prefix, variant, @tagName(list)[0], index }),
                         .variant = variant,
                         .list = list,
                         .index = index,
                         .phase = phase,
-                    }};
+                    };
                 }
+                const frozen = batch;
+                all_kernels = all_kernels ++ &frozen;
             }
         }
+        const kernel_bases = kernel_base;
         const kernel_table = all_kernels;
 
         return struct {
@@ -149,6 +158,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
             /// Largest scratch memory any phase asks for.
             pub const scratch_bytes: u32 = blk: {
+                @setEvalBranchQuota(1_000_000);
                 var most: u32 = 0;
                 for (kernel_table) |kernel| most = @max(most, kernel.phase.scratch_bytes);
                 break :blk most;
@@ -200,10 +210,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             }
 
             fn kernelIndex(comptime variant: usize, comptime list: Level, comptime index: usize) usize {
-                for (kernel_table, 0..) |kernel, pos| {
-                    if (kernel.variant == variant and kernel.list == list and kernel.index == index) return pos;
-                }
-                unreachable;
+                return kernel_bases[variant][@backingInt(list)] + index;
             }
 
             /// Position of a tensor (or companion) of a variant in `Visit.tensors`.
@@ -265,6 +272,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             /// same code fills a table of device addresses for the GPU and of
             /// host addresses for the CPU twin.
             pub fn fill(table: *[visit_count]Visit, weights_base: u64, state_base: u64) void {
+                @setEvalBranchQuota(1_000_000);
                 inline for (bound.visits, 0..) |entry, idx| {
                     var visit: Visit = std.mem.zeroes(Visit);
                     visit.variant = entry.variant;
@@ -337,6 +345,12 @@ pub fn Binding(comptime Model: type, comptime variant: usize) type {
         /// A register, for token row `row`.
         pub inline fn reg(self: Self, comptime name: []const u8, row: u32) [*]addrspace(space) f32 {
             return self.regEntry(name, row, 0);
+        }
+
+        /// A register as elements of `T` (32 bits wide), for token row `row`.
+        pub inline fn regAs(self: Self, comptime T: type, comptime name: []const u8, row: u32) [*]addrspace(space) T {
+            comptime std.debug.assert(@sizeOf(T) == @sizeOf(f32));
+            return @ptrCast(self.regEntry(name, row, 0));
         }
 
         /// A register holding 32-bit integers (indices), for token row `row`.

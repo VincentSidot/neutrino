@@ -45,25 +45,30 @@ pub const Order = enum {
     }
 };
 
-/// Quantises the 16 elements at `x`. Writes `words` words and the scale.
+/// Quantises the 16 elements at `x`. Writes `words` words, the scale, and the
+/// sum of the 16 quantised elements (an exact integer, used by products on
+/// affine weights: value = scale * weight - minimum).
 ///
 /// Rounding is "add a half towards the sign, then truncate": plain IEEE
 /// operations with the same result on the host and on the device.
-pub inline fn quantizeSub(comptime order: Order, x: anytype, out: anytype, scale: anytype) void {
+pub inline fn quantizeSub(comptime order: Order, x: anytype, out: anytype, scale: anytype, sum: anytype) void {
     var most: f32 = 0;
     inline for (0..sub_elems) |idx| most = @max(most, @abs(x[idx]));
     // Also taken for a sub-block of NaNs: `@max` ignores them.
     if (!(most > 0)) {
         inline for (0..words) |idx| out[idx] = 0;
         scale.* = 0;
+        sum.* = 0;
         return;
     }
     const inverse = @as(f32, max) / most;
     var packed_limbs: [words]u32 = @splat(0);
+    var total: i32 = 0;
     inline for (0..sub_elems) |idx| {
         const scaled = x[idx] * inverse;
         const half: f32 = if (scaled < 0) -0.5 else 0.5;
         const value: i32 = @intFromFloat(scaled + half);
+        total += value;
         const high = (value + 128) >> 8;
         const low = value - (high << 8);
         const pos = comptime order.position(idx);
@@ -73,6 +78,7 @@ pub inline fn quantizeSub(comptime order: Order, x: anytype, out: anytype, scale
     }
     inline for (0..words) |idx| out[idx] = packed_limbs[idx];
     scale.* = most / @as(f32, max);
+    sum.* = total;
 }
 
 /// `acc` plus the dot product of the four signed bytes of `lhs` and `rhs`
@@ -124,7 +130,8 @@ test "quantizeSub: limbs rebuild the elements within half a step, in both orders
     inline for (.{ Order.natural, Order.nibble_pairs }) |order| {
         var limbs: [words]u32 = undefined;
         var scale: f32 = undefined;
-        quantizeSub(order, &x, &limbs, &scale);
+        var total: i32 = undefined;
+        quantizeSub(order, &x, &limbs, &scale, &total);
 
         var largest: f32 = 0;
         for (x) |value| largest = @max(largest, @abs(value));
@@ -135,13 +142,17 @@ test "quantizeSub: limbs rebuild the elements within half a step, in both orders
             const low: i8 = @bitCast(@as(u8, @truncate(limbs[2 * (pos / 4) + 1] >> @intCast(8 * (pos % 4)))));
             const rebuilt = @as(f32, @floatFromInt(@as(i32, high) * 256 + low)) * scale;
             try std.testing.expect(@abs(rebuilt - value) <= scale * 0.5001);
+            total -= @as(i32, high) * 256 + low;
         }
+        try std.testing.expectEqual(@as(i32, 0), total);
     }
 
     const zeros: [sub_elems]f32 = @splat(0);
     var limbs: [words]u32 = undefined;
     var scale: f32 = undefined;
-    quantizeSub(.natural, &zeros, &limbs, &scale);
+    var total: i32 = undefined;
+    quantizeSub(.natural, &zeros, &limbs, &scale, &total);
+    try std.testing.expectEqual(@as(i32, 0), total);
     try std.testing.expectEqual(@as(f32, 0), scale);
     try std.testing.expectEqual(@as(u32, 0), limbs[3]);
 }

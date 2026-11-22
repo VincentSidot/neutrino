@@ -110,18 +110,20 @@ pub fn traffic(comptime bound: resolve.Bound, comptime ctx: u32, comptime kv_for
         for (bound.visits) |entry| {
             for (entry.tensors) |item| {
                 const tensor = item.tensor;
+                // What is read is the device layout, which is larger than the
+                // file's for the formats converted to 8-bit rows.
                 const read: u64 = switch (item.slot.traffic) {
-                    .all => tensor.bytes,
+                    .all => item.device_bytes,
                     .none => 0,
                     .outer => |count| blk: {
                         const outer = tensor.shape[tensor.shape.len - 1];
                         std.debug.assert(count <= outer);
-                        break :blk tensor.bytes / outer * count;
+                        break :blk item.device_bytes / outer * count;
                     },
                 };
                 result.weights.getPtr(tensor.format).* += read;
                 for (item.companions) |maybe| {
-                    if (maybe) |comp| result.weights.getPtr(comp.tensor.format).* += comp.tensor.bytes;
+                    if (maybe) |comp| result.weights.getPtr(comp.tensor.format).* += comp.device_bytes;
                 }
             }
             for (entry.visit.block.state) |slot| {

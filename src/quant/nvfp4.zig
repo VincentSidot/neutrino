@@ -192,7 +192,8 @@ test "dotRow is within the 16-bit quantisation error of the exact product" {
 
     var acts: [blocks * 4 * act.words]u32 = undefined;
     var act_scales: [blocks * 4]f32 = undefined;
-    for (0..blocks * 4) |sub| act.quantizeSub(act_order, x[sub * sub_elems ..].ptr, acts[sub * act.words ..].ptr, &act_scales[sub]);
+    var unused: i32 = undefined;
+    for (0..blocks * 4) |sub| act.quantizeSub(act_order, x[sub * sub_elems ..].ptr, acts[sub * act.words ..].ptr, &act_scales[sub], &unused);
 
     var weights: [blocks * block_elems]f32 = undefined;
     dequantize(&row, &weights);

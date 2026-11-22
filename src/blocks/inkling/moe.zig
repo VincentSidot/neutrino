@@ -50,11 +50,11 @@ pub fn slot(comptime dims: family.Dims, comptime field: []const u8, comptime sha
 /// that does the quantisation once for all rows. Registers, per token row:
 ///
 ///   moe_x [d_model]            input of gate_up
-///   moe_xq, moe_xs             its quantised form: words, scales
+///   moe_xq, moe_xs, moe_xn     its quantised form: words, scales, sums
 ///   moe_topk [top_k]           expert indices
 ///   moe_gate_up [top_k][2 d_ff]
 ///   moe_hidden [top_k][d_ff]   input of down
-///   moe_hq, moe_hs             its quantised form
+///   moe_hq, moe_hs, moe_hn     its quantised form
 ///   moe_down [top_k][d_model]
 pub fn Experts(comptime dims: family.Dims) type {
     return struct {
@@ -76,9 +76,9 @@ pub fn Experts(comptime dims: family.Dims) type {
         pub const quantise_hidden: desc.Phase = .{ .name = "ffn_moe_hidden_quantised", .lanes = 32, .items = hiddenItems, .run = quantiseHidden };
         /// gate_up, level 0: one thread per row walks it once per lane of the
         /// canonical dot product.
-        pub const gate_up_op: desc.Phase = .{ .name = "ffn_moe_gate_up_scaled", .lanes = 128, .items = gateUpItems, .run = gateUp, .output = "moe_gate_up" };
+        pub const gate_up_op: desc.Phase = .{ .name = "ffn_moe_gate_up_scaled", .lanes = 128, .items = gateUpItems, .run = gateUp, .output = .{ .register = "moe_gate_up" } };
         /// down, level 0.
-        pub const down_op: desc.Phase = .{ .name = "ffn_moe_down_scaled", .lanes = 128, .items = downItems, .run = down, .output = "moe_down" };
+        pub const down_op: desc.Phase = .{ .name = "ffn_moe_down_scaled", .lanes = 128, .items = downItems, .run = down, .output = .{ .register = "moe_down" } };
 
         /// Level 0: the definition.
         pub const ops: []const desc.Phase = &.{ quantise_x, gate_up_op, quantise_hidden, down_op };
@@ -115,8 +115,9 @@ pub fn Experts(comptime dims: family.Dims) type {
         /// so it must hold rows of one expert only; and staging is paid once
         /// per CTA, so CTAs are large.
         const staged_lanes = 512;
-        /// Scratch layout: the words of every sub-block, then the scales.
-        const scratch_per_sub = (act_words + 1) * 4;
+        /// Scratch layout: the words of every sub-block, then the scales,
+        /// then the sums.
+        const scratch_per_sub = (act_words + 2) * 4;
 
         comptime {
             const rows_per_cta = staged_lanes / row_lanes;
@@ -139,28 +140,52 @@ pub fn Experts(comptime dims: family.Dims) type {
             return rows * dims.top_k * down_rows;
         }
 
+        /// Order in which the operand of a product on `field` is quantised:
+        /// it follows the order the weight format yields its weights in.
+        fn orderOf(comptime B: type, comptime field: []const u8) quant.act.Order {
+            return if (B.format(field) == .nvfp4) quant.nvfp4.act_order else quant.rows.act_order;
+        }
+
         /// One item per sub-block of the input vector.
         fn quantiseX(_: anytype, b: anytype, item: u32) void {
             const token = item / x_subs;
             const idx = item % x_subs;
-            quant.act.quantizeSub(quant.nvfp4.act_order, b.reg("moe_x", token) + idx * sub, b.regInts("moe_xq", token) + idx * act_words, &b.reg("moe_xs", token)[idx]);
+            quant.act.quantizeSub(
+                comptime orderOf(@TypeOf(b), "ffn_gate_up_exps"),
+                b.reg("moe_x", token) + idx * sub,
+                b.regInts("moe_xq", token) + idx * act_words,
+                &b.reg("moe_xs", token)[idx],
+                &b.regAs(i32, "moe_xn", token)[idx],
+            );
         }
 
         /// One item per sub-block of the hidden vector of each selected expert.
         fn quantiseHidden(_: anytype, b: anytype, item: u32) void {
             const token = item / (dims.top_k * hidden_subs);
             const idx = item % (dims.top_k * hidden_subs);
-            quant.act.quantizeSub(quant.nvfp4.act_order, b.reg("moe_hidden", token) + idx * sub, b.regInts("moe_hq", token) + idx * act_words, &b.reg("moe_hs", token)[idx]);
+            quant.act.quantizeSub(
+                comptime orderOf(@TypeOf(b), "ffn_down_exps"),
+                b.reg("moe_hidden", token) + idx * sub,
+                b.regInts("moe_hq", token) + idx * act_words,
+                &b.reg("moe_hs", token)[idx],
+                &b.regAs(i32, "moe_hn", token)[idx],
+            );
         }
 
-        /// The words of row `row` of a quantised matrix.
-        inline fn rowWords(comptime format: quant.Format, weights: anytype, row: u64, comptime inputs: u32) switch (format) {
-            .nvfp4 => [*]align(4) addrspace(@typeInfo(@TypeOf(weights)).pointer.attrs.@"addrspace" orelse .generic) const u32,
-            else => @compileError("no expert kernel for " ++ @tagName(format) ++ " yet"),
-        } {
-            // The pointer keeps the tensor's address space: on the device it
+        /// Row `row` of an expert tensor times a quantised operand: the whole
+        /// row (`member` null, the definition) or one lane's share of it.
+        inline fn rowProduct(comptime format: quant.Format, weights: anytype, row: u64, comptime inputs: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: ?u32) f32 {
+            // Pointers keep the tensor's address space: on the device it
             // decides whether the loads are LDG or generic LD.
-            return @ptrCast(@alignCast(weights + row * comptime format.bytesFor(inputs)));
+            const space = comptime @typeInfo(@TypeOf(weights)).pointer.attrs.@"addrspace" orelse .generic;
+            if (format == .nvfp4) {
+                const words: [*]align(4) addrspace(space) const u32 = @ptrCast(@alignCast(weights + row * comptime format.bytesFor(inputs)));
+                return if (member) |lane| quant.nvfp4.rowPart(words, acts, act_scales, inputs / sub, lane) else quant.nvfp4.dotRow(words, acts, act_scales, inputs / sub);
+            }
+            const layout = comptime format.deviceLayout();
+            if (layout == .verbatim) @compileError("no expert kernel for " ++ @tagName(format));
+            const bytes = weights + row * comptime layout.rowBytes(inputs);
+            return if (member) |lane| quant.rows.rowPart(layout, bytes, inputs, acts, act_scales, act_sums, lane) else quant.rows.dotRow(layout, bytes, inputs, acts, act_scales, act_sums);
         }
 
         const Row = struct { token: u32, pick: u32, row: u32 };
@@ -176,20 +201,17 @@ pub fn Experts(comptime dims: family.Dims) type {
         // ---- level 0 -------------------------------------------------------
 
         fn gateUp(_: anytype, b: anytype, item: u32) void {
-            const format = comptime @TypeOf(b).format("ffn_gate_up_exps");
             const pos = gateUpRow(item);
             const expert = b.regInts("moe_topk", pos.token)[pos.pick];
-            const words = rowWords(format, b.tensor("ffn_gate_up_exps"), @as(u64, expert) * gate_up_rows + pos.row, dims.d_model);
-            const value = quant.nvfp4.dotRow(words, b.regInts("moe_xq", pos.token), b.reg("moe_xs", pos.token), x_subs);
+            const value = rowProduct(comptime @TypeOf(b).format("ffn_gate_up_exps"), b.tensor("ffn_gate_up_exps"), @as(u64, expert) * gate_up_rows + pos.row, dims.d_model, b.regInts("moe_xq", pos.token), b.reg("moe_xs", pos.token), b.regAs(i32, "moe_xn", pos.token), null);
             gateUpStore(null, b, item, value);
         }
 
         fn down(_: anytype, b: anytype, item: u32) void {
-            const format = comptime @TypeOf(b).format("ffn_down_exps");
             const pos = downRow(item);
             const expert = b.regInts("moe_topk", pos.token)[pos.pick];
-            const words = rowWords(format, b.tensor("ffn_down_exps"), @as(u64, expert) * down_rows + pos.row, dims.d_ff);
-            const value = quant.nvfp4.dotRow(words, b.regInts("moe_hq", pos.token) + pos.pick * hidden_subs * act_words, b.reg("moe_hs", pos.token) + pos.pick * hidden_subs, hidden_subs);
+            const first = pos.pick * hidden_subs;
+            const value = rowProduct(comptime @TypeOf(b).format("ffn_down_exps"), b.tensor("ffn_down_exps"), @as(u64, expert) * down_rows + pos.row, dims.d_ff, b.regInts("moe_hq", pos.token) + first * act_words, b.reg("moe_hs", pos.token) + first, b.regAs(i32, "moe_hn", pos.token) + first, null);
             downStore(null, b, item, value);
         }
 
@@ -212,40 +234,41 @@ pub fn Experts(comptime dims: family.Dims) type {
         // ---- level 1 -------------------------------------------------------
 
         /// Each lane copies its share of a quantised operand: `subs`
-        /// sub-blocks of words, then their scales.
-        inline fn stage(x: anytype, words: anytype, scales: anytype, comptime subs: u32) void {
+        /// sub-blocks of words, then their scales, then their sums.
+        inline fn stage(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
             const staged_words = x.staged(u32, 0);
             var index = x.lane;
             while (index < subs * act_words) : (index += x.lanes) staged_words[index] = words[index];
             const staged_scales = x.staged(f32, subs * act_words * 4);
+            const staged_sums = x.staged(i32, subs * (act_words + 1) * 4);
             index = x.lane;
-            while (index < subs) : (index += x.lanes) staged_scales[index] = scales[index];
+            while (index < subs) : (index += x.lanes) {
+                staged_scales[index] = scales[index];
+                staged_sums[index] = sums[index];
+            }
         }
 
         fn stageGateUp(x: anytype, b: anytype, first: u32) void {
             const token = gateUpRow(first).token;
-            stage(x, b.regInts("moe_xq", token), b.reg("moe_xs", token), x_subs);
+            stage(x, b.regInts("moe_xq", token), b.reg("moe_xs", token), b.regAs(i32, "moe_xn", token), x_subs);
         }
 
         fn stageDown(x: anytype, b: anytype, first: u32) void {
             const pos = downRow(first);
-            stage(x, b.regInts("moe_hq", pos.token) + pos.pick * hidden_subs * act_words, b.reg("moe_hs", pos.token) + pos.pick * hidden_subs, hidden_subs);
+            const base = pos.pick * hidden_subs;
+            stage(x, b.regInts("moe_hq", pos.token) + base * act_words, b.reg("moe_hs", pos.token) + base, b.regAs(i32, "moe_hn", pos.token) + base, hidden_subs);
         }
 
         fn gateUpPart(x: anytype, b: anytype, item: u32, member: u32) f32 {
-            const format = comptime @TypeOf(b).format("ffn_gate_up_exps");
             const pos = gateUpRow(item);
             const expert = b.regInts("moe_topk", pos.token)[pos.pick];
-            const words = rowWords(format, b.tensor("ffn_gate_up_exps"), @as(u64, expert) * gate_up_rows + pos.row, dims.d_model);
-            return quant.nvfp4.rowPart(words, x.staged(u32, 0), x.staged(f32, x_subs * act_words * 4), x_subs, member);
+            return rowProduct(comptime @TypeOf(b).format("ffn_gate_up_exps"), b.tensor("ffn_gate_up_exps"), @as(u64, expert) * gate_up_rows + pos.row, dims.d_model, x.staged(u32, 0), x.staged(f32, x_subs * act_words * 4), x.staged(i32, x_subs * (act_words + 1) * 4), member);
         }
 
         fn downPart(x: anytype, b: anytype, item: u32, member: u32) f32 {
-            const format = comptime @TypeOf(b).format("ffn_down_exps");
             const pos = downRow(item);
             const expert = b.regInts("moe_topk", pos.token)[pos.pick];
-            const words = rowWords(format, b.tensor("ffn_down_exps"), @as(u64, expert) * down_rows + pos.row, dims.d_ff);
-            return quant.nvfp4.rowPart(words, x.staged(u32, 0), x.staged(f32, hidden_subs * act_words * 4), hidden_subs, member);
+            return rowProduct(comptime @TypeOf(b).format("ffn_down_exps"), b.tensor("ffn_down_exps"), @as(u64, expert) * down_rows + pos.row, dims.d_ff, x.staged(u32, 0), x.staged(f32, hidden_subs * act_words * 4), x.staged(i32, hidden_subs * (act_words + 1) * 4), member);
         }
     };
 }
@@ -268,7 +291,7 @@ pub fn ExpertProbe(comptime dims: family.Dims) type {
         /// Registers read before being written.
         pub const reads: []const []const u8 = &.{ "moe_x", "moe_topk", "moe_hidden" };
         /// Registers written.
-        pub const writes: []const []const u8 = &.{ "moe_xq", "moe_xs", "moe_gate_up", "moe_hq", "moe_hs", "moe_down" };
+        pub const writes: []const []const u8 = &.{ "moe_xq", "moe_xs", "moe_xn", "moe_gate_up", "moe_hq", "moe_hs", "moe_hn", "moe_down" };
         /// Level 0.
         pub const ops: []const desc.Phase = Experts(dims).ops;
         /// Level 1.

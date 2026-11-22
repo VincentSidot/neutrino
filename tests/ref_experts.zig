@@ -51,7 +51,9 @@ fn loadArena(gpa: std.mem.Allocator) !?[]align(runtime.layout.buffer_align) u8 {
     @memset(arena, 0);
     const file = try std.Io.Dir.cwd().openFile(io, options.model_path, .{});
     defer file.close(io);
-    try weights.arena.read(io, file, header.data_offset, layout.placements, arena);
+    const scratch = try gpa.alloc(u8, 4 << 20);
+    defer gpa.free(scratch);
+    try weights.arena.read(io, file, header.data_offset, layout.placements, arena, scratch);
     return arena;
 }
 

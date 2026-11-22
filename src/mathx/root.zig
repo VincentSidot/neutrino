@@ -99,3 +99,42 @@ test "exp, sigmoid and tanh at the edges" {
     try std.testing.expectEqual(-tanh(0.3), tanh(-0.3));
     try std.testing.expectEqual(-tanh(3.0), tanh(-3.0));
 }
+
+/// Natural logarithm, for positive finite `x` (Cephes `logf`): the mantissa
+/// is brought to [sqrt(1/2), sqrt(2)), a polynomial gives log(1 + m), and the
+/// exponent is added as `e * ln 2` split in two parts.
+pub inline fn log(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    // Mantissa in [0.5, 1) and its exponent.
+    var exponent: i32 = @as(i32, @intCast((bits >> 23) & 0xff)) - 126;
+    var mant: f32 = @bitCast((bits & 0x007f_ffff) | 0x3f00_0000);
+    if (mant < 0.70710678118654752440) {
+        exponent -= 1;
+        mant = mant + mant - 1.0;
+    } else {
+        mant = mant - 1.0;
+    }
+    const sqr = mant * mant;
+    var poly: f32 = 7.0376836292e-2;
+    poly = @mulAdd(f32, poly, mant, -1.1514610310e-1);
+    poly = @mulAdd(f32, poly, mant, 1.1676998740e-1);
+    poly = @mulAdd(f32, poly, mant, -1.2420140846e-1);
+    poly = @mulAdd(f32, poly, mant, 1.4249322787e-1);
+    poly = @mulAdd(f32, poly, mant, -1.6668057665e-1);
+    poly = @mulAdd(f32, poly, mant, 2.0000714765e-1);
+    poly = @mulAdd(f32, poly, mant, -2.4999993993e-1);
+    poly = @mulAdd(f32, poly, mant, 3.3333331174e-1);
+    const scaled: f32 = @floatFromInt(exponent);
+    var value = poly * mant * sqr;
+    value = @mulAdd(f32, scaled, -2.12194440e-4, value);
+    value = @mulAdd(f32, sqr, -0.5, value);
+    return @mulAdd(f32, scaled, 0.693359375, mant + value);
+}
+
+test "log is within a few ulps of the exact function" {
+    var worst: f64 = 0;
+    var x: f32 = 0.001;
+    while (x < 1e6) : (x *= 1.00731) worst = @max(worst, ulps(log(x), @log(@as(f64, x))));
+    try std.testing.expect(worst < 3.0);
+    try std.testing.expectEqual(@as(f32, 0), log(1.0));
+}

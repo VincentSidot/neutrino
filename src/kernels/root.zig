@@ -12,8 +12,26 @@ comptime {
     if (builtin.cpu.arch != .nvptx64) @compileError("src/kernels is device-only code");
 }
 
-/// Models with kernels: every block has ops. Inkling joins at roadmap step 4.
-const executable = .{ models.toy.layout, models.expert_probe.layout, models.inkling_first_layer.layout };
+/// A model whose kernels are built, and whether its megakernel is too.
+const Executable = struct { Model: type, mega: bool };
+
+/// The model this PTX module holds the kernels of. `build.zig` compiles this
+/// file once per model. The megakernel of the full model waits for fused
+/// phases (roadmap step 6): with 33 unfused variants inlined it would be one
+/// enormous function.
+const selected: Executable = blk: {
+    const name = @import("kernel_options").model;
+    const std = @import("std");
+    if (std.mem.eql(u8, name, "toy")) break :blk .{ .Model = models.toy.layout, .mega = true };
+    if (std.mem.eql(u8, name, "expert_probe")) break :blk .{ .Model = models.expert_probe.layout, .mega = true };
+    if (std.mem.eql(u8, name, "inkling_first_layer")) break :blk .{ .Model = models.inkling_first_layer.layout, .mega = false };
+    if (std.mem.eql(u8, name, "inkling2_mini")) break :blk .{ .Model = models.inkling2_mini.layout, .mega = false };
+    @compileError("no kernels for model '" ++ name ++ "'");
+};
+
+/// The kernels that only exist to be measured or to test the driver bindings
+/// ship with the toy model.
+const with_probes = @import("std").mem.eql(u8, @import("kernel_options").model, "toy");
 
 /// One kernel per (code variant, phase): runs that phase on the visit whose
 /// index it is given.
@@ -29,12 +47,13 @@ fn PhaseKernel(comptime Model: type, comptime index: usize) type {
 }
 
 comptime {
-    for (executable) |Model| {
-        for (Model.kernels, 0..) |kernel, index| @export(&PhaseKernel(Model, index).entry, .{ .name = kernel.name });
-        @export(&mega.Mega(Model).entry, .{ .name = Model.mega_name });
+    @setEvalBranchQuota(10_000_000);
+    for (selected.Model.kernels, 0..) |kernel, index| @export(&PhaseKernel(selected.Model, index).entry, .{ .name = kernel.name });
+    if (selected.mega) @export(&mega.Mega(selected.Model).entry, .{ .name = selected.Model.mega_name });
+    if (with_probes) {
+        @export(&probes.smokeSaxpy, .{ .name = "neutrino_smoke_saxpy" });
+        @export(&probes.empty, .{ .name = "neutrino_empty" });
+        @export(&probes.BarrierProbe(.{ .fence = true }).entry, .{ .name = "neutrino_barrier_fenced" });
+        @export(&probes.BarrierProbe(.{ .fence = false }).entry, .{ .name = "neutrino_barrier_bare" });
     }
-    @export(&probes.smokeSaxpy, .{ .name = "neutrino_smoke_saxpy" });
-    @export(&probes.empty, .{ .name = "neutrino_empty" });
-    @export(&probes.BarrierProbe(.{ .fence = true }).entry, .{ .name = "neutrino_barrier_fenced" });
-    @export(&probes.BarrierProbe(.{ .fence = false }).entry, .{ .name = "neutrino_barrier_bare" });
 }

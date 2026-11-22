@@ -23,7 +23,7 @@ fn release(result: cuda.Error!void) void {
 
 test "toy: every fusion level gives the bits of the CPU twin" {
     const gpa = std.testing.allocator;
-    const weights = try gpa.alignedAlloc(u8, .@"4", layout.weights_bytes);
+    const weights = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), layout.weights_bytes);
     defer gpa.free(weights);
     toy.fillWeights(weights);
 
@@ -79,7 +79,7 @@ test "toy: every fusion level gives the bits of the CPU twin" {
 
 test "toy: a megakernel grid that cannot all arrive gives up instead of hanging" {
     const gpa = std.testing.allocator;
-    const weights = try gpa.alignedAlloc(u8, .@"4", layout.weights_bytes);
+    const weights = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), layout.weights_bytes);
     defer gpa.free(weights);
     toy.fillWeights(weights);
 

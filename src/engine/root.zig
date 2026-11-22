@@ -54,7 +54,8 @@ pub const MegaGrid = struct {
 pub const Options = struct {
     /// Limit for the whole card, other processes included (AGENTS.md).
     vram_limit: u64,
-    mega: MegaGrid,
+    /// Null for a model whose megakernel is not built.
+    mega: ?MegaGrid,
 };
 
 /// A model instance on the device. `Model` is a `runtime.Layout`. The CUDA context
@@ -64,7 +65,7 @@ pub fn Engine(comptime Model: type) type {
         module: cuda.Module,
         stream: cuda.Stream,
         functions: [Model.kernels.len]cuda.Function,
-        mega_function: cuda.Function,
+        mega_function: ?cuda.Function,
         mega: MegaGrid,
 
         weights: cuda.DevicePtr,
@@ -107,8 +108,8 @@ pub fn Engine(comptime Model: type) type {
                 .module = module,
                 .stream = undefined,
                 .functions = undefined,
-                .mega_function = try module.function(Model.mega_name),
-                .mega = options.mega,
+                .mega_function = if (options.mega != null) try module.function(Model.mega_name) else null,
+                .mega = options.mega orelse .{ .workers = 1 },
                 .weights = 0,
                 .state = 0,
                 .registers = 0,
@@ -116,6 +117,7 @@ pub fn Engine(comptime Model: type) type {
                 .control = 0,
                 .jit_ms = jit.wall_time_ms,
             };
+            @setEvalBranchQuota(100_000);
             inline for (Model.kernels, 0..) |kernel, index| self.functions[index] = try module.function(kernel.name);
 
             self.stream = try cuda.Stream.create(.{});
@@ -174,7 +176,7 @@ pub fn Engine(comptime Model: type) type {
                 .ops_graph => try (try self.graphFor(.ops)).launch(self.stream),
                 .phases_graph => try (try self.graphFor(.phases)).launch(self.stream),
                 .mega => {
-                    try cuda.launch(self.mega_function, .{
+                    try cuda.launch(self.mega_function.?, .{
                         .grid = .{ .x = self.mega.workers },
                         .block = .{ .x = self.mega.lanes },
                         .stream = self.stream,
@@ -199,6 +201,7 @@ pub fn Engine(comptime Model: type) type {
         }
 
         fn launchAll(self: *Self, comptime level: runtime.Level) Error!void {
+            @setEvalBranchQuota(100_000);
             inline for (comptime Model.launches(level)) |launch| try self.launchOne(launch);
         }
 

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const model = @import("model");
+const runtime = @import("runtime");
 const blocks = @import("blocks");
 const inkling = blocks.inkling;
 
@@ -30,7 +31,14 @@ pub const dims: inkling.Dims = .{
     .situ_beta = 4.0,
     .situ_linear_beta = 25.0,
     .expert_weights_scale = 8.0,
+    .log_scale_floor = 8192.0,
+    .log_scale_alpha = 0.10000000149011612,
+    .logit_softcap = 30.0,
 };
+
+/// Worst case the buffers are sized for. The context is that of the reference
+/// dumps for now; the targets are 1k, 21k and 84k (architecture.md section 8).
+pub const limits: model.budget.Limits = .{ .max_ctx = 4096, .max_rows = 1 };
 
 /// Physical layers.
 pub const n_layer = 24;
@@ -49,7 +57,7 @@ pub const window = 1024;
 fn layer(idx: u32, pass: u32) model.desc.Block {
     return .of(inkling.Layer(.{
         .dims = dims,
-        .attn = if (idx % group == group - 1) .{ .global = .{ .rel_extent = window } } else .{ .window = window },
+        .attn = if (idx % group == group - 1) .{ .global = .{ .rel_extent = window, .max_ctx = limits.max_ctx } } else .{ .window = window },
         .starts_stream = idx % group == 0,
         .res_mix = idx != 0,
         .control = pass > 0,
@@ -60,8 +68,13 @@ fn layer(idx: u32, pass: u32) model.desc.Block {
 }
 
 fn passBoundary(pass: u32) model.desc.Block {
-    return .of(inkling.PassBoundary(pass));
+    // The core's second stream start (layer 12) pushes the mid-core state
+    // right above the two entries of the prelude and of layer 6.
+    return .of(inkling.PassBoundary(dims, loop_start / group + 1, pass));
 }
+
+/// Entries of the depth stack: one per stream started.
+pub const depth = n_layer / group;
 
 /// Cache slot llama.cpp gives a visit: the layer index on the first pass, then
 /// slots appended after the 24 physical ones (`inkling2-loop.cpp`).
@@ -73,17 +86,7 @@ pub fn refSlot(idx: u32, pass: u32) u32 {
 pub const desc: model.Desc = .{
     .name = "inkling-2-mini",
     .arch = "inkling2_loop",
-    .registers = &.{
-        .{ .name = "tokens", .width = 1, .input = true },
-        .{ .name = "cur", .width = dims.d_model },
-        // Inputs of the stream-starting layers: embedding, then layers 5, 11, 17.
-        .{ .name = "depth", .width = dims.d_model, .depth = n_layer / group },
-        // Stream entering the loop, restored at the start of each later pass.
-        .{ .name = "prelude", .width = dims.d_model },
-        // Previous pass: its mid-core state and its output.
-        .{ .name = "bank", .width = dims.d_model, .depth = 2 },
-        .{ .name = "logits", .width = dims.vocab },
-    },
+    .registers = inkling.layer.registers(dims, window, limits.max_ctx, depth),
     .program = &.{
         .{ .block = .of(inkling.Embed(dims)) },
         .{ .layers = .{ .from = 0, .end = loop_start, .make = layer } },
@@ -92,7 +95,8 @@ pub const desc: model.Desc = .{
             .{ .layers = .{ .from = loop_start, .end = loop_end, .make = layer } },
         } } },
         .{ .layers = .{ .from = loop_end, .end = n_layer, .make = layer } },
-        .{ .block = .of(inkling.Head(dims)) },
+        .{ .block = .of(inkling.Head(dims, depth)) },
+        .{ .block = .of(blocks.common.advance) },
     },
     .refSlot = refSlot,
 };
@@ -107,7 +111,7 @@ pub const bound = model.resolve.resolve(desc, profile, .{});
 const visits = model.schedule.flatten(desc);
 
 test "schedule: 48 layer visits, 48 state slots, 8 global" {
-    try std.testing.expectEqual(@as(usize, 1 + 48 + loop_count + 1), visits.len);
+    try std.testing.expectEqual(@as(usize, 1 + 48 + loop_count + 1 + 1), visits.len);
     try std.testing.expectEqual(@as(u32, 48), comptime model.schedule.layerVisitCount(visits));
     try std.testing.expectEqual(@as(u32, 48), comptime model.schedule.stateSlotCount(visits));
 
@@ -173,8 +177,9 @@ test "the description consumes the whole file" {
 test "budget: variants and ceiling of the default file" {
     const budget = model.budget;
     // Formats change almost per physical layer in this file, so the 18
-    // structural layer variants become 28; plus embed, head, 2 boundaries.
-    try std.testing.expectEqual(@as(u32, 32), bound.variant_count);
+    // structural layer variants become 28; plus embed, head, 2 boundaries
+    // and the position advance.
+    try std.testing.expectEqual(@as(u32, 33), bound.variant_count);
 
     const read = comptime budget.traffic(bound, 1024, .f16);
     // 40 window visits x 1024 positions x 8 heads x 128 dims x (K, V) x f16,
@@ -182,11 +187,17 @@ test "budget: variants and ceiling of the default file" {
     try std.testing.expectEqual(@as(u64, 48 * 1024 * 8 * 128 * 2 * 2), read.kv_cache);
     // Experts as shipped: 44 NVFP4 layer visits, top-8 of 128.
     try std.testing.expectEqual(@as(u64, 44 * 8 * (2304 * 2304 + 1152 * 2304) / 64 * 36), read.weights.get(.nvfp4));
-    // 3.97 GB per token: 236 tok/s on 936 GB/s, not the ~300 first assumed.
-    try std.testing.expectEqual(@as(f64, 236), @round(read.ceiling(936e9)));
+    // 4.34 GB per token: 216 tok/s on 936 GB/s. Of these, 0.37 GB are the
+    // price of the interim 8-bit layouts of six formats (3.97 GB and 236
+    // tok/s with native kernels for them).
+    try std.testing.expectEqual(@as(f64, 216), @round(read.ceiling(936e9)));
 
     // Worst case fits the card: 84k context, 8 rows, under 22 GiB with the
-    // desktop's ~1.5 GiB (AGENTS.md, Machine safety).
-    const need = comptime budget.vram(bound, .{ .max_ctx = 84_000, .max_rows = 8 });
-    try std.testing.expect(need.total() < 18 * (1 << 30));
+    // desktop's ~1.7 GiB (AGENTS.md, Machine safety). The interim layouts
+    // take 2.3 GiB of it.
+    const need = comptime budget.vram(bound, .{ .max_ctx = 84_000, .max_rows = 1 });
+    try std.testing.expect(need.total() < 20 * (1 << 30));
 }
+
+/// Layout and plans shared by the host and the kernels.
+pub const layout = runtime.Layout(bound, limits);

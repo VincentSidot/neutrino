@@ -49,8 +49,8 @@ fn budgetReport(out: *std.Io.Writer) std.Io.Writer.Error!void {
     const gib = 1024.0 * 1024.0 * 1024.0;
 
     try out.print("{s} on {s}\n", .{ inkling.desc.name, inkling.profile.file });
-    try out.print("  {d} visits, {d} code variants, weights {d:.2} GiB\n\n", .{
-        bound.visits.len, bound.variant_count, asFloat(bound.weight_bytes) / gib,
+    try out.print("  {d} visits, {d} code variants, weights {d:.2} GiB in the file, {d:.2} GiB on the device\n\n", .{
+        bound.visits.len, bound.variant_count, asFloat(bound.weight_bytes) / gib, asFloat(bound.arena_bytes) / gib,
     });
 
     try out.writeAll("  VRAM (8 rows, f16 KV)\n");

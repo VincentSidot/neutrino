@@ -12,10 +12,23 @@ pub const group = @import("group.zig");
 pub const act = @import("act.zig");
 /// Row dot products on unquantised weights (F32, BF16).
 pub const float = @import("float.zig");
+/// Row dot products on the 8-bit device layouts.
+pub const rows = @import("rows.zig");
 /// Q8_0 layout, reference decoder, device layout and canonical row dot product.
 pub const q8_0 = @import("q8_0.zig");
 /// NVFP4 layout, reference decoder and canonical row dot product.
 pub const nvfp4 = @import("nvfp4.zig");
+/// Q5_0 layout, reference decoder and conversion to the Q8_0 device layout.
+pub const q5_0 = @import("q5_0.zig");
+/// IQ4_NL and IQ4_XS layouts, reference decoders and device conversions.
+pub const iq4 = @import("iq4.zig");
+/// Q6_K layout, reference decoder and conversion to `i8s16_rows`.
+pub const q6_k = @import("q6_k.zig");
+/// Q4_K and Q5_K layouts, reference decoders and conversion to `i8a32_rows`.
+pub const k_quants = @import("k_quants.zig");
+/// Row conversion from file layout to device layout, and the value formula
+/// of each device layout.
+pub const unpack = @import("unpack.zig");
 
 /// Storage format of a tensor, on disk or on the device.
 pub const Format = enum {
@@ -63,12 +76,22 @@ pub const Format = enum {
         return n_elems / geom.block_elems * geom.block_bytes;
     }
 
-    /// Whether rows are rearranged on the device (losslessly, in place in
-    /// the weights arena), and how. `verbatim` keeps the file layout.
+    /// How a tensor of this format is laid out in the weights arena.
     pub fn deviceLayout(self: Format) DeviceLayout {
         return switch (self) {
-            .q8_0 => .q8_0_rows,
-            .f32, .f16, .bf16, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => .verbatim,
+            .f32, .f16, .bf16, .nvfp4 => .verbatim,
+            .q8_0, .q5_0, .iq4_nl => .q8_0_rows,
+            .q6_k => .i8s16_rows,
+            .iq4_xs => .i8s32_rows,
+            .q4_k, .q5_k => .i8a32_rows,
+        };
+    }
+
+    /// Bytes of `row_count` rows of `row_elems` elements in the weights arena.
+    pub fn deviceBytes(self: Format, row_elems: u64, row_count: u64) u64 {
+        return row_count * switch (self.deviceLayout()) {
+            .verbatim => self.bytesFor(row_elems),
+            .q8_0_rows, .i8s16_rows, .i8s32_rows, .i8a32_rows => |layout| layout.rowBytes(row_elems),
         };
     }
 
@@ -80,11 +103,47 @@ pub const Format = enum {
 };
 
 /// Layout of a tensor in the weights arena.
+///
+/// Formats without a kernel of their own yet are converted, when the arena is
+/// filled, to rows of signed 8-bit weights followed by their scales. The
+/// conversion keeps the exact integer weights and the exact scales of the
+/// file; it costs bytes (8.5 to 10 bits per weight instead of 4.25 to 6.6),
+/// which native kernels will give back (architecture.md section 15).
 pub const DeviceLayout = enum {
     /// The bytes of the file.
     verbatim,
-    /// Each row (`shape[0]` elements) rearranged by `q8_0.repackRow`.
+    /// Row: `n` weights (i8), then `n / 32` scales (F16).
+    /// value = weight * scale. Q8_0, and losslessly Q5_0 and IQ4_NL.
     q8_0_rows,
+    /// Row: `n` weights (i8), then `n / 16` scales (F32).
+    /// value = scale * weight. Q6_K.
+    i8s16_rows,
+    /// Row: `n` weights (i8), then `n / 32` scales (F32).
+    /// value = scale * weight. IQ4_XS.
+    i8s32_rows,
+    /// Row: `n` weights (i8, non-negative), then `n / 32` scales (F32), then
+    /// `n / 32` minima (F32). value = scale * weight - minimum. Q4_K, Q5_K.
+    i8a32_rows,
+
+    /// Bytes of one row of `row_elems` elements. Not for `verbatim`.
+    pub fn rowBytes(self: DeviceLayout, row_elems: u64) u64 {
+        return switch (self) {
+            .verbatim => unreachable,
+            .q8_0_rows => row_elems + row_elems / 32 * 2,
+            .i8s16_rows => row_elems + row_elems / 16 * 4,
+            .i8s32_rows => row_elems + row_elems / 32 * 4,
+            .i8a32_rows => row_elems + row_elems / 32 * 8,
+        };
+    }
+
+    /// Elements one scale covers. Not for `verbatim`.
+    pub fn scalePeriod(self: DeviceLayout) u32 {
+        return switch (self) {
+            .verbatim => unreachable,
+            .i8s16_rows => 16,
+            .q8_0_rows, .i8s32_rows, .i8a32_rows => 32,
+        };
+    }
 };
 
 /// Elements and bytes of one quantisation block.
@@ -108,4 +167,27 @@ test {
     _ = group;
     _ = nvfp4;
     _ = q8_0;
+    _ = rows;
+    _ = q5_0;
+    _ = iq4;
+    _ = q6_k;
+    _ = k_quants;
+    _ = unpack;
+}
+
+test "device layouts: sizes" {
+    // Q8_0 keeps its size; the converted formats grow.
+    try std.testing.expectEqual(Format.q8_0.bytesFor(2304), Format.q8_0.deviceBytes(2304, 1));
+    try std.testing.expectEqual(@as(u64, 2448), Format.q5_0.deviceBytes(2304, 1));
+    try std.testing.expectEqual(@as(u64, 2 * (2304 + 576)), Format.q6_k.deviceBytes(2304, 2));
+    try std.testing.expectEqual(@as(u64, 2304 + 288), Format.iq4_xs.deviceBytes(2304, 1));
+    try std.testing.expectEqual(@as(u64, 2304 + 576), Format.q4_k.deviceBytes(2304, 1));
+    try std.testing.expectEqual(Format.nvfp4.bytesFor(2304) * 3, Format.nvfp4.deviceBytes(2304, 3));
+    // Every row size in use keeps rows aligned for 32-bit word loads (and
+    // for 128-bit ones except Q8_0-layout rows of 1152 elements: 1224 bytes).
+    inline for (.{ 1152, 2304, 3072 }) |elems| {
+        inline for (comptime std.enums.values(DeviceLayout)) |layout| {
+            if (layout != .verbatim) try std.testing.expectEqual(@as(u64, 0), layout.rowBytes(elems) % 8);
+        }
+    }
 }

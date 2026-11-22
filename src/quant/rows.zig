@@ -1,0 +1,136 @@
+//! Row dot products on the 8-bit device layouts (`DeviceLayout` other than
+//! `verbatim`): rows of signed 8-bit weights followed by their scales, and for
+//! the affine layout by their minima.
+//!
+//! Same contract as every row product: a row is shared by `row_lanes` lanes,
+//! each taking a contiguous share of the 16-element sub-blocks; a sub-block is
+//! an exact integer sum (`act.subSum`) converted to float, multiplied by the
+//! product of the weights' scale and the operand's, and accumulated with a
+//! fused multiply-add; the partial sums are added in butterfly order.
+//!
+//! For the affine layout, value = scale * weight - minimum, so a sub-block
+//! also contributes minus its minimum times the sum of the operand's
+//! elements, which `act.quantizeSub` provides as an exact integer.
+//!
+//! Shared by host and device code.
+
+const std = @import("std");
+const act = @import("act.zig");
+const group = @import("group.zig");
+const quant = @import("root.zig");
+
+/// Lanes that share one row.
+pub const row_lanes = 32;
+/// Order in which the operand of a product on these layouts is quantised.
+pub const act_order: act.Order = .natural;
+
+/// The address space of a pointer type, carried along so that device loads
+/// stay `LDG`.
+fn spaceOf(comptime Pointer: type) std.lang.AddressSpace {
+    return @typeInfo(Pointer).pointer.attrs.@"addrspace" orelse .generic;
+}
+
+inline fn view(comptime T: type, ptr: anytype) [*]addrspace(spaceOf(@TypeOf(ptr))) const T {
+    return @ptrCast(@alignCast(ptr));
+}
+
+/// What lane `member` contributes to the dot product of one row.
+///
+/// `row` points at the row's bytes in `layout`, `elems` is its length.
+/// `acts`, `act_scales` and `act_sums` are the operand as written by
+/// `act.quantizeSub` in `act_order`: 8 words, one scale and one integer sum
+/// per sub-block.
+pub inline fn rowPart(comptime layout: quant.DeviceLayout, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
+    const sub_blocks = elems / act.sub_elems;
+    const per_scale = comptime layout.scalePeriod() / act.sub_elems;
+    const scales_at = elems;
+    const weights = view(u32, row);
+    var acc: f32 = 0;
+    var sub = member * sub_blocks / row_lanes;
+    const end = (member + 1) * sub_blocks / row_lanes;
+    while (sub < end) : (sub += 1) {
+        const weight_scale: f32 = switch (layout) {
+            .q8_0_rows => view(f16, row + scales_at)[sub / per_scale],
+            .i8s16_rows, .i8s32_rows, .i8a32_rows => view(f32, row + scales_at)[sub / per_scale],
+            .verbatim => unreachable,
+        };
+        const four: [4]u32 = .{ weights[4 * sub], weights[4 * sub + 1], weights[4 * sub + 2], weights[4 * sub + 3] };
+        acc = @mulAdd(f32, @floatFromInt(act.subSum(four, acts + sub * act.words)), weight_scale * act_scales[sub], acc);
+        if (layout == .i8a32_rows) {
+            const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];
+            acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(minimum * act_scales[sub]), acc);
+        }
+    }
+    return acc;
+}
+
+/// Dot product of one row with a quantised operand: the butterfly sum of the
+/// lanes' parts. The definition every kernel and the CPU twin reproduce.
+pub inline fn dotRow(comptime layout: quant.DeviceLayout, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype) f32 {
+    var parts: [row_lanes]f32 = undefined;
+    for (&parts, 0..) |*part, member| part.* = rowPart(layout, row, elems, acts, act_scales, act_sums, @intCast(member));
+    return group.sum(row_lanes, &parts);
+}
+
+const testing = std.testing;
+
+/// Builds a random row in `layout`, quantises a random operand, and checks
+/// the product against the same product in f64 on the layout's values.
+fn expectCloseToExact(comptime layout: quant.DeviceLayout, comptime elems: u32) !void {
+    var prng: std.Random.DefaultPrng = .init(@backingInt(layout) + elems);
+    const random = prng.random();
+    const row_bytes = comptime layout.rowBytes(elems);
+    var row: [row_bytes]u8 align(16) = undefined;
+    const periods = comptime elems / layout.scalePeriod();
+
+    var values: [elems]f64 = undefined;
+    var scales: [periods]f32 = undefined;
+    var minima: [periods]f32 = @splat(0);
+    for (0..periods) |idx| {
+        scales[idx] = 0.001 + random.float(f32) * 0.01;
+        if (layout == .i8a32_rows) minima[idx] = random.float(f32) * 0.2;
+        if (layout == .q8_0_rows) {
+            const half: f16 = @floatCast(scales[idx]);
+            scales[idx] = half;
+            std.mem.writeInt(u16, row[elems + 2 * idx ..][0..2], @bitCast(half), .little);
+        } else {
+            std.mem.writeInt(u32, row[elems + 4 * idx ..][0..4], @bitCast(scales[idx]), .little);
+            if (layout == .i8a32_rows) std.mem.writeInt(u32, row[elems + 4 * periods + 4 * idx ..][0..4], @bitCast(minima[idx]), .little);
+        }
+    }
+    for (0..elems) |idx| {
+        const weight: i8 = if (layout == .i8a32_rows) random.intRangeAtMost(i8, 0, 31) else random.intRangeAtMost(i8, -127, 127);
+        row[idx] = @bitCast(weight);
+        const period = idx / layout.scalePeriod();
+        values[idx] = @as(f64, scales[period]) * @as(f64, @floatFromInt(weight)) - minima[period];
+    }
+
+    var x: [elems]f32 = undefined;
+    for (&x) |*value| value.* = random.floatNorm(f32);
+    const subs = elems / act.sub_elems;
+    var acts: [subs * act.words]u32 = undefined;
+    var act_scales: [subs]f32 = undefined;
+    var act_sums: [subs]i32 = undefined;
+    for (0..subs) |sub| act.quantizeSub(act_order, x[sub * 16 ..].ptr, acts[sub * act.words ..].ptr, &act_scales[sub], &act_sums[sub]);
+
+    var exact: f64 = 0;
+    var magnitude: f64 = 0;
+    for (values, x) |weight, value| {
+        exact += weight * value;
+        magnitude += @abs(weight * value);
+    }
+    const row_ptr: [*]align(16) const u8 = &row;
+    const acts_ptr: [*]const u32 = &acts;
+    const scales_ptr: [*]const f32 = &act_scales;
+    const sums_ptr: [*]const i32 = &act_sums;
+    const got = dotRow(layout, row_ptr, elems, acts_ptr, scales_ptr, sums_ptr);
+    try testing.expect(@abs(got - exact) < 1e-4 * magnitude);
+    try testing.expect(magnitude > 0);
+}
+
+test "row products are within the 16-bit quantisation error of the exact ones" {
+    inline for (.{ quant.DeviceLayout.q8_0_rows, .i8s16_rows, .i8s32_rows, .i8a32_rows }) |layout| {
+        try expectCloseToExact(layout, 2304);
+        try expectCloseToExact(layout, 1152);
+    }
+}

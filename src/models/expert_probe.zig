@@ -28,8 +28,10 @@ pub const desc: model.Desc = .{
         // Operands quantised to 16 bits: 8 words and one scale per 16 elements.
         .{ .name = "moe_xq", .width = dims.d_model / 2 },
         .{ .name = "moe_xs", .width = dims.d_model / 16 },
+        .{ .name = "moe_xn", .width = dims.d_model / 16 },
         .{ .name = "moe_hq", .width = dims.top_k * dims.d_ff / 2 },
         .{ .name = "moe_hs", .width = dims.top_k * dims.d_ff / 16 },
+        .{ .name = "moe_hn", .width = dims.top_k * dims.d_ff / 16 },
         .{ .name = "moe_gate_up", .width = dims.top_k * 2 * dims.d_ff },
         .{ .name = "moe_down", .width = dims.top_k * dims.d_model },
     },

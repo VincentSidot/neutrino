@@ -43,14 +43,21 @@ pub const Dims = struct {
     situ_linear_beta: f32,
     /// Factor applied to the normalised routing weights (`expert_weights_scale`).
     expert_weights_scale: f32,
+    /// Position scaling of global layers: 1 + alpha log(max(1, (pos + 1) / floor))
+    /// (`attention.log_scale_floor`, `log_scale_alpha`).
+    log_scale_floor: f32,
+    log_scale_alpha: f32,
+    /// Soft cap of the logits (`final_logit_softcapping`).
+    logit_softcap: f32,
 };
 
 /// Attention span of a layer.
 pub const Attn = union(enum) {
     /// Sliding window over this many past positions.
     window: u32,
-    /// Whole context; relative bias defined for this many distances.
-    global: struct { rel_extent: u32 },
+    /// Whole context, up to `max_ctx` positions; relative bias defined for
+    /// `rel_extent` distances.
+    global: struct { rel_extent: u32, max_ctx: u32 },
 };
 
 /// What distinguishes one layer visit from another.
@@ -144,8 +151,8 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             .{ .field = "conv", .kind = .{ .shift = .{ .lags = dims.conv_taps - 1, .channels = 2 * kv_width + 2 * width } } },
         };
 
-        /// Level 0, for the configurations whose operations are written.
-        pub const ops: []const desc.Phase = if (layer.Ops(cfg).supported) layer.Ops(cfg).list else &.{};
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.Ops(cfg).list;
 
         /// Registers read before being written.
         pub const reads: []const []const u8 = base_reads ++ (if (cfg.control) bank_read else no_names);
@@ -219,23 +226,24 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 }
 
 /// Start of a loop pass. The first pass saves the stream entering the loop;
-/// later passes turn the previous pass's states into the message bank and
-/// restart from the saved stream.
-///
-/// Register traffic is provisional: it is fixed when the ops are written.
-pub fn PassBoundary(comptime pass: u32) type {
+/// later passes bank what the previous pass left (entry `bank_entry` of the
+/// depth stack, and its output) and restart from the saved stream.
+pub fn PassBoundary(comptime dims: Dims, comptime bank_entry: u32, comptime pass: u32) type {
     return struct {
         /// Block kind, for messages.
         pub const kind = "inkling.PassBoundary";
         /// Registers read before being written.
         pub const reads: []const []const u8 = if (pass == 0) &.{"cur"} else &.{ "cur", "depth", "prelude" };
         /// Registers written.
-        pub const writes: []const []const u8 = if (pass == 0) &.{"prelude"} else &.{ "bank", "cur", "depth" };
+        pub const writes: []const []const u8 = if (pass == 0) &.{"prelude"} else &.{ "bank", "cur" };
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.BoundaryOps(dims, bank_entry, pass).list;
     };
 }
 
-/// Final mix over the depth stack, RMS norm, output projection, soft cap.
-pub fn Head(comptime dims: Dims) type {
+/// Final mix over the `depth` entries of the stack, RMS norm, output
+/// projection, soft cap.
+pub fn Head(comptime dims: Dims, comptime depth: u32) type {
     return struct {
         /// Block kind, for messages.
         pub const kind = "inkling.Head";
@@ -250,6 +258,8 @@ pub fn Head(comptime dims: Dims) type {
         pub const reads: []const []const u8 = &.{ "cur", "depth" };
         /// Registers written.
         pub const writes: []const []const u8 = &.{"logits"};
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.HeadOps(dims, depth).list;
     };
 }
 
@@ -273,10 +283,13 @@ test "layer variants declare what the reference file holds" {
         .situ_beta = 4,
         .situ_linear_beta = 25,
         .expert_weights_scale = 8,
+        .log_scale_floor = 8192,
+        .log_scale_alpha = 0.1,
+        .logit_softcap = 30,
     };
     const plain = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = false, .depth_before = 1 });
     const first = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = true, .res_mix = false, .control = false, .depth_before = 0 });
-    const wide = Layer(.{ .dims = dims, .attn = .{ .global = .{ .rel_extent = 32 } }, .starts_stream = false, .res_mix = true, .control = false, .depth_before = 1 });
+    const wide = Layer(.{ .dims = dims, .attn = .{ .global = .{ .rel_extent = 32, .max_ctx = 64 } }, .starts_stream = false, .res_mix = true, .control = false, .depth_before = 1 });
     const looped = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = true, .depth_before = 2 });
 
     // 20 tensors on every layer; counts per variant follow the GGUF census.

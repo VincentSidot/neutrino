@@ -85,7 +85,7 @@ fn expectSameBits(expected: []const f32, actual: []const f32) !void {
 
 test "cpu twin: every level and every thread count give the same bits" {
     const gpa = testing.allocator;
-    const weights = try gpa.alignedAlloc(u8, .@"4", layout.weights_bytes);
+    const weights = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), layout.weights_bytes);
     defer gpa.free(weights);
     fillWeights(weights);
 
@@ -120,7 +120,7 @@ test "cpu twin: every level and every thread count give the same bits" {
 
 test "cpu twin: state carries across tokens" {
     const gpa = testing.allocator;
-    const weights = try gpa.alignedAlloc(u8, .@"4", layout.weights_bytes);
+    const weights = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), layout.weights_bytes);
     defer gpa.free(weights);
     fillWeights(weights);
 

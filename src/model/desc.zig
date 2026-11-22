@@ -117,10 +117,10 @@ pub const Phase = struct {
     /// For `width > 1`: stores item `item` given the sum of its parts. Called
     /// by the first member of the group only.
     store: ?fn (x: anytype, b: anytype, item: u32, total: f32) void = null,
-    /// Register that holds the phase's result once the step is done, for
-    /// validation against the reference tensor called `name`. Null for
-    /// phases that produce something the reference does not expose.
-    output: ?[]const u8 = null,
+    /// Where the phase's result is once the step is done, for validation
+    /// against the reference tensor called `name`. Null for phases that
+    /// produce something the reference does not expose.
+    output: ?Output = null,
     /// Bytes of scratch memory shared by the threads of a CTA (shared memory
     /// on the device). Only `prepare` may write it.
     scratch_bytes: u32 = 0,
@@ -131,6 +131,12 @@ pub const Phase = struct {
     /// stores must be a pure copy or a table: never something that depends on
     /// how the work is shared out.
     prepare: ?fn (x: anytype, b: anytype, first: u32) void = null,
+};
+
+/// A register, or one entry of a register that holds several vectors.
+pub const Output = struct {
+    register: []const u8,
+    entry: u32 = 0,
 };
 
 /// One block variant, type-erased so that a program can hold different kinds.

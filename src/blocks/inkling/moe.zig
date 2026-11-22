@@ -61,7 +61,7 @@ pub fn Experts(comptime dims: family.Dims) type {
         const gate_up_rows = 2 * dims.d_ff;
         const down_rows = dims.d_model;
         const sub = quant.nvfp4.sub_elems;
-        const act_words = quant.nvfp4.act_words;
+        const act_words = quant.act.words;
         const x_subs = dims.d_model / sub;
         const hidden_subs = dims.d_ff / sub;
         const row_lanes = quant.nvfp4.row_lanes;
@@ -70,17 +70,18 @@ pub fn Experts(comptime dims: family.Dims) type {
             std.debug.assert(dims.d_model % quant.nvfp4.block_elems == 0 and dims.d_ff % quant.nvfp4.block_elems == 0);
         }
 
-        const quantise_x: desc.Phase = .{ .name = "ffn_moe_x_quantised", .lanes = 32, .items = xItems, .run = quantiseX };
-        const quantise_hidden: desc.Phase = .{ .name = "ffn_moe_hidden_quantised", .lanes = 32, .items = hiddenItems, .run = quantiseHidden };
+        /// Quantises `moe_x` to 16 bits for gate_up.
+        pub const quantise_x: desc.Phase = .{ .name = "ffn_moe_x_quantised", .lanes = 32, .items = xItems, .run = quantiseX };
+        /// Quantises `moe_hidden` to 16 bits for down.
+        pub const quantise_hidden: desc.Phase = .{ .name = "ffn_moe_hidden_quantised", .lanes = 32, .items = hiddenItems, .run = quantiseHidden };
+        /// gate_up, level 0: one thread per row walks it once per lane of the
+        /// canonical dot product.
+        pub const gate_up_op: desc.Phase = .{ .name = "ffn_moe_gate_up_scaled", .lanes = 128, .items = gateUpItems, .run = gateUp, .output = "moe_gate_up" };
+        /// down, level 0.
+        pub const down_op: desc.Phase = .{ .name = "ffn_moe_down_scaled", .lanes = 128, .items = downItems, .run = down, .output = "moe_down" };
 
-        /// Level 0: the definition. One thread per row walks it once per
-        /// lane of the canonical dot product.
-        pub const ops: []const desc.Phase = &.{
-            quantise_x,
-            .{ .name = "ffn_moe_gate_up_scaled", .lanes = 128, .items = gateUpItems, .run = gateUp },
-            quantise_hidden,
-            .{ .name = "ffn_moe_down_scaled", .lanes = 128, .items = downItems, .run = down },
-        };
+        /// Level 0: the definition.
+        pub const ops: []const desc.Phase = &.{ quantise_x, gate_up_op, quantise_hidden, down_op };
 
         /// Level 1: each row shared by the 32 lanes of a warp, each CTA first
         /// copying the quantised operand to scratch memory. Bit-identical to
@@ -142,14 +143,14 @@ pub fn Experts(comptime dims: family.Dims) type {
         fn quantiseX(_: anytype, b: anytype, item: u32) void {
             const token = item / x_subs;
             const idx = item % x_subs;
-            quant.nvfp4.quantizeSub(b.reg("moe_x", token) + idx * sub, b.regInts("moe_xq", token) + idx * act_words, &b.reg("moe_xs", token)[idx]);
+            quant.act.quantizeSub(quant.nvfp4.act_order, b.reg("moe_x", token) + idx * sub, b.regInts("moe_xq", token) + idx * act_words, &b.reg("moe_xs", token)[idx]);
         }
 
         /// One item per sub-block of the hidden vector of each selected expert.
         fn quantiseHidden(_: anytype, b: anytype, item: u32) void {
             const token = item / (dims.top_k * hidden_subs);
             const idx = item % (dims.top_k * hidden_subs);
-            quant.nvfp4.quantizeSub(b.reg("moe_hidden", token) + idx * sub, b.regInts("moe_hq", token) + idx * act_words, &b.reg("moe_hs", token)[idx]);
+            quant.act.quantizeSub(quant.nvfp4.act_order, b.reg("moe_hidden", token) + idx * sub, b.regInts("moe_hq", token) + idx * act_words, &b.reg("moe_hs", token)[idx]);
         }
 
         /// The words of row `row` of a quantised matrix.

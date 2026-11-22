@@ -29,10 +29,11 @@ const Cache = std.StringHashMap(*std.Build.Module);
 
 const quant: Shared = .{ .name = "quant", .path = "src/quant/root.zig" };
 const model: Shared = .{ .name = "model", .path = "src/model/root.zig", .deps = &.{&quant} };
+const mathx: Shared = .{ .name = "mathx", .path = "src/mathx/root.zig" };
 const runtime: Shared = .{ .name = "runtime", .path = "src/runtime/root.zig", .deps = &.{ &quant, &model } };
-const blocks: Shared = .{ .name = "blocks", .path = "src/blocks/root.zig", .deps = &.{ &quant, &model } };
+const blocks: Shared = .{ .name = "blocks", .path = "src/blocks/root.zig", .deps = &.{ &quant, &model, &mathx } };
 const models: Shared = .{ .name = "models", .path = "src/models/root.zig", .deps = &.{ &quant, &model, &blocks, &runtime } };
-const shared_modules = [_]*const Shared{ &quant, &model, &runtime, &blocks, &models };
+const shared_modules = [_]*const Shared{ &quant, &mathx, &model, &runtime, &blocks, &models };
 
 /// Build graph. Steps: run, test, test-gpu, profile, ptx, sass, fmt, lint.
 pub fn build(b: *std.Build) void {

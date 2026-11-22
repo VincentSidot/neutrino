@@ -229,6 +229,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
             fn findTensor(comptime variant: usize, comptime field: []const u8) Found {
                 comptime {
+                    @setEvalBranchQuota(1_000_000);
                     var index: usize = 0;
                     for (bound.visits[firsts[variant]].tensors) |item| {
                         if (std.mem.eql(u8, item.slot.field, field)) return .{ .index = index, .format = item.tensor.format };
@@ -244,6 +245,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
             /// Position of a state slot of a variant in `Visit.state`.
             pub fn stateIndex(comptime variant: usize, comptime field: []const u8) usize {
+                @setEvalBranchQuota(1_000_000);
                 for (blockOf(variant).state, 0..) |slot, index| {
                     if (std.mem.eql(u8, slot.field, field)) return index;
                 }
@@ -252,6 +254,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
             /// Placement of a register.
             pub fn register(comptime name: []const u8) Register {
+                @setEvalBranchQuota(1_000_000);
                 for (reg_table) |reg| {
                     if (std.mem.eql(u8, reg.name, name)) return reg;
                 }
@@ -316,6 +319,12 @@ pub fn Binding(comptime Model: type, comptime variant: usize) type {
 
         /// A state buffer of the visit, by field name.
         pub inline fn state(self: Self, comptime field: []const u8) [*]addrspace(space) f32 {
+            return @ptrFromInt(self.visit.state[comptime Model.stateIndex(variant, field)]);
+        }
+
+        /// A state buffer of the visit as elements of `T` (a KV cache holds
+        /// its own element type, not F32).
+        pub inline fn stateAs(self: Self, comptime T: type, comptime field: []const u8) [*]addrspace(space) T {
             return @ptrFromInt(self.visit.state[comptime Model.stateIndex(variant, field)]);
         }
 

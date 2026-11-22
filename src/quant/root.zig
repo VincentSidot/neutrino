@@ -8,6 +8,12 @@ const std = @import("std");
 
 /// Fixed order in which a group of threads adds up partial results.
 pub const group = @import("group.zig");
+/// 16-bit quantisation of a product's vector operand, integer dot product.
+pub const act = @import("act.zig");
+/// Row dot products on unquantised weights (F32, BF16).
+pub const float = @import("float.zig");
+/// Q8_0 layout, reference decoder, device layout and canonical row dot product.
+pub const q8_0 = @import("q8_0.zig");
 /// NVFP4 layout, reference decoder and canonical row dot product.
 pub const nvfp4 = @import("nvfp4.zig");
 
@@ -57,11 +63,28 @@ pub const Format = enum {
         return n_elems / geom.block_elems * geom.block_bytes;
     }
 
+    /// Whether rows are rearranged on the device (losslessly, in place in
+    /// the weights arena), and how. `verbatim` keeps the file layout.
+    pub fn deviceLayout(self: Format) DeviceLayout {
+        return switch (self) {
+            .q8_0 => .q8_0_rows,
+            .f32, .f16, .bf16, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => .verbatim,
+        };
+    }
+
     /// Average bits per weight, for reports.
     pub fn bitsPerWeight(self: Format) f64 {
         const geom = self.geometry();
         return @as(f64, @floatFromInt(@as(u32, geom.block_bytes) * 8)) / @as(f64, @floatFromInt(geom.block_elems));
     }
+};
+
+/// Layout of a tensor in the weights arena.
+pub const DeviceLayout = enum {
+    /// The bytes of the file.
+    verbatim,
+    /// Each row (`shape[0]` elements) rearranged by `q8_0.repackRow`.
+    q8_0_rows,
 };
 
 /// Elements and bytes of one quantisation block.
@@ -80,6 +103,9 @@ test "block geometry matches ggml" {
 }
 
 test {
+    _ = act;
+    _ = float;
     _ = group;
     _ = nvfp4;
+    _ = q8_0;
 }

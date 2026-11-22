@@ -1,0 +1,11 @@
+# Zig build outputs
+.zig-cache/
+zig-out/
+# Project-local package checkouts (Zig >= 0.16), rebuilt from the global cache
+zig-pkg/
+
+# Generated GPU artefacts and profiling dumps
+*.ptx
+*.cubin
+*.nsys-rep
+*.ncu-rep

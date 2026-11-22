@@ -539,8 +539,24 @@ table wins; a blank answer means the proposal stands until challenged.
 | 5 | **Whichever is fastest; lean hard on comptime.** | The megakernel generator supports both shapes (table-driven, fully specialised per visit) behind a comptime switch, and step 6 measures them. |
 | 6 | **Measure** (E1). | — |
 | 7-10 | Proposals stand. | — |
-| 11 | **Match the reference**; other KV precisions later. | KV type is a state config; the reference run's `-ctk`/`-ctv` setting is recorded with the dumps. |
+| 11 | **Match the reference**; other KV precisions later (see Targets below). | KV type is a state config; the reference run's `-ctk`/`-ctv` setting is recorded with the dumps. |
 | 12-13 | Proposals stand. | — |
+
+### Targets (2026-11-22)
+
+- **Measured contexts: 1k, 21k and 84k**, with KV in the reference's format.
+  Every result is reported as a fraction of the ceiling for its context (§1).
+- **Longer contexts and KV quantisation are a later work package**, not part of
+  the current roadmap steps. What is known, so that the code leaves room for it:
+  the model declares a 1 048 576-token context; with f16 KV the card holds
+  ~180k tokens; 256k needs the 8 global KV slots in 8 bits (20.7 GiB on the
+  card, ceiling 111 tok/s) or fewer (`zig build run -- budget`).
+- **Seam to keep open**: K and V are never touched as raw `f16` by attention
+  code. A state slot names its element format, and reads and writes go through
+  a codec selected at comptime from it (quantise on write, decode in the
+  attention inner loop). Window and global slots may use different formats:
+  only the 8 global ones matter for size and traffic. Nothing else is built
+  for this now.
 
 Decisions 2 and 5 interact: with formats pinned per tensor, layer variants
 multiply (formats change almost per physical layer in this file), so the

@@ -32,6 +32,17 @@ pub const Dims = struct {
     vocab_padded: u32,
     /// Rows that are real tokens.
     vocab: u32,
+    /// Epsilon of the weighted RMS norms (`layer_norm_rms_epsilon`).
+    norm_eps: f32,
+    /// L2 clip of the Q and K heads (`attention.qk_clip`).
+    qk_clip: f32,
+    /// L2 clip of the relative-position query (`attention.relative_clip`).
+    relative_clip: f32,
+    /// SITU activation constants (`activation.situ_beta`, `situ_linear_beta`).
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    /// Factor applied to the normalised routing weights (`expert_weights_scale`).
+    expert_weights_scale: f32,
 };
 
 /// Attention span of a layer.
@@ -55,8 +66,12 @@ pub const LayerConfig = struct {
     /// Loop controllers blend messages from the previous pass into the Q, K, V
     /// and FFN inputs. True on passes after the first.
     control: bool,
+    /// Entries on the depth stack when the layer starts.
+    depth_before: u32,
 };
 
+/// The operations of a layer visit and of the embedding, unfused.
+pub const layer = @import("layer.zig");
 /// The expert products of the mixture of experts.
 pub const moe = @import("moe.zig");
 /// Runs only the expert products of one layer.
@@ -85,8 +100,12 @@ pub fn Embed(comptime dims: Dims) type {
             .{ .field = "table", .name = "token_embd.weight", .shape = &.{ dims.d_model, dims.vocab_padded }, .accept = dense, .traffic = .{ .outer = 1 } },
             vec("norm", "token_embd_norm.weight", &.{dims.d_model}),
         };
+        /// Registers read before being written.
+        pub const reads: []const []const u8 = &.{"tokens"};
         /// Registers written.
         pub const writes: []const []const u8 = &.{"cur"};
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.EmbedOps(dims).list;
     };
 }
 
@@ -124,6 +143,9 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             // channel order: K, V, attention output, FFN output.
             .{ .field = "conv", .kind = .{ .shift = .{ .lags = dims.conv_taps - 1, .channels = 2 * kv_width + 2 * width } } },
         };
+
+        /// Level 0, for the configurations whose operations are written.
+        pub const ops: []const desc.Phase = if (layer.Ops(cfg).supported) layer.Ops(cfg).list else &.{};
 
         /// Registers read before being written.
         pub const reads: []const []const u8 = base_reads ++ (if (cfg.control) bank_read else no_names);
@@ -245,11 +267,17 @@ test "layer variants declare what the reference file holds" {
         .ctrl_rank = 8,
         .vocab_padded = 128,
         .vocab = 100,
+        .norm_eps = 1e-6,
+        .qk_clip = 22.6,
+        .relative_clip = 8,
+        .situ_beta = 4,
+        .situ_linear_beta = 25,
+        .expert_weights_scale = 8,
     };
-    const plain = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = false });
-    const first = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = true, .res_mix = false, .control = false });
-    const wide = Layer(.{ .dims = dims, .attn = .{ .global = .{ .rel_extent = 32 } }, .starts_stream = false, .res_mix = true, .control = false });
-    const looped = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = true });
+    const plain = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = false, .depth_before = 1 });
+    const first = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = true, .res_mix = false, .control = false, .depth_before = 0 });
+    const wide = Layer(.{ .dims = dims, .attn = .{ .global = .{ .rel_extent = 32 } }, .starts_stream = false, .res_mix = true, .control = false, .depth_before = 1 });
+    const looped = Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = true, .depth_before = 2 });
 
     // 20 tensors on every layer; counts per variant follow the GGUF census.
     try std.testing.expectEqual(@as(usize, 20 + 1 + 1), plain.tensors.len);
@@ -263,5 +291,5 @@ test "layer variants declare what the reference file holds" {
     try std.testing.expectEqual(@as(usize, 3), looped.reads.len);
 
     // Same configuration, same type: this is what deduplicates variants.
-    try std.testing.expect(plain == Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = false }));
+    try std.testing.expect(plain == Layer(.{ .dims = dims, .attn = .{ .window = 32 }, .starts_stream = false, .res_mix = true, .control = false, .depth_before = 1 }));
 }

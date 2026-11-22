@@ -23,6 +23,13 @@ pub const dims: inkling.Dims = .{
     .ctrl_rank = 64,
     .vocab_padded = 201024,
     .vocab = 200058,
+    .norm_eps = 1e-6,
+    // 16 * sqrt(2), as stored in the file.
+    .qk_clip = 22.627416610717773,
+    .relative_clip = 8.0,
+    .situ_beta = 4.0,
+    .situ_linear_beta = 25.0,
+    .expert_weights_scale = 8.0,
 };
 
 /// Physical layers.
@@ -46,6 +53,9 @@ fn layer(idx: u32, pass: u32) model.desc.Block {
         .starts_stream = idx % group == 0,
         .res_mix = idx != 0,
         .control = pass > 0,
+        // One entry per stream started so far; every pass restarts from the
+        // stack as the prelude left it.
+        .depth_before = (idx + group - 1) / group,
     }));
 }
 
@@ -64,6 +74,7 @@ pub const desc: model.Desc = .{
     .name = "inkling-2-mini",
     .arch = "inkling2_loop",
     .registers = &.{
+        .{ .name = "tokens", .width = 1, .input = true },
         .{ .name = "cur", .width = dims.d_model },
         // Inputs of the stream-starting layers: embedding, then layers 5, 11, 17.
         .{ .name = "depth", .width = dims.d_model, .depth = n_layer / group },
@@ -139,15 +150,16 @@ test "schedule: visit order and reference slots" {
     try std.testing.expectEqual(@as(u32, 47), refSlot(17, 2));
 }
 
-test "schedule: seven structural layer variants" {
+test "schedule: eighteen structural layer variants" {
     comptime var Kinds: []const type = &.{};
     comptime for (visits) |visit| {
         if (visit.layer == null) continue;
         if (std.mem.findScalar(type, Kinds, visit.block.Impl) == null) Kinds = Kinds ++ [_]type{visit.block.Impl};
     };
-    // First layer; window; global; stream start; and the last three again
-    // with loop controllers on passes 2 and 3.
-    try std.testing.expectEqual(@as(usize, 7), Kinds.len);
+    // Four shapes (first layer, window, global, stream start), with and
+    // without loop controllers, times the depth of the stack they mix (0 to
+    // 4 entries): the depth is a comptime property of a visit.
+    try std.testing.expectEqual(@as(usize, 18), Kinds.len);
 }
 
 test "the description consumes the whole file" {
@@ -160,9 +172,9 @@ test "the description consumes the whole file" {
 
 test "budget: variants and ceiling of the default file" {
     const budget = model.budget;
-    // Formats change almost per physical layer in this file, so the 7
-    // structural layer variants become 17; plus embed, head, 2 boundaries.
-    try std.testing.expectEqual(@as(u32, 21), bound.variant_count);
+    // Formats change almost per physical layer in this file, so the 18
+    // structural layer variants become 28; plus embed, head, 2 boundaries.
+    try std.testing.expectEqual(@as(u32, 32), bound.variant_count);
 
     const read = comptime budget.traffic(bound, 1024, .f16);
     // 40 window visits x 1024 positions x 8 heads x 128 dims x (K, V) x f16,

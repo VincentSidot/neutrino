@@ -13,7 +13,7 @@ comptime {
 }
 
 /// Models with kernels: every block has ops. Inkling joins at roadmap step 4.
-const executable = .{ models.toy.layout, models.expert_probe.layout };
+const executable = .{ models.toy.layout, models.expert_probe.layout, models.inkling_first_layer.layout };
 
 /// One kernel per (code variant, phase): runs that phase on the visit whose
 /// index it is given.

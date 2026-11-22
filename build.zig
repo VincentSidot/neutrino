@@ -252,6 +252,27 @@ pub fn build(b: *std.Build) void {
     test_ref_step.dependOn(&b.addRunArtifact(ref_test).step);
     test_step.dependOn(&ref_test.step);
 
+    const ref_layer_mod = b.createModule(.{
+        .root_source_file = b.path("tests/ref_layer.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "engine", .module = engine_mod },
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "validate", .module = validate_mod },
+            .{ .name = "runtime", .module = runtime.module(b, &cache) },
+            .{ .name = "models", .module = models.module(b, &cache) },
+        },
+    });
+    ref_layer_mod.addOptions("ref_options", ref_options);
+    ref_layer_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
+    const ref_layer_test = b.addTest(.{ .name = "ref-layer", .root_module = ref_layer_mod });
+    const test_layer_step = b.step("test-layer", "Run the first-layer test against the reference dumps (GPU)");
+    test_layer_step.dependOn(&b.addRunArtifact(ref_layer_test).step);
+    test_ref_step.dependOn(&b.addRunArtifact(ref_layer_test).step);
+    test_step.dependOn(&ref_layer_test.step);
+
     // ---- Formatting and lint ---------------------------------------------------
     // `zig build fmt` rewrites the sources in place; `zig build lint` only
     // reports (formatting is checked there by the `require_fmt` rule).

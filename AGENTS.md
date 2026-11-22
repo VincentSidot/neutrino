@@ -104,6 +104,11 @@ main risk: they produce plausible-looking garbage with no error.
   `@setFloatMode(.optimized)` where fusion is wanted.
 - Warp shuffles, `mma.sync`, `ldmatrix`, `cp.async`, grid-wide synchronisation:
   inline PTX through `asm volatile`.
+- **Integer narrowing trap:** `@min(x, comptime_bound)` returns the narrowest
+  type that holds the bound (`@min(pos, 1023)` is a `u10`), and arithmetic on
+  it overflows silently in kernels, which have no safety checks. Convert
+  explicitly (`@as(u32, @min(...))`) before adding or multiplying. The CPU twin
+  is built in ReleaseSafe by the reference harness to catch this class of bug.
 - Existing Zig/CUDA projects to learn from: `coderonion/zcuda` (validated on
   sm_86), `zig-ecosystem/zoxide`, `TheBCann/zig_cuda`.
 

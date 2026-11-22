@@ -996,3 +996,129 @@ Known costs to deal with:
   time (§8, choice 8) removes that; fewer variants shrink it (the comptime
   stack depth alone adds 11).
 - The CPU twin takes ~10 s per token on the whole model.
+
+## 16. Step 5, validation on every prompt, and where the time goes (2026-11-22)
+
+### Logits against llama.cpp, all prompts
+
+`zig build test-inkling -Dref-model-prompt=…`, against `cuda_unfused`. The
+8-token prompts run the CPU twin and the GPU; the 2048-token prompt runs the
+GPU alone (`-Dref-model-twin=false -Dref-model-positions=2048`, 6 minutes at
+this speed) and is compared on its last 32 positions.
+
+| Prompt | KL mean / max | top-1 | llama.cpp against itself (§12), KL mean / max |
+|---|---|---|---|
+| p1 English | 4.3e-4 / 1.9e-3 | 8/8 | 4.1e-4 to 6.8e-4 / 2.5e-3 |
+| p2 code | 6.7e-5 / 1.3e-4 | 8/8 | 5.4e-5 to 2.2e-4 / 5.5e-4 |
+| p3 French | 3.4e-4 / 1.3e-3 | 8/8 | 2.8e-4 to 6.0e-4 / 2.4e-3 |
+| p4 chat tokens | 5.4e-3 / 2.0e-2 | 8/8 | 3.6e-3 to 7.2e-3 / 3.0e-2 |
+| long1, last 32 of 2048 | 6.1e-3 / 8.8e-2 | 32/32 | 4.9e-3 / 6.4e-2 |
+
+On p1 to p4 every register and all the state are bit-identical between the GPU
+and the CPU twin. The worst position of long1 (2018) is also the worst one
+between llama.cpp's own configurations. The harness accepts a mean KL of 2e-3
+on plain prompts and 2e-2 on p4 and long prompts, about three times the
+reference's own spread. Peak on the card: 19.8 GiB with 1.7 GiB of desktop.
+
+Perplexity is not measured yet: it needs a text longer than the references we
+have, at 170 ms per token. It comes with the faster kernels.
+
+### A bug that the two-tier validation could not see
+
+The first run of long1 gave a KL of 7.2 and the same top-1 at 4 positions of
+32, while every 8-token prompt was within noise. Found in three steps:
+
+1. A reference with the logits of every position of the first 1100 tokens
+   (scratch, 880 MB, deleted): KL within noise up to position 1022, then about
+   5 from **position 1023 on**. A cliff, not a drift.
+2. llama.cpp in decode mode on the same tokens agrees with its batch mode
+   across that position (KL 2.0e-3 over positions 1010 to 1099, same top-1 at
+   87 of 90): the reference was not at fault.
+3. The first layer alone, with its named tensors dumped at the 1100 positions:
+   `Qcur`, `Kcur`, `Vcur`, `Rcur` right everywhere, `kqv_out` exactly zero from
+   position 1023, **GPU and CPU twin still bit-identical**.
+
+The cause: `@min(pos, span - 1) + 1`, the number of keys a query sees. In Zig,
+`@min` with a comptime bound returns the narrowest integer type that holds the
+bound, here `u10` for 1023. Adding 1 overflows it at position 1023; without
+safety checks the result was 0, so the softmax and the weighted sum ran over no
+key at all. The same expression in the same optimisation mode gave the same
+wrong value in the kernels and in the twin. `@min(age, extent) * n_head` had
+the same flaw (a `u11` multiplied by 8) and happened to give the right value.
+
+What changed:
+
+- The three expressions convert to `u32` explicitly (`visibleAt` in
+  `blocks/inkling/layer.zig`).
+- **The harness builds the CPU twin in ReleaseSafe.** The twin is the
+  definition the kernels are compared with, and kernels have no checks: an
+  overflow must stop the twin. The old code now panics with "integer overflow".
+  Cost: none measurable (21 tokens of the whole model, weights load included,
+  in 4 minutes).
+- `-Dref-model-edges` runs a few tokens, twin and GPU, around the positions
+  where position arithmetic changes regime: 1021 to 1026 (the window fills,
+  global layers pass the reach of the relative bias, the ring of 1025 cells
+  wraps), 2048 to 2051 (second wrap), 4093 to 4095 (end of the context). From
+  an empty state: it checks that the twin gets through with its checks on and
+  that the GPU leaves the same bits, not the values. Passes at the 13
+  positions.
+
+What it says about the validation chain (§5.4): "GPU equals twin" proves the
+kernels compute the definition, not that the definition is right; and the
+check against llama.cpp only covered 8 positions. Every regime of the model
+needs a reference prompt that reaches it. Still not covered: a context beyond
+the window on real text with the twin (the edge runs start from an empty
+state), and anything past position 2048 against llama.cpp.
+
+Seen on the way: llama.cpp with fusion off decodes these 1100 tokens at
+49.6 tok/s (20.2 ms per token, `refdump` decode mode, logits copied to the host
+at the last 90 positions only).
+
+### Where the 170 ms go
+
+`-Dref-model-profile` times every launch of the plan at a given position: each
+is queued 16 times back to back, so its time includes the gap to the next
+launch. Context 1024, SM clock 1950 MHz, 60 °C, working tree on `a46854f`.
+The sum is **160 ms**, for a step measured at 170 ms as a whole (191 ms at
+context 2048, where global attention is longer).
+
+| Operation | per token | µs each | ms per token |
+|---|---|---|---|
+| `head_logits` (200 058 rows of 2304) | 1 | 12 506 | 12.5 |
+| depth-mix weights (`attn_`, `ffn_`, `loop_msg_`, `head_`) | 120 | 129 to 318 | 24.2 |
+| loop controller gates (rows of 4608, F32) | 96 | 232 | 22.2 |
+| `ffn_moe_logits` (router) | 48 | 194 | 9.3 |
+| `attn_softmax` | 48 | 173 | 8.3 |
+| expert products, level-0 versions | 96 | 165 and 91 | 12.2 |
+| dense products of attention (q, k, v, rel, gate, output, sink) | 336 | 56 to 98 | 25.1 |
+| RMS scales (one thread, 2304 elements) | 370 | 43 to 50 | 17.1 |
+| `attn_scores`, `kqv_out` | 96 | 75 and 55 | 6.2 |
+| everything else | 2354 | 2 to 30, a few above | 22.9 |
+
+Reading:
+
+- **Everything expensive is one thread walking a row.** A dot product of 2304
+  elements by a single thread costs 45 to 200 µs whatever the format; the
+  operations above are that, once per row or once per kernel. Bandwidth is not
+  the limit anywhere: the dense matrices of a visit are a few MB.
+- **A simple kernel costs 2 to 8 µs.** The element-wise operations (2304
+  independent items) are there already, and they are most of "everything
+  else"; the rest of that line is the same serial pattern on shorter rows
+  (controller gains, clip factors, dynamic taps, top-k). About 2000 simple
+  launches make some 10 ms (estimated from the table): the floor of an
+  unfused plan with this many operations, and what step 6 removes.
+- The canonical dot product (§13: 32 lanes, butterfly sum) was defined so that
+  a warp can share a row and leave the same bits as the single thread. So most
+  of this table can be made fast **without changing a single result**: dense
+  and float products, RMS scales and clip factors, controller gates, mix scores as
+  warp-per-row phases (`width = 32`, `part`, `store`), the staged expert
+  products that already exist, and the same for the head.
+- Three operations are serial by definition and need a new definition, hence
+  a new validation against llama.cpp: the softmax sum over the keys, the
+  weighted sum of values (`kqv_out`), and the top-k of the router.
+
+Rough target after that, estimated, not measured: 3565 launches at 3 to 6 µs,
+plus 3.4 ms of expert products and 1 to 2 ms of head, so 16 to 22 ms per token
+for an unfused plan, against 18 to 20 ms for llama.cpp. The exit criterion of
+step 5 is within reach but not by a wide margin; if it falls short, the gap is
+the launch floor, which is step 6's subject.

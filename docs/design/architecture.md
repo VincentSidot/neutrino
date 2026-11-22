@@ -681,3 +681,69 @@ Open after step 1:
 - `neutrino measure` does not read the SM clock itself: NVML bindings are
   still to write (`gpu/telemetry`).
 - The toy runs one token row; `rows` is plumbed through but only tested at 1.
+
+## 12. Step 2 results: the reference harness (2026-11-22)
+
+What exists:
+
+- `tools/refdump/` (C++, built by its own script against llama.cpp `690b87d88`,
+  outside `build.zig`): runs a fixed token list and writes a manifest, the raw
+  tensors of the chosen taps and the logits. Its plain run gives logits
+  **bit-identical** to llama.cpp's own `llama-results`, and two runs give
+  identical files.
+- `ref/prompts/`: four 8-token prompts (English, code, French, chat special
+  tokens) and one of 2048 tokens, stored as token ids.
+- The reference set, 425 MB, in `~/.local/share/neutrino/ref/inkling2_mini_ud_iq4_xs/`:
+  `cuda_unfused` (decode, kernel fusion off: the only configuration whose
+  intermediates can be observed without changing them; named taps for p1 and
+  for 13 slots of p2, layer outputs for p3 and p4), `cuda` (plain decode),
+  `cuda_batch` (whole prompt in one batch), `cpu`. Settings pinned in all:
+  context 4096, flash attention on, KV F16.
+- `src/validate/` and `neutrino compare <reference> <other>`: per-tap error
+  (relative RMS, max, cosine) and KL / top-1 on logits.
+
+**The reference disagrees with itself.** llama.cpp quantises activations to
+8 bits inside its quantised matmuls, differently on each path, so its
+configurations are different approximations of the same model. Distances from
+`cuda_unfused`, measured with `neutrino compare`:
+
+| Prompt | to `cuda` (KL mean / max) | to `cuda_batch` | to `cpu` | top-1 |
+|---|---|---|---|---|
+| p1 English | 4.1e-4 / 2.5e-3 | 4.9e-4 / 2.1e-3 | 6.8e-4 / 2.1e-3 | 8/8 |
+| p2 code | 5.4e-5 / 1.3e-4 | 1.3e-4 / 3.1e-4 | 2.2e-4 / 5.5e-4 | 8/8 |
+| p3 French | 2.8e-4 / 5.5e-4 | 4.2e-4 / 2.1e-3 | 6.0e-4 / 2.4e-3 | 8/8 |
+| p4 chat tokens | 3.6e-3 / 1.1e-2 | 5.7e-3 / 2.3e-2 | 7.2e-3 / 3.0e-2 | 8/8 |
+| long1, last 32 of 2048 | 4.9e-3 / 6.4e-2 | — | — | 32/32 |
+
+Layer outputs (`l_out`), `cuda_unfused` against `cpu`: relative RMS 2.5 % on
+average and up to 22 % on one slot (p1), cosine never below 0.977. Individual
+logits differ by up to 3.2.
+
+What this means for validation:
+
+- **Against llama.cpp, "matches" means "within the reference's own spread"**:
+  same top-1, KL of the order of 1e-3 on plain prompts and 1e-2 on the chat
+  and long prompts, layer outputs within a few percent. That catches a wrong
+  scale, a wrong layout or a lost per-expert scale (errors of tens of percent
+  or more), not a subtle one.
+- **Tight checks need an exact reference, and that is our CPU twin.** Tier 1:
+  the CPU twin of each block, in float arithmetic, against the llama.cpp dumps,
+  within the spread above. Tier 2: every kernel and every fusion level against
+  the CPU twin, bit for bit where the reduction rule allows. The engine is
+  expected to sit closer to the exact model than any llama.cpp configuration,
+  since it does not quantise activations.
+- Thresholds are per prompt class; p4 and long contexts are 10× noisier.
+
+Things learned about the reference graph (for step 4): names carry the cache
+slot, not the layer; there is no tensor named `embd` (the tool labels the
+embedding lookup); `attn_out` is absent on the 8 stream-starting slots, where
+the tensor is renamed `ffn_inp`; the per-expert scale shows as
+`ffn_moe_gate_up_scaled` / `ffn_moe_down_scaled` on NVFP4 layers; with flash
+attention the relative bias is folded into an F16 mask (`kq_mask_rel_pos`).
+Res-mix, loop control, convolutions and the attention gate are unnamed: the
+tool can dump every node of chosen slots (`--taps all --slots …`) when a
+mismatch needs to be localised.
+
+Observed while dumping (8 tokens, first call included, not a benchmark):
+llama.cpp decodes at ~29 tok/s in plain mode and ~13 tok/s when every named
+tap is observed; the CUDA runs peaked at 17.8 GiB on the card.

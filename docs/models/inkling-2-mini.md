@@ -82,6 +82,10 @@ references before relying on a number not listed here.
 
 ## References
 
+- Reference dumps: `tools/refdump/` and `ref/prompts/`; results and the
+  reference's own noise floor in `docs/design/architecture.md` §12. llama.cpp
+  configurations differ from each other by a KL of ~1e-3 (plain prompts) to
+  ~1e-2 (chat tokens, 2k context): that is the tolerance when comparing to it.
 - llama.cpp at `~/dev/thirdparty/cpp/llama.cpp` (build b12611, `690b87d88`):
   `src/models/inkling2.cpp`, `src/models/inkling2-loop.cpp`. Numerical
   reference. Tools: `build/bin/llama-eval-callback` (dumps intermediate

@@ -109,20 +109,23 @@ src/
   blocks/             block kinds: declarations, then op list (spec) + fused phases  (shared)
     inkling/            Embed, Layer, PassBoundary, Head
     dense/ (later)
+  runtime/            contract between host and kernels of a bound model  (shared host/device)
+    abi.zig             extern structs in device memory: Ctx, Step, Visit
+    layout.zig          Layout(bound, limits): visit table shape, register and state
+                        placement, kernel list, launch plan per level; Binding
+    exec.zig            Thread (which thread, among how many) and its work items
+    cpu.zig             CPU twin: the same phases on host memory laid out like the device's
   kernels/            device code only
-    root.zig            compilation root: exports every entry point of the selected models
-    abi.zig             extern structs seen by both sides: Visit, StepState, Doorbell
-    exec.zig            Exec contexts: Launch, Mega, Cpu (§5.2)
+    root.zig            compilation root: exports every entry point of the executable models
+    exec.zig            Thread from the grid position; grid barrier (Gate)
     mega.zig            megakernel generator
-    prim/               gemv per format, dot, reductions, top-k, online softmax,
-                        ptx.zig (shuffles, barriers, cp.async, mma via inline PTX)
-  engine/             host side of a decode
-    plan.zig            schedule × level → launch plan (comptime)
-    session.zig         per-sequence state: positions, ring heads, step(), prefill()
-    doorbell.zig        persistent-kernel protocol, host side
+    probes.zig          kernels that only exist to be measured
+    prim/ (step 3)      gemv per format, dot, reductions, top-k, online softmax
+  engine/             host side of a decode: device buffers, one token step per mode
+  bench/              machine measurements (launch, barrier, JIT); later decode benchmarks
+tests/                GPU integration tests (`zig build test-gpu`)
   ref/                naive scalar CPU implementations of ops and format decoders
   validate/           dump reader, tensor compare, KL / top-1 / perplexity
-  bench/              timing with recorded conditions, paired A/B, fraction of ceiling
   text/               tokenizer, chat template
   sample/             CPU sampler (reference); the device sampler is a block
   server/             HTTP, OpenAI-compatible API
@@ -602,3 +605,79 @@ Measurements worth taking during step 1 because they decide phase design
 - **E2** cost of an empty kernel in a stream and in a CUDA graph on this
   machine: converts "kernels per token" into milliseconds.
 - **E3** driver JIT time against PTX size, to bound megakernel code growth.
+
+## 11. Step 1 results (2026-11-22)
+
+All three exit criteria of §10 are met.
+
+1. `zig build test`: the Inkling description flattens to 48 layer visits and 48
+   state slots (8 global) with llama.cpp's slot numbering; `zig build run --
+   budget` prints VRAM and bytes per token (§1).
+2. `zig build profile` generates the profile of the IQ4_XS GGUF; the comptime
+   binding consumes all 744 tensors; `--check` accepts the real file and
+   rejects an altered one.
+3. `zig build test-gpu`: the toy model (five layers, the middle two looped
+   twice, a ring of past outputs per visit) gives the **same bits** over 12
+   tokens as one kernel per op (47 launches per token), as fused phases (19),
+   as CUDA graphs of either, as one megakernel (1 launch, 19 grid barriers on
+   an 82 × 128 grid), and on the CPU twin with any thread count. A megakernel
+   whose barrier cannot complete gives up after ~0.9 s instead of hanging.
+
+How the code differs from the sections above:
+
+- A **phase is a value** (`model.desc.Phase`: name, threads per CTA, item
+  count, and a generic body `run(x, b)`), not a type. A block lists `ops` and
+  optionally `phases`. `x` is a `runtime.exec.Thread` (index, count) on the
+  device and on the host alike; there is no separate `Exec` per level.
+- Phases have **no intra-phase synchronisation**. That is what makes the CPU
+  twin a plain loop, and bit-exactness across grids a property of the code.
+- Pointers a kernel gets from the visit table carry `addrspace(.global)`.
+  Without it Zig emits generic loads (`LD`, not `LDG`); with it the SASS has
+  `LDG.E` throughout. This matters for step 3.
+- The grid barrier is a counter in `Step` that is never reset: each megakernel
+  launch is told the count it starts from. Each thread fences its writes
+  (`membar.gl`), the CTA synchronises, its first thread adds one atomically and
+  spins on a volatile load until the whole grid has arrived.
+
+Machine measurements (`neutrino measure`, host built ReleaseFast, RTX 3090,
+driver 620.70.06, SM clock 1965 MHz and 59 °C read right after the run,
+`CUDA_CACHE_DISABLE=1`, two runs within 10 %):
+
+| | Result |
+|---|---|
+| **E1** grid barrier, 82 CTAs | 0.64-0.72 µs with the fence, 0.46-0.47 µs without, for 32 to 256 threads per CTA |
+| **E1** 164 CTAs / 328 CTAs | 0.76-0.90 µs / 1.2-1.4 µs with the fence |
+| **E2** empty kernel, launched on a stream | 1.25 µs each (1.07 µs of it is host time in the launch call) |
+| **E2** empty kernel, node of a CUDA graph | 0.58 µs (1 × 32 grid), 0.66 µs (82 × 128 grid) |
+| **E3** JIT of the 74 kB PTX (26 kernels) | 161 ms, against 7 ms for a 1.1 kB PTX: ~2 ms per kB |
+| CUDA context | 259 MiB of VRAM |
+
+What they say:
+
+- **A grid barrier and a graph node boundary cost the same**, about 0.6 µs.
+  With ~400 phase boundaries per token (§5.3 sketch) either is ~0.25 ms out of
+  a 4.2 ms token at the ceiling: 6 %, not a blocker, and not a reason by itself
+  to prefer the megakernel over a graph of fused phases. What the megakernel
+  can still win is what an empty kernel does not show (start-up and tail of
+  real kernels, data kept in registers across a boundary, boundaries that only
+  need a CTA barrier). Step 6 measures that.
+- **Launch gaps do not explain the reference engines' distance from the
+  ceiling.** 7400 graph nodes × 0.6 µs is ~4.4 ms of llama.cpp's ~19 ms per
+  token; ~980 × 0.6 µs is ~0.6 ms of Strata's ~15 ms. Most of the loss is
+  inside the kernels. This is an inference from empty kernels, to be checked
+  with `nsys` on the real engines, but it moves the expected gain of fusion
+  from "fewer launches" to "kernels long enough to saturate the bandwidth and
+  fewer trips through memory".
+- One CTA per SM is the cheapest barrier; more CTAs per SM cost more.
+- The megakernel's PTX will take seconds to JIT without the driver cache.
+
+Open after step 1:
+
+- Is the fence before the barrier needed for other CTAs to see a phase's
+  writes? It costs ~0.2 µs per barrier. The toy passes with it; it has not been
+  run without, and a pass would not prove safety. Needs the CUDA memory-model
+  documentation.
+- The barrier's give-up limit counts spins (~210 ns each), not time.
+- `neutrino measure` does not read the SM clock itself: NVML bindings are
+  still to write (`gpu/telemetry`).
+- The toy runs one token row; `rows` is plumbed through but only tested at 1.

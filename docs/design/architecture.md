@@ -1,0 +1,576 @@
+# Architecture (roadmap step 1) — design proposal
+
+Status: **proposal, nothing implemented.** To be discussed before any code is
+written. Zig snippets are illustrative; names are not final.
+
+How claims are marked:
+
+- **[ref]** read in a reference code base on 2026-11-22 (llama.cpp `690b87d88`,
+  Strata engine sources) by a reader agent; file:line pointers are in the
+  session notes, not repeated here. Re-check before relying on a detail.
+- **[probe]** verified by a compile-only scratch experiment (Zig 0.17.1,
+  `ptxas`/`cuobjdump` 13.4, no GPU run).
+- **[est]** estimated by hand from the GGUF tensor table. Not measured.
+
+## 1. What the references say, and what it forces
+
+Facts that shaped the design. Details of the model are in
+`docs/models/inkling-2-mini.md`; only what constrains the architecture is here.
+
+1. **A layer visit is not "residual + attention + FFN".** [ref] One Inkling
+   visit reads a *stack* of earlier depth states (attn-res mix over
+   `blocks + [cur]`), may start a new residual stream (`layer % 6 == 0`), and on
+   loop passes 2 and 3 mixes in *messages* computed from the previous pass
+   (`ctrl_down/gain/forget` on the Q, K, V and FFN inputs). Each pass restarts
+   from the prelude output. So a model description needs named step-scoped
+   buffers and pass-dependent structure, not just a chain of layers.
+2. **Weights are per physical layer, state is per visit.** [ref] 24 weight sets,
+   48 state slots (KV + conv history), 8 of them global. The reference numbers
+   slots `il = layer` on pass 1 and `24 + (pass-1)*12 + (layer-6)` after.
+3. **The default GGUF holds ten tensor formats, and no MXFP8.** [ref] Experts are
+   NVFP4 only for layers 0-19 (with a separate per-expert `.scale` tensor);
+   layers 20-23 are Q5_K / Q4_K / IQ4_XS (gate_up) and Q5_0 / IQ4_NL (down).
+   Dense weights are mostly Q8_0 with Q6_K and Q5_K scattered irregularly across
+   layers; `output` is Q6_K; small tensors are F32 or BF16. This differs from
+   the model doc (see §9).
+4. **The best existing engine stops at ~980 kernels per token.** [ref] Strata
+   hand-fuses into ~16-26 kernels per visit, replays them as one CUDA graph, and
+   keeps step metadata (position, token) in device buffers so one graph serves
+   every position. It has no grid barrier, no persistent kernel, and resolves
+   weight pointers by string on the host at capture time. Its "doorbell" is a
+   mapped-memory handshake for CPU-offloaded experts, not a scheduler.
+5. **Zig can generate the three fusion levels from one comptime description.**
+   [probe] Generic kernels exported from a `comptime` loop with `@export`, an
+   `inline for` over an op list, and a table-driven loop with
+   `switch (variant) { inline … }` all compile to valid PTX and assemble. Also
+   confirmed: `@Vector(4, u32)` load → `LDG.E.128`; `addrspace(.shared)` →
+   `STS/LDS`; inline `bar.sync`; `@atomicRmw` → `ATOMG`; `f16` widen →
+   `cvt.f32.f16`; `a * b + c` stays `FMUL` + `FADD`. One warning: a `.seq_cst`
+   `@atomicLoad` emits `MEMBAR.SC.SYS` per load, too heavy for a barrier spin
+   loop; barriers will need inline PTX or weaker orderings.
+
+Budget, to keep orders of magnitude in mind [est]: bytes read per token at short
+context ≈ experts 1.74 GB + dense projections 1.37 GB + head 0.38 GB + loop
+controllers 0.23 GB + SWA KV 0.17 GB + router 0.06 GB ≈ **3.9 GB**, plus
+32 KiB per context token for the 8 global KV slots (0.7 GB at 21k, 2.7 GB at
+84k, assuming f16 KV). That is above the "~3 GB" of the model doc, which would
+put the ceiling nearer 240 tok/s than 300. The ceiling is the denominator of
+every result, so it must be *computed from the description* (§3, `model/budget`)
+rather than carried as a constant. At 240 tok/s a visit has ~87 µs.
+
+## 2. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| **op** | Smallest computation whose output the reference can dump (a *tap*). Unit of validation. |
+| **block** | Comptime-parametrised group of ops with declared weights, state and registers (e.g. `inkling.Layer`, `Embed`, `Head`). Unit of meaning; what a model description is made of. |
+| **visit** | One block instance in the flattened schedule: a block variant + a weight binding (physical layer) + a state slot + a pass index. Inkling: 48 layer visits, plus embed, head and 3 pass boundaries. |
+| **variant** | A block with one concrete comptime `Config`. Distinct configs give distinct generated code; equal configs share it. |
+| **register** | Named activation buffer that lives for one token step (`cur`, the depth stack, the message bank). |
+| **state** | Buffer that persists across tokens, one per visit (KV, conv history). |
+| **phase** | Work done by all GPU threads between two synchronisation points. Unit of fusion. |
+| **plan** | Mapping of phases to kernel launches. The only thing that changes between fusion levels. |
+
+## 3. Modules
+
+```
+src/
+  root.zig            library surface
+  main.zig            CLI: run | validate | bench | dump-plan | serve
+  cuda/               Driver API bindings: extern decls, CUresult → error sets. No policy.
+  gpu/                runtime policy on top of cuda/
+    device.zig          context lifetime, VRAM guard (refuses to exceed the limit)
+    arena.zig           device arenas: weights, state, registers. No per-token allocation.
+    module.zig          embedded PTX/cubin → CUmodule, kernel lookup by comptime name
+    launch.zig          typed launches (arg struct checked against the kernel's ABI struct)
+    graph.zig           CUDA graph capture / replay of a plan
+    telemetry.zig       NVML: SM clock, temperature, VRAM, attached to every measurement
+    watchdog.zig        VRAM limit + wall-clock timeout, raises the kernel abort word
+  weights/
+    gguf.zig            parser (mmap), metadata, tensor directory
+    format.zig          Format enum + block layouts            (shared host/device)
+    bind.zig            description tensor slots ↔ file tensors; shape/format/companion checks
+    upload.zig          host → device, optional lossless repack
+  model/              description format, pure comptime, no GPU code (shared host/device)
+    desc.zig            Desc, Program nodes, block interface, slots
+    schedule.zig        Program → visits, variants, slot numbering
+    budget.zig          VRAM and bytes-per-token from a description (the ceiling)
+  models/             one file per model: inkling2_mini.zig, later qwen….zig
+    profiles/           generated quantisation profiles (.zon), one per GGUF file (§4.3)
+  blocks/             block kinds: op list (spec) + fused phase lists  (shared host/device)
+    embed.zig head.zig norm.zig resmix.zig attention.zig shortconv.zig moe.zig
+    inkling/layer.zig inkling/loopctrl.zig   dense/layer.zig (later)
+  kernels/            device code only
+    root.zig            compilation root: exports every entry point of the selected models
+    abi.zig             extern structs seen by both sides: Visit, StepState, Doorbell
+    exec.zig            Exec contexts: Launch, Mega, Cpu (§5.2)
+    mega.zig            megakernel generator
+    prim/               gemv per format, dot, reductions, top-k, online softmax,
+                        ptx.zig (shuffles, barriers, cp.async, mma via inline PTX)
+  engine/             host side of a decode
+    plan.zig            schedule × level → launch plan (comptime)
+    session.zig         per-sequence state: positions, ring heads, step(), prefill()
+    doorbell.zig        persistent-kernel protocol, host side
+  ref/                naive scalar CPU implementations of ops and format decoders
+  validate/           dump reader, tensor compare, KL / top-1 / perplexity
+  bench/              timing with recorded conditions, paired A/B, fraction of ceiling
+  text/               tokenizer, chat template
+  sample/             CPU sampler (reference); the device sampler is a block
+  server/             HTTP, OpenAI-compatible API
+tools/                reference dump driver (llama-eval-callback), nsys kernel counter
+```
+
+Dependency rules:
+
+- `cuda ← gpu ← engine ← {main, server, bench, validate}`. `model` depends on
+  nothing. `blocks` depends on `model`, `weights/format`, `kernels/prim`,
+  `kernels/abi`.
+- **Model-specific code lives only in `models/` and in model-family blocks**
+  (`blocks/inkling/`). `engine`, `kernels/exec`, `kernels/mega`, `gpu` never
+  name a model. A grep for "inkling" outside those two places must be empty.
+- Code shared between host and device (`model`, `blocks`, `weights/format`,
+  `kernels/abi`, `kernels/prim`) uses no allocator, no `std.fs`, no OS.
+- Who writes what (from CLAUDE.md): `blocks`, `kernels`, `model`, `engine/plan`,
+  the device layouts in `weights/format` are main-thread work. `cuda`, `gguf`,
+  `telemetry`, `text`, `sample` (CPU), `server`, `tools`, the dump reader and
+  bench plumbing are delegable, each with a pass/fail check from `validate`.
+
+## 4. Model description format
+
+A model is one comptime value: dimensions, registers, and a *program* whose
+leaves are block instances. Blocks carry everything else.
+
+### 4.1 Blocks
+
+A block kind is a Zig type-function. Its interface is checked at comptime by
+`model/desc.zig`:
+
+```zig
+pub fn Layer(comptime cfg: Config) type {
+    return struct {
+        pub const weights = .{   // bound per physical layer
+            .attn_q = Tensor{ .name = "blk.{l}.attn_q.weight",
+                              .shape = .{ 2304, 3072 }, .accept = &.{ .q8_0, .q6_k, .q5_k } },
+            .gate_up = Tensor{ .name = "blk.{l}.ffn_gate_up_exps.weight",
+                               .shape = .{ 2304, 2304, 128 }, .accept = cfg.experts,
+                               .companions = &.{ .{ .per_expert_scale = "blk.{l}.ffn_gate_up_exps.scale" } } },
+            // …
+        };
+        pub const state = .{     // bound per visit
+            .kv   = if (cfg.attn == .global) State.kvFull(8, 128) else State.kvRing(8, 128, cfg.attn.window),
+            .conv = State.shift(3, 6656),
+        };
+        pub const reads  = .{ .cur, .depth, .bank, .bank_out };   // registers
+        pub const writes = .{ .cur, .depth };
+        pub const ops    = &.{ … };   // level 0: the spec, one tap each (§5.3)
+        pub const phases = &.{ … };   // level 1/2: hand-fused (§5.3), optional at first
+    };
+}
+```
+
+Three points matter more than the syntax:
+
+- **Tensor slots name their companions.** A NVFP4 expert tensor without its
+  per-expert `.scale` is a load error, on every visit. This is the llama.cpp
+  #32704 failure made structurally impossible: the scale is part of the slot,
+  and visits share weights by referencing the physical layer's slot rather than
+  by copying pointers.
+- **Blocks nest.** `inkling.Layer` is built from `resmix`, `loopctrl`,
+  `attention`, `shortconv`, `moe`; a dense layer will reuse `attention`,
+  `norm` and the GEMV primitives with a different composition.
+- **Structure is comptime, sizes that depend on the request are not.** Context
+  length and row count are runtime, bounded by comptime maxima used for
+  worst-case allocation.
+
+### 4.2 Program: sequences, ranges, loops
+
+```zig
+// src/models/inkling2_mini.zig
+fn layer(comptime l: u8, comptime pass: u8) inkling.Layer.Config {
+    return .{
+        .attn = if (l % 6 == 5) .{ .global = .{ .rel_extent = 1024 } } else .{ .window = 1024 },
+        .starts_stream = l % 6 == 0,     // push inpSA on the depth stack, no attention residual
+        .res_mix = l != 0,
+        .control = pass > 0,             // loop controllers only on passes 2 and 3
+        .experts = if (l < 20) &.{.nvfp4} else &.{ .q5_k, .q4_k, .iq4_xs, .q5_0, .iq4_nl },
+    };
+}
+
+pub const desc: model.Desc = .{
+    .name = "inkling-2-mini",
+    .gguf_arch = "inkling2_loop",
+    .dims = .{ .d_model = 2304, .vocab = 201024, .vocab_out = 200058 },
+    .registers = &.{
+        .vec("cur", 2304), .stack("depth", 5, 2304),
+        .vec("prelude", 2304), .stack("prelude_depth", 2, 2304),
+        .stack("bank", 2, 2304), .vec("bank_out", 2304),
+    },
+    .program = &.{
+        .block(Embed, .{ .norm = true }),
+        .layers(.{ .from = 0, .to = 6, .block = inkling.Layer, .config = layer }),
+        .loop(.{
+            .times = 3,
+            .before = &.{ .save(.{ "cur", "depth" }, .{ "prelude", "prelude_depth" }) },
+            .each = &.{
+                .block(inkling.PassBoundary, .{}),   // bank ← previous pass, restore from prelude
+                .layers(.{ .from = 6, .to = 18, .block = inkling.Layer, .config = layer }),
+            },
+        }),
+        .layers(.{ .from = 18, .to = 24, .block = inkling.Layer, .config = layer }),
+        .block(inkling.Head, .{ .softcap = 30.0, .res_mix = true }),
+    },
+    .ref_slot = refSlot,   // (layer, pass) → llama.cpp slot index, for dump matching
+};
+```
+
+Node kinds: `block` (one instance), `layers` (a range of physical layers, config
+from a comptime function of `(layer, pass)`), `loop` (repeat a body; **weights
+are bound by layer so they are shared, state is bound by visit so it is not**),
+`save` (register copy). A loop that carries a different relation between passes
+(feeding pass *n* into pass *n+1* directly) is the same node with a different
+boundary block. Per-pass weights, if a future model has them, are a name
+pattern with `{pass}`.
+
+`model/schedule.zig` flattens the program at comptime into `visits[]`. For
+Inkling: 53 entries (48 layer visits, embed, head, 3 pass boundaries); layer
+variants = distinct `Config` values, about a dozen
+(global × starts_stream × res_mix × control × expert set), deduplicated for free
+by Zig's memoisation of generic instantiations. Things computed and asserted at
+comptime: visit count, state slot count and kind (48, 8 global), register
+read-before-write, every tensor name pattern well-formed, VRAM for
+`(max_ctx, max_rows)`.
+
+### 4.3 Quantisation formats
+
+Three separate notions, kept apart in `weights/format.zig`:
+
+1. **File format**: the GGUF type of a tensor. Discovered at load.
+2. **Accepted set**: what a tensor slot's kernels can consume. Comptime.
+3. **Device layout**: the bytes a kernel actually reads. Either the file layout
+   verbatim (what Strata does [ref]) or a lossless repack (alignment to 16 B
+   for `LDG.E.128`, row interleaving, scales moved next to their codes).
+
+Rule (decided 2026-11-22, §8 decision 2): **everything is comptime, including
+the format of each tensor.** The project maximises speed and accepts losing
+run-time generality. The model description stays independent of any file: a
+slot declares its *accepted set*. A **quantisation profile** pins one format
+per tensor:
+
+- `zig build profile -- <file.gguf>` reads the GGUF header and writes
+  `src/models/profiles/<model>-<quant>.zon` (tensor name → format, shape, byte
+  size, plus a digest of the header). The file is checked into the repo, so the
+  build and `zig build test` never need the weights.
+- The build selects a profile (`-Dprofile=…`). At comptime the engine checks it
+  against the description (every slot present, format in its accepted set,
+  companions present) and derives from it: the decoders to instantiate, the
+  variant of every visit, arena offsets, VRAM, and bytes per token (the
+  ceiling).
+- At load, the header of the file is compared with the profile's digest. Any
+  mismatch is a hard error before a byte reaches the GPU. Running another
+  quantisation means generating its profile and rebuilding.
+
+A second model (dense, Q4_K/Q8_0) reuses the same GEMV skeleton with other
+decoders and its own profile. Lossy conversion is never implicit: `upload.zig`
+only does bit-exact repacks unless a conversion is explicitly requested, and
+then KL is reported.
+
+Activations and reductions accumulate as the reference does where it is known
+(F32 for router and head, per-expert scale applied after the expert matmul
+[ref]); precision of the NVFP4 inner dot is a kernel decision validated by KL.
+
+### 4.4 State
+
+State kinds, declared by blocks and sized by `model/budget.zig` for the worst
+case (Machine safety: no buffer grows after start):
+
+| Kind | Use | Inkling | Size [est, f16 KV] |
+|---|---|---|---|
+| `kvRing(heads, dim, window)` | sliding-window attention | 40 visits, 1024 + row slack | ~173 MB total |
+| `kvFull(heads, dim)` | global attention | 8 visits | 32 KiB per context token (2.7 GB at 84k) |
+| `shift(lags, channels)` | short-conv history | 48 × 3 × 6656 F32 | 3.8 MB |
+| `recurrent(shape)` | SSM / RNN state of a hybrid model | — | — |
+
+Two forward-looking requirements, cheap to honour now and expensive later:
+
+- **Writes go through a target.** For speculative verification a visit must
+  write KV and conv inputs to *staging* and commit after acceptance (Strata's
+  tree mode [ref]). State accessors therefore take a `{committed, staged}`
+  target from day one, even if only `committed` is implemented.
+- **Step metadata is device data.** Position, ring heads, token ids, row count
+  live in a `StepState` struct on the device (as Strata does [ref]), so graphs
+  and the megakernel never embed a position.
+
+### 4.5 Does it stretch to a dense or hybrid model?
+
+Dense (Qwen-like): `program = embed, layers(0..N, dense.Layer), head`; one
+variant; `kvFull` state; RoPE is an op inside its attention config; no
+registers beyond `cur`. Hybrid: layer config function returns a different block
+kind per layer (`recurrent` state for the non-attention ones). Nothing in
+`model/`, `engine/` or `kernels/exec` changes; the work is the missing blocks
+and decoders. What the format does **not** try to express: data-dependent
+control flow between blocks (early exit, dynamic loop counts). If a model needs
+it, it becomes a runtime field in `StepState` read by the plan, not a new node.
+
+## 5. From unfused to megakernel without touching the description
+
+### 5.1 Two invariants across all levels
+
+- **One device-side visit table.** `abi.Visit` (extern struct) holds, per visit:
+  variant id, device addresses of its tensors, addresses of its state, pass
+  index, per-visit constants (formats are comptime, part of the variant). Its *shape* comes from the comptime
+  schedule; the loader fills in addresses. At every level kernels receive a
+  pointer into this table, never a list of raw pointers. In levels 0-1 the host
+  walks it; in level 2 the kernel walks it.
+- **One `StepState`.** Position, rows, ring heads, sampled token, abort word.
+
+Consequence: a CUDA graph of the plan is static (captured once per row-count
+bucket), and moving the walk from host to device changes no data structure.
+
+### 5.2 Phases and `Exec`
+
+Kernel bodies are written as *phases*: `fn (comptime X: type, x: X, v: *const
+abi.Visit, s: *abi.StepState) void`, run by every worker. A phase never reads
+`@workGroupId` directly; it asks `x` for its worker index, the worker count, the
+CTA barrier, and scratch. Three implementations of `X`:
+
+| Exec | Workers | Phase boundary | Used by |
+|---|---|---|---|
+| `Launch` | CTAs of this launch, grid sized per phase | kernel return | levels 0, 1 |
+| `Mega` | fixed persistent grid | grid-wide barrier in the kernel | level 2 |
+| `Cpu` | emulated serially on the host | nothing | `zig build test` without a GPU |
+
+Rule proposed for all phases: **the order of every floating-point reduction is
+a function of the data layout, never of the worker count.** Then level 1 and
+level 2 are bit-identical and a megakernel bug shows as a binary diff, not as a
+KL drift (the same discipline gives Strata bitwise parity between decode and
+tree verify [ref]). Cost: some reductions cannot use the most convenient
+partition. To be confirmed on the first real kernel.
+
+### 5.3 The levels
+
+| Level | Phase boundary is… | A visit costs | Purpose |
+|---|---|---|---|
+| **0 — ops** | every op | one launch per op, every intermediate in global memory | Spec and validation. Simple, slow, every tap observable. |
+| **0g** | same, in a CUDA graph | same launches, replayed | Roadmap step 5 baseline. |
+| **1 — fused blocks** | only where a grid-wide dependency exists | a handful of launches (sketch: ~8 for an Inkling layer) | Hand fusion: register/shared-memory intermediates, no round trips. |
+| **2 — megakernel** | an in-kernel grid barrier | 0 launches; 1 per token | The generator concatenates level-1 phases inside a loop over the visit table. |
+| **2p — persistent** | same | 0 launches per token | Level 2 + doorbell: the kernel stays resident for a generation. |
+
+What is shared and what is rewritten, stated honestly:
+
+- **0 → 1 is, in the baseline design, hand work per block kind.** The op list is the specification; the
+  phase list is a second implementation of the same block, written by hand and
+  sharing only the primitives (`prim/`: format decoders, dots, norms, clips,
+  online softmax). Whether part of this can be automated is open (§8,
+  decision 4): a comptime *phase packer* can merge consecutive ops into one
+  phase up to the next grid-wide dependency and attach element-wise ops to the
+  head or tail of a heavy kernel, which covers the many small ops around each
+  visit. It will not invent layout tricks; heavy kernels (expert GEMV,
+  attention) stay hand-written and are opaque phases to the packer.
+- **1 → 2 is mechanical.** `kernels/mega.zig` emits, at comptime,
+  `while (visit < n) switch (visits[visit].variant) { inline else => |v|
+  inline for (Variant(v).phases) |p| { p(Mega, x, …); x.gridBarrier(); } }`.
+  [probe] for the shape of this construct. The phase code is the same; only
+  `Exec` differs.
+- **2 → 2p changes the host loop only**: sampling and next-token embedding are
+  already blocks in the program, so the kernel can chain steps; the host reads
+  the token stream.
+
+The plan is selected **at run time** (`--level 0|0g|1|2|2p`) from kernels that
+all live in one binary: paired, alternating A/B runs in one process are the
+methodology, so levels must not be build variants.
+
+Sketch of level-1 phases for an Inkling layer (to be redone when the kernels are
+written; it only sizes the problem): (1) res-mix + control + input norms,
+(2) dense projections Q/K/V/R/gate/sink, (3) K/V conv + clips + KV write + rel
+table, (4) attention split over KV heads, (5) merge + gate + `wo` + post-conv +
+residual + FFN res-mix + control + norm, (6) router + top-8, (7) expert
+gate/up + SITU, (8) expert down + sum + post-conv + residual. Eight phases × 48
+visits ≈ 400 launches per token at level 1 against ~980 for Strata and ~7400
+for llama.cpp, and ~400 grid barriers per token at level 2: at ~87 µs per
+visit [est], a barrier must cost about a microsecond or the phases must be
+restructured so that most boundaries are CTA-local. **This is the first number
+to measure** (§10).
+
+A known cost of level 2: one grid and one CTA shape for every phase, where
+level 1 picks the best shape per kernel. Whether the lost fit outweighs the
+saved launches is exactly what step 6 measures.
+
+### 5.4 Validation chain
+
+```
+llama.cpp dumps ──(every tap, tolerance per format)── level 0
+level 0 ──(block outputs + state writes, tight tolerance)── level 1
+level 1 ──(bit-exact, if the reduction rule holds)── level 2 / 2p
+every level ──(KL, top-1, perplexity)── llama.cpp logits
+```
+
+Fused kernels have no taps. A comptime `taps` flag makes phases store chosen
+intermediates to a debug buffer (Strata captures a separate graph for this
+[ref]); it is off in benchmarks.
+
+### 5.5 Persistent kernel and the desktop
+
+The GPU drives Hyprland, so the persistent kernel is bounded on every side:
+
+- It lives for one generation, never while idle (a spinning grid keeps the card
+  hot and the clock throttled, which also corrupts measurements).
+- Every spin loop (grid barrier, doorbell wait) reads the abort word in
+  `StepState` and a cycle budget, and exits the kernel on either. Strata's
+  simple doorbell spins forever; its multi-node variant traps on timeout [ref].
+- The host watchdog (VRAM limit, wall clock) sets the abort word first and
+  destroys the context only if the kernel does not return.
+- The doorbell itself (device-mapped pinned memory, sequence numbers, system
+  fence) is designed when level 2 works; nothing earlier depends on it.
+
+### 5.6 Rows
+
+Every register is `[rows, d]` and every phase takes `rows` from `StepState`,
+with a comptime `max_rows`. Decode is `rows = 1`. Verification of *k*
+speculative tokens is the same phases with `rows = k` plus staged state writes.
+Prefill is FLOP-bound and will want tensor-core GEMM phases: a third
+implementation of the same blocks, selected by the plan. Not designed here;
+the block interface leaves room for it (`phases` becomes a small set keyed by
+regime).
+
+## 6. Validation and bench harness
+
+- **Reference dumps** (step 2): a tool drives `llama-eval-callback` on fixed
+  prompts and writes a directory per prompt: `manifest.json` (tap name, visit,
+  shape, dtype) + raw little-endian blobs. Each op declares the reference
+  tensor name it corresponds to; the model file supplies `(layer, pass) → slot`.
+- **`validate/`** compares by tap: max abs error, relative RMS, cosine; and end
+  to end: KL, top-1 agreement, perplexity. Thresholds are per format and
+  recorded with the result.
+- **CPU twin.** Because phases are written against `Exec`, the arithmetic and
+  indexing of a kernel can run on the host under `Cpu` and be compared with the
+  naive `ref/` implementation in `zig build test`, with no GPU. It does not
+  replace GPU tests (no races, no barriers, and it is the same code, so not an
+  independent reference); it makes the pre-commit hook meaningful for kernels.
+- **`bench/`** records for every number: commit, level, context length, rows,
+  SM clock and temperature before/after (NVML), and reports tok/s as a fraction
+  of the ceiling from `model/budget`. A/B mode alternates the two
+  configurations in pairs. Kernel counts come from `nsys` through `tools/`.
+
+## 7. build.zig
+
+[probe] The following works on 0.17.1 and was checked end to end (compile,
+embed, assemble):
+
+```zig
+const gpu = b.resolveTargetQuery(.{ .cpu_arch = .nvptx64, .os_tag = .cuda,
+    .cpu_model = .{ .explicit = &std.Target.nvptx.cpu.sm_86 } });
+const kernels = b.addObject(.{ .name = "kernels", .root_module = b.createModule(.{
+    .root_source_file = b.path("src/kernels/root.zig"),
+    .target = gpu, .optimize = .ReleaseFast, .imports = shared_imports }) });
+const ptx = kernels.getEmittedAsm();                       // LazyPath to the PTX
+exe_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });  // @embedFile
+```
+
+- **One kernel compilation unit**, rooted at `src/kernels/root.zig`, importing
+  the shared modules and the selected models (`-Dmodels=inkling2_mini`). It
+  contains all levels. The host modules import the same shared sources for the
+  host target; `abi.zig` extern structs are the contract between the two.
+- **The build uses the Zig that runs it**, so the kernel target cannot pick up
+  another version. Outside the build this matters: the zvm launcher resolves
+  the version from `.zvm` in the working directory, and from a directory
+  without it `zig` was 0.16.0 here, which fails with "NVPTX aliasee must be a
+  non-kernel function". Scripts must run from the repo root.
+- Kernels are always `ReleaseFast`; the host follows `-Doptimize`.
+
+Steps:
+
+| Step | Needs GPU | Content |
+|---|---|---|
+| `zig build` | no | host exe with embedded kernels |
+| `zig build test` | no | host unit tests, `ref/`, CPU-twin kernel tests, schedule/budget asserts. Pre-commit safe. |
+| `zig build profile -- <gguf>` | no | generate a quantisation profile from a GGUF header (§4.3) |
+| `zig build ptx` | no | install the PTX for reading |
+| `zig build sass` | no (needs `ptxas`, `cuobjdump`) | cubin + SASS listing; fails on `STL`/`LDL` in kernels marked hot |
+| `zig build test-gpu` | yes | per-kernel tests on device. Prints expected peak VRAM, checks NVML, runs under watchdog + timeout. |
+| `zig build validate -- <dumps>` | yes | tap-by-tap and end-to-end checks against reference dumps |
+| `zig build bench -- …` | yes | kernel and decode benchmarks with recorded conditions |
+| `lint`, `fmt` | no | as today, covering `src/kernels` too |
+
+PTX vs cubin: by default the binary embeds PTX and the driver JIT-compiles it
+at start (pure-Zig build, no toolkit). `-Dcubin=true` runs `ptxas` at build time
+and embeds the cubin, so that **the SASS that was read is the SASS that runs**
+(the driver's JIT and the toolkit's `ptxas` are different builds). See §8.
+
+## 8. Open choices
+
+| # | Choice | Options and trade-offs | Proposal |
+|---|---|---|---|
+| 1 | **Weight source for Inkling** | (a) the IQ4_XS GGUF as is: reference reads the same bytes, but ten formats to decode, five of them only for layers 20-23. (b) Build a GGUF from the original checkpoint with every non-NVFP4 tensor in one simple format (Q8_0): four formats, llama.cpp still an exact reference on the same file, file ~1.7 GB larger [est]. (c) Original NVFP4 + MXFP8 + BF16: native and lossless, but llama.cpp has no MXFP8 [ref], so no tensor-level reference. | (a) for steps 3-4 (only NVFP4 + Q8_0 + Q6_K needed for layers 0-19), decide between (a) and (b) before step 5. |
+| 2 | **Format binding** | Runtime tag among a comptime accepted set (§4.3): one description per model, more decoder code per kernel. Or formats pinned at comptime per quantisation profile: smallest code, one profile per file. | Runtime tag; optional pin later to prune megakernel code. |
+| 3 | **Device layout** | File layout verbatim: zero load-time risk, what Strata does. Or lossless repack for aligned 128-bit loads and co-located scales: more bandwidth-friendly, one more place for a silent layout bug. | Verbatim first; repack only with a measured gain, with a bit-exact round-trip test. |
+| 4 | **How fusion is produced** | Hand-written phase lists per block (§5.3) vs an automatic fuser over op lists. | Hand-written. |
+| 5 | **Megakernel shape** | Table-driven loop with comptime variants: small code, runtime indirection per visit. Or fully unrolled, one specialised copy per visit (53 copies instead of ~9 variants, so ~5× the code): addresses, formats and pass index folded, no table load or switch per visit, longer JIT, more SASS to read. Inner loops are equally specialised in both. Direct gain expected small against ~87 µs per visit [est]. | Table-driven. |
+| 6 | **Grid barrier** | Atomic counter, per-CTA flags, or restructure phases to be CTA-local. Cost unknown on this card. | Measure before designing phases (§10, E1). |
+| 7 | **Bit-exact reductions across levels** (§5.2) | Binary level-1/level-2 comparison vs freedom to partition reductions by worker. | Adopt; revisit if a kernel loses measurable bandwidth to it. |
+| 8 | **PTX JIT vs offline cubin** | JIT: no toolkit in the build, start-up compile time, SASS not the one inspected. Cubin: reproducible, adds `ptxas` as an optional build tool. | PTX by default, cubin mandatory for benchmark runs. |
+| 9 | **CPU twin** | Kernel arithmetic testable without GPU vs the discipline of never touching builtins directly and emulating warp shuffles. | Adopt for primitives and level-0 ops; optional for fused phases. |
+| 10 | **Rows from day one** | `[rows, d]` everywhere now vs decode-only kernels rewritten for speculation later. | Rows now, staged writes declared but unimplemented. |
+| 11 | **KV precision** | F16 (Strata default, half the global-KV traffic) vs what the reference run uses (not determined [ref]). | Match the reference flag for validation; make it a state config. |
+| 12 | **Persistent kernel lifetime** | Per token (1 launch), per generation (doorbell), always-on. | Per token, then per generation; never always-on on this desktop. |
+| 13 | **Models per binary** | One binary with every model's kernels vs `-Dmodels=` selection. | Selection at build time; the engine code is the same either way. |
+
+### Decisions (2026-11-22)
+
+Answers from the project owner. Where they differ from the sections above, this
+table wins; a blank answer means the proposal stands until challenged.
+
+| # | Decision | Consequence |
+|---|---|---|
+| 1 | **(a)**: the IQ4_XS GGUF as is. | All ten formats are in scope; the tail formats are only needed at step 5. |
+| 2 | **Formats pinned at comptime through a quantisation profile** (§4.3). Maximise speed, accept losing run-time generality. | No run-time format dispatch anywhere. One build per quantisation file; the loader hard-fails on a file that does not match the profile. |
+| 3 | **Constraints on the layout are acceptable.** | The device layout may differ from the file layout as soon as a kernel needs it (alignment for `LDG.E.128`, co-located scales). Still lossless, with a bit-exact round-trip test. |
+| 4 | **Open.** Automatic fusion is preferred if it can match hand-written performance; otherwise hybrid, with manual specialisation where needed. | Ops carry the metadata an automatic packer needs from the start (parallel shape, reads, writes). A block's hand-written `phases` are an optional override of the phases derived from its `ops`. Both are measured on the same block before choosing. |
+| 5 | **Whichever is fastest; lean hard on comptime.** | The megakernel generator supports both shapes (table-driven, fully specialised per visit) behind a comptime switch, and step 6 measures them. |
+| 6 | **Measure** (E1). | — |
+| 7-10 | Proposals stand. | — |
+| 11 | **Match the reference**; other KV precisions later. | KV type is a state config; the reference run's `-ctk`/`-ctv` setting is recorded with the dumps. |
+| 12-13 | Proposals stand. | — |
+
+Decisions 2 and 5 interact: with formats pinned per tensor, layer variants
+multiply (formats change almost per physical layer in this file), so the
+table-driven and per-visit megakernel shapes end up closer in code size than
+the "~9 variants" count of §4.2 suggests. The general rule taken from these two
+answers: when comptime specialisation and run-time generality conflict,
+specialise.
+
+## 9. Findings to reconcile with existing docs
+
+- `docs/models/inkling-2-mini.md` described the GGUF as "experts NVFP4 as
+  shipped, 126 other tensors Q8_0". The header shows otherwise (fact 3, §1);
+  the model doc was corrected on 2026-11-22.
+- The "~3 GB per token" ceiling there does not match the hand estimate here
+  (~3.9 GB at short context). One of the two is wrong; `model/budget` should
+  settle it. The model doc now flags the figure as to be recomputed.
+- Possible upstream issue [ref]: llama.cpp's Inkling graph calls the dense
+  matmul without the per-tensor scale argument, so a dense `.scale` tensor
+  would be loaded and ignored. This file has none; irrelevant today.
+
+## 10. Proposed exit criterion for step 1, and first measurements
+
+Step 1 is done when, with no real kernel written:
+
+1. `zig build test` flattens the Inkling description and asserts 48 layer
+   visits, 48 state slots of which 8 global, the reference slot numbering, and prints VRAM
+   and bytes-per-token from `model/budget`.
+2. `zig build profile` generates the profile of the IQ4_XS GGUF; the comptime
+   check of the description against it passes (names, shapes, formats in the
+   accepted sets, companions present), and `bind` accepts the real file and
+   rejects one with an altered header, without loading weights to the GPU.
+3. A toy model (two trivial blocks, a loop, a ring state) runs on the GPU at
+   levels 0, 0g, 1 and 2 with identical output, proving the plan/`Exec`
+   machinery before it carries real numerics. Expected VRAM: a few MiB.
+
+Measurements worth taking during step 1 because they decide phase design
+(each a few MiB of VRAM, with clock and temperature recorded):
+
+- **E1** grid-barrier latency against CTA count (82 to 328), for the candidate
+  implementations.
+- **E2** cost of an empty kernel in a stream and in a CUDA graph on this
+  machine: converts "kernels per token" into milliseconds.
+- **E3** driver JIT time against PTX size, to bound megakernel code growth.

@@ -19,6 +19,12 @@ token, each surrounded by many small element-wise operations. llama.cpp launches
 | llama.cpp b12611 (T=0 / T=1) | 53 / 50 |
 | llama.cpp at 21k / 84k context | 45 / 36 |
 
+The "~3 GB read per token" behind the ceiling is to be recomputed: a hand
+estimate from the GGUF tensor table gives ~3.9 GB at short context (ceiling
+~240 tok/s), plus 32 KiB per context token for the global KV slots. Neither
+figure is measured; `model/budget` will compute it from the description (see
+`docs/design/architecture.md`).
+
 Raw measurements: `~/dev/inference/llamacpp/docs/mesures/ab-inkling.jsonl`.
 Speculation pays well here: on llama.cpp, verifying 4 tokens costs 1.6x one.
 For contrast, a dense model like Qwen3.8-27B is bandwidth-bound (llama.cpp
@@ -39,9 +45,10 @@ references before relying on a number not listed here.
 - Extra per-visit machinery: loop controls (`ctrl_down`, `ctrl_gain`,
   `ctrl_forget`), attn-res block mixing, post-attention and post-FFN short convs
   (state ring of 4), q/k and relative-bias clips, final logit softcap.
-- Vocab 200058 (o200k family). Vision through a separate mmproj.
-- Quantisation in the official checkpoint: experts NVFP4 (layers 0-19) and
-  MXFP8 (layers 20-23), dense weights BF16. There is no BF16 master: **NVFP4 is
+- Vocab 200058 (o200k family), padded to 201024 rows in the GGUF. Vision
+  through a separate mmproj.
+- Quantisation in the official checkpoint (not the GGUF, see "Weights on disk"):
+  experts NVFP4 (layers 0-19) and MXFP8 (layers 20-23), dense weights BF16. There is no BF16 master: **NVFP4 is
   the native, lossless format**. Re-quantising experts to another 4-bit format
   adds error; do not do it without measuring KL.
 - Ships a DSpark block drafter (block size 8) for speculation.
@@ -49,8 +56,19 @@ references before relying on a number not listed here.
 ## Weights on disk
 
 - `~/.local/share/llamacpp-models/inkling-2-mini-UD-IQ4_XS.gguf` (15.7 GB,
-  mainline layout): experts NVFP4 as shipped, 126 other tensors Q8_0. Default
-  input.
+  mainline layout, 744 tensors). Default input. Formats read from its header on
+  2026-11-22; ten in total, and **no MXFP8** (ggml has no such type):
+  - Experts, layers 0-19: NVFP4 as shipped, each tensor with a companion
+    per-expert F32 `.scale` tensor (`[128]`) that must be applied on every
+    visit (see the #32704 failure below).
+  - Experts, layers 20-23, requantised: `ffn_gate_up_exps` is Q5_K (20, 21),
+    Q4_K (22), IQ4_XS (23); `ffn_down_exps` is Q5_0 (20-22), IQ4_NL (23).
+  - Dense projections: mostly Q8_0, with Q6_K on `attn_q` (1, 18-21, 23),
+    `attn_k` (20-23), `attn_gate` (20, 22, 23), `attn_rel` (2, 5, 7, 13, 23),
+    and Q5_K on `attn_q` (22).
+  - `token_embd` Q8_0, `output` Q6_K (untied head).
+  - Small tensors F32 (norms, router, clips, convs, loop controllers); BF16 for
+    `attn_sink_proj` and the global layers' `attn_{k,v}_conv_proj`.
 - `~/.local/share/llamacpp-models/inkling-2-mini-mmproj-F16.gguf`: vision.
 - `~/dev/thirdparty/Strata-data/models/inkling-2-mini/`: Strata's lossless
   SQ-20 build (`.strata` format).

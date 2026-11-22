@@ -13,7 +13,24 @@ tools/refdump/build.sh            # LLAMA_CPP=/path/to/llama.cpp overrides the d
 Uses an existing llama.cpp build: headers from the source tree, `libllama`,
 `libllama-common`, `libggml`, `libggml-base` from `build/bin` (rpath set).
 Default: `~/dev/thirdparty/cpp/llama.cpp`, build b12611, commit `690b87d88`.
-Output: `tools/refdump/build/refdump`.
+Output: `tools/refdump/build/refdump` and `tools/refdump/build/dequant`.
+
+## dequant
+
+Bit-exact reference for the quantisation decoders (`src/quant/testdata/`, see
+its README for the fixture list and commands). Links `libggml-base` only: no
+model load, no inference, no GPU. The GGUF header is parsed with
+`gguf_init_from_file` (`no_alloc`), the rows are read with `pread`, and each
+row is decoded with `ggml_get_type_traits(type)->to_float`.
+
+```
+dequant --model F --tensor NAME --rows a,b,c --out PREFIX   # real rows
+dequant --synthetic nvfp4 --out PREFIX                       # every NVFP4 scale byte x every code
+```
+
+Writes `PREFIX.raw` (the rows' bytes as in the file) and `PREFIX.f32`
+(decoded, little-endian f32). A row is `shape[0]` elements; row `r` of a 3-D
+tensor counts over all outer dimensions.
 
 ## Run
 

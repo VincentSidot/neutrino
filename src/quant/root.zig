@@ -6,6 +6,11 @@
 
 const std = @import("std");
 
+/// Fixed order in which a group of threads adds up partial results.
+pub const group = @import("group.zig");
+/// NVFP4 layout, reference decoder and canonical row dot product.
+pub const nvfp4 = @import("nvfp4.zig");
+
 /// Storage format of a tensor, on disk or on the device.
 pub const Format = enum {
     f32,
@@ -72,4 +77,9 @@ test "block geometry matches ggml" {
     try std.testing.expectEqual(@as(f64, 4.5), Format.nvfp4.bitsPerWeight());
     try std.testing.expectEqual(@as(f64, 4.25), Format.iq4_xs.bitsPerWeight());
     try std.testing.expectEqual(@as(f64, 5.5), Format.q5_0.bitsPerWeight());
+}
+
+test {
+    _ = group;
+    _ = nvfp4;
 }

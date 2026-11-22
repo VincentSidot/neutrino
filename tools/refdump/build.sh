@@ -21,4 +21,10 @@ mkdir -p "$out"
     "$here/refdump.cpp" -o "$out/refdump" \
     -L"$bin" -Wl,-rpath,"$bin" -lllama -lllama-common -lggml -lggml-base
 
-echo "built $out/refdump against $llama"
+# dequant needs only the gguf parser and the type traits, both in ggml-base.
+"$cxx" -std=c++17 -O2 -g -Wall -Wextra \
+    -isystem "$llama/ggml/include" \
+    "$here/dequant.cpp" -o "$out/dequant" \
+    -L"$bin" -Wl,-rpath,"$bin" -lggml-base
+
+echo "built $out/refdump and $out/dequant against $llama"

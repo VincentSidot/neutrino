@@ -941,3 +941,58 @@ non-first layers are written but only layer 0's path has been checked against
 the reference. The depth of the stack is a comptime property of a visit, which
 takes the structural layer variants from 7 to 18 and the code variants of the
 whole model from 21 to 32.
+
+## 15. Step 5, first half: the whole model, unfused and validated (2026-11-22)
+
+The whole of Inkling 2 Mini runs from token ids: 54 visits (embedding, 48 layer
+visits, 3 pass boundaries, head, position advance), **3565 unfused operations
+per token**, 1839 kernels over 33 code variants.
+
+`zig build test-inkling` (prompt p1, 8 positions, context 4096, F16 KV):
+
+| | Result |
+|---|---|
+| Logits against llama.cpp `cuda_unfused` | KL mean **4.3e-4**, max 1.9e-3; same top-1 at 8 of 8 positions |
+| llama.cpp against itself on this prompt (§12) | KL mean 4.1e-4 to 6.8e-4, max 2.5e-3 |
+| Layer outputs, all 48 slots | mean relative RMS 0.5 % to 4.6 % by slot, cosine above 0.977 |
+| Experts selected | 43 of 3072 differ from the reference's; 310 in another order |
+| GPU against the CPU twin | every register and all the state bit-identical at the 8 positions |
+| Peak VRAM on the card | 19.4 GiB (16.9 GiB of weights) |
+
+When a near-tie makes the two sides pick a different last expert, that visit's
+expert sum differs a lot (up to 50 %) while the layer output and the logits
+stay within noise: the model is not sensitive to it, the per-expert tensors
+are.
+
+What was added for it:
+
+- **Interim device layouts for six formats.** Q5_0 and IQ4_NL become Q8_0-layout
+  rows; Q6_K, IQ4_XS, Q4_K and Q5_K become rows of 8-bit weights with F32
+  scales (and minima for the affine K-quants). The converters reproduce ggml's
+  values bit for bit on the fixtures; one row-product kernel (`quant/rows`)
+  serves the four layouts. Cost until native kernels exist: 16.90 GiB of
+  weights instead of 14.64, 4.34 GB read per token instead of 3.97, so a ceiling
+  of **216 tok/s at context 1024** instead of 236 (187 at 21k, 133 at 84k).
+- **The remaining layer shapes** in `blocks/inkling/layer.zig`: global attention
+  (three input norms, input-dependent convolution taps, position scaling with a
+  deterministic `log`, a KV cache of the whole context), the loop controllers
+  and messages of passes 2 and 3, the pass boundary, the head.
+- **One PTX module per model** in the build, and a harness
+  (`tests/ref_layer.zig`) that walks the model visit by visit on the CPU twin,
+  compares every named reference tensor, then the logits, then the GPU.
+
+Speed of this plan, for the record (context ~20-40, SM clock 1950 MHz, 61 °C):
+**162 ms per token (6.2 tok/s) launched one by one, 158 ms as one CUDA graph.**
+llama.cpp is at 18 ms. These operations are the definition, written to be
+checked: one thread walks a whole matrix row, attention is three passes
+through registers. The second half of step 5 is to give the hot operations
+efficient kernels of their own, as the expert products already have (§13),
+without fusing them.
+
+Known costs to deal with:
+
+- The driver takes **141 s to JIT the model's 13 MB of PTX** the first time
+  (then its cache serves it instantly). Embedding a cubin assembled at build
+  time (§8, choice 8) removes that; fewer variants shrink it (the comptime
+  stack depth alone adds 11).
+- The CPU twin takes ~10 s per token on the whole model.

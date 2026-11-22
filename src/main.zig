@@ -19,7 +19,9 @@ const held_by_others = 1.71 * 1024.0 * 1024.0 * 1024.0;
 const cuda = neutrino.cuda;
 const bench = neutrino.bench;
 
-const Error = error{ OutOfMemory, Unexpected, WriteFailed, VramBudgetExceeded } || bench.Error;
+const validate = neutrino.validate;
+
+const Error = error{ OutOfMemory, Unexpected, WriteFailed, VramBudgetExceeded } || bench.Error || validate.dump.OpenError;
 
 /// Entry point.
 pub fn main(init: std.process.Init) Error!void {
@@ -32,8 +34,10 @@ pub fn main(init: std.process.Init) Error!void {
         try budgetReport(out);
     } else if (args.len == 2 and std.mem.eql(u8, args[1], "measure")) {
         try measure(init.io, out);
+    } else if (args.len == 4 and std.mem.eql(u8, args[1], "compare")) {
+        try compareDumps(init.gpa, init.io, out, args[2], args[3]);
     } else {
-        try out.writeAll("usage: neutrino budget | measure\n");
+        try out.writeAll("usage: neutrino budget | measure | compare <reference dump dir> <other dump dir>\n");
     }
     try out.flush();
 }
@@ -158,4 +162,49 @@ fn measure(io: std.Io, out: *std.Io.Writer) (Error || std.Io.Writer.Error)!void 
         try out.print("    {d:>3} x {d:<3}     graph, 2000 nodes {d:>6.2}  {d:>6.2}  {d:>6.2}   (built in {d:.1} ms)\n", .{ replay.workers, replay.lanes, replay.queue_us, replay.wall_us, replay.device_us, replay.build_ms });
         try out.flush();
     }
+}
+
+/// Prints how far the dump in `other_path` is from the one in `reference_path`:
+/// each tap they share, summarised over positions and slots, then the logits.
+fn compareDumps(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, reference_path: []const u8, other_path: []const u8) Error!void {
+    var reference = try validate.Dump.open(gpa, io, .cwd(), reference_path);
+    defer reference.deinit();
+    var other = try validate.Dump.open(gpa, io, .cwd(), other_path);
+    defer other.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+
+    inline for (.{ .{ "reference", &reference }, .{ "other", &other } }) |side| {
+        const manifest = side[1].manifest;
+        try out.print("{s:<9} {s}, {s}, taps {s}, {d} tokens, {d} tensors\n", .{
+            side[0], manifest.backend, manifest.mode, manifest.taps, manifest.tokens.len, manifest.tensors.len,
+        });
+    }
+    if (!std.mem.eql(i32, reference.manifest.tokens, other.manifest.tokens)) {
+        try out.writeAll("the two dumps are not of the same tokens: nothing to compare\n");
+        return;
+    }
+
+    const report = try validate.compare.tensors(arena_state.allocator(), &reference, &other);
+    if (report.taps.len != 0) {
+        try out.writeAll("\ntap                        n   rel RMS worst (pos, slot)     mean   max abs   min cos\n");
+        for (report.taps) |tap| {
+            if (tap.int_total != 0) {
+                try out.print("{s:<24} {d:>4}   {d} of {d} indices differ\n", .{ tap.name, tap.count, tap.int_differ, tap.int_total });
+                continue;
+            }
+            try out.print("{s:<24} {d:>4}   {e:>9.2} ({d:>3}, {d:>3})  {e:>9.2} {e:>9.2}  {d:.6}", .{
+                tap.name, tap.count, tap.worst_rel_rms, tap.worst_position, tap.worst_slot, tap.meanRelRms(), tap.worst_max_abs, tap.worst_cosine,
+            });
+            if (tap.incomparable != 0) try out.print("  ({d} incomparable)", .{tap.incomparable});
+            if (tap.non_finite != 0) try out.print("  ({d} non-finite values)", .{tap.non_finite});
+            try out.writeAll("\n");
+        }
+        try out.print("tensors only in the reference: {d}, only in the other: {d}\n", .{ report.only_reference, report.only_other });
+    }
+
+    const logits = validate.compare.logits(&reference, &other);
+    try out.print("\nlogits over {d} positions: KL mean {e:.3}, max {e:.3} (position {d}); same top-1 on {d}; max |diff| {d:.4}\n", .{
+        logits.positions, logits.mean_kl, logits.max_kl, logits.max_kl_position, logits.same_top, logits.max_abs,
+    });
 }

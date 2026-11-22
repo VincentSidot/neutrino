@@ -110,6 +110,12 @@ pub fn build(b: *std.Build) void {
     bench_mod.addImport("cuda", cuda_mod);
     bench_mod.addImport("runtime", runtime.module(b, &cache));
 
+    const validate_mod = b.createModule(.{
+        .root_source_file = b.path("src/validate/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const lib_mod = b.addModule("neutrino", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -120,6 +126,7 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("cuda", cuda_mod);
     lib_mod.addImport("engine", engine_mod);
     lib_mod.addImport("bench", bench_mod);
+    lib_mod.addImport("validate", validate_mod);
     lib_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx });
 
     const exe = b.addExecutable(.{
@@ -174,6 +181,7 @@ pub fn build(b: *std.Build) void {
     for ([_]HostTest{
         .{ .name = "weights", .module = weights_mod },
         .{ .name = "cuda", .module = cuda_mod },
+        .{ .name = "validate", .module = validate_mod },
         .{ .name = "cli", .module = exe.root_module },
     }) |h| {
         const run = b.addRunArtifact(b.addTest(.{ .name = h.name, .root_module = h.module }));

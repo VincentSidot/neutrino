@@ -19,5 +19,7 @@ pub const runtime = @import("runtime");
 pub const engine = @import("engine");
 /// Machine measurements.
 pub const bench = @import("bench");
+/// Validation against reference dumps.
+pub const validate = @import("validate");
 /// PTX of every kernel of the binary, NUL-terminated.
 pub const kernels_ptx: [:0]const u8 = @embedFile("kernels_ptx");

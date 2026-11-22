@@ -877,3 +877,67 @@ Reference profile, for the record (llama.cpp `690b87d88`, plain decode, context
   about as much as everything else.
 - Expert products: 2.6-3.0 ms per token (15 %). The whole MoE block is 19
   launches and ~92 µs per visit, 2.4× the bandwidth floor of its products.
+
+## 14. Step 4 results: one full block, unfused (2026-11-22)
+
+The embedding and layer 0 of Inkling 2 Mini run from token ids alone, as 56
+unfused operations per token (3 for the embedding, 52 for the layer, 1 to
+advance the position), on the real weights, with their own KV cache and
+convolution state carried from token to token.
+
+`zig build test-layer`, prompt p1, all 8 positions, CPU twin against
+llama.cpp's `cuda_unfused` dump:
+
+| Reference tensor | worst relative RMS | min cosine |
+|---|---|---|
+| `embd` | 0 (exact) | 1 |
+| `norm` (embedding), `norm` (attention input) | 1.2e-7, 1.6e-7 | 1 |
+| `Qcur`, `Kcur`, `Vcur`, `Rcur` | 8.5e-3, 7.7e-3, 5.5e-3, 2.5e-3 | 0.99996 |
+| `kqv_out` (attention output) | 4.7e-3 | 0.99999 |
+| `ffn_inp`, `norm` (FFN input) | 7.2e-3, 6.2e-3 | 0.99998 |
+| `ffn_moe_logits`, `_probs`, `_probs_biased` | 2.0e-3 to 4.2e-3 | 0.99999 |
+| `ffn_moe_topk` | same 8 experts at every position; 6 of 64 in another order | |
+| `ffn_moe_weights_scaled` | 2.4e-3 | 1.00000 |
+| `ffn_moe_gate_up_scaled`, `_situ`, `_down_scaled`, `_weighted` | 1.0e-2 to 1.5e-2 | 0.99988 |
+| `ffn_moe_out`, `ffn_out` | 1.3e-2, 1.0e-2 | 0.99992 |
+| `l_out` (layer output) | **8.8e-3** | **0.99996** |
+
+All inside the reference's own spread (§12: 2.5 % on layer outputs between its
+configurations). Tensors with one row per selected expert are compared expert
+by expert: two experts of nearly equal probability come out in either order
+depending on noise.
+
+The GPU, running the same 56 operations as 56 kernels, leaves **every register
+and all the state bit-identical to the CPU twin** at the 8 positions.
+
+What was added:
+
+- `mathx`: `exp`, `sigmoid`, `tanh` written with IEEE-exact operations only
+  (Cephes polynomials, under 2 and 4 ulps), so that host and device agree.
+- `quant/act`: the 16-bit operand quantisation, shared by formats, with an
+  element order per weight format; `quant/q8_0` with a lossless device layout
+  (weights of a row, then its scales: the file's 34-byte blocks cannot be read
+  as aligned words) applied when the weights arena is filled; `quant/float`
+  for F32 and BF16 rows. Every row dot product is 32 contiguous lane shares
+  added in butterfly order.
+- `blocks/inkling/layer.zig`: depth mix, weighted RMS norm, the five dense
+  projections on one quantised input, short convolutions with a position-indexed
+  ring, the per-head clips, the KV ring (F16, behind two accessors: the codec
+  seam), the relative-bias table, attention with the sink as a zero-score key,
+  the output gate, the router and top-k, SITU, the expert products of §13, the
+  weighted sum, the residual. A phase names the register that holds its
+  result; the harness compares it with the reference tensor of the same name.
+
+Things the reference does that this code deliberately does not: it rounds the
+attention bias and mask to F16, quantises activations to 8 bits in every
+quantised product, and its CUDA norm uses an approximate reciprocal square
+root.
+
+Not covered yet (roadmap step 5): global-attention layers (separate Q/K/V
+norms, input-dependent convolution taps, position scaling), loop passes 2 and 3
+(controllers, messages, pass boundary), the head, and the decoders for Q6_K,
+Q5_K, Q4_K, Q5_0, IQ4_NL and IQ4_XS. The depth mix and the residual add of
+non-first layers are written but only layer 0's path has been checked against
+the reference. The depth of the stack is a comptime property of a visit, which
+takes the structural layer variants from 7 to 18 and the code variants of the
+whole model from 21 to 32.

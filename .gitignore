@@ -9,3 +9,6 @@ zig-pkg/
 *.cubin
 *.nsys-rep
 *.ncu-rep
+
+# Claude Code personal overrides
+.claude/settings.local.json

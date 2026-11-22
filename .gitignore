@@ -12,3 +12,6 @@ zig-pkg/
 
 # Claude Code personal overrides
 .claude/settings.local.json
+
+# refdump build output
+tools/refdump/build/

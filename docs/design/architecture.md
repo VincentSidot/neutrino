@@ -1763,3 +1763,25 @@ Levels: the fourteen above. Not looked at yet beyond their time.
 Estimates, to be checked by a trace: the expert list could bring `gate_up`
 from 43 to about 34 µs and `down` from 28 to about 20 (0.8 ms per token);
 the launch arguments 0.2 ms.
+
+### Two of them tried the same night
+
+Items 2 and 4 of the expert list, on top of `8e6f153`: the first sub-block
+of a lane is no longer behind a test (`quant.nvfp4.rowPart` and
+`quant.rows.rowPart`), and `runOnDevice` no longer ends a phase on a barrier
+after its last round. Same bits: fingerprints identical on p1 and on 1100
+and 2048 tokens of long1, fused plan and level 0 identical at the edges,
+GPU and CPU twin bit-identical at level 0.
+
+**No effect that a trace can show.** `gate_up` read 48.8 µs after against
+43.0 before, `down` 27.2 against 28.5; over the traces of this night
+`gate_up` has read anywhere from 39.8 to 48.8 µs on code that did not touch
+it. The desktop kept the card 17 to 47 % busy while these ran. The decode
+went from 13.68 to 13.43 ms per token on 1100 tokens and from 14.75 to
+14.04 ms on 2048 (71.2 tok/s), but the second run was also 7 °C cooler and
+15 MHz faster (59 °C, 1958 MHz): not attributed.
+
+What this says about the method: one trace per variant resolves an effect
+of 20 % on a kernel, not of 5 %. For the rest of the expert list the two
+variants have to be compared in the same process, or on a card that the
+desktop leaves alone.

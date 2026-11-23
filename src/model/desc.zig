@@ -167,6 +167,8 @@ fn packable(comptime phase: Phase) bool {
 /// for a grid of their own becomes one sequence. A small phase launched alone
 /// costs 2 to 9 us whatever it computes (architecture.md section 17).
 pub fn pack(comptime phases: []const Phase) []const Phase {
+    // `-Dpack=false`: every phase a kernel of its own, for a trace.
+    if (!@import("plan_options").pack) return phases;
     @setEvalBranchQuota(100_000);
     var out: []const Phase = &.{};
     var first: usize = 0;

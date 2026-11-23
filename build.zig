@@ -15,17 +15,26 @@ const Shared = struct {
         const mod = b.createModule(.{ .root_source_file = b.path(self.path) });
         cache.put(self.name, mod) catch @panic("OOM");
         for (self.deps) |dep| mod.addImport(dep.name, dep.module(b, cache));
+        self.addPlanOptions(mod, cache);
         return mod;
+    }
+
+    /// The model description takes the options that shape a plan: host and
+    /// device compilations must build the same one.
+    fn addPlanOptions(self: *const Shared, mod: *std.Build.Module, cache: *Cache) void {
+        if (std.mem.eql(u8, self.name, "model")) mod.addImport(plan_options_name, cache.get(plan_options_name).?);
     }
 
     /// Host instance used as the root of a test executable.
     fn testModule(self: *const Shared, b: *std.Build, cache: *Cache, target: std.Build.ResolvedTarget) *std.Build.Module {
         const mod = b.createModule(.{ .root_source_file = b.path(self.path), .target = target });
         for (self.deps) |dep| mod.addImport(dep.name, dep.module(b, cache));
+        self.addPlanOptions(mod, cache);
         return mod;
     }
 };
 const Cache = std.StringHashMap(*std.Build.Module);
+const plan_options_name = "plan_options";
 
 /// A module whose `images` are the embedded kernel modules of a model, in
 /// part order: what `engine.Engine.init` loads.
@@ -55,6 +64,9 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     var cache: Cache = .init(b.allocator);
+    const plan_options = b.addOptions();
+    plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse true);
+    cache.put(plan_options_name, plan_options.createModule()) catch @panic("OOM");
 
     // ---- Device code: Zig -> PTX --------------------------------------------
     const gpu_target = b.resolveTargetQuery(.{

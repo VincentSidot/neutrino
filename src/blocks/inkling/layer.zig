@@ -277,15 +277,26 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             attn_inputs ++
             attn_quantised ++
             attention ++
+            attention_tail ++
             after_attention;
 
         /// Level 1. The small operations go in sequences (`desc.pack`); on a
         /// controlled layer the inputs of attention are computed by levels
         /// (`controlled_inputs`) instead of one operation after the other.
-        pub const fused: []const desc.Phase = desc.pack(if (cfg.control)
-            controlled_inputs ++ attention ++ after_attention
-        else
-            list);
+        pub const fused: []const desc.Phase = desc.pack((if (cfg.control) controlled_inputs else attn_inputs ++ attn_quantised) ++
+            attention_fused ++
+            to_experts ++
+            [_]desc.Phase{
+                experts.gate_up_warp,
+                // A grid of its own for the activation, and its operand apart:
+                // one thread doing both for a sub-block of 16 runs sixteen
+                // times two tanh and a sigmoid in a row (11 us, against 2.3
+                // and 2.4 us for the two kernels; nsys, 2026-11-23).
+                alone(each("ffn_moe_situ", dims.top_k * dims.d_ff, null, situ)),
+                experts.quantise_hidden,
+                experts.down_warp,
+                each("ffn_tail", width, null, layerTail),
+            });
 
         const after_attention: []const desc.Phase =
             mix("ffn", ffn_depth, "ffn_inp", 0, "ffn_res_query", 1, "ffn_in") ++
@@ -508,8 +519,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return if (idx < cfg.depth_before) b.regEntry("depth", token, idx) else b.reg("cur", token);
         }
 
-        /// What controller `ctl` blends its message into.
+        /// What controller `ctl` blends its message into: an attention input
+        /// for the first three, the input of the FFN for the fourth.
         inline fn ctlSource(b: anytype, token: u32, ctl: u32) @TypeOf(b.reg("cur", token)) {
+            if (ctl == ctl_count) return b.reg("ffn_in", token);
             return if (cfg.res_mix) b.regEntry("attn_in", token, if (mixes == 3) ctl else 0) else b.reg("cur", token);
         }
 
@@ -577,7 +590,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const half = first / width;
             const operand = (if (half == 0) ctlSource(b, token, ctl) else b.regEntry("msg", token, ctl)) + (first - half * width);
             const down = switch (ctl) {
-                inline 0...ctl_count - 1 => |which| b.tensor("loop_" ++ target_names[which] ++ "_ctrl_down"),
+                inline 0...ctl_count => |which| b.tensor("loop_" ++ target_names[which] ++ "_ctrl_down"),
                 else => unreachable,
             };
             return quant.float.sharePartScaled(operand, b.regEntry("ctrl_scale", token, ctl)[half], down + (row % dims.ctrl_rank) * 2 * width + first, gate_share);
@@ -593,13 +606,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const idx = item % width;
             const gate = b.regEntry("ctrl_gate", token, ctl);
             switch (ctl) {
-                inline 0...ctl_count - 1 => |which| {
+                inline 0...ctl_count => |which| {
                     const tensor = "loop_" ++ target_names[which] ++ "_ctrl_";
                     const gain = mathx.tanh(quant.float.dotRowFixedWide(b.tensor(tensor ++ "gain") + idx * dims.ctrl_rank, gate, dims.ctrl_rank));
                     const forget = mathx.tanh(quant.float.dotRowFixedWide(b.tensor(tensor ++ "forget") + idx * dims.ctrl_rank, gate, dims.ctrl_rank));
                     const input = ctlSource(b, token, ctl)[idx];
                     const kept = input - forget * input;
-                    b.regEntry("attn_ctl", token, ctl)[idx] = kept + gain * b.regEntry("msg", token, ctl)[idx];
+                    const out = if (which == ctl_count) b.reg("ffn_ctl", token) else b.regEntry("attn_ctl", token, which);
+                    out[idx] = kept + gain * b.regEntry("msg", token, ctl)[idx];
                 },
                 else => unreachable,
             }
@@ -652,6 +666,310 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             each("loop_in_x", ctl_count * (width / quant.act.sub_elems), null, inOperand),
         };
 
+        // ---- fused: attention ----------------------------------------------
+        //
+        // Between the five dense projections and the scores, level 0 has 15
+        // operations (18 on a global layer); here three levels. The sums
+        // that need nothing but the projections go side by side (the sink,
+        // the squares of Q and R scaled on the way, the taps of global
+        // layers); then K and V, whose lanes run the short convolution of
+        // their own elements before squaring them; then everything
+        // element-wise at once: Q, the K and V cells of the cache, the bias
+        // table with the relative query worked out on the way. After the
+        // scores, the weights of the keys are computed by the lanes that add
+        // them, and the gate is applied by the thread that adds the values.
+
+        const head_share = head_dim / quant.float.row_lanes;
+
+        fn attnScalesPart(b: anytype, token: u32, row: u32, member: u32) f32 {
+            const heads = dims.n_head;
+            if (row < heads) return sink_op.part.?({}, b, token * heads + row, member);
+            if (row < 2 * heads) {
+                const first = (row - heads) * head_dim + member * head_share;
+                return quant.float.shareSquaresOfProduct(b.reg("q_raw", token) + first, b.tensor("attn_q_clip") + first, head_share);
+            }
+            if (row < 3 * heads) {
+                const base = (row - 2 * heads) * dims.rel_dim;
+                var acc: f32 = 0;
+                var idx = member * dims.rel_dim / quant.float.row_lanes;
+                const end = (member + 1) * dims.rel_dim / quant.float.row_lanes;
+                while (idx < end) : (idx += 1) {
+                    const value = b.reg("r_raw", token)[base + idx] * b.tensor("attn_rel_clip")[base + idx];
+                    acc = @mulAdd(f32, value, value, acc);
+                }
+                return acc;
+            }
+            if (global) {
+                const dyn = row - 3 * heads;
+                return if (dyn < dyn_rows) k_dyn_op.part.?({}, b, token * dyn_rows + dyn, member) else v_dyn_op.part.?({}, b, token * dyn_rows + dyn - dyn_rows, member);
+            } else unreachable;
+        }
+
+        fn attnScalesStore(b: anytype, token: u32, row: u32, total: f32) void {
+            const heads = dims.n_head;
+            if (row < heads) {
+                b.reg("sink", token)[row] = total;
+            } else if (row < 2 * heads) {
+                b.reg("q_factor", token)[row - heads] = clipFactor(total, dims.qk_clip);
+            } else if (row < 3 * heads) {
+                b.reg("r_factor", token)[row - 2 * heads] = clipFactor(total, dims.relative_clip);
+            } else if (global) {
+                const dyn = row - 3 * heads;
+                if (dyn < dyn_rows) b.reg("k_dyn", token)[dyn] = total else b.reg("v_dyn", token)[dyn - dyn_rows] = total;
+            }
+        }
+
+        /// K heads then V heads: each lane convolves its four elements, which
+        /// writes them and the convolution state, and adds their squares.
+        fn kvScalesPart(b: anytype, token: u32, row: u32, member: u32) f32 {
+            const is_value = row >= dims.n_kv_head;
+            const first = (if (is_value) row - dims.n_kv_head else row) * head_dim + member * head_share;
+            var acc: f32 = 0;
+            inline for (0..head_share) |offset| {
+                const idx = first + @as(u32, offset);
+                const value = if (is_value)
+                    convChannel("attn_v_conv", conv_v, "v_raw", "v_conv", if (global) "v_dyn" else null, b, token, idx)
+                else
+                    convChannel("attn_k_conv", conv_k, "k_raw", "k_conv", if (global) "k_dyn" else null, b, token, idx);
+                acc = @mulAdd(f32, value, value, acc);
+            }
+            return acc;
+        }
+
+        fn kvScalesStore(b: anytype, token: u32, row: u32, total: f32) void {
+            if (row < dims.n_kv_head) {
+                b.reg("k_factor", token)[row] = clipFactor(total, dims.qk_clip);
+            } else {
+                b.reg("v_scale", token)[row - dims.n_kv_head] = rmsScale(total, head_dim, dims.norm_eps);
+            }
+        }
+
+        /// Q, the K and V of the cache cell, the bias table.
+        fn attnOutputs(b: anytype, token: u32, item: u32) void {
+            const pos = b.step().pos + token;
+            if (item < q_width) {
+                var value = (b.reg("q_raw", token)[item] * b.tensor("attn_q_clip")[item]) * b.reg("q_factor", token)[item / head_dim];
+                if (global) value *= tauOf(b, token);
+                b.reg("Qcur", token)[item] = value;
+            } else if (item < q_width + kv_width) {
+                const idx = item - q_width;
+                keys(b, pos)[idx] = @floatCast(b.reg("k_conv", token)[idx] * b.reg("k_factor", token)[idx / head_dim]);
+            } else if (item < q_width + 2 * kv_width) {
+                const idx = item - q_width - kv_width;
+                values(b, pos)[idx] = @floatCast(b.reg("v_conv", token)[idx] * b.reg("v_scale", token)[idx / head_dim]);
+            } else {
+                const entry = item - q_width - 2 * kv_width;
+                const distance = entry / dims.n_head;
+                const head = entry % dims.n_head;
+                var acc: f32 = 0;
+                if (distance < extent) {
+                    const bias = b.tensor("attn_rel_bias") + distance * dims.rel_dim;
+                    const raw = b.reg("r_raw", token) + head * dims.rel_dim;
+                    const clip = b.tensor("attn_rel_clip") + head * dims.rel_dim;
+                    const factor = b.reg("r_factor", token)[head];
+                    inline for (0..dims.rel_dim) |idx| {
+                        var query = (raw[idx] * clip[idx]) * factor;
+                        if (global) query *= tauOf(b, token);
+                        acc = @mulAdd(f32, bias[idx], query, acc);
+                    }
+                }
+                b.reg("rel_table", token)[entry] = acc - b.reg("sink", token)[head];
+            }
+        }
+
+        /// What a lane adds to the sum of the weights of one chunk of a head,
+        /// working each weight out and leaving it for the values.
+        fn weighPart(b: anytype, token: u32, item: u32, member: u32) f32 {
+            const head = item / key_chunks;
+            const ages = laneAges(item % key_chunks, member, visibleAt(b.step().pos + token));
+            const scores = b.reg("attn_score", token) + head * span;
+            const row = b.reg("attn_w", token) + head * span;
+            const most = b.reg("attn_stat", token)[2 * head];
+            var acc: f32 = 0;
+            var age = ages.first;
+            while (age < ages.end) : (age += 1) {
+                const term = mathx.exp(scores[age] - most);
+                row[age] = term;
+                acc += term;
+            }
+            return acc;
+        }
+
+        fn valuesGated(b: anytype, token: u32, idx: u32) void {
+            b.reg("attn_gated", token)[idx] = valueAt(b, token, idx) * mathx.sigmoid(b.reg("gate_logit", token)[idx]);
+        }
+
+        const attention_fused: []const desc.Phase = blk: {
+            var phases: []const desc.Phase = &.{
+                gemv("attn_q_raw", "attn_q", q_width, width, attn_operand, 0, "q_raw"),
+                gemv("attn_k_raw", "attn_k", kv_width, width, attn_operand, k_input, "k_raw"),
+                gemv("attn_v_raw", "attn_v", kv_width, width, attn_operand, v_input, "v_raw"),
+                gemv("attn_r_raw", "attn_rel", rel_width, width, attn_operand, 0, "r_raw"),
+                gemv("attn_gate_logit", "attn_gate", q_width, width, attn_operand, 0, "gate_logit"),
+                byWarp("attn_scales", 3 * dims.n_head + (if (global) 2 * dyn_rows else 0), null, attnScalesPart, attnScalesStore),
+                byWarp("attn_kv_scales", 2 * dims.n_kv_head, null, kvScalesPart, kvScalesStore),
+                // Thirty thousand items of up to 48 loads: a grid of its own
+                // rather than eleven rounds of the sequence grid.
+                alone(each("attn_outputs", q_width + 2 * kv_width + (extent + 1) * dims.n_head, null, attnOutputs)),
+                alone(byWarp("attn_scores", dims.n_head * span, null, scorePart, scoreStore)),
+                each("attn_block_max", dims.n_head * key_blocks, null, blockMax),
+                each("attn_max", dims.n_head, null, scoreMax),
+            };
+            phases = phases ++ if (key_chunks == 1) [_]desc.Phase{
+                byWarp("attn_weigh", dims.n_head, null, weighPart, termsStore),
+            } else [_]desc.Phase{
+                byWarp("attn_weigh", dims.n_head * key_chunks, null, weighPart, termsStore),
+                each("attn_sum", dims.n_head, null, termsTotal),
+            };
+            phases = phases ++ [_]desc.Phase{
+                alone(each("attn_value_parts", key_chunks * dims.n_kv_head * quant.float.row_lanes * head_dim, null, valueParts)),
+                each("attn_gated", q_width, null, valuesGated),
+                quantise("attn_gated_quantised", "attn_gated", 0, q_width, gated_operand, 0),
+                gemv("attn_proj", "attn_output", width, q_width, gated_operand, 0, "attn_proj"),
+            };
+            break :blk phases;
+        };
+
+        // ---- fused: from the attention output to the end of the layer ------
+        //
+        // Same treatment as `controlled_inputs`, on every layer: the short
+        // convolution and the residual in one pass, the FFN mix with its
+        // states normalised on the way, the fourth controller where there is
+        // one, the norm and the 16-bit operand per sub-block, the router's
+        // probabilities stored with its logits; then, after the expert
+        // products, the whole tail of the layer done by one thread per element.
+
+        /// States of the FFN mix.
+        const ffn_states = ffn_depth + 1;
+
+        inline fn ffnState(b: anytype, token: u32, idx: u32) @TypeOf(b.reg("cur", token)) {
+            return if (idx < ffn_depth) b.regEntry("depth", token, idx) else b.reg("ffn_inp", token);
+        }
+
+        /// The short convolution after attention, then the input of the FFN.
+        fn outResidual(b: anytype, token: u32, idx: u32) void {
+            _ = convChannel("attn_post_conv", conv_attn, "attn_proj", "attn_out", null, b, token, idx);
+            ffnInput(b, token, idx);
+        }
+
+        fn ffnScalesPart(b: anytype, token: u32, state: u32, member: u32) f32 {
+            return squaresPart(ffnState(b, token, state), width, member);
+        }
+
+        fn ffnScalesStore(b: anytype, token: u32, state: u32, total: f32) void {
+            b.reg("mix_scale", token)[state] = rmsScale(total, width, 1e-6);
+        }
+
+        fn ffnScoresPart(b: anytype, token: u32, state: u32, member: u32) f32 {
+            const first = member * row_share;
+            return quant.float.sharePartScaled(ffnState(b, token, state) + first, b.reg("mix_scale", token)[state], b.tensor("ffn_res_query") + first, row_share);
+        }
+
+        fn ffnScoresStore(b: anytype, token: u32, state: u32, total: f32) void {
+            b.reg("mix_score", token)[state] = total * inv_sqrt_width;
+        }
+
+        fn ffnCombine(b: anytype, token: u32, idx: u32) void {
+            const weights = mixSoftmax(ffn_states, b.reg("mix_score", token));
+            var acc: f32 = 0;
+            inline for (0..ffn_states) |state| acc = @mulAdd(f32, weights[state], ffnState(b, token, state)[idx] * b.reg("mix_scale", token)[state], acc);
+            b.reg("ffn_in", token)[idx] = acc;
+        }
+
+        // The fourth controller: rows and items of `ctl_count` in the
+        // functions of the first three.
+        fn ffnCtlScalesPart(b: anytype, token: u32, row: u32, member: u32) f32 {
+            return inCtlScalesPart(b, token, 2 * ctl_count + row, member);
+        }
+
+        fn ffnCtlScalesStore(b: anytype, token: u32, row: u32, total: f32) void {
+            inCtlScalesStore(b, token, 2 * ctl_count + row, total);
+        }
+
+        fn ffnGatePart(b: anytype, token: u32, row: u32, member: u32) f32 {
+            return inGatesPart(b, token, ctl_count * dims.ctrl_rank + row, member);
+        }
+
+        fn ffnGateStore(b: anytype, token: u32, row: u32, total: f32) void {
+            inGatesStore(b, token, ctl_count * dims.ctrl_rank + row, total);
+        }
+
+        fn ffnBlend(b: anytype, token: u32, idx: u32) void {
+            inBlend(b, token, ctl_count * width + idx);
+        }
+
+        /// What the FFN norm takes.
+        inline fn ffnNormSource(b: anytype, token: u32) @TypeOf(b.reg("cur", token)) {
+            return b.reg(if (cfg.control) "ffn_ctl" else "ffn_in", token);
+        }
+
+        fn ffnNormPart(b: anytype, token: u32, _: u32, member: u32) f32 {
+            return squaresPart(ffnNormSource(b, token), width, member);
+        }
+
+        fn ffnNormStore(b: anytype, token: u32, _: u32, total: f32) void {
+            b.reg("norm_scale", token)[0] = rmsScale(total, width, dims.norm_eps);
+        }
+
+        /// The input of the experts and its 16-bit operand, a sub-block of 16
+        /// elements per thread.
+        fn ffnOperand(b: anytype, token: u32, sub: u32) void {
+            const sub_elems = quant.act.sub_elems;
+            const scale = b.reg("norm_scale", token)[0];
+            const source = ffnNormSource(b, token) + sub * sub_elems;
+            const weight = b.tensor("ffn_norm") + sub * sub_elems;
+            const out = b.reg("moe_x", token) + sub * sub_elems;
+            inline for (0..sub_elems) |idx| out[idx] = (source[idx] * scale) * weight[idx];
+            experts.quantise_x.run.?({}, b, token * (width / sub_elems) + sub);
+        }
+
+        fn routerPart(b: anytype, token: u32, expert: u32, member: u32) f32 {
+            return floatRowPart(b.tensor("ffn_gate_inp") + expert * width, b.reg("moe_x", token), width, member);
+        }
+
+        /// The logit of an expert, its probability and the biased one that
+        /// ranks it.
+        fn routerStore(b: anytype, token: u32, expert: u32, total: f32) void {
+            b.reg("moe_logits", token)[expert] = total;
+            const prob = mathx.sigmoid(total);
+            b.reg("moe_probs", token)[expert] = prob;
+            b.reg("moe_biased", token)[expert] = prob + b.tensor("exp_probs_b")[expert];
+        }
+
+        /// One element of the layer's output: the experts' rows weighted
+        /// and added in routing order, the short convolution, the residual.
+        /// The routing weights are worked out again by each thread.
+        fn layerTail(b: anytype, token: u32, idx: u32) void {
+            const weights = routing(b, token);
+            const rows = b.reg("moe_down", token);
+            var acc = rows[idx] * weights[0];
+            inline for (1..dims.top_k) |pick| acc += rows[pick * width + idx] * weights[pick];
+            b.reg("moe_out", token)[idx] = acc;
+            _ = convChannel("ffn_post_conv", conv_ffn, "moe_out", "ffn_out", null, b, token, idx);
+            layerOut(b, token, idx);
+        }
+
+        const to_experts: []const desc.Phase = blk: {
+            var phases: []const desc.Phase = &.{
+                each("ffn_residual", width, null, outResidual),
+                byWarp("ffn_in_scales", ffn_states, null, ffnScalesPart, ffnScalesStore),
+                byWarp("ffn_in_scores", ffn_states, null, ffnScoresPart, ffnScoresStore),
+                each("ffn_in", width, null, ffnCombine),
+            };
+            if (cfg.control) phases = phases ++ [_]desc.Phase{
+                byWarp("ffn_ctrl_scales", 2, null, ffnCtlScalesPart, ffnCtlScalesStore),
+                byWarp("ffn_ctrl_gates", dims.ctrl_rank, null, ffnGatePart, ffnGateStore),
+                each("ffn_ctrl_blend", width, null, ffnBlend),
+            };
+            phases = phases ++ [_]desc.Phase{
+                byWarp("ffn_norm_scale", 1, null, ffnNormPart, ffnNormStore),
+                each("ffn_x", width / quant.act.sub_elems, null, ffnOperand),
+                byWarp("ffn_router", dims.n_expert, null, routerPart, routerStore),
+                each("ffn_moe_topk", dims.n_expert, null, topK),
+            };
+            break :blk phases;
+        };
+
         // ---- weighted RMS norm ---------------------------------------------
 
         /// `normed = source / rms(source)`, then `out = normed * weight`. The
@@ -686,24 +1004,31 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         fn conv(comptime name: []const u8, comptime weight: []const u8, comptime channels: u32, comptime offset: u32, comptime source: []const u8, comptime out: []const u8, comptime output: ?desc.Output, comptime dynamic: ?[]const u8) desc.Phase {
             const impl = struct {
                 fn body(b: anytype, token: u32, idx: u32) void {
-                    const pos = b.step().pos + token;
-                    const ring = b.state("conv") + (offset + idx) * lags;
-                    const taps = b.tensor(weight) + idx * dims.conv_taps;
-                    const fresh = b.reg(source, token)[idx];
-                    // Oldest input first, as the reference does.
-                    var sum: f32 = 0;
-                    inline for (0..lags) |lag| sum = @mulAdd(f32, ring[(pos + lag) % lags], taps[lag], sum);
-                    sum = @mulAdd(f32, fresh, taps[lags], sum);
-                    if (dynamic) |register| {
-                        const head_taps = b.reg(register, token) + (idx / head_dim) * dims.conv_taps;
-                        sum = sum + head_taps[0] * fresh;
-                        inline for (1..dims.conv_taps) |lag| sum = sum + head_taps[lag] * ring[(pos + 2 * lags - lag) % lags];
-                    }
-                    ring[pos % lags] = fresh;
-                    b.reg(out, token)[idx] = (fresh + sum) * (if (dynamic != null) dyn_conv_scale else conv_scale);
+                    _ = convChannel(weight, offset, source, out, dynamic, b, token, idx);
                 }
             };
             return each(name, channels, output, impl.body);
+        }
+
+        /// One channel of a short convolution (see `conv`).
+        inline fn convChannel(comptime weight: []const u8, comptime offset: u32, comptime source: []const u8, comptime out: []const u8, comptime dynamic: ?[]const u8, b: anytype, token: u32, idx: u32) f32 {
+            const pos = b.step().pos + token;
+            const ring = b.state("conv") + (offset + idx) * lags;
+            const taps = b.tensor(weight) + idx * dims.conv_taps;
+            const fresh = b.reg(source, token)[idx];
+            // Oldest input first, as the reference does.
+            var sum: f32 = 0;
+            inline for (0..lags) |lag| sum = @mulAdd(f32, ring[(pos + lag) % lags], taps[lag], sum);
+            sum = @mulAdd(f32, fresh, taps[lags], sum);
+            if (dynamic) |register| {
+                const head_taps = b.reg(register, token) + (idx / head_dim) * dims.conv_taps;
+                sum = sum + head_taps[0] * fresh;
+                inline for (1..dims.conv_taps) |lag| sum = sum + head_taps[lag] * ring[(pos + 2 * lags - lag) % lags];
+            }
+            ring[pos % lags] = fresh;
+            const value = (fresh + sum) * (if (dynamic != null) dyn_conv_scale else conv_scale);
+            b.reg(out, token)[idx] = value;
+            return value;
         }
 
         // ---- attention -----------------------------------------------------
@@ -718,6 +1043,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             break :blk phases;
         };
 
+        const sink_op = floatGemv("attn_sink", "attn_sink_proj", dims.n_head, width, "attn_x", 0, "sink", null);
+        /// Input-dependent taps of the K and V convolutions (global layers).
+        const dyn_rows = dims.conv_taps * dims.n_kv_head;
+        const k_dyn_op = floatGemv("attn_k_dyn", "attn_k_conv_proj", dyn_rows, width, "attn_x", k_input, "k_dyn", null);
+        const v_dyn_op = floatGemv("attn_v_dyn", "attn_v_conv_proj", dyn_rows, width, "attn_x", v_input, "v_dyn", null);
+
         const attention: []const desc.Phase = blk: {
             if (span % max_block != 0 or key_chunk % quant.float.row_lanes != 0) @compileError("a window or a context must be a multiple of 32 keys");
             var phases: []const desc.Phase = &.{};
@@ -727,11 +1058,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 gemv("attn_v_raw", "attn_v", kv_width, width, attn_operand, v_input, "v_raw"),
                 gemv("attn_r_raw", "attn_rel", rel_width, width, attn_operand, 0, "r_raw"),
                 gemv("attn_gate_logit", "attn_gate", q_width, width, attn_operand, 0, "gate_logit"),
-                floatGemv("attn_sink", "attn_sink_proj", dims.n_head, width, "attn_x", 0, "sink", null),
+                sink_op,
             };
             if (global) phases = phases ++ [_]desc.Phase{
-                floatGemv("attn_k_dyn", "attn_k_conv_proj", dims.conv_taps * dims.n_kv_head, width, "attn_x", k_input, "k_dyn", null),
-                floatGemv("attn_v_dyn", "attn_v_conv_proj", dims.conv_taps * dims.n_kv_head, width, "attn_x", v_input, "v_dyn", null),
+                k_dyn_op,
+                v_dyn_op,
                 each("attn_tau", 1, null, tau),
             };
             phases = phases ++ [_]desc.Phase{
@@ -769,17 +1100,25 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 each("attn_gated", q_width, null, gated),
                 quantise("attn_gated_quantised", "attn_gated", 0, q_width, gated_operand, 0),
                 gemv("attn_proj", "attn_output", width, q_width, gated_operand, 0, "attn_proj"),
-                conv("attn_out", "attn_post_conv", width, conv_attn, "attn_proj", "attn_out", if (cfg.starts_stream) null else tap("attn_out"), null),
-                each("ffn_inp", width, tap("ffn_inp"), ffnInput),
             };
             break :blk phases;
+        };
+
+        /// From the output projection to the input of the FFN.
+        const attention_tail: []const desc.Phase = &.{
+            conv("attn_out", "attn_post_conv", width, conv_attn, "attn_proj", "attn_out", if (cfg.starts_stream) null else tap("attn_out"), null),
+            each("ffn_inp", width, tap("ffn_inp"), ffnInput),
         };
 
         /// Log-scaled position of global layers: 1 + alpha log(max(1, (pos + 1) / floor)).
         /// It multiplies Q and R after their clips, and is exactly 1 below `floor`.
         fn tau(b: anytype, token: u32, _: u32) void {
+            b.reg("tau", token)[0] = tauOf(b, token);
+        }
+
+        inline fn tauOf(b: anytype, token: u32) f32 {
             const ratio = @as(f32, @floatFromInt(b.step().pos + token + 1)) * (1.0 / dims.log_scale_floor);
-            b.reg("tau", token)[0] = if (ratio > 1.0) @mulAdd(f32, mathx.log(ratio), dims.log_scale_alpha, 1.0) else 1.0;
+            return if (ratio > 1.0) @mulAdd(f32, mathx.log(ratio), dims.log_scale_alpha, 1.0) else 1.0;
         }
 
         fn qScaled(b: anytype, token: u32, idx: u32) void {
@@ -1052,6 +1391,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// normalised. A chunk without a visible key would add zero, which
         /// changes nothing (no part is ever -0: they start from +0).
         fn valuesOut(b: anytype, token: u32, idx: u32) void {
+            b.reg("kqv_out", token)[idx] = valueAt(b, token, idx);
+        }
+
+        inline fn valueAt(b: anytype, token: u32, idx: u32) f32 {
             const lanes = quant.float.row_lanes;
             const head = idx / head_dim;
             const visible = visibleAt(b.step().pos + token);
@@ -1065,7 +1408,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     sum = if (chunk == 0) total else sum + total;
                 }
             }
-            b.reg("kqv_out", token)[idx] = sum * b.reg("attn_stat", token)[2 * head + 1];
+            return sum * b.reg("attn_stat", token)[2 * head + 1];
         }
 
         fn gated(b: anytype, token: u32, idx: u32) void {
@@ -1131,6 +1474,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// Routing weights: the unbiased probabilities of the selected
         /// experts, normalised to sum to one, times the model's scale.
         fn routeWeights(b: anytype, token: u32, _: u32) void {
+            const weights = routing(b, token);
+            inline for (0..dims.top_k) |pick| b.reg("moe_wscaled", token)[pick] = weights[pick];
+        }
+
+        inline fn routing(b: anytype, token: u32) [dims.top_k]f32 {
             var picked: [dims.top_k]f32 = undefined;
             var sum: f32 = 0;
             inline for (0..dims.top_k) |pick| {
@@ -1139,7 +1487,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }
             // The reference adds 1e-20 here; it vanishes in F32 unless the sum is 0.
             sum += 1e-20;
-            inline for (0..dims.top_k) |pick| b.reg("moe_wscaled", token)[pick] = picked[pick] / sum * dims.expert_weights_scale;
+            inline for (&picked) |*weight| weight.* = weight.* / sum * dims.expert_weights_scale;
+            return picked;
         }
 
         /// SITU: `beta tanh(g / beta) sigmoid(g)` on the gate half, times

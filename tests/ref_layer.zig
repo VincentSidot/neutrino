@@ -541,6 +541,35 @@ test "against the reference: every tensor, every visit, every position; then the
         if (run_gpu) try gpu.reset();
     }
 
+    // Without the twin: the fused plan against level 0, both on the GPU, at
+    // the same edges. A prompt does not reach them, and the fused phases have
+    // code of their own for what happens there (chunks of keys, the ring).
+    if (harness.edges and !run_twin and run_gpu and whole_model) {
+        const token_id: u32 = @intCast(tokens[0]);
+        for (edge_runs) |edge| {
+            var hashes: [2]u64 = undefined;
+            inline for (.{ engine.Mode.ops_graph, engine.Mode.phases_graph }, &hashes) |mode, *hash| {
+                try gpu.reset();
+                try gpu.seek(edge.first);
+                var hasher: std.hash.Wyhash = .init(0);
+                for (0..edge.count) |_| {
+                    try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
+                    try gpu.run(mode);
+                    try gpu.readRegister("logits", device_logits);
+                    hasher.update(std.mem.sliceAsBytes(device_logits));
+                }
+                try gpu.readState(device_state);
+                hasher.update(device_state);
+                hash.* = hasher.final();
+            }
+            std.debug.print("  edge positions {d} to {d}: fused plan {s} level 0 ({x:0>16})\n", .{
+                edge.first, edge.first + edge.count - 1, if (hashes[0] == hashes[1]) "same bits as" else "DIFFERS from", hashes[1],
+            });
+            try testing.expectEqual(hashes[0], hashes[1]);
+        }
+        try gpu.reset();
+    }
+
     // Speed of the unfused plan, for the record: these operations are the
     // definition, written to be checked, not to be fast.
     if (run_gpu and whole_model) {
@@ -563,14 +592,20 @@ test "against the reference: every tensor, every visit, every position; then the
     if (run_gpu and whole_model and harness.fused) {
         const steps = 16;
         const sms = gpu.sequence.workers;
-        inline for (.{ .{ 1, 1024 }, .{ 1, 512 }, .{ 2, 1024 }, .{ 4, 512 }, .{ 8, 512 }, .{ 16, 256 }, .{ 41, 64 }, .{ 82, 64 }, .{ 0, harness.sequence_lanes } }) |grid| {
+        inline for (.{ .{ 1, 512 }, .{ 8, 256 }, .{ 41, 64 }, .{ 82, 64 }, .{ 82, 128 }, .{ 0, harness.sequence_lanes } }) |grid| {
             try gpu.setSequenceGrid(.{ .workers = if (grid[0] == 0) sms else grid[0], .lanes = grid[1] });
-            try gpu.run(.phases_graph);
-            const start = std.Io.Timestamp.now(io, .awake);
-            for (0..steps) |_| try gpu.enqueue(.phases_graph);
-            try gpu.wait();
-            const seconds = @as(f64, @floatFromInt(start.untilNow(io, .awake).toNanoseconds())) / 1e9;
-            std.debug.print("  phases_graph, sequences of {d} x {d}: {d:.1} ms per token\n", .{ gpu.sequence.workers, grid[1], seconds * 1000.0 / steps });
+            // A sequence with many registers per thread cannot be launched
+            // on large CTAs: say so and go on.
+            if (gpu.run(.phases_graph)) |_| {
+                const start = std.Io.Timestamp.now(io, .awake);
+                for (0..steps) |_| try gpu.enqueue(.phases_graph);
+                try gpu.wait();
+                const seconds = @as(f64, @floatFromInt(start.untilNow(io, .awake).toNanoseconds())) / 1e9;
+                std.debug.print("  phases_graph, sequences of {d} x {d}: {d:.1} ms per token\n", .{ gpu.sequence.workers, grid[1], seconds * 1000.0 / steps });
+            } else |err| switch (err) {
+                error.LaunchOutOfResources => std.debug.print("  phases_graph, sequences of {d} x {d}: cannot be launched (registers per thread)\n", .{ gpu.sequence.workers, grid[1] }),
+                else => return err,
+            }
         }
     }
 

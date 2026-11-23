@@ -84,6 +84,21 @@ pub inline fn sharePartScaled(a: anytype, a_scale: f32, b: anytype, comptime sha
     return acc;
 }
 
+/// A lane's share of the sum of squares of an element-wise product:
+/// `sum of (a[i] * b[i])^2` over `share` elements from the two pointers,
+/// which are 16-byte aligned. What `rowPartWide` of the stored product with
+/// itself gives, without the trip through memory.
+pub inline fn shareSquaresOfProduct(a: anytype, b: anytype, comptime share: u32) f32 {
+    comptime std.debug.assert(share % 4 == 0);
+    var acc: f32 = 0;
+    var idx: u32 = 0;
+    while (idx < share) : (idx += 4) {
+        const product = quad(a, idx) * quad(b, idx);
+        inline for (0..4) |lane| acc = @mulAdd(f32, product[lane], product[lane], acc);
+    }
+    return acc;
+}
+
 /// Whether `rowPartWide` and `dotRowFixedWide` take rows of `len` elements.
 pub fn wideFits(comptime len: u32) bool {
     return len % (4 * row_lanes) == 0;

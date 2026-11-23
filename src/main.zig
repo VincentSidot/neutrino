@@ -36,10 +36,25 @@ pub fn main(init: std.process.Init) Error!void {
         try measure(init.io, out);
     } else if (args.len == 4 and std.mem.eql(u8, args[1], "compare")) {
         try compareDumps(init.gpa, init.io, out, args[2], args[3]);
+    } else if (args.len == 2 and std.mem.eql(u8, args[1], "kernels")) {
+        try kernelList(out);
     } else {
-        try out.writeAll("usage: neutrino budget | measure | compare <reference dump dir> <other dump dir>\n");
+        try out.writeAll("usage: neutrino budget | measure | kernels | compare <reference dump dir> <other dump dir>\n");
     }
     try out.flush();
+}
+
+/// Prints the kernels of the model: exported symbol, operation, geometry.
+/// It is the way from an operation of a profile to its SASS
+/// (`zig build sass`, then the symbol in `zig-out/kernels_inkling2_mini.sass`).
+fn kernelList(out: *std.Io.Writer) std.Io.Writer.Error!void {
+    @setEvalBranchQuota(10_000_000);
+    try out.writeAll("symbol                      variant  operation                    lanes  width  scratch\n");
+    inline for (inkling.layout.kernels) |kernel| {
+        try out.print("{s:<28} {d:>6}  {s:<28} {d:>5} {d:>6} {d:>8}\n", .{
+            kernel.name, kernel.variant, kernel.phase.name, kernel.phase.lanes, kernel.phase.width, kernel.phase.scratch_bytes,
+        });
+    }
 }
 
 /// Prints what the bound model costs: VRAM for worst cases, and bytes read per

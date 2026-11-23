@@ -369,6 +369,12 @@ test "against the reference: every tensor, every visit, every position; then the
     var top_flips_max_prob: f64 = 0;
     const device_logits = if (run_gpu and whole_model) try gpa.alloc(f32, (comptime layout.register("logits")).row_bytes / @sizeOf(f32)) else &.{};
     defer if (run_gpu and whole_model) gpa.free(device_logits);
+    // Fingerprint of what the run computed: the output of every position
+    // checked, then the state. Two builds that print the same one computed
+    // the same bits; it is how a faster kernel is shown to change nothing.
+    var output_hash: std.hash.Wyhash = .init(0);
+    var decode_start: std.Io.Timestamp = undefined;
+    var decode_tokens: u32 = 0;
     const device_registers = if (run_gpu) try gpa.alloc(u8, layout.registers_bytes) else &.{};
     defer if (run_gpu) gpa.free(device_registers);
     const device_state = if (run_gpu) try gpa.alloc(u8, layout.state_bytes) else &.{};
@@ -380,10 +386,14 @@ test "against the reference: every tensor, every visit, every position; then the
         if (!run_twin) {
             // The GPU alone, as one CUDA graph per token: its logits against
             // the reference wherever the dump has them.
+            // Timed as a decode: the token goes up, the step runs, the logits
+            // come back to the host at every position, as a sampler needs.
+            if (position == 0) decode_start = std.Io.Timestamp.now(io, .awake);
             try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
             try gpu.enqueue(.ops_graph);
+            try gpu.readRegister("logits", device_logits);
+            decode_tokens += 1;
             if (dump.logitsAt(position)) |want| {
-                try gpu.readRegister("logits", device_logits);
                 const result = validate.metrics.logitsDiff(want, device_logits);
                 logit_positions += 1;
                 kl_sum += result.kl_div;
@@ -391,6 +401,7 @@ test "against the reference: every tensor, every visit, every position; then the
                 same_top += @intFromBool(result.sameTop());
                 if (!result.sameTop()) top_flips_max_prob = @max(top_flips_max_prob, result.ref_top_prob);
                 if (harness.trace) std.debug.print("  kl {d} {e:.3} {s}\n", .{ position, result.kl_div, if (result.sameTop()) "same" else "other" });
+                output_hash.update(std.mem.sliceAsBytes(device_logits));
             }
             if (position % 256 == 255) std.debug.print("  position {d} done\n", .{position});
             continue;
@@ -486,6 +497,8 @@ test "against the reference: every tensor, every visit, every position; then the
             }
         }
 
+        output_hash.update(std.mem.sliceAsBytes(twin.register(if (whole_model) "logits" else "cur")));
+
         // The GPU against the CPU twin: every register and all the state.
         if (run_gpu) {
             try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
@@ -502,6 +515,20 @@ test "against the reference: every tensor, every visit, every position; then the
         }
         std.debug.print("  position {d} done\n", .{position});
     }
+
+    if (decode_tokens > 1) {
+        // The first step captures the graph; it is in the total.
+        const seconds = @as(f64, @floatFromInt(decode_start.untilNow(io, .awake).toNanoseconds())) / 1e9;
+        std.debug.print("  decode of the prompt: {d} tokens in {d:.2} s, {d:.2} ms per token, {d:.1} tok/s (logits read at every token)\n", .{
+            decode_tokens, seconds, seconds * 1000.0 / @as(f64, @floatFromInt(decode_tokens)), @as(f64, @floatFromInt(decode_tokens)) / seconds,
+        });
+    }
+
+    const state_hash = if (run_twin) std.hash.Wyhash.hash(0, twin.state) else blk: {
+        try gpu.readState(device_state);
+        break :blk std.hash.Wyhash.hash(0, device_state);
+    };
+    std.debug.print("  fingerprint: outputs {x:0>16}, state {x:0>16}\n", .{ output_hash.final(), state_hash });
 
     if (harness.edges and run_twin) {
         const token_id: u32 = @intCast(tokens[0]);

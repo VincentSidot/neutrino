@@ -83,33 +83,35 @@ pub fn Experts(comptime dims: family.Dims) type {
         /// Level 0: the definition.
         pub const ops: []const desc.Phase = &.{ quantise_x, gate_up_op, quantise_hidden, down_op };
 
-        /// Level 1: each row shared by the 32 lanes of a warp, each CTA first
-        /// copying the quantised operand to scratch memory. Bit-identical to
-        /// the ops: same partial sums, same order.
-        pub const staged: []const desc.Phase = &.{
-            quantise_x,
-            .{
-                .name = "ffn_moe_gate_up_scaled",
-                .lanes = staged_lanes,
-                .width = row_lanes,
-                .items = gateUpItems,
-                .part = gateUpPart,
-                .store = gateUpStore,
-                .scratch_bytes = x_subs * scratch_per_sub,
-                .prepare = stageGateUp,
-            },
-            quantise_hidden,
-            .{
-                .name = "ffn_moe_down_scaled",
-                .lanes = staged_lanes,
-                .width = row_lanes,
-                .items = downItems,
-                .part = downPart,
-                .store = downStore,
-                .scratch_bytes = hidden_subs * scratch_per_sub,
-                .prepare = stageDown,
-            },
+        /// gate_up with each row shared by the 32 lanes of a warp, each CTA
+        /// first copying the quantised operand to scratch memory.
+        /// Bit-identical to `gate_up_op`: same partial sums, same order.
+        pub const gate_up_warp: desc.Phase = .{
+            .name = "ffn_moe_gate_up_scaled",
+            .lanes = staged_lanes,
+            .width = row_lanes,
+            .items = gateUpItems,
+            .part = gateUpPart,
+            .store = gateUpStore,
+            .output = .{ .register = "moe_gate_up" },
+            .scratch_bytes = x_subs * scratch_per_sub,
+            .prepare = stageGateUp,
         };
+        /// down, in the same way.
+        pub const down_warp: desc.Phase = .{
+            .name = "ffn_moe_down_scaled",
+            .lanes = staged_lanes,
+            .width = row_lanes,
+            .items = downItems,
+            .part = downPart,
+            .store = downStore,
+            .output = .{ .register = "moe_down" },
+            .scratch_bytes = hidden_subs * scratch_per_sub,
+            .prepare = stageDown,
+        };
+
+        /// Level 1 of the probe: the products a layer uses.
+        pub const staged: []const desc.Phase = &.{ quantise_x, gate_up_warp, quantise_hidden, down_warp };
 
         /// Threads per CTA of the staged products. A CTA stages one operand,
         /// so it must hold rows of one expert only; and staging is paid once

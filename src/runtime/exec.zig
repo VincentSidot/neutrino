@@ -98,7 +98,8 @@ pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: 
     comptime check(phase);
     const lanes = phase.lanes;
     const width = phase.width;
-    const count = std.mem.alignForward(u32, @max(threads, 1), lanes);
+    // Whole CTAs. Not `alignForward`: `lanes` is any multiple of a warp.
+    const count = (@max(threads, 1) + lanes - 1) / lanes * lanes;
     const per_round = count / width;
     const per_cta = lanes / width;
     const total = phase.items(b.step().rows);

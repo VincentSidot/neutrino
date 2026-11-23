@@ -45,6 +45,49 @@ pub inline fn dotRow(comptime Weight: type, row: anytype, x: anytype, len: u32) 
     return group.sum(row_lanes, &parts);
 }
 
+/// `dotRow` for a length known at comptime, with every loop unrolled and the
+/// butterfly reduced to the additions that reach lane 0: the same operations
+/// in the same order, hence the same bits. For a single device thread that
+/// computes a whole short row: with loops, the 32 partial sums live in local
+/// memory (the attention scores spent 1700 of their 2500 instructions on
+/// local loads and stores, SASS of 2026-11-22); unrolled, they stay in
+/// registers.
+pub inline fn dotRowFixed(comptime Weight: type, row: anytype, x: anytype, comptime len: u32) f32 {
+    var parts: [row_lanes]f32 = undefined;
+    inline for (0..row_lanes) |member| {
+        var acc: f32 = 0;
+        inline for (member * len / row_lanes..(member + 1) * len / row_lanes) |idx| acc = @mulAdd(f32, widen(Weight, row[idx]), x[idx], acc);
+        parts[member] = acc;
+    }
+    comptime var step: usize = 1;
+    inline while (step < row_lanes) : (step *= 2) {
+        comptime var lane: usize = 0;
+        inline while (lane < row_lanes) : (lane += 2 * step) parts[lane] = parts[lane] + parts[lane ^ step];
+    }
+    return parts[0];
+}
+
+test "dotRowFixed leaves the bits of dotRow" {
+    @setEvalBranchQuota(100_000);
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    inline for (.{ 16, 64, 128, 100 }) |len| {
+        var row: [len]f32 = undefined;
+        var half: [len]f16 = undefined;
+        var x: [len]f32 = undefined;
+        for (&row, &half, &x) |*weight, *small, *value| {
+            weight.* = random.floatNorm(f32);
+            small.* = @floatCast(random.floatNorm(f32));
+            value.* = random.floatNorm(f32) * 100;
+        }
+        const row_ptr: [*]const f32 = &row;
+        const half_ptr: [*]const f16 = &half;
+        const x_ptr: [*]const f32 = &x;
+        try std.testing.expectEqual(@as(u32, @bitCast(dotRow(f32, row_ptr, x_ptr, len))), @as(u32, @bitCast(dotRowFixed(f32, row_ptr, x_ptr, len))));
+        try std.testing.expectEqual(@as(u32, @bitCast(dotRow(f16, half_ptr, x_ptr, len))), @as(u32, @bitCast(dotRowFixed(f16, half_ptr, x_ptr, len))));
+    }
+}
+
 test "bf16 widening matches ggml on real rows" {
     const raw = @embedFile("testdata/bf16.raw");
     const expected = @embedFile("testdata/bf16.f32");

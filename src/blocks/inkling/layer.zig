@@ -39,6 +39,45 @@ fn each(comptime name: []const u8, comptime count: u32, comptime output: ?desc.O
     return .{ .name = name, .lanes = if (count < 64) 32 else 128, .items = impl.items, .run = impl.run, .output = output };
 }
 
+/// A phase of `count` values per token row, each computed by the 32 lanes of
+/// a warp together: `part(b, token, index, member)` is what one lane
+/// contributes, `store(b, token, index, total)` receives their sum. The parts
+/// are added in the same butterfly order on the host and on the device, so
+/// the value is the one a single thread would compute with `dotRow`: this is
+/// what makes a row product fast without making it another number. One
+/// thread walking a row of 2304 elements takes 45 to 200 us (measured,
+/// architecture.md section 16).
+fn byWarp(comptime name: []const u8, comptime count: u32, comptime output: ?desc.Output, comptime part: anytype, comptime store: anytype) desc.Phase {
+    const impl = struct {
+        fn items(rows: u32) u32 {
+            return rows * count;
+        }
+        fn partOf(_: anytype, b: anytype, item: u32, member: u32) f32 {
+            return part(b, item / count, item % count, member);
+        }
+        fn storeOf(_: anytype, b: anytype, item: u32, total: f32) void {
+            store(b, item / count, item % count, total);
+        }
+    };
+    return .{
+        .name = name,
+        // One warp per CTA until there are two CTAs per SM, then up to 16:
+        // 64 rows of 4608 in 4 CTAs took 44 us, the 4 SMs that ran them being
+        // the limit (2026-11-22).
+        .lanes = quant.float.row_lanes * @as(u32, std.math.clamp((count + 163) / 164, 1, 16)),
+        .width = quant.float.row_lanes,
+        .items = impl.items,
+        .part = impl.partOf,
+        .store = impl.storeOf,
+        .output = output,
+    };
+}
+
+/// What lane `member` contributes to the sum of squares of `len` elements.
+inline fn squaresPart(vector: anytype, comptime len: u32, member: u32) f32 {
+    return quant.float.rowPart(f32, vector, vector, len, member);
+}
+
 /// The register a phase leaves its result in, for validation.
 fn tap(comptime register: []const u8) desc.Output {
     return .{ .register = register };
@@ -60,27 +99,27 @@ inline fn view(comptime T: type, ptr: anytype) [*]addrspace(spaceOf(@TypeOf(ptr)
     return @ptrCast(@alignCast(ptr));
 }
 
-/// `1 / sqrt(mean(v^2) + eps)` over `len` elements, squares summed in the
-/// canonical lane order.
-inline fn rmsScale(vector: anytype, comptime len: u32, comptime eps: f32) f32 {
-    return 1.0 / @sqrt(quant.float.dotRow(f32, vector, vector, len) / @as(f32, @floatFromInt(len)) + eps);
+/// `1 / sqrt(mean(v^2) + eps)` from the sum of the squares of `len` elements
+/// (summed in the canonical lane order).
+inline fn rmsScale(squares: f32, comptime len: u32, comptime eps: f32) f32 {
+    return 1.0 / @sqrt(squares / @as(f32, @floatFromInt(len)) + eps);
 }
 
-/// Factor that brings a vector of `len` elements down to an L2 norm of at
-/// most `threshold` (the reference's `clip`: norm + 1e-6, factor clamped to
-/// [0, 1]).
-inline fn clipFactor(vector: anytype, comptime len: u32, comptime threshold: f32) f32 {
-    const norm = @sqrt(quant.float.dotRow(f32, vector, vector, len)) + 1e-6;
+/// Factor that brings a vector down to an L2 norm of at most `threshold`,
+/// from the sum of its squares (the reference's `clip`: norm + 1e-6, factor
+/// clamped to [0, 1]).
+inline fn clipFactor(squares: f32, comptime threshold: f32) f32 {
+    const norm = @sqrt(squares) + 1e-6;
     return @min(@max(threshold / norm, 0.0), 1.0);
 }
 
-/// Row `row` of a dense quantised matrix times a 16-bit operand. `elems` is
-/// the row length.
-inline fn denseRowDot(b: anytype, comptime field: []const u8, row: u32, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype) f32 {
+/// What lane `member` contributes to row `row` of a dense quantised matrix
+/// times a 16-bit operand. `elems` is the row length.
+inline fn denseRowPart(b: anytype, comptime field: []const u8, row: u32, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
     const layout = comptime @TypeOf(b).format(field).deviceLayout();
     if (layout == .verbatim) @compileError("no dense kernel for " ++ @tagName(@TypeOf(b).format(field)) ++ " (" ++ field ++ ")");
     const bytes = b.tensor(field) + @as(u64, row) * comptime layout.rowBytes(elems);
-    return quant.rows.dotRow(layout, bytes, elems, acts, act_scales, act_sums);
+    return quant.rows.rowPart(layout, bytes, elems, acts, act_scales, act_sums, member);
 }
 
 /// A 16-bit operand in three registers: 8 words, a scale and an integer sum
@@ -115,30 +154,55 @@ fn quantise(comptime name: []const u8, comptime source: []const u8, comptime sou
     return each(name, subs, null, impl.body);
 }
 
-/// A dense quantised matrix times a 16-bit operand: one item per output row.
+/// A dense quantised matrix times a 16-bit operand: one warp per output row.
 fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime operand: Operand, comptime entry: u32, comptime out: []const u8) desc.Phase {
     const impl = struct {
-        fn body(b: anytype, token: u32, idx: u32) void {
-            b.reg(out, token)[idx] = denseRowDot(b, field, idx, elems, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry));
+        fn part(b: anytype, token: u32, idx: u32, member: u32) f32 {
+            return denseRowPart(b, field, idx, elems, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), member);
+        }
+        fn store(b: anytype, token: u32, idx: u32, total: f32) void {
+            b.reg(out, token)[idx] = total;
         }
     };
-    return each(name, rows, null, impl.body);
+    return byWarp(name, rows, null, impl.part, impl.store);
 }
 
 /// The rows of an F32 or BF16 matrix times an unquantised vector (entry
 /// `source_entry` of register `source`).
 fn floatGemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime source: []const u8, comptime source_entry: u32, comptime out: []const u8, comptime output: ?desc.Output) desc.Phase {
     const impl = struct {
-        fn body(b: anytype, token: u32, idx: u32) void {
+        fn part(b: anytype, token: u32, idx: u32, member: u32) f32 {
             const x = b.regEntry(source, token, source_entry);
-            b.reg(out, token)[idx] = switch (comptime @TypeOf(b).format(field)) {
-                .f32 => quant.float.dotRow(f32, b.tensor(field) + idx * elems, x, elems),
-                .bf16 => quant.float.dotRow(u16, view(u16, b.tensor(field)) + idx * elems, x, elems),
+            return switch (comptime @TypeOf(b).format(field)) {
+                .f32 => quant.float.rowPart(f32, b.tensor(field) + idx * elems, x, elems, member),
+                .bf16 => quant.float.rowPart(u16, view(u16, b.tensor(field)) + idx * elems, x, elems, member),
                 else => |format| @compileError("floatGemv on " ++ @tagName(format)),
             };
         }
+        fn store(b: anytype, token: u32, idx: u32, total: f32) void {
+            b.reg(out, token)[idx] = total;
+        }
     };
-    return each(name, rows, output, impl.body);
+    return byWarp(name, rows, output, impl.part, impl.store);
+}
+
+/// Ages whose scores one thread reduces to their maximum.
+const max_block = 32;
+
+/// Keys one warp sums, for a query that sees up to `span` keys: a whole
+/// window, and no more than 1024 of a longer context.
+fn keyChunk(comptime span: u32) u32 {
+    return @min(span, 1024);
+}
+
+/// Chunks of keys of a query that sees up to `span` keys.
+fn keyChunks(comptime span: u32) u32 {
+    return (span + keyChunk(span) - 1) / keyChunk(span);
+}
+
+/// Blocks of `max_block` ages of a query that sees up to `span` keys.
+fn keyBlocks(comptime span: u32) u32 {
+    return (span + max_block - 1) / max_block;
 }
 
 /// The operations of an Inkling layer visit with configuration `cfg`.
@@ -238,15 +302,15 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 inline fn state(b: anytype, token: u32, idx: u32) @TypeOf(b.reg(last, token)) {
                     return if (idx < depth) b.regEntry("depth", token, idx) else b.regEntry(last, token, last_entry);
                 }
-                fn scale(b: anytype, token: u32, idx: u32) void {
-                    b.reg("mix_scale", token)[idx] = rmsScale(state(b, token, idx), width, 1e-6);
+                fn squares(b: anytype, token: u32, idx: u32, member: u32) f32 {
+                    return squaresPart(state(b, token, idx), width, member);
+                }
+                fn scale(b: anytype, token: u32, idx: u32, total: f32) void {
+                    b.reg("mix_scale", token)[idx] = rmsScale(total, width, 1e-6);
                 }
                 fn normalise(b: anytype, token: u32, item: u32) void {
                     const idx = item / width;
                     b.regEntry("mix_states", token, idx)[item % width] = state(b, token, idx)[item % width] * b.reg("mix_scale", token)[idx];
-                }
-                fn weights(b: anytype, token: u32, which: u32) void {
-                    softmaxWeights(b, token, states, b.tensor(query) + which * width, b.reg("mix_w", token) + which * states);
                 }
                 fn combine(b: anytype, token: u32, item: u32) void {
                     const which = item / width;
@@ -255,29 +319,45 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     b.regEntry(out, token, which)[item % width] = acc;
                 }
             };
-            return &.{
-                each(prefix ++ "_mix_scale", states, null, impl.scale),
+            const states_phases: []const desc.Phase = &.{
+                byWarp(prefix ++ "_mix_scale", states, null, impl.squares, impl.scale),
                 each(prefix ++ "_mix_states", states * width, null, impl.normalise),
-                each(prefix ++ "_mix_weights", queries, null, impl.weights),
+            };
+            const combine_phase: []const desc.Phase = &.{
                 each(prefix ++ "_mix", queries * width, null, impl.combine),
             };
+            return states_phases ++ mixWeights(prefix ++ "_mix", states, query, queries) ++ combine_phase;
         }
 
-        /// Softmax over the first `states` entries of `mix_states` of their
-        /// scores against `query`, scaled by 1 / sqrt(width).
-        inline fn softmaxWeights(b: anytype, token: u32, comptime states: u32, query: anytype, out: anytype) void {
-            var logits: [states]f32 = undefined;
-            var most: f32 = -std.math.inf(f32);
-            inline for (0..states) |idx| {
-                logits[idx] = quant.float.dotRow(f32, b.regEntry("mix_states", token, idx), query, width) * inv_sqrt_width;
-                most = @max(most, logits[idx]);
-            }
-            var sum: f32 = 0;
-            inline for (0..states) |idx| {
-                logits[idx] = mathx.exp(logits[idx] - most);
-                sum += logits[idx];
-            }
-            inline for (0..states) |idx| out[idx] = logits[idx] / sum;
+        /// The weights of a mix: the score of each of the first `states`
+        /// entries of `mix_states` against each of the `queries` learned
+        /// queries of tensor `query`, scaled by 1 / sqrt(width), then a
+        /// softmax over the states of each query.
+        fn mixWeights(comptime prefix: []const u8, comptime states: u32, comptime query: []const u8, comptime queries: u32) []const desc.Phase {
+            const impl = struct {
+                fn part(b: anytype, token: u32, item: u32, member: u32) f32 {
+                    return quant.float.rowPart(f32, b.regEntry("mix_states", token, item % states), b.tensor(query) + (item / states) * width, width, member);
+                }
+                fn store(b: anytype, token: u32, item: u32, total: f32) void {
+                    b.reg("mix_score", token)[item] = total * inv_sqrt_width;
+                }
+                fn weights(b: anytype, token: u32, which: u32) void {
+                    const logits = b.reg("mix_score", token) + which * states;
+                    var most: f32 = -std.math.inf(f32);
+                    inline for (0..states) |idx| most = @max(most, logits[idx]);
+                    var terms: [states]f32 = undefined;
+                    var sum: f32 = 0;
+                    inline for (0..states) |idx| {
+                        terms[idx] = mathx.exp(logits[idx] - most);
+                        sum += terms[idx];
+                    }
+                    inline for (0..states) |idx| b.reg("mix_w", token)[which * states + idx] = terms[idx] / sum;
+                }
+            };
+            return &.{
+                byWarp(prefix ++ "_scores", queries * states, null, impl.part, impl.store),
+                each(prefix ++ "_weights", queries, null, impl.weights),
+            };
         }
 
         // ---- loop messages and controllers ---------------------------------
@@ -285,24 +365,28 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// The four messages of a later pass: mixes of the previous pass's
         /// mid-core state and of its output (register `bank`), one per
         /// controlled input, with this layer's message queries.
-        const messages: []const desc.Phase = &.{
-            each("loop_msg_scale", 2, null, msgScale),
-            each("loop_msg_states", 2 * width, null, msgStates),
-            each("loop_msg_weights", 4, null, msgWeights),
-            each("loop_msg", 4 * width, null, msgCombine),
+        const messages: []const desc.Phase = blk: {
+            const states_phases: []const desc.Phase = &.{
+                byWarp("loop_msg_scale", 2, null, msgSquares, msgScale),
+                each("loop_msg_states", 2 * width, null, msgStates),
+            };
+            const combine_phase: []const desc.Phase = &.{
+                each("loop_msg", 4 * width, null, msgCombine),
+            };
+            break :blk states_phases ++ mixWeights("loop_msg", 2, "loop_msg_query", 4) ++ combine_phase;
         };
 
-        fn msgScale(b: anytype, token: u32, idx: u32) void {
-            b.reg("mix_scale", token)[idx] = rmsScale(b.regEntry("bank", token, idx), width, 1e-6);
+        fn msgSquares(b: anytype, token: u32, idx: u32, member: u32) f32 {
+            return squaresPart(b.regEntry("bank", token, idx), width, member);
+        }
+
+        fn msgScale(b: anytype, token: u32, idx: u32, total: f32) void {
+            b.reg("mix_scale", token)[idx] = rmsScale(total, width, 1e-6);
         }
 
         fn msgStates(b: anytype, token: u32, item: u32) void {
             const idx = item / width;
             b.regEntry("mix_states", token, idx)[item % width] = b.regEntry("bank", token, idx)[item % width] * b.reg("mix_scale", token)[idx];
-        }
-
-        fn msgWeights(b: anytype, token: u32, which: u32) void {
-            softmaxWeights(b, token, 2, b.tensor("loop_msg_query") + which * width, b.reg("mix_w", token) + which * 2);
         }
 
         fn msgCombine(b: anytype, token: u32, item: u32) void {
@@ -322,20 +406,26 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 inline fn half(b: anytype, token: u32, idx: u32) @TypeOf(b.reg(source, token)) {
                     return if (idx == 0) b.regEntry(source, token, source_entry) else b.regEntry("msg", token, which);
                 }
-                fn scales(b: anytype, token: u32, idx: u32) void {
-                    b.reg("ctrl_scale", token)[idx] = rmsScale(half(b, token, idx), width, 1e-6);
+                fn squares(b: anytype, token: u32, idx: u32, member: u32) f32 {
+                    return squaresPart(half(b, token, idx), width, member);
+                }
+                fn scales(b: anytype, token: u32, idx: u32, total: f32) void {
+                    b.reg("ctrl_scale", token)[idx] = rmsScale(total, width, 1e-6);
                 }
                 fn concat(b: anytype, token: u32, item: u32) void {
                     b.reg("ctrl_cat", token)[item] = half(b, token, item / width)[item % width] * b.reg("ctrl_scale", token)[item / width];
                 }
-                fn gate(b: anytype, token: u32, idx: u32) void {
-                    b.reg("ctrl_gate", token)[idx] = quant.float.dotRow(f32, b.tensor(tensor ++ "down") + idx * 2 * width, b.reg("ctrl_cat", token), 2 * width);
+                fn gatePart(b: anytype, token: u32, idx: u32, member: u32) f32 {
+                    return quant.float.rowPart(f32, b.tensor(tensor ++ "down") + idx * 2 * width, b.reg("ctrl_cat", token), 2 * width, member);
+                }
+                fn gate(b: anytype, token: u32, idx: u32, total: f32) void {
+                    b.reg("ctrl_gate", token)[idx] = total;
                 }
                 fn gain(b: anytype, token: u32, idx: u32) void {
-                    b.reg("ctrl_gain", token)[idx] = mathx.tanh(quant.float.dotRow(f32, b.tensor(tensor ++ "gain") + idx * dims.ctrl_rank, b.reg("ctrl_gate", token), dims.ctrl_rank));
+                    b.reg("ctrl_gain", token)[idx] = mathx.tanh(quant.float.dotRowFixed(f32, b.tensor(tensor ++ "gain") + idx * dims.ctrl_rank, b.reg("ctrl_gate", token), dims.ctrl_rank));
                 }
                 fn forget(b: anytype, token: u32, idx: u32) void {
-                    b.reg("ctrl_forget", token)[idx] = mathx.tanh(quant.float.dotRow(f32, b.tensor(tensor ++ "forget") + idx * dims.ctrl_rank, b.reg("ctrl_gate", token), dims.ctrl_rank));
+                    b.reg("ctrl_forget", token)[idx] = mathx.tanh(quant.float.dotRowFixed(f32, b.tensor(tensor ++ "forget") + idx * dims.ctrl_rank, b.reg("ctrl_gate", token), dims.ctrl_rank));
                 }
                 fn apply(b: anytype, token: u32, idx: u32) void {
                     const input = b.regEntry(source, token, source_entry)[idx];
@@ -344,9 +434,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
             };
             return &.{
-                each(prefix ++ "_ctrl_scales", 2, null, impl.scales),
+                byWarp(prefix ++ "_ctrl_scales", 2, null, impl.squares, impl.scales),
                 each(prefix ++ "_ctrl_concat", 2 * width, null, impl.concat),
-                each(prefix ++ "_ctrl_gate", dims.ctrl_rank, null, impl.gate),
+                byWarp(prefix ++ "_ctrl_gate", dims.ctrl_rank, null, impl.gatePart, impl.gate),
                 each(prefix ++ "_ctrl_gain", width, null, impl.gain),
                 each(prefix ++ "_ctrl_forget", width, null, impl.forget),
                 each(prefix ++ "_ctrl", width, null, impl.apply),
@@ -359,8 +449,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// reference names the first one `norm`.
         fn norm(comptime prefix: []const u8, comptime source: []const u8, comptime source_entry: u32, comptime normed: []const u8, comptime normed_entry: u32, comptime weight: []const u8, comptime out: []const u8, comptime out_entry: u32) []const desc.Phase {
             const impl = struct {
-                fn scale(b: anytype, token: u32, _: u32) void {
-                    b.reg("norm_scale", token)[0] = rmsScale(b.regEntry(source, token, source_entry), width, dims.norm_eps);
+                fn squares(b: anytype, token: u32, _: u32, member: u32) f32 {
+                    return squaresPart(b.regEntry(source, token, source_entry), width, member);
+                }
+                fn scale(b: anytype, token: u32, _: u32, total: f32) void {
+                    b.reg("norm_scale", token)[0] = rmsScale(total, width, dims.norm_eps);
                 }
                 fn apply(b: anytype, token: u32, idx: u32) void {
                     const value = b.regEntry(source, token, source_entry)[idx] * b.reg("norm_scale", token)[0];
@@ -369,7 +462,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
             };
             return &.{
-                each(prefix ++ "_norm_scale", 1, null, impl.scale),
+                byWarp(prefix ++ "_norm_scale", 1, null, impl.squares, impl.scale),
                 each("norm", width, tapOf(normed, normed_entry), impl.apply),
             };
         }
@@ -410,6 +503,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const gated_operand: Operand = .{ .words = "attn_gq", .scales = "attn_gs", .sums = "attn_gn" };
 
         const attention: []const desc.Phase = blk: {
+            if (span % max_block != 0 or key_chunk % quant.float.row_lanes != 0) @compileError("a window or a context must be a multiple of 32 keys");
             var phases: []const desc.Phase = &.{};
             for (0..inputs) |which| phases = phases ++ [_]desc.Phase{quantise("attn_x_quantised", "attn_x", which, width, attn_operand, which)};
             phases = phases ++ [_]desc.Phase{
@@ -429,21 +523,33 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 conv("attn_k_conv", "attn_k_conv", kv_width, conv_k, "k_raw", "k_conv", null, if (global) "k_dyn" else null),
                 conv("attn_v_conv", "attn_v_conv", kv_width, conv_v, "v_raw", "v_conv", null, if (global) "v_dyn" else null),
                 each("attn_q_scaled", q_width, null, qScaled),
-                each("attn_q_factor", dims.n_head, null, qFactor),
+                byWarp("attn_q_factor", dims.n_head, null, qSquares, qFactor),
                 each("Qcur", q_width, tap("Qcur"), qClipped),
-                each("attn_k_factor", dims.n_kv_head, null, kFactor),
+                byWarp("attn_k_factor", dims.n_kv_head, null, kSquares, kFactor),
                 each("Kcur", kv_width, tap("Kcur"), kClipped),
-                each("attn_v_scale", dims.n_kv_head, null, vScale),
+                byWarp("attn_v_scale", dims.n_kv_head, null, vSquares, vScale),
                 each("Vcur", kv_width, tap("Vcur"), vNormed),
                 each("attn_r_scaled", rel_width, null, rScaled),
-                each("attn_r_factor", dims.n_head, null, rFactor),
+                byWarp("attn_r_factor", dims.n_head, null, rSquares, rFactor),
                 each("Rcur", rel_width, tap("Rcur"), rClipped),
                 each("attn_kv_store", kv_width, null, kvStore),
                 each("attn_rel_table", (extent + 1) * dims.n_head, null, relTable),
                 each("attn_scores", dims.n_head * span, null, scores),
-                each("attn_softmax", dims.n_head, null, softmax),
-                each("attn_weights", dims.n_head * span, null, weights),
-                each("kqv_out", q_width, tap("kqv_out"), attend),
+                each("attn_block_max", dims.n_head * key_blocks, null, blockMax),
+                each("attn_max", dims.n_head, null, scoreMax),
+                each("attn_terms", dims.n_head * span, null, keyTerms),
+            };
+            // One chunk of keys: the sums are complete as they come out.
+            phases = phases ++ if (key_chunks == 1) [_]desc.Phase{
+                byWarp("attn_sum", dims.n_head, null, termsPart, termsStore),
+                byWarp("kqv_out", q_width, tap("kqv_out"), valuesPart, valuesStore),
+            } else [_]desc.Phase{
+                byWarp("attn_chunk_sums", dims.n_head * key_chunks, null, termsPart, termsStore),
+                each("attn_sum", dims.n_head, null, termsTotal),
+                byWarp("attn_chunk_values", q_width * key_chunks, null, valuesPart, valuesStore),
+                each("kqv_out", q_width, tap("kqv_out"), valuesTotal),
+            };
+            phases = phases ++ [_]desc.Phase{
                 each("attn_gated", q_width, null, gated),
                 quantise("attn_gated_quantised", "attn_gated", 0, q_width, gated_operand, 0),
                 gemv("attn_proj", "attn_output", width, q_width, gated_operand, 0, "attn_proj"),
@@ -464,8 +570,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             b.reg("q_scaled", token)[idx] = b.reg("q_raw", token)[idx] * b.tensor("attn_q_clip")[idx];
         }
 
-        fn qFactor(b: anytype, token: u32, head: u32) void {
-            b.reg("q_factor", token)[head] = clipFactor(b.reg("q_scaled", token) + head * head_dim, head_dim, dims.qk_clip);
+        fn qSquares(b: anytype, token: u32, head: u32, member: u32) f32 {
+            return squaresPart(b.reg("q_scaled", token) + head * head_dim, head_dim, member);
+        }
+
+        fn qFactor(b: anytype, token: u32, head: u32, total: f32) void {
+            b.reg("q_factor", token)[head] = clipFactor(total, dims.qk_clip);
         }
 
         fn qClipped(b: anytype, token: u32, idx: u32) void {
@@ -474,16 +584,24 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             b.reg("Qcur", token)[idx] = value;
         }
 
-        fn kFactor(b: anytype, token: u32, head: u32) void {
-            b.reg("k_factor", token)[head] = clipFactor(b.reg("k_conv", token) + head * head_dim, head_dim, dims.qk_clip);
+        fn kSquares(b: anytype, token: u32, head: u32, member: u32) f32 {
+            return squaresPart(b.reg("k_conv", token) + head * head_dim, head_dim, member);
+        }
+
+        fn kFactor(b: anytype, token: u32, head: u32, total: f32) void {
+            b.reg("k_factor", token)[head] = clipFactor(total, dims.qk_clip);
         }
 
         fn kClipped(b: anytype, token: u32, idx: u32) void {
             b.reg("Kcur", token)[idx] = b.reg("k_conv", token)[idx] * b.reg("k_factor", token)[idx / head_dim];
         }
 
-        fn vScale(b: anytype, token: u32, head: u32) void {
-            b.reg("v_scale", token)[head] = rmsScale(b.reg("v_conv", token) + head * head_dim, head_dim, dims.norm_eps);
+        fn vSquares(b: anytype, token: u32, head: u32, member: u32) f32 {
+            return squaresPart(b.reg("v_conv", token) + head * head_dim, head_dim, member);
+        }
+
+        fn vScale(b: anytype, token: u32, head: u32, total: f32) void {
+            b.reg("v_scale", token)[head] = rmsScale(total, head_dim, dims.norm_eps);
         }
 
         fn vNormed(b: anytype, token: u32, idx: u32) void {
@@ -494,8 +612,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             b.reg("r_scaled", token)[idx] = b.reg("r_raw", token)[idx] * b.tensor("attn_rel_clip")[idx];
         }
 
-        fn rFactor(b: anytype, token: u32, head: u32) void {
-            b.reg("r_factor", token)[head] = clipFactor(b.reg("r_scaled", token) + head * dims.rel_dim, dims.rel_dim, dims.relative_clip);
+        fn rSquares(b: anytype, token: u32, head: u32, member: u32) f32 {
+            return squaresPart(b.reg("r_scaled", token) + head * dims.rel_dim, dims.rel_dim, member);
+        }
+
+        fn rFactor(b: anytype, token: u32, head: u32, total: f32) void {
+            b.reg("r_factor", token)[head] = clipFactor(total, dims.relative_clip);
         }
 
         fn rClipped(b: anytype, token: u32, idx: u32) void {
@@ -568,47 +690,132 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const pos = b.step().pos + token;
             if (age > pos) return;
             const key = keys(b, pos - age) + (head / heads_per_kv) * head_dim;
-            const dot = quant.float.dotRow(KvElem, key, b.reg("Qcur", token) + head * head_dim, head_dim);
+            const dot = quant.float.dotRowFixed(KvElem, key, b.reg("Qcur", token) + head * head_dim, head_dim);
             b.reg("attn_score", token)[item] = @mulAdd(f32, dot, attn_scale, b.reg("rel_table", token)[@as(u32, @min(age, extent)) * dims.n_head + head]);
         }
 
-        /// Per head: the largest score, counting the sink (a key with score 0
-        /// and no value), and the inverse of the sum of exponentials, oldest
-        /// key first, sink last.
-        fn softmax(b: anytype, token: u32, head: u32) void {
-            const pos = b.step().pos + token;
-            const visible = visibleAt(pos);
-            const row = b.reg("attn_score", token) + head * span;
-            var most: f32 = 0;
-            var age: u32 = 0;
-            while (age < visible) : (age += 1) most = @max(most, row[age]);
-            var sum: f32 = 0;
-            age = visible;
-            while (age > 0) : (age -= 1) sum += mathx.exp(row[age - 1] - most);
-            sum += mathx.exp(-most);
-            b.reg("attn_stat", token)[2 * head] = most;
-            b.reg("attn_stat", token)[2 * head + 1] = 1.0 / sum;
+        // The sums over the keys of a head (the softmax denominator, the
+        // weighted sum of values) are defined for threads that share them, as
+        // the row products are. The keys are cut in chunks of `key_chunk`
+        // ages; a chunk is shared by the 32 lanes of a warp, lane `m` taking
+        // the `key_share` consecutive ages from `m * key_share` and adding
+        // their terms from the newest; the lanes are added in butterfly order
+        // and the chunks one after the other from the newest. A window is one
+        // chunk. Summed by a single thread, the 1024 keys of a window took
+        // 170 us for the denominators and 55 us for the values (2026-11-22).
+
+        /// Ages one warp sums.
+        const key_chunk = keyChunk(span);
+        const key_share = key_chunk / quant.float.row_lanes;
+        const key_chunks = keyChunks(span);
+        const key_blocks = keyBlocks(span);
+
+        /// The ages lane `member` of chunk `chunk` is in charge of, cut to the
+        /// `visible` keys.
+        inline fn laneAges(chunk: u32, member: u32, visible: u32) struct { first: u32, end: u32 } {
+            const first = chunk * key_chunk + member * key_share;
+            return .{ .first = first, .end = @min(first + key_share, visible) };
         }
 
-        fn weights(b: anytype, token: u32, item: u32) void {
+        /// The largest score of each block of 32 ages of a head: the first
+        /// half of a maximum over the keys, which no order changes.
+        fn blockMax(b: anytype, token: u32, item: u32) void {
+            const head = item / key_blocks;
+            const block = item % key_blocks;
+            const visible = visibleAt(b.step().pos + token);
+            const row = b.reg("attn_score", token) + head * span + block * max_block;
+            var most: f32 = -std.math.inf(f32);
+            inline for (0..max_block) |offset| {
+                // Loaded even when it is not a key yet, so that the loads do
+                // not wait for one another; scores of a head never reach past
+                // its `span` because blocks divide it.
+                const score = row[offset];
+                if (block * max_block + offset < visible) most = @max(most, score);
+            }
+            b.reg("attn_bmax", token)[item] = most;
+        }
+
+        /// Per head: the largest score, counting the sink (a key with score 0
+        /// and no value).
+        fn scoreMax(b: anytype, token: u32, head: u32) void {
+            const visible = visibleAt(b.step().pos + token);
+            const maxima = b.reg("attn_bmax", token) + head * key_blocks;
+            var most: f32 = 0;
+            var block: u32 = 0;
+            while (block * max_block < visible) : (block += 1) most = @max(most, maxima[block]);
+            b.reg("attn_stat", token)[2 * head] = most;
+        }
+
+        /// The unnormalised weight of each visible key.
+        fn keyTerms(b: anytype, token: u32, item: u32) void {
             const head = item / span;
             const age = item % span;
             if (age > b.step().pos + token) return;
-            const stat = b.reg("attn_stat", token) + 2 * head;
-            b.reg("attn_w", token)[item] = mathx.exp(b.reg("attn_score", token)[item] - stat[0]) * stat[1];
+            b.reg("attn_w", token)[item] = mathx.exp(b.reg("attn_score", token)[item] - b.reg("attn_stat", token)[2 * head]);
         }
 
-        /// One output element: the values of the visible keys weighted by the
-        /// head's attention, oldest key first.
-        fn attend(b: anytype, token: u32, idx: u32) void {
+        /// What a lane adds to the sum of the weights of one chunk of a head.
+        fn termsPart(b: anytype, token: u32, item: u32, member: u32) f32 {
+            const head = item / key_chunks;
+            const ages = laneAges(item % key_chunks, member, visibleAt(b.step().pos + token));
+            const row = b.reg("attn_w", token) + head * span;
+            var acc: f32 = 0;
+            var age = ages.first;
+            while (age < ages.end) : (age += 1) acc += row[age];
+            return acc;
+        }
+
+        /// With one chunk its sum completes the denominator: the sink's term
+        /// comes last. With several, the chunk sums wait for `termsTotal`.
+        fn termsStore(b: anytype, token: u32, item: u32, total: f32) void {
+            if (key_chunks == 1) {
+                const stat = b.reg("attn_stat", token) + 2 * item;
+                stat[1] = 1.0 / (total + mathx.exp(-stat[0]));
+            } else {
+                b.reg("attn_sum", token)[item] = total;
+            }
+        }
+
+        /// The inverse of a head's denominator from its chunk sums. A chunk
+        /// without a visible key has a sum of zero, which changes nothing.
+        fn termsTotal(b: anytype, token: u32, head: u32) void {
+            const sums = b.reg("attn_sum", token) + head * key_chunks;
+            var sum: f32 = sums[0];
+            inline for (1..key_chunks) |chunk| sum += sums[chunk];
+            const stat = b.reg("attn_stat", token) + 2 * head;
+            stat[1] = 1.0 / (sum + mathx.exp(-stat[0]));
+        }
+
+        /// What a lane adds to one output element for one chunk of keys: the
+        /// values of its keys times their unnormalised weights.
+        fn valuesPart(b: anytype, token: u32, item: u32, member: u32) f32 {
+            const idx = item % q_width;
             const head = idx / head_dim;
             const pos = b.step().pos + token;
+            const ages = laneAges(item / q_width, member, visibleAt(pos));
             const column = (head / heads_per_kv) * head_dim + idx % head_dim;
             const row = b.reg("attn_w", token) + head * span;
             var acc: f32 = 0;
-            var age = visibleAt(pos);
-            while (age > 0) : (age -= 1) acc = @mulAdd(f32, row[age - 1], @as(f32, values(b, pos - (age - 1))[column]), acc);
-            b.reg("kqv_out", token)[idx] = acc;
+            var age = ages.first;
+            while (age < ages.end) : (age += 1) acc = @mulAdd(f32, row[age], @as(f32, values(b, pos - age)[column]), acc);
+            return acc;
+        }
+
+        /// With one chunk the element is complete once normalised.
+        fn valuesStore(b: anytype, token: u32, item: u32, total: f32) void {
+            if (key_chunks == 1) {
+                b.reg("kqv_out", token)[item] = total * b.reg("attn_stat", token)[2 * (item / head_dim) + 1];
+            } else {
+                b.reg("kqv_part", token)[item] = total;
+            }
+        }
+
+        /// One output element from its chunk sums, then normalised.
+        fn valuesTotal(b: anytype, token: u32, idx: u32) void {
+            const parts = b.reg("kqv_part", token);
+            var sum: f32 = parts[idx];
+            inline for (1..key_chunks) |chunk| sum += parts[chunk * q_width + idx];
+            b.reg("kqv_out", token)[idx] = sum * b.reg("attn_stat", token)[2 * (idx / head_dim) + 1];
         }
 
         fn gated(b: anytype, token: u32, idx: u32) void {
@@ -634,13 +841,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             floatGemv("ffn_moe_logits", "ffn_gate_inp", dims.n_expert, width, "moe_x", 0, "moe_logits", tap("moe_logits")),
             each("ffn_moe_probs", dims.n_expert, tap("moe_probs"), probs),
             each("ffn_moe_probs_biased", dims.n_expert, tap("moe_biased"), biased),
-            each("ffn_moe_topk", 1, tap("moe_topk"), topK),
+            each("ffn_moe_topk", dims.n_expert, tap("moe_topk"), topK),
             each("ffn_moe_weights_scaled", 1, tap("moe_wscaled"), routeWeights),
             experts.quantise_x,
-            experts.gate_up_op,
+            experts.gate_up_warp,
             each("ffn_moe_situ", dims.top_k * dims.d_ff, tap("moe_hidden"), situ),
             experts.quantise_hidden,
-            experts.down_op,
+            experts.down_warp,
             each("ffn_moe_weighted", dims.top_k * width, tap("moe_weighted"), weighted),
             each("ffn_moe_out", width, tap("moe_out"), expertSum),
             conv("ffn_out", "ffn_post_conv", width, conv_ffn, "moe_out", "ffn_out", tap("ffn_out"), null),
@@ -657,23 +864,18 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         /// The `top_k` largest biased probabilities, largest first; among
         /// equals, the lowest expert index (what llama.cpp's CUDA top-k does).
-        fn topK(b: anytype, token: u32, _: u32) void {
+        /// One item per expert: it counts the experts that come before it in
+        /// that order, and that count is its place among the selected ones.
+        /// A single thread selecting them one by one took 36 us.
+        fn topK(b: anytype, token: u32, expert: u32) void {
             const candidates = b.reg("moe_biased", token);
-            var taken: [(dims.n_expert + 31) / 32]u32 = @splat(0);
-            inline for (0..dims.top_k) |pick| {
-                var best: u32 = dims.n_expert;
-                var best_value: f32 = -std.math.inf(f32);
-                var expert: u32 = 0;
-                while (expert < dims.n_expert) : (expert += 1) {
-                    const free = (taken[expert / 32] >> @intCast(expert % 32)) & 1 == 0;
-                    if (free and (best == dims.n_expert or candidates[expert] > best_value)) {
-                        best = expert;
-                        best_value = candidates[expert];
-                    }
-                }
-                taken[best / 32] |= @as(u32, 1) << @intCast(best % 32);
-                b.regInts("moe_topk", token)[pick] = best;
+            const mine = candidates[expert];
+            var rank: u32 = 0;
+            inline for (0..dims.n_expert) |other| {
+                const value = candidates[other];
+                rank += @intFromBool(value > mine or (value == mine and other < expert));
             }
+            if (rank < dims.top_k) b.regInts("moe_topk", token)[rank] = expert;
         }
 
         /// Routing weights: the unbiased probabilities of the selected
@@ -751,6 +953,7 @@ pub fn registers(comptime dims: family.Dims, comptime extent: u32, comptime span
         .{ .name = "mix_scale", .width = depth + 1 },
         .{ .name = "mix_states", .width = width, .depth = depth + 1 },
         // Up to three queries on `depth + 1` states, or four on two.
+        .{ .name = "mix_score", .width = @max(3 * (depth + 1), 8) },
         .{ .name = "mix_w", .width = @max(3 * (depth + 1), 8) },
         // Attention inputs: one per distinct input of Q, K and V.
         .{ .name = "attn_in", .width = width, .depth = 3 },
@@ -783,7 +986,10 @@ pub fn registers(comptime dims: family.Dims, comptime extent: u32, comptime span
         .{ .name = "Rcur", .width = rel_width },
         .{ .name = "rel_table", .width = (extent + 1) * dims.n_head },
         .{ .name = "attn_score", .width = dims.n_head * span },
+        .{ .name = "attn_bmax", .width = dims.n_head * keyBlocks(span) },
         .{ .name = "attn_stat", .width = 2 * dims.n_head },
+        .{ .name = "attn_sum", .width = dims.n_head * keyChunks(span) },
+        .{ .name = "kqv_part", .width = keyChunks(span) * q_width },
         .{ .name = "attn_w", .width = dims.n_head * span },
         .{ .name = "kqv_out", .width = q_width },
         .{ .name = "attn_gated", .width = q_width },
@@ -836,7 +1042,7 @@ pub fn EmbedOps(comptime dims: family.Dims) type {
         /// The operations, in order.
         pub const list: []const desc.Phase = &.{
             each("embd", width, tap("embd"), lookup),
-            each("embd_norm_scale", 1, null, scale),
+            byWarp("embd_norm_scale", 1, null, squares, scale),
             each("norm", width, tap("embd_normed"), apply),
         };
 
@@ -854,8 +1060,12 @@ pub fn EmbedOps(comptime dims: family.Dims) type {
             }
         }
 
-        fn scale(b: anytype, token: u32, _: u32) void {
-            b.reg("norm_scale", token)[0] = rmsScale(b.reg("embd", token), width, dims.norm_eps);
+        fn squares(b: anytype, token: u32, _: u32, member: u32) f32 {
+            return squaresPart(b.reg("embd", token), width, member);
+        }
+
+        fn scale(b: anytype, token: u32, _: u32, total: f32) void {
+            b.reg("norm_scale", token)[0] = rmsScale(total, width, dims.norm_eps);
         }
 
         fn apply(b: anytype, token: u32, idx: u32) void {

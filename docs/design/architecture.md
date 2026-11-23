@@ -1645,3 +1645,121 @@ that noise.
 
 Where the 13.8 ms are now: expert products 3.4, dense products of attention
 3.3, the head 0.75, scores and values 1.2; the levels of the layer about 5.
+
+## 23. Step 6: the levels one by one, and what an expert kernel waits for (2026-11-24)
+
+Working tree on `345e81e`. Measurements and counts only; nothing was changed
+in the kernels. SM clock 1952 MHz, 60 °C.
+
+### Every level as a kernel of its own
+
+`-Dpack=false` makes `desc.pack` leave the fused plan unpacked: each level is
+launched alone and an nsys trace times them one by one (the option reaches
+the model description in both compilations, which must build the same
+plan). 1893 launches per token; the decode of 1100 tokens runs at 14.2 ms
+per token like this, against 13.7 packed.
+
+| | ms per token | launches |
+|---|---|---|
+| kernels that read the weights | 7.6 | 385 |
+| scores and values of attention | 1.4 | 96 |
+| everything else | 5.7 | 1412, 4.0 µs each |
+
+A kernel that does almost nothing runs for 1.34 to 1.47 µs (`loop_prelude`,
+`result_norm`, `attn_mix`). At that floor the 1412 small launches would be
+2.0 ms; 3.7 ms are above it, 2.7 of them in fourteen levels:
+
+| Level | per token | µs each | above the floor, µs per token |
+|---|---|---|---|
+| `attn_weigh` (weights of the keys and their sum) | 48 | 8.3 | 333 |
+| `attn_scales` (sink, squares of Q and R) | 48 | 7.1 | 283 |
+| `loop_in_ctrl_gates` (three gates) | 24 | 12.9 | 278 |
+| `loop_in_ctrl` (three blends) | 24 | 11.7 | 246 |
+| `ffn_router` | 48 | 5.7 | 211 |
+| `ffn_x` (norm and operand per sub-block) | 48 | 5.5 | 206 |
+| `attn_outputs` | 48 | 5.0 | 187 |
+| `ffn_in_scores` | 48 | 4.9 | 170 |
+| `ffn_ctrl_gates` | 24 | 7.8 | 154 |
+| `attn_block_max` | 48 | 4.2 | 142 |
+| `attn_kv_scales` | 48 | 4.3 | 141 |
+| `ffn_tail` | 48 | 4.1 | 136 |
+| `ffn_ctrl_blend` | 24 | 6.0 | 111 |
+| `loop_in_x` | 24 | 5.0 | 109 |
+
+Alone, a level has its own grid; in a sequence it shares the 82 x 32 grid,
+so these are relative weights, not the cost of each stage of the packed
+plan.
+
+### The expert products
+
+Counts prepared by a subagent on `345e81e` (variant 4, NVFP4), its reading
+of `ffn_moe_down_scaled` checked in the SASS (`inkling_2_mini_v4_o56`).
+
+| | gate_up | down |
+|---|---|---|
+| rows = warps per launch | 18 432 | 18 432 |
+| CTAs (512 threads, 40 registers) | 1152 | 1152 |
+| CTAs resident at once (3 per SM: threads and registers both at the limit) | 246 | 246 |
+| waves of CTAs per launch | 4.68 | 4.68 |
+| weights read | 23.9 MB | 11.9 MB |
+| time at 936 GB/s | 25.5 µs | 12.8 µs |
+| measured (§22) | 43.0 µs | 28 µs |
+| instructions of a lane's row share | 391 | 240 |
+| instructions per 16 weights | 72 | 73 |
+| warp instructions per launch | 9.8 M | 6.6 M |
+
+What a CTA does between its start and its end, in dependent trips to global
+memory:
+
+- **Entry**: the step pointer, then the row count; the visit table.
+- **Copy of the operand**: each thread stores a word before loading the
+  next, so 2 or 3 trips one after the other (1 or 2 for `down`). The
+  integer sums are copied too and never read by an NVFP4 row.
+- A CTA barrier.
+- **The row share**: the base of the register arena (loaded three times per
+  thread in all), then the expert index `moe_topk` and the tensor pointer,
+  then the words of the weights, then the scale table. The first sub-block
+  of each lane is loaded last, inside a branch the compiler could not
+  remove (`first < end`), after the others and their table lookups: one
+  more dependent trip. Five in all.
+- **The store**, on one thread per row: the arena base again, `moe_topk`
+  again (33 loads of the same word per row), the per-expert scale, then
+  the multiplication and the store.
+- A second CTA barrier, at which every thread of the CTA waits for those
+  stores, and which protects scratch memory that no further round will
+  overwrite: these kernels run one round.
+
+Other counts: the decode of 16 weights is 39 to 40 instructions, 13 or 14
+of which re-create three constants that the PTX defines once (ptxas
+materialises them before each use); every lane now issues the loads of the
+largest share, 20 for `gate_up` and 12 for `down`, whatever its own; no
+spill.
+
+Reading (not measured): at one instruction per cycle and per scheduler the
+instructions alone are 15 µs (`gate_up`) and 10 µs (`down`) of the 43 and
+28. The rest is each wave of CTAs waiting through twelve to fourteen dependent
+trips and two barriers, 4.68 times over, the weights being one trip among
+them. That is why loading the weights together gave so little here.
+
+### For the next session
+
+Experts, same bits, in the order of what the counts point at:
+
+1. The expert index, the per-expert scale and the tensor pointers put in
+   scratch memory by `prepare`, so that neither the row share nor the store
+   goes to global memory before the weights.
+2. The first sub-block loaded with the others (no branch around turn 0).
+3. The operand copied with its loads issued before its stores, without the
+   sums for NVFP4.
+4. No barrier after the last round of a phase (`runOnDevice`, every staged
+   phase).
+
+Every kernel: the three addresses a kernel reads from `Ctx` (step, visit
+table, register arena) passed as launch arguments, which a captured graph
+keeps: one dependent trip less at the entry of each of the 992 launches.
+
+Levels: the fourteen above. Not looked at yet beyond their time.
+
+Estimates, to be checked by a trace: the expert list could bring `gate_up`
+from 43 to about 34 µs and `down` from 28 to about 20 (0.8 ms per token);
+the launch arguments 0.2 ms.

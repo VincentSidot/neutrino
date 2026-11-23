@@ -83,7 +83,14 @@ fn alone(comptime phase: desc.Phase) desc.Phase {
 
 /// What lane `member` contributes to the sum of squares of `len` elements.
 inline fn squaresPart(vector: anytype, comptime len: u32, member: u32) f32 {
-    return quant.float.rowPart(f32, vector, vector, len, member);
+    return floatRowPart(vector, vector, len, member);
+}
+
+/// What lane `member` contributes to the product of two F32 rows of `len`
+/// elements that start on 16-byte boundaries (rows of a tensor, entries of a
+/// register): with wide loads when the length allows.
+inline fn floatRowPart(row: anytype, x: anytype, comptime len: u32, member: u32) f32 {
+    return if (comptime quant.float.wideFits(len)) quant.float.rowPartWide(row, x, len, member) else quant.float.rowPart(f32, row, x, len, member);
 }
 
 /// The register a phase leaves its result in, for validation.
@@ -140,7 +147,7 @@ const Operand = struct {
 };
 
 /// Entry `entry` of a register as elements of `T`.
-inline fn entryAs(comptime T: type, b: anytype, comptime name: []const u8, token: u32, comptime entry: u32) [*]addrspace(spaceOf(@TypeOf(b.reg(name, token)))) T {
+inline fn entryAs(comptime T: type, b: anytype, comptime name: []const u8, token: u32, entry: u32) [*]addrspace(spaceOf(@TypeOf(b.reg(name, token)))) T {
     return @ptrCast(b.regEntry(name, token, entry));
 }
 
@@ -182,7 +189,7 @@ fn floatGemv(comptime name: []const u8, comptime field: []const u8, comptime row
         fn part(b: anytype, token: u32, idx: u32, member: u32) f32 {
             const x = b.regEntry(source, token, source_entry);
             return switch (comptime @TypeOf(b).format(field)) {
-                .f32 => quant.float.rowPart(f32, b.tensor(field) + idx * elems, x, elems, member),
+                .f32 => floatRowPart(b.tensor(field) + idx * elems, x, elems, member),
                 .bf16 => quant.float.rowPart(u16, view(u16, b.tensor(field)) + idx * elems, x, elems, member),
                 else => |format| @compileError("floatGemv on " ++ @tagName(format)),
             };
@@ -268,7 +275,19 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         pub const list: []const desc.Phase =
             (if (cfg.control) messages else no_phases) ++
             attn_inputs ++
+            attn_quantised ++
             attention ++
+            after_attention;
+
+        /// Level 1. The small operations go in sequences (`desc.pack`); on a
+        /// controlled layer the inputs of attention are computed by levels
+        /// (`controlled_inputs`) instead of one operation after the other.
+        pub const fused: []const desc.Phase = desc.pack(if (cfg.control)
+            controlled_inputs ++ attention ++ after_attention
+        else
+            list);
+
+        const after_attention: []const desc.Phase =
             mix("ffn", ffn_depth, "ffn_inp", 0, "ffn_res_query", 1, "ffn_in") ++
             (if (cfg.control) control("ffn", "ffn", 3, "ffn_in", 0, "ffn_ctl", 0) else no_phases) ++
             norm("ffn", if (cfg.control) "ffn_ctl" else "ffn_in", 0, "ffn_normed", 0, "ffn_norm", "moe_x", 0) ++
@@ -298,6 +317,27 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const target_names = [_][]const u8{ "q", "k", "v", "ffn" };
 
         // ---- depth mix -----------------------------------------------------
+
+        /// The registers a mix works in. The messages of a controlled layer
+        /// and its attention mix do not depend on each other: each has its
+        /// own, so that they can be computed side by side.
+        const MixRegs = struct { scale: []const u8, states: []const u8, score: []const u8, w: []const u8 };
+        const mix_regs: MixRegs = .{ .scale = "mix_scale", .states = "mix_states", .score = "mix_score", .w = "mix_w" };
+        const msg_regs: MixRegs = .{ .scale = "msg_scale", .states = "msg_states", .score = "msg_score", .w = "msg_w" };
+
+        /// The weights of a mix: softmax of the scores of its `states` states.
+        inline fn mixSoftmax(comptime states: u32, logits: anytype) [states]f32 {
+            var most: f32 = -std.math.inf(f32);
+            inline for (0..states) |idx| most = @max(most, logits[idx]);
+            var terms: [states]f32 = undefined;
+            var sum: f32 = 0;
+            inline for (0..states) |idx| {
+                terms[idx] = mathx.exp(logits[idx] - most);
+                sum += terms[idx];
+            }
+            inline for (&terms) |*term| term.* = term.* / sum;
+            return terms;
+        }
 
         /// Mixes the first `depth` entries of the stack and entry
         /// `last_entry` of register `last` with each of the `queries` learned
@@ -334,32 +374,24 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const combine_phase: []const desc.Phase = &.{
                 each(prefix ++ "_mix", queries * width, null, impl.combine),
             };
-            return states_phases ++ mixWeights(prefix ++ "_mix", states, query, queries) ++ combine_phase;
+            return states_phases ++ mixWeights(prefix ++ "_mix", states, query, queries, mix_regs) ++ combine_phase;
         }
 
         /// The weights of a mix: the score of each of the first `states`
         /// entries of `mix_states` against each of the `queries` learned
         /// queries of tensor `query`, scaled by 1 / sqrt(width), then a
         /// softmax over the states of each query.
-        fn mixWeights(comptime prefix: []const u8, comptime states: u32, comptime query: []const u8, comptime queries: u32) []const desc.Phase {
+        fn mixWeights(comptime prefix: []const u8, comptime states: u32, comptime query: []const u8, comptime queries: u32, comptime regs: MixRegs) []const desc.Phase {
             const impl = struct {
                 fn part(b: anytype, token: u32, item: u32, member: u32) f32 {
-                    return quant.float.rowPart(f32, b.regEntry("mix_states", token, item % states), b.tensor(query) + (item / states) * width, width, member);
+                    return floatRowPart(b.regEntry(regs.states, token, item % states), b.tensor(query) + (item / states) * width, width, member);
                 }
                 fn store(b: anytype, token: u32, item: u32, total: f32) void {
-                    b.reg("mix_score", token)[item] = total * inv_sqrt_width;
+                    b.reg(regs.score, token)[item] = total * inv_sqrt_width;
                 }
                 fn weights(b: anytype, token: u32, which: u32) void {
-                    const logits = b.reg("mix_score", token) + which * states;
-                    var most: f32 = -std.math.inf(f32);
-                    inline for (0..states) |idx| most = @max(most, logits[idx]);
-                    var terms: [states]f32 = undefined;
-                    var sum: f32 = 0;
-                    inline for (0..states) |idx| {
-                        terms[idx] = mathx.exp(logits[idx] - most);
-                        sum += terms[idx];
-                    }
-                    inline for (0..states) |idx| b.reg("mix_w", token)[which * states + idx] = terms[idx] / sum;
+                    const terms = mixSoftmax(states, b.reg(regs.score, token) + which * states);
+                    inline for (0..states) |idx| b.reg(regs.w, token)[which * states + idx] = terms[idx];
                 }
             };
             return &.{
@@ -381,7 +413,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const combine_phase: []const desc.Phase = &.{
                 each("loop_msg", 4 * width, null, msgCombine),
             };
-            break :blk states_phases ++ mixWeights("loop_msg", 2, "loop_msg_query", 4) ++ combine_phase;
+            break :blk states_phases ++ mixWeights("loop_msg", 2, "loop_msg_query", 4, msg_regs) ++ combine_phase;
         };
 
         fn msgSquares(b: anytype, token: u32, idx: u32, member: u32) f32 {
@@ -389,18 +421,18 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         fn msgScale(b: anytype, token: u32, idx: u32, total: f32) void {
-            b.reg("mix_scale", token)[idx] = rmsScale(total, width, 1e-6);
+            b.reg("msg_scale", token)[idx] = rmsScale(total, width, 1e-6);
         }
 
         fn msgStates(b: anytype, token: u32, item: u32) void {
             const idx = item / width;
-            b.regEntry("mix_states", token, idx)[item % width] = b.regEntry("bank", token, idx)[item % width] * b.reg("mix_scale", token)[idx];
+            b.regEntry("msg_states", token, idx)[item % width] = b.regEntry("bank", token, idx)[item % width] * b.reg("msg_scale", token)[idx];
         }
 
         fn msgCombine(b: anytype, token: u32, item: u32) void {
             const which = item / width;
             var acc: f32 = 0;
-            inline for (0..2) |idx| acc = @mulAdd(f32, b.reg("mix_w", token)[which * 2 + idx], b.regEntry("mix_states", token, idx)[item % width], acc);
+            inline for (0..2) |idx| acc = @mulAdd(f32, b.reg("msg_w", token)[which * 2 + idx], b.regEntry("msg_states", token, idx)[item % width], acc);
             b.regEntry("msg", token, which)[item % width] = acc;
         }
 
@@ -418,27 +450,27 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     return squaresPart(half(b, token, idx), width, member);
                 }
                 fn scales(b: anytype, token: u32, idx: u32, total: f32) void {
-                    b.reg("ctrl_scale", token)[idx] = rmsScale(total, width, 1e-6);
+                    b.regEntry("ctrl_scale", token, which)[idx] = rmsScale(total, width, 1e-6);
                 }
                 fn concat(b: anytype, token: u32, item: u32) void {
-                    b.reg("ctrl_cat", token)[item] = half(b, token, item / width)[item % width] * b.reg("ctrl_scale", token)[item / width];
+                    b.regEntry("ctrl_cat", token, which)[item] = half(b, token, item / width)[item % width] * b.regEntry("ctrl_scale", token, which)[item / width];
                 }
                 fn gatePart(b: anytype, token: u32, idx: u32, member: u32) f32 {
-                    return quant.float.rowPart(f32, b.tensor(tensor ++ "down") + idx * 2 * width, b.reg("ctrl_cat", token), 2 * width, member);
+                    return floatRowPart(b.tensor(tensor ++ "down") + idx * 2 * width, b.regEntry("ctrl_cat", token, which), 2 * width, member);
                 }
                 fn gate(b: anytype, token: u32, idx: u32, total: f32) void {
-                    b.reg("ctrl_gate", token)[idx] = total;
+                    b.regEntry("ctrl_gate", token, which)[idx] = total;
                 }
                 fn gain(b: anytype, token: u32, idx: u32) void {
-                    b.reg("ctrl_gain", token)[idx] = mathx.tanh(quant.float.dotRowFixed(f32, b.tensor(tensor ++ "gain") + idx * dims.ctrl_rank, b.reg("ctrl_gate", token), dims.ctrl_rank));
+                    b.regEntry("ctrl_gain", token, which)[idx] = mathx.tanh(quant.float.dotRowFixedWide(b.tensor(tensor ++ "gain") + idx * dims.ctrl_rank, b.regEntry("ctrl_gate", token, which), dims.ctrl_rank));
                 }
                 fn forget(b: anytype, token: u32, idx: u32) void {
-                    b.reg("ctrl_forget", token)[idx] = mathx.tanh(quant.float.dotRowFixed(f32, b.tensor(tensor ++ "forget") + idx * dims.ctrl_rank, b.reg("ctrl_gate", token), dims.ctrl_rank));
+                    b.regEntry("ctrl_forget", token, which)[idx] = mathx.tanh(quant.float.dotRowFixedWide(b.tensor(tensor ++ "forget") + idx * dims.ctrl_rank, b.regEntry("ctrl_gate", token, which), dims.ctrl_rank));
                 }
                 fn apply(b: anytype, token: u32, idx: u32) void {
                     const input = b.regEntry(source, token, source_entry)[idx];
-                    const kept = input - b.reg("ctrl_forget", token)[idx] * input;
-                    b.regEntry(out, token, out_entry)[idx] = kept + b.reg("ctrl_gain", token)[idx] * b.regEntry("msg", token, which)[idx];
+                    const kept = input - b.regEntry("ctrl_forget", token, which)[idx] * input;
+                    b.regEntry(out, token, out_entry)[idx] = kept + b.regEntry("ctrl_gain", token, which)[idx] * b.regEntry("msg", token, which)[idx];
                 }
             };
             return &.{
@@ -451,6 +483,175 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             };
         }
 
+        // ---- fused: the inputs of attention on a controlled layer ----------
+        //
+        // The messages, the attention mix, the three controllers, the three
+        // norms and the three quantised operands are 37 operations in a row
+        // at level 0. Most of them do not wait for one another: here they are
+        // eight levels, each a phase. The messages and the mix go side by
+        // side, so do the three controllers, and an element-wise operation
+        // is recomputed by whoever needs it instead of being stored by one
+        // kernel and read back by the next. Every value comes out of the
+        // same operations in the same order as at level 0, so the bits are
+        // the same; a kernel costs about 1.8 us before it computes anything
+        // (nsys, 2026-11-23), which is what the levels save.
+
+        /// Controllers of the attention inputs: Q, K and V.
+        const ctl_count = 3;
+        /// States of the attention mix, none on a layer without one.
+        const in_states = if (cfg.res_mix) cfg.depth_before + 1 else 0;
+        const row_share = width / quant.float.row_lanes;
+        const gate_share = 2 * width / quant.float.row_lanes;
+
+        /// State `idx` of the attention mix: the stack, then the stream.
+        inline fn inState(b: anytype, token: u32, idx: u32) @TypeOf(b.reg("cur", token)) {
+            return if (idx < cfg.depth_before) b.regEntry("depth", token, idx) else b.reg("cur", token);
+        }
+
+        /// What controller `ctl` blends its message into.
+        inline fn ctlSource(b: anytype, token: u32, ctl: u32) @TypeOf(b.reg("cur", token)) {
+            return if (cfg.res_mix) b.regEntry("attn_in", token, if (mixes == 3) ctl else 0) else b.reg("cur", token);
+        }
+
+        /// Level 1: the RMS scales of the two banked states and of the mix states.
+        fn inScalesPart(b: anytype, token: u32, row: u32, member: u32) f32 {
+            return squaresPart(if (row < 2) b.regEntry("bank", token, row) else inState(b, token, row - 2), width, member);
+        }
+
+        fn inScalesStore(b: anytype, token: u32, row: u32, total: f32) void {
+            const scale = rmsScale(total, width, 1e-6);
+            if (row < 2) b.reg("msg_scale", token)[row] = scale else b.reg("mix_scale", token)[row - 2] = scale;
+        }
+
+        /// Level 2: the scores of the normalised states against the message
+        /// queries (items 0 to 7) and the mix queries.
+        fn inScoresPart(b: anytype, token: u32, item: u32, member: u32) f32 {
+            const first = member * row_share;
+            if (item < 8) {
+                const state = item % 2;
+                return quant.float.sharePartScaled(b.regEntry("bank", token, state) + first, b.reg("msg_scale", token)[state], b.tensor("loop_msg_query") + (item / 2) * width + first, row_share);
+            }
+            if (!cfg.res_mix) unreachable;
+            const state = (item - 8) % in_states;
+            return quant.float.sharePartScaled(inState(b, token, state) + first, b.reg("mix_scale", token)[state], b.tensor("attn_res_query") + ((item - 8) / in_states) * width + first, row_share);
+        }
+
+        fn inScoresStore(b: anytype, token: u32, item: u32, total: f32) void {
+            if (item < 8) b.reg("msg_score", token)[item] = total * inv_sqrt_width else b.reg("mix_score", token)[item - 8] = total * inv_sqrt_width;
+        }
+
+        /// Level 3: the four messages, then the mixed inputs. Each thread
+        /// works the weights out again: a softmax over two to six scores.
+        fn inCombine(b: anytype, token: u32, item: u32) void {
+            const idx = item % width;
+            if (item < 4 * width) {
+                const which = item / width;
+                const weights = mixSoftmax(2, b.reg("msg_score", token) + which * 2);
+                var acc: f32 = 0;
+                inline for (0..2) |state| acc = @mulAdd(f32, weights[state], b.regEntry("bank", token, state)[idx] * b.reg("msg_scale", token)[state], acc);
+                b.regEntry("msg", token, which)[idx] = acc;
+            } else if (cfg.res_mix) {
+                const which = item / width - 4;
+                const weights = mixSoftmax(in_states, b.reg("mix_score", token) + which * in_states);
+                var acc: f32 = 0;
+                inline for (0..in_states) |state| acc = @mulAdd(f32, weights[state], inState(b, token, state)[idx] * b.reg("mix_scale", token)[state], acc);
+                b.regEntry("attn_in", token, which)[idx] = acc;
+            }
+        }
+
+        /// Level 4: per controller, the RMS scales of its input and of its message.
+        fn inCtlScalesPart(b: anytype, token: u32, row: u32, member: u32) f32 {
+            return squaresPart(if (row % 2 == 0) ctlSource(b, token, row / 2) else b.regEntry("msg", token, row / 2), width, member);
+        }
+
+        fn inCtlScalesStore(b: anytype, token: u32, row: u32, total: f32) void {
+            b.regEntry("ctrl_scale", token, row / 2)[row % 2] = rmsScale(total, width, 1e-6);
+        }
+
+        /// Level 5: the low-rank gates. A lane's share of the concatenated
+        /// operand lies in one half (16 lanes each): the input or the message.
+        fn inGatesPart(b: anytype, token: u32, row: u32, member: u32) f32 {
+            comptime std.debug.assert(width % gate_share == 0);
+            const ctl = row / dims.ctrl_rank;
+            const first = member * gate_share;
+            const half = first / width;
+            const operand = (if (half == 0) ctlSource(b, token, ctl) else b.regEntry("msg", token, ctl)) + (first - half * width);
+            const down = switch (ctl) {
+                inline 0...ctl_count - 1 => |which| b.tensor("loop_" ++ target_names[which] ++ "_ctrl_down"),
+                else => unreachable,
+            };
+            return quant.float.sharePartScaled(operand, b.regEntry("ctrl_scale", token, ctl)[half], down + (row % dims.ctrl_rank) * 2 * width + first, gate_share);
+        }
+
+        fn inGatesStore(b: anytype, token: u32, row: u32, total: f32) void {
+            b.regEntry("ctrl_gate", token, row / dims.ctrl_rank)[row % dims.ctrl_rank] = total;
+        }
+
+        /// Level 6: gain, forget and the blend, per element.
+        fn inBlend(b: anytype, token: u32, item: u32) void {
+            const ctl = item / width;
+            const idx = item % width;
+            const gate = b.regEntry("ctrl_gate", token, ctl);
+            switch (ctl) {
+                inline 0...ctl_count - 1 => |which| {
+                    const tensor = "loop_" ++ target_names[which] ++ "_ctrl_";
+                    const gain = mathx.tanh(quant.float.dotRowFixedWide(b.tensor(tensor ++ "gain") + idx * dims.ctrl_rank, gate, dims.ctrl_rank));
+                    const forget = mathx.tanh(quant.float.dotRowFixedWide(b.tensor(tensor ++ "forget") + idx * dims.ctrl_rank, gate, dims.ctrl_rank));
+                    const input = ctlSource(b, token, ctl)[idx];
+                    const kept = input - forget * input;
+                    b.regEntry("attn_ctl", token, ctl)[idx] = kept + gain * b.regEntry("msg", token, ctl)[idx];
+                },
+                else => unreachable,
+            }
+        }
+
+        /// Level 7: the scale of each controlled input's norm.
+        fn inNormPart(b: anytype, token: u32, ctl: u32, member: u32) f32 {
+            return squaresPart(b.regEntry("attn_ctl", token, ctl), width, member);
+        }
+
+        fn inNormStore(b: anytype, token: u32, ctl: u32, total: f32) void {
+            b.reg("norm_scale", token)[ctl] = rmsScale(total, width, dims.norm_eps);
+        }
+
+        /// Level 8: the weighted norm and the 16-bit operand, one sub-block
+        /// of 16 elements per thread. The unweighted norm, which only the
+        /// reference dumps name, is not stored.
+        fn inOperand(b: anytype, token: u32, item: u32) void {
+            const sub_elems = quant.act.sub_elems;
+            const subs = width / sub_elems;
+            const ctl = item / subs;
+            const sub = item % subs;
+            const scale = b.reg("norm_scale", token)[ctl];
+            const source = b.regEntry("attn_ctl", token, ctl) + sub * sub_elems;
+            const out = b.regEntry("attn_x", token, ctl) + sub * sub_elems;
+            switch (ctl) {
+                inline 0...ctl_count - 1 => |which| {
+                    const weight = b.tensor(if (global) "attn_" ++ target_names[which] ++ "_inp_norm" else "attn_norm") + sub * sub_elems;
+                    inline for (0..sub_elems) |idx| out[idx] = (source[idx] * scale) * weight[idx];
+                },
+                else => unreachable,
+            }
+            quant.act.quantizeSub(
+                quant.rows.act_order,
+                out,
+                entryAs(u32, b, attn_operand.words, token, ctl) + sub * quant.act.words,
+                &b.regEntry(attn_operand.scales, token, ctl)[sub],
+                &entryAs(i32, b, attn_operand.sums, token, ctl)[sub],
+            );
+        }
+
+        const controlled_inputs: []const desc.Phase = &.{
+            byWarp("loop_in_scales", 2 + in_states, null, inScalesPart, inScalesStore),
+            byWarp("loop_in_scores", 8 + (if (cfg.res_mix) mixes * in_states else 0), null, inScoresPart, inScoresStore),
+            each("loop_in_mix", (4 + (if (cfg.res_mix) mixes else 0)) * width, null, inCombine),
+            byWarp("loop_in_ctrl_scales", 2 * ctl_count, null, inCtlScalesPart, inCtlScalesStore),
+            alone(byWarp("loop_in_ctrl_gates", ctl_count * dims.ctrl_rank, null, inGatesPart, inGatesStore)),
+            alone(each("loop_in_ctrl", ctl_count * width, null, inBlend)),
+            byWarp("loop_in_norm_scales", ctl_count, null, inNormPart, inNormStore),
+            each("loop_in_x", ctl_count * (width / quant.act.sub_elems), null, inOperand),
+        };
+
         // ---- weighted RMS norm ---------------------------------------------
 
         /// `normed = source / rms(source)`, then `out = normed * weight`. The
@@ -461,10 +662,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     return squaresPart(b.regEntry(source, token, source_entry), width, member);
                 }
                 fn scale(b: anytype, token: u32, _: u32, total: f32) void {
-                    b.reg("norm_scale", token)[0] = rmsScale(total, width, dims.norm_eps);
+                    b.reg("norm_scale", token)[out_entry] = rmsScale(total, width, dims.norm_eps);
                 }
                 fn apply(b: anytype, token: u32, idx: u32) void {
-                    const value = b.regEntry(source, token, source_entry)[idx] * b.reg("norm_scale", token)[0];
+                    const value = b.regEntry(source, token, source_entry)[idx] * b.reg("norm_scale", token)[out_entry];
                     b.regEntry(normed, token, normed_entry)[idx] = value;
                     b.regEntry(out, token, out_entry)[idx] = value * b.tensor(weight)[idx];
                 }
@@ -510,10 +711,16 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const attn_operand: Operand = .{ .words = "attn_xq", .scales = "attn_xs", .sums = "attn_xn" };
         const gated_operand: Operand = .{ .words = "attn_gq", .scales = "attn_gs", .sums = "attn_gn" };
 
+        /// The inputs of attention as 16-bit operands.
+        const attn_quantised: []const desc.Phase = blk: {
+            var phases: []const desc.Phase = &.{};
+            for (0..inputs) |which| phases = phases ++ [_]desc.Phase{quantise("attn_x_quantised", "attn_x", which, width, attn_operand, which)};
+            break :blk phases;
+        };
+
         const attention: []const desc.Phase = blk: {
             if (span % max_block != 0 or key_chunk % quant.float.row_lanes != 0) @compileError("a window or a context must be a multiple of 32 keys");
             var phases: []const desc.Phase = &.{};
-            for (0..inputs) |which| phases = phases ++ [_]desc.Phase{quantise("attn_x_quantised", "attn_x", which, width, attn_operand, which)};
             phases = phases ++ [_]desc.Phase{
                 gemv("attn_q_raw", "attn_q", q_width, width, attn_operand, 0, "q_raw"),
                 gemv("attn_k_raw", "attn_k", kv_width, width, attn_operand, k_input, "k_raw"),
@@ -987,12 +1194,18 @@ pub fn registers(comptime dims: family.Dims, comptime extent: u32, comptime span
         .{ .name = "prelude", .width = width },
         .{ .name = "bank", .width = width, .depth = 2 },
         .{ .name = "msg", .width = width, .depth = 4 },
-        .{ .name = "ctrl_scale", .width = 2 },
-        .{ .name = "ctrl_cat", .width = 2 * width },
-        .{ .name = "ctrl_gate", .width = dims.ctrl_rank },
-        .{ .name = "ctrl_gain", .width = width },
-        .{ .name = "ctrl_forget", .width = width },
-        .{ .name = "norm_scale", .width = 1 },
+        .{ .name = "msg_scale", .width = 2 },
+        .{ .name = "msg_states", .width = width, .depth = 2 },
+        .{ .name = "msg_score", .width = 8 },
+        .{ .name = "msg_w", .width = 8 },
+        // One entry per controller: the three of attention are independent.
+        .{ .name = "ctrl_scale", .width = 2, .depth = 4 },
+        .{ .name = "ctrl_cat", .width = 2 * width, .depth = 4 },
+        .{ .name = "ctrl_gate", .width = dims.ctrl_rank, .depth = 4 },
+        .{ .name = "ctrl_gain", .width = width, .depth = 4 },
+        .{ .name = "ctrl_forget", .width = width, .depth = 4 },
+        // One per attention input.
+        .{ .name = "norm_scale", .width = 4 },
         .{ .name = "mix_scale", .width = depth + 1 },
         .{ .name = "mix_states", .width = width, .depth = depth + 1 },
         // Up to three queries on `depth + 1` states, or four on two.

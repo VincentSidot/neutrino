@@ -38,6 +38,82 @@ pub inline fn rowPart(comptime Weight: type, row: anytype, x: anytype, len: u32,
     return acc;
 }
 
+/// Four consecutive F32 from `ptr + idx`, which must be aligned on 16 bytes:
+/// one 128-bit load.
+inline fn quad(ptr: anytype, idx: u32) @Vector(4, f32) {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const Wide = *align(16) addrspace(info.attrs.@"addrspace" orelse .generic) const @Vector(4, f32);
+    return @as(Wide, @ptrCast(@alignCast(ptr + idx))).*;
+}
+
+/// `rowPart` for F32 operands that start on a 16-byte boundary and a length
+/// whose shares are whole groups of four: the elements arrive four per load,
+/// and are added in the same order, hence the same bits. A device thread
+/// waits for each of its loads in turn, about 20 ns each: a share of 144
+/// elements read one by one from two operands made a controller gate 12 us
+/// long (nsys, 2026-11-23).
+pub inline fn rowPartWide(row: anytype, x: anytype, comptime len: u32, member: u32) f32 {
+    comptime std.debug.assert(len % (4 * row_lanes) == 0);
+    const share = len / row_lanes;
+    const first = member * share;
+    var acc: f32 = 0;
+    var idx: u32 = 0;
+    while (idx < share) : (idx += 4) {
+        const weights = quad(row, first + idx);
+        const values = quad(x, first + idx);
+        inline for (0..4) |lane| acc = @mulAdd(f32, weights[lane], values[lane], acc);
+    }
+    return acc;
+}
+
+/// A lane's share of a product whose first operand is scaled on the way:
+/// `sum of (a[i] * a_scale) * b[i]` over `share` elements from the two
+/// pointers, which are 16-byte aligned. What `rowPartWide` gives when the
+/// scaled operand has been stored first: the same operations in the same
+/// order, without the trip through memory.
+pub inline fn sharePartScaled(a: anytype, a_scale: f32, b: anytype, comptime share: u32) f32 {
+    comptime std.debug.assert(share % 4 == 0);
+    const factor: @Vector(4, f32) = @splat(a_scale);
+    var acc: f32 = 0;
+    var idx: u32 = 0;
+    while (idx < share) : (idx += 4) {
+        const scaled = quad(a, idx) * factor;
+        const other = quad(b, idx);
+        inline for (0..4) |lane| acc = @mulAdd(f32, scaled[lane], other[lane], acc);
+    }
+    return acc;
+}
+
+/// Whether `rowPartWide` and `dotRowFixedWide` take rows of `len` elements.
+pub fn wideFits(comptime len: u32) bool {
+    return len % (4 * row_lanes) == 0;
+}
+
+/// `dotRowFixed` for F32 operands that start on a 16-byte boundary and a
+/// length that is a multiple of four: four elements per load, each added to
+/// the partial sum of the lane it belongs to, in order. Same bits.
+pub inline fn dotRowFixedWide(row: anytype, x: anytype, comptime len: u32) f32 {
+    comptime std.debug.assert(len % 4 == 0);
+    var parts: [row_lanes]f32 = @splat(0);
+    inline for (0..len / 4) |four| {
+        const weights = quad(row, four * 4);
+        const values = quad(x, four * 4);
+        inline for (0..4) |offset| {
+            const member = comptime laneOf(four * 4 + offset, len);
+            parts[member] = @mulAdd(f32, weights[offset], values[offset], parts[member]);
+        }
+    }
+    return group.sumUnrolled(row_lanes, parts);
+}
+
+/// The lane whose share holds element `idx` of a row of `len`.
+fn laneOf(comptime idx: u32, comptime len: u32) u32 {
+    for (0..row_lanes) |member| {
+        if (idx >= member * len / row_lanes and idx < (member + 1) * len / row_lanes) return member;
+    }
+    unreachable;
+}
+
 /// Dot product of `row` and `x`: the butterfly sum of the lanes' parts.
 pub inline fn dotRow(comptime Weight: type, row: anytype, x: anytype, len: u32) f32 {
     var parts: [row_lanes]f32 = undefined;
@@ -94,6 +170,37 @@ test "dotRowFixed leaves the bits of dotRow" {
                 try std.testing.expectEqual(@as(u32, @bitCast(rowPart(f16, half_ptr, x_ptr, len, lane))), @as(u32, @bitCast(rowPartFixed(f16, half_ptr, x_ptr, len, lane))));
             }
         }
+    }
+}
+
+test "the wide row products leave the bits of the narrow ones" {
+    @setEvalBranchQuota(100_000);
+    var prng: std.Random.DefaultPrng = .init(13);
+    const random = prng.random();
+    inline for (.{ 128, 256, 2304 }) |len| {
+        var row: [len]f32 align(16) = undefined;
+        var x: [len]f32 align(16) = undefined;
+        for (&row, &x) |*weight, *value| {
+            weight.* = random.floatNorm(f32);
+            value.* = random.floatNorm(f32) * 100;
+        }
+        const row_ptr: [*]align(16) const f32 = &row;
+        const x_ptr: [*]align(16) const f32 = &x;
+        for (0..row_lanes) |member| {
+            const lane: u32 = @intCast(member);
+            try std.testing.expectEqual(@as(u32, @bitCast(rowPart(f32, row_ptr, x_ptr, len, lane))), @as(u32, @bitCast(rowPartWide(row_ptr, x_ptr, len, lane))));
+        }
+    }
+    inline for (.{ 16, 64, 128, 100 }) |len| {
+        var row: [len]f32 align(16) = undefined;
+        var x: [len]f32 align(16) = undefined;
+        for (&row, &x) |*weight, *value| {
+            weight.* = random.floatNorm(f32);
+            value.* = random.floatNorm(f32) * 100;
+        }
+        const row_ptr: [*]align(16) const f32 = &row;
+        const x_ptr: [*]align(16) const f32 = &x;
+        try std.testing.expectEqual(@as(u32, @bitCast(dotRow(f32, row_ptr, x_ptr, len))), @as(u32, @bitCast(dotRowFixedWide(row_ptr, x_ptr, len))));
     }
 }
 

@@ -155,8 +155,9 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 
         /// Level 0.
         pub const ops: []const desc.Phase = layer.Ops(cfg).list;
-        /// Level 1: the small operations packed in sequences.
-        pub const phases: []const desc.Phase = desc.pack(ops);
+        /// Level 1: sequences of small operations, and on a controlled
+        /// layer the inputs of attention fused by hand.
+        pub const phases: []const desc.Phase = layer.Ops(cfg).fused;
 
         /// Registers read before being written.
         pub const reads: []const []const u8 = base_reads ++ (if (cfg.control) bank_read else no_names);

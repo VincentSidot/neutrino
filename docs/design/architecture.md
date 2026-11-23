@@ -1588,3 +1588,60 @@ budget (about 0.76).
    bits. They are 5.0 ms per token with the head.
 2. Expert products: what does not change in the loop out of it, wider loads
    of the codes, the scale word once per four sub-blocks. 3.6 ms.
+
+## 22. Step 6: the weight kernels issue their loads together (2026-11-23)
+
+Working tree on `9256a64`. SM clock 1935 to 1947 MHz, 65 to 67 °C.
+
+§21 read the dense products as held by the cache lines of their operand.
+Tested in two steps, each traced with nsys on the decode of 1100 tokens:
+
+| Per kernel, µs | §21 | operand in shared memory | + weight loads issued together |
+|---|---|---|---|
+| `attn_q_raw` | 18.6 | 18.4 | 14.4 |
+| `attn_gate_logit` | 19.3 | 21.2 | 14.2 |
+| `attn_proj` | 20.5 | 20.2 | 17.3 |
+| `attn_k_raw` / `attn_v_raw` / `attn_r_raw` | 7.5 / 6.9 / 5.0 | 8.8 / 8.2 / 8.3 | 8.0 / 8.8 / 7.0 |
+| `head_logits` | 1202 | 1053 | 727 |
+
+- **The operand was not what held them.** Copied once per CTA to shared
+  memory (`moe.stageOperand`, as the experts have it), it left the three
+  large products where they were, gave the head 12 %, and cost the small
+  ones 1 to 3 µs for the copy and its barrier. The reading of §21 was wrong
+  for the large layer products.
+- **The order of the loads was.** `quant.rows.rowPart` now loads the 16
+  weights of every sub-block of a lane's share first, one 128-bit load each
+  where rows start on 16-byte boundaries, and their scales, then computes.
+  Interleaved with the sums they were seven waits per four sub-blocks, on a
+  row that comes from DRAM. In the SASS `attn_q_raw` goes from 400 to 296
+  instructions, and a lane from 56 or 70 global loads to 10 (5 `LDG.E.128`,
+  5 `LDG.E.U16`), the operand in 10 `LDS.128` and 5 `LDS`. The head reads
+  576 MB in 727 µs: 85 % of the bandwidth. `attn_q_raw` is at 56 %.
+- Kept from the first step: the copy of the operand for matrices of at
+  least 2000 rows (`dense_stage_min_rows`); the small ones read it from
+  global memory as before.
+- The same order of loads in `quant.nvfp4.rowPart` (the words of the share,
+  then the scales they point at, then the sums) gives the expert products
+  little: `gate_up` 46.3 to 43.0 µs, `down` unchanged. They are not held by
+  the same thing.
+
+Same bits throughout: fingerprints identical on p1 and on 1100 and 2048
+tokens of long1; fused plan and level 0 identical at the context edges, with
+the same hashes as before the change; GPU and CPU twin bit-identical at
+level 0 on p1 and at the edges. A safety-checked unit test caught two
+integer overflows of the kind noted in AGENTS.md (`sub % 4`, and `@min` with
+a comptime bound, each multiplied afterwards) before any kernel ran.
+
+| | §21 | now |
+|---|---|---|
+| kernel time per token in the trace | 15.0 ms | 13.8 ms |
+| decode of 1100 tokens of long1 | 15.3 to 15.5 ms per token | 13.7 to 14.0 ms (71 to 73 tok/s) |
+| decode of 2048 tokens of long1 | 15.8 ms (63.2 tok/s) | 14.75 ms (67.8 tok/s) |
+
+Two traces of the same code differ by about 1.5 µs on a kernel of 15
+(`attn_scores`, untouched, read 18.1 then 15.9 µs): only the large effects
+above are established; the small products and the expert figures are within
+that noise.
+
+Where the 13.8 ms are now: expert products 3.4, dense products of attention
+3.3, the head 0.75, scores and values 1.2; the levels of the layer about 5.

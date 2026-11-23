@@ -60,6 +60,9 @@ errors are reported, the commit goes through) then `zig build test` (blocking).
 Enable it once per clone with `git config core.hooksPath .githooks`; it uses
 `zig` from PATH, or `$ZIG` if set. Run `zig build fmt` before committing.
 
+The harnesses embed kernels assembled by `ptxas` when it is installed
+(`-Dcubin=false` embeds PTX for the driver to JIT at first load instead).
+
 CUDA tools (toolkit 13.4 in `/opt/cuda/bin`, profilers in `/usr/bin`):
 `ptxas`, `cuobjdump -sass`, `nvdisasm`, `compute-sanitizer`, `nsys`, `ncu`.
 

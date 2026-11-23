@@ -1444,3 +1444,48 @@ attention output to the router (2.3 ms) and for the one from the
 projections to the scores (1.9 ms); the gate with its row brought into
 shared memory by the whole CTA; wide loads in the kernels that read the
 quantised weights, which are 10 ms and were not looked at with this model.
+
+## 20. Build times (2026-11-23)
+
+A change to a kernel had come to cost 8 to 10 minutes before its first number,
+and a commit about 5. Measured step by step (`zig build --summary all`, a
+weights path that does not exist so that nothing runs; 16 cores):
+
+| | before | after |
+|---|---|---|
+| Kernels of the whole model, Zig to PTX | 49 s, one module on one core | 16 to 20 s, 8 modules side by side |
+| PTX to machine code | 33 to 35 s of driver JIT at the first load | `ptxas` 4 to 6 s per module, side by side; nothing at load |
+| Harness of the whole model, GPU alone | 60 s | 31 s |
+| Same with `-Dref-model-profile` | 508 s | 33 s |
+| Same with the CPU twin | 261 s | 229 s |
+| `zig build test`, kernels in cache | about 4.5 min | 28 to 36 s |
+| From a kernel edit to the first token of a GPU run | about 145 s | about 55 s |
+
+Where the time was, and what changed:
+
+- **Semantic analysis is not the cost**: 9 to 10 s for the kernels or for
+  the harness, comptime evaluation of the model included. The rest is LLVM
+  on one core.
+- **The host unrolled the plan.** `inline for` over the 3837 launches of a
+  token step made one specialised call per launch, in the engine and again
+  in the profile (which also compared operation names at comptime). The
+  host now walks tables in loops: `Layout.kernel_info` holds what a launch
+  needs as run-time data, the plan was already a constant slice.
+- **One module for 2475 kernels.** The set of a model can be cut in parts
+  (`kernel_options.part`, kernel `index % parts`): the build compiles and
+  assembles them side by side, and the engine loads several images.
+- **Cubins.** A harness embeds the modules assembled by `ptxas` when the
+  toolkit is installed (`-Dcubin`, choice 8 of §8), PTX otherwise. Same
+  fingerprints either way, and the same speed in a pair alternated twice:
+  17.32 and 17.39 ms per token against 17.18 and 17.33 (decode of 1100
+  tokens, fused plan, 64 to 67 °C, 1938 to 1948 MHz).
+- **The unit tests no longer build the harness of the whole model with its
+  twin**: they build it on the first layer (23 s), and still compile and
+  assemble every kernel of the whole model. What a commit no longer checks
+  is that the branches of the harness that only exist for the whole model
+  with the twin compile; `zig build test-inkling` does.
+
+Not done: the twin of the whole model is still 229 s to build (one host
+function per kernel, optimised with safety checks), needed only for a
+validation against the twin; and the harness is rebuilt whenever a kernel
+source changes, because it imports the model description (31 s).

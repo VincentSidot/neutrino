@@ -534,20 +534,21 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 each("Rcur", rel_width, tap("Rcur"), rClipped),
                 each("attn_kv_store", kv_width, null, kvStore),
                 each("attn_rel_table", (extent + 1) * dims.n_head, null, relTable),
-                each("attn_scores", dims.n_head * span, null, scores),
+                byWarp("attn_scores", dims.n_head * span, null, scorePart, scoreStore),
                 each("attn_block_max", dims.n_head * key_blocks, null, blockMax),
                 each("attn_max", dims.n_head, null, scoreMax),
                 each("attn_terms", dims.n_head * span, null, keyTerms),
             };
-            // One chunk of keys: the sums are complete as they come out.
+            // One chunk of keys: its sum is the denominator as it comes out.
             phases = phases ++ if (key_chunks == 1) [_]desc.Phase{
                 byWarp("attn_sum", dims.n_head, null, termsPart, termsStore),
-                byWarp("kqv_out", q_width, tap("kqv_out"), valuesPart, valuesStore),
             } else [_]desc.Phase{
                 byWarp("attn_chunk_sums", dims.n_head * key_chunks, null, termsPart, termsStore),
                 each("attn_sum", dims.n_head, null, termsTotal),
-                byWarp("attn_chunk_values", q_width * key_chunks, null, valuesPart, valuesStore),
-                each("kqv_out", q_width, tap("kqv_out"), valuesTotal),
+            };
+            phases = phases ++ [_]desc.Phase{
+                each("attn_value_parts", key_chunks * dims.n_kv_head * quant.float.row_lanes * head_dim, null, valueParts),
+                each("kqv_out", q_width, tap("kqv_out"), valuesOut),
             };
             phases = phases ++ [_]desc.Phase{
                 each("attn_gated", q_width, null, gated),
@@ -681,28 +682,40 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             b.reg("rel_table", token)[item] = acc - b.reg("sink", token)[head];
         }
 
-        /// Score of the key at distance `age` for query head `head`. Visible
-        /// keys are the positions `pos - age` for `age` up to
-        /// `min(pos, span - 1)`.
-        fn scores(b: anytype, token: u32, item: u32) void {
+        /// What a lane adds to the product of the key at distance `age` and
+        /// the query of head `head`. Visible keys are the positions
+        /// `pos - age` for `age` up to `min(pos, span - 1)`. A warp per key:
+        /// its lanes read the key's elements side by side. With a thread per
+        /// key, the 32 lanes of a warp each walked another cell of the cache
+        /// (35 us per layer visit at context 1024, 2026-11-23).
+        fn scorePart(b: anytype, token: u32, item: u32, member: u32) f32 {
             const head = item / span;
             const age = item % span;
             const pos = b.step().pos + token;
-            if (age > pos) return;
+            if (age > pos) return 0;
             const key = keys(b, pos - age) + (head / heads_per_kv) * head_dim;
-            const dot = quant.float.dotRowFixed(KvElem, key, b.reg("Qcur", token) + head * head_dim, head_dim);
+            return quant.float.rowPartFixed(KvElem, key, b.reg("Qcur", token) + head * head_dim, head_dim, member);
+        }
+
+        /// The score: the product scaled, plus the bias of the distance.
+        fn scoreStore(b: anytype, token: u32, item: u32, dot: f32) void {
+            const head = item / span;
+            const age = item % span;
+            if (age > b.step().pos + token) return;
             b.reg("attn_score", token)[item] = @mulAdd(f32, dot, attn_scale, b.reg("rel_table", token)[@as(u32, @min(age, extent)) * dims.n_head + head]);
         }
 
         // The sums over the keys of a head (the softmax denominator, the
         // weighted sum of values) are defined for threads that share them, as
         // the row products are. The keys are cut in chunks of `key_chunk`
-        // ages; a chunk is shared by the 32 lanes of a warp, lane `m` taking
-        // the `key_share` consecutive ages from `m * key_share` and adding
-        // their terms from the newest; the lanes are added in butterfly order
-        // and the chunks one after the other from the newest. A window is one
+        // ages; a chunk is shared by 32 lanes, lane `m` taking the
+        // `key_share` consecutive ages from `m * key_share` and adding their
+        // terms from the newest; the lanes are added in butterfly order and
+        // the chunks one after the other from the newest. A window is one
         // chunk. Summed by a single thread, the 1024 keys of a window took
         // 170 us for the denominators and 55 us for the values (2026-11-22).
+        // The lanes are those of a warp for the denominators; for the values
+        // each lane is a kernel item of its own (`valueParts`).
 
         /// Ages one warp sums.
         const key_chunk = keyChunk(span);
@@ -786,36 +799,58 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             stat[1] = 1.0 / (sum + mathx.exp(-stat[0]));
         }
 
-        /// What a lane adds to one output element for one chunk of keys: the
-        /// values of its keys times their unnormalised weights.
-        fn valuesPart(b: anytype, token: u32, item: u32, member: u32) f32 {
-            const idx = item % q_width;
-            const head = idx / head_dim;
+        /// What lane `member` of a chunk adds to the output elements that
+        /// read column `dim` of one KV head: the values of its keys times
+        /// their unnormalised weights, for each head of the group, added from
+        /// the newest. The item is (chunk, KV head, lane, column), so the
+        /// threads of a warp read 32 neighbouring columns of the same cell;
+        /// the lanes of the definition are apart in separate items, and their
+        /// parts wait in a register for `valuesOut`. When a warp was the 32
+        /// lanes, each of its loads touched 32 cells (47 us per layer visit
+        /// at context 1024, 2026-11-23).
+        fn valueParts(b: anytype, token: u32, item: u32) void {
+            const lanes = quant.float.row_lanes;
+            const dim = item % head_dim;
+            const member = item / head_dim % lanes;
+            const kv_head = item / (head_dim * lanes) % dims.n_kv_head;
+            const chunk = item / (head_dim * lanes * dims.n_kv_head);
             const pos = b.step().pos + token;
-            const ages = laneAges(item / q_width, member, visibleAt(pos));
-            const column = (head / heads_per_kv) * head_dim + idx % head_dim;
-            const row = b.reg("attn_w", token) + head * span;
-            var acc: f32 = 0;
+            const visible = visibleAt(pos);
+            // `valuesOut` does not read a chunk without a visible key.
+            if (chunk * key_chunk >= visible) return;
+            const ages = laneAges(chunk, member, visible);
+            const first_head = kv_head * heads_per_kv;
+            const column = kv_head * head_dim + dim;
+            const weights = b.reg("attn_w", token) + first_head * span;
+            var acc: [heads_per_kv]f32 = @splat(0);
             var age = ages.first;
-            while (age < ages.end) : (age += 1) acc = @mulAdd(f32, row[age], @as(f32, values(b, pos - age)[column]), acc);
-            return acc;
-        }
-
-        /// With one chunk the element is complete once normalised.
-        fn valuesStore(b: anytype, token: u32, item: u32, total: f32) void {
-            if (key_chunks == 1) {
-                b.reg("kqv_out", token)[item] = total * b.reg("attn_stat", token)[2 * (item / head_dim) + 1];
-            } else {
-                b.reg("kqv_part", token)[item] = total;
+            while (age < ages.end) : (age += 1) {
+                const value: f32 = values(b, pos - age)[column];
+                inline for (&acc, 0..) |*sum, sub| sum.* = @mulAdd(f32, weights[sub * span + age], value, sum.*);
             }
+            const out = b.reg("kqv_part", token) + ((chunk * dims.n_head + first_head) * lanes + member) * head_dim + dim;
+            inline for (acc, 0..) |sum, sub| out[sub * lanes * head_dim] = sum;
         }
 
-        /// One output element from its chunk sums, then normalised.
-        fn valuesTotal(b: anytype, token: u32, idx: u32) void {
-            const parts = b.reg("kqv_part", token);
-            var sum: f32 = parts[idx];
-            inline for (1..key_chunks) |chunk| sum += parts[chunk * q_width + idx];
-            b.reg("kqv_out", token)[idx] = sum * b.reg("attn_stat", token)[2 * (idx / head_dim) + 1];
+        /// One output element: the parts of each chunk added in butterfly
+        /// order, the chunks one after the other from the newest, then
+        /// normalised. A chunk without a visible key would add zero, which
+        /// changes nothing (no part is ever -0: they start from +0).
+        fn valuesOut(b: anytype, token: u32, idx: u32) void {
+            const lanes = quant.float.row_lanes;
+            const head = idx / head_dim;
+            const visible = visibleAt(b.step().pos + token);
+            var sum: f32 = undefined;
+            inline for (0..key_chunks) |chunk| {
+                if (chunk == 0 or chunk * key_chunk < visible) {
+                    const column = b.reg("kqv_part", token) + (chunk * dims.n_head + head) * lanes * head_dim + idx % head_dim;
+                    var parts: [lanes]f32 = undefined;
+                    inline for (&parts, 0..) |*part, member| part.* = column[member * head_dim];
+                    const total = quant.group.sumUnrolled(lanes, parts);
+                    sum = if (chunk == 0) total else sum + total;
+                }
+            }
+            b.reg("kqv_out", token)[idx] = sum * b.reg("attn_stat", token)[2 * head + 1];
         }
 
         fn gated(b: anytype, token: u32, idx: u32) void {
@@ -989,7 +1024,7 @@ pub fn registers(comptime dims: family.Dims, comptime extent: u32, comptime span
         .{ .name = "attn_bmax", .width = dims.n_head * keyBlocks(span) },
         .{ .name = "attn_stat", .width = 2 * dims.n_head },
         .{ .name = "attn_sum", .width = dims.n_head * keyChunks(span) },
-        .{ .name = "kqv_part", .width = keyChunks(span) * q_width },
+        .{ .name = "kqv_part", .width = keyChunks(span) * quant.float.row_lanes * q_width },
         .{ .name = "attn_w", .width = dims.n_head * span },
         .{ .name = "kqv_out", .width = q_width },
         .{ .name = "attn_gated", .width = q_width },

@@ -45,13 +45,21 @@ pub inline fn dotRow(comptime Weight: type, row: anytype, x: anytype, len: u32) 
     return group.sum(row_lanes, &parts);
 }
 
+/// `rowPart` for a length known at comptime that the lanes divide: the share
+/// is spelled out, so its loads are issued together instead of one per turn
+/// of a loop. Same operations in the same order, hence the same bits.
+pub inline fn rowPartFixed(comptime Weight: type, row: anytype, x: anytype, comptime len: u32, member: u32) f32 {
+    comptime std.debug.assert(len % row_lanes == 0);
+    const share = len / row_lanes;
+    var acc: f32 = 0;
+    inline for (0..share) |offset| acc = @mulAdd(f32, widen(Weight, row[member * share + offset]), x[member * share + offset], acc);
+    return acc;
+}
+
 /// `dotRow` for a length known at comptime, with every loop unrolled and the
-/// butterfly reduced to the additions that reach lane 0: the same operations
-/// in the same order, hence the same bits. For a single device thread that
-/// computes a whole short row: with loops, the 32 partial sums live in local
-/// memory (the attention scores spent 1700 of their 2500 instructions on
-/// local loads and stores, SASS of 2026-11-22); unrolled, they stay in
-/// registers.
+/// butterfly reduced to the additions that reach lane 0
+/// (`group.sumUnrolled`): the same operations in the same order, hence the
+/// same bits. For a single device thread that computes a whole short row.
 pub inline fn dotRowFixed(comptime Weight: type, row: anytype, x: anytype, comptime len: u32) f32 {
     var parts: [row_lanes]f32 = undefined;
     inline for (0..row_lanes) |member| {
@@ -59,12 +67,7 @@ pub inline fn dotRowFixed(comptime Weight: type, row: anytype, x: anytype, compt
         inline for (member * len / row_lanes..(member + 1) * len / row_lanes) |idx| acc = @mulAdd(f32, widen(Weight, row[idx]), x[idx], acc);
         parts[member] = acc;
     }
-    comptime var step: usize = 1;
-    inline while (step < row_lanes) : (step *= 2) {
-        comptime var lane: usize = 0;
-        inline while (lane < row_lanes) : (lane += 2 * step) parts[lane] = parts[lane] + parts[lane ^ step];
-    }
-    return parts[0];
+    return group.sumUnrolled(row_lanes, parts);
 }
 
 test "dotRowFixed leaves the bits of dotRow" {
@@ -85,6 +88,12 @@ test "dotRowFixed leaves the bits of dotRow" {
         const x_ptr: [*]const f32 = &x;
         try std.testing.expectEqual(@as(u32, @bitCast(dotRow(f32, row_ptr, x_ptr, len))), @as(u32, @bitCast(dotRowFixed(f32, row_ptr, x_ptr, len))));
         try std.testing.expectEqual(@as(u32, @bitCast(dotRow(f16, half_ptr, x_ptr, len))), @as(u32, @bitCast(dotRowFixed(f16, half_ptr, x_ptr, len))));
+        if (len % row_lanes == 0) {
+            for (0..row_lanes) |member| {
+                const lane: u32 = @intCast(member);
+                try std.testing.expectEqual(@as(u32, @bitCast(rowPart(f16, half_ptr, x_ptr, len, lane))), @as(u32, @bitCast(rowPartFixed(f16, half_ptr, x_ptr, len, lane))));
+            }
+        }
     }
 }
 

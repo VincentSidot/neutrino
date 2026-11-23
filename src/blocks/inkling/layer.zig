@@ -61,10 +61,7 @@ fn byWarp(comptime name: []const u8, comptime count: u32, comptime output: ?desc
     };
     return .{
         .name = name,
-        // One warp per CTA until there are two CTAs per SM, then up to 16:
-        // 64 rows of 4608 in 4 CTAs took 44 us, the 4 SMs that ran them being
-        // the limit (2026-11-22).
-        .lanes = quant.float.row_lanes * @as(u32, std.math.clamp((count + 163) / 164, 1, 16)),
+        .lanes = quant.float.row_lanes * warpsPerCta(count),
         .width = quant.float.row_lanes,
         .items = impl.items,
         .part = impl.partOf,
@@ -128,15 +125,6 @@ inline fn clipFactor(squares: f32, comptime threshold: f32) f32 {
     return @min(@max(threshold / norm, 0.0), 1.0);
 }
 
-/// What lane `member` contributes to row `row` of a dense quantised matrix
-/// times a 16-bit operand. `elems` is the row length.
-inline fn denseRowPart(b: anytype, comptime field: []const u8, row: u32, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
-    const layout = comptime @TypeOf(b).format(field).deviceLayout();
-    if (layout == .verbatim) @compileError("no dense kernel for " ++ @tagName(@TypeOf(b).format(field)) ++ " (" ++ field ++ ")");
-    const bytes = b.tensor(field) + @as(u64, row) * comptime layout.rowBytes(elems);
-    return quant.rows.rowPart(layout, bytes, elems, acts, act_scales, act_sums, member);
-}
-
 /// A 16-bit operand in three registers: 8 words, a scale and an integer sum
 /// per 16-element sub-block. The registers may hold several operands, one per
 /// entry.
@@ -169,17 +157,62 @@ fn quantise(comptime name: []const u8, comptime source: []const u8, comptime sou
     return each(name, subs, null, impl.body);
 }
 
+/// Warps per CTA of a phase of `count` rows, one warp each: one until there
+/// are two CTAs per SM, then up to 16. 64 rows of 4608 in 4 CTAs took 44 us,
+/// the 4 SMs that ran them being the limit (2026-11-22).
+fn warpsPerCta(comptime count: u32) u32 {
+    return std.math.clamp((count + 163) / 164, 1, 16);
+}
+
+/// Rows from which a dense product copies its operand to the scratch memory
+/// of each CTA. Below, the copy and its barrier cost more than they save.
+const dense_stage_min_rows = 2000;
+
 /// A dense quantised matrix times a 16-bit operand: one warp per output row.
+/// On a large matrix the operand is copied once per CTA to its scratch
+/// memory (`moe.stageOperand`). A CTA holds rows of one token only: the row
+/// count is padded to whole CTAs with rows that compute nothing.
 fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime operand: Operand, comptime entry: u32, comptime out: []const u8) desc.Phase {
+    const subs = elems / quant.act.sub_elems;
+    const per_cta = warpsPerCta(rows);
+    const padded = (rows + per_cta - 1) / per_cta * per_cta;
+    const staged = rows >= dense_stage_min_rows;
     const impl = struct {
-        fn part(b: anytype, token: u32, idx: u32, member: u32) f32 {
-            return denseRowPart(b, field, idx, elems, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), member);
+        fn items(token_rows: u32) u32 {
+            return token_rows * padded;
         }
-        fn store(b: anytype, token: u32, idx: u32, total: f32) void {
-            b.reg(out, token)[idx] = total;
+        fn prepare(x: anytype, b: anytype, first: u32) void {
+            const token = first / padded;
+            moe.stageOperand(x, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), subs);
+        }
+        fn part(x: anytype, b: anytype, item: u32, member: u32) f32 {
+            const row = item % padded;
+            if (row >= rows) return 0;
+            const layout = comptime @TypeOf(b).format(field).deviceLayout();
+            if (layout == .verbatim) @compileError("no dense kernel for " ++ @tagName(@TypeOf(b).format(field)) ++ " (" ++ field ++ ")");
+            const bytes = b.tensor(field) + @as(u64, row) * comptime layout.rowBytes(elems);
+            if (!staged) {
+                const token = item / padded;
+                return quant.rows.rowPart(layout, bytes, elems, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), member);
+            }
+            return quant.rows.rowPart(layout, bytes, elems, x.staged(u32, 0), x.staged(f32, subs * quant.act.words * 4), x.staged(i32, subs * (quant.act.words + 1) * 4), member);
+        }
+        fn store(_: anytype, b: anytype, item: u32, total: f32) void {
+            const row = item % padded;
+            if (row < rows) b.reg(out, item / padded)[row] = total;
         }
     };
-    return alone(byWarp(name, rows, null, impl.part, impl.store));
+    return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * per_cta,
+        .width = quant.float.row_lanes,
+        .items = impl.items,
+        .part = impl.part,
+        .store = impl.store,
+        .scratch_bytes = if (staged) moe.stagedBytes(subs) else 0,
+        .prepare = if (staged) impl.prepare else null,
+        .own_grid = true,
+    };
 }
 
 /// The rows of an F32 or BF16 matrix times an unquantised vector (entry

@@ -145,20 +145,40 @@ pub const act_order: act.Order = .nibble_pairs;
 /// `words` is the row as little-endian 32-bit words (a row is a whole number
 /// of 36-byte blocks, so it is 4-byte aligned). `acts` and `act_scales` are
 /// the other operand as written by `act.quantizeSub` in `act_order`.
-pub inline fn rowPart(words: anytype, acts: anytype, act_scales: anytype, sub_blocks: u32, member: u32) f32 {
-    var acc: f32 = 0;
-    var sub = member * sub_blocks / row_lanes;
+pub inline fn rowPart(words: anytype, acts: anytype, act_scales: anytype, comptime sub_blocks: u32, member: u32) f32 {
+    const first = member * sub_blocks / row_lanes;
     const end = (member + 1) * sub_blocks / row_lanes;
-    while (sub < end) : (sub += 1) {
+    // As in `rows.rowPart`: the words of the largest share are loaded
+    // before anything is computed (the last sub-block of the row again where
+    // the lane's share is shorter), then the scales they point at, then the
+    // sums. One sub-block per turn of a loop was three waits each.
+    const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
+    var scale_words: [most]u32 = undefined;
+    var codes: [most][2]u32 = undefined;
+    inline for (0..most) |turn| {
+        // `@min` with a comptime bound returns the narrowest type that holds it.
+        const sub: u32 = @min(first + turn, sub_blocks - 1);
         const base = (sub / 4) * block_words;
-        const within = sub % 4;
-        const scale = scale_table[(words[base] >> @intCast(8 * within)) & 0xff] * act_scales[sub];
-        var weights: [4]u32 = undefined;
-        inline for (0..2) |word_idx| {
-            const codes = words[base + 1 + 2 * within + word_idx];
-            inline for (0..2) |half| weights[2 * word_idx + half] = decode4(codes >> (16 * half));
+        // `sub % 4` alone is two bits wide: twice it would overflow.
+        const within: u32 = sub % 4;
+        scale_words[turn] = words[base];
+        codes[turn] = .{ words[base + 1 + 2 * within], words[base + 2 + 2 * within] };
+    }
+    var scales: [most]f32 = undefined;
+    inline for (0..most) |turn| {
+        const within: u32 = @min(first + turn, sub_blocks - 1) % 4;
+        scales[turn] = scale_table[(scale_words[turn] >> @intCast(8 * within)) & 0xff];
+    }
+    var acc: f32 = 0;
+    inline for (0..most) |turn| {
+        const sub = first + turn;
+        if (sub < end) {
+            var weights: [4]u32 = undefined;
+            inline for (0..2) |word_idx| {
+                inline for (0..2) |half| weights[2 * word_idx + half] = decode4(codes[turn][word_idx] >> (16 * half));
+            }
+            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), scales[turn] * act_scales[sub], acc);
         }
-        acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), scale, acc);
     }
     return acc;
 }
@@ -166,7 +186,7 @@ pub inline fn rowPart(words: anytype, acts: anytype, act_scales: anytype, sub_bl
 /// Dot product of one NVFP4 row with a quantised operand: the definition
 /// every kernel and the CPU twin must reproduce bit for bit. The butterfly sum
 /// of the `row_lanes` partial sums of `rowPart`.
-pub inline fn dotRow(words: anytype, acts: anytype, act_scales: anytype, sub_blocks: u32) f32 {
+pub inline fn dotRow(words: anytype, acts: anytype, act_scales: anytype, comptime sub_blocks: u32) f32 {
     var parts: [row_lanes]f32 = undefined;
     for (&parts, 0..) |*part, member| part.* = rowPart(words, acts, act_scales, sub_blocks, @intCast(member));
     return group.sum(row_lanes, &parts);

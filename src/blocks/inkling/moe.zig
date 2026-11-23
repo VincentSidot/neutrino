@@ -21,6 +21,33 @@ const model = @import("model");
 const desc = model.desc;
 const family = @import("root.zig");
 
+/// Bytes of scratch memory a staged operand of `subs` sub-blocks takes: its
+/// words, then its scales, then its sums.
+pub fn stagedBytes(comptime subs: u32) u32 {
+    return subs * (quant.act.words + 2) * 4;
+}
+
+/// Each lane of a CTA copies its share of a quantised operand to the CTA's
+/// scratch memory: `subs` sub-blocks of words, then their scales, then their
+/// sums. The rows of the CTA then read it there. Read from global memory,
+/// the operand is the same few kilobytes for every row, each lane at its own
+/// place: 32 cache lines for one load of a warp, and 9 of the 14 loads a
+/// thread makes per 16 weights of a dense row (SASS, architecture.md
+/// section 21).
+pub inline fn stageOperand(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
+    const act_words = quant.act.words;
+    const staged_words = x.staged(u32, 0);
+    var index = x.lane;
+    while (index < subs * act_words) : (index += x.lanes) staged_words[index] = words[index];
+    const staged_scales = x.staged(f32, subs * act_words * 4);
+    const staged_sums = x.staged(i32, subs * (act_words + 1) * 4);
+    index = x.lane;
+    while (index < subs) : (index += x.lanes) {
+        staged_scales[index] = scales[index];
+        staged_sums[index] = sums[index];
+    }
+}
+
 /// Formats the expert kernels are planned for: NVFP4 as shipped, and what the
 /// GGUF requantises the last layers to.
 pub const formats: []const quant.Format = &.{ .nvfp4, .q5_k, .q4_k, .iq4_xs, .q5_0, .iq4_nl };
@@ -235,19 +262,9 @@ pub fn Experts(comptime dims: family.Dims) type {
 
         // ---- level 1 -------------------------------------------------------
 
-        /// Each lane copies its share of a quantised operand: `subs`
-        /// sub-blocks of words, then their scales, then their sums.
+        /// Each lane copies its share of a quantised operand (`stageOperand`).
         inline fn stage(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
-            const staged_words = x.staged(u32, 0);
-            var index = x.lane;
-            while (index < subs * act_words) : (index += x.lanes) staged_words[index] = words[index];
-            const staged_scales = x.staged(f32, subs * act_words * 4);
-            const staged_sums = x.staged(i32, subs * (act_words + 1) * 4);
-            index = x.lane;
-            while (index < subs) : (index += x.lanes) {
-                staged_scales[index] = scales[index];
-                staged_sums[index] = sums[index];
-            }
+            stageOperand(x, words, scales, sums, subs);
         }
 
         fn stageGateUp(x: anytype, b: anytype, first: u32) void {

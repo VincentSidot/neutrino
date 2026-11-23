@@ -44,24 +44,50 @@ pub inline fn rowPart(comptime layout: quant.DeviceLayout, row: anytype, comptim
     const sub_blocks = elems / act.sub_elems;
     const per_scale = comptime layout.scalePeriod() / act.sub_elems;
     const scales_at = elems;
-    const weights = view(u32, row);
-    var acc: f32 = 0;
-    var sub = member * sub_blocks / row_lanes;
+    const first = member * sub_blocks / row_lanes;
     const end = (member + 1) * sub_blocks / row_lanes;
-    while (sub < end) : (sub += 1) {
-        const weight_scale: f32 = switch (layout) {
+    // The sub-blocks of the largest share. Every lane loads that many, the
+    // last of the row again where its share is shorter, and all of them
+    // before it computes anything: a device thread waits for the loads it
+    // has issued together, not for each in turn, and the row comes from
+    // DRAM. Interleaved with the sums they were seven waits per four
+    // sub-blocks (SASS, architecture.md section 21).
+    const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
+    var weights: [most][4]u32 = undefined;
+    var weight_scales: [most]f32 = undefined;
+    inline for (0..most) |turn| {
+        const sub: u32 = @min(first + turn, sub_blocks - 1);
+        weights[turn] = subWeights(layout, row, elems, sub);
+        weight_scales[turn] = switch (layout) {
             .q8_0_rows => view(f16, row + scales_at)[sub / per_scale],
             .i8s16_rows, .i8s32_rows, .i8a32_rows => view(f32, row + scales_at)[sub / per_scale],
             .verbatim => unreachable,
         };
-        const four: [4]u32 = .{ weights[4 * sub], weights[4 * sub + 1], weights[4 * sub + 2], weights[4 * sub + 3] };
-        acc = @mulAdd(f32, @floatFromInt(act.subSum(four, acts + sub * act.words)), weight_scale * act_scales[sub], acc);
-        if (layout == .i8a32_rows) {
-            const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];
-            acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(minimum * act_scales[sub]), acc);
+    }
+    var acc: f32 = 0;
+    inline for (0..most) |turn| {
+        const sub = first + turn;
+        if (sub < end) {
+            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights[turn], acts + sub * act.words)), weight_scales[turn] * act_scales[sub], acc);
+            if (layout == .i8a32_rows) {
+                const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];
+                acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(minimum * act_scales[sub]), acc);
+            }
         }
     }
     return acc;
+}
+
+/// The 16 weights of sub-block `sub` as four words: one 128-bit load where
+/// rows start on 16-byte boundaries (tensors do, so it is a matter of the
+/// row size), four 32-bit loads otherwise.
+inline fn subWeights(comptime layout: quant.DeviceLayout, row: anytype, comptime elems: u32, sub: u32) [4]u32 {
+    if (comptime layout.rowBytes(elems) % 16 == 0) {
+        const Wide = *align(16) addrspace(spaceOf(@TypeOf(row))) const @Vector(4, u32);
+        return @as(Wide, @ptrCast(@alignCast(row + @as(usize, sub) * act.sub_elems))).*;
+    }
+    const words = view(u32, row);
+    return .{ words[4 * sub], words[4 * sub + 1], words[4 * sub + 2], words[4 * sub + 3] };
 }
 
 /// Dot product of one row with a quantised operand: the butterfly sum of the

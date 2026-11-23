@@ -1224,3 +1224,85 @@ Left open in the attention kernels: `attn_scores` reads each key three times
 (once per head of its KV head) and launches a warp per (head, key) whatever
 the context, 98304 warps on a global layer. A warp phase that returns several
 sums per item would read the key once; not done, it is 0.7 ms of 19.
+
+## 18. Step 6, first experiment: packing the small operations (2026-11-23)
+
+Question: of the 19 ms of an unfused token step, about 12 are spent in some
+3700 small launches (§17). Is that the price of launching, which fusion in
+the cheapest sense (fewer kernels, same code) would remove?
+
+**What was built.** A phase can be a *sequence* (`desc.Phase.stages`): other
+phases run in order inside one kernel, on a fixed grid, with a grid barrier
+where their kernel boundaries were. `desc.pack` turns every run of
+consecutive operations that do not ask for a grid of their own
+(`Phase.own_grid`: the dense products, the attention scores and values, the
+expert products) into one sequence. The bodies are the operations' own, so
+the bits cannot change. The blocks of Inkling declare
+`phases = desc.pack(ops)`; the engine launches a sequence on
+`SequenceGrid` (one CTA per SM by default). The barrier is the megakernel's
+`Gate` on a counter of its own (`Step.seq_arrivals`), whose starting value
+lives on the device (`Step.seq_base`) because a captured graph cannot pass a
+different argument to each launch.
+
+**Result: the same bits, 4.7 times fewer kernels, the same time.**
+
+| Whole model, p1 then long1 | unfused | packed |
+|---|---|---|
+| launches per token | 3837 | 824 (3837 stages) |
+| fingerprint p1 | `7802cfd6b9543ffb` / `03e6c65c073441ab` | same |
+| fingerprint long1 | `526e78171869f2b1` / `39d9a21ed27c7150` | same |
+| one step in a CUDA graph, context ~40 to ~80 | 19.2 to 19.3 ms | 18.8 to 19.8 ms (sequences of 82 x 32) |
+| decode of long1, logits to the host | 19.3 to 19.9 ms | 20.0 ms |
+
+SM clock 1940 to 1950 MHz, 61 to 66 °C. Other grids for the sequences
+(ms per token, context ~80): 82 x 64 18.6 to 19.5; 82 x 128 19.2; 82 x 256
+22.4; 82 x 512 27.3; 41 x 64 19.7; 16 x 256 22.8; 8 x 512 29.6; 4 x 512 33.6;
+2 x 1024 48.7; 1 x 512 69.5; 1 x 1024 73.7.
+
+Profile of the packed plan at context 1024 (sum 18.7 ms), the sequences by
+what a stage costs in them:
+
+| Sequence (first operation..stages) | per token | µs each | µs per stage |
+|---|---|---|---|
+| `loop_msg_scale..37` (messages, three controllers, norms) | 24 | 116.5 | 3.1 |
+| `attn_out..21` (controlled layers: to the router) | 24 | 54.1 | 2.6 |
+| `attn_out..15` (plain layers) | 24 | 33.4 | 2.2 |
+| `attn_sink..15` (convolutions, clips, KV store, bias table) | 40 | 27.3 | 1.8 |
+| `attn_mix_scale..8` | 19 | 19.6 | 2.5 |
+| `attn_block_max..4` (softmax) | 40 | 13.6 | 3.4 |
+| `ffn_moe_situ..2` | 48 | 10.0 | 5.0 |
+| `ffn_moe_weighted..4` | 48 | 9.1 | 2.3 |
+| `kqv_out..3` | 48 | 6.1 | 2.0 |
+
+**What it says.**
+
+- A small operation costs 2 to 3 µs whether it is a kernel of its own or a
+  stage behind a grid barrier. The launch was never the cost (an empty graph
+  node is 0.6 µs, §11): the cost is inside. The likely parts, not measured
+  one by one: each stage reads from L2 what other SMs wrote in the previous
+  one, a row sum is 72 dependent steps on loads that 32 lanes make at 32
+  different addresses, and the barrier itself is 0.7 µs (§11).
+- These bodies need many SMs. On one CTA the step takes 74 ms: a warp that
+  shares a row makes uncoalesced loads, and one SM serves few of them at a
+  time (already seen in §17: 64 rows on 4 SMs, 44 µs).
+- So "kernels per token" is not the metric that moves the time here. What
+  has to drop is the number of synchronisation levels on the critical path
+  of a visit (about 18 reductions deep on a plain layer, each a round trip
+  through global memory today) and the latency of each.
+- A layer visit at context 1024 is now about 183 µs of kernels that read the
+  weights (96 µs of traffic at full bandwidth) plus 119 µs of small
+  operations on a plain layer, 256 µs on a controlled one. The small
+  operations are half of the step; the controllers alone 2.8 ms per token.
+
+**Kept.** Sequences, `pack`, `-Dref-model-fused` (decode with the packed
+plan), the profile of either plan and the sweep of the sequence grid: they
+cost nothing unfused, and a hand-fused stage will need the same vehicle. The
+host side of a sequence (`runOnHost`) is not exercised by any test yet.
+
+**Next.** Hand fusion of the small operations, one chain at a time, bits
+checked against the operations by the fingerprint: operands kept in shared
+memory by one CTA (the `prepare` hook) so that sums read contiguous local
+memory, element-wise operations recomputed in place of being stored and
+read back, reductions only where the model has them. First candidate: the
+loop controllers (2.8 ms per token in 37 stages). The megakernel in the sense
+of one launch per token is not what this experiment argues for.

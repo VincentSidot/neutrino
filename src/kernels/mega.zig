@@ -25,8 +25,13 @@ pub fn Mega(comptime Model: type) type {
                     inline 0...Model.variant_count - 1 => |variant| {
                         const binding: runtime.Binding(Model, variant) = .{ .ctx = ctx, .visit = visit };
                         inline for (comptime Model.phasesOf(variant, .phases)) |phase| {
-                            runtime.exec.runOnDevice(phase, exec.current(phase.scratch_bytes), binding, exec.ops(phase.width));
-                            if (!gate.pass()) return;
+                            // A sequence is its stages: here every boundary
+                            // is a grid barrier anyway.
+                            const stages: []const @TypeOf(phase) = if (phase.stages.len != 0) phase.stages else &.{phase};
+                            inline for (stages) |stage| {
+                                runtime.exec.runOnDevice(stage, exec.current(stage.scratch_bytes), binding, exec.ops(stage.width));
+                                if (!gate.pass()) return;
+                            }
                         }
                     },
                     // A corrupt table must not run arbitrary code paths.

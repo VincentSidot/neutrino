@@ -81,6 +81,9 @@ const spin_budget: u32 = 1 << 22;
 pub const GateOptions = struct {
     /// Fence each thread's writes before the barrier.
     fence: bool = true,
+    /// Count arrivals in `Step.seq_arrivals` from `Step.seq_base` (a
+    /// sequence kernel) instead of `Step.barrier` from a launch argument.
+    sequence: bool = false,
 };
 
 /// Grid-wide barrier of a persistent kernel: every thread of every CTA calls
@@ -104,6 +107,18 @@ pub fn Gate(comptime options: GateOptions) type {
             return .{ .step = step, .base = base };
         }
 
+        /// To be called by every thread of a sequence kernel when it is
+        /// done: its first thread tells the next sequence kernel where the
+        /// count stands. Nothing else of this launch reads that word.
+        pub inline fn finish(self: *Self) void {
+            if (!options.sequence) @compileError("only a sequence kernel keeps its base on the device");
+            if (@workGroupId(0) == 0 and @workItemId(0) == 0) self.step.seq_base = self.base +% self.passed *% gridSize();
+        }
+
+        inline fn counter(self: *Self) *addrspace(.global) u32 {
+            return if (options.sequence) &self.step.seq_arrivals else &self.step.barrier;
+        }
+
         /// Waits for the whole grid. False means the grid is stuck or the host
         /// asked to stop: the caller must return from the kernel.
         pub inline fn pass(self: *Self) bool {
@@ -111,11 +126,11 @@ pub fn Gate(comptime options: GateOptions) type {
             if (options.fence) fence();
             blockBarrier();
             if (@workItemId(0) == 0) {
-                _ = @atomicRmw(u32, &self.step.barrier, .Add, 1, .monotonic);
+                _ = @atomicRmw(u32, self.counter(), .Add, 1, .monotonic);
                 const target = self.passed *% gridSize();
                 // Volatile: an ordinary load could be served from the SM's
                 // cache and never see the other CTAs arrive.
-                const arrivals: *addrspace(.global) volatile u32 = &self.step.barrier;
+                const arrivals: *addrspace(.global) volatile u32 = self.counter();
                 const abort: *addrspace(.global) volatile u32 = &self.step.abort;
                 var spins: u32 = 0;
                 while (arrivals.* -% self.base < target) {

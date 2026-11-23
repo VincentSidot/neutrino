@@ -41,7 +41,21 @@ fn PhaseKernel(comptime Model: type, comptime index: usize) type {
         fn entry(ctx: *const runtime.abi.Ctx, visit: u32) callconv(.kernel) void {
             const visits: [*]addrspace(.global) const Model.Visit = @ptrFromInt(ctx.visits);
             const binding: runtime.Binding(Model, kernel.variant) = .{ .ctx = ctx, .visit = &visits[visit] };
-            runtime.exec.runOnDevice(kernel.phase, exec.current(kernel.phase.scratch_bytes), binding, exec.ops(kernel.phase.width));
+            if (kernel.phase.stages.len == 0) {
+                runtime.exec.runOnDevice(kernel.phase, exec.current(kernel.phase.scratch_bytes), binding, exec.ops(kernel.phase.width));
+                return;
+            }
+            // A sequence: the stages on this launch's grid, a grid barrier
+            // between two of them. After a kernel that gave up the count is
+            // wrong: do not spin on it, the host reports the abort.
+            const step: *addrspace(.global) runtime.abi.Step = @ptrFromInt(ctx.step);
+            if (step.abort != 0) return;
+            var gate = exec.Gate(.{ .sequence = true }).init(step, step.seq_base);
+            inline for (kernel.phase.stages, 0..) |stage, stage_index| {
+                if (stage_index != 0 and !gate.pass()) return;
+                runtime.exec.runOnDevice(stage, exec.current(0), binding, exec.ops(stage.width));
+            }
+            gate.finish();
         }
     };
 }

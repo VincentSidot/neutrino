@@ -113,6 +113,8 @@ pub fn Embed(comptime dims: Dims) type {
         pub const writes: []const []const u8 = &.{"cur"};
         /// Level 0.
         pub const ops: []const desc.Phase = layer.EmbedOps(dims).list;
+        /// Level 1: the small operations packed in sequences.
+        pub const phases: []const desc.Phase = desc.pack(ops);
     };
 }
 
@@ -153,6 +155,8 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 
         /// Level 0.
         pub const ops: []const desc.Phase = layer.Ops(cfg).list;
+        /// Level 1: the small operations packed in sequences.
+        pub const phases: []const desc.Phase = desc.pack(ops);
 
         /// Registers read before being written.
         pub const reads: []const []const u8 = base_reads ++ (if (cfg.control) bank_read else no_names);
@@ -260,6 +264,8 @@ pub fn Head(comptime dims: Dims, comptime depth: u32) type {
         pub const writes: []const []const u8 = &.{"logits"};
         /// Level 0.
         pub const ops: []const desc.Phase = layer.HeadOps(dims, depth).list;
+        /// Level 1: the small operations packed in sequences.
+        pub const phases: []const desc.Phase = desc.pack(ops);
     };
 }
 

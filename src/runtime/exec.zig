@@ -42,6 +42,7 @@ pub const Thread = struct {
 
 /// Checks at comptime that a phase is well formed.
 fn check(comptime phase: desc.Phase) void {
+    if (phase.stages.len != 0) @compileError("phase '" ++ phase.name ++ "' is a sequence: its stages are run one by one");
     if (phase.width == 1) {
         if (phase.run == null or phase.part != null or phase.store != null) @compileError("phase '" ++ phase.name ++ "': a phase of width 1 has `run` only");
     } else {
@@ -95,6 +96,11 @@ pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, com
 /// whole CTAs), one after the other. `scratch` stands for each CTA's scratch
 /// memory in turn.
 pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: [*]align(scratch_align) u8) void {
+    // A sequence: its stages in order. Their barriers have no host equivalent.
+    if (phase.stages.len != 0) {
+        inline for (phase.stages) |stage| runOnHost(stage, b, threads, scratch);
+        return;
+    }
     comptime check(phase);
     const lanes = phase.lanes;
     const width = phase.width;

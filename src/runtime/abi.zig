@@ -14,6 +14,14 @@ pub const Step = extern struct {
     /// Arrivals at grid barriers since the buffers were reset. Monotonic,
     /// wraps; each megakernel launch is told the value it starts from.
     barrier: u32 = 0,
+    /// Arrivals at the grid barriers of sequence kernels (`Phase.stages`).
+    /// Monotonic, wraps. A counter of their own: these kernels run from a
+    /// captured graph, whose launch arguments are fixed, so the host cannot
+    /// tell each launch where the count stands.
+    seq_arrivals: u32 = 0,
+    /// `seq_arrivals` once the sequence kernels launched so far are done.
+    /// Each one reads it on entry and its first thread advances it on exit.
+    seq_base: u32 = 0,
 };
 
 /// What every kernel receives: where the tables are.

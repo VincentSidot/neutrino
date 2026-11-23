@@ -131,7 +131,59 @@ pub const Phase = struct {
     /// stores must be a pure copy or a table: never something that depends on
     /// how the work is shared out.
     prepare: ?fn (x: anytype, b: anytype, first: u32) void = null,
+    /// The phase wants a grid of its own shape (a product limited by memory
+    /// or by the number of SMs it is spread over): `pack` leaves it alone.
+    own_grid: bool = false,
+    /// A sequence: these phases, in order, in one kernel on a fixed grid,
+    /// with a grid barrier where their kernel boundaries were. The bodies
+    /// are untouched, so the bits are too. `items`, `run`, `part`, `store`
+    /// of the sequence itself are unused.
+    stages: []const Phase = &.{},
 };
+
+fn noItems(_: u32) u32 {
+    return 0;
+}
+
+/// The sequence of `stages` (see `Phase.stages`).
+pub fn sequence(comptime stages: []const Phase) Phase {
+    for (stages) |stage| {
+        if (stage.stages.len != 0 or stage.prepare != null or stage.scratch_bytes != 0) @compileError("stage '" ++ stage.name ++ "' cannot be part of a sequence");
+    }
+    return .{
+        .name = std.fmt.comptimePrint("{s}..{d}", .{ stages[0].name, stages.len }),
+        .lanes = 32,
+        .items = noItems,
+        .stages = stages,
+    };
+}
+
+/// Whether `pack` may put a phase in a sequence.
+fn packable(comptime phase: Phase) bool {
+    return !phase.own_grid and phase.prepare == null and phase.scratch_bytes == 0 and phase.stages.len == 0;
+}
+
+/// Fusion without rewriting: every run of consecutive phases that do not ask
+/// for a grid of their own becomes one sequence. A small phase launched alone
+/// costs 2 to 9 us whatever it computes (architecture.md section 17).
+pub fn pack(comptime phases: []const Phase) []const Phase {
+    @setEvalBranchQuota(100_000);
+    var out: []const Phase = &.{};
+    var first: usize = 0;
+    while (first < phases.len) {
+        var end = first;
+        while (end < phases.len and packable(phases[end])) end += 1;
+        if (end - first >= 2) {
+            out = out ++ [_]Phase{sequence(phases[first..end])};
+            first = end;
+        } else {
+            out = out ++ [_]Phase{phases[first]};
+            first += 1;
+        }
+    }
+    const done = out;
+    return done;
+}
 
 /// A register, or one entry of a register that holds several vectors.
 pub const Output = struct {

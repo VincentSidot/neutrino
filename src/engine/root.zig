@@ -50,12 +50,23 @@ pub const MegaGrid = struct {
     lanes: u32 = 128,
 };
 
+/// Launch geometry of the sequence kernels (`desc.Phase.stages`): a fixed
+/// grid, all of it resident at once for the grid barriers between stages.
+pub const SequenceGrid = struct {
+    /// CTAs: at most one per SM is always resident.
+    workers: u32,
+    /// Threads per CTA.
+    lanes: u32 = 32,
+};
+
 /// Options of `Engine.init`.
 pub const Options = struct {
     /// Limit for the whole card, other processes included (AGENTS.md).
     vram_limit: u64,
     /// Null for a model whose megakernel is not built.
     mega: ?MegaGrid,
+    /// Null for a model without sequence kernels.
+    sequence: ?SequenceGrid = null,
 };
 
 /// A model instance on the device. `Model` is a `runtime.Layout`. The CUDA context
@@ -67,6 +78,7 @@ pub fn Engine(comptime Model: type) type {
         functions: [Model.kernels.len]cuda.Function,
         mega_function: ?cuda.Function,
         mega: MegaGrid,
+        sequence: SequenceGrid,
 
         weights: cuda.DevicePtr,
         state: cuda.DevicePtr,
@@ -110,6 +122,7 @@ pub fn Engine(comptime Model: type) type {
                 .functions = undefined,
                 .mega_function = if (options.mega != null) try module.function(Model.mega_name) else null,
                 .mega = options.mega orelse .{ .workers = 1 },
+                .sequence = options.sequence orelse .{ .workers = 1 },
                 .weights = 0,
                 .state = 0,
                 .registers = 0,
@@ -192,7 +205,17 @@ pub fn Engine(comptime Model: type) type {
         pub fn run(self: *Self, mode: Mode) Error!void {
             try self.enqueue(mode);
             try self.stream.synchronize();
-            if (mode == .mega and (try self.readStep()).abort != 0) return error.KernelGaveUp;
+            if (mode.level() == .phases and (try self.readStep()).abort != 0) return error.KernelGaveUp;
+        }
+
+        /// Changes the grid of the sequence kernels. Waits for queued work
+        /// first; the graph of the fused plan is captured again on next use.
+        pub fn setSequenceGrid(self: *Self, grid: SequenceGrid) Error!void {
+            try self.stream.synchronize();
+            const slot = &self.graphs[@backingInt(runtime.Level.phases)];
+            if (slot.*) |exec| release(exec.destroy());
+            slot.* = null;
+            self.sequence = grid;
         }
 
         /// Waits for everything queued.
@@ -207,11 +230,12 @@ pub fn Engine(comptime Model: type) type {
 
         fn launchOne(self: *Self, comptime launch: runtime.layout.Launch) Error!void {
             const phase = Model.kernels[launch.kernel].phase;
-            const lanes: u32 = phase.lanes;
-            // One group of `width` threads per item.
+            const sequence = phase.stages.len != 0;
+            const lanes: u32 = if (sequence) self.sequence.lanes else phase.lanes;
+            // One group of `width` threads per item; a sequence has its grid.
             const threads: u32 = @max(1, phase.items(self.rows)) * phase.width;
             try cuda.launch(self.functions[launch.kernel], .{
-                .grid = .{ .x = (threads + lanes - 1) / lanes },
+                .grid = .{ .x = if (sequence) self.sequence.workers else (threads + lanes - 1) / lanes },
                 .block = .{ .x = lanes },
                 .stream = self.stream,
             }, .{ self.control + ctx_offset, @as(u32, launch.visit) });

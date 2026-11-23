@@ -73,6 +73,14 @@ fn byWarp(comptime name: []const u8, comptime count: u32, comptime output: ?desc
     };
 }
 
+/// `phase`, asking for a grid of its own: `desc.pack` does not put it in a
+/// sequence. For the kernels that read megabytes or want every SM.
+fn alone(comptime phase: desc.Phase) desc.Phase {
+    var out = phase;
+    out.own_grid = true;
+    return out;
+}
+
 /// What lane `member` contributes to the sum of squares of `len` elements.
 inline fn squaresPart(vector: anytype, comptime len: u32, member: u32) f32 {
     return quant.float.rowPart(f32, vector, vector, len, member);
@@ -164,7 +172,7 @@ fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u3
             b.reg(out, token)[idx] = total;
         }
     };
-    return byWarp(name, rows, null, impl.part, impl.store);
+    return alone(byWarp(name, rows, null, impl.part, impl.store));
 }
 
 /// The rows of an F32 or BF16 matrix times an unquantised vector (entry
@@ -534,7 +542,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 each("Rcur", rel_width, tap("Rcur"), rClipped),
                 each("attn_kv_store", kv_width, null, kvStore),
                 each("attn_rel_table", (extent + 1) * dims.n_head, null, relTable),
-                byWarp("attn_scores", dims.n_head * span, null, scorePart, scoreStore),
+                alone(byWarp("attn_scores", dims.n_head * span, null, scorePart, scoreStore)),
                 each("attn_block_max", dims.n_head * key_blocks, null, blockMax),
                 each("attn_max", dims.n_head, null, scoreMax),
                 each("attn_terms", dims.n_head * span, null, keyTerms),
@@ -547,7 +555,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 each("attn_sum", dims.n_head, null, termsTotal),
             };
             phases = phases ++ [_]desc.Phase{
-                each("attn_value_parts", key_chunks * dims.n_kv_head * quant.float.row_lanes * head_dim, null, valueParts),
+                alone(each("attn_value_parts", key_chunks * dims.n_kv_head * quant.float.row_lanes * head_dim, null, valueParts)),
                 each("kqv_out", q_width, tap("kqv_out"), valuesOut),
             };
             phases = phases ++ [_]desc.Phase{

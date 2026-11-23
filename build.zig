@@ -286,6 +286,8 @@ pub fn build(b: *std.Build) void {
         harness_options.addOption(u32, "profile_context", b.option(u32, b.fmt("{s}-profile-context", .{harness.name}), "Position at which operations are timed") orelse 1024);
         harness_options.addOption(bool, "edges", b.option(bool, b.fmt("{s}-edges", .{harness.name}), "Also run a few tokens around the positions where the window fills, the ring wraps and the context ends") orelse false);
         harness_options.addOption(bool, "trace", b.option(bool, b.fmt("{s}-trace", .{harness.name}), "Print the KL of every position (GPU alone)") orelse false);
+        harness_options.addOption(bool, "fused", b.option(bool, b.fmt("{s}-fused", .{harness.name}), "Decode with the fused plan (GPU alone)") orelse false);
+        harness_options.addOption(u32, "sequence_lanes", b.option(u32, b.fmt("{s}-sequence-lanes", .{harness.name}), "Threads per CTA of the sequence kernels") orelse 32);
         harness_options.addOption(bool, "twin", b.option(bool, b.fmt("{s}-twin", .{harness.name}), "Run the CPU twin; without it, only the logits of the GPU are checked") orelse true);
         const harness_mod = b.createModule(.{
             .root_source_file = b.path("tests/ref_layer.zig"),

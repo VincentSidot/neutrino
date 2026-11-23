@@ -169,7 +169,12 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             /// Symbol of the megakernel.
             pub const mega_name: [:0]const u8 = prefix ++ "_mega";
             /// Grid barriers one megakernel step goes through: one per phase.
-            pub const barriers_per_step: u32 = launches(.phases).len;
+            pub const barriers_per_step: u32 = blk: {
+                @setEvalBranchQuota(20_000_000);
+                var count: u32 = 0;
+                for (launches(.phases)) |launch| count += @max(1, kernel_table[launch.kernel].phase.stages.len);
+                break :blk count;
+            };
 
             /// The block of a variant.
             pub fn blockOf(comptime variant: usize) model.desc.Block {

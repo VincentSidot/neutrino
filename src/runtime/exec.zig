@@ -87,8 +87,10 @@ pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, com
             const sum = ops.groupSum(width, value);
             if (item < total and member == 0) phase.store.?(x, b, item, sum);
         }
-        // The next round overwrites the scratch memory.
-        if (phase.prepare != null) ops.barrier();
+        // The next round overwrites the scratch memory: its users must be
+        // done. After the last round nothing does, and the whole CTA would
+        // wait there for the slowest store (architecture.md section 23).
+        if (phase.prepare != null and first +| per_round < total) ops.barrier();
     }
 }
 

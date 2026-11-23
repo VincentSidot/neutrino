@@ -560,6 +560,14 @@ table wins; a blank answer means the proposal stands until challenged.
   attention inner loop). Window and global slots may use different formats:
   only the 8 global ones matter for size and traffic. Nothing else is built
   for this now.
+- **Trading precision for speed comes last** (2026-11-23): once the engine is
+  as fast as it gets at the reference's precision, look at what a tolerated
+  loss buys (coarser weight or activation formats, lossy KV, approximate
+  attention at long context, fewer expert rows). Until then every change is
+  held to the reference's own spread (§12). Seam: the precision of each
+  tensor and operand is already a comptime choice of the profile, and the
+  validation harness reports the KL a change costs, so such a mode is a
+  second profile with its own threshold, not another engine.
 
 Decisions 2 and 5 interact: with formats pinned per tensor, layer variants
 multiply (formats change almost per physical layer in this file), so the
@@ -1122,3 +1130,97 @@ plus 3.4 ms of expert products and 1 to 2 ms of head, so 16 to 22 ms per token
 for an unfused plan, against 18 to 20 ms for llama.cpp. The exit criterion of
 step 5 is within reach but not by a wide margin; if it falls short, the gap is
 the launch floor, which is step 6's subject.
+
+## 17. Step 5, second half: efficient unfused kernels (2026-11-23)
+
+Three batches on top of `5c8187a`. SM clock 1920 to 1965 MHz, 60 to 71 °C
+throughout.
+
+**Batch 1, bit-identical.** Every operation that was one thread walking a row
+became one warp per row (`byWarp` in `blocks/inkling/layer.zig`: `width = 32`,
+`part`, `store`): dense and float products, RMS scales, clip factors, mix
+scores, controller gates, the head; the layer uses the staged expert products
+(§13); short rows computed by one thread use `quant.float.dotRowFixed`, which
+keeps the 32 partial sums in registers (the attention scores spent 1700 of
+2500 instructions on local memory); the router's top-k ranks each expert in
+parallel. Rows are spread one warp per CTA until there are two CTAs per SM:
+64 rows in 4 CTAs were limited by the 4 SMs running them (44 µs, then 9).
+The harness prints a fingerprint (hash of the outputs and of the state): it
+is unchanged on p1, on the first layer and on the 2048 tokens of long1, so
+none of this changed a bit. The ReleaseSafe twin caught a second latent bug
+on the way (`alignForward` on a CTA size that is not a power of two, host
+side only).
+
+**Batch 2, a new definition of the attention sums.** The softmax denominator
+and the weighted sum of values were serial over the keys (170 and 55 µs per
+layer at 1024 keys). They are now defined for threads that share them: keys
+in chunks of 1024 ages, a chunk shared by the 32 lanes of a warp (32
+consecutive ages each, newest first), lanes added in butterfly order, chunks
+one after the other; the maximum is taken by blocks of 32; the values are
+weighted by unnormalised terms and divided once. Revalidated against
+`cuda_unfused` (KL mean / max, top-1): p1 4.3e-4 / 1.9e-3 8/8, p2 6.7e-5 /
+1.3e-4 8/8, p3 3.4e-4 / 1.3e-3 8/8, p4 5.4e-3 / 2.0e-2 8/8, long1 7.3e-3 /
+9.7e-2 32/32; GPU and twin bit-identical on p1 and at the context edges.
+
+**Batch 3, the two attention kernels read adjacent memory; bit-identical.**
+After batch 2 a warp of `kqv_out` was the 32 lanes of the definition, each on
+its own share of ages: every load of the warp touched 32 cells of the KV
+cache. Likewise `attn_scores`, one thread per key. Same numbers, other
+threads:
+
+- `attn_scores` is a warp per (head, key): its lanes read the 128 elements of
+  the key side by side (`quant.float.rowPartFixed`, the canonical row product).
+- The values take two kernels. `attn_value_parts`: one thread per (chunk, KV
+  head, lane of the definition, column); the threads of a warp read 32
+  neighbouring columns of the same cell, a thread reads its value once for the
+  three heads that share the KV head, and writes its three parts to a register
+  (`kqv_part`, 32 parts per output element). `kqv_out`: one thread per output
+  element adds its 32 parts in butterfly order (`quant.group.sumUnrolled`),
+  then the chunks, and normalises.
+
+Fingerprints unchanged on the first layer, p1 and long1, so the KL figures of
+batch 2 stand; GPU and twin bit-identical on p1 and at the context edges.
+Per layer visit at context 1024: `kqv_out` 46.9 µs to 5.5 + 3.7 µs,
+`attn_scores` 34.8 to 15.3 µs.
+
+| One token step, CUDA graph | §16 | batch 1 | batch 2 | batch 3 |
+|---|---|---|---|---|
+| context ~40 | 170 ms | 19.1 ms | 19.2 ms | 19.2 ms (52 tok/s) |
+| context ~2080 | 180 ms | 49.1 ms | 23.4 ms | 19.3 ms (18.8 to 20.5, three runs) |
+| context 1024, sum of the profile | 160 ms | 32.8 ms | 24.9 ms | 21.9 ms |
+
+3837 launches per token now. The step no longer depends on the context up to
+2048 tokens.
+
+**Against llama.cpp**, decode of a prompt, logits brought back to the host at
+every token on both sides, two rounds with the order reversed, SM clock 1920
+to 1950 MHz and 62 to 71 °C during every decode (tok/s; llama.cpp `690b87d88`):
+
+| | long1, 2048 tokens | its first 256 tokens |
+|---|---|---|
+| neutrino, unfused, CUDA graph | 50.3, 50.9 (51.9 in a third run) | 50.5, 51.8 (52.1) |
+| llama.cpp, fusion off | 50.1, 50.1 | 50.7, 50.9 |
+| llama.cpp, default | 51.9, 52.4 | 54.0, 54.3 |
+
+Before batch 3 the 2048-token decode was at 43.9 tok/s. Unfused against
+unfused, neutrino is level with llama.cpp at both contexts (within the 3 %
+spread of its own runs). Against llama.cpp's default, which fuses some
+operations, it is 2 % behind on 2048 tokens and 5 % behind on 256.
+
+**Step 5 is closed on these numbers (decision of 2026-11-23).** The criterion
+says "unfused ... at least as fast as the reference engine": like for like it
+is met; against the default build 2 to 5 % are missing, and what separates
+the two is fusion, which is step 6. Perplexity has not been measured (KL and
+top-1 only); it stays open.
+
+What the profile at context 1024 leaves (21.9 ms): about 8.3 ms in the
+kernels that read the weights (experts 3.3, attention products 3.8, head
+1.2), at roughly half of the bandwidth (estimate, from the 57 % of the expert
+products); `attn_scores` 0.7 and the values 0.4;
+and about 12.5 ms in some 3700 small launches at 2 to 9 µs each: the launch
+floor, more than half of the step, and the subject of step 6.
+
+Left open in the attention kernels: `attn_scores` reads each key three times
+(once per head of its KV head) and launches a warp per (head, key) whatever
+the context, 98304 warps on a global layer. A warp phase that returns several
+sums per item would read the key once; not done, it is 0.7 ms of 19.

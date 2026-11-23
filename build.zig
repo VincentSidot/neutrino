@@ -27,6 +27,20 @@ const Shared = struct {
 };
 const Cache = std.StringHashMap(*std.Build.Module);
 
+/// A module whose `images` are the embedded kernel modules of a model, in
+/// part order: what `engine.Engine.init` loads.
+fn imagesModule(b: *std.Build, name: []const u8, images: []const std.Build.LazyPath) *std.Build.Module {
+    const files = b.addWriteFiles();
+    var source: []const u8 = "pub const images: []const [:0]const u8 = &.{\n";
+    for (images, 0..) |image, part| {
+        const file = b.fmt("{s}_{d}.bin", .{ name, part });
+        _ = files.addCopyFile(image, file);
+        source = b.fmt("{s}    @embedFile(\"{s}\"),\n", .{ source, file });
+    }
+    source = b.fmt("{s}}};\n", .{source});
+    return b.createModule(.{ .root_source_file = files.add("images.zig", source) });
+}
+
 const quant: Shared = .{ .name = "quant", .path = "src/quant/root.zig" };
 const model: Shared = .{ .name = "model", .path = "src/model/root.zig", .deps = &.{&quant} };
 const mathx: Shared = .{ .name = "mathx", .path = "src/mathx/root.zig" };
@@ -48,51 +62,73 @@ pub fn build(b: *std.Build) void {
         .os_tag = .cuda,
         .cpu_model = .{ .explicit = &std.Target.nvptx.cpu.sm_86 },
     });
-    // One PTX module per model: a test or a run loads (and the driver
-    // JIT-compiles) only the kernels it needs. The full model alone is 1839
-    // kernels and 13 MB of PTX.
+    // One set of kernels per model: a test or a run loads only the kernels it
+    // needs. The whole model is 2475 kernels and 18 MB of PTX: its set is cut
+    // in parts, each a module of its own, generated and assembled side by
+    // side (one module took 49 s to generate and 35 s to assemble or JIT,
+    // 2026-11-23).
     const ptx_step = b.step("ptx", "Install the kernels' PTX in zig-out/ for reading");
     const sass_step = b.step("sass", "Assemble the PTX with ptxas and install the SASS listings");
     const assemble_step = b.step("assemble", "Assemble every PTX module with ptxas (checks inline PTX)");
-    const kernel_sets = [_][]const u8{ "toy", "expert_probe", "inkling_first_layer", "inkling2_mini" };
+    const has_ptxas = b.findProgram(.{ .names = &.{"ptxas"} }) != null;
+    // What a harness embeds: cubins assembled here, or PTX for the driver to
+    // JIT at every first load (architecture.md section 8, choice 8).
+    const use_cubin = b.option(bool, "cubin", "Embed kernels assembled by ptxas instead of PTX (default: when ptxas is installed)") orelse has_ptxas;
+    const KernelSet = struct { name: []const u8, parts: u32 };
+    const kernel_sets = [_]KernelSet{
+        .{ .name = "toy", .parts = 1 },
+        .{ .name = "expert_probe", .parts = 1 },
+        .{ .name = "inkling_first_layer", .parts = 1 },
+        .{ .name = "inkling2_mini", .parts = 8 },
+    };
     var ptx_of: [kernel_sets.len]std.Build.LazyPath = undefined;
-    var kernel_objects: [kernel_sets.len]*std.Build.Step.Compile = undefined;
+    var images_of: [kernel_sets.len][]const std.Build.LazyPath = undefined;
+    var kernel_objects: [16]*std.Build.Step.Compile = undefined;
+    var kernel_object_count: usize = 0;
     for (kernel_sets, 0..) |set, idx| {
-        const set_options = b.addOptions();
-        set_options.addOption([]const u8, "model", set);
-        const kernels_mod = b.createModule(.{
-            .root_source_file = b.path("src/kernels/root.zig"),
-            .target = gpu_target,
-            // Kernels are always optimised: Debug kernels are not a supported mode.
-            .optimize = .ReleaseFast,
-        });
-        for (shared_modules) |s| kernels_mod.addImport(s.name, s.module(b, &cache));
-        kernels_mod.addOptions("kernel_options", set_options);
-        const kernels = b.addObject(.{ .name = b.fmt("kernels_{s}", .{set}), .root_module = kernels_mod });
-        // The NVPTX backend only emits assembly; the "object" is never produced.
-        const set_ptx = kernels.getEmittedAsm();
-        ptx_of[idx] = set_ptx;
-        kernel_objects[idx] = kernels;
-        ptx_step.dependOn(&b.addInstallFile(set_ptx, b.fmt("kernels_{s}.ptx", .{set})).step);
+        const images = b.allocator.alloc(std.Build.LazyPath, set.parts) catch @panic("OOM");
+        for (0..set.parts) |part| {
+            const name = if (set.parts == 1) b.fmt("kernels_{s}", .{set.name}) else b.fmt("kernels_{s}_{d}", .{ set.name, part });
+            const set_options = b.addOptions();
+            set_options.addOption([]const u8, "model", set.name);
+            set_options.addOption(usize, "part", part);
+            set_options.addOption(usize, "parts", set.parts);
+            const kernels_mod = b.createModule(.{
+                .root_source_file = b.path("src/kernels/root.zig"),
+                .target = gpu_target,
+                // Kernels are always optimised: Debug kernels are not a supported mode.
+                .optimize = .ReleaseFast,
+            });
+            for (shared_modules) |s| kernels_mod.addImport(s.name, s.module(b, &cache));
+            kernels_mod.addOptions("kernel_options", set_options);
+            const kernels = b.addObject(.{ .name = name, .root_module = kernels_mod });
+            // The NVPTX backend only emits assembly; the "object" is never produced.
+            const set_ptx = kernels.getEmittedAsm();
+            if (part == 0) ptx_of[idx] = set_ptx;
+            kernel_objects[kernel_object_count] = kernels;
+            kernel_object_count += 1;
+            ptx_step.dependOn(&b.addInstallFile(set_ptx, b.fmt("{s}.ptx", .{name})).step);
 
-        // Offline assembly with the toolkit's ptxas, for reading the SASS. The
-        // driver JIT-compiles the embedded PTX at run time, so this is not what
-        // runs unless the cubin itself gets embedded (architecture.md, choice 8).
-        const ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
-        ptxas.addFileArg(set_ptx);
-        ptxas.addArg("-o");
-        const cubin = ptxas.addOutputFileArg(b.fmt("kernels_{s}.cubin", .{set}));
-        assemble_step.dependOn(&ptxas.step);
-        const cuobjdump = b.addSystemCommand(&.{ "cuobjdump", "-sass" });
-        cuobjdump.addFileArg(cubin);
-        const sass = cuobjdump.captureStdOut(.{});
-        sass_step.dependOn(&b.addInstallFile(cubin, b.fmt("kernels_{s}.cubin", .{set})).step);
-        sass_step.dependOn(&b.addInstallFile(sass, b.fmt("kernels_{s}.sass", .{set})).step);
+            // Offline assembly with the toolkit's ptxas: what a harness
+            // embeds when `use_cubin`, and what the SASS listings show.
+            const ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
+            ptxas.addFileArg(set_ptx);
+            ptxas.addArg("-o");
+            const cubin = ptxas.addOutputFileArg(b.fmt("{s}.cubin", .{name}));
+            assemble_step.dependOn(&ptxas.step);
+            const cuobjdump = b.addSystemCommand(&.{ "cuobjdump", "-sass" });
+            cuobjdump.addFileArg(cubin);
+            const sass = cuobjdump.captureStdOut(.{});
+            sass_step.dependOn(&b.addInstallFile(cubin, b.fmt("{s}.cubin", .{name})).step);
+            sass_step.dependOn(&b.addInstallFile(sass, b.fmt("{s}.sass", .{name})).step);
+            images[part] = if (use_cubin) cubin else set_ptx;
+        }
+        images_of[idx] = images;
     }
     const ptx_toy = ptx_of[0];
     const ptx_expert_probe = ptx_of[1];
-    const ptx_first_layer = ptx_of[2];
-    const ptx_model = ptx_of[3];
+    const images_first_layer = images_of[2];
+    const images_model = images_of[3];
 
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
@@ -210,8 +246,8 @@ pub fn build(b: *std.Build) void {
     // Compiling the kernels is part of the CPU tests: a kernel that no longer
     // builds must block a commit. So is assembling them where the toolkit is
     // installed: inline PTX is only checked by ptxas.
-    for (kernel_objects) |kernels| test_step.dependOn(&kernels.step);
-    if (b.findProgram(.{ .names = &.{"ptxas"} }) != null) test_step.dependOn(assemble_step);
+    for (kernel_objects[0..kernel_object_count]) |kernels| test_step.dependOn(&kernels.step);
+    if (has_ptxas) test_step.dependOn(assemble_step);
 
     // `test-gpu` runs on the card. Machine safety (AGENTS.md) applies.
     const gpu_tests_mod = b.createModule(.{
@@ -272,10 +308,10 @@ pub fn build(b: *std.Build) void {
 
     // The same harness on the first layer (quick) and on the whole model
     // (17 GiB of weights, minutes of CPU twin).
-    const Harness = struct { name: []const u8, step: []const u8, about: []const u8, model: []const u8, ptx: std.Build.LazyPath, in_test_ref: bool };
+    const Harness = struct { name: []const u8, step: []const u8, about: []const u8, model: []const u8, images: []const std.Build.LazyPath, in_test_ref: bool };
     for ([_]Harness{
-        .{ .name = "ref-layer", .step = "test-layer", .about = "First layer against the reference dumps (GPU)", .model = "inkling_first_layer", .ptx = ptx_first_layer, .in_test_ref = true },
-        .{ .name = "ref-model", .step = "test-inkling", .about = "Whole model against the reference dumps (GPU, 17.5 GiB)", .model = "inkling2_mini", .ptx = ptx_model, .in_test_ref = false },
+        .{ .name = "ref-layer", .step = "test-layer", .about = "First layer against the reference dumps (GPU)", .model = "inkling_first_layer", .images = images_first_layer, .in_test_ref = true },
+        .{ .name = "ref-model", .step = "test-inkling", .about = "Whole model against the reference dumps (GPU, 17.5 GiB)", .model = "inkling2_mini", .images = images_model, .in_test_ref = false },
     }) |harness| {
         const harness_options = b.addOptions();
         harness_options.addOption([]const u8, "model", harness.model);
@@ -309,11 +345,15 @@ pub fn build(b: *std.Build) void {
         });
         harness_mod.addOptions("ref_options", ref_options);
         harness_mod.addOptions("harness_options", harness_options);
-        harness_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = harness.ptx });
+        harness_mod.addImport("kernel_images", imagesModule(b, harness.model, harness.images));
         const harness_test = b.addTest(.{ .name = harness.name, .root_module = harness_mod });
         b.step(harness.step, harness.about).dependOn(&b.addRunArtifact(harness_test).step);
         if (harness.in_test_ref) test_ref_step.dependOn(&b.addRunArtifact(harness_test).step);
-        test_step.dependOn(&harness_test.step);
+        // The unit tests keep the harness compiling, on the first layer
+        // only: with the CPU twin of the whole model it is 4 minutes of code
+        // generation (2026-11-23), on every commit that touches a kernel.
+        // The kernels of the whole model are still compiled and assembled.
+        if (harness.in_test_ref) test_step.dependOn(&harness_test.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

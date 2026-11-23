@@ -41,6 +41,9 @@ pub const Error = cuda.Error || error{
     KernelGaveUp,
 };
 
+/// Most kernel images a model can be cut in.
+pub const max_images = 16;
+
 /// Launch geometry of the megakernel.
 pub const MegaGrid = struct {
     /// CTAs. All must be resident at once for the grid barrier to complete:
@@ -73,7 +76,9 @@ pub const Options = struct {
 /// that is current at `init` must be current for every other call.
 pub fn Engine(comptime Model: type) type {
     return struct {
-        module: cuda.Module,
+        /// One per kernel image; kernel `index` is in module `index % count`.
+        modules: [max_images]cuda.Module,
+        module_count: usize,
         stream: cuda.Stream,
         functions: [Model.kernels.len]cuda.Function,
         mega_function: ?cuda.Function,
@@ -102,25 +107,36 @@ pub fn Engine(comptime Model: type) type {
 
         /// Loads the kernels, allocates every buffer of the model for its
         /// worst case and uploads `weights` (the data section of the weights
-        /// file). Nothing is allocated afterwards.
-        pub fn init(ptx: [:0]const u8, weights: []const u8, options: Options) Error!Self {
+        /// file). Nothing is allocated afterwards. `images` are the kernel
+        /// modules the build made of the model, in order: PTX text, or
+        /// cubins assembled by `ptxas`.
+        pub fn init(images: []const [:0]const u8, weights: []const u8, options: Options) Error!Self {
             std.debug.assert(weights.len <= Model.weights_bytes);
+            std.debug.assert(images.len >= 1 and images.len <= max_images);
             const info = try cuda.memInfo();
             if (info.used() + Model.device_bytes > options.vram_limit) return error.VramBudgetExceeded;
 
-            var error_log: [4096]u8 = undefined;
-            var jit: cuda.Jit = .{ .error_log = &error_log };
-            const module = cuda.Module.loadPtx(ptx, &jit) catch |err| {
-                std.log.err("PTX rejected by the driver ({t}):\n{s}", .{ err, jit.errorText() });
-                return error.JitFailed;
-            };
-            errdefer release(module.unload());
+            var modules: [max_images]cuda.Module = undefined;
+            var loaded: usize = 0;
+            errdefer for (modules[0..loaded]) |module| release(module.unload());
+            var jit_ms: f32 = 0;
+            for (images) |image| {
+                var error_log: [4096]u8 = undefined;
+                var jit: cuda.Jit = .{ .error_log = &error_log };
+                modules[loaded] = cuda.Module.loadPtx(image, &jit) catch |err| {
+                    std.log.err("kernel image {d} rejected by the driver ({t}):\n{s}", .{ loaded, err, jit.errorText() });
+                    return error.JitFailed;
+                };
+                loaded += 1;
+                jit_ms += jit.wall_time_ms;
+            }
 
             var self: Self = .{
-                .module = module,
+                .modules = modules,
+                .module_count = loaded,
                 .stream = undefined,
                 .functions = undefined,
-                .mega_function = if (options.mega != null) try module.function(Model.mega_name) else null,
+                .mega_function = if (options.mega != null) try modules[0].function(Model.mega_name) else null,
                 .mega = options.mega orelse .{ .workers = 1 },
                 .sequence = options.sequence orelse .{ .workers = 1 },
                 .weights = 0,
@@ -128,10 +144,9 @@ pub fn Engine(comptime Model: type) type {
                 .registers = 0,
                 .visits = 0,
                 .control = 0,
-                .jit_ms = jit.wall_time_ms,
+                .jit_ms = jit_ms,
             };
-            @setEvalBranchQuota(100_000);
-            inline for (Model.kernels, 0..) |kernel, index| self.functions[index] = try module.function(kernel.name);
+            for (&Model.kernel_info, &self.functions, 0..) |kernel, *function, index| function.* = try modules[index % loaded].function(kernel.name);
 
             self.stream = try cuda.Stream.create(.{});
             errdefer release(self.stream.destroy());
@@ -161,7 +176,7 @@ pub fn Engine(comptime Model: type) type {
             }
             self.freeBuffers();
             release(self.stream.destroy());
-            release(self.module.unload());
+            for (self.modules[0..self.module_count]) |module| release(module.unload());
         }
 
         fn freeBuffers(self: *Self) void {
@@ -224,21 +239,19 @@ pub fn Engine(comptime Model: type) type {
         }
 
         fn launchAll(self: *Self, comptime level: runtime.Level) Error!void {
-            @setEvalBranchQuota(100_000);
-            inline for (comptime Model.launches(level)) |launch| try self.launchOne(launch);
+            for (comptime Model.launches(level)) |launch| try self.launchOne(launch);
         }
 
-        fn launchOne(self: *Self, comptime launch: runtime.layout.Launch) Error!void {
-            const phase = Model.kernels[launch.kernel].phase;
-            const sequence = phase.stages.len != 0;
-            const lanes: u32 = if (sequence) self.sequence.lanes else phase.lanes;
+        fn launchOne(self: *Self, launch: runtime.layout.Launch) Error!void {
+            const info = Model.kernel_info[launch.kernel];
+            const lanes: u32 = if (info.sequence) self.sequence.lanes else info.lanes;
             // One group of `width` threads per item; a sequence has its grid.
-            const threads: u32 = @max(1, phase.items(self.rows)) * phase.width;
+            const threads: u32 = @max(1, info.items(self.rows)) * info.width;
             try cuda.launch(self.functions[launch.kernel], .{
-                .grid = .{ .x = if (sequence) self.sequence.workers else (threads + lanes - 1) / lanes },
+                .grid = .{ .x = if (info.sequence) self.sequence.workers else (threads + lanes - 1) / lanes },
                 .block = .{ .x = lanes },
                 .stream = self.stream,
-            }, .{ self.control + ctx_offset, @as(u32, launch.visit) });
+            }, .{ self.control + ctx_offset, @as(u32, @intCast(launch.visit)) });
         }
 
         /// The graph of one step at `level`, captured on first use. The step's
@@ -263,16 +276,16 @@ pub fn Engine(comptime Model: type) type {
 
         /// Queues `count` consecutive launches of the plan at `level`,
         /// starting at launch `first`: one phase, or a few, for timing.
-        pub fn enqueuePart(self: *Self, comptime level: runtime.Level, comptime first: usize, comptime count: usize) Error!void {
-            inline for (comptime Model.launches(level)[first..][0..count]) |launch| try self.launchOne(launch);
+        pub fn enqueuePart(self: *Self, comptime level: runtime.Level, first: usize, count: usize) Error!void {
+            for ((comptime Model.launches(level))[first..][0..count]) |launch| try self.launchOne(launch);
         }
 
         /// Queues launch `index` of the plan at `level`, `count` times in a
         /// row. For timing one operation: it runs on whatever the last step
         /// left, and an operation that works in place is applied `count`
         /// times, so the buffers need a `reset` afterwards.
-        pub fn enqueueRepeated(self: *Self, comptime level: runtime.Level, comptime index: usize, count: u32) Error!void {
-            for (0..count) |_| try self.launchOne(comptime Model.launches(level)[index]);
+        pub fn enqueueRepeated(self: *Self, comptime level: runtime.Level, index: usize, count: u32) Error!void {
+            for (0..count) |_| try self.launchOne((comptime Model.launches(level))[index]);
         }
 
         /// Moves to position `pos` without decoding up to it: the state keeps

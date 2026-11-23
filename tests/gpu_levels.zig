@@ -42,7 +42,7 @@ test "toy: every fusion level gives the bits of the CPU twin" {
     defer release(context.destroy());
     const workers: u32 = @intCast(try device.attribute(.multiprocessor_count));
 
-    var gpu = try engine.Engine(layout).init(ptx, weights, .{ .vram_limit = vram_limit, .mega = .{ .workers = workers } });
+    var gpu = try engine.Engine(layout).init(&.{ptx}, weights, .{ .vram_limit = vram_limit, .mega = .{ .workers = workers } });
     defer gpu.deinit();
     std.debug.print("toy: {d} kernels, {d} KiB on device, mega grid {d} x {d}\n", .{
         layout.kernels.len, layout.device_bytes / 1024, gpu.mega.workers, gpu.mega.lanes,
@@ -88,7 +88,7 @@ test "toy: a megakernel grid that cannot all arrive gives up instead of hanging"
     const context = try cuda.Context.create(device, .{});
     defer release(context.destroy());
 
-    var gpu = try engine.Engine(layout).init(ptx, weights, .{ .vram_limit = vram_limit, .mega = .{ .workers = 8 } });
+    var gpu = try engine.Engine(layout).init(&.{ptx}, weights, .{ .vram_limit = vram_limit, .mega = .{ .workers = 8 } });
     defer gpu.deinit();
 
     // The host lies about where the barrier count starts: the arrivals of the

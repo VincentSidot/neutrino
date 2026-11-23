@@ -30,6 +30,26 @@ pub const Kernel = struct {
     phase: model.desc.Phase,
 };
 
+/// What the host needs to launch a kernel, as run-time data: `Kernel` holds
+/// the phase itself, which only exists at comptime. With it the host walks
+/// tables in loops. Unrolling a plan launch by launch at comptime made the
+/// host binary of the whole model minutes of code generation (3837
+/// launches; architecture.md section 20).
+pub const KernelInfo = struct {
+    /// Exported symbol.
+    name: [:0]const u8,
+    /// Name of the phase.
+    phase: []const u8,
+    /// Threads per CTA when the phase is launched alone.
+    lanes: u32,
+    /// Threads that compute one item together.
+    width: u32,
+    /// Work items for `rows` token rows.
+    items: *const fn (rows: u32) u32,
+    /// The phase is a sequence: it runs on the sequence grid.
+    sequence: bool,
+};
+
 /// One launch of a plan.
 pub const Launch = struct {
     /// Index into `kernels`.
@@ -166,6 +186,29 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
             /// Every kernel of the model, megakernel excluded.
             pub const kernels: []const Kernel = kernel_table;
+            /// The same kernels as run-time data, same indices.
+            pub const kernel_info: [kernel_table.len]KernelInfo = blk: {
+                @setEvalBranchQuota(1_000_000);
+                var out: [kernel_table.len]KernelInfo = undefined;
+                for (kernel_table, &out) |kernel, *info| {
+                    // A function of its own: the address of the field of a
+                    // comptime phase is not a function the host can call.
+                    const count = struct {
+                        fn items(rows: u32) u32 {
+                            return kernel.phase.items(rows);
+                        }
+                    };
+                    info.* = .{
+                        .name = kernel.name,
+                        .phase = kernel.phase.name,
+                        .lanes = kernel.phase.lanes,
+                        .width = kernel.phase.width,
+                        .items = &count.items,
+                        .sequence = kernel.phase.stages.len != 0,
+                    };
+                }
+                break :blk out;
+            };
             /// Symbol of the megakernel.
             pub const mega_name: [:0]const u8 = prefix ++ "_mega";
             /// Grid barriers one megakernel step goes through: one per phase.

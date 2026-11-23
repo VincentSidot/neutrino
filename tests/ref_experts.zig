@@ -193,7 +193,7 @@ test "experts: the CPU twin is within the reference's noise, the GPU gives the t
     defer release(context.destroy());
     const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
     std.debug.print("expert probe, layer {d}: {d} MB of weights on the device\n", .{ probe.probed_layer, layout.weights_bytes / 1_000_000 });
-    var gpu = try engine.Engine(layout).init(ptx, arena, .{ .vram_limit = vram_limit, .mega = .{ .workers = sms } });
+    var gpu = try engine.Engine(layout).init(&.{ptx}, arena, .{ .vram_limit = vram_limit, .mega = .{ .workers = sms } });
     defer gpu.deinit();
 
     const gate_up = try gpa.alloc(f32, dims.top_k * 2 * dims.d_ff);

@@ -55,7 +55,8 @@ pub const Module = struct {
     handle: driver.Module,
 
     /// `cuModuleLoadDataEx` on NUL-terminated PTX text: JIT-compiles it for
-    /// the current context's device. `jit` supplies the log buffers and
+    /// the current context's device. Also takes a cubin assembled by
+    /// `ptxas`, which the driver loads as it is (the JIT time is then zero). `jit` supplies the log buffers and
     /// receives the logs' lengths and the JIT time, also when this fails.
     pub fn loadPtx(ptx: [:0]const u8, jit: *Jit) Error!Module {
         var options: [6]driver.JitOption = undefined;

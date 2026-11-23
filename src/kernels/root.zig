@@ -29,6 +29,13 @@ const selected: Executable = blk: {
     @compileError("no kernels for model '" ++ name ++ "'");
 };
 
+/// A model's kernels can be cut in several modules, compiled side by side:
+/// this one holds the kernels whose index is `part` modulo `parts`. One
+/// module of the 2475 kernels of the whole model took 49 s to generate and
+/// 35 s to assemble, on one core each (2026-11-23).
+const part: usize = @import("kernel_options").part;
+const parts: usize = @import("kernel_options").parts;
+
 /// The kernels that only exist to be measured or to test the driver bindings
 /// ship with the toy model.
 const with_probes = @import("std").mem.eql(u8, @import("kernel_options").model, "toy");
@@ -62,9 +69,11 @@ fn PhaseKernel(comptime Model: type, comptime index: usize) type {
 
 comptime {
     @setEvalBranchQuota(10_000_000);
-    for (selected.Model.kernels, 0..) |kernel, index| @export(&PhaseKernel(selected.Model, index).entry, .{ .name = kernel.name });
-    if (selected.mega) @export(&mega.Mega(selected.Model).entry, .{ .name = selected.Model.mega_name });
-    if (with_probes) {
+    for (selected.Model.kernels, 0..) |kernel, index| {
+        if (index % parts == part) @export(&PhaseKernel(selected.Model, index).entry, .{ .name = kernel.name });
+    }
+    if (selected.mega and part == 0) @export(&mega.Mega(selected.Model).entry, .{ .name = selected.Model.mega_name });
+    if (with_probes and part == 0) {
         @export(&probes.smokeSaxpy, .{ .name = "neutrino_smoke_saxpy" });
         @export(&probes.empty, .{ .name = "neutrino_empty" });
         @export(&probes.BarrierProbe(.{ .fence = true }).entry, .{ .name = "neutrino_barrier_fenced" });

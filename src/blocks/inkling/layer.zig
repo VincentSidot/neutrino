@@ -321,9 +321,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// The registers a mix works in. The messages of a controlled layer
         /// and its attention mix do not depend on each other: each has its
         /// own, so that they can be computed side by side.
-        const MixRegs = struct { scale: []const u8, states: []const u8, score: []const u8, w: []const u8 };
-        const mix_regs: MixRegs = .{ .scale = "mix_scale", .states = "mix_states", .score = "mix_score", .w = "mix_w" };
-        const msg_regs: MixRegs = .{ .scale = "msg_scale", .states = "msg_states", .score = "msg_score", .w = "msg_w" };
+        const MixRegs = struct { scale: []const u8, states: []const u8, score: []const u8, weights: []const u8 };
+        const mix_regs: MixRegs = .{ .scale = "mix_scale", .states = "mix_states", .score = "mix_score", .weights = "mix_w" };
+        const msg_regs: MixRegs = .{ .scale = "msg_scale", .states = "msg_states", .score = "msg_score", .weights = "msg_w" };
 
         /// The weights of a mix: softmax of the scores of its `states` states.
         inline fn mixSoftmax(comptime states: u32, logits: anytype) [states]f32 {
@@ -391,7 +391,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
                 fn weights(b: anytype, token: u32, which: u32) void {
                     const terms = mixSoftmax(states, b.reg(regs.score, token) + which * states);
-                    inline for (0..states) |idx| b.reg(regs.w, token)[which * states + idx] = terms[idx];
+                    inline for (0..states) |idx| b.reg(regs.weights, token)[which * states + idx] = terms[idx];
                 }
             };
             return &.{

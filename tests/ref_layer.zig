@@ -29,7 +29,8 @@ const whole_model = std.mem.eql(u8, harness.model, "inkling2_mini");
 const probe = if (whole_model) models.inkling2_mini else models.inkling_first_layer;
 
 const layout = probe.layout;
-const ptx: [:0]const u8 = @embedFile("kernels_ptx");
+/// The kernel modules of the model: PTX, or cubins when the build has `ptxas`.
+const kernel_images = @import("kernel_images").images;
 const vram_limit: u64 = 22 << 30;
 const testing = std.testing;
 const io = testing.io;
@@ -134,81 +135,53 @@ const edge_runs = [_]struct { first: u32, count: u32 }{
     .{ .first = models.inkling2_mini.limits.max_ctx - 3, .count = 3 },
 };
 
-/// Per-operation timing of the plan at `level`.
-fn Profile(comptime level: runtime.Level) type {
-    return struct {
-        /// The launches of one token step.
-        const plan = layout.launches(level);
+/// Times every launch of the plan at `level` at position `context` and
+/// prints the operations by decreasing share of a token step. Each launch is
+/// queued `repeats` times back to back outside a graph: the figure includes
+/// about a microsecond of host time per launch and reads weights that the
+/// previous repetition left in the caches. For what a kernel costs in a real
+/// step, use an nsys trace (`tools/nsys_ops.py`). The state is whatever the
+/// engine holds: timings, not values.
+fn profilePlan(gpa: std.mem.Allocator, comptime level: runtime.Level, gpu: *engine.Engine(layout), context: u32) !void {
+    const repeats = 16;
+    const plan = comptime layout.launches(level);
+    try gpu.seek(context);
+    try gpu.run(if (level == .ops) .ops else .phases);
+    try gpu.seek(context);
 
-        /// The distinct operation names of the plan, in order of first appearance.
-        const op_names: []const []const u8 = blk: {
-            @setEvalBranchQuota(100_000_000);
-            var names: []const []const u8 = &.{};
-            for (plan) |launch| {
-                const name = layout.kernels[launch.kernel].phase.name;
-                var known = false;
-                for (names) |seen| known = known or std.mem.eql(u8, seen, name);
-                if (!known) names = names ++ [_][]const u8{name};
-            }
-            break :blk names;
-        };
+    const Total = struct { nanos: u64 = 0, count: u32 = 0 };
+    var totals: std.array_hash_map.String(Total) = .empty;
+    defer totals.deinit(gpa);
+    for (plan, 0..) |launch, index| {
+        const start = std.Io.Timestamp.now(io, .awake);
+        try gpu.enqueueRepeated(level, index, repeats);
+        try gpu.wait();
+        const slot = try totals.getOrPutValue(gpa, layout.kernel_info[launch.kernel].phase, .{});
+        slot.value_ptr.nanos += @intCast(start.untilNow(io, .awake).toNanoseconds());
+        slot.value_ptr.count += 1;
+    }
+    try gpu.reset();
 
-        /// Index of each launch's operation in `op_names`.
-        const op_name_index: [plan.len]u16 = blk: {
-            @setEvalBranchQuota(100_000_000);
-            var out: [plan.len]u16 = undefined;
-            for (plan, &out) |launch, *slot| {
-                for (op_names, 0..) |name, idx| {
-                    if (std.mem.eql(u8, name, layout.kernels[launch.kernel].phase.name)) slot.* = idx;
-                }
-            }
-            break :blk out;
-        };
-
-        /// Times every launch of the plan at position `context` and prints the
-        /// operations by decreasing share of a token step. Each launch is queued
-        /// `repeats` times back to back, so its time includes the gap to the next
-        /// launch, as in a real step, and the sum should come close to the step time.
-        /// The state is whatever the engine holds: timings, not values.
-        fn run(gpu: *engine.Engine(layout), context: u32) !void {
-            const repeats = 16;
-            try gpu.seek(context);
-            try gpu.run(if (level == .ops) .ops else .phases);
-            try gpu.seek(context);
-            var nanos: [op_names.len]u64 = @splat(0);
-            var count: [op_names.len]u32 = @splat(0);
-            @setEvalBranchQuota(100_000_000);
-            inline for (0..plan.len) |index| {
-                const start = std.Io.Timestamp.now(io, .awake);
-                try gpu.enqueueRepeated(level, index, repeats);
-                try gpu.wait();
-                nanos[op_name_index[index]] += @intCast(start.untilNow(io, .awake).toNanoseconds());
-                count[op_name_index[index]] += 1;
-            }
-            try gpu.reset();
-
-            var order: [op_names.len]u16 = undefined;
-            for (&order, 0..) |*slot, idx| slot.* = @intCast(idx);
-            std.mem.sort(u16, &order, &nanos, struct {
-                fn before(totals: *const [op_names.len]u64, lhs: u16, rhs: u16) bool {
-                    return totals[lhs] > totals[rhs];
-                }
-            }.before);
-            var total: u64 = 0;
-            for (nanos) |value| total += value;
-            const step_us = @as(f64, @floatFromInt(total)) / repeats / 1000.0;
-            std.debug.print("  profile of {t} at position {d}: {d} launches, {d:.1} ms per token if nothing else costs\n", .{ level, context, plan.len, step_us / 1000.0 });
-            std.debug.print("  operation                               per token   us each   us per token   share   cumulated\n", .{});
-            var cumulated: f64 = 0;
-            for (order) |idx| {
-                const micros = @as(f64, @floatFromInt(nanos[idx])) / repeats / 1000.0;
-                cumulated += micros;
-                std.debug.print("  {s:<38} {d:>10} {d:>9.1} {d:>14.0} {d:>6.1}% {d:>10.1}%\n", .{
-                    op_names[idx], count[idx], micros / @as(f64, @floatFromInt(count[idx])), micros, 100.0 * micros / step_us, 100.0 * cumulated / step_us,
-                });
-            }
+    totals.sort(struct {
+        values: []const Total,
+        /// Largest total first.
+        pub fn lessThan(ctx: @This(), lhs: usize, rhs: usize) bool {
+            return ctx.values[lhs].nanos > ctx.values[rhs].nanos;
         }
-    };
+    }{ .values = totals.values() });
+    var total: u64 = 0;
+    for (totals.values()) |value| total += value.nanos;
+    const step_us = @as(f64, @floatFromInt(total)) / repeats / 1000.0;
+    std.debug.print("  profile of {t} at position {d}: {d} launches, {d:.1} ms per token if nothing else costs\n", .{ level, context, plan.len, step_us / 1000.0 });
+    std.debug.print("  operation                               per token   us each   us per token   share   cumulated\n", .{});
+    var cumulated: f64 = 0;
+    for (totals.keys(), totals.values()) |name, value| {
+        const micros = @as(f64, @floatFromInt(value.nanos)) / repeats / 1000.0;
+        cumulated += micros;
+        std.debug.print("  {s:<38} {d:>10} {d:>9.1} {d:>14.0} {d:>6.1}% {d:>10.1}%\n", .{
+            name, value.count, micros / @as(f64, @floatFromInt(value.count)), micros, 100.0 * micros / step_us, 100.0 * cumulated / step_us,
+        });
+    }
 }
 
 /// The reference tensors of one position, by slot, in dump order.
@@ -342,7 +315,7 @@ test "against the reference: every tensor, every visit, every position; then the
         context = try cuda.Context.create(try cuda.Device.get(0), .{});
         errdefer release(context.destroy());
         const sms: u32 = @intCast(try (try cuda.Device.get(0)).attribute(.multiprocessor_count));
-        gpu = try engine.Engine(layout).init(ptx, arena, .{ .vram_limit = vram_limit, .mega = null, .sequence = .{ .workers = sms, .lanes = harness.sequence_lanes } });
+        gpu = try engine.Engine(layout).init(kernel_images, arena, .{ .vram_limit = vram_limit, .mega = null, .sequence = .{ .workers = sms, .lanes = harness.sequence_lanes } });
         std.debug.print("kernels loaded: JIT {d:.1} s\n", .{gpu.jit_ms / 1000.0});
     }
     defer if (run_gpu) {
@@ -601,7 +574,9 @@ test "against the reference: every tensor, every visit, every position; then the
         }
     }
 
-    if (run_gpu and whole_model and harness.profile) try Profile(if (harness.fused) .phases else .ops).run(&gpu, harness.profile_context);
+    if (run_gpu and whole_model and harness.profile) {
+        if (harness.fused) try profilePlan(gpa, .phases, &gpu, harness.profile_context) else try profilePlan(gpa, .ops, &gpu, harness.profile_context);
+    }
 
     if (run_twin) std.debug.print("  tensor                       n   rel RMS: mean      worst (pos, slot)   min cosine\n", .{});
     for (tap_names, agreement) |name, seen| {

@@ -1306,3 +1306,141 @@ memory, element-wise operations recomputed in place of being stored and
 read back, reductions only where the model has them. First candidate: the
 loop controllers (2.8 ms per token in 37 stages). The megakernel in the sense
 of one launch per token is not what this experiment argues for.
+
+## 19. Step 6: what a small kernel costs, wide loads, the loop controllers by levels (2026-11-23)
+
+Working tree on `c247442`. SM clock 1940 to 1950 MHz, 61 to 66 °C (case fans
+on from this section on).
+
+### Three wrong guesses, and the instrument that was missing
+
+§18 left an interpretation unmeasured: why a small operation costs 2 to 3 µs.
+Three explanations were tried on the per-operation profile of the harness,
+each as a change of `quant.float.rowPart`, and none moved it:
+
+| Guess | Change | Controller gate (64 rows of 4608) |
+|---|---|---|
+| a thread waits for one load per element | loads issued 8 at a time | 8.7 → 8.6 µs |
+| a lane waits for each cache line of its share in turn | every line touched ahead | 8.7 → 9.4 to 10.1 µs |
+| a warp load on 32 different lines costs 32 lines | lanes interleaved (another definition, other bits) | 8.7 → 6.7 to 7.1 µs |
+
+The profile could not have settled it: it launches each kernel 16 times in a
+row outside a graph, so it adds about 1 µs of host time per launch, reads
+weights that the previous repetition left in L2, and moves by ±1 µs from one
+run to the next.
+
+The instrument is `nsys profile -t cuda --cuda-graph-trace=node` on the
+harness decoding 1100 tokens, and `tools/nsys_ops.py`, which gives per
+operation the duration of the kernel and the gap to the next one over the
+last 32 tokens (operation names from `neutrino kernels`). Tracing costs
+about 5 ms per token of wall time; the kernel durations add up to the
+untraced step.
+
+What the trace of the unfused plan says (context ~1100, 20.3 ms of kernels
+per token):
+
+- **The gaps are nothing**: 0.07 µs between two kernels of the graph, 0.5 ms
+  per token in all.
+- **A kernel that does almost nothing runs for 1.4 to 1.9 µs.** 41 of the
+  operations are there.
+- Kernels that read megabytes 10.0 ms; the three products of the controllers
+  (gate, gain, forget) 2.7 ms; the other row sums 3.8 ms; the small
+  operations 4.3 ms.
+- A sum over 2304 elements took 3.1 to 4.5 µs, a gate 12 to 13 µs, a gain or
+  a forget 7 to 8 µs.
+
+### Wide loads
+
+A model that fits those numbers: a kernel costs its floor, plus about 20 ns
+for each load a thread makes one after the other (a lane of a 2304-element
+sum made 72 or 144 of them, a gate lane 288). The remedy is in AGENTS.md
+since the first day and had not been applied to the float rows: 128-bit
+loads. `quant.float.rowPartWide` and `dotRowFixedWide` load four F32 at a
+time (`ld.v4` needs 16-byte alignment: rows of tensors and register entries
+have it) and add them in the same order: same bits, checked by a unit test
+and by the fingerprints.
+
+| Per kernel, nsys, context ~1100 | before | wide loads |
+|---|---|---|
+| RMS scale of 2304 elements | 3.1 to 3.4 µs | 2.1 to 2.4 µs |
+| scales of a mix (up to 6 rows) | 4.4 to 4.5 µs | 2.9 to 3.2 µs |
+| scores of a mix | 6.4 to 7.8 µs | 3.9 µs |
+| controller gate | 11.9 to 13.2 µs | 8.2 to 10.1 µs |
+| controller gain or forget | 7.0 to 7.8 µs | 4.8 to 5.3 µs |
+
+Decode of 1100 tokens of long1, unfused: 20.44 → 18.72 ms per token (kernel
+time in the trace 20.32 → 18.61 ms). A gate is still 8 to 10 µs: its 64 rows
+come from DRAM, 4.5 cache lines per lane one after the other. That part of
+the model (about 1 µs per miss a warp waits for) is inferred from this one
+kernel, not isolated.
+
+### The inputs of attention on a controlled layer, by levels
+
+On the 24 visits of passes 2 and 3, the messages, the attention mix, the
+three controllers, the three norms and the three operands are 37 operations
+in a row: 164 µs per visit in the first trace, 123 µs with wide loads. Most
+do not wait for one another. `controlled_inputs` in
+`blocks/inkling/layer.zig` computes them in eight levels, each a phase:
+
+1. RMS scales of the two banked states and of the mix states;
+2. scores of the normalised states against the message and mix queries;
+3. the four messages and the mixed inputs (each thread works the softmax of
+   two to six scores out again);
+4. per controller, the scales of its input and of its message;
+5. the three low-rank gates (192 rows), the concatenated operand scaled on
+   the way;
+6. gain, forget and the blend, per element;
+7. the three norm scales;
+8. weighted norm and 16-bit operand, a sub-block of 16 per thread.
+
+The messages and the mix go side by side, so do the three controllers
+(each has its own entry of the controller registers now, the messages their
+own mix registers), and an element-wise result is recomputed by whoever
+needs it instead of being stored by one kernel and read back by the next.
+Every value comes out of the same operations in the same order as at level
+0: fingerprints identical on p1, on 1100 and on 2048 tokens of long1, in the
+unfused plan (new registers) and in the fused one.
+
+| | level 0, wide loads | fused |
+|---|---|---|
+| inputs of attention, controlled layer | 37 kernels, 123 µs | 4 launches (8 levels), 40 µs |
+| launches per token | 3837 | 896 |
+| one step in a CUDA graph, context ~1150 | 18.6 to 19.8 ms | 17.0 to 17.1 ms |
+| decode of long1, 2048 tokens, logits to the host | 18.7 ms (1100 tokens) | 17.8 ms, 56.1 tok/s |
+
+GPU and CPU twin bit-identical on p1 and at the context edges with the wide
+loads and the new registers (the twin runs level 0; the host side of the
+fused levels and of sequences is still not exercised by any test).
+
+**Pair against llama.cpp**, decode of the 2048 tokens of long1, two rounds
+with the order reversed, SM clock 1937 to 1950 MHz, 66 to 67 °C (tok/s):
+
+| | round 1 | round 2 |
+|---|---|---|
+| neutrino, fused plan | 55.8 | 54.9 |
+| llama.cpp, default | 47.7 | 47.8 |
+| llama.cpp, fusion off | 46.3 | 46.3 |
+
+Read with care: llama.cpp is 8 % below its own figures of §17 (51.9 to
+52.4, and 50.1 unfused) and neutrino is not below its own (56.1 alone, an
+hour earlier). The desktop was busier during this pair (2.8 GiB of VRAM
+held by other applications instead of 1.4, the card at 37 % when idle), and
+it seems to cost llama.cpp more. Against llama.cpp's best figures neutrino
+is 5 to 8 % ahead; in this pair, 16 %. With that load the whole model peaks
+at 21.2 GiB of VRAM, under the 22 GiB limit by less than 1 GiB.
+
+Where the fused step stands (nsys, context ~1100, 17.9 ms of kernels in 896
+launches per token): expert products 4.0 ms, head 1.3, dense attention
+products 3.9, scores and values 1.4; then the sequences that are still
+level 0 operations behind barriers: `attn_out..21` and `attn_out..15` (from
+the attention output to the router, with the FFN controller) 2.3 ms,
+`attn_sink..15/18` (convolutions, clips, KV store, bias table) 1.9 ms, the
+softmax 0.7, the plain attention mix 0.5.
+
+### Next
+
+In order of what the trace shows: the same treatment for the chain from the
+attention output to the router (2.3 ms) and for the one from the
+projections to the scores (1.9 ms); the gate with its row brought into
+shared memory by the whole CTA; wide loads in the kernels that read the
+quantised weights, which are 10 ms and were not looked at with this model.

@@ -1489,3 +1489,102 @@ Not done: the twin of the whole model is still 229 s to build (one host
 function per kernel, optimised with safety checks), needed only for a
 validation against the twin; and the harness is rebuilt whenever a kernel
 source changes, because it imports the model description (31 s).
+
+## 21. Step 6: the rest of the layer by levels, and what the weight kernels execute (2026-11-23)
+
+Working tree on `759a613`. SM clock 1932 to 1945 MHz, 65 to 67 °C.
+
+### Levels everywhere in the layer
+
+The treatment of §19 applied to the two chains the trace pointed at, on
+every layer:
+
+- **From the five projections to the scores** (15 operations, 18 on a global
+  layer) in three levels: the sums that only need the projections side by
+  side (sink, squares of Q and R scaled on the way, the taps of global
+  layers); K and V, whose lanes run the short convolution of their own four
+  elements, state write included, before squaring them; then one
+  element-wise kernel for Q, the two cache cells and the bias table, the
+  relative query worked out on the way.
+- **From the attention output to the experts' input** (15 operations, 21
+  with the fourth controller) in 8 or 11 levels: convolution and residual in
+  one pass, the mix with its states normalised on the way, the controller as
+  in §19, norm and operand per sub-block, the router's probabilities stored
+  with its logits.
+- Smaller ones: the weights of the keys computed by the lanes that add them,
+  the gate applied by the thread that adds the values, the tail of the layer
+  (weighted expert rows, convolution, residual) by one thread per element.
+
+Same bits: fingerprints identical on p1, on 1100 and on 2048 tokens of
+long1; the fused plan against level 0, both on the GPU, at the context edges
+(`-Dref-model-edges` without the twin: positions 1021 to 1026, 2048 to 2051,
+4093 to 4095, which no prompt reaches); GPU and CPU twin bit-identical at
+level 0 after the refactors.
+
+| Per layer visit, nsys, context ~1100 | §19 | now |
+|---|---|---|
+| projections to scores | 36.4 µs (47.3 global) | 10.4 + 5.3 µs |
+| attention output to experts' input, plain layer | 34.4 µs | 29.8 µs |
+| same, controlled layer | 62.4 µs | 35.5 µs |
+| values, gate, operand | 7.6 µs | 5.3 µs |
+| tail of the layer | 8.0 µs | 5.7 µs |
+| softmax | 13.5 µs | 13.4 µs |
+
+| | §19 | now |
+|---|---|---|
+| kernel time per token in the trace | 17.9 ms | 15.0 ms |
+| launches per token | 896 | 992 |
+| decode of 1100 tokens of long1 | 17.3 ms per token | 15.3 to 15.5 ms (65 tok/s) |
+| decode of 2048 tokens of long1 | 17.8 ms (56.1 tok/s) | 15.8 ms (63.2 tok/s) |
+
+Two things the trace corrected on the way:
+
+- **A fusion can cost more than it saves.** One thread doing SITU and the
+  operand for a sub-block of 16 hidden elements ran sixteen times two tanh
+  and a sigmoid in a row: 11.1 µs, against 2.7 and 2.3 µs for the two
+  kernels it replaced. What a thread does one thing after the other is the
+  cost, loads or arithmetic alike. Undone.
+- **A stage with more items than the sequence grid has threads pays a round
+  per multiple.** The element-wise kernel of attention (30 000 items) has a
+  grid of its own for that reason.
+
+The plain layer gained little on the second chain (34.4 to 29.8 µs for 15
+operations become 8 levels): its levels are 3.7 µs each, the router among
+them (128 rows of 2304 on 82 warps). Not looked at further.
+
+### The kernels that read the weights
+
+They are 8.6 ms of the 15.0, at 37 to 52 % of the bandwidth (22 % for the
+smallest, `attn_r_raw`). Read in the SASS
+with `tools/sass_kernel.py` (instruction mix and loops of a function; the
+counts were prepared by a subagent and its reading checked on two kernels):
+
+- **No load of a weight or of the operand is wider than 32 bits** in any of
+  them, and none spills (`LDL`/`STL`: zero).
+- **Dense products** (Q8_0 rows, and the head): 14 load instructions per
+  16 weights, 33 to 39 instructions in all. Four are weight words, one the
+  F16 scale (shared by two sub-blocks, loaded for each), and **nine are the
+  16-bit operand, read from global memory**, each lane at its own place:
+  32 cache lines for one load instruction of a warp. A lane makes 56 or 70
+  loads for its share of a row. 37 to 43 % of the bandwidth.
+- **Expert products** (NVFP4): the operand is in shared memory
+  (`LDS.128`), 4 global loads per 16 weights, one of them a table lookup
+  whose address depends on the scale word just loaded; the loop is not
+  unrolled, 77 instructions per 16 weights, about 20 of which rebuild the
+  same constants, and the scale word is loaded again for each of the four
+  sub-blocks that share it. 48 to 51 %.
+
+Reading (to be tested, not measured): the dense kernels are held by the
+number of cache lines their loads touch, mostly for the operand, since
+they execute few instructions per cycle (about 0.15 warp instructions per
+SM cycle on `attn_q_raw`, from the counts and its duration); the expert
+kernels, which already stage the operand, are closer to an instruction
+budget (about 0.76).
+
+### Next
+
+1. Dense products: the operand in shared memory, as the experts have it
+   (`prepare`), and the 16 weights of a sub-block in one 128-bit load. Same
+   bits. They are 5.0 ms per token with the head.
+2. Expert products: what does not change in the loop out of it, wider loads
+   of the codes, the scale word once per four sub-blocks. 3.6 ms.

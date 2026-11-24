@@ -2407,3 +2407,53 @@ In every variant the sequence grows by what the kernel loses: nothing
 gained. Removed (the patch is in the scratchpad). It could pay only if
 threads with nothing else to do issued the prefetches without a stage of
 their own, and then 2 µs per kernel at best.
+
+## 30. Step 6: a product that starts while its operand is being made (2026-11-24)
+
+The question behind the megakernel: can the weights of the next product
+travel while the levels before it compute? One pair, the sequence
+`attn_gated..2` (two stages, 4.44 µs in a trace) and `attn_proj` (7.5 MB,
+14.21 µs), 18.65 µs together, in one experimental kernel on the grid of
+the product: 154 CTAs of 15 warps, all resident (52 registers). The row
+product is cut in two (`quant.rows.rowLoad`, `rowUse`); a warp's loads are
+pinned by a fence and wait in its registers. Not in the code: a stash
+(`git stash list`), measured with the clock and a timeline of its own.
+
+| variant | prelude passed | product stored | in a trace | state |
+|---|---|---|---|---|
+| the first warp of each CTA runs the two stages, the 14 others load at once | 11.57 µs | 15.5 | 18.61 | same |
+| same, no memory fence at the stage barriers | | | 18.12 | same |
+| the CTAs of 5 SMs run the stages and load nothing | 12.35 | 15.8 | | differs, run to run |
+| same, the loads a warp every 0.5 µs | 10.45 | 14.1 | | differs |
+| first warps again, the loads a warp every 0.5 µs | 3.94 | 13.06 | | same |
+| same, and all the loads left as soon as the prelude is done | 3.94 | 12.50 | 15.42 | same |
+
+- Loads issued all at once fill a queue that is the whole card's: the two
+  stages, 4 µs alone, take 11.6 µs behind them, and as long on SMs that
+  load nothing (if a grid of two CTAs per SM puts CTA `c` on SM `c % 82`,
+  which was assumed, not checked). The fence of the barriers is not it.
+- Issued a warp at a time, at about the rate the memory delivers, they let
+  the stages through at their usual speed.
+- What is left after the prelude is the rest of the weights, the copy of
+  the operand and the sums: 8.6 µs, of which about 3 are the copy and the
+  sums of 30 warps per SM.
+- The two variants with CTAs that only run the stages compute something
+  else from one run to the next; not found. Their times are not to be
+  trusted.
+
+Result of the last variant, binaries run in turn (old, new, new, old, old,
+new; 54 to 66 °C, 1914 to 1952 MHz): 10.38, 10.47 and 10.48 ms per token
+before, 10.30, 10.34 and 10.36 after; the pair goes from 18.65 to 15.42 µs
+in a trace, 0.15 ms per token. Same state fingerprint.
+
+So the overlap exists and has to be throttled, and it is worth 3 µs on a
+pair, not the 8 µs of the weights: a megakernel built for it would get
+perhaps 0.4 to 0.5 ms per token from the three products that have levels
+in front of them and know their rows in advance (`attn_dense`, `attn_proj`,
+`ffn_moe_down`; `ffn_moe_gate_up` learns its experts in the last stage
+before it).
+
+Found on the way: on long1 the harness hashes the logits only where the
+reference dump has some, which is nowhere, so its `outputs` fingerprint is
+the hash of nothing. The state fingerprint is the one that says something
+there; p1 and the context edges hash real logits.

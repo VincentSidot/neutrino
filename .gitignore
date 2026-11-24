@@ -15,3 +15,6 @@ zig-pkg/
 
 # refdump build output
 tools/refdump/build/
+
+# Python bytecode of the tools
+__pycache__/

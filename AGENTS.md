@@ -94,6 +94,25 @@ main risk: they produce plausible-looking garbage with no error.
   ops (`HMMA`/`IMMA`) or `IDP4A` where expected, no register spills
   (`STL`/`LDL`).
 
+Tools for it, all run from the repository root (each has its usage in its
+docstring; files go to `zig-out/bench/` and `zig-out/lines/`):
+
+```sh
+tools/bench.py build TAG <zig options>   # build the whole-model harness once, keep its binary
+tools/bench.py ab BIN_A BIN_B            # run two binaries in turn, under the VRAM guard: the verdict
+tools/bench.py trace TAG BIN             # per-operation table of an nsys trace
+tools/budget.py TABLE                    # time against bytes read, post by post: the distance to the ceiling
+tools/kernels.py occupancy               # registers of each kernel, CTAs and threads an SM holds of it
+tools/kernels.py lines                   # machine code annotated with source lines; then `show SYMBOL`
+tools/sass_kernel.py LISTING --symbol S  # instruction mix, loops, load waves of a kernel
+tools/clock_table.py LOG MHZ             # time of every stage inside its kernel (-Dclock=true)
+```
+
+A full rebuild and run of the whole-model harness is 72 s (kernels 15 s,
+`ptxas` 4 s, host 29 s, run 22 s; 2026-11-24). Compare two versions with
+`bench.py ab`, not with two builds' first runs. An estimate is a hypothesis:
+state the cheapest measurement that could refute it and make that one first.
+
 ## Zig on the GPU (0.17.1)
 
 - Target: `-target nvptx64-cuda -mcpu=sm_86`. Kernels are

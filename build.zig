@@ -88,6 +88,10 @@ pub fn build(b: *std.Build) void {
     // What a harness embeds: cubins assembled here, or PTX for the driver to
     // JIT at every first load (architecture.md section 8, choice 8).
     const use_cubin = b.option(bool, "cubin", "Embed kernels assembled by ptxas instead of PTX (default: when ptxas is installed)") orelse has_ptxas;
+    // For reading machine code against its source (tools/kernels.py): the PTX
+    // keeps its `.loc` directives. Such PTX is not what a harness embeds, and
+    // `ptxas` only takes it once its debug sections are cut off.
+    const kernel_lines = b.option(bool, "kernel-lines", "Keep source line directives in the kernels' PTX (for `zig build ptx`, read by tools/kernels.py)") orelse false;
     const KernelSet = struct { name: []const u8, parts: u32 };
     const kernel_sets = [_]KernelSet{
         .{ .name = "toy", .parts = 1 },
@@ -112,6 +116,7 @@ pub fn build(b: *std.Build) void {
                 .target = gpu_target,
                 // Kernels are always optimised: Debug kernels are not a supported mode.
                 .optimize = .ReleaseFast,
+                .strip = if (kernel_lines) false else null,
             });
             for (shared_modules) |s| kernels_mod.addImport(s.name, s.module(b, &cache));
             kernels_mod.addOptions("kernel_options", set_options);

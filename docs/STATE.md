@@ -107,7 +107,8 @@ the cheapest measurement that could refute the estimate, made first.
 - The megakernel: the overlap it was hoped to buy measured small (section
   30). Not recommended as the next step.
 - An exit criterion for step 6. It has none, so its optimisation has no
-  natural end.
+  natural end. `docs/design/step7.md` proposes one, with the other
+  decisions step 7 needs before any of it is written.
 
 ## Known holes
 

@@ -2701,3 +2701,24 @@ a stage that computes almost nothing costs 0.5 to 1 µs of its thread's
 time (section 27). Not measured. The test: a sequence build with the clock
 and without the fence, stage times read; then the reviewer's protocol, if
 it does not empty the cache.
+
+**Tested the same day: refuted.** A clock build of the sequences without
+the fence, run right after one with it (a desktop at work on the card,
+51 to 55 °C, 1942 to 1959 MHz):
+
+- The stages do not get shorter. `ffn_residual..7` without the fence:
+  1.24, 1.25, 1.23, 1.17, 3.32, 4.54, 1.71 µs for its seven stages, which
+  is what the same stages take with the fence on a card at rest (1.19,
+  1.23, 1.51, 1.02, 3.29, 4.09, 1.75). A few stages that read almost
+  nothing lose 0.2 to 0.3 µs (`norm` 0.96 to 0.68). What a stage costs is
+  not the emptied cache.
+- The wait behind a stage is 0.15 to 0.2 µs shorter (0.49 to 0.32 behind a
+  stage of one warp): that is what the fence costs, about 0.12 ms per
+  token over 830 barriers.
+- **The results are wrong without it**: outputs `339bf2f6eba7c379`, state
+  `9849b5c1116ec1a9` on long1 at 1100 positions, against `a858ca8021fb5884`
+  / `416b2c87630fb571`. The fence is what makes a stage see what the one
+  before wrote; stale reads are not a theoretical risk.
+
+So a barrier in release/acquire terms has 0.12 ms per token to gain at
+most, and must be shown to give the right bits.

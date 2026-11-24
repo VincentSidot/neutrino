@@ -29,7 +29,7 @@ pub fn Mega(comptime Model: type) type {
                             // is a grid barrier anyway.
                             const stages: []const @TypeOf(phase) = if (phase.stages.len != 0) phase.stages else &.{phase};
                             inline for (stages) |stage| {
-                                runtime.exec.runOnDevice(stage, exec.current(stage.scratch_bytes), binding, exec.ops(stage.width));
+                                runtime.exec.runOnDevice(stage, exec.current(stage.scratch_bytes), binding, exec.opsOnSharedGrid(stage.width));
                                 if (!gate.pass()) return;
                             }
                         }

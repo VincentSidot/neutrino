@@ -87,8 +87,13 @@ the cheapest measurement that could refute the estimate, made first.
   in the table above. Since then the scores read a key once for its three
   query heads: 15.7 to 9.9 µs per launch, about 0.28 ms per token, measured
   with a desktop at work on the card and not yet at rest (section 33). The
-  stage behind, the weights of the window (6.6 µs, each lane walks 32
-  scores one after the other), is the next of the kind.
+  two stages behind (the weights of the window, the sum of the values) now
+  request their keys together instead of one at a time: 2.8 and 2.6 µs
+  less per launch, about 0.24 ms per token, same conditions. The budget
+  table above predates these three changes.
+- **What a stage costs.** The barrier's fence empties the SM's first-level
+  cache on every thread at every barrier; every stage may be starting
+  cold. A hypothesis with a short test (section 33).
 - **Levels**: 3.83 ms above the floor in 511 launches. A stage costs the
   trips to memory its threads make one after the other (section 27);
   merging stages only removes a barrier, 0.4 to 0.9 µs each (section 28).
@@ -111,18 +116,18 @@ the cheapest measurement that could refute the estimate, made first.
   counts arrivals with an atomic and polls with volatile loads, and the
   stage behind reads with ordinary loads. No documented release/acquire
   pattern, no stress test of data exchanged between CTAs across a barrier.
-  (Review of 2026-11-24, `docs/reviews/`.)
+  The reviews of 2026-11-24 (`docs/reviews/`) give a protocol in PTX's
+  documented terms and a design for the stress test; neither is done.
 - On the whole model the tensor-by-tensor comparison with the reference is
   reported, not enforced, and a tap missing from the dump is skipped.
-- A kernel started on a grid with more CTAs than its items need would run
-  `prepare` for a token row that does not exist (not the case of any plan
-  in use: a product's grid is exactly its items).
 
 - The CPU twin and the KL cover p1 (8 positions) only; perplexity one
   prompt of 2048 tokens.
 - `tools/budget.py` is written for this model and estimates what the KV
   cache reads from the context length.
 - One variant of the section 30 experiment computes different results from
-  run to run; not understood. It is not in the tree.
+  run to run. The second review found why in its code (CTAs that never
+  initialise a flag they then read); not yet confirmed by a run. It is not
+  in the tree.
 - Lines annotated by `tools/kernels.py lines` come from a build that orders
   the instructions of one kernel in nine differently from the embedded one.

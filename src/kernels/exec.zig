@@ -62,6 +62,12 @@ pub fn ops(comptime width: u32) runtime.exec.DeviceOps(width) {
     return .{ .barrier = blockBarrier, .groupSum = groupSum };
 }
 
+/// The same on a grid that is not the phase's own (the megakernel's): it
+/// can hold CTAs with no item.
+pub fn opsOnSharedGrid(comptime width: u32) runtime.exec.DeviceOps(width) {
+    return .{ .barrier = blockBarrier, .groupSum = groupSum, .surplus = true };
+}
+
 /// Scratch memory of a phase: a static shared-memory array per size, so that
 /// a kernel only reserves what its own phase asks for.
 fn Scratch(comptime bytes: u32) type {

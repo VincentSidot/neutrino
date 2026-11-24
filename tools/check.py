@@ -37,6 +37,25 @@ DIR = "zig-out/bench"
 HARNESS = ["zig", "build", "test-inkling"]
 FUSED = ["-Dref-model-twin=false", "-Dref-model-fused=true"]
 
+# What a run must print to count, case by case: a field a baseline happens
+# not to hold must not become optional.
+REQUIRED = {
+    "p1": {"outputs": 1, "state": 1, "kl_mean": 1, "edges": 3},
+    "long1@1100": {"outputs": 1, "state": 1},
+    "long1@2048": {"outputs": 1, "state": 1},
+}
+
+
+def lacking(key, got):
+    """Fields of case `key` that `got` lacks, or holds in the wrong number."""
+    out = []
+    for field, count in REQUIRED[key].items():
+        value = got.get(field)
+        if value is None or (isinstance(value, list) and len(value) != count):
+            out.append(field)
+    return out
+
+
 # name: (file, text to find, text to put, what it breaks, the check that must fail)
 MUTATIONS = {
     "operand-sub-block": (
@@ -117,19 +136,20 @@ def harness_step(name, key, options, reference, record, wanted_lines=()):
         detail = f"did not print: {missing[0]}"
     if key:
         want = reference.get(key, {})
-        # A run that printed no fingerprint proved nothing, recorded or not.
-        absent = [field for field in ("outputs", "state") if field not in got] + [field for field in want if field not in got]
+        # A run that did not print all its case requires proved nothing,
+        # recorded or not; neither did a baseline that lacks some of it.
+        absent = lacking(key, got)
         if absent:
             passed = False
-            detail = f"did not print: {', '.join(sorted(set(absent)))}"
+            detail = f"did not print: {', '.join(absent)}"
         elif record:
             if passed:
                 reference[key] = got
-        elif not want:
+        elif lacking(key, want):
             passed = False
-            detail = f"nothing recorded for {key} in {REFERENCE}"
+            detail = f"{REFERENCE} has no complete record for {key}: {', '.join(lacking(key, want))}"
         else:
-            wrong = [field for field in want if got.get(field) != want[field]]
+            wrong = [field for field in REQUIRED[key] if got.get(field) != want[field]]
             if wrong:
                 passed = False
                 detail = "; ".join(f"{field} {got.get(field)} (recorded {want[field]})" for field in wrong)
@@ -191,11 +211,15 @@ def mutate(names):
                 passed, log, seconds, _ = run(f"mutation_{name}", HARNESS + ["-Dref-model-gpu=false", "-Dref-model-positions=2"], guard=True)
                 caught = not passed and "CPU twin, fused plan against level 0: first difference" in open(log, errors="replace").read()
             else:
-                passed, log, seconds, _ = run(f"mutation_{name}", HARNESS + FUSED, guard=True)
+                # The harness fails its own KL assertion on such a defect: a
+                # non-zero exit is expected. What counts is that it ran to its
+                # fingerprint and its KL, was not killed, and printed other values.
+                passed, log, seconds, note = run(f"mutation_{name}", HARNESS + FUSED, guard=True)
                 got = printed(log)
                 want = reference["p1"]
-                ran = "outputs" in got and "state" in got
-                caught = ran and any(got.get(field) != want[field] for field in ("outputs", "state", "kl_mean"))
+                fields = ("outputs", "state", "kl_mean")
+                ran = all(field in got for field in fields) and "WATCHDOG" not in note and "TIMEOUT" not in note
+                caught = ran and any(got[field] != want[field] for field in fields)
             if not caught:
                 print(f"      {name}: the run did not report the defect; see {log}")
         finally:

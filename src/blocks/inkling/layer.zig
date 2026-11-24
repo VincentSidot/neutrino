@@ -1015,7 +1015,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 // Thirty thousand items of up to 48 loads: a grid of its own
                 // rather than eleven rounds of the sequence grid.
                 alone(each("attn_outputs", q_width + 2 * kv_width + (extent + 1) * dims.n_head, null, attnOutputs)),
-                alone(byWarpSums("attn_scores", dims.n_kv_head * span, heads_per_kv, scoreParts, scoreStores)),
+                // One query head per KV head has nothing to share: the definition's warps.
+                if (heads_per_kv == 1)
+                    alone(byWarp("attn_scores", dims.n_head * span, null, scorePart, scoreStore))
+                else
+                    alone(byWarpSums("attn_scores", dims.n_kv_head * span, heads_per_kv, scoreParts, scoreStores)),
                 each("attn_block_max", dims.n_head * key_blocks, null, blockMax),
                 each("attn_max", dims.n_head, null, scoreMax),
             };

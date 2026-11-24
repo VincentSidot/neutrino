@@ -2675,3 +2675,29 @@ Same conditions as above (a desktop at work on the card, two traces taken
 one after the other): about 0.24 ms per token, to be measured at rest.
 `attn_value_parts` goes from 40 to 96 registers and from 12 CTAs per SM to
 5; its 256 CTAs still fit at once. Same fingerprints.
+
+### The second review, and a hypothesis from it
+
+`docs/reviews/2026-11-24-gpt-6-codex-1.md`. Two things beyond the fixes:
+
+- The variant of section 30 whose results changed from run to run has a
+  bug of its own that explains it: the CTAs that only waited never
+  initialised the flag `gave_up` in their shared memory, which holds
+  whatever the kernel before them left there, and returned without
+  computing their rows when it was not zero (and could read the base of
+  the arrival count after the others had advanced it). Not a hole in the
+  barrier. To be confirmed by running that variant with the flag cleared.
+- A protocol for the barrier in documented terms: the CTA's first thread
+  counts its arrival with `atom.acq_rel.gpu.global.add`, polls with
+  `ld.acquire.gpu.global`, the CTA meets on `bar.sync` before its ordinary
+  loads, and no thread runs `membar.gl`. `ptxas` takes these at
+  `.version 7.1` for sm_86 (the reviewer's check, offline).
+
+Today's fence is `MEMBAR.SC.GPU`, `ERRBAR`, `CCTL.IVALL` on every thread
+at every barrier: the last one empties the SM's first-level cache. Every
+stage then starts cold, the addresses it reads through the visit table
+included, each a trip to L2 before the trip for the data. That may be why
+a stage that computes almost nothing costs 0.5 to 1 µs of its thread's
+time (section 27). Not measured. The test: a sequence build with the clock
+and without the fence, stage times read; then the reviewer's protocol, if
+it does not empty the cache.

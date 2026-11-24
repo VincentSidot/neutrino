@@ -49,6 +49,9 @@ fn check(comptime phase: desc.Phase) void {
         if (!std.math.isPowerOfTwo(phase.width) or phase.width > 32) @compileError("phase '" ++ phase.name ++ "': width must be a power of two up to 32");
         if (phase.sums == 1) {
             if (phase.run != null or phase.part == null or phase.store == null) @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 has `part` and `store`");
+            if (phase.parts != null or phase.stores != null) @compileError("phase '" ++ phase.name ++ "': `parts` and `stores` are for a phase of several sums");
+        } else if (phase.sums == 0) {
+            @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 computes at least one sum");
         } else {
             if (phase.sums > 4 or phase.run != null or phase.part != null or phase.store != null or phase.after != null or phase.parts == null or phase.stores == null) @compileError("phase '" ++ phase.name ++ "': a phase of several sums has `parts` and `stores` only, four sums at most");
         }
@@ -65,6 +68,11 @@ pub fn DeviceOps(comptime width: u32) type {
         /// Sum over the calling thread's group of `width` lanes, in butterfly
         /// order. Every lane of the warp must call it.
         groupSum: fn (comptime width: u32, value: f32) callconv(.@"inline") f32,
+        /// The grid can hold more CTAs than the phase has items for (it is
+        /// not the phase's own grid): such a CTA must not prepare anything,
+        /// its first item does not exist. A kernel on its own grid has none
+        /// and keeps the code without the test.
+        surplus: bool = false,
     };
 }
 
@@ -79,7 +87,8 @@ pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, com
     var first: u32 = 0;
     while (first < total) : (first +|= per_round) {
         if (phase.prepare) |prepare| {
-            prepare(x, b, first + (x.index - x.lane) / width);
+            const cta_first = first + (x.index - x.lane) / width;
+            if (!ops.surplus or cta_first < total) prepare(x, b, cta_first);
             ops.barrier();
         }
         const item = first + x.index / width;

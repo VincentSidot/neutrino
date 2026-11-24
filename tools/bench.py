@@ -202,6 +202,8 @@ def cmd_ab(args):
           f"largest spread of one binary {spread:.2f} ms: {verdict}")
     if len(prints["A"]) != 1 or len(prints["B"]) != 1:
         sys.exit("a binary printed more than one fingerprint over its runs: it does not compute the same thing each time")
+    if "no fingerprint" in prints["A"] | prints["B"]:
+        sys.exit("a binary printed no fingerprint: nothing says what it computed")
     if prints["A"] != prints["B"]:
         print("THE TWO BINARIES DO NOT PRINT THE SAME FINGERPRINT: they do not compute the same thing, the times compare different work")
 

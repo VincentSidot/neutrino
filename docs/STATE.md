@@ -1,0 +1,96 @@
+# State of the engine
+
+The page to read first. `docs/design/architecture.md` is the notebook: every
+experiment in order, with its numbers. This page is what is true now, and it
+is rewritten, not appended to. Last update: 2026-11-24.
+
+## Where the project is
+
+Roadmap step 6 (fusion), on Inkling 2 Mini (UD-IQ4_XS) and one RTX 3090.
+Steps 1 to 5 are closed. `main` and `step6/fusion` are the same commit.
+
+## Speed
+
+Decode of long1, 1100 tokens, logits read back at every token, card at rest
+(47 to 65 °C, SM clock 1921 to 1964 MHz): **10.36 to 10.48 ms per token,
+about 96 tok/s**. llama.cpp on the same card and tokens: 58.6 tok/s at 2048
+tokens (measured against an older neutrino, 82 tok/s then; not re-run).
+
+Where a token goes (`tools/budget.py` on a trace of the last 32 tokens;
+bytes are those of the device layout):
+
+| post | launches | ms | MB read | floor ms | of the bandwidth | above the floor |
+|---|---|---|---|---|---|---|
+| experts (two products) | 96 | 2.75 | 1874 | 2.00 | 73 % | 0.75 |
+| projections of attention | 96 | 2.07 | 1385 | 1.48 | 71 % | 0.59 |
+| scores and values | 96 | 1.07 | 201 (estimate) | 0.22 | 20 % | 0.86 |
+| head | 1 | 0.67 | 576 | 0.62 | 92 % | 0.05 |
+| levels (everything small) | 511 | 4.16 | 303 | 0.32 | 8 % | 3.83 |
+| token | 800 | 10.72 | 4339 | 4.64 | 43 % | 6.09 |
+
+The floor is bytes read divided by 936 GB/s: 216 tok/s. The engine is at
+43 % of it.
+
+## Correctness
+
+`tools/check.py` runs all of it and compares with `tests/fingerprints.json`.
+
+- Unit tests of every kernel family; lint.
+- Fused plan on p1 (8 positions): KL against llama.cpp 4.3e-4 on average,
+  same top-1 everywhere; same bits as the unfused plan at the three context
+  edges (window fills, ring wraps, context ends).
+- Fused plan on long1, 1100 and 2048 positions: fingerprints of the logits
+  of every position and of the state.
+- CPU twin on p1: level 0 against the reference tensor by tensor, the fused
+  plan against level 0 bit for bit, the GPU against the twin bit for bit.
+- Perplexity on long1 (2047 positions): 4.3287, llama.cpp 4.3302 (default)
+  and 4.3290 (fusion off). The engine is as far from the reference as the
+  reference's two configurations are from each other.
+- `tools/check.py mutate` breaks the code in four places and wants the
+  checks to fail.
+
+## How to work on it
+
+`AGENTS.md` lists the commands. In short: `tools/bench.py build` then
+`bench.py ab` to compare two versions (never two first runs), `bench.py
+trace` and `tools/budget.py` for where the time is, `-Dclock=true` and
+`tools/clock_table.py` for the time of a stage inside its kernel,
+`tools/kernels.py` for registers, occupancy and machine code against its
+source. A full rebuild and run is 72 s.
+
+Before optimising something: its line in the budget table, an estimate, and
+the cheapest measurement that could refute the estimate, made first.
+
+## Leads, with what is known
+
+- **Occupancy of the dense products.** 16 of the 27 `attn_dense` kernels,
+  4 of the 27 `ffn_moe_gate_up_scaled` and `attn_proj` take 48 registers and
+  hold two CTAs per SM instead of three. The expert products ran 4 µs faster
+  with three (section 25). Not tried on these.
+- **Scores and values**: 20 % of the bandwidth, 0.86 ms above their floor.
+  Not looked at since they were fused.
+- **Levels**: 3.83 ms above the floor in 511 launches. A stage costs the
+  trips to memory its threads make one after the other (section 27);
+  merging stages only removes a barrier, 0.4 to 0.9 µs each (section 28).
+  The heaviest single line is the ranking of the experts.
+- **A product that starts during the levels before it**: 3 µs per pair once
+  its loads are throttled, perhaps 0.4 to 0.5 ms per token on three pairs
+  (section 30). Experimental code in a `git stash`.
+
+## Decisions waiting for the owner
+
+- The megakernel: the overlap it was hoped to buy measured small (section
+  30). Not recommended as the next step.
+- An exit criterion for step 6. It has none, so its optimisation has no
+  natural end.
+
+## Known holes
+
+- The CPU twin and the KL cover p1 (8 positions) only; perplexity one
+  prompt of 2048 tokens.
+- `tools/budget.py` is written for this model and estimates what the KV
+  cache reads from the context length.
+- One variant of the section 30 experiment computes different results from
+  run to run; not understood. It is not in the tree.
+- Lines annotated by `tools/kernels.py lines` come from a build that orders
+  the instructions of one kernel in nine differently from the embedded one.

@@ -9,6 +9,10 @@ The model is a pretext. The first target is Inkling 2 Mini (see
 `docs/models/inkling-2-mini.md`), chosen because it is latency-bound: that is
 where fusion matters most. Later models must fit the same engine.
 
+`docs/STATE.md` says where the engine is now: speed, where a token's time
+goes, what is checked, open leads and decisions. Read it first and keep it
+true; `docs/design/architecture.md` is the notebook behind it.
+
 Kernels are written in Zig and compiled through Zig's NVPTX backend
 (Zig → PTX → SASS). The host side is Zig on the CUDA Driver API (`libcuda`).
 No CUDA C++, no `nvcc` in the build.
@@ -80,6 +84,18 @@ matches it.
 
 Silent numerical bugs (a wrong scale, a wrong layout, a wrong index) are the
 main risk: they produce plausible-looking garbage with no error.
+
+```sh
+tools/check.py           # lint, unit tests, then the fused plan on the card against tests/fingerprints.json
+tools/check.py --full    # also the CPU twin (level 0 and the fused plan) and the long prompt
+tools/check.py mutate    # breaks the code on purpose: every mutation must make a check fail
+```
+
+A harness prints a fingerprint of its logits and of its state. A change
+meant to keep the bits must keep the recorded ones; one meant to move them
+records new ones (`--record`) and says why. A check that has never been seen
+to fail is not known to check anything: when adding one, break what it
+guards and watch it fail (add the breakage to `mutate`).
 
 ## Performance methodology
 

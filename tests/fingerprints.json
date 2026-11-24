@@ -1,0 +1,17 @@
+{
+  "comment": "What the whole-model harness must print (tools/check.py). A change meant to keep the bits keeps these; a change meant to move them records new ones with `tools/check.py --record` and says why in its commit.",
+  "p1": {
+    "outputs": "7802cfd6b9543ffb",
+    "state": "03e6c65c073441ab",
+    "kl_mean": "4.302e-4",
+    "edges": ["95b7ffda03c8fb41", "dc5788d42fd71324", "af3d3fcd2572b954"]
+  },
+  "long1@1100": {
+    "outputs": "a858ca8021fb5884",
+    "state": "416b2c87630fb571"
+  },
+  "long1@2048": {
+    "outputs": "877e9f83b3466b2b",
+    "state": "39d9a21ed27c7150"
+  }
+}

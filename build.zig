@@ -367,8 +367,13 @@ pub fn build(b: *std.Build) void {
         harness_mod.addOptions("harness_options", harness_options);
         harness_mod.addImport("kernel_images", imagesModule(b, harness.model, harness.images));
         const harness_test = b.addTest(.{ .name = harness.name, .root_module = harness_mod });
-        b.step(harness.step, harness.about).dependOn(&b.addRunArtifact(harness_test).step);
-        if (harness.in_test_ref) test_ref_step.dependOn(&b.addRunArtifact(harness_test).step);
+        // A harness runs on the card and prints what it measured there
+        // (fingerprints, times): a cached pass prints nothing and checks
+        // nothing, so its run is never taken from the cache.
+        const harness_run = b.addRunArtifact(harness_test);
+        harness_run.has_side_effects = true;
+        b.step(harness.step, harness.about).dependOn(&harness_run.step);
+        if (harness.in_test_ref) test_ref_step.dependOn(&harness_run.step);
         // The unit tests keep the harness compiling, on the first layer
         // only: with the CPU twin of the whole model it is 4 minutes of code
         // generation (2026-11-23), on every commit that touches a kernel.

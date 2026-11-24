@@ -969,11 +969,30 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const row = b.reg("attn_w", token) + head * span;
             const most = b.reg("attn_stat", token)[2 * head];
             var acc: f32 = 0;
-            var age = ages.first;
-            while (age < ages.end) : (age += 1) {
-                const term = mathx.exp(scores[age] - most);
-                row[age] = term;
-                acc += term;
+            if (comptime key_share % 4 != 0) {
+                var age = ages.first;
+                while (age < ages.end) : (age += 1) {
+                    const term = mathx.exp(scores[age] - most);
+                    row[age] = term;
+                    acc += term;
+                }
+                return acc;
+            }
+            // The lane's scores all requested before the first exponential.
+            // Walked one by one, each of the 32 was a trip to memory the
+            // lane waited for: 6.6 us for this phase (architecture.md
+            // section 33). Those past the visible keys are loaded too, the
+            // row has them, and not used.
+            var held: [key_share / 4]@Vector(4, f32) = undefined;
+            inline for (&held, 0..) |*four, index| four.* = quant.float.laneQuad(f32, scores + ages.first, index);
+            quant.float.loadsIssued();
+            inline for (0..key_share) |offset| {
+                const age = ages.first + offset;
+                if (age < ages.end) {
+                    const term = mathx.exp(held[offset / 4][offset % 4] - most);
+                    row[age] = term;
+                    acc += term;
+                }
             }
             return acc;
         }
@@ -1505,6 +1524,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const key_chunks = keyChunks(span);
         const key_blocks = keyBlocks(span);
 
+        /// Keys whose values and weights a thread of `valueParts` requests
+        /// together: 16 values and 12 loads of four weights, about 70
+        /// registers.
+        const value_wave = 16;
+
         /// The ages lane `member` of chunk `chunk` is in charge of, cut to the
         /// `visible` keys.
         inline fn laneAges(chunk: u32, member: u32, visible: u32) struct { first: u32, end: u32 } {
@@ -1605,10 +1629,37 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const column = kv_head * head_dim + dim;
             const weights = b.reg("attn_w", token) + first_head * span;
             var acc: [heads_per_kv]f32 = @splat(0);
-            var age = ages.first;
-            while (age < ages.end) : (age += 1) {
-                const value: f32 = values(b, pos - age)[column];
-                inline for (&acc, 0..) |*sum, sub| sum.* = @mulAdd(f32, weights[sub * span + age], value, sum.*);
+            if (comptime key_share % value_wave != 0) {
+                var age = ages.first;
+                while (age < ages.end) : (age += 1) {
+                    const value: f32 = values(b, pos - age)[column];
+                    inline for (&acc, 0..) |*sum, sub| sum.* = @mulAdd(f32, weights[sub * span + age], value, sum.*);
+                }
+            } else {
+                // `value_wave` keys at a time: their values and their weights
+                // requested together, then the products in the order of the
+                // ages. One by one, each key was a trip to memory. A key not
+                // visible yet has no cell: the newest stands in for its load.
+                comptime var start: u32 = 0;
+                inline while (start < key_share) : (start += value_wave) {
+                    var cells: [value_wave]KvElem = undefined;
+                    var held: [heads_per_kv][value_wave / 4]@Vector(4, f32) = undefined;
+                    inline for (&cells, 0..) |*cell, offset| {
+                        const age = ages.first + start + @as(u32, offset);
+                        cell.* = values(b, pos - @as(u32, @min(age, visible - 1)))[column];
+                    }
+                    inline for (&held, 0..) |*head_weights, sub| {
+                        inline for (head_weights, 0..) |*four, index| four.* = quant.float.laneQuad(f32, weights + @as(u32, sub) * span + ages.first + start, index);
+                    }
+                    quant.float.loadsIssued();
+                    inline for (0..value_wave) |offset| {
+                        const age = ages.first + start + @as(u32, offset);
+                        if (age < ages.end) {
+                            const value: f32 = cells[offset];
+                            inline for (&acc, 0..) |*sum, sub| sum.* = @mulAdd(f32, held[sub][offset / 4][offset % 4], value, sum.*);
+                        }
+                    }
+                }
             }
             const out = b.reg("kqv_part", token) + ((chunk * dims.n_head + first_head) * lanes + member) * head_dim + dim;
             inline for (acc, 0..) |sum, sub| out[sub * lanes * head_dim] = sum;

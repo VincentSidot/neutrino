@@ -2654,3 +2654,24 @@ What is left in that kernel: 9.9 µs for 2.1 MB of keys, more than four
 times their floor; ten of its nineteen loads are addresses read through
 the visit table. And the stage behind it, the weights of the window, walks
 32 scores one after the other in each lane (6.6 µs).
+
+**The weights of the window and the values.** Behind the scores, two
+stages walked their keys one at a time, a load and its use in each turn of
+a loop the compiler cannot unroll (its bounds are the lane's ages):
+`attn_weigh` (a lane's 32 scores, an exponential and a store each) and
+`attn_value_parts` (a thread's 32 values, three weights and three
+multiply-adds each). Both now request their inputs together behind a fence
+and then compute in the order of the ages: the 32 scores in eight loads,
+the values and weights 16 keys at a time (16 loads of a value, 12 of four
+weights, about 70 registers). A key that is not visible yet has no cell:
+the newest one is loaded in its place and not used.
+
+| µs per launch | before | after |
+|---|---|---|
+| `attn_block_max..3` (40 per token; holds `attn_weigh`) | 11.91 | 9.14 |
+| `attn_value_parts` (48 per token) | 7.96 | 5.35 |
+
+Same conditions as above (a desktop at work on the card, two traces taken
+one after the other): about 0.24 ms per token, to be measured at rest.
+`attn_value_parts` goes from 40 to 96 registers and from 12 CTAs per SM to
+5; its 256 CTAs still fit at once. Same fingerprints.

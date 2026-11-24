@@ -63,7 +63,7 @@ const load_wave = 72;
 /// CTA barrier, not `--register-usage-level`). The kernels that call this
 /// get 90 to 170 registers per thread: free where an SM runs a few warps of
 /// them, and more than a CTA of 13 warps or so can be launched with.
-inline fn loadsIssued() void {
+pub inline fn loadsIssued() void {
     if (comptime builtin.cpu.arch == .nvptx64) asm volatile ("membar.cta;");
 }
 

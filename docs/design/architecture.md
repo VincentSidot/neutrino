@@ -2023,3 +2023,266 @@ Two ways, neither tried: a row share that issues the loads of its weights
 before the operand is staged, so that the copy and the barrier run while
 they travel; fewer and longer-lived CTAs, each warp taking several rows of
 its expert in turn. The decode (0.3 ms per token) comes after.
+
+### The posts, with the bytes they read
+
+Trace of `278912f`, 32 tokens near context 1100, 992 launches and 11.78 ms
+of kernels per token (two traces: 11.777 and 11.783), 40 to 47 °C, 1962 to
+1981 MHz. Bytes are those of the device layouts, summed over the 48 visits
+from the profile of the weights file; the floor is those bytes at 936 GB/s.
+
+| Post | ms per token | read per token | floor, ms | share of the bandwidth |
+|---|---|---|---|---|
+| expert products | 2.74 | 1874 MB | 2.00 | 73 % |
+| `gate_up` (48 x 36.0 µs) | 1.73 | 1258 MB | 1.34 | 78 % |
+| `down` (48 x 21.1 µs) | 1.01 | 616 MB | 0.66 | 65 % |
+| dense products of attention | 2.80 | 1385 MB | 1.48 | 53 % |
+| `attn_proj` (14.1 µs) | 0.68 | 361 MB | 0.39 | 57 % |
+| `attn_q_raw` (12.9 µs) | 0.62 | 370 MB | 0.40 | 64 % |
+| `attn_gate_logit` (12.6 µs) | 0.61 | 365 MB | 0.39 | 64 % |
+| `attn_k_raw` (7.2 µs) | 0.35 | 122 MB | 0.13 | 38 % |
+| `attn_v_raw` (7.0 µs) | 0.34 | 120 MB | 0.13 | 38 % |
+| `attn_r_raw` (4.4 µs) | 0.22 | 47 MB | 0.05 | 23 % |
+| scores and values of attention | 1.06 | 204 MB of KV | 0.22 | 20 % |
+| head | 0.66 | 576 MB | 0.62 | 94 % |
+| the other 511 launches | 4.52 | about 300 MB (F32, BF16) | 0.32 | 7 % |
+| all | 11.78 | 4.34 GB | 4.64 | 39 % |
+
+**Correction to the shares given above.** Sections 24 and 25 divided the mean
+time of an expert launch by the bytes of an NVFP4 layer (23.9 and 11.9 MB).
+The layers whose experts the file requantises read more, and the mean over
+the 48 visits is 26.2 and 12.8 MB: `gate_up` is at 78 % of the bandwidth and
+`down` at 65 %, not 70 and 55. For the same reason the loads that the
+ablations isolate (27.5 and 13.3 µs) are at the floor of those bytes (28.0
+and 13.7 µs), not at 93 to 96 % of it: part of the fixed 5.2 and 4.5 µs
+already overlaps the weights, and what the expert products can still give
+back is 0.74 ms per token at most.
+
+## 26. Step 6: what the levels wait for (2026-11-24)
+
+Card at rest, `278912f`, decode of 1100 tokens of long1, traces of 32 tokens;
+39 to 52 °C, 1965 to 1982 MHz.
+
+### Every level alone
+
+`-Dpack=false`, two traces that agree within 2 %. 1412 launches of levels,
+4.91 ms per token, of which 1.88 are the floor of a kernel (1.33 µs) and
+2.95 are above it. In sequences the same levels take 4.52 ms in 511
+launches: packing gives back 0.39 of the 1.88, so a stage of a sequence
+costs about as much as a launch (1.1 µs, deduced from those two totals, not
+measured directly).
+
+| Level | per token | µs each | above the floor, µs per token |
+|---|---|---|---|
+| `attn_weigh` | 48 | 7.4 | 292 |
+| `attn_scales` | 48 | 5.7 | 210 |
+| `ffn_router` | 48 | 5.6 | 204 |
+| `loop_in_ctrl_gates` | 24 | 9.8 | 203 |
+| `ffn_x` | 48 | 4.7 | 163 |
+| `attn_outputs` | 48 | 4.7 | 160 |
+| `ffn_in_scores` | 48 | 4.5 | 153 |
+| `loop_in_ctrl` | 24 | 7.6 | 151 |
+| `ffn_ctrl_gates` | 24 | 7.5 | 148 |
+| `ffn_tail` | 48 | 3.7 | 114 |
+| `ffn_ctrl_blend` | 24 | 5.6 | 102 |
+| `attn_block_max` | 48 | 3.4 | 101 |
+| `attn_kv_scales` | 48 | 3.3 | 96 |
+| `loop_in_scores` | 24 | 4.9 | 84 |
+| `loop_in_x` | 24 | 4.3 | 72 |
+
+### Five of them taken apart
+
+Variants that compute something else on purpose, in a worktree, never
+committed. "No tensor": the weights a body reads are replaced by a register
+it reads already. "Body off": a row share returns 0, an element-wise body
+stores a zero. µs per launch, each level alone:
+
+| Level | whole | no tensor | body off |
+|---|---|---|---|
+| `ffn_in_scores` | 4.52 | 2.67 | 1.22 |
+| `ffn_ctrl_gates` | 7.51 | 3.82 | 1.19 |
+| `ffn_ctrl_blend` | 5.60 | 2.12 | 1.20 |
+| `ffn_router` | 5.57 | 2.82 | 1.80 |
+| `ffn_x` | 4.72 | 4.14 | 3.47 |
+| `loop_in_ctrl_gates` | 9.78 | 4.53 | 1.22 |
+| `loop_in_ctrl` | 7.63 | 2.14 | 1.23 |
+
+- **A lane walks its share in a loop that loads, computes, then loads
+  again**: `quant.float.sharePartScaled` takes two 16-byte loads and four
+  fused multiply-adds per turn, and the next turn's loads wait for them. A
+  gate is 36 turns, a score 18: 6.3 and 3.3 µs, about 180 ns per turn when
+  one of the two loads is a weight and 75 when both are registers. The
+  loads of a share issued before the first product would be one trip.
+- `ffn_x` is something else: 3.5 µs remain when it only stores zeros. It
+  makes 26 32-bit stores per thread (16 values, 8 words, a scale, a sum);
+  its quantisation costs nothing (4.70 µs without it).
+- The router's store (sigmoid, bias, three stores) is 0.6 µs.
+
+### The same stages inside their sequence
+
+One stage silenced at a time in the packed plan, µs per launch of the
+sequence (`ffn_residual..8` on the 24 visits of the first pass,
+`ffn_residual..11` on the 24 controlled ones):
+
+| | 8 stages | 11 stages |
+|---|---|---|
+| whole | 25.65 | 31.15 |
+| router off | 19.59 | 28.44 |
+| mix scores off | 23.24 | 30.22 |
+| fourth controller off (gates and blend) | | 29.87 |
+
+The router costs 6.1 µs in the first-pass sequence, more than alone: its
+128 rows are 4096 lanes for a grid of 2624, two rounds. And every stage
+costs two to three times less on a controlled visit: the fourth controller
+1.3 µs there against 10.7 alone. Not explained.
+
+Upper bounds, from the bodies switched off: `loop_in_ctrl_gates` and
+`loop_in_ctrl`, kernels of their own in the packed plan too, 0.36 ms per
+token; the router 0.21; the mix scores 0.08; the fourth controller 0.03.
+
+## 27. Step 6: the levels timed from inside (2026-11-24)
+
+Section 26 took the levels apart by removing things from them. Two of its
+conclusions were wrong, and what it could not explain has a simple cause.
+Card at rest, long1, 1100 positions, the last 32 tokens, as before. Nothing
+of this section is in the code: scratch worktree, removed.
+
+### The bytes first
+
+What section 26 forgot to count:
+
+| kernel | µs | reads | floor at 936 GB/s |
+|---|---|---|---|
+| `loop_in_ctrl_gates` | 9.85 | 3.54 MB (three `down`) | 3.78 |
+| `loop_in_ctrl` | 7.70 | 3.54 MB (three `gain`, three `forget`) | 3.78 |
+| `ffn_ctrl_gates`, `ffn_ctrl_blend`, `ffn_router` | | 1.18 MB each | 1.26 |
+| `ffn_in_scores` | | 9 KB | 0 |
+
+Of the 0.36 ms per token section 26 gave as the upper bound for the two
+controller kernels, 0.18 is the floor.
+
+### A clock in every kernel
+
+`%clock64` is a cycle counter per SM (`mov.u64 %r, %clock64;`): only
+differences taken by one thread mean anything. The instrument: in a
+sequence kernel, thread 0 of CTA 0 stamps the start and the end of its own
+work in every stage, keeps the stamps in shared memory and adds the
+differences to a table in device memory once the last stage is done; in a
+kernel of one phase, lane 0 of every CTA adds its time from entry to the
+end of its work (sum, maximum and count, with atomics, after the work).
+One row of 32 words per kernel behind the `Step`, counted from position
+1068 on, printed by the harness after the decode. Cycles become time at
+the SM clock `nvidia-smi` reports.
+
+It costs 0.2 ms per token (11.63 against 11.43 ms, first run after a build
+both) and it agrees with nsys: a sequence is 1.5 to 1.8 µs longer in the
+trace than from its entry to the end of thread 0's last stage, a kernel of
+one phase 0.1 to 0.5 µs longer than its slowest lane 0. A kernel with
+nothing to do (`advance`) is 0.31 µs inside and 1.19 in the trace: 0.9 µs
+of a launch are outside the kernel.
+
+The two sequences that lead to the experts, µs of thread 0 in each stage
+(36 °C, 1984 MHz):
+
+| stage | `ffn_residual..8` (56 registers) | `ffn_residual..11` (100 registers) |
+|---|---|---|
+| `ffn_residual` | 1.21 | 1.19 |
+| `ffn_in_scales` | 1.76 | 1.23 |
+| `ffn_in_scores` | 3.05 | 1.58 |
+| `ffn_in` | 1.06 | 1.05 |
+| `ffn_ctrl_scales` | | 0.96 |
+| `ffn_ctrl_gates` | | 3.98 |
+| `ffn_ctrl_blend` | | 3.88 |
+| `ffn_norm_scale` | 1.13 | 0.97 |
+| `ffn_x` | 2.65 | 2.62 |
+| `ffn_router` | 7.17 | 3.90 |
+| `ffn_moe_topk` | 1.86 | 1.83 |
+| waits at the barriers | 3.89 (7) | 5.84 (10) |
+| whole, in the trace | 25.65 | 31.15 |
+
+The 266 sequence launches of a token hold 3.13 ms: 2.56 in the stages,
+0.49 in the waits at their 901 barriers (0.55 µs each; 0.41 behind a stage
+where a single warp works, which is the barrier alone), 0.09 before the
+first stage. The stages that weigh most per token: `attn_weigh` 315 µs,
+`ffn_router` 266, `attn_scales` 247, `ffn_x` 126, `attn_kv_scales` 116,
+`ffn_in_scores` 111, `ffn_ctrl_gates` 96, `ffn_ctrl_blend` 93,
+`loop_in_scores` 92, `ffn_moe_topk` 89, `loop_in_mix` 78.
+
+### Why a controlled visit is cheaper: registers
+
+The same source, the same stage, half the time. The sequence of a
+controlled visit holds the blend of the fourth controller, which needs 100
+registers; the other one has 56, `loop_in_ctrl_gates` alone 48. `ptxas`
+gives a kernel the registers of its most demanding part and then issues
+the loads of every loop as early as that budget allows. Static load waves
+(`tools/sass_kernel.py`; a wave ends where an instruction needs a value
+still on its way):
+
+| loop | few registers | 100 registers |
+|---|---|---|
+| router, 36 wide loads | 13 waves (2+6+5+4+4+…) | 7 (2+18+18+1+1+1+2) |
+| mix scores, 36 | 11 (2+5+5+3+4+…) | 5 (2+18+15+4+1) |
+| a sum of squares, 18 | 5 (1+6+6+6+1) | 3 (1+18+1) |
+| controller gates, 72 | 20 of 4 (alone, 48 registers) | 7 (2+16+13+14+15+15+1) |
+
+So the time of these stages is the number of trips to memory a lane makes
+one after the other, which is what section 26 said, and the number of
+trips is decided by the assembler from the registers the kernel happens to
+have.
+
+It also explains the fourth controller's 1.3 µs. Its two stages cost 7.9 µs
+in the sequence. Silencing them takes the 100 registers away: the other
+stages are assembled the slow way again and give back most of what was
+removed. **An ablation of one stage of a fused kernel changes the code of
+the others.** Time the stages from inside instead.
+
+### The order of the loads in the source is not kept
+
+Tried first: the loads of a whole share (72 elements, 36 wide loads)
+written before the first product in `rowPartWide` and `sharePartScaled`.
+The PTX has them in a row; `ptxas` moves each one back next to its first
+use. `loop_in_ctrl_gates` stays at 42 registers and 20 waves, the router
+goes from 13 waves to 11 (7.17 to 5.39 µs), the gates do not move.
+
+What does not change that, tried on the PTX of one kernel without the
+card: `--register-usage-level` 0, 5 and 10 (the same code), volatile loads
+(`LDG.E.128.STRONG.SYS`, still 20 waves), a global store after the loads,
+a `bar.sync` after the loads. What does: a memory fence after the loads,
+`membar.cta` (one `MEMBAR` instruction): 152 registers, waves of
+2+33+32+8+1.
+
+### With the fence
+
+`rowPartWide` and `sharePartScaled` with the loads of 72 elements issued
+first and `membar.cta` behind them, µs of thread 0 (41 °C, 1970 MHz):
+
+| stage | before | fenced |
+|---|---|---|
+| `ffn_router`, first pass | 7.17 | 4.09 |
+| `ffn_router`, controlled | 3.90 | 3.84 |
+| `ffn_in_scores`, first pass | 3.05 | 1.51 |
+| `ffn_in_scales`, first pass | 1.76 | 1.24 |
+| `loop_in_scores` | 3.84 | 1.57 |
+| `loop_in_scales` | 1.86 | 1.02 |
+| `attn_mix_scores` | 2.39 | 1.56 |
+| `attn_mix_scale` | 1.54 | 1.02 |
+| `ffn_ctrl_gates` | 3.98 | 3.35 |
+| `ffn_ctrl_blend` (not touched; its kernel has 166 registers now) | 3.88 | 2.96 |
+| `loop_in_ctrl_gates`, slowest lane 0 (mean) | 9.38 (7.87) | 6.73 (4.97) |
+
+The sequences lose 0.28 ms per token, `loop_in_ctrl_gates` 0.06; the
+decode goes from 11.63 to 11.27 ms per token (both instrumented, both the
+first run after a build), fingerprints `0409638ee2bde459` /
+`416b2c87630fb571` unchanged: the operations and their order are the same.
+The kernels have 92 to 166 registers, which costs nothing where a grid is
+one CTA of 32 threads per SM; a CTA of more than 13 warps could not be
+launched with them.
+
+### What it leaves
+
+Not measured without the instrument yet, and not applied. The stages this
+does not touch have loops of their own: `attn_weigh` (319 µs per token),
+`attn_scales` (247), `ffn_x` (126, its stores), `attn_kv_scales` (117),
+`ffn_moe_topk` (89), `loop_in_mix` (79), and `loop_in_ctrl`, whose two
+products of 64 elements already load in waves of eight. The barriers
+between stages are 0.49 ms per token whatever the stages do.

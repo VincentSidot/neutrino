@@ -34,17 +34,32 @@ pub fn stagedBytes(comptime subs: u32) u32 {
 /// place: 32 cache lines for one load of a warp, and 9 of the 14 loads a
 /// thread makes per 16 weights of a dense row (SASS, architecture.md
 /// section 21).
+///
+/// The three parts are contiguous in the scratch memory and are copied as
+/// one list of 16-byte pieces, one load and one store each. A CTA of the
+/// staged products has more lanes than the operand has pieces, so a lane
+/// makes one trip to global memory at most; word by word, a lane stored each
+/// word before it loaded the next, up to five trips one after the other.
 pub inline fn stageOperand(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
     const act_words = quant.act.words;
-    const staged_words = x.staged(u32, 0);
+    // Registers start on a multiple of 256 bytes and their entries are whole
+    // pieces when the sub-blocks come by four.
+    comptime std.debug.assert(subs % 4 == 0 and act_words % 4 == 0);
+    const space = comptime @typeInfo(@TypeOf(words)).pointer.attrs.@"addrspace" orelse .generic;
+    const Piece = @Vector(4, u32);
+    const word_pieces = subs * act_words / 4;
+    const scale_pieces = subs / 4;
+    const staged = x.staged(Piece, 0);
     var index = x.lane;
-    while (index < subs * act_words) : (index += x.lanes) staged_words[index] = words[index];
-    const staged_scales = x.staged(f32, subs * act_words * 4);
-    const staged_sums = x.staged(i32, subs * (act_words + 1) * 4);
-    index = x.lane;
-    while (index < subs) : (index += x.lanes) {
-        staged_scales[index] = scales[index];
-        staged_sums[index] = sums[index];
+    while (index < word_pieces + 2 * scale_pieces) : (index += x.lanes) {
+        const address = if (index < word_pieces)
+            @intFromPtr(words) + @as(usize, index) * @sizeOf(Piece)
+        else if (index < word_pieces + scale_pieces)
+            @intFromPtr(scales) + @as(usize, index - word_pieces) * @sizeOf(Piece)
+        else
+            @intFromPtr(sums) + @as(usize, index - word_pieces - scale_pieces) * @sizeOf(Piece);
+        const piece: *align(16) addrspace(space) const Piece = @ptrFromInt(address);
+        staged[index] = piece.*;
     }
 }
 

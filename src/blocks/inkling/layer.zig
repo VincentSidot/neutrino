@@ -168,13 +168,22 @@ fn warpsPerCta(comptime count: u32) u32 {
 /// of each CTA. Below, the copy and its barrier cost more than they save.
 const dense_stage_min_rows = 2000;
 
+/// Rows from which a dense product takes CTAs of 32 warps, so that an SM
+/// holds one: the output head (200 058 rows, 576 MB) runs 656 us with 1024
+/// threads of an SM reading its rows and 708 us with 1536, which is what
+/// three CTAs of 16 warps come to once the kernel fits in 40 registers. The
+/// expert products are the other way round (36.0 and 21.4 us with 1536
+/// threads, 40.1 and 25.8 with 1024). Card at rest, architecture.md
+/// section 25.
+const dense_one_cta_min_rows = 100_000;
+
 /// A dense quantised matrix times a 16-bit operand: one warp per output row.
 /// On a large matrix the operand is copied once per CTA to its scratch
 /// memory (`moe.stageOperand`). A CTA holds rows of one token only: the row
 /// count is padded to whole CTAs with rows that compute nothing.
 fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime operand: Operand, comptime entry: u32, comptime out: []const u8) desc.Phase {
     const subs = elems / quant.act.sub_elems;
-    const per_cta = warpsPerCta(rows);
+    const per_cta = if (rows >= dense_one_cta_min_rows) 32 else warpsPerCta(rows);
     const padded = (rows + per_cta - 1) / per_cta * per_cta;
     const staged = rows >= dense_stage_min_rows;
     const impl = struct {

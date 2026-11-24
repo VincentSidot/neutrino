@@ -118,9 +118,11 @@ pub const Phase = struct {
     /// by the first member of the group only.
     store: ?fn (x: anytype, b: anytype, item: u32, total: f32) void = null,
     /// For `width > 1`: run by every member of the group once the sum of
-    /// item `item` is known, after `store`. The lanes that computed a sum go
-    /// on with it at once, where a phase of its own would wait for it behind
-    /// a barrier.
+    /// item `item` is known. The lanes that computed a sum go on with it at
+    /// once, where a phase of its own would wait for it behind a barrier. It
+    /// takes the sum as its argument and must not read what `store` writes:
+    /// on the device nothing orders the first lane's store before the other
+    /// lanes' loads (the host twin happens to run `store` first).
     after: ?fn (x: anytype, b: anytype, item: u32, member: u32, total: f32) void = null,
     /// Where the phase's result is once the step is done, for validation
     /// against the reference tensor called `name`. Null for phases that

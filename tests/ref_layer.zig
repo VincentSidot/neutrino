@@ -542,6 +542,11 @@ test "against the reference: every tensor, every visit, every position; then the
         std.debug.print("  position {d} done\n", .{position});
     }
 
+    // The timed loop queues a step and reads its logits back: it never asks
+    // whether a grid barrier gave up, after which every kernel returns at
+    // once and the logits are whatever was there. Ask once, behind it.
+    if (decode_tokens != 0 and (try gpu.readStep()).abort != 0) return error.KernelGaveUp;
+
     if (decode_tokens > 1) {
         // The first step captures the graph; it is in the total.
         const seconds = @as(f64, @floatFromInt(decode_start.untilNow(io, .awake).toNanoseconds())) / 1e9;

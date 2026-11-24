@@ -7,14 +7,21 @@ is rewritten, not appended to. Last update: 2026-11-24.
 ## Where the project is
 
 Roadmap step 6 (fusion), on Inkling 2 Mini (UD-IQ4_XS) and one RTX 3090.
-Steps 1 to 5 are closed. `main` and `step6/fusion` are the same commit.
+Steps 1 to 5 are closed. `main` was fast-forwarded to `step6/fusion` on
+2026-11-24 (at `496e777`); the branch has moved on since.
 
 ## Speed
 
 Decode of long1, 1100 tokens, logits read back at every token, card at rest
 (47 to 65 °C, SM clock 1921 to 1964 MHz): **10.36 to 10.48 ms per token,
-about 96 tok/s**. llama.cpp on the same card and tokens: 58.6 tok/s at 2048
-tokens (measured against an older neutrino, 82 tok/s then; not re-run).
+about 96 tok/s**. That is the mean over a context that grows from 0 to
+1100 tokens, not the speed at 1100.
+
+Against llama.cpp, runs in turn on the same tokens, with a desktop at work
+on the card (both engines about 9 % slower than at rest): 2048 tokens, 84.6
+to 85.2 tok/s against 53.8 to 53.9, a ratio of 1.58; 256 tokens, 85.6 to
+90.6 against 52.9, about 1.65. Not measured at rest since the changes of
+2026-11-24.
 
 Where a token goes (`tools/budget.py` on a trace of the last 32 tokens;
 bytes are those of the device layout):
@@ -33,7 +40,9 @@ The floor is bytes read divided by 936 GB/s: 216 tok/s. The engine is at
 
 ## Correctness
 
-`tools/check.py` runs all of it and compares with `tests/fingerprints.json`.
+`tools/check.py` runs the checks below except the perplexity (a recorded
+experiment, `-Dref-model-nll=true`) and compares what the harness prints
+with `tests/fingerprints.json`.
 
 - Unit tests of every kernel family; lint.
 - Fused plan on p1 (8 positions): KL against llama.cpp 4.3e-4 on average,
@@ -74,8 +83,12 @@ the cheapest measurement that could refute the estimate, made first.
   4 of the 27 `ffn_moe_gate_up_scaled` and `attn_proj` take 48 registers and
   hold two CTAs per SM instead of three. The expert products ran 4 µs faster
   with three (section 25). Not tried on these.
-- **Scores and values**: 20 % of the bandwidth, 0.86 ms above their floor.
-  Not looked at since they were fused.
+- **Scores and values**: 20 % of the bandwidth, 0.86 ms above their floor
+  in the table above. Since then the scores read a key once for its three
+  query heads: 15.7 to 9.9 µs per launch, about 0.28 ms per token, measured
+  with a desktop at work on the card and not yet at rest (section 33). The
+  stage behind, the weights of the window (6.6 µs, each lane walks 32
+  scores one after the other), is the next of the kind.
 - **Levels**: 3.83 ms above the floor in 511 launches. A stage costs the
   trips to memory its threads make one after the other (section 27);
   merging stages only removes a barrier, 0.4 to 0.9 µs each (section 28).
@@ -92,6 +105,18 @@ the cheapest measurement that could refute the estimate, made first.
   natural end.
 
 ## Known holes
+
+- The grid barrier rests on an argument, not on a proof: every thread
+  fences its writes (`membar.gl`) before arriving, a CTA's first thread
+  counts arrivals with an atomic and polls with volatile loads, and the
+  stage behind reads with ordinary loads. No documented release/acquire
+  pattern, no stress test of data exchanged between CTAs across a barrier.
+  (Review of 2026-11-24, `docs/reviews/`.)
+- On the whole model the tensor-by-tensor comparison with the reference is
+  reported, not enforced, and a tap missing from the dump is skipped.
+- A kernel started on a grid with more CTAs than its items need would run
+  `prepare` for a token row that does not exist (not the case of any plan
+  in use: a product's grid is exactly its items).
 
 - The CPU twin and the KL cover p1 (8 positions) only; perplexity one
   prompt of 2048 tokens.

@@ -29,6 +29,7 @@ LOOPED = range(6, 18)  # visited three times; controlled on the second and third
 N_EXPERT, TOP_K = 128, 8
 VOCAB = 200058
 N_KV_HEAD, HEAD_DIM, WINDOW = 8, 128, 1024
+WINDOW_VISITS, GLOBAL_VISITS = 40, 8  # layers 5, 11, 17, 23 are global; 11 and 17 are looped
 KV_BYTES_PER_ELEMENT = 2
 
 # What each operation reads: tensor base names (`blk.N.<name>.weight`).
@@ -132,8 +133,8 @@ def main():
         claimed.add("output")
     claimed.add("token_embd")  # one row per token
     # The KV cache: every visit reads the keys for the scores and the values for the sum.
-    span = min(args.context, WINDOW)
-    kv = N_KV_HEAD * HEAD_DIM * span * KV_BYTES_PER_ELEMENT * 48
+    cells = WINDOW_VISITS * min(args.context, WINDOW) + GLOBAL_VISITS * args.context
+    kv = N_KV_HEAD * HEAD_DIM * cells * KV_BYTES_PER_ELEMENT
     estimates = {"attn_scores": kv, "attn_value_parts": kv}
     for operation, size in estimates.items():
         if operation in times:

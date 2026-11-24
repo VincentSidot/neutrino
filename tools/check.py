@@ -116,10 +116,19 @@ def harness_step(name, key, options, reference, record, wanted_lines=()):
         passed = False
         detail = f"did not print: {missing[0]}"
     if key:
-        if record:
-            reference[key] = got
+        want = reference.get(key, {})
+        # A run that printed no fingerprint proved nothing, recorded or not.
+        absent = [field for field in ("outputs", "state") if field not in got] + [field for field in want if field not in got]
+        if absent:
+            passed = False
+            detail = f"did not print: {', '.join(sorted(set(absent)))}"
+        elif record:
+            if passed:
+                reference[key] = got
+        elif not want:
+            passed = False
+            detail = f"nothing recorded for {key} in {REFERENCE}"
         else:
-            want = reference.get(key, {})
             wrong = [field for field in want if got.get(field) != want[field]]
             if wrong:
                 passed = False
@@ -144,11 +153,16 @@ def checks(full, record):
             "CPU twin, fused plan against level 0: the output and the state identical",
             "GPU ops against the CPU twin: every register and the state identical",
         ))
-    if record:
-        with open(REFERENCE, "w") as out:
+    if record and ok:
+        # Written whole, and only when every run asked for passed: a failed
+        # or skipped run must not leave an empty baseline that passes later.
+        with open(REFERENCE + ".new", "w") as out:
             json.dump(reference, out, indent=2)
             out.write("\n")
+        os.replace(REFERENCE + ".new", REFERENCE)
         print(f"recorded in {REFERENCE}")
+    elif record:
+        print(f"nothing recorded: {REFERENCE} is unchanged")
     print("all checks pass" if ok else "SOME CHECKS FAIL")
     return ok
 
@@ -170,15 +184,20 @@ def mutate(names):
         try:
             with open(path, "w") as out:
                 out.write(text.replace(old, new))
+            # Caught means the check ran and reported the defect: a build
+            # that does not compile or a run the guard killed proves nothing.
             if check == "twin":
                 # Two positions of p1 on the host only: the fused plan against level 0.
                 passed, log, seconds, _ = run(f"mutation_{name}", HARNESS + ["-Dref-model-gpu=false", "-Dref-model-positions=2"], guard=True)
-                caught = not passed
+                caught = not passed and "CPU twin, fused plan against level 0: first difference" in open(log, errors="replace").read()
             else:
                 passed, log, seconds, _ = run(f"mutation_{name}", HARNESS + FUSED, guard=True)
                 got = printed(log)
                 want = reference["p1"]
-                caught = (not passed) or any(got.get(field) != want[field] for field in ("outputs", "state", "kl_mean"))
+                ran = "outputs" in got and "state" in got
+                caught = ran and any(got.get(field) != want[field] for field in ("outputs", "state", "kl_mean"))
+            if not caught:
+                print(f"      {name}: the run did not report the defect; see {log}")
         finally:
             subprocess.run(["git", "checkout", "--", path], check=True)
         caught_all &= caught

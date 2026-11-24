@@ -154,7 +154,8 @@ def cmd_build(args):
     shutil.copy2(paths[-1], binary)
     listing = os.path.join(args.dir, f"kernels_{args.tag}.txt")
     with open(listing, "w") as out:
-        subprocess.run(["zig", "build", "run", "--", "kernels"], stdout=out, stderr=subprocess.DEVNULL, check=True)
+        # With the binary's own build options: some of them shape the plan (-Dpack).
+        subprocess.run(["zig", "build", "run"] + args.options + ["--", "kernels"], stdout=out, stderr=subprocess.DEVNULL, check=True)
     print(f"{binary}  (kernels: {listing})")
     for line in grep(log, r"decode of the prompt|fingerprint:|fused plan:|logits over|edge positions|perplexity over|CPU twin|GPU ops against"):
         print(line)
@@ -187,10 +188,22 @@ def cmd_ab(args):
     mean = {name: sum(runs[name]) / len(runs[name]) for name in names}
     spread = max(max(runs[name]) - min(runs[name]) for name in names)
     delta = mean["B"] - mean["A"]
-    verdict = "a difference" if abs(delta) > spread else "within the spread of one binary's own runs: not a difference"
-    print(f"B - A: {delta:+.3f} ms per token ({100 * delta / mean['A']:+.2f} %); largest spread of one binary {spread:.2f} ms: {verdict}")
+    # Each round ran A and B back to back under the same conditions: their
+    # differences round by round say more than the two means.
+    paired = [b - a for a, b in zip(runs["A"], runs["B"])]
+    same_sign = all(d < 0 for d in paired) or all(d > 0 for d in paired)
+    if same_sign and abs(delta) > spread:
+        verdict = "a difference"
+    elif same_sign:
+        verdict = "the same sign in every round, but smaller than one binary's own spread: likely, not shown"
+    else:
+        verdict = "not a difference"
+    print(f"B - A: {delta:+.3f} ms per token ({100 * delta / mean['A']:+.2f} %); round by round {', '.join(f'{d:+.2f}' for d in paired)}; "
+          f"largest spread of one binary {spread:.2f} ms: {verdict}")
+    if len(prints["A"]) != 1 or len(prints["B"]) != 1:
+        sys.exit("a binary printed more than one fingerprint over its runs: it does not compute the same thing each time")
     if prints["A"] != prints["B"]:
-        print("the two binaries do not print the same fingerprint")
+        print("THE TWO BINARIES DO NOT PRINT THE SAME FINGERPRINT: they do not compute the same thing, the times compare different work")
 
 
 def cmd_trace(args):
@@ -221,7 +234,9 @@ def cmd_trace(args):
         with open(stages, "w") as out:
             subprocess.run([sys.executable, clock_tool, log, f"{summary['clock_end']:.0f}", "--trace", table], stdout=out, check=True)
         print(f"{stages}  (stage times at {summary['clock_end']:.0f} MHz, the SM clock at the end of the run)")
-        subprocess.run([sys.executable, clock_tool, log, f"{summary['clock_end']:.0f}", "--trace", table, "--check"])
+        agreed = subprocess.run([sys.executable, clock_tool, log, f"{summary['clock_end']:.0f}", "--trace", table, "--check"]).returncode == 0
+        if not agreed:
+            sys.exit("the clock and the trace disagree: neither table is to be trusted until that is understood")
 
 
 def read_table(path):

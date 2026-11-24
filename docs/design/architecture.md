@@ -2344,7 +2344,10 @@ The times of the two halves add up: what a stage costs is the trips to
 memory its threads make one after the other, and merging keeps them. It
 saves the barrier and little else: 0.4 to 0.9 µs per merged pair, 0.05 ms
 per token for these 72, perhaps 0.25 ms if every such pair of the plan
-were merged. Set aside (a stash, and a patch in the scratchpad).
+were merged. Kept, after the kernel of the five projections below: binaries
+run in turn, 10.42, 10.50 and 10.51 ms per token before, 10.36, 10.41 and
+10.48 after (47 to 65 °C, 1921 to 1964 MHz); same fingerprints, same bits
+as level 0 at the context edges.
 
 ### One kernel for the five projections of attention: 0.63 ms
 

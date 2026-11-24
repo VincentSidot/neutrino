@@ -44,7 +44,7 @@ pub const Thread = struct {
 fn check(comptime phase: desc.Phase) void {
     if (phase.stages.len != 0) @compileError("phase '" ++ phase.name ++ "' is a sequence: its stages are run one by one");
     if (phase.width == 1) {
-        if (phase.run == null or phase.part != null or phase.store != null) @compileError("phase '" ++ phase.name ++ "': a phase of width 1 has `run` only");
+        if (phase.run == null or phase.part != null or phase.store != null or phase.after != null) @compileError("phase '" ++ phase.name ++ "': a phase of width 1 has `run` only");
     } else {
         if (!std.math.isPowerOfTwo(phase.width) or phase.width > 32) @compileError("phase '" ++ phase.name ++ "': width must be a power of two up to 32");
         if (phase.run != null or phase.part == null or phase.store == null) @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 has `part` and `store`");
@@ -86,6 +86,9 @@ pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, com
             const value: f32 = if (item < total) phase.part.?(x, b, item, member) else 0;
             const sum = ops.groupSum(width, value);
             if (item < total and member == 0) phase.store.?(x, b, item, sum);
+            if (phase.after) |after| {
+                if (item < total) after(x, b, item, member, sum);
+            }
         }
         // The next round overwrites the scratch memory: its users must be
         // done. After the last round nothing does, and the whole CTA would
@@ -130,7 +133,11 @@ pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: 
                     for (&parts, 0..) |*part, member| {
                         part.* = phase.part.?(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member));
                     }
-                    phase.store.?(thread(cta, lane, lanes, count, scratch), b, item, quant.group.sum(width, &parts));
+                    const sum = quant.group.sum(width, &parts);
+                    phase.store.?(thread(cta, lane, lanes, count, scratch), b, item, sum);
+                    if (phase.after) |after| {
+                        for (0..width) |member| after(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member), sum);
+                    }
                 }
             }
         }

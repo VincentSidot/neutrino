@@ -117,6 +117,11 @@ pub const Phase = struct {
     /// For `width > 1`: stores item `item` given the sum of its parts. Called
     /// by the first member of the group only.
     store: ?fn (x: anytype, b: anytype, item: u32, total: f32) void = null,
+    /// For `width > 1`: run by every member of the group once the sum of
+    /// item `item` is known, after `store`. The lanes that computed a sum go
+    /// on with it at once, where a phase of its own would wait for it behind
+    /// a barrier.
+    after: ?fn (x: anytype, b: anytype, item: u32, member: u32, total: f32) void = null,
     /// Where the phase's result is once the step is done, for validation
     /// against the reference tensor called `name`. Null for phases that
     /// produce something the reference does not expose.

@@ -70,6 +70,22 @@ fn byWarp(comptime name: []const u8, comptime count: u32, comptime output: ?desc
     };
 }
 
+/// `byWarp` whose lanes go on with the sum they have just computed:
+/// `after(b, token, index, member, total)` is run by every lane of the warp.
+/// For a sum that the next element-wise phase needs: computed by the warps
+/// that use it, it costs them one more wave of loads, and a phase and its
+/// barrier are gone.
+fn byWarpThen(comptime name: []const u8, comptime count: u32, comptime output: ?desc.Output, comptime part: anytype, comptime store: anytype, comptime after: anytype) desc.Phase {
+    const impl = struct {
+        fn afterOf(_: anytype, b: anytype, item: u32, member: u32, total: f32) void {
+            after(b, item / count, item % count, member, total);
+        }
+    };
+    var phase = byWarp(name, count, output, part, store);
+    phase.after = impl.afterOf;
+    return phase;
+}
+
 /// `phase`, asking for a grid of its own: `desc.pack` does not put it in a
 /// sequence. For the kernels that read megabytes or want every SM.
 fn alone(comptime phase: desc.Phase) desc.Phase {
@@ -637,6 +653,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// States of the attention mix, none on a layer without one.
         const in_states = if (cfg.res_mix) cfg.depth_before + 1 else 0;
         const row_share = width / quant.float.row_lanes;
+        /// Warps whose lanes are the sub-blocks of a 16-bit operand.
+        const x_warps = (width / quant.act.sub_elems + quant.float.row_lanes - 1) / quant.float.row_lanes;
         const gate_share = 2 * width / quant.float.row_lanes;
 
         /// State `idx` of the attention mix: the stack, then the stream.
@@ -753,15 +771,30 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             b.reg("norm_scale", token)[ctl] = rmsScale(total, width, dims.norm_eps);
         }
 
+        /// Levels 7 and 8 in one: every warp with sub-blocks to make works out
+        /// the scale of their controller's norm itself.
+        fn inXPart(b: anytype, token: u32, item: u32, member: u32) f32 {
+            return inNormPart(b, token, item / x_warps, member);
+        }
+
+        fn inXStore(b: anytype, token: u32, item: u32, total: f32) void {
+            if (item % x_warps == 0) inNormStore(b, token, item / x_warps, total);
+        }
+
+        fn inXAfter(b: anytype, token: u32, item: u32, member: u32, total: f32) void {
+            const subs = width / quant.act.sub_elems;
+            const sub = (item % x_warps) * quant.float.row_lanes + member;
+            if (sub < subs) inOperand(b, token, (item / x_warps) * subs + sub, rmsScale(total, width, dims.norm_eps));
+        }
+
         /// Level 8: the weighted norm and the 16-bit operand, one sub-block
         /// of 16 elements per thread. The unweighted norm, which only the
         /// reference dumps name, is not stored.
-        fn inOperand(b: anytype, token: u32, item: u32) void {
+        fn inOperand(b: anytype, token: u32, item: u32, scale: f32) void {
             const sub_elems = quant.act.sub_elems;
             const subs = width / sub_elems;
             const ctl = item / subs;
             const sub = item % subs;
-            const scale = b.reg("norm_scale", token)[ctl];
             const source = b.regEntry("attn_ctl", token, ctl) + sub * sub_elems;
             const out = b.regEntry("attn_x", token, ctl) + sub * sub_elems;
             switch (ctl) {
@@ -787,8 +820,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             byWarp("loop_in_ctrl_scales", 2 * ctl_count, null, inCtlScalesPart, inCtlScalesStore),
             alone(byWarp("loop_in_ctrl_gates", ctl_count * dims.ctrl_rank, null, inGatesPart, inGatesStore)),
             alone(each("loop_in_ctrl", ctl_count * width, null, inBlend)),
-            byWarp("loop_in_norm_scales", ctl_count, null, inNormPart, inNormStore),
-            each("loop_in_x", ctl_count * (width / quant.act.sub_elems), null, inOperand),
+            byWarpThen("loop_in_x", ctl_count * x_warps, null, inXPart, inXStore, inXAfter),
         };
 
         // ---- fused: attention ----------------------------------------------
@@ -1040,14 +1072,28 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         /// The input of the experts and its 16-bit operand, a sub-block of 16
         /// elements per thread.
-        fn ffnOperand(b: anytype, token: u32, sub: u32) void {
+        fn ffnOperand(b: anytype, token: u32, sub: u32, scale: f32) void {
             const sub_elems = quant.act.sub_elems;
-            const scale = b.reg("norm_scale", token)[0];
             const source = ffnNormSource(b, token) + sub * sub_elems;
             const weight = b.tensor("ffn_norm") + sub * sub_elems;
             const out = b.reg("moe_x", token) + sub * sub_elems;
             inline for (0..sub_elems) |idx| out[idx] = (source[idx] * scale) * weight[idx];
             experts.quantise_x.run.?({}, b, token * (width / sub_elems) + sub);
+        }
+
+        /// The scale of the FFN norm and the operand in one phase: every
+        /// warp with sub-blocks to make works the scale out itself.
+        fn ffnXPart(b: anytype, token: u32, _: u32, member: u32) f32 {
+            return ffnNormPart(b, token, 0, member);
+        }
+
+        fn ffnXStore(b: anytype, token: u32, warp: u32, total: f32) void {
+            if (warp == 0) ffnNormStore(b, token, 0, total);
+        }
+
+        fn ffnXAfter(b: anytype, token: u32, warp: u32, member: u32, total: f32) void {
+            const sub = warp * quant.float.row_lanes + member;
+            if (sub < width / quant.act.sub_elems) ffnOperand(b, token, sub, rmsScale(total, width, dims.norm_eps));
         }
 
         fn routerPart(b: anytype, token: u32, expert: u32, member: u32) f32 {
@@ -1089,8 +1135,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 each("ffn_ctrl_blend", width, null, ffnBlend),
             };
             phases = phases ++ [_]desc.Phase{
-                byWarp("ffn_norm_scale", 1, null, ffnNormPart, ffnNormStore),
-                each("ffn_x", width / quant.act.sub_elems, null, ffnOperand),
+                byWarpThen("ffn_x", x_warps, null, ffnXPart, ffnXStore, ffnXAfter),
                 byWarp("ffn_router", dims.n_expert, null, routerPart, routerStore),
                 each("ffn_moe_topk", dims.n_expert, null, topK),
             };

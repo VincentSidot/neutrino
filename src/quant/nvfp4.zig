@@ -169,15 +169,18 @@ pub inline fn rowPart(words: anytype, acts: anytype, act_scales: anytype, compti
         const within: u32 = @min(first + turn, sub_blocks - 1) % 4;
         scales[turn] = scale_table[(scale_words[turn] >> @intCast(8 * within)) & 0xff];
     }
-    // Every lane has a first sub-block: saying so keeps its loads with the
-    // others. Behind a test the compiler could not remove, they were issued
-    // last, after the other turns' table lookups (SASS, architecture.md
-    // section 23).
-    comptime std.debug.assert(sub_blocks >= row_lanes);
+    // The test stays on every turn, although a lane always has the first
+    // `sub_blocks / row_lanes` of them. Behind it the compiler issues the
+    // loads of the first sub-block last, after the other turns' table
+    // lookups, and that order is the faster one where it matters: without
+    // the test on turn 0, `gate_up` runs 40.4 us against 36.3 and `down` 22.8
+    // against 23.0; without it on every certain turn, 40.0 and 22.5 (card at
+    // rest, traces that repeat within 0.3 %, architecture.md section 24).
+    // Measured, not explained.
     var acc: f32 = 0;
     inline for (0..most) |turn| {
         const sub = first + turn;
-        if (turn == 0 or sub < end) {
+        if (sub < end) {
             var weights: [4]u32 = undefined;
             inline for (0..2) |word_idx| {
                 inline for (0..2) |half| weights[2 * word_idx + half] = decode4(codes[turn][word_idx] >> (16 * half));

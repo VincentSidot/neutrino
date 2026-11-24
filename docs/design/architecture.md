@@ -1912,3 +1912,114 @@ Against the weights they read, `gate_up` is at 70 % of the bandwidth
   time, each with its trace.
 - Numbers taken with the desktop in use are good to 5 to 15 %, whatever the
   care.
+
+## 25. Step 6: what an expert kernel is made of, measured (2026-11-24)
+
+Same morning, card at rest, on top of `9ced3eb`. Decode of 1100 tokens of
+long1; µs per launch are means over the 48 launches of a token, from traces
+of 32 tokens; 1928 to 1948 MHz, 65 to 66 °C while traced.
+
+### The expert index and the addresses in scratch memory: nothing
+
+Item 1 of the list of section 23: the first lane of a CTA wrote the address
+of its expert's rows, the address of its results and the per-expert scale
+after the operand, and neither the row share nor the store went to the
+registers or to the visit table any more. Same bits. `gate_up` 36.30 to
+36.14 µs, `down` 23.10 to 23.69. Not kept. Section 23 expected 8 to 9 µs per
+kernel from the list this item heads: those loads are the same few words for
+every thread of an SM and come back from its cache; counting them as trips
+to memory was wrong.
+
+### Taking the kernel apart
+
+Variants that compute something else on purpose, built in a worktree and
+traced, never committed. They time what remains.
+
+| µs per launch | `gate_up` | `down` |
+|---|---|---|
+| the kernel | 36.30 | 23.10 |
+| the operand's copy stores zeros and loads nothing | 36.07 | 20.36 |
+| a row share loads its words and decodes nothing | 33.72 | 18.50 |
+| both | 32.73 | 17.78 |
+| a row share returns 0 and loads nothing | 6.64 | 4.45 |
+| that, and the copy loads nothing | 5.24 | 4.49 |
+
+- **The weights arrive at 93 to 96 % of the bandwidth.** From the last line
+  to "both", the loads of the rows add 27.5 µs for 23.9 MB (`gate_up`) and
+  13.3 µs for 11.9 MB (`down`).
+- **The rest adds to it instead of hiding behind it**: 5.2 and 4.5 µs for
+  1152 CTAs that start, stage, meet at a barrier, sum and store with nothing
+  to read; about 3 µs of decode; and the loads of the operand's copy, 2.7 µs
+  in `down` and 0.2 in `gate_up`.
+- The kernel after `gate_up` and the one after `down` are 0.5 and 0.8 µs
+  faster when the products read no weights (`ffn_moe_situ` 2.31 to 1.80,
+  `ffn_tail` 3.76 to 2.93): what the stream of weights pushes out of the
+  cache, the next kernel fetches again.
+
+So the count of instructions was not the lead either: all the decode is 3 µs
+of 36.
+
+### The operand copied in 16-byte pieces
+
+`moe.stageOperand` copied word by word, each lane storing a word before it
+loaded the next, up to five trips in a row. The words, the scales and the
+sums are contiguous in the scratch memory: they are now one list of 16-byte
+pieces, one `LDG.E.128` and one `STS.128` each, and a CTA has more lanes
+(512) than the operand has pieces (360 at most), so a lane makes one trip.
+Same bits.
+
+| µs per launch, two traces each | before | after |
+|---|---|---|
+| `ffn_moe_down_scaled` | 23.10, 23.06 | 21.16, 21.10 |
+| `ffn_moe_gate_up_scaled` | 36.30, 36.33 | 36.05, 36.03 |
+| `attn_q_raw` | 14.00, 13.75 | 12.99, 13.04 |
+| `attn_gate_logit` | 13.42, 13.40 | 12.63, 12.63 |
+| `attn_proj` | 14.38, 14.36 | 14.17, 14.11 |
+| `head_logits` | 655.87, 655.91 | 711.22, 708.35 |
+
+### The head wants 1024 threads per SM, the experts 1536
+
+The head lost 53 µs because its kernel went from 44 registers to 40: three
+CTAs of 512 threads fit in an SM where two did.
+
+| `head_logits` | µs |
+|---|---|
+| before: 2 CTAs of 512 threads per SM, copy word by word | 655.9 |
+| 3 CTAs of 512 threads, copy in pieces | 708.4, 711.2 |
+| 2 CTAs, held there by 36 KB of scratch memory, copy in pieces | 671.7 |
+| the same reservation with the copy word by word | 683.5 |
+| 1 CTA of 1024 threads, copy in pieces | 656.3, 656.1 |
+
+The reservation costs 28 µs by itself (it is taken from the SM's cache), and
+at equal occupancy the copy in pieces gives the head 12. A dense product of
+100 000 rows or more now takes CTAs of 32 warps (`dense_one_cta_min_rows`).
+The same CTAs on the expert products: `gate_up` 40.13 µs and `down` 25.78,
+4 µs worse each. A kernel at 94 % of the bandwidth loses with more threads
+reading; the expert kernels, where the fixed part weighs, gain.
+
+### Result
+
+| long1, fused plan, ms per token | `9ced3eb` | with both changes |
+|---|---|---|
+| 1100 tokens, three rotated rounds, 65 to 66 °C | 11.68, 11.74, 11.74 | 11.51, 11.53, 11.53 |
+| 2048 tokens, one run | 11.97 | 11.78 (84.9 tok/s) |
+| 256 tokens, one run | 11.60 to 11.66 (at `d36e1cf`) | 11.25 (88.9 tok/s) |
+
+1.45 times llama.cpp at 2048 tokens (58.6 tok/s) and 1.50 at 256 (59.1),
+on the llama.cpp figures of section 24. Fingerprints identical on p1 and on
+1100 and 2048 tokens of long1, fused plan and level 0 identical at the three
+context edges, KL against llama.cpp unchanged.
+
+One caution on the instrument: `down`, whose code did not change between
+them, read 21.10 and 21.16 µs in one binary and 21.36 and 21.65 in the next.
+Two traces of one binary agree within 0.3 %; two builds within 2 %.
+
+### What is left in the expert products
+
+2.75 ms per token, of which 1.96 are the weights at the rate they arrive.
+The fixed part (5.2 and 4.5 µs per launch, 0.47 ms per token) is the next
+thing to look at: it is paid in full before a CTA asks for its first weight.
+Two ways, neither tried: a row share that issues the loads of its weights
+before the operand is staged, so that the copy and the barrier run while
+they travel; fewer and longer-lived CTAs, each warp taking several rows of
+its expert in turn. The decode (0.3 ms per token) comes after.

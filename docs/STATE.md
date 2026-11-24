@@ -125,9 +125,5 @@ the cheapest measurement that could refute the estimate, made first.
   prompt of 2048 tokens.
 - `tools/budget.py` is written for this model and estimates what the KV
   cache reads from the context length.
-- One variant of the section 30 experiment computes different results from
-  run to run. The second review found why in its code (CTAs that never
-  initialise a flag they then read); not yet confirmed by a run. It is not
-  in the tree.
 - Lines annotated by `tools/kernels.py lines` come from a build that orders
   the instructions of one kernel in nine differently from the embedded one.

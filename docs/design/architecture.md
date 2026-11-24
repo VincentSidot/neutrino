@@ -2722,3 +2722,11 @@ the fence, run right after one with it (a desktop at work on the card,
 
 So a barrier in release/acquire terms has 0.12 ms per token to gain at
 most, and must be shown to give the right bits.
+
+**The variant of section 30 that changed from run to run: confirmed.**
+Rebuilt from its patch with one line added, the CTAs that only wait
+clearing `gave_up` before they poll: state `416b2c87630fb571` on long1 at
+1100 positions in four runs out of four, where it had given a different
+one each time. The barrier was not at fault; a CTA that reads the flag
+must have cleared it, since shared memory keeps what the kernel before
+left there.

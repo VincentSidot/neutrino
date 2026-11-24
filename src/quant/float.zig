@@ -9,6 +9,7 @@
 //! Shared by host and device code.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const group = @import("group.zig");
 
 /// Lanes that share one row.
@@ -46,22 +47,49 @@ inline fn quad(ptr: anytype, idx: u32) @Vector(4, f32) {
     return @as(Wide, @ptrCast(@alignCast(ptr + idx))).*;
 }
 
+/// Elements of a share whose loads a lane issues together, before the first
+/// product that uses one. A device thread stops at the first instruction
+/// that needs a value still on its way, so what a share costs is the number
+/// of such stops, not the number of loads: the router's 72 elements took
+/// 7.2 us in 13 stops and 4.1 us in 3, the scores of a mix 3.1 and 1.5 us
+/// (cycle counter inside the kernels, architecture.md section 27). 72
+/// elements of two operands are 36 loads of 16 bytes and 144 registers.
+const load_wave = 72;
+
+/// To be called once the loads of a wave are written. On the device, a
+/// memory fence: `ptxas` moves each load back next to its first use to save
+/// registers, whatever their order here, unless something pins them, and of
+/// what was tried only a fence does (not volatile loads, not a store, not a
+/// CTA barrier, not `--register-usage-level`). The kernels that call this
+/// get 90 to 170 registers per thread: free where an SM runs a few warps of
+/// them, and more than a CTA of 13 warps or so can be launched with.
+inline fn loadsIssued() void {
+    if (comptime builtin.cpu.arch == .nvptx64) asm volatile ("membar.cta;");
+}
+
 /// `rowPart` for F32 operands that start on a 16-byte boundary and a length
 /// whose shares are whole groups of four: the elements arrive four per load,
-/// and are added in the same order, hence the same bits. A device thread
-/// waits for each of its loads in turn, about 20 ns each: a share of 144
-/// elements read one by one from two operands made a controller gate 12 us
-/// long (nsys, 2026-11-23).
+/// `load_wave` of them requested at once, and are added in the same order,
+/// hence the same bits. A share of 144 elements read one by one from two
+/// operands made a controller gate 12 us long (nsys, 2026-11-23).
 pub inline fn rowPartWide(row: anytype, x: anytype, comptime len: u32, member: u32) f32 {
     comptime std.debug.assert(len % (4 * row_lanes) == 0);
     const share = len / row_lanes;
     const first = member * share;
     var acc: f32 = 0;
-    var idx: u32 = 0;
-    while (idx < share) : (idx += 4) {
-        const weights = quad(row, first + idx);
-        const values = quad(x, first + idx);
-        inline for (0..4) |lane| acc = @mulAdd(f32, weights[lane], values[lane], acc);
+    comptime var start: u32 = 0;
+    inline while (start < share) : (start += load_wave) {
+        const quads = @min(load_wave, share - start) / 4;
+        var weights: [quads]@Vector(4, f32) = undefined;
+        var values: [quads]@Vector(4, f32) = undefined;
+        inline for (0..quads) |four| {
+            weights[four] = quad(row, first + start + @as(u32, four) * 4);
+            values[four] = quad(x, first + start + @as(u32, four) * 4);
+        }
+        loadsIssued();
+        inline for (0..quads) |four| {
+            inline for (0..4) |lane| acc = @mulAdd(f32, weights[four][lane], values[four][lane], acc);
+        }
     }
     return acc;
 }
@@ -70,16 +98,25 @@ pub inline fn rowPartWide(row: anytype, x: anytype, comptime len: u32, member: u
 /// `sum of (a[i] * a_scale) * b[i]` over `share` elements from the two
 /// pointers, which are 16-byte aligned. What `rowPartWide` gives when the
 /// scaled operand has been stored first: the same operations in the same
-/// order, without the trip through memory.
+/// order, without the trip through memory, and the loads in the same waves.
 pub inline fn sharePartScaled(a: anytype, a_scale: f32, b: anytype, comptime share: u32) f32 {
     comptime std.debug.assert(share % 4 == 0);
     const factor: @Vector(4, f32) = @splat(a_scale);
     var acc: f32 = 0;
-    var idx: u32 = 0;
-    while (idx < share) : (idx += 4) {
-        const scaled = quad(a, idx) * factor;
-        const other = quad(b, idx);
-        inline for (0..4) |lane| acc = @mulAdd(f32, scaled[lane], other[lane], acc);
+    comptime var start: u32 = 0;
+    inline while (start < share) : (start += load_wave) {
+        const quads = @min(load_wave, share - start) / 4;
+        var ones: [quads]@Vector(4, f32) = undefined;
+        var others: [quads]@Vector(4, f32) = undefined;
+        inline for (0..quads) |four| {
+            ones[four] = quad(a, start + @as(u32, four) * 4);
+            others[four] = quad(b, start + @as(u32, four) * 4);
+        }
+        loadsIssued();
+        inline for (0..quads) |four| {
+            const scaled = ones[four] * factor;
+            inline for (0..4) |lane| acc = @mulAdd(f32, scaled[lane], others[four][lane], acc);
+        }
     }
     return acc;
 }

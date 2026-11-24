@@ -2280,9 +2280,23 @@ launched with them.
 
 ### What it leaves
 
-Not measured without the instrument yet, and not applied. The stages this
-does not touch have loops of their own: `attn_weigh` (319 µs per token),
+The stages this does not touch have loops of their own: `attn_weigh` (319 µs per token),
 `attn_scales` (247), `ffn_x` (126, its stores), `attn_kv_scales` (117),
 `ffn_moe_topk` (89), `loop_in_mix` (79), and `loop_in_ctrl`, whose two
 products of 64 elements already load in waves of eight. The barriers
 between stages are 0.49 ms per token whatever the stages do.
+
+### Applied
+
+The fence is in `quant.float` (`load_wave`, `loadsIssued`), for
+`rowPartWide` and `sharePartScaled`. Without the instrument, binaries built
+once and run in turn (old, new, new, old, old, new; 45 to 65 °C, 1931 to
+1978 MHz): 11.43, 11.48 and 11.51 ms per token before, 11.05, 11.09 and
+11.19 after, 3 % less. In a trace the kernels of a token go from 11.74 to
+11.41 ms: `ffn_residual..8` 25.65 to 19.74 µs, `ffn_residual..11` 31.11 to
+29.26, `loop_in_scales..4` 13.43 to 9.97, `loop_in_ctrl_gates` 9.85 to
+7.64, `attn_mix_scale..8` 14.80 to 13.19; the others within 1 %, except
+`attn_gate_logit`, 12.59 and 13.05, which this does not touch. Same
+fingerprints on long1 and p1, same bits as level 0 at the three context
+edges, KL on p1 unchanged (4.302e-4). A sequence grid of one CTA of 512
+threads can no longer be launched: 166 registers per thread.

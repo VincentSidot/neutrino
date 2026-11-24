@@ -224,6 +224,89 @@ fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u3
     };
 }
 
+/// One product of a `gemvSet`: the rows of tensor `field` times entry `entry`
+/// of the set's operand, into register `out`.
+const Dense = struct {
+    field: []const u8,
+    rows: u32,
+    entry: u32,
+    out: []const u8,
+};
+
+/// Warps per CTA of a `gemvSet`: what the largest products of a layer take
+/// alone (`warpsPerCta`).
+const set_warps = 16;
+
+/// Several dense quantised matrices times 16-bit operands of `elems`
+/// elements, in one kernel: their rows one product after the other, each
+/// product padded to whole CTAs so that a CTA stages one operand. The same
+/// parts and sums as one `gemv` per product, hence the same bits; what goes
+/// is a launch, a ramp and a tail per product, which is most of a product of
+/// a few megabytes.
+fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime elems: u32, comptime operand: Operand) desc.Phase {
+    const subs = elems / quant.act.sub_elems;
+    // First padded row of each product, then the total.
+    const starts: [set.len + 1]u32 = blk: {
+        var out: [set.len + 1]u32 = undefined;
+        var next: u32 = 0;
+        for (set, 0..) |dense, which| {
+            out[which] = next;
+            next += (dense.rows + set_warps - 1) / set_warps * set_warps;
+        }
+        out[set.len] = next;
+        break :blk out;
+    };
+    const padded = starts[set.len];
+    const impl = struct {
+        fn items(token_rows: u32) u32 {
+            return token_rows * padded;
+        }
+        fn prepare(x: anytype, b: anytype, first: u32) void {
+            const token = first / padded;
+            const row = first % padded;
+            var entry: u32 = 0;
+            inline for (set, 0..) |dense, which| {
+                if (row >= starts[which] and row < starts[which + 1]) entry = dense.entry;
+            }
+            moe.stageOperand(x, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), subs);
+        }
+        fn part(x: anytype, b: anytype, item: u32, member: u32) f32 {
+            const row = item % padded;
+            inline for (set, 0..) |dense, which| {
+                if (row >= starts[which] and row < starts[which + 1]) {
+                    const local = row - starts[which];
+                    if (local >= dense.rows) return 0;
+                    const layout = comptime @TypeOf(b).format(dense.field).deviceLayout();
+                    if (layout == .verbatim) @compileError("no dense kernel for " ++ @tagName(@TypeOf(b).format(dense.field)) ++ " (" ++ dense.field ++ ")");
+                    const bytes = b.tensor(dense.field) + @as(u64, local) * comptime layout.rowBytes(elems);
+                    return quant.rows.rowPart(layout, bytes, elems, x.staged(u32, 0), x.staged(f32, subs * quant.act.words * 4), x.staged(i32, subs * (quant.act.words + 1) * 4), member);
+                }
+            }
+            return 0;
+        }
+        fn store(_: anytype, b: anytype, item: u32, total: f32) void {
+            const row = item % padded;
+            inline for (set, 0..) |dense, which| {
+                if (row >= starts[which] and row < starts[which + 1]) {
+                    const local = row - starts[which];
+                    if (local < dense.rows) b.reg(dense.out, item / padded)[local] = total;
+                }
+            }
+        }
+    };
+    return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * set_warps,
+        .width = quant.float.row_lanes,
+        .items = impl.items,
+        .part = impl.part,
+        .store = impl.store,
+        .scratch_bytes = moe.stagedBytes(subs),
+        .prepare = impl.prepare,
+        .own_grid = true,
+    };
+}
+
 /// The rows of an F32 or BF16 matrix times an unquantised vector (entry
 /// `source_entry` of register `source`).
 fn floatGemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime source: []const u8, comptime source_entry: u32, comptime out: []const u8, comptime output: ?desc.Output) desc.Phase {
@@ -843,11 +926,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         const attention_fused: []const desc.Phase = blk: {
             var phases: []const desc.Phase = &.{
-                gemv("attn_q_raw", "attn_q", q_width, width, attn_operand, 0, "q_raw"),
-                gemv("attn_k_raw", "attn_k", kv_width, width, attn_operand, k_input, "k_raw"),
-                gemv("attn_v_raw", "attn_v", kv_width, width, attn_operand, v_input, "v_raw"),
-                gemv("attn_r_raw", "attn_rel", rel_width, width, attn_operand, 0, "r_raw"),
-                gemv("attn_gate_logit", "attn_gate", q_width, width, attn_operand, 0, "gate_logit"),
+                gemvSet("attn_dense", &.{
+                    .{ .field = "attn_q", .rows = q_width, .entry = 0, .out = "q_raw" },
+                    .{ .field = "attn_k", .rows = kv_width, .entry = k_input, .out = "k_raw" },
+                    .{ .field = "attn_v", .rows = kv_width, .entry = v_input, .out = "v_raw" },
+                    .{ .field = "attn_rel", .rows = rel_width, .entry = 0, .out = "r_raw" },
+                    .{ .field = "attn_gate", .rows = q_width, .entry = 0, .out = "gate_logit" },
+                }, width, attn_operand),
                 byWarp("attn_scales", 3 * dims.n_head + (if (global) 2 * dyn_rows else 0), null, attnScalesPart, attnScalesStore),
                 byWarp("attn_kv_scales", 2 * dims.n_kv_head, null, kvScalesPart, kvScalesStore),
                 // Thirty thousand items of up to 48 loads: a grid of its own

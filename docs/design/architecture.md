@@ -2306,3 +2306,70 @@ The clock is a build option, `-Dclock=true` (`runtime.abi.clock`,
 of the whole model clears the table 32 steps before the end of its decode
 and prints it after. Without the option the PTX of the eight kernel
 modules is the same text as before, to the number of an anonymous symbol.
+
+## 28. Step 6: where the distance to the ceiling is, and two ways to shorten it (2026-11-24)
+
+After section 27 a token is 11.45 ms of kernels for a floor of 4.64 (bytes
+read at 936 GB/s): 41 %.
+
+| post | ms | floor | above |
+|---|---|---|---|
+| levels, 511 launches | 4.16 | 0.32 | 3.84 |
+| the five projections of attention and its output projection | 2.83 | 1.48 | 1.35 |
+| experts | 2.74 | 2.00 | 0.74 |
+| scores and values | 1.07 | 0.22 | 0.85 |
+| head | 0.66 | 0.62 | 0.04 |
+
+The clock says what the levels are made of: 1167 stages in 266 sequences
+and 245 kernels of one phase; 901 barriers at 0.55 µs, 0.49 ms; 0.9 µs of
+every launch outside the kernel, 0.9 ms for the 992 of a token; and a
+stage that computes almost nothing is 0.5 to 1 µs of its thread's time.
+
+### Fewer stages: small
+
+Tried on the simplest case: the sum of squares of a norm computed by the
+warps that then make the 16-bit operand, instead of a stage of its own
+before them (a phase of width 32 gets an `after`, run by every lane with
+the sum; `ffn_norm_scale` with `ffn_x`, `loop_in_norm_scales` with
+`loop_in_x`). Same bits. With the clock:
+
+| | before | merged |
+|---|---|---|
+| `ffn_norm_scale`, wait, `ffn_x` | 0.99 + 0.41 + 2.62 | 3.29 |
+| the sequence of a first-pass visit | 18.61 | 17.73 |
+| the sequence of a controlled visit | 27.79 | 27.36 |
+| `loop_in_norm_scales..2`, then `loop_in_x` alone | 3.96 | 3.59 (slowest lane 0) |
+
+The times of the two halves add up: what a stage costs is the trips to
+memory its threads make one after the other, and merging keeps them. It
+saves the barrier and little else: 0.4 to 0.9 µs per merged pair, 0.05 ms
+per token for these 72, perhaps 0.25 ms if every such pair of the plan
+were merged. Set aside (a stash, and a patch in the scratchpad).
+
+### One kernel for the five projections of attention: 0.63 ms
+
+Q, K, V, the relative projection and the gate read the same operand (or
+its controlled variants) and nothing of each other, in five kernels of
+0.9 to 7.4 MB. Alone, each pays its launch, its ramp and its tail:
+
+| | µs | MB per visit | of the bandwidth |
+|---|---|---|---|
+| `attn_q_raw` | 12.92 | 7.25 | 60 % |
+| `attn_gate_logit` | 13.05 | 7.41 | 61 % |
+| `attn_k_raw` | 7.23 | 2.46 | 36 % |
+| `attn_v_raw` | 6.98 | 2.51 | 38 % |
+| `attn_r_raw` | 4.44 | 0.90 | 22 % |
+| the five | 44.62 | 20.53 | 49 % |
+| `attn_dense`, one kernel | 28.99 | 20.53 | 76 % |
+
+`gemvSet`: the rows of the five products one after the other in one grid
+of CTAs of 16 warps, each product padded to whole CTAs so that a CTA
+stages one operand; the same parts and sums as `gemv`, hence the same
+bits. 800 launches per token instead of 992.
+
+Binaries run in turn (old, new, new, old, old, new; 46 to 65 °C, 1929 to
+1970 MHz): 11.08, 11.15 and 11.17 ms per token before, 10.43, 10.48 and
+10.54 after, 5.7 % less, 95 tok/s. Kernels of a token in a trace: 11.45 to
+10.83 ms; the other kernels are 0 to 4 % slower in that trace than in the
+one before, not explained. Same fingerprints on long1 and p1, same bits as
+level 0 at the three context edges, KL on p1 unchanged (4.302e-4).

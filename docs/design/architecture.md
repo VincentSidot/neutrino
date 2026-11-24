@@ -2496,3 +2496,116 @@ uncertainty, 0.12 where the NLL is over 3.
 Fingerprint of long1 over 2048 positions since the logits of every
 position are hashed: outputs `877e9f83b3466b2b`, state `39d9a21ed27c7150`
 (the state as before).
+
+## 32. What other engines do for this model that this one does not (2026-11-24)
+
+Strata's decode and speculation paths for this model
+(`~/dev/thirdparty/Strata/engine/src/inkling2/cuda/`), read by two reader
+agents with the budget of section 28 as their questions. Their reports are
+not checked line by line here; Strata's own timings are for an RTX 5090.
+On this card Strata decodes at 65 tok/s (no drafter) with about 987 kernels
+per token, this engine at 96 with 800: these are ideas, not proofs.
+
+Against the levels (3.8 ms above their floor here):
+
+- **A chain of small steps in one block.** Its mix of the depth states with
+  its RMS norm is one kernel of one CTA of 256 threads (`attn_res_mix`,
+  grid 1 x 256), intermediates in shared memory, one CTA barrier. Here the
+  same chain is a sequence of eight stages on 82 CTAs with a grid barrier
+  and a trip through global memory between two stages (13 µs). Not tried
+  here in that form: the sequence grid of one CTA of 512 threads (20.6 ms
+  per token against 11.9) ran the stages as they are, grid barriers and
+  megabyte reads included.
+- **Folding.** The norm of each state goes into its mixing weight, the sink
+  starts the running softmax, the gate's sigmoid is applied where the
+  splits are merged. Mostly done here already (values recomputed instead of
+  stored).
+
+Against attention over the cache (scores, maximum, weights, value sum: six
+launches or stages here, about 1.8 ms per token):
+
+- **Each key read once for the three query heads of its KV head**, a CTA
+  per KV head; here a key is read three times (left open in section 17).
+- **One pass**: scores, a running softmax and the value sum in one kernel
+  over eight splits of the keys, then a merge. It does not give the bits of
+  a maximum taken first: the definition at level 0 would have to change.
+
+Against the expert products:
+
+- Gate and up rows interleaved, so the activation between them is computed
+  in registers by the kernel of the product; here it is a kernel of its own
+  followed by the quantisation of its output (4.2 µs per visit).
+- NVFP4 magnitudes decoded by a shift of a constant held in a register
+  (`(0xC8643210 >> (mag * 4)) & 0xF`) instead of a table.
+- Its activations in half precision in shared memory: a loss of precision
+  this engine does not take.
+
+Against the head: for greedy decoding only, an 8-bit copy of the output
+matrix with a bound on each row's error; one pass over the copy, then the
+exact rows of the few candidates the bound cannot exclude. 460 MB more on
+the card, no logits for a sampler.
+
+For step 7: a block of drafted tokens (the model's own block drafter, up to
+7 behind the current token) is verified by the kernels of decode run on
+several rows, each row reading its ancestors of the same batch; nothing is
+written to the cache during verification (staging buffers, then two
+kernels that commit the accepted path); staged values are rounded like the
+cache so that verification is bit-identical to decode; acceptance is exact
+match at temperature 0 only. Its prefill (512 rows, cuBLAS, tensor cores
+for the experts) is not bit-identical to decode and does not try to be. No
+measured cost of verification in its sources; its own model puts 8 rows at
+about 5 times one.
+
+### Basalt and llamAmpere
+
+Two more engines with open sources, read the same way (Basalt on a branch
+for the RTX 5080, llamAmpere at its tag v0.7.4; shallow clones, not kept).
+What their authors report: llamAmpere 166 tok/s at 3K of context on an RTX
+3090 with the drafter (and, in a table of its own, 124 for a third engine
+without a drafter, whose sources were not found); Basalt 190 to 450 tok/s
+with the drafter on an RTX 5080, 264 without on an RTX 5090.
+
+What the three engines have in common and this one lacks:
+
+- **A key read once** for the three query heads of its KV head, and
+  attention in two or three kernels (prepare, attend, combine). Both newer
+  engines feed tensor cores from the F16 cache for several rows at once.
+- **The mix of the earlier states with its norm in one kernel** ("1 kernel
+  per mix instead of 7" in llamAmpere).
+- **Gate and up, the activation between them and the quantised operand of
+  the down product in one kernel.**
+
+What one of them has:
+
+- Basalt starts every kernel before the one in front has finished and lets
+  it read its weights meanwhile (programmatic dependent launch, sm_90 and
+  later: not on this card). It is section 30 done by the hardware.
+- llamAmpere streams the expert weights through a ring of asynchronous
+  copies to shared memory (`cp.async`, which Ampere has): the loads of the
+  next tile travel while the current one is multiplied. It also reads an
+  expert once per visit for all the rows that route to it.
+- Basalt runs the router of the next visit on this visit's input and pulls
+  the weights of its guesses into L2 (24 MB; this card's L2 is 6 MB).
+- For long contexts: a 4-bit cache for the far keys of the global layers
+  with an F16 copy of the near ones (llamAmpere, lossy), an 8-bit cache
+  read on tensor cores beyond 32K keys (Basalt, KLD +0.0001).
+
+For step 7, beyond Strata's scheme:
+
+- Basalt accepts drafts under sampling and stays exact: each position draws
+  from a generator keyed on the seed and the position, and a draft is kept
+  when the model's own draw is that token (the reader's inference from the
+  code). llamAmpere's default rule keeps a draft the model finds at least as
+  likely as its replacement: not exact (its author measures 0.009 KL per
+  token), and its temperature-1 figures use it.
+- Basalt needs no rollback: cache and convolution rings are written at the
+  position modulo their size, and a rejected row is overwritten by the next
+  window. It picks the window from the drafter's confidence and the
+  measured cost of each window size.
+- llamAmpere verifies 5 rows by default on this card and found a fixed depth
+  of 4 fastest.
+
+Where their plain decode stands is not established: llamAmpere's sources
+give 104 to 112 tok/s on an RTX 3090 Ti without saying whether the drafter
+was on; on its other models most of its speed over stock llama.cpp is the
+drafter (112 against 50 tok/s on a dense 27B model).

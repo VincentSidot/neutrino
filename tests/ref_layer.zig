@@ -1,7 +1,8 @@
 //! A model or a probe of Inkling 2 Mini on the real weights, against the
 //! reference dumps: every named tensor of the reference, at every visit and
-//! every position of a prompt, against the CPU twin; the logits; then the
-//! GPU kernels against the CPU twin, bit for bit.
+//! every position of a prompt, against the CPU twin; the logits; the fused
+//! plan on the CPU twin against level 0 on the CPU twin, bit for bit; then
+//! the GPU kernels against the CPU twin, bit for bit.
 //!
 //! `zig build test-layer` runs it on the embedding and first layer,
 //! `zig build test-inkling` on the whole model (`harness_options.model`).
@@ -311,6 +312,10 @@ test "against the reference: every tensor, every visit, every position; then the
     if (!run_twin and !(run_gpu and whole_model)) return error.NothingToRun;
     const twin = if (run_twin) try runtime.cpu.Engine(layout).create(gpa, arena) else undefined;
     defer if (run_twin) twin.destroy();
+    // A second twin runs the fused plan: the hand-fused phases are host code
+    // too, and must leave the state and the output level 0 leaves.
+    const fused_twin = if (run_twin) try runtime.cpu.Engine(layout).create(gpa, arena) else undefined;
+    defer if (run_twin) fused_twin.destroy();
 
     var gpu: engine.Engine(layout) = undefined;
     var context: cuda.Context = undefined;
@@ -343,6 +348,7 @@ test "against the reference: every tensor, every visit, every position; then the
     // Layer outputs by reference slot, to see how the distance grows with depth.
     var by_slot: [48]Agreement = @splat(.{});
     var gpu_first_diff: ?struct { position: u32, register: []const u8 } = null;
+    var fused_first_diff: ?struct { position: u32, what: []const u8 } = null;
     var kl_sum: f64 = 0;
     var kl_max: f64 = 0;
     var same_top: u32 = 0;
@@ -485,6 +491,19 @@ test "against the reference: every tensor, every visit, every position; then the
         }
 
         output_hash.update(std.mem.sliceAsBytes(twin.register(if (whole_model) "logits" else "cur")));
+
+        // The fused plan on the host against level 0 on the host. Its
+        // intermediate registers are not level 0's: the output and the state.
+        fused_twin.register("tokens")[0] = @bitCast(token_id);
+        fused_twin.run(.phases, 1);
+        if (fused_first_diff == null) {
+            const output = if (whole_model) "logits" else "cur";
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(twin.register(output)), std.mem.sliceAsBytes(fused_twin.register(output)))) {
+                fused_first_diff = .{ .position = position, .what = output };
+            } else if (std.mem.findDiff(u8, twin.state, fused_twin.state)) |_| {
+                fused_first_diff = .{ .position = position, .what = "the state" };
+            }
+        }
 
         // The GPU against the CPU twin: every register and all the state.
         if (run_gpu) {
@@ -650,6 +669,14 @@ test "against the reference: every tensor, every visit, every position; then the
         });
         if (same_top != logit_positions) std.debug.print(" (reference at most {d:.3} sure of its choice where they differ)", .{top_flips_max_prob});
         std.debug.print("\n", .{});
+    }
+    if (run_twin) {
+        if (fused_first_diff) |diff| {
+            std.debug.print("  CPU twin, fused plan against level 0: first difference at position {d} in {s}\n", .{ diff.position, diff.what });
+        } else {
+            std.debug.print("  CPU twin, fused plan against level 0: the output and the state identical\n", .{});
+        }
+        try testing.expect(fused_first_diff == null);
     }
     if (run_gpu and run_twin) {
         if (gpu_first_diff) |diff| {

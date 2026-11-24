@@ -352,8 +352,8 @@ test "against the reference: every tensor, every visit, every position; then the
     var top_flips_max_prob: f64 = 0;
     const device_logits = if (run_gpu and whole_model) try gpa.alloc(f32, (comptime layout.register("logits")).row_bytes / @sizeOf(f32)) else &.{};
     defer if (run_gpu and whole_model) gpa.free(device_logits);
-    // Fingerprint of what the run computed: the output of every position
-    // checked, then the state. Two builds that print the same one computed
+    // Fingerprint of what the run computed: the output of every position,
+    // then the state. Two builds that print the same one computed
     // the same bits; it is how a faster kernel is shown to change nothing.
     var output_hash: std.hash.Wyhash = .init(0);
     var decode_start: std.Io.Timestamp = undefined;
@@ -386,8 +386,10 @@ test "against the reference: every tensor, every visit, every position; then the
                 same_top += @intFromBool(result.sameTop());
                 if (!result.sameTop()) top_flips_max_prob = @max(top_flips_max_prob, result.ref_top_prob);
                 if (harness.trace) std.debug.print("  kl {d} {e:.3} {s}\n", .{ position, result.kl_div, if (result.sameTop()) "same" else "other" });
-                output_hash.update(std.mem.sliceAsBytes(device_logits));
             }
+            // Every position, not only those the dump has logits for: on a
+            // long prompt it has none, and the fingerprint hashed nothing.
+            output_hash.update(std.mem.sliceAsBytes(device_logits));
             if (position % 256 == 255) std.debug.print("  position {d} done\n", .{position});
             continue;
         }

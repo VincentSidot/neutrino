@@ -102,7 +102,9 @@ pub fn Engine(comptime Model: type) type {
 
         const Self = @This();
         const ctx_offset = std.mem.alignForward(u64, @sizeOf(abi.Step), 64);
-        const control_bytes = runtime.layout.buffer_align;
+        /// With the clock table (`abi.clock`), the buffer holds it too.
+        const clock_bytes = if (abi.clock.enabled) Model.kernels.len * abi.clock.slots * @sizeOf(u64) else 0;
+        const control_bytes = if (abi.clock.enabled) std.mem.alignForward(u64, abi.clock.offset + clock_bytes, runtime.layout.buffer_align) else runtime.layout.buffer_align;
         const visits_bytes = @sizeOf(Model.Visit) * Model.visit_count;
 
         /// Loads the kernels, allocates every buffer of the model for its
@@ -156,6 +158,7 @@ pub fn Engine(comptime Model: type) type {
             self.registers = try cuda.memory.alloc(Model.registers_bytes);
             self.visits = try cuda.memory.alloc(std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align));
             self.control = try cuda.memory.alloc(control_bytes);
+            if (abi.clock.enabled) try cuda.memory.memsetD8(self.control, 0, control_bytes);
 
             try cuda.memory.copyHtoD(self.weights, weights);
             var table: [Model.visit_count]Model.Visit = undefined;
@@ -304,6 +307,51 @@ pub fn Engine(comptime Model: type) type {
             std.debug.assert(data.len == info.row_bytes);
             try self.stream.synchronize();
             try cuda.memory.copyHtoD(self.registers + info.offset, data);
+        }
+
+        /// Clears the clock table: what `printClock` shows is what ran since.
+        /// Waits for queued work first. Nothing without `-Dclock=true`.
+        pub fn resetClock(self: *Self) Error!void {
+            if (!abi.clock.enabled) return;
+            try self.stream.synchronize();
+            try cuda.memory.memsetD8(self.control + abi.clock.offset, 0, clock_bytes);
+        }
+
+        /// Prints the clock table, one line per kernel that ran since the
+        /// last `resetClock`: `clock <symbol> <phase> [<stages>,] <words>`,
+        /// the words as `abi.clock` lays them out, in cycles of the SM
+        /// clock. `tools/clock_table.py` reads the lines. Waits for queued
+        /// work first. Nothing without `-Dclock=true`.
+        pub fn printClock(self: *Self) Error!void {
+            if (!abi.clock.enabled) return;
+            const stages = comptime blk: {
+                @setEvalBranchQuota(10_000_000);
+                var names: [Model.kernels.len][]const u8 = undefined;
+                for (Model.kernels, 0..) |kernel, index| {
+                    var joined: []const u8 = "";
+                    for (kernel.phase.stages) |stage| joined = joined ++ stage.name ++ ",";
+                    names[index] = joined;
+                }
+                const done = names;
+                break :blk done;
+            };
+            try self.stream.synchronize();
+            const slots = abi.clock.slots;
+            const chunk = 64;
+            var words: [chunk * slots]u64 = undefined;
+            var first: usize = 0;
+            while (first < Model.kernels.len) : (first += chunk) {
+                const count = @min(chunk, Model.kernels.len - first);
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(words[0 .. count * slots]), self.control + abi.clock.offset + first * slots * @sizeOf(u64));
+                for (0..count) |offset| {
+                    const row = words[offset * slots ..][0..slots];
+                    if (row[0] == 0 and row[4] == 0) continue;
+                    const kernel = Model.kernel_info[first + offset];
+                    std.debug.print("clock {s} {s} [{s}]", .{ kernel.name, kernel.phase, stages[first + offset] });
+                    for (row) |word| std.debug.print(" {d}", .{word});
+                    std.debug.print("\n", .{});
+                }
+            }
         }
 
         /// Reads the device's step state. Waits for queued work first.

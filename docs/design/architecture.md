@@ -2300,3 +2300,9 @@ once and run in turn (old, new, new, old, old, new; 45 to 65 °C, 1931 to
 fingerprints on long1 and p1, same bits as level 0 at the three context
 edges, KL on p1 unchanged (4.302e-4). A sequence grid of one CTA of 512
 threads can no longer be launched: 166 registers per thread.
+
+The clock is a build option, `-Dclock=true` (`runtime.abi.clock`,
+`engine.resetClock` and `printClock`, `tools/clock_table.py`); the harness
+of the whole model clears the table 32 steps before the end of its decode
+and prints it after. Without the option the PTX of the eight kernel
+modules is the same text as before, to the number of an anonymous symbol.

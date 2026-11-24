@@ -19,10 +19,11 @@ const Shared = struct {
         return mod;
     }
 
-    /// The model description takes the options that shape a plan: host and
-    /// device compilations must build the same one.
+    /// The model description takes the options that shape a plan, the
+    /// runtime contract the one that adds the clock table: host and device
+    /// compilations must build the same plan and the same contract.
     fn addPlanOptions(self: *const Shared, mod: *std.Build.Module, cache: *Cache) void {
-        if (std.mem.eql(u8, self.name, "model")) mod.addImport(plan_options_name, cache.get(plan_options_name).?);
+        if (std.mem.eql(u8, self.name, "model") or std.mem.eql(u8, self.name, "runtime")) mod.addImport(plan_options_name, cache.get(plan_options_name).?);
     }
 
     /// Host instance used as the root of a test executable.
@@ -66,6 +67,7 @@ pub fn build(b: *std.Build) void {
     var cache: Cache = .init(b.allocator);
     const plan_options = b.addOptions();
     plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse true);
+    plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse false);
     cache.put(plan_options_name, plan_options.createModule()) catch @panic("OOM");
 
     // ---- Device code: Zig -> PTX --------------------------------------------

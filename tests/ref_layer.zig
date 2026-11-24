@@ -116,6 +116,10 @@ const tap_name_index: [taps.len]u16 = blk: {
     break :blk out;
 };
 
+/// Steps the clock table covers when the build has one (`-Dclock=true`): the
+/// last ones of the decode, as many as the kernel table of a trace.
+const clock_tokens = 32;
+
 /// Largest mean KL from the reference's logits that still counts as a match,
 /// about three times what llama.cpp's own configurations are from each other
 /// on the same prompt (architecture.md section 12): up to 6.8e-4 on the plain
@@ -368,6 +372,8 @@ test "against the reference: every tensor, every visit, every position; then the
             // Timed as a decode: the token goes up, the step runs, the logits
             // come back to the host at every position, as a sampler needs.
             if (position == 0) decode_start = std.Io.Timestamp.now(io, .awake);
+            // With the clock table: the last `clock_tokens` steps, like a trace.
+            if (runtime.abi.clock.enabled and position + clock_tokens == @min(tokens.len, harness.positions)) try gpu.resetClock();
             try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
             try gpu.enqueue(if (harness.fused) .phases_graph else .ops_graph);
             try gpu.readRegister("logits", device_logits);
@@ -501,6 +507,7 @@ test "against the reference: every tensor, every visit, every position; then the
         std.debug.print("  decode of the prompt: {d} tokens in {d:.2} s, {d:.2} ms per token, {d:.1} tok/s (logits read at every token)\n", .{
             decode_tokens, seconds, seconds * 1000.0 / @as(f64, @floatFromInt(decode_tokens)), @as(f64, @floatFromInt(decode_tokens)) / seconds,
         });
+        if (runtime.abi.clock.enabled and run_gpu and !run_twin) try gpu.printClock();
     }
 
     const state_hash = if (run_twin) std.hash.Wyhash.hash(0, twin.state) else blk: {

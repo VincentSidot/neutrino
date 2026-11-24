@@ -24,6 +24,36 @@ pub const Step = extern struct {
     seq_base: u32 = 0,
 };
 
+/// The clock table (`-Dclock=true`): every kernel times itself with the
+/// cycle counter of its SM and adds what it measured to a row of its own,
+/// `slots` words of 64 bits, `offset` bytes after the `Step`. The host
+/// clears the table and reads it back. Without the option nothing of it is
+/// compiled, on either side.
+///
+/// A kernel of one phase: word 0 counts launches, word 1 adds the cycles
+/// thread 0 of CTA 0 spends from entry to the end of its work, words 2 to 4
+/// are the sum, the largest and the number of the same thing taken by lane 0
+/// of every CTA. A sequence: word 0 counts launches, word `1 + 2 s` adds the
+/// cycles thread 0 of CTA 0 spends in stage `s`, word `2 + 2 s` those from
+/// there to the start of the next stage (the wait for the other threads and
+/// the grid barrier), the last word those from entry to the first stage.
+///
+/// The counter is per SM: only differences taken by one thread mean
+/// anything. Measured against nsys, a sequence is 1.5 to 1.8 us longer in a
+/// trace than from its entry to the end of thread 0's last stage, and the
+/// table costs 0.2 ms per token of the whole model (architecture.md
+/// section 27).
+pub const clock = struct {
+    /// Whether the kernels and the engine are built with the table.
+    pub const enabled: bool = @import("plan_options").clock;
+    /// Bytes from the `Step` to the table.
+    pub const offset: u64 = 4096;
+    /// Words per kernel.
+    pub const slots: u32 = 32;
+    /// Stages a sequence can have and still fit its row.
+    pub const max_stages: u32 = (slots - 2) / 2;
+};
+
 /// What every kernel receives: where the tables are.
 pub const Ctx = extern struct {
     /// Address of the visit table.

@@ -46,11 +46,33 @@ fn PhaseKernel(comptime Model: type, comptime index: usize) type {
     const kernel = Model.kernels[index];
     return struct {
         fn entry(ctx: *const runtime.abi.Ctx, visit: u32) callconv(.kernel) void {
+            // With the clock table, every kernel times itself and adds the
+            // result to its row once its work is done (`runtime.abi.clock`).
+            const timed = runtime.abi.clock.enabled;
+            const entered: u64 = if (timed) exec.clock() else 0;
+            const first = timed and @workItemId(0) == 0;
+            const lead = first and @workGroupId(0) == 0;
+            const row: [*]addrspace(.global) u64 = if (timed) @ptrFromInt(ctx.step + runtime.abi.clock.offset + index * runtime.abi.clock.slots * @sizeOf(u64)) else undefined;
             const visits: [*]addrspace(.global) const Model.Visit = @ptrFromInt(ctx.visits);
             const binding: runtime.Binding(Model, kernel.variant) = .{ .ctx = ctx, .visit = &visits[visit] };
             if (kernel.phase.stages.len == 0) {
                 runtime.exec.runOnDevice(kernel.phase, exec.current(kernel.phase.scratch_bytes), binding, exec.ops(kernel.phase.width));
+                if (timed) {
+                    const own = exec.clock() - entered;
+                    if (first) {
+                        _ = @atomicRmw(u64, &row[2], .Add, own, .monotonic);
+                        _ = @atomicRmw(u64, &row[3], .Max, own, .monotonic);
+                        _ = @atomicRmw(u64, &row[4], .Add, 1, .monotonic);
+                    }
+                    if (lead) {
+                        row[0] += 1;
+                        row[1] += own;
+                    }
+                }
                 return;
+            }
+            comptime {
+                if (timed and kernel.phase.stages.len > runtime.abi.clock.max_stages) @compileError("sequence '" ++ kernel.phase.name ++ "' has more stages than a row of the clock table holds");
             }
             // A sequence: the stages on this launch's grid, a grid barrier
             // between two of them. After a kernel that gave up the count is
@@ -60,9 +82,20 @@ fn PhaseKernel(comptime Model: type, comptime index: usize) type {
             var gate = exec.Gate(.{ .sequence = true }).init(step, step.seq_base);
             inline for (kernel.phase.stages, 0..) |stage, stage_index| {
                 if (stage_index != 0 and !gate.pass()) return;
+                if (lead) exec.stamps.buffer[2 * stage_index] = exec.clock();
                 runtime.exec.runOnDevice(stage, exec.current(0), binding, exec.ops(stage.width));
+                if (lead) exec.stamps.buffer[2 * stage_index + 1] = exec.clock();
             }
             gate.finish();
+            if (lead) {
+                const stamps = &exec.stamps.buffer;
+                row[0] += 1;
+                row[runtime.abi.clock.slots - 1] += stamps[0] - entered;
+                inline for (0..kernel.phase.stages.len) |stage_index| {
+                    row[1 + 2 * stage_index] += stamps[2 * stage_index + 1] - stamps[2 * stage_index];
+                    if (stage_index + 1 < kernel.phase.stages.len) row[2 + 2 * stage_index] += stamps[2 * stage_index + 2] - stamps[2 * stage_index + 1];
+                }
+            }
         }
     };
 }

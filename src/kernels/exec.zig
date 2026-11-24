@@ -11,6 +11,21 @@ inline fn gridSize() u32 {
     );
 }
 
+/// The cycle counter of the SM the calling thread runs on.
+pub inline fn clock() u64 {
+    return asm volatile ("mov.u64 %[ret], %clock64;"
+        : [ret] "=l" (-> u64),
+    );
+}
+
+/// Where thread 0 of a sequence kernel keeps the time stamps of its stages
+/// until the last one is done (`runtime.abi.clock`): two per stage. In
+/// shared memory, so that the stamps are not registers of every thread.
+pub const stamps = struct {
+    /// Start and end of each stage, in order.
+    pub var buffer: [2 * abi.clock.max_stages]u64 align(16) addrspace(.shared) = undefined;
+};
+
 /// Barrier across the threads of one CTA.
 pub inline fn blockBarrier() void {
     asm volatile ("bar.sync 0;");

@@ -136,6 +136,16 @@ pub const Phase = struct {
     /// stores must be a pure copy or a table: never something that depends on
     /// how the work is shared out.
     prepare: ?fn (x: anytype, b: anytype, first: u32) void = null,
+    /// For `width > 1`: the group computes this many sums per item instead
+    /// of one, up to four, each in the butterfly order of a single one.
+    /// `parts` and `stores` then stand for `part` and `store`. For items
+    /// whose sums read the same operand: it is loaded once.
+    sums: u32 = 1,
+    /// What member `member` contributes to each of the `sums` sums of item
+    /// `item`; the components beyond `sums` are ignored.
+    parts: ?fn (x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) = null,
+    /// Stores item `item` given its sums. Called by the first member only.
+    stores: ?fn (x: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void = null,
     /// The phase wants a grid of its own shape (a product limited by memory
     /// or by the number of SMs it is spread over): `pack` leaves it alone.
     own_grid: bool = false,

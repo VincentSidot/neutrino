@@ -67,6 +67,23 @@ inline fn loadsIssued() void {
     if (comptime builtin.cpu.arch == .nvptx64) asm volatile ("membar.cta;");
 }
 
+/// The four consecutive elements of lane `member` of a row shared four
+/// elements per lane, in one load. The row must start on a multiple of the
+/// size of four elements.
+pub inline fn laneQuad(comptime T: type, row: anytype, member: u32) @Vector(4, T) {
+    const info = @typeInfo(@TypeOf(row)).pointer;
+    const Wide = *align(@sizeOf(@Vector(4, T))) addrspace(info.attrs.@"addrspace" orelse .generic) const @Vector(4, T);
+    return @as(Wide, @ptrCast(@alignCast(row + member * 4))).*;
+}
+
+/// What a lane contributes to a row product from its four weights and its
+/// four values: the products `rowPartFixed` makes of them, in its order.
+pub inline fn dotQuad(comptime Weight: type, weights: @Vector(4, Weight), values: @Vector(4, f32)) f32 {
+    var acc: f32 = 0;
+    inline for (0..4) |offset| acc = @mulAdd(f32, widen(Weight, weights[offset]), values[offset], acc);
+    return acc;
+}
+
 /// `rowPart` for F32 operands that start on a 16-byte boundary and a length
 /// whose shares are whole groups of four: the elements arrive four per load,
 /// `load_wave` of them requested at once, and are added in the same order,

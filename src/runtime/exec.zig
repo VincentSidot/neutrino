@@ -47,7 +47,11 @@ fn check(comptime phase: desc.Phase) void {
         if (phase.run == null or phase.part != null or phase.store != null or phase.after != null) @compileError("phase '" ++ phase.name ++ "': a phase of width 1 has `run` only");
     } else {
         if (!std.math.isPowerOfTwo(phase.width) or phase.width > 32) @compileError("phase '" ++ phase.name ++ "': width must be a power of two up to 32");
-        if (phase.run != null or phase.part == null or phase.store == null) @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 has `part` and `store`");
+        if (phase.sums == 1) {
+            if (phase.run != null or phase.part == null or phase.store == null) @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 has `part` and `store`");
+        } else {
+            if (phase.sums > 4 or phase.run != null or phase.part != null or phase.store != null or phase.after != null or phase.parts == null or phase.stores == null) @compileError("phase '" ++ phase.name ++ "': a phase of several sums has `parts` and `stores` only, four sums at most");
+        }
     }
     if (phase.lanes % @max(phase.width, 32) != 0) @compileError("phase '" ++ phase.name ++ "': lanes must be whole warps and whole groups");
 }
@@ -83,11 +87,18 @@ pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, com
             if (item < total) phase.run.?(x, b, item);
         } else {
             const member = x.index % width;
-            const value: f32 = if (item < total) phase.part.?(x, b, item, member) else 0;
-            const sum = ops.groupSum(width, value);
-            if (item < total and member == 0) phase.store.?(x, b, item, sum);
-            if (phase.after) |after| {
-                if (item < total) after(x, b, item, member, sum);
+            if (phase.sums != 1) {
+                const values: @Vector(4, f32) = if (item < total) phase.parts.?(x, b, item, member) else @splat(0);
+                var totals: @Vector(4, f32) = @splat(0);
+                inline for (0..phase.sums) |which| totals[which] = ops.groupSum(width, values[which]);
+                if (item < total and member == 0) phase.stores.?(x, b, item, totals);
+            } else {
+                const value: f32 = if (item < total) phase.part.?(x, b, item, member) else 0;
+                const sum = ops.groupSum(width, value);
+                if (item < total and member == 0) phase.store.?(x, b, item, sum);
+                if (phase.after) |after| {
+                    if (item < total) after(x, b, item, member, sum);
+                }
             }
         }
         // The next round overwrites the scratch memory: its users must be
@@ -128,6 +139,15 @@ pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: 
                 const lane: u32 = @as(u32, @intCast(slot)) * width;
                 if (width == 1) {
                     phase.run.?(thread(cta, lane, lanes, count, scratch), b, item);
+                } else if (phase.sums != 1) {
+                    var parts: [4][width]f32 = undefined;
+                    for (0..width) |member| {
+                        const values = phase.parts.?(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member));
+                        inline for (0..4) |which| parts[which][member] = values[which];
+                    }
+                    var totals: @Vector(4, f32) = @splat(0);
+                    inline for (0..phase.sums) |which| totals[which] = quant.group.sum(width, &parts[which]);
+                    phase.stores.?(thread(cta, lane, lanes, count, scratch), b, item, totals);
                 } else {
                     var parts: [width]f32 = undefined;
                     for (&parts, 0..) |*part, member| {

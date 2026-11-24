@@ -2609,3 +2609,48 @@ Where their plain decode stands is not established: llamAmpere's sources
 give 104 to 112 tok/s on an RTX 3090 Ti without saying whether the drafter
 was on; on its other models most of its speed over stock llama.cpp is the
 drafter (112 against 50 tok/s on a dense 27B model).
+
+## 33. Step 6: a key read once for its three query heads (2026-11-24)
+
+The three techniques every other engine has (section 32), taken in turn.
+
+**The mix and its norm in one kernel: not done.** It is one launch here
+already; what separates its stages is a barrier, and section 28 measured
+what removing one gives: the times of the two halves add up, 0.4 to 0.9 µs
+are saved. Doing all of it in one block or one warp would be worse: a mix
+combines 2 to 5 states, whose sums run side by side today, one warp per
+state, and would run one after the other. What remains is the scale and
+the score of a state in the same warp: one barrier per chain, about 0.1 ms
+per token (estimate from those measurements). Left.
+
+**The scores.** `attn_scores` ran a warp per (query head, key): 24 heads
+x 1024 keys, 24576 warps, each key read three times, once per query head
+of its KV head. A phase of width 32 can now compute up to four sums per
+item (`desc.Phase.sums`, `parts`, `stores`; on the host the same lanes in
+the same butterfly order): a warp per (KV head, key) reads the key once
+and makes the three products, each the one `scorePart` makes, lane by
+lane. Then the four elements of a lane loaded whole, the key's in one load
+and each query's in one (`quant.float.laneQuad`, `dotQuad`).
+
+| `attn_scores`, µs per launch, 48 per token | | loads per thread |
+|---|---|---|
+| a warp per head and key | 15.7 to 16.1 | |
+| a warp per KV head and key | 12.2 | 31 |
+| and four elements per load | 9.9 | 19 |
+
+Traces of the last 32 tokens of long1 at 1100 positions, taken with a
+desktop at work on the card (17 to 55 % busy before the runs, 52 to 58 °C,
+1938 to 1976 MHz), each against a trace of the previous state taken the
+same way: to be measured again at rest. Runs in turn of the first variant
+gave -0.11 ms per token for a spread of 0.17 between runs of one binary:
+the same sign in every round, not shown. About 0.28 ms per token if the
+kernel times hold.
+
+Same fingerprints on p1, on long1 at 1100 and 2048 positions, same bits as
+level 0 at the context edges, the fused plan on the CPU twin identical to
+level 0, the GPU identical to the twin (`tools/check.py --full`).
+
+What is left in that kernel: 9.9 µs for 2.1 MB of keys, more than four
+times their floor; ten of its nineteen loads are addresses read through
+the visit table. And the stage behind it, the weights of the window, walks
+32 scores one after the other in each lane (6.6 µs).

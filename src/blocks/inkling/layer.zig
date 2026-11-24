@@ -70,6 +70,32 @@ fn byWarp(comptime name: []const u8, comptime count: u32, comptime output: ?desc
     };
 }
 
+/// `byWarp` for `sums` values per index that read the same operand:
+/// `parts(b, token, index, member)` is what one lane contributes to each,
+/// `stores(b, token, index, totals)` receives the sums.
+fn byWarpSums(comptime name: []const u8, comptime count: u32, comptime sums: u32, comptime parts: anytype, comptime stores: anytype) desc.Phase {
+    const impl = struct {
+        fn items(rows: u32) u32 {
+            return rows * count;
+        }
+        fn partsOf(_: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
+            return parts(b, item / count, item % count, member);
+        }
+        fn storesOf(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+            stores(b, item / count, item % count, totals);
+        }
+    };
+    return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * warpsPerCta(count),
+        .width = quant.float.row_lanes,
+        .items = impl.items,
+        .sums = sums,
+        .parts = impl.partsOf,
+        .stores = impl.storesOf,
+    };
+}
+
 /// `byWarp` whose lanes go on with the sum they have just computed:
 /// `after(b, token, index, member, total)` is run by every lane of the warp.
 /// For a sum that the next element-wise phase needs: computed by the warps
@@ -970,7 +996,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 // Thirty thousand items of up to 48 loads: a grid of its own
                 // rather than eleven rounds of the sequence grid.
                 alone(each("attn_outputs", q_width + 2 * kv_width + (extent + 1) * dims.n_head, null, attnOutputs)),
-                alone(byWarp("attn_scores", dims.n_head * span, null, scorePart, scoreStore)),
+                alone(byWarpSums("attn_scores", dims.n_kv_head * span, heads_per_kv, scoreParts, scoreStores)),
                 each("attn_block_max", dims.n_head * key_blocks, null, blockMax),
                 each("attn_max", dims.n_head, null, scoreMax),
             };
@@ -1421,6 +1447,36 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             if (age > pos) return 0;
             const key = keys(b, pos - age) + (head / heads_per_kv) * head_dim;
             return quant.float.rowPartFixed(KvElem, key, b.reg("Qcur", token) + head * head_dim, head_dim, member);
+        }
+
+        /// The same for the query heads of one KV head at once: a warp per
+        /// (KV head, key), which reads the key once. Each head's product is
+        /// the one `scorePart` gives, lane by lane.
+        fn scoreParts(b: anytype, token: u32, item: u32, member: u32) @Vector(4, f32) {
+            comptime std.debug.assert(heads_per_kv <= 4);
+            const kv_head = item / span;
+            const age = item % span;
+            const pos = b.step().pos + token;
+            var out: @Vector(4, f32) = @splat(0);
+            if (age > pos) return out;
+            // Four elements per lane: the key's in one load, each query's in one.
+            comptime std.debug.assert(head_dim == 4 * quant.float.row_lanes);
+            const key = quant.float.laneQuad(KvElem, keys(b, pos - age) + kv_head * head_dim, member);
+            inline for (0..heads_per_kv) |which| {
+                const query = quant.float.laneQuad(f32, b.reg("Qcur", token) + (kv_head * heads_per_kv + which) * head_dim, member);
+                out[which] = quant.float.dotQuad(KvElem, key, query);
+            }
+            return out;
+        }
+
+        fn scoreStores(b: anytype, token: u32, item: u32, dots: @Vector(4, f32)) void {
+            const kv_head = item / span;
+            const age = item % span;
+            if (age > b.step().pos + token) return;
+            inline for (0..heads_per_kv) |which| {
+                const head = kv_head * heads_per_kv + which;
+                b.reg("attn_score", token)[head * span + age] = @mulAdd(f32, dots[which], attn_scale, b.reg("rel_table", token)[@as(u32, @min(age, extent)) * dims.n_head + head]);
+            }
         }
 
         /// The score: the product scaled, plus the bias of the distance.

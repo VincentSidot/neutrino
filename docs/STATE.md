@@ -58,6 +58,13 @@ trace` and `tools/budget.py` for where the time is, `-Dclock=true` and
 `tools/kernels.py` for registers, occupancy and machine code against its
 source. A full rebuild and run is 72 s.
 
+The instruments check each other: on a `-Dclock=true` binary, `bench.py
+trace` fits the trace's kernel durations to the clock's cycles (the twelve
+sequences fall on one line within 0.25 µs; the clock rate that fits is 2 %
+under the one `nvidia-smi` reports, not explained). `bench.py` says when the
+card is not at rest (a desktop at work on it cost 13 % on a decode): such
+times are not comparable with the others.
+
 Before optimising something: its line in the budget table, an estimate, and
 the cheapest measurement that could refute the estimate, made first.
 

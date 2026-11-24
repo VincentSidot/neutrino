@@ -2,6 +2,7 @@
 """Where the kernels spend their time, from the clock table of a `-Dclock=true` build.
 
     clock_table.py run.log MHz [--trace ops.txt] [--tokens 32]
+    clock_table.py run.log MHz --trace ops.txt --check
     clock_table.py --compare before.txt after.txt
 
 The first form reads the `clock` lines the whole-model harness prints after
@@ -19,8 +20,19 @@ reports during the run). `--trace` adds the kernel durations of an nsys
 trace (the output of nsys_ops.py) next to them; `--tokens` is the number of
 steps the table covers.
 
-The second form puts two such outputs side by side and lists what moved by
-0.15 us or more.
+`--check` sets the clock against the trace of the same run, which is how
+either instrument is known to be telling the truth. Over the sequences
+(one CTA per SM, so what thread 0 sees is the kernel) it fits
+
+    microseconds in the trace = cycles inside / f + overhead
+
+and wants `f` within 2 % of the SM clock given, the overhead (a launch and
+the end of the last stage) between 0.5 and 3 us, and every sequence within
+0.5 us of the line. Anything else means one of the two is wrong, or the
+clock given is.
+
+The last form puts two outputs of the first side by side and lists what
+moved by 0.15 us or more.
 """
 import argparse
 import re
@@ -92,6 +104,50 @@ def table(log, mhz, trace, tokens):
         print(f"{phase:28s} {launches / tokens:7.1f} {us(row[1]) / launches:7.2f} {us(row[2]) / max(row[4], 1):7.2f} {us(row[3]):7.2f} {row[4] / launches:6.1f} {seen}")
 
 
+def check(log, mhz, trace):
+    """Fits the trace's kernel durations to the clock's cycles over the sequences. True when they agree."""
+    points = []
+    for line in open(log):
+        if not line.startswith("clock "):
+            continue
+        head, rest = line.split("[", 1)
+        stages, words = rest.split("]", 1)
+        phase = head.split()[2]
+        if not stages.strip(",") or phase not in trace:
+            continue
+        row = [int(x) for x in words.split()]
+        count = len([s for s in stages.split(",") if s])
+        cycles = row[SLOTS - 1] + sum(row[1 : 2 * count])
+        points.append([phase, cycles, row[0]])
+    merged = OrderedDict()
+    for phase, cycles, launches in points:
+        entry = merged.setdefault(phase, [0, 0])
+        entry[0] += cycles
+        entry[1] += launches
+    data = [(phase, cycles / launches, trace[phase]) for phase, (cycles, launches) in merged.items() if launches]
+    if len(data) < 3:
+        print("too few sequences in both the clock table and the trace to check anything")
+        return False
+    xs, ys = [d[1] for d in data], [d[2] for d in data]
+    mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / sum((x - mean_x) ** 2 for x in xs)
+    overhead = mean_y - slope * mean_x
+    fitted = 1 / slope
+    print(f"{len(data)} sequences, {min(ys):.1f} to {max(ys):.1f} us in the trace")
+    print(f"clock rate that fits the trace: {fitted:.0f} MHz (given: {mhz:.0f}, {100 * (fitted / mhz - 1):+.1f} %)")
+    print(f"outside the kernel per launch: {overhead:.2f} us")
+    good = abs(fitted / mhz - 1) <= 0.02 and 0.5 <= overhead <= 3.0
+    worst = 0.0
+    for phase, cycles, seen in data:
+        residual = seen - (slope * cycles + overhead)
+        worst = max(worst, abs(residual))
+        flag = "" if abs(residual) <= 0.5 else "   <-- off the line"
+        print(f"  {phase:<26} inside {cycles / mhz:6.2f} us, trace {seen:6.2f} us, off the line by {residual:+.2f}{flag}")
+    good = good and worst <= 0.5
+    print("the clock and the trace agree" if good else "THE CLOCK AND THE TRACE DISAGREE")
+    return good
+
+
 def load(path):
     sequences, singles, current, in_singles = OrderedDict(), OrderedDict(), None, False
     for line in open(path):
@@ -140,9 +196,14 @@ def main():
     parser.add_argument("mhz", nargs="?", type=float, help="SM clock during the run")
     parser.add_argument("--trace", help="output of nsys_ops.py, for the kernel durations of a trace")
     parser.add_argument("--tokens", type=int, default=32, help="steps the table covers")
+    parser.add_argument("--check", action="store_true", help="set the clock against the trace of the same run (needs --trace)")
     args = parser.parse_args()
     if args.compare:
         compare(*args.compare)
+    elif args.check:
+        if not (args.log and args.mhz and args.trace):
+            parser.error("--check needs a log, the SM clock and --trace")
+        raise SystemExit(0 if check(args.log, args.mhz, read_trace(args.trace)) else 1)
     elif args.log and args.mhz:
         table(args.log, args.mhz, read_trace(args.trace) if args.trace else {}, args.tokens)
     else:

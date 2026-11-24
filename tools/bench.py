@@ -25,8 +25,10 @@ the conditions it had, then the difference against the spread of each
 binary's own runs. A difference smaller than that spread is not one.
 
 `trace` runs a binary under nsys and writes the per-operation table of the
-last 32 tokens (`nsys_ops.py`) to `DIR/TAG_ops.txt`; `compare` sets such
-tables side by side. `llama` times llama.cpp's decode of the same tokens
+last 32 tokens (`nsys_ops.py`) to `DIR/TAG_ops.txt`; for a binary built with
+`-Dclock=true` it also writes the stage times (`clock_table.py`) and checks
+the clock against the trace of that same run. `compare` sets such tables
+side by side. `llama` times llama.cpp's decode of the same tokens
 with refdump.
 
 Files go to `--dir` (default `zig-out/bench`, which git ignores and a reboot
@@ -42,6 +44,7 @@ import sys
 import time
 
 LIMIT_MIB = 22 * 1024
+REST_MIB, REST_BUSY = 1200, 5
 QUERY = ["nvidia-smi", "--query-gpu=memory.used,temperature.gpu,clocks.current.sm,utilization.gpu", "--format=csv,noheader,nounits"]
 HARNESS = ["zig", "build", "test-inkling", "--verbose"]
 MODEL = os.path.expanduser("~/.local/share/llamacpp-models/inkling-2-mini-UD-IQ4_XS.gguf")
@@ -56,7 +59,9 @@ def sample():
 
 def guarded(log, command, timeout, idle_limit, env=None):
     """Runs `command`, output to `log`, samples to `log + '.gpu'`. Returns (exit code, summary)."""
-    idle = sample()[0]
+    before = [sample() for _ in range(3)]
+    idle = max(s[0] for s in before)
+    busy = max(s[3] for s in before)
     if idle > idle_limit:
         sys.exit(f"the card already holds {idle:.0f} MiB (limit {idle_limit} before a run): unload what is there first")
     samples = []
@@ -91,15 +96,21 @@ def guarded(log, command, timeout, idle_limit, env=None):
         "peak": max((s[0] for s in samples), default=idle),
         "temp": sum(s[1] for s in loaded) / len(loaded) if loaded else None,
         "clock": sum(s[2] for s in loaded) / len(loaded) if loaded else None,
+        # The clock while the last tokens ran: what a table of the last 32 goes with.
+        "clock_end": sum(s[2] for s in loaded[-3:]) / len(loaded[-3:]) if loaded else None,
         "seconds": len(loaded),
+        # A desktop at work on the card: 13 % on a decode when measured
+        # (design notes section 24). At rest it holds about 1 GiB and 0 %.
+        "not_at_rest": f"{idle:.0f} MiB held and {busy:.0f} % busy before the run" if idle > REST_MIB or busy > REST_BUSY else None,
     }
     return code, summary
 
 
 def conditions(summary):
+    rest = f"; CARD NOT AT REST ({summary['not_at_rest']}): not comparable with a run at rest" if summary["not_at_rest"] else ""
     if summary["temp"] is None:
-        return f"peak {summary['peak']:.0f} MiB, never loaded"
-    return f"peak {summary['peak']:.0f} MiB, {summary['temp']:.1f} C, SM {summary['clock']:.0f} MHz, {summary['seconds']} s loaded"
+        return f"peak {summary['peak']:.0f} MiB, never loaded{rest}"
+    return f"peak {summary['peak']:.0f} MiB, {summary['temp']:.1f} C, SM {summary['clock']:.0f} MHz, {summary['seconds']} s loaded{rest}"
 
 
 def grep(log, pattern):
@@ -202,6 +213,15 @@ def cmd_trace(args):
     os.remove(base + ".nsys-rep")
     print(f"{table}  ({conditions(summary)}; traced: {decode_ms(log)} ms per token)")
     print(open(table).readline().rstrip())
+    # A binary built with -Dclock=true printed its clock table in the same
+    # run: the stage times, and the clock set against the trace.
+    if grep(log, r"^clock ") and summary["clock"]:
+        clock_tool = os.path.join(os.path.dirname(__file__), "clock_table.py")
+        stages = base + "_clock.txt"
+        with open(stages, "w") as out:
+            subprocess.run([sys.executable, clock_tool, log, f"{summary['clock_end']:.0f}", "--trace", table], stdout=out, check=True)
+        print(f"{stages}  (stage times at {summary['clock_end']:.0f} MHz, the SM clock at the end of the run)")
+        subprocess.run([sys.executable, clock_tool, log, f"{summary['clock_end']:.0f}", "--trace", table, "--check"])
 
 
 def read_table(path):

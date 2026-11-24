@@ -2376,3 +2376,34 @@ Binaries run in turn (old, new, new, old, old, new; 46 to 65 °C, 1929 to
 10.83 ms; the other kernels are 0 to 4 % slower in that trace than in the
 one before, not explained. Same fingerprints on long1 and p1, same bits as
 level 0 at the three context edges, KL on p1 unchanged (4.302e-4).
+
+## 29. Step 6: weights asked for ahead, during the levels (2026-11-24)
+
+While the levels run, about 4 ms of a token, the card reads almost no
+weights. Tried: a stage at the head of the sequence before `attn_proj`
+(7.5 MB, 14 µs) whose threads ask for the first 4 MB of its tensor, to
+have them in the 6 MB of L2 when the kernel starts. With the clock, long1,
+1100 positions, one run per variant (49 to 54 °C, 1937 to 1962 MHz):
+
+| asked with | stage | its sequence | `attn_proj`, slowest lane 0 (mean) | ms per token |
+|---|---|---|---|---|
+| nothing | | 3.38 | 13.92 (9.00) | 10.69 |
+| a volatile load every 32 bytes | 16.98 | 21.75 | 9.51 (5.50) | 11.32 |
+| `prefetch.global.L2` every 32 bytes | 3.32 | 8.40 | 9.52 (5.61) | 10.72 |
+| every 64 bytes | 1.74 | 6.58 | 10.67 (6.33) | 10.69 |
+| every 128 bytes | 1.00 | 5.80 | 11.62 (7.05) | 10.69 |
+
+- The data stay in L2 and the kernel behind is shorter by what was
+  fetched: 4.4 µs for 4 MB, which is 4 MB at 936 GB/s.
+- A thread waits for a volatile load: 50 of them in a row are 17 µs.
+- `prefetch.global.L2` is a real instruction (`CCTL.E.PF2`) and a thread
+  does not wait for it, but 2624 threads issue about 36 of them per ns: 4 MB
+  in lines of 64 bytes are 1.7 µs of every thread. One every 128 bytes
+  brings half the gain: a prefetch fetches 64 bytes or less.
+- The stage after the prefetches is 0.7 to 1.1 µs slower while the lines
+  arrive.
+
+In every variant the sequence grows by what the kernel loses: nothing
+gained. Removed (the patch is in the scratchpad). It could pay only if
+threads with nothing else to do issued the prefetches without a stage of
+their own, and then 2 µs per kernel at best.

@@ -1785,3 +1785,130 @@ What this says about the method: one trace per variant resolves an effect
 of 20 % on a kernel, not of 5 %. For the rest of the expert list the two
 variants have to be compared in the same process, or on a card that the
 desktop leaves alone.
+
+## 24. Step 6: the same measurements on a card at rest (2026-11-24)
+
+The desktop left alone for a morning: 0.85 to 1.1 GiB held by the
+compositor, nothing else on the card. Every run under the watchdog, SM clock
+1923 to 1970 MHz, 57 to 69 °C (each line below gives its own). Binaries
+built once and run again and again, so that two runs differ by nothing but
+the moment.
+
+### What the desktop was costing
+
+| long1, fused plan | evening of the 23rd | at rest |
+|---|---|---|
+| decode of 1100 tokens, ms per token | 13.43 to 13.68 | 11.84 to 11.88 |
+| decode of 2048 tokens, ms per token | 14.04 to 14.75 | 12.16 to 12.17 |
+
+Same commit (`d36e1cf`), same fingerprints. 13 % of last night's time was
+the desktop. It showed again during the morning: for the first ten minutes
+something kept the card 11 to 21 % busy between runs and held 0.1 GiB more,
+and the decode of 1100 tokens ran at 12.3 to 12.5 ms per token; it stopped
+and the same binaries ran at 11.8.
+
+### What a measurement resolves now
+
+- **A plain decode of 1100 tokens repeats within 0.04 ms per token**
+  (0.3 %) at the same temperature. The first run after a pause is cooler
+  (57 to 59 °C against 66 to 67, 1954 to 1963 MHz against 1931 to 1937) and
+  0.05 to 0.08 ms faster: compare runs that follow other runs.
+- **Two nsys traces of the same binary agree within 0.3 % kernel by
+  kernel** (`attn_scores` 14.51 and 14.50 µs, `head_logits` 655.79 and
+  655.88, `gate_up` 40.37 and 40.43). Last night the same kernel moved by 1.5
+  to 4 µs from one trace to the next. A trace adds 0.9 ms per token to the
+  decode and none of it to the kernels.
+
+### Against llama.cpp
+
+Two rounds, the order reversed in the second, logits read at every token,
+`d36e1cf`. Peak VRAM 18.9 GiB (neutrino) and 17.1 GiB (llama.cpp).
+
+| long1 | neutrino | llama.cpp | llama.cpp, fusion off |
+|---|---|---|---|
+| 2048 tokens, tok/s | 82.3 and 82.2 | 58.61 and 58.66 | 55.04 and 55.03 |
+| 256 tokens, tok/s | 85.8 and 86.2 | 59.16 and 59.11 | 55.51 and 55.55 |
+
+1.40 times llama.cpp at 2048 tokens and 1.45 at 256; 38 % of the bandwidth
+ceiling (216 tok/s at context 1024). 1935 to 1948 MHz, 63 to 69 °C.
+
+### The two fixes of section 23, separated
+
+`2a64fe8` put together three changes. Each was taken out alone in a
+worktree, and the six binaries were run three times in rotated order; then
+two traces of the ones that matter.
+
+| Decode of 1100 tokens, 66 to 67 °C | ms per token |
+|---|---|
+| `8e6f153` (before the three) | 11.78, 11.79, 11.78 |
+| `d36e1cf` (the three) | 11.86, 11.88, 11.88 |
+| without the first sub-block of `quant.nvfp4.rowPart` | 11.74, 11.75, 11.75 |
+| without the first sub-block of `quant.rows.rowPart` | 11.90, 11.90, 11.90 |
+| without either | 11.78, 11.77, 11.78 |
+| with the barrier after the last round | 11.89, 11.88, 11.88 |
+
+| µs per launch, two traces each | `8e6f153` | `d36e1cf` | NVFP4 as before |
+|---|---|---|---|
+| `ffn_moe_gate_up_scaled` | 36.28, 36.28 | 40.37, 40.43 | 36.29, 36.27 |
+| `ffn_moe_down_scaled` | 22.99, 22.96 | 22.85, 22.81 | 23.10, 23.09 |
+| `attn_k_raw` | 7.52, 7.53 | 7.19, 7.18 | 7.17, 7.19 |
+| `attn_v_raw` | 7.31, 7.30 | 7.00, 6.97 | 6.98, 6.98 |
+| `attn_r_raw` | 4.79, 4.78 | 4.45, 4.43 | 4.45, 4.45 |
+| `attn_q_raw` | 13.59, 13.59 | 13.76, 13.76 | 13.75, 13.76 |
+| `attn_gate_logit` | 13.25, 13.25 | 13.41, 13.40 | 13.46, 13.42 |
+| kernels, ms per token | 12.03, 12.03 | 12.19, 12.18 | 12.01, 12.02 |
+
+- **The first sub-block of an NVFP4 row loaded without a test costs
+  `gate_up` 4.1 µs (11 %)** and gives `down` 0.25: 0.12 ms per token lost.
+  Last night's trace read 48.8 µs after against 43.0 before and I called it
+  noise; it was the change. The register count did not move (40 on both
+  sides). In the SASS of `d36e1cf` the loads of the first sub-block come
+  first, alone, followed by the decode of its weights, and another turn's
+  loads have sunk behind a branch: fewer instructions (496 against 544) and
+  the loads less together than before.
+- The same change in `quant.rows.rowPart` gives 0.33 µs to each of the three
+  small dense products and takes 0.15 from each of the three large ones:
+  0.03 ms per token gained.
+- The barrier after the last round: nothing that 0.02 ms can show.
+
+A fourth variant made every turn that a lane is sure to have unconditional
+(`turn < sub_blocks / row_lanes`): `gate_up` 39.97 µs, `down` 22.51, decode
+11.83 to 11.87 ms. So on `gate_up` the order that the test produced by
+accident, first sub-block last, is the fast one, and nothing here explains
+why.
+
+Kept: the test back on every turn of `quant.nvfp4.rowPart`, the other two
+changes as they are. 11.74 to 11.75 ms per token on 1100 tokens; one run of
+2048 tokens at 11.97 ms (83.6 tok/s, 62 °C, 1934 MHz) against 12.16. Same
+bits: fingerprints identical on p1 and on 1100 and 2048 tokens of long1,
+fused plan and level 0 identical at the three context edges, KL against
+llama.cpp unchanged (4.302e-4 on p1, 7.285e-3 on long1). The CPU twin was
+not run again: both row shares are code it has already been compared with.
+
+### Where the time is, at rest
+
+Trace of the state kept, 32 tokens near context 1100, 12.0 ms of kernels per
+token, 0.04 ms of gaps:
+
+| | ms per token |
+|---|---|
+| expert products (`gate_up` 36.3 µs, `down` 23.1) | 2.85 |
+| dense products of attention | 2.91 |
+| scores and values of attention | 1.07 |
+| head | 0.66 |
+| the other 511 launches (the levels) | 4.54 |
+
+Against the weights they read, `gate_up` is at 70 % of the bandwidth
+(23.9 MB in 36.3 µs) and `down` at 55 %; the head at 94 % (576 MB in
+656 µs).
+
+### What changes in the method
+
+- Compare variants as binaries built beforehand and run in rotation; a
+  change of 0.3 % shows on three rounds.
+- A change that the SASS says is right can cost 11 %: the count of
+  instructions and of dependent trips of section 23 did not predict the sign
+  of this one. The expert list of section 23 is to be taken one item at a
+  time, each with its trace.
+- Numbers taken with the desktop in use are good to 5 to 15 %, whatever the
+  care.

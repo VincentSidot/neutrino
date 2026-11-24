@@ -40,6 +40,13 @@ tools/refdump/run.sh cuda_unfused p1     # one reference, one prompt
 python3 tools/refdump/check.py --compare # validate every manifest, compare logits
 ```
 
+`--nll` (decode mode) also writes `nll.bin`, one F32 per position but the
+last: the negative log-likelihood llama.cpp gives the token that comes next,
+and prints the perplexity of the prompt. `tools/nll_compare.py` sets it
+against the same quantity from neutrino's harness (`-Dref-model-nll=true`).
+It is host work inside the timed loop: not for a timing run.
+
+
 `run.sh` writes to `~/.local/share/neutrino/ref/inkling2_mini_ud_iq4_xs/`
 (`OUT` overrides), one directory per reference and prompt, logs and VRAM
 traces in `logs/`. Every job runs under `timeout` and a watchdog that kills it

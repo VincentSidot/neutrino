@@ -117,6 +117,15 @@ const tap_name_index: [taps.len]u16 = blk: {
     break :blk out;
 };
 
+/// `-log softmax(logits)[target]`, in double precision.
+fn nextTokenNll(logits: []const f32, target: usize) f64 {
+    var top: f32 = logits[0];
+    for (logits) |value| top = @max(top, value);
+    var sum: f64 = 0;
+    for (logits) |value| sum += @exp(@as(f64, value) - top);
+    return @log(sum) + top - logits[target];
+}
+
 /// Steps the clock table covers when the build has one (`-Dclock=true`): the
 /// last ones of the decode, as many as the kernel table of a trace.
 const clock_tokens = 32;
@@ -349,6 +358,8 @@ test "against the reference: every tensor, every visit, every position; then the
     var by_slot: [48]Agreement = @splat(.{});
     var gpu_first_diff: ?struct { position: u32, register: []const u8 } = null;
     var fused_first_diff: ?struct { position: u32, what: []const u8 } = null;
+    var nll_sum: f64 = 0;
+    var nll_count: u32 = 0;
     var kl_sum: f64 = 0;
     var kl_max: f64 = 0;
     var same_top: u32 = 0;
@@ -392,6 +403,15 @@ test "against the reference: every tensor, every visit, every position; then the
                 same_top += @intFromBool(result.sameTop());
                 if (!result.sameTop()) top_flips_max_prob = @max(top_flips_max_prob, result.ref_top_prob);
                 if (harness.trace) std.debug.print("  kl {d} {e:.3} {s}\n", .{ position, result.kl_div, if (result.sameTop()) "same" else "other" });
+            }
+            // What the engine gives the token that does come next. The
+            // log-sum-exp of 200 000 logits is host time inside the timed
+            // decode: an option, off when the decode is being timed.
+            if (harness.nll and index + 1 < tokens.len) {
+                const value = nextTokenNll(device_logits, @intCast(tokens[index + 1]));
+                nll_sum += value;
+                nll_count += 1;
+                std.debug.print("  nll {d} {d:.6}\n", .{ position, value });
             }
             // Every position, not only those the dump has logits for: on a
             // long prompt it has none, and the fingerprint hashed nothing.
@@ -529,6 +549,10 @@ test "against the reference: every tensor, every visit, every position; then the
             decode_tokens, seconds, seconds * 1000.0 / @as(f64, @floatFromInt(decode_tokens)), @as(f64, @floatFromInt(decode_tokens)) / seconds,
         });
         if (runtime.abi.clock.enabled and run_gpu and !run_twin) try gpu.printClock();
+        if (nll_count != 0) {
+            const mean = nll_sum / @as(f64, @floatFromInt(nll_count));
+            std.debug.print("  perplexity over {d} positions: {d:.4} (mean NLL {d:.6})\n", .{ nll_count, @exp(mean), mean });
+        }
     }
 
     const state_hash = if (run_twin) std.hash.Wyhash.hash(0, twin.state) else blk: {

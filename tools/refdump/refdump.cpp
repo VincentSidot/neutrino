@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +69,7 @@ struct Options {
     bool slot_filter = false;
     uint32_t n_ctx = 0;
     int64_t logits_last = -1;  // -1: all
+    bool nll = false;          // decode mode: nll.bin and the perplexity
     std::string header_sha256;
     int threads = 16;
 };
@@ -75,7 +77,7 @@ struct Options {
 const char * usage =
     "usage: refdump --model F --tokens FILE --out DIR --backend cuda|cpu --mode decode|batch\n"
     "               --taps none|layers|named|all [--slots a,b,c] --n-ctx N --logits-last K\n"
-    "               --header-sha256 HEX [--threads N]\n";
+    "               --header-sha256 HEX [--threads N] [--nll]\n";
 
 Options parse_args(int argc, char ** argv) {
     Options o;
@@ -135,6 +137,8 @@ Options parse_args(int argc, char ** argv) {
             o.slot_filter = true;
         } else if (a == "--n-ctx") {
             o.n_ctx = (uint32_t) std::strtoul(need(i).c_str(), nullptr, 10);
+        } else if (a == "--nll") {
+            o.nll = true;
         } else if (a == "--logits-last") {
             o.logits_last = std::strtoll(need(i).c_str(), nullptr, 10);
         } else if (a == "--header-sha256") {
@@ -591,6 +595,12 @@ int main(int argc, char ** argv) {
 
     std::vector<float> logits((size_t) n_keep * (size_t) n_vocab);
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
+    // --nll: what the model gives the token that does come next, at every
+    // position but the last. Host work inside the timed loop: not for timing.
+    if (o.nll && o.mode != Mode::decode) {
+        die("--nll needs --mode decode");
+    }
+    std::vector<float> nll;
 
     // decode: one token per call. batch: one call per ubatch (512 tokens),
     // which is what llama_decode does internally with a longer batch, and
@@ -618,6 +628,21 @@ int main(int argc, char ** argv) {
         if (rc != 0) {
             die("llama_process failed at position %" PRId64 " (%d)", start, rc);
         }
+        if (o.nll && start + 1 < n_tokens) {
+            const float * row = llama_get_logits_ith(ctx, 0);
+            if (!row) {
+                die("no logits for position %" PRId64, start);
+            }
+            float top = row[0];
+            for (int32_t v = 1; v < n_vocab; ++v) {
+                top = std::max(top, row[v]);
+            }
+            double sum = 0;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                sum += std::exp((double) row[v] - (double) top);
+            }
+            nll.push_back((float) (std::log(sum) + (double) top - (double) row[tokens[start + 1]]));
+        }
         for (int64_t i = std::max(start, first_keep); i < end; ++i) {
             const float * row = llama_get_logits_ith(ctx, (int32_t) (i - start));
             if (!row) {
@@ -631,6 +656,20 @@ int main(int argc, char ** argv) {
 
     if (std::fclose(dumper.bin) != 0) {
         die("write error on %s", bin_path.c_str());
+    }
+
+    if (o.nll) {
+        const std::string nll_path = o.out_dir + "/nll.bin";
+        FILE * nf = std::fopen(nll_path.c_str(), "wb");
+        if (!nf || std::fwrite(nll.data(), sizeof(float), nll.size(), nf) != nll.size() || std::fclose(nf) != 0) {
+            die("cannot write %s", nll_path.c_str());
+        }
+        double total = 0;
+        for (float value : nll) {
+            total += value;
+        }
+        const double mean = nll.empty() ? 0 : total / (double) nll.size();
+        std::fprintf(stderr, "refdump: perplexity over %zu positions: %.4f (mean NLL %.6f)\n", nll.size(), std::exp(mean), mean);
     }
 
     const std::string logits_path = o.out_dir + "/logits.bin";

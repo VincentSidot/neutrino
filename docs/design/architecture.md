@@ -2457,3 +2457,42 @@ Found on the way: on long1 the harness hashes the logits only where the
 reference dump has some, which is nowhere, so its `outputs` fingerprint is
 the hash of nothing. The state fingerprint is the one that says something
 there; p1 and the context edges hash real logits.
+
+## 31. Step 6: two correctness debts paid (2026-11-24)
+
+### The fused plan on the CPU twin
+
+The twin only ran the plan of level 0; the hand-fused phases are host code
+too. The harness now runs a second twin on the fused plan at every
+position and wants the output and the state of the first. p1, 8 positions,
+whole model: identical, the GPU still identical to the twin, 4 min 40 for
+the run. Tried on two deliberate breakages of the fused plan (a sub-block
+of the expert operand not made, the last row of each attention projection
+not stored): it fails at position 0 both times.
+
+### Perplexity
+
+Never measured since step 5. Same definition on both sides, computed in
+double precision from the logits of every position: the mean over the
+prompt of `-log softmax(logits)[next token]`, and its exponential. long1,
+2048 tokens, 2047 positions (`-Dref-model-nll=true`; `refdump --nll`;
+`tools/nll_compare.py`):
+
+| | perplexity | mean NLL |
+|---|---|---|
+| neutrino, fused plan | 4.3287 | 1.465262 |
+| llama.cpp, CUDA, default | 4.3302 | 1.465608 |
+| llama.cpp, CUDA, fusion off | 4.3290 | 1.465329 |
+
+neutrino is 0.035 % under llama.cpp's default; llama.cpp's two
+configurations are 0.028 % apart. Position by position the mean absolute
+difference of the NLL is 0.0422 between neutrino and the default, 0.0420
+between the two configurations of llama.cpp (largest 0.80 and 0.93): the
+engine is as far from the reference as the reference is from itself.
+Where the next token is nearly certain for the reference (NLL under 0.1,
+670 positions) the mean difference is 0.0017; it grows with the
+uncertainty, 0.12 where the NLL is over 3.
+
+Fingerprint of long1 over 2048 positions since the logits of every
+position are hashed: outputs `877e9f83b3466b2b`, state `39d9a21ed27c7150`
+(the state as before).

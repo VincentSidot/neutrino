@@ -766,9 +766,9 @@ test "against the reference: every tensor, every visit, every position; then the
                     var right: u32 = 0;
                     var all_right = true;
                     for (1..rows) |row| {
-                        const at = pos + @as(u32, @intCast(row));
-                        const good = at < count and random.uintLessThan(u32, 100) < right_percent;
-                        const truth: u32 = if (at < count) @intCast(tokens[at]) else 0;
+                        const draft_pos = pos + @as(u32, @intCast(row));
+                        const good = draft_pos < count and random.uintLessThan(u32, 100) < right_percent;
+                        const truth: u32 = if (draft_pos < count) @intCast(tokens[draft_pos]) else 0;
                         pass_tokens[row] = if (good) truth else (truth + 1) % @as(u32, @intCast(vocab));
                         all_right = all_right and good;
                         if (all_right) right += 1;

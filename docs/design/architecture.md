@@ -3063,3 +3063,49 @@ So: the drafter is right on the first token more than half of the time on
 anything and falls fast behind it except on code; short drafts; and what
 decides the gain here is the price of a row more, before the drafter is
 written.
+
+## 40. Step 7: the output projection and the head read their weights once too (2026-11-25)
+
+`gemv` (the output projection of attention, the head, and the five
+projections of the unfused plan) takes the model's rows per step like
+`gemvSet` (section 37): with several, a warp is a weight row for all the
+tokens of the step. The default build's PTX is still byte for byte the
+same. Passes of 2, 3 and 4 rows are the bits of the single steps on long1.
+
+A desktop was at work on the card for all of this (1.3 to 1.5 GiB held, 4
+to 61 % busy, single steps at 11.4 to 11.8 ms instead of 10.15): times
+compare inside a run or between runs in turn, not with the sections
+before.
+
+| us per launch, same trace | one row | a pass of four rows |
+|---|---|---|
+| `head_logits` | 748 | 852 |
+| `attn_proj` | 16.2 | 32.6 |
+
+The head serves four tokens for 1.14 times one (it was 4.0 times): 576 MB
+of weights against a few integer products more. The output projection,
+7.5 MB, for 2.0 times (it was 2.5): there the tokens' own work weighs as
+much as the read.
+
+The pass of four rows, binaries run in turn (before, after, after,
+before): 27.52 and 28.06 ms before, 25.12 and 25.40 after, -2.5 ms; 2.41
+to 2.20 single tokens of the same runs. One run each of 2 and 3 rows: 1.40
+and 1.77 single tokens (1.44 and 1.93 before).
+
+What a row more costs now, from the traces (at rest figures of section 36
+where the kernel has not changed): the experts about 2.3 ms of 4.2, the
+small stages 1.0, the scores and values 0.4, the attention projections
+0.5, the head 0.03. The experts are more than half of it.
+
+**The experts, before writing them.** Two tokens share an expert's read
+only if both route to it: 18.6 distinct experts for the 32 a pass of four
+routes to, 12.4 for the 16 of a pass of two (`docs/design/step7.md`). A
+kernel that reads each distinct expert once needs the list of distinct
+experts of the step and, for each, the tokens that use it and at which
+pick (a small stage behind the routing), a warp per (distinct expert, row)
+that meets the operand of each of those tokens, and the two halves of the
+NVFP4 row product apart as `rowLoad` and `rowUse` are. Estimate from what
+the projections showed (a token more on a row already read costs a fifth
+of the product): the experts of a pass of four from 3.5 to about 2.6 times
+one row, -2.4 ms on the pass, 10 %; of a pass of two, -0.7 ms, 5 %. To be
+refuted on one of the two products first.

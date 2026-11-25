@@ -251,7 +251,7 @@ pub fn PassBoundary(comptime dims: Dims, comptime bank_entry: u32, comptime pass
 
 /// Final mix over the `depth` entries of the stack, RMS norm, output
 /// projection, soft cap.
-pub fn Head(comptime dims: Dims, comptime depth: u32) type {
+pub fn Head(comptime dims: Dims, comptime depth: u32, comptime max_rows: u32) type {
     return struct {
         /// Block kind, for messages.
         pub const kind = "inkling.Head";
@@ -267,7 +267,7 @@ pub fn Head(comptime dims: Dims, comptime depth: u32) type {
         /// Registers written.
         pub const writes: []const []const u8 = &.{"logits"};
         /// Level 0.
-        pub const ops: []const desc.Phase = layer.HeadOps(dims, depth).list;
+        pub const ops: []const desc.Phase = layer.HeadOps(dims, depth, max_rows).list;
         /// Level 1: the small operations packed in sequences.
         pub const phases: []const desc.Phase = desc.pack(ops);
     };

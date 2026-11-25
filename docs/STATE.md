@@ -47,11 +47,13 @@ nodes): a trace's wall time per token is not the engine's. And two traces
 compare only if taken one after the other: kernels nobody touched differ
 by 1 % from one day's trace to the next.
 
-Several rows per step (`-Dmax-rows=4`, sections 36 and 37): a pass gives,
-row by row, the bits of single steps. It costs 14.6 ms for 2 rows, 19.6 for
-3, 24.3 for 4 (1.44, 1.93 and 2.39 single tokens), now that the attention
-projections read their weights once for all the rows; a row more is about
-half a single token. The other products still read theirs once per row.
+Several rows per step (`-Dmax-rows=4`, sections 36, 37 and 40): a pass
+gives, row by row, the bits of single steps. The attention projections and
+the head read their weights once for all the rows of a pass; the experts
+still read theirs once per row. A pass costs about 1.40 single tokens for
+2 rows, 1.77 for 3, 2.20 for 4 (a desktop at work on the card: to be taken
+again at rest; 1.44, 1.93 and 2.39 at rest before the head and the output
+projection were done).
 
 The transaction of speculative decoding runs with stand-in drafts
 (section 38): rows kept up to the first wrong draft, the next pass writing
@@ -120,14 +122,10 @@ the cheapest measurement that could refute the estimate, made first.
 
 ## Leads, with what is known
 
-- **A row more in a pass costs half a single token.** At that price a
-  draft accepted half of the time gains nothing, one accepted two times in
-  three gains a sixth, and only structured output gains much (section 37).
-  The attention projections now read their weights once for all the rows
-  (four rows for 1.6 times one). To do the same: `attn_proj`, the head,
-  and the experts, which are the largest and the hard ones (rows route to
-  different experts). Estimate with all of them: 1.9 single tokens for
-  four rows.
+- **A row more in a pass costs 0.4 single token**, more than half of it
+  the experts, which read their weights once per row and per pick. Reading
+  each distinct expert of a pass once is estimated at 10 % of a pass of
+  four rows and 5 % of a pass of two (section 40); not done.
 - **Occupancy of the dense products: closed.** CTAs of 14 warps for
   `attn_dense` and `attn_proj` (three per SM instead of two) change nothing:
   +0.010 ms per token for a spread of 0.05, runs in turn at rest

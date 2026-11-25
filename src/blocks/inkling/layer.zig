@@ -223,7 +223,7 @@ const dense_one_cta_min_rows = 100_000;
 /// On a large matrix the operand is copied once per CTA to its scratch
 /// memory (`moe.stageOperand`). A CTA holds rows of one token only: the row
 /// count is padded to whole CTAs with rows that compute nothing.
-fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime operand: Operand, comptime entry: u32, comptime out: []const u8) desc.Phase {
+fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime operand: Operand, comptime entry: u32, comptime out: []const u8, comptime max_rows: u32) desc.Phase {
     const subs = elems / quant.act.sub_elems;
     const per_cta = if (rows >= dense_one_cta_min_rows) 32 else warpsPerCta(rows);
     const padded = (rows + per_cta - 1) / per_cta * per_cta;
@@ -253,6 +253,56 @@ fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u3
             if (row < rows) b.reg(out, item / padded)[row] = total;
         }
     };
+    // With several token rows per step: a warp is a weight row for all of
+    // them, as in `gemvSet`.
+    const staged_bytes = moe.stagedBytes(subs);
+    const shared = struct {
+        fn items(_: u32) u32 {
+            return padded;
+        }
+        fn prepare(x: anytype, b: anytype, _: u32) void {
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) moe.stageOperandAt(x, token * staged_bytes, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), subs);
+            }
+        }
+        fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
+            var sums: @Vector(4, f32) = @splat(0);
+            if (item >= rows) return sums;
+            const layout = comptime @TypeOf(b).format(field).deviceLayout();
+            if (layout == .verbatim) @compileError("no dense kernel for " ++ @tagName(@TypeOf(b).format(field)) ++ " (" ++ field ++ ")");
+            const bytes = b.tensor(field) + @as(u64, item) * comptime layout.rowBytes(elems);
+            const share = quant.rows.rowLoad(layout, bytes, elems, member);
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) sums[token] = if (staged)
+                    quant.rows.rowUse(layout, bytes, elems, share, x.staged(u32, token * staged_bytes), x.staged(f32, token * staged_bytes + subs * quant.act.words * 4), x.staged(i32, token * staged_bytes + subs * (quant.act.words + 1) * 4), member)
+                else
+                    quant.rows.rowUse(layout, bytes, elems, share, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), member);
+            }
+            return sums;
+        }
+        fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+            if (item >= rows) return;
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) b.reg(out, token)[item] = totals[token];
+            }
+        }
+    };
+    if (max_rows > 4) @compileError("gemv makes up to four sums per warp: more token rows per step need more rounds");
+    if (max_rows > 1) return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * per_cta,
+        .width = quant.float.row_lanes,
+        .items = shared.items,
+        .sums = max_rows,
+        .parts = shared.parts,
+        .stores = shared.stores,
+        .scratch_bytes = if (staged) max_rows * staged_bytes else 0,
+        .prepare = if (staged) shared.prepare else null,
+        .own_grid = true,
+    };
     return .{
         .name = name,
         .lanes = quant.float.row_lanes * per_cta,
@@ -260,7 +310,7 @@ fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u3
         .items = impl.items,
         .part = impl.part,
         .store = impl.store,
-        .scratch_bytes = if (staged) moe.stagedBytes(subs) else 0,
+        .scratch_bytes = if (staged) staged_bytes else 0,
         .prepare = if (staged) impl.prepare else null,
         .own_grid = true,
     };
@@ -1109,7 +1159,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 alone(each("attn_value_parts", key_chunks * dims.n_kv_head * quant.float.row_lanes * head_dim, null, valueParts)),
                 each("attn_gated", q_width, null, valuesGated),
                 quantise("attn_gated_quantised", "attn_gated", 0, q_width, gated_operand, 0),
-                gemv("attn_proj", "attn_output", width, q_width, gated_operand, 0, "attn_proj"),
+                gemv("attn_proj", "attn_output", width, q_width, gated_operand, 0, "attn_proj", cfg.max_rows),
             };
             break :blk phases;
         };
@@ -1369,11 +1419,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             if (span % max_block != 0 or key_chunk % quant.float.row_lanes != 0) @compileError("a window or a context must be a multiple of 32 keys");
             var phases: []const desc.Phase = &.{};
             phases = phases ++ [_]desc.Phase{
-                gemv("attn_q_raw", "attn_q", q_width, width, attn_operand, 0, "q_raw"),
-                gemv("attn_k_raw", "attn_k", kv_width, width, attn_operand, k_input, "k_raw"),
-                gemv("attn_v_raw", "attn_v", kv_width, width, attn_operand, v_input, "v_raw"),
-                gemv("attn_r_raw", "attn_rel", rel_width, width, attn_operand, 0, "r_raw"),
-                gemv("attn_gate_logit", "attn_gate", q_width, width, attn_operand, 0, "gate_logit"),
+                gemv("attn_q_raw", "attn_q", q_width, width, attn_operand, 0, "q_raw", cfg.max_rows),
+                gemv("attn_k_raw", "attn_k", kv_width, width, attn_operand, k_input, "k_raw", cfg.max_rows),
+                gemv("attn_v_raw", "attn_v", kv_width, width, attn_operand, v_input, "v_raw", cfg.max_rows),
+                gemv("attn_r_raw", "attn_rel", rel_width, width, attn_operand, 0, "r_raw", cfg.max_rows),
+                gemv("attn_gate_logit", "attn_gate", q_width, width, attn_operand, 0, "gate_logit", cfg.max_rows),
                 sink_op,
             };
             if (global) phases = phases ++ [_]desc.Phase{
@@ -1415,7 +1465,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             phases = phases ++ [_]desc.Phase{
                 each("attn_gated", q_width, null, gated),
                 quantise("attn_gated_quantised", "attn_gated", 0, q_width, gated_operand, 0),
-                gemv("attn_proj", "attn_output", width, q_width, gated_operand, 0, "attn_proj"),
+                gemv("attn_proj", "attn_output", width, q_width, gated_operand, 0, "attn_proj", cfg.max_rows),
             };
             break :blk phases;
         };
@@ -2084,7 +2134,7 @@ pub fn BoundaryOps(comptime dims: family.Dims, comptime bank_entry: u32, comptim
 
 /// The operations of the head: depth mix over the whole stack, weighted RMS
 /// norm, output projection on the real vocabulary, soft cap.
-pub fn HeadOps(comptime dims: family.Dims, comptime depth: u32) type {
+pub fn HeadOps(comptime dims: family.Dims, comptime depth: u32, comptime max_rows: u32) type {
     // The mix and the norm are those of a layer; only their dimensions matter.
     const shared = Ops(.{ .dims = dims, .attn = .{ .window = 1 }, .starts_stream = false, .res_mix = true, .control = false, .depth_before = depth });
     return struct {
@@ -2097,7 +2147,7 @@ pub fn HeadOps(comptime dims: family.Dims, comptime depth: u32) type {
             &[_]desc.Phase{
                 each("result_norm", dims.d_model, tap("result_norm"), resultNorm),
                 quantise("head_x_quantised", "head_x", 0, dims.d_model, operand, 0),
-                gemv("head_logits", "table", dims.vocab, dims.d_model, operand, 0, "logits_raw"),
+                gemv("head_logits", "table", dims.vocab, dims.d_model, operand, 0, "logits_raw", max_rows),
                 each("result_output", dims.vocab, tap("logits"), softCap),
             };
 

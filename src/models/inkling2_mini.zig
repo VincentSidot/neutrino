@@ -96,7 +96,7 @@ pub const desc: model.Desc = .{
             .{ .layers = .{ .from = loop_start, .end = loop_end, .make = layer } },
         } } },
         .{ .layers = .{ .from = loop_end, .end = n_layer, .make = layer } },
-        .{ .block = .of(inkling.Head(dims, depth)) },
+        .{ .block = .of(inkling.Head(dims, depth, limits.max_rows)) },
         .{ .block = .of(blocks.common.advance) },
     },
     .refSlot = refSlot,

@@ -6,9 +6,12 @@ is rewritten, not appended to. Last update: 2026-11-25.
 
 ## Where the project is
 
-Roadmap step 6 (fusion), on Inkling 2 Mini (UD-IQ4_XS) and one RTX 3090.
-Steps 1 to 5 are closed. `main` was fast-forwarded to `step6/fusion` on
-2026-11-24 (at `496e777`); the branch has moved on since.
+Roadmap step 7 (prefill, speculative decoding, server), on Inkling 2 Mini
+(UD-IQ4_XS) and one RTX 3090. Steps 1 to 6 are closed. Step 6 (fusion) was
+closed by the owner on 2026-11-25 without a persistent megakernel, on this
+criterion: decode work continues only where it makes the verification pass
+of step 7 cheaper. `docs/design/step7.md` is the brief of step 7; nothing of
+it is written yet.
 
 ## Speed
 
@@ -110,9 +113,8 @@ the cheapest measurement that could refute the estimate, made first.
 
 - The megakernel: the overlap it was hoped to buy measured small (section
   30). Not recommended as the next step.
-- An exit criterion for step 6. It has none, so its optimisation has no
-  natural end. `docs/design/step7.md` proposes one, with the other
-  decisions step 7 needs before any of it is written.
+- The decisions 2 to 7 of `docs/design/step7.md`, and whether the
+  barrier's stress test comes before its first lot.
 
 ## Known holes
 

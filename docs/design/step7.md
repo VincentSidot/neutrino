@@ -90,9 +90,9 @@ it costs here is not known and is the first thing to measure.
 
 ## Decisions for the owner
 
-1. **Closing step 6.** Proposed criterion (second review): decode work
-   continues only where it makes the verification pass cheaper. On that
-   criterion step 6 closes now. The two items it carried over were done on
+1. **Closing step 6.** Decided 2026-11-25: step 6 is closed, on the
+   criterion of the second review: decode work continues only where it
+   makes the verification pass cheaper. The two items it carried over were done on
    a card at rest on 2026-11-25 (notebook, section 34): the three attention
    changes of 2026-11-24 are confirmed, the occupancy trial gives nothing.
 2. **Exactness of verification.** Proposed: a pass over M rows gives, row by

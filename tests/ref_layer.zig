@@ -375,6 +375,14 @@ test "against the reference: every tensor, every visit, every position; then the
     var output_hash: std.hash.Wyhash = .init(0);
     var decode_start: std.Io.Timestamp = undefined;
     var decode_tokens: u32 = 0;
+    // The decode's wall time from inside: after the first step (it captures
+    // the graph), and over the last `clock_tokens` steps, where the context
+    // is at its longest and which is what a trace or the clock table shows.
+    var steady_start: std.Io.Timestamp = undefined;
+    var tail_start: std.Io.Timestamp = undefined;
+    var decode_end: std.Io.Timestamp = undefined;
+    var launch_ns: u64 = 0;
+    var wait_ns: u64 = 0;
     const device_registers = if (run_gpu) try gpa.alloc(u8, layout.registers_bytes) else &.{};
     defer if (run_gpu) gpa.free(device_registers);
     const device_state = if (run_gpu) try gpa.alloc(u8, layout.state_bytes) else &.{};
@@ -389,11 +397,23 @@ test "against the reference: every tensor, every visit, every position; then the
             // Timed as a decode: the token goes up, the step runs, the logits
             // come back to the host at every position, as a sampler needs.
             if (position == 0) decode_start = std.Io.Timestamp.now(io, .awake);
+            if (position == 1) steady_start = std.Io.Timestamp.now(io, .awake);
+            if (position + clock_tokens == @min(tokens.len, harness.positions)) tail_start = std.Io.Timestamp.now(io, .awake);
             // With the clock table: the last `clock_tokens` steps, like a trace.
             if (runtime.abi.clock.enabled and position + clock_tokens == @min(tokens.len, harness.positions)) try gpu.resetClock();
             try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
+            // Where a token's wall time goes on the host: the call that
+            // queues the step (the card does nothing until it returns), then
+            // the wait for the step and the copy of the logits.
+            const before_launch = std.Io.Timestamp.now(io, .awake);
             try gpu.enqueue(if (harness.fused) .phases_graph else .ops_graph);
+            const after_launch = std.Io.Timestamp.now(io, .awake);
             try gpu.readRegister("logits", device_logits);
+            if (position != 0) {
+                launch_ns += @intCast(before_launch.durationTo(after_launch).toNanoseconds());
+                wait_ns += @intCast(after_launch.untilNow(io, .awake).toNanoseconds());
+            }
+            decode_end = std.Io.Timestamp.now(io, .awake);
             decode_tokens += 1;
             if (dump.logitsAt(position)) |want| {
                 const result = validate.metrics.logitsDiff(want, device_logits);
@@ -553,6 +573,19 @@ test "against the reference: every tensor, every visit, every position; then the
         std.debug.print("  decode of the prompt: {d} tokens in {d:.2} s, {d:.2} ms per token, {d:.1} tok/s (logits read at every token)\n", .{
             decode_tokens, seconds, seconds * 1000.0 / @as(f64, @floatFromInt(decode_tokens)), @as(f64, @floatFromInt(decode_tokens)) / seconds,
         });
+        if (decode_tokens > 2 * clock_tokens) {
+            const steady: f64 = @floatFromInt(decode_tokens - 1);
+            const steady_us = @as(f64, @floatFromInt(steady_start.durationTo(decode_end).toNanoseconds())) / 1e3 / steady;
+            const tail_us = @as(f64, @floatFromInt(tail_start.durationTo(decode_end).toNanoseconds())) / 1e3 / clock_tokens;
+            const launch_us = @as(f64, @floatFromInt(launch_ns)) / 1e3 / steady;
+            const wait_us = @as(f64, @floatFromInt(wait_ns)) / 1e3 / steady;
+            std.debug.print("  after the first step: {d:.3} ms per token; the last {d} tokens: {d:.3} ms per token\n", .{
+                steady_us / 1e3, clock_tokens, tail_us / 1e3,
+            });
+            std.debug.print("  per token on the host: {d:.0} us to queue the step, {d:.0} us waiting for it and copying the logits, {d:.0} us of anything else\n", .{
+                launch_us, wait_us, @max(0.0, steady_us - launch_us - wait_us),
+            });
+        }
         if (runtime.abi.clock.enabled and run_gpu and !run_twin) try gpu.printClock();
         if (nll_count != 0) {
             const mean = nll_sum / @as(f64, @floatFromInt(nll_count));

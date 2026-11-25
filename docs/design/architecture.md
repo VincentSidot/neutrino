@@ -2730,3 +2730,67 @@ clearing `gave_up` before they poll: state `416b2c87630fb571` on long1 at
 one each time. The barrier was not at fault; a CTA that reads the flag
 must have cleared it, since shared memory keeps what the kernel before
 left there.
+
+## 34. Step 6: the card at rest, and what a trace does not say (2026-11-25)
+
+The measurements section 33 left for a card at rest. Long1, 1100 positions
+unless said, 60 to 69 °C, SM clock 1896 to 1942 MHz, runs in turn
+(`tools/bench.py ab`), commit `bc6562b` against `af6a062` (the state before
+the three attention changes).
+
+**The three attention changes.** 10.44 to 10.50 ms per token before, 10.16
+to 10.20 after: -0.285 ms in a series of two rounds and -0.304 in one of
+three, every round the same sign, spread of one binary 0.05. Over the last 32 tokens,
+where the window is full: 10.72 to 10.28 ms, -0.44. Same fingerprints.
+
+**Against llama.cpp**, the same tokens, runs in turn: 2048 tokens, 96.2 to
+96.6 tok/s against 58.4 (1.65); 256 tokens, 99.2 to 100.1 against 59.1 to
+59.2 (1.68).
+
+**The budget** (`tools/budget.py`, trace of the last 32 tokens): 10.10 ms
+of kernels for a floor of 4.64, 46 % of the ceiling; scores and values
+0.62 ms, 35 % of the bandwidth. The table is in `docs/STATE.md`.
+
+**Occupancy of the dense products: nothing.** CTAs of 14 warps for
+`attn_dense` and `attn_proj`, three per SM instead of two: +0.010 ms per
+token, rounds +0.04, -0.01, 0.00, for a spread of 0.05. `attn_dense` 0.5 µs
+shorter per launch and `attn_proj` 0.5 µs shorter in a trace, lost
+elsewhere. Lead closed; the patch is `zig-out/bench/occupancy_14_warps.patch`.
+
+**The clock against the trace**: twelve sequences on one line within
+0.20 µs, 1.16 µs outside the kernel per launch, a rate 2.1 % under
+`nvidia-smi`'s (-1.9 and -2.4 % in the two runs before): systematic and not
+explained. The check's tolerance on the rate goes from 2 to 3 %.
+
+### A wrong lead, kept for what it teaches
+
+The traces said the kernels of a token went from 10.72 to 10.10 ms, 0.62
+less; the decode's wall time moved by 0.29. In the traces the host took
+0.6 ms per token in `cuGraphLaunch` (median 591 to 604 µs at rest, 1000 µs
+with a desktop at work), during which the card waits. Hypothesis: 6 % of a
+token is the host queuing the step, to be removed by picking the next token
+on the device. The cheapest measurement that could refute it: two
+timestamps around the call in the harness, without the tracer.
+
+Refuted. **Queuing a step takes 6 µs.** The 0.6 ms is `nsys` recording a
+graph of 800 nodes. Of a token's 10.16 ms after the first step, 10.08 are
+the wait for the step and the copy of the logits, and 0.07 the harness's
+own hash of the 200058 logits.
+
+The 0.62 against 0.29 has two causes, both measured with the same
+timestamps on both commits:
+
+- A trace covers the last 32 tokens, where the window is full; the decode
+  figure is a mean over a context that grows from nothing, and what these
+  changes shorten is proportional to the keys in the window. Wall time of
+  the last 32 tokens: -0.44 ms, against -0.30 on the mean.
+- The two traces were taken a day apart. Kernels nobody touched are 1 %
+  shorter in the second one (experts 2.75 to 2.73, projections 2.07 to
+  2.05, head 0.67 to 0.66): about 0.1 ms of the 0.62 is the day, not the
+  code. The rest of the distance to 0.44 is not attributed.
+
+What stays: the harness prints the mean after the first step, the last 32
+tokens and the host's share at every run; a trace's kernel times compare
+with another trace taken right after it, never with one of another day;
+and the wall time per token of a traced run is the tracer's, not the
+engine's.

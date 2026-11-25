@@ -2,7 +2,7 @@
 
 The page to read first. `docs/design/architecture.md` is the notebook: every
 experiment in order, with its numbers. This page is what is true now, and it
-is rewritten, not appended to. Last update: 2026-11-24.
+is rewritten, not appended to. Last update: 2026-11-25.
 
 ## Where the project is
 
@@ -13,30 +13,36 @@ Steps 1 to 5 are closed. `main` was fast-forwarded to `step6/fusion` on
 ## Speed
 
 Decode of long1, 1100 tokens, logits read back at every token, card at rest
-(47 to 65 °C, SM clock 1921 to 1964 MHz): **10.36 to 10.48 ms per token,
-about 96 tok/s**. That is the mean over a context that grows from 0 to
-1100 tokens, not the speed at 1100.
+(61 to 67 °C, SM clock 1896 to 1942 MHz, 2026-11-25): **10.15 to 10.21 ms
+per token, about 98 tok/s**. That is the mean over a context that grows from
+0 to 1100 tokens; over the last 32 tokens, the window full, it is 10.28 ms
+(97 tok/s). The harness prints both.
 
-Against llama.cpp, runs in turn on the same tokens, with a desktop at work
-on the card (both engines about 9 % slower than at rest): 2048 tokens, 84.6
-to 85.2 tok/s against 53.8 to 53.9, a ratio of 1.58; 256 tokens, 85.6 to
-90.6 against 52.9, about 1.65. Not measured at rest since the changes of
-2026-11-24.
+Against llama.cpp, runs in turn on the same tokens, card at rest
+(2026-11-25): 2048 tokens, 96.2 to 96.6 tok/s against 58.4, a ratio of
+1.65; 256 tokens, 99.2 to 100.1 against 59.1 to 59.2, a ratio of 1.68.
 
-Where a token goes (`tools/budget.py` on a trace of the last 32 tokens;
-bytes are those of the device layout):
+Where a token goes (`tools/budget.py` on a trace of the last 32 tokens, at
+rest; bytes are those of the device layout):
 
 | post | launches | ms | MB read | floor ms | of the bandwidth | above the floor |
 |---|---|---|---|---|---|---|
-| experts (two products) | 96 | 2.75 | 1874 | 2.00 | 73 % | 0.75 |
-| projections of attention | 96 | 2.07 | 1385 | 1.48 | 71 % | 0.59 |
-| scores and values | 96 | 1.07 | 201 (estimate) | 0.22 | 20 % | 0.86 |
-| head | 1 | 0.67 | 576 | 0.62 | 92 % | 0.05 |
-| levels (everything small) | 511 | 4.16 | 303 | 0.32 | 8 % | 3.83 |
-| token | 800 | 10.72 | 4339 | 4.64 | 43 % | 6.09 |
+| experts (two products) | 96 | 2.73 | 1874 | 2.00 | 73 % | 0.73 |
+| projections of attention | 96 | 2.05 | 1385 | 1.48 | 72 % | 0.57 |
+| scores and values | 96 | 0.62 | 204 (estimate) | 0.22 | 35 % | 0.40 |
+| head | 1 | 0.66 | 576 | 0.62 | 94 % | 0.04 |
+| levels (everything small) | 511 | 4.05 | 303 | 0.32 | 8 % | 3.72 |
+| token | 800 | 10.10 | 4342 | 4.64 | 46 % | 5.46 |
 
 The floor is bytes read divided by 936 GB/s: 216 tok/s. The engine is at
-43 % of it.
+46 % of it.
+
+The host is not in the way: queuing a step takes 6 µs of a token, and
+about 70 µs go to the harness's own fingerprint of the logits. Under
+`nsys` the same call takes 0.6 ms (the tracer's cost on a graph of 800
+nodes): a trace's wall time per token is not the engine's. And two traces
+compare only if taken one after the other: kernels nobody touched differ
+by 1 % from one day's trace to the next.
 
 ## Correctness
 
@@ -69,8 +75,8 @@ source. A full rebuild and run is 72 s.
 
 The instruments check each other: on a `-Dclock=true` binary, `bench.py
 trace` fits the trace's kernel durations to the clock's cycles (the twelve
-sequences fall on one line within 0.25 µs; the clock rate that fits is 2 %
-under the one `nvidia-smi` reports, not explained). `bench.py` says when the
+sequences fall on one line within 0.20 µs at rest; the clock rate that fits
+is 2 % under the one `nvidia-smi` reports in every run, not explained). `bench.py` says when the
 card is not at rest (a desktop at work on it cost 13 % on a decode): such
 times are not comparable with the others.
 
@@ -79,21 +85,19 @@ the cheapest measurement that could refute the estimate, made first.
 
 ## Leads, with what is known
 
-- **Occupancy of the dense products.** 16 of the 27 `attn_dense` kernels,
-  4 of the 27 `ffn_moe_gate_up_scaled` and `attn_proj` take 48 registers and
-  hold two CTAs per SM instead of three. The expert products ran 4 µs faster
-  with three (section 25). Not tried on these.
-- **Scores and values**: 20 % of the bandwidth, 0.86 ms above their floor
-  in the table above. Since then the scores read a key once for its three
-  query heads: 15.7 to 9.9 µs per launch, about 0.28 ms per token, measured
-  with a desktop at work on the card and not yet at rest (section 33). The
-  two stages behind (the weights of the window, the sum of the values) now
-  request their keys together instead of one at a time: 2.8 and 2.6 µs
-  less per launch, about 0.24 ms per token, same conditions. The budget
-  table above predates these three changes.
-- **What a stage costs.** The barrier's fence empties the SM's first-level
-  cache on every thread at every barrier; every stage may be starting
-  cold. A hypothesis with a short test (section 33).
+- **Occupancy of the dense products: closed.** CTAs of 14 warps for
+  `attn_dense` and `attn_proj` (three per SM instead of two) change nothing:
+  +0.010 ms per token for a spread of 0.05, runs in turn at rest
+  (2026-11-25; the patch is in `zig-out/bench/`).
+- **Scores and values**: 35 % of the bandwidth, 0.40 ms above their floor.
+  The three changes of 2026-11-24 (a key read once for its three query
+  heads, the weights of the window and the values requesting their keys
+  together) gave, in runs in turn at rest, -0.44 ms per token at a full
+  window and -0.30 on the mean over the 1100 tokens (section 34).
+- **What a stage costs.** Not the first-level cache the barrier's fence
+  empties: stages take the same time without the fence, and the results
+  are wrong without it (section 33). Still the trips to memory its threads
+  make one after the other (section 27).
 - **Levels**: 3.83 ms above the floor in 511 launches. A stage costs the
   trips to memory its threads make one after the other (section 27);
   merging stages only removes a barrier, 0.4 to 0.9 µs each (section 28).

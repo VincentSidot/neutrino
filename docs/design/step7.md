@@ -12,7 +12,7 @@ agents, not checked line by line); the two outside reviews in
 
 ## What the step is for, and how it is measured
 
-Single-token decode is at about 96 tok/s and 43 % of its bandwidth ceiling.
+Single-token decode is at about 98 tok/s and 46 % of its bandwidth ceiling.
 Every other engine gets its large numbers from the model's drafter: a few
 tokens are guessed, the model checks them in one pass, and the pass costs
 less than as many single tokens. That is the multiplier; decode work only
@@ -92,9 +92,9 @@ it costs here is not known and is the first thing to measure.
 
 1. **Closing step 6.** Proposed criterion (second review): decode work
    continues only where it makes the verification pass cheaper. On that
-   criterion step 6 closes now, with two items carried over to be done on a
-   card at rest: confirm the three attention changes of 2026-11-24 and the
-   occupancy trial.
+   criterion step 6 closes now. The two items it carried over were done on
+   a card at rest on 2026-11-25 (notebook, section 34): the three attention
+   changes of 2026-11-24 are confirmed, the occupancy trial gives nothing.
 2. **Exactness of verification.** Proposed: a pass over M rows gives, row by
    row, the bits M single steps give. It is what makes greedy speculation
    invisible in the output, it is what the fingerprints can check, and the

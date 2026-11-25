@@ -108,7 +108,10 @@ with `tests/fingerprints.json`.
 trace` and `tools/budget.py` for where the time is, `-Dclock=true` and
 `tools/clock_table.py` for the time of a stage inside its kernel,
 `tools/kernels.py` for registers, occupancy and machine code against its
-source. A full rebuild and run is 72 s.
+source, `tools/ptx_same.py COMMIT` to know whether a change left the
+kernels as they were (`zig build` alone writes neither `zig-out/*.ptx` nor
+the `.cubin` the occupancy is read from: `zig build ptx`, `zig build
+sass`). A full rebuild and run is 72 s.
 
 The instruments check each other: on a `-Dclock=true` binary, `bench.py
 trace` fits the trace's kernel durations to the clock's cycles (the twelve
@@ -124,8 +127,13 @@ the cheapest measurement that could refute the estimate, made first.
 
 - **A row more in a pass costs 0.4 single token**, more than half of it
   the experts, which read their weights once per row and per pick. Reading
-  each distinct expert of a pass once is estimated at 10 % of a pass of
-  four rows and 5 % of a pass of two (section 40); not done.
+  each distinct expert of a pass once was tried on `gate_up` and gained
+  nothing: a warp that makes several sums takes 54 to 64 registers
+  against 40 to 48, an SM holds two CTAs of it instead of three, and what
+  the shared read saves the fewer threads lose (section 41; the code is a
+  patch in `zig-out/bench/`). The lead is now the registers of the kernels
+  that make several sums per warp, the projections included (67 to 79 for
+  `attn_dense`, one CTA per SM).
 - **Occupancy of the dense products: closed.** CTAs of 14 warps for
   `attn_dense` and `attn_proj` (three per SM instead of two) change nothing:
   +0.010 ms per token for a spread of 0.05, runs in turn at rest

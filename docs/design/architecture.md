@@ -2915,8 +2915,9 @@ for all the tokens of the step: it loads its share of the row once
 (`quant.rows.rowLoad`), meets each token's operand, staged one behind the
 other in the CTA's scratch memory (`rowUse`, the parts and the butterfly
 sums a warp per token makes, hence the same bits), and stores one sum per
-token (`desc.Phase.sums`). `rowPart` is now the two halves one after the
-other; the default build's PTX is byte for byte what it was.
+token (`desc.Phase.sums`). `rowPart` was rewritten as the two halves one
+after the other, and the default build's PTX said to be byte for byte what
+it was: it was not, and `rowPart` is back as it was (section 41).
 
 Same fingerprints in single steps, and the passes of 2, 3 and 4 rows are
 the bits of the single steps on long1 (logits of every position, state).
@@ -3069,8 +3070,9 @@ written.
 `gemv` (the output projection of attention, the head, and the five
 projections of the unfused plan) takes the model's rows per step like
 `gemvSet` (section 37): with several, a warp is a weight row for all the
-tokens of the step. The default build's PTX is still byte for byte the
-same. Passes of 2, 3 and 4 rows are the bits of the single steps on long1.
+tokens of the step. The default build's kernels are not touched by it
+(checked afterwards, section 41). Passes of 2, 3 and 4 rows are the bits
+of the single steps on long1.
 
 A desktop was at work on the card for all of this (1.3 to 1.5 GiB held, 4
 to 61 % busy, single steps at 11.4 to 11.8 ms instead of 10.15): times
@@ -3109,3 +3111,75 @@ the projections showed (a token more on a row already read costs a fifth
 of the product): the experts of a pass of four from 3.5 to about 2.6 times
 one row, -2.4 ms on the pass, 10 %; of a pass of two, -0.7 ms, 5 %. To be
 refuted on one of the two products first.
+
+## 41. Step 7: the experts read once per distinct expert, tried and set aside; a claim corrected (2026-11-25)
+
+**The trial** (section 40's plan, on `gate_up`, the larger of the two
+products). A stage behind the selection of the experts marks, for each
+(row, pick) of the step, whether it is the first row to route to its
+expert, and at which pick every other row routes to it (`moe_share`). The
+warps of a first row load the expert's weights once and meet the operand
+of every row that routes to it; those of the other rows return at once.
+Correct: single steps on their recorded logits, passes of 2 and 4 rows and
+passes with wrong drafts the bits of the single steps.
+
+No gain. Two traces taken one after the other, a desktop at work on the
+card, last 8 passes of four rows and last 32 single steps:
+
+| us per launch | before | with the shared read |
+|---|---|---|
+| `ffn_moe_gate_up_scaled`, a pass of four rows | 157.2 | 154.2 |
+| the same, one row | 40.6 | 56.4 |
+| the two sequences that hold the new stage, a pass of four rows | 43.6 and 27.7 | 58.6 and 31.8 |
+
+The kernel reads 18.6 experts' rows where it read 32 and is no faster; a
+single step is 39 % slower in it; and the stage that prepares the sharing
+costs the pass 0.46 ms. The pass as a whole: 24.4 and 25.9 ms before, 25.0
+and 24.6 after, runs in turn.
+
+**Why**: registers. `tools/kernels.py occupancy` on a build for four rows
+(`zig build sass -Dmax-rows=4` first: the tool reads `zig-out/*.cubin`,
+which `zig build` alone does not write):
+
+| kernel | registers, one sum per warp | several sums per warp | CTAs an SM holds |
+|---|---|---|---|
+| `ffn_moe_gate_up_scaled` | 40 to 48 | 54 to 64 | 2 to 3, then 2 |
+| `attn_dense` | 40 to 48 | 67 to 79 | 2 to 3, then 1 |
+| `attn_proj` | 48 | 55 to 70 | 2, then 1 to 2 |
+| `head_logits` | 40 | 48 | 1 |
+
+A third fewer threads in flight for `gate_up`, whose threads wait on a
+chain of loads (the expert's index, the weights, the scale table): what
+the shared read saves the fewer threads lose. Written sub-block by
+sub-block with the operands inside, so that a sub-block's decoded weights
+live one turn only, it takes the same 54 to 64; built for two rows per
+step, 48 to 62. The attention projections lost more CTAs than it did and
+still gained (sections 37 and 40): their threads wait on the weights
+alone, and four operands per read is the best case there.
+
+So the estimate of section 40 (10 % of a pass of four) is refuted as
+built. What would be needed is a kernel of several sums per warp that
+keeps its registers under 43, by reading its machine code; not done. The
+code is `zig-out/bench/experts_shared_reads.patch` (against `49adabd`),
+not in the tree. The same register question is open for the two
+projections, which may have more to give with more CTAs resident.
+
+**A claim corrected.** Sections 37 and 40 and the commits `8e18cc1` and
+`49adabd` said the default build's PTX was byte for byte unchanged. The
+check behind it compared the hashes of `zig-out/*.ptx` before and after
+`zig build`, which does not rewrite those files: it compared a file with
+itself. Done properly (`tools/ptx_same.py COMMIT`, which builds the PTX of
+the working tree and of a commit and compares them with the compiler's
+own names set aside):
+
+- `8e18cc1` did change the default kernels: `rows.rowPart` written as
+  `rowUse(rowLoad(..))` computes the same and comes out with its
+  instructions in another order (about 340 lines per module). Its bits
+  were checked at the time (`tools/check.py`), its speed was not.
+  `rowPart` is back to its text of before, `rowLoad` and `rowUse` beside
+  it for the kernels of several rows: the default kernels are those of
+  `2e231b7` again.
+- `49adabd` (`gemv`) did not touch them.
+
+The tool was seen to fail on a real change (against `2316dbc^`) and to
+pass on the restored tree.

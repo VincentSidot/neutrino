@@ -41,7 +41,43 @@ inline fn view(comptime T: type, ptr: anytype) [*]addrspace(spaceOf(@TypeOf(ptr)
 /// `act.quantizeSub` in `act_order`: 8 words, one scale and one integer sum
 /// per sub-block.
 pub inline fn rowPart(comptime layout: quant.DeviceLayout, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
-    return rowUse(layout, row, elems, rowLoad(layout, row, elems, member), acts, act_scales, act_sums, member);
+    const sub_blocks = elems / act.sub_elems;
+    const per_scale = comptime layout.scalePeriod() / act.sub_elems;
+    const scales_at = elems;
+    const first = member * sub_blocks / row_lanes;
+    const end = (member + 1) * sub_blocks / row_lanes;
+    // The sub-blocks of the largest share. Every lane loads that many, the
+    // last of the row again where its share is shorter, and all of them
+    // before it computes anything: a device thread waits for the loads it
+    // has issued together, not for each in turn, and the row comes from
+    // DRAM. Interleaved with the sums they were seven waits per four
+    // sub-blocks (SASS, architecture.md section 21).
+    const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
+    var weights: [most][4]u32 = undefined;
+    var weight_scales: [most]f32 = undefined;
+    inline for (0..most) |turn| {
+        const sub: u32 = @min(first + turn, sub_blocks - 1);
+        weights[turn] = subWeights(layout, row, elems, sub);
+        weight_scales[turn] = switch (layout) {
+            .q8_0_rows => view(f16, row + scales_at)[sub / per_scale],
+            .i8s16_rows, .i8s32_rows, .i8a32_rows => view(f32, row + scales_at)[sub / per_scale],
+            .verbatim => unreachable,
+        };
+    }
+    // Every lane has a first sub-block: no test around it (see `nvfp4.rowPart`).
+    comptime std.debug.assert(sub_blocks >= row_lanes);
+    var acc: f32 = 0;
+    inline for (0..most) |turn| {
+        const sub = first + turn;
+        if (turn == 0 or sub < end) {
+            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights[turn], acts + sub * act.words)), weight_scales[turn] * act_scales[sub], acc);
+            if (layout == .i8a32_rows) {
+                const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];
+                acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(minimum * act_scales[sub]), acc);
+            }
+        }
+    }
+    return acc;
 }
 
 /// A lane's share of a row once loaded: the weights and the scale of each of
@@ -51,10 +87,13 @@ pub fn RowShare(comptime elems: u32) type {
     return struct { weights: [most][4]u32, scales: [most]f32 };
 }
 
-/// The first half of `rowPart`: lane `member` loads its share of the row.
-/// Apart from `rowUse` so that a share loaded once can meet several operands
-/// (the token rows of a step): the weights are what a product reads, and
-/// what the bandwidth bounds.
+/// The loads of `rowPart` alone: lane `member` loads its share of the row.
+/// `rowUse` on it gives, for each operand, the number `rowPart` gives, so
+/// that a share loaded once can meet several operands (the token rows of a
+/// step): the weights are what a product reads, and what the bandwidth
+/// bounds. `rowPart` is not written as the two, although it computes the
+/// same: that changed the order of its instructions (`tools/ptx_same.py`),
+/// and its order is the measured one.
 pub inline fn rowLoad(comptime layout: quant.DeviceLayout, row: anytype, comptime elems: u32, member: u32) RowShare(elems) {
     const sub_blocks = elems / act.sub_elems;
     const per_scale = comptime layout.scalePeriod() / act.sub_elems;
@@ -80,8 +119,8 @@ pub inline fn rowLoad(comptime layout: quant.DeviceLayout, row: anytype, comptim
     return share;
 }
 
-/// The second half of `rowPart`: what lane `member` contributes to the dot
-/// product of the row it loaded `share` of with one operand.
+/// What lane `member` contributes to the dot product of the row it loaded
+/// `share` of with one operand: `rowPart`'s sums, in its order.
 pub inline fn rowUse(comptime layout: quant.DeviceLayout, row: anytype, comptime elems: u32, share: RowShare(elems), acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
     const sub_blocks = elems / act.sub_elems;
     const per_scale = comptime layout.scalePeriod() / act.sub_elems;

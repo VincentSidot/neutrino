@@ -99,13 +99,17 @@ pub const exchange = struct {
         /// Words read and compared, summed over the threads at the end.
         pub const checked = 1;
         /// The first mismatch, by the thread that counted it first: the
-        /// round whose writes it read, the reading thread, the thread read,
-        /// the word expected and the word found.
+        /// round whose writes it read.
         pub const round = 2;
+        /// The thread that read it.
         pub const reader = 3;
+        /// The thread whose words it read.
         pub const source = 4;
+        /// The word that thread must have written.
         pub const expected = 5;
+        /// The word found there.
         pub const found = 6;
+        /// Words of the report buffer.
         pub const len = 8;
     };
 

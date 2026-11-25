@@ -67,7 +67,7 @@ const Outcome = struct {
     report: [exchange.report.len]u32,
     /// Words the batch must have compared.
     words: u64,
-    ms: f64,
+    wall_ms: f64,
 };
 
 const Error = cuda.Error || error{ KernelGaveUp, TestUnexpectedResult, TestExpectedEqual };
@@ -131,12 +131,12 @@ const Rig = struct {
             base +%= batch.workers *% batch.rounds;
         }
         try self.stream.synchronize();
-        const ms = @as(f64, @floatFromInt(start.untilNow(io, .awake).toNanoseconds())) / 1e6;
+        const wall_ms = @as(f64, @floatFromInt(start.untilNow(io, .awake).toNanoseconds())) / 1e6;
 
         var outcome: Outcome = .{
             .report = undefined,
             .words = @as(u64, batch.launches) * batch.rounds * batch.workers * batch.lanes * exchange.words,
-            .ms = ms,
+            .wall_ms = wall_ms,
         };
         try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&outcome.report), self.report);
         var after: abi.Step = undefined;
@@ -154,12 +154,12 @@ const Rig = struct {
 };
 
 fn expectClean(outcome: Outcome, what: []const u8) error{TestUnexpectedResult}!void {
-    const r = outcome.report;
-    if (r[exchange.report.mismatches] == 0) return;
+    const seen = outcome.report;
+    if (seen[exchange.report.mismatches] == 0) return;
     std.debug.print("{s}: {d} words of {d} were not the ones written; first: round {d}, thread {d} reading thread {d}, expected {x:0>8}, found {x:0>8}\n", .{
-        what,                        r[exchange.report.mismatches], outcome.words,
-        r[exchange.report.round],    r[exchange.report.reader],     r[exchange.report.source],
-        r[exchange.report.expected], r[exchange.report.found],
+        what,                           seen[exchange.report.mismatches], outcome.words,
+        seen[exchange.report.round],    seen[exchange.report.reader],     seen[exchange.report.source],
+        seen[exchange.report.expected], seen[exchange.report.found],
     });
     return error.TestUnexpectedResult;
 }
@@ -177,7 +177,7 @@ test "grid barrier: words exchanged between CTAs across barriers are the ones wr
 
     var words: u64 = 0;
     var barriers: u64 = 0;
-    var ms: f64 = 0;
+    var wall_ms: f64 = 0;
 
     // The shapes the engine runs barriers on (one CTA of 32 threads per SM
     // for the sequences, one of 128 for the megakernel), and around them:
@@ -193,7 +193,7 @@ test "grid barrier: words exchanged between CTAs across barriers are the ones wr
                 try expectClean(outcome, @tagName(variant));
                 words += outcome.words;
                 barriers += rounds;
-                ms += outcome.ms;
+                wall_ms += outcome.wall_ms;
             }
             // CTAs that arrive late, each by its own delay, a few and many turns.
             for ([_]u32{ 0x1f, 0x3ff }) |delay_mask| {
@@ -201,7 +201,7 @@ test "grid barrier: words exchanged between CTAs across barriers are the ones wr
                 try expectClean(outcome, @tagName(variant));
                 words += outcome.words;
                 barriers += rounds / 32;
-                ms += outcome.ms;
+                wall_ms += outcome.wall_ms;
             }
             // The arrival count wraps around 2^32 in the middle of a launch.
             const wrap_rounds = rounds / 16;
@@ -209,11 +209,11 @@ test "grid barrier: words exchanged between CTAs across barriers are the ones wr
             try expectClean(outcome, @tagName(variant));
             words += outcome.words;
             barriers += 2 * wrap_rounds;
-            ms += outcome.ms;
+            wall_ms += outcome.wall_ms;
         }
     }
     std.debug.print("  grid barrier: {d} million words exchanged across {d} thousand barriers in {d:.0} ms, none wrong\n", .{
-        words / 1_000_000, barriers / 1000, ms,
+        words / 1_000_000, barriers / 1000, wall_ms,
     });
 }
 
@@ -231,12 +231,12 @@ test "grid barrier: a wrong word is reported, once and at its place" {
     inline for (.{ Variant.grid, Variant.sequence }) |variant| {
         const bad_round = 777;
         const outcome = try rig.run(io, variant, .{ .workers = sms, .lanes = 32, .rounds = 2000, .bad_round = bad_round });
-        const r = outcome.report;
-        try std.testing.expectEqual(@as(u32, 1), r[exchange.report.mismatches]);
-        try std.testing.expectEqual(@as(u32, bad_round), r[exchange.report.round]);
-        try std.testing.expectEqual(@as(u32, 0), r[exchange.report.source]);
-        try std.testing.expectEqual(exchange.word(rig.epoch, bad_round, 0, 0), r[exchange.report.expected]);
-        try std.testing.expectEqual(~exchange.word(rig.epoch, bad_round, 0, 0), r[exchange.report.found]);
+        const seen = outcome.report;
+        try std.testing.expectEqual(@as(u32, 1), seen[exchange.report.mismatches]);
+        try std.testing.expectEqual(@as(u32, bad_round), seen[exchange.report.round]);
+        try std.testing.expectEqual(@as(u32, 0), seen[exchange.report.source]);
+        try std.testing.expectEqual(exchange.word(rig.epoch, bad_round, 0, 0), seen[exchange.report.expected]);
+        try std.testing.expectEqual(~exchange.word(rig.epoch, bad_round, 0, 0), seen[exchange.report.found]);
     }
     std.debug.print("  grid barrier: one wrong word among {d} million reported once, with its round and its thread\n", .{
         @as(u64, 2000) * sms * 32 * exchange.words / 1_000_000,
@@ -258,16 +258,16 @@ test "grid barrier: without the fence, stale words are read and the test sees th
     var words: u64 = 0;
     for ([_]bool{ false, true }) |vary| {
         const outcome = try rig.run(io, .bare, .{ .workers = sms, .lanes = 32, .rounds = 20000, .vary = vary });
-        const r = outcome.report;
+        const seen = outcome.report;
         std.debug.print("  no fence, {s}: {d} stale words of {d}; first: round {d}, thread {d} reading thread {d}\n", .{
             if (vary) "a different thread read every round" else "the same thread read every round",
-            r[exchange.report.mismatches],
+            seen[exchange.report.mismatches],
             outcome.words,
-            r[exchange.report.round],
-            r[exchange.report.reader],
-            r[exchange.report.source],
+            seen[exchange.report.round],
+            seen[exchange.report.reader],
+            seen[exchange.report.source],
         });
-        wrong += r[exchange.report.mismatches];
+        wrong += seen[exchange.report.mismatches];
         words += outcome.words;
     }
     try std.testing.expect(wrong != 0);

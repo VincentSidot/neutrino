@@ -66,7 +66,7 @@ pub fn BarrierExchange(comptime options: exec.GateOptions) type {
             const lanes = @workGroupSize(0);
             const cta = @workGroupId(0);
             const lane = @workItemId(0);
-            const me = cta * lanes + lane;
+            const self_thread = cta * lanes + lane;
             const side = grid * lanes * abi.exchange.words;
             var checked: u32 = 0;
             var round: u32 = 0;
@@ -83,7 +83,7 @@ pub fn BarrierExchange(comptime options: exec.GateOptions) type {
                         if (found != expected) {
                             if (@atomicRmw(u32, &report[abi.exchange.report.mismatches], .Add, 1, .monotonic) == 0) {
                                 report[abi.exchange.report.round] = wrote;
-                                report[abi.exchange.report.reader] = me;
+                                report[abi.exchange.report.reader] = self_thread;
                                 report[abi.exchange.report.source] = source;
                                 report[abi.exchange.report.expected] = expected;
                                 report[abi.exchange.report.found] = found;
@@ -94,10 +94,10 @@ pub fn BarrierExchange(comptime options: exec.GateOptions) type {
                 if (round == rounds) break;
                 var turns = (((cta +% round) *% 0x9e3779b1) >> 16) & delay_mask;
                 while (turns != 0) : (turns -= 1) _ = exec.clock();
-                const to = cells + (round & 1) * side + me * abi.exchange.words;
+                const dest = cells + (round & 1) * side + self_thread * abi.exchange.words;
                 inline for (0..abi.exchange.words) |slot| {
-                    const word = abi.exchange.word(epoch, round, me, slot);
-                    to[slot] = if (round == bad_round and me == 0 and slot == 0) ~word else word;
+                    const word = abi.exchange.word(epoch, round, self_thread, slot);
+                    dest[slot] = if (round == bad_round and self_thread == 0 and slot == 0) ~word else word;
                 }
                 if (!gate.pass()) return;
             }

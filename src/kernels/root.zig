@@ -56,7 +56,7 @@ fn PhaseKernel(comptime Model: type, comptime index: usize) type {
             const visits: [*]addrspace(.global) const Model.Visit = @ptrFromInt(ctx.visits);
             const binding: runtime.Binding(Model, kernel.variant) = .{ .ctx = ctx, .visit = &visits[visit] };
             if (kernel.phase.stages.len == 0) {
-                runtime.exec.runOnDevice(kernel.phase, exec.current(kernel.phase.scratch_bytes), binding, exec.ops(kernel.phase.width));
+                runtime.exec.runOnDevice(kernel.phase, exec.current(kernel.phase.scratch_bytes), binding, exec.opsOnOwnGrid(kernel.phase.width));
                 if (timed) {
                     const own = exec.clock() - entered;
                     if (first) {

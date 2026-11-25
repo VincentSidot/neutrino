@@ -3183,3 +3183,89 @@ own names set aside):
 
 The tool was seen to fail on a real change (against `2316dbc^`) and to
 pass on the restored tree.
+
+## 42. Step 7: registers, read from the machine code; and medians (2026-11-26)
+
+The background work the expert trial asked for (section 41): where a
+kernel needs its registers, and whether fewer CTAs per SM is what made the
+shared product slow.
+
+**Two instruments.**
+
+- `tools/kernels.py pressure SYMBOL`: on the annotated listing, how many
+  register values are needed at once along the kernel (a liveness pass over
+  its instructions and jumps), where the peak is, which source lines made
+  the values alive there, and the source lines under the highest need.
+  `ptxas` allocates more than that: 42 registers for a need of 36 in the
+  one-sum `attn_dense`, 67 for 52 in the four-sum one, 56 for 49 in the
+  shared `gate_up`.
+- `tools/trace_medians.py`: the median and the low decile of a kernel's
+  durations in a trace. With a desktop at work on the card the mean of a
+  kernel is the desktop's: `gate_up` 48.1 us by its mean, 32.4 by its
+  median, in the same trace. Two traces of one binary taken in turn with
+  another give the same medians to 0.01 us, and they are the at-rest
+  figures. **The table of section 41 was made of means and is wrong**; by
+  the medians of the same two traces:
+
+| us per launch | before | with the shared read |
+|---|---|---|
+| `ffn_moe_gate_up_scaled`, a pass of four rows | 117.1 | 138.3 |
+| the same, one row | 33.9 | 43.1 |
+
+The shared product was not "no gain": it was 18 % slower on a pass of
+four while reading 58 % of the rows, and 27 % slower on one row.
+`tools/kernels.py occupancy` and `lines` now assemble the kernels
+themselves, with the build options given (`--zig=-Dmax-rows=4`): they read
+whatever `.cubin` was lying in `zig-out/` before.
+
+**Does `gate_up` need its three CTAs per SM?** The unchanged kernel with
+its shared memory padded to 40 kB, so that an SM holds two: 35.6 us
+against 32.4 (medians, one trace each, the others' kernels equal in both).
+Ten percent, as section 25 found. It is part of the 27 %, not all of it.
+
+**A loop that held registers for nothing.** `runOnDevice` hands the items
+out in rounds, for a grid that has fewer threads than items. A phase alone
+in its kernel is launched on a grid of its size and makes one round, but
+the loop was there, and its counters alive across the whole body (7 of the
+49 values of the shared `gate_up` at its peak). `DeviceOps.one_round`
+says so and the loop is gone from those kernels.
+
+| registers | before | one round |
+|---|---|---|
+| `attn_dense`, one row | 40 to 48, 16 kernels of 27 at two CTAs per SM | 40, all at three |
+| `attn_proj`, one row | 48 | 46 (45 would give three CTAs) |
+| `attn_dense`, four rows | 67 to 79, one CTA per SM | 64 to 71, two for 26 of 27 |
+| `attn_proj`, four rows | 55 to 70 | 61 to 63 |
+
+Same fingerprints. Medians, traces taken in turn:
+
+| us per launch | before | one round |
+|---|---|---|
+| one row per step: `attn_dense` | 28.70 | 29.12 |
+| `attn_scores` | 6.72 | 6.46 |
+| `attn_value_parts` | 4.70 | 4.58 |
+| `gate_up` | 33.57 | 32.45 and 33.82 |
+| a pass of four rows: `attn_dense` | 46.15 | 38.75 |
+| head | 835.7 | 820.8 |
+
+Nothing either way for a single step (a third CTA of `attn_dense` per SM
+buys nothing, as the trial of 14 warps had said), and the four-sum
+`attn_dense` is 16 % shorter with its second CTA: 0.43 ms on a pass of four
+rows. Four tokens now cost it 1.35 times one.
+
+**Why the shared `gate_up` is slow, as far as this goes** (hypotheses, in
+the order they will be tested):
+
+1. Its chain of loads is one longer. A warp loads its entry of the sharing
+   table, branches on it, and only then loads the expert's index and from
+   it the weights; the CTA's staging does the same before it copies an
+   operand. A thread waits for each in turn. To test: the expert's index
+   in the table's entry, read in one wave; the operands staged without
+   asking.
+2. Two CTAs per SM instead of three: 10 % by the padding trial.
+3. Four operands staged one after the other by each staging lane, a trip
+   to memory each: the same holds for the two projections.
+
+Not understood: the two traces of the one-round build give `gate_up` at
+32.45 and 33.82 and `attn_proj` at 13.63 and 14.02, where the build before
+gives the same figures twice.

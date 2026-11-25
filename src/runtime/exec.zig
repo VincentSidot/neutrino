@@ -73,6 +73,12 @@ pub fn DeviceOps(comptime width: u32) type {
         /// its first item does not exist. A kernel on its own grid has none
         /// and keeps the code without the test.
         surplus: bool = false,
+        /// The grid holds a group of threads for every item: the phase is
+        /// alone in a kernel launched on a grid of its size. It then makes
+        /// one round, and says so: a loop over rounds keeps its counters
+        /// alive across the whole body, registers a product's threads have
+        /// better use for (architecture.md section 42).
+        one_round: bool = false,
     };
 }
 
@@ -84,8 +90,19 @@ pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, com
     const total = phase.items(b.step().rows);
     // Items handed out per round: one per group of `width` threads.
     const per_round = x.count / width;
+    if (ops.one_round) {
+        round(phase, x, b, ops, 0, total, true);
+        return;
+    }
     var first: u32 = 0;
-    while (first < total) : (first +|= per_round) {
+    while (first < total) : (first +|= per_round) round(phase, x, b, ops, first, total, first +| per_round >= total);
+}
+
+/// One round of `runOnDevice`: the items from `first` on, one per group of
+/// `width` threads. `last` says no round follows.
+inline fn round(comptime phase: desc.Phase, x: Thread, b: anytype, comptime ops: DeviceOps(phase.width), first: u32, total: u32, last: bool) void {
+    const width = phase.width;
+    {
         if (phase.prepare) |prepare| {
             const cta_first = first + (x.index - x.lane) / width;
             if (!ops.surplus or cta_first < total) prepare(x, b, cta_first);
@@ -113,7 +130,7 @@ pub inline fn runOnDevice(comptime phase: desc.Phase, x: Thread, b: anytype, com
         // The next round overwrites the scratch memory: its users must be
         // done. After the last round nothing does, and the whole CTA would
         // wait there for the slowest store (architecture.md section 23).
-        if (phase.prepare != null and first +| per_round < total) ops.barrier();
+        if (phase.prepare != null and !last) ops.barrier();
     }
 }
 

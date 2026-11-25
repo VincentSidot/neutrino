@@ -120,6 +120,8 @@ tools/bench.py trace TAG BIN             # per-operation table of an nsys trace
 tools/budget.py TABLE                    # time against bytes read, post by post: the distance to the ceiling
 tools/kernels.py occupancy               # registers of each kernel, CTAs and threads an SM holds of it
 tools/ptx_same.py COMMIT                 # whether a change left the kernels' PTX as it was at COMMIT
+tools/kernels.py pressure SYMBOL         # where a kernel needs the most registers at once, and for what
+tools/trace_medians.py SQLITE KERNELS RE # medians of kernel durations in a trace: what a busy card does not move
 tools/kernels.py lines                   # machine code annotated with source lines; then `show SYMBOL`
 tools/sass_kernel.py LISTING --symbol S  # instruction mix, loops, load waves of a kernel
 tools/clock_table.py LOG MHZ             # time of every stage inside its kernel (-Dclock=true)

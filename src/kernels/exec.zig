@@ -62,6 +62,12 @@ pub fn ops(comptime width: u32) runtime.exec.DeviceOps(width) {
     return .{ .barrier = blockBarrier, .groupSum = groupSum };
 }
 
+/// The same for a phase alone in its kernel, launched on a grid of its size:
+/// one round.
+pub fn opsOnOwnGrid(comptime width: u32) runtime.exec.DeviceOps(width) {
+    return .{ .barrier = blockBarrier, .groupSum = groupSum, .one_round = true };
+}
+
 /// The same on a grid that is not the phase's own (the megakernel's): it
 /// can hold CTAs with no item.
 pub fn opsOnSharedGrid(comptime width: u32) runtime.exec.DeviceOps(width) {

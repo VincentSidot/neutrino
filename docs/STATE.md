@@ -107,8 +107,10 @@ with `tests/fingerprints.json`.
 `bench.py ab` to compare two versions (never two first runs), `bench.py
 trace` and `tools/budget.py` for where the time is, `-Dclock=true` and
 `tools/clock_table.py` for the time of a stage inside its kernel,
-`tools/kernels.py` for registers, occupancy and machine code against its
-source, `tools/ptx_same.py COMMIT` to know whether a change left the
+`tools/kernels.py` for registers, occupancy, machine code against its
+source and where a kernel needs its registers (`pressure`),
+`tools/trace_medians.py` for kernel times that a desktop at work on the
+card does not move (medians; means are only good at rest), `tools/ptx_same.py COMMIT` to know whether a change left the
 kernels as they were (`zig build` alone writes neither `zig-out/*.ptx` nor
 the `.cubin` the occupancy is read from: `zig build ptx`, `zig build
 sass`). A full rebuild and run is 72 s.
@@ -127,13 +129,18 @@ the cheapest measurement that could refute the estimate, made first.
 
 - **A row more in a pass costs 0.4 single token**, more than half of it
   the experts, which read their weights once per row and per pick. Reading
-  each distinct expert of a pass once was tried on `gate_up` and gained
-  nothing: a warp that makes several sums takes 54 to 64 registers
-  against 40 to 48, an SM holds two CTAs of it instead of three, and what
-  the shared read saves the fewer threads lose (section 41; the code is a
-  patch in `zig-out/bench/`). The lead is now the registers of the kernels
-  that make several sums per warp, the projections included (67 to 79 for
-  `attn_dense`, one CTA per SM).
+  each distinct expert of a pass once was tried on `gate_up` and was
+  slower: 138 us against 117 on a pass of four rows, 43 against 34 on one
+  row (medians; section 42 corrects section 41's means). Suspected, to be
+  tested in this order: a chain of loads one longer (the sharing table
+  read before the expert's index), two CTAs per SM instead of three (10 %
+  measured), operands staged one trip after the other. The code is a
+  patch in `zig-out/bench/`.
+- **Registers.** `tools/kernels.py pressure` shows what a kernel keeps
+  alive and where. A loop over rounds that a kernel alone on its grid
+  never repeats is gone (`one_round`): the four-sum `attn_dense` holds two
+  CTAs per SM instead of one and is 16 % shorter. `attn_proj` is one
+  register from a third CTA.
 - **Occupancy of the dense products: closed.** CTAs of 14 warps for
   `attn_dense` and `attn_proj` (three per SM instead of two) change nothing:
   +0.010 ms per token for a spread of 0.05, runs in turn at rest

@@ -24,8 +24,8 @@ instructions, `--top` the source lines that weigh most.
 `occupancy` lists the kernels of the fused plan with their registers and
 what an SM of this card holds of them: CTAs (limited by 65536 registers,
 1536 threads, 16 CTAs and 100 KB of shared memory per SM) and threads. It
-reads the kernels a harness embeds (`zig build sass` first), not the
-annotated ones: with line information `ptxas` orders the instructions of
+assembles the kernels a harness embeds (`zig build sass`, with the build
+options given in `--zig`) and reads those, not the annotated ones: with line information `ptxas` orders the instructions of
 about one kernel in nine differently, and their registers change with it.
 The annotated listings say where instructions come from; counts, load waves
 and registers are read on the embedded code (`sass_kernel.py`).
@@ -157,7 +157,7 @@ def annotate(ptx):
 
 
 def cmd_lines(args):
-    subprocess.run(["zig", "build", "ptx", "-Dkernel-lines=true", "-p", LINES_DIR], check=True)
+    subprocess.run(["zig", "build", "ptx", "-Dkernel-lines=true", "-p", LINES_DIR] + args.zig.split(), check=True)
     sources = sorted(glob.glob(os.path.join(LINES_DIR, f"kernels_{args.model}*.ptx")))
     if not sources:
         sys.exit(f"no PTX of {args.model} in {LINES_DIR}")
@@ -234,8 +234,104 @@ def cmd_show(args):
         run = [insn] if insn is not None else []
 
 
+NO_RESULT = ("ST", "BRA", "BSSY", "BSYNC", "EXIT", "RET", "NOP", "BAR", "MEMBAR", "ERRBAR", "CCTL", "WARPSYNC", "KILL", "BREAK", "BPT", "YIELD")
+REGISTER = re.compile(r"\bR(\d+)(\.64)?")
+
+
+def operands(opcode, text):
+    """(registers written, registers read, conditional) of one instruction."""
+    conditional = text.lstrip().startswith("@")
+    body = text.split(opcode, 1)[1] if opcode in text else text
+    first = body.split(",", 1)[0].strip()
+    written, read = [], []
+    found = list(REGISTER.finditer(body))
+    target = REGISTER.fullmatch(first.replace(".reuse", "")) if not opcode.startswith(NO_RESULT) else None
+    width = 1
+    if target:
+        if ".128" in opcode:
+            width = 4
+        elif ".64" in opcode or ".WIDE" in opcode or opcode.startswith(("DADD", "DMUL", "DFMA", "F2F.F64")):
+            width = 2
+        written = [int(target.group(1)) + k for k in range(width)]
+    for index, match in enumerate(found):
+        if target and index == 0:
+            continue
+        base = int(match.group(1))
+        read.append(base)
+        if match.group(2):
+            read.append(base + 1)
+    return written, read, conditional
+
+
+def cmd_pressure(args):
+    kernel, path = find_symbol(args.symbol, sorted(glob.glob(os.path.join(LINES_DIR, "*.lines.sass"))))
+    insns = kernel["insns"]
+    index_of = {address: index for index, (address, _, _, _) in enumerate(insns)}
+    parsed = [operands(opcode, text) for _, opcode, text, _ in insns]
+    # Where control goes behind each instruction.
+    follows = []
+    for index, (_, opcode, text, _) in enumerate(insns):
+        nexts = []
+        conditional = text.lstrip().startswith("@")
+        leaves = opcode.startswith(("EXIT", "RET"))
+        jump = re.search(r"\bBRA\s+(0x[0-9a-f]+)", text)
+        if jump and int(jump.group(1), 16) in index_of:
+            nexts.append(index_of[int(jump.group(1), 16)])
+        if (not jump and not leaves) or conditional:
+            if index + 1 < len(insns):
+                nexts.append(index + 1)
+        follows.append(nexts)
+    # Registers whose value is still needed before each instruction.
+    live_in = [frozenset()] * len(insns)
+    changed = True
+    while changed:
+        changed = False
+        for index in range(len(insns) - 1, -1, -1):
+            written, read, conditional = parsed[index]
+            out = frozenset().union(*(live_in[n] for n in follows[index])) if follows[index] else frozenset()
+            # A write under a predicate leaves the old value where the predicate fails.
+            now = (out if conditional else out - frozenset(written)) | frozenset(read)
+            if now != live_in[index]:
+                live_in[index] = now
+                changed = True
+    counts = [len(live) for live in live_in]
+    peak = max(range(len(insns)), key=lambda index: counts[index])
+    print(f"{args.symbol}: {len(insns)} instructions, {kernel['registers']} registers allocated in the annotated build; "
+          f"at most {counts[peak]} values needed at once, first at /*{insns[peak][0]:04x}*/  ({path})")
+    cache = {}
+    # Where each needed value was last written before the peak, by source line.
+    last_write = {}
+    for index in range(peak):
+        for register in parsed[index][0]:
+            last_write[register] = insns[index][3]
+    origin = Counter(last_write.get(register) for register in live_in[peak])
+    print(f"the {counts[peak]} values needed there, by the source line that made them:")
+    for where, count in origin.most_common():
+        print(f"  {count:4d}  {source_text(cache, where)[:140] if where else '(the kernel arguments, or made behind a jump)'}")
+    # How the need moves along the kernel: the highest it gets within each source line.
+    by_line = OrderedDict()
+    for index, (_, _, _, where) in enumerate(insns):
+        entry = by_line.setdefault(where, [0, index])
+        entry[0] = max(entry[0], counts[index])
+    print("the source lines where the most values are needed at once:")
+    for where, (most, _) in sorted(by_line.items(), key=lambda item: -item[1][0])[: args.top]:
+        print(f"  {most:4d}  {source_text(cache, where)[:140]}")
+    if args.profile:
+        print("values needed along the kernel (one line per 64 instructions):")
+        for start in range(0, len(insns), 64):
+            chunk = counts[start : start + 64]
+            where = insns[start][3]
+            print(f"  /*{insns[start][0]:04x}*/ {min(chunk):3d} to {max(chunk):3d}  {source_text(cache, where)[:110]}")
+
+
 def cmd_occupancy(args):
-    listing = subprocess.run(["zig", "build", "run", "--", "kernels"], capture_output=True, text=True, check=True).stdout
+    # Assembled here, with the options asked for: `zig build` alone leaves
+    # the `.cubin` of an earlier build in place, and the table then
+    # describes other kernels than the ones meant (it did, 2026-11-25).
+    for path in glob.glob(f"zig-out/kernels_{args.model}*.cubin"):
+        os.remove(path)
+    subprocess.run(["zig", "build", "sass"] + args.zig.split(), check=True)
+    listing = subprocess.run(["zig", "build", "run"] + args.zig.split() + ["--", "kernels"], capture_output=True, text=True, check=True).stdout
     # From the kernels a harness embeds, not from the annotated build: line
     # information moves instructions in one kernel in nine and the register
     # counts with them.
@@ -334,15 +430,22 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     lines = commands.add_parser("lines", help="build the annotated listings")
     lines.add_argument("--model", default="inkling2_mini")
+    lines.add_argument("--zig", default="", help="options of the build, e.g. --zig=-Dmax-rows=4")
     lines.set_defaults(run=cmd_lines)
     show = commands.add_parser("show", help="one kernel against its source")
     show.add_argument("symbol")
     show.add_argument("--insns", action="store_true", help="print the instructions too")
     show.add_argument("--top", type=int, default=0, help="only the N source lines with the most instructions")
     show.set_defaults(run=cmd_show)
+    pressure = commands.add_parser("pressure", help="where a kernel needs the most registers at once")
+    pressure.add_argument("symbol")
+    pressure.add_argument("--top", type=int, default=12, help="source lines to list")
+    pressure.add_argument("--profile", action="store_true", help="also the need along the kernel, 64 instructions at a time")
+    pressure.set_defaults(run=cmd_pressure)
     occupancy = commands.add_parser("occupancy", help="registers of the fused plan's kernels and what an SM holds of them")
     occupancy.add_argument("pattern", nargs="?", help="regular expression on the operation name")
     occupancy.add_argument("--model", default="inkling2_mini")
+    occupancy.add_argument("--zig", default="", help="options of the build, e.g. --zig=-Dmax-rows=4")
     occupancy.set_defaults(run=cmd_occupancy)
     diff = commands.add_parser("diff", help="one kernel in two listings")
     diff.add_argument("symbol")

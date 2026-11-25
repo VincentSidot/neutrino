@@ -47,10 +47,11 @@ nodes): a trace's wall time per token is not the engine's. And two traces
 compare only if taken one after the other: kernels nobody touched differ
 by 1 % from one day's trace to the next.
 
-Several rows per step (`-Dmax-rows=4`, section 36): a pass of four rows
-gives, row by row, the bits of four single steps, and costs 27.9 to 28.0 ms,
-2.75 single tokens. The products read their weights once per row (3.2 to
-4 times one row's time for four); the small stages take 1.7 times.
+Several rows per step (`-Dmax-rows=4`, sections 36 and 37): a pass gives,
+row by row, the bits of single steps. It costs 14.6 ms for 2 rows, 19.6 for
+3, 24.3 for 4 (1.44, 1.93 and 2.39 single tokens), now that the attention
+projections read their weights once for all the rows; a row more is about
+half a single token. The other products still read theirs once per row.
 
 ## Correctness
 
@@ -105,13 +106,14 @@ the cheapest measurement that could refute the estimate, made first.
 
 ## Leads, with what is known
 
-- **A pass of several rows reads its weights once per row.** Two thirds
-  of a pass of four (19.0 of 28.0 ms) are the projections, the experts and
-  the head reading the same weights four times. At 2.75 single tokens a
-  pass, speculation pays only above 76 % of drafts accepted. A product
-  that reads a weight row once for all the rows of the pass is the next
-  thing to try, on one kernel first (section 36).
-
+- **A row more in a pass costs half a single token.** At that price a
+  draft accepted half of the time gains nothing, one accepted two times in
+  three gains a sixth, and only structured output gains much (section 37).
+  The attention projections now read their weights once for all the rows
+  (four rows for 1.6 times one). To do the same: `attn_proj`, the head,
+  and the experts, which are the largest and the hard ones (rows route to
+  different experts). Estimate with all of them: 1.9 single tokens for
+  four rows.
 - **Occupancy of the dense products: closed.** CTAs of 14 warps for
   `attn_dense` and `attn_proj` (three per SM instead of two) change nothing:
   +0.010 ms per token for a spread of 0.05, runs in turn at rest

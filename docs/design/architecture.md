@@ -2905,3 +2905,69 @@ tokens, `docs/design/step7.md`), the rest as measured: about 18.7 ms,
 The build for four rows costs a single step 0.13 ms (10.24 against 10.11
 of kernels in two traces taken one after the other): the tail in two
 stages is 1.26 us more per visit.
+
+## 37. Step 7: a product that reads its weights once for all the rows (2026-11-25)
+
+The estimate of section 36 tried on one kernel, the five attention
+projections (`gemvSet`, 48 launches, a fifth of a pass). With several rows
+per step a warp is no longer a weight row for one token but a weight row
+for all the tokens of the step: it loads its share of the row once
+(`quant.rows.rowLoad`), meets each token's operand, staged one behind the
+other in the CTA's scratch memory (`rowUse`, the parts and the butterfly
+sums a warp per token makes, hence the same bits), and stores one sum per
+token (`desc.Phase.sums`). `rowPart` is now the two halves one after the
+other; the default build's PTX is byte for byte what it was.
+
+Same fingerprints in single steps, and the passes of 2, 3 and 4 rows are
+the bits of the single steps on long1 (logits of every position, state).
+
+| `attn_dense`, us per launch | one row | a pass of four rows |
+|---|---|---|
+| a warp per weight row and token | 29.0 | 103.5 |
+| a warp per weight row | 30.2 | 47.2 |
+
+Two traces of the build for four rows, before and after (last 8 passes,
+last 32 single steps). Four tokens for 1.6 times one, not for 1.0: the
+weights are read once, but each token still has its integer products, its
+sums and its staged operand (four trips to memory in a row for each lane
+that stages). The pass, binaries run in turn (before, after, after, before;
+46 to 65 °C, 1864 to 1924 MHz): 27.96 and 28.18 ms before, 25.17 and
+25.30 after, -2.84 ms.
+
+**The grid of the sequences.** Its 82 x 32 threads take four rounds for a
+stage of one thread per element and four rows. With CTAs of 64 threads the
+pass is 24.28 ms, of 128 threads 23.98, and a single step 10.17 and 10.43
+against 10.14 to 10.27 with 32 (one run each): about a millisecond, and
+the single step pays for the widest. The small stages' 1.7 times is not
+mostly rounds.
+
+**The cost of a pass by its rows**, as the build is now (CTAs of 64
+threads for the sequences, one run each, 55 to 56 °C, 1893 to 1925 MHz):
+
+| rows | ms | single tokens |
+|---|---|---|
+| 1 | 10.15 | 1.00 |
+| 2 | 14.59 | 1.44 |
+| 3 | 19.58 | 1.93 |
+| 4 | 24.28 | 2.39 |
+
+A row more is 4.7 to 5.0 ms, about half a single token. With each draft
+accepted with probability `a`, a pass of one sure row and `d` drafts
+yields `1 + a + .. + a^d` tokens:
+
+| `a` | best depth | tokens per single-token time |
+|---|---|---|
+| 0.50 | 1 draft | 1.04 |
+| 0.68 | 1 draft | 1.17 |
+| 0.975 | 3 drafts | 1.61 |
+
+before the drafter's own time. As it stands speculation gains nothing on
+prose, a sixth in conversation, and most on structured output; a short
+draft is the best one except there.
+
+**Estimate for the rest**, from the 1.6 measured here: `attn_proj` 36 to
+23 us, the head 2.66 to 1.05 ms, the experts read once per distinct
+expert (18.6 of the 32 a pass of four routes to) 201 to about 144 us per
+visit: a pass of four near 19.5 ms, 1.9 single tokens. The experts are the
+uncertain part and the largest (9.7 ms of the pass): rows of one pass do
+not route to the same experts, so a warp cannot simply serve all the rows.

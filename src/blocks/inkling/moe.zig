@@ -41,6 +41,12 @@ pub fn stagedBytes(comptime subs: u32) u32 {
 /// makes one trip to global memory at most; word by word, a lane stored each
 /// word before it loaded the next, up to five trips one after the other.
 pub inline fn stageOperand(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
+    stageOperandAt(x, 0, words, scales, sums, subs);
+}
+
+/// `stageOperand` from byte `at` of the scratch memory: a CTA that works for
+/// several token rows stages their operands one behind the other.
+pub inline fn stageOperandAt(x: anytype, comptime at: usize, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
     const act_words = quant.act.words;
     // Registers start on a multiple of 256 bytes and their entries are whole
     // pieces when the sub-blocks come by four.
@@ -49,7 +55,7 @@ pub inline fn stageOperand(x: anytype, words: anytype, scales: anytype, sums: an
     const Piece = @Vector(4, u32);
     const word_pieces = subs * act_words / 4;
     const scale_pieces = subs / 4;
-    const staged = x.staged(Piece, 0);
+    const staged = x.staged(Piece, at);
     var index = x.lane;
     while (index < word_pieces + 2 * scale_pieces) : (index += x.lanes) {
         const address = if (index < word_pieces)

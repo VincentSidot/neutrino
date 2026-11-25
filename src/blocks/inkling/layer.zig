@@ -285,7 +285,15 @@ const set_warps = 16;
 /// parts and sums as one `gemv` per product, hence the same bits; what goes
 /// is a launch, a ramp and a tail per product, which is most of a product of
 /// a few megabytes.
-fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime elems: u32, comptime operand: Operand) desc.Phase {
+///
+/// `max_rows` is the token rows a step can have. With one, a warp is a row of
+/// a product for the step's token. With several, a warp is a row of a
+/// product for all the token rows of the step: it loads the weights once and
+/// meets each token's operand, staged one behind the other, with the parts
+/// and the sums a warp per token would make. The weights are what the
+/// product reads; read once per token, four tokens cost 3.6 times one
+/// (architecture.md section 36).
+fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime elems: u32, comptime operand: Operand, comptime max_rows: u32) desc.Phase {
     const subs = elems / quant.act.sub_elems;
     // First padded row of each product, then the total.
     const starts: [set.len + 1]u32 = blk: {
@@ -336,6 +344,66 @@ fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime elem
             }
         }
     };
+    const staged = moe.stagedBytes(subs);
+    const shared = struct {
+        fn items(_: u32) u32 {
+            return padded;
+        }
+        fn prepare(x: anytype, b: anytype, first: u32) void {
+            var entry: u32 = 0;
+            inline for (set, 0..) |dense, which| {
+                if (first >= starts[which] and first < starts[which + 1]) entry = dense.entry;
+            }
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) moe.stageOperandAt(x, token * staged, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), subs);
+            }
+        }
+        fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
+            var out: @Vector(4, f32) = @splat(0);
+            inline for (set, 0..) |dense, which| {
+                if (item >= starts[which] and item < starts[which + 1]) {
+                    const local = item - starts[which];
+                    if (local >= dense.rows) return out;
+                    const layout = comptime @TypeOf(b).format(dense.field).deviceLayout();
+                    if (layout == .verbatim) @compileError("no dense kernel for " ++ @tagName(@TypeOf(b).format(dense.field)) ++ " (" ++ dense.field ++ ")");
+                    const bytes = b.tensor(dense.field) + @as(u64, local) * comptime layout.rowBytes(elems);
+                    const share = quant.rows.rowLoad(layout, bytes, elems, member);
+                    const live = b.step().rows;
+                    inline for (0..max_rows) |token| {
+                        if (token < live) out[token] = quant.rows.rowUse(layout, bytes, elems, share, x.staged(u32, token * staged), x.staged(f32, token * staged + subs * quant.act.words * 4), x.staged(i32, token * staged + subs * (quant.act.words + 1) * 4), member);
+                    }
+                }
+            }
+            return out;
+        }
+        fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+            inline for (set, 0..) |dense, which| {
+                if (item >= starts[which] and item < starts[which + 1]) {
+                    const local = item - starts[which];
+                    const live = b.step().rows;
+                    if (local < dense.rows) {
+                        inline for (0..max_rows) |token| {
+                            if (token < live) b.reg(dense.out, token)[local] = totals[token];
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if (max_rows > 4) @compileError("gemvSet makes up to four sums per warp: more token rows per step need more rounds");
+    if (max_rows > 1) return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * set_warps,
+        .width = quant.float.row_lanes,
+        .items = shared.items,
+        .sums = max_rows,
+        .parts = shared.parts,
+        .stores = shared.stores,
+        .scratch_bytes = max_rows * staged,
+        .prepare = shared.prepare,
+        .own_grid = true,
+    };
     return .{
         .name = name,
         .lanes = quant.float.row_lanes * set_warps,
@@ -343,7 +411,7 @@ fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime elem
         .items = impl.items,
         .part = impl.part,
         .store = impl.store,
-        .scratch_bytes = moe.stagedBytes(subs),
+        .scratch_bytes = staged,
         .prepare = impl.prepare,
         .own_grid = true,
     };
@@ -1017,7 +1085,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     .{ .field = "attn_v", .rows = kv_width, .entry = v_input, .out = "v_raw" },
                     .{ .field = "attn_rel", .rows = rel_width, .entry = 0, .out = "r_raw" },
                     .{ .field = "attn_gate", .rows = q_width, .entry = 0, .out = "gate_logit" },
-                }, width, attn_operand),
+                }, width, attn_operand, cfg.max_rows),
                 byWarp("attn_scales", 3 * dims.n_head + (if (global) 2 * dyn_rows else 0), null, attnScalesPart, attnScalesStore),
                 byWarp("attn_kv_scales", 2 * dims.n_kv_head, null, kvScalesPart, kvScalesStore),
                 // Thirty thousand items of up to 48 loads: a grid of its own

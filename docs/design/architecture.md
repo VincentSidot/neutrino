@@ -2971,3 +2971,95 @@ expert (18.6 of the 32 a pass of four routes to) 201 to about 144 us per
 visit: a pass of four near 19.5 ms, 1.9 single tokens. The experts are the
 uncertain part and the largest (9.7 ms of the pass): rows of one pass do
 not route to the same experts, so a warp cannot simply serve all the rows.
+
+## 38. Step 7: the transaction, with stand-in drafts (2026-11-25)
+
+Lot D of the brief before the drafter exists. A pass is one sure row and
+`rows - 1` drafts; the rows up to the first wrong draft are kept, the next
+pass starts behind them (`Engine.setPosition`) and writes over what the
+others left. Nothing is undone: the rings have a cell per row more
+(section 36), so a row that is not kept has overwritten nothing a later
+pass reads, and what it wrote is rewritten before it is read.
+
+The harness's stand-in (`-Dref-model-drafts=true`): each draft is the
+prompt's next token with a given probability and another valid token
+otherwise, from a seeded generator; a draft is right when it is the
+prompt's token (the harness feeds the prompt, it does not sample).
+
+**Exact.** On long1, 1100 positions, 2 and 4 rows a pass, drafts right
+100, 68, 50 and 0 % of the time: every kept row's logits are the bits of
+its single step (up to 1100 passes, the window's ring wrapped, kept counts
+of every size in every order). The state is not compared: what the rows
+not kept wrote stays where nothing reads it.
+
+**Speed**, against the single steps of the same run. A desktop was at
+work on the card (19 to 32 % busy before the runs, single steps at 11.6
+and 12.3 ms instead of 10.15): the ratios are of one run each and are to
+be taken again at rest.
+
+| drafts right | 2 rows a pass | 4 rows a pass |
+|---|---|---|
+| 100 % | 1.37 | 1.76 |
+| 68 % | 1.14 | 1.10 |
+| 50 % | 1.01 | 0.79 |
+| 0 % | 0.67 | 0.44 |
+
+Tokens kept per second over single steps. They are what the table of
+section 37 predicts from the cost of a pass (1.39, 1.17 and 1.04 for two
+rows): the host's part of the transaction (the drafts up, the logits of
+every row down, the position set) does not show. The drafter's own time is
+not in them.
+
+## 39. Step 7: how often the model's drafter is right, measured with llama.cpp (2026-11-25)
+
+Before writing the drafter here: llama.cpp runs it since 2026-11-24.
+`tools/spec_accept.py` (prepared by an agent, read before it was run)
+starts the server of a second checkout (`~/dev/thirdparty/cpp/llama.cpp-dspark`,
+commit `244640b7f26e`; the reference's checkout is not touched) once per
+draft depth, with the drafter in its merged GGUF form
+(`dspark-Inkling-2-Mini-Q8_0.gguf`, 504 MB, in
+`~/.local/share/neutrino/drafter/`), and asks for three texts at
+temperature 0: prose, code, a JSON document. One run per case, 1200 tokens
+asked, a desktop at work on the card (1.3 GiB held, 4 to 38 % busy), peak
+18.6 GiB.
+
+The model thinks before it answers even at the lowest effort: of the 1200
+tokens, the prose case is a quarter thinking, the code case two thirds,
+the JSON case nearly all. The kinds are less apart than their names.
+
+| text | drafts accepted at position 1, 2, 3, 4, 5 | tokens per pass at depth 1, 2, 3, 5 | llama.cpp's best gain |
+|---|---|---|---|
+| prose | 0.57, 0.27, 0.11, 0.06, 0.01 | 1.57, 1.85, 1.95, 2.12 | 1.13 at depth 2 |
+| code | 0.87, 0.70, 0.56, 0.48, 0.43 | 1.90, 2.62, 3.11, 4.01 | 1.58 at depth 5 |
+| JSON | 0.75, 0.50, 0.45, 0.29, 0.24 | 1.80, 2.24, 2.75, 3.17 | 1.39 at depth 3 |
+
+A first run of 300 tokens (all thinking) gave 0.57, 0.80 and 0.67 at
+position 1. Beyond three drafts llama.cpp loses on prose; depth 7 is its
+slowest everywhere but on code. Its text with drafts is not its text
+without (its batched verification is not exact).
+
+**Against this engine's passes** (section 37: 1.44, 1.93 and 2.39 single
+tokens for 2, 3 and 4 rows), tokens per pass over the cost of the pass,
+the drafter's own time not counted:
+
+| text | depth 1 | depth 2 | depth 3 |
+|---|---|---|---|
+| prose | 1.09 | 0.96 | 0.82 |
+| code | 1.32 | 1.36 | 1.30 |
+| JSON | 1.25 | 1.16 | 1.15 |
+
+And with a row more at 0.3 single token instead of 0.47 (the estimate of
+section 37 with every product reading its weights once): prose 1.21 at
+depth 1, code 1.64 at depth 2 or 3, JSON 1.45 at depth 3.
+
+llama.cpp's own passes, from its speeds: about 1.55 single tokens of its
+own for one draft, 1.7 for two, 2.0 for three, 2.5 for five. A row more
+costs it 3.5 to 5 ms where it costs 4.7 to 5.0 here, though its single
+token takes 17.7 ms and this engine's 10.2: it shares more of a pass
+between its rows than this engine does yet. What the drafter itself costs
+it is in the first of those figures and not separated.
+
+So: the drafter is right on the first token more than half of the time on
+anything and falls fast behind it except on code; short drafts; and what
+decides the gain here is the price of a row more, before the drafter is
+written.

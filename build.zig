@@ -363,6 +363,7 @@ pub fn build(b: *std.Build) void {
         harness_options.addOption(bool, "nll", b.option(bool, b.fmt("{s}-nll", .{harness.name}), "Print the negative log-likelihood of each next token and the perplexity of the prompt (GPU alone); the host work is inside the timed decode") orelse false);
         harness_options.addOption(u32, "sequence_lanes", b.option(u32, b.fmt("{s}-sequence-lanes", .{harness.name}), "Threads per CTA of the sequence kernels") orelse 32);
         harness_options.addOption(u32, "rows", b.option(u32, b.fmt("{s}-rows", .{harness.name}), "After the decode, run the same tokens again this many rows per step and compare the logits and the state with the single steps (GPU alone; needs -Dmax-rows)") orelse 1);
+        harness_options.addOption(bool, "drafts", b.option(bool, b.fmt("{s}-drafts", .{harness.name}), "With -D...-rows: decode the prompt again by passes of one sure row and drafts that are right a given share of the time, keeping the rows up to the first wrong draft; the kept logits must be those of the single steps") orelse false);
         harness_options.addOption(bool, "twin", b.option(bool, b.fmt("{s}-twin", .{harness.name}), "Run the CPU twin; without it, only the logits of the GPU are checked") orelse true);
         const harness_mod = b.createModule(.{
             .root_source_file = b.path("tests/ref_layer.zig"),

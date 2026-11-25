@@ -733,8 +733,82 @@ test "against the reference: every tensor, every visit, every position; then the
                 rows, pass_ms, pass_ms / steady_ms, tail_passes, pass_tail_ms, pass_tail_ms / tail_ms,
             });
         }
+        // The transaction of speculative decoding with stand-in drafts: a
+        // pass is one sure row and `rows - 1` drafts, each the token that
+        // does come next with a given probability and another one
+        // otherwise. The rows up to the first wrong draft are kept, the
+        // next pass starts behind them and writes over what the others
+        // left. Whatever the drafts, the kept logits must be the bits of
+        // the single steps: nothing a wrong row wrote may be read again.
+        var drafts_differ = false;
+        if (harness.drafts and differing == 0) {
+            const count: u32 = decode_tokens;
+            for ([_]u32{ 100, 68, 50, 0 }) |right_percent| {
+                var prng: std.Random.DefaultPrng = .init(0x5eed_0000 + right_percent);
+                const random = prng.random();
+                try gpu.reset();
+                try gpu.setRows(rows);
+                var pos: u32 = 0;
+                var pass_count: u32 = 0;
+                var wrong_logits: u32 = 0;
+                var first_wrong: u32 = 0;
+                var kept_after_first: u32 = 0;
+                var spec_steady: std.Io.Timestamp = undefined;
+                var spec_end: std.Io.Timestamp = undefined;
+                while (pos < count) : (pass_count += 1) {
+                    if (pass_count == 1) {
+                        spec_steady = std.Io.Timestamp.now(io, .awake);
+                        kept_after_first = pos;
+                    }
+                    // Row 0 is sure; each draft is right or not, and a wrong
+                    // one is another valid token. Past the prompt: wrong.
+                    pass_tokens[0] = @intCast(tokens[pos]);
+                    var right: u32 = 0;
+                    var all_right = true;
+                    for (1..rows) |row| {
+                        const at = pos + @as(u32, @intCast(row));
+                        const good = at < count and random.uintLessThan(u32, 100) < right_percent;
+                        const truth: u32 = if (at < count) @intCast(tokens[at]) else 0;
+                        pass_tokens[row] = if (good) truth else (truth + 1) % @as(u32, @intCast(vocab));
+                        all_right = all_right and good;
+                        if (all_right) right += 1;
+                    }
+                    try gpu.writeRows("tokens", std.mem.sliceAsBytes(&pass_tokens));
+                    try gpu.enqueue(if (harness.fused) .phases_graph else .ops_graph);
+                    try gpu.readRows("logits", pass_logits);
+                    for (0..right + 1) |row| {
+                        const position = pos + @as(u32, @intCast(row));
+                        if (std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pass_logits[row * vocab ..][0..vocab])) != single_hashes[position]) {
+                            if (wrong_logits == 0) first_wrong = position;
+                            wrong_logits += 1;
+                        }
+                    }
+                    pos += right + 1;
+                    try gpu.setPosition(pos);
+                    spec_end = std.Io.Timestamp.now(io, .awake);
+                }
+                if ((try gpu.readStep()).abort != 0) return error.KernelGaveUp;
+                const kept: f64 = @floatFromInt(count - kept_after_first);
+                const spec_ms = @as(f64, @floatFromInt(spec_steady.durationTo(spec_end).toNanoseconds())) / 1e6;
+                std.debug.print("  drafts right {d} % of the time, {d} rows a pass: {d} tokens in {d} passes ({d:.2} a pass)", .{
+                    right_percent, rows, count, pass_count, @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(pass_count)),
+                });
+                if (wrong_logits == 0) {
+                    std.debug.print(", every kept row the bits of its single step", .{});
+                } else {
+                    std.debug.print(", THE LOGITS OF {d} KEPT ROWS DIFFER, first at position {d}", .{ wrong_logits, first_wrong });
+                    drafts_differ = true;
+                }
+                if (pass_count > 1 and steady_ms != 0) {
+                    std.debug.print("; {d:.3} ms a pass, {d:.3} ms a kept token, {d:.1} tok/s, {d:.2} times the single steps\n", .{
+                        spec_ms / @as(f64, @floatFromInt(pass_count - 1)), spec_ms / kept, kept * 1e3 / spec_ms, steady_ms * kept / spec_ms,
+                    });
+                } else std.debug.print("\n", .{});
+            }
+        }
         try gpu.setRows(1);
         try gpu.reset();
+        if (drafts_differ) return error.DraftsDiffer;
         if (differing != 0) {
             for (&pass_tokens, 0..) |*slot, row| slot.* = @intCast(tokens[row]);
             try locateRowDifference(gpa, &gpu, if (harness.fused) .phases else .ops, &pass_tokens, device_registers);

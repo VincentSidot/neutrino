@@ -243,6 +243,15 @@ pub fn Engine(comptime Model: type) type {
             self.rows = rows;
         }
 
+        /// Sets the position of the next step, the state as it is. After a
+        /// step whose last rows were computed on drafts that turned out
+        /// wrong: the next step starts at the first row not kept and writes
+        /// over what those rows left. Waits for queued work first.
+        pub fn setPosition(self: *Self, pos: u32) Error!void {
+            try self.stream.synchronize();
+            try cuda.memory.copyHtoD(self.control + @offsetOf(abi.Step, "pos"), std.mem.asBytes(&pos));
+        }
+
         /// Changes the grid of the sequence kernels. Waits for queued work
         /// first; the graph of the fused plan is captured again on next use.
         pub fn setSequenceGrid(self: *Self, grid: SequenceGrid) Error!void {

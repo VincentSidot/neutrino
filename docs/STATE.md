@@ -53,6 +53,20 @@ row by row, the bits of single steps. It costs 14.6 ms for 2 rows, 19.6 for
 projections read their weights once for all the rows; a row more is about
 half a single token. The other products still read theirs once per row.
 
+The transaction of speculative decoding runs with stand-in drafts
+(section 38): rows kept up to the first wrong draft, the next pass writing
+over the rest, every kept row the bits of its single step whatever the
+share of right drafts. With two rows a pass it gives 1.37 times the single
+steps when every draft is right, 1.14 at 68 %, 1.01 at 50 %, 0.67 at none
+(a desktop at work on the card; the drafter's own time not counted).
+
+The model's own drafter, run by llama.cpp on this card (section 39,
+`tools/spec_accept.py`): its first draft is accepted 57 % of the time on
+prose, 87 % on code, and the ones behind far less (27 % and 70 % for the
+second). At this engine's price of a pass that is 1.09 times the single
+steps on prose and 1.36 on code, before the drafter's own time, which is
+not known here.
+
 ## Correctness
 
 `tools/check.py` runs the checks below except the perplexity (a recorded

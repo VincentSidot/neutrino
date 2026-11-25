@@ -10,8 +10,11 @@ Roadmap step 7 (prefill, speculative decoding, server), on Inkling 2 Mini
 (UD-IQ4_XS) and one RTX 3090. Steps 1 to 6 are closed. Step 6 (fusion) was
 closed by the owner on 2026-11-25 without a persistent megakernel, on this
 criterion: decode work continues only where it makes the verification pass
-of step 7 cheaper. `docs/design/step7.md` is the brief of step 7; nothing of
-it is written yet.
+of step 7 cheaper. `docs/design/step7.md` is the brief of step 7. Done of
+it: passes of several rows, exact; the transaction with stand-in drafts.
+Next: the model's own drafter, whose page is
+`docs/models/inkling-2-mini-drafter.md` (what it computes, what it should
+cost here, the order of work); nothing of it is written.
 
 ## Speed
 

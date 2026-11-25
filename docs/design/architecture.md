@@ -3328,3 +3328,42 @@ there and was not the main thing. Still slower than not sharing.
   of them, in every staged product, the single step's included (they are
   at 59 to 79 % of the bandwidth). The runner has no place for it today:
   `prepare`, the barrier, then `part`.
+
+## 44. A product that asks for its weights before it stages its operand: 2 % (2026-11-26)
+
+The last lead of section 43, tried on `attn_dense` in the default build
+(one row per step). `desc.Phase.early`, a namespace with `load` and `use`
+that stands for `part` cut in two: each member loads its share of the
+weight row (`rows.rowLoad`), then the CTA stages its operand with a fence
+behind its load, passes its barrier, and the member computes
+(`rows.rowUse`). The machine code has the order asked for: the weights'
+five 128-bit loads and their scales, the staging load, `MEMBAR.SC.CTA`,
+the store to the scratch memory, `BAR.SYNC`, the sums. Same fingerprints.
+46 to 48 registers instead of 40, two CTAs per SM instead of three.
+
+| `attn_dense`, us per launch | low decile | median |
+|---|---|---|
+| weights asked for behind the barrier (two traces) | 28.16, 28.10 | 28.90, 28.90 |
+| before the staging (two traces) | 27.39, 27.36 | 28.39, 28.32 |
+
+Half a microsecond, 26 us per token. The staging trip is not what the
+kernel waits for: with three CTAs per SM at different points of their
+work, the weights of one travel while another stages. Not kept; the code
+is `zig-out/bench/early_loads.patch` (against `62e864e`).
+
+So for the products of a single step, what was looked at in sections 42
+to 44 is closed: more CTAs per SM (nothing for `attn_dense`, 10 % for
+`gate_up`, which has them), the loop over rounds (nothing), the order of
+the trips to memory (2 %). They run at 59 to 79 % of the bandwidth and the
+rest is their start and their end.
+
+**A kernel's median depends on the run.** In the four traces above the
+kernels nobody touched take one of two values, and the same in both
+binaries: `ffn_moe_gate_up_scaled` 32.5 to 32.7 us in the first and the
+fourth trace, 33.6 in the second and the third; `attn_proj` 13.5 to 13.6
+and 14.1; `ffn_moe_down_scaled` the other way, 20.5 and 20.2. A process
+keeps its value for its whole life. Not explained (where the driver puts
+the buffers of a process is a guess). It is what section 42 could not
+explain, and it means a difference of 3 % on one kernel between two
+traces says nothing: two traces of each binary at least, and `attn_dense`,
+which does not do it, was the right kernel to try this on.

@@ -125,6 +125,10 @@ times are not comparable with the others.
 Before optimising something: its line in the budget table, an estimate, and
 the cheapest measurement that could refute the estimate, made first.
 
+A kernel's median in a trace depends on the run: the same binary gives
+`gate_up` at 32.6 us in one process and 33.6 in the next (section 44, not
+explained). Two traces of each binary before believing a few percent.
+
 ## Leads, with what is known
 
 - **A row more in a pass costs 0.4 single token**, more than half of it
@@ -135,10 +139,11 @@ the cheapest measurement that could refute the estimate, made first.
   main cause: the table read before the expert's index (7 us of it). Left:
   two CTAs per SM instead of three (10 %), and the CTAs of rows whose
   expert another row reads, which stage and leave.
-- **A staged product does its trips to memory one after the other**: the
-  operand staged, a barrier, then the expert's index, the weights, the
-  scale table. The weights could be asked for before the barrier, in every
-  staged product, the single step's included. Not tried (section 43).
+- **The products of a single step: closed for now.** More CTAs per SM
+  (nothing for `attn_dense`, 10 % for `gate_up`, which has its three), the
+  loop over rounds (nothing), the weights asked for before the operand is
+  staged (2 % on `attn_dense`, not kept): sections 42 to 44. They are at
+  59 to 79 % of the bandwidth.
 - **Registers.** `tools/kernels.py pressure` shows what a kernel keeps
   alive and where. A loop over rounds that a kernel alone on its grid
   never repeats is gone (`one_round`): the four-sum `attn_dense` holds two

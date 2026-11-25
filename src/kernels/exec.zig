@@ -5,7 +5,7 @@ const runtime = @import("runtime");
 const abi = runtime.abi;
 
 /// Number of CTAs of the running grid (`%nctaid.x`); Zig has no builtin for it.
-inline fn gridSize() u32 {
+pub inline fn gridSize() u32 {
     return asm volatile ("mov.u32 %[ret], %nctaid.x;"
         : [ret] "=r" (-> u32),
     );

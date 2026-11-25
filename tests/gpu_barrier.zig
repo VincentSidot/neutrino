@@ -1,0 +1,274 @@
+//! GPU stress test of the grid barrier (`zig build test-gpu`).
+//!
+//! Every stage of a sequence kernel or of a megakernel reads, with ordinary
+//! loads, what threads of other CTAs wrote with ordinary stores before the
+//! barrier in front of it. That rests on an argument (docs/STATE.md, known
+//! holes), and this is its empirical side: `BarrierExchange` exchanges
+//! words between CTAs across barriers and compares each one read with the
+//! one that must have been written. A pass is coverage, not a proof.
+//!
+//! The test of the test: one wrong word written on purpose must be reported
+//! once, at its place; and the same kernel without the barrier's fence must
+//! report stale reads, as the whole model gave wrong logits without it
+//! (docs/design/architecture.md, section 33).
+//!
+//! Machine safety (AGENTS.md): one CUDA context (~260 MiB) and under 4 MiB
+//! of buffers. A barrier that never completes gives up within a second.
+
+const std = @import("std");
+const cuda = @import("cuda");
+const runtime = @import("runtime");
+const abi = runtime.abi;
+const exchange = abi.exchange;
+
+const ptx: [:0]const u8 = @embedFile("kernels_ptx");
+const vram_limit: usize = 22 << 30;
+/// The largest grid a batch may ask for, in threads.
+const max_threads = 1 << 17;
+const none = std.math.maxInt(u32);
+
+fn release(result: cuda.Error!void) void {
+    result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
+}
+
+const Variant = enum {
+    /// Arrivals counted from a launch argument, as the megakernel does.
+    grid,
+    /// Arrivals counted from the base the kernel before left on the device,
+    /// as the sequence kernels do.
+    sequence,
+    /// `grid` without the fence: expected to fail.
+    bare,
+
+    fn symbol(self: Variant) [:0]const u8 {
+        return switch (self) {
+            .grid => "neutrino_exchange_grid",
+            .sequence => "neutrino_exchange_sequence",
+            .bare => "neutrino_exchange_bare",
+        };
+    }
+};
+
+const Batch = struct {
+    workers: u32,
+    lanes: u32,
+    rounds: u32,
+    /// Kernels queued one behind the other without the host in between.
+    launches: u32 = 1,
+    /// Whether the thread read changes every round.
+    vary: bool = true,
+    delay_mask: u32 = 0,
+    bad_round: u32 = none,
+    /// Where the arrival count starts.
+    base: u32 = 0,
+};
+
+const Outcome = struct {
+    report: [exchange.report.len]u32,
+    /// Words the batch must have compared.
+    words: u64,
+    ms: f64,
+};
+
+const Error = cuda.Error || error{ KernelGaveUp, TestUnexpectedResult, TestExpectedEqual };
+
+const Rig = struct {
+    module: cuda.Module,
+    stream: cuda.Stream,
+    control: cuda.DevicePtr,
+    cells: cuda.DevicePtr,
+    report: cuda.DevicePtr,
+    epoch: u32 = 0x1234_5678,
+
+    const cells_bytes = 2 * max_threads * exchange.words * @sizeOf(u32);
+    const report_bytes = exchange.report.len * @sizeOf(u32);
+
+    fn init() Error!Rig {
+        const before = try cuda.memInfo();
+        if (before.used() + cells_bytes + (64 << 20) > vram_limit) return error.TestUnexpectedResult;
+        var jit: cuda.Jit = .{};
+        const module = try cuda.Module.loadPtx(ptx, &jit);
+        errdefer release(module.unload());
+        const stream = try cuda.Stream.create(.{});
+        errdefer release(stream.destroy());
+        const control = try cuda.memory.alloc(@sizeOf(abi.Step));
+        errdefer release(cuda.memory.free(control));
+        const cells = try cuda.memory.alloc(cells_bytes);
+        errdefer release(cuda.memory.free(cells));
+        const report = try cuda.memory.alloc(report_bytes);
+        return .{ .module = module, .stream = stream, .control = control, .cells = cells, .report = report };
+    }
+
+    fn deinit(self: Rig) void {
+        release(cuda.memory.free(self.report));
+        release(cuda.memory.free(self.cells));
+        release(cuda.memory.free(self.control));
+        release(self.stream.destroy());
+        release(self.module.unload());
+    }
+
+    /// Runs one batch and returns what its kernels reported. Fails if a
+    /// barrier gave up or if the kernels did not compare every word.
+    fn run(self: *Rig, io: std.Io, variant: Variant, batch: Batch) Error!Outcome {
+        std.debug.assert(batch.workers >= 2 and batch.workers * batch.lanes <= max_threads);
+        const function = try self.module.function(variant.symbol());
+        const step: abi.Step = .{ .barrier = batch.base, .seq_arrivals = batch.base, .seq_base = batch.base };
+        try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
+        try cuda.memory.memsetD32(self.report, 0, exchange.report.len);
+        // Whatever the cells hold from the batch before is never read: a
+        // launch reads a side only after its own round wrote it.
+        const start = std.Io.Timestamp.now(io, .awake);
+        var base = batch.base;
+        for (0..batch.launches) |_| {
+            self.epoch +%= 0x0101_0101;
+            try cuda.launch(function, .{ .grid = .{ .x = batch.workers }, .block = .{ .x = batch.lanes }, .stream = self.stream }, .{
+                self.control,     base,
+                batch.rounds,     self.cells,
+                self.report,      self.epoch,
+                self.epoch >> 8,  @as(u32, @intFromBool(batch.vary)),
+                batch.delay_mask, batch.bad_round,
+            });
+            base +%= batch.workers *% batch.rounds;
+        }
+        try self.stream.synchronize();
+        const ms = @as(f64, @floatFromInt(start.untilNow(io, .awake).toNanoseconds())) / 1e6;
+
+        var outcome: Outcome = .{
+            .report = undefined,
+            .words = @as(u64, batch.launches) * batch.rounds * batch.workers * batch.lanes * exchange.words,
+            .ms = ms,
+        };
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&outcome.report), self.report);
+        var after: abi.Step = undefined;
+        try cuda.memory.copyDtoH(std.mem.asBytes(&after), self.control);
+        if (after.abort != 0) return error.KernelGaveUp;
+        // A kernel that returned early, or rounds that did not run, would
+        // pass for a clean batch.
+        std.debug.assert(outcome.words <= std.math.maxInt(u32));
+        try std.testing.expectEqual(@as(u32, @intCast(outcome.words)), outcome.report[exchange.report.checked]);
+        const arrived = if (variant == .sequence) after.seq_arrivals else after.barrier;
+        try std.testing.expectEqual(base, arrived);
+        if (variant == .sequence) try std.testing.expectEqual(base, after.seq_base);
+        return outcome;
+    }
+};
+
+fn expectClean(outcome: Outcome, what: []const u8) error{TestUnexpectedResult}!void {
+    const r = outcome.report;
+    if (r[exchange.report.mismatches] == 0) return;
+    std.debug.print("{s}: {d} words of {d} were not the ones written; first: round {d}, thread {d} reading thread {d}, expected {x:0>8}, found {x:0>8}\n", .{
+        what,                        r[exchange.report.mismatches], outcome.words,
+        r[exchange.report.round],    r[exchange.report.reader],     r[exchange.report.source],
+        r[exchange.report.expected], r[exchange.report.found],
+    });
+    return error.TestUnexpectedResult;
+}
+
+test "grid barrier: words exchanged between CTAs across barriers are the ones written" {
+    const io = std.testing.io;
+    try cuda.init();
+    const device = try cuda.Device.get(0);
+    const context = try cuda.Context.create(device, .{});
+    defer release(context.destroy());
+    const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    var words: u64 = 0;
+    var barriers: u64 = 0;
+    var ms: f64 = 0;
+
+    // The shapes the engine runs barriers on (one CTA of 32 threads per SM
+    // for the sequences, one of 128 for the megakernel), and around them:
+    // several CTAs per SM, large CTAs, a grid smaller than the card.
+    const shapes = [_][2]u32{ .{ sms, 32 }, .{ sms, 128 }, .{ 2 * sms, 32 }, .{ 4 * sms, 64 }, .{ sms, 1024 }, .{ sms / 2, 256 }, .{ 2, 32 } };
+    inline for (.{ Variant.grid, Variant.sequence }) |variant| {
+        for (shapes) |shape| {
+            const threads = shape[0] * shape[1];
+            // About 40 million words per batch, whatever the shape.
+            const rounds: u32 = @max(64, (10 << 20) / threads);
+            for ([_]bool{ true, false }) |vary| {
+                const outcome = try rig.run(io, variant, .{ .workers = shape[0], .lanes = shape[1], .rounds = rounds / 4, .launches = 4, .vary = vary });
+                try expectClean(outcome, @tagName(variant));
+                words += outcome.words;
+                barriers += rounds;
+                ms += outcome.ms;
+            }
+            // CTAs that arrive late, each by its own delay, a few and many turns.
+            for ([_]u32{ 0x1f, 0x3ff }) |delay_mask| {
+                const outcome = try rig.run(io, variant, .{ .workers = shape[0], .lanes = shape[1], .rounds = rounds / 64, .launches = 2, .delay_mask = delay_mask });
+                try expectClean(outcome, @tagName(variant));
+                words += outcome.words;
+                barriers += rounds / 32;
+                ms += outcome.ms;
+            }
+            // The arrival count wraps around 2^32 in the middle of a launch.
+            const wrap_rounds = rounds / 16;
+            const outcome = try rig.run(io, variant, .{ .workers = shape[0], .lanes = shape[1], .rounds = wrap_rounds, .launches = 2, .base = 0 -% (shape[0] * wrap_rounds + shape[0] * (wrap_rounds / 2)) });
+            try expectClean(outcome, @tagName(variant));
+            words += outcome.words;
+            barriers += 2 * wrap_rounds;
+            ms += outcome.ms;
+        }
+    }
+    std.debug.print("  grid barrier: {d} million words exchanged across {d} thousand barriers in {d:.0} ms, none wrong\n", .{
+        words / 1_000_000, barriers / 1000, ms,
+    });
+}
+
+test "grid barrier: a wrong word is reported, once and at its place" {
+    const io = std.testing.io;
+    try cuda.init();
+    const device = try cuda.Device.get(0);
+    const context = try cuda.Context.create(device, .{});
+    defer release(context.destroy());
+    const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    inline for (.{ Variant.grid, Variant.sequence }) |variant| {
+        const bad_round = 777;
+        const outcome = try rig.run(io, variant, .{ .workers = sms, .lanes = 32, .rounds = 2000, .bad_round = bad_round });
+        const r = outcome.report;
+        try std.testing.expectEqual(@as(u32, 1), r[exchange.report.mismatches]);
+        try std.testing.expectEqual(@as(u32, bad_round), r[exchange.report.round]);
+        try std.testing.expectEqual(@as(u32, 0), r[exchange.report.source]);
+        try std.testing.expectEqual(exchange.word(rig.epoch, bad_round, 0, 0), r[exchange.report.expected]);
+        try std.testing.expectEqual(~exchange.word(rig.epoch, bad_round, 0, 0), r[exchange.report.found]);
+    }
+    std.debug.print("  grid barrier: one wrong word among {d} million reported once, with its round and its thread\n", .{
+        @as(u64, 2000) * sms * 32 * exchange.words / 1_000_000,
+    });
+}
+
+test "grid barrier: without the fence, stale words are read and the test sees them" {
+    const io = std.testing.io;
+    try cuda.init();
+    const device = try cuda.Device.get(0);
+    const context = try cuda.Context.create(device, .{});
+    defer release(context.destroy());
+    const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    var wrong: u64 = 0;
+    var words: u64 = 0;
+    for ([_]bool{ false, true }) |vary| {
+        const outcome = try rig.run(io, .bare, .{ .workers = sms, .lanes = 32, .rounds = 20000, .vary = vary });
+        const r = outcome.report;
+        std.debug.print("  no fence, {s}: {d} stale words of {d}; first: round {d}, thread {d} reading thread {d}\n", .{
+            if (vary) "a different thread read every round" else "the same thread read every round",
+            r[exchange.report.mismatches],
+            outcome.words,
+            r[exchange.report.round],
+            r[exchange.report.reader],
+            r[exchange.report.source],
+        });
+        wrong += r[exchange.report.mismatches];
+        words += outcome.words;
+    }
+    try std.testing.expect(wrong != 0);
+}

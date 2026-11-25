@@ -90,6 +90,26 @@ it costs here is not known and is the first thing to measure.
 
 ## Decisions for the owner
 
+Taken on 2026-11-25: 2, yes, exact. 3, in place and overwritten, to be
+proved by the test; staging if it fails. 4, the same pass now; a faster
+path may be tried if prompt speed asks for it. 5, the model's own drafter
+(below), a stand-in until its lot. 6, exact only: the fastest lossless
+engine first, what precision buys comes after. 7, eight rows at most,
+memory measured at 2, 4 and 8. The barrier's stress test before lot A:
+done (notebook, section 35). A single chain of drafts for now; a tree of
+candidates (several choices where the drafter hesitates, each row reading
+its own branch only, a state per branch) is a shape to try later, once a
+row's cost and the acceptance by position are measured.
+
+The drafter, by a reader agent on 2026-11-25 (not checked here): its
+weights are public, `mtp.safetensors` in the vendor's repository, 636 MB in
+BF16, 318 M parameters; three layers and a small recurrent head, fed by the
+target's state at four visits, 7 tokens a block. Every engine read uses it
+and nothing else; llamAmpere drafts 4 deep on a 3090, llama.cpp found 5
+fastest, Basalt picks the depth from the confidence. llama.cpp merged its
+support on 2026-11-24 (PR #32218): the reference to validate against, once
+the local build is updated.
+
 1. **Closing step 6.** Decided 2026-11-25: step 6 is closed, on the
    criterion of the second review: decode work continues only where it
    makes the verification pass cheaper. The two items it carried over were done on
@@ -150,7 +170,7 @@ go.
   server answering the requests of a reference client).
 
 Before A: the barrier's stress test, which the reviews designed and which
-costs less than a wrong result found later.
+costs less than a wrong result found later. Done on 2026-11-25.
 
 ## The first measurement
 

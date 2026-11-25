@@ -4,9 +4,9 @@
     check.py [--full] [--record]
     check.py mutate [NAME...]
 
-Without a command: lint, the unit tests, then on the card the fused plan on
-p1 with the context edges (same bits as level 0 there) and on 1100
-positions of long1. Each run prints a fingerprint of its logits and of its
+Without a command: lint, the unit tests, then on the card the grid barrier's
+stress test and the fused plan on p1 with the context edges (same bits as
+level 0 there) and on 1100 positions of long1. Each run prints a fingerprint of its logits and of its
 state; they are compared with `tests/fingerprints.json`. `--full` adds the
 CPU twin on p1 (level 0 and the fused plan on the host, the GPU against the
 twin; about five minutes) and the 2048 positions of long1. `--record`
@@ -36,6 +36,12 @@ REFERENCE = "tests/fingerprints.json"
 DIR = "zig-out/bench"
 HARNESS = ["zig", "build", "test-inkling"]
 FUSED = ["-Dref-model-twin=false", "-Dref-model-fused=true"]
+BARRIER = ["zig", "build", "test-barrier"]
+# What the barrier's stress test prints when the exchanges are right, when
+# its own check of itself passed, and when words read were not those written.
+BARRIER_CLEAN = "thousand barriers"
+BARRIER_SEES = "reported once, with its round and its thread"
+BARRIER_WRONG = "were not the ones written"
 
 # What a run must print to count, case by case: a field a baseline happens
 # not to hold must not become optional.
@@ -78,6 +84,13 @@ MUTATIONS = {
         "    inline while (step * 2 < width) : (step *= 2) {",
         "a warp's sum leaves out its last butterfly step (device only, both plans)",
         "p1",
+    ),
+    "barrier-fence": (
+        "src/kernels/exec.zig",
+        "            if (options.fence) fence();",
+        "            if (options.fence and false) fence();",
+        "a grid barrier does not fence the writes made before it (every sequence, the megakernel)",
+        "barrier",
     ),
     "row-pairing": (
         "src/quant/float.zig",
@@ -125,8 +138,8 @@ def report(name, passed, seconds, detail=""):
     return passed
 
 
-def harness_step(name, key, options, reference, record, wanted_lines=()):
-    passed, log, seconds, note = run(name, HARNESS + options, guard=True)
+def harness_step(name, key, options, reference, record, wanted_lines=(), command=None):
+    passed, log, seconds, note = run(name, command or HARNESS + options, guard=True)
     got = printed(log)
     text = open(log, errors="replace").read()
     detail = note
@@ -165,6 +178,7 @@ def checks(full, record):
     ok &= report("lint", passed, seconds, "" if passed else f"see {log}")
     passed, log, seconds, _ = run("unit", ["zig", "build", "test"])
     ok &= report("unit tests", passed, seconds, "" if passed else f"see {log}")
+    ok &= harness_step("grid barrier, stress test", None, None, reference, False, (BARRIER_CLEAN, BARRIER_SEES), command=BARRIER)
     ok &= harness_step("p1 fused, context edges", "p1", FUSED + ["-Dref-model-edges=true"], reference, record)
     ok &= harness_step("long1 fused, 1100 positions", "long1@1100", FUSED + ["-Dref-model-prompt=long1", "-Dref-model-positions=1100"], reference, record)
     if full:
@@ -210,6 +224,9 @@ def mutate(names):
                 # Two positions of p1 on the host only: the fused plan against level 0.
                 passed, log, seconds, _ = run(f"mutation_{name}", HARNESS + ["-Dref-model-gpu=false", "-Dref-model-positions=2"], guard=True)
                 caught = not passed and "CPU twin, fused plan against level 0: first difference" in open(log, errors="replace").read()
+            elif check == "barrier":
+                passed, log, seconds, note = run(f"mutation_{name}", BARRIER, guard=True)
+                caught = not passed and BARRIER_WRONG in open(log, errors="replace").read()
             else:
                 # The harness fails its own KL assertion on such a defect: a
                 # non-zero exit is expected. What counts is that it ran to its

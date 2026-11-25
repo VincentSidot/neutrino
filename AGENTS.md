@@ -86,7 +86,7 @@ Silent numerical bugs (a wrong scale, a wrong layout, a wrong index) are the
 main risk: they produce plausible-looking garbage with no error.
 
 ```sh
-tools/check.py           # lint, unit tests, then the fused plan on the card against tests/fingerprints.json
+tools/check.py           # lint, unit tests, then on the card the barrier's stress test and the fused plan against tests/fingerprints.json
 tools/check.py --full    # also the CPU twin (level 0 and the fused plan) and the long prompt
 tools/check.py mutate    # breaks the code on purpose: every mutation must make a check fail
 ```

@@ -111,5 +111,8 @@ comptime {
         @export(&probes.empty, .{ .name = "neutrino_empty" });
         @export(&probes.BarrierProbe(.{ .fence = true }).entry, .{ .name = "neutrino_barrier_fenced" });
         @export(&probes.BarrierProbe(.{ .fence = false }).entry, .{ .name = "neutrino_barrier_bare" });
+        @export(&probes.BarrierExchange(.{}).entry, .{ .name = "neutrino_exchange_grid" });
+        @export(&probes.BarrierExchange(.{ .sequence = true }).entry, .{ .name = "neutrino_exchange_sequence" });
+        @export(&probes.BarrierExchange(.{ .fence = false }).entry, .{ .name = "neutrino_exchange_bare" });
     }
 }

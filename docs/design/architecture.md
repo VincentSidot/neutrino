@@ -2794,3 +2794,40 @@ tokens and the host's share at every run; a trace's kernel times compare
 with another trace taken right after it, never with one of another day;
 and the wall time per token of a traced run is the tracer's, not the
 engine's.
+
+## 35. Step 7: the grid barrier under stress (2026-11-25)
+
+Before more rows cross it. `kernels/probes.zig`, `BarrierExchange`: in
+every round each thread reads, with ordinary loads, the four words a
+thread of another CTA wrote before the last barrier, compares them with
+what that thread must have written (a hash of the launch's epoch, the
+round, the thread and the slot), writes its own with ordinary stores and
+passes the barrier. Two buffers alternate, as a stage reads one register
+and writes another, so a load served from an old copy finds the words of
+two rounds before. `tests/gpu_barrier.zig`, `zig build test-barrier`.
+
+- **None wrong**: 1275 million words across 754 thousand barriers in
+  0.7 s, both ways of counting arrivals (a launch argument, as the
+  megakernel; a base left on the device by the kernel before, as the
+  sequences, four kernels queued back to back), grids of 82 x 32, 82 x 128,
+  164 x 32, 328 x 64, 82 x 1024, 41 x 256 and 2 x 32, the thread read fixed
+  or changing every round, CTAs that wait up to 31 or 1023 turns before
+  they write, and an arrival count that wraps around 2^32 inside a launch.
+  Five runs on a card at rest, ten with the whole model decoding in
+  another process (the test twice as long, the model at 72.8 tok/s and on
+  its recorded fingerprints).
+- **The test sees a wrong word**: one written on purpose among 20 million
+  is reported once, with its round and its thread.
+- **The test sees what the fence prevents**: the same kernel without
+  `membar.gl` reads stale words 99.99 % of the time when a thread reads the
+  same addresses all along (from round 2 on: the first time an address is
+  read again), 99.2 % when the thread read changes every round (from round
+  162 on: two turns of the 81 CTAs it can read). That is the SM's first-level
+  cache serving the copy it loaded two rounds before, and what gave wrong
+  logits on the whole model in section 33.
+
+A pass is coverage, not a proof. Not covered: CTAs that only observe a
+barrier (none in the code; the experiment of section 30 had some), and the
+compiler, to which the barrier's inline assembly declares no memory
+clobber. The probe is also where the reviews' release/acquire protocol can
+be tried, for its bits and for its cost.

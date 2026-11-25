@@ -85,3 +85,34 @@ pub fn Visit(comptime max_tensors: usize, comptime max_state: usize) type {
 
 /// `Visit.layer` of a visit outside any layer range.
 pub const no_layer: u32 = 0xffff_ffff;
+
+/// What the grid barrier's stress test (`kernels/probes.zig`,
+/// `BarrierExchange`) and the host that checks it agree on.
+pub const exchange = struct {
+    /// Words a thread writes in a round.
+    pub const words = 4;
+
+    /// What the kernel leaves in its report buffer, one `u32` each.
+    pub const report = struct {
+        /// Words read that were not the ones expected.
+        pub const mismatches = 0;
+        /// Words read and compared, summed over the threads at the end.
+        pub const checked = 1;
+        /// The first mismatch, by the thread that counted it first: the
+        /// round whose writes it read, the reading thread, the thread read,
+        /// the word expected and the word found.
+        pub const round = 2;
+        pub const reader = 3;
+        pub const source = 4;
+        pub const expected = 5;
+        pub const found = 6;
+        pub const len = 8;
+    };
+
+    /// The word thread `thread` writes at `slot` in round `round` of a
+    /// launch whose epoch is `epoch`. Differs from the word of two rounds
+    /// before at the same place, which is what a stale read would find.
+    pub inline fn word(epoch: u32, round: u32, thread: u32, slot: u32) u32 {
+        return ((epoch +% round) *% 0x9e3779b1) ^ ((thread *% words +% slot) *% 0x85ebca6b);
+    }
+};

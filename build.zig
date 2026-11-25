@@ -296,6 +296,23 @@ pub fn build(b: *std.Build) void {
     // The GPU tests must keep compiling even where they cannot run.
     test_step.dependOn(&levels_test.step);
 
+    const barrier_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_barrier.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "runtime", .module = runtime.module(b, &cache) },
+        },
+    });
+    barrier_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx_toy });
+    const barrier_test = b.addTest(.{ .name = "gpu-barrier", .root_module = barrier_mod });
+    const barrier_run = b.addRunArtifact(barrier_test);
+    barrier_run.has_side_effects = true;
+    b.step("test-barrier", "Stress test of the grid barrier on the card").dependOn(&barrier_run.step);
+    test_gpu_step.dependOn(&barrier_run.step);
+    test_step.dependOn(&barrier_test.step);
+
     // `test-ref` needs the model file, the reference dumps and the GPU.
     const home = b.graph.environ_map.get("HOME") orelse "";
     const ref_options = b.addOptions();

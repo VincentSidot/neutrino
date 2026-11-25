@@ -54,6 +54,13 @@ experiment, `-Dref-model-nll=true`) and compares what the harness prints
 with `tests/fingerprints.json`.
 
 - Unit tests of every kernel family; lint.
+- The grid barrier's stress test (`zig build test-barrier`, under a
+  second): 1.3 billion words exchanged between CTAs across 754 thousand
+  barriers, on the grids the engine uses and around them, with CTAs that
+  arrive late and an arrival count that wraps; none wrong, also with the
+  whole model decoding in another process. The same kernel without the
+  fence reads stale words nearly everywhere, and a wrong word written on
+  purpose is reported once.
 - Fused plan on p1 (8 positions): KL against llama.cpp 4.3e-4 on average,
   same top-1 everywhere; same bits as the unfused plan at the three context
   edges (window fills, ring wraps, context ends).
@@ -64,7 +71,7 @@ with `tests/fingerprints.json`.
 - Perplexity on long1 (2047 positions): 4.3287, llama.cpp 4.3302 (default)
   and 4.3290 (fusion off). The engine is as far from the reference as the
   reference's two configurations are from each other.
-- `tools/check.py mutate` breaks the code in four places and wants the
+- `tools/check.py mutate` breaks the code in five places and wants the
   checks to fail.
 
 ## How to work on it
@@ -113,18 +120,18 @@ the cheapest measurement that could refute the estimate, made first.
 
 - The megakernel: the overlap it was hoped to buy measured small (section
   30). Not recommended as the next step.
-- The decisions 2 to 7 of `docs/design/step7.md`, and whether the
-  barrier's stress test comes before its first lot.
+- None on step 7 for now: the decisions of `docs/design/step7.md` were
+  taken on 2026-11-25 (see there).
 
 ## Known holes
 
-- The grid barrier rests on an argument, not on a proof: every thread
-  fences its writes (`membar.gl`) before arriving, a CTA's first thread
-  counts arrivals with an atomic and polls with volatile loads, and the
-  stage behind reads with ordinary loads. No documented release/acquire
-  pattern, no stress test of data exchanged between CTAs across a barrier.
-  The reviews of 2026-11-24 (`docs/reviews/`) give a protocol in PTX's
-  documented terms and a design for the stress test; neither is done.
+- The grid barrier rests on an argument and on a stress test, not on a
+  proof: every thread fences its writes (`membar.gl`) before arriving, a
+  CTA's first thread counts arrivals with an atomic and polls with volatile
+  loads, and the stage behind reads with ordinary loads. It is not a
+  documented release/acquire pattern; the reviews of 2026-11-24
+  (`docs/reviews/`) give one, not tried. The barrier's inline assembly
+  declares no memory clobber to the compiler.
 - On the whole model the tensor-by-tensor comparison with the reference is
   reported, not enforced, and a tap missing from the dump is skipped.
 

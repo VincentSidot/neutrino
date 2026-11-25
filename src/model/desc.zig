@@ -54,13 +54,39 @@ pub const TensorSlot = struct {
     traffic: Traffic = .all,
 };
 
+/// Token rows a step can process, as the build was asked (`-Dmax-rows`). A
+/// build option because it sizes the registers and the rings of the state,
+/// which the host and the kernels must lay out alike. A model takes it, or
+/// not, in its limits.
+pub const max_rows: u32 = @import("plan_options").max_rows;
+
+/// Cells of a `kv_ring` when a step writes up to `rows` positions: the
+/// window, plus a cell per row. The rows of a step are written before any is
+/// read back, and none may land on a position a row of the step still sees;
+/// with `rows` more cells that also holds for the step after, wherever it
+/// starts among those rows (rows computed on a guess and not kept are
+/// overwritten, not undone).
+pub fn ringCells(window: u32, rows: u32) u32 {
+    return window + rows;
+}
+
+/// Cells of a `shift` when a step writes up to `rows` positions. The rows
+/// of a step run side by side: while one reads the `lags` positions before
+/// the step, the others store theirs, so all of them need a cell of their
+/// own. A single row reads its lags before it stores over the oldest, and
+/// needs no more than them.
+pub fn shiftCells(lags: u32, rows: u32) u32 {
+    return if (rows == 1) lags else lags + rows;
+}
+
 /// Kind and geometry of a buffer that persists across tokens.
 pub const StateKind = union(enum) {
-    /// Sliding-window K and V: a ring of `window` positions (plus row slack).
+    /// Sliding-window K and V: a ring of `ringCells` positions.
     kv_ring: struct { heads: u32, head_dim: u32, window: u32 },
     /// Global-attention K and V: one entry per context position.
     kv_full: struct { heads: u32, head_dim: u32 },
-    /// Last `lags` inputs of a short convolution, F32.
+    /// Last `lags` inputs of a short convolution, F32: a ring of
+    /// `shiftCells` positions per channel.
     shift: struct { lags: u32, channels: u32 },
     /// Opaque F32 state of a recurrent block.
     recurrent: struct { elems: u64 },

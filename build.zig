@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
     const plan_options = b.addOptions();
     plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse true);
     plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse false);
+    plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse 1);
     cache.put(plan_options_name, plan_options.createModule()) catch @panic("OOM");
 
     // ---- Device code: Zig -> PTX --------------------------------------------
@@ -361,6 +362,7 @@ pub fn build(b: *std.Build) void {
         harness_options.addOption(bool, "fused", b.option(bool, b.fmt("{s}-fused", .{harness.name}), "Decode with the fused plan (GPU alone)") orelse false);
         harness_options.addOption(bool, "nll", b.option(bool, b.fmt("{s}-nll", .{harness.name}), "Print the negative log-likelihood of each next token and the perplexity of the prompt (GPU alone); the host work is inside the timed decode") orelse false);
         harness_options.addOption(u32, "sequence_lanes", b.option(u32, b.fmt("{s}-sequence-lanes", .{harness.name}), "Threads per CTA of the sequence kernels") orelse 32);
+        harness_options.addOption(u32, "rows", b.option(u32, b.fmt("{s}-rows", .{harness.name}), "After the decode, run the same tokens again this many rows per step and compare the logits and the state with the single steps (GPU alone; needs -Dmax-rows)") orelse 1);
         harness_options.addOption(bool, "twin", b.option(bool, b.fmt("{s}-twin", .{harness.name}), "Run the CPU twin; without it, only the logits of the GPU are checked") orelse true);
         const harness_mod = b.createModule(.{
             .root_source_file = b.path("tests/ref_layer.zig"),

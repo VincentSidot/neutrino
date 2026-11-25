@@ -38,7 +38,7 @@ pub const dims: inkling.Dims = .{
 
 /// Worst case the buffers are sized for. The context is that of the reference
 /// dumps for now; the targets are 1k, 21k and 84k (architecture.md section 8).
-pub const limits: model.budget.Limits = .{ .max_ctx = 4096, .max_rows = 1 };
+pub const limits: model.budget.Limits = .{ .max_ctx = 4096, .max_rows = model.desc.max_rows };
 
 /// Physical layers.
 pub const n_layer = 24;
@@ -58,6 +58,7 @@ fn layer(idx: u32, pass: u32) model.desc.Block {
     return .of(inkling.Layer(.{
         .dims = dims,
         .attn = if (idx % group == group - 1) .{ .global = .{ .rel_extent = window, .max_ctx = limits.max_ctx } } else .{ .window = window },
+        .max_rows = limits.max_rows,
         .starts_stream = idx % group == 0,
         .res_mix = idx != 0,
         .control = pass > 0,

@@ -14,6 +14,7 @@ from collections import defaultdict
 ap = argparse.ArgumentParser()
 ap.add_argument("db"); ap.add_argument("kernels")
 ap.add_argument("--last", type=int, default=32); ap.add_argument("--top", type=int, default=40)
+ap.add_argument("--rows", type=int, default=1, help="steps of this many token rows (a run of the harness with -Dref-model-rows): a 'token' of the table is then one such step")
 args = ap.parse_args()
 
 ops = {}
@@ -25,7 +26,9 @@ for line in open(args.kernels):
 db = sqlite3.connect(args.db)
 names = dict(db.execute("select id, value from StringIds"))
 big = db.execute("select bytes from CUPTI_ACTIVITY_KIND_MEMCPY where copyKind=2 group by bytes order by count(*) desc, bytes desc limit 1").fetchone()[0]
-copies = db.execute("select start, end from CUPTI_ACTIVITY_KIND_MEMCPY where copyKind=2 and bytes=? order by start", (big,)).fetchall()
+# A step ends on the copy of its logits: one row's are the most frequent
+# copy of a run, a step of several rows copies as many at once.
+copies = db.execute("select start, end from CUPTI_ACTIVITY_KIND_MEMCPY where copyKind=2 and bytes=? order by start", (big * args.rows,)).fetchall()
 last = copies[-args.last - 1:]
 t0, t1 = last[0][1], last[-1][0]
 rows = db.execute("select start, end, shortName from CUPTI_ACTIVITY_KIND_KERNEL where start>=? and start<? order by start", (t0, last[-1][1])).fetchall()

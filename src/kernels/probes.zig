@@ -106,3 +106,47 @@ pub fn BarrierExchange(comptime options: exec.GateOptions) type {
         }
     };
 }
+
+/// Words exchanged between CTAs from one launch to the next, with no barrier
+/// and no fence: what a kernel of the engine does when it reads what the
+/// kernel before it wrote. Launch `launch` of a series queued back to back
+/// reads the words a thread of another CTA wrote in launch `launch - 1`,
+/// compares them, and writes its own; buffers, words and report as in
+/// `BarrierExchange`, the launch standing for the round. A thread reads the
+/// same addresses every other launch.
+pub fn launchExchange(
+    cells: [*]addrspace(.global) u32,
+    report: [*]addrspace(.global) u32,
+    epoch: u32,
+    launch: u32,
+    hop: u32,
+) callconv(.kernel) void {
+    const grid = exec.gridSize();
+    const lanes = @workGroupSize(0);
+    const cta = @workGroupId(0);
+    const self_thread = cta * lanes + @workItemId(0);
+    const side = grid * lanes * abi.exchange.words;
+    var checked: u32 = 0;
+    if (launch != 0) {
+        const wrote = launch - 1;
+        const source = ((cta + 1 + hop % (grid - 1)) % grid) * lanes + @workItemId(0);
+        const from = cells + (wrote & 1) * side + source * abi.exchange.words;
+        inline for (0..abi.exchange.words) |slot| {
+            const found = from[slot];
+            const expected = abi.exchange.word(epoch, wrote, source, slot);
+            checked += 1;
+            if (found != expected) {
+                if (@atomicRmw(u32, &report[abi.exchange.report.mismatches], .Add, 1, .monotonic) == 0) {
+                    report[abi.exchange.report.round] = wrote;
+                    report[abi.exchange.report.reader] = self_thread;
+                    report[abi.exchange.report.source] = source;
+                    report[abi.exchange.report.expected] = expected;
+                    report[abi.exchange.report.found] = found;
+                }
+            }
+        }
+    }
+    const dest = cells + (launch & 1) * side + self_thread * abi.exchange.words;
+    inline for (0..abi.exchange.words) |slot| dest[slot] = abi.exchange.word(epoch, launch, self_thread, slot);
+    _ = @atomicRmw(u32, &report[abi.exchange.report.checked], .Add, checked, .monotonic);
+}

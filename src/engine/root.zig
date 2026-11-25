@@ -226,6 +226,23 @@ pub fn Engine(comptime Model: type) type {
             if (mode.level() == .phases and (try self.readStep()).abort != 0) return error.KernelGaveUp;
         }
 
+        /// Token rows of the steps queued from now on, 1 to the model's
+        /// `max_rows`. Waits for queued work first; the graphs, captured for
+        /// a row count, are captured again on next use.
+        pub fn setRows(self: *Self, rows: u32) Error!void {
+            std.debug.assert(rows >= 1 and rows <= Model.sized_for.max_rows);
+            try self.stream.synchronize();
+            if (rows == self.rows) return;
+            for (&self.graphs) |*slot| {
+                if (slot.*) |exec| release(exec.destroy());
+                slot.* = null;
+            }
+            var step = try self.readStep();
+            step.rows = rows;
+            try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
+            self.rows = rows;
+        }
+
         /// Changes the grid of the sequence kernels. Waits for queued work
         /// first; the graph of the fused plan is captured again on next use.
         pub fn setSequenceGrid(self: *Self, grid: SequenceGrid) Error!void {
@@ -309,6 +326,24 @@ pub fn Engine(comptime Model: type) type {
             try cuda.memory.copyHtoD(self.registers + info.offset, data);
         }
 
+        /// Zeroes every register. A step writes what it reads, so this
+        /// changes no result; it is for comparing the registers of two runs,
+        /// which otherwise keep what earlier steps left where a step writes
+        /// only part of a row. Waits for queued work first.
+        pub fn clearRegisters(self: *Self) Error!void {
+            try self.stream.synchronize();
+            try cuda.memory.memsetD8(self.registers, 0, Model.registers_bytes);
+        }
+
+        /// Writes the first rows of a register, as many as `data` holds.
+        /// Waits for queued work first.
+        pub fn writeRows(self: *Self, comptime name: []const u8, data: []const u8) Error!void {
+            const info = comptime Model.register(name);
+            std.debug.assert(data.len % info.row_bytes == 0 and data.len <= info.row_bytes * Model.sized_for.max_rows);
+            try self.stream.synchronize();
+            try cuda.memory.copyHtoD(self.registers + info.offset, data);
+        }
+
         /// Clears the clock table: what `printClock` shows is what ran since.
         /// Waits for queued work first. Nothing without `-Dclock=true`.
         pub fn resetClock(self: *Self) Error!void {
@@ -368,6 +403,16 @@ pub fn Engine(comptime Model: type) type {
             std.debug.assert(out.len * @sizeOf(f32) == info.row_bytes);
             try self.stream.synchronize();
             try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), self.registers + info.offset);
+        }
+
+        /// Reads the first rows of a register, as many as `out` holds. Waits
+        /// for queued work first.
+        pub fn readRows(self: *Self, comptime name: []const u8, out: []f32) Error!void {
+            const info = comptime Model.register(name);
+            const bytes = std.mem.sliceAsBytes(out);
+            std.debug.assert(bytes.len % info.row_bytes == 0 and bytes.len <= info.row_bytes * Model.sized_for.max_rows);
+            try self.stream.synchronize();
+            try cuda.memory.copyDtoH(bytes, self.registers + info.offset);
         }
 
         /// Reads the whole state arena. Waits for queued work first.

@@ -64,6 +64,9 @@ pub const Attn = union(enum) {
 pub const LayerConfig = struct {
     dims: Dims,
     attn: Attn,
+    /// Token rows a step can process: the model's limit, which sizes the
+    /// rings of the state (`desc.ringCells`, `desc.shiftCells`).
+    max_rows: u32 = 1,
     /// The layer pushes its input on the depth stack and its attention output
     /// starts a new residual stream.
     starts_stream: bool,

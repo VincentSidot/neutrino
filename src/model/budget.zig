@@ -68,11 +68,9 @@ fn kvPositionBytes(heads: u32, head_dim: u32, format: quant.Format) u64 {
 /// Bytes allocated for one state slot.
 pub fn stateBytes(kind: desc.StateKind, limits: Limits) u64 {
     return switch (kind) {
-        // The ring keeps `window` committed positions plus one per row being
-        // written in the current step.
-        .kv_ring => |ring| @as(u64, ring.window + limits.max_rows) * kvPositionBytes(ring.heads, ring.head_dim, limits.kv_format),
+        .kv_ring => |ring| @as(u64, desc.ringCells(ring.window, limits.max_rows)) * kvPositionBytes(ring.heads, ring.head_dim, limits.kv_format),
         .kv_full => |full| @as(u64, limits.max_ctx) * kvPositionBytes(full.heads, full.head_dim, limits.kv_format),
-        .shift => |shift| @as(u64, shift.lags) * shift.channels * @sizeOf(f32),
+        .shift => |shift| @as(u64, desc.shiftCells(shift.lags, limits.max_rows)) * shift.channels * @sizeOf(f32),
         .recurrent => |rec| rec.elems * @sizeOf(f32),
     };
 }

@@ -47,6 +47,11 @@ nodes): a trace's wall time per token is not the engine's. And two traces
 compare only if taken one after the other: kernels nobody touched differ
 by 1 % from one day's trace to the next.
 
+Several rows per step (`-Dmax-rows=4`, section 36): a pass of four rows
+gives, row by row, the bits of four single steps, and costs 27.9 to 28.0 ms,
+2.75 single tokens. The products read their weights once per row (3.2 to
+4 times one row's time for four); the small stages take 1.7 times.
+
 ## Correctness
 
 `tools/check.py` runs the checks below except the perplexity (a recorded
@@ -71,6 +76,11 @@ with `tests/fingerprints.json`.
 - Perplexity on long1 (2047 positions): 4.3287, llama.cpp 4.3302 (default)
   and 4.3290 (fusion off). The engine is as far from the reference as the
   reference's two configurations are from each other.
+- Kernel to kernel (same test): a billion words written by one launch and
+  read by the next from another CTA, no fence, none stale.
+- Four rows per step against single steps (`-Dmax-rows=4
+  -Dref-model-rows=4`, not in `check.py` yet): logits of 1100 positions of
+  long1 and the state, bit for bit.
 - `tools/check.py mutate` breaks the code in five places and wants the
   checks to fail.
 
@@ -94,6 +104,13 @@ Before optimising something: its line in the budget table, an estimate, and
 the cheapest measurement that could refute the estimate, made first.
 
 ## Leads, with what is known
+
+- **A pass of several rows reads its weights once per row.** Two thirds
+  of a pass of four (19.0 of 28.0 ms) are the projections, the experts and
+  the head reading the same weights four times. At 2.75 single tokens a
+  pass, speculation pays only above 76 % of drafts accepted. A product
+  that reads a weight row once for all the rows of the pass is the next
+  thing to try, on one kernel first (section 36).
 
 - **Occupancy of the dense products: closed.** CTAs of 14 warps for
   `attn_dense` and `attn_proj` (three per SM instead of two) change nothing:

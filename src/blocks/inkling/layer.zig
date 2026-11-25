@@ -410,6 +410,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             .global => |full| full.max_ctx,
         };
         const lags = dims.conv_taps - 1;
+        /// Cells of a channel's ring of past inputs.
+        const conv_cells = desc.shiftCells(lags, cfg.max_rows);
         /// Distinct attention inputs. A plain window layer feeds Q, K and V
         /// from one vector; global layers and controlled ones from three.
         const inputs = if (global or cfg.control) 3 else 1;
@@ -462,8 +464,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 alone(each("ffn_moe_situ", dims.top_k * dims.d_ff, null, situ)),
                 experts.quantise_hidden,
                 experts.down_warp,
-                each("ffn_tail", width, null, layerTail),
-            });
+            } ++
+            // With several rows per step, a row's convolution reads the
+            // experts' sum of the rows before it: a stage of its own makes
+            // those sums, and the barrier behind it shows them to every row.
+            (if (cfg.max_rows > 1)
+                [_]desc.Phase{ each("ffn_sum", width, null, expertsSum), each("ffn_tail", width, null, layerEnd) }
+            else
+                [_]desc.Phase{each("ffn_tail", width, null, layerTail)}));
 
         const after_attention: []const desc.Phase =
             mix("ffn", ffn_depth, "ffn_inp", 0, "ffn_res_query", 1, "ffn_in") ++
@@ -1162,11 +1170,21 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// and added in routing order, the short convolution, the residual.
         /// The routing weights are worked out again by each thread.
         fn layerTail(b: anytype, token: u32, idx: u32) void {
+            expertsSum(b, token, idx);
+            layerEnd(b, token, idx);
+        }
+
+        /// The first half of `layerTail`: the experts' rows weighted and added.
+        fn expertsSum(b: anytype, token: u32, idx: u32) void {
             const weights = routing(b, token);
             const rows = b.reg("moe_down", token);
             var acc = rows[idx] * weights[0];
             inline for (1..dims.top_k) |pick| acc += rows[pick * width + idx] * weights[pick];
             b.reg("moe_out", token)[idx] = acc;
+        }
+
+        /// The second half of `layerTail`: the short convolution, the residual.
+        fn layerEnd(b: anytype, token: u32, idx: u32) void {
             _ = convChannel("ffn_post_conv", conv_ffn, "moe_out", "ffn_out", null, b, token, idx);
             layerOut(b, token, idx);
         }
@@ -1231,22 +1249,31 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return each(name, channels, output, impl.body);
         }
 
+        /// The input of channel `idx` of a short convolution `back` positions
+        /// before `pos`, the position of row `token`. That of a row of this
+        /// step is in its register: the rows of a step run side by side, and
+        /// the ring only holds a row's input once that row has stored it.
+        inline fn convPast(comptime source: []const u8, b: anytype, ring: anytype, token: u32, pos: u32, idx: u32, comptime back: u32) f32 {
+            if (cfg.max_rows > 1 and back <= token) return b.reg(source, token - back)[idx];
+            return ring[(pos + conv_cells - back) % conv_cells];
+        }
+
         /// One channel of a short convolution (see `conv`).
         inline fn convChannel(comptime weight: []const u8, comptime offset: u32, comptime source: []const u8, comptime out: []const u8, comptime dynamic: ?[]const u8, b: anytype, token: u32, idx: u32) f32 {
             const pos = b.step().pos + token;
-            const ring = b.state("conv") + (offset + idx) * lags;
+            const ring = b.state("conv") + (offset + idx) * conv_cells;
             const taps = b.tensor(weight) + idx * dims.conv_taps;
             const fresh = b.reg(source, token)[idx];
             // Oldest input first, as the reference does.
             var sum: f32 = 0;
-            inline for (0..lags) |lag| sum = @mulAdd(f32, ring[(pos + lag) % lags], taps[lag], sum);
+            inline for (0..lags) |lag| sum = @mulAdd(f32, convPast(source, b, ring, token, pos, idx, lags - lag), taps[lag], sum);
             sum = @mulAdd(f32, fresh, taps[lags], sum);
             if (dynamic) |register| {
                 const head_taps = b.reg(register, token) + (idx / head_dim) * dims.conv_taps;
                 sum = sum + head_taps[0] * fresh;
-                inline for (1..dims.conv_taps) |lag| sum = sum + head_taps[lag] * ring[(pos + 2 * lags - lag) % lags];
+                inline for (1..dims.conv_taps) |lag| sum = sum + head_taps[lag] * convPast(source, b, ring, token, pos, idx, lag);
             }
-            ring[pos % lags] = fresh;
+            ring[pos % conv_cells] = fresh;
             const value = (fresh + sum) * (if (dynamic != null) dyn_conv_scale else conv_scale);
             b.reg(out, token)[idx] = value;
             return value;
@@ -1403,14 +1430,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         /// The KV cache: one cell per position, K then V, `kv_width` elements
-        /// each. A window layer keeps a ring of `window + 1` cells (the
-        /// window plus the token being written, one token row); a global
-        /// layer keeps every position. Elements are F16, the reference's
+        /// each. A window layer keeps a ring of the window plus a cell per
+        /// token row of a step (`desc.ringCells`); a global layer keeps
+        /// every position. Elements are F16, the reference's
         /// default. Attention reaches the cache only through these two
         /// accessors, so another element format changes only them and the
         /// store.
         const KvElem = f16;
-        const kv_cells = span + 1;
+        const kv_cells = desc.ringCells(span, cfg.max_rows);
 
         /// Keys the query at `pos` sees: itself and up to `span - 1` before.
         /// `@min` with a comptime bound returns the narrowest type that

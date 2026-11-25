@@ -272,3 +272,35 @@ test "grid barrier: without the fence, stale words are read and the test sees th
     }
     try std.testing.expect(wrong != 0);
 }
+
+test "kernel to kernel: words a launch wrote are the ones the next launch reads" {
+    try cuda.init();
+    const device = try cuda.Device.get(0);
+    const context = try cuda.Context.create(device, .{});
+    defer release(context.destroy());
+    const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const function = try rig.module.function("neutrino_exchange_launches");
+
+    for ([_][2]u32{ .{ sms, 32 }, .{ sms, 128 }, .{ 4 * sms, 64 }, .{ sms, 1024 }, .{ 24, 256 } }) |shape| {
+        const launches: u32 = 2000;
+        try cuda.memory.memsetD32(rig.report, 0, exchange.report.len);
+        rig.epoch +%= 0x0101_0101;
+        for (0..launches) |launch| {
+            try cuda.launch(function, .{ .grid = .{ .x = shape[0] }, .block = .{ .x = shape[1] }, .stream = rig.stream }, .{
+                rig.cells, rig.report, rig.epoch, @as(u32, @intCast(launch)), rig.epoch >> 8,
+            });
+        }
+        try rig.stream.synchronize();
+        var seen: [exchange.report.len]u32 = undefined;
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&seen), rig.report);
+        const words = @as(u64, launches - 1) * shape[0] * shape[1] * exchange.words;
+        std.debug.print("  {d} launches of {d} x {d} threads back to back: {d} stale words of {d}; first: launch {d}, thread {d} reading thread {d}\n", .{
+            launches, shape[0], shape[1], seen[exchange.report.mismatches], words, seen[exchange.report.round] + 1, seen[exchange.report.reader], seen[exchange.report.source],
+        });
+        try std.testing.expectEqual(@as(u32, @intCast(words)), seen[exchange.report.checked]);
+        try std.testing.expectEqual(@as(u32, 0), seen[exchange.report.mismatches]);
+    }
+}

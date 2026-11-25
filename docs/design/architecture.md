@@ -2831,3 +2831,77 @@ barrier (none in the code; the experiment of section 30 had some), and the
 compiler, to which the barrier's inline assembly declares no memory
 clobber. The probe is also where the reviews' release/acquire protocol can
 be tried, for its bits and for its cost.
+
+## 36. Step 7: a pass of four rows, exact, and what it costs (2026-11-25)
+
+Lot A in its smallest form (`docs/design/step7.md`): the model built for
+four rows per step (`-Dmax-rows=4`), a step of four rows against four steps
+of one, logits and state compared, both timed. `-Dref-model-rows=4` makes
+the harness replay its prompt that way behind the decode.
+
+**What assumed one row**, found on the way:
+
+- The rings. A window layer's ring is the window plus a cell per row
+  (`desc.ringCells`; the budget already counted it, the block did not). A
+  convolution's ring is its lags plus a cell per row (`desc.shiftCells`):
+  the rows of a step run side by side, one reads the positions before the
+  step while the others store theirs. With one row both keep today's
+  sizes, and the state its recorded bits.
+- The short convolutions read their past from the ring. The input of a
+  row of the same step is not there yet: it is read from that row's
+  register (`convPast`).
+- The fused tail of a layer added the experts' rows and convolved the sum
+  in one stage: a row read the sum of the row before while that row was
+  writing it. With several rows per step it is two stages (`ffn_sum`,
+  `ffn_tail`). The unfused plan has them apart and was right at once.
+
+The last one did not show when the pass was run launch by launch with the
+host waiting behind each (every register row identical to the single
+steps'), and showed in different places from one run to the next when
+queued: a race, not a wrong formula. Before finding it, the suspicion that a
+kernel could read an old copy of what the kernel before wrote was tested
+and refuted: `launchExchange`, 2000 launches back to back, each reading
+what a thread of another CTA wrote in the launch before, no fence, a
+billion words on five grids, none stale (`zig build test-barrier`).
+
+**Exact**: on long1, 275 passes of 4 rows, the logits of the 1100 positions
+are the bits of the single steps and the state behind the last pass is
+identical, three runs out of three; the same on p1 for the unfused plan.
+The build for four rows, run one row at a time, gives the recorded logits
+(`a858ca8021fb5884`); its state has another layout.
+
+**What it costs** (card at rest, 42 to 59 °C, 1899 to 1927 MHz, three
+runs): 27.9 to 28.0 ms for a pass of four rows, 2.75 single tokens of the
+same binary (10.13 to 10.18 ms). Peak 18831 MiB. One trace, the last 8
+passes against the last 32 single steps (`tools/nsys_ops.py --rows 4`):
+
+| post | one row, ms | four rows, ms | times |
+|---|---|---|---|
+| experts (two products) | 2.76 | 9.66 | 3.5 |
+| projections of attention | 2.10 | 6.71 | 3.2 |
+| head | 0.66 | 2.66 | 4.0 |
+| scores and values | 0.61 | 1.84 | 3.0 |
+| levels | 4.11 | 7.14 | 1.7 |
+| step | 10.24 | 28.0 | 2.7 |
+
+The products read their weights once per row: four rows, four times the
+bytes, and they are what the bandwidth bounds. The small stages, which
+wait more than they read, take 1.7 times one row for four. Two thirds of
+the pass (19.0 ms) is weights read once per row.
+
+**What it means.** With drafts accepted with probability `a` each, a pass
+of one sure row and three drafts yields `1 + a + a^2 + a^3` tokens; at
+2.75 single tokens a pass, speculation only pays above `a = 0.76`, the
+drafter's own cost not counted. Other engines report 0.5 on prose and
+0.68 in conversation: as the kernels are, speculation would be slower
+than plain decode there. Lot B comes first, and wider than planned: every
+product that reads weights (the projections and the head, not only the
+experts) should read them once for all the rows of the pass. Estimate, to
+be refuted by doing it on one kernel first: projections and head at about
+one row's cost, experts at 2.3 (the distinct experts of four consecutive
+tokens, `docs/design/step7.md`), the rest as measured: about 18.7 ms,
+1.8 single tokens, break-even near `a = 0.52`.
+
+The build for four rows costs a single step 0.13 ms (10.24 against 10.11
+of kernels in two traces taken one after the other): the tail in two
+stages is 1.26 us more per visit.

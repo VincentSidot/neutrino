@@ -263,6 +263,77 @@ fn registerAt(offset: usize) []const u8 {
     return name;
 }
 
+/// Hashes row `row` of every register of the arena `registers` into `out`.
+fn hashRegisterRows(registers: []const u8, row: usize, out: []u64) void {
+    inline for (layout.model_bound.model.registers, 0..) |reg, index| {
+        const info = comptime layout.register(reg.name);
+        out[index] = std.hash.Wyhash.hash(0, registers[info.offset + row * info.row_bytes ..][0..info.row_bytes]);
+    }
+}
+
+/// Where a pass of several rows first leaves the single steps. The first
+/// positions are run launch by launch, one per step, then as the rows of one
+/// pass: behind each launch, every row of every register is set against
+/// what the single step of that position held behind the same launch. Both
+/// start from zeroed registers, since a launch may write part of a row only.
+/// Prints the first launch where a row differs, with the rows and the
+/// registers. Leaves the engine reset, one row per step.
+fn locateRowDifference(gpa: std.mem.Allocator, gpu: anytype, comptime level: runtime.Level, pass_tokens: []const u32, registers: []u8) !void {
+    const launches = comptime layout.launches(level);
+    const names = comptime blk: {
+        var out: [launches.len][]const u8 = undefined;
+        for (launches, 0..) |launch, index| out[index] = layout.kernels[launch.kernel].name;
+        break :blk out;
+    };
+    const visits = comptime blk: {
+        var out: [launches.len]usize = undefined;
+        for (launches, 0..) |launch, index| out[index] = launch.visit;
+        break :blk out;
+    };
+    const count = layout.model_bound.model.registers.len;
+    const rows = pass_tokens.len;
+    const single = try gpa.alloc(u64, rows * launches.len * count);
+    defer gpa.free(single);
+    var now: [count]u64 = undefined;
+
+    try gpu.setRows(1);
+    try gpu.reset();
+    for (0..rows) |row| {
+        try gpu.clearRegisters();
+        try gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[row..][0..1]));
+        for (0..launches.len) |index| {
+            try gpu.enqueuePart(level, index, 1);
+            try gpu.wait();
+            try cuda.memory.copyDtoH(registers, gpu.registers);
+            hashRegisterRows(registers, 0, single[(row * launches.len + index) * count ..][0..count]);
+        }
+    }
+    try gpu.setRows(@intCast(rows));
+    try gpu.reset();
+    try gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens));
+    var found = false;
+    for (0..launches.len) |index| {
+        try gpu.enqueuePart(level, index, 1);
+        try gpu.wait();
+        try cuda.memory.copyDtoH(registers, gpu.registers);
+        for (0..rows) |row| {
+            hashRegisterRows(registers, row, &now);
+            inline for (layout.model_bound.model.registers, 0..) |reg, which| {
+                if (now[which] != single[(row * launches.len + index) * count + which]) {
+                    std.debug.print("  a pass of {d} rows leaves the single steps at launch {d} of {d}, {s} (visit {d}): row {d} of register {s}\n", .{
+                        rows, index, launches.len, names[index], visits[index], row, reg.name,
+                    });
+                    found = true;
+                }
+            }
+        }
+        if (found) break;
+    }
+    if (!found) std.debug.print("  a pass of {d} rows: behind every launch, every register row is the one of the single step of its position\n", .{rows});
+    try gpu.setRows(1);
+    try gpu.reset();
+}
+
 /// Agreement of all the tensors of one name, over visits and positions.
 const Agreement = struct {
     compared: u32 = 0,
@@ -383,6 +454,12 @@ test "against the reference: every tensor, every visit, every position; then the
     var decode_end: std.Io.Timestamp = undefined;
     var launch_ns: u64 = 0;
     var wait_ns: u64 = 0;
+    var steady_ms: f64 = 0;
+    var tail_ms: f64 = 0;
+    // With several rows per step asked for: what each position's logits
+    // hash to in single steps, to set the rows of a pass against.
+    const single_hashes = if (harness.rows > 1) try gpa.alloc(u64, @min(tokens.len, harness.positions)) else &.{};
+    defer if (harness.rows > 1) gpa.free(single_hashes);
     const device_registers = if (run_gpu) try gpa.alloc(u8, layout.registers_bytes) else &.{};
     defer if (run_gpu) gpa.free(device_registers);
     const device_state = if (run_gpu) try gpa.alloc(u8, layout.state_bytes) else &.{};
@@ -436,6 +513,7 @@ test "against the reference: every tensor, every visit, every position; then the
             // Every position, not only those the dump has logits for: on a
             // long prompt it has none, and the fingerprint hashed nothing.
             output_hash.update(std.mem.sliceAsBytes(device_logits));
+            if (harness.rows > 1) single_hashes[position] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(device_logits));
             if (position % 256 == 255) std.debug.print("  position {d} done\n", .{position});
             continue;
         }
@@ -579,6 +657,8 @@ test "against the reference: every tensor, every visit, every position; then the
             const tail_us = @as(f64, @floatFromInt(tail_start.durationTo(decode_end).toNanoseconds())) / 1e3 / clock_tokens;
             const launch_us = @as(f64, @floatFromInt(launch_ns)) / 1e3 / steady;
             const wait_us = @as(f64, @floatFromInt(wait_ns)) / 1e3 / steady;
+            steady_ms = steady_us / 1e3;
+            tail_ms = tail_us / 1e3;
             std.debug.print("  after the first step: {d:.3} ms per token; the last {d} tokens: {d:.3} ms per token\n", .{
                 steady_us / 1e3, clock_tokens, tail_us / 1e3,
             });
@@ -598,6 +678,69 @@ test "against the reference: every tensor, every visit, every position; then the
         break :blk std.hash.Wyhash.hash(0, device_state);
     };
     std.debug.print("  fingerprint: outputs {x:0>16}, state {x:0>16}\n", .{ output_hash.final(), state_hash });
+
+    // Several rows per step: the same tokens again from an empty state,
+    // `rows` at a time, each row reading the rows before it in its pass.
+    // Row by row the logits must be the bits of the single steps, and so
+    // must the state behind the last pass. Timed the same way as the decode.
+    if (harness.rows > 1 and run_gpu and !run_twin) {
+        comptime if (harness.rows > layout.sized_for.max_rows) @compileError("the model is built for fewer rows per step: add -Dmax-rows");
+        const rows: u32 = harness.rows;
+        const passes = decode_tokens / rows;
+        const tail_passes: u32 = @max(1, clock_tokens / rows);
+        const vocab = device_logits.len;
+        const pass_logits = try gpa.alloc(f32, rows * vocab);
+        defer gpa.free(pass_logits);
+        var pass_tokens: [harness.rows]u32 = undefined;
+        var differing: u32 = 0;
+        var first_differing: u32 = 0;
+        var pass_steady: std.Io.Timestamp = undefined;
+        var pass_tail: std.Io.Timestamp = undefined;
+        var pass_end: std.Io.Timestamp = undefined;
+        try gpu.reset();
+        try gpu.setRows(rows);
+        for (0..passes) |pass| {
+            for (&pass_tokens, 0..) |*slot, row| slot.* = @intCast(tokens[pass * rows + row]);
+            if (pass == 1) pass_steady = std.Io.Timestamp.now(io, .awake);
+            if (pass + tail_passes == passes) pass_tail = std.Io.Timestamp.now(io, .awake);
+            try gpu.writeRows("tokens", std.mem.sliceAsBytes(&pass_tokens));
+            try gpu.enqueue(if (harness.fused) .phases_graph else .ops_graph);
+            try gpu.readRows("logits", pass_logits);
+            for (0..rows) |row| {
+                const position: u32 = @intCast(pass * rows + row);
+                if (std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pass_logits[row * vocab ..][0..vocab])) != single_hashes[position]) {
+                    if (differing == 0) first_differing = position;
+                    differing += 1;
+                }
+            }
+            pass_end = std.Io.Timestamp.now(io, .awake);
+        }
+        if ((try gpu.readStep()).abort != 0) return error.KernelGaveUp;
+        try gpu.readState(device_state);
+        // Only when the passes stop where the single steps did.
+        const state_compared = passes * rows == decode_tokens;
+        const state_same = std.hash.Wyhash.hash(0, device_state) == state_hash;
+        if (differing == 0) {
+            std.debug.print("  {d} rows per step, {d} passes: the logits of {d} positions are the bits of the single steps", .{ rows, passes, passes * rows });
+        } else {
+            std.debug.print("  {d} rows per step, {d} passes: THE LOGITS OF {d} POSITIONS OF {d} DIFFER from the single steps, first at position {d}", .{ rows, passes, differing, passes * rows, first_differing });
+        }
+        std.debug.print("; the state {s}\n", .{if (!state_compared) "not compared (the passes stop earlier)" else if (state_same) "identical" else "DIFFERS"});
+        if (passes > 2 * tail_passes and steady_ms != 0) {
+            const pass_ms = @as(f64, @floatFromInt(pass_steady.durationTo(pass_end).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(passes - 1));
+            const pass_tail_ms = @as(f64, @floatFromInt(pass_tail.durationTo(pass_end).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(tail_passes));
+            std.debug.print("  a pass of {d} rows: {d:.3} ms after the first pass, {d:.2} single tokens; the last {d} passes: {d:.3} ms, {d:.2} single tokens\n", .{
+                rows, pass_ms, pass_ms / steady_ms, tail_passes, pass_tail_ms, pass_tail_ms / tail_ms,
+            });
+        }
+        try gpu.setRows(1);
+        try gpu.reset();
+        if (differing != 0) {
+            for (&pass_tokens, 0..) |*slot, row| slot.* = @intCast(tokens[row]);
+            try locateRowDifference(gpa, &gpu, if (harness.fused) .phases else .ops, &pass_tokens, device_registers);
+        }
+        if (differing != 0 or (state_compared and !state_same)) return error.RowsDiffer;
+    }
 
     if (harness.edges and run_twin) {
         const token_id: u32 = @intCast(tokens[0]);

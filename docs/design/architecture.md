@@ -3269,3 +3269,62 @@ the order they will be tested):
 Not understood: the two traces of the one-round build give `gate_up` at
 32.45 and 33.82 and `attn_proj` at 13.63 and 14.02, where the build before
 gives the same figures twice.
+
+## 43. Step 7: the two hypotheses of section 42, tested (2026-11-26)
+
+Medians of traces taken one after the other, a desktop at work on the
+card (`tools/trace_medians.py`); build for four rows, CTAs of 64 threads
+for the sequences.
+
+**Operands staged in one wave: confirmed.** The machine code of the
+four-sum `attn_dense` staged its four operands in four blocks one behind
+the other, each a 128-bit load from the registers and its store to the
+scratch memory: four trips for a staging lane. `moe.stageOperands` loads a
+lane's piece of every operand, a fence behind the loads, then stores them.
+The default build's kernels are not touched (`tools/ptx_same.py`); passes
+of four rows are still the bits of the single steps.
+
+| us per launch | one row before | after | a pass of four rows before | after |
+|---|---|---|---|---|
+| `attn_dense` | 28.80 | 29.15 | 38.56 | 36.67 |
+| `attn_proj` | 14.98 | 15.23 | 27.36 | 26.40 |
+| `head_logits` | 658.6 | 659.1 | 819.9 | 750.2 |
+
+0.21 ms less on a pass of four; a single step of this build 0.03 ms more
+(it copies the operands of rows it does not have). The head serves four
+tokens for 1.14 times one.
+
+**The sharing table and the expert in one read: a small part.** The shared
+`gate_up` rewritten (`zig-out/bench/experts_shared_reads_v2.patch`): an
+entry of the table holds the four picks and the expert on one cache line,
+read as two 128-bit loads issued together; every row's operand staged in
+one wave without asking the table first; the row product sub-block by
+sub-block. 48 to 64 registers, two CTAs per SM. Exact.
+
+| `ffn_moe_gate_up_scaled`, us per launch | one row | a pass of four rows |
+|---|---|---|
+| one warp per (row, pick, weight row) | 33.3 | 116.5 |
+| shared, first version (section 41) | 43.1 | 138.3 |
+| shared, rewritten | 40.9 | 131.5 |
+
+Two microseconds on one row, seven on four: the longer chain of loads was
+there and was not the main thing. Still slower than not sharing.
+
+**What is left, not tested.**
+
+- Two CTAs per SM instead of three is worth 10 % on the unshared kernel
+  (section 42): 33.3 becomes 36.6, not 40.9.
+- In a pass, 42 % of the CTAs belong to a (row, pick) whose expert another
+  row reads. They stage four operands, pass their barrier, read the table
+  and leave: a trip to memory and a barrier each, in a slot of an SM that
+  holds two CTAs. Asking the table before staging would spare them that
+  and cost the others a trip.
+- Underneath both: a CTA of a staged product does its trips to memory one
+  after the other. It stages its operand (a trip), passes its barrier,
+  and only then asks for the expert's index (a trip), the weights (a
+  trip), the scale table (a trip). None of the last three needs the
+  operand. If each thread asked for its weights before the barrier, the
+  staging would travel at the same time as the weights instead of in front
+  of them, in every staged product, the single step's included (they are
+  at 59 to 79 % of the bandwidth). The runner has no place for it today:
+  `prepare`, the barrier, then `part`.

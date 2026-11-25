@@ -69,6 +69,40 @@ pub inline fn stageOperandAt(x: anytype, comptime at: usize, words: anytype, sca
     }
 }
 
+/// `stageOperand` for the `count` operands of a step of several token rows,
+/// one behind the other in the scratch memory (`bytes` apart): a lane loads
+/// its piece of every operand before it stores any. One after the other,
+/// each operand was a trip to memory of its own for the lane, the load of
+/// the next one issued when the store of the one before had its value (SASS
+/// of the four-sum `attn_dense`, architecture.md section 43). The operands
+/// of rows the step does not have are copied too: they are in the
+/// registers, the rows' products do not read them, and a test in front of
+/// each load would put the trips back one behind the other.
+pub inline fn stageOperands(x: anytype, comptime count: u32, comptime bytes: usize, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
+    const act_words = quant.act.words;
+    comptime std.debug.assert(subs % 4 == 0 and act_words % 4 == 0);
+    const space = comptime @typeInfo(@TypeOf(words[0])).pointer.attrs.@"addrspace" orelse .generic;
+    const Piece = @Vector(4, u32);
+    const word_pieces = subs * act_words / 4;
+    const scale_pieces = subs / 4;
+    var index = x.lane;
+    while (index < word_pieces + 2 * scale_pieces) : (index += x.lanes) {
+        var pieces: [count]Piece = undefined;
+        inline for (0..count) |which| {
+            const address = if (index < word_pieces)
+                @intFromPtr(words[which]) + @as(usize, index) * @sizeOf(Piece)
+            else if (index < word_pieces + scale_pieces)
+                @intFromPtr(scales[which]) + @as(usize, index - word_pieces) * @sizeOf(Piece)
+            else
+                @intFromPtr(sums[which]) + @as(usize, index - word_pieces - scale_pieces) * @sizeOf(Piece);
+            const piece: *align(16) addrspace(space) const Piece = @ptrFromInt(address);
+            pieces[which] = piece.*;
+        }
+        quant.float.loadsIssued();
+        inline for (0..count) |which| x.staged(Piece, which * bytes)[index] = pieces[which];
+    }
+}
+
 /// Formats the expert kernels are planned for: NVFP4 as shipped, and what the
 /// GGUF requantises the last layers to.
 pub const formats: []const quant.Format = &.{ .nvfp4, .q5_k, .q4_k, .iq4_xs, .q5_0, .iq4_nl };

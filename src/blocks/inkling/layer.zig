@@ -261,10 +261,15 @@ fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u3
             return padded;
         }
         fn prepare(x: anytype, b: anytype, _: u32) void {
-            const live = b.step().rows;
+            var words: [max_rows]@TypeOf(entryAs(u32, b, operand.words, 0, entry)) = undefined;
+            var scales: [max_rows]@TypeOf(b.regEntry(operand.scales, 0, entry)) = undefined;
+            var sums: [max_rows]@TypeOf(entryAs(i32, b, operand.sums, 0, entry)) = undefined;
             inline for (0..max_rows) |token| {
-                if (token < live) moe.stageOperandAt(x, token * staged_bytes, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), subs);
+                words[token] = entryAs(u32, b, operand.words, token, entry);
+                scales[token] = b.regEntry(operand.scales, token, entry);
+                sums[token] = entryAs(i32, b, operand.sums, token, entry);
             }
+            moe.stageOperands(x, max_rows, staged_bytes, words, scales, sums, subs);
         }
         fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
             var sums: @Vector(4, f32) = @splat(0);
@@ -404,10 +409,15 @@ fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime elem
             inline for (set, 0..) |dense, which| {
                 if (first >= starts[which] and first < starts[which + 1]) entry = dense.entry;
             }
-            const live = b.step().rows;
+            var words: [max_rows]@TypeOf(entryAs(u32, b, operand.words, 0, entry)) = undefined;
+            var scales: [max_rows]@TypeOf(b.regEntry(operand.scales, 0, entry)) = undefined;
+            var sums: [max_rows]@TypeOf(entryAs(i32, b, operand.sums, 0, entry)) = undefined;
             inline for (0..max_rows) |token| {
-                if (token < live) moe.stageOperandAt(x, token * staged, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), subs);
+                words[token] = entryAs(u32, b, operand.words, token, entry);
+                scales[token] = b.regEntry(operand.scales, token, entry);
+                sums[token] = entryAs(i32, b, operand.sums, token, entry);
             }
+            moe.stageOperands(x, max_rows, staged, words, scales, sums, subs);
         }
         fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
             var out: @Vector(4, f32) = @splat(0);

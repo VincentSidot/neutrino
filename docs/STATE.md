@@ -50,10 +50,10 @@ by 1 % from one day's trace to the next.
 Several rows per step (`-Dmax-rows=4`, sections 36, 37 and 40): a pass
 gives, row by row, the bits of single steps. The attention projections and
 the head read their weights once for all the rows of a pass; the experts
-still read theirs once per row. A pass costs about 1.40 single tokens for
-2 rows, 1.77 for 3, 2.20 for 4 (a desktop at work on the card: to be taken
-again at rest; 1.44, 1.93 and 2.39 at rest before the head and the output
-projection were done).
+still read theirs once per row. A pass cost about 1.40 single tokens for
+2 rows, 1.77 for 3, 2.20 for 4 (a desktop at work on the card) before two
+changes worth 0.64 ms on a pass of four (sections 42 and 43); to be taken
+again at rest.
 
 The transaction of speculative decoding runs with stand-in drafts
 (section 38): rows kept up to the first wrong draft, the next pass writing
@@ -129,13 +129,16 @@ the cheapest measurement that could refute the estimate, made first.
 
 - **A row more in a pass costs 0.4 single token**, more than half of it
   the experts, which read their weights once per row and per pick. Reading
-  each distinct expert of a pass once was tried on `gate_up` and was
-  slower: 138 us against 117 on a pass of four rows, 43 against 34 on one
-  row (medians; section 42 corrects section 41's means). Suspected, to be
-  tested in this order: a chain of loads one longer (the sharing table
-  read before the expert's index), two CTAs per SM instead of three (10 %
-  measured), operands staged one trip after the other. The code is a
-  patch in `zig-out/bench/`.
+  each distinct expert of a pass once is slower as built: 131.5 us against
+  116.5 on a pass of four rows, 40.9 against 33.3 on one row (medians;
+  sections 41 to 43; two patches in `zig-out/bench/`). Tested and not the
+  main cause: the table read before the expert's index (7 us of it). Left:
+  two CTAs per SM instead of three (10 %), and the CTAs of rows whose
+  expert another row reads, which stage and leave.
+- **A staged product does its trips to memory one after the other**: the
+  operand staged, a barrier, then the expert's index, the weights, the
+  scale table. The weights could be asked for before the barrier, in every
+  staged product, the single step's included. Not tried (section 43).
 - **Registers.** `tools/kernels.py pressure` shows what a kernel keeps
   alive and where. A loop over rounds that a kernel alone on its grid
   never repeats is gone (`one_round`): the four-sum `attn_dense` holds two

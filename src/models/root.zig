@@ -6,6 +6,12 @@ const std = @import("std");
 /// Inkling 2 Mini, the first target.
 pub const inkling2_mini = @import("inkling2_mini.zig");
 
+/// Qwen4-35B-A3B, the second target (`qwen4exp`).
+pub const qwen4_35b_a3b = @import("qwen4_35b_a3b.zig");
+
+/// The embedding and first layer (`blk.0`) of Qwen4-35B-A3B.
+pub const qwen4_first_layer = @import("qwen4_first_layer.zig");
+
 /// The toy model that proves and measures the engine.
 pub const toy = @import("toy.zig");
 
@@ -23,7 +29,7 @@ pub const EdgeRun = struct {
 };
 
 /// Build-target names recognised by `ByName`.
-pub const target_names: []const []const u8 = &.{ "toy", "expert_probe", "inkling_first_layer", "inkling2_mini" };
+pub const target_names: []const []const u8 = &.{ "toy", "expert_probe", "inkling_first_layer", "inkling2_mini", "qwen4_first_layer", "qwen4_35b_a3b" };
 
 /// Looks up a model module by its build-target name (`-Dtarget-model=...`).
 pub fn ByName(comptime name: []const u8) type {
@@ -31,6 +37,8 @@ pub fn ByName(comptime name: []const u8) type {
     if (std.mem.eql(u8, name, "expert_probe")) return expert_probe;
     if (std.mem.eql(u8, name, "inkling_first_layer")) return inkling_first_layer;
     if (std.mem.eql(u8, name, "inkling2_mini")) return inkling2_mini;
+    if (std.mem.eql(u8, name, "qwen4_first_layer")) return qwen4_first_layer;
+    if (std.mem.eql(u8, name, "qwen4_35b_a3b")) return qwen4_35b_a3b;
     @compileError("unknown model target '" ++ name ++ "'");
 }
 
@@ -43,5 +51,7 @@ test {
     _ = inkling_first_layer;
     _ = expert_probe;
     _ = inkling2_mini;
+    _ = qwen4_first_layer;
+    _ = qwen4_35b_a3b;
     _ = toy;
 }

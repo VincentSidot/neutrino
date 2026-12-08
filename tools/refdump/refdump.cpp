@@ -72,12 +72,14 @@ struct Options {
     bool nll = false;          // decode mode: nll.bin and the perplexity
     std::string header_sha256;
     int threads = 16;
+    bool lazy = false;
+    std::vector<std::string> cpu_tensors;
 };
 
 const char * usage =
     "usage: refdump --model F --tokens FILE --out DIR --backend cuda|cpu --mode decode|batch\n"
     "               --taps none|layers|named|all [--slots a,b,c] --n-ctx N --logits-last K\n"
-    "               --header-sha256 HEX [--threads N] [--nll]\n";
+    "               --header-sha256 HEX [--threads N] [--nll] [--lazy] [--cpu-tensor REGEX]\n";
 
 Options parse_args(int argc, char ** argv) {
     Options o;
@@ -145,6 +147,10 @@ Options parse_args(int argc, char ** argv) {
             o.header_sha256 = need(i);
         } else if (a == "--threads") {
             o.threads = std::atoi(need(i).c_str());
+        } else if (a == "--lazy") {
+            o.lazy = true;
+        } else if (a == "--cpu-tensor") {
+            o.cpu_tensors.push_back(need(i));
         } else if (a == "-h" || a == "--help") {
             std::fputs(usage, stdout);
             std::exit(0);
@@ -280,7 +286,8 @@ struct Dumper {
     // copy named "<backend>#token_embd.weight#<n>".
     static bool is_embd(const ggml_tensor * t) {
         return t->op == GGML_OP_GET_ROWS && t->src[0] != nullptr &&
-               std::strstr(t->src[0]->name, "token_embd.weight") != nullptr;
+               std::strstr(t->src[0]->name, "token_embd.weight") != nullptr &&
+               std::strstr(t->src[0]->name, "per_layer_token_embd.weight") == nullptr;
     }
 
     bool want(const ggml_tensor * t, std::string & name, int32_t & slot) const {
@@ -297,7 +304,7 @@ struct Dumper {
                 return false;
             case Taps::layers:
                 // exact names only: "l_out-5 (view)" and the like are derived views
-                return (base == "l_out" && slot >= 0 && name.find(" (") == std::string::npos) ||
+                return ((base == "l_out" || base == "l_last") && slot >= 0 && name.find(" (") == std::string::npos) ||
                        name == "result_norm" || name == "result_output";
             case Taps::named: {
                 const bool real = !name.empty() && name.rfind("node_", 0) != 0 && name.find(" (") == std::string::npos;
@@ -515,13 +522,20 @@ int main(int argc, char ** argv) {
     }
     devices.push_back(nullptr);
 
+    std::vector<llama_model_tensor_buft_override> overrides;
+    for (const auto & pat : o.cpu_tensors) {
+        overrides.push_back({ pat.c_str(), ggml_backend_cpu_buffer_type() });
+    }
+    overrides.push_back({ nullptr, nullptr });
+
     llama_model_params mp = llama_model_default_params();
     mp.devices = devices.data();
+    mp.tensor_buft_overrides = o.cpu_tensors.empty() ? nullptr : overrides.data();
     mp.n_gpu_layers = o.backend == "cuda" ? -1 : 0;  // -1: every layer on the GPU
     mp.split_mode = LLAMA_SPLIT_MODE_NONE;
     mp.main_gpu = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
-    mp.lazy_mode = LLAMA_LAZY_MODE_OFF;
+    mp.lazy_mode = o.lazy ? LLAMA_LAZY_MODE_ON : LLAMA_LAZY_MODE_OFF;
     mp.use_extra_bufts = true;  // llama.cpp's default (CPU weight repacking)
 
     const auto t_load0 = std::chrono::steady_clock::now();

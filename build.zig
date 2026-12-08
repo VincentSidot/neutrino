@@ -104,6 +104,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "expert_probe", .parts = 1 },
         .{ .name = "inkling_first_layer", .parts = 1 },
         .{ .name = "inkling2_mini", .parts = 8, .alias = "inkling" },
+        .{ .name = "qwen4_first_layer", .parts = 1 },
+        .{ .name = "qwen4_35b_a3b", .parts = 2, .alias = "qwen4" },
     };
     var ptx_of: [kernel_sets.len]std.Build.LazyPath = undefined;
     var images_of: [kernel_sets.len][]const std.Build.LazyPath = undefined;
@@ -171,11 +173,13 @@ pub fn build(b: *std.Build) void {
         }
         images_of[idx] = images;
     }
-    if (!selected_found) std.debug.panic("unknown -Dtarget-model='{s}' (expected one of: toy, expert_probe, inkling_first_layer, inkling2_mini)", .{target_model});
+    if (!selected_found) std.debug.panic("unknown -Dtarget-model='{s}' (expected one of: toy, expert_probe, inkling_first_layer, inkling2_mini, qwen4_first_layer, qwen4_35b_a3b)", .{target_model});
     const ptx_toy = ptx_of[0];
     const ptx_expert_probe = ptx_of[1];
     const images_first_layer = images_of[2];
     const images_model = images_of[3];
+    const images_qwen4_first_layer = images_of[4];
+    const images_qwen4_model = images_of[5];
 
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
@@ -376,14 +380,17 @@ pub fn build(b: *std.Build) void {
     // (17 GiB of weights, minutes of CPU twin).
     const Harness = struct { name: []const u8, step: []const u8, about: []const u8, model: []const u8, images: []const std.Build.LazyPath, in_test_ref: bool };
     for ([_]Harness{
-        .{ .name = "ref-layer", .step = "test-layer", .about = "First layer against the reference dumps (GPU)", .model = "inkling_first_layer", .images = images_first_layer, .in_test_ref = true },
-        .{ .name = "ref-model", .step = "test-inkling", .about = "Whole model against the reference dumps (GPU, 17.5 GiB)", .model = "inkling2_mini", .images = images_model, .in_test_ref = false },
+        .{ .name = "ref-layer", .step = "test-layer", .about = "Inkling first layer against the reference dumps (GPU)", .model = "inkling_first_layer", .images = images_first_layer, .in_test_ref = true },
+        .{ .name = "ref-model", .step = "test-inkling", .about = "Whole Inkling model against the reference dumps (GPU, 17.5 GiB)", .model = "inkling2_mini", .images = images_model, .in_test_ref = false },
+        .{ .name = "qwen4-layer", .step = "test-qwen4-layer", .about = "Qwen4 first layer (blk.0) against the reference dumps", .model = "qwen4_first_layer", .images = images_qwen4_first_layer, .in_test_ref = false },
+        .{ .name = "qwen4-model", .step = "test-qwen4", .about = "Whole Qwen4-35B-A3B model against the reference dumps", .model = "qwen4_35b_a3b", .images = images_qwen4_model, .in_test_ref = false },
     }) |harness| {
         const harness_options = b.addOptions();
         harness_options.addOption([]const u8, "model", harness.model);
         harness_options.addOption(bool, "gpu", b.option(bool, b.fmt("{s}-gpu", .{harness.name}), "Run the GPU part of the harness") orelse true);
         harness_options.addOption(u32, "positions", b.option(u32, b.fmt("{s}-positions", .{harness.name}), "Positions of the prompt to run") orelse 8);
         harness_options.addOption([]const u8, "prompt", b.option([]const u8, b.fmt("{s}-prompt", .{harness.name}), "Reference prompt to run (p1 to p4, long1)") orelse "p1");
+        harness_options.addOption([]const u8, "ref_kind", b.option([]const u8, b.fmt("{s}-ref-kind", .{harness.name}), "Reference dump subdirectory (cuda_unfused, cuda, cpu)") orelse "cuda_unfused");
         harness_options.addOption(bool, "profile", b.option(bool, b.fmt("{s}-profile", .{harness.name}), "Time every operation of a token step on the GPU") orelse false);
         harness_options.addOption(u32, "profile_context", b.option(u32, b.fmt("{s}-profile-context", .{harness.name}), "Position at which operations are timed") orelse 1024);
         harness_options.addOption(bool, "edges", b.option(bool, b.fmt("{s}-edges", .{harness.name}), "Also run a few tokens around the positions where the window fills, the ring wraps and the context ends") orelse false);

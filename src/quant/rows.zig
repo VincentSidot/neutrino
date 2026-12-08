@@ -66,12 +66,10 @@ pub inline fn rowPart(comptime layout: quant.DeviceLayout, row: anytype, comptim
             .verbatim => unreachable,
         };
     }
-    // Every lane has a first sub-block: no test around it (see `nvfp4.rowPart`).
-    comptime std.debug.assert(sub_blocks >= row_lanes);
     var acc: f32 = 0;
     inline for (0..most) |turn| {
         const sub = first + turn;
-        if (turn == 0 or sub < end) {
+        if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
             acc = @mulAdd(f32, @floatFromInt(act.subSum(weights[turn], acts + sub * act.words)), weight_scales[turn] * act_scales[sub], acc);
             if (layout == .i8a32_rows) {
                 const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];
@@ -130,12 +128,10 @@ pub inline fn rowUse(comptime layout: quant.DeviceLayout, row: anytype, comptime
     const first = member * sub_blocks / row_lanes;
     const end = (member + 1) * sub_blocks / row_lanes;
     const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
-    // Every lane has a first sub-block: no test around it (see `nvfp4.rowPart`).
-    comptime std.debug.assert(sub_blocks >= row_lanes);
     var acc: f32 = 0;
     inline for (0..most) |turn| {
         const sub = first + turn;
-        if (turn == 0 or sub < end) {
+        if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
             acc = @mulAdd(f32, @floatFromInt(act.subSum(share.weights[turn], acts + sub * act.words)), share.scales[turn] * act_scales[sub], acc);
             if (layout == .i8a32_rows) {
                 const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];

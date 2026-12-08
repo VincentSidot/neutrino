@@ -138,3 +138,65 @@ test "log is within a few ulps of the exact function" {
     try std.testing.expect(worst < 3.0);
     try std.testing.expectEqual(@as(f32, 0), log(1.0));
 }
+
+/// Simultaneous sine and cosine of `x` (radians) with one IEEE-754 definition
+/// for host and device. Range reduction uses `f64` so RoPE angles up to huge
+/// context positions keep full f32 accuracy.
+pub const SinCos = struct { sin: f32, cos: f32 };
+
+/// Computes `{ sin(x), cos(x) }` for finite `x` (`|x| < 1e9`).
+pub inline fn sinCos(x: f32) SinCos {
+    const inv_half_pi: f64 = 2.0 / std.math.pi;
+    const half_pi: f64 = std.math.pi * 0.5;
+    const x64: f64 = x;
+    const k_f64 = @floor(@mulAdd(f64, x64, inv_half_pi, 0.5));
+    const quad_idx: i64 = @intFromFloat(k_f64);
+    const rem: f32 = @floatCast(@mulAdd(f64, -k_f64, half_pi, x64));
+    const sqr = rem * rem;
+
+    // Minimax / Taylor polynomials on [-pi/4, pi/4] (exact to ~1 ULP in f32).
+    var s_poly: f32 = 2.755731922e-6;
+    s_poly = @mulAdd(f32, s_poly, sqr, -1.984126984e-4);
+    s_poly = @mulAdd(f32, s_poly, sqr, 8.333333333e-3);
+    s_poly = @mulAdd(f32, s_poly, sqr, -1.666666667e-1);
+    const sin_r = @mulAdd(f32, s_poly * sqr, rem, rem);
+
+    var c_poly: f32 = -2.755731922e-7;
+    c_poly = @mulAdd(f32, c_poly, sqr, 2.480158730e-5);
+    c_poly = @mulAdd(f32, c_poly, sqr, -1.388888889e-3);
+    c_poly = @mulAdd(f32, c_poly, sqr, 4.166666667e-2);
+    const cos_r = @mulAdd(f32, c_poly * sqr, sqr, @mulAdd(f32, -0.5, sqr, 1.0));
+
+    const quad: u2 = @truncate(@as(u64, @bitCast(quad_idx)));
+    return switch (quad) {
+        0 => .{ .sin = sin_r, .cos = cos_r },
+        1 => .{ .sin = cos_r, .cos = -sin_r },
+        2 => .{ .sin = -sin_r, .cos = -cos_r },
+        3 => .{ .sin = -cos_r, .cos = sin_r },
+    };
+}
+
+test "sinCos is within a few ulps across small and large RoPE angles" {
+    var worst_sin: f64 = 0;
+    var worst_cos: f64 = 0;
+    const ranges = [_]struct { start: f32, end: f32, step: f32 }{
+        .{ .start = -20.0, .end = 20.0, .step = 0.0137 },
+        .{ .start = 0.0, .end = 100_000.0, .step = 37.123 },
+    };
+    for (ranges) |range| {
+        var x = range.start;
+        while (x < range.end) : (x += range.step) {
+            const got = sinCos(x);
+            const wide: f64 = x;
+            const want_s = @sin(wide);
+            const want_c = @cos(wide);
+            worst_sin = @max(worst_sin, @abs(@as(f64, got.sin) - want_s));
+            worst_cos = @max(worst_cos, @abs(@as(f64, got.cos) - want_c));
+        }
+    }
+    try std.testing.expect(worst_sin < 5e-7);
+    try std.testing.expect(worst_cos < 5e-7);
+    const zero = sinCos(0.0);
+    try std.testing.expectEqual(@as(f32, 0.0), zero.sin);
+    try std.testing.expectEqual(@as(f32, 1.0), zero.cos);
+}

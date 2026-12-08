@@ -5,10 +5,15 @@ generic across architectures while tackling a modern hybrid-attention MoE with
 Hyper-Connections and an offloaded Per-Layer N-Gram Embedding table (PLE /
 Engram).
 
-> Status: **GGUF downloaded and inspected (2026-12-08).** Facts marked `[gguf]`
-> were read directly from the downloaded Unsloth `UD-IQ4_XS` shards with
-> `tools/gguf_list.py --meta`. Exact operator equations remain to be verified
-> against the updated local `llama.cpp` source (`qwen4exp`).
+> Status: **Level-0 end-to-end validated on RTX 3090 (2026-12-08).** All 40
+> backbone layers (`30` Gated DeltaNet + `1` PLE on `blk.1` + `10` QSA) + Head
+> match `llama.cpp` `cuda_unfused` on `p1` (8/8 top-1, KL mean `6.88e-3` vs
+> `llama.cpp` CPU-vs-CUDA spread `9.91e-3`, `result_norm` cosine `0.999894`)
+> and match GPU == CPU twin **bit for bit** across every register and state
+> buffer at peak **21,140 MiB (20.64 GiB)** VRAM (`<= 22 GiB`). Facts marked
+> `[gguf]` were read directly from the downloaded Unsloth `UD-IQ4_XS` shards
+> with `tools/gguf_list.py --meta`, and operator equations were verified
+> against `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp`).
 
 ## Weights on disk `[gguf]`
 
@@ -110,35 +115,23 @@ From the Shard 1 metadata (`general.architecture = qwen4exp`):
     `ffn_down_exps` (`Q4_K`), plus gated shared expert (`ffn_{gate,up,down}_shexp`
     in `Q8_0` and `ffn_gate_inp_shexp` in `F32`).
 
-## Bandwidth ceiling `[est]`
+## Measured budget & validation (2026-12-08)
 
-Computed from Shard 1's actual tensor byte sizes (native `IQ4_XS` + `Q4_K`,
-single-token decode on `blk.0..39` + head):
+From `zig build -Dtarget-model=qwen4_35b_a3b run -- budget` (native `IQ4_XS` +
+`Q4_K`; `Q5_K` and `Q6_K` still on interim 8-bit layouts):
 
-- Routed experts (top-8 of 256, 40 layers): **545 MB** (`IQ4_XS` 357 MB + `Q4_K` 189 MB)
-- Shared experts + routers (40 layers): **218 MB**
-- Hyper-Connections (40 layers): **319 MB**
-- DeltaNet projections (30 layers): **795 MB**
-- QSA projections + indexer (10 layers): **316 MB**
-- PLE projections (`blk.1`): **42 MB** (+ 1.15 KiB host lookup)
-- Output head (`Q6_K` + `output_hc`): **422 MB**
-- **Weights total**: **~2.66 GB/token** (+ ~0.12 GB DeltaNet state + ~0.04 GB
-  sparse QSA KV ≈ **~2.82 GB/token**) → **~330 tok/s ceiling** at 936 GB/s
-  (to be replaced by `neutrino budget` once the `.zon` profile is generated).
+- **Weights**: `18.54 GiB` file (`19.48 GiB` device; `+0.94 GiB` from unpacked `Q5_K` + `Q6_K`).
+- **VRAM (1 row, 4k ctx, F16 KV)**: peak **21,140 MiB (20.64 GiB)** on RTX 3090 including desktop & CUDA context (headroom to 22 GiB limit). At 8 rows: `19.75 GiB` @ 8k ctx, `20.00 GiB` @ 21k ctx (device only).
+- **Bandwidth ceiling**: `3.482 GB/tok` (**269 tok/s**) @ ctx 1; `3.503 GB/tok` (**267 tok/s**) @ ctx 1024 (`~335 tok/s` once `Q5_K` + `Q6_K` are native).
+- **Level-0 correctness (`test-qwen4`, `p1`, 8 positions, vs `llama.cpp` `cuda_unfused`)**:
+  - `8 / 8` top-1 agreement; KL mean **`6.877e-3`**, max `1.482e-2` (for comparison, `llama.cpp` CPU vs CUDA on the same `p1` has KL mean `9.912e-3`, max `1.987e-2`, `7 / 8` top-1).
+  - `result_norm` cosine **`0.999894`**; `ple_conv_out` mean rel RMS `6.29e-4` (cosine `0.999999`); `attn_pregate` (QSA) mean rel RMS `2.13e-2` (cosine `0.999287`).
+  - **Bit-for-bit parity**: GPU ops == CPU twin across all 43 visits, 2064 ops/token, every register, and all recurrent/conv/KV/indexer state.
+- **Level-0 baseline speed (unfused, 2064 kernels/token)**: `25.6 ms/tok` (**39.1 tok/s** at ctx ~18, SM 1920 MHz, 32.8 °C; sequential 1-thread/head `qsaAttend` dominates at longer context).
 
-## Engine work for Lot 2 (confirmed by the GGUF)
+## Next optimization steps
 
-1. **Native compact 4-bit kernels** in `src/quant/`:
-   - **`IQ4_XS`** (`verbatim`, 4.25 bpw — 10.62 GiB)
-   - **`Q4_K`** (`verbatim`, 4.50 bpw — 5.62 GiB)
-   - *(Optional / next)* **`Q5_K`** (`attn_qkv_gate` + `token_embd`, 0.87 GB)
-     and **`Q6_K`** (`hc_*_up` + `output`, 0.56 GB) to save the last ~0.8 GiB
-     of VRAM and ~0.3 GB/tok of traffic.
-2. **Multi-shard GGUF** (`split.no` / `split.count`) in `src/weights/gguf.zig`
-   and `src/model/profile.zig` (or keeping Shard 1 as the device profile and
-   opening Shard 2 directly as the host `mmap` PLE table).
-3. **Host-resident (`mmap`) PLE lookup** for `per_layer_token_embd.weight`
-   (`IQ4_NL`, 16 rows decoded on CPU per token into a tiny device register).
-4. **Reference dumps**: rebuild `tools/refdump/` against the updated local
-   `llama.cpp` (`qwen4exp`) and read `src/models/qwen4exp.cpp` (or equivalent)
-   for exact Hyper-Connections, DeltaNet, QSA, and PLE equations.
+1. **Parallel QSA attention** (warp-parallel KV chunks, matching Inkling's `scores`/`values` pattern) to eliminate linear context growth at level 0.
+2. **Native compact `Q5_K` and `Q6_K` device kernels** in `src/quant/`: saves **0.94 GiB** VRAM (`19.48 → 18.54 GiB`) and cuts traffic from `3.50 → ~2.80 GB/tok` (ceiling `267 → ~335 tok/s`).
+3. **Progressive fusion (`phases`) + CUDA graphs** (starting from 2064 launches/token down toward ~300–500 launches/token, plus `nsys` / `tools/budget.py` table and `llama.cpp` head-to-head A/B).
+4. **Long-prompt perplexity (`long1`, > 2048 tokens)** to exercise the sparse k-pool top-512 indexer path, then switch default `-Dtarget-model` to `qwen4_35b_a3b`.

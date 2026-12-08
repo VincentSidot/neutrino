@@ -1,0 +1,273 @@
+//! Blocks of the Qwen4 MoE family (`qwen4exp`): Hyper-Connections (4 residual
+//! streams), hybrid Gated DeltaNet + Qwen Sparse Attention (3:1), Per-Layer
+//! N-Gram Embedding (PLE / Engram) on layer 1, and 256+1 Sparse MoE.
+//!
+//! Semantics read from llama.cpp `4e79b8616` (`src/models/qwen4exp.cpp`,
+//! `src/models/delta-net-base.cpp`, `ggml/src/ggml-cpu/ops.cpp`) and checked
+//! against the downloaded Unsloth `UD-IQ4_XS` GGUF header.
+
+const quant = @import("quant");
+const model = @import("model");
+const desc = model.desc;
+
+/// Operations of Qwen4 blocks (level 0 specification).
+pub const layer = @import("layer.zig");
+
+/// Dimensions of a Qwen4 (`qwen4exp`) model.
+pub const Dims = struct {
+    /// Width of one residual stream (`embedding_length`, 2048).
+    d_model: u32,
+    /// Number of Hyper-Connection streams (`hyper_connection.count`, 4).
+    hc_mult: u32,
+    /// Low-rank bottleneck of Hyper-Connection mixers (`hyper_connection.low_rank`, 256).
+    hc_low_rank: u32,
+    /// QSA query heads (`attention.head_count`, 16).
+    n_head: u32,
+    /// QSA KV heads (`attention.head_count_kv`, 2).
+    n_kv_head: u32,
+    /// QSA head dimension (`attention.key_length`, 256).
+    head_dim: u32,
+    /// Rotary dimensions per QSA head (`rope.dimension_count`, 64).
+    rope_dims: u32,
+    /// RoPE base frequency (`rope.freq_base`, 1e7).
+    rope_freq_base: f32,
+    /// QSA indexer heads (`attention.indexer.head_count`, 4).
+    indexer_heads: u32,
+    /// QSA indexer key dimension (`attention.indexer.key_length`, 128).
+    indexer_dim: u32,
+    /// QSA indexer token budget (`attention.indexer.top_k`, 2048).
+    indexer_top_k: u32,
+    /// QSA indexer block pooling factor (`attention.compress_ratios`, 4).
+    compress_ratio: u32,
+    /// DeltaNet short conv kernel (`ssm.conv_kernel`, 4).
+    ssm_conv_kernel: u32,
+    /// DeltaNet state dimension per head (`ssm.state_size`, 128).
+    ssm_state_size: u32,
+    /// DeltaNet Q/K heads (`ssm.group_count`, 16).
+    ssm_n_group: u32,
+    /// DeltaNet V heads (`ssm.time_step_rank`, 32).
+    ssm_dt_rank: u32,
+    /// DeltaNet inner value width (`ssm.inner_size`, 4096).
+    ssm_d_inner: u32,
+    /// Routed experts per layer (`expert_count`, 256).
+    n_expert: u32,
+    /// Routed experts active per token (`expert_used_count`, 8).
+    top_k: u32,
+    /// Hidden width of one routed expert (`expert_feed_forward_length`, 512).
+    d_ff: u32,
+    /// Hidden width of the shared expert (`expert_shared_feed_forward_length`, 512).
+    d_ff_shared: u32,
+    /// Flattened PLE input width (`16 * 128 = 2048`).
+    ple_dim: u32,
+    /// PLE dilated causal conv kernel (`ple.conv_kernel`, 4).
+    ple_conv_kernel: u32,
+    /// PLE n-gram size / conv dilation (`ple.ngram_size`, 3).
+    ple_ngram_size: u32,
+    /// Vocabulary rows (`248320`).
+    vocab: u32,
+    /// RMS norm epsilon (`attention.layer_norm_rms_epsilon`, 1e-6).
+    norm_eps: f32,
+
+    /// Combined width of all Hyper-Connection streams (`hc_mult * d_model`).
+    pub fn hcDim(self: Dims) u32 {
+        return self.hc_mult * self.d_model;
+    }
+
+    /// Channel width of the DeltaNet Q+K+V short convolution (`2*16*128 + 32*128 = 8192`).
+    pub fn ssmConvChannels(self: Dims) u32 {
+        return 2 * self.ssm_n_group * self.ssm_state_size + self.ssm_d_inner;
+    }
+};
+
+/// Attention mechanism of a Qwen4 layer.
+pub const LayerKind = enum {
+    /// Linear recurrent attention (Gated DeltaNet, 3 out of 4 layers).
+    delta_net,
+    /// Qwen Sparse Attention with k-pool block indexer (1 out of 4 layers).
+    qsa,
+};
+
+/// Compile-time configuration of one Qwen4 layer visit.
+pub const LayerConfig = struct {
+    dims: Dims,
+    kind: LayerKind,
+    /// Whether this layer injects the host-gathered PLE / Engram embedding (`blk.1`).
+    has_ple: bool = false,
+    /// Context limit, used to size QSA indexer caches.
+    max_ctx: u32 = 4096,
+    /// Token rows per step.
+    max_rows: u32 = 1,
+};
+
+const dense: []const quant.Format = &.{ .q8_0, .q6_k, .q5_k, .q4_k, .iq4_xs };
+const experts: []const quant.Format = &.{ .iq4_xs, .q4_k, .q5_k, .q6_k, .q8_0 };
+const float32: []const quant.Format = &.{.f32};
+const brain16: []const quant.Format = &.{.bf16};
+const float16: []const quant.Format = &.{.f16};
+
+fn vec(comptime field: []const u8, comptime name: []const u8, comptime shape: []const u64) desc.TensorSlot {
+    return .{ .field = field, .name = name, .shape = shape, .accept = float32 };
+}
+
+fn mat(comptime field: []const u8, comptime name: []const u8, comptime shape: []const u64) desc.TensorSlot {
+    return .{ .field = field, .name = name, .shape = shape, .accept = dense };
+}
+
+fn expMat(comptime field: []const u8, comptime name: []const u8, comptime shape: []const u64, comptime top_k: u32) desc.TensorSlot {
+    return .{ .field = field, .name = name, .shape = shape, .accept = experts, .traffic = .{ .outer = top_k } };
+}
+
+/// Token embedding lookup replicated into the `hc_mult` residual streams (`res_hc`).
+pub fn Embed(comptime dims: Dims) type {
+    return struct {
+        /// Block kind, for diagnostics.
+        pub const kind = "qwen4.Embed";
+        /// Weights.
+        pub const tensors: []const desc.TensorSlot = &.{
+            .{ .field = "table", .name = "token_embd.weight", .shape = &.{ dims.d_model, dims.vocab }, .accept = dense, .traffic = .{ .outer = 1 } },
+        };
+        /// Registers read before being written.
+        pub const reads: []const []const u8 = &.{"tokens"};
+        /// Registers written.
+        pub const writes: []const []const u8 = &.{ "embd", "res_hc" };
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.EmbedOps(dims).list;
+    };
+}
+
+/// One Qwen4 decoder layer: optional PLE injection (`blk.1`), Hyper-Connection
+/// pre-mix, Gated DeltaNet or QSA, Hyper-Connection post-combine, MoE + shared
+/// expert, and Hyper-Connection post-combine.
+pub fn Layer(comptime cfg: LayerConfig) type {
+    const dims = cfg.dims;
+    const width = dims.d_model;
+    const hc_dim = dims.hcDim();
+    const conv_ch = dims.ssmConvChannels();
+    const qkvz_rows = conv_ch + dims.ssm_d_inner;
+    const q_full_rows = dims.n_head * dims.head_dim * 2;
+    const kv_rows = dims.n_kv_head * dims.head_dim;
+
+    return struct {
+        /// Block kind, for diagnostics.
+        pub const kind = switch (cfg.kind) {
+            .delta_net => if (cfg.has_ple) "qwen4.DeltaNetPleLayer" else "qwen4.DeltaNetLayer",
+            .qsa => "qwen4.QsaLayer",
+        };
+
+        /// Weights of the physical layer.
+        pub const tensors: []const desc.TensorSlot = hc_tensors ++
+            (if (cfg.has_ple) ple_tensors else no_tensors) ++
+            (switch (cfg.kind) {
+                .delta_net => deltanet_tensors,
+                .qsa => qsa_tensors,
+            }) ++
+            moe_tensors;
+
+        /// Persistent per-visit state.
+        pub const state: []const desc.StateSlot = (if (cfg.has_ple) ple_state else no_state) ++
+            switch (cfg.kind) {
+                .delta_net => deltanet_state,
+                .qsa => qsa_state,
+            };
+
+        /// Registers read before being written.
+        pub const reads: []const []const u8 = if (cfg.has_ple) &.{ "res_hc", "ple_embd" } else &.{"res_hc"};
+        /// Registers written.
+        pub const writes: []const []const u8 = &.{"res_hc"};
+
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.Ops(cfg).list;
+
+        const no_tensors: []const desc.TensorSlot = &.{};
+        const no_state: []const desc.StateSlot = &.{};
+
+        const hc_tensors: []const desc.TensorSlot = &.{
+            vec("hc_attn_norm", "blk.{l}.hc_attn_norm.weight", &.{hc_dim}),
+            mat("hc_attn_down_inject", "blk.{l}.hc_attn_down_inject.weight", &.{ hc_dim, dims.hc_low_rank + dims.hc_mult }),
+            mat("hc_attn_up", "blk.{l}.hc_attn_up.weight", &.{ dims.hc_low_rank, hc_dim }),
+            vec("hc_ffn_norm", "blk.{l}.hc_ffn_norm.weight", &.{hc_dim}),
+            mat("hc_ffn_down_inject", "blk.{l}.hc_ffn_down_inject.weight", &.{ hc_dim, dims.hc_low_rank + dims.hc_mult }),
+            mat("hc_ffn_up", "blk.{l}.hc_ffn_up.weight", &.{ dims.hc_low_rank, hc_dim }),
+        };
+
+        const ple_tensors: []const desc.TensorSlot = &.{
+            .{ .field = "ple_key", .name = "blk.{l}.ple_key.weight", .shape = &.{ dims.ple_dim, hc_dim }, .accept = brain16 },
+            .{ .field = "ple_value", .name = "blk.{l}.ple_value.weight", .shape = &.{ dims.ple_dim, width }, .accept = brain16 },
+            .{ .field = "ple_conv1d", .name = "blk.{l}.ple_conv1d.weight", .shape = &.{ dims.ple_conv_kernel, hc_dim }, .accept = float16 },
+            vec("ple_norm_key", "blk.{l}.ple_norm_key.weight", &.{hc_dim}),
+            vec("ple_norm_query", "blk.{l}.ple_norm_query.weight", &.{hc_dim}),
+            vec("ple_norm_conv", "blk.{l}.ple_norm_conv.weight", &.{hc_dim}),
+        };
+
+        const deltanet_tensors: []const desc.TensorSlot = &.{
+            mat("attn_qkv_gate", "blk.{l}.attn_qkv_gate.weight", &.{ width, qkvz_rows }),
+            mat("ssm_beta_alpha", "blk.{l}.ssm_beta_alpha.weight", &.{ width, 2 * dims.ssm_dt_rank }),
+            vec("ssm_conv1d", "blk.{l}.ssm_conv1d.weight", &.{ dims.ssm_conv_kernel, conv_ch }),
+            vec("ssm_a", "blk.{l}.ssm_a", &.{dims.ssm_dt_rank}),
+            vec("ssm_dt_bias", "blk.{l}.ssm_dt.bias", &.{dims.ssm_dt_rank}),
+            vec("ssm_norm", "blk.{l}.ssm_norm.weight", &.{dims.ssm_state_size}),
+            mat("ssm_out", "blk.{l}.ssm_out.weight", &.{ dims.ssm_d_inner, width }),
+        };
+
+        const qsa_tensors: []const desc.TensorSlot = &.{
+            mat("attn_q", "blk.{l}.attn_q.weight", &.{ width, q_full_rows }),
+            mat("attn_k", "blk.{l}.attn_k.weight", &.{ width, kv_rows }),
+            mat("attn_v", "blk.{l}.attn_v.weight", &.{ width, kv_rows }),
+            mat("attn_output", "blk.{l}.attn_output.weight", &.{ dims.n_head * dims.head_dim, width }),
+            vec("attn_q_norm", "blk.{l}.attn_q_norm.weight", &.{dims.head_dim}),
+            vec("attn_k_norm", "blk.{l}.attn_k_norm.weight", &.{dims.head_dim}),
+            .{ .field = "indexer_q_proj", .name = "blk.{l}.indexer.q_proj.weight", .shape = &.{ width, dims.indexer_heads * dims.indexer_dim }, .accept = brain16 },
+            .{ .field = "indexer_k_proj", .name = "blk.{l}.indexer.k_proj.weight", .shape = &.{ width, dims.indexer_dim }, .accept = brain16 },
+            vec("indexer_q_norm", "blk.{l}.indexer.q_norm.weight", &.{dims.indexer_dim}),
+            vec("indexer_k_norm", "blk.{l}.indexer.k_norm.weight", &.{dims.indexer_dim}),
+        };
+
+        const moe_tensors: []const desc.TensorSlot = &.{
+            vec("ffn_gate_inp", "blk.{l}.ffn_gate_inp.weight", &.{ width, dims.n_expert }),
+            expMat("ffn_gate_exps", "blk.{l}.ffn_gate_exps.weight", &.{ width, dims.d_ff, dims.n_expert }, dims.top_k),
+            expMat("ffn_up_exps", "blk.{l}.ffn_up_exps.weight", &.{ width, dims.d_ff, dims.n_expert }, dims.top_k),
+            expMat("ffn_down_exps", "blk.{l}.ffn_down_exps.weight", &.{ dims.d_ff, width, dims.n_expert }, dims.top_k),
+            vec("ffn_gate_inp_shexp", "blk.{l}.ffn_gate_inp_shexp.weight", &.{width}),
+            mat("ffn_gate_shexp", "blk.{l}.ffn_gate_shexp.weight", &.{ width, dims.d_ff_shared }),
+            mat("ffn_up_shexp", "blk.{l}.ffn_up_shexp.weight", &.{ width, dims.d_ff_shared }),
+            mat("ffn_down_shexp", "blk.{l}.ffn_down_shexp.weight", &.{ dims.d_ff_shared, width }),
+        };
+
+        const ple_state: []const desc.StateSlot = &.{
+            .{ .field = "ple_conv", .kind = .{ .shift = .{ .lags = (dims.ple_conv_kernel - 1) * dims.ple_ngram_size, .channels = hc_dim } } },
+        };
+
+        const deltanet_state: []const desc.StateSlot = &.{
+            .{ .field = "ssm_conv", .kind = .{ .shift = .{ .lags = dims.ssm_conv_kernel - 1, .channels = conv_ch } } },
+            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, dims.ssm_dt_rank) * dims.ssm_state_size * dims.ssm_state_size } } },
+        };
+
+        const qsa_state: []const desc.StateSlot = &.{
+            .{ .field = "kv", .kind = .{ .kv_full = .{ .heads = dims.n_kv_head, .head_dim = dims.head_dim } } },
+            // Raw indexer keys + pooled keys per block of `compress_ratio`.
+            .{ .field = "idx_k", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.max_ctx) * 2 * dims.indexer_dim } } },
+        };
+    };
+}
+
+/// Final Hyper-Connection mixer (`output_hc_*`) followed by the output projection.
+pub fn Head(comptime dims: Dims, comptime max_rows: u32) type {
+    const hc_dim = dims.hcDim();
+    return struct {
+        /// Block kind, for diagnostics.
+        pub const kind = "qwen4.Head";
+        /// Weights.
+        pub const tensors: []const desc.TensorSlot = &.{
+            vec("output_hc_norm", "output_hc_norm.weight", &.{hc_dim}),
+            mat("output_hc_down", "output_hc_down.weight", &.{ hc_dim, dims.hc_low_rank }),
+            mat("output_hc_up", "output_hc_up.weight", &.{ dims.hc_low_rank, hc_dim }),
+            mat("output", "output.weight", &.{ dims.d_model, dims.vocab }),
+        };
+        /// Registers read before being written.
+        pub const reads: []const []const u8 = &.{"res_hc"};
+        /// Registers written.
+        pub const writes: []const []const u8 = &.{ "result_norm", "logits" };
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.HeadOps(dims, max_rows).list;
+    };
+}

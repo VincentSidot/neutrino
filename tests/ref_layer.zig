@@ -28,7 +28,22 @@ const models = @import("models");
 
 const probe = models.ByName(harness.model);
 const layout = probe.layout;
-const whole_model = layout.model_bound.model.register("logits") != null;
+const whole_model = blk: {
+    for (layout.model_bound.visits) |entry| {
+        for (entry.visit.block.writes) |reg| {
+            if (std.mem.eql(u8, reg, "logits")) break :blk true;
+        }
+    }
+    break :blk false;
+};
+const uses_ple = blk: {
+    for (layout.model_bound.visits) |entry| {
+        for (entry.visit.block.reads) |reg| {
+            if (std.mem.eql(u8, reg, "ple_embd")) break :blk true;
+        }
+    }
+    break :blk false;
+};
 /// The kernel modules of the model: PTX, or cubins when the build has `ptxas`.
 const kernel_images = @import("kernel_images").images;
 const vram_limit: u64 = 22 << 30;
@@ -134,7 +149,10 @@ const clock_tokens = 32;
 /// on the same prompt (architecture.md section 12): up to 6.8e-4 on the plain
 /// prompts, 7.2e-3 on the prompt of chat tokens, 4.9e-3 at the end of the
 /// 2048-token one.
-const kl_limit: f64 = if (std.mem.eql(u8, harness.prompt, "p4") or std.mem.startsWith(u8, harness.prompt, "long")) 2e-2 else 2e-3;
+const default_kl_limit: f64 = if (@hasDecl(probe, "kl_limit")) probe.kl_limit else 2e-3;
+const kl_limit: f64 = if (std.mem.eql(u8, harness.prompt, "p4") or std.mem.startsWith(u8, harness.prompt, "long")) @max(default_kl_limit, 2e-2) else default_kl_limit;
+const tap_rel_rms_limit: f64 = if (@hasDecl(probe, "tap_rel_rms_limit")) probe.tap_rel_rms_limit else 0.05;
+const tap_cosine_limit: f64 = if (@hasDecl(probe, "tap_cosine_limit")) probe.tap_cosine_limit else 0.995;
 
 /// Runs of consecutive positions where position arithmetic changes regime:
 /// the window fills (1023) and its ring of 1025 cells wraps (1025, 2050),
@@ -245,7 +263,7 @@ const Index = struct {
 
 /// Registers that hold one row per selected expert, in routing order.
 fn perExpert(register: []const u8) bool {
-    for ([_][]const u8{ "moe_wscaled", "moe_gate_up", "moe_hidden", "moe_down", "moe_weighted" }) |name| {
+    for ([_][]const u8{ "moe_wscaled", "moe_weights", "moe_gate_up", "moe_gate", "moe_up", "moe_hidden", "moe_down", "moe_weighted" }) |name| {
         if (std.mem.eql(u8, register, name)) return true;
     }
     return false;
@@ -367,13 +385,49 @@ fn loadArena(gpa: std.mem.Allocator) !?[]align(runtime.layout.buffer_align) u8 {
     return arena;
 }
 
+const PleSource = struct {
+    cfg: weights.ple.Config,
+    table: weights.ple.Table,
+    rows: [weights.ple.max_heads]u32 = @splat(0),
+    values: []f32,
+
+    fn open(gpa: std.mem.Allocator, model_path: []const u8) !PleSource {
+        var diag: weights.gguf.Diagnostic = .{};
+        var header = try weights.gguf.parseFile(gpa, io, .cwd(), model_path, &diag);
+        defer header.deinit();
+        const cfg = try weights.ple.Config.fromHeader(&header);
+
+        const suffix = "-00001-of-00002.gguf";
+        if (!std.mem.endsWith(u8, model_path, suffix)) return error.InvalidPleShardPath;
+        const prefix = model_path[0 .. model_path.len - suffix.len];
+        const shard2 = try std.mem.concat(gpa, u8, &.{ prefix, "-00002-of-00002.gguf" });
+        defer gpa.free(shard2);
+
+        const table = try weights.ple.Table.open(gpa, io, .cwd(), shard2, "per_layer_token_embd.weight");
+        const values = try gpa.alloc(f32, cfg.totalWidth());
+        return .{ .cfg = cfg, .table = table, .values = values };
+    }
+
+    fn deinit(self: *PleSource, gpa: std.mem.Allocator) void {
+        self.table.close(io);
+        gpa.free(self.values);
+    }
+
+    fn gather(self: *PleSource, token_ids: []const u32, pos: usize) ![]const f32 {
+        const heads = self.cfg.headCount();
+        self.cfg.hashRows(token_ids, pos, self.rows[0..heads]);
+        try self.table.gather(io, self.rows[0..heads], self.values);
+        return self.values;
+    }
+};
+
 test "against the reference: every tensor, every visit, every position; then the GPU against the CPU twin" {
     // The whole model needs 17 GiB of weights on the host: not the testing
     // allocator's bookkeeping.
     const gpa = std.heap.page_allocator;
     const arena = try loadArena(gpa) orelse return error.SkipZigTest;
     defer gpa.free(arena);
-    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", harness.prompt });
+    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, harness.ref_kind, harness.prompt });
     defer gpa.free(dump_path);
     var dump = validate.Dump.open(gpa, io, .cwd(), dump_path) catch |err| switch (err) {
         error.FileNotFound => {
@@ -384,6 +438,12 @@ test "against the reference: every tensor, every visit, every position; then the
     };
     defer dump.deinit();
     const tokens = dump.manifest.tokens;
+    const token_ids = try gpa.alloc(u32, tokens.len);
+    defer gpa.free(token_ids);
+    for (tokens, token_ids) |tok, *dst| dst.* = @intCast(tok);
+
+    var ple_source: ?PleSource = if (uses_ple) try PleSource.open(gpa, options.model_path) else null;
+    defer if (ple_source) |*source| source.deinit(gpa);
 
     const run_gpu = harness.gpu;
     const run_twin = harness.twin;
@@ -466,6 +526,7 @@ test "against the reference: every tensor, every visit, every position; then the
     for (tokens[0..@min(tokens.len, harness.positions)], 0..) |token, index| {
         const position: u32 = @intCast(index);
         const token_id: u32 = @intCast(token);
+        const ple_values: []const f32 = if (ple_source) |*source| try source.gather(token_ids, position) else &.{};
         if (!run_twin) {
             // The GPU alone, as one CUDA graph per token: its logits against
             // the reference wherever the dump has them.
@@ -477,6 +538,7 @@ test "against the reference: every tensor, every visit, every position; then the
             // With the clock table: the last `clock_tokens` steps, like a trace.
             if (runtime.abi.clock.enabled and position + clock_tokens == @min(tokens.len, harness.positions)) try gpu.resetClock();
             try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
+            if (uses_ple) try gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(ple_values));
             // Where a token's wall time goes on the host: the call that
             // queues the step (the card does nothing until it returns), then
             // the wait for the step and the copy of the logits.
@@ -519,6 +581,7 @@ test "against the reference: every tensor, every visit, every position; then the
         defer reference.deinit(gpa);
 
         twin.register("tokens")[0] = @bitCast(token_id);
+        if (uses_ple) @memcpy(twin.register("ple_embd"), ple_values);
         var next_tap: usize = 0;
         for (0..layout.visit_count) |visit| {
             twin.runVisit(.ops, 1, visit);
@@ -584,7 +647,7 @@ test "against the reference: every tensor, every visit, every position; then the
                     seen.worst_position = position;
                     seen.worst_slot = tap.slot;
                 }
-                if (std.mem.eql(u8, tap.name, "l_out") and tap.slot >= 0 and tap.slot < 48) {
+                if ((std.mem.eql(u8, tap.name, "l_out") or std.mem.eql(u8, tap.name, "l_last")) and tap.slot >= 0 and tap.slot < 48) {
                     const depth = &by_slot[@intCast(tap.slot)];
                     depth.compared += 1;
                     depth.sum_rel_rms += result.rel_rms;
@@ -611,6 +674,7 @@ test "against the reference: every tensor, every visit, every position; then the
         // The fused plan on the host against level 0 on the host. Its
         // intermediate registers are not level 0's: the output and the state.
         fused_twin.register("tokens")[0] = @bitCast(token_id);
+        if (uses_ple) @memcpy(fused_twin.register("ple_embd"), ple_values);
         fused_twin.run(.phases, 1);
         if (fused_first_diff == null) {
             const output = if (whole_model) "logits" else "cur";
@@ -624,6 +688,7 @@ test "against the reference: every tensor, every visit, every position; then the
         // The GPU against the CPU twin: every register and all the state.
         if (run_gpu) {
             try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
+            if (uses_ple) try gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(ple_values));
             try gpu.run(.ops);
             try cuda.memory.copyDtoH(device_registers, gpu.registers);
             try gpu.readState(device_state);
@@ -816,6 +881,7 @@ test "against the reference: every tensor, every visit, every position; then the
 
     if (harness.edges and run_twin) {
         const token_id: u32 = @intCast(tokens[0]);
+        const edge_ple: []const f32 = if (ple_source) |*source| try source.gather(token_ids, 0) else &.{};
         for (edge_runs) |edge| {
             twin.reset();
             twin.step.pos = edge.first;
@@ -826,9 +892,11 @@ test "against the reference: every tensor, every visit, every position; then the
             for (0..edge.count) |offset| {
                 const position: u32 = edge.first + @as(u32, @intCast(offset));
                 twin.register("tokens")[0] = @bitCast(token_id);
+                if (uses_ple) @memcpy(twin.register("ple_embd"), edge_ple);
                 twin.run(.ops, 1);
                 if (run_gpu) {
                     try gpu.writeRegister("tokens", std.mem.asBytes(&token_id));
+                    if (uses_ple) try gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(edge_ple));
                     try gpu.run(.ops);
                     try cuda.memory.copyDtoH(device_registers, gpu.registers);
                     try gpu.readState(device_state);
@@ -972,7 +1040,7 @@ test "against the reference: every tensor, every visit, every position; then the
         try testing.expect(kl_sum / @as(f64, @floatFromInt(@max(logit_positions, 1))) < kl_limit);
     } else {
         for (agreement) |seen| {
-            if (seen.int_total == 0 and seen.compared != 0) try testing.expect(seen.worst_rel_rms < 0.05 and seen.worst_cosine > 0.995);
+            if (seen.int_total == 0 and seen.compared != 0) try testing.expect(seen.worst_rel_rms < tap_rel_rms_limit and seen.worst_cosine > tap_cosine_limit);
         }
     }
     try testing.expect(experts_only_reference * 16 <= expert_picks);

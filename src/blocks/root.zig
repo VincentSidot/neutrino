@@ -7,6 +7,8 @@ pub const prim = @import("prim.zig");
 
 /// Blocks of the Inkling 2 family (looped MoE, arch `inkling2_loop`).
 pub const inkling = @import("inkling/root.zig");
+/// Blocks of the Qwen4 MoE family (hybrid DeltaNet + QSA + mHC, arch `qwen4exp`).
+pub const qwen4 = @import("qwen4/root.zig");
 
 /// Blocks that belong to no model family.
 pub const common = @import("common.zig");
@@ -16,6 +18,7 @@ pub const toy = @import("toy.zig");
 test {
     _ = prim;
     _ = inkling;
+    _ = qwen4;
     _ = common;
     _ = toy;
 }

@@ -2,19 +2,36 @@
 
 The page to read first. `docs/design/architecture.md` is the notebook: every
 experiment in order, with its numbers. This page is what is true now, and it
-is rewritten, not appended to. Last update: 2026-11-28.
+is rewritten, not appended to. Last update: 2026-12-08.
 
 ## Where the project is
 
-Roadmap step 7 (prefill, speculative decoding, server), on Inkling 2 Mini
-(UD-IQ4_XS) and one RTX 3090. Steps 1 to 6 are closed. Step 6 (fusion) was
-closed by the owner on 2026-11-25 without a persistent megakernel, on this
-criterion: decode work continues only where it makes the verification pass
-of step 7 cheaper. `docs/design/step7.md` is the brief of step 7. Done of
-it: passes of several rows, exact; the transaction with stand-in drafts.
-Next: the model's own drafter, whose page is
-`docs/models/inkling-2-mini-drafter.md` (what it computes, what it should
-cost here, the order of work); nothing of it is written.
+**Second model live (roadmap step 8): Qwen4-35B-A3B (`qwen4exp`, Unsloth
+`UD-IQ4_XS`)** is end-to-end validated at level 0 on the RTX 3090 (see
+`docs/models/qwen4-35b-a3b.md`), while **Inkling 2 Mini** stays intact as an
+explicit build target (`-Dtarget-model=inkling2_mini`, `test-inkling`).
+
+- **Qwen4-35B-A3B (`test-qwen4`, 2026-12-08)**: 40 backbone layers (`30` Gated
+  DeltaNet, `1` PLE/Engram on `blk.1` reading Shard 2 from host `pread` with 0
+  VRAM, `10` QSA with k-pool indexer and IMRoPE, 4-stream Hyper-Connections,
+  256+1 Sparse MoE with native compact `IQ4_XS` & `Q4_K` kernels) + Head.
+  - Peak VRAM: **21,140 MiB (20.64 GiB)** on RTX 3090 (19.48 GiB device weights
+    at 4k ctx, safely <= 22 GiB).
+  - Correctness (`p1`, 8 positions vs `llama.cpp` `cuda_unfused`): **8/8 top-1**,
+    KL mean **`6.877e-3`** (vs `llama.cpp` CPU-vs-CUDA spread `9.912e-3`),
+    `result_norm` cosine `0.999894`; **bit-for-bit GPU == CPU twin parity**
+    across all 43 visits, 2064 ops/token, every register, and all state buffers.
+  - Baseline unfused speed (2064 launches/token): **39.1 tok/s** (25.6 ms/tok
+    at ctx ~18, SM 1920 MHz, 32.8 °C); bandwidth ceiling **267 tok/s** now
+    (`3.50 GB/tok`), **~335 tok/s** once `Q5_K` and `Q6_K` are native.
+  - Next for Qwen4: warp-parallel QSA attention, native `Q5_K`/`Q6_K` kernels
+    (-0.94 GiB VRAM), long-context (`> 2048`) sparse indexer check, then
+    progressive fusion (`phases`) and `llama.cpp` A/B benchmarking.
+
+- **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
+  (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft
+  transactions (`docs/design/step7.md`). All Inkling unit tests and targets
+  remain built and tested.
 
 ## Speed
 

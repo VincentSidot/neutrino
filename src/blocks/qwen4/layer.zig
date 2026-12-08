@@ -97,6 +97,7 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
         .{ .name = "gdn_beta", .width = dims.ssm_dt_rank },
         .{ .name = "gdn_gate", .width = dims.ssm_dt_rank },
         .{ .name = "gdn_attn_out", .width = dims.ssm_d_inner },
+        .{ .name = "gdn_head_done", .width = dims.ssm_dt_rank },
         .{ .name = "gdn_out_scale", .width = dims.ssm_dt_rank },
         .{ .name = "gdn_final", .width = dims.ssm_d_inner },
         .{ .name = "gdn_final_q", .width = dims.ssm_d_inner / sub * words },
@@ -1193,12 +1194,6 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }, width, cur_op, cfg.max_rows),
             gdnConvQkBa(),
             gdnDeltaUpdateSq(),
-            blk: {
-                var phase = prim.alone(prim.byWarpThen("gdn_out_norm_gated", n_v_heads, null, deltaOutSq, deltaNoStore, deltaOutAfter));
-                // 32 V-heads -> 32 CTAs x 1 warp across 32 SMs, zero grid barriers!
-                phase.lanes = quant.float.row_lanes;
-                break :blk phase;
-            },
             splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op, cfg.max_rows),
         };
 
@@ -2404,13 +2399,21 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return @as(u64, pos % ssm_slots) * ssm_elems;
         }
 
-        /// Multi-row warp-coalesced Gated DeltaNet recurrence + query readout:
+        /// Multi-row warp-coalesced Gated DeltaNet recurrence + query readout +
+        /// fused last-CTA-per-head gated RMSNorm and Q8_0 quantisation:
         /// loads `ssm_state` ONCE into 4 registers per lane from the previous
         /// ring slot, steps sequentially over `0..rows` in registers, writes
         /// each step's snapshot into `(pos + tok) % ssm_slots` (zero-copy
-        /// speculative rollback on `setPosition`), and outputs `gdn_attn_out`.
+        /// speculative rollback on `setPosition`), writes `gdn_attn_out`, and
+        /// the 32nd (last) CTA of each V-head immediately runs `gdn_out_norm_gated`
+        /// across warps `0..rows` in parallel without launching a second kernel
+        /// (-30 launches, zero reduction of the 1024-CTA HBM-bound grid).
         fn gdnDeltaUpdateSq() desc.Phase {
             const per_cta = 4;
+            const ctas_per_head = head_dim / per_cta;
+            const subs_per_head = head_dim / quant.act.sub_elems;
+            const flag_off = cfg.max_rows * head_dim * 4;
+            comptime std.debug.assert(head_dim % per_cta == 0 and cfg.max_rows <= per_cta);
             const impl = struct {
                 fn items(_: u32) u32 {
                     return dims.ssm_d_inner * quant.float.row_lanes;
@@ -2493,12 +2496,101 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
                     }
                 }
+                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    const head = first / (head_dim * quant.float.row_lanes);
+                    const live = b.step().rows;
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const warp = x.lane / quant.float.row_lanes;
+                        const member = x.lane % quant.float.row_lanes;
+                        // Flush the 4 warps' `gdn_attn_out` writes to coherent L2
+                        // before lane 0 signals CTA completion for `head`.
+                        if (member == 0) asm volatile ("membar.gl;");
+                        asm volatile ("bar.sync 0;");
+                        if (x.lane == 0) {
+                            const done_ptr = b.regInts("gdn_head_done", 0) + head;
+                            const old = asm volatile ("atom.global.acq_rel.gpu.add.u32 %[old], [%[ptr]], 1;"
+                                : [old] "=r" (-> u32),
+                                : [ptr] "l" (done_ptr),
+                            );
+                            const is_last: u32 = @intFromBool(old == ctas_per_head - 1);
+                            if (is_last != 0) {
+                                asm volatile ("st.global.relaxed.gpu.u32 [%[ptr]], 0;"
+                                    :
+                                    : [ptr] "l" (done_ptr),
+                                );
+                            }
+                            x.staged(u32, flag_off)[0] = is_last;
+                        }
+                        asm volatile ("bar.sync 0;");
+                        if (x.staged(u32, flag_off)[0] == 0) return;
+                        if (warp >= live) return;
+
+                        // Read `gdn_attn_out` via `.cg` (L2 cache-global) so
+                        // stale SM-local L1 lines from earlier layers can never
+                        // mask another SM's newly written rows.
+                        const head_base = head * head_dim;
+                        const attn_ptr = b.reg("gdn_attn_out", warp) + head_base + member * 4;
+                        var v0: f32 = undefined;
+                        var v1: f32 = undefined;
+                        var v2: f32 = undefined;
+                        var v3: f32 = undefined;
+                        asm volatile ("ld.global.cg.v4.f32 {%[v0], %[v1], %[v2], %[v3]}, [%[ptr]];"
+                            : [v0] "=f" (v0),
+                              [v1] "=f" (v1),
+                              [v2] "=f" (v2),
+                              [v3] "=f" (v3),
+                            : [ptr] "l" (attn_ptr),
+                        );
+                        const vals: @Vector(4, f32) = .{ v0, v1, v2, v3 };
+                        const sq_part = quant.float.dotQuad(f32, vals, vals);
+                        const total = quant.group.warpSum(quant.float.row_lanes, sq_part);
+                        const scale = rmsScale(total, head_dim, dims.norm_eps);
+
+                        const norm_w = quant.float.quad(b.tensor("ssm_norm"), member * 4);
+                        const z_vec = quant.float.quad(b.reg("gdn_qkvz", warp), conv_ch + head_base + member * 4);
+                        var gated: @Vector(4, f32) = undefined;
+                        inline for (0..4) |k| {
+                            gated[k] = (vals[k] * scale * norm_w[k]) * mathx.fastSigmoid(z_vec[k]);
+                        }
+                        const warp_smem = x.staged(f32, 0) + warp * head_dim;
+                        @as(*align(16) addrspace(.shared) @Vector(4, f32), @ptrCast(@alignCast(warp_smem + member * 4))).* = gated;
+                        asm volatile ("bar.warp.sync 0xffffffff;");
+
+                        if (member < subs_per_head) {
+                            const sub = head * subs_per_head + member;
+                            quant.act.quantizeSub(
+                                quant.rows.act_order,
+                                warp_smem + member * quant.act.sub_elems,
+                                b.regInts(gdn_op.words, warp) + sub * quant.act.words,
+                                &b.reg(gdn_op.scales, warp)[sub],
+                                &b.regAs(i32, gdn_op.sums, warp)[sub],
+                            );
+                        }
+                    } else {
+                        const cta_in_head = (first / (per_cta * quant.float.row_lanes)) % ctas_per_head;
+                        if (cta_in_head == ctas_per_head - 1 and x.lane == 0) {
+                            var tok: u32 = 0;
+                            while (tok < live) : (tok += 1) {
+                                var sq_parts: [quant.float.row_lanes]f32 = undefined;
+                                for (0..quant.float.row_lanes) |lane| {
+                                    sq_parts[lane] = deltaOutSq(b, tok, head, @intCast(lane));
+                                }
+                                const total = quant.group.sum(quant.float.row_lanes, &sq_parts);
+                                for (0..subs_per_head) |sub_in_head| {
+                                    deltaOutAfter(b, tok, head, @intCast(sub_in_head), total);
+                                }
+                            }
+                        }
+                    }
+                }
             };
             return .{
                 .name = "gdn_delta_update_sq",
                 .lanes = quant.float.row_lanes * per_cta,
                 .items = impl.items,
                 .run = impl.run,
+                .ctaAfter = impl.ctaAfter,
+                .scratch_bytes = flag_off + 16,
                 .own_grid = true,
             };
         }

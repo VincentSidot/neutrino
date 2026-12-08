@@ -1,7 +1,7 @@
 ---
 id: 14
 title: Fuse gdn_delta_update_sq + gdn_out_norm_gated into single 32-head kernel (-30 launches)
-status: OPEN
+status: CLOSED
 priority: high
 area: perf
 target: lot5-speed
@@ -29,6 +29,8 @@ Both kernels share the exact same 32-head grid (`1 CTA per (token, head)` or `1 
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 OPEN -> IN_PROGRESS
+- 2026-12-08 IN_PROGRESS -> CLOSED: Fused gdn_out_norm_gated into gdn_delta_update_sq ctaAfter via per-head atomic completion counter (gdn_head_done, atom.global.acq_rel.gpu + ld.global.cg.v4.f32) preserving full 1024-CTA HBM bandwidth. REG:54, STACK:0, LOCAL:0, SHARED:1552; launches 671->641 (-30). Validated: test-qwen4 p1 KL 7.008e-3 (unchanged), 8/8 top-1, rows=3 & drafts 100% bit-exact, phases_graph 6.2 ms (161.1 tok/s), fmt/lint/test + inkling2_mini green.
 
 ## Attachments
 

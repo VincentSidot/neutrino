@@ -11,6 +11,7 @@
 //! Shared by host and device code.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// `e^x`. Underflows to 0 below -87.3 (no subnormal results), overflows to
 /// infinity above 88.7. NaN gives NaN.
@@ -39,6 +40,24 @@ pub inline fn exp(x: f32) f32 {
 /// `1 / (1 + e^-x)`.
 pub inline fn sigmoid(x: f32) f32 {
     return 1.0 / (1.0 + exp(-x));
+}
+
+/// Fast hardware approximation of `1 / (1 + e^-x)` on nvptx64 (`ex2.approx.ftz`
+/// + `rcp.approx.ftz`: 4 instructions, zero `CALL`/`RET` ABI overhead vs ~60
+/// instructions + software `fdiv`). Falls back to exact `sigmoid` on host.
+pub inline fn fastSigmoid(x: f32) f32 {
+    if (comptime builtin.cpu.arch == .nvptx64) {
+        const log2e: f32 = 1.4426950408889634;
+        const e = asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
+            : [out] "=f" (-> f32),
+            : [in] "f" (-x * log2e),
+        );
+        return asm volatile ("rcp.approx.ftz.f32 %[out], %[in];"
+            : [out] "=f" (-> f32),
+            : [in] "f" (1.0 + e),
+        );
+    }
+    return sigmoid(x);
 }
 
 /// Hyperbolic tangent. A polynomial near zero, where the exponential form

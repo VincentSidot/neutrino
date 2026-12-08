@@ -458,7 +458,7 @@ fn hcMixFused(
                     const p1_ptr = b.reg("block_out_part", token) + width + base_col;
                     const p_space = comptime @typeInfo(@TypeOf(p0_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                     const PWide = *align(16) addrspace(p_space) const @Vector(4, f32);
-                    const inject_w: @Vector(4, f32) = @splat(2.0 * mathx.sigmoid(b.regEntry("hc_inject", token, 0)[stream]));
+                    const inject_w: @Vector(4, f32) = @splat(2.0 * mathx.fastSigmoid(b.regEntry("hc_inject", token, 0)[stream]));
                     inline for (0..4) |four| {
                         const off = four * 4;
                         const r_slot: ResWide = @ptrCast(@alignCast(res_ptr + off));
@@ -723,7 +723,7 @@ fn hcMixFused(
                     const idx = x.lane;
                     const sum = (down_parts[idx] + down_parts[down_rows + idx]) + (down_parts[2 * down_rows + idx] + down_parts[3 * down_rows + idx]);
                     const scaled = sum * inv_hc;
-                    hc_lo_smem[idx] = scaled * mathx.sigmoid(scaled);
+                    hc_lo_smem[idx] = scaled * mathx.fastSigmoid(scaled);
                 }
                 if (comptime with_inject) {
                     if (col_start == 0 and x.lane < hc_mult) {
@@ -806,7 +806,7 @@ fn hcMixFused(
                 const normed = b.regEntry("hc_xn", token, slot_entry);
                 var sum: f32 = 0;
                 inline for (0..hc_mult) |stream| {
-                    sum += normed[stream * width + col] * mathx.sigmoid(totals[stream]);
+                    sum += normed[stream * width + col] * mathx.fastSigmoid(totals[stream]);
                 }
                 const out_val = sum * inv_hc;
                 b.regEntry(out_reg, token, out_entry)[col] = out_val;
@@ -2007,7 +2007,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const weight = w_smem[split];
                         if (weight != 0.0) acc = @mulAdd(f32, flash_out[split * qsa_head_dim], weight, acc);
                     }
-                    const gated = acc * mathx.sigmoid(b.reg("qsa_gate", token)[head * qsa_head_dim + dim]);
+                    const gated = acc * mathx.fastSigmoid(b.reg("qsa_gate", token)[head * qsa_head_dim + dim]);
                     x.staged(f32, w_bytes)[dim] = gated;
                 }
                 fn ctaAfter(x: anytype, b: anytype, first: u32) void {
@@ -2246,7 +2246,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
                         acc = @mulAdd(f32, cur_val, weights[conv_lags], acc);
                         ring[pos % conv_cells] = cur_val;
-                        silu[lane] = acc * mathx.sigmoid(acc);
+                        silu[lane] = acc * mathx.fastSigmoid(acc);
                     }
                     return silu;
                 }
@@ -2327,7 +2327,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const z_ptr = b.reg("gdn_qkvz", token) + conv_ch + head_off;
             var buf: [quant.act.sub_elems]f32 = undefined;
             inline for (0..quant.act.sub_elems) |off| {
-                buf[off] = (src[off] * scale * norm_w[off]) * mathx.sigmoid(z_ptr[off]);
+                buf[off] = (src[off] * scale * norm_w[off]) * mathx.fastSigmoid(z_ptr[off]);
             }
             const sub = head * subs_per_head + member;
             quant.act.quantizeSub(
@@ -3080,7 +3080,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const row = (item % total_per_tok) % dims.d_ff;
                     const gate_val = totals[0];
                     const up_val = totals[1];
-                    x.staged(f32, hidden_off)[row % per_cta] = (gate_val * mathx.sigmoid(gate_val)) * up_val;
+                    x.staged(f32, hidden_off)[row % per_cta] = (gate_val * mathx.fastSigmoid(gate_val)) * up_val;
                 }
                 fn ctaAfter(x: anytype, b: anytype, first: u32) void {
                     if (x.lane == 0) {
@@ -3236,7 +3236,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
                             const gate_val = totals[token * 2];
                             const up_val = totals[token * 2 + 1];
-                            hidden[token * per_cta + sub_col] = (gate_val * mathx.sigmoid(gate_val)) * up_val;
+                            hidden[token * per_cta + sub_col] = (gate_val * mathx.fastSigmoid(gate_val)) * up_val;
                         }
                     }
                 }
@@ -3400,13 +3400,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     inline for (0..dims.top_k) |pick| {
                         moe_sum = @mulAdd(f32, totals[pick], weights[pick], moe_sum);
                     }
-                    const shexp_gate = mathx.sigmoid(b.reg("shexp_g_logit", token)[0]);
+                    const shexp_gate = mathx.fastSigmoid(b.reg("shexp_g_logit", token)[0]);
                     const ffn_val = moe_sum + totals[dims.top_k] * shexp_gate;
                     const inject = b.regEntry("hc_inject", token, 1);
                     const res = b.reg("res_hc", token);
                     inline for (0..dims.hc_mult) |stream| {
                         const idx = @as(u32, @intCast(stream)) * width + col;
-                        res[idx] = res[idx] + ffn_val * (2.0 * mathx.sigmoid(inject[stream]));
+                        res[idx] = res[idx] + ffn_val * (2.0 * mathx.fastSigmoid(inject[stream]));
                     }
                 }
             };
@@ -3479,7 +3479,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
                     }
                     if (x.lane < live) {
-                        x.staged(f32, shexp_gate_off)[x.lane] = mathx.sigmoid(b.reg("shexp_g_logit", x.lane)[0]);
+                        x.staged(f32, shexp_gate_off)[x.lane] = mathx.fastSigmoid(b.reg("shexp_g_logit", x.lane)[0]);
                     }
                 }
                 fn parts(x: anytype, b: anytype, row: u32, member: u32) @Vector(4, f32) {
@@ -3614,7 +3614,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const res = b.reg("res_hc", token);
                             inline for (0..dims.hc_mult) |stream| {
                                 const idx = @as(u32, @intCast(stream)) * width + col;
-                                res[idx] = res[idx] + ffn_val * (2.0 * mathx.sigmoid(inject[stream]));
+                                res[idx] = res[idx] + ffn_val * (2.0 * mathx.fastSigmoid(inject[stream]));
                             }
                         }
                     }

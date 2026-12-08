@@ -56,13 +56,17 @@ inline fn loadWordsAlign2(comptime count: usize, ptr: anytype) [count]u32 {
     const words: [*]align(4) addrspace(space) const u32 = @ptrFromInt(addr & ~@as(usize, 3));
     var raw: [count + 1]u32 = undefined;
     inline for (0..count + 1) |idx| raw[idx] = words[idx];
-    if ((addr & 2) == 0) {
-        var out: [count]u32 = undefined;
-        inline for (0..count) |idx| out[idx] = raw[idx];
-        return out;
-    }
+    // Branchless 0-or-16 bit funnel shift avoids creating a local stack array (`STACK: 64`).
+    const shift: u32 = @intCast((addr & 2) * 8);
     var out: [count]u32 = undefined;
-    inline for (0..count) |idx| out[idx] = (raw[idx] >> 16) | (raw[idx + 1] << 16);
+    inline for (0..count) |idx| {
+        out[idx] = asm volatile ("shf.r.wrap.b32 %[out], %[lo], %[hi], %[s];"
+            : [out] "=r" (-> u32),
+            : [lo] "r" (raw[idx]),
+              [hi] "r" (raw[idx + 1]),
+              [s] "r" (shift),
+        );
+    }
     return out;
 }
 

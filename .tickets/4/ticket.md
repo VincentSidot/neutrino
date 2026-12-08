@@ -17,6 +17,21 @@ created: 2026-12-08
    - Gather `ple_embd[0]` (`cur_tok`) on CPU while GPU runs Draft 0 (`0.69 ms`).
    - Gather `ple_embd[1]` (`d_1`) on CPU while GPU runs Draft 1 (`0.69 ms`).
 2. Add optional `madvise(MADV_WILLNEED)` / prefetch helper in `weights.ple.Table` (safe on machines with >= 32 GiB RAM; keep opt-in so low-RAM hosts are unaffected).
+3. Optional **0-RAM NVMe backend (`O_DIRECT` + `io_uring` QD=16)** for low-RAM or 1M-context setups where host RAM is reserved for the two-tier KV cache (#9) and GDN checkpoints (#11).
+
+### Findings (2026-12-08 measurements on Shard 2, 11.52 GB `IQ4_NL`, Kingston NVMe)
+- **Lossless RAM compression ruled out on `IQ4_NL`:** 0/232,960 zero rows, nibble entropy `3.912/4.000` bits, `f16` scale entropy `11.120/16.000` bits → 0-order Shannon floor `1.057x` (`94.7%` of raw); `zstd-1/3` at 4 KiB blocks yields `0.998x` (`100.2%`). (Only worth revisiting if moving to `Q8_0` 21.8 GB or `BF16` 41 GB.)
+- **Direct NVMe random-read latency (`O_DIRECT`, 200 tokens × 16 random 4 KiB pages):**
+
+| Mode (16 random rows / token) | Median | Mean | p95 | p99 |
+|---|---|---|---|---|
+| `O_DIRECT` QD=1 (sync, like cold `mmap`) | `2980 µs` | `3510 µs` | `7773 µs` | `9738 µs` |
+| `O_DIRECT` QD=4 (parallel) | `676 µs` | `768 µs` | `1241 µs` | `2373 µs` |
+| `O_DIRECT` QD=8 (parallel) | `407 µs` | `427 µs` | `554 µs` | `808 µs` |
+| **`O_DIRECT` QD=16 (parallel)** | **`341 µs`** | **`357 µs`** | **`459 µs`** | **`552 µs`** |
+| Warm RAM `mmap` (`72 B × 16`) | `4.1 µs` | `4.1 µs` | `4.7 µs` | `8.9 µs` |
+
+- Because all 16 n-gram hash indices for a token are known simultaneously, submitting them in parallel (`io_uring` QD=16) cuts cold NVMe latency by **8.7×** (`2980 → 341 µs`, p99 `552 µs`), fitting entirely inside the `690 µs` MTP draft window while using **0 GB of Linux page cache** — and keeping the exact same 1-page-per-row NVMe latency even with the `Q8_0` table (136 B/row, 14× lower RMSE).
 
 ### Expected impact
 - Hides 2/3 of cold PLE gather behind GPU draft kernels and eliminates cold-start jitter so real wall-clock throughput matches steady-state GPU throughput from token 1.
@@ -24,6 +39,7 @@ created: 2026-12-08
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 note: Benchmarked Shard 2 (IQ4_NL): lossless compression ruled out (Shannon floor 1.057x, zstd 4K 0.998x); O_DIRECT NVMe QD=16 hits 341 us median (vs 2980 us QD=1), fitting inside 690 us MTP draft at 0 GB RAM
 
 ## Attachments
 

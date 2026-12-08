@@ -4,7 +4,7 @@
 Model
 -----
 A ticket is a directory under `.tickets/<id>/` whose `ticket.md` is the single
-source of truth for mutable state (status, priority, area, target, notes, attachments).
+source of truth for mutable state (status, priority, area, target, depends, notes, attachments).
 The code comment is only an *anchor*:
 
     raw       TODO (<priority>[, <area>]): <message>
@@ -17,10 +17,12 @@ ticket is regenerated (never hand-edited) by `sync`.
 Lifecycle
 ---------
     write a raw TODO  ->  `promote`  ->  TODO#<id> + .tickets/<id>/
-    `new <msg> [--priority ...] [--area ...] [--target ...]`
+    `new <msg> [--priority ...] [--area ...] [--target ...] [--depends ...]`
                                       ->  create ticket without code anchor
     `set <id> <STATUS> [comment]`     ->  update status + append to ## Log
     `target <id> <value>`             ->  update target milestone + append to ## Log
+    `depend <id> <dep...> [--remove|--clear]`
+                                      ->  add, remove or clear ticket dependencies
     `renumber <old_id> <new_id>`      ->  move ticket dir, update id & TODO#<id> anchors
     `ref <id> <path> [--label ...]`   ->  record out-of-git capture/log path
     `close <id> [comment]`            ->  strip the code marker(s),
@@ -47,7 +49,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date
-from typing import NoReturn, Optional
+from typing import Iterable, NoReturn, Optional
 
 # ---------------------------------------------------------------------------
 # Configuration (edit here to extend the tool)
@@ -113,6 +115,7 @@ class Ticket:
     dir: str
     closed: bool
     target: str = ""
+    depends: tuple[int, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +301,102 @@ def next_id(root: str) -> int:
     return max(ids) + 1 if ids else 1
 
 
+def parse_depends_strict(raw: str) -> tuple[int, ...]:
+    """Parse a frontmatter or CLI `depends` value (`6, 7`, `#6 #7`, `[6, 7]`)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return ()
+    ids: list[int] = []
+    for part in re.split(r"[,\s]+", cleaned):
+        tok = part.lstrip("#").strip()
+        if not tok:
+            continue
+        if not tok.isdigit() or int(tok) <= 0:
+            raise ValueError(f"invalid dependency ID '{part}'")
+        ids.append(int(tok))
+    return tuple(sorted(set(ids)))
+
+
+def format_depends(deps: Iterable[int]) -> str:
+    return ", ".join(str(d) for d in sorted(set(deps)))
+
+
+def unresolved_deps(tid: int, tickets: dict[int, Ticket]) -> list[int]:
+    """Return sorted dependency IDs of `tid` that are not CLOSED (or missing)."""
+    t = tickets.get(tid)
+    if t is None:
+        return []
+    return [d for d in t.depends if d not in tickets or tickets[d].status != "CLOSED"]
+
+
+def find_dep_cycles(tickets: dict[int, Ticket]) -> list[list[int]]:
+    """Return any cycles found in the ticket dependency graph."""
+    # 0 = unvisited, 1 = visiting, 2 = done
+    state: dict[int, int] = {}
+    stack: list[int] = []
+    cycles: list[list[int]] = []
+    seen_cycles: set[tuple[int, ...]] = set()
+
+    def dfs(u: int) -> None:
+        state[u] = 1
+        stack.append(u)
+        t = tickets.get(u)
+        for v in t.depends if t else ():
+            if v not in tickets:
+                continue
+            st = state.get(v, 0)
+            if st == 1:
+                idx = stack.index(v)
+                cyc = stack[idx:]
+                # Canonicalize rotation to avoid duplicate cycle reports.
+                min_i = min(range(len(cyc)), key=lambda i: cyc[i])
+                canon = tuple(cyc[min_i:] + cyc[:min_i])
+                if canon not in seen_cycles:
+                    seen_cycles.add(canon)
+                    cycles.append(list(canon) + [canon[0]])
+            elif st == 0:
+                dfs(v)
+        stack.pop()
+        state[u] = 2
+
+    for tid in sorted(tickets):
+        if state.get(tid, 0) == 0:
+            dfs(tid)
+    return cycles
+
+
+def validate_depends(tid: int, deps: Iterable[int], tickets: dict[int, Ticket]) -> tuple[int, ...]:
+    """Validate that `deps` exist, exclude `tid`, and introduce no cycles."""
+    norm = tuple(sorted(set(deps)))
+    for d in norm:
+        if d == tid:
+            fail(f"ticket #{tid} cannot depend on itself")
+        if d not in tickets:
+            fail(f"dependency ticket #{d} not found")
+    sim = dict(tickets)
+    cur = tickets.get(tid)
+    sim[tid] = Ticket(
+        id=tid,
+        title=cur.title if cur else "",
+        status=cur.status if cur else "OPEN",
+        priority=cur.priority if cur else "medium",
+        area=cur.area if cur else "",
+        dir=cur.dir if cur else "",
+        closed=cur.closed if cur else False,
+        target=cur.target if cur else "",
+        depends=norm,
+    )
+    cycles = find_dep_cycles(sim)
+    if cycles:
+        chain = " -> ".join(f"#{n}" for n in cycles[0])
+        fail(f"dependency cycle detected: {chain}")
+    return norm
+
+
 def load_tickets(root: str) -> dict[int, Ticket]:
     out: dict[int, Ticket] = {}
     base = tickets_base(root)
@@ -311,6 +410,10 @@ def load_tickets(root: str) -> dict[int, Ticket]:
                 continue
             fm = parse_frontmatter(read_text(md))
             tid = int(name)
+            try:
+                deps = parse_depends_strict(fm.get("depends", ""))
+            except ValueError:
+                deps = ()
             out[tid] = Ticket(
                 id=tid,
                 title=fm.get("title", ""),
@@ -320,13 +423,22 @@ def load_tickets(root: str) -> dict[int, Ticket]:
                 dir=tdir,
                 closed=closed,
                 target=fm.get("target", ""),
+                depends=deps,
             )
     return out
 
 
 def ticket_template(
-    tid: int, title: str, priority: str, area: str, created: str, target: str = ""
+    tid: int,
+    title: str,
+    priority: str,
+    area: str,
+    created: str,
+    target: str = "",
+    depends: Iterable[int] = (),
 ) -> str:
+    dep_str = format_depends(depends)
+    dep_line = f"depends: {dep_str}\n" if dep_str else ""
     return (
         f"---\n"
         f"id: {tid}\n"
@@ -335,6 +447,7 @@ def ticket_template(
         f"priority: {priority}\n"
         f"area: {area}\n"
         f"target: {target}\n"
+        f"{dep_line}"
         f"created: {created}\n"
         f"---\n\n"
         f"## Description\n\n"
@@ -349,13 +462,19 @@ def ticket_template(
 
 
 def create_ticket(
-    root: str, tid: int, title: str, priority: str, area: str, target: str = ""
+    root: str,
+    tid: int,
+    title: str,
+    priority: str,
+    area: str,
+    target: str = "",
+    depends: Iterable[int] = (),
 ) -> str:
     tdir = os.path.join(tickets_base(root), str(tid))
     os.makedirs(tdir, exist_ok=True)
     write_text(
         os.path.join(tdir, "ticket.md"),
-        ticket_template(tid, title, priority, area, today(), target),
+        ticket_template(tid, title, priority, area, today(), target, depends),
     )
     return tdir
 
@@ -480,6 +599,22 @@ def update_target(root: str, tid: int, value: str) -> None:
     write_text(md, text)
 
 
+def update_depends(root: str, tid: int, deps: Iterable[int], log_note: Optional[str] = None) -> tuple[int, ...]:
+    tdir, _ = ticket_dir(root, tid)
+    if tdir is None:
+        fail(f"ticket #{tid} not found")
+    tickets = load_tickets(root)
+    norm = validate_depends(tid, deps, tickets)
+    md = os.path.join(tdir, "ticket.md")
+    text = read_text(md)
+    val = format_depends(norm)
+    text = set_frontmatter_field(text, "depends", val, after="target")
+    note = log_note if log_note is not None else f"depends -> {val or '(none)'}"
+    text = append_to_section(text, "## Log", f"- {today()} {note}")
+    write_text(md, text)
+    return norm
+
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -517,10 +652,20 @@ def cmd_new(root: str, args) -> int:
     if args.priority not in PRIORITIES:
         fail(f"priority must be one of {', '.join(PRIORITIES)}")
     tid = next_id(root)
+    deps: tuple[int, ...] = ()
+    if args.depends:
+        raw_deps: list[int] = []
+        for chunk in args.depends:
+            try:
+                raw_deps.extend(parse_depends_strict(chunk))
+            except ValueError as exc:
+                fail(str(exc))
+        deps = validate_depends(tid, raw_deps, load_tickets(root))
     create_ticket(
-        root, tid, args.message, args.priority, args.area or "", (args.target or "").strip()
+        root, tid, args.message, args.priority, args.area or "", (args.target or "").strip(), deps
     )
-    print(f"Created ticket #{tid} (no code anchor). Edit {TICKETS_DIR}/{tid}/ticket.md")
+    dep_msg = f" (depends on {', '.join(f'#{d}' for d in deps)})" if deps else ""
+    print(f"Created ticket #{tid}{dep_msg} (no code anchor). Edit {TICKETS_DIR}/{tid}/ticket.md")
     return 0
 
 
@@ -528,6 +673,12 @@ def cmd_set(root: str, args) -> int:
     status = args.status.upper()
     if status not in STATUSES:
         fail(f"status must be one of {', '.join(STATUSES)}")
+    if status == "IN_PROGRESS":
+        tickets = load_tickets(root)
+        waiting = unresolved_deps(args.id, tickets)
+        if waiting:
+            deps_s = ", ".join(f"#{d}" for d in waiting)
+            print(f"warning: #{args.id} has unresolved dependency: {deps_s}", file=sys.stderr)
     update_status(root, args.id, status, args.comment)
     if args.target is not None:
         update_target(root, args.id, args.target.strip())
@@ -539,6 +690,34 @@ def cmd_target(root: str, args) -> int:
     value = args.value.strip()
     update_target(root, args.id, value)
     print(f"#{args.id} target -> {value}")
+    return 0
+
+
+def cmd_depend(root: str, args) -> int:
+    tickets = load_tickets(root)
+    cur = tickets.get(args.id)
+    if cur is None:
+        fail(f"ticket #{args.id} not found")
+    if args.clear:
+        if args.deps:
+            fail("--clear cannot be combined with dependency IDs")
+        update_depends(root, args.id, ())
+        print(f"#{args.id} depends cleared")
+        return 0
+    if not args.deps:
+        fail("specify at least one dependency ID, or use --clear")
+    parsed: list[int] = []
+    for chunk in args.deps:
+        try:
+            parsed.extend(parse_depends_strict(chunk))
+        except ValueError as exc:
+            fail(str(exc))
+    if args.remove:
+        new_deps = [d for d in cur.depends if d not in set(parsed)]
+    else:
+        new_deps = list(cur.depends) + parsed
+    norm = update_depends(root, args.id, new_deps)
+    print(f"#{args.id} depends -> {format_depends(norm) or '(none)'}")
     return 0
 
 
@@ -621,6 +800,22 @@ def cmd_show(root: str, args) -> int:
     if tdir is None:
         fail(f"ticket #{args.id} not found")
     print(read_text(os.path.join(tdir, "ticket.md")).rstrip())
+    tickets = load_tickets(root)
+    cur = tickets.get(args.id)
+    if cur and cur.depends:
+        print("\nDepends on:")
+        for d in cur.depends:
+            dt = tickets.get(d)
+            if dt is None:
+                print(f"  #{d}  (MISSING)")
+            else:
+                print(f"  #{d}  [{dt.status}] {dt.title}")
+    blocks = sorted(t.id for t in tickets.values() if args.id in t.depends)
+    if blocks:
+        print("\nBlocks:")
+        for b in blocks:
+            bt = tickets[b]
+            print(f"  #{b}  [{bt.status}] {bt.title}")
     locs = [f"{m.path}:{m.line}" for m in scan_markers(root) if m.id == args.id]
     print("\nLive code references:" + (" (none)" if not locs else ""))
     for loc in locs:
@@ -646,6 +841,11 @@ def cmd_list(root: str, args) -> int:
         rows = [t for t in rows if t.priority == args.priority]
     if args.target:
         rows = [t for t in rows if t.target == args.target]
+    if args.ready:
+        rows = [
+            t for t in rows
+            if t.status in ("OPEN", "IN_PROGRESS") and not unresolved_deps(t.id, tickets)
+        ]
     if not rows:
         print("No tickets.")
         return 0
@@ -658,8 +858,10 @@ def cmd_list(root: str, args) -> int:
             print(f"\n{cur_status}")
         area = f" [{t.area}]" if t.area else ""
         target = f" ({t.target})" if t.target else ""
+        waiting = unresolved_deps(t.id, tickets) if t.status != "CLOSED" else []
+        wait_s = f" [waiting on {', '.join(f'#{d}' for d in waiting)}]" if waiting else ""
         refs = locs.get(t.id, 0)
-        print(f"  #{t.id:<3} {t.priority:<6}{area}{target} {t.title}  ({refs} ref)")
+        print(f"  #{t.id:<3} {t.priority:<6}{area}{target} {t.title}{wait_s}  ({refs} ref)")
     return 0
 
 
@@ -728,6 +930,13 @@ def cmd_close(root: str, args) -> int:
 
     update_status(root, args.id, "CLOSED", args.comment)
     print(f"#{args.id} closed and archived to {TICKETS_DIR}/{CLOSED_SUBDIR}/{args.id}/")
+    tickets = load_tickets(root)
+    unblocked = sorted(
+        t.id for t in tickets.values()
+        if t.status != "CLOSED" and args.id in t.depends and not unresolved_deps(t.id, tickets)
+    )
+    if unblocked:
+        print("Unblocked: " + ", ".join(f"#{u}" for u in unblocked))
     return 0
 
 
@@ -763,12 +972,16 @@ def cmd_renumber(root: str, args) -> int:
     by_file: dict[str, list[Marker]] = {}
     for m in markers:
         by_file.setdefault(m.path, []).append(m)
+    dep_holders = sorted(
+        t.id for t in load_tickets(root).values() if old_id in t.depends and t.id != old_id
+    )
 
     rel_old = os.path.relpath(old_dir, root)
     rel_dst = os.path.relpath(dst, root)
+    dep_note = f", updating depends in {len(dep_holders)} ticket(s)" if dep_holders else ""
     print(
         f"Renumbering #{old_id} -> #{new_id} ({rel_old} -> {rel_dst}), "
-        f"updating {len(markers)} marker(s):"
+        f"updating {len(markers)} marker(s){dep_note}:"
     )
     for m in markers:
         print(f"  {m.path}:{m.line}  {m.msg}")
@@ -783,6 +996,20 @@ def cmd_renumber(root: str, args) -> int:
     text = set_frontmatter_field(text, "id", str(new_id))
     text = append_to_section(text, "## Log", f"- {today()} renumbered #{old_id} -> #{new_id}")
     write_text(md, text)
+
+    for holder_id in dep_holders:
+        hdir, _ = ticket_dir(root, holder_id)
+        if hdir is None:
+            continue
+        hmd = os.path.join(hdir, "ticket.md")
+        htext = read_text(hmd)
+        hdeps = parse_depends_strict(parse_frontmatter(htext).get("depends", ""))
+        rewritten = [new_id if d == old_id else d for d in hdeps]
+        htext = set_frontmatter_field(htext, "depends", format_depends(rewritten), after="target")
+        htext = append_to_section(
+            htext, "## Log", f"- {today()} depends updated: #{old_id} -> #{new_id}"
+        )
+        write_text(hmd, htext)
 
     old_prefix = f"TODO#{old_id}"
     new_prefix = f"TODO#{new_id}"
@@ -856,6 +1083,35 @@ def _check_ticket_files(root: str) -> list[str]:
     return errs
 
 
+def _check_ticket_depends(root: str, tickets: dict[int, Ticket]) -> tuple[list[str], list[str]]:
+    """Verify `depends:` syntax, target existence, acyclicity, and warn on blocked IN_PROGRESS."""
+    errs: list[str] = []
+    warns: list[str] = []
+    for tid, t in sorted(tickets.items()):
+        md = os.path.join(t.dir, "ticket.md")
+        rel = os.path.relpath(md, root)
+        raw = parse_frontmatter(read_text(md)).get("depends", "")
+        try:
+            deps = parse_depends_strict(raw)
+        except ValueError as exc:
+            errs.append(f"{rel}: malformed depends '{raw}' ({exc})")
+            continue
+        for d in deps:
+            if d == tid:
+                errs.append(f"{rel}: ticket #{tid} cannot depend on itself")
+            elif d not in tickets:
+                errs.append(f"{rel}: depends on missing ticket #{d}")
+        if t.status == "IN_PROGRESS":
+            waiting = [d for d in deps if d in tickets and tickets[d].status != "CLOSED"]
+            if waiting:
+                deps_s = ", ".join(f"#{d}" for d in waiting)
+                warns.append(f"#{tid} is IN_PROGRESS while waiting on {deps_s}")
+    for cyc in find_dep_cycles(tickets):
+        chain = " -> ".join(f"#{n}" for n in cyc)
+        errs.append(f"dependency cycle: {chain}")
+    return errs, warns
+
+
 def cmd_check(root: str, _args) -> int:
     markers = scan_markers(root)
     tickets = load_tickets(root)
@@ -887,6 +1143,9 @@ def cmd_check(root: str, _args) -> int:
 
     errors.extend(_check_ticket_ids(root))
     errors.extend(_check_ticket_files(root))
+    dep_errs, dep_warns = _check_ticket_depends(root, tickets)
+    errors.extend(dep_errs)
+    warnings.extend(dep_warns)
 
     for w in warnings:
         print(f"warning: {w}")
@@ -915,6 +1174,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--priority", default="medium")
     sp.add_argument("--area", default="")
     sp.add_argument("--target", default="")
+    sp.add_argument("--depends", action="append", default=[], help="dependency ticket ID(s), e.g. 6 or 6,7")
 
     sp = sub.add_parser("set", help="change status and append a log entry")
     sp.add_argument("id", type=int)
@@ -925,6 +1185,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("target", help="update target milestone and append a log entry")
     sp.add_argument("id", type=int)
     sp.add_argument("value")
+
+    sp = sub.add_parser("depend", help="add, remove, or clear ticket dependencies")
+    sp.add_argument("id", type=int)
+    sp.add_argument("deps", nargs="*", help="dependency ticket ID(s), e.g. 6 7 or 6,7")
+    sp.add_argument("--remove", action="store_true", help="remove the given dependency ID(s)")
+    sp.add_argument("--clear", action="store_true", help="remove all dependencies")
 
     sp = sub.add_parser("note", help="append a log entry without changing status")
     sp.add_argument("id", type=int)
@@ -947,6 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--area")
     sp.add_argument("--priority")
     sp.add_argument("--target")
+    sp.add_argument("--ready", action="store_true", help="only OPEN/IN_PROGRESS tickets with all dependencies CLOSED")
 
     sp = sub.add_parser("sync", help="regenerate the refs:auto block in every ticket")
     sp.add_argument("--stage", action="store_true", help="git add changed ticket.md files")
@@ -970,6 +1237,7 @@ COMMANDS = {
     "new": cmd_new,
     "set": cmd_set,
     "target": cmd_target,
+    "depend": cmd_depend,
     "note": cmd_note,
     "attach": cmd_attach,
     "ref": cmd_ref,

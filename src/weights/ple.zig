@@ -29,12 +29,26 @@ pub const OpenError = gguf.ParseFileError || error{
     MissingTensor,
     InvalidShape,
     UnsupportedFormat,
+    DirectIoUnsupported,
 };
 
 /// Errors returned when reading rows from a PLE shard file.
 pub const ReadError = std.Io.File.ReadPositionalError || error{
     RowOutOfRange,
     Truncated,
+    DirectIoFailed,
+};
+
+/// Host-side storage backend for a PLE shard table.
+pub const Mode = enum {
+    /// Read-only `mmap` via the OS page cache (`~4-10 us` warm, sync faults when cold).
+    mmap,
+    /// Read-only `mmap` + `madvise(MADV_WILLNEED)` asynchronous page-cache warm-up
+    /// (recommended on hosts with >= 32 GiB RAM).
+    prefetch,
+    /// Zero-RAM Linux `O_DIRECT` + `io_uring` parallel QD=16 backend (`~341 us`
+    /// median directly from NVMe, 0 bytes of OS page cache).
+    direct_uring,
 };
 
 /// PLE hashing parameters read from the main GGUF header (`<arch>.ple.*`).
@@ -156,13 +170,70 @@ fn readU64Array(header: *const gguf.Header, key: []const u8, dest: []u64) Config
     }
 }
 
-/// Host-side lookup table backed by a GGUF shard file (`mmap` read-only through
-/// the OS page cache with `pread` fallback, zero GPU VRAM).
+const direct_page_bytes: usize = 4096;
+/// Two 4 KiB pages per head so any row crossing a page boundary fits in one SQE.
+const direct_slot_bytes: usize = 2 * direct_page_bytes;
+
+const DirectUring = if (builtin.os.tag == .linux) struct {
+    fd: std.os.linux.fd_t,
+    ring: std.os.linux.IoUring,
+    buf: []align(std.heap.page_size_min) u8,
+
+    fn init(dir: std.Io.Dir, path: []const u8) OpenError!@This() {
+        var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        if (path.len >= path_buf.len) return error.DirectIoUnsupported;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+
+        const open_rc = std.os.linux.openat(
+            dir.handle,
+            path_z,
+            .{ .ACCMODE = .RDONLY, .DIRECT = true, .CLOEXEC = true },
+            0,
+        );
+        if (std.os.linux.errno(open_rc) != .SUCCESS) return error.DirectIoUnsupported;
+        const fd: std.os.linux.fd_t = @intCast(open_rc);
+        errdefer _ = std.os.linux.close(fd);
+
+        var ring = std.os.linux.IoUring.init(64, 0) catch return error.DirectIoUnsupported;
+        errdefer ring.deinit();
+
+        const buf = std.posix.mmap(
+            null,
+            max_heads * direct_slot_bytes,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        ) catch return error.DirectIoUnsupported;
+
+        return .{ .fd = fd, .ring = ring, .buf = buf };
+    }
+
+    fn deinit(self: *@This()) void {
+        std.posix.munmap(self.buf);
+        self.ring.deinit();
+        _ = std.os.linux.close(self.fd);
+        self.* = undefined;
+    }
+} else struct {
+    fn init(_: std.Io.Dir, _: []const u8) OpenError!@This() {
+        return error.DirectIoUnsupported;
+    }
+    fn deinit(_: *@This()) void {
+        // Non-Linux stub: no resources to release.
+    }
+};
+
+/// Host-side lookup table backed by a GGUF shard file (`mmap`, `mmap` +
+/// `MADV_WILLNEED`, or Linux 0-RAM `O_DIRECT` + `io_uring` QD=16, zero GPU VRAM).
 pub const Table = struct {
     file: std.Io.File,
-    /// Read-only memory map of `file` when supported by the OS (eliminates
-    /// per-head `pread` syscalls during decode).
+    /// Read-only memory map of `file` when using `.mmap` or `.prefetch`.
     mapped: ?[]align(std.heap.page_size_min) const u8 = null,
+    /// Active 0-RAM `O_DIRECT` + `io_uring` backend when using `.direct_uring`.
+    direct: ?DirectUring = null,
     /// Byte offset of row 0 in `file` (`header.data_offset + tensor.offset`).
     tensor_start: u64,
     /// Elements per row (`head_dim`, e.g. 128).
@@ -172,10 +243,16 @@ pub const Table = struct {
     /// Encoded bytes per row in the file.
     row_bytes: u64,
     format: quant.Format,
+    mode: Mode = .mmap,
 
-    /// Opens `path` and locates `tensor_name` (typically
-    /// `"per_layer_token_embd.weight"`). Only the tiny shard header is parsed.
+    /// Opens `path` and locates `tensor_name` using the default `.mmap` backend.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, tensor_name: []const u8) OpenError!Table {
+        return openWithMode(gpa, io, dir, path, tensor_name, .mmap);
+    }
+
+    /// Opens `path` and locates `tensor_name` with an explicit storage `mode`.
+    /// Only the tiny shard header is parsed.
+    pub fn openWithMode(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, tensor_name: []const u8, mode: Mode) OpenError!Table {
         var diag: gguf.Diagnostic = .{};
         var header = try gguf.parseFile(gpa, io, dir, path, &diag);
         defer header.deinit();
@@ -191,18 +268,34 @@ pub const Table = struct {
         }
 
         const file = try dir.openFile(io, path, .{});
+        errdefer file.close(io);
         const tensor_start = header.data_offset + tensor.offset;
         const row_bytes = tensor.format.bytesFor(head_dim);
-        const mapped = mapReadOnly(file, tensor_start + row_count * row_bytes);
-        return .{
+
+        var table: Table = .{
             .file = file,
-            .mapped = mapped,
+            .mapped = null,
+            .direct = null,
             .tensor_start = tensor_start,
             .head_dim = head_dim,
             .row_count = row_count,
             .row_bytes = row_bytes,
             .format = tensor.format,
+            .mode = mode,
         };
+        switch (mode) {
+            .mmap => {
+                table.mapped = mapReadOnly(file, tensor_start + row_count * row_bytes);
+            },
+            .prefetch => {
+                table.mapped = mapReadOnly(file, tensor_start + row_count * row_bytes);
+                table.prefetch();
+            },
+            .direct_uring => {
+                table.direct = try DirectUring.init(dir, path);
+            },
+        }
+        return table;
     }
 
     fn mapReadOnly(file: std.Io.File, need_bytes: u64) ?[]align(std.heap.page_size_min) const u8 {
@@ -212,8 +305,34 @@ pub const Table = struct {
         return ptr;
     }
 
-    /// Closes the backing file and unmaps it if mapped.
+    /// Asynchronously asks the OS to fault the entire mapped PLE shard into the
+    /// page cache (`MADV_WILLNEED`, no-op when unmapped or non-Linux).
+    pub fn prefetch(self: *const Table) void {
+        if (comptime builtin.os.tag != .linux) return;
+        const mem = self.mapped orelse return;
+        _ = std.os.linux.madvise(@constCast(mem.ptr), mem.len, std.os.linux.MADV.WILLNEED);
+    }
+
+    /// Asynchronously prefetches only the pages backing `rows` (`MADV_WILLNEED`,
+    /// no-op when unmapped or non-Linux).
+    pub fn prefetchRows(self: *const Table, rows: []const u32) void {
+        if (comptime builtin.os.tag != .linux) return;
+        const mem = self.mapped orelse return;
+        const row_len: usize = @intCast(self.row_bytes);
+        for (rows) |row| {
+            if (@as(u64, row) >= self.row_count) continue;
+            const offset: usize = @intCast(self.tensor_start + @as(u64, row) * self.row_bytes);
+            if (offset + row_len > mem.len) continue;
+            const page_start = offset & ~@as(usize, direct_page_bytes - 1);
+            const page_end = std.mem.alignForward(usize, offset + row_len, direct_page_bytes);
+            const len = @min(page_end, mem.len) - page_start;
+            _ = std.os.linux.madvise(@constCast(mem.ptr + page_start), len, std.os.linux.MADV.WILLNEED);
+        }
+    }
+
+    /// Closes the backing file, unmaps any mapping, and releases any `io_uring`.
     pub fn close(self: *Table, io: std.Io) void {
+        if (self.direct) |*dir_ring| dir_ring.deinit();
         if (comptime builtin.os.tag == .linux) {
             if (self.mapped) |mem| std.posix.munmap(mem);
         }
@@ -221,10 +340,72 @@ pub const Table = struct {
         self.* = undefined;
     }
 
+    fn decodeRow(self: *const Table, raw: []const u8, dst: []f32) void {
+        switch (self.format) {
+            .iq4_nl => quant.iq4.dequantizeNl(raw, dst),
+            .f16 => {
+                for (dst, 0..) |*slot, elem| {
+                    slot.* = @as(f16, @bitCast(std.mem.readInt(u16, raw[2 * elem ..][0..2], .little)));
+                }
+            },
+            .f32 => {
+                for (dst, 0..) |*slot, elem| {
+                    slot.* = @bitCast(std.mem.readInt(u32, raw[4 * elem ..][0..4], .little));
+                }
+            },
+            .bf16, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .nvfp4 => unreachable,
+        }
+    }
+
+    fn gatherDirect(self: *Table, rows: []const u32, out: []f32) ReadError!void {
+        if (comptime builtin.os.tag != .linux) return error.DirectIoFailed;
+        const dir_ring = &(self.direct.?);
+        const row_len: usize = @intCast(self.row_bytes);
+        std.debug.assert(rows.len <= max_heads and row_len <= direct_page_bytes);
+
+        var in_pages: [max_heads]usize = undefined;
+        for (rows, 0..) |row, idx| {
+            if (@as(u64, row) >= self.row_count) return error.RowOutOfRange;
+            const offset = self.tensor_start + @as(u64, row) * self.row_bytes;
+            const aligned_off = offset & ~@as(u64, direct_page_bytes - 1);
+            const in_page: usize = @intCast(offset - aligned_off);
+            const read_len: usize = if (in_page + row_len > direct_page_bytes) direct_slot_bytes else direct_page_bytes;
+            in_pages[idx] = in_page;
+            _ = dir_ring.ring.read(
+                idx,
+                dir_ring.fd,
+                .{ .buffer = dir_ring.buf[idx * direct_slot_bytes ..][0..read_len] },
+                aligned_off,
+            ) catch return error.DirectIoFailed;
+        }
+
+        const n_reqs: u32 = @intCast(rows.len);
+        _ = dir_ring.ring.submit_and_wait(n_reqs) catch return error.DirectIoFailed;
+
+        var cqes: [max_heads]std.os.linux.io_uring_cqe = undefined;
+        var reaped: u32 = 0;
+        while (reaped < n_reqs) {
+            const got = dir_ring.ring.copy_cqes(cqes[0 .. n_reqs - reaped], n_reqs - reaped) catch return error.DirectIoFailed;
+            for (cqes[0..got]) |cqe| {
+                const idx: usize = @intCast(cqe.user_data);
+                if (cqe.res < 0) return error.DirectIoFailed;
+                if (@as(usize, @intCast(cqe.res)) < in_pages[idx] + row_len) return error.Truncated;
+            }
+            reaped += got;
+        }
+
+        for (0..rows.len) |idx| {
+            const raw = dir_ring.buf[idx * direct_slot_bytes + in_pages[idx] ..][0..row_len];
+            self.decodeRow(raw, out[idx * self.head_dim ..][0..self.head_dim]);
+        }
+    }
+
     /// Reads and decodes `rows` into `out` (`rows.len * head_dim` floats),
     /// laid out head-major (`rows[h]` → `out[h * head_dim ..][0..head_dim]`).
-    pub fn gather(self: *const Table, io: std.Io, rows: []const u32, out: []f32) ReadError!void {
+    pub fn gather(self: *Table, io: std.Io, rows: []const u32, out: []f32) ReadError!void {
         std.debug.assert(out.len == rows.len * self.head_dim);
+        if (self.direct != null) return self.gatherDirect(rows, out);
+
         // Up to 512 floats in F32 (2 KiB) fits on stack; Qwen4 IQ4_NL row is 72 B.
         var raw_buf: [2048]u8 = undefined;
         std.debug.assert(self.row_bytes <= raw_buf.len);
@@ -242,21 +423,7 @@ pub const Table = struct {
                 if (try self.file.readPositionalAll(io, slice, offset) != slice.len) return error.Truncated;
                 break :blk slice;
             };
-            const dst = out[idx * self.head_dim ..][0..self.head_dim];
-            switch (self.format) {
-                .iq4_nl => quant.iq4.dequantizeNl(raw, dst),
-                .f16 => {
-                    for (dst, 0..) |*slot, elem| {
-                        slot.* = @as(f16, @bitCast(std.mem.readInt(u16, raw[2 * elem ..][0..2], .little)));
-                    }
-                },
-                .f32 => {
-                    for (dst, 0..) |*slot, elem| {
-                        slot.* = @bitCast(std.mem.readInt(u32, raw[4 * elem ..][0..4], .little));
-                    }
-                },
-                .bf16, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .nvfp4 => unreachable,
-            }
+            self.decodeRow(raw, out[idx * self.head_dim ..][0..self.head_dim]);
         }
     }
 };
@@ -311,4 +478,79 @@ test "hashRows: EOS window reset and multiplicative-XOR formula" {
     const tri4 = bi4 ^ (999 * 7);
     try std.testing.expectEqual(@as(u32, @intCast(bi4 % 101 + 0)), rows[0]);
     try std.testing.expectEqual(@as(u32, @intCast(tri4 % 107 + 204)), rows[2]);
+}
+
+test "Table direct_uring gather matches mmap bit for bit including page-crossing rows" {
+    if (comptime builtin.os.tag != .linux) return;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // Build a tiny synthetic f32 GGUF shard in the current directory's `.zig-cache`
+    // (real ext4/btrfs filesystem so O_DIRECT works; falls back to skip if unsupported).
+    const path = ".zig-cache/ple_direct_test.gguf";
+    const head_dim: u32 = 16; // 64 bytes/row in f32
+    const row_count: u64 = 200; // 12,800 bytes -> spans multiple 4 KiB pages
+    const tensor_name = "ple.test";
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    // GGUF v3 header: magic, version=3, n_tensors=1, n_kv=0
+    try buf.appendSlice(gpa, "GGUF");
+    var tmp4: [4]u8 = undefined;
+    var tmp8: [8]u8 = undefined;
+    std.mem.writeInt(u32, &tmp4, 3, .little);
+    try buf.appendSlice(gpa, &tmp4);
+    std.mem.writeInt(u64, &tmp8, 1, .little);
+    try buf.appendSlice(gpa, &tmp8);
+    std.mem.writeInt(u64, &tmp8, 0, .little);
+    try buf.appendSlice(gpa, &tmp8);
+    // Tensor info: name, ndims=2, shape=[16, 200], type=0 (F32), offset=0
+    std.mem.writeInt(u64, &tmp8, tensor_name.len, .little);
+    try buf.appendSlice(gpa, &tmp8);
+    try buf.appendSlice(gpa, tensor_name);
+    std.mem.writeInt(u32, &tmp4, 2, .little);
+    try buf.appendSlice(gpa, &tmp4);
+    std.mem.writeInt(u64, &tmp8, head_dim, .little);
+    try buf.appendSlice(gpa, &tmp8);
+    std.mem.writeInt(u64, &tmp8, row_count, .little);
+    try buf.appendSlice(gpa, &tmp8);
+    std.mem.writeInt(u32, &tmp4, 0, .little);
+    try buf.appendSlice(gpa, &tmp4);
+    std.mem.writeInt(u64, &tmp8, 0, .little);
+    try buf.appendSlice(gpa, &tmp8);
+    // Pad header to 32-byte GGUF alignment (data_offset = 64 -> row 63 crosses 4096!)
+    while (buf.items.len % 32 != 0) try buf.append(gpa, 0);
+    for (0..row_count) |r| {
+        for (0..head_dim) |c| {
+            const val: f32 = @floatFromInt(r * 100 + c);
+            std.mem.writeInt(u32, &tmp4, @bitCast(val), .little);
+            try buf.appendSlice(gpa, &tmp4);
+        }
+    }
+    // Pad file end to 4 KiB multiple for O_DIRECT tail safety.
+    while (buf.items.len % 4096 != 0) try buf.append(gpa, 0);
+
+    {
+        const out_file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer out_file.close(io);
+        try out_file.writePositionalAll(io, buf.items, 0);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var t_mmap = try Table.openWithMode(gpa, io, .cwd(), path, tensor_name, .prefetch);
+    defer t_mmap.close(io);
+    var t_direct = Table.openWithMode(gpa, io, .cwd(), path, tensor_name, .direct_uring) catch |err| switch (err) {
+        error.DirectIoUnsupported => return,
+        else => return err,
+    };
+    defer t_direct.close(io);
+
+    // Include row 63 (straddles 4096-byte page boundary when data_offset == 64).
+    const picks = [_]u32{ 0, 1, 62, 63, 64, 127, 128, 199 };
+    var out_mmap: [picks.len * head_dim]f32 = undefined;
+    var out_direct: [picks.len * head_dim]f32 = undefined;
+    t_mmap.prefetchRows(&picks);
+    try t_mmap.gather(io, &picks, &out_mmap);
+    try t_direct.gather(io, &picks, &out_direct);
+    try std.testing.expectEqualSlices(f32, &out_mmap, &out_direct);
 }

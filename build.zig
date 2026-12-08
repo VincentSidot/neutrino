@@ -446,6 +446,7 @@ pub fn build(b: *std.Build) void {
         mtp_options.addOption([]const u8, "prompt", b.option([]const u8, "mtp-prompt", "Reference prompt to seed MTP speculative decoding (p1..p4, long1)") orelse "long1");
         mtp_options.addOption(u32, "prefill", b.option(u32, "mtp-prefill", "Prompt tokens to prefill before greedy generation") orelse 256);
         mtp_options.addOption(u32, "gen", b.option(u32, "mtp-gen", "Greedy tokens to generate and verify losslessly") orelse 128);
+        mtp_options.addOption([]const u8, "ple", b.option([]const u8, "mtp-ple", "Host PLE Shard 2 backend: mmap (default), prefetch (MADV_WILLNEED), or direct (0-RAM O_DIRECT + io_uring QD=16)") orelse "mmap");
         const mtp_mod = b.createModule(.{
             .root_source_file = b.path("tests/qwen4_mtp.zig"),
             .target = target,

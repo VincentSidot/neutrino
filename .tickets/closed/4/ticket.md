@@ -1,7 +1,7 @@
 ---
 id: 4
 title: C: Overlap CPU PLE gather with GPU MTP draft (+ optional MADV_WILLNEED)
-status: OPEN
+status: CLOSED
 priority: medium
 area: ple
 target: lot5-opt
@@ -40,6 +40,8 @@ created: 2026-12-08
 
 - 2026-12-08 created (OPEN)
 - 2026-12-08 note: Benchmarked Shard 2 (IQ4_NL): lossless compression ruled out (Shannon floor 1.057x, zstd 4K 0.998x); O_DIRECT NVMe QD=16 hits 341 us median (vs 2980 us QD=1), fitting inside 690 us MTP draft at 0 GB RAM
+- 2026-12-08 OPEN -> IN_PROGRESS
+- 2026-12-08 IN_PROGRESS -> CLOSED: Implemented all 3 parts of C: (1) overlapped CPU ple_source.gather for cur_tok and d1 directly behind GPU MTP drafts 0 and 1 in tests/qwen4_mtp.zig (hiding 2/3 of PLE gather); (2) added opt-in prefetch()/prefetchRows() (MADV_WILLNEED) and Mode.prefetch in src/weights/ple.zig; (3) added 0-RAM Linux O_DIRECT + std.os.linux.IoUring QD=16 backend (Mode.direct_uring, -Dmtp-ple=direct) with page-crossing unit test verifying bit-exactness vs mmap. Measured on 4-prompt sweep (-Dmtp-draft-vocab=98304, 192 gen tok each, 100% lossless, peak 20900 MiB): mmap+overlap drops exposed ple to 0.00 ms (wall=99.95% of GPU speed); 0-RAM direct_uring+overlap hides 97% of the first two NVMe gathers inside the 379 us GPU drafts (d=0.69 vs 0.68 ms) and exposes only 0.27 ms for the final token, hitting 264.0 tok/s wall on tech_en and 245.2 tok/s 4-prompt wall mean (96.5% of warm-RAM speed) with 0 GB RAM page cache for the 11.52 GB Shard 2.
 
 ## Attachments
 

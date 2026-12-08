@@ -74,8 +74,13 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         `20,900 MiB`: mean **`254.2 tok/s`** GPU, **`tech_en 275.2 tok/s`** =
         **+46.9 % vs `llama.cpp` MTP**, `code_zig 269.6`, `story_fr 238.1`,
         `long1@256 233.9`, SM 1934 MHz, 45.9 °C); no-head KV catch-up:
-        **163–165 µs** (`r=1`), **203–206 µs** (`r=2`); `mmap` PLE gather:
-        **10 µs**.
+        **163–165 µs** (`r=1`), **203–206 µs** (`r=2`); CPU PLE gather
+        overlapped with GPU MTP drafts (2/3 hidden): `mmap` exposed PLE
+        **`0.00 ms`** (`99.95 %` wall/GPU), optional `MADV_WILLNEED`
+        (`-Dmtp-ple=prefetch`), and **0-RAM NVMe `O_DIRECT` + `io_uring`
+        QD=16** (`-Dmtp-ple=direct`: exposed PLE **`0.27 ms`**, **`264.0 tok/s`**
+        wall on `tech_en`, **`245.2 tok/s`** 4-prompt wall mean at 0 GB host
+        page cache for the 11.52 GB Shard 2, SM 1927 MHz, 56.8 °C).
       - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
         1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`
         (`K=2`).

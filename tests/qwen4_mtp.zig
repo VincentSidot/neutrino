@@ -88,7 +88,7 @@ const PleSource = struct {
     rows: [weights.ple.max_heads]u32 = @splat(0),
     values: []f32,
 
-    fn open(gpa: std.mem.Allocator, model_path: []const u8) !PleSource {
+    fn open(gpa: std.mem.Allocator, model_path: []const u8, mode: weights.ple.Mode) !PleSource {
         var diag: weights.gguf.Diagnostic = .{};
         var header = try weights.gguf.parseFile(gpa, io, .cwd(), model_path, &diag);
         defer header.deinit();
@@ -99,7 +99,7 @@ const PleSource = struct {
         const shard2 = try std.mem.concat(gpa, u8, &.{ prefix, "-00002-of-00002.gguf" });
         defer gpa.free(shard2);
 
-        const table = try weights.ple.Table.open(gpa, io, .cwd(), shard2, "per_layer_token_embd.weight");
+        const table = try weights.ple.Table.openWithMode(gpa, io, .cwd(), shard2, "per_layer_token_embd.weight", mode);
         const values = try gpa.alloc(f32, cfg.totalWidth());
         return .{ .cfg = cfg, .table = table, .values = values };
     }
@@ -272,9 +272,13 @@ fn runSpecPolicy(
         history[pos_base] = cur_tok;
         try testing.expectEqual(ref_gen[committed], cur_tok);
 
+        const prefix_len: usize = @min(2, pos_base);
+        for (0..prefix_len) |i| local_win[i] = history[pos_base - prefix_len + i];
+        pass_tokens[0] = cur_tok;
+        local_win[prefix_len] = cur_tok;
+
         const t_d0 = std.Io.Timestamp.now(io, .awake);
         try mtp_gpu.setRows(1);
-        pass_tokens[0] = cur_tok;
         var d_in: u32 = cur_tok;
         var actual_k: u32 = 0;
         for (0..policy.max_k) |d_idx| {
@@ -282,10 +286,15 @@ fn runSpecPolicy(
             try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp_gpu.stream);
             try mtp_gpu.writeRegister("tokens", std.mem.asBytes(&d_in));
             try mtp_gpu.enqueue(.phases_graph);
+            // Overlap CPU PLE gather for `pass_tokens[d_idx]` with GPU Draft `d_idx`
+            // so 2/3 of cold NVMe or page-cache PLE latency is hidden behind the GPU.
+            const vals = try ple_source.gather(local_win[0 .. prefix_len + d_idx + 1], prefix_len + d_idx);
+            @memcpy(ple_batch[d_idx * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], vals);
             var d_out: [2]u32 = undefined;
             try mtp_gpu.readInts("top1", &d_out);
             const margin: f32 = @bitCast(d_out[1]);
             pass_tokens[d_idx + 1] = d_out[0];
+            local_win[prefix_len + d_idx + 1] = d_out[0];
             d_in = d_out[0];
             actual_k += 1;
             drafted_by_slot[d_idx] += 1;
@@ -297,13 +306,9 @@ fn runSpecPolicy(
 
         const verify_rows = actual_k + 1;
         const t_p0 = std.Io.Timestamp.now(io, .awake);
-        const prefix_len: usize = @min(2, pos_base);
-        for (0..prefix_len) |i| local_win[i] = history[pos_base - prefix_len + i];
-        for (0..verify_rows) |r| local_win[prefix_len + r] = pass_tokens[r];
-        for (0..verify_rows) |r| {
-            const vals = try ple_source.gather(local_win[0 .. prefix_len + verify_rows], prefix_len + r);
-            @memcpy(ple_batch[r * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], vals);
-        }
+        // Only the final drafted token (`actual_k`) remains after the overlapped drafts.
+        const last_vals = try ple_source.gather(local_win[0 .. prefix_len + verify_rows], prefix_len + actual_k);
+        @memcpy(ple_batch[actual_k * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], last_vals);
         ple_ns += @intCast(t_p0.untilNow(io, .awake).toNanoseconds());
 
         const t_v0 = std.Io.Timestamp.now(io, .awake);
@@ -516,7 +521,15 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
     defer gpa.free(prompt_ids);
     for (raw_tokens[0..prefill_len], prompt_ids) |tok, *dst| dst.* = @intCast(tok);
 
-    var ple_source = try PleSource.open(gpa, options.model_path);
+    const ple_mode: weights.ple.Mode = if (std.mem.eql(u8, mtp_options.ple, "direct"))
+        .direct_uring
+    else if (std.mem.eql(u8, mtp_options.ple, "prefetch"))
+        .prefetch
+    else if (std.mem.eql(u8, mtp_options.ple, "mmap"))
+        .mmap
+    else
+        return error.InvalidPleMode;
+    var ple_source = try PleSource.open(gpa, options.model_path, ple_mode);
     defer ple_source.deinit(gpa);
     const ple_batch = try gpa.alloc(f32, max_rows * main_model.dims.ple_dim);
     defer gpa.free(ple_batch);
@@ -546,12 +559,13 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
 
     const mem_after_init = try cuda.memInfo();
     std.debug.print(
-        "\nqwen4_mtp loaded: main={d} MB, mtp_own={d} MB (head_q4k={}, draft_vocab={d}), card_used={d} MiB / {d} MiB\n",
+        "\nqwen4_mtp loaded: main={d} MB, mtp_own={d} MB (head_q4k={}, draft_vocab={d}, ple={s}), card_used={d} MiB / {d} MiB\n",
         .{
             main_layout.weights_bytes / 1_000_000,
             mtp_layout.weights_bytes / 1_000_000,
             mtp_model.head_q4k,
             mtp_model.draft_vocab,
+            @tagName(ple_mode),
             mem_after_init.used() / (1 << 20),
             mem_after_init.total / (1 << 20),
         },

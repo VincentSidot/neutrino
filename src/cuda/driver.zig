@@ -346,6 +346,10 @@ pub extern "cuda" fn cuMemcpyDtoH_v2(dst_host: *anyopaque, src_device: DevicePtr
 pub extern "cuda" fn cuMemcpyHtoDAsync_v2(dst_device: DevicePtr, src_host: *const anyopaque, byte_count: usize, stream: ?Stream) callconv(.c) Result;
 /// `cuMemcpyDtoHAsync` (header: `cuMemcpyDtoHAsync_v2`).
 pub extern "cuda" fn cuMemcpyDtoHAsync_v2(dst_host: *anyopaque, src_device: DevicePtr, byte_count: usize, stream: ?Stream) callconv(.c) Result;
+/// `cuMemcpyDtoD` (header: `cuMemcpyDtoD_v2`).
+pub extern "cuda" fn cuMemcpyDtoD_v2(dst_device: DevicePtr, src_device: DevicePtr, byte_count: usize) callconv(.c) Result;
+/// `cuMemcpyDtoDAsync` (header: `cuMemcpyDtoDAsync_v2`).
+pub extern "cuda" fn cuMemcpyDtoDAsync_v2(dst_device: DevicePtr, src_device: DevicePtr, byte_count: usize, stream: ?Stream) callconv(.c) Result;
 
 /// `cuStreamCreate`.
 pub extern "cuda" fn cuStreamCreate(phstream: *?Stream, flags: StreamFlags) callconv(.c) Result;

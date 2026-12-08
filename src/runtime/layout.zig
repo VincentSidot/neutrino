@@ -338,6 +338,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                     visit.layer = entry.visit.layer orelse abi.no_layer;
                     comptime var slot: usize = 0;
                     inline for (entry.tensors) |item| {
+                        comptime if (item.shared) @compileError("tensor '" ++ item.tensor.name ++ "' is shared: use fillShared");
                         visit.tensors[slot] = weights_base + item.arena_offset;
                         slot += 1;
                         inline for (item.companions) |maybe| {
@@ -350,6 +351,50 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                     }
                     table[idx] = visit;
                 }
+            }
+
+            /// Like `fill`, resolving tensors marked `shared` against
+            /// `SharedLayout.placements` at `shared_weights_base`. Verified at
+            /// comptime: name, format and shape must match.
+            pub fn fillShared(comptime SharedLayout: type, table: *[visit_count]Visit, weights_base: u64, shared_weights_base: u64, state_base: u64) void {
+                @setEvalBranchQuota(10_000_000);
+                inline for (bound.visits, 0..) |entry, idx| {
+                    var visit: Visit = std.mem.zeroes(Visit);
+                    visit.variant = entry.variant;
+                    visit.pass = entry.visit.pass;
+                    visit.layer = entry.visit.layer orelse abi.no_layer;
+                    comptime var slot: usize = 0;
+                    inline for (entry.tensors) |item| {
+                        if (comptime item.shared) {
+                            const shared_offset = comptime findSharedOffset(SharedLayout, item.tensor);
+                            visit.tensors[slot] = shared_weights_base + shared_offset;
+                        } else {
+                            visit.tensors[slot] = weights_base + item.arena_offset;
+                        }
+                        slot += 1;
+                        inline for (item.companions) |maybe| {
+                            visit.tensors[slot] = if (maybe) |comp| weights_base + comp.arena_offset else 0;
+                            slot += 1;
+                        }
+                    }
+                    inline for (0..entry.visit.block.state.len) |state_idx| {
+                        visit.state[state_idx] = state_base + state_offsets[idx][state_idx];
+                    }
+                    table[idx] = visit;
+                }
+            }
+
+            fn findSharedOffset(comptime SharedLayout: type, comptime want: model.profile.Tensor) u64 {
+                @setEvalBranchQuota(10_000_000);
+                for (SharedLayout.placements) |placed| {
+                    if (std.mem.eql(u8, placed.tensor.name, want.name)) {
+                        if (placed.tensor.format != want.format or !std.mem.eql(u64, placed.tensor.shape, want.shape)) {
+                            @compileError("shared tensor '" ++ want.name ++ "' format or shape differs from parent layout");
+                        }
+                        return placed.arena_offset;
+                    }
+                }
+                @compileError("shared tensor '" ++ want.name ++ "' is not placed in parent layout");
             }
         };
     }

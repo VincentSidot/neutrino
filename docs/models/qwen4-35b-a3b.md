@@ -5,20 +5,19 @@ generic across architectures while tackling a modern hybrid-attention MoE with
 Hyper-Connections and an offloaded Per-Layer N-Gram Embedding table (PLE /
 Engram).
 
-> Status: **End-to-end validated & deeply optimized (`phases_graph`, Lot 4c) on
-> RTX 3090 (2026-12-08).** All 40 backbone layers (`30` Gated DeltaNet + `1` PLE
-> on `blk.1` + `10` QSA with GQA 8:1 shared-KV FlashDecoding) + Head run with
-> **native compact `IQ4_XS`/`Q5_K` and 0-overhead coalesced SoA `Q4_K`/`Q6_K`
-> kernels** (18.54 GiB device weights = 0 bytes overhead vs GGUF, peak
-> **20,186 MiB / 19.71 GiB** VRAM) and `-Dact-bits=8` (`Q8_1`-style activations)
-> at **173.9–174.3 tok/s** (ctx ~76, **+27.7 % faster than `llama.cpp` CUDA
-> `136.5 tok/s`**, 52 % of HBM ceiling) and **167.7 tok/s** (ctx ~2180, sparse
-> top-512 QSA active, 50 % of HBM ceiling). Validated on `p1` (8/8 top-1, KL
-> `9.368e-3`) and `long1` (2112 tokens: perplexity **4.9507** vs `llama.cpp`
-> **4.9170**, last 16 sparse positions 16/16 top-1, KL `9.040e-5`). Facts marked
-> `[gguf]` were read directly from the downloaded Unsloth `UD-IQ4_XS` shards
-> with `tools/gguf_list.py --meta`, and operator equations were verified against
-> `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp`).
+> Status: **End-to-end validated, deeply optimized (`phases_graph`, Lot 4c), and
+> running native MTP (`blk.40`, Lot 5) lossless speculative decoding on RTX 3090
+> (2026-12-08).** Single-token decode hits **173.9–174.3 tok/s** (ctx ~76,
+> **+27.7 % faster than `llama.cpp` CUDA `136.5 tok/s`**, peak **20,186 MiB**)
+> and **167.7 tok/s** (ctx ~2180 sparse top-512). Native MTP (`blk.40`, sharing
+> `token_embd` + `output` with 0 duplication, peak **20,826–20,900 MiB**) hits
+> **200.6–211.1 tok/s** on natural prose (`68–73 %` `d1` acceptance) and
+> **274.0 tok/s** on high-predictability recall at ctx 2048 sparse — **100 %
+> lossless** bit-exact greedy decode (vs `llama.cpp` MTP `163.3 tok/s` @ `K=1`
+> and `187.4 tok/s` @ `K=2`). Facts marked `[gguf]` were read directly from the
+> downloaded Unsloth `UD-IQ4_XS` shards with `tools/gguf_list.py --meta`, and
+> operator equations were verified against `llama.cpp` `4e79b8616`
+> (`src/models/qwen4exp.cpp` and `common/speculative.cpp`).
 
 ## Weights on disk `[gguf]`
 
@@ -172,13 +171,38 @@ SoA, `Q8_0`, `BF16`, `F16`, `F32`):
       FlashDecoding** (`qsa_flash_split` 8-cell SMEM tile + `ex2.approx.ftz.f32`
       + `qsa_flash_reduce` gate/quant: **`295 → 119 µs`** at ctx 1024, **2.48×**).
 
+## Native MTP (`blk.40`) speculative decoding (2026-12-08, Lot 5)
+
+- **Architecture**: `src/models/qwen4_mtp.zig` (`qwen4_mtp`) loads only the 30
+  private `blk.40.*` tensors (`593 MB`, all 17 matrices in `Q5_K`) and borrows
+  `token_embd.weight` (`350 MB`) and `output.weight` (`417 MB`) directly from
+  the backbone's device buffer via generic `resolve.Options.shared` +
+  `Layout.fillShared` + `Engine.initShared` (**0 bytes duplicated**).
+- **Fast path**:
+  - Zero-copy DeltaNet rollback (`max_rows`-slot `ssm_state` ring on
+    `setPosition`), fused multi-row `gdnDeltaUpdateSq`, coalesced 5-load
+    `rowLoadQ6`/`rowLoadQ5`, and causal intra-pass conv reads (verified
+    **bit-exact** across 2112 sparse positions at `rows = 4`: `1.82×` single-step
+    time).
+  - Deterministic 2-stage on-device `argmax` (`top1`, 4–16 B DtoH instead of
+    1–4 MB logits), GPU-only `copyDtoDAsync` for `res_hc → mtp_h`, read-only
+    Linux `mmap` for host PLE Shard 2 (`340 µs → 10 µs`), and a no-head CUDA
+    graph prefix (`catchup_launches`) for teacher-forced MTP KV sync.
+  - All `qwen4_mtp` kernels assemble with **`STACK: 0`, `LOCAL: 0`**.
+- **Measured performance (`zig build test-qwen4-mtp -Dact-bits=8`, 100 % lossless)**:
+
+| Mode | Prompt / ctx | Acceptance (`d1` / `d2`) | Draft / Catch-up / Verify | Committed tok/s | Peak VRAM | Clock / Temp |
+|---|---|---|---|---|---|---|
+| Baseline (`rows=1`, `max-rows=1`) | `p1` (~76) / `long1` (~2180) | — | — | `174.3` / `167.7` | `20,186 MiB` | `1975 MHz` / `39 °C` |
+| **MTP `K=1`** (`max-rows=2`) | `long1@256` (prose) | `73.0 %` (`1.73 tok/pass`) | `0.69` / `0.13` / `7.34 ms` | **`211.1 tok/s`** | `20,826 MiB` | `1956 MHz` / `42.0 °C` |
+| **MTP `K=2`** (`max-rows=3`) | `long1@256` (prose) | `72 %` / `48 %` (`2.21 tok/pass`) | `1.39` / `0.16` / `8.89 ms` | **`210.8 tok/s`** | `20,900 MiB` | `1950 MHz` / `39.6 °C` |
+| **MTP `K=1`** (`max-rows=3`) | `p1` (short) | `68.4 %` (`1.68 tok/pass`) | `0.69` / `0.13` / `7.36 ms` | **`200.6 tok/s`** | `20,900 MiB` | `1887 MHz` / `48.3 °C` |
+| **MTP `K=2`** (`max-rows=3`) | `long1@2048` (sparse recall) | `100 %` / `100 %` (`3.00 tok/pass`) | `1.43` / `0.26` / `9.25 ms` | **`274.0 tok/s`** | `20,900 MiB` | `1887 MHz` / `49.2 °C` |
+| `llama.cpp` MTP `K=1` / `K=2` | prose (`-n 128 --temp 0`) | native `draft-mtp` | — | `163.3` / `187.4` | `20,810 MiB` | `1960 MHz` / `46.5 °C` |
+
 ## Next steps
 
-1. **Lot 5 — Native MTP (`blk.40`) speculative decoding**: load `blk.40` (17
-   `Q5_K` matrices, `+0.55 GiB` → `19.09 GiB` total weights), implement the
-   `nextn` embed+hidden fusion + MTP draft block, and wire multi-row
-   speculative verification (`-Dmax-rows=2..4`).
-2. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM
+1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM
    pressure for long contexts (`>= 32k`) and test RAM offload strategies.
-3. **Default target switch**: make `qwen4_35b_a3b` the default `-Dtarget-model`
-   once MTP and long-context fingerprints are locked in `tests/fingerprints.json`.
+2. **Default target switch**: make `qwen4_35b_a3b` the default `-Dtarget-model`
+   once long-context fingerprints are locked in `tests/fingerprints.json`.

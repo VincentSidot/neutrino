@@ -1,0 +1,96 @@
+//! Qwen4-35B-A3B native Multi-Token Prediction (MTP, `blk.40`) draft block.
+//!
+//! Shares `token_embd.weight` (350 MB) and `output.weight` (417 MB) directly
+//! from the backbone's device weights buffer via `resolve.Options.shared`, so
+//! loading `blk.40` adds only its 30 private tensors (~590 MB) and 1-layer
+//! QSA KV + indexer cache (~10.5 MiB).
+//!
+//! `Advance` is placed immediately after `blk.40` and before `MtpHead`, so
+//! catching up the MTP KV cache on accepted/prefill tokens can run the prefix
+//! `[0 .. catchup_launches]` without paying for `output.weight` logits.
+
+const std = @import("std");
+const model = @import("model");
+const runtime = @import("runtime");
+const blocks = @import("blocks");
+const qwen4 = blocks.qwen4;
+const main_model = @import("qwen4_35b_a3b.zig");
+
+/// Dimensions shared with the backbone.
+pub const dims = main_model.dims;
+
+/// Worst case the MTP buffers are sized for (matches backbone).
+pub const limits = main_model.limits;
+
+/// Physical layer index of the MTP block in the GGUF.
+pub const mtp_layer: u32 = main_model.n_layer;
+
+fn mtpPrep(_: u32, _: u32) model.desc.Block {
+    return .of(qwen4.MtpPrep(dims));
+}
+
+fn mtpLayer(_: u32, _: u32) model.desc.Block {
+    return .of(qwen4.Layer(.{
+        .dims = dims,
+        .kind = .qsa,
+        .has_ple = false,
+        .max_ctx = limits.max_ctx,
+        .max_rows = limits.max_rows,
+    }));
+}
+
+fn mtpHead(_: u32, _: u32) model.desc.Block {
+    // MtpHead only runs on 1 draft token at a time (multi-row catch-up skips
+    // MtpHead via `catchup_launches`), so keep `max_rows = 1` for single-row
+    // `output.weight` speed (`478 us`).
+    return .of(qwen4.MtpHead(dims, 1));
+}
+
+/// The MTP draft model description.
+pub const desc: model.Desc = .{
+    .name = "qwen4-mtp",
+    .arch = "qwen4exp",
+    .registers = qwen4.layer.mtpRegisters(dims, limits.max_ctx),
+    .program = &.{
+        .{ .layers = .{ .from = mtp_layer, .end = mtp_layer + 1, .make = mtpPrep } },
+        .{ .layers = .{ .from = mtp_layer, .end = mtp_layer + 1, .make = mtpLayer } },
+        .{ .block = .of(blocks.common.advance) },
+        .{ .layers = .{ .from = mtp_layer, .end = mtp_layer + 1, .make = mtpHead } },
+    },
+};
+
+/// Bound to Shard 1: only `blk.40.*` (30 tensors, ~590 MB) live in this
+/// model's own weights arena; `token_embd.weight` and `output.weight` are
+/// resolved at comptime against `qwen4_35b_a3b.layout`.
+pub const bound = model.resolve.resolve(desc, main_model.profile, .{
+    .allow_unused = true,
+    .shared = &.{ "token_embd.weight", "output.weight" },
+});
+
+/// Layout and plans shared by the host and the kernels.
+pub const layout = runtime.Layout(bound, limits);
+
+/// Number of fused-plan launches before `MtpHead` (visit 3): running this
+/// prefix updates MTP's KV/indexer cache and advances `Step.pos` without
+/// running `output.weight` logits.
+pub const catchup_launches: usize = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var count: usize = 0;
+    for (layout.launches(.phases)) |launch| {
+        if (launch.visit < 3) count += 1;
+    }
+    break :blk count;
+};
+
+test "qwen4_mtp schedule: 30 own tensors (~590 MB), 2 shared tensors" {
+    try std.testing.expectEqual(@as(usize, 4), layout.visit_count);
+    try std.testing.expectEqual(@as(usize, 30), bound.placements.len);
+    // All 30 blk.40 tensors are ~590 MB (< 620 MiB); shared token_embd+output excluded.
+    try std.testing.expect(layout.weights_bytes < 620 * (1 << 20));
+    try std.testing.expect(catchup_launches > 0 and catchup_launches < layout.launches(.phases).len);
+    // Comptime-check that fillShared resolves token_embd.weight and output.weight against the backbone.
+    var table: [layout.visit_count]layout.Visit = undefined;
+    layout.fillShared(main_model.layout, &table, 0x1000, 0x2000_0000, 0x3000_0000);
+    try std.testing.expect(table[0].tensors[0] >= 0x2000_0000);
+    try std.testing.expect(table[3].tensors[3] >= 0x2000_0000);
+}

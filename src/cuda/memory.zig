@@ -113,3 +113,15 @@ pub fn copyDtoHAsync(dst: []u8, src: DevicePtr, stream: ?Stream) Error!void {
     if (dst.len == 0) return;
     try check(driver.cuMemcpyDtoHAsync_v2(dst.ptr, src, dst.len, Stream.raw(stream)));
 }
+
+/// `cuMemcpyDtoD`: copies `bytes` between two device addresses.
+pub fn copyDtoD(dst: DevicePtr, src: DevicePtr, bytes: usize) Error!void {
+    if (bytes == 0) return;
+    try check(driver.cuMemcpyDtoD_v2(dst, src, bytes));
+}
+
+/// `cuMemcpyDtoDAsync` on `stream`: copies `bytes` between two device addresses.
+pub fn copyDtoDAsync(dst: DevicePtr, src: DevicePtr, bytes: usize, stream: ?Stream) Error!void {
+    if (bytes == 0) return;
+    try check(driver.cuMemcpyDtoDAsync_v2(dst, src, bytes, Stream.raw(stream)));
+}

@@ -158,6 +158,26 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
         // Head.
         .{ .name = "result_norm", .width = width },
         .{ .name = "logits", .width = dims.vocab },
+        .{ .name = "argmax_part", .width = 2 * 128 },
+        .{ .name = "top1", .width = 1 },
+    };
+}
+
+/// Step-scoped activation registers required by the Qwen4 MTP (`blk.40`) block.
+pub fn mtpRegisters(comptime dims: family.Dims, comptime max_ctx: u32) []const desc.Register {
+    const sub = quant.act.sub_elems;
+    const words = quant.act.words;
+    const width = dims.d_model;
+    const hc_dim = dims.hcDim();
+    return registers(dims, max_ctx) ++ &[_]desc.Register{
+        // Hidden residual `res_hc` carried in from the backbone or prior draft.
+        .{ .name = "mtp_h", .width = hc_dim, .input = true },
+        .{ .name = "mtp_eq", .width = width / sub * words },
+        .{ .name = "mtp_es", .width = width / sub },
+        .{ .name = "mtp_en", .width = width / sub },
+        .{ .name = "mtp_hq", .width = hc_dim / sub * words },
+        .{ .name = "mtp_hs", .width = hc_dim / sub },
+        .{ .name = "mtp_hn", .width = hc_dim / sub },
     };
 }
 
@@ -310,9 +330,16 @@ fn hcMix(
                 const split = local / down_rows;
                 const row = local % down_rows;
                 const fmt = comptime @TypeOf(b).format(down_field);
+                const row_ptr = b.tensor(down_field) + @as(u64, row) * comptime fmt.deviceBytes(hc_dim, 1);
+                const sq = x.staged(u32, 0);
+                const ss = x.staged(f32, slice_subs * quant.act.words * 4);
+                if (comptime fmt == .q5_k) {
+                    const sn = x.staged(i32, slice_subs * (quant.act.words + 1) * 4);
+                    const slice_ptr = row_ptr + @as(u64, split) * comptime fmt.deviceBytes(hc_down_slice, 1);
+                    return quant.k_quants.rowPartQ5(slice_ptr, hc_down_slice, sq, ss, sn, member);
+                }
                 comptime std.debug.assert(fmt == .q8_0);
                 // `q8_0_rows`: `hc_dim` i8 weights followed by `hc_dim / 32` f16 scales.
-                const row_ptr = b.tensor(down_field) + @as(u64, row) * comptime fmt.deviceBytes(hc_dim, 1);
                 const w_ptr = row_ptr + @as(u64, split) * hc_down_slice;
                 const s_ptr = row_ptr + hc_dim + @as(u64, split) * (hc_down_slice / 32) * 2;
                 const sub_blocks = slice_subs;
@@ -328,8 +355,6 @@ fn hcMix(
                     weights[turn] = @as(Wide, @ptrCast(@alignCast(w_ptr + @as(usize, sub) * quant.act.sub_elems))).*;
                     weight_scales[turn] = scales_f16[sub / 2];
                 }
-                const sq = x.staged(u32, 0);
-                const ss = x.staged(f32, slice_subs * quant.act.words * 4);
                 var acc: f32 = 0;
                 inline for (0..most) |turn| {
                     const sub = first_sub + turn;
@@ -538,8 +563,15 @@ fn hcMixFused(
                 const split = local / down_rows;
                 const row = local % down_rows;
                 const fmt = comptime @TypeOf(b).format(down_field);
-                comptime std.debug.assert(fmt == .q8_0);
                 const row_ptr = b.tensor(down_field) + @as(u64, row) * comptime fmt.deviceBytes(hc_dim, 1);
+                const sq = x.staged(u32, 0);
+                const ss = x.staged(f32, slice_subs * quant.act.words * 4);
+                if (comptime fmt == .q5_k) {
+                    const sn = x.staged(i32, slice_subs * (quant.act.words + 1) * 4);
+                    const slice_ptr = row_ptr + @as(u64, split) * comptime fmt.deviceBytes(hc_down_slice, 1);
+                    return quant.k_quants.rowPartQ5(slice_ptr, hc_down_slice, sq, ss, sn, member);
+                }
+                comptime std.debug.assert(fmt == .q8_0);
                 const w_ptr = row_ptr + @as(u64, split) * hc_down_slice;
                 const s_ptr = row_ptr + hc_dim + @as(u64, split) * (hc_down_slice / 32) * 2;
                 const first_sub = member * slice_subs / quant.rows.row_lanes;
@@ -554,8 +586,6 @@ fn hcMixFused(
                     weights[turn] = @as(Wide, @ptrCast(@alignCast(w_ptr + @as(usize, sub) * quant.act.sub_elems))).*;
                     weight_scales[turn] = scales_f16[sub / 2];
                 }
-                const sq = x.staged(u32, 0);
-                const ss = x.staged(f32, slice_subs * quant.act.words * 4);
                 var acc: f32 = 0;
                 inline for (0..most) |turn| {
                     const sub = first_sub + turn;
@@ -588,8 +618,23 @@ fn hcMixFused(
                 const split = item / down_rows;
                 const row = item % down_rows;
                 const fmt = comptime @TypeOf(b).format(down_field);
-                comptime std.debug.assert(fmt == .q8_0);
                 const row_ptr = b.tensor(down_field) + @as(u64, row) * comptime fmt.deviceBytes(hc_dim, 1);
+                const live = b.step().rows;
+                var out: @Vector(4, f32) = @splat(0);
+                if (comptime fmt == .q5_k) {
+                    const slice_ptr = row_ptr + @as(u64, split) * comptime fmt.deviceBytes(hc_down_slice, 1);
+                    const share = quant.k_quants.rowLoadQ5(slice_ptr, hc_down_slice, member);
+                    inline for (0..max_rows) |token| {
+                        if (token < live) {
+                            const sq = x.staged(u32, token * staged_bytes);
+                            const ss = x.staged(f32, token * staged_bytes + slice_subs * quant.act.words * 4);
+                            const sn = x.staged(i32, token * staged_bytes + slice_subs * (quant.act.words + 1) * 4);
+                            out[token] = quant.k_quants.rowUseQ5(hc_down_slice, share, sq, ss, sn, member);
+                        }
+                    }
+                    return out;
+                }
+                comptime std.debug.assert(fmt == .q8_0);
                 const w_ptr = row_ptr + @as(u64, split) * hc_down_slice;
                 const s_ptr = row_ptr + hc_dim + @as(u64, split) * (hc_down_slice / 32) * 2;
                 const first_sub = member * slice_subs / quant.rows.row_lanes;
@@ -604,8 +649,6 @@ fn hcMixFused(
                     weights[turn] = @as(Wide, @ptrCast(@alignCast(w_ptr + @as(usize, sub) * quant.act.sub_elems))).*;
                     weight_scales[turn] = scales_f16[sub / 2];
                 }
-                const live = b.step().rows;
-                var out: @Vector(4, f32) = @splat(0);
                 inline for (0..max_rows) |token| {
                     if (token < live) {
                         const sq = x.staged(u32, token * staged_bytes);
@@ -719,6 +762,23 @@ fn hcMixFused(
                     }
                     return out;
                 }
+                if (comptime fmt == .q5_k) {
+                    const sn = x.staged(i32, lo_subs * (quant.act.words + 1) * 4);
+                    var raws: [hc_mult]quant.k_quants.SubQ5 = undefined;
+                    inline for (0..hc_mult) |stream| {
+                        const row = stream * width + col;
+                        raws[stream] = quant.k_quants.loadSubQ5(base + @as(u64, row) * row_bytes, member);
+                    }
+                    var out: @Vector(4, f32) = undefined;
+                    const act_s = ss[member];
+                    const act_sum: f32 = @floatFromInt(sn[member]);
+                    inline for (0..hc_mult) |stream| {
+                        const decoded = quant.k_quants.unpackSubQ5(raws[stream], member);
+                        const dot = @as(f32, @floatFromInt(quant.act.subSum(decoded.weights, sq + member * quant.act.words))) * (decoded.scale * act_s);
+                        out[stream] = @mulAdd(f32, act_sum, -(decoded.min * act_s), dot);
+                    }
+                    return out;
+                }
                 if (comptime fmt == .q8_0) {
                     const space = comptime @typeInfo(@TypeOf(base)).pointer.attrs.@"addrspace" orelse .generic;
                     const Wide = *align(16) addrspace(space) const @Vector(4, u32);
@@ -735,7 +795,7 @@ fn hcMixFused(
                     }
                     return out;
                 }
-                @compileError("hcMixFused expects Q6_K or Q8_0 up_field, got " ++ @tagName(fmt));
+                @compileError("hcMixFused expects Q5_K, Q6_K or Q8_0 up_field, got " ++ @tagName(fmt));
             }
             fn stores(x: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
                 const token = item / width;
@@ -837,8 +897,15 @@ fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime
             const split = local / out_rows;
             const row = local % out_rows;
             const fmt = comptime @TypeOf(b).format(field);
-            comptime std.debug.assert(fmt == .q8_0);
             const row_ptr = b.tensor(field) + @as(u64, row) * comptime fmt.deviceBytes(in_elems, 1);
+            const sq = x.staged(u32, 0);
+            const ss = x.staged(f32, slice_subs * quant.act.words * 4);
+            if (comptime fmt == .q5_k) {
+                const sn = x.staged(i32, slice_subs * (quant.act.words + 1) * 4);
+                const slice_ptr = row_ptr + @as(u64, split) * comptime fmt.deviceBytes(slice, 1);
+                return quant.k_quants.rowPartQ5(slice_ptr, slice, sq, ss, sn, member);
+            }
+            comptime std.debug.assert(fmt == .q8_0);
             const w_ptr = row_ptr + @as(u64, split) * slice;
             const s_ptr = row_ptr + in_elems + @as(u64, split) * (slice / 32) * 2;
             const first_sub = member * slice_subs / quant.rows.row_lanes;
@@ -853,8 +920,6 @@ fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime
                 weights[turn] = @as(Wide, @ptrCast(@alignCast(w_ptr + @as(usize, sub) * quant.act.sub_elems))).*;
                 weight_scales[turn] = scales_f16[sub / 2];
             }
-            const sq = x.staged(u32, 0);
-            const ss = x.staged(f32, slice_subs * quant.act.words * 4);
             var acc: f32 = 0;
             inline for (0..most) |turn| {
                 const sub = first_sub + turn;
@@ -887,8 +952,23 @@ fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime
             const split = item / out_rows;
             const row = item % out_rows;
             const fmt = comptime @TypeOf(b).format(field);
-            comptime std.debug.assert(fmt == .q8_0);
             const row_ptr = b.tensor(field) + @as(u64, row) * comptime fmt.deviceBytes(in_elems, 1);
+            const live = b.step().rows;
+            var out: @Vector(4, f32) = @splat(0);
+            if (comptime fmt == .q5_k) {
+                const slice_ptr = row_ptr + @as(u64, split) * comptime fmt.deviceBytes(slice, 1);
+                const share = quant.k_quants.rowLoadQ5(slice_ptr, slice, member);
+                inline for (0..max_rows) |token| {
+                    if (token < live) {
+                        const sq = x.staged(u32, token * staged_bytes);
+                        const ss = x.staged(f32, token * staged_bytes + slice_subs * quant.act.words * 4);
+                        const sn = x.staged(i32, token * staged_bytes + slice_subs * (quant.act.words + 1) * 4);
+                        out[token] = quant.k_quants.rowUseQ5(slice, share, sq, ss, sn, member);
+                    }
+                }
+                return out;
+            }
+            comptime std.debug.assert(fmt == .q8_0);
             const w_ptr = row_ptr + @as(u64, split) * slice;
             const s_ptr = row_ptr + in_elems + @as(u64, split) * (slice / 32) * 2;
             const first_sub = member * slice_subs / quant.rows.row_lanes;
@@ -903,8 +983,6 @@ fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime
                 weights[turn] = @as(Wide, @ptrCast(@alignCast(w_ptr + @as(usize, sub) * quant.act.sub_elems))).*;
                 weight_scales[turn] = scales_f16[sub / 2];
             }
-            const live = b.step().rows;
-            var out: @Vector(4, f32) = @splat(0);
             inline for (0..max_rows) |token| {
                 if (token < live) {
                     const sq = x.staged(u32, token * staged_bytes);
@@ -3003,7 +3081,338 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     };
 }
 
-/// Level-0 operations of the output head (`output_hc_*` + `output.weight`).
+/// Deterministic 2-stage on-device argmax over `logits[0..vocab]` writing
+/// the winning token id into `top1` (lowest index breaks ties).
+fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
+    const chunks = 128;
+    const chunk_len = (vocab + chunks - 1) / chunks;
+    const part_impl = struct {
+        fn items(rows: u32) u32 {
+            return rows * chunks * 32;
+        }
+        fn prepare(x: anytype, b: anytype, first: u32) void {
+            const chunk_global = first / 32;
+            const token = chunk_global / chunks;
+            const chunk = chunk_global % chunks;
+            const start = chunk * chunk_len;
+            const end = @min(start + chunk_len, vocab);
+            const logits = b.reg("logits", token);
+            var best_v: f32 = -std.math.inf(f32);
+            var best_i: u32 = vocab;
+            var idx = start + x.lane;
+            while (idx < end) : (idx += 32) {
+                const v = logits[idx];
+                if (v > best_v or (v == best_v and idx < best_i)) {
+                    best_v = v;
+                    best_i = idx;
+                }
+            }
+            x.staged(f32, 0)[x.lane] = best_v;
+            x.staged(u32, 128)[x.lane] = best_i;
+        }
+        fn run(x: anytype, b: anytype, item: u32) void {
+            if (x.lane != 0) return;
+            const chunk_global = item / 32;
+            const token = chunk_global / chunks;
+            const chunk = chunk_global % chunks;
+            const vals = x.staged(f32, 0);
+            const idxs = x.staged(u32, 128);
+            var best_v = vals[0];
+            var best_i = idxs[0];
+            for (1..32) |lane| {
+                const v = vals[lane];
+                const i = idxs[lane];
+                if (v > best_v or (v == best_v and i < best_i)) {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            b.reg("argmax_part", token)[chunk] = best_v;
+            b.regInts("argmax_part", token)[chunks + chunk] = best_i;
+        }
+    };
+    const final_impl = struct {
+        fn items(rows: u32) u32 {
+            return rows * 32;
+        }
+        fn prepare(x: anytype, b: anytype, first: u32) void {
+            const token = first / 32;
+            const part_v = b.reg("argmax_part", token);
+            const part_i = b.regInts("argmax_part", token) + chunks;
+            var best_v: f32 = -std.math.inf(f32);
+            var best_i: u32 = vocab;
+            var chunk = x.lane;
+            while (chunk < chunks) : (chunk += 32) {
+                const v = part_v[chunk];
+                const i = part_i[chunk];
+                if (v > best_v or (v == best_v and i < best_i)) {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            x.staged(f32, 0)[x.lane] = best_v;
+            x.staged(u32, 128)[x.lane] = best_i;
+        }
+        fn run(x: anytype, b: anytype, item: u32) void {
+            if (x.lane != 0) return;
+            const token = item / 32;
+            const vals = x.staged(f32, 0);
+            const idxs = x.staged(u32, 128);
+            var best_v = vals[0];
+            var best_i = idxs[0];
+            for (1..32) |lane| {
+                const v = vals[lane];
+                const i = idxs[lane];
+                if (v > best_v or (v == best_v and i < best_i)) {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            b.regInts("top1", token)[0] = best_i;
+        }
+    };
+    return &[_]desc.Phase{
+        .{
+            .name = "logits_argmax_part",
+            .lanes = 32,
+            .items = part_impl.items,
+            .prepare = part_impl.prepare,
+            .run = part_impl.run,
+            .scratch_bytes = 256,
+            .own_grid = true,
+        },
+        .{
+            .name = "logits_argmax_final",
+            .lanes = 32,
+            .items = final_impl.items,
+            .prepare = final_impl.prepare,
+            .run = final_impl.run,
+            .scratch_bytes = 256,
+            .own_grid = true,
+        },
+    };
+}
+
+/// MTP (`blk.40`) input preparation: `token_embd` -> `enorm`, global 8192-wide
+/// `hnorm` on `mtp_h`, and 4-stream `eh_proj` (`[4096, 2048]` Q5_K read once
+/// across all 4 streams) into `res_hc`.
+pub fn MtpPrepOps(comptime dims: family.Dims) type {
+    const width = dims.d_model;
+    const hc_mult = dims.hc_mult;
+    const hc_dim = dims.hcDim();
+    const sub_elems = quant.act.sub_elems;
+    const subs_e = width / sub_elems;
+    const subs_h = hc_dim / sub_elems;
+    comptime std.debug.assert(hc_mult == 4 and subs_e == 128 and subs_h == 512 and sub_elems == 16);
+
+    const enorm_phase: desc.Phase = blk: {
+        const sq_off = width * 4;
+        const scale_off = sq_off + subs_e * 4;
+        const impl = struct {
+            fn items(rows: u32) u32 {
+                return rows * subs_e;
+            }
+            fn prepare(x: anytype, b: anytype, first: u32) void {
+                const token = first / subs_e;
+                const sub = x.lane;
+                const tok = b.regInts("tokens", token)[0];
+                const row_idx: u64 = @min(tok, dims.vocab - 1);
+                const fmt = comptime @TypeOf(b).format("table");
+                const smem_v = x.staged(f32, 0) + sub * sub_elems;
+                var sq: f32 = 0;
+                inline for (0..sub_elems) |k| {
+                    const elem_idx: u32 = sub * sub_elems + @as(u32, @intCast(k));
+                    const v: f32 = switch (comptime fmt) {
+                        .q5_k => quant.k_quants.elemQ5(b.tensor("table") + row_idx * comptime fmt.deviceBytes(width, 1), width, elem_idx),
+                        .q8_0 => blk_v: {
+                            const row_ptr = b.tensor("table") + row_idx * comptime quant.DeviceLayout.q8_0_rows.rowBytes(width);
+                            const w: f32 = @floatFromInt(view(i8, row_ptr)[elem_idx]);
+                            break :blk_v w * @as(f32, view(f16, row_ptr + width)[elem_idx / 32]);
+                        },
+                        else => @compileError("no Qwen4 MTP embedding lookup for format " ++ @tagName(fmt)),
+                    };
+                    smem_v[k] = v;
+                    sq = @mulAdd(f32, v, v, sq);
+                }
+                x.staged(f32, sq_off)[sub] = sq;
+            }
+            fn prepareAfter(x: anytype, _: anytype, _: u32) void {
+                if (x.lane == 0) {
+                    const buf = x.staged(f32, sq_off);
+                    var total: f32 = 0;
+                    for (0..subs_e) |i| total += buf[i];
+                    x.staged(f32, scale_off)[0] = rmsScale(total, width, dims.norm_eps);
+                }
+            }
+            fn run(x: anytype, b: anytype, item: u32) void {
+                const token = item / subs_e;
+                const sub = item % subs_e;
+                const scale = x.staged(f32, scale_off)[0];
+                const smem_v = x.staged(f32, 0) + sub * sub_elems;
+                const w = b.tensor("enorm") + sub * sub_elems;
+                var buf: [sub_elems]f32 = undefined;
+                inline for (0..sub_elems) |k| buf[k] = (smem_v[k] * scale) * w[k];
+                quant.act.quantizeSub(
+                    quant.rows.act_order,
+                    &buf,
+                    b.regInts("mtp_eq", token) + sub * quant.act.words,
+                    &b.reg("mtp_es", token)[sub],
+                    &b.regAs(i32, "mtp_en", token)[sub],
+                );
+            }
+        };
+        break :blk .{
+            .name = "mtp_enorm_quant",
+            .lanes = subs_e,
+            .items = impl.items,
+            .prepare = impl.prepare,
+            .prepareAfter = impl.prepareAfter,
+            .run = impl.run,
+            .scratch_bytes = scale_off + 16,
+            .own_grid = true,
+        };
+    };
+
+    const hnorm_phase: desc.Phase = blk: {
+        const lanes = 256;
+        const elems_per_lane = hc_dim / lanes; // 32 = 2 sub-blocks
+        const scale_off = lanes * 4;
+        comptime std.debug.assert(elems_per_lane == 2 * sub_elems);
+        const impl = struct {
+            fn items(rows: u32) u32 {
+                return rows * lanes;
+            }
+            fn prepare(x: anytype, b: anytype, first: u32) void {
+                const token = first / lanes;
+                const h_ptr = b.reg("mtp_h", token) + x.lane * elems_per_lane;
+                const h_space = comptime @typeInfo(@TypeOf(h_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                const HWide = *align(16) addrspace(h_space) const @Vector(4, f32);
+                var sq: f32 = 0;
+                inline for (0..8) |four| {
+                    const v = @as(HWide, @ptrCast(@alignCast(h_ptr + four * 4))).*;
+                    inline for (0..4) |k| sq = @mulAdd(f32, v[k], v[k], sq);
+                }
+                x.staged(f32, 0)[x.lane] = sq;
+            }
+            fn prepareAfter(x: anytype, _: anytype, _: u32) void {
+                if (x.lane == 0) {
+                    const buf = x.staged(f32, 0);
+                    var total: f32 = 0;
+                    for (0..lanes) |i| total += buf[i];
+                    x.staged(f32, scale_off)[0] = rmsScale(total, hc_dim, dims.norm_eps);
+                }
+            }
+            fn run(x: anytype, b: anytype, item: u32) void {
+                const token = item / lanes;
+                const lane = item % lanes;
+                const scale: @Vector(4, f32) = @splat(x.staged(f32, scale_off)[0]);
+                const base = lane * elems_per_lane;
+                const h_ptr = b.reg("mtp_h", token) + base;
+                const w_ptr = b.tensor("hnorm") + base;
+                const h_space = comptime @typeInfo(@TypeOf(h_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                const w_space = comptime @typeInfo(@TypeOf(w_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                const HWide = *align(16) addrspace(h_space) const @Vector(4, f32);
+                const WWide = *align(16) addrspace(w_space) const @Vector(4, f32);
+                inline for (0..2) |half| {
+                    const sub = lane * 2 + half;
+                    var buf: [sub_elems]f32 = undefined;
+                    inline for (0..4) |four| {
+                        const off = half * sub_elems + four * 4;
+                        const val = (@as(HWide, @ptrCast(@alignCast(h_ptr + off))).* * scale) * @as(WWide, @ptrCast(@alignCast(w_ptr + off))).*;
+                        inline for (0..4) |k| buf[four * 4 + k] = val[k];
+                    }
+                    quant.act.quantizeSub(
+                        quant.rows.act_order,
+                        &buf,
+                        b.regInts("mtp_hq", token) + sub * quant.act.words,
+                        &b.reg("mtp_hs", token)[sub],
+                        &b.regAs(i32, "mtp_hn", token)[sub],
+                    );
+                }
+            }
+        };
+        break :blk .{
+            .name = "mtp_hnorm_quant",
+            .lanes = lanes,
+            .items = impl.items,
+            .prepare = impl.prepare,
+            .prepareAfter = impl.prepareAfter,
+            .run = impl.run,
+            .scratch_bytes = scale_off + 16,
+            .own_grid = true,
+        };
+    };
+
+    const eh_proj_phase: desc.Phase = blk: {
+        const per_cta = 4;
+        const e_bytes = prim.stagedBytes(subs_e);
+        const h_bytes = prim.stagedBytes(subs_h);
+        const impl = struct {
+            fn items(rows: u32) u32 {
+                return rows * width;
+            }
+            fn prepare(x: anytype, b: anytype, first: u32) void {
+                const token = first / width;
+                prim.stageOperandAt(x, 0, b.regInts("mtp_eq", token), b.reg("mtp_es", token), b.regAs(i32, "mtp_en", token), subs_e);
+                prim.stageOperandAt(x, e_bytes, b.regInts("mtp_hq", token), b.reg("mtp_hs", token), b.regAs(i32, "mtp_hn", token), subs_h);
+            }
+            fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
+                const row = item % width;
+                const fmt = comptime @TypeOf(b).format("eh_proj");
+                comptime std.debug.assert(fmt == .q5_k);
+                const row_ptr = b.tensor("eh_proj") + @as(u64, row) * comptime fmt.deviceBytes(2 * width, 1);
+                const half_bytes = comptime fmt.deviceBytes(width, 1);
+                const eq = x.staged(u32, 0);
+                const es = x.staged(f32, subs_e * quant.act.words * 4);
+                const en = x.staged(i32, subs_e * (quant.act.words + 1) * 4);
+                const e_dot = quant.k_quants.rowPartQ5(row_ptr, width, eq, es, en, member);
+
+                const share = quant.k_quants.rowLoadQ5(row_ptr + half_bytes, width, member);
+                const hq = x.staged(u32, e_bytes);
+                const hs = x.staged(f32, e_bytes + subs_h * quant.act.words * 4);
+                const hn = x.staged(i32, e_bytes + subs_h * (quant.act.words + 1) * 4);
+                var out: @Vector(4, f32) = undefined;
+                inline for (0..hc_mult) |stream| {
+                    const sub_off = stream * subs_e;
+                    out[stream] = e_dot + quant.k_quants.rowUseQ5(
+                        width,
+                        share,
+                        hq + sub_off * quant.act.words,
+                        hs + sub_off,
+                        hn + sub_off,
+                        member,
+                    );
+                }
+                return out;
+            }
+            fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+                const token = item / width;
+                const row = item % width;
+                const dst = b.reg("res_hc", token);
+                inline for (0..hc_mult) |stream| dst[stream * width + row] = totals[stream];
+            }
+        };
+        break :blk .{
+            .name = "mtp_eh_proj",
+            .lanes = quant.float.row_lanes * per_cta,
+            .width = quant.float.row_lanes,
+            .items = impl.items,
+            .sums = hc_mult,
+            .parts = impl.parts,
+            .stores = impl.stores,
+            .scratch_bytes = e_bytes + h_bytes,
+            .prepare = impl.prepare,
+            .own_grid = true,
+        };
+    };
+
+    return struct {
+        /// Phases of `MtpPrep`.
+        pub const list: []const desc.Phase = &.{ enorm_phase, hnorm_phase, eh_proj_phase };
+    };
+}
+
+/// Level-0 operations of the output head (`output_hc_*` + `output.weight` + `argmax`).
 pub fn HeadOps(comptime dims: family.Dims, comptime max_rows: u32) type {
     const cur_op: Operand = .{ .words = "cur_q", .scales = "cur_s", .sums = "cur_n" };
     return struct {
@@ -3013,13 +3422,13 @@ pub fn HeadOps(comptime dims: family.Dims, comptime max_rows: u32) type {
             &[_]desc.Phase{
                 quantise("head_quant", "result_norm", 0, dims.d_model, cur_op, 0),
                 gemv("result_output", "output", dims.vocab, dims.d_model, cur_op, 0, "logits", max_rows),
-            };
+            } ++ argmaxPhases(dims.vocab);
         /// Level-1 fused phases of `Head`.
         pub const fused: []const desc.Phase = desc.pack(
             hcMixFused(dims, 0, "output_hc_norm", "output_hc_down", "output_hc_up", false, false, "result_norm", 0, "result_norm", max_rows) ++
                 &[_]desc.Phase{
                     gemv("result_output", "output", dims.vocab, dims.d_model, cur_op, 0, "logits", max_rows),
-                },
+                } ++ argmaxPhases(dims.vocab),
         );
     };
 }

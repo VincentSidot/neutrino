@@ -12,41 +12,56 @@ RTX 3090 (see `docs/models/qwen4-35b-a3b.md`), while **Inkling 2 Mini** stays
 intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
 `test-inkling`).
 
-- **Qwen4-35B-A3B (`test-qwen4`, 2026-12-08, Lot 4c)**: 40 backbone layers (`30`
-  Gated DeltaNet, `1` PLE/Engram on `blk.1` reading Shard 2 from host `pread`
+- **Qwen4-35B-A3B (`test-qwen4` & `test-qwen4-mtp`, 2026-12-08, Lot 5)**: 40
+  backbone layers (`30` Gated DeltaNet with `max_rows`-slot zero-copy rollback
+  ring, `1` PLE/Engram on `blk.1` reading Shard 2 from host read-only `mmap`
   with 0 VRAM, `10` QSA with parallel k-pool top-512 indexer, IMRoPE, and GQA
   8:1 shared-KV FlashDecoding, 4-stream Hyper-Connections, 256+1 Sparse MoE with
   native compact `IQ4_XS`, coalesced SoA `Q4_K`/`Q6_K`, and `Q5_K` kernels — 0
-  bytes overhead vs GGUF) + Head, with configurable 8-bit `Q8_1`-style
-  activations (`-Dact-bits=8`, default `16` so Inkling fingerprints stay
-  untouched).
-  - Peak VRAM: **20,186 MiB (19.71 GiB)** on RTX 3090 (18.54 GiB device weights
-    at 4k ctx, 2.3 GiB headroom under the 22 GiB limit).
+  bytes overhead vs GGUF) + Head with deterministic on-device `argmax` (`top1`),
+  plus **native MTP (`blk.40`, `qwen4_mtp`)** sharing `token_embd.weight` and
+  `output.weight` from the backbone buffer (`+593 MB` own weights, 0 bytes
+  duplicated), with configurable 8-bit `Q8_1`-style activations (`-Dact-bits=8`,
+  default `16` so Inkling fingerprints stay untouched).
+  - Peak VRAM: **20,186 MiB (19.71 GiB)** single-token (`max-rows=1`),
+    **20,826 MiB (20.34 GiB)** with native MTP `K=1` (`max-rows=2`),
+    **20,900 MiB (20.41 GiB)** with native MTP `K=1..2` (`max-rows=3`) — all
+    comfortably below the 22 GiB card limit.
   - Correctness (`-Dact-bits=8`):
     - `p1` (8 positions vs `llama.cpp` `cuda_unfused`): **8/8 top-1**, KL mean
       **`9.368e-3`** (below `llama.cpp` CPU-vs-CUDA spread `9.912e-3`).
     - `long1` (2112 positions, exercising sparse top-512 QSA at `pos >= 2048`):
-      perplexity **4.9507** (`mean NLL 1.599529`, better than 16-bit `4.9551`
-      and Lot 4b `4.9519`) vs `llama.cpp` **4.9170** (`mean NLL 1.592690`);
+      perplexity **4.9507** (`mean NLL 1.599529`) vs `llama.cpp` **4.9170**;
       last 16 sparse positions (`2096..2111`): **16/16 top-1**, KL mean
       **`9.040e-5`**, max `4.610e-4`.
-  - Optimized speed (`phases_graph`, `-Dact-bits=8`, **669 launches/token**,
-    **678 stages** in `82 x 64` sequences; bandwidth ceiling **336 tok/s** @ ctx
-    1024, `2.79 GB/tok`; `result_output` `Q6_K` at **477.9 µs = 873 GB/s = 93.3%
-    of RTX 3090 HBM peak**; all micro-fusion kernels `LOCAL: 0`):
-    - Short context (`p1`, ctx ~76): **173.9–174.3 tok/s** (`5.7 ms/tok`, SM
-      1975 MHz, 38.5 °C, **52 % of HBM ceiling**) — **+27.7 % faster than
-      `llama.cpp` CUDA** (`llama-bench -p 0 -n 128 -fa 1`: **136.5 tok/s**,
-      `7.33 ms/tok`, SM 1986 MHz, 37.8 °C) and **7.3×** over Lot 3 unfused
-      (`23.9 tok/s`).
-    - Long context (`long1`, ctx ~2180, sparse top-512 active): **167.7 tok/s**
-      (`6.0 ms/tok`, SM 1970 MHz, 40.9 °C, peak `20,186 MiB`, **50 % of HBM
-      ceiling**), **+11.1 tok/s** over Lot 4b (`156.6 tok/s`), **+28.4 %** over
-      Lot 4 (`130.6 tok/s`), and **22.9×** over the initial `long1` baseline
-      (`136.8 ms/tok`).
-  - Next for Qwen4: **Lot 5** — enable native **MTP (`blk.40`, all `Q5_K`,
-    +0.55 GiB → 19.09 GiB total weights)** speculative decoding; **Lot 6** — KV
-    cache compression and host RAM offload.
+    - Multi-row (`-Dmax-rows=4`) & native MTP (`test-qwen4-mtp`): **100 %
+      bit-exact** across 2112 sparse positions (528 4-row passes) and **100 %
+      lossless** greedy token sequence across `K=1, 2, 3` on `p1`, `long1@256`,
+      and `long1@2048`.
+  - Optimized speed (`phases_graph`, `-Dact-bits=8`):
+    - Single-token (`max-rows=1`, **669 launches/token**, **678 stages**):
+      - Short context (`p1`, ctx ~76): **173.9–174.3 tok/s** (`5.7 ms/tok`, SM
+        1975 MHz, 38.5 °C, **52 % of HBM ceiling**) — **+27.7 % faster than
+        `llama.cpp` CUDA** (`136.5 tok/s`, SM 1986 MHz, 37.8 °C).
+      - Long context (`long1`, ctx ~2180, sparse top-512 active): **167.7 tok/s**
+        (`6.0 ms/tok`, SM 1970 MHz, 40.9 °C, **50 % of HBM ceiling**).
+    - **Native MTP (`blk.40`, `test-qwen4-mtp`, 100 % lossless)**:
+      - MTP draft step (`MtpPrep + blk.40 + MtpHead + argmax`): **682–695 µs**
+        (flat from ctx 8 to ctx 2048); no-head KV catch-up: **164–178 µs**
+        (`r=1`), **211–225 µs** (`r=2`); `mmap` PLE gather: **10 µs**.
+      - `long1@256` (`d1 = 73 %`, `d2 = 48 %`): **`211.1 tok/s`** (`K=1`,
+        `-Dmax-rows=2`, `20,826 MiB`, SM 1956 MHz, 42.0 °C) and **`210.8 tok/s`**
+        (`K=2`, `-Dmax-rows=3`, `20,900 MiB`, SM 1950 MHz, 39.6 °C).
+      - `p1` (`d1 = 68.4 %`): **`200.6 tok/s`** (`K=1`, `20,900 MiB`, SM 1887 MHz,
+        48.3 °C).
+      - `long1@2048` sparse top-512 (`d1 = d2 = 100 %`, verbatim recall):
+        **`274.0 tok/s`** (`K=2`, `20,900 MiB`, SM 1887 MHz, 49.2 °C).
+      - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
+        1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`
+        (`K=2`) — neutrino is **+23–29 % faster** at `K=1` and **+12.5–46 %
+        faster** at `K=2`.
+  - Next for Qwen4: **Lot 6** — KV cache compression and host RAM offload for
+    long contexts (`>= 32k`).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

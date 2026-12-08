@@ -272,7 +272,57 @@ pub fn Head(comptime dims: Dims, comptime max_rows: u32) type {
         /// Registers read before being written.
         pub const reads: []const []const u8 = &.{"res_hc"};
         /// Registers written.
-        pub const writes: []const []const u8 = &.{ "result_norm", "logits" };
+        pub const writes: []const []const u8 = &.{ "result_norm", "logits", "top1" };
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.HeadOps(dims, max_rows).list;
+        /// Level 1: fused HC mixer and small operations packed in sequences.
+        pub const phases: []const desc.Phase = layer.HeadOps(dims, max_rows).fused;
+    };
+}
+
+/// MTP (`blk.40`) input preparation: `token_embd` -> `enorm`, global 8192-wide
+/// `hnorm` on `mtp_h`, and 4-stream `eh_proj` into `res_hc`.
+pub fn MtpPrep(comptime dims: Dims) type {
+    const hc_dim = dims.hcDim();
+    return struct {
+        /// Block kind, for diagnostics.
+        pub const kind = "qwen4.MtpPrep";
+        /// Weights (`token_embd.weight` is shared with the backbone).
+        pub const tensors: []const desc.TensorSlot = &.{
+            .{ .field = "table", .name = "token_embd.weight", .shape = &.{ dims.d_model, dims.vocab }, .accept = dense, .traffic = .{ .outer = 1 } },
+            vec("enorm", "blk.{l}.nextn.enorm.weight", &.{dims.d_model}),
+            vec("hnorm", "blk.{l}.nextn.hnorm.weight", &.{hc_dim}),
+            mat("eh_proj", "blk.{l}.nextn.eh_proj.weight", &.{ 2 * dims.d_model, dims.d_model }),
+        };
+        /// Registers read before being written.
+        pub const reads: []const []const u8 = &.{ "tokens", "mtp_h" };
+        /// Registers written.
+        pub const writes: []const []const u8 = &.{"res_hc"};
+        /// Level 0.
+        pub const ops: []const desc.Phase = layer.MtpPrepOps(dims).list;
+        /// Level 1.
+        pub const phases: []const desc.Phase = desc.pack(ops);
+    };
+}
+
+/// MTP (`blk.40`) output head: `nextn.hc_head_*` mixer followed by shared
+/// `output.weight` projection and on-device argmax (`top1`).
+pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32) type {
+    const hc_dim = dims.hcDim();
+    return struct {
+        /// Block kind, for diagnostics.
+        pub const kind = "qwen4.MtpHead";
+        /// Weights (`output.weight` is shared with the backbone).
+        pub const tensors: []const desc.TensorSlot = &.{
+            vec("output_hc_norm", "blk.{l}.nextn.hc_head_norm.weight", &.{hc_dim}),
+            mat("output_hc_down", "blk.{l}.nextn.hc_head_down.weight", &.{ hc_dim, dims.hc_low_rank }),
+            mat("output_hc_up", "blk.{l}.nextn.hc_head_up.weight", &.{ dims.hc_low_rank, hc_dim }),
+            mat("output", "output.weight", &.{ dims.d_model, dims.vocab }),
+        };
+        /// Registers read before being written.
+        pub const reads: []const []const u8 = &.{"res_hc"};
+        /// Registers written.
+        pub const writes: []const []const u8 = &.{ "result_norm", "logits", "top1" };
         /// Level 0.
         pub const ops: []const desc.Phase = layer.HeadOps(dims, max_rows).list;
         /// Level 1: fused HC mixer and small operations packed in sequences.

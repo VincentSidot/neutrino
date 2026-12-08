@@ -96,7 +96,7 @@ pub fn Engine(comptime Model: type) type {
         /// `abi.Step` followed by `abi.Ctx`, in one small buffer.
         control: cuda.DevicePtr,
 
-        graphs: [2]?cuda.GraphExec = .{ null, null },
+        graphs: [2][Model.sized_for.max_rows]?cuda.GraphExec = @splat(@splat(null)),
         /// `Step.barrier` as the device will hold it when the queued work is done.
         barrier_base: u32 = 0,
         /// Next step position as tracked by the host (guards `max_ctx`).
@@ -119,6 +119,17 @@ pub fn Engine(comptime Model: type) type {
         /// modules the build made of the model, in order: PTX text, or
         /// cubins assembled by `ptxas`.
         pub fn init(images: []const [:0]const u8, weights: []const u8, options: Options) Error!Self {
+            return initImpl(null, images, weights, 0, options);
+        }
+
+        /// Like `init`, resolving tensors marked `shared` against another
+        /// loaded model's `weights` device buffer (`shared_weights`) with zero
+        /// duplication.
+        pub fn initShared(comptime SharedModel: type, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, options: Options) Error!Self {
+            return initImpl(SharedModel, images, weights, shared_weights, options);
+        }
+
+        fn initImpl(comptime SharedModel: ?type, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, options: Options) Error!Self {
             std.debug.assert(weights.len <= Model.weights_bytes);
             std.debug.assert(images.len >= 1 and images.len <= max_images);
             const info = try cuda.memInfo();
@@ -168,7 +179,11 @@ pub fn Engine(comptime Model: type) type {
 
             try cuda.memory.copyHtoD(self.weights, weights);
             var table: [Model.visit_count]Model.Visit = undefined;
-            Model.fill(&table, self.weights, self.state);
+            if (SharedModel) |Parent| {
+                Model.fillShared(Parent, &table, self.weights, shared_weights, self.state);
+            } else {
+                Model.fill(&table, self.weights, self.state);
+            }
             try cuda.memory.copyHtoD(self.visits, std.mem.asBytes(&table));
             const ctx: abi.Ctx = .{ .visits = self.visits, .step = self.control, .registers = self.registers };
             try cuda.memory.copyHtoD(self.control + ctx_offset, std.mem.asBytes(&ctx));
@@ -179,9 +194,11 @@ pub fn Engine(comptime Model: type) type {
         /// Frees everything. Waits for queued work first.
         pub fn deinit(self: *Self) void {
             release(self.stream.synchronize());
-            for (&self.graphs) |*slot| {
-                if (slot.*) |exec| release(exec.destroy());
-                slot.* = null;
+            for (&self.graphs) |*by_level| {
+                for (by_level) |*slot| {
+                    if (slot.*) |exec| release(exec.destroy());
+                    slot.* = null;
+                }
             }
             self.freeBuffers();
             release(self.stream.destroy());
@@ -240,19 +257,13 @@ pub fn Engine(comptime Model: type) type {
         }
 
         /// Token rows of the steps queued from now on, 1 to the model's
-        /// `max_rows`. Waits for queued work first; the graphs, captured for
-        /// a row count, are captured again on next use.
+        /// `max_rows`. Graphs are cached per row count, so switching rows does
+        /// not re-capture. Waits for queued work first.
         pub fn setRows(self: *Self, rows: u32) Error!void {
             std.debug.assert(rows >= 1 and rows <= Model.sized_for.max_rows);
             try self.stream.synchronize();
             if (rows == self.rows) return;
-            for (&self.graphs) |*slot| {
-                if (slot.*) |exec| release(exec.destroy());
-                slot.* = null;
-            }
-            var step = try self.readStep();
-            step.rows = rows;
-            try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
+            try cuda.memory.copyHtoD(self.control + @offsetOf(abi.Step, "rows"), std.mem.asBytes(&rows));
             self.rows = rows;
         }
 
@@ -268,12 +279,13 @@ pub fn Engine(comptime Model: type) type {
         }
 
         /// Changes the grid of the sequence kernels. Waits for queued work
-        /// first; the graph of the fused plan is captured again on next use.
+        /// first; the graphs of the fused plan are captured again on next use.
         pub fn setSequenceGrid(self: *Self, grid: SequenceGrid) Error!void {
             try self.stream.synchronize();
-            const slot = &self.graphs[@backingInt(runtime.Level.phases)];
-            if (slot.*) |exec| release(exec.destroy());
-            slot.* = null;
+            for (&self.graphs[@backingInt(runtime.Level.phases)]) |*slot| {
+                if (slot.*) |exec| release(exec.destroy());
+                slot.* = null;
+            }
             self.sequence = grid;
         }
 
@@ -299,13 +311,22 @@ pub fn Engine(comptime Model: type) type {
             }, .{ self.control + ctx_offset, @as(u32, @intCast(launch.visit)) });
         }
 
-        /// The graph of one step at `level`, captured on first use. The step's
-        /// position lives in device memory, so one capture serves every token.
+        /// The graph of one step at `level` for `self.rows`, captured on first
+        /// use. The step's position lives in device memory, so one capture
+        /// serves every token.
         fn graphFor(self: *Self, comptime level: runtime.Level) Error!cuda.GraphExec {
-            const slot = &self.graphs[@backingInt(level)];
+            const slot = &self.graphs[@backingInt(level)][self.rows - 1];
             if (slot.*) |exec| return exec;
+            const exec = try self.captureRange(level, 0, comptime Model.launches(level).len);
+            slot.* = exec;
+            return exec;
+        }
+
+        /// Captures `count` consecutive launches of `level` starting at `first`
+        /// for `self.rows` into a standalone CUDA graph (caller owns it).
+        pub fn captureRange(self: *Self, comptime level: runtime.Level, first: usize, count: usize) Error!cuda.GraphExec {
             try self.stream.beginCapture(.global);
-            self.launchAll(level) catch |err| {
+            self.enqueuePart(level, first, count) catch |err| {
                 // Leave capture mode; the launch error is the one to report.
                 const partial = self.stream.endCapture() catch return err;
                 release(partial.destroy());
@@ -313,10 +334,26 @@ pub fn Engine(comptime Model: type) type {
             };
             const captured = try self.stream.endCapture();
             defer release(captured.destroy());
-            std.debug.assert(try captured.nodeCount() == Model.launches(level).len);
-            const exec = try captured.instantiate(.{});
-            slot.* = exec;
-            return exec;
+            std.debug.assert(try captured.nodeCount() == count);
+            return try captured.instantiate(.{});
+        }
+
+        /// Launches a graph captured with `captureRange` that advances `Step.pos`
+        /// by `self.rows` (e.g. a prefix that includes `advance` without logits).
+        pub fn enqueueGraph(self: *Self, exec: cuda.GraphExec) Error!void {
+            if (Model.has_full_kv) {
+                if (self.pos > Model.sized_for.max_ctx or Model.sized_for.max_ctx - self.pos < self.rows) {
+                    return error.ContextExceeded;
+                }
+            }
+            try exec.launch(self.stream);
+            self.pos +|= self.rows;
+        }
+
+        /// Runs a graph captured with `captureRange` and waits for completion.
+        pub fn runGraph(self: *Self, exec: cuda.GraphExec) Error!void {
+            try self.enqueueGraph(exec);
+            try self.stream.synchronize();
         }
 
         /// Queues `count` consecutive launches of the plan at `level`,
@@ -430,6 +467,24 @@ pub fn Engine(comptime Model: type) type {
             std.debug.assert(out.len * @sizeOf(f32) == info.row_bytes);
             try self.stream.synchronize();
             try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), self.registers + info.offset);
+        }
+
+        /// Device address of row `row` of register `name`, for device-to-device
+        /// copies between engines (e.g. backbone `res_hc` to MTP `mtp_h`).
+        pub fn registerPtr(self: *const Self, comptime name: []const u8, row: u32) cuda.DevicePtr {
+            const info = comptime Model.register(name);
+            std.debug.assert(row < Model.sized_for.max_rows);
+            return self.registers + info.offset + @as(u64, row) * info.row_bytes;
+        }
+
+        /// Reads the first rows of an integer register, as many as `out` holds.
+        /// Waits for queued work first.
+        pub fn readInts(self: *Self, comptime name: []const u8, out: []u32) Error!void {
+            const info = comptime Model.register(name);
+            const bytes = std.mem.sliceAsBytes(out);
+            std.debug.assert(bytes.len % info.row_bytes == 0 and bytes.len <= info.row_bytes * Model.sized_for.max_rows);
+            try self.stream.synchronize();
+            try cuda.memory.copyDtoH(bytes, self.registers + info.offset);
         }
 
         /// Reads the first rows of a register, as many as `out` holds. Waits

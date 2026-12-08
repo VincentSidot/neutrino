@@ -211,7 +211,8 @@ pub inline fn dotRowQ4(row: anytype, comptime elems: u32, acts: anytype, act_sca
     return group.sum(row_lanes, &parts);
 }
 
-const SubQ5 = struct {
+/// Raw 16-element sub-block loaded from a verbatim Q5_K row.
+pub const SubQ5 = struct {
     header: @Vector(4, u32),
     high_bits: @Vector(4, u32),
     nibbles: @Vector(4, u32),
@@ -219,7 +220,7 @@ const SubQ5 = struct {
 
 /// Loads one 16-element sub-block and its 16-byte block header from a verbatim
 /// Q5_K row (`176` bytes per 256-element block, always 16-byte aligned).
-inline fn loadSubQ5(row: anytype, sub: u32) SubQ5 {
+pub inline fn loadSubQ5(row: anytype, sub: u32) SubQ5 {
     const Wide = *align(16) addrspace(spaceOf(@TypeOf(row))) const @Vector(4, u32);
     const block: usize = sub / 16;
     const sub32: usize = (sub % 16) / 2;
@@ -233,7 +234,8 @@ inline fn loadSubQ5(row: anytype, sub: u32) SubQ5 {
     };
 }
 
-inline fn unpackSubQ5(raw: SubQ5, sub: u32) struct { weights: [4]u32, scale: f32, min: f32 } {
+/// Unpacks one loaded Q5_K sub-block into 16 5-bit weights and its (scale, min).
+pub inline fn unpackSubQ5(raw: SubQ5, sub: u32) struct { weights: [4]u32, scale: f32, min: f32 } {
     const sub32: u32 = (sub % 16) / 2;
     const nibble_shift: u5 = if ((sub32 & 1) != 0) 4 else 0;
     const qh_shift: u5 = @intCast(sub32);
@@ -257,12 +259,43 @@ pub inline fn rowLoadQ5(row: anytype, comptime elems: u32, member: u32) RowShare
     const sub_blocks = elems / act.sub_elems;
     const first = member * sub_blocks / row_lanes;
     const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
+    var share: RowShareQ5(elems) = undefined;
+    // Fast coalesced path when `elems == 2048` (`most == 4` sub-blocks/lane):
+    // 5x LDG.E.128 per lane instead of 12.
+    if (comptime sub_blocks == row_lanes * 4) {
+        const Wide = *align(16) addrspace(spaceOf(@TypeOf(row))) const @Vector(4, u32);
+        const block: usize = first / 16;
+        const base = row + block * q5_block_bytes;
+        const sub32_0: u32 = (first % 16) / 2;
+        const pair: usize = sub32_0 / 2;
+        const header = @as(Wide, @ptrCast(@alignCast(base))).*;
+        const qh_lo = @as(Wide, @ptrCast(@alignCast(base + 16))).*;
+        const qh_hi = @as(Wide, @ptrCast(@alignCast(base + 32))).*;
+        const qs_lo = @as(Wide, @ptrCast(@alignCast(base + 48 + 32 * pair))).*;
+        const qs_hi = @as(Wide, @ptrCast(@alignCast(base + 48 + 32 * pair + 16))).*;
+        const f0 = decodeHeaderK4(header, sub32_0);
+        const f1 = decodeHeaderK4(header, sub32_0 + 1);
+        inline for (0..4) |turn| {
+            const is_hi = comptime (turn >= 2);
+            const qh_shift: u5 = @intCast(sub32_0 + @as(u32, if (is_hi) 1 else 0));
+            const nibs = if (comptime (turn & 1) == 0) qs_lo else qs_hi;
+            const qh = if (comptime (turn & 1) == 0) qh_lo else qh_hi;
+            const factors = if (is_hi) f1 else f0;
+            inline for (0..4) |grp| {
+                const low = if (is_hi) (nibs[grp] >> 4) & 0x0f0f0f0f else nibs[grp] & 0x0f0f0f0f;
+                const high = ((qh[grp] >> qh_shift) & 0x01010101) << 4;
+                share.weights[turn][grp] = low | high;
+            }
+            share.scales[turn] = factors.scale;
+            share.mins[turn] = factors.min;
+        }
+        return share;
+    }
     var raw: [most]SubQ5 = undefined;
     inline for (0..most) |turn| {
         const sub: u32 = @min(first + turn, sub_blocks - 1);
         raw[turn] = loadSubQ5(row, sub);
     }
-    var share: RowShareQ5(elems) = undefined;
     inline for (0..most) |turn| {
         const sub: u32 = @min(first + turn, sub_blocks - 1);
         const decoded = unpackSubQ5(raw[turn], sub);

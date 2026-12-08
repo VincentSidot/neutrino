@@ -107,6 +107,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "inkling2_mini", .parts = 8, .alias = "inkling" },
         .{ .name = "qwen4_first_layer", .parts = 1 },
         .{ .name = "qwen4_35b_a3b", .parts = 2, .alias = "qwen4" },
+        .{ .name = "qwen4_mtp", .parts = 1 },
     };
     var ptx_of: [kernel_sets.len]std.Build.LazyPath = undefined;
     var images_of: [kernel_sets.len][]const std.Build.LazyPath = undefined;
@@ -174,13 +175,14 @@ pub fn build(b: *std.Build) void {
         }
         images_of[idx] = images;
     }
-    if (!selected_found) std.debug.panic("unknown -Dtarget-model='{s}' (expected one of: toy, expert_probe, inkling_first_layer, inkling2_mini, qwen4_first_layer, qwen4_35b_a3b)", .{target_model});
+    if (!selected_found) std.debug.panic("unknown -Dtarget-model='{s}' (expected one of: toy, expert_probe, inkling_first_layer, inkling2_mini, qwen4_first_layer, qwen4_35b_a3b, qwen4_mtp)", .{target_model});
     const ptx_toy = ptx_of[0];
     const ptx_expert_probe = ptx_of[1];
     const images_first_layer = images_of[2];
     const images_model = images_of[3];
     const images_qwen4_first_layer = images_of[4];
     const images_qwen4_model = images_of[5];
+    const images_qwen4_mtp = images_of[6];
 
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
@@ -434,6 +436,35 @@ pub fn build(b: *std.Build) void {
         // Keep the Inkling first-layer harness compiling when Inkling is the
         // selected target (building it triggers Inkling's cubin/PTX).
         if (harness.in_test_ref and std.mem.eql(u8, target_model, "inkling2_mini")) test_step.dependOn(&harness_test.step);
+    }
+
+    // Native MTP (`blk.40`) speculative decoding harness for Qwen4-35B-A3B.
+    {
+        const mtp_options = b.addOptions();
+        mtp_options.addOption([]const u8, "prompt", b.option([]const u8, "mtp-prompt", "Reference prompt to seed MTP speculative decoding (p1..p4, long1)") orelse "long1");
+        mtp_options.addOption(u32, "prefill", b.option(u32, "mtp-prefill", "Prompt tokens to prefill before greedy generation") orelse 256);
+        mtp_options.addOption(u32, "gen", b.option(u32, "mtp-gen", "Greedy tokens to generate and verify losslessly") orelse 128);
+        const mtp_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_mtp.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "weights", .module = weights_mod },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "runtime", .module = runtime.module(b, &cache) },
+                .{ .name = "models", .module = models.module(b, &cache) },
+            },
+        });
+        mtp_mod.addOptions("ref_options", ref_options);
+        mtp_mod.addOptions("mtp_options", mtp_options);
+        mtp_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        mtp_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        const mtp_test = b.addTest(.{ .name = "qwen4-mtp", .root_module = mtp_mod });
+        const mtp_run = b.addRunArtifact(mtp_test);
+        mtp_run.has_side_effects = true;
+        b.step("test-qwen4-mtp", "Verify and benchmark Qwen4 native MTP (blk.40) lossless speculative decoding (GPU)").dependOn(&mtp_run.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

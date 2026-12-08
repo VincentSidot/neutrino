@@ -136,14 +136,58 @@ pub fn RowShareQ6(comptime elems: u32) type {
 /// Loads lane `member`'s share of a repacked Q6_K row.
 pub inline fn rowLoadQ6(row: anytype, comptime elems: u32, member: u32) RowShareQ6(elems) {
     const sub_blocks = elems / act.sub_elems;
+    const blocks: usize = comptime elems / block_elems;
+    const row_bytes: usize = comptime blocks * block_bytes;
     const first = member * sub_blocks / row_lanes;
     const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
+    var share: RowShareQ6(elems) = undefined;
+    // Fast coalesced path when `elems == 2048` (`most == 4` sub-blocks/lane,
+    // `row_bytes = 1680 % 16 == 0`): 5 loads total instead of 16.
+    if (comptime sub_blocks == row_lanes * 4 and (row_bytes % 16) == 0) {
+        const space = comptime spaceOf(@TypeOf(row));
+        const Wide = *align(16) addrspace(space) const @Vector(4, u32);
+        const block: usize = first / 16;
+        const ql_a = @as(Wide, @ptrCast(@alignCast(row + @as(usize, first) * 8))).*;
+        const ql_b = @as(Wide, @ptrCast(@alignCast(row + @as(usize, first) * 8 + 16))).*;
+        const qh_v = @as(Wide, @ptrCast(@alignCast(row + 128 * blocks + @as(usize, first) * 4))).*;
+        const scales_u32 = @as(*align(4) addrspace(space) const u32, @ptrCast(@alignCast(row + 192 * blocks + first))).*;
+        const delta: f32 = @as(*align(2) addrspace(space) const f16, @ptrCast(@alignCast(row + 208 * blocks + block * 2))).*;
+        inline for (0..4) |turn| {
+            const ql0 = switch (turn) {
+                0 => ql_a[0],
+                1 => ql_a[2],
+                2 => ql_b[0],
+                3 => ql_b[2],
+                else => unreachable,
+            };
+            const ql1 = switch (turn) {
+                0 => ql_a[1],
+                1 => ql_a[3],
+                2 => ql_b[1],
+                3 => ql_b[3],
+                else => unreachable,
+            };
+            const qh = qh_v[turn];
+            const c0 = (ql0 & 0x0f0f0f0f) | ((qh & 0x03030303) << 4);
+            const c1 = (ql1 & 0x0f0f0f0f) | ((qh & 0x0c0c0c0c) << 2);
+            const c2 = ((ql0 >> 4) & 0x0f0f0f0f) | (qh & 0x30303030);
+            const c3 = ((ql1 >> 4) & 0x0f0f0f0f) | ((qh >> 2) & 0x30303030);
+            share.weights[turn] = .{
+                ((c0 | 0x80808080) - 0x20202020) ^ 0x80808080,
+                ((c1 | 0x80808080) - 0x20202020) ^ 0x80808080,
+                ((c2 | 0x80808080) - 0x20202020) ^ 0x80808080,
+                ((c3 | 0x80808080) - 0x20202020) ^ 0x80808080,
+            };
+            const scale_i8: i8 = @bitCast(@as(u8, @truncate(scales_u32 >> @intCast(8 * turn))));
+            share.scales[turn] = delta * @as(f32, @floatFromInt(scale_i8));
+        }
+        return share;
+    }
     var raw: [most]SubQ6 = undefined;
     inline for (0..most) |turn| {
         const sub: u32 = @min(first + turn, sub_blocks - 1);
         raw[turn] = loadSubQ6(row, elems, sub);
     }
-    var share: RowShareQ6(elems) = undefined;
     inline for (0..most) |turn| {
         const sub: u32 = @min(first + turn, sub_blocks - 1);
         const decoded = unpackSubQ6(raw[turn], sub);

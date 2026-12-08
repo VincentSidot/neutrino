@@ -10,6 +10,7 @@
 //! (`llm_graph_input_qwen4exp_ple::set_input`, commit 4e79b8616).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const quant = @import("quant");
 const gguf = @import("gguf.zig");
 
@@ -155,10 +156,13 @@ fn readU64Array(header: *const gguf.Header, key: []const u8, dest: []u64) Config
     }
 }
 
-/// Host-side lookup table backed by a GGUF shard file (`pread` through the OS
-/// page cache, zero GPU VRAM).
+/// Host-side lookup table backed by a GGUF shard file (`mmap` read-only through
+/// the OS page cache with `pread` fallback, zero GPU VRAM).
 pub const Table = struct {
     file: std.Io.File,
+    /// Read-only memory map of `file` when supported by the OS (eliminates
+    /// per-head `pread` syscalls during decode).
+    mapped: ?[]align(std.heap.page_size_min) const u8 = null,
     /// Byte offset of row 0 in `file` (`header.data_offset + tensor.offset`).
     tensor_start: u64,
     /// Elements per row (`head_dim`, e.g. 128).
@@ -187,18 +191,32 @@ pub const Table = struct {
         }
 
         const file = try dir.openFile(io, path, .{});
+        const tensor_start = header.data_offset + tensor.offset;
+        const row_bytes = tensor.format.bytesFor(head_dim);
+        const mapped = mapReadOnly(file, tensor_start + row_count * row_bytes);
         return .{
             .file = file,
-            .tensor_start = header.data_offset + tensor.offset,
+            .mapped = mapped,
+            .tensor_start = tensor_start,
             .head_dim = head_dim,
             .row_count = row_count,
-            .row_bytes = tensor.format.bytesFor(head_dim),
+            .row_bytes = row_bytes,
             .format = tensor.format,
         };
     }
 
-    /// Closes the backing file.
+    fn mapReadOnly(file: std.Io.File, need_bytes: u64) ?[]align(std.heap.page_size_min) const u8 {
+        if (comptime builtin.os.tag != .linux) return null;
+        const len = std.math.cast(usize, need_bytes) orelse return null;
+        const ptr = std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return null;
+        return ptr;
+    }
+
+    /// Closes the backing file and unmaps it if mapped.
     pub fn close(self: *Table, io: std.Io) void {
+        if (comptime builtin.os.tag == .linux) {
+            if (self.mapped) |mem| std.posix.munmap(mem);
+        }
         self.file.close(io);
         self.* = undefined;
     }
@@ -210,12 +228,20 @@ pub const Table = struct {
         // Up to 512 floats in F32 (2 KiB) fits on stack; Qwen4 IQ4_NL row is 72 B.
         var raw_buf: [2048]u8 = undefined;
         std.debug.assert(self.row_bytes <= raw_buf.len);
-        const raw = raw_buf[0..@intCast(self.row_bytes)];
+        const row_len: usize = @intCast(self.row_bytes);
 
         for (rows, 0..) |row, idx| {
             if (@as(u64, row) >= self.row_count) return error.RowOutOfRange;
             const offset = self.tensor_start + @as(u64, row) * self.row_bytes;
-            if (try self.file.readPositionalAll(io, raw, offset) != raw.len) return error.Truncated;
+            const raw: []const u8 = if (self.mapped) |mem| blk: {
+                const start: usize = @intCast(offset);
+                if (start + row_len > mem.len) return error.Truncated;
+                break :blk mem[start..][0..row_len];
+            } else blk: {
+                const slice = raw_buf[0..row_len];
+                if (try self.file.readPositionalAll(io, slice, offset) != slice.len) return error.Truncated;
+                break :blk slice;
+            };
             const dst = out[idx * self.head_dim ..][0..self.head_dim];
             switch (self.format) {
                 .iq4_nl => quant.iq4.dequantizeNl(raw, dst),

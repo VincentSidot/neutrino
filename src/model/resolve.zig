@@ -60,6 +60,9 @@ pub const BoundTensor = struct {
     tensor: profile.Tensor,
     arena_offset: u64,
     device_bytes: u64,
+    /// True when the tensor lives in a parent model's weights arena rather than
+    /// this model's own `placements`.
+    shared: bool = false,
     /// Parallel to `slot.companions`; null where the format does not need one.
     companions: []const ?Placed,
 };
@@ -97,6 +100,10 @@ pub const Result = union(enum) {
 pub const Options = struct {
     /// File tensors the model deliberately does not consume.
     ignore: []const []const u8 = &.{},
+    /// File tensors borrowed from another model's weights arena (validated
+    /// against the profile, excluded from this model's own `placements` and
+    /// `arena_bytes`).
+    shared: []const []const u8 = &.{},
     /// Accept any number of unconsumed file tensors. Only for probes that
     /// exercise one block of a model: a full model must consume its file.
     allow_unused: bool = false,
@@ -122,6 +129,7 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
         const index = Index.init(prof);
         // Arena offset of each file tensor, assigned at its first use.
         const unplaced = std.math.maxInt(u64);
+        const shared_mark = std.math.maxInt(u64) - 1;
         var arena_of: [prof.tensors.len]u64 = @splat(unplaced);
         var arena_bytes: u64 = 0;
         var placements: []const Placed = &.{};
@@ -145,7 +153,11 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                 if (tensor.bytes != tensor.format.bytesFor(tensor.elems())) {
                     return fail(.size_mismatch, "tensor {s} is {d} bytes, {s} of that shape takes {d}", .{ where.text(), tensor.bytes, @tagName(tensor.format), tensor.format.bytesFor(tensor.elems()) });
                 }
-                if (arena_of[pos] == unplaced) {
+                var is_shared = false;
+                for (options.shared) |shared_name| is_shared = is_shared or std.mem.eql(u8, shared_name, tensor.name);
+                if (is_shared) {
+                    arena_of[pos] = shared_mark;
+                } else if (arena_of[pos] == unplaced) {
                     arena_of[pos] = arena_bytes;
                     arena_bytes = std.mem.alignForward(u64, arena_bytes + deviceBytes(tensor), arena_align);
                     placements = placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
@@ -174,7 +186,14 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                         companions = companions ++ [_]?Placed{null};
                     }
                 }
-                tensors = tensors ++ [_]BoundTensor{.{ .slot = slot, .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor), .companions = companions }};
+                tensors = tensors ++ [_]BoundTensor{.{
+                    .slot = slot,
+                    .tensor = tensor,
+                    .arena_offset = if (is_shared) 0 else arena_of[pos],
+                    .device_bytes = deviceBytes(tensor),
+                    .shared = is_shared,
+                    .companions = companions,
+                }};
             }
 
             var variant: u32 = variants.len;
@@ -191,6 +210,7 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
 
         var weight_bytes: u64 = 0;
         for (prof.tensors, arena_of) |tensor, place| {
+            if (place == shared_mark) continue;
             if (place != unplaced) {
                 weight_bytes += tensor.bytes;
                 continue;
@@ -396,4 +416,29 @@ test "resolve: every mismatch class is caught" {
     }.edit), .{});
 
     try expectFailure(.unused_tensor, toy_profile, .{ .ignore = &.{} });
+}
+
+test "resolve: shared tensors are validated but excluded from own arena" {
+    const full = comptime resolve(toy.model, toy_profile, .{ .ignore = &.{"extra.weight"} });
+    const shared = comptime resolve(toy.model, toy_profile, .{
+        .ignore = &.{"extra.weight"},
+        .shared = &.{"blk.0.w.weight"},
+    });
+    try std.testing.expectEqual(full.placements.len - 1, shared.placements.len);
+    try std.testing.expect(shared.arena_bytes < full.arena_bytes);
+    const found_shared = comptime blk: {
+        for (shared.visits) |visit| {
+            for (visit.tensors) |item| {
+                if (std.mem.eql(u8, item.tensor.name, "blk.0.w.weight")) break :blk item.shared;
+            }
+        }
+        break :blk false;
+    };
+    try std.testing.expect(found_shared);
+    // Shape mismatch on a shared tensor is still caught at comptime.
+    try expectFailure(.shape_mismatch, comptime mutated(struct {
+        fn edit(tensors: *[toy_profile.tensors.len]profile.Tensor) void {
+            tensors[position("blk.0.w.weight")].shape = &.{ 64, 32 };
+        }
+    }.edit), .{ .ignore = &.{"extra.weight"}, .shared = &.{"blk.0.w.weight"} });
 }

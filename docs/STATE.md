@@ -29,7 +29,8 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
     comfortably below the 22 GiB card limit.
   - Correctness (`-Dact-bits=8`):
     - `p1` (8 positions vs `llama.cpp` `cuda_unfused`): **8/8 top-1**, KL mean
-      **`9.368e-3`** (below `llama.cpp` CPU-vs-CUDA spread `9.912e-3`).
+      **`7.008e-3`** (max `1.940e-2`, well below `llama.cpp` CPU-vs-CUDA spread
+      `9.912e-3`).
     - `long1` (2112 positions, exercising sparse top-512 QSA at `pos >= 2048`):
       perplexity **4.9507** (`mean NLL 1.599529`) vs `llama.cpp` **4.9170**;
       last 16 sparse positions (`2096..2111`): **16/16 top-1**, KL mean
@@ -81,6 +82,31 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         QD=16** (`-Dmtp-ple=direct`: exposed PLE **`0.27 ms`**, **`264.0 tok/s`**
         wall on `tech_en`, **`245.2 tok/s`** 4-prompt wall mean at 0 GB host
         page cache for the 11.52 GB Shard 2, SM 1927 MHz, 56.8 °C).
+      - **Lot 5-speed (`#13`–`#16`, 671 → 601 launches/token, -70 launches)**:
+        - `#13`: Inline PTX `mathx.fastSigmoid` (`ex2.approx.ftz` + `rcp.approx.ftz`)
+          eliminating ABI `CALL`/`RET` in hot kernels + branchless `shf.r.wrap.b32`
+          in `q6_k.loadWordsAlign2` zeroing `STACK: 64 → 0` (`0 LDL/STL`) in all
+          6 `hc_gate_mix` kernels (`2344 → 848` insns, `REG: 48 → 44`; `ffn_moe_shexp_down`
+          `2040 → 1120` insns, `-136 µs` on `r=3`, `p1 KL` improved `8.513e-3 → 7.008e-3`).
+        - `#14`: Fused `gdn_out_norm_gated` into `gdn_delta_update_sq` `ctaAfter`
+          via per-head atomic completion counter (`gdn_head_done`, single
+          `MEMBAR.ALL.GPU` cumulative `atom.global.acq_rel.gpu` + `ld.global.cg.v4.f32`,
+          preserving 1024-CTA HBM bandwidth; `-30` launches, `REG: 54`, `STACK: 0`,
+          `-64 µs` on `r=3`).
+        - `#15`: Combined `Q4_K + 96k` draft LM head (`-Dmtp-head-q4k=true -Dmtp-draft-vocab=98304`:
+          `+117 MB` vs `+272 MiB` full vocab, draft cut **2.0×** `668 → 334 µs`),
+          plus lossless CPU prompt-lookup 4-gram drafter (`dyn2.5+pl4`: `code_zig
+          +4.6 tok/s` vs `dyn m>=2.5`, `d=0.46 ms`).
+        - `#16`: Multi-row weight-shared `hc_gate_mix` (`3×` less HBM traffic on
+          `up_field` = `-275 MB` across 80 calls/pass, `REG: 47`, `STACK: 0`,
+          `-115 µs` total on `r=3`) + fused `ffn_moe_router → moe_topk (+ dedup)`
+          via last-CTA atomic epilogue (`-40` launches, `REG: 44`, `STACK: 0`,
+          `-64 µs` on `r=3`). Uncontended `r=3` verify (`nsys` `min`, SM 1925 MHz)
+          dropped **`8.180 → 7.975 ms`** (**first sub-8 ms 3-token verify**;
+          `catchup(r=1)` `194 → 174 µs`). Also proved via `nsys` that inside a
+          CUDA graph, standalone small kernels (`1.3–3.8 µs`) beat persistent
+          grid-barrier sequences (`3–4 µs` barrier overhead), so atomic
+          last-CTA epilogues are the winning fusion primitive on sm_86.
       - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
         1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`
         (`K=2`).

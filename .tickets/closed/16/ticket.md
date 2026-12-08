@@ -1,7 +1,7 @@
 ---
 id: 16
 title: Persistent inter-op fusions / megakernel (HC chain, router+topk, launch reduction 671->~250)
-status: OPEN
+status: CLOSED
 priority: high
 area: perf
 target: lot5-speed
@@ -26,6 +26,8 @@ Use `neutrino`'s grid-barrier persistent sequence / multi-stage kernel machinery
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 OPEN -> IN_PROGRESS
+- 2026-12-08 IN_PROGRESS -> CLOSED: Multi-row weight-shared hc_gate_mix (3x less HBM traffic on up_field = -275 MB across 80 calls/pass, REG:47, STACK:0, -115 us on r=3) + fused ffn_moe_router -> moe_topk (+ sorted dedup) via last-CTA atomic epilogue (-40 launches, REG:44, STACK:0, -64 us on r=3) + single-MEMBAR cumulative release cleanup in gdn_delta_update_sq & ffn_moe_router. Launches reduced 671->601 (-70); uncontended r=3 verify (nsys min) dropped 8.180->7.975 ms (first sub-8 ms 3-token verify), catchup(r=1) 194->174 us. Proved via nsys that persistent grid-barrier sequences (3-4 us/barrier) lose to CUDA-graph standalone small kernels (1.3-3.8 us), so reverted QSA sequence (+94 us regression). Validated: test-qwen4 p1 KL 7.008e-3, 8/8 top-1, rows=3 & drafts bit-exact, 4-prompt MTP lossless, fmt/lint/test + inkling2_mini green.
 
 ## Attachments
 

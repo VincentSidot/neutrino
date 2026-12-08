@@ -79,7 +79,8 @@ pub const Format = enum {
     /// How a tensor of this format is laid out in the weights arena.
     pub fn deviceLayout(self: Format) DeviceLayout {
         return switch (self) {
-            .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q4_k, .q5_k, .q6_k => .verbatim,
+            .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q5_k => .verbatim,
+            .q4_k, .q6_k => .repacked,
             .q8_0, .q5_0, .iq4_nl => .q8_0_rows,
         };
     }
@@ -87,7 +88,7 @@ pub const Format = enum {
     /// Bytes of `row_count` rows of `row_elems` elements in the weights arena.
     pub fn deviceBytes(self: Format, row_elems: u64, row_count: u64) u64 {
         return row_count * switch (self.deviceLayout()) {
-            .verbatim => self.bytesFor(row_elems),
+            .verbatim, .repacked => self.bytesFor(row_elems),
             .q8_0_rows, .i8s16_rows, .i8s32_rows, .i8a32_rows => |layout| layout.rowBytes(row_elems),
         };
     }
@@ -109,6 +110,10 @@ pub const Format = enum {
 pub const DeviceLayout = enum {
     /// The bytes of the file.
     verbatim,
+    /// Same byte size per row as the file (0 bytes overhead), repacked into
+    /// coalesced structure-of-arrays order (`rowToDevice`) for wide `LDG.E.128`
+    /// loads without misaligned shifts or redundant header/high-bit reads.
+    repacked,
     /// Row: `n` weights (i8), then `n / 32` scales (F16).
     /// value = weight * scale. Q8_0, and losslessly Q5_0 and IQ4_NL.
     q8_0_rows,
@@ -122,10 +127,10 @@ pub const DeviceLayout = enum {
     /// `n / 32` minima (F32). value = scale * weight - minimum. Q4_K, Q5_K.
     i8a32_rows,
 
-    /// Bytes of one row of `row_elems` elements. Not for `verbatim`.
+    /// Bytes of one row of `row_elems` elements. Not for `verbatim` or `repacked`.
     pub fn rowBytes(self: DeviceLayout, row_elems: u64) u64 {
         return switch (self) {
-            .verbatim => unreachable,
+            .verbatim, .repacked => unreachable,
             .q8_0_rows => row_elems + row_elems / 32 * 2,
             .i8s16_rows => row_elems + row_elems / 16 * 4,
             .i8s32_rows => row_elems + row_elems / 32 * 4,
@@ -133,10 +138,10 @@ pub const DeviceLayout = enum {
         };
     }
 
-    /// Elements one scale covers. Not for `verbatim`.
+    /// Elements one scale covers. Not for `verbatim` or `repacked`.
     pub fn scalePeriod(self: DeviceLayout) u32 {
         return switch (self) {
-            .verbatim => unreachable,
+            .verbatim, .repacked => unreachable,
             .i8s16_rows => 16,
             .q8_0_rows, .i8s32_rows, .i8a32_rows => 32,
         };
@@ -185,7 +190,7 @@ test "device layouts: sizes" {
     // for 128-bit ones except Q8_0-layout rows of 1152 elements: 1224 bytes).
     inline for (.{ 1152, 2304, 3072 }) |elems| {
         inline for (comptime std.enums.values(DeviceLayout)) |layout| {
-            if (layout != .verbatim) try std.testing.expectEqual(@as(u64, 0), layout.rowBytes(elems) % 8);
+            if (layout != .verbatim and layout != .repacked) try std.testing.expectEqual(@as(u64, 0), layout.rowBytes(elems) % 8);
         }
     }
 }

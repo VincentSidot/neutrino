@@ -111,6 +111,30 @@ pub inline fn rowPartWide(row: anytype, x: anytype, comptime len: u32, member: u
     return acc;
 }
 
+/// `rowPartWide` with an explicit wave size (`wave` elements per wave, multiple
+/// of 4) and no CTA fence: keeps register pressure low (~32 regs) for high-occupancy
+/// router/projection kernels while keeping the exact same FMA order.
+pub inline fn rowPartWideWave(comptime wave: u32, row: anytype, x: anytype, comptime len: u32, member: u32) f32 {
+    comptime std.debug.assert(len % (4 * row_lanes) == 0 and wave % 4 == 0);
+    const share = len / row_lanes;
+    const first = member * share;
+    var acc: f32 = 0;
+    comptime var start: u32 = 0;
+    inline while (start < share) : (start += wave) {
+        const quads = @min(wave, share - start) / 4;
+        var weights: [quads]@Vector(4, f32) = undefined;
+        var values: [quads]@Vector(4, f32) = undefined;
+        inline for (0..quads) |four| {
+            weights[four] = quad(row, first + start + @as(u32, four) * 4);
+            values[four] = quad(x, first + start + @as(u32, four) * 4);
+        }
+        inline for (0..quads) |four| {
+            inline for (0..4) |lane| acc = @mulAdd(f32, weights[four][lane], values[four][lane], acc);
+        }
+    }
+    return acc;
+}
+
 /// A lane's share of a product whose first operand is scaled on the way:
 /// `sum of (a[i] * a_scale) * b[i]` over `share` elements from the two
 /// pointers, which are 16-byte aligned. What `rowPartWide` gives when the
@@ -163,9 +187,10 @@ pub inline fn rowPartWideBf16(row: anytype, x: anytype, comptime len: u32, membe
     const share = len / row_lanes;
     const first = member * share;
     var acc: f32 = 0;
+    const bf16_wave = 16;
     comptime var start: u32 = 0;
-    inline while (start < share) : (start += load_wave) {
-        const quads = @min(load_wave, share - start) / 4;
+    inline while (start < share) : (start += bf16_wave) {
+        const quads = @min(bf16_wave, share - start) / 4;
         var weights: [quads]@Vector(4, u16) = undefined;
         var values: [quads]@Vector(4, f32) = undefined;
         inline for (0..quads) |four| {
@@ -173,7 +198,6 @@ pub inline fn rowPartWideBf16(row: anytype, x: anytype, comptime len: u32, membe
             weights[four] = @as(WideBf16, @ptrCast(@alignCast(row + pos))).*;
             values[four] = quad(x, pos);
         }
-        loadsIssued();
         inline for (0..quads) |four| {
             inline for (0..4) |lane| acc = @mulAdd(f32, fromBf16(weights[four][lane]), values[four][lane], acc);
         }

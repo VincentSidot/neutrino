@@ -171,11 +171,8 @@ pub inline fn rowUseXs(comptime elems: u32, share: RowShareXs(elems), acts: anyt
 /// Bit-identical to `rows.rowPart(.i8s32_rows, ...)` at 4.25 bpw instead of 9.
 pub inline fn rowPartXs(row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, member: u32) f32 {
     const sub_blocks = elems / act.sub_elems;
-    // Fast path when each lane owns whole 32-element runs (`elems % 1024 == 0`,
-    // e.g. 2048): load each block header once and each 16-byte run once for
-    // both its low-nibble and high-nibble 16-element sub-blocks (5 loads vs 12).
-    // When `runs_per_lane == 2` (`elems == 2048`), both runs live in the same
-    // 256-element block, so issue all 5 loads together in one wave before decoding.
+    // Fast path for `elems == 2048` (`runs_per_lane == 2`, both runs in the same
+    // 136-byte block): header and indices stay in the same DRAM burst.
     if (comptime sub_blocks == 2 * row_lanes * 2) {
         const Wide = *align(8) addrspace(spaceOf(@TypeOf(row))) const @Vector(2, u32);
         const first_run = member * 2;
@@ -184,10 +181,6 @@ pub inline fn rowPartXs(row: anytype, comptime elems: u32, acts: anytype, act_sc
         const base = row + block * xs_block_bytes;
         const hdr = @as(Wide, @ptrCast(@alignCast(base))).*;
         const idx0 = base + 8 + 16 * @as(usize, run0);
-        const qs0_lo = @as(Wide, @ptrCast(@alignCast(idx0))).*;
-        const qs0_hi = @as(Wide, @ptrCast(@alignCast(idx0 + 8))).*;
-        const qs1_lo = @as(Wide, @ptrCast(@alignCast(idx0 + 16))).*;
-        const qs1_hi = @as(Wide, @ptrCast(@alignCast(idx0 + 24))).*;
 
         const hdr0 = hdr[0];
         const hdr1 = hdr[1];
@@ -195,22 +188,21 @@ pub inline fn rowPartXs(row: anytype, comptime elems: u32, acts: anytype, act_sc
         const scales_h: u16 = @truncate(hdr0 >> 16);
 
         var acc: f32 = 0;
-        const run_words = [2][4]u32{
-            .{ qs0_lo[0], qs0_lo[1], qs0_hi[0], qs0_hi[1] },
-            .{ qs1_lo[0], qs1_lo[1], qs1_hi[0], qs1_hi[1] },
-        };
         inline for (0..2) |step| {
+            const qs_lo = @as(Wide, @ptrCast(@alignCast(idx0 + 16 * step))).*;
+            const qs_hi = @as(Wide, @ptrCast(@alignCast(idx0 + 16 * step + 8))).*;
+            const run_words = [4]u32{ qs_lo[0], qs_lo[1], qs_hi[0], qs_hi[1] };
             const run: u5 = run0 + @as(u5, @intCast(step));
             const low_s: u32 = (hdr1 >> (4 * run)) & 0x0f;
             const high_s: u32 = (scales_h >> @intCast(2 * @as(u32, run))) & 3;
             const scale = delta * @as(f32, @floatFromInt(@as(i32, @intCast(low_s | (high_s << 4))) - 32));
             const sub_lo = (first_run + @as(u32, @intCast(step))) * 2;
             var w_lo: [4]u32 = undefined;
-            inline for (0..4) |grp| w_lo[grp] = decode4(run_words[step][grp] & 0x0f0f0f0f);
+            inline for (0..4) |grp| w_lo[grp] = decode4(run_words[grp] & 0x0f0f0f0f);
             acc = @mulAdd(f32, @floatFromInt(act.subSum(w_lo, acts + sub_lo * act.words)), scale * act_scales[sub_lo], acc);
             const sub_hi = sub_lo + 1;
             var w_hi: [4]u32 = undefined;
-            inline for (0..4) |grp| w_hi[grp] = decode4((run_words[step][grp] >> 4) & 0x0f0f0f0f);
+            inline for (0..4) |grp| w_hi[grp] = decode4((run_words[grp] >> 4) & 0x0f0f0f0f);
             acc = @mulAdd(f32, @floatFromInt(act.subSum(w_hi, acts + sub_hi * act.words)), scale * act_scales[sub_hi], acc);
         }
         return acc;

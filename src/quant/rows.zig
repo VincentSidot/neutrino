@@ -72,7 +72,7 @@ pub inline fn rowPart(comptime layout: quant.DeviceLayout, row: anytype, comptim
             weight_scales[step] = switch (layout) {
                 .q8_0_rows => view(f16, row + scales_at)[sub / per_scale],
                 .i8s16_rows, .i8s32_rows, .i8a32_rows => view(f32, row + scales_at)[sub / per_scale],
-                .verbatim => unreachable,
+                .verbatim, .repacked => unreachable,
             };
         }
         inline for (0..count) |step| {
@@ -123,7 +123,7 @@ pub inline fn rowLoad(comptime layout: quant.DeviceLayout, row: anytype, comptim
         share.scales[turn] = switch (layout) {
             .q8_0_rows => view(f16, row + scales_at)[sub / per_scale],
             .i8s16_rows, .i8s32_rows, .i8a32_rows => view(f32, row + scales_at)[sub / per_scale],
-            .verbatim => unreachable,
+            .verbatim, .repacked => unreachable,
         };
     }
     return share;
@@ -286,7 +286,8 @@ fn expectCloseToExact(comptime layout: quant.DeviceLayout, comptime elems: u32) 
     const scales_ptr: [*]const f32 = &act_scales;
     const sums_ptr: [*]const i32 = &act_sums;
     const got = dotRow(layout, row_ptr, elems, acts_ptr, scales_ptr, sums_ptr);
-    try testing.expect(@abs(got - exact) < 1e-4 * magnitude);
+    const tol: f64 = if (act.bits == 8) 2e-2 else 1e-4;
+    try testing.expect(@abs(got - exact) < tol * magnitude);
     try testing.expect(magnitude > 0);
 }
 

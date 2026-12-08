@@ -43,21 +43,22 @@ fn spaceOf(comptime Pointer: type) std.lang.AddressSpace {
 
 const SubQ4 = struct {
     header: @Vector(4, u32),
-    nibbles: @Vector(4, u32),
+    ql: @Vector(2, u32),
 };
 
-/// Loads one 16-element sub-block and its 16-byte block header from a verbatim
-/// Q4_K row (`144` bytes per 256-element block, always 16-byte aligned).
-inline fn loadSubQ4(row: anytype, sub: u32) SubQ4 {
-    const Wide = *align(16) addrspace(spaceOf(@TypeOf(row))) const @Vector(4, u32);
+/// Loads one 16-element sub-block and its 16-byte block header from a repacked
+/// SoA Q4_K row (`144 * B` bytes = `0` overhead vs GGUF):
+/// - `[0 .. 128*B)`: `ql_sub` (8 bytes per 16-elem sub-block, 8-byte aligned)
+/// - `[128*B .. 144*B)`: `headers` (16 bytes per 256-elem block, 16-byte aligned)
+inline fn loadSubQ4(row: anytype, comptime elems: u32, sub: u32) SubQ4 {
+    const space = comptime spaceOf(@TypeOf(row));
+    const Wide16 = *align(16) addrspace(space) const @Vector(4, u32);
+    const Wide8 = *align(8) addrspace(space) const @Vector(2, u32);
+    const blocks: usize = comptime elems / block_elems;
     const block: usize = sub / 16;
-    const sub32: usize = (sub % 16) / 2;
-    const pair: usize = sub32 / 2;
-    const half: usize = sub & 1;
-    const base = row + block * q4_block_bytes;
     return .{
-        .header = @as(Wide, @ptrCast(@alignCast(base))).*,
-        .nibbles = @as(Wide, @ptrCast(@alignCast(base + 16 + 32 * pair + 16 * half))).*,
+        .header = @as(Wide16, @ptrCast(@alignCast(row + 128 * blocks + block * 16))).*,
+        .ql = @as(Wide8, @ptrCast(@alignCast(row + @as(usize, sub) * 8))).*,
     };
 }
 
@@ -91,22 +92,25 @@ inline fn decodeHeaderK4(header: @Vector(4, u32), sub32: u32) struct { scale: f3
 
 inline fn unpackSubQ4(raw: SubQ4, sub: u32) struct { weights: [4]u32, scale: f32, min: f32 } {
     const sub32: u32 = (sub % 16) / 2;
-    const high_nibble = (sub32 & 1) != 0;
-    const shift: u5 = if (high_nibble) 4 else 0;
-    var weights: [4]u32 = undefined;
-    inline for (0..4) |grp| weights[grp] = (raw.nibbles[grp] >> shift) & 0x0f0f0f0f;
+    const ql0 = raw.ql[0];
+    const ql1 = raw.ql[1];
+    const weights = [4]u32{
+        ql0 & 0x0f0f0f0f,
+        ql1 & 0x0f0f0f0f,
+        (ql0 >> 4) & 0x0f0f0f0f,
+        (ql1 >> 4) & 0x0f0f0f0f,
+    };
     const factors = decodeHeaderK4(raw.header, sub32);
     return .{ .weights = weights, .scale = factors.scale, .min = factors.min };
 }
 
-/// A lane's loaded share of a verbatim Q4_K row, reusable across token rows.
+/// A lane's loaded share of a repacked Q4_K row, reusable across token rows.
 pub fn RowShareQ4(comptime elems: u32) type {
     const most = (elems / act.sub_elems + row_lanes - 1) / row_lanes;
     return struct { weights: [most][4]u32, scales: [most]f32, mins: [most]f32 };
 }
 
-/// Loads lane `member`'s share of a verbatim Q4_K row (128-bit loads issued
-/// together before unpacking).
+/// Loads lane `member`'s share of a repacked Q4_K row.
 pub inline fn rowLoadQ4(row: anytype, comptime elems: u32, member: u32) RowShareQ4(elems) {
     const sub_blocks = elems / act.sub_elems;
     const first = member * sub_blocks / row_lanes;
@@ -114,7 +118,7 @@ pub inline fn rowLoadQ4(row: anytype, comptime elems: u32, member: u32) RowShare
     var raw: [most]SubQ4 = undefined;
     inline for (0..most) |turn| {
         const sub: u32 = @min(first + turn, sub_blocks - 1);
-        raw[turn] = loadSubQ4(row, sub);
+        raw[turn] = loadSubQ4(row, elems, sub);
     }
     var share: RowShareQ4(elems) = undefined;
     inline for (0..most) |turn| {
@@ -144,11 +148,30 @@ pub inline fn rowUseQ4(comptime elems: u32, share: RowShareQ4(elems), acts: anyt
     return acc;
 }
 
-/// What lane `member` contributes to the dot product of one verbatim Q4_K row
-/// with a 16-bit quantised operand in `.natural` order.
-/// Bit-identical to `rows.rowPart(.i8a32_rows, ...)` at 4.5 bpw instead of 10.
+/// Computes one 16-element Q4_K sub-block contribution from already-loaded
+/// repacked `ql` (8 B) and `header` (16 B). Allows callers (e.g. batched MoE
+/// down) to overlap loads of several experts before decoding.
+pub inline fn dotSubQ4(ql: @Vector(2, u32), header: @Vector(4, u32), sub32: u32, act_words: anytype, act_s: f32, act_n: i32) f32 {
+    const weights = [4]u32{
+        ql[0] & 0x0f0f0f0f,
+        ql[1] & 0x0f0f0f0f,
+        (ql[0] >> 4) & 0x0f0f0f0f,
+        (ql[1] >> 4) & 0x0f0f0f0f,
+    };
+    const factors = decodeHeaderK4(header, sub32);
+    var acc: f32 = @as(f32, @floatFromInt(act.subSum(weights, act_words))) * (factors.scale * act_s);
+    acc = @mulAdd(f32, @floatFromInt(act_n), -(factors.min * act_s), acc);
+    return acc;
+}
+
+/// What lane `member` contributes to the dot product of one repacked SoA Q4_K
+/// row with a 16-bit quantised operand in `.natural` order.
+/// Bit-identical to `rows.rowPart(.i8a32_rows, ...)` with 100% coalesced loads.
 pub inline fn rowPartQ4(row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
-    const Wide = *align(16) addrspace(spaceOf(@TypeOf(row))) const @Vector(4, u32);
+    const space = comptime spaceOf(@TypeOf(row));
+    const Wide16 = *align(16) addrspace(space) const @Vector(4, u32);
+    const Wide8 = *align(8) addrspace(space) const @Vector(2, u32);
+    const blocks: usize = comptime elems / block_elems;
     const sub_blocks = elems / act.sub_elems;
     const first = member * sub_blocks / row_lanes;
     const end = (member + 1) * sub_blocks / row_lanes;
@@ -161,26 +184,27 @@ pub inline fn rowPartQ4(row: anytype, comptime elems: u32, acts: anytype, act_sc
         if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
             const block: usize = sub / 16;
             const sub32: u32 = (sub % 16) / 2;
-            const pair: usize = sub32 / 2;
-            const half: usize = sub & 1;
-            const base = row + block * q4_block_bytes;
             if (turn == 0 or block != cached_block) {
-                header = @as(Wide, @ptrCast(@alignCast(base))).*;
+                header = @as(Wide16, @ptrCast(@alignCast(row + 128 * blocks + block * 16))).*;
                 cached_block = block;
             }
-            const nibbles = @as(Wide, @ptrCast(@alignCast(base + 16 + 32 * pair + 16 * half))).*;
-            const shift: u5 = if ((sub32 & 1) != 0) 4 else 0;
-            var weights: [4]u32 = undefined;
-            inline for (0..4) |grp| weights[grp] = (nibbles[grp] >> shift) & 0x0f0f0f0f;
+            const ql = @as(Wide8, @ptrCast(@alignCast(row + @as(usize, sub) * 8))).*;
+            const weights = [4]u32{
+                ql[0] & 0x0f0f0f0f,
+                ql[1] & 0x0f0f0f0f,
+                (ql[0] >> 4) & 0x0f0f0f0f,
+                (ql[1] >> 4) & 0x0f0f0f0f,
+            };
             const factors = decodeHeaderK4(header, sub32);
-            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), factors.scale * act_scales[sub], acc);
-            acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(factors.min * act_scales[sub]), acc);
+            const act_s = act_scales[sub];
+            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), factors.scale * act_s, acc);
+            acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(factors.min * act_s), acc);
         }
     }
     return acc;
 }
 
-/// Canonical dot product of one verbatim Q4_K row with a 16-bit operand.
+/// Canonical dot product of one repacked Q4_K row with a 16-bit operand.
 pub inline fn dotRowQ4(row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype) f32 {
     var parts: [row_lanes]f32 = undefined;
     for (&parts, 0..) |*part, member| part.* = rowPartQ4(row, elems, acts, act_scales, act_sums, @intCast(member));
@@ -228,8 +252,7 @@ pub fn RowShareQ5(comptime elems: u32) type {
     return RowShareQ4(elems);
 }
 
-/// Loads lane `member`'s share of a verbatim Q5_K row (128-bit loads issued
-/// together before unpacking).
+/// Loads lane `member`'s share of a verbatim Q5_K row.
 pub inline fn rowLoadQ5(row: anytype, comptime elems: u32, member: u32) RowShareQ5(elems) {
     const sub_blocks = elems / act.sub_elems;
     const first = member * sub_blocks / row_lanes;
@@ -265,27 +288,64 @@ pub inline fn rowPartQ5(row: anytype, comptime elems: u32, acts: anytype, act_sc
     const end = (member + 1) * sub_blocks / row_lanes;
     const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
     // Fast path for `elems == 2048` (`most == 4` sub-blocks per lane, all in
-    // one 256-element block): issue all 7 128-bit loads in one wave before decoding.
+    // one 256-element block): `first` is a multiple of 4 so `sub32_0 = (first % 16) / 2`
+    // is always even (0, 2, 4, 6). Issue all 5 128-bit loads in the same 176-byte
+    // block together (zero cross-region cache split) and decode headers 2x vs 4x.
     if (comptime sub_blocks == row_lanes * 4) {
         const block: usize = first / 16;
         const base = row + block * q5_block_bytes;
-        const pair: usize = ((first % 16) / 2) / 2;
+        const sub32_0: u32 = (first % 16) / 2;
+        const pair: usize = sub32_0 / 2;
         const header = @as(Wide, @ptrCast(@alignCast(base))).*;
         const qh_lo = @as(Wide, @ptrCast(@alignCast(base + 16))).*;
         const qh_hi = @as(Wide, @ptrCast(@alignCast(base + 32))).*;
         const qs_lo = @as(Wide, @ptrCast(@alignCast(base + 48 + 32 * pair))).*;
         const qs_hi = @as(Wide, @ptrCast(@alignCast(base + 48 + 32 * pair + 16))).*;
+        const f0 = decodeHeaderK4(header, sub32_0);
+        const f1 = decodeHeaderK4(header, sub32_0 + 1);
         var acc: f32 = 0;
-        // Sub-blocks `first + 0, 1` use low nibbles (`sub32 = 2*pair`),
-        // sub-blocks `first + 2, 3` use high nibbles (`sub32 = 2*pair + 1`).
         inline for (0..4) |turn| {
             const sub: u32 = first + @as(u32, @intCast(turn));
+            const is_hi = comptime (turn >= 2);
+            const qh_shift: u5 = @intCast(sub32_0 + @as(u32, if (is_hi) 1 else 0));
+            const nibs = if (comptime (turn & 1) == 0) qs_lo else qs_hi;
+            const qh = if (comptime (turn & 1) == 0) qh_lo else qh_hi;
+            const factors = if (is_hi) f1 else f0;
+            var weights: [4]u32 = undefined;
+            inline for (0..4) |grp| {
+                const low = if (is_hi) (nibs[grp] >> 4) & 0x0f0f0f0f else nibs[grp] & 0x0f0f0f0f;
+                const high = ((qh[grp] >> qh_shift) & 0x01010101) << 4;
+                weights[grp] = low | high;
+            }
+            const act_s = act_scales[sub];
+            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), factors.scale * act_s, acc);
+            acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(factors.min * act_s), acc);
+        }
+        return acc;
+    }
+    var acc: f32 = 0;
+    var cached_block: usize = std.math.maxInt(usize);
+    var header: @Vector(4, u32) = @splat(0);
+    var qh_lo: @Vector(4, u32) = @splat(0);
+    var qh_hi: @Vector(4, u32) = @splat(0);
+    inline for (0..most) |turn| {
+        const sub: u32 = first + @as(u32, @intCast(turn));
+        if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
+            const block: usize = sub / 16;
             const sub32: u32 = (sub % 16) / 2;
-            const half: u32 = sub & 1;
+            const pair: usize = sub32 / 2;
+            const half: usize = sub & 1;
+            const base = row + block * q5_block_bytes;
+            if (turn == 0 or block != cached_block) {
+                header = @as(Wide, @ptrCast(@alignCast(base))).*;
+                qh_lo = @as(Wide, @ptrCast(@alignCast(base + 16))).*;
+                qh_hi = @as(Wide, @ptrCast(@alignCast(base + 32))).*;
+                cached_block = block;
+            }
+            const nibs = @as(Wide, @ptrCast(@alignCast(base + 48 + 32 * pair + 16 * half))).*;
+            const qh = if (half == 0) qh_lo else qh_hi;
             const nibble_shift: u5 = if ((sub32 & 1) != 0) 4 else 0;
             const qh_shift: u5 = @intCast(sub32);
-            const nibs = if (half == 0) qs_lo else qs_hi;
-            const qh = if (half == 0) qh_lo else qh_hi;
             var weights: [4]u32 = undefined;
             inline for (0..4) |grp| {
                 const low = (nibs[grp] >> nibble_shift) & 0x0f0f0f0f;
@@ -293,57 +353,9 @@ pub inline fn rowPartQ5(row: anytype, comptime elems: u32, acts: anytype, act_sc
                 weights[grp] = low | high;
             }
             const factors = decodeHeaderK4(header, sub32);
-            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), factors.scale * act_scales[sub], acc);
-            acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(factors.min * act_scales[sub]), acc);
-        }
-        return acc;
-    }
-    const wave = comptime @min(most, 2);
-    var acc: f32 = 0;
-    var cached_block: usize = std.math.maxInt(usize);
-    var header: @Vector(4, u32) = @splat(0);
-    var qh_lo: @Vector(4, u32) = @splat(0);
-    var qh_hi: @Vector(4, u32) = @splat(0);
-    comptime var base_turn: u32 = 0;
-    inline while (base_turn < most) : (base_turn += wave) {
-        const count = comptime @min(wave, most - base_turn);
-        var nibs: [count]@Vector(4, u32) = undefined;
-        var hdrs: [count]@Vector(4, u32) = undefined;
-        var qhs: [count]@Vector(4, u32) = undefined;
-        inline for (0..count) |step| {
-            const sub: u32 = @min(first + base_turn + @as(u32, @intCast(step)), sub_blocks - 1);
-            const block: usize = sub / 16;
-            const sub32: u32 = (sub % 16) / 2;
-            const pair: usize = sub32 / 2;
-            const half: usize = sub & 1;
-            const base = row + block * q5_block_bytes;
-            if ((base_turn == 0 and step == 0) or block != cached_block) {
-                header = @as(Wide, @ptrCast(@alignCast(base))).*;
-                qh_lo = @as(Wide, @ptrCast(@alignCast(base + 16))).*;
-                qh_hi = @as(Wide, @ptrCast(@alignCast(base + 32))).*;
-                cached_block = block;
-            }
-            nibs[step] = @as(Wide, @ptrCast(@alignCast(base + 48 + 32 * pair + 16 * half))).*;
-            hdrs[step] = header;
-            qhs[step] = if (half == 0) qh_lo else qh_hi;
-        }
-        inline for (0..count) |step| {
-            const turn = base_turn + step;
-            const sub: u32 = first + @as(u32, @intCast(turn));
-            if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
-                const sub32: u32 = (sub % 16) / 2;
-                const nibble_shift: u5 = if ((sub32 & 1) != 0) 4 else 0;
-                const qh_shift: u5 = @intCast(sub32);
-                var weights: [4]u32 = undefined;
-                inline for (0..4) |grp| {
-                    const low = (nibs[step][grp] >> nibble_shift) & 0x0f0f0f0f;
-                    const high = ((qhs[step][grp] >> qh_shift) & 0x01010101) << 4;
-                    weights[grp] = low | high;
-                }
-                const factors = decodeHeaderK4(hdrs[step], sub32);
-                acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), factors.scale * act_scales[sub], acc);
-                acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(factors.min * act_scales[sub]), acc);
-            }
+            const act_s = act_scales[sub];
+            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights, acts + sub * act.words)), factors.scale * act_s, acc);
+            acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(factors.min * act_s), acc);
         }
     }
     return acc;
@@ -358,7 +370,7 @@ pub inline fn dotRowQ5(row: anytype, comptime elems: u32, acts: anytype, act_sca
 
 /// Decodes a single element `idx` from a verbatim Q5_K row (for embedding
 /// lookup), bit-identical to `dequantizeQ5`.
-pub inline fn elemQ5(row: anytype, idx: u32) f32 {
+pub inline fn elemQ5(row: anytype, comptime _: u32, idx: u32) f32 {
     const Wide = *align(16) addrspace(spaceOf(@TypeOf(row))) const @Vector(4, u32);
     const block: usize = idx / block_elems;
     const in_block: u32 = idx % block_elems;
@@ -373,6 +385,32 @@ pub inline fn elemQ5(row: anytype, idx: u32) f32 {
     const high: u8 = ((base[16 + pos] >> @as(u3, @intCast(sub32))) & 1) << 4;
     const weight: f32 = @floatFromInt(low | high);
     return factors.scale * weight - factors.min;
+}
+
+/// Repacks one Q4_K row from GGUF AoS layout to 0-overhead coalesced SoA layout
+/// (`144 * blocks` bytes, exact same size as GGUF).
+pub fn repackRowQ4(file_row: []const u8, device_row: []u8) void {
+    std.debug.assert(file_row.len % q4_block_bytes == 0 and device_row.len == file_row.len);
+    const blocks = file_row.len / q4_block_bytes;
+    const ql_out = device_row[0 .. 128 * blocks];
+    const hdr_out = device_row[128 * blocks .. 144 * blocks];
+    for (0..blocks) |block| {
+        const src = file_row[block * q4_block_bytes ..][0..q4_block_bytes];
+        @memcpy(hdr_out[block * 16 ..][0..16], src[0..16]);
+        for (0..16) |sub_in_blk| {
+            const sub = block * 16 + sub_in_blk;
+            const sub32 = sub_in_blk / 2;
+            const pair = sub32 / 2;
+            const half = sub_in_blk & 1;
+            const shift: u3 = if ((sub32 & 1) != 0) 4 else 0;
+            const qs_src = src[16 + 32 * pair + 16 * half ..][0..16];
+            for (0..8) |j| {
+                const lo = (qs_src[j] >> shift) & 0x0f;
+                const hi = (qs_src[j + 8] >> shift) & 0x0f;
+                ql_out[sub * 8 + j] = lo | (hi << 4);
+            }
+        }
+    }
 }
 
 /// Elements per block (both formats).
@@ -532,15 +570,16 @@ test "Q4_K native dotRowQ4 matches unpacked i8a32_rows bit for bit (512 and 2048
         for (0..subs) |s| act.quantizeSub(.natural, x[s * act.sub_elems ..], acts[s * act.words ..], &act_scales[s], &act_sums[s]);
 
         var unpacked: [elems + elems / sub_elems * 8]u8 align(16) = undefined;
-        var aligned_raw: [row_bytes]u8 align(16) = undefined;
+        var repacked: [row_bytes]u8 align(16) = undefined;
         for (0..@min(row_count, 8)) |r| {
-            @memcpy(&aligned_raw, raw[r * row_bytes ..][0..row_bytes]);
-            unpackRowQ4(&aligned_raw, &unpacked);
+            const raw_slice = raw[r * row_bytes ..][0..row_bytes];
+            repackRowQ4(raw_slice, &repacked);
+            unpackRowQ4(raw_slice, &unpacked);
             const unpacked_ptr: [*]const u8 = &unpacked;
-            const raw_ptr: [*]const u8 = &aligned_raw;
+            const rep_ptr: [*]const u8 = &repacked;
             const acts_ptr: [*]const u32 = &acts;
             const want = rows.dotRow(.i8a32_rows, unpacked_ptr, elems, acts_ptr, &act_scales, &act_sums);
-            const got = dotRowQ4(raw_ptr, elems, acts_ptr, &act_scales, &act_sums);
+            const got = dotRowQ4(rep_ptr, elems, acts_ptr, &act_scales, &act_sums);
             try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
         }
     }
@@ -580,7 +619,7 @@ test "Q5_K native dotRowQ5 and elemQ5 match unpacked/dequant bit for bit (256, 5
             if (elems == 256) {
                 for (0..elems) |elem_idx| {
                     const want_bits = std.mem.readInt(u32, expected[(row_idx * elems + elem_idx) * 4 ..][0..4], .little);
-                    const got_bits: u32 = @bitCast(elemQ5(raw_ptr, @intCast(elem_idx)));
+                    const got_bits: u32 = @bitCast(elemQ5(raw_ptr, elems, @intCast(elem_idx)));
                     try std.testing.expectEqual(want_bits, got_bits);
                 }
             }

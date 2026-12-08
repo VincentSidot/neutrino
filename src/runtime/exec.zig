@@ -44,16 +44,20 @@ pub const Thread = struct {
 fn check(comptime phase: desc.Phase) void {
     if (phase.stages.len != 0) @compileError("phase '" ++ phase.name ++ "' is a sequence: its stages are run one by one");
     if (phase.width == 1) {
-        if (phase.run == null or phase.part != null or phase.store != null or phase.after != null) @compileError("phase '" ++ phase.name ++ "': a phase of width 1 has `run` only");
+        if (phase.run == null or phase.part != null or phase.store != null or phase.after != null or phase.afterPart != null or phase.afterStore != null or phase.batchParts != null or phase.batchStores != null) @compileError("phase '" ++ phase.name ++ "': a phase of width 1 has `run` only");
     } else {
         if (!std.math.isPowerOfTwo(phase.width) or phase.width > 32) @compileError("phase '" ++ phase.name ++ "': width must be a power of two up to 32");
         if (phase.sums == 1) {
             if (phase.run != null or phase.part == null or phase.store == null) @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 has `part` and `store`");
-            if (phase.parts != null or phase.stores != null) @compileError("phase '" ++ phase.name ++ "': `parts` and `stores` are for a phase of several sums");
+            if (phase.parts != null or phase.stores != null or phase.batchParts != null or phase.batchStores != null) @compileError("phase '" ++ phase.name ++ "': `parts` and `stores` are for a phase of several sums");
+            if ((phase.afterPart != null) != (phase.afterStore != null)) @compileError("phase '" ++ phase.name ++ "': `afterPart` and `afterStore` must be set together");
+            if (phase.after != null and phase.afterPart != null) @compileError("phase '" ++ phase.name ++ "': use either `after` or `afterPart`/`afterStore`");
         } else if (phase.sums == 0) {
             @compileError("phase '" ++ phase.name ++ "': a phase of width > 1 computes at least one sum");
+        } else if (phase.batchParts != null or phase.batchStores != null) {
+            if (phase.run != null or phase.part != null or phase.store != null or phase.after != null or phase.afterPart != null or phase.afterStore != null or phase.parts != null or phase.stores != null or phase.batchParts == null or phase.batchStores == null) @compileError("phase '" ++ phase.name ++ "': a batch-sum phase has `batchParts` and `batchStores` only");
         } else {
-            if (phase.sums > 4 or phase.run != null or phase.part != null or phase.store != null or phase.after != null or phase.parts == null or phase.stores == null) @compileError("phase '" ++ phase.name ++ "': a phase of several sums has `parts` and `stores` only, four sums at most");
+            if (phase.sums > 4 or phase.run != null or phase.part != null or phase.store != null or phase.after != null or phase.afterPart != null or phase.afterStore != null or phase.parts == null or phase.stores == null) @compileError("phase '" ++ phase.name ++ "': a phase of several sums has `parts` and `stores` only, four sums at most");
         }
     }
     if (phase.lanes % @max(phase.width, 32) != 0) @compileError("phase '" ++ phase.name ++ "': lanes must be whole warps and whole groups");
@@ -107,6 +111,10 @@ inline fn round(comptime phase: desc.Phase, x: Thread, b: anytype, comptime ops:
             const cta_first = first + (x.index - x.lane) / width;
             if (!ops.surplus or cta_first < total) prepare(x, b, cta_first);
             ops.barrier();
+            if (phase.prepareAfter) |prepare_after| {
+                if (!ops.surplus or cta_first < total) prepare_after(x, b, cta_first);
+                ops.barrier();
+            }
         }
         const item = first + x.index / width;
         if (width == 1) {
@@ -114,23 +122,40 @@ inline fn round(comptime phase: desc.Phase, x: Thread, b: anytype, comptime ops:
         } else {
             const member = x.index % width;
             if (phase.sums != 1) {
-                const values: @Vector(4, f32) = if (item < total) phase.parts.?(x, b, item, member) else @splat(0);
-                var totals: @Vector(4, f32) = @splat(0);
-                inline for (0..phase.sums) |which| totals[which] = ops.groupSum(width, values[which]);
-                if (item < total and member == 0) phase.stores.?(x, b, item, totals);
+                if (phase.batchParts) |batch_parts| {
+                    var values: [phase.sums]f32 = @splat(0);
+                    if (item < total) batch_parts(x, b, item, member, &values);
+                    var totals: [phase.sums]f32 = undefined;
+                    inline for (0..phase.sums) |which| totals[which] = ops.groupSum(width, values[which]);
+                    if (item < total and member == 0) phase.batchStores.?(x, b, item, &totals);
+                } else {
+                    const values: @Vector(4, f32) = if (item < total) phase.parts.?(x, b, item, member) else @splat(0);
+                    var totals: @Vector(4, f32) = @splat(0);
+                    inline for (0..phase.sums) |which| totals[which] = ops.groupSum(width, values[which]);
+                    if (item < total and member == 0) phase.stores.?(x, b, item, totals);
+                }
             } else {
                 const value: f32 = if (item < total) phase.part.?(x, b, item, member) else 0;
                 const sum = ops.groupSum(width, value);
                 if (item < total and member == 0) phase.store.?(x, b, item, sum);
                 if (phase.after) |after| {
                     if (item < total) after(x, b, item, member, sum);
+                } else if (phase.afterPart) |after_part| {
+                    const value2: f32 = if (item < total) after_part(x, b, item, member, sum) else 0;
+                    const sum2 = ops.groupSum(width, value2);
+                    if (item < total and member == 0) phase.afterStore.?(x, b, item, sum2);
                 }
             }
+        }
+        if (phase.ctaAfter) |cta_after| {
+            ops.barrier();
+            const cta_first = first + (x.index - x.lane) / width;
+            if (!ops.surplus or cta_first < total) cta_after(x, b, cta_first);
         }
         // The next round overwrites the scratch memory: its users must be
         // done. After the last round nothing does, and the whole CTA would
         // wait there for the slowest store (architecture.md section 23).
-        if (phase.prepare != null and !last) ops.barrier();
+        if ((phase.prepare != null or phase.ctaAfter != null) and !last) ops.barrier();
     }
 }
 
@@ -158,6 +183,9 @@ pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: 
             const cta_first = first + cta * per_cta;
             if (phase.prepare) |prepare| {
                 for (0..lanes) |lane| prepare(thread(cta, @intCast(lane), lanes, count, scratch), b, cta_first);
+                if (phase.prepareAfter) |prepare_after| {
+                    for (0..lanes) |lane| prepare_after(thread(cta, @intCast(lane), lanes, count, scratch), b, cta_first);
+                }
             }
             for (0..per_cta) |slot| {
                 const item = cta_first + @as(u32, @intCast(slot));
@@ -166,14 +194,26 @@ pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: 
                 if (width == 1) {
                     phase.run.?(thread(cta, lane, lanes, count, scratch), b, item);
                 } else if (phase.sums != 1) {
-                    var parts: [4][width]f32 = undefined;
-                    for (0..width) |member| {
-                        const values = phase.parts.?(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member));
-                        inline for (0..4) |which| parts[which][member] = values[which];
+                    if (phase.batchParts) |batch_parts| {
+                        var parts: [phase.sums][width]f32 = undefined;
+                        for (0..width) |member| {
+                            var values: [phase.sums]f32 = @splat(0);
+                            batch_parts(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member), &values);
+                            inline for (0..phase.sums) |which| parts[which][member] = values[which];
+                        }
+                        var totals: [phase.sums]f32 = undefined;
+                        inline for (0..phase.sums) |which| totals[which] = quant.group.sum(width, &parts[which]);
+                        phase.batchStores.?(thread(cta, lane, lanes, count, scratch), b, item, &totals);
+                    } else {
+                        var parts: [4][width]f32 = undefined;
+                        for (0..width) |member| {
+                            const values = phase.parts.?(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member));
+                            inline for (0..4) |which| parts[which][member] = values[which];
+                        }
+                        var totals: @Vector(4, f32) = @splat(0);
+                        inline for (0..phase.sums) |which| totals[which] = quant.group.sum(width, &parts[which]);
+                        phase.stores.?(thread(cta, lane, lanes, count, scratch), b, item, totals);
                     }
-                    var totals: @Vector(4, f32) = @splat(0);
-                    inline for (0..phase.sums) |which| totals[which] = quant.group.sum(width, &parts[which]);
-                    phase.stores.?(thread(cta, lane, lanes, count, scratch), b, item, totals);
                 } else {
                     var parts: [width]f32 = undefined;
                     for (&parts, 0..) |*part, member| {
@@ -183,8 +223,18 @@ pub fn runOnHost(comptime phase: desc.Phase, b: anytype, threads: u32, scratch: 
                     phase.store.?(thread(cta, lane, lanes, count, scratch), b, item, sum);
                     if (phase.after) |after| {
                         for (0..width) |member| after(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member), sum);
+                    } else if (phase.afterPart) |after_part| {
+                        var parts2: [width]f32 = undefined;
+                        for (&parts2, 0..) |*part2, member| {
+                            part2.* = after_part(thread(cta, lane + @as(u32, @intCast(member)), lanes, count, scratch), b, item, @intCast(member), sum);
+                        }
+                        const sum2 = quant.group.sum(width, &parts2);
+                        phase.afterStore.?(thread(cta, lane, lanes, count, scratch), b, item, sum2);
                     }
                 }
+            }
+            if (phase.ctaAfter) |cta_after| {
+                for (0..lanes) |lane| cta_after(thread(cta, @intCast(lane), lanes, count, scratch), b, cta_first);
             }
         }
     }

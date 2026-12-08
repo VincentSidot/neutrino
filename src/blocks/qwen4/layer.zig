@@ -178,7 +178,7 @@ pub fn EmbedOps(comptime dims: family.Dims) type {
                 .q5_k => {
                     const row_bytes = comptime fmt.deviceBytes(width, 1);
                     const row = b.tensor("table") + row_idx * row_bytes;
-                    b.reg("embd", token)[idx] = quant.k_quants.elemQ5(row, idx);
+                    b.reg("embd", token)[idx] = quant.k_quants.elemQ5(row, width, idx);
                 },
                 .q8_0 => {
                     const row_bytes = comptime quant.DeviceLayout.q8_0_rows.rowBytes(width);
@@ -379,6 +379,7 @@ fn hcMixFused(
     comptime down_field: []const u8,
     comptime up_field: []const u8,
     comptime with_inject: bool,
+    comptime with_combine_split: bool,
     comptime out_reg: []const u8,
     comptime out_entry: u32,
     comptime out_tap: []const u8,
@@ -397,30 +398,114 @@ fn hcMixFused(
     const hc_down_slice = hc_dim / hc_down_splits;
     const slice_subs = hc_down_slice / sub_elems;
     const xn_op: Operand = .{ .words = "hc_xnq", .scales = "hc_xns", .sums = "hc_xnn" };
-    const lo_op: Operand = .{ .words = "hc_loq", .scales = "hc_los", .sums = "hc_lon" };
 
-    const impl = struct {
-        fn normSq(b: anytype, token: u32, stream: u32, member: u32) f32 {
-            return squaresPart(b.reg("res_hc", token) + stream * width, width, member);
-        }
-        fn normScaleStore(b: anytype, token: u32, stream: u32, total: f32) void {
-            b.reg("hc_norm_scale", token)[stream] = rmsScale(total, width, dims.norm_eps);
-        }
-        fn normApply(b: anytype, token: u32, idx: u32) void {
-            const stream = idx / width;
-            const val = b.reg("res_hc", token)[idx] * b.reg("hc_norm_scale", token)[stream];
-            b.regEntry("hc_xn", token, slot_entry)[idx] = val * b.tensor(norm_field)[idx];
-        }
-        fn siluAndInject(b: anytype, token: u32, idx: u32) void {
-            const parts = b.reg("hc_lo_inject_part", token);
-            const sum = (parts[idx] + parts[down_rows + idx]) + (parts[2 * down_rows + idx] + parts[3 * down_rows + idx]);
-            const scaled = sum * inv_hc;
-            if (idx < low_rank) {
-                b.reg("hc_lo", token)[idx] = scaled * mathx.sigmoid(scaled);
-            } else {
-                b.regEntry("hc_inject", token, slot_entry)[idx - low_rank] = scaled;
+    // Single 4-CTA x 128-thread kernel replacing `hc_combine` + `hc_norm_sq` +
+    // `hc_norm` + `hc_xn_quant` (zero grid barriers, zero HBM re-reads of
+    // `res_hc` or `hc_xn`, 100% bit-exact with `squaresPart` 32-lane butterfly).
+    const norm_quant_phase: desc.Phase = blk: {
+        const subs_per_stream = width / sub_elems;
+        const total_subs = hc_mult * subs_per_stream;
+        const sq_off = width * 4;
+        const scale_off = sq_off + 32 * 4;
+        comptime std.debug.assert(subs_per_stream == 128 and sub_elems == 16);
+        const nq_impl = struct {
+            fn items(rows: u32) u32 {
+                return rows * total_subs;
             }
-        }
+            fn prepare(x: anytype, b: anytype, first: u32) void {
+                const stream_global = first / subs_per_stream;
+                const token = stream_global / hc_mult;
+                const stream = stream_global % hc_mult;
+                const sub = x.lane;
+                const base_col = sub * sub_elems;
+                const res_ptr = b.reg("res_hc", token) + stream * width + base_col;
+                const res_space = comptime @typeInfo(@TypeOf(res_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                const ResWide = *align(16) addrspace(res_space) @Vector(4, f32);
+                const smem_dst = x.staged(@Vector(4, f32), 0) + sub * 4;
+                if (comptime with_combine_split) {
+                    const p0_ptr = b.reg("block_out_part", token) + base_col;
+                    const p1_ptr = b.reg("block_out_part", token) + width + base_col;
+                    const p_space = comptime @typeInfo(@TypeOf(p0_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                    const PWide = *align(16) addrspace(p_space) const @Vector(4, f32);
+                    const inject_w: @Vector(4, f32) = @splat(2.0 * mathx.sigmoid(b.regEntry("hc_inject", token, 0)[stream]));
+                    inline for (0..4) |four| {
+                        const off = four * 4;
+                        const r_slot: ResWide = @ptrCast(@alignCast(res_ptr + off));
+                        const b0 = @as(PWide, @ptrCast(@alignCast(p0_ptr + off))).*;
+                        const b1 = @as(PWide, @ptrCast(@alignCast(p1_ptr + off))).*;
+                        const updated = r_slot.* + (b0 + b1) * inject_w;
+                        r_slot.* = updated;
+                        smem_dst[four] = updated;
+                    }
+                } else {
+                    const RConst = *align(16) addrspace(res_space) const @Vector(4, f32);
+                    inline for (0..4) |four| {
+                        smem_dst[four] = @as(RConst, @ptrCast(@alignCast(res_ptr + four * 4))).*;
+                    }
+                }
+            }
+            fn prepareAfter(x: anytype, _: anytype, _: u32) void {
+                if (x.lane < 32) {
+                    const smem_v = x.staged(@Vector(4, f32), 0) + x.lane * 16;
+                    var acc: f32 = 0;
+                    inline for (0..16) |four| {
+                        const vec = smem_v[four];
+                        inline for (0..4) |k| acc = @mulAdd(f32, vec[k], vec[k], acc);
+                    }
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const total = quant.group.warpSum(32, acc);
+                        if (x.lane == 0) x.staged(f32, scale_off)[0] = rmsScale(total, width, dims.norm_eps);
+                    } else {
+                        const sq_buf = x.staged(f32, sq_off);
+                        sq_buf[x.lane] = acc;
+                        if (x.lane == 31) {
+                            const total = quant.group.sum(32, @ptrCast(sq_buf));
+                            x.staged(f32, scale_off)[0] = rmsScale(total, width, dims.norm_eps);
+                        }
+                    }
+                }
+            }
+            fn run(x: anytype, b: anytype, item: u32) void {
+                const token = item / total_subs;
+                const sub_global = item % total_subs;
+                const stream = sub_global / subs_per_stream;
+                const sub = sub_global % subs_per_stream;
+                const scale: @Vector(4, f32) = @splat(x.staged(f32, scale_off)[0]);
+                const smem_v = x.staged(@Vector(4, f32), 0) + sub * 4;
+                const base_idx = stream * width + sub * sub_elems;
+                const w_ptr = b.tensor(norm_field) + base_idx;
+                const dst_ptr = b.regEntry("hc_xn", token, slot_entry) + base_idx;
+                const w_space = comptime @typeInfo(@TypeOf(w_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                const dst_space = comptime @typeInfo(@TypeOf(dst_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                const WWide = *align(16) addrspace(w_space) const @Vector(4, f32);
+                const DWide = *align(16) addrspace(dst_space) @Vector(4, f32);
+                var buf: [sub_elems]f32 = undefined;
+                inline for (0..4) |four| {
+                    const off = four * 4;
+                    const w_val = @as(WWide, @ptrCast(@alignCast(w_ptr + off))).*;
+                    const val = (smem_v[four] * scale) * w_val;
+                    @as(DWide, @ptrCast(@alignCast(dst_ptr + off))).* = val;
+                    inline for (0..4) |k| buf[off + k] = val[k];
+                }
+                quant.act.quantizeSub(
+                    quant.rows.act_order,
+                    &buf,
+                    b.regInts(xn_op.words, token) + sub_global * quant.act.words,
+                    &b.reg(xn_op.scales, token)[sub_global],
+                    &b.regAs(i32, xn_op.sums, token)[sub_global],
+                );
+            }
+        };
+        break :blk .{
+            .name = if (with_combine_split) "hc_combine_norm_quant" else "hc_norm_quant",
+            .lanes = subs_per_stream,
+            .items = nq_impl.items,
+            .run = nq_impl.run,
+            .scratch_bytes = scale_off + 16,
+            .prepare = nq_impl.prepare,
+            .prepareAfter = nq_impl.prepareAfter,
+            .own_grid = true,
+        };
     };
 
     const hc_down_phase: desc.Phase = blk: {
@@ -493,18 +578,50 @@ fn hcMixFused(
 
     const hc_gate_mix_phase: desc.Phase = blk: {
         comptime std.debug.assert(hc_mult == 4 and lo_subs == 16);
-        // 16 lanes per column (1 sub-block per lane, zero idle lanes), 8 columns
-        // per CTA -> 128 threads/CTA x 256 CTAs across all 82 SMs.
+        // 16 lanes per column (1 sub-block per lane, zero idle lanes), 16 columns
+        // per CTA (= 1 quantisation sub-block of `cur`!) -> 256 threads/CTA x 128
+        // CTAs. `stores` stashes the 16 outputs in SMEM and `cta_after` quantises
+        // `cur` into `cur_q/s/n`, eliminating `gdn_cur_quant`, `qsa_cur_quant`,
+        // `head_quant`, and `cur` quantisation in `moe_topk` (41 launches gone!).
         const col_width = 16;
-        const per_cta = 8;
-        comptime std.debug.assert(width % per_cta == 0);
+        const per_cta = 16;
+        const hc_lo_off = prim.stagedBytes(lo_subs);
+        comptime std.debug.assert(width % per_cta == 0 and per_cta == sub_elems);
         const mix_impl = struct {
             fn items(rows: u32) u32 {
                 return rows * width;
             }
             fn prepare(x: anytype, b: anytype, first: u32) void {
                 const token = first / width;
-                prim.stageOperand(x, b.regInts(lo_op.words, token), b.reg(lo_op.scales, token), b.regAs(i32, lo_op.sums, token), lo_subs);
+                const col_start = first % width;
+                const down_parts = b.reg("hc_lo_inject_part", token);
+                const hc_lo_smem = x.staged(f32, hc_lo_off);
+                // All 256 lanes reduce 1 coalesced element each (1 sigmoid/lane!) into SMEM.
+                if (x.lane < low_rank) {
+                    const idx = x.lane;
+                    const sum = (down_parts[idx] + down_parts[down_rows + idx]) + (down_parts[2 * down_rows + idx] + down_parts[3 * down_rows + idx]);
+                    const scaled = sum * inv_hc;
+                    hc_lo_smem[idx] = scaled * mathx.sigmoid(scaled);
+                }
+                if (comptime with_inject) {
+                    if (col_start == 0 and x.lane < hc_mult) {
+                        const idx_inj = low_rank + x.lane;
+                        const sum = (down_parts[idx_inj] + down_parts[down_rows + idx_inj]) + (down_parts[2 * down_rows + idx_inj] + down_parts[3 * down_rows + idx_inj]);
+                        b.regEntry("hc_inject", token, slot_entry)[x.lane] = sum * inv_hc;
+                    }
+                }
+            }
+            fn prepareAfter(x: anytype, _: anytype, _: u32) void {
+                if (x.lane < lo_subs) {
+                    const sub = x.lane;
+                    quant.act.quantizeSub(
+                        quant.rows.act_order,
+                        x.staged(f32, hc_lo_off) + sub * sub_elems,
+                        x.staged(u32, 0) + sub * quant.act.words,
+                        &x.staged(f32, lo_subs * quant.act.words * 4)[sub],
+                        &x.staged(i32, lo_subs * (quant.act.words + 1) * 4)[sub],
+                    );
+                }
             }
             fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
                 const col = item % width;
@@ -517,7 +634,7 @@ fn hcMixFused(
                     var raws: [hc_mult]quant.q6_k.SubQ6 = undefined;
                     inline for (0..hc_mult) |stream| {
                         const row = stream * width + col;
-                        raws[stream] = quant.q6_k.loadSubQ6(base + @as(u64, row) * row_bytes, member);
+                        raws[stream] = quant.q6_k.loadSubQ6(base + @as(u64, row) * row_bytes, low_rank, member);
                     }
                     var out: @Vector(4, f32) = undefined;
                     inline for (0..hc_mult) |stream| {
@@ -544,7 +661,7 @@ fn hcMixFused(
                 }
                 @compileError("hcMixFused expects Q6_K or Q8_0 up_field, got " ++ @tagName(fmt));
             }
-            fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+            fn stores(x: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
                 const token = item / width;
                 const col = item % width;
                 const normed = b.regEntry("hc_xn", token, slot_entry);
@@ -552,7 +669,23 @@ fn hcMixFused(
                 inline for (0..hc_mult) |stream| {
                     sum += normed[stream * width + col] * mathx.sigmoid(totals[stream]);
                 }
-                b.regEntry(out_reg, token, out_entry)[col] = sum * inv_hc;
+                const out_val = sum * inv_hc;
+                b.regEntry(out_reg, token, out_entry)[col] = out_val;
+                // Reuse dead `hc_lo_off` SMEM slot for this CTA's 16-element sub-block.
+                x.staged(f32, hc_lo_off)[col % sub_elems] = out_val;
+            }
+            fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                if (x.lane == 0) {
+                    const token = first / width;
+                    const sub = (first % width) / sub_elems;
+                    quant.act.quantizeSub(
+                        quant.rows.act_order,
+                        x.staged(f32, hc_lo_off),
+                        b.regInts("cur_q", token) + sub * quant.act.words,
+                        &b.reg("cur_s", token)[sub],
+                        &b.regAs(i32, "cur_n", token)[sub],
+                    );
+                }
             }
         };
         break :blk .{
@@ -563,19 +696,17 @@ fn hcMixFused(
             .sums = hc_mult,
             .parts = mix_impl.parts,
             .stores = mix_impl.stores,
-            .scratch_bytes = prim.stagedBytes(lo_subs),
+            .scratch_bytes = hc_lo_off + low_rank * 4,
             .prepare = mix_impl.prepare,
+            .prepareAfter = mix_impl.prepareAfter,
+            .ctaAfter = mix_impl.ctaAfter,
             .own_grid = true,
         };
     };
 
     return &[_]desc.Phase{
-        byWarp("hc_norm_sq", hc_mult, null, impl.normSq, impl.normScaleStore),
-        each("hc_norm", hc_dim, null, impl.normApply),
-        quantise("hc_xn_quant", "hc_xn", slot_entry, hc_dim, xn_op, 0),
+        norm_quant_phase,
         hc_down_phase,
-        each("hc_lo_silu_inject", down_rows, null, impl.siluAndInject),
-        quantise("hc_lo_quant", "hc_lo", 0, low_rank, lo_op, 0),
         hc_gate_mix_phase,
     };
 }
@@ -598,30 +729,13 @@ fn hcCombine(comptime dims: family.Dims, comptime slot_entry: u32, comptime tap_
     return each(tap_name, hc_dim, tap(save_reg orelse "res_hc"), impl.body);
 }
 
-/// Hyper-Connection post-combine reading a Split-K=2 `block_out_part` directly.
-fn hcCombineSplit(comptime dims: family.Dims, comptime slot_entry: u32, comptime tap_name: []const u8) desc.Phase {
-    const width = dims.d_model;
-    const hc_dim = dims.hcDim();
-    const impl = struct {
-        fn body(b: anytype, token: u32, idx: u32) void {
-            const stream = idx / width;
-            const col = idx % width;
-            const parts = b.reg("block_out_part", token);
-            const block_val = parts[col] + parts[width + col];
-            const weight = 2.0 * mathx.sigmoid(b.regEntry("hc_inject", token, slot_entry)[stream]);
-            b.reg("res_hc", token)[idx] = b.reg("res_hc", token)[idx] + block_val * weight;
-        }
-    };
-    return each(tap_name, hc_dim, null, impl.body);
-}
-
 /// Split-K = 2 staged Q8_0 GEMV for 4096-wide attention output projections
-/// (`ssm_out` and `attn_output`): 4096 warps (256 CTAs x 16 warps, 5 KiB SMEM,
+/// (`ssm_out` and `attn_output`): 4096 warps (1024 CTAs x 4 warps, 5 KiB SMEM,
 /// 4 sub-blocks/lane) writing two partial halves into `block_out_part`.
 fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime out_rows: u32, comptime in_elems: u32, comptime op: Operand) desc.Phase {
     const slice = in_elems / 2;
     const slice_subs = slice / quant.act.sub_elems;
-    const per_cta = 16;
+    const per_cta = 4;
     const total_per_tok = 2 * out_rows;
     comptime std.debug.assert(in_elems % 2 == 0 and out_rows % per_cta == 0);
     const impl = struct {
@@ -762,13 +876,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// Bit-for-bit identical to `list` on output and state.
         pub const fused: []const desc.Phase = desc.pack(
             (if (cfg.has_ple) ple_phases else no_phases) ++
-                hcMixFused(dims, 0, "hc_attn_norm", "hc_attn_down_inject", "hc_attn_up", true, "cur", 0, "hc_gate_mix", cfg.max_rows) ++
+                hcMixFused(dims, 0, "hc_attn_norm", "hc_attn_down_inject", "hc_attn_up", true, false, "cur", 0, "hc_gate_mix", cfg.max_rows) ++
                 (switch (cfg.kind) {
                     .delta_net => deltanet_fused_phases,
                     .qsa => qsa_fused_phases,
                 }) ++
-                &[_]desc.Phase{hcCombineSplit(dims, 0, "hc_combine")} ++
-                hcMixFused(dims, 1, "hc_ffn_norm", "hc_ffn_down_inject", "hc_ffn_up", true, "cur", 1, "hc_gate_mix", cfg.max_rows) ++
+                hcMixFused(dims, 1, "hc_ffn_norm", "hc_ffn_down_inject", "hc_ffn_up", true, true, "cur", 1, "hc_gate_mix", cfg.max_rows) ++
                 moe_fused_phases,
         );
 
@@ -840,17 +953,19 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         };
 
         const deltanet_fused_phases: []const desc.Phase = &.{
-            quantise("gdn_cur_quant", "cur", 0, width, cur_op, 0),
             prim.gemvSet("gdn_proj", &.{
                 .{ .field = "attn_qkv_gate", .rows = qkvz_rows, .entry = 0, .out = "gdn_qkvz" },
                 .{ .field = "ssm_beta_alpha", .rows = 2 * n_v_heads, .entry = 0, .out = "gdn_ba" },
             }, width, cur_op, cfg.max_rows),
             each("gdn_conv_silu_ba", conv_ch + n_v_heads, null, deltaConvSiluAndBa),
             prim.byWarpThen("gdn_qk_l2", 2 * n_k_heads, null, deltaQkSq, deltaNoStore, deltaQkAfter),
-            prim.alone(prim.byWarpThen("gdn_delta_update", dims.ssm_d_inner, null, deltaSkPart, deltaSkStore, deltaUpdateAfter)),
-            prim.alone(byWarp("attn_output", dims.ssm_d_inner, null, deltaSqPart, deltaSqStore)),
-            prim.byWarpThen("gdn_out_norm_gated", n_v_heads, null, deltaOutSq, deltaNoStore, deltaOutAfter),
-            quantise("gdn_final_quant", "gdn_final", 0, dims.ssm_d_inner, gdn_op, 0),
+            prim.alone(prim.byWarpThenReduce("gdn_delta_update_sq", dims.ssm_d_inner, null, deltaSkPart, deltaSkStore, deltaUpdateAndSqPart, deltaSqStore)),
+            blk: {
+                var p = prim.alone(prim.byWarpThen("gdn_out_norm_gated", n_v_heads, null, deltaOutSq, deltaNoStore, deltaOutAfter));
+                // 32 V-heads -> 32 CTAs x 1 warp across 32 SMs, zero grid barriers!
+                p.lanes = quant.float.row_lanes;
+                break :blk p;
+            },
             splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op),
         };
 
@@ -862,7 +977,6 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             each("indexer_q", idx_heads * (idx_dim - rope_half), null, qsaIdxQNormRopeItem),
             prim.alone(prim.byWarpSums("qsa_idx_score", max_pools, 4, qsaIdxScoreParts, qsaIdxScoreStore)),
             each("qsa_idx_select", max_pools, null, qsaIdxSelect),
-            quantise("qsa_cur_quant", "cur", 0, width, cur_op, 0),
             prim.gemvSet("qsa_qkv", &.{
                 .{ .field = "attn_q", .rows = qsa_q_full_rows, .entry = 0, .out = "qsa_q_full" },
                 .{ .field = "attn_k", .rows = qsa_kv_width, .entry = 0, .out = "qsa_k_raw" },
@@ -875,10 +989,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             each("Kcur", qsa_n_kv * (qsa_head_dim - rope_half), null, qsaKNormRopeItem),
             each("qsa_kv_store", qsa_kv_width, null, qsaKvStore),
             prim.alone(prim.byWarpSums("qsa_scores", qsa_score_groups * qsa_max_sel, 4, qsaScoreParts, qsaScoreStores)),
-            each("qsa_bmax", qsa_n_head * qsa_bmax_blocks, null, qsaBlockMax),
-            each("qsa_max", qsa_n_head, null, qsaScoreMax),
-            each("qsa_exp", qsa_n_head * qsa_max_sel, null, qsaScoreExp),
-            byWarp("qsa_sum", qsa_n_head, null, qsaWeightSumPart, qsaWeightSumStore),
+            qsaSoftmaxFused(),
             prim.alone(each("qsa_v_parts", qsa_v_splits * qsa_q_width, null, qsaValuePart)),
             each("attn_pregate", qsa_q_width, null, qsaValueReduce),
             each("attn_gated", qsa_q_width, null, qsaGateApply),
@@ -887,12 +998,15 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         };
 
         const moe_fused_phases: []const desc.Phase = &.{
-            prim.alone(byWarp("ffn_moe_router", dims.n_expert + 1, null, routerAndShexpPart, routerAndShexpStore)),
-            each("moe_prep", dims.n_expert + width / quant.act.sub_elems, null, moePrepTopKAndQuant),
+            blk: {
+                var p = prim.alone(byWarp("ffn_moe_router", dims.n_expert + 1, null, routerAndShexpPart, routerAndShexpStore));
+                // 1 warp/CTA -> 257 CTAs across all 82 SMs (instead of 65 leaving 17 SMs idle).
+                p.lanes = quant.float.row_lanes;
+                break :blk p;
+            },
+            moeTopKShared(),
             moeAndShexpGateUpSwiglu(),
-            each("moe_quant_weights", dims.top_k * dims.d_ff / quant.act.sub_elems + dims.d_ff_shared / quant.act.sub_elems + 1, null, moeQuantAndWeights),
             moeAndShexpDown(),
-            each("moe_ffn_tail", width, null, moeFfnTail),
         };
 
         const moe_phases: []const desc.Phase = &.{
@@ -1206,6 +1320,63 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }
         }
 
+        /// Single 16-CTA x 32-thread fused QSA softmax (`1` warp per Q-head, zero
+        /// grid barriers): computes exact max (`warpMax`), writes `qsa_weights`,
+        /// and accumulates exact stride-32 sum (`warpSum`), bit-identical to
+        /// `qsa_bmax + qsa_max + qsa_exp + qsa_sum`.
+        fn qsaSoftmaxFused() desc.Phase {
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * qsa_n_head;
+                }
+                fn part(x: anytype, b: anytype, item: u32, member: u32) f32 {
+                    const token = item / qsa_n_head;
+                    const head = item % qsa_n_head;
+                    const n_sel = b.regInts("qsa_sel_count", token)[0];
+                    const scores = b.reg("qsa_scores", token) + head * qsa_max_sel;
+                    const weights = b.reg("qsa_weights", token) + head * qsa_max_sel;
+                    // Initialise with finite `scores[0]` (never `-inf` under `-Ofast` `ninf`).
+                    var most: f32 = scores[0];
+                    var slot = member;
+                    while (slot < n_sel) : (slot += quant.float.row_lanes) {
+                        most = @max(most, scores[slot]);
+                    }
+                    const head_max = if (comptime builtin.cpu.arch == .nvptx64)
+                        quant.group.warpMax(32, most)
+                    else blk: {
+                        _ = x;
+                        var m: f32 = scores[0];
+                        var idx: u32 = 1;
+                        while (idx < n_sel) : (idx += 1) m = @max(m, scores[idx]);
+                        break :blk m;
+                    };
+                    if (member == 0) b.reg("qsa_stat", token)[2 * head] = head_max;
+                    var sum_part: f32 = 0;
+                    slot = member;
+                    while (slot < n_sel) : (slot += quant.float.row_lanes) {
+                        const w = mathx.exp(scores[slot] - head_max);
+                        weights[slot] = w;
+                        sum_part += w;
+                    }
+                    return sum_part;
+                }
+                fn store(_: anytype, b: anytype, item: u32, total: f32) void {
+                    const token = item / qsa_n_head;
+                    const head = item % qsa_n_head;
+                    b.reg("qsa_stat", token)[2 * head + 1] = 1.0 / total;
+                }
+            };
+            return .{
+                .name = "qsa_softmax",
+                .lanes = quant.float.row_lanes,
+                .width = quant.float.row_lanes,
+                .items = impl.items,
+                .part = impl.part,
+                .store = impl.store,
+                .own_grid = true,
+            };
+        }
+
         fn qsaBlockMax(b: anytype, token: u32, item: u32) void {
             const n_sel = b.regInts("qsa_sel_count", token)[0];
             const head = item / qsa_bmax_blocks;
@@ -1217,8 +1388,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }
             const end = @min(start + qsa_bmax_width, n_sel);
             const row = b.reg("qsa_scores", token) + head * qsa_max_sel;
-            var most: f32 = -std.math.inf(f32);
-            var slot = start;
+            var most: f32 = row[start];
+            var slot = start + 1;
             while (slot < end) : (slot += 1) most = @max(most, row[slot]);
             b.reg("qsa_bmax", token)[item] = most;
         }
@@ -1227,8 +1398,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const n_sel = b.regInts("qsa_sel_count", token)[0];
             const blocks = (n_sel + qsa_bmax_width - 1) / qsa_bmax_width;
             const maxima = b.reg("qsa_bmax", token) + head * qsa_bmax_blocks;
-            var most: f32 = -std.math.inf(f32);
-            var blk: u32 = 0;
+            var most: f32 = maxima[0];
+            var blk: u32 = 1;
             while (blk < blocks) : (blk += 1) most = @max(most, maxima[blk]);
             b.reg("qsa_stat", token)[2 * head] = most;
         }
@@ -1407,16 +1578,26 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         fn deltaOutAfter(b: anytype, token: u32, head: u32, member: u32, total: f32) void {
+            const subs_per_head = head_dim / quant.act.sub_elems;
+            if (member >= subs_per_head) return;
             const scale = rmsScale(total, head_dim, dims.norm_eps);
-            const base = member * 4;
+            const base = member * quant.act.sub_elems;
             const head_off = head * head_dim + base;
             const src = b.reg("gdn_attn_out", token) + head_off;
             const norm_w = b.tensor("ssm_norm") + base;
             const z_ptr = b.reg("gdn_qkvz", token) + conv_ch + head_off;
-            const dst = b.reg("gdn_final", token) + head_off;
-            inline for (0..4) |off| {
-                dst[off] = (src[off] * scale * norm_w[off]) * mathx.sigmoid(z_ptr[off]);
+            var buf: [quant.act.sub_elems]f32 = undefined;
+            inline for (0..quant.act.sub_elems) |off| {
+                buf[off] = (src[off] * scale * norm_w[off]) * mathx.sigmoid(z_ptr[off]);
             }
+            const sub = head * subs_per_head + member;
+            quant.act.quantizeSub(
+                quant.rows.act_order,
+                &buf,
+                b.regInts(gdn_op.words, token) + sub * quant.act.words,
+                &b.reg(gdn_op.scales, token)[sub],
+                &b.regAs(i32, gdn_op.sums, token)[sub],
+            );
         }
 
         fn deltaBetaGate(b: anytype, token: u32, head: u32) void {
@@ -1511,6 +1692,32 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             s_wide.* = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
         }
 
+        fn deltaUpdateAndSqPart(b: anytype, token: u32, item: u32, member: u32, sk_total: f32) f32 {
+            const head = item / head_dim;
+            const row = item % head_dim;
+            const qk_head = head % n_k_heads;
+            const v_val = b.reg("gdn_conv_silu", token)[2 * qk_width + item];
+            const decay = mathx.exp(b.reg("gdn_gate", token)[head]);
+            const beta = b.reg("gdn_beta", token)[head];
+            const delta_j = (v_val - sk_total) * beta;
+
+            const k_ptr = b.reg("gdn_k", token) + qk_head * head_dim + member * 4;
+            const q_ptr = b.reg("gdn_q", token) + qk_head * head_dim + member * 4;
+            const s_ptr = b.state("ssm_state") + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+            const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+            const s_space = comptime @typeInfo(@TypeOf(s_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+            const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
+            const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+            const s_wide: *align(16) addrspace(s_space) @Vector(4, f32) = @ptrCast(@alignCast(s_ptr));
+            const decayed = s_wide.* * @as(@Vector(4, f32), @splat(decay));
+            const updated = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
+            s_wide.* = updated;
+            var acc: f32 = 0;
+            inline for (0..4) |lane| acc = @mulAdd(f32, updated[lane], q_vec[lane], acc);
+            return acc;
+        }
+
         fn deltaSqPart(b: anytype, token: u32, item: u32, member: u32) f32 {
             const head = item / head_dim;
             const row = item % head_dim;
@@ -1552,9 +1759,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         fn routerAndShexpPart(b: anytype, token: u32, idx: u32, member: u32) f32 {
             const cur_vec = b.regEntry("cur", token, 1);
             if (idx < dims.n_expert) {
-                return floatRowPart(b.tensor("ffn_gate_inp") + idx * width, cur_vec, width, member);
+                return quant.float.rowPartWideWave(16, b.tensor("ffn_gate_inp") + idx * width, cur_vec, width, member);
             }
-            return floatRowPart(b.tensor("ffn_gate_inp_shexp"), cur_vec, width, member);
+            return quant.float.rowPartWideWave(16, b.tensor("ffn_gate_inp_shexp"), cur_vec, width, member);
         }
 
         fn routerAndShexpStore(b: anytype, token: u32, idx: u32, total: f32) void {
@@ -1562,40 +1769,6 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 b.reg("moe_logits", token)[idx] = total;
             } else {
                 b.reg("shexp_g_logit", token)[0] = total;
-            }
-        }
-
-        fn moePrepTopKAndQuant(b: anytype, token: u32, idx: u32) void {
-            if (idx < dims.n_expert) {
-                routeTopK(b, token, idx);
-            } else {
-                const sub = idx - dims.n_expert;
-                quant.act.quantizeSub(
-                    quant.rows.act_order,
-                    b.regEntry("cur", token, 1) + sub * quant.act.sub_elems,
-                    b.regInts("cur_q", token) + sub * quant.act.words,
-                    &b.reg("cur_s", token)[sub],
-                    &b.regAs(i32, "cur_n", token)[sub],
-                );
-            }
-        }
-
-        fn moeQuantAndWeights(b: anytype, token: u32, idx: u32) void {
-            const moe_subs = dims.top_k * dims.d_ff / quant.act.sub_elems;
-            const shexp_subs = dims.d_ff_shared / quant.act.sub_elems;
-            if (idx < moe_subs) {
-                quantiseMoeHidden(b, token, idx);
-            } else if (idx < moe_subs + shexp_subs) {
-                const sub = idx - moe_subs;
-                quant.act.quantizeSub(
-                    quant.rows.act_order,
-                    b.reg("shexp_hidden", token) + sub * quant.act.sub_elems,
-                    b.regInts("shexp_hq", token) + sub * quant.act.words,
-                    &b.reg("shexp_hs", token)[sub],
-                    &b.regAs(i32, "shexp_hn", token)[sub],
-                );
-            } else {
-                routeWeights(b, token, 0);
             }
         }
 
@@ -1635,12 +1808,111 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// Fused routed (`0..top_k-1`) + shared (`top_k`) expert `gate` + `up` +
         /// SwiGLU in one staged kernel (`(top_k + 1) * 512 = 4608` warps = 288
         /// CTAs), eliminating 40 launches and shared-expert tail quantization.
+        /// Single-CTA shared-memory top-K over 256 router logits using 128-bit
+        /// vectorized SMEM broadcasts (`64 x LDS.128` vs `256 x LDS.32`), plus
+        /// `cta_after` computing the top-8 renormalised softmax weights from SMEM.
+        fn moeTopKShared() desc.Phase {
+            comptime std.debug.assert(dims.n_expert % 4 == 0);
+            const topk_off = dims.n_expert * 4;
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * dims.n_expert;
+                }
+                fn prepare(x: anytype, b: anytype, first: u32) void {
+                    const token = first / dims.n_expert;
+                    const logits = b.reg("moe_logits", token);
+                    const smem = x.staged(f32, 0);
+                    smem[x.lane] = logits[x.lane];
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const token = item / dims.n_expert;
+                    const idx = item % dims.n_expert;
+                    const smem = x.staged(f32, 0);
+                    const smem4 = x.staged(@Vector(4, f32), 0);
+                    const mine = smem[idx];
+                    var rank: u32 = 0;
+                    for (0..dims.n_expert / 4) |grp| {
+                        const vals = smem4[grp];
+                        const base: u32 = @intCast(grp * 4);
+                        inline for (0..4) |k| {
+                            const val = vals[k];
+                            rank += @intFromBool(val > mine or (val == mine and base + @as(u32, @intCast(k)) < idx));
+                        }
+                    }
+                    if (rank < dims.top_k) {
+                        b.regInts("moe_topk", token)[rank] = idx;
+                        x.staged(u32, topk_off)[rank] = idx;
+                    }
+                }
+                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        // Parallel across warp 0: lanes 0..7 compute `exp` in parallel, then
+                        // sum in exact sequential `0..top_k` order via warp shuffles so
+                        // `moe_weights` is bit-identical to `routeWeights`.
+                        if (x.lane < 32) {
+                            const token = first / dims.n_expert;
+                            const smem = x.staged(f32, 0);
+                            const topk = x.staged(u32, topk_off);
+                            const pick = x.lane & (dims.top_k - 1);
+                            const logit = smem[topk[pick]];
+                            const max_logit = quant.group.warpMax(dims.top_k, logit);
+                            const exp_val = mathx.exp(logit - max_logit);
+                            const exp_bits: u32 = @bitCast(exp_val);
+                            var sum_exp: f32 = 0;
+                            inline for (0..dims.top_k) |lane_i| {
+                                const src_lane: u32 = @intCast(lane_i);
+                                const v_bits = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[lane], 0x1f, 0xffffffff;"
+                                    : [out] "=r" (-> u32),
+                                    : [in] "r" (exp_bits),
+                                      [lane] "r" (src_lane),
+                                );
+                                sum_exp += @as(f32, @bitCast(v_bits));
+                            }
+                            if (x.lane < dims.top_k) {
+                                b.reg("moe_weights", token)[x.lane] = exp_val * (1.0 / sum_exp);
+                            }
+                        }
+                    } else if (x.lane == 0) {
+                        const token = first / dims.n_expert;
+                        const smem = x.staged(f32, 0);
+                        const topk = x.staged(u32, topk_off);
+                        const weights = b.reg("moe_weights", token);
+                        var max_logit: f32 = smem[topk[0]];
+                        inline for (1..dims.top_k) |pick| max_logit = @max(max_logit, smem[topk[pick]]);
+                        var sum_exp: f32 = 0;
+                        var picked_w: [dims.top_k]f32 = undefined;
+                        inline for (0..dims.top_k) |pick| {
+                            const exp_val = mathx.exp(smem[topk[pick]] - max_logit);
+                            picked_w[pick] = exp_val;
+                            sum_exp += exp_val;
+                        }
+                        const inv_sum = 1.0 / sum_exp;
+                        inline for (0..dims.top_k) |pick| weights[pick] = picked_w[pick] * inv_sum;
+                    }
+                }
+            };
+            return .{
+                .name = "moe_topk",
+                .lanes = dims.n_expert,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = topk_off + dims.top_k * 4,
+                .prepare = impl.prepare,
+                .ctaAfter = impl.ctaAfter,
+                .own_grid = true,
+            };
+        }
+
         fn moeAndShexpGateUpSwiglu() desc.Phase {
             const subs = width / quant.act.sub_elems;
             const total_picks = dims.top_k + 1;
             const total_per_tok = total_picks * dims.d_ff;
+            // 16 warps/CTA = 16 consecutive rows of one expert = 1 quantisation
+            // sub-block -> `cta_after` quantises directly from SMEM into
+            // `moe_hq`/`shexp_hq`, eliminating `moe_quant_weights` (40 launches!).
             const per_cta = 16;
-            comptime std.debug.assert(dims.d_ff == dims.d_ff_shared and dims.d_ff % per_cta == 0);
+            const hidden_off = prim.stagedBytes(subs);
+            comptime std.debug.assert(dims.d_ff == dims.d_ff_shared and dims.d_ff % per_cta == 0 and per_cta == quant.act.sub_elems);
             const impl = struct {
                 fn items(rows: u32) u32 {
                     return rows * total_per_tok;
@@ -1681,18 +1953,36 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         0,
                     };
                 }
-                fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
-                    const token = item / total_per_tok;
-                    const idx = item % total_per_tok;
-                    const pick = idx / dims.d_ff;
-                    const row = idx % dims.d_ff;
+                fn stores(x: anytype, _: anytype, item: u32, totals: @Vector(4, f32)) void {
+                    const row = (item % total_per_tok) % dims.d_ff;
                     const gate_val = totals[0];
                     const up_val = totals[1];
-                    const hidden = (gate_val * mathx.sigmoid(gate_val)) * up_val;
-                    if (pick < dims.top_k) {
-                        b.reg("moe_hidden", token)[idx] = hidden;
-                    } else {
-                        b.reg("shexp_hidden", token)[row] = hidden;
+                    x.staged(f32, hidden_off)[row % per_cta] = (gate_val * mathx.sigmoid(gate_val)) * up_val;
+                }
+                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    if (x.lane == 0) {
+                        const token = first / total_per_tok;
+                        const idx = first % total_per_tok;
+                        const pick = idx / dims.d_ff;
+                        const sub_in_pick = (idx % dims.d_ff) / quant.act.sub_elems;
+                        if (pick < dims.top_k) {
+                            const sub = pick * (dims.d_ff / quant.act.sub_elems) + sub_in_pick;
+                            quant.act.quantizeSub(
+                                quant.rows.act_order,
+                                x.staged(f32, hidden_off),
+                                b.regInts("moe_hq", token) + sub * quant.act.words,
+                                &b.reg("moe_hs", token)[sub],
+                                &b.regAs(i32, "moe_hn", token)[sub],
+                            );
+                        } else {
+                            quant.act.quantizeSub(
+                                quant.rows.act_order,
+                                x.staged(f32, hidden_off),
+                                b.regInts("shexp_hq", token) + sub_in_pick * quant.act.words,
+                                &b.reg("shexp_hs", token)[sub_in_pick],
+                                &b.regAs(i32, "shexp_hn", token)[sub_in_pick],
+                            );
+                        }
                     }
                 }
             };
@@ -1704,75 +1994,131 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .sums = 2,
                 .parts = impl.parts,
                 .stores = impl.stores,
-                .scratch_bytes = prim.stagedBytes(subs),
+                .scratch_bytes = hidden_off + per_cta * 4,
                 .prepare = impl.prepare,
+                .ctaAfter = impl.ctaAfter,
                 .own_grid = true,
             };
         }
 
         /// Fused routed (`0..top_k-1`) + shared (`top_k`) expert `down`
-        /// projection in one staged kernel (`9 * 2048 = 18432` warps), saving
-        /// 40 launches per token.
+        /// projection + weighted reduction + HC post-combine in one staged kernel
+        /// (`2048` warps = `256` CTAs × 8 warps, `11.5 KiB` SMEM): eliminates
+        /// `moe_ffn_tail`, `moe_down`/`shexp_out` HBM traffic, and 9× excess warps.
         fn moeAndShexpDown() desc.Phase {
             const subs = dims.d_ff / quant.act.sub_elems;
+            const routed_subs = dims.top_k * subs;
+            const shexp_off = prim.stagedBytes(routed_subs);
             const total_picks = dims.top_k + 1;
-            const total_per_tok = total_picks * width;
-            const per_cta = 16;
+            const per_cta = 4;
             comptime std.debug.assert(dims.d_ff == dims.d_ff_shared and width % per_cta == 0);
             const impl = struct {
                 fn items(rows: u32) u32 {
-                    return rows * total_per_tok;
+                    return rows * width;
                 }
                 fn prepare(x: anytype, b: anytype, first: u32) void {
-                    const token = first / total_per_tok;
-                    const idx = first % total_per_tok;
-                    const pick = idx / width;
-                    if (pick < dims.top_k) {
-                        const base = pick * subs;
-                        prim.stageOperand(
-                            x,
-                            b.regInts("moe_hq", token) + base * quant.act.words,
-                            b.reg("moe_hs", token) + base,
-                            b.regAs(i32, "moe_hn", token) + base,
-                            subs,
-                        );
-                    } else {
-                        prim.stageOperand(
-                            x,
-                            b.regInts("shexp_hq", token),
-                            b.reg("shexp_hs", token),
-                            b.regAs(i32, "shexp_hn", token),
-                            subs,
-                        );
-                    }
+                    const token = first / width;
+                    prim.stageOperandAt(
+                        x,
+                        0,
+                        b.regInts("moe_hq", token),
+                        b.reg("moe_hs", token),
+                        b.regAs(i32, "moe_hn", token),
+                        routed_subs,
+                    );
+                    prim.stageOperandAt(
+                        x,
+                        shexp_off,
+                        b.regInts("shexp_hq", token),
+                        b.reg("shexp_hs", token),
+                        b.regAs(i32, "shexp_hn", token),
+                        subs,
+                    );
                 }
-                fn part(x: anytype, b: anytype, item: u32, member: u32) f32 {
-                    const token = item / total_per_tok;
-                    const idx = item % total_per_tok;
-                    const pick = idx / width;
-                    const row = idx % width;
-                    const sq = x.staged(u32, 0);
-                    const ss = x.staged(f32, subs * quant.act.words * 4);
-                    const sn = x.staged(i32, subs * (quant.act.words + 1) * 4);
-                    if (pick < dims.top_k) {
-                        const expert = b.regInts("moe_topk", token)[pick];
-                        const fmt = comptime @TypeOf(b).format("ffn_down_exps");
-                        const weights = b.tensor("ffn_down_exps") + (@as(u64, expert) * width + row) * comptime fmt.deviceBytes(dims.d_ff, 1);
-                        return quant.rows.formatRowPart(fmt, weights, dims.d_ff, sq, ss, sn, member);
-                    }
-                    const fmt = comptime @TypeOf(b).format("ffn_down_shexp");
-                    const weights = b.tensor("ffn_down_shexp") + @as(u64, row) * comptime fmt.deviceBytes(dims.d_ff, 1);
-                    return quant.rows.formatRowPart(fmt, weights, dims.d_ff, sq, ss, sn, member);
-                }
-                fn store(_: anytype, b: anytype, item: u32, total: f32) void {
-                    const token = item / total_per_tok;
-                    const idx = item % total_per_tok;
-                    const pick = idx / width;
-                    const row = idx % width;
-                    if (pick < dims.top_k) {
-                        b.reg("moe_down", token)[idx] = total;
+                fn batchParts(x: anytype, b: anytype, item: u32, member: u32, out: [*]f32) void {
+                    const token = item / width;
+                    const row = item % width;
+                    const down_fmt = comptime @TypeOf(b).format("ffn_down_exps");
+                    const down_row_bytes = comptime down_fmt.deviceBytes(dims.d_ff, 1);
+                    const down_base = b.tensor("ffn_down_exps");
+                    const topk = b.regInts("moe_topk", token);
+                    const routed_q = x.staged(u32, 0);
+                    const routed_s = x.staged(f32, routed_subs * quant.act.words * 4);
+                    const routed_n = x.staged(i32, routed_subs * (quant.act.words + 1) * 4);
+                    if (comptime down_fmt == .q4_k and dims.d_ff == 512 and dims.top_k == 8) {
+                        // Issue 4 experts' repacked Q4_K loads together per wave (2 waves vs 8 serial HBM trips).
+                        const space = comptime @typeInfo(@TypeOf(down_base)).pointer.attrs.@"addrspace" orelse .generic;
+                        const Wide16 = *align(16) addrspace(space) const @Vector(4, u32);
+                        const Wide8 = *align(8) addrspace(space) const @Vector(2, u32);
+                        const blocks: usize = 2;
+                        const block: usize = member / 16;
+                        const sub32: u32 = (member % 16) / 2;
+                        inline for (0..2) |wave| {
+                            var qls: [4]@Vector(2, u32) = undefined;
+                            var hdrs: [4]@Vector(4, u32) = undefined;
+                            inline for (0..4) |step| {
+                                const pick = wave * 4 + step;
+                                const expert = topk[pick];
+                                const w = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                                qls[step] = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
+                                hdrs[step] = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
+                            }
+                            inline for (0..4) |step| {
+                                const pick = wave * 4 + step;
+                                const sub_off = pick * subs + member;
+                                out[pick] = quant.k_quants.dotSubQ4(
+                                    qls[step],
+                                    hdrs[step],
+                                    sub32,
+                                    routed_q + sub_off * quant.act.words,
+                                    routed_s[sub_off],
+                                    routed_n[sub_off],
+                                );
+                            }
+                        }
                     } else {
-                        b.reg("shexp_out", token)[row] = total;
+                        inline for (0..dims.top_k) |pick| {
+                            const expert = topk[pick];
+                            const weights = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                            const sub_off = pick * subs;
+                            out[pick] = quant.rows.formatRowPart(
+                                down_fmt,
+                                weights,
+                                dims.d_ff,
+                                routed_q + sub_off * quant.act.words,
+                                routed_s + sub_off,
+                                routed_n + sub_off,
+                                member,
+                            );
+                        }
+                    }
+                    const shexp_fmt = comptime @TypeOf(b).format("ffn_down_shexp");
+                    const shexp_weights = b.tensor("ffn_down_shexp") + @as(u64, row) * comptime shexp_fmt.deviceBytes(dims.d_ff, 1);
+                    out[dims.top_k] = quant.rows.formatRowPart(
+                        shexp_fmt,
+                        shexp_weights,
+                        dims.d_ff,
+                        x.staged(u32, shexp_off),
+                        x.staged(f32, shexp_off + subs * quant.act.words * 4),
+                        x.staged(i32, shexp_off + subs * (quant.act.words + 1) * 4),
+                        member,
+                    );
+                }
+                fn batchStores(_: anytype, b: anytype, item: u32, totals: [*]const f32) void {
+                    const token = item / width;
+                    const col = item % width;
+                    const weights = b.reg("moe_weights", token);
+                    var moe_sum: f32 = 0;
+                    inline for (0..dims.top_k) |pick| {
+                        moe_sum = @mulAdd(f32, totals[pick], weights[pick], moe_sum);
+                    }
+                    const shexp_gate = mathx.sigmoid(b.reg("shexp_g_logit", token)[0]);
+                    const ffn_val = moe_sum + totals[dims.top_k] * shexp_gate;
+                    const inject = b.regEntry("hc_inject", token, 1);
+                    const res = b.reg("res_hc", token);
+                    inline for (0..dims.hc_mult) |stream| {
+                        const idx = @as(u32, @intCast(stream)) * width + col;
+                        res[idx] = res[idx] + ffn_val * (2.0 * mathx.sigmoid(inject[stream]));
                     }
                 }
             };
@@ -1781,9 +2127,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .lanes = quant.float.row_lanes * per_cta,
                 .width = quant.float.row_lanes,
                 .items = impl.items,
-                .part = impl.part,
-                .store = impl.store,
-                .scratch_bytes = prim.stagedBytes(subs),
+                .sums = total_picks,
+                .batchParts = impl.batchParts,
+                .batchStores = impl.batchStores,
+                .scratch_bytes = prim.stagedBytes(routed_subs + subs),
                 .prepare = impl.prepare,
                 .own_grid = true,
             };
@@ -1903,25 +2250,6 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const gate = mathx.sigmoid(b.reg("shexp_g_logit", token)[0]);
             b.reg("ffn_out", token)[col] = b.reg("moe_out", token)[col] + b.reg("shexp_out", token)[col] * gate;
         }
-
-        /// Fused MoE weighted sum + shared expert gate add + HC post-combine
-        /// across all 4 streams for column `col`, bit-identical to the 3 phases.
-        fn moeFfnTail(b: anytype, token: u32, col: u32) void {
-            const down = b.reg("moe_down", token);
-            const weights = b.reg("moe_weights", token);
-            var moe_sum: f32 = 0;
-            for (0..dims.top_k) |pick| {
-                moe_sum = @mulAdd(f32, down[pick * width + col], weights[pick], moe_sum);
-            }
-            const shexp_gate = mathx.sigmoid(b.reg("shexp_g_logit", token)[0]);
-            const ffn_val = moe_sum + b.reg("shexp_out", token)[col] * shexp_gate;
-            const inject = b.regEntry("hc_inject", token, 1);
-            const res = b.reg("res_hc", token);
-            inline for (0..dims.hc_mult) |stream| {
-                const idx = stream * width + col;
-                res[idx] = res[idx] + ffn_val * (2.0 * mathx.sigmoid(inject[stream]));
-            }
-        }
     };
 }
 
@@ -1938,9 +2266,8 @@ pub fn HeadOps(comptime dims: family.Dims, comptime max_rows: u32) type {
             };
         /// Level-1 fused phases of `Head`.
         pub const fused: []const desc.Phase = desc.pack(
-            hcMixFused(dims, 0, "output_hc_norm", "output_hc_down", "output_hc_up", false, "result_norm", 0, "result_norm", max_rows) ++
+            hcMixFused(dims, 0, "output_hc_norm", "output_hc_down", "output_hc_up", false, false, "result_norm", 0, "result_norm", max_rows) ++
                 &[_]desc.Phase{
-                    quantise("head_quant", "result_norm", 0, dims.d_model, cur_op, 0),
                     gemv("result_output", "output", dims.vocab, dims.d_model, cur_op, 0, "logits", max_rows),
                 },
         );

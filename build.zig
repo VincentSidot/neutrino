@@ -23,7 +23,7 @@ const Shared = struct {
     /// runtime contract the one that adds the clock table: host and device
     /// compilations must build the same plan and the same contract.
     fn addPlanOptions(self: *const Shared, mod: *std.Build.Module, cache: *Cache) void {
-        if (std.mem.eql(u8, self.name, "model") or std.mem.eql(u8, self.name, "runtime")) mod.addImport(plan_options_name, cache.get(plan_options_name).?);
+        if (std.mem.eql(u8, self.name, "quant") or std.mem.eql(u8, self.name, "model") or std.mem.eql(u8, self.name, "runtime")) mod.addImport(plan_options_name, cache.get(plan_options_name).?);
     }
 
     /// Host instance used as the root of a test executable.
@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse true);
     plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse false);
     plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse 1);
+    plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse 16);
     cache.put(plan_options_name, plan_options.createModule()) catch @panic("OOM");
 
     const build_options = b.addOptions();

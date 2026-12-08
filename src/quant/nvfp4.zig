@@ -236,9 +236,10 @@ test "dotRow is within the 16-bit quantisation error of the exact product" {
     const acts_ptr: [*]const u32 = &acts;
     const scales_ptr: [*]const f32 = &act_scales;
     const got = dotRow(words, acts_ptr, scales_ptr, blocks * 4);
-    // Each operand is off by at most half a step of 1/32512 of its
-    // sub-block's largest: far below 1e-4 of the sum of magnitudes.
-    try std.testing.expect(@abs(got - exact) < 1e-4 * magnitude);
+    // Each operand is off by at most half a step of 1/max of its
+    // sub-block's largest: far below 1e-4 (16-bit) or 2e-2 (8-bit) of magnitude.
+    const tol: f64 = if (act.bits == 8) 2e-2 else 1e-4;
+    try std.testing.expect(@abs(got - exact) < tol * magnitude);
     try std.testing.expect(@abs(exact) > 1);
 }
 

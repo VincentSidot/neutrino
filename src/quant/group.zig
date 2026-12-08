@@ -8,6 +8,41 @@
 //! the same additions with `shfl.sync.bfly` (`kernels/exec.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Device-only warp butterfly sum across `width` lanes (matches `sum`).
+pub inline fn warpSum(comptime width: u32, value: f32) f32 {
+    comptime std.debug.assert(builtin.cpu.arch == .nvptx64 and std.math.isPowerOfTwo(width) and width <= 32);
+    var acc = value;
+    comptime var step: u32 = 1;
+    inline while (step < width) : (step *= 2) {
+        const bits: u32 = @bitCast(acc);
+        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+            : [out] "=r" (-> u32),
+            : [in] "r" (bits),
+              [mask] "r" (step),
+        );
+        acc += @as(f32, @bitCast(other));
+    }
+    return acc;
+}
+
+/// Device-only warp butterfly max across `width` lanes.
+pub inline fn warpMax(comptime width: u32, value: f32) f32 {
+    comptime std.debug.assert(builtin.cpu.arch == .nvptx64 and std.math.isPowerOfTwo(width) and width <= 32);
+    var acc = value;
+    comptime var step: u32 = 1;
+    inline while (step < width) : (step *= 2) {
+        const bits: u32 = @bitCast(acc);
+        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+            : [out] "=r" (-> u32),
+            : [in] "r" (bits),
+              [mask] "r" (step),
+        );
+        acc = @max(acc, @as(f32, @bitCast(other)));
+    }
+    return acc;
+}
 
 /// Sum of `values` in butterfly order. The length must be a power of two.
 pub fn sum(comptime width: usize, values: *const [width]f32) f32 {

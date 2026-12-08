@@ -150,6 +150,12 @@ pub const Phase = struct {
     /// on the device nothing orders the first lane's store before the other
     /// lanes' loads (the host twin happens to run `store` first).
     after: ?fn (x: anytype, b: anytype, item: u32, member: u32, total: f32) void = null,
+    /// Optional second reduction after the first (`afterPart` consumes the
+    /// first reduction's `total` and produces a per-lane contribution whose
+    /// group sum is delivered to `afterStore` on member 0).
+    afterPart: ?fn (x: anytype, b: anytype, item: u32, member: u32, total: f32) f32 = null,
+    /// Stores the result of `afterPart`'s group reduction. Called by member 0 only.
+    afterStore: ?fn (x: anytype, b: anytype, item: u32, total: f32) void = null,
     /// Where the phase's result is once the step is done, for validation
     /// against the reference tensor called `name`. Null for phases that
     /// produce something the reference does not expose.
@@ -164,6 +170,13 @@ pub const Phase = struct {
     /// stores must be a pure copy or a table: never something that depends on
     /// how the work is shared out.
     prepare: ?fn (x: anytype, b: anytype, first: u32) void = null,
+    /// Optional second stage of CTA scratch preparation, separated from `prepare`
+    /// by a CTA barrier (e.g. parallel element-wise transform into scratch,
+    /// followed by sub-block quantisation from scratch).
+    prepareAfter: ?fn (x: anytype, b: anytype, first: u32) void = null,
+    /// Optional CTA-wide post-phase callback, separated from the phase body by
+    /// a CTA barrier (e.g. quantising a 16-element output sub-block from SMEM).
+    ctaAfter: ?fn (x: anytype, b: anytype, first: u32) void = null,
     /// For `width > 1`: the group computes this many sums per item instead
     /// of one, up to four, each in the butterfly order of a single one.
     /// `parts` and `stores` then stand for `part` and `store`. For items
@@ -174,6 +187,11 @@ pub const Phase = struct {
     parts: ?fn (x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) = null,
     /// Stores item `item` given its sums. Called by the first member only.
     stores: ?fn (x: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void = null,
+    /// For `sums > 4` (or arbitrary `sums`): writes `sums` per-lane contributions
+    /// into `out[0..sums]`, each reduced independently in canonical butterfly order.
+    batchParts: ?fn (x: anytype, b: anytype, item: u32, member: u32, out: [*]f32) void = null,
+    /// Stores item `item` given `totals[0..sums]` from `batchParts`. Member 0 only.
+    batchStores: ?fn (x: anytype, b: anytype, item: u32, totals: [*]const f32) void = null,
     /// The phase wants a grid of its own shape (a product limited by memory
     /// or by the number of SMs it is spread over): `pack` leaves it alone.
     own_grid: bool = false,

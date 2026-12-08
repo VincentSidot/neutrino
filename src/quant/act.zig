@@ -16,16 +16,22 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const plan_options = @import("plan_options");
 
 const on_device = builtin.cpu.arch == .nvptx64;
 
+/// Bits per quantised activation element: 16 (two i8 limbs) or 8 (one i8 limb).
+pub const bits: u8 = plan_options.act_bits;
+comptime {
+    if (bits != 8 and bits != 16) @compileError("act_bits must be 8 or 16");
+}
+
 /// Elements per scale.
 pub const sub_elems = 16;
-/// 32-bit words per sub-block: for each of its four groups of four elements,
-/// the high limbs then the low limbs.
-pub const words = 8;
-/// Largest magnitude of a quantised element: both limbs fit a signed byte.
-pub const max = 127 * 256;
+/// 32-bit words per sub-block: 8 for 16-bit (high + low limbs) or 4 for 8-bit.
+pub const words: u32 = if (bits == 8) 4 else 8;
+/// Largest magnitude of a quantised element.
+pub const max: u32 = if (bits == 8) 127 else 127 * 256;
 
 /// Order of the 16 elements of a sub-block among the quantised limbs. It
 /// follows the order in which a weight format yields its weights.
@@ -74,12 +80,16 @@ pub inline fn quantizeSub(comptime order: Order, x: anytype, out: anytype, scale
         const half: f32 = if (scaled < 0) -0.5 else 0.5;
         const value: i32 = @intFromFloat(scaled + half);
         total += value;
-        const high = (value + 128) >> 8;
-        const low = value - (high << 8);
         const pos = comptime order.position(idx);
         const shift = 8 * (pos % 4);
-        packed_limbs[2 * (pos / 4)] |= (@as(u32, @bitCast(high)) & 0xff) << shift;
-        packed_limbs[2 * (pos / 4) + 1] |= (@as(u32, @bitCast(low)) & 0xff) << shift;
+        if (comptime bits == 8) {
+            packed_limbs[pos / 4] |= (@as(u32, @bitCast(value)) & 0xff) << shift;
+        } else {
+            const high = (value + 128) >> 8;
+            const low = value - (high << 8);
+            packed_limbs[2 * (pos / 4)] |= (@as(u32, @bitCast(high)) & 0xff) << shift;
+            packed_limbs[2 * (pos / 4) + 1] |= (@as(u32, @bitCast(low)) & 0xff) << shift;
+        }
     }
     inline for (0..words) |idx| out[idx] = packed_limbs[idx];
     scale.* = most / @as(f32, max);
@@ -110,6 +120,11 @@ pub inline fn dot4(lhs: u32, rhs: u32, acc: i32) i32 {
 /// the order the operand was quantised with. Exact; below 2^24 in magnitude
 /// when the weights are below 13 (4-bit formats), below 2^27 for 8-bit ones.
 pub inline fn subSum(weights: [4]u32, limbs: anytype) i32 {
+    if (comptime bits == 8) {
+        var acc: i32 = 0;
+        inline for (0..4) |grp| acc = dot4(weights[grp], limbs[grp], acc);
+        return acc;
+    }
     var high: i32 = 0;
     var low: i32 = 0;
     inline for (0..4) |grp| {
@@ -143,11 +158,17 @@ test "quantizeSub: limbs rebuild the elements within half a step, in both orders
         try std.testing.expectEqual(largest / max, scale);
         for (x, 0..) |value, idx| {
             const pos = order.position(@intCast(idx));
-            const high: i8 = @bitCast(@as(u8, @truncate(limbs[2 * (pos / 4)] >> @intCast(8 * (pos % 4)))));
-            const low: i8 = @bitCast(@as(u8, @truncate(limbs[2 * (pos / 4) + 1] >> @intCast(8 * (pos % 4)))));
-            const rebuilt = @as(f32, @floatFromInt(@as(i32, high) * 256 + low)) * scale;
+            const quant_val: i32 = if (bits == 8) blk: {
+                const byte: i8 = @bitCast(@as(u8, @truncate(limbs[pos / 4] >> @intCast(8 * (pos % 4)))));
+                break :blk byte;
+            } else blk: {
+                const high: i8 = @bitCast(@as(u8, @truncate(limbs[2 * (pos / 4)] >> @intCast(8 * (pos % 4)))));
+                const low: i8 = @bitCast(@as(u8, @truncate(limbs[2 * (pos / 4) + 1] >> @intCast(8 * (pos % 4)))));
+                break :blk @as(i32, high) * 256 + low;
+            };
+            const rebuilt = @as(f32, @floatFromInt(quant_val)) * scale;
             try std.testing.expect(@abs(rebuilt - value) <= scale * 0.5001);
-            total -= @as(i32, high) * 256 + low;
+            total -= quant_val;
         }
         try std.testing.expectEqual(@as(i32, 0), total);
     }

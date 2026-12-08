@@ -96,6 +96,31 @@ pub fn byWarpThen(comptime name: []const u8, comptime count: u32, comptime outpu
     return phase;
 }
 
+/// `byWarp` followed by a second warp reduction consuming the first sum
+/// (`after_part` → `after_store`) in the same kernel without a global barrier.
+pub fn byWarpThenReduce(
+    comptime name: []const u8,
+    comptime count: u32,
+    comptime output: ?desc.Output,
+    comptime part: anytype,
+    comptime store: anytype,
+    comptime after_part: anytype,
+    comptime after_store: anytype,
+) desc.Phase {
+    const impl = struct {
+        fn afterPartOf(_: anytype, b: anytype, item: u32, member: u32, total: f32) f32 {
+            return after_part(b, item / count, item % count, member, total);
+        }
+        fn afterStoreOf(_: anytype, b: anytype, item: u32, total: f32) void {
+            after_store(b, item / count, item % count, total);
+        }
+    };
+    var phase = byWarp(name, count, output, part, store);
+    phase.afterPart = impl.afterPartOf;
+    phase.afterStore = impl.afterStoreOf;
+    return phase;
+}
+
 /// `phase`, asking for a grid of its own: `desc.pack` does not put it in a
 /// sequence. For the kernels that read megabytes or want every SM.
 pub fn alone(comptime phase: desc.Phase) desc.Phase {
@@ -186,6 +211,22 @@ pub fn stagedBytes(comptime subs: u32) u32 {
 /// word before it loaded the next, up to five trips one after the other.
 pub inline fn stageOperand(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
     stageOperandAt(x, 0, words, scales, sums, subs);
+}
+
+/// Quantises `subs` sub-blocks of `src` F32 directly into the CTA's scratch
+/// memory (in the same layout as `stageOperand`), eliminating a separate
+/// `quantise` phase and its HBM round-trip.
+pub inline fn stageQuantised(x: anytype, src: anytype, comptime subs: u32) void {
+    var sub = x.lane;
+    while (sub < subs) : (sub += x.lanes) {
+        quant.act.quantizeSub(
+            quant.rows.act_order,
+            src + sub * quant.act.sub_elems,
+            x.staged(u32, 0) + sub * quant.act.words,
+            &x.staged(f32, subs * quant.act.words * 4)[sub],
+            &x.staged(i32, subs * (quant.act.words + 1) * 4)[sub],
+        );
+    }
 }
 
 /// `stageOperand` from byte `at` of the scratch memory: a CTA that works for

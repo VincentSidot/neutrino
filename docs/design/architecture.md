@@ -3367,3 +3367,133 @@ the buffers of a process is a guess). It is what section 42 could not
 explain, and it means a difference of 3 % on one kernel between two
 traces says nothing: two traces of each binary at least, and `attn_dense`,
 which does not do it, was the right kernel to try this on.
+
+## 45. Why step 6 stopped at 46 % of the ceiling: an analysis, nothing run (2026-11-28)
+
+Step 6 went from 38 % of the bandwidth ceiling (section 24) to 46 %
+(section 34) and was closed there. This section is a reading of sections 23
+to 34 and of the tables already in `zig-out/bench/`, written during the
+review of 2026-11-28 (`docs/reviews/2026-11-28-claude-0.md`). No run on the
+card, no new measurement; what is estimated says so.
+
+**In one sentence.** The ceiling counts bytes to read; more than half of a
+token is time during which almost no weight is read, and no bandwidth
+shortens that time.
+
+### The 10.10 ms of a token, by kind
+
+The budget of `docs/STATE.md` (at rest, 2026-11-25, last 32 tokens of long1
+at 1100 positions), its lines put together by what the time is made of:
+
+| kind of time | ms | share |
+|---|---|---|
+| weights read, at the rate the memory delivers them | 4.64 | 46 % |
+| what surrounds the 193 large reads (CTAs starting, the operand staged, the sums, the stores): experts 0.73, projections 0.57, head 0.04 | 1.34 | 13 % |
+| scores and values over the cache, above their floor | 0.40 | 4 % |
+| the levels, above their floor | 3.72 | 37 % |
+
+The first line is not slow: where weights flow they come at the floor of
+their bytes (section 25, the correction at its end; the head at 94 %). The
+engine is not at 46 % of the bandwidth while it reads; it reads for 4.6 ms
+and does something else for 5.5.
+
+### Three causes
+
+**1. The model is a long chain of small computations.** A token goes through
+1629 steps that each wait for the one before: 800 launches, and 829 grid
+barriers inside the 242 sequences, which hold 1071 stages (the harness
+prints 1629 as "stages in sequences"; it is `barriers_per_step`, the 558
+kernels of one phase included). 193 of the 800 launches read weights in
+quantity (four products per layer visit and the head). The others work on a
+vector of 2304 values, 9 KB: what they take is set by how long a trip to
+memory is (0.1 to 0.2 µs, several in a row), not by how many bytes a second
+the card moves.
+
+**2. Handing a result to the next step costs about 1.5 µs whatever the step
+computes.** A step is spread over the 82 SMs, writes its result to global
+memory, and the whole card meets at a barrier or at a kernel boundary before
+the next one reads it. From the clock table of 2026-11-24
+(`zig-out/bench/clk_fenceA.txt`: taken with a desktop at work on the card,
+51 to 55 °C, 1942 to 1959 MHz, before the attention changes of section 33;
+good for the orders of magnitude, not to the tenth):
+
+| stages of the sequences, by thread 0's time | per token | ms |
+|---|---|---|
+| up to 1.1 µs | 345 | 0.33 |
+| 1.1 to 2 µs | 342 | 0.52 |
+| 2 to 4 µs | 192 | 0.54 |
+| above 4 µs | 192 | 0.92 |
+| all | 1071 | 2.32 |
+| waits at their 829 barriers (0.65 µs each) | | 0.54 |
+| before the first stage | | 0.08 |
+
+A stage that computes almost nothing (a sum of squares of one vector, a
+norm applied, an operand quantised) is 1 µs of its thread's time and 0.65 of
+waiting behind it. Counting 1 µs and its wait for each of the 1071 stages,
+1.2 µs outside the kernel for each of the 242 sequences (1.16, section 34), and
+the 1.33 µs of an empty kernel (section 26) for each of the 269 levels
+launched alone: about 2.3 ms of a token are the price of handing over,
+which no stage's content changes. Estimate. What is left of the levels,
+about 1.7 ms with their 0.32 of floor, is work: the trips to memory one
+after the other inside the heavy stages (`ffn_router` 267 µs per token,
+`attn_scales` 246, `attn_weigh` 205 then, `ffn_x` 186, the controllers).
+
+**3. The reads cannot overlap the rest.** The ceiling assumes weights flow
+all the time. During the levels the card reads almost none (section 29),
+and little can be fetched ahead: L2 is 6 MB and a product reads 7 to 26;
+the experts to read are only known at the last stage before `gate_up`; and
+when it was tried, throttled so as not to choke the stages, it gave 3 µs on
+a pair (section 30).
+
+### Why fusion did not move it
+
+Every tool of step 6 keeps the same shape: a computation spread over the
+whole card, its result handed over through global memory. So each removes
+the price of a launch and leaves the price of handing over.
+
+- Packing the small operations in sequences: 0.39 ms; a stage of a sequence
+  costs about what a launch costs (1.1 against 1.33 µs, section 26).
+- Merging two stages: the barrier between them, 0.4 to 0.9 µs; their times
+  add up (section 28).
+- The megakernel: 800 kernel boundaries (0.9 to 1.16 µs outside the kernel
+  each) become 800 grid barriers (0.55 to 0.65 µs each), 0.2 to 0.4 ms; with
+  the overlap of section 30, 0.4 to 0.5 ms more. 0.6 to 0.9 ms at best,
+  about 50 % of the ceiling, and on one grid shape for products and levels
+  that want different ones. Estimate from those sections' figures.
+
+What did move the figure was something else each time: five projections in
+one kernel (5.7 %, fewer ramps and tails), the loads of a share issued
+together behind a fence (3 %), a key read once for its three query heads
+and the window's weights and values requested together (0.30 to 0.44 ms).
+
+### What it means
+
+- **216 tok/s is not a figure an engine can reach for this model on this
+  card.** It is the right denominator for the products and the wrong one for
+  37 % of a token. A ceiling that counted the chain (1629 steps at the few
+  tenths of a microsecond a step inside one CTA would cost) and what
+  surrounds 193 large reads would be somewhere between 150 and 180 tok/s.
+  A guess, not derived: it says the distance left is smaller than 46 %
+  suggests, not where it ends.
+- **The largest post has not been tried in the one form that changes the
+  price of handing over**: a chain of small stages in one CTA, its
+  intermediates in shared memory, a CTA barrier between two stages, global
+  memory at the two ends only. Strata does it for the mix (one CTA of 256
+  threads, section 32). Section 33 set it aside by argument (the sums of
+  the states would run one after the other), and the sequence grid of one
+  CTA of 512 threads (20.6 ms per token) was not that test: it ran the
+  stages as they are, grid barriers and megabyte reads included. It keeps
+  the bits if each sum keeps its lanes and its butterfly, and the
+  element-wise stages do not care which thread runs them.
+- **The cheapest measurement that could refute it**: one chain rewritten
+  that way, the attention mix (`attn_mix_scale..8`: eight stages, 12.2 µs
+  inside and about 14 in a trace, 19 a token and 4 of its longer form),
+  same fingerprints, timed with the clock. Not under about 5 µs: the lead
+  is closed. Under it: the stages under 2 µs are 687 of the 1071 and, with
+  their waits, about 1.3 ms of a token; about 1 ms would be within reach
+  (estimate), the heavy stages and the products staying as they are.
+
+Not decided: step 6 is closed (section 34, `docs/design/step7.md`), and
+what a row more costs in a pass is, by section 36, 1.7 times one row for
+the levels of four: the same hand-overs. A chain in one CTA would have to
+be thought for several rows from the start.

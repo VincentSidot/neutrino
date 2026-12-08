@@ -2,7 +2,7 @@
 
 The page to read first. `docs/design/architecture.md` is the notebook: every
 experiment in order, with its numbers. This page is what is true now, and it
-is rewritten, not appended to. Last update: 2026-11-25.
+is rewritten, not appended to. Last update: 2026-11-28.
 
 ## Where the project is
 
@@ -165,10 +165,14 @@ explained). Two traces of each binary before believing a few percent.
   empties: stages take the same time without the fence, and the results
   are wrong without it (section 33). Still the trips to memory its threads
   make one after the other (section 27).
-- **Levels**: 3.83 ms above the floor in 511 launches. A stage costs the
+- **Levels**: 3.72 ms above the floor in 511 launches. A stage costs the
   trips to memory its threads make one after the other (section 27);
   merging stages only removes a barrier, 0.4 to 0.9 µs each (section 28).
-  The heaviest single line is the ranking of the experts.
+  The heaviest single line is the ranking of the experts. About 2.3 ms of
+  it is the price of handing a result to the next step through global
+  memory, whatever the step computes (estimate, section 45). Not tried: a
+  chain of small stages in one CTA, its intermediates in shared memory;
+  the attention mix is the chain to try it on.
 - **A product that starts during the levels before it**: 3 µs per pair once
   its loads are throttled, perhaps 0.4 to 0.5 ms per token on three pairs
   (section 30). Experimental code in a `git stash`.

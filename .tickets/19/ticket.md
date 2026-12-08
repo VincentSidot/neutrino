@@ -11,7 +11,17 @@ created: 2026-12-08
 
 ## Description
 
-OpenAI-compatible HTTP server (/v1/chat/completions SSE, /v1/models, /health)
+Implement a pure-Zig OpenAI-compatible HTTP/1.1 server (`src/serve/http.zig` + `zig build serve`) using Zig 0.17 `std.Io.net.IpAddress.listen` and `std.http.Server`.
+
+### Plan (tomorrow, right after #18)
+1. Endpoints:
+   - `GET /health` -> `200 {"status":"ok","model":"qwen4-35b-a3b","max_ctx":...}`
+   - `GET /v1/models` -> OpenAI model list
+   - `POST /v1/chat/completions` -> OpenAI JSON parser (`messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `reasoning_effort`, `enable_thinking`, `seed`), streaming SSE (`text/event-stream`, `data: {...}\n\n`, `data: [DONE]\n\n`, splitting `reasoning_content` vs `content` via `StreamDecoder`) and non-streaming JSON with `usage` + `timings`.
+   - `POST /v1/completions` -> raw prompt streaming & non-streaming.
+   - `OPTIONS *` -> CORS headers for OpenWebUI / browser clients.
+2. CLI entry via `zig build serve -Dmax-rows=3 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=98304 -- --model ... --port 8081 --ple mmap|direct` (default port **8081** to avoid colliding with `llamacpp@router` on 8080).
+3. Live end-to-end verification with `curl` (streaming SSE + non-streaming + French/code prompt) under VRAM guard.
 
 ## Log
 

@@ -10,7 +10,11 @@ created: 2026-12-08
 
 ## Description
 
-Fast batched prefill (rows=32..64 GEMM / HMMA) for 16k-1M ctx
+Implement fast batched prefill (`rows = 32..64` GEMM / Tensor Core `HMMA`/`IMMA` in pure Zig) so prompts of 8k–64k+ tokens prefill in seconds instead of running 3-row decode steps (~350 tok/s).
+
+### Why
+- Required for comfortable multi-turn / long-document chat in the HTTP server (#19) and mandatory prerequisite before 250k–1M two-tier KV cache (#9).
+- Pair with #7 (`idx_k` ring-4 raw keys + `q8_0` QSA KV + `int8` pooled indexer keys) to unlock 16k–32k+ context 100% in VRAM.
 
 ## Log
 

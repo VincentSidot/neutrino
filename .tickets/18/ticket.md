@@ -11,7 +11,14 @@ created: 2026-12-08
 
 ## Description
 
-Qwen4 MTP streaming session + sampling (greedy & stochastic rejection)
+Build a reusable `Qwen4Session` (`src/serve/session.zig`) + `Sampler` (`src/serve/sampler.zig`) driving Qwen4-35B-A3B backbone + native MTP (`blk.40`, `Q4_K+96k`) + PLE (`mmap` / `prefetch` / `direct_uring`) for streaming generation.
+
+### Status (2026-12-08 EOD)
+- **Done**: `src/serve/sampler.zig` implemented & unit-tested (greedy argmax fast path + top-k/top-p temperature + mathematically exact point-mass speculative rejection sampling verified on 40k draws).
+- **Next (tomorrow)**:
+  1. Write `src/serve/session.zig` (`Qwen4Session`: init backbone + shared MTP + PLE + capture verify/catchup graphs + VRAM <= 22 GiB guard; `generate` with streaming callback, `<think>`/`</think>` reasoning split, greedy 0-copy `top1` MTP fast path + stochastic `verifyDraft` path, stop tokens `<|im_end|>`/`<|endoftext|>`).
+  2. Wire `serve` module unit tests (`test-serve`) into `build.zig`.
+  3. Validate greedy generation output on a real prompt against `test-qwen4-mtp`.
 
 ## Log
 

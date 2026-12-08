@@ -136,11 +136,6 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                 const where: Where = .{ .name = name, .kind = visit.block.kind, .field = slot.field, .visit = visit_idx };
                 const pos = index.find(prof, name) orelse return fail(.missing_tensor, "tensor {s} is not in the file", .{where.text()});
                 const tensor = prof.tensors[pos];
-                if (arena_of[pos] == unplaced) {
-                    arena_of[pos] = arena_bytes;
-                    arena_bytes = std.mem.alignForward(u64, arena_bytes + deviceBytes(tensor), arena_align);
-                    placements = placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
-                }
                 if (std.mem.findScalar(quant.Format, slot.accept, tensor.format) == null) {
                     return fail(.format_not_accepted, "tensor {s} is {s}, which the block does not accept", .{ where.text(), @tagName(tensor.format) });
                 }
@@ -149,6 +144,11 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                 }
                 if (tensor.bytes != tensor.format.bytesFor(tensor.elems())) {
                     return fail(.size_mismatch, "tensor {s} is {d} bytes, {s} of that shape takes {d}", .{ where.text(), tensor.bytes, @tagName(tensor.format), tensor.format.bytesFor(tensor.elems()) });
+                }
+                if (arena_of[pos] == unplaced) {
+                    arena_of[pos] = arena_bytes;
+                    arena_bytes = std.mem.alignForward(u64, arena_bytes + deviceBytes(tensor), arena_align);
+                    placements = placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
                 }
 
                 var companions: []const ?Placed = &.{};

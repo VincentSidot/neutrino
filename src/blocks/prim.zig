@@ -547,7 +547,10 @@ pub fn floatGemv(comptime name: []const u8, comptime field: []const u8, comptime
             const x = b.regEntry(source, token, source_entry);
             return switch (comptime @TypeOf(b).format(field)) {
                 .f32 => floatRowPart(b.tensor(field) + idx * elems, x, elems, member),
-                .bf16 => quant.float.rowPart(u16, view(u16, b.tensor(field)) + idx * elems, x, elems, member),
+                .bf16 => if (comptime quant.float.wideFits(elems))
+                    quant.float.rowPartWideBf16(view(u16, b.tensor(field)) + idx * elems, x, elems, member)
+                else
+                    quant.float.rowPart(u16, view(u16, b.tensor(field)) + idx * elems, x, elems, member),
                 else => |format| @compileError("floatGemv on " ++ @tagName(format)),
             };
         }

@@ -5,15 +5,19 @@ generic across architectures while tackling a modern hybrid-attention MoE with
 Hyper-Connections and an offloaded Per-Layer N-Gram Embedding table (PLE /
 Engram).
 
-> Status: **Level-0 end-to-end validated on RTX 3090 (2026-12-08).** All 40
-> backbone layers (`30` Gated DeltaNet + `1` PLE on `blk.1` + `10` QSA) + Head
-> match `llama.cpp` `cuda_unfused` on `p1` (8/8 top-1, KL mean `6.88e-3` vs
-> `llama.cpp` CPU-vs-CUDA spread `9.91e-3`, `result_norm` cosine `0.999894`)
-> and match GPU == CPU twin **bit for bit** across every register and state
-> buffer at peak **21,140 MiB (20.64 GiB)** VRAM (`<= 22 GiB`). Facts marked
-> `[gguf]` were read directly from the downloaded Unsloth `UD-IQ4_XS` shards
-> with `tools/gguf_list.py --meta`, and operator equations were verified
-> against `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp`).
+> Status: **End-to-end validated & optimized (`phases_graph`) on RTX 3090
+> (2026-12-08).** All 40 backbone layers (`30` Gated DeltaNet + `1` PLE on
+> `blk.1` + `10` QSA) + Head run with **native compact `IQ4_XS`, `Q4_K`,
+> `Q5_K`, and `Q6_K` kernels** (18.54 GiB device weights = 0 bytes overhead vs
+> GGUF, peak **20,188 MiB / 19.71 GiB** VRAM) at **137.4–138.5 tok/s** (ctx ~76,
+> beating `llama.cpp` CUDA `136.5 tok/s`) and **130.6 tok/s** (ctx ~2180, sparse
+> top-512 QSA active). Validated on `p1` (8/8 top-1, KL `6.879e-3`), `long1`
+> (2112 tokens: perplexity **4.9551** vs `llama.cpp` **4.9170**, last 16 sparse
+> positions 16/16 top-1, KL `8.346e-5`), and `test-qwen4-layer` (**bit-for-bit
+> GPU == CPU twin** and **`phases == ops`**). Facts marked `[gguf]` were read
+> directly from the downloaded Unsloth `UD-IQ4_XS` shards with
+> `tools/gguf_list.py --meta`, and operator equations were verified against
+> `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp`).
 
 ## Weights on disk `[gguf]`
 
@@ -115,23 +119,51 @@ From the Shard 1 metadata (`general.architecture = qwen4exp`):
     `ffn_down_exps` (`Q4_K`), plus gated shared expert (`ffn_{gate,up,down}_shexp`
     in `Q8_0` and `ffn_gate_inp_shexp` in `F32`).
 
-## Measured budget & validation (2026-12-08)
+## Measured budget, validation & speed (2026-12-08, Lot 4)
 
-From `zig build -Dtarget-model=qwen4_35b_a3b run -- budget` (native `IQ4_XS` +
-`Q4_K`; `Q5_K` and `Q6_K` still on interim 8-bit layouts):
+From `zig build -Dtarget-model=qwen4_35b_a3b run -- budget` (all quant formats
+native compact — `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F16`,
+`F32`):
 
-- **Weights**: `18.54 GiB` file (`19.48 GiB` device; `+0.94 GiB` from unpacked `Q5_K` + `Q6_K`).
-- **VRAM (1 row, 4k ctx, F16 KV)**: peak **21,140 MiB (20.64 GiB)** on RTX 3090 including desktop & CUDA context (headroom to 22 GiB limit). At 8 rows: `19.75 GiB` @ 8k ctx, `20.00 GiB` @ 21k ctx (device only).
-- **Bandwidth ceiling**: `3.482 GB/tok` (**269 tok/s**) @ ctx 1; `3.503 GB/tok` (**267 tok/s**) @ ctx 1024 (`~335 tok/s` once `Q5_K` + `Q6_K` are native).
-- **Level-0 correctness (`test-qwen4`, `p1`, 8 positions, vs `llama.cpp` `cuda_unfused`)**:
-  - `8 / 8` top-1 agreement; KL mean **`6.877e-3`**, max `1.482e-2` (for comparison, `llama.cpp` CPU vs CUDA on the same `p1` has KL mean `9.912e-3`, max `1.987e-2`, `7 / 8` top-1).
-  - `result_norm` cosine **`0.999894`**; `ple_conv_out` mean rel RMS `6.29e-4` (cosine `0.999999`); `attn_pregate` (QSA) mean rel RMS `2.13e-2` (cosine `0.999287`).
-  - **Bit-for-bit parity**: GPU ops == CPU twin across all 43 visits, 2064 ops/token, every register, and all recurrent/conv/KV/indexer state.
-- **Level-0 baseline speed (unfused, 2064 kernels/token)**: `25.6 ms/tok` (**39.1 tok/s** at ctx ~18, SM 1920 MHz, 32.8 °C; sequential 1-thread/head `qsaAttend` dominates at longer context).
+- **Weights**: **18.54 GiB** file = **18.54 GiB** device (**0 bytes expansion**;
+  `-0.94 GiB` vs Lot 3 interim `Q5_K`/`Q6_K` layouts). Adding `blk.40` MTP
+  (`Q5_K`, `+0.55 GiB`) fits easily at `19.09 GiB` device weights.
+- **VRAM (1 row, 4k ctx, F16 KV)**: peak **20,188 MiB (19.71 GiB)** on RTX 3090
+  including desktop & CUDA context (`-954 MiB` vs Lot 3; 2.3 GiB below the 22
+  GiB limit).
+- **Bandwidth ceiling (936 GB/s)**: `2.768 GB/tok` (**338 tok/s**) @ ctx 1;
+  `2.789 GB/tok` (**336 tok/s**) @ ctx 1024.
+- **Correctness**:
+  - `p1` (`test-qwen4`, 8 positions vs `llama.cpp` `cuda_unfused`): **8 / 8**
+    top-1; KL mean **`6.879e-3`**, max `1.482e-2` (vs `llama.cpp` CPU vs CUDA
+    KL mean `9.912e-3`, max `1.987e-2`, `7 / 8` top-1); `result_norm` cosine
+    `0.999894`; `ple_conv_out` cosine `0.999999`.
+  - `long1` (`test-qwen4`, 2112 positions, exercising sparse top-512 QSA at
+    `pos 2048..2111`): perplexity **4.9551** (`mean NLL 1.600422`) vs
+    `llama.cpp` **4.9170** (`mean NLL 1.592690`); last 16 positions
+    (`2096..2111`): **16 / 16** top-1, KL mean **`8.346e-5`**, max `4.490e-4`.
+  - `test-qwen4-layer` (`blk.0..3`): **bit-for-bit parity** for GPU == CPU twin
+    and `phases == ops` across all 3 layer kinds (`DeltaNet`, `DeltaNet+PLE`,
+    `QSA`).
+- **Speed (`phases_graph`, 910 launches/token, 1383 stages in `82 x 64`
+  sequences)**:
+  - **Short context (`p1`, ctx ~76)**: **137.4 tok/s** (`7.3 ms/tok`, SM 1870
+    MHz, 50.4 °C; **138.5 tok/s** at SM 1980 MHz, 35.7 °C) — **5.8×** over
+    Lot 3 unfused (`23.9 tok/s` at ctx 76) and ahead of `llama.cpp` CUDA
+    (`llama-bench -p 0 -n 128 -r 3 -ngl 99 -fa 1 -ot 'per_layer_token_embd=CPU' -ot 'blk\.40\.=CPU'`:
+    **136.5 tok/s**, `7.33 ms/tok`, SM 1986 MHz, 37.8 °C, peak 19,892 MiB).
+  - **Long context (`long1`, ctx ~2180, sparse top-512 QSA active)**: **130.6
+    tok/s** (`7.7 ms/tok`, SM 1966 MHz, 56.7 °C, ~39% of bandwidth ceiling),
+    vs `llama.cpp` `refdump` `113.78 tok/s` over 2112 tokens (parallelizing
+    `qsa_idx_score` + `qsa_idx_select` dropped `136.8 → 7.7 ms/tok`, **17.8×**).
 
-## Next optimization steps
+## Next steps
 
-1. **Parallel QSA attention** (warp-parallel KV chunks, matching Inkling's `scores`/`values` pattern) to eliminate linear context growth at level 0.
-2. **Native compact `Q5_K` and `Q6_K` device kernels** in `src/quant/`: saves **0.94 GiB** VRAM (`19.48 → 18.54 GiB`) and cuts traffic from `3.50 → ~2.80 GB/tok` (ceiling `267 → ~335 tok/s`).
-3. **Progressive fusion (`phases`) + CUDA graphs** (starting from 2064 launches/token down toward ~300–500 launches/token, plus `nsys` / `tools/budget.py` table and `llama.cpp` head-to-head A/B).
-4. **Long-prompt perplexity (`long1`, > 2048 tokens)** to exercise the sparse k-pool top-512 indexer path, then switch default `-Dtarget-model` to `qwen4_35b_a3b`.
+1. **Lot 5 — Native MTP (`blk.40`) speculative decoding**: load `blk.40` (17
+   `Q5_K` matrices, `+0.55 GiB` → `19.09 GiB` total weights), implement the
+   `nextn` embed+hidden fusion + MTP draft block, and wire multi-row
+   speculative verification (`-Dmax-rows=2..4`).
+2. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM
+   pressure for long contexts (`>= 32k`) and test RAM offload strategies.
+3. **Default target switch**: make `qwen4_35b_a3b` the default `-Dtarget-model`
+   once MTP and long-context fingerprints are locked in `tests/fingerprints.json`.

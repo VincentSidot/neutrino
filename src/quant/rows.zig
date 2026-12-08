@@ -19,6 +19,7 @@ const act = @import("act.zig");
 const group = @import("group.zig");
 const iq4 = @import("iq4.zig");
 const k_quants = @import("k_quants.zig");
+const q6_k = @import("q6_k.zig");
 const quant = @import("root.zig");
 
 /// Lanes that share one row.
@@ -55,25 +56,34 @@ pub inline fn rowPart(comptime layout: quant.DeviceLayout, row: anytype, comptim
     // DRAM. Interleaved with the sums they were seven waits per four
     // sub-blocks (SASS, architecture.md section 21).
     const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
-    var weights: [most][4]u32 = undefined;
-    var weight_scales: [most]f32 = undefined;
-    inline for (0..most) |turn| {
-        const sub: u32 = @min(first + turn, sub_blocks - 1);
-        weights[turn] = subWeights(layout, row, elems, sub);
-        weight_scales[turn] = switch (layout) {
-            .q8_0_rows => view(f16, row + scales_at)[sub / per_scale],
-            .i8s16_rows, .i8s32_rows, .i8a32_rows => view(f32, row + scales_at)[sub / per_scale],
-            .verbatim => unreachable,
-        };
-    }
+    // Chunk very wide rows (`elems > 4096`, e.g. 8192) into 4-sub-block load
+    // waves; rows up to 4096 (`most <= 8`) keep one wave to hide DRAM latency.
+    const wave = comptime if (most <= 8) most else 4;
     var acc: f32 = 0;
-    inline for (0..most) |turn| {
-        const sub = first + turn;
-        if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
-            acc = @mulAdd(f32, @floatFromInt(act.subSum(weights[turn], acts + sub * act.words)), weight_scales[turn] * act_scales[sub], acc);
-            if (layout == .i8a32_rows) {
-                const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];
-                acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(minimum * act_scales[sub]), acc);
+    comptime var base_turn: u32 = 0;
+    inline while (base_turn < most) : (base_turn += wave) {
+        const count = comptime @min(wave, most - base_turn);
+        var weights: [count][4]u32 = undefined;
+        var weight_scales: [count]f32 = undefined;
+        inline for (0..count) |step| {
+            const turn = base_turn + step;
+            const sub: u32 = @min(first + turn, sub_blocks - 1);
+            weights[step] = subWeights(layout, row, elems, sub);
+            weight_scales[step] = switch (layout) {
+                .q8_0_rows => view(f16, row + scales_at)[sub / per_scale],
+                .i8s16_rows, .i8s32_rows, .i8a32_rows => view(f32, row + scales_at)[sub / per_scale],
+                .verbatim => unreachable,
+            };
+        }
+        inline for (0..count) |step| {
+            const turn = base_turn + step;
+            const sub = first + turn;
+            if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
+                acc = @mulAdd(f32, @floatFromInt(act.subSum(weights[step], acts + sub * act.words)), weight_scales[step] * act_scales[sub], acc);
+                if (layout == .i8a32_rows) {
+                    const minimum = view(f32, row + scales_at + elems / 32 * 4)[sub / per_scale];
+                    acc = @mulAdd(f32, @floatFromInt(act_sums[sub]), -(minimum * act_scales[sub]), acc);
+                }
             }
         }
     }
@@ -163,23 +173,27 @@ pub inline fn dotRow(comptime layout: quant.DeviceLayout, row: anytype, comptime
 }
 
 /// Loaded row share for any format that takes a `.natural` 16-bit operand
-/// (native compact `iq4_xs`/`q4_k`, or the 8-bit `DeviceLayout` rows).
+/// (native compact `iq4_xs`/`q4_k`/`q5_k`/`q6_k`, or the 8-bit `DeviceLayout` rows).
 pub fn FormatShare(comptime format: quant.Format, comptime elems: u32) type {
     return switch (format) {
         .iq4_xs => iq4.RowShareXs(elems),
         .q4_k => k_quants.RowShareQ4(elems),
-        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => RowShare(elems),
+        .q5_k => k_quants.RowShareQ5(elems),
+        .q6_k => q6_k.RowShareQ6(elems),
+        .q8_0, .q5_0, .iq4_nl => RowShare(elems),
         .f32, .f16, .bf16, .nvfp4 => @compileError("no .natural row kernel for " ++ @tagName(format)),
     };
 }
 
 /// Dispatches `rowPart` for any `.natural`-order quantised weight format:
-/// native compact kernels for `iq4_xs` and `q4_k`, 8-bit layouts otherwise.
+/// native compact kernels for `iq4_xs`, `q4_k`, `q5_k`, and `q6_k`, 8-bit layouts otherwise.
 pub inline fn formatRowPart(comptime format: quant.Format, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
     return switch (format) {
         .iq4_xs => iq4.rowPartXs(row, elems, acts, act_scales, member),
         .q4_k => k_quants.rowPartQ4(row, elems, acts, act_scales, act_sums, member),
-        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => rowPart(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums, member),
+        .q5_k => k_quants.rowPartQ5(row, elems, acts, act_scales, act_sums, member),
+        .q6_k => q6_k.rowPartQ6(row, elems, acts, act_scales, member),
+        .q8_0, .q5_0, .iq4_nl => rowPart(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums, member),
         .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }
@@ -189,7 +203,9 @@ pub inline fn formatRowLoad(comptime format: quant.Format, row: anytype, comptim
     return switch (format) {
         .iq4_xs => iq4.rowLoadXs(row, elems, member),
         .q4_k => k_quants.rowLoadQ4(row, elems, member),
-        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => rowLoad(comptime format.deviceLayout(), row, elems, member),
+        .q5_k => k_quants.rowLoadQ5(row, elems, member),
+        .q6_k => q6_k.rowLoadQ6(row, elems, member),
+        .q8_0, .q5_0, .iq4_nl => rowLoad(comptime format.deviceLayout(), row, elems, member),
         .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }
@@ -199,7 +215,9 @@ pub inline fn formatRowUse(comptime format: quant.Format, row: anytype, comptime
     return switch (format) {
         .iq4_xs => iq4.rowUseXs(elems, share, acts, act_scales, member),
         .q4_k => k_quants.rowUseQ4(elems, share, acts, act_scales, act_sums, member),
-        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => rowUse(comptime format.deviceLayout(), row, elems, share, acts, act_scales, act_sums, member),
+        .q5_k => k_quants.rowUseQ5(elems, share, acts, act_scales, act_sums, member),
+        .q6_k => q6_k.rowUseQ6(elems, share, acts, act_scales, member),
+        .q8_0, .q5_0, .iq4_nl => rowUse(comptime format.deviceLayout(), row, elems, share, acts, act_scales, act_sums, member),
         .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }
@@ -209,7 +227,9 @@ pub inline fn formatDotRow(comptime format: quant.Format, row: anytype, comptime
     return switch (format) {
         .iq4_xs => iq4.dotRowXs(row, elems, acts, act_scales),
         .q4_k => k_quants.dotRowQ4(row, elems, acts, act_scales, act_sums),
-        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => dotRow(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums),
+        .q5_k => k_quants.dotRowQ5(row, elems, acts, act_scales, act_sums),
+        .q6_k => q6_k.dotRowQ6(row, elems, acts, act_scales),
+        .q8_0, .q5_0, .iq4_nl => dotRow(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums),
         .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }

@@ -191,7 +191,7 @@ test "budget: variants and ceiling of the default file" {
     // ~4.30 GB per token: 218 tok/s on 936 GB/s (up from 216 once Q4_K and
     // IQ4_XS stay verbatim on device; 3.97 GB / 236 tok/s with native Q5_K,
     // Q6_K, Q5_0 and IQ4_NL too).
-    try std.testing.expectEqual(@as(f64, 218), @round(read.ceiling(936e9)));
+    try std.testing.expectEqual(@as(f64, 234), @round(read.ceiling(936e9)));
 
     // Worst case fits the card: 84k context, 8 rows, under 22 GiB with the
     // desktop's ~1.7 GiB (AGENTS.md, Machine safety). The interim layouts

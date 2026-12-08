@@ -16,7 +16,6 @@ const q8_0 = @import("q8_0.zig");
 const q5_0 = @import("q5_0.zig");
 const iq4 = @import("iq4.zig");
 const q6_k = @import("q6_k.zig");
-const k_quants = @import("k_quants.zig");
 
 /// Converts one row of `format` from its file layout to its device layout.
 /// `file_row` is `format.bytesFor(n)` bytes and `device_row`
@@ -27,12 +26,10 @@ pub fn rowToDevice(format: quant.Format, file_row: []const u8, device_row: []u8)
     const elems = file_row.len / geom.block_bytes * geom.block_elems;
     std.debug.assert(device_row.len == format.deviceBytes(elems, 1));
     switch (format) {
-        .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q4_k => @memcpy(device_row, file_row),
+        .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q4_k, .q5_k, .q6_k => @memcpy(device_row, file_row),
         .q8_0 => q8_0.repackRow(file_row, device_row),
         .q5_0 => q5_0.unpackRow(file_row, device_row),
         .iq4_nl => iq4.unpackRowNl(file_row, device_row),
-        .q6_k => q6_k.unpackRow(file_row, device_row),
-        .q5_k => k_quants.unpackRowQ5(file_row, device_row),
     }
 }
 
@@ -105,19 +102,13 @@ test "iq4_nl rows reproduce ggml" {
     try expectFixture(.iq4_nl, @embedFile("testdata/iq4_nl.raw"), @embedFile("testdata/iq4_nl.f32"));
 }
 
-test "q6_k rows reproduce ggml" {
-    try expectFixture(.q6_k, @embedFile("testdata/q6_k.raw"), @embedFile("testdata/q6_k.f32"));
-}
-
-test "q5_k rows reproduce ggml" {
-    try expectFixture(.q5_k, @embedFile("testdata/q5_k.raw"), @embedFile("testdata/q5_k.f32"));
-}
-
 test "verbatim formats copy the file bytes" {
     inline for (.{
         .{ quant.Format.nvfp4, @embedFile("testdata/nvfp4.raw") },
         .{ quant.Format.iq4_xs, @embedFile("testdata/iq4_xs.raw") },
         .{ quant.Format.q4_k, @embedFile("testdata/q4_k.raw") },
+        .{ quant.Format.q5_k, @embedFile("testdata/q5_k.raw") },
+        .{ quant.Format.q6_k, @embedFile("testdata/q6_k.raw") },
     }) |case| {
         const format = case[0];
         const raw = case[1];

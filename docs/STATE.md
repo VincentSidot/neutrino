@@ -7,26 +7,40 @@ is rewritten, not appended to. Last update: 2026-12-08.
 ## Where the project is
 
 **Second model live (roadmap step 8): Qwen4-35B-A3B (`qwen4exp`, Unsloth
-`UD-IQ4_XS`)** is end-to-end validated at level 0 on the RTX 3090 (see
-`docs/models/qwen4-35b-a3b.md`), while **Inkling 2 Mini** stays intact as an
-explicit build target (`-Dtarget-model=inkling2_mini`, `test-inkling`).
+`UD-IQ4_XS`)** is end-to-end validated and optimized (`phases_graph`) on the
+RTX 3090 (see `docs/models/qwen4-35b-a3b.md`), while **Inkling 2 Mini** stays
+intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
+`test-inkling`).
 
-- **Qwen4-35B-A3B (`test-qwen4`, 2026-12-08)**: 40 backbone layers (`30` Gated
-  DeltaNet, `1` PLE/Engram on `blk.1` reading Shard 2 from host `pread` with 0
-  VRAM, `10` QSA with k-pool indexer and IMRoPE, 4-stream Hyper-Connections,
-  256+1 Sparse MoE with native compact `IQ4_XS` & `Q4_K` kernels) + Head.
-  - Peak VRAM: **21,140 MiB (20.64 GiB)** on RTX 3090 (19.48 GiB device weights
-    at 4k ctx, safely <= 22 GiB).
-  - Correctness (`p1`, 8 positions vs `llama.cpp` `cuda_unfused`): **8/8 top-1**,
-    KL mean **`6.877e-3`** (vs `llama.cpp` CPU-vs-CUDA spread `9.912e-3`),
-    `result_norm` cosine `0.999894`; **bit-for-bit GPU == CPU twin parity**
-    across all 43 visits, 2064 ops/token, every register, and all state buffers.
-  - Baseline unfused speed (2064 launches/token): **39.1 tok/s** (25.6 ms/tok
-    at ctx ~18, SM 1920 MHz, 32.8 °C); bandwidth ceiling **267 tok/s** now
-    (`3.50 GB/tok`), **~335 tok/s** once `Q5_K` and `Q6_K` are native.
-  - Next for Qwen4: warp-parallel QSA attention, native `Q5_K`/`Q6_K` kernels
-    (-0.94 GiB VRAM), long-context (`> 2048`) sparse indexer check, then
-    progressive fusion (`phases`) and `llama.cpp` A/B benchmarking.
+- **Qwen4-35B-A3B (`test-qwen4`, 2026-12-08, Lot 4)**: 40 backbone layers (`30`
+  Gated DeltaNet, `1` PLE/Engram on `blk.1` reading Shard 2 from host `pread`
+  with 0 VRAM, `10` QSA with parallel k-pool top-512 indexer and IMRoPE,
+  4-stream Hyper-Connections, 256+1 Sparse MoE with native compact `IQ4_XS`,
+  `Q4_K`, `Q5_K`, and `Q6_K` kernels — 0 bytes overhead vs GGUF) + Head.
+  - Peak VRAM: **20,188 MiB (19.71 GiB)** on RTX 3090 (18.54 GiB device weights
+    at 4k ctx, **-954 MiB** vs Lot 3, 2.3 GiB headroom under the 22 GiB limit).
+  - Correctness:
+    - `p1` (8 positions vs `llama.cpp` `cuda_unfused`): **8/8 top-1**, KL mean
+      **`6.879e-3`** (vs `llama.cpp` CPU-vs-CUDA spread `9.912e-3`).
+    - `long1` (2112 positions, exercising sparse top-512 QSA at `pos >= 2048`):
+      perplexity **4.9551** (`mean NLL 1.600422`) vs `llama.cpp` **4.9170**
+      (`mean NLL 1.592690`); last 16 positions (`2096..2111`): **16/16 top-1**,
+      KL mean **`8.346e-5`**, max `4.490e-4`.
+    - `test-qwen4-layer` (`blk.0..3`): **bit-for-bit GPU == CPU twin** and
+      **`phases == ops`** parity across all layer kinds.
+  - Optimized speed (`phases_graph`, 910 launches/token, 1383 stages in `82 x 64`
+    sequences; bandwidth ceiling **336 tok/s** @ ctx 1024, `2.79 GB/tok`):
+    - Short context (`p1`, ctx ~76): **137.4 tok/s** (`7.3 ms/tok`, SM 1870 MHz,
+      50.4 °C; **138.5 tok/s** at SM 1980 MHz, 35.7 °C) — beating `llama.cpp`
+      CUDA (`llama-bench -p 0 -n 128 -fa 1`: **136.5 tok/s**, `7.33 ms/tok`, SM
+      1986 MHz, 37.8 °C), **5.8×** over Lot 3 unfused (`23.9 tok/s` at ctx 76).
+    - Long context (`long1`, ctx ~2180, sparse top-512 active): **130.6 tok/s**
+      (`7.7 ms/tok`, SM 1966 MHz, 56.7 °C, 39% of bandwidth ceiling), after
+      parallelizing `qsa_idx_score` + `qsa_idx_select` (`136.8 → 7.7 ms/tok`,
+      **17.8×**).
+  - Next for Qwen4: **Lot 5** — enable native **MTP (`blk.40`, all `Q5_K`,
+    +0.55 GiB → 19.09 GiB total weights)** speculative decoding; **Lot 6** — KV
+    cache compression and host RAM offload.
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

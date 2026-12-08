@@ -79,10 +79,8 @@ pub const Format = enum {
     /// How a tensor of this format is laid out in the weights arena.
     pub fn deviceLayout(self: Format) DeviceLayout {
         return switch (self) {
-            .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q4_k => .verbatim,
+            .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q4_k, .q5_k, .q6_k => .verbatim,
             .q8_0, .q5_0, .iq4_nl => .q8_0_rows,
-            .q6_k => .i8s16_rows,
-            .q5_k => .i8a32_rows,
         };
     }
 
@@ -175,13 +173,13 @@ test {
 }
 
 test "device layouts: sizes" {
-    // Q8_0 keeps its size; IQ4_XS, Q4_K and NVFP4 stay verbatim; the rest grow.
+    // Q8_0 keeps its size; IQ4_XS, Q4_K, Q5_K, Q6_K and NVFP4 stay verbatim; Q5_0 and IQ4_NL grow to q8_0_rows.
     try std.testing.expectEqual(Format.q8_0.bytesFor(2304), Format.q8_0.deviceBytes(2304, 1));
     try std.testing.expectEqual(@as(u64, 2448), Format.q5_0.deviceBytes(2304, 1));
-    try std.testing.expectEqual(@as(u64, 2 * (2304 + 576)), Format.q6_k.deviceBytes(2304, 2));
+    try std.testing.expectEqual(Format.q6_k.bytesFor(2304) * 2, Format.q6_k.deviceBytes(2304, 2));
     try std.testing.expectEqual(Format.iq4_xs.bytesFor(2304), Format.iq4_xs.deviceBytes(2304, 1));
     try std.testing.expectEqual(Format.q4_k.bytesFor(2304), Format.q4_k.deviceBytes(2304, 1));
-    try std.testing.expectEqual(@as(u64, 2304 + 576), Format.q5_k.deviceBytes(2304, 1));
+    try std.testing.expectEqual(Format.q5_k.bytesFor(2304), Format.q5_k.deviceBytes(2304, 1));
     try std.testing.expectEqual(Format.nvfp4.bytesFor(2304) * 3, Format.nvfp4.deviceBytes(2304, 3));
     // Every row size in use keeps rows aligned for 32-bit word loads (and
     // for 128-bit ones except Q8_0-layout rows of 1152 elements: 1224 bytes).

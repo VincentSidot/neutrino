@@ -153,6 +153,34 @@ pub inline fn shareSquaresOfProduct(a: anytype, b: anytype, comptime share: u32)
     return acc;
 }
 
+/// `rowPart` for BF16 (`u16`) weights and F32 operands starting on 16-byte
+/// boundaries, with shares that are whole groups of four: reads 4 BF16s (64-bit)
+/// and 4 F32s (128-bit) in waves, adding in the exact same order as `rowPart`.
+pub inline fn rowPartWideBf16(row: anytype, x: anytype, comptime len: u32, member: u32) f32 {
+    comptime std.debug.assert(len % (4 * row_lanes) == 0);
+    const space = comptime @typeInfo(@TypeOf(row)).pointer.attrs.@"addrspace" orelse .generic;
+    const WideBf16 = *align(8) addrspace(space) const @Vector(4, u16);
+    const share = len / row_lanes;
+    const first = member * share;
+    var acc: f32 = 0;
+    comptime var start: u32 = 0;
+    inline while (start < share) : (start += load_wave) {
+        const quads = @min(load_wave, share - start) / 4;
+        var weights: [quads]@Vector(4, u16) = undefined;
+        var values: [quads]@Vector(4, f32) = undefined;
+        inline for (0..quads) |four| {
+            const pos = first + start + @as(u32, four) * 4;
+            weights[four] = @as(WideBf16, @ptrCast(@alignCast(row + pos))).*;
+            values[four] = quad(x, pos);
+        }
+        loadsIssued();
+        inline for (0..quads) |four| {
+            inline for (0..4) |lane| acc = @mulAdd(f32, fromBf16(weights[four][lane]), values[four][lane], acc);
+        }
+    }
+    return acc;
+}
+
 /// Whether `rowPartWide` and `dotRowFixedWide` take rows of `len` elements.
 pub fn wideFits(comptime len: u32) bool {
     return len % (4 * row_lanes) == 0;

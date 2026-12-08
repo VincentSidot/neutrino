@@ -59,10 +59,6 @@ def row_bytes(fmt, elems):
     """Bytes of one row of `elems` elements on the device (`quant.DeviceLayout.rowBytes`), or None when the file's bytes are kept."""
     if fmt in ("q8_0", "q5_0", "iq4_nl"):
         return elems + elems // 32 * 2
-    if fmt == "q6_k":
-        return elems + elems // 16 * 4
-    if fmt == "q5_k":
-        return elems + elems // 32 * 8
     return None
 
 

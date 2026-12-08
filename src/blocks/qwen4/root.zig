@@ -132,6 +132,8 @@ pub fn Embed(comptime dims: Dims) type {
         pub const writes: []const []const u8 = &.{ "embd", "res_hc" };
         /// Level 0.
         pub const ops: []const desc.Phase = layer.EmbedOps(dims).list;
+        /// Level 1: small operations packed in sequences.
+        pub const phases: []const desc.Phase = desc.pack(ops);
     };
 }
 
@@ -177,6 +179,8 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 
         /// Level 0.
         pub const ops: []const desc.Phase = layer.Ops(cfg).list;
+        /// Level 1: fused projections/SwiGLU and small operations packed in sequences.
+        pub const phases: []const desc.Phase = layer.Ops(cfg).fused;
 
         const no_tensors: []const desc.TensorSlot = &.{};
         const no_state: []const desc.StateSlot = &.{};
@@ -269,5 +273,7 @@ pub fn Head(comptime dims: Dims, comptime max_rows: u32) type {
         pub const writes: []const []const u8 = &.{ "result_norm", "logits" };
         /// Level 0.
         pub const ops: []const desc.Phase = layer.HeadOps(dims, max_rows).list;
+        /// Level 1: fused HC mixer and small operations packed in sequences.
+        pub const phases: []const desc.Phase = layer.HeadOps(dims, max_rows).fused;
     };
 }

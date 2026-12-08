@@ -72,7 +72,7 @@ MUTATIONS = {
         "twin",
     ),
     "projection-row": (
-        "src/blocks/inkling/layer.zig",
+        "src/blocks/prim.zig",
         "if (local < dense.rows) b.reg(dense.out, item / padded)[local] = total;",
         "if (local + 1 < dense.rows) b.reg(dense.out, item / padded)[local] = total;",
         "the last row of each attention projection is not stored (fused plan only)",
@@ -176,7 +176,7 @@ def checks(full, record):
     ok = True
     passed, log, seconds, _ = run("lint", ["zig", "build", "lint"])
     ok &= report("lint", passed, seconds, "" if passed else f"see {log}")
-    passed, log, seconds, _ = run("unit", ["zig", "build", "test"])
+    passed, log, seconds, _ = run("unit", ["zig", "build", "test", "-Dtarget-model=inkling2_mini"])
     ok &= report("unit tests", passed, seconds, "" if passed else f"see {log}")
     ok &= harness_step("grid barrier, stress test", None, None, reference, False, (BARRIER_CLEAN, BARRIER_SEES), command=BARRIER)
     ok &= harness_step("p1 fused, context edges", "p1", FUSED + ["-Dref-model-edges=true"], reference, record)

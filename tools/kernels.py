@@ -157,7 +157,7 @@ def annotate(ptx):
 
 
 def cmd_lines(args):
-    subprocess.run(["zig", "build", "ptx", "-Dkernel-lines=true", "-p", LINES_DIR] + args.zig.split(), check=True)
+    subprocess.run(["zig", "build", "ptx", f"-Dtarget-model={args.model}", "-Dkernel-lines=true", "-p", LINES_DIR] + args.zig.split(), check=True)
     sources = sorted(glob.glob(os.path.join(LINES_DIR, f"kernels_{args.model}*.ptx")))
     if not sources:
         sys.exit(f"no PTX of {args.model} in {LINES_DIR}")
@@ -330,8 +330,8 @@ def cmd_occupancy(args):
     # describes other kernels than the ones meant (it did, 2026-11-25).
     for path in glob.glob(f"zig-out/kernels_{args.model}*.cubin"):
         os.remove(path)
-    subprocess.run(["zig", "build", "sass"] + args.zig.split(), check=True)
-    listing = subprocess.run(["zig", "build", "run"] + args.zig.split() + ["--", "kernels"], capture_output=True, text=True, check=True).stdout
+    subprocess.run(["zig", "build", "sass", f"-Dtarget-model={args.model}"] + args.zig.split(), check=True)
+    listing = subprocess.run(["zig", "build", "run", f"-Dtarget-model={args.model}"] + args.zig.split() + ["--", "kernels"], capture_output=True, text=True, check=True).stdout
     # From the kernels a harness embeds, not from the annotated build: line
     # information moves instructions in one kernel in nine and the register
     # counts with them.

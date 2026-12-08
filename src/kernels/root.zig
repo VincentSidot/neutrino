@@ -16,17 +16,10 @@ comptime {
 const Executable = struct { Model: type, mega: bool };
 
 /// The model this PTX module holds the kernels of. `build.zig` compiles this
-/// file once per model. The megakernel of the full model waits for fused
-/// phases (roadmap step 6): with 33 unfused variants inlined it would be one
-/// enormous function.
+/// file once per model.
 const selected: Executable = blk: {
     const name = @import("kernel_options").model;
-    const std = @import("std");
-    if (std.mem.eql(u8, name, "toy")) break :blk .{ .Model = models.toy.layout, .mega = true };
-    if (std.mem.eql(u8, name, "expert_probe")) break :blk .{ .Model = models.expert_probe.layout, .mega = true };
-    if (std.mem.eql(u8, name, "inkling_first_layer")) break :blk .{ .Model = models.inkling_first_layer.layout, .mega = false };
-    if (std.mem.eql(u8, name, "inkling2_mini")) break :blk .{ .Model = models.inkling2_mini.layout, .mega = false };
-    @compileError("no kernels for model '" ++ name ++ "'");
+    break :blk .{ .Model = models.ByName(name).layout, .mega = models.hasMega(name) };
 };
 
 /// A model's kernels can be cut in several modules, compiled side by side:

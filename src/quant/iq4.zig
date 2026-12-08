@@ -32,6 +32,154 @@
 //! Shared by host and device code.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const act = @import("act.zig");
+const group = @import("group.zig");
+
+const on_device = builtin.cpu.arch == .nvptx64;
+
+/// Lanes that share one row in the canonical IQ4_XS dot product.
+pub const row_lanes = 32;
+/// Order in which the operand of an IQ4_XS product is quantised.
+pub const act_order: act.Order = .natural;
+
+fn spaceOf(comptime Pointer: type) std.lang.AddressSpace {
+    return @typeInfo(Pointer).pointer.attrs.@"addrspace" orelse .generic;
+}
+
+inline fn permute(a: u32, b: u32, sel: u32) u32 {
+    return asm volatile ("prmt.b32 %[out], %[a], %[b], %[sel];"
+        : [out] "=r" (-> u32),
+        : [a] "r" (a),
+          [b] "r" (b),
+          [sel] "r" (sel),
+    );
+}
+
+/// Decodes four 4-bit indices stored in the low nibbles of the four bytes of
+/// `nibbles` (each byte in 0..15) into four signed `codebook` bytes.
+/// On sm_86: three `prmt.b32` table lookups in registers, zero memory traffic.
+pub inline fn decode4(nibbles: u32) u32 {
+    if (on_device) {
+        // Pack the four byte-aligned nibbles into the low 16 bits for `prmt`.
+        const paired = (nibbles & 0x000f000f) | ((nibbles & 0x0f000f00) >> 4);
+        const codes = (paired & 0x00ff) | ((paired >> 8) & 0xff00);
+        const idx = codes & 0x7777;
+        // `codebook` bytes 0..3, 4..7, 8..11, 12..15 in little-endian u32 words.
+        const c0_3: u32 = comptime std.mem.readInt(u32, @ptrCast(codebook[0..4]), .little);
+        const c4_7: u32 = comptime std.mem.readInt(u32, @ptrCast(codebook[4..8]), .little);
+        const c8_11: u32 = comptime std.mem.readInt(u32, @ptrCast(codebook[8..12]), .little);
+        const c12_15: u32 = comptime std.mem.readInt(u32, @ptrCast(codebook[12..16]), .little);
+        const low_half = permute(c0_3, c4_7, idx);
+        const high_half = permute(c8_11, c12_15, idx);
+        return permute(low_half, high_half, 0x3210 | ((codes & 0x8888) >> 1));
+    }
+    var out: u32 = 0;
+    inline for (0..4) |idx| {
+        const code = (nibbles >> (8 * idx)) & 0x0f;
+        const value: u8 = @bitCast(codebook[code]);
+        out |= @as(u32, value) << (8 * idx);
+    }
+    return out;
+}
+
+/// Loads one 16-element sub-block (4 words of 4 nibbles) and its 8-byte block
+/// header from a verbatim IQ4_XS row (`136` bytes per 256-element block,
+/// always 8-byte aligned).
+const SubXs = struct {
+    header: @Vector(2, u32),
+    qs_lo: @Vector(2, u32),
+    qs_hi: @Vector(2, u32),
+};
+
+inline fn loadSubXs(row: anytype, sub: u32) SubXs {
+    const Wide = *align(8) addrspace(spaceOf(@TypeOf(row))) const @Vector(2, u32);
+    const block: usize = sub / 16;
+    const run: usize = (sub % 16) / 2;
+    const base = row + block * xs_block_bytes;
+    const indices = base + 8 + 16 * run;
+    return .{
+        .header = @as(Wide, @ptrCast(@alignCast(base))).*,
+        .qs_lo = @as(Wide, @ptrCast(@alignCast(indices))).*,
+        .qs_hi = @as(Wide, @ptrCast(@alignCast(indices + 8))).*,
+    };
+}
+
+inline fn unpackSubXs(raw: SubXs, sub: u32) struct { weights: [4]u32, scale: f32 } {
+    const run: u5 = @intCast((sub % 16) / 2);
+    const high_nibble = (sub & 1) != 0;
+    const shift: u5 = if (high_nibble) 4 else 0;
+    const words = [4]u32{ raw.qs_lo[0], raw.qs_lo[1], raw.qs_hi[0], raw.qs_hi[1] };
+    var weights: [4]u32 = undefined;
+    inline for (0..4) |grp| weights[grp] = decode4((words[grp] >> shift) & 0x0f0f0f0f);
+
+    const hdr0 = raw.header[0];
+    const hdr1 = raw.header[1];
+    const delta: f32 = @as(f16, @bitCast(@as(u16, @truncate(hdr0))));
+    const scales_h: u16 = @truncate(hdr0 >> 16);
+    const low: u32 = (hdr1 >> (4 * run)) & 0x0f;
+    const high: u32 = (scales_h >> @intCast(2 * @as(u32, run))) & 3;
+    const scale_code: i32 = @intCast(low | (high << 4));
+    return .{ .weights = weights, .scale = delta * @as(f32, @floatFromInt(scale_code - 32)) };
+}
+
+/// A lane's loaded share of a verbatim IQ4_XS row, reusable across token rows.
+pub fn RowShareXs(comptime elems: u32) type {
+    const most = (elems / act.sub_elems + row_lanes - 1) / row_lanes;
+    return struct { weights: [most][4]u32, scales: [most]f32 };
+}
+
+/// Loads lane `member`'s share of a verbatim IQ4_XS row (all memory requests
+/// issued together before unpacking).
+pub inline fn rowLoadXs(row: anytype, comptime elems: u32, member: u32) RowShareXs(elems) {
+    const sub_blocks = elems / act.sub_elems;
+    const first = member * sub_blocks / row_lanes;
+    const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
+    var raw: [most]SubXs = undefined;
+    inline for (0..most) |turn| {
+        const sub: u32 = @min(first + turn, sub_blocks - 1);
+        raw[turn] = loadSubXs(row, sub);
+    }
+    var share: RowShareXs(elems) = undefined;
+    inline for (0..most) |turn| {
+        const sub: u32 = @min(first + turn, sub_blocks - 1);
+        const decoded = unpackSubXs(raw[turn], sub);
+        share.weights[turn] = decoded.weights;
+        share.scales[turn] = decoded.scale;
+    }
+    return share;
+}
+
+/// Computes lane `member`'s contribution from an already-loaded IQ4_XS share.
+pub inline fn rowUseXs(comptime elems: u32, share: RowShareXs(elems), acts: anytype, act_scales: anytype, member: u32) f32 {
+    const sub_blocks = elems / act.sub_elems;
+    const first = member * sub_blocks / row_lanes;
+    const end = (member + 1) * sub_blocks / row_lanes;
+    const most = comptime (sub_blocks + row_lanes - 1) / row_lanes;
+    var acc: f32 = 0;
+    inline for (0..most) |turn| {
+        const sub = first + turn;
+        if ((comptime sub_blocks >= row_lanes and turn == 0) or sub < end) {
+            acc = @mulAdd(f32, @floatFromInt(act.subSum(share.weights[turn], acts + sub * act.words)), share.scales[turn] * act_scales[sub], acc);
+        }
+    }
+    return acc;
+}
+
+/// What lane `member` contributes to the dot product of one verbatim IQ4_XS row
+/// with a 16-bit quantised operand in `.natural` order.
+/// Bit-identical to `rows.rowPart(.i8s32_rows, ...)` at 4.25 bpw instead of 9.
+pub inline fn rowPartXs(row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, member: u32) f32 {
+    const share = rowLoadXs(row, elems, member);
+    return rowUseXs(elems, share, acts, act_scales, member);
+}
+
+/// Canonical dot product of one verbatim IQ4_XS row with a 16-bit operand.
+pub inline fn dotRowXs(row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype) f32 {
+    var parts: [row_lanes]f32 = undefined;
+    for (&parts, 0..) |*part, member| part.* = rowPartXs(row, elems, acts, act_scales, @intCast(member));
+    return group.sum(row_lanes, &parts);
+}
 
 /// ggml `kvalues_iq4nl`. Entries span -127 .. 113, so they fit in i8.
 pub const codebook = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
@@ -154,4 +302,36 @@ test "IQ4_XS dequantize matches ggml on real rows" {
     defer std.testing.allocator.free(decoded);
     dequantizeXs(raw, decoded);
     try std.testing.expectEqualSlices(u8, expected, std.mem.sliceAsBytes(decoded));
+}
+
+test "IQ4_XS native dotRowXs matches unpacked i8s32_rows bit for bit" {
+    const rows = @import("rows.zig");
+    const raw = @embedFile("testdata/iq4_xs.raw");
+    const elems = 2048;
+    const row_bytes = elems / xs_block_elems * xs_block_bytes;
+    const row_count = raw.len / row_bytes;
+    try std.testing.expect(row_count >= 1);
+
+    var prng: std.Random.DefaultPrng = .init(0x14_04_05);
+    const random = prng.random();
+    var x: [elems]f32 = undefined;
+    for (&x) |*v| v.* = random.floatNorm(f32) * 0.5;
+    const subs = elems / act.sub_elems;
+    var acts: [subs * act.words]u32 = undefined;
+    var act_scales: [subs]f32 = undefined;
+    var act_sums: [subs]i32 = undefined;
+    for (0..subs) |s| act.quantizeSub(.natural, x[s * act.sub_elems ..], acts[s * act.words ..], &act_scales[s], &act_sums[s]);
+
+    var unpacked: [elems + elems / xs_run_elems * 4]u8 align(16) = undefined;
+    var aligned_raw: [row_bytes]u8 align(16) = undefined;
+    for (0..@min(row_count, 8)) |r| {
+        @memcpy(&aligned_raw, raw[r * row_bytes ..][0..row_bytes]);
+        unpackRowXs(&aligned_raw, &unpacked);
+        const unpacked_ptr: [*]const u8 = &unpacked;
+        const raw_ptr: [*]const u8 = &aligned_raw;
+        const acts_ptr: [*]const u32 = &acts;
+        const want = rows.dotRow(.i8s32_rows, unpacked_ptr, elems, acts_ptr, &act_scales, &act_sums);
+        const got = dotRowXs(raw_ptr, elems, acts_ptr, &act_scales);
+        try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+    }
 }

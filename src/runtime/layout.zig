@@ -156,6 +156,16 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             pub const model_bound = bound;
             /// The worst case its buffers are sized for.
             pub const sized_for = limits;
+            /// Whether any visit holds a context-sized buffer (`kv_full`):
+            /// stepping past `sized_for.max_ctx` would write past that slot.
+            pub const has_full_kv: bool = blk: {
+                for (bound.visits) |entry| {
+                    for (entry.visit.block.state) |slot| {
+                        if (slot.kind == .kv_full) break :blk true;
+                    }
+                }
+                break :blk false;
+            };
 
             /// Entries of the visit table.
             pub const visit_count = bound.visits.len;

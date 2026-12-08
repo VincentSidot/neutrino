@@ -7,6 +7,8 @@ pub const profile_zon = @import("profile_zon.zig");
 
 /// Filling a weights arena from a file.
 pub const arena = @import("arena.zig");
+/// Host-resident Per-Layer N-Gram Embedding (PLE / Engram) table and hash.
+pub const ple = @import("ple.zig");
 
 /// See `gguf.Header`.
 pub const Header = gguf.Header;
@@ -17,5 +19,6 @@ test {
     _ = gguf;
     _ = profile_zon;
     _ = arena;
+    _ = ple;
     _ = @import("gguf_test.zig");
 }

@@ -39,6 +39,10 @@ pub const Error = cuda.Error || error{
     JitFailed,
     /// A megakernel's grid barrier gave up: the grid was stuck or was told to stop.
     KernelGaveUp,
+    /// Queuing the step would write past the model's context-sized state (`max_ctx`).
+    ContextExceeded,
+    /// Computing a kernel's launch grid overflowed 32-bit coordinates.
+    LaunchOverflow,
 };
 
 /// Most kernel images a model can be cut in.
@@ -95,6 +99,8 @@ pub fn Engine(comptime Model: type) type {
         graphs: [2]?cuda.GraphExec = .{ null, null },
         /// `Step.barrier` as the device will hold it when the queued work is done.
         barrier_base: u32 = 0,
+        /// Next step position as tracked by the host (guards `max_ctx`).
+        pos: u32 = 0,
         /// Rows of the current step; the host sizes grids with it.
         rows: u32 = 1,
         /// JIT time of the module, as reported by the driver, in ms.
@@ -197,10 +203,16 @@ pub fn Engine(comptime Model: type) type {
             const step: abi.Step = .{ .rows = self.rows };
             try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
             self.barrier_base = 0;
+            self.pos = 0;
         }
 
         /// Queues one token step on the engine's stream. Does not wait.
         pub fn enqueue(self: *Self, mode: Mode) Error!void {
+            if (Model.has_full_kv) {
+                if (self.pos > Model.sized_for.max_ctx or Model.sized_for.max_ctx - self.pos < self.rows) {
+                    return error.ContextExceeded;
+                }
+            }
             switch (mode) {
                 .ops => try self.launchAll(.ops),
                 .phases => try self.launchAll(.phases),
@@ -216,6 +228,7 @@ pub fn Engine(comptime Model: type) type {
                     self.barrier_base +%= self.mega.workers *% Model.barriers_per_step;
                 },
             }
+            self.pos +|= self.rows;
         }
 
         /// Runs one token step and waits for it. A megakernel that gave up is
@@ -248,8 +261,10 @@ pub fn Engine(comptime Model: type) type {
         /// wrong: the next step starts at the first row not kept and writes
         /// over what those rows left. Waits for queued work first.
         pub fn setPosition(self: *Self, pos: u32) Error!void {
+            if (Model.has_full_kv and pos > Model.sized_for.max_ctx) return error.ContextExceeded;
             try self.stream.synchronize();
             try cuda.memory.copyHtoD(self.control + @offsetOf(abi.Step, "pos"), std.mem.asBytes(&pos));
+            self.pos = pos;
         }
 
         /// Changes the grid of the sequence kernels. Waits for queued work
@@ -275,9 +290,10 @@ pub fn Engine(comptime Model: type) type {
             const info = Model.kernel_info[launch.kernel];
             const lanes: u32 = if (info.sequence) self.sequence.lanes else info.lanes;
             // One group of `width` threads per item; a sequence has its grid.
-            const threads: u32 = @max(1, info.items(self.rows)) * info.width;
+            const threads = std.math.mul(u32, @max(1, info.items(self.rows)), info.width) catch return error.LaunchOverflow;
+            const grid_x = if (info.sequence) self.sequence.workers else (threads - 1) / lanes + 1;
             try cuda.launch(self.functions[launch.kernel], .{
-                .grid = .{ .x = if (info.sequence) self.sequence.workers else (threads + lanes - 1) / lanes },
+                .grid = .{ .x = grid_x },
                 .block = .{ .x = lanes },
                 .stream = self.stream,
             }, .{ self.control + ctx_offset, @as(u32, @intCast(launch.visit)) });
@@ -321,9 +337,11 @@ pub fn Engine(comptime Model: type) type {
         /// whatever it holds. For timing a step at a given context length;
         /// the values computed there mean nothing. Waits for queued work first.
         pub fn seek(self: *Self, pos: u32) Error!void {
+            if (Model.has_full_kv and pos > Model.sized_for.max_ctx) return error.ContextExceeded;
             var step = try self.readStep();
             step.pos = pos;
             try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
+            self.pos = pos;
         }
 
         /// Writes row 0 of a register (inputs of a probe, token ids). Waits

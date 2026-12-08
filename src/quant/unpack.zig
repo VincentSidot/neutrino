@@ -27,13 +27,11 @@ pub fn rowToDevice(format: quant.Format, file_row: []const u8, device_row: []u8)
     const elems = file_row.len / geom.block_bytes * geom.block_elems;
     std.debug.assert(device_row.len == format.deviceBytes(elems, 1));
     switch (format) {
-        .f32, .f16, .bf16, .nvfp4 => @memcpy(device_row, file_row),
+        .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q4_k => @memcpy(device_row, file_row),
         .q8_0 => q8_0.repackRow(file_row, device_row),
         .q5_0 => q5_0.unpackRow(file_row, device_row),
         .iq4_nl => iq4.unpackRowNl(file_row, device_row),
-        .iq4_xs => iq4.unpackRowXs(file_row, device_row),
         .q6_k => q6_k.unpackRow(file_row, device_row),
-        .q4_k => k_quants.unpackRowQ4(file_row, device_row),
         .q5_k => k_quants.unpackRowQ5(file_row, device_row),
     }
 }
@@ -107,16 +105,8 @@ test "iq4_nl rows reproduce ggml" {
     try expectFixture(.iq4_nl, @embedFile("testdata/iq4_nl.raw"), @embedFile("testdata/iq4_nl.f32"));
 }
 
-test "iq4_xs rows reproduce ggml" {
-    try expectFixture(.iq4_xs, @embedFile("testdata/iq4_xs.raw"), @embedFile("testdata/iq4_xs.f32"));
-}
-
 test "q6_k rows reproduce ggml" {
     try expectFixture(.q6_k, @embedFile("testdata/q6_k.raw"), @embedFile("testdata/q6_k.f32"));
-}
-
-test "q4_k rows reproduce ggml" {
-    try expectFixture(.q4_k, @embedFile("testdata/q4_k.raw"), @embedFile("testdata/q4_k.f32"));
 }
 
 test "q5_k rows reproduce ggml" {
@@ -124,10 +114,17 @@ test "q5_k rows reproduce ggml" {
 }
 
 test "verbatim formats copy the file bytes" {
-    const raw = @embedFile("testdata/nvfp4.raw");
-    const row = raw[0 .. raw.len / 3];
-    const device = try std.testing.allocator.alloc(u8, row.len);
-    defer std.testing.allocator.free(device);
-    rowToDevice(.nvfp4, row, device);
-    try std.testing.expectEqualSlices(u8, row, device);
+    inline for (.{
+        .{ quant.Format.nvfp4, @embedFile("testdata/nvfp4.raw") },
+        .{ quant.Format.iq4_xs, @embedFile("testdata/iq4_xs.raw") },
+        .{ quant.Format.q4_k, @embedFile("testdata/q4_k.raw") },
+    }) |case| {
+        const format = case[0];
+        const raw = case[1];
+        const row = raw[0 .. raw.len / 3];
+        const device = try std.testing.allocator.alloc(u8, row.len);
+        defer std.testing.allocator.free(device);
+        rowToDevice(format, row, device);
+        try std.testing.expectEqualSlices(u8, row, device);
+    }
 }

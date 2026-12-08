@@ -2,6 +2,9 @@
 //! ops and fused phases will live next to those declarations. Shared by host
 //! and device code.
 
+/// Model-independent phase builders, staging helpers and dense GEMV primitives.
+pub const prim = @import("prim.zig");
+
 /// Blocks of the Inkling 2 family (looped MoE, arch `inkling2_loop`).
 pub const inkling = @import("inkling/root.zig");
 
@@ -11,6 +14,7 @@ pub const common = @import("common.zig");
 pub const toy = @import("toy.zig");
 
 test {
+    _ = prim;
     _ = inkling;
     _ = common;
     _ = toy;

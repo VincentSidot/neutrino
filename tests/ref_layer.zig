@@ -26,10 +26,9 @@ const options = @import("ref_options");
 const harness = @import("harness_options");
 const models = @import("models");
 
-const whole_model = std.mem.eql(u8, harness.model, "inkling2_mini");
-const probe = if (whole_model) models.inkling2_mini else models.inkling_first_layer;
-
+const probe = models.ByName(harness.model);
 const layout = probe.layout;
+const whole_model = layout.model_bound.model.register("logits") != null;
 /// The kernel modules of the model: PTX, or cubins when the build has `ptxas`.
 const kernel_images = @import("kernel_images").images;
 const vram_limit: u64 = 22 << 30;
@@ -143,11 +142,10 @@ const kl_limit: f64 = if (std.mem.eql(u8, harness.prompt, "p4") or std.mem.start
 /// ends. Each run starts from an empty state: what is checked is that the
 /// CPU twin gets through with its safety checks on and that the GPU leaves
 /// the same bits, not the values.
-const edge_runs = [_]struct { first: u32, count: u32 }{
-    .{ .first = models.inkling2_mini.window - 3, .count = 6 },
-    .{ .first = 2 * models.inkling2_mini.window, .count = 4 },
-    .{ .first = models.inkling2_mini.limits.max_ctx - 3, .count = 3 },
-};
+const edge_runs: []const models.EdgeRun = if (@hasDecl(probe, "edge_runs"))
+    &probe.edge_runs
+else
+    &.{.{ .first = probe.limits.max_ctx -| 3, .count = @min(3, probe.limits.max_ctx) }};
 
 /// Times every launch of the plan at `level` at position `context` and
 /// prints the operations by decreasing share of a token step. Each launch is

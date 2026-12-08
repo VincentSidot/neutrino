@@ -188,10 +188,10 @@ test "budget: variants and ceiling of the default file" {
     try std.testing.expectEqual(@as(u64, 48 * 1024 * 8 * 128 * 2 * 2), read.kv_cache);
     // Experts as shipped: 44 NVFP4 layer visits, top-8 of 128.
     try std.testing.expectEqual(@as(u64, 44 * 8 * (2304 * 2304 + 1152 * 2304) / 64 * 36), read.weights.get(.nvfp4));
-    // 4.34 GB per token: 216 tok/s on 936 GB/s. Of these, 0.37 GB are the
-    // price of the interim 8-bit layouts of six formats (3.97 GB and 236
-    // tok/s with native kernels for them).
-    try std.testing.expectEqual(@as(f64, 216), @round(read.ceiling(936e9)));
+    // ~4.30 GB per token: 218 tok/s on 936 GB/s (up from 216 once Q4_K and
+    // IQ4_XS stay verbatim on device; 3.97 GB / 236 tok/s with native Q5_K,
+    // Q6_K, Q5_0 and IQ4_NL too).
+    try std.testing.expectEqual(@as(f64, 218), @round(read.ceiling(936e9)));
 
     // Worst case fits the card: 84k context, 8 rows, under 22 GiB with the
     // desktop's ~1.7 GiB (AGENTS.md, Machine safety). The interim layouts
@@ -202,3 +202,11 @@ test "budget: variants and ceiling of the default file" {
 
 /// Layout and plans shared by the host and the kernels.
 pub const layout = runtime.Layout(bound, limits);
+
+/// Runs of consecutive positions where position arithmetic changes regime:
+/// window fill, ring wrap, and end of context.
+pub const edge_runs = [_]@import("root.zig").EdgeRun{
+    .{ .first = window - 3, .count = 6 },
+    .{ .first = 2 * window, .count = 4 },
+    .{ .first = limits.max_ctx - 3, .count = 3 },
+};

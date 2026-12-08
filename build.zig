@@ -59,10 +59,12 @@ const blocks: Shared = .{ .name = "blocks", .path = "src/blocks/root.zig", .deps
 const models: Shared = .{ .name = "models", .path = "src/models/root.zig", .deps = &.{ &quant, &model, &blocks, &runtime } };
 const shared_modules = [_]*const Shared{ &quant, &mathx, &model, &runtime, &blocks, &models };
 
-/// Build graph. Steps: run, test, test-gpu, test-ref, profile, ptx, sass, assemble, fmt, lint.
+/// Build graph. Steps: run, test, test-all-kernels, test-gpu, test-ref, profile,
+/// ptx, sass, assemble, ptx-inkling, sass-inkling, assemble-inkling, fmt, lint.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const target_model = b.option([]const u8, "target-model", "Default model target for run, test, ptx, sass, assemble (default: toy; inkling2_mini kept as a separate target)") orelse "toy";
 
     var cache: Cache = .init(b.allocator);
     const plan_options = b.addOptions();
@@ -71,6 +73,9 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse 1);
     cache.put(plan_options_name, plan_options.createModule()) catch @panic("OOM");
 
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "target_model", target_model);
+
     // ---- Device code: Zig -> PTX --------------------------------------------
     const gpu_target = b.resolveTargetQuery(.{
         .cpu_arch = .nvptx64,
@@ -78,13 +83,13 @@ pub fn build(b: *std.Build) void {
         .cpu_model = .{ .explicit = &std.Target.nvptx.cpu.sm_86 },
     });
     // One set of kernels per model: a test or a run loads only the kernels it
-    // needs. The whole model is 2475 kernels and 18 MB of PTX: its set is cut
-    // in parts, each a module of its own, generated and assembled side by
-    // side (one module took 49 s to generate and 35 s to assemble or JIT,
-    // 2026-11-23).
-    const ptx_step = b.step("ptx", "Install the kernels' PTX in zig-out/ for reading");
-    const sass_step = b.step("sass", "Assemble the PTX with ptxas and install the SASS listings");
-    const assemble_step = b.step("assemble", "Assemble every PTX module with ptxas (checks inline PTX)");
+    // needs. Large models are cut in parts, each a module of its own, generated
+    // and assembled side by side (one module of Inkling took 49 s to generate
+    // and 35 s to assemble or JIT, 2026-11-23).
+    const ptx_step = b.step("ptx", "Install the selected target model's PTX in zig-out/ for reading");
+    const sass_step = b.step("sass", "Assemble the selected target model's PTX with ptxas and install SASS listings");
+    const assemble_step = b.step("assemble", "Assemble the selected target model's PTX with ptxas (checks inline PTX)");
+    const all_kernels_step = b.step("test-all-kernels", "Compile and assemble every registered model's kernels (including Inkling)");
     const has_ptxas = b.findProgram(.{ .names = &.{"ptxas"} }) != null;
     // What a harness embeds: cubins assembled here, or PTX for the driver to
     // JIT at every first load (architecture.md section 8, choice 8).
@@ -93,18 +98,29 @@ pub fn build(b: *std.Build) void {
     // keeps its `.loc` directives. Such PTX is not what a harness embeds, and
     // `ptxas` only takes it once its debug sections are cut off.
     const kernel_lines = b.option(bool, "kernel-lines", "Keep source line directives in the kernels' PTX (for `zig build ptx`, read by tools/kernels.py)") orelse false;
-    const KernelSet = struct { name: []const u8, parts: u32 };
+    const KernelSet = struct { name: []const u8, parts: u32, alias: ?[]const u8 = null };
     const kernel_sets = [_]KernelSet{
         .{ .name = "toy", .parts = 1 },
         .{ .name = "expert_probe", .parts = 1 },
         .{ .name = "inkling_first_layer", .parts = 1 },
-        .{ .name = "inkling2_mini", .parts = 8 },
+        .{ .name = "inkling2_mini", .parts = 8, .alias = "inkling" },
     };
     var ptx_of: [kernel_sets.len]std.Build.LazyPath = undefined;
     var images_of: [kernel_sets.len][]const std.Build.LazyPath = undefined;
-    var kernel_objects: [16]*std.Build.Step.Compile = undefined;
-    var kernel_object_count: usize = 0;
+    var selected_found = false;
+    var selected_kernel_objects: [16]*std.Build.Step.Compile = undefined;
+    var selected_kernel_count: usize = 0;
     for (kernel_sets, 0..) |set, idx| {
+        const is_selected = std.mem.eql(u8, set.name, target_model);
+        if (is_selected) selected_found = true;
+        const set_ptx_step = b.step(b.fmt("ptx-{s}", .{set.name}), b.fmt("Install {s} PTX in zig-out/", .{set.name}));
+        const set_sass_step = b.step(b.fmt("sass-{s}", .{set.name}), b.fmt("Assemble {s} PTX and install SASS listings", .{set.name}));
+        const set_assemble_step = b.step(b.fmt("assemble-{s}", .{set.name}), b.fmt("Assemble {s} PTX with ptxas", .{set.name}));
+        if (set.alias) |alias| {
+            b.step(b.fmt("ptx-{s}", .{alias}), b.fmt("Install {s} PTX in zig-out/", .{set.name})).dependOn(set_ptx_step);
+            b.step(b.fmt("sass-{s}", .{alias}), b.fmt("Assemble {s} PTX and install SASS listings", .{set.name})).dependOn(set_sass_step);
+            b.step(b.fmt("assemble-{s}", .{alias}), b.fmt("Assemble {s} PTX with ptxas", .{set.name})).dependOn(set_assemble_step);
+        }
         const images = b.allocator.alloc(std.Build.LazyPath, set.parts) catch @panic("OOM");
         for (0..set.parts) |part| {
             const name = if (set.parts == 1) b.fmt("kernels_{s}", .{set.name}) else b.fmt("kernels_{s}_{d}", .{ set.name, part });
@@ -125,9 +141,13 @@ pub fn build(b: *std.Build) void {
             // The NVPTX backend only emits assembly; the "object" is never produced.
             const set_ptx = kernels.getEmittedAsm();
             if (part == 0) ptx_of[idx] = set_ptx;
-            kernel_objects[kernel_object_count] = kernels;
-            kernel_object_count += 1;
-            ptx_step.dependOn(&b.addInstallFile(set_ptx, b.fmt("{s}.ptx", .{name})).step);
+            all_kernels_step.dependOn(&kernels.step);
+            if (is_selected) {
+                selected_kernel_objects[selected_kernel_count] = kernels;
+                selected_kernel_count += 1;
+            }
+            const install_ptx = b.addInstallFile(set_ptx, b.fmt("{s}.ptx", .{name}));
+            set_ptx_step.dependOn(&install_ptx.step);
 
             // Offline assembly with the toolkit's ptxas: what a harness
             // embeds when `use_cubin`, and what the SASS listings show.
@@ -135,16 +155,23 @@ pub fn build(b: *std.Build) void {
             ptxas.addFileArg(set_ptx);
             ptxas.addArg("-o");
             const cubin = ptxas.addOutputFileArg(b.fmt("{s}.cubin", .{name}));
-            assemble_step.dependOn(&ptxas.step);
+            set_assemble_step.dependOn(&ptxas.step);
+            if (has_ptxas) all_kernels_step.dependOn(&ptxas.step);
             const cuobjdump = b.addSystemCommand(&.{ "cuobjdump", "-sass" });
             cuobjdump.addFileArg(cubin);
             const sass = cuobjdump.captureStdOut(.{});
-            sass_step.dependOn(&b.addInstallFile(cubin, b.fmt("{s}.cubin", .{name})).step);
-            sass_step.dependOn(&b.addInstallFile(sass, b.fmt("{s}.sass", .{name})).step);
+            set_sass_step.dependOn(&b.addInstallFile(cubin, b.fmt("{s}.cubin", .{name})).step);
+            set_sass_step.dependOn(&b.addInstallFile(sass, b.fmt("{s}.sass", .{name})).step);
             images[part] = if (use_cubin) cubin else set_ptx;
+        }
+        if (is_selected) {
+            ptx_step.dependOn(set_ptx_step);
+            sass_step.dependOn(set_sass_step);
+            assemble_step.dependOn(set_assemble_step);
         }
         images_of[idx] = images;
     }
+    if (!selected_found) std.debug.panic("unknown -Dtarget-model='{s}' (expected one of: toy, expert_probe, inkling_first_layer, inkling2_mini)", .{target_model});
     const ptx_toy = ptx_of[0];
     const ptx_expert_probe = ptx_of[1];
     const images_first_layer = images_of[2];
@@ -204,14 +231,16 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("validate", validate_mod);
     lib_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx_toy });
 
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "neutrino", .module = lib_mod }},
+    });
+    exe_mod.addOptions("build_options", build_options);
     const exe = b.addExecutable(.{
         .name = "neutrino",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "neutrino", .module = lib_mod }},
-        }),
+        .root_module = exe_mod,
     });
     b.installArtifact(exe);
 
@@ -263,10 +292,10 @@ pub fn build(b: *std.Build) void {
         b.step(b.fmt("test-{s}", .{h.name}), b.fmt("Run the {s} unit tests", .{h.name})).dependOn(&run.step);
         test_step.dependOn(&run.step);
     }
-    // Compiling the kernels is part of the CPU tests: a kernel that no longer
-    // builds must block a commit. So is assembling them where the toolkit is
-    // installed: inline PTX is only checked by ptxas.
-    for (kernel_objects[0..kernel_object_count]) |kernels| test_step.dependOn(&kernels.step);
+    // Compiling the selected target's kernels is part of `zig build test`: a
+    // kernel that no longer builds must block a commit. Use `test-all-kernels`
+    // (or `-Dtarget-model=inkling2_mini`) to also compile/assemble Inkling.
+    for (selected_kernel_objects[0..selected_kernel_count]) |kernels| test_step.dependOn(&kernels.step);
     if (has_ptxas) test_step.dependOn(assemble_step);
 
     // `test-gpu` runs on the card. Machine safety (AGENTS.md) applies.
@@ -339,9 +368,9 @@ pub fn build(b: *std.Build) void {
     ref_mod.addOptions("ref_options", ref_options);
     ref_mod.addAnonymousImport("kernels_ptx", .{ .root_source_file = ptx_expert_probe });
     const ref_test = b.addTest(.{ .name = "ref-experts", .root_module = ref_mod });
-    const test_ref_step = b.step("test-ref", "Run tests against the real weights and the reference dumps (GPU)");
+    const test_ref_step = b.step("test-ref", "Run Inkling tests against the real weights and the reference dumps (GPU)");
     test_ref_step.dependOn(&b.addRunArtifact(ref_test).step);
-    test_step.dependOn(&ref_test.step);
+    if (std.mem.eql(u8, target_model, "inkling2_mini")) test_step.dependOn(&ref_test.step);
 
     // The same harness on the first layer (quick) and on the whole model
     // (17 GiB of weights, minutes of CPU twin).
@@ -394,11 +423,9 @@ pub fn build(b: *std.Build) void {
         harness_run.has_side_effects = true;
         b.step(harness.step, harness.about).dependOn(&harness_run.step);
         if (harness.in_test_ref) test_ref_step.dependOn(&harness_run.step);
-        // The unit tests keep the harness compiling, on the first layer
-        // only: with the CPU twin of the whole model it is 4 minutes of code
-        // generation (2026-11-23), on every commit that touches a kernel.
-        // The kernels of the whole model are still compiled and assembled.
-        if (harness.in_test_ref) test_step.dependOn(&harness_test.step);
+        // Keep the Inkling first-layer harness compiling when Inkling is the
+        // selected target (building it triggers Inkling's cubin/PTX).
+        if (harness.in_test_ref and std.mem.eql(u8, target_model, "inkling2_mini")) test_step.dependOn(&harness_test.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

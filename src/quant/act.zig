@@ -52,6 +52,11 @@ pub const Order = enum {
 /// Rounding is "add a half towards the sign, then truncate": plain IEEE
 /// operations with the same result on the host and on the device.
 pub inline fn quantizeSub(comptime order: Order, x: anytype, out: anytype, scale: anytype, sum: anytype) void {
+    // On the host twin (ReleaseSafe), stop on the first NaN/Inf rather than
+    // silently quantising it to zero and hiding it behind finite matmuls.
+    if (!on_device) {
+        inline for (0..sub_elems) |idx| std.debug.assert(std.math.isFinite(x[idx]));
+    }
     var most: f32 = 0;
     inline for (0..sub_elems) |idx| most = @max(most, @abs(x[idx]));
     // Also taken for a sub-block of NaNs: `@max` ignores them.

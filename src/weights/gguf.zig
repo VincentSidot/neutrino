@@ -512,7 +512,7 @@ const Parser = struct {
             .uint32 => |raw| raw,
             else => return error.InvalidAlignment,
         } else default_alignment;
-        if (!std.math.isPowerOfTwo(alignment)) return error.InvalidAlignment;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidAlignment;
 
         const tensors = try self.readTensorInfos(gpa, tensor_count);
 

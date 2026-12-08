@@ -29,7 +29,7 @@ pub fn diff(reference: []const f32, actual: []const f32) Diff {
     var dot: f64 = 0;
     var non_finite: usize = 0;
     for (reference, actual, 0..) |ref_value, act_value, index| {
-        if (!std.math.isFinite(act_value)) {
+        if (!std.math.isFinite(ref_value) or !std.math.isFinite(act_value)) {
             non_finite += 1;
             continue;
         }
@@ -45,6 +45,16 @@ pub fn diff(reference: []const f32, actual: []const f32) Diff {
         act_sq += have * have;
         dot += want * have;
     }
+    if (non_finite != 0) {
+        return .{
+            .count = reference.len,
+            .max_abs = std.math.nan(f64),
+            .max_abs_index = max_abs_index,
+            .rel_rms = std.math.nan(f64),
+            .cosine = std.math.nan(f64),
+            .non_finite = non_finite,
+        };
+    }
     const norms = @sqrt(ref_sq) * @sqrt(act_sq);
     return .{
         .count = reference.len,
@@ -52,7 +62,7 @@ pub fn diff(reference: []const f32, actual: []const f32) Diff {
         .max_abs_index = max_abs_index,
         .rel_rms = if (ref_sq == 0) (if (err_sq == 0) 0 else std.math.inf(f64)) else @sqrt(err_sq / ref_sq),
         .cosine = if (norms == 0) (if (ref_sq == act_sq) 1 else 0) else dot / norms,
-        .non_finite = non_finite,
+        .non_finite = 0,
     };
 }
 
@@ -67,10 +77,12 @@ pub const LogitsDiff = struct {
     ref_top_prob: f64,
     /// Largest absolute difference between the logits themselves.
     max_abs: f64,
+    /// Non-finite elements in either logit vector.
+    non_finite: usize = 0,
 
-    /// Both pick the same token greedily.
+    /// Both pick the same token greedily, with all logits finite.
     pub fn sameTop(self: LogitsDiff) bool {
-        return self.ref_top == self.act_top;
+        return self.non_finite == 0 and self.ref_top == self.act_top;
     }
 };
 
@@ -92,8 +104,22 @@ fn normalise(logits: []const f32) Normalised {
 /// Compares two logit vectors over the same vocabulary.
 pub fn logitsDiff(reference: []const f32, actual: []const f32) LogitsDiff {
     std.debug.assert(reference.len == actual.len and reference.len != 0);
+    var non_finite: usize = 0;
+    for (reference, actual) |ref_value, act_value| {
+        if (!std.math.isFinite(ref_value) or !std.math.isFinite(act_value)) non_finite += 1;
+    }
     const ref_norm = normalise(reference);
     const act_norm = normalise(actual);
+    if (non_finite != 0) {
+        return .{
+            .kl_div = std.math.nan(f64),
+            .ref_top = ref_norm.top,
+            .act_top = act_norm.top,
+            .ref_top_prob = std.math.nan(f64),
+            .max_abs = std.math.nan(f64),
+            .non_finite = non_finite,
+        };
+    }
     var sum: f64 = 0;
     var max_abs: f64 = 0;
     for (reference, actual) |ref_value, act_value| {
@@ -102,13 +128,16 @@ pub fn logitsDiff(reference: []const f32, actual: []const f32) LogitsDiff {
         sum += @exp(ref_log) * (ref_log - act_log);
         max_abs = @max(max_abs, @abs(@as(f64, ref_value) - @as(f64, act_value)));
     }
+    // Rounding can leave a tiny negative number where the true KL is 0;
+    // keep NaN/Inf untouched (`@max(NaN, 0)` would return 0).
+    const kl_div = if (std.math.isFinite(sum)) @max(sum, 0) else std.math.nan(f64);
     return .{
-        // Rounding can leave a tiny negative number where the true KL is 0.
-        .kl_div = @max(sum, 0),
+        .kl_div = kl_div,
         .ref_top = ref_norm.top,
         .act_top = act_norm.top,
         .ref_top_prob = @exp(-ref_norm.log_sum),
         .max_abs = max_abs,
+        .non_finite = 0,
     };
 }
 
@@ -134,6 +163,9 @@ test "diff: identical, scaled, orthogonal, zero" {
 
     const bad = diff(&base, &[_]f32{ 1, std.math.nan(f32), 3, std.math.inf(f32) });
     try std.testing.expectEqual(@as(usize, 2), bad.non_finite);
+    try std.testing.expect(std.math.isNan(bad.rel_rms));
+    try std.testing.expect(std.math.isNan(bad.cosine));
+    try std.testing.expect(std.math.isNan(bad.max_abs));
 }
 
 test "logitsDiff: KL against a hand computation, and invariance to a shift" {
@@ -153,4 +185,14 @@ test "logitsDiff: KL against a hand computation, and invariance to a shift" {
     try std.testing.expectApproxEqAbs(@as(f64, 0), logitsDiff(&ref, &shifted).kl_div, 1e-6);
     // Large logits must not overflow.
     try std.testing.expect(std.math.isFinite(logitsDiff(&[_]f32{ 3e4, -3e4 }, &[_]f32{ -3e4, 3e4 }).kl_div));
+
+    // A NaN or infinity must never read as zero KL or a top-1 match.
+    const nan_act = logitsDiff(&ref, &[_]f32{ 0, std.math.nan(f32) });
+    try std.testing.expectEqual(@as(usize, 1), nan_act.non_finite);
+    try std.testing.expect(std.math.isNan(nan_act.kl_div));
+    try std.testing.expect(!nan_act.sameTop());
+    const inf_ref = logitsDiff(&[_]f32{ std.math.inf(f32), 0 }, &act);
+    try std.testing.expectEqual(@as(usize, 1), inf_ref.non_finite);
+    try std.testing.expect(std.math.isNan(inf_ref.kl_div));
+    try std.testing.expect(!inf_ref.sameTop());
 }

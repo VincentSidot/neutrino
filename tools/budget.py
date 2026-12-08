@@ -61,9 +61,7 @@ def row_bytes(fmt, elems):
         return elems + elems // 32 * 2
     if fmt == "q6_k":
         return elems + elems // 16 * 4
-    if fmt == "iq4_xs":
-        return elems + elems // 32 * 4
-    if fmt in ("q4_k", "q5_k"):
+    if fmt == "q5_k":
         return elems + elems // 32 * 8
     return None
 

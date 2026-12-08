@@ -51,10 +51,30 @@ MODEL = os.path.expanduser("~/.local/share/llamacpp-models/inkling-2-mini-UD-IQ4
 PROFILE = "src/models/profiles/inkling2_mini_ud_iq4_xs.zon"
 
 
-def sample():
-    out = subprocess.run(QUERY, capture_output=True, text=True).stdout.strip().splitlines()[0]
-    used, temp, clock, util = (float(x) for x in out.split(","))
+def sample(timeout=10):
+    res = subprocess.run(QUERY, capture_output=True, text=True, timeout=timeout, check=True)
+    lines = res.stdout.strip().splitlines()
+    if not lines:
+        raise RuntimeError("nvidia-smi returned no output")
+    used, temp, clock, util = (float(x) for x in lines[0].split(","))
     return used, temp, clock, util
+
+
+def kill_group(process):
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
 
 
 def guarded(log, command, timeout, idle_limit, env=None):
@@ -69,24 +89,30 @@ def guarded(log, command, timeout, idle_limit, env=None):
         process = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, start_new_session=True, env=env)
         start = time.time()
         killed = None
-        while process.poll() is None:
-            now = sample()
-            samples.append(now)
-            gpu.write(", ".join(f"{v:g}" for v in now) + "\n")
-            gpu.flush()
-            if now[0] > LIMIT_MIB:
-                killed = f"WATCHDOG: {now[0]:.0f} MiB on the card"
-            elif time.time() - start > timeout:
-                killed = f"TIMEOUT: {timeout} s"
-            if killed:
-                os.killpg(process.pid, signal.SIGTERM)
+        try:
+            while process.poll() is None:
                 try:
-                    process.wait(10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                out.write(killed + "\n")
-                break
-            time.sleep(1)
+                    now = sample()
+                except Exception as exc:
+                    killed = f"WATCHDOG: nvidia-smi failed ({exc})"
+                    kill_group(process)
+                    out.write(killed + "\n")
+                    break
+                samples.append(now)
+                gpu.write(", ".join(f"{v:g}" for v in now) + "\n")
+                gpu.flush()
+                if now[0] > LIMIT_MIB:
+                    killed = f"WATCHDOG: {now[0]:.0f} MiB on the card"
+                elif time.time() - start > timeout:
+                    killed = f"TIMEOUT: {timeout} s"
+                if killed:
+                    kill_group(process)
+                    out.write(killed + "\n")
+                    break
+                time.sleep(1)
+        finally:
+            if process.poll() is None:
+                kill_group(process)
         code = process.wait()
     # "Loaded": the samples where the run held the card.
     loaded = [s for s in samples if s[0] > idle + 4096]
@@ -155,7 +181,7 @@ def cmd_build(args):
     listing = os.path.join(args.dir, f"kernels_{args.tag}.txt")
     with open(listing, "w") as out:
         # With the binary's own build options: some of them shape the plan (-Dpack).
-        subprocess.run(["zig", "build", "run"] + args.options + ["--", "kernels"], stdout=out, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(["zig", "build", "run", "-Dtarget-model=inkling2_mini"] + args.options + ["--", "kernels"], stdout=out, stderr=subprocess.DEVNULL, check=True)
     print(f"{binary}  (kernels: {listing})")
     for line in grep(log, r"decode of the prompt|fingerprint:|fused plan:|logits over|edge positions|perplexity over|CPU twin|GPU ops against"):
         print(line)

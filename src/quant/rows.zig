@@ -17,6 +17,8 @@
 const std = @import("std");
 const act = @import("act.zig");
 const group = @import("group.zig");
+const iq4 = @import("iq4.zig");
+const k_quants = @import("k_quants.zig");
 const quant = @import("root.zig");
 
 /// Lanes that share one row.
@@ -162,6 +164,58 @@ pub inline fn dotRow(comptime layout: quant.DeviceLayout, row: anytype, comptime
     var parts: [row_lanes]f32 = undefined;
     for (&parts, 0..) |*part, member| part.* = rowPart(layout, row, elems, acts, act_scales, act_sums, @intCast(member));
     return group.sum(row_lanes, &parts);
+}
+
+/// Loaded row share for any format that takes a `.natural` 16-bit operand
+/// (native compact `iq4_xs`/`q4_k`, or the 8-bit `DeviceLayout` rows).
+pub fn FormatShare(comptime format: quant.Format, comptime elems: u32) type {
+    return switch (format) {
+        .iq4_xs => iq4.RowShareXs(elems),
+        .q4_k => k_quants.RowShareQ4(elems),
+        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => RowShare(elems),
+        .f32, .f16, .bf16, .nvfp4 => @compileError("no .natural row kernel for " ++ @tagName(format)),
+    };
+}
+
+/// Dispatches `rowPart` for any `.natural`-order quantised weight format:
+/// native compact kernels for `iq4_xs` and `q4_k`, 8-bit layouts otherwise.
+pub inline fn formatRowPart(comptime format: quant.Format, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
+    return switch (format) {
+        .iq4_xs => iq4.rowPartXs(row, elems, acts, act_scales, member),
+        .q4_k => k_quants.rowPartQ4(row, elems, acts, act_scales, act_sums, member),
+        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => rowPart(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums, member),
+        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+    };
+}
+
+/// Dispatches `rowLoad` for any `.natural`-order quantised weight format.
+pub inline fn formatRowLoad(comptime format: quant.Format, row: anytype, comptime elems: u32, member: u32) FormatShare(format, elems) {
+    return switch (format) {
+        .iq4_xs => iq4.rowLoadXs(row, elems, member),
+        .q4_k => k_quants.rowLoadQ4(row, elems, member),
+        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => rowLoad(comptime format.deviceLayout(), row, elems, member),
+        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+    };
+}
+
+/// Dispatches `rowUse` for any `.natural`-order quantised weight format.
+pub inline fn formatRowUse(comptime format: quant.Format, row: anytype, comptime elems: u32, share: FormatShare(format, elems), acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
+    return switch (format) {
+        .iq4_xs => iq4.rowUseXs(elems, share, acts, act_scales, member),
+        .q4_k => k_quants.rowUseQ4(elems, share, acts, act_scales, act_sums, member),
+        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => rowUse(comptime format.deviceLayout(), row, elems, share, acts, act_scales, act_sums, member),
+        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+    };
+}
+
+/// Dispatches `dotRow` for any `.natural`-order quantised weight format.
+pub inline fn formatDotRow(comptime format: quant.Format, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype) f32 {
+    return switch (format) {
+        .iq4_xs => iq4.dotRowXs(row, elems, acts, act_scales),
+        .q4_k => k_quants.dotRowQ4(row, elems, acts, act_scales, act_sums),
+        .q8_0, .q5_0, .iq4_nl, .q6_k, .q5_k => dotRow(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums),
+        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+    };
 }
 
 const testing = std.testing;

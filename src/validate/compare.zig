@@ -114,9 +114,9 @@ pub fn tensors(arena: std.mem.Allocator, reference: *const dump.Dump, other: *co
         tap.count += 1;
         tap.sum_rel_rms += result.rel_rms;
         tap.non_finite += result.non_finite;
-        tap.worst_max_abs = @max(tap.worst_max_abs, result.max_abs);
-        tap.worst_cosine = @min(tap.worst_cosine, result.cosine);
-        if (result.rel_rms >= tap.worst_rel_rms) {
+        tap.worst_max_abs = if (std.math.isNan(tap.worst_max_abs) or std.math.isNan(result.max_abs)) std.math.nan(f64) else @max(tap.worst_max_abs, result.max_abs);
+        tap.worst_cosine = if (std.math.isNan(tap.worst_cosine) or std.math.isNan(result.cosine)) std.math.nan(f64) else @min(tap.worst_cosine, result.cosine);
+        if (std.math.isNan(result.rel_rms) or (!std.math.isNan(tap.worst_rel_rms) and result.rel_rms >= tap.worst_rel_rms)) {
             tap.worst_rel_rms = result.rel_rms;
             tap.worst_position = ref_tensor.position;
             tap.worst_slot = ref_tensor.slot;
@@ -169,8 +169,8 @@ pub fn logits(reference: *const dump.Dump, other: *const dump.Dump) LogitsReport
         report.positions += 1;
         sum_kl += result.kl_div;
         report.same_top += @intFromBool(result.sameTop());
-        report.max_abs = @max(report.max_abs, result.max_abs);
-        if (result.kl_div >= report.max_kl) {
+        report.max_abs = if (std.math.isNan(report.max_abs) or std.math.isNan(result.max_abs)) std.math.nan(f64) else @max(report.max_abs, result.max_abs);
+        if (std.math.isNan(result.kl_div) or (!std.math.isNan(report.max_kl) and result.kl_div >= report.max_kl)) {
             report.max_kl = result.kl_div;
             report.max_kl_position = position;
         }

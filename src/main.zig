@@ -2,10 +2,11 @@
 
 const std = @import("std");
 const neutrino = @import("neutrino");
+const build_options = @import("build_options");
 
 const model = neutrino.model;
 const quant = neutrino.quant;
-const inkling = neutrino.models.inkling2_mini;
+const target = neutrino.models.ByName(build_options.target_model);
 
 /// Memory bandwidth of the RTX 3090 in bytes per second (AGENTS.md).
 const bandwidth = 936e9;
@@ -38,19 +39,23 @@ pub fn main(init: std.process.Init) Error!void {
         try compareDumps(init.gpa, init.io, out, args[2], args[3]);
     } else if (args.len == 2 and std.mem.eql(u8, args[1], "kernels")) {
         try kernelList(out);
+    } else if (args.len == 2 and std.mem.eql(u8, args[1], "models")) {
+        try out.print("selected target: {s}\navailable targets:", .{build_options.target_model});
+        inline for (neutrino.models.target_names) |name| try out.print(" {s}", .{name});
+        try out.writeAll("\nbuild with -Dtarget-model=<name> to switch\n");
     } else {
-        try out.writeAll("usage: neutrino budget | measure | kernels | compare <reference dump dir> <other dump dir>\n");
+        try out.writeAll("usage: neutrino budget | measure | kernels | models | compare <reference dump dir> <other dump dir>\n");
     }
     try out.flush();
 }
 
-/// Prints the kernels of the model: exported symbol, operation, geometry.
-/// It is the way from an operation of a profile to its SASS
-/// (`zig build sass`, then the symbol in `zig-out/kernels_inkling2_mini.sass`).
+/// Prints the kernels of the selected model: exported symbol, operation,
+/// geometry. It is the way from an operation of a profile to its SASS
+/// (`zig build sass`, then the symbol in `zig-out/kernels_<model>*.sass`).
 fn kernelList(out: *std.Io.Writer) std.Io.Writer.Error!void {
     @setEvalBranchQuota(10_000_000);
     try out.writeAll("symbol                      variant  operation                    lanes  width  scratch\n");
-    inline for (inkling.layout.kernels) |kernel| {
+    inline for (target.layout.kernels) |kernel| {
         try out.print("{s:<28} {d:>6}  {s:<28} {d:>5} {d:>6} {d:>8}\n", .{
             kernel.name, kernel.variant, kernel.phase.name, kernel.phase.lanes, kernel.phase.width, kernel.phase.scratch_bytes,
         });
@@ -60,10 +65,10 @@ fn kernelList(out: *std.Io.Writer) std.Io.Writer.Error!void {
 /// Prints what the bound model costs: VRAM for worst cases, and bytes read per
 /// token with the decode ceiling they imply. Everything is a comptime constant.
 fn budgetReport(out: *std.Io.Writer) std.Io.Writer.Error!void {
-    const bound = inkling.bound;
+    const bound = target.bound;
     const gib = 1024.0 * 1024.0 * 1024.0;
 
-    try out.print("{s} on {s}\n", .{ inkling.desc.name, inkling.profile.file });
+    try out.print("{s} on {s}\n", .{ target.desc.name, target.profile.file });
     try out.print("  {d} visits, {d} code variants, weights {d:.2} GiB in the file, {d:.2} GiB on the device\n\n", .{
         bound.visits.len, bound.variant_count, asFloat(bound.weight_bytes) / gib, asFloat(bound.arena_bytes) / gib,
     });

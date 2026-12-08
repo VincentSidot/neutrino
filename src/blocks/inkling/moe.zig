@@ -19,89 +19,8 @@ const std = @import("std");
 const quant = @import("quant");
 const model = @import("model");
 const desc = model.desc;
+const prim = @import("../prim.zig");
 const family = @import("root.zig");
-
-/// Bytes of scratch memory a staged operand of `subs` sub-blocks takes: its
-/// words, then its scales, then its sums.
-pub fn stagedBytes(comptime subs: u32) u32 {
-    return subs * (quant.act.words + 2) * 4;
-}
-
-/// Each lane of a CTA copies its share of a quantised operand to the CTA's
-/// scratch memory: `subs` sub-blocks of words, then their scales, then their
-/// sums. The rows of the CTA then read it there. Read from global memory,
-/// the operand is the same few kilobytes for every row, each lane at its own
-/// place: 32 cache lines for one load of a warp, and 9 of the 14 loads a
-/// thread makes per 16 weights of a dense row (SASS, architecture.md
-/// section 21).
-///
-/// The three parts are contiguous in the scratch memory and are copied as
-/// one list of 16-byte pieces, one load and one store each. A CTA of the
-/// staged products has more lanes than the operand has pieces, so a lane
-/// makes one trip to global memory at most; word by word, a lane stored each
-/// word before it loaded the next, up to five trips one after the other.
-pub inline fn stageOperand(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
-    stageOperandAt(x, 0, words, scales, sums, subs);
-}
-
-/// `stageOperand` from byte `at` of the scratch memory: a CTA that works for
-/// several token rows stages their operands one behind the other.
-pub inline fn stageOperandAt(x: anytype, comptime at: usize, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
-    const act_words = quant.act.words;
-    // Registers start on a multiple of 256 bytes and their entries are whole
-    // pieces when the sub-blocks come by four.
-    comptime std.debug.assert(subs % 4 == 0 and act_words % 4 == 0);
-    const space = comptime @typeInfo(@TypeOf(words)).pointer.attrs.@"addrspace" orelse .generic;
-    const Piece = @Vector(4, u32);
-    const word_pieces = subs * act_words / 4;
-    const scale_pieces = subs / 4;
-    const staged = x.staged(Piece, at);
-    var index = x.lane;
-    while (index < word_pieces + 2 * scale_pieces) : (index += x.lanes) {
-        const address = if (index < word_pieces)
-            @intFromPtr(words) + @as(usize, index) * @sizeOf(Piece)
-        else if (index < word_pieces + scale_pieces)
-            @intFromPtr(scales) + @as(usize, index - word_pieces) * @sizeOf(Piece)
-        else
-            @intFromPtr(sums) + @as(usize, index - word_pieces - scale_pieces) * @sizeOf(Piece);
-        const piece: *align(16) addrspace(space) const Piece = @ptrFromInt(address);
-        staged[index] = piece.*;
-    }
-}
-
-/// `stageOperand` for the `count` operands of a step of several token rows,
-/// one behind the other in the scratch memory (`bytes` apart): a lane loads
-/// its piece of every operand before it stores any. One after the other,
-/// each operand was a trip to memory of its own for the lane, the load of
-/// the next one issued when the store of the one before had its value (SASS
-/// of the four-sum `attn_dense`, architecture.md section 43). The operands
-/// of rows the step does not have are copied too: they are in the
-/// registers, the rows' products do not read them, and a test in front of
-/// each load would put the trips back one behind the other.
-pub inline fn stageOperands(x: anytype, comptime count: u32, comptime bytes: usize, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
-    const act_words = quant.act.words;
-    comptime std.debug.assert(subs % 4 == 0 and act_words % 4 == 0);
-    const space = comptime @typeInfo(@TypeOf(words[0])).pointer.attrs.@"addrspace" orelse .generic;
-    const Piece = @Vector(4, u32);
-    const word_pieces = subs * act_words / 4;
-    const scale_pieces = subs / 4;
-    var index = x.lane;
-    while (index < word_pieces + 2 * scale_pieces) : (index += x.lanes) {
-        var pieces: [count]Piece = undefined;
-        inline for (0..count) |which| {
-            const address = if (index < word_pieces)
-                @intFromPtr(words[which]) + @as(usize, index) * @sizeOf(Piece)
-            else if (index < word_pieces + scale_pieces)
-                @intFromPtr(scales[which]) + @as(usize, index - word_pieces) * @sizeOf(Piece)
-            else
-                @intFromPtr(sums[which]) + @as(usize, index - word_pieces - scale_pieces) * @sizeOf(Piece);
-            const piece: *align(16) addrspace(space) const Piece = @ptrFromInt(address);
-            pieces[which] = piece.*;
-        }
-        quant.float.loadsIssued();
-        inline for (0..count) |which| x.staged(Piece, which * bytes)[index] = pieces[which];
-    }
-}
 
 /// Formats the expert kernels are planned for: NVFP4 as shipped, and what the
 /// GGUF requantises the last layers to.
@@ -266,10 +185,8 @@ pub fn Experts(comptime dims: family.Dims) type {
                 const words: [*]align(4) addrspace(space) const u32 = @ptrCast(@alignCast(weights + row * comptime format.bytesFor(inputs)));
                 return if (member) |lane| quant.nvfp4.rowPart(words, acts, act_scales, inputs / sub, lane) else quant.nvfp4.dotRow(words, acts, act_scales, inputs / sub);
             }
-            const layout = comptime format.deviceLayout();
-            if (layout == .verbatim) @compileError("no expert kernel for " ++ @tagName(format));
-            const bytes = weights + row * comptime layout.rowBytes(inputs);
-            return if (member) |lane| quant.rows.rowPart(layout, bytes, inputs, acts, act_scales, act_sums, lane) else quant.rows.dotRow(layout, bytes, inputs, acts, act_scales, act_sums);
+            const bytes = weights + row * comptime format.deviceBytes(inputs, 1);
+            return if (member) |lane| quant.rows.formatRowPart(format, bytes, inputs, acts, act_scales, act_sums, lane) else quant.rows.formatDotRow(format, bytes, inputs, acts, act_scales, act_sums);
         }
 
         const Row = struct { token: u32, pick: u32, row: u32 };
@@ -317,9 +234,9 @@ pub fn Experts(comptime dims: family.Dims) type {
 
         // ---- level 1 -------------------------------------------------------
 
-        /// Each lane copies its share of a quantised operand (`stageOperand`).
+        /// Each lane copies its share of a quantised operand (`prim.stageOperand`).
         inline fn stage(x: anytype, words: anytype, scales: anytype, sums: anytype, comptime subs: u32) void {
-            stageOperand(x, words, scales, sums, subs);
+            prim.stageOperand(x, words, scales, sums, subs);
         }
 
         fn stageGateUp(x: anytype, b: anytype, first: u32) void {

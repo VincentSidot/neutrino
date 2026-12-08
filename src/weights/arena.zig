@@ -46,3 +46,26 @@ pub fn read(io: std.Io, file: std.Io.File, data_offset: u64, placements: []const
         }
     }
 }
+
+/// Reads one `Q6_K` matrix from `file` at byte offset `start` (`rows` rows of
+/// `row_elems` elements) and requantizes it row by row into coalesced SoA
+/// `Q4_K` device layout in `dest` (e.g. a full-vocab `Q4_K` MTP draft LM head).
+pub fn requantQ6ToSoaQ4(io: std.Io, file: std.Io.File, start: u64, dest: []u8, row_elems: usize, rows: u64, scratch: []u8) ReadError!void {
+    const file_row: usize = @intCast(quant.Format.q6_k.bytesFor(row_elems));
+    const device_row: usize = @intCast(quant.Format.q4_k.deviceBytes(row_elems, 1));
+    std.debug.assert(dest.len == rows * device_row and row_elems <= 4096);
+    const per_read = scratch.len / file_row;
+    std.debug.assert(per_read != 0);
+    var f32_buf: [4096]f32 = undefined;
+    var row: u64 = 0;
+    while (row < rows) {
+        const count = @min(per_read, rows - row);
+        const chunk = scratch[0 .. count * file_row];
+        if (try file.readPositionalAll(io, chunk, start + row * file_row) != chunk.len) return error.Truncated;
+        for (0..count) |idx| {
+            quant.q6_k.dequantize(chunk[idx * file_row ..][0..file_row], f32_buf[0..row_elems]);
+            quant.k_quants.quantizeRowToSoaQ4(f32_buf[0..row_elems], dest[(row + idx) * device_row ..][0..device_row]);
+        }
+        row += count;
+    }
+}

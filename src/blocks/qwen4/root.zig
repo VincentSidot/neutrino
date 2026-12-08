@@ -305,14 +305,15 @@ pub fn MtpPrep(comptime dims: Dims) type {
     };
 }
 
-/// MTP (`blk.40`) output head: `nextn.hc_head_*` mixer followed by shared
-/// `output.weight` projection and on-device argmax (`top1`).
-pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32) type {
+/// MTP (`blk.40`) output head: `nextn.hc_head_*` mixer followed by shared or
+/// requantized `output.weight` projection over `draft_vocab` rows and on-device
+/// argmax (`top1`).
+pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32, comptime draft_vocab: u32) type {
     const hc_dim = dims.hcDim();
     return struct {
         /// Block kind, for diagnostics.
         pub const kind = "qwen4.MtpHead";
-        /// Weights (`output.weight` is shared with the backbone).
+        /// Weights (`output.weight` is shared with the backbone or requantized).
         pub const tensors: []const desc.TensorSlot = &.{
             vec("output_hc_norm", "blk.{l}.nextn.hc_head_norm.weight", &.{hc_dim}),
             mat("output_hc_down", "blk.{l}.nextn.hc_head_down.weight", &.{ hc_dim, dims.hc_low_rank }),
@@ -324,8 +325,8 @@ pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32) type {
         /// Registers written.
         pub const writes: []const []const u8 = &.{ "result_norm", "logits", "top1" };
         /// Level 0.
-        pub const ops: []const desc.Phase = layer.HeadOps(dims, max_rows).list;
+        pub const ops: []const desc.Phase = layer.HeadOpsVocab(dims, max_rows, draft_vocab).list;
         /// Level 1: fused HC mixer and small operations packed in sequences.
-        pub const phases: []const desc.Phase = layer.HeadOps(dims, max_rows).fused;
+        pub const phases: []const desc.Phase = layer.HeadOpsVocab(dims, max_rows, draft_vocab).fused;
     };
 }

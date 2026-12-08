@@ -46,7 +46,7 @@ fn loadArena(gpa: std.mem.Allocator, comptime Layout: type) !?[]align(runtime.la
         else => |other| return other,
     };
     defer header.deinit();
-    try weights.verify(&header, Layout.model_bound.prof, &diag);
+    try weights.verify(&header, main_model.profile, &diag);
 
     const arena = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), Layout.weights_bytes);
     errdefer gpa.free(arena);
@@ -55,7 +55,30 @@ fn loadArena(gpa: std.mem.Allocator, comptime Layout: type) !?[]align(runtime.la
     defer file.close(io);
     const scratch = try gpa.alloc(u8, 4 << 20);
     defer gpa.free(scratch);
-    try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
+    if (Layout == mtp_layout and mtp_model.head_q4k) {
+        const src_output = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            break :blk main_model.profile.find("output.weight").?;
+        };
+        for (Layout.placements) |placed| {
+            if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
+                const dest = arena[placed.arena_offset..][0..placed.device_bytes];
+                try weights.arena.requantQ6ToSoaQ4(
+                    io,
+                    file,
+                    header.data_offset + src_output.offset,
+                    dest,
+                    @intCast(src_output.shape[0]),
+                    src_output.shape[1],
+                    scratch,
+                );
+            } else {
+                try weights.arena.read(io, file, header.data_offset, (&placed)[0..1], arena, scratch);
+            }
+        }
+    } else {
+        try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
+    }
     return arena;
 }
 
@@ -523,10 +546,12 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
 
     const mem_after_init = try cuda.memInfo();
     std.debug.print(
-        "\nqwen4_mtp loaded: main={d} MB, mtp_own={d} MB (shared token_embd+output=767 MB), card_used={d} MiB / {d} MiB\n",
+        "\nqwen4_mtp loaded: main={d} MB, mtp_own={d} MB (head_q4k={}, draft_vocab={d}), card_used={d} MiB / {d} MiB\n",
         .{
             main_layout.weights_bytes / 1_000_000,
             mtp_layout.weights_bytes / 1_000_000,
+            mtp_model.head_q4k,
+            mtp_model.draft_vocab,
             mem_after_init.used() / (1 << 20),
             mem_after_init.total / (1 << 20),
         },
@@ -559,8 +584,9 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         try cuda.memory.copyDtoD(mtp_gpu.registerPtr("mtp_h", 0), prev_h_dev, hc_row_bytes);
         try mtp_gpu.run(.ops);
         try mtp_gpu.readRegister("logits", logits_buf);
-        const ops_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(logits_buf));
-        const ops_cpu_top1 = cpuArgmax(logits_buf);
+        const active_logits = logits_buf[0..mtp_model.draft_vocab];
+        const ops_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(active_logits));
+        const ops_cpu_top1 = cpuArgmax(active_logits);
         var ops_gpu_top1: [2]u32 = undefined;
         try mtp_gpu.readInts("top1", &ops_gpu_top1);
         try testing.expectEqual(ops_cpu_top1, ops_gpu_top1[0]);
@@ -574,8 +600,8 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         try cuda.memory.copyDtoD(mtp_gpu.registerPtr("mtp_h", 0), prev_h_dev, hc_row_bytes);
         try mtp_gpu.run(.phases_graph);
         try mtp_gpu.readRegister("logits", logits_buf);
-        const phases_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(logits_buf));
-        const phases_cpu_top1 = cpuArgmax(logits_buf);
+        const phases_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(active_logits));
+        const phases_cpu_top1 = cpuArgmax(active_logits);
         var phases_gpu_top1: [2]u32 = undefined;
         try mtp_gpu.readInts("top1", &phases_gpu_top1);
         try testing.expectEqual(phases_cpu_top1, phases_gpu_top1[0]);

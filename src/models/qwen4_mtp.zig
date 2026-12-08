@@ -25,6 +25,49 @@ pub const limits = main_model.limits;
 /// Physical layer index of the MTP block in the GGUF.
 pub const mtp_layer: u32 = main_model.n_layer;
 
+/// Active vocabulary prefix size of the MTP draft LM head (`dims.vocab` unless
+/// narrowed by `-Dmtp-draft-vocab=N`).
+pub const draft_vocab: u32 = if (model.desc.mtp_draft_vocab > 0) @min(model.desc.mtp_draft_vocab, dims.vocab) else dims.vocab;
+
+/// Whether the MTP draft head requantizes `output.weight` from `Q6_K` to
+/// full-vocab SoA `Q4_K` (`-Dmtp-head-q4k=true`, +273 MiB VRAM, 0 language bias).
+pub const head_q4k: bool = model.desc.mtp_head_q4k;
+
+/// Quantisation profile used to resolve `qwen4_mtp`: identical to the backbone
+/// profile unless `head_q4k` rebinds `output.weight` to `.q4_k` (keeping only
+/// the 32 MTP-referenced tensors so comptime/LLVM IR stays minimal).
+pub const profile: model.profile.Profile = if (!head_q4k) main_model.profile else blk: {
+    @setEvalBranchQuota(100_000);
+    var count: usize = 0;
+    for (main_model.profile.tensors) |t| {
+        if (std.mem.startsWith(u8, t.name, "blk.40.") or std.mem.eql(u8, t.name, "token_embd.weight") or std.mem.eql(u8, t.name, "output.weight")) {
+            count += 1;
+        }
+    }
+    var tensors: [count]model.profile.Tensor = undefined;
+    var out_i: usize = 0;
+    for (main_model.profile.tensors) |t| {
+        if (std.mem.startsWith(u8, t.name, "blk.40.") or std.mem.eql(u8, t.name, "token_embd.weight")) {
+            tensors[out_i] = t;
+            out_i += 1;
+        } else if (std.mem.eql(u8, t.name, "output.weight")) {
+            var copy = t;
+            copy.format = .q4_k;
+            copy.bytes = copy.format.bytesFor(copy.elems());
+            tensors[out_i] = copy;
+            out_i += 1;
+        }
+    }
+    const frozen = tensors;
+    break :blk .{
+        .arch = main_model.profile.arch,
+        .file = main_model.profile.file,
+        .header_sha256 = main_model.profile.header_sha256,
+        .data_offset = main_model.profile.data_offset,
+        .tensors = &frozen,
+    };
+};
+
 fn mtpPrep(_: u32, _: u32) model.desc.Block {
     return .of(qwen4.MtpPrep(dims));
 }
@@ -42,8 +85,8 @@ fn mtpLayer(_: u32, _: u32) model.desc.Block {
 fn mtpHead(_: u32, _: u32) model.desc.Block {
     // MtpHead only runs on 1 draft token at a time (multi-row catch-up skips
     // MtpHead via `catchup_launches`), so keep `max_rows = 1` for single-row
-    // `output.weight` speed (`478 us`).
-    return .of(qwen4.MtpHead(dims, 1));
+    // `output.weight` speed.
+    return .of(qwen4.MtpHead(dims, 1, draft_vocab));
 }
 
 /// The MTP draft model description.
@@ -59,12 +102,12 @@ pub const desc: model.Desc = .{
     },
 };
 
-/// Bound to Shard 1: only `blk.40.*` (30 tensors, ~590 MB) live in this
-/// model's own weights arena; `token_embd.weight` and `output.weight` are
-/// resolved at comptime against `qwen4_35b_a3b.layout`.
-pub const bound = model.resolve.resolve(desc, main_model.profile, .{
+/// Bound to Shard 1: `blk.40.*` (30 tensors, ~590 MB) live in this model's own
+/// weights arena; `token_embd.weight` (and `output.weight` unless `head_q4k`)
+/// are resolved at comptime against `qwen4_35b_a3b.layout`.
+pub const bound = model.resolve.resolve(desc, profile, .{
     .allow_unused = true,
-    .shared = &.{ "token_embd.weight", "output.weight" },
+    .shared = if (head_q4k) &.{"token_embd.weight"} else &.{ "token_embd.weight", "output.weight" },
 });
 
 /// Layout and plans shared by the host and the kernels.
@@ -84,13 +127,18 @@ pub const catchup_launches: usize = blk: {
 
 test "qwen4_mtp schedule: 30 own tensors (~590 MB), 2 shared tensors" {
     try std.testing.expectEqual(@as(usize, 4), layout.visit_count);
-    try std.testing.expectEqual(@as(usize, 30), bound.placements.len);
-    // All 30 blk.40 tensors are ~590 MB (< 620 MiB); shared token_embd+output excluded.
-    try std.testing.expect(layout.weights_bytes < 620 * (1 << 20));
+    const expected_own: usize = if (head_q4k) 31 else 30;
+    try std.testing.expectEqual(expected_own, bound.placements.len);
+    const max_own_bytes: u64 = if (head_q4k) 920 * (1 << 20) else 620 * (1 << 20);
+    try std.testing.expect(layout.weights_bytes < max_own_bytes);
     try std.testing.expect(catchup_launches > 0 and catchup_launches < layout.launches(.phases).len);
-    // Comptime-check that fillShared resolves token_embd.weight and output.weight against the backbone.
+    // Comptime-check that fillShared resolves shared tensors against the backbone.
     var table: [layout.visit_count]layout.Visit = undefined;
-    layout.fillShared(main_model.layout, &table, 0x1000, 0x2000_0000, 0x3000_0000);
-    try std.testing.expect(table[0].tensors[0] >= 0x2000_0000);
-    try std.testing.expect(table[3].tensors[3] >= 0x2000_0000);
+    layout.fillShared(main_model.layout, &table, 0x1000, 0x1_0000_0000, 0x2_0000_0000);
+    try std.testing.expect(table[0].tensors[0] >= 0x1_0000_0000);
+    if (!head_q4k) {
+        try std.testing.expect(table[3].tensors[3] >= 0x1_0000_0000);
+    } else {
+        try std.testing.expect(table[3].tensors[3] >= 0x1000 and table[3].tensors[3] < 0x1_0000_0000);
+    }
 }

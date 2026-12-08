@@ -4117,8 +4117,10 @@ pub fn MtpPrepOps(comptime dims: family.Dims) type {
     };
 }
 
-/// Level-0 operations of the output head (`output_hc_*` + `output.weight` + `argmax`).
-pub fn HeadOps(comptime dims: family.Dims, comptime max_rows: u32) type {
+/// Level-0 and Level-1 operations of the output head over the first `vocab`
+/// rows of `output.weight` (`vocab <= dims.vocab`, `vocab % 4 == 0`).
+pub fn HeadOpsVocab(comptime dims: family.Dims, comptime max_rows: u32, comptime vocab: u32) type {
+    comptime std.debug.assert(vocab > 0 and vocab <= dims.vocab and vocab % 4 == 0);
     const cur_op: Operand = .{ .words = "cur_q", .scales = "cur_s", .sums = "cur_n" };
     return struct {
         /// Level-0 phases of `Head`.
@@ -4126,14 +4128,19 @@ pub fn HeadOps(comptime dims: family.Dims, comptime max_rows: u32) type {
             hcMix(dims, 0, "output_hc_norm", "output_hc_down", "output_hc_up", false, "result_norm", 0, "result_norm", max_rows, false) ++
             &[_]desc.Phase{
                 quantise("head_quant", "result_norm", 0, dims.d_model, cur_op, 0),
-                gemv("result_output", "output", dims.vocab, dims.d_model, cur_op, 0, "logits", max_rows),
-            } ++ argmaxPhases(dims.vocab);
+                gemv("result_output", "output", vocab, dims.d_model, cur_op, 0, "logits", max_rows),
+            } ++ argmaxPhases(vocab);
         /// Level-1 fused phases of `Head`.
         pub const fused: []const desc.Phase = desc.pack(
             hcMixFused(dims, 0, "output_hc_norm", "output_hc_down", "output_hc_up", false, false, "result_norm", 0, "result_norm", max_rows) ++
                 &[_]desc.Phase{
-                    gemv("result_output", "output", dims.vocab, dims.d_model, cur_op, 0, "logits", max_rows),
-                } ++ argmaxPhases(dims.vocab),
+                    gemv("result_output", "output", vocab, dims.d_model, cur_op, 0, "logits", max_rows),
+                } ++ argmaxPhases(vocab),
         );
     };
+}
+
+/// Level-0 operations of the output head (`output_hc_*` + `output.weight` + `argmax`).
+pub fn HeadOps(comptime dims: family.Dims, comptime max_rows: u32) type {
+    return HeadOpsVocab(dims, max_rows, dims.vocab);
 }

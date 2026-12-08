@@ -60,6 +60,14 @@ pub const TensorSlot = struct {
 /// not, in its limits.
 pub const max_rows: u32 = @import("plan_options").max_rows;
 
+/// Optional vocabulary prefix size for the MTP draft LM head (`-Dmtp-draft-vocab`).
+/// Zero selects the model's full vocabulary.
+pub const mtp_draft_vocab: u32 = @import("plan_options").mtp_draft_vocab;
+
+/// Whether the MTP draft LM head requantizes `output.weight` to full-vocab SoA
+/// Q4_K (`-Dmtp-head-q4k`).
+pub const mtp_head_q4k: bool = @import("plan_options").mtp_head_q4k;
+
 /// Cells of a `kv_ring` when a step writes up to `rows` positions: the
 /// window, plus a cell per row. The rows of a step are written before any is
 /// read back, and none may land on a position a row of the step still sees;

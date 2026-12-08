@@ -1,7 +1,7 @@
 ---
 id: 3
 title: B: Lightweight draft LM head for blk.40 MTP (shortlist 64k or full-vocab Q4_K/Q4_0)
-status: OPEN
+status: CLOSED
 priority: medium
 area: mtp
 target: lot5-opt
@@ -25,6 +25,8 @@ Because speculative verification always runs the exact full-vocab `Q6_K` `output
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 OPEN -> IN_PROGRESS
+- 2026-12-08 IN_PROGRESS -> CLOSED: Implemented and benchmarked both lightweight MTP draft LM head options (100% lossless, REG:38 STACK:0 LOCAL:0): (1) -Dmtp-head-q4k=true full-vocab 248320 SoA Q4_K requantized on host (quantizeRowToSoaQ4 + requantQ6ToSoaQ4, +272 MiB -> 21172 MiB peak, 0 language bias): draft 668->519 us (-149 us), 4-prompt mean 240.8->247.0 tok/s GPU (tech_en 268.6, code_zig 257.1, story_fr 232.9, long1@256 229.3; SM 1899 MHz, 57.9 C); (2) -Dmtp-draft-vocab=98304 96k prefix of shared output.weight (0 extra VRAM -> 20900 MiB peak, all ASCII/Latin/code before CJK block): draft 668->378 us (-290 us), 4-prompt mean 240.8->254.2 tok/s GPU (tech_en 275.2 = +46.9% vs llama.cpp MTP, code_zig 269.6, story_fr 238.1 with 0% acc loss, long1@256 233.9; SM 1934 MHz, 45.9 C), beating 64k prefix (252.5 tok/s, 321 us draft). Full-vocab Q2 ruled out earlier (RMSE 1.0, 4-6/8 top-1).
 
 ## Attachments
 

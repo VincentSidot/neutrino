@@ -67,8 +67,15 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
           `d2=61%`); `long1@2048` sparse recall: **`274.0 tok/s`** (`K=2`,
           `d1=d2=100%`).
       - MTP draft step (`MtpPrep + blk.40 + MtpHead + argmax`): **668 µs**
-        (flat from ctx 8 to ctx 2048); no-head KV catch-up: **165 µs** (`r=1`),
-        **206 µs** (`r=2`); `mmap` PLE gather: **10 µs**.
+        (`Q6_K` full vocab, `+0 MiB`), **519 µs** (`-Dmtp-head-q4k=true`
+        full-vocab `Q4_K`, `+272 MiB` → `21,172 MiB`, zero language bias:
+        mean **`247.0 tok/s`** GPU, `tech_en 268.6`, `story_fr 232.9`), or
+        **378 µs** (`-Dmtp-draft-vocab=98304` 96k prefix, `+0 MiB` →
+        `20,900 MiB`: mean **`254.2 tok/s`** GPU, **`tech_en 275.2 tok/s`** =
+        **+46.9 % vs `llama.cpp` MTP**, `code_zig 269.6`, `story_fr 238.1`,
+        `long1@256 233.9`, SM 1934 MHz, 45.9 °C); no-head KV catch-up:
+        **163–165 µs** (`r=1`), **203–206 µs** (`r=2`); `mmap` PLE gather:
+        **10 µs**.
       - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
         1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`
         (`K=2`).

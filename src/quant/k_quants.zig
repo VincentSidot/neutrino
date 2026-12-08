@@ -467,6 +467,93 @@ pub fn repackRowQ4(file_row: []const u8, device_row: []u8) void {
     }
 }
 
+fn quantRange(val: f32, comptime max_v: f32) u8 {
+    if (val <= 0.0) return 0;
+    if (val >= max_v) return @intFromFloat(max_v);
+    return @intFromFloat(val + 0.5);
+}
+
+noinline fn quantizeBlockToSoaQ4(blk_src: *const [block_elems]f32, ql_block: *[128]u8, hdr_block: *[16]u8) void {
+    var sub_scales: [subs_per_block]f32 = undefined;
+    var sub_mins: [subs_per_block]f32 = undefined;
+    var max_scale: f32 = 0;
+    var max_min: f32 = 0;
+    for (0..subs_per_block) |sub32| {
+        const vals = blk_src[sub32 * sub_elems ..][0..sub_elems];
+        var mn: f32 = 0;
+        var mx: f32 = vals[0];
+        for (vals) |v| {
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        const m_val: f32 = -mn;
+        const s_val: f32 = if (mx > mn) (mx - mn) / 15.0 else 0;
+        sub_scales[sub32] = s_val;
+        sub_mins[sub32] = m_val;
+        if (s_val > max_scale) max_scale = s_val;
+        if (m_val > max_min) max_min = m_val;
+    }
+
+    const d_f16: f16 = @floatCast(max_scale / 63.0);
+    const dmin_f16: f16 = @floatCast(max_min / 63.0);
+    const d: f32 = d_f16;
+    const dmin: f32 = dmin_f16;
+    const inv_d: f32 = if (d > 0) 1.0 / d else 0;
+    const inv_dmin: f32 = if (dmin > 0) 1.0 / dmin else 0;
+
+    var sc_q: [subs_per_block]u8 = undefined;
+    var m_q: [subs_per_block]u8 = undefined;
+    for (0..subs_per_block) |sub32| {
+        sc_q[sub32] = quantRange(sub_scales[sub32] * inv_d, 63.0);
+        m_q[sub32] = quantRange(sub_mins[sub32] * inv_dmin, 63.0);
+    }
+
+    @memset(hdr_block, 0);
+    std.mem.writeInt(u16, hdr_block[0..2], @bitCast(d_f16), .little);
+    std.mem.writeInt(u16, hdr_block[2..4], @bitCast(dmin_f16), .little);
+    for (0..4) |s| {
+        hdr_block[4 + s] = sc_q[s] | ((sc_q[s + 4] >> 4) << 6);
+        hdr_block[8 + s] = m_q[s] | ((m_q[s + 4] >> 4) << 6);
+        hdr_block[12 + s] = (sc_q[s + 4] & 0x0f) | ((m_q[s + 4] & 0x0f) << 4);
+    }
+
+    for (0..subs_per_block) |sub32| {
+        const eff_s = d * @as(f32, @floatFromInt(sc_q[sub32]));
+        const eff_m = dmin * @as(f32, @floatFromInt(m_q[sub32]));
+        const inv_s: f32 = if (eff_s > 0) 1.0 / eff_s else 0;
+        const vals = blk_src[sub32 * sub_elems ..][0..sub_elems];
+        for (0..2) |half| {
+            const dst = ql_block[(sub32 * 2 + half) * 8 ..][0..8];
+            const base = half * 16;
+            for (0..8) |j| {
+                const q_lo = quantRange((vals[base + j] + eff_m) * inv_s, 15.0);
+                const q_hi = quantRange((vals[base + j + 8] + eff_m) * inv_s, 15.0);
+                dst[j] = q_lo | (q_hi << 4);
+            }
+        }
+    }
+}
+
+/// Quantizes one float row (multiple of 256 elements) directly into repacked
+/// coalesced SoA Q4_K device layout (`144` bytes per 256 elements, matching
+/// `repackRowQ4` and `rowPartQ4`). Used to requantize a `Q6_K` LM head into a
+/// compact full-vocab `Q4_K` draft head on host at model load time.
+pub fn quantizeRowToSoaQ4(src: []const f32, device_row: []u8) void {
+    std.debug.assert(src.len % block_elems == 0);
+    const blocks = src.len / block_elems;
+    std.debug.assert(device_row.len == blocks * q4_block_bytes);
+    const ql_out = device_row[0 .. 128 * blocks];
+    const hdr_out = device_row[128 * blocks .. 144 * blocks];
+
+    for (0..blocks) |block| {
+        quantizeBlockToSoaQ4(
+            src[block * block_elems ..][0..block_elems],
+            ql_out[block * 128 ..][0..128],
+            hdr_out[block * 16 ..][0..16],
+        );
+    }
+}
+
 /// Elements per block (both formats).
 pub const block_elems = 256;
 /// Bytes per Q4_K block in the file.
@@ -679,4 +766,34 @@ test "Q5_K native dotRowQ5 and elemQ5 match unpacked/dequant bit for bit (256, 5
             }
         }
     }
+}
+
+test "quantizeRowToSoaQ4 round-trips accurately through dotRowQ4" {
+    const elems = 2048;
+    var prng: std.Random.DefaultPrng = .init(0x94_4b_01);
+    const random = prng.random();
+    var weights: [elems]f32 = undefined;
+    var x: [elems]f32 = undefined;
+    var exact: f64 = 0;
+    var mag: f64 = 0;
+    for (&weights, &x) |*w, *v| {
+        w.* = random.floatNorm(f32) * 0.04;
+        v.* = random.floatNorm(f32) * 0.5;
+        exact += @as(f64, w.*) * @as(f64, v.*);
+        mag += @abs(@as(f64, w.*) * @as(f64, v.*));
+    }
+
+    var soa: [elems / block_elems * q4_block_bytes]u8 align(16) = undefined;
+    quantizeRowToSoaQ4(&weights, &soa);
+
+    const subs = elems / act.sub_elems;
+    var acts: [subs * act.words]u32 = undefined;
+    var act_scales: [subs]f32 = undefined;
+    var act_sums: [subs]i32 = undefined;
+    for (0..subs) |sub| act.quantizeSub(.natural, x[sub * act.sub_elems ..], acts[sub * act.words ..], &act_scales[sub], &act_sums[sub]);
+
+    const raw_ptr: [*]const u8 = &soa;
+    const acts_ptr: [*]const u32 = &acts;
+    const got = dotRowQ4(raw_ptr, elems, acts_ptr, &act_scales, &act_sums);
+    try std.testing.expect(@abs(@as(f64, got) - exact) < 0.02 * mag);
 }

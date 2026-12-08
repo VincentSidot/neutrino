@@ -38,7 +38,7 @@ fn withTap(comptime phase: desc.Phase, comptime output: desc.Output) desc.Phase 
 }
 
 /// Step-scoped activation registers required by a Qwen4 model.
-pub fn registers(comptime dims: family.Dims) []const desc.Register {
+pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc.Register {
     const sub = quant.act.sub_elems;
     const words = quant.act.words;
     const width = dims.d_model;
@@ -116,6 +116,7 @@ pub fn registers(comptime dims: family.Dims) []const desc.Register {
         .{ .name = "qsa_q_scale", .width = dims.n_head },
         .{ .name = "qsa_k_scale", .width = dims.n_kv_head },
         .{ .name = "qsa_sel_count", .width = 1 },
+        .{ .name = "qsa_idx_scores", .width = max_ctx / dims.compress_ratio },
         .{ .name = "qsa_sel_cells", .width = dims.indexer_top_k + dims.compress_ratio - 1 },
         .{ .name = "qsa_scores", .width = dims.n_head * (dims.indexer_top_k + dims.compress_ratio - 1) },
         .{ .name = "qsa_bmax", .width = dims.n_head * ((dims.indexer_top_k + dims.compress_ratio - 1 + 63) / 64) },
@@ -385,7 +386,7 @@ fn hcMixFused(
     comptime out_reg: []const u8,
     comptime out_entry: u32,
     comptime out_tap: []const u8,
-    comptime _: u32,
+    comptime max_rows: u32,
 ) []const desc.Phase {
     const width = dims.d_model;
     const hc_mult = dims.hc_mult;
@@ -512,8 +513,9 @@ fn hcMixFused(
 
     const hc_down_phase: desc.Phase = blk: {
         const per_cta = 4;
-        comptime std.debug.assert(down_rows % per_cta == 0);
+        comptime std.debug.assert(down_rows % per_cta == 0 and max_rows <= 4);
         const total_per_tok = hc_down_splits * down_rows;
+        const staged_bytes = prim.stagedBytes(slice_subs);
         const down_impl = struct {
             fn items(rows: u32) u32 {
                 return rows * total_per_tok;
@@ -565,6 +567,78 @@ fn hcMixFused(
                 b.reg("hc_lo_inject_part", item / total_per_tok)[item % total_per_tok] = total;
             }
         };
+        const down_shared = struct {
+            fn items(_: u32) u32 {
+                return total_per_tok;
+            }
+            fn prepare(x: anytype, b: anytype, first: u32) void {
+                const split = first / down_rows;
+                const sub_off = split * slice_subs;
+                var words: [max_rows]@TypeOf(b.regInts(xn_op.words, 0)) = undefined;
+                var scales: [max_rows]@TypeOf(b.reg(xn_op.scales, 0)) = undefined;
+                var sums: [max_rows]@TypeOf(b.regAs(i32, xn_op.sums, 0)) = undefined;
+                inline for (0..max_rows) |token| {
+                    words[token] = b.regInts(xn_op.words, token) + sub_off * quant.act.words;
+                    scales[token] = b.reg(xn_op.scales, token) + sub_off;
+                    sums[token] = b.regAs(i32, xn_op.sums, token) + sub_off;
+                }
+                prim.stageOperands(x, max_rows, staged_bytes, words, scales, sums, slice_subs);
+            }
+            fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
+                const split = item / down_rows;
+                const row = item % down_rows;
+                const fmt = comptime @TypeOf(b).format(down_field);
+                comptime std.debug.assert(fmt == .q8_0);
+                const row_ptr = b.tensor(down_field) + @as(u64, row) * comptime fmt.deviceBytes(hc_dim, 1);
+                const w_ptr = row_ptr + @as(u64, split) * hc_down_slice;
+                const s_ptr = row_ptr + hc_dim + @as(u64, split) * (hc_down_slice / 32) * 2;
+                const first_sub = member * slice_subs / quant.rows.row_lanes;
+                const most = comptime slice_subs / quant.rows.row_lanes;
+                var weights: [most][4]u32 = undefined;
+                var weight_scales: [most]f32 = undefined;
+                const space = comptime @typeInfo(@TypeOf(w_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                const Wide = *align(16) addrspace(space) const @Vector(4, u32);
+                const scales_f16: [*]align(2) addrspace(space) const f16 = @ptrCast(@alignCast(s_ptr));
+                inline for (0..most) |turn| {
+                    const sub = first_sub + turn;
+                    weights[turn] = @as(Wide, @ptrCast(@alignCast(w_ptr + @as(usize, sub) * quant.act.sub_elems))).*;
+                    weight_scales[turn] = scales_f16[sub / 2];
+                }
+                const live = b.step().rows;
+                var out: @Vector(4, f32) = @splat(0);
+                inline for (0..max_rows) |token| {
+                    if (token < live) {
+                        const sq = x.staged(u32, token * staged_bytes);
+                        const ss = x.staged(f32, token * staged_bytes + slice_subs * quant.act.words * 4);
+                        var acc: f32 = 0;
+                        inline for (0..most) |turn| {
+                            const sub = first_sub + turn;
+                            acc = @mulAdd(f32, @floatFromInt(quant.act.subSum(weights[turn], sq + sub * quant.act.words)), weight_scales[turn] * ss[sub], acc);
+                        }
+                        out[token] = acc;
+                    }
+                }
+                return out;
+            }
+            fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+                const live = b.step().rows;
+                inline for (0..max_rows) |token| {
+                    if (token < live) b.reg("hc_lo_inject_part", token)[item] = totals[token];
+                }
+            }
+        };
+        if (max_rows > 1) break :blk .{
+            .name = "hc_down",
+            .lanes = quant.float.row_lanes * per_cta,
+            .width = quant.float.row_lanes,
+            .items = down_shared.items,
+            .sums = max_rows,
+            .parts = down_shared.parts,
+            .stores = down_shared.stores,
+            .scratch_bytes = max_rows * staged_bytes,
+            .prepare = down_shared.prepare,
+            .own_grid = true,
+        };
         break :blk .{
             .name = "hc_down",
             .lanes = quant.float.row_lanes * per_cta,
@@ -572,7 +646,7 @@ fn hcMixFused(
             .items = down_impl.items,
             .part = down_impl.part,
             .store = down_impl.store,
-            .scratch_bytes = prim.stagedBytes(slice_subs),
+            .scratch_bytes = staged_bytes,
             .prepare = down_impl.prepare,
             .own_grid = true,
         };
@@ -734,12 +808,14 @@ fn hcCombine(comptime dims: family.Dims, comptime slot_entry: u32, comptime tap_
 /// Split-K = 2 staged Q8_0 GEMV for 4096-wide attention output projections
 /// (`ssm_out` and `attn_output`): 4096 warps (1024 CTAs x 4 warps, 5 KiB SMEM,
 /// 4 sub-blocks/lane) writing two partial halves into `block_out_part`.
-fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime out_rows: u32, comptime in_elems: u32, comptime op: Operand) desc.Phase {
+/// When `max_rows > 1`, loads weights once across all live token rows.
+fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime out_rows: u32, comptime in_elems: u32, comptime op: Operand, comptime max_rows: u32) desc.Phase {
     const slice = in_elems / 2;
     const slice_subs = slice / quant.act.sub_elems;
     const per_cta = 4;
     const total_per_tok = 2 * out_rows;
-    comptime std.debug.assert(in_elems % 2 == 0 and out_rows % per_cta == 0);
+    const staged_bytes = prim.stagedBytes(slice_subs);
+    comptime std.debug.assert(in_elems % 2 == 0 and out_rows % per_cta == 0 and max_rows <= 4);
     const impl = struct {
         fn items(rows: u32) u32 {
             return rows * total_per_tok;
@@ -790,6 +866,78 @@ fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime
             b.reg("block_out_part", item / total_per_tok)[item % total_per_tok] = total;
         }
     };
+    const shared = struct {
+        fn items(_: u32) u32 {
+            return total_per_tok;
+        }
+        fn prepare(x: anytype, b: anytype, first: u32) void {
+            const split = first / out_rows;
+            const sub_off = split * slice_subs;
+            var words: [max_rows]@TypeOf(b.regInts(op.words, 0)) = undefined;
+            var scales: [max_rows]@TypeOf(b.reg(op.scales, 0)) = undefined;
+            var sums: [max_rows]@TypeOf(b.regAs(i32, op.sums, 0)) = undefined;
+            inline for (0..max_rows) |token| {
+                words[token] = b.regInts(op.words, token) + sub_off * quant.act.words;
+                scales[token] = b.reg(op.scales, token) + sub_off;
+                sums[token] = b.regAs(i32, op.sums, token) + sub_off;
+            }
+            prim.stageOperands(x, max_rows, staged_bytes, words, scales, sums, slice_subs);
+        }
+        fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
+            const split = item / out_rows;
+            const row = item % out_rows;
+            const fmt = comptime @TypeOf(b).format(field);
+            comptime std.debug.assert(fmt == .q8_0);
+            const row_ptr = b.tensor(field) + @as(u64, row) * comptime fmt.deviceBytes(in_elems, 1);
+            const w_ptr = row_ptr + @as(u64, split) * slice;
+            const s_ptr = row_ptr + in_elems + @as(u64, split) * (slice / 32) * 2;
+            const first_sub = member * slice_subs / quant.rows.row_lanes;
+            const most = comptime slice_subs / quant.rows.row_lanes;
+            var weights: [most][4]u32 = undefined;
+            var weight_scales: [most]f32 = undefined;
+            const space = comptime @typeInfo(@TypeOf(w_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+            const Wide = *align(16) addrspace(space) const @Vector(4, u32);
+            const scales_f16: [*]align(2) addrspace(space) const f16 = @ptrCast(@alignCast(s_ptr));
+            inline for (0..most) |turn| {
+                const sub = first_sub + turn;
+                weights[turn] = @as(Wide, @ptrCast(@alignCast(w_ptr + @as(usize, sub) * quant.act.sub_elems))).*;
+                weight_scales[turn] = scales_f16[sub / 2];
+            }
+            const live = b.step().rows;
+            var out: @Vector(4, f32) = @splat(0);
+            inline for (0..max_rows) |token| {
+                if (token < live) {
+                    const sq = x.staged(u32, token * staged_bytes);
+                    const ss = x.staged(f32, token * staged_bytes + slice_subs * quant.act.words * 4);
+                    var acc: f32 = 0;
+                    inline for (0..most) |turn| {
+                        const sub = first_sub + turn;
+                        acc = @mulAdd(f32, @floatFromInt(quant.act.subSum(weights[turn], sq + sub * quant.act.words)), weight_scales[turn] * ss[sub], acc);
+                    }
+                    out[token] = acc;
+                }
+            }
+            return out;
+        }
+        fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) b.reg("block_out_part", token)[item] = totals[token];
+            }
+        }
+    };
+    if (max_rows > 1) return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * per_cta,
+        .width = quant.float.row_lanes,
+        .items = shared.items,
+        .sums = max_rows,
+        .parts = shared.parts,
+        .stores = shared.stores,
+        .scratch_bytes = max_rows * staged_bytes,
+        .prepare = shared.prepare,
+        .own_grid = true,
+    };
     return .{
         .name = name,
         .lanes = quant.float.row_lanes * per_cta,
@@ -797,7 +945,7 @@ fn splitK2Q8Gemv(comptime name: []const u8, comptime field: []const u8, comptime
         .items = impl.items,
         .part = impl.part,
         .store = impl.store,
-        .scratch_bytes = prim.stagedBytes(slice_subs),
+        .scratch_bytes = staged_bytes,
         .prepare = impl.prepare,
         .own_grid = true,
     };
@@ -814,6 +962,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const conv_ch = dims.ssmConvChannels();
     const conv_lags = dims.ssm_conv_kernel - 1;
     const conv_cells = desc.shiftCells(conv_lags, cfg.max_rows);
+    const ssm_slots: u32 = cfg.max_rows;
+    const ssm_elems: u64 = @as(u64, dims.ssm_dt_rank) * dims.ssm_state_size * dims.ssm_state_size;
     const qkvz_rows = conv_ch + dims.ssm_d_inner;
     const head_dim = dims.ssm_state_size;
     const n_k_heads = dims.ssm_n_group;
@@ -917,7 +1067,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             byWarp("gdn_out_norm_sq", n_v_heads, null, deltaOutSq, deltaOutScale),
             each("final_output", dims.ssm_d_inner, tap("gdn_final"), deltaOutNormGated),
             quantise("gdn_final_quant", "gdn_final", 0, dims.ssm_d_inner, gdn_op, 0),
-            splitK2Q8Gemv("linear_attn_out_part", "ssm_out", width, dims.ssm_d_inner, gdn_op),
+            splitK2Q8Gemv("linear_attn_out_part", "ssm_out", width, dims.ssm_d_inner, gdn_op, 1),
             each("linear_attn_out", width, tap("block_out"), sumBlockOutPart),
         };
 
@@ -951,7 +1101,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             each("attn_pregate", qsa_q_width, tap("qsa_pregate"), qsaValueReduce),
             each("attn_gated", qsa_q_width, tap("qsa_gated"), qsaGateApply),
             quantise("qsa_gated_quant", "qsa_gated", 0, qsa_q_width, qsa_op, 0),
-            splitK2Q8Gemv("attn_output_part", "attn_output", width, qsa_q_width, qsa_op),
+            splitK2Q8Gemv("attn_output_part", "attn_output", width, qsa_q_width, qsa_op, 1),
             each("attn_output", width, tap("block_out"), sumBlockOutPart),
         };
 
@@ -961,14 +1111,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .{ .field = "ssm_beta_alpha", .rows = 2 * n_v_heads, .entry = 0, .out = "gdn_ba" },
             }, width, cur_op, cfg.max_rows),
             gdnConvQkBa(),
-            prim.alone(prim.byWarpThenReduce("gdn_delta_update_sq", dims.ssm_d_inner, null, deltaSkPart, deltaSkStore, deltaUpdateAndSqPart, deltaSqStore)),
+            gdnDeltaUpdateSq(),
             blk: {
                 var phase = prim.alone(prim.byWarpThen("gdn_out_norm_gated", n_v_heads, null, deltaOutSq, deltaNoStore, deltaOutAfter));
                 // 32 V-heads -> 32 CTAs x 1 warp across 32 SMs, zero grid barriers!
                 phase.lanes = quant.float.row_lanes;
                 break :blk phase;
             },
-            splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op),
+            splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op, cfg.max_rows),
         };
 
         const qsa_fused_phases: []const desc.Phase = &.{
@@ -986,7 +1136,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             qsaQkNormRopeKv(),
             qsaFlashSplit(),
             qsaFlashReduce(),
-            splitK2Q8Gemv("attn_output", "attn_output", width, qsa_q_width, qsa_op),
+            splitK2Q8Gemv("attn_output", "attn_output", width, qsa_q_width, qsa_op, cfg.max_rows),
         };
 
         const moe_fused_phases: []const desc.Phase = &.{
@@ -1034,65 +1184,115 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         /// Warp-parallel k-pool indexer key store: 1 CTA x 32 lanes (4 strided
         /// dims per lane, zero cross-lane dependencies, parallel RMSNorm + RoPE).
+        /// Iterates `0..rows` sequentially inside the single warp so multi-row
+        /// passes crossing a k-pool boundary remain exact.
         fn qsaIdxKStoreWarp() desc.Phase {
             comptime std.debug.assert(idx_dim == 128 and rope_half == quant.float.row_lanes);
             const impl = struct {
-                fn part(b: anytype, token: u32, _: u32, member: u32) f32 {
-                    const pos = b.step().pos + token;
-                    const buf = b.state("idx_k");
-                    const raw_dst = buf + @as(u64, pos) * idx_dim;
-                    const src = b.reg("qsa_idx_k_raw", token);
-                    var cur: [4]f32 = undefined;
-                    inline for (0..4) |grp| {
-                        const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
-                        const val = src[dim];
-                        cur[grp] = val;
-                        raw_dst[dim] = val;
-                    }
-                    if ((pos + 1) % kpool != 0) return 0;
-
-                    const blk_idx = pos / kpool;
-                    const blk_start = blk_idx * kpool;
-                    const pool_dst = buf + (@as(u64, cfg.max_ctx) + blk_idx) * idx_dim;
-                    const inv_pool: f32 = 1.0 / @as(f32, @floatFromInt(kpool));
-                    var sum_sq: f32 = 0;
-                    inline for (0..4) |grp| {
-                        const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
-                        var avg: f32 = 0;
-                        inline for (0..kpool - 1) |off| {
-                            avg += buf[@as(u64, blk_start + @as(u32, @intCast(off))) * idx_dim + dim];
-                        }
-                        avg = (avg + cur[grp]) * inv_pool;
-                        pool_dst[dim] = avg;
-                        sum_sq = @mulAdd(f32, avg, avg, sum_sq);
-                    }
-                    return sum_sq;
+                fn items(_: u32) u32 {
+                    return quant.float.row_lanes;
                 }
-                fn after(b: anytype, token: u32, _: u32, member: u32, total: f32) void {
-                    const pos = b.step().pos + token;
-                    if ((pos + 1) % kpool != 0) return;
-
-                    const blk_idx = pos / kpool;
-                    const blk_start = blk_idx * kpool;
+                fn run(x: anytype, b: anytype, _: u32) void {
+                    const live = b.step().rows;
                     const buf = b.state("idx_k");
-                    const pool_dst = buf + (@as(u64, cfg.max_ctx) + blk_idx) * idx_dim;
-                    const scale = rmsScale(total, idx_dim, dims.norm_eps);
                     const norm_w = b.tensor("indexer_k_norm");
-                    const pos_f: f32 = @floatFromInt(blk_start);
-                    const trig = mathx.sinCos(pos_f * inv_freqs[member]);
-                    const val0 = pool_dst[member] * scale * norm_w[member];
-                    const val1 = pool_dst[member + rope_half] * scale * norm_w[member + rope_half];
-                    pool_dst[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
-                    pool_dst[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
-                    inline for (2..4) |grp| {
-                        const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
-                        pool_dst[dim] = pool_dst[dim] * scale * norm_w[dim];
+                    const inv_pool: f32 = 1.0 / @as(f32, @floatFromInt(kpool));
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const member = x.lane;
+                        var token: u32 = 0;
+                        while (token < live) : (token += 1) {
+                            const pos = b.step().pos + token;
+                            const raw_dst = buf + @as(u64, pos) * idx_dim;
+                            const src = b.reg("qsa_idx_k_raw", token);
+                            var cur: [4]f32 = undefined;
+                            inline for (0..4) |grp| {
+                                const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                                const val = src[dim];
+                                cur[grp] = val;
+                                raw_dst[dim] = val;
+                            }
+                            if ((pos + 1) % kpool != 0) continue;
+
+                            const blk_idx = pos / kpool;
+                            const blk_start = blk_idx * kpool;
+                            const pool_dst = buf + (@as(u64, cfg.max_ctx) + blk_idx) * idx_dim;
+                            var avgs: [4]f32 = undefined;
+                            var sum_sq: f32 = 0;
+                            inline for (0..4) |grp| {
+                                const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                                var avg: f32 = 0;
+                                inline for (0..kpool - 1) |off| {
+                                    avg += buf[@as(u64, blk_start + @as(u32, @intCast(off))) * idx_dim + dim];
+                                }
+                                avg = (avg + cur[grp]) * inv_pool;
+                                avgs[grp] = avg;
+                                sum_sq = @mulAdd(f32, avg, avg, sum_sq);
+                            }
+                            const total = quant.group.warpSum(quant.float.row_lanes, sum_sq);
+                            const scale = rmsScale(total, idx_dim, dims.norm_eps);
+                            const pos_f: f32 = @floatFromInt(blk_start);
+                            const trig = mathx.sinCos(pos_f * inv_freqs[member]);
+                            const val0 = avgs[0] * scale * norm_w[member];
+                            const val1 = avgs[1] * scale * norm_w[member + rope_half];
+                            pool_dst[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                            pool_dst[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                            inline for (2..4) |grp| {
+                                const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                                pool_dst[dim] = avgs[grp] * scale * norm_w[dim];
+                            }
+                        }
+                    } else if (x.lane == 0) {
+                        var token: u32 = 0;
+                        while (token < live) : (token += 1) {
+                            const pos = b.step().pos + token;
+                            const raw_dst = buf + @as(u64, pos) * idx_dim;
+                            const src = b.reg("qsa_idx_k_raw", token);
+                            for (0..idx_dim) |dim| raw_dst[dim] = src[dim];
+                            if ((pos + 1) % kpool != 0) continue;
+
+                            const blk_idx = pos / kpool;
+                            const blk_start = blk_idx * kpool;
+                            const pool_dst = buf + (@as(u64, cfg.max_ctx) + blk_idx) * idx_dim;
+                            var parts: [quant.float.row_lanes]f32 = undefined;
+                            for (0..quant.float.row_lanes) |member| {
+                                var sum_sq: f32 = 0;
+                                inline for (0..4) |grp| {
+                                    const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + @as(u32, @intCast(member));
+                                    var avg: f32 = 0;
+                                    inline for (0..kpool) |off| {
+                                        avg += buf[@as(u64, blk_start + @as(u32, @intCast(off))) * idx_dim + dim];
+                                    }
+                                    avg *= inv_pool;
+                                    pool_dst[dim] = avg;
+                                    sum_sq = @mulAdd(f32, avg, avg, sum_sq);
+                                }
+                                parts[member] = sum_sq;
+                            }
+                            const total = quant.group.sum(quant.float.row_lanes, &parts);
+                            const scale = rmsScale(total, idx_dim, dims.norm_eps);
+                            const pos_f: f32 = @floatFromInt(blk_start);
+                            for (0..quant.float.row_lanes) |member| {
+                                const trig = mathx.sinCos(pos_f * inv_freqs[member]);
+                                const val0 = pool_dst[member] * scale * norm_w[member];
+                                const val1 = pool_dst[member + rope_half] * scale * norm_w[member + rope_half];
+                                pool_dst[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                                pool_dst[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                                inline for (2..4) |grp| {
+                                    const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + @as(u32, @intCast(member));
+                                    pool_dst[dim] = pool_dst[dim] * scale * norm_w[dim];
+                                }
+                            }
+                        }
                     }
                 }
             };
-            var phase = prim.alone(prim.byWarpThen("qsa_idx_k_store", 1, null, impl.part, deltaNoStore, impl.after));
-            phase.lanes = quant.float.row_lanes;
-            return phase;
+            return .{
+                .name = "qsa_idx_k_store",
+                .lanes = quant.float.row_lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
         }
 
         /// Single 4-CTA x 32-thread fused indexer Q RMSNorm + RoPE (zero global
@@ -1265,9 +1465,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             inline for (0..idx_heads) |head| {
                 if (totals[head] > 0.0) total += totals[head];
             }
-            const buf = b.state("idx_k");
-            const score_base = @as(u64, cfg.max_ctx + max_pools) * idx_dim;
-            buf[score_base + pool_idx] = total * idx_scale;
+            b.reg("qsa_idx_scores", token)[pool_idx] = total * idx_scale;
         }
 
         /// Parallel exact top-512 pool selection by rank count (strict total
@@ -1298,9 +1496,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }
 
             if (pool_idx >= n_pools) return;
-            const buf = b.state("idx_k");
-            const score_base = @as(u64, cfg.max_ctx + max_pools) * idx_dim;
-            const scores = buf + score_base;
+            const scores = b.reg("qsa_idx_scores", token);
             const my_score = scores[pool_idx];
             var rank: u32 = 0;
             var other: u32 = 0;
@@ -1917,7 +2113,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             var acc: f32 = 0;
             inline for (0..dims.ple_conv_kernel - 1) |tap_idx| {
                 const lag: u32 = @intCast((dims.ple_conv_kernel - 1 - tap_idx) * dims.ple_ngram_size);
-                const past: f32 = if (pos >= lag) ring[(pos - lag) % ple_cells] else 0;
+                const past: f32 = if (lag <= token)
+                    b.reg("ple_cn", token - lag)[ch]
+                else if (pos >= lag)
+                    ring[(pos - lag) % ple_cells]
+                else
+                    0;
                 acc = @mulAdd(f32, past, @as(f32, weights[tap_idx]), acc);
             }
             acc = @mulAdd(f32, cur_val, @as(f32, weights[dims.ple_conv_kernel - 1]), acc);
@@ -1959,7 +2160,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         var acc: f32 = 0;
                         inline for (0..conv_lags) |tap_idx| {
                             const lag: u32 = conv_lags - @as(u32, @intCast(tap_idx));
-                            const past: f32 = if (pos >= lag) ring[(pos - lag) % conv_cells] else 0;
+                            const past: f32 = if (lag <= token)
+                                b.reg("gdn_qkvz", token - lag)[ch]
+                            else if (pos >= lag)
+                                ring[(pos - lag) % conv_cells]
+                            else
+                                0;
                             acc = @mulAdd(f32, past, weights[tap_idx], acc);
                         }
                         acc = @mulAdd(f32, cur_val, weights[conv_lags], acc);
@@ -2075,7 +2281,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             // Taps 0..conv_lags-1 read oldest to most recent past position.
             inline for (0..conv_lags) |tap_idx| {
                 const lag: u32 = conv_lags - @as(u32, @intCast(tap_idx));
-                const past: f32 = if (pos >= lag) ring[(pos - lag) % conv_cells] else 0;
+                const past: f32 = if (lag <= token)
+                    b.reg("gdn_qkvz", token - lag)[ch]
+                else if (pos >= lag)
+                    ring[(pos - lag) % conv_cells]
+                else
+                    0;
                 acc = @mulAdd(f32, past, weights[tap_idx], acc);
             }
             acc = @mulAdd(f32, cur_val, weights[conv_lags], acc);
@@ -2107,15 +2318,125 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }
         }
 
+        inline fn ssmPrevSlot(pos: u32) u64 {
+            if (comptime ssm_slots == 1) return 0;
+            return @as(u64, (pos + ssm_slots - 1) % ssm_slots) * ssm_elems;
+        }
+
+        inline fn ssmCurSlot(pos: u32) u64 {
+            if (comptime ssm_slots == 1) return 0;
+            return @as(u64, pos % ssm_slots) * ssm_elems;
+        }
+
+        /// Multi-row warp-coalesced Gated DeltaNet recurrence + query readout:
+        /// loads `ssm_state` ONCE into 4 registers per lane from the previous
+        /// ring slot, steps sequentially over `0..rows` in registers, writes
+        /// each step's snapshot into `(pos + tok) % ssm_slots` (zero-copy
+        /// speculative rollback on `setPosition`), and outputs `gdn_attn_out`.
+        fn gdnDeltaUpdateSq() desc.Phase {
+            const per_cta = 4;
+            const impl = struct {
+                fn items(_: u32) u32 {
+                    return dims.ssm_d_inner * quant.float.row_lanes;
+                }
+                fn run(_: anytype, b: anytype, item_lane: u32) void {
+                    const item = item_lane / quant.float.row_lanes;
+                    const member = item_lane % quant.float.row_lanes;
+                    const head = item / head_dim;
+                    const row = item % head_dim;
+                    const qk_head = head % n_k_heads;
+                    const pos0 = b.step().pos;
+                    const live = b.step().rows;
+                    const state_base = b.state("ssm_state");
+                    const state_space = comptime @typeInfo(@TypeOf(state_base)).pointer.attrs.@"addrspace" orelse .generic;
+                    const cell_off = (@as(u64, head) * head_dim + row) * head_dim;
+
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const S4 = *align(16) addrspace(state_space) @Vector(4, f32);
+                        const S4Const = *align(16) addrspace(state_space) const @Vector(4, f32);
+                        var s_vec = @as(S4Const, @ptrCast(@alignCast(state_base + ssmPrevSlot(pos0) + cell_off + member * 4))).*;
+                        var tok: u32 = 0;
+                        while (tok < live) : (tok += 1) {
+                            const decay = mathx.exp(b.reg("gdn_gate", tok)[head]);
+                            const beta = b.reg("gdn_beta", tok)[head];
+                            const v_val = b.reg("gdn_conv_silu", tok)[2 * qk_width + item];
+                            const k_ptr = b.reg("gdn_k", tok) + qk_head * head_dim + member * 4;
+                            const q_ptr = b.reg("gdn_q", tok) + qk_head * head_dim + member * 4;
+                            const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                            const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                            const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
+                            const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                            const decayed = s_vec * @as(@Vector(4, f32), @splat(decay));
+                            var sk_part: f32 = 0;
+                            inline for (0..4) |lane| sk_part = @mulAdd(f32, decayed[lane], k_vec[lane], sk_part);
+                            const sk_total = quant.group.warpSum(quant.float.row_lanes, sk_part);
+                            const delta_j = (v_val - sk_total) * beta;
+                            s_vec = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
+                            @as(S4, @ptrCast(@alignCast(state_base + ssmCurSlot(pos0 + tok) + cell_off + member * 4))).* = s_vec;
+                            var sq_part: f32 = 0;
+                            inline for (0..4) |lane| sq_part = @mulAdd(f32, s_vec[lane], q_vec[lane], sq_part);
+                            const sq_total = quant.group.warpSum(quant.float.row_lanes, sq_part);
+                            if (member == 0) b.reg("gdn_attn_out", tok)[item] = sq_total * gdn_scale;
+                        }
+                    } else if (member == 0) {
+                        var s_row: [head_dim]f32 = undefined;
+                        const prev_ptr = state_base + ssmPrevSlot(pos0) + cell_off;
+                        for (0..head_dim) |col| s_row[col] = prev_ptr[col];
+                        var tok: u32 = 0;
+                        while (tok < live) : (tok += 1) {
+                            const decay = mathx.exp(b.reg("gdn_gate", tok)[head]);
+                            const beta = b.reg("gdn_beta", tok)[head];
+                            const v_val = b.reg("gdn_conv_silu", tok)[2 * qk_width + item];
+                            const k_row = b.reg("gdn_k", tok) + qk_head * head_dim;
+                            const q_row = b.reg("gdn_q", tok) + qk_head * head_dim;
+                            var sk_parts: [quant.float.row_lanes]f32 = undefined;
+                            for (0..quant.float.row_lanes) |lane| {
+                                var acc: f32 = 0;
+                                inline for (0..4) |off| {
+                                    const col = lane * 4 + off;
+                                    acc = @mulAdd(f32, s_row[col] * decay, k_row[col], acc);
+                                }
+                                sk_parts[lane] = acc;
+                            }
+                            const sk_total = quant.group.sum(quant.float.row_lanes, &sk_parts);
+                            const delta_j = (v_val - sk_total) * beta;
+                            const cur_ptr = state_base + ssmCurSlot(pos0 + tok) + cell_off;
+                            var sq_parts: [quant.float.row_lanes]f32 = undefined;
+                            for (0..quant.float.row_lanes) |lane| {
+                                var acc: f32 = 0;
+                                inline for (0..4) |off| {
+                                    const col = lane * 4 + off;
+                                    const updated = @mulAdd(f32, k_row[col], delta_j, s_row[col] * decay);
+                                    s_row[col] = updated;
+                                    cur_ptr[col] = updated;
+                                    acc = @mulAdd(f32, updated, q_row[col], acc);
+                                }
+                                sq_parts[lane] = acc;
+                            }
+                            b.reg("gdn_attn_out", tok)[item] = quant.group.sum(quant.float.row_lanes, &sq_parts) * gdn_scale;
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "gdn_delta_update_sq",
+                .lanes = quant.float.row_lanes * per_cta,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
+        }
+
         /// Warp-coalesced Gated DeltaNet state update (`1` warp = `32` lanes × `4`
         /// contiguous floats = `128` state columns per `(v_head, row_j)`).
         fn deltaSkPart(b: anytype, token: u32, item: u32, member: u32) f32 {
             const head = item / head_dim;
             const row = item % head_dim;
             const qk_head = head % n_k_heads;
+            const pos = b.step().pos + token;
             const decay = mathx.exp(b.reg("gdn_gate", token)[head]);
             const k_ptr = b.reg("gdn_k", token) + qk_head * head_dim + member * 4;
-            const s_ptr = b.state("ssm_state") + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_ptr = b.state("ssm_state") + ssmPrevSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
             const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const s_space = comptime @typeInfo(@TypeOf(s_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
@@ -2134,53 +2455,31 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const head = item / head_dim;
             const row = item % head_dim;
             const qk_head = head % n_k_heads;
+            const pos = b.step().pos + token;
             const v_val = b.reg("gdn_conv_silu", token)[2 * qk_width + item];
             const decay = mathx.exp(b.reg("gdn_gate", token)[head]);
             const beta = b.reg("gdn_beta", token)[head];
             const delta_j = (v_val - sk_total) * beta;
 
             const k_ptr = b.reg("gdn_k", token) + qk_head * head_dim + member * 4;
-            const s_ptr = b.state("ssm_state") + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_prev_ptr = b.state("ssm_state") + ssmPrevSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_cur_ptr = b.state("ssm_state") + ssmCurSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
             const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-            const s_space = comptime @typeInfo(@TypeOf(s_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+            const s_space = comptime @typeInfo(@TypeOf(s_prev_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
-            const s_wide: *align(16) addrspace(s_space) @Vector(4, f32) = @ptrCast(@alignCast(s_ptr));
-            const decayed = s_wide.* * @as(@Vector(4, f32), @splat(decay));
-            s_wide.* = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
-        }
-
-        fn deltaUpdateAndSqPart(b: anytype, token: u32, item: u32, member: u32, sk_total: f32) f32 {
-            const head = item / head_dim;
-            const row = item % head_dim;
-            const qk_head = head % n_k_heads;
-            const v_val = b.reg("gdn_conv_silu", token)[2 * qk_width + item];
-            const decay = mathx.exp(b.reg("gdn_gate", token)[head]);
-            const beta = b.reg("gdn_beta", token)[head];
-            const delta_j = (v_val - sk_total) * beta;
-
-            const k_ptr = b.reg("gdn_k", token) + qk_head * head_dim + member * 4;
-            const q_ptr = b.reg("gdn_q", token) + qk_head * head_dim + member * 4;
-            const s_ptr = b.state("ssm_state") + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
-            const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-            const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-            const s_space = comptime @typeInfo(@TypeOf(s_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-            const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
-            const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
-            const s_wide: *align(16) addrspace(s_space) @Vector(4, f32) = @ptrCast(@alignCast(s_ptr));
-            const decayed = s_wide.* * @as(@Vector(4, f32), @splat(decay));
-            const updated = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
-            s_wide.* = updated;
-            var acc: f32 = 0;
-            inline for (0..4) |lane| acc = @mulAdd(f32, updated[lane], q_vec[lane], acc);
-            return acc;
+            const s_prev = @as(*align(16) addrspace(s_space) const @Vector(4, f32), @ptrCast(@alignCast(s_prev_ptr))).*;
+            const s_cur: *align(16) addrspace(s_space) @Vector(4, f32) = @ptrCast(@alignCast(s_cur_ptr));
+            const decayed = s_prev * @as(@Vector(4, f32), @splat(decay));
+            s_cur.* = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
         }
 
         fn deltaSqPart(b: anytype, token: u32, item: u32, member: u32) f32 {
             const head = item / head_dim;
             const row = item % head_dim;
             const qk_head = head % n_k_heads;
+            const pos = b.step().pos + token;
             const q_ptr = b.reg("gdn_q", token) + qk_head * head_dim + member * 4;
-            const s_ptr = b.state("ssm_state") + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_ptr = b.state("ssm_state") + ssmCurSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
             const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const s_space = comptime @typeInfo(@TypeOf(s_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;

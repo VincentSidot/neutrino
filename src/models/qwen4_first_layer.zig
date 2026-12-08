@@ -36,7 +36,7 @@ fn probeLayer(layer: u32, _: u32) model.desc.Block {
 pub const desc: model.Desc = .{
     .name = "qwen4-first-layer",
     .arch = qwen4_35b.desc.arch,
-    .registers = qwen4.layer.registers(dims),
+    .registers = qwen4.layer.registers(dims, limits.max_ctx),
     .program = &.{
         .{ .block = .of(qwen4.Embed(dims)) },
         .{ .layers = .{ .from = 0, .end = 4, .make = probeLayer } },

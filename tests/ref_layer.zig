@@ -754,6 +754,9 @@ test "against the reference: every tensor, every visit, every position; then the
         const vocab = device_logits.len;
         const pass_logits = try gpa.alloc(f32, rows * vocab);
         defer gpa.free(pass_logits);
+        const ple_width: usize = if (uses_ple) (comptime layout.register("ple_embd")).row_bytes / @sizeOf(f32) else 0;
+        const pass_ple = if (uses_ple) try gpa.alloc(f32, rows * ple_width) else &.{};
+        defer if (uses_ple) gpa.free(pass_ple);
         var pass_tokens: [harness.rows]u32 = undefined;
         var differing: u32 = 0;
         var first_differing: u32 = 0;
@@ -764,9 +767,16 @@ test "against the reference: every tensor, every visit, every position; then the
         try gpu.setRows(rows);
         for (0..passes) |pass| {
             for (&pass_tokens, 0..) |*slot, row| slot.* = @intCast(tokens[pass * rows + row]);
+            if (ple_source) |*source| {
+                for (0..rows) |row| {
+                    const row_ple = try source.gather(token_ids, @intCast(pass * rows + row));
+                    @memcpy(pass_ple[row * ple_width ..][0..ple_width], row_ple);
+                }
+            }
             if (pass == 1) pass_steady = std.Io.Timestamp.now(io, .awake);
             if (pass + tail_passes == passes) pass_tail = std.Io.Timestamp.now(io, .awake);
             try gpu.writeRows("tokens", std.mem.sliceAsBytes(&pass_tokens));
+            if (uses_ple) try gpu.writeRows("ple_embd", std.mem.sliceAsBytes(pass_ple));
             try gpu.enqueue(if (harness.fused) .phases_graph else .ops_graph);
             try gpu.readRows("logits", pass_logits);
             for (0..rows) |row| {
@@ -836,7 +846,28 @@ test "against the reference: every tensor, every visit, every position; then the
                         all_right = all_right and good;
                         if (all_right) right += 1;
                     }
+                    if (ple_source) |*source| {
+                        // PLE n-grams look back at most 2 tokens (`ngram_size = 3`):
+                        // build a tiny local window `[pos-2, pos-1, pass_tokens[0..rows]]`.
+                        var win: [2 + harness.rows]u32 = undefined;
+                        var win_len: usize = 0;
+                        const prefix_start: usize = if (pos >= 2) pos - 2 else 0;
+                        for (prefix_start..pos) |p| {
+                            win[win_len] = token_ids[p];
+                            win_len += 1;
+                        }
+                        const pass_base = win_len;
+                        for (pass_tokens) |tok| {
+                            win[win_len] = tok;
+                            win_len += 1;
+                        }
+                        for (0..rows) |row| {
+                            const row_ple = try source.gather(win[0..win_len], @intCast(pass_base + row));
+                            @memcpy(pass_ple[row * ple_width ..][0..ple_width], row_ple);
+                        }
+                    }
                     try gpu.writeRows("tokens", std.mem.sliceAsBytes(&pass_tokens));
+                    if (uses_ple) try gpu.writeRows("ple_embd", std.mem.sliceAsBytes(pass_ple));
                     try gpu.enqueue(if (harness.fused) .phases_graph else .ops_graph);
                     try gpu.readRows("logits", pass_logits);
                     for (0..right + 1) |row| {

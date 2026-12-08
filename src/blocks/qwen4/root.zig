@@ -243,7 +243,9 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 
         const deltanet_state: []const desc.StateSlot = &.{
             .{ .field = "ssm_conv", .kind = .{ .shift = .{ .lags = dims.ssm_conv_kernel - 1, .channels = conv_ch } } },
-            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, dims.ssm_dt_rank) * dims.ssm_state_size * dims.ssm_state_size } } },
+            // Ring of `max_rows` state snapshots (`1` in single-row mode, `max_rows`
+            // in multi-row mode for zero-copy speculative rollback on `setPosition`).
+            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.max_rows) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
         };
 
         const qsa_state: []const desc.StateSlot = &.{

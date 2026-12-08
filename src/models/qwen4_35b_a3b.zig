@@ -71,7 +71,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
 pub const desc: model.Desc = .{
     .name = "qwen4-35b-a3b",
     .arch = "qwen4exp",
-    .registers = qwen4.layer.registers(dims),
+    .registers = qwen4.layer.registers(dims, limits.max_ctx),
     .program = &.{
         .{ .block = .of(qwen4.Embed(dims)) },
         .{ .layers = .{ .from = 0, .end = n_layer, .make = layer } },

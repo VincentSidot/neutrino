@@ -10,11 +10,12 @@ Engram).
 > (2026-12-08).** Single-token decode hits **173.9–174.3 tok/s** (ctx ~76,
 > **+27.7 % faster than `llama.cpp` CUDA `136.5 tok/s`**, peak **20,186 MiB**)
 > and **167.7 tok/s** (ctx ~2180 sparse top-512). Native MTP (`blk.40`, sharing
-> `token_embd` + `output` with 0 duplication, peak **20,826–20,900 MiB**) hits
-> **200.6–211.1 tok/s** on natural prose (`68–73 %` `d1` acceptance) and
-> **274.0 tok/s** on high-predictability recall at ctx 2048 sparse — **100 %
-> lossless** bit-exact greedy decode (vs `llama.cpp` MTP `163.3 tok/s` @ `K=1`
-> and `187.4 tok/s` @ `K=2`). Facts marked `[gguf]` were read directly from the
+> `token_embd` + `output` with 0 duplication, `-Dmax-rows=3`, adaptive
+> `K ∈ {1, 2}` gated on `top1 − top2 ≥ 1.5`, peak **20,900 MiB**) hits
+> **208–247 tok/s** across diverse prose/code workloads (mean **228.0 tok/s**,
+> **+31.6 % faster than `llama.cpp` MTP `187.4 tok/s`** on the exact same
+> prompt) and **274.0 tok/s** on sparse recall at ctx 2048 — **100 % lossless**
+> bit-exact greedy decode. Facts marked `[gguf]` were read directly from the
 > downloaded Unsloth `UD-IQ4_XS` shards with `tools/gguf_list.py --meta`, and
 > operator equations were verified against `llama.cpp` `4e79b8616`
 > (`src/models/qwen4exp.cpp` and `common/speculative.cpp`).
@@ -189,16 +190,21 @@ SoA, `Q8_0`, `BF16`, `F16`, `F32`):
     Linux `mmap` for host PLE Shard 2 (`340 µs → 10 µs`), and a no-head CUDA
     graph prefix (`catchup_launches`) for teacher-forced MTP KV sync.
   - All `qwen4_mtp` kernels assemble with **`STACK: 0`, `LOCAL: 0`**.
-- **Measured performance (`zig build test-qwen4-mtp -Dact-bits=8`, 100 % lossless)**:
+- **Measured performance (`zig build test-qwen4-mtp -Dact-bits=8 -Dmax-rows=3 -Dmtp-prompt=sweep`, 192 gen tokens, 100 % lossless)**:
+  - **Optimal policy**: **`-Dmax-rows=3` + adaptive `K ∈ {1, 2}` (`top1 − top2 ≥ 1.5`)**
+    strictly beats static `K=1`, `K=2`, and `K=3` on every workload (static `K=3`
+    loses because single-step-trained `blk.40` drops to `17–41 %` on `d3` vs
+    `> 51 %` breakeven, and `-Dmax-rows=4` adds `~2 %` SMEM tax + `72 MiB` VRAM).
 
-| Mode | Prompt / ctx | Acceptance (`d1` / `d2`) | Draft / Catch-up / Verify | Committed tok/s | Peak VRAM | Clock / Temp |
-|---|---|---|---|---|---|---|
-| Baseline (`rows=1`, `max-rows=1`) | `p1` (~76) / `long1` (~2180) | — | — | `174.3` / `167.7` | `20,186 MiB` | `1975 MHz` / `39 °C` |
-| **MTP `K=1`** (`max-rows=2`) | `long1@256` (prose) | `73.0 %` (`1.73 tok/pass`) | `0.69` / `0.13` / `7.34 ms` | **`211.1 tok/s`** | `20,826 MiB` | `1956 MHz` / `42.0 °C` |
-| **MTP `K=2`** (`max-rows=3`) | `long1@256` (prose) | `72 %` / `48 %` (`2.21 tok/pass`) | `1.39` / `0.16` / `8.89 ms` | **`210.8 tok/s`** | `20,900 MiB` | `1950 MHz` / `39.6 °C` |
-| **MTP `K=1`** (`max-rows=3`) | `p1` (short) | `68.4 %` (`1.68 tok/pass`) | `0.69` / `0.13` / `7.36 ms` | **`200.6 tok/s`** | `20,900 MiB` | `1887 MHz` / `48.3 °C` |
-| **MTP `K=2`** (`max-rows=3`) | `long1@2048` (sparse recall) | `100 %` / `100 %` (`3.00 tok/pass`) | `1.43` / `0.26` / `9.25 ms` | **`274.0 tok/s`** | `20,900 MiB` | `1887 MHz` / `49.2 °C` |
-| `llama.cpp` MTP `K=1` / `K=2` | prose (`-n 128 --temp 0`) | native `draft-mtp` | — | `163.3` / `187.4` | `20,810 MiB` | `1960 MHz` / `46.5 °C` |
+| Mode / Workload | `d1` / `d2` acc | `k_avg` / `commit` | GPU tok/s | Peak VRAM | Clock / Temp |
+|---|---|---|---|---|---|
+| Baseline (`rows=1`, `max-rows=1`) `p1` / `long1` | — | `0` / `1.00` | `174.3` / `167.7` | `20,186 MiB` | `1975 MHz` / `39 °C` |
+| **Adaptive `K∈{1,2}` (`m≥1.5`) — `tech_en`** | `90 %` / `74 %` | `1.81` / `2.49` | **`246.6 tok/s`** | `20,900 MiB` | `1897 MHz` / `58.5 °C` |
+| **Adaptive `K∈{1,2}` (`m≥1.5`) — `code_zig`** | `81 %` / `73 %` | `1.77` / `2.37` | **`237.1 tok/s`** | `20,900 MiB` | `1897 MHz` / `58.5 °C` |
+| **Adaptive `K∈{1,2}` (`m≥1.5`) — `story_fr`** | `76 %` / `56 %` | `1.72` / `2.17` | **`219.8 tok/s`** | `20,900 MiB` | `1897 MHz` / `58.5 °C` |
+| **Adaptive `K∈{1,2}` (`m≥1.5`) — `long1@256`** | `69 %` / `53 %` | `1.52` / `1.97` | **`208.4 tok/s`** | `20,900 MiB` | `1897 MHz` / `58.5 °C` |
+| **Static `K=2` — `long1@2048` (sparse recall)** | `100 %` / `100 %` | `2.00` / `3.00` | **`274.0 tok/s`** | `20,900 MiB` | `1887 MHz` / `49.2 °C` |
+| `llama.cpp` MTP `K=1` / `K=2` (`tech_en`) | native `draft-mtp` | — | `163.3` / `187.4` | `20,810 MiB` | `1960 MHz` / `46.5 °C` |
 
 ## Next steps
 

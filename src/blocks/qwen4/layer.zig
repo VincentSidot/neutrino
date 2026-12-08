@@ -158,8 +158,8 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
         // Head.
         .{ .name = "result_norm", .width = width },
         .{ .name = "logits", .width = dims.vocab },
-        .{ .name = "argmax_part", .width = 2 * 128 },
-        .{ .name = "top1", .width = 1 },
+        .{ .name = "argmax_part", .width = 3 * 128 },
+        .{ .name = "top1", .width = 2 },
     };
 }
 
@@ -3082,7 +3082,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 }
 
 /// Deterministic 2-stage on-device argmax over `logits[0..vocab]` writing
-/// the winning token id into `top1` (lowest index breaks ties).
+/// `[top1_id, @bitCast(top1_val - top2_val)]` into `top1` (lowest index breaks
+/// ties; the top1-top2 logit margin gates adaptive MTP draft depth at zero
+/// extra kernel cost).
 fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
     const chunks = 128;
     const chunk_len = (vocab + chunks - 1) / chunks;
@@ -3098,17 +3100,22 @@ fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
             const end = @min(start + chunk_len, vocab);
             const logits = b.reg("logits", token);
             var best_v: f32 = -std.math.inf(f32);
+            var second_v: f32 = -std.math.inf(f32);
             var best_i: u32 = vocab;
             var idx = start + x.lane;
             while (idx < end) : (idx += 32) {
                 const v = logits[idx];
                 if (v > best_v or (v == best_v and idx < best_i)) {
+                    second_v = best_v;
                     best_v = v;
                     best_i = idx;
+                } else if (v > second_v) {
+                    second_v = v;
                 }
             }
             x.staged(f32, 0)[x.lane] = best_v;
             x.staged(u32, 128)[x.lane] = best_i;
+            x.staged(f32, 256)[x.lane] = second_v;
         }
         fn run(x: anytype, b: anytype, item: u32) void {
             if (x.lane != 0) return;
@@ -3117,18 +3124,25 @@ fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
             const chunk = chunk_global % chunks;
             const vals = x.staged(f32, 0);
             const idxs = x.staged(u32, 128);
+            const secs = x.staged(f32, 256);
             var best_v = vals[0];
             var best_i = idxs[0];
+            var second_v = secs[0];
             for (1..32) |lane| {
                 const v = vals[lane];
                 const i = idxs[lane];
+                const s = secs[lane];
                 if (v > best_v or (v == best_v and i < best_i)) {
+                    second_v = @max(best_v, s);
                     best_v = v;
                     best_i = i;
+                } else {
+                    second_v = @max(second_v, v);
                 }
             }
             b.reg("argmax_part", token)[chunk] = best_v;
             b.regInts("argmax_part", token)[chunks + chunk] = best_i;
+            b.reg("argmax_part", token)[2 * chunks + chunk] = second_v;
         }
     };
     const final_impl = struct {
@@ -3139,36 +3153,50 @@ fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
             const token = first / 32;
             const part_v = b.reg("argmax_part", token);
             const part_i = b.regInts("argmax_part", token) + chunks;
+            const part_s = b.reg("argmax_part", token) + 2 * chunks;
             var best_v: f32 = -std.math.inf(f32);
+            var second_v: f32 = -std.math.inf(f32);
             var best_i: u32 = vocab;
             var chunk = x.lane;
             while (chunk < chunks) : (chunk += 32) {
                 const v = part_v[chunk];
                 const i = part_i[chunk];
+                const s = part_s[chunk];
                 if (v > best_v or (v == best_v and i < best_i)) {
+                    second_v = @max(best_v, s);
                     best_v = v;
                     best_i = i;
+                } else {
+                    second_v = @max(second_v, v);
                 }
             }
             x.staged(f32, 0)[x.lane] = best_v;
             x.staged(u32, 128)[x.lane] = best_i;
+            x.staged(f32, 256)[x.lane] = second_v;
         }
         fn run(x: anytype, b: anytype, item: u32) void {
             if (x.lane != 0) return;
             const token = item / 32;
             const vals = x.staged(f32, 0);
             const idxs = x.staged(u32, 128);
+            const secs = x.staged(f32, 256);
             var best_v = vals[0];
             var best_i = idxs[0];
+            var second_v = secs[0];
             for (1..32) |lane| {
                 const v = vals[lane];
                 const i = idxs[lane];
+                const s = secs[lane];
                 if (v > best_v or (v == best_v and i < best_i)) {
+                    second_v = @max(best_v, s);
                     best_v = v;
                     best_i = i;
+                } else {
+                    second_v = @max(second_v, v);
                 }
             }
             b.regInts("top1", token)[0] = best_i;
+            b.reg("top1", token)[1] = best_v - second_v;
         }
     };
     return &[_]desc.Phase{
@@ -3178,7 +3206,7 @@ fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
             .items = part_impl.items,
             .prepare = part_impl.prepare,
             .run = part_impl.run,
-            .scratch_bytes = 256,
+            .scratch_bytes = 384,
             .own_grid = true,
         },
         .{
@@ -3187,7 +3215,7 @@ fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
             .items = final_impl.items,
             .prepare = final_impl.prepare,
             .run = final_impl.run,
-            .scratch_bytes = 256,
+            .scratch_bytes = 384,
             .own_grid = true,
         },
     };

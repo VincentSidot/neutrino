@@ -46,20 +46,26 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - Long context (`long1`, ctx ~2180, sparse top-512 active): **167.7 tok/s**
         (`6.0 ms/tok`, SM 1970 MHz, 40.9 °C, **50 % of HBM ceiling**).
     - **Native MTP (`blk.40`, `test-qwen4-mtp`, 100 % lossless)**:
+      - Optimal policy across 4 diverse workloads (`tech_en`, `code_zig`,
+        `story_fr`, `long1@256`, 192 gen tokens each): **`-Dmax-rows=3` with
+        adaptive `K ∈ {1, 2}` gated on `top1 − top2` logit margin `≥ 1.5`**
+        (computed at zero extra cost inside `argmaxPhases`), beating static
+        `K=1`, `K=2`, and `K=3` on every workload (mean **`228.0 tok/s`**,
+        `1.36×` vs `rows=1`, peak `20,900 MiB`, SM 1897 MHz, 58.5 °C):
+        - `tech_en` (same prompt as `llama.cpp` MTP `187.4 tok/s`):
+          **`246.6 tok/s`** (**+31.6 % faster than `llama.cpp` MTP**; `d1=90%`,
+          `d2=74%`).
+        - `code_zig`: **`237.1 tok/s`** (`d1=81%`, `d2=73%`, `+8.9 tok/s` over
+          static `K=2`).
+        - `story_fr`: **`219.8 tok/s`** (`d1=76%`, `d2=56%`).
+        - `long1@256`: **`208.4 tok/s`** (`d1=69%`, `d2=53%`); `long1@2048`
+          sparse recall: **`274.0 tok/s`** (`K=2`, `d1=d2=100%`).
       - MTP draft step (`MtpPrep + blk.40 + MtpHead + argmax`): **682–695 µs**
         (flat from ctx 8 to ctx 2048); no-head KV catch-up: **164–178 µs**
         (`r=1`), **211–225 µs** (`r=2`); `mmap` PLE gather: **10 µs**.
-      - `long1@256` (`d1 = 73 %`, `d2 = 48 %`): **`211.1 tok/s`** (`K=1`,
-        `-Dmax-rows=2`, `20,826 MiB`, SM 1956 MHz, 42.0 °C) and **`210.8 tok/s`**
-        (`K=2`, `-Dmax-rows=3`, `20,900 MiB`, SM 1950 MHz, 39.6 °C).
-      - `p1` (`d1 = 68.4 %`): **`200.6 tok/s`** (`K=1`, `20,900 MiB`, SM 1887 MHz,
-        48.3 °C).
-      - `long1@2048` sparse top-512 (`d1 = d2 = 100 %`, verbatim recall):
-        **`274.0 tok/s`** (`K=2`, `20,900 MiB`, SM 1887 MHz, 49.2 °C).
       - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
         1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`
-        (`K=2`) — neutrino is **+23–29 % faster** at `K=1` and **+12.5–46 %
-        faster** at `K=2`.
+        (`K=2`).
   - Next for Qwen4: **Lot 6** — KV cache compression and host RAM offload for
     long contexts (`>= 32k`).
 

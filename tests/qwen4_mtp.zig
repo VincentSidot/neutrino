@@ -140,9 +140,9 @@ fn prefillBoth(
         }
         try main_gpu.writeRows("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. chunk * ple_dim]));
         try main_gpu.enqueue(.phases_graph);
-        var top1_buf: [max_rows]u32 = undefined;
-        try main_gpu.readInts("top1", top1_buf[0..chunk]);
-        last_tok = top1_buf[chunk - 1];
+        var top1_buf: [2 * max_rows]u32 = undefined;
+        try main_gpu.readInts("top1", top1_buf[0 .. 2 * chunk]);
+        last_tok = top1_buf[2 * (chunk - 1)];
 
         if (mtp_gpu) |mtp| {
             try mtp.setRows(chunk);
@@ -166,6 +166,304 @@ fn prefillBoth(
     return last_tok;
 }
 
+const NamedPrompt = struct {
+    name: []const u8,
+    tokens: []const u32,
+};
+
+// Tokenized with llama-tokenize on Qwen4-35B-A3B (`<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n`).
+const sweep_prompts = [_]NamedPrompt{
+    .{
+        .name = "tech_en",
+        .tokens = &.{ 248045, 846, 198, 814, 20139, 303, 7472, 1204, 264, 72115, 21966, 42903, 4560, 20537, 4603, 9705, 6830, 29997, 321, 29044, 4603, 462, 28000, 32288, 47785, 383, 449, 220497, 220, 18, 15, 24, 15, 13, 248046, 198, 248045, 74455, 198 },
+    },
+    .{
+        .name = "code_zig",
+        .tokens = &.{ 248045, 846, 198, 7734, 264, 4101, 71253, 709, 421, 5004, 264, 5128, 12217, 9761, 4011, 440, 4336, 11, 2341, 11, 321, 14623, 18864, 6813, 13, 248046, 198, 248045, 74455, 198 },
+    },
+    .{
+        .name = "story_fr",
+        .tokens = &.{ 248045, 846, 198, 7734, 264, 2716, 3255, 303, 8323, 883, 264, 324, 55965, 51624, 852, 49296, 449, 13437, 34844, 11426, 1045, 7972, 36251, 23083, 451, 1238, 264, 13071, 13, 248046, 198, 248045, 74455, 198 },
+    },
+};
+
+const SpecPolicy = struct {
+    label: []const u8,
+    max_k: u32,
+    /// Stop drafting after `d_idx + 1` drafts if that draft's `top1 - top2`
+    /// logit margin is below `margin_thresh` (`null` = fixed `max_k`).
+    margin_thresh: ?f32 = null,
+};
+
+fn runSpecPolicy(
+    main_gpu: *engine.Engine(main_layout),
+    mtp_gpu: *engine.Engine(mtp_layout),
+    catchup_graphs: *const [max_rows]?cuda.GraphExec,
+    ple_source: *PleSource,
+    ple_batch: []f32,
+    prev_h_dev: cuda.DevicePtr,
+    prompt_name: []const u8,
+    prompt_ids: []const u32,
+    history: []u32,
+    ref_gen: []const u32,
+    spec_gen: []u32,
+    base_tps: f64,
+    policy: SpecPolicy,
+) !void {
+    const prefill_len = prompt_ids.len;
+    const gen_len = ref_gen.len;
+    @memcpy(history[0..prefill_len], prompt_ids);
+    var cur_tok = try prefillBoth(main_gpu, mtp_gpu, catchup_graphs, ple_source, ple_batch, prompt_ids, prev_h_dev);
+    try testing.expectEqual(ref_gen[0], cur_tok);
+
+    // Warm up every verify row count we may use so graph capture never pollutes steady-state timing.
+    var committed: usize = 0;
+    var passes: u32 = 0;
+    var total_drafted: u32 = 0;
+    var total_accepted: u32 = 0;
+    var acc_by_slot: [max_rows]u32 = @splat(0);
+    var drafted_by_slot: [max_rows]u32 = @splat(0);
+
+    var t_total_start: std.Io.Timestamp = undefined;
+    var steady_committed_start: usize = 0;
+    var draft_ns: u64 = 0;
+    var verify_ns: u64 = 0;
+    var catchup_ns: u64 = 0;
+    var ple_ns: u64 = 0;
+
+    var pass_tokens: [max_rows]u32 = undefined;
+    var verify_top1: [2 * max_rows]u32 = undefined;
+    var local_win: [2 + max_rows]u32 = undefined;
+
+    while (committed < gen_len) {
+        if (passes == 2) {
+            t_total_start = std.Io.Timestamp.now(io, .awake);
+            steady_committed_start = committed;
+            draft_ns = 0;
+            verify_ns = 0;
+            catchup_ns = 0;
+            ple_ns = 0;
+        }
+        const pos_base = prefill_len + committed;
+        spec_gen[committed] = cur_tok;
+        history[pos_base] = cur_tok;
+        try testing.expectEqual(ref_gen[committed], cur_tok);
+
+        const t_d0 = std.Io.Timestamp.now(io, .awake);
+        try mtp_gpu.setRows(1);
+        pass_tokens[0] = cur_tok;
+        var d_in: u32 = cur_tok;
+        var actual_k: u32 = 0;
+        for (0..policy.max_k) |d_idx| {
+            const h_src = if (d_idx == 0) prev_h_dev else mtp_gpu.registerPtr("res_hc", 0);
+            try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp_gpu.stream);
+            try mtp_gpu.writeRegister("tokens", std.mem.asBytes(&d_in));
+            try mtp_gpu.enqueue(.phases_graph);
+            var d_out: [2]u32 = undefined;
+            try mtp_gpu.readInts("top1", &d_out);
+            const margin: f32 = @bitCast(d_out[1]);
+            pass_tokens[d_idx + 1] = d_out[0];
+            d_in = d_out[0];
+            actual_k += 1;
+            drafted_by_slot[d_idx] += 1;
+            if (policy.margin_thresh) |thresh| {
+                if (margin < thresh) break;
+            }
+        }
+        draft_ns += @intCast(t_d0.untilNow(io, .awake).toNanoseconds());
+
+        const verify_rows = actual_k + 1;
+        const t_p0 = std.Io.Timestamp.now(io, .awake);
+        const prefix_len: usize = @min(2, pos_base);
+        for (0..prefix_len) |i| local_win[i] = history[pos_base - prefix_len + i];
+        for (0..verify_rows) |r| local_win[prefix_len + r] = pass_tokens[r];
+        for (0..verify_rows) |r| {
+            const vals = try ple_source.gather(local_win[0 .. prefix_len + verify_rows], prefix_len + r);
+            @memcpy(ple_batch[r * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], vals);
+        }
+        ple_ns += @intCast(t_p0.untilNow(io, .awake).toNanoseconds());
+
+        const t_v0 = std.Io.Timestamp.now(io, .awake);
+        try main_gpu.setRows(verify_rows);
+        try main_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
+        try main_gpu.writeRows("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. verify_rows * main_model.dims.ple_dim]));
+        try main_gpu.enqueue(.phases_graph);
+        try main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
+        verify_ns += @intCast(t_v0.untilNow(io, .awake).toNanoseconds());
+
+        var n_accepted: u32 = 0;
+        while (n_accepted < actual_k and verify_top1[2 * n_accepted] == pass_tokens[n_accepted + 1]) : (n_accepted += 1) {
+            acc_by_slot[n_accepted] += 1;
+        }
+        const next_tok = verify_top1[2 * n_accepted];
+        total_drafted += actual_k;
+        total_accepted += n_accepted;
+
+        for (0..n_accepted) |i| {
+            const c_idx = committed + 1 + i;
+            const accepted_tok = pass_tokens[i + 1];
+            spec_gen[c_idx] = accepted_tok;
+            history[pos_base + 1 + i] = accepted_tok;
+            if (c_idx < gen_len) try testing.expectEqual(ref_gen[c_idx], accepted_tok);
+        }
+
+        const new_pos: u32 = @intCast(pos_base + n_accepted + 1);
+        committed += n_accepted + 1;
+        cur_tok = next_tok;
+
+        const t_c0 = std.Io.Timestamp.now(io, .awake);
+        if (n_accepted < actual_k) {
+            try main_gpu.setPosition(new_pos);
+        }
+        try cuda.memory.copyDtoDAsync(prev_h_dev, main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp_gpu.stream);
+        try mtp_gpu.setPosition(@intCast(pos_base + 1));
+        if (n_accepted >= 1) {
+            try mtp_gpu.setRows(n_accepted);
+            try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[1 .. 1 + n_accepted]));
+            try cuda.memory.copyDtoDAsync(
+                mtp_gpu.registerPtr("mtp_h", 0),
+                main_gpu.registerPtr("res_hc", 0),
+                n_accepted * hc_row_bytes,
+                mtp_gpu.stream,
+            );
+            try mtp_gpu.runGraph(catchup_graphs[n_accepted - 1].?);
+        } else {
+            try mtp_gpu.wait();
+        }
+        catchup_ns += @intCast(t_c0.untilNow(io, .awake).toNanoseconds());
+        passes += 1;
+    }
+
+    const total_ns: u64 = @intCast(t_total_start.untilNow(io, .awake).toNanoseconds());
+    const steady_tokens = @as(f64, @floatFromInt(committed - steady_committed_start));
+    const steady_passes = @as(f64, @floatFromInt(passes - 2));
+    const spec_tps = steady_tokens / (@as(f64, @floatFromInt(total_ns)) / 1e9);
+    const mean_commit = @as(f64, @floatFromInt(committed)) / @as(f64, @floatFromInt(passes));
+    const mean_k = @as(f64, @floatFromInt(total_drafted)) / @as(f64, @floatFromInt(passes));
+    const acc_rate = 100.0 * @as(f64, @floatFromInt(total_accepted)) / @as(f64, @floatFromInt(total_drafted));
+    const gpu_ms = (@as(f64, @floatFromInt(verify_ns + draft_ns + catchup_ns)) / 1e6) / steady_passes;
+    const gpu_tps = (steady_tokens / steady_passes) / (gpu_ms / 1000.0);
+    std.debug.print(
+        "  [{s}] {s:<12}: {d:.1} tok/s (gpu {d:.1}, {d:.2}x) | k_avg={d:.2} commit={d:.2} acc={d:.1}% [",
+        .{ prompt_name, policy.label, spec_tps, gpu_tps, gpu_tps / base_tps, mean_k, mean_commit, acc_rate },
+    );
+    for (0..policy.max_k) |s| {
+        const p = if (drafted_by_slot[s] > 0) 100.0 * @as(f64, @floatFromInt(acc_by_slot[s])) / @as(f64, @floatFromInt(drafted_by_slot[s])) else 0.0;
+        std.debug.print("{s}d{d}:{d:.0}%", .{ if (s > 0) " " else "", s + 1, p });
+    }
+    std.debug.print(
+        "] | v={d:.2} d={d:.2} c={d:.2} ple={d:.2}ms\n",
+        .{
+            (@as(f64, @floatFromInt(verify_ns)) / 1e6) / steady_passes,
+            (@as(f64, @floatFromInt(draft_ns)) / 1e6) / steady_passes,
+            (@as(f64, @floatFromInt(catchup_ns)) / 1e6) / steady_passes,
+            (@as(f64, @floatFromInt(ple_ns)) / 1e6) / steady_passes,
+        },
+    );
+}
+
+fn benchmarkPrompt(
+    gpa: std.mem.Allocator,
+    main_gpu: *engine.Engine(main_layout),
+    mtp_gpu: *engine.Engine(mtp_layout),
+    catchup_graphs: *const [max_rows]?cuda.GraphExec,
+    ple_source: *PleSource,
+    ple_batch: []f32,
+    prev_h_dev: cuda.DevicePtr,
+    logits_buf: []f32,
+    prompt_name: []const u8,
+    prompt_ids: []const u32,
+    gen_len: usize,
+) !void {
+    const prefill_len = prompt_ids.len;
+    if (prefill_len + gen_len + max_rows > main_model.limits.max_ctx) return error.ContextExceeded;
+
+    const history = try gpa.alloc(u32, prefill_len + gen_len + max_rows);
+    defer gpa.free(history);
+    const ref_gen = try gpa.alloc(u32, gen_len);
+    defer gpa.free(ref_gen);
+    const spec_gen = try gpa.alloc(u32, gen_len + max_rows);
+    defer gpa.free(spec_gen);
+
+    // Run baseline once to record exact greedy reference sequence AND warm PLE pages for fair timing.
+    @memcpy(history[0..prefill_len], prompt_ids);
+    var cur_tok = try prefillBoth(main_gpu, null, catchup_graphs, ple_source, ple_batch, prompt_ids, prev_h_dev);
+    try main_gpu.readRegister("logits", logits_buf);
+    var check_top1: [2]u32 = undefined;
+    try main_gpu.readInts("top1", &check_top1);
+    try testing.expectEqual(cpuArgmax(logits_buf), check_top1[0]);
+
+    try main_gpu.setRows(1);
+    for (0..gen_len) |step_idx| {
+        ref_gen[step_idx] = cur_tok;
+        const pos = prefill_len + step_idx;
+        history[pos] = cur_tok;
+        const ple_vals = try ple_source.gather(history[0 .. pos + 1], pos);
+        try main_gpu.writeRegister("tokens", std.mem.asBytes(&cur_tok));
+        try main_gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(ple_vals));
+        try main_gpu.enqueue(.phases_graph);
+        var out_top1: [2]u32 = undefined;
+        try main_gpu.readInts("top1", &out_top1);
+        cur_tok = out_top1[0];
+    }
+
+    // Re-time baseline warm (PLE pages now resident in RAM, matching MTP).
+    @memcpy(history[0..prefill_len], prompt_ids);
+    cur_tok = try prefillBoth(main_gpu, null, catchup_graphs, ple_source, ple_batch, prompt_ids, prev_h_dev);
+    try main_gpu.setRows(1);
+    var base_start: std.Io.Timestamp = undefined;
+    for (0..gen_len) |step_idx| {
+        if (step_idx == 1) base_start = std.Io.Timestamp.now(io, .awake);
+        try testing.expectEqual(ref_gen[step_idx], cur_tok);
+        const pos = prefill_len + step_idx;
+        history[pos] = cur_tok;
+        const ple_vals = try ple_source.gather(history[0 .. pos + 1], pos);
+        try main_gpu.writeRegister("tokens", std.mem.asBytes(&cur_tok));
+        try main_gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(ple_vals));
+        try main_gpu.enqueue(.phases_graph);
+        var out_top1: [2]u32 = undefined;
+        try main_gpu.readInts("top1", &out_top1);
+        cur_tok = out_top1[0];
+    }
+    const base_ns: u64 = @intCast(base_start.untilNow(io, .awake).toNanoseconds());
+    const base_toks = @as(f64, @floatFromInt(gen_len - 1));
+    const base_tps = base_toks / (@as(f64, @floatFromInt(base_ns)) / 1e9);
+    const base_ms_tok = (@as(f64, @floatFromInt(base_ns)) / 1e6) / base_toks;
+    std.debug.print(
+        "\n  [{s}] baseline (rows=1, prefill={d}, gen={d}): {d:.1} tok/s ({d:.3} ms/tok)\n",
+        .{ prompt_name, prefill_len, gen_len, base_tps, base_ms_tok },
+    );
+
+    // Pre-capture verify graphs for all row counts 1..max_rows before timing dynamic K policies.
+    for (1..max_rows + 1) |r| {
+        try main_gpu.setRows(@intCast(r));
+        try main_gpu.reset();
+        try main_gpu.run(.phases_graph);
+    }
+
+    // Static K = 1 .. max_rows - 1.
+    const static_labels = [_][]const u8{ "K=1 fixed", "K=2 fixed", "K=3 fixed" };
+    var draft_k: u32 = 1;
+    while (draft_k < max_rows) : (draft_k += 1) {
+        try runSpecPolicy(main_gpu, mtp_gpu, catchup_graphs, ple_source, ple_batch, prev_h_dev, prompt_name, prompt_ids, history, ref_gen, spec_gen, base_tps, .{
+            .label = static_labels[draft_k - 1],
+            .max_k = draft_k,
+        });
+    }
+
+    // Adaptive margin-gated K (stop drafting early when top1-top2 margin < thresh).
+    if (max_rows >= 3) {
+        const dyn_policies = [_]SpecPolicy{
+            .{ .label = "dyn m>=1.5", .max_k = max_rows - 1, .margin_thresh = 1.5 },
+            .{ .label = "dyn m>=2.5", .max_k = max_rows - 1, .margin_thresh = 2.5 },
+            .{ .label = "dyn m>=3.5", .max_k = max_rows - 1, .margin_thresh = 3.5 },
+        };
+        for (dyn_policies) |pol| {
+            try runSpecPolicy(main_gpu, mtp_gpu, catchup_graphs, ple_source, ple_batch, prev_h_dev, prompt_name, prompt_ids, history, ref_gen, spec_gen, base_tps, pol);
+        }
+    }
+}
+
 test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless speculative decoding" {
     const gpa = std.heap.page_allocator;
     const main_arena = try loadArena(gpa, main_layout) orelse return error.SkipZigTest;
@@ -173,7 +471,9 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
     const mtp_arena = try loadArena(gpa, mtp_layout) orelse return error.SkipZigTest;
     defer gpa.free(mtp_arena);
 
-    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", mtp_options.prompt });
+    const is_sweep = std.mem.eql(u8, mtp_options.prompt, "sweep");
+    const dump_prompt = if (is_sweep) "long1" else mtp_options.prompt;
+    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", dump_prompt });
     defer gpa.free(dump_path);
     var dump = validate.Dump.open(gpa, io, .cwd(), dump_path) catch |err| switch (err) {
         error.FileNotFound => {
@@ -261,7 +561,7 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         try mtp_gpu.readRegister("logits", logits_buf);
         const ops_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(logits_buf));
         const ops_cpu_top1 = cpuArgmax(logits_buf);
-        var ops_gpu_top1: [1]u32 = undefined;
+        var ops_gpu_top1: [2]u32 = undefined;
         try mtp_gpu.readInts("top1", &ops_gpu_top1);
         try testing.expectEqual(ops_cpu_top1, ops_gpu_top1[0]);
 
@@ -276,10 +576,9 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         try mtp_gpu.readRegister("logits", logits_buf);
         const phases_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(logits_buf));
         const phases_cpu_top1 = cpuArgmax(logits_buf);
-        var phases_gpu_top1: [1]u32 = undefined;
+        var phases_gpu_top1: [2]u32 = undefined;
         try mtp_gpu.readInts("top1", &phases_gpu_top1);
         try testing.expectEqual(phases_cpu_top1, phases_gpu_top1[0]);
-        // QSA FlashDecoding uses ex2.approx so compare logits KL/top1 rather than bit-hash when pos >= 1.
         std.debug.print(
             "  mtp ops vs phases check: ops_top1={d} phases_top1={d} ops_hash={x:0>16} phases_hash={x:0>16}\n",
             .{ ops_gpu_top1[0], phases_gpu_top1[0], ops_hash, phases_hash },
@@ -292,7 +591,7 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         const reps: u32 = 32;
         try mtp_gpu.setRows(1);
         try mtp_gpu.seek(@intCast(prefill_len));
-        try mtp_gpu.run(.phases_graph); // warm up
+        try mtp_gpu.run(.phases_graph);
         const t_draft0 = std.Io.Timestamp.now(io, .awake);
         for (0..reps) |_| {
             try mtp_gpu.seek(@intCast(prefill_len));
@@ -304,7 +603,7 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         for (1..max_rows) |r| {
             try mtp_gpu.setRows(@intCast(r));
             try mtp_gpu.seek(@intCast(prefill_len));
-            try mtp_gpu.runGraph(catchup_graphs[r - 1].?); // warm up
+            try mtp_gpu.runGraph(catchup_graphs[r - 1].?);
             const t_cu0 = std.Io.Timestamp.now(io, .awake);
             for (0..reps) |_| {
                 try mtp_gpu.seek(@intCast(prefill_len));
@@ -316,199 +615,12 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         std.debug.print("\n", .{});
     }
 
-    // ---- Baseline greedy decode (`rows = 1`, `gen_len` tokens) ----
-    const history = try gpa.alloc(u32, prefill_len + gen_len + max_rows);
-    defer gpa.free(history);
-    const ref_gen = try gpa.alloc(u32, gen_len);
-    defer gpa.free(ref_gen);
-
-    @memcpy(history[0..prefill_len], prompt_ids);
-    var cur_tok = try prefillBoth(&main_gpu, null, &catchup_graphs, &ple_source, ple_batch, prompt_ids, prev_h_dev);
-    // Also verify GPU `top1[0]` matches CPU `argmax(logits[0])` on main_gpu!
-    try main_gpu.readRegister("logits", logits_buf);
-    var check_top1: [1]u32 = undefined;
-    try main_gpu.readInts("top1", &check_top1);
-    try testing.expectEqual(cpuArgmax(logits_buf), check_top1[0]);
-
-    try main_gpu.setRows(1);
-    var base_start: std.Io.Timestamp = undefined;
-    for (0..gen_len) |step_idx| {
-        if (step_idx == 1) base_start = std.Io.Timestamp.now(io, .awake);
-        ref_gen[step_idx] = cur_tok;
-        const pos = prefill_len + step_idx;
-        history[pos] = cur_tok;
-        const ple_vals = try ple_source.gather(history[0 .. pos + 1], pos);
-        try main_gpu.writeRegister("tokens", std.mem.asBytes(&cur_tok));
-        try main_gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(ple_vals));
-        try main_gpu.enqueue(.phases_graph);
-        var out_top1: [1]u32 = undefined;
-        try main_gpu.readInts("top1", &out_top1);
-        cur_tok = out_top1[0];
-    }
-    const base_ns: u64 = @intCast(base_start.untilNow(io, .awake).toNanoseconds());
-    const base_toks = @as(f64, @floatFromInt(gen_len - 1));
-    const base_tps = base_toks / (@as(f64, @floatFromInt(base_ns)) / 1e9);
-    const base_ms_tok = (@as(f64, @floatFromInt(base_ns)) / 1e6) / base_toks;
-    std.debug.print(
-        "  baseline (rows=1, prompt={s}, prefill={d}, gen={d}): {d:.1} tok/s ({d:.3} ms/tok)\n",
-        .{ mtp_options.prompt, prefill_len, gen_len, base_tps, base_ms_tok },
-    );
-
-    // ---- Native MTP speculative decoding for K = 1 .. max_rows - 1 ----
-    const spec_gen = try gpa.alloc(u32, gen_len + max_rows);
-    defer gpa.free(spec_gen);
-
-    var draft_k: u32 = 1;
-    while (draft_k < max_rows) : (draft_k += 1) {
-        const verify_rows = draft_k + 1;
-        @memcpy(history[0..prefill_len], prompt_ids);
-        cur_tok = try prefillBoth(&main_gpu, &mtp_gpu, &catchup_graphs, &ple_source, ple_batch, prompt_ids, prev_h_dev);
-        try testing.expectEqual(ref_gen[0], cur_tok);
-
-        // Warm up verify graph (`rows = verify_rows`) & draft graph (`rows = 1`) before steady-state timing.
-        var committed: usize = 0;
-        var passes: u32 = 0;
-        var total_drafted: u32 = 0;
-        var total_accepted: u32 = 0;
-        var acc_by_slot: [max_rows]u32 = @splat(0);
-        var acc_hist: [max_rows]u32 = @splat(0);
-
-        var t_total_start: std.Io.Timestamp = undefined;
-        var steady_committed_start: usize = 0;
-        var draft_ns: u64 = 0;
-        var verify_ns: u64 = 0;
-        var catchup_ns: u64 = 0;
-        var ple_ns: u64 = 0;
-
-        var pass_tokens: [max_rows]u32 = undefined;
-        var verify_top1: [max_rows]u32 = undefined;
-        var local_win: [2 + max_rows]u32 = undefined;
-
-        while (committed < gen_len) {
-            if (passes == 1) {
-                t_total_start = std.Io.Timestamp.now(io, .awake);
-                steady_committed_start = committed;
-                draft_ns = 0;
-                verify_ns = 0;
-                catchup_ns = 0;
-                ple_ns = 0;
-            }
-            const pos_base = prefill_len + committed;
-            spec_gen[committed] = cur_tok;
-            history[pos_base] = cur_tok;
-            try testing.expectEqual(ref_gen[committed], cur_tok);
-
-            // 1. Draft K tokens with `blk.40` (chained in GPU VRAM via DtoD `res_hc -> mtp_h`).
-            const t_d0 = std.Io.Timestamp.now(io, .awake);
-            try mtp_gpu.setRows(1);
-            pass_tokens[0] = cur_tok;
-            var d_in: u32 = cur_tok;
-            for (0..draft_k) |d_idx| {
-                const h_src = if (d_idx == 0) prev_h_dev else mtp_gpu.registerPtr("res_hc", 0);
-                try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp_gpu.stream);
-                try mtp_gpu.writeRegister("tokens", std.mem.asBytes(&d_in));
-                try mtp_gpu.enqueue(.phases_graph);
-                var d_out: [1]u32 = undefined;
-                try mtp_gpu.readInts("top1", &d_out);
-                pass_tokens[d_idx + 1] = d_out[0];
-                d_in = d_out[0];
-            }
-            draft_ns += @intCast(t_d0.untilNow(io, .awake).toNanoseconds());
-
-            // 2. Gather PLE embeddings for `[cur_tok, d_1, ..., d_K]`.
-            const t_p0 = std.Io.Timestamp.now(io, .awake);
-            const prefix_len: usize = @min(2, pos_base);
-            for (0..prefix_len) |i| local_win[i] = history[pos_base - prefix_len + i];
-            for (0..verify_rows) |r| local_win[prefix_len + r] = pass_tokens[r];
-            for (0..verify_rows) |r| {
-                const vals = try ple_source.gather(local_win[0 .. prefix_len + verify_rows], prefix_len + r);
-                @memcpy(ple_batch[r * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], vals);
-            }
-            ple_ns += @intCast(t_p0.untilNow(io, .awake).toNanoseconds());
-
-            // 3. Backbone verify pass (`rows = K + 1`).
-            const t_v0 = std.Io.Timestamp.now(io, .awake);
-            try main_gpu.setRows(verify_rows);
-            try main_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
-            try main_gpu.writeRows("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. verify_rows * main_model.dims.ple_dim]));
-            try main_gpu.enqueue(.phases_graph);
-            try main_gpu.readInts("top1", verify_top1[0..verify_rows]);
-            verify_ns += @intCast(t_v0.untilNow(io, .awake).toNanoseconds());
-
-            // 4. Greedy acceptance check against drafts.
-            var n_accepted: u32 = 0;
-            while (n_accepted < draft_k and verify_top1[n_accepted] == pass_tokens[n_accepted + 1]) : (n_accepted += 1) {
-                acc_by_slot[n_accepted] += 1;
-            }
-            const next_tok = verify_top1[n_accepted];
-            acc_hist[n_accepted] += 1;
-            total_drafted += draft_k;
-            total_accepted += n_accepted;
-
-            // Record accepted draft tokens and verify lossless match against baseline!
-            for (0..n_accepted) |i| {
-                const c_idx = committed + 1 + i;
-                const accepted_tok = pass_tokens[i + 1];
-                spec_gen[c_idx] = accepted_tok;
-                history[pos_base + 1 + i] = accepted_tok;
-                if (c_idx < gen_len) try testing.expectEqual(ref_gen[c_idx], accepted_tok);
-            }
-
-            const new_pos: u32 = @intCast(pos_base + n_accepted + 1);
-            committed += n_accepted + 1;
-            cur_tok = next_tok;
-
-            // 5. Rollback target & teacher-forced MTP KV catch-up (skipping MtpHead).
-            const t_c0 = std.Io.Timestamp.now(io, .awake);
-            if (n_accepted < draft_k) {
-                try main_gpu.setPosition(new_pos);
-            }
-            // Stash backbone `h[new_pos - 1]` (= `main.res_hc[n_accepted]`) for next Draft 0.
-            try cuda.memory.copyDtoDAsync(prev_h_dev, main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp_gpu.stream);
-            // Position `pos_base` in MTP KV ALREADY has exact `(cur_tok, prev_h)`.
-            // If `n_accepted >= 1`, catch up positions `pos_base + 1 .. pos_base + n_accepted`.
-            try mtp_gpu.setPosition(@intCast(pos_base + 1));
-            if (n_accepted >= 1) {
-                try mtp_gpu.setRows(n_accepted);
-                try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[1 .. 1 + n_accepted]));
-                try cuda.memory.copyDtoDAsync(
-                    mtp_gpu.registerPtr("mtp_h", 0),
-                    main_gpu.registerPtr("res_hc", 0),
-                    n_accepted * hc_row_bytes,
-                    mtp_gpu.stream,
-                );
-                try mtp_gpu.runGraph(catchup_graphs[n_accepted - 1].?);
-            } else {
-                try mtp_gpu.wait();
-            }
-            catchup_ns += @intCast(t_c0.untilNow(io, .awake).toNanoseconds());
-            passes += 1;
+    if (is_sweep) {
+        for (sweep_prompts) |sp| {
+            try benchmarkPrompt(gpa, &main_gpu, &mtp_gpu, &catchup_graphs, &ple_source, ple_batch, prev_h_dev, logits_buf, sp.name, sp.tokens, gen_len);
         }
-
-        const total_ns: u64 = @intCast(t_total_start.untilNow(io, .awake).toNanoseconds());
-        const steady_tokens = @as(f64, @floatFromInt(committed - steady_committed_start));
-        const steady_passes = @as(f64, @floatFromInt(passes - 1));
-        const spec_tps = steady_tokens / (@as(f64, @floatFromInt(total_ns)) / 1e9);
-        const mean_commit = @as(f64, @floatFromInt(committed)) / @as(f64, @floatFromInt(passes));
-        const acc_rate = 100.0 * @as(f64, @floatFromInt(total_accepted)) / @as(f64, @floatFromInt(total_drafted));
-        const peak = try cuda.memInfo();
-        std.debug.print(
-            "  MTP K={d} (rows={d}): {d:.1} tok/s ({d:.2}x) | commit={d:.2} tok/pass, acc={d:.1}% [",
-            .{ draft_k, verify_rows, spec_tps, spec_tps / base_tps, mean_commit, acc_rate },
-        );
-        for (0..draft_k) |s| {
-            const p = 100.0 * @as(f64, @floatFromInt(acc_by_slot[s])) / @as(f64, @floatFromInt(passes));
-            std.debug.print("{s}d{d}:{d:.0}%", .{ if (s > 0) " " else "", s + 1, p });
-        }
-        std.debug.print(
-            "] | verify={d:.2}ms draft={d:.2}ms catchup={d:.2}ms ple={d:.2}ms | vram={d} MiB | 100% lossless\n",
-            .{
-                (@as(f64, @floatFromInt(verify_ns)) / 1e6) / steady_passes,
-                (@as(f64, @floatFromInt(draft_ns)) / 1e6) / steady_passes,
-                (@as(f64, @floatFromInt(catchup_ns)) / 1e6) / steady_passes,
-                (@as(f64, @floatFromInt(ple_ns)) / 1e6) / steady_passes,
-                peak.used() / (1 << 20),
-            },
-        );
+        try benchmarkPrompt(gpa, &main_gpu, &mtp_gpu, &catchup_graphs, &ple_source, ple_batch, prev_h_dev, logits_buf, "long1@256", prompt_ids, gen_len);
+    } else {
+        try benchmarkPrompt(gpa, &main_gpu, &mtp_gpu, &catchup_graphs, &ple_source, ple_batch, prev_h_dev, logits_buf, mtp_options.prompt, prompt_ids, gen_len);
     }
 }

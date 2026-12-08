@@ -5,21 +5,20 @@ generic across architectures while tackling a modern hybrid-attention MoE with
 Hyper-Connections and an offloaded Per-Layer N-Gram Embedding table (PLE /
 Engram).
 
-> Status: **End-to-end validated & deeply optimized (`phases_graph`, Lot 4b) on
+> Status: **End-to-end validated & deeply optimized (`phases_graph`, Lot 4c) on
 > RTX 3090 (2026-12-08).** All 40 backbone layers (`30` Gated DeltaNet + `1` PLE
-> on `blk.1` + `10` QSA) + Head run with **native compact `IQ4_XS`/`Q5_K` and
-> 0-overhead coalesced SoA `Q4_K`/`Q6_K` kernels** (18.54 GiB device weights = 0
-> bytes overhead vs GGUF, peak **20,186 MiB / 19.71 GiB** VRAM) and `-Dact-bits=8`
-> (`Q8_1`-style activations) at **167.4 tok/s** (ctx ~76, **+22.6 % faster than
-> `llama.cpp` CUDA `136.5 tok/s`**, 50 % of HBM ceiling) and **156.6 tok/s**
-> (ctx ~2180, sparse top-512 QSA active). Validated on `p1` (8/8 top-1, KL
-> `7.444e-3`, `phases_graph == ops_graph` bit-for-bit), `long1` (2112 tokens:
-> perplexity **4.9519** vs `llama.cpp` **4.9170**, last 16 sparse positions
-> 16/16 top-1, KL `7.798e-5`), and `test-qwen4-layer` (**bit-for-bit GPU == CPU
-> twin** and **`phases == ops`**). Facts marked `[gguf]` were read directly from
-> the downloaded Unsloth `UD-IQ4_XS` shards with `tools/gguf_list.py --meta`,
-> and operator equations were verified against `llama.cpp` `4e79b8616`
-> (`src/models/qwen4exp.cpp`).
+> on `blk.1` + `10` QSA with GQA 8:1 shared-KV FlashDecoding) + Head run with
+> **native compact `IQ4_XS`/`Q5_K` and 0-overhead coalesced SoA `Q4_K`/`Q6_K`
+> kernels** (18.54 GiB device weights = 0 bytes overhead vs GGUF, peak
+> **20,186 MiB / 19.71 GiB** VRAM) and `-Dact-bits=8` (`Q8_1`-style activations)
+> at **173.9–174.3 tok/s** (ctx ~76, **+27.7 % faster than `llama.cpp` CUDA
+> `136.5 tok/s`**, 52 % of HBM ceiling) and **167.7 tok/s** (ctx ~2180, sparse
+> top-512 QSA active, 50 % of HBM ceiling). Validated on `p1` (8/8 top-1, KL
+> `9.368e-3`) and `long1` (2112 tokens: perplexity **4.9507** vs `llama.cpp`
+> **4.9170**, last 16 sparse positions 16/16 top-1, KL `9.040e-5`). Facts marked
+> `[gguf]` were read directly from the downloaded Unsloth `UD-IQ4_XS` shards
+> with `tools/gguf_list.py --meta`, and operator equations were verified against
+> `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp`).
 
 ## Weights on disk `[gguf]`
 
@@ -121,7 +120,7 @@ From the Shard 1 metadata (`general.architecture = qwen4exp`):
     `ffn_down_exps` (`Q4_K`), plus gated shared expert (`ffn_{gate,up,down}_shexp`
     in `Q8_0` and `ffn_gate_inp_shexp` in `F32`).
 
-## Measured budget, validation & speed (2026-12-08, Lot 4b)
+## Measured budget, validation & speed (2026-12-08, Lot 4c)
 
 From `zig build -Dtarget-model=qwen4_35b_a3b run -- budget` (all quant formats
 native compact — `IQ4_XS`/`Q5_K` verbatim, `Q4_K`/`Q6_K` 0-overhead coalesced
@@ -137,42 +136,41 @@ SoA, `Q8_0`, `BF16`, `F16`, `F32`):
   `2.789 GB/tok` (**336 tok/s**) @ ctx 1024.
 - **Correctness (`-Dact-bits=8`, `Q8_1`-style activations)**:
   - `p1` (`test-qwen4`, 8 positions vs `llama.cpp` `cuda_unfused`): **8 / 8**
-    top-1; KL mean **`7.444e-3`**, max `1.567e-2` (below `llama.cpp` CPU vs CUDA
-    KL mean `9.912e-3`, max `1.987e-2`, `7 / 8` top-1); `phases_graph ==
-    ops_graph` **bit-for-bit** (`outputs aa7371d52f1640d0`, `state
-    96cd871e7acf0166`).
+    top-1; KL mean **`9.368e-3`**, max `2.007e-2` (below `llama.cpp` CPU vs CUDA
+    KL mean `9.912e-3`, max `1.987e-2`, `7 / 8` top-1).
   - `long1` (`test-qwen4`, 2112 positions, exercising sparse top-512 QSA at
-    `pos 2048..2111`): perplexity **4.9519** (`mean NLL 1.599769`, better than
-    16-bit `4.9551`) vs `llama.cpp` **4.9170** (`mean NLL 1.592690`); last 16
-    sparse positions (`2096..2111`): **16 / 16** top-1, KL mean **`7.798e-5`**,
-    max `6.403e-4`.
-  - `test-qwen4-layer` (`blk.0..3`): **bit-for-bit parity** for GPU == CPU twin
-    and `phases == ops` across all 3 layer kinds (`DeltaNet`, `DeltaNet+PLE`,
-    `QSA`).
-- **Speed (`phases_graph`, `-Dact-bits=8`, 689 launches/token, 808 stages in
-  `82 x 64` sequences; `result_output` `Q6_K` at `477.8 µs` = `873 GB/s` =
+    `pos 2048..2111`): perplexity **4.9507** (`mean NLL 1.599529`, better than
+    16-bit `4.9551` and Lot 4b `4.9519`) vs `llama.cpp` **4.9170** (`mean NLL
+    1.592690`); last 16 sparse positions (`2096..2111`): **16 / 16** top-1, KL
+    mean **`9.040e-5`**, max `4.610e-4`.
+- **Speed (`phases_graph`, `-Dact-bits=8`, 669 launches/token, 678 stages in
+  `82 x 64` sequences; `result_output` `Q6_K` at `477.9 µs` = `873 GB/s` =
   `93.3%` of HBM peak)**:
-  - **Short context (`p1`, ctx ~76)**: **167.4 tok/s** (`6.0 ms/tok`, SM 1990
-    MHz, 35.4 °C, **50 % of HBM ceiling**) — **+22.6 % ahead of `llama.cpp`
+  - **Short context (`p1`, ctx ~76)**: **173.9–174.3 tok/s** (`5.7 ms/tok`, SM
+    1975 MHz, 38.5 °C, **52 % of HBM ceiling**) — **+27.7 % ahead of `llama.cpp`
     CUDA** (`llama-bench -p 0 -n 128 -r 3 -ngl 99 -fa 1 -ot 'per_layer_token_embd=CPU' -ot 'blk\.40\.=CPU'`:
     **136.5 tok/s**, `7.33 ms/tok`, SM 1986 MHz, 37.8 °C, peak 19,892 MiB) and
-    **7.0×** over Lot 3 unfused (`23.9 tok/s`).
-  - **Long context (`long1`, ctx ~2180, sparse top-512 QSA active)**: **156.6
-    tok/s** (`6.4 ms/tok`, SM 1961 MHz, 42.7 °C, peak `20,170 MiB`, **47 % of
-    HBM ceiling**), **+20 %** over Lot 4 (`130.6 tok/s`) and **21.4×** over the
-    initial `long1` baseline (`136.8 ms/tok`).
-  - **Key Lot 4b wins**:
+    **7.3×** over Lot 3 unfused (`23.9 tok/s`).
+  - **Long context (`long1`, ctx ~2180, sparse top-512 QSA active)**: **167.7
+    tok/s** (`6.0 ms/tok`, SM 1970 MHz, 40.9 °C, peak `20,186 MiB`, **50 % of
+    HBM ceiling**), **+11.1 tok/s** over Lot 4b (`156.6 tok/s`), **+28.4 %**
+    over Lot 4 (`130.6 tok/s`), and **22.9×** over the initial `long1` baseline
+    (`136.8 ms/tok`).
+  - **Key Lot 4b + 4c wins**:
     - 0-overhead coalesced SoA `Q6_K` & `Q4_K` (`result_output`: `654 → 478 µs`,
-      `ffn_moe_shexp_down`: `561 → 395 µs` with 2-wave 4-expert batched loads).
+      `ffn_moe_shexp_down`: `561 → 401 µs` with 2-wave 4-expert batched loads).
     - Configurable 8-bit `Q8_1`-style activations (`-Dact-bits=8`: `4× dp4a`,
       half SMEM footprint).
-    - Deep kernel fusions (`910 → 689` launches, `1383 → 808` stages): 4-CTA
+    - Deep kernel fusions (`910 → 669` launches, `1383 → 678` stages): 4-CTA
       SMEM `hc_combine_norm_quant`/`hc_norm_quant`, `hc_gate_mix` with 2-stage
-      SMEM `prepareAfter` + `ctaAfter` quantization, `gdn_delta_update_sq`
-      (`byWarpThenReduce`), 32-CTA `gdn_out_norm_gated`, single-kernel
-      `qsa_softmax`, vectorized `moe_topk` with parallel `exp` + exact shuffle
-      sum, `ffn_moe_shexp_gate_up` `ctaAfter` quantization, and 9-sum
-      `batchParts`/`batchStores` `ffn_moe_shexp_down`.
+      SMEM `prepareAfter` + `ctaAfter` quantization, `gdn_conv_qk_ba` (64 CTAs,
+      0 barriers), `gdn_delta_update_sq`, `gdn_out_norm_gated` (32 CTAs),
+      single-warp register `moe_topk` (`LOCAL: 0`), `ffn_moe_shexp_gate_up`
+      `ctaAfter` quantization, 9-sum `ffn_moe_shexp_down`, warp-parallel
+      `qsa_idx_k_store` (`62 → 25 µs`), `qsa_idx_q_norm_rope` (`40 → 34 µs`),
+      18-CTA `qsa_qk_norm_rope_kv` (`88 → 43 µs`), and **GQA 8:1 shared-KV
+      FlashDecoding** (`qsa_flash_split` 8-cell SMEM tile + `ex2.approx.ftz.f32`
+      + `qsa_flash_reduce` gate/quant: **`295 → 119 µs`** at ctx 1024, **2.48×**).
 
 ## Next steps
 

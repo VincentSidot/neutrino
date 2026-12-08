@@ -122,6 +122,8 @@ pub fn registers(comptime dims: family.Dims) []const desc.Register {
         .{ .name = "qsa_stat", .width = 2 * dims.n_head },
         .{ .name = "qsa_weights", .width = dims.n_head * (dims.indexer_top_k + dims.compress_ratio - 1) },
         .{ .name = "qsa_v_part", .width = 8 * dims.n_head * dims.head_dim },
+        .{ .name = "qsa_flash_out", .width = 32 * dims.n_head * dims.head_dim },
+        .{ .name = "qsa_flash_ml", .width = 32 * dims.n_head * 2 },
         .{ .name = "qsa_pregate", .width = dims.n_head * dims.head_dim },
         .{ .name = "qsa_gated", .width = dims.n_head * dims.head_dim },
         .{ .name = "qsa_gated_q", .width = dims.n_head * dims.head_dim / sub * words },
@@ -839,6 +841,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const qsa_bmax_width = 64;
     const qsa_bmax_blocks = (qsa_max_sel + qsa_bmax_width - 1) / qsa_bmax_width;
     const qsa_v_splits = 8;
+    const qsa_flash_splits = 32;
     const KvElem = f16;
     const inv_freqs: [rope_half]f32 = comptime blk: {
         @setEvalBranchQuota(100_000);
@@ -921,7 +924,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const qsa_phases: []const desc.Phase = &.{
             // k-pool indexer: raw key projection + pool update + query projection/norm/RoPE + block selection.
             floatGemv("indexer_k_raw", "indexer_k_proj", idx_dim, width, "cur", 0, "qsa_idx_k_raw", tap("qsa_idx_k_raw")),
-            each("qsa_idx_k_store", 1, null, qsaIdxKStore),
+            qsaIdxKStoreWarp(),
             floatGemv("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw", null),
             byWarp("qsa_idx_q_sq", idx_heads, null, qsaIdxQSqPart, qsaIdxQSqStore),
             each("indexer_q", idx_heads * (idx_dim - rope_half), tap("qsa_idx_q"), qsaIdxQNormRopeItem),
@@ -957,24 +960,22 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .{ .field = "attn_qkv_gate", .rows = qkvz_rows, .entry = 0, .out = "gdn_qkvz" },
                 .{ .field = "ssm_beta_alpha", .rows = 2 * n_v_heads, .entry = 0, .out = "gdn_ba" },
             }, width, cur_op, cfg.max_rows),
-            each("gdn_conv_silu_ba", conv_ch + n_v_heads, null, deltaConvSiluAndBa),
-            prim.byWarpThen("gdn_qk_l2", 2 * n_k_heads, null, deltaQkSq, deltaNoStore, deltaQkAfter),
+            gdnConvQkBa(),
             prim.alone(prim.byWarpThenReduce("gdn_delta_update_sq", dims.ssm_d_inner, null, deltaSkPart, deltaSkStore, deltaUpdateAndSqPart, deltaSqStore)),
             blk: {
-                var p = prim.alone(prim.byWarpThen("gdn_out_norm_gated", n_v_heads, null, deltaOutSq, deltaNoStore, deltaOutAfter));
+                var phase = prim.alone(prim.byWarpThen("gdn_out_norm_gated", n_v_heads, null, deltaOutSq, deltaNoStore, deltaOutAfter));
                 // 32 V-heads -> 32 CTAs x 1 warp across 32 SMs, zero grid barriers!
-                p.lanes = quant.float.row_lanes;
-                break :blk p;
+                phase.lanes = quant.float.row_lanes;
+                break :blk phase;
             },
             splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op),
         };
 
         const qsa_fused_phases: []const desc.Phase = &.{
             prim.alone(floatGemv("indexer_k_raw", "indexer_k_proj", idx_dim, width, "cur", 0, "qsa_idx_k_raw", null)),
-            each("qsa_idx_k_store", 1, null, qsaIdxKStore),
+            qsaIdxKStoreWarp(),
             prim.alone(floatGemv("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw", null)),
-            byWarp("qsa_idx_q_sq", idx_heads, null, qsaIdxQSqPart, qsaIdxQSqStore),
-            each("indexer_q", idx_heads * (idx_dim - rope_half), null, qsaIdxQNormRopeItem),
+            qsaIdxQNormRope(),
             prim.alone(prim.byWarpSums("qsa_idx_score", max_pools, 4, qsaIdxScoreParts, qsaIdxScoreStore)),
             each("qsa_idx_select", max_pools, null, qsaIdxSelect),
             prim.gemvSet("qsa_qkv", &.{
@@ -982,29 +983,20 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .{ .field = "attn_k", .rows = qsa_kv_width, .entry = 0, .out = "qsa_k_raw" },
                 .{ .field = "attn_v", .rows = qsa_kv_width, .entry = 0, .out = "qsa_v" },
             }, width, cur_op, cfg.max_rows),
-            each("gate_reshaped", qsa_q_width, null, qsaSplitGate),
-            byWarp("qsa_q_sq", qsa_n_head, null, qsaQSqPart, qsaQSqStore),
-            each("Qcur", qsa_n_head * (qsa_head_dim - rope_half), null, qsaQNormRopeItem),
-            byWarp("qsa_k_sq", qsa_n_kv, null, qsaKSqPart, qsaKSqStore),
-            each("Kcur", qsa_n_kv * (qsa_head_dim - rope_half), null, qsaKNormRopeItem),
-            each("qsa_kv_store", qsa_kv_width, null, qsaKvStore),
-            prim.alone(prim.byWarpSums("qsa_scores", qsa_score_groups * qsa_max_sel, 4, qsaScoreParts, qsaScoreStores)),
-            qsaSoftmaxFused(),
-            prim.alone(each("qsa_v_parts", qsa_v_splits * qsa_q_width, null, qsaValuePart)),
-            each("attn_pregate", qsa_q_width, null, qsaValueReduce),
-            each("attn_gated", qsa_q_width, null, qsaGateApply),
-            quantise("qsa_gated_quant", "qsa_gated", 0, qsa_q_width, qsa_op, 0),
+            qsaQkNormRopeKv(),
+            qsaFlashSplit(),
+            qsaFlashReduce(),
             splitK2Q8Gemv("attn_output", "attn_output", width, qsa_q_width, qsa_op),
         };
 
         const moe_fused_phases: []const desc.Phase = &.{
             blk: {
-                var p = prim.alone(byWarp("ffn_moe_router", dims.n_expert + 1, null, routerAndShexpPart, routerAndShexpStore));
+                var phase = prim.alone(byWarp("ffn_moe_router", dims.n_expert + 1, null, routerAndShexpPart, routerAndShexpStore));
                 // 1 warp/CTA -> 257 CTAs across all 82 SMs (instead of 65 leaving 17 SMs idle).
-                p.lanes = quant.float.row_lanes;
-                break :blk p;
+                phase.lanes = quant.float.row_lanes;
+                break :blk phase;
             },
-            moeTopKShared(),
+            moeTopKWarp(),
             moeAndShexpGateUpSwiglu(),
             moeAndShexpDown(),
         };
@@ -1032,17 +1024,6 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         // ---- QSA (Qwen Sparse Attention + k-pool indexer + IMRoPE) ---------
 
-        inline fn applyRope(vec_ptr: anytype, pos: u32) void {
-            const pos_f: f32 = @floatFromInt(pos);
-            for (0..rope_half) |pair| {
-                const trig = mathx.sinCos(pos_f * inv_freqs[pair]);
-                const val0 = vec_ptr[pair];
-                const val1 = vec_ptr[pair + rope_half];
-                vec_ptr[pair] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
-                vec_ptr[pair + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
-            }
-        }
-
         inline fn qsaKeys(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv")) {
             return b.stateAs(KvElem, "kv") + @as(u64, pos) * 2 * qsa_kv_width;
         }
@@ -1051,33 +1032,174 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return b.stateAs(KvElem, "kv") + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
         }
 
-        fn qsaIdxKStore(b: anytype, token: u32, _: u32) void {
-            const pos = b.step().pos + token;
-            const buf = b.state("idx_k");
-            const raw_dst = buf + @as(u64, pos) * idx_dim;
-            const src = b.reg("qsa_idx_k_raw", token);
-            for (0..idx_dim) |dim| raw_dst[dim] = src[dim];
-
-            if ((pos + 1) % kpool == 0) {
-                const blk_idx = pos / kpool;
-                const blk_start = blk_idx * kpool;
-                const pool_dst = buf + (@as(u64, cfg.max_ctx) + blk_idx) * idx_dim;
-                const inv_pool: f32 = 1.0 / @as(f32, @floatFromInt(kpool));
-                var sum_sq: f32 = 0;
-                for (0..idx_dim) |dim| {
-                    var avg: f32 = 0;
-                    for (0..kpool) |off| {
-                        avg += buf[@as(u64, blk_start + @as(u32, @intCast(off))) * idx_dim + dim];
+        /// Warp-parallel k-pool indexer key store: 1 CTA x 32 lanes (4 strided
+        /// dims per lane, zero cross-lane dependencies, parallel RMSNorm + RoPE).
+        fn qsaIdxKStoreWarp() desc.Phase {
+            comptime std.debug.assert(idx_dim == 128 and rope_half == quant.float.row_lanes);
+            const impl = struct {
+                fn part(b: anytype, token: u32, _: u32, member: u32) f32 {
+                    const pos = b.step().pos + token;
+                    const buf = b.state("idx_k");
+                    const raw_dst = buf + @as(u64, pos) * idx_dim;
+                    const src = b.reg("qsa_idx_k_raw", token);
+                    var cur: [4]f32 = undefined;
+                    inline for (0..4) |grp| {
+                        const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                        const val = src[dim];
+                        cur[grp] = val;
+                        raw_dst[dim] = val;
                     }
-                    avg *= inv_pool;
-                    pool_dst[dim] = avg;
-                    sum_sq = @mulAdd(f32, avg, avg, sum_sq);
+                    if ((pos + 1) % kpool != 0) return 0;
+
+                    const blk_idx = pos / kpool;
+                    const blk_start = blk_idx * kpool;
+                    const pool_dst = buf + (@as(u64, cfg.max_ctx) + blk_idx) * idx_dim;
+                    const inv_pool: f32 = 1.0 / @as(f32, @floatFromInt(kpool));
+                    var sum_sq: f32 = 0;
+                    inline for (0..4) |grp| {
+                        const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                        var avg: f32 = 0;
+                        inline for (0..kpool - 1) |off| {
+                            avg += buf[@as(u64, blk_start + @as(u32, @intCast(off))) * idx_dim + dim];
+                        }
+                        avg = (avg + cur[grp]) * inv_pool;
+                        pool_dst[dim] = avg;
+                        sum_sq = @mulAdd(f32, avg, avg, sum_sq);
+                    }
+                    return sum_sq;
                 }
-                const scale = rmsScale(sum_sq, idx_dim, dims.norm_eps);
-                const norm_w = b.tensor("indexer_k_norm");
-                for (0..idx_dim) |dim| pool_dst[dim] = pool_dst[dim] * scale * norm_w[dim];
-                applyRope(pool_dst, blk_start);
-            }
+                fn after(b: anytype, token: u32, _: u32, member: u32, total: f32) void {
+                    const pos = b.step().pos + token;
+                    if ((pos + 1) % kpool != 0) return;
+
+                    const blk_idx = pos / kpool;
+                    const blk_start = blk_idx * kpool;
+                    const buf = b.state("idx_k");
+                    const pool_dst = buf + (@as(u64, cfg.max_ctx) + blk_idx) * idx_dim;
+                    const scale = rmsScale(total, idx_dim, dims.norm_eps);
+                    const norm_w = b.tensor("indexer_k_norm");
+                    const pos_f: f32 = @floatFromInt(blk_start);
+                    const trig = mathx.sinCos(pos_f * inv_freqs[member]);
+                    const val0 = pool_dst[member] * scale * norm_w[member];
+                    const val1 = pool_dst[member + rope_half] * scale * norm_w[member + rope_half];
+                    pool_dst[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                    pool_dst[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                    inline for (2..4) |grp| {
+                        const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                        pool_dst[dim] = pool_dst[dim] * scale * norm_w[dim];
+                    }
+                }
+            };
+            var phase = prim.alone(prim.byWarpThen("qsa_idx_k_store", 1, null, impl.part, deltaNoStore, impl.after));
+            phase.lanes = quant.float.row_lanes;
+            return phase;
+        }
+
+        /// Single 4-CTA x 32-thread fused indexer Q RMSNorm + RoPE (zero global
+        /// barriers, bit-identical to `qsa_idx_q_sq + indexer_q`).
+        fn qsaIdxQNormRope() desc.Phase {
+            comptime std.debug.assert(idx_dim == 128 and rope_half == quant.float.row_lanes);
+            const impl = struct {
+                fn after(b: anytype, token: u32, head: u32, member: u32, total: f32) void {
+                    const src = b.reg("qsa_idx_q_raw", token) + head * idx_dim;
+                    const dst = b.reg("qsa_idx_q", token) + head * idx_dim;
+                    const scale = rmsScale(total, idx_dim, dims.norm_eps);
+                    const norm_w = b.tensor("indexer_q_norm");
+                    const pos_f: f32 = @floatFromInt(b.step().pos + token);
+                    const trig = mathx.sinCos(pos_f * inv_freqs[member]);
+                    const val0 = src[member] * scale * norm_w[member];
+                    const val1 = src[member + rope_half] * scale * norm_w[member + rope_half];
+                    dst[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                    dst[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                    inline for (2..4) |grp| {
+                        const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                        dst[dim] = src[dim] * scale * norm_w[dim];
+                    }
+                }
+            };
+            var phase = prim.alone(prim.byWarpThen("qsa_idx_q_norm_rope", idx_heads, null, qsaIdxQSqPart, deltaNoStore, impl.after));
+            phase.lanes = quant.float.row_lanes;
+            return phase;
+        }
+
+        /// Single 18-CTA x 32-thread fused QSA Q/K/V prep (16 Q heads + 2 KV
+        /// heads, zero global barriers): splits gate, applies head RMSNorm +
+        /// IMRoPE, and writes F16 KV cache, bit-identical to `gate_reshaped..6`.
+        fn qsaQkNormRopeKv() desc.Phase {
+            comptime std.debug.assert(qsa_head_dim == 256 and rope_half == quant.float.row_lanes);
+            const impl = struct {
+                fn part(b: anytype, token: u32, item: u32, member: u32) f32 {
+                    if (item < qsa_n_head) {
+                        const head = item;
+                        const full = b.reg("qsa_q_full", token) + head * (2 * qsa_head_dim);
+                        const gate_src = full + qsa_head_dim + member * 8;
+                        const gate_dst = b.reg("qsa_gate", token) + head * qsa_head_dim + member * 8;
+                        const src_space = comptime @typeInfo(@TypeOf(gate_src)).pointer.attrs.@"addrspace" orelse .generic;
+                        const dst_space = comptime @typeInfo(@TypeOf(gate_dst)).pointer.attrs.@"addrspace" orelse .generic;
+                        const R4 = *align(16) addrspace(src_space) const @Vector(4, f32);
+                        const W4 = *align(16) addrspace(dst_space) @Vector(4, f32);
+                        @as(W4, @ptrCast(@alignCast(gate_dst))).* = @as(R4, @ptrCast(@alignCast(gate_src))).*;
+                        @as(W4, @ptrCast(@alignCast(gate_dst + 4))).* = @as(R4, @ptrCast(@alignCast(gate_src + 4))).*;
+                        return squaresPart(full, qsa_head_dim, member);
+                    }
+                    const kv_head = item - qsa_n_head;
+                    const pos = b.step().pos + token;
+                    const v_src = b.reg("qsa_v", token) + kv_head * qsa_head_dim + member * 8;
+                    const v_dst = qsaValues(b, pos) + kv_head * qsa_head_dim + member * 8;
+                    const v_src_space = comptime @typeInfo(@TypeOf(v_src)).pointer.attrs.@"addrspace" orelse .generic;
+                    const v_dst_space = comptime @typeInfo(@TypeOf(v_dst)).pointer.attrs.@"addrspace" orelse .generic;
+                    const R4 = *align(16) addrspace(v_src_space) const @Vector(4, f32);
+                    const W4 = *align(8) addrspace(v_dst_space) @Vector(4, KvElem);
+                    const lo: @Vector(4, KvElem) = @floatCast(@as(R4, @ptrCast(@alignCast(v_src))).*);
+                    const hi: @Vector(4, KvElem) = @floatCast(@as(R4, @ptrCast(@alignCast(v_src + 4))).*);
+                    @as(W4, @ptrCast(@alignCast(v_dst))).* = lo;
+                    @as(W4, @ptrCast(@alignCast(v_dst + 4))).* = hi;
+                    return squaresPart(b.reg("qsa_k_raw", token) + kv_head * qsa_head_dim, qsa_head_dim, member);
+                }
+                fn after(b: anytype, token: u32, item: u32, member: u32, total: f32) void {
+                    const pos = b.step().pos + token;
+                    const pos_f: f32 = @floatFromInt(pos);
+                    const trig = mathx.sinCos(pos_f * inv_freqs[member]);
+                    const scale = rmsScale(total, qsa_head_dim, dims.norm_eps);
+                    if (item < qsa_n_head) {
+                        const head = item;
+                        const src = b.reg("qsa_q_full", token) + head * (2 * qsa_head_dim);
+                        const dst = b.reg("qsa_q", token) + head * qsa_head_dim;
+                        const norm_w = b.tensor("attn_q_norm");
+                        const val0 = src[member] * scale * norm_w[member];
+                        const val1 = src[member + rope_half] * scale * norm_w[member + rope_half];
+                        dst[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                        dst[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                        inline for (2..8) |grp| {
+                            const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                            dst[dim] = src[dim] * scale * norm_w[dim];
+                        }
+                    } else {
+                        const kv_head = item - qsa_n_head;
+                        const src = b.reg("qsa_k_raw", token) + kv_head * qsa_head_dim;
+                        const dst_k = b.reg("qsa_k", token) + kv_head * qsa_head_dim;
+                        const kv_dst = qsaKeys(b, pos) + kv_head * qsa_head_dim;
+                        const norm_w = b.tensor("attn_k_norm");
+                        const val0 = src[member] * scale * norm_w[member];
+                        const val1 = src[member + rope_half] * scale * norm_w[member + rope_half];
+                        const rot0 = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                        const rot1 = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                        dst_k[member] = rot0;
+                        dst_k[member + rope_half] = rot1;
+                        kv_dst[member] = @floatCast(rot0);
+                        kv_dst[member + rope_half] = @floatCast(rot1);
+                        inline for (2..8) |grp| {
+                            const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                            const normed = src[dim] * scale * norm_w[dim];
+                            dst_k[dim] = normed;
+                            kv_dst[dim] = @floatCast(normed);
+                        }
+                    }
+                }
+            };
+            var phase = prim.alone(prim.byWarpThen("qsa_qk_norm_rope_kv", qsa_n_head + qsa_n_kv, null, impl.part, deltaNoStore, impl.after));
+            phase.lanes = quant.float.row_lanes;
+            return phase;
         }
 
         fn qsaIdxQSqPart(b: anytype, token: u32, head: u32, member: u32) f32 {
@@ -1320,59 +1442,326 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }
         }
 
-        /// Single 16-CTA x 32-thread fused QSA softmax (`1` warp per Q-head, zero
-        /// grid barriers): computes exact max (`warpMax`), writes `qsa_weights`,
-        /// and accumulates exact stride-32 sum (`warpSum`), bit-identical to
-        /// `qsa_bmax + qsa_max + qsa_exp + qsa_sum`.
-        fn qsaSoftmaxFused() desc.Phase {
+        /// Fast base-2 exponential: single SFU instruction (`ex2.approx.ftz.f32`)
+        /// on sm_86, `@exp2` on host. Used for FlashDecoding online softmax where
+        /// Q is pre-scaled by `qsa_kq_scale * log2(e)`.
+        inline fn fastExp2(val: f32) f32 {
+            if (comptime builtin.cpu.arch == .nvptx64) {
+                return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
+                    : [out] "=f" (-> f32),
+                    : [in] "f" (val),
+                );
+            }
+            return @exp2(val);
+        }
+
+        /// GQA 8:1 shared-KV FlashDecoding split kernel: `2 kv_heads x 32 splits`
+        /// = 64 CTAs x 256 threads (8 warps = 1 warp per Q head). Cooperatively
+        /// tiles 8 F16 K/V cells into 8 KiB SMEM (`2 x LDG.128` overlapped before
+        /// `STS.128`), reads each KV cell ONCE across all 8 Q heads (8x less KV
+        /// bandwidth), and uses tile-wise online softmax with `ex2.approx.ftz.f32`.
+        fn qsaFlashSplit() desc.Phase {
+            const tile_cells: u32 = 8;
+            const lanes: u32 = qsa_gqa * quant.float.row_lanes;
+            const k_tile_bytes: usize = tile_cells * qsa_head_dim * @sizeOf(KvElem);
+            const log2_e: f32 = std.math.log2e;
+            comptime std.debug.assert(qsa_gqa == 8 and qsa_head_dim == 256 and lanes == 256);
             const impl = struct {
                 fn items(rows: u32) u32 {
-                    return rows * qsa_n_head;
+                    return rows * qsa_n_kv * qsa_flash_splits * lanes;
                 }
-                fn part(x: anytype, b: anytype, item: u32, member: u32) f32 {
-                    const token = item / qsa_n_head;
-                    const head = item % qsa_n_head;
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const cta = item / lanes;
+                    const token = cta / (qsa_n_kv * qsa_flash_splits);
+                    const rem = cta % (qsa_n_kv * qsa_flash_splits);
+                    const kv_head = rem / qsa_flash_splits;
+                    const split = rem % qsa_flash_splits;
                     const n_sel = b.regInts("qsa_sel_count", token)[0];
-                    const scores = b.reg("qsa_scores", token) + head * qsa_max_sel;
-                    const weights = b.reg("qsa_weights", token) + head * qsa_max_sel;
-                    // Initialise with finite `scores[0]` (never `-inf` under `-Ofast` `ninf`).
-                    var most: f32 = scores[0];
-                    var slot = member;
-                    while (slot < n_sel) : (slot += quant.float.row_lanes) {
-                        most = @max(most, scores[slot]);
+                    const first = split * n_sel / qsa_flash_splits;
+                    const end = (split + 1) * n_sel / qsa_flash_splits;
+                    const sel_cells = b.regInts("qsa_sel_cells", token);
+
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const warp = x.lane / quant.float.row_lanes;
+                        const lane = x.lane % quant.float.row_lanes;
+                        const q_head = kv_head * qsa_gqa + warp;
+                        const ml_base = (q_head * qsa_flash_splits + split) * 2;
+                        if (first >= end) {
+                            if (lane == 0) {
+                                b.reg("qsa_flash_ml", token)[ml_base] = -std.math.floatMax(f32);
+                                b.reg("qsa_flash_ml", token)[ml_base + 1] = 0.0;
+                            }
+                            return;
+                        }
+                        const q_ptr = b.reg("qsa_q", token) + q_head * qsa_head_dim + lane * 8;
+                        const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                        const R4 = *align(16) addrspace(q_space) const @Vector(4, f32);
+                        const scale_v: @Vector(4, f32) = @splat(qsa_kq_scale * log2_e);
+                        const q_lo = @as(R4, @ptrCast(@alignCast(q_ptr))).* * scale_v;
+                        const q_hi = @as(R4, @ptrCast(@alignCast(q_ptr + 4))).* * scale_v;
+
+                        var m_cur: f32 = -std.math.floatMax(f32);
+                        var l_cur: f32 = 0.0;
+                        var acc_lo: @Vector(4, f32) = @splat(0);
+                        var acc_hi: @Vector(4, f32) = @splat(0);
+
+                        const k_smem = x.staged(@Vector(8, KvElem), 0);
+                        const v_smem = x.staged(@Vector(8, KvElem), k_tile_bytes);
+                        const t_cell0 = x.lane / 64;
+                        const is_v = (x.lane >> 5) & 1;
+                        const t_lane = x.lane & 31;
+
+                        var step = first;
+                        while (step < end) : (step += tile_cells) {
+                            const tile_len: u32 = @min(tile_cells, end - step);
+                            if (tile_len == tile_cells) {
+                                // Issue both 128-bit KV loads together before writing SMEM.
+                                const cell0 = sel_cells[step + t_cell0];
+                                const cell1 = sel_cells[step + t_cell0 + 4];
+                                const base0 = if (is_v == 0) qsaKeys(b, cell0) else qsaValues(b, cell0);
+                                const base1 = if (is_v == 0) qsaKeys(b, cell1) else qsaValues(b, cell1);
+                                const ptr0 = base0 + kv_head * qsa_head_dim + t_lane * 8;
+                                const ptr1 = base1 + kv_head * qsa_head_dim + t_lane * 8;
+                                const kv_space = comptime @typeInfo(@TypeOf(ptr0)).pointer.attrs.@"addrspace" orelse .generic;
+                                const R8 = *align(16) addrspace(kv_space) const @Vector(8, KvElem);
+                                const vec0 = @as(R8, @ptrCast(@alignCast(ptr0))).*;
+                                const vec1 = @as(R8, @ptrCast(@alignCast(ptr1))).*;
+                                if (is_v == 0) {
+                                    k_smem[t_cell0 * 32 + t_lane] = vec0;
+                                    k_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
+                                } else {
+                                    v_smem[t_cell0 * 32 + t_lane] = vec0;
+                                    v_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
+                                }
+                                asm volatile ("bar.sync 0;");
+
+                                // Compute all 8 scores in the tile first -> 1 rescale per 8 cells!
+                                var scores: [tile_cells]f32 = undefined;
+                                inline for (0..tile_cells) |t_idx| {
+                                    const k_vec: @Vector(8, f32) = k_smem[t_idx * 32 + lane];
+                                    var dot: f32 = 0;
+                                    inline for (0..4) |off| dot = @mulAdd(f32, k_vec[off], q_lo[off], dot);
+                                    inline for (0..4) |off| dot = @mulAdd(f32, k_vec[off + 4], q_hi[off], dot);
+                                    scores[t_idx] = quant.group.warpSum(quant.float.row_lanes, dot);
+                                }
+                                var m_tile = scores[0];
+                                inline for (1..tile_cells) |t_idx| m_tile = @max(m_tile, scores[t_idx]);
+                                const m_new = @max(m_cur, m_tile);
+                                const rescale: f32 = if (l_cur == 0.0) 0.0 else fastExp2(m_cur - m_new);
+                                const res_v: @Vector(4, f32) = @splat(rescale);
+                                acc_lo *= res_v;
+                                acc_hi *= res_v;
+                                l_cur *= rescale;
+                                m_cur = m_new;
+
+                                inline for (0..tile_cells) |t_idx| {
+                                    const weight = fastExp2(scores[t_idx] - m_cur);
+                                    l_cur += weight;
+                                    const v_vec: @Vector(8, f32) = v_smem[t_idx * 32 + lane];
+                                    const v_lo: @Vector(4, f32) = .{ v_vec[0], v_vec[1], v_vec[2], v_vec[3] };
+                                    const v_hi: @Vector(4, f32) = .{ v_vec[4], v_vec[5], v_vec[6], v_vec[7] };
+                                    const w_v: @Vector(4, f32) = @splat(weight);
+                                    acc_lo = @mulAdd(@Vector(4, f32), w_v, v_lo, acc_lo);
+                                    acc_hi = @mulAdd(@Vector(4, f32), w_v, v_hi, acc_hi);
+                                }
+                            } else {
+                                if (t_cell0 < tile_len) {
+                                    const cell0 = sel_cells[step + t_cell0];
+                                    const base0 = if (is_v == 0) qsaKeys(b, cell0) else qsaValues(b, cell0);
+                                    const ptr0 = base0 + kv_head * qsa_head_dim + t_lane * 8;
+                                    const kv_space = comptime @typeInfo(@TypeOf(ptr0)).pointer.attrs.@"addrspace" orelse .generic;
+                                    const vec0 = @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr0))).*;
+                                    if (is_v == 0) {
+                                        k_smem[t_cell0 * 32 + t_lane] = vec0;
+                                    } else {
+                                        v_smem[t_cell0 * 32 + t_lane] = vec0;
+                                    }
+                                }
+                                if (t_cell0 + 4 < tile_len) {
+                                    const cell1 = sel_cells[step + t_cell0 + 4];
+                                    const base1 = if (is_v == 0) qsaKeys(b, cell1) else qsaValues(b, cell1);
+                                    const ptr1 = base1 + kv_head * qsa_head_dim + t_lane * 8;
+                                    const kv_space = comptime @typeInfo(@TypeOf(ptr1)).pointer.attrs.@"addrspace" orelse .generic;
+                                    const vec1 = @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr1))).*;
+                                    if (is_v == 0) {
+                                        k_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
+                                    } else {
+                                        v_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
+                                    }
+                                }
+                                asm volatile ("bar.sync 0;");
+
+                                var t_idx: u32 = 0;
+                                while (t_idx < tile_len) : (t_idx += 1) {
+                                    const k_vec: @Vector(8, f32) = k_smem[t_idx * 32 + lane];
+                                    var dot: f32 = 0;
+                                    inline for (0..4) |off| dot = @mulAdd(f32, k_vec[off], q_lo[off], dot);
+                                    inline for (0..4) |off| dot = @mulAdd(f32, k_vec[off + 4], q_hi[off], dot);
+                                    const score = quant.group.warpSum(quant.float.row_lanes, dot);
+
+                                    const m_new = @max(m_cur, score);
+                                    const rescale: f32 = if (l_cur == 0.0) 0.0 else fastExp2(m_cur - m_new);
+                                    const weight = fastExp2(score - m_new);
+                                    l_cur = @mulAdd(f32, l_cur, rescale, weight);
+                                    m_cur = m_new;
+
+                                    const v_vec: @Vector(8, f32) = v_smem[t_idx * 32 + lane];
+                                    const v_lo: @Vector(4, f32) = .{ v_vec[0], v_vec[1], v_vec[2], v_vec[3] };
+                                    const v_hi: @Vector(4, f32) = .{ v_vec[4], v_vec[5], v_vec[6], v_vec[7] };
+                                    const res_v: @Vector(4, f32) = @splat(rescale);
+                                    const w_v: @Vector(4, f32) = @splat(weight);
+                                    acc_lo = @mulAdd(@Vector(4, f32), w_v, v_lo, acc_lo * res_v);
+                                    acc_hi = @mulAdd(@Vector(4, f32), w_v, v_hi, acc_hi * res_v);
+                                }
+                            }
+                            if (step + tile_cells < end) asm volatile ("bar.sync 0;");
+                        }
+
+                        const out_ptr = b.reg("qsa_flash_out", token) + (q_head * qsa_flash_splits + split) * qsa_head_dim + lane * 8;
+                        const out_space = comptime @typeInfo(@TypeOf(out_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                        const W4 = *align(16) addrspace(out_space) @Vector(4, f32);
+                        @as(W4, @ptrCast(@alignCast(out_ptr))).* = acc_lo;
+                        @as(W4, @ptrCast(@alignCast(out_ptr + 4))).* = acc_hi;
+                        if (lane == 0) {
+                            b.reg("qsa_flash_ml", token)[ml_base] = m_cur;
+                            b.reg("qsa_flash_ml", token)[ml_base + 1] = l_cur;
+                        }
+                    } else if (x.lane == 0) {
+                        for (0..qsa_gqa) |grp_head| {
+                            const q_head = kv_head * qsa_gqa + @as(u32, @intCast(grp_head));
+                            const ml_base = (q_head * qsa_flash_splits + split) * 2;
+                            if (first >= end) {
+                                b.reg("qsa_flash_ml", token)[ml_base] = -std.math.floatMax(f32);
+                                b.reg("qsa_flash_ml", token)[ml_base + 1] = 0.0;
+                                continue;
+                            }
+                            const q_row = b.reg("qsa_q", token) + q_head * qsa_head_dim;
+                            var m_cur: f32 = -std.math.floatMax(f32);
+                            var l_cur: f32 = 0.0;
+                            var acc: [qsa_head_dim]f32 = @splat(0);
+                            var slot = first;
+                            while (slot < end) : (slot += 1) {
+                                const cell = sel_cells[slot];
+                                const key_row = qsaKeys(b, cell) + kv_head * qsa_head_dim;
+                                const val_row = qsaValues(b, cell) + kv_head * qsa_head_dim;
+                                var parts: [quant.float.row_lanes]f32 = undefined;
+                                for (0..quant.float.row_lanes) |lane| {
+                                    var dot: f32 = 0;
+                                    for (0..8) |off| {
+                                        const dim = lane * 8 + off;
+                                        dot = @mulAdd(f32, @as(f32, key_row[dim]), q_row[dim] * (qsa_kq_scale * log2_e), dot);
+                                    }
+                                    parts[lane] = dot;
+                                }
+                                const score = quant.group.sum(quant.float.row_lanes, &parts);
+                                const m_new = @max(m_cur, score);
+                                const rescale: f32 = if (l_cur == 0.0) 0.0 else fastExp2(m_cur - m_new);
+                                const weight = fastExp2(score - m_new);
+                                l_cur = @mulAdd(f32, l_cur, rescale, weight);
+                                m_cur = m_new;
+                                for (0..qsa_head_dim) |dim| {
+                                    acc[dim] = @mulAdd(f32, weight, @as(f32, val_row[dim]), acc[dim] * rescale);
+                                }
+                            }
+                            const out_ptr = b.reg("qsa_flash_out", token) + (q_head * qsa_flash_splits + split) * qsa_head_dim;
+                            for (0..qsa_head_dim) |dim| out_ptr[dim] = acc[dim];
+                            b.reg("qsa_flash_ml", token)[ml_base] = m_cur;
+                            b.reg("qsa_flash_ml", token)[ml_base + 1] = l_cur;
+                        }
                     }
-                    const head_max = if (comptime builtin.cpu.arch == .nvptx64)
-                        quant.group.warpMax(32, most)
-                    else blk: {
-                        _ = x;
-                        var m: f32 = scores[0];
-                        var idx: u32 = 1;
-                        while (idx < n_sel) : (idx += 1) m = @max(m, scores[idx]);
-                        break :blk m;
-                    };
-                    if (member == 0) b.reg("qsa_stat", token)[2 * head] = head_max;
-                    var sum_part: f32 = 0;
-                    slot = member;
-                    while (slot < n_sel) : (slot += quant.float.row_lanes) {
-                        const w = mathx.exp(scores[slot] - head_max);
-                        weights[slot] = w;
-                        sum_part += w;
-                    }
-                    return sum_part;
-                }
-                fn store(_: anytype, b: anytype, item: u32, total: f32) void {
-                    const token = item / qsa_n_head;
-                    const head = item % qsa_n_head;
-                    b.reg("qsa_stat", token)[2 * head + 1] = 1.0 / total;
                 }
             };
             return .{
-                .name = "qsa_softmax",
-                .lanes = quant.float.row_lanes,
-                .width = quant.float.row_lanes,
+                .name = "qsa_flash_split",
+                .lanes = lanes,
                 .items = impl.items,
-                .part = impl.part,
-                .store = impl.store,
+                .run = impl.run,
+                .scratch_bytes = k_tile_bytes * 2,
+                .own_grid = true,
+            };
+        }
+
+        /// Single 16-CTA x 256-thread FlashDecoding merge + output sigmoid gate +
+        /// SMEM sub-block quantisation directly into `qsa_gated_q/s/n` (zero HBM
+        /// round-trips for `qsa_pregate` / `qsa_gated`).
+        fn qsaFlashReduce() desc.Phase {
+            const w_bytes: usize = qsa_flash_splits * 4;
+            const out_bytes: usize = qsa_head_dim * 4;
+            const subs_per_head = qsa_head_dim / quant.act.sub_elems;
+            comptime std.debug.assert(qsa_flash_splits == quant.float.row_lanes and qsa_head_dim == 256);
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * qsa_n_head * qsa_head_dim;
+                }
+                fn prepare(x: anytype, b: anytype, first: u32) void {
+                    const head_global = first / qsa_head_dim;
+                    const token = head_global / qsa_n_head;
+                    const head = head_global % qsa_n_head;
+                    const ml_base = b.reg("qsa_flash_ml", token) + head * qsa_flash_splits * 2;
+                    const w_smem = x.staged(f32, 0);
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        if (x.lane < qsa_flash_splits) {
+                            const m_s = ml_base[x.lane * 2];
+                            const l_s = ml_base[x.lane * 2 + 1];
+                            const m_global = quant.group.warpMax(qsa_flash_splits, m_s);
+                            const scale_s: f32 = if (l_s == 0.0) 0.0 else fastExp2(m_s - m_global);
+                            const l_global = quant.group.warpSum(qsa_flash_splits, l_s * scale_s);
+                            w_smem[x.lane] = scale_s * (1.0 / l_global);
+                        }
+                    } else if (x.lane == 0) {
+                        var m_global: f32 = ml_base[0];
+                        for (1..qsa_flash_splits) |split| m_global = @max(m_global, ml_base[split * 2]);
+                        var scales: [qsa_flash_splits]f32 = undefined;
+                        var l_parts: [qsa_flash_splits]f32 = undefined;
+                        for (0..qsa_flash_splits) |split| {
+                            const m_s = ml_base[split * 2];
+                            const l_s = ml_base[split * 2 + 1];
+                            scales[split] = if (l_s == 0.0) 0.0 else fastExp2(m_s - m_global);
+                            l_parts[split] = l_s * scales[split];
+                        }
+                        const inv_l = 1.0 / quant.group.sum(qsa_flash_splits, &l_parts);
+                        for (0..qsa_flash_splits) |split| w_smem[split] = scales[split] * inv_l;
+                    }
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const head_global = item / qsa_head_dim;
+                    const token = head_global / qsa_n_head;
+                    const head = head_global % qsa_n_head;
+                    const dim = item % qsa_head_dim;
+                    const w_smem = x.staged(f32, 0);
+                    const flash_out = b.reg("qsa_flash_out", token) + head * qsa_flash_splits * qsa_head_dim + dim;
+                    var acc: f32 = 0;
+                    for (0..qsa_flash_splits) |split| {
+                        const weight = w_smem[split];
+                        if (weight != 0.0) acc = @mulAdd(f32, flash_out[split * qsa_head_dim], weight, acc);
+                    }
+                    const gated = acc * mathx.sigmoid(b.reg("qsa_gate", token)[head * qsa_head_dim + dim]);
+                    x.staged(f32, w_bytes)[dim] = gated;
+                }
+                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    if (x.lane < subs_per_head) {
+                        const head_global = first / qsa_head_dim;
+                        const token = head_global / qsa_n_head;
+                        const head = head_global % qsa_n_head;
+                        const sub = head * subs_per_head + x.lane;
+                        quant.act.quantizeSub(
+                            quant.rows.act_order,
+                            x.staged(f32, w_bytes) + x.lane * quant.act.sub_elems,
+                            b.regInts(qsa_op.words, token) + sub * quant.act.words,
+                            &b.reg(qsa_op.scales, token)[sub],
+                            &b.regAs(i32, qsa_op.sums, token)[sub],
+                        );
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_flash_reduce",
+                .lanes = qsa_head_dim,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = w_bytes + out_bytes,
+                .prepare = impl.prepare,
+                .ctaAfter = impl.ctaAfter,
                 .own_grid = true,
             };
         }
@@ -1546,35 +1935,103 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             // Reduction total is consumed directly by the `after` callback in registers.
         }
 
-        fn deltaConvSiluAndBa(b: anytype, token: u32, idx: u32) void {
-            if (idx < conv_ch) {
-                const pos = b.step().pos + token;
-                const ring = b.state("ssm_conv") + @as(u64, idx) * conv_cells;
-                const weights = b.tensor("ssm_conv1d") + @as(u64, idx) * dims.ssm_conv_kernel;
-                const cur_val = b.reg("gdn_qkvz", token)[idx];
-                var acc: f32 = 0;
-                inline for (0..conv_lags) |tap_idx| {
-                    const lag: u32 = conv_lags - @as(u32, @intCast(tap_idx));
-                    const past: f32 = if (pos >= lag) ring[(pos - lag) % conv_cells] else 0;
-                    acc = @mulAdd(f32, past, weights[tap_idx], acc);
+        /// Single 64-CTA x 32-thread fused DeltaNet conv1d + SiLU + Q/K L2 norm +
+        /// beta/gate (zero global barriers, zero `gdn_conv_silu[0..4095]` traffic,
+        /// bit-identical to `gdn_conv_silu_ba + gdn_qk_l2`).
+        fn gdnConvQkBa() desc.Phase {
+            const chunks = conv_ch / head_dim;
+            comptime std.debug.assert(chunks == 64 and head_dim == 128 and conv_ch == 8192);
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * chunks * quant.float.row_lanes;
                 }
-                acc = @mulAdd(f32, cur_val, weights[conv_lags], acc);
-                ring[pos % conv_cells] = cur_val;
-                b.reg("gdn_conv_silu", token)[idx] = acc * mathx.sigmoid(acc);
-            } else {
-                deltaBetaGate(b, token, idx - conv_ch);
-            }
-        }
-
-        fn deltaQkAfter(b: anytype, token: u32, head: u32, member: u32, total: f32) void {
-            const scale = 1.0 / @sqrt(total + dims.norm_eps);
-            const src = b.reg("gdn_conv_silu", token) + head * head_dim;
-            const dst = if (head < n_k_heads)
-                b.reg("gdn_q", token) + head * head_dim
-            else
-                b.reg("gdn_k", token) + (head - n_k_heads) * head_dim;
-            const base = member * 4;
-            inline for (0..4) |off| dst[base + off] = src[base + off] * scale;
+                inline fn convSilu4(b: anytype, token: u32, ch_base: u32) @Vector(4, f32) {
+                    const pos = b.step().pos + token;
+                    const qkvz = b.reg("gdn_qkvz", token) + ch_base;
+                    const qkvz_space = comptime @typeInfo(@TypeOf(qkvz)).pointer.attrs.@"addrspace" orelse .generic;
+                    const cur_vec = @as(*align(16) addrspace(qkvz_space) const @Vector(4, f32), @ptrCast(@alignCast(qkvz))).*;
+                    var silu: @Vector(4, f32) = undefined;
+                    inline for (0..4) |lane| {
+                        const ch = ch_base + @as(u32, @intCast(lane));
+                        const ring = b.state("ssm_conv") + @as(u64, ch) * conv_cells;
+                        const weights = b.tensor("ssm_conv1d") + @as(u64, ch) * dims.ssm_conv_kernel;
+                        const cur_val = cur_vec[lane];
+                        var acc: f32 = 0;
+                        inline for (0..conv_lags) |tap_idx| {
+                            const lag: u32 = conv_lags - @as(u32, @intCast(tap_idx));
+                            const past: f32 = if (pos >= lag) ring[(pos - lag) % conv_cells] else 0;
+                            acc = @mulAdd(f32, past, weights[tap_idx], acc);
+                        }
+                        acc = @mulAdd(f32, cur_val, weights[conv_lags], acc);
+                        ring[pos % conv_cells] = cur_val;
+                        silu[lane] = acc * mathx.sigmoid(acc);
+                    }
+                    return silu;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const warp = item / quant.float.row_lanes;
+                    const token = warp / chunks;
+                    const chunk = warp % chunks;
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const member = x.lane;
+                        const ch_base = chunk * head_dim + member * 4;
+                        const silu = convSilu4(b, token, ch_base);
+                        if (chunk < 2 * n_k_heads) {
+                            var sq: f32 = 0;
+                            inline for (0..4) |lane| sq = @mulAdd(f32, silu[lane], silu[lane], sq);
+                            const total = quant.group.warpSum(quant.float.row_lanes, sq);
+                            const scale: @Vector(4, f32) = @splat(1.0 / @sqrt(total + dims.norm_eps));
+                            const dst = if (chunk < n_k_heads)
+                                b.reg("gdn_q", token) + chunk * head_dim + member * 4
+                            else
+                                b.reg("gdn_k", token) + (chunk - n_k_heads) * head_dim + member * 4;
+                            const dst_space = comptime @typeInfo(@TypeOf(dst)).pointer.attrs.@"addrspace" orelse .generic;
+                            @as(*align(16) addrspace(dst_space) @Vector(4, f32), @ptrCast(@alignCast(dst))).* = silu * scale;
+                        } else {
+                            const dst = b.reg("gdn_conv_silu", token) + ch_base;
+                            const dst_space = comptime @typeInfo(@TypeOf(dst)).pointer.attrs.@"addrspace" orelse .generic;
+                            @as(*align(16) addrspace(dst_space) @Vector(4, f32), @ptrCast(@alignCast(dst))).* = silu;
+                            if (member == 0) deltaBetaGate(b, token, chunk - 2 * n_k_heads);
+                        }
+                    } else if (x.lane == 0) {
+                        if (chunk < 2 * n_k_heads) {
+                            var vals: [head_dim]f32 = undefined;
+                            var parts: [quant.float.row_lanes]f32 = undefined;
+                            for (0..quant.float.row_lanes) |member| {
+                                const ch_base = chunk * head_dim + @as(u32, @intCast(member)) * 4;
+                                const silu = convSilu4(b, token, ch_base);
+                                var sq: f32 = 0;
+                                inline for (0..4) |lane| {
+                                    vals[member * 4 + lane] = silu[lane];
+                                    sq = @mulAdd(f32, silu[lane], silu[lane], sq);
+                                }
+                                parts[member] = sq;
+                            }
+                            const total = quant.group.sum(quant.float.row_lanes, &parts);
+                            const scale = 1.0 / @sqrt(total + dims.norm_eps);
+                            const dst = if (chunk < n_k_heads)
+                                b.reg("gdn_q", token) + chunk * head_dim
+                            else
+                                b.reg("gdn_k", token) + (chunk - n_k_heads) * head_dim;
+                            for (0..head_dim) |dim| dst[dim] = vals[dim] * scale;
+                        } else {
+                            for (0..quant.float.row_lanes) |member| {
+                                const ch_base = chunk * head_dim + @as(u32, @intCast(member)) * 4;
+                                const silu = convSilu4(b, token, ch_base);
+                                inline for (0..4) |lane| b.reg("gdn_conv_silu", token)[ch_base + @as(u32, @intCast(lane))] = silu[lane];
+                            }
+                            deltaBetaGate(b, token, chunk - 2 * n_k_heads);
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "gdn_conv_qk_ba",
+                .lanes = quant.float.row_lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
         }
 
         fn deltaOutAfter(b: anytype, token: u32, head: u32, member: u32, total: f32) void {
@@ -1805,100 +2262,94 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             inline for (0..dims.top_k) |pick| weights[pick] = picked_w[pick] * inv_sum;
         }
 
-        /// Fused routed (`0..top_k-1`) + shared (`top_k`) expert `gate` + `up` +
-        /// SwiGLU in one staged kernel (`(top_k + 1) * 512 = 4608` warps = 288
-        /// CTAs), eliminating 40 launches and shared-expert tail quantization.
-        /// Single-CTA shared-memory top-K over 256 router logits using 128-bit
-        /// vectorized SMEM broadcasts (`64 x LDS.128` vs `256 x LDS.32`), plus
-        /// `cta_after` computing the top-8 renormalised softmax weights from SMEM.
-        fn moeTopKShared() desc.Phase {
-            comptime std.debug.assert(dims.n_expert % 4 == 0);
-            const topk_off = dims.n_expert * 4;
+        /// Single-warp (1 CTA x 32 threads, zero SMEM, zero `bar.sync`) register
+        /// top-8 selection over 256 router logits + parallel `exp` and exact
+        /// sequential-order softmax weights, bit-identical to `routeTopK + routeWeights`.
+        fn moeTopKWarp() desc.Phase {
+            comptime std.debug.assert(dims.n_expert == 256 and dims.top_k == 8);
             const impl = struct {
                 fn items(rows: u32) u32 {
-                    return rows * dims.n_expert;
-                }
-                fn prepare(x: anytype, b: anytype, first: u32) void {
-                    const token = first / dims.n_expert;
-                    const logits = b.reg("moe_logits", token);
-                    const smem = x.staged(f32, 0);
-                    smem[x.lane] = logits[x.lane];
+                    return rows * quant.float.row_lanes;
                 }
                 fn run(x: anytype, b: anytype, item: u32) void {
-                    const token = item / dims.n_expert;
-                    const idx = item % dims.n_expert;
-                    const smem = x.staged(f32, 0);
-                    const smem4 = x.staged(@Vector(4, f32), 0);
-                    const mine = smem[idx];
-                    var rank: u32 = 0;
-                    for (0..dims.n_expert / 4) |grp| {
-                        const vals = smem4[grp];
-                        const base: u32 = @intCast(grp * 4);
-                        inline for (0..4) |k| {
-                            const val = vals[k];
-                            rank += @intFromBool(val > mine or (val == mine and base + @as(u32, @intCast(k)) < idx));
-                        }
-                    }
-                    if (rank < dims.top_k) {
-                        b.regInts("moe_topk", token)[rank] = idx;
-                        x.staged(u32, topk_off)[rank] = idx;
-                    }
-                }
-                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    const token = item / quant.float.row_lanes;
                     if (comptime builtin.cpu.arch == .nvptx64) {
-                        // Parallel across warp 0: lanes 0..7 compute `exp` in parallel, then
-                        // sum in exact sequential `0..top_k` order via warp shuffles so
-                        // `moe_weights` is bit-identical to `routeWeights`.
-                        if (x.lane < 32) {
-                            const token = first / dims.n_expert;
-                            const smem = x.staged(f32, 0);
-                            const topk = x.staged(u32, topk_off);
-                            const pick = x.lane & (dims.top_k - 1);
-                            const logit = smem[topk[pick]];
-                            const max_logit = quant.group.warpMax(dims.top_k, logit);
-                            const exp_val = mathx.exp(logit - max_logit);
-                            const exp_bits: u32 = @bitCast(exp_val);
-                            var sum_exp: f32 = 0;
-                            inline for (0..dims.top_k) |lane_i| {
-                                const src_lane: u32 = @intCast(lane_i);
-                                const v_bits = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[lane], 0x1f, 0xffffffff;"
+                        const lane = x.lane;
+                        const base = lane * 8;
+                        const logits_ptr = b.reg("moe_logits", token) + base;
+                        const l_space = comptime @typeInfo(@TypeOf(logits_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                        const R4 = *align(16) addrspace(l_space) const @Vector(4, f32);
+                        const vec0 = @as(R4, @ptrCast(@alignCast(logits_ptr))).*;
+                        const vec1 = @as(R4, @ptrCast(@alignCast(logits_ptr + 4))).*;
+                        var vals = [8]f32{ vec0[0], vec0[1], vec0[2], vec0[3], vec1[0], vec1[1], vec1[2], vec1[3] };
+                        var picked_logit: f32 = 0;
+                        var top0_logit: f32 = 0;
+
+                        inline for (0..dims.top_k) |pick| {
+                            var best_val = vals[0];
+                            var best_idx = base;
+                            inline for (1..8) |slot| {
+                                const val = vals[slot];
+                                if (val > best_val) {
+                                    best_val = val;
+                                    best_idx = base + @as(u32, @intCast(slot));
+                                }
+                            }
+                            comptime var step: u32 = 1;
+                            inline while (step < quant.float.row_lanes) : (step *= 2) {
+                                const val_bits: u32 = @bitCast(best_val);
+                                const other_val_bits = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
                                     : [out] "=r" (-> u32),
-                                    : [in] "r" (exp_bits),
-                                      [lane] "r" (src_lane),
+                                    : [in] "r" (val_bits),
+                                      [mask] "r" (step),
                                 );
-                                sum_exp += @as(f32, @bitCast(v_bits));
+                                const other_idx = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+                                    : [out] "=r" (-> u32),
+                                    : [in] "r" (best_idx),
+                                      [mask] "r" (step),
+                                );
+                                const other_val: f32 = @bitCast(other_val_bits);
+                                if (other_val > best_val or (other_val == best_val and other_idx < best_idx)) {
+                                    best_val = other_val;
+                                    best_idx = other_idx;
+                                }
                             }
-                            if (x.lane < dims.top_k) {
-                                b.reg("moe_weights", token)[x.lane] = exp_val * (1.0 / sum_exp);
+                            if (comptime pick == 0) top0_logit = best_val;
+                            if (lane == pick) {
+                                picked_logit = best_val;
+                                b.regInts("moe_topk", token)[pick] = best_idx;
                             }
+                            inline for (0..8) |slot| {
+                                if (base + @as(u32, @intCast(slot)) == best_idx) vals[slot] = -std.math.floatMax(f32);
+                            }
+                        }
+
+                        const exp_val = mathx.exp(picked_logit - top0_logit);
+                        const exp_bits: u32 = @bitCast(exp_val);
+                        var sum_exp: f32 = 0;
+                        inline for (0..dims.top_k) |lane_i| {
+                            const src_lane: u32 = @intCast(lane_i);
+                            const v_bits = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[lane], 0x1f, 0xffffffff;"
+                                : [out] "=r" (-> u32),
+                                : [in] "r" (exp_bits),
+                                  [lane] "r" (src_lane),
+                            );
+                            sum_exp += @as(f32, @bitCast(v_bits));
+                        }
+                        if (lane < dims.top_k) {
+                            b.reg("moe_weights", token)[lane] = exp_val * (1.0 / sum_exp);
                         }
                     } else if (x.lane == 0) {
-                        const token = first / dims.n_expert;
-                        const smem = x.staged(f32, 0);
-                        const topk = x.staged(u32, topk_off);
-                        const weights = b.reg("moe_weights", token);
-                        var max_logit: f32 = smem[topk[0]];
-                        inline for (1..dims.top_k) |pick| max_logit = @max(max_logit, smem[topk[pick]]);
-                        var sum_exp: f32 = 0;
-                        var picked_w: [dims.top_k]f32 = undefined;
-                        inline for (0..dims.top_k) |pick| {
-                            const exp_val = mathx.exp(smem[topk[pick]] - max_logit);
-                            picked_w[pick] = exp_val;
-                            sum_exp += exp_val;
-                        }
-                        const inv_sum = 1.0 / sum_exp;
-                        inline for (0..dims.top_k) |pick| weights[pick] = picked_w[pick] * inv_sum;
+                        for (0..dims.n_expert) |expert| routeTopK(b, token, @intCast(expert));
+                        routeWeights(b, token, 0);
                     }
                 }
             };
             return .{
                 .name = "moe_topk",
-                .lanes = dims.n_expert,
+                .lanes = quant.float.row_lanes,
                 .items = impl.items,
                 .run = impl.run,
-                .scratch_bytes = topk_off + dims.top_k * 4,
-                .prepare = impl.prepare,
-                .ctaAfter = impl.ctaAfter,
                 .own_grid = true,
             };
         }

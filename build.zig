@@ -232,8 +232,16 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const tokenizer_mod = b.createModule(.{
+        .root_source_file = b.path("src/tokenizer/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "weights", .module = weights_mod }},
+    });
+
     for (shared_modules) |s| lib_mod.addImport(s.name, s.module(b, &cache));
     lib_mod.addImport("weights", weights_mod);
+    lib_mod.addImport("tokenizer", tokenizer_mod);
     lib_mod.addImport("cuda", cuda_mod);
     lib_mod.addImport("engine", engine_mod);
     lib_mod.addImport("bench", bench_mod);
@@ -293,6 +301,7 @@ pub fn build(b: *std.Build) void {
     const HostTest = struct { name: []const u8, module: *std.Build.Module };
     for ([_]HostTest{
         .{ .name = "weights", .module = weights_mod },
+        .{ .name = "tokenizer", .module = tokenizer_mod },
         .{ .name = "cuda", .module = cuda_mod },
         .{ .name = "validate", .module = validate_mod },
         .{ .name = "cli", .module = exe.root_module },
@@ -468,6 +477,20 @@ pub fn build(b: *std.Build) void {
         const mtp_run = b.addRunArtifact(mtp_test);
         mtp_run.has_side_effects = true;
         b.step("test-qwen4-mtp", "Verify and benchmark Qwen4 native MTP (blk.40) lossless speculative decoding (GPU)").dependOn(&mtp_run.step);
+
+        const tok_q4_mod = b.createModule(.{
+            .root_source_file = b.path("tests/tokenizer_qwen4.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "weights", .module = weights_mod },
+                .{ .name = "tokenizer", .module = tokenizer_mod },
+                .{ .name = "validate", .module = validate_mod },
+            },
+        });
+        tok_q4_mod.addOptions("ref_options", ref_options);
+        const tok_q4_test = b.addTest(.{ .name = "qwen4-tokenizer", .root_module = tok_q4_mod });
+        b.step("test-qwen4-tokenizer", "Validate GGUF BPE tokenizer round-trip against llama.cpp Qwen4 reference tokens").dependOn(&b.addRunArtifact(tok_q4_test).step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

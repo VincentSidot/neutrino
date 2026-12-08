@@ -30,8 +30,11 @@ pub const mtp_layer: u32 = main_model.n_layer;
 pub const draft_vocab: u32 = if (model.desc.mtp_draft_vocab > 0) @min(model.desc.mtp_draft_vocab, dims.vocab) else dims.vocab;
 
 /// Whether the MTP draft head requantizes `output.weight` from `Q6_K` to
-/// full-vocab SoA `Q4_K` (`-Dmtp-head-q4k=true`, +273 MiB VRAM, 0 language bias).
+/// SoA `Q4_K` over `draft_vocab` rows (`-Dmtp-head-q4k=true`: +273 MiB full
+/// vocab, or +107 MiB when combined with `-Dmtp-draft-vocab=98304`).
 pub const head_q4k: bool = model.desc.mtp_head_q4k;
+
+const q4k_output_shape = [_]u64{ dims.d_model, draft_vocab };
 
 /// Quantisation profile used to resolve `qwen4_mtp`: identical to the backbone
 /// profile unless `head_q4k` rebinds `output.weight` to `.q4_k` (keeping only
@@ -53,6 +56,7 @@ pub const profile: model.profile.Profile = if (!head_q4k) main_model.profile els
         } else if (std.mem.eql(u8, t.name, "output.weight")) {
             var copy = t;
             copy.format = .q4_k;
+            copy.shape = &q4k_output_shape;
             copy.bytes = copy.format.bytesFor(copy.elems());
             tensors[out_i] = copy;
             out_i += 1;
@@ -86,7 +90,7 @@ fn mtpHead(_: u32, _: u32) model.desc.Block {
     // MtpHead only runs on 1 draft token at a time (multi-row catch-up skips
     // MtpHead via `catchup_launches`), so keep `max_rows = 1` for single-row
     // `output.weight` speed.
-    return .of(qwen4.MtpHead(dims, 1, draft_vocab));
+    return .of(qwen4.MtpHead(dims, 1, draft_vocab, head_q4k));
 }
 
 /// The MTP draft model description.

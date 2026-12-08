@@ -1,7 +1,7 @@
 ---
 id: 15
 title: Combine Q4_K + 96k prefix draft head (+107 MiB, ~315 us) + prompt-lookup n-gram drafter
-status: OPEN
+status: CLOSED
 priority: medium
 area: mtp
 target: lot5-speed
@@ -22,6 +22,8 @@ Two low-cost MTP draft wins:
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 OPEN -> IN_PROGRESS
+- 2026-12-08 IN_PROGRESS -> CLOSED: Combined Q4_K + 96k prefix draft LM head (MtpHead sliced_weights, qwen4_mtp.profile shape=[2048, draft_vocab], requantQ6ToSoaQ4 over draft_vocab): mtp_own 707 MB (+117 MB vs +272 MiB full), draft latency cut 2.0x (668->334.1 us). Added lossless CPU prompt-lookup n-gram drafter (lookupNgramDraft + n_accepted+1 MTP KV catchup); 3-gram boosted code_zig (247.3 vs 242.1 tok/s, d=0.48ms) but had prose false hits so default policy uses 4-gram (dyn2.5+pl4). Validated 4-prompt lossless sweep + fmt/lint/test + inkling2_mini green.
 
 ## Attachments
 

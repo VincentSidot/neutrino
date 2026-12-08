@@ -307,9 +307,12 @@ pub fn MtpPrep(comptime dims: Dims) type {
 
 /// MTP (`blk.40`) output head: `nextn.hc_head_*` mixer followed by shared or
 /// requantized `output.weight` projection over `draft_vocab` rows and on-device
-/// argmax (`top1`).
-pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32, comptime draft_vocab: u32) type {
+/// argmax (`top1`). When `sliced_weights` is true (e.g. Q4_K requantized prefix),
+/// the tensor slot itself is narrowed to `draft_vocab` rows so unused vocab rows
+/// occupy zero VRAM.
+pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32, comptime draft_vocab: u32, comptime sliced_weights: bool) type {
     const hc_dim = dims.hcDim();
+    const weight_vocab: u32 = if (sliced_weights) draft_vocab else dims.vocab;
     return struct {
         /// Block kind, for diagnostics.
         pub const kind = "qwen4.MtpHead";
@@ -318,7 +321,7 @@ pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32, comptime draft_vocab
             vec("output_hc_norm", "blk.{l}.nextn.hc_head_norm.weight", &.{hc_dim}),
             mat("output_hc_down", "blk.{l}.nextn.hc_head_down.weight", &.{ hc_dim, dims.hc_low_rank }),
             mat("output_hc_up", "blk.{l}.nextn.hc_head_up.weight", &.{ dims.hc_low_rank, hc_dim }),
-            mat("output", "output.weight", &.{ dims.d_model, dims.vocab }),
+            mat("output", "output.weight", &.{ dims.d_model, weight_vocab }),
         };
         /// Registers read before being written.
         pub const reads: []const []const u8 = &.{"res_hc"};

@@ -69,7 +69,7 @@ fn loadArena(gpa: std.mem.Allocator, comptime Layout: type) !?[]align(runtime.la
                     header.data_offset + src_output.offset,
                     dest,
                     @intCast(src_output.shape[0]),
-                    src_output.shape[1],
+                    mtp_model.draft_vocab,
                     scratch,
                 );
             } else {
@@ -216,7 +216,29 @@ const SpecPolicy = struct {
     /// Stop drafting after `d_idx + 1` drafts if that draft's `top1 - top2`
     /// logit margin is below `margin_thresh` (`null` = fixed `max_k`).
     margin_thresh: ?f32 = null,
+    /// If > 0, search `history[0..pos_base]` backwards for a matching `n`-gram
+    /// ending at `cur_tok` before invoking `blk.40` (0-GPU-cost prompt-lookup).
+    prompt_lookup_n: u32 = 0,
 };
+
+fn lookupNgramDraft(history: []const u32, pos_base: usize, n: u32, max_k: u32, out: []u32) u32 {
+    if (n == 0 or pos_base < n) return 0;
+    const pat_start = pos_base + 1 - n;
+    const pat = history[pat_start .. pos_base + 1];
+    // Search backwards so the most recent matching span wins (best for code/local repeats).
+    var end_idx: usize = pos_base;
+    while (end_idx > n) {
+        end_idx -= 1;
+        if (std.mem.eql(u32, history[end_idx + 1 - n .. end_idx + 1], pat)) {
+            const avail: usize = @min(@as(usize, max_k), pos_base - (end_idx + 1));
+            if (avail > 0) {
+                @memcpy(out[0..avail], history[end_idx + 1 .. end_idx + 1 + avail]);
+                return @intCast(avail);
+            }
+        }
+    }
+    return 0;
+}
 
 fn runSpecPolicy(
     main_gpu: *engine.Engine(main_layout),
@@ -244,6 +266,7 @@ fn runSpecPolicy(
     var passes: u32 = 0;
     var total_drafted: u32 = 0;
     var total_accepted: u32 = 0;
+    var lookup_hits: u32 = 0;
     var acc_by_slot: [max_rows]u32 = @splat(0);
     var drafted_by_slot: [max_rows]u32 = @splat(0);
 
@@ -278,37 +301,59 @@ fn runSpecPolicy(
         local_win[prefix_len] = cur_tok;
 
         const t_d0 = std.Io.Timestamp.now(io, .awake);
-        try mtp_gpu.setRows(1);
-        var d_in: u32 = cur_tok;
         var actual_k: u32 = 0;
-        for (0..policy.max_k) |d_idx| {
-            const h_src = if (d_idx == 0) prev_h_dev else mtp_gpu.registerPtr("res_hc", 0);
-            try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp_gpu.stream);
-            try mtp_gpu.writeRegister("tokens", std.mem.asBytes(&d_in));
-            try mtp_gpu.enqueue(.phases_graph);
-            // Overlap CPU PLE gather for `pass_tokens[d_idx]` with GPU Draft `d_idx`
-            // so 2/3 of cold NVMe or page-cache PLE latency is hidden behind the GPU.
-            const vals = try ple_source.gather(local_win[0 .. prefix_len + d_idx + 1], prefix_len + d_idx);
-            @memcpy(ple_batch[d_idx * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], vals);
-            var d_out: [2]u32 = undefined;
-            try mtp_gpu.readInts("top1", &d_out);
-            const margin: f32 = @bitCast(d_out[1]);
-            pass_tokens[d_idx + 1] = d_out[0];
-            local_win[prefix_len + d_idx + 1] = d_out[0];
-            d_in = d_out[0];
-            actual_k += 1;
-            drafted_by_slot[d_idx] += 1;
-            if (policy.margin_thresh) |thresh| {
-                if (margin < thresh) break;
+        var used_lookup = false;
+        if (policy.prompt_lookup_n > 0) {
+            const found = lookupNgramDraft(history, pos_base, policy.prompt_lookup_n, policy.max_k, pass_tokens[1..]);
+            if (found > 0) {
+                used_lookup = true;
+                lookup_hits += 1;
+                actual_k = found;
+                for (0..found) |d_idx| {
+                    local_win[prefix_len + d_idx + 1] = pass_tokens[d_idx + 1];
+                    drafted_by_slot[d_idx] += 1;
+                }
+            }
+        }
+        if (!used_lookup) {
+            try mtp_gpu.setRows(1);
+            var d_in: u32 = cur_tok;
+            for (0..policy.max_k) |d_idx| {
+                const h_src = if (d_idx == 0) prev_h_dev else mtp_gpu.registerPtr("res_hc", 0);
+                try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp_gpu.stream);
+                try mtp_gpu.writeRegister("tokens", std.mem.asBytes(&d_in));
+                try mtp_gpu.enqueue(.phases_graph);
+                // Overlap CPU PLE gather for `pass_tokens[d_idx]` with GPU Draft `d_idx`
+                // so 2/3 of cold NVMe or page-cache PLE latency is hidden behind the GPU.
+                const vals = try ple_source.gather(local_win[0 .. prefix_len + d_idx + 1], prefix_len + d_idx);
+                @memcpy(ple_batch[d_idx * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], vals);
+                var d_out: [2]u32 = undefined;
+                try mtp_gpu.readInts("top1", &d_out);
+                const margin: f32 = @bitCast(d_out[1]);
+                pass_tokens[d_idx + 1] = d_out[0];
+                local_win[prefix_len + d_idx + 1] = d_out[0];
+                d_in = d_out[0];
+                actual_k += 1;
+                drafted_by_slot[d_idx] += 1;
+                if (policy.margin_thresh) |thresh| {
+                    if (margin < thresh) break;
+                }
             }
         }
         draft_ns += @intCast(t_d0.untilNow(io, .awake).toNanoseconds());
 
         const verify_rows = actual_k + 1;
         const t_p0 = std.Io.Timestamp.now(io, .awake);
-        // Only the final drafted token (`actual_k`) remains after the overlapped drafts.
-        const last_vals = try ple_source.gather(local_win[0 .. prefix_len + verify_rows], prefix_len + actual_k);
-        @memcpy(ple_batch[actual_k * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], last_vals);
+        if (used_lookup) {
+            for (0..verify_rows) |r_idx| {
+                const vals = try ple_source.gather(local_win[0 .. prefix_len + r_idx + 1], prefix_len + r_idx);
+                @memcpy(ple_batch[r_idx * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], vals);
+            }
+        } else {
+            // Only the final drafted token (`actual_k`) remains after the overlapped drafts.
+            const last_vals = try ple_source.gather(local_win[0 .. prefix_len + verify_rows], prefix_len + actual_k);
+            @memcpy(ple_batch[actual_k * main_model.dims.ple_dim ..][0..main_model.dims.ple_dim], last_vals);
+        }
         ple_ns += @intCast(t_p0.untilNow(io, .awake).toNanoseconds());
 
         const t_v0 = std.Io.Timestamp.now(io, .awake);
@@ -343,20 +388,40 @@ fn runSpecPolicy(
         if (n_accepted < actual_k) {
             try main_gpu.setPosition(new_pos);
         }
-        try cuda.memory.copyDtoDAsync(prev_h_dev, main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp_gpu.stream);
-        try mtp_gpu.setPosition(@intCast(pos_base + 1));
-        if (n_accepted >= 1) {
-            try mtp_gpu.setRows(n_accepted);
-            try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[1 .. 1 + n_accepted]));
-            try cuda.memory.copyDtoDAsync(
-                mtp_gpu.registerPtr("mtp_h", 0),
-                main_gpu.registerPtr("res_hc", 0),
-                n_accepted * hc_row_bytes,
-                mtp_gpu.stream,
-            );
-            try mtp_gpu.runGraph(catchup_graphs[n_accepted - 1].?);
+        if (used_lookup) {
+            // `blk.40` skipped `pos_base`, so catch up `pass_tokens[0..1+n_accepted]`
+            // using `prev_h_dev` for row 0 and `main_gpu.res_hc[0..n_accepted]` for the rest.
+            const catch_rows = n_accepted + 1;
+            try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), prev_h_dev, hc_row_bytes, mtp_gpu.stream);
+            if (n_accepted >= 1) {
+                try cuda.memory.copyDtoDAsync(
+                    mtp_gpu.registerPtr("mtp_h", 1),
+                    main_gpu.registerPtr("res_hc", 0),
+                    n_accepted * hc_row_bytes,
+                    mtp_gpu.stream,
+                );
+            }
+            try cuda.memory.copyDtoDAsync(prev_h_dev, main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp_gpu.stream);
+            try mtp_gpu.setPosition(@intCast(pos_base));
+            try mtp_gpu.setRows(catch_rows);
+            try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..catch_rows]));
+            try mtp_gpu.runGraph(catchup_graphs[catch_rows - 1].?);
         } else {
-            try mtp_gpu.wait();
+            try cuda.memory.copyDtoDAsync(prev_h_dev, main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp_gpu.stream);
+            try mtp_gpu.setPosition(@intCast(pos_base + 1));
+            if (n_accepted >= 1) {
+                try mtp_gpu.setRows(n_accepted);
+                try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[1 .. 1 + n_accepted]));
+                try cuda.memory.copyDtoDAsync(
+                    mtp_gpu.registerPtr("mtp_h", 0),
+                    main_gpu.registerPtr("res_hc", 0),
+                    n_accepted * hc_row_bytes,
+                    mtp_gpu.stream,
+                );
+                try mtp_gpu.runGraph(catchup_graphs[n_accepted - 1].?);
+            } else {
+                try mtp_gpu.wait();
+            }
         }
         catchup_ns += @intCast(t_c0.untilNow(io, .awake).toNanoseconds());
         passes += 1;
@@ -380,7 +445,7 @@ fn runSpecPolicy(
         std.debug.print("{s}d{d}:{d:.0}%", .{ if (s > 0) " " else "", s + 1, p });
     }
     std.debug.print(
-        "] | v={d:.2} d={d:.2} c={d:.2} ple={d:.2}ms\n",
+        "] | v={d:.2} d={d:.2} c={d:.2} ple={d:.2}ms",
         .{
             (@as(f64, @floatFromInt(verify_ns)) / 1e6) / steady_passes,
             (@as(f64, @floatFromInt(draft_ns)) / 1e6) / steady_passes,
@@ -388,6 +453,10 @@ fn runSpecPolicy(
             (@as(f64, @floatFromInt(ple_ns)) / 1e6) / steady_passes,
         },
     );
+    if (policy.prompt_lookup_n > 0) {
+        std.debug.print(" pl={d}/{d}", .{ lookup_hits, passes });
+    }
+    std.debug.print("\n", .{});
 }
 
 fn benchmarkPrompt(
@@ -485,6 +554,7 @@ fn benchmarkPrompt(
             .{ .label = "dyn m>=1.5", .max_k = max_rows - 1, .margin_thresh = 1.5 },
             .{ .label = "dyn m>=2.5", .max_k = max_rows - 1, .margin_thresh = 2.5 },
             .{ .label = "dyn m>=3.5", .max_k = max_rows - 1, .margin_thresh = 3.5 },
+            .{ .label = "dyn2.5+pl4", .max_k = max_rows - 1, .margin_thresh = 2.5, .prompt_lookup_n = 4 },
         };
         for (dyn_policies) |pol| {
             try runSpecPolicy(main_gpu, mtp_gpu, catchup_graphs, ple_source, ple_batch, prev_h_dev, prompt_name, prompt_ids, history, ref_gen, spec_gen, base_tps, pol);

@@ -50,21 +50,24 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         `story_fr`, `long1@256`, 192 gen tokens each): **`-Dmax-rows=3` with
         adaptive `K ∈ {1, 2}` gated on `top1 − top2` logit margin `≥ 1.5`**
         (computed at zero extra cost inside `argmaxPhases`), plus A1 multi-row
-        weight sharing (`ple_key`, `ple_value`, `qsa_idx_q_raw`), 4-warp
-        coalesced `LDG.128` `ffn_moe_router`, and `LDG.128` `logits_argmax_part`
-        (mean **`234.9` wall / `236.1` GPU tok/s**, `v=7.26 / 8.70 ms` for
-        `r=2 / r=3`, `rows=1` `5.94 ms`, peak `20,900 MiB`, SM 1911 MHz,
-        53.4 °C):
+        weight sharing (`ple_key`, `ple_value`, `qsa_idx_q_raw`, 4-warp
+        coalesced `LDG.128` `ffn_moe_router`, `LDG.128` `logits_argmax_part`)
+        and A2 multi-row MoE expert deduplication (sorted dedup fused into
+        `moe_topk`, 1× shared expert + deduplicated `IQ4_XS` `gate_up` and
+        `Q4_K` `down`: **`v=7.00 / 8.21 ms`** for `r=2 / r=3` = `1.17× / 1.37×`
+        of `rows=1`, `-440 / -770 µs` vs baseline; mean **`240.5` wall /
+        `240.8` GPU tok/s**, peak `20,900 MiB`, SM 1912 MHz, 57.4 °C):
         - `tech_en` (same prompt as `llama.cpp` MTP `187.4 tok/s`):
-          **`250.2 tok/s`** GPU (`248.4` wall; **+33.5 % faster than
-          `llama.cpp` MTP**; `d1=87%`, `d2=74%`).
-        - `code_zig`: **`243.1 tok/s`** GPU (`242.3` wall; `d1=78%`, `d2=79%`).
-        - `story_fr`: **`229.1 tok/s`** GPU (`227.4` wall; `d1=74%`, `d2=63%`).
-        - `long1@256`: **`221.9 tok/s`** GPU (`221.6` wall; `d1=71%`,
-          `d2=67%`); `long1@2048` sparse recall: **`274.0 tok/s`** (`K=2`,
+          **`258.3 tok/s`** GPU (`257.9` wall; **+37.8 % faster than
+          `llama.cpp` MTP**; `d1=89%`, `d2=68%`).
+        - `code_zig`: **`252.9 tok/s`** GPU (`254.3 tok/s` at `m≥2.5`;
+          `d1=84%`, `d2=68%`).
+        - `story_fr`: **`224.6 tok/s`** GPU (`224.3` wall; `d1=67%`, `d2=58%`).
+        - `long1@256`: **`227.5 tok/s`** GPU (`227.2` wall; `d1=71%`,
+          `d2=61%`); `long1@2048` sparse recall: **`274.0 tok/s`** (`K=2`,
           `d1=d2=100%`).
-      - MTP draft step (`MtpPrep + blk.40 + MtpHead + argmax`): **666 µs**
-        (flat from ctx 8 to ctx 2048); no-head KV catch-up: **164 µs** (`r=1`),
+      - MTP draft step (`MtpPrep + blk.40 + MtpHead + argmax`): **668 µs**
+        (flat from ctx 8 to ctx 2048); no-head KV catch-up: **165 µs** (`r=1`),
         **206 µs** (`r=2`); `mmap` PLE gather: **10 µs**.
       - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
         1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`

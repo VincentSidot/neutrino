@@ -148,20 +148,41 @@ pub inline fn rowUseQ4(comptime elems: u32, share: RowShareQ4(elems), acts: anyt
     return acc;
 }
 
+/// Unpacked 16-element Q4_K sub-block ready for `dp4a` against one or more rows.
+pub const DecodedSubQ4 = struct {
+    weights: [4]u32,
+    scale: f32,
+    min: f32,
+};
+
+/// Unpacks one 16-element Q4_K sub-block from already-loaded repacked `ql` (8 B)
+/// and `header` (16 B) once so multi-row kernels reuse it across active tokens.
+pub inline fn decodeSubQ4(ql: @Vector(2, u32), header: @Vector(4, u32), sub32: u32) DecodedSubQ4 {
+    const factors = decodeHeaderK4(header, sub32);
+    return .{
+        .weights = .{
+            ql[0] & 0x0f0f0f0f,
+            ql[1] & 0x0f0f0f0f,
+            (ql[0] >> 4) & 0x0f0f0f0f,
+            (ql[1] >> 4) & 0x0f0f0f0f,
+        },
+        .scale = factors.scale,
+        .min = factors.min,
+    };
+}
+
+/// Computes one 16-element Q4_K sub-block dot product from a `DecodedSubQ4`.
+pub inline fn dotDecodedSubQ4(decoded: DecodedSubQ4, act_words: anytype, act_s: f32, act_n: i32) f32 {
+    var acc: f32 = @as(f32, @floatFromInt(act.subSum(decoded.weights, act_words))) * (decoded.scale * act_s);
+    acc = @mulAdd(f32, @floatFromInt(act_n), -(decoded.min * act_s), acc);
+    return acc;
+}
+
 /// Computes one 16-element Q4_K sub-block contribution from already-loaded
 /// repacked `ql` (8 B) and `header` (16 B). Allows callers (e.g. batched MoE
 /// down) to overlap loads of several experts before decoding.
 pub inline fn dotSubQ4(ql: @Vector(2, u32), header: @Vector(4, u32), sub32: u32, act_words: anytype, act_s: f32, act_n: i32) f32 {
-    const weights = [4]u32{
-        ql[0] & 0x0f0f0f0f,
-        ql[1] & 0x0f0f0f0f,
-        (ql[0] >> 4) & 0x0f0f0f0f,
-        (ql[1] >> 4) & 0x0f0f0f0f,
-    };
-    const factors = decodeHeaderK4(header, sub32);
-    var acc: f32 = @as(f32, @floatFromInt(act.subSum(weights, act_words))) * (factors.scale * act_s);
-    acc = @mulAdd(f32, @floatFromInt(act_n), -(factors.min * act_s), acc);
-    return acc;
+    return dotDecodedSubQ4(decodeSubQ4(ql, header, sub32), act_words, act_s, act_n);
 }
 
 /// What lane `member` contributes to the dot product of one repacked SoA Q4_K

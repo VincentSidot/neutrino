@@ -137,6 +137,9 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
         .{ .name = "moe_probs", .width = dims.n_expert },
         .{ .name = "moe_topk", .width = dims.top_k },
         .{ .name = "moe_weights", .width = dims.top_k },
+        .{ .name = "moe_uniq_count", .width = 1 },
+        .{ .name = "moe_uniq_exp", .width = 4 * dims.top_k },
+        .{ .name = "moe_uniq_meta", .width = 4 * dims.top_k },
         .{ .name = "moe_gate", .width = dims.top_k * dims.d_ff },
         .{ .name = "moe_up", .width = dims.top_k * dims.d_ff },
         .{ .name = "moe_hidden", .width = dims.top_k * dims.d_ff },
@@ -2725,8 +2728,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// Single-warp (1 CTA x 32 threads, zero SMEM, zero `bar.sync`) register
         /// top-8 selection over 256 router logits + parallel `exp` and exact
         /// sequential-order softmax weights, bit-identical to `routeTopK + routeWeights`.
+        /// When `cfg.max_rows > 1`, runs all live rows in one multi-warp CTA and
+        /// fuses sorted multi-row expert deduplication into `moe_uniq_*` with
+        /// zero extra kernel launches.
         fn moeTopKWarp() desc.Phase {
-            comptime std.debug.assert(dims.n_expert == 256 and dims.top_k == 8);
+            comptime std.debug.assert(dims.n_expert == 256 and dims.top_k == 8 and cfg.max_rows <= 4);
             const impl = struct {
                 fn items(rows: u32) u32 {
                     return rows * quant.float.row_lanes;
@@ -2805,11 +2811,217 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                 }
             };
-            return .{
+            if (cfg.max_rows <= 1) return .{
                 .name = "moe_topk",
                 .lanes = quant.float.row_lanes,
                 .items = impl.items,
                 .run = impl.run,
+                .own_grid = true,
+            };
+            const cta_lanes = cfg.max_rows * quant.float.row_lanes;
+            const dedup = struct {
+                fn items(_: u32) u32 {
+                    return cta_lanes;
+                }
+                fn prepare(x: anytype, b: anytype, _: u32) void {
+                    const live = b.step().rows;
+                    const smem_topk = x.staged(u32, 0);
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const token = x.lane / quant.float.row_lanes;
+                        const lane = x.lane % quant.float.row_lanes;
+                        if (token < live) {
+                            const base = lane * 8;
+                            const logits_ptr = b.reg("moe_logits", token) + base;
+                            const l_space = comptime @typeInfo(@TypeOf(logits_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                            const R4 = *align(16) addrspace(l_space) const @Vector(4, f32);
+                            const vec0 = @as(R4, @ptrCast(@alignCast(logits_ptr))).*;
+                            const vec1 = @as(R4, @ptrCast(@alignCast(logits_ptr + 4))).*;
+                            var vals = [8]f32{ vec0[0], vec0[1], vec0[2], vec0[3], vec1[0], vec1[1], vec1[2], vec1[3] };
+                            var picked_logit: f32 = 0;
+                            var top0_logit: f32 = 0;
+
+                            inline for (0..dims.top_k) |pick| {
+                                var best_val = vals[0];
+                                var best_idx = base;
+                                inline for (1..8) |slot| {
+                                    const val = vals[slot];
+                                    if (val > best_val) {
+                                        best_val = val;
+                                        best_idx = base + @as(u32, @intCast(slot));
+                                    }
+                                }
+                                comptime var step: u32 = 1;
+                                inline while (step < quant.float.row_lanes) : (step *= 2) {
+                                    const val_bits: u32 = @bitCast(best_val);
+                                    const other_val_bits = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+                                        : [out] "=r" (-> u32),
+                                        : [in] "r" (val_bits),
+                                          [mask] "r" (step),
+                                    );
+                                    const other_idx = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+                                        : [out] "=r" (-> u32),
+                                        : [in] "r" (best_idx),
+                                          [mask] "r" (step),
+                                    );
+                                    const other_val: f32 = @bitCast(other_val_bits);
+                                    if (other_val > best_val or (other_val == best_val and other_idx < best_idx)) {
+                                        best_val = other_val;
+                                        best_idx = other_idx;
+                                    }
+                                }
+                                if (comptime pick == 0) top0_logit = best_val;
+                                if (lane == pick) {
+                                    picked_logit = best_val;
+                                    b.regInts("moe_topk", token)[pick] = best_idx;
+                                    smem_topk[token * dims.top_k + pick] = best_idx;
+                                }
+                                inline for (0..8) |slot| {
+                                    if (base + @as(u32, @intCast(slot)) == best_idx) vals[slot] = -std.math.floatMax(f32);
+                                }
+                            }
+
+                            const exp_val = mathx.exp(picked_logit - top0_logit);
+                            const exp_bits: u32 = @bitCast(exp_val);
+                            var sum_exp: f32 = 0;
+                            inline for (0..dims.top_k) |lane_i| {
+                                const src_lane: u32 = @intCast(lane_i);
+                                const v_bits = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[lane], 0x1f, 0xffffffff;"
+                                    : [out] "=r" (-> u32),
+                                    : [in] "r" (exp_bits),
+                                      [lane] "r" (src_lane),
+                                );
+                                sum_exp += @as(f32, @bitCast(v_bits));
+                            }
+                            if (lane < dims.top_k) {
+                                b.reg("moe_weights", token)[lane] = exp_val * (1.0 / sum_exp);
+                            }
+                        }
+                    } else if (x.lane == 0) {
+                        var tok: u32 = 0;
+                        while (tok < live) : (tok += 1) {
+                            for (0..dims.n_expert) |expert| routeTopK(b, tok, @intCast(expert));
+                            routeWeights(b, tok, 0);
+                            const topk = b.regInts("moe_topk", tok);
+                            for (0..dims.top_k) |pick| smem_topk[tok * dims.top_k + pick] = topk[pick];
+                        }
+                    }
+                }
+                fn run(x: anytype, b: anytype, _: u32) void {
+                    const live = b.step().rows;
+                    const total_slots = live * dims.top_k;
+                    const smem_topk = x.staged(u32, 0);
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        if (x.lane >= quant.float.row_lanes) return;
+                        const lane = x.lane;
+                        const valid = lane < total_slots;
+                        // Broadcast all live rows' top-8 expert IDs via coalesced 128-bit SMEM
+                        // loads into registers so dedup + ascending rank + meta packing run
+                        // without any SMEM loops or bank conflicts.
+                        const smem_v = x.staged(@Vector(4, u32), 0);
+                        var all_exp: [cfg.max_rows][dims.top_k]u32 = undefined;
+                        inline for (0..cfg.max_rows) |tok| {
+                            if (tok < live) {
+                                const v0 = smem_v[tok * 2];
+                                const v1 = smem_v[tok * 2 + 1];
+                                all_exp[tok] = .{ v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3] };
+                            } else {
+                                all_exp[tok] = @splat(0xffffffff);
+                            }
+                        }
+                        const my_exp: u32 = if (valid) smem_topk[lane] else 0xffffffff;
+                        var is_first = valid;
+                        var meta: u32 = 0;
+                        if (valid) {
+                            inline for (0..cfg.max_rows) |tok| {
+                                if (tok < live) {
+                                    inline for (0..dims.top_k) |pick| {
+                                        const slot_idx: u32 = @intCast(tok * dims.top_k + pick);
+                                        const val = all_exp[tok][pick];
+                                        if (slot_idx < lane and val == my_exp) is_first = false;
+                                        if (val == my_exp) {
+                                            meta |= (@as(u32, 1) << @intCast(tok)) | (@as(u32, @intCast(pick)) << @intCast(4 + tok * 4));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        const first_mask = asm volatile (
+                            \\{
+                            \\  .reg .pred %p;
+                            \\  setp.ne.u32 %p, %[pred], 0;
+                            \\  vote.sync.ballot.b32 %[out], %p, 0xffffffff;
+                            \\}
+                            : [out] "=r" (-> u32),
+                            : [pred] "r" (@as(u32, @intFromBool(is_first))),
+                        );
+                        if (is_first) {
+                            // Rank in strictly ascending expert_id order so every token's
+                            // 8 experts are accumulated in the exact same order regardless
+                            // of batch size (bit-exact rows=1 == rows=2 == rows=3).
+                            var rank: u32 = 0;
+                            inline for (0..cfg.max_rows) |tok| {
+                                if (tok < live) {
+                                    inline for (0..dims.top_k) |pick| {
+                                        const slot_bit: u32 = @as(u32, 1) << @intCast(tok * dims.top_k + pick);
+                                        if ((first_mask & slot_bit) != 0 and all_exp[tok][pick] < my_exp) rank += 1;
+                                    }
+                                }
+                            }
+                            b.regInts("moe_uniq_exp", 0)[rank] = my_exp;
+                            b.regInts("moe_uniq_meta", 0)[rank] = meta;
+                        }
+                        if (lane == 0) {
+                            b.regInts("moe_uniq_count", 0)[0] = @popCount(first_mask);
+                        }
+                    } else if (x.lane == 0) {
+                        var uniq_count: u32 = 0;
+                        var first_slots: [4 * dims.top_k]u32 = undefined;
+                        var slot: u32 = 0;
+                        while (slot < total_slots) : (slot += 1) {
+                            const exp = smem_topk[slot];
+                            var seen = false;
+                            var prev: u32 = 0;
+                            while (prev < slot) : (prev += 1) {
+                                if (smem_topk[prev] == exp) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if (!seen) {
+                                first_slots[uniq_count] = exp;
+                                uniq_count += 1;
+                            }
+                        }
+                        for (0..uniq_count) |idx| {
+                            const exp = first_slots[idx];
+                            var rank: u32 = 0;
+                            for (0..uniq_count) |other| {
+                                if (first_slots[other] < exp) rank += 1;
+                            }
+                            var meta: u32 = 0;
+                            inline for (0..cfg.max_rows) |token| {
+                                if (token < live) {
+                                    inline for (0..dims.top_k) |pick| {
+                                        if (smem_topk[token * dims.top_k + pick] == exp) {
+                                            meta |= (@as(u32, 1) << @intCast(token)) | (@as(u32, @intCast(pick)) << @intCast(4 + token * 4));
+                                        }
+                                    }
+                                }
+                            }
+                            b.regInts("moe_uniq_exp", 0)[rank] = exp;
+                            b.regInts("moe_uniq_meta", 0)[rank] = meta;
+                        }
+                        b.regInts("moe_uniq_count", 0)[0] = uniq_count;
+                    }
+                }
+            };
+            return .{
+                .name = "moe_topk",
+                .lanes = cta_lanes,
+                .items = dedup.items,
+                .run = dedup.run,
+                .scratch_bytes = cfg.max_rows * dims.top_k * 4,
+                .prepare = dedup.prepare,
                 .own_grid = true,
             };
         }
@@ -2897,7 +3109,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                 }
             };
-            return .{
+            if (cfg.max_rows <= 1) return .{
                 .name = "ffn_moe_shexp_gate_up",
                 .lanes = quant.float.row_lanes * per_cta,
                 .width = quant.float.row_lanes,
@@ -2908,6 +3120,171 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .scratch_bytes = hidden_off + per_cta * 4,
                 .prepare = impl.prepare,
                 .ctaAfter = impl.ctaAfter,
+                .own_grid = true,
+            };
+            // Multi-row deduplicated MoE gate+up: slot 0 is the shared expert
+            // (read once for all live rows), slots 1..rows*top_k map to unique
+            // routed experts `moe_uniq_exp[0..n_uniq-1]`; surplus CTAs exit early
+            // before staging SMEM or touching HBM weights.
+            const staged_cur = prim.stagedBytes(subs);
+            const shared_hidden_off = cfg.max_rows * staged_cur;
+            const subs_ff = dims.d_ff / quant.act.sub_elems;
+            const shared = struct {
+                fn items(rows: u32) u32 {
+                    return (rows * dims.top_k + 1) * dims.d_ff;
+                }
+                fn prepare(x: anytype, b: anytype, first: u32) void {
+                    const slot = first / dims.d_ff;
+                    const live = b.step().rows;
+                    const row_mask: u32 = if (slot == 0)
+                        (@as(u32, 1) << @as(u5, @intCast(live))) - 1
+                    else blk: {
+                        const uniq_idx = slot - 1;
+                        if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
+                        break :blk b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xf;
+                    };
+                    inline for (0..cfg.max_rows) |token| {
+                        if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                            prim.stageOperandAt(
+                                x,
+                                token * staged_cur,
+                                b.regInts("cur_q", token),
+                                b.reg("cur_s", token),
+                                b.regAs(i32, "cur_n", token),
+                                subs,
+                            );
+                        }
+                    }
+                }
+                fn batchParts(x: anytype, b: anytype, item: u32, member: u32, out: [*]f32) void {
+                    const slot = item / dims.d_ff;
+                    const row = item % dims.d_ff;
+                    const live = b.step().rows;
+                    var sqs: [cfg.max_rows]@TypeOf(x.staged(u32, 0)) = undefined;
+                    var sss: [cfg.max_rows]@TypeOf(x.staged(f32, 0)) = undefined;
+                    var sns: [cfg.max_rows]@TypeOf(x.staged(i32, 0)) = undefined;
+                    inline for (0..cfg.max_rows) |token| {
+                        sqs[token] = x.staged(u32, token * staged_cur);
+                        sss[token] = x.staged(f32, token * staged_cur + subs * quant.act.words * 4);
+                        sns[token] = x.staged(i32, token * staged_cur + subs * (quant.act.words + 1) * 4);
+                    }
+                    if (slot == 0) {
+                        const gate_fmt = comptime @TypeOf(b).format("ffn_gate_shexp");
+                        const up_fmt = comptime @TypeOf(b).format("ffn_up_shexp");
+                        const gate_row = b.tensor("ffn_gate_shexp") + @as(u64, row) * comptime gate_fmt.deviceBytes(width, 1);
+                        const up_row = b.tensor("ffn_up_shexp") + @as(u64, row) * comptime up_fmt.deviceBytes(width, 1);
+                        const gate_share = quant.rows.formatRowLoad(gate_fmt, gate_row, width, member);
+                        inline for (0..cfg.max_rows) |token| {
+                            if (token < live) {
+                                out[token * 2] = quant.rows.formatRowUse(gate_fmt, gate_row, width, gate_share, sqs[token], sss[token], sns[token], member);
+                            }
+                        }
+                        const up_share = quant.rows.formatRowLoad(up_fmt, up_row, width, member);
+                        inline for (0..cfg.max_rows) |token| {
+                            if (token < live) {
+                                out[token * 2 + 1] = quant.rows.formatRowUse(up_fmt, up_row, width, up_share, sqs[token], sss[token], sns[token], member);
+                            }
+                        }
+                        return;
+                    }
+                    const uniq_idx = slot - 1;
+                    if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
+                    const expert = b.regInts("moe_uniq_exp", 0)[uniq_idx];
+                    const row_mask = b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xf;
+                    const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
+                    const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
+                    const gate_row = b.tensor("ffn_gate_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime gate_fmt.deviceBytes(width, 1);
+                    const up_row = b.tensor("ffn_up_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime up_fmt.deviceBytes(width, 1);
+                    if (comptime gate_fmt == .iq4_xs and up_fmt == .iq4_xs) {
+                        const gate_vals = quant.iq4.rowPartsXs(cfg.max_rows, gate_row, width, row_mask, sqs, sss, member);
+                        const up_vals = quant.iq4.rowPartsXs(cfg.max_rows, up_row, width, row_mask, sqs, sss, member);
+                        inline for (0..cfg.max_rows) |token| {
+                            if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                                out[token * 2] = gate_vals[token];
+                                out[token * 2 + 1] = up_vals[token];
+                            }
+                        }
+                        return;
+                    }
+                    const gate_share = quant.rows.formatRowLoad(gate_fmt, gate_row, width, member);
+                    inline for (0..cfg.max_rows) |token| {
+                        if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                            out[token * 2] = quant.rows.formatRowUse(gate_fmt, gate_row, width, gate_share, sqs[token], sss[token], sns[token], member);
+                        }
+                    }
+                    const up_share = quant.rows.formatRowLoad(up_fmt, up_row, width, member);
+                    inline for (0..cfg.max_rows) |token| {
+                        if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                            out[token * 2 + 1] = quant.rows.formatRowUse(up_fmt, up_row, width, up_share, sqs[token], sss[token], sns[token], member);
+                        }
+                    }
+                }
+                fn batchStores(x: anytype, b: anytype, item: u32, totals: [*]const f32) void {
+                    const slot = item / dims.d_ff;
+                    const row = item % dims.d_ff;
+                    const live = b.step().rows;
+                    const row_mask: u32 = if (slot == 0)
+                        (@as(u32, 1) << @as(u5, @intCast(live))) - 1
+                    else blk: {
+                        const uniq_idx = slot - 1;
+                        if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
+                        break :blk b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xf;
+                    };
+                    const hidden = x.staged(f32, shared_hidden_off);
+                    const sub_col = row % per_cta;
+                    inline for (0..cfg.max_rows) |token| {
+                        if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                            const gate_val = totals[token * 2];
+                            const up_val = totals[token * 2 + 1];
+                            hidden[token * per_cta + sub_col] = (gate_val * mathx.sigmoid(gate_val)) * up_val;
+                        }
+                    }
+                }
+                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    if (x.lane >= cfg.max_rows) return;
+                    const token = x.lane;
+                    const slot = first / dims.d_ff;
+                    const sub_in_pick = (first % dims.d_ff) / quant.act.sub_elems;
+                    const hidden = x.staged(f32, shared_hidden_off) + token * per_cta;
+                    if (slot == 0) {
+                        if (token < b.step().rows) {
+                            quant.act.quantizeSub(
+                                quant.rows.act_order,
+                                hidden,
+                                b.regInts("shexp_hq", token) + sub_in_pick * quant.act.words,
+                                &b.reg("shexp_hs", token)[sub_in_pick],
+                                &b.regAs(i32, "shexp_hn", token)[sub_in_pick],
+                            );
+                        }
+                        return;
+                    }
+                    const uniq_idx = slot - 1;
+                    if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
+                    const meta = b.regInts("moe_uniq_meta", 0)[uniq_idx];
+                    if ((meta & (@as(u32, 1) << @as(u5, @intCast(token)))) != 0) {
+                        const pick = (meta >> @as(u5, @intCast(4 + token * 4))) & 0xf;
+                        const sub = pick * subs_ff + sub_in_pick;
+                        quant.act.quantizeSub(
+                            quant.rows.act_order,
+                            hidden,
+                            b.regInts("moe_hq", token) + sub * quant.act.words,
+                            &b.reg("moe_hs", token)[sub],
+                            &b.regAs(i32, "moe_hn", token)[sub],
+                        );
+                    }
+                }
+            };
+            return .{
+                .name = "ffn_moe_shexp_gate_up",
+                .lanes = quant.float.row_lanes * per_cta,
+                .width = quant.float.row_lanes,
+                .items = shared.items,
+                .sums = 2 * cfg.max_rows,
+                .batchParts = shared.batchParts,
+                .batchStores = shared.batchStores,
+                .scratch_bytes = shared_hidden_off + cfg.max_rows * per_cta * 4,
+                .prepare = shared.prepare,
+                .ctaAfter = shared.ctaAfter,
                 .own_grid = true,
             };
         }
@@ -3033,7 +3410,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                 }
             };
-            return .{
+            if (cfg.max_rows <= 1) return .{
                 .name = "ffn_moe_shexp_down",
                 .lanes = quant.float.row_lanes * per_cta,
                 .width = quant.float.row_lanes,
@@ -3043,6 +3420,216 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .batchStores = impl.batchStores,
                 .scratch_bytes = prim.stagedBytes(routed_subs + subs),
                 .prepare = impl.prepare,
+                .own_grid = true,
+            };
+            // Multi-row deduplicated MoE down: 256 CTAs x 8 warps (2048 warps,
+            // 67 % SM occupancy at 20.25 KiB SMEM/CTA), looping over sorted
+            // unique experts in 4-expert Q4_K load waves and reading the shared
+            // expert once across all live rows. Pre-weighting before warpSum
+            // reduces to `max_rows` sums (3 reductions instead of 27) and stays
+            // bit-exact across rows=1..max_rows because `moe_uniq_exp` is sorted.
+            const shared_per_cta = 8;
+            const per_tok_staged = prim.stagedBytes(routed_subs + subs);
+            const max_uniq = cfg.max_rows * dims.top_k;
+            const meta_base = cfg.max_rows * per_tok_staged;
+            const weights_off = meta_base;
+            const uniq_exp_off = weights_off + max_uniq * 4;
+            const uniq_meta_off = uniq_exp_off + max_uniq * 4;
+            const shexp_gate_off = uniq_meta_off + max_uniq * 4;
+            comptime std.debug.assert(width % shared_per_cta == 0 and cfg.max_rows <= 4);
+            const shared = struct {
+                fn items(_: u32) u32 {
+                    return width;
+                }
+                fn prepare(x: anytype, b: anytype, _: u32) void {
+                    const live = b.step().rows;
+                    inline for (0..cfg.max_rows) |token| {
+                        if (token < live) {
+                            const base_off = token * per_tok_staged;
+                            prim.stageOperandAt(
+                                x,
+                                base_off,
+                                b.regInts("moe_hq", token),
+                                b.reg("moe_hs", token),
+                                b.regAs(i32, "moe_hn", token),
+                                routed_subs,
+                            );
+                            prim.stageOperandAt(
+                                x,
+                                base_off + shexp_off,
+                                b.regInts("shexp_hq", token),
+                                b.reg("shexp_hs", token),
+                                b.regAs(i32, "shexp_hn", token),
+                                subs,
+                            );
+                        }
+                    }
+                    // Stage routing metadata (`moe_weights`, `moe_uniq_exp`,
+                    // `moe_uniq_meta`, `shexp_gate`) into SMEM so the hot
+                    // Q4_K loop never stalls on scalar global metadata loads.
+                    if (x.lane < max_uniq) {
+                        const tok = x.lane / dims.top_k;
+                        const pick = x.lane % dims.top_k;
+                        if (tok < live) {
+                            x.staged(f32, weights_off)[x.lane] = b.reg("moe_weights", tok)[pick];
+                        }
+                        if (x.lane < b.regInts("moe_uniq_count", 0)[0]) {
+                            x.staged(u32, uniq_exp_off)[x.lane] = b.regInts("moe_uniq_exp", 0)[x.lane];
+                            x.staged(u32, uniq_meta_off)[x.lane] = b.regInts("moe_uniq_meta", 0)[x.lane];
+                        }
+                    }
+                    if (x.lane < live) {
+                        x.staged(f32, shexp_gate_off)[x.lane] = mathx.sigmoid(b.reg("shexp_g_logit", x.lane)[0]);
+                    }
+                }
+                fn parts(x: anytype, b: anytype, row: u32, member: u32) @Vector(4, f32) {
+                    const live = b.step().rows;
+                    const n_uniq = b.regInts("moe_uniq_count", 0)[0];
+                    const uniq_exp = x.staged(u32, uniq_exp_off);
+                    const uniq_meta = x.staged(u32, uniq_meta_off);
+                    const smem_weights = x.staged(f32, weights_off);
+                    const smem_shexp_g = x.staged(f32, shexp_gate_off);
+                    const down_fmt = comptime @TypeOf(b).format("ffn_down_exps");
+                    const down_row_bytes = comptime down_fmt.deviceBytes(dims.d_ff, 1);
+                    const down_base = b.tensor("ffn_down_exps");
+                    var acc: @Vector(4, f32) = @splat(0);
+
+                    if (comptime down_fmt == .q4_k and dims.d_ff == 512) {
+                        const space = comptime @typeInfo(@TypeOf(down_base)).pointer.attrs.@"addrspace" orelse .generic;
+                        const Wide16 = *align(16) addrspace(space) const @Vector(4, u32);
+                        const Wide8 = *align(8) addrspace(space) const @Vector(2, u32);
+                        const blocks: usize = 2;
+                        const block: usize = member / 16;
+                        const sub32: u32 = (member % 16) / 2;
+                        var u_idx: u32 = 0;
+                        while (u_idx + 4 <= n_uniq) : (u_idx += 4) {
+                            var qls: [4]@Vector(2, u32) = undefined;
+                            var hdrs: [4]@Vector(4, u32) = undefined;
+                            var metas: [4]u32 = undefined;
+                            inline for (0..4) |step| {
+                                const idx = u_idx + @as(u32, @intCast(step));
+                                const expert = uniq_exp[idx];
+                                metas[step] = uniq_meta[idx];
+                                const w = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                                qls[step] = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
+                                hdrs[step] = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
+                            }
+                            quant.float.loadsIssued();
+                            inline for (0..4) |step| {
+                                const decoded = quant.k_quants.decodeSubQ4(qls[step], hdrs[step], sub32);
+                                const meta = metas[step];
+                                inline for (0..cfg.max_rows) |token| {
+                                    if ((meta & (@as(u32, 1) << @intCast(token))) != 0) {
+                                        const pick = (meta >> @intCast(4 + token * 4)) & 0xf;
+                                        const sub_off = pick * subs + member;
+                                        const base_off = token * per_tok_staged;
+                                        const dot = quant.k_quants.dotDecodedSubQ4(
+                                            decoded,
+                                            x.staged(u32, base_off) + sub_off * quant.act.words,
+                                            x.staged(f32, base_off + routed_subs * quant.act.words * 4)[sub_off],
+                                            x.staged(i32, base_off + routed_subs * (quant.act.words + 1) * 4)[sub_off],
+                                        );
+                                        acc[token] = @mulAdd(f32, dot, smem_weights[token * dims.top_k + pick], acc[token]);
+                                    }
+                                }
+                            }
+                        }
+                        while (u_idx < n_uniq) : (u_idx += 1) {
+                            const expert = uniq_exp[u_idx];
+                            const meta = uniq_meta[u_idx];
+                            const w = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                            const ql = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
+                            const hdr = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
+                            const decoded = quant.k_quants.decodeSubQ4(ql, hdr, sub32);
+                            inline for (0..cfg.max_rows) |token| {
+                                if ((meta & (@as(u32, 1) << @intCast(token))) != 0) {
+                                    const pick = (meta >> @intCast(4 + token * 4)) & 0xf;
+                                    const sub_off = pick * subs + member;
+                                    const base_off = token * per_tok_staged;
+                                    const dot = quant.k_quants.dotDecodedSubQ4(
+                                        decoded,
+                                        x.staged(u32, base_off) + sub_off * quant.act.words,
+                                        x.staged(f32, base_off + routed_subs * quant.act.words * 4)[sub_off],
+                                        x.staged(i32, base_off + routed_subs * (quant.act.words + 1) * 4)[sub_off],
+                                    );
+                                    acc[token] = @mulAdd(f32, dot, smem_weights[token * dims.top_k + pick], acc[token]);
+                                }
+                            }
+                        }
+                    } else {
+                        var u_idx: u32 = 0;
+                        while (u_idx < n_uniq) : (u_idx += 1) {
+                            const expert = uniq_exp[u_idx];
+                            const meta = uniq_meta[u_idx];
+                            const weights = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                            const share = quant.rows.formatRowLoad(down_fmt, weights, dims.d_ff, member);
+                            inline for (0..cfg.max_rows) |token| {
+                                if ((meta & (@as(u32, 1) << @intCast(token))) != 0) {
+                                    const pick = (meta >> @intCast(4 + token * 4)) & 0xf;
+                                    const sub_off = pick * subs;
+                                    const base_off = token * per_tok_staged;
+                                    const dot = quant.rows.formatRowUse(
+                                        down_fmt,
+                                        weights,
+                                        dims.d_ff,
+                                        share,
+                                        x.staged(u32, base_off) + sub_off * quant.act.words,
+                                        x.staged(f32, base_off + routed_subs * quant.act.words * 4) + sub_off,
+                                        x.staged(i32, base_off + routed_subs * (quant.act.words + 1) * 4) + sub_off,
+                                        member,
+                                    );
+                                    acc[token] = @mulAdd(f32, dot, smem_weights[token * dims.top_k + pick], acc[token]);
+                                }
+                            }
+                        }
+                    }
+
+                    const shexp_fmt = comptime @TypeOf(b).format("ffn_down_shexp");
+                    const shexp_weights = b.tensor("ffn_down_shexp") + @as(u64, row) * comptime shexp_fmt.deviceBytes(dims.d_ff, 1);
+                    const shexp_share = quant.rows.formatRowLoad(shexp_fmt, shexp_weights, dims.d_ff, member);
+                    inline for (0..cfg.max_rows) |token| {
+                        if (token < live) {
+                            const base_off = token * per_tok_staged + shexp_off;
+                            const dot = quant.rows.formatRowUse(
+                                shexp_fmt,
+                                shexp_weights,
+                                dims.d_ff,
+                                shexp_share,
+                                x.staged(u32, base_off),
+                                x.staged(f32, base_off + subs * quant.act.words * 4),
+                                x.staged(i32, base_off + subs * (quant.act.words + 1) * 4),
+                                member,
+                            );
+                            acc[token] = @mulAdd(f32, dot, smem_shexp_g[token], acc[token]);
+                        }
+                    }
+                    return acc;
+                }
+                fn stores(_: anytype, b: anytype, col: u32, totals: @Vector(4, f32)) void {
+                    const live = b.step().rows;
+                    inline for (0..cfg.max_rows) |token| {
+                        if (token < live) {
+                            const ffn_val = totals[token];
+                            const inject = b.regEntry("hc_inject", token, 1);
+                            const res = b.reg("res_hc", token);
+                            inline for (0..dims.hc_mult) |stream| {
+                                const idx = @as(u32, @intCast(stream)) * width + col;
+                                res[idx] = res[idx] + ffn_val * (2.0 * mathx.sigmoid(inject[stream]));
+                            }
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "ffn_moe_shexp_down",
+                .lanes = quant.float.row_lanes * shared_per_cta,
+                .width = quant.float.row_lanes,
+                .items = shared.items,
+                .sums = cfg.max_rows,
+                .parts = shared.parts,
+                .stores = shared.stores,
+                .scratch_bytes = shexp_gate_off + cfg.max_rows * 4,
+                .prepare = shared.prepare,
                 .own_grid = true,
             };
         }

@@ -254,6 +254,64 @@ pub inline fn rowPartXs(row: anytype, comptime elems: u32, acts: anytype, act_sc
     return rowUseXs(elems, share, acts, act_scales, member);
 }
 
+/// Multi-row `rowPartXs`: loads each IQ4_XS header and index run once and
+/// applies the decoded codebook weights to every active token in `row_mask`
+/// (`max_rows` in 1..4). Keeps only 4 decoded weight words live at a time and
+/// is bit-identical to `rowPartXs`.
+pub inline fn rowPartsXs(comptime max_rows: u32, row: anytype, comptime elems: u32, row_mask: u32, acts_ptrs: anytype, scales_ptrs: anytype, member: u32) @Vector(4, f32) {
+    comptime std.debug.assert(max_rows >= 1 and max_rows <= 4);
+    const sub_blocks = elems / act.sub_elems;
+    var acc: @Vector(4, f32) = @splat(0);
+    if (comptime sub_blocks == 2 * row_lanes * 2) {
+        const Wide = *align(8) addrspace(spaceOf(@TypeOf(row))) const @Vector(2, u32);
+        const first_run = member * 2;
+        const block: usize = first_run / 8;
+        const run0: u5 = @intCast(first_run % 8);
+        const base = row + block * xs_block_bytes;
+        const hdr = @as(Wide, @ptrCast(@alignCast(base))).*;
+        const idx0 = base + 8 + 16 * @as(usize, run0);
+
+        const hdr0 = hdr[0];
+        const hdr1 = hdr[1];
+        const delta: f32 = @as(f16, @bitCast(@as(u16, @truncate(hdr0))));
+        const scales_h: u16 = @truncate(hdr0 >> 16);
+
+        inline for (0..2) |step| {
+            const qs_lo = @as(Wide, @ptrCast(@alignCast(idx0 + 16 * step))).*;
+            const qs_hi = @as(Wide, @ptrCast(@alignCast(idx0 + 16 * step + 8))).*;
+            const run_words = [4]u32{ qs_lo[0], qs_lo[1], qs_hi[0], qs_hi[1] };
+            const run: u5 = run0 + @as(u5, @intCast(step));
+            const low_s: u32 = (hdr1 >> (4 * run)) & 0x0f;
+            const high_s: u32 = (scales_h >> @intCast(2 * @as(u32, run))) & 3;
+            const scale = delta * @as(f32, @floatFromInt(@as(i32, @intCast(low_s | (high_s << 4))) - 32));
+            const sub_lo = (first_run + @as(u32, @intCast(step))) * 2;
+            var w_lo: [4]u32 = undefined;
+            inline for (0..4) |grp| w_lo[grp] = decode4(run_words[grp] & 0x0f0f0f0f);
+            inline for (0..max_rows) |token| {
+                if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                    acc[token] = @mulAdd(f32, @floatFromInt(act.subSum(w_lo, acts_ptrs[token] + sub_lo * act.words)), scale * scales_ptrs[token][sub_lo], acc[token]);
+                }
+            }
+            const sub_hi = sub_lo + 1;
+            var w_hi: [4]u32 = undefined;
+            inline for (0..4) |grp| w_hi[grp] = decode4((run_words[grp] >> 4) & 0x0f0f0f0f);
+            inline for (0..max_rows) |token| {
+                if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                    acc[token] = @mulAdd(f32, @floatFromInt(act.subSum(w_hi, acts_ptrs[token] + sub_hi * act.words)), scale * scales_ptrs[token][sub_hi], acc[token]);
+                }
+            }
+        }
+        return acc;
+    }
+    const share = rowLoadXs(row, elems, member);
+    inline for (0..max_rows) |token| {
+        if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+            acc[token] = rowUseXs(elems, share, acts_ptrs[token], scales_ptrs[token], member);
+        }
+    }
+    return acc;
+}
+
 /// Canonical dot product of one verbatim IQ4_XS row with a 16-bit operand.
 pub inline fn dotRowXs(row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype) f32 {
     var parts: [row_lanes]f32 = undefined;
@@ -413,5 +471,41 @@ test "IQ4_XS native dotRowXs matches unpacked i8s32_rows bit for bit" {
         const want = rows.dotRow(.i8s32_rows, unpacked_ptr, elems, acts_ptr, &act_scales, &act_sums);
         const got = dotRowXs(raw_ptr, elems, acts_ptr, &act_scales);
         try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+    }
+}
+
+test "IQ4_XS multi-row rowPartsXs matches single-row rowPartXs bit for bit" {
+    @setEvalBranchQuota(10_000);
+    const raw = @embedFile("testdata/iq4_xs.raw");
+    const elems = 2048;
+    const row_bytes = elems / xs_block_elems * xs_block_bytes;
+    var aligned_raw: [row_bytes]u8 align(16) = undefined;
+    @memcpy(&aligned_raw, raw[0..row_bytes]);
+    const raw_ptr: [*]const u8 = &aligned_raw;
+
+    var prng: std.Random.DefaultPrng = .init(0x55_aa_12);
+    const random = prng.random();
+    const subs = elems / act.sub_elems;
+    var acts: [3][subs * act.words]u32 = undefined;
+    var scales: [3][subs]f32 = undefined;
+    var sums: [3][subs]i32 = undefined;
+    for (0..3) |tok| {
+        var x: [elems]f32 = undefined;
+        for (&x) |*v| v.* = random.floatNorm(f32) * 0.5;
+        for (0..subs) |s| act.quantizeSub(.natural, x[s * act.sub_elems ..], acts[tok][s * act.words ..], &scales[tok][s], &sums[tok][s]);
+    }
+    const acts_ptrs = [3][*]const u32{ &acts[0], &acts[1], &acts[2] };
+    const scales_ptrs = [3][*]const f32{ &scales[0], &scales[1], &scales[2] };
+    for ([_]u32{ 0b001, 0b010, 0b101, 0b111 }) |mask| {
+        for (0..row_lanes) |member| {
+            const got_arr: [4]f32 = rowPartsXs(3, raw_ptr, elems, mask, acts_ptrs, scales_ptrs, @intCast(member));
+            for (0..3) |tok| {
+                const want: f32 = if ((mask & (@as(u32, 1) << @intCast(tok))) != 0)
+                    rowPartXs(raw_ptr, elems, acts_ptrs[tok], scales_ptrs[tok], @intCast(member))
+                else
+                    0;
+                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got_arr[tok])));
+            }
+        }
     }
 }

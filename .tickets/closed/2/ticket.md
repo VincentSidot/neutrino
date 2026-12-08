@@ -1,7 +1,7 @@
 ---
 id: 2
 title: A2: Multi-row MoE expert deduplication (shared expert 1x + routed expert batching)
-status: OPEN
+status: CLOSED
 priority: high
 area: perf
 target: lot5-opt
@@ -33,6 +33,8 @@ Currently every token row runs independently:
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 OPEN -> IN_PROGRESS
+- 2026-12-08 IN_PROGRESS -> CLOSED: Implemented A2 multi-row MoE expert deduplication + 1x shared expert: fused sorted-ascending expert_id dedup into moe_topk (0 extra launches, LDS.128 register broadcast, REG:40 STACK:0), deduplicated ffn_moe_shexp_gate_up with rowPartsXs + active-only SMEM staging + early exit (REG:54 STACK:0, -357us on r=3), and deduplicated ffn_moe_shexp_down with per_cta=8 (67% occ), SMEM-staged routing metadata, single-decode decodeSubQ4 + loadsIssued() 4-expert Q4_K waves (40->8 LDG/iter, REG:54 STACK:0, 3 reductions vs 27). Measured on 4-prompt sweep (SM 1912 MHz, 57.4 C, peak 20900 MiB): verify r=2 7.44->7.00 ms (-440us vs c73d501), verify r=3 8.98->8.21 ms (-770us vs c73d501, 1.37x single token), tech_en 258.3 tok/s GPU (+37.8% vs llama.cpp MTP), code_zig 252.9/254.3 tok/s, story_fr 224.6 tok/s, long1@256 227.5 tok/s, 4-prompt mean 240.8 tok/s GPU (240.5 wall); p1 KL 8.513e-3 (8/8 top-1), rows=3 bit-exact.
 
 ## Attachments
 

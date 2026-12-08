@@ -158,7 +158,7 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
         // Head.
         .{ .name = "result_norm", .width = width },
         .{ .name = "logits", .width = dims.vocab },
-        .{ .name = "argmax_part", .width = 3 * 128 },
+        .{ .name = "argmax_part", .width = 3 * 256 },
         .{ .name = "top1", .width = 2 },
     };
 }
@@ -1117,8 +1117,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         );
 
         const ple_phases: []const desc.Phase = &.{
-            prim.alone(floatGemv("ple_key", "ple_key", hc_dim, dims.ple_dim, "ple_embd", 0, "ple_k", null)),
-            prim.alone(floatGemv("ple_value", "ple_value", width, dims.ple_dim, "ple_embd", 0, "ple_v", null)),
+            prim.alone(prim.floatGemvShared("ple_key", "ple_key", hc_dim, dims.ple_dim, "ple_embd", 0, "ple_k", null, cfg.max_rows)),
+            prim.alone(prim.floatGemvShared("ple_value", "ple_value", width, dims.ple_dim, "ple_embd", 0, "ple_v", null, cfg.max_rows)),
             byWarp("ple_k_sq", dims.hc_mult, null, pleKSq, pleKScale),
             byWarp("ple_q_sq", dims.hc_mult, null, pleQSq, pleQScale),
             each("ple_norm_kq", hc_dim, null, pleNormKq),
@@ -1202,7 +1202,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const qsa_fused_phases: []const desc.Phase = &.{
             prim.alone(floatGemv("indexer_k_raw", "indexer_k_proj", idx_dim, width, "cur", 0, "qsa_idx_k_raw", null)),
             qsaIdxKStoreWarp(),
-            prim.alone(floatGemv("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw", null)),
+            prim.alone(prim.floatGemvShared("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw", null, cfg.max_rows)),
             qsaIdxQNormRope(),
             prim.alone(prim.byWarpSums("qsa_idx_score", max_pools, 4, qsaIdxScoreParts, qsaIdxScoreStore)),
             each("qsa_idx_select", max_pools, null, qsaIdxSelect),
@@ -1218,12 +1218,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         };
 
         const moe_fused_phases: []const desc.Phase = &.{
-            blk: {
-                var phase = prim.alone(byWarp("ffn_moe_router", dims.n_expert + 1, null, routerAndShexpPart, routerAndShexpStore));
-                // 1 warp/CTA -> 257 CTAs across all 82 SMs (instead of 65 leaving 17 SMs idle).
-                phase.lanes = quant.float.row_lanes;
-                break :blk phase;
-            },
+            routerAndShexpPhase(),
             moeTopKWarp(),
             moeAndShexpGateUpSwiglu(),
             moeAndShexpDown(),
@@ -2590,6 +2585,94 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         // ---- Sparse MoE (256 experts top-8 Softmax + gated shared expert) --
 
+        fn routerAndShexpPhase() desc.Phase {
+            // 4 warps/CTA (128 threads) per output row across 257 CTAs (= 1028 warps,
+            // 12.5 warps/SM on RTX 3090 vs 3.1 warps/SM at 1 warp/CTA): every warp
+            // issues 4 coalesced 128-bit weight loads once across all live token rows.
+            const warps_per_row: u32 = 4;
+            const cta_lanes: u32 = quant.float.row_lanes * warps_per_row;
+            const n_rows: u32 = dims.n_expert + 1;
+            const quads_per_lane: u32 = width / (cta_lanes * 4);
+            comptime std.debug.assert(width == cta_lanes * 4 * quads_per_lane and cfg.max_rows <= 4);
+            const smem_stride: u32 = if (builtin.cpu.arch == .nvptx64) warps_per_row else cta_lanes;
+            const shared = struct {
+                fn items(_: u32) u32 {
+                    return n_rows * cta_lanes;
+                }
+                fn prepare(x: anytype, b: anytype, first: u32) void {
+                    const row_idx = first / cta_lanes;
+                    const warp = x.lane / quant.float.row_lanes;
+                    const lane = x.lane % quant.float.row_lanes;
+                    const row_ptr = if (row_idx < dims.n_expert)
+                        b.tensor("ffn_gate_inp") + @as(u64, row_idx) * width
+                    else
+                        b.tensor("ffn_gate_inp_shexp");
+                    const live = b.step().rows;
+                    var weights: [quads_per_lane]@Vector(4, f32) = undefined;
+                    inline for (0..quads_per_lane) |q| {
+                        const pos = (warp * quads_per_lane + @as(u32, @intCast(q))) * (quant.float.row_lanes * 4) + lane * 4;
+                        weights[q] = quant.float.quad(row_ptr, pos);
+                    }
+                    const smem = x.staged(f32, 0);
+                    inline for (0..cfg.max_rows) |token| {
+                        if (token < live) {
+                            const cur_vec = b.regEntry("cur", token, 1);
+                            var vals: [quads_per_lane]@Vector(4, f32) = undefined;
+                            inline for (0..quads_per_lane) |q| {
+                                const pos = (warp * quads_per_lane + @as(u32, @intCast(q))) * (quant.float.row_lanes * 4) + lane * 4;
+                                vals[q] = quant.float.quad(cur_vec, pos);
+                            }
+                            var acc: f32 = 0;
+                            inline for (0..quads_per_lane) |q| {
+                                inline for (0..4) |k| acc = @mulAdd(f32, weights[q][k], vals[q][k], acc);
+                            }
+                            if (comptime builtin.cpu.arch == .nvptx64) {
+                                const wsum = quant.group.warpSum(quant.float.row_lanes, acc);
+                                if (lane == 0) smem[token * warps_per_row + warp] = wsum;
+                            } else {
+                                smem[token * cta_lanes + x.lane] = acc;
+                            }
+                        }
+                    }
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    if (x.lane != 0) return;
+                    const row_idx = item / cta_lanes;
+                    const live = b.step().rows;
+                    const smem = x.staged(f32, 0);
+                    inline for (0..cfg.max_rows) |token| {
+                        if (token < live) {
+                            const total = if (comptime builtin.cpu.arch == .nvptx64) blk: {
+                                const p = smem + token * warps_per_row;
+                                break :blk (p[0] + p[1]) + (p[2] + p[3]);
+                            } else blk: {
+                                const p = smem + token * cta_lanes;
+                                var ws: [warps_per_row]f32 = undefined;
+                                inline for (0..warps_per_row) |w| {
+                                    ws[w] = quant.group.sum(quant.float.row_lanes, @ptrCast(p + w * quant.float.row_lanes));
+                                }
+                                break :blk (ws[0] + ws[1]) + (ws[2] + ws[3]);
+                            };
+                            if (row_idx < dims.n_expert) {
+                                b.reg("moe_logits", token)[row_idx] = total;
+                            } else {
+                                b.reg("shexp_g_logit", token)[0] = total;
+                            }
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "ffn_moe_router",
+                .lanes = cta_lanes,
+                .items = shared.items,
+                .run = shared.run,
+                .scratch_bytes = cfg.max_rows * smem_stride * 4,
+                .prepare = shared.prepare,
+                .own_grid = true,
+            };
+        }
+
         fn routerAndShexpPart(b: anytype, token: u32, idx: u32, member: u32) f32 {
             const cur_vec = b.regEntry("cur", token, 1);
             if (idx < dims.n_expert) {
@@ -3086,8 +3169,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 /// ties; the top1-top2 logit margin gates adaptive MTP draft depth at zero
 /// extra kernel cost).
 fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
-    const chunks = 128;
-    const chunk_len = (vocab + chunks - 1) / chunks;
+    const chunks = 256;
+    const chunk_quads = (vocab / 4 + chunks - 1) / chunks;
+    comptime std.debug.assert(vocab % 4 == 0);
     const part_impl = struct {
         fn items(rows: u32) u32 {
             return rows * chunks * 32;
@@ -3096,21 +3180,27 @@ fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
             const chunk_global = first / 32;
             const token = chunk_global / chunks;
             const chunk = chunk_global % chunks;
-            const start = chunk * chunk_len;
-            const end = @min(start + chunk_len, vocab);
+            const start_q = chunk * chunk_quads;
+            const end_q = @min(start_q + chunk_quads, vocab / 4);
             const logits = b.reg("logits", token);
+            const space = comptime @typeInfo(@TypeOf(logits)).pointer.attrs.@"addrspace" orelse .generic;
+            const Wide = *align(16) addrspace(space) const @Vector(4, f32);
             var best_v: f32 = -std.math.inf(f32);
             var second_v: f32 = -std.math.inf(f32);
             var best_i: u32 = vocab;
-            var idx = start + x.lane;
-            while (idx < end) : (idx += 32) {
-                const v = logits[idx];
-                if (v > best_v or (v == best_v and idx < best_i)) {
-                    second_v = best_v;
-                    best_v = v;
-                    best_i = idx;
-                } else if (v > second_v) {
-                    second_v = v;
+            var q = start_q + x.lane;
+            while (q < end_q) : (q += 32) {
+                const vec = @as(Wide, @ptrCast(@alignCast(logits + q * 4))).*;
+                inline for (0..4) |k| {
+                    const idx = q * 4 + @as(u32, @intCast(k));
+                    const v = vec[k];
+                    if (v > best_v or (v == best_v and idx < best_i)) {
+                        second_v = best_v;
+                        best_v = v;
+                        best_i = idx;
+                    } else if (v > second_v) {
+                        second_v = v;
+                    }
                 }
             }
             x.staged(f32, 0)[x.lane] = best_v;

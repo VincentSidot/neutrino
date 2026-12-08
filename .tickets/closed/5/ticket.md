@@ -1,7 +1,7 @@
 ---
 id: 5
 title: Surgical top-2 mini-tree on uncertain d1 ([t0, d1_a, d1_b] in rows=3 when margin < 1.5)
-status: OPEN
+status: CLOSED
 priority: low
 area: mtp
 target: lot5-opt
@@ -28,6 +28,9 @@ Log `top2` hit rate on `d1` whenever `margin < 1.5` in `tests/qwen4_mtp.zig` acr
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 OPEN -> IN_PROGRESS: Measuring top-2/top-3 hit rates on hesitant d1 across 4 sweep prompts
+- 2026-12-08 note: Measured on 768 exact teacher-forced MTP positions (tech_en, code_zig, story_fr, long1@256, 192 tok each, -Dmax-rows=3): at m<1.0 P(top2) = 34.8% (+6.7 on 12% share, tech_en), 8.3% (-22.3 on 19% share, code_zig), 24.3% (-4.1 on 19% share, story_fr), 35.4% (+9.8 on 34% share, long1@256) -> net average -0.2 tok/s. At m<1.5 negative on 3/4 workloads (-7.4, -24.0, -7.4, +3.7). Overall P(top3)=3.1-7.8%, P(top4)=1.0-2.6% -> refutes both top-2 mini-tree and larger 1+3+9 trees on 256-expert MoE.
+- 2026-12-08 IN_PROGRESS -> CLOSED: Refuted by tree-probe measurement: net -0.2 tok/s across 4 workloads at m<1.0, not worth kernel complexity
 
 ## Attachments
 

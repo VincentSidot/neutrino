@@ -41,7 +41,7 @@ pub inline fn rowPart(comptime Weight: type, row: anytype, x: anytype, len: u32,
 
 /// Four consecutive F32 from `ptr + idx`, which must be aligned on 16 bytes:
 /// one 128-bit load.
-inline fn quad(ptr: anytype, idx: u32) @Vector(4, f32) {
+pub inline fn quad(ptr: anytype, idx: u32) @Vector(4, f32) {
     const info = @typeInfo(@TypeOf(ptr)).pointer;
     const Wide = *align(16) addrspace(info.attrs.@"addrspace" orelse .generic) const @Vector(4, f32);
     return @as(Wide, @ptrCast(@alignCast(ptr + idx))).*;
@@ -135,6 +135,35 @@ pub inline fn rowPartWideWave(comptime wave: u32, row: anytype, x: anytype, comp
     return acc;
 }
 
+/// Multi-row `rowPartWideWave`: loads each F32 weight wave once and accumulates
+/// against up to `max_rows` (at most 4) activation vectors in the exact same
+/// FMA order as `rowPartWideWave`.
+pub inline fn rowPartsWideWave(comptime max_rows: u32, comptime wave: u32, row: anytype, xs: anytype, live: u32, comptime len: u32, member: u32) @Vector(4, f32) {
+    comptime std.debug.assert(max_rows >= 1 and max_rows <= 4 and len % (4 * row_lanes) == 0 and wave % 4 == 0);
+    const share = len / row_lanes;
+    const first = member * share;
+    var acc: @Vector(4, f32) = @splat(0);
+    comptime var start: u32 = 0;
+    inline while (start < share) : (start += wave) {
+        const quads = @min(wave, share - start) / 4;
+        var weights: [quads]@Vector(4, f32) = undefined;
+        inline for (0..quads) |four| {
+            weights[four] = quad(row, first + start + @as(u32, four) * 4);
+        }
+        inline for (0..max_rows) |token| {
+            if (token < live) {
+                var a = acc[token];
+                inline for (0..quads) |four| {
+                    const values = quad(xs[token], first + start + @as(u32, four) * 4);
+                    inline for (0..4) |lane| a = @mulAdd(f32, weights[four][lane], values[lane], a);
+                }
+                acc[token] = a;
+            }
+        }
+    }
+    return acc;
+}
+
 /// A lane's share of a product whose first operand is scaled on the way:
 /// `sum of (a[i] * a_scale) * b[i]` over `share` elements from the two
 /// pointers, which are 16-byte aligned. What `rowPartWide` gives when the
@@ -200,6 +229,42 @@ pub inline fn rowPartWideBf16(row: anytype, x: anytype, comptime len: u32, membe
         }
         inline for (0..quads) |four| {
             inline for (0..4) |lane| acc = @mulAdd(f32, fromBf16(weights[four][lane]), values[four][lane], acc);
+        }
+    }
+    return acc;
+}
+
+/// Multi-row `rowPartWideBf16`: loads each BF16 weight wave once (128-bit when
+/// aligned) and accumulates against up to `max_rows` (at most 4) F32 activation
+/// vectors in the exact same FMA order as `rowPartWideBf16`.
+pub inline fn rowPartsWideBf16(comptime max_rows: u32, row: anytype, xs: anytype, live: u32, comptime len: u32, member: u32) @Vector(4, f32) {
+    comptime std.debug.assert(max_rows >= 1 and max_rows <= 4 and len % (8 * row_lanes) == 0);
+    const space = comptime @typeInfo(@TypeOf(row)).pointer.attrs.@"addrspace" orelse .generic;
+    const Wide8 = *align(16) addrspace(space) const @Vector(8, u16);
+    const share = len / row_lanes;
+    const first = member * share;
+    var acc: @Vector(4, f32) = @splat(0);
+    const bf16_wave = 16;
+    comptime var start: u32 = 0;
+    inline while (start < share) : (start += bf16_wave) {
+        const octs = @min(bf16_wave, share - start) / 8;
+        var weights: [octs]@Vector(8, u16) = undefined;
+        inline for (0..octs) |oct| {
+            const pos = first + start + @as(u32, oct) * 8;
+            weights[oct] = @as(Wide8, @ptrCast(@alignCast(row + pos))).*;
+        }
+        inline for (0..max_rows) |token| {
+            if (token < live) {
+                var a = acc[token];
+                inline for (0..octs) |oct| {
+                    const pos = first + start + @as(u32, oct) * 8;
+                    const v0 = quad(xs[token], pos);
+                    inline for (0..4) |lane| a = @mulAdd(f32, fromBf16(weights[oct][lane]), v0[lane], a);
+                    const v1 = quad(xs[token], pos + 4);
+                    inline for (0..4) |lane| a = @mulAdd(f32, fromBf16(weights[oct][4 + lane]), v1[lane], a);
+                }
+                acc[token] = a;
+            }
         }
     }
     return acc;

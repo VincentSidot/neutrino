@@ -1,7 +1,7 @@
 ---
 id: 1
 title: A1: Multi-row weight sharing (hc_gate_mix, ple_key/value, moe_router, idx_q/k) + LDG.128 argmax
-status: OPEN
+status: CLOSED
 priority: high
 area: perf
 target: lot5-opt
@@ -31,6 +31,8 @@ From `nsys` trace of `qwen4_mtp_r3` (`-Dact-bits=8 -Dmax-rows=3`, SM 1903 MHz, 5
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-08 OPEN -> IN_PROGRESS: Implementing multi-row weight sharing for bf16/f32 GEMVs, hc_gate_mix, and LDG.128 argmax_part
+- 2026-12-08 IN_PROGRESS -> CLOSED: Implemented A1 multi-row weight sharing (ple_key -65us, ple_value -17us, qsa_idx_q_raw -31us), 4-warp coalesced LDG.128 ffn_moe_router (REG:40 STACK:0 SHARED:48), and LDG.128 logits_argmax_part (-16us/call). Kept hc_gate_mix and indexer_k_raw single-row after nsys showed L2 residency + CTA reduction regressed them. Measured on 4-prompt sweep (SM 1911 MHz, 53.4 C, peak 20900 MiB): rows=1 6.03->5.94 ms, verify r=2 7.44->7.26 ms (-180us), verify r=3 8.98->8.70 ms (-280us), draft 677->666 us, catchup r=2 219->206 us, 4-prompt mean 228.0->234.9 wall (236.1 GPU) tok/s; p1 KL 8.120e-3 (8/8 top-1), rows=3 bit-exact.
 
 ## Attachments
 

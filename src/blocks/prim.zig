@@ -601,3 +601,44 @@ pub fn floatGemv(comptime name: []const u8, comptime field: []const u8, comptime
     };
     return byWarp(name, rows, output, impl.part, impl.store);
 }
+
+/// Multi-row `floatGemv` (`max_rows` in 1..4): when `max_rows > 1`, loads each
+/// BF16/F32 weight row once across all live token rows (zero SMEM, bit-exact
+/// with `floatGemv`).
+pub fn floatGemvShared(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime source: []const u8, comptime source_entry: u32, comptime out: []const u8, comptime output: ?desc.Output, comptime max_rows: u32) desc.Phase {
+    if (max_rows <= 1) return floatGemv(name, field, rows, elems, source, source_entry, out, output);
+    comptime std.debug.assert(max_rows <= 4);
+    const per_cta = warpsPerCta(rows);
+    const shared = struct {
+        fn items(_: u32) u32 {
+            return rows;
+        }
+        fn parts(_: anytype, b: anytype, idx: u32, member: u32) @Vector(4, f32) {
+            var xs: [max_rows]@TypeOf(b.regEntry(source, 0, source_entry)) = undefined;
+            inline for (0..max_rows) |token| xs[token] = b.regEntry(source, token, source_entry);
+            const live = b.step().rows;
+            return switch (comptime @TypeOf(b).format(field)) {
+                .f32 => quant.float.rowPartsWideWave(max_rows, 16, b.tensor(field) + @as(u64, idx) * elems, xs, live, elems, member),
+                .bf16 => quant.float.rowPartsWideBf16(max_rows, view(u16, b.tensor(field)) + @as(u64, idx) * elems, xs, live, elems, member),
+                else => |format| @compileError("floatGemvShared on " ++ @tagName(format)),
+            };
+        }
+        fn stores(_: anytype, b: anytype, idx: u32, totals: @Vector(4, f32)) void {
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) b.reg(out, token)[idx] = totals[token];
+            }
+        }
+    };
+    return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * per_cta,
+        .width = quant.float.row_lanes,
+        .items = shared.items,
+        .sums = max_rows,
+        .parts = shared.parts,
+        .stores = shared.stores,
+        .output = output,
+        .own_grid = true,
+    };
+}

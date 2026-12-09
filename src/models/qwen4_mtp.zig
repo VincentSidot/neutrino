@@ -83,6 +83,7 @@ fn mtpLayer(_: u32, _: u32) model.desc.Block {
         .has_ple = false,
         .max_ctx = limits.max_ctx,
         .max_rows = limits.max_rows,
+        .kv_format = limits.kv_format,
     }));
 }
 

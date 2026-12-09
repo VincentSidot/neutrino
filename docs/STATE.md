@@ -124,9 +124,27 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       & JSON), `POST /v1/completions`, `OPTIONS *` CORS, default port `8081`.
       Live-verified on RTX 3090 (`21,280 / 24,122 MiB`, `212.8 tok/s` warm French
       chat, streaming Zig code SSE, stochastic `reasoning_effort=low`).
-  - Next for Qwen4: **`#7` light** (4-token ring raw `idx_k` + `q8_0` QSA KV for
-    16k–32k in-VRAM context), **`#20`** (fast batched prefill `rows=32..64`),
-    then **Lot 6** (`#6`, `#9`, `#11`) for 250k–1M context + prefix caching.
+  - **8-bit QSA KV + `idx_k` ring (`lot6-kv`, `#7`, 2026-12-09)**:
+    - Rollback-safe power-of-2 ring (`idxRawRing >= 16`, 8 KiB fixed) for raw
+      indexer keys in all modes (100 % bit-exact on F16: `p1` KL `7.008e-3`,
+      `8/8 top-1`, `173.9 tok/s`).
+    - Opt-in `-Dkv-q8-0=true` + `-Dmax-ctx=N` (`src/blocks/qwen4/layer.zig`):
+      stores QSA K/V in 16-byte-aligned `q8_0` (`272 B/head`, `256 x i8 + 8 x f16`
+      scales, warp-butterfly `warpMax` quantize, `qsa_flash_split` 4.25 KiB SMEM
+      with `REG: 64`, `STACK: 0`) and pooled indexer keys in `int8 + f32` scale
+      (`33 B/tok/layer`), shrinking total KV+indexer state **3×** (`32.5 → 12.0 KiB/tok`
+      across 11 QSA layers).
+    - Validated at **`max-ctx=32768`** (`-Dmax-rows=3 -Dact-bits=8 -Dkv-q8-0=true`):
+      - `long1` (2112 tokens, sparse top-512 active): perplexity **`4.9384`**
+        (closer to `llama.cpp` `4.9170` than F16 `4.9507`), last 16 sparse
+        positions **`16/16 top-1`**, KL mean **`8.485e-5`** (`max 5.610e-4`),
+        peak VRAM **`20,715 MiB` (20.23 GiB)**, `165.2 tok/s` at ctx ~2180.
+      - Native MTP (`test-qwen4-mtp`, `Q4_K+96k`, `long1@256`): **100 % lossless**,
+        peak VRAM **`21,431 MiB` (20.93 GiB < 22 GiB)** with **32k context**
+        100 % in VRAM, **`252.1 tok/s`** wall (`253.9` GPU, `dyn m>=1.5`),
+        MTP draft **`329.7 µs`**.
+  - Next for Qwen4: **`#20`** (fast batched prefill `rows=32..64` GEMM/HMMA),
+    then **Lot 6** (`#6`, `#9`, `#11`) for 250k–1M two-tier KV + prefix caching.
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

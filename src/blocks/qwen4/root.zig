@@ -97,7 +97,19 @@ pub const LayerConfig = struct {
     max_ctx: u32 = 4096,
     /// Token rows per step.
     max_rows: u32 = 1,
+    /// Storage format of QSA KV cache (`.f16` default, `.q8_0` for 8-bit KV + int8 pooled indexer keys).
+    kv_format: quant.Format = .f16,
 };
+
+/// Power-of-two ring capacity for raw (unpooled) indexer keys, large enough so
+/// speculative multi-row steps + `setPosition` rollback never clobber the
+/// in-progress `compress_ratio`-token pool window.
+pub fn idxRawRing(comptime compress_ratio: u32, comptime max_rows: u32) u32 {
+    const need = compress_ratio + max_rows;
+    var cap: u32 = 16;
+    while (cap < need) cap *= 2;
+    return cap;
+}
 
 const dense: []const quant.Format = &.{ .q8_0, .q6_k, .q5_k, .q4_k, .iq4_xs };
 const experts: []const quant.Format = &.{ .iq4_xs, .q4_k, .q5_k, .q6_k, .q8_0 };
@@ -250,8 +262,20 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 
         const qsa_state: []const desc.StateSlot = &.{
             .{ .field = "kv", .kind = .{ .kv_full = .{ .heads = dims.n_kv_head, .head_dim = dims.head_dim } } },
-            // Raw indexer keys + pooled keys per block of `compress_ratio`.
-            .{ .field = "idx_k", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.max_ctx) * 2 * dims.indexer_dim } } },
+            // Raw indexer keys live in a tiny rollback-safe ring (`idxRawRing` slots,
+            // 8 KiB fixed); pooled keys store `max_ctx / compress_ratio` blocks in
+            // FP32 (default) or `int8 + f32 scale` (`kv_format == .q8_0`).
+            .{ .field = "idx_k", .kind = .{ .recurrent = .{
+                .elems = blk: {
+                    const raw_ring = idxRawRing(dims.compress_ratio, cfg.max_rows);
+                    const max_pools = cfg.max_ctx / dims.compress_ratio;
+                    const pool_elems: u64 = if (cfg.kv_format == .q8_0)
+                        @as(u64, max_pools) * (dims.indexer_dim / 4 + 1)
+                    else
+                        @as(u64, max_pools) * dims.indexer_dim;
+                    break :blk @as(u64, raw_ring) * dims.indexer_dim + pool_elems;
+                },
+            } } },
         };
     };
 }

@@ -43,8 +43,13 @@ pub const dims: qwen4.Dims = .{
     .norm_eps = 1e-6,
 };
 
-/// Worst case the buffers are sized for.
-pub const limits: model.budget.Limits = .{ .max_ctx = 4096, .max_rows = model.desc.max_rows };
+/// Worst case the buffers are sized for (`-Dmax-ctx` overrides the 4096 default;
+/// `-Dkv-q8-0=true` switches QSA KV to `q8_0` and pooled indexer keys to `int8`).
+pub const limits: model.budget.Limits = .{
+    .max_ctx = if (model.desc.max_ctx_override > 0) model.desc.max_ctx_override else 4096,
+    .max_rows = model.desc.max_rows,
+    .kv_format = model.desc.kv_format,
+};
 
 /// Logit KL ceiling against `llama.cpp` CUDA (`llama.cpp` CPU vs CUDA itself
 /// spreads to 9.91e-3 on `p1`; neutrino achieves 6.88e-3 with 8/8 top-1).
@@ -64,6 +69,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
         .has_ple = idx == ple_layer,
         .max_ctx = limits.max_ctx,
         .max_rows = limits.max_rows,
+        .kv_format = limits.kv_format,
     }));
 }
 

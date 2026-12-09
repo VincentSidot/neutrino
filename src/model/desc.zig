@@ -60,6 +60,12 @@ pub const TensorSlot = struct {
 /// not, in its limits.
 pub const max_rows: u32 = @import("plan_options").max_rows;
 
+/// Optional context length override in tokens (`-Dmax-ctx`, `0` = model default).
+pub const max_ctx_override: u32 = @import("plan_options").max_ctx;
+
+/// KV cache storage format (`-Dkv-q8-0=true` selects `.q8_0`, default `.f16`).
+pub const kv_format: quant.Format = if (@import("plan_options").kv_q8_0) .q8_0 else .f16;
+
 /// Optional vocabulary prefix size for the MTP draft LM head (`-Dmtp-draft-vocab`).
 /// Zero selects the model's full vocabulary.
 pub const mtp_draft_vocab: u32 = @import("plan_options").mtp_draft_vocab;

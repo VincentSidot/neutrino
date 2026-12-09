@@ -209,6 +209,48 @@ SoA, `Q8_0`, `BF16`, `F16`, `F32`):
 | **Static `K=2` — `long1@2048` (sparse recall)** | `100 %` / `100 %` | `2.00` / `3.00` | **`274.0 tok/s`** | `20,900 MiB` | `1887 MHz` / `49.2 °C` |
 | `llama.cpp` MTP `K=1` / `K=2` (`tech_en`) | native `draft-mtp` | — | `163.3` / `187.4` | `20,810 MiB` | `1960 MHz` / `46.5 °C` |
 
+## Lot 6 — QSA Access Patterns & Offline 2-Tier KV Simulation (#6)
+
+Captured on RTX 3090 via `zig build trace-qsa` (`tests/qwen4_qsa_trace.zig`) and
+analyzed by `tools/qsa_sim.py` on a real **24,576-token** prompt (`6,144` 4-token
+pools from repo docs + Zig kernels) followed by **256 greedy decode steps** across
+all 10 backbone QSA layers (`blk.3, 7, ..., 39`) + `blk.40` MTP (`vram=21,710 MiB`,
+prefill `410.9 tok/s` at 24k ctx):
+
+- **Churn & persistence (4-token pooled QSA vs Intel token-level DSA ~55% / 1.82 steps)**:
+  - Backbone mean churn (`t-1 → t`): **`36.45 %`** (`186.6` new blocks/step/layer),
+    mean persistence **`2.74 steps`** (deepest layer `blk.39`: `30.36 %` / `3.26 steps`;
+    `blk.40` MTP: `34.60 %` / `2.87 steps`).
+- **Working-set size (10 backbone QSA layers)**:
+  - 10 steps: `1,142` blk/lyr (`18.6 %` of ctx, `47.4 MiB` in `q8_0`)
+  - 50 steps: `3,151` blk/lyr (`51.3 %` of ctx, `130.8 MiB` in `q8_0`)
+  - 200 steps: `4,390` blk/lyr (`71.4 %` of ctx, `182.2 MiB` in `q8_0`)
+- **Inter-layer overlap**:
+  - 10×10 backbone off-diagonal mean: **`48.4 %`** (vs Intel DSA `36 %`).
+  - Adjacent QSA layers mean: **`61.7 %`** (peaking at **`72.0 %`** for `blk.27 ↔ blk.31`).
+  - `blk.40 (MTP) ↔ blk.39` same-step: **`60.1 %`**; predictive `blk.40(t) → backbone(t+1)`: **`45.0 %`**.
+- **Multi-row MTP union amortization** (`|⋃_{t=1..K} Ω_t|` per QSA layer):
+  - `K=2`: `700.3` blk (`68.4 %` of `2×512`, `350.1` blk/tok)
+  - `K=3`: **`840.4` blk (`54.7 %` of `3×512`, `280.1` blk/tok — `1.83×` amortization)**
+  - `K=4`: `957.6` blk (`46.8 %` of `4×512`, `239.4` blk/tok — `2.14×` amortization)
+- **Offline 2-tier KV cache simulator** (10 backbone QSA layers, PCIe 4.0 x16 = `25 GB/s`, `q8_0 = 4.25 KiB/blk/lyr`, `4-bit = 2.125 KiB/blk/lyr`):
+
+| Cache (% ctx) | Blk/lyr | Policy | Hit % | Miss/tok (10L) | PCIe `q8_0` | PCIe `4-bit` |
+|---|---|---|---|---|---|---|
+| `12.5 %` (≈256 MiB @ 192k) | `768` | **LRU** | **`71.09 %`** | `1,480.2` | **`0.258 ms`** | `0.129 ms` |
+| `12.5 %` | `768` | LFU | `57.68 %` | `2,166.8` | `0.377 ms` | `0.189 ms` |
+| `12.5 %` | `768` | Belady OPT | `84.43 %` | `797.1` | `0.139 ms` | `0.069 ms` |
+| `25.0 %` (≈512 MiB @ 192k) | `1,536` | **LRU** | **`86.88 %`** | `671.5` | **`0.117 ms`** | `0.058 ms` |
+| `25.0 %` | `1,536` | LFU | `79.66 %` | `1,041.2` | `0.181 ms` | `0.091 ms` |
+| `25.0 %` | `1,536` | Belady OPT | `92.76 %` | `370.7` | `0.065 ms` | `0.032 ms` |
+| `50.0 %` (≈1 GiB @ 192k) | `3,072` | **LRU** | **`94.89 %`** | `261.8` | **`0.046 ms`** | `0.023 ms` |
+
+- **Go / No-Go conclusions for `#8`–`#12`**:
+  - **`#9` (2-tier VRAM + pinned host RAM KV, 250k–1M ctx) — STRONG GO**: plain per-layer **LRU** beats LFU by `+7–13 pp`, sits within `~6 pp` of Belady OPT, and requires only **`0.12–0.26 ms/tok`** of PCIe 4.0 bandwidth in `q8_0` (easily overlapped with the 3 GDN layers between QSA layers).
+  - **`#8` (4-bit SealKV) — OPTIONAL**: not needed for PCIe bandwidth (`q8_0` is already `< 0.26 ms/tok`); only useful to extend 100 %-VRAM context to `>= 64k`.
+  - **`#10` (Predictive prefetch) — LOW PRIORITY**: adjacent-layer overlap (`61.7 %`) gives a free prefetch hint from layer `L` to `L+4` if ever needed.
+  - **`#11` (Exact hybrid prefix caching + GDN checkpoints) — HIGH UX PRIORITY**: 24k prefill currently takes `59.8 s` (`410.9 tok/s` due to quadratic QSA indexing); prefix caching cuts multi-turn TTFT to `< 0.5 s`.
+
 ## Next steps
 
 1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM

@@ -731,6 +731,18 @@ pub const Qwen4Session = struct {
         }
     }
 
+    /// Prefills `prompt` using the batched prefill engine (plus MTP KV catchup)
+    /// and returns the greedy first generated token.
+    pub fn prefillGreedy(self: *Qwen4Session, prompt: []const u32) Error!u32 {
+        var samp = sampler.Sampler.init(0);
+        return self.prefill(prompt, &samp, .{ .temperature = 0.0 });
+    }
+
+    /// Gathers the host-side PLE embedding for `token_ids[pos]`.
+    pub fn gatherPle(self: *Qwen4Session, token_ids: []const u32, pos: usize) Error![]const f32 {
+        return self.ple.gather(self.io, token_ids, pos);
+    }
+
     fn prefill(
         self: *Qwen4Session,
         prompt: []const u32,

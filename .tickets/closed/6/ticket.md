@@ -1,7 +1,7 @@
 ---
 id: 6
 title: QSA access-pattern trace & offline KV cache simulator
-status: OPEN
+status: CLOSED
 priority: high
 area: kv
 target: lot6-kv
@@ -33,6 +33,8 @@ Measure the real block-level access patterns of Qwen4-35B-A3B's 10 QSA layers (p
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-09 OPEN -> IN_PROGRESS: Starting QSA block access-pattern trace capture and offline KV cache simulator
+- 2026-12-09 IN_PROGRESS -> CLOSED: Captured 24,576-tok x 256-step QSA block trace (10 backbone QSA + blk.40 MTP) via trace-qsa and simulated 2-tier KV cache via tools/qsa_sim.py: 36.45% churn (2.74 steps persistence vs DSA 55%/1.82), 61.7% adjacent-layer overlap, K=3 MTP union 54.7% (1.83x amortization), plain LRU achieves 71.1-86.9% hit rate at 12.5-25% ctx = 0.117-0.258 ms/tok PCIe 4.0 in q8_0. STRONG GO for #9 and #11; results recorded in docs/models/qwen4-35b-a3b.md.
 
 ## Attachments
 

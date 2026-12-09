@@ -564,6 +564,31 @@ pub fn build(b: *std.Build) void {
         serve_run.addPassthruArgs();
         serve_run.has_side_effects = true;
         b.step("serve", "Run the OpenAI-compatible HTTP server (default port 8081)").dependOn(&serve_run.step);
+
+        // QSA sparse block access-pattern tracer (#6).
+        const trace_qsa_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_qsa_trace.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "models", .module = models.module(b, &cache) },
+                .{ .name = "serve", .module = serve_mod },
+                .{ .name = "tokenizer", .module = tokenizer_mod },
+            },
+        });
+        trace_qsa_mod.addOptions("serve_options", serve_options);
+        trace_qsa_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        trace_qsa_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        trace_qsa_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const trace_qsa_exe = b.addExecutable(.{
+            .name = "trace-qsa",
+            .root_module = trace_qsa_mod,
+        });
+        const trace_qsa_run = b.addRunArtifact(trace_qsa_exe);
+        trace_qsa_run.addPassthruArgs();
+        trace_qsa_run.has_side_effects = true;
+        b.step("trace-qsa", "Capture QSA top-512 block access trace on GPU (#6)").dependOn(&trace_qsa_run.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

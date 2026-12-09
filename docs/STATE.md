@@ -119,11 +119,15 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       point-mass speculative rejection sampling (`temperature > 0`, `top_p`,
       `top_k`) + `<think>`/`</think>` split into `reasoning_content` vs `content`.
     - HTTP/1.1 + SSE server (`src/serve/http.zig`, `src/serve/main.zig`,
-      `zig build serve -Dmax-rows=3 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=98304`):
+      `src/serve/ui.html`, `zig build serve -Dmax-rows=3 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=98304 -Dkv-q8-0=true -Dmax-ctx=32768`):
+      `GET /` (zero-dependency `llama.cpp`-style dark Web UI with live `/health`
+      VRAM/ctx pills, collapsible `reasoning_content`, XSS-safe Markdown + code
+      copy, SSE streaming timings + MTP acceptance, settings drawer),
       `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE
       & JSON), `POST /v1/completions`, `OPTIONS *` CORS, default port `8081`.
-      Live-verified on RTX 3090 (`21,280 / 24,122 MiB`, `212.8 tok/s` warm French
-      chat, streaming Zig code SSE, stochastic `reasoning_effort=low`).
+      Live-verified on RTX 3090 (`21,431 / 24,122 MiB` at **32k ctx** + MTP,
+      `212.8 tok/s` warm French chat, streaming Zig code SSE, stochastic
+      `reasoning_effort=low`).
   - **8-bit QSA KV + `idx_k` ring (`lot6-kv`, `#7`, 2026-12-09)**:
     - Rollback-safe power-of-2 ring (`idxRawRing >= 16`, 8 KiB fixed) for raw
       indexer keys in all modes (100 % bit-exact on F16: `p1` KL `7.008e-3`,

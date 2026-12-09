@@ -20,6 +20,9 @@ const max_body_bytes: usize = 4 << 20;
 /// Public model identifier advertised by `/v1/models` and responses.
 pub const model_id: []const u8 = "qwen4-35b-a3b";
 
+/// Embedded zero-dependency single-file Web UI served on `GET /`.
+pub const ui_html: []const u8 = @embedFile("ui.html");
+
 /// Errors returned while starting or running the HTTP server.
 pub const Error = error{
     OutOfMemory,
@@ -41,6 +44,11 @@ const cors_headers = [_]std.http.Header{
 
 const json_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "content-type", .value = "application/json" },
+};
+
+const html_headers = cors_headers ++ [_]std.http.Header{
+    .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+    .{ .name = "cache-control", .value = "no-cache" },
 };
 
 const sse_headers = cors_headers ++ [_]std.http.Header{
@@ -161,6 +169,11 @@ fn dispatchRequest(
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (method == .OPTIONS) {
         try req.respond("", .{ .status = .no_content, .extra_headers = &cors_headers });
+        return;
+    }
+
+    if (method == .GET and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html"))) {
+        try req.respond(ui_html, .{ .status = .ok, .extra_headers = &html_headers });
         return;
     }
 
@@ -510,7 +523,7 @@ const SseChatContext = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
-            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\ndata: [DONE]\n\n",
+            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
             .{
                 self.req_id,
                 self.created,
@@ -519,6 +532,11 @@ const SseChatContext = struct {
                 stats.prompt_tokens,
                 stats.completion_tokens,
                 stats.prompt_tokens + stats.completion_tokens,
+                stats.ttft_ms,
+                stats.decode_ms,
+                stats.tok_per_sec,
+                stats.mtp_accepted,
+                stats.mtp_drafted,
             },
         );
         try self.bw.writer.writeAll(self.scratch.items);
@@ -603,7 +621,7 @@ pub fn formatChatResponse(
     }
     try out.print(
         gpa,
-        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n",
+        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
         .{
             stats.finish_reason.asStr(),
             stats.prompt_tokens,
@@ -612,6 +630,8 @@ pub fn formatChatResponse(
             stats.ttft_ms,
             stats.decode_ms,
             stats.tok_per_sec,
+            stats.mtp_accepted,
+            stats.mtp_drafted,
         },
     );
 }
@@ -700,4 +720,9 @@ test "ChatRequest parses OpenAI payload with unknown fields" {
     try std.testing.expectEqual(@as(u32, 64), parsed.value.max_tokens.?);
     try std.testing.expectEqual(true, parsed.value.stream.?);
     try std.testing.expectEqual(tokenizer.ReasoningEffort.low, resolveReasoningEffort(parsed.value, .off));
+}
+
+test "embedded Web UI HTML is present" {
+    try std.testing.expect(std.mem.startsWith(u8, ui_html, "<!doctype html>"));
+    try std.testing.expect(std.mem.indexOf(u8, ui_html, "/v1/chat/completions") != null);
 }

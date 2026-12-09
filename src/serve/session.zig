@@ -33,7 +33,7 @@ pub const Error = error{
     ContextExceeded,
     InvalidPleShardPath,
     CallbackFailed,
-} || cuda.Error || engine.Error || weights.gguf.Error || weights.arena.Error || weights.ple.Error || weights.Error || tokenizer.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.StatError;
+} || cuda.Error || engine.Error || weights.gguf.ParseFileError || weights.gguf.VerifyError || weights.arena.ReadError || weights.ple.ConfigError || weights.ple.OpenError || weights.ple.ReadError || tokenizer.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.StatError;
 
 /// Configuration for initializing a `Qwen4Session`.
 pub const Config = struct {
@@ -123,7 +123,7 @@ const PleSource = struct {
         const shard2 = try std.mem.concat(gpa, u8, &.{ prefix, "-00002-of-00002.gguf" });
         defer gpa.free(shard2);
 
-        const table = try weights.ple.Table.openWithMode(gpa, io, .cwd(), shard2, "per_layer_token_embd.weight", mode);
+        var table = try weights.ple.Table.openWithMode(gpa, io, .cwd(), shard2, "per_layer_token_embd.weight", mode);
         errdefer table.close(io);
         const values = try gpa.alloc(f32, cfg.totalWidth());
         return .{ .cfg = cfg, .table = table, .values = values };
@@ -310,7 +310,7 @@ pub const Qwen4Session = struct {
         const seed: u64 = if (opts.sampling.seed != 0)
             opts.sampling.seed
         else
-            @bitCast(t_req_start.toNanoseconds());
+            @truncate(@as(u96, @bitCast(t_req_start.toNanoseconds())));
         var samp = sampler.Sampler.init(seed);
         const greedy = opts.sampling.isGreedy();
 

@@ -2,7 +2,7 @@
 
 The page to read first. `docs/design/architecture.md` is the notebook: every
 experiment in order, with its numbers. This page is what is true now, and it
-is rewritten, not appended to. Last update: 2026-12-08.
+is rewritten, not appended to. Last update: 2026-12-09.
 
 ## Where the project is
 
@@ -110,8 +110,23 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
         1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`
         (`K=2`).
-  - Next for Qwen4: **Lot 6** — KV cache compression and host RAM offload for
-    long contexts (`>= 32k`).
+  - **OpenAI-compatible HTTP/SSE server (`lot7-serve`, `#17`–`#19`, 2026-12-09)**:
+    - Pure-Zig GGUF BPE tokenizer + Qwen4 chat template (`src/tokenizer/root.zig`,
+      100 % bit-exact against `llama.cpp` on `p1` and 2112-token `long1`,
+      anti-injection `allow_special = false` on message bodies, `StreamDecoder`).
+    - Stateful `Qwen4Session` + `Sampler` (`src/serve/session.zig`,
+      `src/serve/sampler.zig`): greedy 0-copy `top1` MTP fast path + exact
+      point-mass speculative rejection sampling (`temperature > 0`, `top_p`,
+      `top_k`) + `<think>`/`</think>` split into `reasoning_content` vs `content`.
+    - HTTP/1.1 + SSE server (`src/serve/http.zig`, `src/serve/main.zig`,
+      `zig build serve -Dmax-rows=3 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=98304`):
+      `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE
+      & JSON), `POST /v1/completions`, `OPTIONS *` CORS, default port `8081`.
+      Live-verified on RTX 3090 (`21,280 / 24,122 MiB`, `212.8 tok/s` warm French
+      chat, streaming Zig code SSE, stochastic `reasoning_effort=low`).
+  - Next for Qwen4: **`#7` light** (4-token ring raw `idx_k` + `q8_0` QSA KV for
+    16k–32k in-VRAM context), **`#20`** (fast batched prefill `rows=32..64`),
+    then **Lot 6** (`#6`, `#9`, `#11`) for 250k–1M context + prefix caching.
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

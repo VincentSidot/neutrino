@@ -505,6 +505,37 @@ pub fn build(b: *std.Build) void {
         tok_q4_mod.addOptions("ref_options", ref_options);
         const tok_q4_test = b.addTest(.{ .name = "qwen4-tokenizer", .root_module = tok_q4_mod });
         b.step("test-qwen4-tokenizer", "Validate GGUF BPE tokenizer round-trip against llama.cpp Qwen4 reference tokens").dependOn(&b.addRunArtifact(tok_q4_test).step);
+
+        // OpenAI-compatible HTTP/SSE server for Qwen4-35B-A3B + native MTP (`blk.40`).
+        const serve_options = b.addOptions();
+        serve_options.addOption([]const u8, "default_model_path", b.fmt(
+            "{s}/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            .{home},
+        ));
+        const serve_exe_mod = b.createModule(.{
+            .root_source_file = b.path("src/serve/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "serve", .module = serve_mod },
+                .{ .name = "tokenizer", .module = tokenizer_mod },
+                .{ .name = "weights", .module = weights_mod },
+            },
+        });
+        serve_exe_mod.addOptions("serve_options", serve_options);
+        serve_exe_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        serve_exe_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        const serve_exe = b.addExecutable(.{
+            .name = "neutrino-serve",
+            .root_module = serve_exe_mod,
+        });
+        const install_serve = b.addInstallArtifact(serve_exe, .{});
+        b.step("build-serve", "Build and install zig-out/bin/neutrino-serve (Qwen4 + MTP HTTP server)").dependOn(&install_serve.step);
+        const serve_run = b.addRunArtifact(serve_exe);
+        serve_run.step.dependOn(&install_serve.step);
+        serve_run.addPassthruArgs();
+        serve_run.has_side_effects = true;
+        b.step("serve", "Run the OpenAI-compatible HTTP server (default port 8081)").dependOn(&serve_run.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

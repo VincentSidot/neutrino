@@ -1,0 +1,105 @@
+//! CLI entry point for `neutrino-serve` (OpenAI-compatible HTTP/SSE server
+//! backed by Qwen4-35B-A3B + native MTP `blk.40`).
+
+const std = @import("std");
+const serve = @import("serve");
+const tokenizer = @import("tokenizer");
+const weights = @import("weights");
+const serve_options = @import("serve_options");
+
+const main_images = @import("main_images").images;
+const mtp_images = @import("mtp_images").images;
+
+const Error = error{
+    OutOfMemory,
+    InvalidArguments,
+    InvalidPort,
+    InvalidPleMode,
+    InvalidReasoningEffort,
+} || serve.session.Error || serve.http.Error;
+
+/// Entry point for `neutrino-serve`.
+pub fn main(init: std.process.Init) Error!void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    var model_path: []const u8 = serve_options.default_model_path;
+    var host: []const u8 = "127.0.0.1";
+    var port: u16 = 8081;
+    var ple_mode: weights.ple.Mode = .mmap;
+    var reasoning_effort: tokenizer.ReasoningEffort = .off;
+    var enable_mtp: bool = true;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printUsage();
+            return;
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            host = args[i];
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            port = std.fmt.parseInt(u16, args[i], 10) catch return error.InvalidPort;
+        } else if (std.mem.eql(u8, arg, "--ple")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            ple_mode = parsePleMode(args[i]) orelse return error.InvalidPleMode;
+        } else if (std.mem.eql(u8, arg, "--reasoning-effort")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            reasoning_effort = tokenizer.ReasoningEffort.parse(args[i]) orelse return error.InvalidReasoningEffort;
+        } else if (std.mem.eql(u8, arg, "--no-mtp")) {
+            enable_mtp = false;
+        } else {
+            std.debug.print("unknown argument: {s}\n", .{arg});
+            printUsage();
+            return error.InvalidArguments;
+        }
+    }
+
+    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={})...\n", .{
+        model_path, @tagName(ple_mode), enable_mtp,
+    });
+
+    var sess = try serve.session.Qwen4Session.init(gpa, io, .{
+        .model_path = model_path,
+        .ple_mode = ple_mode,
+        .enable_mtp = enable_mtp,
+    }, main_images, mtp_images);
+    defer sess.deinit();
+
+    try serve.http.serve(gpa, io, &sess, .{
+        .host = host,
+        .port = port,
+        .default_reasoning_effort = reasoning_effort,
+    });
+}
+
+fn parsePleMode(s: []const u8) ?weights.ple.Mode {
+    if (std.mem.eql(u8, s, "mmap")) return .mmap;
+    if (std.mem.eql(u8, s, "prefetch")) return .prefetch;
+    if (std.mem.eql(u8, s, "direct")) return .direct_uring;
+    return null;
+}
+
+fn printUsage() void {
+    std.debug.print(
+        \\usage: neutrino-serve [options]
+        \\  --model <path>              GGUF shard 1 path (default: Qwen4-35B-A3B-UD-IQ4_XS)
+        \\  --host <ip>                 Bind address (default: 127.0.0.1)
+        \\  --port <port>               Bind port (default: 8081)
+        \\  --ple <mmap|prefetch|direct> Host PLE shard 2 backend (default: mmap)
+        \\  --reasoning-effort <off|low|high|xhigh> Default chat reasoning effort (default: off)
+        \\  --no-mtp                    Disable native MTP speculative decoding
+        \\
+    , .{});
+}

@@ -168,13 +168,15 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       `K=3` MTP union amortization, and plain per-layer LRU achieves `71–87 %`
       hit rate at `12.5–25 %` ctx (`0.12–0.26 ms/tok` PCIe 4.0 in `q8_0`).
     - `#9` (`-Dkv-host=true -Dkv-hot-blocks=2048 -Dmax-ctx=1048640`): generic
-      zero-copy `CU_MEMHOSTALLOC_DEVICEMAP` `.kv_full` backing store + `O(n)`
-      bit-exact IEEE-754 radix top-512 `qsa_idx_select` + GPU-resident 4-way
-      LRU VRAM hot cache (`qsa_kv_fill`, CUDA Graph compatible).
+      zero-copy `CU_MEMHOSTALLOC_DEVICEMAP` `.kv_full` backing store + 164-CTA
+      grid-stride `qsa_idx_score` + 64-CTA parallel bit-exact IEEE-754 radix
+      top-512 `qsa_idx_select` + GPU-resident 4-way LRU VRAM hot cache
+      (`qsa_kv_fill`, CUDA Graph compatible).
       **100 % bit-exact** (`0xc8e95c311558e56e` identical to in-VRAM `q8_0`,
-      `16/16 top-1`, `KL mean = 6.145e-5`), **`21,014 / 24,122 MiB` (20.52 GiB)**
-      VRAM + `10,880 MiB` pinned RAM at **1M context**: **`108.5 tok/s`** at 32k,
-      **`80.3 tok/s`** at 256k, **`66.7 tok/s`** at 512k, **`45.2 tok/s`** at
+      `16/16 top-1`, `KL mean = 6.145e-5`), **`21,105 / 24,122 MiB` (20.61 GiB)**
+      VRAM + `10,880 MiB` pinned RAM at **1M context**: **`116.1 tok/s`** at 32k
+      (`0.0 %` loss vs 2k `115.8`), **`105.2 tok/s`** at 256k, **`101.7 tok/s`**
+      at 512k, **`95.1 tok/s`** (`10.52 ms/tok`, **2.10×** vs 1-CTA) at
       **1,048,576 tokens** (`rows=1`, single-token).
   - Next for Qwen4: **`#11`** (exact hybrid prefix caching with GDN checkpoints
     for instant multi-turn TTFT), plus optional `#8` (4-bit SealKV), `#10`, `#12`,

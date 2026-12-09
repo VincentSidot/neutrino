@@ -120,6 +120,9 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
         .{ .name = "qsa_idx_scores", .width = max_ctx / dims.compress_ratio },
         .{ .name = "qsa_sel_cells", .width = dims.indexer_top_k + dims.compress_ratio - 1 },
         .{ .name = "qsa_sel_slots", .width = dims.indexer_top_k / dims.compress_ratio },
+        .{ .name = "qsa_idx_hist", .width = 2048 },
+        .{ .name = "qsa_idx_meta", .width = 16 },
+        .{ .name = "qsa_idx_cands", .width = 2 * (dims.indexer_top_k / dims.compress_ratio + 4096) },
         .{ .name = "qsa_scores", .width = dims.n_head * (dims.indexer_top_k + dims.compress_ratio - 1) },
         .{ .name = "qsa_bmax", .width = dims.n_head * ((dims.indexer_top_k + dims.compress_ratio - 1 + 63) / 64) },
         .{ .name = "qsa_stat", .width = 2 * dims.n_head },
@@ -1378,8 +1381,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             qsaIdxKStoreWarp(),
             prim.alone(prim.floatGemvShared("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw", null, cfg.max_rows)),
             qsaIdxQNormRope(),
-            prim.alone(prim.byWarpSums("qsa_idx_score", max_pools, 4, qsaIdxScoreParts, qsaIdxScoreStore)),
-            qsaIdxSelectRadix(dims),
+            qsaIdxScoreGridStride(),
+            qsaIdxHistMultiCta(dims),
+            qsaIdxFilterMultiCta(dims),
+            qsaIdxSelectFinalize(dims),
         };
         const qsa_kv_fill_phases: []const desc.Phase = if (kv_hot_enabled) &.{qsaKvFill()} else &.{};
         const qsa_fused_post_select: []const desc.Phase = &.{
@@ -1869,6 +1874,543 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// order on `(score, -pool_idx)`): each winning pool writes its 4 KV
         /// cell indices directly to `qsa_sel_cells[rank * 4 ..]` with zero
         /// contention or serial scan.
+        /// Grid-stride k-pool indexer scoring on 164 CTAs x 256 threads (1,312 warps
+        /// across all 82 SMs of sm_86). Loads the 4 indexer Q heads ONCE into
+        /// registers per warp and loops over `pool_idx`, eliminating 32,768 empty
+        /// CTAs at short contexts while saturating HBM bandwidth at 256k-1M ctx.
+        fn qsaIdxScoreGridStride() desc.Phase {
+            const ctas: u32 = 164;
+            const warps_per_cta: u32 = 8;
+            const lanes: u32 = warps_per_cta * quant.float.row_lanes; // 256
+            const total_warps: u32 = ctas * warps_per_cta; // 1312
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * ctas * lanes;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const cta_global = item / lanes;
+                    const token = cta_global / ctas;
+                    const cta = cta_global % ctas;
+                    const pos = b.step().pos + token;
+                    const n_pools = (pos + 1) / kpool;
+                    if (n_pools <= max_top_pools) return;
+
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const warp = x.lane / quant.float.row_lanes;
+                        const lane = x.lane % quant.float.row_lanes;
+                        const warp_id = cta * warps_per_cta + warp;
+                        if (warp_id >= n_pools) return;
+
+                        const q_base = b.reg("qsa_idx_q", token);
+                        const q_space = comptime @typeInfo(@TypeOf(q_base)).pointer.attrs.@"addrspace" orelse .generic;
+                        var q_reg: [idx_heads]@Vector(4, f32) = undefined;
+                        inline for (0..idx_heads) |head| {
+                            const q_ptr = q_base + head * idx_dim + lane * 4;
+                            q_reg[head] = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                        }
+
+                        const buf = b.state("idx_k");
+                        const scores = b.reg("qsa_idx_scores", token);
+                        var pool_idx: u32 = warp_id;
+                        while (pool_idx < n_pools) : (pool_idx += total_warps) {
+                            var total: f32 = 0;
+                            if (comptime kv_q8) {
+                                const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, pool_idx) * idx_dim + lane * 4;
+                                const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const key_i8 = @as(*align(4) addrspace(key_space) const @Vector(4, i8), @ptrCast(@alignCast(key_ptr))).*;
+                                const k_f: @Vector(4, f32) = .{
+                                    @floatFromInt(key_i8[0]),
+                                    @floatFromInt(key_i8[1]),
+                                    @floatFromInt(key_i8[2]),
+                                    @floatFromInt(key_i8[3]),
+                                };
+                                const p_scale = buf[idx_pool_s_offset_f32 + pool_idx];
+                                inline for (0..idx_heads) |head| {
+                                    const qv = q_reg[head];
+                                    var acc: f32 = 0;
+                                    inline for (0..4) |li| acc = @mulAdd(f32, qv[li], k_f[li], acc);
+                                    const h_sum = quant.group.warpSum(quant.float.row_lanes, acc * p_scale);
+                                    if (h_sum > 0.0) total += h_sum;
+                                }
+                            } else {
+                                const key_ptr = buf + idx_pool_offset_f32 + @as(u64, pool_idx) * idx_dim + lane * 4;
+                                const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const key_vec = @as(*align(16) addrspace(key_space) const @Vector(4, f32), @ptrCast(@alignCast(key_ptr))).*;
+                                inline for (0..idx_heads) |head| {
+                                    const qv = q_reg[head];
+                                    var acc: f32 = 0;
+                                    inline for (0..4) |li| acc = @mulAdd(f32, qv[li], key_vec[li], acc);
+                                    const h_sum = quant.group.warpSum(quant.float.row_lanes, acc);
+                                    if (h_sum > 0.0) total += h_sum;
+                                }
+                            }
+                            if (lane == 0) scores[pool_idx] = total * idx_scale;
+                        }
+                    } else {
+                        if (cta != 0 or item % lanes != 0) return;
+                        for (0..n_pools) |pi| {
+                            const pool_idx: u32 = @intCast(pi);
+                            var totals: @Vector(4, f32) = @splat(0);
+                            for (0..quant.float.row_lanes) |m| {
+                                totals += qsaIdxScoreParts(b, token, pool_idx, @intCast(m));
+                            }
+                            qsaIdxScoreStore(b, token, pool_idx, totals);
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_idx_score",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
+        }
+
+        inline fn qsaFloatKey(raw: f32) u32 {
+            const v: f32 = if (raw == 0.0) 0.0 else raw;
+            const u: u32 = @bitCast(v);
+            return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
+        }
+
+        /// Stage 1 of multi-CTA bit-exact radix top-512 (64 CTAs x 256 threads):
+        /// builds the 11-bit MSB histogram in parallel across 64 SMs, merges into
+        /// `qsa_idx_hist`, and the last CTA finds `(thresh_b0, gt0)` and resets
+        /// `qsa_idx_hist` for the next layer.
+        fn qsaIdxHistMultiCta(comptime d: family.Dims) desc.Phase {
+            const kpool_c: u32 = d.compress_ratio;
+            const max_top_c: u32 = d.indexer_top_k / kpool_c; // 512
+            const ctas: u32 = 64;
+            const lanes: u32 = 256;
+            const hist_bins: u32 = 2048;
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * ctas * lanes;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const cta_global = item / lanes;
+                    const token = cta_global / ctas;
+                    const cta = cta_global % ctas;
+                    const pos = b.step().pos + token;
+                    const n_vis = pos + 1;
+                    const n_pools = n_vis / kpool_c;
+                    if (comptime builtin.cpu.arch != .nvptx64) return;
+                    const tid = x.lane;
+                    if (n_pools <= max_top_c) {
+                        if (cta == 0) {
+                            const sel_cells = b.regInts("qsa_sel_cells", token);
+                            var cell = tid;
+                            while (cell < n_vis) : (cell += lanes) sel_cells[cell] = cell;
+                            if (tid == 0) b.regInts("qsa_sel_count", token)[0] = n_vis;
+                        }
+                        return;
+                    }
+
+                    const scores = b.reg("qsa_idx_scores", token);
+                    const g_hist = b.regInts("qsa_idx_hist", token);
+                    const g_meta = b.regInts("qsa_idx_meta", token);
+                    const l_hist: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch));
+
+                    var bi = tid;
+                    while (bi < hist_bins) : (bi += lanes) l_hist[bi] = 0;
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    const stride = ctas * lanes;
+                    var p = cta * lanes + tid;
+                    while (p < n_pools) : (p += stride) {
+                        const k = qsaFloatKey(scores[p]);
+                        _ = @atomicRmw(u32, &l_hist[k >> 21], .Add, 1, .monotonic);
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    bi = tid;
+                    while (bi < hist_bins) : (bi += lanes) {
+                        const c = l_hist[bi];
+                        if (c > 0) _ = @atomicRmw(u32, &g_hist[bi], .Add, c, .monotonic);
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    // Last CTA arrival across the 64 CTAs (same proven pattern as #14/#16).
+                    if (tid == 0) {
+                        const done_ptr = &g_meta[2];
+                        const old = asm volatile ("atom.global.acq_rel.gpu.add.u32 %[old], [%[ptr]], 1;"
+                            : [old] "=r" (-> u32),
+                            : [ptr] "l" (done_ptr),
+                            : .{ .memory = true });
+                        l_hist[0] = if (old == ctas - 1) 1 else 0;
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                    if (l_hist[0] == 0) return;
+
+                    if (tid == 0) {
+                        var acc: u32 = 0;
+                        var b0: u32 = hist_bins - 1;
+                        while (true) {
+                            const cnt = g_hist[b0];
+                            if (acc + cnt >= max_top_c) {
+                                g_meta[0] = b0; // thresh_b0
+                                g_meta[1] = acc; // gt0
+                                g_meta[2] = 0; // reset done_cnt
+                                g_meta[3] = 0; // reset gt_cnt
+                                g_meta[4] = 0; // reset eq_cnt
+                                break;
+                            }
+                            acc += cnt;
+                            if (b0 == 0) break;
+                            b0 -= 1;
+                        }
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    // Reset global histogram for the next QSA layer.
+                    bi = tid;
+                    while (bi < hist_bins) : (bi += lanes) g_hist[bi] = 0;
+                }
+            };
+            return .{
+                .name = "qsa_idx_hist",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = hist_bins * @sizeOf(u32),
+                .own_grid = true,
+            };
+        }
+
+        /// Stage 2 of multi-CTA bit-exact radix top-512 (64 CTAs x 256 threads):
+        /// filters `scores[0..n_pools]` in parallel across 64 SMs, collecting
+        /// pools with `(key >> 21) > thresh_b0` into `cands[0..512]` and pools
+        /// with `(key >> 21) == thresh_b0` into `cands[512..512+4096]`.
+        fn qsaIdxFilterMultiCta(comptime d: family.Dims) desc.Phase {
+            const kpool_c: u32 = d.compress_ratio;
+            const max_top_c: u32 = d.indexer_top_k / kpool_c; // 512
+            const max_eq_cands: u32 = 4096;
+            const ctas: u32 = 64;
+            const lanes: u32 = 256;
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * ctas * lanes;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    if (comptime builtin.cpu.arch != .nvptx64) return;
+                    const cta_global = item / lanes;
+                    const token = cta_global / ctas;
+                    const cta = cta_global % ctas;
+                    const pos = b.step().pos + token;
+                    const n_pools = (pos + 1) / kpool_c;
+                    if (n_pools <= max_top_c) return;
+
+                    const tid = x.lane;
+                    const g_meta = b.regInts("qsa_idx_meta", token);
+                    const thresh_b0 = g_meta[0];
+                    const scores = b.reg("qsa_idx_scores", token);
+                    const cands = b.regInts("qsa_idx_cands", token);
+                    const stride = ctas * lanes;
+
+                    var p = cta * lanes + tid;
+                    while (p < n_pools) : (p += stride) {
+                        const k = qsaFloatKey(scores[p]);
+                        const b0 = k >> 21;
+                        if (b0 > thresh_b0) {
+                            const slot = @atomicRmw(u32, &g_meta[3], .Add, 1, .monotonic);
+                            if (slot < max_top_c) {
+                                cands[slot * 2] = p;
+                                cands[slot * 2 + 1] = k;
+                            }
+                        } else if (b0 == thresh_b0) {
+                            const slot = @atomicRmw(u32, &g_meta[4], .Add, 1, .monotonic);
+                            if (slot < max_eq_cands) {
+                                cands[(max_top_c + slot) * 2] = p;
+                                cands[(max_top_c + slot) * 2 + 1] = k;
+                            }
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_idx_filter",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
+        }
+
+        /// Stage 3 of multi-CTA bit-exact radix top-512 (1 CTA x 256 threads):
+        /// finishes Pass 2/3/4/5 ONLY over the pre-filtered `<= 4096` bucket
+        /// candidates in `qsa_idx_cands` (~3 us regardless of 2k..1M ctx!), with
+        /// automatic exact fallback to full `scores` if `eq_cnt > 4096`.
+        fn qsaIdxSelectFinalize(comptime d: family.Dims) desc.Phase {
+            const kpool_c: u32 = d.compress_ratio;
+            const max_top_c: u32 = d.indexer_top_k / kpool_c; // 512
+            const max_eq_cands: u32 = 4096;
+            const lanes: u32 = 256;
+            const hist_bins: u32 = 2048;
+            const hist_off: usize = 0;
+            const ids_off: usize = hist_bins * @sizeOf(u32);
+            const keys_off: usize = ids_off + max_top_c * @sizeOf(u32);
+            const meta_off: usize = keys_off + max_top_c * @sizeOf(u32);
+            const total_smem: usize = meta_off + 16 * @sizeOf(u32);
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * lanes;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const token = item / lanes;
+                    const pos = b.step().pos + token;
+                    const n_vis = pos + 1;
+                    const n_pools = n_vis / kpool_c;
+                    const sel_cells = b.regInts("qsa_sel_cells", token);
+
+                    if (comptime builtin.cpu.arch != .nvptx64) {
+                        // CPU twin: run exact selection once per token.
+                        if (item % lanes != 0) return;
+                        if (n_pools <= max_top_c) {
+                            for (0..n_vis) |cell| sel_cells[cell] = @intCast(cell);
+                            b.regInts("qsa_sel_count", token)[0] = n_vis;
+                            return;
+                        }
+                        const scores = b.reg("qsa_idx_scores", token);
+                        for (0..n_pools) |pi| {
+                            const pool_idx: u32 = @intCast(pi);
+                            const my_score = scores[pool_idx];
+                            var rank: u32 = 0;
+                            for (0..n_pools) |oi| {
+                                const other: u32 = @intCast(oi);
+                                const os = scores[other];
+                                if (os > my_score or (os == my_score and other < pool_idx)) rank += 1;
+                            }
+                            if (rank < max_top_c) {
+                                const base_cell = pool_idx * kpool_c;
+                                const out_base = rank * kpool_c;
+                                inline for (0..kpool_c) |off| sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                            }
+                        }
+                        var out_idx: u32 = max_top_c * kpool_c;
+                        var tail_cell = n_pools * kpool_c;
+                        while (tail_cell < n_vis) : (tail_cell += 1) {
+                            sel_cells[out_idx] = tail_cell;
+                            out_idx += 1;
+                        }
+                        b.regInts("qsa_sel_count", token)[0] = out_idx;
+                        return;
+                    }
+
+                    if (n_pools <= max_top_c) return; // already populated by qsa_idx_hist
+
+                    const tid = x.lane;
+                    const g_meta = b.regInts("qsa_idx_meta", token);
+                    const thresh_b0 = g_meta[0];
+                    const gt0 = g_meta[1];
+                    const gt_cnt = g_meta[3];
+                    const eq_cnt = g_meta[4];
+                    const cands = b.regInts("qsa_idx_cands", token);
+                    const scores = b.reg("qsa_idx_scores", token);
+
+                    const hist: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + hist_off));
+                    const top_ids: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + ids_off));
+                    const top_keys: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + keys_off));
+                    const meta: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + meta_off));
+
+                    // Copy strictly-greater winners (`gt_cnt == gt0 < 512`) into SMEM.
+                    var ci = tid;
+                    while (ci < gt_cnt) : (ci += lanes) {
+                        top_ids[ci] = cands[ci * 2];
+                        top_keys[ci] = cands[ci * 2 + 1];
+                    }
+
+                    const use_cands = (eq_cnt <= max_eq_cands);
+
+                    // Pass 2: middle 11-bit histogram [20:10] within thresh_b0.
+                    var bi = tid;
+                    while (bi < hist_bins) : (bi += lanes) hist[bi] = 0;
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    if (use_cands) {
+                        var ei = tid;
+                        while (ei < eq_cnt) : (ei += lanes) {
+                            const k = cands[(max_top_c + ei) * 2 + 1];
+                            _ = @atomicRmw(u32, &hist[(k >> 10) & 0x7FF], .Add, 1, .monotonic);
+                        }
+                    } else {
+                        var p = tid;
+                        while (p < n_pools) : (p += lanes) {
+                            const k = qsaFloatKey(scores[p]);
+                            if ((k >> 21) == thresh_b0) {
+                                _ = @atomicRmw(u32, &hist[(k >> 10) & 0x7FF], .Add, 1, .monotonic);
+                            }
+                        }
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    if (tid == 0) {
+                        var acc: u32 = gt0;
+                        var b1: u32 = hist_bins - 1;
+                        while (true) {
+                            const cnt = hist[b1];
+                            if (acc + cnt >= max_top_c) {
+                                meta[2] = b1;
+                                meta[3] = acc;
+                                break;
+                            }
+                            acc += cnt;
+                            if (b1 == 0) break;
+                            b1 -= 1;
+                        }
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                    const thresh_b1 = meta[2];
+                    const gt1 = meta[3];
+                    const hi22 = (thresh_b0 << 11) | thresh_b1;
+
+                    // Pass 3: low 10-bit histogram [9:0] within hi22.
+                    bi = tid;
+                    while (bi < 1024) : (bi += lanes) hist[bi] = 0;
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    if (use_cands) {
+                        var ei = tid;
+                        while (ei < eq_cnt) : (ei += lanes) {
+                            const k = cands[(max_top_c + ei) * 2 + 1];
+                            if ((k >> 10) == hi22) {
+                                _ = @atomicRmw(u32, &hist[k & 0x3FF], .Add, 1, .monotonic);
+                            }
+                        }
+                    } else {
+                        var p = tid;
+                        while (p < n_pools) : (p += lanes) {
+                            const k = qsaFloatKey(scores[p]);
+                            if ((k >> 10) == hi22) {
+                                _ = @atomicRmw(u32, &hist[k & 0x3FF], .Add, 1, .monotonic);
+                            }
+                        }
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    if (tid == 0) {
+                        var acc: u32 = gt1;
+                        var b2: u32 = 1023;
+                        while (true) {
+                            const cnt = hist[b2];
+                            if (acc + cnt >= max_top_c) {
+                                meta[4] = (hi22 << 10) | b2; // thresh_key
+                                meta[5] = max_top_c - acc; // need_eq
+                                meta[6] = cnt; // eq_total
+                                meta[7] = gt_cnt; // write_idx starts after gt_cnt
+                                break;
+                            }
+                            acc += cnt;
+                            if (b2 == 0) break;
+                            b2 -= 1;
+                        }
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                    const thresh_key = meta[4];
+                    const need_eq = meta[5];
+                    const eq_total = meta[6];
+                    const take_all_eq = (eq_total == need_eq);
+
+                    // Pass 4: append remaining winners from `thresh_b0`.
+                    if (use_cands) {
+                        var ei = tid;
+                        while (ei < eq_cnt) : (ei += lanes) {
+                            const pid = cands[(max_top_c + ei) * 2];
+                            const k = cands[(max_top_c + ei) * 2 + 1];
+                            if (k > thresh_key or (take_all_eq and k == thresh_key)) {
+                                const slot = @atomicRmw(u32, &meta[7], .Add, 1, .monotonic);
+                                top_ids[slot] = pid;
+                                top_keys[slot] = k;
+                            }
+                        }
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                        if (!take_all_eq and tid == 0) {
+                            // Select `need_eq` smallest `pool_idx` ties among `cands`.
+                            var w_idx = meta[7];
+                            var rem = need_eq;
+                            var min_bound: u32 = 0;
+                            while (rem > 0) : (rem -= 1) {
+                                var best_p: u32 = 0xFFFF_FFFF;
+                                var ei2: u32 = 0;
+                                while (ei2 < eq_cnt) : (ei2 += 1) {
+                                    const k = cands[(max_top_c + ei2) * 2 + 1];
+                                    if (k == thresh_key) {
+                                        const pid = cands[(max_top_c + ei2) * 2];
+                                        if (pid >= min_bound and pid < best_p) best_p = pid;
+                                    }
+                                }
+                                top_ids[w_idx] = best_p;
+                                top_keys[w_idx] = thresh_key;
+                                w_idx += 1;
+                                min_bound = best_p + 1;
+                            }
+                        }
+                    } else {
+                        var p = tid;
+                        while (p < n_pools) : (p += lanes) {
+                            const k = qsaFloatKey(scores[p]);
+                            if ((k >> 21) == thresh_b0 and (k > thresh_key or (take_all_eq and k == thresh_key))) {
+                                const slot = @atomicRmw(u32, &meta[7], .Add, 1, .monotonic);
+                                top_ids[slot] = p;
+                                top_keys[slot] = k;
+                            }
+                        }
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                        if (!take_all_eq and tid == 0) {
+                            var rem_eq = need_eq;
+                            var w_idx = meta[7];
+                            var q: u32 = 0;
+                            while (q < n_pools and rem_eq > 0) : (q += 1) {
+                                const k = qsaFloatKey(scores[q]);
+                                if (k == thresh_key) {
+                                    top_ids[w_idx] = q;
+                                    top_keys[w_idx] = k;
+                                    w_idx += 1;
+                                    rem_eq -= 1;
+                                }
+                            }
+                        }
+                    }
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                    // Pass 5: exact rank-sort of the 512 winners in SMEM -> write sel_cells.
+                    inline for (0..2) |half| {
+                        const i = tid + @as(u32, half) * lanes;
+                        const my_k = top_keys[i];
+                        const my_id = top_ids[i];
+                        var rank: u32 = 0;
+                        var j: u32 = 0;
+                        while (j < max_top_c) : (j += 1) {
+                            const ok = top_keys[j];
+                            if (ok > my_k or (ok == my_k and top_ids[j] < my_id)) rank += 1;
+                        }
+                        const base_cell = my_id * kpool_c;
+                        const out_base = rank * kpool_c;
+                        inline for (0..kpool_c) |off| {
+                            sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                        }
+                    }
+                    if (tid == 0) {
+                        var out_idx: u32 = max_top_c * kpool_c;
+                        var tail_cell = n_pools * kpool_c;
+                        while (tail_cell < n_vis) : (tail_cell += 1) {
+                            sel_cells[out_idx] = tail_cell;
+                            out_idx += 1;
+                        }
+                        b.regInts("qsa_sel_count", token)[0] = out_idx;
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_idx_select",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = total_smem,
+                .own_grid = true,
+            };
+        }
+
         /// O(n_pools) bit-exact IEEE-754 radix top-512 pool selector (1 CTA x 256
         /// threads per token row, 12.4 KiB SMEM). Handles arbitrary context lengths
         /// up to 1M+ tokens (`n_pools <= 262,144`) in linear time with exact

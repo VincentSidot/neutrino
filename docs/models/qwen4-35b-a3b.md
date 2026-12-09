@@ -271,13 +271,13 @@ Verified on RTX 3090 via `zig build test-qwen4-kv2tier` (`-Dmax-rows=1 -Dact-bit
   - `kv-hot-blocks=2048` (+85 MiB VRAM LRU): **`21,014 / 24,122 MiB` (20.52 GiB < 22 GiB)** VRAM (`vram_state = 479 MiB`) + **`10,880 MiB`** pinned host RAM.
   - `kv-hot-blocks=0` (pure zero-copy): **`20,928 / 24,122 MiB`** VRAM (`vram_state = 393 MiB`) + **`10,880 MiB`** pinned host RAM.
 
-| Context | Zero-copy (`hot=0`) | 2-tier LRU (`hot=2048`, +85 MiB) | LRU Gain |
-|---|---|---|---|
-| `2,048` | `11.01 ms/tok` (`90.8 tok/s`) | **`9.13 ms/tok` (`109.6 tok/s`)** | **`-1.88 ms` (`+20.7 %`)** |
-| `32,768` | `10.47 ms/tok` (`95.5 tok/s`) | **`9.22 ms/tok` (`108.5 tok/s`)** | **`-1.25 ms` (`+13.6 %`)** |
-| `262,144` (256k) | `13.99 ms/tok` (`71.5 tok/s`) | **`12.45 ms/tok` (`80.3 tok/s`)** | **`-1.54 ms` (`+12.3 %`)** |
-| `524,288` (512k) | `15.94 ms/tok` (`62.7 tok/s`) | **`14.99 ms/tok` (`66.7 tok/s`)** | **`-0.95 ms` (`+6.4 %`)** |
-| **`1,048,576` (1M)** | `23.07 ms/tok` (`43.3 tok/s`) | **`22.14 ms/tok` (`45.2 tok/s`)** | **`-0.93 ms` (`+4.4 %`)** |
+| Context | Zero-copy (`hot=0`, 1-CTA select) | 2-tier LRU (`hot=2048`, 1-CTA select) | **2-tier LRU + 164-CTA score + 64-CTA radix select** | Speedup vs 1-CTA |
+|---|---|---|---|---|
+| `2,048` | `11.01 ms/tok` (`90.8 tok/s`) | `9.13 ms/tok` (`109.6 tok/s`) | **`8.64 ms/tok` (`115.8 tok/s`)** | **`+5.7 %`** |
+| `32,768` | `10.47 ms/tok` (`95.5 tok/s`) | `9.22 ms/tok` (`108.5 tok/s`) | **`8.61 ms/tok` (`116.1 tok/s`)** | **`+7.0 %`** (`0.0 %` vs 2k) |
+| `262,144` (256k) | `13.99 ms/tok` (`71.5 tok/s`) | `12.45 ms/tok` (`80.3 tok/s`) | **`9.51 ms/tok` (`105.2 tok/s`)** | **`+31.0 %`** |
+| `524,288` (512k) | `15.94 ms/tok` (`62.7 tok/s`) | `14.99 ms/tok` (`66.7 tok/s`) | **`9.83 ms/tok` (`101.7 tok/s`)** | **`+52.5 %`** |
+| **`1,048,576` (1M)** | `23.07 ms/tok` (`43.3 tok/s`) | `22.14 ms/tok` (`45.2 tok/s`) | **`10.52 ms/tok` (`95.1 tok/s`)** | **`+110.4 %` (`2.10×`)** |
 
 ## Next steps
 

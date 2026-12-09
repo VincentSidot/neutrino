@@ -221,9 +221,10 @@ test "qwen4 two-tier KV bit-exactness and long-context decode" {
     // Seed `idx_k` with deterministic non-zero pseudo-random bytes so `qsa_idx_score`
     // and `qsa_idx_select` exercise realistic non-tied top-512 distributions.
     const bench_ctxs = [_]u32{ 2048, 32768, 262144, 524288, 1048576 };
-    const bench_steps: u32 = 32;
-    const dummy_tok: u32 = 42;
-    const dummy_ple = try gpa.alloc(f32, ple_dim);
+    const bench_steps: u32 = 16;
+    const max_rows = main_model.limits.max_rows;
+    var dummy_toks: [max_rows]u32 = @splat(42);
+    const dummy_ple = try gpa.alloc(f32, max_rows * ple_dim);
     defer gpa.free(dummy_ple);
     @memset(dummy_ple, 0);
 
@@ -261,23 +262,31 @@ test "qwen4 two-tier KV bit-exactness and long-context decode" {
     }
 
     for (bench_ctxs) |ctx_len| {
-        if (ctx_len + bench_steps + 4 > main_model.limits.max_ctx) continue;
-        try gpu.seek(ctx_len);
-        try gpu.writeRows("tokens", std.mem.asBytes(&dummy_tok));
-        try gpu.writeRows("ple_embd", std.mem.sliceAsBytes(dummy_ple));
-        // Warmup 4 steps (fills hot LRU cache on first access, mirrors steady-state decode).
-        for (0..4) |_| try gpu.enqueue(.phases_graph);
-        try gpu.wait();
+        if (ctx_len + bench_steps * max_rows > main_model.limits.max_ctx) continue;
+        std.debug.print("  [decode @ ctx={d:7}]", .{ctx_len});
+        var r: u32 = 1;
+        while (r <= max_rows) : (r += 1) {
+            try gpu.setRows(r);
+            try gpu.seek(ctx_len);
+            try gpu.writeRows("tokens", std.mem.sliceAsBytes(dummy_toks[0..r]));
+            try gpu.writeRows("ple_embd", std.mem.sliceAsBytes(dummy_ple[0 .. r * ple_dim]));
+            // Warmup 4 steps (fills hot LRU cache on first access, mirrors steady-state decode).
+            for (0..4) |_| try gpu.enqueue(.phases_graph);
+            try gpu.wait();
 
-        const t0 = std.Io.Timestamp.now(io, .awake);
-        for (0..bench_steps) |_| try gpu.enqueue(.phases_graph);
-        try gpu.wait();
-        const t1 = std.Io.Timestamp.now(io, .awake);
-        const ms = @as(f64, @floatFromInt(t0.durationTo(t1).toNanoseconds())) / 1e6;
-        const ms_per_tok = ms / @as(f64, @floatFromInt(bench_steps));
-        std.debug.print(
-            "  [decode @ ctx={d:7}] {d:6.2} ms/tok ({d:6.1} tok/s)\n",
-            .{ ctx_len, ms_per_tok, 1000.0 / ms_per_tok },
-        );
+            try gpu.seek(ctx_len);
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            for (0..bench_steps) |_| try gpu.enqueue(.phases_graph);
+            try gpu.wait();
+            const t1 = std.Io.Timestamp.now(io, .awake);
+            const ms = @as(f64, @floatFromInt(t0.durationTo(t1).toNanoseconds())) / 1e6;
+            const ms_per_step = ms / @as(f64, @floatFromInt(bench_steps));
+            if (r == 1) {
+                std.debug.print(" r=1: {d:5.2}ms ({d:5.1} tok/s)", .{ ms_per_step, 1000.0 / ms_per_step });
+            } else {
+                std.debug.print(" | r={d}: {d:5.2}ms", .{ r, ms_per_step });
+            }
+        }
+        std.debug.print("\n", .{});
     }
 }

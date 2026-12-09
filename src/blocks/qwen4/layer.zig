@@ -1891,6 +1891,129 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const warps_per_cta: u32 = 8;
             const lanes: u32 = warps_per_cta * quant.float.row_lanes; // 256
             const total_warps: u32 = ctas * warps_per_cta; // 1312
+            const q_row_floats: u32 = idx_heads * idx_dim; // 512
+            const q_row_quads: u32 = q_row_floats / 4; // 128
+            const q_row_bytes: usize = q_row_floats * @sizeOf(f32); // 2048 B
+            comptime std.debug.assert(q_row_quads <= lanes and cfg.max_rows <= 4);
+
+            // Multi-row shared `idx_k` scan: stages `qsa_idx_q[0..live]` in SMEM
+            // (`<= 8 KiB`) and reads each pooled key (`33 MB/layer` at 1M ctx)
+            // ONCE across all `live` tokens instead of `live` times (-1 GB/pass
+            // at 1M `r=4`). 100 % bit-exact with single-row `qsaIdxScoreParts`.
+            const shared_impl = struct {
+                fn items(_: u32) u32 {
+                    return ctas * lanes;
+                }
+                fn prepare(x: anytype, b: anytype, _: u32) void {
+                    const live = b.step().rows;
+                    const max_pools_live = (b.step().pos + live) / kpool;
+                    if (max_pools_live <= max_top_pools) return;
+                    if (x.lane < q_row_quads) {
+                        const q_smem = x.staged(@Vector(4, f32), 0);
+                        inline for (0..cfg.max_rows) |token| {
+                            if (token < live) {
+                                const q_ptr = b.reg("qsa_idx_q", token) + x.lane * 4;
+                                const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                q_smem[token * q_row_quads + x.lane] = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                            }
+                        }
+                    }
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const live = b.step().rows;
+                    const max_pools_live = (b.step().pos + live) / kpool;
+                    if (max_pools_live <= max_top_pools) return;
+                    const cta = item / lanes;
+
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const warp = x.lane / quant.float.row_lanes;
+                        const lane = x.lane % quant.float.row_lanes;
+                        const warp_id = cta * warps_per_cta + warp;
+                        if (warp_id >= max_pools_live) return;
+
+                        const q_smem = x.staged(@Vector(4, f32), 0);
+                        const buf = b.state("idx_k");
+                        const pos0 = b.step().pos;
+                        var pool_idx: u32 = warp_id;
+                        while (pool_idx < max_pools_live) : (pool_idx += total_warps) {
+                            if (comptime kv_q8) {
+                                const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, pool_idx) * idx_dim + lane * 4;
+                                const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const key_i8 = @as(*align(4) addrspace(key_space) const @Vector(4, i8), @ptrCast(@alignCast(key_ptr))).*;
+                                const k_f: @Vector(4, f32) = .{
+                                    @floatFromInt(key_i8[0]),
+                                    @floatFromInt(key_i8[1]),
+                                    @floatFromInt(key_i8[2]),
+                                    @floatFromInt(key_i8[3]),
+                                };
+                                const p_scale = buf[idx_pool_s_offset_f32 + pool_idx];
+                                inline for (0..cfg.max_rows) |token| {
+                                    if (token < live) {
+                                        const n_pools_t = (pos0 + @as(u32, @intCast(token)) + 1) / kpool;
+                                        if (n_pools_t > max_top_pools and pool_idx < n_pools_t) {
+                                            var total: f32 = 0;
+                                            inline for (0..idx_heads) |head| {
+                                                const qv = q_smem[token * q_row_quads + head * (idx_dim / 4) + lane];
+                                                var acc: f32 = 0;
+                                                inline for (0..4) |li| acc = @mulAdd(f32, qv[li], k_f[li], acc);
+                                                const h_sum = quant.group.warpSum(quant.float.row_lanes, acc * p_scale);
+                                                if (h_sum > 0.0) total += h_sum;
+                                            }
+                                            if (lane == 0) b.reg("qsa_idx_scores", token)[pool_idx] = total * idx_scale;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const key_ptr = buf + idx_pool_offset_f32 + @as(u64, pool_idx) * idx_dim + lane * 4;
+                                const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const key_vec = @as(*align(16) addrspace(key_space) const @Vector(4, f32), @ptrCast(@alignCast(key_ptr))).*;
+                                inline for (0..cfg.max_rows) |token| {
+                                    if (token < live) {
+                                        const n_pools_t = (pos0 + @as(u32, @intCast(token)) + 1) / kpool;
+                                        if (n_pools_t > max_top_pools and pool_idx < n_pools_t) {
+                                            var total: f32 = 0;
+                                            inline for (0..idx_heads) |head| {
+                                                const qv = q_smem[token * q_row_quads + head * (idx_dim / 4) + lane];
+                                                var acc: f32 = 0;
+                                                inline for (0..4) |li| acc = @mulAdd(f32, qv[li], key_vec[li], acc);
+                                                const h_sum = quant.group.warpSum(quant.float.row_lanes, acc);
+                                                if (h_sum > 0.0) total += h_sum;
+                                            }
+                                            if (lane == 0) b.reg("qsa_idx_scores", token)[pool_idx] = total * idx_scale;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if (cta != 0 or item % lanes != 0) return;
+                        inline for (0..cfg.max_rows) |token| {
+                            if (token < live) {
+                                const n_pools_t = (b.step().pos + @as(u32, @intCast(token)) + 1) / kpool;
+                                if (n_pools_t > max_top_pools) {
+                                    for (0..n_pools_t) |pi| {
+                                        const pool_idx: u32 = @intCast(pi);
+                                        var totals: @Vector(4, f32) = @splat(0);
+                                        for (0..quant.float.row_lanes) |m| {
+                                            totals += qsaIdxScoreParts(b, @intCast(token), pool_idx, @intCast(m));
+                                        }
+                                        qsaIdxScoreStore(b, @intCast(token), pool_idx, totals);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if (cfg.max_rows > 1) return .{
+                .name = "qsa_idx_score",
+                .lanes = lanes,
+                .items = shared_impl.items,
+                .prepare = shared_impl.prepare,
+                .run = shared_impl.run,
+                .scratch_bytes = cfg.max_rows * q_row_bytes,
+                .own_grid = true,
+            };
             const impl = struct {
                 fn items(rows: u32) u32 {
                     return rows * ctas * lanes;

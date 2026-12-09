@@ -316,6 +316,33 @@ pub fn Engine(comptime Model: type) type {
             self.rows = rows;
         }
 
+        /// Sets `rows` on the stream without blocking the host (`cuMemcpyHtoDAsync`).
+        /// Safe whenever the previous queued step has already completed or does not
+        /// overlap `Step.rows` (strict FIFO stream order guarantees visibility).
+        pub fn setRowsAsync(self: *Self, rows: u32) Error!void {
+            std.debug.assert(rows >= 1 and rows <= Model.sized_for.max_rows);
+            if (rows == self.rows) return;
+            self.rows = rows;
+            try cuda.memory.copyHtoDAsync(self.control + @offsetOf(abi.Step, "rows"), std.mem.asBytes(&self.rows), self.stream);
+        }
+
+        /// Sets `pos` on the stream without blocking the host (`cuMemcpyHtoDAsync`).
+        pub fn setPositionAsync(self: *Self, pos: u32) Error!void {
+            if (Model.has_full_kv and pos > Model.sized_for.max_ctx) return error.ContextExceeded;
+            self.pos = pos;
+            try cuda.memory.copyHtoDAsync(self.control + @offsetOf(abi.Step, "pos"), std.mem.asBytes(&self.pos), self.stream);
+        }
+
+        /// Updates both `pos` and `rows` in a single 8-byte async copy on `self.stream`.
+        pub fn setStepAsync(self: *Self, pos: u32, rows: u32) Error!void {
+            std.debug.assert(rows >= 1 and rows <= Model.sized_for.max_rows);
+            if (Model.has_full_kv and pos > Model.sized_for.max_ctx) return error.ContextExceeded;
+            self.pos = pos;
+            self.rows = rows;
+            const pair = [2]u32{ pos, rows };
+            try cuda.memory.copyHtoDAsync(self.control, std.mem.asBytes(&pair), self.stream);
+        }
+
         /// Sets the position of the next step, the state as it is. After a
         /// step whose last rows were computed on drafts that turned out
         /// wrong: the next step starts at the first row not kept and writes
@@ -457,6 +484,14 @@ pub fn Engine(comptime Model: type) type {
             try cuda.memory.copyHtoD(self.registers + info.offset, data);
         }
 
+        /// Writes the first rows of a register asynchronously on `self.stream`
+        /// (no host sync; caller must keep `data` alive until the next stream sync).
+        pub fn writeRowsAsync(self: *Self, comptime name: []const u8, data: []const u8) Error!void {
+            const info = comptime Model.register(name);
+            std.debug.assert(data.len % info.row_bytes == 0 and data.len <= info.row_bytes * Model.sized_for.max_rows);
+            try cuda.memory.copyHtoDAsync(self.registers + info.offset, data, self.stream);
+        }
+
         /// Clears the clock table: what `printClock` shows is what ran since.
         /// Waits for queued work first. Nothing without `-Dclock=true`.
         pub fn resetClock(self: *Self) Error!void {
@@ -527,13 +562,14 @@ pub fn Engine(comptime Model: type) type {
         }
 
         /// Reads the first rows of an integer register, as many as `out` holds.
-        /// Waits for queued work first.
+        /// Queues the D2H DMA on `self.stream` immediately behind queued work
+        /// before waiting, eliminating the extra host-wake round trip.
         pub fn readInts(self: *Self, comptime name: []const u8, out: []u32) Error!void {
             const info = comptime Model.register(name);
             const bytes = std.mem.sliceAsBytes(out);
             std.debug.assert(bytes.len % info.row_bytes == 0 and bytes.len <= info.row_bytes * Model.sized_for.max_rows);
+            try cuda.memory.copyDtoHAsync(bytes, self.registers + info.offset, self.stream);
             try self.stream.synchronize();
-            try cuda.memory.copyDtoH(bytes, self.registers + info.offset);
         }
 
         /// Reads the first rows of a register, as many as `out` holds. Waits

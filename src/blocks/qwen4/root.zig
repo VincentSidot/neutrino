@@ -389,8 +389,8 @@ pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32, comptime draft_vocab
         /// Registers written.
         pub const writes: []const []const u8 = &.{ "result_norm", "logits", "top1" };
         /// Level 0.
-        pub const ops: []const desc.Phase = layer.HeadOpsVocab(dims, max_rows, draft_vocab).list;
+        pub const ops: []const desc.Phase = layer.HeadOpsVocab(dims, max_rows, draft_vocab, true).list;
         /// Level 1: fused HC mixer and small operations packed in sequences.
-        pub const phases: []const desc.Phase = layer.HeadOpsVocab(dims, max_rows, draft_vocab).fused;
+        pub const phases: []const desc.Phase = layer.HeadOpsVocab(dims, max_rows, draft_vocab, true).fused;
     };
 }

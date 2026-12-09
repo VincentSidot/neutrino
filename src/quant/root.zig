@@ -79,8 +79,8 @@ pub const Format = enum {
     /// How a tensor of this format is laid out in the weights arena.
     pub fn deviceLayout(self: Format) DeviceLayout {
         return switch (self) {
-            .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q5_k => .verbatim,
-            .q4_k, .q6_k => .repacked,
+            .f32, .f16, .bf16, .nvfp4, .q5_k => .verbatim,
+            .q4_k, .q6_k, .iq4_xs => .repacked,
             .q8_0, .q5_0, .iq4_nl => .q8_0_rows,
         };
     }

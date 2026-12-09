@@ -280,6 +280,9 @@ fn runSpecPolicy(
     var pass_tokens: [max_rows]u32 = undefined;
     var verify_top1: [2 * max_rows]u32 = undefined;
     var local_win: [2 + max_rows]u32 = undefined;
+    var pending_toks: [max_rows]u32 = undefined;
+    var mtp_pending: u32 = 0;
+    var pending_from_main: bool = false;
 
     while (committed < gen_len) {
         if (passes == 2) {
@@ -313,15 +316,46 @@ fn runSpecPolicy(
                     local_win[prefix_len + d_idx + 1] = pass_tokens[d_idx + 1];
                     drafted_by_slot[d_idx] += 1;
                 }
+                // Flush any deferred MTP catch-up before `main_gpu` overwrites `res_hc`.
+                if (pending_from_main) {
+                    try cuda.memory.copyDtoDAsync(prev_h_dev, main_gpu.registerPtr("res_hc", mtp_pending), hc_row_bytes, mtp_gpu.stream);
+                    if (mtp_pending >= 1) {
+                        try mtp_gpu.setPosition(@intCast(pos_base - mtp_pending));
+                        try mtp_gpu.setRows(mtp_pending);
+                        try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pending_toks[0..mtp_pending]));
+                        try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), main_gpu.registerPtr("res_hc", 0), mtp_pending * hc_row_bytes, mtp_gpu.stream);
+                        try mtp_gpu.runGraph(catchup_graphs[mtp_pending - 1].?);
+                    } else {
+                        try mtp_gpu.wait();
+                    }
+                    mtp_pending = 0;
+                    pending_from_main = false;
+                }
             }
         }
         if (!used_lookup) {
-            try mtp_gpu.setRows(1);
             var d_in: u32 = cur_tok;
+            var d0_rows: u32 = 1;
+            var d0_toks: [max_rows]u32 = undefined;
             for (0..policy.max_k) |d_idx| {
-                const h_src = if (d_idx == 0) prev_h_dev else mtp_gpu.registerPtr("res_hc", 0);
-                try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp_gpu.stream);
-                try mtp_gpu.writeRegister("tokens", std.mem.asBytes(&d_in));
+                if (d_idx == 0) {
+                    // Fuse deferred catch-up (`mtp_pending` accepted tokens) + `draft_0`
+                    // into one single `blk.40` pass (`MtpHead` runs on row `d0_rows - 1`).
+                    d0_rows = mtp_pending + 1;
+                    for (0..mtp_pending) |pi| d0_toks[pi] = pending_toks[pi];
+                    d0_toks[mtp_pending] = cur_tok;
+                    const h_src = if (pending_from_main) main_gpu.registerPtr("res_hc", 0) else prev_h_dev;
+                    try mtp_gpu.setStepAsync(@intCast(pos_base - mtp_pending), d0_rows);
+                    try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, d0_rows * hc_row_bytes, mtp_gpu.stream);
+                    try mtp_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(d0_toks[0..d0_rows]));
+                    mtp_pending = 0;
+                    pending_from_main = false;
+                } else {
+                    const h_src = if (d_idx == 1) mtp_gpu.registerPtr("res_hc", d0_rows - 1) else mtp_gpu.registerPtr("res_hc", 0);
+                    try mtp_gpu.setRowsAsync(1);
+                    try cuda.memory.copyDtoDAsync(mtp_gpu.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp_gpu.stream);
+                    try mtp_gpu.writeRowsAsync("tokens", std.mem.asBytes(&d_in));
+                }
                 try mtp_gpu.enqueue(.phases_graph);
                 // Overlap CPU PLE gather for `pass_tokens[d_idx]` with GPU Draft `d_idx`
                 // so 2/3 of cold NVMe or page-cache PLE latency is hidden behind the GPU.
@@ -357,9 +391,9 @@ fn runSpecPolicy(
         ple_ns += @intCast(t_p0.untilNow(io, .awake).toNanoseconds());
 
         const t_v0 = std.Io.Timestamp.now(io, .awake);
-        try main_gpu.setRows(verify_rows);
-        try main_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
-        try main_gpu.writeRows("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. verify_rows * main_model.dims.ple_dim]));
+        try main_gpu.setRowsAsync(verify_rows);
+        try main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
+        try main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. verify_rows * main_model.dims.ple_dim]));
         try main_gpu.enqueue(.phases_graph);
         try main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
         verify_ns += @intCast(t_v0.untilNow(io, .awake).toNanoseconds());
@@ -386,7 +420,7 @@ fn runSpecPolicy(
 
         const t_c0 = std.Io.Timestamp.now(io, .awake);
         if (n_accepted < actual_k) {
-            try main_gpu.setPosition(new_pos);
+            try main_gpu.setPositionAsync(new_pos);
         }
         if (used_lookup) {
             // `blk.40` skipped `pos_base`, so catch up `pass_tokens[0..1+n_accepted]`
@@ -406,22 +440,15 @@ fn runSpecPolicy(
             try mtp_gpu.setRows(catch_rows);
             try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..catch_rows]));
             try mtp_gpu.runGraph(catchup_graphs[catch_rows - 1].?);
+            mtp_pending = 0;
+            pending_from_main = false;
         } else {
-            try cuda.memory.copyDtoDAsync(prev_h_dev, main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp_gpu.stream);
-            try mtp_gpu.setPosition(@intCast(pos_base + 1));
-            if (n_accepted >= 1) {
-                try mtp_gpu.setRows(n_accepted);
-                try mtp_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[1 .. 1 + n_accepted]));
-                try cuda.memory.copyDtoDAsync(
-                    mtp_gpu.registerPtr("mtp_h", 0),
-                    main_gpu.registerPtr("res_hc", 0),
-                    n_accepted * hc_row_bytes,
-                    mtp_gpu.stream,
-                );
-                try mtp_gpu.runGraph(catchup_graphs[n_accepted - 1].?);
-            } else {
-                try mtp_gpu.wait();
-            }
+            // Defer catch-up of `pass_tokens[1..1+n_accepted]` into the next
+            // step's `draft_0` (`rows = n_accepted + 1`): zero standalone catch-up
+            // launch and one `blk.40` weight read instead of two!
+            mtp_pending = n_accepted;
+            for (0..n_accepted) |i| pending_toks[i] = pass_tokens[i + 1];
+            pending_from_main = true;
         }
         catchup_ns += @intCast(t_c0.untilNow(io, .awake).toNanoseconds());
         passes += 1;
@@ -650,6 +677,8 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
     for (1..max_rows + 1) |r| {
         try mtp_gpu.setRows(@intCast(r));
         catchup_graphs[r - 1] = try mtp_gpu.captureRange(.phases, 0, mtp_model.catchup_launches);
+        try mtp_gpu.reset();
+        try mtp_gpu.run(.phases_graph);
     }
 
     // ---- Check 1: MTP ops vs phases bit-exactness + GPU argmax vs CPU argmax ----

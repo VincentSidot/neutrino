@@ -27,7 +27,8 @@ pub fn rowToDevice(format: quant.Format, file_row: []const u8, device_row: []u8)
     const elems = file_row.len / geom.block_bytes * geom.block_elems;
     std.debug.assert(device_row.len == format.deviceBytes(elems, 1));
     switch (format) {
-        .f32, .f16, .bf16, .nvfp4, .iq4_xs, .q5_k => @memcpy(device_row, file_row),
+        .f32, .f16, .bf16, .nvfp4, .q5_k => @memcpy(device_row, file_row),
+        .iq4_xs => iq4.repackRowXs(file_row, device_row),
         .q4_k => k_quants.repackRowQ4(file_row, device_row),
         .q6_k => q6_k.repackRow(file_row, device_row),
         .q8_0 => q8_0.repackRow(file_row, device_row),
@@ -108,7 +109,6 @@ test "iq4_nl rows reproduce ggml" {
 test "verbatim formats copy the file bytes" {
     inline for (.{
         .{ quant.Format.nvfp4, @embedFile("testdata/nvfp4.raw") },
-        .{ quant.Format.iq4_xs, @embedFile("testdata/iq4_xs.raw") },
         .{ quant.Format.q5_k, @embedFile("testdata/q5_k.raw") },
     }) |case| {
         const format = case[0];

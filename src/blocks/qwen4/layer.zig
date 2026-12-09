@@ -421,6 +421,7 @@ fn hcMixFused(
     comptime out_entry: u32,
     comptime out_tap: []const u8,
     comptime max_rows: u32,
+    comptime last_row_only: bool,
 ) []const desc.Phase {
     const width = dims.d_model;
     const hc_mult = dims.hc_mult;
@@ -447,11 +448,11 @@ fn hcMixFused(
         comptime std.debug.assert(subs_per_stream == 128 and sub_elems == 16);
         const nq_impl = struct {
             fn items(rows: u32) u32 {
-                return rows * total_subs;
+                return (if (last_row_only) @as(u32, 1) else rows) * total_subs;
             }
             fn prepare(x: anytype, b: anytype, first: u32) void {
                 const stream_global = first / subs_per_stream;
-                const token = stream_global / hc_mult;
+                const token = if (comptime last_row_only) b.step().rows - 1 else stream_global / hc_mult;
                 const stream = stream_global % hc_mult;
                 const sub = x.lane;
                 const base_col = sub * sub_elems;
@@ -546,13 +547,15 @@ fn hcMixFused(
     };
 
     const hc_down_phase: desc.Phase = blk: {
-        const per_cta = 4;
+        // Balance `down_rows = 260` (20 * 13) across 4 splits -> 80 CTAs x 416 threads
+        // (<= 82 SMs: 1 single wave, zero 4th-wave tail, 3.25x less SMEM staging).
+        const per_cta: u32 = if (max_rows > 1 and down_rows % 13 == 0) 13 else if (max_rows > 1 and down_rows % 16 == 0) 16 else 4;
         comptime std.debug.assert(down_rows % per_cta == 0 and max_rows <= 4);
         const total_per_tok = hc_down_splits * down_rows;
         const staged_bytes = prim.stagedBytes(slice_subs);
         const down_impl = struct {
             fn items(rows: u32) u32 {
-                return rows * total_per_tok;
+                return (if (last_row_only) @as(u32, 1) else rows) * total_per_tok;
             }
             fn prepare(x: anytype, b: anytype, first: u32) void {
                 const token = first / total_per_tok;
@@ -720,7 +723,7 @@ fn hcMixFused(
         comptime std.debug.assert(width % per_cta == 0 and per_cta == sub_elems);
         const mix_impl = struct {
             fn items(rows: u32) u32 {
-                return rows * width;
+                return (if (last_row_only) @as(u32, 1) else rows) * width;
             }
             fn prepare(x: anytype, b: anytype, first: u32) void {
                 const token = first / width;
@@ -865,18 +868,18 @@ fn hcMixFused(
             }
             fn prepareAfter(x: anytype, b: anytype, _: u32) void {
                 const live = b.step().rows;
-                if (x.lane < lo_subs) {
-                    const sub = x.lane;
-                    inline for (0..max_rows) |token| {
-                        if (token < live) {
-                            quant.act.quantizeSub(
-                                quant.rows.act_order,
-                                x.staged(f32, shared_lo_off + token * low_rank * 4) + sub * sub_elems,
-                                x.staged(u32, token * staged_lo) + sub * quant.act.words,
-                                &x.staged(f32, token * staged_lo + lo_subs * quant.act.words * 4)[sub],
-                                &x.staged(i32, token * staged_lo + lo_subs * (quant.act.words + 1) * 4)[sub],
-                            );
-                        }
+                if (x.lane < max_rows * lo_subs) {
+                    const token = x.lane / lo_subs;
+                    const sub = x.lane % lo_subs;
+                    if (token < live) {
+                        const tok_words = token * (staged_lo / 4);
+                        quant.act.quantizeSub(
+                            quant.rows.act_order,
+                            x.staged(f32, shared_lo_off) + token * low_rank + sub * sub_elems,
+                            x.staged(u32, 0) + tok_words + sub * quant.act.words,
+                            &(x.staged(f32, lo_subs * quant.act.words * 4) + tok_words)[sub],
+                            &(x.staged(i32, lo_subs * (quant.act.words + 1) * 4) + tok_words)[sub],
+                        );
                     }
                 }
             }
@@ -1290,12 +1293,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// Bit-for-bit identical to `list` on output and state.
         pub const fused: []const desc.Phase = desc.pack(
             (if (cfg.has_ple) ple_phases else no_phases) ++
-                hcMixFused(dims, 0, "hc_attn_norm", "hc_attn_down_inject", "hc_attn_up", true, false, "cur", 0, "hc_gate_mix", cfg.max_rows) ++
+                hcMixFused(dims, 0, "hc_attn_norm", "hc_attn_down_inject", "hc_attn_up", true, false, "cur", 0, "hc_gate_mix", cfg.max_rows, false) ++
                 (switch (cfg.kind) {
                     .delta_net => deltanet_fused_phases,
                     .qsa => qsa_fused_phases,
                 }) ++
-                hcMixFused(dims, 1, "hc_ffn_norm", "hc_ffn_down_inject", "hc_ffn_up", true, true, "cur", 1, "hc_gate_mix", cfg.max_rows) ++
+                hcMixFused(dims, 1, "hc_ffn_norm", "hc_ffn_down_inject", "hc_ffn_up", true, true, "cur", 1, "hc_gate_mix", cfg.max_rows, false) ++
                 moe_fused_phases,
         );
 
@@ -1376,16 +1379,21 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op, cfg.max_rows),
         };
 
-        const qsa_fused_pre_select: []const desc.Phase = &.{
+        const use_multi_cta_select: bool = (cfg.max_ctx > 32768);
+        const qsa_select_phases: []const desc.Phase = if (use_multi_cta_select) &.{
+            qsaIdxHistMultiCta(dims),
+            qsaIdxFilterMultiCta(dims),
+            qsaIdxSelectFinalize(dims),
+        } else &.{
+            qsaIdxSelectRadix(dims),
+        };
+        const qsa_fused_pre_select: []const desc.Phase = &[_]desc.Phase{
             prim.alone(floatGemv("indexer_k_raw", "indexer_k_proj", idx_dim, width, "cur", 0, "qsa_idx_k_raw", null)),
             qsaIdxKStoreWarp(),
             prim.alone(prim.floatGemvShared("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw", null, cfg.max_rows)),
             qsaIdxQNormRope(),
             qsaIdxScoreGridStride(),
-            qsaIdxHistMultiCta(dims),
-            qsaIdxFilterMultiCta(dims),
-            qsaIdxSelectFinalize(dims),
-        };
+        } ++ qsa_select_phases;
         const qsa_kv_fill_phases: []const desc.Phase = if (kv_hot_enabled) &.{qsaKvFill()} else &.{};
         const qsa_fused_post_select: []const desc.Phase = &.{
             prim.gemvSet("qsa_qkv", &.{
@@ -4902,12 +4910,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const gate_row = b.tensor("ffn_gate_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime gate_fmt.deviceBytes(width, 1);
                     const up_row = b.tensor("ffn_up_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime up_fmt.deviceBytes(width, 1);
                     if (comptime gate_fmt == .iq4_xs and up_fmt == .iq4_xs) {
-                        const gate_vals = quant.iq4.rowPartsXs(cfg.max_rows, gate_row, width, row_mask, sqs, sss, member);
-                        const up_vals = quant.iq4.rowPartsXs(cfg.max_rows, up_row, width, row_mask, sqs, sss, member);
+                        const pair = quant.iq4.rowPartsXsPair(cfg.max_rows, gate_row, up_row, width, row_mask, sqs, sss, member);
                         inline for (0..cfg.max_rows) |token| {
                             if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
-                                out[token * 2] = gate_vals[token];
-                                out[token * 2 + 1] = up_vals[token];
+                                out[token * 2] = pair.gate[token];
+                                out[token * 2 + 1] = pair.up[token];
                             }
                         }
                         return;
@@ -5128,13 +5135,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .prepare = impl.prepare,
                 .own_grid = true,
             };
-            // Multi-row deduplicated MoE down: 256 CTAs x 8 warps (2048 warps,
-            // 67 % SM occupancy at 20.25 KiB SMEM/CTA), looping over sorted
-            // unique experts in 4-expert Q4_K load waves and reading the shared
-            // expert once across all live rows. Pre-weighting before warpSum
-            // reduces to `max_rows` sums (3 reductions instead of 27) and stays
-            // bit-exact across rows=1..max_rows because `moe_uniq_exp` is sorted.
-            const shared_per_cta = 8;
+            // Multi-row deduplicated MoE down: 164 CTAs (2 CTAs/SM exact on RTX 3090)
+            // x 13 warps (416 threads/CTA, 21 KiB SMEM -> 42 KiB/SM). 80 CTAs cover
+            // 13 rows and 84 CTAs cover 12 rows (80*13 + 84*12 = 2048), eliminating
+            // the 256-CTA 4th-wave tail (32 vs 24 rows/SM -> 25 vs 24) and cutting
+            // SMEM staging L2 traffic by 36 %. Bit-exact with 256-CTA layout.
+            const shared_ctas: u32 = 164;
+            const shared_per_cta: u32 = (width + shared_ctas - 1) / shared_ctas;
+            const full_ctas: u32 = width - shared_ctas * (shared_per_cta - 1);
             const per_tok_staged = prim.stagedBytes(routed_subs + subs);
             const max_uniq = cfg.max_rows * dims.top_k;
             const meta_base = cfg.max_rows * per_tok_staged;
@@ -5142,10 +5150,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const uniq_exp_off = weights_off + max_uniq * 4;
             const uniq_meta_off = uniq_exp_off + max_uniq * 4;
             const shexp_gate_off = uniq_meta_off + max_uniq * 4;
-            comptime std.debug.assert(width % shared_per_cta == 0 and cfg.max_rows <= 4);
+            comptime std.debug.assert(full_ctas <= shared_ctas and cfg.max_rows <= 4);
             const shared = struct {
+                inline fn itemToRow(item: u32) ?u32 {
+                    const cta = item / shared_per_cta;
+                    const warp = item % shared_per_cta;
+                    if (cta < full_ctas) return cta * shared_per_cta + warp;
+                    if (warp >= shared_per_cta - 1) return null;
+                    return full_ctas * shared_per_cta + (cta - full_ctas) * (shared_per_cta - 1) + warp;
+                }
                 fn items(_: u32) u32 {
-                    return width;
+                    return shared_ctas * shared_per_cta;
                 }
                 fn prepare(x: anytype, b: anytype, _: u32) void {
                     const live = b.step().rows;
@@ -5188,7 +5203,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         x.staged(f32, shexp_gate_off)[x.lane] = mathx.fastSigmoid(b.reg("shexp_g_logit", x.lane)[0]);
                     }
                 }
-                fn parts(x: anytype, b: anytype, row: u32, member: u32) @Vector(4, f32) {
+                fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
+                    const row = itemToRow(item) orelse return @splat(0);
                     const live = b.step().rows;
                     const n_uniq = b.regInts("moe_uniq_count", 0)[0];
                     const uniq_exp = x.staged(u32, uniq_exp_off);
@@ -5311,7 +5327,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                     return acc;
                 }
-                fn stores(_: anytype, b: anytype, col: u32, totals: @Vector(4, f32)) void {
+                fn stores(_: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+                    const col = itemToRow(item) orelse return;
                     const live = b.step().rows;
                     inline for (0..cfg.max_rows) |token| {
                         if (token < live) {
@@ -5461,13 +5478,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 /// `[top1_id, @bitCast(top1_val - top2_val)]` into `top1` (lowest index breaks
 /// ties; the top1-top2 logit margin gates adaptive MTP draft depth at zero
 /// extra kernel cost).
-fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
+fn argmaxPhases(comptime vocab: u32, comptime last_row_only: bool) []const desc.Phase {
     const chunks = 256;
     const chunk_quads = (vocab / 4 + chunks - 1) / chunks;
     comptime std.debug.assert(vocab % 4 == 0);
     const part_impl = struct {
         fn items(rows: u32) u32 {
-            return rows * chunks * 32;
+            return (if (last_row_only) @as(u32, 1) else rows) * chunks * 32;
         }
         fn prepare(x: anytype, b: anytype, first: u32) void {
             const chunk_global = first / 32;
@@ -5530,7 +5547,7 @@ fn argmaxPhases(comptime vocab: u32) []const desc.Phase {
     };
     const final_impl = struct {
         fn items(rows: u32) u32 {
-            return rows * 32;
+            return (if (last_row_only) @as(u32, 1) else rows) * 32;
         }
         fn prepare(x: anytype, b: anytype, first: u32) void {
             const token = first / 32;
@@ -5825,9 +5842,25 @@ pub fn MtpPrepOps(comptime dims: family.Dims) type {
 
 /// Level-0 and Level-1 operations of the output head over the first `vocab`
 /// rows of `output.weight` (`vocab <= dims.vocab`, `vocab % 4 == 0`).
-pub fn HeadOpsVocab(comptime dims: family.Dims, comptime max_rows: u32, comptime vocab: u32) type {
+/// When `last_row_only` is true (MTP `blk.40` draft head), the fused head runs
+/// only on `res_hc[b.step().rows - 1]` into slot 0 (`top1[0]`), so multi-row
+/// KV catch-up and `draft_0` fuse into one single `blk.40` pass.
+pub fn HeadOpsVocab(comptime dims: family.Dims, comptime max_rows: u32, comptime vocab: u32, comptime last_row_only: bool) type {
     comptime std.debug.assert(vocab > 0 and vocab <= dims.vocab and vocab % 4 == 0);
+    comptime std.debug.assert(!last_row_only or max_rows == 1);
     const cur_op: Operand = .{ .words = "cur_q", .scales = "cur_s", .sums = "cur_n" };
+    const head_gemv: desc.Phase = blk: {
+        var p = gemv("result_output", "output", vocab, dims.d_model, cur_op, 0, "logits", max_rows);
+        if (last_row_only) {
+            const base_items = p.items;
+            p.items = struct {
+                fn items(_: u32) u32 {
+                    return base_items(1);
+                }
+            }.items;
+        }
+        break :blk p;
+    };
     return struct {
         /// Level-0 phases of `Head`.
         pub const list: []const desc.Phase =
@@ -5835,18 +5868,18 @@ pub fn HeadOpsVocab(comptime dims: family.Dims, comptime max_rows: u32, comptime
             &[_]desc.Phase{
                 quantise("head_quant", "result_norm", 0, dims.d_model, cur_op, 0),
                 gemv("result_output", "output", vocab, dims.d_model, cur_op, 0, "logits", max_rows),
-            } ++ argmaxPhases(vocab);
+            } ++ argmaxPhases(vocab, false);
         /// Level-1 fused phases of `Head`.
         pub const fused: []const desc.Phase = desc.pack(
-            hcMixFused(dims, 0, "output_hc_norm", "output_hc_down", "output_hc_up", false, false, "result_norm", 0, "result_norm", max_rows) ++
+            hcMixFused(dims, 0, "output_hc_norm", "output_hc_down", "output_hc_up", false, false, "result_norm", 0, "result_norm", max_rows, last_row_only) ++
                 &[_]desc.Phase{
-                    gemv("result_output", "output", vocab, dims.d_model, cur_op, 0, "logits", max_rows),
-                } ++ argmaxPhases(vocab),
+                    head_gemv,
+                } ++ argmaxPhases(vocab, last_row_only),
         );
     };
 }
 
 /// Level-0 operations of the output head (`output_hc_*` + `output.weight` + `argmax`).
 pub fn HeadOps(comptime dims: family.Dims, comptime max_rows: u32) type {
-    return HeadOpsVocab(dims, max_rows, dims.vocab);
+    return HeadOpsVocab(dims, max_rows, dims.vocab, false);
 }

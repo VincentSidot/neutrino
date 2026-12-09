@@ -2464,22 +2464,22 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 stageIndirectImmaSuperblock(x, b, cur_op, tile_t, false, items_ptr, offset + k_base, tile_len, 0, blk * 16);
                                 asm volatile ("bar.sync 0;");
 
-                                const g_blk = g_row + @as(u64, blk) * 136;
-                                const u_blk = u_row + @as(u64, blk) * 136;
-                                const g_hdr = @as(Wide8, @ptrCast(@alignCast(g_blk))).*;
-                                const u_hdr = @as(Wide8, @ptrCast(@alignCast(u_blk))).*;
+                                const g_hdr = @as(Wide8, @ptrCast(@alignCast(g_row + @as(u64, n_blocks) * 128 + @as(u64, blk) * 8))).*;
+                                const u_hdr = @as(Wide8, @ptrCast(@alignCast(u_row + @as(u64, n_blocks) * 128 + @as(u64, blk) * 8))).*;
                                 const g_delta: f32 = @as(f16, @bitCast(@as(u16, @truncate(g_hdr[0]))));
                                 const g_sh: u16 = @truncate(g_hdr[0] >> 16);
                                 const u_delta: f32 = @as(f16, @bitCast(@as(u16, @truncate(u_hdr[0]))));
                                 const u_sh: u16 = @truncate(u_hdr[0] >> 16);
+                                const g_qs_blk = g_row + @as(u64, blk) * 128;
+                                const u_qs_blk = u_row + @as(u64, blk) * 128;
 
                                 inline for (0..8) |run_idx| {
                                     const g_ls = ((g_hdr[1] >> @intCast(4 * run_idx)) & 0x0f) | (((g_sh >> @intCast(2 * run_idx)) & 3) << 4);
                                     const u_ls = ((u_hdr[1] >> @intCast(4 * run_idx)) & 0x0f) | (((u_sh >> @intCast(2 * run_idx)) & 3) << 4);
                                     const g_s = g_delta * @as(f32, @floatFromInt(@as(i32, @intCast(g_ls)) - 32));
                                     const u_s = u_delta * @as(f32, @floatFromInt(@as(i32, @intCast(u_ls)) - 32));
-                                    const g_qs = @as(U32Const, @ptrCast(@alignCast(g_blk + 8 + run_idx * 16 + tid * 4))).*;
-                                    const u_qs = @as(U32Const, @ptrCast(@alignCast(u_blk + 8 + run_idx * 16 + tid * 4))).*;
+                                    const g_qs = @as(U32Const, @ptrCast(@alignCast(g_qs_blk + run_idx * 16 + tid * 4))).*;
+                                    const u_qs = @as(U32Const, @ptrCast(@alignCast(u_qs_blk + run_idx * 16 + tid * 4))).*;
                                     const sub_lo: u32 = @intCast(run_idx * 2);
                                     const sub_hi: u32 = sub_lo + 1;
                                     immaAccumSub(x, tile_t, false, sub_lo, group_id, tid, quant.iq4.decode4(g_qs & 0x0f0f0f0f), g_s, 0, &g_accs);

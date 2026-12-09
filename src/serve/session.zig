@@ -81,7 +81,7 @@ pub const GenerateOptions = struct {
     reasoning_effort: tokenizer.ReasoningEffort = .off,
     /// Stop MTP drafting early when `top1 - top2` logit margin drops below this
     /// threshold (`null` drafts a fixed `max_rows - 1` tokens).
-    margin_thresh: ?f32 = 2.0,
+    margin_thresh: ?f32 = 2.5,
     /// Prompt-lookup n-gram length (`0` disables CPU n-gram drafting).
     prompt_lookup_n: u32 = 4,
     /// Optional UTF-8 stop sequences applied to the `.content` channel.
@@ -342,10 +342,12 @@ pub const Qwen4Session = struct {
                 try mtp_gpu.?.setRows(@intCast(r));
                 catchup_graphs[r - 1] = try mtp_gpu.?.captureRange(.phases, 0, mtp_model.catchup_launches);
             }
-            // Pre-capture single-row MTP draft graph.
-            try mtp_gpu.?.setRows(1);
-            try mtp_gpu.?.reset();
-            try mtp_gpu.?.run(.phases_graph);
+            // Pre-capture MTP draft graphs for `rows = 1..max_rows` (used for fused catch-up + draft_0).
+            for (1..max_rows + 1) |r| {
+                try mtp_gpu.?.setRows(@intCast(r));
+                try mtp_gpu.?.reset();
+                try mtp_gpu.?.run(.phases_graph);
+            }
         }
 
         var prefill_gpu: ?engine.Engine(prefill_layout) = null;
@@ -540,6 +542,9 @@ pub const Qwen4Session = struct {
         var pass_tokens: [max_rows]u32 = undefined;
         var verify_top1: [2 * max_rows]u32 = undefined;
         var local_win: [2 + max_rows]u32 = undefined;
+        var pending_toks: [max_rows]u32 = undefined;
+        var mtp_pending: u32 = 0;
+        var pending_from_main: bool = false;
 
         var committed: usize = 0; // number of tokens already fed into `main_gpu` after prefill
         while (stats.completion_tokens < max_gen) {
@@ -570,15 +575,43 @@ pub const Qwen4Session = struct {
                         for (0..found) |d_idx| {
                             local_win[prefix_len + d_idx + 1] = pass_tokens[d_idx + 1];
                         }
+                        if (pending_from_main) {
+                            try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", mtp_pending), hc_row_bytes, mtp.stream);
+                            if (mtp_pending >= 1) {
+                                try mtp.setPosition(@intCast(pos_base - mtp_pending));
+                                try mtp.setRows(mtp_pending);
+                                try mtp.writeRows("tokens", std.mem.sliceAsBytes(pending_toks[0..mtp_pending]));
+                                try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.main_gpu.registerPtr("res_hc", 0), mtp_pending * hc_row_bytes, mtp.stream);
+                                try mtp.runGraph(self.catchup_graphs[mtp_pending - 1].?);
+                            } else {
+                                try mtp.wait();
+                            }
+                            mtp_pending = 0;
+                            pending_from_main = false;
+                        }
                     }
                 }
                 if (!used_lookup) {
-                    try mtp.setRows(1);
                     var d_in: u32 = cur_tok;
+                    var d0_rows: u32 = 1;
+                    var d0_toks: [max_rows]u32 = undefined;
                     for (0..max_k_allowed) |d_idx| {
-                        const h_src = if (d_idx == 0) self.prev_h_dev else mtp.registerPtr("res_hc", 0);
-                        try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp.stream);
-                        try mtp.writeRegister("tokens", std.mem.asBytes(&d_in));
+                        if (d_idx == 0) {
+                            d0_rows = mtp_pending + 1;
+                            for (0..mtp_pending) |pi| d0_toks[pi] = pending_toks[pi];
+                            d0_toks[mtp_pending] = cur_tok;
+                            const h_src = if (pending_from_main) self.main_gpu.registerPtr("res_hc", 0) else self.prev_h_dev;
+                            try mtp.setStepAsync(@intCast(pos_base - mtp_pending), d0_rows);
+                            try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, d0_rows * hc_row_bytes, mtp.stream);
+                            try mtp.writeRowsAsync("tokens", std.mem.sliceAsBytes(d0_toks[0..d0_rows]));
+                            mtp_pending = 0;
+                            pending_from_main = false;
+                        } else {
+                            const h_src = if (d_idx == 1) mtp.registerPtr("res_hc", d0_rows - 1) else mtp.registerPtr("res_hc", 0);
+                            try mtp.setRowsAsync(1);
+                            try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp.stream);
+                            try mtp.writeRowsAsync("tokens", std.mem.asBytes(&d_in));
+                        }
                         try mtp.enqueue(.phases_graph);
                         // Overlap CPU PLE gather for `pass_tokens[d_idx]` with GPU MTP draft `d_idx`.
                         const vals = try self.ple.gather(self.io, local_win[0 .. prefix_len + d_idx + 1], prefix_len + d_idx);
@@ -596,6 +629,19 @@ pub const Qwen4Session = struct {
                         }
                     }
                 }
+            } else if (pending_from_main) {
+                try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", mtp_pending), hc_row_bytes, mtp.stream);
+                if (mtp_pending >= 1) {
+                    try mtp.setPosition(@intCast(pos_base - mtp_pending));
+                    try mtp.setRows(mtp_pending);
+                    try mtp.writeRows("tokens", std.mem.sliceAsBytes(pending_toks[0..mtp_pending]));
+                    try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.main_gpu.registerPtr("res_hc", 0), mtp_pending * hc_row_bytes, mtp.stream);
+                    try mtp.runGraph(self.catchup_graphs[mtp_pending - 1].?);
+                } else {
+                    try mtp.wait();
+                }
+                mtp_pending = 0;
+                pending_from_main = false;
             }
 
             const verify_rows = actual_k + 1;
@@ -609,9 +655,9 @@ pub const Qwen4Session = struct {
                 @memcpy(self.ple_batch[actual_k * ple_dim ..][0..ple_dim], last_vals);
             }
 
-            try self.main_gpu.setRows(verify_rows);
-            try self.main_gpu.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
-            try self.main_gpu.writeRows("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. verify_rows * ple_dim]));
+            try self.main_gpu.setRowsAsync(verify_rows);
+            try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
+            try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. verify_rows * ple_dim]));
             try self.main_gpu.enqueue(.phases_graph);
 
             var n_accepted: u32 = 0;
@@ -679,7 +725,7 @@ pub const Qwen4Session = struct {
             // even on the final stopping step so `main_gpu.pos == mtp_gpu.pos == live_tokens.len`.
             const new_pos: u32 = @intCast(pos_base + n_accepted + 1);
             if (n_accepted < actual_k) {
-                try self.main_gpu.setPosition(new_pos);
+                try self.main_gpu.setPositionAsync(new_pos);
             }
             if (used_lookup or actual_k == 0) {
                 const catch_rows = n_accepted + 1;
@@ -697,7 +743,11 @@ pub const Qwen4Session = struct {
                 try mtp.setRows(catch_rows);
                 try mtp.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..catch_rows]));
                 try mtp.runGraph(self.catchup_graphs[catch_rows - 1].?);
-            } else {
+                mtp_pending = 0;
+                pending_from_main = false;
+            } else if (stopped) {
+                // End of turn: flush MTP KV cache now so `main_gpu.pos == mtp_gpu.pos`
+                // for live-lineage continuity and prefix cache checkpoints.
                 try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp.stream);
                 try mtp.setPosition(@intCast(pos_base + 1));
                 if (n_accepted >= 1) {
@@ -713,6 +763,13 @@ pub const Qwen4Session = struct {
                 } else {
                     try mtp.wait();
                 }
+                mtp_pending = 0;
+                pending_from_main = false;
+            } else {
+                // Defer catch-up into next step's `draft_0` (`rows = n_accepted + 1`).
+                mtp_pending = n_accepted;
+                for (0..n_accepted) |i| pending_toks[i] = pass_tokens[i + 1];
+                pending_from_main = true;
             }
             if (stopped) break;
         }

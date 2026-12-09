@@ -302,6 +302,23 @@ Implemented in `src/serve/prefix_cache.zig` and wired into `Qwen4Session`
   - **Branch B (cross-conv hit, `4096/4116 tok` cached)**: TTFT `6,124.6 ms → 111.6 ms` (**`54.9×`** speedup).
   - **Conv A2 (cross-conv follow-up, `4119/4132 tok` cached)**: TTFT `6,181.7 ms → 82.3 ms` (**`75.1×`** speedup).
 
+## Lot 5-speed2 — 100 % Lossless Decode Sprint (300+ tok/s)
+
+Measured on RTX 3090 with **32k full-VRAM `q8_0` context** (`-Dmax-ctx=32768 -Dkv-q8-0=true -Dact-bits=8 -Dmtp-head-q4k=true`, 100 % lossless greedy parity on every token, peak VRAM `<= 22,103 MiB < 22 GiB`, SM `1905–1950 MHz`, `62–70 °C`):
+
+- **Coalesced SoA `IQ4_XS` repacking + dual-load pipelining** (`src/quant/iq4.zig`, `0` extra VRAM, bit-exact): contiguous `qs` (`LDG.E.128`) + contiguous 8-byte `headers`; `rowPartsXsPair` overlaps `gate` + `up` loads (`REG: 54 → 52`, `STACK: 0`).
+- **SM wave-tail balancing & HC parallelization** (`src/blocks/qwen4/layer.zig`): `moeAndShexpDown` `256 → 164 CTAs × 13 warps` (`2` CTAs/SM exact, `-36 %` SMEM staging), `hc_down` `260 → 80 CTAs × 13 warps` (`1` CTA/SM exact), `hc_gate_mix` parallel `prepareAfter` (`REG: 47 → 44`), QSA short-context single-launch radix select (`-20` launches at `max_ctx <= 32768`).
+- **Fused `catchup + draft_0` in `MtpHead` + zero-sync async staging** (`src/engine/root.zig`, `tests/qwen4_mtp.zig`, `src/serve/session.zig`): `MtpHead` reads `res_hc[rows - 1]` so deferred KV catch-up fuses into `draft_0` (`c = 0.00 ms`, `-1` 600 MB `blk.40` read/step); `setStepAsync` / `writeRowsAsync` + async D2H `readInts` cut `draft` from `397.5 → 305.1 µs` (`64k` draft vocab).
+
+| Workload (`32k q8_0` VRAM) | Baseline (`HEAD e09190e`, `r=3`, `96k`) | Optimized (`r=3`, `96k`) | **Optimized (`r=4`, `64k`, `K∈{1..3}`)** |
+|---|---|---|---|
+| `mtp draft` (`r=1`, ctx 256) | `397.5 µs` | `361.2 µs` | **`305.1 µs`** |
+| `tech_en` (best policy) | `245.5 tok/s` (`dyn2.5+pl4`) | `259.8 tok/s` (`K=2`) | **`260.5 tok/s`** (`dyn m>=2.5`, `d3=83%`) |
+| `code_zig` (best policy) | `242.9 tok/s` (`dyn m>=1.5`) | `252.6 tok/s` (`dyn m>=1.5`) | **`251.9 tok/s`** (`dyn m>=2.5/3.5`) |
+| `story_fr` (best policy) | `227.6 tok/s` (`dyn m>=2.5`) | `232.5 tok/s` (`dyn m>=2.5`) | **`241.5 tok/s`** (`dyn m>=3.5`, `d3=80%`) |
+| `long1@256` (pure MTP) | `291.9 tok/s` (`K=2`) | `298.1 tok/s` (`K=2`) | **`323.9 tok/s`** (`K=3`, `gpu 327.4`) |
+| `long1@256` (`dyn2.5+pl4`) | `304.8 tok/s` | `312.2 tok/s` | **`343.4 tok/s`** (`gpu 343.8`, `2.30×`) |
+
 ## Next steps
 
 1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM

@@ -107,6 +107,44 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
           CUDA graph, standalone small kernels (`1.3–3.8 µs`) beat persistent
           grid-barrier sequences (`3–4 µs` barrier overhead), so atomic
           last-CTA epilogues are the winning fusion primitive on sm_86.
+      - **Lot 5-speed2 (100 % lossless decode sprint toward 300+ tok/s, 2026-12-09)**:
+        - **Coalesced SoA `IQ4_XS` repacking + dual-load pipelining**
+          (`src/quant/iq4.zig`, `src/quant/root.zig`, `src/quant/unpack.zig`,
+          `src/blocks/qwen4/prefill.zig`, `0` extra VRAM, 100 % bit-exact):
+          repacks `IQ4_XS` rows into contiguous `qs` (`[0..128*B)`, 16-byte
+          aligned for `LDG.E.128` on even-`B` rows) + contiguous 8-byte
+          `headers` (`[128*B..136*B)`), with `rowPartsXsPair` issuing both
+          `gate` and `up` loads together (`REG: 54 → 52`, `STACK: 0`).
+        - **SM wave-tail balancing & HC parallelization** (`src/blocks/qwen4/layer.zig`):
+          `moeAndShexpDown` switched from `256` CTAs (`10` SMs doing `32` rows vs
+          `72` doing `24`) to **`164` CTAs × 13 warps** (`2` CTAs/SM exact, `25`
+          vs `24` rows/SM, `-36 %` SMEM staging L2 traffic, `REG: 54 → 52`);
+          `hc_down` balanced from `260` CTAs (`4` warps) to **`80` CTAs × 13 warps**
+          (`1` CTA/SM exact, `3.25×` less SMEM staging); `hc_gate_mix` `prepareAfter`
+          parallelized across `max_rows * 16` lanes (`REG: 47 → 44`); QSA radix
+          selector gated to single-launch `qsaIdxSelectRadix` when `max_ctx <= 32768`
+          (`-20` launches at 32k).
+        - **Fused `catchup + draft_0` in `MtpHead` + zero-sync async staging**
+          (`src/blocks/qwen4/layer.zig`, `src/blocks/qwen4/root.zig`,
+          `src/engine/root.zig`, `tests/qwen4_mtp.zig`, `src/serve/session.zig`):
+          `MtpHead` reads `res_hc[b.step().rows - 1]` so deferred MTP KV catch-up
+          and `draft_0` execute in **one single `blk.40` pass** (`c = 0.00 ms` across
+          all MTP policies, `-1` full 600 MB `blk.40` weight read per step);
+          `Engine.setStepAsync` / `setRowsAsync` / `writeRowsAsync` + async D2H in
+          `readInts` remove ~10 synchronous `stream.synchronize()` stalls per step.
+        - **Measured on RTX 3090 (`-Dmax-rows=4 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=65536 -Dkv-q8-0=true -Dmax-ctx=32768`, 100 % lossless, peak `22,061–22,103 MiB < 22 GiB`, SM 1905–1950 MHz, 62–70 °C)**:
+          - MTP draft latency (`r=1`): **`397.5 → 305.1 µs`** (`-92.4 µs`).
+          - `long1@256`: **`323.9 tok/s`** (`gpu 327.4`, `K=3` pure MTP, `commit=3.71`),
+            **`319.4 tok/s`** (`dyn m>=1.5`, `98.9 %` acc), **`343.4 tok/s`** (`gpu 343.8`,
+            `2.30×`, `dyn2.5+pl4`) — matching custom-quant `LlamAmpere` (`343 tok/s`) on
+            standard `UD-IQ4_XS` GGUF at 32k VRAM context with zero lossy requant.
+          - `tech_en`: **`260.5 tok/s`** (`dyn m>=2.5`, `d3=83%`); `code_zig`:
+            **`251.9 tok/s`** (`dyn m>=2.5/3.5`); `story_fr`: **`241.5 tok/s`**
+            (`dyn m>=3.5`, `d3=80%`).
+          - Same optimizations at `-Dmax-rows=3 -Dmtp-draft-vocab=98304`:
+            `tech_en K=2` **`245.0 → 259.8 tok/s`**, `code_zig K=2` **`226.4 → 250.9 tok/s`**,
+            `story_fr dyn2.5` **`227.6 → 232.5 tok/s`**, `long1@256 K=2` **`298.1 tok/s`**,
+            `dyn2.5+pl4` **`312.2 tok/s`**.
       - vs `llama.cpp` CUDA native MTP (`llama-cli --spec-type draft-mtp`, SM
         1960 MHz, 46 °C, `20,810 MiB`): `163.3 tok/s` (`K=1`), `187.4 tok/s`
         (`K=2`).
@@ -119,7 +157,7 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       point-mass speculative rejection sampling (`temperature > 0`, `top_p`,
       `top_k`) + `<think>`/`</think>` split into `reasoning_content` vs `content`.
     - HTTP/1.1 + SSE server (`src/serve/http.zig`, `src/serve/main.zig`,
-      `src/serve/ui.html`, `zig build serve -Dmax-rows=3 -Dprefill-rows=64 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=98304 -Dkv-q8-0=true -Dmax-ctx=32768`):
+      `src/serve/ui.html`, `zig build serve -Dmax-rows=4 -Dprefill-rows=64 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=65536 -Dkv-q8-0=true -Dmax-ctx=32768`):
       `GET /` (zero-dependency `llama.cpp`-style dark Web UI with multi-chat
       `localStorage` sidebar, Edit & Re-send, `.md`/`.json` export, live `/health`
       VRAM/ctx pills, collapsible `reasoning_content`, XSS-safe GFM Markdown +

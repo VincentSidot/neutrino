@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse true);
     plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse false);
     plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse 1);
+    plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 64)") orelse 32);
     plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse 0);
     plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse false);
     plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse 16);
@@ -112,6 +113,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4_first_layer", .parts = 1 },
         .{ .name = "qwen4_35b_a3b", .parts = 2, .alias = "qwen4" },
         .{ .name = "qwen4_mtp", .parts = 1 },
+        .{ .name = "qwen4_prefill", .parts = 1 },
     };
     var ptx_of: [kernel_sets.len]std.Build.LazyPath = undefined;
     var images_of: [kernel_sets.len][]const std.Build.LazyPath = undefined;
@@ -187,6 +189,7 @@ pub fn build(b: *std.Build) void {
     const images_qwen4_first_layer = images_of[4];
     const images_qwen4_model = images_of[5];
     const images_qwen4_mtp = images_of[6];
+    const images_qwen4_prefill = images_of[7];
 
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
@@ -494,6 +497,28 @@ pub fn build(b: *std.Build) void {
         mtp_run.has_side_effects = true;
         b.step("test-qwen4-mtp", "Verify and benchmark Qwen4 native MTP (blk.40) lossless speculative decoding (GPU)").dependOn(&mtp_run.step);
 
+        const prefill_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_prefill.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "weights", .module = weights_mod },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "runtime", .module = runtime.module(b, &cache) },
+                .{ .name = "models", .module = models.module(b, &cache) },
+            },
+        });
+        prefill_mod.addOptions("ref_options", ref_options);
+        prefill_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        prefill_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        prefill_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const prefill_test = b.addTest(.{ .name = "qwen4-prefill", .root_module = prefill_mod });
+        const prefill_run = b.addRunArtifact(prefill_test);
+        prefill_run.has_side_effects = true;
+        b.step("test-qwen4-prefill", "Verify and benchmark Qwen4 batched prefill (GPU)").dependOn(&prefill_run.step);
+
         const tok_q4_mod = b.createModule(.{
             .root_source_file = b.path("tests/tokenizer_qwen4.zig"),
             .target = target,
@@ -527,6 +552,7 @@ pub fn build(b: *std.Build) void {
         serve_exe_mod.addOptions("serve_options", serve_options);
         serve_exe_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
         serve_exe_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        serve_exe_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
         const serve_exe = b.addExecutable(.{
             .name = "neutrino-serve",
             .root_module = serve_exe_mod,

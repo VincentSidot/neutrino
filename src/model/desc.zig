@@ -60,6 +60,9 @@ pub const TensorSlot = struct {
 /// not, in its limits.
 pub const max_rows: u32 = @import("plan_options").max_rows;
 
+/// Token batch size for the companion batched prefill engine (`-Dprefill-rows`, default 32).
+pub const prefill_rows: u32 = @import("plan_options").prefill_rows;
+
 /// Optional context length override in tokens (`-Dmax-ctx`, `0` = model default).
 pub const max_ctx_override: u32 = @import("plan_options").max_ctx;
 

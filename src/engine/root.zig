@@ -95,6 +95,8 @@ pub fn Engine(comptime Model: type) type {
         visits: cuda.DevicePtr,
         /// `abi.Step` followed by `abi.Ctx`, in one small buffer.
         control: cuda.DevicePtr,
+        owns_weights: bool = true,
+        owns_state: bool = true,
 
         graphs: [2][Model.sized_for.max_rows]?cuda.GraphExec = @splat(@splat(null)),
         /// `Step.barrier` as the device will hold it when the queued work is done.
@@ -119,21 +121,32 @@ pub fn Engine(comptime Model: type) type {
         /// modules the build made of the model, in order: PTX text, or
         /// cubins assembled by `ptxas`.
         pub fn init(images: []const [:0]const u8, weights: []const u8, options: Options) Error!Self {
-            return initImpl(null, images, weights, 0, options);
+            return initImpl(null, false, images, weights, 0, 0, options);
         }
 
         /// Like `init`, resolving tensors marked `shared` against another
         /// loaded model's `weights` device buffer (`shared_weights`) with zero
         /// duplication.
         pub fn initShared(comptime SharedModel: type, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, options: Options) Error!Self {
-            return initImpl(SharedModel, images, weights, shared_weights, options);
+            return initImpl(SharedModel, false, images, weights, shared_weights, 0, options);
         }
 
-        fn initImpl(comptime SharedModel: ?type, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, options: Options) Error!Self {
-            std.debug.assert(weights.len <= Model.weights_bytes);
+        /// Companion engine sharing both `weights` and `state` (KV + recurrent
+        /// caches) from an already-loaded `SharedModel` with zero weight or
+        /// state allocation (only scratch registers, visits, and control).
+        pub fn initSharedAll(comptime SharedModel: type, images: []const [:0]const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, options: Options) Error!Self {
+            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, options);
+        }
+
+        fn initImpl(comptime SharedModel: ?type, comptime share_all: bool, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, options: Options) Error!Self {
+            if (!share_all) std.debug.assert(weights.len <= Model.weights_bytes);
             std.debug.assert(images.len >= 1 and images.len <= max_images);
             const info = try cuda.memInfo();
-            if (info.used() + Model.device_bytes > options.vram_limit) return error.VramBudgetExceeded;
+            const needed_bytes: u64 = if (share_all)
+                Model.registers_bytes + std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align) + control_bytes
+            else
+                Model.device_bytes;
+            if (info.used() + needed_bytes > options.vram_limit) return error.VramBudgetExceeded;
 
             var modules: [max_images]cuda.Module = undefined;
             var loaded: usize = 0;
@@ -163,6 +176,8 @@ pub fn Engine(comptime Model: type) type {
                 .registers = 0,
                 .visits = 0,
                 .control = 0,
+                .owns_weights = !share_all,
+                .owns_state = !share_all,
                 .jit_ms = jit_ms,
             };
             for (&Model.kernel_info, &self.functions, 0..) |kernel, *function, index| function.* = try modules[index % loaded].function(kernel.name);
@@ -170,16 +185,23 @@ pub fn Engine(comptime Model: type) type {
             self.stream = try cuda.Stream.create(.{});
             errdefer release(self.stream.destroy());
             errdefer self.freeBuffers();
-            self.weights = try cuda.memory.alloc(Model.weights_bytes);
-            self.state = try cuda.memory.alloc(Model.state_bytes);
+            if (share_all) {
+                self.weights = shared_weights;
+                self.state = shared_state;
+            } else {
+                self.weights = try cuda.memory.alloc(Model.weights_bytes);
+                self.state = try cuda.memory.alloc(Model.state_bytes);
+            }
             self.registers = try cuda.memory.alloc(Model.registers_bytes);
             self.visits = try cuda.memory.alloc(std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align));
             self.control = try cuda.memory.alloc(control_bytes);
             if (abi.clock.enabled) try cuda.memory.memsetD8(self.control, 0, control_bytes);
 
-            try cuda.memory.copyHtoD(self.weights, weights);
+            if (!share_all) try cuda.memory.copyHtoD(self.weights, weights);
             var table: [Model.visit_count]Model.Visit = undefined;
-            if (SharedModel) |Parent| {
+            if (share_all) {
+                Model.fillSharedAll(SharedModel.?, &table, shared_weights, shared_state);
+            } else if (SharedModel) |Parent| {
                 Model.fillShared(Parent, &table, self.weights, shared_weights, self.state);
             } else {
                 Model.fill(&table, self.weights, self.state);
@@ -206,7 +228,11 @@ pub fn Engine(comptime Model: type) type {
         }
 
         fn freeBuffers(self: *Self) void {
-            for ([_]*cuda.DevicePtr{ &self.weights, &self.state, &self.registers, &self.visits, &self.control }) |ptr| {
+            if (self.owns_weights and self.weights != 0) release(cuda.memory.free(self.weights));
+            self.weights = 0;
+            if (self.owns_state and self.state != 0) release(cuda.memory.free(self.state));
+            self.state = 0;
+            for ([_]*cuda.DevicePtr{ &self.registers, &self.visits, &self.control }) |ptr| {
                 if (ptr.* != 0) release(cuda.memory.free(ptr.*));
                 ptr.* = 0;
             }
@@ -215,7 +241,7 @@ pub fn Engine(comptime Model: type) type {
         /// Back to position 0 with empty state. Waits for queued work first.
         pub fn reset(self: *Self) Error!void {
             try self.stream.synchronize();
-            try cuda.memory.memsetD8(self.state, 0, Model.state_bytes);
+            if (self.owns_state) try cuda.memory.memsetD8(self.state, 0, Model.state_bytes);
             try cuda.memory.memsetD8(self.registers, 0, Model.registers_bytes);
             const step: abi.Step = .{ .rows = self.rows };
             try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));

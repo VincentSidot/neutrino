@@ -1,7 +1,7 @@
 ---
 id: 20
 title: Fast batched prefill (rows=32..64 GEMM / HMMA) for 16k-1M ctx
-status: OPEN
+status: CLOSED
 priority: medium
 area: perf
 target: lot7-prefill
@@ -19,6 +19,8 @@ Implement fast batched prefill (`rows = 32..64` GEMM / Tensor Core `HMMA`/`IMMA`
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-09 OPEN -> IN_PROGRESS
+- 2026-12-09 IN_PROGRESS -> CLOSED: Batched r=64 IMMA.8816 prefill verified on RTX 3090: 826.6 tok/s (2.45x vs r=3) at 256 tok, 817.2 tok/s (2.46x) at 1024 tok, 786.3 tok/s (2.40x) at 2048 tok; KL=4.524e-6 on 2112 sparse tokens, 100% top-1 across len=2,5,33,257,2112; wired into neutrino-serve (680 tok/s SSE prefill, 220 tok/s decode, 21905 MiB VRAM).
 
 ## Attachments
 

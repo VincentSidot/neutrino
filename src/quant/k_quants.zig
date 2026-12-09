@@ -62,7 +62,9 @@ inline fn loadSubQ4(row: anytype, comptime elems: u32, sub: u32) SubQ4 {
     };
 }
 
-inline fn decodeHeaderK4(header: @Vector(4, u32), sub32: u32) struct { scale: f32, min: f32 } {
+/// Decodes the `(scale, min)` pair for 32-element sub-block `sub32` (`0..7`)
+/// from a 16-byte Q4_K / Q5_K super-block header.
+pub inline fn decodeHeaderK4(header: @Vector(4, u32), sub32: u32) struct { scale: f32, min: f32 } {
     const hdr0 = header[0];
     const hdr1 = header[1];
     const hdr2 = header[2];

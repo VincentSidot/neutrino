@@ -12,6 +12,8 @@ const desc = model.desc;
 
 /// Operations of Qwen4 blocks (level 0 specification).
 pub const layer = @import("layer.zig");
+/// Batched prefill operations of Qwen4 blocks (`rows = 32..64`, shared state).
+pub const prefill = @import("prefill.zig");
 
 /// Dimensions of a Qwen4 (`qwen4exp`) model.
 pub const Dims = struct {
@@ -97,16 +99,27 @@ pub const LayerConfig = struct {
     max_ctx: u32 = 4096,
     /// Token rows per step.
     max_rows: u32 = 1,
+    /// Number of state ring slots owned by the backing state arena (`0` = `max_rows`).
+    /// Companion batched-prefill engines set this to the decode engine's `max_rows`
+    /// so shared `ssm_state` / `ssm_conv` / `ple_conv` rings match bit-for-bit.
+    state_rows: u32 = 0,
+    /// Compile the batched-prefill kernel plan instead of the decode plan.
+    is_prefill: bool = false,
     /// Storage format of QSA KV cache (`.f16` default, `.q8_0` for 8-bit KV + int8 pooled indexer keys).
     kv_format: quant.Format = .f16,
+
+    /// Effective state ring depth for `ssm_state`, `ssm_conv`, and `ple_conv`.
+    pub fn stateRows(self: LayerConfig) u32 {
+        return if (self.state_rows > 0) self.state_rows else self.max_rows;
+    }
 };
 
 /// Power-of-two ring capacity for raw (unpooled) indexer keys, large enough so
-/// speculative multi-row steps + `setPosition` rollback never clobber the
-/// in-progress `compress_ratio`-token pool window.
+/// both speculative multi-row decode and batched prefill (up to 64 rows) share
+/// an identical `idx_k` layout with zero rollback clobbering.
 pub fn idxRawRing(comptime compress_ratio: u32, comptime max_rows: u32) u32 {
     const need = compress_ratio + max_rows;
-    var cap: u32 = 16;
+    var cap: u32 = 128;
     while (cap < need) cap *= 2;
     return cap;
 }
@@ -190,9 +203,11 @@ pub fn Layer(comptime cfg: LayerConfig) type {
         pub const writes: []const []const u8 = &.{"res_hc"};
 
         /// Level 0.
-        pub const ops: []const desc.Phase = layer.Ops(cfg).list;
+        pub const ops: []const desc.Phase = if (cfg.is_prefill) prefill.Ops(cfg).phases else layer.Ops(cfg).list;
         /// Level 1: fused projections/SwiGLU and small operations packed in sequences.
-        pub const phases: []const desc.Phase = layer.Ops(cfg).fused;
+        /// For `is_prefill`, `ops` is already the single fused prefill plan, so `phases`
+        /// is omitted to avoid emitting duplicate kernels.
+        pub const phases: ?[]const desc.Phase = if (cfg.is_prefill) null else layer.Ops(cfg).fused;
 
         const no_tensors: []const desc.TensorSlot = &.{};
         const no_state: []const desc.StateSlot = &.{};
@@ -255,9 +270,9 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 
         const deltanet_state: []const desc.StateSlot = &.{
             .{ .field = "ssm_conv", .kind = .{ .shift = .{ .lags = dims.ssm_conv_kernel - 1, .channels = conv_ch } } },
-            // Ring of `max_rows` state snapshots (`1` in single-row mode, `max_rows`
-            // in multi-row mode for zero-copy speculative rollback on `setPosition`).
-            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.max_rows) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
+            // Ring of `stateRows()` state snapshots (`1` in single-row mode, `decode_rows`
+            // in multi-row/shared-prefill mode for zero-copy speculative rollback on `setPosition`).
+            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.stateRows()) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
         };
 
         const qsa_state: []const desc.StateSlot = &.{

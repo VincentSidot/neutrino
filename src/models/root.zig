@@ -15,6 +15,9 @@ pub const qwen4_first_layer = @import("qwen4_first_layer.zig");
 /// Native MTP (`blk.40`) draft block of Qwen4-35B-A3B.
 pub const qwen4_mtp = @import("qwen4_mtp.zig");
 
+/// Companion batched-prefill model (`rows = 32..64`) of Qwen4-35B-A3B.
+pub const qwen4_prefill = @import("qwen4_prefill.zig");
+
 /// The toy model that proves and measures the engine.
 pub const toy = @import("toy.zig");
 
@@ -32,7 +35,7 @@ pub const EdgeRun = struct {
 };
 
 /// Build-target names recognised by `ByName`.
-pub const target_names: []const []const u8 = &.{ "toy", "expert_probe", "inkling_first_layer", "inkling2_mini", "qwen4_first_layer", "qwen4_35b_a3b", "qwen4_mtp" };
+pub const target_names: []const []const u8 = &.{ "toy", "expert_probe", "inkling_first_layer", "inkling2_mini", "qwen4_first_layer", "qwen4_35b_a3b", "qwen4_mtp", "qwen4_prefill" };
 
 /// Looks up a model module by its build-target name (`-Dtarget-model=...`).
 pub fn ByName(comptime name: []const u8) type {
@@ -43,6 +46,7 @@ pub fn ByName(comptime name: []const u8) type {
     if (std.mem.eql(u8, name, "qwen4_first_layer")) return qwen4_first_layer;
     if (std.mem.eql(u8, name, "qwen4_35b_a3b")) return qwen4_35b_a3b;
     if (std.mem.eql(u8, name, "qwen4_mtp")) return qwen4_mtp;
+    if (std.mem.eql(u8, name, "qwen4_prefill")) return qwen4_prefill;
     @compileError("unknown model target '" ++ name ++ "'");
 }
 
@@ -58,5 +62,6 @@ test {
     _ = qwen4_first_layer;
     _ = qwen4_35b_a3b;
     _ = qwen4_mtp;
+    _ = qwen4_prefill;
     _ = toy;
 }

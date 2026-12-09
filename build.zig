@@ -611,6 +611,23 @@ pub fn build(b: *std.Build) void {
         trace_qsa_run.addPassthruArgs();
         trace_qsa_run.has_side_effects = true;
         b.step("trace-qsa", "Capture QSA top-512 block access trace on GPU (#6)").dependOn(&trace_qsa_run.step);
+
+        const pcache_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_prefix_cache.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "serve", .module = serve_mod },
+            },
+        });
+        pcache_mod.addOptions("serve_options", serve_options);
+        pcache_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        pcache_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        pcache_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const pcache_test = b.addTest(.{ .name = "qwen4-prefix-cache", .root_module = pcache_mod });
+        const pcache_run = b.addRunArtifact(pcache_test);
+        pcache_run.has_side_effects = true;
+        b.step("test-qwen4-prefix-cache", "Verify exact hybrid prefix caching and TTFT speedup (GPU)").dependOn(&pcache_run.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

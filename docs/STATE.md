@@ -178,9 +178,17 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       (`0.0 %` loss vs 2k `115.8`), **`105.2 tok/s`** at 256k, **`101.7 tok/s`**
       at 512k, **`95.1 tok/s`** (`10.52 ms/tok`, **2.10×** vs 1-CTA) at
       **1,048,576 tokens** (`rows=1`, single-token).
-  - Next for Qwen4: **`#11`** (exact hybrid prefix caching with GDN checkpoints
-    for instant multi-turn TTFT), plus optional `#8` (4-bit SealKV), `#10`, `#12`,
-    and `#22` (elastic VRAM / dynamic MoE expert offloading).
+    - `#11` (`src/serve/prefix_cache.zig`, `src/serve/session.zig`,
+      `test-qwen4-prefix-cache`): exact token-ID radix tree + host-RAM
+      GDN/conv checkpoints (`~66.7 MiB`) + copy-on-write delta QSA KV/indexer
+      chains (`2 GiB` LRU budget, `0` extra VRAM), wired into `neutrino-serve`
+      and Web UI (`timings.cached_tokens`). **100 % bit-exact** on `2055`-tok
+      sparse QSA and `4096`-tok cross-conversation switching; TTFT cut
+      `6,124.6 → 100.4 ms` (**`61.0×`** live-lineage), `6,124.6 → 111.6 ms`
+      (**`54.9×`** cross-conv), and `6,181.7 → 82.3 ms` (**`75.1×`** follow-up).
+  - Next for Qwen4: optional `#8` (4-bit SealKV), `#10` (predictive KV prefetch),
+    `#12` (history edit repair), `#22` (elastic VRAM / dynamic MoE expert
+    offloading), and deeper speculation / repacked Tensor Core prefill.
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

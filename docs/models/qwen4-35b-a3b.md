@@ -279,6 +279,29 @@ Verified on RTX 3090 via `zig build test-qwen4-kv2tier` (`-Dmax-rows=1 -Dact-bit
 | `524,288` (512k) | `15.94 ms/tok` (`62.7 tok/s`) | `14.99 ms/tok` (`66.7 tok/s`) | **`9.83 ms/tok` (`101.7 tok/s`)** | **`+52.5 %`** |
 | **`1,048,576` (1M)** | `23.07 ms/tok` (`43.3 tok/s`) | `22.14 ms/tok` (`45.2 tok/s`) | **`10.52 ms/tok` (`95.1 tok/s`)** | **`+110.4 %` (`2.10×`)** |
 
+## Lot 6 — Exact Hybrid Prefix Caching (`#11`)
+
+Implemented in `src/serve/prefix_cache.zig` and wired into `Qwen4Session`
+(`src/serve/session.zig`), `src/serve/http.zig` (`timings.cached_tokens`), and
+`src/serve/ui.html`:
+
+- **Token-ID radix tree + host-RAM checkpoint pool** (default `2 GiB` LRU leaf
+  eviction, **0 extra VRAM**):
+  - Fixed recurrent checkpoint (`~66.7 MiB`: 30 active GDN `ssm_state` ring slots
+    + 30 `ssm_conv` + `ple_conv` + 11 QSA `idx_k` raw rings + MTP `prev_h`).
+  - Copy-on-write delta QSA `kv` + pooled `idx_k` slices per tree edge
+    (`[kv_start .. L)`), sharing 100 % of parent KV bytes across branches.
+  - 3-tier reuse path: Tier 1 live in-place continuation (`0 ms` restore),
+    Tier 2 live-lineage GDN restore (skips KV copy), Tier 2 cross-conversation
+    full GDN + delta KV chain restore.
+- **Verified on RTX 3090 (`zig build test-qwen4-prefix-cache`, 32k `q8_0` + `r=64` prefill + MTP)**:
+  - **100 % bit-exact** greedy continuation on `2055`-token sparse QSA cold vs
+    cross-conversation restored, and on `4096`-token live-lineage vs
+    cross-conversation restored (`516 MiB` host RAM for 7 checkpoints).
+  - **Branch B (live-lineage hit, `4096/4116 tok` cached)**: TTFT `6,124.6 ms → 100.4 ms` (**`61.0×`** speedup).
+  - **Branch B (cross-conv hit, `4096/4116 tok` cached)**: TTFT `6,124.6 ms → 111.6 ms` (**`54.9×`** speedup).
+  - **Conv A2 (cross-conv follow-up, `4119/4132 tok` cached)**: TTFT `6,181.7 ms → 82.3 ms` (**`75.1×`** speedup).
+
 ## Next steps
 
 1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM

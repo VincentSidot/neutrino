@@ -398,6 +398,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       return a.length ? a.join("<span>·</span>") : "generating…";
     }
     if (t?.prompt_per_second > 0) a.push(`<span class="s-pf">${Math.round(t.prompt_per_second)} tok/s prefill</span>`);
+    if (t?.cached_tokens > 0) a.push(`<span class="s-pf">cached ${t.cached_tokens} tok</span>`);
     if (t?.predicted_per_second > 0) a.push(`<span class="s-ok">${t.predicted_per_second.toFixed(1)} tok/s decode</span>`);
     if (t?.ttft_ms != null) a.push(`TTFT ${fmtMs(t.ttft_ms)}`);
     if (u && (u.prompt_tokens || u.completion_tokens)) a.push(`${u.prompt_tokens || 0} + ${u.completion_tokens || 0} tok`);

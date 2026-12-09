@@ -1,7 +1,7 @@
 ---
 id: 11
 title: Exact hybrid prefix caching (paged KV + radix tree + GDN checkpoints)
-status: OPEN
+status: CLOSED
 priority: medium
 area: kv
 target: lot6-kv
@@ -31,6 +31,8 @@ Implement bit-exact multi-conversation prefix caching for Qwen4-35B-A3B (hybrid 
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-09 OPEN -> IN_PROGRESS: Implementing exact hybrid prefix caching (token-ID radix tree + host-RAM GDN/conv checkpoints + delta QSA KV)
+- 2026-12-09 IN_PROGRESS -> CLOSED: Exact hybrid prefix caching (token-ID radix tree + ~66.7 MiB host-RAM GDN/conv checkpoints + CoW delta QSA KV/indexer, 2 GiB LRU, 0 VRAM) wired into Qwen4Session/HTTP/Web UI and verified on RTX 3090 via test-qwen4-prefix-cache: 100% bit-exact on 2055 sparse and 4096 cross-conv switching; TTFT 6124.6->100.4 ms (61.0x live-lineage), 6124.6->111.6 ms (54.9x cross-conv), 6181.7->82.3 ms (75.1x follow-up).
 
 ## Attachments
 

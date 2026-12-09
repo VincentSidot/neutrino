@@ -13,6 +13,7 @@ const weights = @import("weights");
 const models = @import("models");
 const tokenizer = @import("tokenizer");
 const sampler = @import("sampler.zig");
+const prefix_cache = @import("prefix_cache.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -49,6 +50,8 @@ pub const Config = struct {
     vram_limit: u64 = 22 << 30,
     /// Enable native MTP (`blk.40`) speculative decoding when `max_rows > 1`.
     enable_mtp: bool = true,
+    /// Host-RAM budget in bytes for exact hybrid prefix caching (`#11`, default 2 GiB; 0 disables).
+    prefix_cache_bytes: usize = 2 << 30,
 };
 
 /// Stream channel for emitted text deltas.
@@ -88,6 +91,8 @@ pub const GenerateOptions = struct {
 /// Timing and acceptance statistics returned after `generate`.
 pub const GenerateStats = struct {
     prompt_tokens: u32 = 0,
+    /// Number of leading prompt tokens reused from live state or prefix cache (`#11`).
+    cached_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     ttft_ms: f64 = 0,
     prompt_per_second: f64 = 0,
@@ -262,6 +267,10 @@ pub const Qwen4Session = struct {
     ple_batch: []f32,
     history: []u32,
     logits_batch: []f32,
+    /// Exact token sequence currently resident in `main_gpu` & `mtp_gpu` KV/GDN state.
+    live_tokens: std.ArrayListUnmanaged(u32) = .empty,
+    /// Host-RAM token-ID radix tree holding GDN/conv + delta QSA KV checkpoints (`#11`).
+    prefix_cache: prefix_cache.PrefixCache,
     vram_used_mib: u64,
     vram_total_mib: u64,
 
@@ -382,6 +391,9 @@ pub const Qwen4Session = struct {
         const logits_batch = try gpa.alloc(f32, max_rows * vocab_size);
         errdefer gpa.free(logits_batch);
 
+        var pcache = try prefix_cache.PrefixCache.init(gpa, config.prefix_cache_bytes);
+        errdefer pcache.deinit();
+
         const mem_info = try cuda.memInfo();
         const used_mib = mem_info.used() / (1 << 20);
         const total_mib = mem_info.total / (1 << 20);
@@ -400,6 +412,8 @@ pub const Qwen4Session = struct {
             .ple_batch = ple_batch,
             .history = history,
             .logits_batch = logits_batch,
+            .live_tokens = .empty,
+            .prefix_cache = pcache,
             .vram_used_mib = used_mib,
             .vram_total_mib = total_mib,
         };
@@ -407,6 +421,8 @@ pub const Qwen4Session = struct {
 
     /// Releases all GPU resources, graphs, PLE table, tokenizer, and scratch buffers.
     pub fn deinit(self: *Qwen4Session) void {
+        self.prefix_cache.deinit();
+        self.live_tokens.deinit(self.gpa);
         self.gpa.free(self.logits_batch);
         self.gpa.free(self.history);
         self.gpa.free(self.ple_batch);
@@ -436,6 +452,15 @@ pub const Qwen4Session = struct {
         return prefill_rows;
     }
 
+    /// Clears all cached host-RAM checkpoints and resets live token tracking
+    /// (for benchmarking cold vs warm TTFT).
+    pub fn clearPrefixCache(self: *Qwen4Session) Error!void {
+        const cap = self.prefix_cache.max_bytes;
+        self.prefix_cache.deinit();
+        self.prefix_cache = try prefix_cache.PrefixCache.init(self.gpa, cap);
+        self.live_tokens.clearRetainingCapacity();
+    }
+
     /// Runs prefill + streaming speculative decode for `prompt_ids`, invoking
     /// `sink.emit(kind, text)` for every valid UTF-8 delta chunk.
     pub fn generate(
@@ -458,17 +483,20 @@ pub const Qwen4Session = struct {
         const greedy = opts.sampling.isGreedy();
 
         @memcpy(self.history[0..prompt_ids.len], prompt_ids);
-        var cur_tok = try self.prefill(prompt_ids, &samp, opts.sampling);
+        var cached_len: usize = 0;
+        var cur_tok = try self.prefill(prompt_ids, &samp, opts.sampling, &cached_len);
 
         const ttft_ns: u64 = @intCast(t_req_start.untilNow(self.io, .awake).toNanoseconds());
         const t_dec_start = std.Io.Timestamp.now(self.io, .awake);
+        const new_prompt_toks = prompt_ids.len - cached_len;
         const prompt_tps: f64 = if (ttft_ns > 0)
-            @as(f64, @floatFromInt(prompt_ids.len)) / (@as(f64, @floatFromInt(ttft_ns)) / 1e9)
+            @as(f64, @floatFromInt(new_prompt_toks)) / (@as(f64, @floatFromInt(ttft_ns)) / 1e9)
         else
             0;
 
         var stats: GenerateStats = .{
             .prompt_tokens = @intCast(prompt_ids.len),
+            .cached_tokens = @intCast(cached_len),
             .ttft_ms = @as(f64, @floatFromInt(ttft_ns)) / 1e6,
             .prompt_per_second = prompt_tps,
         };
@@ -646,9 +674,9 @@ pub const Qwen4Session = struct {
 
             committed += n_accepted + 1;
             cur_tok = next_tok;
-            if (stopped) break;
 
-            // Rewind backbone position if any draft was rejected, and catch up MTP KV cache.
+            // Rewind backbone position if any draft was rejected, and catch up MTP KV cache
+            // even on the final stopping step so `main_gpu.pos == mtp_gpu.pos == live_tokens.len`.
             const new_pos: u32 = @intCast(pos_base + n_accepted + 1);
             if (n_accepted < actual_k) {
                 try self.main_gpu.setPosition(new_pos);
@@ -686,6 +714,16 @@ pub const Qwen4Session = struct {
                     try mtp.wait();
                 }
             }
+            if (stopped) break;
+        }
+
+        // Update live token lineage and save an end-of-turn checkpoint so the
+        // next turn in this chat is 0 ms restore and switching back later is instant.
+        const live_len: usize = self.main_gpu.pos;
+        self.live_tokens.clearRetainingCapacity();
+        try self.live_tokens.appendSlice(self.gpa, self.history[0..live_len]);
+        if (self.prefix_cache.max_bytes > 0 and live_len >= prompt_ids.len + 16) {
+            self.saveCheckpoint(self.live_tokens.items) catch {};
         }
 
         try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
@@ -736,7 +774,8 @@ pub const Qwen4Session = struct {
     /// and returns the greedy first generated token.
     pub fn prefillGreedy(self: *Qwen4Session, prompt: []const u32) Error!u32 {
         var samp = sampler.Sampler.init(0);
-        return self.prefill(prompt, &samp, .{ .temperature = 0.0 });
+        var cached: usize = 0;
+        return self.prefill(prompt, &samp, .{ .temperature = 0.0 }, &cached);
     }
 
     /// Gathers the host-side PLE embedding for `token_ids[pos]`.
@@ -744,21 +783,314 @@ pub const Qwen4Session = struct {
         return self.ple.gather(self.io, token_ids, pos);
     }
 
+    fn longestCommonPrefix(a: []const u32, b: []const u32, cap: usize) usize {
+        const limit = @min(@min(a.len, b.len), cap);
+        var i: usize = 0;
+        while (i < limit and a[i] == b[i]) : (i += 1) {}
+        return i;
+    }
+
+    const gdn_conv_bytes: usize = (main_model.dims.ssm_conv_kernel - 1 + max_rows) * main_model.dims.ssmConvChannels() * @sizeOf(f32);
+    const gdn_slot_bytes: usize = main_model.dims.ssm_dt_rank * main_model.dims.ssm_state_size * main_model.dims.ssm_state_size * @sizeOf(f32);
+    const ple_conv_bytes: usize = ((main_model.dims.ple_conv_kernel - 1) * main_model.dims.ple_ngram_size + max_rows) * main_model.dims.hcDim() * @sizeOf(f32);
+    const idx_raw_bytes: usize = 128 * main_model.dims.indexer_dim * @sizeOf(f32);
+    const kv_q8: bool = (main_model.limits.kv_format == .q8_0);
+    const kv_pos_bytes: usize = 2 * main_model.dims.n_kv_head * main_model.limits.kv_format.bytesFor(main_model.dims.head_dim);
+    const max_pools: usize = main_model.limits.max_ctx / main_model.dims.compress_ratio;
+    const idx_pool_q_bytes: usize = if (kv_q8) main_model.dims.indexer_dim else main_model.dims.indexer_dim * @sizeOf(f32);
+    const idx_pool_s_offset: u64 = @as(u64, idx_raw_bytes) + @as(u64, max_pools) * main_model.dims.indexer_dim;
+    const n_qsa_backbone: usize = main_model.n_layer / main_model.full_attention_interval;
+
+    fn recurrentBytes(has_mtp: bool) usize {
+        const n_gdn = main_model.n_layer - n_qsa_backbone;
+        return n_gdn * (gdn_conv_bytes + gdn_slot_bytes) +
+            ple_conv_bytes +
+            n_qsa_backbone * idx_raw_bytes +
+            if (has_mtp) (hc_row_bytes + idx_raw_bytes) else 0;
+    }
+
+    fn clearKvHotMeta(self: *Qwen4Session) Error!void {
+        if (comptime main_model.limits.kv_hot_blocks == 0) return;
+        const meta_bytes: usize = @as(usize, main_model.limits.kv_hot_blocks / 4) * 14 * @sizeOf(u32);
+        inline for (0..main_model.n_layer) |l| {
+            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
+                const loc = comptime main_layout.findStateLoc(@intCast(l), "kv_hot_meta");
+                try cuda.memory.memsetD8(self.main_gpu.state + loc.offset, 0, meta_bytes);
+            }
+        }
+        if (self.mtp_gpu) |*mtp| {
+            const loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "kv_hot_meta");
+            try cuda.memory.memsetD8(mtp.state + loc.offset, 0, meta_bytes);
+        }
+    }
+
+    fn captureRecurrent(self: *Qwen4Session, total_len: usize) Error![]u8 {
+        try self.main_gpu.wait();
+        if (self.mtp_gpu) |*mtp| try mtp.wait();
+
+        const has_mtp = self.mtp_gpu != null;
+        const buf = try self.gpa.alloc(u8, recurrentBytes(has_mtp));
+        errdefer self.gpa.free(buf);
+
+        const active_slot: usize = (total_len - 1) % max_rows;
+        var off: usize = 0;
+
+        inline for (0..main_model.n_layer) |l| {
+            if (comptime l % main_model.full_attention_interval != main_model.full_attention_interval - 1) {
+                const conv_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_conv");
+                try cuda.memory.copyDtoH(buf[off..][0..gdn_conv_bytes], self.main_gpu.state + conv_loc.offset);
+                off += gdn_conv_bytes;
+
+                const ssm_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_state");
+                try cuda.memory.copyDtoH(
+                    buf[off..][0..gdn_slot_bytes],
+                    self.main_gpu.state + ssm_loc.offset + @as(u64, active_slot) * gdn_slot_bytes,
+                );
+                off += gdn_slot_bytes;
+            }
+        }
+        {
+            const ple_loc = comptime main_layout.findStateLoc(main_model.ple_layer, "ple_conv");
+            try cuda.memory.copyDtoH(buf[off..][0..ple_conv_bytes], self.main_gpu.state + ple_loc.offset);
+            off += ple_conv_bytes;
+        }
+        inline for (0..main_model.n_layer) |l| {
+            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
+                const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
+                try cuda.memory.copyDtoH(buf[off..][0..idx_raw_bytes], self.main_gpu.state + idx_loc.offset);
+                off += idx_raw_bytes;
+            }
+        }
+        if (self.mtp_gpu) |*mtp| {
+            try cuda.memory.copyDtoH(buf[off..][0..hc_row_bytes], self.prev_h_dev);
+            off += hc_row_bytes;
+            const mtp_idx_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "idx_k");
+            try cuda.memory.copyDtoH(buf[off..][0..idx_raw_bytes], mtp.state + mtp_idx_loc.offset);
+            off += idx_raw_bytes;
+        }
+        std.debug.assert(off == buf.len);
+        return buf;
+    }
+
+    fn restoreRecurrent(self: *Qwen4Session, buf: []const u8, total_len: usize) Error!void {
+        try self.main_gpu.wait();
+        if (self.mtp_gpu) |*mtp| try mtp.wait();
+
+        const active_slot: usize = (total_len - 1) % max_rows;
+        var off: usize = 0;
+
+        inline for (0..main_model.n_layer) |l| {
+            if (comptime l % main_model.full_attention_interval != main_model.full_attention_interval - 1) {
+                const conv_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_conv");
+                try cuda.memory.copyHtoD(self.main_gpu.state + conv_loc.offset, buf[off..][0..gdn_conv_bytes]);
+                off += gdn_conv_bytes;
+
+                const ssm_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_state");
+                try cuda.memory.copyHtoD(
+                    self.main_gpu.state + ssm_loc.offset + @as(u64, active_slot) * gdn_slot_bytes,
+                    buf[off..][0..gdn_slot_bytes],
+                );
+                off += gdn_slot_bytes;
+            }
+        }
+        {
+            const ple_loc = comptime main_layout.findStateLoc(main_model.ple_layer, "ple_conv");
+            try cuda.memory.copyHtoD(self.main_gpu.state + ple_loc.offset, buf[off..][0..ple_conv_bytes]);
+            off += ple_conv_bytes;
+        }
+        inline for (0..main_model.n_layer) |l| {
+            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
+                const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
+                try cuda.memory.copyHtoD(self.main_gpu.state + idx_loc.offset, buf[off..][0..idx_raw_bytes]);
+                off += idx_raw_bytes;
+            }
+        }
+        if (self.mtp_gpu) |*mtp| {
+            try cuda.memory.copyHtoD(self.prev_h_dev, buf[off..][0..hc_row_bytes]);
+            off += hc_row_bytes;
+            const mtp_idx_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "idx_k");
+            try cuda.memory.copyHtoD(mtp.state + mtp_idx_loc.offset, buf[off..][0..idx_raw_bytes]);
+            off += idx_raw_bytes;
+        }
+        std.debug.assert(off == buf.len);
+    }
+
+    fn captureLayerDeltaOne(
+        gpa: Allocator,
+        kv_base: cuda.DevicePtr,
+        idx_base: cuda.DevicePtr,
+        kv_start: usize,
+        total_len: usize,
+    ) Error!prefix_cache.LayerDelta {
+        const kv_n = total_len - kv_start;
+        const kv_bytes = kv_n * kv_pos_bytes;
+        const kv_buf: []u8 = if (kv_bytes > 0) try gpa.alloc(u8, kv_bytes) else &.{};
+        errdefer if (kv_buf.len > 0) gpa.free(kv_buf);
+        if (kv_bytes > 0) {
+            try cuda.memory.copyDtoH(kv_buf, kv_base + @as(u64, kv_start) * kv_pos_bytes);
+        }
+
+        const p_start: u32 = @intCast(kv_start / main_model.dims.compress_ratio);
+        const p_end: u32 = @intCast(total_len / main_model.dims.compress_ratio);
+        const p_cnt: usize = p_end - p_start;
+        const q_bytes = p_cnt * idx_pool_q_bytes;
+        const q_buf: []u8 = if (q_bytes > 0) try gpa.alloc(u8, q_bytes) else &.{};
+        errdefer if (q_buf.len > 0) gpa.free(q_buf);
+        if (q_bytes > 0) {
+            try cuda.memory.copyDtoH(q_buf, idx_base + @as(u64, idx_raw_bytes) + @as(u64, p_start) * idx_pool_q_bytes);
+        }
+
+        const s_bytes = if (kv_q8) p_cnt * @sizeOf(f32) else 0;
+        const s_buf: []u8 = if (s_bytes > 0) try gpa.alloc(u8, s_bytes) else &.{};
+        errdefer if (s_buf.len > 0) gpa.free(s_buf);
+        if (s_bytes > 0) {
+            try cuda.memory.copyDtoH(s_buf, idx_base + idx_pool_s_offset + @as(u64, p_start) * @sizeOf(f32));
+        }
+
+        return .{
+            .kv = kv_buf,
+            .idx_q = q_buf,
+            .idx_s = s_buf,
+            .pool_start = p_start,
+            .pool_end = p_end,
+        };
+    }
+
+    fn restoreLayerDeltaOne(
+        kv_base: cuda.DevicePtr,
+        idx_base: cuda.DevicePtr,
+        kv_start: usize,
+        delta: *const prefix_cache.LayerDelta,
+    ) Error!void {
+        if (delta.kv.len > 0) {
+            try cuda.memory.copyHtoD(kv_base + @as(u64, kv_start) * kv_pos_bytes, delta.kv);
+        }
+        if (delta.idx_q.len > 0) {
+            try cuda.memory.copyHtoD(idx_base + @as(u64, idx_raw_bytes) + @as(u64, delta.pool_start) * idx_pool_q_bytes, delta.idx_q);
+        }
+        if (delta.idx_s.len > 0) {
+            try cuda.memory.copyHtoD(idx_base + idx_pool_s_offset + @as(u64, delta.pool_start) * @sizeOf(f32), delta.idx_s);
+        }
+    }
+
+    fn saveCheckpoint(self: *Qwen4Session, tokens: []const u32) Error!void {
+        if (tokens.len == 0 or self.prefix_cache.max_bytes == 0) return;
+
+        const anc = self.prefix_cache.nearestAncestor(tokens);
+        const kv_start: usize = if (anc) |a| a.len else 0;
+        const anc_id: ?usize = if (anc) |a| a.node_id else null;
+
+        const rec = try self.captureRecurrent(tokens.len);
+        errdefer self.gpa.free(rec);
+
+        const n_layers = n_qsa_backbone + @as(usize, if (self.mtp_gpu != null) 1 else 0);
+        const layers = try self.gpa.alloc(prefix_cache.LayerDelta, n_layers);
+        @memset(layers, .{});
+        errdefer {
+            for (layers) |*l| {
+                if (l.kv.len > 0) self.gpa.free(l.kv);
+                if (l.idx_q.len > 0) self.gpa.free(l.idx_q);
+                if (l.idx_s.len > 0) self.gpa.free(l.idx_s);
+            }
+            self.gpa.free(layers);
+        }
+
+        comptime var qi: usize = 0;
+        inline for (0..main_model.n_layer) |l| {
+            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
+                const kv_loc = comptime main_layout.findStateLoc(@intCast(l), "kv");
+                const kv_base = (if (comptime kv_loc.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + kv_loc.offset;
+                const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
+                const idx_base = self.main_gpu.state + idx_loc.offset;
+                layers[qi] = try captureLayerDeltaOne(self.gpa, kv_base, idx_base, kv_start, tokens.len);
+                qi += 1;
+            }
+        }
+        if (self.mtp_gpu) |*mtp| {
+            const kv_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "kv");
+            const kv_base = (if (comptime kv_loc.is_host) mtp.host_state_dev else mtp.state) + kv_loc.offset;
+            const idx_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "idx_k");
+            const idx_base = mtp.state + idx_loc.offset;
+            layers[n_qsa_backbone] = try captureLayerDeltaOne(self.gpa, kv_base, idx_base, kv_start, tokens.len);
+        }
+
+        _ = try self.prefix_cache.insertCheckpoint(tokens, .{
+            .total_len = tokens.len,
+            .kv_start = kv_start,
+            .ancestor_ckpt = anc_id,
+            .recurrent = rec,
+            .layers = layers,
+        });
+    }
+
+    fn restoreKvChain(self: *Qwen4Session, node_id: usize) Error!void {
+        const chain = try self.prefix_cache.collectDeltaChain(self.gpa, node_id);
+        defer self.gpa.free(chain);
+
+        for (chain) |ckpt| {
+            comptime var qi: usize = 0;
+            inline for (0..main_model.n_layer) |l| {
+                if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
+                    const kv_loc = comptime main_layout.findStateLoc(@intCast(l), "kv");
+                    const kv_base = (if (comptime kv_loc.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + kv_loc.offset;
+                    const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
+                    const idx_base = self.main_gpu.state + idx_loc.offset;
+                    try restoreLayerDeltaOne(kv_base, idx_base, ckpt.kv_start, &ckpt.layers[qi]);
+                    qi += 1;
+                }
+            }
+            if (self.mtp_gpu) |*mtp| {
+                if (ckpt.layers.len > n_qsa_backbone) {
+                    const kv_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "kv");
+                    const kv_base = (if (comptime kv_loc.is_host) mtp.host_state_dev else mtp.state) + kv_loc.offset;
+                    const idx_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "idx_k");
+                    const idx_base = mtp.state + idx_loc.offset;
+                    try restoreLayerDeltaOne(kv_base, idx_base, ckpt.kv_start, &ckpt.layers[n_qsa_backbone]);
+                }
+            }
+        }
+    }
+
     fn prefill(
         self: *Qwen4Session,
         prompt: []const u32,
         samp: *sampler.Sampler,
         sampling: sampler.Params,
+        out_cached: *usize,
     ) Error!u32 {
-        try self.main_gpu.reset();
-        if (self.prefill_gpu) |*pf| try pf.reset();
-        if (self.mtp_gpu) |*mtp| {
-            try mtp.reset();
-            try cuda.memory.memsetD8(self.prev_h_dev, 0, hc_row_bytes);
+        const max_reuse = prompt.len - 1;
+        const live_lcp = longestCommonPrefix(self.live_tokens.items, prompt, max_reuse);
+        var start_pos: usize = 0;
+
+        // Tier 1: Ultra-fast 0 ms in-place continuation (prompt extends live GPU state).
+        if (self.live_tokens.items.len > 0 and live_lcp == self.live_tokens.items.len) {
+            start_pos = live_lcp;
+            if (self.prefill_gpu) |*pf| try pf.setPosition(@intCast(start_pos));
+        } else if (self.prefix_cache.longestCheckpoint(prompt, max_reuse)) |hit| {
+            // Tier 2: Radix checkpoint hit (restore GDN/conv ~2.6 ms; skip KV copy if on live lineage!).
+            const ckpt = self.prefix_cache.getCheckpoint(hit.node_id).?;
+            try self.restoreRecurrent(ckpt.recurrent, hit.len);
+            if (hit.len > live_lcp) {
+                try self.restoreKvChain(hit.node_id);
+            }
+            try self.clearKvHotMeta();
+            start_pos = hit.len;
+            try self.main_gpu.setPosition(@intCast(start_pos));
+            if (self.prefill_gpu) |*pf| try pf.setPosition(@intCast(start_pos));
+            if (self.mtp_gpu) |*mtp| try mtp.setPosition(@intCast(start_pos));
+        } else {
+            // Tier 3: Cold prefill from token 0.
+            try self.main_gpu.reset();
+            if (self.prefill_gpu) |*pf| try pf.reset();
+            if (self.mtp_gpu) |*mtp| {
+                try mtp.reset();
+                try cuda.memory.memsetD8(self.prev_h_dev, 0, hc_row_bytes);
+            }
         }
 
+        out_cached.* = start_pos;
         const greedy = sampling.isGreedy();
-        var pos: usize = 0;
+        var pos: usize = start_pos;
 
         // Run large batched chunks on the shared-state `prefill_gpu` engine
         // (leaving at least 1 final token for `main_gpu` to produce `logits`/`top1`).
@@ -773,7 +1105,7 @@ pub const Qwen4Session = struct {
                     pos += prefill_half;
                 }
             }
-            if (pos > 0) try self.main_gpu.setPosition(@intCast(pos));
+            if (pos > start_pos) try self.main_gpu.setPosition(@intCast(pos));
         }
 
         var last_tok: u32 = 0;
@@ -817,6 +1149,11 @@ pub const Qwen4Session = struct {
                 try mtp.wait();
             }
             pos += chunk;
+        }
+        self.live_tokens.clearRetainingCapacity();
+        try self.live_tokens.appendSlice(self.gpa, prompt);
+        if (self.prefix_cache.max_bytes > 0 and prompt.len >= 32 and prompt.len - start_pos >= 8) {
+            self.saveCheckpoint(prompt) catch {};
         }
         return last_tok;
     }

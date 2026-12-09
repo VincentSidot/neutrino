@@ -190,15 +190,39 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         MTP draft **`329.7 µs`**.
   - **Fast batched prefill (`lot7-prefill`, `#20`, 2026-12-09)**:
     - Pure-Zig Tensor Core **`IMMA.8816.S8.S8`** (`src/blocks/qwen4/prefill.zig`,
-      `src/models/qwen4_prefill.zig`, `-Dprefill-rows=64`) sharing weights and
-      KV/GDN state with the decode engine (`Engine.initSharedAll`, `+50 MiB`
-      prefill regs, zero spills across all GEMM/MoE kernels).
+      `src/models/qwen4_prefill.zig`, `-Dprefill-rows=256`, `prefill_regs=187 MiB`)
+      sharing weights and KV/GDN state with the decode engine
+      (`Engine.initSharedAll`, `STACK: 0` across all hot GEMM/MoE/QSA/GDN kernels):
+      - Coalesced 128-byte cache-line `LDG.E.128` + XOR-swizzled bank-conflict-free
+        warp SMEM in `moePrefillGateUp` (`IQ4_XS`, 4 warps/CTA, preloaded coalesced
+        block headers via `shfl.sync.idx`: **`27.6 → 10.2 ms` @ r=64 = ~938 GB/s
+        effective GDDR6X ceiling**, `tile_t=16` at `r>=128`, `REG: 63, STACK: 0`),
+        `moePrefillDown` (`Q4_K`, `REG: 48, STACK: 0`), and `linear_attn_out` /
+        `attn_output` (`Q8_0`, `tile_t=64`, `REG: 60, STACK: 0`).
+      - L2-vs-HBM regime split in `prefillGemm` & `prefillSplitKQ8Gemm` (grid-parallel
+        token tiles for L2-resident `hc_down_inject`, `gdn_ba`, `qsa_k/v`, `shexp_down`,
+        `shexp_gate_up`; `tile_t=64` single-pass for HBM-bound `gdn_qkvz` `REG: 48`
+        and `qsa_q` `REG: 48`).
+      - Zero-bank-conflict grid-parallel `prefillFloatGemm` (`ffn_moe_logits`
+        `4.15×`, `indexer_k_raw` `10×`), Tensor Core `IMMA.8816` `hc_gate_mix` with
+        fused `cur` quantisation (`-80` launches/chunk, `REG: 54`), `dp4a.s32.s32`
+        4-split `qsaFlashSplit`, 164-CTA shared-`idx_k` `qsaIdxScorePrefill`,
+        token-parallel `gdn_conv_prefill` (`4.13×`) & `qsa_idx_k_store` (`20×`),
+        SMEM-staged `moeGroupByExpert`, and zero-sync async MTP catch-up.
     - Validated on RTX 3090 (`test-qwen4-prefill`, `max_ctx=32768`, `kv=q8_0`,
-      peak VRAM **`21,998 / 24,122 MiB`**): **100 % top-1** across `len=2, 5,
-      33, 257, 2112` (`2112 tok sparse KL = 4.524e-6`), **`826.6 tok/s`** at
-      256 tok (**2.45×** vs `r=3`), **`817.2 tok/s`** at 1024 tok (**2.46×**),
-      **`786.3 tok/s`** at 2048 tok (**2.40×**); wired into `neutrino-serve`
-      (`680 tok/s` end-to-end SSE prefill with MTP catchup).
+      SM 1920 MHz, 71.3 °C, peak VRAM **`21,991 / 24,122 MiB` = `21.48 GiB < 22 GiB`**):
+      - **100 % top-1** across `len=2, 5, 33, 257, 2112` (`2112 tok sparse KL = 2.353e-5`).
+      - At `-Dprefill-rows=256` (`prefill_regs=187 MiB`): **`1,749.7–1,794.3 tok/s`**
+        at 256 tok (**4.65–4.80×** vs `r=4`), **`1,762.6–1,786.0 tok/s`** at 1024 tok
+        (**4.74–4.83×**), **`1,705.6 tok/s`** at 2048 tok (**4.65×** vs `r=4`,
+        **2.34×** vs initial `728.3 tok/s` `r=64` baseline); with full `blk.40` MTP
+        catch-up: **`1,515.8 / 1,535.9 / 1,481.2 tok/s`** (`256 / 1024 / 2048 tok`).
+      - At `-Dprefill-rows=128` (`prefill_regs=101 MiB`): **`1,617.2 / 1,642.2 /
+        1,584.4 tok/s`** (`+mtp: 1,418.5 / 1,435.7 / 1,391.6 tok/s`, `KL = 1.429e-5`).
+      - At `-Dprefill-rows=64` (`prefill_regs=50 MiB`): **`1,345.9 / 1,359.3 tok/s`**
+        (`+mtp: 1,225.0 / 1,222.7 tok/s`, `KL = 7.144e-6`).
+      - Wired into `neutrino-serve` (`prefill_rows=256`, `prefill_half=128`,
+        `prefill_quarter=64`).
   - **Two-tier VRAM LRU + pinned host RAM KV (`lot6-kv`, `#6` & `#9`, 2026-12-09)**:
     - `#6` (`zig build trace-qsa` + `tools/qsa_sim.py` on 24,576-tok × 256-step
       trace): 4-token pooled QSA has **`36.45 %` churn** (`2.74` steps persistence
@@ -215,7 +239,12 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       VRAM + `10,880 MiB` pinned RAM at **1M context**: **`116.1 tok/s`** at 32k
       (`0.0 %` loss vs 2k `115.8`), **`105.2 tok/s`** at 256k, **`101.7 tok/s`**
       at 512k, **`95.1 tok/s`** (`10.52 ms/tok`, **2.10×** vs 1-CTA) at
-      **1,048,576 tokens** (`rows=1`, single-token).
+      **1,048,576 tokens** (`rows=1`, single-token). With multi-row shared `idx_k`
+      in `qsaIdxScoreGridStride` (`#23`, `a827067`, SM 1935 MHz, 100 % bit-exact):
+      `1M r=4` dropped **`25.35 → 23.20 ms` (`-2.15 ms`)**, `512k r=3` dropped
+      **`19.10 → 17.09 ms` (`-2.01 ms`)**; **1M + MTP** (`-Dmax-rows=4`, `22,183 MiB`
+      VRAM + 12 GiB pinned RAM, 100 % lossless on 3,072 tokens) runs at **`299.4–309.0
+      tok/s`** (`long1@256`) and **`235–247 tok/s`** across prose/code.
     - `#11` (`src/serve/prefix_cache.zig`, `src/serve/session.zig`,
       `test-qwen4-prefix-cache`): exact token-ID radix tree + host-RAM
       GDN/conv checkpoints (`~66.7 MiB`) + copy-on-write delta QSA KV/indexer

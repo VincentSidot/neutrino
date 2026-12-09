@@ -319,6 +319,20 @@ Measured on RTX 3090 with **32k full-VRAM `q8_0` context** (`-Dmax-ctx=32768 -Dk
 | `long1@256` (pure MTP) | `291.9 tok/s` (`K=2`) | `298.1 tok/s` (`K=2`) | **`323.9 tok/s`** (`K=3`, `gpu 327.4`) |
 | `long1@256` (`dyn2.5+pl4`) | `304.8 tok/s` | `312.2 tok/s` | **`343.4 tok/s`** (`gpu 343.8`, `2.30×`) |
 
+## Lot 7 — Batched Prefill Optimization (`1,763–1,794 tok/s` @ `r=256`)
+
+Measured on RTX 3090 (`-Dmax-rows=4 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=65536 -Dkv-q8-0=true -Dmax-ctx=32768`, SM `1920 MHz`, `71.3 °C`, peak VRAM `21,991 / 24,122 MiB = 21.48 GiB < 22 GiB`, **100 % top-1** on all lengths, `2112 tok sparse KL = 2.353e-5`, `STACK: 0` on all hot kernels):
+
+- **Coalesced `LDG.E.128` + XOR-swizzled warp SMEM**: `moePrefillGateUp` (`IQ4_XS`, 4 warps/CTA, preloaded coalesced block headers via `shfl.sync.idx`: `27.6 → 10.2 ms` @ `r=64` = ~938 GB/s effective GDDR6X ceiling, `tile_t=16` for `r>=128`, `REG: 63`), `moePrefillDown` (`Q4_K`, `REG: 48`), `linear_attn_out` & `attn_output` (`Q8_0`, `tile_t=64`, `REG: 60`).
+- **L2 vs HBM GEMM regimes**: grid-parallel token tiles for L2-resident projections (`hc_down_inject`, `gdn_ba`, `qsa_k/v`, `shexp_down`, `shexp_gate_up`, zero-bank-conflict `prefillFloatGemm`: `ffn_moe_logits` `4.15×`, `indexer_k_raw` `10×`); `tile_t=64` single-pass for HBM-bound `gdn_qkvz` (`Q5_K`, `REG: 48`) and `qsa_q` (`Q8_0`, `REG: 48`).
+- **Fusion & parallelism**: Tensor Core `IMMA.8816` `hc_gate_mix` with fused `cur` quantisation (`-80` launches/chunk, `REG: 54`), `dp4a.s32.s32` 4-split `qsaFlashSplit`, 164-CTA shared-`idx_k` `qsaIdxScorePrefill`, token-parallel `gdn_conv_prefill` (`4.13×`) & `qsa_idx_k_store` (`20×`), SMEM-staged `moeGroupByExpert`, and zero-sync async MTP catch-up.
+
+| Prompt length | Baseline (`r=4`) | Initial batched (`r=64`) | Optimized (`r=64`) | Optimized (`r=128`) | **Optimized (`r=256`, `187 MiB` regs)** | **+ MTP catch-up (`r=256`)** |
+|---|---|---|---|---|---|---|
+| `256 tok` | `376.3 tok/s` (`680 ms`) | `749.8 tok/s` (`341 ms`) | `1,345.9 tok/s` (`190 ms`) | `1,617.2 tok/s` (`158 ms`) | **`1,749.7–1,794.3 tok/s`** (`143–146 ms`, **`4.80×`**) | **`1,515.8 tok/s`** (`169 ms`) |
+| `1024 tok` | `371.7 tok/s` (`2755 ms`) | `730.1 tok/s` (`1403 ms`) | `1,359.3 tok/s` (`753 ms`) | `1,642.2 tok/s` (`624 ms`) | **`1,762.6–1,786.0 tok/s`** (`573–581 ms`, **`4.83×`**) | **`1,535.9 tok/s`** (`667 ms`) |
+| `2048 tok` | `366.9 tok/s` (`5582 ms`) | `728.3 tok/s` (`2812 ms`) | `1,268.7 tok/s` (`1614 ms`) | `1,584.4 tok/s` (`1293 ms`) | **`1,705.6 tok/s`** (`1201 ms`, **`4.65×` / `2.34×` vs init**) | **`1,481.2 tok/s`** (`1383 ms`) |
+
 ## Next steps
 
 1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM

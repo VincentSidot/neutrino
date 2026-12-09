@@ -195,21 +195,21 @@ fn prefillBatched(
     // so `main_gpu` computes final `logits` and `top1`.
     while (prompt.len - pos > main_max_rows) {
         const chunk: u32 = @intCast(@min(@as(usize, prefill_rows), prompt.len - pos - 1));
-        try prefill_gpu.setRows(chunk);
-        try prefill_gpu.writeRows("tokens", std.mem.sliceAsBytes(prompt[pos..][0..chunk]));
+        try prefill_gpu.setRowsAsync(chunk);
+        try prefill_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(prompt[pos..][0..chunk]));
         for (0..chunk) |r| {
             const vals = try ple.gather(prompt, pos + r);
             @memcpy(ple_batch[r * ple_dim ..][0..ple_dim], vals);
         }
-        try prefill_gpu.writeRows("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. chunk * ple_dim]));
+        try prefill_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. chunk * ple_dim]));
         try prefill_gpu.run(.phases_graph);
 
         if (mtp_gpu) |mtp| {
             var sub_pos: u32 = 0;
             while (sub_pos < chunk) {
                 const sub: u32 = @min(main_max_rows, chunk - sub_pos);
-                try mtp.setRows(sub);
-                try mtp.writeRows("tokens", std.mem.sliceAsBytes(prompt[pos + sub_pos ..][0..sub]));
+                try mtp.setRowsAsync(sub);
+                try mtp.writeRowsAsync("tokens", std.mem.sliceAsBytes(prompt[pos + sub_pos ..][0..sub]));
                 try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), prev_h_dev, hc_row_bytes, mtp.stream);
                 if (sub > 1) {
                     try cuda.memory.copyDtoDAsync(
@@ -219,11 +219,11 @@ fn prefillBatched(
                         mtp.stream,
                     );
                 }
-                try mtp.runGraph(catchup_graphs[sub - 1].?);
+                try mtp.enqueueGraph(catchup_graphs[sub - 1].?);
                 try cuda.memory.copyDtoDAsync(prev_h_dev, prefill_gpu.registerPtr("res_hc", sub_pos + sub - 1), hc_row_bytes, mtp.stream);
-                try mtp.wait();
                 sub_pos += sub;
             }
+            try mtp.wait();
         }
         pos += chunk;
     }

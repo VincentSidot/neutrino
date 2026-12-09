@@ -27,6 +27,7 @@ const prefill_layout = prefill_model.layout;
 const max_rows: u32 = main_model.limits.max_rows;
 const prefill_rows: u32 = prefill_model.limits.max_rows;
 const prefill_half: u32 = if (prefill_rows >= 16 and prefill_rows / 2 > max_rows) prefill_rows / 2 else 0;
+const prefill_quarter: u32 = if (prefill_half >= 64 and prefill_half / 2 > max_rows) prefill_half / 2 else 0;
 const hc_row_bytes: usize = main_model.dims.hcDim() * @sizeOf(f32);
 const ple_dim: usize = main_model.dims.ple_dim;
 const vocab_size: usize = main_model.dims.vocab;
@@ -373,6 +374,11 @@ pub const Qwen4Session = struct {
                 try prefill_gpu.?.run(.phases_graph);
                 if (comptime prefill_half > 0) {
                     try prefill_gpu.?.setRows(prefill_half);
+                    try prefill_gpu.?.reset();
+                    try prefill_gpu.?.run(.phases_graph);
+                }
+                if (comptime prefill_quarter > 0) {
+                    try prefill_gpu.?.setRows(prefill_quarter);
                     try prefill_gpu.?.reset();
                     try prefill_gpu.?.run(.phases_graph);
                 }
@@ -795,21 +801,21 @@ pub const Qwen4Session = struct {
         pos: usize,
         chunk: u32,
     ) Error!void {
-        try pf.setRows(chunk);
-        try pf.writeRows("tokens", std.mem.sliceAsBytes(prompt[pos..][0..chunk]));
+        try pf.setRowsAsync(chunk);
+        try pf.writeRowsAsync("tokens", std.mem.sliceAsBytes(prompt[pos..][0..chunk]));
         for (0..chunk) |r| {
             const vals = try self.ple.gather(self.io, prompt, pos + r);
             @memcpy(self.ple_batch[r * ple_dim ..][0..ple_dim], vals);
         }
-        try pf.writeRows("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
+        try pf.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
         try pf.run(.phases_graph);
 
         if (self.mtp_gpu) |*mtp| {
             var sub_pos: u32 = 0;
             while (sub_pos < chunk) {
                 const sub: u32 = @min(max_rows, chunk - sub_pos);
-                try mtp.setRows(sub);
-                try mtp.writeRows("tokens", std.mem.sliceAsBytes(prompt[pos + sub_pos ..][0..sub]));
+                try mtp.setRowsAsync(sub);
+                try mtp.writeRowsAsync("tokens", std.mem.sliceAsBytes(prompt[pos + sub_pos ..][0..sub]));
                 try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.prev_h_dev, hc_row_bytes, mtp.stream);
                 if (sub > 1) {
                     try cuda.memory.copyDtoDAsync(
@@ -819,11 +825,11 @@ pub const Qwen4Session = struct {
                         mtp.stream,
                     );
                 }
-                try mtp.runGraph(self.catchup_graphs[sub - 1].?);
+                try mtp.enqueueGraph(self.catchup_graphs[sub - 1].?);
                 try cuda.memory.copyDtoDAsync(self.prev_h_dev, pf.registerPtr("res_hc", sub_pos + sub - 1), hc_row_bytes, mtp.stream);
-                try mtp.wait();
                 sub_pos += sub;
             }
+            try mtp.wait();
         }
     }
 
@@ -1160,6 +1166,12 @@ pub const Qwen4Session = struct {
                 if (prompt.len - pos > prefill_half) {
                     try self.runPrefillChunk(pf, prompt, pos, prefill_half);
                     pos += prefill_half;
+                }
+            }
+            if (comptime prefill_quarter > 0) {
+                if (prompt.len - pos > prefill_quarter) {
+                    try self.runPrefillChunk(pf, prompt, pos, prefill_quarter);
+                    pos += prefill_quarter;
                 }
             }
             if (pos > start_pos) try self.main_gpu.setPosition(@intCast(pos));

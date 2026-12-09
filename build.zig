@@ -74,6 +74,7 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 256)") orelse 32);
     plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse 0);
     plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse false);
+    plan_options.addOption(bool, "kv_q4_1", b.option(bool, "kv-q4-1", "Quantize QSA KV cache to SealKV 4-bit (RHT256 + asymmetric q4_1 blk32 + 16-token F16 sink, 160 B/head = 3.2x smaller than F16) and pooled indexer keys to int8") orelse false);
     plan_options.addOption(bool, "kv_host", b.option(bool, "kv-host", "Place full-context KV caches in zero-copy pinned host RAM for 250k-1M context") orelse false);
     plan_options.addOption(u32, "kv_hot_blocks", b.option(u32, "kv-hot-blocks", "Per-QSA-layer VRAM hot LRU cache size in 4-token blocks when -Dkv-host=true (0 = disabled)") orelse 0);
     plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse 16);

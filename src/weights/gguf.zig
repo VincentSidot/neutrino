@@ -189,6 +189,7 @@ pub fn ggmlTypeOf(format: quant.Format) u32 {
     return switch (format) {
         .f32 => 0,
         .f16 => 1,
+        .q4_1 => 3,
         .q5_0 => 6,
         .q8_0 => 8,
         .q4_k => 12,

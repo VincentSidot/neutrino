@@ -66,8 +66,14 @@ pub const prefill_rows: u32 = @import("plan_options").prefill_rows;
 /// Optional context length override in tokens (`-Dmax-ctx`, `0` = model default).
 pub const max_ctx_override: u32 = @import("plan_options").max_ctx;
 
-/// KV cache storage format (`-Dkv-q8-0=true` selects `.q8_0`, default `.f16`).
-pub const kv_format: quant.Format = if (@import("plan_options").kv_q8_0) .q8_0 else .f16;
+/// KV cache storage format (`-Dkv-q4-1=true` selects SealKV 4-bit `.q4_1`,
+/// `-Dkv-q8-0=true` selects `.q8_0`, default `.f16`).
+pub const kv_format: quant.Format = if (@import("plan_options").kv_q4_1)
+    .q4_1
+else if (@import("plan_options").kv_q8_0)
+    .q8_0
+else
+    .f16;
 
 /// Place `.kv_full` state slots in zero-copy pinned host RAM (`-Dkv-host=true`).
 pub const kv_host: bool = @import("plan_options").kv_host;

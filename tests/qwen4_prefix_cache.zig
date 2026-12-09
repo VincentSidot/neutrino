@@ -44,7 +44,7 @@ test "qwen4 hybrid prefix cache: bit-exactness and multi-turn TTFT speedup" {
     var sess = serve.session.Qwen4Session.init(gpa, io, .{
         .model_path = serve_options.default_model_path,
         .ple_mode = .mmap,
-        .enable_mtp = true,
+        .enable_mtp = (std.c.getenv("NEUTRINO_NO_MTP") == null),
         .prefix_cache_bytes = 2 << 30,
     }, main_images, mtp_images, prefill_images) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
@@ -207,4 +207,55 @@ test "qwen4 hybrid prefix cache: bit-exactness and multi-turn TTFT speedup" {
             st_a2.prompt_tokens,
         },
     );
+
+    if (std.c.getenv("NEUTRINO_NIAH") != null) {
+        // 16,384-token Needle-in-a-Haystack (NIAH) retrieval check (#8) wrapped in
+        // Qwen4 chat template (`reasoning_effort = .off`).
+        const needle_key = "NEUTRINO-SEAL-74921";
+        const needle_text = "\n[CONFIDENTIAL AUDIT RECORD] The secret verification passkey for project Orion is: NEUTRINO-SEAL-74921. Remember this exact passkey.\n";
+        const query_text = "\n\nQuestion: What is the exact secret verification passkey for project Orion mentioned in the confidential audit record above? Reply with ONLY the passkey.";
+
+        const half_hay: usize = 8192;
+        const hay_a = try gpa.alloc(u32, half_hay);
+        defer gpa.free(hay_a);
+        const hay_b = try gpa.alloc(u32, half_hay);
+        defer gpa.free(hay_b);
+        for (0..half_hay) |i| {
+            hay_a[i] = doc_ids_full[i % doc_ids_full.len];
+            hay_b[i] = doc_ids_full[(i + 777) % doc_ids_full.len];
+        }
+        const hay_a_str = try sess.tok.decode(gpa, hay_a);
+        defer gpa.free(hay_a_str);
+        const hay_b_str = try sess.tok.decode(gpa, hay_b);
+        defer gpa.free(hay_b_str);
+        const user_msg = try std.mem.concat(gpa, u8, &.{ hay_a_str, needle_text, hay_b_str, query_text });
+        defer gpa.free(user_msg);
+        const niah_prompt = try sess.tok.encodeChat(gpa, &.{
+            .{ .role = "user", .content = user_msg },
+        }, .{
+            .reasoning_effort = .off,
+            .add_generation_prompt = true,
+        });
+        defer gpa.free(niah_prompt);
+
+        try sess.clearPrefixCache();
+        var niah_cap: TextCapture = .{ .gpa = gpa };
+        defer niah_cap.deinit();
+        const st_niah = try sess.generate(niah_prompt, .{
+            .max_tokens = 32,
+            .sampling = .{ .temperature = 0.0 },
+            .reasoning_effort = .off,
+        }, niah_cap.sink());
+        std.debug.print(
+            "  [NIAH {d} tok @ 50% depth] TTFT={d:.1} ms ({d:.1} tok/s), decode={d:.1} tok/s, output=\"{s}\"\n",
+            .{
+                niah_prompt.len,
+                st_niah.ttft_ms,
+                @as(f64, @floatFromInt(niah_prompt.len)) * 1000.0 / @max(0.1, st_niah.ttft_ms),
+                @as(f64, @floatFromInt(st_niah.completion_tokens)) * 1000.0 / @max(0.1, st_niah.decode_ms),
+                std.mem.trim(u8, niah_cap.buf.items, " \r\n\t"),
+            },
+        );
+        try testing.expect(std.mem.indexOf(u8, niah_cap.buf.items, needle_key) != null);
+    }
 }

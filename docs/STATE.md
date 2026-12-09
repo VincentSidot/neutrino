@@ -253,9 +253,39 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       sparse QSA and `4096`-tok cross-conversation switching; TTFT cut
       `6,124.6 → 100.4 ms` (**`61.0×`** live-lineage), `6,124.6 → 111.6 ms`
       (**`54.9×`** cross-conv), and `6,181.7 → 82.3 ms` (**`75.1×`** follow-up).
-  - Next for Qwen4: optional `#8` (4-bit SealKV), `#10` (predictive KV prefetch),
-    `#12` (history edit repair), `#22` (elastic VRAM / dynamic MoE expert
-    offloading), and deeper speculation / repacked Tensor Core prefill.
+    - `#8` (**SealKV 4-bit QSA KV**, `-Dkv-q4-1=true`, `src/blocks/qwen4/sealkv.zig`,
+      `tools/sealkv_sim.py`): offline simulation on real 2112-tok `long1` QSA
+      `Q/K/V` selected **`RHT256 + asymmetric q4_1 (blk32) + 16-token F16 sink`**
+      (`160 B/head` = **`3.20×`** smaller than F16, **`1.70×`** smaller than
+      `q8_0`, `6.25 KiB/tok` across 10 QSA layers → **`6,400 MiB`** host RAM at
+      `1M` ctx vs `10,880 MiB` = **`-4.48 GiB`**; 3-bit rejected with `MaxL2=0.42–0.48`).
+      Orthogonal `RHT256` (`H_256 D`) runs once per token in warp butterflies
+      (`qsa_qk_norm_rope_kv` `REG: 56`, `qsa_flash_split` 8× amortized cooperative
+      unpack `REG: 64`, `qsa_flash_reduce` `invRht256` `REG: 39`; all `STACK: 0`,
+      `LOCAL: 0`; `kv_sink` 320 KiB total VRAM). Verified on RTX 3090:
+      `long1` (2111 tok) **`ppl = 4.9823`** (`+0.64 %` vs F16 `4.9507`),
+      **`16/16 top-1`**, sparse `KL mean = 1.019e-4` (`r=1`) / `1.342e-4` (`r=3`),
+      **100 % verbatim 16,476-tok NIAH passkey recall (`NEUTRINO-SEAL-74921`)**,
+      100 % bit-exact prefix cache (`43 %` smaller checkpoints: `294 vs 516 MiB`),
+      and **`+9.4–13.7 %` faster** than `q8_0` at `32k–512k` (`127.0 / 119.6 / 114.7
+      tok/s` at `32k / 256k / 512k`, `hot=4096` in `100 MiB` VRAM, `21,308 MiB < 22 GiB`).
+    - `#10` (**Coalesced 2-tier KV fill & prefetch study**, `tools/kv_prefetch_sim.py`,
+      `src/blocks/qwen4/layer.zig`): offline simulation on `qsa_trace_24k.bin`
+      refuted speculative cross-layer/spatial/MTP prefetching (confirming WiSP:
+      `<= +0.5 %` hit rate at `top-128`, cache pollution at `top-512`) while
+      exposing **`34.7–87.8 %` lock-bailout false PCIe misses** in `qsaKvFill`.
+      Replaced non-blocking `cmpxchg` with a lock-free same-step pinned-hit fast
+      path + bounded `nanosleep.u32 64` retry (`0` extra VRAM, **100 % bit-exact**
+      `0x5aa27db34cef4c9e` on `q4_1` and `0x4cb6a77e3817c356` on `q8_0`). Paired
+      alternating A-B-B-A at `1950 MHz / 61.9 °C` (`128k, hot=1024`): `r=3`
+      dropped **`13.47 → 11.36 ms` (`-2.11 ms` / `+18.6 %`)** @ 2k,
+      **`13.16 → 11.59 ms` (`-1.57 ms` / `+13.5 %`)** @ 32k, and
+      **`13.55 → 12.07 ms` (`-1.48 ms` / `+12.3 %`)** @ 128k; paired `q4_1` vs
+      `q8_0` (both with `#10`, `1950 MHz`): `q4_1` wins **`+4.2–9.4 %`** across
+      `32k–128k r=1..3` (`12.07 vs 13.21 ms` @ `128k r=3`).
+  - Next for Qwen4: **`lot8-multiclient`** (`#24`–`#28`: `1M`-ctx paged multi-client
+    continuous batching + Free Agent Fork `0.075 ms` CoW + 100 % exact branch merge),
+    plus optional `#22` (elastic VRAM / MoE expert offloading) and `#12` (R&D edit repair).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

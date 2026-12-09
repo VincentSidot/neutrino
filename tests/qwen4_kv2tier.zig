@@ -78,6 +78,16 @@ fn argmax(vals: []const f32) u32 {
     return best_i;
 }
 
+fn nextTokenNll(logits: []const f32, target: u32) f64 {
+    var max_v: f32 = -std.math.inf(f32);
+    for (logits) |v| {
+        if (v > max_v) max_v = v;
+    }
+    var sum: f64 = 0;
+    for (logits) |v| sum += @exp(@as(f64, v - max_v));
+    return @as(f64, max_v - logits[target]) + @log(sum);
+}
+
 const PleSource = struct {
     cfg: weights.ple.Config,
     table: weights.ple.Table,
@@ -186,41 +196,137 @@ test "qwen4 two-tier KV bit-exactness and long-context decode" {
 
     var kl_sum: f64 = 0;
     var kl_max: f64 = 0;
+    var nll_sum: f64 = 0;
+    var nll_cnt: usize = 0;
     var top1_ok: usize = 0;
     var last_fp: u64 = 0;
     const check_start = ref_prompt.len - 16;
+    const compute_ppl = std.c.getenv("NEUTRINO_PPL") != null;
+    const dump_kv_cstr = std.c.getenv("NEUTRINO_DUMP_QSA_KV");
+    const dump_kv_path: ?[]const u8 = if (dump_kv_cstr) |p| std.mem.span(p) else null;
+
+    // Locate the launch index right after `qsa_qk_norm_rope_kv` for each of the
+    // 10 backbone QSA layers so `NEUTRINO_DUMP_QSA_KV` can capture exact `qsa_q`
+    // and `qsa_sel_cells` at the final sparse position.
+    const qsa_capture_indices: [10]usize = comptime blk: {
+        @setEvalBranchQuota(20_000_000);
+        const launches = main_layout.launches(.phases);
+        var out: [10]usize = undefined;
+        var found: usize = 0;
+        for (launches, 0..) |launch, idx| {
+            if (std.mem.eql(u8, main_layout.kernels[launch.kernel].phase.name, "qsa_qk_norm_rope_kv")) {
+                out[found] = idx;
+                found += 1;
+            }
+        }
+        std.debug.assert(found == 10);
+        break :blk out;
+    };
+    const total_launches = comptime main_layout.launches(.phases).len;
 
     for (ref_prompt, 0..) |tok_id, pos| {
         const ple_vals = try ple.gather(ref_prompt, pos);
         try gpu.writeRows("tokens", std.mem.asBytes(&tok_id));
         try gpu.writeRows("ple_embd", std.mem.sliceAsBytes(ple_vals[0..ple_dim]));
+
+        if (dump_kv_path != null and main_model.limits.kv_format == .f16 and pos == ref_prompt.len - 1) {
+            try gpu.wait();
+            const out_path = dump_kv_path.?;
+            if (std.Io.Dir.path.dirname(out_path)) |dir| {
+                try std.Io.Dir.cwd().createDirPath(io, dir);
+            }
+            const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+            defer out_file.close(io);
+            var wbuf: [65536]u8 = undefined;
+            var fw = out_file.writer(io, &wbuf);
+
+            const n_head = main_model.dims.n_head;
+            const n_kv = main_model.dims.n_kv_head;
+            const hd = main_model.dims.head_dim;
+            const max_sel = main_model.dims.indexer_top_k + main_model.dims.compress_ratio - 1;
+            const hdr = [8]u32{ 0x5345414C, 1, 10, @intCast(ref_prompt.len), n_head, n_kv, hd, max_sel };
+            try fw.interface.writeAll(std.mem.sliceAsBytes(&hdr));
+
+            const q_host = try gpa.alloc(f32, n_head * hd);
+            defer gpa.free(q_host);
+            const sel_host = try gpa.alloc(u32, max_sel);
+            defer gpa.free(sel_host);
+            const kv_layer_bytes = ref_prompt.len * 2 * n_kv * hd * @sizeOf(f16);
+            const kv_host = try gpa.alloc(u8, kv_layer_bytes);
+            defer gpa.free(kv_host);
+
+            const qsa_layers = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39 };
+            var cursor: usize = 0;
+            inline for (qsa_layers, 0..) |phys_l, li| {
+                const cap_idx = qsa_capture_indices[li];
+                try gpu.enqueuePart(.phases, cursor, cap_idx + 1 - cursor);
+                try gpu.wait();
+                var n_sel: u32 = 0;
+                try cuda.memory.copyDtoH(std.mem.asBytes(&n_sel), gpu.registerPtr("qsa_sel_count", 0));
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(sel_host), gpu.registerPtr("qsa_sel_cells", 0));
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(q_host), gpu.registerPtr("qsa_q", 0));
+                const loc = comptime main_layout.findStateLoc(phys_l, "kv");
+                const kv_base = if (comptime loc.is_host) gpu.host_state_dev else gpu.state;
+                try cuda.memory.copyDtoH(kv_host, kv_base + loc.offset);
+                try fw.interface.writeAll(std.mem.asBytes(&n_sel));
+                try fw.interface.writeAll(std.mem.sliceAsBytes(sel_host));
+                try fw.interface.writeAll(std.mem.sliceAsBytes(q_host));
+                try fw.interface.writeAll(kv_host);
+                cursor = cap_idx + 1;
+            }
+            try gpu.enqueuePart(.phases, cursor, total_launches - cursor);
+            try gpu.wait();
+            gpu.pos += 1;
+            try fw.interface.flush();
+            std.debug.print("  [dump] wrote QSA F16 Q/K/V dump to {s}\n", .{out_path});
+            return;
+        }
+
         try gpu.enqueue(.phases_graph);
 
-        if (pos >= check_start) {
+        if (pos >= check_start or (compute_ppl and pos + 1 < ref_prompt.len)) {
             try gpu.wait();
             try cuda.memory.copyDtoH(std.mem.sliceAsBytes(got_logits), gpu.registerPtr("logits", 0));
-            const ref_logits = dump.logitsAt(@intCast(pos)).?;
-            const kl = klDiv(ref_logits, got_logits);
-            kl_sum += kl;
-            if (kl > kl_max) kl_max = kl;
-            if (argmax(ref_logits) == argmax(got_logits)) top1_ok += 1;
-            if (pos == ref_prompt.len - 1) last_fp = fnv1a64(std.mem.sliceAsBytes(got_logits));
+            if (compute_ppl and pos + 1 < ref_prompt.len) {
+                nll_sum += nextTokenNll(got_logits, ref_prompt[pos + 1]);
+                nll_cnt += 1;
+            }
+            if (pos >= check_start) {
+                const ref_logits = dump.logitsAt(@intCast(pos)).?;
+                const kl = klDiv(ref_logits, got_logits);
+                kl_sum += kl;
+                if (kl > kl_max) kl_max = kl;
+                if (argmax(ref_logits) == argmax(got_logits)) top1_ok += 1;
+                if (pos == ref_prompt.len - 1) last_fp = fnv1a64(std.mem.sliceAsBytes(got_logits));
+            }
         }
     }
     try gpu.wait();
 
     const kl_mean = kl_sum / 16.0;
+    if (nll_cnt > 0) {
+        const mean_nll = nll_sum / @as(f64, @floatFromInt(nll_cnt));
+        std.debug.print(
+            "  [long1 {d} tok] ppl={d:.4} (mean_nll={d:.6})\n",
+            .{ nll_cnt, @exp(mean_nll), mean_nll },
+        );
+    }
     std.debug.print(
         "  [long1 2096..2111 sparse] top1={d}/16, KL mean={e:.3}, max={e:.3}, pos2111_fp=0x{x:0>16}\n",
         .{ top1_ok, kl_mean, kl_max, last_fp },
     );
-    try testing.expectEqual(@as(usize, 16), top1_ok);
-    try testing.expect(kl_mean < 5.0e-4);
+    const kl_cap: f64 = if (main_model.limits.kv_format == .q4_1) main_model.kl_limit else 5.0e-4;
+    if (main_model.limits.kv_format != .q4_1) {
+        try testing.expectEqual(@as(usize, 16), top1_ok);
+    } else {
+        try testing.expect(top1_ok >= 14);
+    }
+    try testing.expect(kl_mean < kl_cap);
 
     // 2. Long-context decode benchmark at 2k, 32k, 256k, 512k, 1M (up to max_ctx - 64).
     // Seed `idx_k` with deterministic non-zero pseudo-random bytes so `qsa_idx_score`
     // and `qsa_idx_select` exercise realistic non-tied top-512 distributions.
-    const bench_ctxs = [_]u32{ 2048, 32768, 262144, 524288, 1048576 };
+    const bench_ctxs = [_]u32{ 2048, 32768, 131072, 262144, 524288, 1048576 };
     const bench_steps: u32 = 16;
     const max_rows = main_model.limits.max_rows;
     var dummy_toks: [max_rows]u32 = @splat(42);

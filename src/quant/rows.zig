@@ -181,7 +181,7 @@ pub fn FormatShare(comptime format: quant.Format, comptime elems: u32) type {
         .q5_k => k_quants.RowShareQ5(elems),
         .q6_k => q6_k.RowShareQ6(elems),
         .q8_0, .q5_0, .iq4_nl => RowShare(elems),
-        .f32, .f16, .bf16, .nvfp4 => @compileError("no .natural row kernel for " ++ @tagName(format)),
+        .f32, .f16, .bf16, .q4_1, .nvfp4 => @compileError("no .natural row kernel for " ++ @tagName(format)),
     };
 }
 
@@ -194,7 +194,7 @@ pub inline fn formatRowPart(comptime format: quant.Format, row: anytype, comptim
         .q5_k => k_quants.rowPartQ5(row, elems, acts, act_scales, act_sums, member),
         .q6_k => q6_k.rowPartQ6(row, elems, acts, act_scales, member),
         .q8_0, .q5_0, .iq4_nl => rowPart(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums, member),
-        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+        .f32, .f16, .bf16, .q4_1, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }
 
@@ -206,7 +206,7 @@ pub inline fn formatRowLoad(comptime format: quant.Format, row: anytype, comptim
         .q5_k => k_quants.rowLoadQ5(row, elems, member),
         .q6_k => q6_k.rowLoadQ6(row, elems, member),
         .q8_0, .q5_0, .iq4_nl => rowLoad(comptime format.deviceLayout(), row, elems, member),
-        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+        .f32, .f16, .bf16, .q4_1, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }
 
@@ -218,7 +218,7 @@ pub inline fn formatRowUse(comptime format: quant.Format, row: anytype, comptime
         .q5_k => k_quants.rowUseQ5(elems, share, acts, act_scales, act_sums, member),
         .q6_k => q6_k.rowUseQ6(elems, share, acts, act_scales, member),
         .q8_0, .q5_0, .iq4_nl => rowUse(comptime format.deviceLayout(), row, elems, share, acts, act_scales, act_sums, member),
-        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+        .f32, .f16, .bf16, .q4_1, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }
 
@@ -230,7 +230,7 @@ pub inline fn formatDotRow(comptime format: quant.Format, row: anytype, comptime
         .q5_k => k_quants.dotRowQ5(row, elems, acts, act_scales, act_sums),
         .q6_k => q6_k.dotRowQ6(row, elems, acts, act_scales),
         .q8_0, .q5_0, .iq4_nl => dotRow(comptime format.deviceLayout(), row, elems, acts, act_scales, act_sums),
-        .f32, .f16, .bf16, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
+        .f32, .f16, .bf16, .q4_1, .nvfp4 => @compileError("no row kernel for " ++ @tagName(format)),
     };
 }
 

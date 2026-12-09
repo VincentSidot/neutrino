@@ -15,6 +15,8 @@ const desc = model.desc;
 pub const layer = @import("layer.zig");
 /// Batched prefill operations of Qwen4 blocks (`rows = 32..64`, shared state).
 pub const prefill = @import("prefill.zig");
+/// SealKV 4-bit QSA KV compression (`RHT256 + asymmetric q4_1 blk32 + F16 sink`).
+pub const sealkv = @import("sealkv.zig");
 
 /// Dimensions of a Qwen4 (`qwen4exp`) model.
 pub const Dims = struct {
@@ -106,10 +108,10 @@ pub const LayerConfig = struct {
     state_rows: u32 = 0,
     /// Compile the batched-prefill kernel plan instead of the decode plan.
     is_prefill: bool = false,
-    /// Storage format of QSA KV cache (`.f16` default, `.q8_0` for 8-bit KV + int8 pooled indexer keys).
+    /// Storage format of QSA KV cache (`.f16` default, `.q8_0` for 8-bit KV, `.q4_1` for SealKV 4-bit KV + int8 pooled indexer keys).
     kv_format: quant.Format = .f16,
     /// Per-QSA-layer VRAM hot LRU cache size in 4-token blocks (0 = disabled;
-    /// requires `.q8_0` and power-of-2 >= 64).
+    /// requires `.q8_0` or `.q4_1` and power-of-2 >= 64).
     kv_hot_blocks: u32 = 0,
 
     /// Effective state ring depth for `ssm_state`, `ssm_conv`, and `ple_conv`.
@@ -279,16 +281,17 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.stateRows()) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
         };
 
-        const qsa_base_state: []const desc.StateSlot = &.{
+        const idx_i8: bool = (cfg.kv_format == .q8_0 or cfg.kv_format == .q4_1);
+        const qsa_core_state: []const desc.StateSlot = &.{
             .{ .field = "kv", .kind = .{ .kv_full = .{ .heads = dims.n_kv_head, .head_dim = dims.head_dim } } },
             // Raw indexer keys live in a tiny rollback-safe ring (`idxRawRing` slots,
             // 8 KiB fixed); pooled keys store `max_ctx / compress_ratio` blocks in
-            // FP32 (default) or `int8 + f32 scale` (`kv_format == .q8_0`).
+            // FP32 (default) or `int8 + f32 scale` (`kv_format == .q8_0 / .q4_1`).
             .{ .field = "idx_k", .kind = .{ .recurrent = .{
                 .elems = blk: {
                     const raw_ring = idxRawRing(dims.compress_ratio, cfg.max_rows);
                     const max_pools = cfg.max_ctx / dims.compress_ratio;
-                    const pool_elems: u64 = if (cfg.kv_format == .q8_0)
+                    const pool_elems: u64 = if (idx_i8)
                         @as(u64, max_pools) * (dims.indexer_dim / 4 + 1)
                     else
                         @as(u64, max_pools) * dims.indexer_dim;
@@ -296,15 +299,22 @@ pub fn Layer(comptime cfg: LayerConfig) type {
                 },
             } } },
         };
+        const qsa_base_state: []const desc.StateSlot = if (cfg.kv_format != .q4_1) qsa_core_state else qsa_core_state ++ &[_]desc.StateSlot{
+            // First 16 attention-sink positions kept in exact rotated F16 in VRAM
+            // (`16 * 2 * n_kv_head * head_dim * 2 B = 32 KiB/layer` = `320 KiB` total).
+            .{ .field = "kv_sink", .kind = .{ .recurrent = .{
+                .elems = @as(u64, sealkv.sink_tokens) * 2 * dims.n_kv_head * dims.head_dim / 2,
+            } } },
+        };
 
         const qsa_hot_enabled = (!cfg.is_prefill) and (cfg.kv_hot_blocks > 0);
         const qsa_state: []const desc.StateSlot = if (!qsa_hot_enabled) qsa_base_state else qsa_base_state ++ &[_]desc.StateSlot{
-            // 2-tier VRAM hot LRU cache for completed 4-token `q8_0` QSA blocks.
+            // 2-tier VRAM hot LRU cache for completed 4-token `q8_0` / `q4_1` QSA blocks.
             .{ .field = "kv_hot", .kind = .{ .recurrent = .{
                 .elems = blk: {
-                    std.debug.assert(cfg.kv_format == .q8_0);
+                    std.debug.assert(cfg.kv_format == .q8_0 or cfg.kv_format == .q4_1);
                     std.debug.assert(cfg.kv_hot_blocks >= 64 and std.math.isPowerOfTwo(cfg.kv_hot_blocks));
-                    const pos_bytes = 2 * @as(u64, dims.n_kv_head) * quant.Format.q8_0.bytesFor(dims.head_dim);
+                    const pos_bytes = 2 * @as(u64, dims.n_kv_head) * cfg.kv_format.bytesFor(dims.head_dim);
                     break :blk @as(u64, cfg.kv_hot_blocks) * dims.compress_ratio * (pos_bytes / @sizeOf(f32));
                 },
             } } },
@@ -393,4 +403,8 @@ pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32, comptime draft_vocab
         /// Level 1: fused HC mixer and small operations packed in sequences.
         pub const phases: []const desc.Phase = layer.HeadOpsVocab(dims, max_rows, draft_vocab, true).fused;
     };
+}
+
+test {
+    _ = sealkv;
 }

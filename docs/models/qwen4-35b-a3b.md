@@ -333,6 +333,32 @@ Measured on RTX 3090 (`-Dmax-rows=4 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft
 | `1024 tok` | `371.7 tok/s` (`2755 ms`) | `730.1 tok/s` (`1403 ms`) | `1,359.3 tok/s` (`753 ms`) | `1,642.2 tok/s` (`624 ms`) | **`1,762.6–1,786.0 tok/s`** (`573–581 ms`, **`4.83×`**) | **`1,535.9 tok/s`** (`667 ms`) |
 | `2048 tok` | `366.9 tok/s` (`5582 ms`) | `728.3 tok/s` (`2812 ms`) | `1,268.7 tok/s` (`1614 ms`) | `1,584.4 tok/s` (`1293 ms`) | **`1,705.6 tok/s`** (`1201 ms`, **`4.65×` / `2.34×` vs init**) | **`1,481.2 tok/s`** (`1383 ms`) |
 
+## Lot 6 — SealKV 4-bit QSA KV (`#8`) & Coalesced 2-Tier Fill (`#10`)
+
+### `#8` — SealKV 4-bit QSA KV (`-Dkv-q4-1=true`, `RHT256 + q4_1 blk32 + Sink16`)
+
+Offline evaluation (`tools/sealkv_sim.py` on real 2112-token `long1` QSA F16 `Q/K/V` across all 10 QSA layers) selected **`RHT256 + asymmetric q4_1 (blk=32) + 16-token F16 sink`** (`160 B/head` = **`3.20×`** smaller than F16, **`1.70×`** smaller than `q8_0`; `Mean RelL2 = 0.0501`, `Max RelL2 = 0.1105`, beating Plain `Q4_1` `0.1595`, `RHT256+Q4_0` `0.1540`, `RHT256+Gauss4` `0.1499`, and 3-bit `0.42–0.48`).
+
+- **Zero inner-loop RHT overhead** (`src/blocks/qwen4/sealkv.zig`, `layer.zig`, `prefill.zig`): orthogonal `RHT256` (`H_256 D`) runs once per token via warp butterflies in `qsa_qk_norm_rope_kv` (`REG: 56, STACK: 0`), `qsa_flash_split` unpacks `q4_1` once during cooperative SMEM load (8× amortized across GQA heads, unified with `kv_sink` `320 KiB` VRAM, `REG: 64, STACK: 0`), and `qsa_flash_reduce` applies `invRht256` once per head (`REG: 39, STACK: 0`).
+- **Quality & memory verified on RTX 3090**:
+  - `long1` (2111 tok): **`ppl = 4.9823`** (`mean_nll = 1.605894`, `+0.64 %` vs F16 `4.9507`), **`16/16 top-1`**, sparse `KL mean = 1.019e-4` (`r=1`) / `1.342e-4` (`r=3`).
+  - **16,476-tok NIAH retrieval (50 % depth)**: **100 % exact verbatim passkey recall** (`"NEUTRINO-SEAL-74921"`).
+  - **Prefix cache (`test-qwen4-prefix-cache`)**: **100 % bit-exact** on `2055` sparse + `4096` cross-conv (`61–80×` TTFT speedup, **`294 MiB`** vs `516 MiB` in `q8_0`, `-43 %`).
+  - **1M context (`max_ctx = 1,048,576`, `hot=4096`)**: **`6,400 MiB`** host RAM (`-4.48 GiB` vs `q8_0` `10,880 MiB`), **`21,308 / 24,122 MiB`** VRAM (`< 22 GiB`), **`123.2 / 127.0 / 119.6 / 114.7 tok/s`** at `2k / 32k / 256k / 512k` (`+9.4 %` to `+13.7 %` faster than `q8_0` `hot=2048`).
+
+### `#10` — Predictive KV Prefetch Study & Coalesced Multi-Row `qsaKvFill`
+
+Offline simulation (`tools/kv_prefetch_sim.py` on `zig-out/bench/qsa_trace_24k.bin`):
+- **Speculative prefetch refuted** (confirming WiSP arXiv:2606.21868): `adj-layer blk.(l-4)->l` gave only `+0.52 %` hit rate at `top-128` (`-0.002 ms`) and polluted cache at `top-512` (`-3.9 %`); spatial `b±1` (`13.8 %` useful) and `blk.40(t)->blk.l(t+1)` (`14–26 %` useful) both hurt hit rate.
+- **Root bottleneck fixed**: non-blocking `cmpxchg` in `qsaKvFill` caused **`34.7–56.2 %`** set-collision false PCIe misses at `r=1` and **`72.3–87.8 %`** at `r=3..4`. Adding a **lock-free same-step pinned-hit fast path + bounded `nanosleep.u32 64` retry** eliminates false misses and coalesces duplicate MTP block fills with **`0` extra VRAM** and **100 % bit-exactness** (`pos2111_fp = 0x5aa27db34cef4c9e` on `q4_1`, `0x4cb6a77e3817c356` on `q8_0`).
+
+| Config (`128k`, `hot=1024`, SM `1950 MHz`, `60–62 °C`) | `r=1` | `r=2` | **`r=3`** | Host KV (`128k` / `1M`) |
+|---|---|---|---|---|
+| `q4_1` pre-`#10` (A/B mean) | `8.81 ms` (`113.5 tok/s`) | `11.03 ms` | `13.55 ms` | `800 MiB` / `6,400 MiB` |
+| **`q4_1` + `#10` (A/B mean)** | `8.86 ms` (`112.9 tok/s`) | **`10.39 ms` (`+6.2 %`)** | **`12.07 ms` (`+12.3 %`, `-1.48 ms`)** | `800 MiB` / `6,400 MiB` |
+| `q8_0` + `#10` | `9.13 ms` (`109.6 tok/s`) | `11.17 ms` | `13.21 ms` | `1,360 MiB` / `10,880 MiB` |
+| `q4_1` pre-`#10` → **`q4_1` + `#10`** @ `2k / 32k` | `8.84→8.65` / `8.65→8.51` | `11.25→10.11` / `10.81→9.88` | **`13.47→11.36` (`+18.6 %`)** / **`13.16→11.59` (`+13.5 %`)** | — |
+
 ## Next steps
 
 1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM

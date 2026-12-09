@@ -27,7 +27,7 @@ pub fn rowToDevice(format: quant.Format, file_row: []const u8, device_row: []u8)
     const elems = file_row.len / geom.block_bytes * geom.block_elems;
     std.debug.assert(device_row.len == format.deviceBytes(elems, 1));
     switch (format) {
-        .f32, .f16, .bf16, .nvfp4, .q5_k => @memcpy(device_row, file_row),
+        .f32, .f16, .bf16, .q4_1, .nvfp4, .q5_k => @memcpy(device_row, file_row),
         .iq4_xs => iq4.repackRowXs(file_row, device_row),
         .q4_k => k_quants.repackRowQ4(file_row, device_row),
         .q6_k => q6_k.repackRow(file_row, device_row),

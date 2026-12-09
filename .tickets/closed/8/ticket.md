@@ -1,7 +1,7 @@
 ---
 id: 8
 title: 4-bit/3-bit SealKV-style QSA KV (RHT + BMS + BF16 sink)
-status: OPEN
+status: CLOSED
 priority: medium
 area: kv
 target: lot6-kv
@@ -29,6 +29,8 @@ Implement low-bit (4-bit, optionally 3-bit) QSA KV compression inspired by **Sea
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-09 OPEN -> IN_PROGRESS: Offline simulation on real 2112-tok long1 QSA F16 Q/K/V dump (tools/sealkv_sim.py) and fused SealKV 4-bit kernel implementation
+- 2026-12-09 IN_PROGRESS -> CLOSED: Implemented SealKV 4-bit QSA KV (-Dkv-q4-1=true, RHT256 + asymmetric q4_1 blk32 + 16-token rotated F16 VRAM sink, 160 B/head = 3.20x smaller than F16, 1.70x smaller than q8_0, STACK: 0 / LOCAL: 0 / REG <= 64 across all decode and prefill kernels). Verified on RTX 3090: long1 (2111 tok) ppl=4.9823 (+0.64% vs F16 4.9507), 16/16 top-1, KL=1.019e-4 (r=1) / 1.342e-4 (r=3), 100% exact 16,476-tok NIAH passkey recall (NEUTRINO-SEAL-74921), 100% bit-exact prefix cache (-43% checkpoint RAM), 6,400 MiB host RAM at 1M (-4.48 GiB vs q8_0), and +4.2-13.7% faster decode vs q8_0 at 32k-512k (127.0/119.6/114.7 tok/s at 32k/256k/512k).
 
 ## Attachments
 

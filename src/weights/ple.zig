@@ -353,7 +353,7 @@ pub const Table = struct {
                     slot.* = @bitCast(std.mem.readInt(u32, raw[4 * elem ..][0..4], .little));
                 }
             },
-            .bf16, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .nvfp4 => unreachable,
+            .bf16, .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .nvfp4 => unreachable,
         }
     }
 

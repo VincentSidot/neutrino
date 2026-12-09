@@ -857,10 +857,12 @@ pub const Qwen4Session = struct {
     const gdn_slot_bytes: usize = main_model.dims.ssm_dt_rank * main_model.dims.ssm_state_size * main_model.dims.ssm_state_size * @sizeOf(f32);
     const ple_conv_bytes: usize = ((main_model.dims.ple_conv_kernel - 1) * main_model.dims.ple_ngram_size + max_rows) * main_model.dims.hcDim() * @sizeOf(f32);
     const idx_raw_bytes: usize = 128 * main_model.dims.indexer_dim * @sizeOf(f32);
-    const kv_q8: bool = (main_model.limits.kv_format == .q8_0);
+    const kv_q4: bool = (main_model.limits.kv_format == .q4_1);
+    const idx_i8: bool = (main_model.limits.kv_format == .q8_0 or kv_q4);
+    const kv_sink_bytes: usize = if (kv_q4) 16 * 2 * main_model.dims.n_kv_head * main_model.dims.head_dim * @sizeOf(f16) else 0;
     const kv_pos_bytes: usize = 2 * main_model.dims.n_kv_head * main_model.limits.kv_format.bytesFor(main_model.dims.head_dim);
     const max_pools: usize = main_model.limits.max_ctx / main_model.dims.compress_ratio;
-    const idx_pool_q_bytes: usize = if (kv_q8) main_model.dims.indexer_dim else main_model.dims.indexer_dim * @sizeOf(f32);
+    const idx_pool_q_bytes: usize = if (idx_i8) main_model.dims.indexer_dim else main_model.dims.indexer_dim * @sizeOf(f32);
     const idx_pool_s_offset: u64 = @as(u64, idx_raw_bytes) + @as(u64, max_pools) * main_model.dims.indexer_dim;
     const n_qsa_backbone: usize = main_model.n_layer / main_model.full_attention_interval;
 
@@ -868,8 +870,8 @@ pub const Qwen4Session = struct {
         const n_gdn = main_model.n_layer - n_qsa_backbone;
         return n_gdn * (gdn_conv_bytes + gdn_slot_bytes) +
             ple_conv_bytes +
-            n_qsa_backbone * idx_raw_bytes +
-            if (has_mtp) (hc_row_bytes + idx_raw_bytes) else 0;
+            n_qsa_backbone * (idx_raw_bytes + kv_sink_bytes) +
+            if (has_mtp) (hc_row_bytes + idx_raw_bytes + kv_sink_bytes) else 0;
     }
 
     fn clearKvHotMeta(self: *Qwen4Session) Error!void {
@@ -922,6 +924,11 @@ pub const Qwen4Session = struct {
                 const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
                 try cuda.memory.copyDtoH(buf[off..][0..idx_raw_bytes], self.main_gpu.state + idx_loc.offset);
                 off += idx_raw_bytes;
+                if (comptime kv_q4) {
+                    const sink_loc = comptime main_layout.findStateLoc(@intCast(l), "kv_sink");
+                    try cuda.memory.copyDtoH(buf[off..][0..kv_sink_bytes], self.main_gpu.state + sink_loc.offset);
+                    off += kv_sink_bytes;
+                }
             }
         }
         if (self.mtp_gpu) |*mtp| {
@@ -930,6 +937,11 @@ pub const Qwen4Session = struct {
             const mtp_idx_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "idx_k");
             try cuda.memory.copyDtoH(buf[off..][0..idx_raw_bytes], mtp.state + mtp_idx_loc.offset);
             off += idx_raw_bytes;
+            if (comptime kv_q4) {
+                const sink_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "kv_sink");
+                try cuda.memory.copyDtoH(buf[off..][0..kv_sink_bytes], mtp.state + sink_loc.offset);
+                off += kv_sink_bytes;
+            }
         }
         std.debug.assert(off == buf.len);
         return buf;
@@ -966,6 +978,11 @@ pub const Qwen4Session = struct {
                 const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
                 try cuda.memory.copyHtoD(self.main_gpu.state + idx_loc.offset, buf[off..][0..idx_raw_bytes]);
                 off += idx_raw_bytes;
+                if (comptime kv_q4) {
+                    const sink_loc = comptime main_layout.findStateLoc(@intCast(l), "kv_sink");
+                    try cuda.memory.copyHtoD(self.main_gpu.state + sink_loc.offset, buf[off..][0..kv_sink_bytes]);
+                    off += kv_sink_bytes;
+                }
             }
         }
         if (self.mtp_gpu) |*mtp| {
@@ -974,6 +991,11 @@ pub const Qwen4Session = struct {
             const mtp_idx_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "idx_k");
             try cuda.memory.copyHtoD(mtp.state + mtp_idx_loc.offset, buf[off..][0..idx_raw_bytes]);
             off += idx_raw_bytes;
+            if (comptime kv_q4) {
+                const sink_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "kv_sink");
+                try cuda.memory.copyHtoD(mtp.state + sink_loc.offset, buf[off..][0..kv_sink_bytes]);
+                off += kv_sink_bytes;
+            }
         }
         std.debug.assert(off == buf.len);
     }
@@ -1003,7 +1025,7 @@ pub const Qwen4Session = struct {
             try cuda.memory.copyDtoH(q_buf, idx_base + @as(u64, idx_raw_bytes) + @as(u64, p_start) * idx_pool_q_bytes);
         }
 
-        const s_bytes = if (kv_q8) p_cnt * @sizeOf(f32) else 0;
+        const s_bytes = if (idx_i8) p_cnt * @sizeOf(f32) else 0;
         const s_buf: []u8 = if (s_bytes > 0) try gpa.alloc(u8, s_bytes) else &.{};
         errdefer if (s_buf.len > 0) gpa.free(s_buf);
         if (s_bytes > 0) {

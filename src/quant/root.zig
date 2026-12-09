@@ -35,6 +35,7 @@ pub const Format = enum {
     f32,
     f16,
     bf16,
+    q4_1,
     q8_0,
     q5_0,
     q4_k,
@@ -49,6 +50,8 @@ pub const Format = enum {
         return switch (self) {
             .f32 => .{ .block_elems = 1, .block_bytes = 4 },
             .f16, .bf16 => .{ .block_elems = 1, .block_bytes = 2 },
+            // 16 bytes of unsigned 4-bit nibbles + f16 scale + f16 min (SealKV QSA KV)
+            .q4_1 => .{ .block_elems = 32, .block_bytes = 20 },
             // f16 scale + 32 x i8
             .q8_0 => .{ .block_elems = 32, .block_bytes = 34 },
             // f16 scale + 4 bytes of high bits + 16 bytes of nibbles
@@ -79,7 +82,7 @@ pub const Format = enum {
     /// How a tensor of this format is laid out in the weights arena.
     pub fn deviceLayout(self: Format) DeviceLayout {
         return switch (self) {
-            .f32, .f16, .bf16, .nvfp4, .q5_k => .verbatim,
+            .f32, .f16, .bf16, .q4_1, .nvfp4, .q5_k => .verbatim,
             .q4_k, .q6_k, .iq4_xs => .repacked,
             .q8_0, .q5_0, .iq4_nl => .q8_0_rows,
         };

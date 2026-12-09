@@ -1,7 +1,7 @@
 ---
 id: 10
 title: Predictive KV dispatch / MTP prefetch for 2-tier cache
-status: OPEN
+status: CLOSED
 priority: low
 area: kv
 target: lot6-kv
@@ -32,6 +32,8 @@ Add a bit-exact predictive KV placement / prefetch policy on top of the two-tier
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-09 OPEN -> IN_PROGRESS: Offline predictor & 4-way set-collision simulation on qsa_trace_24k.bin (tools/kv_prefetch_sim.py)
+- 2026-12-09 IN_PROGRESS -> CLOSED: Offline simulation refuted speculative prefetch (adj-layer top-128 only +0.52% hit rate / -0.002 ms, top-512 pollutes -3.9%; spatial b+-1 and blk.40->blk.l(t+1) hurt hit rate, confirming WiSP) and exposed 34.7-87.8% lock-bailout false PCIe misses in qsaKvFill. Implemented lock-free same-step pinned-hit fast path + bounded nanosleep.u32 64 retry in qsaKvFill (0 extra VRAM, 100% bit-exact fp 0x5aa27db34cef4c9e on q4_1 and 0x4cb6a77e3817c356 on q8_0). Paired alternating A-B-B-A at 1950 MHz / 61.9 C (128k, hot=1024): r=3 improved 13.47->11.36 ms (-2.11 ms / +18.6%) @ 2k, 13.16->11.59 ms (-1.57 ms / +13.5%) @ 32k, and 13.55->12.07 ms (-1.48 ms / +12.3%) @ 128k.
 
 ## Attachments
 

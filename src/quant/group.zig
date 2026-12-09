@@ -44,6 +44,23 @@ pub inline fn warpMax(comptime width: u32, value: f32) f32 {
     return acc;
 }
 
+/// Device-only warp butterfly min across `width` lanes.
+pub inline fn warpMin(comptime width: u32, value: f32) f32 {
+    comptime std.debug.assert(builtin.cpu.arch == .nvptx64 and std.math.isPowerOfTwo(width) and width <= 32);
+    var acc = value;
+    comptime var step: u32 = 1;
+    inline while (step < width) : (step *= 2) {
+        const bits: u32 = @bitCast(acc);
+        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+            : [out] "=r" (-> u32),
+            : [in] "r" (bits),
+              [mask] "r" (step),
+        );
+        acc = @min(acc, @as(f32, @bitCast(other)));
+    }
+    return acc;
+}
+
 /// Sum of `values` in butterfly order. The length must be a power of two.
 pub fn sum(comptime width: usize, values: *const [width]f32) f32 {
     comptime std.debug.assert(std.math.isPowerOfTwo(width));

@@ -18,6 +18,7 @@ const model = @import("model");
 const desc = model.desc;
 const prim = @import("../prim.zig");
 const family = @import("root.zig");
+const sealkv = @import("sealkv.zig");
 
 const each = prim.each;
 const byWarp = prim.byWarp;
@@ -1245,6 +1246,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const qsa_flash_splits = 32;
     const KvElem = f16;
     const kv_q8: bool = (cfg.kv_format == .q8_0);
+    const kv_q4: bool = (cfg.kv_format == .q4_1);
+    const idx_i8: bool = kv_q8 or kv_q4;
     const kv_hot_enabled: bool = (!cfg.is_prefill) and (cfg.kv_hot_blocks > 0);
     const kv_hot_sets: u32 = if (kv_hot_enabled) cfg.kv_hot_blocks / 4 else 1;
     const idx_raw_ring: u32 = family.idxRawRing(kpool, cfg.max_rows);
@@ -1256,7 +1259,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const q8_subs_per_head: u32 = qsa_head_dim / q8_sub_elems;
     const q8_head_bytes: usize = qsa_head_dim + q8_subs_per_head * @sizeOf(f16);
     const q8_pos_bytes: u64 = 2 * @as(u64, qsa_n_kv) * q8_head_bytes;
-    const kv_hot_block_bytes: u64 = @as(u64, kpool) * q8_pos_bytes;
+    const q4_head_bytes: usize = sealkv.head_bytes;
+    const q4_pos_bytes: u64 = 2 * @as(u64, qsa_n_kv) * q4_head_bytes;
+    const kv_hot_pos_bytes: u64 = if (kv_q4) q4_pos_bytes else q8_pos_bytes;
+    const kv_hot_block_bytes: u64 = @as(u64, kpool) * kv_hot_pos_bytes;
     const inv_freqs: [rope_half]f32 = comptime blk: {
         @setEvalBranchQuota(100_000);
         var table: [rope_half]f32 = undefined;
@@ -1455,6 +1461,26 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return b.stateAs(u8, "kv") + @as(u64, pos) * q8_pos_bytes + @as(u64, qsa_n_kv + kv_head) * q8_head_bytes;
         }
 
+        /// Byte pointer to one SealKV `q4_1` K head (`128 B` nibbles + `32 B` f16x2 params = 160 B).
+        inline fn qsaKeyHeadQ4(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
+            return b.stateAs(u8, "kv") + @as(u64, pos) * q4_pos_bytes + @as(u64, kv_head) * q4_head_bytes;
+        }
+
+        /// Byte pointer to one SealKV `q4_1` V head (`128 B` nibbles + `32 B` f16x2 params = 160 B).
+        inline fn qsaValHeadQ4(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
+            return b.stateAs(u8, "kv") + @as(u64, pos) * q4_pos_bytes + @as(u64, qsa_n_kv + kv_head) * q4_head_bytes;
+        }
+
+        /// Rotated F16 sink buffer pointer for K (`pos < sealkv.sink_tokens`, VRAM-resident).
+        inline fn qsaSinkKeys(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
+            return b.stateAs(KvElem, "kv_sink") + @as(u64, pos) * 2 * qsa_kv_width;
+        }
+
+        /// Rotated F16 sink buffer pointer for V (`pos < sealkv.sink_tokens`, VRAM-resident).
+        inline fn qsaSinkValues(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
+            return b.stateAs(KvElem, "kv_sink") + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
+        }
+
         inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
             return @ptrCast(@alignCast(head_ptr + qsa_head_dim));
         }
@@ -1543,7 +1569,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const out2 = avgs[2] * scale * norm_w[2 * quant.float.row_lanes + member];
                             const out3 = avgs[3] * scale * norm_w[3 * quant.float.row_lanes + member];
 
-                            if (comptime kv_q8) {
+                            if (comptime idx_i8) {
                                 const local_max = @max(@max(@abs(out0), @abs(out1)), @max(@abs(out2), @abs(out3)));
                                 const blk_max = quant.group.warpMax(quant.float.row_lanes, local_max);
                                 const p_scale: f32 = blk_max * (1.0 / 127.0);
@@ -1609,7 +1635,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     max_abs = @max(max_abs, @abs(out_g));
                                 }
                             }
-                            if (comptime kv_q8) {
+                            if (comptime idx_i8) {
                                 const p_scale: f32 = max_abs * (1.0 / 127.0);
                                 const inv_p: f32 = if (max_abs > 0.0) 127.0 / max_abs else 0.0;
                                 const pool_q = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, blk_idx) * idx_dim;
@@ -1664,6 +1690,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// IMRoPE, and writes F16 KV cache, bit-identical to `gate_reshaped..6`.
         fn qsaQkNormRopeKv() desc.Phase {
             comptime std.debug.assert(qsa_head_dim == 256 and rope_half == quant.float.row_lanes);
+            if (comptime kv_q4) return qsaQkNormRopeKvSeal4();
             const impl = struct {
                 fn part(b: anytype, token: u32, item: u32, member: u32) f32 {
                     if (item < qsa_n_head) {
@@ -1799,6 +1826,180 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return phase;
         }
 
+        /// SealKV 4-bit QSA Q/K/V prep (`kv_format == .q4_1`, 18 CTAs x 32 threads):
+        /// splits gate, applies head RMSNorm + IMRoPE, runs register-level `RHT256`
+        /// via warp butterflies, writes exact rotated F16 into VRAM `kv_sink` for
+        /// `pos < 16`, and quantizes rotated K/V into 160-byte `q4_1` heads.
+        fn qsaQkNormRopeKvSeal4() desc.Phase {
+            comptime std.debug.assert(qsa_head_dim == 256 and rope_half == quant.float.row_lanes);
+            const total_heads = qsa_n_head + qsa_n_kv;
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * total_heads * quant.float.row_lanes;
+                }
+                fn run(x: anytype, b: anytype, item_lane: u32) void {
+                    const warp = item_lane / quant.float.row_lanes;
+                    const member = item_lane % quant.float.row_lanes;
+                    const token = warp / total_heads;
+                    const item = warp % total_heads;
+                    const pos = b.step().pos + token;
+                    const pos_f: f32 = @floatFromInt(pos);
+                    const smem = x.staged(f32, 0);
+
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        if (item < qsa_n_head) {
+                            const head = item;
+                            const full = b.reg("qsa_q_full", token) + head * (2 * qsa_head_dim);
+                            const gate_src = full + qsa_head_dim + member * 8;
+                            const gate_dst = b.reg("qsa_gate", token) + head * qsa_head_dim + member * 8;
+                            const src_space = comptime @typeInfo(@TypeOf(gate_src)).pointer.attrs.@"addrspace" orelse .generic;
+                            const dst_space = comptime @typeInfo(@TypeOf(gate_dst)).pointer.attrs.@"addrspace" orelse .generic;
+                            const R4 = *align(16) addrspace(src_space) const @Vector(4, f32);
+                            const W4 = *align(16) addrspace(dst_space) @Vector(4, f32);
+                            @as(W4, @ptrCast(@alignCast(gate_dst))).* = @as(R4, @ptrCast(@alignCast(gate_src))).*;
+                            @as(W4, @ptrCast(@alignCast(gate_dst + 4))).* = @as(R4, @ptrCast(@alignCast(gate_src + 4))).*;
+
+                            const sq = squaresPart(full, qsa_head_dim, member);
+                            const total = quant.group.warpSum(quant.float.row_lanes, sq);
+                            const scale = rmsScale(total, qsa_head_dim, dims.norm_eps);
+                            const norm_w = b.tensor("attn_q_norm");
+                            const trig = mathx.sinCos(pos_f * inv_freqs[member]);
+                            const val0 = full[member] * scale * norm_w[member];
+                            const val1 = full[member + rope_half] * scale * norm_w[member + rope_half];
+                            smem[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                            smem[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                            inline for (2..8) |grp| {
+                                const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                                smem[dim] = full[dim] * scale * norm_w[dim];
+                            }
+                            asm volatile ("bar.warp.sync 0xffffffff;");
+
+                            var q_vec: [8]f32 = undefined;
+                            inline for (0..8) |off| q_vec[off] = smem[member * 8 + off];
+                            sealkv.rht256Warp(&q_vec, member);
+                            const q_dst = b.reg("qsa_q", token) + head * qsa_head_dim + member * 8;
+                            const q_dst_space = comptime @typeInfo(@TypeOf(q_dst)).pointer.attrs.@"addrspace" orelse .generic;
+                            const QW4 = *align(16) addrspace(q_dst_space) @Vector(4, f32);
+                            @as(QW4, @ptrCast(@alignCast(q_dst))).* = .{ q_vec[0], q_vec[1], q_vec[2], q_vec[3] };
+                            @as(QW4, @ptrCast(@alignCast(q_dst + 4))).* = .{ q_vec[4], q_vec[5], q_vec[6], q_vec[7] };
+                        } else {
+                            const kv_head = item - qsa_n_head;
+                            // 1. V head: load contiguous, RHT256, store sink F16 (if pos < 16) + q4_1.
+                            const v_src = b.reg("qsa_v", token) + kv_head * qsa_head_dim + member * 8;
+                            const v_src_space = comptime @typeInfo(@TypeOf(v_src)).pointer.attrs.@"addrspace" orelse .generic;
+                            const R4 = *align(16) addrspace(v_src_space) const @Vector(4, f32);
+                            const v_lo = @as(R4, @ptrCast(@alignCast(v_src))).*;
+                            const v_hi = @as(R4, @ptrCast(@alignCast(v_src + 4))).*;
+                            var v_vec: [8]f32 = .{ v_lo[0], v_lo[1], v_lo[2], v_lo[3], v_hi[0], v_hi[1], v_hi[2], v_hi[3] };
+                            sealkv.rht256Warp(&v_vec, member);
+                            if (pos < sealkv.sink_tokens) {
+                                const sink_v = qsaSinkValues(b, pos) + kv_head * qsa_head_dim + member * 8;
+                                const sink_space = comptime @typeInfo(@TypeOf(sink_v)).pointer.attrs.@"addrspace" orelse .generic;
+                                const SW8 = *align(16) addrspace(sink_space) @Vector(8, KvElem);
+                                var f16_v: @Vector(8, KvElem) = undefined;
+                                inline for (0..8) |off| f16_v[off] = @floatCast(v_vec[off]);
+                                @as(SW8, @ptrCast(@alignCast(sink_v))).* = f16_v;
+                            }
+                            sealkv.storeQ4HeadWarp(&v_vec, qsaValHeadQ4(b, pos, kv_head), member);
+
+                            // 2. K head: RMSNorm + IMRoPE -> SMEM -> RHT256 -> sink F16 + q4_1.
+                            const k_src = b.reg("qsa_k_raw", token) + kv_head * qsa_head_dim;
+                            const sq = squaresPart(k_src, qsa_head_dim, member);
+                            const total = quant.group.warpSum(quant.float.row_lanes, sq);
+                            const scale = rmsScale(total, qsa_head_dim, dims.norm_eps);
+                            const norm_w = b.tensor("attn_k_norm");
+                            const trig = mathx.sinCos(pos_f * inv_freqs[member]);
+                            const val0 = k_src[member] * scale * norm_w[member];
+                            const val1 = k_src[member + rope_half] * scale * norm_w[member + rope_half];
+                            smem[member] = @mulAdd(f32, val0, trig.cos, -val1 * trig.sin);
+                            smem[member + rope_half] = @mulAdd(f32, val0, trig.sin, val1 * trig.cos);
+                            inline for (2..8) |grp| {
+                                const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
+                                smem[dim] = k_src[dim] * scale * norm_w[dim];
+                            }
+                            asm volatile ("bar.warp.sync 0xffffffff;");
+
+                            var k_vec: [8]f32 = undefined;
+                            inline for (0..8) |off| k_vec[off] = smem[member * 8 + off];
+                            sealkv.rht256Warp(&k_vec, member);
+                            if (pos < sealkv.sink_tokens) {
+                                const sink_k = qsaSinkKeys(b, pos) + kv_head * qsa_head_dim + member * 8;
+                                const sink_space = comptime @typeInfo(@TypeOf(sink_k)).pointer.attrs.@"addrspace" orelse .generic;
+                                const SW8 = *align(16) addrspace(sink_space) @Vector(8, KvElem);
+                                var f16_k: @Vector(8, KvElem) = undefined;
+                                inline for (0..8) |off| f16_k[off] = @floatCast(k_vec[off]);
+                                @as(SW8, @ptrCast(@alignCast(sink_k))).* = f16_k;
+                            }
+                            sealkv.storeQ4HeadWarp(&k_vec, qsaKeyHeadQ4(b, pos, kv_head), member);
+                        }
+                    } else if (member == 0) {
+                        if (item < qsa_n_head) {
+                            const head = item;
+                            const full = b.reg("qsa_q_full", token) + head * (2 * qsa_head_dim);
+                            const gate_dst = b.reg("qsa_gate", token) + head * qsa_head_dim;
+                            for (0..qsa_head_dim) |dim| gate_dst[dim] = full[qsa_head_dim + dim];
+                            var sq_parts: [quant.float.row_lanes]f32 = undefined;
+                            for (0..quant.float.row_lanes) |m| sq_parts[m] = squaresPart(full, qsa_head_dim, @intCast(m));
+                            const scale = rmsScale(quant.group.sum(quant.float.row_lanes, &sq_parts), qsa_head_dim, dims.norm_eps);
+                            const norm_w = b.tensor("attn_q_norm");
+                            var q_tmp: [qsa_head_dim]f32 = undefined;
+                            for (0..rope_half) |m| {
+                                const trig = mathx.sinCos(pos_f * inv_freqs[m]);
+                                const v0 = full[m] * scale * norm_w[m];
+                                const v1 = full[m + rope_half] * scale * norm_w[m + rope_half];
+                                q_tmp[m] = @mulAdd(f32, v0, trig.cos, -v1 * trig.sin);
+                                q_tmp[m + rope_half] = @mulAdd(f32, v0, trig.sin, v1 * trig.cos);
+                            }
+                            for (rope_dims..qsa_head_dim) |dim| q_tmp[dim] = full[dim] * scale * norm_w[dim];
+                            sealkv.rht256Cpu(&q_tmp);
+                            const q_dst = b.reg("qsa_q", token) + head * qsa_head_dim;
+                            for (0..qsa_head_dim) |dim| q_dst[dim] = q_tmp[dim];
+                        } else {
+                            const kv_head = item - qsa_n_head;
+                            var v_tmp: [qsa_head_dim]f32 = undefined;
+                            const v_src = b.reg("qsa_v", token) + kv_head * qsa_head_dim;
+                            for (0..qsa_head_dim) |dim| v_tmp[dim] = v_src[dim];
+                            sealkv.rht256Cpu(&v_tmp);
+                            if (pos < sealkv.sink_tokens) {
+                                const sink_v = qsaSinkValues(b, pos) + kv_head * qsa_head_dim;
+                                for (0..qsa_head_dim) |dim| sink_v[dim] = @floatCast(v_tmp[dim]);
+                            }
+                            sealkv.storeQ4HeadCpu(&v_tmp, qsaValHeadQ4(b, pos, kv_head));
+
+                            const k_src = b.reg("qsa_k_raw", token) + kv_head * qsa_head_dim;
+                            var sq_parts: [quant.float.row_lanes]f32 = undefined;
+                            for (0..quant.float.row_lanes) |m| sq_parts[m] = squaresPart(k_src, qsa_head_dim, @intCast(m));
+                            const scale = rmsScale(quant.group.sum(quant.float.row_lanes, &sq_parts), qsa_head_dim, dims.norm_eps);
+                            const norm_w = b.tensor("attn_k_norm");
+                            var k_tmp: [qsa_head_dim]f32 = undefined;
+                            for (0..rope_half) |m| {
+                                const trig = mathx.sinCos(pos_f * inv_freqs[m]);
+                                const v0 = k_src[m] * scale * norm_w[m];
+                                const v1 = k_src[m + rope_half] * scale * norm_w[m + rope_half];
+                                k_tmp[m] = @mulAdd(f32, v0, trig.cos, -v1 * trig.sin);
+                                k_tmp[m + rope_half] = @mulAdd(f32, v0, trig.sin, v1 * trig.cos);
+                            }
+                            for (rope_dims..qsa_head_dim) |dim| k_tmp[dim] = k_src[dim] * scale * norm_w[dim];
+                            sealkv.rht256Cpu(&k_tmp);
+                            if (pos < sealkv.sink_tokens) {
+                                const sink_k = qsaSinkKeys(b, pos) + kv_head * qsa_head_dim;
+                                for (0..qsa_head_dim) |dim| sink_k[dim] = @floatCast(k_tmp[dim]);
+                            }
+                            sealkv.storeQ4HeadCpu(&k_tmp, qsaKeyHeadQ4(b, pos, kv_head));
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_qk_norm_rope_kv",
+                .lanes = quant.float.row_lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = qsa_head_dim * @sizeOf(f32),
+                .own_grid = true,
+            };
+        }
+
         fn qsaIdxQSqPart(b: anytype, token: u32, head: u32, member: u32) f32 {
             return squaresPart(b.reg("qsa_idx_q_raw", token) + head * idx_dim, idx_dim, member);
         }
@@ -1840,7 +2041,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const q_base = b.reg("qsa_idx_q", token);
             const q_space = comptime @typeInfo(@TypeOf(q_base)).pointer.attrs.@"addrspace" orelse .generic;
 
-            if (comptime kv_q8) {
+            if (comptime idx_i8) {
                 const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, pool_idx) * idx_dim + member * 4;
                 const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                 const key_i8 = @as(*align(4) addrspace(key_space) const @Vector(4, i8), @ptrCast(@alignCast(key_ptr))).*;
@@ -1936,7 +2137,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const pos0 = b.step().pos;
                         var pool_idx: u32 = warp_id;
                         while (pool_idx < max_pools_live) : (pool_idx += total_warps) {
-                            if (comptime kv_q8) {
+                            if (comptime idx_i8) {
                                 const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, pool_idx) * idx_dim + lane * 4;
                                 const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                                 const key_i8 = @as(*align(4) addrspace(key_space) const @Vector(4, i8), @ptrCast(@alignCast(key_ptr))).*;
@@ -2045,7 +2246,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         var pool_idx: u32 = warp_id;
                         while (pool_idx < n_pools) : (pool_idx += total_warps) {
                             var total: f32 = 0;
-                            if (comptime kv_q8) {
+                            if (comptime idx_i8) {
                                 const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, pool_idx) * idx_dim + lane * 4;
                                 const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                                 const key_i8 = @as(*align(4) addrspace(key_space) const @Vector(4, i8), @ptrCast(@alignCast(key_ptr))).*;
@@ -2985,7 +3186,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
                         const cell = b.regInts("qsa_sel_cells", token)[rank * kpool];
                         const pool_idx = cell / kpool;
-                        if (pool_idx + 2 > n_pools) {
+                        if (pool_idx + 2 > n_pools or ((comptime kv_q4) and cell < sealkv.sink_tokens)) {
                             if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
                             return;
                         }
@@ -2995,40 +3196,72 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
                         var action: u32 = 0;
                         if (lane == 0) {
-                            const acquired = (@cmpxchgStrong(u32, &set_meta[13], 0, 1, .acquire, .monotonic) == null);
-                            if (!acquired) {
-                                sel_slots[rank] = 0xFFFF_FFFF;
-                            } else {
-                                var hit_way: u32 = 4;
-                                inline for (0..4) |w| {
-                                    if (set_meta[w] == tag) hit_way = @intCast(w);
+                            // Lock-free fast path (#10): any way already pinned with
+                            // `last_pos == step_stamp` cannot be evicted during this
+                            // step, so MTP rows sharing the same `pool_idx` resolve
+                            // with zero atomic contention or PCIe traffic.
+                            var fast_hit: u32 = 4;
+                            inline for (0..4) |w| {
+                                if (@atomicLoad(u32, &set_meta[8 + w], .acquire) == step_stamp and
+                                    @atomicLoad(u32, &set_meta[w], .monotonic) == tag)
+                                {
+                                    fast_hit = @intCast(w);
                                 }
-                                if (hit_way < 4) {
-                                    const clk = set_meta[12] + 1;
-                                    set_meta[12] = clk;
-                                    set_meta[4 + hit_way] = clk;
-                                    set_meta[8 + hit_way] = step_stamp;
-                                    @atomicStore(u32, &set_meta[13], 0, .release);
-                                    sel_slots[rank] = set * 4 + hit_way;
+                            }
+                            if (fast_hit < 4) {
+                                sel_slots[rank] = set * 4 + fast_hit;
+                            } else {
+                                // Bounded retry with Ampere `nanosleep` eliminates
+                                // set-collision false PCIe fallbacks (`35%` at r=1,
+                                // `72-84%` at r=3..4) and coalesces duplicate MTP fills
+                                // into a single PCIe transfer per unique block.
+                                var acquired = false;
+                                var tries: u32 = 0;
+                                while (tries < 256) : (tries += 1) {
+                                    if (@cmpxchgStrong(u32, &set_meta[13], 0, 1, .acquire, .monotonic) == null) {
+                                        acquired = true;
+                                        break;
+                                    }
+                                    asm volatile ("nanosleep.u32 64;");
+                                }
+                                if (!acquired) {
+                                    sel_slots[rank] = 0xFFFF_FFFF;
                                 } else {
-                                    var victim_way: u32 = 4;
-                                    var best_stamp: u32 = 0xFFFF_FFFF;
+                                    var hit_way: u32 = 4;
                                     inline for (0..4) |w| {
-                                        if (set_meta[8 + w] != step_stamp) {
-                                            if (set_meta[w] == 0) {
-                                                victim_way = @intCast(w);
-                                                best_stamp = 0;
-                                            } else if (best_stamp > 0 and set_meta[4 + w] < best_stamp) {
-                                                victim_way = @intCast(w);
-                                                best_stamp = set_meta[4 + w];
+                                        if (@atomicLoad(u32, &set_meta[w], .monotonic) == tag) hit_way = @intCast(w);
+                                    }
+                                    if (hit_way < 4) {
+                                        const clk = @atomicLoad(u32, &set_meta[12], .monotonic) + 1;
+                                        @atomicStore(u32, &set_meta[12], clk, .monotonic);
+                                        @atomicStore(u32, &set_meta[4 + hit_way], clk, .monotonic);
+                                        @atomicStore(u32, &set_meta[8 + hit_way], step_stamp, .release);
+                                        @atomicStore(u32, &set_meta[13], 0, .release);
+                                        sel_slots[rank] = set * 4 + hit_way;
+                                    } else {
+                                        var victim_way: u32 = 4;
+                                        var best_stamp: u32 = 0xFFFF_FFFF;
+                                        inline for (0..4) |w| {
+                                            if (@atomicLoad(u32, &set_meta[8 + w], .monotonic) != step_stamp) {
+                                                const cur_tag = @atomicLoad(u32, &set_meta[w], .monotonic);
+                                                if (cur_tag == 0) {
+                                                    victim_way = @intCast(w);
+                                                    best_stamp = 0;
+                                                } else {
+                                                    const st = @atomicLoad(u32, &set_meta[4 + w], .monotonic);
+                                                    if (best_stamp > 0 and st < best_stamp) {
+                                                        victim_way = @intCast(w);
+                                                        best_stamp = st;
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
-                                    if (victim_way == 4) {
-                                        @atomicStore(u32, &set_meta[13], 0, .release);
-                                        sel_slots[rank] = 0xFFFF_FFFF;
-                                    } else {
-                                        action = 0x8000_0000 | (set * 4 + victim_way);
+                                        if (victim_way == 4) {
+                                            @atomicStore(u32, &set_meta[13], 0, .release);
+                                            sel_slots[rank] = 0xFFFF_FFFF;
+                                        } else {
+                                            action = 0x8000_0000 | (set * 4 + victim_way);
+                                        }
                                     }
                                 }
                             }
@@ -3053,11 +3286,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             asm volatile ("bar.warp.sync 0xffffffff;");
                             if (lane == 0) {
                                 const victim_way = slot & 3;
-                                const clk = set_meta[12] + 1;
-                                set_meta[12] = clk;
-                                set_meta[victim_way] = tag;
-                                set_meta[4 + victim_way] = clk;
-                                set_meta[8 + victim_way] = step_stamp;
+                                const clk = @atomicLoad(u32, &set_meta[12], .monotonic) + 1;
+                                @atomicStore(u32, &set_meta[12], clk, .monotonic);
+                                @atomicStore(u32, &set_meta[victim_way], tag, .monotonic);
+                                @atomicStore(u32, &set_meta[4 + victim_way], clk, .monotonic);
+                                @atomicStore(u32, &set_meta[8 + victim_way], step_stamp, .release);
                                 @atomicStore(u32, &set_meta[13], 0, .release);
                                 sel_slots[rank] = slot;
                             }
@@ -3090,6 +3323,44 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
             }
             return if (is_v == 0) qsaKeyHeadQ8(b, cell, kv_head) else qsaValHeadQ8(b, cell, kv_head);
+        }
+
+        inline fn qsaKvHeadQ4(b: anytype, token: u32, sel_idx: u32, cell: u32, kv_head: u32, is_v: u32) @TypeOf(b.stateAs(u8, "kv")) {
+            if (comptime kv_hot_enabled) {
+                const rank = sel_idx / kpool;
+                if (rank < max_top_pools) {
+                    const slot = b.regInts("qsa_sel_slots", token)[rank];
+                    if (slot != 0xFFFF_FFFF) {
+                        const hot_cell = slot * kpool + (cell & (kpool - 1));
+                        const base = b.stateAs(u8, "kv_hot") + @as(u64, hot_cell) * q4_pos_bytes;
+                        return base + @as(u64, if (is_v == 0) kv_head else qsa_n_kv + kv_head) * q4_head_bytes;
+                    }
+                }
+            }
+            return if (is_v == 0) qsaKeyHeadQ4(b, cell, kv_head) else qsaValHeadQ4(b, cell, kv_head);
+        }
+
+        inline fn loadKvF16OrSeal4(b: anytype, token: u32, sel_idx: u32, cell: u32, kv_head: u32, is_v: u32, t_lane: u32) @Vector(8, KvElem) {
+            if (comptime kv_q4) {
+                if (cell < sealkv.sink_tokens) {
+                    const base = if (is_v == 0) qsaSinkKeys(b, cell) else qsaSinkValues(b, cell);
+                    const ptr = base + kv_head * qsa_head_dim + t_lane * 8;
+                    const kv_space = comptime @typeInfo(@TypeOf(ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                    return @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr))).*;
+                }
+                const head = qsaKvHeadQ4(b, token, sel_idx, cell, kv_head, is_v);
+                const kv_space = comptime @typeInfo(@TypeOf(head)).pointer.attrs.@"addrspace" orelse .generic;
+                const words: [*]align(4) addrspace(kv_space) const u32 = @ptrCast(@alignCast(head));
+                const params: [*]align(4) addrspace(kv_space) const u32 = @ptrCast(@alignCast(head + sealkv.params_offset));
+                const word = words[t_lane];
+                const p = sealkv.unpackParams(params[t_lane >> 2]);
+                return sealkv.unpack8ToF16(word, p.scale, p.min);
+            } else {
+                const base = if (is_v == 0) qsaKeys(b, cell) else qsaValues(b, cell);
+                const ptr = base + kv_head * qsa_head_dim + t_lane * 8;
+                const kv_space = comptime @typeInfo(@TypeOf(ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                return @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr))).*;
+            }
         }
 
         /// GQA 8:1 shared-KV FlashDecoding split kernel: `2 kv_heads x 32 splits`
@@ -3278,17 +3549,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             while (step < end) : (step += tile_cells) {
                                 const tile_len: u32 = @min(tile_cells, end - step);
                                 if (tile_len == tile_cells) {
-                                    // Issue both 128-bit KV loads together before writing SMEM.
+                                    // Issue both KV loads together before writing SMEM.
                                     const cell0 = sel_cells[step + t_cell0];
                                     const cell1 = sel_cells[step + t_cell0 + 4];
-                                    const base0 = if (is_v == 0) qsaKeys(b, cell0) else qsaValues(b, cell0);
-                                    const base1 = if (is_v == 0) qsaKeys(b, cell1) else qsaValues(b, cell1);
-                                    const ptr0 = base0 + kv_head * qsa_head_dim + t_lane * 8;
-                                    const ptr1 = base1 + kv_head * qsa_head_dim + t_lane * 8;
-                                    const kv_space = comptime @typeInfo(@TypeOf(ptr0)).pointer.attrs.@"addrspace" orelse .generic;
-                                    const R8 = *align(16) addrspace(kv_space) const @Vector(8, KvElem);
-                                    const vec0 = @as(R8, @ptrCast(@alignCast(ptr0))).*;
-                                    const vec1 = @as(R8, @ptrCast(@alignCast(ptr1))).*;
+                                    const vec0 = loadKvF16OrSeal4(b, token, step + t_cell0, cell0, kv_head, is_v, t_lane);
+                                    const vec1 = loadKvF16OrSeal4(b, token, step + t_cell0 + 4, cell1, kv_head, is_v, t_lane);
                                     if (is_v == 0) {
                                         k_smem[t_cell0 * 32 + t_lane] = vec0;
                                         k_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
@@ -3330,10 +3595,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 } else {
                                     if (t_cell0 < tile_len) {
                                         const cell0 = sel_cells[step + t_cell0];
-                                        const base0 = if (is_v == 0) qsaKeys(b, cell0) else qsaValues(b, cell0);
-                                        const ptr0 = base0 + kv_head * qsa_head_dim + t_lane * 8;
-                                        const kv_space = comptime @typeInfo(@TypeOf(ptr0)).pointer.attrs.@"addrspace" orelse .generic;
-                                        const vec0 = @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr0))).*;
+                                        const vec0 = loadKvF16OrSeal4(b, token, step + t_cell0, cell0, kv_head, is_v, t_lane);
                                         if (is_v == 0) {
                                             k_smem[t_cell0 * 32 + t_lane] = vec0;
                                         } else {
@@ -3342,10 +3604,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     }
                                     if (t_cell0 + 4 < tile_len) {
                                         const cell1 = sel_cells[step + t_cell0 + 4];
-                                        const base1 = if (is_v == 0) qsaKeys(b, cell1) else qsaValues(b, cell1);
-                                        const ptr1 = base1 + kv_head * qsa_head_dim + t_lane * 8;
-                                        const kv_space = comptime @typeInfo(@TypeOf(ptr1)).pointer.attrs.@"addrspace" orelse .generic;
-                                        const vec1 = @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr1))).*;
+                                        const vec1 = loadKvF16OrSeal4(b, token, step + t_cell0 + 4, cell1, kv_head, is_v, t_lane);
                                         if (is_v == 0) {
                                             k_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
                                         } else {
@@ -3417,6 +3676,28 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         }
                                         parts[lane] = dot;
                                     }
+                                } else if (comptime kv_q4) {
+                                    if (cell < sealkv.sink_tokens) {
+                                        const key_row = qsaSinkKeys(b, cell) + kv_head * qsa_head_dim;
+                                        for (0..quant.float.row_lanes) |lane| {
+                                            var dot: f32 = 0;
+                                            for (0..8) |off| {
+                                                const dim = lane * 8 + off;
+                                                dot = @mulAdd(f32, @as(f32, key_row[dim]), q_row[dim] * (qsa_kq_scale * log2_e), dot);
+                                            }
+                                            parts[lane] = dot;
+                                        }
+                                    } else {
+                                        const k_head = qsaKeyHeadQ4(b, cell, kv_head);
+                                        for (0..quant.float.row_lanes) |lane| {
+                                            var dot: f32 = 0;
+                                            for (0..8) |off| {
+                                                const dim: u32 = @intCast(lane * 8 + off);
+                                                dot = @mulAdd(f32, sealkv.loadQ4Elem(k_head, dim), q_row[dim] * (qsa_kq_scale * log2_e), dot);
+                                            }
+                                            parts[lane] = dot;
+                                        }
+                                    }
                                 } else {
                                     const key_row = qsaKeys(b, cell) + kv_head * qsa_head_dim;
                                     for (0..quant.float.row_lanes) |lane| {
@@ -3438,6 +3719,18 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     const v_head = qsaValHeadQ8(b, cell, kv_head);
                                     for (0..qsa_head_dim) |dim| {
                                         acc[dim] = @mulAdd(f32, weight, loadQ8Elem(v_head, @intCast(dim)), acc[dim] * rescale);
+                                    }
+                                } else if (comptime kv_q4) {
+                                    if (cell < sealkv.sink_tokens) {
+                                        const val_row = qsaSinkValues(b, cell) + kv_head * qsa_head_dim;
+                                        for (0..qsa_head_dim) |dim| {
+                                            acc[dim] = @mulAdd(f32, weight, @as(f32, val_row[dim]), acc[dim] * rescale);
+                                        }
+                                    } else {
+                                        const v_head = qsaValHeadQ4(b, cell, kv_head);
+                                        for (0..qsa_head_dim) |dim| {
+                                            acc[dim] = @mulAdd(f32, weight, sealkv.loadQ4Elem(v_head, @intCast(dim)), acc[dim] * rescale);
+                                        }
                                     }
                                 } else {
                                     const val_row = qsaValues(b, cell) + kv_head * qsa_head_dim;
@@ -3518,10 +3811,38 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const weight = w_smem[split];
                         if (weight != 0.0) acc = @mulAdd(f32, flash_out[split * qsa_head_dim], weight, acc);
                     }
-                    const gated = acc * mathx.fastSigmoid(b.reg("qsa_gate", token)[head * qsa_head_dim + dim]);
-                    x.staged(f32, w_bytes)[dim] = gated;
+                    if (comptime kv_q4) {
+                        x.staged(f32, w_bytes)[dim] = acc;
+                    } else {
+                        const gated = acc * mathx.fastSigmoid(b.reg("qsa_gate", token)[head * qsa_head_dim + dim]);
+                        x.staged(f32, w_bytes)[dim] = gated;
+                    }
                 }
                 fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    if (comptime kv_q4) {
+                        const head_global = first / qsa_head_dim;
+                        const token = head_global / qsa_n_head;
+                        const head = head_global % qsa_n_head;
+                        const out_smem = x.staged(f32, w_bytes);
+                        if (comptime builtin.cpu.arch == .nvptx64) {
+                            if (x.lane < quant.float.row_lanes) {
+                                var o_vec: [8]f32 = undefined;
+                                inline for (0..8) |off| o_vec[off] = out_smem[x.lane * 8 + off];
+                                sealkv.invRht256Warp(&o_vec, x.lane);
+                                const gate = b.reg("qsa_gate", token) + head * qsa_head_dim + x.lane * 8;
+                                inline for (0..8) |off| {
+                                    out_smem[x.lane * 8 + off] = o_vec[off] * mathx.fastSigmoid(gate[off]);
+                                }
+                            }
+                            asm volatile ("bar.sync 0;");
+                        } else if (x.lane == 0) {
+                            var tmp: [qsa_head_dim]f32 = undefined;
+                            for (0..qsa_head_dim) |d| tmp[d] = out_smem[d];
+                            sealkv.invRht256Cpu(&tmp);
+                            const gate = b.reg("qsa_gate", token) + head * qsa_head_dim;
+                            for (0..qsa_head_dim) |d| out_smem[d] = tmp[d] * mathx.fastSigmoid(gate[d]);
+                        }
+                    }
                     if (x.lane < subs_per_head) {
                         const head_global = first / qsa_head_dim;
                         const token = head_global / qsa_n_head;

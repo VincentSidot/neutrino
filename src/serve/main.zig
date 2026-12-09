@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) Error!void {
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8081;
     var ple_mode: weights.ple.Mode = .mmap;
-    var reasoning_effort: tokenizer.ReasoningEffort = .off;
+    var reasoning_effort: tokenizer.ReasoningEffort = .high;
     var enable_mtp: bool = true;
 
     var i: usize = 1;

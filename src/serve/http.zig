@@ -33,7 +33,7 @@ pub const Error = error{
 pub const Config = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 8081,
-    default_reasoning_effort: tokenizer.ReasoningEffort = .off,
+    default_reasoning_effort: tokenizer.ReasoningEffort = .high,
 };
 
 const cors_headers = [_]std.http.Header{
@@ -327,7 +327,7 @@ fn handleChatCompletions(
     const stop_seqs = extractStopSequences(payload.stop, &stop_buf);
 
     const gen_opts: session.GenerateOptions = .{
-        .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 1024,
+        .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 10240,
         .sampling = .{
             .temperature = payload.temperature orelse 0.0,
             .top_p = payload.top_p orelse 0.95,

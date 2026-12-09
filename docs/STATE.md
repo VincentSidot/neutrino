@@ -119,15 +119,18 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       point-mass speculative rejection sampling (`temperature > 0`, `top_p`,
       `top_k`) + `<think>`/`</think>` split into `reasoning_content` vs `content`.
     - HTTP/1.1 + SSE server (`src/serve/http.zig`, `src/serve/main.zig`,
-      `src/serve/ui.html`, `zig build serve -Dmax-rows=3 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=98304 -Dkv-q8-0=true -Dmax-ctx=32768`):
-      `GET /` (zero-dependency `llama.cpp`-style dark Web UI with live `/health`
-      VRAM/ctx pills, collapsible `reasoning_content`, XSS-safe Markdown + code
-      copy, SSE streaming timings + MTP acceptance, settings drawer),
-      `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE
-      & JSON), `POST /v1/completions`, `OPTIONS *` CORS, default port `8081`.
-      Live-verified on RTX 3090 (`21,431 / 24,122 MiB` at **32k ctx** + MTP,
-      `212.8 tok/s` warm French chat, streaming Zig code SSE, stochastic
-      `reasoning_effort=low`).
+      `src/serve/ui.html`, `zig build serve -Dmax-rows=3 -Dprefill-rows=64 -Dact-bits=8 -Dmtp-head-q4k=true -Dmtp-draft-vocab=98304 -Dkv-q8-0=true -Dmax-ctx=32768`):
+      `GET /` (zero-dependency `llama.cpp`-style dark Web UI with multi-chat
+      `localStorage` sidebar, Edit & Re-send, `.md`/`.json` export, live `/health`
+      VRAM/ctx pills, collapsible `reasoning_content`, XSS-safe GFM Markdown +
+      tables + code copy, SSE prefill+decode timings + MTP acceptance, system
+      prompt presets & stop sequences; defaults `max_tokens=10240`,
+      `reasoning_effort=high`), `GET /health`, `GET /v1/models`,
+      `POST /v1/chat/completions` (streaming SSE & JSON + streaming `stop`
+      sequences), `POST /v1/completions`, `OPTIONS *` CORS, default port `8081`.
+      Live-verified on RTX 3090 (`21,983 / 24,122 MiB` at **32k ctx** + MTP +
+      `r=64` prefill: **`677 tok/s` prefill**, **`203.2 tok/s` decode** over
+      5,453 output tokens, `MTP 74%`).
   - **8-bit QSA KV + `idx_k` ring (`lot6-kv`, `#7`, 2026-12-09)**:
     - Rollback-safe power-of-2 ring (`idxRawRing >= 16`, 8 KiB fixed) for raw
       indexer keys in all modes (100 % bit-exact on F16: `p1` KL `7.008e-3`,
@@ -147,8 +150,21 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         peak VRAM **`21,431 MiB` (20.93 GiB < 22 GiB)** with **32k context**
         100 % in VRAM, **`252.1 tok/s`** wall (`253.9` GPU, `dyn m>=1.5`),
         MTP draft **`329.7 µs`**.
-  - Next for Qwen4: **`#20`** (fast batched prefill `rows=32..64` GEMM/HMMA),
-    then **Lot 6** (`#6`, `#9`, `#11`) for 250k–1M two-tier KV + prefix caching.
+  - **Fast batched prefill (`lot7-prefill`, `#20`, 2026-12-09)**:
+    - Pure-Zig Tensor Core **`IMMA.8816.S8.S8`** (`src/blocks/qwen4/prefill.zig`,
+      `src/models/qwen4_prefill.zig`, `-Dprefill-rows=64`) sharing weights and
+      KV/GDN state with the decode engine (`Engine.initSharedAll`, `+50 MiB`
+      prefill regs, zero spills across all GEMM/MoE kernels).
+    - Validated on RTX 3090 (`test-qwen4-prefill`, `max_ctx=32768`, `kv=q8_0`,
+      peak VRAM **`21,998 / 24,122 MiB`**): **100 % top-1** across `len=2, 5,
+      33, 257, 2112` (`2112 tok sparse KL = 4.524e-6`), **`826.6 tok/s`** at
+      256 tok (**2.45×** vs `r=3`), **`817.2 tok/s`** at 1024 tok (**2.46×**),
+      **`786.3 tok/s`** at 2048 tok (**2.40×**); wired into `neutrino-serve`
+      (`680 tok/s` end-to-end SSE prefill with MTP catchup).
+  - Next for Qwen4: **Lot 6** (`#6` QSA access-pattern trace & offline KV
+    simulator → `#9` 250k–1M two-tier KV, `#8` 4-bit SealKV, `#11` exact hybrid
+    prefix caching with GDN checkpoints), plus `#22` (elastic VRAM / dynamic MoE
+    expert offloading).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

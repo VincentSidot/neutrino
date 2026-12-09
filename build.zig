@@ -238,6 +238,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "weights", .module = weights_mod }},
     });
+    const serve_mod = b.createModule(.{
+        .root_source_file = b.path("src/serve/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "engine", .module = engine_mod },
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "tokenizer", .module = tokenizer_mod },
+            .{ .name = "runtime", .module = runtime.module(b, &cache) },
+            .{ .name = "models", .module = models.module(b, &cache) },
+        },
+    });
 
     for (shared_modules) |s| lib_mod.addImport(s.name, s.module(b, &cache));
     lib_mod.addImport("weights", weights_mod);
@@ -302,6 +315,7 @@ pub fn build(b: *std.Build) void {
     for ([_]HostTest{
         .{ .name = "weights", .module = weights_mod },
         .{ .name = "tokenizer", .module = tokenizer_mod },
+        .{ .name = "serve", .module = serve_mod },
         .{ .name = "cuda", .module = cuda_mod },
         .{ .name = "validate", .module = validate_mod },
         .{ .name = "cli", .module = exe.root_module },

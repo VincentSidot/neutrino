@@ -1,7 +1,7 @@
 ---
 id: 19
 title: OpenAI-compatible HTTP server (/v1/chat/completions SSE, /v1/models, /health)
-status: OPEN
+status: IN_PROGRESS
 priority: high
 area: serve
 target: lot7-serve
@@ -26,6 +26,7 @@ Implement a pure-Zig OpenAI-compatible HTTP/1.1 server (`src/serve/http.zig` + `
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-09 OPEN -> IN_PROGRESS
 
 ## Attachments
 

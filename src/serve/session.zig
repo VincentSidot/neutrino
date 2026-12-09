@@ -18,10 +18,14 @@ const Allocator = std.mem.Allocator;
 
 const main_model = models.qwen4_35b_a3b;
 const mtp_model = models.qwen4_mtp;
+const prefill_model = models.qwen4_prefill;
 const main_layout = main_model.layout;
 const mtp_layout = mtp_model.layout;
+const prefill_layout = prefill_model.layout;
 
 const max_rows: u32 = main_model.limits.max_rows;
+const prefill_rows: u32 = prefill_model.limits.max_rows;
+const prefill_half: u32 = if (prefill_rows >= 16 and prefill_rows / 2 > max_rows) prefill_rows / 2 else 0;
 const hc_row_bytes: usize = main_model.dims.hcDim() * @sizeOf(f32);
 const ple_dim: usize = main_model.dims.ple_dim;
 const vocab_size: usize = main_model.dims.vocab;
@@ -77,6 +81,8 @@ pub const GenerateOptions = struct {
     margin_thresh: ?f32 = 2.0,
     /// Prompt-lookup n-gram length (`0` disables CPU n-gram drafting).
     prompt_lookup_n: u32 = 4,
+    /// Optional UTF-8 stop sequences applied to the `.content` channel.
+    stop_sequences: []const []const u8 = &.{},
 };
 
 /// Timing and acceptance statistics returned after `generate`.
@@ -84,11 +90,110 @@ pub const GenerateStats = struct {
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     ttft_ms: f64 = 0,
+    prompt_per_second: f64 = 0,
     decode_ms: f64 = 0,
     tok_per_sec: f64 = 0,
     mtp_drafted: u32 = 0,
     mtp_accepted: u32 = 0,
     finish_reason: FinishReason = .stop,
+};
+
+/// Streaming multi-pattern stop-sequence matcher for the `.content` channel.
+/// Holds only the shortest trailing suffix that matches a prefix of any stop
+/// sequence (zero streaming lag when no stop prefix is active), suppresses the
+/// matched sequence and any following bytes, and flushes cleanly at EOS.
+pub const StopMatcher = struct {
+    stops: []const []const u8,
+    pending: std.ArrayListUnmanaged(u8) = .empty,
+    matched: bool = false,
+
+    /// Creates a matcher watching `stops` (empty strings are ignored).
+    pub fn init(stops: []const []const u8) StopMatcher {
+        return .{ .stops = stops };
+    }
+
+    /// Releases the internal lookahead buffer.
+    pub fn deinit(self: *StopMatcher, gpa: Allocator) void {
+        self.pending.deinit(gpa);
+    }
+
+    /// Feeds `chunk` on `kind`, emitting guaranteed-safe text to `sink`.
+    /// Returns `true` once any stop sequence has matched.
+    pub fn push(
+        self: *StopMatcher,
+        gpa: Allocator,
+        kind: DeltaKind,
+        chunk: []const u8,
+        sink: ?DeltaSink,
+    ) Error!bool {
+        if (self.matched) return true;
+        if (chunk.len == 0) return false;
+        if (kind != .content or !self.hasActiveStop()) {
+            if (sink) |s| try s.emit(kind, chunk);
+            return false;
+        }
+        try self.pending.appendSlice(gpa, chunk);
+        if (self.earliestMatch()) |idx| {
+            self.matched = true;
+            if (idx > 0) {
+                if (sink) |s| try s.emit(.content, self.pending.items[0..idx]);
+            }
+            self.pending.clearRetainingCapacity();
+            return true;
+        }
+        const hold = self.longestPendingPrefix();
+        const safe_len = self.pending.items.len - hold;
+        if (safe_len > 0) {
+            if (sink) |s| try s.emit(.content, self.pending.items[0..safe_len]);
+            if (hold > 0) {
+                std.mem.copyForwards(u8, self.pending.items[0..hold], self.pending.items[safe_len..]);
+            }
+            self.pending.shrinkRetainingCapacity(hold);
+        }
+        return false;
+    }
+
+    /// Emits any buffered non-matching lookahead bytes at end of generation.
+    pub fn flush(self: *StopMatcher, sink: ?DeltaSink) Error!void {
+        if (self.matched or self.pending.items.len == 0) return;
+        if (sink) |s| try s.emit(.content, self.pending.items);
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn hasActiveStop(self: *const StopMatcher) bool {
+        for (self.stops) |s| {
+            if (s.len > 0) return true;
+        }
+        return false;
+    }
+
+    fn earliestMatch(self: *const StopMatcher) ?usize {
+        var best: ?usize = null;
+        for (self.stops) |pat| {
+            if (pat.len == 0) continue;
+            if (std.mem.find(u8, self.pending.items, pat)) |pos| {
+                if (best == null or pos < best.?) best = pos;
+            }
+        }
+        return best;
+    }
+
+    fn longestPendingPrefix(self: *const StopMatcher) usize {
+        const buf = self.pending.items;
+        var longest: usize = 0;
+        for (self.stops) |pat| {
+            if (pat.len <= 1) continue;
+            const max_k = @min(buf.len, pat.len - 1);
+            var k = max_k;
+            while (k > longest) : (k -= 1) {
+                if (std.mem.eql(u8, buf[buf.len - k ..], pat[0..k])) {
+                    longest = k;
+                    break;
+                }
+            }
+        }
+        return longest;
+    }
 };
 
 /// Callback interface receiving UTF-8 text deltas during streaming generation.
@@ -150,6 +255,7 @@ pub const Qwen4Session = struct {
     tok: tokenizer.Tokenizer,
     ple: PleSource,
     main_gpu: engine.Engine(main_layout),
+    prefill_gpu: ?engine.Engine(prefill_layout),
     mtp_gpu: ?engine.Engine(mtp_layout),
     prev_h_dev: cuda.DevicePtr,
     catchup_graphs: [max_rows]?cuda.GraphExec,
@@ -159,15 +265,16 @@ pub const Qwen4Session = struct {
     vram_used_mib: u64,
     vram_total_mib: u64,
 
-    /// Loads tokenizer, PLE shard 2, backbone weights, and (when enabled and
-    /// `max_rows > 1`) the shared-weight MTP drafter, then pre-captures all
-    /// verify and catch-up CUDA graphs.
+    /// Loads tokenizer, PLE shard 2, backbone weights, optional shared-state
+    /// batched prefill engine, and (when enabled and `max_rows > 1`) the
+    /// shared-weight MTP drafter, then pre-captures all CUDA graphs.
     pub fn init(
         gpa: Allocator,
         io: std.Io,
         config: Config,
         main_images: []const [:0]const u8,
         mtp_images: []const [:0]const u8,
+        prefill_images: ?[]const [:0]const u8,
     ) Error!Qwen4Session {
         var diag: weights.gguf.Diagnostic = .{};
         var header = try weights.gguf.parseFile(gpa, io, .cwd(), config.model_path, &diag);
@@ -232,6 +339,34 @@ pub const Qwen4Session = struct {
             try mtp_gpu.?.run(.phases_graph);
         }
 
+        var prefill_gpu: ?engine.Engine(prefill_layout) = null;
+        errdefer if (prefill_gpu) |*p| p.deinit();
+        if (prefill_images) |imgs| {
+            if (prefill_rows > max_rows) {
+                prefill_gpu = try engine.Engine(prefill_layout).initSharedAll(
+                    main_layout,
+                    imgs,
+                    main_gpu.weights,
+                    main_gpu.state,
+                    .{
+                        .vram_limit = config.vram_limit,
+                        .mega = null,
+                        .sequence = .{ .workers = sms, .lanes = 32 },
+                    },
+                );
+                // Pre-capture full (`prefill_rows`) and half (`prefill_half`) prefill graphs so
+                // arbitrary prompt lengths pay zero graph capture stalls and bound graph memory.
+                try prefill_gpu.?.setRows(prefill_rows);
+                try prefill_gpu.?.reset();
+                try prefill_gpu.?.run(.phases_graph);
+                if (comptime prefill_half > 0) {
+                    try prefill_gpu.?.setRows(prefill_half);
+                    try prefill_gpu.?.reset();
+                    try prefill_gpu.?.run(.phases_graph);
+                }
+            }
+        }
+
         // Pre-capture verify graphs for all row counts `1..max_rows` so the first request pays no capture stall.
         for (1..max_rows + 1) |r| {
             try main_gpu.setRows(@intCast(r));
@@ -239,7 +374,7 @@ pub const Qwen4Session = struct {
             try main_gpu.run(.phases_graph);
         }
 
-        const ple_batch = try gpa.alloc(f32, max_rows * ple_dim);
+        const ple_batch = try gpa.alloc(f32, @max(max_rows, prefill_rows) * ple_dim);
         errdefer gpa.free(ple_batch);
         const history = try gpa.alloc(u32, main_model.limits.max_ctx + max_rows);
         errdefer gpa.free(history);
@@ -257,6 +392,7 @@ pub const Qwen4Session = struct {
             .tok = tok,
             .ple = ple,
             .main_gpu = main_gpu,
+            .prefill_gpu = prefill_gpu,
             .mtp_gpu = mtp_gpu,
             .prev_h_dev = prev_h_dev,
             .catchup_graphs = catchup_graphs,
@@ -281,6 +417,7 @@ pub const Qwen4Session = struct {
             release(cuda.memory.free(self.prev_h_dev));
             self.prev_h_dev = 0;
         }
+        if (self.prefill_gpu) |*p| p.deinit();
         if (self.mtp_gpu) |*mtp| mtp.deinit();
         self.main_gpu.deinit();
         self.ple.deinit(self.gpa, self.io);
@@ -291,6 +428,11 @@ pub const Qwen4Session = struct {
     /// Maximum context length supported by the compiled model.
     pub fn maxContext() u32 {
         return main_model.limits.max_ctx;
+    }
+
+    /// Maximum batched prefill chunk size compiled into `qwen4_prefill`.
+    pub fn prefillRows() u32 {
+        return prefill_rows;
     }
 
     /// Runs prefill + streaming speculative decode for `prompt_ids`, invoking
@@ -319,15 +461,22 @@ pub const Qwen4Session = struct {
 
         const ttft_ns: u64 = @intCast(t_req_start.untilNow(self.io, .awake).toNanoseconds());
         const t_dec_start = std.Io.Timestamp.now(self.io, .awake);
+        const prompt_tps: f64 = if (ttft_ns > 0)
+            @as(f64, @floatFromInt(prompt_ids.len)) / (@as(f64, @floatFromInt(ttft_ns)) / 1e9)
+        else
+            0;
 
         var stats: GenerateStats = .{
             .prompt_tokens = @intCast(prompt_ids.len),
             .ttft_ms = @as(f64, @floatFromInt(ttft_ns)) / 1e6,
+            .prompt_per_second = prompt_tps,
         };
 
         var stream_dec: tokenizer.StreamDecoder = .{};
         var delta_buf: std.ArrayListUnmanaged(u8) = .empty;
         defer delta_buf.deinit(self.gpa);
+        var stop_matcher = StopMatcher.init(opts.stop_sequences);
+        defer stop_matcher.deinit(self.gpa);
 
         var in_thinking = opts.reasoning_effort != .off;
         const max_gen: usize = @min(@as(usize, opts.max_tokens), max_ctx - prompt_ids.len);
@@ -337,13 +486,14 @@ pub const Qwen4Session = struct {
         }
 
         // Emit the first token predicted by prefill.
-        if (try self.handleEmittedToken(cur_tok, &in_thinking, &stream_dec, &delta_buf, sink)) {
+        if (try self.handleEmittedToken(cur_tok, &in_thinking, &stream_dec, &delta_buf, &stop_matcher, sink)) {
+            try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
             stats.finish_reason = .stop;
             return stats;
         }
         stats.completion_tokens = 1;
         if (stats.completion_tokens >= max_gen) {
-            try flushDecoder(&stream_dec, in_thinking, self.gpa, &delta_buf, sink);
+            try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
             stats.finish_reason = .length;
             finalizeDecodeStats(&stats, self.io, t_dec_start);
             return stats;
@@ -351,8 +501,8 @@ pub const Qwen4Session = struct {
 
         const use_mtp = self.mtp_gpu != null and max_rows > 1;
         if (!use_mtp) {
-            try self.decodeSingleRow(prompt_ids.len, &cur_tok, max_gen, &samp, opts.sampling, &in_thinking, &stream_dec, &delta_buf, sink, &stats);
-            try flushDecoder(&stream_dec, in_thinking, self.gpa, &delta_buf, sink);
+            try self.decodeSingleRow(prompt_ids.len, &cur_tok, max_gen, &samp, opts.sampling, &in_thinking, &stream_dec, &delta_buf, &stop_matcher, sink, &stats);
+            try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
             finalizeDecodeStats(&stats, self.io, t_dec_start);
             return stats;
         }
@@ -468,7 +618,7 @@ pub const Qwen4Session = struct {
             for (0..n_accepted) |i| {
                 const accepted_tok = pass_tokens[i + 1];
                 self.history[pos_base + 1 + i] = accepted_tok;
-                if (try self.handleEmittedToken(accepted_tok, &in_thinking, &stream_dec, &delta_buf, sink)) {
+                if (try self.handleEmittedToken(accepted_tok, &in_thinking, &stream_dec, &delta_buf, &stop_matcher, sink)) {
                     stats.finish_reason = .stop;
                     stopped = true;
                     break;
@@ -481,7 +631,7 @@ pub const Qwen4Session = struct {
                 }
             }
             if (!stopped) {
-                if (try self.handleEmittedToken(next_tok, &in_thinking, &stream_dec, &delta_buf, sink)) {
+                if (try self.handleEmittedToken(next_tok, &in_thinking, &stream_dec, &delta_buf, &stop_matcher, sink)) {
                     stats.finish_reason = .stop;
                     stopped = true;
                 } else {
@@ -537,9 +687,48 @@ pub const Qwen4Session = struct {
             }
         }
 
-        try flushDecoder(&stream_dec, in_thinking, self.gpa, &delta_buf, sink);
+        try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
         finalizeDecodeStats(&stats, self.io, t_dec_start);
         return stats;
+    }
+
+    fn runPrefillChunk(
+        self: *Qwen4Session,
+        pf: *engine.Engine(prefill_layout),
+        prompt: []const u32,
+        pos: usize,
+        chunk: u32,
+    ) Error!void {
+        try pf.setRows(chunk);
+        try pf.writeRows("tokens", std.mem.sliceAsBytes(prompt[pos..][0..chunk]));
+        for (0..chunk) |r| {
+            const vals = try self.ple.gather(self.io, prompt, pos + r);
+            @memcpy(self.ple_batch[r * ple_dim ..][0..ple_dim], vals);
+        }
+        try pf.writeRows("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
+        try pf.run(.phases_graph);
+
+        if (self.mtp_gpu) |*mtp| {
+            var sub_pos: u32 = 0;
+            while (sub_pos < chunk) {
+                const sub: u32 = @min(max_rows, chunk - sub_pos);
+                try mtp.setRows(sub);
+                try mtp.writeRows("tokens", std.mem.sliceAsBytes(prompt[pos + sub_pos ..][0..sub]));
+                try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.prev_h_dev, hc_row_bytes, mtp.stream);
+                if (sub > 1) {
+                    try cuda.memory.copyDtoDAsync(
+                        mtp.registerPtr("mtp_h", 1),
+                        pf.registerPtr("res_hc", sub_pos),
+                        (sub - 1) * hc_row_bytes,
+                        mtp.stream,
+                    );
+                }
+                try mtp.runGraph(self.catchup_graphs[sub - 1].?);
+                try cuda.memory.copyDtoDAsync(self.prev_h_dev, pf.registerPtr("res_hc", sub_pos + sub - 1), hc_row_bytes, mtp.stream);
+                try mtp.wait();
+                sub_pos += sub;
+            }
+        }
     }
 
     fn prefill(
@@ -549,6 +738,7 @@ pub const Qwen4Session = struct {
         sampling: sampler.Params,
     ) Error!u32 {
         try self.main_gpu.reset();
+        if (self.prefill_gpu) |*pf| try pf.reset();
         if (self.mtp_gpu) |*mtp| {
             try mtp.reset();
             try cuda.memory.memsetD8(self.prev_h_dev, 0, hc_row_bytes);
@@ -556,6 +746,23 @@ pub const Qwen4Session = struct {
 
         const greedy = sampling.isGreedy();
         var pos: usize = 0;
+
+        // Run large batched chunks on the shared-state `prefill_gpu` engine
+        // (leaving at least 1 final token for `main_gpu` to produce `logits`/`top1`).
+        if (self.prefill_gpu) |*pf| {
+            while (prompt.len - pos > prefill_rows) {
+                try self.runPrefillChunk(pf, prompt, pos, prefill_rows);
+                pos += prefill_rows;
+            }
+            if (comptime prefill_half > 0) {
+                if (prompt.len - pos > prefill_half) {
+                    try self.runPrefillChunk(pf, prompt, pos, prefill_half);
+                    pos += prefill_half;
+                }
+            }
+            if (pos > 0) try self.main_gpu.setPosition(@intCast(pos));
+        }
+
         var last_tok: u32 = 0;
         while (pos < prompt.len) {
             const chunk: u32 = @intCast(@min(@as(usize, max_rows), prompt.len - pos));
@@ -611,6 +818,7 @@ pub const Qwen4Session = struct {
         in_thinking: *bool,
         stream_dec: *tokenizer.StreamDecoder,
         delta_buf: *std.ArrayListUnmanaged(u8),
+        stop_matcher: *StopMatcher,
         sink: ?DeltaSink,
         stats: *GenerateStats,
     ) Error!void {
@@ -640,7 +848,7 @@ pub const Qwen4Session = struct {
             };
             cur_tok.* = next_tok;
 
-            if (try self.handleEmittedToken(next_tok, in_thinking, stream_dec, delta_buf, sink)) {
+            if (try self.handleEmittedToken(next_tok, in_thinking, stream_dec, delta_buf, stop_matcher, sink)) {
                 stats.finish_reason = .stop;
                 break;
             }
@@ -653,37 +861,36 @@ pub const Qwen4Session = struct {
     }
 
     /// Processes one emitted token ID: handles stop tokens, `<think>`/`</think>`
-    /// transitions, and UTF-8 safe delta delivery. Returns `true` on stop token.
+    /// transitions, UTF-8 safe delta delivery, and stop-sequence matching.
+    /// Returns `true` on stop token or matched stop sequence.
     fn handleEmittedToken(
         self: *const Qwen4Session,
         id: u32,
         in_thinking: *bool,
         stream_dec: *tokenizer.StreamDecoder,
         delta_buf: *std.ArrayListUnmanaged(u8),
+        stop_matcher: *StopMatcher,
         sink: ?DeltaSink,
     ) Error!bool {
         if (self.tok.isStopToken(id)) return true;
         if (self.tok.think_start_id) |ts| {
             if (id == ts) {
-                try flushDecoder(stream_dec, in_thinking.*, self.gpa, delta_buf, sink);
+                if (try flushDecoder(stream_dec, in_thinking.*, self.gpa, delta_buf, stop_matcher, sink)) return true;
                 in_thinking.* = true;
                 return false;
             }
         }
         if (self.tok.think_end_id) |te| {
             if (id == te) {
-                try flushDecoder(stream_dec, in_thinking.*, self.gpa, delta_buf, sink);
+                if (try flushDecoder(stream_dec, in_thinking.*, self.gpa, delta_buf, stop_matcher, sink)) return true;
                 in_thinking.* = false;
                 return false;
             }
         }
         delta_buf.clearRetainingCapacity();
         try stream_dec.push(self.tok.tokenBytes(id), self.gpa, delta_buf);
-        if (sink) |s| {
-            const kind: DeltaKind = if (in_thinking.*) .reasoning else .content;
-            try s.emit(kind, delta_buf.items);
-        }
-        return false;
+        const kind: DeltaKind = if (in_thinking.*) .reasoning else .content;
+        return try stop_matcher.push(self.gpa, kind, delta_buf.items, sink);
     }
 };
 
@@ -692,14 +899,25 @@ fn flushDecoder(
     in_thinking: bool,
     gpa: Allocator,
     delta_buf: *std.ArrayListUnmanaged(u8),
+    stop_matcher: *StopMatcher,
     sink: ?DeltaSink,
-) Error!void {
+) Error!bool {
     delta_buf.clearRetainingCapacity();
     try stream_dec.flush(gpa, delta_buf);
-    if (sink) |s| {
-        const kind: DeltaKind = if (in_thinking) .reasoning else .content;
-        try s.emit(kind, delta_buf.items);
-    }
+    const kind: DeltaKind = if (in_thinking) .reasoning else .content;
+    return try stop_matcher.push(gpa, kind, delta_buf.items, sink);
+}
+
+fn flushAll(
+    stream_dec: *tokenizer.StreamDecoder,
+    in_thinking: bool,
+    gpa: Allocator,
+    delta_buf: *std.ArrayListUnmanaged(u8),
+    stop_matcher: *StopMatcher,
+    sink: ?DeltaSink,
+) Error!void {
+    _ = try flushDecoder(stream_dec, in_thinking, gpa, delta_buf, stop_matcher, sink);
+    try stop_matcher.flush(sink);
 }
 
 fn finalizeDecodeStats(stats: *GenerateStats, io: std.Io, t_dec_start: std.Io.Timestamp) void {
@@ -783,4 +1001,70 @@ test "lookupNgramDraft finds most recent matching span" {
     const found = lookupNgramDraft(&history, history.len - 1, 3, 2, &out);
     try std.testing.expectEqual(@as(u32, 2), found);
     try std.testing.expectEqualSlices(u32, &.{ 70, 80 }, out[0..2]);
+}
+
+test "StopMatcher streams immediately, buffers partial prefix, and cuts cleanly on cross-chunk match" {
+    const gpa = std.testing.allocator;
+    const SinkCtx = struct {
+        content: std.ArrayListUnmanaged(u8) = .empty,
+        reasoning: std.ArrayListUnmanaged(u8) = .empty,
+        fn emit(ctx: *anyopaque, kind: DeltaKind, text: []const u8) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (kind) {
+                .content => try self.content.appendSlice(gpa, text),
+                .reasoning => try self.reasoning.appendSlice(gpa, text),
+            }
+        }
+    };
+
+    var out: SinkCtx = .{};
+    defer out.content.deinit(gpa);
+    defer out.reasoning.deinit(gpa);
+    const sink: DeltaSink = .{ .ctx = &out, .emitFn = SinkCtx.emit };
+
+    const stops = [_][]const u8{ "\nUser:", "END" };
+    var matcher = StopMatcher.init(&stops);
+    defer matcher.deinit(gpa);
+
+    // Reasoning channel is never intercepted by content stop sequences.
+    try std.testing.expect(!try matcher.push(gpa, .reasoning, "thinking END here", sink));
+    try std.testing.expectEqualStrings("thinking END here", out.reasoning.items);
+
+    // Normal text emits immediately with zero lag.
+    try std.testing.expect(!try matcher.push(gpa, .content, "Bonjour ", sink));
+    try std.testing.expectEqualStrings("Bonjour ", out.content.items);
+
+    // Partial prefix "\nUs" is held without leaking, then released when it diverges ("\nUsine").
+    try std.testing.expect(!try matcher.push(gpa, .content, "monde\nUs", sink));
+    try std.testing.expectEqualStrings("Bonjour monde", out.content.items);
+    try std.testing.expect(!try matcher.push(gpa, .content, "ine ok\nU", sink));
+    try std.testing.expectEqualStrings("Bonjour monde\nUsine ok", out.content.items);
+
+    // Cross-chunk match "\nU" + "ser: ignored" suppresses the stop sequence and tail.
+    try std.testing.expect(try matcher.push(gpa, .content, "ser: ignored", sink));
+    try matcher.flush(sink);
+    try std.testing.expectEqualStrings("Bonjour monde\nUsine ok", out.content.items);
+}
+
+test "StopMatcher flushes trailing partial prefix on EOS without match" {
+    const gpa = std.testing.allocator;
+    const SinkCtx = struct {
+        buf: std.ArrayListUnmanaged(u8) = .empty,
+        fn emit(ctx: *anyopaque, _: DeltaKind, text: []const u8) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.buf.appendSlice(gpa, text);
+        }
+    };
+    var out: SinkCtx = .{};
+    defer out.buf.deinit(gpa);
+    const sink: DeltaSink = .{ .ctx = &out, .emitFn = SinkCtx.emit };
+
+    const stops = [_][]const u8{"STOP"};
+    var matcher = StopMatcher.init(&stops);
+    defer matcher.deinit(gpa);
+
+    try std.testing.expect(!try matcher.push(gpa, .content, "almost ST", sink));
+    try std.testing.expectEqualStrings("almost ", out.buf.items);
+    try matcher.flush(sink);
+    try std.testing.expectEqualStrings("almost ST", out.buf.items);
 }

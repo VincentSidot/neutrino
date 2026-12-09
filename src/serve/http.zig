@@ -76,6 +76,7 @@ pub const ChatRequest = struct {
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
     seed: ?u64 = null,
+    stop: ?std.json.Value = null,
 };
 
 /// Parsed OpenAI `/v1/completions` request payload.
@@ -88,7 +89,42 @@ pub const CompletionRequest = struct {
     top_k: ?u32 = null,
     stream: ?bool = null,
     seed: ?u64 = null,
+    stop: ?std.json.Value = null,
 };
+
+/// Maximum number of user-supplied stop sequences honored per request.
+const max_stop_sequences: usize = 8;
+
+/// Extracts up to `max_stop_sequences` non-empty UTF-8 stop strings from an
+/// OpenAI `stop` field (either a single JSON string or a JSON array of strings).
+pub fn extractStopSequences(val: ?std.json.Value, out: *[max_stop_sequences][]const u8) []const []const u8 {
+    const v = val orelse return &.{};
+    var count: usize = 0;
+    switch (v) {
+        .string => |s| {
+            if (s.len > 0) {
+                out[0] = s;
+                count = 1;
+            }
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (count >= max_stop_sequences) break;
+                switch (item) {
+                    .string => |s| {
+                        if (s.len > 0) {
+                            out[count] = s;
+                            count += 1;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    }
+    return out[0..count];
+}
 
 /// Starts the blocking HTTP/1.1 server loop and serves requests sequentially
 /// against `sess`.
@@ -147,7 +183,7 @@ fn handleConnection(
         const target_len = @min(raw_target.len, target_buf.len);
         @memcpy(target_buf[0..target_len], raw_target[0..target_len]);
         const full_target = target_buf[0..target_len];
-        const path = if (std.mem.indexOfScalar(u8, full_target, '?')) |q| full_target[0..q] else full_target;
+        const path = if (std.mem.findScalar(u8, full_target, '?')) |q| full_target[0..q] else full_target;
 
         req_seq.* += 1;
         dispatchRequest(gpa, io, sess, config, &req, method, path, req_seq.*) catch |err| {
@@ -178,11 +214,11 @@ fn dispatchRequest(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
-        var buf: [256]u8 = undefined;
+        var buf: [320]u8 = undefined;
         const body = std.fmt.bufPrint(
             &buf,
-            "{{\"status\":\"ok\",\"model\":\"{s}\",\"max_ctx\":{d},\"vram_used_mib\":{d},\"vram_total_mib\":{d}}}\n",
-            .{ model_id, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
+            "{{\"status\":\"ok\",\"model\":\"{s}\",\"max_ctx\":{d},\"prefill_rows\":{d},\"vram_used_mib\":{d},\"vram_total_mib\":{d}}}\n",
+            .{ model_id, session.Qwen4Session.maxContext(), session.Qwen4Session.prefillRows(), sess.vram_used_mib, sess.vram_total_mib },
         ) catch "{\"status\":\"ok\"}\n";
         try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
         return;
@@ -287,6 +323,9 @@ fn handleChatCompletions(
     };
     defer gpa.free(prompt_ids);
 
+    var stop_buf: [max_stop_sequences][]const u8 = undefined;
+    const stop_seqs = extractStopSequences(payload.stop, &stop_buf);
+
     const gen_opts: session.GenerateOptions = .{
         .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 1024,
         .sampling = .{
@@ -296,6 +335,7 @@ fn handleChatCompletions(
             .seed = payload.seed orelse 0,
         },
         .reasoning_effort = effort,
+        .stop_sequences = stop_seqs,
     };
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
@@ -385,6 +425,9 @@ fn handleCompletions(
         return;
     }
 
+    var stop_buf: [max_stop_sequences][]const u8 = undefined;
+    const stop_seqs = extractStopSequences(payload.stop, &stop_buf);
+
     const gen_opts: session.GenerateOptions = .{
         .max_tokens = payload.max_tokens orelse 256,
         .sampling = .{
@@ -394,6 +437,7 @@ fn handleCompletions(
             .seed = payload.seed orelse 0,
         },
         .reasoning_effort = .off,
+        .stop_sequences = stop_seqs,
     };
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
@@ -456,12 +500,13 @@ fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: session.Genera
     else
         0.0;
     std.debug.print(
-        "[#{d}] {s} stream={} prompt={d} gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}\n",
+        "[#{d}] {s} stream={} prompt={d} ({d:.1} tok/s) gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}\n",
         .{
             req_id,
             kind,
             streamed,
             stats.prompt_tokens,
+            stats.prompt_per_second,
             stats.completion_tokens,
             stats.ttft_ms,
             stats.decode_ms,
@@ -523,7 +568,7 @@ const SseChatContext = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
-            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
+            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
             .{
                 self.req_id,
                 self.created,
@@ -532,6 +577,8 @@ const SseChatContext = struct {
                 stats.prompt_tokens,
                 stats.completion_tokens,
                 stats.prompt_tokens + stats.completion_tokens,
+                stats.ttft_ms,
+                stats.prompt_per_second,
                 stats.ttft_ms,
                 stats.decode_ms,
                 stats.tok_per_sec,
@@ -569,8 +616,21 @@ const SseCompletionContext = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
-            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n",
-            .{ self.req_id, self.created, model_id, stats.finish_reason.asStr() },
+            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n\ndata: [DONE]\n\n",
+            .{
+                self.req_id,
+                self.created,
+                model_id,
+                stats.finish_reason.asStr(),
+                stats.prompt_tokens,
+                stats.completion_tokens,
+                stats.prompt_tokens + stats.completion_tokens,
+                stats.ttft_ms,
+                stats.prompt_per_second,
+                stats.ttft_ms,
+                stats.decode_ms,
+                stats.tok_per_sec,
+            },
         );
         try self.bw.writer.writeAll(self.scratch.items);
         try self.bw.flush();
@@ -621,12 +681,14 @@ pub fn formatChatResponse(
     }
     try out.print(
         gpa,
-        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
+        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
         .{
             stats.finish_reason.asStr(),
             stats.prompt_tokens,
             stats.completion_tokens,
             stats.prompt_tokens + stats.completion_tokens,
+            stats.ttft_ms,
+            stats.prompt_per_second,
             stats.ttft_ms,
             stats.decode_ms,
             stats.tok_per_sec,
@@ -653,12 +715,14 @@ pub fn formatCompletionResponse(
     try appendJsonString(gpa, out, text);
     try out.print(
         gpa,
-        ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n",
+        ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n",
         .{
             stats.finish_reason.asStr(),
             stats.prompt_tokens,
             stats.completion_tokens,
             stats.prompt_tokens + stats.completion_tokens,
+            stats.ttft_ms,
+            stats.prompt_per_second,
             stats.ttft_ms,
             stats.decode_ms,
             stats.tok_per_sec,
@@ -722,7 +786,55 @@ test "ChatRequest parses OpenAI payload with unknown fields" {
     try std.testing.expectEqual(tokenizer.ReasoningEffort.low, resolveReasoningEffort(parsed.value, .off));
 }
 
+test "extractStopSequences handles string, array, empty, and null" {
+    const gpa = std.testing.allocator;
+    var stop_buf: [max_stop_sequences][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), extractStopSequences(null, &stop_buf).len);
+
+    const single_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"stop":"###"}
+    ;
+    const single = try std.json.parseFromSlice(ChatRequest, gpa, single_raw, .{ .ignore_unknown_fields = true });
+    defer single.deinit();
+    const s1 = extractStopSequences(single.value.stop, &stop_buf);
+    try std.testing.expectEqual(@as(usize, 1), s1.len);
+    try std.testing.expectEqualStrings("###", s1[0]);
+
+    const arr_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"stop":["","\nUser:","END"]}
+    ;
+    const arr = try std.json.parseFromSlice(ChatRequest, gpa, arr_raw, .{ .ignore_unknown_fields = true });
+    defer arr.deinit();
+    const s2 = extractStopSequences(arr.value.stop, &stop_buf);
+    try std.testing.expectEqual(@as(usize, 2), s2.len);
+    try std.testing.expectEqualStrings("\nUser:", s2[0]);
+    try std.testing.expectEqualStrings("END", s2[1]);
+}
+
+test "formatChatResponse emits prompt_per_second and predicted_per_second timings" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    try formatChatResponse(gpa, &out, 42, 1700000002, "Salut", "plan", .{
+        .prompt_tokens = 256,
+        .completion_tokens = 64,
+        .ttft_ms = 160.0,
+        .prompt_per_second = 1600.0,
+        .decode_ms = 300.0,
+        .tok_per_sec = 213.33,
+        .mtp_accepted = 30,
+        .mtp_drafted = 40,
+        .finish_reason = .stop,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const timings = parsed.value.object.get("timings").?.object;
+    try std.testing.expectApproxEqAbs(@as(f64, 1600.0), timings.get("prompt_per_second").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 160.0), timings.get("prompt_ms").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 213.33), timings.get("predicted_per_second").?.float, 0.01);
+}
+
 test "embedded Web UI HTML is present" {
     try std.testing.expect(std.mem.startsWith(u8, ui_html, "<!doctype html>"));
-    try std.testing.expect(std.mem.indexOf(u8, ui_html, "/v1/chat/completions") != null);
+    try std.testing.expect(std.mem.find(u8, ui_html, "/v1/chat/completions") != null);
 }

@@ -9,6 +9,7 @@ const serve_options = @import("serve_options");
 
 const main_images = @import("main_images").images;
 const mtp_images = @import("mtp_images").images;
+const prefill_images = @import("prefill_images").images;
 
 const Error = error{
     OutOfMemory,
@@ -74,7 +75,7 @@ pub fn main(init: std.process.Init) Error!void {
         .model_path = model_path,
         .ple_mode = ple_mode,
         .enable_mtp = enable_mtp,
-    }, main_images, mtp_images);
+    }, main_images, mtp_images, prefill_images);
     defer sess.deinit();
 
     try serve.http.serve(gpa, io, &sess, .{

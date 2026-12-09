@@ -1493,7 +1493,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             prefillFloatGemm("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw"),
             qsaIdxQNormRope(),
             prim.alone(prim.byWarpSums("qsa_idx_score", max_pools, 4, qsaIdxScoreParts, qsaIdxScoreStore)),
-            prim.alone(each("qsa_idx_select", max_pools, null, qsaIdxSelect)),
+            family.layer.Ops(cfg).qsaIdxSelectRadix(dims),
             prefillGemm("qsa_q", "attn_q", qsa_q_full_rows, width, cur_op, "qsa_q_full"),
             prefillGemm("qsa_k", "attn_k", qsa_kv_width, width, cur_op, "qsa_k_raw"),
             prefillGemm("qsa_v", "attn_v", qsa_kv_width, width, cur_op, "qsa_v"),
@@ -1680,54 +1680,6 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 if (totals[head] > 0.0) total += totals[head];
             }
             b.reg("qsa_idx_scores", token)[pool_idx] = total * idx_scale;
-        }
-
-        fn qsaIdxSelect(b: anytype, token: u32, pool_idx: u32) void {
-            const pos = b.step().pos + token;
-            const n_vis = pos + 1;
-            const n_pools = n_vis / kpool;
-            const sel_cells = b.regInts("qsa_sel_cells", token);
-
-            if (n_pools <= max_top_pools) {
-                if (pool_idx < n_pools) {
-                    const base_cell = pool_idx * kpool;
-                    inline for (0..kpool) |off| {
-                        sel_cells[base_cell + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
-                    }
-                }
-                if (pool_idx == 0) {
-                    var tail_cell = n_pools * kpool;
-                    while (tail_cell < n_vis) : (tail_cell += 1) sel_cells[tail_cell] = tail_cell;
-                    b.regInts("qsa_sel_count", token)[0] = n_vis;
-                }
-                return;
-            }
-
-            if (pool_idx >= n_pools) return;
-            const scores = b.reg("qsa_idx_scores", token);
-            const my_score = scores[pool_idx];
-            var rank: u32 = 0;
-            var other: u32 = 0;
-            while (other < n_pools) : (other += 1) {
-                const os = scores[other];
-                if (os > my_score or (os == my_score and other < pool_idx)) rank += 1;
-            }
-            if (rank < max_top_pools) {
-                const base_cell = pool_idx * kpool;
-                const out_base = rank * kpool;
-                inline for (0..kpool) |off| {
-                    sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
-                }
-            }
-            if (pool_idx == 0) {
-                var out_idx: u32 = max_top_pools * kpool;
-                var tail_cell = n_pools * kpool;
-                while (tail_cell < n_vis) : (tail_cell += 1) {
-                    sel_cells[out_idx] = tail_cell;
-                    out_idx += 1;
-                }
-                b.regInts("qsa_sel_count", token)[0] = out_idx;
-            }
         }
 
         fn qsaQkNormRopeKv() desc.Phase {

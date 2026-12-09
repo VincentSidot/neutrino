@@ -343,11 +343,12 @@ pub const Qwen4Session = struct {
         errdefer if (prefill_gpu) |*p| p.deinit();
         if (prefill_images) |imgs| {
             if (prefill_rows > max_rows) {
-                prefill_gpu = try engine.Engine(prefill_layout).initSharedAll(
+                prefill_gpu = try engine.Engine(prefill_layout).initSharedAllWithHost(
                     main_layout,
                     imgs,
                     main_gpu.weights,
                     main_gpu.state,
+                    main_gpu.host_state_dev,
                     .{
                         .vram_limit = config.vram_limit,
                         .mega = null,

@@ -22,6 +22,8 @@ pub const limits: model.budget.Limits = .{
     .max_ctx = main_model.limits.max_ctx,
     .max_rows = @max(@as(u32, 1), model.desc.prefill_rows),
     .kv_format = main_model.limits.kv_format,
+    .kv_host = main_model.limits.kv_host,
+    .kv_hot_blocks = main_model.limits.kv_hot_blocks,
 };
 
 fn layer(idx: u32, _: u32) model.desc.Block {

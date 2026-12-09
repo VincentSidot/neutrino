@@ -1,7 +1,7 @@
 ---
 id: 9
 title: Two-tier VRAM + pinned host RAM KV cache (250k-1M ctx)
-status: OPEN
+status: CLOSED
 priority: high
 area: kv
 target: lot6-kv
@@ -30,6 +30,8 @@ Build a bit-exact two-tier KV cache (GPU VRAM hot buffer + pinned host RAM backi
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-09 OPEN -> IN_PROGRESS: Implementing O(n) radix QSA selector + bit-exact two-tier VRAM LRU + pinned host RAM KV cache
+- 2026-12-09 IN_PROGRESS -> CLOSED: Bit-exact two-tier VRAM LRU + zero-copy pinned host RAM KV cache + O(n) radix qsa_idx_select verified up to 1,048,576 (1M) ctx on RTX 3090: 100% bit-exact fingerprint 0xc8e95c311558e56e (16/16 top-1, KL=6.145e-5), 21,014 MiB VRAM (<22 GiB) + 10,880 MiB pinned RAM, 108.5 tok/s @ 32k, 80.3 tok/s @ 256k, 66.7 tok/s @ 512k, 45.2 tok/s @ 1M (rows=1). Recorded in docs/models/qwen4-35b-a3b.md and docs/STATE.md.
 
 ## Attachments
 

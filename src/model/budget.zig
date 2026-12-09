@@ -18,6 +18,10 @@ pub const Limits = struct {
     max_rows: u32 = 1,
     /// Element type of the KV caches.
     kv_format: quant.Format = .f16,
+    /// Place `.kv_full` state slots in zero-copy pinned host RAM instead of VRAM.
+    kv_host: bool = false,
+    /// Per-QSA-layer VRAM hot LRU cache size in 4-token blocks (0 = disabled).
+    kv_hot_blocks: u32 = 0,
 };
 
 /// Device memory of a bound model under `Limits`.
@@ -91,7 +95,10 @@ pub fn vram(comptime bound: resolve.Bound, comptime limits: Limits) Vram {
         @setEvalBranchQuota(1_000_000);
         var state: u64 = 0;
         for (bound.visits) |entry| {
-            for (entry.visit.block.state) |slot| state += stateBytes(slot.kind, limits);
+            for (entry.visit.block.state) |slot| {
+                if (limits.kv_host and slot.kind == .kv_full) continue;
+                state += stateBytes(slot.kind, limits);
+            }
         }
         var registers: u64 = 0;
         for (bound.model.registers) |reg| registers += @as(u64, reg.width) * reg.depth * limits.max_rows * @sizeOf(f32);

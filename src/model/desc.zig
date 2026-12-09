@@ -69,6 +69,12 @@ pub const max_ctx_override: u32 = @import("plan_options").max_ctx;
 /// KV cache storage format (`-Dkv-q8-0=true` selects `.q8_0`, default `.f16`).
 pub const kv_format: quant.Format = if (@import("plan_options").kv_q8_0) .q8_0 else .f16;
 
+/// Place `.kv_full` state slots in zero-copy pinned host RAM (`-Dkv-host=true`).
+pub const kv_host: bool = @import("plan_options").kv_host;
+
+/// Per-QSA-layer VRAM hot LRU cache size in 4-token blocks (`-Dkv-hot-blocks=N`).
+pub const kv_hot_blocks: u32 = @import("plan_options").kv_hot_blocks;
+
 /// Optional vocabulary prefix size for the MTP draft LM head (`-Dmtp-draft-vocab`).
 /// Zero selects the model's full vocabulary.
 pub const mtp_draft_vocab: u32 = @import("plan_options").mtp_draft_vocab;

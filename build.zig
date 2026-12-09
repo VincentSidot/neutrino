@@ -74,6 +74,8 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 64)") orelse 32);
     plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse 0);
     plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse false);
+    plan_options.addOption(bool, "kv_host", b.option(bool, "kv-host", "Place full-context KV caches in zero-copy pinned host RAM for 250k-1M context") orelse false);
+    plan_options.addOption(u32, "kv_hot_blocks", b.option(u32, "kv-hot-blocks", "Per-QSA-layer VRAM hot LRU cache size in 4-token blocks when -Dkv-host=true (0 = disabled)") orelse 0);
     plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse 16);
     plan_options.addOption(u32, "mtp_draft_vocab", b.option(u32, "mtp-draft-vocab", "Vocabulary prefix size for the MTP draft LM head (0: full vocab; e.g. 65536 or 98304 for 0-VRAM shortlist)") orelse 0);
     plan_options.addOption(bool, "mtp_head_q4k", b.option(bool, "mtp-head-q4k", "Requantize the MTP draft LM head from Q6_K to full-vocab SoA Q4_K (~273 MiB extra VRAM, zero language bias)") orelse false);
@@ -518,6 +520,26 @@ pub fn build(b: *std.Build) void {
         const prefill_run = b.addRunArtifact(prefill_test);
         prefill_run.has_side_effects = true;
         b.step("test-qwen4-prefill", "Verify and benchmark Qwen4 batched prefill (GPU)").dependOn(&prefill_run.step);
+
+        const kv2tier_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_kv2tier.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "runtime", .module = runtime.module(b, &cache) },
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "weights", .module = weights_mod },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "models", .module = models.module(b, &cache) },
+            },
+        });
+        kv2tier_mod.addOptions("ref_options", ref_options);
+        kv2tier_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        const kv2tier_test = b.addTest(.{ .name = "qwen4-kv2tier", .root_module = kv2tier_mod });
+        const kv2tier_run = b.addRunArtifact(kv2tier_test);
+        kv2tier_run.has_side_effects = true;
+        b.step("test-qwen4-kv2tier", "Verify 2-tier KV bit-exactness and benchmark 256k-1M decode (GPU)").dependOn(&kv2tier_run.step);
 
         const tok_q4_mod = b.createModule(.{
             .root_source_file = b.path("tests/tokenizer_qwen4.zig"),

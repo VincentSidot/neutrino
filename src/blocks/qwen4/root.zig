@@ -6,6 +6,7 @@
 //! `src/models/delta-net-base.cpp`, `ggml/src/ggml-cpu/ops.cpp`) and checked
 //! against the downloaded Unsloth `UD-IQ4_XS` GGUF header.
 
+const std = @import("std");
 const quant = @import("quant");
 const model = @import("model");
 const desc = model.desc;
@@ -107,6 +108,9 @@ pub const LayerConfig = struct {
     is_prefill: bool = false,
     /// Storage format of QSA KV cache (`.f16` default, `.q8_0` for 8-bit KV + int8 pooled indexer keys).
     kv_format: quant.Format = .f16,
+    /// Per-QSA-layer VRAM hot LRU cache size in 4-token blocks (0 = disabled;
+    /// requires `.q8_0` and power-of-2 >= 64).
+    kv_hot_blocks: u32 = 0,
 
     /// Effective state ring depth for `ssm_state`, `ssm_conv`, and `ple_conv`.
     pub fn stateRows(self: LayerConfig) u32 {
@@ -275,7 +279,7 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.stateRows()) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
         };
 
-        const qsa_state: []const desc.StateSlot = &.{
+        const qsa_base_state: []const desc.StateSlot = &.{
             .{ .field = "kv", .kind = .{ .kv_full = .{ .heads = dims.n_kv_head, .head_dim = dims.head_dim } } },
             // Raw indexer keys live in a tiny rollback-safe ring (`idxRawRing` slots,
             // 8 KiB fixed); pooled keys store `max_ctx / compress_ratio` blocks in
@@ -290,6 +294,24 @@ pub fn Layer(comptime cfg: LayerConfig) type {
                         @as(u64, max_pools) * dims.indexer_dim;
                     break :blk @as(u64, raw_ring) * dims.indexer_dim + pool_elems;
                 },
+            } } },
+        };
+
+        const qsa_hot_enabled = (!cfg.is_prefill) and (cfg.kv_hot_blocks > 0);
+        const qsa_state: []const desc.StateSlot = if (!qsa_hot_enabled) qsa_base_state else qsa_base_state ++ &[_]desc.StateSlot{
+            // 2-tier VRAM hot LRU cache for completed 4-token `q8_0` QSA blocks.
+            .{ .field = "kv_hot", .kind = .{ .recurrent = .{
+                .elems = blk: {
+                    std.debug.assert(cfg.kv_format == .q8_0);
+                    std.debug.assert(cfg.kv_hot_blocks >= 64 and std.math.isPowerOfTwo(cfg.kv_hot_blocks));
+                    const pos_bytes = 2 * @as(u64, dims.n_kv_head) * quant.Format.q8_0.bytesFor(dims.head_dim);
+                    break :blk @as(u64, cfg.kv_hot_blocks) * dims.compress_ratio * (pos_bytes / @sizeOf(f32));
+                },
+            } } },
+            // Per-set 4-way LRU metadata (14 u32 words/set: tags[4], stamp[4],
+            // last_pos[4], clock, lock). Zeroed on `Engine.reset()`.
+            .{ .field = "kv_hot_meta", .kind = .{ .recurrent = .{
+                .elems = @as(u64, cfg.kv_hot_blocks / 4) * 14,
             } } },
         };
     };

@@ -49,6 +49,8 @@ pub const limits: model.budget.Limits = .{
     .max_ctx = if (model.desc.max_ctx_override > 0) model.desc.max_ctx_override else 4096,
     .max_rows = model.desc.max_rows,
     .kv_format = model.desc.kv_format,
+    .kv_host = model.desc.kv_host,
+    .kv_hot_blocks = model.desc.kv_hot_blocks,
 };
 
 /// Logit KL ceiling against `llama.cpp` CUDA (`llama.cpp` CPU vs CUDA itself
@@ -70,6 +72,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
         .max_ctx = limits.max_ctx,
         .max_rows = limits.max_rows,
         .kv_format = limits.kv_format,
+        .kv_hot_blocks = limits.kv_hot_blocks,
     }));
 }
 

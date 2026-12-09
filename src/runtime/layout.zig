@@ -111,14 +111,24 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
         const state_width = @max(1, most_state);
         var state_table: [bound.visits.len][state_width]u64 = @splat(@splat(0));
+        var state_host_flags: [bound.visits.len][state_width]bool = @splat(@splat(false));
         var state_total: u64 = 0;
+        var host_state_total: u64 = 0;
         for (bound.visits, 0..) |entry, idx| {
             for (entry.visit.block.state, 0..) |slot, slot_idx| {
-                state_table[idx][slot_idx] = state_total;
-                state_total = std.mem.alignForward(u64, state_total + model.budget.stateBytes(slot.kind, limits), buffer_align);
+                const slot_bytes = model.budget.stateBytes(slot.kind, limits);
+                if (limits.kv_host and slot.kind == .kv_full) {
+                    state_table[idx][slot_idx] = host_state_total;
+                    state_host_flags[idx][slot_idx] = true;
+                    host_state_total = std.mem.alignForward(u64, host_state_total + slot_bytes, buffer_align);
+                } else {
+                    state_table[idx][slot_idx] = state_total;
+                    state_total = std.mem.alignForward(u64, state_total + slot_bytes, buffer_align);
+                }
             }
         }
         const state_offsets = state_table;
+        const state_is_host = state_host_flags;
 
         const prefix = symbolPrefix(bound.model.name);
         // First kernel of each (variant, list); `no_kernels` when the block
@@ -180,6 +190,8 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             pub const placements = bound.placements;
             /// Bytes of the state arena.
             pub const state_bytes = @max(buffer_align, state_total);
+            /// Bytes of the zero-copy pinned host-RAM state arena (`0` when `kv_host` is false).
+            pub const host_state_bytes: u64 = if (host_state_total == 0) 0 else std.mem.alignForward(u64, host_state_total, buffer_align);
             /// Bytes of the register arena.
             pub const registers_bytes = @max(buffer_align, reg_bytes);
             /// Bytes of device memory the model needs, weights included.
@@ -327,9 +339,14 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             }
 
             /// Writes the visit table for arenas at the given addresses. The
-            /// same code fills a table of device addresses for the GPU and of
-            /// host addresses for the CPU twin.
+            /// Fills the visit table. Device-only convenience wrapper around `fillWithHost`.
             pub fn fill(table: *[visit_count]Visit, weights_base: u64, state_base: u64) void {
+                fillWithHost(table, weights_base, state_base, 0);
+            }
+
+            /// Fills the visit table, resolving `.kv_full` slots against `host_state_base`
+            /// when `sized_for.kv_host` is enabled.
+            pub fn fillWithHost(table: *[visit_count]Visit, weights_base: u64, state_base: u64, host_state_base: u64) void {
                 @setEvalBranchQuota(1_000_000);
                 inline for (bound.visits, 0..) |entry, idx| {
                     var visit: Visit = std.mem.zeroes(Visit);
@@ -347,16 +364,22 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                         }
                     }
                     inline for (0..entry.visit.block.state.len) |state_idx| {
-                        visit.state[state_idx] = state_base + state_offsets[idx][state_idx];
+                        const base = if (comptime state_is_host[idx][state_idx]) host_state_base else state_base;
+                        visit.state[state_idx] = base + state_offsets[idx][state_idx];
                     }
                     table[idx] = visit;
                 }
             }
 
             /// Like `fill`, resolving tensors marked `shared` against
-            /// `SharedLayout.placements` at `shared_weights_base`. Verified at
-            /// comptime: name, format and shape must match.
+            /// `SharedLayout.placements` at `shared_weights_base`.
             pub fn fillShared(comptime SharedLayout: type, table: *[visit_count]Visit, weights_base: u64, shared_weights_base: u64, state_base: u64) void {
+                fillSharedWithHost(SharedLayout, table, weights_base, shared_weights_base, state_base, 0);
+            }
+
+            /// Like `fillShared`, also resolving host-resident `.kv_full` slots
+            /// against `host_state_base`.
+            pub fn fillSharedWithHost(comptime SharedLayout: type, table: *[visit_count]Visit, weights_base: u64, shared_weights_base: u64, state_base: u64, host_state_base: u64) void {
                 @setEvalBranchQuota(10_000_000);
                 inline for (bound.visits, 0..) |entry, idx| {
                     var visit: Visit = std.mem.zeroes(Visit);
@@ -378,33 +401,49 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                         }
                     }
                     inline for (0..entry.visit.block.state.len) |state_idx| {
-                        visit.state[state_idx] = state_base + state_offsets[idx][state_idx];
+                        const base = if (comptime state_is_host[idx][state_idx]) host_state_base else state_base;
+                        visit.state[state_idx] = base + state_offsets[idx][state_idx];
                     }
                     table[idx] = visit;
                 }
             }
 
-            /// Returns the byte offset of state slot `(layer, field)` inside
-            /// this layout's state arena. Used by `fillSharedAll` to alias a
-            /// companion engine (e.g. batched prefill) onto the parent's live
-            /// KV/recurrent state with zero duplication.
-            pub fn findStateOffset(comptime layer: ?u32, comptime field: []const u8) u64 {
+            /// Location of a state slot inside this layout's VRAM or pinned host arena.
+            pub const StateLoc = struct {
+                offset: u64,
+                is_host: bool,
+            };
+
+            /// Returns the byte offset and arena flag of state slot `(layer, field)`.
+            pub fn findStateLoc(comptime layer: ?u32, comptime field: []const u8) StateLoc {
                 @setEvalBranchQuota(10_000_000);
                 for (bound.visits, 0..) |entry, idx| {
                     if (entry.visit.layer == layer) {
                         for (entry.visit.block.state, 0..) |slot, slot_idx| {
-                            if (std.mem.eql(u8, slot.field, field)) return state_offsets[idx][slot_idx];
+                            if (std.mem.eql(u8, slot.field, field)) {
+                                return .{ .offset = state_offsets[idx][slot_idx], .is_host = state_is_host[idx][slot_idx] };
+                            }
                         }
                     }
                 }
                 @compileError("shared state slot '" ++ field ++ "' not found in parent layout");
             }
 
-            /// Like `fillShared`, resolving every tensor against `SharedLayout`
-            /// weights AND every state slot `(layer, field)` against
-            /// `SharedLayout` state (`shared_state_base`), allocating neither
-            /// weights nor state for this companion engine.
+            /// Returns the byte offset of state slot `(layer, field)` inside
+            /// this layout's state arena.
+            pub fn findStateOffset(comptime layer: ?u32, comptime field: []const u8) u64 {
+                return findStateLoc(layer, field).offset;
+            }
+
+            /// Like `fillShared`, resolving every tensor and state slot against
+            /// `SharedLayout` (`shared_state_base` + optional `shared_host_state_base`).
             pub fn fillSharedAll(comptime SharedLayout: type, table: *[visit_count]Visit, shared_weights_base: u64, shared_state_base: u64) void {
+                fillSharedAllWithHost(SharedLayout, table, shared_weights_base, shared_state_base, 0);
+            }
+
+            /// Like `fillSharedAll`, also resolving host-resident `.kv_full` slots
+            /// against `shared_host_state_base`.
+            pub fn fillSharedAllWithHost(comptime SharedLayout: type, table: *[visit_count]Visit, shared_weights_base: u64, shared_state_base: u64, shared_host_state_base: u64) void {
                 @setEvalBranchQuota(20_000_000);
                 inline for (bound.visits, 0..) |entry, idx| {
                     var visit: Visit = std.mem.zeroes(Visit);
@@ -422,8 +461,9 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                         }
                     }
                     inline for (entry.visit.block.state, 0..) |state_slot, state_idx| {
-                        const off = comptime SharedLayout.findStateOffset(entry.visit.layer, state_slot.field);
-                        visit.state[state_idx] = shared_state_base + off;
+                        const loc = comptime SharedLayout.findStateLoc(entry.visit.layer, state_slot.field);
+                        const base = if (comptime loc.is_host) shared_host_state_base else shared_state_base;
+                        visit.state[state_idx] = base + loc.offset;
                     }
                     table[idx] = visit;
                 }

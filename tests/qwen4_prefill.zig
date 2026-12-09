@@ -312,11 +312,12 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
     };
     defer mtp_gpu.deinit();
 
-    var prefill_gpu = try engine.Engine(prefill_layout).initSharedAll(
+    var prefill_gpu = try engine.Engine(prefill_layout).initSharedAllWithHost(
         main_layout,
         prefill_images,
         main_gpu.weights,
         main_gpu.state,
+        main_gpu.host_state_dev,
         .{
             .vram_limit = vram_limit,
             .mega = null,

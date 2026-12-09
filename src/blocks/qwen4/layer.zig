@@ -119,6 +119,7 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
         .{ .name = "qsa_sel_count", .width = 1 },
         .{ .name = "qsa_idx_scores", .width = max_ctx / dims.compress_ratio },
         .{ .name = "qsa_sel_cells", .width = dims.indexer_top_k + dims.compress_ratio - 1 },
+        .{ .name = "qsa_sel_slots", .width = dims.indexer_top_k / dims.compress_ratio },
         .{ .name = "qsa_scores", .width = dims.n_head * (dims.indexer_top_k + dims.compress_ratio - 1) },
         .{ .name = "qsa_bmax", .width = dims.n_head * ((dims.indexer_top_k + dims.compress_ratio - 1 + 63) / 64) },
         .{ .name = "qsa_stat", .width = 2 * dims.n_head },
@@ -1238,6 +1239,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const qsa_flash_splits = 32;
     const KvElem = f16;
     const kv_q8: bool = (cfg.kv_format == .q8_0);
+    const kv_hot_enabled: bool = (!cfg.is_prefill) and (cfg.kv_hot_blocks > 0);
+    const kv_hot_sets: u32 = if (kv_hot_enabled) cfg.kv_hot_blocks / 4 else 1;
     const idx_raw_ring: u32 = family.idxRawRing(kpool, cfg.max_rows);
     const idx_raw_mask: u32 = idx_raw_ring - 1;
     const idx_pool_offset_f32: u64 = @as(u64, idx_raw_ring) * idx_dim;
@@ -1247,6 +1250,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const q8_subs_per_head: u32 = qsa_head_dim / q8_sub_elems;
     const q8_head_bytes: usize = qsa_head_dim + q8_subs_per_head * @sizeOf(f16);
     const q8_pos_bytes: u64 = 2 * @as(u64, qsa_n_kv) * q8_head_bytes;
+    const kv_hot_block_bytes: u64 = @as(u64, kpool) * q8_pos_bytes;
     const inv_freqs: [rope_half]f32 = comptime blk: {
         @setEvalBranchQuota(100_000);
         var table: [rope_half]f32 = undefined;
@@ -1333,7 +1337,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             byWarp("qsa_idx_q_sq", idx_heads, null, qsaIdxQSqPart, qsaIdxQSqStore),
             each("indexer_q", idx_heads * (idx_dim - rope_half), tap("qsa_idx_q"), qsaIdxQNormRopeItem),
             prim.alone(prim.byWarpSums("qsa_idx_score", max_pools, 4, qsaIdxScoreParts, qsaIdxScoreStore)),
-            each("qsa_idx_select", max_pools, null, qsaIdxSelect),
+            qsaIdxSelectRadix(dims),
             // Q/K/V projections, head RMSNorm, IMRoPE, KV store.
             quantise("qsa_cur_quant", "cur", 0, width, cur_op, 0),
             withTap(gemv("Qcur_full", "attn_q", qsa_q_full_rows, width, cur_op, 0, "qsa_q_full", cfg.max_rows), tap("qsa_q_full")),
@@ -1369,13 +1373,16 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op, cfg.max_rows),
         };
 
-        const qsa_fused_phases: []const desc.Phase = &.{
+        const qsa_fused_pre_select: []const desc.Phase = &.{
             prim.alone(floatGemv("indexer_k_raw", "indexer_k_proj", idx_dim, width, "cur", 0, "qsa_idx_k_raw", null)),
             qsaIdxKStoreWarp(),
             prim.alone(prim.floatGemvShared("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw", null, cfg.max_rows)),
             qsaIdxQNormRope(),
             prim.alone(prim.byWarpSums("qsa_idx_score", max_pools, 4, qsaIdxScoreParts, qsaIdxScoreStore)),
-            each("qsa_idx_select", max_pools, null, qsaIdxSelect),
+            qsaIdxSelectRadix(dims),
+        };
+        const qsa_kv_fill_phases: []const desc.Phase = if (kv_hot_enabled) &.{qsaKvFill()} else &.{};
+        const qsa_fused_post_select: []const desc.Phase = &.{
             prim.gemvSet("qsa_qkv", &.{
                 .{ .field = "attn_q", .rows = qsa_q_full_rows, .entry = 0, .out = "qsa_q_full" },
                 .{ .field = "attn_k", .rows = qsa_kv_width, .entry = 0, .out = "qsa_k_raw" },
@@ -1386,6 +1393,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             qsaFlashReduce(),
             splitK2Q8Gemv("attn_output", "attn_output", width, qsa_q_width, qsa_op, cfg.max_rows),
         };
+        const qsa_fused_phases: []const desc.Phase = qsa_fused_pre_select ++ qsa_kv_fill_phases ++ qsa_fused_post_select;
 
         const moe_fused_phases: []const desc.Phase = &.{
             routerAndShexpPhase(),
@@ -1861,56 +1869,260 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// order on `(score, -pool_idx)`): each winning pool writes its 4 KV
         /// cell indices directly to `qsa_sel_cells[rank * 4 ..]` with zero
         /// contention or serial scan.
-        fn qsaIdxSelect(b: anytype, token: u32, pool_idx: u32) void {
-            const pos = b.step().pos + token;
-            const n_vis = pos + 1;
-            const n_pools = n_vis / kpool;
-            const sel_cells = b.regInts("qsa_sel_cells", token);
+        /// O(n_pools) bit-exact IEEE-754 radix top-512 pool selector (1 CTA x 256
+        /// threads per token row, 12.4 KiB SMEM). Handles arbitrary context lengths
+        /// up to 1M+ tokens (`n_pools <= 262,144`) in linear time with exact
+        /// `(score desc, pool_idx asc)` rank order matching the O(n^2) reference.
+        pub fn qsaIdxSelectRadix(comptime d: family.Dims) desc.Phase {
+            const kpool_c: u32 = d.compress_ratio;
+            const top_k_c: u32 = d.indexer_top_k;
+            const max_top_c: u32 = top_k_c / kpool_c; // 512
+            const lanes: u32 = 256;
+            const hist_bins: u32 = 2048;
+            const hist_off: usize = 0;
+            const ids_off: usize = hist_bins * @sizeOf(u32);
+            const keys_off: usize = ids_off + max_top_c * @sizeOf(u32);
+            const meta_off: usize = keys_off + max_top_c * @sizeOf(u32);
+            const total_smem: usize = meta_off + 16 * @sizeOf(u32);
+            comptime std.debug.assert(max_top_c == 512 and lanes == 256);
 
-            if (n_pools <= max_top_pools) {
-                if (pool_idx < n_pools) {
-                    const base_cell = pool_idx * kpool;
-                    inline for (0..kpool) |off| {
-                        sel_cells[base_cell + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * lanes;
+                }
+
+                inline fn floatKey(raw: f32) u32 {
+                    const v: f32 = if (raw == 0.0) 0.0 else raw;
+                    const u: u32 = @bitCast(v);
+                    return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
+                }
+
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const token = item / lanes;
+                    const pos = b.step().pos + token;
+                    const n_vis = pos + 1;
+                    const n_pools = n_vis / kpool_c;
+                    const sel_cells = b.regInts("qsa_sel_cells", token);
+
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const tid = x.lane;
+                        if (n_pools <= max_top_c) {
+                            var cell = tid;
+                            while (cell < n_vis) : (cell += lanes) {
+                                sel_cells[cell] = cell;
+                            }
+                            if (tid == 0) b.regInts("qsa_sel_count", token)[0] = n_vis;
+                            return;
+                        }
+
+                        const scores = b.reg("qsa_idx_scores", token);
+                        const hist: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + hist_off));
+                        const top_ids: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + ids_off));
+                        const top_keys: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + keys_off));
+                        const meta: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + meta_off));
+
+                        // Pass 1: 11-bit MSB histogram [31:21].
+                        var bi = tid;
+                        while (bi < hist_bins) : (bi += lanes) hist[bi] = 0;
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                        var p = tid;
+                        while (p < n_pools) : (p += lanes) {
+                            const k = floatKey(scores[p]);
+                            _ = @atomicRmw(u32, &hist[k >> 21], .Add, 1, .monotonic);
+                        }
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                        if (tid == 0) {
+                            var acc: u32 = 0;
+                            var b0: u32 = hist_bins - 1;
+                            while (true) {
+                                const cnt = hist[b0];
+                                if (acc + cnt >= max_top_c) {
+                                    meta[0] = b0; // thresh_b0
+                                    meta[1] = acc; // gt0
+                                    break;
+                                }
+                                acc += cnt;
+                                if (b0 == 0) break;
+                                b0 -= 1;
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+                        const thresh_b0 = meta[0];
+                        const gt0 = meta[1];
+
+                        // Pass 2: middle 11-bit histogram [20:10] within thresh_b0.
+                        bi = tid;
+                        while (bi < hist_bins) : (bi += lanes) hist[bi] = 0;
+                        asm volatile ("bar.sync 0;");
+
+                        p = tid;
+                        while (p < n_pools) : (p += lanes) {
+                            const k = floatKey(scores[p]);
+                            if ((k >> 21) == thresh_b0) {
+                                _ = @atomicRmw(u32, &hist[(k >> 10) & 0x7FF], .Add, 1, .monotonic);
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+
+                        if (tid == 0) {
+                            var acc: u32 = gt0;
+                            var b1: u32 = hist_bins - 1;
+                            while (true) {
+                                const cnt = hist[b1];
+                                if (acc + cnt >= max_top_c) {
+                                    meta[2] = b1; // thresh_b1
+                                    meta[3] = acc; // gt1
+                                    break;
+                                }
+                                acc += cnt;
+                                if (b1 == 0) break;
+                                b1 -= 1;
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+                        const thresh_b1 = meta[2];
+                        const gt1 = meta[3];
+                        const hi22 = (thresh_b0 << 11) | thresh_b1;
+
+                        // Pass 3: low 10-bit histogram [9:0] within hi22.
+                        bi = tid;
+                        while (bi < 1024) : (bi += lanes) hist[bi] = 0;
+                        asm volatile ("bar.sync 0;");
+
+                        p = tid;
+                        while (p < n_pools) : (p += lanes) {
+                            const k = floatKey(scores[p]);
+                            if ((k >> 10) == hi22) {
+                                _ = @atomicRmw(u32, &hist[k & 0x3FF], .Add, 1, .monotonic);
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+
+                        if (tid == 0) {
+                            var acc: u32 = gt1;
+                            var b2: u32 = 1023;
+                            while (true) {
+                                const cnt = hist[b2];
+                                if (acc + cnt >= max_top_c) {
+                                    meta[4] = (hi22 << 10) | b2; // thresh_key
+                                    meta[5] = max_top_c - acc; // need_eq
+                                    meta[6] = cnt; // eq_total
+                                    meta[7] = 0; // write_idx
+                                    break;
+                                }
+                                acc += cnt;
+                                if (b2 == 0) break;
+                                b2 -= 1;
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+                        const thresh_key = meta[4];
+                        const need_eq = meta[5];
+                        const eq_total = meta[6];
+                        const take_all_eq = (eq_total == need_eq);
+
+                        // Pass 4: collect the exact 512 winning pools into SMEM.
+                        p = tid;
+                        while (p < n_pools) : (p += lanes) {
+                            const k = floatKey(scores[p]);
+                            if (k > thresh_key or (take_all_eq and k == thresh_key)) {
+                                const slot = @atomicRmw(u32, &meta[7], .Add, 1, .monotonic);
+                                top_ids[slot] = p;
+                                top_keys[slot] = k;
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+
+                        if (!take_all_eq and tid == 0) {
+                            var rem_eq = need_eq;
+                            var w_idx = meta[7];
+                            var q: u32 = 0;
+                            while (q < n_pools and rem_eq > 0) : (q += 1) {
+                                const k = floatKey(scores[q]);
+                                if (k == thresh_key) {
+                                    top_ids[w_idx] = q;
+                                    top_keys[w_idx] = k;
+                                    w_idx += 1;
+                                    rem_eq -= 1;
+                                }
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+
+                        // Pass 5: exact rank-sort of the 512 winners in SMEM -> write sel_cells.
+                        inline for (0..2) |half| {
+                            const i = tid + @as(u32, half) * lanes;
+                            const my_k = top_keys[i];
+                            const my_id = top_ids[i];
+                            var rank: u32 = 0;
+                            var j: u32 = 0;
+                            while (j < max_top_c) : (j += 1) {
+                                const ok = top_keys[j];
+                                if (ok > my_k or (ok == my_k and top_ids[j] < my_id)) {
+                                    rank += 1;
+                                }
+                            }
+                            const base_cell = my_id * kpool_c;
+                            const out_base = rank * kpool_c;
+                            inline for (0..kpool_c) |off| {
+                                sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                            }
+                        }
+                        if (tid == 0) {
+                            var out_idx: u32 = max_top_c * kpool_c;
+                            var tail_cell = n_pools * kpool_c;
+                            while (tail_cell < n_vis) : (tail_cell += 1) {
+                                sel_cells[out_idx] = tail_cell;
+                                out_idx += 1;
+                            }
+                            b.regInts("qsa_sel_count", token)[0] = out_idx;
+                        }
+                    } else {
+                        // CPU twin: execute once per token row.
+                        if (item % lanes != 0) return;
+                        if (n_pools <= max_top_c) {
+                            for (0..n_vis) |cell| sel_cells[cell] = @intCast(cell);
+                            b.regInts("qsa_sel_count", token)[0] = n_vis;
+                            return;
+                        }
+                        const scores = b.reg("qsa_idx_scores", token);
+                        for (0..n_pools) |pi| {
+                            const pool_idx: u32 = @intCast(pi);
+                            const my_score = scores[pool_idx];
+                            var rank: u32 = 0;
+                            for (0..n_pools) |oi| {
+                                const other: u32 = @intCast(oi);
+                                const os = scores[other];
+                                if (os > my_score or (os == my_score and other < pool_idx)) rank += 1;
+                            }
+                            if (rank < max_top_c) {
+                                const base_cell = pool_idx * kpool_c;
+                                const out_base = rank * kpool_c;
+                                inline for (0..kpool_c) |off| {
+                                    sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                                }
+                            }
+                        }
+                        var out_idx: u32 = max_top_c * kpool_c;
+                        var tail_cell = n_pools * kpool_c;
+                        while (tail_cell < n_vis) : (tail_cell += 1) {
+                            sel_cells[out_idx] = tail_cell;
+                            out_idx += 1;
+                        }
+                        b.regInts("qsa_sel_count", token)[0] = out_idx;
                     }
                 }
-                if (pool_idx == 0) {
-                    var tail_cell = n_pools * kpool;
-                    while (tail_cell < n_vis) : (tail_cell += 1) {
-                        sel_cells[tail_cell] = tail_cell;
-                    }
-                    b.regInts("qsa_sel_count", token)[0] = n_vis;
-                }
-                return;
-            }
-
-            if (pool_idx >= n_pools) return;
-            const scores = b.reg("qsa_idx_scores", token);
-            const my_score = scores[pool_idx];
-            var rank: u32 = 0;
-            var other: u32 = 0;
-            while (other < n_pools) : (other += 1) {
-                const os = scores[other];
-                if (os > my_score or (os == my_score and other < pool_idx)) {
-                    rank += 1;
-                }
-            }
-            if (rank < max_top_pools) {
-                const base_cell = pool_idx * kpool;
-                const out_base = rank * kpool;
-                inline for (0..kpool) |off| {
-                    sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
-                }
-            }
-            if (pool_idx == 0) {
-                var out_idx: u32 = max_top_pools * kpool;
-                var tail_cell = n_pools * kpool;
-                while (tail_cell < n_vis) : (tail_cell += 1) {
-                    sel_cells[out_idx] = tail_cell;
-                    out_idx += 1;
-                }
-                b.regInts("qsa_sel_count", token)[0] = out_idx;
-            }
+            };
+            return .{
+                .name = "qsa_idx_select",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = total_smem,
+                .own_grid = true,
+            };
         }
 
         fn qsaSplitGate(b: anytype, token: u32, idx: u32) void {
@@ -2059,6 +2271,154 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return @exp2(val);
         }
 
+        /// GPU-resident 4-way set-associative LRU hot-block fill kernel for
+        /// two-tier VRAM + pinned host RAM KV (`kv_hot_blocks > 0`, `q8_0`).
+        ///
+        /// 1 warp per selected pool (`512` warps/row):
+        /// - Checks `kv_hot_meta` in VRAM via non-blocking per-set `cmpxchg`
+        ///   (zero spinlocks, zero deadlock risk).
+        /// - On hit: bumps LRU stamp, records VRAM slot in `qsa_sel_slots[rank]`.
+        /// - On miss: cooperatively copies the 4-token `q8_0` block (4,352 B =
+        ///   272 x 16B `LDG.128`/`STG.128`) from zero-copy pinned host RAM `kv`
+        ///   into the LRU victim slot in VRAM `kv_hot`, never evicting any slot
+        ///   touched in the current step (safe for multi-row `rows = 1..3`).
+        /// - Only caches immutable completed pools strictly before the MTP
+        ///   rollback window (`pool_idx + 2 <= n_pools`); uncached blocks set
+        ///   `qsa_sel_slots[rank] = 0xFFFF_FFFF` so `qsa_flash_split` falls
+        ///   back to zero-copy `kv` (100% bit-exact in all cases).
+        fn qsaKvFill() desc.Phase {
+            const lanes: u32 = quant.float.row_lanes; // 32
+            const vec_chunks: u32 = @intCast(kv_hot_block_bytes / 16); // 272
+            comptime std.debug.assert(kv_hot_block_bytes % 16 == 0);
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * max_top_pools * lanes;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const warp_id = item / lanes;
+                    const token = warp_id / max_top_pools;
+                    const rank = warp_id % max_top_pools;
+                    const sel_slots = b.regInts("qsa_sel_slots", token);
+                    const n_sel = b.regInts("qsa_sel_count", token)[0];
+                    const pos = b.step().pos + token;
+                    const n_pools = (pos + 1) / kpool;
+                    const step_stamp: u32 = b.step().pos + 1;
+
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const lane = x.lane;
+                        if (rank * kpool >= n_sel) {
+                            if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
+                            return;
+                        }
+                        const cell = b.regInts("qsa_sel_cells", token)[rank * kpool];
+                        const pool_idx = cell / kpool;
+                        if (pool_idx + 2 > n_pools) {
+                            if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
+                            return;
+                        }
+                        const tag: u32 = pool_idx + 1;
+                        const set: u32 = (pool_idx ^ (pool_idx >> 9)) & (kv_hot_sets - 1);
+                        const set_meta = b.stateAs(u32, "kv_hot_meta") + @as(u64, set) * 14;
+
+                        var action: u32 = 0;
+                        if (lane == 0) {
+                            const acquired = (@cmpxchgStrong(u32, &set_meta[13], 0, 1, .acquire, .monotonic) == null);
+                            if (!acquired) {
+                                sel_slots[rank] = 0xFFFF_FFFF;
+                            } else {
+                                var hit_way: u32 = 4;
+                                inline for (0..4) |w| {
+                                    if (set_meta[w] == tag) hit_way = @intCast(w);
+                                }
+                                if (hit_way < 4) {
+                                    const clk = set_meta[12] + 1;
+                                    set_meta[12] = clk;
+                                    set_meta[4 + hit_way] = clk;
+                                    set_meta[8 + hit_way] = step_stamp;
+                                    @atomicStore(u32, &set_meta[13], 0, .release);
+                                    sel_slots[rank] = set * 4 + hit_way;
+                                } else {
+                                    var victim_way: u32 = 4;
+                                    var best_stamp: u32 = 0xFFFF_FFFF;
+                                    inline for (0..4) |w| {
+                                        if (set_meta[8 + w] != step_stamp) {
+                                            if (set_meta[w] == 0) {
+                                                victim_way = @intCast(w);
+                                                best_stamp = 0;
+                                            } else if (best_stamp > 0 and set_meta[4 + w] < best_stamp) {
+                                                victim_way = @intCast(w);
+                                                best_stamp = set_meta[4 + w];
+                                            }
+                                        }
+                                    }
+                                    if (victim_way == 4) {
+                                        @atomicStore(u32, &set_meta[13], 0, .release);
+                                        sel_slots[rank] = 0xFFFF_FFFF;
+                                    } else {
+                                        action = 0x8000_0000 | (set * 4 + victim_way);
+                                    }
+                                }
+                            }
+                        }
+                        action = asm volatile ("shfl.sync.idx.b32 %[out], %[in], 0, 31, 0xffffffff;"
+                            : [out] "=r" (-> u32),
+                            : [in] "r" (action),
+                        );
+                        if ((action & 0x8000_0000) != 0) {
+                            const slot = action & 0x7FFF_FFFF;
+                            const src = b.stateAs(u8, "kv") + @as(u64, pool_idx) * kv_hot_block_bytes;
+                            const dst = b.stateAs(u8, "kv_hot") + @as(u64, slot) * kv_hot_block_bytes;
+                            const kv_space = comptime @typeInfo(@TypeOf(src)).pointer.attrs.@"addrspace" orelse .generic;
+                            const SrcV = [*]align(16) addrspace(kv_space) const @Vector(4, u32);
+                            const DstV = [*]align(16) addrspace(kv_space) @Vector(4, u32);
+                            const src_v: SrcV = @ptrCast(@alignCast(src));
+                            const dst_v: DstV = @ptrCast(@alignCast(dst));
+                            var ci = lane;
+                            while (ci < vec_chunks) : (ci += lanes) {
+                                dst_v[ci] = src_v[ci];
+                            }
+                            asm volatile ("bar.warp.sync 0xffffffff;");
+                            if (lane == 0) {
+                                const victim_way = slot & 3;
+                                const clk = set_meta[12] + 1;
+                                set_meta[12] = clk;
+                                set_meta[victim_way] = tag;
+                                set_meta[4 + victim_way] = clk;
+                                set_meta[8 + victim_way] = step_stamp;
+                                @atomicStore(u32, &set_meta[13], 0, .release);
+                                sel_slots[rank] = slot;
+                            }
+                        }
+                    } else {
+                        if (item % lanes != 0) return;
+                        sel_slots[rank] = 0xFFFF_FFFF;
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_kv_fill",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
+        }
+
+        inline fn qsaKvHeadQ8(b: anytype, token: u32, sel_idx: u32, cell: u32, kv_head: u32, is_v: u32) @TypeOf(b.stateAs(u8, "kv")) {
+            if (comptime kv_hot_enabled) {
+                const rank = sel_idx / kpool;
+                if (rank < max_top_pools) {
+                    const slot = b.regInts("qsa_sel_slots", token)[rank];
+                    if (slot != 0xFFFF_FFFF) {
+                        const hot_cell = slot * kpool + (cell & (kpool - 1));
+                        const base = b.stateAs(u8, "kv_hot") + @as(u64, hot_cell) * q8_pos_bytes;
+                        return base + @as(u64, if (is_v == 0) kv_head else qsa_n_kv + kv_head) * q8_head_bytes;
+                    }
+                }
+            }
+            return if (is_v == 0) qsaKeyHeadQ8(b, cell, kv_head) else qsaValHeadQ8(b, cell, kv_head);
+        }
+
         /// GQA 8:1 shared-KV FlashDecoding split kernel: `2 kv_heads x 32 splits`
         /// = 64 CTAs x 256 threads (8 warps = 1 warp per Q head). Cooperatively
         /// tiles 8 K/V cells into SMEM (`8 KiB` for F16, `4.35 KiB` for Q8_0),
@@ -2128,8 +2488,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 if (tile_len == tile_cells) {
                                     const cell0 = sel_cells[step + t_cell0];
                                     const cell1 = sel_cells[step + t_cell0 + 4];
-                                    const head0 = if (is_v == 0) qsaKeyHeadQ8(b, cell0, kv_head) else qsaValHeadQ8(b, cell0, kv_head);
-                                    const head1 = if (is_v == 0) qsaKeyHeadQ8(b, cell1, kv_head) else qsaValHeadQ8(b, cell1, kv_head);
+                                    const head0 = qsaKvHeadQ8(b, token, step + t_cell0, cell0, kv_head, is_v);
+                                    const head1 = qsaKvHeadQ8(b, token, step + t_cell0 + 4, cell1, kv_head, is_v);
                                     const kv_space = comptime @typeInfo(@TypeOf(head0)).pointer.attrs.@"addrspace" orelse .generic;
                                     const R8 = *align(8) addrspace(kv_space) const @Vector(8, i8);
                                     const vec0 = @as(R8, @ptrCast(@alignCast(head0 + t_lane * 8))).*;
@@ -2184,7 +2544,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 } else {
                                     if (t_cell0 < tile_len) {
                                         const cell0 = sel_cells[step + t_cell0];
-                                        const head0 = if (is_v == 0) qsaKeyHeadQ8(b, cell0, kv_head) else qsaValHeadQ8(b, cell0, kv_head);
+                                        const head0 = qsaKvHeadQ8(b, token, step + t_cell0, cell0, kv_head, is_v);
                                         const kv_space = comptime @typeInfo(@TypeOf(head0)).pointer.attrs.@"addrspace" orelse .generic;
                                         const vec0 = @as(*align(8) addrspace(kv_space) const @Vector(8, i8), @ptrCast(@alignCast(head0 + t_lane * 8))).*;
                                         if (is_v == 0) {
@@ -2197,7 +2557,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     }
                                     if (t_cell0 + 4 < tile_len) {
                                         const cell1 = sel_cells[step + t_cell0 + 4];
-                                        const head1 = if (is_v == 0) qsaKeyHeadQ8(b, cell1, kv_head) else qsaValHeadQ8(b, cell1, kv_head);
+                                        const head1 = qsaKvHeadQ8(b, token, step + t_cell0 + 4, cell1, kv_head, is_v);
                                         const kv_space = comptime @typeInfo(@TypeOf(head1)).pointer.attrs.@"addrspace" orelse .generic;
                                         const vec1 = @as(*align(8) addrspace(kv_space) const @Vector(8, i8), @ptrCast(@alignCast(head1 + t_lane * 8))).*;
                                         if (is_v == 0) {

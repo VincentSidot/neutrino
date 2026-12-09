@@ -251,6 +251,34 @@ prefill `410.9 tok/s` at 24k ctx):
   - **`#10` (Predictive prefetch) — LOW PRIORITY**: adjacent-layer overlap (`61.7 %`) gives a free prefetch hint from layer `L` to `L+4` if ever needed.
   - **`#11` (Exact hybrid prefix caching + GDN checkpoints) — HIGH UX PRIORITY**: 24k prefill currently takes `59.8 s` (`410.9 tok/s` due to quadratic QSA indexing); prefix caching cuts multi-turn TTFT to `< 0.5 s`.
 
+## Lot 6 — Bit-Exact Two-Tier VRAM LRU + Pinned Host RAM KV (256k–1M ctx, #9)
+
+Implemented via generic `-Dkv-host=true` (zero-copy `CU_MEMHOSTALLOC_DEVICEMAP`
+host-RAM backing store for `.kv_full` in `src/runtime/layout.zig` and
+`src/engine/root.zig`), `O(n_pools)` bit-exact IEEE-754 radix top-512
+`qsa_idx_select` (`src/blocks/qwen4/layer.zig`, also shared by `prefill.zig`),
+and a GPU-resident 4-way set-associative LRU VRAM hot cache (`-Dkv-hot-blocks=N`,
+`qsa_kv_fill` non-blocking per-set `cmpxchg`, rollback-safe and multi-row safe,
+100% CUDA Graph compatible).
+
+Verified on RTX 3090 via `zig build test-qwen4-kv2tier` (`-Dmax-rows=1 -Dact-bits=8 -Dkv-q8-0=true`, `max_ctx = 1,048,640`):
+
+- **100 % bit-exactness (`long1`, 2112 sparse tokens)**: all three modes
+  (`in-VRAM`, `kv-host=true kv-hot-blocks=0`, `kv-host=true kv-hot-blocks=2048`)
+  produce the exact same 64-bit logit fingerprint **`0xc8e95c311558e56e`**
+  (`16/16 top-1`, `KL mean = 6.145e-5`, `max = 2.478e-4`).
+- **Memory at 1M context (`max_ctx = 1,048,640`)**:
+  - `kv-hot-blocks=2048` (+85 MiB VRAM LRU): **`21,014 / 24,122 MiB` (20.52 GiB < 22 GiB)** VRAM (`vram_state = 479 MiB`) + **`10,880 MiB`** pinned host RAM.
+  - `kv-hot-blocks=0` (pure zero-copy): **`20,928 / 24,122 MiB`** VRAM (`vram_state = 393 MiB`) + **`10,880 MiB`** pinned host RAM.
+
+| Context | Zero-copy (`hot=0`) | 2-tier LRU (`hot=2048`, +85 MiB) | LRU Gain |
+|---|---|---|---|
+| `2,048` | `11.01 ms/tok` (`90.8 tok/s`) | **`9.13 ms/tok` (`109.6 tok/s`)** | **`-1.88 ms` (`+20.7 %`)** |
+| `32,768` | `10.47 ms/tok` (`95.5 tok/s`) | **`9.22 ms/tok` (`108.5 tok/s`)** | **`-1.25 ms` (`+13.6 %`)** |
+| `262,144` (256k) | `13.99 ms/tok` (`71.5 tok/s`) | **`12.45 ms/tok` (`80.3 tok/s`)** | **`-1.54 ms` (`+12.3 %`)** |
+| `524,288` (512k) | `15.94 ms/tok` (`62.7 tok/s`) | **`14.99 ms/tok` (`66.7 tok/s`)** | **`-0.95 ms` (`+6.4 %`)** |
+| **`1,048,576` (1M)** | `23.07 ms/tok` (`43.3 tok/s`) | **`22.14 ms/tok` (`45.2 tok/s`)** | **`-0.93 ms` (`+4.4 %`)** |
+
 ## Next steps
 
 1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM

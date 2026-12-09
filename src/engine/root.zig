@@ -95,8 +95,13 @@ pub fn Engine(comptime Model: type) type {
         visits: cuda.DevicePtr,
         /// `abi.Step` followed by `abi.Ctx`, in one small buffer.
         control: cuda.DevicePtr,
+        /// Optional zero-copy pinned host-RAM backing store for `.kv_full` when `kv_host` is true.
+        host_state: ?cuda.memory.HostBuffer = null,
+        /// Device-mapped address of `host_state` (`0` when unused).
+        host_state_dev: cuda.DevicePtr = 0,
         owns_weights: bool = true,
         owns_state: bool = true,
+        owns_host_state: bool = true,
 
         graphs: [2][Model.sized_for.max_rows]?cuda.GraphExec = @splat(@splat(null)),
         /// `Step.barrier` as the device will hold it when the queued work is done.
@@ -121,24 +126,30 @@ pub fn Engine(comptime Model: type) type {
         /// modules the build made of the model, in order: PTX text, or
         /// cubins assembled by `ptxas`.
         pub fn init(images: []const [:0]const u8, weights: []const u8, options: Options) Error!Self {
-            return initImpl(null, false, images, weights, 0, 0, options);
+            return initImpl(null, false, images, weights, 0, 0, 0, options);
         }
 
         /// Like `init`, resolving tensors marked `shared` against another
         /// loaded model's `weights` device buffer (`shared_weights`) with zero
         /// duplication.
         pub fn initShared(comptime SharedModel: type, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, options: Options) Error!Self {
-            return initImpl(SharedModel, false, images, weights, shared_weights, 0, options);
+            return initImpl(SharedModel, false, images, weights, shared_weights, 0, 0, options);
         }
 
         /// Companion engine sharing both `weights` and `state` (KV + recurrent
         /// caches) from an already-loaded `SharedModel` with zero weight or
         /// state allocation (only scratch registers, visits, and control).
         pub fn initSharedAll(comptime SharedModel: type, images: []const [:0]const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, options: Options) Error!Self {
-            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, options);
+            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, 0, options);
         }
 
-        fn initImpl(comptime SharedModel: ?type, comptime share_all: bool, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, options: Options) Error!Self {
+        /// Like `initSharedAll`, also sharing a zero-copy pinned host-RAM KV arena
+        /// (`shared_host_state`) from `SharedModel` when `kv_host` is enabled.
+        pub fn initSharedAllWithHost(comptime SharedModel: type, images: []const [:0]const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, shared_host_state: cuda.DevicePtr, options: Options) Error!Self {
+            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, shared_host_state, options);
+        }
+
+        fn initImpl(comptime SharedModel: ?type, comptime share_all: bool, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, shared_host_state: cuda.DevicePtr, options: Options) Error!Self {
             if (!share_all) std.debug.assert(weights.len <= Model.weights_bytes);
             std.debug.assert(images.len >= 1 and images.len <= max_images);
             const info = try cuda.memInfo();
@@ -178,6 +189,7 @@ pub fn Engine(comptime Model: type) type {
                 .control = 0,
                 .owns_weights = !share_all,
                 .owns_state = !share_all,
+                .owns_host_state = !share_all,
                 .jit_ms = jit_ms,
             };
             for (&Model.kernel_info, &self.functions, 0..) |kernel, *function, index| function.* = try modules[index % loaded].function(kernel.name);
@@ -188,9 +200,15 @@ pub fn Engine(comptime Model: type) type {
             if (share_all) {
                 self.weights = shared_weights;
                 self.state = shared_state;
+                self.host_state_dev = shared_host_state;
             } else {
                 self.weights = try cuda.memory.alloc(Model.weights_bytes);
                 self.state = try cuda.memory.alloc(Model.state_bytes);
+                if (comptime Model.host_state_bytes > 0) {
+                    const hbuf = try cuda.memory.hostAlloc(Model.host_state_bytes, .{ .devicemap = true });
+                    self.host_state = hbuf;
+                    self.host_state_dev = try cuda.memory.hostDevicePointer(hbuf);
+                }
             }
             self.registers = try cuda.memory.alloc(Model.registers_bytes);
             self.visits = try cuda.memory.alloc(std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align));
@@ -200,11 +218,11 @@ pub fn Engine(comptime Model: type) type {
             if (!share_all) try cuda.memory.copyHtoD(self.weights, weights);
             var table: [Model.visit_count]Model.Visit = undefined;
             if (share_all) {
-                Model.fillSharedAll(SharedModel.?, &table, shared_weights, shared_state);
+                Model.fillSharedAllWithHost(SharedModel.?, &table, shared_weights, shared_state, self.host_state_dev);
             } else if (SharedModel) |Parent| {
-                Model.fillShared(Parent, &table, self.weights, shared_weights, self.state);
+                Model.fillSharedWithHost(Parent, &table, self.weights, shared_weights, self.state, self.host_state_dev);
             } else {
-                Model.fill(&table, self.weights, self.state);
+                Model.fillWithHost(&table, self.weights, self.state, self.host_state_dev);
             }
             try cuda.memory.copyHtoD(self.visits, std.mem.asBytes(&table));
             const ctx: abi.Ctx = .{ .visits = self.visits, .step = self.control, .registers = self.registers };
@@ -232,6 +250,11 @@ pub fn Engine(comptime Model: type) type {
             self.weights = 0;
             if (self.owns_state and self.state != 0) release(cuda.memory.free(self.state));
             self.state = 0;
+            if (self.owns_host_state) {
+                if (self.host_state) |hbuf| release(cuda.memory.freeHost(hbuf));
+            }
+            self.host_state = null;
+            self.host_state_dev = 0;
             for ([_]*cuda.DevicePtr{ &self.registers, &self.visits, &self.control }) |ptr| {
                 if (ptr.* != 0) release(cuda.memory.free(ptr.*));
                 ptr.* = 0;

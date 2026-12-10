@@ -163,8 +163,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     <span id="dot" class="dot" title="Connecting…"></span>
     <span id="model" class="model">connecting…</span>
     <div class="pills">
-      <span id="vram" class="pill" title="GPU VRAM">VRAM <strong>—</strong></span>
-      <span id="ctx" class="pill" title="Context tokens">ctx <strong>0 / —</strong><span id="ctxBar" class="ctx-bar" style="width:0%"></span></span>
+      <span id="vram" class="pill" style="cursor:pointer" title="GPU VRAM · Click to open Settings">VRAM <strong>—</strong></span>
+      <span id="ctx" class="pill" style="cursor:pointer" title="Context tokens · Click to adjust context size">ctx <strong>0 / —</strong><span id="ctxBar" class="ctx-bar" style="width:0%"></span></span>
       <span id="slots" class="pill" style="display:none" title="Active concurrent slots">slots <strong>0 / 8</strong></span>
       <span id="kvpool" class="pill" style="display:none" title="Pooled KV cache tokens">KV <strong>0 / 1M</strong></span>
       <span id="moevram" class="pill" style="display:none;cursor:pointer" title="Click to adjust elastic MoE VRAM budget">MoE <strong>100%</strong></span>
@@ -228,8 +228,23 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       <span class="hint">Up to 8 sequences; matched on content channel without leaking partial prefixes.</span>
     </div>
     <div class="frow"><div><label for="cfgStream" class="lbl">Stream responses</label><div class="hint">Receive tokens via SSE as they decode</div></div><label class="sw"><input id="cfgStream" type="checkbox"><span class="sl"></span></label></div>
-    <div id="elasticField" class="field" style="display:none;border-top:1px solid var(--border);padding-top:12px">
-      <div class="frow"><label for="vramSlider">Elastic MoE VRAM</label><strong id="vramVal" style="font-size:12px">16.2 GiB (100%)</strong></div>
+    <div id="ctxField" class="field" style="border-top:1px solid var(--border);padding-top:12px">
+      <div class="frow"><label for="cfgCtx">Context size</label><input id="cfgCtxNum" class="inp num" style="width:88px" type="number" min="1024" max="1048576" step="1024"></div>
+      <input id="cfgCtx" type="range" min="1024" max="32768" step="1024" value="32768">
+      <div class="presets">
+        <button type="button" class="chip" data-ctx="4096">4k</button>
+        <button type="button" class="chip" data-ctx="8192">8k</button>
+        <button type="button" class="chip" data-ctx="16384">16k</button>
+        <button type="button" class="chip" data-ctx="32768">32k</button>
+        <button type="button" class="chip" data-ctx="65536">64k</button>
+        <button type="button" class="chip" data-ctx="131072">128k</button>
+        <button type="button" class="chip" data-ctx="262144">256k</button>
+        <button type="button" class="chip" data-ctx="1048576">1M</button>
+      </div>
+      <span id="ctxStatus" class="hint">Caps effective context window up to the server's compiled max_ctx.</span>
+    </div>
+    <div id="elasticField" class="field" style="border-top:1px solid var(--border);padding-top:12px">
+      <div class="frow"><label for="vramSlider">VRAM budget (Elastic MoE)</label><strong id="vramVal" style="font-size:12px">16.2 GiB (100%)</strong></div>
       <input id="vramSlider" type="range" min="0" max="16640" step="104" value="16640">
       <div class="presets">
         <button type="button" class="chip" data-vram="4160">25% (-12G)</button>
@@ -247,7 +262,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
 (() => {
   "use strict";
   const CFG_KEY = "neutrino_ui_v2", CHATS_KEY = "neutrino_chats_v1";
-  const DEF = { systemPrompt: "", stopRaw: "", temperature: 0, top_p: .95, top_k: 40, max_tokens: 10240, seed: 0, stream: true, reasoning_effort: "high", sidebarOpen: true };
+  const DEF = { systemPrompt: "", stopRaw: "", temperature: 0, top_p: .95, top_k: 40, max_tokens: 10240, ctx_limit: 0, seed: 0, stream: true, reasoning_effort: "high", sidebarOpen: true };
   const STARTERS = [
     ["Zig", "Write a comptime-generic ring buffer in Zig with zero heap allocations."],
     ["GPU / sm_86", "Explain warp occupancy, register pressure, and coalesced loads on RTX 3090 (sm_86)."],
@@ -373,14 +388,21 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
 
   const fmtTok = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(n % 1048576 ? 1 : 0)}M` : n >= 1024 ? `${(n / 1024).toFixed(1)}k` : `${n}`;
 
+  function effMaxCtx() {
+    const srv = S.h.max_ctx || 0;
+    const lim = +S.cfg.ctx_limit || 0;
+    if (srv > 0 && lim > 0) return Math.min(lim, srv);
+    return lim || srv;
+  }
+
   function updateHeader() {
-    const h = S.h, vr = h.vram_total_mib ? h.vram_used_mib / h.vram_total_mib : 0, cr = h.max_ctx ? S.ctx / h.max_ctx : 0;
+    const h = S.h, effCtx = effMaxCtx(), vr = h.vram_total_mib ? h.vram_used_mib / h.vram_total_mib : 0, cr = effCtx ? S.ctx / effCtx : 0;
     $("dot").className = "dot " + (h.ok ? "ok" : "err");
     $("dot").title = h.ok ? `Connected${h.prefill_rows ? ` · prefill r=${h.prefill_rows}` : ""}${h.max_slots > 1 ? ` · ${h.max_slots} slots` : ""}` : "Offline";
     $("model").textContent = h.ok ? (h.model || "neutrino") : "offline";
     $("vram").innerHTML = `VRAM <strong>${esc(fmtVram(h.vram_used_mib, h.vram_total_mib))}</strong>`;
     $("vram").className = pillCls(vr, .95, .88);
-    $("ctx").innerHTML = `ctx <strong>${S.ctx} / ${h.max_ctx || "—"}</strong><span class="ctx-bar" style="width:${Math.min(100, Math.round(cr * 100))}%"></span>`;
+    $("ctx").innerHTML = `ctx <strong>${S.ctx} / ${effCtx || "—"}</strong><span class="ctx-bar" style="width:${Math.min(100, Math.round(cr * 100))}%"></span>`;
     $("ctx").className = pillCls(cr, .9, .75);
 
     const mc = h.ok && (h.max_slots || 1) > 1;
@@ -402,7 +424,9 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     }
     const el = h.ok && !!h.elastic_enabled;
     $("moevram").style.display = el ? "" : "none";
-    $("elasticField").style.display = el ? "" : "none";
+    $("vramSlider").disabled = !el;
+    $("vramPolicy").disabled = !el;
+    Q("[data-vram]").forEach((b) => { b.disabled = !el; b.style.opacity = el ? "" : ".45"; });
     if (el) {
       const pct = Math.round(h.moe_resident_pct || 0);
       const hr = Math.round((h.moe_hit_rate || 1) * 1000) / 10;
@@ -413,8 +437,37 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       if (!S.vramDragging) {
         $("vramSlider").value = String(h.moe_vram_mib || 0);
         $("vramVal").textContent = `${((h.moe_vram_mib || 0) / 1024).toFixed(1)} GiB (${pct}%)`;
+        $("vramPolicy").value = h.moe_policy || "auto";
       }
+      if ($("vramStatus").dataset.static === "1") {
+        $("vramStatus").dataset.static = "0";
+        $("vramStatus").textContent = "Drag to shrink/grow MoE VRAM live without dropping active streams.";
+      }
+    } else if (h.ok) {
+      $("vramVal").textContent = fmtVram(h.vram_used_mib, h.vram_total_mib);
+      $("vramStatus").dataset.static = "1";
+      $("vramStatus").textContent = "Static VRAM mode. Build with -Delastic-vram=true -Dmax-slots=8 to resize MoE VRAM live.";
     }
+    syncCtxUI();
+  }
+
+  function syncCtxUI() {
+    const srv = S.h.max_ctx || 32768;
+    const eff = effMaxCtx() || srv;
+    $("cfgCtx").max = String(srv);
+    $("cfgCtx").step = srv >= 131072 ? "4096" : "1024";
+    $("cfgCtx").value = String(eff);
+    $("cfgCtxNum").max = String(srv);
+    $("cfgCtxNum").value = String(eff);
+    Q(".chip[data-ctx]").forEach((b) => {
+      const v = +b.dataset.ctx;
+      b.disabled = S.h.max_ctx > 0 && v > S.h.max_ctx;
+      b.style.opacity = b.disabled ? ".35" : "";
+      b.classList.toggle("active", v === eff);
+    });
+    $("ctxStatus").textContent = S.h.max_ctx
+      ? `Active limit: ${fmtTok(eff)} tokens (server compiled max: ${fmtTok(S.h.max_ctx)}).`
+      : "Caps effective context window up to the server's compiled max_ctx.";
   }
 
   async function fetchHealth() {
@@ -567,7 +620,10 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       const c = S.cfg, msgs = c.systemPrompt.trim() ? [{ role: "system", content: c.systemPrompt.trim() }] : [];
       for (const h of hist) if (h.role === "user" || (h.role === "assistant" && !h.error)) msgs.push({ role: h.role, content: h.content || "" });
       const stops = parseStops(c.stopRaw);
-      const payload = { model: S.h.model || "qwen4-35b-a3b", messages: msgs, max_tokens: +c.max_tokens || 1024, temperature: +c.temperature || 0, top_p: +c.top_p, top_k: +c.top_k, seed: +c.seed || 0, stream: !!c.stream, reasoning_effort: c.reasoning_effort || "off" };
+      const effCtx = effMaxCtx();
+      let reqMaxTok = +c.max_tokens || 1024;
+      if (effCtx > 0) reqMaxTok = Math.min(reqMaxTok, effCtx);
+      const payload = { model: S.h.model || "qwen4-35b-a3b", messages: msgs, max_tokens: reqMaxTok, temperature: +c.temperature || 0, top_p: +c.top_p, top_k: +c.top_k, seed: +c.seed || 0, stream: !!c.stream, reasoning_effort: c.reasoning_effort || "off" };
       if (stops.length) payload.stop = stops;
       const res = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: S.ctrl.signal });
       if (!res.ok) {
@@ -683,6 +739,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     Q(".chip[data-temp]").forEach((b) => b.classList.toggle("active", Math.abs(+b.dataset.temp - +c.temperature) < .001));
     Q(".chip[data-sys]").forEach((b) => b.classList.toggle("active", b.dataset.sys === c.systemPrompt));
     Q(".ebtn").forEach((b) => b.classList.toggle("active", b.dataset.effort === c.reasoning_effort));
+    syncCtxUI();
+    updateHeader();
   }
   const toggleDrawer = (f) => {
     const o = f != null ? f : !$("drawer").classList.contains("open");
@@ -769,6 +827,30 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     }
   }
   on("moevram", "click", () => toggleDrawer(true));
+  on("vram", "click", () => toggleDrawer(true));
+  on("ctx", "click", () => toggleDrawer(true));
+  on("cfgCtx", "input", () => {
+    const v = parseInt($("cfgCtx").value, 10) || 0;
+    S.cfg.ctx_limit = v;
+    saveCfg();
+    syncCtxUI();
+    updateHeader();
+  });
+  on("cfgCtxNum", "change", () => {
+    const srv = S.h.max_ctx || 1048576;
+    const v = parseInt($("cfgCtxNum").value, 10);
+    S.cfg.ctx_limit = Number.isFinite(v) ? Math.min(srv, Math.max(1024, v)) : 0;
+    saveCfg();
+    syncCtxUI();
+    updateHeader();
+  });
+  Q(".chip[data-ctx]").forEach((b) => b.addEventListener("click", () => {
+    if (b.disabled) return;
+    S.cfg.ctx_limit = +b.dataset.ctx;
+    saveCfg();
+    syncCtxUI();
+    updateHeader();
+  }));
   on("vramSlider", "input", () => {
     S.vramDragging = true;
     const mib = +$("vramSlider").value;

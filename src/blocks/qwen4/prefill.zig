@@ -106,6 +106,7 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
         .{ .name = "gdn_beta", .width = dims.ssm_dt_rank },
         .{ .name = "gdn_gate", .width = dims.ssm_dt_rank },
         .{ .name = "gdn_attn_out", .width = dims.ssm_d_inner },
+        .{ .name = "gdn_wy_tp", .width = dims.ssm_dt_rank * 32 },
         .{ .name = "gdn_final_q", .width = dims.ssm_d_inner / sub * words },
         .{ .name = "gdn_final_s", .width = dims.ssm_d_inner / sub },
         .{ .name = "gdn_final_n", .width = dims.ssm_d_inner / sub },
@@ -214,6 +215,131 @@ inline fn imma16816(a0: u32, a1: u32, b: u32) struct { d0: i32, d1: i32, d2: i32
           [c1] "r" (zero),
           [c2] "r" (zero),
           [c3] "r" (zero),
+    );
+    return .{ .d0 = d0, .d1 = d1, .d2 = d2, .d3 = d3 };
+}
+
+/// Single-instruction `sm_86` Tensor Core INT8 matrix multiply-accumulate:
+/// computes `16 x 8` signed 32-bit dot products over `K = 32` (`4096` MACs/op,
+/// **4x Tensor Core throughput** vs `m8n8k16`, matching `Q8_0`/`Q5_K`/`Q4_K`/`IQ4_XS`
+/// 32-element weight quantization blocks!).
+inline fn imma16832(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32) struct { d0: i32, d1: i32, d2: i32, d3: i32 } {
+    var d0: i32 = undefined;
+    var d1: i32 = undefined;
+    var d2: i32 = undefined;
+    var d3: i32 = undefined;
+    const zero: i32 = 0;
+    asm volatile ("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%[d0], %[d1], %[d2], %[d3]}, {%[a0], %[a1], %[a2], %[a3]}, {%[b0], %[b1]}, {%[c0], %[c1], %[c2], %[c3]};"
+        : [d0] "=r" (d0),
+          [d1] "=r" (d1),
+          [d2] "=r" (d2),
+          [d3] "=r" (d3),
+        : [a0] "r" (a0),
+          [a1] "r" (a1),
+          [a2] "r" (a2),
+          [a3] "r" (a3),
+          [b0] "r" (b0),
+          [b1] "r" (b1),
+          [c0] "r" (zero),
+          [c1] "r" (zero),
+          [c2] "r" (zero),
+          [c3] "r" (zero),
+    );
+    return .{ .d0 = d0, .d1 = d1, .d2 = d2, .d3 = d3 };
+}
+
+/// Quantises 32 contiguous `f32` activations into 8 `u32` (`32 x i8`) with a single
+/// shared `Q8_1`-style scale and sum, storing `(scale, scale)` and `(sum, 0)` into
+/// the existing 16-elem register slots so `m16n8k32` and `m8n8k16` kernels coexist.
+inline fn quantizeSub32(
+    src: anytype,
+    dst_q: anytype,
+    dst_s: anytype,
+    dst_n: anytype,
+) void {
+    var max_abs: f32 = 0.0;
+    inline for (0..32) |i| max_abs = @max(max_abs, @abs(src[i]));
+    const scale: f32 = max_abs * (1.0 / 127.0);
+    const inv_scale: f32 = if (max_abs > 0.0) 127.0 / max_abs else 0.0;
+    var sum: i32 = 0;
+    inline for (0..8) |w| {
+        const q0 = quantI8(src[w * 4 + 0], inv_scale);
+        const q1 = quantI8(src[w * 4 + 1], inv_scale);
+        const q2 = quantI8(src[w * 4 + 2], inv_scale);
+        const q3 = quantI8(src[w * 4 + 3], inv_scale);
+        dst_q[w] = pack4I8(q0, q1, q2, q3);
+        sum += @as(i32, q0) + @as(i32, q1) + @as(i32, q2) + @as(i32, q3);
+    }
+    dst_s[0] = scale;
+    dst_s[1] = scale;
+    dst_n[0] = sum;
+    dst_n[1] = 0;
+}
+
+/// Converts an IEEE `f32` to `tf32` (round-to-nearest-away) in a `u32` register for `mma.sync.m16n8k8.tf32`.
+inline fn cvtTf32(val: f32) u32 {
+    return asm volatile ("cvt.rna.tf32.f32 %[out], %[in];"
+        : [out] "=r" (-> u32),
+        : [in] "f" (val),
+    );
+}
+
+/// Packs two `f32` values into a `bf16x2` (`u32`, `lo` in bits `0..15`, `hi` in bits `16..31`)
+/// using hardware `cvt.rn.bf16x2.f32` on `sm_86`.
+inline fn packBf16x2(lo: f32, hi: f32) u32 {
+    return asm volatile ("cvt.rn.bf16x2.f32 %[out], %[hi], %[lo];"
+        : [out] "=r" (-> u32),
+        : [hi] "f" (hi),
+          [lo] "f" (lo),
+    );
+}
+
+/// Single-instruction `sm_86` Tensor Core TF32 matrix multiply-accumulate (`16 x 8 x 8` -> `f32`).
+inline fn mmaTf32M16N8K8(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, c0: f32, c1: f32, c2: f32, c3: f32) struct { d0: f32, d1: f32, d2: f32, d3: f32 } {
+    var d0: f32 = undefined;
+    var d1: f32 = undefined;
+    var d2: f32 = undefined;
+    var d3: f32 = undefined;
+    asm volatile ("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%[d0], %[d1], %[d2], %[d3]}, {%[a0], %[a1], %[a2], %[a3]}, {%[b0], %[b1]}, {%[c0], %[c1], %[c2], %[c3]};"
+        : [d0] "=f" (d0),
+          [d1] "=f" (d1),
+          [d2] "=f" (d2),
+          [d3] "=f" (d3),
+        : [a0] "r" (a0),
+          [a1] "r" (a1),
+          [a2] "r" (a2),
+          [a3] "r" (a3),
+          [b0] "r" (b0),
+          [b1] "r" (b1),
+          [c0] "f" (c0),
+          [c1] "f" (c1),
+          [c2] "f" (c2),
+          [c3] "f" (c3),
+    );
+    return .{ .d0 = d0, .d1 = d1, .d2 = d2, .d3 = d3 };
+}
+
+/// Single-instruction `sm_86` Tensor Core BF16 matrix multiply-accumulate (`16 x 8 x 16` -> `f32`).
+inline fn mmaBf16M16N8K16(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, c0: f32, c1: f32, c2: f32, c3: f32) struct { d0: f32, d1: f32, d2: f32, d3: f32 } {
+    var d0: f32 = undefined;
+    var d1: f32 = undefined;
+    var d2: f32 = undefined;
+    var d3: f32 = undefined;
+    asm volatile ("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%[d0], %[d1], %[d2], %[d3]}, {%[a0], %[a1], %[a2], %[a3]}, {%[b0], %[b1]}, {%[c0], %[c1], %[c2], %[c3]};"
+        : [d0] "=f" (d0),
+          [d1] "=f" (d1),
+          [d2] "=f" (d2),
+          [d3] "=f" (d3),
+        : [a0] "r" (a0),
+          [a1] "r" (a1),
+          [a2] "r" (a2),
+          [a3] "r" (a3),
+          [b0] "r" (b0),
+          [b1] "r" (b1),
+          [c0] "f" (c0),
+          [c1] "f" (c1),
+          [c2] "f" (c2),
+          [c3] "f" (c3),
     );
     return .{ .d0 = d0, .d1 = d1, .d2 = d2, .d3 = d3 };
 }
@@ -412,6 +538,63 @@ inline fn imma16AccumSub(
     }
 }
 
+/// Runs `n_tiles` (`tile_t / 8`) `IMMA.16832.S8.S8` ops for one 32-element
+/// block `sub32` (`0..7`, covering `sub_lo = 2*sub32` and `sub_hi = 2*sub32+1`),
+/// computing 16 output rows x `tile_t` tokens with **4x Tensor Core throughput**
+/// and **2x fewer FP32 scale/sum instructions** vs `imma8816`.
+inline fn imma1632AccumSub32(
+    x: anytype,
+    comptime tile_t: u32,
+    comptime need_sums: bool,
+    tile_len: u32,
+    sub32: u32,
+    group_id: u32,
+    tid: u32,
+    w_a0: u32,
+    w_a1: u32,
+    w_a2: u32,
+    w_a3: u32,
+    w_scale0: f32,
+    w_scale1: f32,
+    w_min0: f32,
+    w_min1: f32,
+    accs_lo: *[tile_t / 4]f32,
+    accs_hi: *[tile_t / 4]f32,
+) void {
+    const n_tiles = comptime tile_t / 8;
+    const q_bytes: usize = 16 * tile_t * 16;
+    const s_bytes: usize = 16 * tile_t * 4;
+    const smem_q = x.staged(u32, 0);
+    const smem_s = x.staged(f32, q_bytes);
+    const smem_n = if (comptime need_sums) x.staged(i32, q_bytes + s_bytes) else undefined;
+    const sub_lo = sub32 * 2;
+    const q_lo_base = sub_lo * tile_t * 4;
+    const q_hi_base = (sub_lo + 1) * tile_t * 4;
+    const s_lo_base = sub_lo * tile_t;
+    inline for (0..n_tiles) |nt| {
+        if (nt == 0 or tile_len > nt * 8) {
+            const tok_off = (nt * 8 + group_id) * 4 + tid;
+            const b0 = smem_q[q_lo_base + tok_off];
+            const b1 = smem_q[q_hi_base + tok_off];
+            const res = imma16832(w_a0, w_a1, w_a2, w_a3, b0, b1);
+            const s0 = smem_s[s_lo_base + nt * 8 + tid * 2];
+            const s1 = smem_s[s_lo_base + nt * 8 + tid * 2 + 1];
+            accs_lo[2 * nt + 0] = @mulAdd(f32, @floatFromInt(res.d0), w_scale0 * s0, accs_lo[2 * nt + 0]);
+            accs_lo[2 * nt + 1] = @mulAdd(f32, @floatFromInt(res.d1), w_scale0 * s1, accs_lo[2 * nt + 1]);
+            accs_hi[2 * nt + 0] = @mulAdd(f32, @floatFromInt(res.d2), w_scale1 * s0, accs_hi[2 * nt + 0]);
+            accs_hi[2 * nt + 1] = @mulAdd(f32, @floatFromInt(res.d3), w_scale1 * s1, accs_hi[2 * nt + 1]);
+            if (comptime need_sums) {
+                const n0 = smem_n[s_lo_base + nt * 8 + tid * 2];
+                const n1 = smem_n[s_lo_base + nt * 8 + tid * 2 + 1];
+                accs_lo[2 * nt + 0] = @mulAdd(f32, @floatFromInt(n0), -(w_min0 * s0), accs_lo[2 * nt + 0]);
+                accs_lo[2 * nt + 1] = @mulAdd(f32, @floatFromInt(n1), -(w_min0 * s1), accs_lo[2 * nt + 1]);
+                accs_hi[2 * nt + 0] = @mulAdd(f32, @floatFromInt(n0), -(w_min1 * s0), accs_hi[2 * nt + 0]);
+                accs_hi[2 * nt + 1] = @mulAdd(f32, @floatFromInt(n1), -(w_min1 * s1), accs_hi[2 * nt + 1]);
+            }
+        }
+    }
+}
+
 /// Cooperatively copies `tile_len` (`1..tile_t`) quantised operands (each
 /// `subs` sub-blocks) from `op` starting at `(tile_start, sub_off)` into SMEM
 /// using 128-bit `LDG.E.128` / `STS.128` transfers (`byte_stride =
@@ -509,15 +692,10 @@ fn prefillGemm(
     comptime out_reg: []const u8,
 ) desc.Phase {
     if (comptime quant.act.bits == 8 and elems % 256 == 0 and out_rows >= 64 and out_rows % 16 == 0) {
-        // `Q5_K` wide matrices (`gdn_qkvz`, `12288x2048`) win big from `IMMA.16816` (`tile_t = 32`)
-        // + coalesced `LDG.E.128` SMEM streaming; `Q8_0` wide matrices (`qsa_q`, `8192x2048`)
-        // prefer `tile_t = 64` (`M = 8`) to halve HBM weight reads!
-        const is_wide_q5 = comptime (out_rows >= 12288);
-        const grid_tokens = comptime (out_rows <= 2048);
-        const use_m16 = comptime (is_wide_q5 or grid_tokens);
-        const tile_t: u32 = comptime if (out_rows <= 64) 8 else if (grid_tokens) 16 else if (use_m16) 32 else 64;
+        const grid_tokens = true;
+        const tile_t: u32 = comptime if (out_rows <= 64) 8 else if (out_rows <= 2048) 16 else 32;
         const n_tiles: u32 = tile_t / 8;
-        const rows_per_warp: u32 = if (use_m16) 16 else 8;
+        const rows_per_warp: u32 = 16;
         const n_warps: u32 = out_rows / rows_per_warp;
         const per_cta: u32 = comptime if (n_warps >= 256 and n_warps % 4 == 0)
             4
@@ -540,11 +718,16 @@ fn prefillGemm(
             }
             fn run(x: anytype, b: anytype, item_lane: u32) void {
                 if (comptime builtin.cpu.arch != .nvptx64) return;
-                const warp_global = item_lane / quant.float.row_lanes;
+                const live = b.step().rows;
+                const tok_tiles = (live + tile_t - 1) / tile_t;
+                const cta_id = item_lane / (per_cta * quant.float.row_lanes);
                 const warp_local = x.lane / quant.float.row_lanes;
                 const member = item_lane % quant.float.row_lanes;
-                const tok_tile: u32 = if (comptime grid_tokens) warp_global / n_warps else 0;
-                const row_warp: u32 = if (comptime grid_tokens) warp_global % n_warps else warp_global;
+                // L2-friendly CTA ordering: consecutive CTAs share the SAME weight rows
+                // across different token tiles -> 1x HBM read + (tok_tiles-1)x L2 cache hits!
+                const row_cta: u32 = if (comptime grid_tokens) cta_id / tok_tiles else cta_id;
+                const tok_tile: u32 = if (comptime grid_tokens) cta_id % tok_tiles else 0;
+                const row_warp: u32 = row_cta * per_cta + warp_local;
                 const group_id = member >> 2;
                 const tid = member & 3;
                 const r_sub = member >> 3; // 0..3
@@ -552,14 +735,13 @@ fn prefillGemm(
                 const warp_row0 = row_warp * rows_per_warp;
                 const row0 = warp_row0 + group_id;
                 const row1 = row0 + 8;
-                const live = b.step().rows;
                 const fmt = comptime @TypeOf(b).format(field);
                 const need_sums = comptime (fmt == .q5_k);
                 const row_stride = comptime fmt.deviceBytes(elems, 1);
                 const tensor_base = b.tensor(field);
                 const warp_base = tensor_base + @as(u64, warp_row0) * row_stride;
                 const row0_ptr = tensor_base + @as(u64, row0) * row_stride;
-                const row1_ptr = if (comptime use_m16) tensor_base + @as(u64, row1) * row_stride else row0_ptr;
+                const row1_ptr = tensor_base + @as(u64, row1) * row_stride;
                 const w_space = comptime @typeInfo(@TypeOf(row0_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                 const Wide16 = *align(16) addrspace(w_space) const @Vector(4, u32);
                 const U32Const = *align(4) addrspace(w_space) const u32;
@@ -572,7 +754,7 @@ fn prefillGemm(
                 while (tile_start < tile_end) : (tile_start += tile_t) {
                     const tile_len: u32 = @min(tile_t, tile_end - tile_start);
                     var accs_lo: [2 * n_tiles]f32 = @splat(0);
-                    var accs_hi: if (use_m16) [2 * n_tiles]f32 else void = if (comptime use_m16) @splat(0) else @as(void, {});
+                    var accs_hi: [2 * n_tiles]f32 = @splat(0);
 
                     var blk: u32 = 0;
                     while (blk < n_blocks) : (blk += 1) {
@@ -580,8 +762,7 @@ fn prefillGemm(
 
                         if (comptime fmt == .q5_k) {
                             const qs_off = @as(u64, blk) * 176 + 48 + @as(u64, r_run) * 16;
-                            const n_groups: usize = if (comptime use_m16) 4 else 2;
-                            inline for (0..n_groups) |g| {
+                            inline for (0..4) |g| {
                                 const lr: u32 = r_sub + @as(u32, @intCast(g)) * 4;
                                 const qw = @as(Wide16, @ptrCast(@alignCast(warp_base + @as(u64, lr) * row_stride + qs_off))).*;
                                 qs_smem_v4[lr * 8 + (r_run ^ (lr & 7))] = qw;
@@ -591,79 +772,49 @@ fn prefillGemm(
 
                         if (comptime fmt == .q8_0) {
                             const w_blk0 = row0_ptr + @as(u64, blk) * 256;
+                            const w_blk1 = row1_ptr + @as(u64, blk) * 256;
                             const scales0_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row0_ptr + elems));
-                            if (comptime use_m16) {
-                                const w_blk1 = row1_ptr + @as(u64, blk) * 256;
-                                const scales1_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row1_ptr + elems));
-                                inline for (0..8) |sub32| {
-                                    const ws0: f32 = scales0_f16[blk * 8 + sub32];
-                                    const ws1: f32 = scales1_f16[blk * 8 + sub32];
-                                    inline for (0..2) |half| {
-                                        const sub: u32 = @intCast(sub32 * 2 + half);
-                                        const w_a0 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + @as(usize, sub) * 16 + tid * 4))).*;
-                                        const w_a1 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + @as(usize, sub) * 16 + tid * 4))).*;
-                                        imma16AccumSub(x, tile_t, false, sub, group_id, tid, w_a0, w_a1, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
-                                    }
-                                }
-                            } else {
-                                inline for (0..8) |sub32| {
-                                    const ws0: f32 = scales0_f16[blk * 8 + sub32];
-                                    inline for (0..2) |half| {
-                                        const sub: u32 = @intCast(sub32 * 2 + half);
-                                        const w_a0 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + @as(usize, sub) * 16 + tid * 4))).*;
-                                        immaAccumSub(x, tile_t, false, sub, group_id, tid, w_a0, ws0, 0, &accs_lo);
-                                    }
-                                }
+                            const scales1_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row1_ptr + elems));
+                            inline for (0..8) |sub32| {
+                                const ws0: f32 = scales0_f16[blk * 8 + sub32];
+                                const ws1: f32 = scales1_f16[blk * 8 + sub32];
+                                const off_lo = @as(usize, sub32) * 32 + tid * 4;
+                                const w_a0 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo))).*;
+                                const w_a1 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo))).*;
+                                const w_a2 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo + 16))).*;
+                                const w_a3 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo + 16))).*;
+                                imma1632AccumSub32(x, tile_t, false, tile_len, @intCast(sub32), group_id, tid, w_a0, w_a1, w_a2, w_a3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
                             }
                         } else if (comptime fmt == .q5_k) {
                             const base0 = row0_ptr + @as(u64, blk) * 176;
                             const header0 = @as(Wide16, @ptrCast(@alignCast(base0))).*;
                             const qh0_lo = @as(U32Const, @ptrCast(@alignCast(base0 + 16 + tid * 4))).*;
                             const qh0_hi = @as(U32Const, @ptrCast(@alignCast(base0 + 32 + tid * 4))).*;
-
-                            if (comptime use_m16) {
-                                const base1 = row1_ptr + @as(u64, blk) * 176;
-                                const header1 = @as(Wide16, @ptrCast(@alignCast(base1))).*;
-                                const qh1_lo = @as(U32Const, @ptrCast(@alignCast(base1 + 16 + tid * 4))).*;
-                                const qh1_hi = @as(U32Const, @ptrCast(@alignCast(base1 + 32 + tid * 4))).*;
-                                inline for (0..8) |sub32| {
-                                    const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
-                                    const f1 = quant.k_quants.decodeHeaderK4(header1, @intCast(sub32));
-                                    const pair: u32 = @intCast(sub32 >> 1);
-                                    const is_hi = (sub32 & 1) != 0;
-                                    const qh_shift: u5 = @intCast(sub32);
-                                    inline for (0..2) |lane_half| {
-                                        const sub: u32 = @intCast(sub32 * 2 + lane_half);
-                                        const run_idx: u32 = pair * 2 + @as(u32, @intCast(lane_half));
-                                        const swiz: u32 = run_idx ^ group_id;
-                                        const nibs0 = qs_smem_u32[(group_id * 8 + swiz) * 4 + tid];
-                                        const nibs1 = qs_smem_u32[((group_id + 8) * 8 + swiz) * 4 + tid];
-                                        const qh0 = if (lane_half == 0) qh0_lo else qh0_hi;
-                                        const qh1 = if (lane_half == 0) qh1_lo else qh1_hi;
-                                        const low0 = if (is_hi) (nibs0 >> 4) & 0x0f0f0f0f else nibs0 & 0x0f0f0f0f;
-                                        const low1 = if (is_hi) (nibs1 >> 4) & 0x0f0f0f0f else nibs1 & 0x0f0f0f0f;
-                                        const high0 = ((qh0 >> qh_shift) & 0x01010101) << 4;
-                                        const high1 = ((qh1 >> qh_shift) & 0x01010101) << 4;
-                                        imma16AccumSub(x, tile_t, true, sub, group_id, tid, low0 | high0, low1 | high1, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
-                                    }
-                                }
-                            } else {
-                                inline for (0..8) |sub32| {
-                                    const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
-                                    const pair: u32 = @intCast(sub32 >> 1);
-                                    const is_hi = (sub32 & 1) != 0;
-                                    const qh_shift: u5 = @intCast(sub32);
-                                    inline for (0..2) |lane_half| {
-                                        const sub: u32 = @intCast(sub32 * 2 + lane_half);
-                                        const run_idx: u32 = pair * 2 + @as(u32, @intCast(lane_half));
-                                        const swiz: u32 = run_idx ^ group_id;
-                                        const nibs0 = qs_smem_u32[(group_id * 8 + swiz) * 4 + tid];
-                                        const qh0 = if (lane_half == 0) qh0_lo else qh0_hi;
-                                        const low0 = if (is_hi) (nibs0 >> 4) & 0x0f0f0f0f else nibs0 & 0x0f0f0f0f;
-                                        const high0 = ((qh0 >> qh_shift) & 0x01010101) << 4;
-                                        immaAccumSub(x, tile_t, true, sub, group_id, tid, low0 | high0, f0.scale, f0.min, &accs_lo);
-                                    }
-                                }
+                            const base1 = row1_ptr + @as(u64, blk) * 176;
+                            const header1 = @as(Wide16, @ptrCast(@alignCast(base1))).*;
+                            const qh1_lo = @as(U32Const, @ptrCast(@alignCast(base1 + 16 + tid * 4))).*;
+                            const qh1_hi = @as(U32Const, @ptrCast(@alignCast(base1 + 32 + tid * 4))).*;
+                            inline for (0..8) |sub32| {
+                                const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
+                                const f1 = quant.k_quants.decodeHeaderK4(header1, @intCast(sub32));
+                                const pair: u32 = @intCast(sub32 >> 1);
+                                const is_hi = (sub32 & 1) != 0;
+                                const qh_shift: u5 = @intCast(sub32);
+                                const swiz_lo: u32 = (pair * 2) ^ group_id;
+                                const swiz_hi: u32 = (pair * 2 + 1) ^ group_id;
+                                const nibs0_lo = qs_smem_u32[(group_id * 8 + swiz_lo) * 4 + tid];
+                                const nibs1_lo = qs_smem_u32[((group_id + 8) * 8 + swiz_lo) * 4 + tid];
+                                const nibs0_hi = qs_smem_u32[(group_id * 8 + swiz_hi) * 4 + tid];
+                                const nibs1_hi = qs_smem_u32[((group_id + 8) * 8 + swiz_hi) * 4 + tid];
+                                const low0_lo = if (is_hi) (nibs0_lo >> 4) & 0x0f0f0f0f else nibs0_lo & 0x0f0f0f0f;
+                                const low1_lo = if (is_hi) (nibs1_lo >> 4) & 0x0f0f0f0f else nibs1_lo & 0x0f0f0f0f;
+                                const low0_hi = if (is_hi) (nibs0_hi >> 4) & 0x0f0f0f0f else nibs0_hi & 0x0f0f0f0f;
+                                const low1_hi = if (is_hi) (nibs1_hi >> 4) & 0x0f0f0f0f else nibs1_hi & 0x0f0f0f0f;
+                                const high0_lo = ((qh0_lo >> qh_shift) & 0x01010101) << 4;
+                                const high1_lo = ((qh1_lo >> qh_shift) & 0x01010101) << 4;
+                                const high0_hi = ((qh0_hi >> qh_shift) & 0x01010101) << 4;
+                                const high1_hi = ((qh1_hi >> qh_shift) & 0x01010101) << 4;
+                                imma1632AccumSub32(x, tile_t, true, tile_len, @intCast(sub32), group_id, tid, low0_lo | high0_lo, low1_lo | high1_lo, low0_hi | high0_hi, low1_hi | high1_hi, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
                             }
                         } else @compileError("prefillGemm IMMA unsupported format " ++ @tagName(fmt));
 
@@ -675,11 +826,11 @@ fn prefillGemm(
                         const t1: u32 = t0 + 1;
                         if (t0 < tile_len) {
                             b.reg(out_reg, tile_start + t0)[row0] = accs_lo[2 * nt + 0];
-                            if (comptime use_m16) b.reg(out_reg, tile_start + t0)[row1] = accs_hi[2 * nt + 0];
+                            b.reg(out_reg, tile_start + t0)[row1] = accs_hi[2 * nt + 0];
                         }
                         if (t1 < tile_len) {
                             b.reg(out_reg, tile_start + t1)[row0] = accs_lo[2 * nt + 1];
-                            if (comptime use_m16) b.reg(out_reg, tile_start + t1)[row1] = accs_hi[2 * nt + 1];
+                            b.reg(out_reg, tile_start + t1)[row1] = accs_hi[2 * nt + 1];
                         }
                     }
                     if (comptime !grid_tokens) {
@@ -766,18 +917,18 @@ fn prefillSplitKQ8Gemm(
     comptime std.debug.assert(total_elems % splits == 0 and slice_elems == 2048);
 
     if (comptime quant.act.bits == 8) {
-        const use_m16 = false;
-        const grid_tokens = comptime (out_rows < 1024);
-        const tile_t: u32 = comptime if (grid_tokens) 16 else 64;
+        const use_m16k32 = true;
+        const grid_tokens = true;
+        const tile_t: u32 = comptime if (out_rows < 1024) 16 else 32;
         const n_tiles: u32 = tile_t / 8;
-        const rows_per_warp: u32 = if (use_m16) 16 else 8;
+        const rows_per_warp: u32 = if (use_m16k32) 16 else 8;
         const raw_warps: u32 = (out_rows + rows_per_warp - 1) / rows_per_warp;
         const per_cta: u32 = 2;
         const warps_per_split: u32 = ((raw_warps + per_cta - 1) / per_cta) * per_cta;
         const split_warps: u32 = splits * warps_per_split;
         const n_blocks: u32 = slice_elems / 256; // 8
         const act_smem_bytes: u32 = 16 * tile_t * (16 + 4);
-        const coalesced_q8 = comptime (!grid_tokens and out_rows % (per_cta * rows_per_warp) == 0);
+        const coalesced_q8 = comptime (out_rows >= 1024 and out_rows % (per_cta * rows_per_warp) == 0);
         const weight_smem_bytes: u32 = if (coalesced_q8) per_cta * rows_per_warp * 128 else 0;
         const scratch_bytes: u32 = act_smem_bytes + weight_smem_bytes;
         const impl = struct {
@@ -790,11 +941,15 @@ fn prefillSplitKQ8Gemm(
             }
             fn run(x: anytype, b: anytype, item_lane: u32) void {
                 if (comptime builtin.cpu.arch != .nvptx64) return;
-                const warp_global = item_lane / quant.float.row_lanes;
+                const live = b.step().rows;
+                const tok_tiles = (live + tile_t - 1) / tile_t;
+                const cta_id = item_lane / (per_cta * quant.float.row_lanes);
                 const member = item_lane % quant.float.row_lanes;
                 const warp_local = x.lane / quant.float.row_lanes;
-                const tok_tile: u32 = if (comptime grid_tokens) warp_global / split_warps else 0;
-                const rem_warp: u32 = if (comptime grid_tokens) warp_global % split_warps else warp_global;
+                // L2-friendly CTA ordering: consecutive CTAs share the SAME (split, weight rows).
+                const split_row_cta: u32 = cta_id / tok_tiles;
+                const tok_tile: u32 = cta_id % tok_tiles;
+                const rem_warp: u32 = split_row_cta * per_cta + warp_local;
                 const split = rem_warp / warps_per_split;
                 const row_warp = rem_warp % warps_per_split;
                 const group_id = member >> 2;
@@ -804,14 +959,13 @@ fn prefillSplitKQ8Gemm(
                 const warp_row0 = row_warp * rows_per_warp;
                 const raw_row = warp_row0 + group_id;
                 const row = @min(raw_row, out_rows - 1);
-                const row1 = if (comptime use_m16) @min(raw_row + 8, out_rows - 1) else row;
-                const live = b.step().rows;
+                const row1 = if (comptime use_m16k32) @min(raw_row + 8, out_rows - 1) else row;
 
                 const fmt = comptime @TypeOf(b).format(field);
                 comptime std.debug.assert(fmt == .q8_0);
                 const row_stride = comptime fmt.deviceBytes(total_elems, 1);
                 const row_ptr = b.tensor(field) + @as(u64, row) * row_stride;
-                const row1_ptr = if (comptime use_m16) b.tensor(field) + @as(u64, row1) * row_stride else row_ptr;
+                const row1_ptr = if (comptime use_m16k32) b.tensor(field) + @as(u64, row1) * row_stride else row_ptr;
                 const w_exp = b.tensor(field) + @as(u64, warp_row0) * row_stride + @as(u64, split) * slice_elems;
                 const w_ptr = row_ptr + @as(u64, split) * slice_elems;
                 const s_ptr = row_ptr + total_elems + @as(u64, split) * (slice_elems / 32) * 2;
@@ -827,7 +981,7 @@ fn prefillSplitKQ8Gemm(
                 while (tile_start < tile_end) : (tile_start += tile_t) {
                     const tile_len: u32 = @min(tile_t, tile_end - tile_start);
                     var accs: [2 * n_tiles]f32 = @splat(0);
-                    var accs_hi: if (use_m16) [2 * n_tiles]f32 else void = if (comptime use_m16) @splat(0) else @as(void, {});
+                    var accs_hi: if (use_m16k32) [2 * n_tiles]f32 else void = if (comptime use_m16k32) @splat(0) else @as(void, {});
 
                     var blk: u32 = 0;
                     while (blk < n_blocks) : (blk += 1) {
@@ -839,7 +993,7 @@ fn prefillSplitKQ8Gemm(
                             var half128: u32 = 0;
                             while (half128 < 2) : (half128 += 1) {
                                 const blk_off = @as(u64, blk) * 256 + @as(u64, half128) * 128 + @as(u64, r_run) * 16;
-                                const n_groups: usize = if (comptime use_m16) 4 else 2;
+                                const n_groups: usize = if (comptime use_m16k32) 4 else 2;
                                 inline for (0..n_groups) |g| {
                                     const lr: u32 = r_sub + @as(u32, @intCast(g)) * 4;
                                     const qw = @as(Wide16, @ptrCast(@alignCast(w_exp + @as(u64, lr) * row_stride + blk_off))).*;
@@ -850,16 +1004,23 @@ fn prefillSplitKQ8Gemm(
                                 while (s32 < 4) : (s32 += 1) {
                                     const sub32: u32 = half128 * 4 + s32;
                                     const w_scale: f32 = scales_f16[blk * 8 + sub32];
-                                    const w_scale1: f32 = if (comptime use_m16) scales1_f16[blk * 8 + sub32] else 0;
-                                    inline for (0..2) |half| {
-                                        const sub_in_h: u32 = s32 * 2 + @as(u32, @intCast(half));
-                                        const sub: u32 = half128 * 8 + sub_in_h;
-                                        const swiz = sub_in_h ^ group_id;
-                                        const w_a = w_smem_u32[(group_id * 8 + swiz) * 4 + tid];
-                                        if (comptime use_m16) {
-                                            const w_a1 = w_smem_u32[((group_id + 8) * 8 + swiz) * 4 + tid];
-                                            imma16AccumSub(x, tile_t, false, sub, group_id, tid, w_a, w_a1, w_scale, w_scale1, 0, 0, &accs, &accs_hi);
-                                        } else {
+                                    if (comptime use_m16k32) {
+                                        const w_scale1: f32 = scales1_f16[blk * 8 + sub32];
+                                        const sub_lo_h: u32 = s32 * 2;
+                                        const sub_hi_h: u32 = sub_lo_h + 1;
+                                        const swiz_lo = sub_lo_h ^ group_id;
+                                        const swiz_hi = sub_hi_h ^ group_id;
+                                        const w_a0 = w_smem_u32[(group_id * 8 + swiz_lo) * 4 + tid];
+                                        const w_a1 = w_smem_u32[((group_id + 8) * 8 + swiz_lo) * 4 + tid];
+                                        const w_a2 = w_smem_u32[(group_id * 8 + swiz_hi) * 4 + tid];
+                                        const w_a3 = w_smem_u32[((group_id + 8) * 8 + swiz_hi) * 4 + tid];
+                                        imma1632AccumSub32(x, tile_t, false, tile_len, sub32, group_id, tid, w_a0, w_a1, w_a2, w_a3, w_scale, w_scale1, 0, 0, &accs, &accs_hi);
+                                    } else {
+                                        inline for (0..2) |half| {
+                                            const sub_in_h: u32 = s32 * 2 + @as(u32, @intCast(half));
+                                            const sub: u32 = half128 * 8 + sub_in_h;
+                                            const swiz = sub_in_h ^ group_id;
+                                            const w_a = w_smem_u32[(group_id * 8 + swiz) * 4 + tid];
                                             immaAccumSub(x, tile_t, false, sub, group_id, tid, w_a, w_scale, 0, &accs);
                                         }
                                     }
@@ -867,14 +1028,17 @@ fn prefillSplitKQ8Gemm(
                                 if (half128 == 0) asm volatile ("bar.warp.sync 0xffffffff;");
                             }
                         } else {
-                            const w_blk = w_ptr + @as(u64, blk) * 256;
+                            const w_blk0 = w_ptr + @as(u64, blk) * 256;
+                            const w_blk1 = row1_ptr + @as(u64, split) * slice_elems + @as(u64, blk) * 256;
                             inline for (0..8) |sub32| {
-                                const w_scale: f32 = scales_f16[blk * 8 + sub32];
-                                inline for (0..2) |half| {
-                                    const sub: u32 = @intCast(sub32 * 2 + half);
-                                    const w_a = @as(U32Const, @ptrCast(@alignCast(w_blk + @as(usize, sub) * 16 + tid * 4))).*;
-                                    immaAccumSub(x, tile_t, false, sub, group_id, tid, w_a, w_scale, 0, &accs);
-                                }
+                                const w_scale0: f32 = scales_f16[blk * 8 + sub32];
+                                const w_scale1: f32 = scales1_f16[blk * 8 + sub32];
+                                const off_lo = @as(usize, sub32) * 32 + tid * 4;
+                                const w_a0 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo))).*;
+                                const w_a1 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo))).*;
+                                const w_a2 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo + 16))).*;
+                                const w_a3 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo + 16))).*;
+                                imma1632AccumSub32(x, tile_t, false, tile_len, @intCast(sub32), group_id, tid, w_a0, w_a1, w_a2, w_a3, w_scale0, w_scale1, 0, 0, &accs, &accs_hi);
                             }
                         }
                         if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;");
@@ -886,11 +1050,15 @@ fn prefillSplitKQ8Gemm(
                             const t1: u32 = t0 + 1;
                             if (t0 < tile_len) {
                                 b.reg(out_reg, tile_start + t0)[split * out_rows + raw_row] = accs[2 * nt + 0];
-                                if (comptime use_m16) b.reg(out_reg, tile_start + t0)[split * out_rows + raw_row + 8] = accs_hi[2 * nt + 0];
+                                if (comptime use_m16k32) {
+                                    if (raw_row + 8 < out_rows) b.reg(out_reg, tile_start + t0)[split * out_rows + raw_row + 8] = accs_hi[2 * nt + 0];
+                                }
                             }
                             if (t1 < tile_len) {
                                 b.reg(out_reg, tile_start + t1)[split * out_rows + raw_row] = accs[2 * nt + 1];
-                                if (comptime use_m16) b.reg(out_reg, tile_start + t1)[split * out_rows + raw_row + 8] = accs_hi[2 * nt + 1];
+                                if (comptime use_m16k32) {
+                                    if (raw_row + 8 < out_rows) b.reg(out_reg, tile_start + t1)[split * out_rows + raw_row + 8] = accs_hi[2 * nt + 1];
+                                }
                             }
                         }
                     }
@@ -983,6 +1151,10 @@ fn prefillSplitKQ8Gemm(
 /// matrices (`indexer_k_raw`, `ffn_moe_logits`, `indexer_q_raw`) saturate all
 /// 82 SMs while hitting L2; stages `16 x 128` floats in `8 KiB` SMEM via
 /// `LDG.E.128` and reads strided-by-32 for zero SMEM bank conflicts (`STACK: 0`).
+/// Tensor-Core `BF16` (`m16n8k16`) & `TF32` (`m16n8k8`) dense float GEMM for
+/// `ple_key`, `ple_value`, `ffn_moe_logits`, `indexer_k_proj`, and `indexer_q_proj` (`#34`).
+/// Each warp computes `16` output rows x `tile_t = 32` tokens directly into `f32`
+/// accumulators with zero `warpSum` shuffles.
 fn prefillFloatGemm(
     comptime name: []const u8,
     comptime field: []const u8,
@@ -992,113 +1164,168 @@ fn prefillFloatGemm(
     comptime src_entry: u32,
     comptime out_reg: []const u8,
 ) desc.Phase {
-    const tile_t: u32 = 16;
-    const grid_tokens = comptime (out_rows < 2048);
-    const per_cta: u32 = comptime if (out_rows >= 2048 and out_rows % 8 == 0)
-        8
-    else if (out_rows % 4 == 0)
+    const tile_t: u32 = comptime if (out_rows <= 512) 16 else 32;
+    const n_tiles: u32 = tile_t / 8;
+    const n_warps: u32 = out_rows / 16;
+    const grid_tokens = true;
+    const per_cta: u32 = comptime if (n_warps >= 32 and n_warps % 4 == 0)
         4
+    else if (n_warps >= 8 and n_warps % 2 == 0)
+        2
     else
         1;
-    const k_chunk: u32 = 128;
-    const k_quads: u32 = k_chunk / 4; // 32 vec4 floats per token
-    comptime std.debug.assert(elems % k_chunk == 0 and out_rows % per_cta == 0);
+    // Stage `k_chunk` activations (`32 * 64 * 4 B = 8 KiB`) + coalesced `LDG.E.128`
+    // weights (`per_cta * 16 rows * 256 B = per_cta * 4 KiB`) in SMEM.
+    const k_words: u32 = 64; // u32 words per token in SMEM
+    const act_smem_bytes: u32 = tile_t * k_words * @sizeOf(u32); // 8192 B
+    const weight_smem_bytes: u32 = per_cta * 16 * k_words * @sizeOf(u32); // per_cta * 4096 B
+    const scratch_bytes: u32 = act_smem_bytes + weight_smem_bytes;
+    comptime std.debug.assert(out_rows % 16 == 0 and elems % 128 == 0);
+
     const impl = struct {
         fn items(rows: u32) u32 {
             if (comptime grid_tokens) {
                 const tok_tiles = (rows + tile_t - 1) / tile_t;
-                return tok_tiles * out_rows * quant.float.row_lanes;
+                return tok_tiles * n_warps * quant.float.row_lanes;
             }
-            return out_rows * quant.float.row_lanes;
+            return n_warps * quant.float.row_lanes;
         }
         fn run(x: anytype, b: anytype, item_lane: u32) void {
             if (comptime builtin.cpu.arch != .nvptx64) return;
-            const warp_global = item_lane / quant.float.row_lanes;
-            const member = item_lane % quant.float.row_lanes;
-            const tok_tile: u32 = if (comptime grid_tokens) warp_global / out_rows else 0;
-            const row = if (comptime grid_tokens) warp_global % out_rows else warp_global;
             const live = b.step().rows;
+            const tok_tiles = (live + tile_t - 1) / tile_t;
+            const cta_id = item_lane / (per_cta * quant.float.row_lanes);
+            const warp_local = x.lane / quant.float.row_lanes;
+            const member = item_lane % quant.float.row_lanes;
+            const row_cta: u32 = if (comptime grid_tokens) cta_id / tok_tiles else cta_id;
+            const tok_tile: u32 = if (comptime grid_tokens) cta_id % tok_tiles else 0;
+            const row_warp: u32 = row_cta * per_cta + warp_local;
+            const group_id = member >> 2; // 0..7
+            const tid = member & 3; // 0..3
+            const r_sub = member >> 4; // 0..1 (2 rows at a time, 16 lanes = 256 B coalesced)
+            const r_col = member & 15; // 0..15 vec4s
+            const warp_row0 = row_warp * 16;
+            const row0 = warp_row0 + group_id;
+            const row1 = row0 + 8;
             const fmt = comptime @TypeOf(b).format(field);
-            const smem_v4 = x.staged(@Vector(4, f32), 0);
-            const smem_f32 = x.staged(f32, 0);
-
-            // When `elems <= 256` and `!grid_tokens` (e.g. `ple_key` 8192x256 BF16),
-            // preload the entire weight row ONCE into registers across all `live` tokens!
-            const preload_all = comptime (!grid_tokens and elems == 256);
-            var w_all: if (preload_all) [8]f32 else void = undefined;
-            if (comptime preload_all) {
-                inline for (0..2) |kb| {
-                    switch (comptime fmt) {
-                        .f32 => {
-                            const w_row = b.tensor(field) + @as(u64, row) * elems + kb * k_chunk + member;
-                            inline for (0..4) |grp| w_all[kb * 4 + grp] = w_row[grp * quant.float.row_lanes];
-                        },
-                        .bf16 => {
-                            const w_row = view(u16, b.tensor(field)) + @as(u64, row) * elems + kb * k_chunk + member;
-                            inline for (0..4) |grp| w_all[kb * 4 + grp] = @bitCast(@as(u32, w_row[grp * quant.float.row_lanes]) << 16);
-                        },
-                        else => @compileError("prefillFloatGemm unsupported format " ++ @tagName(fmt)),
-                    }
-                }
-            }
+            const smem_u32 = x.staged(u32, 0);
+            const smem_v4 = x.staged(@Vector(4, u32), 0);
+            const w_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * (16 * 16);
+            const w_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * (16 * 64);
 
             var tile_start: u32 = if (comptime grid_tokens) tok_tile * tile_t else 0;
             const tile_end: u32 = if (comptime grid_tokens) @min(live, tile_start + tile_t) else live;
             while (tile_start < tile_end) : (tile_start += tile_t) {
                 const tile_len: u32 = @min(tile_t, tile_end - tile_start);
-                var accs: [tile_t]f32 = @splat(0);
-                var k_base: u32 = 0;
-                while (k_base < elems) : (k_base += k_chunk) {
-                    const total_q = tile_len * k_quads;
-                    var q_idx = x.lane;
-                    while (q_idx < total_q) : (q_idx += x.lanes) {
-                        const t_load = q_idx / k_quads;
-                        const q_col = q_idx % k_quads;
-                        const src_ptr = b.regEntry(src_reg, tile_start + t_load, src_entry) + k_base + q_col * 4;
-                        const s_space = comptime @typeInfo(@TypeOf(src_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-                        smem_v4[q_idx] = @as(*align(16) addrspace(s_space) const @Vector(4, f32), @ptrCast(@alignCast(src_ptr))).*;
-                    }
-                    asm volatile ("bar.sync 0;");
+                var accs_lo: [2 * n_tiles]f32 = @splat(0);
+                var accs_hi: [2 * n_tiles]f32 = @splat(0);
 
-                    var w: [4]f32 = undefined;
-                    if (comptime preload_all) {
-                        if (k_base == 0) {
-                            inline for (0..4) |grp| w[grp] = w_all[grp];
-                        } else {
-                            inline for (0..4) |grp| w[grp] = w_all[4 + grp];
+                if (comptime fmt == .bf16) {
+                    // K-chunk = 128 bf16 = 64 u32 (`bf16x2`) per token -> 8 `m16n8k16` steps per chunk.
+                    const k_chunk: u32 = 128;
+                    const w_u32 = view(u32, b.tensor(field));
+                    const w_sp = comptime @typeInfo(@TypeOf(w_u32)).pointer.attrs.@"addrspace" orelse .generic;
+                    const Wide16 = *align(16) addrspace(w_sp) const @Vector(4, u32);
+                    const warp_w = w_u32 + @as(u64, warp_row0) * (elems / 2);
+                    var k_base: u32 = 0;
+                    while (k_base < elems) : (k_base += k_chunk) {
+                        // Cooperatively stage `tile_len x 128` f32 activations -> packed `bf16x2` (`64` u32/tok) in SMEM.
+                        const total_v4 = tile_len * 32; // 32 vec4 f32 = 128 floats per token
+                        var idx = x.lane;
+                        while (idx < total_v4) : (idx += x.lanes) {
+                            const t = idx >> 5;
+                            const q = idx & 31; // 0..31 -> 4 floats -> 2 u32 bf16x2
+                            const src_ptr = b.regEntry(src_reg, tile_start + t, src_entry) + k_base + q * 4;
+                            const s_sp = comptime @typeInfo(@TypeOf(src_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                            const v4 = @as(*align(16) addrspace(s_sp) const @Vector(4, f32), @ptrCast(@alignCast(src_ptr))).*;
+                            smem_u32[t * 64 + q * 2 + 0] = packBf16x2(v4[0], v4[1]);
+                            smem_u32[t * 64 + q * 2 + 1] = packBf16x2(v4[2], v4[3]);
                         }
-                    } else {
-                        switch (comptime fmt) {
-                            .f32 => {
-                                const w_row = b.tensor(field) + @as(u64, row) * elems + k_base + member;
-                                inline for (0..4) |grp| w[grp] = w_row[grp * quant.float.row_lanes];
-                            },
-                            .bf16 => {
-                                const w_row = view(u16, b.tensor(field)) + @as(u64, row) * elems + k_base + member;
-                                inline for (0..4) |grp| w[grp] = @bitCast(@as(u32, w_row[grp * quant.float.row_lanes]) << 16);
-                            },
-                            else => @compileError("prefillFloatGemm unsupported format " ++ @tagName(fmt)),
+                        // Coalesced `LDG.E.128` weight staging: 16 rows x 256 B into SMEM.
+                        const kw_base = k_base / 2;
+                        inline for (0..8) |g| {
+                            const lr: u32 = r_sub + @as(u32, @intCast(g)) * 2;
+                            const w_ptr = warp_w + @as(u64, lr) * (elems / 2) + kw_base + r_col * 4;
+                            w_smem_v4[lr * 16 + r_col] = @as(Wide16, @ptrCast(@alignCast(w_ptr))).*;
                         }
-                    }
+                        asm volatile ("bar.sync 0;");
 
-                    // Stride-32 access: lane `member` reads bank `member` (0 bank conflicts).
-                    inline for (0..tile_t) |t| {
-                        if (t < tile_len) {
-                            var dot = accs[t];
-                            const row_s = smem_f32 + t * k_chunk + member;
-                            inline for (0..4) |grp| {
-                                dot = @mulAdd(f32, w[grp], row_s[grp * quant.float.row_lanes], dot);
+                        inline for (0..8) |ks| {
+                            const s_off = @as(u32, @intCast(ks)) * 8 + tid;
+                            const a0 = w_smem_u32[group_id * 64 + s_off];
+                            const a1 = w_smem_u32[(group_id + 8) * 64 + s_off];
+                            const a2 = w_smem_u32[group_id * 64 + s_off + 4];
+                            const a3 = w_smem_u32[(group_id + 8) * 64 + s_off + 4];
+                            inline for (0..n_tiles) |nt| {
+                                const tok_g = @as(u32, @intCast(nt)) * 8 + group_id;
+                                const b0 = smem_u32[tok_g * 64 + s_off];
+                                const b1 = smem_u32[tok_g * 64 + s_off + 4];
+                                const res = mmaBf16M16N8K16(a0, a1, a2, a3, b0, b1, accs_lo[2 * nt + 0], accs_lo[2 * nt + 1], accs_hi[2 * nt + 0], accs_hi[2 * nt + 1]);
+                                accs_lo[2 * nt + 0] = res.d0;
+                                accs_lo[2 * nt + 1] = res.d1;
+                                accs_hi[2 * nt + 0] = res.d2;
+                                accs_hi[2 * nt + 1] = res.d3;
                             }
-                            accs[t] = dot;
                         }
+                        if (k_base + k_chunk < elems) asm volatile ("bar.sync 0;");
                     }
-                    if (k_base + k_chunk < elems) asm volatile ("bar.sync 0;");
-                }
+                } else if (comptime fmt == .f32) {
+                    // K-chunk = 64 f32 -> 8 `m16n8k8` TF32 steps per chunk, 100%-coalesced `LDG.E.128` weights.
+                    const k_chunk: u32 = 64;
+                    const warp_w = b.tensor(field) + @as(u64, warp_row0) * elems;
+                    const w_sp = comptime @typeInfo(@TypeOf(warp_w)).pointer.attrs.@"addrspace" orelse .generic;
+                    const Wide16F = *align(16) addrspace(w_sp) const @Vector(4, f32);
+                    var k_base: u32 = 0;
+                    while (k_base < elems) : (k_base += k_chunk) {
+                        const total_v4 = tile_len * 16; // 16 vec4 f32 = 64 floats per token
+                        var idx = x.lane;
+                        while (idx < total_v4) : (idx += x.lanes) {
+                            const t = idx >> 4;
+                            const q = idx & 15;
+                            const src_ptr = b.regEntry(src_reg, tile_start + t, src_entry) + k_base + q * 4;
+                            const s_sp = comptime @typeInfo(@TypeOf(src_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                            const v4 = @as(*align(16) addrspace(s_sp) const @Vector(4, f32), @ptrCast(@alignCast(src_ptr))).*;
+                            smem_v4[idx] = .{ cvtTf32(v4[0]), cvtTf32(v4[1]), cvtTf32(v4[2]), cvtTf32(v4[3]) };
+                        }
+                        inline for (0..8) |g| {
+                            const lr: u32 = r_sub + @as(u32, @intCast(g)) * 2;
+                            const w_ptr = warp_w + @as(u64, lr) * elems + k_base + r_col * 4;
+                            const wf = @as(Wide16F, @ptrCast(@alignCast(w_ptr))).*;
+                            w_smem_v4[lr * 16 + r_col] = .{ cvtTf32(wf[0]), cvtTf32(wf[1]), cvtTf32(wf[2]), cvtTf32(wf[3]) };
+                        }
+                        asm volatile ("bar.sync 0;");
 
-                inline for (0..tile_t) |t| {
-                    if (t < tile_len) {
-                        const total = quant.group.warpSum(quant.float.row_lanes, accs[t]);
-                        if (member == 0) b.reg(out_reg, tile_start + @as(u32, @intCast(t)))[row] = total;
+                        inline for (0..8) |ks| {
+                            const s_off = @as(u32, @intCast(ks)) * 8 + tid;
+                            const a0 = w_smem_u32[group_id * 64 + s_off];
+                            const a1 = w_smem_u32[(group_id + 8) * 64 + s_off];
+                            const a2 = w_smem_u32[group_id * 64 + s_off + 4];
+                            const a3 = w_smem_u32[(group_id + 8) * 64 + s_off + 4];
+                            inline for (0..n_tiles) |nt| {
+                                const tok_g = @as(u32, @intCast(nt)) * 8 + group_id;
+                                const b0 = smem_u32[tok_g * 64 + s_off];
+                                const b1 = smem_u32[tok_g * 64 + s_off + 4];
+                                const res = mmaTf32M16N8K8(a0, a1, a2, a3, b0, b1, accs_lo[2 * nt + 0], accs_lo[2 * nt + 1], accs_hi[2 * nt + 0], accs_hi[2 * nt + 1]);
+                                accs_lo[2 * nt + 0] = res.d0;
+                                accs_lo[2 * nt + 1] = res.d1;
+                                accs_hi[2 * nt + 0] = res.d2;
+                                accs_hi[2 * nt + 1] = res.d3;
+                            }
+                        }
+                        if (k_base + k_chunk < elems) asm volatile ("bar.sync 0;");
+                    }
+                } else @compileError("prefillFloatGemm unsupported format " ++ @tagName(fmt));
+
+                inline for (0..n_tiles) |nt| {
+                    const t0: u32 = @intCast(nt * 8 + tid * 2);
+                    const t1: u32 = t0 + 1;
+                    if (t0 < tile_len) {
+                        b.reg(out_reg, tile_start + t0)[row0] = accs_lo[2 * nt + 0];
+                        b.reg(out_reg, tile_start + t0)[row1] = accs_hi[2 * nt + 0];
+                    }
+                    if (t1 < tile_len) {
+                        b.reg(out_reg, tile_start + t1)[row0] = accs_lo[2 * nt + 1];
+                        b.reg(out_reg, tile_start + t1)[row1] = accs_hi[2 * nt + 1];
                     }
                 }
                 if (comptime !grid_tokens) {
@@ -1112,7 +1339,7 @@ fn prefillFloatGemm(
         .lanes = quant.float.row_lanes * per_cta,
         .items = impl.items,
         .run = impl.run,
-        .scratch_bytes = tile_t * k_chunk * @sizeOf(f32),
+        .scratch_bytes = scratch_bytes,
         .own_grid = true,
     };
 }
@@ -1209,21 +1436,41 @@ fn hcMixPrefill(
                 const dst_space = comptime @typeInfo(@TypeOf(dst_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                 const WWide = *align(16) addrspace(w_space) const @Vector(4, f32);
                 const DWide = *align(16) addrspace(dst_space) @Vector(4, f32);
-                var buf: [sub_elems]f32 = undefined;
-                inline for (0..4) |four| {
-                    const off = four * 4;
-                    const w_val = @as(WWide, @ptrCast(@alignCast(w_ptr + off))).*;
-                    const val = (smem_v[four] * scale) * w_val;
-                    @as(DWide, @ptrCast(@alignCast(dst_ptr + off))).* = val;
-                    inline for (0..4) |k| buf[off + k] = val[k];
+                if (comptime quant.act.bits == 8) {
+                    inline for (0..4) |four| {
+                        const off = four * 4;
+                        const w_val = @as(WWide, @ptrCast(@alignCast(w_ptr + off))).*;
+                        const val = (smem_v[four] * scale) * w_val;
+                        @as(DWide, @ptrCast(@alignCast(dst_ptr + off))).* = val;
+                        smem_v[four] = val;
+                    }
+                    if (comptime builtin.cpu.arch == .nvptx64) asm volatile ("bar.sync 0;");
+                    if (sub < subs_per_stream / 2) {
+                        const sub_out = stream * subs_per_stream + sub * 2;
+                        quantizeSub32(
+                            x.staged(f32, 0) + sub * 32,
+                            b.regInts(xn_op.words, token) + sub_out * quant.act.words,
+                            b.reg(xn_op.scales, token) + sub_out,
+                            b.regAs(i32, xn_op.sums, token) + sub_out,
+                        );
+                    }
+                } else {
+                    var buf: [sub_elems]f32 = undefined;
+                    inline for (0..4) |four| {
+                        const off = four * 4;
+                        const w_val = @as(WWide, @ptrCast(@alignCast(w_ptr + off))).*;
+                        const val = (smem_v[four] * scale) * w_val;
+                        @as(DWide, @ptrCast(@alignCast(dst_ptr + off))).* = val;
+                        inline for (0..4) |k| buf[off + k] = val[k];
+                    }
+                    quant.act.quantizeSub(
+                        quant.rows.act_order,
+                        &buf,
+                        b.regInts(xn_op.words, token) + sub_global * quant.act.words,
+                        &b.reg(xn_op.scales, token)[sub_global],
+                        &b.regAs(i32, xn_op.sums, token)[sub_global],
+                    );
                 }
-                quant.act.quantizeSub(
-                    quant.rows.act_order,
-                    &buf,
-                    b.regInts(xn_op.words, token) + sub_global * quant.act.words,
-                    &b.reg(xn_op.scales, token)[sub_global],
-                    &b.regAs(i32, xn_op.sums, token)[sub_global],
-                );
             }
         };
         break :blk .{
@@ -1261,7 +1508,18 @@ fn hcMixPrefill(
                 }
             }
             fn ctaAfter(x: anytype, b: anytype, first: u32) void {
-                if (x.lane < lo_subs) {
+                if (comptime quant.act.bits == 8) {
+                    if (x.lane < lo_subs / 2) {
+                        const token = first / low_rank;
+                        const sub = x.lane * 2;
+                        quantizeSub32(
+                            x.staged(f32, 0) + x.lane * 32,
+                            b.regInts(lo_op.words, token) + sub * quant.act.words,
+                            b.reg(lo_op.scales, token) + sub,
+                            b.regAs(i32, lo_op.sums, token) + sub,
+                        );
+                    }
+                } else if (x.lane < lo_subs) {
                     const token = first / low_rank;
                     quant.act.quantizeSub(
                         quant.rows.act_order,
@@ -1284,17 +1542,16 @@ fn hcMixPrefill(
         };
     };
 
-    // Phase 4: Tensor-Core `IMMA.8816.S8.S8` `hc_gate_mix` + fused `cur`
-    // quantisation (`quant.act.bits == 8`): grid-parallel `tile_t = 16`, `2`
-    // warps/CTA (`16` columns = 1 quant sub-block), zero `warpSum` shuffles,
-    // eliminates the separate `hc_cur_quant` launch (-80 launches/step).
-    if (comptime quant.act.bits == 8 and low_rank == 256 and width % 16 == 0) {
-        const per_cta: u32 = 2; // 2 warps x 8 cols = 16 cols = 1 quant sub-block
+    // Phase 4: Tensor-Core `IMMA.16832` (`Q5_K`/`Q8_0`) / `IMMA.16816` (`Q6_K`)
+    // `hc_gate_mix` + fused `quantizeSub32` of `cur` (`quant.act.bits == 8`):
+    // L2-persistent CTA swizzle, `2` warps x `16` cols = `32` cols = 1 `Q8_32` block.
+    if (comptime quant.act.bits == 8 and low_rank == 256 and width % 32 == 0) {
+        const per_cta: u32 = 2; // 2 warps x 16 cols = 32 cols = 1 quantizeSub32 block
         const tile_t: u32 = 16;
         const n_tiles: u32 = tile_t / 8;
-        const col_warps: u32 = width / 8; // 256
-        const scratch_bytes: u32 = 16 * tile_t * (16 + 4 + 4); // 6 KiB (reused for 1 KiB `cur`)
-        comptime std.debug.assert(scratch_bytes >= tile_t * 16 * 4);
+        const col_warps: u32 = width / 16; // 128
+        const scratch_bytes: u32 = 16 * tile_t * (16 + 4 + 4); // 6 KiB (reused for 2 KiB `cur`)
+        comptime std.debug.assert(scratch_bytes >= tile_t * 32 * 4);
         const gm_impl = struct {
             fn items(rows: u32) u32 {
                 const tok_tiles = (rows + tile_t - 1) / tile_t;
@@ -1302,21 +1559,24 @@ fn hcMixPrefill(
             }
             fn run(x: anytype, b: anytype, item_lane: u32) void {
                 if (comptime builtin.cpu.arch != .nvptx64) return;
-                const warp_global = item_lane / quant.float.row_lanes;
-                const member = item_lane % quant.float.row_lanes;
-                const tok_tile = warp_global / col_warps;
-                const col_warp = warp_global % col_warps;
                 const live = b.step().rows;
+                const tok_tiles = (live + tile_t - 1) / tile_t;
+                const cta_id = item_lane / (per_cta * quant.float.row_lanes);
+                const warp_local = x.lane / quant.float.row_lanes;
+                const member = item_lane % quant.float.row_lanes;
+                const col_cta = cta_id / tok_tiles;
+                const tok_tile = cta_id % tok_tiles;
                 const tile_start = tok_tile * tile_t;
                 if (tile_start >= live) return;
                 const tile_len: u32 = @min(tile_t, live - tile_start);
 
-                const warp_local = x.lane / quant.float.row_lanes;
                 const group_id = member >> 2;
                 const tid = member & 3;
-                const local_col = warp_local * 8 + group_id;
-                const sub_col = col_warp / 2;
-                const col = sub_col * 16 + local_col;
+                const local_col0 = warp_local * 16 + group_id;
+                const local_col1 = local_col0 + 8;
+                const col0 = col_cta * 32 + local_col0;
+                const col1 = col0 + 8;
+                const sub_col_base = col_cta * 2;
 
                 const fmt = comptime @TypeOf(b).format(up_field);
                 const need_sums = comptime (fmt == .q5_k);
@@ -1329,57 +1589,85 @@ fn hcMixPrefill(
                 stageImmaSuperblock(x, b, lo_op, tile_t, need_sums, tile_start, tile_len, 0);
                 asm volatile ("bar.sync 0;");
 
-                var mixed: [2 * n_tiles]f32 = @splat(0);
+                var mixed_lo: [2 * n_tiles]f32 = @splat(0);
+                var mixed_hi: [2 * n_tiles]f32 = @splat(0);
                 var s: u32 = 0;
                 while (s < hc_mult) : (s += 1) {
-                    const row_ptr = up_base + @as(u64, s * width + col) * row_stride;
-                    var accs: [2 * n_tiles]f32 = @splat(0);
+                    const row0_ptr = up_base + @as(u64, s * width + col0) * row_stride;
+                    const row1_ptr = up_base + @as(u64, s * width + col1) * row_stride;
+                    var accs_lo: [2 * n_tiles]f32 = @splat(0);
+                    var accs_hi: [2 * n_tiles]f32 = @splat(0);
                     if (comptime fmt == .q6_k) {
-                        const delta: f32 = @as(*align(2) addrspace(w_space) const f16, @ptrCast(@alignCast(row_ptr + 208))).*;
+                        const delta0: f32 = @as(*align(2) addrspace(w_space) const f16, @ptrCast(@alignCast(row0_ptr + 208))).*;
+                        const delta1: f32 = @as(*align(2) addrspace(w_space) const f16, @ptrCast(@alignCast(row1_ptr + 208))).*;
                         var sub: u32 = 0;
                         while (sub < 16) : (sub += 1) {
-                            const ql_w = loadU32Align2(row_ptr + @as(usize, sub) * 8 + (tid & 1) * 4);
-                            const qh = loadU32Align2(row_ptr + 128 + @as(usize, sub) * 4);
-                            const c: u32 = switch (tid) {
-                                0 => (ql_w & 0x0f0f0f0f) | ((qh & 0x03030303) << 4),
-                                1 => (ql_w & 0x0f0f0f0f) | ((qh & 0x0c0c0c0c) << 2),
-                                2 => ((ql_w >> 4) & 0x0f0f0f0f) | (qh & 0x30303030),
-                                3 => ((ql_w >> 4) & 0x0f0f0f0f) | ((qh >> 2) & 0x30303030),
+                            const ql0 = loadU32Align2(row0_ptr + @as(usize, sub) * 8 + (tid & 1) * 4);
+                            const qh0 = loadU32Align2(row0_ptr + 128 + @as(usize, sub) * 4);
+                            const ql1 = loadU32Align2(row1_ptr + @as(usize, sub) * 8 + (tid & 1) * 4);
+                            const qh1 = loadU32Align2(row1_ptr + 128 + @as(usize, sub) * 4);
+                            const c0: u32 = switch (tid) {
+                                0 => (ql0 & 0x0f0f0f0f) | ((qh0 & 0x03030303) << 4),
+                                1 => (ql0 & 0x0f0f0f0f) | ((qh0 & 0x0c0c0c0c) << 2),
+                                2 => ((ql0 >> 4) & 0x0f0f0f0f) | (qh0 & 0x30303030),
+                                3 => ((ql0 >> 4) & 0x0f0f0f0f) | ((qh0 >> 2) & 0x30303030),
                                 else => unreachable,
                             };
-                            const w_a = ((c | 0x80808080) - 0x20202020) ^ 0x80808080;
-                            const sc: i8 = @bitCast(row_ptr[192 + sub]);
-                            const w_scale = delta * @as(f32, @floatFromInt(sc));
-                            immaAccumSub(x, tile_t, false, sub, group_id, tid, w_a, w_scale, 0, &accs);
+                            const c1: u32 = switch (tid) {
+                                0 => (ql1 & 0x0f0f0f0f) | ((qh1 & 0x03030303) << 4),
+                                1 => (ql1 & 0x0f0f0f0f) | ((qh1 & 0x0c0c0c0c) << 2),
+                                2 => ((ql1 >> 4) & 0x0f0f0f0f) | (qh1 & 0x30303030),
+                                3 => ((ql1 >> 4) & 0x0f0f0f0f) | ((qh1 >> 2) & 0x30303030),
+                                else => unreachable,
+                            };
+                            const w_a0 = ((c0 | 0x80808080) - 0x20202020) ^ 0x80808080;
+                            const w_a1 = ((c1 | 0x80808080) - 0x20202020) ^ 0x80808080;
+                            const sc0: i8 = @bitCast(row0_ptr[192 + sub]);
+                            const sc1: i8 = @bitCast(row1_ptr[192 + sub]);
+                            const w_s0 = delta0 * @as(f32, @floatFromInt(sc0));
+                            const w_s1 = delta1 * @as(f32, @floatFromInt(sc1));
+                            imma16AccumSub(x, tile_t, false, sub, group_id, tid, w_a0, w_a1, w_s0, w_s1, 0, 0, &accs_lo, &accs_hi);
                         }
                     } else if (comptime fmt == .q5_k) {
-                        const header = @as(Wide16, @ptrCast(@alignCast(row_ptr))).*;
-                        const qh_lo = @as(U32Const, @ptrCast(@alignCast(row_ptr + 16 + tid * 4))).*;
-                        const qh_hi = @as(U32Const, @ptrCast(@alignCast(row_ptr + 32 + tid * 4))).*;
-                        inline for (0..4) |pair| {
-                            inline for (0..2) |half| {
-                                const factors = quant.k_quants.decodeHeaderK4(header, @intCast(pair * 2 + half));
-                                const qh_shift: u5 = @intCast(pair * 2 + half);
-                                inline for (0..2) |lane_half| {
-                                    const sub: u32 = @intCast(pair * 4 + half * 2 + lane_half);
-                                    const nibs = @as(U32Const, @ptrCast(@alignCast(row_ptr + 48 + pair * 32 + lane_half * 16 + tid * 4))).*;
-                                    const qh = if (comptime lane_half == 0) qh_lo else qh_hi;
-                                    const low = if (comptime half == 1) (nibs >> 4) & 0x0f0f0f0f else nibs & 0x0f0f0f0f;
-                                    const high = ((qh >> qh_shift) & 0x01010101) << 4;
-                                    immaAccumSub(x, tile_t, true, sub, group_id, tid, low | high, factors.scale, factors.min, &accs);
-                                }
-                            }
+                        const header0 = @as(Wide16, @ptrCast(@alignCast(row0_ptr))).*;
+                        const qh0_lo = @as(U32Const, @ptrCast(@alignCast(row0_ptr + 16 + tid * 4))).*;
+                        const qh0_hi = @as(U32Const, @ptrCast(@alignCast(row0_ptr + 32 + tid * 4))).*;
+                        const header1 = @as(Wide16, @ptrCast(@alignCast(row1_ptr))).*;
+                        const qh1_lo = @as(U32Const, @ptrCast(@alignCast(row1_ptr + 16 + tid * 4))).*;
+                        const qh1_hi = @as(U32Const, @ptrCast(@alignCast(row1_ptr + 32 + tid * 4))).*;
+                        inline for (0..8) |sub32| {
+                            const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
+                            const f1 = quant.k_quants.decodeHeaderK4(header1, @intCast(sub32));
+                            const pair: usize = sub32 >> 1;
+                            const is_hi = (sub32 & 1) != 0;
+                            const qh_shift: u5 = @intCast(sub32);
+                            const off_lo = 48 + pair * 32 + tid * 4;
+                            const nibs0_lo = @as(U32Const, @ptrCast(@alignCast(row0_ptr + off_lo))).*;
+                            const nibs1_lo = @as(U32Const, @ptrCast(@alignCast(row1_ptr + off_lo))).*;
+                            const nibs0_hi = @as(U32Const, @ptrCast(@alignCast(row0_ptr + off_lo + 16))).*;
+                            const nibs1_hi = @as(U32Const, @ptrCast(@alignCast(row1_ptr + off_lo + 16))).*;
+                            const low0_lo = if (is_hi) (nibs0_lo >> 4) & 0x0f0f0f0f else nibs0_lo & 0x0f0f0f0f;
+                            const low1_lo = if (is_hi) (nibs1_lo >> 4) & 0x0f0f0f0f else nibs1_lo & 0x0f0f0f0f;
+                            const low0_hi = if (is_hi) (nibs0_hi >> 4) & 0x0f0f0f0f else nibs0_hi & 0x0f0f0f0f;
+                            const low1_hi = if (is_hi) (nibs1_hi >> 4) & 0x0f0f0f0f else nibs1_hi & 0x0f0f0f0f;
+                            const high0_lo = ((qh0_lo >> qh_shift) & 0x01010101) << 4;
+                            const high1_lo = ((qh1_lo >> qh_shift) & 0x01010101) << 4;
+                            const high0_hi = ((qh0_hi >> qh_shift) & 0x01010101) << 4;
+                            const high1_hi = ((qh1_hi >> qh_shift) & 0x01010101) << 4;
+                            imma1632AccumSub32(x, tile_t, true, tile_len, @intCast(sub32), group_id, tid, low0_lo | high0_lo, low1_lo | high1_lo, low0_hi | high0_hi, low1_hi | high1_hi, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
                         }
                     } else if (comptime fmt == .q8_0) {
-                        const scales_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row_ptr + low_rank));
-                        var sub32: u32 = 0;
-                        while (sub32 < 8) : (sub32 += 1) {
-                            const w_scale: f32 = scales_f16[sub32];
-                            inline for (0..2) |half| {
-                                const sub: u32 = sub32 * 2 + @as(u32, @intCast(half));
-                                const w_a = @as(U32Const, @ptrCast(@alignCast(row_ptr + @as(usize, sub) * 16 + tid * 4))).*;
-                                immaAccumSub(x, tile_t, false, sub, group_id, tid, w_a, w_scale, 0, &accs);
-                            }
+                        const scales0_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row0_ptr + low_rank));
+                        const scales1_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row1_ptr + low_rank));
+                        inline for (0..8) |sub32| {
+                            const ws0: f32 = scales0_f16[sub32];
+                            const ws1: f32 = scales1_f16[sub32];
+                            const off_lo = @as(usize, sub32) * 32 + tid * 4;
+                            const w_a0 = @as(U32Const, @ptrCast(@alignCast(row0_ptr + off_lo))).*;
+                            const w_a1 = @as(U32Const, @ptrCast(@alignCast(row1_ptr + off_lo))).*;
+                            const w_a2 = @as(U32Const, @ptrCast(@alignCast(row0_ptr + off_lo + 16))).*;
+                            const w_a3 = @as(U32Const, @ptrCast(@alignCast(row1_ptr + off_lo + 16))).*;
+                            imma1632AccumSub32(x, tile_t, false, tile_len, @intCast(sub32), group_id, tid, w_a0, w_a1, w_a2, w_a3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
                         }
                     } else @compileError("hcMixPrefill expects Q5_K, Q6_K or Q8_0 up_field");
 
@@ -1387,42 +1675,49 @@ fn hcMixPrefill(
                         const t0: u32 = @intCast(nt * 8 + tid * 2);
                         const t1: u32 = t0 + 1;
                         if (t0 < tile_len) {
-                            const x0 = b.regEntry("hc_xn", tile_start + t0, slot_entry)[s * width + col];
-                            mixed[2 * nt + 0] = @mulAdd(f32, x0, mathx.fastSigmoid(accs[2 * nt + 0]), mixed[2 * nt + 0]);
+                            const xn0 = b.regEntry("hc_xn", tile_start + t0, slot_entry);
+                            mixed_lo[2 * nt + 0] = @mulAdd(f32, xn0[s * width + col0], mathx.fastSigmoid(accs_lo[2 * nt + 0]), mixed_lo[2 * nt + 0]);
+                            mixed_hi[2 * nt + 0] = @mulAdd(f32, xn0[s * width + col1], mathx.fastSigmoid(accs_hi[2 * nt + 0]), mixed_hi[2 * nt + 0]);
                         }
                         if (t1 < tile_len) {
-                            const x1 = b.regEntry("hc_xn", tile_start + t1, slot_entry)[s * width + col];
-                            mixed[2 * nt + 1] = @mulAdd(f32, x1, mathx.fastSigmoid(accs[2 * nt + 1]), mixed[2 * nt + 1]);
+                            const xn1 = b.regEntry("hc_xn", tile_start + t1, slot_entry);
+                            mixed_lo[2 * nt + 1] = @mulAdd(f32, xn1[s * width + col0], mathx.fastSigmoid(accs_lo[2 * nt + 1]), mixed_lo[2 * nt + 1]);
+                            mixed_hi[2 * nt + 1] = @mulAdd(f32, xn1[s * width + col1], mathx.fastSigmoid(accs_hi[2 * nt + 1]), mixed_hi[2 * nt + 1]);
                         }
                     }
                 }
                 asm volatile ("bar.sync 0;");
 
-                // Write `cur` and stage `cur_smem[tile_t][16]` for fused parallel quantisation.
+                // Write `cur` and stage `cur_smem[tile_t][32]` for fused parallel `quantizeSub32`.
                 const cur_smem = x.staged(f32, 0);
                 inline for (0..n_tiles) |nt| {
                     const t0: u32 = @intCast(nt * 8 + tid * 2);
                     const t1: u32 = t0 + 1;
                     if (t0 < tile_len) {
-                        const v0 = mixed[2 * nt + 0] * inv_hc;
-                        b.regEntry("cur", tile_start + t0, out_entry)[col] = v0;
-                        cur_smem[t0 * 16 + local_col] = v0;
+                        const v0_lo = mixed_lo[2 * nt + 0] * inv_hc;
+                        const v0_hi = mixed_hi[2 * nt + 0] * inv_hc;
+                        b.regEntry("cur", tile_start + t0, out_entry)[col0] = v0_lo;
+                        b.regEntry("cur", tile_start + t0, out_entry)[col1] = v0_hi;
+                        cur_smem[t0 * 32 + local_col0] = v0_lo;
+                        cur_smem[t0 * 32 + local_col1] = v0_hi;
                     }
                     if (t1 < tile_len) {
-                        const v1 = mixed[2 * nt + 1] * inv_hc;
-                        b.regEntry("cur", tile_start + t1, out_entry)[col] = v1;
-                        cur_smem[t1 * 16 + local_col] = v1;
+                        const v1_lo = mixed_lo[2 * nt + 1] * inv_hc;
+                        const v1_hi = mixed_hi[2 * nt + 1] * inv_hc;
+                        b.regEntry("cur", tile_start + t1, out_entry)[col0] = v1_lo;
+                        b.regEntry("cur", tile_start + t1, out_entry)[col1] = v1_hi;
+                        cur_smem[t1 * 32 + local_col0] = v1_lo;
+                        cur_smem[t1 * 32 + local_col1] = v1_hi;
                     }
                 }
                 asm volatile ("bar.sync 0;");
                 if (x.lane < tile_len) {
                     const tok = tile_start + x.lane;
-                    quant.act.quantizeSub(
-                        quant.rows.act_order,
-                        cur_smem + x.lane * 16,
-                        b.regInts("cur_q", tok) + sub_col * quant.act.words,
-                        &b.reg("cur_s", tok)[sub_col],
-                        &b.regAs(i32, "cur_n", tok)[sub_col],
+                    quantizeSub32(
+                        cur_smem + x.lane * 32,
+                        b.regInts("cur_q", tok) + sub_col_base * quant.act.words,
+                        b.reg("cur_s", tok) + sub_col_base,
+                        b.regAs(i32, "cur_n", tok) + sub_col_base,
                     );
                 }
             }
@@ -1763,6 +2058,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             prefillGemm("gdn_ba", "ssm_beta_alpha", 2 * n_v_heads, width, cur_op, "gdn_ba"),
             gdnConvQkBaPrefill(),
             gdnConvRingSave(),
+            gdnWyPrepPrefill(),
             gdnDeltaUpdateSqPrefill(),
             gdnOutNormQuantPrefill(),
             prefillSplitKQ8Gemm("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, 2, gdn_op, "block_out_part"),
@@ -1901,94 +2197,505 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             };
         }
 
-        /// In-register batched Gated DeltaNet recurrence: reads `ssm_state`
-        /// **once** from `(pos0 - 1) % ssm_slots`, steps `0..live-1` strictly
-        /// in 4 registers per lane using `fastExp2`, and writes back **once** to
-        /// `(pos0 + live - 1) % ssm_slots`.
-        fn gdnDeltaUpdateSqPrefill() desc.Phase {
-            const per_cta: u32 = 8; // 8 rows of the SAME head per CTA -> 8x reuse of SMEM-staged k, q, decay, beta!
-            const tile_t: u32 = 16;
-            const k_bytes: usize = tile_t * head_dim * @sizeOf(f32); // 8192 B
-            const q_bytes: usize = tile_t * head_dim * @sizeOf(f32); // 8192 B
-            const db_bytes: usize = tile_t * 2 * @sizeOf(f32); // 128 B
-            const scratch_bytes: u32 = k_bytes + q_bytes + db_bytes;
+        /// Phase A of Chunk-Parallel WY Gated DeltaNet (`C = 32`, `32 * ceil(live/32)`
+        /// CTAs = 100% chunk-parallel, zero `v_tile` duplication, `22.5 KiB` SMEM):
+        /// computes `A = strict_tril(beta * exp(G_r - G_c) * K K^T)`, inverts
+        /// `T = (I + A)^{-1}`, and computes `P = tril(exp(G_r - G_c) * Q K^T)` on
+        /// `BF16` Tensor Cores, storing packed `bf16x2` `(T, P)` into `gdn_wy_tp`.
+        fn gdnWyPrepPrefill() desc.Phase {
+            const chunk_size: u32 = 32;
+            const per_cta: u32 = 4; // 4 warps = 128 threads/CTA
+            const k_off: usize = 0; // 32 x 64 u32 (bf16x2) = 8192 B
+            const q_off: usize = 8192; // 32 x 64 u32 (bf16x2) = 8192 B
+            const a_off: usize = 16384; // 32 x 32 f32 = 4096 B
+            const t_off: usize = 20480; // 32 x 32 bf16 = 2048 B
+            const meta_off: usize = 22528; // 2 x 32 f32 = 256 B
+            const scratch_bytes: u32 = 22784; // 22.25 KiB (<= 24 KiB -> 2 CTAs/SM!)
             const log2_e: f32 = std.math.log2e;
-            comptime std.debug.assert(head_dim % per_cta == 0);
             const impl = struct {
-                fn items(_: u32) u32 {
-                    return dims.ssm_d_inner * quant.float.row_lanes;
+                fn items(rows: u32) u32 {
+                    const n_chunks = (rows + chunk_size - 1) / chunk_size;
+                    return n_v_heads * n_chunks * per_cta * quant.float.row_lanes;
                 }
                 fn run(x: anytype, b: anytype, item_lane: u32) void {
                     if (comptime builtin.cpu.arch != .nvptx64) return;
-                    const item = item_lane / quant.float.row_lanes;
-                    const member = item_lane % quant.float.row_lanes;
-                    const head = item / head_dim;
-                    const row = item % head_dim;
+                    const live = b.step().rows;
+                    const n_chunks = (live + chunk_size - 1) / chunk_size;
+                    const cta = item_lane / (per_cta * quant.float.row_lanes);
+                    const head = cta / n_chunks;
+                    const chunk = cta % n_chunks;
+                    const chunk_start = chunk * chunk_size;
+                    const chunk_len: u32 = @min(chunk_size, live - chunk_start);
                     const qk_head = head % n_k_heads;
+
+                    const warp = x.lane / quant.float.row_lanes;
+                    const member = x.lane % quant.float.row_lanes;
+                    const group_id = member >> 2;
+                    const tid = member & 3;
+                    const warp_r = warp >> 1;
+                    const warp_c = warp & 1;
+                    const r0 = warp_r * 16 + group_id;
+                    const r1 = r0 + 8;
+
+                    const smem_k_u32 = x.staged(u32, k_off);
+                    const smem_q_u32 = x.staged(u32, q_off);
+                    const smem_a = x.staged(f32, a_off);
+                    const smem_t_bf16 = x.staged(u16, t_off);
+                    const smem_t_u32 = x.staged(u32, t_off);
+                    const smem_g = x.staged(f32, meta_off);
+                    const smem_beta = smem_g + 32;
+
+                    // Stage K and Q (`bf16x2`, 8 KiB each) + prefix sum G[0..31].
+                    var idx: u32 = x.lane;
+                    while (idx < 32 * 32) : (idx += 128) {
+                        const t = idx >> 5;
+                        const m = idx & 31;
+                        if (t < chunk_len) {
+                            const k_ptr = b.reg("gdn_k", chunk_start + t) + qk_head * head_dim + m * 4;
+                            const q_ptr = b.reg("gdn_q", chunk_start + t) + qk_head * head_dim + m * 4;
+                            const k_sp = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                            const q_sp = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                            const kv4 = @as(*align(16) addrspace(k_sp) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
+                            const qv4 = @as(*align(16) addrspace(q_sp) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                            smem_k_u32[t * 64 + m * 2 + 0] = packBf16x2(kv4[0], kv4[1]);
+                            smem_k_u32[t * 64 + m * 2 + 1] = packBf16x2(kv4[2], kv4[3]);
+                            smem_q_u32[t * 64 + m * 2 + 0] = packBf16x2(qv4[0], qv4[1]);
+                            smem_q_u32[t * 64 + m * 2 + 1] = packBf16x2(qv4[2], qv4[3]);
+                        } else {
+                            smem_k_u32[t * 64 + m * 2 + 0] = 0;
+                            smem_k_u32[t * 64 + m * 2 + 1] = 0;
+                            smem_q_u32[t * 64 + m * 2 + 0] = 0;
+                            smem_q_u32[t * 64 + m * 2 + 1] = 0;
+                        }
+                    }
+                    if (warp == 0) {
+                        const g_val: f32 = if (member < chunk_len) b.reg("gdn_gate", chunk_start + member)[head] else 0.0;
+                        const b_val: f32 = if (member < chunk_len) b.reg("gdn_beta", chunk_start + member)[head] else 0.0;
+                        var g_cum = g_val;
+                        inline for (.{ 1, 2, 4, 8, 16 }) |delta| {
+                            const up_bits = asm volatile ("shfl.sync.up.b32 %[out], %[in], %[d], 0x0, 0xffffffff;"
+                                : [out] "=r" (-> u32),
+                                : [in] "r" (@as(u32, @bitCast(g_cum))),
+                                  [d] "r" (@as(u32, delta)),
+                            );
+                            if (member >= delta) g_cum += @as(f32, @bitCast(up_bits));
+                        }
+                        smem_g[member] = g_cum;
+                        smem_beta[member] = b_val;
+                    }
+                    asm volatile ("bar.sync 0;");
+
+                    // Compute BOTH K K^T and Q K^T (`32 x 32` each) in one pass over `smem_k_u32`.
+                    var kk_acc: [2][4]f32 = .{ @splat(0), @splat(0) };
+                    var qk_acc: [2][4]f32 = .{ @splat(0), @splat(0) };
+                    inline for (0..8) |ks| {
+                        const kw: u32 = @intCast(ks * 8);
+                        const ka0 = smem_k_u32[r0 * 64 + kw + tid];
+                        const ka1 = smem_k_u32[r1 * 64 + kw + tid];
+                        const ka2 = smem_k_u32[r0 * 64 + kw + tid + 4];
+                        const ka3 = smem_k_u32[r1 * 64 + kw + tid + 4];
+                        const qa0 = smem_q_u32[r0 * 64 + kw + tid];
+                        const qa1 = smem_q_u32[r1 * 64 + kw + tid];
+                        const qa2 = smem_q_u32[r0 * 64 + kw + tid + 4];
+                        const qa3 = smem_q_u32[r1 * 64 + kw + tid + 4];
+                        inline for (0..2) |nt| {
+                            const cg = warp_c * 16 + @as(u32, @intCast(nt)) * 8 + group_id;
+                            const b0 = smem_k_u32[cg * 64 + kw + tid];
+                            const b1 = smem_k_u32[cg * 64 + kw + tid + 4];
+                            const rkk = mmaBf16M16N8K16(ka0, ka1, ka2, ka3, b0, b1, kk_acc[nt][0], kk_acc[nt][1], kk_acc[nt][2], kk_acc[nt][3]);
+                            kk_acc[nt] = .{ rkk.d0, rkk.d1, rkk.d2, rkk.d3 };
+                            const rqk = mmaBf16M16N8K16(qa0, qa1, qa2, qa3, b0, b1, qk_acc[nt][0], qk_acc[nt][1], qk_acc[nt][2], qk_acc[nt][3]);
+                            qk_acc[nt] = .{ rqk.d0, rqk.d1, rqk.d2, rqk.d3 };
+                        }
+                    }
+
+                    // Write A into `smem_a` and P (`bf16x2`) directly to `gdn_wy_tp[tok][head*32 + 16..31]`.
+                    const g_r0 = smem_g[r0];
+                    const g_r1 = smem_g[r1];
+                    const b_r0 = smem_beta[r0];
+                    const b_r1 = smem_beta[r1];
+                    const tp_head_off = head * 32;
+                    inline for (0..2) |nt| {
+                        const c0 = warp_c * 16 + @as(u32, @intCast(nt)) * 8 + tid * 2;
+                        const c1 = c0 + 1;
+                        const g_c0 = smem_g[c0];
+                        const g_c1 = smem_g[c1];
+                        const d00 = if (r0 >= c0) fastExp2((g_r0 - g_c0) * log2_e) else 0.0;
+                        const d01 = if (r0 >= c1) fastExp2((g_r0 - g_c1) * log2_e) else 0.0;
+                        const d10 = if (r1 >= c0) fastExp2((g_r1 - g_c0) * log2_e) else 0.0;
+                        const d11 = if (r1 >= c1) fastExp2((g_r1 - g_c1) * log2_e) else 0.0;
+                        smem_a[r0 * 32 + c0] = if (r0 > c0) b_r0 * d00 * kk_acc[nt][0] else 0.0;
+                        smem_a[r0 * 32 + c1] = if (r0 > c1) b_r0 * d01 * kk_acc[nt][1] else 0.0;
+                        smem_a[r1 * 32 + c0] = if (r1 > c0) b_r1 * d10 * kk_acc[nt][2] else 0.0;
+                        smem_a[r1 * 32 + c1] = if (r1 > c1) b_r1 * d11 * kk_acc[nt][3] else 0.0;
+                        if (r0 < chunk_len) {
+                            b.regInts("gdn_wy_tp", chunk_start + r0)[tp_head_off + 16 + (c0 >> 1)] = packBf16x2(d00 * qk_acc[nt][0], d01 * qk_acc[nt][1]);
+                        }
+                        if (r1 < chunk_len) {
+                            b.regInts("gdn_wy_tp", chunk_start + r1)[tp_head_off + 16 + (c0 >> 1)] = packBf16x2(d10 * qk_acc[nt][2], d11 * qk_acc[nt][3]);
+                        }
+                    }
+                    asm volatile ("bar.sync 0;");
+
+                    // Invert M = I + A -> T (`bf16`) in `smem_t_bf16`, then store `T` coalesced to `gdn_wy_tp`.
+                    if (warp == 0) {
+                        const j = member;
+                        var i: u32 = 0;
+                        while (i < 32) : (i += 1) {
+                            if (i < j) {
+                                smem_t_bf16[i * 32 + j] = 0;
+                            } else if (i == j) {
+                                smem_t_bf16[i * 32 + j] = 0x3f80;
+                            } else {
+                                var sum: f32 = 0.0;
+                                var k_i: u32 = j;
+                                while (k_i < i) : (k_i += 1) {
+                                    const t_val: f32 = @bitCast(@as(u32, smem_t_bf16[k_i * 32 + j]) << 16);
+                                    sum = @mulAdd(f32, smem_a[i * 32 + k_i], t_val, sum);
+                                }
+                                smem_t_bf16[i * 32 + j] = @truncate(packBf16x2(-sum, 0.0));
+                            }
+                        }
+                    }
+                    asm volatile ("bar.sync 0;");
+
+                    idx = x.lane;
+                    while (idx < chunk_len * 16) : (idx += 128) {
+                        const t = idx >> 4;
+                        const w = idx & 15;
+                        b.regInts("gdn_wy_tp", chunk_start + t)[tp_head_off + w] = smem_t_u32[idx];
+                    }
+                }
+            };
+            return .{
+                .name = "gdn_wy_prep",
+                .lanes = quant.float.row_lanes * per_cta,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = scratch_bytes,
+                .own_grid = true,
+            };
+        }
+
+        /// Phase B of Chunk-Parallel WY Gated DeltaNet (`C = 32`, `8` CTAs/head =
+        /// `256` CTAs, `16` v-rows/CTA, `22.5 KiB` SMEM = 2 CTAs/SM): consumes
+        /// precomputed `(T, P)` from `gdn_wy_tp` (zero `K K^T`, zero `(I+A)^{-1}`,
+        /// zero `Q K^T`) and runs ONLY the 28-MMA inter-chunk recurrence per chunk.
+        fn gdnDeltaUpdateSqPrefill() desc.Phase {
+            const chunk_size: u32 = 32;
+            const v_tiles: u32 = head_dim / 16; // 8 CTAs per head (16 v-rows/CTA -> 256 CTAs)
+            const per_cta: u32 = 4; // 4 warps = 128 threads/CTA
+            const s_off: usize = 0; // 16 x 128 f32 = 8192 B (FP32 persistent state)
+            const k_off: usize = 8192; // 32 x 64 u32 (bf16x2) = 8192 B
+            const t_off: usize = 16384; // 32 x 16 u32 (`T`, 2 KiB) + `P` (2 KiB) = 4096 B
+            const rhs_off: usize = 20480; // `RHS`/`Q_tile` (2 KiB) + `U_eff` (2 KiB) = 4096 B
+            const meta_off: usize = 24576; // 3 x 32 f32 = 384 B (total 24,960 B? Keep <= 24,576 B!)
+            _ = meta_off;
+            // Pack `P` into `t_off + 2048` only when needed? No, `T` (2 KiB) is dead after Step 2 -> reuse `t_off` for `P`!
+            const scratch_bytes: u32 = 23040; // 22.5 KiB (<= 24 KiB -> 2 CTAs/SM!)
+            const ueff_off: usize = 18432; // 2048 B (`32 x 16` f32)
+            const rhs_q_off: usize = 20480; // 2048 B (`RHS` 32x16 f32, then `Q_tile` 32x16 bf16x2)
+            const meta_off2: usize = 22528; // 512 B
+            const log2_e: f32 = std.math.log2e;
+            comptime std.debug.assert(head_dim == 128 and v_tiles == 8);
+            _ = rhs_off;
+            const impl = struct {
+                fn items(_: u32) u32 {
+                    return n_v_heads * v_tiles * per_cta * quant.float.row_lanes;
+                }
+                fn run(x: anytype, b: anytype, item_lane: u32) void {
+                    if (comptime builtin.cpu.arch != .nvptx64) return;
+                    const cta = item_lane / (per_cta * quant.float.row_lanes);
+                    const head = cta / v_tiles;
+                    const v_tile = cta % v_tiles;
+                    const v_base = v_tile * 16;
+                    const qk_head = head % n_k_heads;
+                    const warp = x.lane / quant.float.row_lanes;
+                    const member = x.lane % quant.float.row_lanes;
+                    const group_id = member >> 2;
+                    const tid = member & 3;
+                    const warp_r = warp >> 1;
+                    const warp_c = warp & 1;
+                    const r0 = warp_r * 16 + group_id;
+                    const r1 = r0 + 8;
+                    const cg_v = warp_c * 8 + group_id;
+                    const cv0 = warp_c * 8 + tid * 2;
+                    const cv1 = cv0 + 1;
+
                     const pos0 = b.step().pos;
                     const live = b.step().rows;
                     const state_base = b.state("ssm_state");
                     const state_space = comptime @typeInfo(@TypeOf(state_base)).pointer.attrs.@"addrspace" orelse .generic;
-                    const cell_off = (@as(u64, head) * head_dim + row) * head_dim;
                     const S4 = *align(16) addrspace(state_space) @Vector(4, f32);
                     const S4Const = *align(16) addrspace(state_space) const @Vector(4, f32);
 
-                    const smem_k = x.staged(@Vector(4, f32), 0);
-                    const smem_q = x.staged(@Vector(4, f32), k_bytes);
-                    const smem_db = x.staged(f32, k_bytes + q_bytes);
+                    const smem_s = x.staged(f32, s_off);
+                    const smem_s_v4 = x.staged(@Vector(4, f32), s_off);
+                    const smem_k_u32 = x.staged(u32, k_off);
+                    const smem_tp_u32 = x.staged(u32, t_off); // 2 KiB (`T`, then `P`, then `U_eff_tilde^T`)
+                    const smem_ueff = x.staged(f32, ueff_off); // 2 KiB (`U_eff`)
+                    const smem_rhs = x.staged(f32, rhs_q_off); // 2 KiB (`RHS`, then `Q_tile`)
+                    const smem_qt_u32 = x.staged(u32, rhs_q_off); // 2 KiB (`Q_tile`)
+                    const smem_beta = x.staged(f32, meta_off2);
+                    const smem_exp_g = smem_beta + 32;
+                    const smem_exp_g_end = smem_beta + 64;
 
+                    // Step 0: load initial state S[v_base..v_base+15][0..127] ONCE into SMEM.
                     const direct_slot = (comptime paged) and ((b.step().flags & 2) != 0);
                     const prev_off = if (direct_slot) @as(u64, targetSlot(b)) * ssm_elems else ssmPrevSlot(pos0);
-                    var s_vec = @as(S4Const, @ptrCast(@alignCast(state_base + prev_off + cell_off + member * 4))).*;
+                    const s_tile_off = (@as(u64, head) * head_dim + v_base) * head_dim;
+                    const s_src = state_base + prev_off + s_tile_off;
+                    var idx: u32 = x.lane;
+                    while (idx < 16 * 32) : (idx += 128) {
+                        smem_s_v4[idx] = @as(S4Const, @ptrCast(@alignCast(s_src + @as(u64, idx) * 4))).*;
+                    }
+                    asm volatile ("bar.sync 0;");
 
-                    var tile_start: u32 = 0;
-                    while (tile_start < live) : (tile_start += tile_t) {
-                        const tile_len: u32 = @min(tile_t, live - tile_start);
-                        // Cooperatively stage `tile_len` tokens of `k`, `q` (32 vec4/tok) and `decay`/`beta` into SMEM.
-                        const total_v4 = tile_len * 32;
-                        var idx = x.lane;
-                        while (idx < total_v4) : (idx += x.lanes) {
+                    const tp_head_off = head * 32;
+                    const v_head_off = 2 * qk_width + head * head_dim + v_base;
+                    const out_head_off = head * head_dim + v_base;
+
+                    var chunk_start: u32 = 0;
+                    while (chunk_start < live) : (chunk_start += chunk_size) {
+                        const chunk_len: u32 = @min(chunk_size, live - chunk_start);
+
+                        // Stage K (`bf16x2`, 8 KiB) + T (`bf16x2`, 2 KiB) + beta/exp_g/exp_g_end.
+                        idx = x.lane;
+                        while (idx < 32 * 32) : (idx += 128) {
                             const t = idx >> 5;
                             const m = idx & 31;
-                            const tok = tile_start + t;
-                            const k_ptr = b.reg("gdn_k", tok) + qk_head * head_dim + m * 4;
-                            const q_ptr = b.reg("gdn_q", tok) + qk_head * head_dim + m * 4;
-                            const k_sp = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-                            const q_sp = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-                            smem_k[idx] = @as(*align(16) addrspace(k_sp) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
-                            smem_q[idx] = @as(*align(16) addrspace(q_sp) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                            if (t < chunk_len) {
+                                const k_ptr = b.reg("gdn_k", chunk_start + t) + qk_head * head_dim + m * 4;
+                                const k_sp = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const v4 = @as(*align(16) addrspace(k_sp) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
+                                smem_k_u32[t * 64 + m * 2 + 0] = packBf16x2(v4[0], v4[1]);
+                                smem_k_u32[t * 64 + m * 2 + 1] = packBf16x2(v4[2], v4[3]);
+                            } else {
+                                smem_k_u32[t * 64 + m * 2 + 0] = 0;
+                                smem_k_u32[t * 64 + m * 2 + 1] = 0;
+                            }
                         }
-                        if (x.lane < tile_len) {
-                            const tok = tile_start + x.lane;
-                            smem_db[x.lane * 2 + 0] = fastExp2(b.reg("gdn_gate", tok)[head] * log2_e);
-                            smem_db[x.lane * 2 + 1] = b.reg("gdn_beta", tok)[head];
+                        idx = x.lane;
+                        while (idx < 32 * 16) : (idx += 128) {
+                            const t = idx >> 4;
+                            const w = idx & 15;
+                            smem_tp_u32[idx] = if (t < chunk_len) b.regInts("gdn_wy_tp", chunk_start + t)[tp_head_off + w] else 0;
+                        }
+                        if (warp == 0) {
+                            const g_val: f32 = if (member < chunk_len) b.reg("gdn_gate", chunk_start + member)[head] else 0.0;
+                            const b_val: f32 = if (member < chunk_len) b.reg("gdn_beta", chunk_start + member)[head] else 0.0;
+                            var g_cum = g_val;
+                            inline for (.{ 1, 2, 4, 8, 16 }) |delta| {
+                                const up_bits = asm volatile ("shfl.sync.up.b32 %[out], %[in], %[d], 0x0, 0xffffffff;"
+                                    : [out] "=r" (-> u32),
+                                    : [in] "r" (@as(u32, @bitCast(g_cum))),
+                                      [d] "r" (@as(u32, delta)),
+                                );
+                                if (member >= delta) g_cum += @as(f32, @bitCast(up_bits));
+                            }
+                            const g_end: f32 = @bitCast(shflIdx(@bitCast(g_cum), 31));
+                            smem_beta[member] = b_val;
+                            smem_exp_g[member] = fastExp2(g_cum * log2_e);
+                            smem_exp_g_end[member] = fastExp2((g_end - g_cum) * log2_e);
                         }
                         asm volatile ("bar.sync 0;");
 
-                        var t: u32 = 0;
-                        while (t < tile_len) : (t += 1) {
-                            const tok = tile_start + t;
-                            const decay = smem_db[t * 2 + 0];
-                            const beta = smem_db[t * 2 + 1];
-                            const v_val = b.reg("gdn_conv_silu", tok)[2 * qk_width + item];
-                            const k_vec = smem_k[t * 32 + member];
-                            const q_vec = smem_q[t * 32 + member];
-                            const decayed = s_vec * @as(@Vector(4, f32), @splat(decay));
-                            var sk_part: f32 = 0;
-                            inline for (0..4) |lane| sk_part = @mulAdd(f32, decayed[lane], k_vec[lane], sk_part);
-                            const sk_total = quant.group.warpSum(quant.float.row_lanes, sk_part);
-                            const delta_j = (v_val - sk_total) * beta;
-                            s_vec = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
-                            var sq_part: f32 = 0;
-                            inline for (0..4) |lane| sq_part = @mulAdd(f32, s_vec[lane], q_vec[lane], sq_part);
-                            const sq_total = quant.group.warpSum(quant.float.row_lanes, sq_part);
-                            if (member == 0) b.reg("gdn_attn_out", tok)[item] = sq_total * gdn_scale;
+                        // Step 1: KS = K @ S^T (`32 x 16`, 8 BF16 MMAs/warp) -> RHS into `smem_rhs`.
+                        var ks_d0: f32 = 0;
+                        var ks_d1: f32 = 0;
+                        var ks_d2: f32 = 0;
+                        var ks_d3: f32 = 0;
+                        inline for (0..8) |ks| {
+                            const kw: u32 = @intCast(ks * 8);
+                            const a0 = smem_k_u32[r0 * 64 + kw + tid];
+                            const a1 = smem_k_u32[r1 * 64 + kw + tid];
+                            const a2 = smem_k_u32[r0 * 64 + kw + tid + 4];
+                            const a3 = smem_k_u32[r1 * 64 + kw + tid + 4];
+                            const s_off0 = cg_v * 128 + kw * 2 + tid * 2;
+                            const b0 = packBf16x2(smem_s[s_off0], smem_s[s_off0 + 1]);
+                            const b1 = packBf16x2(smem_s[s_off0 + 8], smem_s[s_off0 + 9]);
+                            const res = mmaBf16M16N8K16(a0, a1, a2, a3, b0, b1, ks_d0, ks_d1, ks_d2, ks_d3);
+                            ks_d0 = res.d0;
+                            ks_d1 = res.d1;
+                            ks_d2 = res.d2;
+                            ks_d3 = res.d3;
                         }
-                        if (tile_start + tile_t < live) asm volatile ("bar.sync 0;");
+                        const b_r0 = smem_beta[r0];
+                        const b_r1 = smem_beta[r1];
+                        const eg_r0 = smem_exp_g[r0];
+                        const eg_r1 = smem_exp_g[r1];
+                        const v00: f32 = if (r0 < chunk_len) b.reg("gdn_conv_silu", chunk_start + r0)[v_head_off + cv0] else 0.0;
+                        const v01: f32 = if (r0 < chunk_len) b.reg("gdn_conv_silu", chunk_start + r0)[v_head_off + cv1] else 0.0;
+                        const v10: f32 = if (r1 < chunk_len) b.reg("gdn_conv_silu", chunk_start + r1)[v_head_off + cv0] else 0.0;
+                        const v11: f32 = if (r1 < chunk_len) b.reg("gdn_conv_silu", chunk_start + r1)[v_head_off + cv1] else 0.0;
+                        smem_rhs[r0 * 16 + cv0] = b_r0 * (v00 - eg_r0 * ks_d0);
+                        smem_rhs[r0 * 16 + cv1] = b_r0 * (v01 - eg_r0 * ks_d1);
+                        smem_rhs[r1 * 16 + cv0] = b_r1 * (v10 - eg_r1 * ks_d2);
+                        smem_rhs[r1 * 16 + cv1] = b_r1 * (v11 - eg_r1 * ks_d3);
+                        asm volatile ("bar.sync 0;");
+
+                        // Step 2: U_eff = T @ RHS (`32 x 16`, 2 BF16 MMAs/warp) -> `smem_ueff`.
+                        var u_d0: f32 = 0;
+                        var u_d1: f32 = 0;
+                        var u_d2: f32 = 0;
+                        var u_d3: f32 = 0;
+                        inline for (0..2) |k_s| {
+                            const kw: u32 = @intCast(k_s * 8);
+                            const a0 = smem_tp_u32[r0 * 16 + kw + tid];
+                            const a1 = smem_tp_u32[r1 * 16 + kw + tid];
+                            const a2 = smem_tp_u32[r0 * 16 + kw + tid + 4];
+                            const a3 = smem_tp_u32[r1 * 16 + kw + tid + 4];
+                            const kr0 = kw * 2 + tid * 2;
+                            const kr1 = kr0 + 8;
+                            const b0 = packBf16x2(smem_rhs[kr0 * 16 + cg_v], smem_rhs[(kr0 + 1) * 16 + cg_v]);
+                            const b1 = packBf16x2(smem_rhs[kr1 * 16 + cg_v], smem_rhs[(kr1 + 1) * 16 + cg_v]);
+                            const res = mmaBf16M16N8K16(a0, a1, a2, a3, b0, b1, u_d0, u_d1, u_d2, u_d3);
+                            u_d0 = res.d0;
+                            u_d1 = res.d1;
+                            u_d2 = res.d2;
+                            u_d3 = res.d3;
+                        }
+                        smem_ueff[r0 * 16 + cv0] = u_d0;
+                        smem_ueff[r0 * 16 + cv1] = u_d1;
+                        smem_ueff[r1 * 16 + cv0] = u_d2;
+                        smem_ueff[r1 * 16 + cv1] = u_d3;
+                        asm volatile ("bar.sync 0;");
+
+                        // Step 3: Stage P into `smem_tp_u32` (T is dead!) and stream Q into `smem_qt_u32` for QS = Q @ S^T.
+                        idx = x.lane;
+                        while (idx < 32 * 16) : (idx += 128) {
+                            const t = idx >> 4;
+                            const w = idx & 15;
+                            smem_tp_u32[idx] = if (t < chunk_len) b.regInts("gdn_wy_tp", chunk_start + t)[tp_head_off + 16 + w] else 0;
+                        }
+                        var qs_d0: f32 = 0;
+                        var qs_d1: f32 = 0;
+                        var qs_d2: f32 = 0;
+                        var qs_d3: f32 = 0;
+                        var kd_step: u32 = 0;
+                        while (kd_step < 4) : (kd_step += 1) {
+                            const kd = kd_step * 32;
+                            idx = x.lane;
+                            while (idx < 32 * 8) : (idx += 128) {
+                                const t = idx >> 3;
+                                const m = idx & 7;
+                                if (t < chunk_len) {
+                                    const q_ptr = b.reg("gdn_q", chunk_start + t) + qk_head * head_dim + kd + m * 4;
+                                    const q_sp = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                    const v4 = @as(*align(16) addrspace(q_sp) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                                    smem_qt_u32[t * 16 + m * 2 + 0] = packBf16x2(v4[0], v4[1]);
+                                    smem_qt_u32[t * 16 + m * 2 + 1] = packBf16x2(v4[2], v4[3]);
+                                } else {
+                                    smem_qt_u32[t * 16 + m * 2 + 0] = 0;
+                                    smem_qt_u32[t * 16 + m * 2 + 1] = 0;
+                                }
+                            }
+                            asm volatile ("bar.sync 0;");
+                            inline for (0..2) |k_s| {
+                                const kw: u32 = @intCast(k_s * 8);
+                                const a0 = smem_qt_u32[r0 * 16 + kw + tid];
+                                const a1 = smem_qt_u32[r1 * 16 + kw + tid];
+                                const a2 = smem_qt_u32[r0 * 16 + kw + tid + 4];
+                                const a3 = smem_qt_u32[r1 * 16 + kw + tid + 4];
+                                const s_off0 = cg_v * 128 + kd + kw * 2 + tid * 2;
+                                const bs0 = packBf16x2(smem_s[s_off0], smem_s[s_off0 + 1]);
+                                const bs1 = packBf16x2(smem_s[s_off0 + 8], smem_s[s_off0 + 9]);
+                                const rs = mmaBf16M16N8K16(a0, a1, a2, a3, bs0, bs1, qs_d0, qs_d1, qs_d2, qs_d3);
+                                qs_d0 = rs.d0;
+                                qs_d1 = rs.d1;
+                                qs_d2 = rs.d2;
+                                qs_d3 = rs.d3;
+                            }
+                            asm volatile ("bar.sync 0;");
+                        }
+
+                        // Step 4: O = gdn_scale * (exp_g * QS + P @ U_eff) (`2` BF16 MMAs/warp) -> `gdn_attn_out`.
+                        qs_d0 *= eg_r0;
+                        qs_d1 *= eg_r0;
+                        qs_d2 *= eg_r1;
+                        qs_d3 *= eg_r1;
+                        inline for (0..2) |k_s| {
+                            const kw: u32 = @intCast(k_s * 8);
+                            const a0 = smem_tp_u32[r0 * 16 + kw + tid];
+                            const a1 = smem_tp_u32[r1 * 16 + kw + tid];
+                            const a2 = smem_tp_u32[r0 * 16 + kw + tid + 4];
+                            const a3 = smem_tp_u32[r1 * 16 + kw + tid + 4];
+                            const kr0 = kw * 2 + tid * 2;
+                            const kr1 = kr0 + 8;
+                            const b0 = packBf16x2(smem_ueff[kr0 * 16 + cg_v], smem_ueff[(kr0 + 1) * 16 + cg_v]);
+                            const b1 = packBf16x2(smem_ueff[kr1 * 16 + cg_v], smem_ueff[(kr1 + 1) * 16 + cg_v]);
+                            const res = mmaBf16M16N8K16(a0, a1, a2, a3, b0, b1, qs_d0, qs_d1, qs_d2, qs_d3);
+                            qs_d0 = res.d0;
+                            qs_d1 = res.d1;
+                            qs_d2 = res.d2;
+                            qs_d3 = res.d3;
+                        }
+                        if (r0 < chunk_len) {
+                            b.reg("gdn_attn_out", chunk_start + r0)[out_head_off + cv0] = qs_d0 * gdn_scale;
+                            b.reg("gdn_attn_out", chunk_start + r0)[out_head_off + cv1] = qs_d1 * gdn_scale;
+                        }
+                        if (r1 < chunk_len) {
+                            b.reg("gdn_attn_out", chunk_start + r1)[out_head_off + cv0] = qs_d2 * gdn_scale;
+                            b.reg("gdn_attn_out", chunk_start + r1)[out_head_off + cv1] = qs_d3 * gdn_scale;
+                        }
+
+                        // Step 5: S <- exp(G[31]) * S + U_eff_tilde^T @ K (`8` BF16 MMAs/warp).
+                        asm volatile ("bar.sync 0;");
+                        idx = x.lane;
+                        while (idx < 16 * 16) : (idx += 128) {
+                            const v_r = idx >> 4;
+                            const t_p = (idx & 15) * 2;
+                            const ue0 = smem_ueff[t_p * 16 + v_r] * smem_exp_g_end[t_p];
+                            const ue1 = smem_ueff[(t_p + 1) * 16 + v_r] * smem_exp_g_end[t_p + 1];
+                            smem_tp_u32[v_r * 16 + (idx & 15)] = packBf16x2(ue0, ue1);
+                        }
+                        asm volatile ("bar.sync 0;");
+
+                        const exp_g_total = smem_exp_g[31];
+                        const vr0 = group_id;
+                        const vr1 = group_id + 8;
+                        const k_bf16 = x.staged(u16, k_off);
+                        inline for (0..4) |nt_s| {
+                            const c_base = warp * 32 + @as(u32, @intCast(nt_s)) * 8;
+                            const c0 = c_base + tid * 2;
+                            const c1 = c0 + 1;
+                            var d0 = smem_s[vr0 * 128 + c0] * exp_g_total;
+                            var d1 = smem_s[vr0 * 128 + c1] * exp_g_total;
+                            var d2 = smem_s[vr1 * 128 + c0] * exp_g_total;
+                            var d3 = smem_s[vr1 * 128 + c1] * exp_g_total;
+                            const cg = c_base + group_id;
+                            inline for (0..2) |k_s| {
+                                const kw: u32 = @intCast(k_s * 8);
+                                const a0 = smem_tp_u32[vr0 * 16 + kw + tid];
+                                const a1 = smem_tp_u32[vr1 * 16 + kw + tid];
+                                const a2 = smem_tp_u32[vr0 * 16 + kw + tid + 4];
+                                const a3 = smem_tp_u32[vr1 * 16 + kw + tid + 4];
+                                const kt0 = kw * 2 + tid * 2;
+                                const kt1 = kt0 + 8;
+                                const b0: u32 = @as(u32, k_bf16[kt0 * 128 + cg]) | (@as(u32, k_bf16[(kt0 + 1) * 128 + cg]) << 16);
+                                const b1: u32 = @as(u32, k_bf16[kt1 * 128 + cg]) | (@as(u32, k_bf16[(kt1 + 1) * 128 + cg]) << 16);
+                                const res = mmaBf16M16N8K16(a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+                                d0 = res.d0;
+                                d1 = res.d1;
+                                d2 = res.d2;
+                                d3 = res.d3;
+                            }
+                            smem_s[vr0 * 128 + c0] = d0;
+                            smem_s[vr0 * 128 + c1] = d1;
+                            smem_s[vr1 * 128 + c0] = d2;
+                            smem_s[vr1 * 128 + c1] = d3;
+                        }
+                        if (chunk_start + chunk_size < live) asm volatile ("bar.sync 0;");
                     }
-                    // Write final state snapshot once into the decode ring slot (or target slot).
+
+                    // Write final state snapshot S ONCE back to `ssm_state`.
+                    asm volatile ("bar.sync 0;");
                     const cur_off = if (direct_slot) @as(u64, targetSlot(b)) * ssm_elems else ssmCurSlot(pos0 + live - 1);
-                    @as(S4, @ptrCast(@alignCast(state_base + cur_off + cell_off + member * 4))).* = s_vec;
+                    const s_dst = state_base + cur_off + s_tile_off;
+                    idx = x.lane;
+                    while (idx < 16 * 32) : (idx += 128) {
+                        @as(S4, @ptrCast(@alignCast(s_dst + @as(u64, idx) * 4))).* = smem_s_v4[idx];
+                    }
                 }
             };
             return .{
@@ -2033,7 +2740,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     @as(*align(16) addrspace(.shared) @Vector(4, f32), @ptrCast(@alignCast(warp_smem + member * 4))).* = gated;
                     asm volatile ("bar.warp.sync 0xffffffff;");
 
-                    if (member < subs_per_head) {
+                    if (comptime quant.act.bits == 8) {
+                        if (member < subs_per_head / 2) {
+                            const sub = head * subs_per_head + member * 2;
+                            quantizeSub32(
+                                warp_smem + member * 32,
+                                b.regInts(gdn_op.words, token) + sub * quant.act.words,
+                                b.reg(gdn_op.scales, token) + sub,
+                                b.regAs(i32, gdn_op.sums, token) + sub,
+                            );
+                        }
+                    } else if (member < subs_per_head) {
                         const sub = head * subs_per_head + member;
                         quant.act.quantizeSub(
                             quant.rows.act_order,
@@ -2612,10 +3329,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 fn run(x: anytype, b: anytype, item: u32) void {
                     if (comptime builtin.cpu.arch != .nvptx64) return;
                     const cta = item / lanes;
-                    const token = cta / (qsa_n_kv * qsa_flash_splits);
-                    const rem = cta % (qsa_n_kv * qsa_flash_splits);
-                    const kv_head = rem / qsa_flash_splits;
-                    const split = rem % qsa_flash_splits;
+                    const live = b.step().rows;
+                    // L2-persistent CTA ordering: consecutive CTAs share `(kv_head, split)`
+                    // across all `live` tokens -> 1x KV read + (live-1)x L2 cache hits!
+                    const hs = cta / live;
+                    const token = cta % live;
+                    const kv_head = hs / qsa_flash_splits;
+                    const split = hs % qsa_flash_splits;
                     const n_sel = b.regInts("qsa_sel_count", token)[0];
                     const first = split * n_sel / qsa_flash_splits;
                     const end = (split + 1) * n_sel / qsa_flash_splits;
@@ -2873,7 +3593,20 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             asm volatile ("bar.sync 0;");
                         }
                     }
-                    if (x.lane < subs_per_head) {
+                    if (comptime quant.act.bits == 8) {
+                        if (x.lane < subs_per_head / 2) {
+                            const head_global = first / qsa_head_dim;
+                            const token = head_global / qsa_n_head;
+                            const head = head_global % qsa_n_head;
+                            const sub = head * subs_per_head + x.lane * 2;
+                            quantizeSub32(
+                                x.staged(f32, w_bytes) + x.lane * 32,
+                                b.regInts(qsa_op.words, token) + sub * quant.act.words,
+                                b.reg(qsa_op.scales, token) + sub,
+                                b.regAs(i32, qsa_op.sums, token) + sub,
+                            );
+                        }
+                    } else if (x.lane < subs_per_head) {
                         const head_global = first / qsa_head_dim;
                         const token = head_global / qsa_n_head;
                         const head = head_global % qsa_n_head;
@@ -3103,89 +3836,118 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// L2 on the 2.2 MiB weights, `5 KiB` SMEM, ~36 regs).
         fn shexpPrefillGateUp() desc.Phase {
             if (comptime quant.act.bits == 8) {
-                const per_cta: u32 = 2; // 2 warps x 8 rows = 16 rows = 1 quant sub-block
+                const per_cta: u32 = 4; // warps 0..1 = gate (32 rows), warps 2..3 = up (32 rows) -> half regs!
                 const tile_t: u32 = 16;
                 const n_tiles: u32 = tile_t / 8;
                 const n_blocks: u32 = width / 256;
-                const row_warps: u32 = dims.d_ff_shared / 8; // 64
-                const scratch_bytes: u32 = 16 * tile_t * (16 + 4); // 5 KiB (reused for 1 KiB `hid`)
-                comptime std.debug.assert(dims.d_ff_shared % 16 == 0 and scratch_bytes >= tile_t * 16 * 4);
+                const row_ctas: u32 = dims.d_ff_shared / 32; // 16
+                const scratch_bytes: u32 = 16 * tile_t * (16 + 4); // 5 KiB (reused for 2 KiB `hid`)
+                comptime std.debug.assert(dims.d_ff_shared % 32 == 0 and scratch_bytes >= tile_t * 32 * 4);
                 const impl = struct {
                     fn items(rows: u32) u32 {
                         const tok_tiles = (rows + tile_t - 1) / tile_t;
-                        return tok_tiles * row_warps * quant.float.row_lanes;
+                        return tok_tiles * row_ctas * per_cta * quant.float.row_lanes;
                     }
                     fn run(x: anytype, b: anytype, item_lane: u32) void {
                         if (comptime builtin.cpu.arch != .nvptx64) return;
-                        const warp_global = item_lane / quant.float.row_lanes;
-                        const member = item_lane % quant.float.row_lanes;
-                        const tok_tile = warp_global / row_warps;
-                        const row_warp = warp_global % row_warps;
                         const live = b.step().rows;
+                        const tok_tiles = (live + tile_t - 1) / tile_t;
+                        const cta_id = item_lane / (per_cta * quant.float.row_lanes);
+                        const warp_local = x.lane / quant.float.row_lanes;
+                        const member = item_lane % quant.float.row_lanes;
+                        const row_cta = cta_id / tok_tiles;
+                        const tok_tile = cta_id % tok_tiles;
                         const tile_start = tok_tile * tile_t;
                         if (tile_start >= live) return;
                         const tile_len: u32 = @min(tile_t, live - tile_start);
 
-                        const warp_local = x.lane / quant.float.row_lanes;
+                        const is_up = warp_local >> 1;
+                        const row_half = warp_local & 1;
                         const group_id = member >> 2;
                         const tid = member & 3;
-                        const local_row = warp_local * 8 + group_id;
-                        const sub_in_pick = row_warp / 2;
-                        const row = sub_in_pick * 16 + local_row;
+                        const local_row0 = row_half * 16 + group_id;
+                        const local_row1 = local_row0 + 8;
+                        const sub_in_pick_base = row_cta * 2;
+                        const row0 = row_cta * 32 + local_row0;
+                        const row1 = row0 + 8;
 
                         const gate_fmt = comptime @TypeOf(b).format("ffn_gate_shexp");
                         const up_fmt = comptime @TypeOf(b).format("ffn_up_shexp");
                         comptime std.debug.assert(gate_fmt == .q8_0 and up_fmt == .q8_0);
                         const row_stride = comptime gate_fmt.deviceBytes(width, 1);
-                        const g_row = b.tensor("ffn_gate_shexp") + @as(u64, row) * row_stride;
-                        const u_row = b.tensor("ffn_up_shexp") + @as(u64, row) * row_stride;
-                        const w_space = comptime @typeInfo(@TypeOf(g_row)).pointer.attrs.@"addrspace" orelse .generic;
+                        const base_t = if (is_up == 0) b.tensor("ffn_gate_shexp") else b.tensor("ffn_up_shexp");
+                        const w_row0 = base_t + @as(u64, row0) * row_stride;
+                        const w_row1 = base_t + @as(u64, row1) * row_stride;
+                        const w_space = comptime @typeInfo(@TypeOf(w_row0)).pointer.attrs.@"addrspace" orelse .generic;
                         const U32Const = *align(4) addrspace(w_space) const u32;
-                        const g_scales: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(g_row + width));
-                        const u_scales: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(u_row + width));
+                        const w_scales0: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(w_row0 + width));
+                        const w_scales1: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(w_row1 + width));
 
-                        var g_accs: [2 * n_tiles]f32 = @splat(0);
-                        var u_accs: [2 * n_tiles]f32 = @splat(0);
+                        var accs_lo: [2 * n_tiles]f32 = @splat(0);
+                        var accs_hi: [2 * n_tiles]f32 = @splat(0);
 
                         var blk: u32 = 0;
                         while (blk < n_blocks) : (blk += 1) {
                             stageImmaSuperblock(x, b, cur_op, tile_t, false, tile_start, tile_len, blk * 16);
                             asm volatile ("bar.sync 0;");
-                            const g_blk = g_row + @as(u64, blk) * 256;
-                            const u_blk = u_row + @as(u64, blk) * 256;
+                            const w_blk0 = w_row0 + @as(u64, blk) * 256;
+                            const w_blk1 = w_row1 + @as(u64, blk) * 256;
                             inline for (0..8) |sub32| {
-                                const gs: f32 = g_scales[blk * 8 + sub32];
-                                const us: f32 = u_scales[blk * 8 + sub32];
-                                inline for (0..2) |half| {
-                                    const sub: u32 = @intCast(sub32 * 2 + half);
-                                    const wg = @as(U32Const, @ptrCast(@alignCast(g_blk + @as(usize, sub) * 16 + tid * 4))).*;
-                                    const wu = @as(U32Const, @ptrCast(@alignCast(u_blk + @as(usize, sub) * 16 + tid * 4))).*;
-                                    immaAccumSub(x, tile_t, false, sub, group_id, tid, wg, gs, 0, &g_accs);
-                                    immaAccumSub(x, tile_t, false, sub, group_id, tid, wu, us, 0, &u_accs);
-                                }
+                                const ws0: f32 = w_scales0[blk * 8 + sub32];
+                                const ws1: f32 = w_scales1[blk * 8 + sub32];
+                                const off_lo = @as(usize, sub32) * 32 + tid * 4;
+                                const w0 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo))).*;
+                                const w1 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo))).*;
+                                const w2 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo + 16))).*;
+                                const w3 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo + 16))).*;
+                                imma1632AccumSub32(x, tile_t, false, tile_len, @intCast(sub32), group_id, tid, w0, w1, w2, w3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
                             }
                             asm volatile ("bar.sync 0;");
                         }
 
-                        // Reuse SMEM for `hid[tile_t][16]` (`1 KiB`), then quantize `tile_len` tokens in parallel.
+                        // Reuse SMEM for `hid[tile_t][32]` (`2 KiB`): gate warps write `silu(g)`, up warps multiply `u`.
                         const hid = x.staged(f32, 0);
-                        inline for (0..n_tiles) |nt| {
-                            const t0: u32 = @intCast(nt * 8 + tid * 2);
-                            const t1: u32 = t0 + 1;
-                            const g0 = g_accs[2 * nt + 0];
-                            const g1 = g_accs[2 * nt + 1];
-                            if (t0 < tile_len) hid[t0 * 16 + local_row] = (g0 * mathx.fastSigmoid(g0)) * u_accs[2 * nt + 0];
-                            if (t1 < tile_len) hid[t1 * 16 + local_row] = (g1 * mathx.fastSigmoid(g1)) * u_accs[2 * nt + 1];
+                        if (is_up == 0) {
+                            inline for (0..n_tiles) |nt| {
+                                const t0: u32 = @intCast(nt * 8 + tid * 2);
+                                const t1: u32 = t0 + 1;
+                                if (t0 < tile_len) {
+                                    const g0_lo = accs_lo[2 * nt + 0];
+                                    const g0_hi = accs_hi[2 * nt + 0];
+                                    hid[t0 * 32 + local_row0] = g0_lo * mathx.fastSigmoid(g0_lo);
+                                    hid[t0 * 32 + local_row1] = g0_hi * mathx.fastSigmoid(g0_hi);
+                                }
+                                if (t1 < tile_len) {
+                                    const g1_lo = accs_lo[2 * nt + 1];
+                                    const g1_hi = accs_hi[2 * nt + 1];
+                                    hid[t1 * 32 + local_row0] = g1_lo * mathx.fastSigmoid(g1_lo);
+                                    hid[t1 * 32 + local_row1] = g1_hi * mathx.fastSigmoid(g1_hi);
+                                }
+                            }
+                        }
+                        asm volatile ("bar.sync 0;");
+                        if (is_up != 0) {
+                            inline for (0..n_tiles) |nt| {
+                                const t0: u32 = @intCast(nt * 8 + tid * 2);
+                                const t1: u32 = t0 + 1;
+                                if (t0 < tile_len) {
+                                    hid[t0 * 32 + local_row0] *= accs_lo[2 * nt + 0];
+                                    hid[t0 * 32 + local_row1] *= accs_hi[2 * nt + 0];
+                                }
+                                if (t1 < tile_len) {
+                                    hid[t1 * 32 + local_row0] *= accs_lo[2 * nt + 1];
+                                    hid[t1 * 32 + local_row1] *= accs_hi[2 * nt + 1];
+                                }
+                            }
                         }
                         asm volatile ("bar.sync 0;");
                         if (x.lane < tile_len) {
                             const tok = tile_start + x.lane;
-                            quant.act.quantizeSub(
-                                quant.rows.act_order,
-                                hid + x.lane * 16,
-                                b.regInts("shexp_hq", tok) + sub_in_pick * quant.act.words,
-                                &b.reg("shexp_hs", tok)[sub_in_pick],
-                                &b.regAs(i32, "shexp_hn", tok)[sub_in_pick],
+                            quantizeSub32(
+                                hid + x.lane * 32,
+                                b.regInts("shexp_hq", tok) + sub_in_pick_base * quant.act.words,
+                                b.reg("shexp_hs", tok) + sub_in_pick_base,
+                                b.regAs(i32, "shexp_hn", tok) + sub_in_pick_base,
                             );
                         }
                     }
@@ -3288,14 +4050,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         ///   SMEM (`10.5 KiB` total), overlapping weight and activation loads.
         fn moePrefillGateUp() desc.Phase {
             if (comptime quant.act.bits == 8) {
-                const per_cta: u32 = 4; // 4 warps x 8 rows = 32 rows/CTA = 2 quant sub-blocks
-                const tile_t: u32 = comptime if (cfg.max_rows >= 128) 16 else 8;
+                const per_cta: u32 = 4; // warps 0..1 = gate (32 rows), warps 2..3 = up (32 rows) -> IMMA.16832 + 0 spill!
+                const tile_t: u32 = comptime if (cfg.max_rows >= 256) 32 else if (cfg.max_rows >= 128) 16 else 8;
                 const n_tiles: u32 = tile_t / 8;
                 const subs_ff = dims.d_ff / quant.act.sub_elems;
                 const n_blocks: u32 = width / 256; // 8
-                const ctas_per_exp = dims.d_ff / (per_cta * 8); // 16
+                const ctas_per_exp = dims.d_ff / 32; // 16
                 const act_smem_bytes: usize = 16 * tile_t * (16 + 4);
-                const weight_smem_bytes: usize = per_cta * 2 * 1024; // 8192 B (1 KiB g + 1 KiB u per warp)
+                const weight_smem_bytes: usize = per_cta * 2048; // 8192 B (2 KiB per warp: 16 rows x 128 B)
                 const scratch_bytes: u32 = act_smem_bytes + weight_smem_bytes;
                 comptime std.debug.assert(dims.d_ff % 32 == 0 and n_blocks == 8 and act_smem_bytes >= tile_t * 32 * 4);
                 const impl = struct {
@@ -3317,107 +4079,151 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const sub_in_pick_base = cta_chunk * 2;
                         const warp_local = x.lane / quant.float.row_lanes;
                         const member = x.lane % quant.float.row_lanes;
+                        const is_up = warp_local >> 1;
+                        const row_half = warp_local & 1;
                         const group_id = member >> 2;
                         const tid = member & 3;
                         const r_sub = member >> 3; // 0..3
                         const r_run = member & 7; // 0..7
-                        const local_row = warp_local * 8 + group_id;
-                        const warp_row0 = cta_chunk * 32 + warp_local * 8;
-                        const row = cta_chunk * 32 + local_row;
+                        const local_row0 = row_half * 16 + group_id;
+                        const local_row1 = local_row0 + 8;
+                        const warp_row0 = cta_chunk * 32 + row_half * 16;
+                        const row0 = cta_chunk * 32 + local_row0;
+                        const row1 = row0 + 8;
 
                         const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                         const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
                         comptime std.debug.assert(gate_fmt == .iq4_xs and up_fmt == .iq4_xs);
                         const row_stride = comptime gate_fmt.deviceBytes(width, 1); // 1088 B (16-B aligned)
-                        const g_exp = prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, warp_row0, dims.d_ff, row_stride);
-                        const u_exp = prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, warp_row0, dims.d_ff, row_stride);
-                        const g_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, row, dims.d_ff, row_stride);
-                        const u_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, row, dims.d_ff, row_stride);
-                        const w_space = comptime @typeInfo(@TypeOf(g_row)).pointer.attrs.@"addrspace" orelse .generic;
+                        const w_exp = if (is_up == 0)
+                            prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, warp_row0, dims.d_ff, row_stride)
+                        else
+                            prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, warp_row0, dims.d_ff, row_stride);
+                        const w_row0 = if (is_up == 0)
+                            prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, row0, dims.d_ff, row_stride)
+                        else
+                            prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, row0, dims.d_ff, row_stride);
+                        const w_row1 = if (is_up == 0)
+                            prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, row1, dims.d_ff, row_stride)
+                        else
+                            prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, row1, dims.d_ff, row_stride);
+                        const w_space = comptime @typeInfo(@TypeOf(w_row0)).pointer.attrs.@"addrspace" orelse .generic;
                         const Wide16 = *align(16) addrspace(w_space) const @Vector(4, u32);
                         const items_ptr = b.regInts("moe_exp_items", 0);
 
-                        // Preload all 8 block headers (64 contiguous bytes/row) via one coalesced `LDG.E.128`.
-                        const g_hdrs_v4 = @as(Wide16, @ptrCast(@alignCast(g_row + @as(u64, n_blocks) * 128 + @as(u64, tid) * 16))).*;
-                        const u_hdrs_v4 = @as(Wide16, @ptrCast(@alignCast(u_row + @as(u64, n_blocks) * 128 + @as(u64, tid) * 16))).*;
+                        // Preload all 8 block headers (64 contiguous bytes/row) via coalesced `LDG.E.128`.
+                        const hdr_off = @as(u64, n_blocks) * 128 + @as(u64, tid) * 16;
+                        const hdrs0 = @as(Wide16, @ptrCast(@alignCast(w_row0 + hdr_off))).*;
+                        const hdrs1 = @as(Wide16, @ptrCast(@alignCast(w_row1 + hdr_off))).*;
 
-                        const g_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * 128;
-                        const u_smem_v4 = g_smem_v4 + 64;
-                        const g_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * 512;
-                        const u_smem_u32 = g_smem_u32 + 256;
+                        const w_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * 128;
+                        const w_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * 512;
 
                         var k_base: u32 = 0;
                         while (k_base < count) : (k_base += tile_t) {
                             const tile_len: u32 = @min(tile_t, count - k_base);
-                            var g_accs: [2 * n_tiles]f32 = @splat(0);
-                            var u_accs: [2 * n_tiles]f32 = @splat(0);
+                            var accs_lo: [2 * n_tiles]f32 = @splat(0);
+                            var accs_hi: [2 * n_tiles]f32 = @splat(0);
 
                             var blk: u32 = 0;
                             while (blk < n_blocks) : (blk += 1) {
                                 stageIndirectImmaSuperblock(x, b, cur_op, tile_t, false, items_ptr, offset + k_base, tile_len, 0, blk * 16);
-                                // Overlap 4 coalesced 128-byte cache-line `LDG.E.128` weight loads with activation staging.
+                                // Coalesced 128-byte cache-line `LDG.E.128` weight loads for 16 rows into XOR-swizzled SMEM.
                                 const blk_off = @as(u64, blk) * 128 + @as(u64, r_run) * 16;
-                                const g_w0 = @as(Wide16, @ptrCast(@alignCast(g_exp + @as(u64, r_sub) * row_stride + blk_off))).*;
-                                const g_w1 = @as(Wide16, @ptrCast(@alignCast(g_exp + @as(u64, r_sub + 4) * row_stride + blk_off))).*;
-                                const u_w0 = @as(Wide16, @ptrCast(@alignCast(u_exp + @as(u64, r_sub) * row_stride + blk_off))).*;
-                                const u_w1 = @as(Wide16, @ptrCast(@alignCast(u_exp + @as(u64, r_sub + 4) * row_stride + blk_off))).*;
-                                g_smem_v4[r_sub * 8 + (r_run ^ r_sub)] = g_w0;
-                                g_smem_v4[(r_sub + 4) * 8 + (r_run ^ (r_sub + 4))] = g_w1;
-                                u_smem_v4[r_sub * 8 + (r_run ^ r_sub)] = u_w0;
-                                u_smem_v4[(r_sub + 4) * 8 + (r_run ^ (r_sub + 4))] = u_w1;
+                                inline for (0..4) |g| {
+                                    const lr: u32 = r_sub + @as(u32, @intCast(g)) * 4;
+                                    w_smem_v4[lr * 8 + (r_run ^ (lr & 7))] = @as(Wide16, @ptrCast(@alignCast(w_exp + @as(u64, lr) * row_stride + blk_off))).*;
+                                }
                                 asm volatile ("bar.sync 0;");
 
                                 const src_lane = group_id * 4 + (blk >> 1);
-                                const g_h0 = shflIdx(if ((blk & 1) == 0) g_hdrs_v4[0] else g_hdrs_v4[2], src_lane);
-                                const g_h1 = shflIdx(if ((blk & 1) == 0) g_hdrs_v4[1] else g_hdrs_v4[3], src_lane);
-                                const u_h0 = shflIdx(if ((blk & 1) == 0) u_hdrs_v4[0] else u_hdrs_v4[2], src_lane);
-                                const u_h1 = shflIdx(if ((blk & 1) == 0) u_hdrs_v4[1] else u_hdrs_v4[3], src_lane);
-                                const g_delta: f32 = @as(f16, @bitCast(@as(u16, @truncate(g_h0))));
-                                const g_sh: u16 = @truncate(g_h0 >> 16);
-                                const u_delta: f32 = @as(f16, @bitCast(@as(u16, @truncate(u_h0))));
-                                const u_sh: u16 = @truncate(u_h0 >> 16);
+                                const odd = (blk & 1) != 0;
+                                const h0_0 = shflIdx(if (!odd) hdrs0[0] else hdrs0[2], src_lane);
+                                const h0_1 = shflIdx(if (!odd) hdrs0[1] else hdrs0[3], src_lane);
+                                const h1_0 = shflIdx(if (!odd) hdrs1[0] else hdrs1[2], src_lane);
+                                const h1_1 = shflIdx(if (!odd) hdrs1[1] else hdrs1[3], src_lane);
+                                const delta0: f32 = @as(f16, @bitCast(@as(u16, @truncate(h0_0))));
+                                const sh0: u16 = @truncate(h0_0 >> 16);
+                                const delta1: f32 = @as(f16, @bitCast(@as(u16, @truncate(h1_0))));
+                                const sh1: u16 = @truncate(h1_0 >> 16);
 
                                 inline for (0..8) |run_idx| {
-                                    const g_ls = ((g_h1 >> @intCast(4 * run_idx)) & 0x0f) | (((g_sh >> @intCast(2 * run_idx)) & 3) << 4);
-                                    const u_ls = ((u_h1 >> @intCast(4 * run_idx)) & 0x0f) | (((u_sh >> @intCast(2 * run_idx)) & 3) << 4);
-                                    const g_s = g_delta * @as(f32, @floatFromInt(@as(i32, @intCast(g_ls)) - 32));
-                                    const u_s = u_delta * @as(f32, @floatFromInt(@as(i32, @intCast(u_ls)) - 32));
+                                    const ls0 = ((h0_1 >> @intCast(4 * run_idx)) & 0x0f) | (((sh0 >> @intCast(2 * run_idx)) & 3) << 4);
+                                    const ls1 = ((h1_1 >> @intCast(4 * run_idx)) & 0x0f) | (((sh1 >> @intCast(2 * run_idx)) & 3) << 4);
+                                    const s0 = delta0 * @as(f32, @floatFromInt(@as(i32, @intCast(ls0)) - 32));
+                                    const s1 = delta1 * @as(f32, @floatFromInt(@as(i32, @intCast(ls1)) - 32));
                                     const swiz_run = @as(u32, @intCast(run_idx)) ^ group_id;
-                                    const g_qs = g_smem_u32[(group_id * 8 + swiz_run) * 4 + tid];
-                                    const u_qs = u_smem_u32[(group_id * 8 + swiz_run) * 4 + tid];
-                                    const sub_lo: u32 = @intCast(run_idx * 2);
-                                    const sub_hi: u32 = sub_lo + 1;
-                                    immaAccumSub(x, tile_t, false, sub_lo, group_id, tid, quant.iq4.decode4(g_qs & 0x0f0f0f0f), g_s, 0, &g_accs);
-                                    immaAccumSub(x, tile_t, false, sub_lo, group_id, tid, quant.iq4.decode4(u_qs & 0x0f0f0f0f), u_s, 0, &u_accs);
-                                    immaAccumSub(x, tile_t, false, sub_hi, group_id, tid, quant.iq4.decode4((g_qs >> 4) & 0x0f0f0f0f), g_s, 0, &g_accs);
-                                    immaAccumSub(x, tile_t, false, sub_hi, group_id, tid, quant.iq4.decode4((u_qs >> 4) & 0x0f0f0f0f), u_s, 0, &u_accs);
+                                    const qs0 = w_smem_u32[(group_id * 8 + swiz_run) * 4 + tid];
+                                    const qs1 = w_smem_u32[((group_id + 8) * 8 + swiz_run) * 4 + tid];
+                                    imma1632AccumSub32(
+                                        x,
+                                        tile_t,
+                                        false,
+                                        tile_len,
+                                        @intCast(run_idx),
+                                        group_id,
+                                        tid,
+                                        quant.iq4.decode4(qs0 & 0x0f0f0f0f),
+                                        quant.iq4.decode4(qs1 & 0x0f0f0f0f),
+                                        quant.iq4.decode4((qs0 >> 4) & 0x0f0f0f0f),
+                                        quant.iq4.decode4((qs1 >> 4) & 0x0f0f0f0f),
+                                        s0,
+                                        s1,
+                                        0,
+                                        0,
+                                        &accs_lo,
+                                        &accs_hi,
+                                    );
                                 }
                                 asm volatile ("bar.sync 0;");
                             }
 
                             const hid = x.staged(f32, 0);
-                            inline for (0..n_tiles) |nt| {
-                                const t0: u32 = @intCast(nt * 8 + tid * 2);
-                                const t1: u32 = t0 + 1;
-                                const g0 = g_accs[2 * nt + 0];
-                                const g1 = g_accs[2 * nt + 1];
-                                if (t0 < tile_len) hid[t0 * 32 + local_row] = (g0 * mathx.fastSigmoid(g0)) * u_accs[2 * nt + 0];
-                                if (t1 < tile_len) hid[t1 * 32 + local_row] = (g1 * mathx.fastSigmoid(g1)) * u_accs[2 * nt + 1];
+                            if (is_up == 0) {
+                                inline for (0..n_tiles) |nt| {
+                                    const t0: u32 = @intCast(nt * 8 + tid * 2);
+                                    const t1: u32 = t0 + 1;
+                                    if (t0 < tile_len) {
+                                        const g0_lo = accs_lo[2 * nt + 0];
+                                        const g0_hi = accs_hi[2 * nt + 0];
+                                        hid[t0 * 32 + local_row0] = g0_lo * mathx.fastSigmoid(g0_lo);
+                                        hid[t0 * 32 + local_row1] = g0_hi * mathx.fastSigmoid(g0_hi);
+                                    }
+                                    if (t1 < tile_len) {
+                                        const g1_lo = accs_lo[2 * nt + 1];
+                                        const g1_hi = accs_hi[2 * nt + 1];
+                                        hid[t1 * 32 + local_row0] = g1_lo * mathx.fastSigmoid(g1_lo);
+                                        hid[t1 * 32 + local_row1] = g1_hi * mathx.fastSigmoid(g1_hi);
+                                    }
+                                }
                             }
                             asm volatile ("bar.sync 0;");
-                            if (x.lane < 2 * tile_len) {
-                                const t_idx = x.lane >> 1;
-                                const half = x.lane & 1;
+                            if (is_up != 0) {
+                                inline for (0..n_tiles) |nt| {
+                                    const t0: u32 = @intCast(nt * 8 + tid * 2);
+                                    const t1: u32 = t0 + 1;
+                                    if (t0 < tile_len) {
+                                        hid[t0 * 32 + local_row0] *= accs_lo[2 * nt + 0];
+                                        hid[t0 * 32 + local_row1] *= accs_hi[2 * nt + 0];
+                                    }
+                                    if (t1 < tile_len) {
+                                        hid[t1 * 32 + local_row0] *= accs_lo[2 * nt + 1];
+                                        hid[t1 * 32 + local_row1] *= accs_hi[2 * nt + 1];
+                                    }
+                                }
+                            }
+                            asm volatile ("bar.sync 0;");
+                            if (x.lane < tile_len) {
+                                const t_idx = x.lane;
                                 const pk = items_ptr[offset + k_base + t_idx];
                                 const tok = pk >> 3;
                                 const pick = pk & 7;
-                                const sub = pick * subs_ff + sub_in_pick_base + half;
-                                quant.act.quantizeSub(
-                                    quant.rows.act_order,
-                                    hid + t_idx * 32 + half * 16,
+                                const sub = pick * subs_ff + sub_in_pick_base;
+                                quantizeSub32(
+                                    hid + t_idx * 32,
                                     b.regInts("moe_hq", tok) + sub * quant.act.words,
-                                    &b.reg("moe_hs", tok)[sub],
-                                    &b.regAs(i32, "moe_hn", tok)[sub],
+                                    b.reg("moe_hs", tok) + sub,
+                                    b.regAs(i32, "moe_hn", tok) + sub,
                                 );
                             }
                             if (k_base + tile_t < count) asm volatile ("bar.sync 0;");
@@ -3528,15 +4334,15 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const moe_op: Operand = .{ .words = "moe_hq", .scales = "moe_hs", .sums = "moe_hn" };
 
             if (comptime quant.act.bits == 8) {
-                const per_cta: u32 = 4; // 4 warps x 8 rows = 32 rows/CTA -> 64 CTAs/expert
-                const tile_t: u32 = comptime if (cfg.max_rows >= 128) 16 else 8;
+                const per_cta: u32 = 4; // 4 warps x 16 rows = 64 rows/CTA -> 32 CTAs/expert (IMMA.16832!)
+                const tile_t: u32 = comptime if (cfg.max_rows >= 256) 32 else if (cfg.max_rows >= 128) 16 else 8;
                 const n_tiles: u32 = tile_t / 8;
                 const n_blocks: u32 = dims.d_ff / 256; // 2
-                const ctas_per_exp = width / (per_cta * 8);
+                const ctas_per_exp = width / (per_cta * 16);
                 const act_smem_bytes: usize = 16 * tile_t * (16 + 4 + 4);
-                const weight_smem_bytes: usize = per_cta * 1024; // 4096 B (1 KiB ql per warp)
+                const weight_smem_bytes: usize = per_cta * 2048; // 8192 B (2 KiB ql per warp: 16 rows x 128 B)
                 const scratch_bytes: u32 = act_smem_bytes + weight_smem_bytes;
-                comptime std.debug.assert(width % (per_cta * 8) == 0 and dims.d_ff % 256 == 0);
+                comptime std.debug.assert(width % (per_cta * 16) == 0 and dims.d_ff % 256 == 0);
                 const impl = struct {
                     fn items(_: u32) u32 {
                         return dims.n_expert * ctas_per_exp * per_cta * quant.float.row_lanes;
@@ -3558,47 +4364,57 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const tid = member & 3;
                         const r_sub = member >> 3; // 0..3
                         const r_run = member & 7; // 0..7
-                        const warp_row0 = (cta % ctas_per_exp) * (per_cta * 8) + warp_local * 8;
-                        const row = warp_row0 + group_id;
+                        const warp_row0 = (cta % ctas_per_exp) * (per_cta * 16) + warp_local * 16;
+                        const row0 = warp_row0 + group_id;
+                        const row1 = row0 + 8;
 
                         const down_fmt = comptime @TypeOf(b).format("ffn_down_exps");
                         comptime std.debug.assert(down_fmt == .q4_k);
                         const row_stride = comptime down_fmt.deviceBytes(dims.d_ff, 1); // 288 B (16-B aligned)
                         const down_exp = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, warp_row0, width, row_stride);
-                        const down_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, row, width, row_stride);
-                        const w_space = comptime @typeInfo(@TypeOf(down_row)).pointer.attrs.@"addrspace" orelse .generic;
+                        const down_row0 = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, row0, width, row_stride);
+                        const down_row1 = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, row1, width, row_stride);
+                        const w_space = comptime @typeInfo(@TypeOf(down_row0)).pointer.attrs.@"addrspace" orelse .generic;
                         const Wide16 = *align(16) addrspace(w_space) const @Vector(4, u32);
                         const items_ptr = b.regInts("moe_exp_items", 0);
 
-                        const q_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * 64;
-                        const q_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * 256;
+                        const q_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * 128;
+                        const q_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * 512;
 
                         var k_base: u32 = 0;
                         while (k_base < count) : (k_base += tile_t) {
                             const tile_len: u32 = @min(tile_t, count - k_base);
-                            var accs: [2 * n_tiles]f32 = @splat(0);
+                            var accs_lo: [2 * n_tiles]f32 = @splat(0);
+                            var accs_hi: [2 * n_tiles]f32 = @splat(0);
 
                             var blk: u32 = 0;
                             while (blk < n_blocks) : (blk += 1) {
                                 stageIndirectImmaSuperblock(x, b, moe_op, tile_t, true, items_ptr, offset + k_base, tile_len, subs_ff, blk * 16);
                                 const blk_off = @as(u64, blk) * 128 + @as(u64, r_run) * 16;
-                                const q_w0 = @as(Wide16, @ptrCast(@alignCast(down_exp + @as(u64, r_sub) * row_stride + blk_off))).*;
-                                const q_w1 = @as(Wide16, @ptrCast(@alignCast(down_exp + @as(u64, r_sub + 4) * row_stride + blk_off))).*;
-                                q_smem_v4[r_sub * 8 + (r_run ^ r_sub)] = q_w0;
-                                q_smem_v4[(r_sub + 4) * 8 + (r_run ^ (r_sub + 4))] = q_w1;
+                                inline for (0..4) |g| {
+                                    const lr: u32 = r_sub + @as(u32, @intCast(g)) * 4;
+                                    const qw = @as(Wide16, @ptrCast(@alignCast(down_exp + @as(u64, lr) * row_stride + blk_off))).*;
+                                    q_smem_v4[lr * 8 + (r_run ^ (lr & 7))] = qw;
+                                }
                                 asm volatile ("bar.sync 0;");
 
-                                const header = @as(Wide16, @ptrCast(@alignCast(down_row + 128 * n_blocks + @as(u64, blk) * 16))).*;
+                                const hdr0 = @as(Wide16, @ptrCast(@alignCast(down_row0 + 128 * n_blocks + @as(u64, blk) * 16))).*;
+                                const hdr1 = @as(Wide16, @ptrCast(@alignCast(down_row1 + 128 * n_blocks + @as(u64, blk) * 16))).*;
                                 inline for (0..8) |sub32| {
-                                    const factors = quant.k_quants.decodeHeaderK4(header, @intCast(sub32));
+                                    const f0 = quant.k_quants.decodeHeaderK4(hdr0, @intCast(sub32));
+                                    const f1 = quant.k_quants.decodeHeaderK4(hdr1, @intCast(sub32));
                                     const swiz_c = @as(u32, @intCast(sub32)) ^ group_id;
-                                    const base_w = (group_id * 8 + swiz_c) * 4 + (tid & 1);
-                                    inline for (0..2) |half| {
-                                        const sub: u32 = @intCast(sub32 * 2 + half);
-                                        const ql_w = q_smem_u32[base_w + @as(u32, @intCast(half)) * 2];
-                                        const w_a = if ((tid & 2) != 0) (ql_w >> 4) & 0x0f0f0f0f else ql_w & 0x0f0f0f0f;
-                                        immaAccumSub(x, tile_t, true, sub, group_id, tid, w_a, factors.scale, factors.min, &accs);
-                                    }
+                                    const base_w0 = (group_id * 8 + swiz_c) * 4 + (tid & 1);
+                                    const base_w1 = ((group_id + 8) * 8 + swiz_c) * 4 + (tid & 1);
+                                    const ql0_lo = q_smem_u32[base_w0];
+                                    const ql0_hi = q_smem_u32[base_w0 + 2];
+                                    const ql1_lo = q_smem_u32[base_w1];
+                                    const ql1_hi = q_smem_u32[base_w1 + 2];
+                                    const w_a0 = if ((tid & 2) != 0) (ql0_lo >> 4) & 0x0f0f0f0f else ql0_lo & 0x0f0f0f0f;
+                                    const w_a1 = if ((tid & 2) != 0) (ql1_lo >> 4) & 0x0f0f0f0f else ql1_lo & 0x0f0f0f0f;
+                                    const w_a2 = if ((tid & 2) != 0) (ql0_hi >> 4) & 0x0f0f0f0f else ql0_hi & 0x0f0f0f0f;
+                                    const w_a3 = if ((tid & 2) != 0) (ql1_hi >> 4) & 0x0f0f0f0f else ql1_hi & 0x0f0f0f0f;
+                                    imma1632AccumSub32(x, tile_t, true, tile_len, @intCast(sub32), group_id, tid, w_a0, w_a1, w_a2, w_a3, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
                                 }
                                 if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;");
                             }
@@ -3608,11 +4424,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 const t1: u32 = t0 + 1;
                                 if (t0 < tile_len) {
                                     const pk = items_ptr[offset + k_base + t0];
-                                    b.reg("moe_down", pk >> 3)[(pk & 7) * width + row] = accs[2 * nt + 0];
+                                    b.reg("moe_down", pk >> 3)[(pk & 7) * width + row0] = accs_lo[2 * nt + 0];
+                                    b.reg("moe_down", pk >> 3)[(pk & 7) * width + row1] = accs_hi[2 * nt + 0];
                                 }
                                 if (t1 < tile_len) {
                                     const pk = items_ptr[offset + k_base + t1];
-                                    b.reg("moe_down", pk >> 3)[(pk & 7) * width + row] = accs[2 * nt + 1];
+                                    b.reg("moe_down", pk >> 3)[(pk & 7) * width + row0] = accs_lo[2 * nt + 1];
+                                    b.reg("moe_down", pk >> 3)[(pk & 7) * width + row1] = accs_hi[2 * nt + 1];
                                 }
                             }
                             if (k_base + tile_t < count) asm volatile ("bar.sync 0;");

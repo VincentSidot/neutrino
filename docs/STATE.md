@@ -467,7 +467,22 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - `prefill-rows=64`: `1,550.1` → **`1,600.6 tok/s`** (`256 tok`), `1,595.9 tok/s` (`1024 tok`, `KL = 1.179e-5`).
       - `prefill-rows=128`: `1,842.4` → **`1,954.5 tok/s`** (`523.9 ms` / 1024 tok, **`5.20×`** vs baseline, `KL = 1.545e-5`).
       - `prefill-rows=256`: **`2,148.1 tok/s`** (`476.7 ms` / 1024 tok, **`983.2 ms` / 2048 tok**, **`5.72×`** vs baseline, `21,229 MiB` VRAM, `KL = 1.427e-4`).
-  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`) complete.**
+  - **`IMMA.16832` + L2 CTA Swizzle + Gate/Up Warp Split + 2-Phase BF16 WY GDN (`lot11-prefill`, `#34`, 2026-12-10)**:
+    - Upgraded all quantised prefill GEMMs (`prefillGemm`, `prefillSplitKQ8Gemm`, `hc_gate_mix`,
+      `shexpPrefillGateUp`, `moePrefillGateUp`, `moePrefillDown`) to `Q8_32` (`quantizeSub32`) +
+      **`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`** (`imma16832`, 4× TC throughput, 2× fewer
+      FP32 scale/min FMAs, early-skip `tile_len > nt * 8`), **L2-persistent CTA swizzle** on dense
+      GEMMs, float GEMMs, `hc_gate_mix`, `shexp_gate_up`, and `qsa_flash_split`, **Gate/Up Warp Split**
+      (`per_cta = 4`, warps `0..1` gate / `2..3` up, zeroing `moe_gate_up` `REG:161 STACK:24 → REG:82–116 STACK:0`)
+      with `tile_t = 32` at `r=256`, coalesced `LDG.E.128` `BF16`/`TF32` TC `prefillFloatGemm`
+      (`ffn_moe_logits`: `5.93 → 3.56 ms`), and **2-phase Chunk-Parallel WY Gated DeltaNet (`C = 32`)
+      on `BF16` Tensor Cores** (`gdn_wy_prep` `28.5 µs` + `gdn_delta_prefill` `138.1 µs`, `22.5 KiB`
+      SMEM = 2 CTAs/SM, FP32 persistent state, `+1 MiB` scratch: **`10.1 → 5.00 ms`**, **2.02×**).
+    - Verified on RTX 3090 (`test-qwen4-prefill`, `max_ctx=4096`, `act_bits=8`, SM ~1920 MHz, 56 °C, all `top-1` 100 % exact, `STACK: 0` across all hot kernels):
+      - `prefill-rows=64`: **`1,615.7 tok/s`** (`633.8 ms` / 1024 tok, **`4.29×`**, `KL = 1.178e-5`, `21,093 MiB`).
+      - `prefill-rows=128`: **`2,373.2 tok/s`** (`431.5 ms` / 1024 tok, **`6.32×`**, **+21.4 %** vs `#33`, `KL = 8.511e-6`, `21,139 MiB`).
+      - `prefill-rows=256`: **`3,057.4 tok/s`** (`334.9 ms` / 1024 tok, **`84.0 ms` / 256 tok**, **`695.7 ms` / 2048 tok**, **`8.14×`** vs baseline, **+42.3 %** vs `#33`, `KL = 3.577e-4`, `21,229 MiB` VRAM).
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#34`) complete.**
     Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

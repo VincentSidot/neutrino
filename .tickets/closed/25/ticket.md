@@ -1,7 +1,7 @@
 ---
 id: 25
 title: Multi-Row B=1..8 Batched Decode Optimization (MoE Dedup, Shared idx_k, Mixed-Client CUDA Graphs)
-status: OPEN
+status: CLOSED
 priority: high
 area: performance
 target: lot8-multiclient
@@ -33,5 +33,9 @@ Tune `main_gpu` (`src/blocks/qwen4/layer.zig`) for `-Dmax-rows=8` mixed-client d
 ## Log
 
 - 2026-12-09 created (OPEN)
+- 2026-12-10 implemented, profiled with `nsys`, and verified on RTX 3090 (CLOSED):
+  - Extended all multi-row kernels (`prim.gemv`, `prim.gemvSet`, `prim.floatGemvShared`, `quant.float.rowPartsWide*`, `quant.iq4.rowPartsXs*`, `hc_down`, `hc_gate_mix`, `splitK2Q8Gemv`, `gdnDeltaUpdateSq`, `ffn_moe_router` 2-warp 64-expert dedup, `ffn_moe_shexp_gate_up`, `ffn_moe_shexp_down`) to `-Dmax-rows=8` (`B = 1..8` CUDA graphs).
+  - Eliminated `ffn_moe_shexp_gate_up` `STACK: 64` spills via direct `.run` reducing only active `row_mask` bits (`5.55 → 4.10 ms`); switched `prim.gemv`/`prim.gemvSet` to `8`-warp CTAs at `max_rows > 4` (`+50 %` SM occupancy); L2-direct SMEM-free `ffn_moe_shexp_down` (`SHARED: 800 B, STACK: 0`); added CoW-shared physical-pool `idx_k` dedup scan in `qsaIdxScoreGridStride` (`STACK: 32 → 0`).
+  - Verified on RTX 3090 (`1950 MHz`, `32/32` 100 % bit-exact): `32k` in-VRAM `B=4` **`316.0 tok/s`** (`12.66 ms`), `B=8` **`429.0 tok/s`** (`18.65 ms`, `21,009 MiB`); `1M` pooled ctx `B=4` **`305.1 tok/s`** (`13.11 ms`), `B=8` **`415.4 tok/s`** (`19.26 ms`, `+11.3 %` vs `373.3`, `21,231 MiB`); `0 %` regression on solo `B=1` MTP (`test-qwen4-mtp` `170.5 tok/s` `r=1`, `258.3 tok/s` `dyn m>=1.5`, `draft 282.6 µs`).
 
 ## Attachments

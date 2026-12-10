@@ -240,11 +240,16 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
     );
     try testing.expect(mem.used() <= vram_limit);
 
-    // Load `long1` tokens (2112 tokens) to construct 4 distinct sequences at staggered positions:
+    // Load `long1` tokens (2112 tokens) to construct `B` distinct sequences (`4` or `8`):
     //   Seq 0 (short):    24 prefill + 4 decode (pos 24..27)
     //   Seq 1 (sparse): 2055 prefill + 4 decode (pos 2055..2058, exercises QSA sparse top-512 + 2-tier LRU)
     //   Seq 2 (medium):  100 prefill + 4 decode (pos 100..103, reversed token slice)
     //   Seq 3 (forked):  shares Seq 1's first 64 tokens (page 0 CoW!) then diverges 20 tokens + 4 decode (pos 84..87)
+    //   When `max_rows >= 8` and `max_slots >= 8`:
+    //   Seq 4 (short2):   48 prefill + 4 decode (pos 48..51)
+    //   Seq 5 (sparse2): shares Seq 1's first 2048 tokens (32 CoW pages! exercises shared-prefix `idx_k` scan!) then diverges 10 tokens + 4 decode (pos 2058..2061)
+    //   Seq 6 (med2):    140 prefill + 4 decode (pos 140..143)
+    //   Seq 7 (short3):   72 prefill + 4 decode (pos 72..75)
     const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", "long1" });
     defer gpa.free(dump_path);
     var dump = validate.Dump.open(gpa, io, .cwd(), dump_path) catch |err| switch (err) {
@@ -258,6 +263,7 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
     defer gpa.free(ref_prompt);
     for (dump.manifest.tokens, ref_prompt) |t, *dst| dst.* = @intCast(t);
 
+    const batch_n: usize = if (comptime main_model.limits.max_rows >= 8 and main_model.limits.max_slots >= 8) 8 else 4;
     const decode_steps: usize = 4;
     const seq0_prefill: usize = 24;
     const seq1_prefill: usize = 2055;
@@ -265,6 +271,12 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
     const fork_point: usize = 64; // exact page boundary for 0-copy CoW page sharing
     const seq3_suffix: usize = 20;
     const seq3_prefill: usize = fork_point + seq3_suffix;
+    const seq4_prefill: usize = 48;
+    const sparse_fork_point: usize = 2048; // 32 shared CoW pages for shared `idx_k` scan
+    const seq5_suffix: usize = 10;
+    const seq5_prefill: usize = sparse_fork_point + seq5_suffix;
+    const seq6_prefill: usize = 140;
+    const seq7_prefill: usize = 72;
 
     var seq0_toks: [seq0_prefill + decode_steps]u32 = undefined;
     for (0..seq0_toks.len) |i| seq0_toks[i] = ref_prompt[10 + i];
@@ -278,32 +290,45 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
     @memcpy(seq3_toks[0..fork_point], seq1_toks[0..fork_point]);
     for (0..seq3_suffix + decode_steps) |i| seq3_toks[fork_point + i] = ref_prompt[300 + i];
 
-    const seqs = [4][]const u32{ &seq0_toks, seq1_toks, &seq2_toks, &seq3_toks };
-    const prefill_lens = [4]usize{ seq0_prefill, seq1_prefill, seq2_prefill, seq3_prefill };
+    var seq4_toks: [seq4_prefill + decode_steps]u32 = undefined;
+    for (0..seq4_toks.len) |i| seq4_toks[i] = ref_prompt[700 + i];
+
+    var seq5_toks: [seq5_prefill + decode_steps]u32 = undefined;
+    @memcpy(seq5_toks[0..sparse_fork_point], seq1_toks[0..sparse_fork_point]);
+    for (0..seq5_suffix + decode_steps) |i| seq5_toks[sparse_fork_point + i] = ref_prompt[900 + i];
+
+    var seq6_toks: [seq6_prefill + decode_steps]u32 = undefined;
+    for (0..seq6_toks.len) |i| seq6_toks[i] = ref_prompt[1100 + i];
+
+    var seq7_toks: [seq7_prefill + decode_steps]u32 = undefined;
+    for (0..seq7_toks.len) |i| seq7_toks[i] = ref_prompt[1300 + i];
+
+    const all_seqs = [8][]const u32{ &seq0_toks, seq1_toks, &seq2_toks, &seq3_toks, &seq4_toks, &seq5_toks, &seq6_toks, &seq7_toks };
+    const all_prefill_lens = [8]usize{ seq0_prefill, seq1_prefill, seq2_prefill, seq3_prefill, seq4_prefill, seq5_prefill, seq6_prefill, seq7_prefill };
 
     const tok_buf = try gpa.alloc(u32, prefill_model.limits.max_rows);
     defer gpa.free(tok_buf);
-    const ple_buf = try gpa.alloc(f32, prefill_model.limits.max_rows * ple_dim);
+    const ple_buf = try gpa.alloc(f32, @max(prefill_model.limits.max_rows, batch_n) * ple_dim);
     defer gpa.free(ple_buf);
-    const logits_buf = try gpa.alloc(f32, 4 * dims.vocab);
+    const logits_buf = try gpa.alloc(f32, batch_n * dims.vocab);
     defer gpa.free(logits_buf);
 
     // ---- Phase 1: Independent solo reference baselines (slot 0, identity pages) ----
-    var ref_fp: [4][decode_steps]u64 = undefined;
-    var ref_top1: [4][decode_steps]u32 = undefined;
+    var ref_fp: [8][decode_steps]u64 = undefined;
+    var ref_top1: [8][decode_steps]u32 = undefined;
 
-    for (0..4) |s| {
+    for (0..batch_n) |s| {
         try gpu.reset();
-        try runChunkedPrefill(&prefill_gpu, &ple, seqs[s], 0, prefill_lens[s], 0, tok_buf, ple_buf);
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[s], 0, all_prefill_lens[s], 0, tok_buf, ple_buf);
 
         try gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
         try gpu.setRowsAsync(1);
         for (0..decode_steps) |step_i| {
-            const pos: u32 = @intCast(prefill_lens[s] + step_i);
-            const t_arr = [_]u32{seqs[s][pos]};
+            const pos: u32 = @intCast(all_prefill_lens[s] + step_i);
+            const t_arr = [_]u32{all_seqs[s][pos]};
             const p_arr = [_]u32{pos};
             const s_arr = [_]u32{0};
-            const pv = try ple.gather(seqs[s], pos);
+            const pv = try ple.gather(all_seqs[s], pos);
             try gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(&t_arr));
             try gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(pv));
             try gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&p_arr));
@@ -315,20 +340,18 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
             ref_top1[s][step_i] = argmax(logits_buf[0..dims.vocab]);
         }
         std.debug.print("  solo ref seq{d} (prefill={d}): step0_top1={d} fp=0x{x:0>16}, step3_top1={d} fp=0x{x:0>16}\n", .{
-            s, prefill_lens[s], ref_top1[s][0], ref_fp[s][0], ref_top1[s][3], ref_fp[s][3],
+            s, all_prefill_lens[s], ref_top1[s][0], ref_fp[s][0], ref_top1[s][3], ref_fp[s][3],
         });
     }
 
     // ---- Phase 2: Concurrent multi-client with scrambled non-contiguous physical pages + CoW fork ----
     try gpu.reset();
 
-    // Assign non-contiguous, scrambled physical pages from the shared pool (slots 0, 1, 2, 3).
-    // If max_ctx >= 262144, place pages far apart across the pool to exercise high physical indices.
     const max_p = main_layout.max_pages;
     const base0: u32 = if (max_p > 500) 200 else 10;
     const base1: u32 = if (max_p > 2000) 1500 else 20;
     const base2: u32 = if (max_p > 4000) 3800 else 58;
-    const base3: u32 = if (max_p > 16000) 16200 else if (max_p > 4000) 3900 else 60;
+    const base3: u32 = if (max_p > 16000) 16200 else if (max_p > 4000) 3900 else 62;
 
     var pt0: [2]u32 = .{ base0 + 1, base0 }; // scrambled order
     var pt1: [34]u32 = undefined;
@@ -341,50 +364,83 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
     try gpu.writePageTableAsync(1, 0, &pt1);
     try gpu.writePageTableAsync(2, 0, &pt2);
     try gpu.writePageTableAsync(3, 0, &pt3);
+
+    if (batch_n == 8) {
+        const base4: u32 = if (max_p > 8000) 6000 else 64;
+        const base5: u32 = if (max_p > 8000) 7000 else 68;
+        const base6: u32 = if (max_p > 8000) 8000 else 72;
+        const base7: u32 = if (max_p > 16000) 16300 else if (max_p > 8000) 9000 else 76;
+        var pt4: [2]u32 = .{ base4 + 1, base4 };
+        // Seq 5 shares Seq 1's first 32 physical pages (2048 tokens CoW!) + private page 32..33!
+        var pt5: [34]u32 = undefined;
+        @memcpy(pt5[0..32], pt1[0..32]);
+        pt5[32] = base5;
+        pt5[33] = base5 + 1;
+        var pt6: [4]u32 = .{ base6 + 3, base6 + 1, base6 + 2, base6 };
+        var pt7: [3]u32 = .{ base7 + 2, base7, base7 + 1 };
+        try gpu.writePageTableAsync(4, 0, &pt4);
+        try gpu.writePageTableAsync(5, 0, &pt5);
+        try gpu.writePageTableAsync(6, 0, &pt6);
+        try gpu.writePageTableAsync(7, 0, &pt7);
+    }
     try gpu.wait();
 
-    // Prefill Seq 0 into slot 0, Seq 2 into slot 2.
-    try runChunkedPrefill(&prefill_gpu, &ple, seqs[0], 0, prefill_lens[0], 0, tok_buf, ple_buf);
-    try runChunkedPrefill(&prefill_gpu, &ple, seqs[2], 0, prefill_lens[2], 2, tok_buf, ple_buf);
+    // Prefill independent slots 0, 2 (and 4, 6, 7 when B=8).
+    try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[0], 0, all_prefill_lens[0], 0, tok_buf, ple_buf);
+    try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[2], 0, all_prefill_lens[2], 2, tok_buf, ple_buf);
+    if (batch_n == 8) {
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[4], 0, all_prefill_lens[4], 4, tok_buf, ple_buf);
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[6], 0, all_prefill_lens[6], 6, tok_buf, ple_buf);
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[7], 0, all_prefill_lens[7], 7, tok_buf, ple_buf);
+    }
 
     // Prefill Seq 1 up to `fork_point` (64 tokens = 1 full page) in slot 1,
-    // then FREE-FORK slot 1 -> slot 3 (0-copy KV, ~75 us GDN/conv/PLE/sink clone!).
-    try runChunkedPrefill(&prefill_gpu, &ple, seqs[1], 0, fork_point, 1, tok_buf, ple_buf);
+    // then FREE-FORK slot 1 -> slot 3 (0-copy KV, ~75-320 us GDN/conv/PLE/sink clone!).
+    try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[1], 0, fork_point, 1, tok_buf, ple_buf);
     var t_fork = std.Io.Timestamp.now(io, .awake);
     try copySlotStateAsync(&gpu, 1, 3);
     try gpu.wait();
     const fork_us = @as(f64, @floatFromInt(t_fork.untilNow(io, .awake).toNanoseconds())) / 1e3;
     std.debug.print("  free fork (slot 1 -> slot 3, CoW page 0={d}): {d:.1} us\n", .{ pt1[0], fork_us });
 
-    // Continue Seq 1 from `fork_point..2055` on slot 1, and Seq 3's divergent suffix `64..84` on slot 3!
-    try runChunkedPrefill(&prefill_gpu, &ple, seqs[1], fork_point, prefill_lens[1], 1, tok_buf, ple_buf);
-    try runChunkedPrefill(&prefill_gpu, &ple, seqs[3], fork_point, prefill_lens[3], 3, tok_buf, ple_buf);
+    if (batch_n == 8) {
+        // Continue Seq 1 up to `sparse_fork_point` (2048 tokens = 32 pages),
+        // then FREE-FORK slot 1 -> slot 5 (32 shared CoW pages!), then finish both suffixes.
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[1], fork_point, sparse_fork_point, 1, tok_buf, ple_buf);
+        try copySlotStateAsync(&gpu, 1, 5);
+        try gpu.wait();
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[1], sparse_fork_point, all_prefill_lens[1], 1, tok_buf, ple_buf);
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[5], sparse_fork_point, all_prefill_lens[5], 5, tok_buf, ple_buf);
+    } else {
+        try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[1], fork_point, all_prefill_lens[1], 1, tok_buf, ple_buf);
+    }
+    try runChunkedPrefill(&prefill_gpu, &ple, all_seqs[3], fork_point, all_prefill_lens[3], 3, tok_buf, ple_buf);
 
-    // Now run 4 parallel multi-client decode steps (`rows = 4`, `flag_multi_client`, `phases_graph`)!
+    // Run `decode_steps` parallel multi-client decode steps (`rows = batch_n`, `flag_multi_client`, `phases_graph`)!
     try gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
-    try gpu.setRowsAsync(4);
-    const slots_arr = [4]u32{ 0, 1, 2, 3 };
+    try gpu.setRowsAsync(@intCast(batch_n));
+    var slots_arr: [8]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
     var exact_matches: u32 = 0;
 
     for (0..decode_steps) |step_i| {
-        var toks_4: [4]u32 = undefined;
-        var pos_4: [4]u32 = undefined;
-        for (0..4) |s| {
-            const p: u32 = @intCast(prefill_lens[s] + step_i);
-            pos_4[s] = p;
-            toks_4[s] = seqs[s][p];
-            const pv = try ple.gather(seqs[s], p);
+        var toks_b: [8]u32 = @splat(0);
+        var pos_b: [8]u32 = @splat(0);
+        for (0..batch_n) |s| {
+            const p: u32 = @intCast(all_prefill_lens[s] + step_i);
+            pos_b[s] = p;
+            toks_b[s] = all_seqs[s][p];
+            const pv = try ple.gather(all_seqs[s], p);
             @memcpy(ple_buf[s * ple_dim ..][0..ple_dim], pv);
         }
-        try gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(&toks_4));
-        try gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(ple_buf[0 .. 4 * ple_dim]));
-        try gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&pos_4));
-        try gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slots_arr));
-        try gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slots_arr));
+        try gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(toks_b[0..batch_n]));
+        try gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(ple_buf[0 .. batch_n * ple_dim]));
+        try gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(pos_b[0..batch_n]));
+        try gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(slots_arr[0..batch_n]));
+        try gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(slots_arr[0..batch_n]));
         try gpu.run(.phases_graph);
         try gpu.readRows("logits", logits_buf);
 
-        for (0..4) |s| {
+        for (0..batch_n) |s| {
             const row_logits = logits_buf[s * dims.vocab ..][0..dims.vocab];
             const got_fp = fnv1a64(std.mem.sliceAsBytes(row_logits));
             const got_top1 = argmax(row_logits);
@@ -393,7 +449,7 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
             } else {
                 std.debug.print(
                     "  MISMATCH seq{d} step{d} (pos={d}): ref_top1={d} fp=0x{x:0>16}, got_top1={d} fp=0x{x:0>16}\n",
-                    .{ s, step_i, pos_4[s], ref_top1[s][step_i], ref_fp[s][step_i], got_top1, got_fp },
+                    .{ s, step_i, pos_b[s], ref_top1[s][step_i], ref_fp[s][step_i], got_top1, got_fp },
                 );
             }
             try testing.expectEqual(ref_top1[s][step_i], got_top1);
@@ -401,7 +457,47 @@ test "qwen4 paged multi-client bit-exactness and free fork" {
         }
     }
 
-    std.debug.print("  PASS: {d}/{d} multi-client batched decode logits 100% BIT-EXACT (scrambled pages + sparse + CoW fork)\n", .{
-        exact_matches, 4 * decode_steps,
+    std.debug.print("  PASS: {d}/{d} multi-client B={d} batched decode logits 100% BIT-EXACT (scrambled pages + sparse + CoW fork)\n", .{
+        exact_matches, batch_n * decode_steps, batch_n,
     });
+
+    // ---- Phase 3: Multi-client CUDA Graph throughput benchmark (B = 1, 2, 4, 8) ----
+    const bench_bs = [_]u32{ 1, 2, 4, 8 };
+    const bench_steps: u32 = 32;
+    const warmup_steps: u32 = 4;
+    var top1_out: [8 * 2]u32 = @splat(0);
+    std.debug.print("  multi-client phases_graph decode benchmark (active slots 0..B-1, mixed ctx):\n", .{});
+    for (bench_bs) |b_size| {
+        if (b_size > main_model.limits.max_rows or b_size > main_model.limits.max_slots) continue;
+        try gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
+        try gpu.setRowsAsync(b_size);
+        var cur_pos: [8]u32 = undefined;
+        for (0..b_size) |s| cur_pos[s] = @intCast(all_prefill_lens[s] + decode_steps);
+        var toks_b: [8]u32 = @splat(100);
+        // Warmup & capture graph for `b_size`.
+        for (0..warmup_steps) |_| {
+            try gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(toks_b[0..b_size]));
+            try gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(cur_pos[0..b_size]));
+            try gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(slots_arr[0..b_size]));
+            try gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(slots_arr[0..b_size]));
+            try gpu.enqueue(.phases_graph);
+            try gpu.readInts("top1", top1_out[0 .. b_size * 2]);
+        }
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        for (0..bench_steps) |_| {
+            try gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(toks_b[0..b_size]));
+            try gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(cur_pos[0..b_size]));
+            try gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(slots_arr[0..b_size]));
+            try gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(slots_arr[0..b_size]));
+            try gpu.enqueue(.phases_graph);
+            try gpu.readInts("top1", top1_out[0 .. b_size * 2]);
+        }
+        const elapsed_s = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / 1e9;
+        const ms_step = (elapsed_s * 1e3) / @as(f64, @floatFromInt(bench_steps));
+        const agg_tps = @as(f64, @floatFromInt(bench_steps * b_size)) / elapsed_s;
+        const per_cli = agg_tps / @as(f64, @floatFromInt(b_size));
+        std.debug.print("    B={d}: {d:.2} ms/step | {d:.1} tok/s aggregate ({d:.1} tok/s/client)\n", .{
+            b_size, ms_step, agg_tps, per_cli,
+        });
+    }
 }

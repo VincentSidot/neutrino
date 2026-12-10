@@ -272,11 +272,11 @@ pub inline fn rowPartXs(row: anytype, comptime elems: u32, acts: anytype, act_sc
 
 /// Multi-row `rowPartXs`: loads each repacked SoA IQ4_XS header and index run
 /// once and applies the decoded codebook weights to every active token in
-/// `row_mask` (`max_rows` in 1..4). Bit-identical to `rowPartXs`.
-pub inline fn rowPartsXs(comptime max_rows: u32, row: anytype, comptime elems: u32, row_mask: u32, acts_ptrs: anytype, scales_ptrs: anytype, member: u32) @Vector(4, f32) {
-    comptime std.debug.assert(max_rows >= 1 and max_rows <= 4);
+/// `row_mask` (`max_rows` in 1..8). Bit-identical to `rowPartXs`.
+pub inline fn rowPartsXs(comptime max_rows: u32, row: anytype, comptime elems: u32, row_mask: u32, acts_ptrs: anytype, scales_ptrs: anytype, member: u32) [max_rows]f32 {
+    comptime std.debug.assert(max_rows >= 1 and max_rows <= 8);
     const sub_blocks = elems / act.sub_elems;
-    var acc: @Vector(4, f32) = @splat(0);
+    var acc: [max_rows]f32 = @splat(0);
     if (comptime sub_blocks == 2 * row_lanes * 2) {
         const first_run = member * 2;
         const block: usize = first_run / 8;
@@ -339,8 +339,8 @@ pub inline fn rowPartsXsPair(
     acts_ptrs: anytype,
     scales_ptrs: anytype,
     member: u32,
-) struct { gate: @Vector(4, f32), up: @Vector(4, f32) } {
-    comptime std.debug.assert(max_rows >= 1 and max_rows <= 4);
+) struct { gate: [max_rows]f32, up: [max_rows]f32 } {
+    comptime std.debug.assert(max_rows >= 1 and max_rows <= 8);
     const sub_blocks = elems / act.sub_elems;
     if (comptime sub_blocks == 2 * row_lanes * 2) {
         const first_run = member * 2;
@@ -364,8 +364,8 @@ pub inline fn rowPartsXsPair(
         const u_sh: u16 = @truncate(u_hdr[0] >> 16);
         const u_h1 = u_hdr[1];
 
-        var g_acc: @Vector(4, f32) = @splat(0);
-        var u_acc: @Vector(4, f32) = @splat(0);
+        var g_acc: [max_rows]f32 = @splat(0);
+        var u_acc: [max_rows]f32 = @splat(0);
         const g_qss = [2][4]u32{ g_qs0, g_qs1 };
         const u_qss = [2][4]u32{ u_qs0, u_qs1 };
 
@@ -625,10 +625,10 @@ test "IQ4_XS multi-row rowPartsXs and rowPartsXsPair match single-row rowPartXs 
     const scales_ptrs = [3][*]const f32{ &scales[0], &scales[1], &scales[2] };
     for ([_]u32{ 0b001, 0b010, 0b101, 0b111 }) |mask| {
         for (0..row_lanes) |member| {
-            const got_arr: [4]f32 = rowPartsXs(3, rep0_ptr, elems, mask, acts_ptrs, scales_ptrs, @intCast(member));
+            const got_arr: [3]f32 = rowPartsXs(3, rep0_ptr, elems, mask, acts_ptrs, scales_ptrs, @intCast(member));
             const pair = rowPartsXsPair(3, rep0_ptr, rep1_ptr, elems, mask, acts_ptrs, scales_ptrs, @intCast(member));
-            const pair_g: [4]f32 = pair.gate;
-            const pair_u: [4]f32 = pair.up;
+            const pair_g: [3]f32 = pair.gate;
+            const pair_u: [3]f32 = pair.up;
             for (0..3) |tok| {
                 const want0: f32 = if ((mask & (@as(u32, 1) << @intCast(tok))) != 0)
                     rowPartXs(rep0_ptr, elems, acts_ptrs[tok], scales_ptrs[tok], @intCast(member))

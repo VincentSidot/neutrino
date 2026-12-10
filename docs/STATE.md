@@ -306,11 +306,37 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       decode logits (`phases_graph`) across staggered positions (`24`, `84`,
       `100`, `2055` sparse) with scrambled/reversed physical pages up to page
       `16,200` and **`321.0 µs` CoW Free Fork** (`copySlotStateAsync`, 0-copy KV).
-  - Next for Qwen4: **`lot8-multiclient`** (`#25`–`#28`: `B = 1..8` batched
-    decode optimization, continuous batching scheduler + CoW radix pages,
-    concurrent multi-stream HTTP/SSE server + UI, and Free Agent Fork / 100 %
-    exact branch merge API), plus optional `#22` (elastic VRAM / MoE expert
-    offloading) and `#12` (R&D edit repair).
+  - **Multi-Row `B = 1..8` Batched Decode Optimization (`lot8-multiclient`, `#25`, 2026-12-10)**:
+    - Extended all multi-row kernels (`prim.gemv`, `prim.gemvSet`, `prim.floatGemvShared`,
+      `hc_down`, `hc_gate_mix`, `splitK2Q8Gemv`, `gdnDeltaUpdateSq`, `ffn_moe_router`,
+      `ffn_moe_shexp_gate_up`, `ffn_moe_shexp_down`) to `-Dmax-rows=8` (`B = 1..8`
+      pre-captured CUDA graphs `phases_graph`) while leaving `max_rows <= 4` solo MTP
+      untouched (**0 % regression**: `test-qwen4-mtp` `170.5 tok/s` `r=1`, `258.3 tok/s`
+      `dyn m>=1.5`, `draft 282.6 µs`, SM 1950 MHz).
+    - 2-warp sorted MoE deduplication up to `64` unique experts in `ffn_moe_router`
+      with compact 32-bit `moe_uniq_meta` (`8`-bit `row_mask` + `8 × 3`-bit `pick`);
+      direct `.run` `ffn_moe_shexp_gate_up` reducing only active `row_mask` bits
+      (`STACK: 64 → 0`, `5.55 → 4.10 ms` at `B = 8`); L2-direct SMEM-free
+      `ffn_moe_shexp_down` (`SHARED: 800 B, STACK: 0`); `8`-warp `prim.gemv` /
+      `prim.gemvSet` (`+50 %` SM occupancy, `gdn_proj + qsa_qkv` `2.77 → 2.47 ms`,
+      `output.weight` `1.45 → 1.22 ms`); CoW-deduplicated physical-pool `idx_k` scan
+      in `qsaIdxScoreGridStride` (`STACK: 32 → 0`); software-pipelined multi-slot
+      `gdnDeltaUpdateSq`.
+    - Verified on RTX 3090 (`test-qwen4-multiclient`, `-Dmax-rows=8 -Dmax-slots=8
+      -Dact-bits=8 -Dkv-q4-1=true`, SM `1950 MHz`, `55–59 °C`, **32/32 100 % bit-exact**):
+      - **`32k` in-VRAM (`21,009 MiB` = `20.52 GiB <= 22 GiB`, `0` host RAM)**:
+        `B=1` **`144.6 tok/s`** (`6.92 ms`), `B=2` **`204.9 tok/s`** (`9.76 ms`),
+        `B=4` **`316.0 tok/s`** (`12.66 ms`, `79.0/client`),
+        **`B=8` `429.0 tok/s` (`18.65 ms`, `53.6/client`)**.
+      - **`1M` pooled ctx (`kv_host=true, hot=2048`, `21,231 MiB` = `20.73 GiB <= 22 GiB`
+        VRAM + `6,400 MiB` host RAM)**: `B=1` `7.60 → 6.93 ms` (**`144.3 tok/s`**),
+        `B=2` `11.19 → 10.16 ms` (**`196.9 tok/s`**), `B=4` `14.58 → 13.11 ms`
+        (**`305.1 tok/s`**, `76.3/client`), **`B=8` `21.43 → 19.26 ms` (`415.4 tok/s`,
+        `51.9/client`, `+11.3 %`)**.
+  - Next for Qwen4: **`lot8-multiclient`** (`#26`–`#28`: continuous batching
+    scheduler + chunked prefill + CoW radix pages, concurrent multi-stream
+    HTTP/SSE server + UI, and Free Agent Fork / 100 % exact branch merge API),
+    plus optional `#22` (elastic VRAM / MoE expert offloading) and `#12` (R&D edit repair).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

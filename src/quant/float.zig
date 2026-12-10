@@ -136,13 +136,13 @@ pub inline fn rowPartWideWave(comptime wave: u32, row: anytype, x: anytype, comp
 }
 
 /// Multi-row `rowPartWideWave`: loads each F32 weight wave once and accumulates
-/// against up to `max_rows` (at most 4) activation vectors in the exact same
+/// against up to `max_rows` (at most 8) activation vectors in the exact same
 /// FMA order as `rowPartWideWave`.
-pub inline fn rowPartsWideWave(comptime max_rows: u32, comptime wave: u32, row: anytype, xs: anytype, live: u32, comptime len: u32, member: u32) @Vector(4, f32) {
-    comptime std.debug.assert(max_rows >= 1 and max_rows <= 4 and len % (4 * row_lanes) == 0 and wave % 4 == 0);
+pub inline fn rowPartsWideWave(comptime max_rows: u32, comptime wave: u32, row: anytype, xs: anytype, live: u32, comptime len: u32, member: u32) [max_rows]f32 {
+    comptime std.debug.assert(max_rows >= 1 and max_rows <= 8 and len % (4 * row_lanes) == 0 and wave % 4 == 0);
     const share = len / row_lanes;
     const first = member * share;
-    var acc: @Vector(4, f32) = @splat(0);
+    var acc: [max_rows]f32 = @splat(0);
     comptime var start: u32 = 0;
     inline while (start < share) : (start += wave) {
         const quads = @min(wave, share - start) / 4;
@@ -235,15 +235,15 @@ pub inline fn rowPartWideBf16(row: anytype, x: anytype, comptime len: u32, membe
 }
 
 /// Multi-row `rowPartWideBf16`: loads each BF16 weight wave once (128-bit when
-/// aligned) and accumulates against up to `max_rows` (at most 4) F32 activation
+/// aligned) and accumulates against up to `max_rows` (at most 8) F32 activation
 /// vectors in the exact same FMA order as `rowPartWideBf16`.
-pub inline fn rowPartsWideBf16(comptime max_rows: u32, row: anytype, xs: anytype, live: u32, comptime len: u32, member: u32) @Vector(4, f32) {
-    comptime std.debug.assert(max_rows >= 1 and max_rows <= 4 and len % (8 * row_lanes) == 0);
+pub inline fn rowPartsWideBf16(comptime max_rows: u32, row: anytype, xs: anytype, live: u32, comptime len: u32, member: u32) [max_rows]f32 {
+    comptime std.debug.assert(max_rows >= 1 and max_rows <= 8 and len % (8 * row_lanes) == 0);
     const space = comptime @typeInfo(@TypeOf(row)).pointer.attrs.@"addrspace" orelse .generic;
     const Wide8 = *align(16) addrspace(space) const @Vector(8, u16);
     const share = len / row_lanes;
     const first = member * share;
-    var acc: @Vector(4, f32) = @splat(0);
+    var acc: [max_rows]f32 = @splat(0);
     const bf16_wave = 16;
     comptime var start: u32 = 0;
     inline while (start < share) : (start += bf16_wave) {

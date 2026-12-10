@@ -359,6 +359,28 @@ Offline simulation (`tools/kv_prefetch_sim.py` on `zig-out/bench/qsa_trace_24k.b
 | `q8_0` + `#10` | `9.13 ms` (`109.6 tok/s`) | `11.17 ms` | `13.21 ms` | `1,360 MiB` / `10,880 MiB` |
 | `q4_1` pre-`#10` → **`q4_1` + `#10`** @ `2k / 32k` | `8.84→8.65` / `8.65→8.51` | `11.25→10.11` / `10.81→9.88` | **`13.47→11.36` (`+18.6 %`)** / **`13.16→11.59` (`+13.5 %`)** | — |
 
+## Lot 8 — Paged Multi-Client `1M` Context (`#24`) & `B = 1..8` Batched Decode (`#25`)
+
+Verified on RTX 3090 via `zig build test-qwen4-multiclient` (`-Dmax-rows=8 -Dmax-slots=8 -Dprefill-rows=32 -Dact-bits=8 -Dkv-q4-1=true`, SM `1950 MHz`, `55–59 °C`, **32/32 100 % bit-exact** across 8 concurrent clients at staggered positions including 2 sparse `> 2048` clients sharing 32 CoW pages, 2 CoW free forks in `340 µs`, and scrambled/reversed physical pages):
+
+### `nsys` per-kernel `B = 8` optimization (`1M` pooled ctx, `31` steady-state steps)
+
+| Hot kernel (`B = 8`, `1M` ctx) | Calls/step | Before (`mc_b8`) | **After (`mc_b8_opt`)** | Optimization |
+|---|---|---|---|---|
+| `ffn_moe_shexp_gate_up` (`IQ4_XS`) | `40` | `5.55 ms` (`STACK: 64`) | **`4.10 ms` (`STACK: 0`, `-1.45 ms`)** | Direct `.run` reducing only active `row_mask` bits (~1.3/8 rows) |
+| `gdn_proj` + `qsa_qkv` (`prim.gemvSet`) | `40` | `2.77 ms` (`1 CTA/SM`) | **`2.47 ms` (`3 CTAs/SM`, `-0.30 ms`)** | `8`-warp CTAs (`256` threads) raising SM occupancy `+50 %` |
+| `output.weight` (`prim.gemv`) | `1` | `1.45 ms` (`1 CTA/SM`) | **`1.22 ms` (`3 CTAs/SM`, `-0.23 ms`)** | `8`-warp CTAs (`256` threads) raising SM occupancy `+50 %` |
+| `ffn_moe_shexp_down` (`Q4_K`) | `40` | `2.58 ms` | **`2.45 ms` (`SHARED: 800 B, STACK: 0`)** | L2-direct SMEM-free activation reads (`max_rows > 4`) |
+| **Total GPU kernel time/step** | — | `21.64 ms` | **`19.56 ms` (`-2.08 ms`)** | — |
+
+### Multi-client `phases_graph` decode throughput (`B = 1..8`, `1950 MHz`)
+
+| Config | VRAM (`<= 22 GiB`) | Host KV | `B = 1` | `B = 2` | **`B = 4`** | **`B = 8`** |
+|---|---|---|---|---|---|---|
+| `1M` pooled ctx (before `#25` tuning) | `21,231 MiB` (`20.73 GiB`) | `6,400 MiB` | `131.5 tok/s` (`7.60 ms`) | `178.8 tok/s` (`11.19 ms`) | `274.3 tok/s` (`14.58 ms`) | `373.3 tok/s` (`21.43 ms`) |
+| **`1M` pooled ctx (after `#25` tuning)** | **`21,231 MiB` (`20.73 GiB`)** | `6,400 MiB` | **`144.3 tok/s`** (`6.93 ms`) | **`196.9 tok/s`** (`10.16 ms`) | **`305.1 tok/s`** (`13.11 ms`, `76.3/cli`) | **`415.4 tok/s`** (`19.26 ms`, `51.9/cli`, **`+11.3 %`**) |
+| **`32k` in-VRAM (`kv=q4_1`)** | **`21,009 MiB` (`20.52 GiB`)** | `0 MiB` | **`144.6 tok/s`** (`6.92 ms`) | **`204.9 tok/s`** (`9.76 ms`) | **`316.0 tok/s`** (`12.66 ms`, `79.0/cli`) | **`429.0 tok/s`** (`18.65 ms`, `53.6/cli`) |
+
 ## Next steps
 
 1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM

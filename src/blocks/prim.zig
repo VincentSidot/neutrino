@@ -332,7 +332,7 @@ const dense_one_cta_min_rows = 100_000;
 /// count is padded to whole CTAs with rows that compute nothing.
 pub fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime operand: Operand, comptime entry: u32, comptime out: []const u8, comptime max_rows: u32) desc.Phase {
     const subs = elems / quant.act.sub_elems;
-    const per_cta = if (rows >= dense_one_cta_min_rows) 32 else warpsPerCta(rows);
+    const per_cta: u32 = if (max_rows > 4) @as(u32, @min(warpsPerCta(rows), @as(u32, 8))) else if (rows >= dense_one_cta_min_rows) 32 else warpsPerCta(rows);
     const padded = (rows + per_cta - 1) / per_cta * per_cta;
     const staged = rows >= dense_stage_min_rows;
     const impl = struct {
@@ -399,8 +399,41 @@ pub fn gemv(comptime name: []const u8, comptime field: []const u8, comptime rows
                 if (token < live) b.reg(out, token)[item] = totals[token];
             }
         }
+        fn batchParts(x: anytype, b: anytype, item: u32, member: u32, out_vals: [*]f32) void {
+            inline for (0..max_rows) |token| out_vals[token] = 0;
+            if (item >= rows) return;
+            const fmt = comptime @TypeOf(b).format(field);
+            const bytes = b.tensor(field) + @as(u64, item) * comptime fmt.deviceBytes(elems, 1);
+            const share = quant.rows.formatRowLoad(fmt, bytes, elems, member);
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) out_vals[token] = if (staged)
+                    quant.rows.formatRowUse(fmt, bytes, elems, share, x.staged(u32, token * staged_bytes), x.staged(f32, token * staged_bytes + subs * quant.act.words * 4), x.staged(i32, token * staged_bytes + subs * (quant.act.words + 1) * 4), member)
+                else
+                    quant.rows.formatRowUse(fmt, bytes, elems, share, entryAs(u32, b, operand.words, token, entry), b.regEntry(operand.scales, token, entry), entryAs(i32, b, operand.sums, token, entry), member);
+            }
+        }
+        fn batchStores(_: anytype, b: anytype, item: u32, totals: [*]const f32) void {
+            if (item >= rows) return;
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) b.reg(out, token)[item] = totals[token];
+            }
+        }
     };
-    if (max_rows > 4) @compileError("gemv makes up to four sums per warp: more token rows per step need more rounds");
+    if (max_rows > 8) @compileError("gemv supports up to 8 token rows per step");
+    if (max_rows > 4) return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * per_cta,
+        .width = quant.float.row_lanes,
+        .items = shared.items,
+        .sums = max_rows,
+        .batchParts = shared.batchParts,
+        .batchStores = shared.batchStores,
+        .scratch_bytes = if (staged) max_rows * staged_bytes else 0,
+        .prepare = if (staged) shared.prepare else null,
+        .own_grid = true,
+    };
     if (max_rows > 1) return .{
         .name = name,
         .lanes = quant.float.row_lanes * per_cta,
@@ -455,13 +488,14 @@ const set_warps = 16;
 /// (architecture.md section 36).
 pub fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime elems: u32, comptime operand: Operand, comptime max_rows: u32) desc.Phase {
     const subs = elems / quant.act.sub_elems;
+    const warps_eff: u32 = if (max_rows > 4) 8 else set_warps;
     // First padded row of each product, then the total.
     const starts: [set.len + 1]u32 = blk: {
         var out: [set.len + 1]u32 = undefined;
         var next: u32 = 0;
         for (set, 0..) |dense, which| {
             out[which] = next;
-            next += (dense.rows + set_warps - 1) / set_warps * set_warps;
+            next += (dense.rows + warps_eff - 1) / warps_eff * warps_eff;
         }
         out[set.len] = next;
         break :blk out;
@@ -553,8 +587,49 @@ pub fn gemvSet(comptime name: []const u8, comptime set: []const Dense, comptime 
                 }
             }
         }
+        fn batchParts(x: anytype, b: anytype, item: u32, member: u32, out_vals: [*]f32) void {
+            inline for (0..max_rows) |token| out_vals[token] = 0;
+            inline for (set, 0..) |dense, which| {
+                if (item >= starts[which] and item < starts[which + 1]) {
+                    const local = item - starts[which];
+                    if (local >= dense.rows) return;
+                    const fmt = comptime @TypeOf(b).format(dense.field);
+                    const bytes = b.tensor(dense.field) + @as(u64, local) * comptime fmt.deviceBytes(elems, 1);
+                    const share = quant.rows.formatRowLoad(fmt, bytes, elems, member);
+                    const live = b.step().rows;
+                    inline for (0..max_rows) |token| {
+                        if (token < live) out_vals[token] = quant.rows.formatRowUse(fmt, bytes, elems, share, x.staged(u32, token * staged), x.staged(f32, token * staged + subs * quant.act.words * 4), x.staged(i32, token * staged + subs * (quant.act.words + 1) * 4), member);
+                    }
+                }
+            }
+        }
+        fn batchStores(_: anytype, b: anytype, item: u32, totals: [*]const f32) void {
+            inline for (set, 0..) |dense, which| {
+                if (item >= starts[which] and item < starts[which + 1]) {
+                    const local = item - starts[which];
+                    const live = b.step().rows;
+                    if (local < dense.rows) {
+                        inline for (0..max_rows) |token| {
+                            if (token < live) b.reg(dense.out, token)[local] = totals[token];
+                        }
+                    }
+                }
+            }
+        }
     };
-    if (max_rows > 4) @compileError("gemvSet makes up to four sums per warp: more token rows per step need more rounds");
+    if (max_rows > 8) @compileError("gemvSet supports up to 8 token rows per step");
+    if (max_rows > 4) return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * warps_eff,
+        .width = quant.float.row_lanes,
+        .items = shared.items,
+        .sums = max_rows,
+        .batchParts = shared.batchParts,
+        .batchStores = shared.batchStores,
+        .scratch_bytes = max_rows * staged,
+        .prepare = shared.prepare,
+        .own_grid = true,
+    };
     if (max_rows > 1) return .{
         .name = name,
         .lanes = quant.float.row_lanes * set_warps,
@@ -602,12 +677,12 @@ pub fn floatGemv(comptime name: []const u8, comptime field: []const u8, comptime
     return byWarp(name, rows, output, impl.part, impl.store);
 }
 
-/// Multi-row `floatGemv` (`max_rows` in 1..4): when `max_rows > 1`, loads each
+/// Multi-row `floatGemv` (`max_rows` in 1..8): when `max_rows > 1`, loads each
 /// BF16/F32 weight row once across all live token rows (zero SMEM, bit-exact
 /// with `floatGemv`).
 pub fn floatGemvShared(comptime name: []const u8, comptime field: []const u8, comptime rows: u32, comptime elems: u32, comptime source: []const u8, comptime source_entry: u32, comptime out: []const u8, comptime output: ?desc.Output, comptime max_rows: u32) desc.Phase {
     if (max_rows <= 1) return floatGemv(name, field, rows, elems, source, source_entry, out, output);
-    comptime std.debug.assert(max_rows <= 4);
+    comptime std.debug.assert(max_rows <= 8);
     const per_cta = warpsPerCta(rows);
     const shared = struct {
         fn items(_: u32) u32 {
@@ -617,11 +692,14 @@ pub fn floatGemvShared(comptime name: []const u8, comptime field: []const u8, co
             var xs: [max_rows]@TypeOf(b.regEntry(source, 0, source_entry)) = undefined;
             inline for (0..max_rows) |token| xs[token] = b.regEntry(source, token, source_entry);
             const live = b.step().rows;
-            return switch (comptime @TypeOf(b).format(field)) {
+            const res = switch (comptime @TypeOf(b).format(field)) {
                 .f32 => quant.float.rowPartsWideWave(max_rows, 16, b.tensor(field) + @as(u64, idx) * elems, xs, live, elems, member),
                 .bf16 => quant.float.rowPartsWideBf16(max_rows, view(u16, b.tensor(field)) + @as(u64, idx) * elems, xs, live, elems, member),
                 else => |format| @compileError("floatGemvShared on " ++ @tagName(format)),
             };
+            var vec: @Vector(4, f32) = @splat(0);
+            inline for (0..max_rows) |token| vec[token] = res[token];
+            return vec;
         }
         fn stores(_: anytype, b: anytype, idx: u32, totals: @Vector(4, f32)) void {
             const live = b.step().rows;
@@ -629,6 +707,34 @@ pub fn floatGemvShared(comptime name: []const u8, comptime field: []const u8, co
                 if (token < live) b.reg(out, token)[idx] = totals[token];
             }
         }
+        fn batchParts(_: anytype, b: anytype, idx: u32, member: u32, out_vals: [*]f32) void {
+            var xs: [max_rows]@TypeOf(b.regEntry(source, 0, source_entry)) = undefined;
+            inline for (0..max_rows) |token| xs[token] = b.regEntry(source, token, source_entry);
+            const live = b.step().rows;
+            const res = switch (comptime @TypeOf(b).format(field)) {
+                .f32 => quant.float.rowPartsWideWave(max_rows, 16, b.tensor(field) + @as(u64, idx) * elems, xs, live, elems, member),
+                .bf16 => quant.float.rowPartsWideBf16(max_rows, view(u16, b.tensor(field)) + @as(u64, idx) * elems, xs, live, elems, member),
+                else => |format| @compileError("floatGemvShared on " ++ @tagName(format)),
+            };
+            inline for (0..max_rows) |token| out_vals[token] = res[token];
+        }
+        fn batchStores(_: anytype, b: anytype, idx: u32, totals: [*]const f32) void {
+            const live = b.step().rows;
+            inline for (0..max_rows) |token| {
+                if (token < live) b.reg(out, token)[idx] = totals[token];
+            }
+        }
+    };
+    if (max_rows > 4) return .{
+        .name = name,
+        .lanes = quant.float.row_lanes * per_cta,
+        .width = quant.float.row_lanes,
+        .items = shared.items,
+        .sums = max_rows,
+        .batchParts = shared.batchParts,
+        .batchStores = shared.batchStores,
+        .output = output,
+        .own_grid = true,
     };
     return .{
         .name = name,

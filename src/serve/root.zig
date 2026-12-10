@@ -5,6 +5,10 @@
 pub const sampler = @import("sampler.zig");
 /// Exact token-ID radix tree & host-RAM checkpoint pool for hybrid prefix caching.
 pub const prefix_cache = @import("prefix_cache.zig");
+/// Physical 64-token page allocator and Copy-on-Write radix tree for paged multi-client inference.
+pub const page_cache = @import("page_cache.zig");
+/// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
+pub const scheduler = @import("scheduler.zig");
 /// Stateful Qwen4-35B-A3B + native MTP (`blk.40`) streaming session.
 pub const session = @import("session.zig");
 /// OpenAI-compatible HTTP/1.1 + SSE server.
@@ -13,6 +17,8 @@ pub const http = @import("http.zig");
 test {
     _ = sampler;
     _ = prefix_cache;
+    _ = page_cache;
+    _ = scheduler;
     _ = session;
     _ = http;
 }

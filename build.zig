@@ -566,6 +566,25 @@ pub fn build(b: *std.Build) void {
         multiclient_run.has_side_effects = true;
         b.step("test-qwen4-multiclient", "Verify paged multi-client 1M ctx bit-exactness and free fork (GPU)").dependOn(&multiclient_run.step);
 
+        const sched_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_scheduler.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "models", .module = models.module(b, &cache) },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "serve", .module = serve_mod },
+            },
+        });
+        sched_mod.addOptions("ref_options", ref_options);
+        sched_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        sched_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        sched_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const sched_test = b.addTest(.{ .name = "qwen4-scheduler", .root_module = sched_mod });
+        const sched_run = b.addRunArtifact(sched_test);
+        sched_run.has_side_effects = true;
+        b.step("test-qwen4-scheduler", "Verify continuous batching scheduler (12 clients, CoW radix, swapOut, solo MTP) on GPU").dependOn(&sched_run.step);
+
         const tok_q4_mod = b.createModule(.{
             .root_source_file = b.path("tests/tokenizer_qwen4.zig"),
             .target = target,

@@ -333,9 +333,36 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         `B=2` `11.19 → 10.16 ms` (**`196.9 tok/s`**), `B=4` `14.58 → 13.11 ms`
         (**`305.1 tok/s`**, `76.3/client`), **`B=8` `21.43 → 19.26 ms` (`415.4 tok/s`,
         `51.9/client`, `+11.3 %`)**.
-  - Next for Qwen4: **`lot8-multiclient`** (`#26`–`#28`: continuous batching
-    scheduler + chunked prefill + CoW radix pages, concurrent multi-stream
-    HTTP/SSE server + UI, and Free Agent Fork / 100 % exact branch merge API),
+  - **Iteration-Level Continuous Batching Scheduler (`lot8-multiclient`, `#26`, 2026-12-10)**:
+    - `PagePool` (`O(1)` ref-counted physical `64`-token page allocator with
+      recycled-page `kv_hot_meta` flush tracking) and `RadixPageCache` (exact
+      token-ID radix tree sharing immutable `64`-token physical KV & `idx_k`
+      pages with **0 bytes of KV duplicated** + LRU leaf eviction + host-RAM
+      `RecurrentSnapshot` checkpoints `~62.5 MiB` at page boundaries) in
+      `src/serve/page_cache.zig`.
+    - `ContinuousScheduler` (`src/serve/scheduler.zig`): manages `S = 8` active
+      VRAM slots, `16,384` physical pages (`1M` pooled ctx), interleaved
+      chunked prefill (`prefill_gpu`, `1` chunk/step so active streaming clients
+      never stall), `B = 1..8` batched decode with per-client `Sampler`
+      (`temperature`, `top_p`, `top_k`, `seed`), `StreamDecoder`, `<think>`
+      split, `StopMatcher`, `DeltaSink`, host-RAM slot preemption (`swapOut` /
+      resume for `> max_slots` concurrent requests), automatic CoW on shared
+      tail pages (`copyPhysicalPageAsync`), and **dynamic solo MTP switching**
+      (engages native `blk.40` speculative decoding when `B == 1` with no
+      competing requests, and cleanly commits `ssm_state` back to the client's
+      slot the moment a 2nd request arrives).
+    - Verified on RTX 3090 (`test-qwen4-scheduler`, `-Dmax-rows=8 -Dmax-slots=8
+      -Dprefill-rows=32 -Dact-bits=8 -Dmax-ctx=1048576 -Dkv-q4-1=true
+      -Dkv-host=true -Dkv-hot-blocks=2048`): peak VRAM **`21,941 MiB`
+      (`21.43 GiB <= 22 GiB`)** with `1M` pooled ctx + `8` slots + prefill +
+      native MTP all loaded; **12 simultaneous requests** (`81` steps in
+      `3685.7 ms`, `peak_decode_B = 8`, solo MTP `5/6` accepted): **10/10
+      greedy 100 % bit-exact** (including mid-flight `swapOut` preemption,
+      `192`-tok CoW prefix hits across 6 concurrent clients, and `2060`-tok
+      sparse QSA interleaved prefill), **2/2 sampled 100 % deterministic**, and
+      **0 slot/page leaks** (`16,384/16,384` pages returned).
+  - Next for Qwen4: **`lot8-multiclient`** (`#27`–`#28`: concurrent multi-stream
+    HTTP/SSE server + UI telemetry, and Free Agent Fork / 100 % exact branch merge API),
     plus optional `#22` (elastic VRAM / MoE expert offloading) and `#12` (R&D edit repair).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

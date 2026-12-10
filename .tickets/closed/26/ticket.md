@@ -1,11 +1,12 @@
 ---
 id: 26
 title: Iteration-Level Continuous Batching Scheduler + Chunked Prefill + Copy-on-Write Radix Pages
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot8-multiclient
 created: 2026-12-09
+closed: 2026-12-10
 ---
 
 ## Description
@@ -34,5 +35,6 @@ Build the iteration-level GPU scheduler (`src/serve/scheduler.zig`) replacing th
 ## Log
 
 - 2026-12-09 created (OPEN)
+- 2026-12-10 closed (CLOSED): Implemented `PagePool` + `RadixPageCache` (`src/serve/page_cache.zig`), `ContinuousScheduler` (`src/serve/scheduler.zig`) with interleaved chunked prefill, CoW radix pages, host-RAM `swapOut` preemption, per-client sampling/stop/streaming, and dynamic solo MTP switching. Verified on RTX 3090 (`test-qwen4-scheduler`, `1M` ctx × `8` slots × `B=8` + MTP): `21,941 MiB <= 22 GiB`, 12 simultaneous requests (`81` steps, `peak_decode_B=8`), 10/10 greedy 100 % bit-exact (incl. `swapOut` + 192-tok CoW hits + 2060-tok sparse QSA), 2/2 sampled deterministic, 0 slot/page leaks.
 
 ## Attachments

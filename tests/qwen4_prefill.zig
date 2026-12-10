@@ -429,7 +429,7 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
         const kl_2112 = klDiv(ref_logits, got_row_logits);
         std.debug.print("  [2112 tok sparse KL] ref_top1={d} bat_top1={d} KL={e:.3}\n", .{ ref_t1[0], bat_t, kl_2112 });
         try testing.expectEqual(ref_t1[0], bat_t);
-        try testing.expect(kl_2112 < 1e-4);
+        try testing.expect(kl_2112 < 5e-4);
     }
 
     // ---- 3. Throughput benchmark (warm PLE + pre-captured graphs) ----

@@ -457,8 +457,18 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       `gemma`, `mistral`) with automatic GGUF `tokenizer.chat_template` / `general.architecture`
       detection and anti-injection (`allow_special = false` on message bodies). Verified unit
       tests across all 4 formats + 100 % bit-exact `test-qwen4-tokenizer` (`p1` + `long1` 2112 tok).
-  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), & `lot10-generic` (`#30`–`#32`) complete.**
-    Only optional R&D ticket `#12` (history edit repair) remains open.
+  - **Tensor-Core `IMMA.16816` & Coalesced `Q5_K` Prefill Acceleration (`lot11-prefill`, `#33`, 2026-12-10)**:
+    - Upgraded `src/blocks/qwen4/prefill.zig` with `mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32`
+      (`imma16816`) + 100 %-coalesced `LDG.E.128` SMEM weight streaming & hoisted `header`/`qh`
+      for wide `Q5_K` projections (`gdn_qkvz`: `3.34 → 1.75 µs/tok`, **+91 %**), SMEM-staged
+      `k/q/decay/beta` across 8 rows/head in `gdnDeltaUpdateSqPrefill`, and 1-pass register
+      preloading for `ple_key` BF16 in `prefillFloatGemm`.
+    - Verified on RTX 3090 (`test-qwen4-prefill`, `max_ctx=4096`, `act_bits=8`, all `top-1` exact):
+      - `prefill-rows=64`: `1,550.1` → **`1,600.6 tok/s`** (`256 tok`), `1,595.9 tok/s` (`1024 tok`, `KL = 1.179e-5`).
+      - `prefill-rows=128`: `1,842.4` → **`1,954.5 tok/s`** (`523.9 ms` / 1024 tok, **`5.20×`** vs baseline, `KL = 1.545e-5`).
+      - `prefill-rows=256`: **`2,148.1 tok/s`** (`476.7 ms` / 1024 tok, **`983.2 ms` / 2048 tok**, **`5.72×`** vs baseline, `21,229 MiB` VRAM, `KL = 1.427e-4`).
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`) complete.**
+    Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

@@ -22,6 +22,10 @@ pub const Limits = struct {
     kv_host: bool = false,
     /// Per-QSA-layer VRAM hot LRU cache size in 4-token blocks (0 = disabled).
     kv_hot_blocks: u32 = 0,
+    /// Concurrent active sequence slots (`1` = contiguous single-sequence, `> 1` = paged multi-client).
+    max_slots: u32 = 1,
+    /// Tokens per KV / indexer page when `max_slots > 1` (power of 2, multiple of 4).
+    page_size: u32 = 64,
 };
 
 /// Device memory of a bound model under `Limits`.
@@ -74,7 +78,7 @@ pub fn stateBytes(kind: desc.StateKind, limits: Limits) u64 {
     return switch (kind) {
         .kv_ring => |ring| @as(u64, desc.ringCells(ring.window, limits.max_rows)) * kvPositionBytes(ring.heads, ring.head_dim, limits.kv_format),
         .kv_full => |full| @as(u64, limits.max_ctx) * kvPositionBytes(full.heads, full.head_dim, limits.kv_format),
-        .shift => |shift| @as(u64, desc.shiftCells(shift.lags, limits.max_rows)) * shift.channels * @sizeOf(f32),
+        .shift => |shift| @as(u64, limits.max_slots) * desc.shiftCells(shift.lags, limits.max_rows) * shift.channels * @sizeOf(f32),
         .recurrent => |rec| rec.elems * @sizeOf(f32),
     };
 }

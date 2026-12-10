@@ -113,10 +113,21 @@ pub const LayerConfig = struct {
     /// Per-QSA-layer VRAM hot LRU cache size in 4-token blocks (0 = disabled;
     /// requires `.q8_0` or `.q4_1` and power-of-2 >= 64).
     kv_hot_blocks: u32 = 0,
+    /// Concurrent active sequence slots (`1` = contiguous single-sequence,
+    /// `> 1` = paged KV/indexer tables and multi-slot GDN/conv/PLE/sink state).
+    max_slots: u32 = 1,
+    /// Tokens per KV / indexer page when `max_slots > 1` (power of 2, multiple of 4).
+    page_size: u32 = 64,
 
-    /// Effective state ring depth for `ssm_state`, `ssm_conv`, and `ple_conv`.
+    /// Effective state ring depth for `ssm_conv` and `ple_conv`, and solo rollback ring for `ssm_state`.
     pub fn stateRows(self: LayerConfig) u32 {
         return if (self.state_rows > 0) self.state_rows else self.max_rows;
+    }
+
+    /// Unified `ssm_state` slot pool capacity: serves both the solo MTP rollback
+    /// ring (`stateRows()`) and parallel multi-client sequences (`max_slots`).
+    pub fn ssmStateSlots(self: LayerConfig) u32 {
+        return @max(self.stateRows(), self.max_slots);
     }
 };
 
@@ -276,9 +287,10 @@ pub fn Layer(comptime cfg: LayerConfig) type {
 
         const deltanet_state: []const desc.StateSlot = &.{
             .{ .field = "ssm_conv", .kind = .{ .shift = .{ .lags = dims.ssm_conv_kernel - 1, .channels = conv_ch } } },
-            // Ring of `stateRows()` state snapshots (`1` in single-row mode, `decode_rows`
-            // in multi-row/shared-prefill mode for zero-copy speculative rollback on `setPosition`).
-            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.stateRows()) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
+            // Unified pool of `ssmStateSlots()` snapshots (`max(stateRows(), max_slots)`):
+            // solo multi-row decode uses slots `0..stateRows()-1` as a rollback ring;
+            // multi-client mode assigns one slot per active sequence.
+            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.ssmStateSlots()) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
         };
 
         const idx_i8: bool = (cfg.kv_format == .q8_0 or cfg.kv_format == .q4_1);
@@ -295,15 +307,15 @@ pub fn Layer(comptime cfg: LayerConfig) type {
                         @as(u64, max_pools) * (dims.indexer_dim / 4 + 1)
                     else
                         @as(u64, max_pools) * dims.indexer_dim;
-                    break :blk @as(u64, raw_ring) * dims.indexer_dim + pool_elems;
+                    break :blk @as(u64, cfg.max_slots) * raw_ring * dims.indexer_dim + pool_elems;
                 },
             } } },
         };
         const qsa_base_state: []const desc.StateSlot = if (cfg.kv_format != .q4_1) qsa_core_state else qsa_core_state ++ &[_]desc.StateSlot{
-            // First 16 attention-sink positions kept in exact rotated F16 in VRAM
-            // (`16 * 2 * n_kv_head * head_dim * 2 B = 32 KiB/layer` = `320 KiB` total).
+            // First 16 attention-sink positions per active slot kept in exact rotated F16 in VRAM
+            // (`max_slots * 32 KiB/layer` = `320 KiB` solo or `2.5 MiB` at `max_slots = 8`).
             .{ .field = "kv_sink", .kind = .{ .recurrent = .{
-                .elems = @as(u64, sealkv.sink_tokens) * 2 * dims.n_kv_head * dims.head_dim / 2,
+                .elems = @as(u64, cfg.max_slots) * sealkv.sink_tokens * 2 * dims.n_kv_head * dims.head_dim / 2,
             } } },
         };
 

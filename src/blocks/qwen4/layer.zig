@@ -39,7 +39,7 @@ fn withTap(comptime phase: desc.Phase, comptime output: desc.Output) desc.Phase 
 }
 
 /// Step-scoped activation registers required by a Qwen4 model.
-pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc.Register {
+pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max_slots: u32) []const desc.Register {
     const sub = quant.act.sub_elems;
     const words = quant.act.words;
     const width = dims.d_model;
@@ -47,8 +47,13 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32) []const desc
     const conv_ch = dims.ssmConvChannels();
     const qkvz_rows = conv_ch + dims.ssm_d_inner;
     const q_full_rows = dims.n_head * dims.head_dim * 2;
+    const multi_regs: []const desc.Register = if (max_slots > 1) &.{
+        .{ .name = "row_pos", .width = 1, .input = true },
+        .{ .name = "row_slot", .width = 1, .input = true },
+        .{ .name = "row_prev_slot", .width = 1, .input = true },
+    } else &.{};
 
-    return &.{
+    return multi_regs ++ &[_]desc.Register{
         // Inputs written by host before each step.
         .{ .name = "tokens", .width = 1, .input = true },
         .{ .name = "ple_embd", .width = dims.ple_dim, .input = true },
@@ -179,7 +184,7 @@ pub fn mtpRegisters(comptime dims: family.Dims, comptime max_ctx: u32) []const d
     const words = quant.act.words;
     const width = dims.d_model;
     const hc_dim = dims.hcDim();
-    return registers(dims, max_ctx) ++ &[_]desc.Register{
+    return registers(dims, max_ctx, 1) ++ &[_]desc.Register{
         // Hidden residual `res_hc` carried in from the backbone or prior draft.
         .{ .name = "mtp_h", .width = hc_dim, .input = true },
         .{ .name = "mtp_eq", .width = width / sub * words },
@@ -1250,11 +1255,23 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const idx_i8: bool = kv_q8 or kv_q4;
     const kv_hot_enabled: bool = (!cfg.is_prefill) and (cfg.kv_hot_blocks > 0);
     const kv_hot_sets: u32 = if (kv_hot_enabled) cfg.kv_hot_blocks / 4 else 1;
+    const paged: bool = (cfg.max_slots > 1);
+    const page_size: u32 = cfg.page_size;
+    const page_shift: u5 = comptime std.math.log2_int(u32, page_size);
+    const page_mask: u32 = page_size - 1;
+    const pools_per_page: u32 = page_size / kpool;
+    const pool_page_shift: u5 = comptime std.math.log2_int(u32, pools_per_page);
+    const pool_page_mask: u32 = pools_per_page - 1;
+    const max_pages: u32 = (cfg.max_ctx + page_size - 1) / page_size;
+    const ple_slot_stride: u64 = @as(u64, hc_dim) * ple_cells;
+    const conv_slot_stride: u64 = @as(u64, conv_ch) * conv_cells;
     const idx_raw_ring: u32 = family.idxRawRing(kpool, cfg.max_rows);
     const idx_raw_mask: u32 = idx_raw_ring - 1;
-    const idx_pool_offset_f32: u64 = @as(u64, idx_raw_ring) * idx_dim;
+    const idx_raw_slot_stride: u64 = @as(u64, idx_raw_ring) * idx_dim;
+    const idx_pool_offset_f32: u64 = @as(u64, cfg.max_slots) * idx_raw_slot_stride;
     const idx_pool_q_offset_bytes: u64 = idx_pool_offset_f32 * @sizeOf(f32);
     const idx_pool_s_offset_f32: u64 = idx_pool_offset_f32 + @as(u64, max_pools) * (idx_dim / 4);
+    const kv_sink_slot_stride: u64 = @as(u64, sealkv.sink_tokens) * 2 * qsa_kv_width;
     const q8_sub_elems: u32 = 32;
     const q8_subs_per_head: u32 = qsa_head_dim / q8_sub_elems;
     const q8_head_bytes: usize = qsa_head_dim + q8_subs_per_head * @sizeOf(f16);
@@ -1441,6 +1458,52 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             each("ffn_out", width, tap("ffn_out"), combineFfnOut),
         };
 
+        // ---- Multi-client / Paged KV helpers (zero overhead when max_slots == 1) ----
+
+        inline fn isMultiClient(b: anytype) bool {
+            if (comptime !paged) return false;
+            return (b.step().flags & 1) != 0;
+        }
+
+        inline fn rowPos(b: anytype, token: u32) u32 {
+            if (comptime paged) {
+                if ((b.step().flags & 1) != 0) return b.regInts("row_pos", token)[0];
+            }
+            return b.step().pos + token;
+        }
+
+        inline fn rowSlot(b: anytype, token: u32) u32 {
+            if (comptime !paged) return 0;
+            if ((b.step().flags & 1) != 0) return b.regInts("row_slot", token)[0];
+            return b.regInts("row_slot", 0)[0];
+        }
+
+        inline fn rowPrevSlot(b: anytype, token: u32) u32 {
+            if (comptime !paged) return 0;
+            return b.regInts("row_prev_slot", token)[0];
+        }
+
+        inline fn physPos(b: anytype, slot: u32, pos: u32) u32 {
+            if (comptime !paged) return pos;
+            const pt = b.pageTable();
+            const phys_page = pt[@as(u64, slot) * max_pages + (pos >> page_shift)];
+            return (phys_page << page_shift) | (pos & page_mask);
+        }
+
+        inline fn physPool(b: anytype, slot: u32, pool_idx: u32) u32 {
+            if (comptime !paged) return pool_idx;
+            const pt = b.pageTable();
+            const phys_page = pt[@as(u64, slot) * max_pages + (pool_idx >> pool_page_shift)];
+            return (phys_page << pool_page_shift) | (pool_idx & pool_page_mask);
+        }
+
+        inline fn encodeSelCell(b: anytype, slot: u32, logical_pos: u32) u32 {
+            if (comptime paged and kv_q4) {
+                if (logical_pos < sealkv.sink_tokens) return 0x8000_0000 | logical_pos;
+            }
+            return physPos(b, slot, logical_pos);
+        }
+
         // ---- QSA (Qwen Sparse Attention + k-pool indexer + IMRoPE) ---------
 
         inline fn qsaKeys(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv")) {
@@ -1472,13 +1535,15 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         /// Rotated F16 sink buffer pointer for K (`pos < sealkv.sink_tokens`, VRAM-resident).
-        inline fn qsaSinkKeys(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
-            return b.stateAs(KvElem, "kv_sink") + @as(u64, pos) * 2 * qsa_kv_width;
+        inline fn qsaSinkKeys(b: anytype, slot: u32, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
+            const base = if (comptime paged) @as(u64, slot) * kv_sink_slot_stride else 0;
+            return b.stateAs(KvElem, "kv_sink") + base + @as(u64, pos) * 2 * qsa_kv_width;
         }
 
         /// Rotated F16 sink buffer pointer for V (`pos < sealkv.sink_tokens`, VRAM-resident).
-        inline fn qsaSinkValues(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
-            return b.stateAs(KvElem, "kv_sink") + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
+        inline fn qsaSinkValues(b: anytype, slot: u32, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
+            const base = if (comptime paged) @as(u64, slot) * kv_sink_slot_stride else 0;
+            return b.stateAs(KvElem, "kv_sink") + base + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
         }
 
         inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
@@ -1532,8 +1597,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const member = item;
                         var token: u32 = 0;
                         while (token < live) : (token += 1) {
-                            const pos = b.step().pos + token;
-                            const raw_dst = buf + @as(u64, pos & idx_raw_mask) * idx_dim;
+                            const pos = rowPos(b, token);
+                            const slot = rowSlot(b, token);
+                            const raw_base = buf + (if (comptime paged) @as(u64, slot) * idx_raw_slot_stride else 0);
+                            const raw_dst = raw_base + @as(u64, pos & idx_raw_mask) * idx_dim;
                             const src = b.reg("qsa_idx_k_raw", token);
                             var cur: [4]f32 = undefined;
                             inline for (0..4) |grp| {
@@ -1546,13 +1613,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
                             const blk_idx = pos / kpool;
                             const blk_start = blk_idx * kpool;
+                            const phys_blk = physPool(b, slot, blk_idx);
                             var avgs: [4]f32 = undefined;
                             var sum_sq: f32 = 0;
                             inline for (0..4) |grp| {
                                 const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
                                 var avg: f32 = 0;
                                 inline for (0..kpool - 1) |off| {
-                                    avg += buf[@as(u64, (blk_start + @as(u32, @intCast(off))) & idx_raw_mask) * idx_dim + dim];
+                                    avg += raw_base[@as(u64, (blk_start + @as(u32, @intCast(off))) & idx_raw_mask) * idx_dim + dim];
                                 }
                                 avg = (avg + cur[grp]) * inv_pool;
                                 avgs[grp] = avg;
@@ -1574,14 +1642,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 const blk_max = quant.group.warpMax(quant.float.row_lanes, local_max);
                                 const p_scale: f32 = blk_max * (1.0 / 127.0);
                                 const inv_p: f32 = if (blk_max > 0.0) 127.0 / blk_max else 0.0;
-                                const pool_q = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, blk_idx) * idx_dim;
+                                const pool_q = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, phys_blk) * idx_dim;
                                 pool_q[member] = quantI8(out0, inv_p);
                                 pool_q[member + rope_half] = quantI8(out1, inv_p);
                                 pool_q[2 * quant.float.row_lanes + member] = quantI8(out2, inv_p);
                                 pool_q[3 * quant.float.row_lanes + member] = quantI8(out3, inv_p);
-                                if (member == 0) buf[idx_pool_s_offset_f32 + blk_idx] = p_scale;
+                                if (member == 0) buf[idx_pool_s_offset_f32 + phys_blk] = p_scale;
                             } else {
-                                const pool_dst = buf + idx_pool_offset_f32 + @as(u64, blk_idx) * idx_dim;
+                                const pool_dst = buf + idx_pool_offset_f32 + @as(u64, phys_blk) * idx_dim;
                                 pool_dst[member] = out0;
                                 pool_dst[member + rope_half] = out1;
                                 pool_dst[2 * quant.float.row_lanes + member] = out2;
@@ -1591,14 +1659,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     } else if (item == 0) {
                         var token: u32 = 0;
                         while (token < live) : (token += 1) {
-                            const pos = b.step().pos + token;
-                            const raw_dst = buf + @as(u64, pos & idx_raw_mask) * idx_dim;
+                            const pos = rowPos(b, token);
+                            const slot = rowSlot(b, token);
+                            const raw_base = buf + (if (comptime paged) @as(u64, slot) * idx_raw_slot_stride else 0);
+                            const raw_dst = raw_base + @as(u64, pos & idx_raw_mask) * idx_dim;
                             const src = b.reg("qsa_idx_k_raw", token);
                             for (0..idx_dim) |dim| raw_dst[dim] = src[dim];
                             if ((pos + 1) % kpool != 0) continue;
 
                             const blk_idx = pos / kpool;
                             const blk_start = blk_idx * kpool;
+                            const phys_blk = physPool(b, slot, blk_idx);
                             var tmp: [idx_dim]f32 = undefined;
                             var parts: [quant.float.row_lanes]f32 = undefined;
                             for (0..quant.float.row_lanes) |member| {
@@ -1607,7 +1678,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + @as(u32, @intCast(member));
                                     var avg: f32 = 0;
                                     inline for (0..kpool) |off| {
-                                        avg += buf[@as(u64, (blk_start + @as(u32, @intCast(off))) & idx_raw_mask) * idx_dim + dim];
+                                        avg += raw_base[@as(u64, (blk_start + @as(u32, @intCast(off))) & idx_raw_mask) * idx_dim + dim];
                                     }
                                     avg *= inv_pool;
                                     tmp[dim] = avg;
@@ -1638,11 +1709,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             if (comptime idx_i8) {
                                 const p_scale: f32 = max_abs * (1.0 / 127.0);
                                 const inv_p: f32 = if (max_abs > 0.0) 127.0 / max_abs else 0.0;
-                                const pool_q = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, blk_idx) * idx_dim;
+                                const pool_q = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, phys_blk) * idx_dim;
                                 for (0..idx_dim) |dim| pool_q[dim] = quantI8(tmp[dim], inv_p);
-                                buf[idx_pool_s_offset_f32 + blk_idx] = p_scale;
+                                buf[idx_pool_s_offset_f32 + phys_blk] = p_scale;
                             } else {
-                                const pool_dst = buf + idx_pool_offset_f32 + @as(u64, blk_idx) * idx_dim;
+                                const pool_dst = buf + idx_pool_offset_f32 + @as(u64, phys_blk) * idx_dim;
                                 for (0..idx_dim) |dim| pool_dst[dim] = tmp[dim];
                             }
                         }
@@ -1668,7 +1739,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const dst = b.reg("qsa_idx_q", token) + head * idx_dim;
                     const scale = rmsScale(total, idx_dim, dims.norm_eps);
                     const norm_w = b.tensor("indexer_q_norm");
-                    const pos_f: f32 = @floatFromInt(b.step().pos + token);
+                    const pos_f: f32 = @floatFromInt(rowPos(b, token));
                     const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                     const val0 = src[member] * scale * norm_w[member];
                     const val1 = src[member + rope_half] * scale * norm_w[member + rope_half];
@@ -1707,12 +1778,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         return squaresPart(full, qsa_head_dim, member);
                     }
                     const kv_head = item - qsa_n_head;
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const p_pos = physPos(b, rowSlot(b, token), pos);
                     const v_src = b.reg("qsa_v", token) + kv_head * qsa_head_dim + member * 8;
                     const v_src_space = comptime @typeInfo(@TypeOf(v_src)).pointer.attrs.@"addrspace" orelse .generic;
                     const R4 = *align(16) addrspace(v_src_space) const @Vector(4, f32);
                     if (comptime kv_q8) {
-                        const v_head = qsaValHeadQ8(b, pos, kv_head);
+                        const v_head = qsaValHeadQ8(b, p_pos, kv_head);
                         if (comptime builtin.cpu.arch == .nvptx64) {
                             const v_lo = @as(R4, @ptrCast(@alignCast(v_src))).*;
                             const v_hi = @as(R4, @ptrCast(@alignCast(v_src + 4))).*;
@@ -1735,7 +1807,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             for (0..q8_subs_per_head) |sub| storeQ8SubBlock(full_v, v_head, @intCast(sub));
                         }
                     } else {
-                        const v_dst = qsaValues(b, pos) + kv_head * qsa_head_dim + member * 8;
+                        const v_dst = qsaValues(b, p_pos) + kv_head * qsa_head_dim + member * 8;
                         const v_dst_space = comptime @typeInfo(@TypeOf(v_dst)).pointer.attrs.@"addrspace" orelse .generic;
                         const W4 = *align(8) addrspace(v_dst_space) @Vector(4, KvElem);
                         const lo: @Vector(4, KvElem) = @floatCast(@as(R4, @ptrCast(@alignCast(v_src))).*);
@@ -1746,7 +1818,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     return squaresPart(b.reg("qsa_k_raw", token) + kv_head * qsa_head_dim, qsa_head_dim, member);
                 }
                 fn after(b: anytype, token: u32, item: u32, member: u32, total: f32) void {
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const p_pos = physPos(b, rowSlot(b, token), pos);
                     const pos_f: f32 = @floatFromInt(pos);
                     const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                     const scale = rmsScale(total, qsa_head_dim, dims.norm_eps);
@@ -1775,7 +1848,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         dst_k[member] = rot0;
                         dst_k[member + rope_half] = rot1;
                         if (comptime kv_q8) {
-                            const k_head = qsaKeyHeadQ8(b, pos, kv_head);
+                            const k_head = qsaKeyHeadQ8(b, p_pos, kv_head);
                             if (comptime builtin.cpu.arch == .nvptx64) {
                                 const k_qs: [*]addrspace(@typeInfo(@TypeOf(k_head)).pointer.attrs.@"addrspace" orelse .generic) i8 = @ptrCast(k_head);
                                 const k_scales = q8HeadScalesPtr(k_head);
@@ -1808,7 +1881,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         } else {
-                            const kv_dst = qsaKeys(b, pos) + kv_head * qsa_head_dim;
+                            const kv_dst = qsaKeys(b, p_pos) + kv_head * qsa_head_dim;
                             kv_dst[member] = @floatCast(rot0);
                             kv_dst[member + rope_half] = @floatCast(rot1);
                             inline for (2..8) |grp| {
@@ -1842,7 +1915,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const member = item_lane % quant.float.row_lanes;
                     const token = warp / total_heads;
                     const item = warp % total_heads;
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const slot = rowSlot(b, token);
+                    const p_pos = physPos(b, slot, pos);
                     const pos_f: f32 = @floatFromInt(pos);
                     const smem = x.staged(f32, 0);
 
@@ -1893,14 +1968,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             var v_vec: [8]f32 = .{ v_lo[0], v_lo[1], v_lo[2], v_lo[3], v_hi[0], v_hi[1], v_hi[2], v_hi[3] };
                             sealkv.rht256Warp(&v_vec, member);
                             if (pos < sealkv.sink_tokens) {
-                                const sink_v = qsaSinkValues(b, pos) + kv_head * qsa_head_dim + member * 8;
+                                const sink_v = qsaSinkValues(b, slot, pos) + kv_head * qsa_head_dim + member * 8;
                                 const sink_space = comptime @typeInfo(@TypeOf(sink_v)).pointer.attrs.@"addrspace" orelse .generic;
                                 const SW8 = *align(16) addrspace(sink_space) @Vector(8, KvElem);
                                 var f16_v: @Vector(8, KvElem) = undefined;
                                 inline for (0..8) |off| f16_v[off] = @floatCast(v_vec[off]);
                                 @as(SW8, @ptrCast(@alignCast(sink_v))).* = f16_v;
                             }
-                            sealkv.storeQ4HeadWarp(&v_vec, qsaValHeadQ4(b, pos, kv_head), member);
+                            sealkv.storeQ4HeadWarp(&v_vec, qsaValHeadQ4(b, p_pos, kv_head), member);
 
                             // 2. K head: RMSNorm + IMRoPE -> SMEM -> RHT256 -> sink F16 + q4_1.
                             const k_src = b.reg("qsa_k_raw", token) + kv_head * qsa_head_dim;
@@ -1923,14 +1998,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             inline for (0..8) |off| k_vec[off] = smem[member * 8 + off];
                             sealkv.rht256Warp(&k_vec, member);
                             if (pos < sealkv.sink_tokens) {
-                                const sink_k = qsaSinkKeys(b, pos) + kv_head * qsa_head_dim + member * 8;
+                                const sink_k = qsaSinkKeys(b, slot, pos) + kv_head * qsa_head_dim + member * 8;
                                 const sink_space = comptime @typeInfo(@TypeOf(sink_k)).pointer.attrs.@"addrspace" orelse .generic;
                                 const SW8 = *align(16) addrspace(sink_space) @Vector(8, KvElem);
                                 var f16_k: @Vector(8, KvElem) = undefined;
                                 inline for (0..8) |off| f16_k[off] = @floatCast(k_vec[off]);
                                 @as(SW8, @ptrCast(@alignCast(sink_k))).* = f16_k;
                             }
-                            sealkv.storeQ4HeadWarp(&k_vec, qsaKeyHeadQ4(b, pos, kv_head), member);
+                            sealkv.storeQ4HeadWarp(&k_vec, qsaKeyHeadQ4(b, p_pos, kv_head), member);
                         }
                     } else if (member == 0) {
                         if (item < qsa_n_head) {
@@ -1961,10 +2036,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             for (0..qsa_head_dim) |dim| v_tmp[dim] = v_src[dim];
                             sealkv.rht256Cpu(&v_tmp);
                             if (pos < sealkv.sink_tokens) {
-                                const sink_v = qsaSinkValues(b, pos) + kv_head * qsa_head_dim;
+                                const sink_v = qsaSinkValues(b, slot, pos) + kv_head * qsa_head_dim;
                                 for (0..qsa_head_dim) |dim| sink_v[dim] = @floatCast(v_tmp[dim]);
                             }
-                            sealkv.storeQ4HeadCpu(&v_tmp, qsaValHeadQ4(b, pos, kv_head));
+                            sealkv.storeQ4HeadCpu(&v_tmp, qsaValHeadQ4(b, p_pos, kv_head));
 
                             const k_src = b.reg("qsa_k_raw", token) + kv_head * qsa_head_dim;
                             var sq_parts: [quant.float.row_lanes]f32 = undefined;
@@ -1982,10 +2057,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             for (rope_dims..qsa_head_dim) |dim| k_tmp[dim] = k_src[dim] * scale * norm_w[dim];
                             sealkv.rht256Cpu(&k_tmp);
                             if (pos < sealkv.sink_tokens) {
-                                const sink_k = qsaSinkKeys(b, pos) + kv_head * qsa_head_dim;
+                                const sink_k = qsaSinkKeys(b, slot, pos) + kv_head * qsa_head_dim;
                                 for (0..qsa_head_dim) |dim| sink_k[dim] = @floatCast(k_tmp[dim]);
                             }
-                            sealkv.storeQ4HeadCpu(&k_tmp, qsaKeyHeadQ4(b, pos, kv_head));
+                            sealkv.storeQ4HeadCpu(&k_tmp, qsaKeyHeadQ4(b, p_pos, kv_head));
                         }
                     }
                 }
@@ -2017,7 +2092,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const scale = b.reg("qsa_idx_q_scale", token)[head];
             const norm_w = b.tensor("indexer_q_norm");
             if (local < rope_half) {
-                const pos_f: f32 = @floatFromInt(b.step().pos + token);
+                const pos_f: f32 = @floatFromInt(rowPos(b, token));
                 const trig = mathx.sinCos(pos_f * inv_freqs[local]);
                 const val0 = src[local] * scale * norm_w[local];
                 const val1 = src[local + rope_half] * scale * norm_w[local + rope_half];
@@ -2032,20 +2107,21 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// Warp-parallel k-pool indexer scoring: 1 warp per pool reads 128 elements
         /// (FP32 128-bit or INT8 32-bit + shared scale) and dots against all 4 indexer Q heads.
         fn qsaIdxScoreParts(b: anytype, token: u32, pool_idx: u32, member: u32) @Vector(4, f32) {
-            const pos = b.step().pos + token;
+            const pos = rowPos(b, token);
             const n_pools = (pos + 1) / kpool;
             var out: @Vector(4, f32) = @splat(0);
             if (n_pools <= max_top_pools or pool_idx >= n_pools) return out;
 
+            const p_pool = physPool(b, rowSlot(b, token), pool_idx);
             const buf = b.state("idx_k");
             const q_base = b.reg("qsa_idx_q", token);
             const q_space = comptime @typeInfo(@TypeOf(q_base)).pointer.attrs.@"addrspace" orelse .generic;
 
             if (comptime idx_i8) {
-                const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, pool_idx) * idx_dim + member * 4;
+                const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, p_pool) * idx_dim + member * 4;
                 const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                 const key_i8 = @as(*align(4) addrspace(key_space) const @Vector(4, i8), @ptrCast(@alignCast(key_ptr))).*;
-                const p_scale = buf[idx_pool_s_offset_f32 + pool_idx];
+                const p_scale = buf[idx_pool_s_offset_f32 + p_pool];
                 inline for (0..idx_heads) |head| {
                     const q_ptr = q_base + head * idx_dim + member * 4;
                     const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
@@ -2054,7 +2130,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     out[head] = acc * p_scale;
                 }
             } else {
-                const key_ptr = buf + idx_pool_offset_f32 + @as(u64, pool_idx) * idx_dim + member * 4;
+                const key_ptr = buf + idx_pool_offset_f32 + @as(u64, p_pool) * idx_dim + member * 4;
                 const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                 const key_vec = @as(*align(16) addrspace(key_space) const @Vector(4, f32), @ptrCast(@alignCast(key_ptr))).*;
                 inline for (0..idx_heads) |head| {
@@ -2069,7 +2145,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         fn qsaIdxScoreStore(b: anytype, token: u32, pool_idx: u32, totals: @Vector(4, f32)) void {
-            const pos = b.step().pos + token;
+            const pos = rowPos(b, token);
             const n_pools = (pos + 1) / kpool;
             if (n_pools <= max_top_pools or pool_idx >= n_pools) return;
             var total: f32 = 0;
@@ -2206,7 +2282,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                 }
             };
-            if (cfg.max_rows > 1) return .{
+            if (cfg.max_rows > 1 and !paged) return .{
                 .name = "qsa_idx_score",
                 .lanes = lanes,
                 .items = shared_impl.items,
@@ -2223,7 +2299,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const cta_global = item / lanes;
                     const token = cta_global / ctas;
                     const cta = cta_global % ctas;
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const slot = rowSlot(b, token);
                     const n_pools = (pos + 1) / kpool;
                     if (n_pools <= max_top_pools) return;
 
@@ -2245,9 +2322,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const scores = b.reg("qsa_idx_scores", token);
                         var pool_idx: u32 = warp_id;
                         while (pool_idx < n_pools) : (pool_idx += total_warps) {
+                            const p_pool = physPool(b, slot, pool_idx);
                             var total: f32 = 0;
                             if (comptime idx_i8) {
-                                const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, pool_idx) * idx_dim + lane * 4;
+                                const key_ptr = b.stateAs(i8, "idx_k") + idx_pool_q_offset_bytes + @as(u64, p_pool) * idx_dim + lane * 4;
                                 const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                                 const key_i8 = @as(*align(4) addrspace(key_space) const @Vector(4, i8), @ptrCast(@alignCast(key_ptr))).*;
                                 const k_f: @Vector(4, f32) = .{
@@ -2256,7 +2334,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     @floatFromInt(key_i8[2]),
                                     @floatFromInt(key_i8[3]),
                                 };
-                                const p_scale = buf[idx_pool_s_offset_f32 + pool_idx];
+                                const p_scale = buf[idx_pool_s_offset_f32 + p_pool];
                                 inline for (0..idx_heads) |head| {
                                     const qv = q_reg[head];
                                     var acc: f32 = 0;
@@ -2265,7 +2343,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     if (h_sum > 0.0) total += h_sum;
                                 }
                             } else {
-                                const key_ptr = buf + idx_pool_offset_f32 + @as(u64, pool_idx) * idx_dim + lane * 4;
+                                const key_ptr = buf + idx_pool_offset_f32 + @as(u64, p_pool) * idx_dim + lane * 4;
                                 const key_space = comptime @typeInfo(@TypeOf(key_ptr)).pointer.attrs.@"addrspace" orelse .generic;
                                 const key_vec = @as(*align(16) addrspace(key_space) const @Vector(4, f32), @ptrCast(@alignCast(key_ptr))).*;
                                 inline for (0..idx_heads) |head| {
@@ -2324,7 +2402,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const cta_global = item / lanes;
                     const token = cta_global / ctas;
                     const cta = cta_global % ctas;
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const slot = rowSlot(b, token);
                     const n_vis = pos + 1;
                     const n_pools = n_vis / kpool_c;
                     if (comptime builtin.cpu.arch != .nvptx64) return;
@@ -2333,7 +2412,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         if (cta == 0) {
                             const sel_cells = b.regInts("qsa_sel_cells", token);
                             var cell = tid;
-                            while (cell < n_vis) : (cell += lanes) sel_cells[cell] = cell;
+                            while (cell < n_vis) : (cell += lanes) sel_cells[cell] = encodeSelCell(b, slot, cell);
                             if (tid == 0) b.regInts("qsa_sel_count", token)[0] = n_vis;
                         }
                         return;
@@ -2429,7 +2508,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const cta_global = item / lanes;
                     const token = cta_global / ctas;
                     const cta = cta_global % ctas;
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
                     const n_pools = (pos + 1) / kpool_c;
                     if (n_pools <= max_top_c) return;
 
@@ -2490,7 +2569,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
                 fn run(x: anytype, b: anytype, item: u32) void {
                     const token = item / lanes;
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const seq_slot = rowSlot(b, token);
                     const n_vis = pos + 1;
                     const n_pools = n_vis / kpool_c;
                     const sel_cells = b.regInts("qsa_sel_cells", token);
@@ -2499,7 +2579,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         // CPU twin: run exact selection once per token.
                         if (item % lanes != 0) return;
                         if (n_pools <= max_top_c) {
-                            for (0..n_vis) |cell| sel_cells[cell] = @intCast(cell);
+                            for (0..n_vis) |cell| sel_cells[cell] = encodeSelCell(b, seq_slot, @intCast(cell));
                             b.regInts("qsa_sel_count", token)[0] = n_vis;
                             return;
                         }
@@ -2516,13 +2596,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             if (rank < max_top_c) {
                                 const base_cell = pool_idx * kpool_c;
                                 const out_base = rank * kpool_c;
-                                inline for (0..kpool_c) |off| sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                                inline for (0..kpool_c) |off| sel_cells[out_base + @as(u32, @intCast(off))] = encodeSelCell(b, seq_slot, base_cell + @as(u32, @intCast(off)));
                             }
                         }
                         var out_idx: u32 = max_top_c * kpool_c;
                         var tail_cell = n_pools * kpool_c;
                         while (tail_cell < n_vis) : (tail_cell += 1) {
-                            sel_cells[out_idx] = tail_cell;
+                            sel_cells[out_idx] = encodeSelCell(b, seq_slot, tail_cell);
                             out_idx += 1;
                         }
                         b.regInts("qsa_sel_count", token)[0] = out_idx;
@@ -2719,14 +2799,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const base_cell = my_id * kpool_c;
                         const out_base = rank * kpool_c;
                         inline for (0..kpool_c) |off| {
-                            sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                            sel_cells[out_base + @as(u32, @intCast(off))] = encodeSelCell(b, seq_slot, base_cell + @as(u32, @intCast(off)));
                         }
                     }
                     if (tid == 0) {
                         var out_idx: u32 = max_top_c * kpool_c;
                         var tail_cell = n_pools * kpool_c;
                         while (tail_cell < n_vis) : (tail_cell += 1) {
-                            sel_cells[out_idx] = tail_cell;
+                            sel_cells[out_idx] = encodeSelCell(b, seq_slot, tail_cell);
                             out_idx += 1;
                         }
                         b.regInts("qsa_sel_count", token)[0] = out_idx;
@@ -2773,7 +2853,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
                 fn run(x: anytype, b: anytype, item: u32) void {
                     const token = item / lanes;
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const seq_slot = rowSlot(b, token);
                     const n_vis = pos + 1;
                     const n_pools = n_vis / kpool_c;
                     const sel_cells = b.regInts("qsa_sel_cells", token);
@@ -2783,7 +2864,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         if (n_pools <= max_top_c) {
                             var cell = tid;
                             while (cell < n_vis) : (cell += lanes) {
-                                sel_cells[cell] = cell;
+                                sel_cells[cell] = encodeSelCell(b, seq_slot, cell);
                             }
                             if (tid == 0) b.regInts("qsa_sel_count", token)[0] = n_vis;
                             return;
@@ -2941,14 +3022,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const base_cell = my_id * kpool_c;
                             const out_base = rank * kpool_c;
                             inline for (0..kpool_c) |off| {
-                                sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                                sel_cells[out_base + @as(u32, @intCast(off))] = encodeSelCell(b, seq_slot, base_cell + @as(u32, @intCast(off)));
                             }
                         }
                         if (tid == 0) {
                             var out_idx: u32 = max_top_c * kpool_c;
                             var tail_cell = n_pools * kpool_c;
                             while (tail_cell < n_vis) : (tail_cell += 1) {
-                                sel_cells[out_idx] = tail_cell;
+                                sel_cells[out_idx] = encodeSelCell(b, seq_slot, tail_cell);
                                 out_idx += 1;
                             }
                             b.regInts("qsa_sel_count", token)[0] = out_idx;
@@ -2957,7 +3038,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         // CPU twin: execute once per token row.
                         if (item % lanes != 0) return;
                         if (n_pools <= max_top_c) {
-                            for (0..n_vis) |cell| sel_cells[cell] = @intCast(cell);
+                            for (0..n_vis) |cell| sel_cells[cell] = encodeSelCell(b, seq_slot, @intCast(cell));
                             b.regInts("qsa_sel_count", token)[0] = n_vis;
                             return;
                         }
@@ -2975,14 +3056,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 const base_cell = pool_idx * kpool_c;
                                 const out_base = rank * kpool_c;
                                 inline for (0..kpool_c) |off| {
-                                    sel_cells[out_base + @as(u32, @intCast(off))] = base_cell + @as(u32, @intCast(off));
+                                    sel_cells[out_base + @as(u32, @intCast(off))] = encodeSelCell(b, seq_slot, base_cell + @as(u32, @intCast(off)));
                                 }
                             }
                         }
                         var out_idx: u32 = max_top_c * kpool_c;
                         var tail_cell = n_pools * kpool_c;
                         while (tail_cell < n_vis) : (tail_cell += 1) {
-                            sel_cells[out_idx] = tail_cell;
+                            sel_cells[out_idx] = encodeSelCell(b, seq_slot, tail_cell);
                             out_idx += 1;
                         }
                         b.regInts("qsa_sel_count", token)[0] = out_idx;
@@ -3023,7 +3104,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const scale = b.reg("qsa_q_scale", token)[head];
             const norm_w = b.tensor("attn_q_norm");
             if (local < rope_half) {
-                const pos_f: f32 = @floatFromInt(b.step().pos + token);
+                const pos_f: f32 = @floatFromInt(rowPos(b, token));
                 const trig = mathx.sinCos(pos_f * inv_freqs[local]);
                 const val0 = dst[local] * scale * norm_w[local];
                 const val1 = dst[local + rope_half] * scale * norm_w[local + rope_half];
@@ -3052,7 +3133,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const scale = b.reg("qsa_k_scale", token)[head];
             const norm_w = b.tensor("attn_k_norm");
             if (local < rope_half) {
-                const pos_f: f32 = @floatFromInt(b.step().pos + token);
+                const pos_f: f32 = @floatFromInt(rowPos(b, token));
                 const trig = mathx.sinCos(pos_f * inv_freqs[local]);
                 const val0 = src[local] * scale * norm_w[local];
                 const val1 = src[local + rope_half] * scale * norm_w[local + rope_half];
@@ -3065,7 +3146,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         fn qsaKvStore(b: anytype, token: u32, idx: u32) void {
-            const pos = b.step().pos + token;
+            const pos = physPos(b, rowSlot(b, token), rowPos(b, token));
             if (comptime kv_q8) {
                 if (idx % q8_sub_elems != 0) return;
                 const kv_head = idx / qsa_head_dim;
@@ -3174,21 +3255,40 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const rank = warp_id % max_top_pools;
                     const sel_slots = b.regInts("qsa_sel_slots", token);
                     const n_sel = b.regInts("qsa_sel_count", token)[0];
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const seq_slot = rowSlot(b, token);
                     const n_pools = (pos + 1) / kpool;
-                    const step_stamp: u32 = b.step().pos + 1;
+                    const step_stamp: u32 = if (comptime paged) b.step().epoch + 1 else b.step().pos + 1;
 
                     if (comptime builtin.cpu.arch == .nvptx64) {
                         const lane = x.lane;
-                        if (rank * kpool >= n_sel) {
+                        if (rank * kpool >= n_sel or rank >= n_pools) {
                             if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
                             return;
                         }
                         const cell = b.regInts("qsa_sel_cells", token)[rank * kpool];
+                        if (comptime paged and kv_q4) {
+                            if ((cell & 0x8000_0000) != 0) {
+                                if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
+                                return;
+                            }
+                        }
                         const pool_idx = cell / kpool;
-                        if (pool_idx + 2 > n_pools or ((comptime kv_q4) and cell < sealkv.sink_tokens)) {
-                            if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
-                            return;
+                        if (comptime paged) {
+                            // `qsa_kv_fill` runs before `qsa_qk_norm_rope_kv`: the newest pool
+                            // (`n_pools - 1`) may include the current token not yet written to `kv`.
+                            // Solo MTP mode also keeps `n_pools - 2` uncached for rollback safety.
+                            if (pool_idx == physPool(b, seq_slot, n_pools - 1) or
+                                (!isMultiClient(b) and n_pools >= 2 and pool_idx == physPool(b, seq_slot, n_pools - 2)))
+                            {
+                                if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
+                                return;
+                            }
+                        } else {
+                            if (pool_idx + 2 > n_pools or ((comptime kv_q4) and cell < sealkv.sink_tokens)) {
+                                if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
+                                return;
+                            }
                         }
                         const tag: u32 = pool_idx + 1;
                         const set: u32 = (pool_idx ^ (pool_idx >> 9)) & (kv_hot_sets - 1);
@@ -3342,8 +3442,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         inline fn loadKvF16OrSeal4(b: anytype, token: u32, sel_idx: u32, cell: u32, kv_head: u32, is_v: u32, t_lane: u32) @Vector(8, KvElem) {
             if (comptime kv_q4) {
-                if (cell < sealkv.sink_tokens) {
-                    const base = if (is_v == 0) qsaSinkKeys(b, cell) else qsaSinkValues(b, cell);
+                const is_sink = if (comptime paged) (cell & 0x8000_0000) != 0 else cell < sealkv.sink_tokens;
+                if (is_sink) {
+                    const sink_pos = if (comptime paged) (cell & 0x7FFF_FFFF) else cell;
+                    const base = if (is_v == 0) qsaSinkKeys(b, rowSlot(b, token), sink_pos) else qsaSinkValues(b, rowSlot(b, token), sink_pos);
                     const ptr = base + kv_head * qsa_head_dim + t_lane * 8;
                     const kv_space = comptime @typeInfo(@TypeOf(ptr)).pointer.attrs.@"addrspace" orelse .generic;
                     return @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr))).*;
@@ -3677,8 +3779,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         parts[lane] = dot;
                                     }
                                 } else if (comptime kv_q4) {
-                                    if (cell < sealkv.sink_tokens) {
-                                        const key_row = qsaSinkKeys(b, cell) + kv_head * qsa_head_dim;
+                                    const is_sink = if (comptime paged) (cell & 0x8000_0000) != 0 else cell < sealkv.sink_tokens;
+                                    if (is_sink) {
+                                        const sink_pos = if (comptime paged) (cell & 0x7FFF_FFFF) else cell;
+                                        const key_row = qsaSinkKeys(b, rowSlot(b, token), sink_pos) + kv_head * qsa_head_dim;
                                         for (0..quant.float.row_lanes) |lane| {
                                             var dot: f32 = 0;
                                             for (0..8) |off| {
@@ -3721,8 +3825,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         acc[dim] = @mulAdd(f32, weight, loadQ8Elem(v_head, @intCast(dim)), acc[dim] * rescale);
                                     }
                                 } else if (comptime kv_q4) {
-                                    if (cell < sealkv.sink_tokens) {
-                                        const val_row = qsaSinkValues(b, cell) + kv_head * qsa_head_dim;
+                                    const is_sink = if (comptime paged) (cell & 0x8000_0000) != 0 else cell < sealkv.sink_tokens;
+                                    if (is_sink) {
+                                        const sink_pos = if (comptime paged) (cell & 0x7FFF_FFFF) else cell;
+                                        const val_row = qsaSinkValues(b, rowSlot(b, token), sink_pos) + kv_head * qsa_head_dim;
                                         for (0..qsa_head_dim) |dim| {
                                             acc[dim] = @mulAdd(f32, weight, @as(f32, val_row[dim]), acc[dim] * rescale);
                                         }
@@ -4017,14 +4123,16 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         fn pleConvSilu(b: anytype, token: u32, ch: u32) void {
-            const pos = b.step().pos + token;
-            const ring = b.state("ple_conv") + @as(u64, ch) * ple_cells;
+            const pos = rowPos(b, token);
+            const slot = rowSlot(b, token);
+            const multi = isMultiClient(b);
+            const ring = b.state("ple_conv") + (if (comptime paged) @as(u64, slot) * ple_slot_stride else 0) + @as(u64, ch) * ple_cells;
             const weights = view(f16, b.tensor("ple_conv1d")) + @as(u64, ch) * dims.ple_conv_kernel;
             const cur_val = b.reg("ple_cn", token)[ch];
             var acc: f32 = 0;
             inline for (0..dims.ple_conv_kernel - 1) |tap_idx| {
                 const lag: u32 = @intCast((dims.ple_conv_kernel - 1 - tap_idx) * dims.ple_ngram_size);
-                const past: f32 = if (lag <= token)
+                const past: f32 = if (!multi and lag <= token)
                     b.reg("ple_cn", token - lag)[ch]
                 else if (pos >= lag)
                     ring[(pos - lag) % ple_cells]
@@ -4058,20 +4166,23 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     return rows * chunks * quant.float.row_lanes;
                 }
                 inline fn convSilu4(b: anytype, token: u32, ch_base: u32) @Vector(4, f32) {
-                    const pos = b.step().pos + token;
+                    const pos = rowPos(b, token);
+                    const slot = rowSlot(b, token);
+                    const multi = isMultiClient(b);
+                    const slot_off: u64 = if (comptime paged) @as(u64, slot) * conv_slot_stride else 0;
                     const qkvz = b.reg("gdn_qkvz", token) + ch_base;
                     const qkvz_space = comptime @typeInfo(@TypeOf(qkvz)).pointer.attrs.@"addrspace" orelse .generic;
                     const cur_vec = @as(*align(16) addrspace(qkvz_space) const @Vector(4, f32), @ptrCast(@alignCast(qkvz))).*;
                     var silu: @Vector(4, f32) = undefined;
                     inline for (0..4) |lane| {
                         const ch = ch_base + @as(u32, @intCast(lane));
-                        const ring = b.state("ssm_conv") + @as(u64, ch) * conv_cells;
+                        const ring = b.state("ssm_conv") + slot_off + @as(u64, ch) * conv_cells;
                         const weights = b.tensor("ssm_conv1d") + @as(u64, ch) * dims.ssm_conv_kernel;
                         const cur_val = cur_vec[lane];
                         var acc: f32 = 0;
                         inline for (0..conv_lags) |tap_idx| {
                             const lag: u32 = conv_lags - @as(u32, @intCast(tap_idx));
-                            const past: f32 = if (lag <= token)
+                            const past: f32 = if (!multi and lag <= token)
                                 b.reg("gdn_qkvz", token - lag)[ch]
                             else if (pos >= lag)
                                 ring[(pos - lag) % conv_cells]
@@ -4184,15 +4295,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         fn deltaConv(b: anytype, token: u32, ch: u32) void {
-            const pos = b.step().pos + token;
-            const ring = b.state("ssm_conv") + @as(u64, ch) * conv_cells;
+            const pos = rowPos(b, token);
+            const slot = rowSlot(b, token);
+            const multi = isMultiClient(b);
+            const ring = b.state("ssm_conv") + (if (comptime paged) @as(u64, slot) * conv_slot_stride else 0) + @as(u64, ch) * conv_cells;
             const weights = b.tensor("ssm_conv1d") + @as(u64, ch) * dims.ssm_conv_kernel;
             const cur_val = b.reg("gdn_qkvz", token)[ch];
             var acc: f32 = 0;
             // Taps 0..conv_lags-1 read oldest to most recent past position.
             inline for (0..conv_lags) |tap_idx| {
                 const lag: u32 = conv_lags - @as(u32, @intCast(tap_idx));
-                const past: f32 = if (lag <= token)
+                const past: f32 = if (!multi and lag <= token)
                     b.reg("gdn_qkvz", token - lag)[ch]
                 else if (pos >= lag)
                     ring[(pos - lag) % conv_cells]
@@ -4273,36 +4386,71 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     if (comptime builtin.cpu.arch == .nvptx64) {
                         const S4 = *align(16) addrspace(state_space) @Vector(4, f32);
                         const S4Const = *align(16) addrspace(state_space) const @Vector(4, f32);
-                        var s_vec = @as(S4Const, @ptrCast(@alignCast(state_base + ssmPrevSlot(pos0) + cell_off + member * 4))).*;
-                        var tok: u32 = 0;
-                        while (tok < live) : (tok += 1) {
-                            const decay = mathx.exp(b.reg("gdn_gate", tok)[head]);
-                            const beta = b.reg("gdn_beta", tok)[head];
-                            const v_val = b.reg("gdn_conv_silu", tok)[2 * qk_width + item];
-                            const k_ptr = b.reg("gdn_k", tok) + qk_head * head_dim + member * 4;
-                            const q_ptr = b.reg("gdn_q", tok) + qk_head * head_dim + member * 4;
-                            const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-                            const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
-                            const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
-                            const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
-                            const decayed = s_vec * @as(@Vector(4, f32), @splat(decay));
-                            var sk_part: f32 = 0;
-                            inline for (0..4) |lane| sk_part = @mulAdd(f32, decayed[lane], k_vec[lane], sk_part);
-                            const sk_total = quant.group.warpSum(quant.float.row_lanes, sk_part);
-                            const delta_j = (v_val - sk_total) * beta;
-                            s_vec = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
-                            @as(S4, @ptrCast(@alignCast(state_base + ssmCurSlot(pos0 + tok) + cell_off + member * 4))).* = s_vec;
-                            var sq_part: f32 = 0;
-                            inline for (0..4) |lane| sq_part = @mulAdd(f32, s_vec[lane], q_vec[lane], sq_part);
-                            const sq_total = quant.group.warpSum(quant.float.row_lanes, sq_part);
-                            if (member == 0) b.reg("gdn_attn_out", tok)[item] = sq_total * gdn_scale;
+                        if (isMultiClient(b)) {
+                            var tok: u32 = 0;
+                            while (tok < live) : (tok += 1) {
+                                const prev_off = @as(u64, rowPrevSlot(b, tok)) * ssm_elems;
+                                const cur_off = @as(u64, rowSlot(b, tok)) * ssm_elems;
+                                var s_vec = @as(S4Const, @ptrCast(@alignCast(state_base + prev_off + cell_off + member * 4))).*;
+                                const decay = mathx.exp(b.reg("gdn_gate", tok)[head]);
+                                const beta = b.reg("gdn_beta", tok)[head];
+                                const v_val = b.reg("gdn_conv_silu", tok)[2 * qk_width + item];
+                                const k_ptr = b.reg("gdn_k", tok) + qk_head * head_dim + member * 4;
+                                const q_ptr = b.reg("gdn_q", tok) + qk_head * head_dim + member * 4;
+                                const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
+                                const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                                const decayed = s_vec * @as(@Vector(4, f32), @splat(decay));
+                                var sk_part: f32 = 0;
+                                inline for (0..4) |lane| sk_part = @mulAdd(f32, decayed[lane], k_vec[lane], sk_part);
+                                const sk_total = quant.group.warpSum(quant.float.row_lanes, sk_part);
+                                const delta_j = (v_val - sk_total) * beta;
+                                s_vec = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
+                                @as(S4, @ptrCast(@alignCast(state_base + cur_off + cell_off + member * 4))).* = s_vec;
+                                var sq_part: f32 = 0;
+                                inline for (0..4) |lane| sq_part = @mulAdd(f32, s_vec[lane], q_vec[lane], sq_part);
+                                const sq_total = quant.group.warpSum(quant.float.row_lanes, sq_part);
+                                if (member == 0) b.reg("gdn_attn_out", tok)[item] = sq_total * gdn_scale;
+                            }
+                        } else {
+                            var s_vec = @as(S4Const, @ptrCast(@alignCast(state_base + ssmPrevSlot(pos0) + cell_off + member * 4))).*;
+                            var tok: u32 = 0;
+                            while (tok < live) : (tok += 1) {
+                                const decay = mathx.exp(b.reg("gdn_gate", tok)[head]);
+                                const beta = b.reg("gdn_beta", tok)[head];
+                                const v_val = b.reg("gdn_conv_silu", tok)[2 * qk_width + item];
+                                const k_ptr = b.reg("gdn_k", tok) + qk_head * head_dim + member * 4;
+                                const q_ptr = b.reg("gdn_q", tok) + qk_head * head_dim + member * 4;
+                                const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                                const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
+                                const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+                                const decayed = s_vec * @as(@Vector(4, f32), @splat(decay));
+                                var sk_part: f32 = 0;
+                                inline for (0..4) |lane| sk_part = @mulAdd(f32, decayed[lane], k_vec[lane], sk_part);
+                                const sk_total = quant.group.warpSum(quant.float.row_lanes, sk_part);
+                                const delta_j = (v_val - sk_total) * beta;
+                                s_vec = @mulAdd(@Vector(4, f32), k_vec, @as(@Vector(4, f32), @splat(delta_j)), decayed);
+                                @as(S4, @ptrCast(@alignCast(state_base + ssmCurSlot(pos0 + tok) + cell_off + member * 4))).* = s_vec;
+                                var sq_part: f32 = 0;
+                                inline for (0..4) |lane| sq_part = @mulAdd(f32, s_vec[lane], q_vec[lane], sq_part);
+                                const sq_total = quant.group.warpSum(quant.float.row_lanes, sq_part);
+                                if (member == 0) b.reg("gdn_attn_out", tok)[item] = sq_total * gdn_scale;
+                            }
                         }
                     } else if (member == 0) {
                         var s_row: [head_dim]f32 = undefined;
-                        const prev_ptr = state_base + ssmPrevSlot(pos0) + cell_off;
-                        for (0..head_dim) |col| s_row[col] = prev_ptr[col];
+                        if (!isMultiClient(b)) {
+                            const prev_ptr = state_base + ssmPrevSlot(pos0) + cell_off;
+                            for (0..head_dim) |col| s_row[col] = prev_ptr[col];
+                        }
                         var tok: u32 = 0;
                         while (tok < live) : (tok += 1) {
+                            if (isMultiClient(b)) {
+                                const prev_ptr = state_base + @as(u64, rowPrevSlot(b, tok)) * ssm_elems + cell_off;
+                                for (0..head_dim) |col| s_row[col] = prev_ptr[col];
+                            }
                             const decay = mathx.exp(b.reg("gdn_gate", tok)[head]);
                             const beta = b.reg("gdn_beta", tok)[head];
                             const v_val = b.reg("gdn_conv_silu", tok)[2 * qk_width + item];
@@ -4319,7 +4467,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             }
                             const sk_total = quant.group.sum(quant.float.row_lanes, &sk_parts);
                             const delta_j = (v_val - sk_total) * beta;
-                            const cur_ptr = state_base + ssmCurSlot(pos0 + tok) + cell_off;
+                            const cur_off = if (isMultiClient(b)) @as(u64, rowSlot(b, tok)) * ssm_elems else ssmCurSlot(pos0 + tok);
+                            const cur_ptr = state_base + cur_off + cell_off;
                             var sq_parts: [quant.float.row_lanes]f32 = undefined;
                             for (0..quant.float.row_lanes) |lane| {
                                 var acc: f32 = 0;
@@ -4440,10 +4589,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const head = item / head_dim;
             const row = item % head_dim;
             const qk_head = head % n_k_heads;
-            const pos = b.step().pos + token;
+            const pos = rowPos(b, token);
+            const prev_off = if (isMultiClient(b)) @as(u64, rowPrevSlot(b, token)) * ssm_elems else ssmPrevSlot(pos);
             const decay = mathx.exp(b.reg("gdn_gate", token)[head]);
             const k_ptr = b.reg("gdn_k", token) + qk_head * head_dim + member * 4;
-            const s_ptr = b.state("ssm_state") + ssmPrevSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_ptr = b.state("ssm_state") + prev_off + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
             const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const s_space = comptime @typeInfo(@TypeOf(s_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
@@ -4462,15 +4612,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const head = item / head_dim;
             const row = item % head_dim;
             const qk_head = head % n_k_heads;
-            const pos = b.step().pos + token;
+            const pos = rowPos(b, token);
+            const prev_off = if (isMultiClient(b)) @as(u64, rowPrevSlot(b, token)) * ssm_elems else ssmPrevSlot(pos);
+            const cur_off = if (isMultiClient(b)) @as(u64, rowSlot(b, token)) * ssm_elems else ssmCurSlot(pos);
             const v_val = b.reg("gdn_conv_silu", token)[2 * qk_width + item];
             const decay = mathx.exp(b.reg("gdn_gate", token)[head]);
             const beta = b.reg("gdn_beta", token)[head];
             const delta_j = (v_val - sk_total) * beta;
 
             const k_ptr = b.reg("gdn_k", token) + qk_head * head_dim + member * 4;
-            const s_prev_ptr = b.state("ssm_state") + ssmPrevSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
-            const s_cur_ptr = b.state("ssm_state") + ssmCurSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_prev_ptr = b.state("ssm_state") + prev_off + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_cur_ptr = b.state("ssm_state") + cur_off + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
             const k_space = comptime @typeInfo(@TypeOf(k_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const s_space = comptime @typeInfo(@TypeOf(s_prev_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const k_vec = @as(*align(16) addrspace(k_space) const @Vector(4, f32), @ptrCast(@alignCast(k_ptr))).*;
@@ -4484,9 +4636,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const head = item / head_dim;
             const row = item % head_dim;
             const qk_head = head % n_k_heads;
-            const pos = b.step().pos + token;
+            const pos = rowPos(b, token);
+            const cur_off = if (isMultiClient(b)) @as(u64, rowSlot(b, token)) * ssm_elems else ssmCurSlot(pos);
             const q_ptr = b.reg("gdn_q", token) + qk_head * head_dim + member * 4;
-            const s_ptr = b.state("ssm_state") + ssmCurSlot(pos) + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
+            const s_ptr = b.state("ssm_state") + cur_off + (@as(u64, head) * head_dim + row) * head_dim + member * 4;
             const q_space = comptime @typeInfo(@TypeOf(q_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const s_space = comptime @typeInfo(@TypeOf(s_ptr)).pointer.attrs.@"addrspace" orelse .generic;
             const q_vec = @as(*align(16) addrspace(q_space) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;

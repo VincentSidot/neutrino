@@ -1,7 +1,7 @@
 ---
 id: 24
 title: Paged QSA KV + Paged idx_k + Multi-Slot GDN/Conv/PLE State (1M pooled ctx, <= 22 GiB VRAM)
-status: OPEN
+status: CLOSED
 priority: high
 area: runtime
 target: lot8-multiclient
@@ -41,5 +41,9 @@ Extend the Qwen4 engine (`src/blocks/qwen4/layer.zig`, `src/blocks/qwen4/prefill
 ## Log
 
 - 2026-12-09 created (OPEN)
+- 2026-12-10 implemented & verified on RTX 3090 (CLOSED):
+  - Added `-Dmax-slots=N` (`1` default, `8` multi-client), `abi.Step.flags` (`flag_multi_client`, `flag_slot_direct`), `abi.Step.epoch`, `abi.Ctx.page_table`, `Engine.initSharedAllPaged`, `writePageTableAsync`, `setStepFlagsAsync`, `statePtr`.
+  - Wired paged QSA KV / `idx_k` (`page_size = 64`), per-slot `ssm_state` / `ssm_conv` / `ple_conv` / `idx_raw_ring` / `kv_sink` into `src/blocks/qwen4/{root,layer,prefill}.zig` with 0 overhead when `max_slots == 1`.
+  - Verified via `test-qwen4-multiclient` at `max_ctx=1048576, max_slots=8, max_rows=4, prefill_rows=32, kv_format=q4_1, kv_host=true, kv_hot_blocks=2048`: `21,155 MiB` (`20.66 GiB <= 22 GiB`) VRAM + `6,400 MiB` host RAM, **16/16 100 % bit-exact** logits across 4 concurrent clients (staggered `24 / 84 / 100 / 2055` sparse, scrambled/reversed physical pages, `321.0 µs` CoW free fork); `fmt`, `lint`, `zig build test`, `inkling2_mini test`, and `test-qwen4-mtp` all green.
 
 ## Attachments

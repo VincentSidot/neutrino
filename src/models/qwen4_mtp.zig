@@ -19,8 +19,15 @@ const main_model = @import("qwen4_35b_a3b.zig");
 /// Dimensions shared with the backbone.
 pub const dims = main_model.dims;
 
-/// Worst case the MTP buffers are sized for (matches backbone).
-pub const limits = main_model.limits;
+/// Worst case the MTP buffers are sized for (matches backbone, always solo `max_slots = 1`).
+pub const limits: model.budget.Limits = .{
+    .max_ctx = main_model.limits.max_ctx,
+    .max_rows = main_model.limits.max_rows,
+    .kv_format = main_model.limits.kv_format,
+    .kv_host = main_model.limits.kv_host,
+    .kv_hot_blocks = main_model.limits.kv_hot_blocks,
+    .max_slots = 1,
+};
 
 /// Physical layer index of the MTP block in the GGUF.
 pub const mtp_layer: u32 = main_model.n_layer;

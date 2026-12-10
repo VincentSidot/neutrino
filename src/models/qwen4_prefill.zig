@@ -24,6 +24,8 @@ pub const limits: model.budget.Limits = .{
     .kv_format = main_model.limits.kv_format,
     .kv_host = main_model.limits.kv_host,
     .kv_hot_blocks = main_model.limits.kv_hot_blocks,
+    .max_slots = main_model.limits.max_slots,
+    .page_size = main_model.limits.page_size,
 };
 
 fn layer(idx: u32, _: u32) model.desc.Block {
@@ -36,6 +38,8 @@ fn layer(idx: u32, _: u32) model.desc.Block {
         .state_rows = main_model.limits.max_rows,
         .is_prefill = true,
         .kv_format = limits.kv_format,
+        .max_slots = limits.max_slots,
+        .page_size = limits.page_size,
     }));
 }
 
@@ -43,7 +47,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
 pub const desc: model.Desc = .{
     .name = "qwen4-prefill",
     .arch = "qwen4exp",
-    .registers = qwen4.prefill.registers(dims, limits.max_ctx),
+    .registers = qwen4.prefill.registers(dims, limits.max_ctx, limits.max_slots),
     .program = &.{
         .{ .block = .of(qwen4.Embed(dims)) },
         .{ .layers = .{ .from = 0, .end = main_model.n_layer, .make = layer } },

@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse true);
     plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse false);
     plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse 1);
+    plan_options.addOption(u32, "max_slots", b.option(u32, "max-slots", "Concurrent active sequence slots for paged multi-client KV/GDN state (1: contiguous single-sequence; e.g. 8 for multi-client)") orelse 1);
     plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 256)") orelse 32);
     plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse 0);
     plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse false);
@@ -541,6 +542,29 @@ pub fn build(b: *std.Build) void {
         const kv2tier_run = b.addRunArtifact(kv2tier_test);
         kv2tier_run.has_side_effects = true;
         b.step("test-qwen4-kv2tier", "Verify 2-tier KV bit-exactness and benchmark 256k-1M decode (GPU)").dependOn(&kv2tier_run.step);
+
+        const multiclient_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_multiclient.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "runtime", .module = runtime.module(b, &cache) },
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "weights", .module = weights_mod },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "models", .module = models.module(b, &cache) },
+                .{ .name = "model", .module = model.module(b, &cache) },
+                .{ .name = "blocks", .module = blocks.module(b, &cache) },
+            },
+        });
+        multiclient_mod.addOptions("ref_options", ref_options);
+        multiclient_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        multiclient_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const multiclient_test = b.addTest(.{ .name = "qwen4-multiclient", .root_module = multiclient_mod });
+        const multiclient_run = b.addRunArtifact(multiclient_test);
+        multiclient_run.has_side_effects = true;
+        b.step("test-qwen4-multiclient", "Verify paged multi-client 1M ctx bit-exactness and free fork (GPU)").dependOn(&multiclient_run.step);
 
         const tok_q4_mod = b.createModule(.{
             .root_source_file = b.path("tests/tokenizer_qwen4.zig"),

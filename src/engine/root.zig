@@ -99,9 +99,12 @@ pub fn Engine(comptime Model: type) type {
         host_state: ?cuda.memory.HostBuffer = null,
         /// Device-mapped address of `host_state` (`0` when unused).
         host_state_dev: cuda.DevicePtr = 0,
+        /// Optional device page table `u32[max_slots][max_pages]` (`0` when `max_slots == 1`).
+        page_table: cuda.DevicePtr = 0,
         owns_weights: bool = true,
         owns_state: bool = true,
         owns_host_state: bool = true,
+        owns_page_table: bool = true,
 
         graphs: [2][Model.sized_for.max_rows]?cuda.GraphExec = @splat(@splat(null)),
         /// `Step.barrier` as the device will hold it when the queued work is done.
@@ -110,6 +113,8 @@ pub fn Engine(comptime Model: type) type {
         pos: u32 = 0,
         /// Rows of the current step; the host sizes grids with it.
         rows: u32 = 1,
+        /// Active `abi.Step.flags` mirrored on the host (e.g. `flag_multi_client`).
+        flags: u32 = 0,
         /// JIT time of the module, as reported by the driver, in ms.
         jit_ms: f32 = 0,
 
@@ -126,30 +131,36 @@ pub fn Engine(comptime Model: type) type {
         /// modules the build made of the model, in order: PTX text, or
         /// cubins assembled by `ptxas`.
         pub fn init(images: []const [:0]const u8, weights: []const u8, options: Options) Error!Self {
-            return initImpl(null, false, images, weights, 0, 0, 0, options);
+            return initImpl(null, false, images, weights, 0, 0, 0, 0, options);
         }
 
         /// Like `init`, resolving tensors marked `shared` against another
         /// loaded model's `weights` device buffer (`shared_weights`) with zero
         /// duplication.
         pub fn initShared(comptime SharedModel: type, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, options: Options) Error!Self {
-            return initImpl(SharedModel, false, images, weights, shared_weights, 0, 0, options);
+            return initImpl(SharedModel, false, images, weights, shared_weights, 0, 0, 0, options);
         }
 
         /// Companion engine sharing both `weights` and `state` (KV + recurrent
         /// caches) from an already-loaded `SharedModel` with zero weight or
         /// state allocation (only scratch registers, visits, and control).
         pub fn initSharedAll(comptime SharedModel: type, images: []const [:0]const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, options: Options) Error!Self {
-            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, 0, options);
+            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, 0, 0, options);
         }
 
         /// Like `initSharedAll`, also sharing a zero-copy pinned host-RAM KV arena
         /// (`shared_host_state`) from `SharedModel` when `kv_host` is enabled.
         pub fn initSharedAllWithHost(comptime SharedModel: type, images: []const [:0]const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, shared_host_state: cuda.DevicePtr, options: Options) Error!Self {
-            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, shared_host_state, options);
+            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, shared_host_state, 0, options);
         }
 
-        fn initImpl(comptime SharedModel: ?type, comptime share_all: bool, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, shared_host_state: cuda.DevicePtr, options: Options) Error!Self {
+        /// Like `initSharedAllWithHost`, also sharing the device page table
+        /// (`shared_page_table`) from `SharedModel` when `max_slots > 1`.
+        pub fn initSharedAllPaged(comptime SharedModel: type, images: []const [:0]const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, shared_host_state: cuda.DevicePtr, shared_page_table: cuda.DevicePtr, options: Options) Error!Self {
+            return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, shared_host_state, shared_page_table, options);
+        }
+
+        fn initImpl(comptime SharedModel: ?type, comptime share_all: bool, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, shared_host_state: cuda.DevicePtr, shared_page_table: cuda.DevicePtr, options: Options) Error!Self {
             if (!share_all) std.debug.assert(weights.len <= Model.weights_bytes);
             std.debug.assert(images.len >= 1 and images.len <= max_images);
             const info = try cuda.memInfo();
@@ -190,6 +201,7 @@ pub fn Engine(comptime Model: type) type {
                 .owns_weights = !share_all,
                 .owns_state = !share_all,
                 .owns_host_state = !share_all,
+                .owns_page_table = !share_all,
                 .jit_ms = jit_ms,
             };
             for (&Model.kernel_info, &self.functions, 0..) |kernel, *function, index| function.* = try modules[index % loaded].function(kernel.name);
@@ -201,6 +213,7 @@ pub fn Engine(comptime Model: type) type {
                 self.weights = shared_weights;
                 self.state = shared_state;
                 self.host_state_dev = shared_host_state;
+                self.page_table = shared_page_table;
             } else {
                 self.weights = try cuda.memory.alloc(Model.weights_bytes);
                 self.state = try cuda.memory.alloc(Model.state_bytes);
@@ -208,6 +221,9 @@ pub fn Engine(comptime Model: type) type {
                     const hbuf = try cuda.memory.hostAlloc(Model.host_state_bytes, .{ .devicemap = true });
                     self.host_state = hbuf;
                     self.host_state_dev = try cuda.memory.hostDevicePointer(hbuf);
+                }
+                if (comptime Model.page_table_bytes > 0) {
+                    self.page_table = try cuda.memory.alloc(Model.page_table_bytes);
                 }
             }
             self.registers = try cuda.memory.alloc(Model.registers_bytes);
@@ -225,7 +241,7 @@ pub fn Engine(comptime Model: type) type {
                 Model.fillWithHost(&table, self.weights, self.state, self.host_state_dev);
             }
             try cuda.memory.copyHtoD(self.visits, std.mem.asBytes(&table));
-            const ctx: abi.Ctx = .{ .visits = self.visits, .step = self.control, .registers = self.registers };
+            const ctx: abi.Ctx = .{ .visits = self.visits, .step = self.control, .registers = self.registers, .page_table = self.page_table };
             try cuda.memory.copyHtoD(self.control + ctx_offset, std.mem.asBytes(&ctx));
             try self.reset();
             return self;
@@ -255,6 +271,8 @@ pub fn Engine(comptime Model: type) type {
             }
             self.host_state = null;
             self.host_state_dev = 0;
+            if (self.owns_page_table and self.page_table != 0) release(cuda.memory.free(self.page_table));
+            self.page_table = 0;
             for ([_]*cuda.DevicePtr{ &self.registers, &self.visits, &self.control }) |ptr| {
                 if (ptr.* != 0) release(cuda.memory.free(ptr.*));
                 ptr.* = 0;
@@ -265,16 +283,28 @@ pub fn Engine(comptime Model: type) type {
         pub fn reset(self: *Self) Error!void {
             try self.stream.synchronize();
             if (self.owns_state) try cuda.memory.memsetD8(self.state, 0, Model.state_bytes);
+            if (comptime Model.page_table_bytes > 0) {
+                if (self.owns_page_table and self.page_table != 0) {
+                    var row_buf: [Model.max_pages]u32 = undefined;
+                    for (0..Model.max_pages) |p| row_buf[p] = @intCast(p);
+                    const row_bytes: u64 = @as(u64, Model.max_pages) * @sizeOf(u32);
+                    for (0..Model.sized_for.max_slots) |s| {
+                        try cuda.memory.copyHtoD(self.page_table + @as(u64, s) * row_bytes, std.mem.sliceAsBytes(&row_buf));
+                    }
+                }
+            }
             try cuda.memory.memsetD8(self.registers, 0, Model.registers_bytes);
             const step: abi.Step = .{ .rows = self.rows };
             try cuda.memory.copyHtoD(self.control, std.mem.asBytes(&step));
             self.barrier_base = 0;
             self.pos = 0;
+            self.flags = 0;
         }
 
         /// Queues one token step on the engine's stream. Does not wait.
         pub fn enqueue(self: *Self, mode: Mode) Error!void {
-            if (Model.has_full_kv) {
+            const multi = (self.flags & abi.Step.flag_multi_client) != 0;
+            if (Model.has_full_kv and !multi) {
                 if (self.pos > Model.sized_for.max_ctx or Model.sized_for.max_ctx - self.pos < self.rows) {
                     return error.ContextExceeded;
                 }
@@ -294,7 +324,7 @@ pub fn Engine(comptime Model: type) type {
                     self.barrier_base +%= self.mega.workers *% Model.barriers_per_step;
                 },
             }
-            self.pos +|= self.rows;
+            if (!multi) self.pos +|= self.rows;
         }
 
         /// Runs one token step and waits for it. A megakernel that gave up is
@@ -341,6 +371,31 @@ pub fn Engine(comptime Model: type) type {
             self.rows = rows;
             const pair = [2]u32{ pos, rows };
             try cuda.memory.copyHtoDAsync(self.control, std.mem.asBytes(&pair), self.stream);
+        }
+
+        /// Updates `abi.Step.flags` asynchronously on `self.stream` (e.g. toggling
+        /// `abi.Step.flag_multi_client` between solo MTP and multi-client decode).
+        pub fn setStepFlagsAsync(self: *Self, flags: u32) Error!void {
+            if (flags == self.flags) return;
+            self.flags = flags;
+            try cuda.memory.copyHtoDAsync(self.control + @offsetOf(abi.Step, "flags"), std.mem.asBytes(&self.flags), self.stream);
+        }
+
+        /// Writes logical-to-physical page entries for sequence slot `slot` starting
+        /// at logical page `first_page` asynchronously on `self.stream`.
+        pub fn writePageTableAsync(self: *Self, slot: u32, first_page: u32, pages: []const u32) Error!void {
+            comptime std.debug.assert(Model.page_table_bytes > 0);
+            std.debug.assert(slot < Model.sized_for.max_slots);
+            std.debug.assert(first_page + pages.len <= Model.max_pages);
+            const offset = (@as(u64, slot) * Model.max_pages + first_page) * @sizeOf(u32);
+            try cuda.memory.copyHtoDAsync(self.page_table + offset, std.mem.sliceAsBytes(pages), self.stream);
+        }
+
+        /// Device address of state slot `(layer, field)` inside this engine's VRAM
+        /// (or host-mapped) state arena.
+        pub fn statePtr(self: *const Self, comptime layer: ?u32, comptime field: []const u8) cuda.DevicePtr {
+            const loc = comptime Model.findStateLoc(layer, field);
+            return (if (comptime loc.is_host) self.host_state_dev else self.state) + loc.offset;
         }
 
         /// Sets the position of the next step, the state as it is. After a
@@ -417,13 +472,14 @@ pub fn Engine(comptime Model: type) type {
         /// Launches a graph captured with `captureRange` that advances `Step.pos`
         /// by `self.rows` (e.g. a prefix that includes `advance` without logits).
         pub fn enqueueGraph(self: *Self, exec: cuda.GraphExec) Error!void {
-            if (Model.has_full_kv) {
+            const multi = (self.flags & abi.Step.flag_multi_client) != 0;
+            if (Model.has_full_kv and !multi) {
                 if (self.pos > Model.sized_for.max_ctx or Model.sized_for.max_ctx - self.pos < self.rows) {
                     return error.ContextExceeded;
                 }
             }
             try exec.launch(self.stream);
-            self.pos +|= self.rows;
+            if (!multi) self.pos +|= self.rows;
         }
 
         /// Runs a graph captured with `captureRange` and waits for completion.

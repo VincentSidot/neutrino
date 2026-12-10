@@ -19,6 +19,7 @@ pub const advance = struct {
 
     fn bump(_: anytype, b: anytype, _: u32) void {
         const step = b.step();
-        step.pos += step.rows;
+        if ((step.flags & 1) == 0) step.pos += step.rows;
+        step.epoch +%= 1;
     }
 };

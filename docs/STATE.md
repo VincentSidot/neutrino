@@ -2,7 +2,7 @@
 
 The page to read first. `docs/design/architecture.md` is the notebook: every
 experiment in order, with its numbers. This page is what is true now, and it
-is rewritten, not appended to. Last update: 2026-12-09.
+is rewritten, not appended to. Last update: 2026-12-10.
 
 ## Where the project is
 
@@ -283,9 +283,34 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       **`13.55 → 12.07 ms` (`-1.48 ms` / `+12.3 %`)** @ 128k; paired `q4_1` vs
       `q8_0` (both with `#10`, `1950 MHz`): `q4_1` wins **`+4.2–9.4 %`** across
       `32k–128k r=1..3` (`12.07 vs 13.21 ms` @ `128k r=3`).
-  - Next for Qwen4: **`lot8-multiclient`** (`#24`–`#28`: `1M`-ctx paged multi-client
-    continuous batching + Free Agent Fork `0.075 ms` CoW + 100 % exact branch merge),
-    plus optional `#22` (elastic VRAM / MoE expert offloading) and `#12` (R&D edit repair).
+  - **Paged Multi-Client KV / Indexer + Multi-Slot GDN/Conv/PLE (`lot8-multiclient`, `#24`, 2026-12-10)**:
+    - Opt-in `-Dmax-slots=N` (default `1`, 0 overhead for solo/Inkling builds;
+      `8` for multi-client) + `abi.Step.flags` (`flag_multi_client`,
+      `flag_slot_direct`) + monotonic `abi.Step.epoch` + shared `abi.Ctx.page_table`
+      (`512 KiB` VRAM at `S = 8`, `page_size = 64` tokens = `16` 4-token pools).
+    - Single page-table lookup translates both QSA KV (`phys_pos`) and pooled
+      indexer keys (`phys_pool`); `qsa_sel_cells` stores physical positions
+      directly (with bit 31 flagging per-slot SealKV `kv_sink` tokens) so
+      `qsaFlashSplit` needs zero page-table lookups and `qsaKvFill` keys
+      naturally on globally unique `phys_pool` (automatic cross-client sharing
+      of hot system-prompt blocks).
+    - Multi-slot VRAM pools for `ssm_state`, `ssm_conv`, `ple_conv`, `idx_k`
+      raw ring, and `kv_sink` (`S = 8`), plus `Engine.initSharedAllPaged`,
+      `writePageTableAsync`, `setStepFlagsAsync`, `statePtr`, and chunked
+      prefill `flag_slot_direct` into arbitrary target slots.
+    - Verified on RTX 3090 (`test-qwen4-multiclient`, `-Dmax-slots=8 -Dmax-rows=4
+      -Dprefill-rows=32 -Dmax-ctx=1048576 -Dkv-q4-1=true -Dkv-host=true
+      -Dkv-hot-blocks=2048`): **`21,155 MiB` (`20.66 GiB <= 22 GiB`)** total
+      card VRAM + `6,400 MiB` pinned host RAM for **`1M` pooled ctx × `8`
+      active slots**; **16/16 (100 % bit-exact)** concurrent 4-client batched
+      decode logits (`phases_graph`) across staggered positions (`24`, `84`,
+      `100`, `2055` sparse) with scrambled/reversed physical pages up to page
+      `16,200` and **`321.0 µs` CoW Free Fork** (`copySlotStateAsync`, 0-copy KV).
+  - Next for Qwen4: **`lot8-multiclient`** (`#25`–`#28`: `B = 1..8` batched
+    decode optimization, continuous batching scheduler + CoW radix pages,
+    concurrent multi-stream HTTP/SSE server + UI, and Free Agent Fork / 100 %
+    exact branch merge API), plus optional `#22` (elastic VRAM / MoE expert
+    offloading) and `#12` (R&D edit repair).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

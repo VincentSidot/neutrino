@@ -18,6 +18,7 @@ pub fn Engine(comptime Model: type) type {
         weights: []align(layout.buffer_align) const u8,
         state: []align(layout.buffer_align) u8,
         registers: []align(layout.buffer_align) u8,
+        page_table: []align(layout.buffer_align) u8,
         /// Stands for the scratch memory of whichever CTA is being emulated.
         scratch: []align(exec.scratch_align) u8,
         visits: [Model.visit_count]Model.Visit,
@@ -41,6 +42,11 @@ pub fn Engine(comptime Model: type) type {
             errdefer gpa.free(self.state);
             self.registers = try gpa.alignedAlloc(u8, alignment, Model.registers_bytes);
             errdefer gpa.free(self.registers);
+            self.page_table = if (comptime Model.page_table_bytes > 0)
+                try gpa.alignedAlloc(u8, alignment, Model.page_table_bytes)
+            else
+                &.{};
+            errdefer if (comptime Model.page_table_bytes > 0) gpa.free(self.page_table);
             self.scratch = try gpa.alignedAlloc(u8, .fromByteUnits(exec.scratch_align), @max(exec.scratch_align, Model.scratch_bytes));
 
             Model.fill(&self.visits, @intFromPtr(self.weights.ptr), @intFromPtr(self.state.ptr));
@@ -48,6 +54,7 @@ pub fn Engine(comptime Model: type) type {
                 .visits = @intFromPtr(&self.visits),
                 .step = @intFromPtr(&self.step),
                 .registers = @intFromPtr(self.registers.ptr),
+                .page_table = if (comptime Model.page_table_bytes > 0) @intFromPtr(self.page_table.ptr) else 0,
             };
             self.reset();
             return self;
@@ -58,6 +65,7 @@ pub fn Engine(comptime Model: type) type {
             const gpa = self.gpa;
             gpa.free(self.state);
             gpa.free(self.registers);
+            if (comptime Model.page_table_bytes > 0) gpa.free(self.page_table);
             gpa.free(self.scratch);
             gpa.destroy(self);
         }
@@ -66,6 +74,14 @@ pub fn Engine(comptime Model: type) type {
         pub fn reset(self: *Self) void {
             @memset(self.state, 0);
             @memset(self.registers, 0);
+            if (comptime Model.page_table_bytes > 0) {
+                const pt: []u32 = std.mem.bytesAsSlice(u32, self.page_table);
+                for (0..Model.sized_for.max_slots) |s| {
+                    for (0..Model.max_pages) |p| {
+                        pt[s * Model.max_pages + p] = @intCast(p);
+                    }
+                }
+            }
             self.step = .{};
         }
 

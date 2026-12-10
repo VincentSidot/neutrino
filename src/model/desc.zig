@@ -60,6 +60,10 @@ pub const TensorSlot = struct {
 /// not, in its limits.
 pub const max_rows: u32 = @import("plan_options").max_rows;
 
+/// Concurrent active sequence slots (`-Dmax-slots`, default 1). Values `> 1`
+/// enable paged KV/indexer tables and multi-slot recurrent/conv state.
+pub const max_slots: u32 = @max(@as(u32, 1), @import("plan_options").max_slots);
+
 /// Token batch size for the companion batched prefill engine (`-Dprefill-rows`, default 32).
 pub const prefill_rows: u32 = @import("plan_options").prefill_rows;
 

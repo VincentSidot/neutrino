@@ -194,8 +194,18 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             pub const host_state_bytes: u64 = if (host_state_total == 0) 0 else std.mem.alignForward(u64, host_state_total, buffer_align);
             /// Bytes of the register arena.
             pub const registers_bytes = @max(buffer_align, reg_bytes);
+            /// Number of KV/indexer pages per sequence slot (`0` when `max_slots == 1`).
+            pub const max_pages: u32 = if (limits.max_slots > 1)
+                (limits.max_ctx + limits.page_size - 1) / limits.page_size
+            else
+                0;
+            /// Bytes of the device page table (`u32[max_slots][max_pages]`), `0` when `max_slots == 1`.
+            pub const page_table_bytes: u64 = if (limits.max_slots > 1)
+                std.mem.alignForward(u64, @as(u64, limits.max_slots) * max_pages * @sizeOf(u32), buffer_align)
+            else
+                0;
             /// Bytes of device memory the model needs, weights included.
-            pub const device_bytes = weights_bytes + state_bytes + registers_bytes +
+            pub const device_bytes = weights_bytes + state_bytes + registers_bytes + page_table_bytes +
                 std.mem.alignForward(u64, @sizeOf(Visit) * visit_count, buffer_align) + 2 * buffer_align;
 
             /// Largest scratch memory any phase asks for.
@@ -549,6 +559,11 @@ pub fn Binding(comptime Model: type, comptime variant: usize) type {
         /// The state of the decode step.
         pub inline fn step(self: Self) *addrspace(space) abi.Step {
             return @ptrFromInt(self.ctx.step);
+        }
+
+        /// Device page table (`u32[max_slots][max_pages]`), non-null when `max_slots > 1`.
+        pub inline fn pageTable(self: Self) [*]addrspace(space) const u32 {
+            return @ptrFromInt(self.ctx.page_table);
         }
 
         /// Loop pass of the visit.

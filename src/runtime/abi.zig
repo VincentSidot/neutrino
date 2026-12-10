@@ -22,6 +22,19 @@ pub const Step = extern struct {
     /// `seq_arrivals` once the sequence kernels launched so far are done.
     /// Each one reads it on entry and its first thread advances it on exit.
     seq_base: u32 = 0,
+    /// Step mode flags. Bit 0 (`flag_multi_client`): per-row `row_pos`/`row_slot`
+    /// active; `advance` leaves `pos` untouched (host updates per-row positions).
+    flags: u32 = 0,
+    /// Monotonic step counter incremented unconditionally by `advance` (used as
+    /// `step_stamp` by `qsaKvFill` even when `pos` is per-row).
+    epoch: u32 = 0,
+
+    /// Bit 0 of `flags`: multi-client parallel batch mode (`row_pos`/`row_slot`/`row_prev_slot`
+    /// per row; `advance` does not bump `pos`).
+    pub const flag_multi_client: u32 = 1;
+    /// Bit 1 of `flags`: direct slot mode for chunked prefill (`ssm_state` reads/writes
+    /// `row_slot[0]` directly instead of the solo MTP rollback ring; `advance` still bumps `pos`).
+    pub const flag_slot_direct: u32 = 2;
 };
 
 /// The clock table (`-Dclock=true`): every kernel times itself with the
@@ -62,6 +75,9 @@ pub const Ctx = extern struct {
     step: u64,
     /// Address of the register arena.
     registers: u64,
+    /// Optional address of the `u32[max_slots][max_pages]` paged KV/indexer table
+    /// (`0` when `max_slots == 1`).
+    page_table: u64 = 0,
 };
 
 /// One entry of the visit table. Its shape (how many addresses) comes from the

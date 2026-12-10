@@ -51,6 +51,7 @@ pub const limits: model.budget.Limits = .{
     .kv_format = model.desc.kv_format,
     .kv_host = model.desc.kv_host,
     .kv_hot_blocks = model.desc.kv_hot_blocks,
+    .max_slots = model.desc.max_slots,
 };
 
 /// Logit KL ceiling against `llama.cpp` CUDA (`llama.cpp` CPU vs CUDA itself
@@ -73,6 +74,8 @@ fn layer(idx: u32, _: u32) model.desc.Block {
         .max_rows = limits.max_rows,
         .kv_format = limits.kv_format,
         .kv_hot_blocks = limits.kv_hot_blocks,
+        .max_slots = limits.max_slots,
+        .page_size = limits.page_size,
     }));
 }
 
@@ -80,7 +83,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
 pub const desc: model.Desc = .{
     .name = "qwen4-35b-a3b",
     .arch = "qwen4exp",
-    .registers = qwen4.layer.registers(dims, limits.max_ctx),
+    .registers = qwen4.layer.registers(dims, limits.max_ctx, limits.max_slots),
     .program = &.{
         .{ .block = .of(qwen4.Embed(dims)) },
         .{ .layers = .{ .from = 0, .end = n_layer, .make = layer } },

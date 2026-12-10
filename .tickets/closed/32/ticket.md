@@ -1,7 +1,7 @@
 ---
 id: 32
 title: Multi-Format Chat Templates with GGUF Auto-Detection in src/tokenizer/
-status: OPEN
+status: CLOSED
 priority: medium
 area: tokenizer
 target: lot10-generic

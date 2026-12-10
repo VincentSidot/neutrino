@@ -441,7 +441,23 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       OOM (`card_used = 20,072 MiB`), and restored slabs in **`33.9 ms`** on exit;
       `--auto-vram` automatically shrank `87.5% -> 74.4%` (`-2,184 MiB`) in
       **`26.6 ms`** on an external `2.5 GiB` CUDA allocation.
-  - **`lot8-multiclient` (`#24`–`#28`) & `lot9-elastic` (`#22`, `#29`) complete.**
+  - **Zero-Cost Generic Architecture Refactor (`lot10-generic`, `#30`–`#32`, 2026-12-10)**:
+    - `#30` (`src/serve/spec.zig`, `src/runtime/layout.zig`, `src/serve/{page_cache,elastic_moe,scheduler,http}.zig`):
+      Introduced comptime `ServeSpec` (`spec.qwen4`), auto-derived `Layout.per_slot_states` /
+      `kv_full_buffers` / `kv_hot_meta_buffers`, generic `RecurrentSnapshot`,
+      `elastic_moe.Pool(Spec)`, and `scheduler.Scheduler(Spec)` — eliminating all hardcoded
+      Qwen4 layer/state loops (pure Transformers compile with 0-byte recurrent overhead).
+      Verified **0 % PTX change** (`tools/ptx_same.py`) and **100 % bit-exact** GPU
+      `test-qwen4-scheduler` (Phases 1–4, 1M ctx × 8 slots, Free Fork & Exact Merge).
+    - `#31` (`src/blocks/ops/{rope,attn,moe,gdn,root}.zig`): Extracted reusable comptime GPU
+      building blocks (`PagedKv`, `OnlineSoftmax`, `expertRow`/`logMoePick`/`selectTopKSoftmax`,
+      RoPE/NeoX, GDN activations & delta update) and wired `qwen4/{layer,prefill}.zig` onto them
+      with **0 % PTX change** (`tools/ptx_same.py`).
+    - `#32` (`src/tokenizer/root.zig`): Added multi-format `ChatFormat` (`chatml`, `llama3`,
+      `gemma`, `mistral`) with automatic GGUF `tokenizer.chat_template` / `general.architecture`
+      detection and anti-injection (`allow_special = false` on message bodies). Verified unit
+      tests across all 4 formats + 100 % bit-exact `test-qwen4-tokenizer` (`p1` + `long1` 2112 tok).
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), & `lot10-generic` (`#30`–`#32`) complete.**
     Only optional R&D ticket `#12` (history edit repair) remains open.
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

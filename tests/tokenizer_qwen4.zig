@@ -64,6 +64,8 @@ test "qwen4 GGUF BPE tokenizer matches llama.cpp on p1, long1, tech_en, code_zig
     try testing.expectEqual(@as(?u32, 248046), tok.im_end_id);
     try testing.expectEqual(@as(?u32, 248068), tok.think_start_id);
     try testing.expectEqual(@as(?u32, 248069), tok.think_end_id);
+    try testing.expectEqual(tokenizer.ChatFormat.chatml, tok.chat_format);
+    try testing.expect(tok.has_reasoning_preamble);
 
     // Reference token IDs from `llama.cpp` on Qwen4-35B-A3B (`p1` and `long1`).
     const p1_ids = [_]u32{ 760, 6511, 314, 9338, 369, 11751, 11, 321 };

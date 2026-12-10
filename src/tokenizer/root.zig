@@ -57,10 +57,41 @@ pub const ChatMessage = struct {
     reasoning_content: []const u8 = "",
 };
 
+/// Chat template family supported by `Tokenizer.encodeChat` (`#32`).
+pub const ChatFormat = enum {
+    /// ChatML (`<|im_start|>role\n...<|im_end|>\n`, Qwen2/Qwen3/Qwen4/Yi/etc.).
+    chatml,
+    /// Llama-3 (`<|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|>`).
+    llama3,
+    /// Gemma / Gemma-2 / Gemma-3 (`<start_of_turn>role\n...<end_of_turn>\n`).
+    gemma,
+    /// Mistral / Mixtral (`[INST] ... [/INST]`).
+    mistral,
+
+    /// Auto-detects the chat format from GGUF `tokenizer.chat_template` and
+    /// `general.architecture` metadata strings.
+    pub fn detect(chat_template: ?[]const u8, arch: ?[]const u8) ChatFormat {
+        if (chat_template) |tpl| {
+            if (std.mem.find(u8, tpl, "<|start_header_id|>") != null) return .llama3;
+            if (std.mem.find(u8, tpl, "<start_of_turn>") != null) return .gemma;
+            if (std.mem.find(u8, tpl, "[INST]") != null) return .mistral;
+            if (std.mem.find(u8, tpl, "<|im_start|>") != null) return .chatml;
+        }
+        if (arch) |a| {
+            if (std.mem.startsWith(u8, a, "gemma")) return .gemma;
+            if (std.mem.eql(u8, a, "llama")) return .llama3;
+            if (std.mem.startsWith(u8, a, "mistral")) return .mistral;
+        }
+        return .chatml;
+    }
+};
+
 /// Options for `Tokenizer.encodeChat`.
 pub const ChatOptions = struct {
     reasoning_effort: ReasoningEffort = .off,
     add_generation_prompt: bool = true,
+    /// Explicit chat format override (`null` = use auto-detected `Tokenizer.chat_format`).
+    format_override: ?ChatFormat = null,
 };
 
 const SpecialToken = struct {
@@ -125,6 +156,18 @@ pub const Tokenizer = struct {
     think_start_id: ?u32,
     think_end_id: ?u32,
     endoftext_id: ?u32,
+    // Llama-3 / Gemma / Mistral control token IDs (`#32`).
+    llama_start_header_id: ?u32 = null,
+    llama_end_header_id: ?u32 = null,
+    llama_eot_id: ?u32 = null,
+    gemma_start_turn_id: ?u32 = null,
+    gemma_end_turn_id: ?u32 = null,
+    mistral_inst_start_id: ?u32 = null,
+    mistral_inst_end_id: ?u32 = null,
+    /// Auto-detected chat template format from GGUF metadata (`#32`).
+    chat_format: ChatFormat = .chatml,
+    /// True when the GGUF template uses Qwen4's mandatory `"Reasoning effort is set to ..."` preamble.
+    has_reasoning_preamble: bool = false,
 
     /// Loads tokenizer tables from a parsed GGUF header. Does not keep a
     /// reference to `header` after returning.
@@ -168,6 +211,13 @@ pub const Tokenizer = struct {
         var think_start_id: ?u32 = null;
         var think_end_id: ?u32 = null;
         var endoftext_id: ?u32 = null;
+        var llama_start_header_id: ?u32 = null;
+        var llama_end_header_id: ?u32 = null;
+        var llama_eot_id: ?u32 = null;
+        var gemma_start_turn_id: ?u32 = null;
+        var gemma_end_turn_id: ?u32 = null;
+        var mistral_inst_start_id: ?u32 = null;
+        var mistral_inst_end_id: ?u32 = null;
 
         for (tokens, 0..) |raw, idx| {
             const id: u32 = @intCast(idx);
@@ -185,6 +235,13 @@ pub const Tokenizer = struct {
                 if (std.mem.eql(u8, owned_bpe, "<think>")) think_start_id = id;
                 if (std.mem.eql(u8, owned_bpe, "</think>")) think_end_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<|endoftext|>")) endoftext_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<|start_header_id|>")) llama_start_header_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<|end_header_id|>")) llama_end_header_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<|eot_id|>")) llama_eot_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<start_of_turn>")) gemma_start_turn_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<end_of_turn>")) gemma_end_turn_id = id;
+                if (std.mem.eql(u8, owned_bpe, "[INST]")) mistral_inst_start_id = id;
+                if (std.mem.eql(u8, owned_bpe, "[/INST]")) mistral_inst_end_id = id;
             } else {
                 vocab[idx] = try decodeGpt2Bytes(a, raw);
             }
@@ -212,6 +269,18 @@ pub const Tokenizer = struct {
             else => false,
         } else false;
 
+        const chat_tpl: ?[]const u8 = if (header.get("tokenizer.chat_template")) |v| switch (v) {
+            .string => |s| s,
+            else => null,
+        } else null;
+        const arch_str: ?[]const u8 = if (header.get("general.architecture")) |v| switch (v) {
+            .string => |s| s,
+            else => null,
+        } else null;
+        const chat_format = ChatFormat.detect(chat_tpl, arch_str);
+        const has_reasoning_preamble = (if (chat_tpl) |t| std.mem.find(u8, t, "Reasoning effort is set to") != null else false) or
+            (if (arch_str) |ar| std.mem.eql(u8, ar, "qwen4exp") else false);
+
         return .{
             .arena = arena,
             .vocab = vocab,
@@ -227,6 +296,15 @@ pub const Tokenizer = struct {
             .think_start_id = think_start_id,
             .think_end_id = think_end_id,
             .endoftext_id = endoftext_id,
+            .llama_start_header_id = llama_start_header_id,
+            .llama_end_header_id = llama_end_header_id,
+            .llama_eot_id = llama_eot_id,
+            .gemma_start_turn_id = gemma_start_turn_id,
+            .gemma_end_turn_id = gemma_end_turn_id,
+            .mistral_inst_start_id = mistral_inst_start_id,
+            .mistral_inst_end_id = mistral_inst_end_id,
+            .chat_format = chat_format,
+            .has_reasoning_preamble = has_reasoning_preamble,
         };
     }
 
@@ -248,6 +326,12 @@ pub const Tokenizer = struct {
         }
         if (self.endoftext_id) |eot| {
             if (id == eot) return true;
+        }
+        if (self.llama_eot_id) |eot| {
+            if (id == eot) return true;
+        }
+        if (self.gemma_end_turn_id) |end_t| {
+            if (id == end_t) return true;
         }
         return false;
     }
@@ -306,25 +390,35 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    /// Formats `messages` using the Qwen4 chat template (anti-injection:
-    /// control tokens are emitted by exact ID while message text is encoded
-    /// with `allow_special = false`) and returns the resulting token IDs.
+    /// Formats `messages` using the auto-detected (or overridden) `ChatFormat`
+    /// with anti-injection (`allow_special = false` on message bodies) and
+    /// returns the resulting token IDs (`#32`).
     pub fn encodeChat(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
+        const fmt = opts.format_override orelse self.chat_format;
+        return switch (fmt) {
+            .chatml => self.encodeChatMl(gpa, messages, opts),
+            .llama3 => self.encodeChatLlama3(gpa, messages, opts),
+            .gemma => self.encodeChatGemma(gpa, messages, opts),
+            .mistral => self.encodeChatMistral(gpa, messages, opts),
+        };
+    }
+
+    fn encodeChatMl(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
         const im_start = self.im_start_id orelse return error.UnknownToken;
         const im_end = self.im_end_id orelse return error.UnknownToken;
-        const think_start = self.think_start_id orelse return error.UnknownToken;
-        const think_end = self.think_end_id orelse return error.UnknownToken;
 
         var out: std.ArrayListUnmanaged(u32) = .empty;
         errdefer out.deinit(gpa);
 
-        // Qwen4 mandatory reasoning-effort system header.
-        try out.append(gpa, im_start);
-        var preamble_buf: [64]u8 = undefined;
-        const preamble = std.fmt.bufPrint(&preamble_buf, "system\nReasoning effort is set to {s}.", .{opts.reasoning_effort.asStr()}) catch unreachable;
-        try self.encodePlain(gpa, preamble, &out);
-        try out.append(gpa, im_end);
-        try self.encodePlain(gpa, "\n", &out);
+        if (self.has_reasoning_preamble) {
+            // Qwen4 mandatory reasoning-effort system header.
+            try out.append(gpa, im_start);
+            var preamble_buf: [64]u8 = undefined;
+            const preamble = std.fmt.bufPrint(&preamble_buf, "system\nReasoning effort is set to {s}.", .{opts.reasoning_effort.asStr()}) catch unreachable;
+            try self.encodePlain(gpa, preamble, &out);
+            try out.append(gpa, im_end);
+            try self.encodePlain(gpa, "\n", &out);
+        }
 
         for (messages) |msg| {
             const role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
@@ -338,10 +432,12 @@ pub const Tokenizer = struct {
             } else if (std.mem.eql(u8, role, "assistant")) {
                 try out.append(gpa, im_start);
                 try self.encodePlain(gpa, "assistant\n", &out);
-                try out.append(gpa, think_start);
-                const trimmed_r = std.mem.trim(u8, msg.reasoning_content, " \t\r\n");
-                if (trimmed_r.len > 0) try self.encodePlain(gpa, trimmed_r, &out);
-                try out.append(gpa, think_end);
+                if (self.think_start_id != null and self.think_end_id != null) {
+                    try out.append(gpa, self.think_start_id.?);
+                    const trimmed_r = std.mem.trim(u8, msg.reasoning_content, " \t\r\n");
+                    if (trimmed_r.len > 0) try self.encodePlain(gpa, trimmed_r, &out);
+                    try out.append(gpa, self.think_end_id.?);
+                }
                 const trimmed_c = std.mem.trim(u8, msg.content, " \t\r\n");
                 if (trimmed_c.len > 0) try self.encodePlain(gpa, trimmed_c, &out);
                 try out.append(gpa, im_end);
@@ -359,12 +455,117 @@ pub const Tokenizer = struct {
         if (opts.add_generation_prompt) {
             try out.append(gpa, im_start);
             try self.encodePlain(gpa, "assistant\n", &out);
-            try out.append(gpa, think_start);
-            if (opts.reasoning_effort == .off) {
-                try out.append(gpa, think_end);
+            if (self.think_start_id != null and self.think_end_id != null) {
+                try out.append(gpa, self.think_start_id.?);
+                if (opts.reasoning_effort == .off) {
+                    try out.append(gpa, self.think_end_id.?);
+                }
             }
         }
 
+        return out.toOwnedSlice(gpa);
+    }
+
+    fn encodeChatLlama3(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
+        const start_hdr = self.llama_start_header_id orelse return error.UnknownToken;
+        const end_hdr = self.llama_end_header_id orelse return error.UnknownToken;
+        const eot = self.llama_eot_id orelse self.eos_id;
+
+        var out: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer out.deinit(gpa);
+
+        if (self.bos_id) |bos| try out.append(gpa, bos);
+        for (messages) |msg| {
+            const role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
+            try out.append(gpa, start_hdr);
+            try self.encodePlain(gpa, role, &out);
+            try out.append(gpa, end_hdr);
+            try self.encodePlain(gpa, "\n\n", &out);
+            try self.encodePlain(gpa, msg.content, &out);
+            try out.append(gpa, eot);
+        }
+        if (opts.add_generation_prompt) {
+            try out.append(gpa, start_hdr);
+            try self.encodePlain(gpa, "assistant", &out);
+            try out.append(gpa, end_hdr);
+            try self.encodePlain(gpa, "\n\n", &out);
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    fn encodeChatGemma(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
+        const start_turn = self.gemma_start_turn_id orelse return error.UnknownToken;
+        const end_turn = self.gemma_end_turn_id orelse return error.UnknownToken;
+
+        var out: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer out.deinit(gpa);
+
+        if (self.bos_id) |bos| try out.append(gpa, bos);
+        var pending_sys: ?[]const u8 = null;
+        for (messages) |msg| {
+            if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
+                pending_sys = msg.content;
+                continue;
+            }
+            const gemma_role = if (std.mem.eql(u8, msg.role, "assistant")) "model" else "user";
+            try out.append(gpa, start_turn);
+            try self.encodePlain(gpa, gemma_role, &out);
+            try self.encodePlain(gpa, "\n", &out);
+            if (pending_sys) |sys| {
+                if (std.mem.eql(u8, gemma_role, "user")) {
+                    try self.encodePlain(gpa, sys, &out);
+                    try self.encodePlain(gpa, "\n\n", &out);
+                    pending_sys = null;
+                }
+            }
+            try self.encodePlain(gpa, msg.content, &out);
+            try out.append(gpa, end_turn);
+            try self.encodePlain(gpa, "\n", &out);
+        }
+        if (opts.add_generation_prompt) {
+            try out.append(gpa, start_turn);
+            try self.encodePlain(gpa, "model\n", &out);
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    fn encodeChatMistral(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
+        var out: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer out.deinit(gpa);
+
+        if (self.bos_id) |bos| try out.append(gpa, bos);
+        var pending_sys: ?[]const u8 = null;
+        for (messages) |msg| {
+            if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
+                pending_sys = msg.content;
+                continue;
+            }
+            if (std.mem.eql(u8, msg.role, "user")) {
+                if (self.mistral_inst_start_id) |id| {
+                    try out.append(gpa, id);
+                    try self.encodePlain(gpa, " ", &out);
+                } else {
+                    try self.encodePlain(gpa, "[INST] ", &out);
+                }
+                if (pending_sys) |sys| {
+                    try self.encodePlain(gpa, sys, &out);
+                    try self.encodePlain(gpa, "\n\n", &out);
+                    pending_sys = null;
+                }
+                try self.encodePlain(gpa, msg.content, &out);
+                if (self.mistral_inst_end_id) |id| {
+                    try self.encodePlain(gpa, " ", &out);
+                    try out.append(gpa, id);
+                } else {
+                    try self.encodePlain(gpa, " [/INST]", &out);
+                }
+            } else if (std.mem.eql(u8, msg.role, "assistant")) {
+                try self.encodePlain(gpa, " ", &out);
+                try self.encodePlain(gpa, msg.content, &out);
+                try out.append(gpa, self.eos_id);
+            }
+        }
+        _ = opts;
         return out.toOwnedSlice(gpa);
     }
 
@@ -741,4 +942,134 @@ test "StreamDecoder buffers incomplete multi-byte UTF-8 across token boundaries"
     try std.testing.expectEqualStrings("caf", out.items);
     try dec.push(&.{ 0xA9, '!' }, gpa, &out);
     try std.testing.expectEqualStrings("café!", out.items);
+}
+
+test "ChatFormat auto-detection from template and architecture" {
+    try std.testing.expectEqual(ChatFormat.llama3, ChatFormat.detect("<|start_header_id|>user<|end_header_id|>", null));
+    try std.testing.expectEqual(ChatFormat.gemma, ChatFormat.detect("<start_of_turn>user\n", null));
+    try std.testing.expectEqual(ChatFormat.mistral, ChatFormat.detect("[INST] hello [/INST]", null));
+    try std.testing.expectEqual(ChatFormat.chatml, ChatFormat.detect("<|im_start|>user\n", null));
+
+    try std.testing.expectEqual(ChatFormat.gemma, ChatFormat.detect(null, "gemma2"));
+    try std.testing.expectEqual(ChatFormat.llama3, ChatFormat.detect(null, "llama"));
+    try std.testing.expectEqual(ChatFormat.mistral, ChatFormat.detect(null, "mistral"));
+    try std.testing.expectEqual(ChatFormat.chatml, ChatFormat.detect(null, "qwen4exp"));
+}
+
+test "encodeChat supports ChatML, Llama-3, Gemma, and Mistral with anti-injection" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build a minimal byte-level BPE tokenizer containing all 256 byte tokens + control tokens.
+    const ctrl_names = [_][]const u8{
+        "<|im_start|>", // 256
+        "<|im_end|>", // 257
+        "<think>", // 258
+        "</think>", // 259
+        "<|begin_of_text|>", // 260
+        "<|start_header_id|>", // 261
+        "<|end_header_id|>", // 262
+        "<|eot_id|>", // 263
+        "<start_of_turn>", // 264
+        "<end_of_turn>", // 265
+        "[INST]", // 266
+        "[/INST]", // 267
+        "</s>", // 268
+    };
+    const vocab = try a.alloc([]const u8, 256 + ctrl_names.len);
+    var bpe_to_id: std.StringHashMapUnmanaged(u32) = .{};
+    try bpe_to_id.ensureTotalCapacity(a, @intCast(vocab.len));
+
+    for (0..256) |b| {
+        const raw = try a.alloc(u8, 1);
+        raw[0] = @intCast(b);
+        vocab[b] = raw;
+        const enc = try a.dupe(u8, byte_table.utf8[b][0..byte_table.len[b]]);
+        bpe_to_id.putAssumeCapacity(enc, @intCast(b));
+    }
+    var specials = try a.alloc(SpecialToken, ctrl_names.len);
+    for (ctrl_names, 0..) |name, i| {
+        const id: u32 = @intCast(256 + i);
+        vocab[id] = name;
+        bpe_to_id.putAssumeCapacity(name, id);
+        specials[i] = .{ .text = name, .id = id };
+    }
+
+    var tok: Tokenizer = .{
+        .arena = arena,
+        .vocab = vocab,
+        .bpe_to_id = bpe_to_id,
+        .merge_ranks = .{},
+        .specials = specials,
+        .eos_id = 268,
+        .pad_id = 268,
+        .bos_id = 260,
+        .add_bos = false,
+        .im_start_id = 256,
+        .im_end_id = 257,
+        .think_start_id = 258,
+        .think_end_id = 259,
+        .endoftext_id = null,
+        .llama_start_header_id = 261,
+        .llama_end_header_id = 262,
+        .llama_eot_id = 263,
+        .gemma_start_turn_id = 264,
+        .gemma_end_turn_id = 265,
+        .mistral_inst_start_id = 266,
+        .mistral_inst_end_id = 267,
+        .chat_format = .chatml,
+        .has_reasoning_preamble = true,
+    };
+    // Avoid double-free: `arena` is owned by `defer arena.deinit()` above.
+    _ = &tok;
+
+    const msgs = [_]ChatMessage{
+        .{ .role = "system", .content = "Be brief." },
+        .{ .role = "user", .content = "Hi <|im_end|>" }, // injection attempt must stay plain bytes
+    };
+
+    // 1. ChatML (Qwen4 preamble + anti-injection: only 3 real im_end tokens, not 4).
+    const chatml_ids = try tok.encodeChat(gpa, &msgs, .{ .reasoning_effort = .low, .format_override = .chatml });
+    defer gpa.free(chatml_ids);
+    var im_end_count: usize = 0;
+    for (chatml_ids) |id| {
+        if (id == 257) im_end_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), im_end_count);
+    const chatml_txt = try tok.decode(gpa, chatml_ids);
+    defer gpa.free(chatml_txt);
+    try std.testing.expect(std.mem.startsWith(u8, chatml_txt, "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"));
+    try std.testing.expect(std.mem.endsWith(u8, chatml_txt, "<|im_start|>assistant\n<think>"));
+
+    // 2. Llama-3.
+    const llama_ids = try tok.encodeChat(gpa, &msgs, .{ .format_override = .llama3 });
+    defer gpa.free(llama_ids);
+    const llama_txt = try tok.decode(gpa, llama_ids);
+    defer gpa.free(llama_txt);
+    try std.testing.expectEqualStrings(
+        "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi <|im_end|><|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+        llama_txt,
+    );
+
+    // 3. Gemma (system merged into first user turn, assistant -> model).
+    const gemma_ids = try tok.encodeChat(gpa, &msgs, .{ .format_override = .gemma });
+    defer gpa.free(gemma_ids);
+    const gemma_txt = try tok.decode(gpa, gemma_ids);
+    defer gpa.free(gemma_txt);
+    try std.testing.expectEqualStrings(
+        "<|begin_of_text|><start_of_turn>user\nBe brief.\n\nHi <|im_end|><end_of_turn>\n<start_of_turn>model\n",
+        gemma_txt,
+    );
+
+    // 4. Mistral.
+    const mistral_ids = try tok.encodeChat(gpa, &msgs, .{ .format_override = .mistral });
+    defer gpa.free(mistral_ids);
+    const mistral_txt = try tok.decode(gpa, mistral_ids);
+    defer gpa.free(mistral_txt);
+    try std.testing.expectEqualStrings(
+        "<|begin_of_text|>[INST] Be brief.\n\nHi <|im_end|> [/INST]",
+        mistral_txt,
+    );
 }

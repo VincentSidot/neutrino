@@ -24,6 +24,7 @@ const mathx = @import("mathx");
 const model = @import("model");
 const desc = model.desc;
 const prim = @import("../prim.zig");
+const ops = @import("../ops/root.zig");
 const family = @import("root.zig");
 const sealkv = @import("sealkv.zig");
 
@@ -38,14 +39,7 @@ inline fn prefillExpertRow(
     comptime exp_rows: u32,
     comptime row_bytes: u64,
 ) @TypeOf(b.tensor(field)) {
-    const base = b.tensor(field);
-    if (comptime elastic) {
-        const space = comptime @typeInfo(@TypeOf(base)).pointer.attrs.@"addrspace" orelse .generic;
-        const table: [*]addrspace(space) const u64 = @ptrCast(@alignCast(base));
-        const exp_base: @TypeOf(base) = @ptrFromInt(table[expert]);
-        return exp_base + @as(u64, row) * row_bytes;
-    }
-    return base + (@as(u64, expert) * exp_rows + row) * row_bytes;
+    return ops.moe.expertRow(b, field, expert, row, exp_rows, row_bytes, elastic);
 }
 const byWarp = prim.byWarp;
 const squaresPart = prim.squaresPart;
@@ -1380,10 +1374,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const paged: bool = (cfg.max_slots > 1);
     const page_size: u32 = cfg.page_size;
     const page_shift: u5 = comptime std.math.log2_int(u32, page_size);
-    const page_mask: u32 = page_size - 1;
     const pools_per_page: u32 = page_size / kpool;
     const pool_page_shift: u5 = comptime std.math.log2_int(u32, pools_per_page);
-    const pool_page_mask: u32 = pools_per_page - 1;
     const max_pages: u32 = (cfg.max_ctx + page_size - 1) / page_size;
     const ple_slot_stride: u64 = @as(u64, hc_dim) * ple_cells;
     const conv_slot_stride: u64 = @as(u64, conv_ch) * conv_cells;
@@ -1393,13 +1385,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const idx_pool_offset_f32: u64 = @as(u64, cfg.max_slots) * idx_raw_slot_stride;
     const idx_pool_q_offset_bytes: u64 = idx_pool_offset_f32 * @sizeOf(f32);
     const idx_pool_s_offset_f32: u64 = idx_pool_offset_f32 + @as(u64, max_pools) * (idx_dim / 4);
-    const kv_sink_slot_stride: u64 = @as(u64, sealkv.sink_tokens) * 2 * qsa_kv_width;
     const q8_sub_elems: u32 = 32;
     const q8_subs_per_head: u32 = qsa_head_dim / q8_sub_elems;
-    const q8_head_bytes: usize = qsa_head_dim + q8_subs_per_head * @sizeOf(f16);
-    const q8_pos_bytes: u64 = 2 * @as(u64, qsa_n_kv) * q8_head_bytes;
-    const q4_head_bytes: usize = sealkv.head_bytes;
-    const q4_pos_bytes: u64 = 2 * @as(u64, qsa_n_kv) * q4_head_bytes;
 
     const inv_freqs: [rope_half]f32 = comptime blk: {
         @setEvalBranchQuota(100_000);
@@ -1434,18 +1421,22 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return b.regInts("row_slot", 0)[0];
         }
 
+        const kv_ops = ops.attn.PagedKv(.{
+            .n_kv_head = qsa_n_kv,
+            .head_dim = qsa_head_dim,
+            .paged = paged,
+            .max_pages = max_pages,
+            .page_shift = page_shift,
+            .pool_page_shift = pool_page_shift,
+            .sink_tokens = sealkv.sink_tokens,
+        });
+
         inline fn physPos(b: anytype, slot: u32, pos: u32) u32 {
-            if (comptime !paged) return pos;
-            const pt = b.pageTable();
-            const phys_page = pt[@as(u64, slot) * max_pages + (pos >> page_shift)];
-            return (phys_page << page_shift) | (pos & page_mask);
+            return kv_ops.physPos(b, slot, pos);
         }
 
         inline fn physPool(b: anytype, slot: u32, pool_idx: u32) u32 {
-            if (comptime !paged) return pool_idx;
-            const pt = b.pageTable();
-            const phys_page = pt[@as(u64, slot) * max_pages + (pool_idx >> pool_page_shift)];
-            return (phys_page << pool_page_shift) | (pool_idx & pool_page_mask);
+            return kv_ops.physPool(b, slot, pool_idx);
         }
 
         // ---- PLE (`blk.1`) -------------------------------------------------
@@ -1838,30 +1829,28 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         };
 
         inline fn qsaKeys(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv")) {
-            return b.stateAs(KvElem, "kv") + @as(u64, pos) * 2 * qsa_kv_width;
+            return kv_ops.keys(KvElem, b, pos);
         }
         inline fn qsaValues(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv")) {
-            return b.stateAs(KvElem, "kv") + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
+            return kv_ops.values(KvElem, b, pos);
         }
         inline fn qsaKeyHeadQ8(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q8_pos_bytes + @as(u64, kv_head) * q8_head_bytes;
+            return kv_ops.keyHeadQ8(b, pos, kv_head);
         }
         inline fn qsaValHeadQ8(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q8_pos_bytes + @as(u64, qsa_n_kv + kv_head) * q8_head_bytes;
+            return kv_ops.valHeadQ8(b, pos, kv_head);
         }
         inline fn qsaKeyHeadQ4(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q4_pos_bytes + @as(u64, kv_head) * q4_head_bytes;
+            return kv_ops.keyHeadQ4(b, pos, kv_head);
         }
         inline fn qsaValHeadQ4(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q4_pos_bytes + @as(u64, qsa_n_kv + kv_head) * q4_head_bytes;
+            return kv_ops.valHeadQ4(b, pos, kv_head);
         }
         inline fn qsaSinkKeys(b: anytype, slot: u32, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
-            const base = if (comptime paged) @as(u64, slot) * kv_sink_slot_stride else 0;
-            return b.stateAs(KvElem, "kv_sink") + base + @as(u64, pos) * 2 * qsa_kv_width;
+            return kv_ops.sinkKeys(KvElem, b, slot, pos);
         }
         inline fn qsaSinkValues(b: anytype, slot: u32, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
-            const base = if (comptime paged) @as(u64, slot) * kv_sink_slot_stride else 0;
-            return b.stateAs(KvElem, "kv_sink") + base + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
+            return kv_ops.sinkValues(KvElem, b, slot, pos);
         }
         inline fn loadKvF16OrSeal4(b: anytype, cell: u32, kv_head: u32, is_v: u32, t_lane: u32) @Vector(8, KvElem) {
             if (comptime kv_q4) {

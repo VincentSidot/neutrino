@@ -1,7 +1,7 @@
 ---
 id: 31
 title: Extract Reusable GPU Building Blocks into src/blocks/ops/ (ptx_same verified)
-status: OPEN
+status: CLOSED
 priority: medium
 area: blocks
 target: lot10-generic

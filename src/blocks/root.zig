@@ -4,6 +4,8 @@
 
 /// Model-independent phase builders, staging helpers and dense GEMV primitives.
 pub const prim = @import("prim.zig");
+/// Reusable GPU & CPU building blocks (RoPE, paged KV/attention, MoE, GDN, `#31`).
+pub const ops = @import("ops/root.zig");
 
 /// Blocks of the Inkling 2 family (looped MoE, arch `inkling2_loop`).
 pub const inkling = @import("inkling/root.zig");
@@ -17,6 +19,7 @@ pub const toy = @import("toy.zig");
 
 test {
     _ = prim;
+    _ = ops;
     _ = inkling;
     _ = qwen4;
     _ = common;

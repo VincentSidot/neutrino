@@ -16,6 +16,7 @@ const quant = @import("quant");
 const mathx = @import("mathx");
 const model = @import("model");
 const desc = model.desc;
+const ops = @import("../ops/root.zig");
 const prim = @import("../prim.zig");
 const family = @import("root.zig");
 const sealkv = @import("sealkv.zig");
@@ -1390,10 +1391,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const paged: bool = (cfg.max_slots > 1);
     const page_size: u32 = cfg.page_size;
     const page_shift: u5 = comptime std.math.log2_int(u32, page_size);
-    const page_mask: u32 = page_size - 1;
     const pools_per_page: u32 = page_size / kpool;
     const pool_page_shift: u5 = comptime std.math.log2_int(u32, pools_per_page);
-    const pool_page_mask: u32 = pools_per_page - 1;
     const max_pages: u32 = (cfg.max_ctx + page_size - 1) / page_size;
     const ple_slot_stride: u64 = @as(u64, hc_dim) * ple_cells;
     const conv_slot_stride: u64 = @as(u64, conv_ch) * conv_cells;
@@ -1403,7 +1402,6 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const idx_pool_offset_f32: u64 = @as(u64, cfg.max_slots) * idx_raw_slot_stride;
     const idx_pool_q_offset_bytes: u64 = idx_pool_offset_f32 * @sizeOf(f32);
     const idx_pool_s_offset_f32: u64 = idx_pool_offset_f32 + @as(u64, max_pools) * (idx_dim / 4);
-    const kv_sink_slot_stride: u64 = @as(u64, sealkv.sink_tokens) * 2 * qsa_kv_width;
     const q8_sub_elems: u32 = 32;
     const q8_subs_per_head: u32 = qsa_head_dim / q8_sub_elems;
     const q8_head_bytes: usize = qsa_head_dim + q8_subs_per_head * @sizeOf(f16);
@@ -1615,18 +1613,23 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return b.regInts("row_prev_slot", token)[0];
         }
 
+        const kv_ops = ops.attn.PagedKv(.{
+            .n_kv_head = qsa_n_kv,
+            .head_dim = qsa_head_dim,
+            .paged = paged,
+            .max_pages = max_pages,
+            .page_shift = page_shift,
+            .pool_page_shift = pool_page_shift,
+            .sink_tokens = sealkv.sink_tokens,
+            .q8_sub_elems = q8_sub_elems,
+        });
+
         inline fn physPos(b: anytype, slot: u32, pos: u32) u32 {
-            if (comptime !paged) return pos;
-            const pt = b.pageTable();
-            const phys_page = pt[@as(u64, slot) * max_pages + (pos >> page_shift)];
-            return (phys_page << page_shift) | (pos & page_mask);
+            return kv_ops.physPos(b, slot, pos);
         }
 
         inline fn physPool(b: anytype, slot: u32, pool_idx: u32) u32 {
-            if (comptime !paged) return pool_idx;
-            const pt = b.pageTable();
-            const phys_page = pt[@as(u64, slot) * max_pages + (pool_idx >> pool_page_shift)];
-            return (phys_page << pool_page_shift) | (pool_idx & pool_page_mask);
+            return kv_ops.physPool(b, slot, pool_idx);
         }
 
         const elastic_vram: bool = cfg.elastic_vram;
@@ -1639,23 +1642,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             comptime exp_rows: u32,
             comptime row_bytes: u64,
         ) @TypeOf(b.tensor(field)) {
-            const base = b.tensor(field);
-            if (comptime elastic_vram) {
-                const space = comptime @typeInfo(@TypeOf(base)).pointer.attrs.@"addrspace" orelse .generic;
-                const table: [*]addrspace(space) const u64 = @ptrCast(@alignCast(base));
-                const exp_base: @TypeOf(base) = @ptrFromInt(table[expert]);
-                return exp_base + @as(u64, row) * row_bytes;
-            }
-            return base + (@as(u64, expert) * exp_rows + row) * row_bytes;
+            return ops.moe.expertRow(b, field, expert, row, exp_rows, row_bytes, elastic_vram);
         }
 
         inline fn logMoePick(b: anytype, token: u32, pick: u32, expert: u32) void {
-            if (comptime elastic_vram) {
-                const lyr = b.layer();
-                if (lyr < 40) {
-                    b.moeLog()[(@as(u64, lyr) * cfg.max_rows + token) * dims.top_k + pick] = expert;
-                }
-            }
+            ops.moe.logMoePick(b, token, pick, expert, 40, cfg.max_rows, dims.top_k, elastic_vram);
         }
 
         inline fn encodeSelCell(b: anytype, slot: u32, logical_pos: u32) u32 {
@@ -1668,75 +1659,61 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         // ---- QSA (Qwen Sparse Attention + k-pool indexer + IMRoPE) ---------
 
         inline fn qsaKeys(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv")) {
-            return b.stateAs(KvElem, "kv") + @as(u64, pos) * 2 * qsa_kv_width;
+            return kv_ops.keys(KvElem, b, pos);
         }
 
         inline fn qsaValues(b: anytype, pos: u32) @TypeOf(b.stateAs(KvElem, "kv")) {
-            return b.stateAs(KvElem, "kv") + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
+            return kv_ops.values(KvElem, b, pos);
         }
 
         /// Byte pointer to one Q8_0 K head (`256 x i8` followed by `8 x f16` scales = 272 B, 16-byte aligned).
         inline fn qsaKeyHeadQ8(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q8_pos_bytes + @as(u64, kv_head) * q8_head_bytes;
+            return kv_ops.keyHeadQ8(b, pos, kv_head);
         }
 
         /// Byte pointer to one Q8_0 V head (`256 x i8` followed by `8 x f16` scales = 272 B, 16-byte aligned).
         inline fn qsaValHeadQ8(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q8_pos_bytes + @as(u64, qsa_n_kv + kv_head) * q8_head_bytes;
+            return kv_ops.valHeadQ8(b, pos, kv_head);
         }
 
         /// Byte pointer to one SealKV `q4_1` K head (`128 B` nibbles + `32 B` f16x2 params = 160 B).
         inline fn qsaKeyHeadQ4(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q4_pos_bytes + @as(u64, kv_head) * q4_head_bytes;
+            return kv_ops.keyHeadQ4(b, pos, kv_head);
         }
 
         /// Byte pointer to one SealKV `q4_1` V head (`128 B` nibbles + `32 B` f16x2 params = 160 B).
         inline fn qsaValHeadQ4(b: anytype, pos: u32, kv_head: u32) @TypeOf(b.stateAs(u8, "kv")) {
-            return b.stateAs(u8, "kv") + @as(u64, pos) * q4_pos_bytes + @as(u64, qsa_n_kv + kv_head) * q4_head_bytes;
+            return kv_ops.valHeadQ4(b, pos, kv_head);
         }
 
         /// Rotated F16 sink buffer pointer for K (`pos < sealkv.sink_tokens`, VRAM-resident).
         inline fn qsaSinkKeys(b: anytype, slot: u32, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
-            const base = if (comptime paged) @as(u64, slot) * kv_sink_slot_stride else 0;
-            return b.stateAs(KvElem, "kv_sink") + base + @as(u64, pos) * 2 * qsa_kv_width;
+            return kv_ops.sinkKeys(KvElem, b, slot, pos);
         }
 
         /// Rotated F16 sink buffer pointer for V (`pos < sealkv.sink_tokens`, VRAM-resident).
         inline fn qsaSinkValues(b: anytype, slot: u32, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
-            const base = if (comptime paged) @as(u64, slot) * kv_sink_slot_stride else 0;
-            return b.stateAs(KvElem, "kv_sink") + base + (@as(u64, pos) * 2 + 1) * qsa_kv_width;
+            return kv_ops.sinkValues(KvElem, b, slot, pos);
         }
 
         inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
-            return @ptrCast(@alignCast(head_ptr + qsa_head_dim));
+            return kv_ops.q8HeadScalesPtr(head_ptr);
         }
 
         inline fn q8HeadScalesConst(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const f16 {
-            return @ptrCast(@alignCast(head_ptr + qsa_head_dim));
+            return kv_ops.q8HeadScalesConst(head_ptr);
         }
 
         inline fn quantI8(val: f32, inv_scale: f32) i8 {
-            const clamped = std.math.clamp(@round(val * inv_scale), -127.0, 127.0);
-            return @intFromFloat(clamped);
+            return kv_ops.quantI8(val, inv_scale);
         }
 
         inline fn storeQ8SubBlock(src: anytype, head_ptr: anytype, sub: u32) void {
-            const base = sub * q8_sub_elems;
-            var max_abs: f32 = 0.0;
-            for (0..q8_sub_elems) |off| max_abs = @max(max_abs, @abs(src[base + off]));
-            const scale: f32 = max_abs * (1.0 / 127.0);
-            const inv_scale: f32 = if (max_abs > 0.0) 127.0 / max_abs else 0.0;
-            const qs_ptr: [*]addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) i8 = @ptrCast(head_ptr);
-            for (0..q8_sub_elems) |off| {
-                qs_ptr[base + off] = quantI8(src[base + off], inv_scale);
-            }
-            q8HeadScalesPtr(head_ptr)[sub] = @floatCast(scale);
+            kv_ops.storeQ8SubBlock(src, head_ptr, sub);
         }
 
         inline fn loadQ8Elem(head_ptr: anytype, dim: u32) f32 {
-            const qs_ptr: [*]addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const i8 = @ptrCast(head_ptr);
-            const scale: f32 = q8HeadScalesConst(head_ptr)[dim / q8_sub_elems];
-            return @as(f32, @floatFromInt(qs_ptr[dim])) * scale;
+            return kv_ops.loadQ8Elem(head_ptr, dim);
         }
 
         /// Warp-parallel k-pool indexer key store: 1 CTA x 32 lanes (4 strided

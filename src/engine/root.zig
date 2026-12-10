@@ -162,6 +162,101 @@ pub fn Engine(comptime Model: type) type {
             return initImpl(SharedModel, true, images, &.{}, shared_weights, shared_state, shared_host_state, shared_page_table, options);
         }
 
+        /// Like `initSharedAllPaged`, for a companion prefill engine of a shared
+        /// draft/MTP model: own tensors & state come from `OwnModel`, while
+        /// shared tensors (e.g. `token_embd.weight`) come from `SharedModel`.
+        pub fn initSharedDual(
+            comptime OwnModel: type,
+            comptime SharedModel: type,
+            images: []const [:0]const u8,
+            own_weights: cuda.DevicePtr,
+            shared_weights: cuda.DevicePtr,
+            own_state: cuda.DevicePtr,
+            own_host_state: cuda.DevicePtr,
+            options: Options,
+        ) Error!Self {
+            return initImplDual(OwnModel, SharedModel, images, own_weights, shared_weights, own_state, own_host_state, options);
+        }
+
+        fn initImplDual(
+            comptime OwnModel: type,
+            comptime SharedModel: type,
+            images: []const [:0]const u8,
+            own_weights: cuda.DevicePtr,
+            shared_weights: cuda.DevicePtr,
+            own_state: cuda.DevicePtr,
+            own_host_state: cuda.DevicePtr,
+            options: Options,
+        ) Error!Self {
+            std.debug.assert(images.len >= 1 and images.len <= max_images);
+            const info = try cuda.memInfo();
+            const needed_bytes: u64 = Model.registers_bytes + std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align) + control_bytes;
+            if (info.used() + needed_bytes > options.vram_limit) return error.VramBudgetExceeded;
+
+            var modules: [max_images]cuda.Module = undefined;
+            var loaded: usize = 0;
+            errdefer for (modules[0..loaded]) |module| release(module.unload());
+            for (images) |image| {
+                var error_log: [4096]u8 = undefined;
+                var jit: cuda.Jit = .{ .error_log = &error_log };
+                modules[loaded] = cuda.Module.loadPtx(image, &jit) catch |err| {
+                    std.log.err("kernel image {d} rejected by the driver ({t}):\n{s}", .{ loaded, err, jit.errorText() });
+                    return error.JitFailed;
+                };
+                loaded += 1;
+            }
+
+            var self: Self = .{
+                .modules = modules,
+                .module_count = loaded,
+                .stream = undefined,
+                .functions = undefined,
+                .mega_function = if (options.mega != null) try modules[0].function(Model.mega_name) else null,
+                .mega = options.mega orelse .{ .workers = 1 },
+                .sequence = options.sequence orelse .{ .workers = 1 },
+                .weights = own_weights,
+                .state = own_state,
+                .registers = 0,
+                .visits = 0,
+                .control = 0,
+                .owns_weights = false,
+                .owns_state = false,
+                .owns_host_state = false,
+                .owns_page_table = false,
+                .host_state = null,
+                .host_state_dev = own_host_state,
+                .page_table = 0,
+                .moe_log = 0,
+                .graphs = @splat(@splat(null)),
+            };
+            self.stream = try cuda.Stream.create(.{});
+            errdefer release(self.stream.destroy());
+            errdefer self.freeBuffers();
+
+            for (&Model.kernel_info, &self.functions, 0..) |kernel, *function, index| {
+                function.* = try modules[index % loaded].function(kernel.name);
+            }
+
+            self.registers = try cuda.memory.alloc(Model.registers_bytes);
+            self.visits = try cuda.memory.alloc(std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align));
+            self.control = try cuda.memory.alloc(control_bytes);
+            try cuda.memory.memsetD8(self.registers, 0, Model.registers_bytes);
+
+            var table: [Model.visit_count]Model.Visit = undefined;
+            Model.fillSharedDual(OwnModel, SharedModel, &table, own_weights, shared_weights, own_state, own_host_state);
+            try cuda.memory.copyHtoD(self.visits, std.mem.asBytes(&table));
+            const ctx: abi.Ctx = .{
+                .visits = self.visits,
+                .step = self.control,
+                .registers = self.registers,
+                .page_table = 0,
+                .moe_log = 0,
+            };
+            try cuda.memory.copyHtoD(self.control + ctx_offset, std.mem.asBytes(&ctx));
+            try self.reset();
+            return self;
+        }
+
         fn initImpl(comptime SharedModel: ?type, comptime share_all: bool, images: []const [:0]const u8, weights: []const u8, shared_weights: cuda.DevicePtr, shared_state: cuda.DevicePtr, shared_host_state: cuda.DevicePtr, shared_page_table: cuda.DevicePtr, options: Options) Error!Self {
             if (!share_all) std.debug.assert(weights.len <= Model.weights_bytes);
             std.debug.assert(images.len >= 1 and images.len <= max_images);

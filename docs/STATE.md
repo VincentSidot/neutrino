@@ -168,12 +168,12 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       sequences), `POST /v1/completions`, `OPTIONS *` CORS, default port `8081`.
       Live-verified on RTX 3090 (`-Dmax-rows=4 -Dprefill-rows=1024 -Dact-bits=8
       -Dmtp-head-q4k=true -Dmtp-draft-vocab=65536 -Dkv-q4-1=true -Dmax-ctx=32768`,
-      power-of-two CUDA graph ladder `1024→512→256→128→64→32` in both `session.zig`
-      and `scheduler.zig` + `--prefill-chunk`): **`21,681 / 24,122 MiB` (`21.17 GiB
-      <= 22 GiB`)** at **32k ctx** + MTP + **`r=1024` prefill**: **`2,106.4 tok/s`
-      live HTTP prefill** (`2,006` prompt tokens in `952.3 ms` TTFT incl. `kv_q4_1`
-      + full MTP catch-up + PLE gather, **3.1×** vs `r=64` `677 tok/s`), **`238.6
-      tok/s` decode** (`MTP 64%`).
+      power-of-two CUDA graph ladder `1024→512→256→128→64→32` in `session.zig` &
+      `scheduler.zig`, `HMMA` QSA for `kv_q4_1`/`kv_q8_0`, and batched `qwen4_mtp_prefill`
+      `r=256`): **`21,914 / 24,122 MiB` (`21.40 GiB <= 22 GiB`)** at **32k ctx** +
+      MTP + **`r=1024` prefill**: **`2,545.8 tok/s` live HTTP prefill** (`2,006`
+      prompt tokens in `788.0 ms` TTFT incl. `kv_q4_1` + full batched MTP catch-up +
+      tokenization + PLE gather, **3.76×** vs `r=64` `677 tok/s`).
   - **8-bit QSA KV + `idx_k` ring (`lot6-kv`, `#7`, 2026-12-09)**:
     - Rollback-safe power-of-2 ring (`idxRawRing >= 16`, 8 KiB fixed) for raw
       indexer keys in all modes (100 % bit-exact on F16: `p1` KL `7.008e-3`,
@@ -521,7 +521,13 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - `prefill-rows=1024` (`283 MiB`, **`21,197 MiB` = `20.70 GiB <= 22 GiB`**): **`4,577.3 tok/s`** (`223.7 ms` / 1024 tok, **`25.25×`** vs `r=1`, ~`4,750 tok/s` pure GPU), **`4,529.6 tok/s`** (`452.1 ms` / 2048 tok, `25.19×`), `KL = 1.073e-5`.
       - `prefill-rows=512` (`141 MiB`, `21,055 MiB`): **`4,069.6 tok/s`** (`251.6 ms` / 1024 tok), `4,024.2 tok/s` / 2048 tok, `KL = 1.073e-5`.
       - `prefill-rows=256` (`70 MiB`, `20,985 MiB`): **`3,438.0 tok/s`** (`297.8 ms` / 1024 tok), `3,387.7 tok/s` / 2048 tok, `KL = 1.916e-5`.
-  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#38`) complete.**
+  - **`HMMA` QSA for `kv_q4_1`/`kv_q8_0` & Batched `qwen4_mtp_prefill` (`lot11-prefill`, `#39`, 2026-12-10)**:
+    - Extended `qsaFlashDenseTc` (`HMMA.16816.F16`) to `kv_q8_0` (on-the-fly `i8*scale` dequant into `f16x2` SMEM) and `kv_q4_1` (`SealKV` `loadKvF16OrSeal4` + sink tokens + warp `sealkv.invRht256Warp` fused into the epilogue before `qsa_gate` + `quantizeSub32`).
+    - Added generic `Layout.fillSharedDual` / `Engine.initSharedDual` + 1-layer companion `qwen4_mtp_prefill` (`r <= 256`, `~78 MiB` aliased scratch, 0 duplicated weights/KV) with `.q5_k` IMMA.16832 support across `prefillSplitKQ8Gemm`, `shexpPrefillGateUp`, `moePrefillGateUp`, and `moePrefillDown` (`stageIndirectImmaSuperblock32`, 0 extra SMEM), wired into `Qwen4Session` (`neutrino-serve`) and `test-qwen4-prefill`.
+    - Verified on RTX 3090 (`test-qwen4-prefill`, `r=1024`, `max_ctx=4096`, `act_bits=8`, **5/5 100 % exact top-1**):
+      - `kv_q4_1` (`21,364 MiB`): **`4,020.9 tok/s`** (`254.7 ms` / 1024 tok), **`+mtp catchup: 3,727.2 tok/s`** (`274.7 ms`, MTP catch-up **`185.7 → 20.0 ms`**, **9.3× faster**); `2048 tok`: **`3,976.4 tok/s`** (`+mtp: 3,688.1 tok/s`, MTP **`389.9 → 40.3 ms`**, **9.7× faster**); `KL = 1.190e-5`.
+      - `kv_q8_0` (`21,384 MiB`): **`4,170.5 tok/s`** (`245.5 ms` / 1024 tok), **`+mtp catchup: 3,820.1 tok/s`** (`268.1 ms`); `2048 tok`: **`4,086.2 tok/s`** (`+mtp: 3,751.6 tok/s`, `KL = 4.630e-6`).
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#39`) complete.**
     Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

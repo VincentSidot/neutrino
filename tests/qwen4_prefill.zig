@@ -24,19 +24,23 @@ const options = @import("ref_options");
 const main_model = models.qwen4_35b_a3b;
 const mtp_model = models.qwen4_mtp;
 const prefill_model = models.qwen4_prefill;
+const mtp_prefill_model = models.qwen4_mtp_prefill;
 const main_layout = main_model.layout;
 const mtp_layout = mtp_model.layout;
 const prefill_layout = prefill_model.layout;
+const mtp_prefill_layout = mtp_prefill_model.layout;
 
 const main_images = @import("main_images").images;
 const mtp_images = @import("mtp_images").images;
 const prefill_images = @import("prefill_images").images;
+const mtp_prefill_images = @import("mtp_prefill_images").images;
 
 const vram_limit: u64 = 22 << 30;
 const testing = std.testing;
 const io = testing.io;
 const main_max_rows = main_model.limits.max_rows;
 const prefill_rows = prefill_model.limits.max_rows;
+const mtp_prefill_rows = mtp_prefill_model.limits.max_rows;
 const ple_dim = main_model.dims.ple_dim;
 const hc_row_bytes: usize = main_model.dims.hcDim() * @sizeOf(f32);
 
@@ -177,6 +181,7 @@ fn prefillBatched(
     main_gpu: *engine.Engine(main_layout),
     prefill_gpu: *engine.Engine(prefill_layout),
     mtp_gpu: ?*engine.Engine(mtp_layout),
+    mtp_prefill_gpu: ?*engine.Engine(mtp_prefill_layout),
     catchup_graphs: *const [main_max_rows]?cuda.GraphExec,
     prev_h_dev: cuda.DevicePtr,
     ple: *PleSource,
@@ -206,6 +211,28 @@ fn prefillBatched(
 
         if (mtp_gpu) |mtp| {
             var sub_pos: u32 = 0;
+            if (mtp_prefill_gpu) |mpf| {
+                while (chunk - sub_pos >= 32) {
+                    const sz: u32 = @min(mtp_prefill_rows, chunk - sub_pos);
+                    try mpf.setPositionAsync(@intCast(pos + sub_pos));
+                    try mpf.setRowsAsync(sz);
+                    try mpf.writeRowsAsync("tokens", std.mem.sliceAsBytes(prompt[pos + sub_pos ..][0..sz]));
+                    try cuda.memory.copyDtoDAsync(mpf.registerPtr("mtp_h", 0), prev_h_dev, hc_row_bytes, mpf.stream);
+                    try cuda.memory.copyDtoDAsync(
+                        mpf.registerPtr("mtp_h", 1),
+                        prefill_gpu.registerPtr("res_hc", sub_pos),
+                        (sz - 1) * hc_row_bytes,
+                        mpf.stream,
+                    );
+                    try mpf.enqueue(.phases_graph);
+                    try cuda.memory.copyDtoDAsync(prev_h_dev, prefill_gpu.registerPtr("res_hc", sub_pos + sz - 1), hc_row_bytes, mpf.stream);
+                    sub_pos += sz;
+                }
+                if (sub_pos > 0) {
+                    try mpf.wait();
+                    try mtp.setPositionAsync(@intCast(pos + sub_pos));
+                }
+            }
             while (sub_pos < chunk) {
                 const sub: u32 = @min(main_max_rows, chunk - sub_pos);
                 try mtp.setRowsAsync(sub);
@@ -326,6 +353,22 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
     );
     defer prefill_gpu.deinit();
 
+    var mtp_prefill_gpu = try engine.Engine(mtp_prefill_layout).initSharedDual(
+        mtp_layout,
+        main_layout,
+        mtp_prefill_images,
+        mtp_gpu.weights,
+        main_gpu.weights,
+        mtp_gpu.state,
+        mtp_gpu.host_state_dev,
+        .{
+            .vram_limit = vram_limit,
+            .mega = null,
+            .sequence = .{ .workers = sms, .lanes = 32 },
+        },
+    );
+    defer mtp_prefill_gpu.deinit();
+
     const prev_h_dev = try cuda.memory.alloc(hc_row_bytes);
     defer release(cuda.memory.free(prev_h_dev));
 
@@ -413,7 +456,7 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
         try main_gpu.readInts("top1", &ref_t1);
 
         // Warm up prefill_gpu graph for full chunk before timing.
-        const bat_t = try prefillBatched(&main_gpu, &prefill_gpu, null, &catchup_graphs, prev_h_dev, &ple, ple_batch, p2112);
+        const bat_t = try prefillBatched(&main_gpu, &prefill_gpu, null, null, &catchup_graphs, prev_h_dev, &ple, ple_batch, p2112);
         // If `2112 % prefill_rows == 0`, the final token is row 0 of `main_gpu` when leaving 1 token;
         // check `bat_t == ref_t1[0]`.
         const got_row_logits: []f32 = got_logits;
@@ -435,9 +478,10 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
     // ---- 3. Throughput benchmark (warm PLE + pre-captured graphs) ----
     inline for (.{ 256, 1024, 2048 }) |plen| {
         const prompt = full_prompt[0..plen];
-        // Warmup both paths.
+        // Warmup all paths.
         _ = try prefillMainBaseline(&main_gpu, &ple, ple_batch, prompt);
-        _ = try prefillBatched(&main_gpu, &prefill_gpu, null, &catchup_graphs, prev_h_dev, &ple, ple_batch, prompt);
+        _ = try prefillBatched(&main_gpu, &prefill_gpu, null, null, &catchup_graphs, prev_h_dev, &ple, ple_batch, prompt);
+        _ = try prefillBatched(&main_gpu, &prefill_gpu, &mtp_gpu, &mtp_prefill_gpu, &catchup_graphs, prev_h_dev, &ple, ple_batch, prompt);
 
         const t_base0 = std.Io.Timestamp.now(io, .awake);
         _ = try prefillMainBaseline(&main_gpu, &ple, ple_batch, prompt);
@@ -445,12 +489,12 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
         const base_tps = @as(f64, @floatFromInt(plen)) / (base_ms / 1000.0);
 
         const t_bat0 = std.Io.Timestamp.now(io, .awake);
-        _ = try prefillBatched(&main_gpu, &prefill_gpu, null, &catchup_graphs, prev_h_dev, &ple, ple_batch, prompt);
+        _ = try prefillBatched(&main_gpu, &prefill_gpu, null, null, &catchup_graphs, prev_h_dev, &ple, ple_batch, prompt);
         const bat_ms = @as(f64, @floatFromInt(t_bat0.untilNow(io, .awake).toNanoseconds())) / 1e6;
         const bat_tps = @as(f64, @floatFromInt(plen)) / (bat_ms / 1000.0);
 
         const t_mtp0 = std.Io.Timestamp.now(io, .awake);
-        _ = try prefillBatched(&main_gpu, &prefill_gpu, &mtp_gpu, &catchup_graphs, prev_h_dev, &ple, ple_batch, prompt);
+        _ = try prefillBatched(&main_gpu, &prefill_gpu, &mtp_gpu, &mtp_prefill_gpu, &catchup_graphs, prev_h_dev, &ple, ple_batch, prompt);
         const mtp_ms = @as(f64, @floatFromInt(t_mtp0.untilNow(io, .awake).toNanoseconds())) / 1e6;
         const mtp_tps = @as(f64, @floatFromInt(plen)) / (mtp_ms / 1000.0);
 

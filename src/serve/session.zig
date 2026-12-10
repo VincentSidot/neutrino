@@ -20,18 +20,21 @@ const Allocator = std.mem.Allocator;
 const main_model = models.qwen4_35b_a3b;
 const mtp_model = models.qwen4_mtp;
 const prefill_model = models.qwen4_prefill;
+const mtp_prefill_model = models.qwen4_mtp_prefill;
 const main_layout = main_model.layout;
 const mtp_layout = mtp_model.layout;
 const prefill_layout = prefill_model.layout;
+const mtp_prefill_layout = mtp_prefill_model.layout;
 
 const max_rows: u32 = main_model.limits.max_rows;
 const prefill_rows: u32 = prefill_model.limits.max_rows;
+const mtp_prefill_rows: u32 = mtp_prefill_model.limits.max_rows;
 
-fn computePrefillGraphSizes() []const u32 {
+fn computeGraphSizes(comptime cap: u32) []const u32 {
     comptime {
         var sizes: [8]u32 = undefined;
         var count: usize = 0;
-        var s: u32 = prefill_rows;
+        var s: u32 = cap;
         while (s >= 32 and s > max_rows and count < sizes.len) : (s /= 2) {
             sizes[count] = s;
             count += 1;
@@ -42,7 +45,8 @@ fn computePrefillGraphSizes() []const u32 {
     }
 }
 
-const prefill_graph_sizes: []const u32 = computePrefillGraphSizes();
+const prefill_graph_sizes: []const u32 = computeGraphSizes(prefill_rows);
+const mtp_prefill_graph_sizes: []const u32 = computeGraphSizes(mtp_prefill_rows);
 const hc_row_bytes: usize = main_model.dims.hcDim() * @sizeOf(f32);
 const ple_dim: usize = main_model.dims.ple_dim;
 const vocab_size: usize = main_model.dims.vocab;
@@ -68,6 +72,8 @@ pub const Config = struct {
     enable_mtp: bool = true,
     /// Host-RAM budget in bytes for exact hybrid prefix caching (`#11`, default 2 GiB; 0 disables).
     prefix_cache_bytes: usize = 2 << 30,
+    /// Optional kernel images for batched MTP (`blk.40`) prefill catch-up (`qwen4_mtp_prefill`).
+    mtp_prefill_images: ?[]const [:0]const u8 = null,
 };
 
 /// Stream channel for emitted text deltas.
@@ -279,6 +285,7 @@ pub const Qwen4Session = struct {
     main_gpu: engine.Engine(main_layout),
     prefill_gpu: ?engine.Engine(prefill_layout),
     mtp_gpu: ?engine.Engine(mtp_layout),
+    mtp_prefill_gpu: ?engine.Engine(mtp_prefill_layout),
     prev_h_dev: cuda.DevicePtr,
     catchup_graphs: [max_rows]?cuda.GraphExec,
     ple_batch: []f32,
@@ -393,6 +400,32 @@ pub const Qwen4Session = struct {
             }
         }
 
+        var mtp_prefill_gpu: ?engine.Engine(mtp_prefill_layout) = null;
+        errdefer if (mtp_prefill_gpu) |*mp| mp.deinit();
+        if (config.mtp_prefill_images) |mp_imgs| {
+            if (mtp_gpu != null and mtp_prefill_rows > max_rows) {
+                mtp_prefill_gpu = try engine.Engine(mtp_prefill_layout).initSharedDual(
+                    mtp_layout,
+                    main_layout,
+                    mp_imgs,
+                    mtp_gpu.?.weights,
+                    main_gpu.weights,
+                    mtp_gpu.?.state,
+                    mtp_gpu.?.host_state_dev,
+                    .{
+                        .vram_limit = config.vram_limit,
+                        .mega = null,
+                        .sequence = .{ .workers = sms, .lanes = 32 },
+                    },
+                );
+                inline for (mtp_prefill_graph_sizes) |sz| {
+                    try mtp_prefill_gpu.?.setRows(sz);
+                    try mtp_prefill_gpu.?.reset();
+                    try mtp_prefill_gpu.?.run(.phases_graph);
+                }
+            }
+        }
+
         // Pre-capture verify graphs for all row counts `1..max_rows` so the first request pays no capture stall.
         for (1..max_rows + 1) |r| {
             try main_gpu.setRows(@intCast(r));
@@ -423,6 +456,7 @@ pub const Qwen4Session = struct {
             .main_gpu = main_gpu,
             .prefill_gpu = prefill_gpu,
             .mtp_gpu = mtp_gpu,
+            .mtp_prefill_gpu = mtp_prefill_gpu,
             .prev_h_dev = prev_h_dev,
             .catchup_graphs = catchup_graphs,
             .ple_batch = ple_batch,
@@ -450,6 +484,7 @@ pub const Qwen4Session = struct {
             release(cuda.memory.free(self.prev_h_dev));
             self.prev_h_dev = 0;
         }
+        if (self.mtp_prefill_gpu) |*mp| mp.deinit();
         if (self.prefill_gpu) |*p| p.deinit();
         if (self.mtp_gpu) |*mtp| mtp.deinit();
         self.main_gpu.deinit();
@@ -820,6 +855,29 @@ pub const Qwen4Session = struct {
 
         if (self.mtp_gpu) |*mtp| {
             var sub_pos: u32 = 0;
+            if (self.mtp_prefill_gpu) |*mpf| {
+                inline for (mtp_prefill_graph_sizes) |sz| {
+                    while (chunk - sub_pos >= sz) {
+                        try mpf.setPositionAsync(@intCast(pos + sub_pos));
+                        try mpf.setRowsAsync(sz);
+                        try mpf.writeRowsAsync("tokens", std.mem.sliceAsBytes(prompt[pos + sub_pos ..][0..sz]));
+                        try cuda.memory.copyDtoDAsync(mpf.registerPtr("mtp_h", 0), self.prev_h_dev, hc_row_bytes, mpf.stream);
+                        try cuda.memory.copyDtoDAsync(
+                            mpf.registerPtr("mtp_h", 1),
+                            pf.registerPtr("res_hc", sub_pos),
+                            (sz - 1) * hc_row_bytes,
+                            mpf.stream,
+                        );
+                        try mpf.enqueue(.phases_graph);
+                        try cuda.memory.copyDtoDAsync(self.prev_h_dev, pf.registerPtr("res_hc", sub_pos + sz - 1), hc_row_bytes, mpf.stream);
+                        sub_pos += sz;
+                    }
+                }
+                if (sub_pos > 0) {
+                    try mpf.wait();
+                    try mtp.setPositionAsync(@intCast(pos + sub_pos));
+                }
+            }
             while (sub_pos < chunk) {
                 const sub: u32 = @min(max_rows, chunk - sub_pos);
                 try mtp.setRowsAsync(sub);

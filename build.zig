@@ -119,6 +119,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4_35b_a3b", .parts = 2, .alias = "qwen4" },
         .{ .name = "qwen4_mtp", .parts = 1 },
         .{ .name = "qwen4_prefill", .parts = 1 },
+        .{ .name = "qwen4_mtp_prefill", .parts = 1 },
     };
     var ptx_of: [kernel_sets.len]std.Build.LazyPath = undefined;
     var images_of: [kernel_sets.len][]const std.Build.LazyPath = undefined;
@@ -195,6 +196,7 @@ pub fn build(b: *std.Build) void {
     const images_qwen4_model = images_of[5];
     const images_qwen4_mtp = images_of[6];
     const images_qwen4_prefill = images_of[7];
+    const images_qwen4_mtp_prefill = images_of[8];
 
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
@@ -519,6 +521,7 @@ pub fn build(b: *std.Build) void {
         prefill_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
         prefill_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
         prefill_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        prefill_mod.addImport("mtp_prefill_images", imagesModule(b, "qwen4_mtp_prefill", images_qwen4_mtp_prefill));
         const prefill_test = b.addTest(.{ .name = "qwen4-prefill", .root_module = prefill_mod });
         const prefill_run = b.addRunArtifact(prefill_test);
         prefill_run.has_side_effects = true;
@@ -659,6 +662,7 @@ pub fn build(b: *std.Build) void {
         serve_exe_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
         serve_exe_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
         serve_exe_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        serve_exe_mod.addImport("mtp_prefill_images", imagesModule(b, "qwen4_mtp_prefill", images_qwen4_mtp_prefill));
         const serve_exe = b.addExecutable(.{
             .name = "neutrino-serve",
             .root_module = serve_exe_mod,

@@ -603,6 +603,55 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                 }
             }
 
+            /// Fills the visit table for a companion engine whose own tensors live
+            /// in `OwnLayout` (`own_weights_base`) and shared tensors live in
+            /// `SharedLayout` (`shared_weights_base`), while its persistent state
+            /// (`kv`, `idx_k`, etc.) is shared directly with `OwnLayout`.
+            pub fn fillSharedDual(
+                comptime OwnLayout: type,
+                comptime SharedLayout: type,
+                table: *[visit_count]Visit,
+                own_weights_base: u64,
+                shared_weights_base: u64,
+                own_state_base: u64,
+                own_host_state_base: u64,
+            ) void {
+                @setEvalBranchQuota(20_000_000);
+                inline for (bound.visits, 0..) |entry, idx| {
+                    var visit: Visit = std.mem.zeroes(Visit);
+                    visit.variant = entry.variant;
+                    visit.pass = entry.visit.pass;
+                    visit.layer = entry.visit.layer orelse abi.no_layer;
+                    comptime var slot: usize = 0;
+                    inline for (entry.tensors) |item| {
+                        if (item.shared) {
+                            visit.tensors[slot] = shared_weights_base + comptime findSharedOffset(SharedLayout, item.tensor);
+                        } else {
+                            visit.tensors[slot] = own_weights_base + comptime findSharedOffset(OwnLayout, item.tensor);
+                        }
+                        slot += 1;
+                        inline for (item.companions) |maybe| {
+                            if (maybe) |comp| {
+                                if (item.shared) {
+                                    visit.tensors[slot] = shared_weights_base + comptime findSharedOffset(SharedLayout, comp.tensor);
+                                } else {
+                                    visit.tensors[slot] = own_weights_base + comptime findSharedOffset(OwnLayout, comp.tensor);
+                                }
+                            } else {
+                                visit.tensors[slot] = 0;
+                            }
+                            slot += 1;
+                        }
+                    }
+                    inline for (entry.visit.block.state, 0..) |state_slot, state_idx| {
+                        const loc = comptime OwnLayout.findStateLoc(entry.visit.layer, state_slot.field);
+                        const base = if (comptime loc.is_host) own_host_state_base else own_state_base;
+                        visit.state[state_idx] = base + loc.offset;
+                    }
+                    table[idx] = visit;
+                }
+            }
+
             fn findSharedOffset(comptime SharedLayout: type, comptime want: model.profile.Tensor) u64 {
                 @setEvalBranchQuota(10_000_000);
                 for (SharedLayout.placements) |placed| {

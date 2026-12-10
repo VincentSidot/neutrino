@@ -585,6 +585,26 @@ pub fn build(b: *std.Build) void {
         sched_run.has_side_effects = true;
         b.step("test-qwen4-scheduler", "Verify continuous batching scheduler (12 clients, CoW radix, swapOut, solo MTP) on GPU").dependOn(&sched_run.step);
 
+        const moe_trace_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_moe_trace.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "runtime", .module = runtime.module(b, &cache) },
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "weights", .module = weights_mod },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "models", .module = models.module(b, &cache) },
+            },
+        });
+        moe_trace_mod.addOptions("ref_options", ref_options);
+        moe_trace_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        const moe_trace_test = b.addTest(.{ .name = "qwen4-moe-trace", .root_module = moe_trace_mod });
+        const moe_trace_run = b.addRunArtifact(moe_trace_test);
+        moe_trace_run.has_side_effects = true;
+        b.step("test-qwen4-moe-trace", "Capture 2048-token Qwen4 MoE routing trace for #22 cache simulation (GPU)").dependOn(&moe_trace_run.step);
+
         const tok_q4_mod = b.createModule(.{
             .root_source_file = b.path("tests/tokenizer_qwen4.zig"),
             .target = target,

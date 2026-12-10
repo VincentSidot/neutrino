@@ -116,42 +116,28 @@ pub const PagePool = struct {
     }
 };
 
-/// Host-RAM recurrent state snapshot for one active Qwen4 sequence slot
-/// (`ple_conv` + `30` × `ssm_conv` + `30` × `ssm_state` + `10` × `idx_raw` +
-/// optional `10` × `kv_sink` = `~62.5 MiB`, zero KV bytes copied).
+/// Generic host-RAM recurrent state snapshot for one active sequence slot (`#30`).
+/// Sized directly from `Layout.per_slot_state_sizes` (empty 0-byte snapshot for
+/// pure Transformer models; `~62.5 MiB` for Qwen4-35B-A3B, zero KV bytes copied).
 pub const RecurrentSnapshot = struct {
-    ple_conv: []u8,
-    ssm_conv: [30][]u8,
-    ssm_state: [30][]u8,
-    idx_raw: [10][]u8,
-    kv_sink: [10][]u8,
-    total_bytes: usize,
+    buffers: [][]u8 = &.{},
+    total_bytes: usize = 0,
 
-    /// Allocates host buffers sized to `sizes`.
-    pub fn alloc(gpa: Allocator, sizes: Sizes) Allocator.Error!RecurrentSnapshot {
+    /// Allocates host buffers matching `sizes` (one buffer per per-slot state).
+    pub fn alloc(gpa: Allocator, sizes: []const usize) Allocator.Error!RecurrentSnapshot {
+        if (sizes.len == 0) return .{};
+        const buffers = try gpa.alloc([]u8, sizes.len);
+        @memset(buffers, &.{});
         var self: RecurrentSnapshot = .{
-            .ple_conv = &.{},
-            .ssm_conv = @splat(&.{}),
-            .ssm_state = @splat(&.{}),
-            .idx_raw = @splat(&.{}),
-            .kv_sink = @splat(&.{}),
+            .buffers = buffers,
             .total_bytes = 0,
         };
         errdefer self.deinit(gpa);
 
-        self.ple_conv = try gpa.alloc(u8, sizes.ple_conv_bytes);
-        self.total_bytes += sizes.ple_conv_bytes;
-        for (0..30) |i| {
-            self.ssm_conv[i] = try gpa.alloc(u8, sizes.ssm_conv_bytes);
-            self.ssm_state[i] = try gpa.alloc(u8, sizes.ssm_state_bytes);
-            self.total_bytes += sizes.ssm_conv_bytes + sizes.ssm_state_bytes;
-        }
-        for (0..10) |i| {
-            self.idx_raw[i] = try gpa.alloc(u8, sizes.idx_raw_bytes);
-            self.total_bytes += sizes.idx_raw_bytes;
-            if (sizes.kv_sink_bytes > 0) {
-                self.kv_sink[i] = try gpa.alloc(u8, sizes.kv_sink_bytes);
-                self.total_bytes += sizes.kv_sink_bytes;
+        for (sizes, 0..) |sz, i| {
+            if (sz > 0) {
+                self.buffers[i] = try gpa.alloc(u8, sz);
+                self.total_bytes += sz;
             }
         }
         return self;
@@ -159,54 +145,32 @@ pub const RecurrentSnapshot = struct {
 
     /// Deep-copies this host-RAM recurrent snapshot into a newly allocated one.
     pub fn clone(self: *const RecurrentSnapshot, gpa: Allocator) Allocator.Error!RecurrentSnapshot {
-        const copy = try RecurrentSnapshot.alloc(gpa, .{
-            .ple_conv_bytes = self.ple_conv.len,
-            .ssm_conv_bytes = self.ssm_conv[0].len,
-            .ssm_state_bytes = self.ssm_state[0].len,
-            .idx_raw_bytes = self.idx_raw[0].len,
-            .kv_sink_bytes = self.kv_sink[0].len,
-        });
-        @memcpy(copy.ple_conv, self.ple_conv);
-        for (0..30) |i| {
-            @memcpy(copy.ssm_conv[i], self.ssm_conv[i]);
-            @memcpy(copy.ssm_state[i], self.ssm_state[i]);
-        }
-        for (0..10) |i| {
-            @memcpy(copy.idx_raw[i], self.idx_raw[i]);
-            if (self.kv_sink[i].len > 0) @memcpy(copy.kv_sink[i], self.kv_sink[i]);
+        if (self.buffers.len == 0) return .{};
+        const buffers = try gpa.alloc([]u8, self.buffers.len);
+        @memset(buffers, &.{});
+        var copy: RecurrentSnapshot = .{
+            .buffers = buffers,
+            .total_bytes = 0,
+        };
+        errdefer copy.deinit(gpa);
+
+        for (self.buffers, 0..) |src, i| {
+            if (src.len > 0) {
+                copy.buffers[i] = try gpa.dupe(u8, src);
+                copy.total_bytes += src.len;
+            }
         }
         return copy;
     }
 
     /// Frees all host buffers owned by this snapshot.
     pub fn deinit(self: *RecurrentSnapshot, gpa: Allocator) void {
-        if (self.ple_conv.len > 0) gpa.free(self.ple_conv);
-        for (0..30) |i| {
-            if (self.ssm_conv[i].len > 0) gpa.free(self.ssm_conv[i]);
-            if (self.ssm_state[i].len > 0) gpa.free(self.ssm_state[i]);
+        for (self.buffers) |buf| {
+            if (buf.len > 0) gpa.free(buf);
         }
-        for (0..10) |i| {
-            if (self.idx_raw[i].len > 0) gpa.free(self.idx_raw[i]);
-            if (self.kv_sink[i].len > 0) gpa.free(self.kv_sink[i]);
-        }
-        self.* = .{
-            .ple_conv = &.{},
-            .ssm_conv = @splat(&.{}),
-            .ssm_state = @splat(&.{}),
-            .idx_raw = @splat(&.{}),
-            .kv_sink = @splat(&.{}),
-            .total_bytes = 0,
-        };
+        if (self.buffers.len > 0) gpa.free(self.buffers);
+        self.* = .{};
     }
-
-    /// Per-layer byte sizes of one slot's recurrent buffers.
-    pub const Sizes = struct {
-        ple_conv_bytes: usize,
-        ssm_conv_bytes: usize,
-        ssm_state_bytes: usize,
-        idx_raw_bytes: usize,
-        kv_sink_bytes: usize,
-    };
 };
 
 /// Result of `RadixPageCache.matchPrefix`.
@@ -530,13 +494,7 @@ test "RadixPageCache: CoW prefix match, LRU leaf eviction, zero page leaks" {
     var pool = try PagePool.init(gpa, 8);
     defer pool.deinit(gpa);
 
-    const snap_sizes: RecurrentSnapshot.Sizes = .{
-        .ple_conv_bytes = 16,
-        .ssm_conv_bytes = 16,
-        .ssm_state_bytes = 16,
-        .idx_raw_bytes = 16,
-        .kv_sink_bytes = 16,
-    };
+    const snap_sizes = [_]usize{ 16, 32, 64 };
     var cache = try RadixPageCache.init(gpa, 1 << 20);
     defer cache.deinit(&pool);
 
@@ -545,7 +503,7 @@ test "RadixPageCache: CoW prefix match, LRU leaf eviction, zero page leaks" {
     for (0..seq_a.len) |i| seq_a[i] = @intCast(1000 + i);
     const pa0 = pool.alloc().?;
     const pa1 = pool.alloc().?;
-    const snap_a = try RecurrentSnapshot.alloc(gpa, snap_sizes);
+    const snap_a = try RecurrentSnapshot.alloc(gpa, &snap_sizes);
     try cache.insertChain(&pool, seq_a[0..128], &.{ pa0, pa1 }, snap_a);
     // Cache retains pa0 & pa1 (ref_count == 2 each); caller releases its refs -> ref_count == 1.
     pool.release(pa0);

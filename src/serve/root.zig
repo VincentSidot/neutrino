@@ -1,6 +1,8 @@
 //! Serving layer for neutrino: token sampling, stateful Qwen4+MTP inference
 //! sessions, and the OpenAI-compatible HTTP/SSE server.
 
+/// Comptime serving specifications decoupling `src/serve/` from concrete models (`#30`).
+pub const spec = @import("spec.zig");
 /// Token sampling (greedy, top-k/top-p, exact speculative rejection).
 pub const sampler = @import("sampler.zig");
 /// Exact token-ID radix tree & host-RAM checkpoint pool for hybrid prefix caching.

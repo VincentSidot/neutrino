@@ -24,8 +24,8 @@ const cuda = @import("cuda");
 const runtime = @import("runtime");
 const engine = @import("engine");
 const weights = @import("weights");
-const models = @import("models");
 const tokenizer = @import("tokenizer");
+const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
@@ -33,75 +33,11 @@ const session = @import("session.zig");
 
 const Allocator = std.mem.Allocator;
 
-const main_model = models.qwen4_35b_a3b;
-const mtp_model = models.qwen4_mtp;
-const prefill_model = models.qwen4_prefill;
-const main_layout = main_model.layout;
-const mtp_layout = mtp_model.layout;
-const prefill_layout = prefill_model.layout;
-
-const dims = main_model.dims;
-const max_rows: u32 = main_model.limits.max_rows;
-const max_slots: u32 = main_model.limits.max_slots;
-const paged: bool = max_slots > 1;
-/// True when built with `-Dmax-slots > 1` (paged multi-client continuous batching enabled).
-pub const is_multi_client: bool = paged;
+/// True when the default serving model is built with `-Dmax-slots > 1`
+/// (paged multi-client continuous batching enabled).
+pub const is_multi_client: bool = spec_mod.default.main_model.limits.max_slots > 1;
 const page_size: u32 = page_cache.page_size;
 const page_shift: u5 = std.math.log2_int(u32, page_size);
-const pools_per_page: u32 = page_size / dims.compress_ratio;
-const prefill_rows: u32 = prefill_model.limits.max_rows;
-const prefill_half: u32 = if (prefill_rows >= 16 and prefill_rows / 2 > max_rows) prefill_rows / 2 else 0;
-const prefill_quarter: u32 = if (prefill_half >= 64 and prefill_half / 2 > max_rows) prefill_half / 2 else 0;
-const hc_row_bytes: usize = dims.hcDim() * @sizeOf(f32);
-const ple_dim: usize = dims.ple_dim;
-const vocab_size: usize = dims.vocab;
-const ssm_slots: u32 = @max(max_rows, max_slots);
-
-fn shiftCells(lags: u32, rows: u32) u32 {
-    return if (rows == 1) lags else lags + rows;
-}
-
-// Per-slot recurrent & per-page KV/indexer byte sizes (comptime exact).
-const ple_cells: u32 = shiftCells((dims.ple_conv_kernel - 1) * dims.ple_ngram_size, max_rows);
-const conv_cells: u32 = shiftCells(dims.ssm_conv_kernel - 1, max_rows);
-const ple_slot_bytes: usize = @as(usize, dims.hcDim()) * ple_cells * @sizeOf(f32);
-const conv_slot_bytes: usize = @as(usize, dims.ssmConvChannels()) * conv_cells * @sizeOf(f32);
-const ssm_slot_bytes: usize = @as(usize, dims.ssm_dt_rank) * dims.ssm_state_size * dims.ssm_state_size * @sizeOf(f32);
-const idx_raw_ring: u32 = blk: {
-    const need = dims.compress_ratio + max_rows;
-    var cap: u32 = 128;
-    while (cap < need) cap *= 2;
-    break :blk cap;
-};
-const idx_raw_slot_bytes: usize = @as(usize, idx_raw_ring) * dims.indexer_dim * @sizeOf(f32);
-const sealkv_sink_tokens: u32 = 16;
-const kv_sink_slot_bytes: usize = if (main_model.limits.kv_format == .q4_1)
-    @as(usize, sealkv_sink_tokens) * 2 * dims.n_kv_head * dims.head_dim * @sizeOf(f16)
-else
-    0;
-
-const kv_pos_bytes: u64 = 2 * @as(u64, dims.n_kv_head) * main_model.limits.kv_format.bytesFor(dims.head_dim);
-const kv_page_bytes: usize = @intCast(@as(u64, page_size) * kv_pos_bytes);
-const idx_i8: bool = (main_model.limits.kv_format == .q8_0 or main_model.limits.kv_format == .q4_1);
-const idx_raw_total_bytes: u64 = @as(u64, max_slots) * idx_raw_slot_bytes;
-const max_pools: u64 = main_model.limits.max_ctx / dims.compress_ratio;
-const idx_pool_q_offset_bytes: u64 = idx_raw_total_bytes;
-const idx_pool_s_offset_bytes: u64 = idx_raw_total_bytes + max_pools * dims.indexer_dim;
-const idx_page_scale_bytes: usize = @as(usize, pools_per_page) * @sizeOf(f32);
-const idx_page_q_bytes: usize = @as(usize, pools_per_page) * dims.indexer_dim;
-const idx_page_f32_bytes: usize = @as(usize, pools_per_page) * dims.indexer_dim * @sizeOf(f32);
-const kv_hot_meta_bytes: usize = if (main_model.limits.kv_hot_blocks > 0)
-    @as(usize, main_model.limits.kv_hot_blocks / 4) * 14 * @sizeOf(u32)
-else
-    0;
-
-const recurrent_sizes: page_cache.RecurrentSnapshot.Sizes = .{
-    .ple_conv_bytes = ple_slot_bytes,
-    .ssm_conv_bytes = conv_slot_bytes,
-    .ssm_state_bytes = ssm_slot_bytes,
-    .idx_raw_bytes = idx_raw_slot_bytes,
-    .kv_sink_bytes = kv_sink_slot_bytes,
-};
 
 /// Errors returned by `ContinuousScheduler`.
 pub const Error = error{
@@ -162,8 +98,8 @@ pub const Config = struct {
     enable_mtp: bool = true,
     /// Host-RAM budget in bytes for `RadixPageCache` recurrent checkpoints (default 2 GiB; 0 disables).
     radix_checkpoint_bytes: usize = 2 << 30,
-    /// Maximum tokens processed per interleaved prefill chunk (clamped to `prefill_rows`).
-    prefill_chunk: u32 = prefill_rows,
+    /// Maximum tokens processed per interleaved prefill chunk (`0` = model's `prefill_rows`).
+    prefill_chunk: u32 = 0,
     /// Initial MoE expert VRAM budget in MiB when built with `-Delastic-vram=true`
     /// (`0` = full 100 % resident `16,640 MiB`).
     initial_moe_vram_mib: u64 = 0,
@@ -330,1961 +266,1957 @@ const Session = struct {
     }
 };
 
-/// Iteration-level continuous batching scheduler for paged multi-client Qwen4.
-pub const ContinuousScheduler = struct {
-    gpa: Allocator,
-    io: std.Io,
-    context: cuda.Context,
-    /// GGUF BPE tokenizer (public for callers encoding chat templates / prompts).
-    tok: tokenizer.Tokenizer,
-    ple: PleSource,
-    main_gpu: engine.Engine(main_layout),
-    prefill_gpu: ?engine.Engine(prefill_layout),
-    mtp_gpu: ?engine.Engine(mtp_layout),
-    prev_h_dev: cuda.DevicePtr,
-    catchup_graphs: [max_rows]?cuda.GraphExec,
-    pool: page_cache.PagePool,
-    radix: page_cache.RadixPageCache,
-    prefill_chunk: u32,
-    vram_used_mib: u64,
-    vram_total_mib: u64,
+/// Iteration-level continuous batching scheduler parameterized over any
+/// comptime `ServeSpec` (`#26`, `#28`, `#30`).
+pub fn Scheduler(comptime Spec: type) type {
+    const main_model = Spec.main_model;
+    const prefill_model = Spec.prefill_model;
+    const mtp_model = Spec.draft_model;
+    const main_layout = main_model.layout;
+    const prefill_layout = prefill_model.layout;
+    const mtp_layout = mtp_model.layout;
+    const ElasticPool = elastic_moe.Pool(Spec);
 
-    // Active scheduler state.
-    next_req_id: RequestId = 1,
-    requests: std.ArrayListUnmanaged(Request) = .empty,
-    slot_owner: [max_slots]?RequestId = @splat(null),
-    decode_cursor: usize = 0,
+    const max_rows: u32 = main_model.limits.max_rows;
+    const max_slots: u32 = main_model.limits.max_slots;
+    const ssm_slots: u32 = @max(max_rows, max_slots);
+    const paged: bool = max_slots > 1;
+    const prefill_rows: u32 = prefill_model.limits.max_rows;
+    const prefill_half: u32 = if (prefill_rows >= 16 and prefill_rows / 2 > max_rows) prefill_rows / 2 else 0;
+    const prefill_quarter: u32 = if (prefill_half >= 64 and prefill_half / 2 > max_rows) prefill_half / 2 else 0;
+    const hc_row_bytes: usize = Spec.hc_row_bytes;
+    const ple_dim: usize = Spec.ple_dim;
+    const vocab_size: usize = Spec.vocab_size;
 
-    // Persistent branchable sessions (#28).
-    next_session_id: SessionId = 1,
-    sessions: std.ArrayListUnmanaged(Session) = .empty,
-    slot_session: [max_slots]?SessionId = @splat(null),
+    // Optional QSA sparse indexer paged layout constants (zeroed when `!Spec.has_idx_k`).
+    const pools_per_page: u32 = if (Spec.has_idx_k) page_size / Spec.compress_ratio else 0;
+    const idx_raw_ring: u32 = if (Spec.has_idx_k) blk: {
+        const need = Spec.compress_ratio + max_rows;
+        var cap: u32 = 128;
+        while (cap < need) cap *= 2;
+        break :blk cap;
+    } else 0;
+    const idx_raw_slot_bytes: usize = if (Spec.has_idx_k) @as(usize, idx_raw_ring) * Spec.indexer_dim * @sizeOf(f32) else 0;
+    const idx_i8: bool = Spec.has_idx_k and (main_model.limits.kv_format == .q8_0 or main_model.limits.kv_format == .q4_1);
+    const idx_raw_total_bytes: u64 = @as(u64, max_slots) * idx_raw_slot_bytes;
+    const max_pools: u64 = if (Spec.has_idx_k) main_model.limits.max_ctx / Spec.compress_ratio else 0;
+    const idx_pool_q_offset_bytes: u64 = idx_raw_total_bytes;
+    const idx_pool_s_offset_bytes: u64 = idx_raw_total_bytes + max_pools * Spec.indexer_dim;
+    const idx_page_scale_bytes: usize = @as(usize, pools_per_page) * @sizeOf(f32);
+    const idx_page_q_bytes: usize = @as(usize, pools_per_page) * Spec.indexer_dim;
+    const idx_page_f32_bytes: usize = @as(usize, pools_per_page) * Spec.indexer_dim * @sizeOf(f32);
 
-    // Solo MTP dynamic-switching state.
-    solo_mtp_req: ?RequestId = null,
-    solo_mtp_pos: u32 = 0,
-    solo_mtp_have_h: bool = false,
-    solo_mtp_pending: u32 = 0,
-    solo_mtp_pending_from_main: bool = false,
-    solo_mtp_pending_toks: [max_rows]u32 = @splat(0),
+    return struct {
+        const Self = @This();
 
-    // Reusable host scratch buffers (zero per-step allocations).
-    ple_batch: []f32,
-    tok_batch: []u32,
-    logits_batch: []f32,
-    match_pages_scratch: []u32,
-    delta_buf: std.ArrayListUnmanaged(u8) = .empty,
+        /// Public model identifier advertised by HTTP endpoints.
+        pub const model_id: []const u8 = Spec.model_id;
+        /// Maximum context window supported by this scheduler's main model.
+        pub const max_ctx: u32 = main_model.limits.max_ctx;
+        /// Maximum prefill batch rows supported by this scheduler's companion prefill model.
+        pub const max_prefill_rows: u32 = prefill_rows;
+        /// True when built with `-Dmax-slots > 1`.
+        pub const multi_client: bool = paged;
 
-    // Optional elastic MoE expert VRAM pool (`-Delastic-vram=true`, `#22`).
-    elastic_pool: ?elastic_moe.ElasticExpertPool = null,
-    moe_log_buf: []u32 = &.{},
-
-    /// Loads model weights, PLE Shard 2, tokenizer, paged decode/prefill engines,
-    /// optional solo MTP engine, `PagePool`, and `RadixPageCache`.
-    pub fn init(
         gpa: Allocator,
         io: std.Io,
-        config: Config,
-        main_images: []const [:0]const u8,
-        mtp_images: ?[]const [:0]const u8,
-        prefill_images: ?[]const [:0]const u8,
-    ) Error!ContinuousScheduler {
-        if (comptime !paged) return error.PagedModeRequired;
+        context: cuda.Context,
+        /// GGUF BPE tokenizer (public for callers encoding chat templates / prompts).
+        tok: tokenizer.Tokenizer,
+        ple: if (Spec.has_ple) PleSource else void,
+        main_gpu: engine.Engine(main_layout),
+        prefill_gpu: ?engine.Engine(prefill_layout),
+        mtp_gpu: ?engine.Engine(mtp_layout),
+        prev_h_dev: cuda.DevicePtr,
+        catchup_graphs: [max_rows]?cuda.GraphExec,
+        pool: page_cache.PagePool,
+        radix: page_cache.RadixPageCache,
+        prefill_chunk: u32,
+        vram_used_mib: u64,
+        vram_total_mib: u64,
 
-        var diag: weights.gguf.Diagnostic = .{};
-        var header = try weights.gguf.parseFile(gpa, io, .cwd(), config.model_path, &diag);
-        defer header.deinit();
-        try weights.verify(&header, main_model.profile, &diag);
+        // Active scheduler state.
+        next_req_id: RequestId = 1,
+        requests: std.ArrayListUnmanaged(Request) = .empty,
+        slot_owner: [max_slots]?RequestId = @splat(null),
+        decode_cursor: usize = 0,
 
-        var tok = try tokenizer.Tokenizer.fromGguf(gpa, &header);
-        errdefer tok.deinit();
+        // Persistent branchable sessions (#28).
+        next_session_id: SessionId = 1,
+        sessions: std.ArrayListUnmanaged(Session) = .empty,
+        slot_session: [max_slots]?SessionId = @splat(null),
 
-        var ple = try PleSource.open(gpa, io, &header, config.model_path, config.ple_mode);
-        errdefer ple.deinit(gpa, io);
+        // Solo MTP dynamic-switching state.
+        solo_mtp_req: ?RequestId = null,
+        solo_mtp_pos: u32 = 0,
+        solo_mtp_have_h: bool = false,
+        solo_mtp_pending: u32 = 0,
+        solo_mtp_pending_from_main: bool = false,
+        solo_mtp_pending_toks: [max_rows]u32 = @splat(0),
 
-        try cuda.init();
-        const device = try cuda.Device.get(0);
-        var context = try cuda.Context.create(device, .{});
-        errdefer release(context.destroy());
-        const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
+        // Reusable host scratch buffers (zero per-step allocations).
+        ple_batch: if (Spec.has_ple) []f32 else void,
+        tok_batch: []u32,
+        logits_batch: []f32,
+        match_pages_scratch: []u32,
+        delta_buf: std.ArrayListUnmanaged(u8) = .empty,
 
-        var main_gpu = blk: {
-            const main_arena = try loadArena(gpa, io, config.model_path, &header, main_layout);
-            defer gpa.free(main_arena);
-            break :blk try engine.Engine(main_layout).init(main_images, main_arena, .{
-                .vram_limit = config.vram_limit,
-                .mega = null,
-                .sequence = .{ .workers = sms, .lanes = 32 },
-            });
-        };
-        errdefer main_gpu.deinit();
+        // Optional elastic MoE expert VRAM pool (`-Delastic-vram=true`, `#22`).
+        elastic_pool: if (Spec.is_moe) ?ElasticPool else void = if (Spec.is_moe) null else @as(void, {}),
+        moe_log_buf: []u32 = &.{},
 
-        var prefill_gpu: ?engine.Engine(prefill_layout) = null;
-        errdefer if (prefill_gpu) |*p| p.deinit();
-        if (prefill_images) |imgs| {
-            if (prefill_rows > 1) {
-                prefill_gpu = try engine.Engine(prefill_layout).initSharedAllPaged(
-                    main_layout,
-                    imgs,
-                    main_gpu.weights,
-                    main_gpu.state,
-                    main_gpu.host_state_dev,
-                    main_gpu.page_table,
-                    .{
-                        .vram_limit = config.vram_limit,
-                        .mega = null,
-                        .sequence = .{ .workers = sms, .lanes = 32 },
-                    },
-                );
-            }
-        }
+        /// Loads model weights, optional PLE Shard 2, tokenizer, paged decode/prefill engines,
+        /// optional solo draft engine, `PagePool`, and `RadixPageCache`.
+        pub fn init(
+            gpa: Allocator,
+            io: std.Io,
+            config: Config,
+            main_images: []const [:0]const u8,
+            mtp_images: ?[]const [:0]const u8,
+            prefill_images: ?[]const [:0]const u8,
+        ) Error!Self {
+            if (comptime !paged) return error.PagedModeRequired;
 
-        const use_mtp = config.enable_mtp and mtp_images != null and max_rows > 1;
-        var mtp_gpu: ?engine.Engine(mtp_layout) = null;
-        errdefer if (mtp_gpu) |*m| m.deinit();
+            var diag: weights.gguf.Diagnostic = .{};
+            var header = try weights.gguf.parseFile(gpa, io, .cwd(), config.model_path, &diag);
+            defer header.deinit();
+            try weights.verify(&header, main_model.profile, &diag);
 
-        var prev_h_dev: cuda.DevicePtr = 0;
-        errdefer if (prev_h_dev != 0) release(cuda.memory.free(prev_h_dev));
+            var tok = try tokenizer.Tokenizer.fromGguf(gpa, &header);
+            errdefer tok.deinit();
 
-        var catchup_graphs: [max_rows]?cuda.GraphExec = @splat(null);
-        errdefer for (&catchup_graphs) |*slot| {
-            if (slot.*) |exec| release(exec.destroy());
-            slot.* = null;
-        };
+            var ple = if (comptime Spec.has_ple)
+                try PleSource.open(gpa, io, &header, config.model_path, config.ple_mode)
+            else
+                @as(void, {});
+            errdefer if (comptime Spec.has_ple) ple.deinit(gpa, io);
 
-        if (use_mtp) {
-            mtp_gpu = blk: {
-                const mtp_arena = try loadArena(gpa, io, config.model_path, &header, mtp_layout);
-                defer gpa.free(mtp_arena);
-                break :blk try engine.Engine(mtp_layout).initShared(main_layout, mtp_images.?, mtp_arena, main_gpu.weights, .{
+            try cuda.init();
+            const device = try cuda.Device.get(0);
+            var context = try cuda.Context.create(device, .{});
+            errdefer release(context.destroy());
+            const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
+
+            var main_gpu = blk: {
+                const main_arena = try loadArena(gpa, io, config.model_path, &header, main_layout);
+                defer gpa.free(main_arena);
+                break :blk try engine.Engine(main_layout).init(main_images, main_arena, .{
                     .vram_limit = config.vram_limit,
                     .mega = null,
                     .sequence = .{ .workers = sms, .lanes = 32 },
                 });
             };
-            prev_h_dev = try cuda.memory.alloc(hc_row_bytes);
+            errdefer main_gpu.deinit();
+
+            var prefill_gpu: ?engine.Engine(prefill_layout) = null;
+            errdefer if (prefill_gpu) |*p| p.deinit();
+            if (prefill_images) |imgs| {
+                if (prefill_rows > 1) {
+                    prefill_gpu = try engine.Engine(prefill_layout).initSharedAllPaged(
+                        main_layout,
+                        imgs,
+                        main_gpu.weights,
+                        main_gpu.state,
+                        main_gpu.host_state_dev,
+                        main_gpu.page_table,
+                        .{
+                            .vram_limit = config.vram_limit,
+                            .mega = null,
+                            .sequence = .{ .workers = sms, .lanes = 32 },
+                        },
+                    );
+                }
+            }
+
+            const use_mtp = config.enable_mtp and mtp_images != null and max_rows > 1;
+            var mtp_gpu: ?engine.Engine(mtp_layout) = null;
+            errdefer if (mtp_gpu) |*m| m.deinit();
+
+            var prev_h_dev: cuda.DevicePtr = 0;
+            errdefer if (prev_h_dev != 0) release(cuda.memory.free(prev_h_dev));
+
+            var catchup_graphs: [max_rows]?cuda.GraphExec = @splat(null);
+            errdefer for (&catchup_graphs) |*slot| {
+                if (slot.*) |exec| release(exec.destroy());
+                slot.* = null;
+            };
+
+            if (use_mtp) {
+                mtp_gpu = blk: {
+                    const mtp_arena = try loadArena(gpa, io, config.model_path, &header, mtp_layout);
+                    defer gpa.free(mtp_arena);
+                    break :blk try engine.Engine(mtp_layout).initShared(main_layout, mtp_images.?, mtp_arena, main_gpu.weights, .{
+                        .vram_limit = config.vram_limit,
+                        .mega = null,
+                        .sequence = .{ .workers = sms, .lanes = 32 },
+                    });
+                };
+                prev_h_dev = try cuda.memory.alloc(hc_row_bytes);
+                for (1..max_rows + 1) |r| {
+                    try mtp_gpu.?.setRows(@intCast(r));
+                    catchup_graphs[r - 1] = try mtp_gpu.?.captureRange(.phases, 0, mtp_model.catchup_launches);
+                }
+                for (1..max_rows + 1) |r| {
+                    try mtp_gpu.?.setRows(@intCast(r));
+                    try mtp_gpu.?.reset();
+                    try mtp_gpu.?.run(.phases_graph);
+                }
+            }
+
+            var pool = try page_cache.PagePool.init(gpa, main_layout.max_pages);
+            errdefer pool.deinit(gpa);
+
+            var radix = try page_cache.RadixPageCache.init(gpa, config.radix_checkpoint_bytes);
+            errdefer radix.deinit(&pool);
+
+            const batch_cap = @max(max_rows, prefill_rows);
+            const ple_batch = if (comptime Spec.has_ple) try gpa.alloc(f32, batch_cap * ple_dim) else @as(void, {});
+            errdefer if (comptime Spec.has_ple) gpa.free(ple_batch);
+            const tok_batch = try gpa.alloc(u32, batch_cap);
+            errdefer gpa.free(tok_batch);
+            const logits_batch = try gpa.alloc(f32, max_rows * vocab_size);
+            errdefer gpa.free(logits_batch);
+            const match_pages_scratch = try gpa.alloc(u32, main_layout.max_pages);
+            errdefer gpa.free(match_pages_scratch);
+
+            var elastic_pool: if (Spec.is_moe) ?ElasticPool else void = if (comptime Spec.is_moe) null else @as(void, {});
+            errdefer if (comptime Spec.is_moe) {
+                if (elastic_pool) |*ep| ep.deinit();
+            };
+            var moe_log_buf: []u32 = &.{};
+            errdefer if (moe_log_buf.len > 0) gpa.free(moe_log_buf);
+            if (comptime Spec.is_moe and ElasticPool.enabled) {
+                const init_mib = if (config.initial_moe_vram_mib > 0)
+                    config.initial_moe_vram_mib
+                else
+                    (ElasticPool.host_mirror_bytes >> 20);
+                elastic_pool = try ElasticPool.init(
+                    gpa,
+                    io,
+                    config.model_path,
+                    &header,
+                    main_gpu.weights,
+                    init_mib,
+                    config.elastic_policy,
+                );
+                moe_log_buf = try gpa.alloc(u32, ElasticPool.n_layers * max_rows * ElasticPool.top_k);
+                @memset(moe_log_buf, 0);
+            }
+
+            // Pre-capture multi-client decode graphs for `B = 1..max_rows` on zeroed state.
+            // Zeroed page table maps logical page 0 -> physical page 0 cleanly.
+            try main_gpu.reset();
+            const zero_rows: [max_rows]u32 = @splat(0);
+            try main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
+            try main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&zero_rows));
+            try main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&zero_rows));
+            try main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&zero_rows));
             for (1..max_rows + 1) |r| {
-                try mtp_gpu.?.setRows(@intCast(r));
-                catchup_graphs[r - 1] = try mtp_gpu.?.captureRange(.phases, 0, mtp_model.catchup_launches);
-            }
-            for (1..max_rows + 1) |r| {
-                try mtp_gpu.?.setRows(@intCast(r));
-                try mtp_gpu.?.reset();
-                try mtp_gpu.?.run(.phases_graph);
-            }
-        }
-
-        var pool = try page_cache.PagePool.init(gpa, main_layout.max_pages);
-        errdefer pool.deinit(gpa);
-
-        var radix = try page_cache.RadixPageCache.init(gpa, config.radix_checkpoint_bytes);
-        errdefer radix.deinit(&pool);
-
-        const batch_cap = @max(max_rows, prefill_rows);
-        const ple_batch = try gpa.alloc(f32, batch_cap * ple_dim);
-        errdefer gpa.free(ple_batch);
-        const tok_batch = try gpa.alloc(u32, batch_cap);
-        errdefer gpa.free(tok_batch);
-        const logits_batch = try gpa.alloc(f32, max_rows * vocab_size);
-        errdefer gpa.free(logits_batch);
-        const match_pages_scratch = try gpa.alloc(u32, main_layout.max_pages);
-        errdefer gpa.free(match_pages_scratch);
-
-        var elastic_pool: ?elastic_moe.ElasticExpertPool = null;
-        errdefer if (elastic_pool) |*ep| ep.deinit();
-        var moe_log_buf: []u32 = &.{};
-        errdefer if (moe_log_buf.len > 0) gpa.free(moe_log_buf);
-        if (comptime elastic_moe.enabled) {
-            const init_mib = if (config.initial_moe_vram_mib > 0)
-                config.initial_moe_vram_mib
-            else
-                (elastic_moe.host_mirror_bytes >> 20);
-            elastic_pool = try elastic_moe.ElasticExpertPool.init(
-                gpa,
-                io,
-                config.model_path,
-                &header,
-                main_gpu.weights,
-                init_mib,
-                config.elastic_policy,
-            );
-            moe_log_buf = try gpa.alloc(u32, elastic_moe.n_layers * max_rows * elastic_moe.top_k);
-            @memset(moe_log_buf, 0);
-        }
-
-        // Pre-capture multi-client decode graphs for `B = 1..max_rows` on zeroed state.
-        // Zeroed page table maps logical page 0 -> physical page 0 cleanly.
-        try main_gpu.reset();
-        const zero_rows: [max_rows]u32 = @splat(0);
-        try main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
-        try main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&zero_rows));
-        try main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&zero_rows));
-        try main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&zero_rows));
-        for (1..max_rows + 1) |r| {
-            try main_gpu.setRows(@intCast(r));
-            try main_gpu.run(.phases_graph);
-        }
-        try main_gpu.reset();
-
-        if (prefill_gpu) |*p| {
-            const slot0 = [_]u32{0};
-            try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
-            try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot0));
-            try p.setRows(prefill_rows);
-            try p.setPosition(0);
-            try p.run(.ops_graph);
-            if (comptime prefill_half > 0) {
-                try p.setRows(prefill_half);
-                try p.setPosition(0);
-                try p.run(.ops_graph);
-            }
-            if (comptime prefill_quarter > 0) {
-                try p.setRows(prefill_quarter);
-                try p.setPosition(0);
-                try p.run(.ops_graph);
+                try main_gpu.setRows(@intCast(r));
+                try main_gpu.run(.phases_graph);
             }
             try main_gpu.reset();
+
+            if (prefill_gpu) |*p| {
+                const slot0 = [_]u32{0};
+                try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
+                try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot0));
+                try p.setRows(prefill_rows);
+                try p.setPosition(0);
+                try p.run(.ops_graph);
+                if (comptime prefill_half > 0) {
+                    try p.setRows(prefill_half);
+                    try p.setPosition(0);
+                    try p.run(.ops_graph);
+                }
+                if (comptime prefill_quarter > 0) {
+                    try p.setRows(prefill_quarter);
+                    try p.setPosition(0);
+                    try p.run(.ops_graph);
+                }
+                try main_gpu.reset();
+            }
+
+            const mem_info = try cuda.memInfo();
+            const clamped_chunk: u32 = if (config.prefill_chunk == 0)
+                prefill_rows
+            else
+                @max(1, @min(config.prefill_chunk, prefill_rows));
+
+            return .{
+                .gpa = gpa,
+                .io = io,
+                .context = context,
+                .tok = tok,
+                .ple = ple,
+                .main_gpu = main_gpu,
+                .prefill_gpu = prefill_gpu,
+                .mtp_gpu = mtp_gpu,
+                .prev_h_dev = prev_h_dev,
+                .catchup_graphs = catchup_graphs,
+                .pool = pool,
+                .radix = radix,
+                .prefill_chunk = clamped_chunk,
+                .vram_used_mib = mem_info.used() / (1 << 20),
+                .vram_total_mib = mem_info.total / (1 << 20),
+                .ple_batch = ple_batch,
+                .tok_batch = tok_batch,
+                .logits_batch = logits_batch,
+                .match_pages_scratch = match_pages_scratch,
+                .elastic_pool = elastic_pool,
+                .moe_log_buf = moe_log_buf,
+            };
         }
 
-        const mem_info = try cuda.memInfo();
-        const clamped_chunk: u32 = @max(1, @min(config.prefill_chunk, prefill_rows));
-
-        return .{
-            .gpa = gpa,
-            .io = io,
-            .context = context,
-            .tok = tok,
-            .ple = ple,
-            .main_gpu = main_gpu,
-            .prefill_gpu = prefill_gpu,
-            .mtp_gpu = mtp_gpu,
-            .prev_h_dev = prev_h_dev,
-            .catchup_graphs = catchup_graphs,
-            .pool = pool,
-            .radix = radix,
-            .prefill_chunk = clamped_chunk,
-            .vram_used_mib = mem_info.used() / (1 << 20),
-            .vram_total_mib = mem_info.total / (1 << 20),
-            .ple_batch = ple_batch,
-            .tok_batch = tok_batch,
-            .logits_batch = logits_batch,
-            .match_pages_scratch = match_pages_scratch,
-            .elastic_pool = elastic_pool,
-            .moe_log_buf = moe_log_buf,
-        };
-    }
-
-    /// Releases all requests, sessions, radix checkpoints, page pool, CUDA engines, and context.
-    pub fn deinit(self: *ContinuousScheduler) void {
-        for (self.requests.items) |*req| req.deinit(self.gpa, &self.pool);
-        self.requests.deinit(self.gpa);
-        for (self.sessions.items) |*sess| sess.deinit(self.gpa, &self.pool);
-        self.sessions.deinit(self.gpa);
-        self.radix.deinit(&self.pool);
-        self.pool.deinit(self.gpa);
-        self.delta_buf.deinit(self.gpa);
-        if (self.moe_log_buf.len > 0) self.gpa.free(self.moe_log_buf);
-        if (self.elastic_pool) |*ep| ep.deinit();
-        self.gpa.free(self.match_pages_scratch);
-        self.gpa.free(self.logits_batch);
-        self.gpa.free(self.tok_batch);
-        self.gpa.free(self.ple_batch);
-        for (&self.catchup_graphs) |*slot| {
-            if (slot.*) |exec| release(exec.destroy());
-            slot.* = null;
+        /// Releases all requests, sessions, radix checkpoints, page pool, CUDA engines, and context.
+        pub fn deinit(self: *Self) void {
+            for (self.requests.items) |*req| req.deinit(self.gpa, &self.pool);
+            self.requests.deinit(self.gpa);
+            for (self.sessions.items) |*sess| sess.deinit(self.gpa, &self.pool);
+            self.sessions.deinit(self.gpa);
+            self.radix.deinit(&self.pool);
+            self.pool.deinit(self.gpa);
+            self.delta_buf.deinit(self.gpa);
+            if (self.moe_log_buf.len > 0) self.gpa.free(self.moe_log_buf);
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| ep.deinit();
+            }
+            self.gpa.free(self.match_pages_scratch);
+            self.gpa.free(self.logits_batch);
+            self.gpa.free(self.tok_batch);
+            if (comptime Spec.has_ple) self.gpa.free(self.ple_batch);
+            for (&self.catchup_graphs) |*slot| {
+                if (slot.*) |exec| release(exec.destroy());
+                slot.* = null;
+            }
+            if (self.prev_h_dev != 0) release(cuda.memory.free(self.prev_h_dev));
+            if (self.mtp_gpu) |*m| m.deinit();
+            if (self.prefill_gpu) |*p| p.deinit();
+            self.main_gpu.deinit();
+            if (comptime Spec.has_ple) self.ple.deinit(self.gpa, self.io);
+            self.tok.deinit();
+            release(self.context.destroy());
+            self.* = undefined;
         }
-        if (self.prev_h_dev != 0) release(cuda.memory.free(self.prev_h_dev));
-        if (self.mtp_gpu) |*m| m.deinit();
-        if (self.prefill_gpu) |*p| p.deinit();
-        self.main_gpu.deinit();
-        self.ple.deinit(self.gpa, self.io);
-        self.tok.deinit();
-        release(self.context.destroy());
-        self.* = undefined;
-    }
 
-    /// Submits a pre-tokenized prompt to the scheduler queue.
-    pub fn submit(
-        self: *ContinuousScheduler,
-        prompt_tokens: []const u32,
-        opts: session.GenerateOptions,
-        sink: ?session.DeltaSink,
-    ) Error!RequestId {
-        if (prompt_tokens.len == 0) return error.EmptyPrompt;
-        if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
+        /// Submits a pre-tokenized prompt to the scheduler queue.
+        pub fn submit(
+            self: *Self,
+            prompt_tokens: []const u32,
+            opts: session.GenerateOptions,
+            sink: ?session.DeltaSink,
+        ) Error!RequestId {
+            if (prompt_tokens.len == 0) return error.EmptyPrompt;
+            if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
 
-        const id = self.next_req_id;
-        self.next_req_id += 1;
+            const id = self.next_req_id;
+            self.next_req_id += 1;
 
-        var tokens: std.ArrayListUnmanaged(u32) = .empty;
-        errdefer tokens.deinit(self.gpa);
-        try tokens.ensureTotalCapacity(self.gpa, prompt_tokens.len + @min(opts.max_tokens, 256));
-        tokens.appendSliceAssumeCapacity(prompt_tokens);
+            var tokens: std.ArrayListUnmanaged(u32) = .empty;
+            errdefer tokens.deinit(self.gpa);
+            try tokens.ensureTotalCapacity(self.gpa, prompt_tokens.len + @min(opts.max_tokens, 256));
+            tokens.appendSliceAssumeCapacity(prompt_tokens);
 
-        const now = std.Io.Timestamp.now(self.io, .awake);
-        const seed: u64 = if (opts.sampling.seed != 0)
-            opts.sampling.seed
-        else
-            @as(u64, @truncate(@as(u96, @bitCast(now.toNanoseconds())))) ^ (id *% 0x9e3779b97f4a7c15);
+            const now = std.Io.Timestamp.now(self.io, .awake);
+            const seed: u64 = if (opts.sampling.seed != 0)
+                opts.sampling.seed
+            else
+                @as(u64, @truncate(@as(u96, @bitCast(now.toNanoseconds())))) ^ (id *% 0x9e3779b97f4a7c15);
 
-        var stats: session.GenerateStats = .{
-            .prompt_tokens = @intCast(prompt_tokens.len),
-        };
-        if (opts.max_tokens == 0) stats.finish_reason = .length;
+            var stats: session.GenerateStats = .{
+                .prompt_tokens = @intCast(prompt_tokens.len),
+            };
+            if (opts.max_tokens == 0) stats.finish_reason = .length;
 
-        try self.requests.append(self.gpa, .{
-            .id = id,
-            .status = if (opts.max_tokens == 0) .finished else .queued,
-            .opts = opts,
-            .sink = sink,
-            .tokens = tokens,
-            .prompt_len = prompt_tokens.len,
-            .samp = sampler.Sampler.init(seed),
-            .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
-            .in_thinking = (opts.reasoning_effort != .off),
-            .t_submit = now,
-            .stats = stats,
-        });
-        return id;
-    }
-
-    /// Tokenizes `prompt_text` and submits it to the scheduler queue.
-    pub fn submitText(
-        self: *ContinuousScheduler,
-        prompt_text: []const u8,
-        opts: session.GenerateOptions,
-        sink: ?session.DeltaSink,
-    ) Error!RequestId {
-        const ids = try self.tok.encode(self.gpa, prompt_text, false);
-        defer self.gpa.free(ids);
-        return self.submit(ids, opts, sink);
-    }
-
-    /// Cancels a request and immediately releases its VRAM slot and page references.
-    pub fn cancel(self: *ContinuousScheduler, id: RequestId) void {
-        const idx = self.findReqIndex(id) orelse return;
-        const req = &self.requests.items[idx];
-        if (req.status == .finished or req.status == .cancelled) return;
-        if (self.solo_mtp_req == id) {
-            self.exitSoloMtp() catch {};
+            try self.requests.append(self.gpa, .{
+                .id = id,
+                .status = if (opts.max_tokens == 0) .finished else .queued,
+                .opts = opts,
+                .sink = sink,
+                .tokens = tokens,
+                .prompt_len = prompt_tokens.len,
+                .samp = sampler.Sampler.init(seed),
+                .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
+                .in_thinking = (opts.reasoning_effort != .off),
+                .t_submit = now,
+                .stats = stats,
+            });
+            return id;
         }
-        req.status = .cancelled;
-        if (req.session_id) |sid| {
-            if (self.findSessionIndex(sid)) |sidx| {
-                self.sessions.items[sidx].busy = false;
+
+        /// Tokenizes `prompt_text` and submits it to the scheduler queue.
+        pub fn submitText(
+            self: *Self,
+            prompt_text: []const u8,
+            opts: session.GenerateOptions,
+            sink: ?session.DeltaSink,
+        ) Error!RequestId {
+            const ids = try self.tok.encode(self.gpa, prompt_text, false);
+            defer self.gpa.free(ids);
+            return self.submit(ids, opts, sink);
+        }
+
+        /// Cancels a request and immediately releases its VRAM slot and page references.
+        pub fn cancel(self: *Self, id: RequestId) void {
+            const idx = self.findReqIndex(id) orelse return;
+            const req = &self.requests.items[idx];
+            if (req.status == .finished or req.status == .cancelled) return;
+            if (self.solo_mtp_req == id) {
+                self.exitSoloMtp() catch {};
+            }
+            req.status = .cancelled;
+            if (req.session_id) |sid| {
+                if (self.findSessionIndex(sid)) |sidx| {
+                    self.sessions.items[sidx].busy = false;
+                }
+            }
+            if (req.slot) |slot| {
+                self.slot_owner[slot] = null;
+                req.slot = null;
+            }
+            for (req.pages.items) |p| self.pool.release(p);
+            req.pages.clearRetainingCapacity();
+            req.uploaded_pages = 0;
+            if (req.swapped_snap) |*snap| {
+                snap.deinit(self.gpa);
+                req.swapped_snap = null;
             }
         }
-        if (req.slot) |slot| {
+
+        /// Gracefully preempts an active request (`prefilling` or `decoding`) by
+        /// checkpointing its recurrent slot state (`~62.5 MiB`) to host RAM and
+        /// releasing its VRAM slot while preserving all its physical KV pages.
+        pub fn swapOut(self: *Self, id: RequestId) Error!void {
+            const idx = self.findReqIndex(id) orelse return error.RequestNotFound;
+            if (self.solo_mtp_req == id) try self.exitSoloMtp();
+            const req = &self.requests.items[idx];
+            if (req.status != .prefilling and req.status != .decoding) return;
+            const slot = req.slot orelse return;
+            const snap = try self.saveSlotSnapshot(slot);
+            if (req.swapped_snap) |*old| old.deinit(self.gpa);
+            req.swapped_snap = snap;
             self.slot_owner[slot] = null;
             req.slot = null;
-        }
-        for (req.pages.items) |p| self.pool.release(p);
-        req.pages.clearRetainingCapacity();
-        req.uploaded_pages = 0;
-        if (req.swapped_snap) |*snap| {
-            snap.deinit(self.gpa);
-            req.swapped_snap = null;
-        }
-    }
-
-    /// Gracefully preempts an active request (`prefilling` or `decoding`) by
-    /// checkpointing its recurrent slot state (`~62.5 MiB`) to host RAM and
-    /// releasing its VRAM slot while preserving all its physical KV pages.
-    pub fn swapOut(self: *ContinuousScheduler, id: RequestId) Error!void {
-        const idx = self.findReqIndex(id) orelse return error.RequestNotFound;
-        if (self.solo_mtp_req == id) try self.exitSoloMtp();
-        const req = &self.requests.items[idx];
-        if (req.status != .prefilling and req.status != .decoding) return;
-        const slot = req.slot orelse return;
-        const snap = try self.saveSlotSnapshot(slot);
-        if (req.swapped_snap) |*old| old.deinit(self.gpa);
-        req.swapped_snap = snap;
-        self.slot_owner[slot] = null;
-        req.slot = null;
-        req.uploaded_pages = 0;
-        req.status = .swapped;
-    }
-
-    /// Returns `true` if any request is still queued, prefilling, decoding, or swapped.
-    pub fn hasPending(self: *const ContinuousScheduler) bool {
-        for (self.requests.items) |*req| {
-            switch (req.status) {
-                .queued, .prefilling, .decoding, .swapped => return true,
-                .finished, .cancelled => {},
-            }
-        }
-        return false;
-    }
-
-    /// Returns a read-only view of request `id`, or `null` if unknown/reaped.
-    pub fn requestInfo(self: *const ContinuousScheduler, id: RequestId) ?RequestInfo {
-        const idx = self.findReqIndex(id) orelse return null;
-        const req = &self.requests.items[idx];
-        return .{
-            .id = req.id,
-            .status = req.status,
-            .stats = req.stats,
-            .generated_tokens = req.generatedSlice(),
-        };
-    }
-
-    /// Removes a finished or cancelled request's record from the scheduler table.
-    pub fn reapFinished(self: *ContinuousScheduler, id: RequestId) void {
-        const idx = self.findReqIndex(id) orelse return;
-        const st = self.requests.items[idx].status;
-        if (st != .finished and st != .cancelled) return;
-        self.requests.items[idx].deinit(self.gpa, &self.pool);
-        _ = self.requests.orderedRemove(idx);
-    }
-
-    /// Releases all cached pages and checkpoints from `RadixPageCache` back to `PagePool`.
-    pub fn clearRadixCache(self: *ContinuousScheduler) void {
-        const max_bytes = self.radix.max_checkpoint_bytes;
-        self.radix.deinit(&self.pool);
-        self.radix = page_cache.RadixPageCache.init(self.gpa, max_bytes) catch unreachable;
-    }
-
-    /// Returns current page pool, radix cache, slot, and VRAM usage statistics.
-    pub fn poolStats(self: *const ContinuousScheduler) PoolStats {
-        var active: u32 = 0;
-        for (self.slot_owner) |owner| {
-            if (owner != null) active += 1;
-        }
-        return .{
-            .total_pages = self.pool.total_pages,
-            .used_pages = self.pool.usedCount(),
-            .free_pages = self.pool.freeCount(),
-            .radix_cached_pages = self.radix.cached_pages,
-            .radix_checkpoint_bytes = self.radix.checkpoint_bytes,
-            .active_slots = active,
-            .max_slots = max_slots,
-            .vram_used_mib = self.vram_used_mib,
-            .vram_total_mib = self.vram_total_mib,
-        };
-    }
-
-    /// Dynamically resizes the elastic MoE expert VRAM budget (`-Delastic-vram=true`, `#22`),
-    /// returning real VRAM to the OS (`< 50 ms` shrink) or growing slabs (`~7 ms` + async
-    /// background hydration on `copy_stream`).
-    pub fn setVramBudget(
-        self: *ContinuousScheduler,
-        target_moe_mib: u64,
-        policy: ?elastic_moe.Policy,
-        sync_hydrate: bool,
-    ) Error!elastic_moe.BudgetResult {
-        if (self.elastic_pool) |*ep| {
-            const res = try ep.setBudget(target_moe_mib, policy, self.main_gpu.stream, sync_hydrate);
-            if (cuda.memInfo()) |mi| {
-                self.vram_used_mib = mi.used() / (1 << 20);
-                self.vram_total_mib = mi.total / (1 << 20);
-            } else |_| {
-                // Non-fatal VRAM telemetry refresh failure; keep previous reading.
-            }
-            return res;
-        }
-        return error.ElasticVramNotEnabled;
-    }
-
-    /// Returns live elastic MoE expert residency & cache hit-rate stats, or `null`
-    /// when built without `-Delastic-vram=true`.
-    pub fn elasticStats(self: *const ContinuousScheduler) ?elastic_moe.Stats {
-        if (self.elastic_pool) |*ep| return ep.stats();
-        return null;
-    }
-
-    /// Runs `step()` in a loop until all submitted requests finish or are cancelled.
-    pub fn runUntilIdle(self: *ContinuousScheduler) Error!void {
-        while (self.hasPending()) {
-            _ = try self.step();
-        }
-    }
-
-    /// Executes one iteration of the continuous batching loop:
-    /// 1. Admits `.swapped` and `.queued` requests into free VRAM slots (reusing
-    ///    CoW physical pages from `RadixPageCache` on prefix hits).
-    /// 2. Runs at most **1 chunk** of interleaved prefill (`prefill_gpu`).
-    /// 3. Runs **1 decode step** across up to `max_rows` active `.decoding`
-    ///    clients (engaging dynamic solo MTP when `B == 1` with no competition).
-    pub fn step(self: *ContinuousScheduler) Error!StepSummary {
-        var summary: StepSummary = .{};
-
-        // 1. Admit swapped & queued requests into any free VRAM slots.
-        try self.admitPending();
-
-        // 2. Interleaved chunked prefill (at most 1 chunk per step so decoding never stalls).
-        if (self.pickPrefillIndex()) |pref_idx| {
-            if (self.solo_mtp_req != null) try self.exitSoloMtp();
-            summary.prefilled_tokens = try self.runOnePrefillChunk(pref_idx);
-            if (summary.prefilled_tokens > 0) summary.did_work = true;
+            req.uploaded_pages = 0;
+            req.status = .swapped;
         }
 
-        // 3. Collect active decoding requests (up to `max_rows`, round-robin if > max_rows).
-        var batch_indices: [max_rows]usize = undefined;
-        const batch_len = self.collectDecodeBatch(&batch_indices);
-
-        if (batch_len > 0) {
-            const counts = self.countStates();
-            const solo_mtp_eligible = (batch_len == 1) and
-                (self.mtp_gpu != null) and
-                (counts.prefilling == 0) and
-                (counts.queued == 0) and
-                (counts.swapped == 0) and
-                (counts.decoding == 1) and
-                !self.hasResidentIdleSession() and
-                blk: {
-                    const req = &self.requests.items[batch_indices[0]];
-                    const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
-                    break :blk rem_gen >= 2 and (req.pos + 2 < main_model.limits.max_ctx);
-                };
-
-            if (solo_mtp_eligible) {
-                const emitted = try self.stepSoloMtp(batch_indices[0]);
-                summary.did_work = true;
-                summary.decoded_clients = 1;
-                summary.decoded_tokens = emitted;
-                summary.used_mtp = true;
-            } else {
-                if (self.solo_mtp_req != null) try self.exitSoloMtp();
-                try self.stepBatchedDecode(batch_indices[0..batch_len]);
-                summary.did_work = true;
-                summary.decoded_clients = @intCast(batch_len);
-                summary.decoded_tokens = @intCast(batch_len);
-            }
-        }
-
-        const final_counts = self.countStates();
-        summary.active_slots = final_counts.active_slots;
-        summary.queued = final_counts.queued;
-        summary.swapped = final_counts.swapped;
-        summary.finished = final_counts.finished;
-        return summary;
-    }
-
-    // ---- Persistent Branchable Sessions: Free Fork & 100% Exact Merge (#28) --
-
-    /// Creates a new persistent session by prefilling `prompt_tokens` into a
-    /// VRAM slot (reusing any matching CoW prefix pages from `RadixPageCache`).
-    pub fn createSession(self: *ContinuousScheduler, prompt_tokens: []const u32) Error!SessionInfo {
-        if (prompt_tokens.len == 0) return error.EmptyPrompt;
-        if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
-        if (self.solo_mtp_req != null) try self.exitSoloMtp();
-
-        const id = self.next_session_id;
-        self.next_session_id += 1;
-
-        var sess: Session = .{
-            .id = id,
-            .parent_id = null,
-        };
-        errdefer sess.deinit(self.gpa, &self.pool);
-        try sess.tokens.appendSlice(self.gpa, prompt_tokens);
-
-        const slot = (try self.acquireSlotForIdle()) orelse return error.SessionBusy;
-
-        // Reuse full-page prefix from RadixPageCache when available.
-        const match = self.radix.matchPrefix(prompt_tokens, self.match_pages_scratch);
-        if (match.matched_pages > 0 and match.snapshot != null) {
-            try sess.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
-            for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
-                self.pool.retain(phys_p);
-                sess.pages.appendAssumeCapacity(phys_p);
-            }
-            try self.uploadPageTable(slot, 0, sess.pages.items);
-            try self.restoreSlotSnapshot(slot, match.snapshot.?);
-            sess.kv_pos = match.matched_tokens;
-        } else {
-            try self.clearSlotStateAsync(slot);
-            sess.kv_pos = 0;
-        }
-
-        // Prefill remaining tokens `[sess.kv_pos .. prompt_tokens.len)` into `slot`.
-        try self.prefillSessionToEnd(&sess, slot);
-        sess.resident_slot = slot;
-        self.slot_session[slot] = id;
-
-        try self.sessions.append(self.gpa, sess);
-        return self.buildSessionInfo(&self.sessions.items[self.sessions.items.len - 1]);
-    }
-
-    /// **Free Agent Fork (`~75 us` VRAM CoW, 0 bytes KV duplicated)**:
-    /// Retains all physical KV & `idx_k` pages of `parent_id` (0-copy CoW) and
-    /// clones the `~62.5 MiB` recurrent state via async D2D VRAM copy into a
-    /// free slot (or clones/captures a host-RAM snapshot when all VRAM slots
-    /// are occupied, enabling `> max_slots` forked children).
-    pub fn forkSession(self: *ContinuousScheduler, parent_id: SessionId) Error!ForkResult {
-        const t0 = std.Io.Timestamp.now(self.io, .awake);
-        const pidx = self.findSessionIndex(parent_id) orelse return error.SessionNotFound;
-        if (self.sessions.items[pidx].busy) return error.SessionBusy;
-        if (self.solo_mtp_req != null) try self.exitSoloMtp();
-
-        const child_id = self.next_session_id;
-        self.next_session_id += 1;
-
-        var child: Session = .{
-            .id = child_id,
-            .parent_id = parent_id,
-            .kv_pos = self.sessions.items[pidx].kv_pos,
-        };
-        errdefer child.deinit(self.gpa, &self.pool);
-
-        try child.tokens.appendSlice(self.gpa, self.sessions.items[pidx].tokens.items);
-        try child.pages.ensureTotalCapacity(self.gpa, self.sessions.items[pidx].pages.items.len);
-        for (self.sessions.items[pidx].pages.items) |phys_p| {
-            self.pool.retain(phys_p);
-            child.pages.appendAssumeCapacity(phys_p);
-        }
-
-        var in_vram = false;
-        const parent_slot = self.sessions.items[pidx].resident_slot;
-        if (parent_slot) |pslot| {
-            if (self.findStrictlyFreeSlot()) |cslot| {
-                // Fast path: 0-copy KV + ~75 us async VRAM-to-VRAM D2D recurrent clone!
-                try self.copySlotStateAsync(pslot, cslot);
-                if (child.pages.items.len > 0) {
-                    try self.uploadPageTable(cslot, 0, child.pages.items);
+        /// Returns `true` if any request is still queued, prefilling, decoding, or swapped.
+        pub fn hasPending(self: *const Self) bool {
+            for (self.requests.items) |*req| {
+                switch (req.status) {
+                    .queued, .prefilling, .decoding, .swapped => return true,
+                    .finished, .cancelled => {},
                 }
-                try self.main_gpu.wait();
-                child.resident_slot = cslot;
-                self.slot_session[cslot] = child_id;
-                in_vram = true;
-            } else {
-                // > max_slots concurrent forks: park child's recurrent state in host RAM.
-                child.snapshot = try self.saveSlotSnapshot(pslot);
             }
-        } else if (self.sessions.items[pidx].snapshot) |*psnap| {
-            child.snapshot = try psnap.clone(self.gpa);
+            return false;
         }
 
-        try self.sessions.append(self.gpa, child);
-        const info = self.buildSessionInfo(&self.sessions.items[self.sessions.items.len - 1]);
-        const fork_us = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e3;
-        return .{
-            .id = child_id,
-            .parent_id = parent_id,
-            .token_count = info.token_count,
-            .shared_pages = info.shared_pages,
-            .private_pages = info.private_pages,
-            .fork_us = fork_us,
-            .in_vram = in_vram,
-        };
-    }
-
-    /// **100 % Exact Branch Merge (Longest-Branch CoW + Fast Delta Replay)**:
-    /// Picks the longest branch in `branch_ids` as the base via free CoW fork
-    /// (zero recompute of the shared prefix), then appends and replays ONLY the
-    /// divergent delta tokens of every other branch (separated by `separator_tokens`)
-    /// via batched chunked prefill. Result is 100 % bit-exact against a cold
-    /// sequential prefill of the concatenated branches.
-    pub fn mergeSessions(
-        self: *ContinuousScheduler,
-        branch_ids: []const SessionId,
-        separator_tokens: []const u32,
-    ) Error!MergeResult {
-        if (branch_ids.len == 0) return error.EmptyMerge;
-        const t0 = std.Io.Timestamp.now(self.io, .awake);
-
-        // Validate all branches and select the longest one as the CoW base.
-        var base_pos: usize = 0;
-        var base_kv: usize = 0;
-        var base_len: usize = 0;
-        for (branch_ids, 0..) |bid, i| {
-            const sidx = self.findSessionIndex(bid) orelse return error.SessionNotFound;
-            const s = &self.sessions.items[sidx];
-            if (s.busy) return error.SessionBusy;
-            if (i == 0 or s.kv_pos > base_kv or (s.kv_pos == base_kv and s.tokens.items.len > base_len)) {
-                base_pos = i;
-                base_kv = s.kv_pos;
-                base_len = s.tokens.items.len;
-            }
-        }
-
-        const base_id = branch_ids[base_pos];
-        const fork_res = try self.forkSession(base_id);
-        const merged_id = fork_res.id;
-        errdefer self.deleteSession(merged_id) catch {};
-
-        // Collect divergent delta tokens from all non-base branches.
-        const base_idx = self.findSessionIndex(base_id).?;
-        const base_toks = self.sessions.items[base_idx].tokens.items;
-        var delta: std.ArrayListUnmanaged(u32) = .empty;
-        defer delta.deinit(self.gpa);
-
-        for (branch_ids, 0..) |bid, i| {
-            if (i == base_pos) continue;
-            const oidx = self.findSessionIndex(bid).?;
-            const other_toks = self.sessions.items[oidx].tokens.items;
-            const lcp = longestCommonPrefix(base_toks, other_toks);
-            if (lcp < other_toks.len) {
-                if (separator_tokens.len > 0) try delta.appendSlice(self.gpa, separator_tokens);
-                try delta.appendSlice(self.gpa, other_toks[lcp..]);
-            }
-        }
-
-        const midx = self.findSessionIndex(merged_id).?;
-        const merged = &self.sessions.items[midx];
-        const reused_tokens = merged.kv_pos;
-        if (delta.items.len > 0) {
-            if (merged.tokens.items.len + delta.items.len >= main_model.limits.max_ctx) {
-                return error.ContextExceeded;
-            }
-            try merged.tokens.appendSlice(self.gpa, delta.items);
-        }
-
-        const replayed_tokens = merged.tokens.items.len - merged.kv_pos;
-        if (replayed_tokens > 0) {
-            // Ensure the merged session has a VRAM slot for delta replay.
-            const slot = if (merged.resident_slot) |s| s else blk: {
-                const s = (try self.acquireSlotForIdle()) orelse return error.SessionBusy;
-                if (merged.snapshot) |*snap| {
-                    try self.restoreSlotSnapshot(s, snap);
-                    snap.deinit(self.gpa);
-                    merged.snapshot = null;
-                } else {
-                    try self.clearSlotStateAsync(s);
-                }
-                if (merged.pages.items.len > 0) {
-                    try self.uploadPageTable(s, 0, merged.pages.items);
-                }
-                merged.resident_slot = s;
-                self.slot_session[s] = merged_id;
-                break :blk s;
+        /// Returns a read-only view of request `id`, or `null` if unknown/reaped.
+        pub fn requestInfo(self: *const Self, id: RequestId) ?RequestInfo {
+            const idx = self.findReqIndex(id) orelse return null;
+            const req = &self.requests.items[idx];
+            return .{
+                .id = req.id,
+                .status = req.status,
+                .stats = req.stats,
+                .generated_tokens = req.generatedSlice(),
             };
-            try self.prefillSessionToEnd(merged, slot);
         }
 
-        const merge_ms = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
-        return .{
-            .id = merged_id,
-            .base_session_id = base_id,
-            .token_count = merged.tokens.items.len,
-            .reused_tokens = reused_tokens,
-            .replayed_tokens = replayed_tokens,
-            .merge_ms = merge_ms,
-        };
-    }
-
-    /// Submits a generation request continuing directly from persistent session
-    /// `session_id` (plus optional `delta_tokens`), reusing all retained CoW KV
-    /// pages and warm VRAM slot with 0 ms restore. When the request finishes,
-    /// the session is updated with all newly generated tokens and pages.
-    pub fn submitOnSession(
-        self: *ContinuousScheduler,
-        session_id: SessionId,
-        delta_tokens: []const u32,
-        opts: session.GenerateOptions,
-        sink: ?session.DeltaSink,
-    ) Error!RequestId {
-        const sidx = self.findSessionIndex(session_id) orelse return error.SessionNotFound;
-        const sess = &self.sessions.items[sidx];
-        if (sess.busy) return error.SessionBusy;
-        if (sess.tokens.items.len + delta_tokens.len == 0) return error.EmptyPrompt;
-        if (sess.tokens.items.len + delta_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
-
-        // If the session already prefilled every token and no delta was provided,
-        // we cannot re-decode a token already committed into GDN state.
-        const total_prompt = sess.tokens.items.len + delta_tokens.len;
-        if (sess.kv_pos >= total_prompt) return error.EmptyPrompt;
-
-        const id = self.next_req_id;
-        self.next_req_id += 1;
-
-        var tokens: std.ArrayListUnmanaged(u32) = .empty;
-        errdefer tokens.deinit(self.gpa);
-        try tokens.ensureTotalCapacity(self.gpa, total_prompt + @min(opts.max_tokens, 256));
-        tokens.appendSliceAssumeCapacity(sess.tokens.items);
-        tokens.appendSliceAssumeCapacity(delta_tokens);
-
-        var pages: std.ArrayListUnmanaged(u32) = .empty;
-        errdefer {
-            for (pages.items) |p| self.pool.release(p);
-            pages.deinit(self.gpa);
-        }
-        try pages.ensureTotalCapacity(self.gpa, sess.pages.items.len);
-        for (sess.pages.items) |p| {
-            self.pool.retain(p);
-            pages.appendAssumeCapacity(p);
+        /// Removes a finished or cancelled request's record from the scheduler table.
+        pub fn reapFinished(self: *Self, id: RequestId) void {
+            const idx = self.findReqIndex(id) orelse return;
+            const st = self.requests.items[idx].status;
+            if (st != .finished and st != .cancelled) return;
+            self.requests.items[idx].deinit(self.gpa, &self.pool);
+            _ = self.requests.orderedRemove(idx);
         }
 
-        const now = std.Io.Timestamp.now(self.io, .awake);
-        const seed: u64 = if (opts.sampling.seed != 0)
-            opts.sampling.seed
-        else
-            @as(u64, @truncate(@as(u96, @bitCast(now.toNanoseconds())))) ^ (id *% 0x9e3779b97f4a7c15);
+        /// Releases all cached pages and checkpoints from `RadixPageCache` back to `PagePool`.
+        pub fn clearRadixCache(self: *Self) void {
+            const max_bytes = self.radix.max_checkpoint_bytes;
+            self.radix.deinit(&self.pool);
+            self.radix = page_cache.RadixPageCache.init(self.gpa, max_bytes) catch unreachable;
+        }
 
-        var stats: session.GenerateStats = .{
-            .prompt_tokens = @intCast(total_prompt),
-            .cached_tokens = @intCast(sess.kv_pos),
-        };
-        if (opts.max_tokens == 0) stats.finish_reason = .length;
+        /// Returns current page pool, radix cache, slot, and VRAM usage statistics.
+        pub fn poolStats(self: *const Self) PoolStats {
+            var active: u32 = 0;
+            for (self.slot_owner) |owner| {
+                if (owner != null) active += 1;
+            }
+            return .{
+                .total_pages = self.pool.total_pages,
+                .used_pages = self.pool.usedCount(),
+                .free_pages = self.pool.freeCount(),
+                .radix_cached_pages = self.radix.cached_pages,
+                .radix_checkpoint_bytes = self.radix.checkpoint_bytes,
+                .active_slots = active,
+                .max_slots = max_slots,
+                .vram_used_mib = self.vram_used_mib,
+                .vram_total_mib = self.vram_total_mib,
+            };
+        }
 
-        var assigned_slot: ?u32 = null;
-        var uploaded_pages: usize = 0;
-        var swapped_snap: ?page_cache.RecurrentSnapshot = null;
-        var initial_status: RequestStatus = .queued;
+        /// Dynamically resizes the elastic MoE expert VRAM budget (`-Delastic-vram=true`, `#22`),
+        /// returning real VRAM to the OS (`< 50 ms` shrink) or growing slabs (`~7 ms` + async
+        /// background hydration on `copy_stream`).
+        pub fn setVramBudget(
+            self: *Self,
+            target_moe_mib: u64,
+            policy: ?elastic_moe.Policy,
+            sync_hydrate: bool,
+        ) Error!elastic_moe.BudgetResult {
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| {
+                    const res = try ep.setBudget(target_moe_mib, policy, self.main_gpu.stream, sync_hydrate);
+                    if (cuda.memInfo()) |mi| {
+                        self.vram_used_mib = mi.used() / (1 << 20);
+                        self.vram_total_mib = mi.total / (1 << 20);
+                    } else |_| {
+                        // Non-fatal VRAM telemetry refresh failure; keep previous reading.
+                    }
+                    return res;
+                }
+            }
+            return error.ElasticVramNotEnabled;
+        }
 
-        if (opts.max_tokens == 0) {
-            initial_status = .finished;
-        } else if (sess.resident_slot) |slot| {
-            // Take over the session's warm VRAM slot directly (0 ms restore!).
+        /// Returns live elastic MoE expert residency & cache hit-rate stats, or `null`
+        /// when built without `-Delastic-vram=true`.
+        pub fn elasticStats(self: *const Self) ?elastic_moe.Stats {
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| return ep.stats();
+            }
+            return null;
+        }
+
+        /// Runs `step()` in a loop until all submitted requests finish or are cancelled.
+        pub fn runUntilIdle(self: *Self) Error!void {
+            while (self.hasPending()) {
+                _ = try self.step();
+            }
+        }
+
+        /// Executes one iteration of the continuous batching loop:
+        /// 1. Admits `.swapped` and `.queued` requests into free VRAM slots (reusing
+        ///    CoW physical pages from `RadixPageCache` on prefix hits).
+        /// 2. Runs at most **1 chunk** of interleaved prefill (`prefill_gpu`).
+        /// 3. Runs **1 decode step** across up to `max_rows` active `.decoding`
+        ///    clients (engaging dynamic solo MTP when `B == 1` with no competition).
+        pub fn step(self: *Self) Error!StepSummary {
+            var summary: StepSummary = .{};
+
+            // 1. Admit swapped & queued requests into any free VRAM slots.
+            try self.admitPending();
+
+            // 2. Interleaved chunked prefill (at most 1 chunk per step so decoding never stalls).
+            if (self.pickPrefillIndex()) |pref_idx| {
+                if (self.solo_mtp_req != null) try self.exitSoloMtp();
+                summary.prefilled_tokens = try self.runOnePrefillChunk(pref_idx);
+                if (summary.prefilled_tokens > 0) summary.did_work = true;
+            }
+
+            // 3. Collect active decoding requests (up to `max_rows`, round-robin if > max_rows).
+            var batch_indices: [max_rows]usize = undefined;
+            const batch_len = self.collectDecodeBatch(&batch_indices);
+
+            if (batch_len > 0) {
+                const counts = self.countStates();
+                const solo_mtp_eligible = (batch_len == 1) and
+                    (self.mtp_gpu != null) and
+                    (counts.prefilling == 0) and
+                    (counts.queued == 0) and
+                    (counts.swapped == 0) and
+                    (counts.decoding == 1) and
+                    !self.hasResidentIdleSession() and
+                    blk: {
+                        const req = &self.requests.items[batch_indices[0]];
+                        const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
+                        break :blk rem_gen >= 2 and (req.pos + 2 < main_model.limits.max_ctx);
+                    };
+
+                if (solo_mtp_eligible) {
+                    const emitted = try self.stepSoloMtp(batch_indices[0]);
+                    summary.did_work = true;
+                    summary.decoded_clients = 1;
+                    summary.decoded_tokens = emitted;
+                    summary.used_mtp = true;
+                } else {
+                    if (self.solo_mtp_req != null) try self.exitSoloMtp();
+                    try self.stepBatchedDecode(batch_indices[0..batch_len]);
+                    summary.did_work = true;
+                    summary.decoded_clients = @intCast(batch_len);
+                    summary.decoded_tokens = @intCast(batch_len);
+                }
+            }
+
+            const final_counts = self.countStates();
+            summary.active_slots = final_counts.active_slots;
+            summary.queued = final_counts.queued;
+            summary.swapped = final_counts.swapped;
+            summary.finished = final_counts.finished;
+            return summary;
+        }
+
+        // ---- Persistent Branchable Sessions: Free Fork & 100% Exact Merge (#28) --
+
+        /// Creates a new persistent session by prefilling `prompt_tokens` into a
+        /// VRAM slot (reusing any matching CoW prefix pages from `RadixPageCache`).
+        pub fn createSession(self: *Self, prompt_tokens: []const u32) Error!SessionInfo {
+            if (prompt_tokens.len == 0) return error.EmptyPrompt;
+            if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
+            if (self.solo_mtp_req != null) try self.exitSoloMtp();
+
+            const id = self.next_session_id;
+            self.next_session_id += 1;
+
+            var sess: Session = .{
+                .id = id,
+                .parent_id = null,
+            };
+            errdefer sess.deinit(self.gpa, &self.pool);
+            try sess.tokens.appendSlice(self.gpa, prompt_tokens);
+
+            const slot = (try self.acquireSlotForIdle()) orelse return error.SessionBusy;
+
+            // Reuse full-page prefix from RadixPageCache when available.
+            const match = self.radix.matchPrefix(prompt_tokens, self.match_pages_scratch);
+            if (match.matched_pages > 0 and match.snapshot != null) {
+                try sess.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
+                for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
+                    self.pool.retain(phys_p);
+                    sess.pages.appendAssumeCapacity(phys_p);
+                }
+                try self.uploadPageTable(slot, 0, sess.pages.items);
+                try self.restoreSlotSnapshot(slot, match.snapshot.?);
+                sess.kv_pos = match.matched_tokens;
+            } else {
+                try self.clearSlotStateAsync(slot);
+                sess.kv_pos = 0;
+            }
+
+            // Prefill remaining tokens `[sess.kv_pos .. prompt_tokens.len)` into `slot`.
+            try self.prefillSessionToEnd(&sess, slot);
+            sess.resident_slot = slot;
+            self.slot_session[slot] = id;
+
+            try self.sessions.append(self.gpa, sess);
+            return self.buildSessionInfo(&self.sessions.items[self.sessions.items.len - 1]);
+        }
+
+        /// **Free Agent Fork (`~75 us` VRAM CoW, 0 bytes KV duplicated)**:
+        /// Retains all physical KV & `idx_k` pages of `parent_id` (0-copy CoW) and
+        /// clones the `~62.5 MiB` recurrent state via async D2D VRAM copy into a
+        /// free slot (or clones/captures a host-RAM snapshot when all VRAM slots
+        /// are occupied, enabling `> max_slots` forked children).
+        pub fn forkSession(self: *Self, parent_id: SessionId) Error!ForkResult {
+            const t0 = std.Io.Timestamp.now(self.io, .awake);
+            const pidx = self.findSessionIndex(parent_id) orelse return error.SessionNotFound;
+            if (self.sessions.items[pidx].busy) return error.SessionBusy;
+            if (self.solo_mtp_req != null) try self.exitSoloMtp();
+
+            const child_id = self.next_session_id;
+            self.next_session_id += 1;
+
+            var child: Session = .{
+                .id = child_id,
+                .parent_id = parent_id,
+                .kv_pos = self.sessions.items[pidx].kv_pos,
+            };
+            errdefer child.deinit(self.gpa, &self.pool);
+
+            try child.tokens.appendSlice(self.gpa, self.sessions.items[pidx].tokens.items);
+            try child.pages.ensureTotalCapacity(self.gpa, self.sessions.items[pidx].pages.items.len);
+            for (self.sessions.items[pidx].pages.items) |phys_p| {
+                self.pool.retain(phys_p);
+                child.pages.appendAssumeCapacity(phys_p);
+            }
+
+            var in_vram = false;
+            const parent_slot = self.sessions.items[pidx].resident_slot;
+            if (parent_slot) |pslot| {
+                if (self.findStrictlyFreeSlot()) |cslot| {
+                    // Fast path: 0-copy KV + ~75 us async VRAM-to-VRAM D2D recurrent clone!
+                    try self.copySlotStateAsync(pslot, cslot);
+                    if (child.pages.items.len > 0) {
+                        try self.uploadPageTable(cslot, 0, child.pages.items);
+                    }
+                    try self.main_gpu.wait();
+                    child.resident_slot = cslot;
+                    self.slot_session[cslot] = child_id;
+                    in_vram = true;
+                } else {
+                    // > max_slots concurrent forks: park child's recurrent state in host RAM.
+                    child.snapshot = try self.saveSlotSnapshot(pslot);
+                }
+            } else if (self.sessions.items[pidx].snapshot) |*psnap| {
+                child.snapshot = try psnap.clone(self.gpa);
+            }
+
+            try self.sessions.append(self.gpa, child);
+            const info = self.buildSessionInfo(&self.sessions.items[self.sessions.items.len - 1]);
+            const fork_us = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e3;
+            return .{
+                .id = child_id,
+                .parent_id = parent_id,
+                .token_count = info.token_count,
+                .shared_pages = info.shared_pages,
+                .private_pages = info.private_pages,
+                .fork_us = fork_us,
+                .in_vram = in_vram,
+            };
+        }
+
+        /// **100 % Exact Branch Merge (Longest-Branch CoW + Fast Delta Replay)**:
+        /// Picks the longest branch in `branch_ids` as the base via free CoW fork
+        /// (zero recompute of the shared prefix), then appends and replays ONLY the
+        /// divergent delta tokens of every other branch (separated by `separator_tokens`)
+        /// via batched chunked prefill. Result is 100 % bit-exact against a cold
+        /// sequential prefill of the concatenated branches.
+        pub fn mergeSessions(
+            self: *Self,
+            branch_ids: []const SessionId,
+            separator_tokens: []const u32,
+        ) Error!MergeResult {
+            if (branch_ids.len == 0) return error.EmptyMerge;
+            const t0 = std.Io.Timestamp.now(self.io, .awake);
+
+            // Validate all branches and select the longest one as the CoW base.
+            var base_pos: usize = 0;
+            var base_kv: usize = 0;
+            var base_len: usize = 0;
+            for (branch_ids, 0..) |bid, i| {
+                const sidx = self.findSessionIndex(bid) orelse return error.SessionNotFound;
+                const s = &self.sessions.items[sidx];
+                if (s.busy) return error.SessionBusy;
+                if (i == 0 or s.kv_pos > base_kv or (s.kv_pos == base_kv and s.tokens.items.len > base_len)) {
+                    base_pos = i;
+                    base_kv = s.kv_pos;
+                    base_len = s.tokens.items.len;
+                }
+            }
+
+            const base_id = branch_ids[base_pos];
+            const fork_res = try self.forkSession(base_id);
+            const merged_id = fork_res.id;
+            errdefer self.deleteSession(merged_id) catch {};
+
+            // Collect divergent delta tokens from all non-base branches.
+            const base_idx = self.findSessionIndex(base_id).?;
+            const base_toks = self.sessions.items[base_idx].tokens.items;
+            var delta: std.ArrayListUnmanaged(u32) = .empty;
+            defer delta.deinit(self.gpa);
+
+            for (branch_ids, 0..) |bid, i| {
+                if (i == base_pos) continue;
+                const oidx = self.findSessionIndex(bid).?;
+                const other_toks = self.sessions.items[oidx].tokens.items;
+                const lcp = longestCommonPrefix(base_toks, other_toks);
+                if (lcp < other_toks.len) {
+                    if (separator_tokens.len > 0) try delta.appendSlice(self.gpa, separator_tokens);
+                    try delta.appendSlice(self.gpa, other_toks[lcp..]);
+                }
+            }
+
+            const midx = self.findSessionIndex(merged_id).?;
+            const merged = &self.sessions.items[midx];
+            const reused_tokens = merged.kv_pos;
+            if (delta.items.len > 0) {
+                if (merged.tokens.items.len + delta.items.len >= main_model.limits.max_ctx) {
+                    return error.ContextExceeded;
+                }
+                try merged.tokens.appendSlice(self.gpa, delta.items);
+            }
+
+            const replayed_tokens = merged.tokens.items.len - merged.kv_pos;
+            if (replayed_tokens > 0) {
+                // Ensure the merged session has a VRAM slot for delta replay.
+                const slot = if (merged.resident_slot) |s| s else blk: {
+                    const s = (try self.acquireSlotForIdle()) orelse return error.SessionBusy;
+                    if (merged.snapshot) |*snap| {
+                        try self.restoreSlotSnapshot(s, snap);
+                        snap.deinit(self.gpa);
+                        merged.snapshot = null;
+                    } else {
+                        try self.clearSlotStateAsync(s);
+                    }
+                    if (merged.pages.items.len > 0) {
+                        try self.uploadPageTable(s, 0, merged.pages.items);
+                    }
+                    merged.resident_slot = s;
+                    self.slot_session[s] = merged_id;
+                    break :blk s;
+                };
+                try self.prefillSessionToEnd(merged, slot);
+            }
+
+            const merge_ms = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
+            return .{
+                .id = merged_id,
+                .base_session_id = base_id,
+                .token_count = merged.tokens.items.len,
+                .reused_tokens = reused_tokens,
+                .replayed_tokens = replayed_tokens,
+                .merge_ms = merge_ms,
+            };
+        }
+
+        /// Submits a generation request continuing directly from persistent session
+        /// `session_id` (plus optional `delta_tokens`), reusing all retained CoW KV
+        /// pages and warm VRAM slot with 0 ms restore. When the request finishes,
+        /// the session is updated with all newly generated tokens and pages.
+        pub fn submitOnSession(
+            self: *Self,
+            session_id: SessionId,
+            delta_tokens: []const u32,
+            opts: session.GenerateOptions,
+            sink: ?session.DeltaSink,
+        ) Error!RequestId {
+            const sidx = self.findSessionIndex(session_id) orelse return error.SessionNotFound;
+            const sess = &self.sessions.items[sidx];
+            if (sess.busy) return error.SessionBusy;
+            if (sess.tokens.items.len + delta_tokens.len == 0) return error.EmptyPrompt;
+            if (sess.tokens.items.len + delta_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
+
+            // If the session already prefilled every token and no delta was provided,
+            // we cannot re-decode a token already committed into GDN state.
+            const total_prompt = sess.tokens.items.len + delta_tokens.len;
+            if (sess.kv_pos >= total_prompt) return error.EmptyPrompt;
+
+            const id = self.next_req_id;
+            self.next_req_id += 1;
+
+            var tokens: std.ArrayListUnmanaged(u32) = .empty;
+            errdefer tokens.deinit(self.gpa);
+            try tokens.ensureTotalCapacity(self.gpa, total_prompt + @min(opts.max_tokens, 256));
+            tokens.appendSliceAssumeCapacity(sess.tokens.items);
+            tokens.appendSliceAssumeCapacity(delta_tokens);
+
+            var pages: std.ArrayListUnmanaged(u32) = .empty;
+            errdefer {
+                for (pages.items) |p| self.pool.release(p);
+                pages.deinit(self.gpa);
+            }
+            try pages.ensureTotalCapacity(self.gpa, sess.pages.items.len);
+            for (sess.pages.items) |p| {
+                self.pool.retain(p);
+                pages.appendAssumeCapacity(p);
+            }
+
+            const now = std.Io.Timestamp.now(self.io, .awake);
+            const seed: u64 = if (opts.sampling.seed != 0)
+                opts.sampling.seed
+            else
+                @as(u64, @truncate(@as(u96, @bitCast(now.toNanoseconds())))) ^ (id *% 0x9e3779b97f4a7c15);
+
+            var stats: session.GenerateStats = .{
+                .prompt_tokens = @intCast(total_prompt),
+                .cached_tokens = @intCast(sess.kv_pos),
+            };
+            if (opts.max_tokens == 0) stats.finish_reason = .length;
+
+            var assigned_slot: ?u32 = null;
+            var uploaded_pages: usize = 0;
+            var swapped_snap: ?page_cache.RecurrentSnapshot = null;
+            var initial_status: RequestStatus = .queued;
+
+            if (opts.max_tokens == 0) {
+                initial_status = .finished;
+            } else if (sess.resident_slot) |slot| {
+                // Take over the session's warm VRAM slot directly (0 ms restore!).
+                self.slot_session[slot] = null;
+                sess.resident_slot = null;
+                self.slot_owner[slot] = id;
+                assigned_slot = slot;
+                uploaded_pages = pages.items.len;
+                if (sess.kv_pos == total_prompt - 1) {
+                    initial_status = .decoding;
+                } else {
+                    initial_status = .prefilling;
+                }
+            } else if (sess.snapshot) |*snap| {
+                swapped_snap = try snap.clone(self.gpa);
+                initial_status = .swapped;
+            }
+
+            const pending_tok: u32 = if (initial_status == .decoding) tokens.items[total_prompt - 1] else 0;
+            if (opts.max_tokens > 0) sess.busy = true;
+
+            try self.requests.append(self.gpa, .{
+                .id = id,
+                .status = initial_status,
+                .opts = opts,
+                .sink = sink,
+                .tokens = tokens,
+                .prompt_len = total_prompt,
+                .pos = sess.kv_pos,
+                .pending_token = pending_tok,
+                .slot = assigned_slot,
+                .pages = pages,
+                .uploaded_pages = uploaded_pages,
+                .last_checkpoint_pos = (sess.kv_pos / page_size) * page_size,
+                .swapped_snap = swapped_snap,
+                .session_id = session_id,
+                .samp = sampler.Sampler.init(seed),
+                .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
+                .in_thinking = (opts.reasoning_effort != .off),
+                .t_submit = now,
+                .stats = stats,
+            });
+            return id;
+        }
+
+        /// Deletes a persistent session, immediately releasing its VRAM slot,
+        /// host-RAM snapshot, and all unshared physical KV pages.
+        pub fn deleteSession(self: *Self, session_id: SessionId) Error!void {
+            const sidx = self.findSessionIndex(session_id) orelse return error.SessionNotFound;
+            if (self.sessions.items[sidx].busy) return error.SessionBusy;
+            if (self.sessions.items[sidx].resident_slot) |slot| {
+                if (self.slot_session[slot] == session_id) self.slot_session[slot] = null;
+                self.sessions.items[sidx].resident_slot = null;
+            }
+            self.sessions.items[sidx].deinit(self.gpa, &self.pool);
+            _ = self.sessions.orderedRemove(sidx);
+        }
+
+        /// Returns a read-only snapshot of all persistent sessions (caller frees slice).
+        pub fn listSessions(self: *const Self, gpa: Allocator) Allocator.Error![]SessionInfo {
+            const out = try gpa.alloc(SessionInfo, self.sessions.items.len);
+            for (self.sessions.items, 0..) |*s, i| {
+                out[i] = self.buildSessionInfo(s);
+            }
+            return out;
+        }
+
+        /// Returns metadata for a single persistent session, or `null` if unknown.
+        pub fn sessionInfo(self: *const Self, session_id: SessionId) ?SessionInfo {
+            const sidx = self.findSessionIndex(session_id) orelse return null;
+            return self.buildSessionInfo(&self.sessions.items[sidx]);
+        }
+
+        /// Returns the exact token history of persistent session `session_id`, or `null`.
+        pub fn sessionTokens(self: *const Self, session_id: SessionId) ?[]const u32 {
+            const sidx = self.findSessionIndex(session_id) orelse return null;
+            return self.sessions.items[sidx].tokens.items;
+        }
+
+        fn buildSessionInfo(self: *const Self, s: *const Session) SessionInfo {
+            var shared: usize = 0;
+            var private: usize = 0;
+            for (s.pages.items) |p| {
+                if (self.pool.refCount(p) > 1) shared += 1 else private += 1;
+            }
+            return .{
+                .id = s.id,
+                .parent_id = s.parent_id,
+                .token_count = s.tokens.items.len,
+                .kv_pos = s.kv_pos,
+                .total_pages = s.pages.items.len,
+                .shared_pages = shared,
+                .private_pages = private,
+                .resident_slot = s.resident_slot,
+                .busy = s.busy,
+            };
+        }
+
+        fn findSessionIndex(self: *const Self, id: SessionId) ?usize {
+            for (self.sessions.items, 0..) |*s, i| {
+                if (s.id == id) return i;
+            }
+            return null;
+        }
+
+        fn hasResidentIdleSession(self: *const Self) bool {
+            for (self.slot_session) |sid| {
+                if (sid != null) return true;
+            }
+            return false;
+        }
+
+        fn findStrictlyFreeSlot(self: *const Self) ?u32 {
+            for (0..max_slots) |i| {
+                if (self.slot_owner[i] == null and self.slot_session[i] == null) return @intCast(i);
+            }
+            return null;
+        }
+
+        /// Acquires a VRAM slot, parking an idle resident session to host RAM if needed.
+        fn acquireSlotForIdle(self: *Self) Error!?u32 {
+            if (self.findStrictlyFreeSlot()) |s| return s;
+            for (0..max_slots) |i| {
+                if (self.slot_owner[i] == null and self.slot_session[i] != null) {
+                    const sid = self.slot_session[i].?;
+                    try self.parkSessionSlot(sid);
+                    return @intCast(i);
+                }
+            }
+            return null;
+        }
+
+        fn parkSessionSlot(self: *Self, session_id: SessionId) Error!void {
+            const sidx = self.findSessionIndex(session_id) orelse return;
+            const sess = &self.sessions.items[sidx];
+            const slot = sess.resident_slot orelse return;
+            if (sess.kv_pos > 0) {
+                const snap = try self.saveSlotSnapshot(slot);
+                if (sess.snapshot) |*old| old.deinit(self.gpa);
+                sess.snapshot = snap;
+            }
             self.slot_session[slot] = null;
             sess.resident_slot = null;
-            self.slot_owner[slot] = id;
-            assigned_slot = slot;
-            uploaded_pages = pages.items.len;
-            if (sess.kv_pos == total_prompt - 1) {
-                initial_status = .decoding;
-            } else {
-                initial_status = .prefilling;
+        }
+
+        fn ensureSessionWritablePages(
+            self: *Self,
+            sess: *Session,
+            slot: u32,
+            write_first: usize,
+            last_logical_page: usize,
+            uploaded_pages: *usize,
+        ) Error!void {
+            const need_len = last_logical_page + 1;
+            if (need_len > main_layout.max_pages) return error.ContextExceeded;
+            var dirty_from: usize = uploaded_pages.*;
+
+            while (sess.pages.items.len < need_len) {
+                const p = try self.allocPageOrEvict();
+                try sess.pages.append(self.gpa, p);
             }
-        } else if (sess.snapshot) |*snap| {
-            swapped_snap = try snap.clone(self.gpa);
-            initial_status = .swapped;
-        }
 
-        const pending_tok: u32 = if (initial_status == .decoding) tokens.items[total_prompt - 1] else 0;
-        if (opts.max_tokens > 0) sess.busy = true;
-
-        try self.requests.append(self.gpa, .{
-            .id = id,
-            .status = initial_status,
-            .opts = opts,
-            .sink = sink,
-            .tokens = tokens,
-            .prompt_len = total_prompt,
-            .pos = sess.kv_pos,
-            .pending_token = pending_tok,
-            .slot = assigned_slot,
-            .pages = pages,
-            .uploaded_pages = uploaded_pages,
-            .last_checkpoint_pos = (sess.kv_pos / page_size) * page_size,
-            .swapped_snap = swapped_snap,
-            .session_id = session_id,
-            .samp = sampler.Sampler.init(seed),
-            .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
-            .in_thinking = (opts.reasoning_effort != .off),
-            .t_submit = now,
-            .stats = stats,
-        });
-        return id;
-    }
-
-    /// Deletes a persistent session, immediately releasing its VRAM slot,
-    /// host-RAM snapshot, and all unshared physical KV pages.
-    pub fn deleteSession(self: *ContinuousScheduler, session_id: SessionId) Error!void {
-        const sidx = self.findSessionIndex(session_id) orelse return error.SessionNotFound;
-        if (self.sessions.items[sidx].busy) return error.SessionBusy;
-        if (self.sessions.items[sidx].resident_slot) |slot| {
-            if (self.slot_session[slot] == session_id) self.slot_session[slot] = null;
-            self.sessions.items[sidx].resident_slot = null;
-        }
-        self.sessions.items[sidx].deinit(self.gpa, &self.pool);
-        _ = self.sessions.orderedRemove(sidx);
-    }
-
-    /// Returns a read-only snapshot of all persistent sessions (caller frees slice).
-    pub fn listSessions(self: *const ContinuousScheduler, gpa: Allocator) Allocator.Error![]SessionInfo {
-        const out = try gpa.alloc(SessionInfo, self.sessions.items.len);
-        for (self.sessions.items, 0..) |*s, i| {
-            out[i] = self.buildSessionInfo(s);
-        }
-        return out;
-    }
-
-    /// Returns metadata for a single persistent session, or `null` if unknown.
-    pub fn sessionInfo(self: *const ContinuousScheduler, session_id: SessionId) ?SessionInfo {
-        const sidx = self.findSessionIndex(session_id) orelse return null;
-        return self.buildSessionInfo(&self.sessions.items[sidx]);
-    }
-
-    /// Returns the exact token history of persistent session `session_id`, or `null`.
-    pub fn sessionTokens(self: *const ContinuousScheduler, session_id: SessionId) ?[]const u32 {
-        const sidx = self.findSessionIndex(session_id) orelse return null;
-        return self.sessions.items[sidx].tokens.items;
-    }
-
-    fn buildSessionInfo(self: *const ContinuousScheduler, s: *const Session) SessionInfo {
-        var shared: usize = 0;
-        var private: usize = 0;
-        for (s.pages.items) |p| {
-            if (self.pool.refCount(p) > 1) shared += 1 else private += 1;
-        }
-        return .{
-            .id = s.id,
-            .parent_id = s.parent_id,
-            .token_count = s.tokens.items.len,
-            .kv_pos = s.kv_pos,
-            .total_pages = s.pages.items.len,
-            .shared_pages = shared,
-            .private_pages = private,
-            .resident_slot = s.resident_slot,
-            .busy = s.busy,
-        };
-    }
-
-    fn findSessionIndex(self: *const ContinuousScheduler, id: SessionId) ?usize {
-        for (self.sessions.items, 0..) |*s, i| {
-            if (s.id == id) return i;
-        }
-        return null;
-    }
-
-    fn hasResidentIdleSession(self: *const ContinuousScheduler) bool {
-        for (self.slot_session) |sid| {
-            if (sid != null) return true;
-        }
-        return false;
-    }
-
-    fn findStrictlyFreeSlot(self: *const ContinuousScheduler) ?u32 {
-        for (0..max_slots) |i| {
-            if (self.slot_owner[i] == null and self.slot_session[i] == null) return @intCast(i);
-        }
-        return null;
-    }
-
-    /// Acquires a VRAM slot, parking an idle resident session to host RAM if needed.
-    fn acquireSlotForIdle(self: *ContinuousScheduler) Error!?u32 {
-        if (self.findStrictlyFreeSlot()) |s| return s;
-        for (0..max_slots) |i| {
-            if (self.slot_owner[i] == null and self.slot_session[i] != null) {
-                const sid = self.slot_session[i].?;
-                try self.parkSessionSlot(sid);
-                return @intCast(i);
+            const cow_start = @min(write_first, sess.pages.items.len);
+            for (cow_start..need_len) |lp| {
+                const cur_phys = sess.pages.items[lp];
+                if (self.pool.isShared(cur_phys)) {
+                    const new_phys = try self.allocPageOrEvict();
+                    try self.copyPhysicalPageAsync(cur_phys, new_phys);
+                    self.pool.release(cur_phys);
+                    sess.pages.items[lp] = new_phys;
+                    if (lp < dirty_from) dirty_from = lp;
+                }
             }
-        }
-        return null;
-    }
 
-    fn parkSessionSlot(self: *ContinuousScheduler, session_id: SessionId) Error!void {
-        const sidx = self.findSessionIndex(session_id) orelse return;
-        const sess = &self.sessions.items[sidx];
-        const slot = sess.resident_slot orelse return;
-        if (sess.kv_pos > 0) {
-            const snap = try self.saveSlotSnapshot(slot);
-            if (sess.snapshot) |*old| old.deinit(self.gpa);
-            sess.snapshot = snap;
-        }
-        self.slot_session[slot] = null;
-        sess.resident_slot = null;
-    }
-
-    fn ensureSessionWritablePages(
-        self: *ContinuousScheduler,
-        sess: *Session,
-        slot: u32,
-        write_first: usize,
-        last_logical_page: usize,
-        uploaded_pages: *usize,
-    ) Error!void {
-        const need_len = last_logical_page + 1;
-        if (need_len > main_layout.max_pages) return error.ContextExceeded;
-        var dirty_from: usize = uploaded_pages.*;
-
-        while (sess.pages.items.len < need_len) {
-            const p = try self.allocPageOrEvict();
-            try sess.pages.append(self.gpa, p);
-        }
-
-        const cow_start = @min(write_first, sess.pages.items.len);
-        for (cow_start..need_len) |lp| {
-            const cur_phys = sess.pages.items[lp];
-            if (self.pool.isShared(cur_phys)) {
-                const new_phys = try self.allocPageOrEvict();
-                try self.copyPhysicalPageAsync(cur_phys, new_phys);
-                self.pool.release(cur_phys);
-                sess.pages.items[lp] = new_phys;
-                if (lp < dirty_from) dirty_from = lp;
+            if (dirty_from < sess.pages.items.len) {
+                try self.uploadPageTable(slot, @intCast(dirty_from), sess.pages.items[dirty_from..]);
+                uploaded_pages.* = sess.pages.items.len;
+            }
+            if (self.pool.takeHotFlushNeeded()) {
+                try self.clearKvHotMetaAsync();
             }
         }
 
-        if (dirty_from < sess.pages.items.len) {
-            try self.uploadPageTable(slot, @intCast(dirty_from), sess.pages.items[dirty_from..]);
-            uploaded_pages.* = sess.pages.items.len;
-        }
-        if (self.pool.takeHotFlushNeeded()) {
-            try self.clearKvHotMetaAsync();
-        }
-    }
+        fn prefillSessionToEnd(self: *Self, sess: *Session, slot: u32) Error!void {
+            var uploaded_pages: usize = sess.pages.items.len;
+            const target = sess.tokens.items.len;
+            while (sess.kv_pos < target) {
+                const remaining = target - sess.kv_pos;
+                const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
+                const chunk = @min(max_c, remaining);
 
-    fn prefillSessionToEnd(self: *ContinuousScheduler, sess: *Session, slot: u32) Error!void {
-        var uploaded_pages: usize = sess.pages.items.len;
-        const target = sess.tokens.items.len;
-        while (sess.kv_pos < target) {
-            const remaining = target - sess.kv_pos;
+                const first_lp = sess.kv_pos >> page_shift;
+                const last_lp = (sess.kv_pos + chunk - 1) >> page_shift;
+                try self.ensureSessionWritablePages(sess, slot, first_lp, last_lp, &uploaded_pages);
+
+                for (0..chunk) |i| {
+                    self.tok_batch[i] = sess.tokens.items[sess.kv_pos + i];
+                    if (comptime Spec.has_ple) {
+                        const pv = try self.ple.gather(self.io, sess.tokens.items, sess.kv_pos + i);
+                        @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
+                    }
+                }
+
+                if (self.prefill_gpu) |*p| {
+                    try self.main_gpu.wait();
+                    const slot_arr = [_]u32{slot};
+                    try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
+                    try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
+                    try p.setPositionAsync(@intCast(sess.kv_pos));
+                    try p.setRowsAsync(@intCast(chunk));
+                    try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
+                    if (comptime Spec.has_ple) try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
+                    const use_graph = (chunk == prefill_rows) or
+                        (prefill_half > 0 and chunk == prefill_half) or
+                        (prefill_quarter > 0 and chunk == prefill_quarter);
+                    try p.enqueue(if (use_graph) .ops_graph else .ops);
+                    try p.wait();
+                } else {
+                    const pos_arr = [_]u32{@intCast(sess.kv_pos)};
+                    const slot_arr = [_]u32{slot};
+                    try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
+                    try self.main_gpu.setRowsAsync(1);
+                    try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
+                    if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
+                    try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&pos_arr));
+                    try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
+                    try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
+                    try self.main_gpu.run(.phases_graph);
+                }
+                sess.kv_pos += chunk;
+            }
+        }
+
+        // ---- Admission & Slot Management ----------------------------------------
+
+        fn findFreeSlot(self: *Self) Error!?u32 {
+            return self.acquireSlotForIdle();
+        }
+
+        fn admitPending(self: *Self) Error!void {
+            // Priority 1: resume swapped requests into free slots.
+            for (self.requests.items) |*req| {
+                if (req.status != .swapped) continue;
+                const slot = (try self.findFreeSlot()) orelse return;
+                if (self.solo_mtp_req != null) try self.exitSoloMtp();
+
+                self.slot_owner[slot] = req.id;
+                req.slot = slot;
+                if (req.swapped_snap) |*snap| {
+                    try self.restoreSlotSnapshot(slot, snap);
+                    snap.deinit(self.gpa);
+                    req.swapped_snap = null;
+                }
+                if (req.pages.items.len > 0) {
+                    try self.uploadPageTable(slot, 0, req.pages.items);
+                    req.uploaded_pages = req.pages.items.len;
+                }
+                if (req.pos < req.prompt_len - 1) {
+                    req.status = .prefilling;
+                } else {
+                    if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
+                    req.status = .decoding;
+                }
+            }
+
+            // Priority 2: admit queued requests, matching shared CoW prefix pages from RadixPageCache.
+            for (self.requests.items) |*req| {
+                if (req.status != .queued) continue;
+                const slot = (try self.findFreeSlot()) orelse return;
+                if (self.solo_mtp_req != null) try self.exitSoloMtp();
+
+                self.slot_owner[slot] = req.id;
+                req.slot = slot;
+
+                const match = self.radix.matchPrefix(req.tokens.items[0..req.prompt_len], self.match_pages_scratch);
+                if (match.matched_pages > 0 and match.snapshot != null) {
+                    try req.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
+                    for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
+                        self.pool.retain(phys_p);
+                        req.pages.appendAssumeCapacity(phys_p);
+                    }
+                    try self.uploadPageTable(slot, 0, req.pages.items);
+                    req.uploaded_pages = req.pages.items.len;
+                    try self.restoreSlotSnapshot(slot, match.snapshot.?);
+                    req.pos = match.matched_tokens;
+                    req.last_checkpoint_pos = match.matched_tokens;
+                    req.stats.cached_tokens = @intCast(match.matched_tokens);
+                } else {
+                    try self.clearSlotStateAsync(slot);
+                    req.pos = 0;
+                    req.last_checkpoint_pos = 0;
+                }
+
+                if (req.pos < req.prompt_len - 1) {
+                    req.status = .prefilling;
+                } else {
+                    if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
+                    req.status = .decoding;
+                }
+            }
+        }
+
+        // ---- Page Allocation & Copy-on-Write ------------------------------------
+
+        fn allocPageOrEvict(self: *Self) Error!u32 {
+            if (self.pool.alloc()) |p| return p;
+            while (self.radix.evictOneLeaf(&self.pool)) {
+                if (self.pool.alloc()) |p| return p;
+            }
+            return error.OutOfPages;
+        }
+
+        /// Ensures logical pages `0 .. last_logical_page` exist in `req.pages`, and
+        /// that pages `write_first .. last_logical_page` are exclusively owned
+        /// (`ref_count == 1`, performing Copy-on-Write if a tail page is shared).
+        fn ensureWritablePages(
+            self: *Self,
+            req: *Request,
+            write_first: usize,
+            last_logical_page: usize,
+        ) Error!void {
+            const need_len = last_logical_page + 1;
+            if (need_len > main_layout.max_pages) return error.ContextExceeded;
+            var dirty_from: usize = req.uploaded_pages;
+
+            while (req.pages.items.len < need_len) {
+                const p = try self.allocPageOrEvict();
+                try req.pages.append(self.gpa, p);
+            }
+
+            // Copy-on-Write if any page we are about to write is shared with another owner.
+            const cow_start = @min(write_first, req.pages.items.len);
+            for (cow_start..need_len) |lp| {
+                const cur_phys = req.pages.items[lp];
+                if (self.pool.isShared(cur_phys)) {
+                    const new_phys = try self.allocPageOrEvict();
+                    try self.copyPhysicalPageAsync(cur_phys, new_phys);
+                    self.pool.release(cur_phys);
+                    req.pages.items[lp] = new_phys;
+                    if (lp < dirty_from) dirty_from = lp;
+                }
+            }
+
+            if (dirty_from < req.pages.items.len) {
+                try self.uploadPageTable(req.slot.?, @intCast(dirty_from), req.pages.items[dirty_from..]);
+                req.uploaded_pages = req.pages.items.len;
+            }
+
+            if (self.pool.takeHotFlushNeeded()) {
+                try self.clearKvHotMetaAsync();
+            }
+        }
+
+        // ---- Interleaved Chunked Prefill ----------------------------------------
+
+        fn pickPrefillIndex(self: *const Self) ?usize {
+            for (self.requests.items, 0..) |*req, i| {
+                if (req.status == .prefilling) return i;
+            }
+            return null;
+        }
+
+        fn runOnePrefillChunk(self: *Self, req_idx: usize) Error!u32 {
+            const req = &self.requests.items[req_idx];
+            const slot = req.slot.?;
+            const prefill_end = req.prompt_len - 1;
+            if (req.pos >= prefill_end) {
+                req.pending_token = req.tokens.items[prefill_end];
+                req.status = .decoding;
+                return 0;
+            }
+
+            const remaining = prefill_end - req.pos;
             const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
-            const chunk = @min(max_c, remaining);
+            var chunk = @min(max_c, remaining);
 
-            const first_lp = sess.kv_pos >> page_shift;
-            const last_lp = (sess.kv_pos + chunk - 1) >> page_shift;
-            try self.ensureSessionWritablePages(sess, slot, first_lp, last_lp, &uploaded_pages);
+            // Land cleanly on the prompt's deepest 64-token page boundary so we can
+            // insert an exact RecurrentSnapshot into RadixPageCache for sibling clients.
+            const deepest_page_tok = (prefill_end / page_size) * page_size;
+            if (deepest_page_tok > req.pos and req.pos + chunk > deepest_page_tok) {
+                chunk = deepest_page_tok - req.pos;
+            }
+
+            const first_lp = req.pos >> page_shift;
+            const last_lp = (req.pos + chunk - 1) >> page_shift;
+            try self.ensureWritablePages(req, first_lp, last_lp);
 
             for (0..chunk) |i| {
-                self.tok_batch[i] = sess.tokens.items[sess.kv_pos + i];
-                const pv = try self.ple.gather(self.io, sess.tokens.items, sess.kv_pos + i);
-                @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
+                self.tok_batch[i] = req.tokens.items[req.pos + i];
+                if (comptime Spec.has_ple) {
+                    const pv = try self.ple.gather(self.io, req.tokens.items[0..req.prompt_len], req.pos + i);
+                    @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
+                }
             }
 
             if (self.prefill_gpu) |*p| {
+                // Ensure page-table / slot-clear / hot-meta writes on `main_gpu.stream` are visible.
                 try self.main_gpu.wait();
                 const slot_arr = [_]u32{slot};
                 try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
                 try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
-                try p.setPositionAsync(@intCast(sess.kv_pos));
+                try p.setPositionAsync(@intCast(req.pos));
                 try p.setRowsAsync(@intCast(chunk));
                 try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
-                try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
+                if (comptime Spec.has_ple) try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
                 const use_graph = (chunk == prefill_rows) or
                     (prefill_half > 0 and chunk == prefill_half) or
                     (prefill_quarter > 0 and chunk == prefill_quarter);
                 try p.enqueue(if (use_graph) .ops_graph else .ops);
                 try p.wait();
             } else {
-                const pos_arr = [_]u32{@intCast(sess.kv_pos)};
+                // 1-token fallback on `main_gpu` when no companion prefill engine was provided.
+                const pos_arr = [_]u32{@intCast(req.pos)};
                 const slot_arr = [_]u32{slot};
                 try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
                 try self.main_gpu.setRowsAsync(1);
                 try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
-                try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
+                if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
                 try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&pos_arr));
                 try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.run(.phases_graph);
             }
-            sess.kv_pos += chunk;
-        }
-    }
 
-    // ---- Admission & Slot Management ----------------------------------------
+            req.pos += chunk;
 
-    fn findFreeSlot(self: *ContinuousScheduler) Error!?u32 {
-        return self.acquireSlotForIdle();
-    }
-
-    fn admitPending(self: *ContinuousScheduler) Error!void {
-        // Priority 1: resume swapped requests into free slots.
-        for (self.requests.items) |*req| {
-            if (req.status != .swapped) continue;
-            const slot = (try self.findFreeSlot()) orelse return;
-            if (self.solo_mtp_req != null) try self.exitSoloMtp();
-
-            self.slot_owner[slot] = req.id;
-            req.slot = slot;
-            if (req.swapped_snap) |*snap| {
-                try self.restoreSlotSnapshot(slot, snap);
-                snap.deinit(self.gpa);
-                req.swapped_snap = null;
-            }
-            if (req.pages.items.len > 0) {
-                try self.uploadPageTable(slot, 0, req.pages.items);
-                req.uploaded_pages = req.pages.items.len;
-            }
-            if (req.pos < req.prompt_len - 1) {
-                req.status = .prefilling;
-            } else {
-                if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
-                req.status = .decoding;
-            }
-        }
-
-        // Priority 2: admit queued requests, matching shared CoW prefix pages from RadixPageCache.
-        for (self.requests.items) |*req| {
-            if (req.status != .queued) continue;
-            const slot = (try self.findFreeSlot()) orelse return;
-            if (self.solo_mtp_req != null) try self.exitSoloMtp();
-
-            self.slot_owner[slot] = req.id;
-            req.slot = slot;
-
-            const match = self.radix.matchPrefix(req.tokens.items[0..req.prompt_len], self.match_pages_scratch);
-            if (match.matched_pages > 0 and match.snapshot != null) {
-                try req.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
-                for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
-                    self.pool.retain(phys_p);
-                    req.pages.appendAssumeCapacity(phys_p);
-                }
-                try self.uploadPageTable(slot, 0, req.pages.items);
-                req.uploaded_pages = req.pages.items.len;
-                try self.restoreSlotSnapshot(slot, match.snapshot.?);
-                req.pos = match.matched_tokens;
-                req.last_checkpoint_pos = match.matched_tokens;
-                req.stats.cached_tokens = @intCast(match.matched_tokens);
-            } else {
-                try self.clearSlotStateAsync(slot);
-                req.pos = 0;
-                req.last_checkpoint_pos = 0;
-            }
-
-            if (req.pos < req.prompt_len - 1) {
-                req.status = .prefilling;
-            } else {
-                if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
-                req.status = .decoding;
-            }
-        }
-    }
-
-    // ---- Page Allocation & Copy-on-Write ------------------------------------
-
-    fn allocPageOrEvict(self: *ContinuousScheduler) Error!u32 {
-        if (self.pool.alloc()) |p| return p;
-        while (self.radix.evictOneLeaf(&self.pool)) {
-            if (self.pool.alloc()) |p| return p;
-        }
-        return error.OutOfPages;
-    }
-
-    /// Ensures logical pages `0 .. last_logical_page` exist in `req.pages`, and
-    /// that pages `write_first .. last_logical_page` are exclusively owned
-    /// (`ref_count == 1`, performing Copy-on-Write if a tail page is shared).
-    fn ensureWritablePages(
-        self: *ContinuousScheduler,
-        req: *Request,
-        write_first: usize,
-        last_logical_page: usize,
-    ) Error!void {
-        const need_len = last_logical_page + 1;
-        if (need_len > main_layout.max_pages) return error.ContextExceeded;
-        var dirty_from: usize = req.uploaded_pages;
-
-        while (req.pages.items.len < need_len) {
-            const p = try self.allocPageOrEvict();
-            try req.pages.append(self.gpa, p);
-        }
-
-        // Copy-on-Write if any page we are about to write is shared with another owner.
-        const cow_start = @min(write_first, req.pages.items.len);
-        for (cow_start..need_len) |lp| {
-            const cur_phys = req.pages.items[lp];
-            if (self.pool.isShared(cur_phys)) {
-                const new_phys = try self.allocPageOrEvict();
-                try self.copyPhysicalPageAsync(cur_phys, new_phys);
-                self.pool.release(cur_phys);
-                req.pages.items[lp] = new_phys;
-                if (lp < dirty_from) dirty_from = lp;
-            }
-        }
-
-        if (dirty_from < req.pages.items.len) {
-            try self.uploadPageTable(req.slot.?, @intCast(dirty_from), req.pages.items[dirty_from..]);
-            req.uploaded_pages = req.pages.items.len;
-        }
-
-        if (self.pool.takeHotFlushNeeded()) {
-            try self.clearKvHotMetaAsync();
-        }
-    }
-
-    // ---- Interleaved Chunked Prefill ----------------------------------------
-
-    fn pickPrefillIndex(self: *const ContinuousScheduler) ?usize {
-        for (self.requests.items, 0..) |*req, i| {
-            if (req.status == .prefilling) return i;
-        }
-        return null;
-    }
-
-    fn runOnePrefillChunk(self: *ContinuousScheduler, req_idx: usize) Error!u32 {
-        const req = &self.requests.items[req_idx];
-        const slot = req.slot.?;
-        const prefill_end = req.prompt_len - 1;
-        if (req.pos >= prefill_end) {
-            req.pending_token = req.tokens.items[prefill_end];
-            req.status = .decoding;
-            return 0;
-        }
-
-        const remaining = prefill_end - req.pos;
-        const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
-        var chunk = @min(max_c, remaining);
-
-        // Land cleanly on the prompt's deepest 64-token page boundary so we can
-        // insert an exact RecurrentSnapshot into RadixPageCache for sibling clients.
-        const deepest_page_tok = (prefill_end / page_size) * page_size;
-        if (deepest_page_tok > req.pos and req.pos + chunk > deepest_page_tok) {
-            chunk = deepest_page_tok - req.pos;
-        }
-
-        const first_lp = req.pos >> page_shift;
-        const last_lp = (req.pos + chunk - 1) >> page_shift;
-        try self.ensureWritablePages(req, first_lp, last_lp);
-
-        for (0..chunk) |i| {
-            self.tok_batch[i] = req.tokens.items[req.pos + i];
-            const pv = try self.ple.gather(self.io, req.tokens.items[0..req.prompt_len], req.pos + i);
-            @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
-        }
-
-        if (self.prefill_gpu) |*p| {
-            // Ensure page-table / slot-clear / hot-meta writes on `main_gpu.stream` are visible.
-            try self.main_gpu.wait();
-            const slot_arr = [_]u32{slot};
-            try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
-            try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
-            try p.setPositionAsync(@intCast(req.pos));
-            try p.setRowsAsync(@intCast(chunk));
-            try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
-            try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
-            const use_graph = (chunk == prefill_rows) or
-                (prefill_half > 0 and chunk == prefill_half) or
-                (prefill_quarter > 0 and chunk == prefill_quarter);
-            try p.enqueue(if (use_graph) .ops_graph else .ops);
-            try p.wait();
-        } else {
-            // 1-token fallback on `main_gpu` when no companion prefill engine was provided.
-            const pos_arr = [_]u32{@intCast(req.pos)};
-            const slot_arr = [_]u32{slot};
-            try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
-            try self.main_gpu.setRowsAsync(1);
-            try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
-            try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
-            try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&pos_arr));
-            try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
-            try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
-            try self.main_gpu.run(.phases_graph);
-        }
-
-        req.pos += chunk;
-
-        // Checkpoint full 64-token pages into RadixPageCache at the prompt's deepest page
-        // boundary (or every 1024 tokens during very long prefills).
-        if (self.radix.max_checkpoint_bytes > 0 and
-            req.pos >= page_size and
-            (req.pos % page_size) == 0 and
-            req.pos > req.last_checkpoint_pos and
-            (req.pos == deepest_page_tok or req.pos - req.last_checkpoint_pos >= 1024))
-        {
-            const snap = try self.saveSlotSnapshot(slot);
-            const n_pages = req.pos / page_size;
-            try self.radix.insertChain(&self.pool, req.tokens.items[0..req.pos], req.pages.items[0..n_pages], snap);
-            req.last_checkpoint_pos = req.pos;
-        }
-
-        if (req.pos == prefill_end) {
-            req.pending_token = req.tokens.items[prefill_end];
-            req.status = .decoding;
-        }
-        return @intCast(chunk);
-    }
-
-    // ---- Batched Multi-Client Decode ----------------------------------------
-
-    fn collectDecodeBatch(self: *ContinuousScheduler, out: *[max_rows]usize) usize {
-        const total = self.requests.items.len;
-        if (total == 0) return 0;
-        if (self.decode_cursor >= total) self.decode_cursor = 0;
-
-        var count: usize = 0;
-        for (0..total) |off| {
-            const idx = (self.decode_cursor + off) % total;
-            if (self.requests.items[idx].status == .decoding) {
-                out[count] = idx;
-                count += 1;
-                if (count == max_rows) {
-                    self.decode_cursor = (idx + 1) % total;
-                    return count;
-                }
-            }
-        }
-        self.decode_cursor = 0;
-        return count;
-    }
-
-    fn stepBatchedDecode(self: *ContinuousScheduler, batch: []const usize) Error!void {
-        const b_len: u32 = @intCast(batch.len);
-        var row_pos: [max_rows]u32 = @splat(0);
-        var row_slot: [max_rows]u32 = @splat(0);
-        var all_greedy = true;
-
-        for (batch, 0..) |req_idx, bi| {
-            const req = &self.requests.items[req_idx];
-            const lp = req.pos >> page_shift;
-            try self.ensureWritablePages(req, lp, lp);
-
-            self.tok_batch[bi] = req.pending_token;
-            row_pos[bi] = @intCast(req.pos);
-            row_slot[bi] = req.slot.?;
-            if (!req.opts.sampling.isGreedy()) all_greedy = false;
-
-            const pv = try self.ple.gather(self.io, req.tokens.items, req.pos);
-            @memcpy(self.ple_batch[bi * ple_dim ..][0..ple_dim], pv);
-        }
-
-        try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
-        try self.main_gpu.setRowsAsync(b_len);
-        try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..b_len]));
-        try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. b_len * ple_dim]));
-        try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(row_pos[0..b_len]));
-        try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
-        try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
-        try self.main_gpu.enqueue(.phases_graph);
-
-        var next_toks: [max_rows]u32 = @splat(0);
-        if (all_greedy) {
-            var top1_buf: [2 * max_rows]u32 = undefined;
-            try self.main_gpu.readInts("top1", top1_buf[0 .. 2 * b_len]);
-            for (0..b_len) |bi| next_toks[bi] = top1_buf[2 * bi];
-        } else {
-            try self.main_gpu.readRows("logits", self.logits_batch[0 .. b_len * vocab_size]);
-            for (batch, 0..) |req_idx, bi| {
-                const req = &self.requests.items[req_idx];
-                const row_logits = self.logits_batch[bi * vocab_size ..][0..vocab_size];
-                next_toks[bi] = req.samp.sample(row_logits, req.opts.sampling);
-            }
-        }
-
-        for (batch, 0..) |req_idx, bi| {
-            const req = &self.requests.items[req_idx];
-            req.pos += 1;
-            try self.commitEmittedToken(req, next_toks[bi]);
-        }
-
-        if (self.elastic_pool) |*ep| {
-            try self.main_gpu.readMoeLog(self.moe_log_buf);
-            try ep.onDecodeStep(self.moe_log_buf, max_rows, b_len, self.main_gpu.stream);
-        }
-    }
-
-    // ---- Dynamic Solo MTP Fast Path -----------------------------------------
-
-    fn enterSoloMtp(self: *ContinuousScheduler, req: *Request) Error!void {
-        if (self.solo_mtp_req == req.id) return;
-        if (self.solo_mtp_req != null) try self.exitSoloMtp();
-
-        const slot = req.slot.?;
-        const ring_slot: u32 = @intCast((req.pos + ssm_slots - 1) % ssm_slots);
-        if (slot != ring_slot) {
-            try self.copySsmStateOnlyAsync(slot, ring_slot);
-        }
-        try self.mtp_gpu.?.reset();
-        self.solo_mtp_req = req.id;
-        self.solo_mtp_pos = 0;
-        self.solo_mtp_have_h = false;
-        self.solo_mtp_pending = 0;
-        self.solo_mtp_pending_from_main = false;
-    }
-
-    fn exitSoloMtp(self: *ContinuousScheduler) Error!void {
-        const id = self.solo_mtp_req orelse return;
-        self.solo_mtp_req = null;
-        self.solo_mtp_have_h = false;
-        self.solo_mtp_pending = 0;
-        self.solo_mtp_pending_from_main = false;
-
-        const idx = self.findReqIndex(id) orelse return;
-        const req = &self.requests.items[idx];
-        const slot = req.slot orelse return;
-        const ring_slot: u32 = @intCast((req.pos + ssm_slots - 1) % ssm_slots);
-        if (slot != ring_slot) {
-            try self.copySsmStateOnlyAsync(ring_slot, slot);
-        }
-        try self.main_gpu.wait();
-    }
-
-    fn stepSoloMtp(self: *ContinuousScheduler, req_idx: usize) Error!u32 {
-        const req = &self.requests.items[req_idx];
-        try self.enterSoloMtp(req);
-
-        const slot = req.slot.?;
-        const slot_arr = [_]u32{slot};
-
-        // First solo step after entering MTP: run 1 backbone row to seed `prev_h_dev`.
-        if (!self.solo_mtp_have_h) {
-            const lp = req.pos >> page_shift;
-            try self.ensureWritablePages(req, lp, lp);
-
-            self.tok_batch[0] = req.pending_token;
-            const pv = try self.ple.gather(self.io, req.tokens.items, req.pos);
-            @memcpy(self.ple_batch[0..ple_dim], pv);
-
-            try self.main_gpu.setStepFlagsAsync(0);
-            try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
-            try self.main_gpu.setStepAsync(@intCast(req.pos), 1);
-            try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
-            try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
-            try self.main_gpu.enqueue(.phases_graph);
-
-            var next_tok: u32 = 0;
-            if (req.opts.sampling.isGreedy()) {
-                var top1: [2]u32 = undefined;
-                try self.main_gpu.readInts("top1", &top1);
-                next_tok = top1[0];
-            } else {
-                try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
-                next_tok = req.samp.sample(self.logits_batch[0..vocab_size], req.opts.sampling);
-            }
-            try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", 0), hc_row_bytes, self.main_gpu.stream);
-            try self.main_gpu.wait();
-            self.solo_mtp_have_h = true;
-
-            req.pos += 1;
-            try self.commitEmittedToken(req, next_tok);
-            return 1;
-        }
-
-        // Speculative draft + verify step (`1 + K` tokens, `K <= min(max_rows - 1, 3)`).
-        const mtp = &self.mtp_gpu.?;
-        const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
-        const rem_ctx = main_model.limits.max_ctx - req.pos - 1;
-        const max_k: u32 = @intCast(@min(@as(usize, @min(max_rows - 1, 3)), @min(rem_gen - 1, rem_ctx)));
-        if (max_k == 0) {
-            try self.exitSoloMtp();
-            const batch = [_]usize{req_idx};
-            try self.stepBatchedDecode(&batch);
-            return 1;
-        }
-
-        var pass_tokens: [max_rows]u32 = undefined;
-        pass_tokens[0] = req.pending_token;
-        var actual_k: u32 = 0;
-
-        // Draft using prompt-lookup n-gram first, then native MTP (`blk.40`).
-        const lookup_k = if (req.opts.prompt_lookup_n > 0)
-            session.lookupNgramDraft(req.tokens.items, req.pos, req.opts.prompt_lookup_n, max_k, pass_tokens[1..])
-        else
-            0;
-
-        if (lookup_k > 0) {
-            actual_k = lookup_k;
-            if (self.solo_mtp_pending_from_main) {
-                try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", self.solo_mtp_pending), hc_row_bytes, mtp.stream);
-                if (self.solo_mtp_pending >= 1) {
-                    try mtp.setPosition(self.solo_mtp_pos - self.solo_mtp_pending);
-                    try mtp.setRows(self.solo_mtp_pending);
-                    try mtp.writeRows("tokens", std.mem.sliceAsBytes(self.solo_mtp_pending_toks[0..self.solo_mtp_pending]));
-                    try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.main_gpu.registerPtr("res_hc", 0), self.solo_mtp_pending * hc_row_bytes, mtp.stream);
-                    try mtp.runGraph(self.catchup_graphs[self.solo_mtp_pending - 1].?);
-                } else {
-                    try mtp.wait();
-                }
-                self.solo_mtp_pending = 0;
-                self.solo_mtp_pending_from_main = false;
-            }
-        } else {
-            var d_in: u32 = req.pending_token;
-            var d0_toks: [max_rows]u32 = undefined;
-            for (0..max_k) |d_idx| {
-                if (d_idx == 0) {
-                    const d0_rows = self.solo_mtp_pending + 1;
-                    for (0..self.solo_mtp_pending) |pi| d0_toks[pi] = self.solo_mtp_pending_toks[pi];
-                    d0_toks[self.solo_mtp_pending] = req.pending_token;
-                    const h_src = if (self.solo_mtp_pending_from_main) self.main_gpu.registerPtr("res_hc", 0) else self.prev_h_dev;
-                    try mtp.setStepAsync(self.solo_mtp_pos - self.solo_mtp_pending, d0_rows);
-                    try mtp.writeRowsAsync("tokens", std.mem.sliceAsBytes(d0_toks[0..d0_rows]));
-                    try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, d0_rows * hc_row_bytes, mtp.stream);
-                    self.solo_mtp_pending = 0;
-                    self.solo_mtp_pending_from_main = false;
-                } else {
-                    try mtp.setStepAsync(self.solo_mtp_pos + @as(u32, @intCast(d_idx)), 1);
-                    try mtp.writeRowsAsync("tokens", std.mem.asBytes(&d_in));
-                    try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), mtp.registerPtr("res_hc", 0), hc_row_bytes, mtp.stream);
-                }
-                try mtp.enqueue(.phases_graph);
-                var mtp_top1: [2]u32 = undefined;
-                try mtp.readInts("top1", &mtp_top1);
-                const draft_tok = mtp_top1[0];
-                const margin: f32 = @bitCast(mtp_top1[1]);
-                pass_tokens[1 + d_idx] = draft_tok;
-                d_in = draft_tok;
-                actual_k += 1;
-                if (req.opts.margin_thresh) |thresh| {
-                    if (margin < thresh) break;
-                }
-            }
-        }
-
-        const verify_rows = 1 + actual_k;
-        const first_lp = req.pos >> page_shift;
-        const last_lp = (req.pos + verify_rows - 1) >> page_shift;
-        try self.ensureWritablePages(req, first_lp, last_lp);
-
-        // Gather PLE using a local sliding window so speculative tokens are hashed accurately.
-        var local_win: [2 + max_rows]u32 = undefined;
-        const prefix_len = @min(@as(usize, 2), req.pos);
-        for (0..prefix_len) |i| local_win[i] = req.tokens.items[req.pos - prefix_len + i];
-        for (0..verify_rows) |i| local_win[prefix_len + i] = pass_tokens[i];
-        for (0..verify_rows) |i| {
-            const pv = try self.ple.gather(self.io, local_win[0 .. prefix_len + verify_rows], prefix_len + i);
-            @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
-        }
-
-        try self.main_gpu.setStepFlagsAsync(0);
-        try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
-        try self.main_gpu.setStepAsync(@intCast(req.pos), verify_rows);
-        try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
-        try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. verify_rows * ple_dim]));
-        try self.main_gpu.enqueue(.phases_graph);
-
-        var accepted: u32 = 0;
-        var emitted: [max_rows]u32 = undefined;
-        if (req.opts.sampling.isGreedy()) {
-            var verify_top1: [2 * max_rows]u32 = undefined;
-            try self.main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
-            var i: u32 = 0;
-            while (i < actual_k) : (i += 1) {
-                const top = verify_top1[2 * i];
-                emitted[i] = top;
-                if (top == pass_tokens[i + 1]) {
-                    accepted += 1;
-                } else {
-                    break;
-                }
-            }
-            if (accepted == actual_k) {
-                emitted[actual_k] = verify_top1[2 * actual_k];
-            }
-        } else {
-            try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
-            var i: u32 = 0;
-            while (i < actual_k) : (i += 1) {
-                const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
-                const outcome = req.samp.verifyDraft(pass_tokens[i + 1], row_logits, req.opts.sampling);
-                emitted[i] = outcome.token;
-                if (outcome.accepted) {
-                    accepted += 1;
-                } else {
-                    break;
-                }
-            }
-            if (accepted == actual_k) {
-                const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
-                emitted[actual_k] = req.samp.sample(bonus_logits, req.opts.sampling);
-            }
-        }
-
-        const n_emit = 1 + accepted;
-        req.stats.mtp_drafted += actual_k;
-        req.stats.mtp_accepted += accepted;
-        req.pos += n_emit;
-        self.solo_mtp_pos += n_emit;
-        self.solo_mtp_pending = accepted;
-        self.solo_mtp_pending_from_main = true;
-        for (0..accepted) |i| self.solo_mtp_pending_toks[i] = pass_tokens[i];
-
-        for (0..n_emit) |i| {
-            try self.commitEmittedToken(req, emitted[i]);
-            if (req.status != .decoding) break;
-        }
-        if (self.elastic_pool) |*ep| {
-            try self.main_gpu.readMoeLog(self.moe_log_buf);
-            try ep.onDecodeStep(self.moe_log_buf, max_rows, verify_rows, self.main_gpu.stream);
-        }
-        return n_emit;
-    }
-
-    // ---- Token Emission & Completion ----------------------------------------
-
-    fn commitEmittedToken(self: *ContinuousScheduler, req: *Request, tok_id: u32) Error!void {
-        const now = std.Io.Timestamp.now(self.io, .awake);
-        if (req.t_decode_start == null) {
-            req.t_decode_start = now;
-            const ttft_ns: u64 = @intCast(req.t_submit.untilNow(self.io, .awake).toNanoseconds());
-            req.stats.ttft_ms = @as(f64, @floatFromInt(ttft_ns)) / 1e6;
-            const prefill_new = req.stats.prompt_tokens - req.stats.cached_tokens;
-            if (ttft_ns > 0 and prefill_new > 0) {
-                req.stats.prompt_per_second = @as(f64, @floatFromInt(prefill_new)) / (@as(f64, @floatFromInt(ttft_ns)) / 1e9);
-            }
-        }
-
-        try req.tokens.append(self.gpa, tok_id);
-        req.pending_token = tok_id;
-
-        if (try self.handleEmittedToken(req, tok_id)) {
-            req.stats.finish_reason = .stop;
-            try self.finishRequest(req);
-            return;
-        }
-
-        req.stats.completion_tokens += 1;
-        if (req.stats.completion_tokens >= req.opts.max_tokens or req.pos + 1 >= main_model.limits.max_ctx) {
-            req.stats.finish_reason = .length;
-            try self.finishRequest(req);
-            return;
-        }
-    }
-
-    fn handleEmittedToken(self: *ContinuousScheduler, req: *Request, id: u32) Error!bool {
-        if (self.tok.isStopToken(id)) return true;
-        if (self.tok.think_start_id) |ts| {
-            if (id == ts) {
-                if (try self.flushDecoder(req)) return true;
-                req.in_thinking = true;
-                return false;
-            }
-        }
-        if (self.tok.think_end_id) |te| {
-            if (id == te) {
-                if (try self.flushDecoder(req)) return true;
-                req.in_thinking = false;
-                return false;
-            }
-        }
-        self.delta_buf.clearRetainingCapacity();
-        try req.stream_dec.push(self.tok.tokenBytes(id), self.gpa, &self.delta_buf);
-        const kind: session.DeltaKind = if (req.in_thinking) .reasoning else .content;
-        return try req.stop_matcher.push(self.gpa, kind, self.delta_buf.items, req.sink);
-    }
-
-    fn flushDecoder(self: *ContinuousScheduler, req: *Request) Error!bool {
-        self.delta_buf.clearRetainingCapacity();
-        try req.stream_dec.flush(self.gpa, &self.delta_buf);
-        const kind: session.DeltaKind = if (req.in_thinking) .reasoning else .content;
-        return try req.stop_matcher.push(self.gpa, kind, self.delta_buf.items, req.sink);
-    }
-
-    fn finishRequest(self: *ContinuousScheduler, req: *Request) Error!void {
-        if (self.solo_mtp_req == req.id) try self.exitSoloMtp();
-
-        _ = try self.flushDecoder(req);
-        try req.stop_matcher.flush(req.sink);
-
-        if (req.t_decode_start) |t_dec| {
-            const dec_ns: u64 = @intCast(t_dec.untilNow(self.io, .awake).toNanoseconds());
-            req.stats.decode_ms = @as(f64, @floatFromInt(dec_ns)) / 1e6;
-            if (dec_ns > 0 and req.stats.completion_tokens > 0) {
-                req.stats.tok_per_sec = @as(f64, @floatFromInt(req.stats.completion_tokens)) / (@as(f64, @floatFromInt(dec_ns)) / 1e9);
-            }
-        }
-
-        if (req.session_id) |sid| {
-            if (self.findSessionIndex(sid)) |sidx| {
-                const sess = &self.sessions.items[sidx];
-                // Transfer the updated token history, kv_pos, pages, and warm VRAM slot back to the session.
-                sess.tokens.clearRetainingCapacity();
-                try sess.tokens.appendSlice(self.gpa, req.tokens.items);
-                sess.kv_pos = req.pos;
-                for (sess.pages.items) |p| self.pool.release(p);
-                sess.pages.clearRetainingCapacity();
-                try sess.pages.appendSlice(self.gpa, req.pages.items);
-                req.pages.clearRetainingCapacity(); // Ownership of page refs moved to `sess`.
-                req.uploaded_pages = 0;
-
-                if (sess.snapshot) |*old| {
-                    old.deinit(self.gpa);
-                    sess.snapshot = null;
-                }
-                if (req.slot) |slot| {
-                    self.slot_owner[slot] = null;
-                    self.slot_session[slot] = sid;
-                    sess.resident_slot = slot;
-                    req.slot = null;
-                }
-                sess.busy = false;
-            }
-        }
-
-        if (req.slot) |slot| {
+            // Checkpoint full 64-token pages into RadixPageCache at the prompt's deepest page
+            // boundary (or every 1024 tokens during very long prefills).
             if (self.radix.max_checkpoint_bytes > 0 and
                 req.pos >= page_size and
                 (req.pos % page_size) == 0 and
-                req.pos > req.last_checkpoint_pos)
+                req.pos > req.last_checkpoint_pos and
+                (req.pos == deepest_page_tok or req.pos - req.last_checkpoint_pos >= 1024))
             {
                 const snap = try self.saveSlotSnapshot(slot);
                 const n_pages = req.pos / page_size;
                 try self.radix.insertChain(&self.pool, req.tokens.items[0..req.pos], req.pages.items[0..n_pages], snap);
                 req.last_checkpoint_pos = req.pos;
             }
-            self.slot_owner[slot] = null;
-            req.slot = null;
-        }
 
-        for (req.pages.items) |p| self.pool.release(p);
-        req.pages.clearRetainingCapacity();
-        req.uploaded_pages = 0;
-        if (req.swapped_snap) |*snap| {
-            snap.deinit(self.gpa);
-            req.swapped_snap = null;
-        }
-        req.status = .finished;
-    }
-
-    // ---- GPU Slot & Physical Page Helpers -----------------------------------
-
-    fn copySlotStateAsync(self: *ContinuousScheduler, src_slot: u32, dst_slot: u32) Error!void {
-        const stream = self.main_gpu.stream;
-        inline for (0..main_model.n_layer) |l| {
-            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
-            if (l == main_model.ple_layer) {
-                const base = self.main_gpu.statePtr(l, "ple_conv");
-                try cuda.memory.copyDtoDAsync(
-                    base + @as(u64, dst_slot) * ple_slot_bytes,
-                    base + @as(u64, src_slot) * ple_slot_bytes,
-                    ple_slot_bytes,
-                    stream,
-                );
+            if (req.pos == prefill_end) {
+                req.pending_token = req.tokens.items[prefill_end];
+                req.status = .decoding;
             }
-            if (is_qsa) {
-                const idx_base = self.main_gpu.statePtr(l, "idx_k");
-                try cuda.memory.copyDtoDAsync(
-                    idx_base + @as(u64, dst_slot) * idx_raw_slot_bytes,
-                    idx_base + @as(u64, src_slot) * idx_raw_slot_bytes,
-                    idx_raw_slot_bytes,
-                    stream,
-                );
-                if (comptime kv_sink_slot_bytes > 0) {
-                    const sink_base = self.main_gpu.statePtr(l, "kv_sink");
-                    try cuda.memory.copyDtoDAsync(
-                        sink_base + @as(u64, dst_slot) * kv_sink_slot_bytes,
-                        sink_base + @as(u64, src_slot) * kv_sink_slot_bytes,
-                        kv_sink_slot_bytes,
-                        stream,
-                    );
+            return @intCast(chunk);
+        }
+
+        // ---- Batched Multi-Client Decode ----------------------------------------
+
+        fn collectDecodeBatch(self: *Self, out: *[max_rows]usize) usize {
+            const total = self.requests.items.len;
+            if (total == 0) return 0;
+            if (self.decode_cursor >= total) self.decode_cursor = 0;
+
+            var count: usize = 0;
+            for (0..total) |off| {
+                const idx = (self.decode_cursor + off) % total;
+                if (self.requests.items[idx].status == .decoding) {
+                    out[count] = idx;
+                    count += 1;
+                    if (count == max_rows) {
+                        self.decode_cursor = (idx + 1) % total;
+                        return count;
+                    }
                 }
-            } else {
-                const conv_base = self.main_gpu.statePtr(l, "ssm_conv");
-                try cuda.memory.copyDtoDAsync(
-                    conv_base + @as(u64, dst_slot) * conv_slot_bytes,
-                    conv_base + @as(u64, src_slot) * conv_slot_bytes,
-                    conv_slot_bytes,
-                    stream,
-                );
-                const ssm_base = self.main_gpu.statePtr(l, "ssm_state");
-                try cuda.memory.copyDtoDAsync(
-                    ssm_base + @as(u64, dst_slot) * ssm_slot_bytes,
-                    ssm_base + @as(u64, src_slot) * ssm_slot_bytes,
-                    ssm_slot_bytes,
-                    stream,
-                );
             }
+            self.decode_cursor = 0;
+            return count;
         }
-    }
 
-    fn uploadPageTable(self: *ContinuousScheduler, slot: u32, first_page: u32, pages: []const u32) Error!void {
-        if (comptime paged) {
-            try self.main_gpu.writePageTableAsync(slot, first_page, pages);
-        }
-    }
+        fn stepBatchedDecode(self: *Self, batch: []const usize) Error!void {
+            const b_len: u32 = @intCast(batch.len);
+            var row_pos: [max_rows]u32 = @splat(0);
+            var row_slot: [max_rows]u32 = @splat(0);
+            var all_greedy = true;
 
-    fn clearSlotStateAsync(self: *ContinuousScheduler, slot: u32) Error!void {
-        const stream = self.main_gpu.stream;
-        inline for (0..main_model.n_layer) |l| {
-            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
-            if (l == main_model.ple_layer) {
-                const base = self.main_gpu.statePtr(l, "ple_conv");
-                try cuda.memory.memsetD8Async(base + @as(u64, slot) * ple_slot_bytes, 0, ple_slot_bytes, stream);
-            }
-            if (is_qsa) {
-                const idx_base = self.main_gpu.statePtr(l, "idx_k");
-                try cuda.memory.memsetD8Async(idx_base + @as(u64, slot) * idx_raw_slot_bytes, 0, idx_raw_slot_bytes, stream);
-                if (comptime kv_sink_slot_bytes > 0) {
-                    const sink_base = self.main_gpu.statePtr(l, "kv_sink");
-                    try cuda.memory.memsetD8Async(sink_base + @as(u64, slot) * kv_sink_slot_bytes, 0, kv_sink_slot_bytes, stream);
+            for (batch, 0..) |req_idx, bi| {
+                const req = &self.requests.items[req_idx];
+                const lp = req.pos >> page_shift;
+                try self.ensureWritablePages(req, lp, lp);
+
+                self.tok_batch[bi] = req.pending_token;
+                row_pos[bi] = @intCast(req.pos);
+                row_slot[bi] = req.slot.?;
+                if (!req.opts.sampling.isGreedy()) all_greedy = false;
+
+                if (comptime Spec.has_ple) {
+                    const pv = try self.ple.gather(self.io, req.tokens.items, req.pos);
+                    @memcpy(self.ple_batch[bi * ple_dim ..][0..ple_dim], pv);
                 }
+            }
+
+            try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
+            try self.main_gpu.setRowsAsync(b_len);
+            try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..b_len]));
+            if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. b_len * ple_dim]));
+            try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(row_pos[0..b_len]));
+            try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
+            try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
+            try self.main_gpu.enqueue(.phases_graph);
+
+            var next_toks: [max_rows]u32 = @splat(0);
+            if (all_greedy) {
+                var top1_buf: [2 * max_rows]u32 = undefined;
+                try self.main_gpu.readInts("top1", top1_buf[0 .. 2 * b_len]);
+                for (0..b_len) |bi| next_toks[bi] = top1_buf[2 * bi];
             } else {
-                const conv_base = self.main_gpu.statePtr(l, "ssm_conv");
-                try cuda.memory.memsetD8Async(conv_base + @as(u64, slot) * conv_slot_bytes, 0, conv_slot_bytes, stream);
-                const ssm_base = self.main_gpu.statePtr(l, "ssm_state");
-                try cuda.memory.memsetD8Async(ssm_base + @as(u64, slot) * ssm_slot_bytes, 0, ssm_slot_bytes, stream);
+                try self.main_gpu.readRows("logits", self.logits_batch[0 .. b_len * vocab_size]);
+                for (batch, 0..) |req_idx, bi| {
+                    const req = &self.requests.items[req_idx];
+                    const row_logits = self.logits_batch[bi * vocab_size ..][0..vocab_size];
+                    next_toks[bi] = req.samp.sample(row_logits, req.opts.sampling);
+                }
+            }
+
+            for (batch, 0..) |req_idx, bi| {
+                const req = &self.requests.items[req_idx];
+                req.pos += 1;
+                try self.commitEmittedToken(req, next_toks[bi]);
+            }
+
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| {
+                    try self.main_gpu.readMoeLog(self.moe_log_buf);
+                    try ep.onDecodeStep(self.moe_log_buf, max_rows, b_len, self.main_gpu.stream);
+                }
             }
         }
-    }
 
-    fn copySsmStateOnlyAsync(self: *ContinuousScheduler, src_slot: u32, dst_slot: u32) Error!void {
-        const stream = self.main_gpu.stream;
-        inline for (0..main_model.n_layer) |l| {
-            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
-            if (!is_qsa) {
-                const base = self.main_gpu.statePtr(l, "ssm_state");
-                try cuda.memory.copyDtoDAsync(
-                    base + @as(u64, dst_slot) * ssm_slot_bytes,
-                    base + @as(u64, src_slot) * ssm_slot_bytes,
-                    ssm_slot_bytes,
-                    stream,
-                );
+        // ---- Dynamic Solo MTP Fast Path -----------------------------------------
+
+        fn enterSoloMtp(self: *Self, req: *Request) Error!void {
+            if (self.solo_mtp_req == req.id) return;
+            if (self.solo_mtp_req != null) try self.exitSoloMtp();
+
+            const slot = req.slot.?;
+            const ring_slot: u32 = @intCast((req.pos + ssm_slots - 1) % ssm_slots);
+            if (slot != ring_slot) {
+                try self.copySsmStateOnlyAsync(slot, ring_slot);
             }
+            try self.mtp_gpu.?.reset();
+            self.solo_mtp_req = req.id;
+            self.solo_mtp_pos = 0;
+            self.solo_mtp_have_h = false;
+            self.solo_mtp_pending = 0;
+            self.solo_mtp_pending_from_main = false;
         }
-    }
 
-    fn clearKvHotMetaAsync(self: *ContinuousScheduler) Error!void {
-        if (comptime kv_hot_meta_bytes == 0) return;
-        const stream = self.main_gpu.stream;
-        inline for (0..main_model.n_layer) |l| {
-            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
-            if (is_qsa) {
-                const base = self.main_gpu.statePtr(l, "kv_hot_meta");
-                try cuda.memory.memsetD8Async(base, 0, kv_hot_meta_bytes, stream);
+        fn exitSoloMtp(self: *Self) Error!void {
+            const id = self.solo_mtp_req orelse return;
+            self.solo_mtp_req = null;
+            self.solo_mtp_have_h = false;
+            self.solo_mtp_pending = 0;
+            self.solo_mtp_pending_from_main = false;
+
+            const idx = self.findReqIndex(id) orelse return;
+            const req = &self.requests.items[idx];
+            const slot = req.slot orelse return;
+            const ring_slot: u32 = @intCast((req.pos + ssm_slots - 1) % ssm_slots);
+            if (slot != ring_slot) {
+                try self.copySsmStateOnlyAsync(ring_slot, slot);
             }
+            try self.main_gpu.wait();
         }
-    }
 
-    fn copyPhysicalPageAsync(self: *ContinuousScheduler, src_page: u32, dst_page: u32) Error!void {
-        const stream = self.main_gpu.stream;
-        inline for (0..main_model.n_layer) |l| {
-            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
-            if (is_qsa) {
-                const kv_base = self.main_gpu.statePtr(l, "kv");
-                try cuda.memory.copyDtoDAsync(
-                    kv_base + @as(u64, dst_page) * kv_page_bytes,
-                    kv_base + @as(u64, src_page) * kv_page_bytes,
-                    kv_page_bytes,
-                    stream,
-                );
-                const idx_base = self.main_gpu.statePtr(l, "idx_k");
-                if (comptime idx_i8) {
-                    try cuda.memory.copyDtoDAsync(
-                        idx_base + idx_pool_q_offset_bytes + @as(u64, dst_page) * idx_page_q_bytes,
-                        idx_base + idx_pool_q_offset_bytes + @as(u64, src_page) * idx_page_q_bytes,
-                        idx_page_q_bytes,
-                        stream,
-                    );
-                    try cuda.memory.copyDtoDAsync(
-                        idx_base + idx_pool_s_offset_bytes + @as(u64, dst_page) * idx_page_scale_bytes,
-                        idx_base + idx_pool_s_offset_bytes + @as(u64, src_page) * idx_page_scale_bytes,
-                        idx_page_scale_bytes,
-                        stream,
-                    );
+        fn stepSoloMtp(self: *Self, req_idx: usize) Error!u32 {
+            const req = &self.requests.items[req_idx];
+            try self.enterSoloMtp(req);
+
+            const slot = req.slot.?;
+            const slot_arr = [_]u32{slot};
+
+            // First solo step after entering MTP: run 1 backbone row to seed `prev_h_dev`.
+            if (!self.solo_mtp_have_h) {
+                const lp = req.pos >> page_shift;
+                try self.ensureWritablePages(req, lp, lp);
+
+                self.tok_batch[0] = req.pending_token;
+                if (comptime Spec.has_ple) {
+                    const pv = try self.ple.gather(self.io, req.tokens.items, req.pos);
+                    @memcpy(self.ple_batch[0..ple_dim], pv);
+                }
+
+                try self.main_gpu.setStepFlagsAsync(0);
+                try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
+                try self.main_gpu.setStepAsync(@intCast(req.pos), 1);
+                try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
+                if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
+                try self.main_gpu.enqueue(.phases_graph);
+
+                var next_tok: u32 = 0;
+                if (req.opts.sampling.isGreedy()) {
+                    var top1: [2]u32 = undefined;
+                    try self.main_gpu.readInts("top1", &top1);
+                    next_tok = top1[0];
                 } else {
+                    try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
+                    next_tok = req.samp.sample(self.logits_batch[0..vocab_size], req.opts.sampling);
+                }
+                try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", 0), hc_row_bytes, self.main_gpu.stream);
+                try self.main_gpu.wait();
+                self.solo_mtp_have_h = true;
+
+                req.pos += 1;
+                try self.commitEmittedToken(req, next_tok);
+                return 1;
+            }
+
+            // Speculative draft + verify step (`1 + K` tokens, `K <= min(max_rows - 1, 3)`).
+            const mtp = &self.mtp_gpu.?;
+            const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
+            const rem_ctx = main_model.limits.max_ctx - req.pos - 1;
+            const max_k: u32 = @intCast(@min(@as(usize, @min(max_rows - 1, 3)), @min(rem_gen - 1, rem_ctx)));
+            if (max_k == 0) {
+                try self.exitSoloMtp();
+                const batch = [_]usize{req_idx};
+                try self.stepBatchedDecode(&batch);
+                return 1;
+            }
+
+            var pass_tokens: [max_rows]u32 = undefined;
+            pass_tokens[0] = req.pending_token;
+            var actual_k: u32 = 0;
+
+            // Draft using prompt-lookup n-gram first, then native MTP (`blk.40`).
+            const lookup_k = if (req.opts.prompt_lookup_n > 0)
+                session.lookupNgramDraft(req.tokens.items, req.pos, req.opts.prompt_lookup_n, max_k, pass_tokens[1..])
+            else
+                0;
+
+            if (lookup_k > 0) {
+                actual_k = lookup_k;
+                if (self.solo_mtp_pending_from_main) {
+                    try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", self.solo_mtp_pending), hc_row_bytes, mtp.stream);
+                    if (self.solo_mtp_pending >= 1) {
+                        try mtp.setPosition(self.solo_mtp_pos - self.solo_mtp_pending);
+                        try mtp.setRows(self.solo_mtp_pending);
+                        try mtp.writeRows("tokens", std.mem.sliceAsBytes(self.solo_mtp_pending_toks[0..self.solo_mtp_pending]));
+                        try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.main_gpu.registerPtr("res_hc", 0), self.solo_mtp_pending * hc_row_bytes, mtp.stream);
+                        try mtp.runGraph(self.catchup_graphs[self.solo_mtp_pending - 1].?);
+                    } else {
+                        try mtp.wait();
+                    }
+                    self.solo_mtp_pending = 0;
+                    self.solo_mtp_pending_from_main = false;
+                }
+            } else {
+                var d_in: u32 = req.pending_token;
+                var d0_toks: [max_rows]u32 = undefined;
+                for (0..max_k) |d_idx| {
+                    if (d_idx == 0) {
+                        const d0_rows = self.solo_mtp_pending + 1;
+                        for (0..self.solo_mtp_pending) |pi| d0_toks[pi] = self.solo_mtp_pending_toks[pi];
+                        d0_toks[self.solo_mtp_pending] = req.pending_token;
+                        const h_src = if (self.solo_mtp_pending_from_main) self.main_gpu.registerPtr("res_hc", 0) else self.prev_h_dev;
+                        try mtp.setStepAsync(self.solo_mtp_pos - self.solo_mtp_pending, d0_rows);
+                        try mtp.writeRowsAsync("tokens", std.mem.sliceAsBytes(d0_toks[0..d0_rows]));
+                        try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, d0_rows * hc_row_bytes, mtp.stream);
+                        self.solo_mtp_pending = 0;
+                        self.solo_mtp_pending_from_main = false;
+                    } else {
+                        try mtp.setStepAsync(self.solo_mtp_pos + @as(u32, @intCast(d_idx)), 1);
+                        try mtp.writeRowsAsync("tokens", std.mem.asBytes(&d_in));
+                        try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), mtp.registerPtr("res_hc", 0), hc_row_bytes, mtp.stream);
+                    }
+                    try mtp.enqueue(.phases_graph);
+                    var mtp_top1: [2]u32 = undefined;
+                    try mtp.readInts("top1", &mtp_top1);
+                    const draft_tok = mtp_top1[0];
+                    const margin: f32 = @bitCast(mtp_top1[1]);
+                    pass_tokens[1 + d_idx] = draft_tok;
+                    d_in = draft_tok;
+                    actual_k += 1;
+                    if (req.opts.margin_thresh) |thresh| {
+                        if (margin < thresh) break;
+                    }
+                }
+            }
+
+            const verify_rows = 1 + actual_k;
+            const first_lp = req.pos >> page_shift;
+            const last_lp = (req.pos + verify_rows - 1) >> page_shift;
+            try self.ensureWritablePages(req, first_lp, last_lp);
+
+            if (comptime Spec.has_ple) {
+                // Gather PLE using a local sliding window so speculative tokens are hashed accurately.
+                var local_win: [2 + max_rows]u32 = undefined;
+                const prefix_len = @min(@as(usize, 2), req.pos);
+                for (0..prefix_len) |i| local_win[i] = req.tokens.items[req.pos - prefix_len + i];
+                for (0..verify_rows) |i| local_win[prefix_len + i] = pass_tokens[i];
+                for (0..verify_rows) |i| {
+                    const pv = try self.ple.gather(self.io, local_win[0 .. prefix_len + verify_rows], prefix_len + i);
+                    @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
+                }
+            }
+
+            try self.main_gpu.setStepFlagsAsync(0);
+            try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
+            try self.main_gpu.setStepAsync(@intCast(req.pos), verify_rows);
+            try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
+            if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. verify_rows * ple_dim]));
+            try self.main_gpu.enqueue(.phases_graph);
+
+            var accepted: u32 = 0;
+            var emitted: [max_rows]u32 = undefined;
+            if (req.opts.sampling.isGreedy()) {
+                var verify_top1: [2 * max_rows]u32 = undefined;
+                try self.main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
+                var i: u32 = 0;
+                while (i < actual_k) : (i += 1) {
+                    const top = verify_top1[2 * i];
+                    emitted[i] = top;
+                    if (top == pass_tokens[i + 1]) {
+                        accepted += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (accepted == actual_k) {
+                    emitted[actual_k] = verify_top1[2 * actual_k];
+                }
+            } else {
+                try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
+                var i: u32 = 0;
+                while (i < actual_k) : (i += 1) {
+                    const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
+                    const outcome = req.samp.verifyDraft(pass_tokens[i + 1], row_logits, req.opts.sampling);
+                    emitted[i] = outcome.token;
+                    if (outcome.accepted) {
+                        accepted += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (accepted == actual_k) {
+                    const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
+                    emitted[actual_k] = req.samp.sample(bonus_logits, req.opts.sampling);
+                }
+            }
+
+            const n_emit = 1 + accepted;
+            req.stats.mtp_drafted += actual_k;
+            req.stats.mtp_accepted += accepted;
+            req.pos += n_emit;
+            self.solo_mtp_pos += n_emit;
+            self.solo_mtp_pending = accepted;
+            self.solo_mtp_pending_from_main = true;
+            for (0..accepted) |i| self.solo_mtp_pending_toks[i] = pass_tokens[i];
+
+            for (0..n_emit) |i| {
+                try self.commitEmittedToken(req, emitted[i]);
+                if (req.status != .decoding) break;
+            }
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| {
+                    try self.main_gpu.readMoeLog(self.moe_log_buf);
+                    try ep.onDecodeStep(self.moe_log_buf, max_rows, verify_rows, self.main_gpu.stream);
+                }
+            }
+            return n_emit;
+        }
+
+        // ---- Token Emission & Completion ----------------------------------------
+
+        fn commitEmittedToken(self: *Self, req: *Request, tok_id: u32) Error!void {
+            const now = std.Io.Timestamp.now(self.io, .awake);
+            if (req.t_decode_start == null) {
+                req.t_decode_start = now;
+                const ttft_ns: u64 = @intCast(req.t_submit.untilNow(self.io, .awake).toNanoseconds());
+                req.stats.ttft_ms = @as(f64, @floatFromInt(ttft_ns)) / 1e6;
+                const prefill_new = req.stats.prompt_tokens - req.stats.cached_tokens;
+                if (ttft_ns > 0 and prefill_new > 0) {
+                    req.stats.prompt_per_second = @as(f64, @floatFromInt(prefill_new)) / (@as(f64, @floatFromInt(ttft_ns)) / 1e9);
+                }
+            }
+
+            try req.tokens.append(self.gpa, tok_id);
+            req.pending_token = tok_id;
+
+            if (try self.handleEmittedToken(req, tok_id)) {
+                req.stats.finish_reason = .stop;
+                try self.finishRequest(req);
+                return;
+            }
+
+            req.stats.completion_tokens += 1;
+            if (req.stats.completion_tokens >= req.opts.max_tokens or req.pos + 1 >= main_model.limits.max_ctx) {
+                req.stats.finish_reason = .length;
+                try self.finishRequest(req);
+                return;
+            }
+        }
+
+        fn handleEmittedToken(self: *Self, req: *Request, id: u32) Error!bool {
+            if (self.tok.isStopToken(id)) return true;
+            if (self.tok.think_start_id) |ts| {
+                if (id == ts) {
+                    if (try self.flushDecoder(req)) return true;
+                    req.in_thinking = true;
+                    return false;
+                }
+            }
+            if (self.tok.think_end_id) |te| {
+                if (id == te) {
+                    if (try self.flushDecoder(req)) return true;
+                    req.in_thinking = false;
+                    return false;
+                }
+            }
+            self.delta_buf.clearRetainingCapacity();
+            try req.stream_dec.push(self.tok.tokenBytes(id), self.gpa, &self.delta_buf);
+            const kind: session.DeltaKind = if (req.in_thinking) .reasoning else .content;
+            return try req.stop_matcher.push(self.gpa, kind, self.delta_buf.items, req.sink);
+        }
+
+        fn flushDecoder(self: *Self, req: *Request) Error!bool {
+            self.delta_buf.clearRetainingCapacity();
+            try req.stream_dec.flush(self.gpa, &self.delta_buf);
+            const kind: session.DeltaKind = if (req.in_thinking) .reasoning else .content;
+            return try req.stop_matcher.push(self.gpa, kind, self.delta_buf.items, req.sink);
+        }
+
+        fn finishRequest(self: *Self, req: *Request) Error!void {
+            if (self.solo_mtp_req == req.id) try self.exitSoloMtp();
+
+            _ = try self.flushDecoder(req);
+            try req.stop_matcher.flush(req.sink);
+
+            if (req.t_decode_start) |t_dec| {
+                const dec_ns: u64 = @intCast(t_dec.untilNow(self.io, .awake).toNanoseconds());
+                req.stats.decode_ms = @as(f64, @floatFromInt(dec_ns)) / 1e6;
+                if (dec_ns > 0 and req.stats.completion_tokens > 0) {
+                    req.stats.tok_per_sec = @as(f64, @floatFromInt(req.stats.completion_tokens)) / (@as(f64, @floatFromInt(dec_ns)) / 1e9);
+                }
+            }
+
+            if (req.session_id) |sid| {
+                if (self.findSessionIndex(sid)) |sidx| {
+                    const sess = &self.sessions.items[sidx];
+                    // Transfer the updated token history, kv_pos, pages, and warm VRAM slot back to the session.
+                    sess.tokens.clearRetainingCapacity();
+                    try sess.tokens.appendSlice(self.gpa, req.tokens.items);
+                    sess.kv_pos = req.pos;
+                    for (sess.pages.items) |p| self.pool.release(p);
+                    sess.pages.clearRetainingCapacity();
+                    try sess.pages.appendSlice(self.gpa, req.pages.items);
+                    req.pages.clearRetainingCapacity(); // Ownership of page refs moved to `sess`.
+                    req.uploaded_pages = 0;
+
+                    if (sess.snapshot) |*old| {
+                        old.deinit(self.gpa);
+                        sess.snapshot = null;
+                    }
+                    if (req.slot) |slot| {
+                        self.slot_owner[slot] = null;
+                        self.slot_session[slot] = sid;
+                        sess.resident_slot = slot;
+                        req.slot = null;
+                    }
+                    sess.busy = false;
+                }
+            }
+
+            if (req.slot) |slot| {
+                if (self.radix.max_checkpoint_bytes > 0 and
+                    req.pos >= page_size and
+                    (req.pos % page_size) == 0 and
+                    req.pos > req.last_checkpoint_pos)
+                {
+                    const snap = try self.saveSlotSnapshot(slot);
+                    const n_pages = req.pos / page_size;
+                    try self.radix.insertChain(&self.pool, req.tokens.items[0..req.pos], req.pages.items[0..n_pages], snap);
+                    req.last_checkpoint_pos = req.pos;
+                }
+                self.slot_owner[slot] = null;
+                req.slot = null;
+            }
+
+            for (req.pages.items) |p| self.pool.release(p);
+            req.pages.clearRetainingCapacity();
+            req.uploaded_pages = 0;
+            if (req.swapped_snap) |*snap| {
+                snap.deinit(self.gpa);
+                req.swapped_snap = null;
+            }
+            req.status = .finished;
+        }
+
+        // ---- GPU Slot & Physical Page Helpers (100% Generic via `runtime.Layout`) -
+
+        fn copySlotStateAsync(self: *Self, src_slot: u32, dst_slot: u32) Error!void {
+            const stream = self.main_gpu.stream;
+            inline for (main_layout.per_slot_states) |s| {
+                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+                try cuda.memory.copyDtoDAsync(
+                    base + @as(u64, dst_slot) * s.slot_bytes,
+                    base + @as(u64, src_slot) * s.slot_bytes,
+                    s.slot_bytes,
+                    stream,
+                );
+            }
+        }
+
+        fn uploadPageTable(self: *Self, slot: u32, first_page: u32, pages: []const u32) Error!void {
+            if (comptime paged) {
+                try self.main_gpu.writePageTableAsync(slot, first_page, pages);
+            }
+        }
+
+        fn clearSlotStateAsync(self: *Self, slot: u32) Error!void {
+            const stream = self.main_gpu.stream;
+            inline for (main_layout.per_slot_states) |s| {
+                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+                try cuda.memory.memsetD8Async(base + @as(u64, slot) * s.slot_bytes, 0, s.slot_bytes, stream);
+            }
+        }
+
+        fn copySsmStateOnlyAsync(self: *Self, src_slot: u32, dst_slot: u32) Error!void {
+            const stream = self.main_gpu.stream;
+            inline for (main_layout.per_slot_states) |s| {
+                if (comptime s.uses_solo_ring) {
+                    const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
                     try cuda.memory.copyDtoDAsync(
-                        idx_base + idx_raw_total_bytes + @as(u64, dst_page) * idx_page_f32_bytes,
-                        idx_base + idx_raw_total_bytes + @as(u64, src_page) * idx_page_f32_bytes,
-                        idx_page_f32_bytes,
+                        base + @as(u64, dst_slot) * s.slot_bytes,
+                        base + @as(u64, src_slot) * s.slot_bytes,
+                        s.slot_bytes,
                         stream,
                     );
                 }
             }
         }
-    }
 
-    fn saveSlotSnapshot(self: *ContinuousScheduler, slot: u32) Error!page_cache.RecurrentSnapshot {
-        var snap = try page_cache.RecurrentSnapshot.alloc(self.gpa, recurrent_sizes);
-        errdefer snap.deinit(self.gpa);
-
-        const stream = self.main_gpu.stream;
-        comptime var di: usize = 0;
-        comptime var qi: usize = 0;
-        inline for (0..main_model.n_layer) |l| {
-            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
-            if (l == main_model.ple_layer) {
-                const base = self.main_gpu.statePtr(l, "ple_conv");
-                try cuda.memory.copyDtoHAsync(snap.ple_conv, base + @as(u64, slot) * ple_slot_bytes, stream);
-            }
-            if (is_qsa) {
-                const idx_base = self.main_gpu.statePtr(l, "idx_k");
-                try cuda.memory.copyDtoHAsync(snap.idx_raw[qi], idx_base + @as(u64, slot) * idx_raw_slot_bytes, stream);
-                if (comptime kv_sink_slot_bytes > 0) {
-                    const sink_base = self.main_gpu.statePtr(l, "kv_sink");
-                    try cuda.memory.copyDtoHAsync(snap.kv_sink[qi], sink_base + @as(u64, slot) * kv_sink_slot_bytes, stream);
-                }
-                qi += 1;
-            } else {
-                const conv_base = self.main_gpu.statePtr(l, "ssm_conv");
-                try cuda.memory.copyDtoHAsync(snap.ssm_conv[di], conv_base + @as(u64, slot) * conv_slot_bytes, stream);
-                const ssm_base = self.main_gpu.statePtr(l, "ssm_state");
-                try cuda.memory.copyDtoHAsync(snap.ssm_state[di], ssm_base + @as(u64, slot) * ssm_slot_bytes, stream);
-                di += 1;
+        fn clearKvHotMetaAsync(self: *Self) Error!void {
+            if (comptime main_layout.kv_hot_meta_buffers.len == 0) return;
+            const stream = self.main_gpu.stream;
+            inline for (main_layout.kv_hot_meta_buffers) |m| {
+                try cuda.memory.memsetD8Async(self.main_gpu.state + m.offset, 0, m.bytes, stream);
             }
         }
-        try self.main_gpu.wait();
-        return snap;
-    }
 
-    fn restoreSlotSnapshot(self: *ContinuousScheduler, slot: u32, snap: *const page_cache.RecurrentSnapshot) Error!void {
-        const stream = self.main_gpu.stream;
-        comptime var di: usize = 0;
-        comptime var qi: usize = 0;
-        inline for (0..main_model.n_layer) |l| {
-            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
-            if (l == main_model.ple_layer) {
-                const base = self.main_gpu.statePtr(l, "ple_conv");
-                try cuda.memory.copyHtoDAsync(base + @as(u64, slot) * ple_slot_bytes, snap.ple_conv, stream);
-            }
-            if (is_qsa) {
-                const idx_base = self.main_gpu.statePtr(l, "idx_k");
-                try cuda.memory.copyHtoDAsync(idx_base + @as(u64, slot) * idx_raw_slot_bytes, snap.idx_raw[qi], stream);
-                if (comptime kv_sink_slot_bytes > 0) {
-                    const sink_base = self.main_gpu.statePtr(l, "kv_sink");
-                    try cuda.memory.copyHtoDAsync(sink_base + @as(u64, slot) * kv_sink_slot_bytes, snap.kv_sink[qi], stream);
-                }
-                qi += 1;
-            } else {
-                const conv_base = self.main_gpu.statePtr(l, "ssm_conv");
-                try cuda.memory.copyHtoDAsync(conv_base + @as(u64, slot) * conv_slot_bytes, snap.ssm_conv[di], stream);
-                const ssm_base = self.main_gpu.statePtr(l, "ssm_state");
-                try cuda.memory.copyHtoDAsync(ssm_base + @as(u64, slot) * ssm_slot_bytes, snap.ssm_state[di], stream);
-                di += 1;
-            }
-        }
-        // Synchronize so `snap` host memory can be freed or evicted immediately after restore.
-        try self.main_gpu.wait();
-    }
-
-    // ---- Internal Helpers ---------------------------------------------------
-
-    fn findReqIndex(self: *const ContinuousScheduler, id: RequestId) ?usize {
-        for (self.requests.items, 0..) |*req, i| {
-            if (req.id == id) return i;
-        }
-        return null;
-    }
-
-    const StateCounts = struct {
-        active_slots: u32 = 0,
-        queued: u32 = 0,
-        prefilling: u32 = 0,
-        decoding: u32 = 0,
-        swapped: u32 = 0,
-        finished: u32 = 0,
-    };
-
-    fn countStates(self: *const ContinuousScheduler) StateCounts {
-        var c: StateCounts = .{};
-        for (self.slot_owner) |owner| {
-            if (owner != null) c.active_slots += 1;
-        }
-        for (self.requests.items) |*req| {
-            switch (req.status) {
-                .queued => c.queued += 1,
-                .prefilling => c.prefilling += 1,
-                .decoding => c.decoding += 1,
-                .swapped => c.swapped += 1,
-                .finished, .cancelled => c.finished += 1,
-            }
-        }
-        return c;
-    }
-};
-
-fn loadArena(
-    gpa: Allocator,
-    io: std.Io,
-    model_path: []const u8,
-    header: *const weights.gguf.Header,
-    comptime Layout: type,
-) Error![]align(runtime.layout.buffer_align) u8 {
-    const arena = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), Layout.weights_bytes);
-    errdefer gpa.free(arena);
-    @memset(arena, 0);
-
-    const file = try std.Io.Dir.cwd().openFile(io, model_path, .{});
-    defer file.close(io);
-    const scratch = try gpa.alloc(u8, 4 << 20);
-    defer gpa.free(scratch);
-
-    if (Layout == mtp_layout and mtp_model.head_q4k) {
-        const src_output = comptime blk: {
-            @setEvalBranchQuota(100_000);
-            break :blk main_model.profile.find("output.weight").?;
-        };
-        for (Layout.placements) |placed| {
-            if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
-                const dest = arena[placed.arena_offset..][0..placed.device_bytes];
-                try weights.arena.requantQ6ToSoaQ4(
-                    io,
-                    file,
-                    header.data_offset + src_output.offset,
-                    dest,
-                    @intCast(src_output.shape[0]),
-                    mtp_model.draft_vocab,
-                    scratch,
+        fn copyPhysicalPageAsync(self: *Self, src_page: u32, dst_page: u32) Error!void {
+            const stream = self.main_gpu.stream;
+            inline for (main_layout.kv_full_buffers) |kv| {
+                const page_bytes: usize = @intCast(@as(u64, page_size) * kv.pos_bytes);
+                const kv_base = (if (comptime kv.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + kv.offset;
+                try cuda.memory.copyDtoDAsync(
+                    kv_base + @as(u64, dst_page) * page_bytes,
+                    kv_base + @as(u64, src_page) * page_bytes,
+                    page_bytes,
+                    stream,
                 );
-            } else {
-                try weights.arena.read(io, file, header.data_offset, (&placed)[0..1], arena, scratch);
+            }
+            if (comptime Spec.has_idx_k) {
+                inline for (main_layout.model_bound.visits) |entry| {
+                    if (entry.visit.layer) |l| {
+                        inline for (entry.visit.block.state) |slot| {
+                            if (comptime std.mem.eql(u8, slot.field, "idx_k")) {
+                                const idx_base = self.main_gpu.statePtr(l, "idx_k");
+                                if (comptime idx_i8) {
+                                    try cuda.memory.copyDtoDAsync(
+                                        idx_base + idx_pool_q_offset_bytes + @as(u64, dst_page) * idx_page_q_bytes,
+                                        idx_base + idx_pool_q_offset_bytes + @as(u64, src_page) * idx_page_q_bytes,
+                                        idx_page_q_bytes,
+                                        stream,
+                                    );
+                                    try cuda.memory.copyDtoDAsync(
+                                        idx_base + idx_pool_s_offset_bytes + @as(u64, dst_page) * idx_page_scale_bytes,
+                                        idx_base + idx_pool_s_offset_bytes + @as(u64, src_page) * idx_page_scale_bytes,
+                                        idx_page_scale_bytes,
+                                        stream,
+                                    );
+                                } else {
+                                    try cuda.memory.copyDtoDAsync(
+                                        idx_base + idx_raw_total_bytes + @as(u64, dst_page) * idx_page_f32_bytes,
+                                        idx_base + idx_raw_total_bytes + @as(u64, src_page) * idx_page_f32_bytes,
+                                        idx_page_f32_bytes,
+                                        stream,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-    } else {
-        try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
-    }
-    return arena;
+
+        fn saveSlotSnapshot(self: *Self, slot: u32) Error!page_cache.RecurrentSnapshot {
+            var snap = try page_cache.RecurrentSnapshot.alloc(self.gpa, main_layout.per_slot_state_sizes);
+            errdefer snap.deinit(self.gpa);
+
+            const stream = self.main_gpu.stream;
+            inline for (main_layout.per_slot_states, 0..) |s, i| {
+                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+                try cuda.memory.copyDtoHAsync(snap.buffers[i], base + @as(u64, slot) * s.slot_bytes, stream);
+            }
+            if (comptime main_layout.per_slot_states.len > 0) {
+                try self.main_gpu.wait();
+            }
+            return snap;
+        }
+
+        fn restoreSlotSnapshot(self: *Self, slot: u32, snap: *const page_cache.RecurrentSnapshot) Error!void {
+            const stream = self.main_gpu.stream;
+            inline for (main_layout.per_slot_states, 0..) |s, i| {
+                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+                try cuda.memory.copyHtoDAsync(base + @as(u64, slot) * s.slot_bytes, snap.buffers[i], stream);
+            }
+            // Synchronize so `snap` host memory can be freed or evicted immediately after restore.
+            if (comptime main_layout.per_slot_states.len > 0) {
+                try self.main_gpu.wait();
+            }
+        }
+
+        // ---- Internal Helpers ---------------------------------------------------
+
+        fn findReqIndex(self: *const Self, id: RequestId) ?usize {
+            for (self.requests.items, 0..) |*req, i| {
+                if (req.id == id) return i;
+            }
+            return null;
+        }
+
+        const StateCounts = struct {
+            active_slots: u32 = 0,
+            queued: u32 = 0,
+            prefilling: u32 = 0,
+            decoding: u32 = 0,
+            swapped: u32 = 0,
+            finished: u32 = 0,
+        };
+
+        fn countStates(self: *const Self) StateCounts {
+            var c: StateCounts = .{};
+            for (self.slot_owner) |owner| {
+                if (owner != null) c.active_slots += 1;
+            }
+            for (self.requests.items) |*req| {
+                switch (req.status) {
+                    .queued => c.queued += 1,
+                    .prefilling => c.prefilling += 1,
+                    .decoding => c.decoding += 1,
+                    .swapped => c.swapped += 1,
+                    .finished, .cancelled => c.finished += 1,
+                }
+            }
+            return c;
+        }
+        fn loadArena(
+            gpa: Allocator,
+            io: std.Io,
+            model_path: []const u8,
+            header: *const weights.gguf.Header,
+            comptime Layout: type,
+        ) Error![]align(runtime.layout.buffer_align) u8 {
+            const arena = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), Layout.weights_bytes);
+            errdefer gpa.free(arena);
+            @memset(arena, 0);
+
+            const file = try std.Io.Dir.cwd().openFile(io, model_path, .{});
+            defer file.close(io);
+            const scratch = try gpa.alloc(u8, 4 << 20);
+            defer gpa.free(scratch);
+
+            if (Layout == mtp_layout and mtp_model.head_q4k) {
+                const src_output = comptime blk: {
+                    @setEvalBranchQuota(100_000);
+                    break :blk main_model.profile.find("output.weight").?;
+                };
+                for (Layout.placements) |placed| {
+                    if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
+                        const dest = arena[placed.arena_offset..][0..placed.device_bytes];
+                        try weights.arena.requantQ6ToSoaQ4(
+                            io,
+                            file,
+                            header.data_offset + src_output.offset,
+                            dest,
+                            @intCast(src_output.shape[0]),
+                            mtp_model.draft_vocab,
+                            scratch,
+                        );
+                    } else {
+                        try weights.arena.read(io, file, header.data_offset, (&placed)[0..1], arena, scratch);
+                    }
+                }
+            } else {
+                try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
+            }
+            return arena;
+        }
+    };
 }
+
+/// Default `ContinuousScheduler` specialization (`spec.default`, Qwen4-35B-A3B).
+pub const ContinuousScheduler: type = Scheduler(spec_mod.default);
 
 fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
     const lim = @min(a.len, b.len);
@@ -2297,8 +2229,17 @@ fn release(result: cuda.Error!void) void {
     result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
 }
 
-test "scheduler recurrent snapshot sizes match Qwen4 dims" {
-    try std.testing.expect(recurrent_sizes.ssm_state_bytes == 32 * 128 * 128 * 4);
-    try std.testing.expect(recurrent_sizes.idx_raw_bytes > 0);
-    try std.testing.expect(kv_page_bytes == @as(usize, page_size) * @as(usize, @intCast(kv_pos_bytes)));
+test "scheduler generic per_slot_states and kv_full_buffers match Qwen4 layout" {
+    const layout = spec_mod.qwen4.main_model.layout;
+    // 1 ple_conv + 30 ssm_conv + 30 ssm_state + 10 idx_k (raw) + optional 10 kv_sink
+    try std.testing.expect(layout.per_slot_states.len >= 71);
+    try std.testing.expectEqual(@as(usize, 10), layout.kv_full_buffers.len);
+    var ssm_ring_count: usize = 0;
+    for (layout.per_slot_states) |s| {
+        if (s.uses_solo_ring) {
+            try std.testing.expectEqual(@as(usize, 32 * 128 * 128 * 4), s.slot_bytes);
+            ssm_ring_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 30), ssm_ring_count);
 }

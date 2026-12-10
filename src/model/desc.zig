@@ -125,7 +125,15 @@ pub const StateKind = union(enum) {
     /// `shiftCells` positions per channel.
     shift: struct { lags: u32, channels: u32 },
     /// Opaque F32 state of a recurrent block.
-    recurrent: struct { elems: u64 },
+    recurrent: struct {
+        elems: u64,
+        /// F32 elements owned per active sequence slot (`0` = global/shared, not
+        /// checkpointed or cloned per sequence; `> 0` = per-slot slice at
+        /// `base + slot * per_slot_elems * 4`).
+        per_slot_elems: u64 = 0,
+        /// True when solo multi-row MTP uses slots `0..ssm_slots-1` as a rollback ring.
+        uses_solo_ring: bool = false,
+    },
 };
 
 /// A persistent buffer a block needs. Bound to a visit: two visits of the same

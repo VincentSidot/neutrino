@@ -292,7 +292,11 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             // Unified pool of `ssmStateSlots()` snapshots (`max(stateRows(), max_slots)`):
             // solo multi-row decode uses slots `0..stateRows()-1` as a rollback ring;
             // multi-client mode assigns one slot per active sequence.
-            .{ .field = "ssm_state", .kind = .{ .recurrent = .{ .elems = @as(u64, cfg.ssmStateSlots()) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size } } },
+            .{ .field = "ssm_state", .kind = .{ .recurrent = .{
+                .elems = @as(u64, cfg.ssmStateSlots()) * dims.ssm_dt_rank * dims.ssm_state_size * dims.ssm_state_size,
+                .per_slot_elems = @as(u64, dims.ssm_dt_rank) * dims.ssm_state_size * dims.ssm_state_size,
+                .uses_solo_ring = true,
+            } } },
         };
 
         const idx_i8: bool = (cfg.kv_format == .q8_0 or cfg.kv_format == .q4_1);
@@ -311,6 +315,7 @@ pub fn Layer(comptime cfg: LayerConfig) type {
                         @as(u64, max_pools) * dims.indexer_dim;
                     break :blk @as(u64, cfg.max_slots) * raw_ring * dims.indexer_dim + pool_elems;
                 },
+                .per_slot_elems = @as(u64, idxRawRing(dims.compress_ratio, cfg.max_rows)) * dims.indexer_dim,
             } } },
         };
         const qsa_base_state: []const desc.StateSlot = if (cfg.kv_format != .q4_1) qsa_core_state else qsa_core_state ++ &[_]desc.StateSlot{
@@ -318,6 +323,7 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             // (`max_slots * 32 KiB/layer` = `320 KiB` solo or `2.5 MiB` at `max_slots = 8`).
             .{ .field = "kv_sink", .kind = .{ .recurrent = .{
                 .elems = @as(u64, cfg.max_slots) * sealkv.sink_tokens * 2 * dims.n_kv_head * dims.head_dim / 2,
+                .per_slot_elems = @as(u64, sealkv.sink_tokens) * 2 * dims.n_kv_head * dims.head_dim / 2,
             } } },
         };
 

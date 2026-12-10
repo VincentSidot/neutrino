@@ -425,6 +425,110 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                 }
             }
 
+            /// Per-sequence-slot VRAM state descriptor (derived automatically from
+            /// `.shift` and `.recurrent.per_slot_elems > 0` slots for generic
+            /// checkpointing, slot clearing, and Free Agent Fork cloning, `#30`).
+            pub const PerSlotState = struct {
+                offset: u64,
+                slot_bytes: usize,
+                is_host: bool,
+                uses_solo_ring: bool,
+            };
+
+            /// All per-sequence-slot state buffers of this layout (empty for pure Transformers).
+            pub const per_slot_states: []const PerSlotState = blk: {
+                @setEvalBranchQuota(10_000_000);
+                var list: []const PerSlotState = &.{};
+                for (bound.visits, 0..) |entry, idx| {
+                    for (entry.visit.block.state, 0..) |slot, slot_idx| {
+                        switch (slot.kind) {
+                            .shift => |sh| {
+                                const bytes: usize = @intCast(@as(u64, model.desc.shiftCells(sh.lags, limits.max_rows)) * sh.channels * @sizeOf(f32));
+                                list = list ++ [_]PerSlotState{.{
+                                    .offset = state_offsets[idx][slot_idx],
+                                    .slot_bytes = bytes,
+                                    .is_host = state_is_host[idx][slot_idx],
+                                    .uses_solo_ring = false,
+                                }};
+                            },
+                            .recurrent => |rec| {
+                                if (rec.per_slot_elems > 0) {
+                                    list = list ++ [_]PerSlotState{.{
+                                        .offset = state_offsets[idx][slot_idx],
+                                        .slot_bytes = @intCast(rec.per_slot_elems * @sizeOf(f32)),
+                                        .is_host = state_is_host[idx][slot_idx],
+                                        .uses_solo_ring = rec.uses_solo_ring,
+                                    }};
+                                }
+                            },
+                            .kv_full, .kv_ring => {},
+                        }
+                    }
+                }
+                break :blk list;
+            };
+
+            /// Flat array of `slot_bytes` matching `per_slot_states` (for `RecurrentSnapshot.alloc`).
+            pub const per_slot_state_sizes: []const usize = blk: {
+                var sizes: [per_slot_states.len]usize = undefined;
+                for (per_slot_states, 0..) |s, i| sizes[i] = s.slot_bytes;
+                const frozen = sizes;
+                break :blk &frozen;
+            };
+
+            /// Full-context KV buffer descriptor (for generic CoW page copies).
+            pub const KvFullBuffer = struct {
+                offset: u64,
+                is_host: bool,
+                pos_bytes: u64,
+            };
+
+            /// All `.kv_full` state buffers in this layout.
+            pub const kv_full_buffers: []const KvFullBuffer = blk: {
+                @setEvalBranchQuota(10_000_000);
+                var list: []const KvFullBuffer = &.{};
+                for (bound.visits, 0..) |entry, idx| {
+                    for (entry.visit.block.state, 0..) |slot, slot_idx| {
+                        switch (slot.kind) {
+                            .kv_full => |kv| {
+                                const pos_b = 2 * @as(u64, kv.heads) * limits.kv_format.bytesFor(kv.head_dim);
+                                list = list ++ [_]KvFullBuffer{.{
+                                    .offset = state_offsets[idx][slot_idx],
+                                    .is_host = state_is_host[idx][slot_idx],
+                                    .pos_bytes = pos_b,
+                                }};
+                            },
+                            else => {},
+                        }
+                    }
+                }
+                break :blk list;
+            };
+
+            /// Hot-cache metadata buffer descriptor (zeroed on recycled physical page IDs).
+            pub const HotMetaBuffer = struct {
+                offset: u64,
+                bytes: usize,
+            };
+
+            /// All `kv_hot_meta` buffers in this layout.
+            pub const kv_hot_meta_buffers: []const HotMetaBuffer = blk: {
+                @setEvalBranchQuota(10_000_000);
+                var list: []const HotMetaBuffer = &.{};
+                for (bound.visits, 0..) |entry, idx| {
+                    for (entry.visit.block.state, 0..) |slot, slot_idx| {
+                        if (std.mem.eql(u8, slot.field, "kv_hot_meta")) {
+                            const slot_bytes = model.budget.stateBytes(slot.kind, limits);
+                            list = list ++ [_]HotMetaBuffer{.{
+                                .offset = state_offsets[idx][slot_idx],
+                                .bytes = @intCast(slot_bytes),
+                            }};
+                        }
+                    }
+                }
+                break :blk list;
+            };
+
             /// Location of a state slot inside this layout's VRAM or pinned host arena.
             pub const StateLoc = struct {
                 offset: u64,

@@ -11,6 +11,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
+const spec_mod = @import("spec.zig");
 const session = @import("session.zig");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
@@ -22,7 +23,7 @@ const Allocator = std.mem.Allocator;
 const max_body_bytes: usize = 4 << 20;
 
 /// Public model identifier advertised by `/v1/models` and responses.
-pub const model_id: []const u8 = "qwen4-35b-a3b";
+pub const model_id: []const u8 = spec_mod.default.model_id;
 
 /// Embedded zero-dependency single-file Web UI served on `GET /`.
 pub const ui_html: []const u8 = @embedFile("ui.html");
@@ -337,8 +338,8 @@ const MultiClientHub = struct {
             .sched = sched,
             .config = config,
             .telemetry = .{
-                .max_ctx = session.Qwen4Session.maxContext(),
-                .prefill_rows = session.Qwen4Session.prefillRows(),
+                .max_ctx = scheduler.ContinuousScheduler.max_ctx,
+                .prefill_rows = scheduler.ContinuousScheduler.max_prefill_rows,
                 .vram_used_mib = ps.vram_used_mib,
                 .vram_total_mib = ps.vram_total_mib,
                 .active_slots = ps.active_slots,
@@ -391,8 +392,8 @@ const MultiClientHub = struct {
         const es = self.sched.elasticStats();
         self.telemetry_mu.lockUncancelable(self.io);
         self.telemetry = .{
-            .max_ctx = session.Qwen4Session.maxContext(),
-            .prefill_rows = session.Qwen4Session.prefillRows(),
+            .max_ctx = scheduler.ContinuousScheduler.max_ctx,
+            .prefill_rows = scheduler.ContinuousScheduler.max_prefill_rows,
             .vram_used_mib = ps.vram_used_mib,
             .vram_total_mib = ps.vram_total_mib,
             .active_slots = ps.active_slots,
@@ -783,8 +784,8 @@ const Backend = union(enum) {
     fn telemetry(self: Backend) TelemetrySnapshot {
         return switch (self) {
             .solo => |s| .{
-                .max_ctx = session.Qwen4Session.maxContext(),
-                .prefill_rows = session.Qwen4Session.prefillRows(),
+                .max_ctx = scheduler.ContinuousScheduler.max_ctx,
+                .prefill_rows = scheduler.ContinuousScheduler.max_prefill_rows,
                 .vram_used_mib = s.vram_used_mib,
                 .vram_total_mib = s.vram_total_mib,
                 .active_slots = 0,
@@ -833,7 +834,7 @@ pub fn serveMultiClient(
     const ps = sched.poolStats();
     std.debug.print(
         "neutrino-serve (multi-client) listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, vram={d}/{d} MiB)\n",
-        .{ config.host, config.port, model_id, session.Qwen4Session.maxContext(), ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
+        .{ config.host, config.port, model_id, scheduler.ContinuousScheduler.max_ctx, ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
     );
 
     const accept_thread = std.Thread.spawn(.{}, acceptLoop, .{ &hub, &listener }) catch return error.OutOfMemory;

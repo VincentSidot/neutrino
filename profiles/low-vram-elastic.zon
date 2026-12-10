@@ -1,0 +1,12 @@
+.{
+    .description = "GPU-sharing profile with Elastic VRAM, 4 concurrent slots, 64k ctx, r=256 prefill",
+    .max_slots = 4,
+    .max_rows = 4,
+    .prefill_rows = 256,
+    .act_bits = 8,
+    .kv_q4_1 = true,
+    .kv_host = true,
+    .kv_hot_blocks = 1024,
+    .max_ctx = 65536,
+    .elastic_vram = true,
+}

@@ -68,6 +68,7 @@ pub const bound = model.resolve.resolve(desc, mtp_model.profile, .{
 /// Layout and plans shared by the host and the kernels.
 pub const layout = runtime.Layout(bound, limits);
 
-test "qwen4_mtp_prefill registers stay compact (<= 96 MiB at <= 256 rows)" {
-    try std.testing.expect(layout.registers_bytes <= 96 * (1 << 20));
+test "qwen4_mtp_prefill registers stay compact (<= 96 MiB base + qsa_idx_scores)" {
+    const idx_scores_bytes: u64 = @as(u64, limits.max_rows) * (limits.max_ctx / dims.compress_ratio) * @sizeOf(f32);
+    try std.testing.expect(layout.registers_bytes <= 96 * (1 << 20) + idx_scores_bytes);
 }

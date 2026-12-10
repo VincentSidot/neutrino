@@ -1,0 +1,13 @@
+.{
+    .description = "Solo 1M ctx with MTP (SealKV q4_1 + host KV + hot LRU 2048 + r=1024 prefill)",
+    .max_slots = 1,
+    .max_rows = 4,
+    .prefill_rows = 1024,
+    .act_bits = 8,
+    .mtp_head_q4k = true,
+    .mtp_draft_vocab = 65536,
+    .kv_q4_1 = true,
+    .kv_host = true,
+    .kv_hot_blocks = 2048,
+    .max_ctx = 1048576,
+}

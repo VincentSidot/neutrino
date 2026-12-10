@@ -37,6 +37,101 @@ const Shared = struct {
 const Cache = std.StringHashMap(*std.Build.Module);
 const plan_options_name = "plan_options";
 
+/// Reusable build configuration loaded via `-Dprofile=<name>` (`profiles/<name>.zon`)
+/// or `-Dprofile=<path.zon>`. Any explicit `-D...` flag on the command line overrides
+/// the value from the profile.
+const BuildProfile = struct {
+    description: []const u8 = "",
+    target_model: ?[]const u8 = null,
+    pack: ?bool = null,
+    clock: ?bool = null,
+    max_rows: ?u32 = null,
+    max_slots: ?u32 = null,
+    prefill_rows: ?u32 = null,
+    max_ctx: ?u32 = null,
+    kv_q8_0: ?bool = null,
+    kv_q4_1: ?bool = null,
+    kv_host: ?bool = null,
+    elastic_vram: ?bool = null,
+    kv_hot_blocks: ?u32 = null,
+    act_bits: ?u8 = null,
+    mtp_draft_vocab: ?u32 = null,
+    mtp_head_q4k: ?bool = null,
+    mtp_ple: ?[]const u8 = null,
+};
+
+fn resolveProfilePath(b: *std.Build, arg: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, arg, ".zon") or std.mem.findScalar(u8, arg, '/') != null) {
+        return arg;
+    }
+    return b.fmt("profiles/{s}.zon", .{arg});
+}
+
+fn loadProfile(b: *std.Build, arg: []const u8) BuildProfile {
+    const path = resolveProfilePath(b, arg);
+    const dir = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else b.root.root_dir.handle;
+    const raw = dir.readFileAllocOptions(b.graph.io, path, b.allocator, .limited(64 * 1024), .of(u8), 0) catch |err| {
+        std.debug.panic("failed to read build profile '{s}' ({t}); run `zig build profiles` to list available profiles", .{ path, err });
+    };
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    return std.zon.parse.fromSlice(BuildProfile, .{
+        .gpa = b.allocator,
+        .arena = b.allocator,
+        .source = raw,
+        .diagnostics = &diagnostics,
+    }) catch |err| {
+        std.debug.panic("invalid ZON in build profile '{s}' ({t}): {any}", .{ path, err, diagnostics });
+    };
+}
+
+fn formatProfilesListing(b: *std.Build) []const u8 {
+    const io = b.graph.io;
+    var dir = b.root.root_dir.handle.openDir(io, "profiles", .{ .iterate = true }) catch return "No profiles/ directory found.\n";
+    defer dir.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var iter = dir.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zon")) continue;
+        names.append(b.allocator, b.allocator.dupe(u8, entry.name) catch @panic("OOM")) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(b.allocator, "Available build profiles (use `-Dprofile=<name>`, explicit `-D...` flags override):\n") catch @panic("OOM");
+    for (names.items) |file_name| {
+        const stem = file_name[0 .. file_name.len - ".zon".len];
+        const prof = loadProfile(b, stem);
+        const line = b.fmt(
+            "  {s: <18} slots={d} rows={d} prefill={d} ctx={d} act={d} kv_q4_1={} kv_host={} hot={d} elastic={} mtp_q4k={} shortlist={d}\n",
+            .{
+                stem,
+                prof.max_slots orelse 1,
+                prof.max_rows orelse 1,
+                prof.prefill_rows orelse 32,
+                prof.max_ctx orelse 0,
+                prof.act_bits orelse 16,
+                prof.kv_q4_1 orelse false,
+                prof.kv_host orelse false,
+                prof.kv_hot_blocks orelse 0,
+                prof.elastic_vram orelse false,
+                prof.mtp_head_q4k orelse false,
+                prof.mtp_draft_vocab orelse 0,
+            },
+        );
+        out.appendSlice(b.allocator, line) catch @panic("OOM");
+        if (prof.description.len > 0) {
+            out.appendSlice(b.allocator, b.fmt("                     {s}\n", .{prof.description})) catch @panic("OOM");
+        }
+    }
+    return out.items;
+}
+
 /// A module whose `images` are the embedded kernel modules of a model, in
 /// part order: what `engine.Engine.init` loads.
 fn imagesModule(b: *std.Build, name: []const u8, images: []const std.Build.LazyPath) *std.Build.Module {
@@ -64,25 +159,31 @@ const shared_modules = [_]*const Shared{ &quant, &mathx, &model, &runtime, &bloc
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const target_model = b.option([]const u8, "target-model", "Default model target for run, test, ptx, sass, assemble (default: toy; inkling2_mini kept as a separate target)") orelse "toy";
+    const profile_arg = b.option([]const u8, "profile", "Load build options from profiles/<name>.zon (or a .zon path); explicit -D flags override the profile");
+    const prof: BuildProfile = if (profile_arg) |arg| loadProfile(b, arg) else .{};
+    const target_model = b.option([]const u8, "target-model", "Default model target for run, test, ptx, sass, assemble (default: toy; inkling2_mini kept as a separate target)") orelse prof.target_model orelse "toy";
 
     var cache: Cache = .init(b.allocator);
     const plan_options = b.addOptions();
-    plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse true);
-    plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse false);
-    plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse 1);
-    plan_options.addOption(u32, "max_slots", b.option(u32, "max-slots", "Concurrent active sequence slots for paged multi-client KV/GDN state (1: contiguous single-sequence; e.g. 8 for multi-client)") orelse 1);
-    plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 1024)") orelse 32);
-    plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse 0);
-    plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse false);
-    plan_options.addOption(bool, "kv_q4_1", b.option(bool, "kv-q4-1", "Quantize QSA KV cache to SealKV 4-bit (RHT256 + asymmetric q4_1 blk32 + 16-token F16 sink, 160 B/head = 3.2x smaller than F16) and pooled indexer keys to int8") orelse false);
-    plan_options.addOption(bool, "kv_host", b.option(bool, "kv-host", "Place full-context KV caches in zero-copy pinned host RAM for 250k-1M context") orelse false);
-    plan_options.addOption(bool, "elastic_vram", b.option(bool, "elastic-vram", "Enable dynamic elastic MoE expert VRAM slabs + zero-copy pinned host mirror (#22)") orelse false);
-    plan_options.addOption(u32, "kv_hot_blocks", b.option(u32, "kv-hot-blocks", "Per-QSA-layer VRAM hot LRU cache size in 4-token blocks when -Dkv-host=true (0 = disabled)") orelse 0);
-    plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse 16);
-    plan_options.addOption(u32, "mtp_draft_vocab", b.option(u32, "mtp-draft-vocab", "Vocabulary prefix size for the MTP draft LM head (0: full vocab; e.g. 65536 or 98304 for 0-VRAM shortlist)") orelse 0);
-    plan_options.addOption(bool, "mtp_head_q4k", b.option(bool, "mtp-head-q4k", "Requantize the MTP draft LM head from Q6_K to full-vocab SoA Q4_K (~273 MiB extra VRAM, zero language bias)") orelse false);
+    plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse prof.pack orelse true);
+    plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse prof.clock orelse false);
+    plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse prof.max_rows orelse 1);
+    plan_options.addOption(u32, "max_slots", b.option(u32, "max-slots", "Concurrent active sequence slots for paged multi-client KV/GDN state (1: contiguous single-sequence; e.g. 8 for multi-client)") orelse prof.max_slots orelse 1);
+    plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 1024)") orelse prof.prefill_rows orelse 32);
+    plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse prof.max_ctx orelse 0);
+    plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse prof.kv_q8_0 orelse false);
+    plan_options.addOption(bool, "kv_q4_1", b.option(bool, "kv-q4-1", "Quantize QSA KV cache to SealKV 4-bit (RHT256 + asymmetric q4_1 blk32 + 16-token F16 sink, 160 B/head = 3.2x smaller than F16) and pooled indexer keys to int8") orelse prof.kv_q4_1 orelse false);
+    plan_options.addOption(bool, "kv_host", b.option(bool, "kv-host", "Place full-context KV caches in zero-copy pinned host RAM for 250k-1M context") orelse prof.kv_host orelse false);
+    plan_options.addOption(bool, "elastic_vram", b.option(bool, "elastic-vram", "Enable dynamic elastic MoE expert VRAM slabs + zero-copy pinned host mirror (#22)") orelse prof.elastic_vram orelse false);
+    plan_options.addOption(u32, "kv_hot_blocks", b.option(u32, "kv-hot-blocks", "Per-QSA-layer VRAM hot LRU cache size in 4-token blocks when -Dkv-host=true (0 = disabled)") orelse prof.kv_hot_blocks orelse 0);
+    plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse prof.act_bits orelse 16);
+    plan_options.addOption(u32, "mtp_draft_vocab", b.option(u32, "mtp-draft-vocab", "Vocabulary prefix size for the MTP draft LM head (0: full vocab; e.g. 65536 or 98304 for 0-VRAM shortlist)") orelse prof.mtp_draft_vocab orelse 0);
+    plan_options.addOption(bool, "mtp_head_q4k", b.option(bool, "mtp-head-q4k", "Requantize the MTP draft LM head from Q6_K to full-vocab SoA Q4_K (~273 MiB extra VRAM, zero language bias)") orelse prof.mtp_head_q4k orelse false);
     cache.put(plan_options_name, plan_options.createModule()) catch @panic("OOM");
+
+    const profiles_cmd = b.addSystemCommand(&.{ "printf", "%s", formatProfilesListing(b) });
+    profiles_cmd.has_side_effects = true;
+    b.step("profiles", "List available build profiles in profiles/*.zon").dependOn(&profiles_cmd.step);
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "target_model", target_model);
@@ -481,7 +582,7 @@ pub fn build(b: *std.Build) void {
         mtp_options.addOption([]const u8, "prompt", b.option([]const u8, "mtp-prompt", "Reference prompt to seed MTP speculative decoding (p1..p4, long1)") orelse "long1");
         mtp_options.addOption(u32, "prefill", b.option(u32, "mtp-prefill", "Prompt tokens to prefill before greedy generation") orelse 256);
         mtp_options.addOption(u32, "gen", b.option(u32, "mtp-gen", "Greedy tokens to generate and verify losslessly") orelse 128);
-        mtp_options.addOption([]const u8, "ple", b.option([]const u8, "mtp-ple", "Host PLE Shard 2 backend: mmap (default), prefetch (MADV_WILLNEED), or direct (0-RAM O_DIRECT + io_uring QD=16)") orelse "mmap");
+        mtp_options.addOption([]const u8, "ple", b.option([]const u8, "mtp-ple", "Host PLE Shard 2 backend: mmap (default), prefetch (MADV_WILLNEED), or direct (0-RAM O_DIRECT + io_uring QD=16)") orelse prof.mtp_ple orelse "mmap");
         const mtp_mod = b.createModule(.{
             .root_source_file = b.path("tests/qwen4_mtp.zig"),
             .target = target,
@@ -742,7 +843,7 @@ pub fn build(b: *std.Build) void {
     // reports (formatting is checked there by the `require_fmt` rule).
     const fmt_step = b.step("fmt", "Format sources in place");
     fmt_step.dependOn(&b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("tools"), b.path("tests") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("profiles"), b.path("src"), b.path("tools"), b.path("tests") },
     }).step);
 
     const lint_step = b.step("lint", "Lint sources (zlinter)");

@@ -1,0 +1,11 @@
+.{
+    .description = "Solo max-speed 32k ctx in VRAM (MTP Q4_K + 64k shortlist, SealKV q4_1, r=1024 prefill)",
+    .max_slots = 1,
+    .max_rows = 4,
+    .prefill_rows = 1024,
+    .act_bits = 8,
+    .mtp_head_q4k = true,
+    .mtp_draft_vocab = 65536,
+    .kv_q4_1 = true,
+    .max_ctx = 32768,
+}

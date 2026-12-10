@@ -1,0 +1,12 @@
+.{
+    .description = "Full 1M context, 8 concurrent slots, Elastic VRAM, SealKV q4_1 + host KV + hot LRU 2048 + r=1024 prefill",
+    .max_slots = 8,
+    .max_rows = 8,
+    .prefill_rows = 1024,
+    .act_bits = 8,
+    .kv_q4_1 = true,
+    .kv_host = true,
+    .kv_hot_blocks = 2048,
+    .max_ctx = 1048576,
+    .elastic_vram = true,
+}

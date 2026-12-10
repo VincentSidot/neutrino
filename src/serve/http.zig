@@ -354,6 +354,7 @@ const MultiClientHub = struct {
 
     fn init(gpa: Allocator, io: std.Io, sched: *scheduler.ContinuousScheduler, config: Config) MultiClientHub {
         const ps = sched.poolStats();
+        const es = sched.elasticStats();
         return .{
             .gpa = gpa,
             .io = io,
@@ -372,6 +373,12 @@ const MultiClientHub = struct {
                 .kv_total_tokens = @as(u64, ps.total_pages) * page_cache.page_size,
                 .shared_prefix_pages = ps.radix_cached_pages,
                 .aggregate_decode_tps = 0.0,
+                .elastic_enabled = es != null,
+                .auto_vram = config.auto_vram and es != null,
+                .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
+                .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
+                .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
+                .moe_policy = if (es) |s| s.active_policy else .auto,
             },
         };
     }

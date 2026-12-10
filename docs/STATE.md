@@ -499,7 +499,18 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - `prefill-rows=256`: **`3,285.9 tok/s`** (`311.6 ms` / 1024 tok, `8.72×`, `3,210.1 tok/s` / 2048 tok, `3,171.1 tok/s` / 256 tok, `KL = 2.221e-4`, `21,119 MiB`).
       - `prefill-rows=512`: **`3,685.8 tok/s`** (`277.8 ms` / 1024 tok, `9.80×`, `3,642.0 tok/s` / 2048 tok, `3,184.9 tok/s` / 256 tok, `KL = 9.147e-6`, `21,189 MiB`).
       - `prefill-rows=1024`: **`4,030.4 tok/s`** (`254.1 ms` / 1024 tok, **`10.68×`** vs baseline, **`3,970.4 tok/s` / 2048 tok** (`515.8 ms`, `10.64×`), `3,204.6 tok/s` / 256 tok, `+mtp catchup: 2,995.0 / 2,957.1 tok/s`, `KL = 4.961e-5`, **`21,331 MiB <= 22 GiB`**).
-  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#36`) complete.**
+  - **SMEM Atomic MoE Grouping, 4-Warp HC/Q8 Split-K & Compact `24 KiB` `Q5_K` `tile_t=64` (`lot11-prefill`, `#37`, 2026-12-10)**:
+    - Driven by `nsys --cuda-graph-trace=node` (`247.5 ms` GPU busy, `0.01 ms` CUDA-graph gaps):
+      - **`moeGroupByExpert`**: replaced `O(256 × 8192)` per-expert full scans (`9.4 ms`) with 256-thread SMEM atomic histogram + scatter (`O(live * top_k / 256)`, `2 KiB` SMEM).
+      - **`idx_raw_ring` & `qsaIdxKRawSave`**: aligned `idx_raw_ring` to `cfg.stateRows()` in `root.zig`/`prefill.zig` (fixing `idx_k` layout offset for `r >= 128` and cutting 2112-tok sparse KL by **4.6–11.6×**) and clamped `keep = @min(live, kpool)` (`1.8 ms → ~0.01 ms`).
+      - **`moeCombinePrefill`**: vectorized to `@Vector(4, f32)` (`LDG.E.128` / `STG.E.128`, 4× smaller grid).
+      - **4-warp `prefillSplitKQ8Gemm` & `hc_gate_mix`**: upgraded `linear_attn_out`, `attn_output`, `hc_down_inject` (`REG: 80, STACK: 0, 24 KiB` via 64-byte coalesced weight staging + `tile_t=64`, runtime `while (sub32 < 8)` keeping `hc_down` at 2 CTAs/SM), and `hc_gate_mix` (`4` warps/CTA = 64 cols, coalesced `STG.E.128` `cur` store, parallel 2× `quantizeSub32`, `REG: 95, STACK: 0, 12 KiB`).
+      - **Compact `Q8_32` staging (`stageImmaSuperblock32`) & `tile_t=64` `Q5_K`/`Q8_0` `prefillGemm`**: halves `smem_s`/`smem_n` from 16 to 8 entries (`20 KiB`) + `4 KiB` half-superblock `Q5_K` `qs` SMEM = **`24 KiB` exact (2 CTAs/SM)** with `REG: 110, STACK: 0` on `gdn_qkvz` and `REG: 72, STACK: 0` on `qsa_q`.
+    - Verified on RTX 3090 (`test-qwen4-prefill`, `max_ctx=4096`, `act_bits=8`, **5/5 100 % exact top-1**):
+      - `prefill-rows=256` (`70 MiB`, `20,985 MiB` card): **`3,482.2 tok/s`** (`294.1 ms` / 1024 tok), `3,426.7 tok/s` / 2048 tok, `3,365.6 tok/s` / 256 tok, `KL = 1.916e-5`.
+      - `prefill-rows=512` (`141 MiB`, `21,055 MiB` card): **`4,068.1 tok/s`** (`251.7 ms` / 1024 tok — **>4k tok/s at `r=512`**), `4,022.5 tok/s` / 2048 tok, `KL = 1.073e-5`.
+      - `prefill-rows=1024` (`283 MiB`, **`21,197 MiB` = `20.70 GiB <= 22 GiB`**): **`4,527.6 tok/s`** (`226.2 ms` / 1024 tok, **`24.98×`** vs `r=1`, **`+497.2 tok/s`** vs `#36`), **`4,476.2 tok/s`** (`457.5 ms` / 2048 tok, `24.87×`), `3,370.3 tok/s` / 256 tok, **`KL = 1.073e-5`**.
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#37`) complete.**
     Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

@@ -636,6 +636,96 @@ inline fn imma1632AccumSub32(
     }
 }
 
+/// Compact `Q8_32` super-block staging: stages all 16 `q8` sub-blocks (`16 * tile_t * 16` B)
+/// plus only the 8 `Q8_32` scales (`8 * tile_t * 4` B) and optional 8 sums (`8 * tile_t * 4` B),
+/// saving 4 KiB at `tile_t = 64` so `Q5_K` `prefillGemm` fits in `24 KiB` SMEM (2 CTAs/SM).
+inline fn stageImmaSuperblock32(
+    x: anytype,
+    b: anytype,
+    comptime op: Operand,
+    comptime tile_t: u32,
+    comptime need_sums: bool,
+    tile_start: u32,
+    tile_len: u32,
+    k_sub0: u32,
+) void {
+    const q_bytes: usize = 16 * tile_t * 16;
+    const s_bytes: usize = 8 * tile_t * 4;
+    const smem_q_v4 = x.staged(@Vector(4, u32), 0);
+    const smem_s = x.staged(f32, q_bytes);
+    const smem_n = if (comptime need_sums) x.staged(i32, q_bytes + s_bytes) else undefined;
+    const total = tile_len * 16;
+    var idx = x.lane;
+    while (idx < total) : (idx += x.lanes) {
+        const t = idx >> 4;
+        const sub = idx & 15;
+        const tok = tile_start + t;
+        const src_q = b.regInts(op.words, tok) + (k_sub0 + sub) * 4;
+        const q_space = comptime @typeInfo(@TypeOf(src_q)).pointer.attrs.@"addrspace" orelse .generic;
+        smem_q_v4[sub * tile_t + t] = @as(*align(16) addrspace(q_space) const @Vector(4, u32), @ptrCast(@alignCast(src_q))).*;
+        if ((sub & 1) == 0) {
+            const dst32 = (sub >> 1) * tile_t + t;
+            smem_s[dst32] = b.reg(op.scales, tok)[k_sub0 + sub];
+            if (comptime need_sums) smem_n[dst32] = b.regAs(i32, op.sums, tok)[k_sub0 + sub];
+        }
+    }
+}
+
+/// Companion to `stageImmaSuperblock32`: accumulates one `Q8_32` sub-block (`sub32 = 0..7`)
+/// using `IMMA.16832` with compact 8-entry `smem_s` / `smem_n`.
+inline fn imma1632AccumSub32Compact(
+    x: anytype,
+    comptime tile_t: u32,
+    comptime need_sums: bool,
+    tile_len: u32,
+    sub32: u32,
+    group_id: u32,
+    tid: u32,
+    w_a0: u32,
+    w_a1: u32,
+    w_a2: u32,
+    w_a3: u32,
+    w_scale0: f32,
+    w_scale1: f32,
+    w_min0: f32,
+    w_min1: f32,
+    accs_lo: *[tile_t / 4]f32,
+    accs_hi: *[tile_t / 4]f32,
+) void {
+    const n_tiles = comptime tile_t / 8;
+    const q_bytes: usize = 16 * tile_t * 16;
+    const s_bytes: usize = 8 * tile_t * 4;
+    const smem_q = x.staged(u32, 0);
+    const smem_s = x.staged(f32, q_bytes);
+    const smem_n = if (comptime need_sums) x.staged(i32, q_bytes + s_bytes) else undefined;
+    const sub_lo = sub32 * 2;
+    const q_lo_base = sub_lo * tile_t * 4;
+    const q_hi_base = (sub_lo + 1) * tile_t * 4;
+    const s32_base = sub32 * tile_t;
+    inline for (0..n_tiles) |nt| {
+        if (nt == 0 or tile_len > nt * 8) {
+            const tok_off = (nt * 8 + group_id) * 4 + tid;
+            const b0 = smem_q[q_lo_base + tok_off];
+            const b1 = smem_q[q_hi_base + tok_off];
+            const res = imma16832(w_a0, w_a1, w_a2, w_a3, b0, b1);
+            const s0 = smem_s[s32_base + nt * 8 + tid * 2];
+            const s1 = smem_s[s32_base + nt * 8 + tid * 2 + 1];
+            accs_lo[2 * nt + 0] = @mulAdd(f32, @floatFromInt(res.d0), w_scale0 * s0, accs_lo[2 * nt + 0]);
+            accs_lo[2 * nt + 1] = @mulAdd(f32, @floatFromInt(res.d1), w_scale0 * s1, accs_lo[2 * nt + 1]);
+            accs_hi[2 * nt + 0] = @mulAdd(f32, @floatFromInt(res.d2), w_scale1 * s0, accs_hi[2 * nt + 0]);
+            accs_hi[2 * nt + 1] = @mulAdd(f32, @floatFromInt(res.d3), w_scale1 * s1, accs_hi[2 * nt + 1]);
+            if (comptime need_sums) {
+                const n0 = smem_n[s32_base + nt * 8 + tid * 2];
+                const n1 = smem_n[s32_base + nt * 8 + tid * 2 + 1];
+                accs_lo[2 * nt + 0] = @mulAdd(f32, @floatFromInt(n0), -(w_min0 * s0), accs_lo[2 * nt + 0]);
+                accs_lo[2 * nt + 1] = @mulAdd(f32, @floatFromInt(n1), -(w_min0 * s1), accs_lo[2 * nt + 1]);
+                accs_hi[2 * nt + 0] = @mulAdd(f32, @floatFromInt(n0), -(w_min1 * s0), accs_hi[2 * nt + 0]);
+                accs_hi[2 * nt + 1] = @mulAdd(f32, @floatFromInt(n1), -(w_min1 * s1), accs_hi[2 * nt + 1]);
+            }
+        }
+    }
+}
+
 /// Cooperatively copies `tile_len` (`1..tile_t`) quantised operands (each
 /// `subs` sub-blocks) from `op` starting at `(tile_start, sub_off)` into SMEM
 /// using 128-bit `LDG.E.128` / `STS.128` transfers (`byte_stride =
@@ -734,7 +824,7 @@ fn prefillGemm(
 ) desc.Phase {
     if (comptime quant.act.bits == 8 and elems % 256 == 0 and out_rows >= 64 and out_rows % 16 == 0) {
         const grid_tokens = true;
-        const tile_t: u32 = comptime if (out_rows <= 64) 8 else if (out_rows <= 2048) 16 else 32;
+        const tile_t: u32 = comptime if (out_rows <= 64) 8 else if (out_rows <= 2048) 16 else if (desc.prefill_rows >= 256) 64 else 32;
         const n_tiles: u32 = tile_t / 8;
         const rows_per_warp: u32 = 16;
         const n_warps: u32 = out_rows / rows_per_warp;
@@ -745,9 +835,10 @@ fn prefillGemm(
         else
             1;
         const n_blocks: u32 = elems / 256;
-        const act_smem_bytes: u32 = 16 * tile_t * (16 + 4 + 4);
-        // Reserve `rows_per_warp * 128 B` per warp for coalesced Q5_K `qs` SMEM staging.
-        const weight_smem_bytes: u32 = per_cta * rows_per_warp * 128;
+        // Compact Q8_32 staging: 16*tile_t*16 (q8) + 8*tile_t*4 (scales) + 8*tile_t*4 (sums)
+        // = 20 KiB at tile_t=64 + 4 KiB half-superblock Q5_K qs SMEM = 24 KiB EXACT (2 CTAs/SM!).
+        const act_smem_bytes: u32 = 16 * tile_t * 16 + 8 * tile_t * 8;
+        const weight_smem_bytes: u32 = per_cta * rows_per_warp * 64;
         const scratch_bytes: u32 = act_smem_bytes + weight_smem_bytes;
         const impl = struct {
             fn items(rows: u32) u32 {
@@ -771,8 +862,8 @@ fn prefillGemm(
                 const row_warp: u32 = row_cta * per_cta + warp_local;
                 const group_id = member >> 2;
                 const tid = member & 3;
-                const r_sub = member >> 3; // 0..3
-                const r_run = member & 7; // 0..7
+                const r_sub4 = member >> 2; // 0..7 (8 rows loaded in parallel)
+                const r_run4 = member & 3; // 0..3 (4 x 16 B = 64 B coalesced per row)
                 const warp_row0 = row_warp * rows_per_warp;
                 const row0 = warp_row0 + group_id;
                 const row1 = row0 + 8;
@@ -787,8 +878,8 @@ fn prefillGemm(
                 const Wide16 = *align(16) addrspace(w_space) const @Vector(4, u32);
                 const U32Const = *align(4) addrspace(w_space) const u32;
 
-                const qs_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * (rows_per_warp * 8);
-                const qs_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * (rows_per_warp * 32);
+                const qs_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * (rows_per_warp * 4);
+                const qs_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * (rows_per_warp * 16);
 
                 var tile_start: u32 = if (comptime grid_tokens) tok_tile * tile_t else 0;
                 const tile_end: u32 = if (comptime grid_tokens) @min(live, tile_start + tile_t) else live;
@@ -799,16 +890,7 @@ fn prefillGemm(
 
                     var blk: u32 = 0;
                     while (blk < n_blocks) : (blk += 1) {
-                        stageImmaSuperblock(x, b, op, tile_t, need_sums, tile_start, tile_len, blk * 16);
-
-                        if (comptime fmt == .q5_k) {
-                            const qs_off = @as(u64, blk) * 176 + 48 + @as(u64, r_run) * 16;
-                            inline for (0..4) |g| {
-                                const lr: u32 = r_sub + @as(u32, @intCast(g)) * 4;
-                                const qw = @as(Wide16, @ptrCast(@alignCast(warp_base + @as(u64, lr) * row_stride + qs_off))).*;
-                                qs_smem_v4[lr * 8 + (r_run ^ (lr & 7))] = qw;
-                            }
-                        }
+                        stageImmaSuperblock32(x, b, op, tile_t, need_sums, tile_start, tile_len, blk * 16);
                         asm volatile ("bar.sync 0;");
 
                         if (comptime fmt == .q8_0) {
@@ -816,7 +898,8 @@ fn prefillGemm(
                             const w_blk1 = row1_ptr + @as(u64, blk) * 256;
                             const scales0_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row0_ptr + elems));
                             const scales1_f16: [*]align(2) addrspace(w_space) const f16 = @ptrCast(@alignCast(row1_ptr + elems));
-                            inline for (0..8) |sub32| {
+                            var sub32: u32 = 0;
+                            while (sub32 < 8) : (sub32 += 1) {
                                 const ws0: f32 = scales0_f16[blk * 8 + sub32];
                                 const ws1: f32 = scales1_f16[blk * 8 + sub32];
                                 const off_lo = @as(usize, sub32) * 32 + tid * 4;
@@ -824,7 +907,7 @@ fn prefillGemm(
                                 const w_a1 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo))).*;
                                 const w_a2 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo + 16))).*;
                                 const w_a3 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo + 16))).*;
-                                imma1632AccumSub32(x, tile_t, false, tile_len, @intCast(sub32), group_id, tid, w_a0, w_a1, w_a2, w_a3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
+                                imma1632AccumSub32Compact(x, tile_t, false, tile_len, sub32, group_id, tid, w_a0, w_a1, w_a2, w_a3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
                             }
                         } else if (comptime fmt == .q5_k) {
                             const base0 = row0_ptr + @as(u64, blk) * 176;
@@ -835,27 +918,40 @@ fn prefillGemm(
                             const header1 = @as(Wide16, @ptrCast(@alignCast(base1))).*;
                             const qh1_lo = @as(U32Const, @ptrCast(@alignCast(base1 + 16 + tid * 4))).*;
                             const qh1_hi = @as(U32Const, @ptrCast(@alignCast(base1 + 32 + tid * 4))).*;
-                            inline for (0..8) |sub32| {
-                                const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
-                                const f1 = quant.k_quants.decodeHeaderK4(header1, @intCast(sub32));
-                                const pair: u32 = @intCast(sub32 >> 1);
-                                const is_hi = (sub32 & 1) != 0;
-                                const qh_shift: u5 = @intCast(sub32);
-                                const swiz_lo: u32 = (pair * 2) ^ group_id;
-                                const swiz_hi: u32 = (pair * 2 + 1) ^ group_id;
-                                const nibs0_lo = qs_smem_u32[(group_id * 8 + swiz_lo) * 4 + tid];
-                                const nibs1_lo = qs_smem_u32[((group_id + 8) * 8 + swiz_lo) * 4 + tid];
-                                const nibs0_hi = qs_smem_u32[(group_id * 8 + swiz_hi) * 4 + tid];
-                                const nibs1_hi = qs_smem_u32[((group_id + 8) * 8 + swiz_hi) * 4 + tid];
-                                const low0_lo = if (is_hi) (nibs0_lo >> 4) & 0x0f0f0f0f else nibs0_lo & 0x0f0f0f0f;
-                                const low1_lo = if (is_hi) (nibs1_lo >> 4) & 0x0f0f0f0f else nibs1_lo & 0x0f0f0f0f;
-                                const low0_hi = if (is_hi) (nibs0_hi >> 4) & 0x0f0f0f0f else nibs0_hi & 0x0f0f0f0f;
-                                const low1_hi = if (is_hi) (nibs1_hi >> 4) & 0x0f0f0f0f else nibs1_hi & 0x0f0f0f0f;
-                                const high0_lo = ((qh0_lo >> qh_shift) & 0x01010101) << 4;
-                                const high1_lo = ((qh1_lo >> qh_shift) & 0x01010101) << 4;
-                                const high0_hi = ((qh0_hi >> qh_shift) & 0x01010101) << 4;
-                                const high1_hi = ((qh1_hi >> qh_shift) & 0x01010101) << 4;
-                                imma1632AccumSub32(x, tile_t, true, tile_len, @intCast(sub32), group_id, tid, low0_lo | high0_lo, low1_lo | high1_lo, low0_hi | high0_hi, low1_hi | high1_hi, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
+                            var half64: u32 = 0;
+                            while (half64 < 2) : (half64 += 1) {
+                                const qs_off = @as(u64, blk) * 176 + 48 + @as(u64, half64) * 64 + @as(u64, r_run4) * 16;
+                                inline for (0..2) |g| {
+                                    const lr: u32 = r_sub4 + @as(u32, @intCast(g)) * 8;
+                                    const qw = @as(Wide16, @ptrCast(@alignCast(warp_base + @as(u64, lr) * row_stride + qs_off))).*;
+                                    qs_smem_v4[lr * 4 + (r_run4 ^ (lr & 3))] = qw;
+                                }
+                                asm volatile ("bar.warp.sync 0xffffffff;");
+                                var loc_sub: u32 = 0;
+                                while (loc_sub < 4) : (loc_sub += 1) {
+                                    const sub32: u32 = half64 * 4 + loc_sub;
+                                    const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
+                                    const f1 = quant.k_quants.decodeHeaderK4(header1, @intCast(sub32));
+                                    const loc_pair: u32 = loc_sub >> 1;
+                                    const is_hi = (loc_sub & 1) != 0;
+                                    const qh_shift: u5 = @intCast(sub32);
+                                    const swiz_lo: u32 = (loc_pair * 2) ^ (group_id & 3);
+                                    const swiz_hi: u32 = (loc_pair * 2 + 1) ^ (group_id & 3);
+                                    const nibs0_lo = qs_smem_u32[(group_id * 4 + swiz_lo) * 4 + tid];
+                                    const nibs1_lo = qs_smem_u32[((group_id + 8) * 4 + swiz_lo) * 4 + tid];
+                                    const nibs0_hi = qs_smem_u32[(group_id * 4 + swiz_hi) * 4 + tid];
+                                    const nibs1_hi = qs_smem_u32[((group_id + 8) * 4 + swiz_hi) * 4 + tid];
+                                    const low0_lo = if (is_hi) (nibs0_lo >> 4) & 0x0f0f0f0f else nibs0_lo & 0x0f0f0f0f;
+                                    const low1_lo = if (is_hi) (nibs1_lo >> 4) & 0x0f0f0f0f else nibs1_lo & 0x0f0f0f0f;
+                                    const low0_hi = if (is_hi) (nibs0_hi >> 4) & 0x0f0f0f0f else nibs0_hi & 0x0f0f0f0f;
+                                    const low1_hi = if (is_hi) (nibs1_hi >> 4) & 0x0f0f0f0f else nibs1_hi & 0x0f0f0f0f;
+                                    const high0_lo = ((qh0_lo >> qh_shift) & 0x01010101) << 4;
+                                    const high1_lo = ((qh1_lo >> qh_shift) & 0x01010101) << 4;
+                                    const high0_hi = ((qh0_hi >> qh_shift) & 0x01010101) << 4;
+                                    const high1_hi = ((qh1_hi >> qh_shift) & 0x01010101) << 4;
+                                    imma1632AccumSub32Compact(x, tile_t, true, tile_len, sub32, group_id, tid, low0_lo | high0_lo, low1_lo | high1_lo, low0_hi | high0_hi, low1_hi | high1_hi, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
+                                }
+                                if (half64 == 0) asm volatile ("bar.warp.sync 0xffffffff;");
                             }
                         } else @compileError("prefillGemm IMMA unsupported format " ++ @tagName(fmt));
 
@@ -960,17 +1056,17 @@ fn prefillSplitKQ8Gemm(
     if (comptime quant.act.bits == 8) {
         const use_m16k32 = true;
         const grid_tokens = true;
-        const tile_t: u32 = comptime if (out_rows < 1024) 16 else if (desc.prefill_rows >= 512) 64 else 32;
+        const tile_t: u32 = comptime if (desc.prefill_rows >= 512) 64 else if (desc.prefill_rows >= 256) 32 else 16;
         const n_tiles: u32 = tile_t / 8;
         const rows_per_warp: u32 = if (use_m16k32) 16 else 8;
         const raw_warps: u32 = (out_rows + rows_per_warp - 1) / rows_per_warp;
-        const per_cta: u32 = 2;
+        const per_cta: u32 = 4;
         const warps_per_split: u32 = ((raw_warps + per_cta - 1) / per_cta) * per_cta;
         const split_warps: u32 = splits * warps_per_split;
         const n_blocks: u32 = slice_elems / 256; // 8
         const act_smem_bytes: u32 = 16 * tile_t * (16 + 4);
         const coalesced_q8 = comptime (out_rows >= 1024 and out_rows % (per_cta * rows_per_warp) == 0);
-        const weight_smem_bytes: u32 = if (coalesced_q8) per_cta * rows_per_warp * 128 else 0;
+        const weight_smem_bytes: u32 = if (coalesced_q8) per_cta * rows_per_warp * 64 else 0;
         const scratch_bytes: u32 = act_smem_bytes + weight_smem_bytes;
         const impl = struct {
             fn items(rows: u32) u32 {
@@ -995,8 +1091,6 @@ fn prefillSplitKQ8Gemm(
                 const row_warp = rem_warp % warps_per_split;
                 const group_id = member >> 2;
                 const tid = member & 3;
-                const r_sub = member >> 3;
-                const r_run = member & 7;
                 const warp_row0 = row_warp * rows_per_warp;
                 const raw_row = warp_row0 + group_id;
                 const row = @min(raw_row, out_rows - 1);
@@ -1029,49 +1123,52 @@ fn prefillSplitKQ8Gemm(
                         stageImmaSuperblock(x, b, op, tile_t, false, tile_start, tile_len, split * slice_subs + blk * 16);
                         asm volatile ("bar.sync 0;");
                         if (comptime coalesced_q8 and (row_stride % 16 == 0)) {
-                            const w_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * (rows_per_warp * 8);
-                            const w_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * (rows_per_warp * 32);
-                            var half128: u32 = 0;
-                            while (half128 < 2) : (half128 += 1) {
-                                const blk_off = @as(u64, blk) * 256 + @as(u64, half128) * 128 + @as(u64, r_run) * 16;
-                                const n_groups: usize = if (comptime use_m16k32) 4 else 2;
+                            const w_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * (rows_per_warp * 4);
+                            const w_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * (rows_per_warp * 16);
+                            const r_sub4 = member >> 2; // 0..7 (8 rows loaded in parallel)
+                            const r_run4 = member & 3; // 0..3 (4 x 16 B = 64 B coalesced per row)
+                            var chunk64: u32 = 0;
+                            while (chunk64 < 4) : (chunk64 += 1) {
+                                const blk_off = @as(u64, blk) * 256 + @as(u64, chunk64) * 64 + @as(u64, r_run4) * 16;
+                                const n_groups: usize = if (comptime use_m16k32) 2 else 1;
                                 inline for (0..n_groups) |g| {
-                                    const lr: u32 = r_sub + @as(u32, @intCast(g)) * 4;
+                                    const lr: u32 = r_sub4 + @as(u32, @intCast(g)) * 8;
                                     const qw = @as(Wide16, @ptrCast(@alignCast(w_exp + @as(u64, lr) * row_stride + blk_off))).*;
-                                    w_smem_v4[lr * 8 + (r_run ^ (lr & 7))] = qw;
+                                    w_smem_v4[lr * 4 + (r_run4 ^ (lr & 3))] = qw;
                                 }
                                 asm volatile ("bar.warp.sync 0xffffffff;");
                                 var s32: u32 = 0;
-                                while (s32 < 4) : (s32 += 1) {
-                                    const sub32: u32 = half128 * 4 + s32;
+                                while (s32 < 2) : (s32 += 1) {
+                                    const sub32: u32 = chunk64 * 2 + s32;
                                     const w_scale: f32 = scales_f16[blk * 8 + sub32];
                                     if (comptime use_m16k32) {
                                         const w_scale1: f32 = scales1_f16[blk * 8 + sub32];
                                         const sub_lo_h: u32 = s32 * 2;
                                         const sub_hi_h: u32 = sub_lo_h + 1;
-                                        const swiz_lo = sub_lo_h ^ group_id;
-                                        const swiz_hi = sub_hi_h ^ group_id;
-                                        const w_a0 = w_smem_u32[(group_id * 8 + swiz_lo) * 4 + tid];
-                                        const w_a1 = w_smem_u32[((group_id + 8) * 8 + swiz_lo) * 4 + tid];
-                                        const w_a2 = w_smem_u32[(group_id * 8 + swiz_hi) * 4 + tid];
-                                        const w_a3 = w_smem_u32[((group_id + 8) * 8 + swiz_hi) * 4 + tid];
+                                        const swiz_lo = sub_lo_h ^ (group_id & 3);
+                                        const swiz_hi = sub_hi_h ^ (group_id & 3);
+                                        const w_a0 = w_smem_u32[(group_id * 4 + swiz_lo) * 4 + tid];
+                                        const w_a1 = w_smem_u32[((group_id + 8) * 4 + swiz_lo) * 4 + tid];
+                                        const w_a2 = w_smem_u32[(group_id * 4 + swiz_hi) * 4 + tid];
+                                        const w_a3 = w_smem_u32[((group_id + 8) * 4 + swiz_hi) * 4 + tid];
                                         imma1632AccumSub32(x, tile_t, false, tile_len, sub32, group_id, tid, w_a0, w_a1, w_a2, w_a3, w_scale, w_scale1, 0, 0, &accs, &accs_hi);
                                     } else {
                                         inline for (0..2) |half| {
                                             const sub_in_h: u32 = s32 * 2 + @as(u32, @intCast(half));
-                                            const sub: u32 = half128 * 8 + sub_in_h;
-                                            const swiz = sub_in_h ^ group_id;
-                                            const w_a = w_smem_u32[(group_id * 8 + swiz) * 4 + tid];
+                                            const sub: u32 = chunk64 * 4 + sub_in_h;
+                                            const swiz = sub_in_h ^ (group_id & 3);
+                                            const w_a = w_smem_u32[(group_id * 4 + swiz) * 4 + tid];
                                             immaAccumSub(x, tile_t, false, sub, group_id, tid, w_a, w_scale, 0, &accs);
                                         }
                                     }
                                 }
-                                if (half128 == 0) asm volatile ("bar.warp.sync 0xffffffff;");
+                                if (chunk64 < 3) asm volatile ("bar.warp.sync 0xffffffff;");
                             }
                         } else {
                             const w_blk0 = w_ptr + @as(u64, blk) * 256;
                             const w_blk1 = row1_ptr + @as(u64, split) * slice_elems + @as(u64, blk) * 256;
-                            inline for (0..8) |sub32| {
+                            var sub32: u32 = 0;
+                            while (sub32 < 8) : (sub32 += 1) {
                                 const w_scale0: f32 = scales_f16[blk * 8 + sub32];
                                 const w_scale1: f32 = scales1_f16[blk * 8 + sub32];
                                 const off_lo = @as(usize, sub32) * 32 + tid * 4;
@@ -1079,7 +1176,7 @@ fn prefillSplitKQ8Gemm(
                                 const w_a1 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo))).*;
                                 const w_a2 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo + 16))).*;
                                 const w_a3 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo + 16))).*;
-                                imma1632AccumSub32(x, tile_t, false, tile_len, @intCast(sub32), group_id, tid, w_a0, w_a1, w_a2, w_a3, w_scale0, w_scale1, 0, 0, &accs, &accs_hi);
+                                imma1632AccumSub32(x, tile_t, false, tile_len, sub32, group_id, tid, w_a0, w_a1, w_a2, w_a3, w_scale0, w_scale1, 0, 0, &accs, &accs_hi);
                             }
                         }
                         if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;");
@@ -1585,14 +1682,14 @@ fn hcMixPrefill(
 
     // Phase 4: Tensor-Core `IMMA.16832` (`Q5_K`/`Q8_0`) / `IMMA.16816` (`Q6_K`)
     // `hc_gate_mix` + fused `quantizeSub32` of `cur` (`quant.act.bits == 8`):
-    // L2-persistent CTA swizzle, `2` warps x `16` cols = `32` cols = 1 `Q8_32` block.
-    if (comptime quant.act.bits == 8 and low_rank == 256 and width % 32 == 0) {
-        const per_cta: u32 = 2; // 2 warps x 16 cols = 32 cols = 1 quantizeSub32 block
+    // L2-persistent CTA swizzle, `4` warps x `16` cols = `64` cols = 2 `Q8_32` blocks.
+    if (comptime quant.act.bits == 8 and low_rank == 256 and width % 64 == 0) {
+        const per_cta: u32 = 4; // 4 warps x 16 cols = 64 cols = 2 quantizeSub32 blocks
         const tile_t: u32 = comptime if (desc.prefill_rows >= 512) 32 else 16;
         const n_tiles: u32 = tile_t / 8;
         const col_warps: u32 = width / 16; // 128
-        const scratch_bytes: u32 = 16 * tile_t * (16 + 4 + 4); // 6 KiB (reused for 2 KiB `cur`)
-        comptime std.debug.assert(scratch_bytes >= tile_t * 32 * 4);
+        const scratch_bytes: u32 = 16 * tile_t * (16 + 4 + 4); // 12 KiB at tile_t=32 (reused for 8 KiB `cur`)
+        comptime std.debug.assert(scratch_bytes >= tile_t * 64 * 4);
         const gm_impl = struct {
             fn items(rows: u32) u32 {
                 const tok_tiles = (rows + tile_t - 1) / tile_t;
@@ -1615,9 +1712,9 @@ fn hcMixPrefill(
                 const tid = member & 3;
                 const local_col0 = warp_local * 16 + group_id;
                 const local_col1 = local_col0 + 8;
-                const col0 = col_cta * 32 + local_col0;
+                const col0 = col_cta * 64 + local_col0;
                 const col1 = col0 + 8;
-                const sub_col_base = col_cta * 2;
+                const sub_col_base = col_cta * 4;
 
                 const fmt = comptime @TypeOf(b).format(up_field);
                 const need_sums = comptime (fmt == .q5_k);
@@ -1729,36 +1826,41 @@ fn hcMixPrefill(
                 }
                 asm volatile ("bar.sync 0;");
 
-                // Write `cur` and stage `cur_smem[tile_t][32]` for fused parallel `quantizeSub32`.
+                // Stage `cur_smem[tile_t][64]` for coalesced `STG.E.128` to `cur` + fused parallel `quantizeSub32`.
                 const cur_smem = x.staged(f32, 0);
                 inline for (0..n_tiles) |nt| {
                     const t0: u32 = @intCast(nt * 8 + tid * 2);
                     const t1: u32 = t0 + 1;
                     if (t0 < tile_len) {
-                        const v0_lo = mixed_lo[2 * nt + 0] * inv_hc;
-                        const v0_hi = mixed_hi[2 * nt + 0] * inv_hc;
-                        b.regEntry("cur", tile_start + t0, out_entry)[col0] = v0_lo;
-                        b.regEntry("cur", tile_start + t0, out_entry)[col1] = v0_hi;
-                        cur_smem[t0 * 32 + local_col0] = v0_lo;
-                        cur_smem[t0 * 32 + local_col1] = v0_hi;
+                        cur_smem[t0 * 64 + local_col0] = mixed_lo[2 * nt + 0] * inv_hc;
+                        cur_smem[t0 * 64 + local_col1] = mixed_hi[2 * nt + 0] * inv_hc;
                     }
                     if (t1 < tile_len) {
-                        const v1_lo = mixed_lo[2 * nt + 1] * inv_hc;
-                        const v1_hi = mixed_hi[2 * nt + 1] * inv_hc;
-                        b.regEntry("cur", tile_start + t1, out_entry)[col0] = v1_lo;
-                        b.regEntry("cur", tile_start + t1, out_entry)[col1] = v1_hi;
-                        cur_smem[t1 * 32 + local_col0] = v1_lo;
-                        cur_smem[t1 * 32 + local_col1] = v1_hi;
+                        cur_smem[t1 * 64 + local_col0] = mixed_lo[2 * nt + 1] * inv_hc;
+                        cur_smem[t1 * 64 + local_col1] = mixed_hi[2 * nt + 1] * inv_hc;
                     }
                 }
                 asm volatile ("bar.sync 0;");
-                if (x.lane < tile_len) {
-                    const tok = tile_start + x.lane;
+                const cur_smem_v4 = x.staged(@Vector(4, f32), 0);
+                const total_v4 = tile_len * 16;
+                var v_idx = x.lane;
+                while (v_idx < total_v4) : (v_idx += per_cta * quant.float.row_lanes) {
+                    const tok_off = v_idx >> 4;
+                    const col_off = (v_idx & 15) * 4;
+                    const dst = b.regEntry("cur", tile_start + tok_off, out_entry) + col_cta * 64 + col_off;
+                    const d_space = comptime @typeInfo(@TypeOf(dst)).pointer.attrs.@"addrspace" orelse .generic;
+                    @as(*align(16) addrspace(d_space) @Vector(4, f32), @ptrCast(@alignCast(dst))).* = cur_smem_v4[v_idx];
+                }
+                if (x.lane < tile_len * 2) {
+                    const tok_off = x.lane >> 1;
+                    const blk32 = x.lane & 1;
+                    const tok = tile_start + tok_off;
+                    const sub_col = sub_col_base + blk32 * 2;
                     quantizeSub32(
-                        cur_smem + x.lane * 32,
-                        b.regInts("cur_q", tok) + sub_col_base * quant.act.words,
-                        b.reg("cur_s", tok) + sub_col_base,
-                        b.regAs(i32, "cur_n", tok) + sub_col_base,
+                        cur_smem + tok_off * 64 + blk32 * 32,
+                        b.regInts("cur_q", tok) + sub_col * quant.act.words,
+                        b.reg("cur_s", tok) + sub_col,
+                        b.regAs(i32, "cur_n", tok) + sub_col,
                     );
                 }
             }
@@ -1926,7 +2028,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const max_pages: u32 = (cfg.max_ctx + page_size - 1) / page_size;
     const ple_slot_stride: u64 = @as(u64, hc_dim) * ple_cells;
     const conv_slot_stride: u64 = @as(u64, conv_ch) * conv_cells;
-    const idx_raw_ring: u32 = family.idxRawRing(kpool, cfg.max_rows);
+    const idx_raw_ring: u32 = family.idxRawRing(kpool, state_rows);
     const idx_raw_mask: u32 = idx_raw_ring - 1;
     const idx_raw_slot_stride: u64 = @as(u64, idx_raw_ring) * idx_dim;
     const idx_pool_offset_f32: u64 = @as(u64, cfg.max_slots) * idx_raw_slot_stride;
@@ -2981,7 +3083,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 fn run(_: anytype, b: anytype, dim: u32) void {
                     const pos0 = b.step().pos;
                     const live = b.step().rows;
-                    const keep: u32 = @min(live, idx_raw_ring);
+                    const keep: u32 = @min(live, kpool);
                     const slot = targetSlot(b);
                     const buf = b.state("idx_k") + (if (comptime paged) @as(u64, slot) * idx_raw_slot_stride else 0);
                     var k: u32 = 0;
@@ -4060,47 +4162,39 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         /// Single 256-thread CTA grouping all `live * top_k` routed selections
-        /// by expert ID (`0..255`), staging `moe_topk` ONCE into SMEM (`LDG.E.128`)
-        /// so counting and CSR emission run purely from broadcast SMEM.
+        /// by expert ID (`0..255`) in `O(live * top_k / 256)` via SMEM atomic
+        /// histogram + prefix sum + SMEM atomic scatter (256x less work than
+        /// per-expert full scans, 2 KiB SMEM).
         fn moeGroupByExpert() desc.Phase {
-            const topk_off: usize = 2 * dims.n_expert * 4;
-            const topk_bytes: usize = @as(usize, cfg.max_rows) * dims.top_k * 4;
             const impl = struct {
                 fn items(_: u32) u32 {
                     return dims.n_expert;
                 }
-                fn run(x: anytype, b: anytype, expert: u32) void {
+                fn run(x: anytype, b: anytype, tid: u32) void {
                     if (comptime builtin.cpu.arch != .nvptx64) return;
                     const live = b.step().rows;
                     const smem_cnt = x.staged(u32, 0);
                     const smem_off = x.staged(u32, dims.n_expert * 4);
-                    const smem_topk_v4 = x.staged(@Vector(4, u32), topk_off);
+                    smem_cnt[tid] = 0;
+                    asm volatile ("bar.sync 0;");
+
                     const total_v4 = live * (dims.top_k / 4);
-                    var load_i = expert;
+                    var load_i = tid;
                     while (load_i < total_v4) : (load_i += dims.n_expert) {
                         const tok = load_i >> 1;
                         const half = load_i & 1;
                         const src = b.regInts("moe_topk", tok) + half * 4;
                         const s_space = comptime @typeInfo(@TypeOf(src)).pointer.attrs.@"addrspace" orelse .generic;
-                        smem_topk_v4[load_i] = @as(*align(16) addrspace(s_space) const @Vector(4, u32), @ptrCast(@alignCast(src))).*;
-                    }
-                    asm volatile ("bar.sync 0;");
-
-                    var cnt: u32 = 0;
-                    var tok: u32 = 0;
-                    while (tok < live) : (tok += 1) {
-                        const v0 = smem_topk_v4[tok * 2];
-                        const v1 = smem_topk_v4[tok * 2 + 1];
+                        const vec = @as(*align(16) addrspace(s_space) const @Vector(4, u32), @ptrCast(@alignCast(src))).*;
                         inline for (0..4) |j| {
-                            if (v0[j] == expert) cnt += 1;
-                            if (v1[j] == expert) cnt += 1;
+                            _ = @atomicRmw(u32, &smem_cnt[vec[j]], .Add, 1, .monotonic);
                         }
                     }
-                    smem_cnt[expert] = cnt;
-                    b.regInts("moe_exp_count", 0)[expert] = cnt;
                     asm volatile ("bar.sync 0;");
 
-                    if (expert == 0) {
+                    b.regInts("moe_exp_count", 0)[tid] = smem_cnt[tid];
+
+                    if (tid == 0) {
                         var running: u32 = 0;
                         const active_dst = b.regInts("moe_exp_active", 0);
                         const off_dst = b.regInts("moe_exp_offset", 0);
@@ -4140,24 +4234,18 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                     asm volatile ("bar.sync 0;");
 
-                    if (cnt == 0) return;
-                    var write_pos = smem_off[expert];
                     const items_dst = b.regInts("moe_exp_items", 0);
-                    tok = 0;
-                    while (tok < live) : (tok += 1) {
-                        const v0 = smem_topk_v4[tok * 2];
-                        const v1 = smem_topk_v4[tok * 2 + 1];
+                    load_i = tid;
+                    while (load_i < total_v4) : (load_i += dims.n_expert) {
+                        const tok = load_i >> 1;
+                        const half = load_i & 1;
+                        const half_pick = half * 4;
+                        const src = b.regInts("moe_topk", tok) + half_pick;
+                        const s_space = comptime @typeInfo(@TypeOf(src)).pointer.attrs.@"addrspace" orelse .generic;
+                        const vec = @as(*align(16) addrspace(s_space) const @Vector(4, u32), @ptrCast(@alignCast(src))).*;
                         inline for (0..4) |j| {
-                            if (v0[j] == expert) {
-                                items_dst[write_pos] = (tok << 3) | @as(u32, @intCast(j));
-                                write_pos += 1;
-                            }
-                        }
-                        inline for (0..4) |j| {
-                            if (v1[j] == expert) {
-                                items_dst[write_pos] = (tok << 3) | @as(u32, @intCast(j + 4));
-                                write_pos += 1;
-                            }
+                            const slot = @atomicRmw(u32, &smem_off[vec[j]], .Add, 1, .monotonic);
+                            items_dst[slot] = (tok << 3) | (half_pick + @as(u32, @intCast(j)));
                         }
                     }
                 }
@@ -4167,7 +4255,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .lanes = dims.n_expert,
                 .items = impl.items,
                 .run = impl.run,
-                .scratch_bytes = topk_off + topk_bytes,
+                .scratch_bytes = 2 * dims.n_expert * 4,
                 .own_grid = true,
             };
         }
@@ -4849,28 +4937,37 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         }
 
         /// Fused routed MoE weighted sum + gated shared expert + HC post-combine
-        /// into `res_hc` (`live * width` threads, updating all 4 streams).
+        /// into `res_hc` (`live * (width / 4)` threads, `LDG.E.128` / `STG.E.128`).
         fn moeCombinePrefill() desc.Phase {
+            const V4 = @Vector(4, f32);
+            const width_v4: u32 = width / 4;
             const impl = struct {
                 fn items(rows: u32) u32 {
-                    return rows * width;
+                    return rows * width_v4;
                 }
                 fn run(_: anytype, b: anytype, item: u32) void {
-                    const token = item / width;
-                    const col = item % width;
+                    const token = item / width_v4;
+                    const col = (item % width_v4) * 4;
                     const weights = b.reg("moe_weights", token);
                     const down = b.reg("moe_down", token);
-                    var acc: f32 = 0;
+                    const d_space = comptime @typeInfo(@TypeOf(down)).pointer.attrs.@"addrspace" orelse .generic;
+                    var acc: V4 = @splat(0);
                     inline for (0..dims.top_k) |pick| {
-                        acc = @mulAdd(f32, down[pick * width + col], weights[pick], acc);
+                        const dv = @as(*align(16) addrspace(d_space) const V4, @ptrCast(@alignCast(down + pick * width + col))).*;
+                        acc = @mulAdd(V4, dv, @splat(weights[pick]), acc);
                     }
-                    const shexp_g = mathx.fastSigmoid(b.reg("shexp_g_logit", token)[0]);
-                    const ffn_val = acc + b.reg("shexp_out", token)[col] * shexp_g;
+                    const shexp_g: V4 = @splat(mathx.fastSigmoid(b.reg("shexp_g_logit", token)[0]));
+                    const shexp_ptr = b.reg("shexp_out", token) + col;
+                    const s_space = comptime @typeInfo(@TypeOf(shexp_ptr)).pointer.attrs.@"addrspace" orelse .generic;
+                    const sv = @as(*align(16) addrspace(s_space) const V4, @ptrCast(@alignCast(shexp_ptr))).*;
+                    const ffn_val = @mulAdd(V4, sv, shexp_g, acc);
                     const inject = b.regEntry("hc_inject", token, 1);
                     const res = b.reg("res_hc", token);
+                    const r_space = comptime @typeInfo(@TypeOf(res)).pointer.attrs.@"addrspace" orelse .generic;
                     inline for (0..dims.hc_mult) |stream| {
-                        const idx = stream * width + col;
-                        res[idx] = res[idx] + ffn_val * (2.0 * mathx.fastSigmoid(inject[stream]));
+                        const rp = @as(*align(16) addrspace(r_space) V4, @ptrCast(@alignCast(res + stream * width + col)));
+                        const scale: V4 = @splat(2.0 * mathx.fastSigmoid(inject[stream]));
+                        rp.* = @mulAdd(V4, ffn_val, scale, rp.*);
                     }
                 }
             };

@@ -307,7 +307,7 @@ pub fn Layer(comptime cfg: LayerConfig) type {
             // FP32 (default) or `int8 + f32 scale` (`kv_format == .q8_0 / .q4_1`).
             .{ .field = "idx_k", .kind = .{ .recurrent = .{
                 .elems = blk: {
-                    const raw_ring = idxRawRing(dims.compress_ratio, cfg.max_rows);
+                    const raw_ring = idxRawRing(dims.compress_ratio, cfg.stateRows());
                     const max_pools = cfg.max_ctx / dims.compress_ratio;
                     const pool_elems: u64 = if (idx_i8)
                         @as(u64, max_pools) * (dims.indexer_dim / 4 + 1)
@@ -315,7 +315,7 @@ pub fn Layer(comptime cfg: LayerConfig) type {
                         @as(u64, max_pools) * dims.indexer_dim;
                     break :blk @as(u64, cfg.max_slots) * raw_ring * dims.indexer_dim + pool_elems;
                 },
-                .per_slot_elems = @as(u64, idxRawRing(dims.compress_ratio, cfg.max_rows)) * dims.indexer_dim,
+                .per_slot_elems = @as(u64, idxRawRing(dims.compress_ratio, cfg.stateRows())) * dims.indexer_dim,
             } } },
         };
         const qsa_base_state: []const desc.StateSlot = if (cfg.kv_format != .q4_1) qsa_core_state else qsa_core_state ++ &[_]desc.StateSlot{

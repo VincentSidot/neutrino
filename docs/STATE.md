@@ -510,7 +510,13 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - `prefill-rows=256` (`70 MiB`, `20,985 MiB` card): **`3,482.2 tok/s`** (`294.1 ms` / 1024 tok), `3,426.7 tok/s` / 2048 tok, `3,365.6 tok/s` / 256 tok, `KL = 1.916e-5`.
       - `prefill-rows=512` (`141 MiB`, `21,055 MiB` card): **`4,068.1 tok/s`** (`251.7 ms` / 1024 tok — **>4k tok/s at `r=512`**), `4,022.5 tok/s` / 2048 tok, `KL = 1.073e-5`.
       - `prefill-rows=1024` (`283 MiB`, **`21,197 MiB` = `20.70 GiB <= 22 GiB`**): **`4,527.6 tok/s`** (`226.2 ms` / 1024 tok, **`24.98×`** vs `r=1`, **`+497.2 tok/s`** vs `#36`), **`4,476.2 tok/s`** (`457.5 ms` / 2048 tok, `24.87×`), `3,370.3 tok/s` / 256 tok, **`KL = 1.073e-5`**.
-  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#37`) complete.**
+  - **Paired `Q5_K` Nibbles, `shexp_gate_up` `tile_t=64` & Float GEMM `tile_t=32` (`lot11-prefill`, `#38`, 2026-12-10)**:
+    - Paired `is_hi = 0..1` per `loc_pair` in `prefillGemm` `Q5_K` (single SMEM load per pair, zero runtime `is_hi` branch, `REG: 118, STACK: 0`), bumped `shexpPrefillGateUp` to `tile_t=64` (`20 KiB` SMEM, runtime `while (sub32 < 8)`), and bumped `prefillFloatGemm` (`ffn_moe_logits`, `qsa_idx_q`) to `tile_t=32` (`16–24 KiB` SMEM, `REG: 56–62, STACK: 0`).
+    - Verified on RTX 3090 (`test-qwen4-prefill`, `max_ctx=4096`, `act_bits=8`, **5/5 100 % exact top-1**):
+      - `prefill-rows=1024` (`283 MiB`, **`21,197 MiB` = `20.70 GiB <= 22 GiB`**): **`4,577.3 tok/s`** (`223.7 ms` / 1024 tok, **`25.25×`** vs `r=1`, ~`4,750 tok/s` pure GPU), **`4,529.6 tok/s`** (`452.1 ms` / 2048 tok, `25.19×`), `KL = 1.073e-5`.
+      - `prefill-rows=512` (`141 MiB`, `21,055 MiB`): **`4,069.6 tok/s`** (`251.6 ms` / 1024 tok), `4,024.2 tok/s` / 2048 tok, `KL = 1.073e-5`.
+      - `prefill-rows=256` (`70 MiB`, `20,985 MiB`): **`3,438.0 tok/s`** (`297.8 ms` / 1024 tok), `3,387.7 tok/s` / 2048 tok, `KL = 1.916e-5`.
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#38`) complete.**
     Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

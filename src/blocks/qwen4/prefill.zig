@@ -927,29 +927,30 @@ fn prefillGemm(
                                     qs_smem_v4[lr * 4 + (r_run4 ^ (lr & 3))] = qw;
                                 }
                                 asm volatile ("bar.warp.sync 0xffffffff;");
-                                var loc_sub: u32 = 0;
-                                while (loc_sub < 4) : (loc_sub += 1) {
-                                    const sub32: u32 = half64 * 4 + loc_sub;
-                                    const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
-                                    const f1 = quant.k_quants.decodeHeaderK4(header1, @intCast(sub32));
-                                    const loc_pair: u32 = loc_sub >> 1;
-                                    const is_hi = (loc_sub & 1) != 0;
-                                    const qh_shift: u5 = @intCast(sub32);
+                                var loc_pair: u32 = 0;
+                                while (loc_pair < 2) : (loc_pair += 1) {
                                     const swiz_lo: u32 = (loc_pair * 2) ^ (group_id & 3);
                                     const swiz_hi: u32 = (loc_pair * 2 + 1) ^ (group_id & 3);
                                     const nibs0_lo = qs_smem_u32[(group_id * 4 + swiz_lo) * 4 + tid];
                                     const nibs1_lo = qs_smem_u32[((group_id + 8) * 4 + swiz_lo) * 4 + tid];
                                     const nibs0_hi = qs_smem_u32[(group_id * 4 + swiz_hi) * 4 + tid];
                                     const nibs1_hi = qs_smem_u32[((group_id + 8) * 4 + swiz_hi) * 4 + tid];
-                                    const low0_lo = if (is_hi) (nibs0_lo >> 4) & 0x0f0f0f0f else nibs0_lo & 0x0f0f0f0f;
-                                    const low1_lo = if (is_hi) (nibs1_lo >> 4) & 0x0f0f0f0f else nibs1_lo & 0x0f0f0f0f;
-                                    const low0_hi = if (is_hi) (nibs0_hi >> 4) & 0x0f0f0f0f else nibs0_hi & 0x0f0f0f0f;
-                                    const low1_hi = if (is_hi) (nibs1_hi >> 4) & 0x0f0f0f0f else nibs1_hi & 0x0f0f0f0f;
-                                    const high0_lo = ((qh0_lo >> qh_shift) & 0x01010101) << 4;
-                                    const high1_lo = ((qh1_lo >> qh_shift) & 0x01010101) << 4;
-                                    const high0_hi = ((qh0_hi >> qh_shift) & 0x01010101) << 4;
-                                    const high1_hi = ((qh1_hi >> qh_shift) & 0x01010101) << 4;
-                                    imma1632AccumSub32Compact(x, tile_t, true, tile_len, sub32, group_id, tid, low0_lo | high0_lo, low1_lo | high1_lo, low0_hi | high0_hi, low1_hi | high1_hi, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
+                                    inline for (0..2) |hi| {
+                                        const is_hi = (hi != 0);
+                                        const sub32: u32 = half64 * 4 + loc_pair * 2 + @as(u32, @intCast(hi));
+                                        const f0 = quant.k_quants.decodeHeaderK4(header0, @intCast(sub32));
+                                        const f1 = quant.k_quants.decodeHeaderK4(header1, @intCast(sub32));
+                                        const qh_shift: u5 = @intCast(sub32);
+                                        const low0_lo = if (is_hi) (nibs0_lo >> 4) & 0x0f0f0f0f else nibs0_lo & 0x0f0f0f0f;
+                                        const low1_lo = if (is_hi) (nibs1_lo >> 4) & 0x0f0f0f0f else nibs1_lo & 0x0f0f0f0f;
+                                        const low0_hi = if (is_hi) (nibs0_hi >> 4) & 0x0f0f0f0f else nibs0_hi & 0x0f0f0f0f;
+                                        const low1_hi = if (is_hi) (nibs1_hi >> 4) & 0x0f0f0f0f else nibs1_hi & 0x0f0f0f0f;
+                                        const high0_lo = ((qh0_lo >> qh_shift) & 0x01010101) << 4;
+                                        const high1_lo = ((qh1_lo >> qh_shift) & 0x01010101) << 4;
+                                        const high0_hi = ((qh0_hi >> qh_shift) & 0x01010101) << 4;
+                                        const high1_hi = ((qh1_hi >> qh_shift) & 0x01010101) << 4;
+                                        imma1632AccumSub32Compact(x, tile_t, true, tile_len, sub32, group_id, tid, low0_lo | high0_lo, low1_lo | high1_lo, low0_hi | high0_hi, low1_hi | high1_hi, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
+                                    }
                                 }
                                 if (half64 == 0) asm volatile ("bar.warp.sync 0xffffffff;");
                             }
@@ -1302,7 +1303,7 @@ fn prefillFloatGemm(
     comptime src_entry: u32,
     comptime out_reg: []const u8,
 ) desc.Phase {
-    const tile_t: u32 = comptime if (out_rows <= 512) 16 else 32;
+    const tile_t: u32 = comptime if (desc.prefill_rows >= 256 and out_rows >= 256) 32 else if (out_rows <= 512) 16 else 32;
     const n_tiles: u32 = tile_t / 8;
     const n_warps: u32 = out_rows / 16;
     const grid_tokens = true;
@@ -1688,7 +1689,7 @@ fn hcMixPrefill(
         const tile_t: u32 = comptime if (desc.prefill_rows >= 512) 32 else 16;
         const n_tiles: u32 = tile_t / 8;
         const col_warps: u32 = width / 16; // 128
-        const scratch_bytes: u32 = 16 * tile_t * (16 + 4 + 4); // 12 KiB at tile_t=32 (reused for 8 KiB `cur`)
+        const scratch_bytes: u32 = 16 * tile_t * (16 + 4 + 4); // 12 KiB at tile_t=32 (4 CTAs/SM, REG:95, reused for 8 KiB `cur`)
         comptime std.debug.assert(scratch_bytes >= tile_t * 64 * 4);
         const gm_impl = struct {
             fn items(rows: u32) u32 {
@@ -4267,7 +4268,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         fn shexpPrefillGateUp() desc.Phase {
             if (comptime quant.act.bits == 8) {
                 const per_cta: u32 = 4; // warps 0..1 = gate (32 rows), warps 2..3 = up (32 rows) -> half regs!
-                const tile_t: u32 = 16;
+                const tile_t: u32 = comptime if (cfg.max_rows >= 512) 64 else if (cfg.max_rows >= 256) 32 else 16;
                 const n_tiles: u32 = tile_t / 8;
                 const n_blocks: u32 = width / 256;
                 const row_ctas: u32 = dims.d_ff_shared / 32; // 16
@@ -4322,7 +4323,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             asm volatile ("bar.sync 0;");
                             const w_blk0 = w_row0 + @as(u64, blk) * 256;
                             const w_blk1 = w_row1 + @as(u64, blk) * 256;
-                            inline for (0..8) |sub32| {
+                            var sub32: u32 = 0;
+                            while (sub32 < 8) : (sub32 += 1) {
                                 const ws0: f32 = w_scales0[blk * 8 + sub32];
                                 const ws1: f32 = w_scales1[blk * 8 + sub32];
                                 const off_lo = @as(usize, sub32) * 32 + tid * 4;
@@ -4330,7 +4332,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 const w1 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo))).*;
                                 const w2 = @as(U32Const, @ptrCast(@alignCast(w_blk0 + off_lo + 16))).*;
                                 const w3 = @as(U32Const, @ptrCast(@alignCast(w_blk1 + off_lo + 16))).*;
-                                imma1632AccumSub32(x, tile_t, false, tile_len, @intCast(sub32), group_id, tid, w0, w1, w2, w3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
+                                imma1632AccumSub32(x, tile_t, false, tile_len, sub32, group_id, tid, w0, w1, w2, w3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
                             }
                             asm volatile ("bar.sync 0;");
                         }

@@ -712,6 +712,25 @@ pub fn build(b: *std.Build) void {
         const pcache_run = b.addRunArtifact(pcache_test);
         pcache_run.has_side_effects = true;
         b.step("test-qwen4-prefix-cache", "Verify exact hybrid prefix caching and TTFT speedup (GPU)").dependOn(&pcache_run.step);
+
+        const edit_repair_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_edit_repair.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "models", .module = models.module(b, &cache) },
+                .{ .name = "serve", .module = serve_mod },
+            },
+        });
+        edit_repair_mod.addOptions("serve_options", serve_options);
+        edit_repair_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        edit_repair_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
+        edit_repair_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const edit_repair_test = b.addTest(.{ .name = "qwen4-edit-repair", .root_module = edit_repair_mod });
+        const edit_repair_run = b.addRunArtifact(edit_repair_test);
+        edit_repair_run.has_side_effects = true;
+        b.step("test-qwen4-edit-repair", "Measure mid-context edit repair (GDN drift, EditLocal, RoPE KV shift, #12)").dependOn(&edit_repair_run.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

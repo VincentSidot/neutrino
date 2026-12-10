@@ -245,7 +245,8 @@ const PleSource = struct {
         gpa.free(self.values);
     }
 
-    fn gather(self: *PleSource, io: std.Io, token_ids: []const u32, pos: usize) Error![]const f32 {
+    /// Gathers the host PLE embedding vector for `token_ids[pos]`.
+    pub fn gather(self: *PleSource, io: std.Io, token_ids: []const u32, pos: usize) Error![]const f32 {
         const heads = self.cfg.headCount();
         self.cfg.hashRows(token_ids, pos, self.rows[0..heads]);
         try self.table.gather(io, self.rows[0..heads], self.values);

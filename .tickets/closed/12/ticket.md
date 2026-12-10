@@ -1,7 +1,7 @@
 ---
 id: 12
 title: Research: mid-context history edit repair (opt-in, KL-gated)
-status: OPEN
+status: CLOSED
 priority: low
 area: kv
 target: lot6-kv
@@ -33,6 +33,17 @@ Research & opt-in prototype for avoiding full downstream re-prefill when a user 
 ## Log
 
 - 2026-12-08 created (OPEN)
+- 2026-12-10 **GPU Measurement Report (`tests/qwen4_edit_repair.zig`, RTX 3090, Qwen4-35B-A3B F16 `max_ctx=4096`, `edit_pos=1448`, `total_len≈3280` sparse QSA active, `20,373 MiB` VRAM):**
+  - **Experiment A (`Delta = 0`, EditLocal `W ∈ {0, 32, 64, 128, 256, 512}` + 32-tok tail refresh, exact re-prefill `~1.90 s`):**
+    - **GDN Frobenius drift (30 DeltaNet layers)** decays slowly and remains large even at `W = 512`:
+      - `direct` edit (`26` tok): `W=0` `0.420/0.639` → `W=32` `0.282/0.412` → `W=512` **`0.222/0.407`**; KL `5.04e-2`–`1.54e-1`, gen `0–1/8`.
+      - `2-hop` edit (1 digit `3 -> 7`): `W=0` `0.192/0.385` → `W=64` `0.118/0.256` → `W=512` **`0.119/0.268`**; KL `1.16e-2`–`9.61e-2`, gen `4–6/8` (speedup `3.2x–25.3x`).
+      - `irrelevant` edit (`26` tok): `W=0` `0.615/0.895` → `W=512` **`0.303/0.483`**; KL `4.73e-2`–`2.08e-1`, top-1 `MISS` for `W >= 32`.
+  - **Experiment B (`Delta = +16` insertion + In-Place Relative RoPE `R(+16)` on QSA `kv` F16 + `idx_k` F32, exact re-prefill `1928.3 ms`):**
+    - `shift_no_rope W=0`: KL `4.632e-1` (`MISS`, `0/8`), `91.8 ms` (`21.0x`).
+    - `shift+RoPE W=0`: KL **`3.705e-1`** (`-20 %` vs naive shift, `+7.0 ms` CPU rotation cost, `MISS`, `0/8`), `98.8 ms` (`19.5x`).
+    - `shift+RoPE W=64`: KL `1.709e-1` (`OK`, `6/8`), `162.0 ms` (`11.9x`); `W=256`: KL `2.956e-1` (`MISS`, `0/8`).
+  - **Conclusion / Decision:** Because Qwen4 is **75 % Gated DeltaNet (30/40 layers)**, recurrent state `S_t` retains `12–30 %` Frobenius drift even 512 tokens past an edit and cannot be shifted/rotated like a KV cache. Output KL stays in `1.2e-2 – 3.7e-1` — well above an acceptable opt-in threshold. **Do not enable approximate edit repair on hybrid GDN models**; keep 100 % exact CoW `RadixPageCache` + batched prefill. Revisit in-place RoPE `R(Delta)` KV-shift only on a **pure Transformer** model (`per_slot_states.len == 0`).
 
 ## Attachments
 

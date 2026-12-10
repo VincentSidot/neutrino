@@ -492,7 +492,14 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - `prefill-rows=256`: `prefill_regs` **`181 → 70 MiB`** (**`-61 %`**), **`3,079.4 tok/s`** (`332.5 ms` / 1024 tok, `8.20×`, `KL = 3.577e-4`, `21,119 MiB`).
       - `prefill-rows=512`: `prefill_regs = 141 MiB` (**40 MiB less than old `r=256`**), **`3,418.7 tok/s`** (`299.5 ms` / 1024 tok, **`9.11×`**, `3,278.3 tok/s` / 2048 tok, `KL = 2.264e-5`, `21,189 MiB`).
       - `prefill-rows=1024`: `prefill_regs = 283 MiB`, **`3,698.4 tok/s`** (`276.9 ms` / 1024 tok, **`9.85×`**, **`3,538.4 tok/s` / 2048 tok**, `3,086.5 tok/s` / 256 tok, `KL = 1.030e-4`, **`21,331 MiB <= 22 GiB`**).
-  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#35`) complete.**
+  - **Tile-Balanced MoE Work Queue & `HMMA.16816.F16` QSA FlashAttention-2 (`lot11-prefill`, `#36`, 2026-12-10)**:
+    - **Tile-balanced `(expert, k_base)` work queue** in `moeGroupByExpert` + `moePrefillGateUp` (`REG: 108, STACK: 0`) & `moePrefillDown` (`REG: 127, STACK: 0`): replaces per-expert sequential `while (k_base < count)` loops with a flat `(expert << 16) | k_base` work-tile queue (`0` extra VRAM), eliminating hot-expert straggler wave tails across all 40 layers and enabling concurrent L2 weight sharing across hot-expert tiles (`3,698.4 → 3,867.7 tok/s` at `r=1024`, 100 % bit-exact).
+    - **Tensor-Core `HMMA.16816.F16` FlashAttention-2** (`qsaFlashDenseTc`, `REG: 125, STACK: 0, SHARED: 20 KiB` = 2 CTAs/SM) with L2-swizzled GQA heads and fused `qsa_gate` + `quantizeSub32` epilogue directly into `qsa_op` (bypassing `qsa_flash_out`) for dense causal chunks (`pos < 2048`, F16 KV, `act_bits=8`), while sparse (`pos >= 2048`), short (`live < 16`), and `kv_q8`/`kv_q4` fall through cleanly to `qsaFlashSplit` + `qsaFlashReduce` (`3,867.7 → 4,030.4 tok/s` at `r=1024`, `-41 ms` on 2048 tok, **2× better KL**).
+    - Verified on RTX 3090 (`test-qwen4-prefill`, `max_ctx=4096`, `act_bits=8`, all `top-1` 100 % exact):
+      - `prefill-rows=256`: **`3,285.9 tok/s`** (`311.6 ms` / 1024 tok, `8.72×`, `3,210.1 tok/s` / 2048 tok, `3,171.1 tok/s` / 256 tok, `KL = 2.221e-4`, `21,119 MiB`).
+      - `prefill-rows=512`: **`3,685.8 tok/s`** (`277.8 ms` / 1024 tok, `9.80×`, `3,642.0 tok/s` / 2048 tok, `3,184.9 tok/s` / 256 tok, `KL = 9.147e-6`, `21,189 MiB`).
+      - `prefill-rows=1024`: **`4,030.4 tok/s`** (`254.1 ms` / 1024 tok, **`10.68×`** vs baseline, **`3,970.4 tok/s` / 2048 tok** (`515.8 ms`, `10.64×`), `3,204.6 tok/s` / 256 tok, `+mtp catchup: 2,995.0 / 2,957.1 tok/s`, `KL = 4.961e-5`, **`21,331 MiB <= 22 GiB`**).
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#36`) complete.**
     Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

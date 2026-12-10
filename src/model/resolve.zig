@@ -86,6 +86,10 @@ pub const Bound = struct {
     weight_bytes: u64,
     /// The consumed tensors and their place in the weights arena.
     placements: []const Placed,
+    /// Elastic MoE expert tensors excluded from the fixed weights arena (`#22`):
+    /// `arena_offset` points to the `u64[n_experts]` device pointer table inside
+    /// `gpu.weights`, while `device_bytes` is the full expert tensor size.
+    elastic_placements: []const Placed = &.{},
     /// Size of the weights arena.
     arena_bytes: u64,
 };
@@ -107,6 +111,10 @@ pub const Options = struct {
     /// Accept any number of unconsumed file tensors. Only for probes that
     /// exercise one block of a model: a full model must consume its file.
     allow_unused: bool = false,
+    /// Exclude routed MoE expert tensors (`traffic.outer > 0`, 3D `[k, n, n_exp]`)
+    /// from the fixed VRAM weights arena, reserving only `u64[n_exp]` pointer
+    /// tables in `gpu.weights` for `ElasticExpertPool` (`#22`).
+    elastic_experts: bool = false,
 };
 
 /// Binds `model` to `prof`, or stops the build with the mismatch.
@@ -133,6 +141,7 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
         var arena_of: [prof.tensors.len]u64 = @splat(unplaced);
         var arena_bytes: u64 = 0;
         var placements: []const Placed = &.{};
+        var elastic_placements: []const Placed = &.{};
         var bound: []const BoundVisit = &.{};
         var variants: []const BoundVisit = &.{};
 
@@ -155,12 +164,20 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                 }
                 var is_shared = false;
                 for (options.shared) |shared_name| is_shared = is_shared or std.mem.eql(u8, shared_name, tensor.name);
+                const is_elastic = options.elastic_experts and !is_shared and slot.traffic == .outer and tensor.shape.len == 3;
                 if (is_shared) {
                     arena_of[pos] = shared_mark;
                 } else if (arena_of[pos] == unplaced) {
                     arena_of[pos] = arena_bytes;
-                    arena_bytes = std.mem.alignForward(u64, arena_bytes + deviceBytes(tensor), arena_align);
-                    placements = placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
+                    if (is_elastic) {
+                        // Reserve only the `u64[n_experts]` device pointer table in `gpu.weights`.
+                        const ptr_table_bytes = tensor.shape[2] * @sizeOf(u64);
+                        arena_bytes = std.mem.alignForward(u64, arena_bytes + ptr_table_bytes, arena_align);
+                        elastic_placements = elastic_placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
+                    } else {
+                        arena_bytes = std.mem.alignForward(u64, arena_bytes + deviceBytes(tensor), arena_align);
+                        placements = placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
+                    }
                 }
 
                 var companions: []const ?Placed = &.{};
@@ -228,6 +245,7 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
             .variant_count = variants.len,
             .weight_bytes = weight_bytes,
             .placements = placements,
+            .elastic_placements = elastic_placements,
             .arena_bytes = arena_bytes,
         } };
     }

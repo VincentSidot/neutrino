@@ -7,6 +7,8 @@ pub const sampler = @import("sampler.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
 /// Physical 64-token page allocator and Copy-on-Write radix tree for paged multi-client inference.
 pub const page_cache = @import("page_cache.zig");
+/// Elastic MoE expert VRAM slabs, zero-copy pinned mirror, and adaptive auto cache (`#22`).
+pub const elastic_moe = @import("elastic_moe.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
 pub const scheduler = @import("scheduler.zig");
 /// Stateful Qwen4-35B-A3B + native MTP (`blk.40`) streaming session.
@@ -18,6 +20,7 @@ test {
     _ = sampler;
     _ = prefix_cache;
     _ = page_cache;
+    _ = elastic_moe;
     _ = scheduler;
     _ = session;
     _ = http;

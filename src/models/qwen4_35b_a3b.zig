@@ -131,7 +131,10 @@ const mtp_tensors: []const []const u8 = &.{
 
 /// The model bound to Shard 1: every non-MTP tensor (881 of 911) must match
 /// name, shape and accepted format at comptime.
-pub const bound = model.resolve.resolve(desc, profile, .{ .ignore = mtp_tensors });
+pub const bound = model.resolve.resolve(desc, profile, .{
+    .ignore = mtp_tensors,
+    .elastic_experts = model.desc.elastic_vram,
+});
 
 /// Layout and plans shared by the host and the kernels.
 pub const layout = runtime.Layout(bound, limits);
@@ -150,7 +153,12 @@ test "qwen4 schedule: 40 layers, 6 variants, all 881 backbone tensors bound" {
     try std.testing.expectEqual(@as(u32, 40), comptime model.schedule.stateSlotCount(visits));
     // Uniform formats across blk.0..39 -> only 6 code variants total.
     try std.testing.expectEqual(@as(u32, 6), bound.variant_count);
-    try std.testing.expectEqual(@as(usize, 881), bound.placements.len);
+    try std.testing.expectEqual(@as(usize, 881), bound.placements.len + bound.elastic_placements.len);
+    if (comptime model.desc.elastic_vram) {
+        try std.testing.expectEqual(@as(usize, 120), bound.elastic_placements.len);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), bound.elastic_placements.len);
+    }
     // Backbone VRAM at 4k context fits comfortably under the 20.3 GiB usable 3090 budget.
     const need = comptime model.budget.vram(bound, .{ .max_ctx = 4096, .max_rows = 1 });
     try std.testing.expect(need.total() < 20 * (1 << 30));

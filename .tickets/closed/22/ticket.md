@@ -1,11 +1,12 @@
 ---
 id: 22
 title: Dynamic VRAM budget & elastic MoE expert offloading (hot/cold cache + async PCIe prefetch)
-status: OPEN
+status: CLOSED
 priority: low
 area: memory
 target: lot8-serving
 created: 2026-12-09
+closed: 2026-12-10
 ---
 
 ## Description
@@ -44,6 +45,7 @@ Allow `neutrino-serve` to dynamically shrink and grow its VRAM footprint on the 
 
 - 2026-12-09 created (OPEN)
 - 2026-12-10 research complete: measured PCIe Gen3 x16 Zero-Copy (`12.7 GB/s = 98.7%` DMA), `cuMemFree` 8 GiB (`49.8 ms`), and Qwen4 MoE routing trace (`W-TinyLFU` `96.05%` hit at 50% VRAM / `84.97%` at 25%, MTP `token_id` prefetch `67%` precision at 25%). Design finalized around `expert_ptrs` + `128 MiB` slabs + Zero-Copy + `auto` (`W-TinyLFU`/`Decay-LFU`) + double-stream overlap + MTP amortization.
+- 2026-12-10 closed (CLOSED): Implemented `-Delastic-vram=true` (`resolve.zig`, `layout.zig`, `abi.zig`, `engine/root.zig`, `layer.zig`, `prefill.zig`), `ElasticExpertPool` (`src/serve/elastic_moe.zig`, `160 x 104 MiB` slabs + `16.25 GiB` pinned Zero-Copy mirror + `copy_stream` 1-step quarantine + `auto`/`W-TinyLFU`/`Decay-LFU`/`LRU`/`pinned`), `ContinuousScheduler.setVramBudget`, and `GET/POST /v1/vram/budget`. Verified on RTX 3090 (`test-qwen4-elastic`): 100% resident `171.0 tok/s` (`21,257 MiB`, 0% regression), hot shrink `-4,160 MiB` in `51.0 ms` (`17,097 MiB`), hot shrink `-8,320 MiB` in `53.3 ms` (`12,937 MiB`), hot grow back in `690.7 ms` (`171.0 tok/s`), all 32/32 100% bit-exact.
 
 ## Attachments
 

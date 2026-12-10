@@ -1629,6 +1629,35 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return (phys_page << pool_page_shift) | (pool_idx & pool_page_mask);
         }
 
+        const elastic_vram: bool = desc.elastic_vram;
+
+        inline fn expertRow(
+            b: anytype,
+            comptime field: []const u8,
+            expert: u32,
+            row: u32,
+            comptime exp_rows: u32,
+            comptime row_bytes: u64,
+        ) @TypeOf(b.tensor(field)) {
+            const base = b.tensor(field);
+            if (comptime elastic_vram) {
+                const space = comptime @typeInfo(@TypeOf(base)).pointer.attrs.@"addrspace" orelse .generic;
+                const table: [*]addrspace(space) const u64 = @ptrCast(@alignCast(base));
+                const exp_base: @TypeOf(base) = @ptrFromInt(table[expert]);
+                return exp_base + @as(u64, row) * row_bytes;
+            }
+            return base + (@as(u64, expert) * exp_rows + row) * row_bytes;
+        }
+
+        inline fn logMoePick(b: anytype, token: u32, pick: u32, expert: u32) void {
+            if (comptime elastic_vram) {
+                const lyr = b.layer();
+                if (lyr < 40) {
+                    b.moeLog()[(@as(u64, lyr) * cfg.max_rows + token) * dims.top_k + pick] = expert;
+                }
+            }
+        }
+
         inline fn encodeSelCell(b: anytype, slot: u32, logical_pos: u32) u32 {
             if (comptime paged and kv_q4) {
                 if (logical_pos < sealkv.sink_tokens) return 0x8000_0000 | logical_pos;
@@ -5077,6 +5106,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 if (lane == pick) {
                                     picked_logit = best_val;
                                     b.regInts("moe_topk", token)[pick] = best_idx;
+                                    logMoePick(b, token, pick, best_idx);
                                     if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + pick] = best_idx;
                                 }
                                 inline for (0..8) |slot| {
@@ -5363,6 +5393,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             if (lane == pick) {
                                 picked_logit = best_val;
                                 b.regInts("moe_topk", token)[pick] = best_idx;
+                                logMoePick(b, token, pick, best_idx);
                             }
                             inline for (0..8) |slot| {
                                 if (base + @as(u32, @intCast(slot)) == best_idx) vals[slot] = -std.math.floatMax(f32);
@@ -5635,8 +5666,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const expert = b.regInts("moe_topk", token)[pick];
                         const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                         const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
-                        const gate_row = b.tensor("ffn_gate_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime gate_fmt.deviceBytes(width, 1);
-                        const up_row = b.tensor("ffn_up_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime up_fmt.deviceBytes(width, 1);
+                        const gate_row = expertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
+                        const up_row = expertRow(b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
                         return .{
                             quant.rows.formatRowPart(gate_fmt, gate_row, width, sq, ss, sn, member),
                             quant.rows.formatRowPart(up_fmt, up_row, width, sq, ss, sn, member),
@@ -5772,8 +5803,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const row_mask = b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xff;
                     const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                     const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
-                    const gate_row = b.tensor("ffn_gate_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime gate_fmt.deviceBytes(width, 1);
-                    const up_row = b.tensor("ffn_up_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime up_fmt.deviceBytes(width, 1);
+                    const gate_row = expertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
+                    const up_row = expertRow(b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
                     if (comptime gate_fmt == .iq4_xs and up_fmt == .iq4_xs) {
                         const pair = quant.iq4.rowPartsXsPair(cfg.max_rows, gate_row, up_row, width, row_mask, sqs, sss, member);
                         inline for (0..cfg.max_rows) |token| {
@@ -5915,8 +5946,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const row_mask = b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xff;
                     const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                     const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
-                    const gate_row = b.tensor("ffn_gate_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime gate_fmt.deviceBytes(width, 1);
-                    const up_row = b.tensor("ffn_up_exps") + (@as(u64, expert) * dims.d_ff + row) * comptime up_fmt.deviceBytes(width, 1);
+                    const gate_row = expertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
+                    const up_row = expertRow(b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
                     if (comptime gate_fmt == .iq4_xs and up_fmt == .iq4_xs) {
                         var sqs: [cfg.max_rows]@TypeOf(x.staged(u32, 0)) = undefined;
                         var sss: [cfg.max_rows]@TypeOf(x.staged(f32, 0)) = undefined;
@@ -6036,7 +6067,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             inline for (0..4) |step| {
                                 const pick = wave * 4 + step;
                                 const expert = topk[pick];
-                                const w = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                                const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
                                 qls[step] = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
                                 hdrs[step] = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
                             }
@@ -6056,7 +6087,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     } else {
                         inline for (0..dims.top_k) |pick| {
                             const expert = topk[pick];
-                            const weights = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                            const weights = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
                             const sub_off = pick * subs;
                             out[pick] = quant.rows.formatRowPart(
                                 down_fmt,
@@ -6209,7 +6240,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 const idx = u_idx + @as(u32, @intCast(step));
                                 const expert = uniq_exp[idx];
                                 metas[step] = uniq_meta[idx];
-                                const w = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                                const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
                                 qls[step] = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
                                 hdrs[step] = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
                             }
@@ -6243,7 +6274,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         while (u_idx < n_uniq) : (u_idx += 1) {
                             const expert = uniq_exp[u_idx];
                             const meta = uniq_meta[u_idx];
-                            const w = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                            const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
                             const ql = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
                             const hdr = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
                             const decoded = quant.k_quants.decodeSubQ4(ql, hdr, sub32);
@@ -6274,7 +6305,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         while (u_idx < n_uniq) : (u_idx += 1) {
                             const expert = uniq_exp[u_idx];
                             const meta = uniq_meta[u_idx];
-                            const weights = down_base + (@as(u64, expert) * width + row) * down_row_bytes;
+                            const weights = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
                             const share = quant.rows.formatRowLoad(down_fmt, weights, dims.d_ff, member);
                             inline for (0..cfg.max_rows) |token| {
                                 if ((meta & (@as(u32, 1) << @intCast(token))) != 0) {
@@ -6452,7 +6483,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const expert = b.regInts("moe_topk", token)[pick];
                     const fmt = comptime @TypeOf(b).format(field);
                     const row_bytes = comptime fmt.deviceBytes(in_elems, 1);
-                    const weights = b.tensor(field) + (@as(u64, expert) * out_rows + row) * row_bytes;
+                    const weights = expertRow(b, field, expert, row, out_rows, row_bytes);
                     return quant.rows.formatRowPart(
                         fmt,
                         weights,

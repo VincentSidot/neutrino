@@ -78,6 +78,9 @@ pub const Ctx = extern struct {
     /// Optional address of the `u32[max_slots][max_pages]` paged KV/indexer table
     /// (`0` when `max_slots == 1`).
     page_table: u64 = 0,
+    /// Optional address of the `u32[n_layer][max_rows][top_k]` MoE routing log
+    /// (`0` when `elastic_vram == false`).
+    moe_log: u64 = 0,
 };
 
 /// One entry of the visit table. Its shape (how many addresses) comes from the

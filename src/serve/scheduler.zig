@@ -28,6 +28,7 @@ const models = @import("models");
 const tokenizer = @import("tokenizer");
 const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
+const elastic_moe = @import("elastic_moe.zig");
 const session = @import("session.zig");
 
 const Allocator = std.mem.Allocator;
@@ -110,7 +111,7 @@ pub const Error = error{
     SessionNotFound,
     SessionBusy,
     EmptyMerge,
-} || session.Error;
+} || elastic_moe.Error || session.Error;
 
 /// Opaque unique identifier assigned to each persistent branchable session (`#28`).
 pub const SessionId = u64;
@@ -163,6 +164,11 @@ pub const Config = struct {
     radix_checkpoint_bytes: usize = 2 << 30,
     /// Maximum tokens processed per interleaved prefill chunk (clamped to `prefill_rows`).
     prefill_chunk: u32 = prefill_rows,
+    /// Initial MoE expert VRAM budget in MiB when built with `-Delastic-vram=true`
+    /// (`0` = full 100 % resident `16,640 MiB`).
+    initial_moe_vram_mib: u64 = 0,
+    /// Elastic MoE cache policy when built with `-Delastic-vram=true`.
+    elastic_policy: elastic_moe.Policy = .auto,
 };
 
 /// Opaque unique identifier assigned to each submitted request.
@@ -369,6 +375,10 @@ pub const ContinuousScheduler = struct {
     match_pages_scratch: []u32,
     delta_buf: std.ArrayListUnmanaged(u8) = .empty,
 
+    // Optional elastic MoE expert VRAM pool (`-Delastic-vram=true`, `#22`).
+    elastic_pool: ?elastic_moe.ElasticExpertPool = null,
+    moe_log_buf: []u32 = &.{},
+
     /// Loads model weights, PLE Shard 2, tokenizer, paged decode/prefill engines,
     /// optional solo MTP engine, `PagePool`, and `RadixPageCache`.
     pub fn init(
@@ -480,6 +490,28 @@ pub const ContinuousScheduler = struct {
         const match_pages_scratch = try gpa.alloc(u32, main_layout.max_pages);
         errdefer gpa.free(match_pages_scratch);
 
+        var elastic_pool: ?elastic_moe.ElasticExpertPool = null;
+        errdefer if (elastic_pool) |*ep| ep.deinit();
+        var moe_log_buf: []u32 = &.{};
+        errdefer if (moe_log_buf.len > 0) gpa.free(moe_log_buf);
+        if (comptime elastic_moe.enabled) {
+            const init_mib = if (config.initial_moe_vram_mib > 0)
+                config.initial_moe_vram_mib
+            else
+                (elastic_moe.host_mirror_bytes >> 20);
+            elastic_pool = try elastic_moe.ElasticExpertPool.init(
+                gpa,
+                io,
+                config.model_path,
+                &header,
+                main_gpu.weights,
+                init_mib,
+                config.elastic_policy,
+            );
+            moe_log_buf = try gpa.alloc(u32, elastic_moe.n_layers * max_rows * elastic_moe.top_k);
+            @memset(moe_log_buf, 0);
+        }
+
         // Pre-capture multi-client decode graphs for `B = 1..max_rows` on zeroed state.
         // Zeroed page table maps logical page 0 -> physical page 0 cleanly.
         try main_gpu.reset();
@@ -537,6 +569,8 @@ pub const ContinuousScheduler = struct {
             .tok_batch = tok_batch,
             .logits_batch = logits_batch,
             .match_pages_scratch = match_pages_scratch,
+            .elastic_pool = elastic_pool,
+            .moe_log_buf = moe_log_buf,
         };
     }
 
@@ -549,6 +583,8 @@ pub const ContinuousScheduler = struct {
         self.radix.deinit(&self.pool);
         self.pool.deinit(self.gpa);
         self.delta_buf.deinit(self.gpa);
+        if (self.moe_log_buf.len > 0) self.gpa.free(self.moe_log_buf);
+        if (self.elastic_pool) |*ep| ep.deinit();
         self.gpa.free(self.match_pages_scratch);
         self.gpa.free(self.logits_batch);
         self.gpa.free(self.tok_batch);
@@ -725,6 +761,35 @@ pub const ContinuousScheduler = struct {
             .vram_used_mib = self.vram_used_mib,
             .vram_total_mib = self.vram_total_mib,
         };
+    }
+
+    /// Dynamically resizes the elastic MoE expert VRAM budget (`-Delastic-vram=true`, `#22`),
+    /// returning real VRAM to the OS (`< 50 ms` shrink) or growing slabs (`~7 ms` + async
+    /// background hydration on `copy_stream`).
+    pub fn setVramBudget(
+        self: *ContinuousScheduler,
+        target_moe_mib: u64,
+        policy: ?elastic_moe.Policy,
+        sync_hydrate: bool,
+    ) Error!elastic_moe.BudgetResult {
+        if (self.elastic_pool) |*ep| {
+            const res = try ep.setBudget(target_moe_mib, policy, self.main_gpu.stream, sync_hydrate);
+            if (cuda.memInfo()) |mi| {
+                self.vram_used_mib = mi.used() / (1 << 20);
+                self.vram_total_mib = mi.total / (1 << 20);
+            } else |_| {
+                // Non-fatal VRAM telemetry refresh failure; keep previous reading.
+            }
+            return res;
+        }
+        return error.ElasticVramNotEnabled;
+    }
+
+    /// Returns live elastic MoE expert residency & cache hit-rate stats, or `null`
+    /// when built without `-Delastic-vram=true`.
+    pub fn elasticStats(self: *const ContinuousScheduler) ?elastic_moe.Stats {
+        if (self.elastic_pool) |*ep| return ep.stats();
+        return null;
     }
 
     /// Runs `step()` in a loop until all submitted requests finish or are cancelled.
@@ -1572,6 +1637,11 @@ pub const ContinuousScheduler = struct {
             req.pos += 1;
             try self.commitEmittedToken(req, next_toks[bi]);
         }
+
+        if (self.elastic_pool) |*ep| {
+            try self.main_gpu.readMoeLog(self.moe_log_buf);
+            try ep.onDecodeStep(self.moe_log_buf, max_rows, b_len, self.main_gpu.stream);
+        }
     }
 
     // ---- Dynamic Solo MTP Fast Path -----------------------------------------
@@ -1793,6 +1863,10 @@ pub const ContinuousScheduler = struct {
         for (0..n_emit) |i| {
             try self.commitEmittedToken(req, emitted[i]);
             if (req.status != .decoding) break;
+        }
+        if (self.elastic_pool) |*ep| {
+            try self.main_gpu.readMoeLog(self.moe_log_buf);
+            try ep.onDecodeStep(self.moe_log_buf, max_rows, verify_rows, self.main_gpu.stream);
         }
         return n_emit;
     }

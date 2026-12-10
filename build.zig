@@ -77,6 +77,7 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse false);
     plan_options.addOption(bool, "kv_q4_1", b.option(bool, "kv-q4-1", "Quantize QSA KV cache to SealKV 4-bit (RHT256 + asymmetric q4_1 blk32 + 16-token F16 sink, 160 B/head = 3.2x smaller than F16) and pooled indexer keys to int8") orelse false);
     plan_options.addOption(bool, "kv_host", b.option(bool, "kv-host", "Place full-context KV caches in zero-copy pinned host RAM for 250k-1M context") orelse false);
+    plan_options.addOption(bool, "elastic_vram", b.option(bool, "elastic-vram", "Enable dynamic elastic MoE expert VRAM slabs + zero-copy pinned host mirror (#22)") orelse false);
     plan_options.addOption(u32, "kv_hot_blocks", b.option(u32, "kv-hot-blocks", "Per-QSA-layer VRAM hot LRU cache size in 4-token blocks when -Dkv-host=true (0 = disabled)") orelse 0);
     plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse 16);
     plan_options.addOption(u32, "mtp_draft_vocab", b.option(u32, "mtp-draft-vocab", "Vocabulary prefix size for the MTP draft LM head (0: full vocab; e.g. 65536 or 98304 for 0-VRAM shortlist)") orelse 0);
@@ -604,6 +605,25 @@ pub fn build(b: *std.Build) void {
         const moe_trace_run = b.addRunArtifact(moe_trace_test);
         moe_trace_run.has_side_effects = true;
         b.step("test-qwen4-moe-trace", "Capture 2048-token Qwen4 MoE routing trace for #22 cache simulation (GPU)").dependOn(&moe_trace_run.step);
+
+        const elastic_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_elastic.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "models", .module = models.module(b, &cache) },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "serve", .module = serve_mod },
+            },
+        });
+        elastic_mod.addOptions("ref_options", ref_options);
+        elastic_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        elastic_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const elastic_test = b.addTest(.{ .name = "qwen4-elastic", .root_module = elastic_mod });
+        const elastic_run = b.addRunArtifact(elastic_test);
+        elastic_run.has_side_effects = true;
+        b.step("test-qwen4-elastic", "Verify dynamic elastic MoE VRAM shrink/grow bit-exactness and speed (GPU)").dependOn(&elastic_run.step);
 
         const tok_q4_mod = b.createModule(.{
             .root_source_file = b.path("tests/tokenizer_qwen4.zig"),

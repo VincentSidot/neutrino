@@ -82,6 +82,9 @@ else
 /// Place `.kv_full` state slots in zero-copy pinned host RAM (`-Dkv-host=true`).
 pub const kv_host: bool = @import("plan_options").kv_host;
 
+/// Enable elastic MoE expert VRAM slabs + zero-copy pinned host mirror (`-Delastic-vram=true`, `#22`).
+pub const elastic_vram: bool = @import("plan_options").elastic_vram;
+
 /// Per-QSA-layer VRAM hot LRU cache size in 4-token blocks (`-Dkv-hot-blocks=N`).
 pub const kv_hot_blocks: u32 = @import("plan_options").kv_hot_blocks;
 

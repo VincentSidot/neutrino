@@ -60,6 +60,7 @@ pub const desc: model.Desc = .{
 /// `qwen4_35b_a3b`'s device weights arena via `fillSharedAll`).
 pub const bound = model.resolve.resolve(desc, main_model.profile, .{
     .allow_unused = true,
+    .elastic_experts = model.desc.elastic_vram,
 });
 
 /// Layout and plans shared by the host and the prefill kernels.

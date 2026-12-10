@@ -101,6 +101,8 @@ pub fn Engine(comptime Model: type) type {
         host_state_dev: cuda.DevicePtr = 0,
         /// Optional device page table `u32[max_slots][max_pages]` (`0` when `max_slots == 1`).
         page_table: cuda.DevicePtr = 0,
+        /// Optional device MoE routing log `u32[n_layer][max_rows][top_k]` (`0` when `elastic_vram == false`).
+        moe_log: cuda.DevicePtr = 0,
         owns_weights: bool = true,
         owns_state: bool = true,
         owns_host_state: bool = true,
@@ -225,6 +227,10 @@ pub fn Engine(comptime Model: type) type {
                 if (comptime Model.page_table_bytes > 0) {
                     self.page_table = try cuda.memory.alloc(Model.page_table_bytes);
                 }
+                if (comptime Model.moe_log_bytes > 0) {
+                    self.moe_log = try cuda.memory.alloc(Model.moe_log_bytes);
+                    try cuda.memory.memsetD8(self.moe_log, 0, Model.moe_log_bytes);
+                }
             }
             self.registers = try cuda.memory.alloc(Model.registers_bytes);
             self.visits = try cuda.memory.alloc(std.mem.alignForward(u64, visits_bytes, runtime.layout.buffer_align));
@@ -241,7 +247,13 @@ pub fn Engine(comptime Model: type) type {
                 Model.fillWithHost(&table, self.weights, self.state, self.host_state_dev);
             }
             try cuda.memory.copyHtoD(self.visits, std.mem.asBytes(&table));
-            const ctx: abi.Ctx = .{ .visits = self.visits, .step = self.control, .registers = self.registers, .page_table = self.page_table };
+            const ctx: abi.Ctx = .{
+                .visits = self.visits,
+                .step = self.control,
+                .registers = self.registers,
+                .page_table = self.page_table,
+                .moe_log = self.moe_log,
+            };
             try cuda.memory.copyHtoD(self.control + ctx_offset, std.mem.asBytes(&ctx));
             try self.reset();
             return self;
@@ -273,6 +285,8 @@ pub fn Engine(comptime Model: type) type {
             self.host_state_dev = 0;
             if (self.owns_page_table and self.page_table != 0) release(cuda.memory.free(self.page_table));
             self.page_table = 0;
+            if (self.moe_log != 0) release(cuda.memory.free(self.moe_log));
+            self.moe_log = 0;
             for ([_]*cuda.DevicePtr{ &self.registers, &self.visits, &self.control }) |ptr| {
                 if (ptr.* != 0) release(cuda.memory.free(ptr.*));
                 ptr.* = 0;
@@ -636,6 +650,16 @@ pub fn Engine(comptime Model: type) type {
             std.debug.assert(bytes.len % info.row_bytes == 0 and bytes.len <= info.row_bytes * Model.sized_for.max_rows);
             try self.stream.synchronize();
             try cuda.memory.copyDtoH(bytes, self.registers + info.offset);
+        }
+
+        /// Reads the MoE routing log (`u32[n_layer][max_rows][top_k]`) written by
+        /// the last step when `elastic_vram` is enabled.
+        pub fn readMoeLog(self: *Self, out: []u32) Error!void {
+            std.debug.assert(self.moe_log != 0);
+            const bytes = std.mem.sliceAsBytes(out);
+            std.debug.assert(bytes.len <= Model.moe_log_bytes);
+            try cuda.memory.copyDtoHAsync(bytes, self.moe_log, self.stream);
+            try self.stream.synchronize();
         }
 
         /// Reads the whole state arena. Waits for queued work first.

@@ -12,6 +12,7 @@ const std = @import("std");
 const tokenizer = @import("tokenizer");
 const session = @import("session.zig");
 const scheduler = @import("scheduler.zig");
+const elastic_moe = @import("elastic_moe.zig");
 const page_cache = @import("page_cache.zig");
 
 const Allocator = std.mem.Allocator;
@@ -110,6 +111,18 @@ pub const CreateSessionRequest = struct {
 pub const MergeSessionsRequest = struct {
     session_ids: []const scheduler.SessionId,
     separator: ?[]const u8 = null,
+};
+
+/// Parsed `POST /v1/vram/budget` payload (`#22` dynamic elastic MoE VRAM resize).
+pub const VramBudgetRequest = struct {
+    /// Target MoE VRAM budget in MiB (`0..16640`). Mutually optional with `free_mib`.
+    moe_vram_mib: ?u64 = null,
+    /// Convenience: target MiB of MoE VRAM to free relative to full `16,640 MiB`.
+    free_mib: ?u64 = null,
+    /// Optional cache policy override (`auto`, `wtinylfu`, `decay_lfu`, `lru`, `pinned`).
+    policy: ?[]const u8 = null,
+    /// When growing, hydrate newly allocated slabs synchronously before returning.
+    sync_hydrate: ?bool = null,
 };
 
 /// Maximum number of user-supplied stop sequences honored per request.
@@ -232,6 +245,12 @@ const ControlOp = union(enum) {
         sep: []const u32,
     },
     delete_session: scheduler.SessionId,
+    get_vram_budget,
+    set_vram_budget: struct {
+        target_moe_mib: u64,
+        policy: ?elastic_moe.Policy,
+        sync_hydrate: bool,
+    },
 };
 
 const ControlResult = union(enum) {
@@ -241,6 +260,8 @@ const ControlResult = union(enum) {
     forked: scheduler.ForkResult,
     merged: scheduler.MergeResult,
     deleted,
+    vram_stats: ?elastic_moe.Stats,
+    vram_budget: elastic_moe.BudgetResult,
     err: scheduler.Error,
 };
 
@@ -517,6 +538,8 @@ const MultiClientHub = struct {
                     .fork_session => |sid| if (self.sched.forkSession(sid)) |fr| .{ .forked = fr } else |err| .{ .err = err },
                     .merge_sessions => |m| if (self.sched.mergeSessions(m.ids, m.sep)) |mr| .{ .merged = mr } else |err| .{ .err = err },
                     .delete_session => |sid| if (self.sched.deleteSession(sid)) |_| .deleted else |err| .{ .err = err },
+                    .get_vram_budget => .{ .vram_stats = self.sched.elasticStats() },
+                    .set_vram_budget => |b| if (self.sched.setVramBudget(b.target_moe_mib, b.policy, b.sync_hydrate)) |br| .{ .vram_budget = br } else |err| .{ .err = err },
                 };
                 ctrl.mu.lockUncancelable(self.io);
                 ctrl.result = res;
@@ -891,7 +914,113 @@ fn dispatchRequest(
         return;
     }
 
+    if (std.mem.eql(u8, path, "/v1/vram/budget")) {
+        try handleVramBudget(gpa, backend, req, method);
+        return;
+    }
+
     try respondError(req, .not_found, "unknown endpoint");
+}
+
+fn handleVramBudget(
+    gpa: Allocator,
+    backend: Backend,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const hub = switch (backend) {
+        .multi => |h| h,
+        .solo => {
+            try respondError(req, .bad_request, "VRAM budget API requires multi-client build (-Dmax-slots > 1 -Delastic-vram=true)");
+            return;
+        },
+    };
+
+    if (method == .GET) {
+        switch (hub.runControl(.get_vram_budget)) {
+            .vram_stats => |maybe_st| {
+                if (maybe_st) |st| {
+                    var buf: [512]u8 = undefined;
+                    const body = std.fmt.bufPrint(
+                        &buf,
+                        "{{\"enabled\":true,\"vram_moe_mib\":{d},\"host_mirror_mib\":{d},\"allocated_slabs\":{d},\"max_slabs\":{d}," ++
+                            "\"resident_experts\":{d},\"total_experts\":{d},\"policy\":\"{s}\",\"active_policy\":\"{s}\"," ++
+                            "\"hit_rate\":{d:.4},\"total_hits\":{d},\"total_misses\":{d},\"total_promotions\":{d}}}\n",
+                        .{
+                            st.vram_moe_mib,
+                            st.host_mirror_mib,
+                            st.allocated_slabs,
+                            st.max_slabs,
+                            st.resident_experts,
+                            st.total_experts,
+                            st.policy.asStr(),
+                            st.active_policy.asStr(),
+                            st.hit_rate,
+                            st.total_hits,
+                            st.total_misses,
+                            st.total_promotions,
+                        },
+                    ) catch "{\"enabled\":true}\n";
+                    try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+                } else {
+                    try req.respond("{\"enabled\":false}\n", .{ .status = .ok, .extra_headers = &json_headers });
+                }
+            },
+            else => try respondError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    if (method == .POST) {
+        const body = try readRequestBody(gpa, req);
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(VramBudgetRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try respondError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        const p = parsed.value;
+
+        const max_moe_mib: u64 = elastic_moe.host_mirror_bytes >> 20;
+        const target_moe_mib: u64 = if (p.moe_vram_mib) |m|
+            m
+        else if (p.free_mib) |f|
+            (if (f >= max_moe_mib) 0 else max_moe_mib - f)
+        else
+            max_moe_mib;
+
+        var pol: ?elastic_moe.Policy = null;
+        if (p.policy) |raw_pol| {
+            pol = elastic_moe.Policy.parse(raw_pol) orelse {
+                try respondError(req, .bad_request, "invalid policy (expected auto|wtinylfu|decay_lfu|lru|pinned)");
+                return;
+            };
+        }
+
+        switch (hub.runControl(.{ .set_vram_budget = .{
+            .target_moe_mib = target_moe_mib,
+            .policy = pol,
+            .sync_hydrate = p.sync_hydrate orelse false,
+        } })) {
+            .vram_budget => |br| {
+                var buf: [384]u8 = undefined;
+                const resp_body = std.fmt.bufPrint(
+                    &buf,
+                    "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\"}}\n",
+                    .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr() },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+            },
+            .err => |err| switch (err) {
+                error.ElasticVramNotEnabled => try respondError(req, .bad_request, "server was built without -Delastic-vram=true"),
+                else => try respondError(req, .internal_server_error, "failed to resize VRAM budget"),
+            },
+            else => try respondError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    try respondError(req, .method_not_allowed, "use GET or POST");
 }
 
 fn handleSessions(

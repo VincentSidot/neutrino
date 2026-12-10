@@ -188,6 +188,13 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             pub const weights_bytes = @max(buffer_align, std.mem.alignForward(u64, bound.arena_bytes, buffer_align));
             /// Where each consumed file tensor goes in the weights arena.
             pub const placements = bound.placements;
+            /// Elastic MoE expert tensors excluded from the fixed weights arena (`#22`).
+            pub const elastic_placements = bound.elastic_placements;
+            /// Bytes of the optional GPU MoE routing log (`u32[n_layer][max_rows][top_k]`).
+            pub const moe_log_bytes: u64 = if (bound.elastic_placements.len > 0)
+                @max(buffer_align, std.mem.alignForward(u64, 40 * @as(u64, limits.max_rows) * 8 * @sizeOf(u32), buffer_align))
+            else
+                0;
             /// Bytes of the state arena.
             pub const state_bytes = @max(buffer_align, state_total);
             /// Bytes of the zero-copy pinned host-RAM state arena (`0` when `kv_host` is false).
@@ -489,6 +496,14 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                         return placed.arena_offset;
                     }
                 }
+                for (SharedLayout.elastic_placements) |placed| {
+                    if (std.mem.eql(u8, placed.tensor.name, want.name)) {
+                        if (placed.tensor.format != want.format or !std.mem.eql(u64, placed.tensor.shape, want.shape)) {
+                            @compileError("shared elastic tensor '" ++ want.name ++ "' format or shape differs from parent layout");
+                        }
+                        return placed.arena_offset;
+                    }
+                }
                 @compileError("shared tensor '" ++ want.name ++ "' is not placed in parent layout");
             }
         };
@@ -564,6 +579,16 @@ pub fn Binding(comptime Model: type, comptime variant: usize) type {
         /// Device page table (`u32[max_slots][max_pages]`), non-null when `max_slots > 1`.
         pub inline fn pageTable(self: Self) [*]addrspace(space) const u32 {
             return @ptrFromInt(self.ctx.page_table);
+        }
+
+        /// Optional GPU MoE routing log (`u32[n_layer][max_rows][top_k]`), non-null when `elastic_vram == true`.
+        pub inline fn moeLog(self: Self) [*]addrspace(space) u32 {
+            return @ptrFromInt(self.ctx.moe_log);
+        }
+
+        /// Physical layer index of the visit (`abi.no_layer` if unlayered).
+        pub inline fn layer(self: Self) u32 {
+            return self.visit.layer;
         }
 
         /// Loop pass of the visit.

@@ -401,8 +401,32 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       execution with CoW on partial page 32, merge reusing `2070` tokens + replaying
       `20` delta tokens in **`70.7 ms`**, **10/10 100 % bit-exact** against a cold
       sequential prompt, and **0 page leaks** after `deleteSession`.
-  - **`lot8-multiclient` (`#24`–`#28`) complete.** Remaining optional R&D tickets:
-    `#22` (elastic VRAM / MoE expert offloading) and `#12` (history edit repair).
+  - **Dynamic Elastic MoE VRAM (`lot9-elastic`, `#22`, 2026-12-10)**:
+    - Opt-in `-Delastic-vram=true` (0 % impact on default/Inkling builds) moves
+      the `120` routed MoE expert tensors (`16,640 MiB` = `16.25 GiB`, 86.6 % of
+      weights) out of `gpu.weights` (`19.22 → 2.58 GiB`), leaving only `u64[256]`
+      device pointer tables (`240 KiB` total) read via `expertRow` in
+      `src/blocks/qwen4/{layer,prefill}.zig`, plus a `10 KiB` `moe_log` buffer.
+    - `ElasticExpertPool` (`src/serve/elastic_moe.zig`): full `16.25 GiB` pinned
+      zero-copy host mirror (`cuMemHostAlloc(DEVICEMAP)`, `12.7 GB/s = 98.7 %`
+      DMA), `160 × 104 MiB` elastic VRAM slabs (`cuMemAlloc`/`cuMemFree`),
+      double-stream async `copy_stream` with 1-step quarantine (zero data-races,
+      CUDA Graphs 100 % intact), adaptive `auto` multi-policy cache (`W-TinyLFU` /
+      `Decay-LFU` / `LRU` / `pinned`), and `GET/POST /v1/vram/budget` in
+      `src/serve/http.zig`.
+    - Verified on RTX 3090 (`test-qwen4-elastic`, `-Delastic-vram=true -Dmax-slots=8
+      -Dmax-rows=4 -Dprefill-rows=32 -Dmax-ctx=1M -Dkv-q4-1=true -Dkv-host=true`):
+      - **100 % VRAM (`160/160` slabs)**: `21,257 MiB <= 22 GiB`, **`171.0 tok/s`**
+        (0 % regression vs non-elastic!).
+      - **Hot shrink `-4 GiB` (`120/160` slabs)**: **`51.0 ms`**, `17,097 MiB`
+        (`-4,160 MiB` real VRAM returned to driver), **32/32 100 % bit-exact**.
+      - **Hot shrink `-8 GiB` (`80/160` slabs)**: **`53.3 ms`**, `12,937 MiB`
+        (`-8,320 MiB` real VRAM returned to driver), **32/32 100 % bit-exact**.
+      - **Hot grow back to `100 %` (`160/160` slabs)**: **`690.7 ms`**,
+        **`171.0 tok/s`**, **32/32 100 % bit-exact**.
+  - **`lot8-multiclient` (`#24`–`#28`) & `#22` complete.** Remaining open tickets:
+    `#29` (proactive `--auto-vram` Auto-Guard & `tools/neutrino-vram` CLI wrapper)
+    and optional `#12` (history edit repair).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

@@ -55,6 +55,8 @@ pub const ChatMessage = struct {
     role: []const u8,
     content: []const u8,
     reasoning_content: []const u8 = "",
+    /// Pre-formatted `<tool_call>...</tool_call>` block for assistant history turns (`#42`).
+    tool_calls_xml: []const u8 = "",
 };
 
 /// Chat template family supported by `Tokenizer.encodeChat` (`#32`).
@@ -92,6 +94,8 @@ pub const ChatOptions = struct {
     add_generation_prompt: bool = true,
     /// Explicit chat format override (`null` = use auto-detected `Tokenizer.chat_format`).
     format_override: ?ChatFormat = null,
+    /// Optional pre-rendered `# Tools ... <tools>...</tools> ...` system block (`#42`).
+    tools_block: ?[]const u8 = null,
 };
 
 const SpecialToken = struct {
@@ -411,13 +415,27 @@ pub const Tokenizer = struct {
         errdefer out.deinit(gpa);
 
         if (self.has_reasoning_preamble) {
-            // Qwen4 mandatory reasoning-effort system header.
+            // Qwen4 mandatory reasoning-effort system header (+ optional `# Tools` block).
             try out.append(gpa, im_start);
             var preamble_buf: [64]u8 = undefined;
             const preamble = std.fmt.bufPrint(&preamble_buf, "system\nReasoning effort is set to {s}.", .{opts.reasoning_effort.asStr()}) catch unreachable;
             try self.encodePlain(gpa, preamble, &out);
+            if (opts.tools_block) |tb| {
+                if (tb.len > 0) {
+                    try self.encodePlain(gpa, "\n\n", &out);
+                    try self.encodePlain(gpa, tb, &out);
+                }
+            }
             try out.append(gpa, im_end);
             try self.encodePlain(gpa, "\n", &out);
+        } else if (opts.tools_block) |tb| {
+            if (tb.len > 0) {
+                try out.append(gpa, im_start);
+                try self.encodePlain(gpa, "system\n", &out);
+                try self.encodePlain(gpa, tb, &out);
+                try out.append(gpa, im_end);
+                try self.encodePlain(gpa, "\n", &out);
+            }
         }
 
         for (messages) |msg| {
@@ -440,6 +458,7 @@ pub const Tokenizer = struct {
                 }
                 const trimmed_c = std.mem.trim(u8, msg.content, " \t\r\n");
                 if (trimmed_c.len > 0) try self.encodePlain(gpa, trimmed_c, &out);
+                if (msg.tool_calls_xml.len > 0) try self.encodePlain(gpa, msg.tool_calls_xml, &out);
                 try out.append(gpa, im_end);
                 try self.encodePlain(gpa, "\n", &out);
             } else if (std.mem.eql(u8, role, "tool")) {

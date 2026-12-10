@@ -15,6 +15,10 @@ pub const elastic_moe = @import("elastic_moe.zig");
 pub const scheduler = @import("scheduler.zig");
 /// Stateful Qwen4-35B-A3B + native MTP (`blk.40`) streaming session.
 pub const session = @import("session.zig");
+/// OpenAI-compatible tool calling formatter & streaming parser (`#42`).
+pub const tool_call = @import("tool_call.zig");
+/// In-memory live metrics ring buffer & JSON telemetry (`#43`).
+pub const metrics = @import("metrics.zig");
 /// OpenAI-compatible HTTP/1.1 + SSE server.
 pub const http = @import("http.zig");
 
@@ -25,5 +29,7 @@ test {
     _ = elastic_moe;
     _ = scheduler;
     _ = session;
+    _ = tool_call;
+    _ = metrics;
     _ = http;
 }

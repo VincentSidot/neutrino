@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>neutrino — Live Metrics</title>
+<style>
+  :root{--bg:#0d1017;--panel:#141923;--panel2:#1a2130;--border:#252f42;--text:#e6edf7;--muted:#8b97ad;--accent:#6ca8ff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171;--purple:#c084fc}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;border-bottom:1px solid var(--border);background:var(--panel);position:sticky;top:0;z-index:10;gap:12px;flex-wrap:wrap}
+  .hl,.hr{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--muted)}.dot.ok{background:var(--ok);box-shadow:0 0 8px var(--ok)}.dot.err{background:var(--err)}
+  h1{font-size:15px;margin:0;font-weight:600}
+  .pill{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+  .pill strong{color:var(--text)}
+  .btn{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 11px;font-size:12px;cursor:pointer;text-decoration:none}
+  .btn:hover{border-color:var(--accent);color:#fff}
+  main{max-width:1360px;margin:0 auto;padding:18px 20px 40px;display:flex;flex-direction:column;gap:16px}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:12px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:13px 15px}
+  .klabel{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+  .kval{font-size:24px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
+  .ksub{font-size:12px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums}
+  .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px}
+  .chdr{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+  .ctitle{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  .cval{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
+  svg.spark{width:100%;height:78px;display:block;background:var(--panel2);border-radius:8px}
+  .tblwrap{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+  .tblhdr{display:flex;justify-content:space-between;align-items:center;padding:11px 15px;border-bottom:1px solid var(--border)}
+  .tblscroll{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+  th,td{padding:8px 11px;text-align:right;border-bottom:1px solid var(--border);white-space:nowrap}
+  th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+  th{font-size:11px;text-transform:uppercase;color:var(--muted);background:var(--panel2);font-weight:600}
+  tr:hover td{background:rgba(108,168,255,.05)}
+  .tag{display:inline-block;padding:1px 6px;border-radius:6px;font-size:11px;background:var(--panel2);border:1px solid var(--border)}
+  .tag.tool{border-color:var(--purple);color:var(--purple)}
+  .tag.stop{border-color:var(--ok);color:var(--ok)}
+  .tag.len{border-color:var(--warn);color:var(--warn)}
+  .empty{padding:28px;text-align:center;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <div class="hl">
+    <span id="dot" class="dot"></span>
+    <h1>neutrino · Live Metrics</h1>
+    <span id="mdl" class="pill">—</span>
+    <span id="vram" class="pill">VRAM <strong>—</strong></span>
+    <span id="uptime" class="pill">uptime <strong>—</strong></span>
+  </div>
+  <div class="hr">
+    <a class="btn" href="/">← Chat UI</a>
+    <a class="btn" href="/v1/metrics" target="_blank">Raw JSON</a>
+    <button id="copyBtn" class="btn">Copy JSON</button>
+    <button id="pauseBtn" class="btn">Pause</button>
+  </div>
+</header>
+<main>
+  <section class="kpis">
+    <div class="card"><div class="klabel">Decode Speed</div><div id="kDec" class="kval" style="color:var(--ok)">—</div><div id="kDecSub" class="ksub">avg / p50 tok/s</div></div>
+    <div class="card"><div class="klabel">Prefill Speed</div><div id="kPre" class="kval" style="color:var(--accent)">—</div><div id="kPreSub" class="ksub">r=— · avg tok/s</div></div>
+    <div class="card"><div class="klabel">TTFT</div><div id="kTtft" class="kval">—</div><div id="kTtftSub" class="ksub">p50 / p95 ms</div></div>
+    <div class="card"><div class="klabel">MTP Acceptance</div><div id="kMtp" class="kval" style="color:var(--purple)">—</div><div id="kMtpSub" class="ksub">0 / 0 drafted</div></div>
+    <div class="card"><div class="klabel">Prefix Cache Hit</div><div id="kCache" class="kval" style="color:var(--warn)">—</div><div id="kCacheSub" class="ksub">0 / 0 prompt tok</div></div>
+    <div class="card"><div class="klabel">Requests &amp; Tools</div><div id="kReq" class="kval">0</div><div id="kReqSub" class="ksub">0 gen tok · 0 tool calls</div></div>
+  </section>
+
+  <section class="charts">
+    <div class="card"><div class="chdr"><span class="ctitle">Decode tok/s</span><span id="cDec" class="cval">—</span></div><svg id="sDec" class="spark" viewBox="0 0 300 78" preserveAspectRatio="none"></svg></div>
+    <div class="card"><div class="chdr"><span class="ctitle">Prefill tok/s</span><span id="cPre" class="cval">—</span></div><svg id="sPre" class="spark" viewBox="0 0 300 78" preserveAspectRatio="none"></svg></div>
+    <div class="card"><div class="chdr"><span class="ctitle">TTFT (ms)</span><span id="cTtft" class="cval">—</span></div><svg id="sTtft" class="spark" viewBox="0 0 300 78" preserveAspectRatio="none"></svg></div>
+    <div class="card"><div class="chdr"><span class="ctitle">VRAM (GiB)</span><span id="cVram" class="cval">—</span></div><svg id="sVram" class="spark" viewBox="0 0 300 78" preserveAspectRatio="none"></svg></div>
+  </section>
+
+  <section class="tblwrap">
+    <div class="tblhdr">
+      <strong style="font-size:13px">Recent Requests (last 200)</strong>
+      <span id="lastUpd" style="font-size:12px;color:var(--muted)">waiting…</span>
+    </div>
+    <div class="tblscroll">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Time</th><th>Prompt</th><th>Cached</th><th>Gen</th><th>Prefill</th><th>TTFT</th><th>Decode</th><th>MTP</th><th>Tools</th><th>VRAM</th><th>Finish</th></tr>
+        </thead>
+        <tbody id="tbody"><tr><td colspan="12" class="empty">No requests recorded yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  let paused = false, lastRaw = "";
+
+  const fmtTok = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
+  const fmtUp = (s) => { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60; return h ? `${h}h ${m}m` : m ? `${m}m ${r}s` : `${r}s`; };
+  const fmtTime = (ms) => new Date(ms).toLocaleTimeString();
+
+  function drawSpark(svgId, vals, color, floorZero = true) {
+    const svg = $(svgId);
+    if (!vals.length) { svg.innerHTML = ""; return; }
+    const W = 300, H = 78, pad = 6;
+    const min = floorZero ? 0 : Math.min(...vals);
+    const max = Math.max(...vals, min + 1e-6);
+    const pts = vals.map((v, i) => {
+      const x = vals.length === 1 ? W / 2 : pad + (i / (vals.length - 1)) * (W - 2 * pad);
+      const y = H - pad - ((v - min) / (max - min)) * (H - 2 * pad);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    const area = `${pad},${H - pad} ${pts.join(" ")} ${(vals.length === 1 ? W / 2 : W - pad).toFixed(1)},${H - pad}`;
+    svg.innerHTML = `<polygon points="${area}" fill="${color}" fill-opacity="0.16"/><polyline points="${pts.join(" ")}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  }
+
+  function render(d) {
+    const sv = d.server || {}, sm = d.summary || {}, rec = d.recent || [];
+    $("dot").className = "dot ok";
+    $("mdl").innerHTML = `<strong>${sv.model || "neutrino"}</strong> · ctx ${fmtTok(sv.max_ctx || 0)} · r=${sv.prefill_rows || 0}`;
+    $("vram").innerHTML = `VRAM <strong>${((sv.vram_used_mib || 0) / 1024).toFixed(1)} / ${((sv.vram_total_mib || 0) / 1024).toFixed(1)} GiB</strong>${sv.elastic_enabled ? ` · MoE ${Math.round(sv.moe_resident_pct || 0)}%` : ""}`;
+    $("uptime").innerHTML = `uptime <strong>${fmtUp(sv.uptime_s || 0)}</strong>`;
+
+    $("kDec").textContent = sm.avg_decode_tps > 0 ? `${sm.avg_decode_tps.toFixed(1)} tok/s` : "—";
+    $("kDecSub").textContent = `p50: ${sm.p50_decode_tps.toFixed(1)} tok/s${sv.aggregate_decode_tps > 0 ? ` · live agg ${sv.aggregate_decode_tps.toFixed(1)}` : ""}`;
+    $("kPre").textContent = sm.avg_prefill_tps > 0 ? `${sm.avg_prefill_tps.toFixed(0)} tok/s` : "—";
+    $("kPreSub").textContent = `prefill r=${sv.prefill_rows || 0} · ${fmtTok(sm.total_prompt_tokens || 0)} tok`;
+    $("kTtft").textContent = sm.avg_ttft_ms > 0 ? `${sm.avg_ttft_ms.toFixed(0)} ms` : "—";
+    $("kTtftSub").textContent = `p50: ${sm.p50_ttft_ms.toFixed(0)} ms · p95: ${sm.p95_ttft_ms.toFixed(0)} ms`;
+    $("kMtp").textContent = sm.mtp_drafted > 0 ? `${sm.mtp_accept_pct.toFixed(1)}%` : "—";
+    $("kMtpSub").textContent = `${sm.mtp_accepted || 0} / ${sm.mtp_drafted || 0} drafted`;
+    $("kCache").textContent = sm.total_prompt_tokens > 0 ? `${sm.cache_hit_pct.toFixed(1)}%` : "—";
+    $("kCacheSub").textContent = `${fmtTok(sm.total_cached_tokens || 0)} / ${fmtTok(sm.total_prompt_tokens || 0)} cached`;
+    $("kReq").textContent = String(sm.total_requests || 0);
+    $("kReqSub").textContent = `${fmtTok(sm.total_completion_tokens || 0)} gen tok · ${sm.total_tool_calls || 0} tool calls`;
+
+    const decV = rec.map((r) => r.decode_tps).filter((v) => v > 0);
+    const preV = rec.map((r) => r.prompt_tps).filter((v) => v > 0);
+    const ttftV = rec.map((r) => r.ttft_ms).filter((v) => v > 0);
+    const vramV = rec.map((r) => (r.vram_used_mib || 0) / 1024).filter((v) => v > 0);
+    $("cDec").textContent = decV.length ? `${decV[decV.length - 1].toFixed(1)} tok/s` : "—";
+    $("cPre").textContent = preV.length ? `${preV[preV.length - 1].toFixed(0)} tok/s` : "—";
+    $("cTtft").textContent = ttftV.length ? `${ttftV[ttftV.length - 1].toFixed(0)} ms` : "—";
+    $("cVram").textContent = `${((sv.vram_used_mib || 0) / 1024).toFixed(1)} GiB`;
+    drawSpark("sDec", decV, "#4ade80");
+    drawSpark("sPre", preV, "#6ca8ff");
+    drawSpark("sTtft", ttftV, "#fbbf24");
+    drawSpark("sVram", vramV.length ? vramV : [(sv.vram_used_mib || 0) / 1024], "#c084fc", false);
+
+    const tb = $("tbody");
+    if (!rec.length) {
+      tb.innerHTML = '<tr><td colspan="12" class="empty">No requests recorded yet. Send a chat or connect pi code!</td></tr>';
+    } else {
+      tb.innerHTML = rec.slice().reverse().map((r) => {
+        const mtp = r.mtp_drafted > 0 ? `${Math.round((r.mtp_accepted / r.mtp_drafted) * 100)}% (${r.mtp_accepted}/${r.mtp_drafted})` : "—";
+        const cls = r.finish_reason === "tool_calls" ? "tool" : r.finish_reason === "length" ? "len" : "stop";
+        return `<tr><td>#${r.id}</td><td>${fmtTime(r.ts_ms)}</td><td>${r.prompt_tokens}</td><td>${r.cached_tokens}</td><td>${r.completion_tokens}</td><td>${r.prompt_tps > 0 ? r.prompt_tps.toFixed(0) + " tok/s" : "—"}</td><td>${r.ttft_ms.toFixed(0)} ms</td><td style="color:var(--ok)">${r.decode_tps > 0 ? r.decode_tps.toFixed(1) + " tok/s" : "—"}</td><td style="color:var(--purple)">${mtp}</td><td>${r.tool_calls || "—"}</td><td>${((r.vram_used_mib || 0) / 1024).toFixed(1)} GiB</td><td><span class="tag ${cls}">${r.finish_reason || "stop"}</span></td></tr>`;
+      }).join("");
+    }
+    $("lastUpd").textContent = `updated ${new Date().toLocaleTimeString()}`;
+  }
+
+  async function poll() {
+    if (paused) return;
+    try {
+      const r = await fetch("/v1/metrics", { cache: "no-store" });
+      if (!r.ok) throw 0;
+      lastRaw = await r.text();
+      render(JSON.parse(lastRaw));
+    } catch {
+      $("dot").className = "dot err";
+    }
+  }
+
+  $("pauseBtn").addEventListener("click", () => { paused = !paused; $("pauseBtn").textContent = paused ? "Resume" : "Pause"; if (!paused) poll(); });
+  $("copyBtn").addEventListener("click", async () => {
+    if (!lastRaw) return;
+    try { await navigator.clipboard.writeText(lastRaw); $("copyBtn").textContent = "Copied!"; setTimeout(() => $("copyBtn").textContent = "Copy JSON", 1200); } catch {}
+  });
+  poll();
+  setInterval(poll, 1500);
+})();
+</script>
+</body>
+</html>

@@ -529,6 +529,9 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - `kv_q8_0` (`21,384 MiB`): **`4,170.5 tok/s`** (`245.5 ms` / 1024 tok), **`+mtp catchup: 3,820.1 tok/s`** (`268.1 ms`); `2048 tok`: **`4,086.2 tok/s`** (`+mtp: 3,751.6 tok/s`, `KL = 4.630e-6`).
   - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#39`) complete.**
     Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
+  - **OpenAI Tool Calling (`#42`) & Live Metrics Dashboard (`#43`, 2026-12-10)**:
+    - `src/serve/tool_call.zig` + `src/tokenizer/root.zig` + `src/serve/http.zig`: native Qwen4 `# Tools` prompt injection (`<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` with JSON fallback), streaming SSE (`delta.tool_calls`) & non-streaming `tool_calls` parsing with `finish_reason: "tool_calls"`, assistant `tool_calls` history replay, `role: "tool"`, and OpenAI array/text `content` parts — validated live end-to-end (non-stream + stream SSE + multi-turn tool loop) for coding agents (`pi code`).
+    - `src/serve/metrics.zig` + `src/serve/metrics.html`: thread-safe 200-request ring buffer (`GET /v1/metrics` JSON API for scripts/agents + `GET /metrics` live dark dashboard with KPI cards, 4 SVG sparklines, and recent requests table, linked from `src/serve/ui.html`).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

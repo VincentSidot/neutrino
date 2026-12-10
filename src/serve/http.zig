@@ -16,6 +16,8 @@ const session = @import("session.zig");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const page_cache = @import("page_cache.zig");
+const tool_call = @import("tool_call.zig");
+const metrics = @import("metrics.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,6 +29,9 @@ pub const model_id: []const u8 = spec_mod.default.model_id;
 
 /// Embedded zero-dependency single-file Web UI served on `GET /`.
 pub const ui_html: []const u8 = @embedFile("ui.html");
+
+/// Embedded live metrics dashboard served on `GET /metrics`.
+pub const metrics_html: []const u8 = @embedFile("metrics.html");
 
 /// Errors returned while starting or running the HTTP server.
 pub const Error = error{
@@ -70,16 +75,32 @@ const sse_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "x-accel-buffering", .value = "no" },
 };
 
+const ToolCallFunctionJson = struct {
+    name: []const u8,
+    arguments: ?std.json.Value = null,
+};
+
+const ToolCallJson = struct {
+    id: ?[]const u8 = null,
+    type: ?[]const u8 = null,
+    function: ToolCallFunctionJson,
+};
+
 const MessageJson = struct {
     role: []const u8,
-    content: ?[]const u8 = null,
+    content: ?std.json.Value = null,
     reasoning_content: ?[]const u8 = null,
+    tool_calls: ?[]const ToolCallJson = null,
+    tool_call_id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
 };
 
 /// Parsed OpenAI `/v1/chat/completions` request payload.
 pub const ChatRequest = struct {
     model: ?[]const u8 = null,
     messages: []const MessageJson,
+    tools: ?[]const std.json.Value = null,
+    tool_choice: ?std.json.Value = null,
     max_tokens: ?u32 = null,
     max_completion_tokens: ?u32 = null,
     temperature: ?f32 = null,
@@ -329,6 +350,7 @@ const MultiClientHub = struct {
 
     telemetry_mu: std.Io.Mutex = .init,
     telemetry: TelemetrySnapshot,
+    metrics_store: metrics.MetricsStore,
 
     fn init(gpa: Allocator, io: std.Io, sched: *scheduler.ContinuousScheduler, config: Config) MultiClientHub {
         const ps = sched.poolStats();
@@ -337,6 +359,7 @@ const MultiClientHub = struct {
             .io = io,
             .sched = sched,
             .config = config,
+            .metrics_store = metrics.MetricsStore.init(io),
             .telemetry = .{
                 .max_ctx = scheduler.ContinuousScheduler.max_ctx,
                 .prefill_rows = scheduler.ContinuousScheduler.max_prefill_rows,
@@ -884,7 +907,7 @@ fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
 
 fn handleMultiConnection(hub: *MultiClientHub, stream: std.Io.net.Stream) void {
     defer stream.close(hub.io);
-    handleConnection(hub.gpa, hub.io, .{ .multi = hub }, hub.config, stream, &hub.req_seq);
+    handleConnection(hub.gpa, hub.io, .{ .multi = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq);
 }
 
 /// Starts the blocking HTTP/1.1 server loop and serves requests sequentially
@@ -904,6 +927,7 @@ pub fn serve(
         .{ config.host, config.port, model_id, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
     );
 
+    var mstore = metrics.MetricsStore.init(io);
     var req_seq: std.atomic.Value(u64) = .init(0);
     while (true) {
         const stream = listener.accept(io) catch |err| {
@@ -911,7 +935,7 @@ pub fn serve(
             continue;
         };
         defer stream.close(io);
-        handleConnection(gpa, io, .{ .solo = sess }, config, stream, &req_seq);
+        handleConnection(gpa, io, .{ .solo = sess }, &mstore, config, stream, &req_seq);
     }
 }
 
@@ -919,6 +943,7 @@ fn handleConnection(
     gpa: Allocator,
     io: std.Io,
     backend: Backend,
+    mstore: *metrics.MetricsStore,
     config: Config,
     stream: std.Io.net.Stream,
     req_seq: *std.atomic.Value(u64),
@@ -947,7 +972,7 @@ fn handleConnection(
         const path = if (std.mem.findScalar(u8, full_target, '?')) |q| full_target[0..q] else full_target;
 
         const req_id = req_seq.fetchAdd(1, .monotonic) + 1;
-        dispatchRequest(gpa, io, backend, config, &req, method, path, req_id) catch |err| {
+        dispatchRequest(gpa, io, backend, mstore, config, &req, method, path, req_id) catch |err| {
             std.log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
@@ -958,6 +983,7 @@ fn dispatchRequest(
     gpa: Allocator,
     io: std.Io,
     backend: Backend,
+    mstore: *metrics.MetricsStore,
     config: Config,
     req: *std.http.Server.Request,
     method: std.http.Method,
@@ -971,6 +997,18 @@ fn dispatchRequest(
 
     if (method == .GET and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html"))) {
         try req.respond(ui_html, .{ .status = .ok, .extra_headers = &html_headers });
+        return;
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/metrics")) {
+        try req.respond(metrics_html, .{ .status = .ok, .extra_headers = &html_headers });
+        return;
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/v1/metrics")) {
+        const body = try mstore.renderJson(gpa, serverSnapshotFromTelemetry(backend.telemetry()));
+        defer gpa.free(body);
+        try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
         return;
     }
 
@@ -1023,12 +1061,12 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        try handleChatCompletions(gpa, io, backend, config, req, req_id);
+        try handleChatCompletions(gpa, io, backend, mstore, config, req, req_id);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try handleCompletions(gpa, io, backend, req, req_id);
+        try handleCompletions(gpa, io, backend, mstore, req, req_id);
         return;
     }
 
@@ -1207,17 +1245,14 @@ fn handleSessions(
                 try respondError(req, .bad_request, "messages must not be empty");
                 return;
             }
-            const msgs = try gpa.alloc(tokenizer.ChatMessage, raw_msgs.len);
-            defer gpa.free(msgs);
-            for (raw_msgs, msgs) |src, *dst| {
-                dst.* = .{ .role = src.role, .content = src.content orelse "", .reasoning_content = src.reasoning_content orelse "" };
-            }
+            var built = try buildChatMessages(gpa, raw_msgs);
+            defer built.deinit(gpa);
             const effort = resolveReasoningEffort(.{
                 .messages = raw_msgs,
                 .reasoning_effort = p.reasoning_effort,
                 .enable_thinking = p.enable_thinking,
             }, config.default_reasoning_effort);
-            prompt_ids = backend.tok().encodeChat(gpa, msgs, .{ .reasoning_effort = effort, .add_generation_prompt = false }) catch {
+            prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{ .reasoning_effort = effort, .add_generation_prompt = false }) catch {
                 try respondError(req, .bad_request, "failed to tokenize messages");
                 return;
             };
@@ -1380,10 +1415,165 @@ fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.ReasoningE
     return default_effort;
 }
 
+const OwnedChatMessages = struct {
+    msgs: []tokenizer.ChatMessage,
+    owned: std.ArrayListUnmanaged([]u8) = .empty,
+
+    fn deinit(self: *OwnedChatMessages, gpa: Allocator) void {
+        for (self.owned.items) |buf| gpa.free(buf);
+        self.owned.deinit(gpa);
+        gpa.free(self.msgs);
+    }
+};
+
+/// Extracts plain UTF-8 text from an OpenAI message `content` field (string,
+/// array of `{"type":"text","text":"..."}` parts, or null).
+pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!?[]u8 {
+    const v = val orelse return null;
+    switch (v) {
+        .null => return null,
+        .string => |s| return try gpa.dupe(u8, s),
+        .array => |arr| {
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer out.deinit(gpa);
+            var first = true;
+            for (arr.items) |item| {
+                if (item != .object) continue;
+                if (item.object.get("text")) |t| {
+                    if (t == .string and t.string.len > 0) {
+                        if (!first) try out.append(gpa, '\n');
+                        try out.appendSlice(gpa, t.string);
+                        first = false;
+                    }
+                }
+            }
+            if (out.items.len == 0) {
+                out.deinit(gpa);
+                return null;
+            }
+            return try out.toOwnedSlice(gpa);
+        },
+        else => return null,
+    }
+}
+
+fn buildChatMessages(gpa: Allocator, raw_msgs: []const MessageJson) Allocator.Error!OwnedChatMessages {
+    var result: OwnedChatMessages = .{
+        .msgs = try gpa.alloc(tokenizer.ChatMessage, raw_msgs.len),
+    };
+    errdefer result.deinit(gpa);
+
+    for (raw_msgs, result.msgs) |src, *dst| {
+        const content_slice: []const u8 = if (try extractMessageText(gpa, src.content)) |owned_txt| blk: {
+            try result.owned.append(gpa, owned_txt);
+            break :blk owned_txt;
+        } else "";
+
+        var tool_xml: []const u8 = "";
+        if (src.tool_calls) |calls| {
+            if (calls.len > 0) {
+                var hist: std.ArrayListUnmanaged(tool_call.HistoryToolCall) = .empty;
+                defer hist.deinit(gpa);
+                var tmp_args: std.ArrayListUnmanaged([]u8) = .empty;
+                defer {
+                    for (tmp_args.items) |a| gpa.free(a);
+                    tmp_args.deinit(gpa);
+                }
+                for (calls) |c| {
+                    const args_str: []const u8 = if (c.function.arguments) |av| switch (av) {
+                        .string => |s| s,
+                        .null => "{}",
+                        else => blk: {
+                            const js = try std.json.Stringify.valueAlloc(gpa, av, .{});
+                            try tmp_args.append(gpa, js);
+                            break :blk js;
+                        },
+                    } else "{}";
+                    try hist.append(gpa, .{
+                        .name = c.function.name,
+                        .arguments_json = args_str,
+                    });
+                }
+                const rendered = try tool_call.formatHistoryToolCalls(gpa, hist.items);
+                try result.owned.append(gpa, rendered);
+                tool_xml = rendered;
+            }
+        }
+
+        dst.* = .{
+            .role = src.role,
+            .content = content_slice,
+            .reasoning_content = src.reasoning_content orelse "",
+            .tool_calls_xml = tool_xml,
+        };
+    }
+    return result;
+}
+
+fn toolsEnabled(payload: ChatRequest) bool {
+    const tools = payload.tools orelse return false;
+    if (tools.len == 0) return false;
+    if (payload.tool_choice) |tc| {
+        if (tc == .string and std.mem.eql(u8, tc.string, "none")) return false;
+    }
+    return true;
+}
+
+fn serverSnapshotFromTelemetry(t: TelemetrySnapshot) metrics.ServerSnapshot {
+    return .{
+        .model = model_id,
+        .max_ctx = t.max_ctx,
+        .prefill_rows = t.prefill_rows,
+        .vram_used_mib = t.vram_used_mib,
+        .vram_total_mib = t.vram_total_mib,
+        .active_slots = @intCast(t.active_slots),
+        .max_slots = @intCast(t.max_slots),
+        .queued_requests = @intCast(t.queued_requests),
+        .kv_used_tokens = @intCast(t.kv_used_tokens),
+        .kv_total_tokens = @intCast(t.kv_total_tokens),
+        .shared_prefix_pages = @intCast(t.shared_prefix_pages),
+        .aggregate_decode_tps = t.aggregate_decode_tps,
+        .elastic_enabled = t.elastic_enabled,
+        .auto_vram = t.auto_vram,
+        .moe_vram_mib = t.moe_vram_mib,
+        .moe_resident_pct = t.moe_resident_pct,
+        .moe_hit_rate = t.moe_hit_rate,
+        .moe_policy = t.moe_policy.asStr(),
+    };
+}
+
+fn recordRequestMetrics(
+    mstore: *metrics.MetricsStore,
+    backend: Backend,
+    stats: session.GenerateStats,
+    streamed: bool,
+    tool_calls_count: u32,
+    finish_reason: []const u8,
+) void {
+    var rec: metrics.RequestRecord = .{
+        .stream = streamed,
+        .prompt_tokens = stats.prompt_tokens,
+        .cached_tokens = stats.cached_tokens,
+        .completion_tokens = stats.completion_tokens,
+        .prompt_ms = stats.ttft_ms,
+        .prompt_tps = stats.prompt_per_second,
+        .ttft_ms = stats.ttft_ms,
+        .decode_ms = stats.decode_ms,
+        .decode_tps = stats.tok_per_sec,
+        .mtp_accepted = stats.mtp_accepted,
+        .mtp_drafted = stats.mtp_drafted,
+        .tool_calls = tool_calls_count,
+        .vram_used_mib = backend.telemetry().vram_used_mib,
+    };
+    rec.setFinishReason(finish_reason);
+    mstore.record(rec);
+}
+
 fn handleChatCompletions(
     gpa: Allocator,
     io: std.Io,
     backend: Backend,
+    mstore: *metrics.MetricsStore,
     config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
@@ -1405,20 +1595,21 @@ fn handleChatCompletions(
         return;
     }
 
-    const msgs = try gpa.alloc(tokenizer.ChatMessage, payload.messages.len);
-    defer gpa.free(msgs);
-    for (payload.messages, msgs) |src, *dst| {
-        dst.* = .{
-            .role = src.role,
-            .content = src.content orelse "",
-            .reasoning_content = src.reasoning_content orelse "",
-        };
+    var built = try buildChatMessages(gpa, payload.messages);
+    defer built.deinit(gpa);
+
+    const has_tools = toolsEnabled(payload);
+    var tools_block: ?[]u8 = null;
+    defer if (tools_block) |tb| gpa.free(tb);
+    if (has_tools) {
+        tools_block = try tool_call.formatToolsSection(gpa, payload.tools.?);
     }
 
     const effort = resolveReasoningEffort(payload, config.default_reasoning_effort);
-    const prompt_ids = backend.tok().encodeChat(gpa, msgs, .{
+    const prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
         .reasoning_effort = effort,
         .add_generation_prompt = true,
+        .tools_block = tools_block,
     }) catch {
         try respondError(req, .bad_request, "failed to tokenize messages");
         return;
@@ -1456,8 +1647,10 @@ fn handleChatCompletions(
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
+            .tool_parser = tool_call.StreamParser.init(gpa, has_tools),
         };
         defer sse_ctx.scratch.deinit(gpa);
+        defer sse_ctx.tool_parser.deinit();
 
         // Emit initial role chunk per OpenAI streaming spec.
         sse_ctx.writeRoleHeader() catch return;
@@ -1470,9 +1663,10 @@ fn handleChatCompletions(
             return;
         };
 
-        sse_ctx.writeFinal(stats) catch return;
+        const finish_str = sse_ctx.writeFinal(stats) catch return;
         bw.end() catch return;
         logStats("chat", true, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, true, sse_ctx.tool_parser.call_count, finish_str);
     } else {
         var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
@@ -1490,11 +1684,53 @@ fn handleChatCompletions(
             return;
         };
 
+        var clean_content: std.ArrayListUnmanaged(u8) = .empty;
+        defer clean_content.deinit(gpa);
+        var parsed_calls: std.ArrayListUnmanaged(tool_call.ToolCall) = .empty;
+        defer {
+            for (parsed_calls.items) |*tc| tc.deinit(gpa);
+            parsed_calls.deinit(gpa);
+        }
+
+        const content_to_emit: []const u8 = if (has_tools) blk: {
+            var sp = tool_call.StreamParser.init(gpa, true);
+            defer sp.deinit();
+            const CollectSink = struct {
+                gpa: Allocator,
+                text: *std.ArrayListUnmanaged(u8),
+                calls: *std.ArrayListUnmanaged(tool_call.ToolCall),
+
+                fn onText(self: *@This(), s: []const u8) anyerror!void {
+                    try self.text.appendSlice(self.gpa, s);
+                }
+
+                fn onCall(self: *@This(), _: u32, call: *const tool_call.ToolCall) anyerror!void {
+                    const id_dup = try self.gpa.dupe(u8, call.id);
+                    errdefer self.gpa.free(id_dup);
+                    const name_dup = try self.gpa.dupe(u8, call.name);
+                    errdefer self.gpa.free(name_dup);
+                    const args_dup = try self.gpa.dupe(u8, call.arguments);
+                    errdefer self.gpa.free(args_dup);
+                    try self.calls.append(self.gpa, .{
+                        .id = id_dup,
+                        .name = name_dup,
+                        .arguments = args_dup,
+                    });
+                }
+            };
+            var sink: CollectSink = .{ .gpa = gpa, .text = &clean_content, .calls = &parsed_calls };
+            sp.feed(acc.content.items, &sink, CollectSink.onText, CollectSink.onCall) catch return error.OutOfMemory;
+            sp.finish(&sink, CollectSink.onText, CollectSink.onCall) catch return error.OutOfMemory;
+            break :blk clean_content.items;
+        } else acc.content.items;
+
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(gpa);
-        try formatChatResponse(gpa, &out, req_id, created, acc.content.items, acc.reasoning.items, stats);
+        try formatChatResponse(gpa, &out, req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
+        const finish_str = if (parsed_calls.items.len > 0) "tool_calls" else stats.finish_reason.asStr();
         logStats("chat", false, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, false, @intCast(parsed_calls.items.len), finish_str);
     }
 }
 
@@ -1502,6 +1738,7 @@ fn handleCompletions(
     gpa: Allocator,
     io: std.Io,
     backend: Backend,
+    mstore: *metrics.MetricsStore,
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
@@ -1572,6 +1809,7 @@ fn handleCompletions(
         sse_ctx.writeFinal(stats) catch return;
         bw.end() catch return;
         logStats("cmpl", true, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
     } else {
         var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
@@ -1593,6 +1831,7 @@ fn handleCompletions(
         try formatCompletionResponse(gpa, &out, req_id, created, acc.content.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         logStats("cmpl", false, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());
     }
 }
 
@@ -1646,6 +1885,7 @@ const SseChatContext = struct {
     req_id: u64,
     created: i64,
     scratch: std.ArrayListUnmanaged(u8),
+    tool_parser: tool_call.StreamParser,
 
     fn writeRoleHeader(self: *SseChatContext) (Allocator.Error || std.Io.Writer.Error)!void {
         self.scratch.clearRetainingCapacity();
@@ -1658,15 +1898,44 @@ const SseChatContext = struct {
         try self.bw.flush();
     }
 
-    fn onDelta(ctx: *anyopaque, kind: session.DeltaKind, text: []const u8) session.Error!void {
-        const self: *SseChatContext = @ptrCast(@alignCast(ctx));
+    fn emitTextChunk(self: *SseChatContext, text: []const u8) anyerror!void {
         self.scratch.clearRetainingCapacity();
-        try formatChatSseChunk(self.gpa, &self.scratch, self.req_id, self.created, kind, text);
-        self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
-        self.bw.flush() catch return error.CallbackFailed;
+        try formatChatSseChunk(self.gpa, &self.scratch, self.req_id, self.created, .content, text);
+        try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.flush();
     }
 
-    fn writeFinal(self: *SseChatContext, stats: session.GenerateStats) (Allocator.Error || std.Io.Writer.Error)!void {
+    fn emitToolCallChunk(self: *SseChatContext, index: u32, call: *const tool_call.ToolCall) anyerror!void {
+        self.scratch.clearRetainingCapacity();
+        try formatChatToolCallSseChunk(self.gpa, &self.scratch, self.req_id, self.created, index, call);
+        try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.flush();
+    }
+
+    fn onDelta(ctx: *anyopaque, kind: session.DeltaKind, text: []const u8) session.Error!void {
+        const self: *SseChatContext = @ptrCast(@alignCast(ctx));
+        switch (kind) {
+            .reasoning => {
+                self.scratch.clearRetainingCapacity();
+                try formatChatSseChunk(self.gpa, &self.scratch, self.req_id, self.created, .reasoning, text);
+                self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
+                self.bw.flush() catch return error.CallbackFailed;
+            },
+            .content => {
+                self.tool_parser.feed(text, self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CallbackFailed,
+                };
+            },
+        }
+    }
+
+    fn writeFinal(self: *SseChatContext, stats: session.GenerateStats) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
+        self.tool_parser.finish(self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.WriteFailed,
+        };
+        const finish_str = if (self.tool_parser.call_count > 0) "tool_calls" else stats.finish_reason.asStr();
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
@@ -1675,7 +1944,7 @@ const SseChatContext = struct {
                 self.req_id,
                 self.created,
                 model_id,
-                stats.finish_reason.asStr(),
+                finish_str,
                 stats.prompt_tokens,
                 stats.completion_tokens,
                 stats.prompt_tokens + stats.completion_tokens,
@@ -1691,6 +1960,7 @@ const SseChatContext = struct {
         );
         try self.bw.writer.writeAll(self.scratch.items);
         try self.bw.flush();
+        return finish_str;
     }
 };
 
@@ -1762,6 +2032,28 @@ pub fn formatChatSseChunk(
     try out.appendSlice(gpa, "},\"finish_reason\":null}]}\n\n");
 }
 
+/// Formats one SSE `data: {...}\n\n` chunk carrying a parsed OpenAI tool call.
+pub fn formatChatToolCallSseChunk(
+    gpa: Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    req_id: u64,
+    created: i64,
+    index: u32,
+    call: *const tool_call.ToolCall,
+) Allocator.Error!void {
+    try out.print(
+        gpa,
+        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":",
+        .{ req_id, created, model_id, index },
+    );
+    try appendJsonString(gpa, out, call.id);
+    try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
+    try appendJsonString(gpa, out, call.name);
+    try out.appendSlice(gpa, ",\"arguments\":");
+    try appendJsonString(gpa, out, call.arguments);
+    try out.appendSlice(gpa, "}}]},\"finish_reason\":null}]}\n\n");
+}
+
 /// Formats a non-streaming `/v1/chat/completions` JSON response.
 pub fn formatChatResponse(
     gpa: Allocator,
@@ -1770,6 +2062,7 @@ pub fn formatChatResponse(
     created: i64,
     content: []const u8,
     reasoning: []const u8,
+    tool_calls: []const tool_call.ToolCall,
     stats: session.GenerateStats,
 ) Allocator.Error!void {
     try out.print(
@@ -1777,16 +2070,35 @@ pub fn formatChatResponse(
         "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":",
         .{ req_id, created, model_id },
     );
-    try appendJsonString(gpa, out, content);
+    if (tool_calls.len > 0 and std.mem.trim(u8, content, " \t\r\n").len == 0) {
+        try out.appendSlice(gpa, "null");
+    } else {
+        try appendJsonString(gpa, out, content);
+    }
     if (reasoning.len > 0) {
         try out.appendSlice(gpa, ",\"reasoning_content\":");
         try appendJsonString(gpa, out, reasoning);
     }
+    if (tool_calls.len > 0) {
+        try out.appendSlice(gpa, ",\"tool_calls\":[");
+        for (tool_calls, 0..) |tc, idx| {
+            if (idx > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, "{\"id\":");
+            try appendJsonString(gpa, out, tc.id);
+            try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
+            try appendJsonString(gpa, out, tc.name);
+            try out.appendSlice(gpa, ",\"arguments\":");
+            try appendJsonString(gpa, out, tc.arguments);
+            try out.appendSlice(gpa, "}}");
+        }
+        try out.append(gpa, ']');
+    }
+    const finish_str = if (tool_calls.len > 0) "tool_calls" else stats.finish_reason.asStr();
     try out.print(
         gpa,
         "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
         .{
-            stats.finish_reason.asStr(),
+            finish_str,
             stats.prompt_tokens,
             stats.completion_tokens,
             stats.prompt_tokens + stats.completion_tokens,
@@ -1884,7 +2196,9 @@ test "ChatRequest parses OpenAI payload with unknown fields" {
     const parsed = try std.json.parseFromSlice(ChatRequest, gpa, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.messages.len);
-    try std.testing.expectEqualStrings("Bonjour", parsed.value.messages[0].content.?);
+    const txt = (try extractMessageText(gpa, parsed.value.messages[0].content)).?;
+    defer gpa.free(txt);
+    try std.testing.expectEqualStrings("Bonjour", txt);
     try std.testing.expectEqual(@as(u32, 64), parsed.value.max_tokens.?);
     try std.testing.expectEqual(true, parsed.value.stream.?);
     try std.testing.expectEqual(tokenizer.ReasoningEffort.low, resolveReasoningEffort(parsed.value, .off));
@@ -1919,7 +2233,7 @@ test "formatChatResponse emits prompt_per_second and predicted_per_second timing
     const gpa = std.testing.allocator;
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(gpa);
-    try formatChatResponse(gpa, &out, 42, 1700000002, "Salut", "plan", .{
+    try formatChatResponse(gpa, &out, 42, 1700000002, "Salut", "plan", &.{}, .{
         .prompt_tokens = 256,
         .completion_tokens = 64,
         .ttft_ms = 160.0,
@@ -1938,7 +2252,57 @@ test "formatChatResponse emits prompt_per_second and predicted_per_second timing
     try std.testing.expectApproxEqAbs(@as(f64, 213.33), timings.get("predicted_per_second").?.float, 0.01);
 }
 
-test "embedded Web UI HTML is present" {
+test "formatChatResponse serializes tool_calls and finish_reason tool_calls" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    const tc = tool_call.ToolCall{
+        .id = @constCast("call_1"),
+        .name = @constCast("run_bash"),
+        .arguments = @constCast("{\"command\":\"ls -la\"}"),
+    };
+    try formatChatToolCallSseChunk(gpa, &out, 9, 1700000003, 0, &tc);
+    const sse_json = out.items["data: ".len .. out.items.len - 2];
+    var sse_parsed = try std.json.parseFromSlice(std.json.Value, gpa, sse_json, .{});
+    defer sse_parsed.deinit();
+    const sse_calls = sse_parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sse_calls.len);
+    try std.testing.expectEqualStrings("run_bash", sse_calls[0].object.get("function").?.object.get("name").?.string);
+
+    out.clearRetainingCapacity();
+    try formatChatResponse(gpa, &out, 9, 1700000003, "", "checking dir", &.{tc}, .{
+        .prompt_tokens = 128,
+        .completion_tokens = 20,
+        .finish_reason = .stop,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const choice = parsed.value.object.get("choices").?.array.items[0].object;
+    try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
+    const msg = choice.get("message").?.object;
+    try std.testing.expect(msg.get("content").? == .null);
+    const calls = msg.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    const fn_obj = calls[0].object.get("function").?.object;
+    try std.testing.expectEqualStrings("run_bash", fn_obj.get("name").?.string);
+    try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", fn_obj.get("arguments").?.string);
+}
+
+test "extractMessageText supports array content parts" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"line 1"},{"type":"text","text":"line 2"}]}]}
+    ;
+    const parsed = try std.json.parseFromSlice(ChatRequest, gpa, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const txt = (try extractMessageText(gpa, parsed.value.messages[0].content)).?;
+    defer gpa.free(txt);
+    try std.testing.expectEqualStrings("line 1\nline 2", txt);
+}
+
+test "embedded Web UI and metrics HTML are present" {
     try std.testing.expect(std.mem.startsWith(u8, ui_html, "<!doctype html>"));
     try std.testing.expect(std.mem.find(u8, ui_html, "/v1/chat/completions") != null);
+    try std.testing.expect(std.mem.startsWith(u8, metrics_html, "<!doctype html>"));
+    try std.testing.expect(std.mem.find(u8, metrics_html, "/v1/metrics") != null);
 }

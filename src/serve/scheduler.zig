@@ -1881,13 +1881,19 @@ pub fn Scheduler(comptime Spec: type) type {
             const n_emit = 1 + accepted;
             req.stats.mtp_drafted += actual_k;
             req.stats.mtp_accepted += accepted;
-            req.pos += n_emit;
             self.solo_mtp_pos += n_emit;
             self.solo_mtp_pending = accepted;
             self.solo_mtp_pending_from_main = true;
             for (0..accepted) |i| self.solo_mtp_pending_toks[i] = pass_tokens[i];
 
+            // Advance `req.pos` one token at a time alongside `commitEmittedToken`
+            // so an early stop token (EOS / stop sequence / max_tokens) on `emitted[i]`
+            // calls `finishRequest` with exact `req.pos` (matching `req.tokens.items`
+            // and the `ssm_state` ring slot for token `i`, never overshooting past EOS).
+            var committed: u32 = 0;
             for (0..n_emit) |i| {
+                req.pos += 1;
+                committed += 1;
                 try self.commitEmittedToken(req, emitted[i]);
                 if (req.status != .decoding) break;
             }
@@ -1897,7 +1903,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     try ep.onDecodeStep(self.moe_log_buf, max_rows, verify_rows, self.main_gpu.stream);
                 }
             }
-            return n_emit;
+            return committed;
         }
 
         // ---- Token Emission & Completion ----------------------------------------
@@ -2002,13 +2008,15 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             if (req.slot) |slot| {
+                const n_pages = req.pos / page_size;
                 if (self.radix.max_checkpoint_bytes > 0 and
                     req.pos >= page_size and
                     (req.pos % page_size) == 0 and
-                    req.pos > req.last_checkpoint_pos)
+                    req.pos > req.last_checkpoint_pos and
+                    req.tokens.items.len >= req.pos and
+                    req.pages.items.len >= n_pages)
                 {
                     const snap = try self.saveSlotSnapshot(slot);
-                    const n_pages = req.pos / page_size;
                     try self.radix.insertChain(&self.pool, req.tokens.items[0..req.pos], req.pages.items[0..n_pages], snap);
                     req.last_checkpoint_pos = req.pos;
                 }

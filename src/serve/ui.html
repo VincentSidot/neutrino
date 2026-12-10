@@ -245,16 +245,23 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       <span id="ctxStatus" class="hint">Caps effective context window up to the server's compiled max_ctx.</span>
     </div>
     <div id="elasticField" class="field" style="border-top:1px solid var(--border);padding-top:12px">
-      <div class="frow"><label for="vramSlider">VRAM budget (Elastic MoE)</label><strong id="vramVal" style="font-size:12px">16.2 GiB (100%)</strong></div>
-      <input id="vramSlider" type="range" min="0" max="16640" step="104" value="16640">
-      <div class="presets">
-        <button type="button" class="chip" data-vram="4160">25% (-12G)</button>
-        <button type="button" class="chip" data-vram="8320">50% (-8G)</button>
-        <button type="button" class="chip" data-vram="12480">75% (-4G)</button>
-        <button type="button" class="chip" data-vram="16640">100% Full</button>
+      <div class="frow">
+        <label for="vramSlider">Max System VRAM</label>
+        <strong id="vramVal" style="font-size:12px">21.5 GiB</strong>
       </div>
-      <div class="frow" style="margin-top:6px"><label for="vramPolicy" class="hint">Cache policy</label><select id="vramPolicy" class="inp" style="width:auto;padding:4px 8px;font-size:12px"><option value="auto">auto (adaptive)</option><option value="wtinylfu">wtinylfu</option><option value="decay_lfu">decay_lfu</option><option value="lru">lru</option><option value="pinned">pinned</option></select></div>
-      <span id="vramStatus" class="hint">Drag to shrink/grow MoE VRAM live without dropping active streams.</span>
+      <input id="vramSlider" type="range" min="8192" max="23552" step="256" value="22000">
+      <div class="presets">
+        <button type="button" class="chip" data-vram="12288">12 GiB</button>
+        <button type="button" class="chip" data-vram="16384">16 GiB</button>
+        <button type="button" class="chip" data-vram="20480">20 GiB</button>
+        <button type="button" class="chip" data-vram="22528">22 GiB</button>
+      </div>
+      <div class="frow" style="margin-top:6px">
+        <div><label for="vramAuto" class="hint" style="font-weight:600;color:var(--fg)">Auto-adapt VRAM</label></div>
+        <label class="sw"><input id="vramAuto" type="checkbox" checked><span class="sl"></span></label>
+      </div>
+      <div class="frow" style="margin-top:4px"><label for="vramPolicy" class="hint">Cache policy</label><select id="vramPolicy" class="inp" style="width:auto;padding:4px 8px;font-size:12px"><option value="auto">auto (adaptive)</option><option value="wtinylfu">wtinylfu</option><option value="decay_lfu">decay_lfu</option><option value="lru">lru</option><option value="pinned">pinned</option></select></div>
+      <span id="vramStatus" class="hint">Sets total GPU VRAM ceiling; neutrino auto-shrinks/grows MoE slabs every 200 ms.</span>
     </div>
   </div>
   <div class="dftr"><span class="hint">Saved locally</span><button id="resetBtn" class="btn">Reset defaults</button></div>
@@ -426,28 +433,31 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     const el = h.ok && !!h.elastic_enabled;
     $("moevram").style.display = el ? "" : "none";
     $("vramSlider").disabled = !el;
+    $("vramAuto").disabled = !el;
     $("vramPolicy").disabled = !el;
     Q("[data-vram]").forEach((b) => { b.disabled = !el; b.style.opacity = el ? "" : ".45"; });
     if (el) {
       const pct = Math.round(h.moe_resident_pct || 0);
       const hr = Math.round((h.moe_hit_rate || 1) * 1000) / 10;
-      const autoTag = h.auto_vram ? " · auto-guard" : "";
+      const ceilMib = h.vram_ceiling_mib || 22000;
+      const maxCap = h.vram_total_mib ? Math.max(12288, Math.floor((h.vram_total_mib - 512) / 256) * 256) : 23552;
+      const autoTag = h.auto_vram ? ` · cap ${(ceilMib / 1024).toFixed(1)}G` : " · manual";
       $("moevram").innerHTML = `MoE <strong>${pct}%</strong> (${esc(h.moe_policy || "auto")})`;
-      $("moevram").title = `Elastic MoE: ${h.moe_vram_mib} MiB VRAM (${pct}%), hit=${hr}%${autoTag} · Click to adjust`;
+      $("moevram").title = `Elastic MoE: ${(h.moe_vram_mib / 1024).toFixed(1)} GiB (${pct}%), hit=${hr}%${autoTag} · Click to adjust`;
       $("moevram").className = pct >= 70 ? "pill ok" : pct >= 40 ? "pill warn" : "pill err";
+      $("vramSlider").max = String(maxCap);
       if (!S.vramDragging) {
-        $("vramSlider").value = String(h.moe_vram_mib || 0);
-        $("vramVal").textContent = `${((h.moe_vram_mib || 0) / 1024).toFixed(1)} GiB (${pct}%)`;
+        $("vramSlider").value = String(Math.min(maxCap, ceilMib));
+        $("vramVal").textContent = `${(ceilMib / 1024).toFixed(1)} GiB max`;
+        $("vramAuto").checked = !!h.auto_vram;
         $("vramPolicy").value = h.moe_policy || "auto";
       }
-      if ($("vramStatus").dataset.static === "1") {
-        $("vramStatus").dataset.static = "0";
-        $("vramStatus").textContent = "Drag to shrink/grow MoE VRAM live without dropping active streams.";
+      if (!S.vramBusy) {
+        $("vramStatus").textContent = `MoE ${(h.moe_vram_mib / 1024).toFixed(1)} GiB (${pct}%, hit ${hr}%) · Card ${fmtVram(h.vram_used_mib, h.vram_total_mib)}${h.auto_vram ? " · auto-adapting" : " · paused"}`;
       }
     } else if (h.ok) {
       $("vramVal").textContent = fmtVram(h.vram_used_mib, h.vram_total_mib);
-      $("vramStatus").dataset.static = "1";
-      $("vramStatus").textContent = "Static VRAM mode. Build with -Delastic-vram=true -Dmax-slots=8 to resize MoE VRAM live.";
+      $("vramStatus").textContent = "Static VRAM mode. Build with -Dprofile=full-1m (-Delastic-vram=true) for live VRAM ceiling.";
     }
     syncCtxUI();
   }
@@ -811,20 +821,25 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     }
   });
 
-  async function applyVramBudget(mib, policy) {
+  async function applyVramCeiling(ceilingMib, autoEnabled, policy) {
     const st = $("vramStatus");
-    st.textContent = "Resizing VRAM…";
+    S.vramBusy = true;
+    st.textContent = "Adapting VRAM…";
     try {
-      const body = { moe_vram_mib: Math.round(mib), sync_hydrate: false };
+      const body = { sync_hydrate: false };
+      if (ceilingMib != null) body.vram_ceiling_mib = Math.round(ceilingMib);
+      if (autoEnabled != null) body.auto_vram = !!autoEnabled;
       if (policy) body.policy = policy;
       const r = await fetch("/v1/vram/budget", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const d = await r.json();
       if (!r.ok) throw new Error(d?.error?.message || `HTTP ${r.status}`);
       const pct = Math.round((d.allocated_slabs / 160) * 100);
-      st.textContent = `Applied: ${(d.actual_moe_mib / 1024).toFixed(1)} GiB (${pct}%, ${d.allocated_slabs}/160 slabs) in ${d.elapsed_ms.toFixed(1)} ms`;
+      st.textContent = `Cap ${(d.vram_ceiling_mib / 1024).toFixed(1)} GiB → MoE ${(d.actual_moe_mib / 1024).toFixed(1)} GiB (${pct}%, ${d.allocated_slabs}/160 slabs) in ${d.elapsed_ms.toFixed(1)} ms`;
       fetchHealth();
     } catch (e) {
       st.textContent = `Resize failed: ${e.message || e}`;
+    } finally {
+      S.vramBusy = false;
     }
   }
   on("moevram", "click", () => toggleDrawer(true));
@@ -855,18 +870,23 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
   on("vramSlider", "input", () => {
     S.vramDragging = true;
     const mib = +$("vramSlider").value;
-    $("vramVal").textContent = `${(mib / 1024).toFixed(1)} GiB (${Math.round((mib / 16640) * 100)}%)`;
+    $("vramVal").textContent = `${(mib / 1024).toFixed(1)} GiB max`;
   });
   on("vramSlider", "change", () => {
     S.vramDragging = false;
-    applyVramBudget(+$("vramSlider").value, $("vramPolicy").value);
+    $("vramAuto").checked = true;
+    applyVramCeiling(+$("vramSlider").value, true, $("vramPolicy").value);
   });
-  on("vramPolicy", "change", () => applyVramBudget(+$("vramSlider").value, $("vramPolicy").value));
+  on("vramAuto", "change", () => {
+    applyVramCeiling(null, $("vramAuto").checked, $("vramPolicy").value);
+  });
+  on("vramPolicy", "change", () => applyVramCeiling(null, null, $("vramPolicy").value));
   Q("[data-vram]").forEach((b) => b.addEventListener("click", () => {
-    const mib = +b.dataset.vram;
+    const mib = Math.min(+$("vramSlider").max || 23552, +b.dataset.vram);
     $("vramSlider").value = String(mib);
-    $("vramVal").textContent = `${(mib / 1024).toFixed(1)} GiB (${Math.round((mib / 16640) * 100)}%)`;
-    applyVramBudget(mib, $("vramPolicy").value);
+    $("vramVal").textContent = `${(mib / 1024).toFixed(1)} GiB max`;
+    $("vramAuto").checked = true;
+    applyVramCeiling(mib, true, $("vramPolicy").value);
   }));
 
   syncUI();

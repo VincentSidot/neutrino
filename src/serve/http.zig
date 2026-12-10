@@ -45,13 +45,13 @@ pub const Config = struct {
     port: u16 = 8081,
     default_reasoning_effort: tokenizer.ReasoningEffort = .high,
     /// Enable proactive VRAM Auto-Guard (`--auto-vram`, `#29`): monitors card
-    /// VRAM every 200 ms, shrinks elastic MoE slabs above `vram_high_water_mib`,
-    /// and progressively re-expands below `vram_low_water_mib`.
+    /// VRAM every 200 ms and adapts elastic MoE slabs to keep total card VRAM
+    /// right below `vram_high_water_mib`.
     auto_vram: bool = false,
-    vram_high_water_mib: u64 = 21_500,
-    vram_low_water_mib: u64 = 18_500,
-    vram_step_mib: u64 = 2_080,
-    vram_grow_cooldown_ms: u64 = 5_000,
+    vram_high_water_mib: u64 = 22_000,
+    vram_low_water_mib: u64 = 21_200,
+    vram_step_mib: u64 = 520,
+    vram_grow_cooldown_ms: u64 = 2_000,
 };
 
 const cors_headers = [_]std.http.Header{
@@ -146,10 +146,14 @@ pub const MergeSessionsRequest = struct {
 
 /// Parsed `POST /v1/vram/budget` payload (`#22` dynamic elastic MoE VRAM resize).
 pub const VramBudgetRequest = struct {
-    /// Target MoE VRAM budget in MiB (`0..16640`). Mutually optional with `free_mib`.
+    /// Target MoE VRAM budget in MiB (`0..16640`). Mutually optional with `free_mib` / `vram_ceiling_mib`.
     moe_vram_mib: ?u64 = null,
     /// Convenience: target MiB of MoE VRAM to free relative to full `16,640 MiB`.
     free_mib: ?u64 = null,
+    /// Target maximum total GPU card VRAM in MiB (Auto-Guard adapts MoE slabs to stay under this ceiling).
+    vram_ceiling_mib: ?u64 = null,
+    /// Dynamically toggle proactive Auto-Guard VRAM adaptation on or off.
+    auto_vram: ?bool = null,
     /// Optional cache policy override (`auto`, `wtinylfu`, `decay_lfu`, `lru`, `pinned`).
     policy: ?[]const u8 = null,
     /// When growing, hydrate newly allocated slabs synchronously before returning.
@@ -205,6 +209,7 @@ pub const TelemetrySnapshot = struct {
     aggregate_decode_tps: f64 = 0.0,
     elastic_enabled: bool = false,
     auto_vram: bool = false,
+    vram_ceiling_mib: u64 = 22_000,
     moe_vram_mib: u64 = 0,
     moe_resident_pct: f64 = 100.0,
     moe_hit_rate: f64 = 1.0,
@@ -284,7 +289,9 @@ const ControlOp = union(enum) {
     delete_session: scheduler.SessionId,
     get_vram_budget,
     set_vram_budget: struct {
-        target_moe_mib: u64,
+        target_moe_mib: ?u64,
+        vram_ceiling_mib: ?u64,
+        auto_vram: ?bool,
         policy: ?elastic_moe.Policy,
         sync_hydrate: bool,
     },
@@ -341,6 +348,8 @@ const MultiClientHub = struct {
     req_seq: std.atomic.Value(u64) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     auto_vram_tick_pending: std.atomic.Value(bool) = .init(false),
+    auto_vram_enabled: bool = false,
+    vram_ceiling_mib: u64 = 22_000,
     low_water_since: ?std.Io.Timestamp = null,
 
     mu: std.Io.Mutex = .init,
@@ -360,6 +369,8 @@ const MultiClientHub = struct {
             .io = io,
             .sched = sched,
             .config = config,
+            .auto_vram_enabled = config.auto_vram and es != null,
+            .vram_ceiling_mib = config.vram_high_water_mib,
             .metrics_store = metrics.MetricsStore.init(io),
             .telemetry = .{
                 .max_ctx = scheduler.ContinuousScheduler.max_ctx,
@@ -375,6 +386,7 @@ const MultiClientHub = struct {
                 .aggregate_decode_tps = 0.0,
                 .elastic_enabled = es != null,
                 .auto_vram = config.auto_vram and es != null,
+                .vram_ceiling_mib = config.vram_high_water_mib,
                 .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
                 .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
                 .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
@@ -434,13 +446,61 @@ const MultiClientHub = struct {
             .shared_prefix_pages = ps.radix_cached_pages,
             .aggregate_decode_tps = agg_tps,
             .elastic_enabled = es != null,
-            .auto_vram = self.config.auto_vram and es != null,
+            .auto_vram = self.auto_vram_enabled and es != null,
+            .vram_ceiling_mib = self.vram_ceiling_mib,
             .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
             .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
             .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
             .moe_policy = if (es) |s| s.active_policy else .auto,
         };
         self.telemetry_mu.unlock(self.io);
+    }
+
+    fn computeTargetMoeForCeiling(self: *MultiClientHub, ceiling_mib: u64, es: elastic_moe.Stats) u64 {
+        const mi = cuda.memInfo() catch return es.vram_moe_mib;
+        const card_used_mib = mi.used() >> 20;
+        self.sched.vram_used_mib = card_used_mib;
+        self.sched.vram_total_mib = mi.total >> 20;
+
+        const headroom_mib: u64 = 384;
+        const target_card_mib = if (ceiling_mib > headroom_mib) ceiling_mib - headroom_mib else 0;
+        const max_moe_mib: u64 = elastic_moe.host_mirror_bytes >> 20;
+        const slab_mib: u64 = elastic_moe.slab_bytes >> 20;
+
+        if (card_used_mib > target_card_mib) {
+            const excess = std.mem.alignForward(u64, card_used_mib - target_card_mib, slab_mib);
+            return if (excess >= es.vram_moe_mib) 0 else es.vram_moe_mib - excess;
+        }
+        const headroom = target_card_mib - card_used_mib;
+        return @min(max_moe_mib, es.vram_moe_mib + headroom);
+    }
+
+    fn applyVramControl(
+        self: *MultiClientHub,
+        req_b: anytype,
+    ) scheduler.Error!elastic_moe.BudgetResult {
+        const es = self.sched.elasticStats() orelse return error.ElasticVramNotEnabled;
+        if (req_b.vram_ceiling_mib) |ceil| {
+            self.vram_ceiling_mib = @max(@as(u64, 4096), ceil);
+            self.auto_vram_enabled = req_b.auto_vram orelse true;
+            self.low_water_since = null;
+            const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
+            return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
+        }
+        if (req_b.target_moe_mib) |manual_moe| {
+            self.auto_vram_enabled = req_b.auto_vram orelse false;
+            self.low_water_since = null;
+            return self.sched.setVramBudget(manual_moe, req_b.policy, req_b.sync_hydrate);
+        }
+        if (req_b.auto_vram) |en| {
+            self.auto_vram_enabled = en;
+            self.low_water_since = null;
+            if (en) {
+                const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
+                return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
+            }
+        }
+        return self.sched.setVramBudget(es.vram_moe_mib, req_b.policy, req_b.sync_hydrate);
     }
 
     fn handleAutoVramTick(self: *MultiClientHub, ema_decode_tps: f64) void {
@@ -450,20 +510,26 @@ const MultiClientHub = struct {
         self.sched.vram_used_mib = card_used_mib;
         self.sched.vram_total_mib = mi.total >> 20;
 
-        const target_ceiling = if (self.config.vram_high_water_mib > 1024)
-            self.config.vram_high_water_mib - 1024
-        else
-            self.config.vram_high_water_mib;
+        if (!self.auto_vram_enabled) {
+            self.updateTelemetry(0, ema_decode_tps);
+            return;
+        }
 
-        if (card_used_mib > self.config.vram_high_water_mib and es.allocated_slabs > 0) {
-            // Pressure detected: shrink immediately by at least `vram_step_mib` (or excess + 1 GiB headroom).
-            const excess = card_used_mib - target_ceiling;
-            const drop = @max(excess, self.config.vram_step_mib);
+        const slab_mib: u64 = elastic_moe.slab_bytes >> 20;
+        const headroom_mib: u64 = 384;
+        const ceiling_mib = self.vram_ceiling_mib;
+        const target_card_mib = if (ceiling_mib > headroom_mib) ceiling_mib - headroom_mib else 0;
+        const low_water_mib = if (target_card_mib > 4 * slab_mib) target_card_mib - 4 * slab_mib else 0;
+
+        if (card_used_mib > ceiling_mib and es.allocated_slabs > 0) {
+            // Pressure detected: shrink precisely enough slabs to land at `target_card_mib`.
+            const excess = card_used_mib - target_card_mib;
+            const drop = @max(slab_mib, std.mem.alignForward(u64, excess, slab_mib));
             const next_mib = if (drop >= es.vram_moe_mib) 0 else es.vram_moe_mib - drop;
             if (self.sched.setVramBudget(next_mib, null, false)) |br| {
                 std.debug.print(
-                    "[auto-vram] shrink: card={d} MiB -> moe={d} MiB ({d}/160 slabs) in {d:.1} ms\n",
-                    .{ card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
+                    "[auto-vram] shrink (ceil={d} MiB): card={d} MiB -> moe={d} MiB ({d}/160 slabs) in {d:.1} ms\n",
+                    .{ ceiling_mib, card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
                 );
             } else |err| {
                 std.log.warn("auto-vram shrink failed: {t}", .{err});
@@ -473,19 +539,19 @@ const MultiClientHub = struct {
             return;
         }
 
-        if (card_used_mib < self.config.vram_low_water_mib and es.allocated_slabs < es.max_slabs) {
+        if (card_used_mib < low_water_mib and es.allocated_slabs < es.max_slabs) {
             const now = std.Io.Timestamp.now(self.io, .awake);
             if (self.low_water_since) |since| {
                 const elapsed_ms: u64 = @intCast(@divTrunc(@max(@as(i96, 0), since.untilNow(self.io, .awake).toNanoseconds()), std.time.ns_per_ms));
                 if (elapsed_ms >= self.config.vram_grow_cooldown_ms) {
-                    const headroom = if (target_ceiling > card_used_mib) target_ceiling - card_used_mib else 0;
+                    const headroom = if (target_card_mib > card_used_mib) target_card_mib - card_used_mib else 0;
                     const add = @min(headroom, self.config.vram_step_mib);
-                    if (add >= (elastic_moe.slab_bytes >> 20)) {
+                    if (add >= slab_mib) {
                         const next_mib = es.vram_moe_mib + add;
                         if (self.sched.setVramBudget(next_mib, null, false)) |br| {
                             std.debug.print(
-                                "[auto-vram] grow: card={d} MiB -> moe={d} MiB ({d}/160 slabs, async hydrate) in {d:.1} ms\n",
-                                .{ card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
+                                "[auto-vram] grow (ceil={d} MiB): card={d} MiB -> moe={d} MiB ({d}/160 slabs, async hydrate) in {d:.1} ms\n",
+                                .{ ceiling_mib, card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
                             );
                         } else |err| {
                             std.log.warn("auto-vram grow failed: {t}", .{err});
@@ -664,7 +730,7 @@ const MultiClientHub = struct {
                     .merge_sessions => |m| if (self.sched.mergeSessions(m.ids, m.sep)) |mr| .{ .merged = mr } else |err| .{ .err = err },
                     .delete_session => |sid| if (self.sched.deleteSession(sid)) |_| .deleted else |err| .{ .err = err },
                     .get_vram_budget => .{ .vram_stats = self.sched.elasticStats() },
-                    .set_vram_budget => |b| if (self.sched.setVramBudget(b.target_moe_mib, b.policy, b.sync_hydrate)) |br| .{ .vram_budget = br } else |err| .{ .err = err },
+                    .set_vram_budget => |b| if (self.applyVramControl(b)) |br| .{ .vram_budget = br } else |err| .{ .err = err },
                 };
                 ctrl.mu.lockUncancelable(self.io);
                 ctrl.result = res;
@@ -873,11 +939,13 @@ pub fn serveMultiClient(
         accept_thread.detach();
     }
 
-    if (config.auto_vram and sched.elasticStats() != null) {
-        std.debug.print(
-            "auto-vram guard enabled (high={d} MiB, low={d} MiB, step={d} MiB, cooldown={d} ms)\n",
-            .{ config.vram_high_water_mib, config.vram_low_water_mib, config.vram_step_mib, config.vram_grow_cooldown_ms },
-        );
+    if (sched.elasticStats() != null) {
+        if (config.auto_vram) {
+            std.debug.print(
+                "auto-vram guard enabled (ceiling={d} MiB, step={d} MiB, cooldown={d} ms)\n",
+                .{ config.vram_high_water_mib, config.vram_step_mib, config.vram_grow_cooldown_ms },
+            );
+        }
         const guard_thread = std.Thread.spawn(.{}, autoVramWatchdogLoop, .{&hub}) catch return error.OutOfMemory;
         guard_thread.detach();
     }
@@ -1029,7 +1097,7 @@ fn dispatchRequest(
                 "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
                 "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
                 "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
-                "\"elastic_enabled\":{},\"auto_vram\":{},\"moe_vram_mib\":{d}," ++
+                "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d}," ++
                 "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"}}\n",
             .{
                 model_id,
@@ -1046,6 +1114,7 @@ fn dispatchRequest(
                 t.aggregate_decode_tps,
                 t.elastic_enabled,
                 t.auto_vram,
+                t.vram_ceiling_mib,
                 t.moe_vram_mib,
                 t.moe_resident_pct,
                 t.moe_hit_rate,
@@ -1150,12 +1219,12 @@ fn handleVramBudget(
         const p = parsed.value;
 
         const max_moe_mib: u64 = elastic_moe.host_mirror_bytes >> 20;
-        const target_moe_mib: u64 = if (p.moe_vram_mib) |m|
+        const target_moe_mib: ?u64 = if (p.moe_vram_mib) |m|
             m
         else if (p.free_mib) |f|
             (if (f >= max_moe_mib) 0 else max_moe_mib - f)
         else
-            max_moe_mib;
+            null;
 
         var pol: ?elastic_moe.Policy = null;
         if (p.policy) |raw_pol| {
@@ -1167,15 +1236,18 @@ fn handleVramBudget(
 
         switch (hub.runControl(.{ .set_vram_budget = .{
             .target_moe_mib = target_moe_mib,
+            .vram_ceiling_mib = p.vram_ceiling_mib,
+            .auto_vram = p.auto_vram,
             .policy = pol,
             .sync_hydrate = p.sync_hydrate orelse false,
         } })) {
             .vram_budget => |br| {
-                var buf: [384]u8 = undefined;
+                const snap = hub.snapshotTelemetry();
+                var buf: [512]u8 = undefined;
                 const resp_body = std.fmt.bufPrint(
                     &buf,
-                    "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\"}}\n",
-                    .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr() },
+                    "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\",\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"vram_used_mib\":{d}}}\n",
+                    .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr(), snap.auto_vram, snap.vram_ceiling_mib, snap.vram_used_mib },
                 ) catch "{}\n";
                 try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
             },

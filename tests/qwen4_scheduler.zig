@@ -271,4 +271,89 @@ test "qwen4 continuous scheduler 12-client stress, CoW radix, swapOut, and zero 
             "2/2 sampled deterministic, 0 slot/page leaks, vram={d} MiB\n",
         .{ total_steps, elapsed_ms, max_concurrent_decode, clean_stats.vram_used_mib },
     );
+
+    // ---- Phase 4 (#28): Free Agent Fork (0-copy KV at >2048 sparse ctx) & 100% Exact Branch Merge ----
+    // 1. Create parent session at 2055 tokens (32 full pages + 1 partial tail page of 7 tokens).
+    const parent_prompt = all_toks[0..2055];
+    const parent_info = try sched.createSession(parent_prompt);
+    try testing.expectEqual(@as(usize, 2055), parent_info.token_count);
+    try testing.expectEqual(@as(usize, 2055), parent_info.kv_pos);
+    try testing.expectEqual(@as(usize, 33), parent_info.total_pages);
+    const pages_before_forks = sched.poolStats().used_pages;
+
+    // 2. Fork 4 child agents at 2055-token sparse context: must be < 1 ms each & duplicate 0 KV pages!
+    var children: [4]serve.scheduler.SessionId = undefined;
+    var max_fork_us: f64 = 0;
+    for (0..4) |ci| {
+        const fr = try sched.forkSession(parent_info.id);
+        children[ci] = fr.id;
+        if (fr.fork_us > max_fork_us) max_fork_us = fr.fork_us;
+        try testing.expect(fr.in_vram);
+        try testing.expectEqual(@as(usize, 33), fr.shared_pages);
+        try testing.expectEqual(@as(usize, 0), fr.private_pages);
+        try testing.expect(fr.fork_us < 1000.0); // < 1 ms!
+    }
+    // Zero KV pages duplicated across all 4 forks!
+    try testing.expectEqual(pages_before_forks, sched.poolStats().used_pages);
+
+    // 3. Run 4 divergent sub-agents in parallel on the 4 forked children (triggers CoW on partial page 32!).
+    var child_reqs: [4]serve.scheduler.RequestId = undefined;
+    for (0..4) |ci| {
+        const delta = all_toks[300 + ci * 12 ..][0..8];
+        child_reqs[ci] = try sched.submitOnSession(children[ci], delta, .{
+            .max_tokens = 8,
+            .sampling = .{ .temperature = 0.0 },
+        }, null);
+    }
+    try sched.runUntilIdle();
+    for (child_reqs) |rid| sched.reapFinished(rid);
+
+    // Verify all 4 children still share the 32 full prefix pages (2048 tokens) and only privatized their tail.
+    for (children) |cid| {
+        const cinfo = sched.sessionInfo(cid).?;
+        try testing.expect(cinfo.shared_pages >= 32);
+        try testing.expectEqual(@as(usize, 2055 + 8 + 8), cinfo.token_count);
+    }
+
+    // 4. 100% Exact Branch Merge (Longest-Branch CoW + Fast Delta Replay) of children[0] + children[1].
+    const sep_toks = all_toks[900..903];
+    const merge_res = try sched.mergeSessions(&.{ children[0], children[1] }, sep_toks);
+    try testing.expect(merge_res.reused_tokens >= 2055);
+    const merged_full_tokens = try gpa.dupe(u32, sched.sessionTokens(merge_res.id).?);
+    defer gpa.free(merged_full_tokens);
+
+    // Generate 10 greedy tokens on the merged session with a follow-up prompt.
+    const followup = all_toks[950..956];
+    const merged_req = try sched.submitOnSession(merge_res.id, followup, .{
+        .max_tokens = 10,
+        .sampling = .{ .temperature = 0.0 },
+    }, null);
+    try sched.runUntilIdle();
+    const merged_gen = try gpa.dupe(u32, sched.requestInfo(merged_req).?.generated_tokens);
+    defer gpa.free(merged_gen);
+    sched.reapFinished(merged_req);
+
+    // Delete all sessions before running the cold sequential reference, verifying zero leaks!
+    for (children) |cid| try sched.deleteSession(cid);
+    try sched.deleteSession(merge_res.id);
+    try sched.deleteSession(parent_info.id);
+    sched.clearRadixCache();
+    const after_del = sched.poolStats();
+    try testing.expectEqual(@as(u32, 0), after_del.used_pages);
+    try testing.expectEqual(after_del.total_pages, after_del.free_pages);
+
+    // 5. Run cold sequential reference on `merged_full_tokens ++ followup` and assert 10/10 100% bit-exact!
+    const cold_prompt = try std.mem.concat(gpa, u32, &.{ merged_full_tokens, followup });
+    defer gpa.free(cold_prompt);
+    const cold_ref = try runSoloReference(&sched, gpa, cold_prompt, 10);
+    defer gpa.free(cold_ref.tokens);
+    try testing.expectEqualSlices(u32, cold_ref.tokens, merged_gen);
+
+    sched.clearRadixCache();
+    try testing.expectEqual(@as(u32, 0), sched.poolStats().used_pages);
+    std.debug.print(
+        "Phase 4 (#28) Free Fork & Exact Merge PASS: 4 forks at 2055-tok sparse ctx (max {d:.1} us, 0 KV pages copied), " ++
+            "merge reused {d} tok + replayed {d} tok in {d:.1} ms, 10/10 100% bit-exact vs cold prompt, 0 page leaks\n",
+        .{ max_fork_us, merge_res.reused_tokens, merge_res.replayed_tokens, merge_res.merge_ms },
+    );
 }

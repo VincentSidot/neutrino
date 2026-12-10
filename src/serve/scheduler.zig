@@ -107,7 +107,47 @@ pub const Error = error{
     PagedModeRequired,
     OutOfPages,
     RequestNotFound,
+    SessionNotFound,
+    SessionBusy,
+    EmptyMerge,
 } || session.Error;
+
+/// Opaque unique identifier assigned to each persistent branchable session (`#28`).
+pub const SessionId = u64;
+
+/// Read-only inspection snapshot of a persistent branchable session (`#28`).
+pub const SessionInfo = struct {
+    id: SessionId,
+    parent_id: ?SessionId,
+    token_count: usize,
+    kv_pos: usize,
+    total_pages: usize,
+    shared_pages: usize,
+    private_pages: usize,
+    resident_slot: ?u32,
+    busy: bool,
+};
+
+/// Result of `ContinuousScheduler.forkSession` (`~75 us` VRAM CoW or host-RAM fallback).
+pub const ForkResult = struct {
+    id: SessionId,
+    parent_id: SessionId,
+    token_count: usize,
+    shared_pages: usize,
+    private_pages: usize,
+    fork_us: f64,
+    in_vram: bool,
+};
+
+/// Result of `ContinuousScheduler.mergeSessions` (Longest-Branch CoW + Fast Delta Replay).
+pub const MergeResult = struct {
+    id: SessionId,
+    base_session_id: SessionId,
+    token_count: usize,
+    reused_tokens: usize,
+    replayed_tokens: usize,
+    merge_ms: f64,
+};
 
 /// Configuration for initializing a `ContinuousScheduler`.
 pub const Config = struct {
@@ -234,6 +274,8 @@ const Request = struct {
     last_checkpoint_pos: usize = 0,
     /// Host-RAM recurrent snapshot held while `status == .swapped`.
     swapped_snap: ?page_cache.RecurrentSnapshot = null,
+    /// Optional persistent session (`#28`) that owns this request's lineage.
+    session_id: ?SessionId = null,
     /// Per-request RNG & streaming text state.
     samp: sampler.Sampler,
     stream_dec: tokenizer.StreamDecoder = .{},
@@ -255,6 +297,30 @@ const Request = struct {
     fn generatedSlice(self: *const Request) []const u32 {
         if (self.tokens.items.len <= self.prompt_len) return &.{};
         return self.tokens.items[self.prompt_len..];
+    }
+};
+
+const Session = struct {
+    id: SessionId,
+    parent_id: ?SessionId,
+    /// Full exact token history of this branch.
+    tokens: std.ArrayListUnmanaged(u32) = .empty,
+    /// Number of leading tokens already committed into KV/GDN state (`<= tokens.items.len`).
+    kv_pos: usize = 0,
+    /// Retained physical pages covering `0 .. kv_pos - 1`.
+    pages: std.ArrayListUnmanaged(u32) = .empty,
+    /// Warm VRAM slot holding this session's recurrent state while idle, or `null` if parked.
+    resident_slot: ?u32 = null,
+    /// Parked host-RAM recurrent snapshot (present when `resident_slot == null` and `kv_pos > 0`).
+    snapshot: ?page_cache.RecurrentSnapshot = null,
+    /// True while a request submitted via `submitOnSession` is actively running on this session.
+    busy: bool = false,
+
+    fn deinit(self: *Session, gpa: Allocator, pool: *page_cache.PagePool) void {
+        for (self.pages.items) |p| pool.release(p);
+        self.pages.deinit(gpa);
+        if (self.snapshot) |*snap| snap.deinit(gpa);
+        self.tokens.deinit(gpa);
     }
 };
 
@@ -282,6 +348,11 @@ pub const ContinuousScheduler = struct {
     requests: std.ArrayListUnmanaged(Request) = .empty,
     slot_owner: [max_slots]?RequestId = @splat(null),
     decode_cursor: usize = 0,
+
+    // Persistent branchable sessions (#28).
+    next_session_id: SessionId = 1,
+    sessions: std.ArrayListUnmanaged(Session) = .empty,
+    slot_session: [max_slots]?SessionId = @splat(null),
 
     // Solo MTP dynamic-switching state.
     solo_mtp_req: ?RequestId = null,
@@ -469,10 +540,12 @@ pub const ContinuousScheduler = struct {
         };
     }
 
-    /// Releases all requests, radix checkpoints, page pool, CUDA engines, and context.
+    /// Releases all requests, sessions, radix checkpoints, page pool, CUDA engines, and context.
     pub fn deinit(self: *ContinuousScheduler) void {
         for (self.requests.items) |*req| req.deinit(self.gpa, &self.pool);
         self.requests.deinit(self.gpa);
+        for (self.sessions.items) |*sess| sess.deinit(self.gpa, &self.pool);
+        self.sessions.deinit(self.gpa);
         self.radix.deinit(&self.pool);
         self.pool.deinit(self.gpa);
         self.delta_buf.deinit(self.gpa);
@@ -560,6 +633,11 @@ pub const ContinuousScheduler = struct {
             self.exitSoloMtp() catch {};
         }
         req.status = .cancelled;
+        if (req.session_id) |sid| {
+            if (self.findSessionIndex(sid)) |sidx| {
+                self.sessions.items[sidx].busy = false;
+            }
+        }
         if (req.slot) |slot| {
             self.slot_owner[slot] = null;
             req.slot = null;
@@ -687,6 +765,7 @@ pub const ContinuousScheduler = struct {
                 (counts.queued == 0) and
                 (counts.swapped == 0) and
                 (counts.decoding == 1) and
+                !self.hasResidentIdleSession() and
                 blk: {
                     const req = &self.requests.items[batch_indices[0]];
                     const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
@@ -716,20 +795,511 @@ pub const ContinuousScheduler = struct {
         return summary;
     }
 
-    // ---- Admission & Slot Management ----------------------------------------
+    // ---- Persistent Branchable Sessions: Free Fork & 100% Exact Merge (#28) --
 
-    fn findFreeSlot(self: *const ContinuousScheduler) ?u32 {
-        for (self.slot_owner, 0..) |owner, i| {
-            if (owner == null) return @intCast(i);
+    /// Creates a new persistent session by prefilling `prompt_tokens` into a
+    /// VRAM slot (reusing any matching CoW prefix pages from `RadixPageCache`).
+    pub fn createSession(self: *ContinuousScheduler, prompt_tokens: []const u32) Error!SessionInfo {
+        if (prompt_tokens.len == 0) return error.EmptyPrompt;
+        if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
+        if (self.solo_mtp_req != null) try self.exitSoloMtp();
+
+        const id = self.next_session_id;
+        self.next_session_id += 1;
+
+        var sess: Session = .{
+            .id = id,
+            .parent_id = null,
+        };
+        errdefer sess.deinit(self.gpa, &self.pool);
+        try sess.tokens.appendSlice(self.gpa, prompt_tokens);
+
+        const slot = (try self.acquireSlotForIdle()) orelse return error.SessionBusy;
+
+        // Reuse full-page prefix from RadixPageCache when available.
+        const match = self.radix.matchPrefix(prompt_tokens, self.match_pages_scratch);
+        if (match.matched_pages > 0 and match.snapshot != null) {
+            try sess.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
+            for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
+                self.pool.retain(phys_p);
+                sess.pages.appendAssumeCapacity(phys_p);
+            }
+            try self.uploadPageTable(slot, 0, sess.pages.items);
+            try self.restoreSlotSnapshot(slot, match.snapshot.?);
+            sess.kv_pos = match.matched_tokens;
+        } else {
+            try self.clearSlotStateAsync(slot);
+            sess.kv_pos = 0;
+        }
+
+        // Prefill remaining tokens `[sess.kv_pos .. prompt_tokens.len)` into `slot`.
+        try self.prefillSessionToEnd(&sess, slot);
+        sess.resident_slot = slot;
+        self.slot_session[slot] = id;
+
+        try self.sessions.append(self.gpa, sess);
+        return self.buildSessionInfo(&self.sessions.items[self.sessions.items.len - 1]);
+    }
+
+    /// **Free Agent Fork (`~75 us` VRAM CoW, 0 bytes KV duplicated)**:
+    /// Retains all physical KV & `idx_k` pages of `parent_id` (0-copy CoW) and
+    /// clones the `~62.5 MiB` recurrent state via async D2D VRAM copy into a
+    /// free slot (or clones/captures a host-RAM snapshot when all VRAM slots
+    /// are occupied, enabling `> max_slots` forked children).
+    pub fn forkSession(self: *ContinuousScheduler, parent_id: SessionId) Error!ForkResult {
+        const t0 = std.Io.Timestamp.now(self.io, .awake);
+        const pidx = self.findSessionIndex(parent_id) orelse return error.SessionNotFound;
+        if (self.sessions.items[pidx].busy) return error.SessionBusy;
+        if (self.solo_mtp_req != null) try self.exitSoloMtp();
+
+        const child_id = self.next_session_id;
+        self.next_session_id += 1;
+
+        var child: Session = .{
+            .id = child_id,
+            .parent_id = parent_id,
+            .kv_pos = self.sessions.items[pidx].kv_pos,
+        };
+        errdefer child.deinit(self.gpa, &self.pool);
+
+        try child.tokens.appendSlice(self.gpa, self.sessions.items[pidx].tokens.items);
+        try child.pages.ensureTotalCapacity(self.gpa, self.sessions.items[pidx].pages.items.len);
+        for (self.sessions.items[pidx].pages.items) |phys_p| {
+            self.pool.retain(phys_p);
+            child.pages.appendAssumeCapacity(phys_p);
+        }
+
+        var in_vram = false;
+        const parent_slot = self.sessions.items[pidx].resident_slot;
+        if (parent_slot) |pslot| {
+            if (self.findStrictlyFreeSlot()) |cslot| {
+                // Fast path: 0-copy KV + ~75 us async VRAM-to-VRAM D2D recurrent clone!
+                try self.copySlotStateAsync(pslot, cslot);
+                if (child.pages.items.len > 0) {
+                    try self.uploadPageTable(cslot, 0, child.pages.items);
+                }
+                try self.main_gpu.wait();
+                child.resident_slot = cslot;
+                self.slot_session[cslot] = child_id;
+                in_vram = true;
+            } else {
+                // > max_slots concurrent forks: park child's recurrent state in host RAM.
+                child.snapshot = try self.saveSlotSnapshot(pslot);
+            }
+        } else if (self.sessions.items[pidx].snapshot) |*psnap| {
+            child.snapshot = try psnap.clone(self.gpa);
+        }
+
+        try self.sessions.append(self.gpa, child);
+        const info = self.buildSessionInfo(&self.sessions.items[self.sessions.items.len - 1]);
+        const fork_us = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e3;
+        return .{
+            .id = child_id,
+            .parent_id = parent_id,
+            .token_count = info.token_count,
+            .shared_pages = info.shared_pages,
+            .private_pages = info.private_pages,
+            .fork_us = fork_us,
+            .in_vram = in_vram,
+        };
+    }
+
+    /// **100 % Exact Branch Merge (Longest-Branch CoW + Fast Delta Replay)**:
+    /// Picks the longest branch in `branch_ids` as the base via free CoW fork
+    /// (zero recompute of the shared prefix), then appends and replays ONLY the
+    /// divergent delta tokens of every other branch (separated by `separator_tokens`)
+    /// via batched chunked prefill. Result is 100 % bit-exact against a cold
+    /// sequential prefill of the concatenated branches.
+    pub fn mergeSessions(
+        self: *ContinuousScheduler,
+        branch_ids: []const SessionId,
+        separator_tokens: []const u32,
+    ) Error!MergeResult {
+        if (branch_ids.len == 0) return error.EmptyMerge;
+        const t0 = std.Io.Timestamp.now(self.io, .awake);
+
+        // Validate all branches and select the longest one as the CoW base.
+        var base_pos: usize = 0;
+        var base_kv: usize = 0;
+        var base_len: usize = 0;
+        for (branch_ids, 0..) |bid, i| {
+            const sidx = self.findSessionIndex(bid) orelse return error.SessionNotFound;
+            const s = &self.sessions.items[sidx];
+            if (s.busy) return error.SessionBusy;
+            if (i == 0 or s.kv_pos > base_kv or (s.kv_pos == base_kv and s.tokens.items.len > base_len)) {
+                base_pos = i;
+                base_kv = s.kv_pos;
+                base_len = s.tokens.items.len;
+            }
+        }
+
+        const base_id = branch_ids[base_pos];
+        const fork_res = try self.forkSession(base_id);
+        const merged_id = fork_res.id;
+        errdefer self.deleteSession(merged_id) catch {};
+
+        // Collect divergent delta tokens from all non-base branches.
+        const base_idx = self.findSessionIndex(base_id).?;
+        const base_toks = self.sessions.items[base_idx].tokens.items;
+        var delta: std.ArrayListUnmanaged(u32) = .empty;
+        defer delta.deinit(self.gpa);
+
+        for (branch_ids, 0..) |bid, i| {
+            if (i == base_pos) continue;
+            const oidx = self.findSessionIndex(bid).?;
+            const other_toks = self.sessions.items[oidx].tokens.items;
+            const lcp = longestCommonPrefix(base_toks, other_toks);
+            if (lcp < other_toks.len) {
+                if (separator_tokens.len > 0) try delta.appendSlice(self.gpa, separator_tokens);
+                try delta.appendSlice(self.gpa, other_toks[lcp..]);
+            }
+        }
+
+        const midx = self.findSessionIndex(merged_id).?;
+        const merged = &self.sessions.items[midx];
+        const reused_tokens = merged.kv_pos;
+        if (delta.items.len > 0) {
+            if (merged.tokens.items.len + delta.items.len >= main_model.limits.max_ctx) {
+                return error.ContextExceeded;
+            }
+            try merged.tokens.appendSlice(self.gpa, delta.items);
+        }
+
+        const replayed_tokens = merged.tokens.items.len - merged.kv_pos;
+        if (replayed_tokens > 0) {
+            // Ensure the merged session has a VRAM slot for delta replay.
+            const slot = if (merged.resident_slot) |s| s else blk: {
+                const s = (try self.acquireSlotForIdle()) orelse return error.SessionBusy;
+                if (merged.snapshot) |*snap| {
+                    try self.restoreSlotSnapshot(s, snap);
+                    snap.deinit(self.gpa);
+                    merged.snapshot = null;
+                } else {
+                    try self.clearSlotStateAsync(s);
+                }
+                if (merged.pages.items.len > 0) {
+                    try self.uploadPageTable(s, 0, merged.pages.items);
+                }
+                merged.resident_slot = s;
+                self.slot_session[s] = merged_id;
+                break :blk s;
+            };
+            try self.prefillSessionToEnd(merged, slot);
+        }
+
+        const merge_ms = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
+        return .{
+            .id = merged_id,
+            .base_session_id = base_id,
+            .token_count = merged.tokens.items.len,
+            .reused_tokens = reused_tokens,
+            .replayed_tokens = replayed_tokens,
+            .merge_ms = merge_ms,
+        };
+    }
+
+    /// Submits a generation request continuing directly from persistent session
+    /// `session_id` (plus optional `delta_tokens`), reusing all retained CoW KV
+    /// pages and warm VRAM slot with 0 ms restore. When the request finishes,
+    /// the session is updated with all newly generated tokens and pages.
+    pub fn submitOnSession(
+        self: *ContinuousScheduler,
+        session_id: SessionId,
+        delta_tokens: []const u32,
+        opts: session.GenerateOptions,
+        sink: ?session.DeltaSink,
+    ) Error!RequestId {
+        const sidx = self.findSessionIndex(session_id) orelse return error.SessionNotFound;
+        const sess = &self.sessions.items[sidx];
+        if (sess.busy) return error.SessionBusy;
+        if (sess.tokens.items.len + delta_tokens.len == 0) return error.EmptyPrompt;
+        if (sess.tokens.items.len + delta_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
+
+        // If the session already prefilled every token and no delta was provided,
+        // we cannot re-decode a token already committed into GDN state.
+        const total_prompt = sess.tokens.items.len + delta_tokens.len;
+        if (sess.kv_pos >= total_prompt) return error.EmptyPrompt;
+
+        const id = self.next_req_id;
+        self.next_req_id += 1;
+
+        var tokens: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer tokens.deinit(self.gpa);
+        try tokens.ensureTotalCapacity(self.gpa, total_prompt + @min(opts.max_tokens, 256));
+        tokens.appendSliceAssumeCapacity(sess.tokens.items);
+        tokens.appendSliceAssumeCapacity(delta_tokens);
+
+        var pages: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer {
+            for (pages.items) |p| self.pool.release(p);
+            pages.deinit(self.gpa);
+        }
+        try pages.ensureTotalCapacity(self.gpa, sess.pages.items.len);
+        for (sess.pages.items) |p| {
+            self.pool.retain(p);
+            pages.appendAssumeCapacity(p);
+        }
+
+        const now = std.Io.Timestamp.now(self.io, .awake);
+        const seed: u64 = if (opts.sampling.seed != 0)
+            opts.sampling.seed
+        else
+            @as(u64, @truncate(@as(u96, @bitCast(now.toNanoseconds())))) ^ (id *% 0x9e3779b97f4a7c15);
+
+        var stats: session.GenerateStats = .{
+            .prompt_tokens = @intCast(total_prompt),
+            .cached_tokens = @intCast(sess.kv_pos),
+        };
+        if (opts.max_tokens == 0) stats.finish_reason = .length;
+
+        var assigned_slot: ?u32 = null;
+        var uploaded_pages: usize = 0;
+        var swapped_snap: ?page_cache.RecurrentSnapshot = null;
+        var initial_status: RequestStatus = .queued;
+
+        if (opts.max_tokens == 0) {
+            initial_status = .finished;
+        } else if (sess.resident_slot) |slot| {
+            // Take over the session's warm VRAM slot directly (0 ms restore!).
+            self.slot_session[slot] = null;
+            sess.resident_slot = null;
+            self.slot_owner[slot] = id;
+            assigned_slot = slot;
+            uploaded_pages = pages.items.len;
+            if (sess.kv_pos == total_prompt - 1) {
+                initial_status = .decoding;
+            } else {
+                initial_status = .prefilling;
+            }
+        } else if (sess.snapshot) |*snap| {
+            swapped_snap = try snap.clone(self.gpa);
+            initial_status = .swapped;
+        }
+
+        const pending_tok: u32 = if (initial_status == .decoding) tokens.items[total_prompt - 1] else 0;
+        if (opts.max_tokens > 0) sess.busy = true;
+
+        try self.requests.append(self.gpa, .{
+            .id = id,
+            .status = initial_status,
+            .opts = opts,
+            .sink = sink,
+            .tokens = tokens,
+            .prompt_len = total_prompt,
+            .pos = sess.kv_pos,
+            .pending_token = pending_tok,
+            .slot = assigned_slot,
+            .pages = pages,
+            .uploaded_pages = uploaded_pages,
+            .last_checkpoint_pos = (sess.kv_pos / page_size) * page_size,
+            .swapped_snap = swapped_snap,
+            .session_id = session_id,
+            .samp = sampler.Sampler.init(seed),
+            .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
+            .in_thinking = (opts.reasoning_effort != .off),
+            .t_submit = now,
+            .stats = stats,
+        });
+        return id;
+    }
+
+    /// Deletes a persistent session, immediately releasing its VRAM slot,
+    /// host-RAM snapshot, and all unshared physical KV pages.
+    pub fn deleteSession(self: *ContinuousScheduler, session_id: SessionId) Error!void {
+        const sidx = self.findSessionIndex(session_id) orelse return error.SessionNotFound;
+        if (self.sessions.items[sidx].busy) return error.SessionBusy;
+        if (self.sessions.items[sidx].resident_slot) |slot| {
+            if (self.slot_session[slot] == session_id) self.slot_session[slot] = null;
+            self.sessions.items[sidx].resident_slot = null;
+        }
+        self.sessions.items[sidx].deinit(self.gpa, &self.pool);
+        _ = self.sessions.orderedRemove(sidx);
+    }
+
+    /// Returns a read-only snapshot of all persistent sessions (caller frees slice).
+    pub fn listSessions(self: *const ContinuousScheduler, gpa: Allocator) Allocator.Error![]SessionInfo {
+        const out = try gpa.alloc(SessionInfo, self.sessions.items.len);
+        for (self.sessions.items, 0..) |*s, i| {
+            out[i] = self.buildSessionInfo(s);
+        }
+        return out;
+    }
+
+    /// Returns metadata for a single persistent session, or `null` if unknown.
+    pub fn sessionInfo(self: *const ContinuousScheduler, session_id: SessionId) ?SessionInfo {
+        const sidx = self.findSessionIndex(session_id) orelse return null;
+        return self.buildSessionInfo(&self.sessions.items[sidx]);
+    }
+
+    /// Returns the exact token history of persistent session `session_id`, or `null`.
+    pub fn sessionTokens(self: *const ContinuousScheduler, session_id: SessionId) ?[]const u32 {
+        const sidx = self.findSessionIndex(session_id) orelse return null;
+        return self.sessions.items[sidx].tokens.items;
+    }
+
+    fn buildSessionInfo(self: *const ContinuousScheduler, s: *const Session) SessionInfo {
+        var shared: usize = 0;
+        var private: usize = 0;
+        for (s.pages.items) |p| {
+            if (self.pool.refCount(p) > 1) shared += 1 else private += 1;
+        }
+        return .{
+            .id = s.id,
+            .parent_id = s.parent_id,
+            .token_count = s.tokens.items.len,
+            .kv_pos = s.kv_pos,
+            .total_pages = s.pages.items.len,
+            .shared_pages = shared,
+            .private_pages = private,
+            .resident_slot = s.resident_slot,
+            .busy = s.busy,
+        };
+    }
+
+    fn findSessionIndex(self: *const ContinuousScheduler, id: SessionId) ?usize {
+        for (self.sessions.items, 0..) |*s, i| {
+            if (s.id == id) return i;
         }
         return null;
+    }
+
+    fn hasResidentIdleSession(self: *const ContinuousScheduler) bool {
+        for (self.slot_session) |sid| {
+            if (sid != null) return true;
+        }
+        return false;
+    }
+
+    fn findStrictlyFreeSlot(self: *const ContinuousScheduler) ?u32 {
+        for (0..max_slots) |i| {
+            if (self.slot_owner[i] == null and self.slot_session[i] == null) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Acquires a VRAM slot, parking an idle resident session to host RAM if needed.
+    fn acquireSlotForIdle(self: *ContinuousScheduler) Error!?u32 {
+        if (self.findStrictlyFreeSlot()) |s| return s;
+        for (0..max_slots) |i| {
+            if (self.slot_owner[i] == null and self.slot_session[i] != null) {
+                const sid = self.slot_session[i].?;
+                try self.parkSessionSlot(sid);
+                return @intCast(i);
+            }
+        }
+        return null;
+    }
+
+    fn parkSessionSlot(self: *ContinuousScheduler, session_id: SessionId) Error!void {
+        const sidx = self.findSessionIndex(session_id) orelse return;
+        const sess = &self.sessions.items[sidx];
+        const slot = sess.resident_slot orelse return;
+        if (sess.kv_pos > 0) {
+            const snap = try self.saveSlotSnapshot(slot);
+            if (sess.snapshot) |*old| old.deinit(self.gpa);
+            sess.snapshot = snap;
+        }
+        self.slot_session[slot] = null;
+        sess.resident_slot = null;
+    }
+
+    fn ensureSessionWritablePages(
+        self: *ContinuousScheduler,
+        sess: *Session,
+        slot: u32,
+        write_first: usize,
+        last_logical_page: usize,
+        uploaded_pages: *usize,
+    ) Error!void {
+        const need_len = last_logical_page + 1;
+        if (need_len > main_layout.max_pages) return error.ContextExceeded;
+        var dirty_from: usize = uploaded_pages.*;
+
+        while (sess.pages.items.len < need_len) {
+            const p = try self.allocPageOrEvict();
+            try sess.pages.append(self.gpa, p);
+        }
+
+        const cow_start = @min(write_first, sess.pages.items.len);
+        for (cow_start..need_len) |lp| {
+            const cur_phys = sess.pages.items[lp];
+            if (self.pool.isShared(cur_phys)) {
+                const new_phys = try self.allocPageOrEvict();
+                try self.copyPhysicalPageAsync(cur_phys, new_phys);
+                self.pool.release(cur_phys);
+                sess.pages.items[lp] = new_phys;
+                if (lp < dirty_from) dirty_from = lp;
+            }
+        }
+
+        if (dirty_from < sess.pages.items.len) {
+            try self.uploadPageTable(slot, @intCast(dirty_from), sess.pages.items[dirty_from..]);
+            uploaded_pages.* = sess.pages.items.len;
+        }
+        if (self.pool.takeHotFlushNeeded()) {
+            try self.clearKvHotMetaAsync();
+        }
+    }
+
+    fn prefillSessionToEnd(self: *ContinuousScheduler, sess: *Session, slot: u32) Error!void {
+        var uploaded_pages: usize = sess.pages.items.len;
+        const target = sess.tokens.items.len;
+        while (sess.kv_pos < target) {
+            const remaining = target - sess.kv_pos;
+            const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
+            const chunk = @min(max_c, remaining);
+
+            const first_lp = sess.kv_pos >> page_shift;
+            const last_lp = (sess.kv_pos + chunk - 1) >> page_shift;
+            try self.ensureSessionWritablePages(sess, slot, first_lp, last_lp, &uploaded_pages);
+
+            for (0..chunk) |i| {
+                self.tok_batch[i] = sess.tokens.items[sess.kv_pos + i];
+                const pv = try self.ple.gather(self.io, sess.tokens.items, sess.kv_pos + i);
+                @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
+            }
+
+            if (self.prefill_gpu) |*p| {
+                try self.main_gpu.wait();
+                const slot_arr = [_]u32{slot};
+                try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
+                try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
+                try p.setPositionAsync(@intCast(sess.kv_pos));
+                try p.setRowsAsync(@intCast(chunk));
+                try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
+                try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
+                const use_graph = (chunk == prefill_rows) or
+                    (prefill_half > 0 and chunk == prefill_half) or
+                    (prefill_quarter > 0 and chunk == prefill_quarter);
+                try p.enqueue(if (use_graph) .ops_graph else .ops);
+                try p.wait();
+            } else {
+                const pos_arr = [_]u32{@intCast(sess.kv_pos)};
+                const slot_arr = [_]u32{slot};
+                try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
+                try self.main_gpu.setRowsAsync(1);
+                try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
+                try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
+                try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&pos_arr));
+                try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
+                try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
+                try self.main_gpu.run(.phases_graph);
+            }
+            sess.kv_pos += chunk;
+        }
+    }
+
+    // ---- Admission & Slot Management ----------------------------------------
+
+    fn findFreeSlot(self: *ContinuousScheduler) Error!?u32 {
+        return self.acquireSlotForIdle();
     }
 
     fn admitPending(self: *ContinuousScheduler) Error!void {
         // Priority 1: resume swapped requests into free slots.
         for (self.requests.items) |*req| {
             if (req.status != .swapped) continue;
-            const slot = self.findFreeSlot() orelse return;
+            const slot = (try self.findFreeSlot()) orelse return;
             if (self.solo_mtp_req != null) try self.exitSoloMtp();
 
             self.slot_owner[slot] = req.id;
@@ -743,13 +1313,18 @@ pub const ContinuousScheduler = struct {
                 try self.uploadPageTable(slot, 0, req.pages.items);
                 req.uploaded_pages = req.pages.items.len;
             }
-            req.status = if (req.pos < req.prompt_len - 1) .prefilling else .decoding;
+            if (req.pos < req.prompt_len - 1) {
+                req.status = .prefilling;
+            } else {
+                if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
+                req.status = .decoding;
+            }
         }
 
         // Priority 2: admit queued requests, matching shared CoW prefix pages from RadixPageCache.
         for (self.requests.items) |*req| {
             if (req.status != .queued) continue;
-            const slot = self.findFreeSlot() orelse return;
+            const slot = (try self.findFreeSlot()) orelse return;
             if (self.solo_mtp_req != null) try self.exitSoloMtp();
 
             self.slot_owner[slot] = req.id;
@@ -774,11 +1349,11 @@ pub const ContinuousScheduler = struct {
                 req.last_checkpoint_pos = 0;
             }
 
-            if (req.pos == req.prompt_len - 1) {
-                req.pending_token = req.tokens.items[req.prompt_len - 1];
-                req.status = .decoding;
-            } else {
+            if (req.pos < req.prompt_len - 1) {
                 req.status = .prefilling;
+            } else {
+                if (req.pos == req.prompt_len - 1) req.pending_token = req.tokens.items[req.prompt_len - 1];
+                req.status = .decoding;
             }
         }
     }
@@ -1296,6 +1871,33 @@ pub const ContinuousScheduler = struct {
             }
         }
 
+        if (req.session_id) |sid| {
+            if (self.findSessionIndex(sid)) |sidx| {
+                const sess = &self.sessions.items[sidx];
+                // Transfer the updated token history, kv_pos, pages, and warm VRAM slot back to the session.
+                sess.tokens.clearRetainingCapacity();
+                try sess.tokens.appendSlice(self.gpa, req.tokens.items);
+                sess.kv_pos = req.pos;
+                for (sess.pages.items) |p| self.pool.release(p);
+                sess.pages.clearRetainingCapacity();
+                try sess.pages.appendSlice(self.gpa, req.pages.items);
+                req.pages.clearRetainingCapacity(); // Ownership of page refs moved to `sess`.
+                req.uploaded_pages = 0;
+
+                if (sess.snapshot) |*old| {
+                    old.deinit(self.gpa);
+                    sess.snapshot = null;
+                }
+                if (req.slot) |slot| {
+                    self.slot_owner[slot] = null;
+                    self.slot_session[slot] = sid;
+                    sess.resident_slot = slot;
+                    req.slot = null;
+                }
+                sess.busy = false;
+            }
+        }
+
         if (req.slot) |slot| {
             if (self.radix.max_checkpoint_bytes > 0 and
                 req.pos >= page_size and
@@ -1322,6 +1924,55 @@ pub const ContinuousScheduler = struct {
     }
 
     // ---- GPU Slot & Physical Page Helpers -----------------------------------
+
+    fn copySlotStateAsync(self: *ContinuousScheduler, src_slot: u32, dst_slot: u32) Error!void {
+        const stream = self.main_gpu.stream;
+        inline for (0..main_model.n_layer) |l| {
+            const is_qsa = (l % main_model.full_attention_interval == main_model.full_attention_interval - 1);
+            if (l == main_model.ple_layer) {
+                const base = self.main_gpu.statePtr(l, "ple_conv");
+                try cuda.memory.copyDtoDAsync(
+                    base + @as(u64, dst_slot) * ple_slot_bytes,
+                    base + @as(u64, src_slot) * ple_slot_bytes,
+                    ple_slot_bytes,
+                    stream,
+                );
+            }
+            if (is_qsa) {
+                const idx_base = self.main_gpu.statePtr(l, "idx_k");
+                try cuda.memory.copyDtoDAsync(
+                    idx_base + @as(u64, dst_slot) * idx_raw_slot_bytes,
+                    idx_base + @as(u64, src_slot) * idx_raw_slot_bytes,
+                    idx_raw_slot_bytes,
+                    stream,
+                );
+                if (comptime kv_sink_slot_bytes > 0) {
+                    const sink_base = self.main_gpu.statePtr(l, "kv_sink");
+                    try cuda.memory.copyDtoDAsync(
+                        sink_base + @as(u64, dst_slot) * kv_sink_slot_bytes,
+                        sink_base + @as(u64, src_slot) * kv_sink_slot_bytes,
+                        kv_sink_slot_bytes,
+                        stream,
+                    );
+                }
+            } else {
+                const conv_base = self.main_gpu.statePtr(l, "ssm_conv");
+                try cuda.memory.copyDtoDAsync(
+                    conv_base + @as(u64, dst_slot) * conv_slot_bytes,
+                    conv_base + @as(u64, src_slot) * conv_slot_bytes,
+                    conv_slot_bytes,
+                    stream,
+                );
+                const ssm_base = self.main_gpu.statePtr(l, "ssm_state");
+                try cuda.memory.copyDtoDAsync(
+                    ssm_base + @as(u64, dst_slot) * ssm_slot_bytes,
+                    ssm_base + @as(u64, src_slot) * ssm_slot_bytes,
+                    ssm_slot_bytes,
+                    stream,
+                );
+            }
+        }
+    }
 
     fn uploadPageTable(self: *ContinuousScheduler, slot: u32, first_page: u32, pages: []const u32) Error!void {
         if (comptime paged) {
@@ -1559,6 +2210,13 @@ fn loadArena(
         try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
     }
     return arena;
+}
+
+fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
+    const lim = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < lim and a[i] == b[i]) : (i += 1) {}
+    return i;
 }
 
 fn release(result: cuda.Error!void) void {

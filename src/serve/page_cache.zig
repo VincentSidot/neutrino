@@ -157,6 +157,27 @@ pub const RecurrentSnapshot = struct {
         return self;
     }
 
+    /// Deep-copies this host-RAM recurrent snapshot into a newly allocated one.
+    pub fn clone(self: *const RecurrentSnapshot, gpa: Allocator) Allocator.Error!RecurrentSnapshot {
+        const copy = try RecurrentSnapshot.alloc(gpa, .{
+            .ple_conv_bytes = self.ple_conv.len,
+            .ssm_conv_bytes = self.ssm_conv[0].len,
+            .ssm_state_bytes = self.ssm_state[0].len,
+            .idx_raw_bytes = self.idx_raw[0].len,
+            .kv_sink_bytes = self.kv_sink[0].len,
+        });
+        @memcpy(copy.ple_conv, self.ple_conv);
+        for (0..30) |i| {
+            @memcpy(copy.ssm_conv[i], self.ssm_conv[i]);
+            @memcpy(copy.ssm_state[i], self.ssm_state[i]);
+        }
+        for (0..10) |i| {
+            @memcpy(copy.idx_raw[i], self.idx_raw[i]);
+            if (self.kv_sink[i].len > 0) @memcpy(copy.kv_sink[i], self.kv_sink[i]);
+        }
+        return copy;
+    }
+
     /// Frees all host buffers owned by this snapshot.
     pub fn deinit(self: *RecurrentSnapshot, gpa: Allocator) void {
         if (self.ple_conv.len > 0) gpa.free(self.ple_conv);

@@ -381,9 +381,28 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         `8/8` slots, `58.9 tok/s` per client)
       - Abrupt TCP disconnect cleanup: `active_slots = 0` in **`123.8 ms`**, zero
         dropped tokens, zero leaks.
-  - Next for Qwen4: **`lot8-multiclient`** (`#28`: Free Agent Fork & 100 % exact
-    branch merge API), plus optional `#22` (elastic VRAM / MoE expert offloading)
-    and `#12` (R&D edit repair).
+  - **Free Agent Fork & 100 % Exact Branch Merge API (`lot8-multiclient`, `#28`, 2026-12-10)**:
+    - Persistent branchable sessions in `src/serve/scheduler.zig` (`createSession`,
+      `forkSession`, `mergeSessions`, `submitOnSession`, `deleteSession`,
+      `listSessions`) and HTTP endpoints in `src/serve/http.zig` (`GET /v1/sessions`,
+      `POST /v1/sessions`, `POST /v1/sessions/{id}/fork`, `POST /v1/sessions/merge`,
+      `DELETE /v1/sessions/{id}`, plus optional `session_id` on
+      `/v1/chat/completions` and `/v1/completions`).
+    - **Free Agent Fork**: retains all parent physical KV & `idx_k` pages
+      (**0 bytes KV duplicated, 0 ms copy**) and clones the `~62.5 MiB` GDN/conv/PLE/sink
+      state via async VRAM-to-VRAM `cuMemcpyDtoDAsync` (or host-RAM snapshot when
+      `> max_slots` children are forked), with automatic CoW on shared partial tail pages.
+    - **100 % Exact Branch Merge** (Longest-Branch CoW + Fast Delta Replay): forks
+      the longest branch at zero KV cost and replays only divergent delta tokens via
+      batched chunked prefill.
+    - Verified on RTX 3090 (`test-qwen4-scheduler` Phase 4, `1M` ctx × `8` slots ×
+      `B = 8` + MTP): **4 concurrent forks at `2055`-tok sparse context** in
+      **`<= 337.9 µs`** (`< 0.34 ms`, **0 KV pages copied**), parallel divergent
+      execution with CoW on partial page 32, merge reusing `2070` tokens + replaying
+      `20` delta tokens in **`70.7 ms`**, **10/10 100 % bit-exact** against a cold
+      sequential prompt, and **0 page leaks** after `deleteSession`.
+  - **`lot8-multiclient` (`#24`–`#28`) complete.** Remaining optional R&D tickets:
+    `#22` (elastic VRAM / MoE expert offloading) and `#12` (history edit repair).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

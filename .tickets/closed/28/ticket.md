@@ -1,11 +1,12 @@
 ---
 id: 28
 title: Free Agent Fork (0.075 ms CoW) & 100% Exact Branch Merge API (Fan-out / Fan-in)
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot8-multiclient
 created: 2026-12-09
+closed: 2026-12-10
 ---
 
 ## Description
@@ -32,5 +33,6 @@ Expose first-class **100% bit-exact** agent branching and merging primitives on 
 ## Log
 
 - 2026-12-09 created (OPEN)
+- 2026-12-10 closed (CLOSED): Implemented persistent branchable sessions (`createSession`, `forkSession` 0-copy KV + async D2D VRAM clone, `mergeSessions` Longest-Branch CoW + Fast Delta Replay, `submitOnSession`, `deleteSession`, `listSessions`) in `src/serve/scheduler.zig` and HTTP endpoints `/v1/sessions` + `session_id` in `src/serve/http.zig`. Verified on RTX 3090 (`test-qwen4-scheduler` Phase 4): 4 forks at 2055-tok sparse ctx in `<= 337.9 us` (0 KV pages copied), merge reused 2070 tok + replayed 20 delta tok in `70.7 ms`, 10/10 100 % bit-exact vs cold sequential prompt, 0 page leaks.
 
 ## Attachments

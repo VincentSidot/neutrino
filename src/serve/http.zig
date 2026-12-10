@@ -40,7 +40,7 @@ pub const Config = struct {
 
 const cors_headers = [_]std.http.Header{
     .{ .name = "access-control-allow-origin", .value = "*" },
-    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, DELETE, OPTIONS" },
     .{ .name = "access-control-allow-headers", .value = "content-type, authorization" },
 };
 
@@ -79,6 +79,8 @@ pub const ChatRequest = struct {
     enable_thinking: ?bool = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
+    /// Optional persistent session ID (`#28`) to continue from (delta tokens only).
+    session_id: ?scheduler.SessionId = null,
 };
 
 /// Parsed OpenAI `/v1/completions` request payload.
@@ -92,6 +94,22 @@ pub const CompletionRequest = struct {
     stream: ?bool = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
+    /// Optional persistent session ID (`#28`) to continue from (delta prompt only).
+    session_id: ?scheduler.SessionId = null,
+};
+
+/// Parsed `POST /v1/sessions` payload (creates a persistent branchable session).
+pub const CreateSessionRequest = struct {
+    prompt: ?[]const u8 = null,
+    messages: ?[]const MessageJson = null,
+    reasoning_effort: ?[]const u8 = null,
+    enable_thinking: ?bool = null,
+};
+
+/// Parsed `POST /v1/sessions/merge` payload (Longest-Branch CoW + Exact Delta Replay).
+pub const MergeSessionsRequest = struct {
+    session_ids: []const scheduler.SessionId,
+    separator: ?[]const u8 = null,
 };
 
 /// Maximum number of user-supplied stop sequences honored per request.
@@ -196,12 +214,42 @@ const Submission = struct {
     prompt_ids: []u32,
     opts: session.GenerateOptions,
     owned_stops: [][]u8,
+    session_id: ?scheduler.SessionId = null,
 
     fn freeOwned(self: *Submission, gpa: Allocator) void {
         gpa.free(self.prompt_ids);
         for (self.owned_stops) |s| gpa.free(s);
         if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
     }
+};
+
+const ControlOp = union(enum) {
+    list_sessions,
+    create_session: []const u32,
+    fork_session: scheduler.SessionId,
+    merge_sessions: struct {
+        ids: []const scheduler.SessionId,
+        sep: []const u32,
+    },
+    delete_session: scheduler.SessionId,
+};
+
+const ControlResult = union(enum) {
+    none,
+    list: []scheduler.SessionInfo,
+    created: scheduler.SessionInfo,
+    forked: scheduler.ForkResult,
+    merged: scheduler.MergeResult,
+    deleted,
+    err: scheduler.Error,
+};
+
+const ControlRequest = struct {
+    op: ControlOp,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = false,
+    result: ControlResult = .none,
 };
 
 const ActiveEntry = struct {
@@ -238,6 +286,7 @@ const MultiClientHub = struct {
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     inbox: std.ArrayListUnmanaged(Submission) = .empty,
+    control_inbox: std.ArrayListUnmanaged(*ControlRequest) = .empty,
 
     telemetry_mu: std.Io.Mutex = .init,
     telemetry: TelemetrySnapshot,
@@ -271,6 +320,26 @@ const MultiClientHub = struct {
             sub.channel.release(self.gpa);
         }
         self.inbox.deinit(self.gpa);
+        self.control_inbox.deinit(self.gpa);
+    }
+
+    fn runControl(self: *MultiClientHub, op: ControlOp) ControlResult {
+        var req: ControlRequest = .{ .op = op };
+        self.mu.lockUncancelable(self.io);
+        self.control_inbox.append(self.gpa, &req) catch {
+            self.mu.unlock(self.io);
+            return .{ .err = error.OutOfMemory };
+        };
+        self.cond.signal(self.io);
+        self.mu.unlock(self.io);
+
+        req.mu.lockUncancelable(self.io);
+        while (!req.done) {
+            req.cond.waitUncancelable(self.io, &req.mu);
+        }
+        const res = req.result;
+        req.mu.unlock(self.io);
+        return res;
     }
 
     fn snapshotTelemetry(self: *MultiClientHub) TelemetrySnapshot {
@@ -303,6 +372,7 @@ const MultiClientHub = struct {
         prompt_ids: []const u32,
         opts: session.GenerateOptions,
         sink: ?session.DeltaSink,
+        session_id: ?scheduler.SessionId,
     ) session.Error!session.GenerateStats {
         const ch = self.gpa.create(Channel) catch return error.OutOfMemory;
         ch.* = .{};
@@ -340,6 +410,7 @@ const MultiClientHub = struct {
             .prompt_ids = prompt_copy,
             .opts = owned_opts,
             .owned_stops = owned_stops,
+            .session_id = session_id,
         }) catch {
             self.mu.unlock(self.io);
             for (owned_stops) |s| self.gpa.free(s);
@@ -415,21 +486,46 @@ const MultiClientHub = struct {
 
         var local_inbox: std.ArrayListUnmanaged(Submission) = .empty;
         defer local_inbox.deinit(self.gpa);
+        var local_ctrl: std.ArrayListUnmanaged(*ControlRequest) = .empty;
+        defer local_ctrl.deinit(self.gpa);
 
         var ema_decode_tps: f64 = 0.0;
         var idle_steps: u32 = 0;
 
         while (!self.stopping.load(.acquire)) {
-            // 1. Drain newly submitted requests (blocking only when idle).
+            // 1. Drain newly submitted requests and control RPCs (blocking only when idle).
             self.mu.lockUncancelable(self.io);
-            while (self.inbox.items.len == 0 and !self.sched.hasPending() and !self.stopping.load(.acquire)) {
+            while (self.inbox.items.len == 0 and self.control_inbox.items.len == 0 and !self.sched.hasPending() and !self.stopping.load(.acquire)) {
                 self.cond.waitUncancelable(self.io, &self.mu);
             }
             const swapped = local_inbox;
             local_inbox = self.inbox;
             self.inbox = swapped;
             self.inbox.clearRetainingCapacity();
+
+            const swapped_ctrl = local_ctrl;
+            local_ctrl = self.control_inbox;
+            self.control_inbox = swapped_ctrl;
+            self.control_inbox.clearRetainingCapacity();
             self.mu.unlock(self.io);
+
+            // 1a. Execute any pending session control RPCs (`create`/`fork`/`merge`/`delete`/`list`).
+            for (local_ctrl.items) |ctrl| {
+                const res: ControlResult = switch (ctrl.op) {
+                    .list_sessions => if (self.sched.listSessions(self.gpa)) |list| .{ .list = list } else |err| .{ .err = err },
+                    .create_session => |toks| if (self.sched.createSession(toks)) |info| .{ .created = info } else |err| .{ .err = err },
+                    .fork_session => |sid| if (self.sched.forkSession(sid)) |fr| .{ .forked = fr } else |err| .{ .err = err },
+                    .merge_sessions => |m| if (self.sched.mergeSessions(m.ids, m.sep)) |mr| .{ .merged = mr } else |err| .{ .err = err },
+                    .delete_session => |sid| if (self.sched.deleteSession(sid)) |_| .deleted else |err| .{ .err = err },
+                };
+                ctrl.mu.lockUncancelable(self.io);
+                ctrl.result = res;
+                ctrl.done = true;
+                ctrl.cond.signal(self.io);
+                ctrl.mu.unlock(self.io);
+                self.updateTelemetry(0, ema_decode_tps);
+            }
+            local_ctrl.clearRetainingCapacity();
 
             for (local_inbox.items) |*sub| {
                 if (sub.channel.cancelled.load(.acquire)) {
@@ -450,7 +546,11 @@ const MultiClientHub = struct {
                     .owned_stops = sub.owned_stops,
                     .hub = self,
                 };
-                const sched_id = self.sched.submit(sub.prompt_ids, sub.opts, entry.sink()) catch |err| {
+                const submit_res = if (sub.session_id) |sid|
+                    self.sched.submitOnSession(sid, sub.prompt_ids, sub.opts, entry.sink())
+                else
+                    self.sched.submit(sub.prompt_ids, sub.opts, entry.sink());
+                const sched_id = submit_res catch |err| {
                     const mapped: session.Error = switch (err) {
                         error.EmptyPrompt => error.EmptyPrompt,
                         error.ContextExceeded => error.ContextExceeded,
@@ -587,10 +687,11 @@ const Backend = union(enum) {
         prompt_ids: []const u32,
         opts: session.GenerateOptions,
         sink: ?session.DeltaSink,
+        session_id: ?scheduler.SessionId,
     ) session.Error!session.GenerateStats {
         return switch (self) {
             .solo => |s| s.generate(prompt_ids, opts, sink),
-            .multi => |h| h.generate(prompt_ids, opts, sink),
+            .multi => |h| h.generate(prompt_ids, opts, sink, session_id),
         };
     }
 };
@@ -785,7 +886,216 @@ fn dispatchRequest(
         return;
     }
 
+    if (std.mem.eql(u8, path, "/v1/sessions") or std.mem.startsWith(u8, path, "/v1/sessions/")) {
+        try handleSessions(gpa, backend, config, req, method, path);
+        return;
+    }
+
     try respondError(req, .not_found, "unknown endpoint");
+}
+
+fn handleSessions(
+    gpa: Allocator,
+    backend: Backend,
+    config: Config,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const hub = switch (backend) {
+        .multi => |h| h,
+        .solo => {
+            try respondError(req, .bad_request, "sessions API requires multi-client build (-Dmax-slots > 1)");
+            return;
+        },
+    };
+
+    // GET /v1/sessions
+    if (method == .GET and std.mem.eql(u8, path, "/v1/sessions")) {
+        switch (hub.runControl(.list_sessions)) {
+            .list => |list| {
+                defer gpa.free(list);
+                var out: std.ArrayListUnmanaged(u8) = .empty;
+                defer out.deinit(gpa);
+                try out.appendSlice(gpa, "{\"object\":\"list\",\"data\":[");
+                for (list, 0..) |s, i| {
+                    if (i > 0) try out.append(gpa, ',');
+                    try out.print(gpa, "{{\"id\":{d},\"parent_id\":", .{s.id});
+                    if (s.parent_id) |pid| try out.print(gpa, "{d}", .{pid}) else try out.appendSlice(gpa, "null");
+                    try out.print(gpa, ",\"token_count\":{d},\"kv_pos\":{d},\"total_pages\":{d},\"shared_pages\":{d},\"private_pages\":{d},\"resident_slot\":", .{
+                        s.token_count, s.kv_pos, s.total_pages, s.shared_pages, s.private_pages,
+                    });
+                    if (s.resident_slot) |sl| try out.print(gpa, "{d}", .{sl}) else try out.appendSlice(gpa, "null");
+                    try out.print(gpa, ",\"busy\":{}}}", .{s.busy});
+                }
+                try out.appendSlice(gpa, "]}\n");
+                try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
+            },
+            .err => try respondError(req, .internal_server_error, "failed to list sessions"),
+            else => try respondError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    // POST /v1/sessions (create new persistent session from `prompt` or `messages`)
+    if (method == .POST and std.mem.eql(u8, path, "/v1/sessions")) {
+        const body = try readRequestBody(gpa, req);
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(CreateSessionRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try respondError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        const p = parsed.value;
+
+        var prompt_ids: []u32 = &.{};
+        defer if (prompt_ids.len > 0) gpa.free(prompt_ids);
+        if (p.messages) |raw_msgs| {
+            if (raw_msgs.len == 0) {
+                try respondError(req, .bad_request, "messages must not be empty");
+                return;
+            }
+            const msgs = try gpa.alloc(tokenizer.ChatMessage, raw_msgs.len);
+            defer gpa.free(msgs);
+            for (raw_msgs, msgs) |src, *dst| {
+                dst.* = .{ .role = src.role, .content = src.content orelse "", .reasoning_content = src.reasoning_content orelse "" };
+            }
+            const effort = resolveReasoningEffort(.{
+                .messages = raw_msgs,
+                .reasoning_effort = p.reasoning_effort,
+                .enable_thinking = p.enable_thinking,
+            }, config.default_reasoning_effort);
+            prompt_ids = backend.tok().encodeChat(gpa, msgs, .{ .reasoning_effort = effort, .add_generation_prompt = false }) catch {
+                try respondError(req, .bad_request, "failed to tokenize messages");
+                return;
+            };
+        } else if (p.prompt) |raw_prompt| {
+            prompt_ids = backend.tok().encode(gpa, raw_prompt, true) catch {
+                try respondError(req, .bad_request, "failed to tokenize prompt");
+                return;
+            };
+        } else {
+            try respondError(req, .bad_request, "either prompt or messages is required");
+            return;
+        }
+        if (prompt_ids.len == 0) {
+            try respondError(req, .bad_request, "empty prompt");
+            return;
+        }
+
+        switch (hub.runControl(.{ .create_session = prompt_ids })) {
+            .created => |info| {
+                var buf: [384]u8 = undefined;
+                const resp_body = std.fmt.bufPrint(
+                    &buf,
+                    "{{\"id\":{d},\"token_count\":{d},\"kv_pos\":{d},\"total_pages\":{d},\"shared_pages\":{d},\"private_pages\":{d}}}\n",
+                    .{ info.id, info.token_count, info.kv_pos, info.total_pages, info.shared_pages, info.private_pages },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+            },
+            .err => |err| try respondSessionError(req, err),
+            else => try respondError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    // POST /v1/sessions/merge
+    if (method == .POST and std.mem.eql(u8, path, "/v1/sessions/merge")) {
+        const body = try readRequestBody(gpa, req);
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(MergeSessionsRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try respondError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value.session_ids.len == 0) {
+            try respondError(req, .bad_request, "session_ids must not be empty");
+            return;
+        }
+        var sep_ids: []u32 = &.{};
+        defer if (sep_ids.len > 0) gpa.free(sep_ids);
+        if (parsed.value.separator) |sep| {
+            if (sep.len > 0) {
+                sep_ids = backend.tok().encode(gpa, sep, false) catch {
+                    try respondError(req, .bad_request, "failed to tokenize separator");
+                    return;
+                };
+            }
+        }
+        switch (hub.runControl(.{ .merge_sessions = .{ .ids = parsed.value.session_ids, .sep = sep_ids } })) {
+            .merged => |mr| {
+                var buf: [384]u8 = undefined;
+                const resp_body = std.fmt.bufPrint(
+                    &buf,
+                    "{{\"id\":{d},\"base_session_id\":{d},\"token_count\":{d},\"reused_tokens\":{d},\"replayed_tokens\":{d},\"merge_ms\":{d:.3}}}\n",
+                    .{ mr.id, mr.base_session_id, mr.token_count, mr.reused_tokens, mr.replayed_tokens, mr.merge_ms },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+            },
+            .err => |err| try respondSessionError(req, err),
+            else => try respondError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    // POST /v1/sessions/{id}/fork or DELETE /v1/sessions/{id}
+    if (std.mem.startsWith(u8, path, "/v1/sessions/")) {
+        const rest = path["/v1/sessions/".len..];
+        if (method == .POST and std.mem.endsWith(u8, rest, "/fork")) {
+            const id_str = rest[0 .. rest.len - "/fork".len];
+            const sid = std.fmt.parseInt(scheduler.SessionId, id_str, 10) catch {
+                try respondError(req, .bad_request, "invalid session id");
+                return;
+            };
+            switch (hub.runControl(.{ .fork_session = sid })) {
+                .forked => |fr| {
+                    var buf: [384]u8 = undefined;
+                    const resp_body = std.fmt.bufPrint(
+                        &buf,
+                        "{{\"id\":{d},\"parent_id\":{d},\"token_count\":{d},\"shared_pages\":{d},\"private_pages\":{d},\"fork_us\":{d:.1},\"in_vram\":{}}}\n",
+                        .{ fr.id, fr.parent_id, fr.token_count, fr.shared_pages, fr.private_pages, fr.fork_us, fr.in_vram },
+                    ) catch "{}\n";
+                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+                },
+                .err => |err| try respondSessionError(req, err),
+                else => try respondError(req, .internal_server_error, "unexpected response"),
+            }
+            return;
+        }
+        if (method == .DELETE) {
+            const sid = std.fmt.parseInt(scheduler.SessionId, rest, 10) catch {
+                try respondError(req, .bad_request, "invalid session id");
+                return;
+            };
+            switch (hub.runControl(.{ .delete_session = sid })) {
+                .deleted => {
+                    var buf: [128]u8 = undefined;
+                    const resp_body = std.fmt.bufPrint(&buf, "{{\"deleted\":true,\"id\":{d}}}\n", .{sid}) catch "{\"deleted\":true}\n";
+                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+                },
+                .err => |err| try respondSessionError(req, err),
+                else => try respondError(req, .internal_server_error, "unexpected response"),
+            }
+            return;
+        }
+    }
+
+    try respondError(req, .not_found, "unknown sessions endpoint");
+}
+
+fn respondSessionError(
+    req: *std.http.Server.Request,
+    err: scheduler.Error,
+) std.http.Server.Request.ExpectContinueError!void {
+    switch (err) {
+        error.SessionNotFound => try respondError(req, .not_found, "session not found"),
+        error.SessionBusy => try respondError(req, .conflict, "session is busy or all VRAM slots are active"),
+        error.EmptyPrompt => try respondError(req, .bad_request, "empty prompt"),
+        error.EmptyMerge => try respondError(req, .bad_request, "session_ids must not be empty"),
+        error.ContextExceeded => try respondError(req, .bad_request, "prompt exceeds max_ctx"),
+        error.OutOfPages => try respondError(req, .service_unavailable, "physical KV page pool exhausted"),
+        else => try respondError(req, .internal_server_error, "session operation failed"),
+    }
 }
 
 fn readRequestBody(gpa: Allocator, req: *std.http.Server.Request) (std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)![]u8 {
@@ -903,7 +1213,7 @@ fn handleChatCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &sse_ctx,
             .emitFn = SseChatContext.onDelta,
-        }) catch |err| {
+        }, payload.session_id) catch |err| {
             std.log.err("chat stream #{d} failed: {t}", .{ req_id, err });
             return;
         };
@@ -918,7 +1228,7 @@ fn handleChatCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &acc,
             .emitFn = CollectContext.onDelta,
-        }) catch |err| {
+        }, payload.session_id) catch |err| {
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 error.EmptyPrompt => "empty prompt",
@@ -1002,7 +1312,7 @@ fn handleCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &sse_ctx,
             .emitFn = SseCompletionContext.onDelta,
-        }) catch |err| {
+        }, payload.session_id) catch |err| {
             std.log.err("completion stream #{d} failed: {t}", .{ req_id, err });
             return;
         };
@@ -1017,7 +1327,7 @@ fn handleCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &acc,
             .emitFn = CollectContext.onDelta,
-        }) catch |err| {
+        }, payload.session_id) catch |err| {
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 else => "generation failed",

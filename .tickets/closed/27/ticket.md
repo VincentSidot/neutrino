@@ -1,11 +1,12 @@
 ---
 id: 27
 title: Concurrent Multi-Stream HTTP/SSE Server + Live Multi-Client UI Telemetry
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot8-multiclient
 created: 2026-12-09
+closed: 2026-12-10
 ---
 
 ## Description
@@ -29,5 +30,6 @@ Upgrade `src/serve/http.zig`, `src/serve/main.zig`, and `src/serve/ui.html` to s
 ## Log
 
 - 2026-12-09 created (OPEN)
+- 2026-12-10 closed (CLOSED): Implemented `serveMultiClient` (`MultiClientHub`, ref-counted per-request `Channel`, non-blocking `/health` telemetry, immediate disconnect cancellation) in `src/serve/http.zig`, wired into `src/serve/main.zig`, added live `slots`/`KV`/`tok/s` header pills to `src/serve/ui.html`, and added `tools/bench_multiclient.py`. Verified live on RTX 3090 (`1M` ctx × `8` slots × `B=8` + MTP solo, `21,941 MiB <= 22 GiB`, `1935 MHz`, `56.9 °C`): `B=1` `157.5 tok/s`, `B=2` `222.7 tok/s`, `B=4` `321.0 tok/s`, `B=8` `413.2 tok/s` aggregate decode (`321.5 tok/s` wall incl. prefill), abrupt disconnect freed slot in `123.8 ms`, 0 leaks.
 
 ## Attachments

@@ -43,6 +43,8 @@ const dims = main_model.dims;
 const max_rows: u32 = main_model.limits.max_rows;
 const max_slots: u32 = main_model.limits.max_slots;
 const paged: bool = max_slots > 1;
+/// True when built with `-Dmax-slots > 1` (paged multi-client continuous batching enabled).
+pub const is_multi_client: bool = paged;
 const page_size: u32 = page_cache.page_size;
 const page_shift: u5 = std.math.log2_int(u32, page_size);
 const pools_per_page: u32 = page_size / dims.compress_ratio;

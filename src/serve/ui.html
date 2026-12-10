@@ -165,6 +165,9 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     <div class="pills">
       <span id="vram" class="pill" title="GPU VRAM">VRAM <strong>—</strong></span>
       <span id="ctx" class="pill" title="Context tokens">ctx <strong>0 / —</strong><span id="ctxBar" class="ctx-bar" style="width:0%"></span></span>
+      <span id="slots" class="pill" style="display:none" title="Active concurrent slots">slots <strong>0 / 8</strong></span>
+      <span id="kvpool" class="pill" style="display:none" title="Pooled KV cache tokens">KV <strong>0 / 1M</strong></span>
+      <span id="aggtps" class="pill" style="display:none" title="Aggregate decode speed across all active clients"><strong>0 tok/s</strong></span>
     </div>
   </div>
   <div class="hr">
@@ -355,23 +358,57 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
   const nearBot = () => { const m = $("messages"); return m.scrollHeight - m.scrollTop - m.clientHeight < 90; };
   const scrollBot = (f) => { const m = $("messages"); if (f || nearBot()) m.scrollTop = m.scrollHeight; };
 
+  const fmtTok = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(n % 1048576 ? 1 : 0)}M` : n >= 1024 ? `${(n / 1024).toFixed(1)}k` : `${n}`;
+
   function updateHeader() {
     const h = S.h, vr = h.vram_total_mib ? h.vram_used_mib / h.vram_total_mib : 0, cr = h.max_ctx ? S.ctx / h.max_ctx : 0;
     $("dot").className = "dot " + (h.ok ? "ok" : "err");
-    $("dot").title = h.ok ? `Connected${h.prefill_rows ? ` · prefill r=${h.prefill_rows}` : ""}` : "Offline";
+    $("dot").title = h.ok ? `Connected${h.prefill_rows ? ` · prefill r=${h.prefill_rows}` : ""}${h.max_slots > 1 ? ` · ${h.max_slots} slots` : ""}` : "Offline";
     $("model").textContent = h.ok ? (h.model || "neutrino") : "offline";
     $("vram").innerHTML = `VRAM <strong>${esc(fmtVram(h.vram_used_mib, h.vram_total_mib))}</strong>`;
     $("vram").className = pillCls(vr, .95, .88);
     $("ctx").innerHTML = `ctx <strong>${S.ctx} / ${h.max_ctx || "—"}</strong><span class="ctx-bar" style="width:${Math.min(100, Math.round(cr * 100))}%"></span>`;
     $("ctx").className = pillCls(cr, .9, .75);
+
+    const mc = h.ok && (h.max_slots || 1) > 1;
+    $("slots").style.display = mc ? "" : "none";
+    $("kvpool").style.display = mc ? "" : "none";
+    $("aggtps").style.display = mc ? "" : "none";
+    if (mc) {
+      const sr = h.max_slots ? h.active_slots / h.max_slots : 0;
+      const qTxt = h.queued_requests > 0 ? ` +${h.queued_requests}q` : "";
+      $("slots").innerHTML = `slots <strong>${h.active_slots} / ${h.max_slots}${qTxt}</strong>`;
+      $("slots").className = pillCls(sr, 1.0, .75);
+      const kr = h.kv_total_tokens ? h.kv_used_tokens / h.kv_total_tokens : 0;
+      $("kvpool").innerHTML = `KV <strong>${fmtTok(h.kv_used_tokens)} / ${fmtTok(h.kv_total_tokens)}</strong>`;
+      $("kvpool").title = `Pooled KV: ${h.kv_used_tokens} / ${h.kv_total_tokens} tok (${h.shared_prefix_pages || 0} cached CoW pages)`;
+      $("kvpool").className = pillCls(kr, .9, .75);
+      const tps = h.aggregate_decode_tps || 0;
+      $("aggtps").innerHTML = tps > 0 ? `<strong>${tps.toFixed(1)} tok/s</strong>` : `<strong>idle</strong>`;
+      $("aggtps").className = tps > 0 ? "pill ok" : "pill";
+    }
   }
 
   async function fetchHealth() {
-    if (S.busy) return;
+    if (S.busy && (S.h.max_slots || 1) <= 1) return;
     try {
       const r = await fetch("/health", { cache: "no-store" }); if (!r.ok) throw 0;
       const d = await r.json();
-      S.h = { ok: d.status === "ok", model: d.model, max_ctx: d.max_ctx || 0, prefill_rows: d.prefill_rows || 0, vram_used_mib: d.vram_used_mib || 0, vram_total_mib: d.vram_total_mib || 0 };
+      S.h = {
+        ok: d.status === "ok",
+        model: d.model,
+        max_ctx: d.max_ctx || 0,
+        prefill_rows: d.prefill_rows || 0,
+        vram_used_mib: d.vram_used_mib || 0,
+        vram_total_mib: d.vram_total_mib || 0,
+        active_slots: d.active_slots || 0,
+        max_slots: d.max_slots || 1,
+        queued_requests: d.queued_requests || 0,
+        kv_used_tokens: d.kv_used_tokens || 0,
+        kv_total_tokens: d.kv_total_tokens || 0,
+        shared_prefix_pages: d.shared_prefix_pages || 0,
+        aggregate_decode_tps: d.aggregate_decode_tps || 0,
+      };
     } catch { S.h.ok = false; }
     updateHeader();
   }
@@ -687,7 +724,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
   renderWelcome();
   updateComposer();
   fetchHealth();
-  setInterval(fetchHealth, 15000);
+  setInterval(fetchHealth, 2500);
 })();
 </script>
 </body>

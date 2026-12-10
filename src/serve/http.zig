@@ -11,6 +11,8 @@
 const std = @import("std");
 const tokenizer = @import("tokenizer");
 const session = @import("session.zig");
+const scheduler = @import("scheduler.zig");
+const page_cache = @import("page_cache.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -126,6 +128,526 @@ pub fn extractStopSequences(val: ?std.json.Value, out: *[max_stop_sequences][]co
     return out[0..count];
 }
 
+/// Live server telemetry returned by `GET /health`.
+pub const TelemetrySnapshot = struct {
+    max_ctx: u32,
+    prefill_rows: u32,
+    vram_used_mib: u64,
+    vram_total_mib: u64,
+    active_slots: u32 = 0,
+    max_slots: u32 = 1,
+    queued_requests: u32 = 0,
+    kv_used_tokens: u64 = 0,
+    kv_total_tokens: u64 = 0,
+    shared_prefix_pages: u32 = 0,
+    aggregate_decode_tps: f64 = 0.0,
+};
+
+const DeltaItem = struct {
+    kind: session.DeltaKind,
+    text: []u8,
+};
+
+/// Thread-safe, ref-counted per-request delta channel bridging an HTTP worker
+/// thread and the GPU `ContinuousScheduler` thread.
+const Channel = struct {
+    ref_count: std.atomic.Value(u32) = .init(2),
+    cancelled: std.atomic.Value(bool) = .init(false),
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    queue: std.ArrayListUnmanaged(DeltaItem) = .empty,
+    done: bool = false,
+    err: ?session.Error = null,
+    stats: session.GenerateStats = .{},
+
+    fn release(self: *Channel, gpa: Allocator) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            for (self.queue.items) |item| gpa.free(item.text);
+            self.queue.deinit(gpa);
+            gpa.destroy(self);
+        }
+    }
+
+    fn pushDelta(self: *Channel, gpa: Allocator, io: std.Io, kind: session.DeltaKind, text: []const u8) session.Error!void {
+        if (self.cancelled.load(.acquire)) return;
+        const copy = gpa.dupe(u8, text) catch return error.OutOfMemory;
+        self.mu.lockUncancelable(io);
+        self.queue.append(gpa, .{ .kind = kind, .text = copy }) catch {
+            self.mu.unlock(io);
+            gpa.free(copy);
+            return error.OutOfMemory;
+        };
+        self.cond.signal(io);
+        self.mu.unlock(io);
+    }
+
+    fn finish(self: *Channel, io: std.Io, stats: session.GenerateStats, err: ?session.Error) void {
+        self.mu.lockUncancelable(io);
+        self.stats = stats;
+        self.err = err;
+        self.done = true;
+        self.cond.signal(io);
+        self.mu.unlock(io);
+    }
+};
+
+const Submission = struct {
+    channel: *Channel,
+    prompt_ids: []u32,
+    opts: session.GenerateOptions,
+    owned_stops: [][]u8,
+
+    fn freeOwned(self: *Submission, gpa: Allocator) void {
+        gpa.free(self.prompt_ids);
+        for (self.owned_stops) |s| gpa.free(s);
+        if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
+    }
+};
+
+const ActiveEntry = struct {
+    sched_id: scheduler.RequestId,
+    channel: *Channel,
+    owned_stops: [][]u8,
+    hub: *MultiClientHub,
+
+    fn sink(self: *ActiveEntry) session.DeltaSink {
+        return .{ .ctx = self, .emitFn = onDelta };
+    }
+
+    fn onDelta(ctx: *anyopaque, kind: session.DeltaKind, text: []const u8) session.Error!void {
+        const self: *ActiveEntry = @ptrCast(@alignCast(ctx));
+        return self.channel.pushDelta(self.hub.gpa, self.hub.io, kind, text);
+    }
+
+    fn freeStops(self: *ActiveEntry, gpa: Allocator) void {
+        for (self.owned_stops) |s| gpa.free(s);
+        if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
+    }
+};
+
+/// Shared coordinator between the HTTP accept/worker threads and the GPU
+/// `ContinuousScheduler` thread.
+const MultiClientHub = struct {
+    gpa: Allocator,
+    io: std.Io,
+    sched: *scheduler.ContinuousScheduler,
+    config: Config,
+    req_seq: std.atomic.Value(u64) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    inbox: std.ArrayListUnmanaged(Submission) = .empty,
+
+    telemetry_mu: std.Io.Mutex = .init,
+    telemetry: TelemetrySnapshot,
+
+    fn init(gpa: Allocator, io: std.Io, sched: *scheduler.ContinuousScheduler, config: Config) MultiClientHub {
+        const ps = sched.poolStats();
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .sched = sched,
+            .config = config,
+            .telemetry = .{
+                .max_ctx = session.Qwen4Session.maxContext(),
+                .prefill_rows = session.Qwen4Session.prefillRows(),
+                .vram_used_mib = ps.vram_used_mib,
+                .vram_total_mib = ps.vram_total_mib,
+                .active_slots = ps.active_slots,
+                .max_slots = ps.max_slots,
+                .queued_requests = 0,
+                .kv_used_tokens = @as(u64, ps.used_pages) * page_cache.page_size,
+                .kv_total_tokens = @as(u64, ps.total_pages) * page_cache.page_size,
+                .shared_prefix_pages = ps.radix_cached_pages,
+                .aggregate_decode_tps = 0.0,
+            },
+        };
+    }
+
+    fn deinit(self: *MultiClientHub) void {
+        for (self.inbox.items) |*sub| {
+            sub.freeOwned(self.gpa);
+            sub.channel.release(self.gpa);
+        }
+        self.inbox.deinit(self.gpa);
+    }
+
+    fn snapshotTelemetry(self: *MultiClientHub) TelemetrySnapshot {
+        self.telemetry_mu.lockUncancelable(self.io);
+        defer self.telemetry_mu.unlock(self.io);
+        return self.telemetry;
+    }
+
+    fn updateTelemetry(self: *MultiClientHub, queued: u32, agg_tps: f64) void {
+        const ps = self.sched.poolStats();
+        self.telemetry_mu.lockUncancelable(self.io);
+        self.telemetry = .{
+            .max_ctx = session.Qwen4Session.maxContext(),
+            .prefill_rows = session.Qwen4Session.prefillRows(),
+            .vram_used_mib = ps.vram_used_mib,
+            .vram_total_mib = ps.vram_total_mib,
+            .active_slots = ps.active_slots,
+            .max_slots = ps.max_slots,
+            .queued_requests = queued,
+            .kv_used_tokens = @as(u64, ps.used_pages) * page_cache.page_size,
+            .kv_total_tokens = @as(u64, ps.total_pages) * page_cache.page_size,
+            .shared_prefix_pages = ps.radix_cached_pages,
+            .aggregate_decode_tps = agg_tps,
+        };
+        self.telemetry_mu.unlock(self.io);
+    }
+
+    fn generate(
+        self: *MultiClientHub,
+        prompt_ids: []const u32,
+        opts: session.GenerateOptions,
+        sink: ?session.DeltaSink,
+    ) session.Error!session.GenerateStats {
+        const ch = self.gpa.create(Channel) catch return error.OutOfMemory;
+        ch.* = .{};
+        defer ch.release(self.gpa);
+
+        const prompt_copy = self.gpa.dupe(u32, prompt_ids) catch {
+            ch.release(self.gpa);
+            return error.OutOfMemory;
+        };
+        var owned_stops: [][]u8 = &.{};
+        if (opts.stop_sequences.len > 0) {
+            owned_stops = self.gpa.alloc([]u8, opts.stop_sequences.len) catch {
+                self.gpa.free(prompt_copy);
+                ch.release(self.gpa);
+                return error.OutOfMemory;
+            };
+            @memset(owned_stops, &.{});
+            for (opts.stop_sequences, 0..) |s, i| {
+                owned_stops[i] = self.gpa.dupe(u8, s) catch {
+                    for (owned_stops[0..i]) |prev| self.gpa.free(prev);
+                    self.gpa.free(owned_stops);
+                    self.gpa.free(prompt_copy);
+                    ch.release(self.gpa);
+                    return error.OutOfMemory;
+                };
+            }
+        }
+
+        var owned_opts = opts;
+        owned_opts.stop_sequences = owned_stops;
+
+        self.mu.lockUncancelable(self.io);
+        self.inbox.append(self.gpa, .{
+            .channel = ch,
+            .prompt_ids = prompt_copy,
+            .opts = owned_opts,
+            .owned_stops = owned_stops,
+        }) catch {
+            self.mu.unlock(self.io);
+            for (owned_stops) |s| self.gpa.free(s);
+            if (owned_stops.len > 0) self.gpa.free(owned_stops);
+            self.gpa.free(prompt_copy);
+            ch.release(self.gpa);
+            return error.OutOfMemory;
+        };
+        self.cond.signal(self.io);
+        self.mu.unlock(self.io);
+
+        // Stream deltas to the HTTP client as soon as each GPU step emits them.
+        var local_batch: std.ArrayListUnmanaged(DeltaItem) = .empty;
+        defer {
+            for (local_batch.items) |item| {
+                if (item.text.len > 0) self.gpa.free(item.text);
+            }
+            local_batch.deinit(self.gpa);
+        }
+
+        while (true) {
+            ch.mu.lockUncancelable(self.io);
+            while (ch.queue.items.len == 0 and !ch.done) {
+                ch.cond.waitUncancelable(self.io, &ch.mu);
+            }
+            const is_done = ch.done;
+            const final_err = ch.err;
+            const final_stats = ch.stats;
+            // Swap queued items into our thread-local batch so we never hold `ch.mu` during TCP I/O.
+            const tmp = local_batch;
+            local_batch = ch.queue;
+            ch.queue = tmp;
+            ch.queue.clearRetainingCapacity();
+            ch.mu.unlock(self.io);
+
+            for (local_batch.items) |*item| {
+                const text = item.text;
+                item.text = &.{};
+                defer self.gpa.free(text);
+                if (sink) |s| {
+                    s.emit(item.kind, text) catch |err| {
+                        // Client disconnected (`BrokenPipe` / `CallbackFailed`): cancel immediately.
+                        ch.cancelled.store(true, .release);
+                        self.mu.lockUncancelable(self.io);
+                        self.cond.signal(self.io);
+                        self.mu.unlock(self.io);
+                        return err;
+                    };
+                }
+            }
+            local_batch.clearRetainingCapacity();
+
+            if (is_done) {
+                if (final_err) |e| return e;
+                return final_stats;
+            }
+        }
+    }
+
+    fn runSchedulerLoop(self: *MultiClientHub) void {
+        var active: std.ArrayListUnmanaged(*ActiveEntry) = .empty;
+        defer {
+            for (active.items) |entry| {
+                self.sched.cancel(entry.sched_id);
+                self.sched.reapFinished(entry.sched_id);
+                entry.channel.finish(self.io, .{}, error.CallbackFailed);
+                entry.freeStops(self.gpa);
+                entry.channel.release(self.gpa);
+                self.gpa.destroy(entry);
+            }
+            active.deinit(self.gpa);
+        }
+
+        var local_inbox: std.ArrayListUnmanaged(Submission) = .empty;
+        defer local_inbox.deinit(self.gpa);
+
+        var ema_decode_tps: f64 = 0.0;
+        var idle_steps: u32 = 0;
+
+        while (!self.stopping.load(.acquire)) {
+            // 1. Drain newly submitted requests (blocking only when idle).
+            self.mu.lockUncancelable(self.io);
+            while (self.inbox.items.len == 0 and !self.sched.hasPending() and !self.stopping.load(.acquire)) {
+                self.cond.waitUncancelable(self.io, &self.mu);
+            }
+            const swapped = local_inbox;
+            local_inbox = self.inbox;
+            self.inbox = swapped;
+            self.inbox.clearRetainingCapacity();
+            self.mu.unlock(self.io);
+
+            for (local_inbox.items) |*sub| {
+                if (sub.channel.cancelled.load(.acquire)) {
+                    sub.freeOwned(self.gpa);
+                    sub.channel.finish(self.io, .{}, error.CallbackFailed);
+                    sub.channel.release(self.gpa);
+                    continue;
+                }
+                const entry = self.gpa.create(ActiveEntry) catch {
+                    sub.freeOwned(self.gpa);
+                    sub.channel.finish(self.io, .{}, error.OutOfMemory);
+                    sub.channel.release(self.gpa);
+                    continue;
+                };
+                entry.* = .{
+                    .sched_id = 0,
+                    .channel = sub.channel,
+                    .owned_stops = sub.owned_stops,
+                    .hub = self,
+                };
+                const sched_id = self.sched.submit(sub.prompt_ids, sub.opts, entry.sink()) catch |err| {
+                    const mapped: session.Error = switch (err) {
+                        error.EmptyPrompt => error.EmptyPrompt,
+                        error.ContextExceeded => error.ContextExceeded,
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.CallbackFailed,
+                    };
+                    self.gpa.free(sub.prompt_ids);
+                    entry.freeStops(self.gpa);
+                    entry.channel.finish(self.io, .{}, mapped);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    continue;
+                };
+                self.gpa.free(sub.prompt_ids);
+                entry.sched_id = sched_id;
+                active.append(self.gpa, entry) catch {
+                    self.sched.cancel(sched_id);
+                    self.sched.reapFinished(sched_id);
+                    entry.freeStops(self.gpa);
+                    entry.channel.finish(self.io, .{}, error.OutOfMemory);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    continue;
+                };
+            }
+            local_inbox.clearRetainingCapacity();
+
+            // 2. Cancel any disconnected clients immediately before the next GPU step.
+            var ai: usize = 0;
+            while (ai < active.items.len) {
+                const entry = active.items[ai];
+                if (entry.channel.cancelled.load(.acquire)) {
+                    self.sched.cancel(entry.sched_id);
+                    self.sched.reapFinished(entry.sched_id);
+                    entry.channel.finish(self.io, .{}, error.CallbackFailed);
+                    entry.freeStops(self.gpa);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    _ = active.swapRemove(ai);
+                } else {
+                    ai += 1;
+                }
+            }
+
+            if (!self.sched.hasPending()) {
+                ema_decode_tps = 0.0;
+                self.updateTelemetry(0, 0.0);
+                continue;
+            }
+
+            // 3. Run 1 iteration of the continuous batching scheduler.
+            const t_step = std.Io.Timestamp.now(self.io, .awake);
+            const summary = self.sched.step() catch |err| {
+                std.log.err("scheduler step failed: {t}", .{err});
+                // Fail all active requests cleanly and continue serving.
+                for (active.items) |entry| {
+                    self.sched.cancel(entry.sched_id);
+                    self.sched.reapFinished(entry.sched_id);
+                    entry.channel.finish(self.io, .{}, error.CallbackFailed);
+                    entry.freeStops(self.gpa);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                }
+                active.clearRetainingCapacity();
+                ema_decode_tps = 0.0;
+                self.updateTelemetry(0, 0.0);
+                continue;
+            };
+            const step_ns: u64 = @intCast(@max(@as(i96, 1), t_step.untilNow(self.io, .awake).toNanoseconds()));
+            if (summary.decoded_tokens > 0) {
+                const inst_tps = @as(f64, @floatFromInt(summary.decoded_tokens)) / (@as(f64, @floatFromInt(step_ns)) / 1e9);
+                ema_decode_tps = if (ema_decode_tps == 0.0) inst_tps else (0.75 * ema_decode_tps + 0.25 * inst_tps);
+                idle_steps = 0;
+            } else {
+                idle_steps += 1;
+                if (idle_steps > 4) ema_decode_tps = 0.0;
+            }
+
+            // 4. Signal any finished/cancelled channels and reap their scheduler entries.
+            ai = 0;
+            while (ai < active.items.len) {
+                const entry = active.items[ai];
+                const info = self.sched.requestInfo(entry.sched_id);
+                if (info == null or info.?.status == .finished or info.?.status == .cancelled) {
+                    const stats = if (info) |inf| inf.stats else session.GenerateStats{};
+                    self.sched.reapFinished(entry.sched_id);
+                    entry.channel.finish(self.io, stats, null);
+                    entry.freeStops(self.gpa);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    _ = active.swapRemove(ai);
+                } else {
+                    ai += 1;
+                }
+            }
+
+            self.updateTelemetry(summary.queued + summary.swapped, ema_decode_tps);
+        }
+    }
+};
+
+const Backend = union(enum) {
+    solo: *session.Qwen4Session,
+    multi: *MultiClientHub,
+
+    fn tok(self: Backend) *const tokenizer.Tokenizer {
+        return switch (self) {
+            .solo => |s| &s.tok,
+            .multi => |h| &h.sched.tok,
+        };
+    }
+
+    fn telemetry(self: Backend) TelemetrySnapshot {
+        return switch (self) {
+            .solo => |s| .{
+                .max_ctx = session.Qwen4Session.maxContext(),
+                .prefill_rows = session.Qwen4Session.prefillRows(),
+                .vram_used_mib = s.vram_used_mib,
+                .vram_total_mib = s.vram_total_mib,
+                .active_slots = 0,
+                .max_slots = 1,
+                .queued_requests = 0,
+                .kv_used_tokens = s.live_tokens.items.len,
+                .kv_total_tokens = session.Qwen4Session.maxContext(),
+                .shared_prefix_pages = 0,
+                .aggregate_decode_tps = 0.0,
+            },
+            .multi => |h| h.snapshotTelemetry(),
+        };
+    }
+
+    fn generate(
+        self: Backend,
+        prompt_ids: []const u32,
+        opts: session.GenerateOptions,
+        sink: ?session.DeltaSink,
+    ) session.Error!session.GenerateStats {
+        return switch (self) {
+            .solo => |s| s.generate(prompt_ids, opts, sink),
+            .multi => |h| h.generate(prompt_ids, opts, sink),
+        };
+    }
+};
+
+/// Starts the concurrent multi-client HTTP/1.1 + SSE server backed by
+/// `ContinuousScheduler`. Runs the GPU scheduler loop on the calling thread
+/// (preserving CUDA context affinity) while spawning a TCP accept thread and
+/// one worker thread per client connection.
+pub fn serveMultiClient(
+    gpa: Allocator,
+    io: std.Io,
+    sched: *scheduler.ContinuousScheduler,
+    config: Config,
+) Error!void {
+    const addr = std.Io.net.IpAddress.parse(config.host, config.port) catch return error.InvalidAddress;
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var hub = MultiClientHub.init(gpa, io, sched, config);
+    defer hub.deinit();
+
+    const ps = sched.poolStats();
+    std.debug.print(
+        "neutrino-serve (multi-client) listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, vram={d}/{d} MiB)\n",
+        .{ config.host, config.port, model_id, session.Qwen4Session.maxContext(), ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
+    );
+
+    const accept_thread = std.Thread.spawn(.{}, acceptLoop, .{ &hub, &listener }) catch return error.OutOfMemory;
+    defer {
+        hub.stopping.store(true, .release);
+        accept_thread.detach();
+    }
+
+    // Run GPU scheduler on the main thread (owns the CUDA context).
+    hub.runSchedulerLoop();
+}
+
+fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
+    while (!hub.stopping.load(.acquire)) {
+        const stream = listener.accept(hub.io) catch |err| {
+            std.log.err("accept failed: {t}", .{err});
+            continue;
+        };
+        const worker = std.Thread.spawn(.{}, handleMultiConnection, .{ hub, stream }) catch |err| {
+            std.log.err("worker spawn failed: {t}", .{err});
+            stream.close(hub.io);
+            continue;
+        };
+        worker.detach();
+    }
+}
+
+fn handleMultiConnection(hub: *MultiClientHub, stream: std.Io.net.Stream) void {
+    defer stream.close(hub.io);
+    handleConnection(hub.gpa, hub.io, .{ .multi = hub }, hub.config, stream, &hub.req_seq);
+}
+
 /// Starts the blocking HTTP/1.1 server loop and serves requests sequentially
 /// against `sess`.
 pub fn serve(
@@ -143,24 +665,24 @@ pub fn serve(
         .{ config.host, config.port, model_id, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
     );
 
-    var req_seq: u64 = 0;
+    var req_seq: std.atomic.Value(u64) = .init(0);
     while (true) {
         const stream = listener.accept(io) catch |err| {
             std.log.err("accept failed: {t}", .{err});
             continue;
         };
         defer stream.close(io);
-        handleConnection(gpa, io, sess, config, stream, &req_seq);
+        handleConnection(gpa, io, .{ .solo = sess }, config, stream, &req_seq);
     }
 }
 
 fn handleConnection(
     gpa: Allocator,
     io: std.Io,
-    sess: *session.Qwen4Session,
+    backend: Backend,
     config: Config,
     stream: std.Io.net.Stream,
-    req_seq: *u64,
+    req_seq: *std.atomic.Value(u64),
 ) void {
     var read_buf: [16384]u8 = undefined;
     var write_buf: [16384]u8 = undefined;
@@ -185,9 +707,9 @@ fn handleConnection(
         const full_target = target_buf[0..target_len];
         const path = if (std.mem.findScalar(u8, full_target, '?')) |q| full_target[0..q] else full_target;
 
-        req_seq.* += 1;
-        dispatchRequest(gpa, io, sess, config, &req, method, path, req_seq.*) catch |err| {
-            std.log.err("request #{d} {s} {s} failed: {t}", .{ req_seq.*, @tagName(method), path, err });
+        const req_id = req_seq.fetchAdd(1, .monotonic) + 1;
+        dispatchRequest(gpa, io, backend, config, &req, method, path, req_id) catch |err| {
+            std.log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
     }
@@ -196,7 +718,7 @@ fn handleConnection(
 fn dispatchRequest(
     gpa: Allocator,
     io: std.Io,
-    sess: *session.Qwen4Session,
+    backend: Backend,
     config: Config,
     req: *std.http.Server.Request,
     method: std.http.Method,
@@ -214,11 +736,29 @@ fn dispatchRequest(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
-        var buf: [320]u8 = undefined;
+        const t = backend.telemetry();
+        var buf: [640]u8 = undefined;
         const body = std.fmt.bufPrint(
             &buf,
-            "{{\"status\":\"ok\",\"model\":\"{s}\",\"max_ctx\":{d},\"prefill_rows\":{d},\"vram_used_mib\":{d},\"vram_total_mib\":{d}}}\n",
-            .{ model_id, session.Qwen4Session.maxContext(), session.Qwen4Session.prefillRows(), sess.vram_used_mib, sess.vram_total_mib },
+            "{{\"status\":\"ok\",\"model\":\"{s}\",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
+                "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
+                "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
+                "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
+                "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}}}\n",
+            .{
+                model_id,
+                t.max_ctx,
+                t.prefill_rows,
+                t.vram_used_mib,
+                t.vram_total_mib,
+                t.active_slots,
+                t.max_slots,
+                t.queued_requests,
+                t.kv_used_tokens,
+                t.kv_total_tokens,
+                t.shared_prefix_pages,
+                t.aggregate_decode_tps,
+            },
         ) catch "{\"status\":\"ok\"}\n";
         try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
         return;
@@ -236,12 +776,12 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        try handleChatCompletions(gpa, io, sess, config, req, req_id);
+        try handleChatCompletions(gpa, io, backend, config, req, req_id);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try handleCompletions(gpa, io, sess, req, req_id);
+        try handleCompletions(gpa, io, backend, req, req_id);
         return;
     }
 
@@ -281,7 +821,7 @@ fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.ReasoningE
 fn handleChatCompletions(
     gpa: Allocator,
     io: std.Io,
-    sess: *session.Qwen4Session,
+    backend: Backend,
     config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
@@ -314,7 +854,7 @@ fn handleChatCompletions(
     }
 
     const effort = resolveReasoningEffort(payload, config.default_reasoning_effort);
-    const prompt_ids = sess.tok.encodeChat(gpa, msgs, .{
+    const prompt_ids = backend.tok().encodeChat(gpa, msgs, .{
         .reasoning_effort = effort,
         .add_generation_prompt = true,
     }) catch {
@@ -360,7 +900,7 @@ fn handleChatCompletions(
         // Emit initial role chunk per OpenAI streaming spec.
         sse_ctx.writeRoleHeader() catch return;
 
-        const stats = sess.generate(prompt_ids, gen_opts, .{
+        const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &sse_ctx,
             .emitFn = SseChatContext.onDelta,
         }) catch |err| {
@@ -375,7 +915,7 @@ fn handleChatCompletions(
         var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
 
-        const stats = sess.generate(prompt_ids, gen_opts, .{
+        const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &acc,
             .emitFn = CollectContext.onDelta,
         }) catch |err| {
@@ -399,7 +939,7 @@ fn handleChatCompletions(
 fn handleCompletions(
     gpa: Allocator,
     io: std.Io,
-    sess: *session.Qwen4Session,
+    backend: Backend,
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
@@ -415,7 +955,7 @@ fn handleCompletions(
     defer parsed.deinit();
     const payload = parsed.value;
 
-    const prompt_ids = sess.tok.encode(gpa, payload.prompt, true) catch {
+    const prompt_ids = backend.tok().encode(gpa, payload.prompt, true) catch {
         try respondError(req, .bad_request, "failed to tokenize prompt");
         return;
     };
@@ -459,7 +999,7 @@ fn handleCompletions(
         };
         defer sse_ctx.scratch.deinit(gpa);
 
-        const stats = sess.generate(prompt_ids, gen_opts, .{
+        const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &sse_ctx,
             .emitFn = SseCompletionContext.onDelta,
         }) catch |err| {
@@ -474,7 +1014,7 @@ fn handleCompletions(
         var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
 
-        const stats = sess.generate(prompt_ids, gen_opts, .{
+        const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &acc,
             .emitFn = CollectContext.onDelta,
         }) catch |err| {

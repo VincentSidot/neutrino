@@ -361,9 +361,29 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       `192`-tok CoW prefix hits across 6 concurrent clients, and `2060`-tok
       sparse QSA interleaved prefill), **2/2 sampled 100 % deterministic**, and
       **0 slot/page leaks** (`16,384/16,384` pages returned).
-  - Next for Qwen4: **`lot8-multiclient`** (`#27`–`#28`: concurrent multi-stream
-    HTTP/SSE server + UI telemetry, and Free Agent Fork / 100 % exact branch merge API),
-    plus optional `#22` (elastic VRAM / MoE expert offloading) and `#12` (R&D edit repair).
+  - **Concurrent Multi-Stream HTTP/SSE Server + Live UI Telemetry (`lot8-multiclient`, `#27`, 2026-12-10)**:
+    - Upgraded `src/serve/http.zig` (`serveMultiClient`, `MultiClientHub`,
+      ref-counted per-request `Channel` with non-blocking TCP I/O and immediate
+      disconnect cancellation) and `src/serve/main.zig` (automatically selects
+      `ContinuousScheduler` + `serveMultiClient` when built with `-Dmax-slots > 1`,
+      keeping solo `-Dmax-slots=1` intact).
+    - Extended `GET /health` with live multi-client telemetry (`active_slots`,
+      `max_slots`, `queued_requests`, `kv_used_tokens`, `kv_total_tokens`,
+      `shared_prefix_pages`, `aggregate_decode_tps`) and added live header pills
+      (`slots B/8`, pooled `KV`, live `tok/s`) to `src/serve/ui.html`.
+    - Live-benchmarked end-to-end over HTTP/SSE (`tools/bench_multiclient.py`,
+      `max_tokens = 128`, `1M` ctx × `8` slots × `B = 8` + MTP solo, SM `1935 MHz`,
+      `56.9 °C`, peak VRAM **`21,941 MiB = 21.43 GiB <= 22 GiB`**):
+      - `B = 1` (dynamic solo MTP): `157.5 tok/s` decode (`139.2` client wall)
+      - `B = 2`: `222.7 tok/s` decode (`181.1` wall, `2/8` slots)
+      - `B = 4`: `321.0 tok/s` decode (`253.3` wall, `4/8` slots)
+      - **`B = 8`**: **`413.2 tok/s` aggregate decode** (`321.5` wall incl. prefill,
+        `8/8` slots, `58.9 tok/s` per client)
+      - Abrupt TCP disconnect cleanup: `active_slots = 0` in **`123.8 ms`**, zero
+        dropped tokens, zero leaks.
+  - Next for Qwen4: **`lot8-multiclient`** (`#28`: Free Agent Fork & 100 % exact
+    branch merge API), plus optional `#22` (elastic VRAM / MoE expert offloading)
+    and `#12` (R&D edit repair).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

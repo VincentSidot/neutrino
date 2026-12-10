@@ -17,7 +17,7 @@ const Error = error{
     InvalidPort,
     InvalidPleMode,
     InvalidReasoningEffort,
-} || serve.session.Error || serve.http.Error;
+} || serve.session.Error || serve.scheduler.Error || serve.http.Error;
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
@@ -67,22 +67,37 @@ pub fn main(init: std.process.Init) Error!void {
         }
     }
 
-    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={})...\n", .{
-        model_path, @tagName(ple_mode), enable_mtp,
+    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, multi_client={})...\n", .{
+        model_path, @tagName(ple_mode), enable_mtp, serve.scheduler.is_multi_client,
     });
 
-    var sess = try serve.session.Qwen4Session.init(gpa, io, .{
-        .model_path = model_path,
-        .ple_mode = ple_mode,
-        .enable_mtp = enable_mtp,
-    }, main_images, mtp_images, prefill_images);
-    defer sess.deinit();
+    if (comptime serve.scheduler.is_multi_client) {
+        var sched = try serve.scheduler.ContinuousScheduler.init(gpa, io, .{
+            .model_path = model_path,
+            .ple_mode = ple_mode,
+            .enable_mtp = enable_mtp,
+        }, main_images, mtp_images, prefill_images);
+        defer sched.deinit();
 
-    try serve.http.serve(gpa, io, &sess, .{
-        .host = host,
-        .port = port,
-        .default_reasoning_effort = reasoning_effort,
-    });
+        try serve.http.serveMultiClient(gpa, io, &sched, .{
+            .host = host,
+            .port = port,
+            .default_reasoning_effort = reasoning_effort,
+        });
+    } else {
+        var sess = try serve.session.Qwen4Session.init(gpa, io, .{
+            .model_path = model_path,
+            .ple_mode = ple_mode,
+            .enable_mtp = enable_mtp,
+        }, main_images, mtp_images, prefill_images);
+        defer sess.deinit();
+
+        try serve.http.serve(gpa, io, &sess, .{
+            .host = host,
+            .port = port,
+            .default_reasoning_effort = reasoning_effort,
+        });
+    }
 }
 
 fn parsePleMode(s: []const u8) ?weights.ple.Mode {

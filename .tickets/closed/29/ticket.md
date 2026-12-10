@@ -1,12 +1,13 @@
 ---
 id: 29
 title: Proactive VRAM Auto-Guard (--auto-vram) & Deterministic CLI Wrapper (neutrino-vram)
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot9-elastic
 depends_on: [22]
 created: 2026-12-10
+closed: 2026-12-10
 ---
 
 ## Description
@@ -32,3 +33,4 @@ Build the two practical Linux/NVIDIA VRAM-sharing UX layers on top of `#22` (`PO
 ## Log
 
 - 2026-12-10 created (OPEN, depends on #22)
+- 2026-12-10 closed (CLOSED): Implemented `--auto-vram` proactive Auto-Guard (200 ms watchdog + GPU-thread shrink/grow), `--vram-budget`/`--vram-policy`, live `/health` elastic telemetry, interactive Web UI VRAM slider + presets (`src/serve/ui.html`), `LayerConfig.elastic_vram` for MTP coexistence, and deterministic CLI wrapper `tools/neutrino-vram`. Live-verified on RTX 3090: `neutrino-vram 8G` freed `8 GiB` in `77.6 ms` + 6 GiB sidecar CUDA alloc OK + restored in `33.9 ms`; `--auto-vram` shrank `87.5% -> 74.4%` in `26.6 ms` on external 2.5 GiB CUDA allocation.

@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Deterministic VRAM wrapper for sharing a GPU with neutrino-serve (#29).
+
+Usage:
+    tools/neutrino-vram [--url http://127.0.0.1:8081] <free_size> <command...>
+
+Examples:
+    tools/neutrino-vram 8G python3 run_whisper.py
+    tools/neutrino-vram 12G flux --prompt "a neon city"
+
+What it does:
+  1. Queries `GET /v1/vram/budget` to record the current elastic MoE VRAM budget.
+  2. Calls `POST /v1/vram/budget` with `{"free_mib": <N>}` (~50 ms) so the
+     requested VRAM is guaranteed free BEFORE `<command>` allocates anything.
+  3. Runs `<command...>`, forwarding signals and exit code.
+  4. On exit (including Ctrl-C / SIGTERM), restores the previous VRAM budget
+     so `neutrino-serve` re-hydrates in the background (`copy_stream`).
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+
+def parse_size_mib(raw: str) -> int:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([gGmM](?:[iI]?[bB])?)?", raw.strip())
+    if not m:
+        raise ValueError(f"invalid size '{raw}' (expected e.g. 4G, 8G, 8192M)")
+    val = float(m.group(1))
+    unit = (m.group(2) or "m").lower()
+    if unit.startswith("g"):
+        return int(round(val * 1024))
+    return int(round(val))
+
+
+def http_json(url: str, payload: dict | None = None) -> dict:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def usage() -> int:
+    print(
+        "usage: neutrino-vram [--url http://127.0.0.1:8081] <free_size> <command...>\n"
+        "example: neutrino-vram 8G python3 whisper_app.py",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    base_url = os.environ.get("NEUTRINO_URL", "http://127.0.0.1:8081").rstrip("/")
+    while args and args[0] in ("--url", "-u", "--help", "-h"):
+        if args[0] in ("--help", "-h"):
+            return usage()
+        if len(args) < 2:
+            return usage()
+        base_url = args[1].rstrip("/")
+        args = args[2:]
+
+    if len(args) < 2:
+        return usage()
+
+    try:
+        free_mib = parse_size_mib(args[0])
+    except ValueError as e:
+        print(f"neutrino-vram: {e}", file=sys.stderr)
+        return 2
+    cmd = args[1:]
+
+    budget_url = f"{base_url}/v1/vram/budget"
+    prev_moe_mib = None
+    try:
+        cur = http_json(budget_url)
+        if not cur.get("enabled", False):
+            print("neutrino-vram: server does not have elastic VRAM enabled (-Delastic-vram=true)", file=sys.stderr)
+            return 1
+        prev_moe_mib = int(cur.get("vram_moe_mib", 16640))
+        res = http_json(budget_url, {"free_mib": free_mib})
+        print(
+            f"[neutrino-vram] freed {free_mib} MiB -> moe={res['actual_moe_mib']} MiB "
+            f"({res['allocated_slabs']}/160 slabs) in {res['elapsed_ms']:.1f} ms",
+            file=sys.stderr,
+        )
+    except urllib.error.URLError as e:
+        print(f"neutrino-vram: cannot reach {budget_url}: {e}", file=sys.stderr)
+        return 1
+
+    proc = subprocess.Popen(cmd)
+
+    def forward_sig(signum, _frame):
+        if proc.poll() is None:
+            proc.send_signal(signum)
+
+    signal.signal(signal.SIGINT, forward_sig)
+    signal.signal(signal.SIGTERM, forward_sig)
+
+    try:
+        rc = proc.wait()
+    finally:
+        if prev_moe_mib is not None:
+            try:
+                restored = http_json(budget_url, {"moe_vram_mib": prev_moe_mib, "sync_hydrate": False})
+                print(
+                    f"[neutrino-vram] restored moe={restored['actual_moe_mib']} MiB "
+                    f"({restored['allocated_slabs']}/160 slabs, async hydrate) in {restored['elapsed_ms']:.1f} ms",
+                    file=sys.stderr,
+                )
+            except Exception as e:
+                print(f"[neutrino-vram] warning: failed to restore budget: {e}", file=sys.stderr)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1629,7 +1629,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return (phys_page << pool_page_shift) | (pool_idx & pool_page_mask);
         }
 
-        const elastic_vram: bool = desc.elastic_vram;
+        const elastic_vram: bool = cfg.elastic_vram;
 
         inline fn expertRow(
             b: anytype,

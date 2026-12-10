@@ -9,6 +9,7 @@
 //! - `OPTIONS *` — CORS preflight for browser / OpenWebUI clients.
 
 const std = @import("std");
+const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
 const session = @import("session.zig");
 const scheduler = @import("scheduler.zig");
@@ -37,6 +38,14 @@ pub const Config = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 8081,
     default_reasoning_effort: tokenizer.ReasoningEffort = .high,
+    /// Enable proactive VRAM Auto-Guard (`--auto-vram`, `#29`): monitors card
+    /// VRAM every 200 ms, shrinks elastic MoE slabs above `vram_high_water_mib`,
+    /// and progressively re-expands below `vram_low_water_mib`.
+    auto_vram: bool = false,
+    vram_high_water_mib: u64 = 21_500,
+    vram_low_water_mib: u64 = 18_500,
+    vram_step_mib: u64 = 2_080,
+    vram_grow_cooldown_ms: u64 = 5_000,
 };
 
 const cors_headers = [_]std.http.Header{
@@ -172,6 +181,12 @@ pub const TelemetrySnapshot = struct {
     kv_total_tokens: u64 = 0,
     shared_prefix_pages: u32 = 0,
     aggregate_decode_tps: f64 = 0.0,
+    elastic_enabled: bool = false,
+    auto_vram: bool = false,
+    moe_vram_mib: u64 = 0,
+    moe_resident_pct: f64 = 100.0,
+    moe_hit_rate: f64 = 1.0,
+    moe_policy: elastic_moe.Policy = .auto,
 };
 
 const DeltaItem = struct {
@@ -303,6 +318,8 @@ const MultiClientHub = struct {
     config: Config,
     req_seq: std.atomic.Value(u64) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
+    auto_vram_tick_pending: std.atomic.Value(bool) = .init(false),
+    low_water_since: ?std.Io.Timestamp = null,
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -371,6 +388,7 @@ const MultiClientHub = struct {
 
     fn updateTelemetry(self: *MultiClientHub, queued: u32, agg_tps: f64) void {
         const ps = self.sched.poolStats();
+        const es = self.sched.elasticStats();
         self.telemetry_mu.lockUncancelable(self.io);
         self.telemetry = .{
             .max_ctx = session.Qwen4Session.maxContext(),
@@ -384,8 +402,74 @@ const MultiClientHub = struct {
             .kv_total_tokens = @as(u64, ps.total_pages) * page_cache.page_size,
             .shared_prefix_pages = ps.radix_cached_pages,
             .aggregate_decode_tps = agg_tps,
+            .elastic_enabled = es != null,
+            .auto_vram = self.config.auto_vram and es != null,
+            .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
+            .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
+            .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
+            .moe_policy = if (es) |s| s.active_policy else .auto,
         };
         self.telemetry_mu.unlock(self.io);
+    }
+
+    fn handleAutoVramTick(self: *MultiClientHub, ema_decode_tps: f64) void {
+        const es = self.sched.elasticStats() orelse return;
+        const mi = cuda.memInfo() catch return;
+        const card_used_mib = mi.used() >> 20;
+        self.sched.vram_used_mib = card_used_mib;
+        self.sched.vram_total_mib = mi.total >> 20;
+
+        const target_ceiling = if (self.config.vram_high_water_mib > 1024)
+            self.config.vram_high_water_mib - 1024
+        else
+            self.config.vram_high_water_mib;
+
+        if (card_used_mib > self.config.vram_high_water_mib and es.allocated_slabs > 0) {
+            // Pressure detected: shrink immediately by at least `vram_step_mib` (or excess + 1 GiB headroom).
+            const excess = card_used_mib - target_ceiling;
+            const drop = @max(excess, self.config.vram_step_mib);
+            const next_mib = if (drop >= es.vram_moe_mib) 0 else es.vram_moe_mib - drop;
+            if (self.sched.setVramBudget(next_mib, null, false)) |br| {
+                std.debug.print(
+                    "[auto-vram] shrink: card={d} MiB -> moe={d} MiB ({d}/160 slabs) in {d:.1} ms\n",
+                    .{ card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
+                );
+            } else |err| {
+                std.log.warn("auto-vram shrink failed: {t}", .{err});
+            }
+            self.low_water_since = null;
+            self.updateTelemetry(0, ema_decode_tps);
+            return;
+        }
+
+        if (card_used_mib < self.config.vram_low_water_mib and es.allocated_slabs < es.max_slabs) {
+            const now = std.Io.Timestamp.now(self.io, .awake);
+            if (self.low_water_since) |since| {
+                const elapsed_ms: u64 = @intCast(@divTrunc(@max(@as(i96, 0), since.untilNow(self.io, .awake).toNanoseconds()), std.time.ns_per_ms));
+                if (elapsed_ms >= self.config.vram_grow_cooldown_ms) {
+                    const headroom = if (target_ceiling > card_used_mib) target_ceiling - card_used_mib else 0;
+                    const add = @min(headroom, self.config.vram_step_mib);
+                    if (add >= (elastic_moe.slab_bytes >> 20)) {
+                        const next_mib = es.vram_moe_mib + add;
+                        if (self.sched.setVramBudget(next_mib, null, false)) |br| {
+                            std.debug.print(
+                                "[auto-vram] grow: card={d} MiB -> moe={d} MiB ({d}/160 slabs, async hydrate) in {d:.1} ms\n",
+                                .{ card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
+                            );
+                        } else |err| {
+                            std.log.warn("auto-vram grow failed: {t}", .{err});
+                        }
+                        self.low_water_since = now;
+                        self.updateTelemetry(0, ema_decode_tps);
+                    }
+                }
+            } else {
+                self.low_water_since = now;
+            }
+        } else {
+            self.low_water_since = null;
+        }
+        self.updateTelemetry(0, ema_decode_tps);
     }
 
     fn generate(
@@ -516,7 +600,12 @@ const MultiClientHub = struct {
         while (!self.stopping.load(.acquire)) {
             // 1. Drain newly submitted requests and control RPCs (blocking only when idle).
             self.mu.lockUncancelable(self.io);
-            while (self.inbox.items.len == 0 and self.control_inbox.items.len == 0 and !self.sched.hasPending() and !self.stopping.load(.acquire)) {
+            while (self.inbox.items.len == 0 and
+                self.control_inbox.items.len == 0 and
+                !self.auto_vram_tick_pending.load(.acquire) and
+                !self.sched.hasPending() and
+                !self.stopping.load(.acquire))
+            {
                 self.cond.waitUncancelable(self.io, &self.mu);
             }
             const swapped = local_inbox;
@@ -529,6 +618,11 @@ const MultiClientHub = struct {
             self.control_inbox = swapped_ctrl;
             self.control_inbox.clearRetainingCapacity();
             self.mu.unlock(self.io);
+
+            // 1a. Run proactive Auto-Guard VRAM check if signaled by the watchdog thread.
+            if (self.auto_vram_tick_pending.swap(false, .acq_rel)) {
+                self.handleAutoVramTick(ema_decode_tps);
+            }
 
             // 1a. Execute any pending session control RPCs (`create`/`fork`/`merge`/`delete`/`list`).
             for (local_ctrl.items) |ctrl| {
@@ -748,8 +842,28 @@ pub fn serveMultiClient(
         accept_thread.detach();
     }
 
+    if (config.auto_vram and sched.elasticStats() != null) {
+        std.debug.print(
+            "auto-vram guard enabled (high={d} MiB, low={d} MiB, step={d} MiB, cooldown={d} ms)\n",
+            .{ config.vram_high_water_mib, config.vram_low_water_mib, config.vram_step_mib, config.vram_grow_cooldown_ms },
+        );
+        const guard_thread = std.Thread.spawn(.{}, autoVramWatchdogLoop, .{&hub}) catch return error.OutOfMemory;
+        guard_thread.detach();
+    }
+
     // Run GPU scheduler on the main thread (owns the CUDA context).
     hub.runSchedulerLoop();
+}
+
+fn autoVramWatchdogLoop(hub: *MultiClientHub) void {
+    while (!hub.stopping.load(.acquire)) {
+        hub.io.sleep(.fromMilliseconds(200), .awake) catch {};
+        if (hub.stopping.load(.acquire)) break;
+        hub.auto_vram_tick_pending.store(true, .release);
+        hub.mu.lockUncancelable(hub.io);
+        hub.cond.signal(hub.io);
+        hub.mu.unlock(hub.io);
+    }
 }
 
 fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
@@ -861,14 +975,16 @@ fn dispatchRequest(
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
         const t = backend.telemetry();
-        var buf: [640]u8 = undefined;
+        var buf: [896]u8 = undefined;
         const body = std.fmt.bufPrint(
             &buf,
             "{{\"status\":\"ok\",\"model\":\"{s}\",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
                 "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
                 "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
                 "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
-                "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}}}\n",
+                "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
+                "\"elastic_enabled\":{},\"auto_vram\":{},\"moe_vram_mib\":{d}," ++
+                "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"}}\n",
             .{
                 model_id,
                 t.max_ctx,
@@ -882,6 +998,12 @@ fn dispatchRequest(
                 t.kv_total_tokens,
                 t.shared_prefix_pages,
                 t.aggregate_decode_tps,
+                t.elastic_enabled,
+                t.auto_vram,
+                t.moe_vram_mib,
+                t.moe_resident_pct,
+                t.moe_hit_rate,
+                t.moe_policy.asStr(),
             },
         ) catch "{\"status\":\"ok\"}\n";
         try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });

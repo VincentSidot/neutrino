@@ -167,6 +167,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       <span id="ctx" class="pill" title="Context tokens">ctx <strong>0 / —</strong><span id="ctxBar" class="ctx-bar" style="width:0%"></span></span>
       <span id="slots" class="pill" style="display:none" title="Active concurrent slots">slots <strong>0 / 8</strong></span>
       <span id="kvpool" class="pill" style="display:none" title="Pooled KV cache tokens">KV <strong>0 / 1M</strong></span>
+      <span id="moevram" class="pill" style="display:none;cursor:pointer" title="Click to adjust elastic MoE VRAM budget">MoE <strong>100%</strong></span>
       <span id="aggtps" class="pill" style="display:none" title="Aggregate decode speed across all active clients"><strong>0 tok/s</strong></span>
     </div>
   </div>
@@ -227,6 +228,18 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       <span class="hint">Up to 8 sequences; matched on content channel without leaking partial prefixes.</span>
     </div>
     <div class="frow"><div><label for="cfgStream" class="lbl">Stream responses</label><div class="hint">Receive tokens via SSE as they decode</div></div><label class="sw"><input id="cfgStream" type="checkbox"><span class="sl"></span></label></div>
+    <div id="elasticField" class="field" style="display:none;border-top:1px solid var(--border);padding-top:12px">
+      <div class="frow"><label for="vramSlider">Elastic MoE VRAM</label><strong id="vramVal" style="font-size:12px">16.2 GiB (100%)</strong></div>
+      <input id="vramSlider" type="range" min="0" max="16640" step="104" value="16640">
+      <div class="presets">
+        <button type="button" class="chip" data-vram="4160">25% (-12G)</button>
+        <button type="button" class="chip" data-vram="8320">50% (-8G)</button>
+        <button type="button" class="chip" data-vram="12480">75% (-4G)</button>
+        <button type="button" class="chip" data-vram="16640">100% Full</button>
+      </div>
+      <div class="frow" style="margin-top:6px"><label for="vramPolicy" class="hint">Cache policy</label><select id="vramPolicy" class="inp" style="width:auto;padding:4px 8px;font-size:12px"><option value="auto">auto (adaptive)</option><option value="wtinylfu">wtinylfu</option><option value="decay_lfu">decay_lfu</option><option value="lru">lru</option><option value="pinned">pinned</option></select></div>
+      <span id="vramStatus" class="hint">Drag to shrink/grow MoE VRAM live without dropping active streams.</span>
+    </div>
   </div>
   <div class="dftr"><span class="hint">Saved locally</span><button id="resetBtn" class="btn">Reset defaults</button></div>
 </aside>
@@ -387,6 +400,21 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       $("aggtps").innerHTML = tps > 0 ? `<strong>${tps.toFixed(1)} tok/s</strong>` : `<strong>idle</strong>`;
       $("aggtps").className = tps > 0 ? "pill ok" : "pill";
     }
+    const el = h.ok && !!h.elastic_enabled;
+    $("moevram").style.display = el ? "" : "none";
+    $("elasticField").style.display = el ? "" : "none";
+    if (el) {
+      const pct = Math.round(h.moe_resident_pct || 0);
+      const hr = Math.round((h.moe_hit_rate || 1) * 1000) / 10;
+      const autoTag = h.auto_vram ? " · auto-guard" : "";
+      $("moevram").innerHTML = `MoE <strong>${pct}%</strong> (${esc(h.moe_policy || "auto")})`;
+      $("moevram").title = `Elastic MoE: ${h.moe_vram_mib} MiB VRAM (${pct}%), hit=${hr}%${autoTag} · Click to adjust`;
+      $("moevram").className = pct >= 70 ? "pill ok" : pct >= 40 ? "pill warn" : "pill err";
+      if (!S.vramDragging) {
+        $("vramSlider").value = String(h.moe_vram_mib || 0);
+        $("vramVal").textContent = `${((h.moe_vram_mib || 0) / 1024).toFixed(1)} GiB (${pct}%)`;
+      }
+    }
   }
 
   async function fetchHealth() {
@@ -408,6 +436,12 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
         kv_total_tokens: d.kv_total_tokens || 0,
         shared_prefix_pages: d.shared_prefix_pages || 0,
         aggregate_decode_tps: d.aggregate_decode_tps || 0,
+        elastic_enabled: !!d.elastic_enabled,
+        auto_vram: !!d.auto_vram,
+        moe_vram_mib: d.moe_vram_mib || 0,
+        moe_resident_pct: d.moe_resident_pct ?? 100,
+        moe_hit_rate: d.moe_hit_rate ?? 1,
+        moe_policy: d.moe_policy || "auto",
       };
     } catch { S.h.ok = false; }
     updateHeader();
@@ -717,6 +751,40 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
       else if (S.editIdx !== -1) { S.editIdx = -1; renderAll(); }
     }
   });
+
+  async function applyVramBudget(mib, policy) {
+    const st = $("vramStatus");
+    st.textContent = "Resizing VRAM…";
+    try {
+      const body = { moe_vram_mib: Math.round(mib), sync_hydrate: false };
+      if (policy) body.policy = policy;
+      const r = await fetch("/v1/vram/budget", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d?.error?.message || `HTTP ${r.status}`);
+      const pct = Math.round((d.allocated_slabs / 160) * 100);
+      st.textContent = `Applied: ${(d.actual_moe_mib / 1024).toFixed(1)} GiB (${pct}%, ${d.allocated_slabs}/160 slabs) in ${d.elapsed_ms.toFixed(1)} ms`;
+      fetchHealth();
+    } catch (e) {
+      st.textContent = `Resize failed: ${e.message || e}`;
+    }
+  }
+  on("moevram", "click", () => toggleDrawer(true));
+  on("vramSlider", "input", () => {
+    S.vramDragging = true;
+    const mib = +$("vramSlider").value;
+    $("vramVal").textContent = `${(mib / 1024).toFixed(1)} GiB (${Math.round((mib / 16640) * 100)}%)`;
+  });
+  on("vramSlider", "change", () => {
+    S.vramDragging = false;
+    applyVramBudget(+$("vramSlider").value, $("vramPolicy").value);
+  });
+  on("vramPolicy", "change", () => applyVramBudget(+$("vramSlider").value, $("vramPolicy").value));
+  Q("[data-vram]").forEach((b) => b.addEventListener("click", () => {
+    const mib = +b.dataset.vram;
+    $("vramSlider").value = String(mib);
+    $("vramVal").textContent = `${(mib / 1024).toFixed(1)} GiB (${Math.round((mib / 16640) * 100)}%)`;
+    applyVramBudget(mib, $("vramPolicy").value);
+  }));
 
   syncUI();
   setSidebar(!isMobile() && S.cfg.sidebarOpen !== false);

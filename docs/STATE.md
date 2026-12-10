@@ -424,9 +424,25 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
         (`-8,320 MiB` real VRAM returned to driver), **32/32 100 % bit-exact**.
       - **Hot grow back to `100 %` (`160/160` slabs)**: **`690.7 ms`**,
         **`171.0 tok/s`**, **32/32 100 % bit-exact**.
-  - **`lot8-multiclient` (`#24`–`#28`) & `#22` complete.** Remaining open tickets:
-    `#29` (proactive `--auto-vram` Auto-Guard & `tools/neutrino-vram` CLI wrapper)
-    and optional `#12` (history edit repair).
+  - **Proactive VRAM Auto-Guard, CLI Wrapper & Live UI Slider (`lot9-elastic`, `#29`, 2026-12-10)**:
+    - Added `--auto-vram` (200 ms watchdog signaling the GPU thread to shrink
+      elastic MoE slabs above `21.5 GiB` in `~26 ms` and progressively re-grow
+      below `18.5 GiB` after 5 s cooldown), `--vram-budget`, and `--vram-policy`
+      to `neutrino-serve` (`src/serve/{http,main}.zig`), plus per-layer
+      `LayerConfig.elastic_vram` so native MTP (`blk.40`) coexists seamlessly
+      with `-Delastic-vram=true`.
+    - Added live elastic telemetry (`elastic_enabled`, `auto_vram`, `moe_vram_mib`,
+      `moe_resident_pct`, `moe_hit_rate`, `moe_policy`) to `GET /health` and an
+      interactive **Elastic MoE VRAM slider + presets (`25%/50%/75%/100%`) + policy
+      selector** to `src/serve/ui.html`.
+    - Added deterministic CLI wrapper `tools/neutrino-vram` (`tools/neutrino-vram
+      8G <cmd...>`). Live-verified on RTX 3090: `neutrino-vram 8G` freed `8 GiB`
+      in **`77.6 ms`**, allowing a real `6 GiB` CUDA sidecar allocation with zero
+      OOM (`card_used = 20,072 MiB`), and restored slabs in **`33.9 ms`** on exit;
+      `--auto-vram` automatically shrank `87.5% -> 74.4%` (`-2,184 MiB`) in
+      **`26.6 ms`** on an external `2.5 GiB` CUDA allocation.
+  - **`lot8-multiclient` (`#24`–`#28`) & `lot9-elastic` (`#22`, `#29`) complete.**
+    Only optional R&D ticket `#12` (history edit repair) remains open.
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

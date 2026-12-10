@@ -31,6 +31,9 @@ pub fn main(init: std.process.Init) Error!void {
     var ple_mode: weights.ple.Mode = .mmap;
     var reasoning_effort: tokenizer.ReasoningEffort = .high;
     var enable_mtp: bool = true;
+    var auto_vram: bool = false;
+    var initial_moe_vram_mib: u64 = 0;
+    var elastic_policy: serve.elastic_moe.Policy = .auto;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -60,6 +63,16 @@ pub fn main(init: std.process.Init) Error!void {
             reasoning_effort = tokenizer.ReasoningEffort.parse(args[i]) orelse return error.InvalidReasoningEffort;
         } else if (std.mem.eql(u8, arg, "--no-mtp")) {
             enable_mtp = false;
+        } else if (std.mem.eql(u8, arg, "--auto-vram")) {
+            auto_vram = true;
+        } else if (std.mem.eql(u8, arg, "--vram-budget")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            initial_moe_vram_mib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--vram-policy")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            elastic_policy = serve.elastic_moe.Policy.parse(args[i]) orelse return error.InvalidArguments;
         } else {
             std.debug.print("unknown argument: {s}\n", .{arg});
             printUsage();
@@ -67,8 +80,8 @@ pub fn main(init: std.process.Init) Error!void {
         }
     }
 
-    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, multi_client={})...\n", .{
-        model_path, @tagName(ple_mode), enable_mtp, serve.scheduler.is_multi_client,
+    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, multi_client={}, elastic={}, auto_vram={})...\n", .{
+        model_path, @tagName(ple_mode), enable_mtp, serve.scheduler.is_multi_client, serve.elastic_moe.enabled, auto_vram,
     });
 
     if (comptime serve.scheduler.is_multi_client) {
@@ -76,6 +89,8 @@ pub fn main(init: std.process.Init) Error!void {
             .model_path = model_path,
             .ple_mode = ple_mode,
             .enable_mtp = enable_mtp,
+            .initial_moe_vram_mib = initial_moe_vram_mib,
+            .elastic_policy = elastic_policy,
         }, main_images, mtp_images, prefill_images);
         defer sched.deinit();
 
@@ -83,6 +98,7 @@ pub fn main(init: std.process.Init) Error!void {
             .host = host,
             .port = port,
             .default_reasoning_effort = reasoning_effort,
+            .auto_vram = auto_vram,
         });
     } else {
         var sess = try serve.session.Qwen4Session.init(gpa, io, .{
@@ -116,6 +132,9 @@ fn printUsage() void {
         \\  --ple <mmap|prefetch|direct> Host PLE shard 2 backend (default: mmap)
         \\  --reasoning-effort <off|low|high|xhigh> Default chat reasoning effort (default: off)
         \\  --no-mtp                    Disable native MTP speculative decoding
+        \\  --auto-vram                 Enable proactive elastic VRAM Auto-Guard (-Delastic-vram=true)
+        \\  --vram-budget <MiB>         Initial elastic MoE VRAM budget in MiB (default: full 16640)
+        \\  --vram-policy <policy>      Elastic cache policy: auto|wtinylfu|decay_lfu|lru|pinned
         \\
     , .{});
 }

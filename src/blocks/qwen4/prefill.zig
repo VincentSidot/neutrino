@@ -30,6 +30,7 @@ const sealkv = @import("sealkv.zig");
 const each = prim.each;
 
 inline fn prefillExpertRow(
+    comptime elastic: bool,
     b: anytype,
     comptime field: []const u8,
     expert: u32,
@@ -38,7 +39,7 @@ inline fn prefillExpertRow(
     comptime row_bytes: u64,
 ) @TypeOf(b.tensor(field)) {
     const base = b.tensor(field);
-    if (comptime desc.elastic_vram) {
+    if (comptime elastic) {
         const space = comptime @typeInfo(@TypeOf(base)).pointer.attrs.@"addrspace" orelse .generic;
         const table: [*]addrspace(space) const u64 = @ptrCast(@alignCast(base));
         const exp_base: @TypeOf(base) = @ptrFromInt(table[expert]);
@@ -3093,10 +3094,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
                         comptime std.debug.assert(gate_fmt == .iq4_xs and up_fmt == .iq4_xs);
                         const row_stride = comptime gate_fmt.deviceBytes(width, 1); // 1088 B (16-B aligned)
-                        const g_exp = prefillExpertRow(b, "ffn_gate_exps", expert, warp_row0, dims.d_ff, row_stride);
-                        const u_exp = prefillExpertRow(b, "ffn_up_exps", expert, warp_row0, dims.d_ff, row_stride);
-                        const g_row = prefillExpertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, row_stride);
-                        const u_row = prefillExpertRow(b, "ffn_up_exps", expert, row, dims.d_ff, row_stride);
+                        const g_exp = prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, warp_row0, dims.d_ff, row_stride);
+                        const u_exp = prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, warp_row0, dims.d_ff, row_stride);
+                        const g_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, row, dims.d_ff, row_stride);
+                        const u_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, row, dims.d_ff, row_stride);
                         const w_space = comptime @typeInfo(@TypeOf(g_row)).pointer.attrs.@"addrspace" orelse .generic;
                         const Wide16 = *align(16) addrspace(w_space) const @Vector(4, u32);
                         const items_ptr = b.regInts("moe_exp_items", 0);
@@ -3227,8 +3228,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const row = sub_in_pick * per_cta + warp;
                     const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                     const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
-                    const gate_row = prefillExpertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
-                    const up_row = prefillExpertRow(b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
+                    const gate_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
+                    const up_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
                     const smem_u32 = x.staged(u32, 0);
                     const smem_f32 = x.staged(f32, 0);
                     const smem_i32 = x.staged(i32, 0);
@@ -3328,8 +3329,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const down_fmt = comptime @TypeOf(b).format("ffn_down_exps");
                         comptime std.debug.assert(down_fmt == .q4_k);
                         const row_stride = comptime down_fmt.deviceBytes(dims.d_ff, 1); // 288 B (16-B aligned)
-                        const down_exp = prefillExpertRow(b, "ffn_down_exps", expert, warp_row0, width, row_stride);
-                        const down_row = prefillExpertRow(b, "ffn_down_exps", expert, row, width, row_stride);
+                        const down_exp = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, warp_row0, width, row_stride);
+                        const down_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, row, width, row_stride);
                         const w_space = comptime @typeInfo(@TypeOf(down_row)).pointer.attrs.@"addrspace" orelse .generic;
                         const Wide16 = *align(16) addrspace(w_space) const @Vector(4, u32);
                         const items_ptr = b.regInts("moe_exp_items", 0);
@@ -3417,7 +3418,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const member = x.lane % quant.float.row_lanes;
                     const row = (cta % ctas_per_exp) * per_cta + warp;
                     const down_fmt = comptime @TypeOf(b).format("ffn_down_exps");
-                    const down_row = prefillExpertRow(b, "ffn_down_exps", expert, row, width, comptime down_fmt.deviceBytes(dims.d_ff, 1));
+                    const down_row = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, row, width, comptime down_fmt.deviceBytes(dims.d_ff, 1));
                     const down_share = quant.rows.formatRowLoad(down_fmt, down_row, dims.d_ff, member);
                     const smem_u32 = x.staged(u32, 0);
                     const smem_f32 = x.staged(f32, 0);

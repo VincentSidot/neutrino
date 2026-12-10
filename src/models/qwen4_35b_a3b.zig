@@ -76,6 +76,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
         .kv_hot_blocks = limits.kv_hot_blocks,
         .max_slots = limits.max_slots,
         .page_size = limits.page_size,
+        .elastic_vram = model.desc.elastic_vram,
     }));
 }
 

@@ -153,6 +153,10 @@ pub const Register = struct {
     /// Written by the host before the step (token ids, test inputs): blocks
     /// may read it without any block having written it.
     input: bool = false,
+    /// Optional aliasing group (`> 0`). Group `0` is persistent across phases;
+    /// distinct non-zero groups overlay the same arena offset (disjoint lifetimes),
+    /// while registers in the same group are laid out sequentially.
+    alias_group: u8 = 0,
 };
 
 /// One step of a block: the work every thread does between two

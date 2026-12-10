@@ -104,8 +104,19 @@ pub fn vram(comptime bound: resolve.Bound, comptime limits: Limits) Vram {
                 state += stateBytes(slot.kind, limits);
             }
         }
-        var registers: u64 = 0;
-        for (bound.model.registers) |reg| registers += @as(u64, reg.width) * reg.depth * limits.max_rows * @sizeOf(f32);
+        var persistent_regs: u64 = 0;
+        var group_regs: [256]u64 = @splat(0);
+        for (bound.model.registers) |reg| {
+            const bytes = @as(u64, reg.width) * reg.depth * limits.max_rows * @sizeOf(f32);
+            if (reg.alias_group == 0) {
+                persistent_regs += bytes;
+            } else {
+                group_regs[reg.alias_group] += bytes;
+            }
+        }
+        var max_group: u64 = 0;
+        for (group_regs[1..]) |g| max_group = @max(max_group, g);
+        const registers: u64 = persistent_regs + max_group;
         return .{ .weights = bound.arena_bytes, .state = state, .registers = registers };
     }
 }

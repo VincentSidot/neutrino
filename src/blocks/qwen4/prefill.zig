@@ -46,12 +46,14 @@ const squaresPart = prim.squaresPart;
 const floatRowPart = prim.floatRowPart;
 const Operand = prim.Operand;
 
-/// Number of FlashDecoding splits used during batched prefill (`4` splits
-/// gives 2048 balanced CTAs at r=256 while cutting `qsa_flash_out` VRAM by 8x vs decode).
-pub const qsa_prefill_splits: u32 = 4;
+/// Number of FlashDecoding splits used during batched prefill (`4` splits for
+/// `r < 512`, `2` splits for `r >= 512` where `512 * 4 * 2 = 4096` CTAs already
+/// saturate all 82 SMs while halving `qsa_flash_out` VRAM).
+pub const qsa_prefill_splits: u32 = if (desc.prefill_rows >= 512) 2 else 4;
 
-/// Registers allocated by `qwen4_prefill` (~700 KiB/row -> ~22 MiB at 32 rows,
-/// ~45 MiB at 64 rows; omits `logits` and Level-0-only QSA score buffers).
+/// Registers allocated by `qwen4_prefill` using disjoint `alias_group`s
+/// (`1=PLE`, `2=GDN`, `3=QSA`, `4=MoE`, `5=HC_MIX`) so `r=512` (~156 MiB) and
+/// `r=1024` (~312 MiB) stay strictly under the 22 GiB card VRAM ceiling.
 pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max_slots: u32) []const desc.Register {
     const width = dims.d_model;
     const hc_dim = dims.hcDim();
@@ -60,93 +62,97 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
     const q_full_rows = dims.n_head * dims.head_dim * 2;
     const sub = quant.act.sub_elems;
     const words = quant.act.words;
+    const grp_ple: u8 = 1;
+    const grp_gdn: u8 = 2;
+    const grp_qsa: u8 = 3;
+    const grp_moe: u8 = 4;
+    const grp_hc: u8 = 5;
     const multi_regs: []const desc.Register = if (max_slots > 1) &.{
         .{ .name = "row_pos", .width = 1, .input = true },
         .{ .name = "row_slot", .width = 1, .input = true },
         .{ .name = "row_prev_slot", .width = 1, .input = true },
     } else &.{};
     return multi_regs ++ &[_]desc.Register{
+        // Persistent / cross-phase registers (group 0).
         .{ .name = "tokens", .width = 1, .input = true },
         .{ .name = "ple_embd", .width = dims.ple_dim, .input = true },
-        // PLE / Engram scratch (`blk.1`).
-        .{ .name = "ple_k", .width = hc_dim },
-        .{ .name = "ple_v", .width = width },
-        .{ .name = "ple_k_scale", .width = dims.hc_mult },
-        .{ .name = "ple_q_scale", .width = dims.hc_mult },
-        .{ .name = "ple_kn", .width = hc_dim },
-        .{ .name = "ple_qn", .width = hc_dim },
-        .{ .name = "ple_gate", .width = dims.hc_mult },
-        .{ .name = "ple_gated", .width = hc_dim },
-        .{ .name = "ple_c_scale", .width = dims.hc_mult },
-        .{ .name = "ple_cn", .width = hc_dim },
-        .{ .name = "ple_conv_out", .width = hc_dim },
-        // Embedding & wide residual stream [hc_mult, d_model].
         .{ .name = "embd", .width = width },
         .{ .name = "res_hc", .width = hc_dim },
-        // Hyper-Connection mixer scratch (entry 0 = attn, entry 1 = ffn).
-        .{ .name = "hc_xn", .width = hc_dim, .depth = 2 },
-        .{ .name = "hc_xnq", .width = hc_dim / sub * words },
-        .{ .name = "hc_xns", .width = hc_dim / sub },
-        .{ .name = "hc_xnn", .width = hc_dim / sub },
-        .{ .name = "hc_lo_inject_part", .width = 4 * (dims.hc_low_rank + dims.hc_mult) },
-        .{ .name = "hc_loq", .width = dims.hc_low_rank / sub * words },
-        .{ .name = "hc_los", .width = dims.hc_low_rank / sub },
-        .{ .name = "hc_lon", .width = dims.hc_low_rank / sub },
         .{ .name = "hc_inject", .width = dims.hc_mult, .depth = 2 },
         .{ .name = "cur", .width = width, .depth = 2 },
         .{ .name = "cur_q", .width = width / sub * words },
         .{ .name = "cur_s", .width = width / sub },
         .{ .name = "cur_n", .width = width / sub },
-        // DeltaNet scratch.
-        .{ .name = "gdn_qkvz", .width = qkvz_rows },
-        .{ .name = "gdn_conv_silu", .width = conv_ch },
-        .{ .name = "gdn_q", .width = dims.ssm_n_group * dims.ssm_state_size },
-        .{ .name = "gdn_k", .width = dims.ssm_n_group * dims.ssm_state_size },
-        .{ .name = "gdn_ba", .width = 2 * dims.ssm_dt_rank },
-        .{ .name = "gdn_beta", .width = dims.ssm_dt_rank },
-        .{ .name = "gdn_gate", .width = dims.ssm_dt_rank },
-        .{ .name = "gdn_attn_out", .width = dims.ssm_d_inner },
-        .{ .name = "gdn_wy_tp", .width = dims.ssm_dt_rank * 32 },
-        .{ .name = "gdn_final_q", .width = dims.ssm_d_inner / sub * words },
-        .{ .name = "gdn_final_s", .width = dims.ssm_d_inner / sub },
-        .{ .name = "gdn_final_n", .width = dims.ssm_d_inner / sub },
-        // QSA scratch (4 splits -> 8x smaller `qsa_flash_out` than decode, balanced waves).
-        .{ .name = "qsa_q_full", .width = q_full_rows },
-        .{ .name = "qsa_q", .width = dims.n_head * dims.head_dim },
-        .{ .name = "qsa_gate", .width = dims.n_head * dims.head_dim },
-        .{ .name = "qsa_k_raw", .width = dims.n_kv_head * dims.head_dim },
-        .{ .name = "qsa_k", .width = dims.n_kv_head * dims.head_dim },
-        .{ .name = "qsa_v", .width = dims.n_kv_head * dims.head_dim },
-        .{ .name = "qsa_idx_k_raw", .width = dims.indexer_dim },
-        .{ .name = "qsa_idx_q_raw", .width = dims.indexer_heads * dims.indexer_dim },
-        .{ .name = "qsa_idx_q", .width = dims.indexer_heads * dims.indexer_dim },
-        .{ .name = "qsa_sel_count", .width = 1 },
-        .{ .name = "qsa_idx_scores", .width = max_ctx / dims.compress_ratio },
-        .{ .name = "qsa_sel_cells", .width = dims.indexer_top_k + dims.compress_ratio - 1 },
-        .{ .name = "qsa_flash_out", .width = qsa_prefill_splits * dims.n_head * dims.head_dim },
-        .{ .name = "qsa_flash_ml", .width = qsa_prefill_splits * dims.n_head * 2 },
-        .{ .name = "qsa_gated_q", .width = dims.n_head * dims.head_dim / sub * words },
-        .{ .name = "qsa_gated_s", .width = dims.n_head * dims.head_dim / sub },
-        .{ .name = "qsa_gated_n", .width = dims.n_head * dims.head_dim / sub },
         .{ .name = "block_out_part", .width = 2 * width },
-        // MoE scratch (expert-grouped batched routing).
-        .{ .name = "moe_logits", .width = dims.n_expert },
-        .{ .name = "moe_topk", .width = dims.top_k },
-        .{ .name = "moe_weights", .width = dims.top_k },
-        .{ .name = "moe_exp_count", .width = dims.n_expert },
-        .{ .name = "moe_exp_offset", .width = dims.n_expert },
-        .{ .name = "moe_exp_active", .width = dims.n_expert + 1 },
-        .{ .name = "moe_exp_items", .width = dims.top_k },
-        .{ .name = "moe_hq", .width = dims.top_k * dims.d_ff / sub * words },
-        .{ .name = "moe_hs", .width = dims.top_k * dims.d_ff / sub },
-        .{ .name = "moe_hn", .width = dims.top_k * dims.d_ff / sub },
-        .{ .name = "moe_down", .width = dims.top_k * width },
-        // Shared expert scratch.
-        .{ .name = "shexp_hq", .width = dims.d_ff_shared / sub * words },
-        .{ .name = "shexp_hs", .width = dims.d_ff_shared / sub },
-        .{ .name = "shexp_hn", .width = dims.d_ff_shared / sub },
-        .{ .name = "shexp_out", .width = width },
-        .{ .name = "shexp_g_logit", .width = 1 },
+        // PLE / Engram scratch (`blk.1`, group 1).
+        .{ .name = "ple_k", .width = hc_dim, .alias_group = grp_ple },
+        .{ .name = "ple_v", .width = width, .alias_group = grp_ple },
+        .{ .name = "ple_k_scale", .width = dims.hc_mult, .alias_group = grp_ple },
+        .{ .name = "ple_q_scale", .width = dims.hc_mult, .alias_group = grp_ple },
+        .{ .name = "ple_kn", .width = hc_dim, .alias_group = grp_ple },
+        .{ .name = "ple_qn", .width = hc_dim, .alias_group = grp_ple },
+        .{ .name = "ple_gate", .width = dims.hc_mult, .alias_group = grp_ple },
+        .{ .name = "ple_gated", .width = hc_dim, .alias_group = grp_ple },
+        .{ .name = "ple_c_scale", .width = dims.hc_mult, .alias_group = grp_ple },
+        .{ .name = "ple_cn", .width = hc_dim, .alias_group = grp_ple },
+        .{ .name = "ple_conv_out", .width = hc_dim, .alias_group = grp_ple },
+        // Hyper-Connection mixer scratch (dead outside `hcMixPrefill`, group 5).
+        .{ .name = "hc_xn", .width = hc_dim, .depth = 2, .alias_group = grp_hc },
+        .{ .name = "hc_xnq", .width = hc_dim / sub * words, .alias_group = grp_hc },
+        .{ .name = "hc_xns", .width = hc_dim / sub, .alias_group = grp_hc },
+        .{ .name = "hc_xnn", .width = hc_dim / sub, .alias_group = grp_hc },
+        .{ .name = "hc_lo_inject_part", .width = 4 * (dims.hc_low_rank + dims.hc_mult), .alias_group = grp_hc },
+        .{ .name = "hc_loq", .width = dims.hc_low_rank / sub * words, .alias_group = grp_hc },
+        .{ .name = "hc_los", .width = dims.hc_low_rank / sub, .alias_group = grp_hc },
+        .{ .name = "hc_lon", .width = dims.hc_low_rank / sub, .alias_group = grp_hc },
+        // DeltaNet scratch (group 2).
+        .{ .name = "gdn_qkvz", .width = qkvz_rows, .alias_group = grp_gdn },
+        .{ .name = "gdn_conv_silu", .width = conv_ch, .alias_group = grp_gdn },
+        .{ .name = "gdn_q", .width = dims.ssm_n_group * dims.ssm_state_size, .alias_group = grp_gdn },
+        .{ .name = "gdn_k", .width = dims.ssm_n_group * dims.ssm_state_size, .alias_group = grp_gdn },
+        .{ .name = "gdn_ba", .width = 2 * dims.ssm_dt_rank, .alias_group = grp_gdn },
+        .{ .name = "gdn_beta", .width = dims.ssm_dt_rank, .alias_group = grp_gdn },
+        .{ .name = "gdn_gate", .width = dims.ssm_dt_rank, .alias_group = grp_gdn },
+        .{ .name = "gdn_attn_out", .width = dims.ssm_d_inner, .alias_group = grp_gdn },
+        .{ .name = "gdn_wy_tp", .width = dims.ssm_dt_rank * 32, .alias_group = grp_gdn },
+        .{ .name = "gdn_final_q", .width = dims.ssm_d_inner / sub * words, .alias_group = grp_gdn },
+        .{ .name = "gdn_final_s", .width = dims.ssm_d_inner / sub, .alias_group = grp_gdn },
+        .{ .name = "gdn_final_n", .width = dims.ssm_d_inner / sub, .alias_group = grp_gdn },
+        // QSA scratch (group 3).
+        .{ .name = "qsa_q_full", .width = q_full_rows, .alias_group = grp_qsa },
+        .{ .name = "qsa_q", .width = dims.n_head * dims.head_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_gate", .width = dims.n_head * dims.head_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_k_raw", .width = dims.n_kv_head * dims.head_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_k", .width = dims.n_kv_head * dims.head_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_v", .width = dims.n_kv_head * dims.head_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_idx_k_raw", .width = dims.indexer_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_idx_q_raw", .width = dims.indexer_heads * dims.indexer_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_idx_q", .width = dims.indexer_heads * dims.indexer_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_sel_count", .width = 1, .alias_group = grp_qsa },
+        .{ .name = "qsa_idx_scores", .width = max_ctx / dims.compress_ratio, .alias_group = grp_qsa },
+        .{ .name = "qsa_sel_cells", .width = dims.indexer_top_k + dims.compress_ratio - 1, .alias_group = grp_qsa },
+        .{ .name = "qsa_flash_out", .width = qsa_prefill_splits * dims.n_head * dims.head_dim, .alias_group = grp_qsa },
+        .{ .name = "qsa_flash_ml", .width = qsa_prefill_splits * dims.n_head * 2, .alias_group = grp_qsa },
+        .{ .name = "qsa_gated_q", .width = dims.n_head * dims.head_dim / sub * words, .alias_group = grp_qsa },
+        .{ .name = "qsa_gated_s", .width = dims.n_head * dims.head_dim / sub, .alias_group = grp_qsa },
+        .{ .name = "qsa_gated_n", .width = dims.n_head * dims.head_dim / sub, .alias_group = grp_qsa },
+        // MoE + shared expert scratch (group 4).
+        .{ .name = "moe_logits", .width = dims.n_expert, .alias_group = grp_moe },
+        .{ .name = "moe_topk", .width = dims.top_k, .alias_group = grp_moe },
+        .{ .name = "moe_weights", .width = dims.top_k, .alias_group = grp_moe },
+        .{ .name = "moe_exp_count", .width = dims.n_expert, .alias_group = grp_moe },
+        .{ .name = "moe_exp_offset", .width = dims.n_expert, .alias_group = grp_moe },
+        .{ .name = "moe_exp_active", .width = dims.n_expert + 1, .alias_group = grp_moe },
+        .{ .name = "moe_exp_items", .width = dims.top_k, .alias_group = grp_moe },
+        .{ .name = "moe_hq", .width = dims.top_k * dims.d_ff / sub * words, .alias_group = grp_moe },
+        .{ .name = "moe_hs", .width = dims.top_k * dims.d_ff / sub, .alias_group = grp_moe },
+        .{ .name = "moe_hn", .width = dims.top_k * dims.d_ff / sub, .alias_group = grp_moe },
+        .{ .name = "moe_down", .width = dims.top_k * width, .alias_group = grp_moe },
+        .{ .name = "shexp_hq", .width = dims.d_ff_shared / sub * words, .alias_group = grp_moe },
+        .{ .name = "shexp_hs", .width = dims.d_ff_shared / sub, .alias_group = grp_moe },
+        .{ .name = "shexp_hn", .width = dims.d_ff_shared / sub, .alias_group = grp_moe },
+        .{ .name = "shexp_out", .width = width, .alias_group = grp_moe },
+        .{ .name = "shexp_g_logit", .width = 1, .alias_group = grp_moe },
     };
 }
 
@@ -919,7 +925,7 @@ fn prefillSplitKQ8Gemm(
     if (comptime quant.act.bits == 8) {
         const use_m16k32 = true;
         const grid_tokens = true;
-        const tile_t: u32 = comptime if (out_rows < 1024) 16 else 32;
+        const tile_t: u32 = comptime if (out_rows < 1024) 16 else if (desc.prefill_rows >= 512) 64 else 32;
         const n_tiles: u32 = tile_t / 8;
         const rows_per_warp: u32 = if (use_m16k32) 16 else 8;
         const raw_warps: u32 = (out_rows + rows_per_warp - 1) / rows_per_warp;
@@ -1547,7 +1553,7 @@ fn hcMixPrefill(
     // L2-persistent CTA swizzle, `2` warps x `16` cols = `32` cols = 1 `Q8_32` block.
     if (comptime quant.act.bits == 8 and low_rank == 256 and width % 32 == 0) {
         const per_cta: u32 = 2; // 2 warps x 16 cols = 32 cols = 1 quantizeSub32 block
-        const tile_t: u32 = 16;
+        const tile_t: u32 = comptime if (desc.prefill_rows >= 512) 32 else 16;
         const n_tiles: u32 = tile_t / 8;
         const col_warps: u32 = width / 16; // 128
         const scratch_bytes: u32 = 16 * tile_t * (16 + 4 + 4); // 6 KiB (reused for 2 KiB `cur`)

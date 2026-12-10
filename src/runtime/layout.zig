@@ -100,12 +100,25 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
         const firsts = first_visit;
 
         var regs: [bound.model.registers.len]Register = undefined;
-        var reg_bytes: u64 = 0;
+        var base_bytes: u64 = 0;
         for (bound.model.registers, 0..) |reg, idx| {
+            if (reg.alias_group != 0) continue;
             const entry_bytes = @as(u64, reg.width) * @sizeOf(f32);
             const row_bytes = entry_bytes * reg.depth;
-            regs[idx] = .{ .name = reg.name, .offset = reg_bytes, .row_bytes = row_bytes, .entry_bytes = entry_bytes };
-            reg_bytes = std.mem.alignForward(u64, reg_bytes + row_bytes * limits.max_rows, buffer_align);
+            regs[idx] = .{ .name = reg.name, .offset = base_bytes, .row_bytes = row_bytes, .entry_bytes = entry_bytes };
+            base_bytes = std.mem.alignForward(u64, base_bytes + row_bytes * limits.max_rows, buffer_align);
+        }
+        var group_cursor: [256]u64 = @splat(base_bytes);
+        var reg_bytes: u64 = base_bytes;
+        for (bound.model.registers, 0..) |reg, idx| {
+            if (reg.alias_group == 0) continue;
+            const entry_bytes = @as(u64, reg.width) * @sizeOf(f32);
+            const row_bytes = entry_bytes * reg.depth;
+            const off = group_cursor[reg.alias_group];
+            regs[idx] = .{ .name = reg.name, .offset = off, .row_bytes = row_bytes, .entry_bytes = entry_bytes };
+            const next = std.mem.alignForward(u64, off + row_bytes * limits.max_rows, buffer_align);
+            group_cursor[reg.alias_group] = next;
+            reg_bytes = @max(reg_bytes, next);
         }
         const reg_table = regs;
 

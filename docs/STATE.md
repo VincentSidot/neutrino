@@ -482,7 +482,17 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       - `prefill-rows=64`: **`1,615.7 tok/s`** (`633.8 ms` / 1024 tok, **`4.29×`**, `KL = 1.178e-5`, `21,093 MiB`).
       - `prefill-rows=128`: **`2,373.2 tok/s`** (`431.5 ms` / 1024 tok, **`6.32×`**, **+21.4 %** vs `#33`, `KL = 8.511e-6`, `21,139 MiB`).
       - `prefill-rows=256`: **`3,057.4 tok/s`** (`334.9 ms` / 1024 tok, **`84.0 ms` / 256 tok**, **`695.7 ms` / 2048 tok**, **`8.14×`** vs baseline, **+42.3 %** vs `#33`, `KL = 3.577e-4`, `21,229 MiB` VRAM).
-  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#34`) complete.**
+  - **Generic Comptime Register Aliasing & `r=512 / r=1024` Prefill (`lot11-prefill`, `#35`, 2026-12-10)**:
+    - Added generic `alias_group: u8 = 0` to `model.desc.Register`, `model.budget.vram`, and
+      `runtime.Layout` (group `0` persistent; distinct non-zero groups overlay the same arena
+      offset with 0 % overhead on default/Inkling/decode builds).
+    - Overlaid the 5 disjoint scratch groups (`1=PLE`, `2=GDN`, `3=QSA`, `4=MoE`, `5=HC_MIX`) in
+      `src/blocks/qwen4/prefill.zig`, cut `qsa_prefill_splits` to `2` for `r >= 512`, and doubled
+      `tile_t` (`64` on `prefillSplitKQ8Gemm`, `32` on `hc_gate_mix`) for `r >= 512` (`STACK: 0`):
+      - `prefill-rows=256`: `prefill_regs` **`181 → 70 MiB`** (**`-61 %`**), **`3,079.4 tok/s`** (`332.5 ms` / 1024 tok, `8.20×`, `KL = 3.577e-4`, `21,119 MiB`).
+      - `prefill-rows=512`: `prefill_regs = 141 MiB` (**40 MiB less than old `r=256`**), **`3,418.7 tok/s`** (`299.5 ms` / 1024 tok, **`9.11×`**, `3,278.3 tok/s` / 2048 tok, `KL = 2.264e-5`, `21,189 MiB`).
+      - `prefill-rows=1024`: `prefill_regs = 283 MiB`, **`3,698.4 tok/s`** (`276.9 ms` / 1024 tok, **`9.85×`**, **`3,538.4 tok/s` / 2048 tok**, `3,086.5 tok/s` / 256 tok, `KL = 1.030e-4`, **`21,331 MiB <= 22 GiB`**).
+  - **`lot8-multiclient` (`#24`–`#28`), `lot9-elastic` (`#22`, `#29`), `lot10-generic` (`#30`–`#32`), & `lot11-prefill` (`#33`–`#35`) complete.**
     Ticket `#12` (mid-context edit repair) measured and closed (GDN drift 12–30 % at W=512; exact CoW radix cache remains optimal for Qwen4).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed

@@ -282,8 +282,33 @@ pub fn Scheduler(comptime Spec: type) type {
     const ssm_slots: u32 = @max(max_rows, max_slots);
     const paged: bool = max_slots > 1;
     const prefill_rows: u32 = prefill_model.limits.max_rows;
-    const prefill_half: u32 = if (prefill_rows >= 16 and prefill_rows / 2 > max_rows) prefill_rows / 2 else 0;
-    const prefill_quarter: u32 = if (prefill_half >= 64 and prefill_half / 2 > max_rows) prefill_half / 2 else 0;
+    const prefill_graph_sizes: []const u32 = comptime blk: {
+        var sizes: [8]u32 = undefined;
+        var count: usize = 0;
+        var s: u32 = prefill_rows;
+        while (s >= 32 and s > max_rows and count < sizes.len) : (s /= 2) {
+            sizes[count] = s;
+            count += 1;
+            if ((s & 1) != 0) break;
+        }
+        const final = sizes[0..count].*;
+        break :blk &final;
+    };
+
+    const prefill_ladder = struct {
+        fn snap(chunk: usize) usize {
+            inline for (prefill_graph_sizes) |sz| {
+                if (chunk >= sz) return sz;
+            }
+            return chunk;
+        }
+        fn isGraph(chunk: usize) bool {
+            inline for (prefill_graph_sizes) |sz| {
+                if (chunk == sz) return true;
+            }
+            return false;
+        }
+    };
     const hc_row_bytes: usize = Spec.hc_row_bytes;
     const ple_dim: usize = Spec.ple_dim;
     const vocab_size: usize = Spec.vocab_size;
@@ -521,16 +546,8 @@ pub fn Scheduler(comptime Spec: type) type {
                 const slot0 = [_]u32{0};
                 try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
                 try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot0));
-                try p.setRows(prefill_rows);
-                try p.setPosition(0);
-                try p.run(.ops_graph);
-                if (comptime prefill_half > 0) {
-                    try p.setRows(prefill_half);
-                    try p.setPosition(0);
-                    try p.run(.ops_graph);
-                }
-                if (comptime prefill_quarter > 0) {
-                    try p.setRows(prefill_quarter);
+                inline for (prefill_graph_sizes) |sz| {
+                    try p.setRows(sz);
                     try p.setPosition(0);
                     try p.run(.ops_graph);
                 }
@@ -1312,7 +1329,8 @@ pub fn Scheduler(comptime Spec: type) type {
             while (sess.kv_pos < target) {
                 const remaining = target - sess.kv_pos;
                 const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
-                const chunk = @min(max_c, remaining);
+                const raw_chunk = @min(max_c, remaining);
+                const chunk = if (self.prefill_gpu != null) prefill_ladder.snap(raw_chunk) else raw_chunk;
 
                 const first_lp = sess.kv_pos >> page_shift;
                 const last_lp = (sess.kv_pos + chunk - 1) >> page_shift;
@@ -1335,9 +1353,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     try p.setRowsAsync(@intCast(chunk));
                     try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
                     if (comptime Spec.has_ple) try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
-                    const use_graph = (chunk == prefill_rows) or
-                        (prefill_half > 0 and chunk == prefill_half) or
-                        (prefill_quarter > 0 and chunk == prefill_quarter);
+                    const use_graph = prefill_ladder.isGraph(chunk);
                     try p.enqueue(if (use_graph) .ops_graph else .ops);
                     try p.wait();
                 } else {
@@ -1505,6 +1521,7 @@ pub fn Scheduler(comptime Spec: type) type {
             if (deepest_page_tok > req.pos and req.pos + chunk > deepest_page_tok) {
                 chunk = deepest_page_tok - req.pos;
             }
+            if (self.prefill_gpu != null) chunk = prefill_ladder.snap(chunk);
 
             const first_lp = req.pos >> page_shift;
             const last_lp = (req.pos + chunk - 1) >> page_shift;
@@ -1528,9 +1545,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 try p.setRowsAsync(@intCast(chunk));
                 try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
                 if (comptime Spec.has_ple) try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
-                const use_graph = (chunk == prefill_rows) or
-                    (prefill_half > 0 and chunk == prefill_half) or
-                    (prefill_quarter > 0 and chunk == prefill_quarter);
+                const use_graph = prefill_ladder.isGraph(chunk);
                 try p.enqueue(if (use_graph) .ops_graph else .ops);
                 try p.wait();
             } else {

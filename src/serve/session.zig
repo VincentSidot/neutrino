@@ -26,8 +26,23 @@ const prefill_layout = prefill_model.layout;
 
 const max_rows: u32 = main_model.limits.max_rows;
 const prefill_rows: u32 = prefill_model.limits.max_rows;
-const prefill_half: u32 = if (prefill_rows >= 16 and prefill_rows / 2 > max_rows) prefill_rows / 2 else 0;
-const prefill_quarter: u32 = if (prefill_half >= 64 and prefill_half / 2 > max_rows) prefill_half / 2 else 0;
+
+fn computePrefillGraphSizes() []const u32 {
+    comptime {
+        var sizes: [8]u32 = undefined;
+        var count: usize = 0;
+        var s: u32 = prefill_rows;
+        while (s >= 32 and s > max_rows and count < sizes.len) : (s /= 2) {
+            sizes[count] = s;
+            count += 1;
+            if ((s & 1) != 0) break;
+        }
+        const final = sizes[0..count].*;
+        return &final;
+    }
+}
+
+const prefill_graph_sizes: []const u32 = computePrefillGraphSizes();
 const hc_row_bytes: usize = main_model.dims.hcDim() * @sizeOf(f32);
 const ple_dim: usize = main_model.dims.ple_dim;
 const vocab_size: usize = main_model.dims.vocab;
@@ -368,18 +383,10 @@ pub const Qwen4Session = struct {
                         .sequence = .{ .workers = sms, .lanes = 32 },
                     },
                 );
-                // Pre-capture full (`prefill_rows`) and half (`prefill_half`) prefill graphs so
-                // arbitrary prompt lengths pay zero graph capture stalls and bound graph memory.
-                try prefill_gpu.?.setRows(prefill_rows);
-                try prefill_gpu.?.reset();
-                try prefill_gpu.?.run(.phases_graph);
-                if (comptime prefill_half > 0) {
-                    try prefill_gpu.?.setRows(prefill_half);
-                    try prefill_gpu.?.reset();
-                    try prefill_gpu.?.run(.phases_graph);
-                }
-                if (comptime prefill_quarter > 0) {
-                    try prefill_gpu.?.setRows(prefill_quarter);
+                // Pre-capture power-of-two prefill CUDA graphs (`prefill_rows` down to `32`)
+                // so prompts of any length pay zero graph capture stalls.
+                inline for (prefill_graph_sizes) |sz| {
+                    try prefill_gpu.?.setRows(sz);
                     try prefill_gpu.?.reset();
                     try prefill_gpu.?.run(.phases_graph);
                 }
@@ -1181,20 +1188,10 @@ pub const Qwen4Session = struct {
         // Run large batched chunks on the shared-state `prefill_gpu` engine
         // (leaving at least 1 final token for `main_gpu` to produce `logits`/`top1`).
         if (self.prefill_gpu) |*pf| {
-            while (prompt.len - pos > prefill_rows) {
-                try self.runPrefillChunk(pf, prompt, pos, prefill_rows);
-                pos += prefill_rows;
-            }
-            if (comptime prefill_half > 0) {
-                if (prompt.len - pos > prefill_half) {
-                    try self.runPrefillChunk(pf, prompt, pos, prefill_half);
-                    pos += prefill_half;
-                }
-            }
-            if (comptime prefill_quarter > 0) {
-                if (prompt.len - pos > prefill_quarter) {
-                    try self.runPrefillChunk(pf, prompt, pos, prefill_quarter);
-                    pos += prefill_quarter;
+            inline for (prefill_graph_sizes) |sz| {
+                while (prompt.len - pos > sz) {
+                    try self.runPrefillChunk(pf, prompt, pos, sz);
+                    pos += sz;
                 }
             }
             if (pos > start_pos) try self.main_gpu.setPosition(@intCast(pos));

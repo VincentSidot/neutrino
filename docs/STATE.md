@@ -166,9 +166,14 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
       `reasoning_effort=high`), `GET /health`, `GET /v1/models`,
       `POST /v1/chat/completions` (streaming SSE & JSON + streaming `stop`
       sequences), `POST /v1/completions`, `OPTIONS *` CORS, default port `8081`.
-      Live-verified on RTX 3090 (`21,983 / 24,122 MiB` at **32k ctx** + MTP +
-      `r=64` prefill: **`677 tok/s` prefill**, **`203.2 tok/s` decode** over
-      5,453 output tokens, `MTP 74%`).
+      Live-verified on RTX 3090 (`-Dmax-rows=4 -Dprefill-rows=1024 -Dact-bits=8
+      -Dmtp-head-q4k=true -Dmtp-draft-vocab=65536 -Dkv-q4-1=true -Dmax-ctx=32768`,
+      power-of-two CUDA graph ladder `1024→512→256→128→64→32` in both `session.zig`
+      and `scheduler.zig` + `--prefill-chunk`): **`21,681 / 24,122 MiB` (`21.17 GiB
+      <= 22 GiB`)** at **32k ctx** + MTP + **`r=1024` prefill**: **`2,106.4 tok/s`
+      live HTTP prefill** (`2,006` prompt tokens in `952.3 ms` TTFT incl. `kv_q4_1`
+      + full MTP catch-up + PLE gather, **3.1×** vs `r=64` `677 tok/s`), **`238.6
+      tok/s` decode** (`MTP 64%`).
   - **8-bit QSA KV + `idx_k` ring (`lot6-kv`, `#7`, 2026-12-09)**:
     - Rollback-safe power-of-2 ring (`idxRawRing >= 16`, 8 KiB fixed) for raw
       indexer keys in all modes (100 % bit-exact on F16: `p1` KL `7.008e-3`,

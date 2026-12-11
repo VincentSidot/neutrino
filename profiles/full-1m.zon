@@ -1,13 +1,14 @@
 .{
-    .description = "Full 1M context, 8 concurrent slots, Elastic VRAM, SealKV q4_1 + host KV + hot LRU 2048 + MTP 64k shortlist + r=1024 prefill",
-    .max_slots = 8,
-    .max_rows = 8,
+    .description = "Full 1M context, 4 VRAM slots (unlimited queued), Elastic VRAM (100% resident <= 22000 MiB), SealKV q4_1 + host KV + hot LRU 512 + MTP Q4_K 64k (K<=5) + r=1024 prefill",
+    .max_slots = 4,
+    .max_rows = 6,
     .prefill_rows = 1024,
     .act_bits = 8,
+    .mtp_head_q4k = true,
     .mtp_draft_vocab = 65536,
     .kv_q4_1 = true,
     .kv_host = true,
-    .kv_hot_blocks = 2048,
+    .kv_hot_blocks = 512,
     .max_ctx = 1048576,
     .elastic_vram = true,
 }

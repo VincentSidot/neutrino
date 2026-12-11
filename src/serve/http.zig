@@ -1417,11 +1417,13 @@ fn dispatchRequest(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/v1/models")) {
-        var buf: [512]u8 = undefined;
+        const has_vis = backend.hasVision();
+        const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
+        var buf: [640]u8 = undefined;
         const body = std.fmt.bufPrint(
             &buf,
-            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d}}}]}}\n",
-            .{ model_id, backend.maxContext() },
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}}}}]}}\n",
+            .{ model_id, backend.maxContext(), input_json, has_vis },
         ) catch "{\"object\":\"list\",\"data\":[]}\n";
         try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
         return;

@@ -437,6 +437,10 @@ pub fn Scheduler(comptime Spec: type) type {
 
         // Reusable host scratch buffers (zero per-step allocations).
         ple_batch: if (Spec.has_ple) []f32 else void,
+        ple_batch_next: if (Spec.has_ple) []f32 else void,
+        prefetched_ple_req_id: RequestId = 0,
+        prefetched_ple_pos: usize = 0,
+        prefetched_ple_len: usize = 0,
         tok_batch: []u32,
         logits_batch: []f32,
         match_pages_scratch: []u32,
@@ -555,6 +559,8 @@ pub fn Scheduler(comptime Spec: type) type {
             const batch_cap = @max(max_rows, prefill_rows);
             const ple_batch = if (comptime Spec.has_ple) try gpa.alloc(f32, batch_cap * ple_dim) else @as(void, {});
             errdefer if (comptime Spec.has_ple) gpa.free(ple_batch);
+            const ple_batch_next = if (comptime Spec.has_ple) try gpa.alloc(f32, batch_cap * ple_dim) else @as(void, {});
+            errdefer if (comptime Spec.has_ple) gpa.free(ple_batch_next);
             const tok_batch = try gpa.alloc(u32, batch_cap);
             errdefer gpa.free(tok_batch);
             const logits_batch = try gpa.alloc(f32, max_rows * vocab_size);
@@ -645,6 +651,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 .vram_used_mib = mem_info.used() / (1 << 20),
                 .vram_total_mib = mem_info.total / (1 << 20),
                 .ple_batch = ple_batch,
+                .ple_batch_next = ple_batch_next,
                 .tok_batch = tok_batch,
                 .logits_batch = logits_batch,
                 .match_pages_scratch = match_pages_scratch,
@@ -671,7 +678,10 @@ pub fn Scheduler(comptime Spec: type) type {
             self.gpa.free(self.match_pages_scratch);
             self.gpa.free(self.logits_batch);
             self.gpa.free(self.tok_batch);
-            if (comptime Spec.has_ple) self.gpa.free(self.ple_batch);
+            if (comptime Spec.has_ple) {
+                self.gpa.free(self.ple_batch_next);
+                self.gpa.free(self.ple_batch);
+            }
             for (&self.catchup_graphs) |*slot| {
                 if (slot.*) |exec| release(exec.destroy());
                 slot.* = null;
@@ -732,7 +742,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     const c: *@This() = @ptrCast(@alignCast(raw_ctx));
                     if (comptime Spec.is_moe) {
                         if (c.sched.elastic_pool) |*ep| {
-                            if (prev_mib > 0) _ = ep.setBudget(prev_mib, null, c.sched.main_gpu.stream, false) catch {};
+                            if (prev_mib > 0) _ = ep.setBudget(prev_mib, null, c.sched.main_gpu.stream, true) catch {};
                         }
                     }
                 }
@@ -1777,6 +1787,20 @@ pub fn Scheduler(comptime Spec: type) type {
             try self.ensureWritablePages(req, first_lp, last_lp);
 
             const is_multimodal = req.images.len > 0;
+            const ple_hit = comptime_ple: {
+                if (comptime !Spec.has_ple) break :comptime_ple false;
+                if (self.prefetched_ple_req_id == req.id and
+                    self.prefetched_ple_pos == req.pos and
+                    self.prefetched_ple_len == chunk)
+                {
+                    const tmp = self.ple_batch;
+                    self.ple_batch = self.ple_batch_next;
+                    self.ple_batch_next = tmp;
+                    self.prefetched_ple_req_id = 0;
+                    break :comptime_ple true;
+                }
+                break :comptime_ple false;
+            };
             for (0..chunk) |i| {
                 const gpos = req.pos + i;
                 var tok_id = req.tokens.items[gpos];
@@ -1790,8 +1814,10 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
                 self.tok_batch[i] = tok_id;
                 if (comptime Spec.has_ple) {
-                    const pv = try self.ple.gather(self.io, req.tokens.items[0..req.prompt_len], gpos);
-                    @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
+                    if (!ple_hit) {
+                        const pv = try self.ple.gather(self.io, req.tokens.items[0..req.prompt_len], gpos);
+                        @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
+                    }
                 }
             }
 
@@ -1834,6 +1860,25 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
                 const use_graph = !is_multimodal and prefill_ladder.isGraph(chunk);
                 try p.enqueue(if (use_graph) .ops_graph else .ops);
+                // Overlap CPU PLE gather for the next prefill chunk with GPU execution of this chunk.
+                if (comptime Spec.has_ple) {
+                    const next_pos = req.pos + chunk;
+                    if (next_pos < prefill_end) {
+                        const next_rem = prefill_end - next_pos;
+                        var next_chunk = @min(max_c, next_rem);
+                        if (deepest_page_tok > next_pos and next_pos + next_chunk > deepest_page_tok) {
+                            next_chunk = deepest_page_tok - next_pos;
+                        }
+                        next_chunk = prefill_ladder.snap(next_chunk);
+                        for (0..next_chunk) |ni| {
+                            const pv = try self.ple.gather(self.io, req.tokens.items[0..req.prompt_len], next_pos + ni);
+                            @memcpy(self.ple_batch_next[ni * ple_dim ..][0..ple_dim], pv);
+                        }
+                        self.prefetched_ple_req_id = req.id;
+                        self.prefetched_ple_pos = next_pos;
+                        self.prefetched_ple_len = next_chunk;
+                    }
+                }
                 try p.wait();
             } else {
                 // 1-token fallback on `main_gpu` when no companion prefill engine was provided.
@@ -1854,14 +1899,14 @@ pub fn Scheduler(comptime Spec: type) type {
             req.pos += chunk;
 
             // Checkpoint full 64-token pages into RadixPageCache at the prompt's deepest page
-            // boundary (or every 1024 tokens during very long prefills). Skip multimodal prompts
+            // boundary (or every 4096 tokens during very long prefills). Skip multimodal prompts
             // because `<|image_pad|>` token IDs alias across distinct images.
             if (!is_multimodal and
                 self.radix.max_checkpoint_bytes > 0 and
                 req.pos >= page_size and
                 (req.pos % page_size) == 0 and
                 req.pos > req.last_checkpoint_pos and
-                (req.pos == deepest_page_tok or req.pos - req.last_checkpoint_pos >= 1024))
+                (req.pos == deepest_page_tok or req.pos - req.last_checkpoint_pos >= 4096))
             {
                 const snap = try self.saveSlotSnapshot(slot);
                 const n_pages = req.pos / page_size;
@@ -1955,8 +2000,10 @@ pub fn Scheduler(comptime Spec: type) type {
 
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool) |*ep| {
-                    try self.main_gpu.readMoeLog(self.moe_log_buf);
-                    try ep.onDecodeStep(self.moe_log_buf, max_rows, b_len, self.main_gpu.stream);
+                    if (!ep.isFullyResident()) {
+                        try self.main_gpu.readMoeLog(self.moe_log_buf);
+                        try ep.onDecodeStep(self.moe_log_buf, max_rows, b_len, self.main_gpu.stream);
+                    }
                 }
             }
         }
@@ -2046,12 +2093,15 @@ pub fn Scheduler(comptime Spec: type) type {
                 return 1;
             }
 
-            // Speculative draft + verify step (`1 + K` tokens, `K <= min(max_rows - 1, 3)`).
+            // Speculative draft + verify step:
+            // - Prompt-lookup n-gram drafts up to `max_rows - 1` (0 GPU cost; huge win on code edits).
+            // - Native MTP (`blk.40`) drafts up to `min(max_rows - 1, 5)` gated by `margin_thresh`.
             const mtp = &self.mtp_gpu.?;
             const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
             const rem_ctx = main_model.limits.max_ctx - req.pos - 1;
-            const max_k: u32 = @intCast(@min(@as(usize, @min(max_rows - 1, 3)), @min(rem_gen - 1, rem_ctx)));
-            if (max_k == 0) {
+            const lookup_max_k: u32 = @intCast(@min(@as(usize, max_rows - 1), @min(rem_gen - 1, rem_ctx)));
+            const mtp_max_k: u32 = @min(lookup_max_k, 5);
+            if (lookup_max_k == 0) {
                 try self.exitSoloMtp();
                 const batch = [_]usize{req_idx};
                 try self.stepBatchedDecode(&batch);
@@ -2064,7 +2114,7 @@ pub fn Scheduler(comptime Spec: type) type {
 
             // Draft using prompt-lookup n-gram first, then native MTP (`blk.40`).
             var lookup_k = if (req.opts.prompt_lookup_n > 0)
-                session.lookupNgramDraft(req.tokens.items, req.pos, req.opts.prompt_lookup_n, max_k, pass_tokens[1..])
+                session.lookupNgramDraft(req.tokens.items, req.pos, req.opts.prompt_lookup_n, lookup_max_k, pass_tokens[1..])
             else
                 0;
             // Never draft tokens past a stop token (#46).
@@ -2097,7 +2147,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 var d_in: u32 = req.pending_token;
                 var d0_rows: u32 = 1;
                 var d0_toks: [max_rows]u32 = undefined;
-                for (0..max_k) |d_idx| {
+                for (0..mtp_max_k) |d_idx| {
                     if (d_idx == 0) {
                         d0_rows = self.solo_mtp_pending + 1;
                         for (0..self.solo_mtp_pending) |pi| d0_toks[pi] = self.solo_mtp_pending_toks[pi];
@@ -2243,8 +2293,10 @@ pub fn Scheduler(comptime Spec: type) type {
             }
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool) |*ep| {
-                    try self.main_gpu.readMoeLog(self.moe_log_buf);
-                    try ep.onDecodeStep(self.moe_log_buf, max_rows, verify_rows, self.main_gpu.stream);
+                    if (!ep.isFullyResident()) {
+                        try self.main_gpu.readMoeLog(self.moe_log_buf);
+                        try ep.onDecodeStep(self.moe_log_buf, max_rows, verify_rows, self.main_gpu.stream);
+                    }
                 }
             }
             return committed;

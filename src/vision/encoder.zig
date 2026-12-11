@@ -131,6 +131,9 @@ pub const VisionEncoder = struct {
     fn_flash_attn: cuda.Function,
 
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
+    /// Optional lazily-populated pinned host mirror of `mmproj` weights (0 MiB VRAM at rest,
+    /// 0 MiB host RAM until the first vision request; streams at full PCIe DMA bandwidth).
+    pinned_weights: ?cuda.memory.HostBuffer = null,
 
     /// Parse `mmproj_path` header and load the compiled vision GPU kernels.
     /// Allocates **0 bytes** of weight VRAM until `encodeBatch` is called.
@@ -265,8 +268,9 @@ pub const VisionEncoder = struct {
         };
     }
 
-    /// Release CPU metadata and unload the CUDA kernel module.
+    /// Release CPU metadata, pinned host mirror (if populated), and unload the CUDA kernel module.
     pub fn deinit(self: *VisionEncoder, gpa: Allocator) void {
+        if (self.pinned_weights) |buf| cuda.memory.freeHost(buf) catch {};
         self.module.unload() catch {};
         gpa.free(self.offsets.layers);
         gpa.free(self.path);
@@ -323,7 +327,7 @@ pub const VisionEncoder = struct {
     /// borrowing VRAM via `borrow`), encodes every image, copies embeddings to
     /// host, and immediately frees all vision VRAM.
     pub fn encodeBatch(
-        self: *const VisionEncoder,
+        self: *VisionEncoder,
         gpa: Allocator,
         io: std.Io,
         raw_images: []const image.RgbImage,
@@ -404,7 +408,38 @@ pub const VisionEncoder = struct {
         return results;
     }
 
-    fn uploadWeights(self: *const VisionEncoder, gpa: Allocator, io: std.Io, dst_dev: DevicePtr) Error!void {
+    fn uploadWeights(self: *VisionEncoder, gpa: Allocator, io: std.Io, dst_dev: DevicePtr) Error!void {
+        // Lazily cache `mmproj` weights in pinned host RAM on first vision call so
+        // subsequent requests transfer via a single full-bandwidth PCIe DMA (~70 ms)
+        // with zero disk I/O and 0 MiB VRAM at rest.
+        if (self.pinned_weights == null) {
+            if (cuda.memory.hostAlloc(@intCast(self.weights_bytes), .{})) |buf| {
+                const file = std.Io.Dir.openFileAbsolute(io, self.path, .{}) catch {
+                    cuda.memory.freeHost(buf) catch {};
+                    return error.ReadFailed;
+                };
+                defer file.close(io);
+                const slice: []u8 = buf;
+                var done: usize = 0;
+                const chunk_cap: usize = 32 * 1024 * 1024;
+                while (done < slice.len) {
+                    const want = @min(chunk_cap, slice.len - done);
+                    _ = file.readPositionalAll(io, slice[done .. done + want], self.data_offset + @as(u64, done)) catch {
+                        cuda.memory.freeHost(buf) catch {};
+                        return error.ReadFailed;
+                    };
+                    done += want;
+                }
+                self.pinned_weights = buf;
+            } else |_| {
+                // Fall back to streaming pageable upload if pinned RAM is unavailable.
+            }
+        }
+        if (self.pinned_weights) |buf| {
+            try cuda.memory.copyHtoD(dst_dev, buf);
+            return;
+        }
+
         const file = std.Io.Dir.openFileAbsolute(io, self.path, .{}) catch return error.ReadFailed;
         defer file.close(io);
 

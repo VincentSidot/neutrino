@@ -684,6 +684,17 @@ pub fn Pool(comptime Spec: type) type {
             try self.flushDirtyPtrs(main_stream);
         }
 
+        /// True when all slabs are allocated, all experts are resident in VRAM, and no
+        /// async H2D promotions are inflight (decode steps can skip `readMoeLog` DtoH).
+        pub fn isFullyResident(self: *const Self) bool {
+            if (self.allocated_slabs < max_sl) return false;
+            if (self.free_slots.items.len > 0) return false;
+            for (self.inflight) |inf| {
+                if (inf.active) return false;
+            }
+            return true;
+        }
+
         /// Returns current residency, VRAM footprint, and cache hit-rate statistics.
         pub fn stats(self: *const Self) Stats {
             var res: u32 = 0;

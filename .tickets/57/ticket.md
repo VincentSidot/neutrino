@@ -25,6 +25,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 note: Targeted hazard audit completed across src/blocks/qwen4/{layer,prefill,sealkv}.zig, src/blocks/ops/attn.zig, src/quant/{iq4,k_quants,q6_k}.zig, and src/weights/ple.zig: (1) all @min calls checked for integer narrowing trap (0 defects); (2) all 8 ctaAfter epilogues checked (only gdn_delta_update_sq and moe_router use cross-CTA atomics, both follow acq_rel + bar.sync + ld.global.cg); (3) all @atomicRmw histograms checked — found 1 missing L1 bypass on global g_hist[b0] read in qsaIdxHistMultiCta (layer.zig:2684), hardened to ld.global.cg.u32 in commit 4659a89; (4) multi-row cross-row reads guarded by qwen4:rows4 + qwen4-dedup-mask mutation; (5) host slot/pos/page-table bounds guarded in #60; (6) all SMEM <= 24 KiB on 2-CTA/SM kernels and all quant decoders have bit-exact ggml unit tests.
 
 ## Attachments
 

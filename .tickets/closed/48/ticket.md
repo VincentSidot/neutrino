@@ -1,7 +1,7 @@
 ---
 id: 48
 title: check.py does not know Qwen4: no recorded fingerprints, no mutations
-status: OPEN
+status: CLOSED
 priority: high
 area: check
 target: review-2026-12-10
@@ -29,6 +29,8 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 note: Added Qwen4 suite (--model all|qwen4|inkling) to tools/check.py + tests/fingerprints.json: qwen4:p1, qwen4:rows4, qwen4:mtp (default, 47s cached) and qwen4:long1, qwen4:prefill (r=256), qwen4:scheduler (Phases 1..5) (--full), plus qwen4-tokenizer. Added and verified all 4 Qwen4 mutations CAUGHT on RTX 3090: qwen4-alias-group (3s comptime), qwen4-cta-after (45s), qwen4-dedup-mask (99s), qwen4-page-table (63s).
+- 2026-12-11 OPEN -> CLOSED: Qwen4 fingerprints and 4 verified Qwen4 mutations live in tools/check.py and tests/fingerprints.json
 
 ## Attachments
 

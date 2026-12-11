@@ -1,7 +1,7 @@
 ---
 id: 54
 title: Decision: precision policy for Qwen4 (headline numbers use 8-bit activations; say what 'lossless' means)
-status: OPEN
+status: CLOSED
 priority: medium
 area: docs
 target: review-2026-12-10
@@ -26,6 +26,8 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 note: Measured -Dact-bits=16 vs -Dact-bits=8 side-by-side on RTX 3090 (2026-12-11, test-qwen4, F16 KV): act-bits=16 gives p1 KL=6.879e-3 (8/8 top-1), long1 ppl=4.9640, sparse KL=8.102e-5 (16/16), 159.4/134.3 tok/s; act-bits=8 gives p1 KL=7.625e-3 (r=1)/7.008e-3 (r=4) (8/8 top-1, below llama.cpp CPU-vs-CUDA spread 9.912e-3), long1 ppl=4.9507 (closer to llama.cpp 4.9170 than act-bits=16 because llama.cpp uses Q8_1 activations), sparse KL=1.411e-4 (16/16), 185.6/152.9-167.7 tok/s (+16.4% decode + 4.6k prefill). Documented precision policy table and clarified 'lossless' = bit-exact against own single-step decode with reference distance stated in docs/STATE.md and docs/models/qwen4-35b-a3b.md.
+- 2026-12-11 OPEN -> CLOSED: Measured 16-bit vs 8-bit side by side, documented precision policy, and clarified lossless wording
 
 ## Attachments
 

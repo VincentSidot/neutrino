@@ -1,7 +1,7 @@
 ---
 id: 56
 title: Docs: STATE.md has become a 723-line changelog; AGENTS.md knows neither Qwen4, nor the server, nor the tickets
-status: OPEN
+status: CLOSED
 priority: medium
 area: docs
 target: review-2026-12-10
@@ -22,6 +22,8 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 note: Slimmed docs/STATE.md from 731 to ~146 lines (one screen per model, speed tables, precision policy, check.py coverage, leads/decisions/known holes), archived Qwen4 per-lot log to docs/design/qwen4-notebook.md, and updated AGENTS.md with Qwen4, neutrino-serve, profiles, test-qwen4* harnesses, tools/ticket.py, build options, and roadmap status.
+- 2026-12-11 OPEN -> CLOSED: STATE.md slimmed, Qwen4 notebook archived, AGENTS.md updated
 
 ## Attachments
 

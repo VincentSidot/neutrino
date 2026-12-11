@@ -5,13 +5,17 @@ persistent megakernel**, in pure Zig, on **one RTX 3090** (sm_86, 24 GB,
 936 GB/s, no FP4/FP8 hardware), and measure how close it gets to the hardware
 limits.
 
-The model is a pretext. The first target is Inkling 2 Mini (see
+The model is a pretext. The first target is **Inkling 2 Mini** (see
 `docs/models/inkling-2-mini.md`), chosen because it is latency-bound: that is
-where fusion matters most. Later models must fit the same engine.
+where fusion matters most. The second (and active serving) target is
+**Qwen4-35B-A3B** (`qwen4exp`, see `docs/models/qwen4-35b-a3b.md`), proving the
+engine is generic across hybrid GDN + sparse QSA + MoE + PLE/Engram + native
+MTP architectures.
 
-`docs/STATE.md` says where the engine is now: speed, where a token's time
-goes, what is checked, open leads and decisions. Read it first and keep it
-true; `docs/design/architecture.md` is the notebook behind it.
+`docs/STATE.md` says where the engine is now: speed, precision policy,
+what is checked, open leads and decisions. Read it first and keep it true;
+`docs/design/architecture.md` (Inkling) and `docs/design/qwen4-notebook.md`
+(Qwen4) are the notebooks behind it.
 
 Kernels are written in Zig and compiled through Zig's NVPTX backend
 (Zig → PTX → SASS). The host side is Zig on the CUDA Driver API (`libcuda`).
@@ -52,17 +56,39 @@ with `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition`. Run
 and check `zig version` before trusting a compile error.
 
 ```sh
-zig build            # build
-zig build run -- …   # run
-zig build test       # unit tests
-zig build lint       # zlinter; must pass (warnings allowed, errors not)
-zig build fmt        # format in place
+zig build                                    # build default target
+zig build run -- …                           # run CLI info/tool
+zig build test                               # unit tests (default / Qwen4 + serve + tokenizer)
+zig build test -Dtarget-model=inkling2_mini  # unit tests + Inkling kernels
+zig build lint                               # zlinter; must pass (warnings allowed, errors not)
+zig build fmt                                # format in place
+zig build profiles                           # list ZON build profiles in profiles/
+zig build build-serve -Dprofile=full-1m      # build zig-out/bin/neutrino-serve (see profiles/)
+zig build serve -Dprofile=solo-32k -- …      # build and launch OpenAI-compatible HTTP/SSE server
 ```
 
-A git pre-commit hook (`.githooks/pre-commit`) runs `zig build lint` (advisory:
-errors are reported, the commit goes through) then `zig build test` (blocking).
-Enable it once per clone with `git config core.hooksPath .githooks`; it uses
-`zig` from PATH, or `$ZIG` if set. Run `zig build fmt` before committing.
+Key build options (combinable or selected via `-Dprofile=<name>`):
+- `-Dtarget-model=<name>`: `toy` (default), `inkling2_mini`, `qwen4_35b_a3b`, `qwen4_mtp`, etc.
+- `-Dprofile=<name>`: `full-1m`, `solo-32k`, `solo-1m`, `low-vram-elastic` (`profiles/*.zon`).
+- `-Dact-bits=8|16`: activation quantisation (`16` default so Inkling fingerprints stay untouched; `8` for Qwen4 headline speed — see precision policy in `docs/STATE.md`).
+- `-Dmax-rows=N`, `-Dmax-slots=N`, `-Dprefill-rows=N`, `-Dmax-ctx=N`: batching, multi-client slots (`> 1` selects `ContinuousScheduler`), batched prefill chunk cap, and context ceiling.
+- `-Dkv-q8-0=true`, `-Dkv-q4-1=true` (SealKV `RHT256 + q4_1 + Sink16`), `-Dkv-host=true -Dkv-hot-blocks=N` (2-tier pinned host RAM + VRAM LRU).
+- `-Delastic-vram=true`: elastic MoE expert offloading (`160 x 104 MiB` VRAM slabs + host mirror, `--auto-vram`).
+- `-Dmtp-head-q4k=true`, `-Dmtp-draft-vocab=N`: compact MTP draft LM head.
+- `-Dfast-host=true`: `.Debug` host binary while GPU NVPTX kernels stay `.ReleaseFast` (`~3.3x` faster host iteration).
+
+GPU & reference harnesses (pass `-Dmodel=<gguf> -Dref=<ref_dir>` for Qwen4):
+- Inkling: `test-barrier`, `test-layer`, `test-ref`, `test-inkling`.
+- Qwen4: `test-qwen4-tokenizer`, `test-qwen4-layer`, `test-qwen4`, `test-qwen4-mtp`,
+  `test-qwen4-prefill`, `test-qwen4-kv2tier`, `test-qwen4-prefix-cache`,
+  `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`.
+
+Tickets live in `.tickets/` and are managed with `tools/ticket.py` (`list`,
+`show <id>`, `new`, `note <id>`, `close <id>`, `refs`). A git pre-commit hook
+(`.githooks/pre-commit`) runs `zig build lint` (advisory), `tools/ticket.py`
+marker check, and `zig build test` (blocking). Enable it once per clone with
+`git config core.hooksPath .githooks`; it uses `zig` from PATH, or `$ZIG` if
+set. Run `zig build fmt` before committing.
 
 The harnesses embed kernels assembled by `ptxas` when it is installed
 (`-Dcubin=false` embeds PTX for the driver to JIT at first load instead).
@@ -86,9 +112,10 @@ Silent numerical bugs (a wrong scale, a wrong layout, a wrong index) are the
 main risk: they produce plausible-looking garbage with no error.
 
 ```sh
-tools/check.py           # lint, unit tests, then on the card the barrier's stress test and the fused plan against tests/fingerprints.json
-tools/check.py --full    # also the CPU twin (level 0 and the fused plan) and the long prompt
-tools/check.py mutate    # breaks the code on purpose: every mutation must make a check fail
+tools/check.py                   # lint, unit tests (default + inkling2_mini), Qwen4 tokenizer, then GPU checks for Inkling and Qwen4 against tests/fingerprints.json
+tools/check.py --model qwen4     # Qwen4 suite only (p1, rows=4, mtp; add --full for long1@2112, prefill, scheduler)
+tools/check.py --full            # also CPU twin, Inkling long1@2048, Qwen4 long1@2112, prefill, scheduler
+tools/check.py mutate [NAME...]  # breaks the code on purpose (Inkling + Qwen4): every mutation must make a check fail
 ```
 
 A harness prints a fingerprint of its logits and of its state. A change
@@ -182,15 +209,21 @@ The GPU also drives the desktop (Hyprland). Breaking it means a reboot.
 Each step has a measurable exit criterion; do not start the next one before it
 is met. Steps are generic; the first target model is where they are proven.
 
-1. Module architecture and the comptime model-description format.
+1. Module architecture and the comptime model-description format. *(Done)*
 2. Reference harness: dump intermediate tensors and logits from the model's
-   reference implementation for a fixed set of prompts.
-3. First hot kernel (for Inkling: the NVFP4 MoE GEMV), validated and benchmarked
-   against the reference engine's equivalent kernel.
-4. One full block, unfused, matching the reference tensor by tensor.
+   reference implementation for a fixed set of prompts. *(Done: Inkling + Qwen4)*
+3. First hot kernel (NVFP4 MoE GEMV for Inkling; `IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`
+   for Qwen4), validated and benchmarked against the reference engine. *(Done)*
+4. One full block, unfused, matching the reference tensor by tensor. *(Done)*
 5. Full decode, unfused, with CUDA graphs: KL-validated, at least as fast as the
-   reference engine.
+   reference engine. *(Done)*
 6. Progressive fusion, then a persistent megakernel, measured at every step
-   (kernels per token, fraction of the bandwidth ceiling).
-7. Prefill, speculative decoding, OpenAI-compatible server.
-8. A second model, to prove the engine is generic.
+   (kernels per token, fraction of the bandwidth ceiling). *(Done: Inkling
+   closed at 98 tok/s = 1.65x llama.cpp; Qwen4 fused via atomic last-CTA
+   epilogues at 601 launches/tok)*
+7. Prefill, speculative decoding, OpenAI-compatible server. *(Done on Qwen4:
+   4,591 tok/s batched prefill, native `blk.40` MTP up to 343 tok/s, continuous
+   batching 1M ctx + Elastic VRAM + Tool Calling HTTP/SSE server; Inkling has
+   multi-row passes and stand-in draft transactions)*
+8. A second model, to prove the engine is generic. *(Done: Qwen4-35B-A3B on the
+   same engine, `ServeSpec`, and reusable `src/blocks/ops/`)*

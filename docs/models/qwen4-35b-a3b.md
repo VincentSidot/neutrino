@@ -6,19 +6,23 @@ Hyper-Connections and an offloaded Per-Layer N-Gram Embedding table (PLE /
 Engram).
 
 > Status: **End-to-end validated, deeply optimized (`phases_graph`, Lot 4c), and
-> running native MTP (`blk.40`, Lot 5) lossless speculative decoding on RTX 3090
-> (2026-12-08).** Single-token decode hits **173.9–174.3 tok/s** (ctx ~76,
-> **+27.7 % faster than `llama.cpp` CUDA `136.5 tok/s`**, peak **20,186 MiB**)
-> and **167.7 tok/s** (ctx ~2180 sparse top-512). Native MTP (`blk.40`, sharing
-> `token_embd` + `output` with 0 duplication, `-Dmax-rows=3`, adaptive
-> `K ∈ {1, 2}` gated on `top1 − top2 ≥ 1.5`, peak **20,900 MiB**) hits
-> **208–247 tok/s** across diverse prose/code workloads (mean **228.0 tok/s**,
-> **+31.6 % faster than `llama.cpp` MTP `187.4 tok/s`** on the exact same
-> prompt) and **274.0 tok/s** on sparse recall at ctx 2048 — **100 % lossless**
-> bit-exact greedy decode. Facts marked `[gguf]` were read directly from the
-> downloaded Unsloth `UD-IQ4_XS` shards with `tools/gguf_list.py --meta`, and
-> operator equations were verified against `llama.cpp` `4e79b8616`
-> (`src/models/qwen4exp.cpp` and `common/speculative.cpp`).
+> running native MTP (`blk.40`, Lot 5) speculative decoding (bit-exact against
+> neutrino's own `-Dact-bits=8` single-step decode, which sits at `p1` KL
+> `7.0–7.6e-3` and `long1` ppl `4.9507` vs `llama.cpp` `4.9170`) on RTX 3090
+> (2026-12-08, updated 2026-12-11).** Single-token decode hits **173.9–185.6
+> tok/s** (ctx ~76, **+28–36 % faster than `llama.cpp` CUDA `136.5 tok/s`**,
+> peak **20,186 MiB**) and **167.7 tok/s** (ctx ~2180 sparse top-512). Native
+> MTP (`blk.40`, sharing `token_embd` + `output` with 0 duplication,
+> `-Dmax-rows=3`, adaptive `K ∈ {1, 2}` gated on `top1 − top2 ≥ 1.5`, peak
+> **20,900 MiB**) hits **208–247 tok/s** across diverse prose/code workloads
+> (mean **228.0 tok/s**, **+31.6 % faster than `llama.cpp` MTP `187.4 tok/s`**
+> on the exact same prompt) and **274.0 tok/s** on sparse recall at ctx 2048 —
+> **100 % bit-exact against neutrino's own `-Dact-bits=8` greedy decode** (see
+> `docs/STATE.md` for `-Dact-bits=16` vs `-Dact-bits=8` precision comparison).
+> Facts marked `[gguf]` were read directly from the downloaded Unsloth
+> `UD-IQ4_XS` shards with `tools/gguf_list.py --meta`, and operator equations
+> were verified against `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp` and
+> `common/speculative.cpp`).
 
 ## Weights on disk `[gguf]`
 
@@ -190,7 +194,7 @@ SoA, `Q8_0`, `BF16`, `F16`, `F32`):
     Linux `mmap` for host PLE Shard 2 (`340 µs → 10 µs`), and a no-head CUDA
     graph prefix (`catchup_launches`) for teacher-forced MTP KV sync.
   - All `qwen4_mtp` kernels assemble with **`STACK: 0`, `LOCAL: 0`**.
-- **Measured performance (`zig build test-qwen4-mtp -Dact-bits=8 -Dmax-rows=3 -Dmtp-prompt=sweep`, 192 gen tokens, 100 % lossless)**:
+- **Measured performance (`zig build test-qwen4-mtp -Dact-bits=8 -Dmax-rows=3 -Dmtp-prompt=sweep`, 192 gen tokens, 100 % bit-exact vs own `-Dact-bits=8` single-step decode; `p1` KL `7.0–7.6e-3`, `long1` ppl `4.9507` vs `llama.cpp` `4.9170`)**:
   - **Optimal policy**: **`-Dmax-rows=3` + adaptive `K ∈ {1, 2}` (`top1 − top2 ≥ 1.5`)**
     strictly beats static `K=1`, `K=2`, and `K=3` on every workload (static `K=3`
     loses because single-step-trained `blk.40` drops to `17–41 %` on `d3` vs
@@ -304,7 +308,7 @@ Implemented in `src/serve/prefix_cache.zig` and wired into `Qwen4Session`
 
 ## Lot 5-speed2 — 100 % Lossless Decode Sprint (300+ tok/s)
 
-Measured on RTX 3090 with **32k full-VRAM `q8_0` context** (`-Dmax-ctx=32768 -Dkv-q8-0=true -Dact-bits=8 -Dmtp-head-q4k=true`, 100 % lossless greedy parity on every token, peak VRAM `<= 22,103 MiB < 22 GiB`, SM `1905–1950 MHz`, `62–70 °C`):
+Measured on RTX 3090 with **32k full-VRAM `q8_0` context** (`-Dmax-ctx=32768 -Dkv-q8-0=true -Dact-bits=8 -Dmtp-head-q4k=true`, 100 % bit-exact greedy parity against own single-step decode — `long1` ppl `4.9384` vs `llama.cpp` `4.9170`, peak VRAM `<= 22,103 MiB < 22 GiB`, SM `1905–1950 MHz`, `62–70 °C`):
 
 - **Coalesced SoA `IQ4_XS` repacking + dual-load pipelining** (`src/quant/iq4.zig`, `0` extra VRAM, bit-exact): contiguous `qs` (`LDG.E.128`) + contiguous 8-byte `headers`; `rowPartsXsPair` overlaps `gate` + `up` loads (`REG: 54 → 52`, `STACK: 0`).
 - **SM wave-tail balancing & HC parallelization** (`src/blocks/qwen4/layer.zig`): `moeAndShexpDown` `256 → 164 CTAs × 13 warps` (`2` CTAs/SM exact, `-36 %` SMEM staging), `hc_down` `260 → 80 CTAs × 13 warps` (`1` CTA/SM exact), `hc_gate_mix` parallel `prepareAfter` (`REG: 47 → 44`), QSA short-context single-launch radix select (`-20` launches at `max_ctx <= 32768`).

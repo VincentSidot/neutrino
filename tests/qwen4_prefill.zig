@@ -150,6 +150,198 @@ fn klDiv(ref_logits: []const f32, got_logits: []const f32) f64 {
     return kl;
 }
 
+fn prefillSingleStep(
+    main_gpu: *engine.Engine(main_layout),
+    ple: *PleSource,
+    prompt: []const u32,
+) !u32 {
+    try main_gpu.reset();
+    try main_gpu.setRows(1);
+    var last_tok: u32 = 0;
+    for (0..prompt.len) |pos| {
+        try main_gpu.writeRegister("tokens", std.mem.asBytes(&prompt[pos]));
+        try main_gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(try ple.gather(prompt, pos)));
+        try main_gpu.enqueue(.phases_graph);
+        var top1_buf: [2]u32 = undefined;
+        try main_gpu.readInts("top1", &top1_buf);
+        last_tok = top1_buf[0];
+    }
+    return last_tok;
+}
+
+fn prefillChunked(
+    main_gpu: *engine.Engine(main_layout),
+    prefill_gpu: *engine.Engine(prefill_layout),
+    ple: *PleSource,
+    ple_batch: []f32,
+    prompt: []const u32,
+    chunk_cap: u32,
+) !u32 {
+    try main_gpu.reset();
+    try prefill_gpu.reset();
+    var pos: usize = 0;
+    while (pos < prompt.len - 1) {
+        const chunk: u32 = @intCast(@min(@as(usize, chunk_cap), (prompt.len - 1) - pos));
+        try prefill_gpu.setRowsAsync(chunk);
+        try prefill_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(prompt[pos..][0..chunk]));
+        for (0..chunk) |r| {
+            const vals = try ple.gather(prompt, pos + r);
+            @memcpy(ple_batch[r * ple_dim ..][0..ple_dim], vals);
+        }
+        try prefill_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(ple_batch[0 .. chunk * ple_dim]));
+        try prefill_gpu.run(.phases_graph);
+        pos += chunk;
+    }
+    try main_gpu.setPosition(@intCast(prompt.len - 1));
+    try main_gpu.setRows(1);
+    try main_gpu.writeRegister("tokens", std.mem.asBytes(&prompt[prompt.len - 1]));
+    try main_gpu.writeRegister("ple_embd", std.mem.sliceAsBytes(try ple.gather(prompt, prompt.len - 1)));
+    try main_gpu.run(.phases_graph);
+    var top1_buf: [2]u32 = undefined;
+    try main_gpu.readInts("top1", &top1_buf);
+    return top1_buf[0];
+}
+
+const StateSlotMeta = struct {
+    visit_idx: usize,
+    slot_idx: usize,
+    layer: u32,
+    field: []const u8,
+    kind_tag: enum { f32_fixed, idx_k, kv_f16, kv_other },
+    fixed_bytes: usize,
+    kv_pos_bytes: usize,
+};
+
+const state_slot_metas: []const StateSlotMeta = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var list: []const StateSlotMeta = &.{};
+    for (main_layout.model_bound.visits, 0..) |entry, v_idx| {
+        const layer: u32 = entry.visit.layer orelse 999;
+        for (entry.visit.block.state, 0..) |slot, s_idx| {
+            switch (slot.kind) {
+                .shift => |sh| {
+                    const cells = if (main_layout.sized_for.max_rows == 1) sh.lags else sh.lags + main_layout.sized_for.max_rows;
+                    list = list ++ [_]StateSlotMeta{.{
+                        .visit_idx = v_idx,
+                        .slot_idx = s_idx,
+                        .layer = layer,
+                        .field = slot.field,
+                        .kind_tag = .f32_fixed,
+                        .fixed_bytes = @intCast(@as(u64, cells) * sh.channels * @sizeOf(f32)),
+                        .kv_pos_bytes = 0,
+                    }};
+                },
+                .recurrent => |rec| {
+                    const elems = if (rec.per_slot_elems > 0) rec.per_slot_elems else rec.elems;
+                    list = list ++ [_]StateSlotMeta{.{
+                        .visit_idx = v_idx,
+                        .slot_idx = s_idx,
+                        .layer = layer,
+                        .field = slot.field,
+                        .kind_tag = if (std.mem.eql(u8, slot.field, "idx_k") and main_layout.sized_for.kv_format != .f16) .kv_other else .f32_fixed,
+                        .fixed_bytes = @intCast(elems * @sizeOf(f32)),
+                        .kv_pos_bytes = 0,
+                    }};
+                },
+                .kv_full => |kv| {
+                    if (!main_layout.sized_for.kv_host) {
+                        list = list ++ [_]StateSlotMeta{.{
+                            .visit_idx = v_idx,
+                            .slot_idx = s_idx,
+                            .layer = layer,
+                            .field = slot.field,
+                            .kind_tag = if (main_layout.sized_for.kv_format == .f16) .kv_f16 else .kv_other,
+                            .fixed_bytes = 0,
+                            .kv_pos_bytes = @intCast(2 * @as(u64, kv.heads) * main_layout.sized_for.kv_format.bytesFor(kv.head_dim)),
+                        }};
+                    }
+                },
+                .kv_ring => {},
+            }
+        }
+    }
+    break :blk list;
+};
+
+fn stateDiffSummary(label: []const u8, a: []const u8, b: []const u8, prompt_len: usize) void {
+    var visits: [main_layout.visit_count]main_layout.Visit = undefined;
+    main_layout.fill(&visits, 0, 0);
+
+    var first_printed = false;
+    var worst_ssm: f32 = 0;
+    var worst_ssm_l: u32 = 0;
+    var worst_conv: f32 = 0;
+    var worst_conv_l: u32 = 0;
+    var worst_ple: f32 = 0;
+    var worst_ple_l: u32 = 0;
+    var worst_kv_bytes: usize = 0;
+    var worst_kv_max: f32 = 0;
+    var worst_kv_l: u32 = 0;
+    var worst_idx_bytes: usize = 0;
+    var worst_idx_max: f32 = 0;
+    var worst_idx_l: u32 = 0;
+
+    for (state_slot_metas) |meta| {
+        const off: usize = @intCast(visits[meta.visit_idx].state[meta.slot_idx]);
+        const bytes: usize = switch (meta.kind_tag) {
+            .f32_fixed => meta.fixed_bytes,
+            .idx_k => @min(meta.fixed_bytes, ((prompt_len + 15) / 16) * 256),
+            .kv_f16, .kv_other => prompt_len * meta.kv_pos_bytes,
+        };
+        if (bytes == 0 or off + bytes > a.len) continue;
+        const sa = a[off..][0..bytes];
+        const sb = b[off..][0..bytes];
+        var diff_bytes: usize = 0;
+        for (sa, sb) |xa, xb| {
+            if (xa != xb) diff_bytes += 1;
+        }
+        if (diff_bytes == 0) continue;
+        var max_abs: f32 = 0;
+        switch (meta.kind_tag) {
+            .f32_fixed => {
+                const fa = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(sa)));
+                const fb = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(sb)));
+                for (fa, fb) |xa, xb| max_abs = @max(max_abs, @abs(xa - xb));
+            },
+            .kv_f16, .idx_k => {
+                const fa = std.mem.bytesAsSlice(f16, @as([]align(2) const u8, @alignCast(sa)));
+                const fb = std.mem.bytesAsSlice(f16, @as([]align(2) const u8, @alignCast(sb)));
+                for (fa, fb) |xa, xb| max_abs = @max(max_abs, @abs(@as(f32, xa) - @as(f32, xb)));
+            },
+            .kv_other => {},
+        }
+        if (!first_printed) {
+            std.debug.print("    {s}: FIRST diff at L{d} {s} (diff_bytes={d}/{d}, max_abs={e:.3})\n", .{ label, meta.layer, meta.field, diff_bytes, bytes, max_abs });
+            first_printed = true;
+        }
+        if (std.mem.eql(u8, meta.field, "ssm_state") and max_abs > worst_ssm) {
+            worst_ssm = max_abs;
+            worst_ssm_l = meta.layer;
+        } else if (std.mem.eql(u8, meta.field, "ssm_conv") and max_abs > worst_conv) {
+            worst_conv = max_abs;
+            worst_conv_l = meta.layer;
+        } else if (std.mem.eql(u8, meta.field, "ple_conv") and max_abs > worst_ple) {
+            worst_ple = max_abs;
+            worst_ple_l = meta.layer;
+        } else if (std.mem.eql(u8, meta.field, "kv") and (max_abs > worst_kv_max or diff_bytes > worst_kv_bytes)) {
+            worst_kv_max = @max(worst_kv_max, max_abs);
+            worst_kv_bytes = @max(worst_kv_bytes, diff_bytes);
+            worst_kv_l = meta.layer;
+        } else if (std.mem.eql(u8, meta.field, "idx_k") and (max_abs > worst_idx_max or diff_bytes > worst_idx_bytes)) {
+            worst_idx_max = @max(worst_idx_max, max_abs);
+            worst_idx_bytes = @max(worst_idx_bytes, diff_bytes);
+            worst_idx_l = meta.layer;
+        }
+    }
+    if (!first_printed) {
+        std.debug.print("    {s}: IDENTICAL (0 diff bytes across all state slots!)\n", .{label});
+    } else {
+        std.debug.print("    {s}: worst ssm_state={e:.3}(L{d}) ssm_conv={e:.3}(L{d}) ple_conv={e:.3}(L{d}) kv={e:.3}({d}B,L{d}) idx_k={e:.3}({d}B,L{d})\n", .{
+            label, worst_ssm, worst_ssm_l, worst_conv, worst_conv_l, worst_ple, worst_ple_l, worst_kv_max, worst_kv_bytes, worst_kv_l, worst_idx_max, worst_idx_bytes, worst_idx_l,
+        });
+    }
+}
+
 fn prefillMainBaseline(
     main_gpu: *engine.Engine(main_layout),
     ple: *PleSource,
@@ -400,8 +592,13 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
     const got_logits = try gpa.alloc(f32, main_model.dims.vocab);
     defer gpa.free(got_logits);
 
-    // ---- 1. Exactness ladder: 2 (1+1), 5 (4+1), 33 (32+1), 257 (8*32+1) ----
-    inline for (.{ 2, 5, 33, 257 }) |plen| {
+    // ---- 1. Exactness ladder: 2 (1+1), 5 (4+1), 17 (16+1), 33 (32+1), 257 (8*32+1) ----
+    // Per-length KL bounds against single-step `main_gpu` (`Q8_16` + FP32 GDN/QSA vs
+    // `prefill_gpu`'s `Q8_32` + BF16 WY GDN + FP16 HMMA QSA, #55):
+    //   len=2: <2e-2, len=5: <2e-2, len=17: <2e-1, len=33: <1e-1, len=257: <5e-2.
+    const ladder_lens = [_]usize{ 2, 5, 17, 33, 257 };
+    const ladder_kl_max = [_]f64{ 2e-2, 2e-2, 2e-1, 1e-1, 5e-2 };
+    inline for (ladder_lens, ladder_kl_max) |plen, kl_bound| {
         const p = full_prompt[0..plen];
         _ = try prefillMainBaseline(&main_gpu, &ple, ple_batch, p[0 .. plen - 1]);
         try main_gpu.setRows(1);
@@ -441,6 +638,8 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
         var max_diff: f32 = 0;
         for (ref_logits, got_logits) |r, g| max_diff = @max(max_diff, @abs(r - g));
         std.debug.print("  [len={d:>3}] ref_top1={d} bat_top1={d} KL={e:.3} max_abs={d:.4}\n", .{ plen, ref_t1[0], got_t1[0], kl, max_diff });
+        try testing.expectEqual(ref_t1[0], got_t1[0]);
+        try testing.expect(kl < kl_bound);
     }
 
     // ---- 2. Sparse top-512 exactness check on 2112 tokens (long1, exercises sparse QSA > 2048!) ----
@@ -470,9 +669,56 @@ test "qwen4 batched prefill: shared-state exactness, VRAM, and throughput" {
             @memcpy(got_row_logits, multi[(last_rows - 1) * main_model.dims.vocab ..][0..main_model.dims.vocab]);
         }
         const kl_2112 = klDiv(ref_logits, got_row_logits);
+        const state_snap = try gpa.alloc(u8, main_layout.state_bytes);
+        defer gpa.free(state_snap);
+        try cuda.memory.copyDtoH(state_snap, main_gpu.state);
+        const out_fp = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(got_row_logits));
+        const st_fp = std.hash.Wyhash.hash(0, state_snap);
         std.debug.print("  [2112 tok sparse KL] ref_top1={d} bat_top1={d} KL={e:.3}\n", .{ ref_t1[0], bat_t, kl_2112 });
+        std.debug.print("  fingerprint: outputs {x:0>16}, state {x:0>16}\n", .{ out_fp, st_fp });
         try testing.expectEqual(ref_t1[0], bat_t);
         try testing.expect(kl_2112 < 1e-3);
+
+        // ---- 2b. #55 Pass-size tensor-by-tensor state comparison on 2112 tokens ----
+        if (prefill_rows >= 256 and !main_layout.sized_for.kv_host) {
+            const state_ref = try gpa.alloc(u8, main_layout.state_bytes);
+            defer gpa.free(state_ref);
+            const state_base = try gpa.alloc(u8, main_layout.state_bytes);
+            defer gpa.free(state_base);
+            const state_cur = try gpa.alloc(u8, main_layout.state_bytes);
+            defer gpa.free(state_cur);
+            const single_logits = try gpa.alloc(f32, main_model.dims.vocab);
+            defer gpa.free(single_logits);
+
+            std.debug.print("  [#55 state sweep on 2112 tok, compiled prefill_rows={d}]\n", .{prefill_rows});
+            const s_top1 = try prefillSingleStep(&main_gpu, &ple, p2112);
+            try main_gpu.readRegister("logits", single_logits);
+            try cuda.memory.copyDtoH(state_ref, main_gpu.state);
+            std.debug.print("    [single-step r=1] top1={d} KL_vs_r3={e:.3}\n", .{ s_top1, klDiv(ref_logits, single_logits) });
+
+            var have_base = false;
+            inline for (.{ 64, 128, 256, 512, 1024 }) |cap| {
+                if (cap <= prefill_rows) {
+                    const c_top1 = try prefillChunked(&main_gpu, &prefill_gpu, &ple, ple_batch, p2112, cap);
+                    try main_gpu.readRegister("logits", got_logits);
+                    try cuda.memory.copyDtoH(state_cur, main_gpu.state);
+                    const kl_s = klDiv(single_logits, got_logits);
+                    const kl_r3 = klDiv(ref_logits, got_logits);
+                    var max_l: f32 = 0;
+                    for (single_logits, got_logits) |r, g| max_l = @max(max_l, @abs(r - g));
+                    std.debug.print("    [chunk={d:>4}] top1={d} KL_vs_r1={e:.3} KL_vs_r3={e:.3} max_logit_abs={d:.4}\n", .{ cap, c_top1, kl_s, kl_r3, max_l });
+                    stateDiffSummary("vs r=1", state_ref, state_cur, p2112.len);
+                    if (!have_base) {
+                        @memcpy(state_base, state_cur);
+                        have_base = true;
+                    } else {
+                        stateDiffSummary("vs chunk=64", state_base, state_cur, p2112.len);
+                        // All pass sizes multiple of 32 must leave bit-exact identical state (#55).
+                        try testing.expect(std.mem.eql(u8, state_base, state_cur));
+                    }
+                }
+            }
+        }
     }
 
     // ---- 3. Throughput benchmark (warm PLE + pre-captured graphs) ----

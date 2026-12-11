@@ -2681,7 +2681,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         var acc: u32 = 0;
                         var b0: u32 = hist_bins - 1;
                         while (true) {
-                            const cnt = g_hist[b0];
+                            // Bypass L1 via `.cg` so the last CTA reads every other CTA's L2 atomics (#57).
+                            const cnt = asm volatile ("ld.global.cg.u32 %[v], [%[ptr]];"
+                                : [v] "=r" (-> u32),
+                                : [ptr] "l" (&g_hist[b0]),
+                            );
                             if (acc + cnt >= max_top_c) {
                                 g_meta[0] = b0; // thresh_b0
                                 g_meta[1] = acc; // gt0

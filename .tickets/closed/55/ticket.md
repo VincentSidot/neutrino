@@ -1,7 +1,7 @@
 ---
 id: 55
 title: Prefill: the KL against the reference varies 40x with the pass size, unexplained
-status: OPEN
+status: CLOSED
 priority: medium
 area: kernels
 target: review-2026-12-10
@@ -26,6 +26,8 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 note: Resolved via tensor-by-tensor state dump on RTX 3090 (long1 2112 tok, max_ctx=4096, act_bits=8): (1) The 40x spread in #34/#35 (8.5e-6..3.57e-4) was already fixed in #37 (idx_raw_ring aligned to cfg.stateRows()). (2) At fixed compiled prefill_rows (tested 256 and 1024), runtime pass sizes chunk=64, 128, 256, 512, 1024 produce 100% bit-exact identical state (0 diff bytes across all 40 layers ssm_state/ssm_conv/ple_conv/kv/idx_k) and identical logits (KL=1.073e-5 at r=1024, KL=1.916e-5 at r=256) — zero aliasing or boundary leak. (3) The remaining 1.78x diff between compiled r<512 (1.916e-5) and r>=512 (1.073e-5) is qsa_prefill_splits=4 vs 2 FP32 softmax split reduction order in qsaFlashSplit on sparse tail pos>=2048 (and len=5 live<16); dense lengths len=2,17,33,257 are identical to every digit. (4) Baseline diff vs single-step main_gpu starts at L0 ssm_conv (max_abs=0.418) from Q8_32 IMMA.16832 vs Q8_16 dp4a activation quantization + BF16 WY GDN + BF16/TF32 float GEMMs + FP16 HMMA QSA. Added per-length KL bounds and bit-exact pass-size state assertion in tests/qwen4_prefill.zig.
+- 2026-12-11 OPEN -> CLOSED: Explained & verified bit-exact pass-size invariance across 64..1024; KL bounds enforced in tests/qwen4_prefill.zig
 
 ## Attachments
 

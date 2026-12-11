@@ -13,5 +13,29 @@
   "long1@2048": {
     "outputs": "877e9f83b3466b2b",
     "state": "39d9a21ed27c7150"
+  },
+  "qwen4:p1": {
+    "outputs": "552b9af43726b89f",
+    "state": "870942c641a32b48",
+    "kl_mean": "7.625e-3"
+  },
+  "qwen4:rows4": {
+    "outputs": "decf0fb69f1450da",
+    "state": "e2e232d1d91ccd20",
+    "kl_mean": "7.008e-3"
+  },
+  "qwen4:mtp": {
+    "outputs": "207acf73bf22d32f",
+    "state": "ab10282c7392dab2"
+  },
+  "qwen4:long1": {
+    "outputs": "b776abf7b28f4cc7",
+    "state": "58c44c0930229084",
+    "kl_mean": "1.411e-4"
+  },
+  "qwen4:prefill": {
+    "outputs": "a36fcd4d08d0016b",
+    "state": "073b101bd586dbe2",
+    "kl_prefill": "1.916e-5"
   }
 }

@@ -557,6 +557,14 @@ fn benchmarkPrompt(
         "\n  [{s}] baseline (rows=1, prefill={d}, gen={d}): {d:.1} tok/s ({d:.3} ms/tok)\n",
         .{ prompt_name, prefill_len, gen_len, base_tps, base_ms_tok },
     );
+    {
+        const st_buf = try gpa.alloc(u8, main_layout.state_bytes);
+        defer gpa.free(st_buf);
+        try cuda.memory.copyDtoH(st_buf, main_gpu.state);
+        const out_fp = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ref_gen));
+        const st_fp = std.hash.Wyhash.hash(0, st_buf);
+        std.debug.print("  fingerprint: outputs {x:0>16}, state {x:0>16}\n", .{ out_fp, st_fp });
+    }
 
     // Pre-capture verify graphs for all row counts 1..max_rows before timing dynamic K policies.
     for (1..max_rows + 1) |r| {

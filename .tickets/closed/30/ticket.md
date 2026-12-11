@@ -1,7 +1,7 @@
 ---
 id: 30
 title: Model-Agnostic Serving Layer (ServeSpec, generic Layout.recurrent_slots, ContinuousScheduler(Spec))
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot10-generic
@@ -29,3 +29,4 @@ Decouple `src/serve/` (`page_cache.zig`, `elastic_moe.zig`, `scheduler.zig`, `ht
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 note: Completed in lot10-generic: ServeSpec (src/serve/spec.zig), generic Layout.per_slot_states / kv_full_buffers / kv_hot_meta_buffers (src/runtime/layout.zig), generic RecurrentSnapshot (src/serve/page_cache.zig), ElasticExpertPoolFor(Spec) (src/serve/elastic_moe.zig), ContinuousSchedulerFor(Spec) (src/serve/scheduler.zig), and spec.default in http.zig. Zero hardcoded qwen4 imports in page_cache/elastic_moe/scheduler/http; 0% PTX change and 100% bit-exact test-qwen4-scheduler Phases 1..5.

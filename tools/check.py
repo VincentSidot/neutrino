@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """The correctness checks in one command, and a check of the checks.
 
-    check.py [--full] [--record]
+    check.py [--model {all,qwen4,inkling}] [--full] [--record]
     check.py mutate [NAME...]
 
-Without a command: lint, the unit tests, then on the card the grid barrier's
-stress test and the fused plan on p1 with the context edges (same bits as
-level 0 there) and on 1100 positions of long1. Each run prints a fingerprint of its logits and of its
-state; they are compared with `tests/fingerprints.json`. `--full` adds the
-CPU twin on p1 (level 0 and the fused plan on the host, the GPU against the
-twin; about five minutes) and the 2048 positions of long1. `--record`
-writes what was printed to the file instead of comparing: for a change that
-is meant to move the bits.
+Without a command: lint, unit tests (default + inkling2_mini), Qwen4 tokenizer,
+then on the card:
+- Inkling 2 Mini (`--model all` or `inkling`): grid barrier stress test, fused
+  plan on `p1` with context edges, and `1100` positions of `long1` (`--full`
+  adds `2048` positions and the `p1` CPU twin).
+- Qwen4-35B-A3B (`--model all` or `qwen4`): `qwen4:p1` (`-Dact-bits=8`),
+  `qwen4:rows4` (4-row bit-exactness against single steps), and `qwen4:mtp`
+  (native `blk.40` lossless speculative decoding on `p1`); `--full` adds
+  `qwen4:long1` (2112 sparse top-512 tokens), `qwen4:prefill` (`r=256`, KL
+  bounds + bit-exact pass-size state sweep), and `qwen4:scheduler` (12-client
+  paged CoW radix, fork/merge, swapOut, solo MTP, cancel/merge).
+
+Each harness run prints a fingerprint of its logits and state; they are
+compared with `tests/fingerprints.json`. `--record` writes what was printed to
+the file instead of comparing: for a change meant to move the bits.
 
 `mutate` breaks the code on purpose, one place at a time, and wants the
 checks to fail: a check that passes on broken code checks nothing. Each
@@ -34,8 +41,23 @@ import bench  # noqa: E402
 
 REFERENCE = "tests/fingerprints.json"
 DIR = "zig-out/bench"
+HOME = os.path.expanduser("~")
+QWEN4_MODEL = os.environ.get(
+    "QWEN4_MODEL",
+    os.path.join(HOME, ".local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
+)
+QWEN4_REF = os.environ.get(
+    "QWEN4_REF",
+    os.path.join(HOME, ".local/share/neutrino/ref/qwen4_35b_a3b_ud_iq4_xs"),
+)
+QWEN4_PATHS = [f"-Dmodel={QWEN4_MODEL}", f"-Dref={QWEN4_REF}"]
 HARNESS = ["zig", "build", "test-inkling"]
 FUSED = ["-Dref-model-twin=false", "-Dref-model-fused=true"]
+QWEN4_HARNESS = ["zig", "build", "test-qwen4", "-Dact-bits=8", "-Dqwen4-model-twin=false", "-Dqwen4-model-fused=true"] + QWEN4_PATHS
+QWEN4_MTP = ["zig", "build", "test-qwen4-mtp", "-Dact-bits=8", "-Dmax-rows=3", "-Dmtp-prompt=p1", "-Dmtp-prefill=8", "-Dmtp-gen=16"] + QWEN4_PATHS
+QWEN4_PREFILL = ["zig", "build", "test-qwen4-prefill", "-Dact-bits=8", "-Dprefill-rows=256", "-Dmax-ctx=4096"] + QWEN4_PATHS
+QWEN4_SCHED = ["zig", "build", "test-qwen4-scheduler", "-Dmax-slots=8", "-Dmax-rows=8", "-Dprefill-rows=32", "-Dact-bits=8", "-Dkv-q4-1=true", "-Dmax-ctx=16384"] + QWEN4_PATHS
+QWEN4_TOK = ["zig", "build", "test-qwen4-tokenizer"] + QWEN4_PATHS
 BARRIER = ["zig", "build", "test-barrier"]
 # What the barrier's stress test prints when the exchanges are right, when
 # its own check of itself passed, and when words read were not those written.
@@ -49,6 +71,11 @@ REQUIRED = {
     "p1": {"outputs": 1, "state": 1, "kl_mean": 1, "edges": 3},
     "long1@1100": {"outputs": 1, "state": 1},
     "long1@2048": {"outputs": 1, "state": 1},
+    "qwen4:p1": {"outputs": 1, "state": 1, "kl_mean": 1},
+    "qwen4:rows4": {"outputs": 1, "state": 1, "kl_mean": 1},
+    "qwen4:mtp": {"outputs": 1, "state": 1},
+    "qwen4:long1": {"outputs": 1, "state": 1, "kl_mean": 1},
+    "qwen4:prefill": {"outputs": 1, "state": 1, "kl_prefill": 1},
 }
 
 
@@ -99,11 +126,39 @@ MUTATIONS = {
         "a float row product pairs the wrong elements (host and device, both plans)",
         "p1",
     ),
+    "qwen4-cta-after": (
+        "src/blocks/qwen4/layer.zig",
+        "const is_last: u32 = @intFromBool(old == n_rows - 1);",
+        "const is_last: u32 = @intFromBool(old == n_rows);",
+        "the fused moe_router ctaAfter epilogue never fires its last-CTA top-k selection",
+        "qwen4:p1",
+    ),
+    "qwen4-dedup-mask": (
+        "src/blocks/qwen4/layer.zig",
+        "const pair = quant.iq4.rowPartsXsPair(cfg.max_rows, gate_row, up_row, width, row_mask, sqs, sss, member);\n                        inline for (0..cfg.max_rows) |token| {\n                            if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {\n                                out[token * 2] = pair.gate[token];",
+        "const pair = quant.iq4.rowPartsXsPair(cfg.max_rows, gate_row, up_row, width, row_mask & 1, sqs, sss, member);\n                        inline for (0..cfg.max_rows) |token| {\n                            if (((row_mask & 1) & (@as(u32, 1) << @intCast(token))) != 0) {\n                                out[token * 2] = pair.gate[token];",
+        "multi-row MoE expert deduplication drops rows 1..3 from the active row_mask",
+        "qwen4:rows4",
+    ),
+    "qwen4-page-table": (
+        "src/blocks/ops/attn.zig",
+        "const phys_page = pt[@as(u64, slot) * cfg.max_pages + (pos >> cfg.page_shift)];",
+        "const phys_page = pt[@as(u64, slot & 0) * cfg.max_pages + (pos >> cfg.page_shift)];",
+        "paged KV physPos ignores the sequence slot stride (slots >= 1 alias slot 0)",
+        "qwen4:scheduler",
+    ),
+    "qwen4-alias-group": (
+        "src/blocks/qwen4/prefill.zig",
+        ".{ .name = \"qsa_k_raw\", .width = dims.n_kv_head * dims.head_dim, .alias_group = grp_qsa },",
+        ".{ .name = \"qsa_k_raw\", .width = dims.n_kv_head * dims.head_dim, .alias_group = grp_gdn },",
+        "a prefill phase writes an aliased register outside its declared alias_group (#49)",
+        "alias_comptime",
+    ),
 }
 
 
 def run(name, command, guard=False, timeout=3000):
-    """Runs one step; returns (passed, log path, seconds)."""
+    """Runs one step; returns (passed, log path, seconds, note)."""
     os.makedirs(DIR, exist_ok=True)
     log = os.path.join(DIR, f"check_{name}.log")
     start = time.time()
@@ -127,6 +182,9 @@ def printed(log):
     match = re.search(r"logits over [1-9]\d* positions: KL mean ([0-9.e+-]+)", text)
     if match:
         found["kl_mean"] = match.group(1)
+    match = re.search(r"\[2112 tok sparse KL\] ref_top1=\d+ bat_top1=\d+ KL=([0-9.e+-]+)", text)
+    if match:
+        found["kl_prefill"] = match.group(1)
     edges = re.findall(r"edge positions \d+ to \d+: fused plan same bits as level 0 \(([0-9a-f]{16})\)", text)
     if edges:
         found["edges"] = edges
@@ -134,12 +192,12 @@ def printed(log):
 
 
 def report(name, passed, seconds, detail=""):
-    print(f"{'PASS' if passed else 'FAIL'}  {name:<34} {seconds:5.0f} s  {detail}")
+    print(f"{'PASS' if passed else 'FAIL'}  {name:<34} {seconds:5.0f} s  {detail}", flush=True)
     return passed
 
 
 def harness_step(name, key, options, reference, record, wanted_lines=(), command=None):
-    passed, log, seconds, note = run(name, command or HARNESS + options, guard=True)
+    passed, log, seconds, note = run(name.replace(" ", "_").replace(":", "_").replace(",", ""), command or HARNESS + options, guard=True)
     got = printed(log)
     text = open(log, errors="replace").read()
     detail = note
@@ -171,22 +229,79 @@ def harness_step(name, key, options, reference, record, wanted_lines=(), command
     return report(name, passed, seconds, detail)
 
 
-def checks(full, record):
+def checks(model, full, record):
     reference = json.load(open(REFERENCE))
     ok = True
     passed, log, seconds, _ = run("lint", ["zig", "build", "lint"])
     ok &= report("lint", passed, seconds, "" if passed else f"see {log}")
-    passed, log, seconds, _ = run("unit", ["zig", "build", "test", "-Dtarget-model=inkling2_mini"])
-    ok &= report("unit tests", passed, seconds, "" if passed else f"see {log}")
-    ok &= harness_step("grid barrier, stress test", None, None, reference, False, (BARRIER_CLEAN, BARRIER_SEES), command=BARRIER)
-    ok &= harness_step("p1 fused, context edges", "p1", FUSED + ["-Dref-model-edges=true"], reference, record)
-    ok &= harness_step("long1 fused, 1100 positions", "long1@1100", FUSED + ["-Dref-model-prompt=long1", "-Dref-model-positions=1100"], reference, record)
-    if full:
-        ok &= harness_step("long1 fused, 2048 positions", "long1@2048", FUSED + ["-Dref-model-prompt=long1", "-Dref-model-positions=2048"], reference, record)
-        ok &= harness_step("p1, CPU twin", None, [], reference, False, (
-            "CPU twin, fused plan against level 0: the output and the state identical",
-            "GPU ops against the CPU twin: every register and the state identical",
-        ))
+    passed, log, seconds, _ = run("unit_default", ["zig", "build", "test"])
+    ok &= report("unit tests (default)", passed, seconds, "" if passed else f"see {log}")
+    if model in ("all", "inkling"):
+        passed, log, seconds, _ = run("unit_inkling", ["zig", "build", "test", "-Dtarget-model=inkling2_mini"])
+        ok &= report("unit tests (inkling2_mini)", passed, seconds, "" if passed else f"see {log}")
+        ok &= harness_step("grid barrier, stress test", None, None, reference, False, (BARRIER_CLEAN, BARRIER_SEES), command=BARRIER)
+        ok &= harness_step("p1 fused, context edges", "p1", FUSED + ["-Dref-model-edges=true"], reference, record)
+        ok &= harness_step("long1 fused, 1100 positions", "long1@1100", FUSED + ["-Dref-model-prompt=long1", "-Dref-model-positions=1100"], reference, record)
+        if full:
+            ok &= harness_step("long1 fused, 2048 positions", "long1@2048", FUSED + ["-Dref-model-prompt=long1", "-Dref-model-positions=2048"], reference, record)
+            ok &= harness_step("p1, CPU twin", None, [], reference, False, (
+                "CPU twin, fused plan against level 0: the output and the state identical",
+                "GPU ops against the CPU twin: every register and the state identical",
+            ))
+    if model in ("all", "qwen4"):
+        passed, log, seconds, _ = run("qwen4_tokenizer", QWEN4_TOK)
+        ok &= report("qwen4 tokenizer", passed, seconds, "" if passed else f"see {log}")
+        ok &= harness_step(
+            "qwen4 p1 fused (act8)",
+            "qwen4:p1",
+            None,
+            reference,
+            record,
+            command=QWEN4_HARNESS + ["-Dqwen4-model-prompt=p1", "-Dqwen4-model-positions=8"],
+        )
+        ok &= harness_step(
+            "qwen4 rows=4 bit-exact",
+            "qwen4:rows4",
+            None,
+            reference,
+            record,
+            wanted_lines=("4 rows per step, 2 passes: the logits of 8 positions are the bits of the single steps; the state identical",),
+            command=QWEN4_HARNESS + ["-Dmax-rows=4", "-Dqwen4-model-prompt=p1", "-Dqwen4-model-positions=8", "-Dqwen4-model-rows=4"],
+        )
+        ok &= harness_step(
+            "qwen4 mtp lossless (p1)",
+            "qwen4:mtp",
+            None,
+            reference,
+            record,
+            command=QWEN4_MTP,
+        )
+        if full:
+            ok &= harness_step(
+                "qwen4 long1 sparse (2112)",
+                "qwen4:long1",
+                None,
+                reference,
+                record,
+                command=QWEN4_HARNESS + ["-Dqwen4-model-prompt=long1", "-Dqwen4-model-positions=2112"],
+            )
+            ok &= harness_step(
+                "qwen4 prefill r=256 (2112)",
+                "qwen4:prefill",
+                None,
+                reference,
+                record,
+                command=QWEN4_PREFILL,
+            )
+            ok &= harness_step(
+                "qwen4 scheduler (phases 1..5)",
+                None,
+                None,
+                reference,
+                False,
+                wanted_lines=("Phase 5 (#47) Session Cancel -> Resubmit & Merge PASS",),
+                command=QWEN4_SCHED,
+            )
     if record and ok:
         # Written whole, and only when every run asked for passed: a failed
         # or skipped run must not leave an empty baseline that passes later.
@@ -219,7 +334,8 @@ def mutate(names):
             with open(path, "w") as out:
                 out.write(text.replace(old, new))
             # Caught means the check ran and reported the defect: a build
-            # that does not compile or a run the guard killed proves nothing.
+            # that does not compile (except compile-time guards) or a run the
+            # guard killed proves nothing.
             if check == "twin":
                 # Two positions of p1 on the host only: the fused plan against level 0.
                 passed, log, seconds, _ = run(f"mutation_{name}", HARNESS + ["-Dref-model-gpu=false", "-Dref-model-positions=2"], guard=True)
@@ -227,6 +343,31 @@ def mutate(names):
             elif check == "barrier":
                 passed, log, seconds, note = run(f"mutation_{name}", BARRIER, guard=True)
                 caught = not passed and BARRIER_WRONG in open(log, errors="replace").read()
+            elif check == "alias_comptime":
+                passed, log, seconds, _ = run(f"mutation_{name}", ["zig", "build", "ptx-qwen4_prefill", "-Dprefill-rows=32"], guard=False)
+                out_text = open(log, errors="replace").read()
+                caught = not passed and "alias_group" in out_text
+            elif check == "qwen4:p1":
+                passed, log, seconds, note = run(f"mutation_{name}", QWEN4_HARNESS + ["-Dqwen4-model-prompt=p1", "-Dqwen4-model-positions=8"], guard=True)
+                got = printed(log)
+                want = reference.get("qwen4:p1", {})
+                fields = ("outputs", "state", "kl_mean")
+                ran = all(field in got for field in fields) and "WATCHDOG" not in note and "TIMEOUT" not in note
+                caught = ran and any(got[field] != want.get(field) for field in fields)
+            elif check == "qwen4:rows4":
+                passed, log, seconds, note = run(
+                    f"mutation_{name}",
+                    QWEN4_HARNESS + ["-Dmax-rows=4", "-Dqwen4-model-prompt=p1", "-Dqwen4-model-positions=8", "-Dqwen4-model-rows=4"],
+                    guard=True,
+                )
+                out_text = open(log, errors="replace").read()
+                ran = "WATCHDOG" not in note and "TIMEOUT" not in note
+                caught = ran and not passed and "DIFFER from the single steps" in out_text
+            elif check == "qwen4:scheduler":
+                passed, log, seconds, note = run(f"mutation_{name}", QWEN4_SCHED, guard=True)
+                out_text = open(log, errors="replace").read()
+                ran = "WATCHDOG" not in note and "TIMEOUT" not in note
+                caught = ran and not passed and ("FAIL" in out_text or "error." in out_text or "expected" in out_text)
             else:
                 # The harness fails its own KL assertion on such a defect: a
                 # non-zero exit is expected. What counts is that it ran to its
@@ -251,10 +392,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", choices=["mutate"])
     parser.add_argument("names", nargs="*", help="mutations to try (default: all)")
-    parser.add_argument("--full", action="store_true", help="also the CPU twin and the 2048 positions of long1")
+    parser.add_argument("--model", choices=["all", "qwen4", "inkling"], default="all", help="which model suite to run (default: all)")
+    parser.add_argument("--full", action="store_true", help="also run long prompts, prefill, scheduler, and CPU twin")
     parser.add_argument("--record", action="store_true", help="write the fingerprints printed instead of comparing them")
     args = parser.parse_args()
-    ok = mutate(args.names) if args.command == "mutate" else checks(args.full, args.record)
+    ok = mutate(args.names) if args.command == "mutate" else checks(args.model, args.full, args.record)
     sys.exit(0 if ok else 1)
 
 

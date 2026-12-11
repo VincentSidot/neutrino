@@ -9,6 +9,8 @@ pub const sampler = @import("sampler.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
 /// Physical 64-token page allocator and Copy-on-Write radix tree for paged multi-client inference.
 pub const page_cache = @import("page_cache.zig");
+/// L3 Disk Cold Store: content-addressed Merkle CoW KV + snapshot cache (`#68`).
+pub const disk_cache = @import("disk_cache.zig");
 /// Elastic MoE expert VRAM slabs, zero-copy pinned mirror, and adaptive auto cache (`#22`).
 pub const elastic_moe = @import("elastic_moe.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
@@ -26,6 +28,7 @@ test {
     _ = sampler;
     _ = prefix_cache;
     _ = page_cache;
+    _ = disk_cache;
     _ = elastic_moe;
     _ = scheduler;
     _ = session;

@@ -75,13 +75,14 @@ Key build options (combinable or selected via `-Dprofile=<name>`):
 - `-Dkv-q8-0=true`, `-Dkv-q4-1=true` (SealKV `RHT256 + q4_1 + Sink16`), `-Dkv-host=true -Dkv-hot-blocks=N` (2-tier pinned host RAM + VRAM LRU).
 - `-Delastic-vram=true`: elastic MoE expert offloading (`160 x 104 MiB` VRAM slabs + host mirror, `--auto-vram`).
 - `-Dmtp-head-q4k=true`, `-Dmtp-draft-vocab=N`: compact MTP draft LM head.
-- `-Dfast-host=true`: `.Debug` host binary while GPU NVPTX kernels stay `.ReleaseFast` (`~3.3x` faster host iteration).
+- `-Dfast-host=true`: `.Debug` host binary while GPU NVPTX kernels stay `.ReleaseFast` (`~8.3 s` host iteration); `-Dstrip=true` strips debug info from ReleaseSafe `neutrino-serve` (`~23 s`).
 
 GPU & reference harnesses (pass `-Dmodel=<gguf> -Dref=<ref_dir>` for Qwen4):
 - Inkling: `test-barrier`, `test-layer`, `test-ref`, `test-inkling`.
 - Qwen4: `test-qwen4-tokenizer`, `test-qwen4-layer`, `test-qwen4`, `test-qwen4-mtp`,
   `test-qwen4-prefill`, `test-qwen4-kv2tier`, `test-qwen4-prefix-cache`,
-  `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`.
+  `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`,
+  `test-qwen4-vision`.
 
 Tickets live in `.tickets/` and are managed with `tools/ticket.py` (`list`,
 `show <id>`, `new`, `note <id>`, `close <id>`, `refs`). A git pre-commit hook

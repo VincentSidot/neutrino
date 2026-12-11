@@ -303,6 +303,22 @@ pub fn build(b: *std.Build) void {
     const images_qwen4_prefill = images_of[7];
     const images_qwen4_mtp_prefill = images_of[8];
 
+    // Ephemeral ViT vision encoder kernels (`src/vision/kernels.zig`, #67).
+    const vision_kernels_mod = b.createModule(.{
+        .root_source_file = b.path("src/vision/kernels.zig"),
+        .target = gpu_target,
+        .optimize = .ReleaseFast,
+    });
+    const vision_kernels_obj = b.addObject(.{ .name = "kernels_vision", .root_module = vision_kernels_mod });
+    const vision_ptx = vision_kernels_obj.getEmittedAsm();
+    const vision_ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
+    vision_ptxas.addFileArg(vision_ptx);
+    vision_ptxas.addArg("-o");
+    const vision_cubin = vision_ptxas.addOutputFileArg("kernels_vision.cubin");
+    all_kernels_step.dependOn(&vision_kernels_obj.step);
+    if (has_ptxas) all_kernels_step.dependOn(&vision_ptxas.step);
+    const vision_image = if (use_cubin) vision_cubin else vision_ptx;
+
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
         .root_source_file = b.path("src/weights/root.zig"),
@@ -355,6 +371,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "weights", .module = weights_mod }},
     });
+    const vision_mod = b.createModule(.{
+        .root_source_file = b.path("src/vision/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "weights", .module = weights_mod },
+        },
+    });
     const serve_mod = b.createModule(.{
         .root_source_file = b.path("src/serve/root.zig"),
         .target = target,
@@ -364,6 +389,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "engine", .module = engine_mod },
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "tokenizer", .module = tokenizer_mod },
+            .{ .name = "vision", .module = vision_mod },
             .{ .name = "runtime", .module = runtime.module(b, &cache) },
             .{ .name = "models", .module = models.module(b, &cache) },
         },
@@ -432,6 +458,7 @@ pub fn build(b: *std.Build) void {
     for ([_]HostTest{
         .{ .name = "weights", .module = weights_mod },
         .{ .name = "tokenizer", .module = tokenizer_mod },
+        .{ .name = "vision", .module = vision_mod },
         .{ .name = "serve", .module = serve_mod },
         .{ .name = "cuda", .module = cuda_mod },
         .{ .name = "validate", .module = validate_mod },
@@ -733,6 +760,31 @@ pub fn build(b: *std.Build) void {
         elastic_run.has_side_effects = true;
         b.step("test-qwen4-elastic", "Verify dynamic elastic MoE VRAM shrink/grow bit-exactness and speed (GPU)").dependOn(&elastic_run.step);
 
+        const vision_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_vision.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "runtime", .module = runtime.module(b, &cache) },
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "vision", .module = vision_mod },
+                .{ .name = "validate", .module = validate_mod },
+                .{ .name = "models", .module = models.module(b, &cache) },
+                .{ .name = "serve", .module = serve_mod },
+                .{ .name = "tokenizer", .module = tokenizer_mod },
+                .{ .name = "weights", .module = weights_mod },
+            },
+        });
+        vision_test_mod.addOptions("ref_options", ref_options);
+        vision_test_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
+        vision_test_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
+        vision_test_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        const vision_test = b.addTest(.{ .name = "qwen4-vision", .root_module = vision_test_mod });
+        const vision_run = b.addRunArtifact(vision_test);
+        vision_run.has_side_effects = true;
+        b.step("test-qwen4-vision", "Validate Qwen4 ephemeral vision encoder + multimodal prefill/decode against llama.cpp (GPU)").dependOn(&vision_run.step);
+
         const tok_q4_mod = b.createModule(.{
             .root_source_file = b.path("tests/tokenizer_qwen4.zig"),
             .target = target,
@@ -753,6 +805,10 @@ pub fn build(b: *std.Build) void {
             "{s}/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
             .{home},
         ));
+        serve_options.addOption([]const u8, "default_mmproj_path", b.fmt(
+            "{s}/.local/share/llamacpp-models/Qwen4-35B-A3B-mmproj-BF16.gguf",
+            .{home},
+        ));
         const strip_host = b.option(bool, "strip", "Strip debug info from neutrino-serve (~10s faster ReleaseSafe host builds, #64)") orelse false;
         const serve_exe_mod = b.createModule(.{
             .root_source_file = b.path("src/serve/main.zig"),
@@ -763,9 +819,11 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "serve", .module = serve_mod },
                 .{ .name = "tokenizer", .module = tokenizer_mod },
                 .{ .name = "weights", .module = weights_mod },
+                .{ .name = "vision", .module = vision_mod },
             },
         });
         serve_exe_mod.addOptions("serve_options", serve_options);
+        serve_exe_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
         serve_exe_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
         serve_exe_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
         serve_exe_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));

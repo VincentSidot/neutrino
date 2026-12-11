@@ -28,6 +28,9 @@ pub const Step = extern struct {
     /// Monotonic step counter incremented unconditionally by `advance` (used as
     /// `step_stamp` by `qsaKvFill` even when `pos` is per-row).
     epoch: u32 = 0,
+    /// M-RoPE position offset subtracted from sequential `pos` during solo
+    /// decode / MTP after multimodal image prompts (`0` for text-only, `#67`).
+    rope_delta: u32 = 0,
 
     /// Bit 0 of `flags`: multi-client parallel batch mode (`row_pos`/`row_slot`/`row_prev_slot`
     /// per row; `advance` does not bump `pos`).
@@ -35,6 +38,15 @@ pub const Step = extern struct {
     /// Bit 1 of `flags`: direct slot mode for chunked prefill (`ssm_state` reads/writes
     /// `row_slot[0]` directly instead of the solo MTP rollback ring; `advance` still bumps `pos`).
     pub const flag_slot_direct: u32 = 2;
+    /// Bit 2 of `flags`: external embeddings mode (`Embed` leaves `embd[row]` intact for
+    /// any row where `tokens[row] == ext_embd_sentinel`, `#67`).
+    pub const flag_ext_embd: u32 = 4;
+    /// Bit 3 of `flags`: per-row 3D M-RoPE `(t, h, w)` active in `mrope_pos` (`#67`).
+    pub const flag_mrope: u32 = 8;
+
+    /// Sentinel token ID marking rows whose `embd[row]` was pre-filled externally
+    /// (e.g. vision encoder output) when `flag_ext_embd` is set.
+    pub const ext_embd_sentinel: u32 = 0xffff_ffff;
 };
 
 /// The clock table (`-Dclock=true`): every kernel times itself with the

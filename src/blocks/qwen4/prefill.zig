@@ -114,6 +114,8 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
         // Persistent / cross-phase registers (group 0).
         .{ .name = "tokens", .width = 1, .input = true },
         .{ .name = "ple_embd", .width = dims.ple_dim, .input = true },
+        .{ .name = "mrope_pos", .width = 3, .input = true },
+        .{ .name = "mrope_prev_pos", .width = 12, .input = true, .max_rows_cap = 1 },
         .{ .name = "embd", .width = width },
         .{ .name = "res_hc", .width = hc_dim },
         .{ .name = "hc_inject", .width = dims.hc_mult, .depth = 2 },
@@ -3212,7 +3214,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                     const total = quant.group.warpSum(quant.float.row_lanes, sum_sq);
                     const scale = rmsScale(total, idx_dim, dims.norm_eps);
-                    const pos_f: f32 = @floatFromInt(blk_start);
+                    const sec: u32 = if (member % 3 == 1 and member < 33) 1 else if (member % 3 == 2 and member < 30) 2 else 0;
+                    const rope_pos: u32 = if ((b.step().flags & 8) != 0) blk_rp: {
+                        if (token >= kpool - 1) {
+                            break :blk_rp b.regInts("mrope_pos", token - (kpool - 1))[sec];
+                        }
+                        break :blk_rp b.regInts("mrope_prev_pos", 0)[(blk_start & (kpool - 1)) * 3 + sec];
+                    } else blk_start;
+                    const pos_f: f32 = @floatFromInt(rope_pos);
                     const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                     const val0 = avgs[0] * scale * norm_w[member];
                     const val1 = avgs[1] * scale * norm_w[member + rope_half];
@@ -3294,7 +3303,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const dst = b.reg("qsa_idx_q", token) + head * idx_dim;
                     const scale = rmsScale(total, idx_dim, dims.norm_eps);
                     const norm_w = b.tensor("indexer_q_norm");
-                    const pos_f: f32 = @floatFromInt(b.step().pos + token);
+                    const sec: u32 = if (member % 3 == 1 and member < 33) 1 else if (member % 3 == 2 and member < 30) 2 else 0;
+                    const rope_pos: u32 = if ((b.step().flags & 8) != 0) b.regInts("mrope_pos", token)[sec] else b.step().pos + token;
+                    const pos_f: f32 = @floatFromInt(rope_pos);
                     const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                     const val0 = src[member] * scale * norm_w[member];
                     const val1 = src[member + rope_half] * scale * norm_w[member + rope_half];
@@ -3589,7 +3600,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 fn after(b: anytype, token: u32, item: u32, member: u32, total: f32) void {
                     const pos = b.step().pos + token;
                     const p_pos = physPos(b, targetSlot(b), pos);
-                    const pos_f: f32 = @floatFromInt(pos);
+                    const sec: u32 = if (member % 3 == 1 and member < 33) 1 else if (member % 3 == 2 and member < 30) 2 else 0;
+                    const rope_pos: u32 = if ((b.step().flags & 8) != 0) b.regInts("mrope_pos", token)[sec] else pos;
+                    const pos_f: f32 = @floatFromInt(rope_pos);
                     const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                     const scale = rmsScale(total, qsa_head_dim, dims.norm_eps);
                     if (item < qsa_n_head) {
@@ -3669,7 +3682,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const pos = b.step().pos + token;
                     const slot = targetSlot(b);
                     const p_pos = physPos(b, slot, pos);
-                    const pos_f: f32 = @floatFromInt(pos);
+                    const sec: u32 = if (member % 3 == 1 and member < 33) 1 else if (member % 3 == 2 and member < 30) 2 else 0;
+                    const rope_pos: u32 = if ((b.step().flags & 8) != 0) b.regInts("mrope_pos", token)[sec] else pos;
+                    const pos_f: f32 = @floatFromInt(rope_pos);
                     const smem = x.staged(f32, 0);
 
                     if (item < qsa_n_head) {

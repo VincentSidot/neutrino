@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
+const vision = @import("vision");
 const spec_mod = @import("spec.zig");
 const session = @import("session.zig");
 const scheduler = @import("scheduler.zig");
@@ -22,8 +23,8 @@ const metrics = @import("metrics.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Maximum accepted HTTP request body size (4 MiB).
-const max_body_bytes: usize = 4 << 20;
+/// Maximum accepted HTTP request body size (32 MiB, sized for base64 multimodal screenshots).
+const max_body_bytes: usize = 32 << 20;
 
 /// Public model identifier advertised by `/v1/models` and responses.
 pub const model_id: []const u8 = spec_mod.default.model_id;
@@ -232,6 +233,7 @@ pub const TelemetrySnapshot = struct {
     moe_resident_pct: f64 = 100.0,
     moe_hit_rate: f64 = 1.0,
     moe_policy: elastic_moe.Policy = .auto,
+    vision_enabled: bool = false,
 };
 
 const DeltaItem = struct {
@@ -287,12 +289,15 @@ const Submission = struct {
     prompt_ids: []u32,
     opts: session.GenerateOptions,
     owned_stops: [][]u8,
+    raw_images: []vision.RgbImage = &.{},
     session_id: ?scheduler.SessionId = null,
 
     fn freeOwned(self: *Submission, gpa: Allocator) void {
         gpa.free(self.prompt_ids);
         for (self.owned_stops) |s| gpa.free(s);
         if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
+        for (self.raw_images) |*img| img.deinit(gpa);
+        if (self.raw_images.len > 0) gpa.free(self.raw_images);
     }
 };
 
@@ -410,6 +415,7 @@ const MultiClientHub = struct {
                 .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
                 .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
                 .moe_policy = if (es) |s| s.active_policy else .auto,
+                .vision_enabled = sched.hasVision(),
             },
         };
     }
@@ -471,6 +477,7 @@ const MultiClientHub = struct {
             .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
             .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
             .moe_policy = if (es) |s| s.active_policy else .auto,
+            .vision_enabled = self.sched.hasVision(),
         };
         self.telemetry_mu.unlock(self.io);
     }
@@ -487,7 +494,8 @@ const MultiClientHub = struct {
         const slab_mib: u64 = elastic_moe.slab_bytes >> 20;
 
         if (card_used_mib > target_card_mib) {
-            const excess = std.mem.alignForward(u64, card_used_mib - target_card_mib, slab_mib);
+            const raw_excess = card_used_mib - target_card_mib;
+            const excess = ((raw_excess + slab_mib - 1) / slab_mib) * slab_mib;
             return if (excess >= es.vram_moe_mib) 0 else es.vram_moe_mib - excess;
         }
         const headroom = target_card_mib - card_used_mib;
@@ -557,7 +565,7 @@ const MultiClientHub = struct {
         if (card_used_mib > ceiling_mib and es.allocated_slabs > 0) {
             // Pressure detected: shrink precisely enough slabs to land at `target_card_mib`.
             const excess = card_used_mib - target_card_mib;
-            const drop = @max(slab_mib, std.mem.alignForward(u64, excess, slab_mib));
+            const drop = @max(slab_mib, ((excess + slab_mib - 1) / slab_mib) * slab_mib);
             const next_mib = if (drop >= es.vram_moe_mib) 0 else es.vram_moe_mib - drop;
             if (self.sched.setVramBudget(next_mib, null, false)) |br| {
                 std.debug.print(
@@ -608,6 +616,7 @@ const MultiClientHub = struct {
         opts: session.GenerateOptions,
         sink: ?session.DeltaSink,
         session_id: ?scheduler.SessionId,
+        raw_images: []vision.RgbImage,
     ) session.Error!session.GenerateStats {
         const ch = self.gpa.create(Channel) catch return error.OutOfMemory;
         ch.* = .{};
@@ -635,6 +644,17 @@ const MultiClientHub = struct {
                 };
             }
         }
+        // Take ownership of raw_images by copying the slice header + pixels into hub-owned slice.
+        var owned_imgs: []vision.RgbImage = &.{};
+        if (raw_images.len > 0) {
+            owned_imgs = self.gpa.dupe(vision.RgbImage, raw_images) catch {
+                for (owned_stops) |s| self.gpa.free(s);
+                if (owned_stops.len > 0) self.gpa.free(owned_stops);
+                self.gpa.free(prompt_copy);
+                ch.release(self.gpa);
+                return error.OutOfMemory;
+            };
+        }
 
         var owned_opts = opts;
         owned_opts.stop_sequences = owned_stops;
@@ -645,15 +665,19 @@ const MultiClientHub = struct {
             .prompt_ids = prompt_copy,
             .opts = owned_opts,
             .owned_stops = owned_stops,
+            .raw_images = owned_imgs,
             .session_id = session_id,
         }) catch {
             self.mu.unlock(self.io);
+            if (owned_imgs.len > 0) self.gpa.free(owned_imgs);
             for (owned_stops) |s| self.gpa.free(s);
             if (owned_stops.len > 0) self.gpa.free(owned_stops);
             self.gpa.free(prompt_copy);
             ch.release(self.gpa);
             return error.OutOfMemory;
         };
+        // Ownership of each pixel buffer has transferred into `self.inbox`.
+        for (raw_images) |*img| img.pixels = &.{};
         self.cond.signal(self.io);
         self.mu.unlock(self.io);
 
@@ -793,10 +817,36 @@ const MultiClientHub = struct {
                     .owned_stops = sub.owned_stops,
                     .hub = self,
                 };
-                const submit_res = if (sub.session_id) |sid|
-                    self.sched.submitOnSession(sid, sub.prompt_ids, sub.opts, entry.sink())
+                var final_prompt: []const u32 = sub.prompt_ids;
+                var spliced_mm: ?scheduler.MultimodalPrompt = null;
+                if (sub.raw_images.len > 0) {
+                    const enc_res = self.sched.encodeAndSpliceImages(sub.prompt_ids, sub.raw_images);
+                    for (sub.raw_images) |*img| img.deinit(self.gpa);
+                    self.gpa.free(sub.raw_images);
+                    sub.raw_images = &.{};
+                    spliced_mm = enc_res catch |err| {
+                        std.log.err("vision encode failed: {t}", .{err});
+                        const mapped: session.Error = switch (err) {
+                            error.OutOfMemory => error.OutOfMemory,
+                            error.ContextExceeded => error.ContextExceeded,
+                            else => error.CallbackFailed,
+                        };
+                        self.gpa.free(sub.prompt_ids);
+                        entry.freeStops(self.gpa);
+                        entry.channel.finish(self.io, .{}, mapped);
+                        entry.channel.release(self.gpa);
+                        self.gpa.destroy(entry);
+                        continue;
+                    };
+                    final_prompt = spliced_mm.?.tokens;
+                }
+
+                const submit_res = if (spliced_mm) |mm|
+                    self.sched.submitMultimodal(mm.tokens, mm.images, sub.opts, entry.sink())
+                else if (sub.session_id) |sid|
+                    self.sched.submitOnSession(sid, final_prompt, sub.opts, entry.sink())
                 else
-                    self.sched.submit(sub.prompt_ids, sub.opts, entry.sink());
+                    self.sched.submit(final_prompt, sub.opts, entry.sink());
                 const sched_id = submit_res catch |err| {
                     const mapped: session.Error = switch (err) {
                         error.EmptyPrompt => error.EmptyPrompt,
@@ -804,6 +854,7 @@ const MultiClientHub = struct {
                         error.OutOfMemory => error.OutOfMemory,
                         else => error.CallbackFailed,
                     };
+                    if (spliced_mm) |*mm| mm.deinit(self.gpa);
                     self.gpa.free(sub.prompt_ids);
                     entry.freeStops(self.gpa);
                     entry.channel.finish(self.io, .{}, mapped);
@@ -811,6 +862,7 @@ const MultiClientHub = struct {
                     self.gpa.destroy(entry);
                     continue;
                 };
+                if (spliced_mm) |mm| self.gpa.free(mm.tokens);
                 self.gpa.free(sub.prompt_ids);
                 entry.sched_id = sched_id;
                 active.append(self.gpa, entry) catch {
@@ -916,14 +968,19 @@ const Backend = if (scheduler.is_multi_client) struct {
         return self.hub.snapshotTelemetry();
     }
 
+    fn hasVision(self: @This()) bool {
+        return self.hub.sched.hasVision();
+    }
+
     fn generate(
         self: @This(),
         prompt_ids: []const u32,
         opts: session.GenerateOptions,
         sink: ?session.DeltaSink,
         session_id: ?scheduler.SessionId,
+        raw_images: []vision.RgbImage,
     ) session.Error!session.GenerateStats {
-        return self.hub.generate(prompt_ids, opts, sink, session_id);
+        return self.hub.generate(prompt_ids, opts, sink, session_id, raw_images);
     }
 
     fn multiHub(self: @This()) *MultiClientHub {
@@ -956,13 +1013,19 @@ const Backend = if (scheduler.is_multi_client) struct {
         };
     }
 
+    fn hasVision(_: @This()) bool {
+        return false;
+    }
+
     fn generate(
         self: @This(),
         prompt_ids: []const u32,
         opts: session.GenerateOptions,
         sink: ?session.DeltaSink,
         _: ?scheduler.SessionId,
+        raw_images: []vision.RgbImage,
     ) session.Error!session.GenerateStats {
+        if (raw_images.len > 0) return error.CallbackFailed;
         return self.sess.generate(prompt_ids, opts, sink);
     }
 };
@@ -1325,7 +1388,7 @@ fn dispatchRequest(
                 "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
                 "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
                 "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d}," ++
-                "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"}}\n",
+                "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{}}}\n",
             .{
                 model_id,
                 t.max_ctx,
@@ -1346,6 +1409,7 @@ fn dispatchRequest(
                 t.moe_resident_pct,
                 t.moe_hit_rate,
                 t.moe_policy.asStr(),
+                t.vision_enabled,
             },
         ) catch "{\"status\":\"ok\"}\n";
         try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
@@ -1569,7 +1633,10 @@ fn handleSessions(
                 try respondError(req, .bad_request, "messages must not be empty");
                 return;
             }
-            var built = try buildChatMessages(gpa, raw_msgs);
+            var built = buildChatMessages(gpa, raw_msgs, null) catch {
+                try respondError(req, .bad_request, "invalid message content");
+                return;
+            };
             defer built.deinit(gpa);
             const effort = resolveReasoningEffort(.{
                 .messages = raw_msgs,
@@ -1726,9 +1793,9 @@ fn readBodyOr413(
         if (cl > max_body_bytes) {
             req.head.keep_alive = false;
             if (is_control) {
-                try respondControlError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+                try respondControlError(req, .payload_too_large, "request body exceeds 32 MiB limit");
             } else {
-                try respondError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+                try respondError(req, .payload_too_large, "request body exceeds 32 MiB limit");
             }
             return null;
         }
@@ -1737,9 +1804,9 @@ fn readBodyOr413(
         error.StreamTooLong => {
             req.head.keep_alive = false;
             if (is_control) {
-                try respondControlError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+                try respondControlError(req, .payload_too_large, "request body exceeds 32 MiB limit");
             } else {
-                try respondError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+                try respondError(req, .payload_too_large, "request body exceeds 32 MiB limit");
             }
             return null;
         },
@@ -1809,8 +1876,11 @@ const OwnedChatMessages = struct {
     msgs: []tokenizer.ChatMessage,
     owned: std.ArrayListUnmanaged([]u8) = .empty,
     owned_body_slices: std.ArrayListUnmanaged([][]const u8) = .empty,
+    owned_part_slices: std.ArrayListUnmanaged([]tokenizer.ContentPart) = .empty,
 
     fn deinit(self: *OwnedChatMessages, gpa: Allocator) void {
+        for (self.owned_part_slices.items) |slice| gpa.free(slice);
+        self.owned_part_slices.deinit(gpa);
         for (self.owned_body_slices.items) |slice| gpa.free(slice);
         self.owned_body_slices.deinit(gpa);
         for (self.owned.items) |buf| gpa.free(buf);
@@ -1819,9 +1889,16 @@ const OwnedChatMessages = struct {
     }
 };
 
-/// Extracts plain UTF-8 text from an OpenAI message `content` field (string,
-/// array of `{"type":"text","text":"..."}` parts, or null).
-pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!?[]u8 {
+/// Extracts UTF-8 text and optional `image_url` data URIs from an OpenAI message
+/// `content` field. When images are present, populates `parts_out` with structured
+/// `tokenizer.ContentPart`s so user text remains anti-injection safe while images
+/// emit native `<|vision_start|><|image_pad|><|vision_end|>` control tokens (`#67`).
+fn extractMessageContent(
+    gpa: Allocator,
+    val: ?std.json.Value,
+    raw_images: ?*std.ArrayListUnmanaged(vision.RgbImage),
+    parts_out: ?*std.ArrayListUnmanaged(tokenizer.ContentPart),
+) (Allocator.Error || vision.image.Error)!?[]u8 {
     const v = val orelse return null;
     switch (v) {
         .null => return null,
@@ -1830,15 +1907,42 @@ pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!
             var out: std.ArrayListUnmanaged(u8) = .empty;
             errdefer out.deinit(gpa);
             var first = true;
+            var has_img = false;
             for (arr.items) |item| {
                 if (item != .object) continue;
+                const ptype = if (item.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, ptype, "image_url")) {
+                    if (raw_images) |imgs| {
+                        const iu = item.object.get("image_url") orelse return error.InvalidImage;
+                        const url: []const u8 = switch (iu) {
+                            .string => |s| s,
+                            .object => |obj| blk: {
+                                const u = obj.get("url") orelse return error.InvalidImage;
+                                if (u != .string) return error.InvalidImage;
+                                break :blk u.string;
+                            },
+                            else => return error.InvalidImage,
+                        };
+                        var rgb = try vision.image.decodeDataUri(gpa, url);
+                        errdefer rgb.deinit(gpa);
+                        try imgs.append(gpa, rgb);
+                        if (parts_out) |po| try po.append(gpa, .image);
+                        has_img = true;
+                        first = false;
+                    }
+                    continue;
+                }
                 if (item.object.get("text")) |t| {
                     if (t == .string and t.string.len > 0) {
-                        if (!first) try out.append(gpa, '\n');
+                        if (parts_out) |po| try po.append(gpa, .{ .text = t.string });
+                        if (!first and out.items.len > 0) try out.append(gpa, '\n');
                         try out.appendSlice(gpa, t.string);
                         first = false;
                     }
                 }
+            }
+            if (!has_img) {
+                if (parts_out) |po| po.clearRetainingCapacity();
             }
             if (out.items.len == 0) {
                 out.deinit(gpa);
@@ -1850,17 +1954,41 @@ pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!
     }
 }
 
-fn buildChatMessages(gpa: Allocator, raw_msgs: []const MessageJson) Allocator.Error!OwnedChatMessages {
+/// Extracts plain UTF-8 text from an OpenAI message `content` field (string,
+/// array of `{"type":"text","text":"..."}` parts, or null).
+pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!?[]u8 {
+    return extractMessageContent(gpa, val, null, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable,
+    };
+}
+
+fn buildChatMessages(
+    gpa: Allocator,
+    raw_msgs: []const MessageJson,
+    raw_images: ?*std.ArrayListUnmanaged(vision.RgbImage),
+) (Allocator.Error || vision.image.Error)!OwnedChatMessages {
     var result: OwnedChatMessages = .{
         .msgs = try gpa.alloc(tokenizer.ChatMessage, raw_msgs.len),
     };
     errdefer result.deinit(gpa);
 
     for (raw_msgs, result.msgs) |src, *dst| {
-        const content_slice: []const u8 = if (try extractMessageText(gpa, src.content)) |owned_txt| blk: {
+        var parts_list: std.ArrayListUnmanaged(tokenizer.ContentPart) = .empty;
+        errdefer parts_list.deinit(gpa);
+        const content_slice: []const u8 = if (try extractMessageContent(gpa, src.content, raw_images, &parts_list)) |owned_txt| blk: {
             try result.owned.append(gpa, owned_txt);
             break :blk owned_txt;
         } else "";
+        const content_parts: []const tokenizer.ContentPart = if (parts_list.items.len > 0) blk: {
+            const owned_p = try parts_list.toOwnedSlice(gpa);
+            errdefer gpa.free(owned_p);
+            try result.owned_part_slices.append(gpa, owned_p);
+            break :blk owned_p;
+        } else blk: {
+            parts_list.deinit(gpa);
+            break :blk &.{};
+        };
 
         var tool_bodies: []const []const u8 = &.{};
         if (src.tool_calls) |calls| {
@@ -1897,6 +2025,7 @@ fn buildChatMessages(gpa: Allocator, raw_msgs: []const MessageJson) Allocator.Er
         dst.* = .{
             .role = src.role,
             .content = content_slice,
+            .content_parts = content_parts,
             .reasoning_content = src.reasoning_content orelse "",
             .tool_call_bodies = tool_bodies,
         };
@@ -1989,8 +2118,27 @@ fn handleChatCompletions(
         return;
     }
 
-    var built = try buildChatMessages(gpa, payload.messages);
+    var raw_images: std.ArrayListUnmanaged(vision.RgbImage) = .empty;
+    defer {
+        for (raw_images.items) |*img| {
+            if (img.pixels.len > 0) img.deinit(gpa);
+        }
+        raw_images.deinit(gpa);
+    }
+
+    var built = buildChatMessages(gpa, payload.messages, &raw_images) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+            return;
+        },
+    };
     defer built.deinit(gpa);
+
+    if (raw_images.items.len > 0 and !backend.hasVision()) {
+        try respondError(req, .bad_request, "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>");
+        return;
+    }
 
     const has_tools = toolsEnabled(payload);
     var tools_block: ?[]u8 = null;
@@ -2069,7 +2217,7 @@ fn handleChatCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &sse_ctx,
             .emitFn = SseChatContext.onDelta,
-        }, payload.session_id) catch |err| {
+        }, payload.session_id, raw_images.items) catch |err| {
             std.log.err("chat stream #{d} failed: {t}", .{ req_id, err });
             // Always terminate the chunked SSE stream with an error event (#51).
             writeSseErrorAndEnd(&bw, err) catch {
@@ -2096,7 +2244,7 @@ fn handleChatCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &acc,
             .emitFn = CollectContext.onDelta,
-        }, payload.session_id) catch |err| {
+        }, payload.session_id, raw_images.items) catch |err| {
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 error.EmptyPrompt => "empty prompt",
@@ -2237,7 +2385,7 @@ fn handleCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &sse_ctx,
             .emitFn = SseCompletionContext.onDelta,
-        }, payload.session_id) catch |err| {
+        }, payload.session_id, &.{}) catch |err| {
             std.log.err("completion stream #{d} failed: {t}", .{ req_id, err });
             writeSseErrorAndEnd(&bw, err) catch {
                 req.head.keep_alive = false;
@@ -2263,7 +2411,7 @@ fn handleCompletions(
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &acc,
             .emitFn = CollectContext.onDelta,
-        }, payload.session_id) catch |err| {
+        }, payload.session_id, &.{}) catch |err| {
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 else => "generation failed",

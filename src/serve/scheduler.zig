@@ -25,6 +25,7 @@ const runtime = @import("runtime");
 const engine = @import("engine");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
+const vision = @import("vision");
 const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
@@ -47,7 +48,51 @@ pub const Error = error{
     SessionNotFound,
     SessionBusy,
     EmptyMerge,
-} || elastic_moe.Error || session.Error;
+    VisionNotConfigured,
+    ImageCountMismatch,
+} || elastic_moe.Error || session.Error || vision.encoder.Error;
+
+/// One encoded image spliced into a prompt token stream (`#67`).
+pub const PromptImage = struct {
+    /// Start index of the image's `nx * ny` placeholder tokens in `prompt_tokens`.
+    token_offset: usize,
+    /// Merged visual grid width (`width / 32`).
+    nx: u32,
+    /// Merged visual grid height (`height / 32`).
+    ny: u32,
+    /// Row-major F32 embeddings `[nx * ny, d_model]`, owned by the request.
+    embd: []f32,
+
+    /// Number of visual tokens (`nx * ny`).
+    pub fn nTokens(self: PromptImage) u32 {
+        return self.nx * self.ny;
+    }
+
+    /// M-RoPE delta contributed by this image (`nx * ny - max(nx, ny)`).
+    pub fn ropeDelta(self: PromptImage) u32 {
+        return self.nTokens() - @max(self.nx, self.ny);
+    }
+
+    /// Release owned embeddings.
+    pub fn deinit(self: *PromptImage, gpa: Allocator) void {
+        gpa.free(self.embd);
+        self.* = undefined;
+    }
+};
+
+/// Result of encoding raw images and splicing `<|image_pad|>` spans into tokens.
+pub const MultimodalPrompt = struct {
+    tokens: []u32,
+    images: []PromptImage,
+
+    /// Release both token slice and all image embeddings.
+    pub fn deinit(self: *MultimodalPrompt, gpa: Allocator) void {
+        for (self.images) |*img| img.deinit(gpa);
+        gpa.free(self.images);
+        gpa.free(self.tokens);
+        self.* = undefined;
+    }
+};
 
 /// Opaque unique identifier assigned to each persistent branchable session (`#28`).
 pub const SessionId = u64;
@@ -105,6 +150,10 @@ pub const Config = struct {
     initial_moe_vram_mib: u64 = 0,
     /// Elastic MoE cache policy when built with `-Delastic-vram=true`.
     elastic_policy: elastic_moe.Policy = .auto,
+    /// Optional path to `mmproj-BF16.gguf` for ephemeral multimodal vision (`#67`).
+    mmproj_path: ?[]const u8 = null,
+    /// Compiled NVPTX/CUBIN vision kernel image (required when `mmproj_path != null`).
+    vision_kernel_image: ?[:0]const u8 = null,
 };
 
 /// Opaque unique identifier assigned to each submitted request.
@@ -227,8 +276,15 @@ const Request = struct {
     t_submit: std.Io.Timestamp,
     t_decode_start: ?std.Io.Timestamp = null,
     stats: session.GenerateStats = .{},
+    /// Multimodal prompt images + precomputed 3D M-RoPE coords & decode delta (`#67`).
+    images: []PromptImage = &.{},
+    mrope_pos: [][3]u32 = &.{},
+    rope_delta: u32 = 0,
 
     fn deinit(self: *Request, gpa: Allocator, pool: *page_cache.PagePool) void {
+        for (self.images) |*img| img.deinit(gpa);
+        if (self.images.len > 0) gpa.free(self.images);
+        if (self.mrope_pos.len > 0) gpa.free(self.mrope_pos);
         for (self.pages.items) |p| pool.release(p);
         self.pages.deinit(gpa);
         if (self.swapped_snap) |*snap| snap.deinit(gpa);
@@ -389,6 +445,8 @@ pub fn Scheduler(comptime Spec: type) type {
         // Optional elastic MoE expert VRAM pool (`-Delastic-vram=true`, `#22`).
         elastic_pool: if (Spec.is_moe) ?ElasticPool else void = if (Spec.is_moe) null else @as(void, {}),
         moe_log_buf: []u32 = &.{},
+        // Optional ephemeral GPU vision encoder (`--mmproj`, `#67`, 0 MiB VRAM at rest).
+        vision_enc: ?vision.VisionEncoder = null,
 
         /// Loads model weights, optional PLE Shard 2, tokenizer, paged decode/prefill engines,
         /// optional solo draft engine, `PagePool`, and `RadixPageCache`.
@@ -560,6 +618,16 @@ pub fn Scheduler(comptime Spec: type) type {
             else
                 @max(1, @min(config.prefill_chunk, prefill_rows));
 
+            var vision_enc: ?vision.VisionEncoder = null;
+            if (config.mmproj_path) |mp| {
+                if (config.vision_kernel_image) |vk| {
+                    var enc = try vision.VisionEncoder.open(gpa, io, mp, vk);
+                    enc.vram_ceiling_bytes = config.vram_limit;
+                    vision_enc = enc;
+                }
+            }
+            errdefer if (vision_enc) |*ve| ve.deinit(gpa);
+
             return .{
                 .gpa = gpa,
                 .io = io,
@@ -582,6 +650,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 .match_pages_scratch = match_pages_scratch,
                 .elastic_pool = elastic_pool,
                 .moe_log_buf = moe_log_buf,
+                .vision_enc = vision_enc,
             };
         }
 
@@ -594,6 +663,7 @@ pub fn Scheduler(comptime Spec: type) type {
             self.radix.deinit(&self.pool);
             self.pool.deinit(self.gpa);
             self.delta_buf.deinit(self.gpa);
+            if (self.vision_enc) |*ve| ve.deinit(self.gpa);
             if (self.moe_log_buf.len > 0) self.gpa.free(self.moe_log_buf);
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool) |*ep| ep.deinit();
@@ -616,6 +686,110 @@ pub fn Scheduler(comptime Spec: type) type {
             self.* = undefined;
         }
 
+        /// True when an ephemeral `mmproj` vision encoder is loaded (`#67`).
+        pub fn hasVision(self: *const Self) bool {
+            return self.vision_enc != null and self.tok.image_pad_id != null;
+        }
+
+        /// Ephemerally encodes `raw_images` on GPU (borrowing elastic MoE slabs if
+        /// needed so card VRAM stays `<= vram_limit`, then immediately freeing 100%
+        /// of vision VRAM) and expands each single `<|image_pad|>` marker in
+        /// `prompt_tokens` into `nx * ny` placeholder tokens.
+        pub fn encodeAndSpliceImages(
+            self: *Self,
+            prompt_tokens: []const u32,
+            raw_images: []const vision.RgbImage,
+        ) Error!MultimodalPrompt {
+            const ve = &(self.vision_enc orelse return error.VisionNotConfigured);
+            const pad_id = self.tok.image_pad_id orelse return error.VisionNotConfigured;
+
+            // Count single `<|image_pad|>` markers before spending GPU time.
+            var markers: usize = 0;
+            for (prompt_tokens) |t| {
+                if (t == pad_id) markers += 1;
+            }
+            if (markers != raw_images.len) return error.ImageCountMismatch;
+
+            // Sync backbone stream before borrowing elastic slabs / allocating ephemeral vision arena.
+            try self.main_gpu.wait();
+
+            const BorrowCtx = struct {
+                sched: *Self,
+                fn acquire(raw_ctx: *anyopaque, need_bytes: u64) u64 {
+                    const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                    if (comptime Spec.is_moe) {
+                        if (c.sched.elastic_pool) |*ep| {
+                            const prev_mib = ep.stats().vram_moe_mib;
+                            const need_mib = (need_bytes + ElasticPool.slab_bytes + (1 << 20) - 1) >> 20;
+                            const target_mib = prev_mib -| need_mib;
+                            _ = ep.setBudget(target_mib, null, c.sched.main_gpu.stream, false) catch {};
+                            return prev_mib;
+                        }
+                    }
+                    return 0;
+                }
+                fn release(raw_ctx: *anyopaque, prev_mib: u64) void {
+                    const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                    if (comptime Spec.is_moe) {
+                        if (c.sched.elastic_pool) |*ep| {
+                            if (prev_mib > 0) _ = ep.setBudget(prev_mib, null, c.sched.main_gpu.stream, false) catch {};
+                        }
+                    }
+                }
+            };
+            var borrow_ctx: BorrowCtx = .{ .sched = self };
+            const borrow_hook: ?vision.VramBorrowHook = if (comptime Spec.is_moe)
+                (if (self.elastic_pool != null) .{
+                    .ctx = &borrow_ctx,
+                    .acquire = BorrowCtx.acquire,
+                    .release = BorrowCtx.release,
+                } else null)
+            else
+                null;
+
+            const encoded = try ve.encodeBatch(self.gpa, self.io, raw_images, null, borrow_hook);
+            var transferred: usize = 0;
+            errdefer {
+                for (encoded[transferred..]) |*e| e.deinit(self.gpa);
+                self.gpa.free(encoded);
+            }
+
+            var total_len: usize = prompt_tokens.len;
+            for (encoded) |e| total_len += e.nTokens() - 1;
+
+            const out_toks = try self.gpa.alloc(u32, total_len);
+            errdefer self.gpa.free(out_toks);
+            const out_imgs = try self.gpa.alloc(PromptImage, encoded.len);
+            errdefer {
+                for (out_imgs[0..transferred]) |*im| im.deinit(self.gpa);
+                self.gpa.free(out_imgs);
+            }
+
+            var dst: usize = 0;
+            var img_idx: usize = 0;
+            for (prompt_tokens) |t| {
+                if (t == pad_id) {
+                    const enc = encoded[img_idx];
+                    const n_tok: usize = enc.nTokens();
+                    out_imgs[img_idx] = .{
+                        .token_offset = dst,
+                        .nx = enc.nx,
+                        .ny = enc.ny,
+                        .embd = enc.embd,
+                    };
+                    transferred = img_idx + 1;
+                    @memset(out_toks[dst .. dst + n_tok], pad_id);
+                    dst += n_tok;
+                    img_idx += 1;
+                } else {
+                    out_toks[dst] = t;
+                    dst += 1;
+                }
+            }
+            self.gpa.free(encoded);
+            return .{ .tokens = out_toks, .images = out_imgs };
+        }
+
         /// Submits a pre-tokenized prompt to the scheduler queue.
         pub fn submit(
             self: *Self,
@@ -623,8 +797,53 @@ pub fn Scheduler(comptime Spec: type) type {
             opts: session.GenerateOptions,
             sink: ?session.DeltaSink,
         ) Error!RequestId {
+            return self.submitMultimodal(prompt_tokens, &.{}, opts, sink);
+        }
+
+        /// Submits a pre-tokenized prompt with optional owned `PromptImage` embeddings
+        /// (`#67`). On success, the scheduler takes ownership of `images` (and each
+        /// `img.embd`); on error, the caller still owns them.
+        pub fn submitMultimodal(
+            self: *Self,
+            prompt_tokens: []const u32,
+            images: []PromptImage,
+            opts: session.GenerateOptions,
+            sink: ?session.DeltaSink,
+        ) Error!RequestId {
             if (prompt_tokens.len == 0) return error.EmptyPrompt;
             if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
+
+            // Precompute 3D M-RoPE coordinates `(t, h, w)` and cumulative `rope_delta`
+            // when the prompt contains one or more vision images.
+            var mrope_pos: [][3]u32 = &.{};
+            var rope_delta: u32 = 0;
+            if (images.len > 0) {
+                mrope_pos = try self.gpa.alloc([3]u32, prompt_tokens.len);
+                errdefer self.gpa.free(mrope_pos);
+                var img_i: usize = 0;
+                var rope_cursor: u32 = 0;
+                var k: usize = 0;
+                while (k < prompt_tokens.len) {
+                    if (img_i < images.len and k == images[img_i].token_offset) {
+                        const im = images[img_i];
+                        const n_tok: usize = im.nTokens();
+                        const p0 = rope_cursor;
+                        for (0..n_tok) |rel| {
+                            const rel32: u32 = @intCast(rel);
+                            mrope_pos[k + rel] = .{ p0, p0 + (rel32 / im.nx), p0 + (rel32 % im.nx) };
+                        }
+                        rope_cursor += @max(im.nx, im.ny);
+                        rope_delta += im.ropeDelta();
+                        k += n_tok;
+                        img_i += 1;
+                    } else {
+                        mrope_pos[k] = .{ rope_cursor, rope_cursor, rope_cursor };
+                        rope_cursor += 1;
+                        k += 1;
+                    }
+                }
+            }
+            errdefer if (mrope_pos.len > 0) self.gpa.free(mrope_pos);
 
             const id = self.next_req_id;
             self.next_req_id += 1;
@@ -657,6 +876,9 @@ pub fn Scheduler(comptime Spec: type) type {
                 .in_thinking = (opts.reasoning_effort != .off),
                 .t_submit = now,
                 .stats = stats,
+                .images = images,
+                .mrope_pos = mrope_pos,
+                .rope_delta = rope_delta,
             });
             return id;
         }
@@ -1436,7 +1658,10 @@ pub fn Scheduler(comptime Spec: type) type {
                     req.uploaded_pages = 0;
                 }
 
-                const match = self.radix.matchPrefix(req.tokens.items[0..req.prompt_len], self.match_pages_scratch);
+                const match = if (req.images.len == 0)
+                    self.radix.matchPrefix(req.tokens.items[0..req.prompt_len], self.match_pages_scratch)
+                else
+                    page_cache.MatchResult{};
                 if (match.matched_pages > 0 and match.snapshot != null) {
                     try req.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
                     for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
@@ -1551,10 +1776,21 @@ pub fn Scheduler(comptime Spec: type) type {
             const last_lp = (req.pos + chunk - 1) >> page_shift;
             try self.ensureWritablePages(req, first_lp, last_lp);
 
+            const is_multimodal = req.images.len > 0;
             for (0..chunk) |i| {
-                self.tok_batch[i] = req.tokens.items[req.pos + i];
+                const gpos = req.pos + i;
+                var tok_id = req.tokens.items[gpos];
+                if (is_multimodal) {
+                    for (req.images) |im| {
+                        if (gpos >= im.token_offset and gpos < im.token_offset + im.nTokens()) {
+                            tok_id = runtime.abi.Step.ext_embd_sentinel;
+                            break;
+                        }
+                    }
+                }
+                self.tok_batch[i] = tok_id;
                 if (comptime Spec.has_ple) {
-                    const pv = try self.ple.gather(self.io, req.tokens.items[0..req.prompt_len], req.pos + i);
+                    const pv = try self.ple.gather(self.io, req.tokens.items[0..req.prompt_len], gpos);
                     @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
                 }
             }
@@ -1563,24 +1799,53 @@ pub fn Scheduler(comptime Spec: type) type {
                 // Ensure page-table / slot-clear / hot-meta writes on `main_gpu.stream` are visible.
                 try self.main_gpu.wait();
                 const slot_arr = [_]u32{slot};
-                try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
+                const step_flags: u32 = runtime.abi.Step.flag_slot_direct |
+                    (if (is_multimodal) runtime.abi.Step.flag_ext_embd | runtime.abi.Step.flag_mrope else 0);
+                try p.setStepFlagsAsync(step_flags);
                 try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                 try p.setPositionAsync(@intCast(req.pos));
                 try p.setRowsAsync(@intCast(chunk));
                 try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
                 if (comptime Spec.has_ple) try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
-                const use_graph = prefill_ladder.isGraph(chunk);
+                if (is_multimodal) {
+                    var prev_mrope: [12]u32 = @splat(0);
+                    if (req.pos > 0) {
+                        const start_prev = if (req.pos >= 4) req.pos - 4 else 0;
+                        for (start_prev..req.pos) |pp| {
+                            const s_off = (pp & 3) * 3;
+                            prev_mrope[s_off + 0] = req.mrope_pos[pp][0];
+                            prev_mrope[s_off + 1] = req.mrope_pos[pp][1];
+                            prev_mrope[s_off + 2] = req.mrope_pos[pp][2];
+                        }
+                    }
+                    try p.writeRowsAsync("mrope_pos", std.mem.sliceAsBytes(req.mrope_pos[req.pos .. req.pos + chunk]));
+                    try p.writeRegister("mrope_prev_pos", std.mem.sliceAsBytes(&prev_mrope));
+                    const d_model = main_model.dims.d_model;
+                    for (req.images) |im| {
+                        const ov_lo = @max(req.pos, im.token_offset);
+                        const ov_hi = @min(req.pos + chunk, im.token_offset + im.nTokens());
+                        if (ov_lo < ov_hi) {
+                            const first_row: u32 = @intCast(ov_lo - req.pos);
+                            const img_off = (ov_lo - im.token_offset) * d_model;
+                            const img_len = (ov_hi - ov_lo) * d_model;
+                            try p.writeRowSliceAsync("embd", first_row, std.mem.sliceAsBytes(im.embd[img_off .. img_off + img_len]));
+                        }
+                    }
+                }
+                const use_graph = !is_multimodal and prefill_ladder.isGraph(chunk);
                 try p.enqueue(if (use_graph) .ops_graph else .ops);
                 try p.wait();
             } else {
                 // 1-token fallback on `main_gpu` when no companion prefill engine was provided.
                 const pos_arr = [_]u32{@intCast(req.pos)};
+                const delta_arr = [_]u32{0};
                 const slot_arr = [_]u32{slot};
                 try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
                 try self.main_gpu.setRowsAsync(1);
                 try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
                 if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
                 try self.main_gpu.writeRowPositionsAsync(&pos_arr);
+                try self.main_gpu.writeRowsAsync("row_rope_delta", std.mem.sliceAsBytes(&delta_arr));
                 try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.run(.phases_graph);
@@ -1589,8 +1854,10 @@ pub fn Scheduler(comptime Spec: type) type {
             req.pos += chunk;
 
             // Checkpoint full 64-token pages into RadixPageCache at the prompt's deepest page
-            // boundary (or every 1024 tokens during very long prefills).
-            if (self.radix.max_checkpoint_bytes > 0 and
+            // boundary (or every 1024 tokens during very long prefills). Skip multimodal prompts
+            // because `<|image_pad|>` token IDs alias across distinct images.
+            if (!is_multimodal and
+                self.radix.max_checkpoint_bytes > 0 and
                 req.pos >= page_size and
                 (req.pos % page_size) == 0 and
                 req.pos > req.last_checkpoint_pos and
@@ -1635,6 +1902,7 @@ pub fn Scheduler(comptime Spec: type) type {
         fn stepBatchedDecode(self: *Self, batch: []const usize) Error!void {
             const b_len: u32 = @intCast(batch.len);
             var row_pos: [max_rows]u32 = @splat(0);
+            var row_rope_delta: [max_rows]u32 = @splat(0);
             var row_slot: [max_rows]u32 = @splat(0);
             var all_greedy = true;
 
@@ -1645,6 +1913,7 @@ pub fn Scheduler(comptime Spec: type) type {
 
                 self.tok_batch[bi] = req.pending_token;
                 row_pos[bi] = @intCast(req.pos);
+                row_rope_delta[bi] = req.rope_delta;
                 row_slot[bi] = req.slot.?;
                 if (!req.opts.sampling.isGreedy()) all_greedy = false;
 
@@ -1659,6 +1928,7 @@ pub fn Scheduler(comptime Spec: type) type {
             try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..b_len]));
             if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. b_len * ple_dim]));
             try self.main_gpu.writeRowPositionsAsync(row_pos[0..b_len]);
+            try self.main_gpu.writeRowsAsync("row_rope_delta", std.mem.sliceAsBytes(row_rope_delta[0..b_len]));
             try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
             try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
             try self.main_gpu.enqueue(.phases_graph);
@@ -1751,6 +2021,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
 
                 try self.main_gpu.setStepFlagsAsync(0);
+                try self.main_gpu.setRopeDeltaAsync(req.rope_delta);
                 try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.setStepAsync(@intCast(req.pos), 1);
                 try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
@@ -1879,6 +2150,7 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             try self.main_gpu.setStepFlagsAsync(0);
+            try self.main_gpu.setRopeDeltaAsync(req.rope_delta);
             try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
             try self.main_gpu.setStepAsync(@intCast(req.pos), verify_rows);
             try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
@@ -2081,7 +2353,8 @@ pub fn Scheduler(comptime Spec: type) type {
 
             if (req.slot) |slot| {
                 const n_pages = req.pos / page_size;
-                if (self.radix.max_checkpoint_bytes > 0 and
+                if (req.images.len == 0 and
+                    self.radix.max_checkpoint_bytes > 0 and
                     req.pos >= page_size and
                     (req.pos % page_size) == 0 and
                     req.pos > req.last_checkpoint_pos and

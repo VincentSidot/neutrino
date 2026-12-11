@@ -113,7 +113,14 @@ details.thinking.streaming .tdot{display:inline-block}
 .ibtn:disabled{opacity:.4;pointer-events:none}
 .cwrap{padding:10px 16px 14px;background:linear-gradient(180deg,transparent 0%,var(--bg) 22%)}
 .composer{max-width:840px;margin:0 auto;background:var(--elev);border:1px solid var(--bd);border-radius:14px;padding:10px 12px 8px}
-.composer:focus-within{border-color:var(--acc);box-shadow:0 0 0 3px #6c8cff20}
+.composer:focus-within,.composer.drag{border-color:var(--acc);box-shadow:0 0 0 3px #6c8cff20}
+.img-strip{display:none;flex-wrap:wrap;gap:8px;padding:2px 0 8px}
+.img-strip.has{display:flex}
+.img-chip{position:relative;width:64px;height:64px;border-radius:8px;overflow:hidden;border:1px solid var(--bd2);background:var(--bg)}
+.img-chip img{width:100%;height:100%;object-fit:cover;display:block}
+.img-chip button{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:999px;background:#000b;color:#fff;font:700 11px/1 var(--f);display:flex;align-items:center;justify-content:center}
+.uimgs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.uimgs img{max-width:220px;max-height:180px;border-radius:8px;border:1px solid var(--bd2);display:block;object-fit:contain;background:var(--bg)}
 #prompt{width:100%;resize:none;border:0;outline:0;background:transparent;color:var(--fg);font:14px/1.5 var(--f);max-height:200px;min-height:24px;padding:2px 2px 6px}
 #prompt::placeholder{color:var(--mut)}
 .cbar{justify-content:space-between;gap:10px;padding-top:6px;border-top:1px solid #262c3ab3}
@@ -192,11 +199,12 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
   </aside>
   <div class="chat-col">
     <main id="messages" aria-live="polite"><div id="inner" class="chat-inner"></div></main>
-    <div class="cwrap"><div class="composer">
-      <textarea id="prompt" rows="1" placeholder="Message neutrino… (Enter to send, Shift+Enter for newline)" autofocus></textarea>
+    <div class="cwrap"><div class="composer" id="composer">
+      <div id="imgStrip" class="img-strip"></div>
+      <textarea id="prompt" rows="1" placeholder="Message neutrino… (Enter to send, Shift+Enter for newline, Ctrl+V to paste image)" autofocus></textarea>
       <div class="cbar">
         <div class="effort" role="group" aria-label="Reasoning effort"><span class="elbl">Reasoning</span><button type="button" class="ebtn" data-effort="off">off</button><button type="button" class="ebtn" data-effort="low">low</button><button type="button" class="ebtn" data-effort="high">high</button><button type="button" class="ebtn" data-effort="xhigh">xhigh</button></div>
-        <div class="cright"><span id="tokEst" class="tokest"></span><button id="sendBtn" type="button" class="sbtn">Send</button></div>
+        <div class="cright"><input id="imgInput" type="file" accept="image/png,image/jpeg,image/bmp" multiple hidden><button id="imgBtn" type="button" class="btn" title="Attach image (PNG/JPEG/BMP) or Ctrl+V screenshot">+ Image</button><span id="tokEst" class="tokest"></span><button id="sendBtn" type="button" class="sbtn">Send</button></div>
       </div>
     </div></div>
   </div>
@@ -560,7 +568,14 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
         setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 0);
         return w;
       }
-      const b = document.createElement("div"); b.className = "bubble"; b.textContent = m.content; w.appendChild(b);
+      const b = document.createElement("div"); b.className = "bubble";
+      if (m.images?.length) {
+        const g = document.createElement("div"); g.className = "uimgs";
+        for (const u of m.images) { const im = document.createElement("img"); im.src = u; im.alt = "attached image"; g.appendChild(im); }
+        b.appendChild(g);
+      }
+      if (m.content) { const t = document.createElement("div"); t.textContent = m.content; b.appendChild(t); }
+      w.appendChild(b);
       const f = document.createElement("div"); f.className = "mftr";
       f.innerHTML = `<div class="acts"><button type="button" class="ibtn" data-act="copy">Copy</button><button type="button" class="ibtn" data-act="edit"${S.busy ? " disabled" : ""}>Edit</button></div>`;
       w.appendChild(f);
@@ -591,12 +606,28 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     d.st.innerHTML = fmtStats(m); d.rb.disabled = S.busy;
   }
 
+  let pendingImgs = [];
+  function renderImgStrip() {
+    const el = $("imgStrip");
+    el.classList.toggle("has", pendingImgs.length > 0);
+    el.innerHTML = pendingImgs.map((u, idx) => `<div class="img-chip"><img src="${u}" alt="pending"><button type="button" data-rmimg="${idx}" title="Remove">×</button></div>`).join("");
+    updateComposer();
+  }
+  function addImageFiles(files) {
+    for (const f of files || []) {
+      if (!f || !f.type?.startsWith("image/")) continue;
+      const rd = new FileReader();
+      rd.onload = () => { if (typeof rd.result === "string") { pendingImgs.push(rd.result); renderImgStrip(); } };
+      rd.readAsDataURL(f);
+    }
+  }
+
   const renderAll = () => { if (!S.msgs.length) return renderWelcome(); $("inner").innerHTML = ""; S.msgs.forEach((m, i) => $("inner").appendChild(makeNode(m, i))); scrollBot(true); };
   const updateComposer = () => {
     const val = $("prompt").value, sb = $("sendBtn");
     sb.textContent = S.busy ? "Stop" : "Send"; sb.classList.toggle("stop", S.busy);
-    sb.disabled = S.busy ? false : !val.trim();
-    $("tokEst").textContent = val.trim() ? `~${Math.max(1, Math.round(val.length / 4))} tok` : "";
+    sb.disabled = S.busy ? false : (!val.trim() && pendingImgs.length === 0);
+    $("tokEst").textContent = (val.trim() || pendingImgs.length) ? `${pendingImgs.length ? pendingImgs.length + " img · " : ""}~${Math.max(1, Math.round(val.length / 4))} tok` : "";
     Q('[data-act="regen"],[data-act="edit"]').forEach((b) => (b.disabled = S.busy));
   };
 
@@ -629,7 +660,19 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     };
     try {
       const c = S.cfg, msgs = c.systemPrompt.trim() ? [{ role: "system", content: c.systemPrompt.trim() }] : [];
-      for (const h of hist) if (h.role === "user" || (h.role === "assistant" && !h.error)) msgs.push({ role: h.role, content: h.content || "" });
+      for (const h of hist) {
+        if (h.role === "user") {
+          if (h.images?.length) {
+            const parts = h.images.map((url) => ({ type: "image_url", image_url: { url } }));
+            if (h.content) parts.push({ type: "text", text: h.content });
+            msgs.push({ role: "user", content: parts });
+          } else {
+            msgs.push({ role: "user", content: h.content || "" });
+          }
+        } else if (h.role === "assistant" && !h.error) {
+          msgs.push({ role: "assistant", content: h.content || "" });
+        }
+      }
       const stops = parseStops(c.stopRaw);
       const effCtx = effMaxCtx();
       let reqMaxTok = +c.max_tokens || 1024;
@@ -673,9 +716,13 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
   }
 
   function send(text) {
-    const content = (text != null ? text : $("prompt").value).trim(); if (!content || S.busy) return;
+    const content = (text != null ? text : $("prompt").value).trim();
+    const images = text != null ? [] : pendingImgs.slice();
+    if ((!content && images.length === 0) || S.busy) return;
     S.editIdx = -1;
-    const empty = !S.msgs.length; S.msgs.push({ role: "user", content }); $("prompt").value = ""; resize();
+    const empty = !S.msgs.length;
+    const msg = images.length ? { role: "user", content, images } : { role: "user", content };
+    S.msgs.push(msg); $("prompt").value = ""; pendingImgs = []; renderImgStrip(); resize();
     if (empty) renderAll(); else $("inner").appendChild(makeNode(S.msgs[S.msgs.length - 1], S.msgs.length - 1));
     saveChats();
     runCompletion();
@@ -767,6 +814,18 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
 
   on("prompt", "input", resize);
   on("prompt", "keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!S.busy) send(); } });
+  on("prompt", "paste", (e) => {
+    const items = e.clipboardData?.items; if (!items) return;
+    const files = [];
+    for (const it of items) if (it.kind === "file" && it.type.startsWith("image/")) { const f = it.getAsFile(); if (f) files.push(f); }
+    if (files.length) { e.preventDefault(); addImageFiles(files); }
+  });
+  on("imgBtn", "click", () => $("imgInput").click());
+  on("imgInput", "change", (e) => { addImageFiles(e.target.files); e.target.value = ""; });
+  on("imgStrip", "click", (e) => { const b = e.target.closest("[data-rmimg]"); if (!b) return; pendingImgs.splice(+b.dataset.rmimg, 1); renderImgStrip(); });
+  on("composer", "dragover", (e) => { e.preventDefault(); $("composer").classList.add("drag"); });
+  on("composer", "dragleave", () => $("composer").classList.remove("drag"));
+  on("composer", "drop", (e) => { e.preventDefault(); $("composer").classList.remove("drag"); addImageFiles(e.dataTransfer?.files); });
   on("sendBtn", "click", () => S.busy ? S.ctrl?.abort() : send());
   on("newBtn", "click", newChat);
   on("sideNewBtn", "click", newChat);

@@ -50,6 +50,7 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
     const q_full_rows = dims.n_head * dims.head_dim * 2;
     const multi_regs: []const desc.Register = if (max_slots > 1) &.{
         .{ .name = "row_pos", .width = 1, .input = true },
+        .{ .name = "row_rope_delta", .width = 1, .input = true },
         .{ .name = "row_slot", .width = 1, .input = true },
         .{ .name = "row_prev_slot", .width = 1, .input = true },
     } else &.{};
@@ -210,6 +211,8 @@ pub fn EmbedOps(comptime dims: family.Dims) type {
 
         fn lookup(b: anytype, token: u32, idx: u32) void {
             const token_id = b.regInts("tokens", token)[0];
+            // External embeddings (`flag_ext_embd`, #67): leave host-written `embd[token]` intact.
+            if ((b.step().flags & 4) != 0 and token_id == 0xffff_ffff) return;
             if (comptime builtin.cpu.arch != .nvptx64) std.debug.assert(token_id < dims.vocab);
             const row_idx: u64 = @min(token_id, dims.vocab - 1);
             const fmt = comptime @TypeOf(b).format("table");
@@ -1602,6 +1605,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return b.step().pos + token;
         }
 
+        inline fn rowRopeDelta(b: anytype, token: u32) u32 {
+            if (comptime paged) {
+                if ((b.step().flags & 1) != 0) return b.regInts("row_rope_delta", token)[0];
+            }
+            return b.step().rope_delta;
+        }
+
+        inline fn rowRopePos(b: anytype, token: u32) u32 {
+            return rowPos(b, token) - rowRopeDelta(b, token);
+        }
+
         inline fn rowSlot(b: anytype, token: u32) u32 {
             if (comptime !paged) return 0;
             if ((b.step().flags & 1) != 0) return b.regInts("row_slot", token)[0];
@@ -1766,7 +1780,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             }
                             const total = quant.group.warpSum(quant.float.row_lanes, sum_sq);
                             const scale = rmsScale(total, idx_dim, dims.norm_eps);
-                            const pos_f: f32 = @floatFromInt(blk_start);
+                            const pos_f: f32 = @floatFromInt(blk_start - rowRopeDelta(b, token));
                             const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                             const val0 = avgs[0] * scale * norm_w[member];
                             const val1 = avgs[1] * scale * norm_w[member + rope_half];
@@ -1826,7 +1840,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             }
                             const total = quant.group.sum(quant.float.row_lanes, &parts);
                             const scale = rmsScale(total, idx_dim, dims.norm_eps);
-                            const pos_f: f32 = @floatFromInt(blk_start);
+                            const pos_f: f32 = @floatFromInt(blk_start - rowRopeDelta(b, token));
                             var max_abs: f32 = 0.0;
                             for (0..quant.float.row_lanes) |member| {
                                 const trig = mathx.sinCos(pos_f * inv_freqs[member]);
@@ -1877,7 +1891,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const dst = b.reg("qsa_idx_q", token) + head * idx_dim;
                     const scale = rmsScale(total, idx_dim, dims.norm_eps);
                     const norm_w = b.tensor("indexer_q_norm");
-                    const pos_f: f32 = @floatFromInt(rowPos(b, token));
+                    const pos_f: f32 = @floatFromInt(rowRopePos(b, token));
                     const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                     const val0 = src[member] * scale * norm_w[member];
                     const val1 = src[member + rope_half] * scale * norm_w[member + rope_half];
@@ -1958,7 +1972,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 fn after(b: anytype, token: u32, item: u32, member: u32, total: f32) void {
                     const pos = rowPos(b, token);
                     const p_pos = physPos(b, rowSlot(b, token), pos);
-                    const pos_f: f32 = @floatFromInt(pos);
+                    const pos_f: f32 = @floatFromInt(rowRopePos(b, token));
                     const trig = mathx.sinCos(pos_f * inv_freqs[member]);
                     const scale = rmsScale(total, qsa_head_dim, dims.norm_eps);
                     if (item < qsa_n_head) {
@@ -2056,7 +2070,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const pos = rowPos(b, token);
                     const slot = rowSlot(b, token);
                     const p_pos = physPos(b, slot, pos);
-                    const pos_f: f32 = @floatFromInt(pos);
+                    const pos_f: f32 = @floatFromInt(rowRopePos(b, token));
                     const smem = x.staged(f32, 0);
 
                     if (comptime builtin.cpu.arch == .nvptx64) {
@@ -2230,7 +2244,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const scale = b.reg("qsa_idx_q_scale", token)[head];
             const norm_w = b.tensor("indexer_q_norm");
             if (local < rope_half) {
-                const pos_f: f32 = @floatFromInt(rowPos(b, token));
+                const pos_f: f32 = @floatFromInt(rowRopePos(b, token));
                 const trig = mathx.sinCos(pos_f * inv_freqs[local]);
                 const val0 = src[local] * scale * norm_w[local];
                 const val1 = src[local + rope_half] * scale * norm_w[local + rope_half];
@@ -3354,7 +3368,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const scale = b.reg("qsa_q_scale", token)[head];
             const norm_w = b.tensor("attn_q_norm");
             if (local < rope_half) {
-                const pos_f: f32 = @floatFromInt(rowPos(b, token));
+                const pos_f: f32 = @floatFromInt(rowRopePos(b, token));
                 const trig = mathx.sinCos(pos_f * inv_freqs[local]);
                 const val0 = dst[local] * scale * norm_w[local];
                 const val1 = dst[local + rope_half] * scale * norm_w[local + rope_half];
@@ -3383,7 +3397,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const scale = b.reg("qsa_k_scale", token)[head];
             const norm_w = b.tensor("attn_k_norm");
             if (local < rope_half) {
-                const pos_f: f32 = @floatFromInt(rowPos(b, token));
+                const pos_f: f32 = @floatFromInt(rowRopePos(b, token));
                 const trig = mathx.sinCos(pos_f * inv_freqs[local]);
                 const val0 = src[local] * scale * norm_w[local];
                 const val1 = src[local + rope_half] * scale * norm_w[local + rope_half];

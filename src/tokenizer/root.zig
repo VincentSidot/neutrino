@@ -52,10 +52,20 @@ pub const ReasoningEffort = enum {
     }
 };
 
+/// One part of a multimodal user message (`#67`). Text segments are always
+/// plain-encoded (`allow_special = false`) to preserve anti-injection, while
+/// `.image` emits native `<|vision_start|><|image_pad|><|vision_end|>` control tokens.
+pub const ContentPart = union(enum) {
+    text: []const u8,
+    image,
+};
+
 /// One message in an OpenAI chat completion request.
 pub const ChatMessage = struct {
     role: []const u8,
     content: []const u8,
+    /// Optional structured multimodal content parts (overrides `content` when non-empty, `#67`).
+    content_parts: []const ContentPart = &.{},
     reasoning_content: []const u8 = "",
     /// Pre-formatted `<tool_call>...</tool_call>` block for assistant history turns (`#42`).
     tool_calls_xml: []const u8 = "",
@@ -167,6 +177,9 @@ pub const Tokenizer = struct {
     think_end_id: ?u32,
     tool_call_start_id: ?u32 = null,
     tool_call_end_id: ?u32 = null,
+    vision_start_id: ?u32 = null,
+    vision_end_id: ?u32 = null,
+    image_pad_id: ?u32 = null,
     endoftext_id: ?u32,
     // Llama-3 / Gemma / Mistral control token IDs (`#32`).
     llama_start_header_id: ?u32 = null,
@@ -227,6 +240,9 @@ pub const Tokenizer = struct {
         var think_end_id: ?u32 = null;
         var tool_call_start_id: ?u32 = null;
         var tool_call_end_id: ?u32 = null;
+        var vision_start_id: ?u32 = null;
+        var vision_end_id: ?u32 = null;
+        var image_pad_id: ?u32 = null;
         var endoftext_id: ?u32 = null;
         var llama_start_header_id: ?u32 = null;
         var llama_end_header_id: ?u32 = null;
@@ -254,6 +270,9 @@ pub const Tokenizer = struct {
                 if (std.mem.eql(u8, owned_bpe, "</think>")) think_end_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<tool_call>")) tool_call_start_id = id;
                 if (std.mem.eql(u8, owned_bpe, "</tool_call>")) tool_call_end_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<|vision_start|>")) vision_start_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<|vision_end|>")) vision_end_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<|image_pad|>")) image_pad_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<|endoftext|>")) endoftext_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<|start_header_id|>")) llama_start_header_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<|end_header_id|>")) llama_end_header_id = id;
@@ -320,6 +339,9 @@ pub const Tokenizer = struct {
             .think_end_id = think_end_id,
             .tool_call_start_id = tool_call_start_id,
             .tool_call_end_id = tool_call_end_id,
+            .vision_start_id = vision_start_id,
+            .vision_end_id = vision_end_id,
+            .image_pad_id = image_pad_id,
             .endoftext_id = endoftext_id,
             .llama_start_header_id = llama_start_header_id,
             .llama_end_header_id = llama_end_header_id,
@@ -474,7 +496,21 @@ pub const Tokenizer = struct {
                 try out.append(gpa, im_start);
                 try self.encodePlain(gpa, role, &out);
                 try self.encodePlain(gpa, "\n", &out);
-                try self.encodePlain(gpa, msg.content, &out);
+                if (msg.content_parts.len > 0) {
+                    const vs = self.vision_start_id orelse return error.UnknownToken;
+                    const ip = self.image_pad_id orelse return error.UnknownToken;
+                    const ve = self.vision_end_id orelse return error.UnknownToken;
+                    for (msg.content_parts) |part| switch (part) {
+                        .text => |txt| if (txt.len > 0) try self.encodePlain(gpa, txt, &out),
+                        .image => {
+                            try out.append(gpa, vs);
+                            try out.append(gpa, ip);
+                            try out.append(gpa, ve);
+                        },
+                    };
+                } else {
+                    try self.encodePlain(gpa, msg.content, &out);
+                }
                 try out.append(gpa, im_end);
                 try self.encodePlain(gpa, "\n", &out);
             } else if (std.mem.eql(u8, role, "assistant")) {
@@ -500,7 +536,21 @@ pub const Tokenizer = struct {
             } else if (std.mem.eql(u8, role, "tool")) {
                 try out.append(gpa, im_start);
                 try self.encodePlain(gpa, "tool\n", &out);
-                try self.encodePlain(gpa, msg.content, &out);
+                if (msg.content_parts.len > 0) {
+                    const vs = self.vision_start_id orelse return error.UnknownToken;
+                    const ip = self.image_pad_id orelse return error.UnknownToken;
+                    const ve = self.vision_end_id orelse return error.UnknownToken;
+                    for (msg.content_parts) |part| switch (part) {
+                        .text => |txt| if (txt.len > 0) try self.encodePlain(gpa, txt, &out),
+                        .image => {
+                            try out.append(gpa, vs);
+                            try out.append(gpa, ip);
+                            try out.append(gpa, ve);
+                        },
+                    };
+                } else {
+                    try self.encodePlain(gpa, msg.content, &out);
+                }
                 try self.encodePlain(gpa, "\n", &out);
                 try out.append(gpa, im_end);
                 try self.encodePlain(gpa, "\n", &out);
@@ -665,7 +715,21 @@ pub const Tokenizer = struct {
                     try self.encodePlain(gpa, "\n\n", &out);
                     pending_sys = null;
                 }
-                try self.encodePlain(gpa, msg.content, &out);
+                if (msg.content_parts.len > 0) {
+                    const vs = self.vision_start_id orelse return error.UnknownToken;
+                    const ip = self.image_pad_id orelse return error.UnknownToken;
+                    const ve = self.vision_end_id orelse return error.UnknownToken;
+                    for (msg.content_parts) |part| switch (part) {
+                        .text => |txt| if (txt.len > 0) try self.encodePlain(gpa, txt, &out),
+                        .image => {
+                            try out.append(gpa, vs);
+                            try out.append(gpa, ip);
+                            try out.append(gpa, ve);
+                        },
+                    };
+                } else {
+                    try self.encodePlain(gpa, msg.content, &out);
+                }
                 if (self.mistral_inst_end_id) |id| {
                     try self.encodePlain(gpa, " ", &out);
                     try out.append(gpa, id);
@@ -674,7 +738,21 @@ pub const Tokenizer = struct {
                 }
             } else if (std.mem.eql(u8, msg.role, "assistant")) {
                 try self.encodePlain(gpa, " ", &out);
-                try self.encodePlain(gpa, msg.content, &out);
+                if (msg.content_parts.len > 0) {
+                    const vs = self.vision_start_id orelse return error.UnknownToken;
+                    const ip = self.image_pad_id orelse return error.UnknownToken;
+                    const ve = self.vision_end_id orelse return error.UnknownToken;
+                    for (msg.content_parts) |part| switch (part) {
+                        .text => |txt| if (txt.len > 0) try self.encodePlain(gpa, txt, &out),
+                        .image => {
+                            try out.append(gpa, vs);
+                            try out.append(gpa, ip);
+                            try out.append(gpa, ve);
+                        },
+                    };
+                } else {
+                    try self.encodePlain(gpa, msg.content, &out);
+                }
                 try out.append(gpa, self.eos_id);
             } else {
                 return error.InvalidRole;

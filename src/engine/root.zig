@@ -117,6 +117,8 @@ pub fn Engine(comptime Model: type) type {
         rows: u32 = 1,
         /// Active `abi.Step.flags` mirrored on the host (e.g. `flag_multi_client`).
         flags: u32 = 0,
+        /// Active `abi.Step.rope_delta` mirrored on the host (`#67`).
+        rope_delta: u32 = 0,
         /// JIT time of the module, as reported by the driver, in ms.
         jit_ms: f32 = 0,
 
@@ -408,6 +410,7 @@ pub fn Engine(comptime Model: type) type {
             self.barrier_base = 0;
             self.pos = 0;
             self.flags = 0;
+            self.rope_delta = 0;
         }
 
         /// Queues one token step on the engine's stream. Does not wait.
@@ -489,6 +492,13 @@ pub fn Engine(comptime Model: type) type {
             if (flags == self.flags) return;
             self.flags = flags;
             try cuda.memory.copyHtoDAsync(self.control + @offsetOf(abi.Step, "flags"), std.mem.asBytes(&self.flags), self.stream);
+        }
+
+        /// Updates `abi.Step.rope_delta` asynchronously on `self.stream` (`#67`).
+        pub fn setRopeDeltaAsync(self: *Self, delta: u32) Error!void {
+            if (delta == self.rope_delta) return;
+            self.rope_delta = delta;
+            try cuda.memory.copyHtoDAsync(self.control + @offsetOf(abi.Step, "rope_delta"), std.mem.asBytes(&self.rope_delta), self.stream);
         }
 
         /// Writes logical-to-physical page entries for sequence slot `slot` starting
@@ -669,6 +679,16 @@ pub fn Engine(comptime Model: type) type {
             const info = comptime Model.register(name);
             std.debug.assert(data.len % info.row_bytes == 0 and data.len <= info.row_bytes * Model.sized_for.max_rows);
             try cuda.memory.copyHtoDAsync(self.registers + info.offset, data, self.stream);
+        }
+
+        /// Writes contiguous rows starting at `first_row` of register `name`
+        /// asynchronously on `self.stream` (used to inject image embeddings into `embd`).
+        pub fn writeRowSliceAsync(self: *Self, comptime name: []const u8, first_row: u32, data: []const u8) Error!void {
+            const info = comptime Model.register(name);
+            std.debug.assert(data.len % info.row_bytes == 0);
+            const byte_off = @as(u64, first_row) * info.row_bytes;
+            std.debug.assert(byte_off + data.len <= info.row_bytes * Model.sized_for.max_rows);
+            try cuda.memory.copyHtoDAsync(self.registers + info.offset + byte_off, data, self.stream);
         }
 
         /// Clears the clock table: what `printClock` shows is what ran since.

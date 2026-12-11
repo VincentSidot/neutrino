@@ -10,6 +10,7 @@ const serve_options = @import("serve_options");
 const main_images = @import("main_images").images;
 const mtp_images = @import("mtp_images").images;
 const prefill_images = @import("prefill_images").images;
+const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 
 const Error = error{
     OutOfMemory,
@@ -26,6 +27,8 @@ pub fn main(init: std.process.Init) Error!void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var model_path: []const u8 = serve_options.default_model_path;
+    var mmproj_path: ?[]const u8 = null;
+    var no_vision: bool = false;
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8081;
     var ple_mode: weights.ple.Mode = .mmap;
@@ -49,6 +52,12 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             model_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--mmproj")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            mmproj_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-vision")) {
+            no_vision = true;
         } else if (std.mem.eql(u8, arg, "--host")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -100,8 +109,18 @@ pub fn main(init: std.process.Init) Error!void {
         }
     }
 
-    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={})...\n", .{
-        model_path, @tagName(ple_mode), enable_mtp, serve.spec.default.prefill_model.limits.max_rows, serve.scheduler.is_multi_client, serve.elastic_moe.enabled, auto_vram,
+    // Auto-enable ephemeral vision encoder (0 MiB VRAM at rest) when the default
+    // mmproj file exists on disk unless `--no-vision` was passed (#67).
+    if (mmproj_path == null and !no_vision) {
+        if (std.Io.Dir.cwd().access(io, serve_options.default_mmproj_path, .{})) |_| {
+            mmproj_path = serve_options.default_mmproj_path;
+        } else |_| {
+            // Optional default mmproj file is absent; run text-only unless `--mmproj` is passed.
+        }
+    }
+
+    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={}, vision={})...\n", .{
+        model_path, @tagName(ple_mode), enable_mtp, serve.spec.default.prefill_model.limits.max_rows, serve.scheduler.is_multi_client, serve.elastic_moe.enabled, auto_vram, mmproj_path != null,
     });
 
     if (comptime serve.scheduler.is_multi_client) {
@@ -112,6 +131,8 @@ pub fn main(init: std.process.Init) Error!void {
             .prefill_chunk = prefill_chunk,
             .initial_moe_vram_mib = initial_moe_vram_mib,
             .elastic_policy = elastic_policy,
+            .mmproj_path = mmproj_path,
+            .vision_kernel_image = if (mmproj_path != null) vision_kernel_image else null,
         }, main_images, mtp_images, prefill_images);
         defer sched.deinit();
 
@@ -155,6 +176,8 @@ fn printUsage() void {
     std.debug.print(
         \\usage: neutrino-serve [options]
         \\  --model <path>              GGUF shard 1 path (default: Qwen4-35B-A3B-UD-IQ4_XS)
+        \\  --mmproj <path>             Multimodal vision projector GGUF (auto-detected if present; 0 MiB VRAM at rest)
+        \\  --no-vision                 Disable multimodal vision auto-detection
         \\  --host <ip>                 Bind address (default: 127.0.0.1)
         \\  --port <port>               Bind port (default: 8081)
         \\  --ple <mmap|prefetch|direct> Host PLE shard 2 backend (default: mmap)

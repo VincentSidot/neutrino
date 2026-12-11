@@ -15,8 +15,10 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
    top-512 QSA (10) + 256+1 MoE + native MTP (`blk.40`), continuous batching
    up to `8` concurrent slots and `1M` pooled context (`SealKV q4_1` + 2-tier
    pinned host KV), Elastic MoE VRAM (`--auto-vram`), Free Agent Fork & Exact
-   Merge, batched prefill (`r=1024`), OpenAI HTTP/SSE server with tool calling,
-   embedded Web UI (`/`), and live metrics (`/metrics`).
+   Merge, batched prefill (`r=1024`), ephemeral multimodal vision (`--mmproj`,
+   `Qwen4-35B-A3B-mmproj-BF16.gguf`, `0 MiB` VRAM at rest, OpenAI `image_url`),
+   OpenAI HTTP/SSE server with tool calling, embedded Web UI (`/`), and live
+   metrics (`/metrics`).
 2. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).
@@ -35,6 +37,7 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
 | Batched prefill (`full-1m`, `kv_host+q4_1+elastic`) | `1024` / `10k` / `32k` sparse (`r=1024`) | **`3,702`** / **`2,630`** / **`2,714 tok/s`** | `277 ms` / `11.8 s` | `22,077 MiB` | **`5.6x`** vs pre-`#65` |
 | Free Agent Fork / Exact Branch Merge | `2055`-tok sparse (`4` forks, `0` KV copy) | fork **`<= 364 us`** | merge `30.6 ms` | `21,351 MiB` | 10/10 bit-exact vs cold |
 | Elastic MoE VRAM (`-Delastic-vram=true`) | `160 x 104 MiB` slabs (`--auto-vram`) | **`171.0 tok/s`** @ 100 % | shrink `-4/-8 GiB` in `51 ms` | `12.9–21.3 GiB` | 32/32 bit-exact |
+| Ephemeral Vision (`--mmproj`, `#67`) | Pure-Zig JPEG/PNG + TF32 27L ViT + M-RoPE | `300` tok (`640x488`) | `337 ms` (incl. HtoD) | `0 MiB` at rest (`<= 22 GiB` peak) | KL **`2.07e-3`**, `cos 0.9980` |
 
 ### Precision policy & what "lossless" means (`#54`)
 
@@ -122,17 +125,13 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
 - `tools/check.py` (correctness & mutations), `tools/bench.py` (`build`, `ab`,
   `trace`), `tools/budget.py`, `tools/kernels.py` (`occupancy`, `pressure`,
   `lines`), `tools/ptx_same.py`, `tools/ticket.py`.
-- Use `-Dfast-host=true` (`12.8 s` host rebuild, GPU kernels stay `.ReleaseFast`)
-  and `--ui-dir src/serve` when iterating on `neutrino-serve` or the Web UI.
+- Use `-Dfast-host=true` (`8.3 s` host rebuild, GPU kernels stay `.ReleaseFast`),
+  `-Dstrip=true` (`23.0 s` ReleaseSafe host rebuild), and `--ui-dir src/serve`
+  when iterating on `neutrino-serve` or the Web UI (`#64`).
 
 ## Open leads, decisions & known holes
 
 ### Open leads
-- **Sub-10s `ReleaseSafe` host builds (`#64`)**: replace `inline for` visit/stage
-  unrolling in `runtime.Layout` / `engine.Engine` with comptime metadata tables
-  + runtime loops (0 % CUDA graph replay impact).
-- **Multimodal vision input (`#67`)**: `mmproj` vision encoder + image token
-  injection for vision-capable models (e.g. Qwen4-VL).
 - **Multi-arch GPU targets (`#40` sm_61 Pascal, `#41` sm_120 Blackwell)**.
 - **Inkling single-CTA level chains**: packing small Inkling level chains
   (`attn_mix_scale..8`) in one CTA's SMEM remains untried (`architecture.md`

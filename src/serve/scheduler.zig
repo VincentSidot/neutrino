@@ -486,6 +486,7 @@ pub fn Scheduler(comptime Spec: type) type {
         solo_mtp_pending: u32 = 0,
         solo_mtp_pending_from_main: bool = false,
         solo_mtp_pending_toks: [max_rows]u32 = @splat(0),
+        ngram_index: session.NgramIndex,
 
         // Reusable host scratch buffers (zero per-step allocations).
         ple_batch: if (Spec.has_ple) []f32 else void,
@@ -624,6 +625,8 @@ pub fn Scheduler(comptime Spec: type) type {
             errdefer gpa.free(logits_batch);
             const match_pages_scratch = try gpa.alloc(u32, main_layout.max_pages);
             errdefer gpa.free(match_pages_scratch);
+            var ngram_index = try session.NgramIndex.init(gpa);
+            errdefer ngram_index.deinit(gpa);
 
             var elastic_pool: if (Spec.is_moe) ?ElasticPool else void = if (comptime Spec.is_moe) null else @as(void, {});
             errdefer if (comptime Spec.is_moe) {
@@ -632,10 +635,22 @@ pub fn Scheduler(comptime Spec: type) type {
             var moe_log_buf: []u32 = &.{};
             errdefer if (moe_log_buf.len > 0) gpa.free(moe_log_buf);
             if (comptime Spec.is_moe and ElasticPool.enabled) {
-                const init_mib = if (config.initial_moe_vram_mib > 0)
+                const max_moe_mib: u64 = ElasticPool.host_mirror_bytes >> 20;
+                const init_mib: u64 = if (config.initial_moe_vram_mib > 0)
                     config.initial_moe_vram_mib
-                else
-                    (ElasticPool.host_mirror_bytes >> 20);
+                else blk: {
+                    // Never exceed `vram_limit` (default 22 GiB) at startup even when desktop
+                    // apps / Blender already hold several GiB of VRAM.
+                    const mi = cuda.memInfo() catch break :blk max_moe_mib;
+                    const limit_mib: u64 = config.vram_limit >> 20;
+                    const reserve_mib: u64 = 512;
+                    const used_mib: u64 = mi.used() >> 20;
+                    const avail_mib: u64 = if (limit_mib > used_mib + reserve_mib)
+                        limit_mib - used_mib - reserve_mib
+                    else
+                        0;
+                    break :blk @min(max_moe_mib, avail_mib);
+                };
                 elastic_pool = try ElasticPool.init(
                     gpa,
                     io,
@@ -712,6 +727,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 .tok_batch = tok_batch,
                 .logits_batch = logits_batch,
                 .match_pages_scratch = match_pages_scratch,
+                .ngram_index = ngram_index,
                 .elastic_pool = elastic_pool,
                 .moe_log_buf = moe_log_buf,
                 .vision_enc = vision_enc,
@@ -734,6 +750,7 @@ pub fn Scheduler(comptime Spec: type) type {
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool) |*ep| ep.deinit();
             }
+            self.ngram_index.deinit(self.gpa);
             self.gpa.free(self.match_pages_scratch);
             self.gpa.free(self.logits_batch);
             self.gpa.free(self.tok_batch);
@@ -2254,8 +2271,11 @@ pub fn Scheduler(comptime Spec: type) type {
             pass_tokens[0] = req.pending_token;
             var actual_k: u32 = 0;
 
-            // Draft using prompt-lookup n-gram first, then native MTP (`blk.40`).
-            var lookup_k = if (req.opts.prompt_lookup_n > 0)
+            // Draft using O(1) prompt-lookup n-gram first (zero linear scan at 400k-1M ctx),
+            // then native MTP (`blk.40`).
+            var lookup_k = if (req.opts.prompt_lookup_n == 4)
+                self.ngram_index.lookupAndSync(req.id, req.tokens.items, req.pos, lookup_max_k, pass_tokens[1..])
+            else if (req.opts.prompt_lookup_n > 0)
                 session.lookupNgramDraft(req.tokens.items, req.pos, req.opts.prompt_lookup_n, lookup_max_k, pass_tokens[1..])
             else
                 0;

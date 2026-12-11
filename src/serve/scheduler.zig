@@ -62,6 +62,8 @@ pub const PromptImage = struct {
     ny: u32,
     /// Row-major F32 embeddings `[nx * ny, d_model]`, owned by the request.
     embd: []f32,
+    /// Content hash of the source RGB image (used to key `RadixPageCache` without aliasing `<|image_pad|>`).
+    content_hash: u64 = 0,
 
     /// Number of visual tokens (`nx * ny`).
     pub fn nTokens(self: PromptImage) u32 {
@@ -280,8 +282,13 @@ const Request = struct {
     images: []PromptImage = &.{},
     mrope_pos: [][3]u32 = &.{},
     rope_delta: u32 = 0,
+    /// Radix cache key sequence for multimodal prompts (`0x8000_0000 | hash(img, rel)` at image
+    /// positions so distinct images never alias `<|image_pad|>`, while identical images get
+    /// 100 % exact prefix cache hits before, during, and after the image). Empty for text-only.
+    cache_tokens: std.ArrayListUnmanaged(u32) = .empty,
 
     fn deinit(self: *Request, gpa: Allocator, pool: *page_cache.PagePool) void {
+        self.cache_tokens.deinit(gpa);
         for (self.images) |*img| img.deinit(gpa);
         if (self.images.len > 0) gpa.free(self.images);
         if (self.mrope_pos.len > 0) gpa.free(self.mrope_pos);
@@ -292,11 +299,56 @@ const Request = struct {
         self.stop_matcher.deinit(gpa);
     }
 
+    fn cacheKeySlice(self: *const Request, len: usize) []const u32 {
+        if (self.cache_tokens.items.len > 0) return self.cache_tokens.items[0..len];
+        return self.tokens.items[0..len];
+    }
+
     fn generatedSlice(self: *const Request) []const u32 {
         if (self.tokens.items.len <= self.prompt_len) return &.{};
         return self.tokens.items[self.prompt_len..];
     }
 };
+
+const CachedVisionEmbd = struct {
+    hash: u64,
+    nx: u32,
+    ny: u32,
+    embd: []f32,
+    last_use: u64,
+
+    fn byteSize(self: CachedVisionEmbd) usize {
+        return self.embd.len * @sizeOf(f32);
+    }
+};
+
+fn hashRgbImage(img: vision.RgbImage) u64 {
+    var h = std.hash.Wyhash.init(0x7669_7369_6f6e_3637);
+    const dims = [2]u32{ img.width, img.height };
+    h.update(std.mem.asBytes(&dims));
+    h.update(img.pixels);
+    const v = h.final();
+    return if (v == 0) 1 else v;
+}
+
+fn hashPromptImageFallback(im: PromptImage) u64 {
+    var h = std.hash.Wyhash.init(0x656d_6264_3637_3031);
+    const dims = [2]u32{ im.nx, im.ny };
+    h.update(std.mem.asBytes(&dims));
+    h.update(std.mem.sliceAsBytes(im.embd));
+    const v = h.final();
+    return if (v == 0) 1 else v;
+}
+
+/// Maps `(content_hash, rel_idx)` into a virtual `u32` token key with bit 31 set
+/// (`>= 0x8000_0000`), guaranteed disjoint from all real vocabulary IDs (`< 248,320`).
+fn imageCacheKey(content_hash: u64, rel_idx: u32) u32 {
+    var x = content_hash ^ (@as(u64, rel_idx) *% 0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x *%= 0xbf58_476d_1ce4_e5b9;
+    x ^= x >> 27;
+    return 0x8000_0000 | @as(u32, @truncate(x));
+}
 
 const Session = struct {
     id: SessionId,
@@ -449,8 +501,13 @@ pub fn Scheduler(comptime Spec: type) type {
         // Optional elastic MoE expert VRAM pool (`-Delastic-vram=true`, `#22`).
         elastic_pool: if (Spec.is_moe) ?ElasticPool else void = if (Spec.is_moe) null else @as(void, {}),
         moe_log_buf: []u32 = &.{},
-        // Optional ephemeral GPU vision encoder (`--mmproj`, `#67`, 0 MiB VRAM at rest).
+        // Optional ephemeral GPU vision encoder (`--mmproj`, `#67`, 0 MiB VRAM at rest)
+        // + 64 MiB host-RAM LRU cache of encoded image embeddings (0 MiB VRAM, 0 ms repeat turns).
         vision_enc: ?vision.VisionEncoder = null,
+        vision_cache: std.ArrayListUnmanaged(CachedVisionEmbd) = .empty,
+        vision_cache_bytes: usize = 0,
+        vision_cache_tick: u64 = 0,
+        const vision_cache_max_bytes: usize = 64 << 20;
 
         /// Loads model weights, optional PLE Shard 2, tokenizer, paged decode/prefill engines,
         /// optional solo draft engine, `PagePool`, and `RadixPageCache`.
@@ -670,6 +727,8 @@ pub fn Scheduler(comptime Spec: type) type {
             self.radix.deinit(&self.pool);
             self.pool.deinit(self.gpa);
             self.delta_buf.deinit(self.gpa);
+            for (self.vision_cache.items) |*c| self.gpa.free(c.embd);
+            self.vision_cache.deinit(self.gpa);
             if (self.vision_enc) |*ve| ve.deinit(self.gpa);
             if (self.moe_log_buf.len > 0) self.gpa.free(self.moe_log_buf);
             if (comptime Spec.is_moe) {
@@ -701,10 +760,49 @@ pub fn Scheduler(comptime Spec: type) type {
             return self.vision_enc != null and self.tok.image_pad_id != null;
         }
 
-        /// Ephemerally encodes `raw_images` on GPU (borrowing elastic MoE slabs if
-        /// needed so card VRAM stays `<= vram_limit`, then immediately freeing 100%
-        /// of vision VRAM) and expands each single `<|image_pad|>` marker in
-        /// `prompt_tokens` into `nx * ny` placeholder tokens.
+        fn lookupVisionCache(self: *Self, hash: u64) ?*CachedVisionEmbd {
+            for (self.vision_cache.items) |*entry| {
+                if (entry.hash == hash) {
+                    self.vision_cache_tick += 1;
+                    entry.last_use = self.vision_cache_tick;
+                    return entry;
+                }
+            }
+            return null;
+        }
+
+        fn insertVisionCache(self: *Self, hash: u64, nx: u32, ny: u32, embd: []const f32) void {
+            const bytes = embd.len * @sizeOf(f32);
+            if (bytes > vision_cache_max_bytes) return;
+            if (self.lookupVisionCache(hash) != null) return;
+            while (self.vision_cache_bytes + bytes > vision_cache_max_bytes and self.vision_cache.items.len > 0) {
+                var oldest_i: usize = 0;
+                for (self.vision_cache.items, 0..) |entry, i| {
+                    if (entry.last_use < self.vision_cache.items[oldest_i].last_use) oldest_i = i;
+                }
+                const victim = self.vision_cache.swapRemove(oldest_i);
+                self.vision_cache_bytes -= victim.byteSize();
+                self.gpa.free(victim.embd);
+            }
+            const copy = self.gpa.dupe(f32, embd) catch return;
+            self.vision_cache_tick += 1;
+            self.vision_cache.append(self.gpa, .{
+                .hash = hash,
+                .nx = nx,
+                .ny = ny,
+                .embd = copy,
+                .last_use = self.vision_cache_tick,
+            }) catch {
+                self.gpa.free(copy);
+                return;
+            };
+            self.vision_cache_bytes += bytes;
+        }
+
+        /// Ephemerally encodes `raw_images` on GPU (checking the 64 MiB host-RAM LRU cache
+        /// first so multi-turn repeats cost 0 ms / 0 VRAM borrow, borrowing elastic MoE slabs
+        /// only on misses, then immediately freeing 100 % of vision VRAM) and expands each
+        /// single `<|image_pad|>` marker in `prompt_tokens` into `nx * ny` placeholder tokens.
         pub fn encodeAndSpliceImages(
             self: *Self,
             prompt_tokens: []const u32,
@@ -720,48 +818,88 @@ pub fn Scheduler(comptime Spec: type) type {
             }
             if (markers != raw_images.len) return error.ImageCountMismatch;
 
-            // Sync backbone stream before borrowing elastic slabs / allocating ephemeral vision arena.
-            try self.main_gpu.wait();
-
-            const BorrowCtx = struct {
-                sched: *Self,
-                fn acquire(raw_ctx: *anyopaque, need_bytes: u64) u64 {
-                    const c: *@This() = @ptrCast(@alignCast(raw_ctx));
-                    if (comptime Spec.is_moe) {
-                        if (c.sched.elastic_pool) |*ep| {
-                            const prev_mib = ep.stats().vram_moe_mib;
-                            const need_mib = (need_bytes + ElasticPool.slab_bytes + (1 << 20) - 1) >> 20;
-                            const target_mib = prev_mib -| need_mib;
-                            _ = ep.setBudget(target_mib, null, c.sched.main_gpu.stream, false) catch {};
-                            return prev_mib;
-                        }
-                    }
-                    return 0;
-                }
-                fn release(raw_ctx: *anyopaque, prev_mib: u64) void {
-                    const c: *@This() = @ptrCast(@alignCast(raw_ctx));
-                    if (comptime Spec.is_moe) {
-                        if (c.sched.elastic_pool) |*ep| {
-                            if (prev_mib > 0) _ = ep.setBudget(prev_mib, null, c.sched.main_gpu.stream, true) catch {};
-                        }
-                    }
-                }
-            };
-            var borrow_ctx: BorrowCtx = .{ .sched = self };
-            const borrow_hook: ?vision.VramBorrowHook = if (comptime Spec.is_moe)
-                (if (self.elastic_pool != null) .{
-                    .ctx = &borrow_ctx,
-                    .acquire = BorrowCtx.acquire,
-                    .release = BorrowCtx.release,
-                } else null)
-            else
-                null;
-
-            const encoded = try ve.encodeBatch(self.gpa, self.io, raw_images, null, borrow_hook);
+            // Hash each raw image and serve already-encoded images from host-RAM LRU cache.
+            const img_hashes = try self.gpa.alloc(u64, raw_images.len);
+            defer self.gpa.free(img_hashes);
+            const encoded = try self.gpa.alloc(vision.EncodedImage, raw_images.len);
+            var enc_ready = try self.gpa.alloc(bool, raw_images.len);
+            defer self.gpa.free(enc_ready);
+            @memset(enc_ready, false);
             var transferred: usize = 0;
             errdefer {
-                for (encoded[transferred..]) |*e| e.deinit(self.gpa);
+                for (encoded, enc_ready, 0..) |*e, ready, idx| {
+                    if (idx >= transferred and ready) e.deinit(self.gpa);
+                }
                 self.gpa.free(encoded);
+            }
+
+            var miss_indices: std.ArrayListUnmanaged(usize) = .empty;
+            defer miss_indices.deinit(self.gpa);
+            var miss_imgs: std.ArrayListUnmanaged(vision.RgbImage) = .empty;
+            defer miss_imgs.deinit(self.gpa);
+
+            for (raw_images, 0..) |rgb, i| {
+                const h = hashRgbImage(rgb);
+                img_hashes[i] = h;
+                if (self.lookupVisionCache(h)) |hit| {
+                    encoded[i] = .{
+                        .nx = hit.nx,
+                        .ny = hit.ny,
+                        .d_proj = ve.d_proj,
+                        .embd = try self.gpa.dupe(f32, hit.embd),
+                    };
+                    enc_ready[i] = true;
+                } else {
+                    try miss_indices.append(self.gpa, i);
+                    try miss_imgs.append(self.gpa, rgb);
+                }
+            }
+
+            if (miss_imgs.items.len > 0) {
+                // Sync backbone stream before borrowing elastic slabs / allocating ephemeral vision arena.
+                try self.main_gpu.wait();
+
+                const BorrowCtx = struct {
+                    sched: *Self,
+                    fn acquire(raw_ctx: *anyopaque, need_bytes: u64) u64 {
+                        const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                        if (comptime Spec.is_moe) {
+                            if (c.sched.elastic_pool) |*ep| {
+                                const prev_mib = ep.stats().vram_moe_mib;
+                                const need_mib = (need_bytes + ElasticPool.slab_bytes + (1 << 20) - 1) >> 20;
+                                const target_mib = prev_mib -| need_mib;
+                                _ = ep.setBudget(target_mib, null, c.sched.main_gpu.stream, false) catch {};
+                                return prev_mib;
+                            }
+                        }
+                        return 0;
+                    }
+                    fn release(raw_ctx: *anyopaque, prev_mib: u64) void {
+                        const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                        if (comptime Spec.is_moe) {
+                            if (c.sched.elastic_pool) |*ep| {
+                                if (prev_mib > 0) _ = ep.setBudget(prev_mib, null, c.sched.main_gpu.stream, true) catch {};
+                            }
+                        }
+                    }
+                };
+                var borrow_ctx: BorrowCtx = .{ .sched = self };
+                const borrow_hook: ?vision.VramBorrowHook = if (comptime Spec.is_moe)
+                    (if (self.elastic_pool != null) .{
+                        .ctx = &borrow_ctx,
+                        .acquire = BorrowCtx.acquire,
+                        .release = BorrowCtx.release,
+                    } else null)
+                else
+                    null;
+
+                const fresh = try ve.encodeBatch(self.gpa, self.io, miss_imgs.items, null, borrow_hook);
+                defer self.gpa.free(fresh);
+                for (fresh, miss_indices.items) |enc, dst_i| {
+                    encoded[dst_i] = enc;
+                    enc_ready[dst_i] = true;
+                    self.insertVisionCache(img_hashes[dst_i], enc.nx, enc.ny, enc.embd);
+                }
             }
 
             var total_len: usize = prompt_tokens.len;
@@ -786,6 +924,7 @@ pub fn Scheduler(comptime Spec: type) type {
                         .nx = enc.nx,
                         .ny = enc.ny,
                         .embd = enc.embd,
+                        .content_hash = img_hashes[img_idx],
                     };
                     transferred = img_idx + 1;
                     @memset(out_toks[dst .. dst + n_tok], pad_id);
@@ -823,24 +962,30 @@ pub fn Scheduler(comptime Spec: type) type {
             if (prompt_tokens.len == 0) return error.EmptyPrompt;
             if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
 
-            // Precompute 3D M-RoPE coordinates `(t, h, w)` and cumulative `rope_delta`
-            // when the prompt contains one or more vision images.
+            // Precompute 3D M-RoPE coordinates `(t, h, w)`, cumulative `rope_delta`,
+            // and collision-free `cache_tokens` for `RadixPageCache` when images are present.
             var mrope_pos: [][3]u32 = &.{};
             var rope_delta: u32 = 0;
+            var cache_tokens: std.ArrayListUnmanaged(u32) = .empty;
+            errdefer cache_tokens.deinit(self.gpa);
             if (images.len > 0) {
                 mrope_pos = try self.gpa.alloc([3]u32, prompt_tokens.len);
                 errdefer self.gpa.free(mrope_pos);
+                try cache_tokens.ensureTotalCapacity(self.gpa, prompt_tokens.len + @min(opts.max_tokens, 256));
+                cache_tokens.appendSliceAssumeCapacity(prompt_tokens);
                 var img_i: usize = 0;
                 var rope_cursor: u32 = 0;
                 var k: usize = 0;
                 while (k < prompt_tokens.len) {
                     if (img_i < images.len and k == images[img_i].token_offset) {
                         const im = images[img_i];
+                        const img_h = if (im.content_hash != 0) im.content_hash else hashPromptImageFallback(im);
                         const n_tok: usize = im.nTokens();
                         const p0 = rope_cursor;
                         for (0..n_tok) |rel| {
                             const rel32: u32 = @intCast(rel);
                             mrope_pos[k + rel] = .{ p0, p0 + (rel32 / im.nx), p0 + (rel32 % im.nx) };
+                            cache_tokens.items[k + rel] = imageCacheKey(img_h, rel32);
                         }
                         rope_cursor += @max(im.nx, im.ny);
                         rope_delta += im.ropeDelta();
@@ -889,6 +1034,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 .images = images,
                 .mrope_pos = mrope_pos,
                 .rope_delta = rope_delta,
+                .cache_tokens = cache_tokens,
             });
             return id;
         }
@@ -1668,10 +1814,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     req.uploaded_pages = 0;
                 }
 
-                const match = if (req.images.len == 0)
-                    self.radix.matchPrefix(req.tokens.items[0..req.prompt_len], self.match_pages_scratch)
-                else
-                    page_cache.MatchResult{};
+                const match = self.radix.matchPrefix(req.cacheKeySlice(req.prompt_len), self.match_pages_scratch);
                 if (match.matched_pages > 0 and match.snapshot != null) {
                     try req.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
                     for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
@@ -1899,10 +2042,9 @@ pub fn Scheduler(comptime Spec: type) type {
             req.pos += chunk;
 
             // Checkpoint full 64-token pages into RadixPageCache at the prompt's deepest page
-            // boundary (or every 4096 tokens during very long prefills). Skip multimodal prompts
-            // because `<|image_pad|>` token IDs alias across distinct images.
-            if (!is_multimodal and
-                self.radix.max_checkpoint_bytes > 0 and
+            // boundary (or every 4096 tokens during very long prefills). Multimodal prompts use
+            // content-hashed virtual keys (`req.cacheKeySlice`) so distinct images never alias.
+            if (self.radix.max_checkpoint_bytes > 0 and
                 req.pos >= page_size and
                 (req.pos % page_size) == 0 and
                 req.pos > req.last_checkpoint_pos and
@@ -1910,7 +2052,7 @@ pub fn Scheduler(comptime Spec: type) type {
             {
                 const snap = try self.saveSlotSnapshot(slot);
                 const n_pages = req.pos / page_size;
-                try self.radix.insertChain(&self.pool, req.tokens.items[0..req.pos], req.pages.items[0..n_pages], snap);
+                try self.radix.insertChain(&self.pool, req.cacheKeySlice(req.pos), req.pages.items[0..n_pages], snap);
                 req.last_checkpoint_pos = req.pos;
             }
 
@@ -2317,6 +2459,7 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             try req.tokens.append(self.gpa, tok_id);
+            if (req.cache_tokens.items.len > 0) try req.cache_tokens.append(self.gpa, tok_id);
             req.pending_token = tok_id;
 
             if (try self.handleEmittedToken(req, tok_id)) {
@@ -2405,8 +2548,7 @@ pub fn Scheduler(comptime Spec: type) type {
 
             if (req.slot) |slot| {
                 const n_pages = req.pos / page_size;
-                if (req.images.len == 0 and
-                    self.radix.max_checkpoint_bytes > 0 and
+                if (self.radix.max_checkpoint_bytes > 0 and
                     req.pos >= page_size and
                     (req.pos % page_size) == 0 and
                     req.pos > req.last_checkpoint_pos and
@@ -2414,7 +2556,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     req.pages.items.len >= n_pages)
                 {
                     const snap = try self.saveSlotSnapshot(slot);
-                    try self.radix.insertChain(&self.pool, req.tokens.items[0..req.pos], req.pages.items[0..n_pages], snap);
+                    try self.radix.insertChain(&self.pool, req.cacheKeySlice(req.pos), req.pages.items[0..n_pages], snap);
                     req.last_checkpoint_pos = req.pos;
                 }
                 self.slot_owner[slot] = null;
@@ -2682,4 +2824,64 @@ test "scheduler generic per_slot_states and kv_full_buffers match Qwen4 layout" 
         }
     }
     try std.testing.expectEqual(@as(usize, 30), ssm_ring_count);
+}
+
+test "multimodal radix cache keys separate distinct images and match identical multi-turn history" {
+    const gpa = std.testing.allocator;
+    var px_a = [_]u8{ 10, 20, 30, 40, 50, 60 };
+    var px_b = [_]u8{ 10, 20, 31, 40, 50, 60 };
+    const ha = hashRgbImage(.{ .width = 2, .height = 1, .pixels = &px_a });
+    const hb = hashRgbImage(.{ .width = 2, .height = 1, .pixels = &px_b });
+    try std.testing.expect(ha != hb);
+
+    // Every virtual image key sets bit 31 (never collides with real vocab IDs < 248,320).
+    for (0..64) |rel| {
+        const ka = imageCacheKey(ha, @intCast(rel));
+        const kb = imageCacheKey(hb, @intCast(rel));
+        try std.testing.expect((ka & 0x8000_0000) != 0);
+        try std.testing.expect((kb & 0x8000_0000) != 0);
+        try std.testing.expect(ka != kb);
+    }
+
+    // Build two 192-token (3-page) sequences sharing page 0 (text), differing in page 1 (img A vs B),
+    // and sharing page 2 (post-image text): verify RadixPageCache matches all 3 pages for same image
+    // and ONLY page 0 (pre-image text!) for a different image.
+    var pool = try page_cache.PagePool.init(gpa, 16);
+    defer pool.deinit(gpa);
+    var radix = try page_cache.RadixPageCache.init(gpa, 1 << 20);
+    defer radix.deinit(&pool);
+
+    var seq_a: [200]u32 = undefined;
+    var seq_b: [200]u32 = undefined;
+    for (0..64) |i| {
+        seq_a[i] = @intCast(100 + i);
+        seq_b[i] = @intCast(100 + i);
+    }
+    for (0..64) |i| {
+        seq_a[64 + i] = imageCacheKey(ha, @intCast(i));
+        seq_b[64 + i] = imageCacheKey(hb, @intCast(i));
+    }
+    for (0..72) |i| {
+        seq_a[128 + i] = @intCast(500 + i);
+        seq_b[128 + i] = @intCast(500 + i);
+    }
+
+    const p0 = pool.alloc().?;
+    const p1 = pool.alloc().?;
+    const p2 = pool.alloc().?;
+    defer {
+        pool.release(p0);
+        pool.release(p1);
+        pool.release(p2);
+    }
+    const snap0 = try page_cache.RecurrentSnapshot.alloc(gpa, &.{16});
+    try radix.insertChain(&pool, seq_a[0..64], &.{p0}, snap0);
+    const snap2 = try page_cache.RecurrentSnapshot.alloc(gpa, &.{16});
+    try radix.insertChain(&pool, seq_a[0..192], &.{ p0, p1, p2 }, snap2);
+
+    var matched: [4]u32 = undefined;
+    const m_same = radix.matchPrefix(&seq_a, &matched);
+    try std.testing.expectEqual(@as(usize, 192), m_same.matched_tokens);
+    const m_diff = radix.matchPrefix(&seq_b, &matched);
+    try std.testing.expectEqual(@as(usize, 64), m_diff.matched_tokens);
 }

@@ -34,8 +34,8 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
 | 1M ctx single-token (`kv_host`) | `kv_q4_1`, `hot=4096` (512k) / `q8_0` (1M) | **`114.7`** (512k) / **`95.1 tok/s`** (1M) | `8.7` / `10.5 ms` | `21,105–21,308 MiB` | — |
 | Multi-client continuous batch (`B=1/2/4/8`) | `1M` pooled (`kv_q4_1+host`, `S=8`) | **`144 / 197 / 305 / 415 tok/s`** | `6.9–19.3 ms/step` | `21,231 MiB` | (`429 tok/s` `B=8` @ 32k VRAM) |
 | Batched prefill (`r=1024`, F16 KV) | `1024` / `2048` tok (`max_ctx=4096`) | **`4,591`** / **`4,526 tok/s`** | `223` / `453 ms` | `21,081 MiB` | **`25.2x`** vs `r=1` |
-| Batched prefill (`full-1m`, `kv_host+q4_1+elastic`) | `1024` / `8k` live / `32k` sparse (`r=1024`) | **`3,702`** / **`3,066`** / **`2,714 tok/s`** | `277 ms` / `2.59 s` / `11.8 s` | `21,904 MiB` | **`100%` MoE under `--auto-vram`** |
-| Live `full-1m --auto-vram` serve (`K<=5` + `Q4_K` MTP) | tech / code-edit / vision decode (`1M` ctx) | **`227.5`** / **`247.1`** / **`225.3 tok/s`** | `ttft 74 ms` / `832 ms` / `601 ms` | `21,904–22,288 MiB` | `100.0%` MoE hit rate |
+| Batched prefill (`full-1m`, `kv_host+q4_1+elastic`, `IMMA.16832` idx) | `8k` / `76k` / `150k` live (`r=1024`) | **`3,066`** / **`2,837`** / **`2,574 tok/s`** | `2.59 s` / `26.7 s` / `58.2 s` | `21,952 MiB` | 100 % NIAH @ 76k & 150k |
+| Live `full-1m --auto-vram` serve (`K<=5` + `Q4_K` MTP + MM Radix) | tech / code-edit / vision repeat | **`227.5`** / **`247.1`** / **`225.3 tok/s`** | MM Turn 2 `ttft 124 ms` (`99 %` hit) | `21,904–22,288 MiB` | `100.0%` MoE hit rate |
 | Free Agent Fork / Exact Branch Merge | `2055`-tok sparse (`4` forks, `0` KV copy) | fork **`<= 364 us`** | merge `30.6 ms` | `21,351 MiB` | 10/10 bit-exact vs cold |
 | Elastic MoE VRAM (`-Delastic-vram=true`) | `160 x 104 MiB` slabs (`--auto-vram`) | **`171.0 tok/s`** @ 100 % | shrink `-4/-8 GiB` in `51 ms` | `12.9–21.3 GiB` | 32/32 bit-exact |
 | Ephemeral Vision (`--mmproj`, `#67`) | Pure-Zig JPEG/PNG + TF32 27L ViT + M-RoPE | `300` tok (`640x488`) | `337 ms` (incl. HtoD) | `0 MiB` at rest (`<= 22 GiB` peak) | KL **`2.07e-3`**, `cos 0.9980` |

@@ -120,6 +120,9 @@ pub const LayerConfig = struct {
     page_size: u32 = 64,
     /// Enable per-expert `u64[n_expert]` indirection + `moe_log` for elastic VRAM (`#22`).
     elastic_vram: bool = false,
+    /// Full-context QSA KV lives in zero-copy pinned host RAM; enables deduplicated
+    /// per-layer VRAM staging for sparse prefill (`#65`).
+    kv_host: bool = false,
 
     /// Effective state ring depth for `ssm_conv` and `ple_conv`, and solo rollback ring for `ssm_state`.
     pub fn stateRows(self: LayerConfig) u32 {

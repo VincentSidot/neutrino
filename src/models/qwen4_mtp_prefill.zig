@@ -42,6 +42,7 @@ fn mtpLayer(_: u32, _: u32) model.desc.Block {
         .state_rows = main_model.limits.max_rows,
         .is_prefill = true,
         .kv_format = limits.kv_format,
+        .kv_host = limits.kv_host,
     }));
 }
 
@@ -49,7 +50,7 @@ fn mtpLayer(_: u32, _: u32) model.desc.Block {
 pub const desc: model.Desc = .{
     .name = "qwen4-mtp-prefill",
     .arch = "qwen4exp",
-    .registers = qwen4.prefill.mtpRegisters(dims, limits.max_ctx),
+    .registers = qwen4.prefill.mtpRegisters(dims, limits.max_ctx, limits.kv_host and limits.kv_format == .q4_1),
     .program = &.{
         .{ .layers = .{ .from = mtp_model.mtp_layer, .end = mtp_model.mtp_layer + 1, .make = mtpPrep } },
         .{ .layers = .{ .from = mtp_model.mtp_layer, .end = mtp_model.mtp_layer + 1, .make = mtpLayer } },
@@ -68,7 +69,9 @@ pub const bound = model.resolve.resolve(desc, mtp_model.profile, .{
 /// Layout and plans shared by the host and the kernels.
 pub const layout = runtime.Layout(bound, limits);
 
-test "qwen4_mtp_prefill registers stay compact (<= 96 MiB base + qsa_idx_scores)" {
-    const idx_scores_bytes: u64 = @as(u64, limits.max_rows) * (limits.max_ctx / dims.compress_ratio) * @sizeOf(f32);
-    try std.testing.expect(layout.registers_bytes <= 96 * (1 << 20) + idx_scores_bytes);
+test "qwen4_mtp_prefill registers stay compact (<= 96 MiB base + tiled qsa_idx_scores + optional stage)" {
+    const score_rows: u64 = @min(limits.max_rows, qwen4.prefill.idx_score_tile_rows);
+    const idx_scores_bytes: u64 = score_rows * (limits.max_ctx / dims.compress_ratio) * @sizeOf(f32);
+    const stage_bytes: u64 = if (limits.kv_host and limits.kv_format == .q4_1) 48 * (1 << 20) else 0;
+    try std.testing.expect(layout.registers_bytes <= 96 * (1 << 20) + idx_scores_bytes + stage_bytes);
 }

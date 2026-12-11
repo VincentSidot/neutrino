@@ -1,7 +1,7 @@
 ---
 id: 65
 title: Accelerate full-1m (kv_host + elastic_vram) Prefill Above 2k Context (480 -> 2,500+ tok/s)
-status: OPEN
+status: CLOSED
 priority: high
 area: prefill
 target: lot12-serve
@@ -30,3 +30,15 @@ From `GET /v1/metrics` on `-Dprofile=full-1m` (`max_slots=8`, `prefill_rows=1024
 - `full-1m` prefill throughput increases from **~480 tok/s → ≥ 2,000–2,500+ tok/s** at 32k–48k context under `<= 22 GiB` card VRAM.
 - `qwen4_prefill` register VRAM at `max_ctx=1M, r=1024` drops by **~900 MiB** (allowing ~97–100 % MoE residency under `22 GiB`).
 - Exact numerical verification (`KL` / top-1) and all unit tests remain green.
+
+## Log
+- 2026-12-10 created (OPEN)
+- 2026-12-11 closed (CLOSED):
+  - Ablated `full-1m` prefill across `75.0 / 87.5 / 93.8 %` MoE residency: isolated `qsaFlashSplit` redundant `kv_host` PCIe traffic (`13.42 GB/chunk` = `~1,180 ms/chunk` = `~74 %` of prefill time) plus `1,024 MiB` `qsa_idx_scores` displacing `~10` MoE slabs.
+  - Added generic `Register.max_rows_cap` (`src/model/desc.zig`, `budget.zig`, `runtime/layout.zig`), tiled `qsa_idx_scores` to `64` rows (`qsaIdxScorePrefillSlice` + `qsaIdxSelectRadixSlice`, freeing `~960 MiB` VRAM and keeping scores L2-resident), and added lock-free deduplicated per-layer VRAM KV staging (`qsaStageReset` / `qsaStageCollect` / `qsaStageCopy`, `40 MiB` = `16,384` unique 4-token pools = `65,536` tokens) for sparse `kv_host=true` `qsaFlashSplit`.
+  - Measured on RTX 3090 (`-Dprofile=full-1m`, SM `1950 MHz`, `55–64 °C`):
+    - `prefill_regs`: `1,227 -> 308 MiB` (**`-919 MiB` VRAM freed**; **100.0 % MoE = `16,640 MiB`** now fits at `22,077 MiB = 21.56 GiB <= 22 GiB`!).
+    - `10k` cold prefill (`10,593` tok): **`2,630.0 tok/s`** (`TTFT = 4.03 s`, **~5.5×** vs ~480 tok/s).
+    - `32k` sparse prefill (`33,393` tok, `22,833` new sparse tok): **`2,714.1 tok/s`** (`TTFT = 8.41 s`, **~5.6×**).
+    - Even at lower MoE budgets (`75 / 87.5 / 93.8 / 96.9 %`), `6–10k` sparse prefill jumped `505 -> 1,074` (`2.13×`), `594 -> 1,574` (`2.65×`), `645 -> 2,053` (`3.18×`), and `2,370 tok/s`.
+  - Numerical validation (`test-qwen4-prefill` with `kv_host=true, kv_q4_1=true, max_ctx=1M, prefill_rows=1024`): **5/5 top-1 exact**, `2112 tok sparse KL = 2.723e-5` (`ref_top1 = 279 == bat_top1 = 279`). All CPU unit tests + `inkling2_mini` + `lint` green.

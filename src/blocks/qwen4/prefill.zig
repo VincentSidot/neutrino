@@ -51,17 +51,26 @@ const Operand = prim.Operand;
 /// saturate all 82 SMs while halving `qsa_flash_out` VRAM).
 pub const qsa_prefill_splits: u32 = if (desc.prefill_rows >= 512) 2 else 4;
 
+/// Token-row tile size for `qsa_idx_scores` in `qwen4_prefill` (`#65`): caps
+/// `qsa_idx_scores` at `64 * (max_ctx / 4) * 4 B = 64 MiB` at 1M ctx instead of
+/// `1,024 MiB`, freeing `~960 MiB` VRAM while keeping scores L2-resident for radix select.
+pub const idx_score_tile_rows: u32 = 64;
+
+/// Max deduplicated 4-token SealKV pools staged per QSA layer in VRAM during
+/// sparse `kv_host=true` prefill (`16,384` pools = `65,536` tokens = `40 MiB`, `#65`).
+pub const kv_stage_max_pools_cap: u32 = 16384;
+
 /// Registers allocated by `qwen4_prefill` using disjoint `alias_group`s
 /// Registers for the companion batched MTP prefill engine (`qwen4_mtp_prefill`):
 /// reuses the aliased prefill scratch arena (`alias_group` 1..5) and adds the
 /// `MtpPrep` input/quantized buffers (aliasing `mtp_eq..hn` into group 1, which
 /// is unused on the QSA-only `blk.40` layer).
-pub fn mtpRegisters(comptime dims: family.Dims, comptime max_ctx: u32) []const desc.Register {
+pub fn mtpRegisters(comptime dims: family.Dims, comptime max_ctx: u32, comptime kv_host_stage: bool) []const desc.Register {
     const sub = quant.act.sub_elems;
     const words = quant.act.words;
     const width = dims.d_model;
     const hc_dim = dims.hcDim();
-    return registers(dims, max_ctx, 1) ++ &[_]desc.Register{
+    return registers(dims, max_ctx, 1, kv_host_stage) ++ &[_]desc.Register{
         .{ .name = "mtp_h", .width = hc_dim, .input = true },
         .{ .name = "mtp_eq", .width = width / sub * words, .alias_group = 1 },
         .{ .name = "mtp_es", .width = width / sub, .alias_group = 1 },
@@ -74,7 +83,7 @@ pub fn mtpRegisters(comptime dims: family.Dims, comptime max_ctx: u32) []const d
 
 /// (`1=PLE`, `2=GDN`, `3=QSA`, `4=MoE`, `5=HC_MIX`) so `r=512` (~156 MiB) and
 /// `r=1024` (~312 MiB) stay strictly under the 22 GiB card VRAM ceiling.
-pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max_slots: u32) []const desc.Register {
+pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max_slots: u32, comptime kv_host_stage: bool) []const desc.Register {
     const width = dims.d_model;
     const hc_dim = dims.hcDim();
     const conv_ch = dims.ssmConvChannels();
@@ -92,7 +101,14 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
         .{ .name = "row_slot", .width = 1, .input = true },
         .{ .name = "row_prev_slot", .width = 1, .input = true },
     } else &.{};
-    return multi_regs ++ &[_]desc.Register{
+    const stage_pools: u32 = @min(kv_stage_max_pools_cap, max_ctx / dims.compress_ratio);
+    const stage_pool_f32s: u32 = (dims.compress_ratio * dims.n_kv_head * 2 * sealkv.head_bytes) / @sizeOf(f32);
+    const stage_regs: []const desc.Register = if (kv_host_stage) &.{
+        .{ .name = "qsa_kv_stage", .width = stage_pools * stage_pool_f32s, .alias_group = grp_qsa, .max_rows_cap = 1 },
+        .{ .name = "qsa_stage_map", .width = max_ctx / dims.compress_ratio, .alias_group = grp_qsa, .max_rows_cap = 1 },
+        .{ .name = "qsa_stage_list", .width = stage_pools + 1, .alias_group = grp_qsa, .max_rows_cap = 1 },
+    } else &.{};
+    return multi_regs ++ stage_regs ++ &[_]desc.Register{
         // Persistent / cross-phase registers (group 0).
         .{ .name = "tokens", .width = 1, .input = true },
         .{ .name = "ple_embd", .width = dims.ple_dim, .input = true },
@@ -149,7 +165,7 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
         .{ .name = "qsa_idx_q_raw", .width = dims.indexer_heads * dims.indexer_dim, .alias_group = grp_qsa },
         .{ .name = "qsa_idx_q", .width = dims.indexer_heads * dims.indexer_dim, .alias_group = grp_qsa },
         .{ .name = "qsa_sel_count", .width = 1, .alias_group = grp_qsa },
-        .{ .name = "qsa_idx_scores", .width = max_ctx / dims.compress_ratio, .alias_group = grp_qsa },
+        .{ .name = "qsa_idx_scores", .width = max_ctx / dims.compress_ratio, .alias_group = grp_qsa, .max_rows_cap = idx_score_tile_rows },
         .{ .name = "qsa_sel_cells", .width = dims.indexer_top_k + dims.compress_ratio - 1, .alias_group = grp_qsa },
         .{ .name = "qsa_flash_out", .width = qsa_prefill_splits * dims.n_head * dims.head_dim, .alias_group = grp_qsa },
         .{ .name = "qsa_flash_ml", .width = qsa_prefill_splits * dims.n_head * 2, .alias_group = grp_qsa },
@@ -2137,6 +2153,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
     const KvElem = f16;
     const kv_q8: bool = (cfg.kv_format == .q8_0);
     const kv_q4: bool = (cfg.kv_format == .q4_1);
+    const kv_host_stage: bool = cfg.kv_host and kv_q4;
+    const kv_stage_max_pools: u32 = @min(kv_stage_max_pools_cap, max_pools);
+    const kv_stage_pos_bytes: u32 = qsa_n_kv * 2 * sealkv.head_bytes;
+    const kv_stage_pool_bytes: u32 = kpool * kv_stage_pos_bytes;
     const idx_i8: bool = kv_q8 or kv_q4;
     const paged: bool = (cfg.max_slots > 1);
     const page_size: u32 = cfg.page_size;
@@ -3035,19 +3055,38 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
         // ---- QSA (`10` layers) ---------------------------------------------
 
-        const qsa_phases: []const desc.Phase = &.{
+        const qsa_idx_wave_phases: []const desc.Phase = blk: {
+            const n_waves: usize = (cfg.max_rows + idx_score_tile_rows - 1) / idx_score_tile_rows;
+            var arr: [n_waves * 2]desc.Phase = undefined;
+            for (0..n_waves) |w| {
+                const base_tok: u32 = @intCast(w * idx_score_tile_rows);
+                const slice_rows: u32 = @min(idx_score_tile_rows, cfg.max_rows - base_tok);
+                arr[w * 2 + 0] = qsaIdxScorePrefillSlice(base_tok, slice_rows);
+                arr[w * 2 + 1] = family.layer.Ops(cfg).qsaIdxSelectRadixSlice(dims, base_tok, slice_rows);
+            }
+            const final = arr;
+            break :blk &final;
+        };
+
+        const qsa_stage_phases: []const desc.Phase = if (kv_host_stage) &.{
+            qsaStageReset(),
+            qsaStageCollect(),
+            qsaStageCopy(),
+        } else &.{};
+
+        const qsa_phases: []const desc.Phase = &[_]desc.Phase{
             prefillFloatGemm("indexer_k_raw", "indexer_k_proj", idx_dim, width, "cur", 0, "qsa_idx_k_raw"),
             qsaIdxKStoreParallel(),
             qsaIdxKRawSave(),
             prefillFloatGemm("qsa_idx_q_raw", "indexer_q_proj", idx_heads * idx_dim, width, "cur", 0, "qsa_idx_q_raw"),
             qsaIdxQNormRope(),
-            qsaIdxScorePrefill(),
-            family.layer.Ops(cfg).qsaIdxSelectRadix(dims),
+        } ++ qsa_idx_wave_phases ++ &[_]desc.Phase{
             prefillGemm("qsa_q", "attn_q", qsa_q_full_rows, width, cur_op, "qsa_q_full"),
             prefillGemm("qsa_k", "attn_k", qsa_kv_width, width, cur_op, "qsa_k_raw"),
             prefillGemm("qsa_v", "attn_v", qsa_kv_width, width, cur_op, "qsa_v"),
             qsaQkNormRopeKv(),
             qsaFlashDenseTc(),
+        } ++ qsa_stage_phases ++ &[_]desc.Phase{
             qsaFlashSplit(),
             qsaFlashReduce(),
             prefillSplitKQ8Gemm("attn_output", "attn_output", width, qsa_q_width, 2, qsa_op, "block_out_part"),
@@ -3077,7 +3116,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         inline fn qsaSinkValues(b: anytype, slot: u32, pos: u32) @TypeOf(b.stateAs(KvElem, "kv_sink")) {
             return kv_ops.sinkValues(KvElem, b, slot, pos);
         }
-        inline fn loadKvF16OrSeal4(b: anytype, cell: u32, kv_head: u32, is_v: u32, t_lane: u32) @Vector(8, KvElem) {
+        inline fn loadKvF16OrSeal4(b: anytype, cell: u32, kv_head: u32, is_v: u32, t_lane: u32, comptime use_stage: bool) @Vector(8, KvElem) {
             if (comptime kv_q4) {
                 const is_sink = if (comptime paged) (cell & 0x8000_0000) != 0 else cell < sealkv.sink_tokens;
                 if (is_sink) {
@@ -3086,6 +3125,22 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const ptr = base + kv_head * qsa_head_dim + t_lane * 8;
                     const kv_space = comptime @typeInfo(@TypeOf(ptr)).pointer.attrs.@"addrspace" orelse .generic;
                     return @as(*align(16) addrspace(kv_space) const @Vector(8, KvElem), @ptrCast(@alignCast(ptr))).*;
+                }
+                if (comptime use_stage) {
+                    const s = b.regInts("qsa_stage_map", 0)[cell >> 2];
+                    if (s < kv_stage_max_pools) {
+                        const st_base = b.reg("qsa_kv_stage", 0);
+                        const st_space = comptime @typeInfo(@TypeOf(st_base)).pointer.attrs.@"addrspace" orelse .generic;
+                        const st_bytes: [*]addrspace(st_space) const u8 = @ptrCast(@alignCast(st_base));
+                        const pos_off = (@as(u64, s) * kpool + (cell & (kpool - 1))) * kv_stage_pos_bytes;
+                        const head_off = @as(u64, if (is_v == 0) kv_head else (qsa_n_kv + kv_head)) * sealkv.head_bytes;
+                        const head = st_bytes + pos_off + head_off;
+                        const words: [*]align(4) addrspace(st_space) const u32 = @ptrCast(@alignCast(head));
+                        const params: [*]align(4) addrspace(st_space) const u32 = @ptrCast(@alignCast(head + sealkv.params_offset));
+                        const word = words[t_lane];
+                        const p = sealkv.unpackParams(params[t_lane >> 2]);
+                        return sealkv.unpack8ToF16(word, p.scale, p.min);
+                    }
                 }
                 const head = if (is_v == 0) qsaKeyHeadQ4(b, cell, kv_head) else qsaValHeadQ4(b, cell, kv_head);
                 const kv_space = comptime @typeInfo(@TypeOf(head)).pointer.attrs.@"addrspace" orelse .generic;
@@ -3252,11 +3307,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return phase;
         }
 
-        /// Fixed 164-CTA shared-`idx_k` indexer scorer: stages `tile_t = 16`
-        /// tokens of `qsa_idx_q` in `32 KiB` SMEM and scans `idx_k` ONCE per
-        /// tile across all active pools (16x less `idx_k` HBM traffic and 200x
-        /// fewer CTAs than `byWarpSums(max_pools)`).
-        fn qsaIdxScorePrefill() desc.Phase {
+        /// Fixed 164-CTA shared-`idx_k` indexer scorer for token slice
+        /// `[base_tok, base_tok + slice_rows)`: stages `tile_t = 16` tokens of
+        /// `qsa_idx_q` in `32 KiB` SMEM, scans `idx_k` once per tile, and writes
+        /// into the tiled `64`-row `qsa_idx_scores` buffer (`#65`).
+        fn qsaIdxScorePrefillSlice(comptime base_tok: u32, comptime slice_rows: u32) desc.Phase {
             const tile_t: u32 = 16;
             const n_ctas: u32 = 164;
             const warps_per_cta: u32 = 8;
@@ -3264,14 +3319,16 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const q_quads_per_tok: u32 = idx_heads * (idx_dim / 4); // 128 vec4s
             const scratch_bytes: u32 = tile_t * idx_heads * idx_dim * @sizeOf(f32); // 32 KiB
             const impl = struct {
-                fn items(_: u32) u32 {
-                    return total_warps * quant.float.row_lanes;
+                fn items(rows: u32) u32 {
+                    return if (rows > base_tok) total_warps * quant.float.row_lanes else 0;
                 }
                 fn run(x: anytype, b: anytype, item_lane: u32) void {
                     if (comptime builtin.cpu.arch != .nvptx64) return;
                     const pos0 = b.step().pos;
                     const live = b.step().rows;
-                    const max_n_pools = (pos0 + live) / kpool;
+                    if (base_tok >= live) return;
+                    const end_tok: u32 = @min(live, base_tok + slice_rows);
+                    const max_n_pools = (pos0 + end_tok) / kpool;
                     if (max_n_pools <= max_top_pools) return;
 
                     const warp_global = item_lane / quant.float.row_lanes;
@@ -3279,9 +3336,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const buf = b.state("idx_k");
                     const smem_v4 = x.staged(@Vector(4, f32), 0);
 
-                    var tile_start: u32 = 0;
-                    while (tile_start < live) : (tile_start += tile_t) {
-                        const tile_len: u32 = @min(tile_t, live - tile_start);
+                    var tile_start: u32 = base_tok;
+                    while (tile_start < end_tok) : (tile_start += tile_t) {
+                        const tile_len: u32 = @min(tile_t, end_tok - tile_start);
                         const total_q = tile_len * q_quads_per_tok;
                         var q_idx = x.lane;
                         while (q_idx < total_q) : (q_idx += x.lanes) {
@@ -3324,19 +3381,151 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     const h_total = quant.group.warpSum(quant.float.row_lanes, if (comptime idx_i8) acc * p_scale else acc);
                                     if (h_total > 0.0) total += h_total;
                                 }
-                                if (member == 0) b.reg("qsa_idx_scores", tok)[pool_idx] = total * idx_scale;
+                                if (member == 0) b.reg("qsa_idx_scores", tok - base_tok)[pool_idx] = total * idx_scale;
                             }
                         }
-                        if (tile_start + tile_t < live) asm volatile ("bar.sync 0;");
+                        if (tile_start + tile_t < end_tok) asm volatile ("bar.sync 0;");
                     }
                 }
             };
+            const phase_name = if (base_tok == 0 and slice_rows >= cfg.max_rows)
+                "qsa_idx_score"
+            else
+                std.fmt.comptimePrint("qsa_idx_score_{d}", .{base_tok});
             return .{
-                .name = "qsa_idx_score",
+                .name = phase_name,
                 .lanes = warps_per_cta * quant.float.row_lanes,
                 .items = impl.items,
                 .run = impl.run,
                 .scratch_bytes = scratch_bytes,
+                .own_grid = true,
+            };
+        }
+
+        /// Resets `qsa_stage_map[0..max_pools]` and `qsa_stage_list[0]` (~1.1 us in HBM)
+        /// before deduplicated host->VRAM KV staging (`kv_host=true`, `#65`).
+        fn qsaStageReset() desc.Phase {
+            const n_ctas: u32 = 164;
+            const lanes: u32 = 256;
+            const total_threads: u32 = n_ctas * lanes;
+            const impl = struct {
+                fn items(_: u32) u32 {
+                    return total_threads;
+                }
+                fn run(_: anytype, b: anytype, tid: u32) void {
+                    if (comptime builtin.cpu.arch != .nvptx64) return;
+                    if (useQsaDenseTc(b.step().pos, b.step().rows)) return;
+                    if (tid == 0) b.regInts("qsa_stage_list", 0)[0] = 0;
+                    const map = b.regInts("qsa_stage_map", 0);
+                    var i = tid;
+                    while (i < max_pools) : (i += total_threads) {
+                        map[i] = 0xFFFF_FFFF;
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_stage_reset",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
+        }
+
+        /// Deduplicates the union of physical 4-token pools referenced across
+        /// `qsa_sel_cells[0..live]` into `qsa_stage_map` and `qsa_stage_list` (`#65`).
+        fn qsaStageCollect() desc.Phase {
+            const n_ctas: u32 = 164;
+            const lanes: u32 = 256;
+            const total_threads: u32 = n_ctas * lanes;
+            const max_sel: u32 = dims.indexer_top_k + kpool - 1;
+            const impl = struct {
+                fn items(_: u32) u32 {
+                    return total_threads;
+                }
+                fn run(_: anytype, b: anytype, tid: u32) void {
+                    if (comptime builtin.cpu.arch != .nvptx64) return;
+                    const live = b.step().rows;
+                    if (useQsaDenseTc(b.step().pos, live)) return;
+                    const stage_map = b.regInts("qsa_stage_map", 0);
+                    const stage_list = b.regInts("qsa_stage_list", 0);
+                    const total_entries = live * max_sel;
+                    var idx = tid;
+                    while (idx < total_entries) : (idx += total_threads) {
+                        const tok = idx / max_sel;
+                        const e = idx % max_sel;
+                        if (e < dims.indexer_top_k and (e & (kpool - 1)) != 0) continue;
+                        const n_sel = b.regInts("qsa_sel_count", tok)[0];
+                        if (e >= n_sel) continue;
+                        const cell = b.regInts("qsa_sel_cells", tok)[e];
+                        const is_sink = if (comptime paged) (cell & 0x8000_0000) != 0 else cell < sealkv.sink_tokens;
+                        if (is_sink) continue;
+                        const phys_pool = cell >> 2;
+                        if (stage_map[phys_pool] != 0xFFFF_FFFF) continue;
+                        if (@cmpxchgStrong(u32, &stage_map[phys_pool], 0xFFFF_FFFF, 0xFFFF_FFFE, .monotonic, .monotonic) == null) {
+                            const s = @atomicRmw(u32, &stage_list[0], .Add, 1, .monotonic);
+                            if (s < kv_stage_max_pools) {
+                                stage_map[phys_pool] = s;
+                                stage_list[1 + s] = phys_pool;
+                            }
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_stage_collect",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .own_grid = true,
+            };
+        }
+
+        /// Copies each unique selected 4-token SealKV pool ONCE from pinned host RAM
+        /// into VRAM `qsa_kv_stage` via coalesced `LDG.E.128` / `STG.E.128` (`#65`).
+        fn qsaStageCopy() desc.Phase {
+            const n_ctas: u32 = 164;
+            const warps_per_cta: u32 = 8;
+            const lanes: u32 = warps_per_cta * quant.float.row_lanes;
+            const total_warps: u32 = n_ctas * warps_per_cta;
+            const vec4s_per_pool: u32 = kv_stage_pool_bytes / 16; // 160 = 5 * 32
+            comptime std.debug.assert(kv_stage_pool_bytes % (32 * 16) == 0);
+            const impl = struct {
+                fn items(_: u32) u32 {
+                    return n_ctas * lanes;
+                }
+                fn run(_: anytype, b: anytype, item_lane: u32) void {
+                    if (comptime builtin.cpu.arch != .nvptx64) return;
+                    if (useQsaDenseTc(b.step().pos, b.step().rows)) return;
+                    const stage_list = b.regInts("qsa_stage_list", 0);
+                    const n_staged: u32 = @min(kv_stage_max_pools, stage_list[0]);
+                    if (n_staged == 0) return;
+
+                    const warp_global = item_lane / quant.float.row_lanes;
+                    const lane = item_lane % quant.float.row_lanes;
+                    const kv_base = b.stateAs(u8, "kv");
+                    const kv_space = comptime @typeInfo(@TypeOf(kv_base)).pointer.attrs.@"addrspace" orelse .generic;
+                    const st_base = b.reg("qsa_kv_stage", 0);
+                    const st_space = comptime @typeInfo(@TypeOf(st_base)).pointer.attrs.@"addrspace" orelse .generic;
+                    const st_v4: [*]align(16) addrspace(st_space) @Vector(4, u32) = @ptrCast(@alignCast(st_base));
+
+                    var s = warp_global;
+                    while (s < n_staged) : (s += total_warps) {
+                        const phys_pool = stage_list[1 + s];
+                        const src_v4: [*]align(16) addrspace(kv_space) const @Vector(4, u32) = @ptrCast(@alignCast(kv_base + @as(u64, phys_pool) * kv_stage_pool_bytes));
+                        const dst_v4 = st_v4 + @as(u64, s) * vec4s_per_pool;
+                        inline for (0..(vec4s_per_pool / 32)) |step| {
+                            const off: u32 = @intCast(step * 32);
+                            dst_v4[off + lane] = src_v4[off + lane];
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = "qsa_stage_copy",
+                .lanes = lanes,
+                .items = impl.items,
+                .run = impl.run,
                 .own_grid = true,
             };
         }
@@ -3698,8 +3887,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         (if (kv_pos < sealkv.sink_tokens) (kv_pos | 0x8000_0000) else physPos(b, slot, kv_pos))
                                     else
                                         physPos(b, slot, kv_pos);
-                                    k_smem_v8[idx] = loadKvF16OrSeal4(b, cell, kv_head, 0, m);
-                                    v_smem_v8[idx] = loadKvF16OrSeal4(b, cell, kv_head, 1, m);
+                                    k_smem_v8[idx] = loadKvF16OrSeal4(b, cell, kv_head, 0, m, false);
+                                    v_smem_v8[idx] = loadKvF16OrSeal4(b, cell, kv_head, 1, m, false);
                                 }
                             } else {
                                 k_smem_v8[idx] = @splat(0);
@@ -4063,12 +4252,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const tile_len: u32 = @min(tile_cells, end - step);
                             if (t_cell0 < tile_len) {
                                 const cell0 = sel_cells[step + t_cell0];
-                                const vec0 = loadKvF16OrSeal4(b, cell0, kv_head, is_v, t_lane);
+                                const vec0 = loadKvF16OrSeal4(b, cell0, kv_head, is_v, t_lane, kv_host_stage);
                                 if (is_v == 0) k_smem[t_cell0 * 32 + t_lane] = vec0 else v_smem[t_cell0 * 32 + t_lane] = vec0;
                             }
                             if (t_cell0 + 4 < tile_len) {
                                 const cell1 = sel_cells[step + t_cell0 + 4];
-                                const vec1 = loadKvF16OrSeal4(b, cell1, kv_head, is_v, t_lane);
+                                const vec1 = loadKvF16OrSeal4(b, cell1, kv_head, is_v, t_lane, kv_host_stage);
                                 if (is_v == 0) k_smem[(t_cell0 + 4) * 32 + t_lane] = vec1 else v_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
                             }
                             asm volatile ("bar.sync 0;");

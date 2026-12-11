@@ -3060,6 +3060,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         /// up to 1M+ tokens (`n_pools <= 262,144`) in linear time with exact
         /// `(score desc, pool_idx asc)` rank order matching the O(n^2) reference.
         pub fn qsaIdxSelectRadix(comptime d: family.Dims) desc.Phase {
+            return qsaIdxSelectRadixSlice(d, 0, cfg.max_rows);
+        }
+
+        /// Tiled variant of `qsaIdxSelectRadix` operating on token rows
+        /// `[base_tok, base_tok + slice_rows)` while reading `qsa_idx_scores`
+        /// indexed at `0 .. slice_rows - 1` (`#65`, frees ~960 MiB VRAM at 1M ctx).
+        pub fn qsaIdxSelectRadixSlice(comptime d: family.Dims, comptime base_tok: u32, comptime slice_rows: u32) desc.Phase {
             const kpool_c: u32 = d.compress_ratio;
             const top_k_c: u32 = d.indexer_top_k;
             const max_top_c: u32 = top_k_c / kpool_c; // 512
@@ -3074,7 +3081,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
             const impl = struct {
                 fn items(rows: u32) u32 {
-                    return rows * lanes;
+                    const end = @min(rows, base_tok + slice_rows);
+                    return if (end > base_tok) (end - base_tok) * lanes else 0;
                 }
 
                 inline fn floatKey(raw: f32) u32 {
@@ -3084,7 +3092,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
 
                 fn run(x: anytype, b: anytype, item: u32) void {
-                    const token = item / lanes;
+                    const local_tok = item / lanes;
+                    const token = base_tok + local_tok;
+                    if (token >= b.step().rows) return;
                     const pos = rowPos(b, token);
                     const seq_slot = rowSlot(b, token);
                     const n_vis = pos + 1;
@@ -3102,7 +3112,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             return;
                         }
 
-                        const scores = b.reg("qsa_idx_scores", token);
+                        const scores = b.reg("qsa_idx_scores", local_tok);
                         const hist: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + hist_off));
                         const top_ids: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + ids_off));
                         const top_keys: [*]align(16) addrspace(.shared) u32 = @ptrCast(@alignCast(x.scratch + keys_off));
@@ -3274,7 +3284,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             b.regInts("qsa_sel_count", token)[0] = n_vis;
                             return;
                         }
-                        const scores = b.reg("qsa_idx_scores", token);
+                        const scores = b.reg("qsa_idx_scores", local_tok);
                         for (0..n_pools) |pi| {
                             const pool_idx: u32 = @intCast(pi);
                             const my_score = scores[pool_idx];
@@ -3302,8 +3312,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                 }
             };
+            const phase_name = if (base_tok == 0 and slice_rows >= cfg.max_rows)
+                "qsa_idx_select"
+            else
+                std.fmt.comptimePrint("qsa_idx_select_{d}", .{base_tok});
             return .{
-                .name = "qsa_idx_select",
+                .name = phase_name,
                 .lanes = lanes,
                 .items = impl.items,
                 .run = impl.run,

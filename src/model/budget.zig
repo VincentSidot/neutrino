@@ -107,7 +107,8 @@ pub fn vram(comptime bound: resolve.Bound, comptime limits: Limits) Vram {
         var persistent_regs: u64 = 0;
         var group_regs: [256]u64 = @splat(0);
         for (bound.model.registers) |reg| {
-            const bytes = @as(u64, reg.width) * reg.depth * limits.max_rows * @sizeOf(f32);
+            const reg_rows: u64 = if (reg.max_rows_cap > 0) @min(limits.max_rows, reg.max_rows_cap) else limits.max_rows;
+            const bytes = @as(u64, reg.width) * reg.depth * reg_rows * @sizeOf(f32);
             if (reg.alias_group == 0) {
                 persistent_regs += bytes;
             } else {

@@ -2,7 +2,7 @@
 
 The page to read first. `docs/design/architecture.md` is the notebook: every
 experiment in order, with its numbers. This page is what is true now, and it
-is rewritten, not appended to. Last update: 2026-12-10.
+is rewritten, not appended to. Last update: 2026-12-11.
 
 ## Where the project is
 
@@ -532,6 +532,11 @@ intact as an explicit build target (`-Dtarget-model=inkling2_mini`,
   - **OpenAI Tool Calling (`#42`) & Live Metrics Dashboard (`#43`, 2026-12-10)**:
     - `src/serve/tool_call.zig` + `src/tokenizer/root.zig` + `src/serve/http.zig`: native Qwen4 `# Tools` prompt injection (`<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` with JSON fallback), streaming SSE (`delta.tool_calls`) & non-streaming `tool_calls` parsing with `finish_reason: "tool_calls"`, assistant `tool_calls` history replay, `role: "tool"`, and OpenAI array/text `content` parts — validated live end-to-end (non-stream + stream SSE + multi-turn tool loop) for coding agents (`pi code`).
     - `src/serve/metrics.zig` + `src/serve/metrics.html`: thread-safe 200-request ring buffer (`GET /v1/metrics` JSON API for scripts/agents + `GET /metrics` live dark dashboard with KPI cards, 4 SVG sparklines, and recent requests table, linked from `src/serve/ui.html`).
+  - **Serve Hardening, Fast Builds & `full-1m` Prefill Acceleration (`lot12-serve`, `#45`, `#46`, `#58`, `#62`, `#63`, `#65`, `#66`, 2026-12-11)**:
+    - Reusable ZON build profiles (`profiles/full-1m.zon`, `solo-32k.zon`, `solo-1m.zon`, `low-vram-elastic.zon`, `-Dprofile=<name>`, `zig build profiles`), `-Dfast-host=true` (`42 → 12.8 s` host rebuild while GPU kernels stay `.ReleaseFast`), single-backend comptime gating (`http.Backend` & `qwen4_mtp_prefill`), and `--ui-dir <dir>` live HTML reload (`#63`).
+    - Fixed solo-MTP drafter alignment (`#58`: `pass_tokens[i + 1]`, `res_hc[d0_rows - 1]`, prompt-lookup catch-up), stop-mid-draft rewind & EOS draft stop (`#46`), and error lineage invalidation (`#45`), validated bit-exact on RTX 3090 (`test-qwen4-scheduler`).
+    - Hardened `<tool_call>` parsing (`#62`, `#66`): rejected truncated calls (`</function>`/`</parameter>` required, `finish()` emits unclosed calls as text, `finish_reason: "length"` preserved), stopped dropping unparsable `<tool_call>...</tool_call>` blocks, enforced JSON-object `arguments` + schema-aware XML typing, and emitted native Qwen4 `<tool_call>` (`248058`) / `</tool_call>` (`248059`) control tokens with anti-injection (`test-qwen4-tokenizer`).
+    - Accelerated `full-1m` (`kv_host=true, kv_q4_1=true, elastic_vram=true, r=1024, 1M ctx`) prefill (`#65`): generic `Register.max_rows_cap`, `64`-row tiled `qsa_idx_scores` (`prefill_regs 1,227 → 308 MiB`, **`-919 MiB` VRAM freed** — **100 % MoE = `16,640 MiB`** now fits at **`22,077 MiB = 21.56 GiB <= 22 GiB`**!), and lock-free deduplicated per-layer VRAM KV staging (`qsa_kv_stage`, `40 MiB` = `16,384` unique pools = `65,536` tokens) for sparse `qsaFlashSplit`. Verified on RTX 3090: **5/5 top-1 exact**, `2112 tok sparse KL = 2.723e-5`, **`3,702.3 tok/s`** (`1024` tok), **`2,630.0 tok/s`** (`10k` cold), **`2,714.1 tok/s`** (`32k` sparse, **~5.6×** vs ~480 tok/s baseline).
 
 - **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)**: steps 1 to 6 closed
   (98 tok/s, 1.65x llama.cpp); step 7 has multi-row passes and stand-in draft

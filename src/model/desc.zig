@@ -157,6 +157,10 @@ pub const Register = struct {
     /// distinct non-zero groups overlay the same arena offset (disjoint lifetimes),
     /// while registers in the same group are laid out sequentially.
     alias_group: u8 = 0,
+    /// Optional cap on allocated token rows (`0` = full `limits.max_rows`; `> 0`
+    /// caps allocation to `@min(limits.max_rows, max_rows_cap)` for tiled or
+    /// layer-wide scratch buffers like `qsa_idx_scores` and `qsa_kv_stage`, `#65`).
+    max_rows_cap: u32 = 0,
 };
 
 /// One step of a block: the work every thread does between two

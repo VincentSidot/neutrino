@@ -41,6 +41,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
         .max_slots = limits.max_slots,
         .page_size = limits.page_size,
         .elastic_vram = model.desc.elastic_vram,
+        .kv_host = limits.kv_host,
     }));
 }
 
@@ -48,7 +49,7 @@ fn layer(idx: u32, _: u32) model.desc.Block {
 pub const desc: model.Desc = .{
     .name = "qwen4-prefill",
     .arch = "qwen4exp",
-    .registers = qwen4.prefill.registers(dims, limits.max_ctx, limits.max_slots),
+    .registers = qwen4.prefill.registers(dims, limits.max_ctx, limits.max_slots, limits.kv_host and limits.kv_format == .q4_1),
     .program = &.{
         .{ .block = .of(qwen4.Embed(dims)) },
         .{ .layers = .{ .from = 0, .end = main_model.n_layer, .make = layer } },

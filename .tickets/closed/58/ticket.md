@@ -1,7 +1,7 @@
 ---
 id: 58
 title: Scheduler: the solo-MTP drafter is misaligned with session.zig (fewer accepted drafts, tokens unaffected)
-status: OPEN
+status: CLOSED
 priority: low
 area: serve
 target: review-2026-12-10
@@ -26,6 +26,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 closed (CLOSED): Fixed all 3 solo-MTP drafter misalignments in `src/serve/scheduler.zig` (`pass_tokens[i + 1]` in deferred catch-up, `res_hc[d0_rows - 1]` for draft 1, and full `1 + accepted` MTP catch-up + `prev_h_dev` refresh on prompt-lookup steps). Validated 100% bit-exact on RTX 3090 via `zig build test-qwen4-scheduler`.
 
 ## Attachments
 

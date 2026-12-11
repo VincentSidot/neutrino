@@ -1,7 +1,7 @@
 ---
 id: 45
 title: Session (solo): stale live_tokens after a failed or cancelled request, next turn continues from corrupted state
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: review-2026-12-10
@@ -32,6 +32,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 closed (CLOSED): Added `errdefer self.live_tokens.clearRetainingCapacity();` in `Qwen4Session.generate` (`src/serve/session.zig`) so any error or client cancel invalidates cached GPU lineage.
 
 ## Attachments
 

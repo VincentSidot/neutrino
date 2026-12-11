@@ -533,6 +533,10 @@ pub const Qwen4Session = struct {
         var samp = sampler.Sampler.init(seed);
         const greedy = opts.sampling.isGreedy();
 
+        // Invalidate live GPU lineage on any error/cancel so a subsequent request
+        // never assumes GPU KV/SSM still matches `live_tokens` (#45).
+        errdefer self.live_tokens.clearRetainingCapacity();
+
         @memcpy(self.history[0..prompt_ids.len], prompt_ids);
         var cached_len: usize = 0;
         var cur_tok = try self.prefill(prompt_ids, &samp, opts.sampling, &cached_len);
@@ -617,7 +621,15 @@ pub const Qwen4Session = struct {
 
             if (max_k_allowed > 0) {
                 if (opts.prompt_lookup_n > 0) {
-                    const found = lookupNgramDraft(self.history, pos_base, opts.prompt_lookup_n, max_k_allowed, pass_tokens[1..]);
+                    const found_raw = lookupNgramDraft(self.history, pos_base, opts.prompt_lookup_n, max_k_allowed, pass_tokens[1..]);
+                    // Never draft tokens past a stop token (#46).
+                    var found = found_raw;
+                    for (0..found_raw) |li| {
+                        if (self.tok.isStopToken(pass_tokens[1 + li])) {
+                            found = @intCast(li + 1);
+                            break;
+                        }
+                    }
                     if (found > 0) {
                         used_lookup = true;
                         actual_k = found;
@@ -737,20 +749,25 @@ pub const Qwen4Session = struct {
             stats.mtp_drafted += actual_k;
             stats.mtp_accepted += n_accepted;
 
-            // Emit accepted draft tokens, then `next_tok`.
+            // Emit accepted draft tokens, then `next_tok`. Track `eff_accepted` so a
+            // stop inside an accepted draft run (`i < n_accepted`) rewinds backbone and
+            // MTP positions right behind row `i` rather than keeping unemitted drafts (#46).
             var stopped = false;
+            var eff_accepted: u32 = n_accepted;
             for (0..n_accepted) |i| {
                 const accepted_tok = pass_tokens[i + 1];
-                self.history[pos_base + 1 + i] = accepted_tok;
                 if (try self.handleEmittedToken(accepted_tok, &in_thinking, &stream_dec, &delta_buf, &stop_matcher, sink)) {
                     stats.finish_reason = .stop;
                     stopped = true;
+                    eff_accepted = @intCast(i);
                     break;
                 }
+                self.history[pos_base + 1 + i] = accepted_tok;
                 stats.completion_tokens += 1;
                 if (stats.completion_tokens >= max_gen) {
                     stats.finish_reason = .length;
                     stopped = true;
+                    eff_accepted = @intCast(i + 1);
                     break;
                 }
             }
@@ -767,27 +784,28 @@ pub const Qwen4Session = struct {
                 }
             }
 
-            committed += n_accepted + 1;
+            committed += eff_accepted + 1;
             cur_tok = next_tok;
 
-            // Rewind backbone position if any draft was rejected, and catch up MTP KV cache
-            // even on the final stopping step so `main_gpu.pos == mtp_gpu.pos == live_tokens.len`.
-            const new_pos: u32 = @intCast(pos_base + n_accepted + 1);
-            if (n_accepted < actual_k) {
+            // Rewind backbone position if any draft was rejected (or cut by an early stop),
+            // and catch up MTP KV cache even on the final stopping step so
+            // `main_gpu.pos == mtp_gpu.pos == live_tokens.len`.
+            const new_pos: u32 = @intCast(pos_base + eff_accepted + 1);
+            if (eff_accepted < actual_k) {
                 try self.main_gpu.setPositionAsync(new_pos);
             }
             if (used_lookup or actual_k == 0) {
-                const catch_rows = n_accepted + 1;
+                const catch_rows = eff_accepted + 1;
                 try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.prev_h_dev, hc_row_bytes, mtp.stream);
-                if (n_accepted >= 1) {
+                if (eff_accepted >= 1) {
                     try cuda.memory.copyDtoDAsync(
                         mtp.registerPtr("mtp_h", 1),
                         self.main_gpu.registerPtr("res_hc", 0),
-                        n_accepted * hc_row_bytes,
+                        eff_accepted * hc_row_bytes,
                         mtp.stream,
                     );
                 }
-                try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp.stream);
+                try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", eff_accepted), hc_row_bytes, mtp.stream);
                 try mtp.setPosition(@intCast(pos_base));
                 try mtp.setRows(catch_rows);
                 try mtp.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..catch_rows]));
@@ -797,27 +815,27 @@ pub const Qwen4Session = struct {
             } else if (stopped) {
                 // End of turn: flush MTP KV cache now so `main_gpu.pos == mtp_gpu.pos`
                 // for live-lineage continuity and prefix cache checkpoints.
-                try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", n_accepted), hc_row_bytes, mtp.stream);
+                try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", eff_accepted), hc_row_bytes, mtp.stream);
                 try mtp.setPosition(@intCast(pos_base + 1));
-                if (n_accepted >= 1) {
-                    try mtp.setRows(n_accepted);
-                    try mtp.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[1 .. 1 + n_accepted]));
+                if (eff_accepted >= 1) {
+                    try mtp.setRows(eff_accepted);
+                    try mtp.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[1 .. 1 + eff_accepted]));
                     try cuda.memory.copyDtoDAsync(
                         mtp.registerPtr("mtp_h", 0),
                         self.main_gpu.registerPtr("res_hc", 0),
-                        n_accepted * hc_row_bytes,
+                        eff_accepted * hc_row_bytes,
                         mtp.stream,
                     );
-                    try mtp.runGraph(self.catchup_graphs[n_accepted - 1].?);
+                    try mtp.runGraph(self.catchup_graphs[eff_accepted - 1].?);
                 } else {
                     try mtp.wait();
                 }
                 mtp_pending = 0;
                 pending_from_main = false;
             } else {
-                // Defer catch-up into next step's `draft_0` (`rows = n_accepted + 1`).
-                mtp_pending = n_accepted;
-                for (0..n_accepted) |i| pending_toks[i] = pass_tokens[i + 1];
+                // Defer catch-up into next step's `draft_0` (`rows = eff_accepted + 1`).
+                mtp_pending = eff_accepted;
+                for (0..eff_accepted) |i| pending_toks[i] = pass_tokens[i + 1];
                 pending_from_main = true;
             }
             if (stopped) break;

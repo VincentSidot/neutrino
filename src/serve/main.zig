@@ -10,7 +10,6 @@ const serve_options = @import("serve_options");
 const main_images = @import("main_images").images;
 const mtp_images = @import("mtp_images").images;
 const prefill_images = @import("prefill_images").images;
-const mtp_prefill_images = @import("mtp_prefill_images").images;
 
 const Error = error{
     OutOfMemory,
@@ -36,6 +35,7 @@ pub fn main(init: std.process.Init) Error!void {
     var initial_moe_vram_mib: u64 = 0;
     var elastic_policy: serve.elastic_moe.Policy = .auto;
     var prefill_chunk: u32 = 0;
+    var ui_dir: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -79,6 +79,10 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             prefill_chunk = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--ui-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            ui_dir = args[i];
         } else {
             std.debug.print("unknown argument: {s}\n", .{arg});
             printUsage();
@@ -87,7 +91,7 @@ pub fn main(init: std.process.Init) Error!void {
     }
 
     std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={})...\n", .{
-        model_path, @tagName(ple_mode), enable_mtp, serve.scheduler.ContinuousScheduler.max_prefill_rows, serve.scheduler.is_multi_client, serve.elastic_moe.enabled, auto_vram,
+        model_path, @tagName(ple_mode), enable_mtp, serve.spec.default.prefill_model.limits.max_rows, serve.scheduler.is_multi_client, serve.elastic_moe.enabled, auto_vram,
     });
 
     if (comptime serve.scheduler.is_multi_client) {
@@ -106,8 +110,10 @@ pub fn main(init: std.process.Init) Error!void {
             .port = port,
             .default_reasoning_effort = reasoning_effort,
             .auto_vram = auto_vram,
+            .ui_dir = ui_dir,
         });
     } else {
+        const mtp_prefill_images = @import("mtp_prefill_images").images;
         var sess = try serve.session.Qwen4Session.init(gpa, io, .{
             .model_path = model_path,
             .ple_mode = ple_mode,
@@ -120,6 +126,7 @@ pub fn main(init: std.process.Init) Error!void {
             .host = host,
             .port = port,
             .default_reasoning_effort = reasoning_effort,
+            .ui_dir = ui_dir,
         });
     }
 }
@@ -144,6 +151,7 @@ fn printUsage() void {
         \\  --auto-vram                 Enable proactive elastic VRAM Auto-Guard (-Delastic-vram=true)
         \\  --vram-budget <MiB>         Initial elastic MoE VRAM budget in MiB (default: full 16640)
         \\  --vram-policy <policy>      Elastic cache policy: auto|wtinylfu|decay_lfu|lru|pinned
+        \\  --ui-dir <dir>              Serve ui.html and metrics.html directly from disk (live reload)
         \\
     , .{});
 }

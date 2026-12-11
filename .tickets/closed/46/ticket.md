@@ -1,7 +1,7 @@
 ---
 id: 46
 title: Serve: a stop inside an accepted draft run desynchronises history from GPU state (session + scheduler, out-of-bounds slice)
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: review-2026-12-10
@@ -33,6 +33,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 closed (CLOSED): Fixed stop-mid-draft in both `src/serve/scheduler.zig` (`req.pos += 1` inside commit loop + stop drafting on EOS in MTP and prompt-lookup) and `src/serve/session.zig` (`eff_accepted` rewind behind stop row + stop prompt-lookup drafting on EOS). Validated via `zig build test-qwen4-scheduler`.
 
 ## Attachments
 

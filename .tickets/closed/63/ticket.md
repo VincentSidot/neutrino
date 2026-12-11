@@ -1,7 +1,7 @@
 ---
 id: 63
 title: Fast Host Builds for neutrino-serve (-Doptimize, Single-Backend Comptime Gating, --ui-dir)
-status: OPEN
+status: CLOSED
 priority: medium
 area: build
 target: lot12-serve
@@ -30,3 +30,7 @@ Measured on RTX 3090 host (2026-12-10):
 - Host-only dev rebuild (`-Doptimize=Debug`) drops from **42 s → < 8 s** with identical GPU kernel speed (kernels remain `.ReleaseFast`).
 - `ReleaseSafe` host-only rebuild drops by **≥ 35 %** via single-backend comptime gating.
 - `zig build test` (both Qwen4 solo, `full-1m`, and `inkling2_mini`) and `zig build lint` remain green.
+
+## Log
+- 2026-12-10 created (OPEN)
+- 2026-12-11 closed (CLOSED): Added `-Dfast-host=true` (host Debug while GPU kernels stay `.ReleaseFast`, cutting host rebuild from `42 s -> 12.8 s`), respected `-Doptimize` on `serve_exe_mod`, comptime-gated `http.Backend` and `qwen4_mtp_prefill` by `is_multi_client` (`ReleaseSafe` `42 s -> 37.8 s`, skipping unused NVPTX/ptxas), and added `--ui-dir <dir>` for 0 s UI reloads. Verified with `zig build lint` and `zig build test` across all profiles + `inkling2_mini`.

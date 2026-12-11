@@ -1,7 +1,7 @@
 ---
 id: 62
 title: Tool calling: truncated calls emitted as complete, unparsable calls dropped, arguments not guaranteed to be an object
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: review-2026-12-10
@@ -42,6 +42,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 closed (CLOSED): Required closing `</function>` & `</parameter>` in XML parsing, made `StreamParser.finish` always emit unclosed `<tool_call>` as text, kept `finish_reason: "length"` on truncation, emitted unparsable `<tool_call>...</tool_call>` blocks as text instead of dropping them, enforced JSON object `arguments` + schema-aware XML parameter typing + duplicate-key guard, and emitted native Qwen4 `<tool_call>` (`248058`) / `</tool_call>` (`248059`) control tokens in `Tokenizer.encodeChat` with anti-injection. Verified with 6 new unit tests in `src/serve/tool_call.zig` and `zig build test-qwen4-tokenizer`.
 
 ## Attachments
 

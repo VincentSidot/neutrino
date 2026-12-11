@@ -168,7 +168,11 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(bool, "pack", b.option(bool, "pack", "Pack small phases of the fused plan in sequences (default); false launches each one alone, so that a trace times them one by one") orelse prof.pack orelse true);
     plan_options.addOption(bool, "clock", b.option(bool, "clock", "Kernels time their stages with the SM's cycle counter and add the times to a table the whole-model harness prints (tools/clock_table.py reads it)") orelse prof.clock orelse false);
     plan_options.addOption(u32, "max_rows", b.option(u32, "max-rows", "Token rows a step of the model can process (1: plain decode). Sizes the registers and the rings of the state") orelse prof.max_rows orelse 1);
-    plan_options.addOption(u32, "max_slots", b.option(u32, "max-slots", "Concurrent active sequence slots for paged multi-client KV/GDN state (1: contiguous single-sequence; e.g. 8 for multi-client)") orelse prof.max_slots orelse 1);
+    const max_slots = b.option(u32, "max-slots", "Concurrent active sequence slots for paged multi-client KV/GDN state (1: contiguous single-sequence; e.g. 8 for multi-client)") orelse prof.max_slots orelse 1;
+    const is_multi_client = max_slots > 1;
+    const fast_host = b.option(bool, "fast-host", "Build neutrino-serve host binary in Debug mode for <10s rebuilds (GPU kernels remain ReleaseFast)") orelse false;
+    const serve_optimize: std.builtin.OptimizeMode = if (fast_host) .debug else if (optimize != .debug) optimize else .safe;
+    plan_options.addOption(u32, "max_slots", max_slots);
     plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 1024)") orelse prof.prefill_rows orelse 32);
     plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse prof.max_ctx orelse 0);
     plan_options.addOption(bool, "kv_q8_0", b.option(bool, "kv-q8-0", "Quantize QSA KV cache to q8_0 (272 B/head) and pooled indexer keys to int8 (~3x smaller KV state)") orelse prof.kv_q8_0 orelse false);
@@ -752,7 +756,7 @@ pub fn build(b: *std.Build) void {
         const serve_exe_mod = b.createModule(.{
             .root_source_file = b.path("src/serve/main.zig"),
             .target = target,
-            .optimize = .ReleaseSafe,
+            .optimize = serve_optimize,
             .imports = &.{
                 .{ .name = "serve", .module = serve_mod },
                 .{ .name = "tokenizer", .module = tokenizer_mod },
@@ -763,7 +767,11 @@ pub fn build(b: *std.Build) void {
         serve_exe_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
         serve_exe_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
         serve_exe_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        serve_exe_mod.addImport("mtp_prefill_images", imagesModule(b, "qwen4_mtp_prefill", images_qwen4_mtp_prefill));
+        // Multi-client builds use `ContinuousScheduler` and never run `qwen4_mtp_prefill`;
+        // skipping its NVPTX/ptxas module avoids unnecessary kernel compilation (#63).
+        if (!is_multi_client) {
+            serve_exe_mod.addImport("mtp_prefill_images", imagesModule(b, "qwen4_mtp_prefill", images_qwen4_mtp_prefill));
+        }
         const serve_exe = b.addExecutable(.{
             .name = "neutrino-serve",
             .root_module = serve_exe_mod,

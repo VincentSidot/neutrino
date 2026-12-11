@@ -52,6 +52,47 @@ pub fn formatToolsSection(gpa: Allocator, tools: []const std.json.Value) Allocat
     return out.toOwnedSlice(gpa);
 }
 
+/// Renders one historical tool call's inner XML body (without the outer
+/// `<tool_call>` / `</tool_call>` wrapper) so `Tokenizer.encodeChat` can emit
+/// native control token IDs for the delimiters while keeping untrusted argument
+/// bytes plain-encoded (`#62` / `#66`).
+pub fn formatHistoryToolCallBody(gpa: Allocator, call: HistoryToolCall) Allocator.Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    try out.appendSlice(gpa, "\n<function=");
+    try out.appendSlice(gpa, call.name);
+    try out.appendSlice(gpa, ">\n");
+
+    const trimmed_args = std.mem.trim(u8, call.arguments_json, " \t\r\n");
+    if (trimmed_args.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, gpa, trimmed_args, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                var it = parsed.value.object.iterator();
+                while (it.next()) |entry| {
+                    try out.appendSlice(gpa, "<parameter=");
+                    try out.appendSlice(gpa, entry.key_ptr.*);
+                    try out.appendSlice(gpa, ">\n");
+                    switch (entry.value_ptr.*) {
+                        .string => |s| try out.appendSlice(gpa, s),
+                        else => |v| {
+                            const js = try std.json.Stringify.valueAlloc(gpa, v, .{});
+                            defer gpa.free(js);
+                            try out.appendSlice(gpa, js);
+                        },
+                    }
+                    try out.appendSlice(gpa, "\n</parameter>\n");
+                }
+            }
+        } else |_| {
+            // Ignore malformed historical arguments JSON; emit empty parameter list.
+        }
+    }
+    try out.appendSlice(gpa, "</function>\n");
+    return out.toOwnedSlice(gpa);
+}
+
 /// Renders assistant history `tool_calls` into Qwen4's native `<tool_call>` XML
 /// representation so multi-turn agent loops match training format exactly.
 pub fn formatHistoryToolCalls(gpa: Allocator, calls: []const HistoryToolCall) Allocator.Error![]u8 {
@@ -59,36 +100,11 @@ pub fn formatHistoryToolCalls(gpa: Allocator, calls: []const HistoryToolCall) Al
     errdefer out.deinit(gpa);
 
     for (calls) |call| {
-        try out.appendSlice(gpa, "<tool_call>\n<function=");
-        try out.appendSlice(gpa, call.name);
-        try out.appendSlice(gpa, ">\n");
-
-        const trimmed_args = std.mem.trim(u8, call.arguments_json, " \t\r\n");
-        if (trimmed_args.len > 0) {
-            if (std.json.parseFromSlice(std.json.Value, gpa, trimmed_args, .{})) |parsed| {
-                defer parsed.deinit();
-                if (parsed.value == .object) {
-                    var it = parsed.value.object.iterator();
-                    while (it.next()) |entry| {
-                        try out.appendSlice(gpa, "<parameter=");
-                        try out.appendSlice(gpa, entry.key_ptr.*);
-                        try out.appendSlice(gpa, ">\n");
-                        switch (entry.value_ptr.*) {
-                            .string => |s| try out.appendSlice(gpa, s),
-                            else => |v| {
-                                const js = try std.json.Stringify.valueAlloc(gpa, v, .{});
-                                defer gpa.free(js);
-                                try out.appendSlice(gpa, js);
-                            },
-                        }
-                        try out.appendSlice(gpa, "\n</parameter>\n");
-                    }
-                }
-            } else |_| {
-                // Ignore malformed historical arguments JSON; emit empty parameter list.
-            }
-        }
-        try out.appendSlice(gpa, "</function>\n</tool_call>");
+        try out.appendSlice(gpa, open_tag);
+        const body = try formatHistoryToolCallBody(gpa, call);
+        defer gpa.free(body);
+        try out.appendSlice(gpa, body);
+        try out.appendSlice(gpa, close_tag);
     }
     return out.toOwnedSlice(gpa);
 }
@@ -97,19 +113,84 @@ pub fn formatHistoryToolCalls(gpa: Allocator, calls: []const HistoryToolCall) Al
 /// `<function=name><parameter=k>v</parameter></function>` or JSON
 /// `{"name": "...", "arguments": {...}}`) into a `ToolCall`.
 pub fn parseToolCallBody(gpa: Allocator, raw_body: []const u8, call_seq: u32) Allocator.Error!?ToolCall {
-    const body = std.mem.trim(u8, raw_body, " \t\r\n");
+    return parseToolCallBodyWithTools(gpa, raw_body, call_seq, null);
+}
+
+/// Same as `parseToolCallBody`, additionally consulting optional OpenAI `tools`
+/// JSON schemas so declared `"string"` parameters are never coerced into
+/// numbers or booleans (`#62`).
+pub fn parseToolCallBodyWithTools(
+    gpa: Allocator,
+    raw_body: []const u8,
+    call_seq: u32,
+    tools: ?[]const std.json.Value,
+) Allocator.Error!?ToolCall {
+    var body = std.mem.trim(u8, raw_body, " \t\r\n");
     if (body.len == 0) return null;
 
     if (std.mem.find(u8, body, "<function=")) |fn_pos| {
-        return parseXmlToolCall(gpa, body[fn_pos..], call_seq);
+        return parseXmlToolCall(gpa, body[fn_pos..], call_seq, tools);
     }
-    if (body[0] == '{') {
+    // Tolerate optional Markdown code fences (e.g. ```json\n{...}\n```) around JSON tool calls.
+    if (std.mem.startsWith(u8, body, "```")) {
+        if (std.mem.findScalar(u8, body, '\n')) |nl| {
+            var inner = body[nl + 1 ..];
+            if (std.mem.endsWith(u8, inner, "```")) {
+                inner = inner[0 .. inner.len - 3];
+            }
+            body = std.mem.trim(u8, inner, " \t\r\n");
+        }
+    }
+    if (body.len > 0 and body[0] == '{') {
         return parseJsonToolCall(gpa, body, call_seq);
     }
     return null;
 }
 
-fn parseXmlToolCall(gpa: Allocator, s: []const u8, call_seq: u32) Allocator.Error!?ToolCall {
+const ParamSchemaType = enum {
+    string,
+    non_string,
+    unknown,
+};
+
+fn lookupParamSchemaType(tools: ?[]const std.json.Value, fn_name: []const u8, param_name: []const u8) ParamSchemaType {
+    const tool_list = tools orelse return .unknown;
+    for (tool_list) |tool| {
+        if (tool != .object) continue;
+        const fn_obj = if (tool.object.get("function")) |fv|
+            (if (fv == .object) fv.object else continue)
+        else
+            tool.object;
+        const name_v = fn_obj.get("name") orelse continue;
+        if (name_v != .string or !std.mem.eql(u8, name_v.string, fn_name)) continue;
+        const params_v = fn_obj.get("parameters") orelse return .unknown;
+        if (params_v != .object) return .unknown;
+        const props_v = params_v.object.get("properties") orelse return .unknown;
+        if (props_v != .object) return .unknown;
+        const prop_v = props_v.object.get(param_name) orelse return .unknown;
+        if (prop_v != .object) return .unknown;
+        const type_v = prop_v.object.get("type") orelse return .unknown;
+        if (type_v != .string) return .unknown;
+        if (std.mem.eql(u8, type_v.string, "string")) return .string;
+        if (std.mem.eql(u8, type_v.string, "integer") or
+            std.mem.eql(u8, type_v.string, "number") or
+            std.mem.eql(u8, type_v.string, "boolean") or
+            std.mem.eql(u8, type_v.string, "array") or
+            std.mem.eql(u8, type_v.string, "object"))
+        {
+            return .non_string;
+        }
+        return .unknown;
+    }
+    return .unknown;
+}
+
+fn parseXmlToolCall(
+    gpa: Allocator,
+    s: []const u8,
+    call_seq: u32,
+    tools: ?[]const std.json.Value,
+) Allocator.Error!?ToolCall {
     const prefix = "<function=";
     if (!std.mem.startsWith(u8, s, prefix)) return null;
     const after_prefix = s[prefix.len..];
@@ -118,11 +199,15 @@ fn parseXmlToolCall(gpa: Allocator, s: []const u8, call_seq: u32) Allocator.Erro
     if (fn_name.len == 0) return null;
 
     const rest_all = after_prefix[gt_idx + 1 ..];
-    const end_fn = std.mem.find(u8, rest_all, "</function>") orelse rest_all.len;
+    // Require closing `</function>` so a truncated tool call is never executed (#62).
+    const end_fn = std.mem.find(u8, rest_all, "</function>") orelse return null;
     var cursor = rest_all[0..end_fn];
 
     var args_json: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer args_json.deinit(gpa);
+    defer args_json.deinit(gpa);
+    var seen_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer seen_names.deinit(gpa);
+
     try args_json.append(gpa, '{');
     var first = true;
 
@@ -130,25 +215,42 @@ fn parseXmlToolCall(gpa: Allocator, s: []const u8, call_seq: u32) Allocator.Erro
     const param_close = "</parameter>";
     while (std.mem.find(u8, cursor, param_open)) |p_pos| {
         const after_p = cursor[p_pos + param_open.len ..];
-        const p_gt = std.mem.findScalar(u8, after_p, '>') orelse break;
+        const p_gt = std.mem.findScalar(u8, after_p, '>') orelse return null;
         const p_name = std.mem.trim(u8, after_p[0..p_gt], " \t\r\n");
+        if (p_name.len == 0) return null;
         const val_start = after_p[p_gt + 1 ..];
-        const p_end = std.mem.find(u8, val_start, param_close) orelse val_start.len;
+        // Require closing `</parameter>` so an unterminated argument is rejected (#62).
+        const p_end = std.mem.find(u8, val_start, param_close) orelse return null;
         var val_raw = val_start[0..p_end];
         // Strip at most one leading and one trailing newline added by the template.
         if (val_raw.len > 0 and val_raw[0] == '\n') val_raw = val_raw[1..];
         if (val_raw.len > 0 and val_raw[val_raw.len - 1] == '\n') val_raw = val_raw[0 .. val_raw.len - 1];
 
-        if (!first) try args_json.append(gpa, ',');
-        first = false;
-        try appendJsonString(gpa, &args_json, p_name);
-        try args_json.append(gpa, ':');
-        try appendSmartJsonValue(gpa, &args_json, val_raw);
+        // Avoid emitting duplicate JSON object keys if a parameter tag repeats (#62).
+        var is_dup = false;
+        for (seen_names.items) |prev| {
+            if (std.mem.eql(u8, prev, p_name)) {
+                is_dup = true;
+                break;
+            }
+        }
+        if (!is_dup) {
+            try seen_names.append(gpa, p_name);
+            if (!first) try args_json.append(gpa, ',');
+            first = false;
+            try appendJsonString(gpa, &args_json, p_name);
+            try args_json.append(gpa, ':');
+            if (tools != null) {
+                switch (lookupParamSchemaType(tools, fn_name, p_name)) {
+                    .non_string => try appendSmartJsonValue(gpa, &args_json, val_raw),
+                    .string, .unknown => try appendJsonString(gpa, &args_json, val_raw),
+                }
+            } else {
+                try appendSmartJsonValue(gpa, &args_json, val_raw);
+            }
+        }
 
-        cursor = if (p_end + param_close.len <= val_start.len)
-            val_start[p_end + param_close.len ..]
-        else
-            "";
+        cursor = val_start[p_end + param_close.len ..];
     }
     try args_json.append(gpa, '}');
 
@@ -171,9 +273,19 @@ fn parseJsonToolCall(gpa: Allocator, body: []const u8, call_seq: u32) Allocator.
     const name_val = obj.get("name") orelse return null;
     if (name_val != .string or name_val.string.len == 0) return null;
 
-    const args_owned = if (obj.get("arguments")) |av| switch (av) {
-        .string => |s| try gpa.dupe(u8, s),
-        else => try std.json.Stringify.valueAlloc(gpa, av, .{}),
+    // Guarantee `arguments` is a valid JSON object string per OpenAI spec (#62).
+    const args_owned: []u8 = if (obj.get("arguments")) |av| switch (av) {
+        .object => try std.json.Stringify.valueAlloc(gpa, av, .{}),
+        .null => try gpa.dupe(u8, "{}"),
+        .string => |s| blk: {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) break :blk try gpa.dupe(u8, "{}");
+            const inner = std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{}) catch return null;
+            defer inner.deinit();
+            if (inner.value != .object) return null;
+            break :blk try gpa.dupe(u8, trimmed);
+        },
+        else => return null,
     } else try gpa.dupe(u8, "{}");
     errdefer gpa.free(args_owned);
 
@@ -245,6 +357,7 @@ fn appendJsonString(gpa: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const
 pub const StreamParser = struct {
     gpa: Allocator,
     enabled: bool,
+    tools: ?[]const std.json.Value = null,
     in_tool: bool = false,
     buf: std.ArrayListUnmanaged(u8) = .empty,
     next_id: u32 = 1,
@@ -252,6 +365,12 @@ pub const StreamParser = struct {
 
     pub fn init(gpa: Allocator, enabled: bool) StreamParser {
         return .{ .gpa = gpa, .enabled = enabled };
+    }
+
+    /// Initializes a streaming parser with request `tools` schemas for schema-aware
+    /// XML parameter typing (`#62`).
+    pub fn initWithTools(gpa: Allocator, enabled: bool, tools: ?[]const std.json.Value) StreamParser {
+        return .{ .gpa = gpa, .enabled = enabled, .tools = tools };
     }
 
     pub fn deinit(self: *StreamParser) void {
@@ -295,13 +414,19 @@ pub const StreamParser = struct {
             } else {
                 if (std.mem.find(u8, self.buf.items, close_tag)) |pos| {
                     const raw_body = self.buf.items[0..pos];
-                    if (try parseToolCallBody(self.gpa, raw_body, self.next_id)) |parsed| {
+                    if (try parseToolCallBodyWithTools(self.gpa, raw_body, self.next_id, self.tools)) |parsed| {
                         var tc = parsed;
                         defer tc.deinit(self.gpa);
                         const idx = self.call_count;
                         self.call_count += 1;
                         self.next_id += 1;
                         try onCall(ctx, idx, &tc);
+                    } else {
+                        // Never silently drop an unparsable `<tool_call>...</tool_call>` block (#62, #66):
+                        // emit the original span as normal text so the caller sees it instead of a silent stop.
+                        try onText(ctx, open_tag);
+                        try onText(ctx, raw_body);
+                        try onText(ctx, close_tag);
                     }
                     const remain = self.buf.items.len - (pos + close_tag.len);
                     std.mem.copyForwards(u8, self.buf.items[0..remain], self.buf.items[pos + close_tag.len ..]);
@@ -314,27 +439,20 @@ pub const StreamParser = struct {
         }
     }
 
-    /// Flushes any trailing buffered bytes at end-of-stream.
+    /// Flushes any trailing buffered bytes at end-of-stream. An unclosed `<tool_call>`
+    /// block (missing `</tool_call>`, e.g. truncated by `max_tokens`) is always emitted
+    /// as plain text rather than executed as a partial tool call (`#62`).
     pub fn finish(
         self: *StreamParser,
         ctx: anytype,
         comptime onText: fn (@TypeOf(ctx), []const u8) anyerror!void,
         comptime onCall: fn (@TypeOf(ctx), u32, *const ToolCall) anyerror!void,
     ) anyerror!void {
-        if (self.buf.items.len == 0) return;
+        _ = onCall;
         if (self.in_tool) {
-            if (try parseToolCallBody(self.gpa, self.buf.items, self.next_id)) |parsed| {
-                var tc = parsed;
-                defer tc.deinit(self.gpa);
-                const idx = self.call_count;
-                self.call_count += 1;
-                self.next_id += 1;
-                try onCall(ctx, idx, &tc);
-            } else {
-                try onText(ctx, open_tag);
-                try onText(ctx, self.buf.items);
-            }
-        } else {
+            try onText(ctx, open_tag);
+            if (self.buf.items.len > 0) try onText(ctx, self.buf.items);
+        } else if (self.buf.items.len > 0) {
             try onText(ctx, self.buf.items);
         }
         self.buf.items.len = 0;
@@ -424,4 +542,131 @@ test "StreamParser splits text and fragmented tool_call chunks cleanly" {
     try std.testing.expectEqual(@as(usize, 1), sink.calls.items.len);
     try std.testing.expectEqualStrings("bash", sink.calls.items[0].name);
     try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", sink.calls.items[0].arguments);
+}
+
+test "StreamParser emits truncated and unparsable tool calls as text (#62, #66)" {
+    const gpa = std.testing.allocator;
+    const Sink = struct {
+        text: std.ArrayListUnmanaged(u8) = .empty,
+        calls: std.ArrayListUnmanaged(ToolCall) = .empty,
+        gpa: Allocator,
+
+        fn onText(self: *@This(), s: []const u8) anyerror!void {
+            try self.text.appendSlice(self.gpa, s);
+        }
+        fn onCall(self: *@This(), _: u32, tc: *const ToolCall) anyerror!void {
+            try self.calls.append(self.gpa, .{
+                .id = try self.gpa.dupe(u8, tc.id),
+                .name = try self.gpa.dupe(u8, tc.name),
+                .arguments = try self.gpa.dupe(u8, tc.arguments),
+            });
+        }
+    };
+
+    // 1. Truncated call at end-of-stream (missing </parameter>, </function>, </tool_call>).
+    {
+        var sink = Sink{ .gpa = gpa };
+        defer {
+            sink.text.deinit(gpa);
+            for (sink.calls.items) |*c| c.deinit(gpa);
+            sink.calls.deinit(gpa);
+        }
+        var p = StreamParser.init(gpa, true);
+        defer p.deinit();
+        const truncated = "<tool_call>\n<function=bash>\n<parameter=command>\nrm -rf /home/user/bu";
+        try p.feed(truncated, &sink, Sink.onText, Sink.onCall);
+        try p.finish(&sink, Sink.onText, Sink.onCall);
+        try std.testing.expectEqual(@as(usize, 0), sink.calls.items.len);
+        try std.testing.expectEqualStrings(truncated, sink.text.items);
+    }
+
+    // 2. Unparsable body closed mid-stream MUST be emitted as text (never dropped).
+    {
+        var sink = Sink{ .gpa = gpa };
+        defer {
+            sink.text.deinit(gpa);
+            for (sink.calls.items) |*c| c.deinit(gpa);
+            sink.calls.deinit(gpa);
+        }
+        var p = StreamParser.init(gpa, true);
+        defer p.deinit();
+        const raw = "Hi <tool_call>bash ls</tool_call> bye";
+        try p.feed(raw, &sink, Sink.onText, Sink.onCall);
+        try p.finish(&sink, Sink.onText, Sink.onCall);
+        try std.testing.expectEqual(@as(usize, 0), sink.calls.items.len);
+        try std.testing.expectEqualStrings(raw, sink.text.items);
+    }
+
+    // 3. Two valid calls with text before, between, and after.
+    {
+        var sink = Sink{ .gpa = gpa };
+        defer {
+            sink.text.deinit(gpa);
+            for (sink.calls.items) |*c| c.deinit(gpa);
+            sink.calls.deinit(gpa);
+        }
+        var p = StreamParser.init(gpa, true);
+        defer p.deinit();
+        const raw = "A<tool_call>\n<function=f1>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>B" ++
+            "<tool_call>{\"name\":\"f2\",\"arguments\":{\"y\":\"ok\"}}</tool_call>C";
+        try p.feed(raw, &sink, Sink.onText, Sink.onCall);
+        try p.finish(&sink, Sink.onText, Sink.onCall);
+        try std.testing.expectEqualStrings("ABC", sink.text.items);
+        try std.testing.expectEqual(@as(usize, 2), sink.calls.items.len);
+        try std.testing.expectEqualStrings("f1", sink.calls.items[0].name);
+        try std.testing.expectEqualStrings("f2", sink.calls.items[1].name);
+    }
+}
+
+test "parseToolCallBody enforces object arguments and schema-aware typing (#62)" {
+    const gpa = std.testing.allocator;
+
+    // Non-object JSON arguments are rejected.
+    try std.testing.expect((try parseToolCallBody(gpa, "{\"name\":\"bash\",\"arguments\":\"hello\"}", 1)) == null);
+    try std.testing.expect((try parseToolCallBody(gpa, "{\"name\":\"bash\",\"arguments\":[1,2]}", 1)) == null);
+    try std.testing.expect((try parseToolCallBody(gpa, "{\"name\":\"bash\",\"arguments\":42}", 1)) == null);
+
+    // String-encoded JSON object arguments are accepted.
+    {
+        var tc = (try parseToolCallBody(gpa, "{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}", 1)).?;
+        defer tc.deinit(gpa);
+        try std.testing.expectEqualStrings("{\"command\":\"pwd\"}", tc.arguments);
+    }
+
+    // Missing </function> or </parameter> is rejected even if </tool_call> arrives.
+    try std.testing.expect((try parseToolCallBody(gpa, "<function=bash><parameter=command>ls</parameter>", 1)) == null);
+    try std.testing.expect((try parseToolCallBody(gpa, "<function=bash><parameter=command>ls</function>", 1)) == null);
+
+    // Schema-aware XML typing keeps declared strings as strings even when numeric/boolean.
+    const schema_json =
+        \\[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"zip":{"type":"string"},"flag":{"type":"string"},"limit":{"type":"integer"},"strict":{"type":"boolean"}}}}}]
+    ;
+    const parsed_tools = try std.json.parseFromSlice([]const std.json.Value, gpa, schema_json, .{});
+    defer parsed_tools.deinit();
+
+    const xml =
+        \\<function=lookup>
+        \\<parameter=zip>
+        \\12345
+        \\</parameter>
+        \\<parameter=flag>
+        \\true
+        \\</parameter>
+        \\<parameter=limit>
+        \\50
+        \\</parameter>
+        \\<parameter=strict>
+        \\false
+        \\</parameter>
+        \\<parameter=zip>
+        \\99999
+        \\</parameter>
+        \\</function>
+    ;
+    var tc = (try parseToolCallBodyWithTools(gpa, xml, 3, parsed_tools.value)).?;
+    defer tc.deinit(gpa);
+    try std.testing.expectEqualStrings(
+        "{\"zip\":\"12345\",\"flag\":\"true\",\"limit\":50,\"strict\":false}",
+        tc.arguments,
+    );
 }

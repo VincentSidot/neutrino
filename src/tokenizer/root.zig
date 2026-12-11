@@ -57,6 +57,10 @@ pub const ChatMessage = struct {
     reasoning_content: []const u8 = "",
     /// Pre-formatted `<tool_call>...</tool_call>` block for assistant history turns (`#42`).
     tool_calls_xml: []const u8 = "",
+    /// Structured inner bodies of assistant history tool calls (each wrapped in native
+    /// `<tool_call>` / `</tool_call>` control tokens while keeping body bytes plain-encoded
+    /// for anti-injection, `#62` / `#66`).
+    tool_call_bodies: []const []const u8 = &.{},
 };
 
 /// Chat template family supported by `Tokenizer.encodeChat` (`#32`).
@@ -159,6 +163,8 @@ pub const Tokenizer = struct {
     im_end_id: ?u32,
     think_start_id: ?u32,
     think_end_id: ?u32,
+    tool_call_start_id: ?u32 = null,
+    tool_call_end_id: ?u32 = null,
     endoftext_id: ?u32,
     // Llama-3 / Gemma / Mistral control token IDs (`#32`).
     llama_start_header_id: ?u32 = null,
@@ -214,6 +220,8 @@ pub const Tokenizer = struct {
         var im_end_id: ?u32 = null;
         var think_start_id: ?u32 = null;
         var think_end_id: ?u32 = null;
+        var tool_call_start_id: ?u32 = null;
+        var tool_call_end_id: ?u32 = null;
         var endoftext_id: ?u32 = null;
         var llama_start_header_id: ?u32 = null;
         var llama_end_header_id: ?u32 = null;
@@ -238,6 +246,8 @@ pub const Tokenizer = struct {
                 if (std.mem.eql(u8, owned_bpe, "<|im_end|>")) im_end_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<think>")) think_start_id = id;
                 if (std.mem.eql(u8, owned_bpe, "</think>")) think_end_id = id;
+                if (std.mem.eql(u8, owned_bpe, "<tool_call>")) tool_call_start_id = id;
+                if (std.mem.eql(u8, owned_bpe, "</tool_call>")) tool_call_end_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<|endoftext|>")) endoftext_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<|start_header_id|>")) llama_start_header_id = id;
                 if (std.mem.eql(u8, owned_bpe, "<|end_header_id|>")) llama_end_header_id = id;
@@ -299,6 +309,8 @@ pub const Tokenizer = struct {
             .im_end_id = im_end_id,
             .think_start_id = think_start_id,
             .think_end_id = think_end_id,
+            .tool_call_start_id = tool_call_start_id,
+            .tool_call_end_id = tool_call_end_id,
             .endoftext_id = endoftext_id,
             .llama_start_header_id = llama_start_header_id,
             .llama_end_header_id = llama_end_header_id,
@@ -423,7 +435,7 @@ pub const Tokenizer = struct {
             if (opts.tools_block) |tb| {
                 if (tb.len > 0) {
                     try self.encodePlain(gpa, "\n\n", &out);
-                    try self.encodePlain(gpa, tb, &out);
+                    try self.encodeToolsBlock(gpa, tb, &out);
                 }
             }
             try out.append(gpa, im_end);
@@ -432,7 +444,7 @@ pub const Tokenizer = struct {
             if (tb.len > 0) {
                 try out.append(gpa, im_start);
                 try self.encodePlain(gpa, "system\n", &out);
-                try self.encodePlain(gpa, tb, &out);
+                try self.encodeToolsBlock(gpa, tb, &out);
                 try out.append(gpa, im_end);
                 try self.encodePlain(gpa, "\n", &out);
             }
@@ -458,7 +470,13 @@ pub const Tokenizer = struct {
                 }
                 const trimmed_c = std.mem.trim(u8, msg.content, " \t\r\n");
                 if (trimmed_c.len > 0) try self.encodePlain(gpa, trimmed_c, &out);
-                if (msg.tool_calls_xml.len > 0) try self.encodePlain(gpa, msg.tool_calls_xml, &out);
+                if (msg.tool_call_bodies.len > 0) {
+                    for (msg.tool_call_bodies) |tc_body| {
+                        try self.encodeWrappedToolCall(gpa, tc_body, &out);
+                    }
+                } else if (msg.tool_calls_xml.len > 0) {
+                    try self.encodePlain(gpa, msg.tool_calls_xml, &out);
+                }
                 try out.append(gpa, im_end);
                 try self.encodePlain(gpa, "\n", &out);
             } else if (std.mem.eql(u8, role, "tool")) {
@@ -483,6 +501,37 @@ pub const Tokenizer = struct {
         }
 
         return out.toOwnedSlice(gpa);
+    }
+
+    /// Wraps one plain-encoded tool-call body in the model's native `<tool_call>` /
+    /// `</tool_call>` control tokens when present in the GGUF vocab, preserving
+    /// anti-injection on all inner bytes (`#62` / `#66`).
+    fn encodeWrappedToolCall(self: *const Tokenizer, gpa: Allocator, body: []const u8, out: *std.ArrayListUnmanaged(u32)) Error!void {
+        if (self.tool_call_start_id) |tc_start| {
+            try out.append(gpa, tc_start);
+        } else {
+            try self.encodePlain(gpa, "<tool_call>", out);
+        }
+        try self.encodePlain(gpa, body, out);
+        if (self.tool_call_end_id) |tc_end| {
+            try out.append(gpa, tc_end);
+        } else {
+            try self.encodePlain(gpa, "</tool_call>", out);
+        }
+    }
+
+    /// Encodes a `# Tools` system section with anti-injection on tool JSON schemas,
+    /// while emitting native `<tool_call>` / `</tool_call>` control tokens on the
+    /// canonical format-example trailer (`#62` / `#66`).
+    fn encodeToolsBlock(self: *const Tokenizer, gpa: Allocator, tb: []const u8, out: *std.ArrayListUnmanaged(u32)) Error!void {
+        const trailer_body = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
+        const canonical_trailer = "<tool_call>" ++ trailer_body ++ "</tool_call>";
+        if (std.mem.endsWith(u8, tb, canonical_trailer)) {
+            try self.encodePlain(gpa, tb[0 .. tb.len - canonical_trailer.len], out);
+            try self.encodeWrappedToolCall(gpa, trailer_body, out);
+        } else {
+            try self.encodePlain(gpa, tb, out);
+        }
     }
 
     fn encodeChatLlama3(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {

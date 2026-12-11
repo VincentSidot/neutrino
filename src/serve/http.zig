@@ -52,6 +52,9 @@ pub const Config = struct {
     vram_low_water_mib: u64 = 21_200,
     vram_step_mib: u64 = 520,
     vram_grow_cooldown_ms: u64 = 2_000,
+    /// Optional directory serving `ui.html` and `metrics.html` directly from disk
+    /// for 0-second UI iteration (`--ui-dir`, `#63`). Falls back to embedded HTML.
+    ui_dir: ?[]const u8 = null,
 };
 
 const cors_headers = [_]std.http.Header{
@@ -866,47 +869,71 @@ const MultiClientHub = struct {
     }
 };
 
-const Backend = union(enum) {
-    solo: *session.Qwen4Session,
-    multi: *MultiClientHub,
+/// Comptime-specialized backend handle so multi-client builds never compile or
+/// instantiate `Qwen4Session` (and solo builds never compile `ContinuousScheduler`, `#63`).
+const Backend = if (scheduler.is_multi_client) struct {
+    hub: *MultiClientHub,
 
-    fn tok(self: Backend) *const tokenizer.Tokenizer {
-        return switch (self) {
-            .solo => |s| &s.tok,
-            .multi => |h| &h.sched.tok,
-        };
+    fn tok(self: @This()) *const tokenizer.Tokenizer {
+        return &self.hub.sched.tok;
     }
 
-    fn telemetry(self: Backend) TelemetrySnapshot {
-        return switch (self) {
-            .solo => |s| .{
-                .max_ctx = scheduler.ContinuousScheduler.max_ctx,
-                .prefill_rows = scheduler.ContinuousScheduler.max_prefill_rows,
-                .vram_used_mib = s.vram_used_mib,
-                .vram_total_mib = s.vram_total_mib,
-                .active_slots = 0,
-                .max_slots = 1,
-                .queued_requests = 0,
-                .kv_used_tokens = s.live_tokens.items.len,
-                .kv_total_tokens = session.Qwen4Session.maxContext(),
-                .shared_prefix_pages = 0,
-                .aggregate_decode_tps = 0.0,
-            },
-            .multi => |h| h.snapshotTelemetry(),
-        };
+    fn maxContext(_: @This()) u32 {
+        return scheduler.ContinuousScheduler.max_ctx;
+    }
+
+    fn telemetry(self: @This()) TelemetrySnapshot {
+        return self.hub.snapshotTelemetry();
     }
 
     fn generate(
-        self: Backend,
+        self: @This(),
         prompt_ids: []const u32,
         opts: session.GenerateOptions,
         sink: ?session.DeltaSink,
         session_id: ?scheduler.SessionId,
     ) session.Error!session.GenerateStats {
-        return switch (self) {
-            .solo => |s| s.generate(prompt_ids, opts, sink),
-            .multi => |h| h.generate(prompt_ids, opts, sink, session_id),
+        return self.hub.generate(prompt_ids, opts, sink, session_id);
+    }
+
+    fn multiHub(self: @This()) *MultiClientHub {
+        return self.hub;
+    }
+} else struct {
+    sess: *session.Qwen4Session,
+
+    fn tok(self: @This()) *const tokenizer.Tokenizer {
+        return &self.sess.tok;
+    }
+
+    fn maxContext(_: @This()) u32 {
+        return session.Qwen4Session.maxContext();
+    }
+
+    fn telemetry(self: @This()) TelemetrySnapshot {
+        return .{
+            .max_ctx = session.Qwen4Session.maxContext(),
+            .prefill_rows = spec_mod.default.prefill_model.limits.max_rows,
+            .vram_used_mib = self.sess.vram_used_mib,
+            .vram_total_mib = self.sess.vram_total_mib,
+            .active_slots = 0,
+            .max_slots = 1,
+            .queued_requests = 0,
+            .kv_used_tokens = self.sess.live_tokens.items.len,
+            .kv_total_tokens = session.Qwen4Session.maxContext(),
+            .shared_prefix_pages = 0,
+            .aggregate_decode_tps = 0.0,
         };
+    }
+
+    fn generate(
+        self: @This(),
+        prompt_ids: []const u32,
+        opts: session.GenerateOptions,
+        sink: ?session.DeltaSink,
+        _: ?scheduler.SessionId,
+    ) session.Error!session.GenerateStats {
+        return self.sess.generate(prompt_ids, opts, sink);
     }
 };
 
@@ -982,7 +1009,7 @@ fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
 
 fn handleMultiConnection(hub: *MultiClientHub, stream: std.Io.net.Stream) void {
     defer stream.close(hub.io);
-    handleConnection(hub.gpa, hub.io, .{ .multi = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq);
+    handleConnection(hub.gpa, hub.io, .{ .hub = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq);
 }
 
 /// Starts the blocking HTTP/1.1 server loop and serves requests sequentially
@@ -1010,7 +1037,7 @@ pub fn serve(
             continue;
         };
         defer stream.close(io);
-        handleConnection(gpa, io, .{ .solo = sess }, &mstore, config, stream, &req_seq);
+        handleConnection(gpa, io, .{ .sess = sess }, &mstore, config, stream, &req_seq);
     }
 }
 
@@ -1071,12 +1098,12 @@ fn dispatchRequest(
     }
 
     if (method == .GET and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html"))) {
-        try req.respond(ui_html, .{ .status = .ok, .extra_headers = &html_headers });
+        try respondUiFile(gpa, io, config, req, "ui.html", ui_html);
         return;
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/metrics")) {
-        try req.respond(metrics_html, .{ .status = .ok, .extra_headers = &html_headers });
+        try respondUiFile(gpa, io, config, req, "metrics.html", metrics_html);
         return;
     }
 
@@ -1130,7 +1157,7 @@ fn dispatchRequest(
         const body = std.fmt.bufPrint(
             &buf,
             "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d}}}]}}\n",
-            .{ model_id, session.Qwen4Session.maxContext() },
+            .{ model_id, backend.maxContext() },
         ) catch "{\"object\":\"list\",\"data\":[]}\n";
         try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
         return;
@@ -1147,16 +1174,46 @@ fn dispatchRequest(
     }
 
     if (std.mem.eql(u8, path, "/v1/sessions") or std.mem.startsWith(u8, path, "/v1/sessions/")) {
-        try handleSessions(gpa, backend, config, req, method, path);
+        if (comptime scheduler.is_multi_client) {
+            try handleSessions(gpa, backend, config, req, method, path);
+        } else {
+            try respondError(req, .bad_request, "sessions API requires multi-client build (-Dmax-slots > 1)");
+        }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/budget")) {
-        try handleVramBudget(gpa, backend, req, method);
+        if (comptime scheduler.is_multi_client) {
+            try handleVramBudget(gpa, backend, req, method);
+        } else {
+            try respondError(req, .bad_request, "VRAM budget API requires multi-client build (-Dmax-slots > 1 -Delastic-vram=true)");
+        }
         return;
     }
 
     try respondError(req, .not_found, "unknown endpoint");
+}
+
+fn respondUiFile(
+    gpa: Allocator,
+    io: std.Io,
+    config: Config,
+    req: *std.http.Server.Request,
+    filename: []const u8,
+    fallback: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (config.ui_dir) |dir_path| {
+        const full_path = try std.fs.path.join(gpa, &.{ dir_path, filename });
+        defer gpa.free(full_path);
+        if (std.Io.Dir.cwd().readFileAlloc(io, full_path, gpa, .limited(2 << 20))) |disk_html| {
+            defer gpa.free(disk_html);
+            try req.respond(disk_html, .{ .status = .ok, .extra_headers = &html_headers });
+            return;
+        } else |_| {
+            // Fall back to embedded HTML if the override file is absent or unreadable.
+        }
+    }
+    try req.respond(fallback, .{ .status = .ok, .extra_headers = &html_headers });
 }
 
 fn handleVramBudget(
@@ -1165,13 +1222,7 @@ fn handleVramBudget(
     req: *std.http.Server.Request,
     method: std.http.Method,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const hub = switch (backend) {
-        .multi => |h| h,
-        .solo => {
-            try respondError(req, .bad_request, "VRAM budget API requires multi-client build (-Dmax-slots > 1 -Delastic-vram=true)");
-            return;
-        },
-    };
+    const hub = backend.multiHub();
 
     if (method == .GET) {
         switch (hub.runControl(.get_vram_budget)) {
@@ -1271,13 +1322,7 @@ fn handleSessions(
     method: std.http.Method,
     path: []const u8,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const hub = switch (backend) {
-        .multi => |h| h,
-        .solo => {
-            try respondError(req, .bad_request, "sessions API requires multi-client build (-Dmax-slots > 1)");
-            return;
-        },
-    };
+    const hub = backend.multiHub();
 
     // GET /v1/sessions
     if (method == .GET and std.mem.eql(u8, path, "/v1/sessions")) {
@@ -1497,8 +1542,11 @@ fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.ReasoningE
 const OwnedChatMessages = struct {
     msgs: []tokenizer.ChatMessage,
     owned: std.ArrayListUnmanaged([]u8) = .empty,
+    owned_body_slices: std.ArrayListUnmanaged([][]const u8) = .empty,
 
     fn deinit(self: *OwnedChatMessages, gpa: Allocator) void {
+        for (self.owned_body_slices.items) |slice| gpa.free(slice);
+        self.owned_body_slices.deinit(gpa);
         for (self.owned.items) |buf| gpa.free(buf);
         self.owned.deinit(gpa);
         gpa.free(self.msgs);
@@ -1548,17 +1596,17 @@ fn buildChatMessages(gpa: Allocator, raw_msgs: []const MessageJson) Allocator.Er
             break :blk owned_txt;
         } else "";
 
-        var tool_xml: []const u8 = "";
+        var tool_bodies: []const []const u8 = &.{};
         if (src.tool_calls) |calls| {
             if (calls.len > 0) {
-                var hist: std.ArrayListUnmanaged(tool_call.HistoryToolCall) = .empty;
-                defer hist.deinit(gpa);
                 var tmp_args: std.ArrayListUnmanaged([]u8) = .empty;
                 defer {
                     for (tmp_args.items) |a| gpa.free(a);
                     tmp_args.deinit(gpa);
                 }
-                for (calls) |c| {
+                const bodies = try gpa.alloc([]const u8, calls.len);
+                errdefer gpa.free(bodies);
+                for (calls, 0..) |c, ci| {
                     const args_str: []const u8 = if (c.function.arguments) |av| switch (av) {
                         .string => |s| s,
                         .null => "{}",
@@ -1568,14 +1616,15 @@ fn buildChatMessages(gpa: Allocator, raw_msgs: []const MessageJson) Allocator.Er
                             break :blk js;
                         },
                     } else "{}";
-                    try hist.append(gpa, .{
+                    const body_buf = try tool_call.formatHistoryToolCallBody(gpa, .{
                         .name = c.function.name,
                         .arguments_json = args_str,
                     });
+                    try result.owned.append(gpa, body_buf);
+                    bodies[ci] = body_buf;
                 }
-                const rendered = try tool_call.formatHistoryToolCalls(gpa, hist.items);
-                try result.owned.append(gpa, rendered);
-                tool_xml = rendered;
+                try result.owned_body_slices.append(gpa, bodies);
+                tool_bodies = bodies;
             }
         }
 
@@ -1583,7 +1632,7 @@ fn buildChatMessages(gpa: Allocator, raw_msgs: []const MessageJson) Allocator.Er
             .role = src.role,
             .content = content_slice,
             .reasoning_content = src.reasoning_content orelse "",
-            .tool_calls_xml = tool_xml,
+            .tool_call_bodies = tool_bodies,
         };
     }
     return result;
@@ -1726,7 +1775,7 @@ fn handleChatCompletions(
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
-            .tool_parser = tool_call.StreamParser.init(gpa, has_tools),
+            .tool_parser = tool_call.StreamParser.initWithTools(gpa, has_tools, payload.tools),
         };
         defer sse_ctx.scratch.deinit(gpa);
         defer sse_ctx.tool_parser.deinit();
@@ -1772,7 +1821,7 @@ fn handleChatCompletions(
         }
 
         const content_to_emit: []const u8 = if (has_tools) blk: {
-            var sp = tool_call.StreamParser.init(gpa, true);
+            var sp = tool_call.StreamParser.initWithTools(gpa, true, payload.tools);
             defer sp.deinit();
             const CollectSink = struct {
                 gpa: Allocator,
@@ -1807,7 +1856,12 @@ fn handleChatCompletions(
         defer out.deinit(gpa);
         try formatChatResponse(gpa, &out, req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
-        const finish_str = if (parsed_calls.items.len > 0) "tool_calls" else stats.finish_reason.asStr();
+        const finish_str = if (stats.finish_reason == .length)
+            "length"
+        else if (parsed_calls.items.len > 0)
+            "tool_calls"
+        else
+            stats.finish_reason.asStr();
         logStats("chat", false, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, false, @intCast(parsed_calls.items.len), finish_str);
     }
@@ -2014,7 +2068,12 @@ const SseChatContext = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.WriteFailed,
         };
-        const finish_str = if (self.tool_parser.call_count > 0) "tool_calls" else stats.finish_reason.asStr();
+        const finish_str = if (stats.finish_reason == .length)
+            "length"
+        else if (self.tool_parser.call_count > 0)
+            "tool_calls"
+        else
+            stats.finish_reason.asStr();
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
@@ -2172,7 +2231,12 @@ pub fn formatChatResponse(
         }
         try out.append(gpa, ']');
     }
-    const finish_str = if (tool_calls.len > 0) "tool_calls" else stats.finish_reason.asStr();
+    const finish_str = if (stats.finish_reason == .length)
+        "length"
+    else if (tool_calls.len > 0)
+        "tool_calls"
+    else
+        stats.finish_reason.asStr();
     try out.print(
         gpa,
         "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",

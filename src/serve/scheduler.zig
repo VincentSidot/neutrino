@@ -1763,10 +1763,19 @@ pub fn Scheduler(comptime Spec: type) type {
             var actual_k: u32 = 0;
 
             // Draft using prompt-lookup n-gram first, then native MTP (`blk.40`).
-            const lookup_k = if (req.opts.prompt_lookup_n > 0)
+            var lookup_k = if (req.opts.prompt_lookup_n > 0)
                 session.lookupNgramDraft(req.tokens.items, req.pos, req.opts.prompt_lookup_n, max_k, pass_tokens[1..])
             else
                 0;
+            // Never draft tokens past a stop token (#46).
+            if (lookup_k > 0) {
+                for (0..lookup_k) |li| {
+                    if (self.tok.isStopToken(pass_tokens[1 + li])) {
+                        lookup_k = @intCast(li + 1);
+                        break;
+                    }
+                }
+            }
 
             if (lookup_k > 0) {
                 actual_k = lookup_k;
@@ -1786,10 +1795,11 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
             } else {
                 var d_in: u32 = req.pending_token;
+                var d0_rows: u32 = 1;
                 var d0_toks: [max_rows]u32 = undefined;
                 for (0..max_k) |d_idx| {
                     if (d_idx == 0) {
-                        const d0_rows = self.solo_mtp_pending + 1;
+                        d0_rows = self.solo_mtp_pending + 1;
                         for (0..self.solo_mtp_pending) |pi| d0_toks[pi] = self.solo_mtp_pending_toks[pi];
                         d0_toks[self.solo_mtp_pending] = req.pending_token;
                         const h_src = if (self.solo_mtp_pending_from_main) self.main_gpu.registerPtr("res_hc", 0) else self.prev_h_dev;
@@ -1799,9 +1809,12 @@ pub fn Scheduler(comptime Spec: type) type {
                         self.solo_mtp_pending = 0;
                         self.solo_mtp_pending_from_main = false;
                     } else {
+                        // Draft 1 reads the last row (`d0_rows - 1`) of `draft_0`'s multi-row
+                        // catch-up output, matching `session.zig` (#58).
+                        const h_src = if (d_idx == 1) mtp.registerPtr("res_hc", d0_rows - 1) else mtp.registerPtr("res_hc", 0);
                         try mtp.setStepAsync(self.solo_mtp_pos + @as(u32, @intCast(d_idx)), 1);
                         try mtp.writeRowsAsync("tokens", std.mem.asBytes(&d_in));
-                        try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), mtp.registerPtr("res_hc", 0), hc_row_bytes, mtp.stream);
+                        try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), h_src, hc_row_bytes, mtp.stream);
                     }
                     try mtp.enqueue(.phases_graph);
                     var mtp_top1: [2]u32 = undefined;
@@ -1811,6 +1824,8 @@ pub fn Scheduler(comptime Spec: type) type {
                     pass_tokens[1 + d_idx] = draft_tok;
                     d_in = draft_tok;
                     actual_k += 1;
+                    // Stop drafting once a stop token is proposed (#46).
+                    if (self.tok.isStopToken(draft_tok)) break;
                     if (req.opts.margin_thresh) |thresh| {
                         if (margin < thresh) break;
                     }
@@ -1881,10 +1896,6 @@ pub fn Scheduler(comptime Spec: type) type {
             const n_emit = 1 + accepted;
             req.stats.mtp_drafted += actual_k;
             req.stats.mtp_accepted += accepted;
-            self.solo_mtp_pos += n_emit;
-            self.solo_mtp_pending = accepted;
-            self.solo_mtp_pending_from_main = true;
-            for (0..accepted) |i| self.solo_mtp_pending_toks[i] = pass_tokens[i];
 
             // Advance `req.pos` one token at a time alongside `commitEmittedToken`
             // so an early stop token (EOS / stop sequence / max_tokens) on `emitted[i]`
@@ -1896,6 +1907,38 @@ pub fn Scheduler(comptime Spec: type) type {
                 committed += 1;
                 try self.commitEmittedToken(req, emitted[i]);
                 if (req.status != .decoding) break;
+            }
+
+            if (req.status == .decoding) {
+                if (lookup_k > 0) {
+                    // Prompt-lookup skipped running `pass_tokens[0]` through MTP: catch up
+                    // all `n_emit = 1 + accepted` rows now and refresh `prev_h_dev` (#58).
+                    const catch_rows = n_emit;
+                    try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.prev_h_dev, hc_row_bytes, mtp.stream);
+                    if (accepted >= 1) {
+                        try cuda.memory.copyDtoDAsync(
+                            mtp.registerPtr("mtp_h", 1),
+                            self.main_gpu.registerPtr("res_hc", 0),
+                            accepted * hc_row_bytes,
+                            mtp.stream,
+                        );
+                    }
+                    try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", accepted), hc_row_bytes, mtp.stream);
+                    try mtp.setPosition(self.solo_mtp_pos);
+                    try mtp.setRows(catch_rows);
+                    try mtp.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..catch_rows]));
+                    try mtp.runGraph(self.catchup_graphs[catch_rows - 1].?);
+                    self.solo_mtp_pos += n_emit;
+                    self.solo_mtp_pending = 0;
+                    self.solo_mtp_pending_from_main = false;
+                } else {
+                    // Defer catch-up of accepted drafts `pass_tokens[1..1+accepted]` into
+                    // next step's `draft_0` (`rows = accepted + 1`), matching `session.zig` (#58).
+                    self.solo_mtp_pos += n_emit;
+                    self.solo_mtp_pending = accepted;
+                    self.solo_mtp_pending_from_main = true;
+                    for (0..accepted) |i| self.solo_mtp_pending_toks[i] = pass_tokens[i + 1];
+                }
             }
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool) |*ep| {

@@ -9,6 +9,7 @@
 //! - `OPTIONS *` — CORS preflight for browser / OpenWebUI clients.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
 const spec_mod = @import("spec.zig");
@@ -55,6 +56,14 @@ pub const Config = struct {
     /// Optional directory serving `ui.html` and `metrics.html` directly from disk
     /// for 0-second UI iteration (`--ui-dir`, `#63`). Falls back to embedded HTML.
     ui_dir: ?[]const u8 = null,
+    /// Optional Bearer token required on all `/v1/*` endpoints (`--api-key`, `#44`).
+    api_key: ?[]const u8 = null,
+    /// Hard safety cap on card VRAM ceiling writable via `/v1/vram/budget` (`#44`).
+    max_vram_ceiling_mib: u64 = 22 * 1024,
+    /// Maximum concurrent live TCP connections in multi-client mode (`#50`).
+    max_connections: u32 = 64,
+    /// Socket read timeout in seconds for idle/slow clients (`#50`).
+    read_timeout_sec: u32 = 30,
 };
 
 const cors_headers = [_]std.http.Header{
@@ -64,6 +73,12 @@ const cors_headers = [_]std.http.Header{
 };
 
 const json_headers = cors_headers ++ [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+};
+
+/// Same-origin JSON headers (no wildcard CORS) for state-changing control routes
+/// (`/v1/vram/budget`, `/v1/sessions*`, `#44`).
+const control_json_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "application/json" },
 };
 
@@ -349,6 +364,7 @@ const MultiClientHub = struct {
     sched: *scheduler.ContinuousScheduler,
     config: Config,
     req_seq: std.atomic.Value(u64) = .init(0),
+    active_connections: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     auto_vram_tick_pending: std.atomic.Value(bool) = .init(false),
     auto_vram_enabled: bool = false,
@@ -483,8 +499,10 @@ const MultiClientHub = struct {
         req_b: anytype,
     ) scheduler.Error!elastic_moe.BudgetResult {
         const es = self.sched.elasticStats() orelse return error.ElasticVramNotEnabled;
+        const hard_ceil = @max(@as(u64, 4096), self.config.max_vram_ceiling_mib);
         if (req_b.vram_ceiling_mib) |ceil| {
-            self.vram_ceiling_mib = @max(@as(u64, 4096), ceil);
+            // Clamp against the server's configured VRAM safety ceiling (#44).
+            self.vram_ceiling_mib = std.math.clamp(ceil, @as(u64, 4096), hard_ceil);
             self.auto_vram_enabled = req_b.auto_vram orelse true;
             self.low_water_since = null;
             const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
@@ -493,7 +511,19 @@ const MultiClientHub = struct {
         if (req_b.target_moe_mib) |manual_moe| {
             self.auto_vram_enabled = req_b.auto_vram orelse false;
             self.low_water_since = null;
-            return self.sched.setVramBudget(manual_moe, req_b.policy, req_b.sync_hydrate);
+            // Clamp manual growth so total card VRAM cannot exceed `max_vram_ceiling_mib` (#44).
+            const safe_moe = blk: {
+                const mi = cuda.memInfo() catch break :blk manual_moe;
+                const card_used_mib = mi.used() >> 20;
+                if (card_used_mib >= hard_ceil) {
+                    const excess = card_used_mib - hard_ceil;
+                    const max_allowed = if (excess >= es.vram_moe_mib) 0 else es.vram_moe_mib - excess;
+                    break :blk @min(manual_moe, max_allowed);
+                }
+                const headroom = hard_ceil - card_used_mib;
+                break :blk @min(manual_moe, es.vram_moe_mib + headroom);
+            };
+            return self.sched.setVramBudget(safe_moe, req_b.policy, req_b.sync_hydrate);
         }
         if (req_b.auto_vram) |en| {
             self.auto_vram_enabled = en;
@@ -992,13 +1022,42 @@ fn autoVramWatchdogLoop(hub: *MultiClientHub) void {
     }
 }
 
+fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_sec: u32) void {
+    if (comptime builtin.os.tag == .linux) {
+        if (timeout_sec == 0) return;
+        const tv: std.posix.timeval = .{ .sec = @intCast(timeout_sec), .usec = 0 };
+        std.posix.setsockopt(
+            stream.socket.handle,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.RCVTIMEO,
+            std.mem.asBytes(&tv),
+        ) catch {};
+    }
+}
+
+fn writeRawHttpAndClose(io: std.Io, stream: std.Io.net.Stream, raw: []const u8) void {
+    var wbuf: [256]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    sw.interface.writeAll(raw) catch {};
+    sw.interface.flush() catch {};
+    stream.close(io);
+}
+
 fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
+    const busy_resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 45\r\n\r\n{\"error\":{\"message\":\"too many connections\"}}\n";
     while (!hub.stopping.load(.acquire)) {
         const stream = listener.accept(hub.io) catch |err| {
             std.log.err("accept failed: {t}", .{err});
             continue;
         };
+        const cur = hub.active_connections.fetchAdd(1, .acq_rel);
+        if (cur >= hub.config.max_connections) {
+            _ = hub.active_connections.fetchSub(1, .acq_rel);
+            writeRawHttpAndClose(hub.io, stream, busy_resp);
+            continue;
+        }
         const worker = std.Thread.spawn(.{}, handleMultiConnection, .{ hub, stream }) catch |err| {
+            _ = hub.active_connections.fetchSub(1, .acq_rel);
             std.log.err("worker spawn failed: {t}", .{err});
             stream.close(hub.io);
             continue;
@@ -1008,8 +1067,10 @@ fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
 }
 
 fn handleMultiConnection(hub: *MultiClientHub, stream: std.Io.net.Stream) void {
+    defer _ = hub.active_connections.fetchSub(1, .acq_rel);
     defer stream.close(hub.io);
-    handleConnection(hub.gpa, hub.io, .{ .hub = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq);
+    setSocketReadTimeout(stream, hub.config.read_timeout_sec);
+    handleConnection(hub.gpa, hub.io, .{ .hub = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq, true);
 }
 
 /// Starts the blocking HTTP/1.1 server loop and serves requests sequentially
@@ -1037,7 +1098,10 @@ pub fn serve(
             continue;
         };
         defer stream.close(io);
-        handleConnection(gpa, io, .{ .sess = sess }, &mstore, config, stream, &req_seq);
+        // Short read timeout + single request per connection in solo mode so an
+        // idle keep-alive browser tab cannot block other clients (#50).
+        setSocketReadTimeout(stream, @min(config.read_timeout_sec, 10));
+        handleConnection(gpa, io, .{ .sess = sess }, &mstore, config, stream, &req_seq, false);
     }
 }
 
@@ -1049,6 +1113,7 @@ fn handleConnection(
     config: Config,
     stream: std.Io.net.Stream,
     req_seq: *std.atomic.Value(u64),
+    allow_keep_alive: bool,
 ) void {
     var read_buf: [16384]u8 = undefined;
     var write_buf: [16384]u8 = undefined;
@@ -1059,11 +1124,19 @@ fn handleConnection(
     while (true) {
         var req = http_srv.receiveHead() catch |err| switch (err) {
             error.HttpConnectionClosing => return,
+            error.HttpHeadersOversize => {
+                // Reply 431 instead of silently dropping the socket (#51).
+                const resp_431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 55\r\n\r\n{\"error\":{\"message\":\"request headers exceed 16 KiB\"}}\n";
+                stream_writer.interface.writeAll(resp_431) catch {};
+                stream_writer.interface.flush() catch {};
+                return;
+            },
             else => {
                 std.log.warn("receiveHead failed: {t}", .{err});
                 return;
             },
         };
+        if (!allow_keep_alive) req.head.keep_alive = false;
         const method = req.head.method;
         // Copy `target` before reading body because `readerExpectContinue` invalidates head strings.
         var target_buf: [256]u8 = undefined;
@@ -1078,7 +1151,93 @@ fn handleConnection(
             std.log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
+        if (!allow_keep_alive) return;
     }
+}
+
+fn isControlPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/v1/vram/budget") or
+        std.mem.eql(u8, path, "/v1/sessions") or
+        std.mem.startsWith(u8, path, "/v1/sessions/");
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "localhost") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.eql(u8, host, "[::1]");
+}
+
+/// Validates HTTP `Host` header against the bound address to block DNS rebinding (#44).
+pub fn isAllowedHost(host_hdr: ?[]const u8, bound_host: []const u8, bound_port: u16) bool {
+    if (std.mem.eql(u8, bound_host, "0.0.0.0") or std.mem.eql(u8, bound_host, "::")) return true;
+    const raw = host_hdr orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return false;
+    // Strip optional `:port` (taking care with IPv6 `[::1]:port`).
+    var name = trimmed;
+    var port_str: ?[]const u8 = null;
+    if (trimmed[0] == '[') {
+        if (std.mem.findScalar(u8, trimmed, ']')) |rb| {
+            name = trimmed[0 .. rb + 1];
+            if (rb + 1 < trimmed.len and trimmed[rb + 1] == ':') port_str = trimmed[rb + 2 ..];
+        } else return false;
+    } else if (std.mem.findScalar(u8, trimmed, ':')) |colon| {
+        name = trimmed[0..colon];
+        port_str = trimmed[colon + 1 ..];
+    }
+    if (port_str) |ps| {
+        const parsed = std.fmt.parseInt(u16, ps, 10) catch return false;
+        if (parsed != bound_port) return false;
+    }
+    if (std.ascii.eqlIgnoreCase(name, bound_host)) return true;
+    if (isLoopbackHost(bound_host) and isLoopbackHost(name)) return true;
+    return false;
+}
+
+/// Validates `Origin` header for state-changing control endpoints (`#44`):
+/// absent `Origin` (CLI / non-browser) or same-origin (`http://<bound_host>:<port>`).
+pub fn isAllowedControlOrigin(origin_hdr: ?[]const u8, bound_host: []const u8, bound_port: u16) bool {
+    const raw = origin_hdr orelse return true;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return true;
+    const after_scheme = if (std.mem.startsWith(u8, trimmed, "http://"))
+        trimmed["http://".len..]
+    else if (std.mem.startsWith(u8, trimmed, "https://"))
+        trimmed["https://".len..]
+    else
+        return false;
+    return isAllowedHost(after_scheme, bound_host, bound_port);
+}
+
+/// Checks that a POST `Content-Type` header specifies `application/json` (#44).
+pub fn isJsonContentType(ct_hdr: ?[]const u8) bool {
+    const raw = ct_hdr orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    const semi = std.mem.findScalar(u8, trimmed, ';') orelse trimmed.len;
+    const media = std.mem.trim(u8, trimmed[0..semi], " \t");
+    return std.ascii.eqlIgnoreCase(media, "application/json");
+}
+
+/// Constant-time check for `Authorization: Bearer <api_key>` (#44).
+pub fn checkBearerAuth(auth_hdr: ?[]const u8, expected_key: []const u8) bool {
+    const raw = auth_hdr orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    const prefix = "Bearer ";
+    if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return false;
+    const token = std.mem.trim(u8, trimmed[prefix.len..], " \t");
+    if (token.len != expected_key.len) return false;
+    var diff: u8 = 0;
+    for (token, expected_key) |a, b| diff |= (a ^ b);
+    return diff == 0;
+}
+
+fn findRequestHeader(req: *const std.http.Server.Request, name: []const u8) ?[]const u8 {
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    }
+    return null;
 }
 
 fn dispatchRequest(
@@ -1092,9 +1251,50 @@ fn dispatchRequest(
     path: []const u8,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    if (method == .OPTIONS) {
-        try req.respond("", .{ .status = .no_content, .extra_headers = &cors_headers });
+    const host_hdr = findRequestHeader(req, "host");
+    if (!isAllowedHost(host_hdr, config.host, config.port)) {
+        try respondControlError(req, .forbidden, "invalid Host header");
         return;
+    }
+
+    const control = isControlPath(path);
+    const origin_hdr = findRequestHeader(req, "origin");
+    if (control and !isAllowedControlOrigin(origin_hdr, config.host, config.port)) {
+        try respondControlError(req, .forbidden, "cross-origin access forbidden on control endpoint");
+        return;
+    }
+
+    if (method == .OPTIONS) {
+        if (control) {
+            try req.respond("", .{ .status = .no_content });
+        } else {
+            try req.respond("", .{ .status = .no_content, .extra_headers = &cors_headers });
+        }
+        return;
+    }
+
+    if (config.api_key) |key| {
+        if (std.mem.startsWith(u8, path, "/v1/")) {
+            const auth_hdr = findRequestHeader(req, "authorization");
+            if (!checkBearerAuth(auth_hdr, key)) {
+                try respondControlError(req, .unauthorized, "invalid or missing API key");
+                return;
+            }
+        }
+    }
+
+    if (method == .POST and std.mem.startsWith(u8, path, "/v1/")) {
+        // Require `Content-Type: application/json` on state-changing/inference POSTs
+        // (blocks `text/plain` simple-request CSRF, `#44`). Skip for body-less fork POSTs.
+        const is_fork = std.mem.startsWith(u8, path, "/v1/sessions/") and std.mem.endsWith(u8, path, "/fork");
+        if (!is_fork and !isJsonContentType(req.head.content_type)) {
+            if (control) {
+                try respondControlError(req, .unsupported_media_type, "Content-Type must be application/json");
+            } else {
+                try respondError(req, .unsupported_media_type, "Content-Type must be application/json");
+            }
+            return;
+        }
     }
 
     if (method == .GET and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html"))) {
@@ -1249,21 +1449,21 @@ fn handleVramBudget(
                             st.total_promotions,
                         },
                     ) catch "{\"enabled\":true}\n";
-                    try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+                    try req.respond(body, .{ .status = .ok, .extra_headers = &control_json_headers });
                 } else {
-                    try req.respond("{\"enabled\":false}\n", .{ .status = .ok, .extra_headers = &json_headers });
+                    try req.respond("{\"enabled\":false}\n", .{ .status = .ok, .extra_headers = &control_json_headers });
                 }
             },
-            else => try respondError(req, .internal_server_error, "unexpected response"),
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
         }
         return;
     }
 
     if (method == .POST) {
-        const body = try readRequestBody(gpa, req);
+        const body = (try readBodyOr413(gpa, req, true)) orelse return;
         defer gpa.free(body);
         const parsed = std.json.parseFromSlice(VramBudgetRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
-            try respondError(req, .bad_request, "invalid JSON payload");
+            try respondControlError(req, .bad_request, "invalid JSON payload");
             return;
         };
         defer parsed.deinit();
@@ -1280,7 +1480,7 @@ fn handleVramBudget(
         var pol: ?elastic_moe.Policy = null;
         if (p.policy) |raw_pol| {
             pol = elastic_moe.Policy.parse(raw_pol) orelse {
-                try respondError(req, .bad_request, "invalid policy (expected auto|wtinylfu|decay_lfu|lru|pinned)");
+                try respondControlError(req, .bad_request, "invalid policy (expected auto|wtinylfu|decay_lfu|lru|pinned)");
                 return;
             };
         }
@@ -1300,18 +1500,18 @@ fn handleVramBudget(
                     "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\",\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"vram_used_mib\":{d}}}\n",
                     .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr(), snap.auto_vram, snap.vram_ceiling_mib, snap.vram_used_mib },
                 ) catch "{}\n";
-                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &control_json_headers });
             },
             .err => |err| switch (err) {
-                error.ElasticVramNotEnabled => try respondError(req, .bad_request, "server was built without -Delastic-vram=true"),
-                else => try respondError(req, .internal_server_error, "failed to resize VRAM budget"),
+                error.ElasticVramNotEnabled => try respondControlError(req, .bad_request, "server was built without -Delastic-vram=true"),
+                else => try respondControlError(req, .internal_server_error, "failed to resize VRAM budget"),
             },
-            else => try respondError(req, .internal_server_error, "unexpected response"),
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
         }
         return;
     }
 
-    try respondError(req, .method_not_allowed, "use GET or POST");
+    try respondControlError(req, .method_not_allowed, "use GET or POST");
 }
 
 fn handleSessions(
@@ -1343,20 +1543,20 @@ fn handleSessions(
                     try out.print(gpa, ",\"busy\":{}}}", .{s.busy});
                 }
                 try out.appendSlice(gpa, "]}\n");
-                try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
+                try req.respond(out.items, .{ .status = .ok, .extra_headers = &control_json_headers });
             },
-            .err => try respondError(req, .internal_server_error, "failed to list sessions"),
-            else => try respondError(req, .internal_server_error, "unexpected response"),
+            .err => try respondControlError(req, .internal_server_error, "failed to list sessions"),
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
         }
         return;
     }
 
     // POST /v1/sessions (create new persistent session from `prompt` or `messages`)
     if (method == .POST and std.mem.eql(u8, path, "/v1/sessions")) {
-        const body = try readRequestBody(gpa, req);
+        const body = (try readBodyOr413(gpa, req, true)) orelse return;
         defer gpa.free(body);
         const parsed = std.json.parseFromSlice(CreateSessionRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
-            try respondError(req, .bad_request, "invalid JSON payload");
+            try respondControlError(req, .bad_request, "invalid JSON payload");
             return;
         };
         defer parsed.deinit();
@@ -1402,20 +1602,20 @@ fn handleSessions(
                     "{{\"id\":{d},\"token_count\":{d},\"kv_pos\":{d},\"total_pages\":{d},\"shared_pages\":{d},\"private_pages\":{d}}}\n",
                     .{ info.id, info.token_count, info.kv_pos, info.total_pages, info.shared_pages, info.private_pages },
                 ) catch "{}\n";
-                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &control_json_headers });
             },
             .err => |err| try respondSessionError(req, err),
-            else => try respondError(req, .internal_server_error, "unexpected response"),
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
         }
         return;
     }
 
     // POST /v1/sessions/merge
     if (method == .POST and std.mem.eql(u8, path, "/v1/sessions/merge")) {
-        const body = try readRequestBody(gpa, req);
+        const body = (try readBodyOr413(gpa, req, true)) orelse return;
         defer gpa.free(body);
         const parsed = std.json.parseFromSlice(MergeSessionsRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
-            try respondError(req, .bad_request, "invalid JSON payload");
+            try respondControlError(req, .bad_request, "invalid JSON payload");
             return;
         };
         defer parsed.deinit();
@@ -1441,10 +1641,10 @@ fn handleSessions(
                     "{{\"id\":{d},\"base_session_id\":{d},\"token_count\":{d},\"reused_tokens\":{d},\"replayed_tokens\":{d},\"merge_ms\":{d:.3}}}\n",
                     .{ mr.id, mr.base_session_id, mr.token_count, mr.reused_tokens, mr.replayed_tokens, mr.merge_ms },
                 ) catch "{}\n";
-                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &control_json_headers });
             },
             .err => |err| try respondSessionError(req, err),
-            else => try respondError(req, .internal_server_error, "unexpected response"),
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
         }
         return;
     }
@@ -1455,7 +1655,7 @@ fn handleSessions(
         if (method == .POST and std.mem.endsWith(u8, rest, "/fork")) {
             const id_str = rest[0 .. rest.len - "/fork".len];
             const sid = std.fmt.parseInt(scheduler.SessionId, id_str, 10) catch {
-                try respondError(req, .bad_request, "invalid session id");
+                try respondControlError(req, .bad_request, "invalid session id");
                 return;
             };
             switch (hub.runControl(.{ .fork_session = sid })) {
@@ -1466,26 +1666,26 @@ fn handleSessions(
                         "{{\"id\":{d},\"parent_id\":{d},\"token_count\":{d},\"shared_pages\":{d},\"private_pages\":{d},\"fork_us\":{d:.1},\"in_vram\":{}}}\n",
                         .{ fr.id, fr.parent_id, fr.token_count, fr.shared_pages, fr.private_pages, fr.fork_us, fr.in_vram },
                     ) catch "{}\n";
-                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &control_json_headers });
                 },
                 .err => |err| try respondSessionError(req, err),
-                else => try respondError(req, .internal_server_error, "unexpected response"),
+                else => try respondControlError(req, .internal_server_error, "unexpected response"),
             }
             return;
         }
         if (method == .DELETE) {
             const sid = std.fmt.parseInt(scheduler.SessionId, rest, 10) catch {
-                try respondError(req, .bad_request, "invalid session id");
+                try respondControlError(req, .bad_request, "invalid session id");
                 return;
             };
             switch (hub.runControl(.{ .delete_session = sid })) {
                 .deleted => {
                     var buf: [128]u8 = undefined;
                     const resp_body = std.fmt.bufPrint(&buf, "{{\"deleted\":true,\"id\":{d}}}\n", .{sid}) catch "{\"deleted\":true}\n";
-                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &json_headers });
+                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &control_json_headers });
                 },
                 .err => |err| try respondSessionError(req, err),
-                else => try respondError(req, .internal_server_error, "unexpected response"),
+                else => try respondControlError(req, .internal_server_error, "unexpected response"),
             }
             return;
         }
@@ -1499,13 +1699,13 @@ fn respondSessionError(
     err: scheduler.Error,
 ) std.http.Server.Request.ExpectContinueError!void {
     switch (err) {
-        error.SessionNotFound => try respondError(req, .not_found, "session not found"),
-        error.SessionBusy => try respondError(req, .conflict, "session is busy or all VRAM slots are active"),
-        error.EmptyPrompt => try respondError(req, .bad_request, "empty prompt"),
-        error.EmptyMerge => try respondError(req, .bad_request, "session_ids must not be empty"),
-        error.ContextExceeded => try respondError(req, .bad_request, "prompt exceeds max_ctx"),
-        error.OutOfPages => try respondError(req, .service_unavailable, "physical KV page pool exhausted"),
-        else => try respondError(req, .internal_server_error, "session operation failed"),
+        error.SessionNotFound => try respondControlError(req, .not_found, "session not found"),
+        error.SessionBusy => try respondControlError(req, .conflict, "session is busy or all VRAM slots are active"),
+        error.EmptyPrompt => try respondControlError(req, .bad_request, "empty prompt"),
+        error.EmptyMerge => try respondControlError(req, .bad_request, "session_ids must not be empty"),
+        error.ContextExceeded => try respondControlError(req, .bad_request, "prompt exceeds max_ctx"),
+        error.OutOfPages => try respondControlError(req, .service_unavailable, "physical KV page pool exhausted"),
+        else => try respondControlError(req, .internal_server_error, "session operation failed"),
     }
 }
 
@@ -1515,10 +1715,43 @@ fn readRequestBody(gpa: Allocator, req: *std.http.Server.Request) (std.http.Serv
     return try reader.allocRemaining(gpa, .limited(max_body_bytes));
 }
 
-fn respondError(
+/// Reads the request body up to `max_body_bytes`, answering HTTP `413 Payload Too Large`
+/// instead of dropping the connection when exceeded (`#51`).
+fn readBodyOr413(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    is_control: bool,
+) (std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!?[]u8 {
+    if (req.head.content_length) |cl| {
+        if (cl > max_body_bytes) {
+            req.head.keep_alive = false;
+            if (is_control) {
+                try respondControlError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+            } else {
+                try respondError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+            }
+            return null;
+        }
+    }
+    return readRequestBody(gpa, req) catch |err| switch (err) {
+        error.StreamTooLong => {
+            req.head.keep_alive = false;
+            if (is_control) {
+                try respondControlError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+            } else {
+                try respondError(req, .payload_too_large, "request body exceeds 4 MiB limit");
+            }
+            return null;
+        },
+        else => return err,
+    };
+}
+
+fn respondErrorWithHeaders(
     req: *std.http.Server.Request,
     status: std.http.Status,
     message: []const u8,
+    headers: []const std.http.Header,
 ) std.http.Server.Request.ExpectContinueError!void {
     var buf: [512]u8 = undefined;
     const body = std.fmt.bufPrint(
@@ -1526,7 +1759,40 @@ fn respondError(
         "{{\"error\":{{\"message\":\"{s}\",\"type\":\"invalid_request_error\"}}}}\n",
         .{message},
     ) catch "{\"error\":{\"message\":\"request error\"}}\n";
-    try req.respond(body, .{ .status = status, .extra_headers = &json_headers });
+    try req.respond(body, .{ .status = status, .extra_headers = headers });
+}
+
+fn respondError(
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    message: []const u8,
+) std.http.Server.Request.ExpectContinueError!void {
+    try respondErrorWithHeaders(req, status, message, &json_headers);
+}
+
+fn respondControlError(
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    message: []const u8,
+) std.http.Server.Request.ExpectContinueError!void {
+    try respondErrorWithHeaders(req, status, message, &control_json_headers);
+}
+
+fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: session.Error) std.Io.Writer.Error!void {
+    const msg = switch (err) {
+        error.ContextExceeded => "prompt exceeds max_ctx",
+        error.EmptyPrompt => "empty prompt",
+        else => "generation failed",
+    };
+    var buf: [256]u8 = undefined;
+    const event = std.fmt.bufPrint(
+        &buf,
+        "data: {{\"error\":{{\"message\":\"{s}\",\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
+        .{msg},
+    ) catch "data: {\"error\":{\"message\":\"generation failed\"}}\n\ndata: [DONE]\n\n";
+    try bw.writer.writeAll(event);
+    try bw.flush();
+    try bw.end();
 }
 
 fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.ReasoningEffort) tokenizer.ReasoningEffort {
@@ -1706,7 +1972,7 @@ fn handleChatCompletions(
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const body = try readRequestBody(gpa, req);
+    const body = (try readBodyOr413(gpa, req, false)) orelse return;
     defer gpa.free(body);
 
     const parsed = std.json.parseFromSlice(ChatRequest, gpa, body, .{
@@ -1743,6 +2009,10 @@ fn handleChatCompletions(
         return;
     };
     defer gpa.free(prompt_ids);
+    if (prompt_ids.len >= backend.maxContext()) {
+        try respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
 
     var stop_buf: [max_stop_sequences][]const u8 = undefined;
     const stop_seqs = extractStopSequences(payload.stop, &stop_buf);
@@ -1788,11 +2058,22 @@ fn handleChatCompletions(
             .emitFn = SseChatContext.onDelta,
         }, payload.session_id) catch |err| {
             std.log.err("chat stream #{d} failed: {t}", .{ req_id, err });
+            // Always terminate the chunked SSE stream with an error event (#51).
+            writeSseErrorAndEnd(&bw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
             return;
         };
 
-        const finish_str = sse_ctx.writeFinal(stats) catch return;
-        bw.end() catch return;
+        const finish_str = sse_ctx.writeFinal(stats) catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
+        bw.end() catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
         logStats("chat", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, sse_ctx.tool_parser.call_count, finish_str);
     } else {
@@ -1875,7 +2156,7 @@ fn handleCompletions(
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const body = try readRequestBody(gpa, req);
+    const body = (try readBodyOr413(gpa, req, false)) orelse return;
     defer gpa.free(body);
 
     const parsed = std.json.parseFromSlice(CompletionRequest, gpa, body, .{
@@ -1894,6 +2175,10 @@ fn handleCompletions(
     defer gpa.free(prompt_ids);
     if (prompt_ids.len == 0) {
         try respondError(req, .bad_request, "prompt must not be empty");
+        return;
+    }
+    if (prompt_ids.len >= backend.maxContext()) {
+        try respondError(req, .bad_request, "prompt exceeds max_ctx");
         return;
     }
 
@@ -1936,11 +2221,21 @@ fn handleCompletions(
             .emitFn = SseCompletionContext.onDelta,
         }, payload.session_id) catch |err| {
             std.log.err("completion stream #{d} failed: {t}", .{ req_id, err });
+            writeSseErrorAndEnd(&bw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
             return;
         };
 
-        sse_ctx.writeFinal(stats) catch return;
-        bw.end() catch return;
+        sse_ctx.writeFinal(stats) catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
+        bw.end() catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
         logStats("cmpl", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
     } else {
@@ -2291,6 +2586,8 @@ pub fn formatCompletionResponse(
 
 /// Appends `s` as a valid RFC 8259 JSON string literal (including surrounding quotes).
 pub fn appendJsonString(gpa: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) Allocator.Error!void {
+    // Callers must pass valid UTF-8 (`StreamDecoder` guarantees this for model output, `#53`).
+    std.debug.assert(std.unicode.utf8ValidateSlice(s));
     try out.append(gpa, '"');
     for (s) |c| {
         switch (c) {
@@ -2448,4 +2745,35 @@ test "embedded Web UI and metrics HTML are present" {
     try std.testing.expect(std.mem.find(u8, ui_html, "/v1/chat/completions") != null);
     try std.testing.expect(std.mem.startsWith(u8, metrics_html, "<!doctype html>"));
     try std.testing.expect(std.mem.find(u8, metrics_html, "/v1/metrics") != null);
+}
+
+test "security validators block DNS rebinding, cross-origin control, non-JSON POST, and bad Bearer (#44)" {
+    // Host validation
+    try std.testing.expect(isAllowedHost("127.0.0.1:8081", "127.0.0.1", 8081));
+    try std.testing.expect(isAllowedHost("localhost:8081", "127.0.0.1", 8081));
+    try std.testing.expect(isAllowedHost("[::1]:8081", "127.0.0.1", 8081));
+    try std.testing.expect(!isAllowedHost("evil.com:8081", "127.0.0.1", 8081));
+    try std.testing.expect(!isAllowedHost("127.0.0.1:9999", "127.0.0.1", 8081));
+    try std.testing.expect(!isAllowedHost(null, "127.0.0.1", 8081));
+    try std.testing.expect(isAllowedHost("anything.lan:8081", "0.0.0.0", 8081));
+
+    // Control Origin validation
+    try std.testing.expect(isAllowedControlOrigin(null, "127.0.0.1", 8081));
+    try std.testing.expect(isAllowedControlOrigin("http://127.0.0.1:8081", "127.0.0.1", 8081));
+    try std.testing.expect(isAllowedControlOrigin("http://localhost:8081", "127.0.0.1", 8081));
+    try std.testing.expect(!isAllowedControlOrigin("https://evil.example", "127.0.0.1", 8081));
+    try std.testing.expect(!isAllowedControlOrigin("http://127.0.0.1:3000", "127.0.0.1", 8081));
+
+    // Content-Type JSON enforcement
+    try std.testing.expect(isJsonContentType("application/json"));
+    try std.testing.expect(isJsonContentType("Application/JSON; charset=utf-8"));
+    try std.testing.expect(!isJsonContentType("text/plain"));
+    try std.testing.expect(!isJsonContentType(null));
+
+    // Bearer token auth
+    try std.testing.expect(checkBearerAuth("Bearer secret123", "secret123"));
+    try std.testing.expect(checkBearerAuth("bearer secret123", "secret123"));
+    try std.testing.expect(!checkBearerAuth("Bearer wrong", "secret123"));
+    try std.testing.expect(!checkBearerAuth("Basic abc", "secret123"));
+    try std.testing.expect(!checkBearerAuth(null, "secret123"));
 }

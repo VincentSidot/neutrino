@@ -393,7 +393,7 @@ pub fn MtpPrep(comptime dims: Dims) type {
         /// Registers written.
         pub const writes: []const []const u8 = &.{"res_hc"};
         /// Level 0.
-        pub const ops: []const desc.Phase = layer.MtpPrepOps(dims).list;
+        pub const ops: []const desc.Phase = desc.inAliasGroup(prefill.grp_ple, layer.MtpPrepOps(dims).list);
         /// Level 1.
         pub const phases: []const desc.Phase = desc.pack(ops);
     };

@@ -735,63 +735,94 @@ pub const Tokenizer = struct {
     }
 };
 
-/// UTF-8 safe streaming decoder that buffers incomplete multi-byte sequences
-/// across consecutive tokens (so SSE deltas are always valid UTF-8).
-pub const StreamDecoder = struct {
-    pending: [8]u8 = @splat(0),
-    pending_len: usize = 0,
+/// UTF-8 replacement character (U+FFFD) emitted for ill-formed byte sequences (`#53`).
+const utf8_replacement = "\xef\xbf\xbd";
 
-    /// Appends `raw` token bytes and writes any complete valid UTF-8 prefix
-    /// into `out`, buffering at most 3 trailing incomplete bytes.
+/// UTF-8 safe streaming decoder that buffers incomplete valid multi-byte
+/// sequences across consecutive tokens and replaces any ill-formed byte
+/// sequence (or truncated tail on `flush`) with U+FFFD so SSE deltas and JSON
+/// strings are always valid UTF-8 (`#53`).
+pub const StreamDecoder = struct {
+    pending: [4]u8 = @splat(0),
+    pending_len: u8 = 0,
+    expected_len: u8 = 0,
+
+    /// Appends `raw` token bytes and writes strictly valid UTF-8 into `out`,
+    /// buffering at most 3 trailing bytes of a valid incomplete sequence.
     pub fn push(self: *StreamDecoder, raw: []const u8, gpa: Allocator, out: *std.ArrayListUnmanaged(u8)) Allocator.Error!void {
         if (raw.len == 0) return;
-        const start = out.items.len;
-        if (self.pending_len > 0) {
-            try out.appendSlice(gpa, self.pending[0..self.pending_len]);
-            self.pending_len = 0;
-        }
-        try out.appendSlice(gpa, raw);
-
-        // Check trailing 1..3 bytes for an incomplete UTF-8 lead sequence.
-        const added = out.items[start..];
-        const tail_keep = trailingIncompleteUtf8(added);
-        if (tail_keep > 0) {
-            @memcpy(self.pending[0..tail_keep], added[added.len - tail_keep ..]);
-            self.pending_len = tail_keep;
-            out.items.len -= tail_keep;
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (self.pending_len == 0) {
+                // Fast path: bulk-copy contiguous ASCII runs.
+                const ascii_start = i;
+                while (i < raw.len and raw[i] < 0x80) : (i += 1) {}
+                if (i > ascii_start) {
+                    try out.appendSlice(gpa, raw[ascii_start..i]);
+                    if (i >= raw.len) break;
+                }
+                const b = raw[i];
+                i += 1;
+                if (utf8ExpectedLen(b)) |exp| {
+                    self.pending[0] = b;
+                    self.pending_len = 1;
+                    self.expected_len = exp;
+                } else {
+                    try out.appendSlice(gpa, utf8_replacement);
+                }
+            } else {
+                const b = raw[i];
+                if (isValidUtf8Continuation(self.pending[0], self.pending_len, b)) {
+                    i += 1;
+                    self.pending[self.pending_len] = b;
+                    self.pending_len += 1;
+                    if (self.pending_len == self.expected_len) {
+                        try out.appendSlice(gpa, self.pending[0..self.pending_len]);
+                        self.pending_len = 0;
+                        self.expected_len = 0;
+                    }
+                } else {
+                    // Maximal subpart of an ill-formed sequence: emit U+FFFD and
+                    // re-evaluate `b` from the idle state (do not advance `i`).
+                    try out.appendSlice(gpa, utf8_replacement);
+                    self.pending_len = 0;
+                    self.expected_len = 0;
+                }
+            }
         }
     }
 
-    /// Flushes any remaining buffered bytes at end-of-stream.
+    /// Flushes any incomplete multi-byte prefix at end-of-stream or control
+    /// boundaries (`<think>` / `</think>`) as U+FFFD (`#53`).
     pub fn flush(self: *StreamDecoder, gpa: Allocator, out: *std.ArrayListUnmanaged(u8)) Allocator.Error!void {
         if (self.pending_len > 0) {
-            try out.appendSlice(gpa, self.pending[0..self.pending_len]);
+            try out.appendSlice(gpa, utf8_replacement);
             self.pending_len = 0;
+            self.expected_len = 0;
         }
     }
 };
 
-fn trailingIncompleteUtf8(bytes: []const u8) usize {
-    if (bytes.len == 0) return 0;
-    const max_back = @min(bytes.len, 3);
-    var back: usize = 1;
-    while (back <= max_back) : (back += 1) {
-        const b = bytes[bytes.len - back];
-        if ((b & 0x80) == 0) return 0; // ASCII terminates cleanly
-        if ((b & 0xc0) != 0x80) {
-            // Found lead byte at `bytes.len - back`.
-            const expected: usize = if ((b & 0xe0) == 0xc0)
-                2
-            else if ((b & 0xf0) == 0xe0)
-                3
-            else if ((b & 0xf8) == 0xf0)
-                4
-            else
-                return 0;
-            return if (back < expected) back else 0;
-        }
+fn utf8ExpectedLen(lead: u8) ?u8 {
+    return switch (lead) {
+        0xC2...0xDF => 2,
+        0xE0...0xEF => 3,
+        0xF0...0xF4 => 4,
+        else => null,
+    };
+}
+
+fn isValidUtf8Continuation(lead: u8, pos: u8, b: u8) bool {
+    if (pos == 1) {
+        return switch (lead) {
+            0xE0 => b >= 0xA0 and b <= 0xBF, // disallow overlong 3-byte
+            0xED => b >= 0x80 and b <= 0x9F, // disallow UTF-16 surrogates
+            0xF0 => b >= 0x90 and b <= 0xBF, // disallow overlong 4-byte
+            0xF4 => b >= 0x80 and b <= 0x8F, // cap at U+10FFFF
+            else => (b & 0xC0) == 0x80,
+        };
     }
-    return 0;
+    return (b & 0xC0) == 0x80;
 }
 
 fn lookupU32(header: *const weights.gguf.Header, key: []const u8) ?u32 {
@@ -1010,6 +1041,50 @@ test "StreamDecoder buffers incomplete multi-byte UTF-8 across token boundaries"
     try std.testing.expectEqualStrings("caf", out.items);
     try dec.push(&.{ 0xA9, '!' }, gpa, &out);
     try std.testing.expectEqualStrings("café!", out.items);
+
+    // 4-byte emoji 🚀 (F0 9F 9A 80) split 1 byte per token.
+    out.clearRetainingCapacity();
+    try dec.push(&.{0xF0}, gpa, &out);
+    try dec.push(&.{0x9F}, gpa, &out);
+    try dec.push(&.{0x9A}, gpa, &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try dec.push(&.{0x80}, gpa, &out);
+    try std.testing.expectEqualStrings("🚀", out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+}
+
+test "StreamDecoder replaces ill-formed UTF-8 and truncated tails with U+FFFD (#53)" {
+    const gpa = std.testing.allocator;
+    var dec: StreamDecoder = .{};
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+
+    // 1. Lone lead byte followed by ASCII token -> U+FFFD + ASCII.
+    try dec.push(&.{0xE2}, gpa, &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try dec.push("abc", gpa, &out);
+    try std.testing.expectEqualStrings("\xef\xbf\xbdabc", out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+
+    // 2. Lone continuation byte, overlong lead 0xC0, and out-of-range 0xF5.
+    out.clearRetainingCapacity();
+    try dec.push(&.{ 0x80, 'x', 0xC0, 0xF5, 'y' }, gpa, &out);
+    try std.testing.expectEqualStrings("\xef\xbf\xbdx\xef\xbf\xbd\xef\xbf\xbd" ++ "y", out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+
+    // 3. UTF-16 surrogate (ED A0 80) and overlong 3-byte (E0 80 AF) -> never emit raw bytes.
+    out.clearRetainingCapacity();
+    try dec.push(&.{ 0xED, 0xA0, 0x80, 0xE0, 0x80, 0xAF, 0xC3, 0xA9 }, gpa, &out);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "é"));
+
+    // 4. Truncated multi-byte sequence flushed at <think> / EOF -> single U+FFFD.
+    out.clearRetainingCapacity();
+    try dec.push(&.{ 'h', 'i', 0xF0, 0x9F }, gpa, &out);
+    try std.testing.expectEqualStrings("hi", out.items);
+    try dec.flush(gpa, &out);
+    try std.testing.expectEqualStrings("hi\xef\xbf\xbd", out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
 }
 
 test "ChatFormat auto-detection from template and architecture" {

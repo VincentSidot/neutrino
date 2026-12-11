@@ -1,7 +1,7 @@
 ---
 id: 50
 title: Serve: no connection limit and no timeouts (idle sockets exhaust threads; one keep-alive blocks the solo server)
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: review-2026-12-10
@@ -26,6 +26,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Added SO_RCVTIMEO read timeouts (30s multi, <=10s solo + keep_alive=false), max_connections cap (503), and 431 on HttpHeadersOversize
 
 ## Attachments
 

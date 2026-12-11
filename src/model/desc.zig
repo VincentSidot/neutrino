@@ -252,7 +252,30 @@ pub const Phase = struct {
     /// are untouched, so the bits are too. `items`, `run`, `part`, `store`
     /// of the sequence itself are unused.
     stages: []const Phase = &.{},
+    /// Aliasing group (`> 0`) of scratch registers this phase is allowed to
+    /// access (`0` = persistent registers only). Enforced at comptime by
+    /// `runtime.Binding` so overlapping `alias_group`s cannot clobber each
+    /// other silently (`#49`).
+    alias_group: u8 = 0,
 };
+
+/// Tags every phase in `phases` (recursing into `stages`) with `group` so
+/// `runtime.Binding` verifies disjoint `alias_group` lifetimes at comptime (`#49`).
+pub fn inAliasGroup(comptime group: u8, comptime phases: []const Phase) []const Phase {
+    comptime {
+        var out: [phases.len]Phase = undefined;
+        for (phases, &out) |phase, *dst| {
+            var copy = phase;
+            copy.alias_group = group;
+            if (copy.stages.len != 0) {
+                copy.stages = inAliasGroup(group, copy.stages);
+            }
+            dst.* = copy;
+        }
+        const frozen = out;
+        return &frozen;
+    }
+}
 
 fn noItems(_: u32) u32 {
     return 0;

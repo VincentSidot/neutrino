@@ -1,7 +1,7 @@
 ---
 id: 49
 title: Runtime: aliased registers are declared by hand, nothing checks that their lifetimes are disjoint
-status: OPEN
+status: CLOSED
 priority: high
 area: runtime
 target: review-2026-12-10
@@ -29,6 +29,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Added Phase.alias_group + desc.inAliasGroup, comptime PhaseBinding register-access check on all b.reg* calls, and schedule.check block-level clobber verification; confirmed mutation triggers @compileError
 
 ## Attachments
 

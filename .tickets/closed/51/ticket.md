@@ -1,7 +1,7 @@
 ---
 id: 51
 title: Serve: a failed streaming request never ends its response; oversized requests drop the connection; non-streaming keeps generating after disconnect
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: review-2026-12-10
@@ -23,6 +23,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Added readBodyOr413 across all POST endpoints, pre-SSE max_ctx 400 check, and writeSseErrorAndEnd so mid-stream failures emit JSON error + [DONE] cleanly
 
 ## Attachments
 

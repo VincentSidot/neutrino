@@ -1,7 +1,7 @@
 ---
 id: 53
 title: Serve: invalid UTF-8 can reach JSON and SSE output
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: review-2026-12-10
@@ -25,6 +25,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Replaced invalid UTF-8 sequences and truncated flush tails with U+FFFD in StreamDecoder + unit tests, added utf8ValidateSlice assertion in appendJsonString
 
 ## Attachments
 

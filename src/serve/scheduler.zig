@@ -684,7 +684,17 @@ pub fn Scheduler(comptime Spec: type) type {
             req.status = .cancelled;
             if (req.session_id) |sid| {
                 if (self.findSessionIndex(sid)) |sidx| {
-                    self.sessions.items[sidx].busy = false;
+                    const sess = &self.sessions.items[sidx];
+                    sess.busy = false;
+                    // If the session handed off its warm VRAM slot to this request and has no
+                    // host snapshot backing `kv_pos`, reset `kv_pos` and release its pages so
+                    // the next `submitOnSession` / `mergeSessions` cleanly re-prefills (using
+                    // RadixPageCache where available) instead of mis-mapping pages (#47).
+                    if (sess.resident_slot == null and sess.snapshot == null and (sess.kv_pos > 0 or sess.pages.items.len > 0)) {
+                        for (sess.pages.items) |p| self.pool.release(p);
+                        sess.pages.clearRetainingCapacity();
+                        sess.kv_pos = 0;
+                    }
                 }
             }
             if (req.slot) |slot| {
@@ -1057,6 +1067,11 @@ pub fn Scheduler(comptime Spec: type) type {
                         snap.deinit(self.gpa);
                         merged.snapshot = null;
                     } else {
+                        if (merged.kv_pos > 0 or merged.pages.items.len > 0) {
+                            for (merged.pages.items) |p| self.pool.release(p);
+                            merged.pages.clearRetainingCapacity();
+                            merged.kv_pos = 0;
+                        }
                         try self.clearSlotStateAsync(s);
                     }
                     if (merged.pages.items.len > 0) {
@@ -1412,6 +1427,13 @@ pub fn Scheduler(comptime Spec: type) type {
 
                 self.slot_owner[slot] = req.id;
                 req.slot = slot;
+
+                // Never append radix-matched pages onto a non-empty `req.pages` (#47).
+                if (req.pages.items.len > 0) {
+                    for (req.pages.items) |p| self.pool.release(p);
+                    req.pages.clearRetainingCapacity();
+                    req.uploaded_pages = 0;
+                }
 
                 const match = self.radix.matchPrefix(req.tokens.items[0..req.prompt_len], self.match_pages_scratch);
                 if (match.matched_pages > 0 and match.snapshot != null) {

@@ -60,11 +60,18 @@ pub const idx_score_tile_rows: u32 = 64;
 /// sparse `kv_host=true` prefill (`16,384` pools = `65,536` tokens = `40 MiB`, `#65`).
 pub const kv_stage_max_pools_cap: u32 = 16384;
 
+/// Disjoint scratch `alias_group` IDs for `qwen4_prefill` (verified at comptime
+/// by `runtime.Binding`, `#49`).
+pub const grp_ple: u8 = 1;
+pub const grp_gdn: u8 = 2;
+pub const grp_qsa: u8 = 3;
+pub const grp_moe: u8 = 4;
+pub const grp_hc: u8 = 5;
+
 /// Registers allocated by `qwen4_prefill` using disjoint `alias_group`s
-/// Registers for the companion batched MTP prefill engine (`qwen4_mtp_prefill`):
-/// reuses the aliased prefill scratch arena (`alias_group` 1..5) and adds the
-/// `MtpPrep` input/quantized buffers (aliasing `mtp_eq..hn` into group 1, which
-/// is unused on the QSA-only `blk.40` layer).
+/// (`1=PLE/MTP`, `2=GDN`, `3=QSA`, `4=MoE`, `5=HC_MIX`).
+/// Companion batched MTP prefill engine (`qwen4_mtp_prefill`) adds `MtpPrep`
+/// input/quantized buffers in `grp_ple` (unused on the QSA-only `blk.40` layer).
 pub fn mtpRegisters(comptime dims: family.Dims, comptime max_ctx: u32, comptime kv_host_stage: bool) []const desc.Register {
     const sub = quant.act.sub_elems;
     const words = quant.act.words;
@@ -72,12 +79,12 @@ pub fn mtpRegisters(comptime dims: family.Dims, comptime max_ctx: u32, comptime 
     const hc_dim = dims.hcDim();
     return registers(dims, max_ctx, 1, kv_host_stage) ++ &[_]desc.Register{
         .{ .name = "mtp_h", .width = hc_dim, .input = true },
-        .{ .name = "mtp_eq", .width = width / sub * words, .alias_group = 1 },
-        .{ .name = "mtp_es", .width = width / sub, .alias_group = 1 },
-        .{ .name = "mtp_en", .width = width / sub, .alias_group = 1 },
-        .{ .name = "mtp_hq", .width = hc_dim / sub * words, .alias_group = 1 },
-        .{ .name = "mtp_hs", .width = hc_dim / sub, .alias_group = 1 },
-        .{ .name = "mtp_hn", .width = hc_dim / sub, .alias_group = 1 },
+        .{ .name = "mtp_eq", .width = width / sub * words, .alias_group = grp_ple },
+        .{ .name = "mtp_es", .width = width / sub, .alias_group = grp_ple },
+        .{ .name = "mtp_en", .width = width / sub, .alias_group = grp_ple },
+        .{ .name = "mtp_hq", .width = hc_dim / sub * words, .alias_group = grp_ple },
+        .{ .name = "mtp_hs", .width = hc_dim / sub, .alias_group = grp_ple },
+        .{ .name = "mtp_hn", .width = hc_dim / sub, .alias_group = grp_ple },
     };
 }
 
@@ -91,11 +98,6 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
     const q_full_rows = dims.n_head * dims.head_dim * 2;
     const sub = quant.act.sub_elems;
     const words = quant.act.words;
-    const grp_ple: u8 = 1;
-    const grp_gdn: u8 = 2;
-    const grp_qsa: u8 = 3;
-    const grp_moe: u8 = 4;
-    const grp_hc: u8 = 5;
     const multi_regs: []const desc.Register = if (max_slots > 1) &.{
         .{ .name = "row_pos", .width = 1, .input = true },
         .{ .name = "row_slot", .width = 1, .input = true },
@@ -2193,15 +2195,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         const no_phases: []const desc.Phase = &.{};
 
         /// Batched prefill kernel plan (used for both Level 0 and Level 1 on `qwen4_prefill`).
+        /// Every phase group is tagged with its `alias_group` so `runtime.Binding`
+        /// rejects any cross-group register access at comptime (`#49`).
         pub const phases: []const desc.Phase =
-            (if (cfg.has_ple) ple_phases else no_phases) ++
-            hcMixPrefill(dims, 0, "hc_attn_norm", "hc_attn_down_inject", "hc_attn_up", false, 0) ++
+            (if (cfg.has_ple) desc.inAliasGroup(grp_ple, ple_phases) else no_phases) ++
+            desc.inAliasGroup(grp_hc, hcMixPrefill(dims, 0, "hc_attn_norm", "hc_attn_down_inject", "hc_attn_up", false, 0)) ++
             (switch (cfg.kind) {
-                .delta_net => deltanet_phases,
-                .qsa => qsa_phases,
+                .delta_net => desc.inAliasGroup(grp_gdn, deltanet_phases),
+                .qsa => desc.inAliasGroup(grp_qsa, qsa_phases),
             }) ++
-            hcMixPrefill(dims, 1, "hc_ffn_norm", "hc_ffn_down_inject", "hc_ffn_up", true, 1) ++
-            moe_phases;
+            desc.inAliasGroup(grp_hc, hcMixPrefill(dims, 1, "hc_ffn_norm", "hc_ffn_down_inject", "hc_ffn_up", true, 1)) ++
+            desc.inAliasGroup(grp_moe, moe_phases);
 
         inline fn targetSlot(b: anytype) u32 {
             if (comptime !paged) return 0;

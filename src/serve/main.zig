@@ -36,6 +36,8 @@ pub fn main(init: std.process.Init) Error!void {
     var elastic_policy: serve.elastic_moe.Policy = .auto;
     var prefill_chunk: u32 = 0;
     var ui_dir: ?[]const u8 = null;
+    var api_key: ?[]const u8 = null;
+    var vram_max_mib: u64 = 22 * 1024;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -83,6 +85,14 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             ui_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--api-key")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            api_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--vram-max")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            vram_max_mib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
         } else {
             std.debug.print("unknown argument: {s}\n", .{arg});
             printUsage();
@@ -111,6 +121,8 @@ pub fn main(init: std.process.Init) Error!void {
             .default_reasoning_effort = reasoning_effort,
             .auto_vram = auto_vram,
             .ui_dir = ui_dir,
+            .api_key = api_key,
+            .max_vram_ceiling_mib = vram_max_mib,
         });
     } else {
         const mtp_prefill_images = @import("mtp_prefill_images").images;
@@ -127,6 +139,7 @@ pub fn main(init: std.process.Init) Error!void {
             .port = port,
             .default_reasoning_effort = reasoning_effort,
             .ui_dir = ui_dir,
+            .api_key = api_key,
         });
     }
 }
@@ -152,6 +165,8 @@ fn printUsage() void {
         \\  --vram-budget <MiB>         Initial elastic MoE VRAM budget in MiB (default: full 16640)
         \\  --vram-policy <policy>      Elastic cache policy: auto|wtinylfu|decay_lfu|lru|pinned
         \\  --ui-dir <dir>              Serve ui.html and metrics.html directly from disk (live reload)
+        \\  --api-key <token>           Require Authorization: Bearer <token> on all /v1/* endpoints
+        \\  --vram-max <MiB>            Hard cap on card VRAM ceiling writable via /v1/vram/budget (default: 22528)
         \\
     , .{});
 }

@@ -1,7 +1,7 @@
 ---
 id: 44
 title: Serve: no authentication and open CORS on state-changing endpoints (any web page can change the VRAM budget)
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: review-2026-12-10
@@ -32,6 +32,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Clamped VRAM ceiling/manual budget to --vram-max (22 GiB default), added loopback Host/Origin DNS-rebinding & CSRF checks, 415 Content-Type guard, and optional --api-key Bearer auth
 
 ## Attachments
 

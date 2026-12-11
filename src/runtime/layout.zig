@@ -66,6 +66,8 @@ pub const Register = struct {
     row_bytes: u64,
     /// Bytes of one entry of one row.
     entry_bytes: u64,
+    /// Aliasing group (`0` = persistent, `> 0` = overlays other non-zero groups, `#49`).
+    alias_group: u8 = 0,
 };
 
 /// Address space of everything a kernel reaches through the tables. On the
@@ -106,18 +108,19 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             const entry_bytes = @as(u64, reg.width) * @sizeOf(f32);
             const row_bytes = entry_bytes * reg.depth;
             const reg_rows: u64 = if (reg.max_rows_cap > 0) @min(limits.max_rows, reg.max_rows_cap) else limits.max_rows;
-            regs[idx] = .{ .name = reg.name, .offset = base_bytes, .row_bytes = row_bytes, .entry_bytes = entry_bytes };
+            regs[idx] = .{ .name = reg.name, .offset = base_bytes, .row_bytes = row_bytes, .entry_bytes = entry_bytes, .alias_group = 0 };
             base_bytes = std.mem.alignForward(u64, base_bytes + row_bytes * reg_rows, buffer_align);
         }
         var group_cursor: [256]u64 = @splat(base_bytes);
         var reg_bytes: u64 = base_bytes;
         for (bound.model.registers, 0..) |reg, idx| {
             if (reg.alias_group == 0) continue;
+            if (reg.input) @compileError("input register '" ++ reg.name ++ "' cannot use a non-zero alias_group (#49)");
             const entry_bytes = @as(u64, reg.width) * @sizeOf(f32);
             const row_bytes = entry_bytes * reg.depth;
             const reg_rows: u64 = if (reg.max_rows_cap > 0) @min(limits.max_rows, reg.max_rows_cap) else limits.max_rows;
             const off = group_cursor[reg.alias_group];
-            regs[idx] = .{ .name = reg.name, .offset = off, .row_bytes = row_bytes, .entry_bytes = entry_bytes };
+            regs[idx] = .{ .name = reg.name, .offset = off, .row_bytes = row_bytes, .entry_bytes = entry_bytes, .alias_group = reg.alias_group };
             const next = std.mem.alignForward(u64, off + row_bytes * reg_rows, buffer_align);
             group_cursor[reg.alias_group] = next;
             reg_bytes = @max(reg_bytes, next);
@@ -175,6 +178,27 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
         }
         const kernel_bases = kernel_base;
         const kernel_table = all_kernels;
+
+        // Comptime check: any phase output targeting an aliased register must
+        // declare the matching `alias_group` (`#49`).
+        for (kernel_table) |kernel| {
+            const stages: []const model.desc.Phase = if (kernel.phase.stages.len != 0) kernel.phase.stages else &.{kernel.phase};
+            for (stages) |stage| {
+                if (stage.output) |out| {
+                    for (reg_table) |reg| {
+                        if (std.mem.eql(u8, reg.name, out.register)) {
+                            if (reg.alias_group != 0 and reg.alias_group != stage.alias_group) {
+                                @compileError(std.fmt.comptimePrint(
+                                    "phase '{s}' (alias_group {d}) declares output register '{s}' in alias_group {d} (#49)",
+                                    .{ stage.name, stage.alias_group, reg.name, reg.alias_group },
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         return struct {
             /// The model this layout is for.
@@ -689,11 +713,28 @@ fn symbolPrefix(comptime name: []const u8) []const u8 {
 /// What a phase body uses to reach the data of the visit it runs on.
 /// Addresses come from the visit table; which entry is which is comptime.
 pub fn Binding(comptime Model: type, comptime variant: usize) type {
+    return PhaseBinding(Model, variant, 0, "<unbound>");
+}
+
+/// Phase-scoped binding that enforces `alias_group` isolation at comptime on
+/// every `reg*` access (`#49`), with zero runtime overhead.
+pub fn PhaseBinding(
+    comptime Model: type,
+    comptime variant: usize,
+    comptime phase_alias_group: u8,
+    comptime phase_name: []const u8,
+) type {
     return struct {
         ctx: *const abi.Ctx,
         visit: *addrspace(space) const Model.Visit,
 
         const Self = @This();
+
+        /// Narrows this binding to `phase`, enabling comptime `alias_group`
+        /// verification for all register accesses inside `phase` (`#49`).
+        pub inline fn forPhase(self: Self, comptime phase: model.desc.Phase) PhaseBinding(Model, variant, phase.alias_group, phase.name) {
+            return .{ .ctx = self.ctx, .visit = self.visit };
+        }
 
         /// Storage format of a tensor of the visit, known at comptime: a
         /// phase body switches on it to pick its decoder.
@@ -720,6 +761,14 @@ pub fn Binding(comptime Model: type, comptime variant: usize) type {
         /// Entry `entry` of a register, for token row `row`.
         pub inline fn regEntry(self: Self, comptime name: []const u8, row: u32, entry: u32) [*]addrspace(space) f32 {
             const info = comptime Model.register(name);
+            comptime {
+                if (info.alias_group != 0 and info.alias_group != phase_alias_group) {
+                    @compileError(std.fmt.comptimePrint(
+                        "alias_group violation in phase '{s}' (group {d}): accessed register '{s}' in alias_group {d} — overlapping groups share the same VRAM bytes (#49)",
+                        .{ phase_name, phase_alias_group, name, info.alias_group },
+                    ));
+                }
+            }
             return @ptrFromInt(self.ctx.registers + info.offset + @as(u64, row) * info.row_bytes + @as(u64, entry) * info.entry_bytes);
         }
 

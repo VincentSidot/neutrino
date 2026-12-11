@@ -356,4 +356,96 @@ test "qwen4 continuous scheduler 12-client stress, CoW radix, swapOut, and zero 
             "merge reused {d} tok + replayed {d} tok in {d:.1} ms, 10/10 100% bit-exact vs cold prompt, 0 page leaks\n",
         .{ max_fork_us, merge_res.reused_tokens, merge_res.replayed_tokens, merge_res.merge_ms },
     );
+
+    // ---- Phase 5 (#47): Session Cancel Mid-Decode -> Resubmit & Merge Bit-Exactness ----
+    {
+        // Warm radix cache with `p_shared_a` (192-tok prefix) so a re-admitted session hits radix.
+        const warm_id = try sched.submit(p_shared_a, .{ .max_tokens = 2, .sampling = .{ .temperature = 0.0 } }, null);
+        try sched.runUntilIdle();
+        sched.reapFinished(warm_id);
+
+        const s_info = try sched.createSession(p_shared_a);
+        const delta_a = all_toks[400..406];
+        const cancel_req = try sched.submitOnSession(s_info.id, delta_a, .{
+            .max_tokens = 12,
+            .sampling = .{ .temperature = 0.0 },
+        }, null);
+        // Advance a few steps into decode, then cancel mid-flight!
+        for (0..4) |_| {
+            if (!sched.hasPending()) break;
+            _ = try sched.step();
+        }
+        sched.cancel(cancel_req);
+        sched.reapFinished(cancel_req);
+
+        // Resubmit on the cancelled session and assert 100% bit-exact vs cold run.
+        const resub_req = try sched.submitOnSession(s_info.id, delta_a, .{
+            .max_tokens = 10,
+            .sampling = .{ .temperature = 0.0 },
+        }, null);
+        try sched.runUntilIdle();
+        const resub_gen = try gpa.dupe(u32, sched.requestInfo(resub_req).?.generated_tokens);
+        defer gpa.free(resub_gen);
+        sched.reapFinished(resub_req);
+
+        const cold_p5 = try std.mem.concat(gpa, u32, &.{ p_shared_a, delta_a });
+        defer gpa.free(cold_p5);
+        const ref_p5 = try runSoloReference(&sched, gpa, cold_p5, 10);
+        defer gpa.free(ref_p5.tokens);
+        try testing.expectEqualSlices(u32, ref_p5.tokens, resub_gen);
+
+        // Cancel a second session mid-decode (at 192-tok page boundary so cold prefill uses
+        // identical 32-tok chunks), then merge it as the sole/longest branch to exercise
+        // `mergeSessions`'s cancelled-base path (`kv_pos == 0, slot == null, snapshot == null`),
+        // plus merge it alongside a live branch (`s_merge_b`) and verify 0 page leaks.
+        const p_192 = all_toks[0..192];
+        const s_merge_a = try sched.createSession(p_192);
+        const s_merge_b = try sched.createSession(p_shared_b);
+        const cancel_req2 = try sched.submitOnSession(s_merge_a.id, delta_a, .{
+            .max_tokens = 12,
+            .sampling = .{ .temperature = 0.0 },
+        }, null);
+        for (0..3) |_| {
+            if (!sched.hasPending()) break;
+            _ = try sched.step();
+        }
+        sched.cancel(cancel_req2);
+        sched.reapFinished(cancel_req2);
+        try testing.expectEqual(@as(usize, 0), sched.sessionInfo(s_merge_a.id).?.kv_pos);
+        try testing.expectEqual(@as(usize, 0), sched.sessionInfo(s_merge_a.id).?.total_pages);
+
+        // Case 5b: merge cancelled `s_merge_a` alone (cancelled branch forced as base!).
+        const m5_cancelled = try sched.mergeSessions(&.{s_merge_a.id}, sep_toks);
+        try testing.expectEqual(@as(usize, 0), m5_cancelled.reused_tokens);
+        try testing.expectEqual(p_192.len, m5_cancelled.replayed_tokens);
+        const m5c_req = try sched.submitOnSession(m5_cancelled.id, delta_a, .{
+            .max_tokens = 10,
+            .sampling = .{ .temperature = 0.0 },
+        }, null);
+        try sched.runUntilIdle();
+        const m5c_gen = try gpa.dupe(u32, sched.requestInfo(m5c_req).?.generated_tokens);
+        defer gpa.free(m5c_gen);
+        sched.reapFinished(m5c_req);
+
+        // Case 5c: merge cancelled `s_merge_a` with live `s_merge_b` (live branch chosen as base).
+        const m5_live = try sched.mergeSessions(&.{ s_merge_a.id, s_merge_b.id }, sep_toks);
+        try testing.expectEqual(p_shared_b.len, m5_live.reused_tokens);
+
+        try sched.deleteSession(m5_live.id);
+        try sched.deleteSession(m5_cancelled.id);
+        try sched.deleteSession(s_merge_b.id);
+        try sched.deleteSession(s_merge_a.id);
+        try sched.deleteSession(s_info.id);
+        sched.clearRadixCache();
+
+        const cold_m5c = try std.mem.concat(gpa, u32, &.{ p_192, delta_a });
+        defer gpa.free(cold_m5c);
+        const ref_m5c = try runSoloReference(&sched, gpa, cold_m5c, 10);
+        defer gpa.free(ref_m5c.tokens);
+        try testing.expectEqualSlices(u32, ref_m5c.tokens, m5c_gen);
+
+        sched.clearRadixCache();
+        try testing.expectEqual(@as(u32, 0), sched.poolStats().used_pages);
+        std.debug.print("Phase 5 (#47) Session Cancel -> Resubmit & Merge PASS: 100% bit-exact, 0 page leaks\n", .{});
+    }
 }

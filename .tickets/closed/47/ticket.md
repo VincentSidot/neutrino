@@ -1,7 +1,7 @@
 ---
 id: 47
 title: Scheduler: a session left without slot after a cancel gets a wrong page mapping (and a wrong merge)
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: review-2026-12-10
@@ -33,6 +33,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Reset kv_pos and released pages on cancel/merge when no slot/snapshot backs them, defensively cleared pages in admitPending; verified Phase 5 GPU regression test (100% bit-exact, 0 page leaks)
 
 ## Attachments
 

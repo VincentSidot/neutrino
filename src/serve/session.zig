@@ -733,7 +733,7 @@ pub const Qwen4Session = struct {
                 var rejected = false;
                 while (n_accepted < actual_k) : (n_accepted += 1) {
                     const row_slice = rows_logits[n_accepted * vocab_size ..][0..vocab_size];
-                    const outcome = samp.verifyDraft(pass_tokens[n_accepted + 1], row_slice, opts.sampling);
+                    const outcome = samp.verifyDraftAt(pass_tokens[n_accepted + 1], row_slice, opts.sampling, pos_base + n_accepted);
                     if (!outcome.accepted) {
                         next_tok = outcome.token;
                         rejected = true;
@@ -742,7 +742,7 @@ pub const Qwen4Session = struct {
                 }
                 if (!rejected) {
                     const last_slice = rows_logits[actual_k * vocab_size ..][0..vocab_size];
-                    next_tok = samp.sample(last_slice, opts.sampling);
+                    next_tok = samp.sampleAt(last_slice, opts.sampling, pos_base + actual_k);
                 }
             }
 
@@ -1290,7 +1290,7 @@ pub const Qwen4Session = struct {
                 const rows_logits = self.logits_batch[0 .. chunk * vocab_size];
                 try self.main_gpu.readRows("logits", rows_logits);
                 const last_slice = rows_logits[(chunk - 1) * vocab_size ..][0..vocab_size];
-                last_tok = samp.sample(last_slice, sampling);
+                last_tok = samp.sampleAt(last_slice, sampling, prompt.len - 1);
             } else {
                 var top1_buf: [2 * max_rows]u32 = undefined;
                 try self.main_gpu.readInts("top1", top1_buf[0 .. 2 * chunk]);
@@ -1359,7 +1359,7 @@ pub const Qwen4Session = struct {
             } else blk: {
                 const row_logits = self.logits_batch[0..vocab_size];
                 try self.main_gpu.readRegister("logits", row_logits);
-                break :blk samp.sample(row_logits, sampling);
+                break :blk samp.sampleAt(row_logits, sampling, pos);
             };
             cur_tok.* = next_tok;
 

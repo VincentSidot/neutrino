@@ -1,7 +1,7 @@
 ---
 id: 59
 title: Sampler: a fixed seed is not reproducible; filter order and top_k=0 differ from llama.cpp
-status: OPEN
+status: CLOSED
 priority: low
 area: serve
 target: review-2026-12-10
@@ -24,6 +24,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Implemented stateless SplitMix64 (seed, pos) position-keyed sampling/verification so fixed seeds are invariant to batching/MTP/draft count, fixed top_k=0 full-vocab path and llama.cpp top_k -> top_p -> temp chain, and hardened NaN/CDF-tail handling
 
 ## Attachments
 

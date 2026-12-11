@@ -1,7 +1,7 @@
 ---
 id: 61
 title: Hardening: unescaped values in the web pages, unchecked casts, chat formats that drop roles or tools, leaks on OOM
-status: OPEN
+status: CLOSED
 priority: low
 area: serve
 target: review-2026-12-10
@@ -25,6 +25,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Escaped dynamic HTML values in ui.html/metrics.html, widened ServerSnapshot kv token counters to u64, added InvalidRole/UnsupportedTools errors and standalone-system preservation in encodeChat, prevented OOM page leaks in RadixPageCache/Scheduler, and asserted solo-MTP slot exclusivity
 
 ## Attachments
 

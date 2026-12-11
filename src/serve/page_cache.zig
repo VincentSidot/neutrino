@@ -346,6 +346,8 @@ pub const RadixPageCache = struct {
                 self.nodes.items[existing].lru_tick = now;
                 cur_idx = existing;
             } else {
+                // Reserve child capacity BEFORE allocating/retaining so OOM cannot leak a page (#61).
+                try self.nodes.items[cur_idx].children.ensureUnusedCapacity(self.gpa, 1);
                 const new_idx = try self.allocNode();
                 pool.retain(phys_pages[page_i]);
                 self.cached_pages += 1;
@@ -358,7 +360,7 @@ pub const RadixPageCache = struct {
                     .lru_tick = now,
                     .alive = true,
                 };
-                try self.nodes.items[cur_idx].children.append(self.gpa, new_idx);
+                self.nodes.items[cur_idx].children.appendAssumeCapacity(new_idx);
                 cur_idx = new_idx;
             }
         }

@@ -21,6 +21,8 @@ pub const Error = error{
     MissingMetadata,
     InvalidMetadata,
     UnknownToken,
+    InvalidRole,
+    UnsupportedTools,
 };
 
 /// Reasoning effort mode recognized by the Qwen4 chat template.
@@ -178,6 +180,9 @@ pub const Tokenizer = struct {
     chat_format: ChatFormat = .chatml,
     /// True when the GGUF template uses Qwen4's mandatory `"Reasoning effort is set to ..."` preamble.
     has_reasoning_preamble: bool = false,
+    /// Maximum decoded byte length across all tokens in `vocab` (exact lower bound
+    /// for early context-length rejection before BPE tokenization, `#52`).
+    max_token_bytes: u32 = 1,
 
     /// Loads tokenizer tables from a parsed GGUF header. Does not keep a
     /// reference to `header` after returning.
@@ -230,6 +235,7 @@ pub const Tokenizer = struct {
         var gemma_end_turn_id: ?u32 = null;
         var mistral_inst_start_id: ?u32 = null;
         var mistral_inst_end_id: ?u32 = null;
+        var max_token_bytes: u32 = 1;
 
         for (tokens, 0..) |raw, idx| {
             const id: u32 = @intCast(idx);
@@ -258,6 +264,9 @@ pub const Tokenizer = struct {
                 if (std.mem.eql(u8, owned_bpe, "[/INST]")) mistral_inst_end_id = id;
             } else {
                 vocab[idx] = try decodeGpt2Bytes(a, raw);
+            }
+            if (vocab[idx].len > max_token_bytes) {
+                max_token_bytes = @intCast(@min(vocab[idx].len, std.math.maxInt(u32)));
             }
         }
 
@@ -321,6 +330,7 @@ pub const Tokenizer = struct {
             .mistral_inst_end_id = mistral_inst_end_id,
             .chat_format = chat_format,
             .has_reasoning_preamble = has_reasoning_preamble,
+            .max_token_bytes = max_token_bytes,
         };
     }
 
@@ -332,6 +342,14 @@ pub const Tokenizer = struct {
     /// Number of tokens in the vocabulary.
     pub fn vocabSize(self: *const Tokenizer) usize {
         return self.vocab.len;
+    }
+
+    /// Returns `true` when `raw_bytes` is mathematically guaranteed to exceed
+    /// `max_ctx` tokens regardless of BPE merging (each token covers at most
+    /// `max_token_bytes` bytes, `#52`).
+    pub fn exceedsMaxContextBytes(self: *const Tokenizer, raw_bytes: usize, max_ctx: u32) bool {
+        const limit: u64 = @as(u64, max_ctx) * @as(u64, @max(1, self.max_token_bytes));
+        return @as(u64, raw_bytes) >= limit;
     }
 
     /// Returns whether `id` is an end-of-turn / end-of-sequence stop token.
@@ -486,6 +504,8 @@ pub const Tokenizer = struct {
                 try self.encodePlain(gpa, "\n", &out);
                 try out.append(gpa, im_end);
                 try self.encodePlain(gpa, "\n", &out);
+            } else {
+                return error.InvalidRole;
             }
         }
 
@@ -535,6 +555,9 @@ pub const Tokenizer = struct {
     }
 
     fn encodeChatLlama3(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
+        if (opts.tools_block) |tb| {
+            if (tb.len > 0) return error.UnsupportedTools;
+        }
         const start_hdr = self.llama_start_header_id orelse return error.UnknownToken;
         const end_hdr = self.llama_end_header_id orelse return error.UnknownToken;
         const eot = self.llama_eot_id orelse self.eos_id;
@@ -545,6 +568,9 @@ pub const Tokenizer = struct {
         if (self.bos_id) |bos| try out.append(gpa, bos);
         for (messages) |msg| {
             const role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
+            if (!std.mem.eql(u8, role, "system") and !std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant")) {
+                return error.InvalidRole;
+            }
             try out.append(gpa, start_hdr);
             try self.encodePlain(gpa, role, &out);
             try out.append(gpa, end_hdr);
@@ -562,6 +588,9 @@ pub const Tokenizer = struct {
     }
 
     fn encodeChatGemma(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
+        if (opts.tools_block) |tb| {
+            if (tb.len > 0) return error.UnsupportedTools;
+        }
         const start_turn = self.gemma_start_turn_id orelse return error.UnknownToken;
         const end_turn = self.gemma_end_turn_id orelse return error.UnknownToken;
 
@@ -575,7 +604,12 @@ pub const Tokenizer = struct {
                 pending_sys = msg.content;
                 continue;
             }
-            const gemma_role = if (std.mem.eql(u8, msg.role, "assistant")) "model" else "user";
+            const gemma_role = if (std.mem.eql(u8, msg.role, "assistant"))
+                "model"
+            else if (std.mem.eql(u8, msg.role, "user"))
+                "user"
+            else
+                return error.InvalidRole;
             try out.append(gpa, start_turn);
             try self.encodePlain(gpa, gemma_role, &out);
             try self.encodePlain(gpa, "\n", &out);
@@ -590,6 +624,14 @@ pub const Tokenizer = struct {
             try out.append(gpa, end_turn);
             try self.encodePlain(gpa, "\n", &out);
         }
+        // Preserve a trailing/standalone system message instead of silently dropping it (#61).
+        if (pending_sys) |sys| {
+            try out.append(gpa, start_turn);
+            try self.encodePlain(gpa, "user\n", &out);
+            try self.encodePlain(gpa, sys, &out);
+            try out.append(gpa, end_turn);
+            try self.encodePlain(gpa, "\n", &out);
+        }
         if (opts.add_generation_prompt) {
             try out.append(gpa, start_turn);
             try self.encodePlain(gpa, "model\n", &out);
@@ -598,6 +640,9 @@ pub const Tokenizer = struct {
     }
 
     fn encodeChatMistral(self: *const Tokenizer, gpa: Allocator, messages: []const ChatMessage, opts: ChatOptions) Error![]u32 {
+        if (opts.tools_block) |tb| {
+            if (tb.len > 0) return error.UnsupportedTools;
+        }
         var out: std.ArrayListUnmanaged(u32) = .empty;
         errdefer out.deinit(gpa);
 
@@ -631,9 +676,26 @@ pub const Tokenizer = struct {
                 try self.encodePlain(gpa, " ", &out);
                 try self.encodePlain(gpa, msg.content, &out);
                 try out.append(gpa, self.eos_id);
+            } else {
+                return error.InvalidRole;
             }
         }
-        _ = opts;
+        // Preserve a trailing/standalone system message instead of silently dropping it (#61).
+        if (pending_sys) |sys| {
+            if (self.mistral_inst_start_id) |id| {
+                try out.append(gpa, id);
+                try self.encodePlain(gpa, " ", &out);
+            } else {
+                try self.encodePlain(gpa, "[INST] ", &out);
+            }
+            try self.encodePlain(gpa, sys, &out);
+            if (self.mistral_inst_end_id) |id| {
+                try self.encodePlain(gpa, " ", &out);
+                try out.append(gpa, id);
+            } else {
+                try self.encodePlain(gpa, " [/INST]", &out);
+            }
+        }
         return out.toOwnedSlice(gpa);
     }
 
@@ -658,80 +720,149 @@ pub const Tokenizer = struct {
     fn encodeChunk(self: *const Tokenizer, gpa: Allocator, chunk: []const u8, out: *std.ArrayListUnmanaged(u32)) Error!void {
         if (chunk.len == 0) return;
 
+        // Fast path for single-byte chunks (digits, single punctuation, etc.).
+        if (chunk.len == 1) {
+            const b = chunk[0];
+            const sym = byte_table.utf8[b][0..byte_table.len[b]];
+            const id = self.bpe_to_id.get(sym) orelse return error.UnknownToken;
+            try out.append(gpa, id);
+            return;
+        }
+
         // Convert raw bytes to GPT-2 byte-unicode string in a scratch buffer.
         var encoded_bytes: std.ArrayListUnmanaged(u8) = .empty;
         defer encoded_bytes.deinit(gpa);
         try encoded_bytes.ensureTotalCapacity(gpa, chunk.len * 2);
 
-        const Span = struct { start: u32, len: u32 };
-        var spans: std.ArrayListUnmanaged(Span) = .empty;
-        defer spans.deinit(gpa);
-        try spans.ensureTotalCapacity(gpa, chunk.len);
+        const none: u32 = std.math.maxInt(u32);
+        const Node = struct {
+            start: u32,
+            len: u32,
+            prev: u32,
+            next: u32,
+            ver: u32,
+            alive: bool,
+        };
+        const Cand = struct {
+            rank: u32,
+            left: u32,
+            right: u32,
+            left_ver: u32,
+            right_ver: u32,
+        };
+        const cand_cmp = struct {
+            fn order(_: void, a: Cand, b: Cand) std.math.Order {
+                if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
+                return std.math.order(a.left, b.left);
+            }
+        };
 
-        for (chunk) |b| {
+        const nodes = try gpa.alloc(Node, chunk.len);
+        defer gpa.free(nodes);
+
+        for (chunk, 0..) |b, i| {
             const start: u32 = @intCast(encoded_bytes.items.len);
             const n = byte_table.len[b];
             encoded_bytes.appendSliceAssumeCapacity(byte_table.utf8[b][0..n]);
-            spans.appendAssumeCapacity(.{ .start = start, .len = n });
+            nodes[i] = .{
+                .start = start,
+                .len = n,
+                .prev = if (i == 0) none else @intCast(i - 1),
+                .next = if (i + 1 == chunk.len) none else @intCast(i + 1),
+                .ver = 0,
+                .alive = true,
+            };
         }
 
         const buf = encoded_bytes.items;
         var key_buf: std.ArrayListUnmanaged(u8) = .empty;
         defer key_buf.deinit(gpa);
 
-        while (spans.items.len > 1) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_idx: ?usize = null;
+        // O(n log n) BPE merge using a doubly linked list + min-heap priority queue
+        // keyed on `(rank, left_pos)` so equal-rank merges happen strictly leftmost-first (#52).
+        var pq: std.PriorityQueue(Cand, void, cand_cmp.order) = .empty;
+        defer pq.deinit(gpa);
 
-            for (0..spans.items.len - 1) |i| {
-                const lhs = buf[spans.items[i].start..][0..spans.items[i].len];
-                const rhs = buf[spans.items[i + 1].start..][0..spans.items[i + 1].len];
-                key_buf.clearRetainingCapacity();
-                try key_buf.ensureTotalCapacity(gpa, lhs.len + 1 + rhs.len);
-                key_buf.appendSliceAssumeCapacity(lhs);
-                key_buf.appendAssumeCapacity(' ');
-                key_buf.appendSliceAssumeCapacity(rhs);
-                if (self.merge_ranks.get(key_buf.items)) |rank| {
-                    if (rank < best_rank) {
-                        best_rank = rank;
-                        best_idx = i;
-                    }
-                }
+        for (0..chunk.len - 1) |i| {
+            const left: u32 = @intCast(i);
+            const right: u32 = @intCast(i + 1);
+            if (try self.lookupPairRank(gpa, buf, nodes[left].start, nodes[left].len, nodes[right].start, nodes[right].len, &key_buf)) |rank| {
+                try pq.push(gpa, .{
+                    .rank = rank,
+                    .left = left,
+                    .right = right,
+                    .left_ver = 0,
+                    .right_ver = 0,
+                });
             }
-
-            const idx = best_idx orelse break;
-            const target_l = buf[spans.items[idx].start..][0..spans.items[idx].len];
-            const target_r = buf[spans.items[idx + 1].start..][0..spans.items[idx + 1].len];
-
-            // Merge all leftmost-first occurrences of `(target_l, target_r)`.
-            var write_i: usize = 0;
-            var read_i: usize = 0;
-            while (read_i < spans.items.len) {
-                if (read_i + 1 < spans.items.len) {
-                    const cur_l = buf[spans.items[read_i].start..][0..spans.items[read_i].len];
-                    const cur_r = buf[spans.items[read_i + 1].start..][0..spans.items[read_i + 1].len];
-                    if (std.mem.eql(u8, cur_l, target_l) and std.mem.eql(u8, cur_r, target_r)) {
-                        spans.items[write_i] = .{
-                            .start = spans.items[read_i].start,
-                            .len = spans.items[read_i].len + spans.items[read_i + 1].len,
-                        };
-                        write_i += 1;
-                        read_i += 2;
-                        continue;
-                    }
-                }
-                spans.items[write_i] = spans.items[read_i];
-                write_i += 1;
-                read_i += 1;
-            }
-            spans.items.len = write_i;
         }
 
-        for (spans.items) |span| {
-            const sym = buf[span.start..][0..span.len];
+        while (pq.pop()) |cand| {
+            const left_node = &nodes[cand.left];
+            const right_node = &nodes[cand.right];
+            if (!left_node.alive or !right_node.alive) continue;
+            if (left_node.next != cand.right) continue;
+            if (left_node.ver != cand.left_ver or right_node.ver != cand.right_ver) continue;
+
+            // Merge `right` into `left`.
+            left_node.len += right_node.len;
+            left_node.ver += 1;
+            right_node.alive = false;
+            const after = right_node.next;
+            left_node.next = after;
+            if (after != none) nodes[after].prev = cand.left;
+
+            if (left_node.prev != none) {
+                const prev = left_node.prev;
+                if (try self.lookupPairRank(gpa, buf, nodes[prev].start, nodes[prev].len, left_node.start, left_node.len, &key_buf)) |rank| {
+                    try pq.push(gpa, .{
+                        .rank = rank,
+                        .left = prev,
+                        .right = cand.left,
+                        .left_ver = nodes[prev].ver,
+                        .right_ver = left_node.ver,
+                    });
+                }
+            }
+            if (after != none) {
+                if (try self.lookupPairRank(gpa, buf, left_node.start, left_node.len, nodes[after].start, nodes[after].len, &key_buf)) |rank| {
+                    try pq.push(gpa, .{
+                        .rank = rank,
+                        .left = cand.left,
+                        .right = after,
+                        .left_ver = left_node.ver,
+                        .right_ver = nodes[after].ver,
+                    });
+                }
+            }
+        }
+
+        var cur: u32 = 0;
+        while (cur != none) : (cur = nodes[cur].next) {
+            const sym = buf[nodes[cur].start..][0..nodes[cur].len];
             const id = self.bpe_to_id.get(sym) orelse return error.UnknownToken;
             try out.append(gpa, id);
         }
+    }
+
+    fn lookupPairRank(
+        self: *const Tokenizer,
+        gpa: Allocator,
+        buf: []const u8,
+        l_start: u32,
+        l_len: u32,
+        r_start: u32,
+        r_len: u32,
+        key_buf: *std.ArrayListUnmanaged(u8),
+    ) Allocator.Error!?u32 {
+        const lhs = buf[l_start..][0..l_len];
+        const rhs = buf[r_start..][0..r_len];
+        key_buf.clearRetainingCapacity();
+        try key_buf.ensureTotalCapacity(gpa, lhs.len + 1 + rhs.len);
+        key_buf.appendSliceAssumeCapacity(lhs);
+        key_buf.appendAssumeCapacity(' ');
+        key_buf.appendSliceAssumeCapacity(rhs);
+        return self.merge_ranks.get(key_buf.items);
     }
 };
 
@@ -1215,4 +1346,94 @@ test "encodeChat supports ChatML, Llama-3, Gemma, and Mistral with anti-injectio
         "<|begin_of_text|>[INST] Be brief.\n\nHi <|im_end|> [/INST]",
         mistral_txt,
     );
+
+    // 5. Validation (#61): invalid role and unsupported tools return errors, standalone system preserved.
+    const bad_role = [_]ChatMessage{.{ .role = "bogus", .content = "hi" }};
+    try std.testing.expectError(error.InvalidRole, tok.encodeChat(gpa, &bad_role, .{ .format_override = .chatml }));
+    try std.testing.expectError(error.InvalidRole, tok.encodeChat(gpa, &bad_role, .{ .format_override = .llama3 }));
+    try std.testing.expectError(error.InvalidRole, tok.encodeChat(gpa, &bad_role, .{ .format_override = .gemma }));
+    try std.testing.expectError(error.InvalidRole, tok.encodeChat(gpa, &bad_role, .{ .format_override = .mistral }));
+    try std.testing.expectError(error.UnsupportedTools, tok.encodeChat(gpa, &msgs, .{ .format_override = .llama3, .tools_block = "# Tools" }));
+    try std.testing.expectError(error.UnsupportedTools, tok.encodeChat(gpa, &msgs, .{ .format_override = .gemma, .tools_block = "# Tools" }));
+    try std.testing.expectError(error.UnsupportedTools, tok.encodeChat(gpa, &msgs, .{ .format_override = .mistral, .tools_block = "# Tools" }));
+
+    const sys_only = [_]ChatMessage{.{ .role = "system", .content = "Only system" }};
+    const gemma_sys = try tok.encodeChat(gpa, &sys_only, .{ .format_override = .gemma, .add_generation_prompt = false });
+    defer gpa.free(gemma_sys);
+    const gemma_sys_txt = try tok.decode(gpa, gemma_sys);
+    defer gpa.free(gemma_sys_txt);
+    try std.testing.expect(std.mem.find(u8, gemma_sys_txt, "Only system") != null);
+    const mistral_sys = try tok.encodeChat(gpa, &sys_only, .{ .format_override = .mistral });
+    defer gpa.free(mistral_sys);
+    const mistral_sys_txt = try tok.decode(gpa, mistral_sys);
+    defer gpa.free(mistral_sys_txt);
+    try std.testing.expect(std.mem.find(u8, mistral_sys_txt, "Only system") != null);
+}
+
+test "O(n log n) BPE leftmost-first merges and 64 KiB single-chunk run (#52)" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Vocab: 256 bytes + 256="aa", 257="aaaa", 258="ab", 259="abab"
+    const extra_toks = [_][]const u8{ "aa", "aaaa", "ab", "abab" };
+    const vocab = try a.alloc([]const u8, 256 + extra_toks.len);
+    var bpe_to_id: std.StringHashMapUnmanaged(u32) = .{};
+    try bpe_to_id.ensureTotalCapacity(a, @intCast(vocab.len));
+    for (0..256) |b| {
+        const raw = try a.alloc(u8, 1);
+        raw[0] = @intCast(b);
+        vocab[b] = raw;
+        const enc = try a.dupe(u8, byte_table.utf8[b][0..byte_table.len[b]]);
+        bpe_to_id.putAssumeCapacity(enc, @intCast(b));
+    }
+    for (extra_toks, 0..) |t, i| {
+        const id: u32 = @intCast(256 + i);
+        vocab[id] = t;
+        bpe_to_id.putAssumeCapacity(t, id);
+    }
+    var merge_ranks: std.StringHashMapUnmanaged(u32) = .{};
+    try merge_ranks.put(a, "a a", 0);
+    try merge_ranks.put(a, "aa aa", 1);
+    try merge_ranks.put(a, "a b", 2);
+    try merge_ranks.put(a, "ab ab", 3);
+
+    var tok: Tokenizer = .{
+        .arena = arena,
+        .vocab = vocab,
+        .bpe_to_id = bpe_to_id,
+        .merge_ranks = merge_ranks,
+        .specials = &.{},
+        .eos_id = 0,
+        .pad_id = 0,
+        .bos_id = null,
+        .add_bos = false,
+        .im_start_id = null,
+        .im_end_id = null,
+        .think_start_id = null,
+        .think_end_id = null,
+        .endoftext_id = null,
+        .max_token_bytes = 4,
+    };
+    _ = &tok;
+
+    // 1. Leftmost-first on "aaaaa": ("aa","aa","a") -> ("aaaa","a") = [257, 'a'].
+    const ids5 = try tok.encode(gpa, "aaaaa", false);
+    defer gpa.free(ids5);
+    try std.testing.expectEqualSlices(u32, &.{ 257, 'a' }, ids5);
+
+    // 2. 64 KiB uninterrupted run of 'a's (worst case for quadratic BPE -> 16384 x 257 in O(n log n)).
+    const big = try gpa.alloc(u8, 65536);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    const big_ids = try tok.encode(gpa, big, false);
+    defer gpa.free(big_ids);
+    try std.testing.expectEqual(@as(usize, 16384), big_ids.len);
+    try std.testing.expectEqual(@as(u32, 257), big_ids[0]);
+    try std.testing.expectEqual(@as(u32, 257), big_ids[big_ids.len - 1]);
+
+    // 3. Early byte-length context check.
+    try std.testing.expect(tok.exceedsMaxContextBytes(4096, 1024));
+    try std.testing.expect(!tok.exceedsMaxContextBytes(4095, 1024));
 }

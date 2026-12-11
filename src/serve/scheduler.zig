@@ -533,7 +533,7 @@ pub fn Scheduler(comptime Spec: type) type {
             try main_gpu.reset();
             const zero_rows: [max_rows]u32 = @splat(0);
             try main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
-            try main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&zero_rows));
+            try main_gpu.writeRowPositionsAsync(&zero_rows);
             try main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&zero_rows));
             try main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&zero_rows));
             for (1..max_rows + 1) |r| {
@@ -1314,6 +1314,7 @@ pub fn Scheduler(comptime Spec: type) type {
 
             while (sess.pages.items.len < need_len) {
                 const p = try self.allocPageOrEvict();
+                errdefer self.pool.release(p);
                 try sess.pages.append(self.gpa, p);
             }
 
@@ -1378,7 +1379,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     try self.main_gpu.setRowsAsync(1);
                     try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
                     if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
-                    try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&pos_arr));
+                    try self.main_gpu.writeRowPositionsAsync(&pos_arr);
                     try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                     try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
                     try self.main_gpu.run(.phases_graph);
@@ -1488,6 +1489,7 @@ pub fn Scheduler(comptime Spec: type) type {
 
             while (req.pages.items.len < need_len) {
                 const p = try self.allocPageOrEvict();
+                errdefer self.pool.release(p);
                 try req.pages.append(self.gpa, p);
             }
 
@@ -1578,7 +1580,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.main_gpu.setRowsAsync(1);
                 try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
                 if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
-                try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(&pos_arr));
+                try self.main_gpu.writeRowPositionsAsync(&pos_arr);
                 try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.run(.phases_graph);
@@ -1656,7 +1658,7 @@ pub fn Scheduler(comptime Spec: type) type {
             try self.main_gpu.setRowsAsync(b_len);
             try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..b_len]));
             if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. b_len * ple_dim]));
-            try self.main_gpu.writeRowsAsync("row_pos", std.mem.sliceAsBytes(row_pos[0..b_len]));
+            try self.main_gpu.writeRowPositionsAsync(row_pos[0..b_len]);
             try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
             try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
             try self.main_gpu.enqueue(.phases_graph);
@@ -1671,7 +1673,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 for (batch, 0..) |req_idx, bi| {
                     const req = &self.requests.items[req_idx];
                     const row_logits = self.logits_batch[bi * vocab_size ..][0..vocab_size];
-                    next_toks[bi] = req.samp.sample(row_logits, req.opts.sampling);
+                    next_toks[bi] = req.samp.sampleAt(row_logits, req.opts.sampling, req.pos);
                 }
             }
 
@@ -1696,6 +1698,11 @@ pub fn Scheduler(comptime Spec: type) type {
             if (self.solo_mtp_req != null) try self.exitSoloMtp();
 
             const slot = req.slot.?;
+            // Solo MTP uses the multi-slot `ssm_state` ring buffer; assert exclusivity (#61).
+            std.debug.assert(!self.hasResidentIdleSession());
+            for (self.slot_owner, 0..) |owner, s| {
+                if (s != slot) std.debug.assert(owner == null);
+            }
             const ring_slot: u32 = @intCast((req.pos + ssm_slots - 1) % ssm_slots);
             if (slot != ring_slot) {
                 try self.copySsmStateOnlyAsync(slot, ring_slot);
@@ -1757,7 +1764,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     next_tok = top1[0];
                 } else {
                     try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
-                    next_tok = req.samp.sample(self.logits_batch[0..vocab_size], req.opts.sampling);
+                    next_tok = req.samp.sampleAt(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
                 }
                 try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", 0), hc_row_bytes, self.main_gpu.stream);
                 try self.main_gpu.wait();
@@ -1901,7 +1908,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 var i: u32 = 0;
                 while (i < actual_k) : (i += 1) {
                     const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
-                    const outcome = req.samp.verifyDraft(pass_tokens[i + 1], row_logits, req.opts.sampling);
+                    const outcome = req.samp.verifyDraftAt(pass_tokens[i + 1], row_logits, req.opts.sampling, req.pos + i);
                     emitted[i] = outcome.token;
                     if (outcome.accepted) {
                         accepted += 1;
@@ -1911,7 +1918,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
                 if (accepted == actual_k) {
                     const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
-                    emitted[actual_k] = req.samp.sample(bonus_logits, req.opts.sampling);
+                    emitted[actual_k] = req.samp.sampleAt(bonus_logits, req.opts.sampling, req.pos + actual_k);
                 }
             }
 

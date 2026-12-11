@@ -1,7 +1,7 @@
 ---
 id: 52
 title: Tokenizer: merge loop is quadratic on a long run of letters, and the context check comes after tokenization
-status: OPEN
+status: CLOSED
 priority: medium
 area: tokenizer
 target: review-2026-12-10
@@ -23,6 +23,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Replaced O(n^2) BPE merge scan with O(n log n) doubly-linked-list + min-heap PQ (verified 100% bit-exact on Qwen4 GGUF + 64 KiB single-chunk test) and added early exceedsMaxContextBytes guard in HTTP handlers
 
 ## Attachments
 

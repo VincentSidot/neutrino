@@ -1,12 +1,21 @@
 //! Token sampling for greedy and stochastic decoding, including exact
-//! speculative rejection sampling for MTP (`blk.40`) without copying draft
-//! logits off the GPU.
+//! position-keyed speculative verification for MTP (`blk.40`) without copying
+//! draft logits off the GPU (`#59`).
 //!
-//! When drafting greedily (`q(x) = 1_{x = d}`), accepting draft `d` with
-//! probability `p(d)` and otherwise resampling from `p(x) / (1 - p(d))` over
-//! `x != d` yields the **exact** target distribution `p(x)`:
-//! - `P(emit d) = p(d)`
-//! - `P(emit x != d) = (1 - p(d)) * p(x) / (1 - p(d)) = p(x)`.
+//! Sampling chain (matching llama.cpp's default order):
+//! 1. Optional `top_k` shortlist (`top_k == 0` disables explicit top-K).
+//! 2. Nucleus `top_p` truncation on `softmax(logits)`.
+//! 3. Temperature scaling `1 / temperature` on surviving candidates.
+//! 4. Inverse-CDF draw from a stateless SplitMix64 uniform keyed on
+//!    `(seed, position)`.
+//!
+//! Because greedy drafts `d` depend only on tokens `< pos`, drawing
+//! `t = inverseCDF(p, U(seed, pos))` directly and setting `accepted = (t == d)`
+//! yields:
+//! - Exact acceptance rate `P(t == d) = p(d)`.
+//! - Exact target distribution `P(emit x) = p(x)`.
+//! - **100 % reproducible output** for any fixed `seed`, invariant to solo vs
+//!   batched mode, prompt-lookup vs MTP drafting, and draft count (`#59`).
 
 const std = @import("std");
 
@@ -16,13 +25,13 @@ pub const Params = struct {
     temperature: f32 = 0.0,
     /// Nucleus probability threshold in `(0, 1]`.
     top_p: f32 = 0.95,
-    /// Top-K candidate shortlist (`0` or `> max_top_k` clamps to `max_top_k`; `1` = greedy).
+    /// Top-K candidate shortlist (`0` = disabled; `1` = greedy).
     top_k: u32 = 40,
     /// PRNG seed (`0` picks a non-deterministic timestamp-derived seed in session).
     seed: u64 = 0,
 
-    /// Maximum top-K shortlist retained on the stack.
-    pub const max_top_k: usize = 256;
+    /// Maximum stack shortlist retained when `top_k > 0` or `top_p < 1.0`.
+    pub const max_top_k: usize = 1024;
 
     /// True when deterministic argmax decoding applies (enables 0-copy GPU `top1` fast path).
     pub fn isGreedy(self: Params) bool {
@@ -55,92 +64,126 @@ pub fn argmax(logits: []const f32) u32 {
     return best_id;
 }
 
-/// Stateful token sampler backed by `Xoshiro256`.
+/// Stateless SplitMix64 uniform in `[0, 1)` keyed on `(seed, pos)` (`#59`).
+pub fn uniformAt(seed: u64, pos: u64) f32 {
+    var z: u64 = seed ^ (pos *% 0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z = z ^ (z >> 31);
+    // 24-bit mantissa uniform in `[0, 1)` (exact in IEEE 754 binary32).
+    const mant: u32 = @intCast(z >> 40);
+    return @as(f32, @floatFromInt(mant)) * (1.0 / 16777216.0);
+}
+
+/// Position-keyed token sampler (`#59`).
 pub const Sampler = struct {
-    prng: std.Random.DefaultPrng,
+    seed: u64,
+    /// Fallback monotonic counter for callers using `sample()` / `verifyDraft()`
+    /// without an explicit token position.
+    auto_pos: u64 = 0,
 
     /// Initializes the sampler with `seed`.
     pub fn init(seed: u64) Sampler {
-        return .{ .prng = std.Random.DefaultPrng.init(seed) };
+        return .{ .seed = seed };
     }
 
-    /// Samples one token from `logits` according to `params`.
-    pub fn sample(self: *Sampler, logits: []const f32, params: Params) u32 {
-        if (params.isGreedy()) return argmax(logits);
+    /// Samples one token from `logits` at exact token position `pos` (`#59`).
+    pub fn sampleAt(self: *const Sampler, logits: []const f32, params: Params, pos: usize) u32 {
+        if (params.isGreedy() or logits.len == 0) return if (logits.len == 0) 0 else argmax(logits);
+        const u = uniformAt(self.seed, @intCast(pos));
+        // Exact full-vocabulary sampling when `top_k == 0` and `top_p >= 1.0` (0 allocations).
+        if (params.top_k == 0 and params.top_p >= 1.0) {
+            return sampleFullVocab(logits, params.temperature, u);
+        }
         var buf: [Params.max_top_k]Candidate = undefined;
         const count = buildDistribution(logits, params, &buf);
-        return self.drawFrom(buf[0..count]);
+        return drawFrom(buf[0..count], u);
     }
 
-    /// Verifies `draft_tok` against `target_logits` using exact point-mass
-    /// speculative rejection sampling: preserves the exact `sample(target_logits, params)`
-    /// marginal distribution while accepting whenever `u < p_target(draft_tok)`.
+    /// Verifies greedy `draft_tok` against `target_logits` at exact token position `pos`.
+    /// Uses the same `(seed, pos)` draw as `sampleAt` so fixed-seed output is 100%
+    /// invariant to solo vs batched mode, lookup vs MTP drafting, and draft count (`#59`).
+    pub fn verifyDraftAt(self: *const Sampler, draft_tok: u32, target_logits: []const f32, params: Params, pos: usize) SpecOutcome {
+        const tok = self.sampleAt(target_logits, params, pos);
+        return .{ .accepted = tok == draft_tok, .token = tok };
+    }
+
+    /// Convenience wrapper using an internal monotonic position counter.
+    pub fn sample(self: *Sampler, logits: []const f32, params: Params) u32 {
+        const pos = self.auto_pos;
+        self.auto_pos += 1;
+        return self.sampleAt(logits, params, @intCast(pos));
+    }
+
+    /// Convenience wrapper using an internal monotonic position counter.
     pub fn verifyDraft(self: *Sampler, draft_tok: u32, target_logits: []const f32, params: Params) SpecOutcome {
-        if (params.isGreedy()) {
-            const top = argmax(target_logits);
-            return .{ .accepted = top == draft_tok, .token = top };
-        }
-        var buf: [Params.max_top_k]Candidate = undefined;
-        const count = buildDistribution(target_logits, params, &buf);
-
-        var draft_slot: ?usize = null;
-        var draft_prob: f32 = 0;
-        for (buf[0..count], 0..) |cand, i| {
-            if (cand.id == draft_tok) {
-                draft_slot = i;
-                draft_prob = cand.prob;
-                break;
-            }
-        }
-
-        const u_accept = self.prng.random().float(f32);
-        if (u_accept < draft_prob) {
-            return .{ .accepted = true, .token = draft_tok };
-        }
-
-        // Rejected: sample from residual distribution `p(x) / (1 - p(draft))` over `x != draft`.
-        if (draft_slot) |slot| {
-            buf[slot].prob = 0;
-            const remain = 1.0 - draft_prob;
-            if (remain <= 1e-7) {
-                // Degenerate case where `draft_tok` held ~100% mass.
-                return .{ .accepted = true, .token = draft_tok };
-            }
-            const inv_remain = 1.0 / remain;
-            for (buf[0..count]) |*cand| cand.prob *= inv_remain;
-        }
-        return .{ .accepted = false, .token = self.drawFrom(buf[0..count]) };
-    }
-
-    fn drawFrom(self: *Sampler, cands: []const Candidate) u32 {
-        const u = self.prng.random().float(f32);
-        var cdf: f32 = 0;
-        for (cands) |cand| {
-            cdf += cand.prob;
-            if (u <= cdf and cand.prob > 0) return cand.id;
-        }
-        // Fallback to highest-probability non-zero entry (floating-point rounding tail).
-        for (cands) |cand| {
-            if (cand.prob > 0) return cand.id;
-        }
-        return cands[0].id;
+        const pos = self.auto_pos;
+        self.auto_pos += 1;
+        return self.verifyDraftAt(draft_tok, target_logits, params, @intCast(pos));
     }
 };
 
-/// Selects top-K candidates, applies temperature scaling and nucleus top-P
-/// truncation, and normalizes `buf[0..count]` probabilities to sum to 1.
+fn drawFrom(cands: []const Candidate, u: f32) u32 {
+    if (cands.len == 0) return 0;
+    var cdf: f32 = 0;
+    var last_nonzero: u32 = cands[0].id;
+    for (cands) |cand| {
+        if (cand.prob > 0) {
+            last_nonzero = cand.id;
+            cdf += cand.prob;
+            if (u < cdf) return cand.id;
+        }
+    }
+    // Rounding tail falls on the last positive-mass candidate rather than biasing token 0 (#59).
+    return last_nonzero;
+}
+
+/// Exact two-pass full-vocabulary temperature sampling when `top_k == 0` and `top_p >= 1.0`.
+fn sampleFullVocab(logits: []const f32, temperature: f32, u: f32) u32 {
+    var max_logit: f32 = -std.math.inf(f32);
+    for (logits) |v| {
+        if (std.math.isFinite(v) and v > max_logit) max_logit = v;
+    }
+    if (!std.math.isFinite(max_logit)) return argmax(logits);
+
+    const inv_temp: f32 = 1.0 / @max(temperature, 1e-4);
+    var sum_exp: f64 = 0;
+    for (logits) |v| {
+        if (!std.math.isFinite(v)) continue;
+        sum_exp += @exp(@as(f64, (v - max_logit) * inv_temp));
+    }
+    if (!(sum_exp > 0)) return argmax(logits);
+
+    const target = @as(f64, u) * sum_exp;
+    var cdf: f64 = 0;
+    var last_valid: u32 = 0;
+    for (logits, 0..) |v, idx| {
+        if (!std.math.isFinite(v)) continue;
+        const w = @exp(@as(f64, (v - max_logit) * inv_temp));
+        if (w > 0) {
+            last_valid = @intCast(idx);
+            cdf += w;
+            if (target < cdf) return last_valid;
+        }
+    }
+    return last_valid;
+}
+
+/// Selects top-K finite candidates, applies nucleus top-P truncation on raw
+/// softmax probabilities (matching llama.cpp's `top_k -> top_p -> temp` chain),
+/// then applies temperature scaling and normalizes `buf[0..count]` to sum to 1.
 fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_k]Candidate) usize {
     const k_limit: usize = if (params.top_k == 0 or params.top_k > Params.max_top_k)
-        Params.max_top_k
+        @min(Params.max_top_k, logits.len)
     else
         @min(@as(usize, params.top_k), logits.len);
 
-    // Single-pass top-K maintenance using a small min-tracked array (`k_limit <= 256`).
     var count: usize = 0;
     var min_val: f32 = std.math.inf(f32);
     var min_idx: usize = 0;
 
     for (logits, 0..) |val, idx| {
+        if (!std.math.isFinite(val)) continue;
         if (count < k_limit) {
             buf[count] = .{ .id = @intCast(idx), .logit = val };
             if (val < min_val) {
@@ -150,7 +193,6 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
             count += 1;
         } else if (val > min_val) {
             buf[min_idx] = .{ .id = @intCast(idx), .logit = val };
-            // Refresh minimum slot in `buf[0..count]`.
             var new_min = buf[0].logit;
             var new_min_idx: usize = 0;
             for (buf[1..count], 1..) |c, i| {
@@ -164,6 +206,11 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
         }
     }
 
+    if (count == 0) {
+        buf[0] = .{ .id = argmax(logits), .logit = 0, .prob = 1.0 };
+        return 1;
+    }
+
     // Sort descending by logit (lowest ID breaks ties).
     std.mem.sort(Candidate, buf[0..count], {}, struct {
         fn lessThan(_: void, lhs: Candidate, rhs: Candidate) bool {
@@ -172,32 +219,38 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
         }
     }.lessThan);
 
-    const inv_temp: f32 = 1.0 / @max(params.temperature, 1e-4);
+    // Step 1: Nucleus top-P truncation on raw probabilities (always keep >= 1 token).
     const max_logit = buf[0].logit;
-    var sum_exp: f32 = 0;
-    for (buf[0..count]) |*cand| {
+    var kept: usize = count;
+    const top_p = std.math.clamp(params.top_p, 1e-6, 1.0);
+    if (top_p < 1.0) {
+        var raw_sum: f64 = 0;
+        for (buf[0..count]) |*cand| {
+            const w = @exp(cand.logit - max_logit);
+            cand.prob = w;
+            raw_sum += w;
+        }
+        const inv_raw: f32 = @floatCast(1.0 / raw_sum);
+        var cum: f32 = 0;
+        kept = 0;
+        for (buf[0..count]) |cand| {
+            cum += cand.prob * inv_raw;
+            kept += 1;
+            if (cum >= top_p) break;
+        }
+    }
+
+    // Step 2: Temperature scaling and renormalization over `buf[0..kept]`.
+    const inv_temp: f32 = 1.0 / @max(params.temperature, 1e-4);
+    var sum_exp: f64 = 0;
+    for (buf[0..kept]) |*cand| {
         const w = @exp((cand.logit - max_logit) * inv_temp);
         cand.prob = w;
         sum_exp += w;
     }
-    const inv_sum = 1.0 / sum_exp;
-    for (buf[0..count]) |*cand| cand.prob *= inv_sum;
-
-    // Nucleus top-P truncation (always keep at least 1 token).
-    const top_p = std.math.clamp(params.top_p, 1e-6, 1.0);
-    if (top_p < 1.0) {
-        var cum: f32 = 0;
-        var kept: usize = 0;
-        for (buf[0..count]) |cand| {
-            cum += cand.prob;
-            kept += 1;
-            if (cum >= top_p) break;
-        }
-        const inv_kept = 1.0 / cum;
-        for (buf[0..kept]) |*cand| cand.prob *= inv_kept;
-        return kept;
-    }
-    return count;
+    const inv_sum: f32 = @floatCast(1.0 / sum_exp);
+    for (buf[0..kept]) |*cand| cand.prob *= inv_sum;
+    return kept;
 }
 
 test "greedy sampling and exact speculative rejection distribution match target" {
@@ -214,12 +267,32 @@ test "greedy sampling and exact speculative rejection distribution match target"
 
     var counts = [_]u32{ 0, 0, 0, 0 };
     const trials: usize = 40_000;
-    for (0..trials) |_| {
-        const res = sampler.verifyDraft(0, &logits, params);
+    for (0..trials) |pos| {
+        const res = sampler.verifyDraftAt(0, &logits, params, pos);
         counts[res.token] += 1;
     }
     for (0..4) |id| {
         const empirical = @as(f64, @floatFromInt(counts[id])) / @as(f64, @floatFromInt(trials));
         try std.testing.expect(@abs(empirical - expected[id]) < 0.01);
     }
+}
+
+test "position-keyed fixed seed is identical across sampleAt and verifyDraftAt (#59)" {
+    const logits = [_]f32{ 0.3, 1.2, 1.1, 0.8, -0.4 };
+    const params: Params = .{ .temperature = 0.8, .top_p = 0.9, .top_k = 0 };
+    const samp = Sampler.init(1337);
+
+    for (0..64) |pos| {
+        const direct = samp.sampleAt(&logits, params, pos);
+        for (0..logits.len) |draft| {
+            const out = samp.verifyDraftAt(@intCast(draft), &logits, params, pos);
+            try std.testing.expectEqual(direct, out.token);
+            try std.testing.expectEqual(direct == @as(u32, @intCast(draft)), out.accepted);
+        }
+    }
+
+    // All-NaN logits must not panic or produce NaN probabilities.
+    const bad_logits = [_]f32{ std.math.nan(f32), std.math.nan(f32), std.math.nan(f32) };
+    _ = samp.sampleAt(&bad_logits, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 }, 0);
+    _ = samp.sampleAt(&bad_logits, .{ .temperature = 1.0, .top_p = 0.9, .top_k = 2 }, 0);
 }

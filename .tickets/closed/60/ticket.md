@@ -1,7 +1,7 @@
 ---
 id: 60
 title: Engine: no context guard in multi-client mode; setStepAsync relies on the field order of abi.Step
-status: OPEN
+status: CLOSED
 priority: low
 area: runtime
 target: review-2026-12-10
@@ -23,6 +23,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 ## Log
 
 - 2026-12-10 created (OPEN)
+- 2026-12-11 OPEN -> CLOSED: Added comptime abi.Step offset assertion in setStepAsync, runtime bounds checks in writePageTableAsync, and checked writeRowPositionsAsync multi-client context guard in Engine + Scheduler
 
 ## Attachments
 

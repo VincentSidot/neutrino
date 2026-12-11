@@ -474,6 +474,7 @@ pub fn Engine(comptime Model: type) type {
 
         /// Updates both `pos` and `rows` in a single 8-byte async copy on `self.stream`.
         pub fn setStepAsync(self: *Self, pos: u32, rows: u32) Error!void {
+            comptime std.debug.assert(@offsetOf(abi.Step, "pos") == 0 and @offsetOf(abi.Step, "rows") == 4);
             std.debug.assert(rows >= 1 and rows <= Model.sized_for.max_rows);
             if (Model.has_full_kv and pos > Model.sized_for.max_ctx) return error.ContextExceeded;
             self.pos = pos;
@@ -494,10 +495,23 @@ pub fn Engine(comptime Model: type) type {
         /// at logical page `first_page` asynchronously on `self.stream`.
         pub fn writePageTableAsync(self: *Self, slot: u32, first_page: u32, pages: []const u32) Error!void {
             comptime std.debug.assert(Model.page_table_bytes > 0);
-            std.debug.assert(slot < Model.sized_for.max_slots);
-            std.debug.assert(first_page + pages.len <= Model.max_pages);
+            if (slot >= Model.sized_for.max_slots or first_page > Model.max_pages or pages.len > Model.max_pages - first_page) {
+                return error.ContextExceeded;
+            }
             const offset = (@as(u64, slot) * Model.max_pages + first_page) * @sizeOf(u32);
             try cuda.memory.copyHtoDAsync(self.page_table + offset, std.mem.sliceAsBytes(pages), self.stream);
+        }
+
+        /// Validates per-row token positions against `max_ctx` in multi-client mode
+        /// before uploading `"row_pos"` asynchronously (`#60`).
+        pub fn writeRowPositionsAsync(self: *Self, positions: []const u32) Error!void {
+            if (positions.len > Model.sized_for.max_rows) return error.ContextExceeded;
+            if (comptime Model.has_full_kv) {
+                for (positions) |pos| {
+                    if (pos >= Model.sized_for.max_ctx) return error.ContextExceeded;
+                }
+            }
+            try self.writeRowsAsync("row_pos", std.mem.sliceAsBytes(positions));
         }
 
         /// Device address of state slot `(layer, field)` inside this engine's VRAM

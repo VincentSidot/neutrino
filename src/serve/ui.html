@@ -410,7 +410,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     $("model").textContent = h.ok ? (h.model || "neutrino") : "offline";
     $("vram").innerHTML = `VRAM <strong>${esc(fmtVram(h.vram_used_mib, h.vram_total_mib))}</strong>`;
     $("vram").className = pillCls(vr, .95, .88);
-    $("ctx").innerHTML = `ctx <strong>${S.ctx} / ${effCtx || "—"}</strong><span class="ctx-bar" style="width:${Math.min(100, Math.round(cr * 100))}%"></span>`;
+    $("ctx").innerHTML = `ctx <strong>${esc(S.ctx)} / ${esc(effCtx || "—")}</strong><span class="ctx-bar" style="width:${Math.min(100, Math.round(cr * 100))}%"></span>`;
     $("ctx").className = pillCls(cr, .9, .75);
 
     const mc = h.ok && (h.max_slots || 1) > 1;
@@ -536,8 +536,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer}
     if (t?.cached_tokens > 0) a.push(`<span class="s-pf">cached ${t.cached_tokens} tok</span>`);
     if (t?.predicted_per_second > 0) a.push(`<span class="s-ok">${t.predicted_per_second.toFixed(1)} tok/s decode</span>`);
     if (t?.ttft_ms != null) a.push(`TTFT ${fmtMs(t.ttft_ms)}`);
-    if (u && (u.prompt_tokens || u.completion_tokens)) a.push(`${u.prompt_tokens || 0} + ${u.completion_tokens || 0} tok`);
-    if (t?.mtp_drafted > 0) a.push(`<span class="s-mtp">MTP ${Math.round((t.mtp_accepted / t.mtp_drafted) * 100)}% (${t.mtp_accepted}/${t.mtp_drafted})</span>`);
+    if (u && (u.prompt_tokens || u.completion_tokens)) a.push(`${esc(u.prompt_tokens || 0)} + ${esc(u.completion_tokens || 0)} tok`);
+    if (t?.mtp_drafted > 0) a.push(`<span class="s-mtp">MTP ${Math.round((t.mtp_accepted / t.mtp_drafted) * 100)}% (${esc(t.mtp_accepted)}/${esc(t.mtp_drafted)})</span>`);
     if (m.aborted) a.push("stopped"); else if (m.finish === "length") a.push(`<span class="s-warn">max_tokens</span>`);
     return a.join("<span>·</span>");
   }

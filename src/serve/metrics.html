@@ -115,10 +115,12 @@
     svg.innerHTML = `<polygon points="${area}" fill="${color}" fill-opacity="0.16"/><polyline points="${pts.join(" ")}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
   }
 
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
   function render(d) {
     const sv = d.server || {}, sm = d.summary || {}, rec = d.recent || [];
     $("dot").className = "dot ok";
-    $("mdl").innerHTML = `<strong>${sv.model || "neutrino"}</strong> · ctx ${fmtTok(sv.max_ctx || 0)} · r=${sv.prefill_rows || 0}`;
+    $("mdl").innerHTML = `<strong>${esc(sv.model || "neutrino")}</strong> · ctx ${esc(fmtTok(sv.max_ctx || 0))} · r=${esc(sv.prefill_rows || 0)}`;
     $("vram").innerHTML = `VRAM <strong>${((sv.vram_used_mib || 0) / 1024).toFixed(1)} / ${((sv.vram_total_mib || 0) / 1024).toFixed(1)} GiB</strong>${sv.elastic_enabled ? ` · MoE ${Math.round(sv.moe_resident_pct || 0)}%` : ""}`;
     $("uptime").innerHTML = `uptime <strong>${fmtUp(sv.uptime_s || 0)}</strong>`;
 
@@ -153,9 +155,9 @@
       tb.innerHTML = '<tr><td colspan="12" class="empty">No requests recorded yet. Send a chat or connect pi code!</td></tr>';
     } else {
       tb.innerHTML = rec.slice().reverse().map((r) => {
-        const mtp = r.mtp_drafted > 0 ? `${Math.round((r.mtp_accepted / r.mtp_drafted) * 100)}% (${r.mtp_accepted}/${r.mtp_drafted})` : "—";
+        const mtp = r.mtp_drafted > 0 ? `${Math.round((r.mtp_accepted / r.mtp_drafted) * 100)}% (${esc(r.mtp_accepted)}/${esc(r.mtp_drafted)})` : "—";
         const cls = r.finish_reason === "tool_calls" ? "tool" : r.finish_reason === "length" ? "len" : "stop";
-        return `<tr><td>#${r.id}</td><td>${fmtTime(r.ts_ms)}</td><td>${r.prompt_tokens}</td><td>${r.cached_tokens}</td><td>${r.completion_tokens}</td><td>${r.prompt_tps > 0 ? r.prompt_tps.toFixed(0) + " tok/s" : "—"}</td><td>${r.ttft_ms.toFixed(0)} ms</td><td style="color:var(--ok)">${r.decode_tps > 0 ? r.decode_tps.toFixed(1) + " tok/s" : "—"}</td><td style="color:var(--purple)">${mtp}</td><td>${r.tool_calls || "—"}</td><td>${((r.vram_used_mib || 0) / 1024).toFixed(1)} GiB</td><td><span class="tag ${cls}">${r.finish_reason || "stop"}</span></td></tr>`;
+        return `<tr><td>#${esc(r.id)}</td><td>${esc(fmtTime(r.ts_ms))}</td><td>${esc(r.prompt_tokens)}</td><td>${esc(r.cached_tokens)}</td><td>${esc(r.completion_tokens)}</td><td>${r.prompt_tps > 0 ? r.prompt_tps.toFixed(0) + " tok/s" : "—"}</td><td>${r.ttft_ms.toFixed(0)} ms</td><td style="color:var(--ok)">${r.decode_tps > 0 ? r.decode_tps.toFixed(1) + " tok/s" : "—"}</td><td style="color:var(--purple)">${mtp}</td><td>${esc(r.tool_calls || "—")}</td><td>${((r.vram_used_mib || 0) / 1024).toFixed(1)} GiB</td><td><span class="tag ${cls}">${esc(r.finish_reason || "stop")}</span></td></tr>`;
       }).join("");
     }
     $("lastUpd").textContent = `updated ${new Date().toLocaleTimeString()}`;

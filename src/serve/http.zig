@@ -1923,8 +1923,8 @@ fn serverSnapshotFromTelemetry(t: TelemetrySnapshot) metrics.ServerSnapshot {
         .active_slots = @intCast(t.active_slots),
         .max_slots = @intCast(t.max_slots),
         .queued_requests = @intCast(t.queued_requests),
-        .kv_used_tokens = @intCast(t.kv_used_tokens),
-        .kv_total_tokens = @intCast(t.kv_total_tokens),
+        .kv_used_tokens = t.kv_used_tokens,
+        .kv_total_tokens = t.kv_total_tokens,
         .shared_prefix_pages = @intCast(t.shared_prefix_pages),
         .aggregate_decode_tps = t.aggregate_decode_tps,
         .elastic_enabled = t.elastic_enabled,
@@ -1999,13 +1999,26 @@ fn handleChatCompletions(
         tools_block = try tool_call.formatToolsSection(gpa, payload.tools.?);
     }
 
+    // Early byte-length context check before BPE tokenization (#52).
+    var total_input_bytes: usize = if (tools_block) |tb| tb.len else 0;
+    for (built.msgs) |m| total_input_bytes += m.content.len + m.reasoning_content.len + m.tool_calls_xml.len;
+    if (backend.tok().exceedsMaxContextBytes(total_input_bytes, backend.maxContext())) {
+        try respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
+
     const effort = resolveReasoningEffort(payload, config.default_reasoning_effort);
     const prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
         .reasoning_effort = effort,
         .add_generation_prompt = true,
         .tools_block = tools_block,
-    }) catch {
-        try respondError(req, .bad_request, "failed to tokenize messages");
+    }) catch |err| {
+        const msg = switch (err) {
+            error.InvalidRole => "unsupported message role for this chat template",
+            error.UnsupportedTools => "tools are not supported by this model's chat template",
+            else => "failed to tokenize messages",
+        };
+        try respondError(req, .bad_request, msg);
         return;
     };
     defer gpa.free(prompt_ids);
@@ -2167,6 +2180,11 @@ fn handleCompletions(
     };
     defer parsed.deinit();
     const payload = parsed.value;
+
+    if (backend.tok().exceedsMaxContextBytes(payload.prompt.len, backend.maxContext())) {
+        try respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
 
     const prompt_ids = backend.tok().encode(gpa, payload.prompt, true) catch {
         try respondError(req, .bad_request, "failed to tokenize prompt");

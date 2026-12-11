@@ -753,10 +753,12 @@ pub fn build(b: *std.Build) void {
             "{s}/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
             .{home},
         ));
+        const strip_host = b.option(bool, "strip", "Strip debug info from neutrino-serve (~10s faster ReleaseSafe host builds, #64)") orelse false;
         const serve_exe_mod = b.createModule(.{
             .root_source_file = b.path("src/serve/main.zig"),
             .target = target,
             .optimize = serve_optimize,
+            .strip = if (strip_host) true else null,
             .imports = &.{
                 .{ .name = "serve", .module = serve_mod },
                 .{ .name = "tokenizer", .module = tokenizer_mod },

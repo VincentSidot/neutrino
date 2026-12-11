@@ -271,7 +271,7 @@ pub const Tokenizer = struct {
         }
 
         // Longest special token first for greedy match.
-        std.mem.sort(SpecialToken, specials_list.items, {}, struct {
+        std.sort.heap(SpecialToken, specials_list.items, {}, struct {
             fn lessThan(_: void, lhs: SpecialToken, rhs: SpecialToken) bool {
                 return lhs.text.len > rhs.text.len;
             }

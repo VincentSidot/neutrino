@@ -324,15 +324,21 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
 
             fn plan(comptime level: Level) []const Launch {
                 @setEvalBranchQuota(20_000_000);
-                var steps: []const Launch = &.{};
+                comptime var total: usize = 0;
+                for (bound.visits) |entry| {
+                    total += phasesOf(entry.variant, level).len;
+                }
+                var steps: [total]Launch = undefined;
+                var out_idx: usize = 0;
                 for (bound.visits, 0..) |entry, visit| {
                     const list = listOf(entry.variant, level);
                     for (0..phasesOf(entry.variant, level).len) |index| {
-                        steps = steps ++ [_]Launch{.{ .kernel = kernelIndex(entry.variant, list, index), .visit = visit }};
+                        steps[out_idx] = .{ .kernel = kernelIndex(entry.variant, list, index), .visit = visit };
+                        out_idx += 1;
                     }
                 }
                 const done = steps;
-                return done;
+                return &done;
             }
 
             fn kernelIndex(comptime variant: usize, comptime list: Level, comptime index: usize) usize {
@@ -394,8 +400,53 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                 @compileError("model " ++ bound.model.name ++ " has no register '" ++ name ++ "'");
             }
 
-            /// Writes the visit table for arenas at the given addresses. The
-            /// Fills the visit table. Device-only convenience wrapper around `fillWithHost`.
+            const WeightBase = enum(u8) { zero, own, shared };
+            const VisitTemplate = struct {
+                variant: u32,
+                pass: u32,
+                layer: u32,
+                tensor_count: u16,
+                state_count: u16,
+                tensor_offsets: [most_tensors]u64,
+                tensor_bases: [most_tensors]WeightBase,
+                state_offsets: [most_state]u64,
+                state_is_host: [most_state]bool,
+            };
+
+            fn applyTemplates(
+                table: *[visit_count]Visit,
+                templates: *const [visit_count]VisitTemplate,
+                own_weights_base: u64,
+                shared_weights_base: u64,
+                state_base: u64,
+                host_state_base: u64,
+            ) void {
+                for (templates, table) |*tpl, *dst| {
+                    var visit: Visit = std.mem.zeroes(Visit);
+                    visit.variant = tpl.variant;
+                    visit.pass = tpl.pass;
+                    visit.layer = tpl.layer;
+                    if (comptime most_tensors > 0) {
+                        for (0..tpl.tensor_count) |slot| {
+                            visit.tensors[slot] = switch (tpl.tensor_bases[slot]) {
+                                .zero => 0,
+                                .own => own_weights_base + tpl.tensor_offsets[slot],
+                                .shared => shared_weights_base + tpl.tensor_offsets[slot],
+                            };
+                        }
+                    }
+                    if (comptime most_state > 0) {
+                        for (0..tpl.state_count) |s_idx| {
+                            const base = if (tpl.state_is_host[s_idx]) host_state_base else state_base;
+                            visit.state[s_idx] = base + tpl.state_offsets[s_idx];
+                        }
+                    }
+                    dst.* = visit;
+                }
+            }
+
+            /// Writes the visit table for arenas at the given addresses.
+            /// Device-only convenience wrapper around `fillWithHost`.
             pub fn fill(table: *[visit_count]Visit, weights_base: u64, state_base: u64) void {
                 fillWithHost(table, weights_base, state_base, 0);
             }
@@ -403,28 +454,45 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             /// Fills the visit table, resolving `.kv_full` slots against `host_state_base`
             /// when `sized_for.kv_host` is enabled.
             pub fn fillWithHost(table: *[visit_count]Visit, weights_base: u64, state_base: u64, host_state_base: u64) void {
-                @setEvalBranchQuota(1_000_000);
-                inline for (bound.visits, 0..) |entry, idx| {
-                    var visit: Visit = std.mem.zeroes(Visit);
-                    visit.variant = entry.variant;
-                    visit.pass = entry.visit.pass;
-                    visit.layer = entry.visit.layer orelse abi.no_layer;
-                    comptime var slot: usize = 0;
-                    inline for (entry.tensors) |item| {
-                        comptime if (item.shared) @compileError("tensor '" ++ item.tensor.name ++ "' is shared: use fillShared");
-                        visit.tensors[slot] = weights_base + item.arena_offset;
-                        slot += 1;
-                        inline for (item.companions) |maybe| {
-                            visit.tensors[slot] = if (maybe) |comp| weights_base + comp.arena_offset else 0;
+                const templates = comptime blk: {
+                    @setEvalBranchQuota(10_000_000);
+                    var out: [visit_count]VisitTemplate = undefined;
+                    for (bound.visits, 0..) |entry, idx| {
+                        var tpl: VisitTemplate = .{
+                            .variant = entry.variant,
+                            .pass = entry.visit.pass,
+                            .layer = entry.visit.layer orelse abi.no_layer,
+                            .tensor_count = 0,
+                            .state_count = @intCast(entry.visit.block.state.len),
+                            .tensor_offsets = @splat(0),
+                            .tensor_bases = @splat(.zero),
+                            .state_offsets = @splat(0),
+                            .state_is_host = @splat(false),
+                        };
+                        var slot: usize = 0;
+                        for (entry.tensors) |item| {
+                            if (item.shared) @compileError("tensor '" ++ item.tensor.name ++ "' is shared: use fillShared");
+                            tpl.tensor_offsets[slot] = item.arena_offset;
+                            tpl.tensor_bases[slot] = .own;
                             slot += 1;
+                            for (item.companions) |maybe| {
+                                if (maybe) |comp| {
+                                    tpl.tensor_offsets[slot] = comp.arena_offset;
+                                    tpl.tensor_bases[slot] = .own;
+                                }
+                                slot += 1;
+                            }
                         }
+                        tpl.tensor_count = @intCast(slot);
+                        for (0..entry.visit.block.state.len) |state_idx| {
+                            tpl.state_offsets[state_idx] = state_offsets[idx][state_idx];
+                            tpl.state_is_host[state_idx] = state_is_host[idx][state_idx];
+                        }
+                        out[idx] = tpl;
                     }
-                    inline for (0..entry.visit.block.state.len) |state_idx| {
-                        const base = if (comptime state_is_host[idx][state_idx]) host_state_base else state_base;
-                        visit.state[state_idx] = base + state_offsets[idx][state_idx];
-                    }
-                    table[idx] = visit;
-                }
+                    break :blk out;
+                };
+                applyTemplates(table, &templates, weights_base, 0, state_base, host_state_base);
             }
 
             /// Like `fill`, resolving tensors marked `shared` against
@@ -436,32 +504,49 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             /// Like `fillShared`, also resolving host-resident `.kv_full` slots
             /// against `host_state_base`.
             pub fn fillSharedWithHost(comptime SharedLayout: type, table: *[visit_count]Visit, weights_base: u64, shared_weights_base: u64, state_base: u64, host_state_base: u64) void {
-                @setEvalBranchQuota(10_000_000);
-                inline for (bound.visits, 0..) |entry, idx| {
-                    var visit: Visit = std.mem.zeroes(Visit);
-                    visit.variant = entry.variant;
-                    visit.pass = entry.visit.pass;
-                    visit.layer = entry.visit.layer orelse abi.no_layer;
-                    comptime var slot: usize = 0;
-                    inline for (entry.tensors) |item| {
-                        if (comptime item.shared) {
-                            const shared_offset = comptime findSharedOffset(SharedLayout, item.tensor);
-                            visit.tensors[slot] = shared_weights_base + shared_offset;
-                        } else {
-                            visit.tensors[slot] = weights_base + item.arena_offset;
-                        }
-                        slot += 1;
-                        inline for (item.companions) |maybe| {
-                            visit.tensors[slot] = if (maybe) |comp| weights_base + comp.arena_offset else 0;
+                const templates = comptime blk: {
+                    @setEvalBranchQuota(20_000_000);
+                    var out: [visit_count]VisitTemplate = undefined;
+                    for (bound.visits, 0..) |entry, idx| {
+                        var tpl: VisitTemplate = .{
+                            .variant = entry.variant,
+                            .pass = entry.visit.pass,
+                            .layer = entry.visit.layer orelse abi.no_layer,
+                            .tensor_count = 0,
+                            .state_count = @intCast(entry.visit.block.state.len),
+                            .tensor_offsets = @splat(0),
+                            .tensor_bases = @splat(.zero),
+                            .state_offsets = @splat(0),
+                            .state_is_host = @splat(false),
+                        };
+                        var slot: usize = 0;
+                        for (entry.tensors) |item| {
+                            if (item.shared) {
+                                tpl.tensor_offsets[slot] = findSharedOffset(SharedLayout, item.tensor);
+                                tpl.tensor_bases[slot] = .shared;
+                            } else {
+                                tpl.tensor_offsets[slot] = item.arena_offset;
+                                tpl.tensor_bases[slot] = .own;
+                            }
                             slot += 1;
+                            for (item.companions) |maybe| {
+                                if (maybe) |comp| {
+                                    tpl.tensor_offsets[slot] = comp.arena_offset;
+                                    tpl.tensor_bases[slot] = .own;
+                                }
+                                slot += 1;
+                            }
                         }
+                        tpl.tensor_count = @intCast(slot);
+                        for (0..entry.visit.block.state.len) |state_idx| {
+                            tpl.state_offsets[state_idx] = state_offsets[idx][state_idx];
+                            tpl.state_is_host[state_idx] = state_is_host[idx][state_idx];
+                        }
+                        out[idx] = tpl;
                     }
-                    inline for (0..entry.visit.block.state.len) |state_idx| {
-                        const base = if (comptime state_is_host[idx][state_idx]) host_state_base else state_base;
-                        visit.state[state_idx] = base + state_offsets[idx][state_idx];
-                    }
-                    table[idx] = visit;
-                }
+                    break :blk out;
+                };
+                applyTemplates(table, &templates, weights_base, shared_weights_base, state_base, host_state_base);
             }
 
             /// Per-sequence-slot VRAM state descriptor (derived automatically from
@@ -604,29 +689,45 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
             /// Like `fillSharedAll`, also resolving host-resident `.kv_full` slots
             /// against `shared_host_state_base`.
             pub fn fillSharedAllWithHost(comptime SharedLayout: type, table: *[visit_count]Visit, shared_weights_base: u64, shared_state_base: u64, shared_host_state_base: u64) void {
-                @setEvalBranchQuota(20_000_000);
-                inline for (bound.visits, 0..) |entry, idx| {
-                    var visit: Visit = std.mem.zeroes(Visit);
-                    visit.variant = entry.variant;
-                    visit.pass = entry.visit.pass;
-                    visit.layer = entry.visit.layer orelse abi.no_layer;
-                    comptime var slot: usize = 0;
-                    inline for (entry.tensors) |item| {
-                        const shared_offset = comptime findSharedOffset(SharedLayout, item.tensor);
-                        visit.tensors[slot] = shared_weights_base + shared_offset;
-                        slot += 1;
-                        inline for (item.companions) |maybe| {
-                            visit.tensors[slot] = if (maybe) |comp| shared_weights_base + comptime findSharedOffset(SharedLayout, comp.tensor) else 0;
+                const templates = comptime blk: {
+                    @setEvalBranchQuota(20_000_000);
+                    var out: [visit_count]VisitTemplate = undefined;
+                    for (bound.visits, 0..) |entry, idx| {
+                        var tpl: VisitTemplate = .{
+                            .variant = entry.variant,
+                            .pass = entry.visit.pass,
+                            .layer = entry.visit.layer orelse abi.no_layer,
+                            .tensor_count = 0,
+                            .state_count = @intCast(entry.visit.block.state.len),
+                            .tensor_offsets = @splat(0),
+                            .tensor_bases = @splat(.zero),
+                            .state_offsets = @splat(0),
+                            .state_is_host = @splat(false),
+                        };
+                        var slot: usize = 0;
+                        for (entry.tensors) |item| {
+                            tpl.tensor_offsets[slot] = findSharedOffset(SharedLayout, item.tensor);
+                            tpl.tensor_bases[slot] = .shared;
                             slot += 1;
+                            for (item.companions) |maybe| {
+                                if (maybe) |comp| {
+                                    tpl.tensor_offsets[slot] = findSharedOffset(SharedLayout, comp.tensor);
+                                    tpl.tensor_bases[slot] = .shared;
+                                }
+                                slot += 1;
+                            }
                         }
+                        tpl.tensor_count = @intCast(slot);
+                        for (entry.visit.block.state, 0..) |state_slot, state_idx| {
+                            const loc = SharedLayout.findStateLoc(entry.visit.layer, state_slot.field);
+                            tpl.state_offsets[state_idx] = loc.offset;
+                            tpl.state_is_host[state_idx] = loc.is_host;
+                        }
+                        out[idx] = tpl;
                     }
-                    inline for (entry.visit.block.state, 0..) |state_slot, state_idx| {
-                        const loc = comptime SharedLayout.findStateLoc(entry.visit.layer, state_slot.field);
-                        const base = if (comptime loc.is_host) shared_host_state_base else shared_state_base;
-                        visit.state[state_idx] = base + loc.offset;
-                    }
-                    table[idx] = visit;
-                }
+                    break :blk out;
+                };
+                applyTemplates(table, &templates, 0, shared_weights_base, shared_state_base, shared_host_state_base);
             }
 
             /// Fills the visit table for a companion engine whose own tensors live
@@ -642,61 +743,60 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
                 own_state_base: u64,
                 own_host_state_base: u64,
             ) void {
-                @setEvalBranchQuota(20_000_000);
-                inline for (bound.visits, 0..) |entry, idx| {
-                    var visit: Visit = std.mem.zeroes(Visit);
-                    visit.variant = entry.variant;
-                    visit.pass = entry.visit.pass;
-                    visit.layer = entry.visit.layer orelse abi.no_layer;
-                    comptime var slot: usize = 0;
-                    inline for (entry.tensors) |item| {
-                        if (item.shared) {
-                            visit.tensors[slot] = shared_weights_base + comptime findSharedOffset(SharedLayout, item.tensor);
-                        } else {
-                            visit.tensors[slot] = own_weights_base + comptime findSharedOffset(OwnLayout, item.tensor);
-                        }
-                        slot += 1;
-                        inline for (item.companions) |maybe| {
-                            if (maybe) |comp| {
-                                if (item.shared) {
-                                    visit.tensors[slot] = shared_weights_base + comptime findSharedOffset(SharedLayout, comp.tensor);
-                                } else {
-                                    visit.tensors[slot] = own_weights_base + comptime findSharedOffset(OwnLayout, comp.tensor);
-                                }
+                const templates = comptime blk: {
+                    @setEvalBranchQuota(20_000_000);
+                    var out: [visit_count]VisitTemplate = undefined;
+                    for (bound.visits, 0..) |entry, idx| {
+                        var tpl: VisitTemplate = .{
+                            .variant = entry.variant,
+                            .pass = entry.visit.pass,
+                            .layer = entry.visit.layer orelse abi.no_layer,
+                            .tensor_count = 0,
+                            .state_count = @intCast(entry.visit.block.state.len),
+                            .tensor_offsets = @splat(0),
+                            .tensor_bases = @splat(.zero),
+                            .state_offsets = @splat(0),
+                            .state_is_host = @splat(false),
+                        };
+                        var slot: usize = 0;
+                        for (entry.tensors) |item| {
+                            if (item.shared) {
+                                tpl.tensor_offsets[slot] = findSharedOffset(SharedLayout, item.tensor);
+                                tpl.tensor_bases[slot] = .shared;
                             } else {
-                                visit.tensors[slot] = 0;
+                                tpl.tensor_offsets[slot] = findSharedOffset(OwnLayout, item.tensor);
+                                tpl.tensor_bases[slot] = .own;
                             }
                             slot += 1;
+                            for (item.companions) |maybe| {
+                                if (maybe) |comp| {
+                                    if (item.shared) {
+                                        tpl.tensor_offsets[slot] = findSharedOffset(SharedLayout, comp.tensor);
+                                        tpl.tensor_bases[slot] = .shared;
+                                    } else {
+                                        tpl.tensor_offsets[slot] = findSharedOffset(OwnLayout, comp.tensor);
+                                        tpl.tensor_bases[slot] = .own;
+                                    }
+                                }
+                                slot += 1;
+                            }
                         }
+                        tpl.tensor_count = @intCast(slot);
+                        for (entry.visit.block.state, 0..) |state_slot, state_idx| {
+                            const loc = OwnLayout.findStateLoc(entry.visit.layer, state_slot.field);
+                            tpl.state_offsets[state_idx] = loc.offset;
+                            tpl.state_is_host[state_idx] = loc.is_host;
+                        }
+                        out[idx] = tpl;
                     }
-                    inline for (entry.visit.block.state, 0..) |state_slot, state_idx| {
-                        const loc = comptime OwnLayout.findStateLoc(entry.visit.layer, state_slot.field);
-                        const base = if (comptime loc.is_host) own_host_state_base else own_state_base;
-                        visit.state[state_idx] = base + loc.offset;
-                    }
-                    table[idx] = visit;
-                }
+                    break :blk out;
+                };
+                applyTemplates(table, &templates, own_weights_base, shared_weights_base, own_state_base, own_host_state_base);
             }
 
             fn findSharedOffset(comptime SharedLayout: type, comptime want: model.profile.Tensor) u64 {
-                @setEvalBranchQuota(10_000_000);
-                for (SharedLayout.placements) |placed| {
-                    if (std.mem.eql(u8, placed.tensor.name, want.name)) {
-                        if (placed.tensor.format != want.format or !std.mem.eql(u64, placed.tensor.shape, want.shape)) {
-                            @compileError("shared tensor '" ++ want.name ++ "' format or shape differs from parent layout");
-                        }
-                        return placed.arena_offset;
-                    }
-                }
-                for (SharedLayout.elastic_placements) |placed| {
-                    if (std.mem.eql(u8, placed.tensor.name, want.name)) {
-                        if (placed.tensor.format != want.format or !std.mem.eql(u64, placed.tensor.shape, want.shape)) {
-                            @compileError("shared elastic tensor '" ++ want.name ++ "' format or shape differs from parent layout");
-                        }
-                        return placed.arena_offset;
-                    }
-                }
-                @compileError("shared tensor '" ++ want.name ++ "' is not placed in parent layout");
+                @setEvalBranchQuota(1_000_000);
+                return SharedLayout.model_bound.findPlacedOffset(want);
             }
         };
     }

@@ -2108,10 +2108,37 @@ pub fn Scheduler(comptime Spec: type) type {
 
         // ---- GPU Slot & Physical Page Helpers (100% Generic via `runtime.Layout`) -
 
+        const idx_k_state_offsets: []const u64 = blk: {
+            if (!Spec.has_idx_k) break :blk &.{};
+            @setEvalBranchQuota(1_000_000);
+            var n: usize = 0;
+            for (main_layout.model_bound.visits) |entry| {
+                if (entry.visit.layer != null) {
+                    for (entry.visit.block.state) |slot| {
+                        if (std.mem.eql(u8, slot.field, "idx_k")) n += 1;
+                    }
+                }
+            }
+            var out: [n]u64 = undefined;
+            var k: usize = 0;
+            for (main_layout.model_bound.visits) |entry| {
+                if (entry.visit.layer) |l| {
+                    for (entry.visit.block.state) |slot| {
+                        if (std.mem.eql(u8, slot.field, "idx_k")) {
+                            out[k] = main_layout.findStateLoc(l, "idx_k").offset;
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            const frozen = out;
+            break :blk &frozen;
+        };
+
         fn copySlotStateAsync(self: *Self, src_slot: u32, dst_slot: u32) Error!void {
             const stream = self.main_gpu.stream;
-            inline for (main_layout.per_slot_states) |s| {
-                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+            for (main_layout.per_slot_states) |s| {
+                const base = (if (s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
                 try cuda.memory.copyDtoDAsync(
                     base + @as(u64, dst_slot) * s.slot_bytes,
                     base + @as(u64, src_slot) * s.slot_bytes,
@@ -2129,40 +2156,39 @@ pub fn Scheduler(comptime Spec: type) type {
 
         fn clearSlotStateAsync(self: *Self, slot: u32) Error!void {
             const stream = self.main_gpu.stream;
-            inline for (main_layout.per_slot_states) |s| {
-                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+            for (main_layout.per_slot_states) |s| {
+                const base = (if (s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
                 try cuda.memory.memsetD8Async(base + @as(u64, slot) * s.slot_bytes, 0, s.slot_bytes, stream);
             }
         }
 
         fn copySsmStateOnlyAsync(self: *Self, src_slot: u32, dst_slot: u32) Error!void {
             const stream = self.main_gpu.stream;
-            inline for (main_layout.per_slot_states) |s| {
-                if (comptime s.uses_solo_ring) {
-                    const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
-                    try cuda.memory.copyDtoDAsync(
-                        base + @as(u64, dst_slot) * s.slot_bytes,
-                        base + @as(u64, src_slot) * s.slot_bytes,
-                        s.slot_bytes,
-                        stream,
-                    );
-                }
+            for (main_layout.per_slot_states) |s| {
+                if (!s.uses_solo_ring) continue;
+                const base = (if (s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+                try cuda.memory.copyDtoDAsync(
+                    base + @as(u64, dst_slot) * s.slot_bytes,
+                    base + @as(u64, src_slot) * s.slot_bytes,
+                    s.slot_bytes,
+                    stream,
+                );
             }
         }
 
         fn clearKvHotMetaAsync(self: *Self) Error!void {
             if (comptime main_layout.kv_hot_meta_buffers.len == 0) return;
             const stream = self.main_gpu.stream;
-            inline for (main_layout.kv_hot_meta_buffers) |m| {
+            for (main_layout.kv_hot_meta_buffers) |m| {
                 try cuda.memory.memsetD8Async(self.main_gpu.state + m.offset, 0, m.bytes, stream);
             }
         }
 
         fn copyPhysicalPageAsync(self: *Self, src_page: u32, dst_page: u32) Error!void {
             const stream = self.main_gpu.stream;
-            inline for (main_layout.kv_full_buffers) |kv| {
+            for (main_layout.kv_full_buffers) |kv| {
                 const page_bytes: usize = @intCast(@as(u64, page_size) * kv.pos_bytes);
-                const kv_base = (if (comptime kv.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + kv.offset;
+                const kv_base = (if (kv.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + kv.offset;
                 try cuda.memory.copyDtoDAsync(
                     kv_base + @as(u64, dst_page) * page_bytes,
                     kv_base + @as(u64, src_page) * page_bytes,
@@ -2171,34 +2197,28 @@ pub fn Scheduler(comptime Spec: type) type {
                 );
             }
             if (comptime Spec.has_idx_k) {
-                inline for (main_layout.model_bound.visits) |entry| {
-                    if (entry.visit.layer) |l| {
-                        inline for (entry.visit.block.state) |slot| {
-                            if (comptime std.mem.eql(u8, slot.field, "idx_k")) {
-                                const idx_base = self.main_gpu.statePtr(l, "idx_k");
-                                if (comptime idx_i8) {
-                                    try cuda.memory.copyDtoDAsync(
-                                        idx_base + idx_pool_q_offset_bytes + @as(u64, dst_page) * idx_page_q_bytes,
-                                        idx_base + idx_pool_q_offset_bytes + @as(u64, src_page) * idx_page_q_bytes,
-                                        idx_page_q_bytes,
-                                        stream,
-                                    );
-                                    try cuda.memory.copyDtoDAsync(
-                                        idx_base + idx_pool_s_offset_bytes + @as(u64, dst_page) * idx_page_scale_bytes,
-                                        idx_base + idx_pool_s_offset_bytes + @as(u64, src_page) * idx_page_scale_bytes,
-                                        idx_page_scale_bytes,
-                                        stream,
-                                    );
-                                } else {
-                                    try cuda.memory.copyDtoDAsync(
-                                        idx_base + idx_raw_total_bytes + @as(u64, dst_page) * idx_page_f32_bytes,
-                                        idx_base + idx_raw_total_bytes + @as(u64, src_page) * idx_page_f32_bytes,
-                                        idx_page_f32_bytes,
-                                        stream,
-                                    );
-                                }
-                            }
-                        }
+                for (idx_k_state_offsets) |idx_off| {
+                    const idx_base = self.main_gpu.state + idx_off;
+                    if (comptime idx_i8) {
+                        try cuda.memory.copyDtoDAsync(
+                            idx_base + idx_pool_q_offset_bytes + @as(u64, dst_page) * idx_page_q_bytes,
+                            idx_base + idx_pool_q_offset_bytes + @as(u64, src_page) * idx_page_q_bytes,
+                            idx_page_q_bytes,
+                            stream,
+                        );
+                        try cuda.memory.copyDtoDAsync(
+                            idx_base + idx_pool_s_offset_bytes + @as(u64, dst_page) * idx_page_scale_bytes,
+                            idx_base + idx_pool_s_offset_bytes + @as(u64, src_page) * idx_page_scale_bytes,
+                            idx_page_scale_bytes,
+                            stream,
+                        );
+                    } else {
+                        try cuda.memory.copyDtoDAsync(
+                            idx_base + idx_raw_total_bytes + @as(u64, dst_page) * idx_page_f32_bytes,
+                            idx_base + idx_raw_total_bytes + @as(u64, src_page) * idx_page_f32_bytes,
+                            idx_page_f32_bytes,
+                            stream,
+                        );
                     }
                 }
             }
@@ -2209,8 +2229,8 @@ pub fn Scheduler(comptime Spec: type) type {
             errdefer snap.deinit(self.gpa);
 
             const stream = self.main_gpu.stream;
-            inline for (main_layout.per_slot_states, 0..) |s, i| {
-                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+            for (main_layout.per_slot_states, 0..) |s, i| {
+                const base = (if (s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
                 try cuda.memory.copyDtoHAsync(snap.buffers[i], base + @as(u64, slot) * s.slot_bytes, stream);
             }
             if (comptime main_layout.per_slot_states.len > 0) {
@@ -2221,8 +2241,8 @@ pub fn Scheduler(comptime Spec: type) type {
 
         fn restoreSlotSnapshot(self: *Self, slot: u32, snap: *const page_cache.RecurrentSnapshot) Error!void {
             const stream = self.main_gpu.stream;
-            inline for (main_layout.per_slot_states, 0..) |s, i| {
-                const base = (if (comptime s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
+            for (main_layout.per_slot_states, 0..) |s, i| {
+                const base = (if (s.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + s.offset;
                 try cuda.memory.copyHtoDAsync(base + @as(u64, slot) * s.slot_bytes, snap.buffers[i], stream);
             }
             // Synchronize so `snap` host memory can be freed or evicted immediately after restore.

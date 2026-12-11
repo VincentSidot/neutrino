@@ -949,23 +949,59 @@ pub const Qwen4Session = struct {
     const idx_pool_q_bytes: usize = if (idx_i8) main_model.dims.indexer_dim else main_model.dims.indexer_dim * @sizeOf(f32);
     const idx_pool_s_offset: u64 = @as(u64, idx_raw_bytes) + @as(u64, max_pools) * main_model.dims.indexer_dim;
     const n_qsa_backbone: usize = main_model.n_layer / main_model.full_attention_interval;
+    const n_gdn: usize = main_model.n_layer - n_qsa_backbone;
 
     fn recurrentBytes(has_mtp: bool) usize {
-        const n_gdn = main_model.n_layer - n_qsa_backbone;
         return n_gdn * (gdn_conv_bytes + gdn_slot_bytes) +
             ple_conv_bytes +
             n_qsa_backbone * (idx_raw_bytes + kv_sink_bytes) +
             if (has_mtp) (hc_row_bytes + idx_raw_bytes + kv_sink_bytes) else 0;
     }
 
+    const GdnLayerOffs = struct { conv: u64, ssm: u64 };
+    const QsaLayerOffs = struct { idx: u64, sink: u64, kv_off: u64, kv_host: bool, hot_meta: u64 };
+
+    const gdn_layer_offs: [n_gdn]GdnLayerOffs = blk: {
+        @setEvalBranchQuota(1_000_000);
+        var out: [n_gdn]GdnLayerOffs = undefined;
+        var k: usize = 0;
+        for (0..main_model.n_layer) |l| {
+            if (l % main_model.full_attention_interval != main_model.full_attention_interval - 1) {
+                out[k] = .{
+                    .conv = main_layout.findStateLoc(@intCast(l), "ssm_conv").offset,
+                    .ssm = main_layout.findStateLoc(@intCast(l), "ssm_state").offset,
+                };
+                k += 1;
+            }
+        }
+        break :blk out;
+    };
+
+    const qsa_layer_offs: [n_qsa_backbone]QsaLayerOffs = blk: {
+        @setEvalBranchQuota(1_000_000);
+        var out: [n_qsa_backbone]QsaLayerOffs = undefined;
+        var k: usize = 0;
+        for (0..main_model.n_layer) |l| {
+            if (l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
+                const kv_loc = main_layout.findStateLoc(@intCast(l), "kv");
+                out[k] = .{
+                    .idx = main_layout.findStateLoc(@intCast(l), "idx_k").offset,
+                    .sink = if (kv_q4) main_layout.findStateLoc(@intCast(l), "kv_sink").offset else 0,
+                    .kv_off = kv_loc.offset,
+                    .kv_host = kv_loc.is_host,
+                    .hot_meta = if (main_model.limits.kv_hot_blocks > 0) main_layout.findStateLoc(@intCast(l), "kv_hot_meta").offset else 0,
+                };
+                k += 1;
+            }
+        }
+        break :blk out;
+    };
+
     fn clearKvHotMeta(self: *Qwen4Session) Error!void {
         if (comptime main_model.limits.kv_hot_blocks == 0) return;
         const meta_bytes: usize = @as(usize, main_model.limits.kv_hot_blocks / 4) * 14 * @sizeOf(u32);
-        inline for (0..main_model.n_layer) |l| {
-            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
-                const loc = comptime main_layout.findStateLoc(@intCast(l), "kv_hot_meta");
-                try cuda.memory.memsetD8(self.main_gpu.state + loc.offset, 0, meta_bytes);
-            }
+        for (qsa_layer_offs) |q| {
+            try cuda.memory.memsetD8(self.main_gpu.state + q.hot_meta, 0, meta_bytes);
         }
         if (self.mtp_gpu) |*mtp| {
             const loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "kv_hot_meta");
@@ -984,35 +1020,27 @@ pub const Qwen4Session = struct {
         const active_slot: usize = (total_len - 1) % max_rows;
         var off: usize = 0;
 
-        inline for (0..main_model.n_layer) |l| {
-            if (comptime l % main_model.full_attention_interval != main_model.full_attention_interval - 1) {
-                const conv_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_conv");
-                try cuda.memory.copyDtoH(buf[off..][0..gdn_conv_bytes], self.main_gpu.state + conv_loc.offset);
-                off += gdn_conv_bytes;
+        for (gdn_layer_offs) |g| {
+            try cuda.memory.copyDtoH(buf[off..][0..gdn_conv_bytes], self.main_gpu.state + g.conv);
+            off += gdn_conv_bytes;
 
-                const ssm_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_state");
-                try cuda.memory.copyDtoH(
-                    buf[off..][0..gdn_slot_bytes],
-                    self.main_gpu.state + ssm_loc.offset + @as(u64, active_slot) * gdn_slot_bytes,
-                );
-                off += gdn_slot_bytes;
-            }
+            try cuda.memory.copyDtoH(
+                buf[off..][0..gdn_slot_bytes],
+                self.main_gpu.state + g.ssm + @as(u64, active_slot) * gdn_slot_bytes,
+            );
+            off += gdn_slot_bytes;
         }
         {
             const ple_loc = comptime main_layout.findStateLoc(main_model.ple_layer, "ple_conv");
             try cuda.memory.copyDtoH(buf[off..][0..ple_conv_bytes], self.main_gpu.state + ple_loc.offset);
             off += ple_conv_bytes;
         }
-        inline for (0..main_model.n_layer) |l| {
-            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
-                const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
-                try cuda.memory.copyDtoH(buf[off..][0..idx_raw_bytes], self.main_gpu.state + idx_loc.offset);
-                off += idx_raw_bytes;
-                if (comptime kv_q4) {
-                    const sink_loc = comptime main_layout.findStateLoc(@intCast(l), "kv_sink");
-                    try cuda.memory.copyDtoH(buf[off..][0..kv_sink_bytes], self.main_gpu.state + sink_loc.offset);
-                    off += kv_sink_bytes;
-                }
+        for (qsa_layer_offs) |q| {
+            try cuda.memory.copyDtoH(buf[off..][0..idx_raw_bytes], self.main_gpu.state + q.idx);
+            off += idx_raw_bytes;
+            if (comptime kv_q4) {
+                try cuda.memory.copyDtoH(buf[off..][0..kv_sink_bytes], self.main_gpu.state + q.sink);
+                off += kv_sink_bytes;
             }
         }
         if (self.mtp_gpu) |*mtp| {
@@ -1038,35 +1066,27 @@ pub const Qwen4Session = struct {
         const active_slot: usize = (total_len - 1) % max_rows;
         var off: usize = 0;
 
-        inline for (0..main_model.n_layer) |l| {
-            if (comptime l % main_model.full_attention_interval != main_model.full_attention_interval - 1) {
-                const conv_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_conv");
-                try cuda.memory.copyHtoD(self.main_gpu.state + conv_loc.offset, buf[off..][0..gdn_conv_bytes]);
-                off += gdn_conv_bytes;
+        for (gdn_layer_offs) |g| {
+            try cuda.memory.copyHtoD(self.main_gpu.state + g.conv, buf[off..][0..gdn_conv_bytes]);
+            off += gdn_conv_bytes;
 
-                const ssm_loc = comptime main_layout.findStateLoc(@intCast(l), "ssm_state");
-                try cuda.memory.copyHtoD(
-                    self.main_gpu.state + ssm_loc.offset + @as(u64, active_slot) * gdn_slot_bytes,
-                    buf[off..][0..gdn_slot_bytes],
-                );
-                off += gdn_slot_bytes;
-            }
+            try cuda.memory.copyHtoD(
+                self.main_gpu.state + g.ssm + @as(u64, active_slot) * gdn_slot_bytes,
+                buf[off..][0..gdn_slot_bytes],
+            );
+            off += gdn_slot_bytes;
         }
         {
             const ple_loc = comptime main_layout.findStateLoc(main_model.ple_layer, "ple_conv");
             try cuda.memory.copyHtoD(self.main_gpu.state + ple_loc.offset, buf[off..][0..ple_conv_bytes]);
             off += ple_conv_bytes;
         }
-        inline for (0..main_model.n_layer) |l| {
-            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
-                const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
-                try cuda.memory.copyHtoD(self.main_gpu.state + idx_loc.offset, buf[off..][0..idx_raw_bytes]);
-                off += idx_raw_bytes;
-                if (comptime kv_q4) {
-                    const sink_loc = comptime main_layout.findStateLoc(@intCast(l), "kv_sink");
-                    try cuda.memory.copyHtoD(self.main_gpu.state + sink_loc.offset, buf[off..][0..kv_sink_bytes]);
-                    off += kv_sink_bytes;
-                }
+        for (qsa_layer_offs) |q| {
+            try cuda.memory.copyHtoD(self.main_gpu.state + q.idx, buf[off..][0..idx_raw_bytes]);
+            off += idx_raw_bytes;
+            if (comptime kv_q4) {
+                try cuda.memory.copyHtoD(self.main_gpu.state + q.sink, buf[off..][0..kv_sink_bytes]);
+                off += kv_sink_bytes;
             }
         }
         if (self.mtp_gpu) |*mtp| {
@@ -1164,16 +1184,10 @@ pub const Qwen4Session = struct {
             self.gpa.free(layers);
         }
 
-        comptime var qi: usize = 0;
-        inline for (0..main_model.n_layer) |l| {
-            if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
-                const kv_loc = comptime main_layout.findStateLoc(@intCast(l), "kv");
-                const kv_base = (if (comptime kv_loc.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + kv_loc.offset;
-                const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
-                const idx_base = self.main_gpu.state + idx_loc.offset;
-                layers[qi] = try captureLayerDeltaOne(self.gpa, kv_base, idx_base, kv_start, tokens.len);
-                qi += 1;
-            }
+        for (qsa_layer_offs, 0..) |q, qi| {
+            const kv_base = (if (q.kv_host) self.main_gpu.host_state_dev else self.main_gpu.state) + q.kv_off;
+            const idx_base = self.main_gpu.state + q.idx;
+            layers[qi] = try captureLayerDeltaOne(self.gpa, kv_base, idx_base, kv_start, tokens.len);
         }
         if (self.mtp_gpu) |*mtp| {
             const kv_loc = comptime mtp_layout.findStateLoc(mtp_model.mtp_layer, "kv");
@@ -1197,16 +1211,10 @@ pub const Qwen4Session = struct {
         defer self.gpa.free(chain);
 
         for (chain) |ckpt| {
-            comptime var qi: usize = 0;
-            inline for (0..main_model.n_layer) |l| {
-                if (comptime l % main_model.full_attention_interval == main_model.full_attention_interval - 1) {
-                    const kv_loc = comptime main_layout.findStateLoc(@intCast(l), "kv");
-                    const kv_base = (if (comptime kv_loc.is_host) self.main_gpu.host_state_dev else self.main_gpu.state) + kv_loc.offset;
-                    const idx_loc = comptime main_layout.findStateLoc(@intCast(l), "idx_k");
-                    const idx_base = self.main_gpu.state + idx_loc.offset;
-                    try restoreLayerDeltaOne(kv_base, idx_base, ckpt.kv_start, &ckpt.layers[qi]);
-                    qi += 1;
-                }
+            for (qsa_layer_offs, 0..) |q, qi| {
+                const kv_base = (if (q.kv_host) self.main_gpu.host_state_dev else self.main_gpu.state) + q.kv_off;
+                const idx_base = self.main_gpu.state + q.idx;
+                try restoreLayerDeltaOne(kv_base, idx_base, ckpt.kv_start, &ckpt.layers[qi]);
             }
             if (self.mtp_gpu) |*mtp| {
                 if (ckpt.layers.len > n_qsa_backbone) {

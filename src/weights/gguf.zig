@@ -611,7 +611,7 @@ const Parser = struct {
         const order = try gpa.alloc(usize, tensors.len);
         defer gpa.free(order);
         for (order, 0..) |*slot, index| slot.* = index;
-        std.mem.sort(usize, order, tensors, struct {
+        std.sort.heap(usize, order, tensors, struct {
             fn lessThan(list: []const model.profile.Tensor, lhs: usize, rhs: usize) bool {
                 return list[lhs].offset < list[rhs].offset;
             }

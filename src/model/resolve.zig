@@ -92,6 +92,35 @@ pub const Bound = struct {
     elastic_placements: []const Placed = &.{},
     /// Size of the weights arena.
     arena_bytes: u64,
+    /// Per-profile-tensor arena offset (`std.math.maxInt(u64)` if unused, `-1` if shared),
+    /// paired with `name_order` for O(log N) comptime lookup (`#64`).
+    arena_of: []const u64 = &.{},
+    /// Profile tensor indices sorted by `name` for O(log N) binary search (`#64`).
+    name_order: []const u32 = &.{},
+
+    /// O(log N) comptime lookup of a placed (or elastic) tensor's arena offset.
+    pub fn findPlacedOffset(comptime self: Bound, comptime want: profile.Tensor) u64 {
+        var low: usize = 0;
+        var high: usize = self.name_order.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const pos = self.name_order[mid];
+            const have = self.prof.tensors[pos];
+            switch (std.mem.order(u8, have.name, want.name)) {
+                .eq => {
+                    const off = self.arena_of[pos];
+                    if (off >= std.math.maxInt(u64) - 1) @compileError("shared tensor '" ++ want.name ++ "' is not placed in parent layout");
+                    if (have.format != want.format or !std.mem.eql(u64, have.shape, want.shape)) {
+                        @compileError("shared tensor '" ++ want.name ++ "' format or shape differs from parent layout");
+                    }
+                    return off;
+                },
+                .lt => low = mid + 1,
+                .gt => high = mid,
+            }
+        }
+        @compileError("shared tensor '" ++ want.name ++ "' is not placed in parent layout");
+    }
 };
 
 /// Outcome of `check`.
@@ -140,14 +169,18 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
         const shared_mark = std.math.maxInt(u64) - 1;
         var arena_of: [prof.tensors.len]u64 = @splat(unplaced);
         var arena_bytes: u64 = 0;
-        var placements: []const Placed = &.{};
-        var elastic_placements: []const Placed = &.{};
-        var bound: []const BoundVisit = &.{};
-        var variants: []const BoundVisit = &.{};
+        var placements_buf: [prof.tensors.len]Placed = undefined;
+        var n_placements: usize = 0;
+        var elastic_buf: [prof.tensors.len]Placed = undefined;
+        var n_elastic: usize = 0;
+        const flat = schedule.flatten(model);
+        var bound_buf: [flat.len]BoundVisit = undefined;
+        var variants_buf: [flat.len]BoundVisit = undefined;
+        var n_variants: usize = 0;
 
-        for (schedule.flatten(model), 0..) |visit, visit_idx| {
-            var tensors: []const BoundTensor = &.{};
-            for (visit.block.tensors) |slot| {
+        for (flat, 0..) |visit, visit_idx| {
+            var tensors_buf: [visit.block.tensors.len]BoundTensor = undefined;
+            for (visit.block.tensors, 0..) |slot, t_idx| {
                 const name = desc.expandName(slot.name, visit.layer);
                 // Only formatted on the error paths: formatting at comptime is slow.
                 const where: Where = .{ .name = name, .kind = visit.block.kind, .field = slot.field, .visit = visit_idx };
@@ -173,15 +206,17 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                         // Reserve only the `u64[n_experts]` device pointer table in `gpu.weights`.
                         const ptr_table_bytes = tensor.shape[2] * @sizeOf(u64);
                         arena_bytes = std.mem.alignForward(u64, arena_bytes + ptr_table_bytes, arena_align);
-                        elastic_placements = elastic_placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
+                        elastic_buf[n_elastic] = .{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) };
+                        n_elastic += 1;
                     } else {
                         arena_bytes = std.mem.alignForward(u64, arena_bytes + deviceBytes(tensor), arena_align);
-                        placements = placements ++ [_]Placed{.{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) }};
+                        placements_buf[n_placements] = .{ .tensor = tensor, .arena_offset = arena_of[pos], .device_bytes = deviceBytes(tensor) };
+                        n_placements += 1;
                     }
                 }
 
-                var companions: []const ?Placed = &.{};
-                for (slot.companions) |comp| {
+                var companions_buf: [slot.companions.len]?Placed = undefined;
+                for (slot.companions, 0..) |comp, c_idx| {
                     const comp_name = desc.expandName(comp.name, visit.layer);
                     const needed = std.mem.findScalar(quant.Format, comp.required_for, tensor.format) != null;
                     const found = index.find(prof, comp_name);
@@ -191,38 +226,44 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
                         if (arena_of[comp_pos] == unplaced) {
                             arena_of[comp_pos] = arena_bytes;
                             arena_bytes = std.mem.alignForward(u64, arena_bytes + deviceBytes(have), arena_align);
-                            placements = placements ++ [_]Placed{.{ .tensor = have, .arena_offset = arena_of[comp_pos], .device_bytes = deviceBytes(have) }};
+                            placements_buf[n_placements] = .{ .tensor = have, .arena_offset = arena_of[comp_pos], .device_bytes = deviceBytes(have) };
+                            n_placements += 1;
                         }
                         if (have.format != comp.format or !std.mem.eql(u64, have.shape, comp.shape)) {
                             return fail(.companion_mismatch, "companion '{s}' is {s} {any}, expected {s} {any}", .{ comp_name, @tagName(have.format), have.shape, @tagName(comp.format), comp.shape });
                         }
-                        companions = companions ++ [_]?Placed{.{ .tensor = have, .arena_offset = arena_of[comp_pos], .device_bytes = deviceBytes(have) }};
+                        companions_buf[c_idx] = .{ .tensor = have, .arena_offset = arena_of[comp_pos], .device_bytes = deviceBytes(have) };
                     } else {
                         // A scale nobody applies is the #32704 bug seen from the other side.
                         if (found != null) return fail(.unexpected_companion, "file has companion '{s}' but tensor {s} is {s}, which does not use it", .{ comp_name, where.text(), @tagName(tensor.format) });
-                        companions = companions ++ [_]?Placed{null};
+                        companions_buf[c_idx] = null;
                     }
                 }
-                tensors = tensors ++ [_]BoundTensor{.{
+                const frozen_companions = companions_buf;
+                tensors_buf[t_idx] = .{
                     .slot = slot,
                     .tensor = tensor,
                     .arena_offset = if (is_shared) 0 else arena_of[pos],
                     .device_bytes = deviceBytes(tensor),
                     .shared = is_shared,
-                    .companions = companions,
-                }};
+                    .companions = &frozen_companions,
+                };
             }
+            const frozen_tensors = tensors_buf;
 
-            var variant: u32 = variants.len;
-            for (variants, 0..) |other, other_idx| {
-                if (sameVariant(other, visit, tensors)) {
+            var variant: u32 = n_variants;
+            for (variants_buf[0..n_variants], 0..) |other, other_idx| {
+                if (sameVariant(other, visit, &frozen_tensors)) {
                     variant = other_idx;
                     break;
                 }
             }
-            const entry: BoundVisit = .{ .visit = visit, .tensors = tensors, .variant = variant };
-            if (variant == variants.len) variants = variants ++ [_]BoundVisit{entry};
-            bound = bound ++ [_]BoundVisit{entry};
+            const entry: BoundVisit = .{ .visit = visit, .tensors = &frozen_tensors, .variant = variant };
+            if (variant == n_variants) {
+                variants_buf[n_variants] = entry;
+                n_variants += 1;
+            }
+            bound_buf[visit_idx] = entry;
         }
 
         var weight_bytes: u64 = 0;
@@ -238,15 +279,21 @@ pub fn check(comptime model: desc.Desc, comptime prof: profile.Profile, comptime
             if (!ignored) return fail(.unused_tensor, "file tensor '{s}' is not consumed by any block", .{tensor.name});
         }
 
+        const frozen_bound = bound_buf;
+        const frozen_placements = placements_buf[0..n_placements].*;
+        const frozen_elastic = elastic_buf[0..n_elastic].*;
+        const frozen_arena_of = arena_of;
         return .{ .bound = .{
             .model = model,
             .prof = prof,
-            .visits = bound,
-            .variant_count = variants.len,
+            .visits = &frozen_bound,
+            .variant_count = n_variants,
             .weight_bytes = weight_bytes,
-            .placements = placements,
-            .elastic_placements = elastic_placements,
+            .placements = &frozen_placements,
+            .elastic_placements = &frozen_elastic,
             .arena_bytes = arena_bytes,
+            .arena_of = &frozen_arena_of,
+            .name_order = index.order,
         } };
     }
 }
@@ -282,7 +329,7 @@ const Index = struct {
     fn init(comptime prof: profile.Profile) Index {
         var order: [prof.tensors.len]u32 = undefined;
         for (&order, 0..) |*slot, pos| slot.* = pos;
-        std.mem.sort(u32, &order, prof, struct {
+        std.sort.heap(u32, &order, prof, struct {
             fn lessThan(ctx: profile.Profile, lhs: u32, rhs: u32) bool {
                 return std.mem.order(u8, ctx.tensors[lhs].name, ctx.tensors[rhs].name) == .lt;
             }

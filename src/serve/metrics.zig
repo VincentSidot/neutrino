@@ -151,9 +151,9 @@ pub const MetricsStore = struct {
                 n_pre += 1;
             }
         }
-        std.mem.sort(f64, ttfts[0..n_ttft], {}, std.sort.asc(f64));
-        std.mem.sort(f64, dec_tps[0..n_dec], {}, std.sort.asc(f64));
-        std.mem.sort(f64, pre_tps[0..n_pre], {}, std.sort.asc(f64));
+        std.sort.heap(f64, ttfts[0..n_ttft], {}, std.sort.asc(f64));
+        std.sort.heap(f64, dec_tps[0..n_dec], {}, std.sort.asc(f64));
+        std.sort.heap(f64, pre_tps[0..n_pre], {}, std.sort.asc(f64));
 
         const avg_ttft = if (n_ttft > 0) sum_ttft / @as(f64, @floatFromInt(n_ttft)) else 0.0;
         const p50_ttft = percentile(ttfts[0..n_ttft], 0.50);

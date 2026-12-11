@@ -212,7 +212,7 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
     }
 
     // Sort descending by logit (lowest ID breaks ties).
-    std.mem.sort(Candidate, buf[0..count], {}, struct {
+    std.sort.heap(Candidate, buf[0..count], {}, struct {
         fn lessThan(_: void, lhs: Candidate, rhs: Candidate) bool {
             if (lhs.logit != rhs.logit) return lhs.logit > rhs.logit;
             return lhs.id < rhs.id;

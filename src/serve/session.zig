@@ -13,6 +13,7 @@ const weights = @import("weights");
 const models = @import("models");
 const tokenizer = @import("tokenizer");
 const sampler = @import("sampler.zig");
+const page_cache = @import("page_cache.zig");
 const prefix_cache = @import("prefix_cache.zig");
 
 const Allocator = std.mem.Allocator;
@@ -108,6 +109,10 @@ pub const GenerateOptions = struct {
     prompt_lookup_n: u32 = 4,
     /// Optional UTF-8 stop sequences applied to the `.content` channel.
     stop_sequences: []const []const u8 = &.{},
+    /// L2/L3 prefix cache persistence & eviction policy (`#69`: `.normal`, `.ephemeral`, `.pin`).
+    cache_policy: page_cache.CachePolicy = .normal,
+    /// Optional owner namespace hash (`0` = default) for `/v1/cache/*` lifecycle control (`#69`).
+    cache_namespace_hash: u64 = 0,
 };
 
 /// Timing and acceptance statistics returned after `generate`.

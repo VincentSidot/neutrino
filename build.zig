@@ -390,6 +390,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "tokenizer", .module = tokenizer_mod },
             .{ .name = "vision", .module = vision_mod },
+            .{ .name = "quant", .module = quant.module(b, &cache) },
             .{ .name = "runtime", .module = runtime.module(b, &cache) },
             .{ .name = "models", .module = models.module(b, &cache) },
         },

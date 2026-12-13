@@ -1,7 +1,7 @@
 ---
 id: 68
 title: L3 Disk Cold Store (Merkle CoW blocks, async flush, lazy NVMe reload)
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot13-tau-engine
@@ -31,6 +31,8 @@ Persistent L3 NVMe cold store for `neutrino-serve` so large contexts (e.g. 440k 
 
 - 2026-12-11 created (OPEN)
 - 2026-12-11 implemented `src/serve/disk_cache.zig` core module and 5 unit tests (`zig build test` green); scheduler & CLI wiring next.
+- 2026-12-13 note: Verified live on RTX 3090 (full-1m --auto-vram --kv-disk-dir /tmp/neutrino_test_l3 --kv-disk-max-gib 4, peak VRAM 21,905 MiB, 64.4 C, 1950 MHz): 22,195-tok cold prefill ttft=7,589.7 ms (2,924.4 tok/s, exact NIAH NEUTRINO-L3-7419-OMEGA) wrote 21 blocks + 2 snaps (277.7 MiB). After full server restart, L3 NVMe restored 21,504 tokens (207.9 MiB) in 72.5 ms (~300k tok/s), ttft=475.9 ms (15.9x speedup), exact NIAH, and auto-promoted to L2 RAM (Turn 3 ttft=109.0 ms). tools/check.py --model qwen4 all checks pass.
+- 2026-12-13 OPEN -> CLOSED
 
 ## Attachments
 

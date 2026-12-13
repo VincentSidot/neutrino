@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const cuda = @import("cuda");
+const quant = @import("quant");
 const runtime = @import("runtime");
 const engine = @import("engine");
 const weights = @import("weights");
@@ -29,6 +30,7 @@ const vision = @import("vision");
 const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
+const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const session = @import("session.zig");
 
@@ -50,7 +52,7 @@ pub const Error = error{
     EmptyMerge,
     VisionNotConfigured,
     ImageCountMismatch,
-} || elastic_moe.Error || session.Error || vision.encoder.Error;
+} || disk_cache.Error || elastic_moe.Error || session.Error || vision.encoder.Error;
 
 /// One encoded image spliced into a prompt token stream (`#67`).
 pub const PromptImage = struct {
@@ -156,6 +158,10 @@ pub const Config = struct {
     mmproj_path: ?[]const u8 = null,
     /// Compiled NVPTX/CUBIN vision kernel image (required when `mmproj_path != null`).
     vision_kernel_image: ?[:0]const u8 = null,
+    /// Optional directory path for the L3 Merkle CoW disk cold store (`#68`, `null` disables).
+    kv_disk_dir: ?[]const u8 = null,
+    /// Maximum L3 disk cache size in bytes when `kv_disk_dir != null` (default `24 GiB`).
+    kv_disk_max_bytes: u64 = 24 * (1 << 30),
 };
 
 /// Opaque unique identifier assigned to each submitted request.
@@ -190,6 +196,26 @@ pub const PoolStats = struct {
     max_slots: u32,
     vram_used_mib: u64,
     vram_total_mib: u64,
+};
+
+/// Combined L2 (host-RAM `RadixPageCache`) + L3 (NVMe `DiskCache`) telemetry (`#68`, `#69`).
+pub const CacheStats = struct {
+    radix: page_cache.RadixStats,
+    disk: disk_cache.Stats,
+};
+
+/// Pages and bytes reclaimed across L2 + L3 by `evictCacheNamespace` (`#69`).
+pub const CacheEvictResult = struct {
+    ram_pages_freed: u32 = 0,
+    ram_checkpoints_freed: u32 = 0,
+    ram_bytes_freed: usize = 0,
+    disk_bytes_freed: u64 = 0,
+};
+
+/// Nodes and disk blocks updated across L2 + L3 by `pinCacheNamespace` (`#69`).
+pub const CachePinResult = struct {
+    ram_nodes_updated: u32 = 0,
+    disk_blocks_updated: u32 = 0,
 };
 
 /// Work completed during a single `ContinuousScheduler.step()` iteration.
@@ -265,6 +291,10 @@ const Request = struct {
     uploaded_pages: usize = 0,
     /// Deepest page-aligned position already inserted into `RadixPageCache` by this request.
     last_checkpoint_pos: usize = 0,
+    /// Number of complete `1,024`-token L3 Merkle segments already persisted for this request (`#68`).
+    last_disk_seg: usize = 0,
+    /// Deepest L3 segment index where a `.nsnp` snapshot was persisted for this request (`#68`).
+    last_disk_snap_seg: usize = 0,
     /// Host-RAM recurrent snapshot held while `status == .swapped`.
     swapped_snap: ?page_cache.RecurrentSnapshot = null,
     /// Optional persistent session (`#28`) that owns this request's lineage.
@@ -464,6 +494,10 @@ pub fn Scheduler(comptime Spec: type) type {
         catchup_graphs: [max_rows]?cuda.GraphExec,
         pool: page_cache.PagePool,
         radix: page_cache.RadixPageCache,
+        /// Optional L3 NVMe Merkle CoW cold store (`--kv-disk-dir`, `#68`).
+        disk_cache_store: ?*disk_cache.DiskCache = null,
+        disk_schema_fp: u64 = 0,
+        disk_seg_hashes_scratch: []u64,
         prefill_chunk: u32,
         vram_used_mib: u64,
         vram_total_mib: u64,
@@ -614,6 +648,32 @@ pub fn Scheduler(comptime Spec: type) type {
             var radix = try page_cache.RadixPageCache.init(gpa, config.radix_checkpoint_bytes);
             errdefer radix.deinit(&pool);
 
+            const max_disk_segs = @max(@as(usize, 1), main_layout.max_pages / disk_cache.segment_pages);
+            const disk_seg_hashes_scratch = try gpa.alloc(u64, max_disk_segs);
+            errdefer gpa.free(disk_seg_hashes_scratch);
+
+            const disk_schema_fp = disk_cache.computeSchemaFingerprint(
+                header.sha256_hex,
+                @backingInt(main_model.limits.kv_format),
+                quant.act.bits,
+                kv_page_total_bytes,
+                idx_page_total_bytes,
+                disk_snap_bytes,
+            );
+            var disk_store: ?*disk_cache.DiskCache = null;
+            errdefer if (disk_store) |dc| dc.deinit();
+            if (config.kv_disk_dir) |dir_path| {
+                if (config.kv_disk_max_bytes > 0 and disk_seg_bytes > 0) {
+                    disk_store = try disk_cache.DiskCache.open(
+                        gpa,
+                        io,
+                        dir_path,
+                        disk_schema_fp,
+                        config.kv_disk_max_bytes,
+                    );
+                }
+            }
+
             const batch_cap = @max(max_rows, prefill_rows);
             const ple_batch = if (comptime Spec.has_ple) try gpa.alloc(f32, batch_cap * ple_dim) else @as(void, {});
             errdefer if (comptime Spec.has_ple) gpa.free(ple_batch);
@@ -719,6 +779,9 @@ pub fn Scheduler(comptime Spec: type) type {
                 .catchup_graphs = catchup_graphs,
                 .pool = pool,
                 .radix = radix,
+                .disk_cache_store = disk_store,
+                .disk_schema_fp = disk_schema_fp,
+                .disk_seg_hashes_scratch = disk_seg_hashes_scratch,
                 .prefill_chunk = clamped_chunk,
                 .vram_used_mib = mem_info.used() / (1 << 20),
                 .vram_total_mib = mem_info.total / (1 << 20),
@@ -741,6 +804,8 @@ pub fn Scheduler(comptime Spec: type) type {
             for (self.sessions.items) |*sess| sess.deinit(self.gpa, &self.pool);
             self.sessions.deinit(self.gpa);
             self.radix.deinit(&self.pool);
+            if (self.disk_cache_store) |dc| dc.deinit();
+            self.gpa.free(self.disk_seg_hashes_scratch);
             self.pool.deinit(self.gpa);
             self.delta_buf.deinit(self.gpa);
             for (self.vision_cache.items) |*c| self.gpa.free(c.embd);
@@ -1212,6 +1277,39 @@ pub fn Scheduler(comptime Spec: type) type {
                 if (self.elastic_pool) |*ep| return ep.stats();
             }
             return null;
+        }
+
+        /// Returns combined L2 (`RadixPageCache`) and L3 (`DiskCache`) telemetry (`#68`, `#69`).
+        pub fn cacheStats(self: *const Self) CacheStats {
+            return .{
+                .radix = self.radix.stats(),
+                .disk = if (self.disk_cache_store) |dc| dc.stats() else .{},
+            };
+        }
+
+        /// Immediately purges all unshared cached prefixes belonging to `ns_hash` across
+        /// both L2 host RAM (`RadixPageCache`) and L3 NVMe (`DiskCache`) (`#69`).
+        /// Shared ancestor blocks used by other namespaces remain intact (CoW safe).
+        pub fn evictCacheNamespace(self: *Self, ns_hash: u64) CacheEvictResult {
+            const ram = self.radix.evictNamespace(&self.pool, ns_hash);
+            const disk_bytes: u64 = if (self.disk_cache_store) |dc| dc.evictNamespace(ns_hash) else 0;
+            return .{
+                .ram_pages_freed = ram.pages_freed,
+                .ram_checkpoints_freed = ram.checkpoints_freed,
+                .ram_bytes_freed = ram.checkpoint_bytes_freed,
+                .disk_bytes_freed = disk_bytes,
+            };
+        }
+
+        /// Marks or clears `pinned` on all cached prefixes belonging to `ns_hash` across
+        /// both L2 host RAM and L3 NVMe (`#69`).
+        pub fn pinCacheNamespace(self: *Self, ns_hash: u64, pinned: bool) CachePinResult {
+            const ram_n = self.radix.pinNamespace(ns_hash, pinned);
+            const disk_n: u32 = if (self.disk_cache_store) |dc| dc.pinNamespace(ns_hash, pinned) else 0;
+            return .{
+                .ram_nodes_updated = ram_n,
+                .disk_blocks_updated = disk_n,
+            };
         }
 
         /// Runs `step()` in a loop until all submitted requests finish or are cancelled.
@@ -1831,23 +1929,33 @@ pub fn Scheduler(comptime Spec: type) type {
                     req.uploaded_pages = 0;
                 }
 
-                const match = self.radix.matchPrefix(req.cacheKeySlice(req.prompt_len), self.match_pages_scratch);
-                if (match.matched_pages > 0 and match.snapshot != null) {
-                    try req.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
-                    for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
-                        self.pool.retain(phys_p);
-                        req.pages.appendAssumeCapacity(phys_p);
+                const ram_match = self.radix.matchPrefix(req.cacheKeySlice(req.prompt_len), self.match_pages_scratch);
+                var restored_from_disk = false;
+                if (self.disk_cache_store != null) {
+                    const max_disk_tok = ((req.prompt_len - 1) / disk_cache.segment_tokens) * disk_cache.segment_tokens;
+                    if (max_disk_tok > ram_match.matched_tokens) {
+                        restored_from_disk = try self.tryRestoreFromDisk(req, slot, ram_match.matched_tokens);
                     }
-                    try self.uploadPageTable(slot, 0, req.pages.items);
-                    req.uploaded_pages = req.pages.items.len;
-                    try self.restoreSlotSnapshot(slot, match.snapshot.?);
-                    req.pos = match.matched_tokens;
-                    req.last_checkpoint_pos = match.matched_tokens;
-                    req.stats.cached_tokens = @intCast(match.matched_tokens);
-                } else {
-                    try self.clearSlotStateAsync(slot);
-                    req.pos = 0;
-                    req.last_checkpoint_pos = 0;
+                }
+                if (!restored_from_disk) {
+                    const match = self.radix.matchPrefix(req.cacheKeySlice(req.prompt_len), self.match_pages_scratch);
+                    if (match.matched_pages > 0 and match.snapshot != null) {
+                        try req.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
+                        for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
+                            self.pool.retain(phys_p);
+                            req.pages.appendAssumeCapacity(phys_p);
+                        }
+                        try self.uploadPageTable(slot, 0, req.pages.items);
+                        req.uploaded_pages = req.pages.items.len;
+                        try self.restoreSlotSnapshot(slot, match.snapshot.?);
+                        req.pos = match.matched_tokens;
+                        req.last_checkpoint_pos = match.matched_tokens;
+                        req.stats.cached_tokens = @intCast(match.matched_tokens);
+                    } else {
+                        try self.clearSlotStateAsync(slot);
+                        req.pos = 0;
+                        req.last_checkpoint_pos = 0;
+                    }
                 }
 
                 if (req.pos < req.prompt_len - 1) {
@@ -1934,10 +2042,15 @@ pub fn Scheduler(comptime Spec: type) type {
             const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
             var chunk = @min(max_c, remaining);
 
-            // Land cleanly on the prompt's deepest 64-token page boundary so we can
-            // insert an exact RecurrentSnapshot into RadixPageCache for sibling clients.
+            // Land cleanly on the prompt's deepest 1,024-token L3 segment boundary (when
+            // L3 disk cache is active) and deepest 64-token L2 page boundary so we can
+            // persist exact RecurrentSnapshots for sibling clients and server restarts.
             const deepest_page_tok = (prefill_end / page_size) * page_size;
-            if (deepest_page_tok > req.pos and req.pos + chunk > deepest_page_tok) {
+            const deepest_seg_tok = (prefill_end / disk_cache.segment_tokens) * disk_cache.segment_tokens;
+            const persist_disk = (self.disk_cache_store != null) and (req.opts.cache_policy != .ephemeral);
+            if (persist_disk and deepest_seg_tok > req.pos and req.pos + chunk > deepest_seg_tok) {
+                chunk = deepest_seg_tok - req.pos;
+            } else if (deepest_page_tok > req.pos and req.pos + chunk > deepest_page_tok) {
                 chunk = deepest_page_tok - req.pos;
             }
             if (self.prefill_gpu != null) chunk = prefill_ladder.snap(chunk);
@@ -2026,7 +2139,9 @@ pub fn Scheduler(comptime Spec: type) type {
                     if (next_pos < prefill_end) {
                         const next_rem = prefill_end - next_pos;
                         var next_chunk = @min(max_c, next_rem);
-                        if (deepest_page_tok > next_pos and next_pos + next_chunk > deepest_page_tok) {
+                        if (persist_disk and deepest_seg_tok > next_pos and next_pos + next_chunk > deepest_seg_tok) {
+                            next_chunk = deepest_seg_tok - next_pos;
+                        } else if (deepest_page_tok > next_pos and next_pos + next_chunk > deepest_page_tok) {
                             next_chunk = deepest_page_tok - next_pos;
                         }
                         next_chunk = prefill_ladder.snap(next_chunk);
@@ -2058,19 +2173,42 @@ pub fn Scheduler(comptime Spec: type) type {
 
             req.pos += chunk;
 
-            // Checkpoint full 64-token pages into RadixPageCache at the prompt's deepest page
-            // boundary (or every 4096 tokens during very long prefills). Multimodal prompts use
-            // content-hashed virtual keys (`req.cacheKeySlice`) so distinct images never alias.
-            if (self.radix.max_checkpoint_bytes > 0 and
-                req.pos >= page_size and
-                (req.pos % page_size) == 0 and
-                req.pos > req.last_checkpoint_pos and
-                (req.pos == deepest_page_tok or req.pos - req.last_checkpoint_pos >= 4096))
-            {
-                const snap = try self.saveSlotSnapshot(slot);
-                const n_pages = req.pos / page_size;
-                try self.radix.insertChain(&self.pool, req.cacheKeySlice(req.pos), req.pages.items[0..n_pages], snap);
-                req.last_checkpoint_pos = req.pos;
+            // Checkpoint full 64-token pages into L2 RadixPageCache and full 1,024-token
+            // Merkle segments into L3 DiskCache (`#68`, `#69`). Ephemeral requests skip
+            // all cache writes while still enjoying read hits.
+            if (req.opts.cache_policy != .ephemeral) {
+                const want_l2_ckpt = self.radix.max_checkpoint_bytes > 0 and
+                    req.pos >= page_size and
+                    (req.pos % page_size) == 0 and
+                    req.pos > req.last_checkpoint_pos and
+                    (req.pos == deepest_page_tok or req.pos - req.last_checkpoint_pos >= 4096);
+                const cur_segs = req.pos / disk_cache.segment_tokens;
+                const at_seg_boundary = req.pos >= disk_cache.segment_tokens and (req.pos % disk_cache.segment_tokens) == 0;
+                const want_l3_snap = persist_disk and at_seg_boundary and
+                    (req.pos == deepest_seg_tok or cur_segs >= req.last_disk_snap_seg + 16);
+
+                if (want_l2_ckpt or want_l3_snap) {
+                    var snap = try self.saveSlotSnapshot(slot);
+                    if (persist_disk and cur_segs > 0) {
+                        try self.persistPrefixToDisk(req, req.pos, if (want_l3_snap) &snap else null, req.pos == deepest_seg_tok);
+                    }
+                    if (want_l2_ckpt) {
+                        const n_pages = req.pos / page_size;
+                        try self.radix.insertChainWithMeta(
+                            &self.pool,
+                            req.cacheKeySlice(req.pos),
+                            req.pages.items[0..n_pages],
+                            snap,
+                            req.opts.cache_namespace_hash,
+                            req.opts.cache_policy == .pin,
+                        );
+                        req.last_checkpoint_pos = req.pos;
+                    } else {
+                        snap.deinit(self.gpa);
+                    }
+                } else if (persist_disk and cur_segs > req.last_disk_seg) {
+                    try self.persistPrefixToDisk(req, req.pos, null, false);
+                }
             }
 
             if (req.pos == prefill_end) {
@@ -2568,16 +2706,40 @@ pub fn Scheduler(comptime Spec: type) type {
 
             if (req.slot) |slot| {
                 const n_pages = req.pos / page_size;
-                if (self.radix.max_checkpoint_bytes > 0 and
-                    req.pos >= page_size and
-                    (req.pos % page_size) == 0 and
-                    req.pos > req.last_checkpoint_pos and
+                if (req.opts.cache_policy != .ephemeral and
                     req.tokens.items.len >= req.pos and
                     req.pages.items.len >= n_pages)
                 {
-                    const snap = try self.saveSlotSnapshot(slot);
-                    try self.radix.insertChain(&self.pool, req.cacheKeySlice(req.pos), req.pages.items[0..n_pages], snap);
-                    req.last_checkpoint_pos = req.pos;
+                    const want_l2_ckpt = self.radix.max_checkpoint_bytes > 0 and
+                        req.pos >= page_size and
+                        (req.pos % page_size) == 0 and
+                        req.pos > req.last_checkpoint_pos;
+                    const persist_disk = self.disk_cache_store != null;
+                    const cur_segs = req.pos / disk_cache.segment_tokens;
+                    const at_seg_boundary = req.pos >= disk_cache.segment_tokens and (req.pos % disk_cache.segment_tokens) == 0;
+                    const want_l3_snap = persist_disk and at_seg_boundary and cur_segs > req.last_disk_snap_seg;
+
+                    if (want_l2_ckpt or want_l3_snap) {
+                        var snap = try self.saveSlotSnapshot(slot);
+                        if (persist_disk and cur_segs > 0) {
+                            try self.persistPrefixToDisk(req, req.pos, if (want_l3_snap) &snap else null, true);
+                        }
+                        if (want_l2_ckpt) {
+                            try self.radix.insertChainWithMeta(
+                                &self.pool,
+                                req.cacheKeySlice(req.pos),
+                                req.pages.items[0..n_pages],
+                                snap,
+                                req.opts.cache_namespace_hash,
+                                req.opts.cache_policy == .pin,
+                            );
+                            req.last_checkpoint_pos = req.pos;
+                        } else {
+                            snap.deinit(self.gpa);
+                        }
+                    } else if (persist_disk and cur_segs > req.last_disk_seg) {
+                        try self.persistPrefixToDisk(req, req.pos, null, false);
+                    }
                 }
                 self.slot_owner[slot] = null;
                 req.slot = null;
@@ -2621,6 +2783,307 @@ pub fn Scheduler(comptime Spec: type) type {
             const frozen = out;
             break :blk &frozen;
         };
+
+        const kv_page_total_bytes: usize = blk: {
+            var sum: usize = 0;
+            for (main_layout.kv_full_buffers) |kv| {
+                sum += @as(usize, page_size) * @as(usize, @intCast(kv.pos_bytes));
+            }
+            break :blk sum;
+        };
+        const idx_page_total_bytes: usize = blk: {
+            if (!Spec.has_idx_k) break :blk 0;
+            const per_layer = if (idx_i8) idx_page_q_bytes + idx_page_scale_bytes else idx_page_f32_bytes;
+            break :blk idx_k_state_offsets.len * per_layer;
+        };
+        const disk_seg_bytes: usize = @as(usize, disk_cache.segment_pages) * (kv_page_total_bytes + idx_page_total_bytes);
+        const disk_snap_bytes: usize = blk: {
+            var sum: usize = 0;
+            for (main_layout.per_slot_state_sizes) |sz| sum += sz;
+            break :blk sum;
+        };
+
+        fn serializeDiskBlock(self: *Self, phys_pages: []const u32) Error![]u8 {
+            std.debug.assert(phys_pages.len == disk_cache.segment_pages);
+            const buf = try self.gpa.alloc(u8, disk_seg_bytes);
+            errdefer self.gpa.free(buf);
+
+            var off: usize = 0;
+            var need_sync = false;
+            const stream = self.main_gpu.stream;
+            for (phys_pages) |p| {
+                for (main_layout.kv_full_buffers) |kv| {
+                    const page_bytes: usize = @intCast(@as(u64, page_size) * kv.pos_bytes);
+                    if (kv.is_host) {
+                        const host = self.main_gpu.host_state.?;
+                        const src_off: usize = @intCast(kv.offset + @as(u64, p) * page_bytes);
+                        @memcpy(buf[off .. off + page_bytes], host[src_off .. src_off + page_bytes]);
+                    } else {
+                        try cuda.memory.copyDtoHAsync(
+                            buf[off .. off + page_bytes],
+                            self.main_gpu.state + kv.offset + @as(u64, p) * page_bytes,
+                            stream,
+                        );
+                        need_sync = true;
+                    }
+                    off += page_bytes;
+                }
+                if (comptime Spec.has_idx_k) {
+                    for (idx_k_state_offsets) |idx_off| {
+                        const idx_base = self.main_gpu.state + idx_off;
+                        if (comptime idx_i8) {
+                            try cuda.memory.copyDtoHAsync(
+                                buf[off .. off + idx_page_q_bytes],
+                                idx_base + idx_pool_q_offset_bytes + @as(u64, p) * idx_page_q_bytes,
+                                stream,
+                            );
+                            off += idx_page_q_bytes;
+                            try cuda.memory.copyDtoHAsync(
+                                buf[off .. off + idx_page_scale_bytes],
+                                idx_base + idx_pool_s_offset_bytes + @as(u64, p) * idx_page_scale_bytes,
+                                stream,
+                            );
+                            off += idx_page_scale_bytes;
+                        } else {
+                            try cuda.memory.copyDtoHAsync(
+                                buf[off .. off + idx_page_f32_bytes],
+                                idx_base + idx_raw_total_bytes + @as(u64, p) * idx_page_f32_bytes,
+                                stream,
+                            );
+                            off += idx_page_f32_bytes;
+                        }
+                        need_sync = true;
+                    }
+                }
+            }
+            std.debug.assert(off == disk_seg_bytes);
+            if (need_sync) try self.main_gpu.wait();
+            return buf;
+        }
+
+        fn deserializeDiskBlock(self: *Self, phys_pages: []const u32, buf: []const u8) Error!void {
+            std.debug.assert(phys_pages.len == disk_cache.segment_pages);
+            std.debug.assert(buf.len == disk_seg_bytes);
+
+            var off: usize = 0;
+            var need_sync = false;
+            const stream = self.main_gpu.stream;
+            for (phys_pages) |p| {
+                for (main_layout.kv_full_buffers) |kv| {
+                    const page_bytes: usize = @intCast(@as(u64, page_size) * kv.pos_bytes);
+                    if (kv.is_host) {
+                        const host = self.main_gpu.host_state.?;
+                        const dst_off: usize = @intCast(kv.offset + @as(u64, p) * page_bytes);
+                        @memcpy(host[dst_off .. dst_off + page_bytes], buf[off .. off + page_bytes]);
+                    } else {
+                        try cuda.memory.copyHtoDAsync(
+                            self.main_gpu.state + kv.offset + @as(u64, p) * page_bytes,
+                            buf[off .. off + page_bytes],
+                            stream,
+                        );
+                        need_sync = true;
+                    }
+                    off += page_bytes;
+                }
+                if (comptime Spec.has_idx_k) {
+                    for (idx_k_state_offsets) |idx_off| {
+                        const idx_base = self.main_gpu.state + idx_off;
+                        if (comptime idx_i8) {
+                            try cuda.memory.copyHtoDAsync(
+                                idx_base + idx_pool_q_offset_bytes + @as(u64, p) * idx_page_q_bytes,
+                                buf[off .. off + idx_page_q_bytes],
+                                stream,
+                            );
+                            off += idx_page_q_bytes;
+                            try cuda.memory.copyHtoDAsync(
+                                idx_base + idx_pool_s_offset_bytes + @as(u64, p) * idx_page_scale_bytes,
+                                buf[off .. off + idx_page_scale_bytes],
+                                stream,
+                            );
+                            off += idx_page_scale_bytes;
+                        } else {
+                            try cuda.memory.copyHtoDAsync(
+                                idx_base + idx_raw_total_bytes + @as(u64, p) * idx_page_f32_bytes,
+                                buf[off .. off + idx_page_f32_bytes],
+                                stream,
+                            );
+                            off += idx_page_f32_bytes;
+                        }
+                        need_sync = true;
+                    }
+                }
+            }
+            std.debug.assert(off == disk_seg_bytes);
+            if (need_sync) try self.main_gpu.wait();
+        }
+
+        fn serializeSnapshot(self: *Self, snap: *const page_cache.RecurrentSnapshot) Error![]u8 {
+            const buf = try self.gpa.alloc(u8, disk_snap_bytes);
+            errdefer self.gpa.free(buf);
+            var off: usize = 0;
+            for (snap.buffers) |b| {
+                @memcpy(buf[off .. off + b.len], b);
+                off += b.len;
+            }
+            std.debug.assert(off == disk_snap_bytes);
+            return buf;
+        }
+
+        fn deserializeSnapshot(self: *Self, buf: []const u8) Error!page_cache.RecurrentSnapshot {
+            std.debug.assert(buf.len == disk_snap_bytes);
+            var snap = try page_cache.RecurrentSnapshot.alloc(self.gpa, main_layout.per_slot_state_sizes);
+            errdefer snap.deinit(self.gpa);
+            var off: usize = 0;
+            for (snap.buffers) |b| {
+                @memcpy(b, buf[off .. off + b.len]);
+                off += b.len;
+            }
+            std.debug.assert(off == disk_snap_bytes);
+            return snap;
+        }
+
+        fn persistPrefixToDisk(
+            self: *Self,
+            req: *Request,
+            upto_pos: usize,
+            snap: ?*const page_cache.RecurrentSnapshot,
+            force_snap: bool,
+        ) Error!void {
+            const dc = self.disk_cache_store orelse return;
+            if (req.opts.cache_policy == .ephemeral or disk_seg_bytes == 0 or disk_snap_bytes == 0) return;
+            const seg_tok = disk_cache.segment_tokens;
+            const total_segs = upto_pos / seg_tok;
+            if (total_segs == 0) return;
+
+            const keys = req.cacheKeySlice(total_segs * seg_tok);
+            const pinned = (req.opts.cache_policy == .pin);
+            const ns_hash = req.opts.cache_namespace_hash;
+
+            var parent_h: u64 = 0;
+            var tail_h: u64 = 0;
+            var tail_parent_h: u64 = 0;
+            for (0..total_segs) |s| {
+                const seg_keys = keys[s * seg_tok .. (s + 1) * seg_tok];
+                const h = disk_cache.stepHash(parent_h, self.disk_schema_fp, seg_keys);
+                if (s >= req.last_disk_seg and !dc.hasBlock(h)) {
+                    const p0 = s * disk_cache.segment_pages;
+                    const phys = req.pages.items[p0 .. p0 + disk_cache.segment_pages];
+                    const payload = try self.serializeDiskBlock(phys);
+                    dc.enqueueBlock(h, parent_h, @intCast(s + 1), pinned, ns_hash, payload);
+                }
+                tail_parent_h = parent_h;
+                tail_h = h;
+                parent_h = h;
+            }
+            req.last_disk_seg = @max(req.last_disk_seg, total_segs);
+
+            if (snap) |sp| {
+                if ((upto_pos % seg_tok) == 0 and
+                    (force_snap or total_segs >= req.last_disk_snap_seg + 16) and
+                    !dc.hasSnapshot(tail_h))
+                {
+                    const snap_buf = try self.serializeSnapshot(sp);
+                    dc.enqueueSnapshot(tail_h, tail_parent_h, @intCast(total_segs), pinned, ns_hash, snap_buf);
+                    req.last_disk_snap_seg = total_segs;
+                }
+            }
+        }
+
+        fn tryRestoreFromDisk(
+            self: *Self,
+            req: *Request,
+            slot: u32,
+            ram_match_tokens: usize,
+        ) Error!bool {
+            const dc = self.disk_cache_store orelse return false;
+            if (disk_seg_bytes == 0 or disk_snap_bytes == 0 or req.prompt_len <= disk_cache.segment_tokens) return false;
+
+            const max_segs = @min((req.prompt_len - 1) / disk_cache.segment_tokens, self.disk_seg_hashes_scratch.len);
+            if (max_segs * disk_cache.segment_tokens <= ram_match_tokens) return false;
+
+            const t0 = std.Io.Timestamp.now(self.io, .awake);
+            const keys = req.cacheKeySlice(max_segs * disk_cache.segment_tokens);
+            var parent_h: u64 = 0;
+            for (0..max_segs) |s| {
+                const seg_keys = keys[s * disk_cache.segment_tokens .. (s + 1) * disk_cache.segment_tokens];
+                parent_h = disk_cache.stepHash(parent_h, self.disk_schema_fp, seg_keys);
+                self.disk_seg_hashes_scratch[s] = parent_h;
+            }
+
+            const dm = dc.matchLongest(self.disk_seg_hashes_scratch[0..max_segs]);
+            if (dm.matched_segments == 0 or dm.matched_tokens <= ram_match_tokens) return false;
+
+            const snap_buf = try self.gpa.alloc(u8, disk_snap_bytes);
+            defer self.gpa.free(snap_buf);
+            dc.readSnapshot(dm.tail_hash, snap_buf) catch return false;
+
+            const seg_buf = try self.gpa.alloc(u8, disk_seg_bytes);
+            defer self.gpa.free(seg_buf);
+
+            var loaded_pages: std.ArrayListUnmanaged(u32) = .empty;
+            errdefer {
+                for (loaded_pages.items) |p| self.pool.release(p);
+                loaded_pages.deinit(self.gpa);
+            }
+            try loaded_pages.ensureTotalCapacity(self.gpa, dm.matched_pages);
+            for (0..dm.matched_pages) |_| {
+                const p = self.allocPageOrEvict() catch {
+                    for (loaded_pages.items) |lp| self.pool.release(lp);
+                    loaded_pages.deinit(self.gpa);
+                    return false;
+                };
+                loaded_pages.appendAssumeCapacity(p);
+            }
+
+            for (0..dm.matched_segments) |s| {
+                dc.readBlock(self.disk_seg_hashes_scratch[s], seg_buf) catch {
+                    for (loaded_pages.items) |lp| self.pool.release(lp);
+                    loaded_pages.deinit(self.gpa);
+                    return false;
+                };
+                const seg_phys = loaded_pages.items[s * disk_cache.segment_pages .. (s + 1) * disk_cache.segment_pages];
+                try self.deserializeDiskBlock(seg_phys, seg_buf);
+            }
+
+            var snap = try self.deserializeSnapshot(snap_buf);
+            var snap_owned = true;
+            errdefer if (snap_owned) snap.deinit(self.gpa);
+
+            try self.restoreSlotSnapshot(slot, &snap);
+            try self.uploadPageTable(slot, 0, loaded_pages.items);
+            _ = self.pool.takeHotFlushNeeded();
+            try self.clearKvHotMetaAsync();
+
+            req.pages = loaded_pages;
+            req.uploaded_pages = req.pages.items.len;
+            req.pos = dm.matched_tokens;
+            req.last_checkpoint_pos = dm.matched_tokens;
+            req.last_disk_seg = dm.matched_segments;
+            req.last_disk_snap_seg = dm.matched_segments;
+            req.stats.cached_tokens = @intCast(dm.matched_tokens);
+
+            if (self.radix.max_checkpoint_bytes > 0 and req.opts.cache_policy != .ephemeral) {
+                snap_owned = false;
+                try self.radix.insertChainWithMeta(
+                    &self.pool,
+                    req.cacheKeySlice(dm.matched_tokens),
+                    req.pages.items,
+                    snap,
+                    req.opts.cache_namespace_hash,
+                    req.opts.cache_policy == .pin,
+                );
+            } else {
+                snap_owned = false;
+                snap.deinit(self.gpa);
+            }
+
+            const ms = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
+            std.debug.print(
+                "[disk-cache] restored {d} tokens ({d} segments) from L3 NVMe in {d:.1} ms\n",
+                .{ dm.matched_tokens, dm.matched_segments, ms },
+            );
+            return true;
+        }
 
         fn copySlotStateAsync(self: *Self, src_slot: u32, dst_slot: u32) Error!void {
             const stream = self.main_gpu.stream;

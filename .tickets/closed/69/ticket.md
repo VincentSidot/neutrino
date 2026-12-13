@@ -1,7 +1,7 @@
 ---
 id: 69
 title: Cache Lifecycle API (/v1/cache/*, namespaces, ephemeral/pin policy, cost-aware eviction)
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot13-tau-engine
@@ -29,6 +29,8 @@ Expose cache lifecycle primitives on `neutrino-serve` so `tau` (and `pi code` / 
 ## Log
 
 - 2026-12-11 created (OPEN); depends on #68.
+- 2026-12-13 note: Verified live on RTX 3090 (full-1m): cache_policy=ephemeral adds 0 RAM pages / 0 disk blocks; cache_policy=pin + POST /v1/cache/pin updates L2+L3 pin state; CoW-safe DELETE /v1/cache/namespace/ns-b freed 49 RAM pages (146.5 MiB ckpts) + 100.8 MiB NVMe while keeping pinned sibling ns-a 100% intact (cached=6,144/6,166); security checks 400 on invalid policy and 403 on cross-origin /v1/cache/stats. Wired Pi extension ~/.pi/agent/extensions/neutrino.ts (before_provider_request namespace tag, session_compact auto-purge, /neutrino [pin|unpin|purge]).
+- 2026-12-13 OPEN -> CLOSED
 
 ## Attachments
 

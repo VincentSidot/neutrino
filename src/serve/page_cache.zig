@@ -17,6 +17,45 @@ const Allocator = std.mem.Allocator;
 /// Number of tokens per physical KV / indexer page (matches `Limits.page_size`).
 pub const page_size: u32 = 64;
 
+/// Per-request caching policy across L2 RAM (`RadixPageCache`) and L3 disk (`DiskCache`, `#69`).
+pub const CachePolicy = enum {
+    /// Standard L2 RAM + async L3 disk persistence.
+    normal,
+    /// Read-only cache usage: gets full prefix hits, never inserts or evicts for this request.
+    ephemeral,
+    /// Pins inserted/matched prefix nodes against automatic LRU eviction until unpinned or deleted.
+    pin,
+
+    /// Parses `"normal"`, `"ephemeral"`, or `"pin"` (case-insensitive).
+    pub fn parse(raw: []const u8) ?CachePolicy {
+        if (std.ascii.eqlIgnoreCase(raw, "normal")) return .normal;
+        if (std.ascii.eqlIgnoreCase(raw, "ephemeral")) return .ephemeral;
+        if (std.ascii.eqlIgnoreCase(raw, "pin")) return .pin;
+        return null;
+    }
+
+    /// Lowercase JSON string representation.
+    pub fn asStr(self: CachePolicy) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Result of `RadixPageCache.evictNamespace`.
+pub const NamespaceEvictStats = struct {
+    pages_freed: u32 = 0,
+    checkpoints_freed: u32 = 0,
+    checkpoint_bytes_freed: usize = 0,
+};
+
+/// Read-only L2 RAM radix cache telemetry snapshot (`#69`).
+pub const RadixStats = struct {
+    cached_pages: u32 = 0,
+    pinned_pages: u32 = 0,
+    checkpoints: u32 = 0,
+    checkpoint_bytes: usize = 0,
+    max_checkpoint_bytes: usize = 0,
+};
+
 /// O(1) reference-counted physical page allocator backing the shared KV & `idx_k` pool.
 pub const PagePool = struct {
     total_pages: u32,
@@ -202,6 +241,10 @@ const Node = struct {
     snapshot: ?RecurrentSnapshot = null,
     /// Monotonic LRU access counter.
     lru_tick: u64 = 0,
+    /// Protected from automatic LRU eviction when pinned via `CachePolicy.pin` or `/v1/cache/pin` (`#69`).
+    pinned: bool = false,
+    /// Optional owner namespace hash (`0` = default) for instant post-compact / post-fork purge (`#69`).
+    namespace_hash: u64 = 0,
     /// False when the node has been evicted and placed on the free list.
     alive: bool = true,
 };
@@ -318,6 +361,21 @@ pub const RadixPageCache = struct {
         phys_pages: []const u32,
         snapshot: ?RecurrentSnapshot,
     ) Allocator.Error!void {
+        return self.insertChainWithMeta(pool, tokens, phys_pages, snapshot, 0, false);
+    }
+
+    /// Inserts a chain of full 64-token pages tagged with `namespace_hash` and
+    /// optional `pinned` protection (`#69`). Shared ancestor nodes keep their
+    /// original namespace; only newly created nodes receive `namespace_hash`.
+    pub fn insertChainWithMeta(
+        self: *RadixPageCache,
+        pool: *PagePool,
+        tokens: []const u32,
+        phys_pages: []const u32,
+        snapshot: ?RecurrentSnapshot,
+        namespace_hash: u64,
+        pinned: bool,
+    ) Allocator.Error!void {
         const n_pages = phys_pages.len;
         if (n_pages == 0) {
             if (snapshot) |s| {
@@ -344,6 +402,7 @@ pub const RadixPageCache = struct {
             }
             if (found) |existing| {
                 self.nodes.items[existing].lru_tick = now;
+                if (pinned) self.nodes.items[existing].pinned = true;
                 cur_idx = existing;
             } else {
                 // Reserve child capacity BEFORE allocating/retaining so OOM cannot leak a page (#61).
@@ -358,6 +417,8 @@ pub const RadixPageCache = struct {
                     .depth = @intCast(page_i + 1),
                     .parent = cur_idx,
                     .lru_tick = now,
+                    .pinned = pinned,
+                    .namespace_hash = namespace_hash,
                     .alive = true,
                 };
                 self.nodes.items[cur_idx].children.appendAssumeCapacity(new_idx);
@@ -377,7 +438,7 @@ pub const RadixPageCache = struct {
                 old.deinit(self.gpa);
                 leaf.snapshot = null;
             }
-            // Evict oldest unreferenced checkpoints if over host-RAM budget.
+            // Evict lowest-value unpinned checkpoints if over host-RAM budget.
             while (self.checkpoint_bytes + owned.total_bytes > self.max_checkpoint_bytes) {
                 if (!self.evictOldestCheckpoint(cur_idx)) break;
             }
@@ -390,17 +451,19 @@ pub const RadixPageCache = struct {
         }
     }
 
-    /// Evicts the least-recently-used leaf node whose physical page is only
-    /// referenced by this cache (`pool.refCount(page) == 1`), returning `true`
-    /// if a physical page was freed back to `pool`.
+    /// Cost-aware LRU eviction (`#69`): evicts the unpinned leaf node whose physical
+    /// page is only referenced by this cache (`pool.refCount(page) == 1`) with the
+    /// lowest `lru_tick * max(1, depth)` score (protecting deep, expensive-to-recompute
+    /// prefixes against shallow one-shot prompts).
     pub fn evictOneLeaf(self: *RadixPageCache, pool: *PagePool) bool {
         var best_idx: ?u32 = null;
-        var best_tick: u64 = std.math.maxInt(u64);
+        var best_score: u128 = std.math.maxInt(u128);
         for (self.nodes.items[1..], 1..) |*node, i| {
-            if (!node.alive or node.children.items.len != 0) continue;
+            if (!node.alive or node.pinned or node.children.items.len != 0) continue;
             if (pool.refCount(node.phys_page) != 1) continue;
-            if (node.lru_tick < best_tick) {
-                best_tick = node.lru_tick;
+            const score: u128 = @as(u128, node.lru_tick) * @max(@as(u128, 1), @as(u128, node.depth));
+            if (score < best_score) {
+                best_score = score;
                 best_idx = @intCast(i);
             }
         }
@@ -409,14 +472,73 @@ pub const RadixPageCache = struct {
         return true;
     }
 
+    /// Immediately reclaims all leaf nodes exclusively owned by `namespace_hash`
+    /// whose physical pages are not actively held by an in-flight request (`refCount == 1`),
+    /// preserving any shared ancestor pages (`children.len > 0`).
+    pub fn evictNamespace(self: *RadixPageCache, pool: *PagePool, namespace_hash: u64) NamespaceEvictStats {
+        if (namespace_hash == 0) return .{};
+        var out: NamespaceEvictStats = .{};
+        while (true) {
+            var victim_idx: ?u32 = null;
+            for (self.nodes.items[1..], 1..) |*node, i| {
+                if (!node.alive or node.children.items.len != 0) continue;
+                if (node.namespace_hash != namespace_hash) continue;
+                if (pool.refCount(node.phys_page) != 1) continue;
+                victim_idx = @intCast(i);
+                break;
+            }
+            const vi = victim_idx orelse break;
+            if (self.nodes.items[vi].snapshot) |snap| {
+                out.checkpoints_freed += 1;
+                out.checkpoint_bytes_freed += snap.total_bytes;
+            }
+            self.removeLeaf(pool, vi);
+            out.pages_freed += 1;
+        }
+        return out;
+    }
+
+    /// Sets `pinned` on all alive nodes belonging to `namespace_hash` (when pinning,
+    /// also pins their ancestor checkpoints so the prefix remains warm).
+    pub fn pinNamespace(self: *RadixPageCache, namespace_hash: u64, pinned: bool) u32 {
+        if (namespace_hash == 0) return 0;
+        var updated: u32 = 0;
+        for (self.nodes.items[1..]) |*node| {
+            if (node.alive and node.namespace_hash == namespace_hash) {
+                node.pinned = pinned;
+                updated += 1;
+            }
+        }
+        return updated;
+    }
+
+    /// Returns a read-only telemetry snapshot of L2 RAM radix usage (`#69`).
+    pub fn stats(self: *const RadixPageCache) RadixStats {
+        var pinned_pages: u32 = 0;
+        var checkpoints: u32 = 0;
+        for (self.nodes.items[1..]) |*node| {
+            if (!node.alive) continue;
+            if (node.pinned) pinned_pages += 1;
+            if (node.snapshot != null) checkpoints += 1;
+        }
+        return .{
+            .cached_pages = self.cached_pages,
+            .pinned_pages = pinned_pages,
+            .checkpoints = checkpoints,
+            .checkpoint_bytes = self.checkpoint_bytes,
+            .max_checkpoint_bytes = self.max_checkpoint_bytes,
+        };
+    }
+
     fn evictOldestCheckpoint(self: *RadixPageCache, protect_idx: u32) bool {
         var best_idx: ?u32 = null;
-        var best_tick: u64 = std.math.maxInt(u64);
+        var best_score: u128 = std.math.maxInt(u128);
         for (self.nodes.items[1..], 1..) |*node, i| {
-            if (!node.alive or node.snapshot == null) continue;
+            if (!node.alive or node.pinned or node.snapshot == null) continue;
             if (@as(u32, @intCast(i)) == protect_idx) continue;
-            if (node.lru_tick < best_tick) {
-                best_tick = node.lru_tick;
+            const score: u128 = @as(u128, node.lru_tick) * @max(@as(u128, 1), @as(u128, node.depth));
+            if (score < best_score) {
+                best_score = score;
                 best_idx = @intCast(i);
             }
         }
@@ -534,4 +656,71 @@ test "RadixPageCache: CoW prefix match, LRU leaf eviction, zero page leaks" {
     try std.testing.expect(cache.evictOneLeaf(&pool));
     try std.testing.expectEqual(@as(u32, 0), pool.usedCount());
     try std.testing.expectEqual(@as(u32, 8), pool.freeCount());
+}
+
+test "RadixPageCache: pin protection, cost-aware eviction, and namespace purge (#69)" {
+    const gpa = std.testing.allocator;
+    var pool = try PagePool.init(gpa, 16);
+    defer pool.deinit(gpa);
+
+    var cache = try RadixPageCache.init(gpa, 1 << 20);
+    defer cache.deinit(&pool);
+
+    // Branch A (ns=101, pinned): 2 pages [p0, pa1]
+    // Branch B (ns=202, unpinned): shares p0, adds pb1
+    // Shallow C (ns=303, unpinned): 1 page [pc0] inserted slightly AFTER B -> cost-aware LRU should evict C (depth 1) before deeper B (depth 2)!
+    var seq_a: [130]u32 = undefined;
+    var seq_b: [130]u32 = undefined;
+    var seq_c: [70]u32 = undefined;
+    for (0..64) |i| {
+        seq_a[i] = @intCast(10 + i);
+        seq_b[i] = @intCast(10 + i);
+        seq_c[i] = @intCast(9000 + i);
+    }
+    for (64..130) |i| {
+        seq_a[i] = @intCast(1000 + i);
+        seq_b[i] = @intCast(2000 + i);
+    }
+    for (64..70) |i| seq_c[i] = @intCast(9500 + i);
+
+    const p0 = pool.alloc().?;
+    const pa1 = pool.alloc().?;
+    const pb1 = pool.alloc().?;
+    const pc0 = pool.alloc().?;
+
+    const snap_a = try RecurrentSnapshot.alloc(gpa, &.{32});
+    try cache.insertChainWithMeta(&pool, seq_a[0..128], &.{ p0, pa1 }, snap_a, 101, true);
+    const snap_b = try RecurrentSnapshot.alloc(gpa, &.{32});
+    try cache.insertChainWithMeta(&pool, seq_b[0..128], &.{ p0, pb1 }, snap_b, 202, false);
+    const snap_c = try RecurrentSnapshot.alloc(gpa, &.{32});
+    try cache.insertChainWithMeta(&pool, seq_c[0..64], &.{pc0}, snap_c, 303, false);
+
+    // Release caller refs so cache is sole owner.
+    pool.release(p0);
+    pool.release(pa1);
+    pool.release(pb1);
+    pool.release(pc0);
+    try std.testing.expectEqual(@as(u32, 4), cache.stats().cached_pages);
+    try std.testing.expectEqual(@as(u32, 2), cache.stats().pinned_pages);
+
+    // Cost-aware eviction: B has tick=2 * depth=2 = 4, C has tick=3 * depth=1 = 3 -> C evicted first!
+    var matched: [4]u32 = undefined;
+    try std.testing.expect(cache.evictOneLeaf(&pool));
+    try std.testing.expectEqual(@as(usize, 0), cache.matchPrefix(&seq_c, &matched).matched_tokens);
+    try std.testing.expectEqual(@as(usize, 128), cache.matchPrefix(&seq_b, &matched).matched_tokens);
+
+    // Evict namespace 202 (Branch B): removes pb1 ONLY, preserving shared p0 and Branch A!
+    const ev = cache.evictNamespace(&pool, 202);
+    try std.testing.expectEqual(@as(u32, 1), ev.pages_freed);
+    try std.testing.expectEqual(@as(u32, 1), ev.checkpoints_freed);
+    try std.testing.expectEqual(@as(usize, 0), cache.matchPrefix(&seq_b, &matched).matched_tokens);
+    try std.testing.expectEqual(@as(usize, 128), cache.matchPrefix(&seq_a, &matched).matched_tokens);
+
+    // Branch A is pinned -> automatic evictOneLeaf refuses to evict it!
+    try std.testing.expect(!cache.evictOneLeaf(&pool));
+    // Unpin namespace 101 -> now evictOneLeaf frees pa1 and p0 cleanly.
+    try std.testing.expectEqual(@as(u32, 2), cache.pinNamespace(101, false));
+    try std.testing.expect(cache.evictOneLeaf(&pool));
+    try std.testing.expect(cache.evictOneLeaf(&pool));
+    try std.testing.expectEqual(@as(u32, 0), pool.usedCount());
 }

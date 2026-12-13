@@ -18,6 +18,7 @@ const session = @import("session.zig");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const page_cache = @import("page_cache.zig");
+const disk_cache = @import("disk_cache.zig");
 const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
 
@@ -132,6 +133,12 @@ pub const ChatRequest = struct {
     stop: ?std.json.Value = null,
     /// Optional persistent session ID (`#28`) to continue from (delta tokens only).
     session_id: ?scheduler.SessionId = null,
+    /// Optional cache namespace identifier (`#69`) for `/v1/cache/*` lifecycle control.
+    cache_namespace: ?[]const u8 = null,
+    /// Harness alias for `cache_namespace` (e.g. Pi / tau, `#69`).
+    session_key: ?[]const u8 = null,
+    /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
+    cache_policy: ?[]const u8 = null,
 };
 
 /// Parsed OpenAI `/v1/completions` request payload.
@@ -147,6 +154,18 @@ pub const CompletionRequest = struct {
     stop: ?std.json.Value = null,
     /// Optional persistent session ID (`#28`) to continue from (delta prompt only).
     session_id: ?scheduler.SessionId = null,
+    /// Optional cache namespace identifier (`#69`) for `/v1/cache/*` lifecycle control.
+    cache_namespace: ?[]const u8 = null,
+    /// Harness alias for `cache_namespace` (`#69`).
+    session_key: ?[]const u8 = null,
+    /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
+    cache_policy: ?[]const u8 = null,
+};
+
+/// Parsed `POST /v1/cache/pin` request payload (`#69`).
+pub const CachePinRequest = struct {
+    namespace: []const u8,
+    pinned: ?bool = null,
 };
 
 /// Parsed `POST /v1/sessions` payload (creates a persistent branchable session).
@@ -318,6 +337,12 @@ const ControlOp = union(enum) {
         policy: ?elastic_moe.Policy,
         sync_hydrate: bool,
     },
+    get_cache_stats,
+    evict_cache_namespace: u64,
+    pin_cache_namespace: struct {
+        ns_hash: u64,
+        pinned: bool,
+    },
 };
 
 const ControlResult = union(enum) {
@@ -329,6 +354,9 @@ const ControlResult = union(enum) {
     deleted,
     vram_stats: ?elastic_moe.Stats,
     vram_budget: elastic_moe.BudgetResult,
+    cache_stats: scheduler.CacheStats,
+    cache_evicted: scheduler.CacheEvictResult,
+    cache_pinned: scheduler.CachePinResult,
     err: scheduler.Error,
 };
 
@@ -788,6 +816,9 @@ const MultiClientHub = struct {
                     .delete_session => |sid| if (self.sched.deleteSession(sid)) |_| .deleted else |err| .{ .err = err },
                     .get_vram_budget => .{ .vram_stats = self.sched.elasticStats() },
                     .set_vram_budget => |b| if (self.applyVramControl(b)) |br| .{ .vram_budget = br } else |err| .{ .err = err },
+                    .get_cache_stats => .{ .cache_stats = self.sched.cacheStats() },
+                    .evict_cache_namespace => |ns_hash| .{ .cache_evicted = self.sched.evictCacheNamespace(ns_hash) },
+                    .pin_cache_namespace => |p| .{ .cache_pinned = self.sched.pinCacheNamespace(p.ns_hash, p.pinned) },
                 };
                 ctrl.mu.lockUncancelable(self.io);
                 ctrl.result = res;
@@ -1221,7 +1252,9 @@ fn handleConnection(
 fn isControlPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/v1/vram/budget") or
         std.mem.eql(u8, path, "/v1/sessions") or
-        std.mem.startsWith(u8, path, "/v1/sessions/");
+        std.mem.startsWith(u8, path, "/v1/sessions/") or
+        std.mem.eql(u8, path, "/v1/cache") or
+        std.mem.startsWith(u8, path, "/v1/cache/");
 }
 
 fn isLoopbackHost(host: []const u8) bool {
@@ -1301,6 +1334,15 @@ fn findRequestHeader(req: *const std.http.Server.Request, name: []const u8) ?[]c
         if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
     }
     return null;
+}
+
+fn copyRequestHeader(req: *const std.http.Server.Request, name: []const u8, buf: []u8) ?[]const u8 {
+    const val = findRequestHeader(req, name) orelse return null;
+    const trimmed = std.mem.trim(u8, val, " \t");
+    if (trimmed.len == 0) return null;
+    const n = @min(trimmed.len, buf.len);
+    @memcpy(buf[0..n], trimmed[0..n]);
+    return buf[0..n];
 }
 
 fn dispatchRequest(
@@ -1453,6 +1495,15 @@ fn dispatchRequest(
             try handleVramBudget(gpa, backend, req, method);
         } else {
             try respondError(req, .bad_request, "VRAM budget API requires multi-client build (-Dmax-slots > 1 -Delastic-vram=true)");
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, path, "/v1/cache") or std.mem.startsWith(u8, path, "/v1/cache/")) {
+        if (comptime scheduler.is_multi_client) {
+            try handleCache(gpa, backend, req, method, path);
+        } else {
+            try respondControlError(req, .bad_request, "cache lifecycle API requires multi-client build (-Dmax-slots > 1)");
         }
         return;
     }
@@ -1761,6 +1812,113 @@ fn handleSessions(
     }
 
     try respondError(req, .not_found, "unknown sessions endpoint");
+}
+
+fn handleCache(
+    gpa: Allocator,
+    backend: Backend,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const hub = backend.multiHub();
+
+    // GET /v1/cache/stats (or GET /v1/cache)
+    if (method == .GET and (std.mem.eql(u8, path, "/v1/cache/stats") or std.mem.eql(u8, path, "/v1/cache"))) {
+        switch (hub.runControl(.get_cache_stats)) {
+            .cache_stats => |cs| {
+                var buf: [1024]u8 = undefined;
+                const resp_body = std.fmt.bufPrint(
+                    &buf,
+                    "{{\"radix\":{{\"cached_pages\":{d},\"pinned_pages\":{d},\"checkpoints\":{d},\"checkpoint_bytes\":{d},\"max_checkpoint_bytes\":{d}}}," ++
+                        "\"disk\":{{\"enabled\":{},\"blocks\":{d},\"snaps\":{d},\"used_bytes\":{d},\"max_bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d},\"bytes_read\":{d},\"bytes_written\":{d},\"pending_writes\":{d}}}}}\n",
+                    .{
+                        cs.radix.cached_pages,
+                        cs.radix.pinned_pages,
+                        cs.radix.checkpoints,
+                        cs.radix.checkpoint_bytes,
+                        cs.radix.max_checkpoint_bytes,
+                        cs.disk.enabled,
+                        cs.disk.blocks,
+                        cs.disk.snaps,
+                        cs.disk.used_bytes,
+                        cs.disk.max_bytes,
+                        cs.disk.hits,
+                        cs.disk.misses,
+                        cs.disk.evictions,
+                        cs.disk.bytes_read,
+                        cs.disk.bytes_written,
+                        cs.disk.pending_writes,
+                    },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &control_json_headers });
+            },
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    // DELETE /v1/cache/namespace/<id>
+    if (method == .DELETE and std.mem.startsWith(u8, path, "/v1/cache/namespace/")) {
+        const ns = path["/v1/cache/namespace/".len..];
+        if (ns.len == 0 or !std.unicode.utf8ValidateSlice(ns)) {
+            try respondControlError(req, .bad_request, "invalid or empty namespace");
+            return;
+        }
+        const ns_hash = disk_cache.hashNamespace(ns);
+        switch (hub.runControl(.{ .evict_cache_namespace = ns_hash })) {
+            .cache_evicted => |ev| {
+                var out: std.ArrayListUnmanaged(u8) = .empty;
+                defer out.deinit(gpa);
+                try out.appendSlice(gpa, "{\"namespace\":");
+                try appendJsonString(gpa, &out, ns);
+                try out.print(
+                    gpa,
+                    ",\"ram_pages_freed\":{d},\"ram_checkpoints_freed\":{d},\"ram_bytes_freed\":{d},\"disk_bytes_freed\":{d}}}\n",
+                    .{ ev.ram_pages_freed, ev.ram_checkpoints_freed, ev.ram_bytes_freed, ev.disk_bytes_freed },
+                );
+                try req.respond(out.items, .{ .status = .ok, .extra_headers = &control_json_headers });
+            },
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    // POST /v1/cache/pin
+    if (method == .POST and std.mem.eql(u8, path, "/v1/cache/pin")) {
+        const body = (try readBodyOr413(gpa, req, true)) orelse return;
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(CachePinRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try respondControlError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        const ns = parsed.value.namespace;
+        if (ns.len == 0 or !std.unicode.utf8ValidateSlice(ns)) {
+            try respondControlError(req, .bad_request, "namespace must not be empty");
+            return;
+        }
+        const pinned = parsed.value.pinned orelse true;
+        const ns_hash = disk_cache.hashNamespace(ns);
+        switch (hub.runControl(.{ .pin_cache_namespace = .{ .ns_hash = ns_hash, .pinned = pinned } })) {
+            .cache_pinned => |pr| {
+                var out: std.ArrayListUnmanaged(u8) = .empty;
+                defer out.deinit(gpa);
+                try out.appendSlice(gpa, "{\"namespace\":");
+                try appendJsonString(gpa, &out, ns);
+                try out.print(
+                    gpa,
+                    ",\"pinned\":{},\"ram_nodes_updated\":{d},\"disk_blocks_updated\":{d}}}\n",
+                    .{ pinned, pr.ram_nodes_updated, pr.disk_blocks_updated },
+                );
+                try req.respond(out.items, .{ .status = .ok, .extra_headers = &control_json_headers });
+            },
+            else => try respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    try respondControlError(req, .not_found, "unknown cache endpoint");
 }
 
 fn respondSessionError(
@@ -2103,6 +2261,13 @@ fn handleChatCompletions(
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    // Capture optional cache headers before reading body (readerExpectContinue invalidates head strings).
+    var hdr_policy_buf: [32]u8 = undefined;
+    const hdr_policy = copyRequestHeader(req, "x-neutrino-cache-policy", &hdr_policy_buf);
+    var hdr_ns_buf: [128]u8 = undefined;
+    const hdr_ns = copyRequestHeader(req, "x-neutrino-namespace", &hdr_ns_buf) orelse
+        copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
+
     const body = (try readBodyOr413(gpa, req, false)) orelse return;
     defer gpa.free(body);
 
@@ -2180,6 +2345,16 @@ fn handleChatCompletions(
     var stop_buf: [max_stop_sequences][]const u8 = undefined;
     const stop_seqs = extractStopSequences(payload.stop, &stop_buf);
 
+    const raw_policy = payload.cache_policy orelse hdr_policy;
+    const cache_policy: page_cache.CachePolicy = if (raw_policy) |rp|
+        page_cache.CachePolicy.parse(rp) orelse {
+            try respondError(req, .bad_request, "invalid cache_policy (expected: normal, ephemeral, pin)");
+            return;
+        }
+    else
+        .normal;
+    const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
+
     const gen_opts: session.GenerateOptions = .{
         .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 10240,
         .sampling = .{
@@ -2190,6 +2365,8 @@ fn handleChatCompletions(
         },
         .reasoning_effort = effort,
         .stop_sequences = stop_seqs,
+        .cache_policy = cache_policy,
+        .cache_namespace_hash = cache_ns_hash,
     };
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
@@ -2319,6 +2496,12 @@ fn handleCompletions(
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    var hdr_policy_buf: [32]u8 = undefined;
+    const hdr_policy = copyRequestHeader(req, "x-neutrino-cache-policy", &hdr_policy_buf);
+    var hdr_ns_buf: [128]u8 = undefined;
+    const hdr_ns = copyRequestHeader(req, "x-neutrino-namespace", &hdr_ns_buf) orelse
+        copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
+
     const body = (try readBodyOr413(gpa, req, false)) orelse return;
     defer gpa.free(body);
 
@@ -2353,6 +2536,16 @@ fn handleCompletions(
     var stop_buf: [max_stop_sequences][]const u8 = undefined;
     const stop_seqs = extractStopSequences(payload.stop, &stop_buf);
 
+    const raw_policy = payload.cache_policy orelse hdr_policy;
+    const cache_policy: page_cache.CachePolicy = if (raw_policy) |rp|
+        page_cache.CachePolicy.parse(rp) orelse {
+            try respondError(req, .bad_request, "invalid cache_policy (expected: normal, ephemeral, pin)");
+            return;
+        }
+    else
+        .normal;
+    const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
+
     const gen_opts: session.GenerateOptions = .{
         .max_tokens = payload.max_tokens orelse 256,
         .sampling = .{
@@ -2363,6 +2556,8 @@ fn handleCompletions(
         },
         .reasoning_effort = .off,
         .stop_sequences = stop_seqs,
+        .cache_policy = cache_policy,
+        .cache_namespace_hash = cache_ns_hash,
     };
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
@@ -2944,4 +3139,26 @@ test "security validators block DNS rebinding, cross-origin control, non-JSON PO
     try std.testing.expect(!checkBearerAuth("Bearer wrong", "secret123"));
     try std.testing.expect(!checkBearerAuth("Basic abc", "secret123"));
     try std.testing.expect(!checkBearerAuth(null, "secret123"));
+
+    // Control path classification includes /v1/cache/* (#69)
+    try std.testing.expect(isControlPath("/v1/cache"));
+    try std.testing.expect(isControlPath("/v1/cache/stats"));
+    try std.testing.expect(isControlPath("/v1/cache/pin"));
+    try std.testing.expect(isControlPath("/v1/cache/namespace/sess-1"));
+    try std.testing.expect(!isControlPath("/v1/chat/completions"));
+}
+
+test "ChatRequest parses cache_namespace, session_key, and cache_policy (#69)" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"cache_namespace":"sess-42","cache_policy":"pin"}
+    ;
+    const parsed = try std.json.parseFromSlice(ChatRequest, gpa, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("sess-42", parsed.value.cache_namespace.?);
+    try std.testing.expectEqual(page_cache.CachePolicy.pin, page_cache.CachePolicy.parse(parsed.value.cache_policy.?).?);
+    try std.testing.expect(page_cache.CachePolicy.parse("invalid") == null);
+    try std.testing.expectEqual(disk_cache.hashNamespace("sess-42"), disk_cache.hashNamespace("sess-42"));
+    try std.testing.expect(disk_cache.hashNamespace("sess-42") != disk_cache.hashNamespace("sess-43"));
+    try std.testing.expectEqual(@as(u64, 0), disk_cache.hashNamespace(null));
 }

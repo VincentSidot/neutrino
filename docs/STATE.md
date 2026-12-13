@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-11.
+2026-12-12.
 
 ## Where the project is
 
@@ -17,6 +17,9 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
    pinned host KV), Elastic MoE VRAM (`--auto-vram`), Free Agent Fork & Exact
    Merge, batched prefill (`r=1024`), ephemeral multimodal vision (`--mmproj`,
    `Qwen4-35B-A3B-mmproj-BF16.gguf`, `0 MiB` VRAM at rest, OpenAI `image_url`),
+   L3 NVMe Merkle CoW disk cold store (`--kv-disk-dir`, `--kv-disk-max-gib`),
+   cache lifecycle control (`/v1/cache/stats`, `/v1/cache/pin`,
+   `DELETE /v1/cache/namespace/:id`, `cache_namespace`/`cache_policy`),
    OpenAI HTTP/SSE server with tool calling, embedded Web UI (`/`), and live
    metrics (`/metrics`).
 2. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
@@ -76,7 +79,7 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
 
 ```sh
 zig build build-serve -Dprofile=full-1m
-./zig-out/bin/neutrino-serve --port 8081 --auto-vram
+./zig-out/bin/neutrino-serve --port 8081 --auto-vram --kv-disk-dir ~/.cache/neutrino-kv --kv-disk-max-gib 24
 # Other profiles: solo-32k, solo-1m, low-vram-elastic (`zig build profiles`)
 ```
 

@@ -68,7 +68,7 @@ pub const DiskMatch = struct {
 /// Computes a 64-bit schema fingerprint binding L3 cache files to the exact model
 /// GGUF header, KV quantization format, activation precision, and state layout.
 pub fn computeSchemaFingerprint(
-    model_header_sha256: [32]u8,
+    model_sha_hex: []const u8,
     kv_format_tag: u8,
     act_bits: u8,
     kv_page_bytes: usize,
@@ -76,7 +76,7 @@ pub fn computeSchemaFingerprint(
     snap_bytes: usize,
 ) u64 {
     var h = std.hash.Wyhash.init(0x6e6b_7663_3030_3031);
-    h.update(&model_header_sha256);
+    h.update(model_sha_hex);
     const meta = [_]u64{
         kv_format_tag,
         act_bits,
@@ -508,6 +508,23 @@ pub const DiskCache = struct {
         }
     }
 
+    /// Marks all blocks belonging to `namespace_hash` as pinned or unpinned.
+    /// Returns the number of blocks updated.
+    pub fn pinNamespace(self: *DiskCache, namespace_hash: u64, pinned: bool) u32 {
+        if (namespace_hash == 0) return 0;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var updated: u32 = 0;
+        var it = self.index.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.namespace_hash == namespace_hash) {
+                entry.value_ptr.pinned = pinned;
+                updated += 1;
+            }
+        }
+        return updated;
+    }
+
     /// Deletes all unpinned leaf snapshots/blocks exclusively owned by `namespace_hash`,
     /// preserving any parent blocks shared with other branches (`child_count > 0`).
     /// Returns the number of bytes reclaimed on disk.
@@ -808,7 +825,7 @@ test "DiskCache Merkle CoW persistence across restart, namespace eviction, and c
     std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
 
-    const sha: [32]u8 = @splat(0x42);
+    const sha = "bf29c0ed4c61b48f292a4892e6a788cdc146279f247cbddab51aadf2714910eb";
     const fp = computeSchemaFingerprint(sha, 2, 8, 5120, 2112, 1024);
 
     var tok_s0: [segment_tokens]u32 = undefined;

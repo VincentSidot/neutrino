@@ -41,6 +41,8 @@ pub fn main(init: std.process.Init) Error!void {
     var ui_dir: ?[]const u8 = null;
     var api_key: ?[]const u8 = null;
     var vram_max_mib: u64 = 22 * 1024;
+    var kv_disk_dir: ?[]const u8 = null;
+    var kv_disk_max_gib: u64 = 24;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -102,6 +104,14 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             vram_max_mib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--kv-disk-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            kv_disk_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--kv-disk-max-gib")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            kv_disk_max_gib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
         } else {
             std.debug.print("unknown argument: {s}\n", .{arg});
             printUsage();
@@ -119,8 +129,16 @@ pub fn main(init: std.process.Init) Error!void {
         }
     }
 
-    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={}, vision={})...\n", .{
-        model_path, @tagName(ple_mode), enable_mtp, serve.spec.default.prefill_model.limits.max_rows, serve.scheduler.is_multi_client, serve.elastic_moe.enabled, auto_vram, mmproj_path != null,
+    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={}, vision={}, disk_cache={s})...\n", .{
+        model_path,
+        @tagName(ple_mode),
+        enable_mtp,
+        serve.spec.default.prefill_model.limits.max_rows,
+        serve.scheduler.is_multi_client,
+        serve.elastic_moe.enabled,
+        auto_vram,
+        mmproj_path != null,
+        kv_disk_dir orelse "off",
     });
 
     if (comptime serve.scheduler.is_multi_client) {
@@ -133,6 +151,8 @@ pub fn main(init: std.process.Init) Error!void {
             .elastic_policy = elastic_policy,
             .mmproj_path = mmproj_path,
             .vision_kernel_image = if (mmproj_path != null) vision_kernel_image else null,
+            .kv_disk_dir = kv_disk_dir,
+            .kv_disk_max_bytes = kv_disk_max_gib * (1 << 30),
         }, main_images, mtp_images, prefill_images);
         defer sched.deinit();
 
@@ -190,6 +210,8 @@ fn printUsage() void {
         \\  --ui-dir <dir>              Serve ui.html and metrics.html directly from disk (live reload)
         \\  --api-key <token>           Require Authorization: Bearer <token> on all /v1/* endpoints
         \\  --vram-max <MiB>            Hard cap on card VRAM ceiling writable via /v1/vram/budget (default: 22528)
+        \\  --kv-disk-dir <dir>         Enable L3 Merkle CoW NVMe cold store in <dir> (persists KV across restarts)
+        \\  --kv-disk-max-gib <GiB>     Max L3 disk cache size in GiB when --kv-disk-dir is set (default: 24)
         \\
     , .{});
 }

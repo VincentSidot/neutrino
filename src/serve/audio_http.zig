@@ -1,0 +1,458 @@
+//! OpenAI-compatible `/v1/audio/*` HTTP handlers (`#72`).
+//!
+//! Kept in a dedicated module so `src/serve/http.zig` stays lean (+3 lines of
+//! dispatch) and non-audio builds incur zero audio kernel compilation or bloat.
+//!
+//! Supported routes:
+//! - `POST /v1/audio/transcriptions`: accepts `multipart/form-data` (OpenAI SDK
+//!   standard) or raw `audio/wav` bodies and delegates to `audio.SttBackend`.
+//! - `POST /v1/audio/speech`: accepts OpenAI JSON `{input, voice, response_format,
+//!   speed, language}` and streams PCM16 (`response_format="pcm"`) or returns a
+//!   RIFF WAV (`response_format="wav"`) from `audio.TtsBackend`.
+
+const std = @import("std");
+const audio = @import("audio");
+const openai = @import("openai.zig");
+const Allocator = std.mem.Allocator;
+
+/// Maximum accepted audio upload size (32 MiB — ~17 min of 16 kHz PCM16 WAV).
+pub const max_audio_body_bytes: usize = 32 << 20;
+
+/// Runtime audio service handles passed into `dispatch`.
+pub const AudioContext = struct {
+    /// Whether `-Denable-stt=true` compiled the STT backend into this binary.
+    stt_compiled: bool = false,
+    /// Whether `-Denable-tts=true` compiled the TTS backend into this binary.
+    tts_compiled: bool = false,
+    /// Registered runtime STT backend (`null` if `--stt-model` was not passed).
+    stt: ?audio.SttBackend = null,
+    /// Registered runtime TTS backend (`null` if `--tts-model` was not passed).
+    tts: ?audio.TtsBackend = null,
+};
+
+const json_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+};
+
+const wav_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "audio/wav" },
+};
+
+const pcm_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "audio/pcm" },
+};
+
+/// Dispatches `/v1/audio/*` requests cleanly without bloating `src/serve/http.zig`.
+pub fn dispatch(
+    gpa: Allocator,
+    ctx: AudioContext,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {
+        try handleTranscriptions(gpa, ctx, req);
+        return;
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech")) {
+        try handleSpeech(gpa, ctx, req);
+        return;
+    }
+    try respondJsonError(gpa, req, .not_found, "unknown audio endpoint");
+}
+
+fn handleTranscriptions(
+    gpa: Allocator,
+    ctx: AudioContext,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (!ctx.stt_compiled) {
+        try respondJsonError(gpa, req, .not_implemented, "STT backend not compiled into this binary (rebuild with -Denable-stt=true or -Dprofile=voice-1m)");
+        return;
+    }
+    const stt = ctx.stt orelse {
+        try respondJsonError(gpa, req, .not_implemented, "no STT model loaded (start neutrino-serve with --stt-model <path>)");
+        return;
+    };
+
+    const content_type = findHeaderValue(req, "content-type") orelse "";
+    const body = (try readBodyLimited(gpa, req, max_audio_body_bytes)) orelse {
+        try respondJsonError(gpa, req, .payload_too_large, "audio upload exceeds 32 MiB limit");
+        return;
+    };
+    defer gpa.free(body);
+
+    var parsed = parseTranscriptionBody(body, content_type) catch {
+        try respondJsonError(gpa, req, .bad_request, "expected audio/wav body or multipart/form-data with 'file' part");
+        return;
+    };
+
+    var mono = audio.wav.decodeWav(gpa, parsed.wav_bytes) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid or unsupported WAV payload (expected PCM16 or IEEE float32 RIFF WAV)");
+        return;
+    };
+    defer mono.deinit(gpa);
+
+    var result = stt.transcribe(gpa, .{
+        .pcm = mono.samples,
+        .sample_rate = mono.sample_rate,
+        .language = parsed.language,
+        .clean_mode = parsed.clean_mode,
+    }) catch |err| {
+        const msg = switch (err) {
+            error.InvalidAudio => "audio could not be decoded by STT backend",
+            error.OutOfMemory => "out of memory during transcription",
+            else => "STT transcription failed",
+        };
+        try respondJsonError(gpa, req, .internal_server_error, msg);
+        return;
+    };
+    defer result.deinit(gpa);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try formatTranscriptionJson(gpa, &out, result.text, result.language, result.elapsed_ms);
+    try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
+    _ = &parsed;
+}
+
+fn handleSpeech(
+    gpa: Allocator,
+    ctx: AudioContext,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (!ctx.tts_compiled) {
+        try respondJsonError(gpa, req, .not_implemented, "TTS backend not compiled into this binary (rebuild with -Denable-tts=true or -Dprofile=voice-1m)");
+        return;
+    }
+    const tts = ctx.tts orelse {
+        try respondJsonError(gpa, req, .not_implemented, "no TTS model loaded (start neutrino-serve with --tts-model <path>)");
+        return;
+    };
+
+    const body = (try readBodyLimited(gpa, req, 1 << 20)) orelse {
+        try respondJsonError(gpa, req, .payload_too_large, "speech request JSON exceeds 1 MiB limit");
+        return;
+    };
+    defer gpa.free(body);
+
+    const parsed_json = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid JSON body");
+        return;
+    };
+    defer parsed_json.deinit();
+
+    const speech_req = parseSpeechRequest(parsed_json.value) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid speech request (requires non-empty 'input' string)");
+        return;
+    };
+
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+
+    if (speech_req.response_format == .pcm) {
+        var stream_buf: [8192]u8 = undefined;
+        var bw = try req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &pcm_headers,
+            },
+        });
+        const StreamSinkCtx = struct {
+            gpa: Allocator,
+            bw: *std.http.BodyWriter,
+            cancel: *std.atomic.Value(bool),
+            scratch: std.ArrayList(u8) = .empty,
+
+            fn onChunk(raw_ctx: *anyopaque, samples: []const f32, _: u32) audio.BackendError!void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                self.scratch.clearRetainingCapacity();
+                self.scratch.ensureTotalCapacity(self.gpa, samples.len * 2) catch return error.OutOfMemory;
+                for (samples) |s| {
+                    const clamped = std.math.clamp(s, -1.0, 1.0);
+                    const scaled: i32 = @intFromFloat(@round(clamped * 32767.0));
+                    const pcm: i16 = @intCast(std.math.clamp(scaled, -32768, 32767));
+                    var le: [2]u8 = undefined;
+                    std.mem.writeInt(i16, &le, pcm, .little);
+                    self.scratch.appendSliceAssumeCapacity(&le);
+                }
+                self.bw.writer.writeAll(self.scratch.items) catch {
+                    self.cancel.store(true, .release);
+                    return error.Aborted;
+                };
+                self.bw.flush() catch {
+                    self.cancel.store(true, .release);
+                    return error.Aborted;
+                };
+            }
+        };
+        var sctx: StreamSinkCtx = .{ .gpa = gpa, .bw = &bw, .cancel = &cancel_flag };
+        defer sctx.scratch.deinit(gpa);
+
+        tts.synthesize(gpa, speech_req, .{ .ctx = &sctx, .onChunk = StreamSinkCtx.onChunk }, &cancel_flag) catch |err| {
+            if (err == error.Aborted) {
+                req.head.keep_alive = false;
+                return;
+            }
+            req.head.keep_alive = false;
+            return;
+        };
+        bw.end() catch {
+            req.head.keep_alive = false;
+            return;
+        };
+    } else {
+        const CollectSinkCtx = struct {
+            gpa: Allocator,
+            samples: std.ArrayList(f32) = .empty,
+            sample_rate: u32,
+
+            fn onChunk(raw_ctx: *anyopaque, chunk: []const f32, sr: u32) audio.BackendError!void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                self.sample_rate = sr;
+                self.samples.appendSlice(self.gpa, chunk) catch return error.OutOfMemory;
+            }
+        };
+        var cctx: CollectSinkCtx = .{ .gpa = gpa, .sample_rate = tts.sample_rate };
+        defer cctx.samples.deinit(gpa);
+
+        tts.synthesize(gpa, speech_req, .{ .ctx = &cctx, .onChunk = CollectSinkCtx.onChunk }, &cancel_flag) catch |err| {
+            const msg = switch (err) {
+                error.UnsupportedVoice => "unknown voice identifier",
+                error.OutOfMemory => "out of memory during speech synthesis",
+                else => "TTS synthesis failed",
+            };
+            try respondJsonError(gpa, req, .internal_server_error, msg);
+            return;
+        };
+
+        const wav_bytes = try audio.wav.encodePcm16Wav(gpa, cctx.samples.items, cctx.sample_rate);
+        defer gpa.free(wav_bytes);
+        try req.respond(wav_bytes, .{ .status = .ok, .extra_headers = &wav_headers });
+    }
+}
+
+/// Extracted fields from an OpenAI `/v1/audio/transcriptions` body.
+pub const ParsedTranscription = struct {
+    wav_bytes: []const u8,
+    language: ?[]const u8 = null,
+    clean_mode: bool = true,
+};
+
+/// Parses either a raw WAV payload or a `multipart/form-data` upload containing
+/// a `file` part plus optional `language` and `mode` (`clean` / `verbatim`) parts.
+pub fn parseTranscriptionBody(body: []const u8, content_type: []const u8) error{InvalidMultipart}!ParsedTranscription {
+    if (body.len >= 4 and std.mem.eql(u8, body[0..4], "RIFF")) {
+        return .{ .wav_bytes = body };
+    }
+    const boundary = extractBoundary(content_type) orelse return error.InvalidMultipart;
+
+    var res: ParsedTranscription = .{ .wav_bytes = &.{} };
+    var found_file = false;
+    var pos: usize = 0;
+
+    while (pos < body.len) {
+        const dash_idx = findBoundary(body, pos, boundary) orelse break;
+        pos = dash_idx + 2 + boundary.len;
+        if (pos + 2 <= body.len and std.mem.eql(u8, body[pos .. pos + 2], "--")) break;
+        if (pos + 2 <= body.len and std.mem.eql(u8, body[pos .. pos + 2], "\r\n")) {
+            pos += 2;
+        } else if (pos < body.len and body[pos] == '\n') {
+            pos += 1;
+        }
+
+        const hdr_end = std.mem.find(u8, body[pos..], "\r\n\r\n") orelse break;
+        const headers_slice = body[pos .. pos + hdr_end];
+        const data_start = pos + hdr_end + 4;
+        const next_b = findBoundary(body, data_start, boundary) orelse body.len;
+        var data_end = next_b;
+        if (data_end >= data_start + 2 and std.mem.eql(u8, body[data_end - 2 .. data_end], "\r\n")) {
+            data_end -= 2;
+        } else if (data_end > data_start and body[data_end - 1] == '\n') {
+            data_end -= 1;
+        }
+        const part_data = body[data_start..data_end];
+        pos = next_b;
+
+        if (headerHasFieldName(headers_slice, "file")) {
+            res.wav_bytes = part_data;
+            found_file = true;
+        } else if (headerHasFieldName(headers_slice, "language")) {
+            const trimmed = std.mem.trim(u8, part_data, " \t\r\n");
+            if (trimmed.len > 0) res.language = trimmed;
+        } else if (headerHasFieldName(headers_slice, "mode")) {
+            const trimmed = std.mem.trim(u8, part_data, " \t\r\n");
+            if (std.mem.eql(u8, trimmed, "verbatim")) res.clean_mode = false;
+        }
+    }
+
+    if (!found_file or res.wav_bytes.len == 0) return error.InvalidMultipart;
+    return res;
+}
+
+/// Parses an OpenAI `POST /v1/audio/speech` JSON payload into `audio.SpeechRequest`.
+pub fn parseSpeechRequest(root: std.json.Value) error{InvalidSpeechRequest}!audio.SpeechRequest {
+    if (root != .object) return error.InvalidSpeechRequest;
+    const obj = root.object;
+    const input_val = obj.get("input") orelse return error.InvalidSpeechRequest;
+    if (input_val != .string or std.mem.trim(u8, input_val.string, " \t\r\n").len == 0) {
+        return error.InvalidSpeechRequest;
+    }
+
+    var req: audio.SpeechRequest = .{ .input = input_val.string };
+    if (obj.get("voice")) |v| {
+        if (v == .string and v.string.len > 0) req.voice = v.string;
+    }
+    if (obj.get("language")) |v| {
+        if (v == .string and v.string.len > 0) req.language = v.string;
+    }
+    if (obj.get("speed")) |v| {
+        const sp: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => return error.InvalidSpeechRequest,
+        };
+        if (sp <= 0.0 or sp > 4.0) return error.InvalidSpeechRequest;
+        req.speed = sp;
+    }
+    if (obj.get("response_format")) |v| {
+        if (v != .string) return error.InvalidSpeechRequest;
+        if (std.mem.eql(u8, v.string, "pcm")) {
+            req.response_format = .pcm;
+        } else if (std.mem.eql(u8, v.string, "wav")) {
+            req.response_format = .wav;
+        } else {
+            return error.InvalidSpeechRequest;
+        }
+    }
+    return req;
+}
+
+/// Formats an OpenAI-compatible transcription JSON response.
+pub fn formatTranscriptionJson(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+    language: []const u8,
+    elapsed_ms: f64,
+) Allocator.Error!void {
+    try out.appendSlice(gpa, "{\"text\":");
+    try openai.appendJsonString(gpa, out, text);
+    if (language.len > 0) {
+        try out.appendSlice(gpa, ",\"language\":");
+        try openai.appendJsonString(gpa, out, language);
+    }
+    try out.print(gpa, ",\"elapsed_ms\":{d:.2}}}\n", .{elapsed_ms});
+}
+
+fn extractBoundary(content_type: []const u8) ?[]const u8 {
+    const key = "boundary=";
+    const idx = std.mem.find(u8, content_type, key) orelse return null;
+    var rest = content_type[idx + key.len ..];
+    if (std.mem.findScalar(u8, rest, ';')) |semi| rest = rest[0..semi];
+    rest = std.mem.trim(u8, rest, " \t\"");
+    return if (rest.len > 0) rest else null;
+}
+
+fn findBoundary(buf: []const u8, from: usize, boundary: []const u8) ?usize {
+    var i = from;
+    while (i + 2 + boundary.len <= buf.len) {
+        if (buf[i] == '-' and buf[i + 1] == '-' and std.mem.eql(u8, buf[i + 2 .. i + 2 + boundary.len], boundary)) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn headerHasFieldName(headers: []const u8, field: []const u8) bool {
+    var needle_buf: [64]u8 = undefined;
+    const needle = std.mem.print(&needle_buf, "name=\"{s}\"", .{field}) catch return false;
+    return std.mem.find(u8, headers, needle) != null;
+}
+
+fn findHeaderValue(req: *std.http.Server.Request, name: []const u8) ?[]const u8 {
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    }
+    return null;
+}
+
+fn readBodyLimited(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    max_bytes: usize,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!?[]u8 {
+    var transfer_buf: [4096]u8 = undefined;
+    const reader = try req.readerExpectContinue(&transfer_buf);
+    return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => return null,
+        else => return err,
+    };
+}
+
+fn respondJsonError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    message: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"error\":{\"message\":");
+    try openai.appendJsonString(gpa, &out, message);
+    try out.appendSlice(gpa, ",\"type\":\"invalid_request_error\"}}\n");
+    try req.respond(out.items, .{ .status = status, .extra_headers = &json_headers });
+}
+
+test "parseTranscriptionBody extracts multipart file, language, and verbatim mode" {
+    const body =
+        "--BOUND123\r\n" ++
+        "Content-Disposition: form-data; name=\"language\"\r\n\r\n" ++
+        "fr\r\n" ++
+        "--BOUND123\r\n" ++
+        "Content-Disposition: form-data; name=\"mode\"\r\n\r\n" ++
+        "verbatim\r\n" ++
+        "--BOUND123\r\n" ++
+        "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n" ++
+        "Content-Type: audio/wav\r\n\r\n" ++
+        "RIFFdummywavpayload\r\n" ++
+        "--BOUND123--\r\n";
+
+    const parsed = try parseTranscriptionBody(body, "multipart/form-data; boundary=BOUND123");
+    try std.testing.expectEqualStrings("RIFFdummywavpayload", parsed.wav_bytes);
+    try std.testing.expectEqualStrings("fr", parsed.language.?);
+    try std.testing.expect(!parsed.clean_mode);
+}
+
+test "parseSpeechRequest validates OpenAI fields and defaults" {
+    const gpa = std.testing.allocator;
+    var p = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"model\":\"voxtream3\",\"input\":\"Bonjour !\",\"voice\":\"amy\",\"response_format\":\"wav\",\"speed\":1.25,\"language\":\"fr\"}",
+        .{},
+    );
+    defer p.deinit();
+    const req = try parseSpeechRequest(p.value);
+    try std.testing.expectEqualStrings("Bonjour !", req.input);
+    try std.testing.expectEqualStrings("amy", req.voice);
+    try std.testing.expectEqual(audio.OutputFormat.wav, req.response_format);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), req.speed, 1e-6);
+    try std.testing.expectEqualStrings("fr", req.language.?);
+
+    var bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"input\":\"   \"}", .{});
+    defer bad.deinit();
+    try std.testing.expectError(error.InvalidSpeechRequest, parseSpeechRequest(bad.value));
+}
+
+test "formatTranscriptionJson emits valid escaped JSON" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try formatTranscriptionJson(gpa, &out, "Bonjour \"Neutrino\" !", "fr", 182.4);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("Bonjour \"Neutrino\" !", parsed.value.object.get("text").?.string);
+    try std.testing.expectEqualStrings("fr", parsed.value.object.get("language").?.string);
+}

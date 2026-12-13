@@ -8,6 +8,8 @@ const vision = @import("vision");
 const session = @import("common.zig");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
+const vram_arbiter = @import("vram_arbiter.zig");
+const audio_http = @import("audio_http.zig");
 const page_cache = @import("page_cache.zig");
 const metrics = @import("metrics.zig");
 
@@ -37,6 +39,8 @@ pub const Config = struct {
     max_connections: u32 = 64,
     /// Socket read timeout in seconds for idle/slow clients (`#50`).
     read_timeout_sec: u32 = 30,
+    /// Optional runtime STT/TTS audio handler context (`#72`).
+    audio_ctx: audio_http.AudioContext = .{},
 };
 
 /// Live server telemetry returned by `GET /health`.
@@ -60,6 +64,7 @@ pub const TelemetrySnapshot = struct {
     moe_hit_rate: f64 = 1.0,
     moe_policy: elastic_moe.Policy = .auto,
     vision_enabled: bool = false,
+    aux: vram_arbiter.Snapshot = .{},
 };
 
 const DeltaItem = struct {
@@ -263,6 +268,7 @@ pub const MultiClientHub = struct {
                 .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
                 .moe_policy = if (es) |s| s.active_policy else .auto,
                 .vision_enabled = sched.hasVision(),
+                .aux = sched.auxTelemetry(),
             },
         };
     }
@@ -328,6 +334,7 @@ pub const MultiClientHub = struct {
             .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
             .moe_policy = if (es) |s| s.active_policy else .auto,
             .vision_enabled = self.sched.hasVision(),
+            .aux = self.sched.auxTelemetry(),
         };
         self.telemetry_mu.unlock(self.io);
     }
@@ -395,6 +402,7 @@ pub const MultiClientHub = struct {
     }
 
     fn handleAutoVramTick(self: *MultiClientHub, ema_decode_tps: f64) void {
+        _ = self.sched.tickAuxEvictions();
         const es = self.sched.elasticStats() orelse return;
         const mi = cuda.memInfo() catch return;
         const card_used_mib = mi.used() >> 20;

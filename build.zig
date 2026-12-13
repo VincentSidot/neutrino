@@ -58,6 +58,8 @@ const BuildProfile = struct {
     mtp_draft_vocab: ?u32 = null,
     mtp_head_q4k: ?bool = null,
     mtp_ple: ?[]const u8 = null,
+    enable_stt: ?bool = null,
+    enable_tts: ?bool = null,
 };
 
 fn resolveProfilePath(b: *std.Build, arg: []const u8) []const u8 {
@@ -380,6 +382,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "weights", .module = weights_mod },
         },
     });
+    const audio_mod = b.createModule(.{
+        .root_source_file = b.path("src/audio/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const serve_mod = b.createModule(.{
         .root_source_file = b.path("src/serve/root.zig"),
         .target = target,
@@ -390,6 +397,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "tokenizer", .module = tokenizer_mod },
             .{ .name = "vision", .module = vision_mod },
+            .{ .name = "audio", .module = audio_mod },
             .{ .name = "quant", .module = quant.module(b, &cache) },
             .{ .name = "runtime", .module = runtime.module(b, &cache) },
             .{ .name = "models", .module = models.module(b, &cache) },
@@ -460,6 +468,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "weights", .module = weights_mod },
         .{ .name = "tokenizer", .module = tokenizer_mod },
         .{ .name = "vision", .module = vision_mod },
+        .{ .name = "audio", .module = audio_mod },
         .{ .name = "serve", .module = serve_mod },
         .{ .name = "cuda", .module = cuda_mod },
         .{ .name = "validate", .module = validate_mod },
@@ -616,7 +625,11 @@ pub fn build(b: *std.Build) void {
         mtp_options.addOption(u32, "gen", b.option(u32, "mtp-gen", "Greedy tokens to generate and verify losslessly") orelse 128);
         mtp_options.addOption([]const u8, "ple", b.option([]const u8, "mtp-ple", "Host PLE Shard 2 backend: mmap (default), prefetch (MADV_WILLNEED), or direct (0-RAM O_DIRECT + io_uring QD=16)") orelse prof.mtp_ple orelse "mmap");
 
+        const enable_stt = b.option(bool, "enable-stt", "Compile native NVPTX STT backend into neutrino-serve (#72, #73)") orelse prof.enable_stt orelse false;
+        const enable_tts = b.option(bool, "enable-tts", "Compile native NVPTX TTS backend into neutrino-serve (#72, #74)") orelse prof.enable_tts orelse false;
         const serve_options = b.addOptions();
+        serve_options.addOption(bool, "enable_stt", enable_stt);
+        serve_options.addOption(bool, "enable_tts", enable_tts);
         serve_options.addOption([]const u8, "default_model_path", b.fmt(
             "{s}/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
             .{home},

@@ -33,6 +33,7 @@ const tool_mask = @import("tool_mask.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
+const vram_arbiter = @import("vram_arbiter.zig");
 const common = @import("common.zig");
 const session = common;
 
@@ -579,6 +580,8 @@ pub fn Scheduler(comptime Spec: type) type {
         // Optional elastic MoE expert VRAM pool (`-Delastic-vram=true`, `#22`).
         elastic_pool: if (Spec.is_moe) ?ElasticPool else void = if (Spec.is_moe) null else @as(void, {}),
         moe_log_buf: []u32 = &.{},
+        // Unified auxiliary GPU VRAM residency manager (`vision`, `stt`, `tts`, `#72`).
+        arbiter: vram_arbiter.VramArbiter,
         // Optional ephemeral GPU vision encoder (`--mmproj`, `#67`, 0 MiB VRAM at rest)
         // + 64 MiB host-RAM LRU cache of encoded image embeddings (0 MiB VRAM, 0 ms repeat turns).
         vision_enc: ?vision.VisionEncoder = null,
@@ -810,11 +813,17 @@ pub fn Scheduler(comptime Spec: type) type {
             else
                 @max(1, @min(config.prefill_chunk, prefill_rows));
 
+            var arbiter = vram_arbiter.VramArbiter.init(io, config.vram_limit >> 20);
             var vision_enc: ?vision.VisionEncoder = null;
             if (config.mmproj_path) |mp| {
                 if (config.vision_kernel_image) |vk| {
                     var enc = try vision.VisionEncoder.open(gpa, io, mp, vk);
                     enc.vram_ceiling_bytes = config.vram_limit;
+                    arbiter.register(.vision, .{
+                        .initial_state = .pinned_host,
+                        .pinned_bytes = enc.weights_bytes,
+                        .idle_ttl_ms = 0,
+                    });
                     vision_enc = enc;
                 }
             }
@@ -848,6 +857,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 .ngram_index = ngram_index,
                 .elastic_pool = elastic_pool,
                 .moe_log_buf = moe_log_buf,
+                .arbiter = arbiter,
                 .vision_enc = vision_enc,
             };
         }
@@ -996,42 +1006,8 @@ pub fn Scheduler(comptime Spec: type) type {
             if (miss_imgs.items.len > 0) {
                 // Sync backbone stream before borrowing elastic slabs / allocating ephemeral vision arena.
                 try self.main_gpu.wait();
-
-                const BorrowCtx = struct {
-                    sched: *Self,
-                    fn acquire(raw_ctx: *anyopaque, need_bytes: u64) u64 {
-                        const c: *@This() = @ptrCast(@alignCast(raw_ctx));
-                        if (comptime Spec.is_moe) {
-                            if (c.sched.elastic_pool) |*ep| {
-                                const prev_mib = ep.stats().vram_moe_mib;
-                                const need_mib = (need_bytes + ElasticPool.slab_bytes + (1 << 20) - 1) >> 20;
-                                const target_mib = prev_mib -| need_mib;
-                                _ = ep.setBudget(target_mib, null, c.sched.main_gpu.stream, false) catch {};
-                                return prev_mib;
-                            }
-                        }
-                        return 0;
-                    }
-                    fn release(raw_ctx: *anyopaque, prev_mib: u64) void {
-                        const c: *@This() = @ptrCast(@alignCast(raw_ctx));
-                        if (comptime Spec.is_moe) {
-                            if (c.sched.elastic_pool) |*ep| {
-                                if (prev_mib > 0) _ = ep.setBudget(prev_mib, null, c.sched.main_gpu.stream, true) catch {};
-                            }
-                        }
-                    }
-                };
-                var borrow_ctx: BorrowCtx = .{ .sched = self };
-                const borrow_hook: ?vision.VramBorrowHook = if (comptime Spec.is_moe)
-                    (if (self.elastic_pool != null) .{
-                        .ctx = &borrow_ctx,
-                        .acquire = BorrowCtx.acquire,
-                        .release = BorrowCtx.release,
-                    } else null)
-                else
-                    null;
-
-                const fresh = try ve.encodeBatch(self.gpa, self.io, miss_imgs.items, null, borrow_hook);
+                self.bindArbiterElastic();
+                const fresh = try ve.encodeBatch(self.gpa, self.io, miss_imgs.items, null, self.arbiter.asVisionBorrowHook());
                 defer self.gpa.free(fresh);
                 for (fresh, miss_indices.items) |enc, dst_i| {
                     encoded[dst_i] = enc;
@@ -1339,6 +1315,48 @@ pub fn Scheduler(comptime Spec: type) type {
                 if (self.elastic_pool) |*ep| return ep.stats();
             }
             return null;
+        }
+
+        /// Returns live auxiliary GPU residency telemetry (`vision`, `stt`, `tts`, `#72`).
+        pub fn auxTelemetry(self: *Self) vram_arbiter.Snapshot {
+            return self.arbiter.snapshot();
+        }
+
+        /// Evicts any idle TTL-resident auxiliary GPU engines and restores MoE VRAM slabs (`#72`).
+        pub fn tickAuxEvictions(self: *Self) u32 {
+            self.bindArbiterElastic();
+            const ts = std.Io.Clock.awake.now(self.io);
+            const now_ms: i64 = @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
+            return self.arbiter.tickEvictions(now_ms);
+        }
+
+        fn bindArbiterElastic(self: *Self) void {
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool != null) {
+                    const adapter = struct {
+                        fn current(raw: *anyopaque) u64 {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            return if (s.elastic_pool) |*ep| ep.stats().vram_moe_mib else 0;
+                        }
+                        fn set(raw: *anyopaque, target_mib: u64, sync: bool) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            if (s.elastic_pool) |*ep| {
+                                _ = ep.setBudget(target_mib, null, s.main_gpu.stream, sync) catch |err| {
+                                    std.log.warn("arbiter elastic rebalance failed: {t}", .{err});
+                                };
+                            }
+                        }
+                    };
+                    self.arbiter.setElasticHook(.{
+                        .ctx = self,
+                        .currentMoeMib = adapter.current,
+                        .setMoeMib = adapter.set,
+                        .slab_bytes = ElasticPool.slab_bytes,
+                    });
+                    return;
+                }
+            }
+            self.arbiter.setElasticHook(null);
         }
 
         /// Returns combined L2 (`RadixPageCache`) and L3 (`DiskCache`) telemetry (`#68`, `#69`).

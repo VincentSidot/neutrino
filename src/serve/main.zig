@@ -176,6 +176,10 @@ pub fn main(init: std.process.Init) Error!void {
             .ui_dir = ui_dir,
             .api_key = api_key,
             .max_vram_ceiling_mib = vram_max_mib,
+            .audio_ctx = .{
+                .stt_compiled = serve_options.enable_stt,
+                .tts_compiled = serve_options.enable_tts,
+            },
         });
     } else {
         const mtp_prefill_images = @import("mtp_prefill_images").images;
@@ -195,6 +199,10 @@ pub fn main(init: std.process.Init) Error!void {
             .default_reasoning_effort = reasoning_effort,
             .ui_dir = ui_dir,
             .api_key = api_key,
+            .audio_ctx = .{
+                .stt_compiled = serve_options.enable_stt,
+                .tts_compiled = serve_options.enable_tts,
+            },
         });
     }
 }

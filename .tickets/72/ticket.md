@@ -32,6 +32,7 @@ Generalize the pinned-host / ephemeral GPU residency mechanism introduced for Vi
 ## Log
 
 - 2026-12-13 created (OPEN)
+- 2026-12-13 note: Implemented VramArbiter (src/serve/vram_arbiter.zig), src/audio/{root,wav}.zig, src/serve/audio_http.zig (/v1/audio/transcriptions & /v1/audio/speech), profiles/voice-1m.zon, comptime -Denable-stt/-Denable-tts gating, and Vision borrow migration in scheduler.zig. CPU lint (0 err, 33 warn), unit tests (default + max-slots=8), and both voice-1m & full-1m builds pass. Pending live GPU test-qwen4-vision check before closing.
 
 ## Attachments
 

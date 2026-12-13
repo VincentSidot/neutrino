@@ -1,0 +1,16 @@
+.{
+    .description = "Voice-ready 1M context: full-1m + native STT/TTS audio endpoints enabled (#72-#74)",
+    .max_slots = 4,
+    .max_rows = 6,
+    .prefill_rows = 1024,
+    .act_bits = 8,
+    .mtp_head_q4k = true,
+    .mtp_draft_vocab = 65536,
+    .kv_q4_1 = true,
+    .kv_host = true,
+    .kv_hot_blocks = 512,
+    .max_ctx = 1048576,
+    .elastic_vram = true,
+    .enable_stt = true,
+    .enable_tts = true,
+}

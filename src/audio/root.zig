@@ -1,0 +1,128 @@
+//! Pure-Zig audio interfaces and shared PCM/WAV codecs (`#72`).
+//!
+//! Concrete NVPTX backends (`#73` Cohere Transcribe 2.0 Nano STT, `#74`
+//! VoXtream3 full-stream TTS) plug into `SttBackend` and `TtsBackend` so the
+//! serving layer (`src/serve/audio_http.zig`) and `VramArbiter` stay decoupled
+//! from model implementations and compile-time feature flags.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Pure-Zig RIFF WAV PCM16/F32 codec and linear resampler.
+pub const wav = @import("wav.zig");
+
+/// Errors returned by pluggable STT and TTS engines.
+pub const BackendError = error{
+    NotEnabled,
+    NotConfigured,
+    InvalidAudio,
+    InvalidInput,
+    UnsupportedVoice,
+    Aborted,
+    BackendFailed,
+    OutOfMemory,
+};
+
+/// Parameters for a single Speech-to-Text transcription request (`POST /v1/audio/transcriptions`).
+pub const TranscriptionRequest = struct {
+    /// Decoded mono floating-point PCM samples in `[-1.0, 1.0]`.
+    pcm: []const f32,
+    /// Sample rate of `pcm` in Hz (backends resample to their native rate as needed).
+    sample_rate: u32,
+    /// Optional ISO language code (`"auto"`, `"fr"`, `"en"`, ...); `null` means auto-detect.
+    language: ?[]const u8 = null,
+    /// Clean disfluencies (`true`) vs verbatim transcript (`false`).
+    clean_mode: bool = true,
+};
+
+/// Completed Speech-to-Text transcription result.
+pub const TranscriptionResult = struct {
+    /// UTF-8 transcribed text owned by the caller's `gpa`.
+    text: []u8,
+    /// Detected or requested language code owned by `gpa` (empty if unknown).
+    language: []u8,
+    /// End-to-end transcription wall time in milliseconds.
+    elapsed_ms: f64 = 0.0,
+
+    /// Releases heap buffers allocated for this result.
+    pub fn deinit(self: *TranscriptionResult, gpa: Allocator) void {
+        gpa.free(self.text);
+        gpa.free(self.language);
+        self.* = undefined;
+    }
+};
+
+/// Pluggable Speech-to-Text backend interface (`#73` Cohere Transcribe 2.0 Nano).
+pub const SttBackend = struct {
+    ctx: *anyopaque,
+    model_name: []const u8,
+    transcribeFn: *const fn (
+        ctx: *anyopaque,
+        gpa: Allocator,
+        req: TranscriptionRequest,
+    ) BackendError!TranscriptionResult,
+
+    /// Transcribes `req` using the registered STT engine.
+    pub fn transcribe(self: SttBackend, gpa: Allocator, req: TranscriptionRequest) BackendError!TranscriptionResult {
+        return self.transcribeFn(self.ctx, gpa, req);
+    }
+};
+
+/// Audio output wire format for `POST /v1/audio/speech`.
+pub const OutputFormat = enum {
+    /// Raw 24 kHz mono little-endian signed 16-bit PCM (lowest latency streaming).
+    pcm,
+    /// Complete RIFF WAV container (16-bit mono PCM).
+    wav,
+};
+
+/// Parameters for a single Text-to-Speech request (`POST /v1/audio/speech`).
+pub const SpeechRequest = struct {
+    /// UTF-8 text to speak.
+    input: []const u8,
+    /// Voice identifier / cached speaker prompt key.
+    voice: []const u8 = "default",
+    /// Optional language hint (`"fr"`, `"en"`, ...).
+    language: ?[]const u8 = null,
+    /// Optional speaking-rate multiplier or target syllables/sec (`1.0` = default).
+    speed: f32 = 1.0,
+    /// Output container format (`pcm` for streaming, `wav` for buffered file).
+    response_format: OutputFormat = .pcm,
+};
+
+/// Streaming PCM chunk callback invoked by `TtsBackend.synthesize`.
+pub const PcmSink = struct {
+    ctx: *anyopaque,
+    /// Receives one mono float32 PCM frame (`[-1.0, 1.0]`) at `sample_rate`.
+    /// Returning `error.Aborted` immediately cancels synthesis (barge-in).
+    onChunk: *const fn (ctx: *anyopaque, samples: []const f32, sample_rate: u32) BackendError!void,
+};
+
+/// Pluggable Text-to-Speech backend interface (`#74` VoXtream3).
+pub const TtsBackend = struct {
+    ctx: *anyopaque,
+    model_name: []const u8,
+    sample_rate: u32,
+    synthesizeFn: *const fn (
+        ctx: *anyopaque,
+        gpa: Allocator,
+        req: SpeechRequest,
+        sink: PcmSink,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) BackendError!void,
+
+    /// Synthesizes `req`, pushing PCM chunks into `sink` until completion or `cancel_flag`.
+    pub fn synthesize(
+        self: TtsBackend,
+        gpa: Allocator,
+        req: SpeechRequest,
+        sink: PcmSink,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) BackendError!void {
+        return self.synthesizeFn(self.ctx, gpa, req, sink, cancel_flag);
+    }
+};
+
+test {
+    _ = wav;
+}

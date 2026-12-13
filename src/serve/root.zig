@@ -15,6 +15,10 @@ pub const page_cache = @import("page_cache.zig");
 pub const disk_cache = @import("disk_cache.zig");
 /// Elastic MoE expert VRAM slabs, zero-copy pinned mirror, and adaptive auto cache (`#22`).
 pub const elastic_moe = @import("elastic_moe.zig");
+/// Unified auxiliary GPU VRAM residency manager for vision, STT, and TTS (`#72`).
+pub const vram_arbiter = @import("vram_arbiter.zig");
+/// OpenAI-compatible `/v1/audio/*` HTTP handlers (`#72`).
+pub const audio_http = @import("audio_http.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
 pub const scheduler = @import("scheduler.zig");
 /// Stateful Qwen4-35B-A3B + native MTP (`blk.40`) streaming session.
@@ -39,6 +43,8 @@ test {
     _ = page_cache;
     _ = disk_cache;
     _ = elastic_moe;
+    _ = vram_arbiter;
+    _ = audio_http;
     _ = scheduler;
     _ = session;
     _ = tool_call;

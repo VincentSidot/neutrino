@@ -42,8 +42,12 @@ pub const Error = common.Error;
 
 /// Configuration for initializing a `Qwen4Session`.
 pub const Config = struct {
-    /// Path to Shard 1 of the Qwen4 GGUF (`...-00001-of-00002.gguf`).
+    /// Path to Shard 1 of the Qwen4 GGUF (`...-00001-of-00002.gguf` or single-file GGUF).
     model_path: []const u8,
+    /// Optional explicit path to the host PLE GGUF shard (`--ple-path`).
+    ple_path: ?[]const u8 = null,
+    /// Optional advertised model identifier (`--model-name`; defaults to GGUF `general.name`).
+    model_name: ?[]const u8 = null,
     /// Host PLE Shard 2 backend (`mmap`, `prefetch`, or `direct_uring`).
     ple_mode: weights.ple.Mode = .mmap,
     /// Hard VRAM ceiling in bytes (default: 22 GiB for desktop safety).
@@ -90,6 +94,8 @@ fn loadArena(
 pub const Qwen4Session = struct {
     gpa: Allocator,
     io: std.Io,
+    /// Advertised model identifier resolved from `--model-name`, GGUF `general.name`, or spec default.
+    model_name: []u8,
     context: cuda.Context,
     tok: tokenizer.Tokenizer,
     ple: PleSource,
@@ -123,12 +129,17 @@ pub const Qwen4Session = struct {
         var diag: weights.gguf.Diagnostic = .{};
         var header = try weights.gguf.parseFile(gpa, io, .cwd(), config.model_path, &diag);
         defer header.deinit();
-        try weights.verify(&header, main_model.profile, &diag);
+        try weights.verifyCompatible(&header, main_model.profile.arch, main_layout.placements, &diag);
+        try weights.verifyCompatible(&header, main_model.profile.arch, main_layout.elastic_placements, &diag);
+
+        const resolved_name = common.resolveModelId(config.model_name, &header, main_model.desc.name);
+        const model_name = try gpa.dupe(u8, resolved_name);
+        errdefer gpa.free(model_name);
 
         var tok = try tokenizer.Tokenizer.fromGguf(gpa, &header);
         errdefer tok.deinit();
 
-        var ple = try PleSource.open(gpa, io, &header, config.model_path, config.ple_mode);
+        var ple = try PleSource.openWithPath(gpa, io, &header, config.model_path, config.ple_path, config.ple_mode);
         errdefer ple.deinit(gpa, io);
 
         try cuda.init();
@@ -149,7 +160,13 @@ pub const Qwen4Session = struct {
         };
         errdefer main_gpu.deinit();
 
-        const use_mtp = config.enable_mtp and max_rows > 1;
+        var use_mtp = config.enable_mtp and max_rows > 1;
+        if (use_mtp) {
+            common.verifyDraftCompatible(&header, main_model, mtp_model, &diag) catch |err| {
+                std.log.warn("GGUF lacks compatible blk.40 MTP tensors ({t}); disabling MTP", .{err});
+                use_mtp = false;
+            };
+        }
         var mtp_gpu: ?engine.Engine(mtp_layout) = null;
         errdefer if (mtp_gpu) |*m| m.deinit();
 
@@ -261,6 +278,7 @@ pub const Qwen4Session = struct {
         return .{
             .gpa = gpa,
             .io = io,
+            .model_name = model_name,
             .context = context,
             .tok = tok,
             .ple = ple,
@@ -301,6 +319,7 @@ pub const Qwen4Session = struct {
         self.main_gpu.deinit();
         self.ple.deinit(self.gpa, self.io);
         self.tok.deinit();
+        self.gpa.free(self.model_name);
         release(self.context.destroy());
     }
 

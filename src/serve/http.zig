@@ -116,6 +116,10 @@ const Backend = if (scheduler.is_multi_client) struct {
         return &self.hub.sched.tok;
     }
 
+    fn modelName(self: @This()) []const u8 {
+        return self.hub.sched.model_name;
+    }
+
     fn maxContext(_: @This()) u32 {
         return scheduler.ContinuousScheduler.max_ctx;
     }
@@ -147,6 +151,10 @@ const Backend = if (scheduler.is_multi_client) struct {
 
     fn tok(self: @This()) *const tokenizer.Tokenizer {
         return &self.sess.tok;
+    }
+
+    fn modelName(self: @This()) []const u8 {
+        return self.sess.model_name;
     }
 
     fn maxContext(_: @This()) u32 {
@@ -203,10 +211,11 @@ pub fn serveMultiClient(
     var hub = MultiClientHub.init(gpa, io, sched, config);
     defer hub.deinit();
 
+    const active_model = config.model_name orelse sched.model_name;
     const ps = sched.poolStats();
     std.debug.print(
         "neutrino-serve (multi-client) listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, vram={d}/{d} MiB)\n",
-        .{ config.host, config.port, model_id, scheduler.ContinuousScheduler.max_ctx, ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
+        .{ config.host, config.port, active_model, scheduler.ContinuousScheduler.max_ctx, ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
     );
 
     const accept_thread = std.Thread.spawn(.{}, acceptLoop, .{ &hub, &listener }) catch return error.OutOfMemory;
@@ -304,9 +313,10 @@ pub fn serve(
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
+    const active_model = config.model_name orelse sess.model_name;
     std.debug.print(
         "neutrino-serve listening on http://{s}:{d} (model={s}, max_ctx={d}, vram={d}/{d} MiB)\n",
-        .{ config.host, config.port, model_id, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
+        .{ config.host, config.port, active_model, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
     );
 
     var mstore = metrics.MetricsStore.init(io);
@@ -537,8 +547,9 @@ fn dispatchRequest(
         return;
     }
 
+    const active_model = config.model_name orelse backend.modelName();
     if (method == .GET and std.mem.eql(u8, path, "/v1/metrics")) {
-        const body = try mstore.renderJson(gpa, serverSnapshotFromTelemetry(backend.telemetry()));
+        const body = try mstore.renderJson(gpa, serverSnapshotFromTelemetry(active_model, backend.telemetry()));
         defer gpa.free(body);
         try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
         return;
@@ -546,10 +557,13 @@ fn dispatchRequest(
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
         const t = backend.telemetry();
-        var buf: [896]u8 = undefined;
-        const body = std.mem.print(
-            &buf,
-            "{{\"status\":\"ok\",\"model\":\"{s}\",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try out.appendSlice(gpa, "{\"status\":\"ok\",\"model\":");
+        try appendJsonString(gpa, &out, active_model);
+        try out.print(
+            gpa,
+            ",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
                 "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
                 "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
                 "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
@@ -557,7 +571,6 @@ fn dispatchRequest(
                 "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d}," ++
                 "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{}}}\n",
             .{
-                model_id,
                 t.max_ctx,
                 t.prefill_rows,
                 t.vram_used_mib,
@@ -578,21 +591,24 @@ fn dispatchRequest(
                 t.moe_policy.asStr(),
                 t.vision_enabled,
             },
-        ) catch "{\"status\":\"ok\"}\n";
-        try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+        );
+        try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         return;
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/v1/models")) {
         const has_vis = backend.hasVision();
         const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
-        var buf: [640]u8 = undefined;
-        const body = std.mem.print(
-            &buf,
-            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}}}}]}}\n",
-            .{ model_id, backend.maxContext(), input_json, has_vis },
-        ) catch "{\"object\":\"list\",\"data\":[]}\n";
-        try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try out.appendSlice(gpa, "{\"object\":\"list\",\"data\":[{\"id\":");
+        try appendJsonString(gpa, &out, active_model);
+        try out.print(
+            gpa,
+            ",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}}}}]}}\n",
+            .{ backend.maxContext(), input_json, has_vis },
+        );
+        try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         return;
     }
 
@@ -602,7 +618,7 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try handleCompletions(gpa, io, backend, mstore, req, req_id);
+        try handleCompletions(gpa, io, backend, mstore, config, req, req_id);
         return;
     }
 
@@ -1175,9 +1191,9 @@ fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: session.Error) std.Io.Writ
     try bw.end();
 }
 
-fn serverSnapshotFromTelemetry(t: TelemetrySnapshot) metrics.ServerSnapshot {
+fn serverSnapshotFromTelemetry(active_model: []const u8, t: TelemetrySnapshot) metrics.ServerSnapshot {
     return .{
-        .model = model_id,
+        .model = active_model,
         .max_ctx = t.max_ctx,
         .prefill_rows = t.prefill_rows,
         .vram_used_mib = t.vram_used_mib,
@@ -1362,9 +1378,11 @@ fn handleChatCompletions(
                 .extra_headers = &sse_headers,
             },
         });
+        const active_model = config.model_name orelse backend.modelName();
         var sse_ctx: SseChatContext = .{
             .gpa = gpa,
             .bw = &bw,
+            .model = active_model,
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
@@ -1458,7 +1476,8 @@ fn handleChatCompletions(
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        try formatChatResponse(gpa, &out, req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
+        const active_model = config.model_name orelse backend.modelName();
+        try openai.formatChatResponseForModel(gpa, &out, active_model, req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         const finish_str = if (stats.finish_reason == .length)
             "length"
@@ -1476,6 +1495,7 @@ fn handleCompletions(
     io: std.Io,
     backend: Backend,
     mstore: *metrics.MetricsStore,
+    config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
@@ -1553,9 +1573,11 @@ fn handleCompletions(
                 .extra_headers = &sse_headers,
             },
         });
+        const active_model = config.model_name orelse backend.modelName();
         var sse_ctx: SseCompletionContext = .{
             .gpa = gpa,
             .bw = &bw,
+            .model = active_model,
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
@@ -1602,7 +1624,8 @@ fn handleCompletions(
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        try formatCompletionResponse(gpa, &out, req_id, created, acc.content.items, stats);
+        const active_model = config.model_name orelse backend.modelName();
+        try openai.formatCompletionResponseForModel(gpa, &out, active_model, req_id, created, acc.content.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         logStats("cmpl", false, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());
@@ -1656,6 +1679,7 @@ const CollectContext = struct {
 const SseChatContext = struct {
     gpa: Allocator,
     bw: *std.http.BodyWriter,
+    model: []const u8,
     req_id: u64,
     created: i64,
     scratch: std.ArrayList(u8),
@@ -1665,8 +1689,13 @@ const SseChatContext = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
-            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
-            .{ self.req_id, self.created, model_id },
+            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
+        );
+        try appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.appendSlice(
+            self.gpa,
+            ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
         );
         try self.bw.writer.writeAll(self.scratch.items);
         try self.bw.flush();
@@ -1674,14 +1703,14 @@ const SseChatContext = struct {
 
     fn emitTextChunk(self: *SseChatContext, text: []const u8) anyerror!void {
         self.scratch.clearRetainingCapacity();
-        try formatChatSseChunk(self.gpa, &self.scratch, self.req_id, self.created, .content, text);
+        try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .content, text);
         try self.bw.writer.writeAll(self.scratch.items);
         try self.bw.flush();
     }
 
     fn emitToolCallChunk(self: *SseChatContext, index: u32, call: *const tool_call.ToolCall) anyerror!void {
         self.scratch.clearRetainingCapacity();
-        try formatChatToolCallSseChunk(self.gpa, &self.scratch, self.req_id, self.created, index, call);
+        try openai.formatChatToolCallSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, index, call);
         try self.bw.writer.writeAll(self.scratch.items);
         try self.bw.flush();
     }
@@ -1691,7 +1720,7 @@ const SseChatContext = struct {
         switch (kind) {
             .reasoning => {
                 self.scratch.clearRetainingCapacity();
-                try formatChatSseChunk(self.gpa, &self.scratch, self.req_id, self.created, .reasoning, text);
+                try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .reasoning, text);
                 self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
                 self.bw.flush() catch return error.CallbackFailed;
             },
@@ -1718,11 +1747,14 @@ const SseChatContext = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
-            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
+            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
+        );
+        try appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.print(
+            self.gpa,
+            ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
             .{
-                self.req_id,
-                self.created,
-                model_id,
                 finish_str,
                 stats.prompt_tokens,
                 stats.completion_tokens,
@@ -1746,6 +1778,7 @@ const SseChatContext = struct {
 const SseCompletionContext = struct {
     gpa: Allocator,
     bw: *std.http.BodyWriter,
+    model: []const u8,
     req_id: u64,
     created: i64,
     scratch: std.ArrayList(u8),
@@ -1755,9 +1788,11 @@ const SseCompletionContext = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
-            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":",
-            .{ self.req_id, self.created, model_id },
+            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
         );
+        try appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.appendSlice(self.gpa, ",\"choices\":[{\"index\":0,\"text\":");
         try appendJsonString(self.gpa, &self.scratch, text);
         try self.scratch.appendSlice(self.gpa, ",\"finish_reason\":null}]}\n\n");
         self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
@@ -1768,11 +1803,14 @@ const SseCompletionContext = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.print(
             self.gpa,
-            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n\ndata: [DONE]\n\n",
+            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
+        );
+        try appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.print(
+            self.gpa,
+            ",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n\ndata: [DONE]\n\n",
             .{
-                self.req_id,
-                self.created,
-                model_id,
                 stats.finish_reason.asStr(),
                 stats.prompt_tokens,
                 stats.completion_tokens,

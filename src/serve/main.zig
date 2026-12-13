@@ -27,6 +27,8 @@ pub fn main(init: std.process.Init) Error!void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var model_path: []const u8 = serve_options.default_model_path;
+    var ple_path: ?[]const u8 = null;
+    var model_name: ?[]const u8 = null;
     var mmproj_path: ?[]const u8 = null;
     var no_vision: bool = false;
     var host: []const u8 = "127.0.0.1";
@@ -54,6 +56,14 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             model_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--ple-path")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            ple_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--model-name")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            model_name = args[i];
         } else if (std.mem.eql(u8, arg, "--mmproj")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -144,6 +154,8 @@ pub fn main(init: std.process.Init) Error!void {
     if (comptime serve.scheduler.is_multi_client) {
         var sched = try serve.scheduler.ContinuousScheduler.init(gpa, io, .{
             .model_path = model_path,
+            .ple_path = ple_path,
+            .model_name = model_name,
             .ple_mode = ple_mode,
             .enable_mtp = enable_mtp,
             .prefill_chunk = prefill_chunk,
@@ -163,12 +175,15 @@ pub fn main(init: std.process.Init) Error!void {
             .auto_vram = auto_vram,
             .ui_dir = ui_dir,
             .api_key = api_key,
+            .model_name = model_name,
             .max_vram_ceiling_mib = vram_max_mib,
         });
     } else {
         const mtp_prefill_images = @import("mtp_prefill_images").images;
         var sess = try serve.session.Qwen4Session.init(gpa, io, .{
             .model_path = model_path,
+            .ple_path = ple_path,
+            .model_name = model_name,
             .ple_mode = ple_mode,
             .enable_mtp = enable_mtp,
             .mtp_prefill_images = mtp_prefill_images,
@@ -181,6 +196,7 @@ pub fn main(init: std.process.Init) Error!void {
             .default_reasoning_effort = reasoning_effort,
             .ui_dir = ui_dir,
             .api_key = api_key,
+            .model_name = model_name,
         });
     }
 }
@@ -195,7 +211,9 @@ fn parsePleMode(s: []const u8) ?weights.ple.Mode {
 fn printUsage() void {
     std.debug.print(
         \\usage: neutrino-serve [options]
-        \\  --model <path>              GGUF shard 1 path (default: Qwen4-35B-A3B-UD-IQ4_XS)
+        \\  --model <path>              GGUF shard 1 or single-file path (default: Qwen4-35B-A3B-UD-IQ4_XS)
+        \\  --ple-path <path>           Explicit GGUF path for per_layer_token_embd.weight (auto-detected if omitted)
+        \\  --model-name <id>           Advertised model ID for /v1/models & responses (default: GGUF general.name)
         \\  --mmproj <path>             Multimodal vision projector GGUF (auto-detected if present; 0 MiB VRAM at rest)
         \\  --no-vision                 Disable multimodal vision auto-detection
         \\  --host <ip>                 Bind address (default: 127.0.0.1)

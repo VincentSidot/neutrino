@@ -405,10 +405,23 @@ pub fn resolveToolControl(
     return .{ .mode = mode, .allowed_tools = allowed };
 }
 
-/// Formats one SSE `data: {...}\n\n` chunk for `/v1/chat/completions`.
+/// Formats one SSE `data: {...}\n\n` chunk for `/v1/chat/completions` using the default spec `model_id`.
 pub fn formatChatSseChunk(
     gpa: Allocator,
     out: *std.ArrayList(u8),
+    req_id: u64,
+    created: i64,
+    kind: session.DeltaKind,
+    text: []const u8,
+) Allocator.Error!void {
+    return formatChatSseChunkForModel(gpa, out, model_id, req_id, created, kind, text);
+}
+
+/// Formats one SSE `data: {...}\n\n` chunk for `/v1/chat/completions` with an explicit runtime `model`.
+pub fn formatChatSseChunkForModel(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    model: []const u8,
     req_id: u64,
     created: i64,
     kind: session.DeltaKind,
@@ -420,14 +433,16 @@ pub fn formatChatSseChunk(
     };
     try out.print(
         gpa,
-        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":",
-        .{ req_id, created, model_id, field },
+        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
+        .{ req_id, created },
     );
+    try appendJsonString(gpa, out, model);
+    try out.print(gpa, ",\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":", .{field});
     try appendJsonString(gpa, out, text);
     try out.appendSlice(gpa, "},\"finish_reason\":null}]}\n\n");
 }
 
-/// Formats one SSE `data: {...}\n\n` chunk carrying a parsed OpenAI tool call.
+/// Formats one SSE `data: {...}\n\n` chunk carrying a parsed OpenAI tool call using the default spec `model_id`.
 pub fn formatChatToolCallSseChunk(
     gpa: Allocator,
     out: *std.ArrayList(u8),
@@ -436,10 +451,29 @@ pub fn formatChatToolCallSseChunk(
     index: u32,
     call: *const tool_call.ToolCall,
 ) Allocator.Error!void {
+    return formatChatToolCallSseChunkForModel(gpa, out, model_id, req_id, created, index, call);
+}
+
+/// Formats one SSE `data: {...}\n\n` chunk carrying a parsed OpenAI tool call with an explicit runtime `model`.
+pub fn formatChatToolCallSseChunkForModel(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    model: []const u8,
+    req_id: u64,
+    created: i64,
+    index: u32,
+    call: *const tool_call.ToolCall,
+) Allocator.Error!void {
     try out.print(
         gpa,
-        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":",
-        .{ req_id, created, model_id, index },
+        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
+        .{ req_id, created },
+    );
+    try appendJsonString(gpa, out, model);
+    try out.print(
+        gpa,
+        ",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":",
+        .{index},
     );
     try appendJsonString(gpa, out, call.id);
     try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
@@ -449,7 +483,7 @@ pub fn formatChatToolCallSseChunk(
     try out.appendSlice(gpa, "}}]},\"finish_reason\":null}]}\n\n");
 }
 
-/// Formats a non-streaming `/v1/chat/completions` JSON response.
+/// Formats a non-streaming `/v1/chat/completions` JSON response using the default spec `model_id`.
 pub fn formatChatResponse(
     gpa: Allocator,
     out: *std.ArrayList(u8),
@@ -460,11 +494,28 @@ pub fn formatChatResponse(
     tool_calls: []const tool_call.ToolCall,
     stats: session.GenerateStats,
 ) Allocator.Error!void {
+    return formatChatResponseForModel(gpa, out, model_id, req_id, created, content, reasoning, tool_calls, stats);
+}
+
+/// Formats a non-streaming `/v1/chat/completions` JSON response with an explicit runtime `model`.
+pub fn formatChatResponseForModel(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    model: []const u8,
+    req_id: u64,
+    created: i64,
+    content: []const u8,
+    reasoning: []const u8,
+    tool_calls: []const tool_call.ToolCall,
+    stats: session.GenerateStats,
+) Allocator.Error!void {
     try out.print(
         gpa,
-        "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":",
-        .{ req_id, created, model_id },
+        "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":",
+        .{ req_id, created },
     );
+    try appendJsonString(gpa, out, model);
+    try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     if (tool_calls.len > 0 and std.mem.trim(u8, content, " \t\r\n").len == 0) {
         try out.appendSlice(gpa, "null");
     } else {
@@ -514,7 +565,7 @@ pub fn formatChatResponse(
     );
 }
 
-/// Formats a non-streaming `/v1/completions` JSON response.
+/// Formats a non-streaming `/v1/completions` JSON response using the default spec `model_id`.
 pub fn formatCompletionResponse(
     gpa: Allocator,
     out: *std.ArrayList(u8),
@@ -523,11 +574,26 @@ pub fn formatCompletionResponse(
     text: []const u8,
     stats: session.GenerateStats,
 ) Allocator.Error!void {
+    return formatCompletionResponseForModel(gpa, out, model_id, req_id, created, text, stats);
+}
+
+/// Formats a non-streaming `/v1/completions` JSON response with an explicit runtime `model`.
+pub fn formatCompletionResponseForModel(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    model: []const u8,
+    req_id: u64,
+    created: i64,
+    text: []const u8,
+    stats: session.GenerateStats,
+) Allocator.Error!void {
     try out.print(
         gpa,
-        "{{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":",
-        .{ req_id, created, model_id },
+        "{{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":",
+        .{ req_id, created },
     );
+    try appendJsonString(gpa, out, model);
+    try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"text\":");
     try appendJsonString(gpa, out, text);
     try out.print(
         gpa,
@@ -769,4 +835,27 @@ test "resolveToolControl handles allowed_tools, tool_mode, and OpenAI tool_choic
     const p5 = try std.json.parseFromSlice(ChatRequest, gpa, r5, .{ .ignore_unknown_fields = true });
     defer p5.deinit();
     try std.testing.expectError(error.InvalidToolMode, resolveToolControl(p5.value, null, &single_buf));
+}
+
+test "formatChatResponseForModel and formatChatSseChunkForModel emit and escape custom model names" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    const custom_name = "ukisai/Swift-Qwen4 \"35B\"";
+    try formatChatSseChunkForModel(gpa, &out, custom_name, 5, 1700000010, .content, "ok");
+    const sse_json = out.items["data: ".len .. out.items.len - 2];
+    var sse_parsed = try std.json.parseFromSlice(std.json.Value, gpa, sse_json, .{});
+    defer sse_parsed.deinit();
+    try std.testing.expectEqualStrings(custom_name, sse_parsed.value.object.get("model").?.string);
+
+    out.clearRetainingCapacity();
+    try formatChatResponseForModel(gpa, &out, custom_name, 5, 1700000010, "ok", "", &.{}, .{
+        .prompt_tokens = 8,
+        .completion_tokens = 2,
+        .finish_reason = .stop,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(custom_name, parsed.value.object.get("model").?.string);
 }

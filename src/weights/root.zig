@@ -14,6 +14,8 @@ pub const ple = @import("ple.zig");
 pub const Header = gguf.Header;
 /// See `gguf.verify`.
 pub const verify = gguf.verify;
+/// See `gguf.verifyCompatible`.
+pub const verifyCompatible = gguf.verifyCompatible;
 
 test {
     _ = gguf;

@@ -133,11 +133,13 @@ pub const LookupError = error{
     OutOfRange,
 };
 
-/// Errors of `verify`.
+/// Errors of `verify` and `verifyCompatible`.
 pub const VerifyError = error{
     ArchMismatch,
     DataOffsetMismatch,
     TensorCountMismatch,
+    /// A tensor required by the model layout is absent from the GGUF header.
+    TensorMissing,
     TensorNameMismatch,
     TensorFormatMismatch,
     TensorShapeMismatch,
@@ -367,6 +369,40 @@ pub fn verify(header: *const Header, expected: model.Profile, diag: ?*Diagnostic
     const arch = header.getString("general.architecture") catch return error.ArchMismatch;
     if (!std.mem.eql(u8, arch, expected.arch)) return error.ArchMismatch;
     if (!std.ascii.eqlIgnoreCase(header.sha256_hex, expected.header_sha256)) return error.DigestMismatch;
+}
+
+/// Checks that a parsed file is layout-compatible with a compiled model's
+/// `placements`: same architecture, and every consumed tensor exists in
+/// `header` with the exact same format, shape, and byte size.
+///
+/// Unlike `verify`, this ignores `data_offset`, tensor file ordering, tensor
+/// file offsets, extra unused tensors (e.g. an embedded PLE table), and
+/// `header_sha256`, allowing fine-tuned derivatives (such as Swift-Qwen4-35B-A3B)
+/// with the same quantisation recipe to load at runtime via `--model` without
+/// recompiling. Callers must load weights using `arena.readFromHeader` so
+/// runtime offsets from `header` are used.
+pub fn verifyCompatible(
+    header: *const Header,
+    expected_arch: []const u8,
+    placements: []const model.resolve.Placed,
+    diag: ?*Diagnostic,
+) VerifyError!void {
+    var local_diag: Diagnostic = .{};
+    const out_diag = diag orelse &local_diag;
+    const arch = header.getString("general.architecture") catch return error.ArchMismatch;
+    if (!std.mem.eql(u8, arch, expected_arch)) return error.ArchMismatch;
+
+    for (placements, 0..) |placed, index| {
+        const want = placed.tensor;
+        out_diag.tensor_index = index;
+        out_diag.setSubject(want.name);
+        const got = header.findTensor(want.name) orelse return error.TensorMissing;
+        if (got.format != want.format) return error.TensorFormatMismatch;
+        if (!std.mem.eql(u64, got.shape, want.shape)) return error.TensorShapeMismatch;
+        if (got.bytes != want.bytes) return error.TensorBytesMismatch;
+    }
+    out_diag.tensor_index = null;
+    out_diag.subject_len = 0;
 }
 
 /// Streaming reader state: position, running digest, bounds.

@@ -5,6 +5,7 @@ const std = @import("std");
 const quant = @import("quant");
 const model = @import("model");
 const gguf = @import("gguf.zig");
+const arena_mod = @import("arena.zig");
 const profile_zon = @import("profile_zon.zig");
 const synthetic = @import("testdata/synthetic.zig");
 
@@ -374,4 +375,119 @@ test "parseFile streams the header from disk" {
     defer in_memory.deinit();
     try testing.expectEqualStrings(in_memory.sha256_hex, from_disk.sha256_hex);
     try gguf.verify(&from_disk, try in_memory.profile("toy.gguf"), null);
+}
+
+test "verifyCompatible accepts reordered tensors, shifted offsets, extra tensors, and changed digest" {
+    var base_built = try buildDefault();
+    defer base_built.deinit(gpa);
+    var base_hdr = try parseBytes(base_built.bytes, null);
+    defer base_hdr.deinit();
+
+    // Build placements from the first 3 tensors of the base file.
+    var placements: [3]model.resolve.Placed = undefined;
+    var arena_off: u64 = 0;
+    for (0..3) |i| {
+        const t = base_hdr.tensors[i];
+        const dev_bytes = model.resolve.deviceBytes(t);
+        placements[i] = .{ .tensor = t, .arena_offset = arena_off, .device_bytes = dev_bytes };
+        arena_off = std.mem.alignForward(u64, arena_off + dev_bytes, model.resolve.arena_align);
+    }
+
+    // Derivative GGUF: different alignment (shifts data_offset and tensor offsets),
+    // reversed tensor order, plus an extra unused tensor (like embedded PLE).
+    const deriv_tensors = [_]synthetic.TensorSpec{
+        synthetic.tensorOf("per_layer_token_embd.weight", .f32, &.{ 64, 2 }, 0),
+        tensors[2],
+        tensors[1],
+        tensors[0],
+    };
+    var deriv_built = try synthetic.build(gpa, .{ .alignment = 128, .tensors = &deriv_tensors, .slack = 256 });
+    defer deriv_built.deinit(gpa);
+    var deriv_hdr = try parseBytes(deriv_built.bytes, null);
+    defer deriv_hdr.deinit();
+
+    // Strict verify rejects it, while verifyCompatible accepts it.
+    try testing.expectError(error.DataOffsetMismatch, gguf.verify(&deriv_hdr, try base_hdr.profile("base.gguf"), null));
+    var diag: gguf.Diagnostic = .{};
+    try gguf.verifyCompatible(&deriv_hdr, "toy", &placements, &diag);
+
+    // Rejects wrong arch, missing tensor, format mismatch, shape mismatch, bytes mismatch.
+    try testing.expectError(error.ArchMismatch, gguf.verifyCompatible(&deriv_hdr, "qwen4exp", &placements, &diag));
+
+    var missing = placements;
+    missing[1].tensor.name = "blk.99.missing.weight";
+    try testing.expectError(error.TensorMissing, gguf.verifyCompatible(&deriv_hdr, "toy", &missing, &diag));
+    try testing.expectEqualStrings("blk.99.missing.weight", diag.subject());
+
+    var bad_fmt = placements;
+    bad_fmt[2].tensor.format = .q4_k;
+    try testing.expectError(error.TensorFormatMismatch, gguf.verifyCompatible(&deriv_hdr, "toy", &bad_fmt, &diag));
+
+    var bad_shape = placements;
+    bad_shape[1].tensor.shape = &.{ 32, 2 };
+    try testing.expectError(error.TensorShapeMismatch, gguf.verifyCompatible(&deriv_hdr, "toy", &bad_shape, &diag));
+
+    var bad_bytes = placements;
+    bad_bytes[1].tensor.bytes += 4;
+    try testing.expectError(error.TensorBytesMismatch, gguf.verifyCompatible(&deriv_hdr, "toy", &bad_bytes, &diag));
+}
+
+test "arena.readFromHeader loads identical device bytes regardless of GGUF tensor order or data_offset" {
+    var base_built = try buildDefault();
+    defer base_built.deinit(gpa);
+    var base_hdr = try parseBytes(base_built.bytes, null);
+    defer base_hdr.deinit();
+
+    // Build a derivative GGUF with different alignment and reversed tensor order,
+    // copying each tensor's exact payload bytes from base_built into its new location.
+    const deriv_tensors = [_]synthetic.TensorSpec{
+        synthetic.tensorOf("extra.unused.weight", .f32, &.{32}, 0),
+        tensors[2], // iq4_xs (repacked device layout)
+        tensors[1], // f32 (verbatim device layout)
+        tensors[0], // q8_0 (q8_0_rows device layout)
+    };
+    var deriv_built = try synthetic.build(gpa, .{ .alignment = 128, .tensors = &deriv_tensors });
+    defer deriv_built.deinit(gpa);
+    for (0..3) |i| {
+        const src_off = base_built.data_offset + base_built.offsets[i];
+        const dst_idx = 3 - i;
+        const dst_off = deriv_built.data_offset + deriv_built.offsets[dst_idx];
+        const nbytes = tensors[i].bytes;
+        @memcpy(deriv_built.bytes[dst_off..][0..nbytes], base_built.bytes[src_off..][0..nbytes]);
+    }
+    var deriv_hdr = try parseBytes(deriv_built.bytes, null);
+    defer deriv_hdr.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "base.gguf", .data = base_built.bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "deriv.gguf", .data = deriv_built.bytes });
+
+    var placements: [3]model.resolve.Placed = undefined;
+    var arena_bytes: u64 = 0;
+    for (0..3) |i| {
+        const t = base_hdr.tensors[i];
+        const dev_bytes = model.resolve.deviceBytes(t);
+        placements[i] = .{ .tensor = t, .arena_offset = arena_bytes, .device_bytes = dev_bytes };
+        arena_bytes = std.mem.alignForward(u64, arena_bytes + dev_bytes, model.resolve.arena_align);
+    }
+
+    const arena_base = try gpa.alloc(u8, arena_bytes);
+    defer gpa.free(arena_base);
+    @memset(arena_base, 0);
+    const arena_deriv = try gpa.alloc(u8, arena_bytes);
+    defer gpa.free(arena_deriv);
+    @memset(arena_deriv, 0);
+    const scratch = try gpa.alloc(u8, 64 << 10);
+    defer gpa.free(scratch);
+
+    const base_file = try tmp.dir.openFile(testing.io, "base.gguf", .{});
+    defer base_file.close(testing.io);
+    try arena_mod.read(testing.io, base_file, base_hdr.data_offset, &placements, arena_base, scratch);
+
+    const deriv_file = try tmp.dir.openFile(testing.io, "deriv.gguf", .{});
+    defer deriv_file.close(testing.io);
+    try arena_mod.readFromHeader(testing.io, deriv_file, &deriv_hdr, &placements, arena_deriv, scratch);
+
+    try testing.expectEqualSlices(u8, arena_base, arena_deriv);
 }

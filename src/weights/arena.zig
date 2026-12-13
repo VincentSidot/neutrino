@@ -4,11 +4,20 @@
 const std = @import("std");
 const quant = @import("quant");
 const model = @import("model");
+const gguf = @import("gguf.zig");
 
 /// Errors of `read`.
 pub const ReadError = std.Io.File.ReadPositionalError || error{
     /// The file ended inside a tensor.
     Truncated,
+};
+
+/// Errors of `readFromHeader`.
+pub const ReadFromHeaderError = ReadError || error{
+    TensorMissing,
+    TensorFormatMismatch,
+    TensorShapeMismatch,
+    TensorBytesMismatch,
 };
 
 /// Copies the tensors of `placements` from `file` into `arena`, each in its
@@ -21,29 +30,63 @@ pub const ReadError = std.Io.File.ReadPositionalError || error{
 /// offsets are trusted here.
 pub fn read(io: std.Io, file: std.Io.File, data_offset: u64, placements: []const model.resolve.Placed, arena: []u8, scratch: []u8) ReadError!void {
     for (placements) |placed| {
-        const tensor = placed.tensor;
-        const dest = arena[placed.arena_offset..][0..placed.device_bytes];
-        const start = data_offset + tensor.offset;
-        if (tensor.format.deviceLayout() == .verbatim) {
-            if (try file.readPositionalAll(io, dest, start) != dest.len) return error.Truncated;
-            continue;
+        try readOne(io, file, data_offset + placed.tensor.offset, placed, arena, scratch);
+    }
+}
+
+/// Like `read`, resolving each placement's file offset at runtime from a parsed
+/// `gguf.Header` rather than trusting comptime profile offsets.
+///
+/// Enables loading any layout-compatible GGUF derivative (same architecture,
+/// tensor formats, and shapes; arbitrary tensor ordering, offsets, or metadata)
+/// validated via `gguf.verifyCompatible`.
+pub fn readFromHeader(
+    io: std.Io,
+    file: std.Io.File,
+    header: *const gguf.Header,
+    placements: []const model.resolve.Placed,
+    arena: []u8,
+    scratch: []u8,
+) ReadFromHeaderError!void {
+    for (placements) |placed| {
+        const want = placed.tensor;
+        const got = header.findTensor(want.name) orelse return error.TensorMissing;
+        if (got.format != want.format) return error.TensorFormatMismatch;
+        if (!std.mem.eql(u64, got.shape, want.shape)) return error.TensorShapeMismatch;
+        if (got.bytes != want.bytes) return error.TensorBytesMismatch;
+        try readOne(io, file, header.data_offset + got.offset, placed, arena, scratch);
+    }
+}
+
+fn readOne(
+    io: std.Io,
+    file: std.Io.File,
+    start: u64,
+    placed: model.resolve.Placed,
+    arena: []u8,
+    scratch: []u8,
+) ReadError!void {
+    const tensor = placed.tensor;
+    const dest = arena[placed.arena_offset..][0..placed.device_bytes];
+    if (tensor.format.deviceLayout() == .verbatim) {
+        if (try file.readPositionalAll(io, dest, start) != dest.len) return error.Truncated;
+        return;
+    }
+    const row_elems = tensor.shape[0];
+    const file_row = tensor.format.bytesFor(row_elems);
+    const device_row = tensor.format.deviceBytes(row_elems, 1);
+    const rows = tensor.bytes / file_row;
+    const per_read = scratch.len / file_row;
+    std.debug.assert(per_read != 0);
+    var row: u64 = 0;
+    while (row < rows) {
+        const count = @min(per_read, rows - row);
+        const chunk = scratch[0 .. count * file_row];
+        if (try file.readPositionalAll(io, chunk, start + row * file_row) != chunk.len) return error.Truncated;
+        for (0..count) |idx| {
+            quant.unpack.rowToDevice(tensor.format, chunk[idx * file_row ..][0..file_row], dest[(row + idx) * device_row ..][0..device_row]);
         }
-        const row_elems = tensor.shape[0];
-        const file_row = tensor.format.bytesFor(row_elems);
-        const device_row = tensor.format.deviceBytes(row_elems, 1);
-        const rows = tensor.bytes / file_row;
-        const per_read = scratch.len / file_row;
-        std.debug.assert(per_read != 0);
-        var row: u64 = 0;
-        while (row < rows) {
-            const count = @min(per_read, rows - row);
-            const chunk = scratch[0 .. count * file_row];
-            if (try file.readPositionalAll(io, chunk, start + row * file_row) != chunk.len) return error.Truncated;
-            for (0..count) |idx| {
-                quant.unpack.rowToDevice(tensor.format, chunk[idx * file_row ..][0..file_row], dest[(row + idx) * device_row ..][0..device_row]);
-            }
-            row += count;
-        }
+        row += count;
     }
 }
 

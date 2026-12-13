@@ -3,6 +3,7 @@
 //! prefix cache hits, tool call counts, and VRAM telemetry.
 
 const std = @import("std");
+const openai = @import("openai.zig");
 const Allocator = std.mem.Allocator;
 
 /// Single completed request telemetry entry.
@@ -172,20 +173,23 @@ pub const MetricsStore = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
 
+        try out.appendSlice(gpa, "{\"server\":{\"model\":");
+        try openai.appendJsonString(gpa, &out, srv.model);
         try out.print(
             gpa,
-            "{{\"server\":{{\"model\":\"{s}\",\"uptime_s\":{d:.1},\"max_ctx\":{d},\"prefill_rows\":{d}," ++
+            ",\"uptime_s\":{d:.1},\"max_ctx\":{d},\"prefill_rows\":{d}," ++
                 "\"vram_used_mib\":{d},\"vram_total_mib\":{d},\"active_slots\":{d},\"max_slots\":{d}," ++
                 "\"queued_requests\":{d},\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
                 "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
                 "\"elastic_enabled\":{},\"auto_vram\":{},\"moe_vram_mib\":{d}," ++
                 "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"}},",
             .{
-                srv.model,                uptime_s,            srv.max_ctx,         srv.prefill_rows,
-                srv.vram_used_mib,        srv.vram_total_mib,  srv.active_slots,    srv.max_slots,
-                srv.queued_requests,      srv.kv_used_tokens,  srv.kv_total_tokens, srv.shared_prefix_pages,
-                srv.aggregate_decode_tps, srv.elastic_enabled, srv.auto_vram,       srv.moe_vram_mib,
-                srv.moe_resident_pct,     srv.moe_hit_rate,    srv.moe_policy,
+                uptime_s,             srv.max_ctx,             srv.prefill_rows,
+                srv.vram_used_mib,    srv.vram_total_mib,      srv.active_slots,
+                srv.max_slots,        srv.queued_requests,     srv.kv_used_tokens,
+                srv.kv_total_tokens,  srv.shared_prefix_pages, srv.aggregate_decode_tps,
+                srv.elastic_enabled,  srv.auto_vram,           srv.moe_vram_mib,
+                srv.moe_resident_pct, srv.moe_hit_rate,        srv.moe_policy,
             },
         );
 
@@ -257,7 +261,7 @@ test "MetricsStore records ring buffer and renders valid JSON" {
     store.record(rec);
 
     const json = try store.renderJson(gpa, .{
-        .model = "qwen4-35b-a3b",
+        .model = "ukisai/Swift-Qwen4 \"35B\"",
         .max_ctx = 32768,
         .prefill_rows = 1024,
         .vram_used_mib = 21200,
@@ -279,6 +283,8 @@ test "MetricsStore records ring buffer and renders valid JSON" {
     defer gpa.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
     defer parsed.deinit();
+    const server_obj = parsed.value.object.get("server").?.object;
+    try std.testing.expectEqualStrings("ukisai/Swift-Qwen4 \"35B\"", server_obj.get("model").?.string);
     const summary = parsed.value.object.get("summary").?.object;
     try std.testing.expectEqual(@as(i64, 1), summary.get("total_requests").?.integer);
     try std.testing.expectEqual(@as(i64, 1), summary.get("total_tool_calls").?.integer);

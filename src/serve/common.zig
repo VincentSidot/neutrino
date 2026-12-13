@@ -22,7 +22,7 @@ pub const Error = error{
     ContextExceeded,
     InvalidPleShardPath,
     CallbackFailed,
-} || cuda.Error || engine.Error || weights.gguf.ParseFileError || weights.gguf.VerifyError || weights.arena.ReadError || weights.ple.ConfigError || weights.ple.OpenError || weights.ple.ReadError || tokenizer.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.StatError;
+} || cuda.Error || engine.Error || weights.gguf.ParseFileError || weights.gguf.VerifyError || weights.arena.ReadFromHeaderError || weights.ple.ConfigError || weights.ple.OpenError || weights.ple.ReadError || tokenizer.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.StatError;
 
 /// Stream channel for emitted text deltas.
 pub const DeltaKind = enum {
@@ -191,14 +191,47 @@ pub const StopMatcher = struct {
     }
 };
 
-/// Host-backed Per-Layer Embedding (PLE / Engram) shard 2 table lookup helper.
+/// Parsed llama.cpp split GGUF filename (`<prefix>-<index>-of-<total>.gguf`).
+pub const SplitSuffix = struct {
+    prefix: []const u8,
+    index: u32,
+    total: u32,
+};
+
+/// Parses a standard llama.cpp split suffix (`-00001-of-00002.gguf`,
+/// `-00001-of-00003.gguf`, etc.), returning `null` for non-split paths.
+pub fn parseSplitSuffix(path: []const u8) ?SplitSuffix {
+    const ext = ".gguf";
+    const of_sep = "-of-";
+    // Minimum suffix: "-00001-of-00002.gguf" (20 bytes).
+    if (path.len <= 1 + 5 + of_sep.len + 5 + ext.len) return null;
+    if (!std.mem.endsWith(u8, path, ext)) return null;
+    const total_start = path.len - ext.len - 5;
+    const of_start = total_start - of_sep.len;
+    if (!std.mem.eql(u8, path[of_start..total_start], of_sep)) return null;
+    const idx_start = of_start - 5;
+    if (path[idx_start - 1] != '-') return null;
+    const index = std.fmt.parseInt(u32, path[idx_start..of_start], 10) catch return null;
+    const total = std.fmt.parseInt(u32, path[total_start .. path.len - ext.len], 10) catch return null;
+    if (index == 0 or total < 2 or index > total) return null;
+    return .{
+        .prefix = path[0 .. idx_start - 1],
+        .index = index,
+        .total = total,
+    };
+}
+
+/// Host-backed Per-Layer Embedding (PLE / Engram) shard table lookup helper.
 pub const PleSource = struct {
     cfg: weights.ple.Config,
     table: weights.ple.Table,
     rows: [weights.ple.max_heads]u32 = @splat(0),
     values: []f32,
 
-    /// Opens the companion `-00002-of-00002.gguf` PLE shard for `model_path`.
+    const ple_tensor_name = "per_layer_token_embd.weight";
+
+    /// Opens the PLE table associated with `model_path` (either embedded inside
+    /// `model_path` or in a companion `-0000X-of-0000N.gguf` shard).
     pub fn open(
         gpa: Allocator,
         io: std.Io,
@@ -206,14 +239,51 @@ pub const PleSource = struct {
         model_path: []const u8,
         mode: weights.ple.Mode,
     ) Error!PleSource {
-        const cfg = try weights.ple.Config.fromHeader(header);
-        const suffix = "-00001-of-00002.gguf";
-        if (!std.mem.endsWith(u8, model_path, suffix)) return error.InvalidPleShardPath;
-        const prefix = model_path[0 .. model_path.len - suffix.len];
-        const shard2 = try std.mem.concat(gpa, u8, &.{ prefix, "-00002-of-00002.gguf" });
-        defer gpa.free(shard2);
+        return openWithPath(gpa, io, header, model_path, null, mode);
+    }
 
-        var table = try weights.ple.Table.openWithMode(gpa, io, .cwd(), shard2, "per_layer_token_embd.weight", mode);
+    /// Opens the PLE table with an optional explicit `ple_path` override:
+    /// 1. `ple_path` if provided (`--ple-path`),
+    /// 2. `model_path` itself if `per_layer_token_embd.weight` is embedded in
+    ///    the main GGUF (single-file GGUF),
+    /// 3. any companion shard `2..N` of a split `-00001-of-0000N.gguf` set that
+    ///    contains `per_layer_token_embd.weight`.
+    pub fn openWithPath(
+        gpa: Allocator,
+        io: std.Io,
+        header: *const weights.gguf.Header,
+        model_path: []const u8,
+        ple_path: ?[]const u8,
+        mode: weights.ple.Mode,
+    ) Error!PleSource {
+        const cfg = try weights.ple.Config.fromHeader(header);
+
+        var table = if (ple_path) |explicit_path|
+            try weights.ple.Table.openWithMode(gpa, io, .cwd(), explicit_path, ple_tensor_name, mode)
+        else if (header.findTensor(ple_tensor_name) != null)
+            try weights.ple.Table.openWithMode(gpa, io, .cwd(), model_path, ple_tensor_name, mode)
+        else blk: {
+            const split = parseSplitSuffix(model_path) orelse return error.InvalidPleShardPath;
+            var found: ?weights.ple.Table = null;
+            var last_err: ?Error = null;
+            var shard_idx: u32 = 1;
+            while (shard_idx <= split.total) : (shard_idx += 1) {
+                if (shard_idx == split.index) continue;
+                const candidate = try gpa.print(
+                    "{s}-{d:0>5}-of-{d:0>5}.gguf",
+                    .{ split.prefix, shard_idx, split.total },
+                );
+                defer gpa.free(candidate);
+                if (weights.ple.Table.openWithMode(gpa, io, .cwd(), candidate, ple_tensor_name, mode)) |tbl| {
+                    found = tbl;
+                    break;
+                } else |err| switch (err) {
+                    error.MissingTensor => last_err = err,
+                    else => return err,
+                }
+            }
+            break :blk found orelse return last_err orelse error.MissingTensor;
+        };
         errdefer table.close(io);
         const values = try gpa.alloc(f32, cfg.totalWidth());
         return .{ .cfg = cfg, .table = table, .values = values };
@@ -372,8 +442,58 @@ pub const NgramIndex = struct {
     }
 };
 
-/// Loads a model weight arena from `model_path`, automatically requantizing
-/// `output.weight` from Q6_K to SoA Q4_K when loading a compact MTP draft head.
+/// Resolves the advertised model identifier: explicit CLI override if valid,
+/// then GGUF `general.name` if valid UTF-8 and bounded, else `fallback`.
+/// The returned slice borrows from `override`, `header`, or `fallback`.
+pub fn resolveModelId(override: ?[]const u8, header: *const weights.gguf.Header, fallback: []const u8) []const u8 {
+    if (override) |name| {
+        const trimmed = std.mem.trim(u8, name, " \t\r\n");
+        if (trimmed.len > 0 and trimmed.len <= 128 and std.unicode.utf8ValidateSlice(trimmed)) {
+            return trimmed;
+        }
+    }
+    if (header.get("general.name")) |val| {
+        if (val == .string) {
+            const trimmed = std.mem.trim(u8, val.string, " \t\r\n");
+            if (trimmed.len > 0 and trimmed.len <= 128 and std.unicode.utf8ValidateSlice(trimmed)) {
+                return trimmed;
+            }
+        }
+    }
+    return fallback;
+}
+
+/// Checks that `header` provides all tensors required by `DraftModel` with
+/// compatible formats and shapes (handling `-Dmtp-head-q4k=true`, where
+/// `output.weight` is read as `Q6_K` from the GGUF and requantized on load).
+pub fn verifyDraftCompatible(
+    header: *const weights.gguf.Header,
+    comptime MainModel: type,
+    comptime DraftModel: type,
+    diag: ?*weights.gguf.Diagnostic,
+) weights.gguf.VerifyError!void {
+    if (!DraftModel.head_q4k) {
+        return weights.verifyCompatible(header, DraftModel.profile.arch, DraftModel.layout.placements, diag);
+    }
+    const src_output = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        break :blk MainModel.profile.find("output.weight").?;
+    };
+    for (DraftModel.layout.placements) |placed| {
+        if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
+            const got = header.findTensor("output.weight") orelse return error.TensorMissing;
+            if (got.format != src_output.format) return error.TensorFormatMismatch;
+            if (!std.mem.eql(u64, got.shape, src_output.shape)) return error.TensorShapeMismatch;
+            if (got.bytes != src_output.bytes) return error.TensorBytesMismatch;
+        } else {
+            try weights.verifyCompatible(header, DraftModel.profile.arch, (&placed)[0..1], diag);
+        }
+    }
+}
+
+/// Loads a model weight arena from `model_path` using runtime tensor offsets
+/// from `header`, automatically requantizing `output.weight` from Q6_K to SoA
+/// Q4_K when loading a compact MTP draft head.
 pub fn loadWeightsArena(
     gpa: Allocator,
     io: std.Io,
@@ -399,22 +519,26 @@ pub fn loadWeightsArena(
         };
         for (Layout.placements) |placed| {
             if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
+                const got_output = header.findTensor("output.weight") orelse return error.TensorMissing;
+                if (got_output.format != .q6_k) return error.TensorFormatMismatch;
+                if (!std.mem.eql(u64, got_output.shape, src_output.shape)) return error.TensorShapeMismatch;
+                if (got_output.bytes != src_output.bytes) return error.TensorBytesMismatch;
                 const dest = arena[placed.arena_offset..][0..placed.device_bytes];
                 try weights.arena.requantQ6ToSoaQ4(
                     io,
                     file,
-                    header.data_offset + src_output.offset,
+                    header.data_offset + got_output.offset,
                     dest,
-                    @intCast(src_output.shape[0]),
+                    @intCast(got_output.shape[0]),
                     DraftModel.draft_vocab,
                     scratch,
                 );
             } else {
-                try weights.arena.read(io, file, header.data_offset, (&placed)[0..1], arena, scratch);
+                try weights.arena.readFromHeader(io, file, header, (&placed)[0..1], arena, scratch);
             }
         }
     } else {
-        try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
+        try weights.arena.readFromHeader(io, file, header, Layout.placements, arena, scratch);
     }
     return arena;
 }
@@ -512,4 +636,59 @@ test "StopMatcher flushes trailing partial prefix on EOS without match" {
     try std.testing.expectEqualStrings("almost ", out.buf.items);
     try matcher.flush(sink);
     try std.testing.expectEqualStrings("almost ST", out.buf.items);
+}
+
+test "parseSplitSuffix parses 2-shard and N-shard GGUF names and rejects non-split paths" {
+    const s2 = parseSplitSuffix("/models/Swift-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf").?;
+    try std.testing.expectEqualStrings("/models/Swift-Qwen4-35B-A3B-UD-IQ4_XS", s2.prefix);
+    try std.testing.expectEqual(@as(u32, 1), s2.index);
+    try std.testing.expectEqual(@as(u32, 2), s2.total);
+
+    const s3 = parseSplitSuffix("Swift-Qwen4-00002-of-00003.gguf").?;
+    try std.testing.expectEqualStrings("Swift-Qwen4", s3.prefix);
+    try std.testing.expectEqual(@as(u32, 2), s3.index);
+    try std.testing.expectEqual(@as(u32, 3), s3.total);
+
+    try std.testing.expect(parseSplitSuffix("Swift-Qwen4-UD-IQ4_XS.gguf") == null);
+    try std.testing.expect(parseSplitSuffix("Swift-Qwen4-00001-of-00001.gguf") == null);
+    try std.testing.expect(parseSplitSuffix("Swift-Qwen4-00003-of-00002.gguf") == null);
+    try std.testing.expect(parseSplitSuffix("Swift-Qwen4-00000-of-00002.gguf") == null);
+    try std.testing.expect(parseSplitSuffix("-00001-of-00002.gguf") == null);
+}
+
+test "resolveModelId prefers override, then GGUF general.name, then fallback" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var meta = std.array_hash_map.String(weights.gguf.Value).empty;
+    try meta.put(arena.allocator(), "general.name", .{ .string = "Swift-Qwen4-35B-A3B" });
+
+    const hdr: weights.gguf.Header = .{
+        .arena = arena,
+        .version = 3,
+        .alignment = 32,
+        .data_offset = 64,
+        .file_size = 64,
+        .metadata = meta,
+        .tensors = &.{},
+        .sha256 = @splat(0),
+        .sha256_hex = "",
+    };
+
+    try std.testing.expectEqualStrings("custom-id", resolveModelId("  custom-id  ", &hdr, "qwen4-35b-a3b"));
+    try std.testing.expectEqualStrings("Swift-Qwen4-35B-A3B", resolveModelId(null, &hdr, "qwen4-35b-a3b"));
+    try std.testing.expectEqualStrings("Swift-Qwen4-35B-A3B", resolveModelId("   ", &hdr, "qwen4-35b-a3b"));
+
+    const empty_hdr: weights.gguf.Header = .{
+        .arena = std.heap.ArenaAllocator.init(gpa),
+        .version = 3,
+        .alignment = 32,
+        .data_offset = 64,
+        .file_size = 64,
+        .metadata = .empty,
+        .tensors = &.{},
+        .sha256 = @splat(0),
+        .sha256_hex = "",
+    };
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", resolveModelId(null, &empty_hdr, "qwen4-35b-a3b"));
 }

@@ -154,8 +154,12 @@ pub const MergeResult = struct {
 
 /// Configuration for initializing a `ContinuousScheduler`.
 pub const Config = struct {
-    /// Path to Shard 1 of the Qwen4 GGUF (`...-00001-of-00002.gguf`).
+    /// Path to Shard 1 of the Qwen4 GGUF (`...-00001-of-00002.gguf` or single-file GGUF).
     model_path: []const u8,
+    /// Optional explicit path to the host PLE GGUF shard (`--ple-path`).
+    ple_path: ?[]const u8 = null,
+    /// Optional advertised model identifier (`--model-name`; defaults to GGUF `general.name`).
+    model_name: ?[]const u8 = null,
     /// Host PLE Shard 2 backend (`mmap`, `prefetch`, or `direct_uring`).
     ple_mode: weights.ple.Mode = .mmap,
     /// Hard VRAM ceiling in bytes (default: 22 GiB for desktop safety).
@@ -520,6 +524,8 @@ pub fn Scheduler(comptime Spec: type) type {
 
         gpa: Allocator,
         io: std.Io,
+        /// Advertised model identifier resolved from `--model-name`, GGUF `general.name`, or `Spec.model_id`.
+        model_name: []u8,
         context: cuda.Context,
         /// GGUF BPE tokenizer (public for callers encoding chat templates / prompts).
         tok: tokenizer.Tokenizer,
@@ -596,13 +602,18 @@ pub fn Scheduler(comptime Spec: type) type {
             var diag: weights.gguf.Diagnostic = .{};
             var header = try weights.gguf.parseFile(gpa, io, .cwd(), config.model_path, &diag);
             defer header.deinit();
-            try weights.verify(&header, main_model.profile, &diag);
+            try weights.verifyCompatible(&header, main_model.profile.arch, main_layout.placements, &diag);
+            try weights.verifyCompatible(&header, main_model.profile.arch, main_layout.elastic_placements, &diag);
+
+            const resolved_name = common.resolveModelId(config.model_name, &header, model_id);
+            const model_name = try gpa.dupe(u8, resolved_name);
+            errdefer gpa.free(model_name);
 
             var tok = try tokenizer.Tokenizer.fromGguf(gpa, &header);
             errdefer tok.deinit();
 
             var ple = if (comptime Spec.has_ple)
-                try PleSource.open(gpa, io, &header, config.model_path, config.ple_mode)
+                try PleSource.openWithPath(gpa, io, &header, config.model_path, config.ple_path, config.ple_mode)
             else
                 @as(void, {});
             errdefer if (comptime Spec.has_ple) ple.deinit(gpa, io);
@@ -644,7 +655,13 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
             }
 
-            const use_mtp = config.enable_mtp and mtp_images != null and max_rows > 1;
+            var use_mtp = config.enable_mtp and mtp_images != null and max_rows > 1;
+            if (use_mtp) {
+                common.verifyDraftCompatible(&header, main_model, mtp_model, &diag) catch |err| {
+                    std.log.warn("GGUF lacks compatible blk.40 MTP tensors ({t}); disabling MTP", .{err});
+                    use_mtp = false;
+                };
+            }
             var mtp_gpu: ?engine.Engine(mtp_layout) = null;
             errdefer if (mtp_gpu) |*m| m.deinit();
 
@@ -806,6 +823,7 @@ pub fn Scheduler(comptime Spec: type) type {
             return .{
                 .gpa = gpa,
                 .io = io,
+                .model_name = model_name,
                 .context = context,
                 .tok = tok,
                 .ple = ple,
@@ -870,6 +888,7 @@ pub fn Scheduler(comptime Spec: type) type {
             self.main_gpu.deinit();
             if (comptime Spec.has_ple) self.ple.deinit(self.gpa, self.io);
             self.tok.deinit();
+            self.gpa.free(self.model_name);
             release(self.context.destroy());
             self.* = undefined;
         }

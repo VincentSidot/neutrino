@@ -55,7 +55,7 @@ pub const Error = error{
     OutOfMemory,
     ElasticVramNotEnabled,
     InvalidBudget,
-} || cuda.Error || weights.arena.ReadError || std.Io.File.OpenError || std.Io.File.ReadPositionalError;
+} || cuda.Error || weights.arena.ReadFromHeaderError || std.Io.File.OpenError || std.Io.File.ReadPositionalError;
 
 /// Live residency & cache telemetry of `ElasticExpertPool`.
 pub const Stats = struct {
@@ -444,7 +444,7 @@ pub fn Pool(comptime Spec: type) type {
                     const parsed = parseElasticName(placed.tensor.name);
                     var local_placed = placed;
                     local_placed.arena_offset = 0;
-                    try weights.arena.read(io, file, header.data_offset, (&local_placed)[0..1], tmp_tensor[0..placed.device_bytes], scratch);
+                    try weights.arena.readFromHeader(io, file, header, (&local_placed)[0..1], tmp_tensor[0..placed.device_bytes], scratch);
 
                     const exp_bytes: usize = switch (parsed.kind) {
                         .gate => gate_b,

@@ -1,7 +1,7 @@
 ---
 id: 72
 title: Unified Auxiliary GPU Residency Manager (pinned_host <-> gpu_resident + TTL) & /v1/audio/* endpoints
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot14-voice
@@ -33,6 +33,7 @@ Generalize the pinned-host / ephemeral GPU residency mechanism introduced for Vi
 
 - 2026-12-13 created (OPEN)
 - 2026-12-13 note: Implemented VramArbiter (src/serve/vram_arbiter.zig), src/audio/{root,wav}.zig, src/serve/audio_http.zig (/v1/audio/transcriptions & /v1/audio/speech), profiles/voice-1m.zon, comptime -Denable-stt/-Denable-tts gating, and Vision borrow migration in scheduler.zig. CPU lint (0 err, 33 warn), unit tests (default + max-slots=8), and both voice-1m & full-1m builds pass. Pending live GPU test-qwen4-vision check before closing.
+- 2026-12-13 OPEN -> CLOSED: Verified live on RTX 3090: test-qwen4-vision -Dact-bits=8 passed (cos=0.997999, KL=2.072e-3, top1 760=760, post-release VRAM delta 0.00 MiB, peak 20551.8 MiB <= 22 GiB). VramArbiter + audio HTTP + voice-1m profile complete.
 
 ## Attachments
 

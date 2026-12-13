@@ -183,12 +183,12 @@ export fn sttConv2dRelu(
         }
     }
 
-    if (apply_relu != 0 and acc < 0.0) acc = 0.0;
+    if (apply_relu != 0) acc = silu(acc);
     out[gid] = acc;
 }
 
 // ============================================================================
-// 1b. Subsampling Transpose (`[C, F, T] -> [T, C * F]`) for `enc.pre.out`
+// 1b. Subsampling Transpose (`[C, T, F] -> [T, C * F]`) for `enc.pre.out`
 // ============================================================================
 //
 // Grid: ((T * C * F + 255) / 256, 1, 1), Block: (256, 1, 1).
@@ -209,7 +209,8 @@ export fn sttSubsampleTranspose(
     const rem: u32 = gid % cf;
     const c: u32 = rem / freq;
     const f: u32 = rem % freq;
-    const src_idx: usize = (@as(usize, c) * @as(usize, freq) + f) * @as(usize, n_frames) + t;
+    // Input is `[C, T, F]` (Conv2D `[C, H=T, W=F]`); output is `[T, C, F]`.
+    const src_idx: usize = (@as(usize, c) * @as(usize, n_frames) + t) * @as(usize, freq) + f;
     out[gid] = inp[src_idx];
 }
 
@@ -299,6 +300,9 @@ export fn sttQkNormRope(
     }
 
     if (apply_rope == 0) return;
+
+    // Ensure all lanes finish writing normalized values before cross-half RoPE reads.
+    asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
 
     // 2. Half-split 1D RoPE (NeoX / Cohere style: pairs `(d, d + head_dim/2)`).
     const half: u32 = head_dim >> 1;

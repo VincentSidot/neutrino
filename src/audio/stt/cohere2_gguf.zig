@@ -392,6 +392,7 @@ fn parseHyperParams(h: *const gguf.Header) Error!HyperParams {
     const hop_length = getU32(h, "cohere_transcribe_v2.audio.hop_length") catch 160;
     const win_length = getU32(h, "cohere_transcribe_v2.audio.win_length") catch 400;
     const preemphasis = getF32(h, "cohere_transcribe_v2.audio.preemphasis") catch 0.97;
+    const dither = getF32(h, "cohere_transcribe_v2.audio.dither") catch 1.0e-5;
 
     const bos_id = getU32(h, "tokenizer.ggml.bos_token_id") catch 4;
     const eos_id = getU32(h, "tokenizer.ggml.eos_token_id") catch 3;
@@ -437,6 +438,7 @@ fn parseHyperParams(h: *const gguf.Header) Error!HyperParams {
             .hop_length = hop_length,
             .win_length = win_length,
             .preemphasis = preemphasis,
+            .dither = dither,
         },
         .bos_token_id = bos_id,
         .eos_token_id = eos_id,

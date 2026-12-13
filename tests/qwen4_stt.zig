@@ -35,7 +35,7 @@ test "Cohere2Stt loads, transcribes silence and optional reference WAV, and evic
     var engine = try audio.stt.cohere2.Cohere2Stt.open(gpa, io, model_path, stt_kernel_image);
     defer engine.deinit();
 
-    // 1. 2 seconds of silence -> must stay finite and avoid hallucinations.
+    // 1. 2 seconds of exact-zero silence + 3s real room-noise silence -> 0 hallucinations.
     const silence = try gpa.alloc(f32, 32_000);
     defer gpa.free(silence);
     @memset(silence, 0.0);
@@ -47,29 +47,65 @@ test "Cohere2Stt loads, transcribes silence and optional reference WAV, and evic
         .clean_mode = true,
     });
     defer sil_res.deinit(gpa);
-    std.debug.print("STT silence -> {s} ({d:.1} ms)\n", .{ sil_res.text, sil_res.elapsed_ms });
+    std.debug.print("STT zero_silence_2s (cold) -> '{s}' ({d:.1} ms)\n", .{ sil_res.text, sil_res.elapsed_ms });
+    try std.testing.expectEqual(@as(usize, 0), sil_res.text.len);
 
-    // 2. Optional real speech WAV from benchmark cache.
-    const wav_path = "/home/vsidot/void/tts-bench/out/amy_15s.wav";
-    if (std.Io.Dir.cwd().readFileAlloc(io, wav_path, gpa, .limited(16 << 20))) |raw_wav| {
-        defer gpa.free(raw_wav);
-        var decoded = try audio.wav.decodeWav(gpa, raw_wav);
-        defer decoded.deinit(gpa);
-        var res = try engine.transcribe(gpa, .{
-            .pcm = decoded.samples,
-            .sample_rate = decoded.sample_rate,
-            .language = "auto",
-            .clean_mode = true,
-        });
-        defer res.deinit(gpa);
-        std.debug.print("STT amy_15s -> {s} ({d:.1} ms)\n", .{ res.text, res.elapsed_ms });
-        try std.testing.expect(res.text.len > 0);
-    } else |err| {
-        std.debug.print("skipping optional WAV {s}: {t}\n", .{ wav_path, err });
+    // 2. Real speech & silence WAVs from local benchmark cache (warm GPU residency).
+    const samples = [_]struct { label: []const u8, path: []const u8, lang: []const u8, expect_empty: bool }{
+        .{ .label = "silence_3s", .path = "/home/vsidot/void/stt-bench/silence_3s.wav", .lang = "auto", .expect_empty = true },
+        .{ .label = "jfk", .path = "/home/vsidot/void/CrispASR/samples/jfk.wav", .lang = "auto", .expect_empty = false },
+        .{ .label = "amy_fr", .path = "/home/vsidot/void/tts-bench/custom_voices/amy.wav", .lang = "auto", .expect_empty = false },
+        .{ .label = "gaspard", .path = "/home/vsidot/void/tts-bench/gaspard.wav", .lang = "auto", .expect_empty = false },
+    };
+    for (samples) |s| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, s.path, gpa, .limited(16 << 20))) |raw_wav| {
+            defer gpa.free(raw_wav);
+            var decoded = try audio.wav.decodeWav(gpa, raw_wav);
+            defer decoded.deinit(gpa);
+            var res = try engine.transcribe(gpa, .{
+                .pcm = decoded.samples,
+                .sample_rate = decoded.sample_rate,
+                .language = s.lang,
+                .clean_mode = true,
+            });
+            defer res.deinit(gpa);
+            std.debug.print("STT Q8_0 {s} -> '{s}' ({d:.1} ms)\n", .{ s.label, res.text, res.elapsed_ms });
+            if (s.expect_empty) {
+                try std.testing.expectEqual(@as(usize, 0), res.text.len);
+            } else {
+                try std.testing.expect(res.text.len > 10);
+            }
+        } else |err| {
+            std.debug.print("skipping optional WAV {s}: {t}\n", .{ s.path, err });
+        }
     }
 
     // 3. Explicit eviction must release 100% of GPU weight VRAM.
     engine.evictFromGpu();
     try std.testing.expect(engine.gpu_weights == null);
     try std.testing.expect(engine.gpu_bn == null);
+
+    // 4. Also verify Q4_K checkpoint (284 MB) end-to-end when present.
+    const q4_path = "/home/vsidot/void/stt-bench/models/cohere-transcribe-2-nano-q4_k.gguf";
+    if (std.Io.Dir.cwd().openFile(io, q4_path, .{ .mode = .read_only })) |q4_probe| {
+        q4_probe.close(io);
+        var q4_eng = try audio.stt.cohere2.Cohere2Stt.open(gpa, io, q4_path, stt_kernel_image);
+        defer q4_eng.deinit();
+        if (std.Io.Dir.cwd().readFileAlloc(io, "/home/vsidot/void/CrispASR/samples/jfk.wav", gpa, .limited(16 << 20))) |raw_wav| {
+            defer gpa.free(raw_wav);
+            var decoded = try audio.wav.decodeWav(gpa, raw_wav);
+            defer decoded.deinit(gpa);
+            // Warm up once, then measure warm latency.
+            var r0 = try q4_eng.transcribe(gpa, .{ .pcm = decoded.samples, .sample_rate = decoded.sample_rate, .language = "auto" });
+            defer r0.deinit(gpa);
+            var r1 = try q4_eng.transcribe(gpa, .{ .pcm = decoded.samples, .sample_rate = decoded.sample_rate, .language = "auto" });
+            defer r1.deinit(gpa);
+            std.debug.print("STT Q4_K jfk -> '{s}' (cold={d:.1} ms, warm={d:.1} ms)\n", .{ r1.text, r0.elapsed_ms, r1.elapsed_ms });
+            try std.testing.expect(std.mem.find(u8, r1.text, "fellow Americans") != null);
+        } else |err| {
+            std.debug.print("skipping Q4_K jfk: {t}\n", .{err});
+        }
+    } else |err| {
+        std.debug.print("skipping Q4_K checkpoint: {t}\n", .{err});
+    }
 }

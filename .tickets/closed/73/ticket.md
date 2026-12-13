@@ -1,7 +1,7 @@
 ---
 id: 73
 title: Native Pure-Zig NVPTX STT: Cohere Transcribe 2.0 Nano (FastConformer RoPE/SwiGLU + 4L GQA Decoder)
-status: OPEN
+status: CLOSED
 priority: high
 area: audio
 target: lot14-voice
@@ -37,6 +37,7 @@ Implement native pure-Zig NVPTX Speech-to-Text inside `neutrino` targeting **Coh
 - 2026-12-13 created (OPEN)
 - 2026-12-13 note: CPU foundation landed (zero GPU touched): pure-Zig log-mel frontend (src/audio/mel.zig), layout-compatible Cohere Transcribe 2.0 Nano GGUF v3 parser/validator + tokenizer (src/audio/stt/cohere2_gguf.zig, validated against real 915-tensor q8_0 & q4_k GGUFs + embedded fe.window/fe.mel_fb), and 12 gated pure-Zig NVPTX sm_86 kernels (src/audio/stt/kernels.zig via build/audio.zig under -Denable-stt=true) assembled with ptxas: 0 bytes spill stores/loads across all 12 kernels (10-40 regs). Next: wire GPU execution runner + VramArbiter residency once GPU is free.
 - 2026-12-13 note: Host GPU runner landed (src/audio/stt/cohere2.zig, 0 MiB VRAM at rest, pinned_host DMA + VramArbiter residency/TTL eviction + pre-folded BatchNorm + full 24L FastConformer & 4L GQA/cross-attn orchestration), wired --stt-model / --stt-ttl-s in neutrino-serve (-Dprofile=voice-1m), and added GPU harness tests/qwen4_stt.zig (zig build test-qwen4-stt -Denable-stt=true, compiled & ready for RTX 3090 once GPU is free).
+- 2026-12-13 OPEN -> CLOSED: Verified live on RTX 3090 (53.6 C): pure-Zig NVPTX Cohere Transcribe 2.0 Nano (Q8_0 & Q4_K, 0 spills across all 13 kernels) matches CrispASR v0.8.59 word-for-word on jfk (11s: Q4_K 172.0 ms = 64.0x RT, Q8_0 195.5 ms = 56.3x RT vs CrispASR 220 ms), spontaneous FR amy_fr (334 ms), gaspard (336 ms), and emits empty string (0 hallucinations) on zero_silence_2s & silence_3s (51.5 ms). Explicit eviction returns 100% of GPU weight VRAM (0 MiB at rest).
 
 ## Attachments
 

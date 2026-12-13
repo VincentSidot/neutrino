@@ -72,6 +72,7 @@ pub const Cohere2Stt = struct {
     mu: std.Io.Mutex = .init,
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
     keep_warm_in_vram: bool = true,
+    debug_stats: bool = false,
     residency_hook: ?ResidencyHook = null,
     /// Lazily populated page-locked host copy of the GGUF tensor data section.
     pinned_weights: ?cuda.memory.HostBuffer = null,
@@ -353,7 +354,16 @@ pub const Cohere2Stt = struct {
         const d_work_c = s_dev + layout.off_work_c;
         const d_work_d = s_dev + layout.off_work_d;
 
-        try cuda.memory.copyHtoD(d_mel, std.mem.sliceAsBytes(spec.data));
+        // Transpose CPU mel `[n_mels, n_frames]` into Conv2D `[1, H=n_frames, W=n_mels]`
+        // matching FastConformer / NeMo `(B, 1, T, F)` layout (`ne0 = F`, `ne1 = T`).
+        const mel_tf = try gpa.alloc(f32, @as(usize, spec.n_frames) * @as(usize, spec.n_mels));
+        defer gpa.free(mel_tf);
+        for (0..spec.n_frames) |t| {
+            for (0..spec.n_mels) |m| {
+                mel_tf[t * spec.n_mels + m] = spec.data[m * spec.n_frames + t];
+            }
+        }
+        try cuda.memory.copyHtoD(d_mel, std.mem.sliceAsBytes(mel_tf));
 
         const sc = p.subsampling_channels;
         const f0 = spec.n_mels;
@@ -365,22 +375,23 @@ pub const Cohere2Stt = struct {
         const f3 = (f2 + 1) / 2;
         const t_enc = (t2 + 1) / 2;
 
-        // conv.0: [1, f0, t0] -> [256, f1, t1] (3x3 s2 p1 + ReLU)
-        try self.launchConv2d(d_mel, w_dev + ts.pre_conv0_w.offset, w_dev + ts.pre_conv0_b.offset, d_conv_a, 1, f0, t0, sc, f1, t1, 3, 3, 2, 1, 1, 1);
-        // conv.2 (dw 3x3 s2 p1) -> conv.3 (pw 1x1 + ReLU): [256, f1, t1] -> [256, f2, t2]
-        try self.launchConv2d(d_conv_a, w_dev + ts.pre_conv2_w.offset, w_dev + ts.pre_conv2_b.offset, d_conv_b, sc, f1, t1, sc, f2, t2, 3, 3, 2, 1, sc, 0);
-        try self.launchConv2d(d_conv_b, w_dev + ts.pre_conv3_w.offset, w_dev + ts.pre_conv3_b.offset, d_conv_a, sc, f2, t2, sc, f2, t2, 1, 1, 1, 0, 1, 1);
-        // conv.5 (dw 3x3 s2 p1) -> conv.6 (pw 1x1 + ReLU): [256, f2, t2] -> [256, f3, t_enc]
-        try self.launchConv2d(d_conv_a, w_dev + ts.pre_conv5_w.offset, w_dev + ts.pre_conv5_b.offset, d_conv_b, sc, f2, t2, sc, f3, t_enc, 3, 3, 2, 1, sc, 0);
-        try self.launchConv2d(d_conv_b, w_dev + ts.pre_conv6_w.offset, w_dev + ts.pre_conv6_b.offset, d_conv_a, sc, f3, t_enc, sc, f3, t_enc, 1, 1, 1, 0, 1, 1);
+        // conv.0: [1, H=t0, W=f0] -> [256, H=t1, W=f1] (3x3 s2 p1 + ReLU)
+        try self.launchConv2d(d_mel, w_dev + ts.pre_conv0_w.offset, w_dev + ts.pre_conv0_b.offset, d_conv_a, 1, t0, f0, sc, t1, f1, 3, 3, 2, 1, 1, 1);
+        // conv.2 (dw 3x3 s2 p1) -> conv.3 (pw 1x1 + ReLU): [256, t1, f1] -> [256, t2, f2]
+        try self.launchConv2d(d_conv_a, w_dev + ts.pre_conv2_w.offset, w_dev + ts.pre_conv2_b.offset, d_conv_b, sc, t1, f1, sc, t2, f2, 3, 3, 2, 1, sc, 0);
+        try self.launchConv2d(d_conv_b, w_dev + ts.pre_conv3_w.offset, w_dev + ts.pre_conv3_b.offset, d_conv_a, sc, t2, f2, sc, t2, f2, 1, 1, 1, 0, 1, 1);
+        // conv.5 (dw 3x3 s2 p1) -> conv.6 (pw 1x1 + ReLU): [256, t2, f2] -> [256, t_enc, f3]
+        try self.launchConv2d(d_conv_a, w_dev + ts.pre_conv5_w.offset, w_dev + ts.pre_conv5_b.offset, d_conv_b, sc, t2, f2, sc, t_enc, f3, 3, 3, 2, 1, sc, 0);
+        try self.launchConv2d(d_conv_b, w_dev + ts.pre_conv6_w.offset, w_dev + ts.pre_conv6_b.offset, d_conv_a, sc, t_enc, f3, sc, t_enc, f3, 1, 1, 1, 0, 1, 1);
 
-        // Transpose [256, 16, t_enc] -> [t_enc, 4096], then enc.pre.out (4096 -> 768 + bias)
+        // Transpose [256, t_enc, 16] -> [t_enc, 4096], then enc.pre.out (4096 -> 768 + bias)
         const pre_in = sc * f3;
         try cuda.launch(self.fn_sub_transpose, .{
             .grid = .{ .x = (t_enc * pre_in + 255) / 256 },
             .block = .{ .x = 256 },
         }, .{ d_conv_a, d_conv_b, sc, f3, t_enc });
         try self.launchMatmul(d_conv_b, w_dev, ts.pre_out_w, w_dev + ts.pre_out_b.offset, 1, d_enc_x, t_enc, d_enc, pre_in);
+        if (self.debug_stats) try printDevStats(gpa, "pre_out", d_enc_x, @min(t_enc * d_enc, 8192));
 
         // ---- 2. 24 FastConformer Encoder Layers ----
         const enc_attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(p.enc_head_dim)));
@@ -394,6 +405,9 @@ pub const Cohere2Stt = struct {
             try self.launchSwiglu(d_work_a, d_work_b, d_work_a, t_enc * ffn_enc);
             try self.launchMatmul(d_work_a, w_dev, lyr.ff1_down, w_dev + lyr.ff1_down_bias.offset, 1, d_work_b, t_enc, d_enc, ffn_enc);
             try self.launchResidualAdd(d_enc_x, d_work_b, p.ff_residual_scale, t_enc * d_enc);
+            if (self.debug_stats and (l == 0 or l == 1 or l == 23)) {
+                try printDevStats(gpa, "after_ff1", d_enc_x, @min(t_enc * d_enc, 4096));
+            }
 
             // (b) Bidirectional MHSA with QK-Norm + RoPE
             try self.launchRmsNorm(d_enc_x, w_dev + lyr.attn_norm.offset, d_enc_norm, t_enc, d_enc, p.enc_rms_eps);
@@ -405,6 +419,9 @@ pub const Cohere2Stt = struct {
             try self.launchFlashAttn(d_work_a, d_work_b, d_work_c, d_work_d, t_enc, t_enc, p.enc_heads, p.enc_heads, p.enc_head_dim, 0, 0, enc_attn_scale);
             try self.launchMatmul(d_work_d, w_dev, lyr.attn_out, w_dev + lyr.attn_out_bias.offset, 1, d_work_a, t_enc, d_enc, d_enc);
             try self.launchResidualAdd(d_enc_x, d_work_a, 1.0, t_enc * d_enc);
+            if (self.debug_stats and (l == 0 or l == 1 or l == 23)) {
+                try printDevStats(gpa, "after_attn", d_enc_x, @min(t_enc * d_enc, 4096));
+            }
 
             // (c) Conformer Conv Module: RMSNorm -> pw1 -> GLU -> DWConv1D+BN+SiLU -> pw2
             try self.launchRmsNorm(d_enc_x, w_dev + lyr.conv_norm.offset, d_enc_norm, t_enc, d_enc, p.enc_rms_eps);
@@ -430,6 +447,9 @@ pub const Cohere2Stt = struct {
             });
             try self.launchMatmul(d_work_c, w_dev, lyr.conv_pw2, w_dev + lyr.conv_pw2_bias.offset, 1, d_work_a, t_enc, d_enc, d_enc);
             try self.launchResidualAdd(d_enc_x, d_work_a, 1.0, t_enc * d_enc);
+            if (self.debug_stats and (l == 0 or l == 1 or l == 23)) {
+                try printDevStats(gpa, "after_conv", d_enc_x, @min(t_enc * d_enc, 4096));
+            }
 
             // (d) Macaron FF2
             try self.launchRmsNorm(d_enc_x, w_dev + lyr.ff2_norm.offset, d_enc_norm, t_enc, d_enc, p.enc_rms_eps);
@@ -438,12 +458,19 @@ pub const Cohere2Stt = struct {
             try self.launchSwiglu(d_work_a, d_work_b, d_work_a, t_enc * ffn_enc);
             try self.launchMatmul(d_work_a, w_dev, lyr.ff2_down, w_dev + lyr.ff2_down_bias.offset, 1, d_work_b, t_enc, d_enc, ffn_enc);
             try self.launchResidualAdd(d_enc_x, d_work_b, p.ff_residual_scale, t_enc * d_enc);
+            if (self.debug_stats and (l == 0 or l == 1 or l == 23)) {
+                try printDevStats(gpa, "after_ff2", d_enc_x, @min(t_enc * d_enc, 4096));
+            }
         }
 
         // ---- 3. Encoder Final Norm + Bridge (768 -> 1024) + Precompute Cross-KV ----
         const d_enc_mem = s_dev + layout.off_enc_mem;
         try self.launchRmsNorm(d_enc_x, w_dev + ts.enc_out_norm.offset, d_enc_norm, t_enc, d_enc, p.enc_rms_eps);
         try self.launchMatmul(d_enc_norm, w_dev, ts.enc_bridge, 0, 0, d_enc_mem, t_enc, d_dec, d_enc);
+        if (self.debug_stats) {
+            try printDevStats(gpa, "enc_x_final", d_enc_x, @min(t_enc * d_enc, 8192));
+            try printDevStats(gpa, "enc_mem", d_enc_mem, @min(t_enc * d_dec, 8192));
+        }
 
         const cross_layer_bytes: u64 = @as(u64, t_enc) * @as(u64, d_dec) * @sizeOf(f32);
         const d_cross_k_all = s_dev + layout.off_cross_k;
@@ -530,6 +557,16 @@ pub const Cohere2Stt = struct {
                     best_val = v;
                     best_id = @intCast(idx);
                 }
+            }
+            if (self.debug_stats and generated.items.len < 6) {
+                std.debug.print("[stt dbg] step={d} top1={d}({s}) logit={d:.3} eos={d:.3} nospeech={d:.3}\n", .{
+                    step,
+                    best_id,
+                    if (best_id < self.model.tokenizer.tokens.len) self.model.tokenizer.tokens[best_id] else "?",
+                    best_val,
+                    host_logits[self.model.tokenizer.eos_id],
+                    host_logits[self.model.tokenizer.nospeech_id],
+                });
             }
             if (best_id == self.model.tokenizer.eos_id or best_id == self.model.tokenizer.nospeech_id) break;
             try generated.append(gpa, best_id);
@@ -689,6 +726,27 @@ const ScratchLayout = struct {
     max_dec_steps: u32,
     total_bytes: u64,
 };
+
+fn printDevStats(gpa: Allocator, label: []const u8, ptr: DevicePtr, n: u32) Error!void {
+    const buf = try gpa.alloc(f32, n);
+    defer gpa.free(buf);
+    try cuda.memory.copyDtoH(std.mem.sliceAsBytes(buf), ptr);
+    var sum_sq: f64 = 0.0;
+    var min_v: f32 = std.math.inf(f32);
+    var max_v: f32 = -std.math.inf(f32);
+    var nans: u32 = 0;
+    for (buf) |v| {
+        if (!std.math.isFinite(v)) {
+            nans += 1;
+            continue;
+        }
+        sum_sq += @as(f64, v) * @as(f64, v);
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+    }
+    const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(@max(n, 1))));
+    std.debug.print("[stt dbg] {s}: n={d} rms={d:.5} min={d:.4} max={d:.4} nans={d}\n", .{ label, n, rms, min_v, max_v, nans });
+}
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);

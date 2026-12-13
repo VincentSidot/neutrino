@@ -21,6 +21,9 @@ pub const Config = struct {
     hop_length: u32 = 160,
     win_length: u32 = 400,
     preemphasis: f32 = 0.97,
+    /// Deterministic Gaussian dither std (`1e-5` in Cohere Transcribe 2.0) preventing
+    /// degenerate constant-zero silence frames from triggering decoder hallucinations.
+    dither: f32 = 0.0,
     /// `2^-24` (`log_zero_guard_value` in NeMo / Cohere FastConformer).
     log_guard: f32 = 5.960464477539063e-8,
     norm_eps: f32 = 1.0e-5,
@@ -165,17 +168,30 @@ pub fn compute(gpa: Allocator, fb: *const Filterbank, pcm: []const f32) Error!Sp
     const pad: usize = n_fft / 2;
     const win_off: usize = (n_fft - win_len) / 2;
 
-    // Step 1: Pre-emphasis into scratch buffer.
+    // Step 1: Optional deterministic dither (seeded by pcm.len, matching CohereAsrFeatureExtractor)
+    // followed by pre-emphasis into scratch buffer.
     const pre = try gpa.alloc(f32, pcm.len);
     defer gpa.free(pre);
-    pre[0] = pcm[0];
-    if (cfg.preemphasis != 0.0) {
-        const coeff = cfg.preemphasis;
+    if (cfg.dither > 0.0) {
+        var rng = std.Random.DefaultPrng.init(@intCast(pcm.len));
+        const rand = rng.random();
+        var prev: f32 = pcm[0] + cfg.dither * rand.floatNorm(f32);
+        pre[0] = prev;
         for (1..pcm.len) |i| {
-            pre[i] = pcm[i] - coeff * pcm[i - 1];
+            const cur = pcm[i] + cfg.dither * rand.floatNorm(f32);
+            pre[i] = if (cfg.preemphasis != 0.0) cur - cfg.preemphasis * prev else cur;
+            prev = cur;
         }
     } else {
-        @memcpy(pre, pcm);
+        pre[0] = pcm[0];
+        if (cfg.preemphasis != 0.0) {
+            const coeff = cfg.preemphasis;
+            for (1..pcm.len) |i| {
+                pre[i] = pcm[i] - coeff * pcm[i - 1];
+            }
+        } else {
+            @memcpy(pre, pcm);
+        }
     }
 
     // Centered STFT frame count: `1 + floor(len / hop)` matching `torch.stft(..., center=True)`.

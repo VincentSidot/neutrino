@@ -10,6 +10,13 @@ const Allocator = std.mem.Allocator;
 
 /// Pure-Zig RIFF WAV PCM16/F32 codec and linear resampler.
 pub const wav = @import("wav.zig");
+/// Pure-Zig log-mel spectrogram frontend for Cohere Transcribe 2.0 Nano (`#73`).
+pub const mel = @import("mel.zig");
+/// Speech-to-Text checkpoint parsers and utilities (`#73`).
+pub const stt = struct {
+    /// Cohere Transcribe 2.0 Nano GGUF v3 parser, tensor directory, and tokenizer.
+    pub const cohere2_gguf = @import("stt/cohere2_gguf.zig");
+};
 
 /// Errors returned by pluggable STT and TTS engines.
 pub const BackendError = error{
@@ -125,4 +132,6 @@ pub const TtsBackend = struct {
 
 test {
     _ = wav;
+    _ = mel;
+    _ = stt.cohere2_gguf;
 }

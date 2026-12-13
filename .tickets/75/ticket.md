@@ -34,6 +34,7 @@ Wire the full low-latency agentic voice assistant loop across **`neutrino-serve`
 ## Log
 
 - 2026-12-13 created (OPEN)
+- 2026-12-13 note: tau daemon + core voice contracts & async thinking=high delegation landed in ~/dev/perso/zig/tau (commit f5ed2d7): PATCH /sessions/:id/heard + optional heard_bytes on POST /sessions/:id/cancel (append-only .heard nodes merged at linearizeBranch + UTF-8 clamped heard-boundary annotation in llm), persona alias on POST /sessions, TaskManager (src/core/tasks.zig) with delegate_async / task_status / cancel_task builtins, GET /tasks, GET /tasks/:id, POST /tasks/:id/cancel, and GET /sessions/:id/events SSE task_done stream. Verified 100% CPU with MockClient (0 lint warnings/errors).
 
 ## Attachments
 

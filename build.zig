@@ -1,5 +1,6 @@
 const std = @import("std");
 const zlinter = @import("zlinter");
+const audio_build = @import("build/audio.zig");
 
 /// A source module that is compiled both for the host and for the GPU. It is
 /// declared once and instantiated per use, so the dependency rules of
@@ -386,6 +387,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/audio/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "quant", .module = quant.module(b, &cache) },
+        },
     });
     const serve_mod = b.createModule(.{
         .root_source_file = b.path("src/serve/root.zig"),
@@ -627,6 +632,10 @@ pub fn build(b: *std.Build) void {
 
         const enable_stt = b.option(bool, "enable-stt", "Compile native NVPTX STT backend into neutrino-serve (#72, #73)") orelse prof.enable_stt orelse false;
         const enable_tts = b.option(bool, "enable-tts", "Compile native NVPTX TTS backend into neutrino-serve (#72, #74)") orelse prof.enable_tts orelse false;
+        const audio_artifacts = audio_build.configure(b, gpu_target, has_ptxas, use_cubin, enable_stt);
+        if (audio_artifacts.assemble_stt_step) |stt_step| {
+            test_step.dependOn(stt_step);
+        }
         const serve_options = b.addOptions();
         serve_options.addOption(bool, "enable_stt", enable_stt);
         serve_options.addOption(bool, "enable_tts", enable_tts);
@@ -814,6 +823,9 @@ pub fn build(b: *std.Build) void {
         });
         serve_exe_mod.addOptions("serve_options", serve_options);
         serve_exe_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
+        if (audio_artifacts.stt_image) |stt_img| {
+            serve_exe_mod.addAnonymousImport("stt_kernel_image", .{ .root_source_file = stt_img });
+        }
         serve_exe_mod.addImport("main_images", qwen4_main_imgs);
         serve_exe_mod.addImport("mtp_images", qwen4_mtp_imgs);
         serve_exe_mod.addImport("prefill_images", qwen4_prefill_imgs);
@@ -861,7 +873,7 @@ pub fn build(b: *std.Build) void {
     // reports (formatting is checked there by the `require_fmt` rule).
     const fmt_step = b.step("fmt", "Format sources in place");
     fmt_step.dependOn(&b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("profiles"), b.path("src"), b.path("tools"), b.path("tests") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("build"), b.path("profiles"), b.path("src"), b.path("tools"), b.path("tests") },
     }).step);
 
     const lint_step = b.step("lint", "Lint sources (zlinter)");

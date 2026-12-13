@@ -35,6 +35,7 @@ Implement native pure-Zig NVPTX Speech-to-Text inside `neutrino` targeting **Coh
 ## Log
 
 - 2026-12-13 created (OPEN)
+- 2026-12-13 note: CPU foundation landed (zero GPU touched): pure-Zig log-mel frontend (src/audio/mel.zig), layout-compatible Cohere Transcribe 2.0 Nano GGUF v3 parser/validator + tokenizer (src/audio/stt/cohere2_gguf.zig, validated against real 915-tensor q8_0 & q4_k GGUFs + embedded fe.window/fe.mel_fb), and 12 gated pure-Zig NVPTX sm_86 kernels (src/audio/stt/kernels.zig via build/audio.zig under -Denable-stt=true) assembled with ptxas: 0 bytes spill stores/loads across all 12 kernels (10-40 regs). Next: wire GPU execution runner + VramArbiter residency once GPU is free.
 
 ## Attachments
 

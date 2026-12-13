@@ -12,10 +12,19 @@ const Allocator = std.mem.Allocator;
 pub const wav = @import("wav.zig");
 /// Pure-Zig log-mel spectrogram frontend for Cohere Transcribe 2.0 Nano (`#73`).
 pub const mel = @import("mel.zig");
-/// Speech-to-Text checkpoint parsers and utilities (`#73`).
+/// Speech-to-Text checkpoint parsers, GPU runner, and utilities (`#73`).
 pub const stt = struct {
     /// Cohere Transcribe 2.0 Nano GGUF v3 parser, tensor directory, and tokenizer.
     pub const cohere2_gguf = @import("stt/cohere2_gguf.zig");
+    /// Pure-Zig CUDA Driver API runner for Cohere Transcribe 2.0 Nano.
+    pub const cohere2 = @import("stt/cohere2.zig");
+};
+/// Text-to-Speech phonemizer and multi-stack GGUF validators (`#74`).
+pub const tts = struct {
+    /// Zero-link runtime `libespeak-ng.so.1` IPA phonemizer and VoXtream3 phoneme vocab.
+    pub const phonemizer = @import("tts/phonemizer.zig");
+    /// VoXtream3 4-GGUF stack validator (`temp_former`, `dep_former`, `mog_head`, `mimi_decoder_transformer`).
+    pub const voxtream3_gguf = @import("tts/voxtream3_gguf.zig");
 };
 
 /// Errors returned by pluggable STT and TTS engines.
@@ -134,4 +143,7 @@ test {
     _ = wav;
     _ = mel;
     _ = stt.cohere2_gguf;
+    _ = stt.cohere2;
+    _ = tts.phonemizer;
+    _ = tts.voxtream3_gguf;
 }

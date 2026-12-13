@@ -12,49 +12,101 @@ pub const AudioArtifacts = struct {
     stt_image: ?std.Build.LazyPath = null,
     /// Step that assembles `kernels_stt.ptx` via `ptxas --gpu-name sm_86 -O3`.
     assemble_stt_step: ?*std.Build.Step = null,
+    /// Compiled `kernels_tts.cubin` (or `.ptx`) when `-Denable-tts=true`, else `null`.
+    tts_image: ?std.Build.LazyPath = null,
+    /// Step that assembles `kernels_tts.ptx` via `ptxas --gpu-name sm_86 -O3`.
+    assemble_tts_step: ?*std.Build.Step = null,
 };
 
-/// Registers optional NVPTX audio kernel compilation and `assemble-stt` / `sass-stt`
-/// steps. When `enable_stt == false`, no NVPTX STT object or `ptxas` step is added
-/// to default builds.
+/// Registers optional NVPTX audio kernel compilation, `assemble-{stt,tts}` /
+/// `sass-{stt,tts}` steps, and the GPU harness `test-qwen4-stt` when enabled.
 pub fn configure(
     b: *std.Build,
+    target: std.Build.ResolvedTarget,
     gpu_target: std.Build.ResolvedTarget,
     has_ptxas: bool,
     use_cubin: bool,
     enable_stt: bool,
+    enable_tts: bool,
+    cuda_mod: *std.Build.Module,
+    audio_mod: *std.Build.Module,
 ) AudioArtifacts {
-    if (!enable_stt) return .{};
+    var out: AudioArtifacts = .{};
 
-    const stt_kernels_mod = b.createModule(.{
-        .root_source_file = b.path("src/audio/stt/kernels.zig"),
+    if (enable_stt) {
+        const built = addKernelTarget(b, gpu_target, has_ptxas, use_cubin, "stt", "src/audio/stt/kernels.zig", "Cohere Transcribe 2.0 Nano STT");
+        out.stt_image = built.image;
+        out.assemble_stt_step = built.assemble_step;
+
+        const stt_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_stt.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "audio", .module = audio_mod },
+            },
+        });
+        stt_test_mod.addAnonymousImport("stt_kernel_image", .{ .root_source_file = built.image });
+        const stt_test = b.addTest(.{ .name = "qwen4-stt", .root_module = stt_test_mod });
+        const stt_run = b.addRunArtifact(stt_test);
+        stt_run.has_side_effects = true;
+        b.step("test-qwen4-stt", "Verify Cohere Transcribe 2.0 Nano GPU STT parity & eviction (#73)").dependOn(&stt_run.step);
+        b.step("build-qwen4-stt", "Compile GPU STT harness without running it on the card").dependOn(&stt_test.step);
+    }
+
+    if (enable_tts) {
+        const built = addKernelTarget(b, gpu_target, has_ptxas, use_cubin, "tts", "src/audio/tts/kernels.zig", "VoXtream3 + Mimi TTS");
+        out.tts_image = built.image;
+        out.assemble_tts_step = built.assemble_step;
+    }
+
+    return out;
+}
+
+const BuiltKernel = struct {
+    image: std.Build.LazyPath,
+    assemble_step: *std.Build.Step,
+};
+
+fn addKernelTarget(
+    b: *std.Build,
+    gpu_target: std.Build.ResolvedTarget,
+    has_ptxas: bool,
+    use_cubin: bool,
+    tag: []const u8,
+    src_path: []const u8,
+    label: []const u8,
+) BuiltKernel {
+    const kmod = b.createModule(.{
+        .root_source_file = b.path(src_path),
         .target = gpu_target,
         .optimize = .ReleaseFast,
     });
-    const stt_obj = b.addObject(.{ .name = "kernels_stt", .root_module = stt_kernels_mod });
-    const stt_ptx = stt_obj.getEmittedAsm();
+    const obj = b.addObject(.{ .name = b.fmt("kernels_{s}", .{tag}), .root_module = kmod });
+    const ptx = obj.getEmittedAsm();
 
-    const ptx_step = b.step("ptx-stt", "Install Cohere Transcribe 2.0 Nano STT PTX in zig-out/");
-    ptx_step.dependOn(&b.addInstallFile(stt_ptx, "kernels_stt.ptx").step);
+    const ptx_step = b.step(b.fmt("ptx-{s}", .{tag}), b.fmt("Install {s} PTX in zig-out/", .{label}));
+    ptx_step.dependOn(&b.addInstallFile(ptx, b.fmt("kernels_{s}.ptx", .{tag})).step);
 
-    const stt_ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
-    stt_ptxas.addFileArg(stt_ptx);
-    stt_ptxas.addArg("-o");
-    const stt_cubin = stt_ptxas.addOutputFileArg("kernels_stt.cubin");
+    const ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
+    ptxas.addFileArg(ptx);
+    ptxas.addArg("-o");
+    const cubin = ptxas.addOutputFileArg(b.fmt("kernels_{s}.cubin", .{tag}));
 
-    const assemble_step = b.step("assemble-stt", "Assemble STT NVPTX kernels with ptxas (checks spills & registers)");
-    assemble_step.dependOn(&stt_obj.step);
-    if (has_ptxas) assemble_step.dependOn(&stt_ptxas.step);
+    const assemble_step = b.step(b.fmt("assemble-{s}", .{tag}), b.fmt("Assemble {s} NVPTX kernels with ptxas", .{label}));
+    assemble_step.dependOn(&obj.step);
+    if (has_ptxas) assemble_step.dependOn(&ptxas.step);
 
     const cuobjdump = b.addSystemCommand(&.{ "cuobjdump", "-sass" });
-    cuobjdump.addFileArg(stt_cubin);
-    const stt_sass = cuobjdump.captureStdOut(.{});
-    const sass_step = b.step("sass-stt", "Assemble STT PTX and install SASS listing in zig-out/");
-    sass_step.dependOn(&b.addInstallFile(stt_cubin, "kernels_stt.cubin").step);
-    sass_step.dependOn(&b.addInstallFile(stt_sass, "kernels_stt.sass").step);
+    cuobjdump.addFileArg(cubin);
+    const sass = cuobjdump.captureStdOut(.{});
+    const sass_step = b.step(b.fmt("sass-{s}", .{tag}), b.fmt("Assemble {s} PTX and install SASS listing", .{label}));
+    sass_step.dependOn(&b.addInstallFile(cubin, b.fmt("kernels_{s}.cubin", .{tag})).step);
+    sass_step.dependOn(&b.addInstallFile(sass, b.fmt("kernels_{s}.sass", .{tag})).step);
 
     return .{
-        .stt_image = if (use_cubin) stt_cubin else stt_ptx,
-        .assemble_stt_step = assemble_step,
+        .image = if (use_cubin) cubin else ptx,
+        .assemble_step = assemble_step,
     };
 }

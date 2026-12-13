@@ -40,6 +40,7 @@ Implement native pure-Zig NVPTX full-stream Text-to-Speech inside `neutrino` tar
 ## Log
 
 - 2026-12-13 created (OPEN)
+- 2026-12-13 note: CPU + GGUF + NVPTX foundation landed (zero GPU touched): zero-link runtime dlopen(libespeak-ng.so.1) IPA phonemizer + phoneme_vocab.json encoder (src/audio/tts/phonemizer.zig, tested live on CPU), 4-GGUF VoXtream3 stack validator (src/audio/tts/voxtream3_gguf.zig, validated on real ~330 MB snapshot), and 9 gated sm_86 NVPTX kernels (src/audio/tts/kernels.zig via build/audio.zig under -Denable-tts=true) assembled with ptxas: 0 bytes spill stores/loads across all 9 kernels (8-40 regs).
 
 ## Attachments
 

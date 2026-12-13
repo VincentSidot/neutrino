@@ -5,6 +5,7 @@ const std = @import("std");
 const serve = @import("serve");
 const tokenizer = @import("tokenizer");
 const weights = @import("weights");
+const audio = @import("audio");
 const serve_options = @import("serve_options");
 
 const main_images = @import("main_images").images;
@@ -12,13 +13,33 @@ const mtp_images = @import("mtp_images").images;
 const prefill_images = @import("prefill_images").images;
 const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 
+const SttArbiterBridge = struct {
+    arbiter: *serve.vram_arbiter.VramArbiter,
+    io: std.Io,
+
+    fn nowMs(io: std.Io) i64 {
+        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
+    }
+
+    fn acquire(ctx: *anyopaque, need_bytes: u64) bool {
+        const self: *SttArbiterBridge = @ptrCast(@alignCast(ctx));
+        _ = self.arbiter.acquire(.stt, need_bytes, nowMs(self.io));
+        return true;
+    }
+
+    fn release(ctx: *anyopaque, keep_resident: bool) void {
+        const self: *SttArbiterBridge = @ptrCast(@alignCast(ctx));
+        self.arbiter.release(.{ .kind = .stt, .requested_bytes = 0 }, keep_resident, nowMs(self.io));
+    }
+};
+
 const Error = error{
     OutOfMemory,
     InvalidArguments,
     InvalidPort,
     InvalidPleMode,
     InvalidReasoningEffort,
-} || serve.session.Error || serve.scheduler.Error || serve.http.Error;
+} || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error;
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
@@ -45,6 +66,8 @@ pub fn main(init: std.process.Init) Error!void {
     var vram_max_mib: u64 = 22 * 1024;
     var kv_disk_dir: ?[]const u8 = null;
     var kv_disk_max_gib: u64 = 24;
+    var stt_model_path: ?[]const u8 = null;
+    var stt_ttl_s: u64 = 120;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -122,6 +145,14 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             kv_disk_max_gib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--stt-model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            stt_model_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--stt-ttl-s")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            stt_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
         } else {
             std.debug.print("unknown argument: {s}\n", .{arg});
             printUsage();
@@ -168,6 +199,35 @@ pub fn main(init: std.process.Init) Error!void {
         }, main_images, mtp_images, prefill_images);
         defer sched.deinit();
 
+        var stt_engine: ?audio.stt.cohere2.Cohere2Stt = null;
+        defer if (stt_engine) |*e| e.deinit();
+        var stt_bridge: SttArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
+        var stt_backend: ?audio.SttBackend = null;
+        if (comptime serve_options.enable_stt) {
+            if (stt_model_path) |sp| {
+                const stt_img: [:0]const u8 = @embedFile("stt_kernel_image");
+                stt_engine = try audio.stt.cohere2.Cohere2Stt.open(gpa, io, sp, stt_img);
+                stt_engine.?.keep_warm_in_vram = stt_ttl_s > 0;
+                stt_engine.?.vram_ceiling_bytes = vram_max_mib * (1 << 20);
+                stt_engine.?.residency_hook = .{
+                    .ctx = &stt_bridge,
+                    .acquireFn = SttArbiterBridge.acquire,
+                    .releaseFn = SttArbiterBridge.release,
+                };
+                sched.arbiter.register(.stt, .{
+                    .initial_state = .cold,
+                    .pinned_bytes = stt_engine.?.weights_bytes,
+                    .idle_ttl_ms = stt_ttl_s * 1000,
+                    .evict_ctx = &stt_engine.?,
+                    .evictFn = audio.stt.cohere2.Cohere2Stt.evictCallback,
+                });
+                stt_backend = stt_engine.?.asSttBackend();
+                std.debug.print("loaded Cohere Transcribe 2.0 Nano STT from {s} (0 MiB VRAM at rest, ttl={d}s)\n", .{ sp, stt_ttl_s });
+            }
+        } else if (stt_model_path != null) {
+            std.debug.print("warning: --stt-model ignored (rebuild with -Denable-stt=true or -Dprofile=voice-1m)\n", .{});
+        }
+
         try serve.http.serveMultiClient(gpa, io, &sched, .{
             .host = host,
             .port = port,
@@ -177,6 +237,7 @@ pub fn main(init: std.process.Init) Error!void {
             .api_key = api_key,
             .max_vram_ceiling_mib = vram_max_mib,
             .audio_ctx = .{
+                .stt = stt_backend,
                 .stt_compiled = serve_options.enable_stt,
                 .tts_compiled = serve_options.enable_tts,
             },
@@ -236,6 +297,8 @@ fn printUsage() void {
         \\  --vram-max <MiB>            Hard cap on card VRAM ceiling writable via /v1/vram/budget (default: 22528)
         \\  --kv-disk-dir <dir>         Enable L3 Merkle CoW NVMe cold store in <dir> (persists KV across restarts)
         \\  --kv-disk-max-gib <GiB>     Max L3 disk cache size in GiB when --kv-disk-dir is set (default: 24)
+        \\  --stt-model <path>          Cohere Transcribe 2.0 Nano GGUF for /v1/audio/transcriptions (-Denable-stt=true)
+        \\  --stt-ttl-s <sec>           Idle VRAM residency TTL for STT before evicting to pinned RAM (default: 120)
         \\
     , .{});
 }

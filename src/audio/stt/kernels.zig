@@ -188,6 +188,32 @@ export fn sttConv2dRelu(
 }
 
 // ============================================================================
+// 1b. Subsampling Transpose (`[C, F, T] -> [T, C * F]`) for `enc.pre.out`
+// ============================================================================
+//
+// Grid: ((T * C * F + 255) / 256, 1, 1), Block: (256, 1, 1).
+
+export fn sttSubsampleTranspose(
+    inp: [*]const f32,
+    out: [*]f32,
+    channels: u32,
+    freq: u32,
+    n_frames: u32,
+) callconv(.kernel) void {
+    const gid: u32 = @workGroupId(0) * @workGroupSize(0) + @workItemId(0);
+    const cf: u32 = channels * freq;
+    const total: u32 = n_frames * cf;
+    if (gid >= total) return;
+
+    const t: u32 = gid / cf;
+    const rem: u32 = gid % cf;
+    const c: u32 = rem / freq;
+    const f: u32 = rem % freq;
+    const src_idx: usize = (@as(usize, c) * @as(usize, freq) + f) * @as(usize, n_frames) + t;
+    out[gid] = inp[src_idx];
+}
+
+// ============================================================================
 // 2. RMSNorm (`[T, D]`)
 // ============================================================================
 //

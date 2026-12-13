@@ -388,6 +388,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "quant", .module = quant.module(b, &cache) },
         },
@@ -632,9 +633,12 @@ pub fn build(b: *std.Build) void {
 
         const enable_stt = b.option(bool, "enable-stt", "Compile native NVPTX STT backend into neutrino-serve (#72, #73)") orelse prof.enable_stt orelse false;
         const enable_tts = b.option(bool, "enable-tts", "Compile native NVPTX TTS backend into neutrino-serve (#72, #74)") orelse prof.enable_tts orelse false;
-        const audio_artifacts = audio_build.configure(b, gpu_target, has_ptxas, use_cubin, enable_stt);
+        const audio_artifacts = audio_build.configure(b, target, gpu_target, has_ptxas, use_cubin, enable_stt, enable_tts, cuda_mod, audio_mod);
         if (audio_artifacts.assemble_stt_step) |stt_step| {
             test_step.dependOn(stt_step);
+        }
+        if (audio_artifacts.assemble_tts_step) |tts_step| {
+            test_step.dependOn(tts_step);
         }
         const serve_options = b.addOptions();
         serve_options.addOption(bool, "enable_stt", enable_stt);
@@ -819,12 +823,16 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tokenizer", .module = tokenizer_mod },
                 .{ .name = "weights", .module = weights_mod },
                 .{ .name = "vision", .module = vision_mod },
+                .{ .name = "audio", .module = audio_mod },
             },
         });
         serve_exe_mod.addOptions("serve_options", serve_options);
         serve_exe_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
         if (audio_artifacts.stt_image) |stt_img| {
             serve_exe_mod.addAnonymousImport("stt_kernel_image", .{ .root_source_file = stt_img });
+        }
+        if (audio_artifacts.tts_image) |tts_img| {
+            serve_exe_mod.addAnonymousImport("tts_kernel_image", .{ .root_source_file = tts_img });
         }
         serve_exe_mod.addImport("main_images", qwen4_main_imgs);
         serve_exe_mod.addImport("mtp_images", qwen4_mtp_imgs);

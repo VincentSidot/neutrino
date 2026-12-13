@@ -608,199 +608,14 @@ pub fn build(b: *std.Build) void {
         if (harness.in_test_ref and std.mem.eql(u8, target_model, "inkling2_mini")) test_step.dependOn(&harness_test.step);
     }
 
-    // Native MTP (`blk.40`) speculative decoding harness for Qwen4-35B-A3B.
+    // Qwen4-35B-A3B GPU harnesses, tokenizer test, QSA tracer, and HTTP/SSE server.
     {
         const mtp_options = b.addOptions();
         mtp_options.addOption([]const u8, "prompt", b.option([]const u8, "mtp-prompt", "Reference prompt to seed MTP speculative decoding (p1..p4, long1)") orelse "long1");
         mtp_options.addOption(u32, "prefill", b.option(u32, "mtp-prefill", "Prompt tokens to prefill before greedy generation") orelse 256);
         mtp_options.addOption(u32, "gen", b.option(u32, "mtp-gen", "Greedy tokens to generate and verify losslessly") orelse 128);
         mtp_options.addOption([]const u8, "ple", b.option([]const u8, "mtp-ple", "Host PLE Shard 2 backend: mmap (default), prefetch (MADV_WILLNEED), or direct (0-RAM O_DIRECT + io_uring QD=16)") orelse prof.mtp_ple orelse "mmap");
-        const mtp_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_mtp.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "engine", .module = engine_mod },
-                .{ .name = "weights", .module = weights_mod },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "runtime", .module = runtime.module(b, &cache) },
-                .{ .name = "models", .module = models.module(b, &cache) },
-            },
-        });
-        mtp_mod.addOptions("ref_options", ref_options);
-        mtp_mod.addOptions("mtp_options", mtp_options);
-        mtp_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        mtp_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
-        const mtp_test = b.addTest(.{ .name = "qwen4-mtp", .root_module = mtp_mod });
-        const mtp_run = b.addRunArtifact(mtp_test);
-        mtp_run.has_side_effects = true;
-        b.step("test-qwen4-mtp", "Verify and benchmark Qwen4 native MTP (blk.40) lossless speculative decoding (GPU)").dependOn(&mtp_run.step);
 
-        const prefill_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_prefill.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "engine", .module = engine_mod },
-                .{ .name = "weights", .module = weights_mod },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "runtime", .module = runtime.module(b, &cache) },
-                .{ .name = "models", .module = models.module(b, &cache) },
-            },
-        });
-        prefill_mod.addOptions("ref_options", ref_options);
-        prefill_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        prefill_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
-        prefill_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        prefill_mod.addImport("mtp_prefill_images", imagesModule(b, "qwen4_mtp_prefill", images_qwen4_mtp_prefill));
-        const prefill_test = b.addTest(.{ .name = "qwen4-prefill", .root_module = prefill_mod });
-        const prefill_run = b.addRunArtifact(prefill_test);
-        prefill_run.has_side_effects = true;
-        b.step("test-qwen4-prefill", "Verify and benchmark Qwen4 batched prefill (GPU)").dependOn(&prefill_run.step);
-
-        const kv2tier_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_kv2tier.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "runtime", .module = runtime.module(b, &cache) },
-                .{ .name = "engine", .module = engine_mod },
-                .{ .name = "weights", .module = weights_mod },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "models", .module = models.module(b, &cache) },
-            },
-        });
-        kv2tier_mod.addOptions("ref_options", ref_options);
-        kv2tier_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        const kv2tier_test = b.addTest(.{ .name = "qwen4-kv2tier", .root_module = kv2tier_mod });
-        const kv2tier_run = b.addRunArtifact(kv2tier_test);
-        kv2tier_run.has_side_effects = true;
-        b.step("test-qwen4-kv2tier", "Verify 2-tier KV bit-exactness and benchmark 256k-1M decode (GPU)").dependOn(&kv2tier_run.step);
-
-        const multiclient_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_multiclient.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "runtime", .module = runtime.module(b, &cache) },
-                .{ .name = "engine", .module = engine_mod },
-                .{ .name = "weights", .module = weights_mod },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "models", .module = models.module(b, &cache) },
-                .{ .name = "model", .module = model.module(b, &cache) },
-                .{ .name = "blocks", .module = blocks.module(b, &cache) },
-            },
-        });
-        multiclient_mod.addOptions("ref_options", ref_options);
-        multiclient_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        multiclient_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        const multiclient_test = b.addTest(.{ .name = "qwen4-multiclient", .root_module = multiclient_mod });
-        const multiclient_run = b.addRunArtifact(multiclient_test);
-        multiclient_run.has_side_effects = true;
-        b.step("test-qwen4-multiclient", "Verify paged multi-client 1M ctx bit-exactness and free fork (GPU)").dependOn(&multiclient_run.step);
-
-        const sched_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_scheduler.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "models", .module = models.module(b, &cache) },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "serve", .module = serve_mod },
-            },
-        });
-        sched_mod.addOptions("ref_options", ref_options);
-        sched_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        sched_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
-        sched_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        const sched_test = b.addTest(.{ .name = "qwen4-scheduler", .root_module = sched_mod });
-        const sched_run = b.addRunArtifact(sched_test);
-        sched_run.has_side_effects = true;
-        b.step("test-qwen4-scheduler", "Verify continuous batching scheduler (12 clients, CoW radix, swapOut, solo MTP) on GPU").dependOn(&sched_run.step);
-
-        const moe_trace_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_moe_trace.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "runtime", .module = runtime.module(b, &cache) },
-                .{ .name = "engine", .module = engine_mod },
-                .{ .name = "weights", .module = weights_mod },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "models", .module = models.module(b, &cache) },
-            },
-        });
-        moe_trace_mod.addOptions("ref_options", ref_options);
-        moe_trace_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        const moe_trace_test = b.addTest(.{ .name = "qwen4-moe-trace", .root_module = moe_trace_mod });
-        const moe_trace_run = b.addRunArtifact(moe_trace_test);
-        moe_trace_run.has_side_effects = true;
-        b.step("test-qwen4-moe-trace", "Capture 2048-token Qwen4 MoE routing trace for #22 cache simulation (GPU)").dependOn(&moe_trace_run.step);
-
-        const elastic_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_elastic.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "models", .module = models.module(b, &cache) },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "serve", .module = serve_mod },
-            },
-        });
-        elastic_mod.addOptions("ref_options", ref_options);
-        elastic_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        elastic_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        const elastic_test = b.addTest(.{ .name = "qwen4-elastic", .root_module = elastic_mod });
-        const elastic_run = b.addRunArtifact(elastic_test);
-        elastic_run.has_side_effects = true;
-        b.step("test-qwen4-elastic", "Verify dynamic elastic MoE VRAM shrink/grow bit-exactness and speed (GPU)").dependOn(&elastic_run.step);
-
-        const vision_test_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_vision.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "runtime", .module = runtime.module(b, &cache) },
-                .{ .name = "engine", .module = engine_mod },
-                .{ .name = "vision", .module = vision_mod },
-                .{ .name = "validate", .module = validate_mod },
-                .{ .name = "models", .module = models.module(b, &cache) },
-                .{ .name = "serve", .module = serve_mod },
-                .{ .name = "tokenizer", .module = tokenizer_mod },
-                .{ .name = "weights", .module = weights_mod },
-            },
-        });
-        vision_test_mod.addOptions("ref_options", ref_options);
-        vision_test_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
-        vision_test_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        vision_test_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        const vision_test = b.addTest(.{ .name = "qwen4-vision", .root_module = vision_test_mod });
-        const vision_run = b.addRunArtifact(vision_test);
-        vision_run.has_side_effects = true;
-        b.step("test-qwen4-vision", "Validate Qwen4 ephemeral vision encoder + multimodal prefill/decode against llama.cpp (GPU)").dependOn(&vision_run.step);
-
-        const tok_q4_mod = b.createModule(.{
-            .root_source_file = b.path("tests/tokenizer_qwen4.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "weights", .module = weights_mod },
-                .{ .name = "tokenizer", .module = tokenizer_mod },
-                .{ .name = "validate", .module = validate_mod },
-            },
-        });
-        tok_q4_mod.addOptions("ref_options", ref_options);
-        const tok_q4_test = b.addTest(.{ .name = "qwen4-tokenizer", .root_module = tok_q4_mod });
-        b.step("test-qwen4-tokenizer", "Validate GGUF BPE tokenizer round-trip against llama.cpp Qwen4 reference tokens").dependOn(&b.addRunArtifact(tok_q4_test).step);
-
-        // OpenAI-compatible HTTP/SSE server for Qwen4-35B-A3B + native MTP (`blk.40`).
         const serve_options = b.addOptions();
         serve_options.addOption([]const u8, "default_model_path", b.fmt(
             "{s}/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
@@ -810,6 +625,167 @@ pub fn build(b: *std.Build) void {
             "{s}/.local/share/llamacpp-models/Qwen4-35B-A3B-mmproj-BF16.gguf",
             .{home},
         ));
+
+        const qwen4_main_imgs = imagesModule(b, "qwen4_35b_a3b", images_qwen4_model);
+        const qwen4_mtp_imgs = imagesModule(b, "qwen4_mtp", images_qwen4_mtp);
+        const qwen4_prefill_imgs = imagesModule(b, "qwen4_prefill", images_qwen4_prefill);
+        const qwen4_mtp_prefill_imgs = imagesModule(b, "qwen4_mtp_prefill", images_qwen4_mtp_prefill);
+
+        const Qwen4TestSpec = struct {
+            name: []const u8,
+            step: []const u8,
+            about: []const u8,
+            src: []const u8,
+            imports: []const std.Build.Module.Import,
+            has_ref: bool = true,
+            has_mtp_opts: bool = false,
+            has_serve_opts: bool = false,
+            img_main: bool = true,
+            img_mtp: bool = false,
+            img_prefill: bool = false,
+            img_mtp_prefill: bool = false,
+            img_vision: bool = false,
+            side_effects: bool = true,
+        };
+        const rt_mod = runtime.module(b, &cache);
+        const md_mod = models.module(b, &cache);
+        const core_imports = [_]std.Build.Module.Import{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "runtime", .module = rt_mod },
+            .{ .name = "engine", .module = engine_mod },
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "validate", .module = validate_mod },
+            .{ .name = "models", .module = md_mod },
+        };
+        for ([_]Qwen4TestSpec{
+            .{
+                .name = "qwen4-mtp",
+                .step = "test-qwen4-mtp",
+                .about = "Verify and benchmark Qwen4 native MTP (blk.40) lossless speculative decoding (GPU)",
+                .src = "tests/qwen4_mtp.zig",
+                .imports = &core_imports,
+                .has_mtp_opts = true,
+                .img_mtp = true,
+            },
+            .{
+                .name = "qwen4-prefill",
+                .step = "test-qwen4-prefill",
+                .about = "Verify and benchmark Qwen4 batched prefill (GPU)",
+                .src = "tests/qwen4_prefill.zig",
+                .imports = &core_imports,
+                .img_mtp = true,
+                .img_prefill = true,
+                .img_mtp_prefill = true,
+            },
+            .{
+                .name = "qwen4-kv2tier",
+                .step = "test-qwen4-kv2tier",
+                .about = "Verify 2-tier KV bit-exactness and benchmark 256k-1M decode (GPU)",
+                .src = "tests/qwen4_kv2tier.zig",
+                .imports = &core_imports,
+            },
+            .{
+                .name = "qwen4-multiclient",
+                .step = "test-qwen4-multiclient",
+                .about = "Verify paged multi-client 1M ctx bit-exactness and free fork (GPU)",
+                .src = "tests/qwen4_multiclient.zig",
+                .imports = &(core_imports ++ [_]std.Build.Module.Import{
+                    .{ .name = "model", .module = model.module(b, &cache) },
+                    .{ .name = "blocks", .module = blocks.module(b, &cache) },
+                }),
+                .img_prefill = true,
+            },
+            .{
+                .name = "qwen4-scheduler",
+                .step = "test-qwen4-scheduler",
+                .about = "Verify continuous batching scheduler (12 clients, CoW radix, swapOut, solo MTP) on GPU",
+                .src = "tests/qwen4_scheduler.zig",
+                .imports = &.{
+                    .{ .name = "models", .module = md_mod },
+                    .{ .name = "validate", .module = validate_mod },
+                    .{ .name = "serve", .module = serve_mod },
+                },
+                .img_mtp = true,
+                .img_prefill = true,
+            },
+            .{
+                .name = "qwen4-moe-trace",
+                .step = "test-qwen4-moe-trace",
+                .about = "Capture 2048-token Qwen4 MoE routing trace for #22 cache simulation (GPU)",
+                .src = "tests/qwen4_moe_trace.zig",
+                .imports = &core_imports,
+            },
+            .{
+                .name = "qwen4-elastic",
+                .step = "test-qwen4-elastic",
+                .about = "Verify dynamic elastic MoE VRAM shrink/grow bit-exactness and speed (GPU)",
+                .src = "tests/qwen4_elastic.zig",
+                .imports = &.{
+                    .{ .name = "cuda", .module = cuda_mod },
+                    .{ .name = "models", .module = md_mod },
+                    .{ .name = "validate", .module = validate_mod },
+                    .{ .name = "serve", .module = serve_mod },
+                },
+                .img_prefill = true,
+            },
+            .{
+                .name = "qwen4-vision",
+                .step = "test-qwen4-vision",
+                .about = "Validate Qwen4 ephemeral vision encoder + multimodal prefill/decode against llama.cpp (GPU)",
+                .src = "tests/qwen4_vision.zig",
+                .imports = &(core_imports ++ [_]std.Build.Module.Import{
+                    .{ .name = "vision", .module = vision_mod },
+                    .{ .name = "serve", .module = serve_mod },
+                    .{ .name = "tokenizer", .module = tokenizer_mod },
+                }),
+                .img_prefill = true,
+                .img_vision = true,
+            },
+            .{
+                .name = "qwen4-tokenizer",
+                .step = "test-qwen4-tokenizer",
+                .about = "Validate GGUF BPE tokenizer round-trip against llama.cpp Qwen4 reference tokens",
+                .src = "tests/tokenizer_qwen4.zig",
+                .imports = &.{
+                    .{ .name = "weights", .module = weights_mod },
+                    .{ .name = "tokenizer", .module = tokenizer_mod },
+                    .{ .name = "validate", .module = validate_mod },
+                },
+                .img_main = false,
+                .side_effects = false,
+            },
+            .{
+                .name = "qwen4-prefix-cache",
+                .step = "test-qwen4-prefix-cache",
+                .about = "Verify exact hybrid prefix caching and TTFT speedup (GPU)",
+                .src = "tests/qwen4_prefix_cache.zig",
+                .imports = &.{.{ .name = "serve", .module = serve_mod }},
+                .has_ref = false,
+                .has_serve_opts = true,
+                .img_mtp = true,
+                .img_prefill = true,
+            },
+        }) |spec| {
+            const mod = b.createModule(.{
+                .root_source_file = b.path(spec.src),
+                .target = target,
+                .optimize = .ReleaseSafe,
+                .imports = spec.imports,
+            });
+            if (spec.has_ref) mod.addOptions("ref_options", ref_options);
+            if (spec.has_mtp_opts) mod.addOptions("mtp_options", mtp_options);
+            if (spec.has_serve_opts) mod.addOptions("serve_options", serve_options);
+            if (spec.img_vision) mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
+            if (spec.img_main) mod.addImport("main_images", qwen4_main_imgs);
+            if (spec.img_mtp) mod.addImport("mtp_images", qwen4_mtp_imgs);
+            if (spec.img_prefill) mod.addImport("prefill_images", qwen4_prefill_imgs);
+            if (spec.img_mtp_prefill) mod.addImport("mtp_prefill_images", qwen4_mtp_prefill_imgs);
+            const run = b.addRunArtifact(b.addTest(.{ .name = spec.name, .root_module = mod }));
+            if (spec.side_effects) run.has_side_effects = true;
+            b.step(spec.step, spec.about).dependOn(&run.step);
+        }
+
+        // OpenAI-compatible HTTP/SSE server for Qwen4-35B-A3B + native MTP (`blk.40`).
         const strip_host = b.option(bool, "strip", "Strip debug info from neutrino-serve (~10s faster ReleaseSafe host builds, #64)") orelse false;
         const serve_exe_mod = b.createModule(.{
             .root_source_file = b.path("src/serve/main.zig"),
@@ -825,13 +801,13 @@ pub fn build(b: *std.Build) void {
         });
         serve_exe_mod.addOptions("serve_options", serve_options);
         serve_exe_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
-        serve_exe_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        serve_exe_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
-        serve_exe_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
+        serve_exe_mod.addImport("main_images", qwen4_main_imgs);
+        serve_exe_mod.addImport("mtp_images", qwen4_mtp_imgs);
+        serve_exe_mod.addImport("prefill_images", qwen4_prefill_imgs);
         // Multi-client builds use `ContinuousScheduler` and never run `qwen4_mtp_prefill`;
         // skipping its NVPTX/ptxas module avoids unnecessary kernel compilation (#63).
         if (!is_multi_client) {
-            serve_exe_mod.addImport("mtp_prefill_images", imagesModule(b, "qwen4_mtp_prefill", images_qwen4_mtp_prefill));
+            serve_exe_mod.addImport("mtp_prefill_images", qwen4_mtp_prefill_imgs);
         }
         const serve_exe = b.addExecutable(.{
             .name = "neutrino-serve",
@@ -852,59 +828,19 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSafe,
             .imports = &.{
                 .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "models", .module = models.module(b, &cache) },
+                .{ .name = "models", .module = md_mod },
                 .{ .name = "serve", .module = serve_mod },
                 .{ .name = "tokenizer", .module = tokenizer_mod },
             },
         });
         trace_qsa_mod.addOptions("serve_options", serve_options);
-        trace_qsa_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        trace_qsa_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
-        trace_qsa_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        const trace_qsa_exe = b.addExecutable(.{
-            .name = "trace-qsa",
-            .root_module = trace_qsa_mod,
-        });
-        const trace_qsa_run = b.addRunArtifact(trace_qsa_exe);
+        trace_qsa_mod.addImport("main_images", qwen4_main_imgs);
+        trace_qsa_mod.addImport("mtp_images", qwen4_mtp_imgs);
+        trace_qsa_mod.addImport("prefill_images", qwen4_prefill_imgs);
+        const trace_qsa_run = b.addRunArtifact(b.addExecutable(.{ .name = "trace-qsa", .root_module = trace_qsa_mod }));
         trace_qsa_run.addPassthruArgs();
         trace_qsa_run.has_side_effects = true;
         b.step("trace-qsa", "Capture QSA top-512 block access trace on GPU (#6)").dependOn(&trace_qsa_run.step);
-
-        const pcache_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_prefix_cache.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "serve", .module = serve_mod },
-            },
-        });
-        pcache_mod.addOptions("serve_options", serve_options);
-        pcache_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        pcache_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
-        pcache_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        const pcache_test = b.addTest(.{ .name = "qwen4-prefix-cache", .root_module = pcache_mod });
-        const pcache_run = b.addRunArtifact(pcache_test);
-        pcache_run.has_side_effects = true;
-        b.step("test-qwen4-prefix-cache", "Verify exact hybrid prefix caching and TTFT speedup (GPU)").dependOn(&pcache_run.step);
-
-        const edit_repair_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen4_edit_repair.zig"),
-            .target = target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "cuda", .module = cuda_mod },
-                .{ .name = "models", .module = models.module(b, &cache) },
-                .{ .name = "serve", .module = serve_mod },
-            },
-        });
-        edit_repair_mod.addOptions("serve_options", serve_options);
-        edit_repair_mod.addImport("main_images", imagesModule(b, "qwen4_35b_a3b", images_qwen4_model));
-        edit_repair_mod.addImport("mtp_images", imagesModule(b, "qwen4_mtp", images_qwen4_mtp));
-        edit_repair_mod.addImport("prefill_images", imagesModule(b, "qwen4_prefill", images_qwen4_prefill));
-        const edit_repair_test = b.addTest(.{ .name = "qwen4-edit-repair", .root_module = edit_repair_mod });
-        const edit_repair_run = b.addRunArtifact(edit_repair_test);
-        edit_repair_run.has_side_effects = true;
-        b.step("test-qwen4-edit-repair", "Measure mid-context edit repair (GDN drift, EditLocal, RoPE KV shift, #12)").dependOn(&edit_repair_run.step);
     }
 
     // ---- Formatting and lint ---------------------------------------------------

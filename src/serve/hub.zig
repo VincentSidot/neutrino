@@ -1,0 +1,798 @@
+//! Multi-client HTTP-to-GPU coordinator (`MultiClientHub`), lock-protected
+//! delta channels, control-plane RPCs, and proactive Auto-VRAM guard.
+
+const std = @import("std");
+const cuda = @import("cuda");
+const tokenizer = @import("tokenizer");
+const vision = @import("vision");
+const session = @import("common.zig");
+const scheduler = @import("scheduler.zig");
+const elastic_moe = @import("elastic_moe.zig");
+const page_cache = @import("page_cache.zig");
+const metrics = @import("metrics.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Configuration for the HTTP listener.
+pub const Config = struct {
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 8081,
+    default_reasoning_effort: tokenizer.ReasoningEffort = .high,
+    /// Enable proactive VRAM Auto-Guard (`--auto-vram`, `#29`): monitors card
+    /// VRAM every 200 ms and adapts elastic MoE slabs to keep total card VRAM
+    /// right below `vram_high_water_mib`.
+    auto_vram: bool = false,
+    vram_high_water_mib: u64 = 22_000,
+    vram_low_water_mib: u64 = 21_200,
+    vram_step_mib: u64 = 520,
+    vram_grow_cooldown_ms: u64 = 2_000,
+    /// Optional directory serving `ui.html` and `metrics.html` directly from disk
+    /// for 0-second UI iteration (`--ui-dir`, `#63`). Falls back to embedded HTML.
+    ui_dir: ?[]const u8 = null,
+    /// Optional Bearer token required on all `/v1/*` endpoints (`--api-key`, `#44`).
+    api_key: ?[]const u8 = null,
+    /// Hard safety cap on card VRAM ceiling writable via `/v1/vram/budget` (`#44`).
+    max_vram_ceiling_mib: u64 = 22 * 1024,
+    /// Maximum concurrent live TCP connections in multi-client mode (`#50`).
+    max_connections: u32 = 64,
+    /// Socket read timeout in seconds for idle/slow clients (`#50`).
+    read_timeout_sec: u32 = 30,
+};
+
+/// Live server telemetry returned by `GET /health`.
+pub const TelemetrySnapshot = struct {
+    max_ctx: u32,
+    prefill_rows: u32,
+    vram_used_mib: u64,
+    vram_total_mib: u64,
+    active_slots: u32 = 0,
+    max_slots: u32 = 1,
+    queued_requests: u32 = 0,
+    kv_used_tokens: u64 = 0,
+    kv_total_tokens: u64 = 0,
+    shared_prefix_pages: u32 = 0,
+    aggregate_decode_tps: f64 = 0.0,
+    elastic_enabled: bool = false,
+    auto_vram: bool = false,
+    vram_ceiling_mib: u64 = 22_000,
+    moe_vram_mib: u64 = 0,
+    moe_resident_pct: f64 = 100.0,
+    moe_hit_rate: f64 = 1.0,
+    moe_policy: elastic_moe.Policy = .auto,
+    vision_enabled: bool = false,
+};
+
+const DeltaItem = struct {
+    kind: session.DeltaKind,
+    text: []u8,
+};
+
+/// Thread-safe, ref-counted per-request delta channel bridging an HTTP worker
+/// thread and the GPU `ContinuousScheduler` thread.
+const Channel = struct {
+    ref_count: std.atomic.Value(u32) = .init(2),
+    cancelled: std.atomic.Value(bool) = .init(false),
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    queue: std.ArrayList(DeltaItem) = .empty,
+    done: bool = false,
+    err: ?session.Error = null,
+    stats: session.GenerateStats = .{},
+
+    fn release(self: *Channel, gpa: Allocator) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            for (self.queue.items) |item| gpa.free(item.text);
+            self.queue.deinit(gpa);
+            gpa.destroy(self);
+        }
+    }
+
+    fn pushDelta(self: *Channel, gpa: Allocator, io: std.Io, kind: session.DeltaKind, text: []const u8) session.Error!void {
+        if (self.cancelled.load(.acquire)) return;
+        const copy = gpa.dupe(u8, text) catch return error.OutOfMemory;
+        self.mu.lockUncancelable(io);
+        self.queue.append(gpa, .{ .kind = kind, .text = copy }) catch {
+            self.mu.unlock(io);
+            gpa.free(copy);
+            return error.OutOfMemory;
+        };
+        self.cond.signal(io);
+        self.mu.unlock(io);
+    }
+
+    fn finish(self: *Channel, io: std.Io, stats: session.GenerateStats, err: ?session.Error) void {
+        self.mu.lockUncancelable(io);
+        self.stats = stats;
+        self.err = err;
+        self.done = true;
+        self.cond.signal(io);
+        self.mu.unlock(io);
+    }
+};
+
+const Submission = struct {
+    channel: *Channel,
+    prompt_ids: []u32,
+    opts: session.GenerateOptions,
+    owned_stops: [][]u8,
+    raw_images: []vision.RgbImage = &.{},
+    session_id: ?scheduler.SessionId = null,
+
+    fn freeOwned(self: *Submission, gpa: Allocator) void {
+        gpa.free(self.prompt_ids);
+        for (self.owned_stops) |s| gpa.free(s);
+        if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
+        for (self.raw_images) |*img| img.deinit(gpa);
+        if (self.raw_images.len > 0) gpa.free(self.raw_images);
+    }
+};
+
+/// Control-plane RPC operation dispatched to the GPU scheduler thread.
+pub const ControlOp = union(enum) {
+    list_sessions,
+    create_session: []const u32,
+    fork_session: scheduler.SessionId,
+    merge_sessions: struct {
+        ids: []const scheduler.SessionId,
+        sep: []const u32,
+    },
+    delete_session: scheduler.SessionId,
+    get_vram_budget,
+    set_vram_budget: struct {
+        target_moe_mib: ?u64,
+        vram_ceiling_mib: ?u64,
+        auto_vram: ?bool,
+        policy: ?elastic_moe.Policy,
+        sync_hydrate: bool,
+    },
+    get_cache_stats,
+    evict_cache_namespace: u64,
+    pin_cache_namespace: struct {
+        ns_hash: u64,
+        pinned: bool,
+    },
+};
+
+/// Result of a `ControlOp` executed on the GPU scheduler thread.
+pub const ControlResult = union(enum) {
+    none,
+    list: []scheduler.SessionInfo,
+    created: scheduler.SessionInfo,
+    forked: scheduler.ForkResult,
+    merged: scheduler.MergeResult,
+    deleted,
+    vram_stats: ?elastic_moe.Stats,
+    vram_budget: elastic_moe.BudgetResult,
+    cache_stats: scheduler.CacheStats,
+    cache_evicted: scheduler.CacheEvictResult,
+    cache_pinned: scheduler.CachePinResult,
+    err: scheduler.Error,
+};
+
+const ControlRequest = struct {
+    op: ControlOp,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = false,
+    result: ControlResult = .none,
+};
+
+const ActiveEntry = struct {
+    sched_id: scheduler.RequestId,
+    channel: *Channel,
+    owned_stops: [][]u8,
+    hub: *MultiClientHub,
+
+    fn sink(self: *ActiveEntry) session.DeltaSink {
+        return .{ .ctx = self, .emitFn = onDelta };
+    }
+
+    fn onDelta(ctx: *anyopaque, kind: session.DeltaKind, text: []const u8) session.Error!void {
+        const self: *ActiveEntry = @ptrCast(@alignCast(ctx));
+        return self.channel.pushDelta(self.hub.gpa, self.hub.io, kind, text);
+    }
+
+    fn freeStops(self: *ActiveEntry, gpa: Allocator) void {
+        for (self.owned_stops) |s| gpa.free(s);
+        if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
+    }
+};
+
+/// Shared coordinator between the HTTP accept/worker threads and the GPU
+/// `ContinuousScheduler` thread.
+pub const MultiClientHub = struct {
+    gpa: Allocator,
+    io: std.Io,
+    sched: *scheduler.ContinuousScheduler,
+    config: Config,
+    req_seq: std.atomic.Value(u64) = .init(0),
+    active_connections: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    auto_vram_tick_pending: std.atomic.Value(bool) = .init(false),
+    auto_vram_enabled: bool = false,
+    vram_ceiling_mib: u64 = 22_000,
+    low_water_since: ?std.Io.Timestamp = null,
+
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    inbox: std.ArrayList(Submission) = .empty,
+    control_inbox: std.ArrayList(*ControlRequest) = .empty,
+
+    telemetry_mu: std.Io.Mutex = .init,
+    telemetry: TelemetrySnapshot,
+    metrics_store: metrics.MetricsStore,
+
+    /// Creates a new `MultiClientHub` bound to `sched` and `config`.
+    pub fn init(gpa: Allocator, io: std.Io, sched: *scheduler.ContinuousScheduler, config: Config) MultiClientHub {
+        const ps = sched.poolStats();
+        const es = sched.elasticStats();
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .sched = sched,
+            .config = config,
+            .auto_vram_enabled = config.auto_vram and es != null,
+            .vram_ceiling_mib = config.vram_high_water_mib,
+            .metrics_store = metrics.MetricsStore.init(io),
+            .telemetry = .{
+                .max_ctx = scheduler.ContinuousScheduler.max_ctx,
+                .prefill_rows = scheduler.ContinuousScheduler.max_prefill_rows,
+                .vram_used_mib = ps.vram_used_mib,
+                .vram_total_mib = ps.vram_total_mib,
+                .active_slots = ps.active_slots,
+                .max_slots = ps.max_slots,
+                .queued_requests = 0,
+                .kv_used_tokens = @as(u64, ps.used_pages) * page_cache.page_size,
+                .kv_total_tokens = @as(u64, ps.total_pages) * page_cache.page_size,
+                .shared_prefix_pages = ps.radix_cached_pages,
+                .aggregate_decode_tps = 0.0,
+                .elastic_enabled = es != null,
+                .auto_vram = config.auto_vram and es != null,
+                .vram_ceiling_mib = config.vram_high_water_mib,
+                .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
+                .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
+                .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
+                .moe_policy = if (es) |s| s.active_policy else .auto,
+                .vision_enabled = sched.hasVision(),
+            },
+        };
+    }
+
+    /// Releases queued submissions and hub containers.
+    pub fn deinit(self: *MultiClientHub) void {
+        for (self.inbox.items) |*sub| {
+            sub.freeOwned(self.gpa);
+            sub.channel.release(self.gpa);
+        }
+        self.inbox.deinit(self.gpa);
+        self.control_inbox.deinit(self.gpa);
+    }
+
+    /// Synchronously executes a control-plane RPC on the GPU scheduler thread.
+    pub fn runControl(self: *MultiClientHub, op: ControlOp) ControlResult {
+        var req: ControlRequest = .{ .op = op };
+        self.mu.lockUncancelable(self.io);
+        self.control_inbox.append(self.gpa, &req) catch {
+            self.mu.unlock(self.io);
+            return .{ .err = error.OutOfMemory };
+        };
+        self.cond.signal(self.io);
+        self.mu.unlock(self.io);
+
+        req.mu.lockUncancelable(self.io);
+        while (!req.done) {
+            req.cond.waitUncancelable(self.io, &req.mu);
+        }
+        const res = req.result;
+        req.mu.unlock(self.io);
+        return res;
+    }
+
+    /// Returns a lock-protected snapshot of current server telemetry.
+    pub fn snapshotTelemetry(self: *MultiClientHub) TelemetrySnapshot {
+        self.telemetry_mu.lockUncancelable(self.io);
+        defer self.telemetry_mu.unlock(self.io);
+        return self.telemetry;
+    }
+
+    fn updateTelemetry(self: *MultiClientHub, queued: u32, agg_tps: f64) void {
+        const ps = self.sched.poolStats();
+        const es = self.sched.elasticStats();
+        self.telemetry_mu.lockUncancelable(self.io);
+        self.telemetry = .{
+            .max_ctx = scheduler.ContinuousScheduler.max_ctx,
+            .prefill_rows = scheduler.ContinuousScheduler.max_prefill_rows,
+            .vram_used_mib = ps.vram_used_mib,
+            .vram_total_mib = ps.vram_total_mib,
+            .active_slots = ps.active_slots,
+            .max_slots = ps.max_slots,
+            .queued_requests = queued,
+            .kv_used_tokens = @as(u64, ps.used_pages) * page_cache.page_size,
+            .kv_total_tokens = @as(u64, ps.total_pages) * page_cache.page_size,
+            .shared_prefix_pages = ps.radix_cached_pages,
+            .aggregate_decode_tps = agg_tps,
+            .elastic_enabled = es != null,
+            .auto_vram = self.auto_vram_enabled and es != null,
+            .vram_ceiling_mib = self.vram_ceiling_mib,
+            .moe_vram_mib = if (es) |s| s.vram_moe_mib else 0,
+            .moe_resident_pct = if (es) |s| 100.0 * @as(f64, @floatFromInt(s.allocated_slabs)) / @as(f64, @floatFromInt(s.max_slabs)) else 100.0,
+            .moe_hit_rate = if (es) |s| s.hit_rate else 1.0,
+            .moe_policy = if (es) |s| s.active_policy else .auto,
+            .vision_enabled = self.sched.hasVision(),
+        };
+        self.telemetry_mu.unlock(self.io);
+    }
+
+    fn computeTargetMoeForCeiling(self: *MultiClientHub, ceiling_mib: u64, es: elastic_moe.Stats) u64 {
+        const mi = cuda.memInfo() catch return es.vram_moe_mib;
+        const card_used_mib = mi.used() >> 20;
+        self.sched.vram_used_mib = card_used_mib;
+        self.sched.vram_total_mib = mi.total >> 20;
+
+        const headroom_mib: u64 = 384;
+        const target_card_mib = if (ceiling_mib > headroom_mib) ceiling_mib - headroom_mib else 0;
+        const max_moe_mib: u64 = elastic_moe.host_mirror_bytes >> 20;
+        const slab_mib: u64 = elastic_moe.slab_bytes >> 20;
+
+        if (card_used_mib > target_card_mib) {
+            const raw_excess = card_used_mib - target_card_mib;
+            const excess = ((raw_excess + slab_mib - 1) / slab_mib) * slab_mib;
+            return if (excess >= es.vram_moe_mib) 0 else es.vram_moe_mib - excess;
+        }
+        const headroom = target_card_mib - card_used_mib;
+        return @min(max_moe_mib, es.vram_moe_mib + headroom);
+    }
+
+    fn applyVramControl(
+        self: *MultiClientHub,
+        req_b: anytype,
+    ) scheduler.Error!elastic_moe.BudgetResult {
+        const es = self.sched.elasticStats() orelse return error.ElasticVramNotEnabled;
+        const hard_ceil = @max(@as(u64, 4096), self.config.max_vram_ceiling_mib);
+        if (req_b.vram_ceiling_mib) |ceil| {
+            // Clamp against the server's configured VRAM safety ceiling (#44).
+            self.vram_ceiling_mib = std.math.clamp(ceil, @as(u64, 4096), hard_ceil);
+            self.auto_vram_enabled = req_b.auto_vram orelse true;
+            self.low_water_since = null;
+            const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
+            return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
+        }
+        if (req_b.target_moe_mib) |manual_moe| {
+            self.auto_vram_enabled = req_b.auto_vram orelse false;
+            self.low_water_since = null;
+            // Clamp manual growth so total card VRAM cannot exceed `max_vram_ceiling_mib` (#44).
+            const safe_moe = blk: {
+                const mi = cuda.memInfo() catch break :blk manual_moe;
+                const card_used_mib = mi.used() >> 20;
+                if (card_used_mib >= hard_ceil) {
+                    const excess = card_used_mib - hard_ceil;
+                    const max_allowed = if (excess >= es.vram_moe_mib) 0 else es.vram_moe_mib - excess;
+                    break :blk @min(manual_moe, max_allowed);
+                }
+                const headroom = hard_ceil - card_used_mib;
+                break :blk @min(manual_moe, es.vram_moe_mib + headroom);
+            };
+            return self.sched.setVramBudget(safe_moe, req_b.policy, req_b.sync_hydrate);
+        }
+        if (req_b.auto_vram) |en| {
+            self.auto_vram_enabled = en;
+            self.low_water_since = null;
+            if (en) {
+                const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
+                return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
+            }
+        }
+        return self.sched.setVramBudget(es.vram_moe_mib, req_b.policy, req_b.sync_hydrate);
+    }
+
+    fn handleAutoVramTick(self: *MultiClientHub, ema_decode_tps: f64) void {
+        const es = self.sched.elasticStats() orelse return;
+        const mi = cuda.memInfo() catch return;
+        const card_used_mib = mi.used() >> 20;
+        self.sched.vram_used_mib = card_used_mib;
+        self.sched.vram_total_mib = mi.total >> 20;
+
+        if (!self.auto_vram_enabled) {
+            self.updateTelemetry(0, ema_decode_tps);
+            return;
+        }
+
+        const slab_mib: u64 = elastic_moe.slab_bytes >> 20;
+        const headroom_mib: u64 = 384;
+        const ceiling_mib = self.vram_ceiling_mib;
+        const target_card_mib = if (ceiling_mib > headroom_mib) ceiling_mib - headroom_mib else 0;
+        const low_water_mib = if (target_card_mib > 4 * slab_mib) target_card_mib - 4 * slab_mib else 0;
+
+        if (card_used_mib > ceiling_mib and es.allocated_slabs > 0) {
+            // Pressure detected: shrink precisely enough slabs to land at `target_card_mib`.
+            const excess = card_used_mib - target_card_mib;
+            const drop = @max(slab_mib, ((excess + slab_mib - 1) / slab_mib) * slab_mib);
+            const next_mib = if (drop >= es.vram_moe_mib) 0 else es.vram_moe_mib - drop;
+            if (self.sched.setVramBudget(next_mib, null, false)) |br| {
+                std.debug.print(
+                    "[auto-vram] shrink (ceil={d} MiB): card={d} MiB -> moe={d} MiB ({d}/160 slabs) in {d:.1} ms\n",
+                    .{ ceiling_mib, card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
+                );
+            } else |err| {
+                std.log.warn("auto-vram shrink failed: {t}", .{err});
+            }
+            self.low_water_since = null;
+            self.updateTelemetry(0, ema_decode_tps);
+            return;
+        }
+
+        if (card_used_mib < low_water_mib and es.allocated_slabs < es.max_slabs) {
+            const now = std.Io.Timestamp.now(self.io, .awake);
+            if (self.low_water_since) |since| {
+                const elapsed_ms: u64 = @intCast(@divTrunc(@max(@as(i96, 0), since.untilNow(self.io, .awake).toNanoseconds()), std.time.ns_per_ms));
+                if (elapsed_ms >= self.config.vram_grow_cooldown_ms) {
+                    const headroom = if (target_card_mib > card_used_mib) target_card_mib - card_used_mib else 0;
+                    const add = @min(headroom, self.config.vram_step_mib);
+                    if (add >= slab_mib) {
+                        const next_mib = es.vram_moe_mib + add;
+                        if (self.sched.setVramBudget(next_mib, null, false)) |br| {
+                            std.debug.print(
+                                "[auto-vram] grow (ceil={d} MiB): card={d} MiB -> moe={d} MiB ({d}/160 slabs, async hydrate) in {d:.1} ms\n",
+                                .{ ceiling_mib, card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
+                            );
+                        } else |err| {
+                            std.log.warn("auto-vram grow failed: {t}", .{err});
+                        }
+                        self.low_water_since = now;
+                        self.updateTelemetry(0, ema_decode_tps);
+                    }
+                }
+            } else {
+                self.low_water_since = now;
+            }
+        } else {
+            self.low_water_since = null;
+        }
+        self.updateTelemetry(0, ema_decode_tps);
+    }
+
+    /// Enqueues a generation request and streams deltas back until completion.
+    pub fn generate(
+        self: *MultiClientHub,
+        prompt_ids: []const u32,
+        opts: session.GenerateOptions,
+        sink: ?session.DeltaSink,
+        session_id: ?scheduler.SessionId,
+        raw_images: []vision.RgbImage,
+    ) session.Error!session.GenerateStats {
+        const ch = self.gpa.create(Channel) catch return error.OutOfMemory;
+        ch.* = .{};
+        defer ch.release(self.gpa);
+
+        const prompt_copy = self.gpa.dupe(u32, prompt_ids) catch {
+            ch.release(self.gpa);
+            return error.OutOfMemory;
+        };
+        var owned_stops: [][]u8 = &.{};
+        if (opts.stop_sequences.len > 0) {
+            owned_stops = self.gpa.alloc([]u8, opts.stop_sequences.len) catch {
+                self.gpa.free(prompt_copy);
+                ch.release(self.gpa);
+                return error.OutOfMemory;
+            };
+            @memset(owned_stops, &.{});
+            for (opts.stop_sequences, 0..) |s, i| {
+                owned_stops[i] = self.gpa.dupe(u8, s) catch {
+                    for (owned_stops[0..i]) |prev| self.gpa.free(prev);
+                    self.gpa.free(owned_stops);
+                    self.gpa.free(prompt_copy);
+                    ch.release(self.gpa);
+                    return error.OutOfMemory;
+                };
+            }
+        }
+        // Take ownership of raw_images by copying the slice header + pixels into hub-owned slice.
+        var owned_imgs: []vision.RgbImage = &.{};
+        if (raw_images.len > 0) {
+            owned_imgs = self.gpa.dupe(vision.RgbImage, raw_images) catch {
+                for (owned_stops) |s| self.gpa.free(s);
+                if (owned_stops.len > 0) self.gpa.free(owned_stops);
+                self.gpa.free(prompt_copy);
+                ch.release(self.gpa);
+                return error.OutOfMemory;
+            };
+        }
+
+        var owned_opts = opts;
+        owned_opts.stop_sequences = owned_stops;
+
+        self.mu.lockUncancelable(self.io);
+        self.inbox.append(self.gpa, .{
+            .channel = ch,
+            .prompt_ids = prompt_copy,
+            .opts = owned_opts,
+            .owned_stops = owned_stops,
+            .raw_images = owned_imgs,
+            .session_id = session_id,
+        }) catch {
+            self.mu.unlock(self.io);
+            if (owned_imgs.len > 0) self.gpa.free(owned_imgs);
+            for (owned_stops) |s| self.gpa.free(s);
+            if (owned_stops.len > 0) self.gpa.free(owned_stops);
+            self.gpa.free(prompt_copy);
+            ch.release(self.gpa);
+            return error.OutOfMemory;
+        };
+        // Ownership of each pixel buffer has transferred into `self.inbox`.
+        for (raw_images) |*img| img.pixels = &.{};
+        self.cond.signal(self.io);
+        self.mu.unlock(self.io);
+
+        // Stream deltas to the HTTP client as soon as each GPU step emits them.
+        var local_batch: std.ArrayList(DeltaItem) = .empty;
+        defer {
+            for (local_batch.items) |item| {
+                if (item.text.len > 0) self.gpa.free(item.text);
+            }
+            local_batch.deinit(self.gpa);
+        }
+
+        while (true) {
+            ch.mu.lockUncancelable(self.io);
+            while (ch.queue.items.len == 0 and !ch.done) {
+                ch.cond.waitUncancelable(self.io, &ch.mu);
+            }
+            const is_done = ch.done;
+            const final_err = ch.err;
+            const final_stats = ch.stats;
+            // Swap queued items into our thread-local batch so we never hold `ch.mu` during TCP I/O.
+            const tmp = local_batch;
+            local_batch = ch.queue;
+            ch.queue = tmp;
+            ch.queue.clearRetainingCapacity();
+            ch.mu.unlock(self.io);
+
+            for (local_batch.items) |*item| {
+                const text = item.text;
+                item.text = &.{};
+                defer self.gpa.free(text);
+                if (sink) |s| {
+                    s.emit(item.kind, text) catch |err| {
+                        // Client disconnected (`BrokenPipe` / `CallbackFailed`): cancel immediately.
+                        ch.cancelled.store(true, .release);
+                        self.mu.lockUncancelable(self.io);
+                        self.cond.signal(self.io);
+                        self.mu.unlock(self.io);
+                        return err;
+                    };
+                }
+            }
+            local_batch.clearRetainingCapacity();
+
+            if (is_done) {
+                if (final_err) |e| return e;
+                return final_stats;
+            }
+        }
+    }
+
+    /// Runs the blocking GPU continuous-batching loop on the calling thread.
+    pub fn runSchedulerLoop(self: *MultiClientHub) void {
+        var active: std.ArrayList(*ActiveEntry) = .empty;
+        defer {
+            for (active.items) |entry| {
+                self.sched.cancel(entry.sched_id);
+                self.sched.reapFinished(entry.sched_id);
+                entry.channel.finish(self.io, .{}, error.CallbackFailed);
+                entry.freeStops(self.gpa);
+                entry.channel.release(self.gpa);
+                self.gpa.destroy(entry);
+            }
+            active.deinit(self.gpa);
+        }
+
+        var local_inbox: std.ArrayList(Submission) = .empty;
+        defer local_inbox.deinit(self.gpa);
+        var local_ctrl: std.ArrayList(*ControlRequest) = .empty;
+        defer local_ctrl.deinit(self.gpa);
+
+        var ema_decode_tps: f64 = 0.0;
+        var idle_steps: u32 = 0;
+
+        while (!self.stopping.load(.acquire)) {
+            // 1. Drain newly submitted requests and control RPCs (blocking only when idle).
+            self.mu.lockUncancelable(self.io);
+            while (self.inbox.items.len == 0 and
+                self.control_inbox.items.len == 0 and
+                !self.auto_vram_tick_pending.load(.acquire) and
+                !self.sched.hasPending() and
+                !self.stopping.load(.acquire))
+            {
+                self.cond.waitUncancelable(self.io, &self.mu);
+            }
+            const swapped = local_inbox;
+            local_inbox = self.inbox;
+            self.inbox = swapped;
+            self.inbox.clearRetainingCapacity();
+
+            const swapped_ctrl = local_ctrl;
+            local_ctrl = self.control_inbox;
+            self.control_inbox = swapped_ctrl;
+            self.control_inbox.clearRetainingCapacity();
+            self.mu.unlock(self.io);
+
+            // 1a. Run proactive Auto-Guard VRAM check if signaled by the watchdog thread.
+            if (self.auto_vram_tick_pending.swap(false, .acq_rel)) {
+                self.handleAutoVramTick(ema_decode_tps);
+            }
+
+            // 1a. Execute any pending session control RPCs (`create`/`fork`/`merge`/`delete`/`list`).
+            for (local_ctrl.items) |ctrl| {
+                const res: ControlResult = switch (ctrl.op) {
+                    .list_sessions => if (self.sched.listSessions(self.gpa)) |list| .{ .list = list } else |err| .{ .err = err },
+                    .create_session => |toks| if (self.sched.createSession(toks)) |info| .{ .created = info } else |err| .{ .err = err },
+                    .fork_session => |sid| if (self.sched.forkSession(sid)) |fr| .{ .forked = fr } else |err| .{ .err = err },
+                    .merge_sessions => |m| if (self.sched.mergeSessions(m.ids, m.sep)) |mr| .{ .merged = mr } else |err| .{ .err = err },
+                    .delete_session => |sid| if (self.sched.deleteSession(sid)) |_| .deleted else |err| .{ .err = err },
+                    .get_vram_budget => .{ .vram_stats = self.sched.elasticStats() },
+                    .set_vram_budget => |b| if (self.applyVramControl(b)) |br| .{ .vram_budget = br } else |err| .{ .err = err },
+                    .get_cache_stats => .{ .cache_stats = self.sched.cacheStats() },
+                    .evict_cache_namespace => |ns_hash| .{ .cache_evicted = self.sched.evictCacheNamespace(ns_hash) },
+                    .pin_cache_namespace => |p| .{ .cache_pinned = self.sched.pinCacheNamespace(p.ns_hash, p.pinned) },
+                };
+                ctrl.mu.lockUncancelable(self.io);
+                ctrl.result = res;
+                ctrl.done = true;
+                ctrl.cond.signal(self.io);
+                ctrl.mu.unlock(self.io);
+                self.updateTelemetry(0, ema_decode_tps);
+            }
+            local_ctrl.clearRetainingCapacity();
+
+            for (local_inbox.items) |*sub| {
+                if (sub.channel.cancelled.load(.acquire)) {
+                    sub.freeOwned(self.gpa);
+                    sub.channel.finish(self.io, .{}, error.CallbackFailed);
+                    sub.channel.release(self.gpa);
+                    continue;
+                }
+                const entry = self.gpa.create(ActiveEntry) catch {
+                    sub.freeOwned(self.gpa);
+                    sub.channel.finish(self.io, .{}, error.OutOfMemory);
+                    sub.channel.release(self.gpa);
+                    continue;
+                };
+                entry.* = .{
+                    .sched_id = 0,
+                    .channel = sub.channel,
+                    .owned_stops = sub.owned_stops,
+                    .hub = self,
+                };
+                var final_prompt: []const u32 = sub.prompt_ids;
+                var spliced_mm: ?scheduler.MultimodalPrompt = null;
+                if (sub.raw_images.len > 0) {
+                    const enc_res = self.sched.encodeAndSpliceImages(sub.prompt_ids, sub.raw_images);
+                    for (sub.raw_images) |*img| img.deinit(self.gpa);
+                    self.gpa.free(sub.raw_images);
+                    sub.raw_images = &.{};
+                    spliced_mm = enc_res catch |err| {
+                        std.log.err("vision encode failed: {t}", .{err});
+                        const mapped: session.Error = switch (err) {
+                            error.OutOfMemory => error.OutOfMemory,
+                            error.ContextExceeded => error.ContextExceeded,
+                            else => error.CallbackFailed,
+                        };
+                        self.gpa.free(sub.prompt_ids);
+                        entry.freeStops(self.gpa);
+                        entry.channel.finish(self.io, .{}, mapped);
+                        entry.channel.release(self.gpa);
+                        self.gpa.destroy(entry);
+                        continue;
+                    };
+                    final_prompt = spliced_mm.?.tokens;
+                }
+
+                const submit_res = if (spliced_mm) |mm|
+                    self.sched.submitMultimodal(mm.tokens, mm.images, sub.opts, entry.sink())
+                else if (sub.session_id) |sid|
+                    self.sched.submitOnSession(sid, final_prompt, sub.opts, entry.sink())
+                else
+                    self.sched.submit(final_prompt, sub.opts, entry.sink());
+                const sched_id = submit_res catch |err| {
+                    const mapped: session.Error = switch (err) {
+                        error.EmptyPrompt => error.EmptyPrompt,
+                        error.ContextExceeded => error.ContextExceeded,
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.CallbackFailed,
+                    };
+                    if (spliced_mm) |*mm| mm.deinit(self.gpa);
+                    self.gpa.free(sub.prompt_ids);
+                    entry.freeStops(self.gpa);
+                    entry.channel.finish(self.io, .{}, mapped);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    continue;
+                };
+                if (spliced_mm) |mm| self.gpa.free(mm.tokens);
+                self.gpa.free(sub.prompt_ids);
+                entry.sched_id = sched_id;
+                active.append(self.gpa, entry) catch {
+                    self.sched.cancel(sched_id);
+                    self.sched.reapFinished(sched_id);
+                    entry.freeStops(self.gpa);
+                    entry.channel.finish(self.io, .{}, error.OutOfMemory);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    continue;
+                };
+            }
+            local_inbox.clearRetainingCapacity();
+
+            // 2. Cancel any disconnected clients immediately before the next GPU step.
+            var ai: usize = 0;
+            while (ai < active.items.len) {
+                const entry = active.items[ai];
+                if (entry.channel.cancelled.load(.acquire)) {
+                    self.sched.cancel(entry.sched_id);
+                    self.sched.reapFinished(entry.sched_id);
+                    entry.channel.finish(self.io, .{}, error.CallbackFailed);
+                    entry.freeStops(self.gpa);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    _ = active.swapRemove(ai);
+                } else {
+                    ai += 1;
+                }
+            }
+
+            if (!self.sched.hasPending()) {
+                ema_decode_tps = 0.0;
+                self.updateTelemetry(0, 0.0);
+                continue;
+            }
+
+            // 3. Run 1 iteration of the continuous batching scheduler.
+            const t_step = std.Io.Timestamp.now(self.io, .awake);
+            const summary = self.sched.step() catch |err| {
+                std.log.err("scheduler step failed: {t}", .{err});
+                // Fail all active requests cleanly and continue serving.
+                for (active.items) |entry| {
+                    self.sched.cancel(entry.sched_id);
+                    self.sched.reapFinished(entry.sched_id);
+                    entry.channel.finish(self.io, .{}, error.CallbackFailed);
+                    entry.freeStops(self.gpa);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                }
+                active.clearRetainingCapacity();
+                ema_decode_tps = 0.0;
+                self.updateTelemetry(0, 0.0);
+                continue;
+            };
+            const step_ns: u64 = @intCast(@max(@as(i96, 1), t_step.untilNow(self.io, .awake).toNanoseconds()));
+            if (summary.decoded_tokens > 0) {
+                const inst_tps = @as(f64, @floatFromInt(summary.decoded_tokens)) / (@as(f64, @floatFromInt(step_ns)) / 1e9);
+                ema_decode_tps = if (ema_decode_tps == 0.0) inst_tps else (0.75 * ema_decode_tps + 0.25 * inst_tps);
+                idle_steps = 0;
+            } else {
+                idle_steps += 1;
+                if (idle_steps > 4) ema_decode_tps = 0.0;
+            }
+
+            // 4. Signal any finished/cancelled channels and reap their scheduler entries.
+            ai = 0;
+            while (ai < active.items.len) {
+                const entry = active.items[ai];
+                const info = self.sched.requestInfo(entry.sched_id);
+                if (info == null or info.?.status == .finished or info.?.status == .cancelled) {
+                    const stats = if (info) |inf| inf.stats else session.GenerateStats{};
+                    self.sched.reapFinished(entry.sched_id);
+                    entry.channel.finish(self.io, stats, null);
+                    entry.freeStops(self.gpa);
+                    entry.channel.release(self.gpa);
+                    self.gpa.destroy(entry);
+                    _ = active.swapRemove(ai);
+                } else {
+                    ai += 1;
+                }
+            }
+
+            self.updateTelemetry(summary.queued + summary.swapped, ema_decode_tps);
+        }
+    }
+};

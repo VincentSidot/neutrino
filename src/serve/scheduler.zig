@@ -32,7 +32,12 @@ const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
-const session = @import("session.zig");
+const common = @import("common.zig");
+const session = common;
+
+const PleSource = common.PleSource;
+const longestCommonPrefix = common.longestCommonPrefix;
+const release = common.releaseCuda;
 
 const Allocator = std.mem.Allocator;
 
@@ -231,45 +236,6 @@ pub const StepSummary = struct {
     finished: u32 = 0,
 };
 
-const PleSource = struct {
-    cfg: weights.ple.Config,
-    table: weights.ple.Table,
-    rows: [weights.ple.max_heads]u32 = @splat(0),
-    values: []f32,
-
-    fn open(
-        gpa: Allocator,
-        io: std.Io,
-        header: *const weights.gguf.Header,
-        model_path: []const u8,
-        mode: weights.ple.Mode,
-    ) Error!PleSource {
-        const cfg = try weights.ple.Config.fromHeader(header);
-        const suffix = "-00001-of-00002.gguf";
-        if (!std.mem.endsWith(u8, model_path, suffix)) return error.InvalidPleShardPath;
-        const prefix = model_path[0 .. model_path.len - suffix.len];
-        const shard2 = try std.mem.concat(gpa, u8, &.{ prefix, "-00002-of-00002.gguf" });
-        defer gpa.free(shard2);
-
-        var table = try weights.ple.Table.openWithMode(gpa, io, .cwd(), shard2, "per_layer_token_embd.weight", mode);
-        errdefer table.close(io);
-        const values = try gpa.alloc(f32, cfg.totalWidth());
-        return .{ .cfg = cfg, .table = table, .values = values };
-    }
-
-    fn deinit(self: *PleSource, gpa: Allocator, io: std.Io) void {
-        self.table.close(io);
-        gpa.free(self.values);
-    }
-
-    fn gather(self: *PleSource, io: std.Io, token_ids: []const u32, pos: usize) Error![]const f32 {
-        const heads = self.cfg.headCount();
-        self.cfg.hashRows(token_ids, pos, self.rows[0..heads]);
-        try self.table.gather(io, self.rows[0..heads], self.values);
-        return self.values;
-    }
-};
-
 const Request = struct {
     id: RequestId,
     status: RequestStatus,
@@ -420,18 +386,7 @@ pub fn Scheduler(comptime Spec: type) type {
     const ssm_slots: u32 = @max(max_rows, max_slots);
     const paged: bool = max_slots > 1;
     const prefill_rows: u32 = prefill_model.limits.max_rows;
-    const prefill_graph_sizes: []const u32 = comptime blk: {
-        var sizes: [8]u32 = undefined;
-        var count: usize = 0;
-        var s: u32 = prefill_rows;
-        while (s >= 32 and s > max_rows and count < sizes.len) : (s /= 2) {
-            sizes[count] = s;
-            count += 1;
-            if ((s & 1) != 0) break;
-        }
-        const final = sizes[0..count].*;
-        break :blk &final;
-    };
+    const prefill_graph_sizes: []const u32 = common.computeGraphSizes(prefill_rows, max_rows);
 
     const prefill_ladder = struct {
         fn snap(chunk: usize) usize {
@@ -3242,57 +3197,13 @@ pub fn Scheduler(comptime Spec: type) type {
             header: *const weights.gguf.Header,
             comptime Layout: type,
         ) Error![]align(runtime.layout.buffer_align) u8 {
-            const arena = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), Layout.weights_bytes);
-            errdefer gpa.free(arena);
-            @memset(arena, 0);
-
-            const file = try std.Io.Dir.cwd().openFile(io, model_path, .{});
-            defer file.close(io);
-            const scratch = try gpa.alloc(u8, 4 << 20);
-            defer gpa.free(scratch);
-
-            if (Layout == mtp_layout and mtp_model.head_q4k) {
-                const src_output = comptime blk: {
-                    @setEvalBranchQuota(100_000);
-                    break :blk main_model.profile.find("output.weight").?;
-                };
-                for (Layout.placements) |placed| {
-                    if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
-                        const dest = arena[placed.arena_offset..][0..placed.device_bytes];
-                        try weights.arena.requantQ6ToSoaQ4(
-                            io,
-                            file,
-                            header.data_offset + src_output.offset,
-                            dest,
-                            @intCast(src_output.shape[0]),
-                            mtp_model.draft_vocab,
-                            scratch,
-                        );
-                    } else {
-                        try weights.arena.read(io, file, header.data_offset, (&placed)[0..1], arena, scratch);
-                    }
-                }
-            } else {
-                try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
-            }
-            return arena;
+            return common.loadWeightsArena(gpa, io, model_path, header, main_model, mtp_model, Layout);
         }
     };
 }
 
 /// Default `ContinuousScheduler` specialization (`spec.default`, Qwen4-35B-A3B).
 pub const ContinuousScheduler: type = Scheduler(spec_mod.default);
-
-fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
-    const lim = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < lim and a[i] == b[i]) : (i += 1) {}
-    return i;
-}
-
-fn release(result: cuda.Error!void) void {
-    result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
-}
 
 test "scheduler generic per_slot_states and kv_full_buffers match Qwen4 layout" {
     const layout = spec_mod.qwen4.main_model.layout;

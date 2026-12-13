@@ -3,6 +3,8 @@
 
 /// Comptime serving specifications decoupling `src/serve/` from concrete models (`#30`).
 pub const spec = @import("spec.zig");
+/// Shared serving primitives (options/stats, `StopMatcher`, `PleSource`, `NgramIndex`, weight arena loader).
+pub const common = @import("common.zig");
 /// Token sampling (greedy, top-k/top-p, exact speculative rejection).
 pub const sampler = @import("sampler.zig");
 /// Exact token-ID radix tree & host-RAM checkpoint pool for hybrid prefix caching.
@@ -21,10 +23,15 @@ pub const session = @import("session.zig");
 pub const tool_call = @import("tool_call.zig");
 /// In-memory live metrics ring buffer & JSON telemetry (`#43`).
 pub const metrics = @import("metrics.zig");
+/// OpenAI wire types, multimodal content extraction, and JSON/SSE formatters.
+pub const openai = @import("openai.zig");
+/// Multi-client HTTP-to-GPU coordinator (`MultiClientHub`) and Auto-VRAM guard.
+pub const hub = @import("hub.zig");
 /// OpenAI-compatible HTTP/1.1 + SSE server.
 pub const http = @import("http.zig");
 
 test {
+    _ = common;
     _ = sampler;
     _ = prefix_cache;
     _ = page_cache;
@@ -34,5 +41,7 @@ test {
     _ = session;
     _ = tool_call;
     _ = metrics;
+    _ = openai;
+    _ = hub;
     _ = http;
 }

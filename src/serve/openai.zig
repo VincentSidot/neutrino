@@ -1,0 +1,654 @@
+//! OpenAI-compatible wire types, multimodal message extraction, and JSON/SSE
+//! response formatters for `/v1/chat/completions` and `/v1/completions`.
+
+const std = @import("std");
+const tokenizer = @import("tokenizer");
+const vision = @import("vision");
+const spec_mod = @import("spec.zig");
+const session = @import("common.zig");
+const scheduler = @import("scheduler.zig");
+const page_cache = @import("page_cache.zig");
+const disk_cache = @import("disk_cache.zig");
+const tool_call = @import("tool_call.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Public model identifier advertised by `/v1/models` and responses.
+pub const model_id: []const u8 = spec_mod.default.model_id;
+
+/// OpenAI assistant history tool-call function object.
+pub const ToolCallFunctionJson = struct {
+    name: []const u8,
+    arguments: ?std.json.Value = null,
+};
+
+/// OpenAI assistant history tool-call object.
+pub const ToolCallJson = struct {
+    id: ?[]const u8 = null,
+    type: ?[]const u8 = null,
+    function: ToolCallFunctionJson,
+};
+
+/// OpenAI chat message object (text, multimodal content parts, or tool calls).
+pub const MessageJson = struct {
+    role: []const u8,
+    content: ?std.json.Value = null,
+    reasoning_content: ?[]const u8 = null,
+    tool_calls: ?[]const ToolCallJson = null,
+    tool_call_id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+};
+
+/// Parsed OpenAI `/v1/chat/completions` request payload.
+pub const ChatRequest = struct {
+    model: ?[]const u8 = null,
+    messages: []const MessageJson,
+    tools: ?[]const std.json.Value = null,
+    tool_choice: ?std.json.Value = null,
+    max_tokens: ?u32 = null,
+    max_completion_tokens: ?u32 = null,
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    stream: ?bool = null,
+    reasoning_effort: ?[]const u8 = null,
+    enable_thinking: ?bool = null,
+    seed: ?u64 = null,
+    stop: ?std.json.Value = null,
+    /// Optional persistent session ID (`#28`) to continue from (delta tokens only).
+    session_id: ?scheduler.SessionId = null,
+    /// Optional cache namespace identifier (`#69`) for `/v1/cache/*` lifecycle control.
+    cache_namespace: ?[]const u8 = null,
+    /// Harness alias for `cache_namespace` (e.g. Pi / tau, `#69`).
+    session_key: ?[]const u8 = null,
+    /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
+    cache_policy: ?[]const u8 = null,
+};
+
+/// Parsed OpenAI `/v1/completions` request payload.
+pub const CompletionRequest = struct {
+    model: ?[]const u8 = null,
+    prompt: []const u8,
+    max_tokens: ?u32 = null,
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    stream: ?bool = null,
+    seed: ?u64 = null,
+    stop: ?std.json.Value = null,
+    /// Optional persistent session ID (`#28`) to continue from (delta prompt only).
+    session_id: ?scheduler.SessionId = null,
+    /// Optional cache namespace identifier (`#69`) for `/v1/cache/*` lifecycle control.
+    cache_namespace: ?[]const u8 = null,
+    /// Harness alias for `cache_namespace` (`#69`).
+    session_key: ?[]const u8 = null,
+    /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
+    cache_policy: ?[]const u8 = null,
+};
+
+/// Parsed `POST /v1/cache/pin` request payload (`#69`).
+pub const CachePinRequest = struct {
+    namespace: []const u8,
+    pinned: ?bool = null,
+};
+
+/// Parsed `POST /v1/sessions` payload (creates a persistent branchable session).
+pub const CreateSessionRequest = struct {
+    prompt: ?[]const u8 = null,
+    messages: ?[]const MessageJson = null,
+    reasoning_effort: ?[]const u8 = null,
+    enable_thinking: ?bool = null,
+};
+
+/// Parsed `POST /v1/sessions/merge` payload (Longest-Branch CoW + Exact Delta Replay).
+pub const MergeSessionsRequest = struct {
+    session_ids: []const scheduler.SessionId,
+    separator: ?[]const u8 = null,
+};
+
+/// Parsed `POST /v1/vram/budget` payload (`#22` dynamic elastic MoE VRAM resize).
+pub const VramBudgetRequest = struct {
+    /// Target MoE VRAM budget in MiB (`0..16640`). Mutually optional with `free_mib` / `vram_ceiling_mib`.
+    moe_vram_mib: ?u64 = null,
+    /// Convenience: target MiB of MoE VRAM to free relative to full `16,640 MiB`.
+    free_mib: ?u64 = null,
+    /// Target maximum total GPU card VRAM in MiB (Auto-Guard adapts MoE slabs to stay under this ceiling).
+    vram_ceiling_mib: ?u64 = null,
+    /// Dynamically toggle proactive Auto-Guard VRAM adaptation on or off.
+    auto_vram: ?bool = null,
+    /// Optional cache policy override (`auto`, `wtinylfu`, `decay_lfu`, `lru`, `pinned`).
+    policy: ?[]const u8 = null,
+    /// When growing, hydrate newly allocated slabs synchronously before returning.
+    sync_hydrate: ?bool = null,
+};
+
+/// Maximum number of user-supplied stop sequences honored per request.
+pub const max_stop_sequences: usize = 8;
+
+/// Extracts up to `max_stop_sequences` non-empty UTF-8 stop strings from an
+/// OpenAI `stop` field (either a single JSON string or a JSON array of strings).
+pub fn extractStopSequences(val: ?std.json.Value, out: *[max_stop_sequences][]const u8) []const []const u8 {
+    const v = val orelse return &.{};
+    var count: usize = 0;
+    switch (v) {
+        .string => |s| {
+            if (s.len > 0) {
+                out[0] = s;
+                count = 1;
+            }
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (count >= max_stop_sequences) break;
+                switch (item) {
+                    .string => |s| {
+                        if (s.len > 0) {
+                            out[count] = s;
+                            count += 1;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    }
+    return out[0..count];
+}
+
+/// Resolves request reasoning effort from `reasoning_effort`, `enable_thinking`, or server default.
+pub fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.ReasoningEffort) tokenizer.ReasoningEffort {
+    if (req.reasoning_effort) |raw| {
+        if (tokenizer.ReasoningEffort.parse(raw)) |parsed| return parsed;
+    }
+    if (req.enable_thinking) |enable| {
+        return if (enable) .low else .off;
+    }
+    return default_effort;
+}
+
+/// Converted chat messages and their heap-owned backing strings.
+pub const OwnedChatMessages = struct {
+    msgs: []tokenizer.ChatMessage,
+    owned: std.ArrayList([]u8) = .empty,
+    owned_body_slices: std.ArrayList([][]const u8) = .empty,
+    owned_part_slices: std.ArrayList([]tokenizer.ContentPart) = .empty,
+
+    /// Releases all owned message strings, tool call XML bodies, and content part slices.
+    pub fn deinit(self: *OwnedChatMessages, gpa: Allocator) void {
+        for (self.owned_part_slices.items) |slice| gpa.free(slice);
+        self.owned_part_slices.deinit(gpa);
+        for (self.owned_body_slices.items) |slice| gpa.free(slice);
+        self.owned_body_slices.deinit(gpa);
+        for (self.owned.items) |buf| gpa.free(buf);
+        self.owned.deinit(gpa);
+        gpa.free(self.msgs);
+    }
+};
+
+/// Extracts UTF-8 text and optional `image_url` data URIs from an OpenAI message
+/// `content` field. When images are present, populates `parts_out` with structured
+/// `tokenizer.ContentPart`s so user text remains anti-injection safe while images
+/// emit native `<|vision_start|><|image_pad|><|vision_end|>` control tokens (`#67`).
+fn extractMessageContent(
+    gpa: Allocator,
+    val: ?std.json.Value,
+    raw_images: ?*std.ArrayList(vision.RgbImage),
+    parts_out: ?*std.ArrayList(tokenizer.ContentPart),
+) (Allocator.Error || vision.image.Error)!?[]u8 {
+    const v = val orelse return null;
+    switch (v) {
+        .null => return null,
+        .string => |s| return try gpa.dupe(u8, s),
+        .array => |arr| {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            var first = true;
+            var has_img = false;
+            for (arr.items) |item| {
+                if (item != .object) continue;
+                const ptype = if (item.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, ptype, "image_url")) {
+                    if (raw_images) |imgs| {
+                        const iu = item.object.get("image_url") orelse return error.InvalidImage;
+                        const url: []const u8 = switch (iu) {
+                            .string => |s| s,
+                            .object => |obj| blk: {
+                                const u = obj.get("url") orelse return error.InvalidImage;
+                                if (u != .string) return error.InvalidImage;
+                                break :blk u.string;
+                            },
+                            else => return error.InvalidImage,
+                        };
+                        var rgb = try vision.image.decodeDataUri(gpa, url);
+                        errdefer rgb.deinit(gpa);
+                        try imgs.append(gpa, rgb);
+                        if (parts_out) |po| try po.append(gpa, .image);
+                        has_img = true;
+                        first = false;
+                    }
+                    continue;
+                }
+                if (item.object.get("text")) |t| {
+                    if (t == .string and t.string.len > 0) {
+                        if (parts_out) |po| try po.append(gpa, .{ .text = t.string });
+                        if (!first and out.items.len > 0) try out.append(gpa, '\n');
+                        try out.appendSlice(gpa, t.string);
+                        first = false;
+                    }
+                }
+            }
+            if (!has_img) {
+                if (parts_out) |po| po.clearRetainingCapacity();
+            }
+            if (out.items.len == 0) {
+                out.deinit(gpa);
+                return null;
+            }
+            return try out.toOwnedSlice(gpa);
+        },
+        else => return null,
+    }
+}
+
+/// Extracts plain UTF-8 text from an OpenAI message `content` field (string,
+/// array of `{"type":"text","text":"..."}` parts, or null).
+pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!?[]u8 {
+    return extractMessageContent(gpa, val, null, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable,
+    };
+}
+
+/// Converts OpenAI JSON messages into tokenizer `ChatMessage`s and decoded `RgbImage`s.
+pub fn buildChatMessages(
+    gpa: Allocator,
+    raw_msgs: []const MessageJson,
+    raw_images: ?*std.ArrayList(vision.RgbImage),
+) (Allocator.Error || vision.image.Error)!OwnedChatMessages {
+    var result: OwnedChatMessages = .{
+        .msgs = try gpa.alloc(tokenizer.ChatMessage, raw_msgs.len),
+    };
+    errdefer result.deinit(gpa);
+
+    for (raw_msgs, result.msgs) |src, *dst| {
+        var parts_list: std.ArrayList(tokenizer.ContentPart) = .empty;
+        errdefer parts_list.deinit(gpa);
+        const content_slice: []const u8 = if (try extractMessageContent(gpa, src.content, raw_images, &parts_list)) |owned_txt| blk: {
+            try result.owned.append(gpa, owned_txt);
+            break :blk owned_txt;
+        } else "";
+        const content_parts: []const tokenizer.ContentPart = if (parts_list.items.len > 0) blk: {
+            const owned_p = try parts_list.toOwnedSlice(gpa);
+            errdefer gpa.free(owned_p);
+            try result.owned_part_slices.append(gpa, owned_p);
+            break :blk owned_p;
+        } else blk: {
+            parts_list.deinit(gpa);
+            break :blk &.{};
+        };
+
+        var tool_bodies: []const []const u8 = &.{};
+        if (src.tool_calls) |calls| {
+            if (calls.len > 0) {
+                var tmp_args: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (tmp_args.items) |a| gpa.free(a);
+                    tmp_args.deinit(gpa);
+                }
+                const bodies = try gpa.alloc([]const u8, calls.len);
+                errdefer gpa.free(bodies);
+                for (calls, 0..) |c, ci| {
+                    const args_str: []const u8 = if (c.function.arguments) |av| switch (av) {
+                        .string => |s| s,
+                        .null => "{}",
+                        else => blk: {
+                            const js = try std.json.Stringify.valueAlloc(gpa, av, .{});
+                            try tmp_args.append(gpa, js);
+                            break :blk js;
+                        },
+                    } else "{}";
+                    const body_buf = try tool_call.formatHistoryToolCallBody(gpa, .{
+                        .name = c.function.name,
+                        .arguments_json = args_str,
+                    });
+                    try result.owned.append(gpa, body_buf);
+                    bodies[ci] = body_buf;
+                }
+                try result.owned_body_slices.append(gpa, bodies);
+                tool_bodies = bodies;
+            }
+        }
+
+        dst.* = .{
+            .role = src.role,
+            .content = content_slice,
+            .content_parts = content_parts,
+            .reasoning_content = src.reasoning_content orelse "",
+            .tool_call_bodies = tool_bodies,
+        };
+    }
+    return result;
+}
+
+/// True when `tools` is non-empty and `tool_choice` is not `"none"`.
+pub fn toolsEnabled(payload: ChatRequest) bool {
+    const tools = payload.tools orelse return false;
+    if (tools.len == 0) return false;
+    if (payload.tool_choice) |tc| {
+        if (tc == .string and std.mem.eql(u8, tc.string, "none")) return false;
+    }
+    return true;
+}
+
+/// Formats one SSE `data: {...}\n\n` chunk for `/v1/chat/completions`.
+pub fn formatChatSseChunk(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    created: i64,
+    kind: session.DeltaKind,
+    text: []const u8,
+) Allocator.Error!void {
+    const field = switch (kind) {
+        .content => "content",
+        .reasoning => "reasoning_content",
+    };
+    try out.print(
+        gpa,
+        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":",
+        .{ req_id, created, model_id, field },
+    );
+    try appendJsonString(gpa, out, text);
+    try out.appendSlice(gpa, "},\"finish_reason\":null}]}\n\n");
+}
+
+/// Formats one SSE `data: {...}\n\n` chunk carrying a parsed OpenAI tool call.
+pub fn formatChatToolCallSseChunk(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    created: i64,
+    index: u32,
+    call: *const tool_call.ToolCall,
+) Allocator.Error!void {
+    try out.print(
+        gpa,
+        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":",
+        .{ req_id, created, model_id, index },
+    );
+    try appendJsonString(gpa, out, call.id);
+    try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
+    try appendJsonString(gpa, out, call.name);
+    try out.appendSlice(gpa, ",\"arguments\":");
+    try appendJsonString(gpa, out, call.arguments);
+    try out.appendSlice(gpa, "}}]},\"finish_reason\":null}]}\n\n");
+}
+
+/// Formats a non-streaming `/v1/chat/completions` JSON response.
+pub fn formatChatResponse(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    created: i64,
+    content: []const u8,
+    reasoning: []const u8,
+    tool_calls: []const tool_call.ToolCall,
+    stats: session.GenerateStats,
+) Allocator.Error!void {
+    try out.print(
+        gpa,
+        "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":",
+        .{ req_id, created, model_id },
+    );
+    if (tool_calls.len > 0 and std.mem.trim(u8, content, " \t\r\n").len == 0) {
+        try out.appendSlice(gpa, "null");
+    } else {
+        try appendJsonString(gpa, out, content);
+    }
+    if (reasoning.len > 0) {
+        try out.appendSlice(gpa, ",\"reasoning_content\":");
+        try appendJsonString(gpa, out, reasoning);
+    }
+    if (tool_calls.len > 0) {
+        try out.appendSlice(gpa, ",\"tool_calls\":[");
+        for (tool_calls, 0..) |tc, idx| {
+            if (idx > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, "{\"id\":");
+            try appendJsonString(gpa, out, tc.id);
+            try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
+            try appendJsonString(gpa, out, tc.name);
+            try out.appendSlice(gpa, ",\"arguments\":");
+            try appendJsonString(gpa, out, tc.arguments);
+            try out.appendSlice(gpa, "}}");
+        }
+        try out.append(gpa, ']');
+    }
+    const finish_str = if (stats.finish_reason == .length)
+        "length"
+    else if (tool_calls.len > 0)
+        "tool_calls"
+    else
+        stats.finish_reason.asStr();
+    try out.print(
+        gpa,
+        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
+        .{
+            finish_str,
+            stats.prompt_tokens,
+            stats.completion_tokens,
+            stats.prompt_tokens + stats.completion_tokens,
+            stats.ttft_ms,
+            stats.prompt_per_second,
+            stats.cached_tokens,
+            stats.ttft_ms,
+            stats.decode_ms,
+            stats.tok_per_sec,
+            stats.mtp_accepted,
+            stats.mtp_drafted,
+        },
+    );
+}
+
+/// Formats a non-streaming `/v1/completions` JSON response.
+pub fn formatCompletionResponse(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    created: i64,
+    text: []const u8,
+    stats: session.GenerateStats,
+) Allocator.Error!void {
+    try out.print(
+        gpa,
+        "{{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":",
+        .{ req_id, created, model_id },
+    );
+    try appendJsonString(gpa, out, text);
+    try out.print(
+        gpa,
+        ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n",
+        .{
+            stats.finish_reason.asStr(),
+            stats.prompt_tokens,
+            stats.completion_tokens,
+            stats.prompt_tokens + stats.completion_tokens,
+            stats.ttft_ms,
+            stats.prompt_per_second,
+            stats.ttft_ms,
+            stats.decode_ms,
+            stats.tok_per_sec,
+        },
+    );
+}
+
+/// Appends `s` as a valid RFC 8259 JSON string literal (including surrounding quotes).
+pub fn appendJsonString(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
+    // Callers must pass valid UTF-8 (`StreamDecoder` guarantees this for model output, `#53`).
+    std.debug.assert(std.unicode.utf8ValidateSlice(s));
+    try out.append(gpa, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(gpa, "\\\""),
+            '\\' => try out.appendSlice(gpa, "\\\\"),
+            '\n' => try out.appendSlice(gpa, "\\n"),
+            '\r' => try out.appendSlice(gpa, "\\r"),
+            '\t' => try out.appendSlice(gpa, "\\t"),
+            0x08 => try out.appendSlice(gpa, "\\b"),
+            0x0c => try out.appendSlice(gpa, "\\f"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => try out.print(gpa, "\\u{x:0>4}", .{c}),
+            else => try out.append(gpa, c),
+        }
+    }
+    try out.append(gpa, '"');
+}
+
+test "appendJsonString escapes control characters and quotes" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try appendJsonString(gpa, &out, "hi \"zig\"\n\\tab\t\x01é");
+    try std.testing.expectEqualStrings("\"hi \\\"zig\\\"\\n\\\\tab\\t\\u0001é\"", out.items);
+}
+
+test "formatChatSseChunk produces valid JSON for content and reasoning" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try formatChatSseChunk(gpa, &out, 7, 1700000001, .reasoning, "step 1\n");
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "data: {"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "\n\n"));
+    const json_slice = out.items["data: ".len .. out.items.len - 2];
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_slice, .{});
+    defer parsed.deinit();
+    const choices = parsed.value.object.get("choices").?.array;
+    const delta = choices.items[0].object.get("delta").?.object;
+    try std.testing.expectEqualStrings("step 1\n", delta.get("reasoning_content").?.string);
+}
+
+test "ChatRequest parses OpenAI payload with unknown fields" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Bonjour"}],"max_tokens":64,"temperature":0.6,"stream":true,"reasoning_effort":"low","extra_field":123}
+    ;
+    const parsed = try std.json.parseFromSlice(ChatRequest, gpa, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.messages.len);
+    const txt = (try extractMessageText(gpa, parsed.value.messages[0].content)).?;
+    defer gpa.free(txt);
+    try std.testing.expectEqualStrings("Bonjour", txt);
+    try std.testing.expectEqual(@as(u32, 64), parsed.value.max_tokens.?);
+    try std.testing.expectEqual(true, parsed.value.stream.?);
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.low, resolveReasoningEffort(parsed.value, .off));
+}
+
+test "extractStopSequences handles string, array, empty, and null" {
+    const gpa = std.testing.allocator;
+    var stop_buf: [max_stop_sequences][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), extractStopSequences(null, &stop_buf).len);
+
+    const single_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"stop":"###"}
+    ;
+    const single = try std.json.parseFromSlice(ChatRequest, gpa, single_raw, .{ .ignore_unknown_fields = true });
+    defer single.deinit();
+    const s1 = extractStopSequences(single.value.stop, &stop_buf);
+    try std.testing.expectEqual(@as(usize, 1), s1.len);
+    try std.testing.expectEqualStrings("###", s1[0]);
+
+    const arr_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"stop":["","\nUser:","END"]}
+    ;
+    const arr = try std.json.parseFromSlice(ChatRequest, gpa, arr_raw, .{ .ignore_unknown_fields = true });
+    defer arr.deinit();
+    const s2 = extractStopSequences(arr.value.stop, &stop_buf);
+    try std.testing.expectEqual(@as(usize, 2), s2.len);
+    try std.testing.expectEqualStrings("\nUser:", s2[0]);
+    try std.testing.expectEqualStrings("END", s2[1]);
+}
+
+test "formatChatResponse emits prompt_per_second and predicted_per_second timings" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try formatChatResponse(gpa, &out, 42, 1700000002, "Salut", "plan", &.{}, .{
+        .prompt_tokens = 256,
+        .completion_tokens = 64,
+        .ttft_ms = 160.0,
+        .prompt_per_second = 1600.0,
+        .decode_ms = 300.0,
+        .tok_per_sec = 213.33,
+        .mtp_accepted = 30,
+        .mtp_drafted = 40,
+        .finish_reason = .stop,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const timings = parsed.value.object.get("timings").?.object;
+    try std.testing.expectApproxEqAbs(@as(f64, 1600.0), timings.get("prompt_per_second").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 160.0), timings.get("prompt_ms").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 213.33), timings.get("predicted_per_second").?.float, 0.01);
+}
+
+test "formatChatResponse serializes tool_calls and finish_reason tool_calls" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const tc = tool_call.ToolCall{
+        .id = @constCast("call_1"),
+        .name = @constCast("run_bash"),
+        .arguments = @constCast("{\"command\":\"ls -la\"}"),
+    };
+    try formatChatToolCallSseChunk(gpa, &out, 9, 1700000003, 0, &tc);
+    const sse_json = out.items["data: ".len .. out.items.len - 2];
+    var sse_parsed = try std.json.parseFromSlice(std.json.Value, gpa, sse_json, .{});
+    defer sse_parsed.deinit();
+    const sse_calls = sse_parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sse_calls.len);
+    try std.testing.expectEqualStrings("run_bash", sse_calls[0].object.get("function").?.object.get("name").?.string);
+
+    out.clearRetainingCapacity();
+    try formatChatResponse(gpa, &out, 9, 1700000003, "", "checking dir", &.{tc}, .{
+        .prompt_tokens = 128,
+        .completion_tokens = 20,
+        .finish_reason = .stop,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const choice = parsed.value.object.get("choices").?.array.items[0].object;
+    try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
+    const msg = choice.get("message").?.object;
+    try std.testing.expect(msg.get("content").? == .null);
+    const calls = msg.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    const fn_obj = calls[0].object.get("function").?.object;
+    try std.testing.expectEqualStrings("run_bash", fn_obj.get("name").?.string);
+    try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", fn_obj.get("arguments").?.string);
+}
+
+test "extractMessageText supports array content parts" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"line 1"},{"type":"text","text":"line 2"}]}]}
+    ;
+    const parsed = try std.json.parseFromSlice(ChatRequest, gpa, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const txt = (try extractMessageText(gpa, parsed.value.messages[0].content)).?;
+    defer gpa.free(txt);
+    try std.testing.expectEqualStrings("line 1\nline 2", txt);
+}
+
+test "ChatRequest parses cache_namespace, session_key, and cache_policy (#69)" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"cache_namespace":"sess-42","cache_policy":"pin"}
+    ;
+    const parsed = try std.json.parseFromSlice(ChatRequest, gpa, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("sess-42", parsed.value.cache_namespace.?);
+    try std.testing.expectEqual(page_cache.CachePolicy.pin, page_cache.CachePolicy.parse(parsed.value.cache_policy.?).?);
+    try std.testing.expect(page_cache.CachePolicy.parse("invalid") == null);
+    try std.testing.expectEqual(disk_cache.hashNamespace("sess-42"), disk_cache.hashNamespace("sess-42"));
+    try std.testing.expect(disk_cache.hashNamespace("sess-42") != disk_cache.hashNamespace("sess-43"));
+    try std.testing.expectEqual(@as(u64, 0), disk_cache.hashNamespace(null));
+}

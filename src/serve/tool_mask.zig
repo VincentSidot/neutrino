@@ -147,7 +147,14 @@ pub const ToolMask = struct {
             if ((first_ok[0] | first_ok[1] | first_ok[2] | first_ok[3]) == 0) return;
 
             var kept: usize = 0;
+            var best_fallback_id: usize = 0;
+            var best_fallback_val: f32 = -std.math.inf(f32);
             for (0..n) |id| {
+                const v = logits[id];
+                if (v > best_fallback_val) {
+                    best_fallback_val = v;
+                    best_fallback_id = id;
+                }
                 const piece = vocab[id];
                 if (piece.len == 0) {
                     logits[id] = -std.math.inf(f32);
@@ -166,7 +173,17 @@ pub const ToolMask = struct {
             if (n < logits.len) {
                 for (n..logits.len) |id| logits[id] = -std.math.inf(f32);
             }
-            std.debug.assert(kept > 0 or vocab.len == 0);
+            // Never leave an all-`-inf` vector (or panic in ReleaseSafe) if a client
+            // passes a tool name that cannot be spelled by the tokenizer vocabulary.
+            if (kept == 0 and n > 0) {
+                if (self.tool_call_end_id) |end_id| {
+                    if (end_id < logits.len) {
+                        logits[end_id] = 0.0;
+                        return;
+                    }
+                }
+                logits[best_fallback_id] = best_fallback_val;
+            }
             return;
         }
 
@@ -384,4 +401,18 @@ test "ToolMask mode none blocks <tool_call> and mode required forces <tool_call>
     try std.testing.expect(!std.math.isFinite(l_req2[1]));
     m_req.onToken(0, vocab[0], false);
     try std.testing.expect(!m_req.needsHostLogits(false));
+}
+
+test "ToolMask gracefully falls back instead of panicking when allowed_tools is unspellable" {
+    const vocab = [_][]const u8{ "<tool_call>", "</tool_call>", "hello", "world" };
+    const impossible = [_][]const u8{"zzz_unspellable_tool"};
+    var mask = ToolMask.init(.auto, &impossible, 0, 1);
+    mask.onToken(0, vocab[0], false);
+    try std.testing.expectEqual(ToolMask.State.in_tool_header, mask.state);
+
+    var logits = [_]f32{ 1.0, 2.0, 5.0, 3.0 };
+    mask.applyMask(&logits, &vocab, false);
+    // Must not crash or produce an all-`-inf` distribution; falls back to `tool_call_end_id` (1).
+    try std.testing.expect(std.math.isFinite(logits[1]));
+    try std.testing.expect(!std.math.isFinite(logits[2]));
 }

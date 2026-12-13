@@ -508,13 +508,18 @@ pub const DiskCache = struct {
         }
     }
 
-    /// Marks all blocks belonging to `namespace_hash` as pinned or unpinned.
-    /// Returns the number of blocks updated.
+    /// Marks all blocks belonging to `namespace_hash` as pinned or unpinned
+    /// (including pending async write jobs). Returns the number of blocks updated.
     pub fn pinNamespace(self: *DiskCache, namespace_hash: u64, pinned: bool) u32 {
         if (namespace_hash == 0) return 0;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var updated: u32 = 0;
+        for (self.queue.items) |*job| {
+            if (job.namespace_hash == namespace_hash) {
+                job.pinned = pinned;
+            }
+        }
         var it = self.index.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.namespace_hash == namespace_hash) {
@@ -525,13 +530,32 @@ pub const DiskCache = struct {
         return updated;
     }
 
-    /// Deletes all unpinned leaf snapshots/blocks exclusively owned by `namespace_hash`,
+    /// Deletes all unpinned leaf snapshots/blocks exclusively owned by `namespace_hash`
+    /// (including cancelling any unpinned queued writes for that namespace),
     /// preserving any parent blocks shared with other branches (`child_count > 0`).
     /// Returns the number of bytes reclaimed on disk.
     pub fn evictNamespace(self: *DiskCache, namespace_hash: u64) u64 {
         if (namespace_hash == 0) return 0;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+
+        // Wait for any in-flight single write to finish so it cannot resurrect
+        // a file right after we delete this namespace's blocks.
+        while (self.writing) {
+            self.flush_cond.waitUncancelable(self.io, &self.mu);
+        }
+
+        // Drop any queued unpinned jobs targeting this namespace before deleting disk entries.
+        var qi: usize = 0;
+        while (qi < self.queue.items.len) {
+            const job = self.queue.items[qi];
+            if (!job.pinned and job.namespace_hash == namespace_hash) {
+                self.gpa.free(job.payload);
+                _ = self.queue.orderedRemove(qi);
+            } else {
+                qi += 1;
+            }
+        }
 
         var reclaimed: u64 = 0;
         while (true) {
@@ -590,7 +614,7 @@ pub const DiskCache = struct {
 
             self.mu.lockUncancelable(self.io);
             self.writing = false;
-            if (self.queue.items.len == 0) self.flush_cond.broadcast(self.io);
+            self.flush_cond.broadcast(self.io);
             self.mu.unlock(self.io);
         }
     }
@@ -670,6 +694,10 @@ pub const DiskCache = struct {
             if (!std.mem.endsWith(u8, entry.name, expected_ext)) continue;
 
             const file = dir.openFile(self.io, entry.name, .{}) catch continue;
+            const st = file.stat(self.io) catch {
+                file.close(self.io);
+                continue;
+            };
             var hdr_buf: [header_bytes]u8 = undefined;
             const n = file.readPositionalAll(self.io, &hdr_buf, 0) catch {
                 file.close(self.io);
@@ -680,6 +708,7 @@ pub const DiskCache = struct {
 
             const hdr = FileHeader.decode(&hdr_buf);
             if (!std.mem.eql(u8, &hdr.magic, &expected_magic) or hdr.schema_fp != self.schema_fp) continue;
+            if (st.size != header_bytes + hdr.payload_bytes) continue;
             try self.registerFileLocked(kind, hdr, header_bytes + hdr.payload_bytes);
         }
     }

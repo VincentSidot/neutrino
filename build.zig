@@ -854,6 +854,7 @@ pub fn build(b: *std.Build) void {
     const lint_step = b.step("lint", "Lint sources (zlinter)");
     lint_step.dependOn(lint: {
         var lint = zlinter.builder(b, .{});
+        lint.addPaths(.{ .exclude_dirs = &.{b.path(".worktrees")} });
         lint.addRule(.{ .builtin = .require_fmt }, .{});
         lint.addRule(.{ .builtin = .build_zig_zon }, .{});
         lint.addRule(.{ .builtin = .field_naming }, .{

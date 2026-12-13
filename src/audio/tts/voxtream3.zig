@@ -382,6 +382,7 @@ pub const Voxtream3Tts = struct {
     fn_gated_act: cuda.Function,
 
     mu: std.Io.Mutex = .init,
+    cuda_ctx: ?cuda.Context = null,
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
     keep_warm_in_vram: bool = true,
     residency_hook: ?ResidencyHook = null,
@@ -484,6 +485,7 @@ pub const Voxtream3Tts = struct {
             .espeak = espeak,
             .voices_dir = voices_dir_dup,
             .default_voice = def_voice_dup,
+            .cuda_ctx = cuda.Context.current() catch null,
             .module = module,
             .mimi_fns = mimi_fns,
             .fn_rms_norm = try module.function("ttsRmsNorm"),
@@ -549,6 +551,7 @@ pub const Voxtream3Tts = struct {
 
     /// Releases 100% of GPU weight, KV-cache, and scratch VRAM (`0 MiB` at rest).
     pub fn evictFromGpu(self: *Voxtream3Tts) void {
+        if (self.cuda_ctx) |c| c.setCurrent() catch |err| std.log.warn("voxtream3 setCurrent on evict failed: {t}", .{err});
         self.mimi.evictFromGpu();
         inline for (.{ &self.gpu_phone_prefix_v, &self.gpu_phone_prefix_k, &self.gpu_prefix_v, &self.gpu_prefix_k, &self.gpu_work, &self.gpu_mog, &self.gpu_dep, &self.gpu_temp, &self.gpu_cpu }) |slot| {
             if (slot.*) |p| {
@@ -666,6 +669,7 @@ pub const Voxtream3Tts = struct {
     ) Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| try c.setCurrent();
 
         if (cancel_flag.load(.acquire)) return error.Aborted;
 

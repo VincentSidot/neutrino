@@ -70,6 +70,7 @@ pub const Cohere2Stt = struct {
     fn_embed_q4k: cuda.Function,
 
     mu: std.Io.Mutex = .init,
+    cuda_ctx: ?cuda.Context = null,
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
     keep_warm_in_vram: bool = true,
     debug_stats: bool = false,
@@ -115,6 +116,7 @@ pub const Cohere2Stt = struct {
             .weights_bytes = loaded.file_size - loaded.data_offset,
             .folded_bn_scale = bn.scale,
             .folded_bn_bias = bn.bias,
+            .cuda_ctx = cuda.Context.current() catch null,
             .module = module,
             .fn_conv2d = try module.function("sttConv2dRelu"),
             .fn_sub_transpose = try module.function("sttSubsampleTranspose"),
@@ -156,6 +158,7 @@ pub const Cohere2Stt = struct {
     pub fn evictFromGpu(self: *Cohere2Stt) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| c.setCurrent() catch |err| std.log.warn("stt setCurrent on evict failed: {t}", .{err});
         self.freeGpuWeightsLocked();
     }
 
@@ -214,6 +217,7 @@ pub const Cohere2Stt = struct {
         // 2. Acquire GPU residency (mutex-serialized per engine instance).
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| try c.setCurrent();
 
         const scratch_layout = computeScratchLayout(self.model.params, spec.n_frames);
         const need_vram = self.weights_bytes + self.bnBytes() + scratch_layout.total_bytes;

@@ -297,6 +297,8 @@ pub extern "cuda" fn cuCtxCreate_v4(pctx: *?Context, ctx_create_params: ?*anyopa
 pub extern "cuda" fn cuCtxDestroy_v2(ctx: Context) callconv(.c) Result;
 /// `cuCtxSetCurrent`. `null` unbinds the calling thread.
 pub extern "cuda" fn cuCtxSetCurrent(ctx: ?Context) callconv(.c) Result;
+/// `cuCtxGetCurrent`. Returns `null` when no context is bound to the calling thread.
+pub extern "cuda" fn cuCtxGetCurrent(pctx: *?Context) callconv(.c) Result;
 /// `cuCtxSynchronize`.
 pub extern "cuda" fn cuCtxSynchronize() callconv(.c) Result;
 /// `cuMemGetInfo` (header: `cuMemGetInfo_v2`).

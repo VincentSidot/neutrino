@@ -524,9 +524,11 @@ fn dispatchRequest(
 
     if (method == .POST and std.mem.startsWith(u8, path, "/v1/")) {
         // Require `Content-Type: application/json` on state-changing/inference POSTs
-        // (blocks `text/plain` simple-request CSRF, `#44`). Skip for body-less fork POSTs.
+        // (blocks `text/plain` simple-request CSRF, `#44`). Skip for body-less fork POSTs
+        // and binary/multipart audio uploads (`/v1/audio/transcriptions`, `#72`).
         const is_fork = std.mem.startsWith(u8, path, "/v1/sessions/") and std.mem.endsWith(u8, path, "/fork");
-        if (!is_fork and !isJsonContentType(req.head.content_type)) {
+        const is_audio_upload = std.mem.eql(u8, path, "/v1/audio/transcriptions");
+        if (!is_fork and !is_audio_upload and !isJsonContentType(req.head.content_type)) {
             if (control) {
                 try respondControlError(req, .unsupported_media_type, "Content-Type must be application/json");
             } else {

@@ -1,7 +1,7 @@
 ---
 id: 75
 title: Voice-First Agent Loop (tau + squawk): thinking=off Fast Voice + Async thinking=high Sub-Agent Delegation + Heard-Boundary
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot14-voice
@@ -35,6 +35,7 @@ Wire the full low-latency agentic voice assistant loop across **`neutrino-serve`
 
 - 2026-12-13 created (OPEN)
 - 2026-12-13 note: tau daemon + core voice contracts & async thinking=high delegation landed in ~/dev/perso/zig/tau (commit f5ed2d7): PATCH /sessions/:id/heard + optional heard_bytes on POST /sessions/:id/cancel (append-only .heard nodes merged at linearizeBranch + UTF-8 clamped heard-boundary annotation in llm), persona alias on POST /sessions, TaskManager (src/core/tasks.zig) with delegate_async / task_status / cancel_task builtins, GET /tasks, GET /tasks/:id, POST /tasks/:id/cancel, and GET /sessions/:id/events SSE task_done stream. Verified 100% CPU with MockClient (0 lint warnings/errors).
+- 2026-12-13 OPEN -> CLOSED: Live RTX 3090 E2E voice-first agent loop verified (peak VRAM 20902 MiB <= 22 GiB, 65.0 C, 1935 MHz): neutrino-serve (voice-1m: Swift-Qwen4-35B-A3B + Cohere2 Q4_K STT + VoXtream3+Mimi TTS + --auto-vram) + tau daemon (thinking=off voice + delegate_async thinking=high + heard-boundary + SSE task_done) + GPU-free squawk HTTP STT & TauClient (commit 2bb16a5). Live metrics: HTTP STT warm 100.5 ms (exact French match), thinking=off voice turn called delegate_async spawning background thinking=high task t-1, concurrent HTTP TTS warm TTFA 74.9 ms with 0.1 ms barge-in abort at 2 frames, PATCH /sessions/:id/heard repair turn (500.6 ms) acknowledging interruption, and SSE task_done received after 3 background steps. Fixed 2 real multi-thread/HTTP bugs found by live E2E: /v1/audio/transcriptions 415 Content-Type exemption in src/serve/http.zig and cuCtxGetCurrent/setCurrent thread context binding for STT/TTS HTTP worker threads.
 
 ## Attachments
 

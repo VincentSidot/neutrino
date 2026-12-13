@@ -96,6 +96,13 @@ pub const Context = struct {
         try check(driver.cuCtxSetCurrent(self.handle));
     }
 
+    /// Returns the context currently bound to the calling thread, or `null` if none.
+    pub fn current() Error!?Context {
+        var handle: ?driver.Context = null;
+        try check(driver.cuCtxGetCurrent(&handle));
+        return if (handle) |h| Context{ .handle = h } else null;
+    }
+
     /// Unbinds any context from the calling thread.
     pub fn clearCurrent() Error!void {
         try check(driver.cuCtxSetCurrent(null));

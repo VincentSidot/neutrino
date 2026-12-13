@@ -277,7 +277,7 @@ const Request = struct {
     sink: ?session.DeltaSink,
     /// Full token history: `tokens[0 .. prompt_len]` is the prompt; generated
     /// tokens are appended as decoding progresses.
-    tokens: std.ArrayListUnmanaged(u32) = .empty,
+    tokens: std.ArrayList(u32) = .empty,
     prompt_len: usize,
     /// Number of tokens already processed into KV / GDN state (`0 .. tokens.len`).
     pos: usize = 0,
@@ -286,7 +286,7 @@ const Request = struct {
     /// Assigned VRAM sequence slot (`0 .. max_slots - 1`), or `null` when queued/swapped/finished.
     slot: ?u32 = null,
     /// Logical-to-physical page table owned (retained in `PagePool`) by this request.
-    pages: std.ArrayListUnmanaged(u32) = .empty,
+    pages: std.ArrayList(u32) = .empty,
     /// Number of leading pages already uploaded to `main_gpu`'s device page table for `slot`.
     uploaded_pages: usize = 0,
     /// Deepest page-aligned position already inserted into `RadixPageCache` by this request.
@@ -315,7 +315,7 @@ const Request = struct {
     /// Radix cache key sequence for multimodal prompts (`0x8000_0000 | hash(img, rel)` at image
     /// positions so distinct images never alias `<|image_pad|>`, while identical images get
     /// 100 % exact prefix cache hits before, during, and after the image). Empty for text-only.
-    cache_tokens: std.ArrayListUnmanaged(u32) = .empty,
+    cache_tokens: std.ArrayList(u32) = .empty,
 
     fn deinit(self: *Request, gpa: Allocator, pool: *page_cache.PagePool) void {
         self.cache_tokens.deinit(gpa);
@@ -384,11 +384,11 @@ const Session = struct {
     id: SessionId,
     parent_id: ?SessionId,
     /// Full exact token history of this branch.
-    tokens: std.ArrayListUnmanaged(u32) = .empty,
+    tokens: std.ArrayList(u32) = .empty,
     /// Number of leading tokens already committed into KV/GDN state (`<= tokens.items.len`).
     kv_pos: usize = 0,
     /// Retained physical pages covering `0 .. kv_pos - 1`.
-    pages: std.ArrayListUnmanaged(u32) = .empty,
+    pages: std.ArrayList(u32) = .empty,
     /// Warm VRAM slot holding this session's recurrent state while idle, or `null` if parked.
     resident_slot: ?u32 = null,
     /// Parked host-RAM recurrent snapshot (present when `resident_slot == null` and `kv_pos > 0`).
@@ -504,13 +504,13 @@ pub fn Scheduler(comptime Spec: type) type {
 
         // Active scheduler state.
         next_req_id: RequestId = 1,
-        requests: std.ArrayListUnmanaged(Request) = .empty,
+        requests: std.ArrayList(Request) = .empty,
         slot_owner: [max_slots]?RequestId = @splat(null),
         decode_cursor: usize = 0,
 
         // Persistent branchable sessions (#28).
         next_session_id: SessionId = 1,
-        sessions: std.ArrayListUnmanaged(Session) = .empty,
+        sessions: std.ArrayList(Session) = .empty,
         slot_session: [max_slots]?SessionId = @splat(null),
 
         // Solo MTP dynamic-switching state.
@@ -531,7 +531,7 @@ pub fn Scheduler(comptime Spec: type) type {
         tok_batch: []u32,
         logits_batch: []f32,
         match_pages_scratch: []u32,
-        delta_buf: std.ArrayListUnmanaged(u8) = .empty,
+        delta_buf: std.ArrayList(u8) = .empty,
 
         // Optional elastic MoE expert VRAM pool (`-Delastic-vram=true`, `#22`).
         elastic_pool: if (Spec.is_moe) ?ElasticPool else void = if (Spec.is_moe) null else @as(void, {}),
@@ -539,7 +539,7 @@ pub fn Scheduler(comptime Spec: type) type {
         // Optional ephemeral GPU vision encoder (`--mmproj`, `#67`, 0 MiB VRAM at rest)
         // + 64 MiB host-RAM LRU cache of encoded image embeddings (0 MiB VRAM, 0 ms repeat turns).
         vision_enc: ?vision.VisionEncoder = null,
-        vision_cache: std.ArrayListUnmanaged(CachedVisionEmbd) = .empty,
+        vision_cache: std.ArrayList(CachedVisionEmbd) = .empty,
         vision_cache_bytes: usize = 0,
         vision_cache_tick: u64 = 0,
         const vision_cache_max_bytes: usize = 64 << 20;
@@ -915,9 +915,9 @@ pub fn Scheduler(comptime Spec: type) type {
                 self.gpa.free(encoded);
             }
 
-            var miss_indices: std.ArrayListUnmanaged(usize) = .empty;
+            var miss_indices: std.ArrayList(usize) = .empty;
             defer miss_indices.deinit(self.gpa);
-            var miss_imgs: std.ArrayListUnmanaged(vision.RgbImage) = .empty;
+            var miss_imgs: std.ArrayList(vision.RgbImage) = .empty;
             defer miss_imgs.deinit(self.gpa);
 
             for (raw_images, 0..) |rgb, i| {
@@ -1048,7 +1048,7 @@ pub fn Scheduler(comptime Spec: type) type {
             // and collision-free `cache_tokens` for `RadixPageCache` when images are present.
             var mrope_pos: [][3]u32 = &.{};
             var rope_delta: u32 = 0;
-            var cache_tokens: std.ArrayListUnmanaged(u32) = .empty;
+            var cache_tokens: std.ArrayList(u32) = .empty;
             errdefer cache_tokens.deinit(self.gpa);
             if (images.len > 0) {
                 mrope_pos = try self.gpa.alloc([3]u32, prompt_tokens.len);
@@ -1085,7 +1085,7 @@ pub fn Scheduler(comptime Spec: type) type {
             const id = self.next_req_id;
             self.next_req_id += 1;
 
-            var tokens: std.ArrayListUnmanaged(u32) = .empty;
+            var tokens: std.ArrayList(u32) = .empty;
             errdefer tokens.deinit(self.gpa);
             try tokens.ensureTotalCapacity(self.gpa, prompt_tokens.len + @min(opts.max_tokens, 256));
             tokens.appendSliceAssumeCapacity(prompt_tokens);
@@ -1526,7 +1526,7 @@ pub fn Scheduler(comptime Spec: type) type {
             // Collect divergent delta tokens from all non-base branches.
             const base_idx = self.findSessionIndex(base_id).?;
             const base_toks = self.sessions.items[base_idx].tokens.items;
-            var delta: std.ArrayListUnmanaged(u32) = .empty;
+            var delta: std.ArrayList(u32) = .empty;
             defer delta.deinit(self.gpa);
 
             for (branch_ids, 0..) |bid, i| {
@@ -1613,13 +1613,13 @@ pub fn Scheduler(comptime Spec: type) type {
             const id = self.next_req_id;
             self.next_req_id += 1;
 
-            var tokens: std.ArrayListUnmanaged(u32) = .empty;
+            var tokens: std.ArrayList(u32) = .empty;
             errdefer tokens.deinit(self.gpa);
             try tokens.ensureTotalCapacity(self.gpa, total_prompt + @min(opts.max_tokens, 256));
             tokens.appendSliceAssumeCapacity(sess.tokens.items);
             tokens.appendSliceAssumeCapacity(delta_tokens);
 
-            var pages: std.ArrayListUnmanaged(u32) = .empty;
+            var pages: std.ArrayList(u32) = .empty;
             errdefer {
                 for (pages.items) |p| self.pool.release(p);
                 pages.deinit(self.gpa);
@@ -3020,7 +3020,7 @@ pub fn Scheduler(comptime Spec: type) type {
             const seg_buf = try self.gpa.alloc(u8, disk_seg_bytes);
             defer self.gpa.free(seg_buf);
 
-            var loaded_pages: std.ArrayListUnmanaged(u32) = .empty;
+            var loaded_pages: std.ArrayList(u32) = .empty;
             errdefer {
                 for (loaded_pages.items) |p| self.pool.release(p);
                 loaded_pages.deinit(self.gpa);

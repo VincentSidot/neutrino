@@ -60,12 +60,15 @@ pub const idx_score_tile_rows: u32 = 64;
 /// sparse `kv_host=true` prefill (`16,384` pools = `65,536` tokens = `40 MiB`, `#65`).
 pub const kv_stage_max_pools_cap: u32 = 16384;
 
-/// Disjoint scratch `alias_group` IDs for `qwen4_prefill` (verified at comptime
-/// by `runtime.Binding`, `#49`).
+/// Scratch `alias_group` ID for PLE/MTP registers (`#49`).
 pub const grp_ple: u8 = 1;
+/// Scratch `alias_group` ID for Gated DeltaNet registers (`#49`).
 pub const grp_gdn: u8 = 2;
+/// Scratch `alias_group` ID for QSA sparse attention registers (`#49`).
 pub const grp_qsa: u8 = 3;
+/// Scratch `alias_group` ID for Sparse MoE registers (`#49`).
 pub const grp_moe: u8 = 4;
+/// Scratch `alias_group` ID for Hyper-Connections mixing registers (`#49`).
 pub const grp_hc: u8 = 5;
 
 /// Registers allocated by `qwen4_prefill` using disjoint `alias_group`s

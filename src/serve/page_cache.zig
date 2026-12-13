@@ -236,7 +236,7 @@ const Node = struct {
     /// Parent node index (`null` for root).
     parent: ?u32,
     /// Child node indices.
-    children: std.ArrayListUnmanaged(u32) = .empty,
+    children: std.ArrayList(u32) = .empty,
     /// Optional host-RAM recurrent snapshot at the end of this page.
     snapshot: ?RecurrentSnapshot = null,
     /// Monotonic LRU access counter.
@@ -262,8 +262,8 @@ fn hashBlock(tokens: *const [page_size]u32) u64 {
 /// and host-RAM recurrent checkpoints (`#26`).
 pub const RadixPageCache = struct {
     gpa: Allocator,
-    nodes: std.ArrayListUnmanaged(Node) = .empty,
-    free_nodes: std.ArrayListUnmanaged(u32) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+    free_nodes: std.ArrayList(u32) = .empty,
     tick: u64 = 0,
     checkpoint_bytes: usize = 0,
     max_checkpoint_bytes: usize,

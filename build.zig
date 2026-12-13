@@ -69,7 +69,7 @@ fn resolveProfilePath(b: *std.Build, arg: []const u8) []const u8 {
 
 fn loadProfile(b: *std.Build, arg: []const u8) BuildProfile {
     const path = resolveProfilePath(b, arg);
-    const dir = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else b.root.root_dir.handle;
+    const dir = if (std.Io.Dir.path.isAbsolute(path)) std.Io.Dir.cwd() else b.root.root_dir.handle;
     const raw = dir.readFileAllocOptions(b.graph.io, path, b.allocator, .limited(64 * 1024), .of(u8), 0) catch |err| {
         std.debug.panic("failed to read build profile '{s}' ({t}); run `zig build profiles` to list available profiles", .{ path, err });
     };
@@ -171,7 +171,7 @@ pub fn build(b: *std.Build) void {
     const max_slots = b.option(u32, "max-slots", "Concurrent active sequence slots for paged multi-client KV/GDN state (1: contiguous single-sequence; e.g. 8 for multi-client)") orelse prof.max_slots orelse 1;
     const is_multi_client = max_slots > 1;
     const fast_host = b.option(bool, "fast-host", "Build neutrino-serve host binary in Debug mode for <10s rebuilds (GPU kernels remain ReleaseFast)") orelse false;
-    const serve_optimize: std.builtin.OptimizeMode = if (fast_host) .debug else if (optimize != .debug) optimize else .safe;
+    const serve_optimize: @TypeOf(optimize) = if (fast_host) .debug else if (optimize != .debug) optimize else .safe;
     plan_options.addOption(u32, "max_slots", max_slots);
     plan_options.addOption(u32, "prefill_rows", b.option(u32, "prefill-rows", "Token batch size for the companion Qwen4 batched prefill engine (default: 32, up to 1024)") orelse prof.prefill_rows orelse 32);
     plan_options.addOption(u32, "max_ctx", b.option(u32, "max-ctx", "Optional context length override in tokens (0: model default, e.g. 16384 or 32768 for Qwen4)") orelse prof.max_ctx orelse 0);
@@ -920,8 +920,14 @@ pub fn build(b: *std.Build) void {
         var lint = zlinter.builder(b, .{});
         lint.addRule(.{ .builtin = .require_fmt }, .{});
         lint.addRule(.{ .builtin = .build_zig_zon }, .{});
-        lint.addRule(.{ .builtin = .field_naming }, .{});
-        lint.addRule(.{ .builtin = .declaration_naming }, .{});
+        lint.addRule(.{ .builtin = .field_naming }, .{
+            .struct_field_min_len = .off,
+            .enum_field_min_len = .off,
+            .union_field_min_len = .off,
+        });
+        lint.addRule(.{ .builtin = .declaration_naming }, .{
+            .decl_name_min_len = .off,
+        });
         lint.addRule(.{ .builtin = .function_naming }, .{});
         lint.addRule(.{ .builtin = .file_naming }, .{});
         lint.addRule(.{ .builtin = .no_unused }, .{});

@@ -25,12 +25,14 @@ pub const RequestRecord = struct {
     finish_reason: [16]u8 = @splat(0),
     finish_reason_len: u8 = 0,
 
+    /// Copies a finish reason string (`"stop"`, `"length"`, `"tool_calls"`) into the fixed buffer.
     pub fn setFinishReason(self: *RequestRecord, s: []const u8) void {
         const n = @min(s.len, self.finish_reason.len);
         @memcpy(self.finish_reason[0..n], s[0..n]);
         self.finish_reason_len = @intCast(n);
     }
 
+    /// Returns the stored finish reason string slice.
     pub fn finishReasonSlice(self: *const RequestRecord) []const u8 {
         return self.finish_reason[0..self.finish_reason_len];
     }
@@ -60,6 +62,7 @@ pub const ServerSnapshot = struct {
 
 /// Fixed-capacity ring buffer of recent requests + lifetime counters.
 pub const MetricsStore = struct {
+    /// Maximum number of recent requests retained in the ring buffer.
     pub const capacity: usize = 200;
 
     io: std.Io,
@@ -77,6 +80,7 @@ pub const MetricsStore = struct {
     write_idx: usize = 0,
     count: usize = 0,
 
+    /// Initializes an empty `MetricsStore` stamped with the current server start time.
     pub fn init(io: std.Io) MetricsStore {
         return .{
             .io = io,
@@ -84,6 +88,7 @@ pub const MetricsStore = struct {
         };
     }
 
+    /// Appends a completed request record to the ring buffer and updates lifetime totals.
     pub fn record(self: *MetricsStore, rec_in: RequestRecord) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -164,12 +169,11 @@ pub const MetricsStore = struct {
         const cache_pct = if (tot_prompt > 0) 100.0 * @as(f64, @floatFromInt(tot_cached)) / @as(f64, @floatFromInt(tot_prompt)) else 0.0;
         const mtp_pct = if (tot_mtp_drf > 0) 100.0 * @as(f64, @floatFromInt(tot_mtp_acc)) / @as(f64, @floatFromInt(tot_mtp_drf)) else 0.0;
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
-        var tmp: [2048]u8 = undefined;
 
-        const srv_hdr = std.fmt.bufPrint(
-            &tmp,
+        try out.print(
+            gpa,
             "{{\"server\":{{\"model\":\"{s}\",\"uptime_s\":{d:.1},\"max_ctx\":{d},\"prefill_rows\":{d}," ++
                 "\"vram_used_mib\":{d},\"vram_total_mib\":{d},\"active_slots\":{d},\"max_slots\":{d}," ++
                 "\"queued_requests\":{d},\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
@@ -183,11 +187,10 @@ pub const MetricsStore = struct {
                 srv.aggregate_decode_tps, srv.elastic_enabled, srv.auto_vram,       srv.moe_vram_mib,
                 srv.moe_resident_pct,     srv.moe_hit_rate,    srv.moe_policy,
             },
-        ) catch unreachable;
-        try out.appendSlice(gpa, srv_hdr);
+        );
 
-        const sum_hdr = std.fmt.bufPrint(
-            &tmp,
+        try out.print(
+            gpa,
             "\"summary\":{{\"total_requests\":{d},\"total_prompt_tokens\":{d},\"total_cached_tokens\":{d}," ++
                 "\"cache_hit_pct\":{d:.2},\"total_completion_tokens\":{d},\"total_tool_calls\":{d}," ++
                 "\"mtp_accepted\":{d},\"mtp_drafted\":{d},\"mtp_accept_pct\":{d:.2}," ++
@@ -198,13 +201,12 @@ pub const MetricsStore = struct {
                 tot_tools, tot_mtp_acc, tot_mtp_drf, mtp_pct,   avg_ttft,
                 p50_ttft,  p95_ttft,    avg_pre,     avg_dec,   p50_dec,
             },
-        ) catch unreachable;
-        try out.appendSlice(gpa, sum_hdr);
+        );
 
         for (snap_records[0..n], 0..) |r, idx| {
             if (idx > 0) try out.append(gpa, ',');
-            const row = std.fmt.bufPrint(
-                &tmp,
+            try out.print(
+                gpa,
                 "{{\"id\":{d},\"ts_ms\":{d},\"stream\":{},\"prompt_tokens\":{d},\"cached_tokens\":{d}," ++
                     "\"completion_tokens\":{d},\"prompt_ms\":{d:.2},\"prompt_tps\":{d:.2},\"ttft_ms\":{d:.2}," ++
                     "\"decode_ms\":{d:.2},\"decode_tps\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}," ++
@@ -215,8 +217,7 @@ pub const MetricsStore = struct {
                     r.ttft_ms,       r.decode_ms,         r.decode_tps,    r.mtp_accepted,
                     r.mtp_drafted,   r.tool_calls,        r.vram_used_mib, r.finishReasonSlice(),
                 },
-            ) catch unreachable;
-            try out.appendSlice(gpa, row);
+            );
         }
         try out.appendSlice(gpa, "]}\n");
         return out.toOwnedSlice(gpa);

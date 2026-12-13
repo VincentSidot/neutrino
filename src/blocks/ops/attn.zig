@@ -89,19 +89,23 @@ pub fn PagedKv(comptime cfg: PagedKvConfig) type {
             return b.stateAs(Elem, "kv_sink") + base + (@as(u64, pos) * 2 + 1) * kv_width;
         }
 
+        /// Mutable pointer to per-subblock F16 scales following the quantized `i8` head payload.
         pub inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
             return @ptrCast(@alignCast(head_ptr + cfg.head_dim));
         }
 
+        /// Const pointer to per-subblock F16 scales following the quantized `i8` head payload.
         pub inline fn q8HeadScalesConst(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const f16 {
             return @ptrCast(@alignCast(head_ptr + cfg.head_dim));
         }
 
+        /// Quantizes one scaled float value to symmetric signed 8-bit integer (`[-127, 127]`).
         pub inline fn quantI8(val: f32, inv_scale: f32) i8 {
             const clamped = std.math.clamp(@round(val * inv_scale), -127.0, 127.0);
             return @intFromFloat(clamped);
         }
 
+        /// Quantizes and stores one `q8_0` sub-block of `src` into `head_ptr`.
         pub inline fn storeQ8SubBlock(src: anytype, head_ptr: anytype, sub: u32) void {
             const base = sub * cfg.q8_sub_elems;
             var max_abs: f32 = 0.0;
@@ -115,6 +119,7 @@ pub fn PagedKv(comptime cfg: PagedKvConfig) type {
             q8HeadScalesPtr(head_ptr)[sub] = @floatCast(scale);
         }
 
+        /// Dequantizes element `dim` from a `q8_0` KV head buffer.
         pub inline fn loadQ8Elem(head_ptr: anytype, dim: u32) f32 {
             const qs_ptr: [*]addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const i8 = @ptrCast(head_ptr);
             const scale: f32 = q8HeadScalesConst(head_ptr)[dim / cfg.q8_sub_elems];

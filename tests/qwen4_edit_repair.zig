@@ -259,7 +259,7 @@ fn decodeGreedy(
     first_tok: u32,
     n_gen: usize,
 ) ![]u32 {
-    var seq: std.ArrayListUnmanaged(u32) = .empty;
+    var seq: std.ArrayList(u32) = .empty;
     defer seq.deinit(gpa);
     try seq.appendSlice(gpa, prefix);
     try seq.append(gpa, first_tok);
@@ -311,12 +311,12 @@ test "ticket #12: mid-context edit repair (EditLocal + GDN Frobenius drift + RoP
     });
 
     // Build a structured ~2300-token document (activates sparse QSA at pos >= 2048).
-    var doc_prefix: std.ArrayListUnmanaged(u8) = .empty;
+    var doc_prefix: std.ArrayList(u8) = .empty;
     defer doc_prefix.deinit(gpa);
     try doc_prefix.appendSlice(gpa, "Technical Specification Archive.\n");
     for (0..38) |i| {
         var line: [160]u8 = undefined;
-        const s = std.fmt.bufPrint(&line, "Section {d:0>2}: Subsystem module M{d:0>2} operates at nominal voltage 12.4V with thermal limit 75C and checksum 0xA{d:0>3}.\n", .{ i, i, i * 17 }) catch unreachable;
+        const s = std.mem.print(&line, "Section {d:0>2}: Subsystem module M{d:0>2} operates at nominal voltage 12.4V with thermal limit 75C and checksum 0xA{d:0>3}.\n", .{ i, i, i * 17 }) catch unreachable;
         try doc_prefix.appendSlice(gpa, s);
     }
     const prefix_toks = try sess.tok.encode(gpa, doc_prefix.items, false);
@@ -332,11 +332,11 @@ test "ticket #12: mid-context edit repair (EditLocal + GDN Frobenius drift + RoP
     const span_irrel_txt = "ARCHIVAL NOTICE: The hallway lighting schedule is set to WARM-3200K and the lobby thermostat setting is 3.\n";
 
     // Build ~1250 tokens of downstream context + final question.
-    var doc_suffix: std.ArrayListUnmanaged(u8) = .empty;
+    var doc_suffix: std.ArrayList(u8) = .empty;
     defer doc_suffix.deinit(gpa);
     for (40..84) |i| {
         var line: [160]u8 = undefined;
-        const s = std.fmt.bufPrint(&line, "Appendix {d:0>2}: Telemetry sensor S{d:0>2} reported 99.8 percent uptime over 14 days with latency 4.2ms and buffer 64KB.\n", .{ i, i }) catch unreachable;
+        const s = std.mem.print(&line, "Appendix {d:0>2}: Telemetry sensor S{d:0>2} reported 99.8 percent uptime over 14 days with latency 4.2ms and buffer 64KB.\n", .{ i, i }) catch unreachable;
         try doc_suffix.appendSlice(gpa, s);
     }
     try doc_suffix.appendSlice(gpa, "Rule: To compute the derived key, multiply the backup multiplier factor from the CRITICAL RECORD by 10.\n");

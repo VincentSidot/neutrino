@@ -203,21 +203,28 @@ pub const VisionEncoder = struct {
         const layers = try gpa.alloc(LayerOffsets, n_layer);
         errdefer gpa.free(layers);
 
-        var name_buf: [64]u8 = undefined;
+        const lookup_layer_off = struct {
+            fn get(hdr: *const weights.gguf.Header, map: *const std.StringHashMapUnmanaged(usize), il: usize, suffix: []const u8) Error!u64 {
+                var name_buf: [64]u8 = undefined;
+                const name = std.mem.print(&name_buf, "v.blk.{d}.{s}", .{ il, suffix }) catch return error.MissingTensor;
+                const idx = map.get(name) orelse return error.MissingTensor;
+                return hdr.tensors[idx].offset;
+            }
+        }.get;
         for (0..n_layer) |il| {
             layers[il] = .{
-                .ln1_w = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ln1.weight", .{il}) catch unreachable),
-                .ln1_b = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ln1.bias", .{il}) catch unreachable),
-                .qkv_w = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.attn_qkv.weight", .{il}) catch unreachable),
-                .qkv_b = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.attn_qkv.bias", .{il}) catch unreachable),
-                .o_w = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.attn_out.weight", .{il}) catch unreachable),
-                .o_b = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.attn_out.bias", .{il}) catch unreachable),
-                .ln2_w = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ln2.weight", .{il}) catch unreachable),
-                .ln2_b = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ln2.bias", .{il}) catch unreachable),
-                .ffn_up_w = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ffn_up.weight", .{il}) catch unreachable),
-                .ffn_up_b = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ffn_up.bias", .{il}) catch unreachable),
-                .ffn_down_w = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ffn_down.weight", .{il}) catch unreachable),
-                .ffn_down_b = try lookup_off(&header, &by_name, std.fmt.bufPrint(&name_buf, "v.blk.{d}.ffn_down.bias", .{il}) catch unreachable),
+                .ln1_w = try lookup_layer_off(&header, &by_name, il, "ln1.weight"),
+                .ln1_b = try lookup_layer_off(&header, &by_name, il, "ln1.bias"),
+                .qkv_w = try lookup_layer_off(&header, &by_name, il, "attn_qkv.weight"),
+                .qkv_b = try lookup_layer_off(&header, &by_name, il, "attn_qkv.bias"),
+                .o_w = try lookup_layer_off(&header, &by_name, il, "attn_out.weight"),
+                .o_b = try lookup_layer_off(&header, &by_name, il, "attn_out.bias"),
+                .ln2_w = try lookup_layer_off(&header, &by_name, il, "ln2.weight"),
+                .ln2_b = try lookup_layer_off(&header, &by_name, il, "ln2.bias"),
+                .ffn_up_w = try lookup_layer_off(&header, &by_name, il, "ffn_up.weight"),
+                .ffn_up_b = try lookup_layer_off(&header, &by_name, il, "ffn_up.bias"),
+                .ffn_down_w = try lookup_layer_off(&header, &by_name, il, "ffn_down.weight"),
+                .ffn_down_b = try lookup_layer_off(&header, &by_name, il, "ffn_down.bias"),
             };
         }
 

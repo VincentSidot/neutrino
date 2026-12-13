@@ -10,7 +10,6 @@ const engine = @import("engine");
 const weights = @import("weights");
 const tokenizer_mod = @import("tokenizer");
 const vision = @import("vision");
-const validate = @import("validate");
 const models = @import("models");
 const options = @import("ref_options");
 
@@ -29,7 +28,7 @@ const default_ref_dir = "zig-out/ref_vision/test1";
 const vram_limit: u64 = 22 << 30;
 
 fn readFileAll(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
-    const file = if (std.fs.path.isAbsolute(path))
+    const file = if (std.Io.Dir.path.isAbsolute(path))
         try std.Io.Dir.openFileAbsolute(io, path, .{})
     else
         try std.Io.Dir.cwd().openFile(io, path, .{});

@@ -267,7 +267,7 @@ const Channel = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
-    queue: std.ArrayListUnmanaged(DeltaItem) = .empty,
+    queue: std.ArrayList(DeltaItem) = .empty,
     done: bool = false,
     err: ?session.Error = null,
     stats: session.GenerateStats = .{},
@@ -406,8 +406,8 @@ const MultiClientHub = struct {
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
-    inbox: std.ArrayListUnmanaged(Submission) = .empty,
-    control_inbox: std.ArrayListUnmanaged(*ControlRequest) = .empty,
+    inbox: std.ArrayList(Submission) = .empty,
+    control_inbox: std.ArrayList(*ControlRequest) = .empty,
 
     telemetry_mu: std.Io.Mutex = .init,
     telemetry: TelemetrySnapshot,
@@ -710,7 +710,7 @@ const MultiClientHub = struct {
         self.mu.unlock(self.io);
 
         // Stream deltas to the HTTP client as soon as each GPU step emits them.
-        var local_batch: std.ArrayListUnmanaged(DeltaItem) = .empty;
+        var local_batch: std.ArrayList(DeltaItem) = .empty;
         defer {
             for (local_batch.items) |item| {
                 if (item.text.len > 0) self.gpa.free(item.text);
@@ -758,7 +758,7 @@ const MultiClientHub = struct {
     }
 
     fn runSchedulerLoop(self: *MultiClientHub) void {
-        var active: std.ArrayListUnmanaged(*ActiveEntry) = .empty;
+        var active: std.ArrayList(*ActiveEntry) = .empty;
         defer {
             for (active.items) |entry| {
                 self.sched.cancel(entry.sched_id);
@@ -771,9 +771,9 @@ const MultiClientHub = struct {
             active.deinit(self.gpa);
         }
 
-        var local_inbox: std.ArrayListUnmanaged(Submission) = .empty;
+        var local_inbox: std.ArrayList(Submission) = .empty;
         defer local_inbox.deinit(self.gpa);
-        var local_ctrl: std.ArrayListUnmanaged(*ControlRequest) = .empty;
+        var local_ctrl: std.ArrayList(*ControlRequest) = .empty;
         defer local_ctrl.deinit(self.gpa);
 
         var ema_decode_tps: f64 = 0.0;
@@ -1422,7 +1422,7 @@ fn dispatchRequest(
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
         const t = backend.telemetry();
         var buf: [896]u8 = undefined;
-        const body = std.fmt.bufPrint(
+        const body = std.mem.print(
             &buf,
             "{{\"status\":\"ok\",\"model\":\"{s}\",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
                 "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
@@ -1462,7 +1462,7 @@ fn dispatchRequest(
         const has_vis = backend.hasVision();
         const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
         var buf: [640]u8 = undefined;
-        const body = std.fmt.bufPrint(
+        const body = std.mem.print(
             &buf,
             "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}}}}]}}\n",
             .{ model_id, backend.maxContext(), input_json, has_vis },
@@ -1520,7 +1520,7 @@ fn respondUiFile(
     fallback: []const u8,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (config.ui_dir) |dir_path| {
-        const full_path = try std.fs.path.join(gpa, &.{ dir_path, filename });
+        const full_path = try std.Io.Dir.path.join(gpa, &.{ dir_path, filename });
         defer gpa.free(full_path);
         if (std.Io.Dir.cwd().readFileAlloc(io, full_path, gpa, .limited(2 << 20))) |disk_html| {
             defer gpa.free(disk_html);
@@ -1546,7 +1546,7 @@ fn handleVramBudget(
             .vram_stats => |maybe_st| {
                 if (maybe_st) |st| {
                     var buf: [512]u8 = undefined;
-                    const body = std.fmt.bufPrint(
+                    const body = std.mem.print(
                         &buf,
                         "{{\"enabled\":true,\"vram_moe_mib\":{d},\"host_mirror_mib\":{d},\"allocated_slabs\":{d},\"max_slabs\":{d}," ++
                             "\"resident_experts\":{d},\"total_experts\":{d},\"policy\":\"{s}\",\"active_policy\":\"{s}\"," ++
@@ -1612,7 +1612,7 @@ fn handleVramBudget(
             .vram_budget => |br| {
                 const snap = hub.snapshotTelemetry();
                 var buf: [512]u8 = undefined;
-                const resp_body = std.fmt.bufPrint(
+                const resp_body = std.mem.print(
                     &buf,
                     "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\",\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"vram_used_mib\":{d}}}\n",
                     .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr(), snap.auto_vram, snap.vram_ceiling_mib, snap.vram_used_mib },
@@ -1646,7 +1646,7 @@ fn handleSessions(
         switch (hub.runControl(.list_sessions)) {
             .list => |list| {
                 defer gpa.free(list);
-                var out: std.ArrayListUnmanaged(u8) = .empty;
+                var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(gpa);
                 try out.appendSlice(gpa, "{\"object\":\"list\",\"data\":[");
                 for (list, 0..) |s, i| {
@@ -1717,7 +1717,7 @@ fn handleSessions(
         switch (hub.runControl(.{ .create_session = prompt_ids })) {
             .created => |info| {
                 var buf: [384]u8 = undefined;
-                const resp_body = std.fmt.bufPrint(
+                const resp_body = std.mem.print(
                     &buf,
                     "{{\"id\":{d},\"token_count\":{d},\"kv_pos\":{d},\"total_pages\":{d},\"shared_pages\":{d},\"private_pages\":{d}}}\n",
                     .{ info.id, info.token_count, info.kv_pos, info.total_pages, info.shared_pages, info.private_pages },
@@ -1756,7 +1756,7 @@ fn handleSessions(
         switch (hub.runControl(.{ .merge_sessions = .{ .ids = parsed.value.session_ids, .sep = sep_ids } })) {
             .merged => |mr| {
                 var buf: [384]u8 = undefined;
-                const resp_body = std.fmt.bufPrint(
+                const resp_body = std.mem.print(
                     &buf,
                     "{{\"id\":{d},\"base_session_id\":{d},\"token_count\":{d},\"reused_tokens\":{d},\"replayed_tokens\":{d},\"merge_ms\":{d:.3}}}\n",
                     .{ mr.id, mr.base_session_id, mr.token_count, mr.reused_tokens, mr.replayed_tokens, mr.merge_ms },
@@ -1781,7 +1781,7 @@ fn handleSessions(
             switch (hub.runControl(.{ .fork_session = sid })) {
                 .forked => |fr| {
                     var buf: [384]u8 = undefined;
-                    const resp_body = std.fmt.bufPrint(
+                    const resp_body = std.mem.print(
                         &buf,
                         "{{\"id\":{d},\"parent_id\":{d},\"token_count\":{d},\"shared_pages\":{d},\"private_pages\":{d},\"fork_us\":{d:.1},\"in_vram\":{}}}\n",
                         .{ fr.id, fr.parent_id, fr.token_count, fr.shared_pages, fr.private_pages, fr.fork_us, fr.in_vram },
@@ -1801,7 +1801,7 @@ fn handleSessions(
             switch (hub.runControl(.{ .delete_session = sid })) {
                 .deleted => {
                     var buf: [128]u8 = undefined;
-                    const resp_body = std.fmt.bufPrint(&buf, "{{\"deleted\":true,\"id\":{d}}}\n", .{sid}) catch "{\"deleted\":true}\n";
+                    const resp_body = std.mem.print(&buf, "{{\"deleted\":true,\"id\":{d}}}\n", .{sid}) catch "{\"deleted\":true}\n";
                     try req.respond(resp_body, .{ .status = .ok, .extra_headers = &control_json_headers });
                 },
                 .err => |err| try respondSessionError(req, err),
@@ -1828,7 +1828,7 @@ fn handleCache(
         switch (hub.runControl(.get_cache_stats)) {
             .cache_stats => |cs| {
                 var buf: [1024]u8 = undefined;
-                const resp_body = std.fmt.bufPrint(
+                const resp_body = std.mem.print(
                     &buf,
                     "{{\"radix\":{{\"cached_pages\":{d},\"pinned_pages\":{d},\"checkpoints\":{d},\"checkpoint_bytes\":{d},\"max_checkpoint_bytes\":{d}}}," ++
                         "\"disk\":{{\"enabled\":{},\"blocks\":{d},\"snaps\":{d},\"used_bytes\":{d},\"max_bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d},\"bytes_read\":{d},\"bytes_written\":{d},\"pending_writes\":{d}}}}}\n",
@@ -1868,7 +1868,7 @@ fn handleCache(
         const ns_hash = disk_cache.hashNamespace(ns);
         switch (hub.runControl(.{ .evict_cache_namespace = ns_hash })) {
             .cache_evicted => |ev| {
-                var out: std.ArrayListUnmanaged(u8) = .empty;
+                var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(gpa);
                 try out.appendSlice(gpa, "{\"namespace\":");
                 try appendJsonString(gpa, &out, ns);
@@ -1902,7 +1902,7 @@ fn handleCache(
         const ns_hash = disk_cache.hashNamespace(ns);
         switch (hub.runControl(.{ .pin_cache_namespace = .{ .ns_hash = ns_hash, .pinned = pinned } })) {
             .cache_pinned => |pr| {
-                var out: std.ArrayListUnmanaged(u8) = .empty;
+                var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(gpa);
                 try out.appendSlice(gpa, "{\"namespace\":");
                 try appendJsonString(gpa, &out, ns);
@@ -1981,7 +1981,7 @@ fn respondErrorWithHeaders(
     headers: []const std.http.Header,
 ) std.http.Server.Request.ExpectContinueError!void {
     var buf: [512]u8 = undefined;
-    const body = std.fmt.bufPrint(
+    const body = std.mem.print(
         &buf,
         "{{\"error\":{{\"message\":\"{s}\",\"type\":\"invalid_request_error\"}}}}\n",
         .{message},
@@ -2012,7 +2012,7 @@ fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: session.Error) std.Io.Writ
         else => "generation failed",
     };
     var buf: [256]u8 = undefined;
-    const event = std.fmt.bufPrint(
+    const event = std.mem.print(
         &buf,
         "data: {{\"error\":{{\"message\":\"{s}\",\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
         .{msg},
@@ -2034,9 +2034,9 @@ fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.ReasoningE
 
 const OwnedChatMessages = struct {
     msgs: []tokenizer.ChatMessage,
-    owned: std.ArrayListUnmanaged([]u8) = .empty,
-    owned_body_slices: std.ArrayListUnmanaged([][]const u8) = .empty,
-    owned_part_slices: std.ArrayListUnmanaged([]tokenizer.ContentPart) = .empty,
+    owned: std.ArrayList([]u8) = .empty,
+    owned_body_slices: std.ArrayList([][]const u8) = .empty,
+    owned_part_slices: std.ArrayList([]tokenizer.ContentPart) = .empty,
 
     fn deinit(self: *OwnedChatMessages, gpa: Allocator) void {
         for (self.owned_part_slices.items) |slice| gpa.free(slice);
@@ -2056,15 +2056,15 @@ const OwnedChatMessages = struct {
 fn extractMessageContent(
     gpa: Allocator,
     val: ?std.json.Value,
-    raw_images: ?*std.ArrayListUnmanaged(vision.RgbImage),
-    parts_out: ?*std.ArrayListUnmanaged(tokenizer.ContentPart),
+    raw_images: ?*std.ArrayList(vision.RgbImage),
+    parts_out: ?*std.ArrayList(tokenizer.ContentPart),
 ) (Allocator.Error || vision.image.Error)!?[]u8 {
     const v = val orelse return null;
     switch (v) {
         .null => return null,
         .string => |s| return try gpa.dupe(u8, s),
         .array => |arr| {
-            var out: std.ArrayListUnmanaged(u8) = .empty;
+            var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(gpa);
             var first = true;
             var has_img = false;
@@ -2126,7 +2126,7 @@ pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!
 fn buildChatMessages(
     gpa: Allocator,
     raw_msgs: []const MessageJson,
-    raw_images: ?*std.ArrayListUnmanaged(vision.RgbImage),
+    raw_images: ?*std.ArrayList(vision.RgbImage),
 ) (Allocator.Error || vision.image.Error)!OwnedChatMessages {
     var result: OwnedChatMessages = .{
         .msgs = try gpa.alloc(tokenizer.ChatMessage, raw_msgs.len),
@@ -2134,7 +2134,7 @@ fn buildChatMessages(
     errdefer result.deinit(gpa);
 
     for (raw_msgs, result.msgs) |src, *dst| {
-        var parts_list: std.ArrayListUnmanaged(tokenizer.ContentPart) = .empty;
+        var parts_list: std.ArrayList(tokenizer.ContentPart) = .empty;
         errdefer parts_list.deinit(gpa);
         const content_slice: []const u8 = if (try extractMessageContent(gpa, src.content, raw_images, &parts_list)) |owned_txt| blk: {
             try result.owned.append(gpa, owned_txt);
@@ -2153,7 +2153,7 @@ fn buildChatMessages(
         var tool_bodies: []const []const u8 = &.{};
         if (src.tool_calls) |calls| {
             if (calls.len > 0) {
-                var tmp_args: std.ArrayListUnmanaged([]u8) = .empty;
+                var tmp_args: std.ArrayList([]u8) = .empty;
                 defer {
                     for (tmp_args.items) |a| gpa.free(a);
                     tmp_args.deinit(gpa);
@@ -2285,7 +2285,7 @@ fn handleChatCompletions(
         return;
     }
 
-    var raw_images: std.ArrayListUnmanaged(vision.RgbImage) = .empty;
+    var raw_images: std.ArrayList(vision.RgbImage) = .empty;
     defer {
         for (raw_images.items) |*img| {
             if (img.pixels.len > 0) img.deinit(gpa);
@@ -2433,9 +2433,9 @@ fn handleChatCompletions(
             return;
         };
 
-        var clean_content: std.ArrayListUnmanaged(u8) = .empty;
+        var clean_content: std.ArrayList(u8) = .empty;
         defer clean_content.deinit(gpa);
-        var parsed_calls: std.ArrayListUnmanaged(tool_call.ToolCall) = .empty;
+        var parsed_calls: std.ArrayList(tool_call.ToolCall) = .empty;
         defer {
             for (parsed_calls.items) |*tc| tc.deinit(gpa);
             parsed_calls.deinit(gpa);
@@ -2446,8 +2446,8 @@ fn handleChatCompletions(
             defer sp.deinit();
             const CollectSink = struct {
                 gpa: Allocator,
-                text: *std.ArrayListUnmanaged(u8),
-                calls: *std.ArrayListUnmanaged(tool_call.ToolCall),
+                text: *std.ArrayList(u8),
+                calls: *std.ArrayList(tool_call.ToolCall),
 
                 fn onText(self: *@This(), s: []const u8) anyerror!void {
                     try self.text.appendSlice(self.gpa, s);
@@ -2473,7 +2473,7 @@ fn handleChatCompletions(
             break :blk clean_content.items;
         } else acc.content.items;
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try formatChatResponse(gpa, &out, req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
@@ -2617,7 +2617,7 @@ fn handleCompletions(
             return;
         };
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try formatCompletionResponse(gpa, &out, req_id, created, acc.content.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
@@ -2653,8 +2653,8 @@ fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: session.Genera
 
 const CollectContext = struct {
     gpa: Allocator,
-    content: std.ArrayListUnmanaged(u8) = .empty,
-    reasoning: std.ArrayListUnmanaged(u8) = .empty,
+    content: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *CollectContext) void {
         self.content.deinit(self.gpa);
@@ -2675,7 +2675,7 @@ const SseChatContext = struct {
     bw: *std.http.BodyWriter,
     req_id: u64,
     created: i64,
-    scratch: std.ArrayListUnmanaged(u8),
+    scratch: std.ArrayList(u8),
     tool_parser: tool_call.StreamParser,
 
     fn writeRoleHeader(self: *SseChatContext) (Allocator.Error || std.Io.Writer.Error)!void {
@@ -2765,7 +2765,7 @@ const SseCompletionContext = struct {
     bw: *std.http.BodyWriter,
     req_id: u64,
     created: i64,
-    scratch: std.ArrayListUnmanaged(u8),
+    scratch: std.ArrayList(u8),
 
     fn onDelta(ctx: *anyopaque, _: session.DeltaKind, text: []const u8) session.Error!void {
         const self: *SseCompletionContext = @ptrCast(@alignCast(ctx));
@@ -2809,7 +2809,7 @@ const SseCompletionContext = struct {
 /// Formats one SSE `data: {...}\n\n` chunk for `/v1/chat/completions`.
 pub fn formatChatSseChunk(
     gpa: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     req_id: u64,
     created: i64,
     kind: session.DeltaKind,
@@ -2831,7 +2831,7 @@ pub fn formatChatSseChunk(
 /// Formats one SSE `data: {...}\n\n` chunk carrying a parsed OpenAI tool call.
 pub fn formatChatToolCallSseChunk(
     gpa: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     req_id: u64,
     created: i64,
     index: u32,
@@ -2853,7 +2853,7 @@ pub fn formatChatToolCallSseChunk(
 /// Formats a non-streaming `/v1/chat/completions` JSON response.
 pub fn formatChatResponse(
     gpa: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     req_id: u64,
     created: i64,
     content: []const u8,
@@ -2918,7 +2918,7 @@ pub fn formatChatResponse(
 /// Formats a non-streaming `/v1/completions` JSON response.
 pub fn formatCompletionResponse(
     gpa: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     req_id: u64,
     created: i64,
     text: []const u8,
@@ -2948,7 +2948,7 @@ pub fn formatCompletionResponse(
 }
 
 /// Appends `s` as a valid RFC 8259 JSON string literal (including surrounding quotes).
-pub fn appendJsonString(gpa: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) Allocator.Error!void {
+pub fn appendJsonString(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
     // Callers must pass valid UTF-8 (`StreamDecoder` guarantees this for model output, `#53`).
     std.debug.assert(std.unicode.utf8ValidateSlice(s));
     try out.append(gpa, '"');
@@ -2970,7 +2970,7 @@ pub fn appendJsonString(gpa: Allocator, out: *std.ArrayListUnmanaged(u8), s: []c
 
 test "appendJsonString escapes control characters and quotes" {
     const gpa = std.testing.allocator;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try appendJsonString(gpa, &out, "hi \"zig\"\n\\tab\t\x01é");
     try std.testing.expectEqualStrings("\"hi \\\"zig\\\"\\n\\\\tab\\t\\u0001é\"", out.items);
@@ -2978,7 +2978,7 @@ test "appendJsonString escapes control characters and quotes" {
 
 test "formatChatSseChunk produces valid JSON for content and reasoning" {
     const gpa = std.testing.allocator;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try formatChatSseChunk(gpa, &out, 7, 1700000001, .reasoning, "step 1\n");
     try std.testing.expect(std.mem.startsWith(u8, out.items, "data: {"));
@@ -3034,7 +3034,7 @@ test "extractStopSequences handles string, array, empty, and null" {
 
 test "formatChatResponse emits prompt_per_second and predicted_per_second timings" {
     const gpa = std.testing.allocator;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try formatChatResponse(gpa, &out, 42, 1700000002, "Salut", "plan", &.{}, .{
         .prompt_tokens = 256,
@@ -3057,7 +3057,7 @@ test "formatChatResponse emits prompt_per_second and predicted_per_second timing
 
 test "formatChatResponse serializes tool_calls and finish_reason tool_calls" {
     const gpa = std.testing.allocator;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     const tc = tool_call.ToolCall{
         .id = @constCast("call_1"),

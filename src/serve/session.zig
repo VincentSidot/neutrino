@@ -136,7 +136,7 @@ pub const GenerateStats = struct {
 /// matched sequence and any following bytes, and flushes cleanly at EOS.
 pub const StopMatcher = struct {
     stops: []const []const u8,
-    pending: std.ArrayListUnmanaged(u8) = .empty,
+    pending: std.ArrayList(u8) = .empty,
     matched: bool = false,
 
     /// Creates a matcher watching `stops` (empty strings are ignored).
@@ -297,7 +297,7 @@ pub const Qwen4Session = struct {
     history: []u32,
     logits_batch: []f32,
     /// Exact token sequence currently resident in `main_gpu` & `mtp_gpu` KV/GDN state.
-    live_tokens: std.ArrayListUnmanaged(u32) = .empty,
+    live_tokens: std.ArrayList(u32) = .empty,
     /// Host-RAM token-ID radix tree holding GDN/conv + delta QSA KV checkpoints (`#11`).
     prefix_cache: prefix_cache.PrefixCache,
     vram_used_mib: u64,
@@ -562,7 +562,7 @@ pub const Qwen4Session = struct {
         };
 
         var stream_dec: tokenizer.StreamDecoder = .{};
-        var delta_buf: std.ArrayListUnmanaged(u8) = .empty;
+        var delta_buf: std.ArrayList(u8) = .empty;
         defer delta_buf.deinit(self.gpa);
         var stop_matcher = StopMatcher.init(opts.stop_sequences);
         defer stop_matcher.deinit(self.gpa);
@@ -1345,7 +1345,7 @@ pub const Qwen4Session = struct {
         sampling: sampler.Params,
         in_thinking: *bool,
         stream_dec: *tokenizer.StreamDecoder,
-        delta_buf: *std.ArrayListUnmanaged(u8),
+        delta_buf: *std.ArrayList(u8),
         stop_matcher: *StopMatcher,
         sink: ?DeltaSink,
         stats: *GenerateStats,
@@ -1396,7 +1396,7 @@ pub const Qwen4Session = struct {
         id: u32,
         in_thinking: *bool,
         stream_dec: *tokenizer.StreamDecoder,
-        delta_buf: *std.ArrayListUnmanaged(u8),
+        delta_buf: *std.ArrayList(u8),
         stop_matcher: *StopMatcher,
         sink: ?DeltaSink,
     ) Error!bool {
@@ -1426,7 +1426,7 @@ fn flushDecoder(
     stream_dec: *tokenizer.StreamDecoder,
     in_thinking: bool,
     gpa: Allocator,
-    delta_buf: *std.ArrayListUnmanaged(u8),
+    delta_buf: *std.ArrayList(u8),
     stop_matcher: *StopMatcher,
     sink: ?DeltaSink,
 ) Error!bool {
@@ -1440,7 +1440,7 @@ fn flushAll(
     stream_dec: *tokenizer.StreamDecoder,
     in_thinking: bool,
     gpa: Allocator,
-    delta_buf: *std.ArrayListUnmanaged(u8),
+    delta_buf: *std.ArrayList(u8),
     stop_matcher: *StopMatcher,
     sink: ?DeltaSink,
 ) Error!void {
@@ -1647,8 +1647,8 @@ test "NgramIndex O(1) lookup matches recent 4-gram and prefers 5-gram" {
 test "StopMatcher streams immediately, buffers partial prefix, and cuts cleanly on cross-chunk match" {
     const gpa = std.testing.allocator;
     const SinkCtx = struct {
-        content: std.ArrayListUnmanaged(u8) = .empty,
-        reasoning: std.ArrayListUnmanaged(u8) = .empty,
+        content: std.ArrayList(u8) = .empty,
+        reasoning: std.ArrayList(u8) = .empty,
         fn emit(ctx: *anyopaque, kind: DeltaKind, text: []const u8) Error!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             switch (kind) {
@@ -1690,7 +1690,7 @@ test "StopMatcher streams immediately, buffers partial prefix, and cuts cleanly 
 test "StopMatcher flushes trailing partial prefix on EOS without match" {
     const gpa = std.testing.allocator;
     const SinkCtx = struct {
-        buf: std.ArrayListUnmanaged(u8) = .empty,
+        buf: std.ArrayList(u8) = .empty,
         fn emit(ctx: *anyopaque, _: DeltaKind, text: []const u8) Error!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             try self.buf.appendSlice(gpa, text);

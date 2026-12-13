@@ -195,7 +195,7 @@ pub const DiskCache = struct {
     flush_cond: std.Io.Condition = .init,
     stopping: bool = false,
     writing: bool = false,
-    queue: std.ArrayListUnmanaged(WriteJob) = .empty,
+    queue: std.ArrayList(WriteJob) = .empty,
 
     index: std.AutoHashMapUnmanaged(u64, BlockMeta) = .empty,
     tick: u64 = 0,
@@ -644,7 +644,7 @@ pub const DiskCache = struct {
         try self.scanDir(.block, self.blocks_dir);
         try self.scanDir(.snap, self.snaps_dir);
         // Remove orphaned snapshots that have no backing block.
-        var orphan_snaps: std.ArrayListUnmanaged(u64) = .empty;
+        var orphan_snaps: std.ArrayList(u64) = .empty;
         defer orphan_snaps.deinit(self.gpa);
         var it = self.index.iterator();
         while (it.next()) |entry| {
@@ -809,7 +809,7 @@ pub const DiskCache = struct {
     }
 
     fn formatFilename(buf: []u8, seg_hash: u64, ext: []const u8) []const u8 {
-        return std.fmt.bufPrint(buf, "{x:0>16}{s}", .{ seg_hash, ext }) catch unreachable;
+        return std.mem.print(buf, "{x:0>16}{s}", .{ seg_hash, ext }) catch unreachable;
     }
 };
 
@@ -908,8 +908,8 @@ test "DiskCache Merkle CoW persistence across restart, namespace eviction, and c
     // 5. Corruption detection: flip 1 byte in ha1's block on disk -> readBlock returns CorruptOrMissing.
     {
         var name_buf: [32]u8 = undefined;
-        const fname = std.fmt.bufPrint(&name_buf, "{x:0>16}.nkv", .{ha1}) catch unreachable;
-        const full = try std.fs.path.join(gpa, &.{ dir_path, "blocks", fname });
+        const fname = std.mem.print(&name_buf, "{x:0>16}.nkv", .{ha1}) catch unreachable;
+        const full = try std.Io.Dir.path.join(gpa, &.{ dir_path, "blocks", fname });
         defer gpa.free(full);
         const f = try std.Io.Dir.cwd().openFile(io, full, .{ .mode = .read_write });
         var one = [_]u8{0xFF};

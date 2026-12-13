@@ -94,7 +94,7 @@ pub fn decode(gpa: Allocator, bytes: []const u8) Error!RgbImage {
 pub fn decodeDataUri(gpa: Allocator, uri: []const u8) Error!RgbImage {
     var payload = std.mem.trim(u8, uri, " \t\r\n");
     if (std.mem.startsWith(u8, payload, "data:")) {
-        const comma = std.mem.indexOfScalar(u8, payload, ',') orelse return error.InvalidBase64;
+        const comma = std.mem.findScalar(u8, payload, ',') orelse return error.InvalidBase64;
         payload = payload[comma + 1 ..];
     }
     // Strip optional whitespace/newlines inside base64 strings.

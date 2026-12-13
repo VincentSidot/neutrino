@@ -22,7 +22,7 @@ const io = testing.io;
 
 const TextCapture = struct {
     gpa: std.mem.Allocator,
-    buf: std.ArrayListUnmanaged(u8) = .empty,
+    buf: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *TextCapture) void {
         self.buf.deinit(self.gpa);
@@ -55,7 +55,7 @@ test "qwen4 hybrid prefix cache: bit-exactness and multi-turn TTFT speedup" {
     // Build a realistic 4096-token shared document prefix from docs/STATE.md.
     const file = try std.Io.Dir.cwd().openFile(io, "docs/STATE.md", .{});
     defer file.close(io);
-    var raw_doc: std.ArrayListUnmanaged(u8) = .empty;
+    var raw_doc: std.ArrayList(u8) = .empty;
     defer raw_doc.deinit(gpa);
     var rbuf: [65536]u8 = undefined;
     while (true) {
@@ -256,6 +256,6 @@ test "qwen4 hybrid prefix cache: bit-exactness and multi-turn TTFT speedup" {
                 std.mem.trim(u8, niah_cap.buf.items, " \r\n\t"),
             },
         );
-        try testing.expect(std.mem.indexOf(u8, niah_cap.buf.items, needle_key) != null);
+        try testing.expect(std.mem.find(u8, niah_cap.buf.items, needle_key) != null);
     }
 }

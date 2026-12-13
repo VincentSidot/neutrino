@@ -93,7 +93,7 @@ const Node = struct {
     edge: []u32 = &.{},
     /// Cumulative token count from root to this node.
     total_len: usize = 0,
-    children: std.ArrayListUnmanaged(usize) = .empty,
+    children: std.ArrayList(usize) = .empty,
     checkpoint: ?Checkpoint = null,
     last_used: u64 = 0,
 
@@ -110,7 +110,7 @@ const Node = struct {
 /// Exact token-ID radix tree holding host-RAM hybrid checkpoints.
 pub const PrefixCache = struct {
     gpa: Allocator,
-    nodes: std.ArrayListUnmanaged(Node) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
     /// Maximum host-RAM bytes retained across all checkpoints.
     max_bytes: usize,
     /// Current host-RAM bytes held by all live checkpoints.
@@ -177,7 +177,7 @@ pub const PrefixCache = struct {
     /// Collects the ordered chain of checkpoints `[oldest_ancestor .. node_id]`
     /// whose delta `layers` cover `[0 .. node.total_len)` contiguously.
     pub fn collectDeltaChain(self: *const PrefixCache, gpa: Allocator, node_id: usize) Error![]const *const Checkpoint {
-        var chain: std.ArrayListUnmanaged(*const Checkpoint) = .empty;
+        var chain: std.ArrayList(*const Checkpoint) = .empty;
         errdefer chain.deinit(gpa);
 
         var cur_opt: ?usize = node_id;

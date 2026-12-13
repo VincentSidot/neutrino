@@ -54,13 +54,6 @@ inline fn warpMax(val: f32) f32 {
     return acc;
 }
 
-inline fn f32ToBf16(x: f32) u16 {
-    return asm volatile ("cvt.rn.bf16.f32 %[out], %[in];"
-        : [out] "=h" (-> u16),
-        : [in] "f" (x),
-    );
-}
-
 inline fn fastExp(x: f32) f32 {
     const log2e: f32 = 1.4426950408889634;
     return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"

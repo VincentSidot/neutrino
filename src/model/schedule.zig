@@ -212,15 +212,21 @@ test "flatten: ranges, loops, state slots, reference slots" {
 
 test "check rejects aliased register read after clobber by another alias_group (#49)" {
     const writer_a = struct {
+        /// Test block kind identifier.
         pub const kind = "writer_a";
+        /// Registers written by `writer_a`.
         pub const writes: []const []const u8 = &.{"scratch_a"};
     };
     const writer_b = struct {
+        /// Test block kind identifier.
         pub const kind = "writer_b";
+        /// Registers written by `writer_b`.
         pub const writes: []const []const u8 = &.{"scratch_b"};
     };
     const reader_a = struct {
+        /// Test block kind identifier.
         pub const kind = "reader_a";
+        /// Registers read by `reader_a`.
         pub const reads: []const []const u8 = &.{"scratch_a"};
     };
 

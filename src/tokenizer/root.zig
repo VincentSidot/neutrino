@@ -233,7 +233,7 @@ pub const Tokenizer = struct {
         var bpe_to_id: std.StringHashMapUnmanaged(u32) = .{};
         try bpe_to_id.ensureTotalCapacity(a, @intCast(tokens.len));
 
-        var specials_list: std.ArrayListUnmanaged(SpecialToken) = .empty;
+        var specials_list: std.ArrayList(SpecialToken) = .empty;
         var im_start_id: ?u32 = null;
         var im_end_id: ?u32 = null;
         var think_start_id: ?u32 = null;
@@ -400,7 +400,7 @@ pub const Tokenizer = struct {
 
     /// Decodes a slice of token IDs into a newly allocated UTF-8 byte buffer.
     pub fn decode(self: *const Tokenizer, gpa: Allocator, ids: []const u32) Allocator.Error![]u8 {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         for (ids) |id| {
             try out.appendSlice(gpa, self.tokenBytes(id));
@@ -411,7 +411,7 @@ pub const Tokenizer = struct {
     /// Encodes `text` into token IDs, appending them to `out`.
     /// When `allow_special` is true, control tokens (e.g. `<|im_start|>`) are
     /// matched greedily before BPE splitting.
-    pub fn encodeInto(self: *const Tokenizer, gpa: Allocator, text: []const u8, allow_special: bool, out: *std.ArrayListUnmanaged(u32)) Error!void {
+    pub fn encodeInto(self: *const Tokenizer, gpa: Allocator, text: []const u8, allow_special: bool, out: *std.ArrayList(u32)) Error!void {
         if (text.len == 0) return;
         if (!allow_special or self.specials.len == 0) {
             try self.encodePlain(gpa, text, out);
@@ -440,7 +440,7 @@ pub const Tokenizer = struct {
 
     /// Encodes `text` into a newly allocated slice of token IDs.
     pub fn encode(self: *const Tokenizer, gpa: Allocator, text: []const u8, allow_special: bool) Error![]u32 {
-        var out: std.ArrayListUnmanaged(u32) = .empty;
+        var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
         try self.encodeInto(gpa, text, allow_special, &out);
         return out.toOwnedSlice(gpa);
@@ -463,14 +463,14 @@ pub const Tokenizer = struct {
         const im_start = self.im_start_id orelse return error.UnknownToken;
         const im_end = self.im_end_id orelse return error.UnknownToken;
 
-        var out: std.ArrayListUnmanaged(u32) = .empty;
+        var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
 
         if (self.has_reasoning_preamble) {
             // Qwen4 mandatory reasoning-effort system header (+ optional `# Tools` block).
             try out.append(gpa, im_start);
             var preamble_buf: [64]u8 = undefined;
-            const preamble = std.fmt.bufPrint(&preamble_buf, "system\nReasoning effort is set to {s}.", .{opts.reasoning_effort.asStr()}) catch unreachable;
+            const preamble = std.mem.print(&preamble_buf, "system\nReasoning effort is set to {s}.", .{opts.reasoning_effort.asStr()}) catch unreachable;
             try self.encodePlain(gpa, preamble, &out);
             if (opts.tools_block) |tb| {
                 if (tb.len > 0) {
@@ -576,7 +576,7 @@ pub const Tokenizer = struct {
     /// Wraps one plain-encoded tool-call body in the model's native `<tool_call>` /
     /// `</tool_call>` control tokens when present in the GGUF vocab, preserving
     /// anti-injection on all inner bytes (`#62` / `#66`).
-    fn encodeWrappedToolCall(self: *const Tokenizer, gpa: Allocator, body: []const u8, out: *std.ArrayListUnmanaged(u32)) Error!void {
+    fn encodeWrappedToolCall(self: *const Tokenizer, gpa: Allocator, body: []const u8, out: *std.ArrayList(u32)) Error!void {
         if (self.tool_call_start_id) |tc_start| {
             try out.append(gpa, tc_start);
         } else {
@@ -593,7 +593,7 @@ pub const Tokenizer = struct {
     /// Encodes a `# Tools` system section with anti-injection on tool JSON schemas,
     /// while emitting native `<tool_call>` / `</tool_call>` control tokens on the
     /// canonical format-example trailer (`#62` / `#66`).
-    fn encodeToolsBlock(self: *const Tokenizer, gpa: Allocator, tb: []const u8, out: *std.ArrayListUnmanaged(u32)) Error!void {
+    fn encodeToolsBlock(self: *const Tokenizer, gpa: Allocator, tb: []const u8, out: *std.ArrayList(u32)) Error!void {
         const trailer_body = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
         const canonical_trailer = "<tool_call>" ++ trailer_body ++ "</tool_call>";
         if (std.mem.endsWith(u8, tb, canonical_trailer)) {
@@ -612,7 +612,7 @@ pub const Tokenizer = struct {
         const end_hdr = self.llama_end_header_id orelse return error.UnknownToken;
         const eot = self.llama_eot_id orelse self.eos_id;
 
-        var out: std.ArrayListUnmanaged(u32) = .empty;
+        var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
 
         if (self.bos_id) |bos| try out.append(gpa, bos);
@@ -644,7 +644,7 @@ pub const Tokenizer = struct {
         const start_turn = self.gemma_start_turn_id orelse return error.UnknownToken;
         const end_turn = self.gemma_end_turn_id orelse return error.UnknownToken;
 
-        var out: std.ArrayListUnmanaged(u32) = .empty;
+        var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
 
         if (self.bos_id) |bos| try out.append(gpa, bos);
@@ -693,7 +693,7 @@ pub const Tokenizer = struct {
         if (opts.tools_block) |tb| {
             if (tb.len > 0) return error.UnsupportedTools;
         }
-        var out: std.ArrayListUnmanaged(u32) = .empty;
+        var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
 
         if (self.bos_id) |bos| try out.append(gpa, bos);
@@ -786,7 +786,7 @@ pub const Tokenizer = struct {
         return null;
     }
 
-    fn encodePlain(self: *const Tokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayListUnmanaged(u32)) Error!void {
+    fn encodePlain(self: *const Tokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) Error!void {
         var pos: usize = 0;
         while (pos < text.len) {
             const chunk = nextQwenChunk(text[pos..]);
@@ -795,7 +795,7 @@ pub const Tokenizer = struct {
         }
     }
 
-    fn encodeChunk(self: *const Tokenizer, gpa: Allocator, chunk: []const u8, out: *std.ArrayListUnmanaged(u32)) Error!void {
+    fn encodeChunk(self: *const Tokenizer, gpa: Allocator, chunk: []const u8, out: *std.ArrayList(u32)) Error!void {
         if (chunk.len == 0) return;
 
         // Fast path for single-byte chunks (digits, single punctuation, etc.).
@@ -808,7 +808,7 @@ pub const Tokenizer = struct {
         }
 
         // Convert raw bytes to GPT-2 byte-unicode string in a scratch buffer.
-        var encoded_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        var encoded_bytes: std.ArrayList(u8) = .empty;
         defer encoded_bytes.deinit(gpa);
         try encoded_bytes.ensureTotalCapacity(gpa, chunk.len * 2);
 
@@ -853,7 +853,7 @@ pub const Tokenizer = struct {
         }
 
         const buf = encoded_bytes.items;
-        var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+        var key_buf: std.ArrayList(u8) = .empty;
         defer key_buf.deinit(gpa);
 
         // O(n log n) BPE merge using a doubly linked list + min-heap priority queue
@@ -931,7 +931,7 @@ pub const Tokenizer = struct {
         l_len: u32,
         r_start: u32,
         r_len: u32,
-        key_buf: *std.ArrayListUnmanaged(u8),
+        key_buf: *std.ArrayList(u8),
     ) Allocator.Error!?u32 {
         const lhs = buf[l_start..][0..l_len];
         const rhs = buf[r_start..][0..r_len];
@@ -958,7 +958,7 @@ pub const StreamDecoder = struct {
 
     /// Appends `raw` token bytes and writes strictly valid UTF-8 into `out`,
     /// buffering at most 3 trailing bytes of a valid incomplete sequence.
-    pub fn push(self: *StreamDecoder, raw: []const u8, gpa: Allocator, out: *std.ArrayListUnmanaged(u8)) Allocator.Error!void {
+    pub fn push(self: *StreamDecoder, raw: []const u8, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
         if (raw.len == 0) return;
         var i: usize = 0;
         while (i < raw.len) {
@@ -1003,7 +1003,7 @@ pub const StreamDecoder = struct {
 
     /// Flushes any incomplete multi-byte prefix at end-of-stream or control
     /// boundaries (`<think>` / `</think>`) as U+FFFD (`#53`).
-    pub fn flush(self: *StreamDecoder, gpa: Allocator, out: *std.ArrayListUnmanaged(u8)) Allocator.Error!void {
+    pub fn flush(self: *StreamDecoder, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
         if (self.pending_len > 0) {
             try out.appendSlice(gpa, utf8_replacement);
             self.pending_len = 0;
@@ -1044,12 +1044,22 @@ fn lookupU32(header: *const weights.gguf.Header, key: []const u8) ?u32 {
     };
 }
 
+fn decodeUtf8Codepoint(slice: []const u8) ?u21 {
+    return switch (slice.len) {
+        1 => if (slice[0] < 0x80) slice[0] else null,
+        2 => std.unicode.utf8Decode2(slice[0..2].*) catch null,
+        3 => std.unicode.utf8Decode3(slice[0..3].*) catch null,
+        4 => std.unicode.utf8Decode4(slice[0..4].*) catch null,
+        else => null,
+    };
+}
+
 fn decodeGpt2Bytes(a: Allocator, encoded: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     var view = std.unicode.Utf8View.initUnchecked(encoded);
     var iter = view.iterator();
     while (iter.nextCodepointSlice()) |cp_slice| {
-        const cp = std.unicode.utf8Decode(cp_slice) catch {
+        const cp = decodeUtf8Codepoint(cp_slice) orelse {
             try out.appendSlice(a, cp_slice);
             continue;
         };
@@ -1079,7 +1089,7 @@ const Cp = struct { cp: u21, len: usize };
 fn nextCp(s: []const u8, pos: usize) Cp {
     const len = std.unicode.utf8ByteSequenceLength(s[pos]) catch return .{ .cp = s[pos], .len = 1 };
     if (pos + len > s.len) return .{ .cp = s[pos], .len = 1 };
-    const cp = std.unicode.utf8Decode(s[pos .. pos + len]) catch return .{ .cp = s[pos], .len = 1 };
+    const cp = decodeUtf8Codepoint(s[pos .. pos + len]) orelse return .{ .cp = s[pos], .len = 1 };
     return .{ .cp = cp, .len = len };
 }
 
@@ -1242,7 +1252,7 @@ test "qwen4 pre-tokenizer splits digits, contractions, french accents, and space
 test "StreamDecoder buffers incomplete multi-byte UTF-8 across token boundaries" {
     const gpa = std.testing.allocator;
     var dec: StreamDecoder = .{};
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
 
     // "é" is 0xC3 0xA9, split across two tokens.
@@ -1265,7 +1275,7 @@ test "StreamDecoder buffers incomplete multi-byte UTF-8 across token boundaries"
 test "StreamDecoder replaces ill-formed UTF-8 and truncated tails with U+FFFD (#53)" {
     const gpa = std.testing.allocator;
     var dec: StreamDecoder = .{};
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
 
     // 1. Lone lead byte followed by ASCII token -> U+FFFD + ASCII.

@@ -31,8 +31,8 @@ const vram_limit: u64 = 22 << 30;
 
 const CollectSink = struct {
     gpa: std.mem.Allocator,
-    content: std.ArrayListUnmanaged(u8) = .empty,
-    reasoning: std.ArrayListUnmanaged(u8) = .empty,
+    content: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *CollectSink) void {
         self.content.deinit(self.gpa);

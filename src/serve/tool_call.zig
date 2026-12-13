@@ -11,6 +11,7 @@ pub const ToolCall = struct {
     name: []u8,
     arguments: []u8,
 
+    /// Releases owned `id`, `name`, and `arguments` slices.
     pub fn deinit(self: *ToolCall, gpa: Allocator) void {
         gpa.free(self.id);
         gpa.free(self.name);
@@ -30,7 +31,7 @@ const close_tag = "</tool_call>";
 /// Renders the exact Qwen4 `# Tools` system-prompt section from a slice of
 /// OpenAI `tools` JSON values (`[{"type":"function","function":{...}}, ...]`).
 pub fn formatToolsSection(gpa: Allocator, tools: []const std.json.Value) Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     try out.appendSlice(
@@ -57,7 +58,7 @@ pub fn formatToolsSection(gpa: Allocator, tools: []const std.json.Value) Allocat
 /// native control token IDs for the delimiters while keeping untrusted argument
 /// bytes plain-encoded (`#62` / `#66`).
 pub fn formatHistoryToolCallBody(gpa: Allocator, call: HistoryToolCall) Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     try out.appendSlice(gpa, "\n<function=");
@@ -96,7 +97,7 @@ pub fn formatHistoryToolCallBody(gpa: Allocator, call: HistoryToolCall) Allocato
 /// Renders assistant history `tool_calls` into Qwen4's native `<tool_call>` XML
 /// representation so multi-turn agent loops match training format exactly.
 pub fn formatHistoryToolCalls(gpa: Allocator, calls: []const HistoryToolCall) Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     for (calls) |call| {
@@ -203,9 +204,9 @@ fn parseXmlToolCall(
     const end_fn = std.mem.find(u8, rest_all, "</function>") orelse return null;
     var cursor = rest_all[0..end_fn];
 
-    var args_json: std.ArrayListUnmanaged(u8) = .empty;
+    var args_json: std.ArrayList(u8) = .empty;
     defer args_json.deinit(gpa);
-    var seen_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    var seen_names: std.ArrayList([]const u8) = .empty;
     defer seen_names.deinit(gpa);
 
     try args_json.append(gpa, '{');
@@ -255,7 +256,7 @@ fn parseXmlToolCall(
     try args_json.append(gpa, '}');
 
     var id_buf: [32]u8 = undefined;
-    const id_str = std.fmt.bufPrint(&id_buf, "call_{d}", .{call_seq}) catch unreachable;
+    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch unreachable;
     const id_owned = try gpa.dupe(u8, id_str);
     errdefer gpa.free(id_owned);
     const name_owned = try gpa.dupe(u8, fn_name);
@@ -290,7 +291,7 @@ fn parseJsonToolCall(gpa: Allocator, body: []const u8, call_seq: u32) Allocator.
     errdefer gpa.free(args_owned);
 
     var id_buf: [32]u8 = undefined;
-    const id_str = std.fmt.bufPrint(&id_buf, "call_{d}", .{call_seq}) catch unreachable;
+    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch unreachable;
     const id_owned = try gpa.dupe(u8, id_str);
     errdefer gpa.free(id_owned);
     const name_owned = try gpa.dupe(u8, name_val.string);
@@ -300,7 +301,7 @@ fn parseJsonToolCall(gpa: Allocator, body: []const u8, call_seq: u32) Allocator.
 
 /// Writes `val` as a raw JSON literal if it is a valid JSON object/array/boolean/null/number,
 /// otherwise JSON-escapes it as a string.
-fn appendSmartJsonValue(gpa: Allocator, out: *std.ArrayListUnmanaged(u8), val: []const u8) Allocator.Error!void {
+fn appendSmartJsonValue(gpa: Allocator, out: *std.ArrayList(u8), val: []const u8) Allocator.Error!void {
     const trimmed = std.mem.trim(u8, val, " \t\r\n");
     if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[' or
         std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "false") or
@@ -327,7 +328,7 @@ fn isJsonNumber(s: []const u8) bool {
     return true;
 }
 
-fn appendJsonString(gpa: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) Allocator.Error!void {
+fn appendJsonString(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
     try out.append(gpa, '"');
     for (s) |c| {
         switch (c) {
@@ -341,7 +342,7 @@ fn appendJsonString(gpa: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const
             else => {
                 if (c < 0x20) {
                     var buf: [6]u8 = undefined;
-                    const esc = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
+                    const esc = std.mem.print(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
                     try out.appendSlice(gpa, esc);
                 } else {
                     try out.append(gpa, c);
@@ -359,10 +360,11 @@ pub const StreamParser = struct {
     enabled: bool,
     tools: ?[]const std.json.Value = null,
     in_tool: bool = false,
-    buf: std.ArrayListUnmanaged(u8) = .empty,
+    buf: std.ArrayList(u8) = .empty,
     next_id: u32 = 1,
     call_count: u32 = 0,
 
+    /// Initializes a streaming parser without tool schemas.
     pub fn init(gpa: Allocator, enabled: bool) StreamParser {
         return .{ .gpa = gpa, .enabled = enabled };
     }
@@ -373,6 +375,7 @@ pub const StreamParser = struct {
         return .{ .gpa = gpa, .enabled = enabled, .tools = tools };
     }
 
+    /// Releases the internal streaming accumulation buffer.
     pub fn deinit(self: *StreamParser) void {
         self.buf.deinit(self.gpa);
     }
@@ -505,8 +508,8 @@ test "parseJsonToolCall parses JSON fallback format" {
 test "StreamParser splits text and fragmented tool_call chunks cleanly" {
     const gpa = std.testing.allocator;
     const Sink = struct {
-        text: std.ArrayListUnmanaged(u8) = .empty,
-        calls: std.ArrayListUnmanaged(ToolCall) = .empty,
+        text: std.ArrayList(u8) = .empty,
+        calls: std.ArrayList(ToolCall) = .empty,
         gpa: Allocator,
 
         fn onText(self: *@This(), s: []const u8) anyerror!void {
@@ -547,8 +550,8 @@ test "StreamParser splits text and fragmented tool_call chunks cleanly" {
 test "StreamParser emits truncated and unparsable tool calls as text (#62, #66)" {
     const gpa = std.testing.allocator;
     const Sink = struct {
-        text: std.ArrayListUnmanaged(u8) = .empty,
-        calls: std.ArrayListUnmanaged(ToolCall) = .empty,
+        text: std.ArrayList(u8) = .empty,
+        calls: std.ArrayList(ToolCall) = .empty,
         gpa: Allocator,
 
         fn onText(self: *@This(), s: []const u8) anyerror!void {

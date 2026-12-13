@@ -324,19 +324,32 @@ pub fn Pool(comptime Spec: type) type {
 
         /// True when compiled with `-Delastic-vram=true` for `Spec.main_model`.
         pub const enabled: bool = main_layout.elastic_placements.len > 0;
+        /// Number of backbone MoE layers.
         pub const n_layers: usize = nl;
+        /// Number of routed experts per layer.
         pub const n_experts: usize = ne;
+        /// Active experts routed per token.
         pub const top_k: usize = tk;
+        /// Total routed experts across all layers (`n_layers * n_experts`).
         pub const total_experts: usize = tot_exp;
+        /// Experts grouped into one elastic VRAM slab.
         pub const slab_experts: usize = slab_exp;
+        /// Maximum number of VRAM slabs required for 100 % residency.
         pub const max_slabs: usize = max_sl;
+        /// Byte size of one expert's gate projection matrix.
         pub const gate_expert_bytes: usize = gate_b;
+        /// Byte size of one expert's up projection matrix.
         pub const up_expert_bytes: usize = up_b;
+        /// Byte size of one expert's down projection matrix.
         pub const down_expert_bytes: usize = down_b;
+        /// Total bytes per routed expert slot (`gate + up + down`).
         pub const slot_bytes: usize = slot_b;
+        /// Byte size of one VRAM slab (`slab_experts * slot_bytes`).
         pub const slab_bytes: usize = slab_b;
+        /// Total pinned host-RAM mirror size covering all routed experts.
         pub const host_mirror_bytes: usize = mirror_b;
 
+        /// Cache tracker specialized to this model's `(n_layers, n_experts)`.
         pub const Tracker = CacheTrackerFor(nl, ne);
 
         gpa: Allocator,
@@ -357,7 +370,7 @@ pub fn Pool(comptime Spec: type) type {
         /// Map `packed VRAM slot_id -> expert_key` (`invalid_slot` = free slot).
         slot_owner: []u32,
         /// Stack of currently free VRAM `slot_id`s (from newly grown slabs).
-        free_slots: std.ArrayListUnmanaged(u32) = .empty,
+        free_slots: std.ArrayList(u32) = .empty,
 
         /// Host mirror of the `[n_layers][3][n_experts]u64` device pointer tables inside `gpu.weights`.
         host_ptrs: *[nl][3][ne]u64,
@@ -874,17 +887,29 @@ pub const ElasticExpertPool: type = Pool(spec_mod.default);
 pub const CacheTracker: type = ElasticExpertPool.Tracker;
 /// True when the default model is compiled with `-Delastic-vram=true`.
 pub const enabled: bool = ElasticExpertPool.enabled;
+/// Number of MoE layers in the default model.
 pub const n_layers: usize = ElasticExpertPool.n_layers;
+/// Number of routed experts per layer in the default model.
 pub const n_experts: usize = ElasticExpertPool.n_experts;
+/// Active routed experts per token in the default model.
 pub const top_k: usize = ElasticExpertPool.top_k;
+/// Total routed experts across all layers in the default model.
 pub const total_experts: usize = ElasticExpertPool.total_experts;
+/// Experts per elastic VRAM slab in the default model.
 pub const slab_experts: usize = ElasticExpertPool.slab_experts;
+/// Maximum elastic VRAM slabs for 100 % residency in the default model.
 pub const max_slabs: usize = ElasticExpertPool.max_slabs;
+/// Byte size of one expert's gate matrix in the default model.
 pub const gate_expert_bytes: usize = ElasticExpertPool.gate_expert_bytes;
+/// Byte size of one expert's up matrix in the default model.
 pub const up_expert_bytes: usize = ElasticExpertPool.up_expert_bytes;
+/// Byte size of one expert's down matrix in the default model.
 pub const down_expert_bytes: usize = ElasticExpertPool.down_expert_bytes;
+/// Total bytes per routed expert slot in the default model.
 pub const slot_bytes: usize = ElasticExpertPool.slot_bytes;
+/// Byte size of one VRAM slab in the default model.
 pub const slab_bytes: usize = ElasticExpertPool.slab_bytes;
+/// Total pinned host-RAM mirror bytes for the default model.
 pub const host_mirror_bytes: usize = ElasticExpertPool.host_mirror_bytes;
 
 const ParsedElastic = struct { layer: usize, kind: MatrixKind };

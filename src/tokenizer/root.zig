@@ -42,12 +42,12 @@ pub const ReasoningEffort = enum {
         };
     }
 
-    /// Parses an OpenAI / Qwen4 `reasoning_effort` string.
+    /// Parses an OpenAI / Qwen4 / llama.cpp `reasoning_effort` string.
     pub fn parse(s: []const u8) ?ReasoningEffort {
         if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "none")) return .off;
         if (std.mem.eql(u8, s, "low")) return .low;
         if (std.mem.eql(u8, s, "medium") or std.mem.eql(u8, s, "high")) return .high;
-        if (std.mem.eql(u8, s, "xhigh")) return .xhigh;
+        if (std.mem.eql(u8, s, "xhigh") or std.mem.eql(u8, s, "max")) return .xhigh;
         return null;
     }
 };

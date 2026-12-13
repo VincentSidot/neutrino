@@ -40,6 +40,12 @@ pub const MessageJson = struct {
     name: ?[]const u8 = null,
 };
 
+/// Optional llama.cpp / vLLM / SGLang `chat_template_kwargs` thinking controls.
+pub const ChatTemplateKwargsJson = struct {
+    enable_thinking: ?bool = null,
+    reasoning_effort: ?[]const u8 = null,
+};
+
 /// Parsed OpenAI `/v1/chat/completions` request payload.
 pub const ChatRequest = struct {
     model: ?[]const u8 = null,
@@ -54,6 +60,8 @@ pub const ChatRequest = struct {
     stream: ?bool = null,
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
+    chat_template_kwargs: ?ChatTemplateKwargsJson = null,
+    thinking_budget_tokens: ?i64 = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
     /// Optional persistent session ID (`#28`) to continue from (delta tokens only).
@@ -108,6 +116,8 @@ pub const CreateSessionRequest = struct {
     tools: ?[]const std.json.Value = null,
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
+    chat_template_kwargs: ?ChatTemplateKwargsJson = null,
+    thinking_budget_tokens: ?i64 = null,
 };
 
 /// Parsed `POST /v1/sessions/merge` payload (Longest-Branch CoW + Exact Delta Replay).
@@ -166,13 +176,35 @@ pub fn extractStopSequences(val: ?std.json.Value, out: *[max_stop_sequences][]co
     return out[0..count];
 }
 
-/// Resolves request reasoning effort from `reasoning_effort`, `enable_thinking`, or server default.
+/// Resolves request reasoning effort from OpenAI top-level `reasoning_effort` /
+/// `enable_thinking`, llama.cpp/vLLM `chat_template_kwargs`, `thinking_budget_tokens`,
+/// or the server default.
 pub fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.ReasoningEffort) tokenizer.ReasoningEffort {
     if (req.reasoning_effort) |raw| {
         if (tokenizer.ReasoningEffort.parse(raw)) |parsed| return parsed;
     }
     if (req.enable_thinking) |enable| {
-        return if (enable) .low else .off;
+        if (!enable) return .off;
+        if (req.chat_template_kwargs) |kw| {
+            if (kw.reasoning_effort) |raw| {
+                if (tokenizer.ReasoningEffort.parse(raw)) |parsed| return parsed;
+            }
+        }
+        return .low;
+    }
+    if (req.chat_template_kwargs) |kw| {
+        if (kw.enable_thinking) |enable| {
+            if (!enable) return .off;
+        }
+        if (kw.reasoning_effort) |raw| {
+            if (tokenizer.ReasoningEffort.parse(raw)) |parsed| return parsed;
+        }
+        if (kw.enable_thinking) |enable| {
+            if (enable) return .low;
+        }
+    }
+    if (req.thinking_budget_tokens) |budget| {
+        if (budget == 0) return .off;
     }
     return default_effort;
 }
@@ -670,6 +702,38 @@ test "ChatRequest parses OpenAI payload with unknown fields" {
     try std.testing.expectEqual(@as(u32, 64), parsed.value.max_tokens.?);
     try std.testing.expectEqual(true, parsed.value.stream.?);
     try std.testing.expectEqual(tokenizer.ReasoningEffort.low, resolveReasoningEffort(parsed.value, .off));
+}
+
+test "resolveReasoningEffort honors llama.cpp chat_template_kwargs and thinking_budget_tokens" {
+    const gpa = std.testing.allocator;
+
+    const off_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}
+    ;
+    const off_p = try std.json.parseFromSlice(ChatRequest, gpa, off_raw, .{ .ignore_unknown_fields = true });
+    defer off_p.deinit();
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.off, resolveReasoningEffort(off_p.value, .high));
+
+    const med_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"medium"},"thinking_budget_tokens":128}
+    ;
+    const med_p = try std.json.parseFromSlice(ChatRequest, gpa, med_raw, .{ .ignore_unknown_fields = true });
+    defer med_p.deinit();
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.high, resolveReasoningEffort(med_p.value, .off));
+
+    const max_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"max"}}
+    ;
+    const max_p = try std.json.parseFromSlice(ChatRequest, gpa, max_raw, .{ .ignore_unknown_fields = true });
+    defer max_p.deinit();
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.xhigh, resolveReasoningEffort(max_p.value, .off));
+
+    const zero_budget_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"thinking_budget_tokens":0}
+    ;
+    const zb_p = try std.json.parseFromSlice(ChatRequest, gpa, zero_budget_raw, .{ .ignore_unknown_fields = true });
+    defer zb_p.deinit();
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.off, resolveReasoningEffort(zb_p.value, .high));
 }
 
 test "extractStopSequences handles string, array, empty, and null" {

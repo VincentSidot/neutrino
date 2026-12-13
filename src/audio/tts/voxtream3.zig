@@ -145,6 +145,12 @@ pub const SynthesizeOptions = struct {
     mog_cfg_gamma: f32 = 2.0,
     /// PRNG seed for reproducible stochastic sampling.
     seed: u64 = 42,
+    /// Silent opening frames tolerated before abandoning a draw and redrawing (`0` disables retry).
+    start_retry_frames: u32 = 0,
+    /// Total draws attempted when opening on silence before keeping the last draw.
+    start_retry_attempts: u32 = 1,
+    /// Leading silent frames preserved immediately ahead of speech onset (`generator.json`: `1`).
+    start_lead_in_frames: u32 = 1,
     /// Optional pre-encoded phoneme rows `[2][L][7]` (cond + uncond, including prompt+EOS) for exact parity tests.
     override_phone_tokens: ?[]const i32 = null,
     override_phone_len: u32 = 0,
@@ -382,6 +388,7 @@ pub const Voxtream3Tts = struct {
     fn_gated_act: cuda.Function,
 
     mu: std.Io.Mutex = .init,
+    next_seed: std.atomic.Value(u64) = .init(42),
     cuda_ctx: ?cuda.Context = null,
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
     keep_warm_in_vram: bool = true,
@@ -647,7 +654,13 @@ pub const Voxtream3Tts = struct {
         cancel_flag: *const std.atomic.Value(bool),
     ) audio.BackendError!void {
         const self: *Voxtream3Tts = @ptrCast(@alignCast(raw_ctx));
-        self.synthesizeWithOptions(gpa, req, sink, cancel_flag, .{}) catch |err| switch (err) {
+        const seed = self.next_seed.fetchAdd(1, .monotonic);
+        self.synthesizeWithOptions(gpa, req, sink, cancel_flag, .{
+            .seed = seed,
+            .start_retry_frames = 12,
+            .start_retry_attempts = 3,
+            .start_lead_in_frames = 1,
+        }) catch |err| switch (err) {
             error.Aborted => return error.Aborted,
             error.MissingVoicePrompt => return error.UnsupportedVoice,
             error.OutOfMemory => return error.OutOfMemory,
@@ -717,76 +730,11 @@ pub const Voxtream3Tts = struct {
         const phone_seq_len: u32 = phone_total_len - 1;
         const max_phone_idx: u32 = phone_total_len - 1;
 
-        // 2. Embed phoneme rows + language embedding on CPU and run 6L `phone_former` on GPU.
+        // 2. Reuse or rebuild cached voice audio-input embeddings & speaker projection FIRST
+        // so voice changes invalidate KV prefix caches BEFORE `runPhoneFormer` saves new ones.
         const lang_id_cond: u32 = self.manifest.languageId(req.language orelse "fr");
         const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
         const lang_key: u32 = lang_id_cond;
-        const can_cache_prefix = (opts.override_phone_tokens == null) and (prompt_len > 31);
-        const prefix_len: u32 = if (can_cache_prefix) prompt_len - 31 else 0;
-        const phone_prefix_hit = can_cache_prefix and
-            self.cached_prompt_voice_ptr == voice_key and
-            self.cached_prompt_lang_id == lang_key and
-            self.cached_prefix_len == prefix_len and
-            self.gpu_phone_prefix_k != null and self.gpu_phone_prefix_v != null;
-        const phone_start: u32 = if (phone_prefix_hit) prefix_len else 0;
-        const phone_run_len: u32 = phone_total_len - phone_start;
-
-        const phone_in_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_run_len) * d_model);
-        defer gpa.free(phone_in_host);
-        @memset(phone_in_host, 0.0);
-
-        for (0..2) |b| {
-            const lang_id: u32 = if (b == 0) lang_id_cond else 0;
-            for (0..phone_run_len) |ti| {
-                const t = phone_start + ti;
-                const dst = phone_in_host[(b * phone_run_len + ti) * d_model ..][0..d_model];
-                var row: phonemizer.PhoneRow = undefined;
-                if (opts.override_phone_tokens) |ov| {
-                    const base = (b * phone_total_len + t) * phonemizer.num_streams;
-                    for (0..phonemizer.num_streams) |s| row[s] = @intCast(ov[base + s]);
-                } else {
-                    if (b == 0 or t < prompt_len) {
-                        row = owned_rows.items[t];
-                    } else {
-                        row = .{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
-                    }
-                }
-                addBf16Row(dst, cpu_host, self.cpu_refs.phone_emb, row[0], d_model);
-                for (0..6) |attr_idx| {
-                    const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
-                    addBf16Row(dst, cpu_host, self.cpu_refs.phone_attr_emb, attr_tok, d_model);
-                }
-                addBf16Row(dst, cpu_host, self.cpu_refs.lang_emb, lang_id, d_model);
-            }
-        }
-
-        const phone_emb_tail = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_run_len) * d_model);
-        defer gpa.free(phone_emb_tail);
-        try self.runPhoneFormer(
-            wl,
-            phone_in_host,
-            phone_total_len,
-            phone_start,
-            if (can_cache_prefix and !phone_prefix_hit) prefix_len else 0,
-            phone_emb_tail,
-        );
-
-        const phone_emb_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
-        defer gpa.free(phone_emb_host);
-        for (0..2) |b| {
-            const dst = phone_emb_host[(b * phone_total_len + phone_start) * d_model ..][0 .. phone_run_len * d_model];
-            const src = phone_emb_tail[(b * phone_run_len) * d_model ..][0 .. phone_run_len * d_model];
-            @memcpy(dst, src);
-        }
-
-        if (opts.trace) |tr| {
-            if (tr.phone_emb) |dst| {
-                const n = @min(dst.len, phone_emb_host.len);
-                @memcpy(dst[0..n], phone_emb_host[0..n]);
-            }
-        }
-
-        // 3. Reuse or build cached voice audio-input embeddings & speaker projection.
         if (self.cached_prompt_voice_ptr != voice_key or self.cached_prompt_audio_host == null or self.cached_prompt_len != prompt_len) {
             if (self.cached_prompt_audio_host) |old| self.gpa.free(old);
             self.cached_prompt_audio_host = null;
@@ -890,6 +838,72 @@ pub const Voxtream3Tts = struct {
         const spk_proj_host = self.cached_spk_proj_host;
         const prompt_audio_only = self.cached_prompt_audio_host.?;
 
+        // 3. Embed phoneme rows + language embedding on CPU and run 6L `phone_former` on GPU.
+        const can_cache_prefix = (opts.override_phone_tokens == null) and (prompt_len > 31);
+        const prefix_len: u32 = if (can_cache_prefix) prompt_len - 31 else 0;
+        const phone_prefix_hit = can_cache_prefix and
+            self.cached_prompt_voice_ptr == voice_key and
+            self.cached_prompt_lang_id == lang_key and
+            self.cached_prefix_len == prefix_len and
+            self.gpu_phone_prefix_k != null and self.gpu_phone_prefix_v != null;
+        const phone_start: u32 = if (phone_prefix_hit) prefix_len else 0;
+        const phone_run_len: u32 = phone_total_len - phone_start;
+
+        const phone_in_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_run_len) * d_model);
+        defer gpa.free(phone_in_host);
+        @memset(phone_in_host, 0.0);
+
+        for (0..2) |b| {
+            const lang_id: u32 = if (b == 0) lang_id_cond else 0;
+            for (0..phone_run_len) |ti| {
+                const t = phone_start + ti;
+                const dst = phone_in_host[(b * phone_run_len + ti) * d_model ..][0..d_model];
+                var row: phonemizer.PhoneRow = undefined;
+                if (opts.override_phone_tokens) |ov| {
+                    const base = (b * phone_total_len + t) * phonemizer.num_streams;
+                    for (0..phonemizer.num_streams) |s| row[s] = @intCast(ov[base + s]);
+                } else {
+                    if (b == 0 or t < prompt_len) {
+                        row = owned_rows.items[t];
+                    } else {
+                        row = .{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
+                    }
+                }
+                addBf16Row(dst, cpu_host, self.cpu_refs.phone_emb, row[0], d_model);
+                for (0..6) |attr_idx| {
+                    const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
+                    addBf16Row(dst, cpu_host, self.cpu_refs.phone_attr_emb, attr_tok, d_model);
+                }
+                addBf16Row(dst, cpu_host, self.cpu_refs.lang_emb, lang_id, d_model);
+            }
+        }
+
+        const phone_emb_tail = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_run_len) * d_model);
+        defer gpa.free(phone_emb_tail);
+        try self.runPhoneFormer(
+            wl,
+            phone_in_host,
+            phone_total_len,
+            phone_start,
+            if (can_cache_prefix and !phone_prefix_hit) prefix_len else 0,
+            phone_emb_tail,
+        );
+
+        const phone_emb_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
+        defer gpa.free(phone_emb_host);
+        for (0..2) |b| {
+            const dst = phone_emb_host[(b * phone_total_len + phone_start) * d_model ..][0 .. phone_run_len * d_model];
+            const src = phone_emb_tail[(b * phone_run_len) * d_model ..][0 .. phone_run_len * d_model];
+            @memcpy(dst, src);
+        }
+
+        if (opts.trace) |tr| {
+            if (tr.phone_emb) |dst| {
+                const n = @min(dst.len, phone_emb_host.len);
+                @memcpy(dst[0..n], phone_emb_host[0..n]);
+            }
+        }
+
         // 4. Assemble prompt input (either full `prompt_len` on miss or only tail `31` frames on exact KV prefix hit!).
         const prefix_hit = can_cache_prefix and
             self.cached_prompt_lang_id == lang_key and
@@ -910,27 +924,13 @@ pub const Voxtream3Tts = struct {
             }
         }
 
-        if (prefix_hit) {
-            try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len);
-        }
-
-        // Reset Mimi streaming state before frame loop.
-        try self.mimi.resetStreaming();
-
-        var prng = std.Random.DefaultPrng.init(opts.seed);
-        const rng = prng.random();
-
+        const retry_budget: u32 = if (!opts.greedy and opts.trace == null) opts.start_retry_frames else 0;
+        const total_attempts: u32 = if (retry_budget > 0 and opts.start_retry_attempts > 1) opts.start_retry_attempts else 1;
+        const lead_in_keep: usize = @intCast(opts.start_lead_in_frames);
         const max_steps: u32 = if (opts.max_steps > 0) opts.max_steps else 3750;
-        var kv_pos: u32 = 0;
-        var phone_emb_max_idx: u32 = prompt_len - 1;
-        var phone_idx_pair: [2]u32 = .{ prompt_len - 1, prompt_len - 1 };
-        var eos_idx: u32 = max_steps;
-        var prev_sem_code: u32 = 0;
-        var speech_onset_idx: ?u32 = null;
-        var last_frame_tokens: [4]u32 = .{ 0, 0, 0, 0 };
-        var last_latent_input: [d_model]f32 = @splat(0.0);
 
-        // Pointer repeat counter for `frame_repeat_counter=25` and `final_phone_hold_frames=4`.
+        var opening_buf: std.ArrayList([mimi_mod.frame_samples]f32) = .empty;
+        defer opening_buf.deinit(gpa);
         var state_counter: std.AutoHashMapUnmanaged(u64, u32) = .empty;
         defer state_counter.deinit(gpa);
 
@@ -939,143 +939,225 @@ pub const Voxtream3Tts = struct {
         var step_in_host: [2 * d_model]f32 = undefined;
         var pcm_buf: [mimi_mod.frame_samples]f32 = undefined;
 
-        var step: u32 = 0;
-        while (step < max_steps) : (step += 1) {
-            if (cancel_flag.load(.acquire)) return error.Aborted;
+        var attempt: u32 = 0;
+        while (attempt < total_attempts) : (attempt += 1) {
+            const is_last_attempt = (attempt + 1 == total_attempts);
+            const active_retry_budget: u32 = if (retry_budget > 0 and !is_last_attempt) retry_budget else 0;
 
-            // Prompt attention bias applies after 50 s (`625` frames) per `generator.json`.
-            const p_bias: f32 = if (step >= 625) 1.0 else 0.0;
+            // On retry attempts, restore cached prefix KV (now populated from attempt 0!).
+            const cur_prefix_hit = prefix_hit or (attempt > 0 and can_cache_prefix and self.gpu_prefix_k != null and self.gpu_prefix_v != null);
+            if (cur_prefix_hit) {
+                try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len);
+            }
 
-            if (step == 0) {
-                try self.runTempFormer(wl, temp_in_prefill, prefill_len, prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
-                if (can_cache_prefix and !prefix_hit) {
-                    try self.savePrefixKv(wl, prefix_len, lang_key);
-                }
-                kv_pos = prompt_len;
-            } else {
-                // Assemble single decode input frame `[2, d_model]`.
-                @memset(&step_in_host, 0.0);
-                for (0..2) |b| {
-                    const dst = step_in_host[b * d_model ..][0..d_model];
-                    const p0 = phone_emb_host[(b * phone_total_len + phone_idx_pair[0]) * d_model ..][0..d_model];
-                    const p1 = phone_emb_host[(b * phone_total_len + phone_idx_pair[1]) * d_model ..][0..d_model];
-                    for (0..d_model) |d| dst[d] = p0[d] + p1[d] + last_latent_input[d];
-                    for (0..num_embedded_codebooks) |cb| {
-                        const tok = last_frame_tokens[cb];
-                        addBf16Row(dst, cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
+            // Reset Mimi streaming state and per-draw autoregressive state.
+            try self.mimi.resetStreaming();
+            opening_buf.clearRetainingCapacity();
+            state_counter.clearRetainingCapacity();
+
+            const draw_seed: u64 = opts.seed +% @as(u64, attempt) *% 1_000_003;
+            var prng = std.Random.DefaultPrng.init(draw_seed);
+            const rng = prng.random();
+
+            var kv_pos: u32 = 0;
+            var phone_emb_max_idx: u32 = prompt_len - 1;
+            var phone_idx_pair: [2]u32 = .{ prompt_len - 1, prompt_len - 1 };
+            var eos_idx: u32 = max_steps;
+            var prev_sem_code: u32 = 0;
+            var speech_onset_idx: ?u32 = null;
+            var started_stream = (retry_budget == 0);
+            var draw_failed_silent = false;
+            var last_frame_tokens: [4]u32 = .{ 0, 0, 0, 0 };
+            var last_latent_input: [d_model]f32 = @splat(0.0);
+
+            var step: u32 = 0;
+            while (step < max_steps) : (step += 1) {
+                if (cancel_flag.load(.acquire)) return error.Aborted;
+
+                // Prompt attention bias applies after 50 s (`625` frames) per `generator.json`.
+                const p_bias: f32 = if (step >= 625) 1.0 else 0.0;
+
+                if (step == 0) {
+                    const run_prefill_start: u32 = if (cur_prefix_hit) prefix_len else prefill_start;
+                    const run_prefill_len: u32 = prompt_len - run_prefill_start;
+                    if (run_prefill_start == prefill_start) {
+                        try self.runTempFormer(wl, temp_in_prefill, prefill_len, prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
+                    } else {
+                        // Retry after cold attempt 0: slice tail `prompt_len - prefix_len` from `temp_in_prefill`.
+                        const retry_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, run_prefill_len) * d_model);
+                        defer gpa.free(retry_in);
+                        for (0..2) |b| {
+                            const src = temp_in_prefill[(b * prefill_len + prefix_len) * d_model ..][0 .. run_prefill_len * d_model];
+                            const dst = retry_in[(b * run_prefill_len) * d_model ..][0 .. run_prefill_len * d_model];
+                            @memcpy(dst, src);
+                        }
+                        try self.runTempFormer(wl, retry_in, run_prefill_len, run_prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
                     }
-                }
-                // Compact KV cache if nearing `max_audio_seq` (keep prompt + recent tail).
-                if (kv_pos >= max_audio_seq) break;
-                try self.runTempFormer(wl, &step_in_host, 1, kv_pos, prompt_len, p_bias, &last_h_host, &c0_logits_host);
-                kv_pos += 1;
-            }
-
-            // Sample semantic token `c0` + phoneme shift state `pred_shift`.
-            const sem_sample = sampleSemanticToken(&c0_logits_host, opts, rng);
-            const c0 = sem_sample.c0;
-            const pred_shift = sem_sample.pred_shift;
-
-            // Add speaker projection to `last_h` -> `last_h_spk`.
-            var last_h_spk: [2 * d_model]f32 = last_h_host;
-            for (0..d_model) |d| last_h_spk[d] += spk_proj_host[d];
-
-            // Run 2L `dep_former` (3 AR acoustic codebooks) + 3L `mog_head` (remaining 28 codebooks latent).
-            var ar_tokens: [3]u32 = undefined;
-            var acoustic_latent: [mog_latent_dim]f32 = undefined;
-            try self.runDepAndMog(
-                wl,
-                cpu_host,
-                &last_h_spk,
-                c0,
-                opts,
-                &ar_tokens,
-                &last_latent_input,
-                &acoustic_latent,
-            );
-
-            last_frame_tokens = .{ c0, ar_tokens[0], ar_tokens[1], ar_tokens[2] };
-
-            // Capture optional step trace entry.
-            var trace_slot: ?*StepTrace = null;
-            if (opts.trace) |tr| {
-                if (tr.steps_written < tr.steps.len) {
-                    const slot = &tr.steps[tr.steps_written];
-                    slot.step = step;
-                    slot.pred_shift = pred_shift;
-                    slot.c0 = c0;
-                    slot.ar = ar_tokens;
-                    slot.temp_h = last_h_host;
-                    slot.c0_logits = c0_logits_host;
-                    slot.latent_input = last_latent_input;
-                    slot.acoustic_latent = acoustic_latent;
-                    slot.has_mimi = false;
-                    trace_slot = slot;
-                    tr.steps_written += 1;
-                }
-            }
-
-            // Decode Mimi frame (respecting `audio_delay_frames = 1`).
-            if (step >= audio_delay_frames) {
-                var m_trace: mimi_mod.FrameTrace = .{};
-                if (trace_slot) |slot| {
-                    m_trace.emb = &slot.mimi_emb;
-                    m_trace.up = &slot.mimi_up;
-                    m_trace.tr = &slot.mimi_tr;
-                }
-                try self.mimi.decodeFrame(
-                    &self.mimi_fns,
-                    prev_sem_code,
-                    &acoustic_latent,
-                    self.mimi_latent_scale,
-                    &pcm_buf,
-                    if (trace_slot != null) &m_trace else null,
-                );
-                if (trace_slot) |slot| {
-                    slot.has_mimi = true;
-                    slot.mimi_pcm = pcm_buf;
-                }
-                if (speech_onset_idx == null and frameHasSpeech(&pcm_buf)) {
-                    speech_onset_idx = step;
-                }
-                sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate) catch |err| switch (err) {
-                    error.Aborted => return error.Aborted,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.Aborted,
-                };
-            }
-            prev_sem_code = c0;
-
-            const eos_reached = (eos_idx <= step);
-            if (!eos_reached) {
-                const rule = phoneme_index_map[pred_shift];
-                var start: u32 = phone_emb_max_idx + rule.shift;
-                var key: u64 = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                if (state_counter.get(key)) |repeats| {
-                    const hold: u32 = 4; // final_phone_hold_frames
-                    const spoken_ok = if (speech_onset_idx) |onset| (step >= onset + hold) else false;
-                    if (start + 1 >= phone_seq_len and repeats >= hold and spoken_ok) {
-                        start += 1;
-                        key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                    } else if (repeats > 25) {
-                        start += 1;
-                        key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
+                    if (can_cache_prefix and !cur_prefix_hit) {
+                        try self.savePrefixKv(wl, prefix_len, lang_key);
                     }
-                }
-                if (start >= phone_seq_len) {
-                    const clamped = @min(start, max_phone_idx);
-                    phone_idx_pair = .{ clamped, clamped };
-                    eos_idx = step;
+                    kv_pos = prompt_len;
                 } else {
-                    const idx0 = @min(start, max_phone_idx);
-                    const idx1 = if (rule.count >= 2) @min(start + 1, max_phone_idx) else idx0;
-                    phone_idx_pair = .{ idx0, idx1 };
+                    // Assemble single decode input frame `[2, d_model]`.
+                    @memset(&step_in_host, 0.0);
+                    for (0..2) |b| {
+                        const dst = step_in_host[b * d_model ..][0..d_model];
+                        const p0 = phone_emb_host[(b * phone_total_len + phone_idx_pair[0]) * d_model ..][0..d_model];
+                        const p1 = phone_emb_host[(b * phone_total_len + phone_idx_pair[1]) * d_model ..][0..d_model];
+                        for (0..d_model) |d| dst[d] = p0[d] + p1[d] + last_latent_input[d];
+                        for (0..num_embedded_codebooks) |cb| {
+                            const tok = last_frame_tokens[cb];
+                            addBf16Row(dst, cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
+                        }
+                    }
+                    // Compact KV cache if nearing `max_audio_seq` (keep prompt + recent tail).
+                    if (kv_pos >= max_audio_seq) break;
+                    try self.runTempFormer(wl, &step_in_host, 1, kv_pos, prompt_len, p_bias, &last_h_host, &c0_logits_host);
+                    kv_pos += 1;
                 }
-                phone_emb_max_idx = phone_idx_pair[1];
-                const gop = try state_counter.getOrPut(gpa, key);
-                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+
+                // Sample semantic token `c0` + phoneme shift state `pred_shift`.
+                const sem_sample = sampleSemanticToken(&c0_logits_host, opts, rng);
+                const c0 = sem_sample.c0;
+                const pred_shift = sem_sample.pred_shift;
+
+                // Add speaker projection to `last_h` -> `last_h_spk`.
+                var last_h_spk: [2 * d_model]f32 = last_h_host;
+                for (0..d_model) |d| last_h_spk[d] += spk_proj_host[d];
+
+                // Run 2L `dep_former` (3 AR acoustic codebooks) + 3L `mog_head` (remaining 28 codebooks latent).
+                var ar_tokens: [3]u32 = undefined;
+                var acoustic_latent: [mog_latent_dim]f32 = undefined;
+                try self.runDepAndMog(
+                    wl,
+                    cpu_host,
+                    &last_h_spk,
+                    c0,
+                    opts,
+                    &ar_tokens,
+                    &last_latent_input,
+                    &acoustic_latent,
+                );
+
+                last_frame_tokens = .{ c0, ar_tokens[0], ar_tokens[1], ar_tokens[2] };
+
+                // Capture optional step trace entry.
+                var trace_slot: ?*StepTrace = null;
+                if (opts.trace) |tr| {
+                    if (tr.steps_written < tr.steps.len) {
+                        const slot = &tr.steps[tr.steps_written];
+                        slot.step = step;
+                        slot.pred_shift = pred_shift;
+                        slot.c0 = c0;
+                        slot.ar = ar_tokens;
+                        slot.temp_h = last_h_host;
+                        slot.c0_logits = c0_logits_host;
+                        slot.latent_input = last_latent_input;
+                        slot.acoustic_latent = acoustic_latent;
+                        slot.has_mimi = false;
+                        trace_slot = slot;
+                        tr.steps_written += 1;
+                    }
+                }
+
+                // Decode Mimi frame (respecting `audio_delay_frames = 1`).
+                if (step >= audio_delay_frames) {
+                    var m_trace: mimi_mod.FrameTrace = .{};
+                    if (trace_slot) |slot| {
+                        m_trace.emb = &slot.mimi_emb;
+                        m_trace.up = &slot.mimi_up;
+                        m_trace.tr = &slot.mimi_tr;
+                    }
+                    try self.mimi.decodeFrame(
+                        &self.mimi_fns,
+                        prev_sem_code,
+                        &acoustic_latent,
+                        self.mimi_latent_scale,
+                        &pcm_buf,
+                        if (trace_slot != null) &m_trace else null,
+                    );
+                    if (trace_slot) |slot| {
+                        slot.has_mimi = true;
+                        slot.mimi_pcm = pcm_buf;
+                    }
+                    const has_speech = frameHasSpeech(&pcm_buf);
+                    if (speech_onset_idx == null and has_speech) {
+                        speech_onset_idx = step;
+                    }
+                    if (started_stream) {
+                        sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate) catch |err| switch (err) {
+                            error.Aborted => return error.Aborted,
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => return error.Aborted,
+                        };
+                    } else if (has_speech) {
+                        started_stream = true;
+                        const keep_start = if (opening_buf.items.len > lead_in_keep) opening_buf.items.len - lead_in_keep else 0;
+                        for (opening_buf.items[keep_start..]) |*held| {
+                            sink.onChunk(sink.ctx, held, output_sample_rate) catch |err| switch (err) {
+                                error.Aborted => return error.Aborted,
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return error.Aborted,
+                            };
+                        }
+                        opening_buf.clearRetainingCapacity();
+                        sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate) catch |err| switch (err) {
+                            error.Aborted => return error.Aborted,
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => return error.Aborted,
+                        };
+                    } else if (active_retry_budget > 0 and opening_buf.items.len >= active_retry_budget) {
+                        draw_failed_silent = true;
+                        break;
+                    } else {
+                        try opening_buf.append(gpa, pcm_buf);
+                    }
+                }
+                prev_sem_code = c0;
+
+                const eos_reached = (eos_idx <= step);
+                if (!eos_reached) {
+                    const rule = phoneme_index_map[pred_shift];
+                    var start: u32 = phone_emb_max_idx + rule.shift;
+                    var key: u64 = (@as(u64, start) << 32) | @as(u64, start + rule.count);
+                    if (state_counter.get(key)) |repeats| {
+                        const hold: u32 = 4; // final_phone_hold_frames
+                        const spoken_ok = if (speech_onset_idx) |onset| (step >= onset + hold) else false;
+                        if (start + 1 >= phone_seq_len and repeats >= hold and spoken_ok) {
+                            start += 1;
+                            key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
+                        } else if (repeats > 25) {
+                            start += 1;
+                            key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
+                        }
+                    }
+                    if (start >= phone_seq_len) {
+                        const clamped = @min(start, max_phone_idx);
+                        phone_idx_pair = .{ clamped, clamped };
+                        eos_idx = step;
+                    } else {
+                        const idx0 = @min(start, max_phone_idx);
+                        const idx1 = if (rule.count >= 2) @min(start + 1, max_phone_idx) else idx0;
+                        phone_idx_pair = .{ idx0, idx1 };
+                    }
+                    phone_emb_max_idx = phone_idx_pair[1];
+                    const gop = try state_counter.getOrPut(gpa, key);
+                    gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+                }
+                if (eos_reached) break;
             }
-            if (eos_reached) break;
+
+            if (started_stream) return;
+            if (!draw_failed_silent and is_last_attempt) {
+                for (opening_buf.items) |*held| {
+                    sink.onChunk(sink.ctx, held, output_sample_rate) catch |err| switch (err) {
+                        error.Aborted => return error.Aborted,
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.Aborted,
+                    };
+                }
+                return;
+            }
         }
     }
 

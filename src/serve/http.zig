@@ -869,6 +869,8 @@ fn handleSessions(
                 .messages = raw_msgs,
                 .reasoning_effort = p.reasoning_effort,
                 .enable_thinking = p.enable_thinking,
+                .chat_template_kwargs = p.chat_template_kwargs,
+                .thinking_budget_tokens = p.thinking_budget_tokens,
             }, config.default_reasoning_effort);
             prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
                 .reasoning_effort = effort,

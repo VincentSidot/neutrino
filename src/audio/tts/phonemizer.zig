@@ -198,10 +198,14 @@ pub const PhonemeVocab = struct {
 
     /// Encodes a single IPA phoneme string into its 7-stream VoXtream3 factored row
     /// (`punct` and `eow` default to 0; callers set them on the last phoneme of each word).
+    /// Applies VoXtream3 `g2p.py` `clean_phone()` normalization (trailing `-` from
+    /// unstressed French vowels like `ə-`/`e-`/`ˈa-`, espeak mnemonics/marks, and
+    /// tie-bar/alias cleanup) before splitting into factored streams.
     pub fn encodePhonemeRow(self: *const PhonemeVocab, raw_phone: []const u8) PhoneRow {
+        var clean_buf: [64]u8 = undefined;
+        const cleaned = cleanEspeakPhone(raw_phone, &clean_buf);
         var row: PhoneRow = .{ root_unk, 0, 0, 0, 0, 0, 0 };
-        const trimmed = std.mem.trim(u8, raw_phone, " \t\r\n.,");
-        if (trimmed.len == 0) return row;
+        if (cleaned.len == 0) return row;
 
         var prefix: u16 = 0;
         var has_long: bool = false;
@@ -216,10 +220,10 @@ pub const PhonemeVocab = struct {
         var has_tone_letter = false;
         {
             var i: usize = 0;
-            while (i < trimmed.len) {
-                const cp_len = std.unicode.utf8ByteSequenceLength(trimmed[i]) catch 1;
-                const step = @min(cp_len, trimmed.len - i);
-                const cp = decodeUtf8Codepoint(trimmed[i .. i + step]);
+            while (i < cleaned.len) {
+                const cp_len = std.unicode.utf8ByteSequenceLength(cleaned[i]) catch 1;
+                const step = @min(cp_len, cleaned.len - i);
+                const cp = decodeUtf8Codepoint(cleaned[i .. i + step]);
                 if (isToneLetter(cp)) has_tone_letter = true;
                 i += step;
             }
@@ -227,10 +231,10 @@ pub const PhonemeVocab = struct {
 
         // Second scan: split stress, tone, marks, aliases, tie-bars, and length marks.
         var pos: usize = 0;
-        while (pos < trimmed.len) {
-            const cp_len = std.unicode.utf8ByteSequenceLength(trimmed[pos]) catch 1;
-            const step = @min(cp_len, trimmed.len - pos);
-            const slice = trimmed[pos .. pos + step];
+        while (pos < cleaned.len) {
+            const cp_len = std.unicode.utf8ByteSequenceLength(cleaned[pos]) catch 1;
+            const step = @min(cp_len, cleaned.len - pos);
+            const slice = cleaned[pos .. pos + step];
             const cp = decodeUtf8Codepoint(slice);
             pos += step;
 
@@ -297,7 +301,10 @@ pub const PhonemeVocab = struct {
     }
 
     /// Encodes UTF-8 `text` in `lang` into VoXtream3 factored phoneme rows using
-    /// `ph` (`libespeak-ng`), preserving word-final punctuation (`.,?!`) and EOW flags.
+    /// `ph` (`libespeak-ng`) at **clause level** (matching `voxtream`'s `EspeakG2P`),
+    /// normalizing Unicode typography (`«»—–…’\u00a0`), stripping espeak `(lang)` voice
+    /// switch flags, preserving French liaisons/unstressed function words, and attaching
+    /// clause-final punctuation (`.,?!`) and EOW flags.
     pub fn encodeText(
         self: *const PhonemeVocab,
         gpa: Allocator,
@@ -305,19 +312,28 @@ pub const PhonemeVocab = struct {
         lang: []const u8,
         text: []const u8,
     ) Error![]PhoneRow {
+        const norm = try normalizeTextForSpeech(gpa, text);
+        defer gpa.free(norm);
+
         var rows: std.ArrayList(PhoneRow) = .empty;
         errdefer rows.deinit(gpa);
 
-        // Split on whitespace into words so punctuation attached to each word rides
-        // cleanly onto that word's final phoneme (matching `voxtream`'s frontend).
-        var word_it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+        // Split normalized text into clauses separated by `.,?!` (matching `EspeakG2P.clause_spans`)
+        // so `espeak-ng` phonemizes whole clauses in context instead of stressing every function word.
+        var clause: std.ArrayList(u8) = .empty;
+        defer clause.deinit(gpa);
+
+        var word_it = std.mem.tokenizeScalar(u8, norm, ' ');
         while (word_it.next()) |raw_word| {
             var word = raw_word;
-            // Strip leading punctuation / quotes.
+            // Standalone dash (`—` / `–` / `-` between spaces) acts as a clause pause (`,`).
+            if (std.mem.eql(u8, word, "-")) {
+                try self.flushClause(gpa, ph, lang, &clause, 2, &rows);
+                continue;
+            }
             while (word.len > 0 and isLeadingTrimPunct(word[0])) {
                 word = word[1..];
             }
-            // Extract strongest trailing punctuation.
             var punct_id: u16 = 0;
             var punct_prio: u8 = 0;
             while (word.len > 0) {
@@ -333,39 +349,64 @@ pub const PhonemeVocab = struct {
                     break;
                 }
             }
-            if (word.len == 0) {
-                if (punct_id != 0 and rows.items.len > 0) {
-                    rows.items[rows.items.len - 1][3] = punct_id;
-                    rows.items[rows.items.len - 1][4] = 1;
-                }
-                continue;
+            if (word.len > 0) {
+                if (clause.items.len > 0) try clause.append(gpa, ' ');
+                try clause.appendSlice(gpa, word);
             }
-
-            const ipa = try ph.textToDelimitedIpa(gpa, lang, word);
-            defer gpa.free(ipa);
-
-            var sub_word_it = std.mem.tokenizeScalar(u8, ipa, ' ');
-            var added_any = false;
-            while (sub_word_it.next()) |ipa_word| {
-                const start_idx = rows.items.len;
-                var ph_it = std.mem.tokenizeScalar(u8, ipa_word, '_');
-                while (ph_it.next()) |raw_ph| {
-                    const r = self.encodePhonemeRow(raw_ph);
-                    if (r[0] != root_unk or raw_ph.len > 0) {
-                        try rows.append(gpa, r);
-                        added_any = true;
-                    }
-                }
-                if (rows.items.len > start_idx) {
-                    rows.items[rows.items.len - 1][4] = 1; // EOW
-                }
+            if (punct_id != 0) {
+                try self.flushClause(gpa, ph, lang, &clause, punct_id, &rows);
             }
-            if (added_any and punct_id != 0) {
+        }
+        if (clause.items.len > 0) {
+            try self.flushClause(gpa, ph, lang, &clause, 0, &rows);
+        }
+        return rows.toOwnedSlice(gpa);
+    }
+
+    fn flushClause(
+        self: *const PhonemeVocab,
+        gpa: Allocator,
+        ph: *EspeakPhonemizer,
+        lang: []const u8,
+        clause: *std.ArrayList(u8),
+        punct_id: u16,
+        rows: *std.ArrayList(PhoneRow),
+    ) Error!void {
+        if (clause.items.len == 0) {
+            if (punct_id != 0 and rows.items.len > 0) {
                 rows.items[rows.items.len - 1][3] = punct_id;
                 rows.items[rows.items.len - 1][4] = 1;
             }
+            return;
         }
-        return rows.toOwnedSlice(gpa);
+        defer clause.clearRetainingCapacity();
+
+        const raw_ipa = try ph.textToDelimitedIpa(gpa, lang, clause.items);
+        defer gpa.free(raw_ipa);
+        const clean_ipa = try stripEspeakLangFlags(gpa, raw_ipa);
+        defer gpa.free(clean_ipa);
+
+        var added_any = false;
+        var word_it = std.mem.tokenizeAny(u8, clean_ipa, " \t\r\n");
+        while (word_it.next()) |ipa_word| {
+            const start_idx = rows.items.len;
+            var ph_it = std.mem.tokenizeScalar(u8, ipa_word, '_');
+            while (ph_it.next()) |raw_ph| {
+                var cbuf: [64]u8 = undefined;
+                const cleaned = cleanEspeakPhone(raw_ph, &cbuf);
+                if (cleaned.len == 0 or isStressOnly(cleaned)) continue;
+                const r = self.encodePhonemeRow(cleaned);
+                try rows.append(gpa, r);
+                added_any = true;
+            }
+            if (rows.items.len > start_idx) {
+                rows.items[rows.items.len - 1][4] = 1; // EOW
+            }
+        }
+        if (added_any and punct_id != 0) {
+            rows.items[rows.items.len - 1][3] = punct_id;
+            rows.items[rows.items.len - 1][4] = 1;
+        }
     }
 
     /// Greedy longest-match encoding of an undelimited IPA string into root indices.
@@ -486,11 +527,238 @@ fn markName(cp: u21) ?[]const u8 {
 }
 
 fn isLeadingTrimPunct(c: u8) bool {
-    return c == '"' or c == '\'' or c == '(' or c == '[' or c == '{' or c == '-';
+    return c == '"' or c == '\'' or c == '(' or c == '[' or c == '{' or c == '-' or c == '.' or c == ',' or c == '?' or c == '!';
 }
 
 fn isTrailingTrimPunct(c: u8) bool {
     return c == '"' or c == '\'' or c == ')' or c == ']' or c == '}' or c == ';' or c == ':';
+}
+
+/// Normalizes Unicode typography into VoXtream3's punctuation/space alphabet
+/// (`multilingual.py`): smart quotes/guillemets/brackets -> space, typographic
+/// apostrophes -> `'`, dashes -> `-`, NBSP/narrow spaces -> `' '`, ellipsis -> `.`.
+fn normalizeTextForSpeech(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, text.len);
+
+    var i: usize = 0;
+    while (i < text.len) {
+        const cp_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const step = @min(cp_len, text.len - i);
+        const slice = text[i .. i + step];
+        const cp = decodeUtf8Codepoint(slice);
+        i += step;
+
+        switch (cp) {
+            // Invisible / zero-width / BOM / variation selectors
+            0x00AD, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0xFEFF, 0xFE0F => {},
+            // Whitespace & Unicode spaces (NBSP, narrow NBSP used before French `?!;:«»`)
+            ' ', '\t', '\r', '\n', 0x00A0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000 => {
+                if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
+                    try out.append(gpa, ' ');
+                }
+            },
+            // Typographic apostrophes -> ASCII `'`
+            0x2018, 0x2019, 0x201A, 0x201B, 0x02BC, 0x02BB, 0x02B9, 0xFF07, '`', 0x00B4 => {
+                try out.append(gpa, '\'');
+            },
+            // Em/en/figure dashes -> ` - ` (pause) when long dash, `-` for hyphen-like
+            0x2014, 0x2013, 0x2015, 0x2012 => {
+                if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') try out.append(gpa, ' ');
+                try out.append(gpa, '-');
+                try out.append(gpa, ' ');
+            },
+            0x2011, 0x2212, 0xFE63, 0xFF0D => try out.append(gpa, '-'),
+            // Ellipsis / full-width full stops -> `.`
+            0x2026, 0x22EF, 0x3002, 0xFF0E, 0xFF61 => try out.append(gpa, '.'),
+            // Commas / semicolons / colons -> `,`
+            ';', ':', 0x3001, 0xFF0C, 0xFF1A, 0xFF1B => try out.append(gpa, ','),
+            // Full-width / Arabic question & exclamation
+            0xFF1F, 0x061F, 0x203D => try out.append(gpa, '?'),
+            0xFF01, 0x203C => try out.append(gpa, '!'),
+            // Guillemets, quotes, brackets, markdown decoration -> space
+            '"',
+            '(',
+            ')',
+            '[',
+            ']',
+            '{',
+            '}',
+            '<',
+            '>',
+            '*',
+            '#',
+            '~',
+            '^',
+            '_',
+            '\\',
+            '/',
+            '@',
+            '|',
+            0x00AB,
+            0x00BB,
+            0x2039,
+            0x203A,
+            0x201C,
+            0x201D,
+            0x201E,
+            0x201F,
+            0x2022,
+            0x00B7,
+            => {
+                if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
+                    try out.append(gpa, ' ');
+                }
+            },
+            else => {
+                if (cp < 0x20 or cp == 0x7F) continue;
+                try out.appendSlice(gpa, slice);
+            },
+        }
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+        _ = out.pop();
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Strips inline `espeak-ng` voice-switch tags like `(en)` / `(fr)` / `(en-us)`
+/// that espeak inserts when reading foreign words inside a sentence.
+fn stripEspeakLangFlags(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, raw.len);
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '(') {
+            if (std.mem.findScalarPos(u8, raw, i + 1, ')')) |close| {
+                const tag = raw[i + 1 .. close];
+                if (isEspeakLangTag(tag)) {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        try out.append(gpa, raw[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn isEspeakLangTag(tag: []const u8) bool {
+    if (tag.len < 2 or tag.len > 12) return false;
+    if (!std.ascii.isAlphabetic(tag[0]) or !std.ascii.isAlphabetic(tag[1])) return false;
+    for (tag) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    }
+    return true;
+}
+
+/// Cleans one raw `_`-delimited `espeak-ng` phoneme token matching `g2p.py:clean_phone`:
+/// strips whitespace/edge artifacts and trailing `-` (unstressed French vowels `ə-`,
+/// `e-`, `ˈa-`), skips bare digits, and maps espeak mnemonics/inline marks to IPA.
+fn cleanEspeakPhone(raw_phone: []const u8, out_buf: *[64]u8) []const u8 {
+    var s = std.mem.trim(u8, raw_phone, " \t\r\n.,");
+    if (s.len == 0) return "";
+
+    // Extract leading stress mark(s) so mnemonic lookup sees the bare phone.
+    var stress_slice: []const u8 = "";
+    while (s.len > 0) {
+        const cp_len = std.unicode.utf8ByteSequenceLength(s[0]) catch 1;
+        const step = @min(cp_len, s.len);
+        if (stressToken(decodeUtf8Codepoint(s[0..step])) != null) {
+            stress_slice = s[0..step];
+            s = s[step..];
+        } else break;
+    }
+    // Strip trailing `-` (e.g. French `ə-`, `e-`, `ˈa-` -> `ə`, `e`, `ˈa`).
+    while (s.len > 0 and s[s.len - 1] == '-') {
+        s = s[0 .. s.len - 1];
+    }
+    if (s.len == 0) return "";
+
+    // Skip bare ASCII digits (Persian/espeak artifacts).
+    var all_digits = true;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) return "";
+
+    var pos: usize = 0;
+    if (stress_slice.len > 0 and pos + stress_slice.len <= out_buf.len) {
+        @memcpy(out_buf[pos .. pos + stress_slice.len], stress_slice);
+        pos += stress_slice.len;
+    }
+
+    // Whole-phoneme espeak mnemonics (`g2p.py:_MNEMONICS`).
+    if (espeakMnemonic(s)) |ipa| {
+        if (pos + ipa.len <= out_buf.len) {
+            @memcpy(out_buf[pos .. pos + ipa.len], ipa);
+            pos += ipa.len;
+        }
+        return out_buf[0..pos];
+    }
+
+    // Inline espeak marks (`g2p.py:_MARKS`).
+    var i: usize = 0;
+    while (i < s.len) {
+        const rep: ?[]const u8 = switch (s[i]) {
+            '#' => "\xcc\xa5", // ̥ voiceless
+            '^' => "\xca\xb2", // ʲ palatalized
+            '[' => "\xcc\xaa", // ̪ dental
+            ':' => "\xcb\x90", // ː long
+            '?' => "\xca\x94", // ʔ glottal stop
+            '+' => "\xcb\xa6", // ˦ high tone
+            '`' => "", // accent/ejective artifact
+            else => null,
+        };
+        if (rep) |r| {
+            if (pos + r.len <= out_buf.len) {
+                @memcpy(out_buf[pos .. pos + r.len], r);
+                pos += r.len;
+            }
+            i += 1;
+        } else {
+            const cp_len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+            const step = @min(cp_len, s.len - i);
+            if (pos + step <= out_buf.len) {
+                @memcpy(out_buf[pos .. pos + step], s[i .. i + step]);
+                pos += step;
+            }
+            i += step;
+        }
+    }
+    return out_buf[0..pos];
+}
+
+fn espeakMnemonic(s: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, s, "S")) return "\xca\x83"; // ʃ
+    if (std.mem.eql(u8, s, "Z")) return "\xca\x92"; // ʒ
+    if (std.mem.eql(u8, s, "N")) return "\xc5\x8b"; // ŋ
+    if (std.mem.eql(u8, s, "X")) return "\xcf\x87"; // χ
+    if (std.mem.eql(u8, s, "A")) return "\xc9\x91"; // ɑ
+    if (std.mem.eql(u8, s, "tS")) return "t\xca\x83"; // tʃ
+    if (std.mem.eql(u8, s, "dZ")) return "d\xca\x92"; // dʒ
+    if (std.mem.eql(u8, s, "oe")) return "\xc3\xb8"; // ø
+    if (std.mem.eql(u8, s, "r.")) return "\xc9\xbd"; // ɽ
+    if (std.mem.eql(u8, s, "\xca\xa6")) return "ts"; // ʦ -> ts
+    return null;
+}
+
+fn isStressOnly(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        const cp_len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const step = @min(cp_len, s.len - i);
+        if (stressToken(decodeUtf8Codepoint(s[i .. i + step])) == null) return false;
+        i += step;
+    }
+    return true;
 }
 
 const PunctInfo = struct { id: u16, prio: u8 };
@@ -592,6 +860,52 @@ test "PhonemeVocab factored 7-stream split handles stress, length, nasalized mar
     // "ˈɔ̃ː" -> root=ɔ (5+1=6), stress=1, long=1, punct=0, eow=0, tone=0, mark=nasalized(1)
     const row = vocab.encodePhonemeRow("\xcb\x88\xc9\x94\xcc\x83\xcb\x90");
     try std.testing.expectEqualSlices(u16, &.{ 6, 1, 1, 0, 0, 0, 1 }, &row);
+
+    // Trailing `-` from espeak-ng French unstressed vowels (`ə-`, `ˈɔ-`) must not turn into UNK.
+    const row_dash = vocab.encodePhonemeRow("\xcb\x88\xc9\x94-");
+    try std.testing.expectEqual(@as(u16, 6), row_dash[0]);
+    try std.testing.expectEqual(@as(u16, 1), row_dash[1]);
+}
+
+test "normalizeTextForSpeech and stripEspeakLangFlags handle French typography and voice switches" {
+    const gpa = std.testing.allocator;
+    const norm = try normalizeTextForSpeech(gpa, "Sur \xc2\xab\xc2\xa0voulais\xc2\xa0\xc2\xbb \xe2\x80\x94 j\xe2\x80\x99\xc3\xa9tais l\xc3\xa0\xe2\x80\xa6");
+    defer gpa.free(norm);
+    try std.testing.expectEqualStrings("Sur voulais - j'étais là.", norm);
+
+    const stripped = try stripEspeakLangFlags(gpa, "s_y_ʁ (en)r_i_ˈæ_k_t(fr) n_a_t_ˈi_f");
+    defer gpa.free(stripped);
+    try std.testing.expectEqualStrings("s_y_ʁ r_i_ˈæ_k_t n_a_t_ˈi_f", stripped);
+}
+
+test "EspeakPhonemizer French clause encoding produces zero UNKs on function words" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var ph = EspeakPhonemizer.open(io) catch |err| switch (err) {
+        error.LibraryNotFound => return,
+        else => return err,
+    };
+    defer ph.deinit();
+
+    // Minimal French root set covering "Hey, content de te retrouver ! Qu'est-ce que je peux faire pour toi ?"
+    const raw_vocab =
+        \\{"roots":["b","ɔ","ʒ","u","ʁ","ə","s","y","i","n","ø","t","m","o","œ","d","ɛ","f","e","ɑ","v","k","a","l","p","w","z","j"],"tones":[],"marks":["nasalized"]}
+    ;
+    var vocab = try PhonemeVocab.parseJson(gpa, raw_vocab);
+    defer vocab.deinit();
+
+    const rows = try vocab.encodeText(
+        gpa,
+        &ph,
+        "fr",
+        "Hey, content de te retrouver ! Qu'est-ce que je peux faire pour toi ?",
+    );
+    defer gpa.free(rows);
+    try std.testing.expect(rows.len >= 25);
+    for (rows) |r| {
+        try std.testing.expect(r[0] != root_unk);
+    }
 }
 
 test "EspeakPhonemizer dynamically loads libespeak-ng.so.1 when installed" {

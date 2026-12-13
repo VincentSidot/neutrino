@@ -59,6 +59,22 @@ pub fn configure(
         const built = addKernelTarget(b, gpu_target, has_ptxas, use_cubin, "tts", "src/audio/tts/kernels.zig", "VoXtream3 + Mimi TTS");
         out.tts_image = built.image;
         out.assemble_tts_step = built.assemble_step;
+
+        const tts_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen4_tts.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "audio", .module = audio_mod },
+            },
+        });
+        tts_test_mod.addAnonymousImport("tts_kernel_image", .{ .root_source_file = built.image });
+        const tts_test = b.addTest(.{ .name = "qwen4-tts", .root_module = tts_test_mod });
+        const tts_run = b.addRunArtifact(tts_test);
+        tts_run.has_side_effects = true;
+        b.step("test-qwen4-tts", "Verify VoXtream3 + Mimi GPU TTS parity, TTFA, RTF & eviction (#74)").dependOn(&tts_run.step);
+        b.step("build-qwen4-tts", "Compile GPU TTS harness without running it on the card").dependOn(&tts_test.step);
     }
 
     return out;

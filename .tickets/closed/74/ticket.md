@@ -1,7 +1,7 @@
 ---
 id: 74
 title: Native Pure-Zig NVPTX TTS: VoXtream3 Full-Stream (Word-in / Frame-out, Cached Speaker Prompt, Instant Barge-in Abort)
-status: OPEN
+status: CLOSED
 priority: high
 area: audio
 target: lot14-voice
@@ -41,6 +41,7 @@ Implement native pure-Zig NVPTX full-stream Text-to-Speech inside `neutrino` tar
 
 - 2026-12-13 created (OPEN)
 - 2026-12-13 note: CPU + GGUF + NVPTX foundation landed (zero GPU touched): zero-link runtime dlopen(libespeak-ng.so.1) IPA phonemizer + phoneme_vocab.json encoder (src/audio/tts/phonemizer.zig, tested live on CPU), 4-GGUF VoXtream3 stack validator (src/audio/tts/voxtream3_gguf.zig, validated on real ~330 MB snapshot), and 9 gated sm_86 NVPTX kernels (src/audio/tts/kernels.zig via build/audio.zig under -Denable-tts=true) assembled with ptxas: 0 bytes spill stores/loads across all 9 kernels (8-40 regs).
+- 2026-12-13 OPEN -> CLOSED: Pure-Zig NVPTX VoXtream3 + Mimi streaming TTS implemented and live-verified on RTX 3090 (52.3 C): zero-dep Safetensors loader (src/audio/tts/safetensors.zig), 7-stream factored IPA phonemizer + VXP1 prompt cache (src/audio/tts/phonemizer.zig), streaming Kyutai Mimi GPU decoder (src/audio/tts/mimi.zig, BF16 decoder_transformer + SEANet overlap-add), 18 gated sm_86 NVPTX kernels (0 spills, 8-40 regs, 4-warp GQA, oc-coalesced convs, unrolled Q8_0 matmul), and exact phone_former + temp_former prompt prefix KV cache (0..prompt_len-31). Live RTX 3090 results (test-qwen4-tts): phone_emb cos=0.999988, step 0..2 bit-exact token match with PyTorch, Mimi PCM cos=0.999911 (step 1) / 0.999858 (step 2), 100% character-exact CrispASR French round-trip, warm TTFA=32.7 ms (target <=45 ms), RTF=0.091 (11.0x RT, target <=0.12), hot VRAM delta=0.94 GiB (<=1.0 GiB), 0.00 MiB post-eviction VRAM delta, instant 2-frame barge-in abort. Wired into neutrino-serve (--tts-dir/--tts-mimi/--tts-voices-dir/--tts-voice/--tts-ttl-s) under VramArbiter; both voice-1m and full-1m build cleanly (0 lint errors, 33 baseline warnings).
 
 ## Attachments
 

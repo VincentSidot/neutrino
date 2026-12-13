@@ -33,13 +33,33 @@ const SttArbiterBridge = struct {
     }
 };
 
+const TtsArbiterBridge = struct {
+    arbiter: *serve.vram_arbiter.VramArbiter,
+    io: std.Io,
+
+    fn nowMs(io: std.Io) i64 {
+        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
+    }
+
+    fn acquire(ctx: *anyopaque, need_bytes: u64) bool {
+        const self: *TtsArbiterBridge = @ptrCast(@alignCast(ctx));
+        _ = self.arbiter.acquire(.tts, need_bytes, nowMs(self.io));
+        return true;
+    }
+
+    fn release(ctx: *anyopaque, keep_resident: bool) void {
+        const self: *TtsArbiterBridge = @ptrCast(@alignCast(ctx));
+        self.arbiter.release(.{ .kind = .tts, .requested_bytes = 0 }, keep_resident, nowMs(self.io));
+    }
+};
+
 const Error = error{
     OutOfMemory,
     InvalidArguments,
     InvalidPort,
     InvalidPleMode,
     InvalidReasoningEffort,
-} || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error;
+} || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error;
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
@@ -68,6 +88,11 @@ pub fn main(init: std.process.Init) Error!void {
     var kv_disk_max_gib: u64 = 24;
     var stt_model_path: ?[]const u8 = null;
     var stt_ttl_s: u64 = 120;
+    var tts_dir: ?[]const u8 = null;
+    var tts_mimi_path: ?[]const u8 = null;
+    var tts_voices_dir: ?[]const u8 = null;
+    var tts_default_voice: []const u8 = "amy";
+    var tts_ttl_s: u64 = 120;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -153,6 +178,26 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             stt_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--tts-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            tts_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--tts-mimi")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            tts_mimi_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--tts-voices-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            tts_voices_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--tts-voice")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            tts_default_voice = args[i];
+        } else if (std.mem.eql(u8, arg, "--tts-ttl-s")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            tts_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
         } else {
             std.debug.print("unknown argument: {s}\n", .{arg});
             printUsage();
@@ -228,6 +273,41 @@ pub fn main(init: std.process.Init) Error!void {
             std.debug.print("warning: --stt-model ignored (rebuild with -Denable-stt=true or -Dprofile=voice-1m)\n", .{});
         }
 
+        var tts_engine: ?audio.tts.voxtream3.Voxtream3Tts = null;
+        defer if (tts_engine) |*e| e.deinit();
+        var tts_bridge: TtsArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
+        var tts_backend: ?audio.TtsBackend = null;
+        if (comptime serve_options.enable_tts) {
+            if (tts_dir) |td| {
+                const mimi_path = tts_mimi_path orelse return error.InvalidArguments;
+                const tts_img: [:0]const u8 = @embedFile("tts_kernel_image");
+                tts_engine = try audio.tts.voxtream3.Voxtream3Tts.open(gpa, io, .{
+                    .model_dir = td,
+                    .mimi_path = mimi_path,
+                    .voices_dir = tts_voices_dir,
+                    .default_voice = tts_default_voice,
+                }, tts_img);
+                tts_engine.?.keep_warm_in_vram = tts_ttl_s > 0;
+                tts_engine.?.vram_ceiling_bytes = vram_max_mib * (1 << 20);
+                tts_engine.?.residency_hook = .{
+                    .ctx = &tts_bridge,
+                    .acquireFn = TtsArbiterBridge.acquire,
+                    .releaseFn = TtsArbiterBridge.release,
+                };
+                sched.arbiter.register(.tts, .{
+                    .initial_state = .cold,
+                    .pinned_bytes = tts_engine.?.requiredVramBytes(),
+                    .idle_ttl_ms = tts_ttl_s * 1000,
+                    .evict_ctx = &tts_engine.?,
+                    .evictFn = audio.tts.voxtream3.Voxtream3Tts.evictCallback,
+                });
+                tts_backend = tts_engine.?.asBackend();
+                std.debug.print("loaded VoXtream3 + Mimi TTS from {s} (0 MiB VRAM at rest, voice={s}, ttl={d}s)\n", .{ td, tts_default_voice, tts_ttl_s });
+            }
+        } else if (tts_dir != null) {
+            std.debug.print("warning: --tts-dir ignored (rebuild with -Denable-tts=true or -Dprofile=voice-1m)\n", .{});
+        }
+
         try serve.http.serveMultiClient(gpa, io, &sched, .{
             .host = host,
             .port = port,
@@ -238,6 +318,7 @@ pub fn main(init: std.process.Init) Error!void {
             .max_vram_ceiling_mib = vram_max_mib,
             .audio_ctx = .{
                 .stt = stt_backend,
+                .tts = tts_backend,
                 .stt_compiled = serve_options.enable_stt,
                 .tts_compiled = serve_options.enable_tts,
             },
@@ -299,6 +380,11 @@ fn printUsage() void {
         \\  --kv-disk-max-gib <GiB>     Max L3 disk cache size in GiB when --kv-disk-dir is set (default: 24)
         \\  --stt-model <path>          Cohere Transcribe 2.0 Nano GGUF for /v1/audio/transcriptions (-Denable-stt=true)
         \\  --stt-ttl-s <sec>           Idle VRAM residency TTL for STT before evicting to pinned RAM (default: 120)
+        \\  --tts-dir <dir>             VoXtream3 snapshot directory for /v1/audio/speech (-Denable-tts=true)
+        \\  --tts-mimi <path>           Kyutai Mimi safetensors path (required when --tts-dir is set)
+        \\  --tts-voices-dir <dir>      Directory of cached <voice>.vxp speaker prompt files
+        \\  --tts-voice <name>          Default speaker voice name (default: amy)
+        \\  --tts-ttl-s <sec>           Idle VRAM residency TTL for TTS before evicting to pinned RAM (default: 120)
         \\
     , .{});
 }

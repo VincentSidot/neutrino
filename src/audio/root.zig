@@ -19,12 +19,18 @@ pub const stt = struct {
     /// Pure-Zig CUDA Driver API runner for Cohere Transcribe 2.0 Nano.
     pub const cohere2 = @import("stt/cohere2.zig");
 };
-/// Text-to-Speech phonemizer and multi-stack GGUF validators (`#74`).
+/// Text-to-Speech phonemizer, Safetensors loader, multi-stack GGUF validators, and VoXtream3 + Mimi GPU runner (`#74`).
 pub const tts = struct {
+    /// Zero-dependency Safetensors header parser and byte-range reader.
+    pub const safetensors = @import("tts/safetensors.zig");
     /// Zero-link runtime `libespeak-ng.so.1` IPA phonemizer and VoXtream3 phoneme vocab.
     pub const phonemizer = @import("tts/phonemizer.zig");
     /// VoXtream3 4-GGUF stack validator (`temp_former`, `dep_former`, `mog_head`, `mimi_decoder_transformer`).
     pub const voxtream3_gguf = @import("tts/voxtream3_gguf.zig");
+    /// Streaming Kyutai Mimi GPU decoder (`1920` samples / 80 ms @ 24 kHz per frame).
+    pub const mimi = @import("tts/mimi.zig");
+    /// Pure-Zig CUDA Driver API streaming VoXtream3 + Mimi TTS engine.
+    pub const voxtream3 = @import("tts/voxtream3.zig");
 };
 
 /// Errors returned by pluggable STT and TTS engines.
@@ -144,6 +150,9 @@ test {
     _ = mel;
     _ = stt.cohere2_gguf;
     _ = stt.cohere2;
+    _ = tts.safetensors;
     _ = tts.phonemizer;
     _ = tts.voxtream3_gguf;
+    _ = tts.mimi;
+    _ = tts.voxtream3;
 }

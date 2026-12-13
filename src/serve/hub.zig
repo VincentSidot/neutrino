@@ -31,8 +31,6 @@ pub const Config = struct {
     ui_dir: ?[]const u8 = null,
     /// Optional Bearer token required on all `/v1/*` endpoints (`--api-key`, `#44`).
     api_key: ?[]const u8 = null,
-    /// Optional advertised model identifier override (`--model-name`; defaults to loaded GGUF name).
-    model_name: ?[]const u8 = null,
     /// Hard safety cap on card VRAM ceiling writable via `/v1/vram/budget` (`#44`).
     max_vram_ceiling_mib: u64 = 22 * 1024,
     /// Maximum concurrent live TCP connections in multi-client mode (`#50`).

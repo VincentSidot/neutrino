@@ -475,20 +475,26 @@ pub fn verifyDraftCompatible(
     if (!DraftModel.head_q4k) {
         return weights.verifyCompatible(header, DraftModel.profile.arch, DraftModel.layout.placements, diag);
     }
+    var local_diag: weights.gguf.Diagnostic = .{};
+    const out_diag = diag orelse &local_diag;
+    const arch = header.getString("general.architecture") catch return error.ArchMismatch;
+    if (!std.mem.eql(u8, arch, DraftModel.profile.arch)) return error.ArchMismatch;
+
     const src_output = comptime blk: {
         @setEvalBranchQuota(100_000);
         break :blk MainModel.profile.find("output.weight").?;
     };
-    for (DraftModel.layout.placements) |placed| {
-        if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
-            const got = header.findTensor("output.weight") orelse return error.TensorMissing;
-            if (got.format != src_output.format) return error.TensorFormatMismatch;
-            if (!std.mem.eql(u64, got.shape, src_output.shape)) return error.TensorShapeMismatch;
-            if (got.bytes != src_output.bytes) return error.TensorBytesMismatch;
-        } else {
-            try weights.verifyCompatible(header, DraftModel.profile.arch, (&placed)[0..1], diag);
-        }
+    for (DraftModel.layout.placements, 0..) |placed, index| {
+        const want = if (std.mem.eql(u8, placed.tensor.name, "output.weight")) src_output else placed.tensor;
+        out_diag.tensor_index = index;
+        out_diag.setSubject(want.name);
+        const got = header.findTensor(want.name) orelse return error.TensorMissing;
+        if (got.format != want.format) return error.TensorFormatMismatch;
+        if (!std.mem.eql(u64, got.shape, want.shape)) return error.TensorShapeMismatch;
+        if (got.bytes != want.bytes) return error.TensorBytesMismatch;
     }
+    out_diag.tensor_index = null;
+    out_diag.subject_len = 0;
 }
 
 /// Loads a model weight arena from `model_path` using runtime tensor offsets

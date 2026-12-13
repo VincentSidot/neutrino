@@ -211,11 +211,10 @@ pub fn serveMultiClient(
     var hub = MultiClientHub.init(gpa, io, sched, config);
     defer hub.deinit();
 
-    const active_model = config.model_name orelse sched.model_name;
     const ps = sched.poolStats();
     std.debug.print(
         "neutrino-serve (multi-client) listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, vram={d}/{d} MiB)\n",
-        .{ config.host, config.port, active_model, scheduler.ContinuousScheduler.max_ctx, ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
+        .{ config.host, config.port, sched.model_name, scheduler.ContinuousScheduler.max_ctx, ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
     );
 
     const accept_thread = std.Thread.spawn(.{}, acceptLoop, .{ &hub, &listener }) catch return error.OutOfMemory;
@@ -313,10 +312,9 @@ pub fn serve(
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
-    const active_model = config.model_name orelse sess.model_name;
     std.debug.print(
         "neutrino-serve listening on http://{s}:{d} (model={s}, max_ctx={d}, vram={d}/{d} MiB)\n",
-        .{ config.host, config.port, active_model, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
+        .{ config.host, config.port, sess.model_name, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
     );
 
     var mstore = metrics.MetricsStore.init(io);
@@ -547,7 +545,7 @@ fn dispatchRequest(
         return;
     }
 
-    const active_model = config.model_name orelse backend.modelName();
+    const active_model = backend.modelName();
     if (method == .GET and std.mem.eql(u8, path, "/v1/metrics")) {
         const body = try mstore.renderJson(gpa, serverSnapshotFromTelemetry(active_model, backend.telemetry()));
         defer gpa.free(body);
@@ -618,7 +616,7 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try handleCompletions(gpa, io, backend, mstore, config, req, req_id);
+        try handleCompletions(gpa, io, backend, mstore, req, req_id);
         return;
     }
 
@@ -1378,11 +1376,10 @@ fn handleChatCompletions(
                 .extra_headers = &sse_headers,
             },
         });
-        const active_model = config.model_name orelse backend.modelName();
         var sse_ctx: SseChatContext = .{
             .gpa = gpa,
             .bw = &bw,
-            .model = active_model,
+            .model = backend.modelName(),
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
@@ -1476,8 +1473,7 @@ fn handleChatCompletions(
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        const active_model = config.model_name orelse backend.modelName();
-        try openai.formatChatResponseForModel(gpa, &out, active_model, req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
+        try openai.formatChatResponseForModel(gpa, &out, backend.modelName(), req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         const finish_str = if (stats.finish_reason == .length)
             "length"
@@ -1495,7 +1491,6 @@ fn handleCompletions(
     io: std.Io,
     backend: Backend,
     mstore: *metrics.MetricsStore,
-    config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
@@ -1573,11 +1568,10 @@ fn handleCompletions(
                 .extra_headers = &sse_headers,
             },
         });
-        const active_model = config.model_name orelse backend.modelName();
         var sse_ctx: SseCompletionContext = .{
             .gpa = gpa,
             .bw = &bw,
-            .model = active_model,
+            .model = backend.modelName(),
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
@@ -1624,8 +1618,7 @@ fn handleCompletions(
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        const active_model = config.model_name orelse backend.modelName();
-        try openai.formatCompletionResponseForModel(gpa, &out, active_model, req_id, created, acc.content.items, stats);
+        try openai.formatCompletionResponseForModel(gpa, &out, backend.modelName(), req_id, created, acc.content.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         logStats("cmpl", false, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());

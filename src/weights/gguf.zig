@@ -171,7 +171,8 @@ pub const Diagnostic = struct {
         return self.subject_buf[0..self.subject_len];
     }
 
-    fn setSubject(self: *Diagnostic, name: []const u8) void {
+    /// Sets the diagnostic subject key or tensor name (truncated to `max_name_len`).
+    pub fn setSubject(self: *Diagnostic, name: []const u8) void {
         self.subject_len = @min(name.len, self.subject_buf.len);
         @memcpy(self.subject_buf[0..self.subject_len], name[0..self.subject_len]);
     }

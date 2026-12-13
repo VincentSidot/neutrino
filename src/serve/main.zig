@@ -175,7 +175,6 @@ pub fn main(init: std.process.Init) Error!void {
             .auto_vram = auto_vram,
             .ui_dir = ui_dir,
             .api_key = api_key,
-            .model_name = model_name,
             .max_vram_ceiling_mib = vram_max_mib,
         });
     } else {
@@ -196,7 +195,6 @@ pub fn main(init: std.process.Init) Error!void {
             .default_reasoning_effort = reasoning_effort,
             .ui_dir = ui_dir,
             .api_key = api_key,
-            .model_name = model_name,
         });
     }
 }

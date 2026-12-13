@@ -305,12 +305,21 @@ pub const Table = struct {
         return ptr;
     }
 
-    /// Asynchronously asks the OS to fault the entire mapped PLE shard into the
-    /// page cache (`MADV_WILLNEED`, no-op when unmapped or non-Linux).
+    /// Asynchronously asks the OS to fault only the mapped PLE tensor byte range
+    /// into the page cache (`MADV_WILLNEED`, no-op when unmapped or non-Linux).
+    /// Bounding to `[tensor_start .. tensor_end)` avoids needlessly faulting
+    /// preceding GPU weight tensors on single-file GGUFs.
     pub fn prefetch(self: *const Table) void {
         if (comptime builtin.os.tag != .linux) return;
         const mem = self.mapped orelse return;
-        _ = std.os.linux.madvise(@constCast(mem.ptr), mem.len, std.os.linux.MADV.WILLNEED);
+        const start = std.math.cast(usize, self.tensor_start) orelse return;
+        if (start >= mem.len) return;
+        const table_bytes = std.math.cast(usize, self.row_count * self.row_bytes) orelse mem.len;
+        const end = @min(mem.len, start +| table_bytes);
+        const page_start = start & ~@as(usize, direct_page_bytes - 1);
+        const len = end - page_start;
+        if (len == 0) return;
+        _ = std.os.linux.madvise(@constCast(mem.ptr + page_start), len, std.os.linux.MADV.WILLNEED);
     }
 
     /// Asynchronously prefetches only the pages backing `rows` (`MADV_WILLNEED`,

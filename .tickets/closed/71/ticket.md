@@ -1,7 +1,7 @@
 ---
 id: 71
 title: Bootstrap tau agent harness (~/dev/perso/zig/tau): taud headless daemon + scriptable CLI
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot13-tau-engine
@@ -31,6 +31,10 @@ Build **`tau` (`τ`)** in a separate pure-Zig repository (`~/dev/perso/zig/tau`)
 ## Log
 
 - 2026-12-11 created (OPEN); follows #68, #69, #70.
+- 2026-12-13 note: M0 completed in ~/dev/perso/zig/tau: fresh pure-Zig 0.17.1 static single-binary (451 KiB statically linked ELF, zero libc), 7-module architecture (protocol, store, llm, tools, core, daemon, cli), docs/SPEC.md + AGENTS.md + zlinter (0 errors, 0 warnings) + pre-commit hook, live-verified tau daemon + tau health/tools over Unix domain socket with fail-fast when daemon is not running.
+- 2026-12-13 note: M1 completed in ~/dev/perso/zig/tau (commit on main): JSONL append-only session tree store + atomic refs, builtin tools (read/edit/bash), streaming HTTP/SSE neutrino client + MockClient, pure core multi-step agent loop, multi-threaded daemon SSE routes, and full M1 CLI (new/send/ls/tree/rollback/cancel/rm + piped stdin + --tool-mode/--allowed-tools). 730 KiB static ELF (no libc), zlinter 0 errors / 0 warnings, all unit tests + live CLI/daemon/SSE/tools E2E smoke test pass.
+- 2026-12-13 note: Completed all V0 milestones (M0-M4) in ~/dev/perso/zig/tau (1.1 MiB static ELF without libc, 0 lint errors / 0 warnings across 8 modules: protocol, store, llm, tools, mcp, core, daemon, cli). Live E2E GPU verified against neutrino-serve full-1m (RTX 3090, peak 22,298 MiB, 1950 MHz, 47.1 C): multi-step read tool + allowed_tools (cached 576/695, mtp 77.8%), custom .tau/tools/gpu_probe.zon with real /v1/vram/budget handoff (GPU_HANDOFF_OK, cached 704/759), multimodal --image test-1.jpeg (509.7 ms TTFT, exact newspaper recognition), tau distill Read-Distill-Drop (1 clean parent node n12), and surgical tau compact (evicted_cache=true, namespace rotated, * n13 <- n1 [compact]).
+- 2026-12-13 OPEN -> CLOSED
 
 ## Attachments
 

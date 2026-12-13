@@ -806,22 +806,47 @@ fn handleSessions(
 
         var prompt_ids: []u32 = &.{};
         defer if (prompt_ids.len > 0) gpa.free(prompt_ids);
+        var raw_images: std.ArrayList(vision.RgbImage) = .empty;
+        defer {
+            for (raw_images.items) |*img| {
+                if (img.pixels.len > 0) img.deinit(gpa);
+            }
+            raw_images.deinit(gpa);
+        }
+        var tools_block: ?[]u8 = null;
+        defer if (tools_block) |tb| gpa.free(tb);
+        if (p.tools) |tools| {
+            if (tools.len > 0) {
+                tools_block = try tool_call.formatToolsSection(gpa, tools);
+            }
+        }
         if (p.messages) |raw_msgs| {
             if (raw_msgs.len == 0) {
                 try respondError(req, .bad_request, "messages must not be empty");
                 return;
             }
-            var built = buildChatMessages(gpa, raw_msgs, null) catch {
-                try respondError(req, .bad_request, "invalid message content");
-                return;
+            var built = buildChatMessages(gpa, raw_msgs, &raw_images) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                    return;
+                },
             };
             defer built.deinit(gpa);
+            if (raw_images.items.len > 0 and !backend.hasVision()) {
+                try respondError(req, .bad_request, "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>");
+                return;
+            }
             const effort = resolveReasoningEffort(.{
                 .messages = raw_msgs,
                 .reasoning_effort = p.reasoning_effort,
                 .enable_thinking = p.enable_thinking,
             }, config.default_reasoning_effort);
-            prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{ .reasoning_effort = effort, .add_generation_prompt = false }) catch {
+            prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
+                .reasoning_effort = effort,
+                .add_generation_prompt = false,
+                .tools_block = tools_block,
+            }) catch {
                 try respondError(req, .bad_request, "failed to tokenize messages");
                 return;
             };
@@ -839,7 +864,10 @@ fn handleSessions(
             return;
         }
 
-        switch (hub.runControl(.{ .create_session = prompt_ids })) {
+        switch (hub.runControl(.{ .create_session = .{
+            .tokens = prompt_ids,
+            .raw_images = raw_images.items,
+        } })) {
             .created => |info| {
                 var buf: [384]u8 = undefined;
                 const resp_body = std.mem.print(
@@ -1206,12 +1234,14 @@ fn handleChatCompletions(
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    // Capture optional cache headers before reading body (readerExpectContinue invalidates head strings).
+    // Capture optional cache & tool-mode headers before reading body (readerExpectContinue invalidates head strings).
     var hdr_policy_buf: [32]u8 = undefined;
     const hdr_policy = copyRequestHeader(req, "x-neutrino-cache-policy", &hdr_policy_buf);
     var hdr_ns_buf: [128]u8 = undefined;
     const hdr_ns = copyRequestHeader(req, "x-neutrino-namespace", &hdr_ns_buf) orelse
         copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
+    var hdr_tool_mode_buf: [16]u8 = undefined;
+    const hdr_tool_mode = copyRequestHeader(req, "x-neutrino-tool-mode", &hdr_tool_mode_buf);
 
     const body = (try readBodyOr413(gpa, req, false)) orelse return;
     defer gpa.free(body);
@@ -1300,6 +1330,12 @@ fn handleChatCompletions(
         .normal;
     const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
 
+    var single_tool_buf: [1][]const u8 = undefined;
+    const tool_ctrl = openai.resolveToolControl(payload, hdr_tool_mode, &single_tool_buf) catch {
+        try respondError(req, .bad_request, "invalid tool_mode or tool_choice (expected: auto, none, required)");
+        return;
+    };
+
     const gen_opts: session.GenerateOptions = .{
         .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 10240,
         .sampling = .{
@@ -1312,6 +1348,8 @@ fn handleChatCompletions(
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
+        .tool_mode = tool_ctrl.mode,
+        .allowed_tools = tool_ctrl.allowed_tools,
     };
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));

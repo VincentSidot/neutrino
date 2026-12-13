@@ -10,6 +10,7 @@ const scheduler = @import("scheduler.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const tool_call = @import("tool_call.zig");
+const tool_mask = @import("tool_mask.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,6 +64,10 @@ pub const ChatRequest = struct {
     session_key: ?[]const u8 = null,
     /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
     cache_policy: ?[]const u8 = null,
+    /// Optional dynamic subset of allowed tool names enforced at sampling time (`#70`).
+    allowed_tools: ?[]const []const u8 = null,
+    /// Optional dynamic tool-calling mode (`"auto"`, `"none"`, `"required"`, `#70`).
+    tool_mode: ?[]const u8 = null,
 };
 
 /// Parsed OpenAI `/v1/completions` request payload.
@@ -84,6 +89,10 @@ pub const CompletionRequest = struct {
     session_key: ?[]const u8 = null,
     /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
     cache_policy: ?[]const u8 = null,
+    /// Optional dynamic subset of allowed tool names enforced at sampling time (`#70`).
+    allowed_tools: ?[]const []const u8 = null,
+    /// Optional dynamic tool-calling mode (`"auto"`, `"none"`, `"required"`, `#70`).
+    tool_mode: ?[]const u8 = null,
 };
 
 /// Parsed `POST /v1/cache/pin` request payload (`#69`).
@@ -96,6 +105,7 @@ pub const CachePinRequest = struct {
 pub const CreateSessionRequest = struct {
     prompt: ?[]const u8 = null,
     messages: ?[]const MessageJson = null,
+    tools: ?[]const std.json.Value = null,
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
 };
@@ -331,14 +341,68 @@ pub fn buildChatMessages(
     return result;
 }
 
-/// True when `tools` is non-empty and `tool_choice` is not `"none"`.
+/// True when `tools` is non-empty. Always retains the `<tools>` schema inside
+/// the system prompt even when `tool_choice == "none"` or `tool_mode == "none"`
+/// so switching tool modes preserves 100 % KV prefix cache hits (`#70`).
 pub fn toolsEnabled(payload: ChatRequest) bool {
     const tools = payload.tools orelse return false;
-    if (tools.len == 0) return false;
-    if (payload.tool_choice) |tc| {
-        if (tc == .string and std.mem.eql(u8, tc.string, "none")) return false;
+    return tools.len > 0;
+}
+
+/// Resolved per-request dynamic tool-calling constraints enforced in the sampler (`#70`).
+pub const ToolControl = struct {
+    mode: tool_mask.ToolMode = .auto,
+    allowed_tools: []const []const u8 = &.{},
+};
+
+/// Resolves dynamic `tool_mode` and `allowed_tools` from `payload`, optional
+/// `X-Neutrino-Tool-Mode` header, and standard OpenAI `tool_choice` (`"auto"`,
+/// `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`).
+pub fn resolveToolControl(
+    payload: ChatRequest,
+    hdr_tool_mode: ?[]const u8,
+    single_tool_buf: *[1][]const u8,
+) error{InvalidToolMode}!ToolControl {
+    var mode: tool_mask.ToolMode = .auto;
+    var mode_explicit = false;
+    var allowed: []const []const u8 = &.{};
+
+    if (payload.tool_mode orelse hdr_tool_mode) |raw_mode| {
+        mode = tool_mask.ToolMode.parse(raw_mode) orelse return error.InvalidToolMode;
+        mode_explicit = true;
+    } else if (payload.tool_choice) |tc| {
+        switch (tc) {
+            .string => |s| {
+                mode = tool_mask.ToolMode.parse(s) orelse return error.InvalidToolMode;
+                mode_explicit = true;
+            },
+            .object => |obj| {
+                if (obj.get("function")) |fn_val| {
+                    if (fn_val == .object) {
+                        if (fn_val.object.get("name")) |nv| {
+                            if (nv == .string and nv.string.len > 0) {
+                                mode = .required;
+                                mode_explicit = true;
+                                single_tool_buf[0] = nv.string;
+                                allowed = single_tool_buf[0..1];
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
     }
-    return true;
+
+    if (payload.allowed_tools) |at| {
+        if (at.len == 0) {
+            if (!mode_explicit) mode = .none;
+        } else {
+            allowed = at;
+        }
+    }
+
+    return .{ .mode = mode, .allowed_tools = allowed };
 }
 
 /// Formats one SSE `data: {...}\n\n` chunk for `/v1/chat/completions`.
@@ -651,4 +715,58 @@ test "ChatRequest parses cache_namespace, session_key, and cache_policy (#69)" {
     try std.testing.expectEqual(disk_cache.hashNamespace("sess-42"), disk_cache.hashNamespace("sess-42"));
     try std.testing.expect(disk_cache.hashNamespace("sess-42") != disk_cache.hashNamespace("sess-43"));
     try std.testing.expectEqual(@as(u64, 0), disk_cache.hashNamespace(null));
+}
+
+test "resolveToolControl handles allowed_tools, tool_mode, and OpenAI tool_choice (#70)" {
+    const gpa = std.testing.allocator;
+    var single_buf: [1][]const u8 = undefined;
+
+    // 1. Explicit tool_mode + allowed_tools
+    const r1 =
+        \\{"messages":[{"role":"user","content":"hi"}],"tool_mode":"required","allowed_tools":["read_file","grep"]}
+    ;
+    const p1 = try std.json.parseFromSlice(ChatRequest, gpa, r1, .{ .ignore_unknown_fields = true });
+    defer p1.deinit();
+    const c1 = try resolveToolControl(p1.value, null, &single_buf);
+    try std.testing.expectEqual(tool_mask.ToolMode.required, c1.mode);
+    try std.testing.expectEqual(@as(usize, 2), c1.allowed_tools.len);
+    try std.testing.expectEqualStrings("read_file", c1.allowed_tools[0]);
+
+    // 2. OpenAI tool_choice: "none" maps to .none while toolsEnabled stays true (0 KV invalidation!)
+    const r2 =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"bash"}}],"tool_choice":"none"}
+    ;
+    const p2 = try std.json.parseFromSlice(ChatRequest, gpa, r2, .{ .ignore_unknown_fields = true });
+    defer p2.deinit();
+    try std.testing.expect(toolsEnabled(p2.value));
+    const c2 = try resolveToolControl(p2.value, null, &single_buf);
+    try std.testing.expectEqual(tool_mask.ToolMode.none, c2.mode);
+
+    // 3. OpenAI tool_choice object forces single tool
+    const r3 =
+        \\{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function","function":{"name":"edit"}}}
+    ;
+    const p3 = try std.json.parseFromSlice(ChatRequest, gpa, r3, .{ .ignore_unknown_fields = true });
+    defer p3.deinit();
+    const c3 = try resolveToolControl(p3.value, null, &single_buf);
+    try std.testing.expectEqual(tool_mask.ToolMode.required, c3.mode);
+    try std.testing.expectEqual(@as(usize, 1), c3.allowed_tools.len);
+    try std.testing.expectEqualStrings("edit", c3.allowed_tools[0]);
+
+    // 4. Empty allowed_tools implies .none when mode is not explicitly set
+    const r4 =
+        \\{"messages":[{"role":"user","content":"hi"}],"allowed_tools":[]}
+    ;
+    const p4 = try std.json.parseFromSlice(ChatRequest, gpa, r4, .{ .ignore_unknown_fields = true });
+    defer p4.deinit();
+    const c4 = try resolveToolControl(p4.value, null, &single_buf);
+    try std.testing.expectEqual(tool_mask.ToolMode.none, c4.mode);
+
+    // 5. Invalid tool_mode returns error.InvalidToolMode
+    const r5 =
+        \\{"messages":[{"role":"user","content":"hi"}],"tool_mode":"bogus"}
+    ;
+    const p5 = try std.json.parseFromSlice(ChatRequest, gpa, r5, .{ .ignore_unknown_fields = true });
+    defer p5.deinit();
+    try std.testing.expectError(error.InvalidToolMode, resolveToolControl(p5.value, null, &single_buf));
 }

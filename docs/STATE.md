@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-12.
+2026-12-13.
 
 ## Where the project is
 
@@ -14,14 +14,15 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
    40-layer hybrid GDN (30) + PLE/Engram (1, host `mmap`/`io_uring`) + sparse
    top-512 QSA (10) + 256+1 MoE + native MTP (`blk.40`), continuous batching
    up to `8` concurrent slots and `1M` pooled context (`SealKV q4_1` + 2-tier
-   pinned host KV), Elastic MoE VRAM (`--auto-vram`), Free Agent Fork & Exact
-   Merge, batched prefill (`r=1024`), ephemeral multimodal vision (`--mmproj`,
-   `Qwen4-35B-A3B-mmproj-BF16.gguf`, `0 MiB` VRAM at rest, OpenAI `image_url`),
-   L3 NVMe Merkle CoW disk cold store (`--kv-disk-dir`, `--kv-disk-max-gib`),
-   cache lifecycle control (`/v1/cache/stats`, `/v1/cache/pin`,
-   `DELETE /v1/cache/namespace/:id`, `cache_namespace`/`cache_policy`),
-   OpenAI HTTP/SSE server with tool calling, embedded Web UI (`/`), and live
-   metrics (`/metrics`).
+   pinned host KV), Elastic MoE VRAM (`--auto-vram`), multimodal Free Agent
+   Fork & Exact Merge (`/v1/sessions`), batched prefill (`r=1024`), ephemeral
+   multimodal vision (`--mmproj`, `Qwen4-35B-A3B-mmproj-BF16.gguf`, `0 MiB`
+   VRAM at rest, OpenAI `image_url`), L3 NVMe Merkle CoW disk cold store
+   (`--kv-disk-dir`, `--kv-disk-max-gib`), cache lifecycle control
+   (`/v1/cache/stats`, `/v1/cache/pin`, `DELETE /v1/cache/namespace/:id`,
+   `cache_namespace`/`cache_policy`), OpenAI HTTP/SSE server with tool calling
+   and zero-invalidation dynamic `allowed_tools` / `tool_mode` sampler masking,
+   embedded Web UI (`/`), and live metrics (`/metrics`).
 2. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).
@@ -39,7 +40,7 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
 | Batched prefill (`r=1024`, F16 KV) | `1024` / `2048` tok (`max_ctx=4096`) | **`4,591`** / **`4,526 tok/s`** | `223` / `453 ms` | `21,081 MiB` | **`25.2x`** vs `r=1` |
 | Batched prefill (`full-1m`, `kv_host+q4_1+elastic`, `IMMA.16832` idx) | `8k` / `76k` / `150k` live (`r=1024`) | **`3,066`** / **`2,837`** / **`2,574 tok/s`** | `2.59 s` / `26.7 s` / `58.2 s` | `21,952 MiB` | 100 % NIAH @ 76k & 150k |
 | Live `full-1m --auto-vram` serve (`K<=5` + `Q4_K` MTP + MM Radix) | tech / code-edit / vision repeat | **`227.5`** / **`247.1`** / **`225.3 tok/s`** | MM Turn 2 `ttft 124 ms` (`99 %` hit) | `21,904–22,288 MiB` | `100.0%` MoE hit rate |
-| Free Agent Fork / Exact Branch Merge | `2055`-tok sparse (`4` forks, `0` KV copy) | fork **`<= 364 us`** | merge `30.6 ms` | `21,351 MiB` | 10/10 bit-exact vs cold |
+| Free Agent Fork / Exact Branch Merge | `2055`-tok sparse (`4` forks) + multimodal (`#70`) | fork **`<= 364 us`** (`974 us` MM) | merge `30.6` / `50.0 ms` | `21,351–22,298 MiB` | 10/10 bit-exact + exact M-RoPE |
 | Elastic MoE VRAM (`-Delastic-vram=true`) | `160 x 104 MiB` slabs (`--auto-vram`) | **`171.0 tok/s`** @ 100 % | shrink `-4/-8 GiB` in `51 ms` | `12.9–21.3 GiB` | 32/32 bit-exact |
 | Ephemeral Vision (`--mmproj`, `#67`) | Pure-Zig JPEG/PNG + TF32 27L ViT + M-RoPE | `300` tok (`640x488`) | `337 ms` (incl. HtoD) | `0 MiB` at rest (`<= 22 GiB` peak) | KL **`2.07e-3`**, `cos 0.9980` |
 

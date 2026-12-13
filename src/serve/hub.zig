@@ -115,6 +115,7 @@ const Submission = struct {
     prompt_ids: []u32,
     opts: session.GenerateOptions,
     owned_stops: [][]u8,
+    owned_allowed_tools: [][]u8 = &.{},
     raw_images: []vision.RgbImage = &.{},
     session_id: ?scheduler.SessionId = null,
 
@@ -122,6 +123,8 @@ const Submission = struct {
         gpa.free(self.prompt_ids);
         for (self.owned_stops) |s| gpa.free(s);
         if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
+        for (self.owned_allowed_tools) |s| gpa.free(s);
+        if (self.owned_allowed_tools.len > 0) gpa.free(self.owned_allowed_tools);
         for (self.raw_images) |*img| img.deinit(gpa);
         if (self.raw_images.len > 0) gpa.free(self.raw_images);
     }
@@ -130,7 +133,10 @@ const Submission = struct {
 /// Control-plane RPC operation dispatched to the GPU scheduler thread.
 pub const ControlOp = union(enum) {
     list_sessions,
-    create_session: []const u32,
+    create_session: struct {
+        tokens: []const u32,
+        raw_images: []const vision.RgbImage = &.{},
+    },
     fork_session: scheduler.SessionId,
     merge_sessions: struct {
         ids: []const scheduler.SessionId,
@@ -181,6 +187,7 @@ const ActiveEntry = struct {
     sched_id: scheduler.RequestId,
     channel: *Channel,
     owned_stops: [][]u8,
+    owned_allowed_tools: [][]u8 = &.{},
     hub: *MultiClientHub,
 
     fn sink(self: *ActiveEntry) session.DeltaSink {
@@ -195,6 +202,8 @@ const ActiveEntry = struct {
     fn freeStops(self: *ActiveEntry, gpa: Allocator) void {
         for (self.owned_stops) |s| gpa.free(s);
         if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
+        for (self.owned_allowed_tools) |s| gpa.free(s);
+        if (self.owned_allowed_tools.len > 0) gpa.free(self.owned_allowed_tools);
     }
 };
 
@@ -486,10 +495,34 @@ pub const MultiClientHub = struct {
                 };
             }
         }
+        var owned_allowed_tools: [][]u8 = &.{};
+        if (opts.allowed_tools.len > 0) {
+            owned_allowed_tools = self.gpa.alloc([]u8, opts.allowed_tools.len) catch {
+                for (owned_stops) |s| self.gpa.free(s);
+                if (owned_stops.len > 0) self.gpa.free(owned_stops);
+                self.gpa.free(prompt_copy);
+                ch.release(self.gpa);
+                return error.OutOfMemory;
+            };
+            @memset(owned_allowed_tools, &.{});
+            for (opts.allowed_tools, 0..) |t, i| {
+                owned_allowed_tools[i] = self.gpa.dupe(u8, t) catch {
+                    for (owned_allowed_tools[0..i]) |prev| self.gpa.free(prev);
+                    self.gpa.free(owned_allowed_tools);
+                    for (owned_stops) |s| self.gpa.free(s);
+                    if (owned_stops.len > 0) self.gpa.free(owned_stops);
+                    self.gpa.free(prompt_copy);
+                    ch.release(self.gpa);
+                    return error.OutOfMemory;
+                };
+            }
+        }
         // Take ownership of raw_images by copying the slice header + pixels into hub-owned slice.
         var owned_imgs: []vision.RgbImage = &.{};
         if (raw_images.len > 0) {
             owned_imgs = self.gpa.dupe(vision.RgbImage, raw_images) catch {
+                for (owned_allowed_tools) |s| self.gpa.free(s);
+                if (owned_allowed_tools.len > 0) self.gpa.free(owned_allowed_tools);
                 for (owned_stops) |s| self.gpa.free(s);
                 if (owned_stops.len > 0) self.gpa.free(owned_stops);
                 self.gpa.free(prompt_copy);
@@ -500,6 +533,7 @@ pub const MultiClientHub = struct {
 
         var owned_opts = opts;
         owned_opts.stop_sequences = owned_stops;
+        owned_opts.allowed_tools = owned_allowed_tools;
 
         self.mu.lockUncancelable(self.io);
         self.inbox.append(self.gpa, .{
@@ -507,11 +541,14 @@ pub const MultiClientHub = struct {
             .prompt_ids = prompt_copy,
             .opts = owned_opts,
             .owned_stops = owned_stops,
+            .owned_allowed_tools = owned_allowed_tools,
             .raw_images = owned_imgs,
             .session_id = session_id,
         }) catch {
             self.mu.unlock(self.io);
             if (owned_imgs.len > 0) self.gpa.free(owned_imgs);
+            for (owned_allowed_tools) |s| self.gpa.free(s);
+            if (owned_allowed_tools.len > 0) self.gpa.free(owned_allowed_tools);
             for (owned_stops) |s| self.gpa.free(s);
             if (owned_stops.len > 0) self.gpa.free(owned_stops);
             self.gpa.free(prompt_copy);
@@ -625,7 +662,21 @@ pub const MultiClientHub = struct {
             for (local_ctrl.items) |ctrl| {
                 const res: ControlResult = switch (ctrl.op) {
                     .list_sessions => if (self.sched.listSessions(self.gpa)) |list| .{ .list = list } else |err| .{ .err = err },
-                    .create_session => |toks| if (self.sched.createSession(toks)) |info| .{ .created = info } else |err| .{ .err = err },
+                    .create_session => |cs| blk: {
+                        if (cs.raw_images.len > 0) {
+                            var mm = self.sched.encodeAndSpliceImages(cs.tokens, cs.raw_images) catch |err| {
+                                std.log.err("session vision encode failed: {t}", .{err});
+                                break :blk .{ .err = err };
+                            };
+                            const info = self.sched.createSessionMultimodal(mm.tokens, mm.images) catch |err| {
+                                mm.deinit(self.gpa);
+                                break :blk .{ .err = err };
+                            };
+                            self.gpa.free(mm.tokens);
+                            break :blk .{ .created = info };
+                        }
+                        break :blk if (self.sched.createSession(cs.tokens)) |info| .{ .created = info } else |err| .{ .err = err };
+                    },
                     .fork_session => |sid| if (self.sched.forkSession(sid)) |fr| .{ .forked = fr } else |err| .{ .err = err },
                     .merge_sessions => |m| if (self.sched.mergeSessions(m.ids, m.sep)) |mr| .{ .merged = mr } else |err| .{ .err = err },
                     .delete_session => |sid| if (self.sched.deleteSession(sid)) |_| .deleted else |err| .{ .err = err },
@@ -661,6 +712,7 @@ pub const MultiClientHub = struct {
                     .sched_id = 0,
                     .channel = sub.channel,
                     .owned_stops = sub.owned_stops,
+                    .owned_allowed_tools = sub.owned_allowed_tools,
                     .hub = self,
                 };
                 var final_prompt: []const u32 = sub.prompt_ids;
@@ -687,10 +739,11 @@ pub const MultiClientHub = struct {
                     final_prompt = spliced_mm.?.tokens;
                 }
 
-                const submit_res = if (spliced_mm) |mm|
+                const submit_res = if (sub.session_id) |sid| (if (spliced_mm) |mm|
+                    self.sched.submitOnSessionMultimodal(sid, mm.tokens, mm.images, sub.opts, entry.sink())
+                else
+                    self.sched.submitOnSession(sid, final_prompt, sub.opts, entry.sink())) else if (spliced_mm) |mm|
                     self.sched.submitMultimodal(mm.tokens, mm.images, sub.opts, entry.sink())
-                else if (sub.session_id) |sid|
-                    self.sched.submitOnSession(sid, final_prompt, sub.opts, entry.sink())
                 else
                     self.sched.submit(final_prompt, sub.opts, entry.sink());
                 const sched_id = submit_res catch |err| {

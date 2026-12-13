@@ -29,6 +29,7 @@ const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
+const tool_mask = @import("tool_mask.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
@@ -86,6 +87,17 @@ pub const PromptImage = struct {
     pub fn deinit(self: *PromptImage, gpa: Allocator) void {
         gpa.free(self.embd);
         self.* = undefined;
+    }
+
+    /// Deep-clones this `PromptImage` (for persistent multimodal session fork/merge, `#70`).
+    pub fn clone(self: PromptImage, gpa: Allocator) Allocator.Error!PromptImage {
+        return .{
+            .token_offset = self.token_offset,
+            .nx = self.nx,
+            .ny = self.ny,
+            .embd = try gpa.dupe(f32, self.embd),
+            .content_hash = self.content_hash,
+        };
     }
 };
 
@@ -265,8 +277,9 @@ const Request = struct {
     swapped_snap: ?page_cache.RecurrentSnapshot = null,
     /// Optional persistent session (`#28`) that owns this request's lineage.
     session_id: ?SessionId = null,
-    /// Per-request RNG & streaming text state.
+    /// Per-request RNG, dynamic tool-name mask (`#70`), & streaming text state.
     samp: sampler.Sampler,
+    tool_mask: tool_mask.ToolMask = .{},
     stream_dec: tokenizer.StreamDecoder = .{},
     stop_matcher: session.StopMatcher,
     in_thinking: bool = false,
@@ -346,6 +359,59 @@ fn imageCacheKey(content_hash: u64, rel_idx: u32) u32 {
     return 0x8000_0000 | @as(u32, @truncate(x));
 }
 
+const MultimodalMeta = struct {
+    mrope_pos: std.ArrayList([3]u32) = .empty,
+    cache_tokens: std.ArrayList(u32) = .empty,
+    rope_delta: u32 = 0,
+
+    fn deinit(self: *MultimodalMeta, gpa: Allocator) void {
+        self.mrope_pos.deinit(gpa);
+        self.cache_tokens.deinit(gpa);
+    }
+};
+
+fn buildMultimodalMeta(
+    gpa: Allocator,
+    tokens: []const u32,
+    images: []const PromptImage,
+    extra_cap: usize,
+) Allocator.Error!MultimodalMeta {
+    var out: MultimodalMeta = .{};
+    errdefer out.deinit(gpa);
+    if (images.len == 0) return out;
+
+    try out.mrope_pos.ensureTotalCapacity(gpa, tokens.len + extra_cap);
+    try out.cache_tokens.ensureTotalCapacity(gpa, tokens.len + extra_cap);
+    try out.mrope_pos.resize(gpa, tokens.len);
+    out.cache_tokens.appendSliceAssumeCapacity(tokens);
+
+    var img_i: usize = 0;
+    var rope_cursor: u32 = 0;
+    var k: usize = 0;
+    while (k < tokens.len) {
+        if (img_i < images.len and k == images[img_i].token_offset) {
+            const im = images[img_i];
+            const img_h = if (im.content_hash != 0) im.content_hash else hashPromptImageFallback(im);
+            const n_tok: usize = im.nTokens();
+            const p0 = rope_cursor;
+            for (0..n_tok) |rel| {
+                const rel32: u32 = @intCast(rel);
+                out.mrope_pos.items[k + rel] = .{ p0, p0 + (rel32 / im.nx), p0 + (rel32 % im.nx) };
+                out.cache_tokens.items[k + rel] = imageCacheKey(img_h, rel32);
+            }
+            rope_cursor += @max(im.nx, im.ny);
+            out.rope_delta += im.ropeDelta();
+            k += n_tok;
+            img_i += 1;
+        } else {
+            out.mrope_pos.items[k] = .{ rope_cursor, rope_cursor, rope_cursor };
+            rope_cursor += 1;
+            k += 1;
+        }
+    }
+    return out;
+}
+
 const Session = struct {
     id: SessionId,
     parent_id: ?SessionId,
@@ -361,12 +427,28 @@ const Session = struct {
     snapshot: ?page_cache.RecurrentSnapshot = null,
     /// True while a request submitted via `submitOnSession` is actively running on this session.
     busy: bool = false,
+    /// Multimodal images, M-RoPE coordinates, decode delta, and collision-free cache keys (`#70`).
+    images: std.ArrayList(PromptImage) = .empty,
+    mrope_pos: std.ArrayList([3]u32) = .empty,
+    rope_delta: u32 = 0,
+    cache_tokens: std.ArrayList(u32) = .empty,
 
     fn deinit(self: *Session, gpa: Allocator, pool: *page_cache.PagePool) void {
+        for (self.images.items) |*im| im.deinit(gpa);
+        self.images.deinit(gpa);
+        self.mrope_pos.deinit(gpa);
+        self.cache_tokens.deinit(gpa);
         for (self.pages.items) |p| pool.release(p);
         self.pages.deinit(gpa);
         if (self.snapshot) |*snap| snap.deinit(gpa);
         self.tokens.deinit(gpa);
+    }
+
+    fn cacheKeySlice(self: *const Session, len: usize) []const u32 {
+        if (self.cache_tokens.items.len >= len and self.cache_tokens.items.len > 0) {
+            return self.cache_tokens.items[0..len];
+        }
+        return self.tokens.items[0..len];
     }
 };
 
@@ -1065,6 +1147,12 @@ pub fn Scheduler(comptime Spec: type) type {
                 .prompt_len = prompt_tokens.len,
                 .samp = sampler.Sampler.init(seed),
                 .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
+                .tool_mask = tool_mask.ToolMask.init(
+                    opts.tool_mode,
+                    opts.allowed_tools,
+                    self.tok.tool_call_start_id,
+                    self.tok.tool_call_end_id,
+                ),
                 .in_thinking = (opts.reasoning_effort != .off),
                 .t_submit = now,
                 .stats = stats,
@@ -1309,7 +1397,9 @@ pub fn Scheduler(comptime Spec: type) type {
                     blk: {
                         const req = &self.requests.items[batch_indices[0]];
                         const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
-                        break :blk rem_gen >= 2 and (req.pos + 2 < main_model.limits.max_ctx);
+                        break :blk rem_gen >= 2 and
+                            (req.pos + 2 < main_model.limits.max_ctx) and
+                            !req.tool_mask.needsHostLogits(req.in_thinking);
                     };
 
                 if (solo_mtp_eligible) {
@@ -1340,6 +1430,17 @@ pub fn Scheduler(comptime Spec: type) type {
         /// Creates a new persistent session by prefilling `prompt_tokens` into a
         /// VRAM slot (reusing any matching CoW prefix pages from `RadixPageCache`).
         pub fn createSession(self: *Self, prompt_tokens: []const u32) Error!SessionInfo {
+            return self.createSessionMultimodal(prompt_tokens, &.{});
+        }
+
+        /// Creates a new persistent session with optional owned `PromptImage`
+        /// embeddings (`#70`). On success, the scheduler takes ownership of
+        /// `images` (and each `img.embd`); on error, the caller still owns them.
+        pub fn createSessionMultimodal(
+            self: *Self,
+            prompt_tokens: []const u32,
+            images: []PromptImage,
+        ) Error!SessionInfo {
             if (prompt_tokens.len == 0) return error.EmptyPrompt;
             if (prompt_tokens.len >= main_model.limits.max_ctx) return error.ContextExceeded;
             if (self.solo_mtp_req != null) try self.exitSoloMtp();
@@ -1351,13 +1452,26 @@ pub fn Scheduler(comptime Spec: type) type {
                 .id = id,
                 .parent_id = null,
             };
-            errdefer sess.deinit(self.gpa, &self.pool);
+            // On error before returning, keep `images` owned by the caller by detaching
+            // `sess.images` before `sess.deinit` frees anything else.
+            var owns_images = false;
+            errdefer {
+                if (!owns_images) sess.images.clearRetainingCapacity();
+                sess.deinit(self.gpa, &self.pool);
+            }
             try sess.tokens.appendSlice(self.gpa, prompt_tokens);
+            if (images.len > 0) {
+                try sess.images.appendSlice(self.gpa, images);
+                const mm = try buildMultimodalMeta(self.gpa, prompt_tokens, images, 0);
+                sess.mrope_pos = mm.mrope_pos;
+                sess.cache_tokens = mm.cache_tokens;
+                sess.rope_delta = mm.rope_delta;
+            }
 
             const slot = (try self.acquireSlotForIdle()) orelse return error.SessionBusy;
 
             // Reuse full-page prefix from RadixPageCache when available.
-            const match = self.radix.matchPrefix(prompt_tokens, self.match_pages_scratch);
+            const match = self.radix.matchPrefix(sess.cacheKeySlice(prompt_tokens.len), self.match_pages_scratch);
             if (match.matched_pages > 0 and match.snapshot != null) {
                 try sess.pages.ensureTotalCapacity(self.gpa, match.matched_pages);
                 for (self.match_pages_scratch[0..match.matched_pages]) |phys_p| {
@@ -1378,6 +1492,10 @@ pub fn Scheduler(comptime Spec: type) type {
             self.slot_session[slot] = id;
 
             try self.sessions.append(self.gpa, sess);
+            // Ownership of each `PromptImage.embd` now lives in `self.sessions`;
+            // free the caller's outer slice container (mirroring `submitMultimodal`).
+            if (images.len > 0) self.gpa.free(images);
+            owns_images = true;
             return self.buildSessionInfo(&self.sessions.items[self.sessions.items.len - 1]);
         }
 
@@ -1399,6 +1517,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 .id = child_id,
                 .parent_id = parent_id,
                 .kv_pos = self.sessions.items[pidx].kv_pos,
+                .rope_delta = self.sessions.items[pidx].rope_delta,
             };
             errdefer child.deinit(self.gpa, &self.pool);
 
@@ -1407,6 +1526,14 @@ pub fn Scheduler(comptime Spec: type) type {
             for (self.sessions.items[pidx].pages.items) |phys_p| {
                 self.pool.retain(phys_p);
                 child.pages.appendAssumeCapacity(phys_p);
+            }
+            if (self.sessions.items[pidx].images.items.len > 0) {
+                try child.images.ensureTotalCapacity(self.gpa, self.sessions.items[pidx].images.items.len);
+                for (self.sessions.items[pidx].images.items) |*im| {
+                    child.images.appendAssumeCapacity(try im.clone(self.gpa));
+                }
+                try child.mrope_pos.appendSlice(self.gpa, self.sessions.items[pidx].mrope_pos.items);
+                try child.cache_tokens.appendSlice(self.gpa, self.sessions.items[pidx].cache_tokens.items);
             }
 
             var in_vram = false;
@@ -1478,19 +1605,34 @@ pub fn Scheduler(comptime Spec: type) type {
             const merged_id = fork_res.id;
             errdefer self.deleteSession(merged_id) catch {};
 
-            // Collect divergent delta tokens from all non-base branches.
+            // Collect divergent delta tokens (and any divergent images, `#70`) from all non-base branches.
             const base_idx = self.findSessionIndex(base_id).?;
             const base_toks = self.sessions.items[base_idx].tokens.items;
+            const base_len_toks = base_toks.len;
             var delta: std.ArrayList(u32) = .empty;
             defer delta.deinit(self.gpa);
+            var delta_imgs: std.ArrayList(PromptImage) = .empty;
+            defer {
+                for (delta_imgs.items) |*im| im.deinit(self.gpa);
+                delta_imgs.deinit(self.gpa);
+            }
 
             for (branch_ids, 0..) |bid, i| {
                 if (i == base_pos) continue;
                 const oidx = self.findSessionIndex(bid).?;
-                const other_toks = self.sessions.items[oidx].tokens.items;
+                const other = &self.sessions.items[oidx];
+                const other_toks = other.tokens.items;
                 const lcp = longestCommonPrefix(base_toks, other_toks);
                 if (lcp < other_toks.len) {
                     if (separator_tokens.len > 0) try delta.appendSlice(self.gpa, separator_tokens);
+                    const delta_start_offset = base_len_toks + delta.items.len;
+                    for (other.images.items) |*im| {
+                        if (im.token_offset >= lcp) {
+                            var cloned = try im.clone(self.gpa);
+                            cloned.token_offset = delta_start_offset + (im.token_offset - lcp);
+                            try delta_imgs.append(self.gpa, cloned);
+                        }
+                    }
                     try delta.appendSlice(self.gpa, other_toks[lcp..]);
                 }
             }
@@ -1503,6 +1645,18 @@ pub fn Scheduler(comptime Spec: type) type {
                     return error.ContextExceeded;
                 }
                 try merged.tokens.appendSlice(self.gpa, delta.items);
+                if (delta_imgs.items.len > 0) {
+                    try merged.images.appendSlice(self.gpa, delta_imgs.items);
+                    delta_imgs.clearRetainingCapacity(); // Ownership moved to `merged.images`.
+                }
+                if (merged.images.items.len > 0) {
+                    const mm = try buildMultimodalMeta(self.gpa, merged.tokens.items, merged.images.items, 0);
+                    merged.mrope_pos.deinit(self.gpa);
+                    merged.cache_tokens.deinit(self.gpa);
+                    merged.mrope_pos = mm.mrope_pos;
+                    merged.cache_tokens = mm.cache_tokens;
+                    merged.rope_delta = mm.rope_delta;
+                }
             }
 
             const replayed_tokens = merged.tokens.items.len - merged.kv_pos;
@@ -1554,6 +1708,21 @@ pub fn Scheduler(comptime Spec: type) type {
             opts: session.GenerateOptions,
             sink: ?session.DeltaSink,
         ) Error!RequestId {
+            return self.submitOnSessionMultimodal(session_id, delta_tokens, &.{}, opts, sink);
+        }
+
+        /// Multimodal variant of `submitOnSession` (`#70`): continues a persistent
+        /// session (which may already contain images) with optional `delta_tokens`
+        /// and new `delta_images` whose `token_offset` values are relative to
+        /// `delta_tokens`. On success, the scheduler takes ownership of `delta_images`.
+        pub fn submitOnSessionMultimodal(
+            self: *Self,
+            session_id: SessionId,
+            delta_tokens: []const u32,
+            delta_images: []PromptImage,
+            opts: session.GenerateOptions,
+            sink: ?session.DeltaSink,
+        ) Error!RequestId {
             const sidx = self.findSessionIndex(session_id) orelse return error.SessionNotFound;
             const sess = &self.sessions.items[sidx];
             if (sess.busy) return error.SessionBusy;
@@ -1562,7 +1731,8 @@ pub fn Scheduler(comptime Spec: type) type {
 
             // If the session already prefilled every token and no delta was provided,
             // we cannot re-decode a token already committed into GDN state.
-            const total_prompt = sess.tokens.items.len + delta_tokens.len;
+            const base_tok_len = sess.tokens.items.len;
+            const total_prompt = base_tok_len + delta_tokens.len;
             if (sess.kv_pos >= total_prompt) return error.EmptyPrompt;
 
             const id = self.next_req_id;
@@ -1573,6 +1743,37 @@ pub fn Scheduler(comptime Spec: type) type {
             try tokens.ensureTotalCapacity(self.gpa, total_prompt + @min(opts.max_tokens, 256));
             tokens.appendSliceAssumeCapacity(sess.tokens.items);
             tokens.appendSliceAssumeCapacity(delta_tokens);
+
+            // Combine existing session images (cloned) with incoming delta images (offset shifted).
+            const total_imgs = sess.images.items.len + delta_images.len;
+            var combined_imgs: []PromptImage = &.{};
+            var cloned_count: usize = 0;
+            errdefer {
+                for (combined_imgs[0..cloned_count]) |*im| im.deinit(self.gpa);
+                if (combined_imgs.len > 0) self.gpa.free(combined_imgs);
+            }
+            var mrope_pos: [][3]u32 = &.{};
+            var rope_delta: u32 = 0;
+            var cache_tokens: std.ArrayList(u32) = .empty;
+            errdefer cache_tokens.deinit(self.gpa);
+            errdefer if (mrope_pos.len > 0) self.gpa.free(mrope_pos);
+            if (total_imgs > 0) {
+                combined_imgs = try self.gpa.alloc(PromptImage, total_imgs);
+                for (sess.images.items, 0..) |*im, i| {
+                    combined_imgs[i] = try im.clone(self.gpa);
+                    cloned_count = i + 1;
+                }
+                for (delta_images, 0..) |im, i| {
+                    var shifted = im;
+                    shifted.token_offset += base_tok_len;
+                    combined_imgs[sess.images.items.len + i] = shifted;
+                }
+                var mm = try buildMultimodalMeta(self.gpa, tokens.items, combined_imgs, @min(opts.max_tokens, 256));
+                errdefer mm.deinit(self.gpa);
+                mrope_pos = try mm.mrope_pos.toOwnedSlice(self.gpa);
+                cache_tokens = mm.cache_tokens;
+                rope_delta = mm.rope_delta;
+            }
 
             var pages: std.ArrayList(u32) = .empty;
             errdefer {
@@ -1641,10 +1842,21 @@ pub fn Scheduler(comptime Spec: type) type {
                 .session_id = session_id,
                 .samp = sampler.Sampler.init(seed),
                 .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
+                .tool_mask = tool_mask.ToolMask.init(
+                    opts.tool_mode,
+                    opts.allowed_tools,
+                    self.tok.tool_call_start_id,
+                    self.tok.tool_call_end_id,
+                ),
                 .in_thinking = (opts.reasoning_effort != .off),
                 .t_submit = now,
                 .stats = stats,
+                .images = combined_imgs,
+                .mrope_pos = mrope_pos,
+                .rope_delta = rope_delta,
+                .cache_tokens = cache_tokens,
             });
+            if (delta_images.len > 0) self.gpa.free(delta_images);
             return id;
         }
 
@@ -1790,6 +2002,7 @@ pub fn Scheduler(comptime Spec: type) type {
         fn prefillSessionToEnd(self: *Self, sess: *Session, slot: u32) Error!void {
             var uploaded_pages: usize = sess.pages.items.len;
             const target = sess.tokens.items.len;
+            const is_multimodal = sess.images.items.len > 0;
             while (sess.kv_pos < target) {
                 const remaining = target - sess.kv_pos;
                 const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
@@ -1801,9 +2014,19 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.ensureSessionWritablePages(sess, slot, first_lp, last_lp, &uploaded_pages);
 
                 for (0..chunk) |i| {
-                    self.tok_batch[i] = sess.tokens.items[sess.kv_pos + i];
+                    const gpos = sess.kv_pos + i;
+                    var tok_id = sess.tokens.items[gpos];
+                    if (is_multimodal) {
+                        for (sess.images.items) |im| {
+                            if (gpos >= im.token_offset and gpos < im.token_offset + im.nTokens()) {
+                                tok_id = runtime.abi.Step.ext_embd_sentinel;
+                                break;
+                            }
+                        }
+                    }
+                    self.tok_batch[i] = tok_id;
                     if (comptime Spec.has_ple) {
-                        const pv = try self.ple.gather(self.io, sess.tokens.items, sess.kv_pos + i);
+                        const pv = try self.ple.gather(self.io, sess.tokens.items, gpos);
                         @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
                     }
                 }
@@ -1811,23 +2034,52 @@ pub fn Scheduler(comptime Spec: type) type {
                 if (self.prefill_gpu) |*p| {
                     try self.main_gpu.wait();
                     const slot_arr = [_]u32{slot};
-                    try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
+                    const step_flags: u32 = runtime.abi.Step.flag_slot_direct |
+                        (if (is_multimodal) runtime.abi.Step.flag_ext_embd | runtime.abi.Step.flag_mrope else 0);
+                    try p.setStepFlagsAsync(step_flags);
                     try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                     try p.setPositionAsync(@intCast(sess.kv_pos));
                     try p.setRowsAsync(@intCast(chunk));
                     try p.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..chunk]));
                     if (comptime Spec.has_ple) try p.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. chunk * ple_dim]));
-                    const use_graph = prefill_ladder.isGraph(chunk);
+                    if (is_multimodal) {
+                        var prev_mrope: [12]u32 = @splat(0);
+                        if (sess.kv_pos > 0) {
+                            const start_prev = if (sess.kv_pos >= 4) sess.kv_pos - 4 else 0;
+                            for (start_prev..sess.kv_pos) |pp| {
+                                const s_off = (pp & 3) * 3;
+                                prev_mrope[s_off + 0] = sess.mrope_pos.items[pp][0];
+                                prev_mrope[s_off + 1] = sess.mrope_pos.items[pp][1];
+                                prev_mrope[s_off + 2] = sess.mrope_pos.items[pp][2];
+                            }
+                        }
+                        try p.writeRowsAsync("mrope_pos", std.mem.sliceAsBytes(sess.mrope_pos.items[sess.kv_pos .. sess.kv_pos + chunk]));
+                        try p.writeRegister("mrope_prev_pos", std.mem.sliceAsBytes(&prev_mrope));
+                        const d_model = main_model.dims.d_model;
+                        for (sess.images.items) |im| {
+                            const ov_lo = @max(sess.kv_pos, im.token_offset);
+                            const ov_hi = @min(sess.kv_pos + chunk, im.token_offset + im.nTokens());
+                            if (ov_lo < ov_hi) {
+                                const first_row: u32 = @intCast(ov_lo - sess.kv_pos);
+                                const img_off = (ov_lo - im.token_offset) * d_model;
+                                const img_len = (ov_hi - ov_lo) * d_model;
+                                try p.writeRowSliceAsync("embd", first_row, std.mem.sliceAsBytes(im.embd[img_off .. img_off + img_len]));
+                            }
+                        }
+                    }
+                    const use_graph = !is_multimodal and prefill_ladder.isGraph(chunk);
                     try p.enqueue(if (use_graph) .ops_graph else .ops);
                     try p.wait();
                 } else {
                     const pos_arr = [_]u32{@intCast(sess.kv_pos)};
+                    const delta_arr = [_]u32{0};
                     const slot_arr = [_]u32{slot};
                     try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
                     try self.main_gpu.setRowsAsync(1);
                     try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
                     if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
                     try self.main_gpu.writeRowPositionsAsync(&pos_arr);
+                    try self.main_gpu.writeRowsAsync("row_rope_delta", std.mem.sliceAsBytes(&delta_arr));
                     try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                     try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
                     try self.main_gpu.run(.phases_graph);
@@ -2201,7 +2453,7 @@ pub fn Scheduler(comptime Spec: type) type {
             var row_pos: [max_rows]u32 = @splat(0);
             var row_rope_delta: [max_rows]u32 = @splat(0);
             var row_slot: [max_rows]u32 = @splat(0);
-            var all_greedy = true;
+            var need_host_logits = false;
 
             for (batch, 0..) |req_idx, bi| {
                 const req = &self.requests.items[req_idx];
@@ -2212,7 +2464,9 @@ pub fn Scheduler(comptime Spec: type) type {
                 row_pos[bi] = @intCast(req.pos);
                 row_rope_delta[bi] = req.rope_delta;
                 row_slot[bi] = req.slot.?;
-                if (!req.opts.sampling.isGreedy()) all_greedy = false;
+                if (!req.opts.sampling.isGreedy() or req.tool_mask.needsHostLogits(req.in_thinking)) {
+                    need_host_logits = true;
+                }
 
                 if (comptime Spec.has_ple) {
                     const pv = try self.ple.gather(self.io, req.tokens.items, req.pos);
@@ -2231,15 +2485,25 @@ pub fn Scheduler(comptime Spec: type) type {
             try self.main_gpu.enqueue(.phases_graph);
 
             var next_toks: [max_rows]u32 = @splat(0);
-            if (all_greedy) {
+            if (!need_host_logits) {
                 var top1_buf: [2 * max_rows]u32 = undefined;
                 try self.main_gpu.readInts("top1", top1_buf[0 .. 2 * b_len]);
-                for (0..b_len) |bi| next_toks[bi] = top1_buf[2 * bi];
-            } else {
+                for (batch, 0..) |req_idx, bi| {
+                    const req = &self.requests.items[req_idx];
+                    next_toks[bi] = top1_buf[2 * bi];
+                    if (req.tool_mask.blocksTop1(next_toks[bi], req.in_thinking)) {
+                        need_host_logits = true;
+                    }
+                }
+            }
+            if (need_host_logits) {
                 try self.main_gpu.readRows("logits", self.logits_batch[0 .. b_len * vocab_size]);
                 for (batch, 0..) |req_idx, bi| {
                     const req = &self.requests.items[req_idx];
                     const row_logits = self.logits_batch[bi * vocab_size ..][0..vocab_size];
+                    if (req.tool_mask.isEnabled()) {
+                        req.tool_mask.applyMask(row_logits, self.tok.vocab, req.in_thinking);
+                    }
                     next_toks[bi] = req.samp.sampleAt(row_logits, req.opts.sampling, req.pos);
                 }
             }
@@ -2328,12 +2592,20 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.main_gpu.enqueue(.phases_graph);
 
                 var next_tok: u32 = 0;
-                if (req.opts.sampling.isGreedy()) {
+                if (req.opts.sampling.isGreedy() and !req.tool_mask.needsHostLogits(req.in_thinking)) {
                     var top1: [2]u32 = undefined;
                     try self.main_gpu.readInts("top1", &top1);
                     next_tok = top1[0];
+                    if (req.tool_mask.blocksTop1(next_tok, req.in_thinking)) {
+                        try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
+                        req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.in_thinking);
+                        next_tok = req.samp.sampleAt(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
+                    }
                 } else {
                     try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
+                    if (req.tool_mask.isEnabled()) {
+                        req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.in_thinking);
+                    }
                     next_tok = req.samp.sampleAt(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
                 }
                 try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", 0), hc_row_bytes, self.main_gpu.stream);
@@ -2464,13 +2736,37 @@ pub fn Scheduler(comptime Spec: type) type {
 
             var accepted: u32 = 0;
             var emitted: [max_rows]u32 = undefined;
+            const mask_on = req.tool_mask.isEnabled();
+            var sim_thinking = req.in_thinking;
             if (req.opts.sampling.isGreedy()) {
                 var verify_top1: [2 * max_rows]u32 = undefined;
                 try self.main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
+                var have_host_logits = false;
                 var i: u32 = 0;
                 while (i < actual_k) : (i += 1) {
-                    const top = verify_top1[2 * i];
+                    var top = verify_top1[2 * i];
+                    if (mask_on and req.tool_mask.blocksTop1(top, sim_thinking)) {
+                        if (!have_host_logits) {
+                            try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
+                            have_host_logits = true;
+                        }
+                        const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
+                        req.tool_mask.applyMask(row_logits, self.tok.vocab, sim_thinking);
+                        top = req.samp.sampleAt(row_logits, req.opts.sampling, req.pos + i);
+                    }
                     emitted[i] = top;
+                    var next_thinking = sim_thinking;
+                    if (self.tok.think_start_id) |ts| {
+                        if (top == ts) next_thinking = true;
+                    }
+                    if (self.tok.think_end_id) |te| {
+                        if (top == te) next_thinking = false;
+                    }
+                    const must_mask_next = mask_on and
+                        (req.tool_mask.triggersHeaderOnToken(top, sim_thinking) or
+                            (sim_thinking and !next_thinking and req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0));
+                    sim_thinking = next_thinking;
+                    if (must_mask_next) break;
                     if (top == pass_tokens[i + 1]) {
                         accepted += 1;
                     } else {
@@ -2478,15 +2774,37 @@ pub fn Scheduler(comptime Spec: type) type {
                     }
                 }
                 if (accepted == actual_k) {
-                    emitted[actual_k] = verify_top1[2 * actual_k];
+                    var bonus = verify_top1[2 * actual_k];
+                    if (mask_on and req.tool_mask.blocksTop1(bonus, sim_thinking)) {
+                        if (!have_host_logits) {
+                            try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
+                        }
+                        const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
+                        req.tool_mask.applyMask(bonus_logits, self.tok.vocab, sim_thinking);
+                        bonus = req.samp.sampleAt(bonus_logits, req.opts.sampling, req.pos + actual_k);
+                    }
+                    emitted[actual_k] = bonus;
                 }
             } else {
                 try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
                 var i: u32 = 0;
                 while (i < actual_k) : (i += 1) {
                     const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
+                    if (mask_on) req.tool_mask.applyMask(row_logits, self.tok.vocab, sim_thinking);
                     const outcome = req.samp.verifyDraftAt(pass_tokens[i + 1], row_logits, req.opts.sampling, req.pos + i);
                     emitted[i] = outcome.token;
+                    var next_thinking = sim_thinking;
+                    if (self.tok.think_start_id) |ts| {
+                        if (outcome.token == ts) next_thinking = true;
+                    }
+                    if (self.tok.think_end_id) |te| {
+                        if (outcome.token == te) next_thinking = false;
+                    }
+                    const must_mask_next = mask_on and
+                        (req.tool_mask.triggersHeaderOnToken(outcome.token, sim_thinking) or
+                            (sim_thinking and !next_thinking and req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0));
+                    sim_thinking = next_thinking;
+                    if (must_mask_next) break;
                     if (outcome.accepted) {
                         accepted += 1;
                     } else {
@@ -2495,6 +2813,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 }
                 if (accepted == actual_k) {
                     const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
+                    if (mask_on) req.tool_mask.applyMask(bonus_logits, self.tok.vocab, sim_thinking);
                     emitted[actual_k] = req.samp.sampleAt(bonus_logits, req.opts.sampling, req.pos + actual_k);
                 }
             }
@@ -2605,8 +2924,12 @@ pub fn Scheduler(comptime Spec: type) type {
                     return false;
                 }
             }
+            const piece = self.tok.tokenBytes(id);
+            if (req.tool_mask.isEnabled()) {
+                req.tool_mask.onToken(id, piece, req.in_thinking);
+            }
             self.delta_buf.clearRetainingCapacity();
-            try req.stream_dec.push(self.tok.tokenBytes(id), self.gpa, &self.delta_buf);
+            try req.stream_dec.push(piece, self.gpa, &self.delta_buf);
             const kind: session.DeltaKind = if (req.in_thinking) .reasoning else .content;
             return try req.stop_matcher.push(self.gpa, kind, self.delta_buf.items, req.sink);
         }
@@ -2635,7 +2958,7 @@ pub fn Scheduler(comptime Spec: type) type {
             if (req.session_id) |sid| {
                 if (self.findSessionIndex(sid)) |sidx| {
                     const sess = &self.sessions.items[sidx];
-                    // Transfer the updated token history, kv_pos, pages, and warm VRAM slot back to the session.
+                    // Transfer the updated token history, kv_pos, pages, multimodal state, and warm VRAM slot back to the session.
                     sess.tokens.clearRetainingCapacity();
                     try sess.tokens.appendSlice(self.gpa, req.tokens.items);
                     sess.kv_pos = req.pos;
@@ -2644,6 +2967,26 @@ pub fn Scheduler(comptime Spec: type) type {
                     try sess.pages.appendSlice(self.gpa, req.pages.items);
                     req.pages.clearRetainingCapacity(); // Ownership of page refs moved to `sess`.
                     req.uploaded_pages = 0;
+
+                    if (req.images.len > 0) {
+                        for (sess.images.items) |*im| im.deinit(self.gpa);
+                        sess.images.clearRetainingCapacity();
+                        try sess.images.appendSlice(self.gpa, req.images);
+                        self.gpa.free(req.images);
+                        req.images = &.{}; // Ownership of each `embd` moved to `sess.images`.
+                        sess.rope_delta = req.rope_delta;
+
+                        sess.mrope_pos.clearRetainingCapacity();
+                        try sess.mrope_pos.ensureTotalCapacity(self.gpa, sess.tokens.items.len);
+                        sess.mrope_pos.appendSliceAssumeCapacity(req.mrope_pos);
+                        var p: usize = req.mrope_pos.len;
+                        while (p < sess.tokens.items.len) : (p += 1) {
+                            const rp: u32 = @intCast(p - sess.rope_delta);
+                            sess.mrope_pos.appendAssumeCapacity(.{ rp, rp, rp });
+                        }
+                        sess.cache_tokens.clearRetainingCapacity();
+                        try sess.cache_tokens.appendSlice(self.gpa, req.cache_tokens.items);
+                    }
 
                     if (sess.snapshot) |*old| {
                         old.deinit(self.gpa);

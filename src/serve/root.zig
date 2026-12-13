@@ -21,6 +21,8 @@ pub const scheduler = @import("scheduler.zig");
 pub const session = @import("session.zig");
 /// OpenAI-compatible tool calling formatter & streaming parser (`#42`).
 pub const tool_call = @import("tool_call.zig");
+/// Dynamic `allowed_tools` / `tool_mode` sampler logit masking (`#70`).
+pub const tool_mask = @import("tool_mask.zig");
 /// In-memory live metrics ring buffer & JSON telemetry (`#43`).
 pub const metrics = @import("metrics.zig");
 /// OpenAI wire types, multimodal content extraction, and JSON/SSE formatters.
@@ -40,6 +42,7 @@ test {
     _ = scheduler;
     _ = session;
     _ = tool_call;
+    _ = tool_mask;
     _ = metrics;
     _ = openai;
     _ = hub;

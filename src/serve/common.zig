@@ -11,6 +11,7 @@ const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
+const tool_mask = @import("tool_mask.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -59,6 +60,10 @@ pub const GenerateOptions = struct {
     cache_policy: page_cache.CachePolicy = .normal,
     /// Optional owner namespace hash (`0` = default) for `/v1/cache/*` lifecycle control (`#69`).
     cache_namespace_hash: u64 = 0,
+    /// Dynamic tool-calling mode enforced in the sampler without altering the prompt (`#70`).
+    tool_mode: tool_mask.ToolMode = .auto,
+    /// Optional subset of tool names permitted inside `<tool_call><function=<name>>` (`#70`).
+    allowed_tools: []const []const u8 = &.{},
 };
 
 /// Timing and acceptance statistics returned after `generate`.

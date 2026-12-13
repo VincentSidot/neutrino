@@ -1,7 +1,7 @@
 ---
 id: 70
 title: Multimodal persistent sessions (fork/merge) and dynamic allowed_tools sampler masking
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot13-tau-engine
@@ -24,6 +24,8 @@ Two engine primitives that let `tau` abuse `neutrino` without ever invalidating 
 ## Log
 
 - 2026-12-11 created (OPEN); complements #68 and #69 for `tau`.
+- 2026-12-13 note: Implemented dynamic allowed_tools/tool_mode sampler logit masking (src/serve/tool_mask.zig + scheduler/openai/hub/http) and multimodal persistent /v1/sessions (createSessionMultimodal, forkSession, mergeSessions, submitOnSessionMultimodal). GPU-verified on RTX 3090 (full-1m --vram-budget 15600 --auto-vram, peak 22,298 MiB, 1965 MHz, 45.3 C): dynamic tool switching (read_file -> edit -> none -> OpenAI tool_choice=none) keeps 3968/3977 cached tokens (100% page hit, TTFT 49.5-54.0 ms vs 2743 ms cold) with full solo MTP preserved (64-83% accept); multimodal /v1/sessions on test-1.jpeg forks in 973.8 us (6 shared pages), decodes exact M-RoPE answers on both branches, and merges in 50.0 ms (reused=407, replayed=31). tools/check.py --model qwen4 all pass.
+- 2026-12-13 OPEN -> CLOSED
 
 ## Attachments
 

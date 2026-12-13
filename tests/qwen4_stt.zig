@@ -18,7 +18,7 @@ test "Cohere2Stt loads, transcribes silence and optional reference WAV, and evic
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const model_path = "/home/vsidot/void/stt-bench/models/cohere-transcribe-2-nano-q8_0.gguf";
+    const model_path = "/home/vsidot/.local/share/neutrino/models/cohere-transcribe-2-nano-q8_0.gguf";
     const probe = std.Io.Dir.cwd().openFile(io, model_path, .{ .mode = .read_only }) catch {
         std.debug.print("skipping GPU STT test: {s} not found\n", .{model_path});
         return;
@@ -52,10 +52,10 @@ test "Cohere2Stt loads, transcribes silence and optional reference WAV, and evic
 
     // 2. Real speech & silence WAVs from local benchmark cache (warm GPU residency).
     const samples = [_]struct { label: []const u8, path: []const u8, lang: []const u8, expect_empty: bool }{
-        .{ .label = "silence_3s", .path = "/home/vsidot/void/stt-bench/silence_3s.wav", .lang = "auto", .expect_empty = true },
+        .{ .label = "silence_3s", .path = "/home/vsidot/.local/share/neutrino/voices/samples/silence_3s.wav", .lang = "auto", .expect_empty = true },
         .{ .label = "jfk", .path = "/home/vsidot/void/CrispASR/samples/jfk.wav", .lang = "auto", .expect_empty = false },
-        .{ .label = "amy_fr", .path = "/home/vsidot/void/tts-bench/custom_voices/amy.wav", .lang = "auto", .expect_empty = false },
-        .{ .label = "gaspard", .path = "/home/vsidot/void/tts-bench/gaspard.wav", .lang = "auto", .expect_empty = false },
+        .{ .label = "amy_fr", .path = "/home/vsidot/.local/share/neutrino/voices/samples/amy.wav", .lang = "auto", .expect_empty = false },
+        .{ .label = "gaspard", .path = "/home/vsidot/.local/share/neutrino/voices/samples/gaspard.wav", .lang = "auto", .expect_empty = false },
     };
     for (samples) |s| {
         if (std.Io.Dir.cwd().readFileAlloc(io, s.path, gpa, .limited(16 << 20))) |raw_wav| {
@@ -86,7 +86,7 @@ test "Cohere2Stt loads, transcribes silence and optional reference WAV, and evic
     try std.testing.expect(engine.gpu_bn == null);
 
     // 4. Also verify Q4_K checkpoint (284 MB) end-to-end when present.
-    const q4_path = "/home/vsidot/void/stt-bench/models/cohere-transcribe-2-nano-q4_k.gguf";
+    const q4_path = "/home/vsidot/.local/share/neutrino/models/cohere-transcribe-2-nano-q4_k.gguf";
     if (std.Io.Dir.cwd().openFile(io, q4_path, .{ .mode = .read_only })) |q4_probe| {
         q4_probe.close(io);
         var q4_eng = try audio.stt.cohere2.Cohere2Stt.open(gpa, io, q4_path, stt_kernel_image);

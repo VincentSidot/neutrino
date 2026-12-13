@@ -697,8 +697,8 @@ test "loadFile validates real Cohere Transcribe 2.0 Nano Q8_0 and Q4_K GGUFs whe
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const paths = [_][]const u8{
-        "/home/vsidot/void/stt-bench/models/cohere-transcribe-2-nano-q8_0.gguf",
-        "/home/vsidot/void/stt-bench/models/cohere-transcribe-2-nano-q4_k.gguf",
+        "/home/vsidot/.local/share/neutrino/models/cohere-transcribe-2-nano-q8_0.gguf",
+        "/home/vsidot/.local/share/neutrino/models/cohere-transcribe-2-nano-q4_k.gguf",
     };
 
     for (paths) |p| {

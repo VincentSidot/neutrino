@@ -151,6 +151,9 @@ pub const SynthesizeOptions = struct {
     start_retry_attempts: u32 = 1,
     /// Leading silent frames preserved immediately ahead of speech onset (`generator.json`: `1`).
     start_lead_in_frames: u32 = 1,
+    /// Optional VoXtream3 speaking-rate guidance (`2.0..6.0`, where `4.0` = 1.0x natural pace).
+    /// `null` leaves duration unguided (natural voice tempo).
+    speaking_rate: ?f32 = null,
     /// Optional pre-encoded phoneme rows `[2][L][7]` (cond + uncond, including prompt+EOS) for exact parity tests.
     override_phone_tokens: ?[]const i32 = null,
     override_phone_len: u32 = 0,
@@ -655,11 +658,16 @@ pub const Voxtream3Tts = struct {
     ) audio.BackendError!void {
         const self: *Voxtream3Tts = @ptrCast(@alignCast(raw_ctx));
         const seed = self.next_seed.fetchAdd(1, .monotonic);
+        const speaking_rate: ?f32 = if (@abs(req.speed - 1.0) > 0.01)
+            std.math.clamp(req.speed * 4.0, 2.0, 6.0)
+        else
+            null;
         self.synthesizeWithOptions(gpa, req, sink, cancel_flag, .{
             .seed = seed,
             .start_retry_frames = 12,
             .start_retry_attempts = 3,
             .start_lead_in_frames = 1,
+            .speaking_rate = speaking_rate,
         }) catch |err| switch (err) {
             error.Aborted => return error.Aborted,
             error.MissingVoicePrompt => return error.UnsupportedVoice,
@@ -969,6 +977,7 @@ pub const Voxtream3Tts = struct {
             var draw_failed_silent = false;
             var last_frame_tokens: [4]u32 = .{ 0, 0, 0, 0 };
             var last_latent_input: [d_model]f32 = @splat(0.0);
+            var rate_state: ?SpeakingRateState = if (opts.speaking_rate) |sr| SpeakingRateState.init(sr) else null;
 
             var step: u32 = 0;
             while (step < max_steps) : (step += 1) {
@@ -1017,9 +1026,10 @@ pub const Voxtream3Tts = struct {
                 }
 
                 // Sample semantic token `c0` + phoneme shift state `pred_shift`.
-                const sem_sample = sampleSemanticToken(&c0_logits_host, opts, rng);
+                const sem_sample = sampleSemanticToken(&c0_logits_host, opts, if (rate_state) |*rs| rs else null, rng);
                 const c0 = sem_sample.c0;
                 const pred_shift = sem_sample.pred_shift;
+                if (rate_state) |*rs| rs.record(pred_shift);
 
                 // Add speaker projection to `last_h` -> `last_h_spk`.
                 var last_h_spk: [2 * d_model]f32 = last_h_host;
@@ -1627,9 +1637,102 @@ const SemanticSample = struct {
     pred_shift: u32,
 };
 
+/// Sliding-window (`2.0 s` = 25 frames) duration-state guidance matching VoXtream3's
+/// `speaking_rate.json` and `voxtream/utils/generator/runtime.py`.
+const SpeakingRateState = struct {
+    const window_frames: usize = 25;
+    const TableEntry = struct {
+        rate: f32,
+        target: [num_phone_states]f32,
+        weight: f32,
+        cfg_gamma: f32,
+    };
+    const table = [_]TableEntry{
+        .{ .rate = 2.0, .target = .{ 52, 15, 1, 2, 1, 3 }, .weight = 2.0, .cfg_gamma = 1.25 },
+        .{ .rate = 3.0, .target = .{ 29, 24, 2, 3, 1, 1 }, .weight = 2.0, .cfg_gamma = 1.50 },
+        .{ .rate = 4.0, .target = .{ 40, 59, 5, 12, 1, 2 }, .weight = 2.0, .cfg_gamma = 2.00 },
+        .{ .rate = 5.0, .target = .{ 27, 69, 6, 30, 2, 7 }, .weight = 2.0, .cfg_gamma = 2.50 },
+        .{ .rate = 6.0, .target = .{ 24, 83, 6, 41, 1, 15 }, .weight = 2.0, .cfg_gamma = 3.00 },
+    };
+
+    target_log_p: [num_phone_states]f32,
+    weight: f32,
+    cfg_gamma: f32,
+    cur_cnt: [num_phone_states]u32 = .{ 1, 1, 1, 1, 1, 1 },
+    history: [window_frames]u32 = @splat(0),
+    hist_len: usize = 0,
+    hist_head: usize = 0,
+
+    fn init(raw_rate: f32) SpeakingRateState {
+        const rate = std.math.clamp(raw_rate, table[0].rate, table[table.len - 1].rate);
+        var lo: usize = 0;
+        var hi: usize = table.len - 1;
+        for (1..table.len) |idx| {
+            if (table[idx].rate >= rate) {
+                lo = idx - 1;
+                hi = idx;
+                break;
+            }
+        }
+        const a = table[lo];
+        const b = table[hi];
+        const span = b.rate - a.rate;
+        const alpha: f32 = if (span > 0.0) (rate - a.rate) / span else 0.0;
+
+        var sum_a: f32 = 0.0;
+        var sum_b: f32 = 0.0;
+        for (0..num_phone_states) |s| {
+            sum_a += a.target[s];
+            sum_b += b.target[s];
+        }
+        const target_total = sum_a + alpha * (sum_b - sum_a);
+        var target_cnt: [num_phone_states]f32 = undefined;
+        var norm_sum: f32 = 0.0;
+        for (0..num_phone_states) |s| {
+            const p = (a.target[s] / sum_a) + alpha * ((b.target[s] / sum_b) - (a.target[s] / sum_a));
+            target_cnt[s] = @max(1.0, @round(target_total * p));
+            norm_sum += target_cnt[s];
+        }
+        var log_p: [num_phone_states]f32 = undefined;
+        for (0..num_phone_states) |s| {
+            log_p[s] = @log(target_cnt[s] / norm_sum);
+        }
+        return .{
+            .target_log_p = log_p,
+            .weight = a.weight + alpha * (b.weight - a.weight),
+            .cfg_gamma = a.cfg_gamma + alpha * (b.cfg_gamma - a.cfg_gamma),
+        };
+    }
+
+    fn applyBias(self: *const SpeakingRateState, state_lse: *[num_phone_states]f32) void {
+        var cur_sum: f32 = 0.0;
+        for (self.cur_cnt) |c| cur_sum += @floatFromInt(c);
+        const inv_sum = 1.0 / @max(cur_sum, 1.0);
+        for (0..num_phone_states) |s| {
+            const cur_p = @max(@as(f32, @floatFromInt(self.cur_cnt[s])) * inv_sum, 1.0e-6);
+            state_lse[s] += self.weight * (self.target_log_p[s] - @log(cur_p));
+        }
+    }
+
+    fn record(self: *SpeakingRateState, pred_shift: u32) void {
+        const s: usize = @min(pred_shift, num_phone_states - 1);
+        self.cur_cnt[s] += 1;
+        if (self.hist_len < window_frames) {
+            self.history[self.hist_len] = @intCast(s);
+            self.hist_len += 1;
+        } else {
+            const dropped = self.history[self.hist_head];
+            if (self.cur_cnt[dropped] > 1) self.cur_cnt[dropped] -= 1;
+            self.history[self.hist_head] = @intCast(s);
+            self.hist_head = (self.hist_head + 1) % window_frames;
+        }
+    }
+};
+
 fn sampleSemanticToken(
     logits: *const [2 * sem_head_rows]f32,
     opts: SynthesizeOptions,
+    rate_state: ?*const SpeakingRateState,
     rng: std.Random,
 ) SemanticSample {
     const cond = logits[0..sem_head_rows];
@@ -1645,6 +1748,7 @@ fn sampleSemanticToken(
         for (row) |v| sum += @exp(v - m);
         state_lse[s] = m + @log(sum);
     }
+    if (rate_state) |rs| rs.applyBias(&state_lse);
 
     const pred_shift: u32 = blk: {
         if (opts.greedy) {
@@ -1669,10 +1773,11 @@ fn sampleSemanticToken(
     };
 
     // Semantic token from CFG'd logits of selected `pred_shift`.
+    const cfg_gamma: f32 = if (rate_state) |rs| rs.cfg_gamma else opts.cfg_gamma;
     const base = @as(usize, pred_shift) * audio_vocab_size;
     var cfg_row: [audio_vocab_size]f32 = undefined;
     for (0..audio_vocab_size) |k| {
-        cfg_row[k] = cond[base + k] * opts.cfg_gamma + (1.0 - opts.cfg_gamma) * uncond[base + k];
+        cfg_row[k] = cond[base + k] * cfg_gamma + (1.0 - cfg_gamma) * uncond[base + k];
     }
 
     const c0: u32 = blk: {
@@ -2130,4 +2235,31 @@ fn launchGatedAct(
     var a_ug = use_gelu;
     var params = [_]?*anyopaque{ &a_g, &a_u, &a_o, &a_n, &a_ug };
     try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 } }, &params);
+}
+
+test "SpeakingRateState interpolates VoXtream3 speaking_rate table and biases shift states" {
+    const slow = SpeakingRateState.init(2.0);
+    const mid = SpeakingRateState.init(4.0);
+    const fast = SpeakingRateState.init(6.0);
+    const interp = SpeakingRateState.init(4.5);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), slow.cfg_gamma, 1.0e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.00), mid.cfg_gamma, 1.0e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.00), fast.cfg_gamma, 1.0e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.25), interp.cfg_gamma, 1.0e-5);
+
+    // Slow pace favors state 0 (hold) over state 5 (jump+2); fast pace shifts toward higher states.
+    var lse_slow: [num_phone_states]f32 = @splat(0.0);
+    var lse_fast: [num_phone_states]f32 = @splat(0.0);
+    slow.applyBias(&lse_slow);
+    fast.applyBias(&lse_fast);
+    try std.testing.expect(lse_slow[0] > lse_fast[0]);
+    try std.testing.expect(lse_fast[5] > lse_slow[5]);
+
+    // Sliding window caps history to 25 frames and keeps counts >= 1.
+    var st = SpeakingRateState.init(5.0);
+    for (0..30) |_| st.record(3);
+    try std.testing.expectEqual(@as(u32, 26), st.cur_cnt[3]);
+    for (0..30) |_| st.record(0);
+    try std.testing.expectEqual(@as(u32, 1), st.cur_cnt[3]);
 }

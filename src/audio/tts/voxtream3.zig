@@ -192,19 +192,23 @@ const MogLayerRef = struct {
     post_ffw_norm: u64,
 };
 
-const CpuWeightsRef = struct {
-    phone_layers: [6]LlamaLayerRef,
-    phone_norm: u64,
+const CpuHostRefs = struct {
     phone_emb: u64,
     phone_attr_emb: u64,
     lang_emb: u64,
     audio_emb: u64,
+    mog_codebooks: u64,
+    mog_input_special: u64,
+    total_bytes: u64,
+};
+
+const CpuWeightsRef = struct {
+    phone_layers: [6]LlamaLayerRef,
+    phone_norm: u64,
     spk_emb_proj: u64,
     mog_ar_head: u64,
-    mog_codebooks: u64,
     mog_input_proj_w: u64,
     mog_input_proj_b: u64,
-    mog_input_special: u64,
     mog_prefix_proj: u64,
     mog_temp_proj: u64,
     mog_step_emb: u64,
@@ -215,24 +219,34 @@ const CpuWeightsRef = struct {
     mog_proj_mus_scale: u64,
     mog_low_mat_q8: u64,
     mog_low_mat_scale: u64,
+    total_bytes: u64,
 };
+
+/// Whether to pack `temp_former` 12L linear weights into `Q4_0` on the fly
+/// (keeping `sem_head`, `dep_former`, and `mog_head` strictly in `Q8_0`).
+/// Measured `Q4_0` on `temp_former` dropped `cos(temp_h)` to `0.9898` (< `0.995`),
+/// while `Q8_0 + dp4a` keeps `0.9999` — so `false` is the default.
+pub const temp_former_q4_0: bool = false;
 
 const TempRefs = struct {
     layers: [12]LlamaLayerRef,
     output_norm: u64,
     rope_freqs: u64,
     sem_head: u64,
+    total_bytes: u64,
 };
 
 const DepRefs = struct {
     layers: [2]LlamaLayerRef,
     output_norm: u64,
     rope_freqs: u64,
+    total_bytes: u64,
 };
 
 const MogRefs = struct {
     layers: [3]MogLayerRef,
     output_norm: u64,
+    total_bytes: u64,
 };
 
 const WorkLayout = struct {
@@ -286,11 +300,8 @@ const WorkLayout = struct {
     mog_lat_out: DevicePtr, // 1024
     spk_in: DevicePtr, // 192
     spk_out: DevicePtr, // 1024
+    temp_step_params: DevicePtr, // [4] u32: { kv_pos, prompt_len, bitCast(prompt_bias), 0 }
     total_bytes: u64,
-
-    fn align256(v: u64) u64 {
-        return (v + 255) & ~@as(u64, 255);
-    }
 
     fn next(cur: *u64, base: DevicePtr, elems: u64) DevicePtr {
         const off = align256(cur.*);
@@ -359,6 +370,7 @@ const WorkLayout = struct {
         w.mog_lat_out = next(&cur, base, d_model);
         w.spk_in = next(&cur, base, 192);
         w.spk_out = next(&cur, base, d_model);
+        w.temp_step_params = next(&cur, base, 4);
         w.total_bytes = align256(cur);
         return w;
     }
@@ -370,6 +382,7 @@ pub const Voxtream3Tts = struct {
     io: std.Io,
     manifest: gguf_mod.Voxtream3Manifest,
     cpu_sf: SafetensorsFile,
+    cpu_host_refs: CpuHostRefs,
     cpu_refs: CpuWeightsRef,
     temp_refs: TempRefs,
     dep_refs: DepRefs,
@@ -386,7 +399,8 @@ pub const Voxtream3Tts = struct {
     mimi_fns: mimi_mod.KernelFns,
     fn_rms_norm: cuda.Function,
     fn_copy_to_kv: cuda.Function,
-    fn_matmul_q80: cuda.Function,
+    fn_matmul_q80_dp4a: cuda.Function,
+    fn_matmul_q40_dp4a: cuda.Function,
     fn_matmul_bf16: cuda.Function,
     fn_matmul_split_q8: cuda.Function,
     fn_gated_act: cuda.Function,
@@ -399,7 +413,9 @@ pub const Voxtream3Tts = struct {
     keep_warm_in_vram: bool = true,
     residency_hook: ?ResidencyHook = null,
 
-    // Lazily staged page-locked host weight mirrors.
+    // Lazily staged host-only lookup tables (`47.6 MiB`, never uploaded to GPU)
+    // and page-locked GPU weight mirrors.
+    host_cpu_tables: ?[]u8 = null,
     pinned_cpu: ?cuda.memory.HostBuffer = null,
     pinned_temp: ?cuda.memory.HostBuffer = null,
     pinned_dep: ?cuda.memory.HostBuffer = null,
@@ -411,6 +427,13 @@ pub const Voxtream3Tts = struct {
     gpu_dep: ?DevicePtr = null,
     gpu_mog: ?DevicePtr = null,
     gpu_work: ?DevicePtr = null,
+
+    // Cached executable CUDA Graphs for per-frame streaming (`null` when evicted).
+    use_cuda_graphs: bool = true,
+    graph_temp_decode: ?cuda.GraphExec = null,
+    graph_dep: [mog_ar_levels]?cuda.GraphExec = @splat(null),
+    graph_mog_mlp: ?cuda.GraphExec = null,
+    graph_mog_proj: ?cuda.GraphExec = null,
 
     // Exact `(voice, lang)` prompt prefix cache (receptive field of 6L look_ahead=5 is 30 rows,
     // so positions `0..prompt_len - 31` are 100% text-independent and bit-exact).
@@ -440,6 +463,7 @@ pub const Voxtream3Tts = struct {
         var cpu_sf = try SafetensorsFile.open(gpa, io, cpu_path);
         errdefer cpu_sf.deinit();
 
+        const cpu_host_refs = try resolveCpuHostRefs(&cpu_sf);
         const cpu_refs = try resolveCpuRefs(&cpu_sf);
         const temp_refs = try resolveTempRefs(&manifest.temp_former);
         const dep_refs = try resolveDepRefs(&manifest.dep_former);
@@ -464,8 +488,9 @@ pub const Voxtream3Tts = struct {
 
         const mimi_fns: mimi_mod.KernelFns = .{
             .prep_conv_in = try module.function("ttsPrepConvIn"),
-            .causal_conv1d = try module.function("ttsCausalConv1d"),
+            .causal_conv1d_fp16 = try module.function("ttsCausalConv1dFp16"),
             .streaming_convtr = try module.function("ttsStreamingConvTranspose1d"),
+            .streaming_convtr_fp16 = try module.function("ttsStreamingConvTranspose1dFp16"),
             .elu = try module.function("ttsElu"),
             .gelu_erf = try module.function("ttsGeluErf"),
             .add_scale = try module.function("ttsAddScale"),
@@ -474,7 +499,7 @@ pub const Voxtream3Tts = struct {
             .split_qkv = try module.function("ttsSplitQkv"),
             .gqa_batched = try module.function("ttsGqaBatched"),
             .matmul_f32 = try module.function("ttsMatmulF32"),
-            .matmul_bf16 = try module.function("ttsMatmulBf16"),
+            .matmul_q80_dp4a = try module.function("ttsMatmulQ80Dp4a"),
             .transpose_2d = try module.function("ttsTranspose2d"),
         };
 
@@ -493,6 +518,7 @@ pub const Voxtream3Tts = struct {
             .io = io,
             .manifest = manifest,
             .cpu_sf = cpu_sf,
+            .cpu_host_refs = cpu_host_refs,
             .cpu_refs = cpu_refs,
             .temp_refs = temp_refs,
             .dep_refs = dep_refs,
@@ -508,7 +534,8 @@ pub const Voxtream3Tts = struct {
             .mimi_fns = mimi_fns,
             .fn_rms_norm = try module.function("ttsRmsNorm"),
             .fn_copy_to_kv = try module.function("ttsCopyToKv"),
-            .fn_matmul_q80 = try module.function("ttsMatmulQ80"),
+            .fn_matmul_q80_dp4a = try module.function("ttsMatmulQ80Dp4a"),
+            .fn_matmul_q40_dp4a = try module.function("ttsMatmulQ40Dp4a"),
             .fn_matmul_bf16 = try module.function("ttsMatmulBf16"),
             .fn_matmul_split_q8 = try module.function("ttsMatmulSplitQ8"),
             .fn_gated_act = try module.function("ttsGatedAct"),
@@ -518,6 +545,7 @@ pub const Voxtream3Tts = struct {
     /// Releases all GPU buffers, pinned mirrors, loaded voices, and CUDA module.
     pub fn deinit(self: *Voxtream3Tts) void {
         self.evictFromGpu();
+        if (self.host_cpu_tables) |buf| self.gpa.free(buf);
         if (self.pinned_cpu) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("voxtream3 freeHost cpu failed: {t}", .{err});
         if (self.pinned_temp) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("voxtream3 freeHost temp failed: {t}", .{err});
         if (self.pinned_dep) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("voxtream3 freeHost dep failed: {t}", .{err});
@@ -555,10 +583,10 @@ pub const Voxtream3Tts = struct {
 
     /// Total GPU VRAM required when VoXtream3 + Mimi are resident.
     pub fn requiredVramBytes(self: *const Voxtream3Tts) u64 {
-        return self.cpu_sf.payloadBytes() +
-            self.manifest.temp_former.weights_bytes +
-            self.manifest.dep_former.weights_bytes +
-            self.manifest.mog_head.weights_bytes +
+        return self.cpu_refs.total_bytes +
+            self.temp_refs.total_bytes +
+            self.dep_refs.total_bytes +
+            self.mog_refs.total_bytes +
             WorkLayout.init(0).total_bytes +
             self.mimi.requiredVramBytes();
     }
@@ -568,9 +596,22 @@ pub const Voxtream3Tts = struct {
         return self.gpu_temp != null and self.gpu_work != null;
     }
 
-    /// Releases 100% of GPU weight, KV-cache, and scratch VRAM (`0 MiB` at rest).
+    /// Releases 100% of GPU weight, cached CUDA Graphs, KV-cache, and scratch VRAM (`0 MiB` at rest).
     pub fn evictFromGpu(self: *Voxtream3Tts) void {
         if (self.cuda_ctx) |c| c.setCurrent() catch |err| std.log.warn("voxtream3 setCurrent on evict failed: {t}", .{err});
+        if (self.stream) |s| s.synchronize() catch |err| std.log.warn("voxtream3 stream sync on evict failed: {t}", .{err});
+        inline for (.{ &self.graph_temp_decode, &self.graph_mog_mlp, &self.graph_mog_proj }) |gslot| {
+            if (gslot.*) |exec| {
+                exec.destroy() catch |err| std.log.warn("voxtream3 destroy graph_exec failed: {t}", .{err});
+                gslot.* = null;
+            }
+        }
+        for (&self.graph_dep) |*gslot| {
+            if (gslot.*) |exec| {
+                exec.destroy() catch |err| std.log.warn("voxtream3 destroy dep graph_exec failed: {t}", .{err});
+                gslot.* = null;
+            }
+        }
         self.mimi.evictFromGpu();
         inline for (.{ &self.gpu_phone_prefix_v, &self.gpu_phone_prefix_k, &self.gpu_prefix_v, &self.gpu_prefix_k, &self.gpu_work, &self.gpu_mog, &self.gpu_dep, &self.gpu_temp, &self.gpu_cpu }) |slot| {
             if (slot.*) |p| {
@@ -613,28 +654,40 @@ pub const Voxtream3Tts = struct {
             return error.VramLimitExceeded;
         }
 
-        if (self.pinned_cpu == null) {
-            const hb = try cuda.memory.allocHost(self.cpu_sf.payloadBytes());
-            errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost cpu errdefer failed: {t}", .{err});
-            try self.cpu_sf.readAllPayload(self.io, hb);
-            self.pinned_cpu = hb;
+        if (self.pinned_cpu == null or self.host_cpu_tables == null) {
+            const raw = try self.gpa.alloc(u8, @intCast(self.cpu_sf.payloadBytes()));
+            defer self.gpa.free(raw);
+            try self.cpu_sf.readAllPayload(self.io, raw);
+
+            if (self.host_cpu_tables == null) {
+                const hbuf = try self.gpa.alloc(u8, @intCast(self.cpu_host_refs.total_bytes));
+                errdefer self.gpa.free(hbuf);
+                try packCpuHostTables(raw, &self.cpu_sf, &self.cpu_host_refs, hbuf);
+                self.host_cpu_tables = hbuf;
+            }
+            if (self.pinned_cpu == null) {
+                const hb = try cuda.memory.allocHost(self.cpu_refs.total_bytes);
+                errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost cpu errdefer failed: {t}", .{err});
+                try packCpuGpuWeights(raw, &self.cpu_sf, &self.cpu_refs, hb);
+                self.pinned_cpu = hb;
+            }
         }
         if (self.pinned_temp == null) {
-            const hb = try cuda.memory.allocHost(self.manifest.temp_former.weights_bytes);
+            const hb = try cuda.memory.allocHost(self.temp_refs.total_bytes);
             errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost temp errdefer failed: {t}", .{err});
-            try self.manifest.temp_former.readPayload(self.io, hb);
+            try packTempStack(self.gpa, self.io, &self.manifest.temp_former, &self.temp_refs, hb);
             self.pinned_temp = hb;
         }
         if (self.pinned_dep == null) {
-            const hb = try cuda.memory.allocHost(self.manifest.dep_former.weights_bytes);
+            const hb = try cuda.memory.allocHost(self.dep_refs.total_bytes);
             errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost dep errdefer failed: {t}", .{err});
-            try self.manifest.dep_former.readPayload(self.io, hb);
+            try packDepStack(self.gpa, self.io, &self.manifest.dep_former, &self.dep_refs, hb);
             self.pinned_dep = hb;
         }
         if (self.pinned_mog == null) {
-            const hb = try cuda.memory.allocHost(self.manifest.mog_head.weights_bytes);
+            const hb = try cuda.memory.allocHost(self.mog_refs.total_bytes);
             errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost mog errdefer failed: {t}", .{err});
-            try self.manifest.mog_head.readPayload(self.io, hb);
+            try packMogStack(self.gpa, self.io, &self.manifest.mog_head, &self.mog_refs, hb);
             self.pinned_mog = hb;
         }
 
@@ -724,7 +777,7 @@ pub const Voxtream3Tts = struct {
         }
 
         const wl = WorkLayout.init(self.gpu_work.?);
-        const cpu_host = self.pinned_cpu.?;
+        const cpu_host = self.host_cpu_tables.?;
         const prompt_len: u32 = prompt.num_frames + 1;
         if (prompt_len >= 512) return error.SequenceTooLong;
 
@@ -838,12 +891,12 @@ pub const Voxtream3Tts = struct {
                         const t = p_start + ti;
                         const dst = in_slice[(b * p_run + ti) * d_model ..][0..d_model];
                         const row = if (b == 0 or t < p_len) rows_slice[t] else phonemizer.PhoneRow{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
-                        addBf16Row(dst, chost, ts.cpu_refs.phone_emb, row[0], d_model);
+                        addBf16Row(dst, chost, ts.cpu_host_refs.phone_emb, row[0], d_model);
                         for (0..6) |attr_idx| {
                             const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
-                            addBf16Row(dst, chost, ts.cpu_refs.phone_attr_emb, attr_tok, d_model);
+                            addBf16Row(dst, chost, ts.cpu_host_refs.phone_attr_emb, attr_tok, d_model);
                         }
-                        addBf16Row(dst, chost, ts.cpu_refs.lang_emb, lid, d_model);
+                        addBf16Row(dst, chost, ts.cpu_host_refs.lang_emb, lid, d_model);
                     }
                 }
                 const out_slice = out_buf[0 .. @as(usize, 2) * @as(usize, p_run) * d_model];
@@ -1033,7 +1086,7 @@ pub const Voxtream3Tts = struct {
                     for (0..d_model) |d| dst[d] = p0[d] + p1[d] + last_latent_input[d];
                     for (0..num_embedded_codebooks) |cb| {
                         const tok = last_frame_tokens[cb];
-                        addBf16Row(dst, cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
+                        addBf16Row(dst, cpu_host, self.cpu_host_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
                     }
                 }
                 if (kv_pos >= max_audio_seq) break;
@@ -1182,7 +1235,7 @@ pub const Voxtream3Tts = struct {
         }
 
         const wl = WorkLayout.init(self.gpu_work.?);
-        const cpu_host = self.pinned_cpu.?;
+        const cpu_host = self.host_cpu_tables.?;
         try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
 
         if (prefix_len > 0 and (self.cached_prompt_lang_id != lang_key or self.cached_prefix_len != prefix_len or self.gpu_phone_prefix_k == null or self.gpu_prefix_k == null)) {
@@ -1195,11 +1248,11 @@ pub const Voxtream3Tts = struct {
                 for (0..phone_total_len) |t| {
                     const dst = phone_in[(b * phone_total_len + t) * d_model ..][0..d_model];
                     const root_tok: u32 = if (t == 0) phonemizer.root_bos else if (t < prompt_len) phonemizer.root_prompt else if (b == 0) phonemizer.root_eos else phonemizer.root_unk;
-                    addBf16Row(dst, cpu_host, self.cpu_refs.phone_emb, root_tok, d_model);
+                    addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_emb, root_tok, d_model);
                     for (0..6) |attr_idx| {
-                        addBf16Row(dst, cpu_host, self.cpu_refs.phone_attr_emb, phone_attr_offsets[attr_idx], d_model);
+                        addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_attr_emb, phone_attr_offsets[attr_idx], d_model);
                     }
-                    addBf16Row(dst, cpu_host, self.cpu_refs.lang_emb, lang_id, d_model);
+                    addBf16Row(dst, cpu_host, self.cpu_host_refs.lang_emb, lang_id, d_model);
                 }
             }
             const phone_emb = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
@@ -1291,7 +1344,7 @@ pub const Voxtream3Tts = struct {
         }
 
         const wl = WorkLayout.init(self.gpu_work.?);
-        const cpu_host = self.pinned_cpu.?;
+        const cpu_host = self.host_cpu_tables.?;
         const prompt_len: u32 = prompt.num_frames + 1;
         if (prompt_len >= 512) return error.SequenceTooLong;
 
@@ -1366,12 +1419,12 @@ pub const Voxtream3Tts = struct {
                         row = .{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
                     }
                 }
-                addBf16Row(dst, cpu_host, self.cpu_refs.phone_emb, row[0], d_model);
+                addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_emb, row[0], d_model);
                 for (0..6) |attr_idx| {
                     const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
-                    addBf16Row(dst, cpu_host, self.cpu_refs.phone_attr_emb, attr_tok, d_model);
+                    addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_attr_emb, attr_tok, d_model);
                 }
-                addBf16Row(dst, cpu_host, self.cpu_refs.lang_emb, lang_id, d_model);
+                addBf16Row(dst, cpu_host, self.cpu_host_refs.lang_emb, lang_id, d_model);
             }
         }
 
@@ -1549,7 +1602,7 @@ pub const Voxtream3Tts = struct {
                         for (0..d_model) |d| dst[d] = p0[d] + p1[d] + last_latent_input[d];
                         for (0..num_embedded_codebooks) |cb| {
                             const tok = last_frame_tokens[cb];
-                            addBf16Row(dst, cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
+                            addBf16Row(dst, cpu_host, self.cpu_host_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
                         }
                     }
                     // Compact KV cache if nearing `max_audio_seq` (keep prompt + recent tail).
@@ -1789,7 +1842,7 @@ pub const Voxtream3Tts = struct {
                 const dst = audio_only[row_idx * d_model ..][0..d_model];
                 for (0..num_embedded_codebooks) |cb| {
                     const tok = delayedPromptToken(prompt, b, cb, t);
-                    addBf16Row(dst, cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
+                    addBf16Row(dst, cpu_host, self.cpu_host_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
                 }
                 var max_tail_tok: u16 = 0;
                 var all_valid = true;
@@ -1801,7 +1854,7 @@ pub const Voxtream3Tts = struct {
                         if (tok > max_tail_tok) max_tail_tok = tok;
                     } else if (all_valid) {
                         const cb_row: u32 = @as(u32, @intCast(cb - 1)) * mimi_vocab_size + tok;
-                        addBf16Row(&lat_sum, cpu_host, self.cpu_refs.mog_codebooks, cb_row, mog_latent_dim);
+                        addBf16Row(&lat_sum, cpu_host, self.cpu_host_refs.mog_codebooks, cb_row, mog_latent_dim);
                     }
                 }
                 if (all_valid) {
@@ -1810,7 +1863,7 @@ pub const Voxtream3Tts = struct {
                     n_valid += 1;
                 } else {
                     const spec_idx: u32 = @as(u32, max_tail_tok - @as(u16, mimi_vocab_size));
-                    addBf16Row(dst, cpu_host, self.cpu_refs.mog_input_special, spec_idx, d_model);
+                    addBf16Row(dst, cpu_host, self.cpu_host_refs.mog_input_special, spec_idx, d_model);
                 }
             }
         }
@@ -1886,12 +1939,12 @@ pub const Voxtream3Tts = struct {
         for (0..6) |li| {
             const lr = self.cpu_refs.phone_layers[li];
             try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + lr.attn_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0, st);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_q, 0, wl.phone_q, rows, d_model, d_model, 0, 0, st);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_k, 0, wl.phone_k, rows, 256, d_model, 0, 0, st);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_v, 0, wl.phone_v, rows, 256, d_model, 0, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.phone_norm, w_cpu + lr.attn_q, 0, wl.phone_q, rows, d_model, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.phone_norm, w_cpu + lr.attn_k, 0, wl.phone_k, rows, 256, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.phone_norm, w_cpu + lr.attn_v, 0, wl.phone_v, rows, 256, d_model, 0, st);
 
-            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_q, rope_freqs, 2, run_len, 8, 128, pos_start, 500000.0, 1, st);
-            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_k, rope_freqs, 2, run_len, 2, 128, pos_start, 500000.0, 1, st);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_q, rope_freqs, 2, run_len, 8, 128, pos_start, 500000.0, 1, 0, 0, st);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_k, rope_freqs, 2, run_len, 2, 128, pos_start, 500000.0, 1, 0, 0, st);
 
             if (save_prefix_len > 0) {
                 const slice_bytes: u64 = @as(u64, save_prefix_len) * 256 * @sizeOf(f32);
@@ -1913,8 +1966,8 @@ pub const Voxtream3Tts = struct {
                     try cuda.memory.copyDtoDAsync(kv_k_full + dst_off, self.gpu_phone_prefix_k.? + src_off, pref_bytes, st);
                     try cuda.memory.copyDtoDAsync(kv_v_full + dst_off, self.gpu_phone_prefix_v.? + src_off, pref_bytes, st);
                 }
-                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_k, kv_k_full, 2, run_len, 256, total_seq_len, pos_start, st);
-                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_v, kv_v_full, 2, run_len, 256, total_seq_len, pos_start, st);
+                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_k, kv_k_full, 2, run_len, 256, total_seq_len, pos_start, 0, 0, st);
+                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_v, kv_v_full, 2, run_len, 256, total_seq_len, pos_start, 0, 0, st);
             }
 
             try launchGqa(
@@ -1936,17 +1989,19 @@ pub const Voxtream3Tts = struct {
                 2,
                 128,
                 scale,
+                0,
+                0,
                 st,
             );
 
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_attn, w_cpu + lr.attn_o, 0, wl.phone_norm, rows, d_model, d_model, 0, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.phone_attn, w_cpu + lr.attn_o, 0, wl.phone_norm, rows, d_model, d_model, 0, st);
             try launchAddScale(self.mimi_fns.add_scale, wl.phone_x, wl.phone_norm, 0, rows * d_model, d_model, 0, st);
 
             try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + lr.ffn_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0, st);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.ffn_gate, 0, wl.phone_gate, rows, ffn_dim, d_model, 0, 0, st);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.ffn_up, 0, wl.phone_up, rows, ffn_dim, d_model, 0, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.phone_norm, w_cpu + lr.ffn_gate, 0, wl.phone_gate, rows, ffn_dim, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.phone_norm, w_cpu + lr.ffn_up, 0, wl.phone_up, rows, ffn_dim, d_model, 0, st);
             try launchGatedAct(self.fn_gated_act, wl.phone_gate, wl.phone_up, wl.phone_gate, rows * ffn_dim, 0, st);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_gate, w_cpu + lr.ffn_down, 0, wl.phone_norm, rows, d_model, ffn_dim, 0, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.phone_gate, w_cpu + lr.ffn_down, 0, wl.phone_norm, rows, d_model, ffn_dim, 0, st);
             try launchAddScale(self.mimi_fns.add_scale, wl.phone_x, wl.phone_norm, 0, rows * d_model, d_model, 0, st);
         }
 
@@ -1955,16 +2010,15 @@ pub const Voxtream3Tts = struct {
         if (st) |s| try s.synchronize();
     }
 
-    fn runTempFormer(
-        self: *Voxtream3Tts,
+    fn enqueueTempFormerOps(
+        self: *const Voxtream3Tts,
         wl: WorkLayout,
-        inp_host: []const f32,
         seq_len: u32,
         pos_start: u32,
         prompt_len: u32,
         prompt_bias: f32,
-        last_h_out: *[2 * d_model]f32,
-        c0_logits_out: *[2 * sem_head_rows]f32,
+        use_dev_params: bool,
+        st: ?cuda.Stream,
     ) cuda.Error!void {
         const w_t = self.gpu_temp.?;
         const rope_freqs = w_t + self.temp_refs.rope_freqs;
@@ -1972,9 +2026,10 @@ pub const Voxtream3Tts = struct {
         const kv_len: u32 = pos_start + seq_len;
         const kv_layer_stride: u64 = 2 * @as(u64, max_audio_seq) * 256 * @sizeOf(f32);
         const scale: f32 = 1.0 / @sqrt(@as(f32, 64.0));
-        const st = self.stream;
-
-        try cuda.memory.copyHtoDAsync(wl.temp_x, std.mem.sliceAsBytes(inp_host), st);
+        const params_ptr: DevicePtr = if (use_dev_params) wl.temp_step_params else 0;
+        const dev_pos_flag: u32 = if (use_dev_params) 1 else 0;
+        const gqa_dev_mode: u32 = if (use_dev_params) 2 else 0;
+        const fn_temp_lin = if (temp_former_q4_0) self.fn_matmul_q40_dp4a else self.fn_matmul_q80_dp4a;
 
         for (0..12) |li| {
             const lr = self.temp_refs.layers[li];
@@ -1982,15 +2037,15 @@ pub const Voxtream3Tts = struct {
             const v_cache = wl.temp_v_cache + @as(u64, li) * kv_layer_stride;
 
             try launchRmsNorm(self.fn_rms_norm, wl.temp_x, w_t + lr.attn_norm, wl.temp_norm, rows, d_model, 1.0e-5, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_q, 0, wl.temp_q, rows, d_model, d_model, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_k, 0, wl.temp_k_tmp, rows, 256, d_model, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_v, 0, wl.temp_v_tmp, rows, 256, d_model, 0, st);
+            try launchMatmulQ80(fn_temp_lin, wl.temp_norm, w_t + lr.attn_q, 0, wl.temp_q, rows, d_model, d_model, 0, st);
+            try launchMatmulQ80(fn_temp_lin, wl.temp_norm, w_t + lr.attn_k, 0, wl.temp_k_tmp, rows, 256, d_model, 0, st);
+            try launchMatmulQ80(fn_temp_lin, wl.temp_norm, w_t + lr.attn_v, 0, wl.temp_v_tmp, rows, 256, d_model, 0, st);
 
-            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_q, rope_freqs, 2, seq_len, 16, 64, pos_start, 500000.0, 1, st);
-            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_k_tmp, rope_freqs, 2, seq_len, 4, 64, pos_start, 500000.0, 1, st);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_q, rope_freqs, 2, seq_len, 16, 64, pos_start, 500000.0, 1, params_ptr, dev_pos_flag, st);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_k_tmp, rope_freqs, 2, seq_len, 4, 64, pos_start, 500000.0, 1, params_ptr, dev_pos_flag, st);
 
-            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_k_tmp, k_cache, 2, seq_len, 256, max_audio_seq, pos_start, st);
-            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_v_tmp, v_cache, 2, seq_len, 256, max_audio_seq, pos_start, st);
+            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_k_tmp, k_cache, 2, seq_len, 256, max_audio_seq, pos_start, params_ptr, dev_pos_flag, st);
+            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_v_tmp, v_cache, 2, seq_len, 256, max_audio_seq, pos_start, params_ptr, dev_pos_flag, st);
 
             try launchGqa(
                 self.mimi_fns.gqa_batched,
@@ -2011,31 +2066,164 @@ pub const Voxtream3Tts = struct {
                 4,
                 64,
                 scale,
+                params_ptr,
+                gqa_dev_mode,
                 st,
             );
 
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_attn, w_t + lr.attn_o, 0, wl.temp_norm, rows, d_model, d_model, 0, st);
+            try launchMatmulQ80(fn_temp_lin, wl.temp_attn, w_t + lr.attn_o, 0, wl.temp_norm, rows, d_model, d_model, 0, st);
             try launchAddScale(self.mimi_fns.add_scale, wl.temp_x, wl.temp_norm, 0, rows * d_model, d_model, 0, st);
 
             try launchRmsNorm(self.fn_rms_norm, wl.temp_x, w_t + lr.ffn_norm, wl.temp_norm, rows, d_model, 1.0e-5, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.ffn_gate, 0, wl.temp_gate, rows, ffn_dim, d_model, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.ffn_up, 0, wl.temp_up, rows, ffn_dim, d_model, 0, st);
+            try launchMatmulQ80(fn_temp_lin, wl.temp_norm, w_t + lr.ffn_gate, 0, wl.temp_gate, rows, ffn_dim, d_model, 0, st);
+            try launchMatmulQ80(fn_temp_lin, wl.temp_norm, w_t + lr.ffn_up, 0, wl.temp_up, rows, ffn_dim, d_model, 0, st);
             try launchGatedAct(self.fn_gated_act, wl.temp_gate, wl.temp_up, wl.temp_gate, rows * ffn_dim, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_gate, w_t + lr.ffn_down, 0, wl.temp_norm, rows, d_model, ffn_dim, 0, st);
+            try launchMatmulQ80(fn_temp_lin, wl.temp_gate, w_t + lr.ffn_down, 0, wl.temp_norm, rows, d_model, ffn_dim, 0, st);
             try launchAddScale(self.mimi_fns.add_scale, wl.temp_x, wl.temp_norm, 0, rows * d_model, d_model, 0, st);
         }
 
-        // Gather the last position of each of the 2 batch rows into `wl.mog_tmp` (`[2, d_model]`).
-        const row_bytes: u64 = @as(u64, d_model) * @sizeOf(f32);
-        try cuda.memory.copyDtoDAsync(wl.mog_tmp, wl.temp_x + @as(u64, seq_len - 1) * row_bytes, row_bytes, st);
-        try cuda.memory.copyDtoDAsync(wl.mog_tmp + row_bytes, wl.temp_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes, st);
+        // For `seq_len == 1`, `wl.temp_x` already holds `[2, d_model]` contiguously (skip DtoD gather).
+        const norm_in = if (seq_len == 1) wl.temp_x else blk: {
+            const row_bytes: u64 = @as(u64, d_model) * @sizeOf(f32);
+            try cuda.memory.copyDtoDAsync(wl.mog_tmp, wl.temp_x + @as(u64, seq_len - 1) * row_bytes, row_bytes, st);
+            try cuda.memory.copyDtoDAsync(wl.mog_tmp + row_bytes, wl.temp_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes, st);
+            break :blk wl.mog_tmp;
+        };
 
-        try launchRmsNorm(self.fn_rms_norm, wl.mog_tmp, w_t + self.temp_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0, st);
-        try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_t + self.temp_refs.sem_head, 0, wl.sem_logits, 2, sem_head_rows, d_model, 0, st);
+        try launchRmsNorm(self.fn_rms_norm, norm_in, w_t + self.temp_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0, st);
+        try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.mog_norm, w_t + self.temp_refs.sem_head, 0, wl.sem_logits, 2, sem_head_rows, d_model, 0, st);
+    }
+
+    fn runTempFormer(
+        self: *Voxtream3Tts,
+        wl: WorkLayout,
+        inp_host: []const f32,
+        seq_len: u32,
+        pos_start: u32,
+        prompt_len: u32,
+        prompt_bias: f32,
+        last_h_out: *[2 * d_model]f32,
+        c0_logits_out: *[2 * sem_head_rows]f32,
+    ) cuda.Error!void {
+        const st = self.stream;
+        try cuda.memory.copyHtoDAsync(wl.temp_x, std.mem.sliceAsBytes(inp_host), st);
+
+        if (seq_len == 1 and self.use_cuda_graphs and st != null) {
+            const s = st.?;
+            var step_params = [4]u32{ pos_start, prompt_len, @bitCast(prompt_bias), 0 };
+            try cuda.memory.copyHtoDAsync(wl.temp_step_params, std.mem.sliceAsBytes(&step_params), st);
+            if (self.graph_temp_decode == null) {
+                try s.beginCapture(.thread_local);
+                self.enqueueTempFormerOps(wl, 1, 0, 0, 0.0, true, st) catch |err| {
+                    const partial = s.endCapture() catch return err;
+                    partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial temp graph failed: {t}", .{derr});
+                    return err;
+                };
+                const graph = try s.endCapture();
+                defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy temp graph failed: {t}", .{derr});
+                self.graph_temp_decode = try graph.instantiate(.{});
+            }
+            try self.graph_temp_decode.?.launch(st);
+        } else {
+            try self.enqueueTempFormerOps(wl, seq_len, pos_start, prompt_len, prompt_bias, false, st);
+        }
 
         try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(last_h_out), wl.mog_norm, st);
         try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(c0_logits_out), wl.sem_logits, st);
         if (st) |s| try s.synchronize();
+    }
+
+    fn enqueueDepLevelOps(
+        self: *const Voxtream3Tts,
+        wl: WorkLayout,
+        level: usize,
+        curr_pos: u32,
+        st: ?cuda.Stream,
+    ) cuda.Error!void {
+        const w_d = self.gpu_dep.?;
+        const w_cpu = self.gpu_cpu.?;
+        const rope_freqs = w_d + self.dep_refs.rope_freqs;
+        const kv_layer_stride: u64 = 2 * 8 * 256 * @sizeOf(f32);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+        const seq_len: u32 = if (level == 0) 2 else 1;
+        const rows: u32 = 2 * seq_len;
+        const kv_len: u32 = curr_pos + seq_len;
+
+        for (0..2) |li| {
+            const lr = self.dep_refs.layers[li];
+            const k_cache = wl.dep_k_cache + @as(u64, li) * kv_layer_stride;
+            const v_cache = wl.dep_v_cache + @as(u64, li) * kv_layer_stride;
+
+            try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.attn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.dep_norm, w_d + lr.attn_q, 0, wl.dep_q, rows, d_model, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.dep_norm, w_d + lr.attn_k, 0, wl.dep_k_tmp, rows, 256, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.dep_norm, w_d + lr.attn_v, 0, wl.dep_v_tmp, rows, 256, d_model, 0, st);
+
+            try launchRope(self.mimi_fns.rope_interleaved, wl.dep_q, rope_freqs, 2, seq_len, 8, 128, curr_pos, 500000.0, 1, 0, 0, st);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.dep_k_tmp, rope_freqs, 2, seq_len, 2, 128, curr_pos, 500000.0, 1, 0, 0, st);
+
+            try launchCopyToKv(self.fn_copy_to_kv, wl.dep_k_tmp, k_cache, 2, seq_len, 256, 8, curr_pos, 0, 0, st);
+            try launchCopyToKv(self.fn_copy_to_kv, wl.dep_v_tmp, v_cache, 2, seq_len, 256, 8, curr_pos, 0, 0, st);
+
+            try launchGqa(self.mimi_fns.gqa_batched, wl.dep_q, k_cache, v_cache, wl.dep_attn, 2, seq_len, kv_len, 8, curr_pos, 0, 0, 0, 0.0, 8, 2, 128, scale, 0, 0, st);
+
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.dep_attn, w_d + lr.attn_o, 0, wl.dep_norm, rows, d_model, d_model, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0, st);
+
+            try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.ffn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.dep_norm, w_d + lr.ffn_gate, 0, wl.dep_gate, rows, ffn_dim, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.dep_norm, w_d + lr.ffn_up, 0, wl.dep_up, rows, ffn_dim, d_model, 0, st);
+            try launchGatedAct(self.fn_gated_act, wl.dep_gate, wl.dep_up, wl.dep_gate, rows * ffn_dim, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.dep_gate, w_d + lr.ffn_down, 0, wl.dep_norm, rows, d_model, ffn_dim, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0, st);
+        }
+
+        const norm_in = if (seq_len == 1) wl.dep_x else blk: {
+            const row_bytes: u64 = @as(u64, d_model) * @sizeOf(f32);
+            try cuda.memory.copyDtoDAsync(wl.mog_tmp, wl.dep_x + @as(u64, seq_len - 1) * row_bytes, row_bytes, st);
+            try cuda.memory.copyDtoDAsync(wl.mog_tmp + row_bytes, wl.dep_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes, st);
+            break :blk wl.mog_tmp;
+        };
+        try launchRmsNorm(self.fn_rms_norm, norm_in, w_d + self.dep_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0, st);
+
+        // AR head matmul: `mog_ar_head[level]` is BF16 [1024, 2050] -> `trans = 1`.
+        const ar_w_off = self.cpu_refs.mog_ar_head + @as(u64, level) * @as(u64, d_model) * @as(u64, audio_vocab_size) * 2;
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_norm, w_cpu + ar_w_off, 0, wl.ar_logits, 2, audio_vocab_size, d_model, 0, 1, st);
+    }
+
+    fn enqueueMogMlpOps(self: *const Voxtream3Tts, wl: WorkLayout, st: ?cuda.Stream) cuda.Error!void {
+        const w_cpu = self.gpu_cpu.?;
+        const w_mog = self.gpu_mog.?;
+
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_tmp, w_cpu + self.cpu_refs.mog_temp_proj, 0, wl.mog_norm, 2, d_model, d_model, 0, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0, st);
+
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_lat_in, w_cpu + self.cpu_refs.mog_prefix_proj, 0, wl.mog_lat_out, 1, d_model, mog_latent_dim, 0, 0, st);
+        // Add `mog_prefix_proj(prefix)` and `mog_step_embedding` to BOTH batch rows.
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_lat_out, 0, d_model, d_model, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, wl.mog_lat_out, 0, d_model, d_model, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0, st);
+
+        // 3-layer Gemma2 MLP (`mog_head-q8_0.gguf`, norm weights already include `1.0 + w` -> `unit_offset = 0`).
+        for (0..3) |li| {
+            const ml = self.mog_refs.layers[li];
+            try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + ml.ffn_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.mog_norm, w_mog + ml.ffn_gate, 0, wl.mog_gate, 2, ffn_dim, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.mog_norm, w_mog + ml.ffn_up, 0, wl.mog_up, 2, ffn_dim, d_model, 0, st);
+            try launchGatedAct(self.fn_gated_act, wl.mog_gate, wl.mog_up, wl.mog_gate, 2 * ffn_dim, 1, st); // GeGLU tanh
+            try launchMatmulQ80(self.fn_matmul_q80_dp4a, wl.mog_gate, w_mog + ml.ffn_down, 0, wl.mog_down, 2, d_model, ffn_dim, 0, st);
+            try launchRmsNorm(self.fn_rms_norm, wl.mog_down, w_mog + ml.post_ffw_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0, st);
+        }
+        try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + self.mog_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
+    }
+
+    fn enqueueMogProjOps(self: *const Voxtream3Tts, wl: WorkLayout, st: ?cuda.Stream) cuda.Error!void {
+        const w_cpu = self.gpu_cpu.?;
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_logits, 0, wl.mog_logits, 1, mog_num_components, d_model, 0, 0, st);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_mu_res, 0, wl.mog_mu_res, 1, mog_latent_dim, d_model, 0, 0, st);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_log_std, 0, wl.mog_log_std, 1, 1, d_model, 0, 0, st);
     }
 
     fn runDepAndMog(
@@ -2049,12 +2237,7 @@ pub const Voxtream3Tts = struct {
         latent_input_out: *[d_model]f32,
         acoustic_latent_out: *[mog_latent_dim]f32,
     ) cuda.Error!void {
-        const w_d = self.gpu_dep.?;
         const w_cpu = self.gpu_cpu.?;
-        const w_mog = self.gpu_mog.?;
-        const rope_freqs = w_d + self.dep_refs.rope_freqs;
-        const kv_layer_stride: u64 = 2 * 8 * 256 * @sizeOf(f32);
-        const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
         const st = self.stream;
 
         var prefix: [mog_latent_dim]f32 = @splat(0.0);
@@ -2064,63 +2247,42 @@ pub const Voxtream3Tts = struct {
         var curr_pos: u32 = 0;
         for (0..mog_ar_levels) |level| {
             const seq_len: u32 = if (level == 0) 2 else 1;
-            const rows: u32 = 2 * seq_len;
 
             if (level == 0) {
                 var dep_in: [4 * d_model]f32 = @splat(0.0);
                 // Batch 0: [last_h_spk[0], c0_embed], Batch 1: [last_h_spk[1], c0_embed]
                 @memcpy(dep_in[0..d_model], last_h_spk[0..d_model]);
-                addBf16Row(dep_in[d_model .. 2 * d_model], cpu_host, self.cpu_refs.audio_emb, c0, d_model);
+                addBf16Row(dep_in[d_model .. 2 * d_model], cpu_host, self.cpu_host_refs.audio_emb, c0, d_model);
                 @memcpy(dep_in[2 * d_model .. 3 * d_model], last_h_spk[d_model .. 2 * d_model]);
                 @memcpy(dep_in[3 * d_model .. 4 * d_model], dep_in[d_model .. 2 * d_model]);
                 try cuda.memory.copyHtoDAsync(wl.dep_x, std.mem.sliceAsBytes(&dep_in), st);
             } else {
                 var dep_in: [2 * d_model]f32 = @splat(0.0);
                 const tok_prev = ar_out[level - 1];
-                addBf16Row(dep_in[0..d_model], cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(level)) * audio_vocab_size + tok_prev, d_model);
+                addBf16Row(dep_in[0..d_model], cpu_host, self.cpu_host_refs.audio_emb, @as(u32, @intCast(level)) * audio_vocab_size + tok_prev, d_model);
                 @memcpy(dep_in[d_model .. 2 * d_model], dep_in[0..d_model]);
                 try cuda.memory.copyHtoDAsync(wl.dep_x, std.mem.sliceAsBytes(&dep_in), st);
             }
 
-            const kv_len = curr_pos + seq_len;
-            for (0..2) |li| {
-                const lr = self.dep_refs.layers[li];
-                const k_cache = wl.dep_k_cache + @as(u64, li) * kv_layer_stride;
-                const v_cache = wl.dep_v_cache + @as(u64, li) * kv_layer_stride;
-
-                try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.attn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0, st);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_q, 0, wl.dep_q, rows, d_model, d_model, 0, st);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_k, 0, wl.dep_k_tmp, rows, 256, d_model, 0, st);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_v, 0, wl.dep_v_tmp, rows, 256, d_model, 0, st);
-
-                try launchRope(self.mimi_fns.rope_interleaved, wl.dep_q, rope_freqs, 2, seq_len, 8, 128, curr_pos, 500000.0, 1, st);
-                try launchRope(self.mimi_fns.rope_interleaved, wl.dep_k_tmp, rope_freqs, 2, seq_len, 2, 128, curr_pos, 500000.0, 1, st);
-
-                try launchCopyToKv(self.fn_copy_to_kv, wl.dep_k_tmp, k_cache, 2, seq_len, 256, 8, curr_pos, st);
-                try launchCopyToKv(self.fn_copy_to_kv, wl.dep_v_tmp, v_cache, 2, seq_len, 256, 8, curr_pos, st);
-
-                try launchGqa(self.mimi_fns.gqa_batched, wl.dep_q, k_cache, v_cache, wl.dep_attn, 2, seq_len, kv_len, 8, curr_pos, 0, 0, 0, 0.0, 8, 2, 128, scale, st);
-
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_attn, w_d + lr.attn_o, 0, wl.dep_norm, rows, d_model, d_model, 0, st);
-                try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0, st);
-
-                try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.ffn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0, st);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.ffn_gate, 0, wl.dep_gate, rows, ffn_dim, d_model, 0, st);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.ffn_up, 0, wl.dep_up, rows, ffn_dim, d_model, 0, st);
-                try launchGatedAct(self.fn_gated_act, wl.dep_gate, wl.dep_up, wl.dep_gate, rows * ffn_dim, 0, st);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_gate, w_d + lr.ffn_down, 0, wl.dep_norm, rows, d_model, ffn_dim, 0, st);
-                try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0, st);
+            if (self.use_cuda_graphs and st != null) {
+                const s = st.?;
+                if (self.graph_dep[level] == null) {
+                    try s.beginCapture(.thread_local);
+                    self.enqueueDepLevelOps(wl, level, curr_pos, st) catch |err| {
+                        const partial = s.endCapture() catch return err;
+                        partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial dep graph failed: {t}", .{derr});
+                        return err;
+                    };
+                    const graph = try s.endCapture();
+                    defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy dep graph failed: {t}", .{derr});
+                    self.graph_dep[level] = try graph.instantiate(.{});
+                }
+                try self.graph_dep[level].?.launch(st);
+            } else {
+                try self.enqueueDepLevelOps(wl, level, curr_pos, st);
             }
-            curr_pos = kv_len;
+            curr_pos += seq_len;
 
-            const row_bytes: u64 = @as(u64, d_model) * @sizeOf(f32);
-            try cuda.memory.copyDtoDAsync(wl.mog_tmp, wl.dep_x + @as(u64, seq_len - 1) * row_bytes, row_bytes, st);
-            try cuda.memory.copyDtoDAsync(wl.mog_tmp + row_bytes, wl.dep_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes, st);
-            try launchRmsNorm(self.fn_rms_norm, wl.mog_tmp, w_d + self.dep_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0, st);
-
-            // AR head matmul: `mog_ar_head[level]` is BF16 [1024, 2050] -> `trans = 1`.
-            const ar_w_off = self.cpu_refs.mog_ar_head + @as(u64, level) * @as(u64, d_model) * @as(u64, audio_vocab_size) * 2;
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_norm, w_cpu + ar_w_off, 0, wl.ar_logits, 2, audio_vocab_size, d_model, 0, 1, st);
             try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&ar_logits_host), wl.ar_logits, st);
             if (level + 1 == mog_ar_levels) {
                 try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&dep_h_last), wl.mog_norm, st);
@@ -2140,35 +2302,31 @@ pub const Voxtream3Tts = struct {
                 }
             }
             ar_out[level] = best_tok;
-            addBf16Row(&prefix, cpu_host, self.cpu_refs.mog_codebooks, @as(u32, @intCast(level)) * mimi_vocab_size + best_tok, mog_latent_dim);
+            addBf16Row(&prefix, cpu_host, self.cpu_host_refs.mog_codebooks, @as(u32, @intCast(level)) * mimi_vocab_size + best_tok, mog_latent_dim);
         }
 
-        // Assemble MoG input: `x[b] = dep_h_last[b] + mog_step_embedding + mog_temp_proj(last_h_spk[b]) + mog_prefix_proj(prefix)`
+        // Assemble MoG input and run 3-layer Gemma2 MLP (captured into `graph_mog_mlp`).
         try cuda.memory.copyHtoDAsync(wl.mog_x, std.mem.sliceAsBytes(&dep_h_last), st);
         try cuda.memory.copyHtoDAsync(wl.mog_tmp, std.mem.sliceAsBytes(last_h_spk), st);
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_tmp, w_cpu + self.cpu_refs.mog_temp_proj, 0, wl.mog_norm, 2, d_model, d_model, 0, 0, st);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0, st);
-
         try cuda.memory.copyHtoDAsync(wl.mog_lat_in, std.mem.sliceAsBytes(&prefix), st);
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_lat_in, w_cpu + self.cpu_refs.mog_prefix_proj, 0, wl.mog_lat_out, 1, d_model, mog_latent_dim, 0, 0, st);
-        // Add `mog_prefix_proj(prefix)` and `mog_step_embedding` to BOTH batch rows.
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_lat_out, 0, d_model, d_model, 0, st);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, wl.mog_lat_out, 0, d_model, d_model, 0, st);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0, st);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0, st);
 
-        // 3-layer Gemma2 MLP (`mog_head-q8_0.gguf`, norm weights already include `1.0 + w` -> `unit_offset = 0`).
-        for (0..3) |li| {
-            const ml = self.mog_refs.layers[li];
-            try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + ml.ffn_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_mog + ml.ffn_gate, 0, wl.mog_gate, 2, ffn_dim, d_model, 0, st);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_mog + ml.ffn_up, 0, wl.mog_up, 2, ffn_dim, d_model, 0, st);
-            try launchGatedAct(self.fn_gated_act, wl.mog_gate, wl.mog_up, wl.mog_gate, 2 * ffn_dim, 1, st); // GeGLU tanh
-            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_gate, w_mog + ml.ffn_down, 0, wl.mog_down, 2, d_model, ffn_dim, 0, st);
-            try launchRmsNorm(self.fn_rms_norm, wl.mog_down, w_mog + ml.post_ffw_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
-            try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0, st);
+        if (self.use_cuda_graphs and st != null) {
+            const s = st.?;
+            if (self.graph_mog_mlp == null) {
+                try s.beginCapture(.thread_local);
+                self.enqueueMogMlpOps(wl, st) catch |err| {
+                    const partial = s.endCapture() catch return err;
+                    partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial mog_mlp graph failed: {t}", .{derr});
+                    return err;
+                };
+                const graph = try s.endCapture();
+                defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy mog_mlp graph failed: {t}", .{derr});
+                self.graph_mog_mlp = try graph.instantiate(.{});
+            }
+            try self.graph_mog_mlp.?.launch(st);
+        } else {
+            try self.enqueueMogMlpOps(wl, st);
         }
-        try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + self.mog_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
 
         // Apply MoG CFG: `h = h_uncond + mog_cfg_gamma * (h_cond - h_uncond)`
         var mh_both: [2 * d_model]f32 = undefined;
@@ -2182,10 +2340,24 @@ pub const Voxtream3Tts = struct {
         }
         try cuda.memory.copyHtoDAsync(wl.mog_h_cfg, std.mem.sliceAsBytes(&mh_cfg), st);
 
-        // Predict mixture component logits, log_std, mu_res.
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_logits, 0, wl.mog_logits, 1, mog_num_components, d_model, 0, 0, st);
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_mu_res, 0, wl.mog_mu_res, 1, mog_latent_dim, d_model, 0, 0, st);
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_log_std, 0, wl.mog_log_std, 1, 1, d_model, 0, 0, st);
+        // Predict mixture component logits, log_std, mu_res (captured into `graph_mog_proj`).
+        if (self.use_cuda_graphs and st != null) {
+            const s = st.?;
+            if (self.graph_mog_proj == null) {
+                try s.beginCapture(.thread_local);
+                self.enqueueMogProjOps(wl, st) catch |err| {
+                    const partial = s.endCapture() catch return err;
+                    partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial mog_proj graph failed: {t}", .{derr});
+                    return err;
+                };
+                const graph = try s.endCapture();
+                defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy mog_proj graph failed: {t}", .{derr});
+                self.graph_mog_proj = try graph.instantiate(.{});
+            }
+            try self.graph_mog_proj.?.launch(st);
+        } else {
+            try self.enqueueMogProjOps(wl, st);
+        }
 
         var mog_logits_h: [mog_num_components]f32 = undefined;
         var mu_res_h: [mog_latent_dim]f32 = undefined;
@@ -2593,98 +2765,388 @@ fn fmtBuf(buf: *[128]u8, comptime fmt: []const u8, args: anytype) Error![]const 
     return std.mem.print(buf, fmt, args) catch return error.InvalidConfig;
 }
 
+fn allocSfRaw(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
+    const info = try sf.get(name);
+    const off = align256(cursor.*);
+    cursor.* = off + info.byte_len;
+    return off;
+}
+
+fn allocSfQ80(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
+    const info = try sf.get(name);
+    if (info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidConfig;
+    const n_cols = info.shape[0];
+    const k_dim = info.shape[1];
+    const row_bytes = k_dim + (k_dim / 32) * 2;
+    const off = align256(cursor.*);
+    cursor.* = off + n_cols * row_bytes;
+    return off;
+}
+
+fn resolveCpuHostRefs(sf: *const SafetensorsFile) Error!CpuHostRefs {
+    var cur: u64 = 0;
+    const r: CpuHostRefs = .{
+        .phone_emb = try allocSfRaw(&cur, sf, "phone_embeddings.weight"),
+        .phone_attr_emb = try allocSfRaw(&cur, sf, "phone_attr_embeddings.weight"),
+        .lang_emb = try allocSfRaw(&cur, sf, "lang_embeddings.weight"),
+        .audio_emb = try allocSfRaw(&cur, sf, "audio_embeddings.weight"),
+        .mog_codebooks = try allocSfRaw(&cur, sf, "mog_codebooks"),
+        .mog_input_special = try allocSfRaw(&cur, sf, "mog_input_special.weight"),
+        .total_bytes = align256(cur),
+    };
+    return r;
+}
+
 fn resolveCpuRefs(sf: *const SafetensorsFile) Error!CpuWeightsRef {
+    var cur: u64 = 0;
     var r: CpuWeightsRef = undefined;
     var nbuf: [128]u8 = undefined;
     for (0..6) |li| {
         r.phone_layers[li] = .{
-            .attn_norm = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.sa_norm.scale", .{li}))).offset,
-            .attn_q = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.q_proj.weight", .{li}))).offset,
-            .attn_k = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.k_proj.weight", .{li}))).offset,
-            .attn_v = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.v_proj.weight", .{li}))).offset,
-            .attn_o = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.output_proj.weight", .{li}))).offset,
-            .ffn_norm = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp_norm.scale", .{li}))).offset,
-            .ffn_gate = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w1.weight", .{li}))).offset,
-            .ffn_down = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w2.weight", .{li}))).offset,
-            .ffn_up = (try sf.get(try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w3.weight", .{li}))).offset,
+            .attn_norm = try allocSfRaw(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.sa_norm.scale", .{li})),
+            .attn_q = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.q_proj.weight", .{li})),
+            .attn_k = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.k_proj.weight", .{li})),
+            .attn_v = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.v_proj.weight", .{li})),
+            .attn_o = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.output_proj.weight", .{li})),
+            .ffn_norm = try allocSfRaw(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp_norm.scale", .{li})),
+            .ffn_gate = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w1.weight", .{li})),
+            .ffn_down = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w2.weight", .{li})),
+            .ffn_up = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w3.weight", .{li})),
         };
     }
-    r.phone_norm = (try sf.get("phone_former.norm.scale")).offset;
-    r.phone_emb = (try sf.get("phone_embeddings.weight")).offset;
-    r.phone_attr_emb = (try sf.get("phone_attr_embeddings.weight")).offset;
-    r.lang_emb = (try sf.get("lang_embeddings.weight")).offset;
-    r.audio_emb = (try sf.get("audio_embeddings.weight")).offset;
-    r.spk_emb_proj = (try sf.get("spk_emb_proj.weight")).offset;
-    r.mog_ar_head = (try sf.get("mog_ar_head")).offset;
-    r.mog_codebooks = (try sf.get("mog_codebooks")).offset;
-    r.mog_input_proj_w = (try sf.get("mog_input_proj.weight")).offset;
-    r.mog_input_proj_b = (try sf.get("mog_input_proj.bias")).offset;
-    r.mog_input_special = (try sf.get("mog_input_special.weight")).offset;
-    r.mog_prefix_proj = (try sf.get("mog_prefix_proj.weight")).offset;
-    r.mog_temp_proj = (try sf.get("mog_temp_proj.weight")).offset;
-    r.mog_step_emb = (try sf.get("mog_step_embedding")).offset;
-    r.mog_proj_logits = (try sf.get("mog_head.proj_logits.weight")).offset;
-    r.mog_proj_mu_res = (try sf.get("mog_head.proj_mu_res.weight")).offset;
-    r.mog_proj_log_std = (try sf.get("mog_head.proj_log_std.weight")).offset;
-    r.mog_proj_mus_q8 = (try sf.get("mog_head.proj_mus_q8")).offset;
-    r.mog_proj_mus_scale = (try sf.get("mog_head.proj_mus_q8_scale")).offset;
-    r.mog_low_mat_q8 = (try sf.get("mog_head.low_mat_q8")).offset;
-    r.mog_low_mat_scale = (try sf.get("mog_head.low_mat_q8_scale")).offset;
+    r.phone_norm = try allocSfRaw(&cur, sf, "phone_former.norm.scale");
+    r.spk_emb_proj = try allocSfRaw(&cur, sf, "spk_emb_proj.weight");
+    r.mog_ar_head = try allocSfRaw(&cur, sf, "mog_ar_head");
+    r.mog_input_proj_w = try allocSfRaw(&cur, sf, "mog_input_proj.weight");
+    r.mog_input_proj_b = try allocSfRaw(&cur, sf, "mog_input_proj.bias");
+    r.mog_prefix_proj = try allocSfRaw(&cur, sf, "mog_prefix_proj.weight");
+    r.mog_temp_proj = try allocSfRaw(&cur, sf, "mog_temp_proj.weight");
+    r.mog_step_emb = try allocSfRaw(&cur, sf, "mog_step_embedding");
+    r.mog_proj_logits = try allocSfRaw(&cur, sf, "mog_head.proj_logits.weight");
+    r.mog_proj_mu_res = try allocSfRaw(&cur, sf, "mog_head.proj_mu_res.weight");
+    r.mog_proj_log_std = try allocSfRaw(&cur, sf, "mog_head.proj_log_std.weight");
+    r.mog_proj_mus_q8 = try allocSfRaw(&cur, sf, "mog_head.proj_mus_q8");
+    r.mog_proj_mus_scale = try allocSfRaw(&cur, sf, "mog_head.proj_mus_q8_scale");
+    r.mog_low_mat_q8 = try allocSfRaw(&cur, sf, "mog_head.low_mat_q8");
+    r.mog_low_mat_scale = try allocSfRaw(&cur, sf, "mog_head.low_mat_q8_scale");
+    r.total_bytes = align256(cur);
     return r;
 }
 
-fn resolveLlamaStack(comptime n: usize, stack: *const gguf_mod.StackInfo) Error![n]LlamaLayerRef {
+fn copySfRaw(raw: []const u8, sf: *const SafetensorsFile, name: []const u8, dst: []u8, dst_off: u64) Error!void {
+    const info = try sf.get(name);
+    const src = raw[@intCast(info.offset)..][0..@intCast(info.byte_len)];
+    const off: usize = @intCast(dst_off);
+    @memcpy(dst[off .. off + src.len], src);
+}
+
+fn packSfBf16ToQ80(raw: []const u8, sf: *const SafetensorsFile, name: []const u8, dst: []u8, dst_off: u64) Error!void {
+    const info = try sf.get(name);
+    if (info.dtype != .bf16 or info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidConfig;
+    const n_cols: usize = @intCast(info.shape[0]);
+    const k_dim: usize = @intCast(info.shape[1]);
+    const n_blocks: usize = k_dim / 32;
+    const dst_row_bytes: usize = k_dim + n_blocks * 2;
+    const src = raw[@intCast(info.offset)..][0..@intCast(info.byte_len)];
+    const base: usize = @intCast(dst_off);
+
+    for (0..n_cols) |r| {
+        const srow = src[r * k_dim * 2 ..][0 .. k_dim * 2];
+        const drow = dst[base + r * dst_row_bytes ..][0..dst_row_bytes];
+        for (0..n_blocks) |blk| {
+            var vals: [32]f32 = undefined;
+            var amax: f32 = 0.0;
+            for (0..32) |j| {
+                const bits = std.mem.readInt(u16, srow[(blk * 32 + j) * 2 ..][0..2], .little);
+                const fv: f32 = @bitCast(@as(u32, bits) << 16);
+                vals[j] = fv;
+                amax = @max(amax, @abs(fv));
+            }
+            const scale_f16: f16 = @floatCast(amax / 127.0);
+            const eff_scale: f32 = @floatCast(scale_f16);
+            const inv: f32 = if (eff_scale > 0.0) 1.0 / eff_scale else 0.0;
+            for (0..32) |j| {
+                const clamped: i32 = @intFromFloat(std.math.clamp(@round(vals[j] * inv), -127.0, 127.0));
+                drow[blk * 32 + j] = @bitCast(@as(i8, @intCast(clamped)));
+            }
+            std.mem.writeInt(u16, drow[k_dim + blk * 2 ..][0..2], @bitCast(scale_f16), .little);
+        }
+    }
+}
+
+fn packCpuHostTables(raw: []const u8, sf: *const SafetensorsFile, refs: *const CpuHostRefs, dst: []u8) Error!void {
+    try copySfRaw(raw, sf, "phone_embeddings.weight", dst, refs.phone_emb);
+    try copySfRaw(raw, sf, "phone_attr_embeddings.weight", dst, refs.phone_attr_emb);
+    try copySfRaw(raw, sf, "lang_embeddings.weight", dst, refs.lang_emb);
+    try copySfRaw(raw, sf, "audio_embeddings.weight", dst, refs.audio_emb);
+    try copySfRaw(raw, sf, "mog_codebooks", dst, refs.mog_codebooks);
+    try copySfRaw(raw, sf, "mog_input_special.weight", dst, refs.mog_input_special);
+}
+
+fn packCpuGpuWeights(raw: []const u8, sf: *const SafetensorsFile, refs: *const CpuWeightsRef, dst: []u8) Error!void {
+    var nbuf: [128]u8 = undefined;
+    for (0..6) |li| {
+        const lr = refs.phone_layers[li];
+        try copySfRaw(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.sa_norm.scale", .{li}), dst, lr.attn_norm);
+        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.q_proj.weight", .{li}), dst, lr.attn_q);
+        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.k_proj.weight", .{li}), dst, lr.attn_k);
+        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.v_proj.weight", .{li}), dst, lr.attn_v);
+        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.output_proj.weight", .{li}), dst, lr.attn_o);
+        try copySfRaw(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp_norm.scale", .{li}), dst, lr.ffn_norm);
+        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w1.weight", .{li}), dst, lr.ffn_gate);
+        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w2.weight", .{li}), dst, lr.ffn_down);
+        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w3.weight", .{li}), dst, lr.ffn_up);
+    }
+    try copySfRaw(raw, sf, "phone_former.norm.scale", dst, refs.phone_norm);
+    try copySfRaw(raw, sf, "spk_emb_proj.weight", dst, refs.spk_emb_proj);
+    try copySfRaw(raw, sf, "mog_ar_head", dst, refs.mog_ar_head);
+    try copySfRaw(raw, sf, "mog_input_proj.weight", dst, refs.mog_input_proj_w);
+    try copySfRaw(raw, sf, "mog_input_proj.bias", dst, refs.mog_input_proj_b);
+    try copySfRaw(raw, sf, "mog_prefix_proj.weight", dst, refs.mog_prefix_proj);
+    try copySfRaw(raw, sf, "mog_temp_proj.weight", dst, refs.mog_temp_proj);
+    try copySfRaw(raw, sf, "mog_step_embedding", dst, refs.mog_step_emb);
+    try copySfRaw(raw, sf, "mog_head.proj_logits.weight", dst, refs.mog_proj_logits);
+    try copySfRaw(raw, sf, "mog_head.proj_mu_res.weight", dst, refs.mog_proj_mu_res);
+    try copySfRaw(raw, sf, "mog_head.proj_log_std.weight", dst, refs.mog_proj_log_std);
+    try copySfRaw(raw, sf, "mog_head.proj_mus_q8", dst, refs.mog_proj_mus_q8);
+    try copySfRaw(raw, sf, "mog_head.proj_mus_q8_scale", dst, refs.mog_proj_mus_scale);
+    try copySfRaw(raw, sf, "mog_head.low_mat_q8", dst, refs.mog_low_mat_q8);
+    try copySfRaw(raw, sf, "mog_head.low_mat_q8_scale", dst, refs.mog_low_mat_scale);
+}
+
+fn align256(v: u64) u64 {
+    return (v + 255) & ~@as(u64, 255);
+}
+
+fn allocPackedTensor(cursor: *u64, stack: *const gguf_mod.StackInfo, name: []const u8, as_q4_0: bool) Error!u64 {
+    const t = try stack.getTensor(name);
+    const off = align256(cursor.*);
+    const bytes: u64 = if (as_q4_0) blk: {
+        const k_dim = t.ne[0];
+        const n_cols = t.ne[1];
+        if ((k_dim % 32) != 0) return error.InvalidConfig;
+        break :blk n_cols * (k_dim / 2 + (k_dim / 32) * 2);
+    } else t.byte_len;
+    cursor.* = off + bytes;
+    return off;
+}
+
+fn resolveLlamaStack(
+    comptime n: usize,
+    cursor: *u64,
+    stack: *const gguf_mod.StackInfo,
+    linear_q4_0: bool,
+) Error![n]LlamaLayerRef {
     var layers: [n]LlamaLayerRef = undefined;
     var nbuf: [128]u8 = undefined;
     for (0..n) |li| {
         layers[li] = .{
-            .attn_norm = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.attn_norm.weight", .{li}))).offset,
-            .attn_q = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.attn_q.weight", .{li}))).offset,
-            .attn_k = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.attn_k.weight", .{li}))).offset,
-            .attn_v = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.attn_v.weight", .{li}))).offset,
-            .attn_o = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.attn_output.weight", .{li}))).offset,
-            .ffn_norm = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}))).offset,
-            .ffn_gate = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}))).offset,
-            .ffn_up = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}))).offset,
-            .ffn_down = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}))).offset,
+            .attn_norm = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_norm.weight", .{li}), false),
+            .attn_q = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_q.weight", .{li}), linear_q4_0),
+            .attn_k = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_k.weight", .{li}), linear_q4_0),
+            .attn_v = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_v.weight", .{li}), linear_q4_0),
+            .attn_o = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_output.weight", .{li}), linear_q4_0),
+            .ffn_norm = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), false),
+            .ffn_gate = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), linear_q4_0),
+            .ffn_up = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), linear_q4_0),
+            .ffn_down = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), linear_q4_0),
         };
     }
     return layers;
 }
 
 fn resolveTempRefs(stack: *const gguf_mod.StackInfo) Error!TempRefs {
+    var cur: u64 = 0;
+    const layers = try resolveLlamaStack(12, &cur, stack, temp_former_q4_0);
+    const output_norm = try allocPackedTensor(&cur, stack, "output_norm.weight", false);
+    const rope_freqs = try allocPackedTensor(&cur, stack, "rope_freqs.weight", false);
+    // Keep `sem_head` (`output.weight`) strictly in Q8_0 (never 4-bit!).
+    const sem_head = try allocPackedTensor(&cur, stack, "output.weight", false);
     return .{
-        .layers = try resolveLlamaStack(12, stack),
-        .output_norm = (try stack.getTensor("output_norm.weight")).offset,
-        .rope_freqs = (try stack.getTensor("rope_freqs.weight")).offset,
-        .sem_head = (try stack.getTensor("output.weight")).offset,
+        .layers = layers,
+        .output_norm = output_norm,
+        .rope_freqs = rope_freqs,
+        .sem_head = sem_head,
+        .total_bytes = align256(cur),
     };
 }
 
 fn resolveDepRefs(stack: *const gguf_mod.StackInfo) Error!DepRefs {
+    var cur: u64 = 0;
+    const layers = try resolveLlamaStack(2, &cur, stack, false);
+    const output_norm = try allocPackedTensor(&cur, stack, "output_norm.weight", false);
+    const rope_freqs = try allocPackedTensor(&cur, stack, "rope_freqs.weight", false);
     return .{
-        .layers = try resolveLlamaStack(2, stack),
-        .output_norm = (try stack.getTensor("output_norm.weight")).offset,
-        .rope_freqs = (try stack.getTensor("rope_freqs.weight")).offset,
+        .layers = layers,
+        .output_norm = output_norm,
+        .rope_freqs = rope_freqs,
+        .total_bytes = align256(cur),
     };
 }
 
 fn resolveMogRefs(stack: *const gguf_mod.StackInfo) Error!MogRefs {
+    var cur: u64 = 0;
     var layers: [3]MogLayerRef = undefined;
     var nbuf: [128]u8 = undefined;
     for (0..3) |li| {
         layers[li] = .{
-            .ffn_norm = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}))).offset,
-            .ffn_gate = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}))).offset,
-            .ffn_up = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}))).offset,
-            .ffn_down = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}))).offset,
-            .post_ffw_norm = (try stack.getTensor(try fmtBuf(&nbuf, "blk.{d}.post_ffw_norm.weight", .{li}))).offset,
+            .ffn_norm = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), false),
+            .ffn_gate = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), false),
+            .ffn_up = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), false),
+            .ffn_down = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), false),
+            .post_ffw_norm = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.post_ffw_norm.weight", .{li}), false),
         };
     }
+    const output_norm = try allocPackedTensor(&cur, stack, "output_norm.weight", false);
     return .{
         .layers = layers,
-        .output_norm = (try stack.getTensor("output_norm.weight")).offset,
+        .output_norm = output_norm,
+        .total_bytes = align256(cur),
     };
+}
+
+/// Copies a raw GGUF tensor verbatim (norms, rope_freqs) or repacks a `Q8_0` matrix
+/// into aligned split-row `Q8_0` (or `Q4_0` when `as_q4_0 == true`).
+fn packGgufTensor(
+    raw: []const u8,
+    stack: *const gguf_mod.StackInfo,
+    name: []const u8,
+    dst: []u8,
+    dst_off: u64,
+    as_q4_0: bool,
+) Error!void {
+    const t = try stack.getTensor(name);
+    const src = raw[@intCast(t.offset)..][0..@intCast(t.byte_len)];
+    const off: usize = @intCast(dst_off);
+    if (t.format != .q8_0) {
+        @memcpy(dst[off .. off + src.len], src);
+        return;
+    }
+
+    const k_dim: usize = @intCast(t.ne[0]);
+    const n_cols: usize = @intCast(t.ne[1]);
+    const n_blocks: usize = k_dim / 32;
+    const src_row_bytes: usize = n_blocks * 34;
+
+    if (!as_q4_0) {
+        const dst_row_bytes: usize = k_dim + n_blocks * 2;
+        for (0..n_cols) |r| {
+            const srow = src[r * src_row_bytes ..][0..src_row_bytes];
+            const drow = dst[off + r * dst_row_bytes ..][0..dst_row_bytes];
+            for (0..n_blocks) |blk| {
+                const sb = srow[blk * 34 ..][0..34];
+                @memcpy(drow[blk * 32 ..][0..32], sb[2..34]);
+                @memcpy(drow[k_dim + blk * 2 ..][0..2], sb[0..2]);
+            }
+        }
+        return;
+    }
+
+    // Re-quantize GGML Q8_0 blocks -> aligned split-row Q4_0 (`u[j] = s[j] + 8 in 0..15`).
+    const q_bytes: usize = k_dim / 2;
+    const dst_row_bytes: usize = q_bytes + n_blocks * 2;
+    for (0..n_cols) |r| {
+        const srow = src[r * src_row_bytes ..][0..src_row_bytes];
+        const drow = dst[off + r * dst_row_bytes ..][0..dst_row_bytes];
+        for (0..n_blocks) |blk| {
+            const sb = srow[blk * 34 ..][0..34];
+            const d8: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, sb[0..2], .little))));
+            var vals: [32]f32 = undefined;
+            var max_abs: f32 = 0.0;
+            var v_max: f32 = 0.0;
+            for (0..32) |j| {
+                const q8: i8 = @bitCast(sb[2 + j]);
+                const fv = @as(f32, @floatFromInt(q8)) * d8;
+                vals[j] = fv;
+                const av = @abs(fv);
+                if (av > max_abs) {
+                    max_abs = av;
+                    v_max = fv;
+                }
+            }
+            const d4_f16: f16 = @floatCast(v_max / -8.0);
+            const d4_eff: f32 = @floatCast(d4_f16);
+            const inv: f32 = if (d4_eff != 0.0) 1.0 / d4_eff else 0.0;
+            var u: [32]u8 = undefined;
+            for (0..32) |j| {
+                const s_i32: i32 = @intFromFloat(std.math.clamp(@round(vals[j] * inv), -8.0, 7.0));
+                u[j] = @intCast(s_i32 + 8);
+            }
+            // Pack each 16-elem half into 8 bytes matching `ttsMatmulQ40Dp4a`:
+            // bytes 0..3 = u[0..3] | (u[4..7] << 4), bytes 4..7 = u[8..11] | (u[12..15] << 4).
+            const db = drow[blk * 16 ..][0..16];
+            for (0..4) |b| {
+                db[b] = u[b] | (u[b + 4] << 4);
+                db[4 + b] = u[8 + b] | (u[12 + b] << 4);
+                db[8 + b] = u[16 + b] | (u[20 + b] << 4);
+                db[12 + b] = u[24 + b] | (u[28 + b] << 4);
+            }
+            const d4_bits: u16 = @bitCast(d4_f16);
+            std.mem.writeInt(u16, drow[q_bytes + blk * 2 ..][0..2], d4_bits, .little);
+        }
+    }
+}
+
+fn packTempStack(gpa: Allocator, io: std.Io, stack: *const gguf_mod.StackInfo, refs: *const TempRefs, dst: []u8) Error!void {
+    const raw = try gpa.alloc(u8, @intCast(stack.weights_bytes));
+    defer gpa.free(raw);
+    try stack.readPayload(io, raw);
+
+    var nbuf: [128]u8 = undefined;
+    for (0..12) |li| {
+        const lr = refs.layers[li];
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_norm.weight", .{li}), dst, lr.attn_norm, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_q.weight", .{li}), dst, lr.attn_q, temp_former_q4_0);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_k.weight", .{li}), dst, lr.attn_k, temp_former_q4_0);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_v.weight", .{li}), dst, lr.attn_v, temp_former_q4_0);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_output.weight", .{li}), dst, lr.attn_o, temp_former_q4_0);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), dst, lr.ffn_norm, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), dst, lr.ffn_gate, temp_former_q4_0);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), dst, lr.ffn_up, temp_former_q4_0);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), dst, lr.ffn_down, temp_former_q4_0);
+    }
+    try packGgufTensor(raw, stack, "output_norm.weight", dst, refs.output_norm, false);
+    try packGgufTensor(raw, stack, "rope_freqs.weight", dst, refs.rope_freqs, false);
+    try packGgufTensor(raw, stack, "output.weight", dst, refs.sem_head, false);
+}
+
+fn packDepStack(gpa: Allocator, io: std.Io, stack: *const gguf_mod.StackInfo, refs: *const DepRefs, dst: []u8) Error!void {
+    const raw = try gpa.alloc(u8, @intCast(stack.weights_bytes));
+    defer gpa.free(raw);
+    try stack.readPayload(io, raw);
+
+    var nbuf: [128]u8 = undefined;
+    for (0..2) |li| {
+        const lr = refs.layers[li];
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_norm.weight", .{li}), dst, lr.attn_norm, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_q.weight", .{li}), dst, lr.attn_q, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_k.weight", .{li}), dst, lr.attn_k, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_v.weight", .{li}), dst, lr.attn_v, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_output.weight", .{li}), dst, lr.attn_o, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), dst, lr.ffn_norm, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), dst, lr.ffn_gate, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), dst, lr.ffn_up, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), dst, lr.ffn_down, false);
+    }
+    try packGgufTensor(raw, stack, "output_norm.weight", dst, refs.output_norm, false);
+    try packGgufTensor(raw, stack, "rope_freqs.weight", dst, refs.rope_freqs, false);
+}
+
+fn packMogStack(gpa: Allocator, io: std.Io, stack: *const gguf_mod.StackInfo, refs: *const MogRefs, dst: []u8) Error!void {
+    const raw = try gpa.alloc(u8, @intCast(stack.weights_bytes));
+    defer gpa.free(raw);
+    try stack.readPayload(io, raw);
+
+    var nbuf: [128]u8 = undefined;
+    for (0..3) |li| {
+        const ml = refs.layers[li];
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), dst, ml.ffn_norm, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), dst, ml.ffn_gate, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), dst, ml.ffn_up, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), dst, ml.ffn_down, false);
+        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.post_ffw_norm.weight", .{li}), dst, ml.post_ffw_norm, false);
+    }
+    try packGgufTensor(raw, stack, "output_norm.weight", dst, refs.output_norm, false);
 }
 
 // ============================================================================
@@ -2723,6 +3185,8 @@ fn launchRope(
     pos_start: u32,
     rope_theta: f32,
     use_freqs: u32,
+    pos_ptr: DevicePtr,
+    pos_flags: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     var a_b = buf;
@@ -2733,7 +3197,9 @@ fn launchRope(
     var a_ps = pos_start;
     var a_th = rope_theta;
     var a_uf = use_freqs;
-    var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf };
+    var a_pp = pos_ptr;
+    var a_pf = pos_flags;
+    var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf, &a_pp, &a_pf };
     try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 }, .stream = stream }, &params);
 }
 
@@ -2746,6 +3212,8 @@ fn launchCopyToKv(
     kv_dim: u32,
     max_seq: u32,
     pos_start: u32,
+    pos_ptr: DevicePtr,
+    use_dev_pos: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     const total = batch_size * seq_len * kv_dim;
@@ -2757,7 +3225,9 @@ fn launchCopyToKv(
     var a_kd = kv_dim;
     var a_ms = max_seq;
     var a_ps = pos_start;
-    var params = [_]?*anyopaque{ &a_s, &a_c, &a_b, &a_sl, &a_kd, &a_ms, &a_ps };
+    var a_pp = pos_ptr;
+    var a_dp = use_dev_pos;
+    var params = [_]?*anyopaque{ &a_s, &a_c, &a_b, &a_sl, &a_kd, &a_ms, &a_ps, &a_pp, &a_dp };
     try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
 }
 
@@ -2780,6 +3250,8 @@ fn launchGqa(
     n_kv_heads: u32,
     head_dim: u32,
     scale: f32,
+    params_ptr: DevicePtr,
+    dev_mode: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     var a_q = q;
@@ -2798,7 +3270,9 @@ fn launchGqa(
     var a_nkv = n_kv_heads;
     var a_hd = head_dim;
     var a_sc = scale;
-    var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc };
+    var a_pp = params_ptr;
+    var a_dm = dev_mode;
+    var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc, &a_pp, &a_dm };
     try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 

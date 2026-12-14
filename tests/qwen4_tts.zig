@@ -81,9 +81,11 @@ test "VoXtream3 + Mimi GPU parity, TTFA/RTF streaming, barge-in cancel & VRAM ev
 
     const mem_open = try cuda.memInfo();
     const used_after_open = mem_open.total - mem_open.free;
-    std.debug.print("\n[voxtream3] open() VRAM delta: {d:.2} MiB (expected ~0 MiB), latent_scale={d:.6}\n", .{
+    std.debug.print("\n[voxtream3] open() VRAM delta: {d:.2} MiB (expected ~0 MiB), latent_scale={d:.6}, required_vram={d:.2} MiB (mimi={d:.2} MiB)\n", .{
         @as(f64, @floatFromInt(@as(i64, @intCast(used_after_open)) - @as(i64, @intCast(used_before)))) / (1024.0 * 1024.0),
         engine.mimi_latent_scale,
+        @as(f64, @floatFromInt(engine.requiredVramBytes())) / (1024.0 * 1024.0),
+        @as(f64, @floatFromInt(engine.mimi.requiredVramBytes())) / (1024.0 * 1024.0),
     });
     try std.testing.expectApproxEqAbs(@as(f32, 0.25122228), engine.mimi_latent_scale, 1.0e-4);
 
@@ -171,6 +173,64 @@ test "VoXtream3 + Mimi GPU parity, TTFA/RTF streaming, barge-in cancel & VRAM ev
                 cosineSim(&st.mimi_pcm, ref_pcm),
             });
         }
+    }
+
+    // 1b. Verify bit-exact parity between CUDA Graph replay and ungraphed execution
+    //     for both VoXtream3 (`temp_former`/`dep_former`/`mog_head`) and Mimi 1-frame decode!
+    {
+        const PcmCollector = struct {
+            gpa: std.mem.Allocator,
+            pcm: std.ArrayList(f32) = .empty,
+            fn onChunk(raw: *anyopaque, samples: []const f32, _: u32) audio.BackendError!void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.pcm.appendSlice(self.gpa, samples) catch return error.OutOfMemory;
+            }
+        };
+        var ungraphed: PcmCollector = .{ .gpa = gpa };
+        defer ungraphed.pcm.deinit(gpa);
+        var graphed: PcmCollector = .{ .gpa = gpa };
+        defer graphed.pcm.deinit(gpa);
+
+        engine.use_cuda_graphs = false;
+        engine.mimi.use_cuda_graphs = false;
+        try engine.synthesizeWithOptions(
+            gpa,
+            .{ .input = "Bonjour, je suis Neutrino.", .voice = "amy", .language = "fr" },
+            .{ .ctx = &ungraphed, .onChunk = PcmCollector.onChunk },
+            &cancel,
+            .{
+                .greedy = true,
+                .max_steps = 5,
+                .override_phone_tokens = ref_phone_tokens,
+                .override_phone_len = phone_len,
+            },
+        );
+
+        engine.use_cuda_graphs = true;
+        engine.mimi.use_cuda_graphs = true;
+        try engine.synthesizeWithOptions(
+            gpa,
+            .{ .input = "Bonjour, je suis Neutrino.", .voice = "amy", .language = "fr" },
+            .{ .ctx = &graphed, .onChunk = PcmCollector.onChunk },
+            &cancel,
+            .{
+                .greedy = true,
+                .max_steps = 5,
+                .override_phone_tokens = ref_phone_tokens,
+                .override_phone_len = phone_len,
+            },
+        );
+
+        try std.testing.expectEqual(ungraphed.pcm.items.len, graphed.pcm.items.len);
+        var max_diff: f32 = 0.0;
+        for (ungraphed.pcm.items, graphed.pcm.items) |a, b| {
+            max_diff = @max(max_diff, @abs(a - b));
+        }
+        std.debug.print("[parity] CUDA Graph vs ungraphed ({d} PCM samples): max_abs_diff={e:.3}\n", .{
+            graphed.pcm.items.len,
+            max_diff,
+        });
+        try std.testing.expectEqual(@as(f32, 0.0), max_diff);
     }
 
     // 2. Full end-to-end streaming French synthesis (warm GPU: 1st utterance builds voice KV prefix,
@@ -261,11 +321,31 @@ test "VoXtream3 + Mimi GPU parity, TTFA/RTF streaming, barge-in cancel & VRAM ev
     try std.testing.expectError(error.Aborted, cancel_res);
     try std.testing.expectEqual(@as(usize, 2), b_sink.chunks);
 
-    // 4. Verify `evictFromGpu()` releases 100% of GPU weight VRAM (`0.00 MiB` delta).
+    // 4. Verify `evictFromGpu()` releases 100% of GPU weight, KV, scratch & cached graph VRAM:
+    //    - First eviction releases all ~622 MiB (leaving only the one-time ~6 MiB CUDA driver
+    //      context QMD pool allocated on the context's first CUDA Graph launch).
+    //    - A second reload + synthesize + eviction cycle must have `0.00 MiB` delta vs the first
+    //      eviction, proving zero VRAM or GraphExec leaks across repeated evict/reload cycles.
     engine.evictFromGpu();
-    const mem_evict = try cuda.memInfo();
-    const used_evict = mem_evict.total - mem_evict.free;
-    const evict_delta_mib = @as(f64, @floatFromInt(@as(i64, @intCast(used_evict)) - @as(i64, @intCast(used_after_open)))) / (1024.0 * 1024.0);
-    std.debug.print("[evict] post-eviction VRAM delta vs open(): {d:.2} MiB\n", .{evict_delta_mib});
-    try std.testing.expect(@abs(evict_delta_mib) < 1.0);
+    const mem_evict1 = try cuda.memInfo();
+    const used_evict1 = mem_evict1.total - mem_evict1.free;
+    const evict1_delta_mib = @as(f64, @floatFromInt(@as(i64, @intCast(used_evict1)) - @as(i64, @intCast(used_after_open)))) / (1024.0 * 1024.0);
+    std.debug.print("[evict #1] post-eviction VRAM delta vs open(): {d:.2} MiB (driver graph pool <= 8 MiB)\n", .{evict1_delta_mib});
+    try std.testing.expect(evict1_delta_mib <= 8.5);
+
+    var r_cancel: std.atomic.Value(bool) = .init(false);
+    var r_sink: NullSink = .{};
+    try engine.synthesizeWithOptions(
+        gpa,
+        .{ .input = "Test.", .voice = "amy", .language = "fr" },
+        .{ .ctx = &r_sink, .onChunk = NullSink.onChunk },
+        &r_cancel,
+        .{ .greedy = true, .max_steps = 4, .override_phone_tokens = ref_phone_tokens, .override_phone_len = phone_len },
+    );
+    engine.evictFromGpu();
+    const mem_evict2 = try cuda.memInfo();
+    const used_evict2 = mem_evict2.total - mem_evict2.free;
+    const evict2_delta_mib = @as(f64, @floatFromInt(@as(i64, @intCast(used_evict2)) - @as(i64, @intCast(used_evict1)))) / (1024.0 * 1024.0);
+    std.debug.print("[evict #2] steady-state reload+evict VRAM delta: {d:.2} MiB (expected 0.00 MiB)\n", .{evict2_delta_mib});
+    try std.testing.expect(evict2_delta_mib <= 1.0);
 }

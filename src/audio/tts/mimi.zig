@@ -8,9 +8,10 @@
 //!   3. `decoder_transformer` 8L GPT-NeoX (`d=512, 8H, d_head=64, ff=2048, ctx=250`, interleaved RoPE, erf GELU, LayerScale) -> `[512, 2]`
 //!   4. `SEANet` causal Conv1D / ConvTranspose1D (`8x -> 6x -> 5x -> 4x`) -> `[1, 1920]` PCM.
 //!
-//! All decoder weights (~136 MiB F32) are packed into a single contiguous buffer
-//! staged lazily in page-locked host RAM and DMA'd to GPU alongside VoXtream3
-//! under `VramArbiter` control (**0 MiB VRAM when evicted**).
+//! All decoder weights (~55 MiB packed: Q8_0 8L transformer + FP16 coalesced
+//! SEANet convs + F32 norms/biases/LayerScales) are packed into a single
+//! contiguous buffer staged lazily in page-locked host RAM and DMA'd to GPU
+//! alongside VoXtream3 under `VramArbiter` control (**0 MiB VRAM when evicted**).
 
 const std = @import("std");
 const cuda = @import("cuda");
@@ -55,8 +56,9 @@ pub const Error = error{
 /// Function handles borrowed from the loaded `kernels_tts.cubin` CUDA module.
 pub const KernelFns = struct {
     prep_conv_in: cuda.Function,
-    causal_conv1d: cuda.Function,
+    causal_conv1d_fp16: cuda.Function,
     streaming_convtr: cuda.Function,
+    streaming_convtr_fp16: cuda.Function,
     elu: cuda.Function,
     gelu_erf: cuda.Function,
     add_scale: cuda.Function,
@@ -65,7 +67,7 @@ pub const KernelFns = struct {
     split_qkv: cuda.Function,
     gqa_batched: cuda.Function,
     matmul_f32: cuda.Function,
-    matmul_bf16: cuda.Function,
+    matmul_q80_dp4a: cuda.Function,
     transpose_2d: cuda.Function,
 };
 
@@ -134,6 +136,10 @@ pub const MimiDecoder = struct {
     pp: u1 = 0,
     /// Optional non-blocking CUDA stream shared with `Voxtream3Tts` (`#79`).
     stream: ?cuda.Stream = null,
+    /// Cached executable CUDA Graphs for the two streaming ping-pong phases (`pp = 0, 1`).
+    graph_exec: [2]?cuda.GraphExec = .{ null, null },
+    /// Enable CUDA Graph capture/replay for 1-frame streaming decode (when `stream != null`).
+    use_cuda_graphs: bool = true,
 
     /// Opens `mimi_path` (`tokenizer-e351c8d8-checkpoint125.safetensors`), validates all
     /// decoder tensors, and precomputes `rvq_first` codebook (**0 MiB GPU VRAM**).
@@ -226,8 +232,14 @@ pub const MimiDecoder = struct {
         }
     }
 
-    /// Frees GPU weights and streaming buffers (`0 MiB` VRAM at rest).
+    /// Frees GPU weights, cached CUDA Graphs, and streaming buffers (`0 MiB` VRAM at rest).
     pub fn evictFromGpu(self: *MimiDecoder) void {
+        for (&self.graph_exec) |*slot| {
+            if (slot.*) |exec| {
+                exec.destroy() catch |err| std.log.warn("mimi destroy graph_exec failed: {t}", .{err});
+                slot.* = null;
+            }
+        }
         if (self.gpu_state) |p| {
             cuda.memory.free(p) catch |err| std.log.warn("mimi free gpu_state failed: {t}", .{err});
             self.gpu_state = null;
@@ -298,6 +310,44 @@ pub const MimiDecoder = struct {
         try cuda.memory.copyHtoDAsync(sl.sem_in, std.mem.sliceAsBytes(sem_vec), st);
         try cuda.memory.copyHtoDAsync(sl.lat_in, std.mem.sliceAsBytes(&scaled_lat), st);
 
+        const can_graph = (trace_opt == null) and self.use_cuda_graphs and (st != null);
+        if (can_graph) {
+            const s = st.?;
+            var pos_word: [1]u32 = .{self.tr_pos};
+            try cuda.memory.copyHtoDAsync(sl.tr_pos_dev, std.mem.sliceAsBytes(&pos_word), st);
+            if (self.graph_exec[cur_pp] == null) {
+                try s.beginCapture(.thread_local);
+                self.enqueueFrameOps(fns, w_base, sl, cur_pp, nxt_pp, null, true, st) catch |err| {
+                    const partial = s.endCapture() catch return err;
+                    partial.destroy() catch |derr| std.log.warn("mimi destroy partial graph failed: {t}", .{derr});
+                    return err;
+                };
+                const graph = try s.endCapture();
+                defer graph.destroy() catch |derr| std.log.warn("mimi destroy captured graph failed: {t}", .{derr});
+                self.graph_exec[cur_pp] = try graph.instantiate(.{});
+            }
+            try self.graph_exec[cur_pp].?.launch(st);
+        } else {
+            try self.enqueueFrameOps(fns, w_base, sl, cur_pp, nxt_pp, trace_opt, false, st);
+        }
+
+        self.tr_pos += 2;
+        self.pp = @intCast(nxt_pp);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(out_pcm), sl.buf_a, st);
+        if (st) |s| try s.synchronize();
+    }
+
+    fn enqueueFrameOps(
+        self: *const MimiDecoder,
+        fns: *const KernelFns,
+        w_base: DevicePtr,
+        sl: StateLayout,
+        cur_pp: usize,
+        nxt_pp: usize,
+        trace_opt: ?*FrameTrace,
+        use_dev_pos: bool,
+        st: ?cuda.Stream,
+    ) cuda.Error!void {
         // emb = rvq_first.output_proj(sem_in) + rvq_rest.output_proj(scaled_lat) -> [512, 1]
         try launchMatmulF32(fns.matmul_f32, sl.sem_in, w_base + self.layout.rvq_first_out_w, 0, sl.buf_a, 1, embed_dim, latent_dim, 0, st);
         try launchMatmulF32(fns.matmul_f32, sl.lat_in, w_base + self.layout.rvq_rest_out_w, 0, sl.buf_b, 1, embed_dim, latent_dim, 0, st);
@@ -340,6 +390,8 @@ pub const MimiDecoder = struct {
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(tr_head_dim)));
         const kv_layer_stride: u64 = @as(u64, tr_max_seq) * embed_dim * @sizeOf(f32);
         const kv_len_after: u32 = self.tr_pos + 2;
+        const pos_ptr: DevicePtr = if (use_dev_pos) sl.tr_pos_dev else 0;
+        const dev_u32: u32 = if (use_dev_pos) 1 else 0;
 
         for (0..num_tr_layers) |li| {
             const tl = self.layout.tr[li];
@@ -348,14 +400,13 @@ pub const MimiDecoder = struct {
 
             // Pre-attention LayerNorm
             try launchLayerNorm(fns.layer_norm, sl.tr_x, w_base + tl.norm1_w, w_base + tl.norm1_b, sl.tr_norm, 2, embed_dim, 1.0e-5, st);
-            // QKV projection [2, 512] -> [2, 1536] (BF16 2-row tiled)
-            try launchMatmulBf16(fns.matmul_bf16, sl.tr_norm, w_base + tl.in_proj_w, 0, sl.tr_qkv, 2, embed_dim * 3, embed_dim, 0, 0, st);
+            // QKV projection [2, 512] -> [2, 1536] (aligned Q8_0 dp4a)
+            try launchMatmulQ80Dp4a(fns.matmul_q80_dp4a, sl.tr_norm, w_base + tl.in_proj_w, 0, sl.tr_qkv, 2, embed_dim * 3, embed_dim, 0, st);
             // Split into Q[2, 512] and K/V caches at `tr_pos`
-            try launchSplitQkv(fns.split_qkv, sl.tr_qkv, sl.tr_q, k_cache, v_cache, 2, embed_dim, self.tr_pos, st);
-            // Interleaved RoPE on Q and the 2 newly written K rows
-            const k_new = k_cache + @as(u64, self.tr_pos) * embed_dim * @sizeOf(f32);
-            try launchRopeInterleaved(fns.rope_interleaved, sl.tr_q, 0, 1, 2, num_tr_heads, tr_head_dim, self.tr_pos, 10000.0, 0, st);
-            try launchRopeInterleaved(fns.rope_interleaved, k_new, 0, 1, 2, num_tr_heads, tr_head_dim, self.tr_pos, 10000.0, 0, st);
+            try launchSplitQkv(fns.split_qkv, sl.tr_qkv, sl.tr_q, k_cache, v_cache, 2, embed_dim, self.tr_pos, pos_ptr, dev_u32, st);
+            // Interleaved RoPE on Q and the 2 newly written K rows (in-place inside `k_cache` via `pos_flags | 2`)
+            try launchRopeInterleaved(fns.rope_interleaved, sl.tr_q, 0, 1, 2, num_tr_heads, tr_head_dim, self.tr_pos, 10000.0, 0, pos_ptr, dev_u32, st);
+            try launchRopeInterleaved(fns.rope_interleaved, k_cache, 0, 1, 2, num_tr_heads, tr_head_dim, self.tr_pos, 10000.0, 0, pos_ptr, dev_u32 | 2, st);
             // Sliding-window causal attention (context=250)
             try launchGqaBatched(
                 fns.gqa_batched,
@@ -376,20 +427,21 @@ pub const MimiDecoder = struct {
                 num_tr_heads,
                 tr_head_dim,
                 attn_scale,
+                pos_ptr,
+                dev_u32,
                 st,
             );
             // Output projection + LayerScale 1 residual add
-            try launchMatmulBf16(fns.matmul_bf16, sl.tr_attn_out, w_base + tl.out_proj_w, 0, sl.tr_norm, 2, embed_dim, embed_dim, 0, 0, st);
+            try launchMatmulQ80Dp4a(fns.matmul_q80_dp4a, sl.tr_attn_out, w_base + tl.out_proj_w, 0, sl.tr_norm, 2, embed_dim, embed_dim, 0, st);
             try launchAddScale(fns.add_scale, sl.tr_x, sl.tr_norm, w_base + tl.ls1, 2 * embed_dim, embed_dim, 1, st);
 
             // Pre-FFN LayerNorm -> linear1 -> GELU(erf) -> linear2 + LayerScale 2 residual add
             try launchLayerNorm(fns.layer_norm, sl.tr_x, w_base + tl.norm2_w, w_base + tl.norm2_b, sl.tr_norm, 2, embed_dim, 1.0e-5, st);
-            try launchMatmulBf16(fns.matmul_bf16, sl.tr_norm, w_base + tl.lin1_w, 0, sl.tr_ff, 2, tr_ff_dim, embed_dim, 0, 0, st);
+            try launchMatmulQ80Dp4a(fns.matmul_q80_dp4a, sl.tr_norm, w_base + tl.lin1_w, 0, sl.tr_ff, 2, tr_ff_dim, embed_dim, 0, st);
             try launchElemwise1(fns.gelu_erf, sl.tr_ff, 2 * tr_ff_dim, st);
-            try launchMatmulBf16(fns.matmul_bf16, sl.tr_ff, w_base + tl.lin2_w, 0, sl.tr_norm, 2, embed_dim, tr_ff_dim, 0, 0, st);
+            try launchMatmulQ80Dp4a(fns.matmul_q80_dp4a, sl.tr_ff, w_base + tl.lin2_w, 0, sl.tr_norm, 2, embed_dim, tr_ff_dim, 0, st);
             try launchAddScale(fns.add_scale, sl.tr_x, sl.tr_norm, w_base + tl.ls2, 2 * embed_dim, embed_dim, 1, st);
         }
-        self.tr_pos = kv_len_after;
 
         // Transpose [2, 512] -> [512, 2] for SEANet
         try launchTranspose2d(fns.transpose_2d, sl.tr_x, sl.buf_a, 2, embed_dim, st);
@@ -400,45 +452,41 @@ pub const MimiDecoder = struct {
             }
         }
 
-        // 4. SEANet causal decoder (`[512, 2] -> [1, 1920]`):
+        // 4. SEANet causal decoder (`[512, 2] -> [1, 1920]`, coalesced FP16 weights + F32 accum):
         // model.0: CausalConv1d(512->1024, k=7) -> [1024, 2]
-        try runStreamingConv1d(fns, sl.buf_a, sl.c0_prev[cur_pp], sl.c0_prev[nxt_pp], sl.conv_cat, w_base + self.layout.dec0.w, w_base + self.layout.dec0.b, sl.buf_b, 512, 1024, 2, 7, st);
+        try runStreamingConv1dFp16(fns, sl.buf_a, sl.c0_prev[cur_pp], sl.c0_prev[nxt_pp], sl.conv_cat, w_base + self.layout.dec0.w, w_base + self.layout.dec0.b, sl.buf_b, 512, 1024, 2, 7, st);
         // model.1: ELU
         try launchElemwise1(fns.elu, sl.buf_b, 1024 * 2, st);
         // model.2: ConvTranspose1d(1024->512, k=16, s=8) -> [512, 16]
-        try launchStreamingConvTr(fns.streaming_convtr, sl.buf_b, w_base + self.layout.dec2.w, w_base + self.layout.dec2.b, sl.ct2_partial[cur_pp], sl.buf_a, sl.ct2_partial[nxt_pp], 1024, 2, 512, 16, 8, 1, 1, st);
+        try launchStreamingConvTrFp16(fns.streaming_convtr_fp16, sl.buf_b, w_base + self.layout.dec2.w, w_base + self.layout.dec2.b, sl.ct2_partial[cur_pp], sl.buf_a, sl.ct2_partial[nxt_pp], 1024, 2, 512, 16, 8, 1, st);
         // model.3: ResBlock(512, mid=256, T=16)
         try runResBlock(fns, sl.buf_a, sl.buf_b, sl.res_mid, sl.conv_cat, sl.r3_prev[cur_pp], sl.r3_prev[nxt_pp], w_base, self.layout.dec3, 512, 256, 16, st);
 
         // model.4: ELU
         try launchElemwise1(fns.elu, sl.buf_a, 512 * 16, st);
         // model.5: ConvTranspose1d(512->256, k=12, s=6) -> [256, 96]
-        try launchStreamingConvTr(fns.streaming_convtr, sl.buf_a, w_base + self.layout.dec5.w, w_base + self.layout.dec5.b, sl.ct5_partial[cur_pp], sl.buf_b, sl.ct5_partial[nxt_pp], 512, 16, 256, 12, 6, 1, 1, st);
+        try launchStreamingConvTrFp16(fns.streaming_convtr_fp16, sl.buf_a, w_base + self.layout.dec5.w, w_base + self.layout.dec5.b, sl.ct5_partial[cur_pp], sl.buf_b, sl.ct5_partial[nxt_pp], 512, 16, 256, 12, 6, 1, st);
         // model.6: ResBlock(256, mid=128, T=96)
         try runResBlock(fns, sl.buf_b, sl.buf_a, sl.res_mid, sl.conv_cat, sl.r6_prev[cur_pp], sl.r6_prev[nxt_pp], w_base, self.layout.dec6, 256, 128, 96, st);
 
         // model.7: ELU
         try launchElemwise1(fns.elu, sl.buf_b, 256 * 96, st);
         // model.8: ConvTranspose1d(256->128, k=10, s=5) -> [128, 480]
-        try launchStreamingConvTr(fns.streaming_convtr, sl.buf_b, w_base + self.layout.dec8.w, w_base + self.layout.dec8.b, sl.ct8_partial[cur_pp], sl.buf_a, sl.ct8_partial[nxt_pp], 256, 96, 128, 10, 5, 1, 1, st);
+        try launchStreamingConvTrFp16(fns.streaming_convtr_fp16, sl.buf_b, w_base + self.layout.dec8.w, w_base + self.layout.dec8.b, sl.ct8_partial[cur_pp], sl.buf_a, sl.ct8_partial[nxt_pp], 256, 96, 128, 10, 5, 1, st);
         // model.9: ResBlock(128, mid=64, T=480)
         try runResBlock(fns, sl.buf_a, sl.buf_b, sl.res_mid, sl.conv_cat, sl.r9_prev[cur_pp], sl.r9_prev[nxt_pp], w_base, self.layout.dec9, 128, 64, 480, st);
 
         // model.10: ELU
         try launchElemwise1(fns.elu, sl.buf_a, 128 * 480, st);
         // model.11: ConvTranspose1d(128->64, k=8, s=4) -> [64, 1920]
-        try launchStreamingConvTr(fns.streaming_convtr, sl.buf_a, w_base + self.layout.dec11.w, w_base + self.layout.dec11.b, sl.ct11_partial[cur_pp], sl.buf_b, sl.ct11_partial[nxt_pp], 128, 480, 64, 8, 4, 1, 1, st);
+        try launchStreamingConvTrFp16(fns.streaming_convtr_fp16, sl.buf_a, w_base + self.layout.dec11.w, w_base + self.layout.dec11.b, sl.ct11_partial[cur_pp], sl.buf_b, sl.ct11_partial[nxt_pp], 128, 480, 64, 8, 4, 1, st);
         // model.12: ResBlock(64, mid=32, T=1920)
         try runResBlock(fns, sl.buf_b, sl.buf_a, sl.res_mid, sl.conv_cat, sl.r12_prev[cur_pp], sl.r12_prev[nxt_pp], w_base, self.layout.dec12, 64, 32, 1920, st);
 
         // model.13: ELU
         try launchElemwise1(fns.elu, sl.buf_b, 64 * 1920, st);
         // model.14: CausalConv1d(64->1, k=3) -> [1, 1920]
-        try runStreamingConv1d(fns, sl.buf_b, sl.c14_prev[cur_pp], sl.c14_prev[nxt_pp], sl.conv_cat, w_base + self.layout.dec14.w, w_base + self.layout.dec14.b, sl.buf_a, 64, 1, 1920, 3, st);
-
-        self.pp = @intCast(nxt_pp);
-        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(out_pcm), sl.buf_a, st);
-        if (st) |s| try s.synchronize();
+        try runStreamingConv1dFp16(fns, sl.buf_b, sl.c14_prev[cur_pp], sl.c14_prev[nxt_pp], sl.conv_cat, w_base + self.layout.dec14.w, w_base + self.layout.dec14.b, sl.buf_a, 64, 1, 1920, 3, st);
     }
 
     fn stagePinnedWeights(self: *MimiDecoder) Error!void {
@@ -455,26 +503,26 @@ pub const MimiDecoder = struct {
             const tl = self.layout.tr[li];
             try self.copyTensorInto(dst, tl.norm1_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm1.weight", .{li}));
             try self.copyTensorInto(dst, tl.norm1_b, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm1.bias", .{li}));
-            try self.copyTensorBf16Into(dst, tl.in_proj_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.in_proj_weight", .{li}));
-            try self.copyTensorBf16Into(dst, tl.out_proj_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.out_proj.weight", .{li}));
+            try self.copyTensorQ80Into(dst, tl.in_proj_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.in_proj_weight", .{li}));
+            try self.copyTensorQ80Into(dst, tl.out_proj_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.out_proj.weight", .{li}));
             try self.copyTensorInto(dst, tl.ls1, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.layer_scale_1.scale", .{li}));
             try self.copyTensorInto(dst, tl.norm2_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm2.weight", .{li}));
             try self.copyTensorInto(dst, tl.norm2_b, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm2.bias", .{li}));
-            try self.copyTensorBf16Into(dst, tl.lin1_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear1.weight", .{li}));
-            try self.copyTensorBf16Into(dst, tl.lin2_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear2.weight", .{li}));
+            try self.copyTensorQ80Into(dst, tl.lin1_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear1.weight", .{li}));
+            try self.copyTensorQ80Into(dst, tl.lin2_w, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear2.weight", .{li}));
             try self.copyTensorInto(dst, tl.ls2, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.layer_scale_2.scale", .{li}));
         }
 
-        try self.copyConvInto(dst, self.layout.dec0, "decoder.model.0.conv.conv");
-        try self.copyConvInto(dst, self.layout.dec2, "decoder.model.2.convtr.convtr");
-        try self.copyResInto(dst, self.layout.dec3, "decoder.model.3");
-        try self.copyConvInto(dst, self.layout.dec5, "decoder.model.5.convtr.convtr");
-        try self.copyResInto(dst, self.layout.dec6, "decoder.model.6");
-        try self.copyConvInto(dst, self.layout.dec8, "decoder.model.8.convtr.convtr");
-        try self.copyResInto(dst, self.layout.dec9, "decoder.model.9");
-        try self.copyConvInto(dst, self.layout.dec11, "decoder.model.11.convtr.convtr");
-        try self.copyResInto(dst, self.layout.dec12, "decoder.model.12");
-        try self.copyConvInto(dst, self.layout.dec14, "decoder.model.14.conv.conv");
+        try self.copyConvFp16Into(dst, self.layout.dec0, "decoder.model.0.conv.conv");
+        try self.copyConvTrFp16Into(dst, self.layout.dec2, "decoder.model.2.convtr.convtr");
+        try self.copyResFp16Into(dst, self.layout.dec3, "decoder.model.3");
+        try self.copyConvTrFp16Into(dst, self.layout.dec5, "decoder.model.5.convtr.convtr");
+        try self.copyResFp16Into(dst, self.layout.dec6, "decoder.model.6");
+        try self.copyConvTrFp16Into(dst, self.layout.dec8, "decoder.model.8.convtr.convtr");
+        try self.copyResFp16Into(dst, self.layout.dec9, "decoder.model.9");
+        try self.copyConvTrFp16Into(dst, self.layout.dec11, "decoder.model.11.convtr.convtr");
+        try self.copyResFp16Into(dst, self.layout.dec12, "decoder.model.12");
+        try self.copyConvFp16Into(dst, self.layout.dec14, "decoder.model.14.conv.conv");
 
         self.pinned_weights = hb;
     }
@@ -487,30 +535,106 @@ pub const MimiDecoder = struct {
         @memcpy(dst[off .. off + bytes.len], bytes);
     }
 
-    fn copyTensorBf16Into(self: *const MimiDecoder, dst: []u8, offset: u64, name: []const u8) Error!void {
+    /// Quantizes a 2D `[n_cols, k_dim]` F32 weight tensor into aligned split-row `Q8_0`:
+    /// each row stores `k_dim` signed `i8` quants followed by `k_dim / 32` `f16` block scales.
+    fn copyTensorQ80Into(self: *const MimiDecoder, dst: []u8, offset: u64, name: []const u8) Error!void {
+        const info = try self.sf.get(name);
+        if (info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidMimiWeights;
+        const n_cols: usize = @intCast(info.shape[0]);
+        const k_dim: usize = @intCast(info.shape[1]);
+        const n_blocks: usize = k_dim / 32;
+        const row_bytes: usize = k_dim + n_blocks * 2;
+
         const vals = try self.sf.readTensorF32(self.gpa, self.io, name);
         defer self.gpa.free(vals);
-        const off: usize = @intCast(offset);
-        for (vals, 0..) |v, i| {
-            const bits: u32 = @bitCast(v);
-            // Round-to-nearest-even F32 -> BF16
-            const rounded = bits + 0x7FFF + ((bits >> 16) & 1);
-            const bf16: u16 = @truncate(rounded >> 16);
-            std.mem.writeInt(u16, dst[off + i * 2 ..][0..2], bf16, .little);
+
+        const base: usize = @intCast(offset);
+        for (0..n_cols) |r| {
+            const src_row = vals[r * k_dim ..][0..k_dim];
+            const dst_row = dst[base + r * row_bytes ..][0..row_bytes];
+            for (0..n_blocks) |blk| {
+                const src_blk = src_row[blk * 32 ..][0..32];
+                var amax: f32 = 0.0;
+                for (src_blk) |v| amax = @max(amax, @abs(v));
+                const scale_f32: f32 = amax / 127.0;
+                const scale_f16: f16 = @floatCast(scale_f32);
+                const eff_scale: f32 = @floatCast(scale_f16);
+                const inv: f32 = if (eff_scale > 0.0) 1.0 / eff_scale else 0.0;
+                for (0..32) |j| {
+                    const scaled = src_blk[j] * inv;
+                    const rounded = @round(scaled);
+                    const clamped: i32 = @intFromFloat(std.math.clamp(rounded, -127.0, 127.0));
+                    dst_row[blk * 32 + j] = @bitCast(@as(i8, @intCast(clamped)));
+                }
+                const s_bits: u16 = @bitCast(scale_f16);
+                std.mem.writeInt(u16, dst_row[k_dim + blk * 2 ..][0..2], s_bits, .little);
+            }
         }
     }
 
-    fn copyConvInto(self: *const MimiDecoder, dst: []u8, c: ConvOffsets, prefix: []const u8) Error!void {
+    /// Packs Conv1D `[c_out, c_in, k_size]` F32 weights into coalesced FP16 `[c_out, k_size, c_in]`.
+    fn copyConvWeightFp16Into(self: *const MimiDecoder, dst: []u8, offset: u64, name: []const u8) Error!void {
+        const info = try self.sf.get(name);
+        if (info.ndim != 3) return error.InvalidMimiWeights;
+        const c_out: usize = @intCast(info.shape[0]);
+        const c_in: usize = @intCast(info.shape[1]);
+        const k_size: usize = @intCast(info.shape[2]);
+
+        const vals = try self.sf.readTensorF32(self.gpa, self.io, name);
+        defer self.gpa.free(vals);
+        const base: usize = @intCast(offset);
+        for (0..c_out) |oc| {
+            for (0..c_in) |ic| {
+                for (0..k_size) |k| {
+                    const src_idx = (oc * c_in + ic) * k_size + k;
+                    const dst_idx = (oc * k_size + k) * c_in + ic;
+                    const h_bits: u16 = @bitCast(@as(f16, @floatCast(vals[src_idx])));
+                    std.mem.writeInt(u16, dst[base + dst_idx * 2 ..][0..2], h_bits, .little);
+                }
+            }
+        }
+    }
+
+    /// Packs ConvTranspose1D `[c_in, c_out, k_size]` F32 weights into coalesced FP16 `[c_out, k_size, c_in]`.
+    fn copyConvTrWeightFp16Into(self: *const MimiDecoder, dst: []u8, offset: u64, name: []const u8) Error!void {
+        const info = try self.sf.get(name);
+        if (info.ndim != 3) return error.InvalidMimiWeights;
+        const c_in: usize = @intCast(info.shape[0]);
+        const c_out: usize = @intCast(info.shape[1]);
+        const k_size: usize = @intCast(info.shape[2]);
+
+        const vals = try self.sf.readTensorF32(self.gpa, self.io, name);
+        defer self.gpa.free(vals);
+        const base: usize = @intCast(offset);
+        for (0..c_in) |ic| {
+            for (0..c_out) |oc| {
+                for (0..k_size) |k| {
+                    const src_idx = (ic * c_out + oc) * k_size + k;
+                    const dst_idx = (oc * k_size + k) * c_in + ic;
+                    const h_bits: u16 = @bitCast(@as(f16, @floatCast(vals[src_idx])));
+                    std.mem.writeInt(u16, dst[base + dst_idx * 2 ..][0..2], h_bits, .little);
+                }
+            }
+        }
+    }
+
+    fn copyConvFp16Into(self: *const MimiDecoder, dst: []u8, c: ConvOffsets, prefix: []const u8) Error!void {
         var nbuf: [128]u8 = undefined;
-        try self.copyTensorInto(dst, c.w, try fmtName(&nbuf, "{s}.weight", .{prefix}));
+        try self.copyConvWeightFp16Into(dst, c.w, try fmtName(&nbuf, "{s}.weight", .{prefix}));
         try self.copyTensorInto(dst, c.b, try fmtName(&nbuf, "{s}.bias", .{prefix}));
     }
 
-    fn copyResInto(self: *const MimiDecoder, dst: []u8, r: ResBlockOffsets, prefix: []const u8) Error!void {
+    fn copyConvTrFp16Into(self: *const MimiDecoder, dst: []u8, c: ConvOffsets, prefix: []const u8) Error!void {
         var nbuf: [128]u8 = undefined;
-        try self.copyTensorInto(dst, r.c1.w, try fmtName(&nbuf, "{s}.block.1.conv.conv.weight", .{prefix}));
+        try self.copyConvTrWeightFp16Into(dst, c.w, try fmtName(&nbuf, "{s}.weight", .{prefix}));
+        try self.copyTensorInto(dst, c.b, try fmtName(&nbuf, "{s}.bias", .{prefix}));
+    }
+
+    fn copyResFp16Into(self: *const MimiDecoder, dst: []u8, r: ResBlockOffsets, prefix: []const u8) Error!void {
+        var nbuf: [128]u8 = undefined;
+        try self.copyConvWeightFp16Into(dst, r.c1.w, try fmtName(&nbuf, "{s}.block.1.conv.conv.weight", .{prefix}));
         try self.copyTensorInto(dst, r.c1.b, try fmtName(&nbuf, "{s}.block.1.conv.conv.bias", .{prefix}));
-        try self.copyTensorInto(dst, r.c2.w, try fmtName(&nbuf, "{s}.block.3.conv.conv.weight", .{prefix}));
+        try self.copyConvWeightFp16Into(dst, r.c2.w, try fmtName(&nbuf, "{s}.block.3.conv.conv.weight", .{prefix}));
         try self.copyTensorInto(dst, r.c2.b, try fmtName(&nbuf, "{s}.block.3.conv.conv.bias", .{prefix}));
     }
 };
@@ -530,10 +654,21 @@ fn allocOffset(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error
     return off;
 }
 
-fn allocOffsetBf16(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
+fn allocOffsetFp16(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
     const info = try sf.get(name);
     const off = align256(cursor.*);
     cursor.* = off + info.numel() * @sizeOf(u16);
+    return off;
+}
+
+fn allocOffsetQ80(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
+    const info = try sf.get(name);
+    if (info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidMimiWeights;
+    const n_cols = info.shape[0];
+    const k_dim = info.shape[1];
+    const row_bytes = k_dim + (k_dim / 32) * 2;
+    const off = align256(cursor.*);
+    cursor.* = off + n_cols * row_bytes;
     return off;
 }
 
@@ -549,43 +684,43 @@ fn computeLayout(sf: *const SafetensorsFile) Error!PackedLayout {
         l.tr[li] = .{
             .norm1_w = try allocOffset(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm1.weight", .{li})),
             .norm1_b = try allocOffset(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm1.bias", .{li})),
-            .in_proj_w = try allocOffsetBf16(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.in_proj_weight", .{li})),
-            .out_proj_w = try allocOffsetBf16(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.out_proj.weight", .{li})),
+            .in_proj_w = try allocOffsetQ80(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.in_proj_weight", .{li})),
+            .out_proj_w = try allocOffsetQ80(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.self_attn.out_proj.weight", .{li})),
             .ls1 = try allocOffset(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.layer_scale_1.scale", .{li})),
             .norm2_w = try allocOffset(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm2.weight", .{li})),
             .norm2_b = try allocOffset(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.norm2.bias", .{li})),
-            .lin1_w = try allocOffsetBf16(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear1.weight", .{li})),
-            .lin2_w = try allocOffsetBf16(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear2.weight", .{li})),
+            .lin1_w = try allocOffsetQ80(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear1.weight", .{li})),
+            .lin2_w = try allocOffsetQ80(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.linear2.weight", .{li})),
             .ls2 = try allocOffset(&cursor, sf, try fmtName(&nbuf, "decoder_transformer.transformer.layers.{d}.layer_scale_2.scale", .{li})),
         };
     }
 
     l.dec0 = .{
-        .w = try allocOffset(&cursor, sf, "decoder.model.0.conv.conv.weight"),
+        .w = try allocOffsetFp16(&cursor, sf, "decoder.model.0.conv.conv.weight"),
         .b = try allocOffset(&cursor, sf, "decoder.model.0.conv.conv.bias"),
     };
     l.dec2 = .{
-        .w = try allocOffset(&cursor, sf, "decoder.model.2.convtr.convtr.weight"),
+        .w = try allocOffsetFp16(&cursor, sf, "decoder.model.2.convtr.convtr.weight"),
         .b = try allocOffset(&cursor, sf, "decoder.model.2.convtr.convtr.bias"),
     };
     l.dec3 = try allocResOffsets(&cursor, sf, "decoder.model.3");
     l.dec5 = .{
-        .w = try allocOffset(&cursor, sf, "decoder.model.5.convtr.convtr.weight"),
+        .w = try allocOffsetFp16(&cursor, sf, "decoder.model.5.convtr.convtr.weight"),
         .b = try allocOffset(&cursor, sf, "decoder.model.5.convtr.convtr.bias"),
     };
     l.dec6 = try allocResOffsets(&cursor, sf, "decoder.model.6");
     l.dec8 = .{
-        .w = try allocOffset(&cursor, sf, "decoder.model.8.convtr.convtr.weight"),
+        .w = try allocOffsetFp16(&cursor, sf, "decoder.model.8.convtr.convtr.weight"),
         .b = try allocOffset(&cursor, sf, "decoder.model.8.convtr.convtr.bias"),
     };
     l.dec9 = try allocResOffsets(&cursor, sf, "decoder.model.9");
     l.dec11 = .{
-        .w = try allocOffset(&cursor, sf, "decoder.model.11.convtr.convtr.weight"),
+        .w = try allocOffsetFp16(&cursor, sf, "decoder.model.11.convtr.convtr.weight"),
         .b = try allocOffset(&cursor, sf, "decoder.model.11.convtr.convtr.bias"),
     };
     l.dec12 = try allocResOffsets(&cursor, sf, "decoder.model.12");
     l.dec14 = .{
-        .w = try allocOffset(&cursor, sf, "decoder.model.14.conv.conv.weight"),
+        .w = try allocOffsetFp16(&cursor, sf, "decoder.model.14.conv.conv.weight"),
         .b = try allocOffset(&cursor, sf, "decoder.model.14.conv.conv.bias"),
     };
     l.total_bytes = align256(cursor);
@@ -596,11 +731,11 @@ fn allocResOffsets(cursor: *u64, sf: *const SafetensorsFile, prefix: []const u8)
     var nbuf: [128]u8 = undefined;
     return .{
         .c1 = .{
-            .w = try allocOffset(cursor, sf, try fmtName(&nbuf, "{s}.block.1.conv.conv.weight", .{prefix})),
+            .w = try allocOffsetFp16(cursor, sf, try fmtName(&nbuf, "{s}.block.1.conv.conv.weight", .{prefix})),
             .b = try allocOffset(cursor, sf, try fmtName(&nbuf, "{s}.block.1.conv.conv.bias", .{prefix})),
         },
         .c2 = .{
-            .w = try allocOffset(cursor, sf, try fmtName(&nbuf, "{s}.block.3.conv.conv.weight", .{prefix})),
+            .w = try allocOffsetFp16(cursor, sf, try fmtName(&nbuf, "{s}.block.3.conv.conv.weight", .{prefix})),
             .b = try allocOffset(cursor, sf, try fmtName(&nbuf, "{s}.block.3.conv.conv.bias", .{prefix})),
         },
     };
@@ -633,6 +768,7 @@ const StateLayout = struct {
     ct11_partial: [2]DevicePtr, // [64 * 4]
     r12_prev: [2]DevicePtr, // [64 * 2]
     c14_prev: [2]DevicePtr, // [64 * 2]
+    tr_pos_dev: DevicePtr, // [4] u32 (device-side `tr_pos` for CUDA Graph replay)
     total_bytes: u64,
 
     fn nextPtr(cursor: *u64, base: DevicePtr, elems: u64) DevicePtr {
@@ -674,6 +810,7 @@ const StateLayout = struct {
         s.ct11_partial = nextPair(&cur, base, 64 * 4);
         s.r12_prev = nextPair(&cur, base, 64 * 2);
         s.c14_prev = nextPair(&cur, base, 64 * 2);
+        s.tr_pos_dev = nextPtr(&cur, base, 4);
         s.total_bytes = align256(cur);
         return s;
     }
@@ -683,7 +820,7 @@ fn stateTotalBytes() u64 {
     return StateLayout.init(0).total_bytes;
 }
 
-fn runStreamingConv1d(
+fn runStreamingConv1dFp16(
     fns: *const KernelFns,
     inp: DevicePtr,
     prev_in: DevicePtr,
@@ -714,8 +851,9 @@ fn runStreamingConv1d(
     }
     const conv_in = if (tp > 0) cat_buf else inp;
     const t_in: u32 = t_len + tp;
-    const total_out = c_out * t_len;
-    const grid_out = (total_out + 255) / 256;
+    const gx: u32 = if (c_out == 1) (t_len + 63) / 64 else (c_out + 3) / 4;
+    const gy: u32 = if (c_out == 1) 1 else (t_len + 3) / 4;
+    const bx: u32 = if (c_out == 1) 64 else 128;
     var b_i = conv_in;
     var b_w = w;
     var b_b = bias;
@@ -725,12 +863,9 @@ fn runStreamingConv1d(
     var b_co = c_out;
     var b_to = t_len;
     var b_k = k_size;
-    var b_s: u32 = 1;
-    var b_d: u32 = 1;
-    var b_g: u32 = 1;
     var b_hb: u32 = 1;
-    var params = [_]?*anyopaque{ &b_i, &b_w, &b_b, &b_o, &b_ci, &b_ti, &b_co, &b_to, &b_k, &b_s, &b_d, &b_g, &b_hb };
-    try cuda.launchRaw(fns.causal_conv1d, .{ .grid = .{ .x = grid_out }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    var params = [_]?*anyopaque{ &b_i, &b_w, &b_b, &b_o, &b_ci, &b_ti, &b_co, &b_to, &b_k, &b_hb };
+    try cuda.launchRaw(fns.causal_conv1d_fp16, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = bx }, .stream = stream }, &params);
 }
 
 fn runResBlock(
@@ -752,11 +887,47 @@ fn runResBlock(
     // Copy x -> tmp_buf for ELU so residual `x_inout` stays intact.
     try cuda.memory.copyDtoDAsync(tmp_buf, x_inout, @as(u64, n_elems) * @sizeOf(f32), stream);
     try launchElemwise1(fns.elu, tmp_buf, n_elems, stream);
-    try runStreamingConv1d(fns, tmp_buf, prev_in, prev_out, cat_buf, w_base + rb.c1.w, w_base + rb.c1.b, mid_buf, channels, mid_channels, t_len, 3, stream);
+    try runStreamingConv1dFp16(fns, tmp_buf, prev_in, prev_out, cat_buf, w_base + rb.c1.w, w_base + rb.c1.b, mid_buf, channels, mid_channels, t_len, 3, stream);
     try launchElemwise1(fns.elu, mid_buf, mid_channels * t_len, stream);
     // Pointwise k=1 conv (`tp=0`, no history state).
-    try runStreamingConv1d(fns, mid_buf, 0, 0, 0, w_base + rb.c2.w, w_base + rb.c2.b, tmp_buf, mid_channels, channels, t_len, 1, stream);
+    try runStreamingConv1dFp16(fns, mid_buf, 0, 0, 0, w_base + rb.c2.w, w_base + rb.c2.b, tmp_buf, mid_channels, channels, t_len, 1, stream);
     try launchAddScale(fns.add_scale, x_inout, tmp_buf, 0, n_elems, channels, 0, stream);
+}
+
+fn launchStreamingConvTrFp16(
+    func: cuda.Function,
+    inp: DevicePtr,
+    w: DevicePtr,
+    bias: DevicePtr,
+    partial_in: DevicePtr,
+    out: DevicePtr,
+    partial_out: DevicePtr,
+    c_in: u32,
+    t_in: u32,
+    c_out: u32,
+    k_size: u32,
+    stride: u32,
+    has_bias: u32,
+    stream: ?cuda.Stream,
+) cuda.Error!void {
+    const t_full = t_in * stride + (k_size - stride);
+    const n_blks = (t_full + stride - 1) / stride;
+    const gx = (c_out + 3) / 4;
+    const gz = (n_blks + 3) / 4;
+    var a_i = inp;
+    var a_w = w;
+    var a_b = bias;
+    var a_pi = partial_in;
+    var a_o = out;
+    var a_po = partial_out;
+    var a_ci = c_in;
+    var a_ti = t_in;
+    var a_co = c_out;
+    var a_k = k_size;
+    var a_s = stride;
+    var a_hb = has_bias;
+    var params = [_]?*anyopaque{ &a_i, &a_w, &a_b, &a_pi, &a_o, &a_po, &a_ci, &a_ti, &a_co, &a_k, &a_s, &a_hb };
+    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = stride, .z = gz }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 
 fn launchStreamingConvTr(
@@ -857,6 +1028,8 @@ fn launchRopeInterleaved(
     pos_start: u32,
     rope_theta: f32,
     use_freqs_table: u32,
+    pos_ptr: DevicePtr,
+    pos_flags: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     var a_b = buf;
@@ -867,7 +1040,9 @@ fn launchRopeInterleaved(
     var a_ps = pos_start;
     var a_th = rope_theta;
     var a_uf = use_freqs_table;
-    var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf };
+    var a_pp = pos_ptr;
+    var a_pf = pos_flags;
+    var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf, &a_pp, &a_pf };
     try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 }, .stream = stream }, &params);
 }
 
@@ -880,6 +1055,8 @@ fn launchSplitQkv(
     seq_len: u32,
     d_model: u32,
     pos_start: u32,
+    pos_ptr: DevicePtr,
+    use_dev_pos: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     const total = seq_len * d_model;
@@ -891,7 +1068,9 @@ fn launchSplitQkv(
     var a_sl = seq_len;
     var a_d = d_model;
     var a_ps = pos_start;
-    var params = [_]?*anyopaque{ &a_qkv, &a_q, &a_k, &a_v, &a_sl, &a_d, &a_ps };
+    var a_pp = pos_ptr;
+    var a_dp = use_dev_pos;
+    var params = [_]?*anyopaque{ &a_qkv, &a_q, &a_k, &a_v, &a_sl, &a_d, &a_ps, &a_pp, &a_dp };
     try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
 }
 
@@ -914,6 +1093,8 @@ fn launchGqaBatched(
     n_kv_heads: u32,
     head_dim: u32,
     scale: f32,
+    params_ptr: DevicePtr,
+    dev_mode: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     var a_q = q;
@@ -932,7 +1113,9 @@ fn launchGqaBatched(
     var a_nkv = n_kv_heads;
     var a_hd = head_dim;
     var a_sc = scale;
-    var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc };
+    var a_pp = params_ptr;
+    var a_dm = dev_mode;
+    var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc, &a_pp, &a_dm };
     try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 
@@ -961,7 +1144,7 @@ fn launchMatmulF32(
     try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = m_rows }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 
-fn launchMatmulBf16(
+fn launchMatmulQ80Dp4a(
     func: cuda.Function,
     x: DevicePtr,
     w: DevicePtr,
@@ -971,7 +1154,6 @@ fn launchMatmulBf16(
     n_cols: u32,
     k_dim: u32,
     has_bias: u32,
-    trans: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     const gx = (n_cols + 3) / 4;
@@ -984,8 +1166,7 @@ fn launchMatmulBf16(
     var a_n = n_cols;
     var a_k = k_dim;
     var a_hb = has_bias;
-    var a_tr = trans;
-    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb, &a_tr };
+    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb };
     try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 

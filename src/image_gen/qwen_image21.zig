@@ -1,0 +1,1092 @@
+//! Ephemeral pure-Zig GPU `Qwen-Image-2.1` 32-layer Single-Stream DiT (`#83` Lot 3).
+//!
+//! Supports both `qwen_image_2.1_turbo_int8_convrot.safetensors` and
+//! `qwen_image_2.1_int8_convrot.safetensors` (T2I and multi-reference image edit):
+//! - **0 MiB VRAM and 0 MiB pinned host RAM at rest**: `open()` only reads the
+//!   Safetensors header. `loadSession()` streams the 6.76 GiB `int8_convrot`
+//!   weights straight from disk/OS page cache through a temporary 64 MiB pinned
+//!   staging buffer into an ephemeral VRAM slab under `vram_ceiling_bytes` (22 GiB),
+//!   and `session.deinit()` frees 100% of VRAM.
+//! - **Prefix KV Cache**: text + reference image latents are modulated at `t = 0`
+//!   and never attend to the target image, so their K/V across all 32 blocks are
+//!   computed ONCE and cached in BF16; every denoising step runs only the target
+//!   image tokens (`H_lat * W_lat`).
+
+const std = @import("std");
+const cuda = @import("cuda");
+const weights = @import("weights");
+const root = @import("root.zig");
+
+const Allocator = std.mem.Allocator;
+const DevicePtr = cuda.DevicePtr;
+const SafetensorsFile = weights.safetensors.SafetensorsFile;
+const TensorInfo = weights.safetensors.TensorInfo;
+const KernelFns = root.KernelFns;
+
+/// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
+pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+
+/// Transformer block count of `Qwen-Image-2.1`.
+pub const num_layers: u32 = 32;
+/// Attention head count of `Qwen-Image-2.1`.
+pub const num_heads: u32 = 32;
+/// Per-head dimension of `Qwen-Image-2.1`.
+pub const head_dim: u32 = 128;
+/// Hidden dimension of `Qwen-Image-2.1` (`num_heads * head_dim = 4096`).
+pub const inner_dim: u32 = num_heads * head_dim;
+/// SwiGLU MLP intermediate dimension (`inner_dim * 3 = 12288`).
+pub const mlp_hidden: u32 = inner_dim * 3;
+/// VAE latent channel count (`64`).
+pub const latent_channels: u32 = 64;
+
+/// Errors returned by `QwenImage21Dit`.
+pub const Error = error{
+    InvalidDitShape,
+    VramLimitExceeded,
+    OutOfMemory,
+} || cuda.Error || weights.safetensors.Error;
+
+/// Reference image latent spliced into the prompt stream for multi-image editing.
+pub const RefLatent = struct {
+    /// Latent tensor in `NHWC` layout `[h_lat, w_lat, 64]` (normalized).
+    data: []const f32,
+    h_lat: u32,
+    w_lat: u32,
+};
+
+/// Sampling parameters for FlowMatch Euler denoising.
+pub const SampleConfig = struct {
+    steps: u32 = 6,
+    shift: f32 = 0.69,
+    guidance_scale: f32 = 1.0,
+    use_prefix_cache: bool = true,
+};
+
+const LinearI8Offsets = struct {
+    w_q: u64,
+    w_s: u64,
+};
+
+const BlockOffsets = struct {
+    norm_q: u64,
+    norm_k: u64,
+    to_q: LinearI8Offsets,
+    to_k: LinearI8Offsets,
+    to_v: LinearI8Offsets,
+    to_out: LinearI8Offsets,
+    gate_up: LinearI8Offsets,
+    mlp_out: LinearI8Offsets,
+};
+
+const CopyOp = struct {
+    info: TensorInfo,
+    dst_off: u64,
+};
+
+const WeightLayout = struct {
+    img_in: u64,
+    txt_norm: u64,
+    txt_in_layer: u64,
+    txt_out_layer: u64,
+    time_l1: u64,
+    time_l2: u64,
+    modulation: u64,
+    norm_out_linear: u64,
+    proj_out: u64,
+    blocks: [num_layers]BlockOffsets,
+    total_bytes: u64,
+    ops: []CopyOp,
+};
+
+const Segment = struct {
+    start: u32,
+    end: u32,
+    is_causal: bool,
+};
+
+const SequencePlan = struct {
+    prefix_len: u32,
+    img_len: u32,
+    total_len: u32,
+    segments: []Segment,
+    rope_cs: []f32, // [total_len * 128] (64 pairs x {cos, sin})
+
+    fn deinit(self: *SequencePlan, gpa: Allocator) void {
+        gpa.free(self.segments);
+        gpa.free(self.rope_cs);
+        self.* = undefined;
+    }
+};
+
+/// Ephemeral GPU `Qwen-Image-2.1` DiT descriptor (`0 MiB` VRAM & `0 MiB` pinned RAM at rest).
+pub const QwenImage21Dit = struct {
+    sf: SafetensorsFile,
+    layout: WeightLayout,
+    vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
+
+    /// Parse Safetensors header and build GPU upload plan (`0 MiB` VRAM).
+    pub fn open(gpa: Allocator, io: std.Io, dit_path: []const u8) Error!QwenImage21Dit {
+        var sf = try SafetensorsFile.open(gpa, io, dit_path);
+        errdefer sf.deinit();
+
+        const layout = try buildWeightLayout(gpa, &sf);
+        errdefer gpa.free(layout.ops);
+
+        return .{ .sf = sf, .layout = layout };
+    }
+
+    /// Free CPU metadata.
+    pub fn deinit(self: *QwenImage21Dit, gpa: Allocator) void {
+        gpa.free(self.layout.ops);
+        self.sf.deinit();
+        self.* = undefined;
+    }
+
+    /// Ephemerally stream the 6.76 GiB weights to VRAM and return an RAII GPU session.
+    /// Caller MUST call `session.deinit()` to restore `0 MiB` VRAM.
+    pub fn loadSession(self: *const QwenImage21Dit, io: std.Io, fns: *const KernelFns) Error!Session {
+        const w_bytes = alignUp(self.layout.total_bytes, 256);
+        try checkVramCeiling(self.vram_ceiling_bytes, w_bytes);
+
+        const w_dev = try cuda.memory.alloc(w_bytes);
+        errdefer cuda.memory.free(w_dev) catch |err| std.log.warn("dit w_dev free on err failed: {t}", .{err});
+
+        try uploadWeightsDirect(&self.sf, io, self.layout.ops, w_dev);
+
+        return .{
+            .dit = self,
+            .fns = fns,
+            .w_dev = w_dev,
+        };
+    }
+
+    /// Active VRAM-resident inference session for `QwenImage21Dit`.
+    pub const Session = struct {
+        dit: *const QwenImage21Dit,
+        fns: *const KernelFns,
+        w_dev: DevicePtr,
+
+        /// Free 100% of GPU weight VRAM.
+        pub fn deinit(self: *Session) void {
+            cuda.memory.free(self.w_dev) catch |err| std.log.warn("dit w_dev free failed: {t}", .{err});
+            self.* = undefined;
+        }
+
+        /// Execute a single denoising forward pass (`v_pred[h_lat, w_lat, 64]`).
+        /// Supports T2I (`ref_latents = &.{}`, `image_slots = &.{}`), multi-ref Edit,
+        /// and optional `use_prefix_cache` (for parity testing cached vs uncached).
+        pub fn forwardOneStep(
+            self: *const Session,
+            gpa: Allocator,
+            x_nhwc: []const f32,
+            h_lat: u32,
+            w_lat: u32,
+            timestep: f32,
+            context: []const f32,
+            n_txt: u32,
+            ref_latents: []const RefLatent,
+            image_slots: []const u32,
+            use_prefix_cache: bool,
+            stream: ?cuda.Stream,
+        ) Error![]f32 {
+            const img_len = h_lat * w_lat;
+            if (x_nhwc.len != @as(usize, img_len) * latent_channels) return error.InvalidDitShape;
+            if (context.len != @as(usize, n_txt) * inner_dim) return error.InvalidDitShape;
+
+            var plan = try buildSequencePlan(gpa, h_lat, w_lat, n_txt, ref_latents, image_slots);
+            defer plan.deinit(gpa);
+
+            const n_scratch = if (use_prefix_cache and plan.prefix_len > 0)
+                @max(plan.prefix_len, plan.img_len)
+            else
+                plan.total_len;
+
+            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, n_scratch, plan.total_len, if (use_prefix_cache) plan.prefix_len else 0);
+            defer scratch.deinit();
+
+            // 1. Upload RoPE table and project text + refs into prefix tokens.
+            try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
+            try self.computeModulation(&scratch, timestep, stream);
+
+            // Project text + refs + target into `scratch.x_dev` (or split prefix/target when caching).
+            if (use_prefix_cache and plan.prefix_len > 0) {
+                // Prefix pass (t = 0): populate 32-layer BF16 prefix KV cache.
+                try self.assembleTokens(&scratch, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, true, stream);
+                const prefix_segs = plan.segments[0 .. plan.segments.len - 1];
+                for (0..num_layers) |li| {
+                    try self.runBlockPrefix(&scratch, li, plan.prefix_len, prefix_segs, stream);
+                }
+                // Target-only pass attending to [cached prefix_k/v; target_k/v].
+                try self.assembleTargetTokens(&scratch, x_nhwc, img_len, stream);
+                const target_rope = scratch.rope_cs + @as(u64, plan.prefix_len) * 128 * @sizeOf(f32);
+                for (0..num_layers) |li| {
+                    try self.runBlockCachedTarget(&scratch, li, plan.prefix_len, plan.img_len, target_rope, stream);
+                }
+                return try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
+            } else {
+                try self.assembleTokens(&scratch, x_nhwc, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
+                for (0..num_layers) |li| {
+                    try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
+                }
+                const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
+                return try self.finishHead(gpa, &scratch, target_x, img_len, stream);
+            }
+        }
+
+        /// Diagnostic: run `n_layers` (e.g. `1` for block 0) uncached and return full hidden states `[total_len, 4096]`.
+        pub fn debugForwardLayers(
+            self: *const Session,
+            gpa: Allocator,
+            x_nhwc: []const f32,
+            h_lat: u32,
+            w_lat: u32,
+            timestep: f32,
+            context: []const f32,
+            n_txt: u32,
+            n_layers: u32,
+            out_mod_t: ?[]f32,
+            out_mod_0: ?[]f32,
+            out_init_x: ?[]f32,
+            stream: ?cuda.Stream,
+        ) Error![]f32 {
+            var plan = try buildSequencePlan(gpa, h_lat, w_lat, n_txt, &.{}, &.{});
+            defer plan.deinit(gpa);
+            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, plan.total_len, plan.total_len, 0);
+            defer scratch.deinit();
+            try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
+            try self.computeModulation(&scratch, timestep, stream);
+            if (out_mod_t) |mt| try cuda.memory.copyDtoH(std.mem.sliceAsBytes(mt), scratch.mod_t);
+            if (out_mod_0) |m0| try cuda.memory.copyDtoH(std.mem.sliceAsBytes(m0), scratch.mod_0);
+            try self.assembleTokens(&scratch, x_nhwc, h_lat, w_lat, context, n_txt, &.{}, &.{}, false, stream);
+            try cuda.Context.synchronize();
+            if (out_init_x) |ix| try cuda.memory.copyDtoH(std.mem.sliceAsBytes(ix), scratch.x_dev);
+            for (0..n_layers) |li| {
+                try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
+            }
+            try cuda.Context.synchronize();
+            const out = try gpa.alloc(f32, @as(usize, plan.total_len) * inner_dim);
+            errdefer gpa.free(out);
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), scratch.x_dev);
+            return out;
+        }
+
+        /// Full FlowMatch Euler denoising loop (`steps` steps, optional Prefix KV Cache & CFG).
+        /// Starts from `init_noise_nhwc` (`[h_lat, w_lat, 64]`) and returns denoised latent `[h_lat, w_lat, 64]`.
+        pub fn sample(
+            self: *const Session,
+            gpa: Allocator,
+            init_noise_nhwc: []const f32,
+            h_lat: u32,
+            w_lat: u32,
+            context: []const f32,
+            n_txt: u32,
+            ref_latents: []const RefLatent,
+            image_slots: []const u32,
+            cfg: SampleConfig,
+            stream: ?cuda.Stream,
+        ) Error![]f32 {
+            const img_len = h_lat * w_lat;
+            const n_lat = @as(usize, img_len) * latent_channels;
+            if (init_noise_nhwc.len != n_lat) return error.InvalidDitShape;
+            if (context.len != @as(usize, n_txt) * inner_dim) return error.InvalidDitShape;
+
+            var plan = try buildSequencePlan(gpa, h_lat, w_lat, n_txt, ref_latents, image_slots);
+            defer plan.deinit(gpa);
+
+            const use_cache = cfg.use_prefix_cache and plan.prefix_len > 0;
+            const n_scratch = if (use_cache) @max(plan.prefix_len, plan.img_len) else plan.total_len;
+
+            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, n_scratch, plan.total_len, if (use_cache) plan.prefix_len else 0);
+            defer scratch.deinit();
+
+            try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
+
+            // Pre-compute prefix KV cache ONCE across all 32 blocks (t = 0 modulation).
+            if (use_cache) {
+                try self.computeModulation(&scratch, 1.0, stream);
+                try self.assembleTokens(&scratch, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, true, stream);
+                const prefix_segs = plan.segments[0 .. plan.segments.len - 1];
+                for (0..num_layers) |li| {
+                    try self.runBlockPrefix(&scratch, li, plan.prefix_len, prefix_segs, stream);
+                }
+            }
+
+            const sigmas = try computeFlowMatchSigmas(gpa, cfg.steps, cfg.shift);
+            defer gpa.free(sigmas);
+
+            const x = try gpa.alloc(f32, n_lat);
+            errdefer gpa.free(x);
+            @memcpy(x, init_noise_nhwc);
+
+            const target_rope = scratch.rope_cs + @as(u64, plan.prefix_len) * 128 * @sizeOf(f32);
+            for (0..cfg.steps) |step| {
+                const sigma = sigmas[step];
+                const sigma_next = sigmas[step + 1];
+                const dt = sigma_next - sigma;
+
+                try self.computeModulation(&scratch, sigma, stream);
+                const v_pred = if (use_cache) blk: {
+                    try self.assembleTargetTokens(&scratch, x, img_len, stream);
+                    for (0..num_layers) |li| {
+                        try self.runBlockCachedTarget(&scratch, li, plan.prefix_len, plan.img_len, target_rope, stream);
+                    }
+                    break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
+                } else blk: {
+                    try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
+                    for (0..num_layers) |li| {
+                        try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
+                    }
+                    const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
+                    break :blk try self.finishHead(gpa, &scratch, target_x, img_len, stream);
+                };
+                defer gpa.free(v_pred);
+
+                for (x, v_pred) |*xv, vp| {
+                    xv.* += dt * vp;
+                }
+            }
+            return x;
+        }
+
+        // ---- Internal GPU stage runners ------------------------------------
+
+        fn computeModulation(self: *const Session, sc: *const WorkScratch, timestep: f32, stream: ?cuda.Stream) Error!void {
+            // Round t through BF16 (t*1000 -> bf16 -> /1000 -> bf16) matching ComfyUI line 445.
+            const t_r = bf16Round(bf16Round(timestep * 1000.0) / 1000.0);
+            var sinu: [2 * 256]f32 = undefined;
+            fillSinusoid(&sinu[0..256].*, t_r);
+            fillSinusoid(&sinu[256..512].*, 0.0);
+
+            try cuda.memory.copyHtoD(sc.small_a, std.mem.sliceAsBytes(&sinu));
+            // linear_1 + SiLU -> small_b [2, 4096]
+            try launchBf16Gemm(self.fns, sc.small_a, self.w_dev + self.dit.layout.time_l1, sc.small_b, 2, inner_dim, 256, 1, stream);
+            // linear_2 + SiLU -> small_a [2, 4096] (`silu(temb)` used by both `modulation.1` and `norm_out.linear`)
+            try launchBf16Gemm(self.fns, sc.small_b, self.w_dev + self.dit.layout.time_l2, sc.small_a, 2, inner_dim, inner_dim, 1, stream);
+            // modulation.1 -> sc.mod_t / sc.mod_0 ([2, 16384] contiguous)
+            try launchBf16Gemm(self.fns, sc.small_a, self.w_dev + self.dit.layout.modulation, sc.mod_t, 2, 4 * inner_dim, inner_dim, 0, stream);
+            // norm_out.linear on row 0 (`t`) -> sc.out_scale [4096]
+            try launchBf16Gemm(self.fns, sc.small_a, self.w_dev + self.dit.layout.norm_out_linear, sc.out_scale, 1, inner_dim, inner_dim, 0, stream);
+
+            // Apply `tanh` to `gate1` and `gate2` on CPU (only 16384 floats = 64 KiB, < 20 us).
+            if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+            var mod_host: [2 * 4 * inner_dim]f32 = undefined;
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&mod_host), sc.mod_t);
+            for (0..2) |row| {
+                const base = row * 4 * inner_dim;
+                for (0..inner_dim) |c| {
+                    mod_host[base + inner_dim + c] = std.math.tanh(mod_host[base + inner_dim + c]);
+                    mod_host[base + 3 * inner_dim + c] = std.math.tanh(mod_host[base + 3 * inner_dim + c]);
+                }
+            }
+            try cuda.memory.copyHtoD(sc.mod_t, std.mem.sliceAsBytes(&mod_host));
+        }
+
+        fn assembleTargetTokens(self: *const Session, sc: *const WorkScratch, x_nhwc: []const f32, img_len: u32, stream: ?cuda.Stream) Error!void {
+            try cuda.memory.copyHtoD(sc.q_dev, std.mem.sliceAsBytes(x_nhwc));
+            try launchBf16Gemm(self.fns, sc.q_dev, self.w_dev + self.dit.layout.img_in, sc.x_dev, img_len, inner_dim, latent_channels, 0, stream);
+        }
+
+        fn assembleTokens(
+            self: *const Session,
+            sc: *const WorkScratch,
+            x_nhwc: ?[]const f32,
+            h_lat: u32,
+            w_lat: u32,
+            context: []const f32,
+            n_txt: u32,
+            ref_latents: []const RefLatent,
+            image_slots: []const u32,
+            prefix_only: bool,
+            stream: ?cuda.Stream,
+        ) Error!void {
+            // 1. Project full `context` into `sc.attn_out` (`[n_txt, 4096]`): ZeroCenteredRMSNorm -> in_layer+GELU -> out_layer.
+            if (n_txt > 0) {
+                try cuda.memory.copyHtoD(sc.q_dev, std.mem.sliceAsBytes(context));
+                try cuda.launch(self.fns.dit_zc_rms_norm, .{
+                    .grid = .{ .x = n_txt },
+                    .block = .{ .x = 256 },
+                    .stream = stream,
+                }, .{ sc.q_dev, self.w_dev + self.dit.layout.txt_norm, sc.kv_k, inner_dim });
+                try launchBf16Gemm(self.fns, sc.kv_k, self.w_dev + self.dit.layout.txt_in_layer, sc.q_dev, n_txt, inner_dim, inner_dim, 2, stream);
+                try launchBf16Gemm(self.fns, sc.q_dev, self.w_dev + self.dit.layout.txt_out_layer, sc.attn_out, n_txt, inner_dim, inner_dim, 0, stream);
+            }
+
+            // 2. Splice text slices, reference latents, and (if !prefix_only) target latent into `sc.x_dev`.
+            const row_bytes: u64 = inner_dim * @sizeOf(f32);
+            var cur_tok: u32 = 0;
+            var prev_slot: u32 = 0;
+            for (ref_latents, 0..) |ref, ri| {
+                const slot = if (ri < image_slots.len) @min(image_slots[ri], n_txt) else n_txt;
+                if (slot > prev_slot) {
+                    const n = slot - prev_slot;
+                    try cuda.memory.copyDtoDAsync(
+                        sc.x_dev + @as(u64, cur_tok) * row_bytes,
+                        sc.attn_out + @as(u64, prev_slot) * row_bytes,
+                        @as(usize, n) * row_bytes,
+                        stream,
+                    );
+                    cur_tok += n;
+                    prev_slot = slot;
+                }
+                const ref_len = ref.h_lat * ref.w_lat;
+                if (ref.data.len != @as(usize, ref_len) * latent_channels) return error.InvalidDitShape;
+                try cuda.memory.copyHtoD(sc.q_dev, std.mem.sliceAsBytes(ref.data));
+                try launchBf16Gemm(
+                    self.fns,
+                    sc.q_dev,
+                    self.w_dev + self.dit.layout.img_in,
+                    sc.x_dev + @as(u64, cur_tok) * row_bytes,
+                    ref_len,
+                    inner_dim,
+                    latent_channels,
+                    0,
+                    stream,
+                );
+                cur_tok += ref_len;
+            }
+            if (n_txt > prev_slot) {
+                const n = n_txt - prev_slot;
+                try cuda.memory.copyDtoDAsync(
+                    sc.x_dev + @as(u64, cur_tok) * row_bytes,
+                    sc.attn_out + @as(u64, prev_slot) * row_bytes,
+                    @as(usize, n) * row_bytes,
+                    stream,
+                );
+                cur_tok += n;
+            }
+            if (!prefix_only) {
+                const target = x_nhwc orelse return error.InvalidDitShape;
+                const img_len = h_lat * w_lat;
+                try cuda.memory.copyHtoD(sc.q_dev, std.mem.sliceAsBytes(target));
+                try launchBf16Gemm(
+                    self.fns,
+                    sc.q_dev,
+                    self.w_dev + self.dit.layout.img_in,
+                    sc.x_dev + @as(u64, cur_tok) * row_bytes,
+                    img_len,
+                    inner_dim,
+                    latent_channels,
+                    0,
+                    stream,
+                );
+            }
+        }
+
+        fn runBlockPrefix(self: *const Session, sc: *const WorkScratch, layer_idx: usize, prefix_len: u32, prefix_segs: []const Segment, stream: ?cuda.Stream) Error!void {
+            const blk = self.dit.layout.blocks[layer_idx];
+            const m0 = sc.mod0Ptrs();
+            // Modulated norm + ConvRot + Q/K/V (all rows use t = 0 -> prefix_len = prefix_len).
+            try self.launchBlockQkv(sc, blk, m0.s1, m0.s1, prefix_len, prefix_len, sc.kv_k, sc.kv_v, sc.rope_cs, stream);
+
+            // Save K and V into this layer's BF16 prefix cache.
+            const layer_elems: u32 = prefix_len * inner_dim;
+            const layer_bytes: u64 = @as(u64, layer_elems) * @sizeOf(u16);
+            const ck_dev = sc.prefix_k_bf16 + @as(u64, layer_idx) * layer_bytes;
+            const cv_dev = sc.prefix_v_bf16 + @as(u64, layer_idx) * layer_bytes;
+            try launchCastBf16(self.fns, sc.kv_k, ck_dev, layer_elems, true, stream);
+            try launchCastBf16(self.fns, sc.kv_v, cv_dev, layer_elems, true, stream);
+
+            // Block-causal attention over prefix segments.
+            try self.launchSegmentAttn(sc, prefix_segs, stream);
+            // Attention output projection + MLP with t = 0 modulation.
+            try self.launchBlockPostAttn(sc, blk, m0.g1, m0.g1, m0.s2, m0.s2, m0.g2, m0.g2, prefix_len, prefix_len, stream);
+        }
+
+        fn runBlockCachedTarget(self: *const Session, sc: *const WorkScratch, layer_idx: usize, prefix_len: u32, img_len: u32, target_rope: DevicePtr, stream: ?cuda.Stream) Error!void {
+            const blk = self.dit.layout.blocks[layer_idx];
+            const mt = sc.modTPtrs();
+            const row_bytes: u64 = inner_dim * @sizeOf(f32);
+            const k_tgt = sc.kv_k + @as(u64, prefix_len) * row_bytes;
+            const v_tgt = sc.kv_v + @as(u64, prefix_len) * row_bytes;
+
+            // Compute target Q -> sc.q_dev, target K -> sc.kv_k[prefix_len..], target V -> sc.kv_v[prefix_len..].
+            try self.launchBlockQkv(sc, blk, mt.s1, mt.s1, 0, img_len, k_tgt, v_tgt, target_rope, stream);
+
+            // Restore cached BF16 prefix K/V into sc.kv_k[0..prefix_len], sc.kv_v[0..prefix_len].
+            const layer_elems: u32 = prefix_len * inner_dim;
+            const layer_bytes: u64 = @as(u64, layer_elems) * @sizeOf(u16);
+            const ck_dev = sc.prefix_k_bf16 + @as(u64, layer_idx) * layer_bytes;
+            const cv_dev = sc.prefix_v_bf16 + @as(u64, layer_idx) * layer_bytes;
+            try launchCastBf16(self.fns, sc.kv_k, ck_dev, layer_elems, false, stream);
+            try launchCastBf16(self.fns, sc.kv_v, cv_dev, layer_elems, false, stream);
+
+            // Full non-causal FlashAttention: Q[img_len] attends to K,V[prefix_len + img_len].
+            const total_kv = prefix_len + img_len;
+            const attn_sc = KernelFns.AttnScratch.init(img_len, total_kv, num_heads);
+            try self.fns.launchFlashAttnInt8(
+                sc.q_dev,
+                sc.kv_k,
+                sc.kv_v,
+                sc.attn_scratch,
+                attn_sc,
+                sc.attn_out,
+                img_len,
+                total_kv,
+                num_heads,
+                1.0 / @sqrt(@as(f32, head_dim)),
+                false,
+                0,
+                stream,
+            );
+
+            try self.launchBlockPostAttn(sc, blk, mt.g1, mt.g1, mt.s2, mt.s2, mt.g2, mt.g2, 0, img_len, stream);
+        }
+
+        fn runBlockUncached(self: *const Session, sc: *const WorkScratch, layer_idx: usize, prefix_len: u32, total_len: u32, segs: []const Segment, stream: ?cuda.Stream) Error!void {
+            const blk = self.dit.layout.blocks[layer_idx];
+            const m0 = sc.mod0Ptrs();
+            const mt = sc.modTPtrs();
+            try self.launchBlockQkv(sc, blk, m0.s1, mt.s1, prefix_len, total_len, sc.kv_k, sc.kv_v, sc.rope_cs, stream);
+            try self.launchSegmentAttn(sc, segs, stream);
+            try self.launchBlockPostAttn(sc, blk, m0.g1, mt.g1, m0.s2, mt.s2, m0.g2, mt.g2, prefix_len, total_len, stream);
+        }
+
+        fn launchBlockQkv(
+            self: *const Session,
+            sc: *const WorkScratch,
+            blk: BlockOffsets,
+            s1_p: DevicePtr,
+            s1_t: DevicePtr,
+            prefix_len: u32,
+            n_rows: u32,
+            k_dst: DevicePtr,
+            v_dst: DevicePtr,
+            rope_ptr: DevicePtr,
+            stream: ?cuda.Stream,
+        ) Error!void {
+            try cuda.launch(self.fns.dit_mod_ln_convrot, .{
+                .grid = .{ .x = n_rows },
+                .block = .{ .x = 256 },
+                .stream = stream,
+            }, .{ sc.x_dev, s1_p, s1_t, sc.xq_dev, sc.xs_dev, inner_dim, prefix_len });
+
+            try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_q, 0, 0, 0, sc.q_dev, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_k, 0, 0, 0, k_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_v, 0, 0, 0, v_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
+
+            try cuda.launch(self.fns.dit_rms_rope_3d, .{
+                .grid = .{ .x = n_rows, .y = num_heads },
+                .block = .{ .x = 64 },
+                .stream = stream,
+            }, .{ sc.q_dev, k_dst, self.w_dev + blk.norm_q, self.w_dev + blk.norm_k, rope_ptr, num_heads });
+        }
+
+        fn launchSegmentAttn(self: *const Session, sc: *const WorkScratch, segs: []const Segment, stream: ?cuda.Stream) Error!void {
+            const row_bytes: u64 = inner_dim * @sizeOf(f32);
+            const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+            for (segs) |seg| {
+                const s_q = seg.end - seg.start;
+                const s_kv = seg.end;
+                const attn_sc = KernelFns.AttnScratch.init(s_q, s_kv, num_heads);
+                try self.fns.launchFlashAttnInt8(
+                    sc.q_dev + @as(u64, seg.start) * row_bytes,
+                    sc.kv_k,
+                    sc.kv_v,
+                    sc.attn_scratch,
+                    attn_sc,
+                    sc.attn_out + @as(u64, seg.start) * row_bytes,
+                    s_q,
+                    s_kv,
+                    num_heads,
+                    attn_scale,
+                    seg.is_causal,
+                    seg.start,
+                    stream,
+                );
+            }
+        }
+
+        fn launchBlockPostAttn(
+            self: *const Session,
+            sc: *const WorkScratch,
+            blk: BlockOffsets,
+            g1_p: DevicePtr,
+            g1_t: DevicePtr,
+            s2_p: DevicePtr,
+            s2_t: DevicePtr,
+            g2_p: DevicePtr,
+            g2_t: DevicePtr,
+            prefix_len: u32,
+            n_rows: u32,
+            stream: ?cuda.Stream,
+        ) Error!void {
+            // to_out + gated residual into sc.x_dev (in-place!)
+            try self.fns.launchConvrotLinear(
+                sc.attn_out,
+                sc.xq_dev,
+                sc.xs_dev,
+                self.w_dev + blk.to_out.w_q,
+                self.w_dev + blk.to_out.w_s,
+                sc.x_dev,
+                g1_p,
+                g1_t,
+                sc.x_dev,
+                n_rows,
+                inner_dim,
+                inner_dim,
+                prefix_len,
+                1,
+                stream,
+            );
+
+            // Modulated norm2 + ConvRot -> gate_up GEMM -> fused SwiGLU+ConvRot -> mlp.out + gated residual!
+            try cuda.launch(self.fns.dit_mod_ln_convrot, .{
+                .grid = .{ .x = n_rows },
+                .block = .{ .x = 256 },
+                .stream = stream,
+            }, .{ sc.x_dev, s2_p, s2_t, sc.xq_dev, sc.xs_dev, inner_dim, prefix_len });
+
+            try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.gate_up, 0, 0, 0, sc.gate_up_dev, n_rows, 2 * mlp_hidden, inner_dim, 0, 0, stream);
+
+            try cuda.launch(self.fns.dit_swiglu_convrot, .{
+                .grid = .{ .x = n_rows },
+                .block = .{ .x = 256 },
+                .stream = stream,
+            }, .{ sc.gate_up_dev, sc.xq_dev, sc.xs_dev, mlp_hidden });
+
+            try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.mlp_out, sc.x_dev, g2_p, g2_t, sc.x_dev, n_rows, inner_dim, mlp_hidden, prefix_len, 1, stream);
+        }
+
+        fn launchGemmI8(
+            self: *const Session,
+            xq: DevicePtr,
+            xs: DevicePtr,
+            lin: LinearI8Offsets,
+            residual: DevicePtr,
+            g_p: DevicePtr,
+            g_t: DevicePtr,
+            out: DevicePtr,
+            n_rows: u32,
+            m_cols: u32,
+            k_dim: u32,
+            prefix_len: u32,
+            epilogue: u32,
+            stream: ?cuda.Stream,
+        ) cuda.Error!void {
+            try cuda.launch(self.fns.convrot_gemm_int8, .{
+                .grid = .{ .x = (m_cols + 127) / 128, .y = (n_rows + 63) / 64 },
+                .block = .{ .x = 256 },
+                .stream = stream,
+            }, .{
+                xq,
+                xs,
+                self.w_dev + lin.w_q,
+                self.w_dev + lin.w_s,
+                residual,
+                g_p,
+                g_t,
+                out,
+                n_rows,
+                m_cols,
+                k_dim,
+                prefix_len,
+                epilogue,
+            });
+        }
+
+        fn finishHead(self: *const Session, gpa: Allocator, sc: *const WorkScratch, target_x: DevicePtr, img_len: u32, stream: ?cuda.Stream) Error![]f32 {
+            try cuda.launch(self.fns.dit_last_ln, .{
+                .grid = .{ .x = img_len },
+                .block = .{ .x = 256 },
+                .stream = stream,
+            }, .{ target_x, sc.out_scale, sc.attn_out, inner_dim });
+
+            try launchBf16Gemm(self.fns, sc.attn_out, self.w_dev + self.dit.layout.proj_out, sc.q_dev, img_len, latent_channels, inner_dim, 0, stream);
+
+            if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+            const out = try gpa.alloc(f32, @as(usize, img_len) * latent_channels);
+            errdefer gpa.free(out);
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), sc.q_dev);
+            return out;
+        }
+    };
+};
+
+// ============================================================================
+// GPU Scratch Arena & Launch Helpers
+// ============================================================================
+
+const ModPtrs = struct {
+    s1: DevicePtr,
+    g1: DevicePtr,
+    s2: DevicePtr,
+    g2: DevicePtr,
+};
+
+const WorkScratch = struct {
+    arena: DevicePtr,
+    x_dev: DevicePtr,
+    q_dev: DevicePtr,
+    kv_k: DevicePtr,
+    kv_v: DevicePtr,
+    attn_out: DevicePtr,
+    gate_up_dev: DevicePtr,
+    xq_dev: DevicePtr,
+    xs_dev: DevicePtr,
+    attn_scratch: DevicePtr,
+    rope_cs: DevicePtr,
+    mod_t: DevicePtr,
+    mod_0: DevicePtr,
+    out_scale: DevicePtr,
+    small_a: DevicePtr,
+    small_b: DevicePtr,
+    prefix_k_bf16: DevicePtr,
+    prefix_v_bf16: DevicePtr,
+
+    fn alloc(vram_ceiling: u64, n_work: u32, total_len: u32, cache_prefix_len: u32) Error!WorkScratch {
+        const nw: u64 = n_work;
+        const nt: u64 = total_len;
+        const ncp: u64 = cache_prefix_len;
+        const attn_sc = KernelFns.AttnScratch.init(n_work, total_len, num_heads);
+
+        var cur: u64 = 0;
+        const o_x = bump(&cur, nw * inner_dim * @sizeOf(f32));
+        const o_q = bump(&cur, nw * inner_dim * @sizeOf(f32));
+        const o_kk = bump(&cur, nt * inner_dim * @sizeOf(f32));
+        const o_kv = bump(&cur, nt * inner_dim * @sizeOf(f32));
+        const o_ao = bump(&cur, nw * inner_dim * @sizeOf(f32));
+        const o_gu = bump(&cur, nw * (2 * mlp_hidden) * @sizeOf(f32));
+        const o_xq = bump(&cur, nw * mlp_hidden);
+        const o_xs = bump(&cur, nw * @sizeOf(f32));
+        const o_as = bump(&cur, attn_sc.total_bytes);
+        const o_rp = bump(&cur, nt * 128 * @sizeOf(f32));
+        // Keep mod_t and mod_0 contiguous (2 * 4 * inner_dim) so one GEMM computes both!
+        const o_mt = bump(&cur, 2 * 4 * inner_dim * @sizeOf(f32));
+        const o_m0 = o_mt + 4 * inner_dim * @sizeOf(f32);
+        const o_os = bump(&cur, inner_dim * @sizeOf(f32));
+        const o_sa = bump(&cur, 2 * inner_dim * @sizeOf(f32));
+        const o_sb = bump(&cur, 2 * inner_dim * @sizeOf(f32));
+        const pkv_bytes = @as(u64, num_layers) * ncp * inner_dim * @sizeOf(u16);
+        const o_pk = bump(&cur, pkv_bytes);
+        const o_pv = bump(&cur, pkv_bytes);
+
+        try checkVramCeiling(vram_ceiling, cur);
+        const arena = try cuda.memory.alloc(cur);
+        return .{
+            .arena = arena,
+            .x_dev = arena + o_x,
+            .q_dev = arena + o_q,
+            .kv_k = arena + o_kk,
+            .kv_v = arena + o_kv,
+            .attn_out = arena + o_ao,
+            .gate_up_dev = arena + o_gu,
+            .xq_dev = arena + o_xq,
+            .xs_dev = arena + o_xs,
+            .attn_scratch = arena + o_as,
+            .rope_cs = arena + o_rp,
+            .mod_t = arena + o_mt,
+            .mod_0 = arena + o_m0,
+            .out_scale = arena + o_os,
+            .small_a = arena + o_sa,
+            .small_b = arena + o_sb,
+            .prefix_k_bf16 = arena + o_pk,
+            .prefix_v_bf16 = arena + o_pv,
+        };
+    }
+
+    fn deinit(self: *WorkScratch) void {
+        cuda.memory.free(self.arena) catch |err| std.log.warn("dit scratch free failed: {t}", .{err});
+        self.* = undefined;
+    }
+
+    fn modTPtrs(self: *const WorkScratch) ModPtrs {
+        const stride: u64 = inner_dim * @sizeOf(f32);
+        return .{ .s1 = self.mod_t, .g1 = self.mod_t + stride, .s2 = self.mod_t + 2 * stride, .g2 = self.mod_t + 3 * stride };
+    }
+
+    fn mod0Ptrs(self: *const WorkScratch) ModPtrs {
+        const stride: u64 = inner_dim * @sizeOf(f32);
+        return .{ .s1 = self.mod_0, .g1 = self.mod_0 + stride, .s2 = self.mod_0 + 2 * stride, .g2 = self.mod_0 + 3 * stride };
+    }
+
+    fn bump(cur: *u64, bytes: u64) u64 {
+        const off = cur.*;
+        cur.* = alignUp(off + @max(bytes, 256), 256);
+        return off;
+    }
+};
+
+fn launchBf16Gemm(fns: *const KernelFns, x: DevicePtr, w: DevicePtr, out: DevicePtr, n: u32, m: u32, k: u32, act: u32, stream: ?cuda.Stream) cuda.Error!void {
+    try cuda.launch(fns.dit_bf16_gemm, .{
+        .grid = .{ .x = (m + 63) / 64, .y = (n + 63) / 64 },
+        .block = .{ .x = 128 },
+        .stream = stream,
+    }, .{ x, w, out, n, m, k, act });
+}
+
+fn launchCastBf16(fns: *const KernelFns, f32_ptr: DevicePtr, bf16_ptr: DevicePtr, n_elems: u32, to_bf16: bool, stream: ?cuda.Stream) cuda.Error!void {
+    try cuda.launch(fns.dit_cast_bf16, .{
+        .grid = .{ .x = (n_elems + 255) / 256 },
+        .block = .{ .x = 256 },
+        .stream = stream,
+    }, .{ f32_ptr, bf16_ptr, n_elems, @as(u32, if (to_bf16) 1 else 0) });
+}
+
+// ============================================================================
+// Sequence / 3D RoPE / Timestep / FlowMatch Helpers
+// ============================================================================
+
+/// Compute ComfyUI-compatible FlowMatch sigma schedule (`steps + 1` values from `1.0` -> `0.0`).
+pub fn computeFlowMatchSigmas(gpa: Allocator, steps: u32, shift: f32) error{OutOfMemory}![]f32 {
+    const out = try gpa.alloc(f32, steps + 1);
+    for (0..steps) |i| {
+        const s: f32 = 1.0 - @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+        out[i] = (shift * s) / (1.0 + (shift - 1.0) * s);
+    }
+    out[steps] = 0.0;
+    return out;
+}
+
+fn buildSequencePlan(
+    gpa: Allocator,
+    h_tgt: u32,
+    w_tgt: u32,
+    n_txt: u32,
+    ref_latents: []const RefLatent,
+    image_slots: []const u32,
+) error{OutOfMemory}!SequencePlan {
+    var segs: std.ArrayList(Segment) = .empty;
+    errdefer segs.deinit(gpa);
+    var ids_list: std.ArrayList([3]f64) = .empty;
+    defer ids_list.deinit(gpa);
+
+    var pos: u32 = 0;
+    var length: u32 = 0;
+    var prev_slot: u32 = 0;
+
+    for (ref_latents, 0..) |ref, ri| {
+        const slot = if (ri < image_slots.len) @min(image_slots[ri], n_txt) else n_txt;
+        if (slot > prev_slot) {
+            const n = slot - prev_slot;
+            for (0..n) |i| {
+                const p: f64 = @floatFromInt(pos + @as(u32, @intCast(i)));
+                try ids_list.append(gpa, .{ p, p, p });
+            }
+            try segs.append(gpa, .{ .start = length, .end = length + n, .is_causal = true });
+            pos += n;
+            length += n;
+            prev_slot = slot;
+        }
+        try appendImageIds(gpa, &ids_list, pos, ref.h_lat, ref.w_lat, h_tgt, w_tgt);
+        const rlen = ref.h_lat * ref.w_lat;
+        try segs.append(gpa, .{ .start = length, .end = length + rlen, .is_causal = false });
+        pos += @max(ref.h_lat, ref.w_lat);
+        length += rlen;
+    }
+
+    if (n_txt > prev_slot) {
+        const n = n_txt - prev_slot;
+        for (0..n) |i| {
+            const p: f64 = @floatFromInt(pos + @as(u32, @intCast(i)));
+            try ids_list.append(gpa, .{ p, p, p });
+        }
+        try segs.append(gpa, .{ .start = length, .end = length + n, .is_causal = true });
+        pos += n;
+        length += n;
+    }
+
+    const prefix_len = length;
+    const img_len = h_tgt * w_tgt;
+    try appendImageIds(gpa, &ids_list, pos, h_tgt, w_tgt, h_tgt, w_tgt);
+    try segs.append(gpa, .{ .start = length, .end = length + img_len, .is_causal = false });
+    length += img_len;
+
+    // Precompute 3D RoPE cos/sin table (`axes = (16, 56, 56)`, `theta = 10000`).
+    const rope_cs = try gpa.alloc(f32, @as(usize, length) * 128);
+    errdefer gpa.free(rope_cs);
+
+    const axes_dims = [3]u32{ 16, 56, 56 };
+    const log_theta: f64 = @log(@as(f64, 10000.0));
+    var omegas: [64]f64 = undefined;
+    var pair_axis: [64]u8 = undefined;
+    var p_idx: usize = 0;
+    for (axes_dims, 0..) |adim, ax| {
+        const half = adim / 2;
+        for (0..half) |j| {
+            const exp_val = -log_theta * (@as(f64, @floatFromInt(2 * j)) / @as(f64, @floatFromInt(adim)));
+            omegas[p_idx] = @exp(exp_val);
+            pair_axis[p_idx] = @intCast(ax);
+            p_idx += 1;
+        }
+    }
+
+    for (ids_list.items, 0..) |id3, tok| {
+        const base = tok * 128;
+        for (0..64) |p| {
+            const ang = id3[pair_axis[p]] * omegas[p];
+            rope_cs[base + p * 2 + 0] = @floatCast(@cos(ang));
+            rope_cs[base + p * 2 + 1] = @floatCast(@sin(ang));
+        }
+    }
+
+    return .{
+        .prefix_len = prefix_len,
+        .img_len = img_len,
+        .total_len = length,
+        .segments = try segs.toOwnedSlice(gpa),
+        .rope_cs = rope_cs,
+    };
+}
+
+fn appendImageIds(gpa: Allocator, list: *std.ArrayList([3]f64), pos: u32, h: u32, w: u32, h_tgt: u32, w_tgt: u32) error{OutOfMemory}!void {
+    const p_f: f64 = @floatFromInt(pos);
+    const h_center: f64 = @floatFromInt(h - h / 2);
+    const w_center: f64 = @floatFromInt(w - w / 2);
+    const h_par: f64 = 0.5 * (@as(f64, @floatFromInt(h % 2)) - @as(f64, @floatFromInt(h_tgt % 2)));
+    const w_par: f64 = 0.5 * (@as(f64, @floatFromInt(w % 2)) - @as(f64, @floatFromInt(w_tgt % 2)));
+    for (0..h) |r| {
+        const id1 = @as(f64, @floatFromInt(r)) - h_center + h_par;
+        for (0..w) |c| {
+            const id2 = @as(f64, @floatFromInt(c)) - w_center + w_par;
+            try list.append(gpa, .{ p_f, id1, id2 });
+        }
+    }
+}
+
+fn fillSinusoid(out: *[256]f32, t: f32) void {
+    const t_scaled: f64 = @as(f64, t) * 1000.0;
+    const log_max: f64 = @log(@as(f64, 10000.0));
+    for (0..128) |i| {
+        const freq = @exp(-log_max * @as(f64, @floatFromInt(i)) / 128.0);
+        const arg = t_scaled * freq;
+        out[i] = bf16Round(@floatCast(@cos(arg)));
+        out[128 + i] = bf16Round(@floatCast(@sin(arg)));
+    }
+}
+
+fn bf16Round(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    const lsb: u32 = (bits >> 16) & 1;
+    const rounded: u32 = (bits +% (0x7fff + lsb)) & 0xffff_0000;
+    return @bitCast(rounded);
+}
+
+// ============================================================================
+// Weight Layout & Direct Safetensors -> VRAM Uploader (0 MiB pinned RAM at rest)
+// ============================================================================
+
+const LayoutBuilder = struct {
+    sf: *const SafetensorsFile,
+    gpa: Allocator,
+    ops: std.ArrayList(CopyOp) = .empty,
+    cur: u64 = 0,
+
+    fn deinit(self: *LayoutBuilder) void {
+        self.ops.deinit(self.gpa);
+    }
+
+    fn addRaw(self: *LayoutBuilder, name: []const u8, expected_dtype: weights.safetensors.DType, expected_bytes: u64) Error!u64 {
+        const info = try self.sf.get(name);
+        if (info.dtype != expected_dtype or info.byte_len != expected_bytes) return error.InvalidDitShape;
+        const off = alignUp(self.cur, 256);
+        self.cur = alignUp(off + info.byte_len, 256);
+        try self.ops.append(self.gpa, .{ .info = info, .dst_off = off });
+        return off;
+    }
+
+    fn addLinearI8(self: *LayoutBuilder, prefix: []const u8, m_cols: u64, k_dim: u64) Error!LinearI8Offsets {
+        var b0: [128]u8 = undefined;
+        var b1: [128]u8 = undefined;
+        const w_name = std.mem.print(&b0, "{s}.weight", .{prefix}) catch return error.InvalidDitShape;
+        const s_name = std.mem.print(&b1, "{s}.weight_scale", .{prefix}) catch return error.InvalidDitShape;
+        const w_q = try self.addRaw(w_name, .i8, m_cols * k_dim);
+        const w_s = try self.addRaw(s_name, .f32, m_cols * @sizeOf(f32));
+        return .{ .w_q = w_q, .w_s = w_s };
+    }
+};
+
+fn buildWeightLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!WeightLayout {
+    var b: LayoutBuilder = .{ .sf = sf, .gpa = gpa };
+    errdefer b.deinit();
+
+    const img_in = try b.addRaw("img_in.weight", .bf16, inner_dim * latent_channels * 2);
+    const txt_norm = try b.addRaw("txt_in.text_norm.weight", .bf16, inner_dim * 2);
+    const txt_in_layer = try b.addRaw("txt_in.in_layer.weight", .bf16, inner_dim * inner_dim * 2);
+    const txt_out_layer = try b.addRaw("txt_in.out_layer.weight", .bf16, inner_dim * inner_dim * 2);
+    const time_l1 = try b.addRaw("time_text_embed.timestep_embedder.linear_1.weight", .bf16, inner_dim * 256 * 2);
+    const time_l2 = try b.addRaw("time_text_embed.timestep_embedder.linear_2.weight", .bf16, inner_dim * inner_dim * 2);
+    const modulation = try b.addRaw("modulation.1.weight", .bf16, 4 * inner_dim * inner_dim * 2);
+    const norm_out_linear = try b.addRaw("norm_out.linear.weight", .bf16, inner_dim * inner_dim * 2);
+    const proj_out = try b.addRaw("proj_out.weight", .bf16, latent_channels * inner_dim * 2);
+
+    var blocks: [num_layers]BlockOffsets = undefined;
+    var pbuf: [128]u8 = undefined;
+    for (0..num_layers) |li| {
+        const nq_n = std.mem.print(&pbuf, "transformer_blocks.{d}.attn.norm_q.weight", .{li}) catch return error.InvalidDitShape;
+        const norm_q = try b.addRaw(nq_n, .bf16, head_dim * 2);
+        const nk_n = std.mem.print(&pbuf, "transformer_blocks.{d}.attn.norm_k.weight", .{li}) catch return error.InvalidDitShape;
+        const norm_k = try b.addRaw(nk_n, .bf16, head_dim * 2);
+
+        const to_q = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_q", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
+        const to_k = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_k", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
+        const to_v = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_v", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
+        const to_out = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_out.0", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
+        const gate_up = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.img_mlp.gate_up", .{li}) catch return error.InvalidDitShape, 2 * mlp_hidden, inner_dim);
+        const mlp_out = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.img_mlp.out", .{li}) catch return error.InvalidDitShape, inner_dim, mlp_hidden);
+
+        blocks[li] = .{
+            .norm_q = norm_q,
+            .norm_k = norm_k,
+            .to_q = to_q,
+            .to_k = to_k,
+            .to_v = to_v,
+            .to_out = to_out,
+            .gate_up = gate_up,
+            .mlp_out = mlp_out,
+        };
+    }
+
+    return .{
+        .img_in = img_in,
+        .txt_norm = txt_norm,
+        .txt_in_layer = txt_in_layer,
+        .txt_out_layer = txt_out_layer,
+        .time_l1 = time_l1,
+        .time_l2 = time_l2,
+        .modulation = modulation,
+        .norm_out_linear = norm_out_linear,
+        .proj_out = proj_out,
+        .blocks = blocks,
+        .total_bytes = b.cur,
+        .ops = try b.ops.toOwnedSlice(gpa),
+    };
+}
+
+fn uploadWeightsDirect(sf: *const SafetensorsFile, io: std.Io, ops: []const CopyOp, w_dev: DevicePtr) Error!void {
+    const file = std.Io.Dir.cwd().openFile(io, sf.path, .{ .mode = .read_only }) catch return error.OpenFailed;
+    defer file.close(io);
+
+    // Reusable 128 MiB pinned staging buffer (covers largest tensor: modulation = 128 MiB, gate_up = 96 MiB).
+    var max_len: u64 = 0;
+    for (ops) |op| {
+        if (op.info.byte_len > max_len) max_len = op.info.byte_len;
+    }
+    const stage = try cuda.memory.hostAlloc(@intCast(max_len), .{});
+    defer cuda.memory.freeHost(stage) catch |err| std.log.warn("dit stage freeHost failed: {t}", .{err});
+
+    for (ops) |op| {
+        const slice = stage[0..@intCast(op.info.byte_len)];
+        try sf.readTensorInto(io, file, op.info, slice);
+        try cuda.memory.copyHtoD(w_dev + op.dst_off, slice);
+    }
+}
+
+fn checkVramCeiling(ceiling: u64, need_bytes: u64) Error!void {
+    const mi = try cuda.memInfo();
+    const used: u64 = mi.total - mi.free;
+    if (used + need_bytes > ceiling) return error.VramLimitExceeded;
+}
+
+fn alignUp(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+test "FlowMatch sigma schedule endpoints and monotonicity" {
+    const gpa = std.testing.allocator;
+    const sigmas = try computeFlowMatchSigmas(gpa, 6, 0.69);
+    defer gpa.free(sigmas);
+    try std.testing.expectEqual(@as(usize, 7), sigmas.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sigmas[0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), sigmas[6]);
+    for (0..6) |i| try std.testing.expect(sigmas[i] > sigmas[i + 1]);
+}

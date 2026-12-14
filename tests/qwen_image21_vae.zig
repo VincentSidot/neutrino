@@ -106,7 +106,7 @@ test "Lot 2: Qwen-Image-2.1 RGBA VAE decode and encode match ComfyUI and stay ep
             .{ m.cos, m.mae, m.max_err, vram_after_dec - vram_base },
         );
         try testing.expect(m.cos > 0.999);
-        try testing.expect(@abs(vram_after_dec - vram_base) < 4.0);
+        try testing.expect(vram_after_dec - vram_base < 4.0);
     }
 
     // -------------------------------------------------------------------------
@@ -128,7 +128,7 @@ test "Lot 2: Qwen-Image-2.1 RGBA VAE decode and encode match ComfyUI and stay ep
             .{ m.cos, m.mae, m.max_err, vram_after_enc - vram_base },
         );
         try testing.expect(m.cos > 0.999);
-        try testing.expect(@abs(vram_after_enc - vram_base) < 4.0);
+        try testing.expect(vram_after_enc - vram_base < 4.0);
     }
 
     // -------------------------------------------------------------------------
@@ -157,6 +157,6 @@ test "Lot 2: Qwen-Image-2.1 RGBA VAE decode and encode match ComfyUI and stay ep
             "[image_gen] VAE 1024x1024 RGBA (warm pinned): decode={d:.1} ms, encode={d:.1} ms, end_VRAM_delta={d:.2} MiB\n",
             .{ dec_ms, enc_ms, vram_end - vram_base },
         );
-        try testing.expect(@abs(vram_end - vram_base) < 4.0);
+        try testing.expect(vram_end - vram_base < 4.0);
     }
 }

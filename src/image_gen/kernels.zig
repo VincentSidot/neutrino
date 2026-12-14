@@ -60,6 +60,50 @@ inline fn quantI8Byte(val: f32, inv_scale: f32) u32 {
     return @as(u32, @as(u8, @bitCast(q)));
 }
 
+inline fn quantU8Byte(val: f32, inv_scale: f32) u32 {
+    const clamped = std.math.clamp(@round(val * inv_scale), 0.0, 255.0);
+    return @as(u32, @intFromFloat(clamped));
+}
+
+inline fn imma16832U8S8Acc(
+    acc: *[4]i32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    b0: u32,
+    b1: u32,
+) void {
+    var d0 = acc[0];
+    var d1 = acc[1];
+    var d2 = acc[2];
+    var d3 = acc[3];
+    asm volatile ("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 " ++
+            "{%[d0], %[d1], %[d2], %[d3]}, " ++
+            "{%[a0], %[a1], %[a2], %[a3]}, " ++
+            "{%[b0], %[b1]}, " ++
+            "{%[c0], %[c1], %[c2], %[c3]};"
+        : [d0] "=r" (d0),
+          [d1] "=r" (d1),
+          [d2] "=r" (d2),
+          [d3] "=r" (d3),
+        : [a0] "r" (a0),
+          [a1] "r" (a1),
+          [a2] "r" (a2),
+          [a3] "r" (a3),
+          [b0] "r" (b0),
+          [b1] "r" (b1),
+          [c0] "r" (d0),
+          [c1] "r" (d1),
+          [c2] "r" (d2),
+          [c3] "r" (d3),
+    );
+    acc[0] = d0;
+    acc[1] = d1;
+    acc[2] = d2;
+    acc[3] = d3;
+}
+
 inline fn imma16832Acc(
     acc: *[4]i32,
     a0: u32,
@@ -741,22 +785,23 @@ export fn flashAttnInt8Imma128(
             out_acc[di][3] *= rescale1;
         }
 
-        // Quantize P in [0, 1] directly to i8 [0..127] (scale = 1 / 127.0) and stage into sP[64][20] u32!
-        // Note: pairs (tid4*2, tid4*2+1) of adjacent lanes (tid4=0,1 and tid4=2,3) pack cleanly into 1 u32
-        // via 1 warp shuffle `shfl.sync.bfly(mask=1)`!
+        // Quantize tile-local P_local = exp(S - lmax) in [0, 1] to unsigned u8 [0..255]
+        // (full 8-bit dynamic range per KV tile -> zero underflow when lmax < row_max!).
+        const tile_scale0: f32 = if (lmax0 > -1e29) fastExp(lmax0 - new_max0) else 0.0;
+        const tile_scale1: f32 = if (lmax1 > -1e29) fastExp(lmax1 - new_max1) else 0.0;
         var lsum0: f32 = 0.0;
         var lsum1: f32 = 0.0;
-        const p_inv_scale: f32 = 127.0;
+        const p_inv_scale: f32 = 255.0;
         inline for (0..8) |ni| {
-            const p0: f32 = if (s_f32[ni][0] > -1e29) fastExp(s_f32[ni][0] - new_max0) else 0.0;
-            const p1: f32 = if (s_f32[ni][1] > -1e29) fastExp(s_f32[ni][1] - new_max0) else 0.0;
-            const p2: f32 = if (s_f32[ni][2] > -1e29) fastExp(s_f32[ni][2] - new_max1) else 0.0;
-            const p3: f32 = if (s_f32[ni][3] > -1e29) fastExp(s_f32[ni][3] - new_max1) else 0.0;
+            const p0: f32 = if (s_f32[ni][0] > -1e29) fastExp(s_f32[ni][0] - lmax0) else 0.0;
+            const p1: f32 = if (s_f32[ni][1] > -1e29) fastExp(s_f32[ni][1] - lmax0) else 0.0;
+            const p2: f32 = if (s_f32[ni][2] > -1e29) fastExp(s_f32[ni][2] - lmax1) else 0.0;
+            const p3: f32 = if (s_f32[ni][3] > -1e29) fastExp(s_f32[ni][3] - lmax1) else 0.0;
             lsum0 += p0 + p1;
             lsum1 += p2 + p3;
 
-            const q01: u32 = quantI8Byte(p0, p_inv_scale) | (quantI8Byte(p1, p_inv_scale) << 8);
-            const q23: u32 = quantI8Byte(p2, p_inv_scale) | (quantI8Byte(p3, p_inv_scale) << 8);
+            const q01: u32 = quantU8Byte(p0, p_inv_scale) | (quantU8Byte(p1, p_inv_scale) << 8);
+            const q23: u32 = quantU8Byte(p2, p_inv_scale) | (quantU8Byte(p3, p_inv_scale) << 8);
             const peer01 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
                 : [out] "=r" (-> u32),
                 : [in] "r" (q01),
@@ -777,16 +822,17 @@ export fn flashAttnInt8Imma128(
         lsum1 += shflBflyF32(lsum1, 1);
         lsum1 += shflBflyF32(lsum1, 2);
 
-        row_sum0 = row_sum0 * rescale0 + lsum0;
-        row_sum1 = row_sum1 * rescale1 + lsum1;
+        row_sum0 = @mulAdd(f32, lsum0, tile_scale0, row_sum0 * rescale0);
+        row_sum1 = @mulAdd(f32, lsum1, tile_scale1, row_sum1 * rescale1);
         row_max0 = new_max0;
         row_max1 = new_max1;
 
         asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
 
-        // 2e. Output O[16, 128] += (P_q[16, 64] @ V_qt[128, 64]^T) * (1/127) * V_s[d]
-        //     via 2 x 16 = 32 IMMA.16832 (142 TOPS!!).
-        const inv_127: f32 = 1.0 / 127.0;
+        // 2e. Output O[16, 128] += (P_u8[16, 64] @ V_qt_s8[128, 64]^T) * (tile_scale / 255) * V_s[d]
+        //     via 2 x 16 = 32 IMMA.16832 u8.s8 (142 TOPS!!).
+        const s_p0: f32 = tile_scale0 * (1.0 / 255.0);
+        const s_p1: f32 = tile_scale1 * (1.0 / 255.0);
         var pv_a0: [2][4]u32 = undefined;
         inline for (0..2) |kw| {
             const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
@@ -805,16 +851,16 @@ export fn flashAttnInt8Imma128(
                 const col1: u32 = col0 + 4;
                 const b0 = fa_svt[d_row * fa_pv_stride + col0];
                 const b1 = fa_svt[d_row * fa_pv_stride + col1];
-                imma16832Acc(&pv_i32, pv_a0[kw][0], pv_a0[kw][1], pv_a0[kw][2], pv_a0[kw][3], b0, b1);
+                imma16832U8S8Acc(&pv_i32, pv_a0[kw][0], pv_a0[kw][1], pv_a0[kw][2], pv_a0[kw][3], b0, b1);
             }
             const c0: u32 = @as(u32, @intCast(di)) * 8 + tid4 * 2;
             const c1: u32 = c0 + 1;
-            const vs0 = fa_svs[c0] * inv_127;
-            const vs1 = fa_svs[c1] * inv_127;
-            out_acc[di][0] = @mulAdd(f32, @floatFromInt(pv_i32[0]), vs0, out_acc[di][0]);
-            out_acc[di][1] = @mulAdd(f32, @floatFromInt(pv_i32[1]), vs1, out_acc[di][1]);
-            out_acc[di][2] = @mulAdd(f32, @floatFromInt(pv_i32[2]), vs0, out_acc[di][2]);
-            out_acc[di][3] = @mulAdd(f32, @floatFromInt(pv_i32[3]), vs1, out_acc[di][3]);
+            const vs0 = fa_svs[c0];
+            const vs1 = fa_svs[c1];
+            out_acc[di][0] = @mulAdd(f32, @floatFromInt(pv_i32[0]), vs0 * s_p0, out_acc[di][0]);
+            out_acc[di][1] = @mulAdd(f32, @floatFromInt(pv_i32[1]), vs1 * s_p0, out_acc[di][1]);
+            out_acc[di][2] = @mulAdd(f32, @floatFromInt(pv_i32[2]), vs0 * s_p1, out_acc[di][2]);
+            out_acc[di][3] = @mulAdd(f32, @floatFromInt(pv_i32[3]), vs1 * s_p1, out_acc[di][3]);
         }
         barSync();
     }
@@ -1252,5 +1298,413 @@ export fn vaeMidAttn1Head(
     inline for (0..5) |k| {
         const c = tid + @as(u32, @intCast(k)) * 256;
         if (c < d_dim) dst[c] = o_reg[k] * inv_sum;
+    }
+}
+
+// ============================================================================
+// 5. Generic DiT Kernels (`Qwen-Image-2.1`, `Ideogram 4.6`, `Qwen3-VL 8B`)
+// ============================================================================
+
+inline fn fastSilu(x: f32) f32 {
+    if (x >= 0.0) {
+        return x / (1.0 + fastExp(-x));
+    }
+    const ex = fastExp(x);
+    return (x * ex) / (1.0 + ex);
+}
+
+inline fn fastGeluTanh(x: f32) f32 {
+    const k0: f32 = 0.7978845608028654; // sqrt(2 / pi)
+    const u = k0 * (x + 0.044715 * x * x * x);
+    const au = @abs(u);
+    const e = if (au > 10.0) 0.0 else fastExp(-2.0 * au);
+    const t = (1.0 - e) / (1.0 + e);
+    const th = if (u >= 0.0) t else -t;
+    return 0.5 * x * (1.0 + th);
+}
+
+inline fn applyAct(v: f32, act: u32) f32 {
+    return switch (act) {
+        1 => fastSilu(v),
+        2 => fastGeluTanh(v),
+        else => v,
+    };
+}
+
+inline fn quantSmemRotToI8(
+    local_max: f32,
+    out_q: [*]align(16) u32,
+    out_scale: [*]f32,
+    row: u32,
+    tid: u32,
+    warp: u32,
+    lane: u32,
+    k_dim: u32,
+) void {
+    const wmax = warpMax(local_max);
+    if (lane == 0) convrot_smem_max[warp] = wmax;
+    barSync();
+
+    var row_max: f32 = 0.0;
+    inline for (0..8) |w| {
+        row_max = @max(row_max, convrot_smem_max[w]);
+    }
+    const scale: f32 = @max(row_max / 127.0, 1e-30);
+    const inv_scale: f32 = 1.0 / scale;
+    if (tid == 0) out_scale[row] = scale;
+
+    const k_words: u32 = k_dim >> 2;
+    const dst = out_q + @as(usize, row) * k_words;
+    var w_idx: u32 = tid;
+    while (w_idx < k_words) : (w_idx += 256) {
+        const off = w_idx * 4;
+        const p0 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 0]), inv_scale);
+        const p1 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 1]), inv_scale);
+        const p2 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 2]), inv_scale);
+        const p3 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 3]), inv_scale);
+        dst[w_idx] = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+    }
+}
+
+/// Fused `LayerNorm(x, 1e-6) * (1 + scale[prefix/target])` -> `ConvRot-256` -> dynamic INT8.
+/// `scale_prefix` is used for `row < prefix_len`, `scale_target` for `row >= prefix_len`.
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires `k_dim` multiple of 256, `<= 16384`.
+export fn ditModLnConvrot256QuantI8(
+    x: [*]const f32,
+    scale_prefix: [*]const f32,
+    scale_target: [*]const f32,
+    out_q: [*]align(16) u32,
+    out_scale: [*]f32,
+    k_dim: u32,
+    prefix_len: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const src = x + @as(usize, row) * k_dim;
+    const sc = if (row < prefix_len) scale_prefix else scale_target;
+    const inv_k: f32 = 1.0 / @as(f32, @floatFromInt(k_dim));
+
+    // Pass 1: mean (L1 resident for K=4096 = 16 KiB).
+    var s: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < k_dim) : (c += 256) s += src[c];
+    const ws = warpSumF32(s);
+    if (lane == 0) convrot_smem_max[warp] = ws;
+    barSync();
+    const mean: f32 = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]))) * inv_k;
+    barSync();
+
+    // Pass 2: variance.
+    var vs: f32 = 0.0;
+    c = tid;
+    while (c < k_dim) : (c += 256) {
+        const d = src[c] - mean;
+        vs = @mulAdd(f32, d, d, vs);
+    }
+    const wvs = warpSumF32(vs);
+    if (lane == 0) convrot_smem_max[warp] = wvs;
+    barSync();
+    const var_val: f32 = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]))) * inv_k;
+    const inv_std: f32 = 1.0 / @sqrt(var_val + 1e-6);
+    barSync();
+
+    // Pass 3: modulated norm + ConvRot-256 + BF16 rounding into SMEM.
+    const n_groups: u32 = k_dim >> 8;
+    var local_max: f32 = 0.0;
+    var g: u32 = warp;
+    while (g < n_groups) : (g += 8) {
+        const base: u32 = g * 256 + lane * 8;
+        var v: [8]f32 = undefined;
+        inline for (0..8) |i| {
+            const idx = base + @as(u32, @intCast(i));
+            const norm_v = (src[idx] - mean) * inv_std * (1.0 + sc[idx]);
+            // Match ComfyUI BF16 compute dtype between adaln and convrot.
+            v[i] = bf16ToF32(f32ToBf16(norm_v));
+        }
+        convrot256Warp(&v);
+        inline for (0..8) |i| {
+            const b = f32ToBf16(v[i]);
+            convrot_smem_rot[base + @as(u32, @intCast(i))] = b;
+            local_max = @max(local_max, @abs(bf16ToF32(b)));
+        }
+    }
+
+    quantSmemRotToI8(local_max, out_q, out_scale, row, tid, warp, lane, k_dim);
+}
+
+/// Fused `SwiGLU(gate_up[row, 0..2*k_dim])` -> `ConvRot-256` -> dynamic INT8.
+/// `gate = gate_up[row, 0..k_dim]`, `up = gate_up[row, k_dim..2*k_dim]`.
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires `k_dim` multiple of 256, `<= 16384`.
+export fn ditSwigluConvrot256QuantI8(
+    gate_up: [*]const f32,
+    out_q: [*]align(16) u32,
+    out_scale: [*]f32,
+    k_dim: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const gate_ptr = gate_up + @as(usize, row) * (@as(usize, k_dim) * 2);
+    const up_ptr = gate_ptr + k_dim;
+    const n_groups: u32 = k_dim >> 8;
+    var local_max: f32 = 0.0;
+
+    var g: u32 = warp;
+    while (g < n_groups) : (g += 8) {
+        const base: u32 = g * 256 + lane * 8;
+        var v: [8]f32 = undefined;
+        inline for (0..8) |i| {
+            const idx = base + @as(u32, @intCast(i));
+            v[i] = fastSilu(gate_ptr[idx]) * up_ptr[idx];
+        }
+        convrot256Warp(&v);
+        inline for (0..8) |i| {
+            const b = f32ToBf16(v[i]);
+            convrot_smem_rot[base + @as(u32, @intCast(i))] = b;
+            local_max = @max(local_max, @abs(bf16ToF32(b)));
+        }
+    }
+
+    quantSmemRotToI8(local_max, out_q, out_scale, row, tid, warp, lane, k_dim);
+}
+
+/// Fused in-place `RMSNorm(128, 1e-6)` + interleaved 3D RoPE on BOTH Q and K (`[n_seq, n_head, 128]`).
+/// `norm_q_w`, `norm_k_w`: `[128]` bf16; `rope_cs`: `[n_seq, 64, 2]` f32 (`cos, sin` per pair).
+/// Grid: (n_seq, n_head, 1), Block: (64, 1, 1) (warp 0 -> Q, warp 1 -> K; 0 SMEM, 0 spills).
+export fn ditRmsNormRope3d(
+    q: [*]f32,
+    k: [*]f32,
+    norm_q_w: [*]const u16,
+    norm_k_w: [*]const u16,
+    rope_cs: [*]const f32,
+    n_head: u32,
+) callconv(.kernel) void {
+    const tok: u32 = @workGroupId(0);
+    const head: u32 = @workGroupId(1);
+    const tid: u32 = @workItemId(0); // 0..63
+    const is_k: bool = (tid >= 32);
+    const lane: u32 = tid & 31;
+
+    const base_off: usize = (@as(usize, tok) * n_head + head) * 128;
+    const vec = (if (is_k) k else q) + base_off;
+    const nw = if (is_k) norm_k_w else norm_q_w;
+
+    const p0: u32 = lane; // pair 0..31 -> dims (2*lane, 2*lane+1)
+    const p1: u32 = lane + 32; // pair 32..63 -> dims (64 + 2*lane, 64 + 2*lane + 1)
+
+    const a0 = vec[p0 * 2 + 0];
+    const a1 = vec[p0 * 2 + 1];
+    const b0 = vec[p1 * 2 + 0];
+    const b1 = vec[p1 * 2 + 1];
+
+    const ss_local = (a0 * a0 + a1 * a1) + (b0 * b0 + b1 * b1);
+    const inv_rms: f32 = 1.0 / @sqrt(warpSumF32(ss_local) * (1.0 / 128.0) + 1e-6);
+
+    const qa0 = a0 * inv_rms * bf16ToF32(nw[p0 * 2 + 0]);
+    const qa1 = a1 * inv_rms * bf16ToF32(nw[p0 * 2 + 1]);
+    const qb0 = b0 * inv_rms * bf16ToF32(nw[p1 * 2 + 0]);
+    const qb1 = b1 * inv_rms * bf16ToF32(nw[p1 * 2 + 1]);
+
+    const cs = rope_cs + @as(usize, tok) * 128;
+    const c0 = cs[p0 * 2 + 0];
+    const s0 = cs[p0 * 2 + 1];
+    const c1 = cs[p1 * 2 + 0];
+    const s1 = cs[p1 * 2 + 1];
+
+    vec[p0 * 2 + 0] = @mulAdd(f32, c0, qa0, -s0 * qa1);
+    vec[p0 * 2 + 1] = @mulAdd(f32, s0, qa0, c0 * qa1);
+    vec[p1 * 2 + 0] = @mulAdd(f32, c1, qb0, -s1 * qb1);
+    vec[p1 * 2 + 1] = @mulAdd(f32, s1, qb0, c1 * qb1);
+}
+
+/// BF16 Tensor Core GEMM (`HMMA.16816`): `out[n_rows, m_cols] = act(x[n_rows, k_dim] @ w[m_cols, k_dim]^T)`.
+/// `x`: f32 `[n_rows, k_dim]`; `w`: raw Safetensors BF16 `[m_cols, k_dim]` (as `u32` pairs, `k_dim` multiple of 16);
+/// `act`: `0 = none`, `1 = SiLU`, `2 = GELU(tanh)`.
+/// Grid: (ceil(m_cols / 64), ceil(n_rows / 64), 1), Block: (128, 1, 1).
+export fn ditBf16Gemm(
+    x: [*]const f32,
+    w: [*]const u32,
+    out: [*]f32,
+    n_rows: u32,
+    m_cols: u32,
+    k_dim: u32,
+    act: u32,
+) callconv(.kernel) void {
+    const cta_n: u32 = @workGroupId(0) * vae_bn;
+    const cta_m: u32 = @workGroupId(1) * vae_bm;
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp >> 1) * 32;
+    const warp_n: u32 = (warp & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const k_u32: u32 = k_dim >> 1;
+    var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
+
+    var ku: u32 = 0;
+    while (ku < k_u32) : (ku += 8) {
+        var idx: u32 = tid;
+        while (idx < vae_bm * 8) : (idx += 128) {
+            const r = idx >> 3;
+            const cu = idx & 7;
+            const gr = cta_m + r;
+            var pa: u32 = 0;
+            if (gr < n_rows) {
+                const kc0 = (ku + cu) * 2;
+                const base = @as(usize, gr) * k_dim;
+                pa = f32x2ToBf16x2(x[base + kc0], x[base + kc0 + 1]);
+            }
+            vae_sa[r * vae_stride_u32 + cu] = pa;
+
+            const wn = cta_n + r;
+            vae_sb[r * vae_stride_u32 + cu] = if (wn < m_cols) w[@as(usize, wn) * k_u32 + ku + cu] else 0;
+        }
+        barSync();
+
+        const col0: u32 = tid4;
+        const col1: u32 = tid4 + 4;
+        var a_frag: [2][4]u32 = undefined;
+        inline for (0..2) |mi| {
+            const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
+            const r1 = r0 + 8;
+            a_frag[mi][0] = vae_sa[r0 * vae_stride_u32 + col0];
+            a_frag[mi][1] = vae_sa[r1 * vae_stride_u32 + col0];
+            a_frag[mi][2] = vae_sa[r0 * vae_stride_u32 + col1];
+            a_frag[mi][3] = vae_sa[r1 * vae_stride_u32 + col1];
+        }
+
+        inline for (0..4) |ni| {
+            const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
+            const b0 = vae_sb[n0 * vae_stride_u32 + col0];
+            const b1 = vae_sb[n0 * vae_stride_u32 + col1];
+            inline for (0..2) |mi| {
+                hmma16816Bf16Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
+            }
+        }
+        barSync();
+    }
+
+    inline for (0..2) |mi| {
+        const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
+        const r1 = r0 + 8;
+        inline for (0..4) |ni| {
+            const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const c1 = c0 + 1;
+            if (r0 < n_rows) {
+                const row_off = @as(usize, r0) * m_cols;
+                if (c0 < m_cols) out[row_off + c0] = applyAct(acc[mi][ni][0], act);
+                if (c1 < m_cols) out[row_off + c1] = applyAct(acc[mi][ni][1], act);
+            }
+            if (r1 < n_rows) {
+                const row_off = @as(usize, r1) * m_cols;
+                if (c0 < m_cols) out[row_off + c0] = applyAct(acc[mi][ni][2], act);
+                if (c1 < m_cols) out[row_off + c1] = applyAct(acc[mi][ni][3], act);
+            }
+        }
+    }
+}
+
+/// Zero-centered `RMSNorm(x, w_bf16 + 1.0, 1e-6)` (`txt_in.text_norm`).
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1).
+export fn ditZeroCenteredRmsNorm(
+    x: [*]const f32,
+    w_bf16: [*]const u16,
+    out: [*]f32,
+    dim: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const src = x + @as(usize, row) * dim;
+    const dst = out + @as(usize, row) * dim;
+
+    var ss: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < dim) : (c += 256) {
+        const v = src[c];
+        ss = @mulAdd(f32, v, v, ss);
+    }
+    const ws = warpSumF32(ss);
+    if (lane == 0) convrot_smem_max[warp] = ws;
+    barSync();
+    const total = ((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]));
+    const inv_rms: f32 = 1.0 / @sqrt(total / @as(f32, @floatFromInt(dim)) + 1e-6);
+
+    c = tid;
+    while (c < dim) : (c += 256) {
+        dst[c] = src[c] * inv_rms * (bf16ToF32(w_bf16[c]) + 1.0);
+    }
+}
+
+/// Final `LastLayer`: `LayerNorm(x, 1e-6) * (1.0 + scale[c])`.
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1).
+export fn ditLastLayerNorm(
+    x: [*]const f32,
+    scale: [*]const f32,
+    out: [*]f32,
+    dim: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const src = x + @as(usize, row) * dim;
+    const dst = out + @as(usize, row) * dim;
+    const inv_d: f32 = 1.0 / @as(f32, @floatFromInt(dim));
+
+    var s: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < dim) : (c += 256) s += src[c];
+    const ws = warpSumF32(s);
+    if (lane == 0) convrot_smem_max[warp] = ws;
+    barSync();
+    const mean = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]))) * inv_d;
+    barSync();
+
+    var vs: f32 = 0.0;
+    c = tid;
+    while (c < dim) : (c += 256) {
+        const d = src[c] - mean;
+        vs = @mulAdd(f32, d, d, vs);
+    }
+    const wvs = warpSumF32(vs);
+    if (lane == 0) convrot_smem_max[warp] = wvs;
+    barSync();
+    const var_val = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]))) * inv_d;
+    const inv_std: f32 = 1.0 / @sqrt(var_val + 1e-6);
+
+    c = tid;
+    while (c < dim) : (c += 256) {
+        dst[c] = (src[c] - mean) * inv_std * (1.0 + scale[c]);
+    }
+}
+
+/// Convert `n_elems` between F32 and BF16 (`to_bf16 == 1`: `f32 -> bf16`, `0`: `bf16 -> f32`) for Prefix KV Cache.
+/// Grid: (ceil(n_elems / 256), 1, 1), Block: (256, 1, 1).
+export fn ditCastBf16(
+    f32_ptr: [*]f32,
+    bf16_ptr: [*]u16,
+    n_elems: u32,
+    to_bf16: u32,
+) callconv(.kernel) void {
+    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    if (idx >= n_elems) return;
+    if (to_bf16 != 0) {
+        bf16_ptr[idx] = f32ToBf16(f32_ptr[idx]);
+    } else {
+        f32_ptr[idx] = bf16ToF32(bf16_ptr[idx]);
     }
 }

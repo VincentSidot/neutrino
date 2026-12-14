@@ -16,6 +16,10 @@ const cuda = @import("cuda");
 pub const vae = @import("vae.zig");
 /// See `vae.QwenImage21Vae`.
 pub const QwenImage21Vae = vae.QwenImage21Vae;
+/// Ephemeral `Qwen-Image-2.1` 32L Single-Stream DiT (`0 MiB` at rest, Prefix KV Cache).
+pub const qwen_image21 = @import("qwen_image21.zig");
+/// See `qwen_image21.QwenImage21Dit`.
+pub const QwenImage21Dit = qwen_image21.QwenImage21Dit;
 
 const DevicePtr = cuda.DevicePtr;
 
@@ -38,6 +42,13 @@ pub const KernelFns = struct {
     vae_dup_up_add: cuda.Function,
     vae_avg_down_add: cuda.Function,
     vae_mid_attn: cuda.Function,
+    dit_mod_ln_convrot: cuda.Function,
+    dit_swiglu_convrot: cuda.Function,
+    dit_rms_rope_3d: cuda.Function,
+    dit_bf16_gemm: cuda.Function,
+    dit_zc_rms_norm: cuda.Function,
+    dit_last_ln: cuda.Function,
+    dit_cast_bf16: cuda.Function,
 
     /// Load compiled `image_gen` NVPTX/CUBIN module (0 MiB weight VRAM).
     pub fn load(kernel_image: [:0]const u8) cuda.Error!KernelFns {
@@ -59,6 +70,13 @@ pub const KernelFns = struct {
             .vae_dup_up_add = try module.function("vaeDupUpShortcutAdd"),
             .vae_avg_down_add = try module.function("vaeAvgDownShortcutAdd"),
             .vae_mid_attn = try module.function("vaeMidAttn1Head"),
+            .dit_mod_ln_convrot = try module.function("ditModLnConvrot256QuantI8"),
+            .dit_swiglu_convrot = try module.function("ditSwigluConvrot256QuantI8"),
+            .dit_rms_rope_3d = try module.function("ditRmsNormRope3d"),
+            .dit_bf16_gemm = try module.function("ditBf16Gemm"),
+            .dit_zc_rms_norm = try module.function("ditZeroCenteredRmsNorm"),
+            .dit_last_ln = try module.function("ditLastLayerNorm"),
+            .dit_cast_bf16 = try module.function("ditCastBf16"),
         };
     }
 

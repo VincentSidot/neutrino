@@ -23,6 +23,9 @@ pub const Error = error{
     UnknownToken,
     InvalidRole,
     UnsupportedTools,
+    OpenFailed,
+    ReadFailed,
+    InvalidJson,
 };
 
 /// Reasoning effort mode recognized by the Qwen4 chat template.
@@ -354,6 +357,197 @@ pub const Tokenizer = struct {
             .has_reasoning_preamble = has_reasoning_preamble,
             .max_token_bytes = max_token_bytes,
         };
+    }
+
+    /// Loads a HuggingFace GPT-2 byte-level BPE tokenizer from a directory containing
+    /// `vocab.json`, `merges.txt`, and optionally `tokenizer_config.json` (e.g. Qwen2.5 / Qwen3-VL).
+    pub fn fromHfDir(gpa: Allocator, io: std.Io, dir_path: []const u8) Error!Tokenizer {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        const vocab_path = try gpa.print("{s}/vocab.json", .{dir_path});
+        defer gpa.free(vocab_path);
+        const merges_path = try gpa.print("{s}/merges.txt", .{dir_path});
+        defer gpa.free(merges_path);
+        const cfg_path = try gpa.print("{s}/tokenizer_config.json", .{dir_path});
+        defer gpa.free(cfg_path);
+
+        const vocab_bytes = try readFileAllAlloc(gpa, io, vocab_path);
+        defer gpa.free(vocab_bytes);
+        const merges_bytes = try readFileAllAlloc(gpa, io, merges_path);
+        defer gpa.free(merges_bytes);
+        const cfg_bytes: ?[]u8 = readFileAllAlloc(gpa, io, cfg_path) catch |err| switch (err) {
+            error.OpenFailed => null,
+            else => return err,
+        };
+        defer if (cfg_bytes) |cb| gpa.free(cb);
+
+        const parsed_vocab = std.json.parseFromSlice(std.json.Value, gpa, vocab_bytes, .{}) catch return error.InvalidJson;
+        defer parsed_vocab.deinit();
+        const vocab_obj = switch (parsed_vocab.value) {
+            .object => |o| o,
+            else => return error.InvalidJson,
+        };
+
+        var parsed_cfg: ?std.json.Parsed(std.json.Value) = null;
+        defer if (parsed_cfg) |*pc| pc.deinit();
+        if (cfg_bytes) |cb| {
+            parsed_cfg = std.json.parseFromSlice(std.json.Value, gpa, cb, .{}) catch return error.InvalidJson;
+        }
+
+        // Determine max token ID across vocab.json and added_tokens_decoder.
+        var max_id: usize = 0;
+        var vit = vocab_obj.iterator();
+        while (vit.next()) |e| {
+            const id_i = switch (e.value_ptr.*) {
+                .integer => |n| n,
+                else => return error.InvalidJson,
+            };
+            if (id_i < 0) return error.InvalidJson;
+            const id: usize = @intCast(id_i);
+            if (id > max_id) max_id = id;
+        }
+        if (parsed_cfg) |pc| {
+            if (pc.value == .object) {
+                if (pc.value.object.get("added_tokens_decoder")) |atd| {
+                    if (atd == .object) {
+                        var ait = atd.object.iterator();
+                        while (ait.next()) |e| {
+                            const id = std.fmt.parseInt(usize, e.key_ptr.*, 10) catch continue;
+                            if (id > max_id) max_id = id;
+                        }
+                    }
+                }
+            }
+        }
+
+        const n_vocab = max_id + 1;
+        const vocab = try a.alloc([]const u8, n_vocab);
+        @memset(vocab, "");
+        var bpe_to_id: std.StringHashMapUnmanaged(u32) = .{};
+        try bpe_to_id.ensureTotalCapacity(a, @intCast(n_vocab));
+
+        var max_token_bytes: u32 = 1;
+        var vit2 = vocab_obj.iterator();
+        while (vit2.next()) |e| {
+            const id: u32 = @intCast(e.value_ptr.*.integer);
+            const owned_bpe = try a.dupe(u8, e.key_ptr.*);
+            try bpe_to_id.put(a, owned_bpe, id);
+            vocab[id] = try decodeGpt2Bytes(a, owned_bpe);
+            if (vocab[id].len > max_token_bytes) {
+                max_token_bytes = @intCast(@min(vocab[id].len, std.math.maxInt(u32)));
+            }
+        }
+
+        var specials_list: std.ArrayList(SpecialToken) = .empty;
+        var im_start_id: ?u32 = null;
+        var im_end_id: ?u32 = null;
+        var think_start_id: ?u32 = null;
+        var think_end_id: ?u32 = null;
+        var tool_call_start_id: ?u32 = null;
+        var tool_call_end_id: ?u32 = null;
+        var vision_start_id: ?u32 = null;
+        var vision_end_id: ?u32 = null;
+        var image_pad_id: ?u32 = null;
+        var endoftext_id: ?u32 = null;
+
+        if (parsed_cfg) |pc| {
+            if (pc.value == .object) {
+                if (pc.value.object.get("added_tokens_decoder")) |atd| {
+                    if (atd == .object) {
+                        var ait = atd.object.iterator();
+                        while (ait.next()) |e| {
+                            const id = std.fmt.parseInt(u32, e.key_ptr.*, 10) catch continue;
+                            if (e.value_ptr.* != .object) continue;
+                            const content_val = e.value_ptr.object.get("content") orelse continue;
+                            if (content_val != .string) continue;
+                            const owned = try a.dupe(u8, content_val.string);
+                            vocab[id] = owned;
+                            try bpe_to_id.put(a, owned, id);
+                            try specials_list.append(a, .{ .text = owned, .id = id });
+                            if (std.mem.eql(u8, owned, "<|im_start|>")) im_start_id = id;
+                            if (std.mem.eql(u8, owned, "<|im_end|>")) im_end_id = id;
+                            if (std.mem.eql(u8, owned, "<think>")) think_start_id = id;
+                            if (std.mem.eql(u8, owned, "</think>")) think_end_id = id;
+                            if (std.mem.eql(u8, owned, "<tool_call>")) tool_call_start_id = id;
+                            if (std.mem.eql(u8, owned, "</tool_call>")) tool_call_end_id = id;
+                            if (std.mem.eql(u8, owned, "<|vision_start|>")) vision_start_id = id;
+                            if (std.mem.eql(u8, owned, "<|vision_end|>")) vision_end_id = id;
+                            if (std.mem.eql(u8, owned, "<|image_pad|>")) image_pad_id = id;
+                            if (std.mem.eql(u8, owned, "<|endoftext|>")) endoftext_id = id;
+                            if (owned.len > max_token_bytes) {
+                                max_token_bytes = @intCast(@min(owned.len, std.math.maxInt(u32)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std.sort.heap(SpecialToken, specials_list.items, {}, struct {
+            fn lessThan(_: void, lhs: SpecialToken, rhs: SpecialToken) bool {
+                return lhs.text.len > rhs.text.len;
+            }
+        }.lessThan);
+
+        // Parse merges.txt (skip header line starting with `#`).
+        var merge_ranks: std.StringHashMapUnmanaged(u32) = .{};
+        var line_count: u32 = 0;
+        var cit = std.mem.splitScalar(u8, merges_bytes, '\n');
+        while (cit.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            line_count += 1;
+        }
+        try merge_ranks.ensureTotalCapacity(a, line_count);
+        var rank: u32 = 0;
+        var mit = std.mem.splitScalar(u8, merges_bytes, '\n');
+        while (mit.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            const owned = try a.dupe(u8, line);
+            merge_ranks.putAssumeCapacity(owned, rank);
+            rank += 1;
+        }
+
+        const eos_id = im_end_id orelse (endoftext_id orelse 0);
+        const pad_id = endoftext_id orelse eos_id;
+        return .{
+            .arena = arena,
+            .vocab = vocab,
+            .bpe_to_id = bpe_to_id,
+            .merge_ranks = merge_ranks,
+            .specials = specials_list.items,
+            .eos_id = eos_id,
+            .pad_id = pad_id,
+            .bos_id = null,
+            .add_bos = false,
+            .im_start_id = im_start_id,
+            .im_end_id = im_end_id,
+            .think_start_id = think_start_id,
+            .think_end_id = think_end_id,
+            .tool_call_start_id = tool_call_start_id,
+            .tool_call_end_id = tool_call_end_id,
+            .vision_start_id = vision_start_id,
+            .vision_end_id = vision_end_id,
+            .image_pad_id = image_pad_id,
+            .endoftext_id = endoftext_id,
+            .chat_format = .chatml,
+            .has_reasoning_preamble = false,
+            .max_token_bytes = max_token_bytes,
+        };
+    }
+
+    fn readFileAllAlloc(gpa: Allocator, io: std.Io, path: []const u8) Error![]u8 {
+        const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.OpenFailed;
+        defer file.close(io);
+        const len: usize = @intCast(file.length(io) catch return error.ReadFailed);
+        const buf = try gpa.alloc(u8, len);
+        errdefer gpa.free(buf);
+        const got = file.readPositionalAll(io, buf, 0) catch return error.ReadFailed;
+        if (got != len) return error.ReadFailed;
+        return buf;
     }
 
     /// Releases all tokenizer memory.
@@ -1525,4 +1719,29 @@ test "O(n log n) BPE leftmost-first merges and 64 KiB single-chunk run (#52)" {
     // 3. Early byte-length context check.
     try std.testing.expect(tok.exceedsMaxContextBytes(4096, 1024));
     try std.testing.expect(!tok.exceedsMaxContextBytes(4095, 1024));
+}
+
+test "fromHfDir matches ComfyUI Qwen2.5 tokenizer bit-for-bit when present" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/home/vsidot/probe/ComfyUI/comfy/text_encoders/qwen25_tokenizer";
+    var tok = Tokenizer.fromHfDir(gpa, io, dir) catch |err| switch (err) {
+        error.OpenFailed => return,
+        else => return err,
+    };
+    defer tok.deinit();
+
+    const text =
+        "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n" ++
+        "<|im_start|>user\na cute red panda astronaut floating in space, cinematic lighting<|im_end|>\n" ++
+        "<|im_start|>assistant\n";
+    const ids = try tok.encode(gpa, text, true);
+    defer gpa.free(ids);
+
+    const expected = [_]u32{
+        151644, 8948,   198,  1092,   30782, 408,   323,    23643, 279,    3897,  9934,
+        13,     151645, 198,  151644, 872,   198,   64,     18838, 2518,   88222, 46633,
+        19057,  304,    3550, 11,     64665, 17716, 151645, 198,   151644, 77091, 198,
+    };
+    try std.testing.expectEqualSlices(u32, &expected, ids);
 }

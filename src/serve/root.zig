@@ -19,6 +19,8 @@ pub const elastic_moe = @import("elastic_moe.zig");
 pub const vram_arbiter = @import("vram_arbiter.zig");
 /// OpenAI-compatible `/v1/audio/*` HTTP handlers (`#72`).
 pub const audio_http = @import("audio_http.zig");
+/// OpenAI-compatible `/v1/images/*` HTTP handlers (`#83`).
+pub const image_http = @import("image_http.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
 pub const scheduler = @import("scheduler.zig");
 /// Stateful Qwen4-35B-A3B + native MTP (`blk.40`) streaming session.
@@ -45,6 +47,7 @@ test {
     _ = elastic_moe;
     _ = vram_arbiter;
     _ = audio_http;
+    _ = image_http;
     _ = scheduler;
     _ = session;
     _ = tool_call;

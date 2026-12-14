@@ -406,6 +406,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cuda", .module = cuda_mod },
             .{ .name = "weights", .module = weights_mod },
+            .{ .name = "tokenizer", .module = tokenizer_mod },
+            .{ .name = "vision", .module = vision_mod },
         },
     });
     const audio_mod = b.createModule(.{
@@ -428,6 +430,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "tokenizer", .module = tokenizer_mod },
             .{ .name = "vision", .module = vision_mod },
+            .{ .name = "image_gen", .module = image_gen_mod },
             .{ .name = "audio", .module = audio_mod },
             .{ .name = "quant", .module = quant.module(b, &cache) },
             .{ .name = "runtime", .module = runtime.module(b, &cache) },
@@ -892,11 +895,13 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tokenizer", .module = tokenizer_mod },
                 .{ .name = "weights", .module = weights_mod },
                 .{ .name = "vision", .module = vision_mod },
+                .{ .name = "image_gen", .module = image_gen_mod },
                 .{ .name = "audio", .module = audio_mod },
             },
         });
         serve_exe_mod.addOptions("serve_options", serve_options);
         serve_exe_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
+        serve_exe_mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = image_gen_image });
         if (audio_artifacts.stt_image) |stt_img| {
             serve_exe_mod.addAnonymousImport("stt_kernel_image", .{ .root_source_file = stt_img });
         }

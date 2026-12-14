@@ -10,6 +10,7 @@ const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const audio_http = @import("audio_http.zig");
+const image_http = @import("image_http.zig");
 const page_cache = @import("page_cache.zig");
 const metrics = @import("metrics.zig");
 
@@ -41,6 +42,8 @@ pub const Config = struct {
     read_timeout_sec: u32 = 30,
     /// Optional runtime STT/TTS audio handler context (`#72`).
     audio_ctx: audio_http.AudioContext = .{},
+    /// Optional runtime ephemeral image generation handler context (`#83`).
+    image_ctx: image_http.ImageContext = .{},
 };
 
 /// Live server telemetry returned by `GET /health`.
@@ -238,6 +241,7 @@ pub const MultiClientHub = struct {
 
     /// Creates a new `MultiClientHub` bound to `sched` and `config`.
     pub fn init(gpa: Allocator, io: std.Io, sched: *scheduler.ContinuousScheduler, config: Config) MultiClientHub {
+        sched.bindArbiterElastic();
         const ps = sched.poolStats();
         const es = sched.elasticStats();
         return .{
@@ -438,7 +442,7 @@ pub const MultiClientHub = struct {
             return;
         }
 
-        if (card_used_mib < low_water_mib and es.allocated_slabs < es.max_slabs) {
+        if (self.sched.auxTelemetry().total_aux_vram_mib == 0 and card_used_mib < low_water_mib and es.allocated_slabs < es.max_slabs) {
             const now = std.Io.Timestamp.now(self.io, .awake);
             if (self.low_water_since) |since| {
                 const elapsed_ms: u64 = @intCast(@divTrunc(@max(@as(i96, 0), since.untilNow(self.io, .awake).toNanoseconds()), std.time.ns_per_ms));

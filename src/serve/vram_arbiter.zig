@@ -21,9 +21,10 @@ pub const AuxKind = enum(u8) {
     vision = 0,
     stt = 1,
     tts = 2,
+    image_gen = 3,
 
     /// Number of auxiliary engine slots tracked by `VramArbiter`.
-    pub const count: usize = 3;
+    pub const count: usize = 4;
 
     /// Stable lowercase JSON/telemetry name.
     pub fn asStr(self: AuxKind) []const u8 {
@@ -31,6 +32,7 @@ pub const AuxKind = enum(u8) {
             .vision => "vision",
             .stt => "stt",
             .tts => "tts",
+            .image_gen => "image_gen",
         };
     }
 };
@@ -105,6 +107,7 @@ pub const Snapshot = struct {
     vision: SlotTelemetry = .{},
     stt: SlotTelemetry = .{},
     tts: SlotTelemetry = .{},
+    image_gen: SlotTelemetry = .{},
     total_aux_vram_mib: u64 = 0,
     total_aux_pinned_mib: u64 = 0,
 };
@@ -337,6 +340,7 @@ pub const VramArbiter = struct {
             .vision = out_slots[@backingInt(AuxKind.vision)],
             .stt = out_slots[@backingInt(AuxKind.stt)],
             .tts = out_slots[@backingInt(AuxKind.tts)],
+            .image_gen = out_slots[@backingInt(AuxKind.image_gen)],
             .total_aux_vram_mib = total_vram >> 20,
             .total_aux_pinned_mib = total_pinned >> 20,
         };

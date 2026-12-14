@@ -24,6 +24,14 @@ pub const QwenImage21Dit = qwen_image21.QwenImage21Dit;
 pub const qwen3vl = @import("qwen3vl.zig");
 /// See `qwen3vl.Qwen3VlEncoder`.
 pub const Qwen3VlEncoder = qwen3vl.Qwen3VlEncoder;
+/// Minimal pure-Zig PNG encoder (`RGB` and `RGBA`, zero external dependencies).
+pub const png = @import("png.zig");
+/// High-level ephemeral T2I + multi-ref Edit pipeline (`ImageGenBackend`, `QwenImage21Pipeline`).
+pub const pipeline = @import("pipeline.zig");
+/// See `pipeline.ImageGenBackend`.
+pub const ImageGenBackend = pipeline.ImageGenBackend;
+/// See `pipeline.QwenImage21Pipeline`.
+pub const QwenImage21Pipeline = pipeline.QwenImage21Pipeline;
 
 const DevicePtr = cuda.DevicePtr;
 
@@ -323,4 +331,10 @@ test "convrot256 is exact self-inverse orthogonal and spreads outliers" {
     for (0..convrot_group_size) |i| {
         try std.testing.expectApproxEqAbs(x[i], x_rot[i], 1e-4);
     }
+}
+
+test {
+    _ = png;
+    _ = qwen_image21;
+    _ = pipeline;
 }

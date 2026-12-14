@@ -1,0 +1,404 @@
+//! High-level ephemeral image generation & multi-ref editing pipeline (`#83` Lot 5).
+//!
+//! Provides a model-agnostic `ImageGenBackend` interface (currently implemented
+//! by `QwenImage21Pipeline`, designed to also host `Ideogram46Pipeline`) with:
+//! - **0 MiB VRAM at rest**: every stage (VAE encode, Qwen3-VL 8B text encoder,
+//!   DiT denoising, VAE decode) loads, runs, and frees 100% of VRAM sequentially.
+//! - **Arbitration hooks (`VramHooks`)**: lets `src/serve/vram_arbiter.zig`
+//!   borrow/restore `ElasticExpertPool` slabs without introducing any dependency
+//!   from `src/image_gen` onto `src/serve`.
+//! - **Native BPE tokenization + pure-Zig PNG encoding + `vision.image` decoding**.
+
+const std = @import("std");
+const cuda = @import("cuda");
+const tokenizer = @import("tokenizer");
+const vision = @import("vision");
+const root = @import("root.zig");
+const png = @import("png.zig");
+const vae_mod = @import("vae.zig");
+const dit_mod = @import("qwen_image21.zig");
+const te_mod = @import("qwen3vl.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Optional VRAM arbitration hooks (wired by `src/serve/main.zig` to `VramArbiter`).
+pub const VramHooks = struct {
+    ctx: *anyopaque,
+    /// Acquire `need_bytes` of ephemeral VRAM (e.g. shrink elastic MoE slabs).
+    /// Returns `false` if the request cannot fit under the card VRAM ceiling.
+    acquire: *const fn (ctx: *anyopaque, need_bytes: u64) bool,
+    /// Release the ephemeral VRAM lease (allowing elastic MoE slabs to regrow).
+    release: *const fn (ctx: *anyopaque) void,
+};
+
+/// Request parameters for text-to-image generation or multi-reference image editing.
+pub const GenerateRequest = struct {
+    prompt: []const u8,
+    width: u32 = 1024,
+    height: u32 = 1024,
+    steps: u32 = 6,
+    shift: f32 = 0.69,
+    seed: ?u64 = null,
+    /// Emit 4-channel RGBA PNG (`true`) or standard 3-channel RGB PNG (`false`).
+    rgba: bool = false,
+    /// Optional encoded reference images (PNG/JPEG/BMP/PPM bytes) for editing.
+    ref_images: []const []const u8 = &.{},
+};
+
+/// Result returned by `ImageGenBackend.generate`.
+pub const GenerateResult = struct {
+    png_bytes: []u8,
+    width: u32,
+    height: u32,
+    seed: u64,
+    te_ms: f64,
+    dit_ms: f64,
+    vae_ms: f64,
+
+    /// Free owned PNG bytes.
+    pub fn deinit(self: *GenerateResult, gpa: Allocator) void {
+        gpa.free(self.png_bytes);
+        self.* = undefined;
+    }
+};
+
+/// Errors returned by `ImageGenBackend`.
+pub const Error = error{
+    InvalidDimensions,
+    InvalidPrompt,
+    VramLimitExceeded,
+    OutOfMemory,
+} || dit_mod.Error || te_mod.Error || vae_mod.Error || tokenizer.Error || vision.image.Error;
+
+/// Model-agnostic ephemeral image generation handle (used by `src/serve/image_http.zig`).
+pub const ImageGenBackend = struct {
+    ctx: *anyopaque,
+    model_name: []const u8,
+    generateFn: *const fn (ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult,
+
+    /// Run one ephemeral generation or multi-ref edit and return PNG bytes.
+    pub fn generate(self: ImageGenBackend, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
+        return self.generateFn(self.ctx, gpa, io, req);
+    }
+};
+
+/// File paths and runtime limits for `QwenImage21Pipeline`.
+pub const QwenImage21Config = struct {
+    dit_path: []const u8,
+    te_path: []const u8,
+    vae_path: []const u8,
+    tokenizer_dir: []const u8,
+    model_name: []const u8 = "qwen-image-2.1-turbo",
+    vram_ceiling_bytes: u64 = dit_mod.default_vram_ceiling_bytes,
+    vram_hooks: ?VramHooks = null,
+};
+
+const system_prefix = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n";
+const assistant_suffix = "<|im_end|>\n<|im_start|>assistant\n";
+
+/// Ephemeral `Qwen-Image-2.1` T2I + multi-ref Edit pipeline (`0 MiB` VRAM at rest).
+pub const QwenImage21Pipeline = struct {
+    fns: root.KernelFns,
+    tok: tokenizer.Tokenizer,
+    te: te_mod.Qwen3VlEncoder,
+    dit: dit_mod.QwenImage21Dit,
+    vae: vae_mod.QwenImage21Vae,
+    model_name: []const u8,
+    cuda_ctx: ?cuda.Context = null,
+    vram_hooks: ?VramHooks = null,
+    mu: std.Io.Mutex = .init,
+
+    /// Load kernel module, HF BPE tokenizer, and parse all 3 Safetensors headers (`0 MiB` weight VRAM).
+    pub fn open(gpa: Allocator, io: std.Io, kernel_image: [:0]const u8, cfg: QwenImage21Config) Error!QwenImage21Pipeline {
+        const cuda_ctx = cuda.Context.current() catch null;
+        var fns = try root.KernelFns.load(kernel_image);
+        errdefer fns.unload();
+
+        var tok = try tokenizer.Tokenizer.fromHfDir(gpa, io, cfg.tokenizer_dir);
+        errdefer tok.deinit();
+
+        var te = try te_mod.Qwen3VlEncoder.open(gpa, io, cfg.te_path);
+        errdefer te.deinit(gpa);
+        te.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+
+        var dit = try dit_mod.QwenImage21Dit.open(gpa, io, cfg.dit_path);
+        errdefer dit.deinit(gpa);
+        dit.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+
+        var vae = try vae_mod.QwenImage21Vae.open(gpa, io, cfg.vae_path);
+        errdefer vae.deinit(gpa);
+        vae.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+
+        return .{
+            .fns = fns,
+            .tok = tok,
+            .te = te,
+            .dit = dit,
+            .vae = vae,
+            .model_name = cfg.model_name,
+            .cuda_ctx = cuda_ctx,
+            .vram_hooks = cfg.vram_hooks,
+        };
+    }
+
+    /// Release all CPU resources and the CUDA kernel module.
+    pub fn deinit(self: *QwenImage21Pipeline, gpa: Allocator) void {
+        self.vae.deinit(gpa);
+        self.dit.deinit(gpa);
+        self.te.deinit(gpa);
+        self.tok.deinit();
+        self.fns.unload();
+        self.* = undefined;
+    }
+
+    /// Return a type-erased `ImageGenBackend` handle for HTTP dispatch.
+    pub fn backend(self: *QwenImage21Pipeline) ImageGenBackend {
+        return .{
+            .ctx = self,
+            .model_name = self.model_name,
+            .generateFn = generateErased,
+        };
+    }
+
+    fn generateErased(ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
+        const self: *QwenImage21Pipeline = @ptrCast(@alignCast(ctx));
+        return self.generate(gpa, io, req);
+    }
+
+    /// Execute one serialized ephemeral T2I or multi-ref Edit request (`0 MiB` VRAM on return).
+    pub fn generate(self: *QwenImage21Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
+        if (req.prompt.len == 0) return error.InvalidPrompt;
+        if (req.width < 64 or req.height < 64 or req.width > 2048 or req.height > 2048) return error.InvalidDimensions;
+        if (req.width % 16 != 0 or req.height % 16 != 0) return error.InvalidDimensions;
+        if (req.steps == 0 or req.steps > 100) return error.InvalidDimensions;
+
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        // Bind the main CUDA context on HTTP worker threads before any arbiter/GPU calls.
+        if (self.cuda_ctx) |c| try c.setCurrent();
+
+        const h_lat: u32 = req.height / 16;
+        const w_lat: u32 = req.width / 16;
+        const seed: u64 = req.seed orelse @as(u64, @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .awake).nanoseconds))));
+
+        // 1. Optional reference images: decode via `vision.image` & encode via ephemeral VAE.
+        var ref_bufs: std.ArrayList([]f32) = .empty;
+        defer {
+            for (ref_bufs.items) |b| gpa.free(b);
+            ref_bufs.deinit(gpa);
+        }
+        var ref_latents: std.ArrayList(dit_mod.RefLatent) = .empty;
+        defer ref_latents.deinit(gpa);
+
+        var vae_ms: f64 = 0.0;
+        if (req.ref_images.len > 0) {
+            const t_enc0 = std.Io.Timestamp.now(io, .awake);
+            try self.acquireVram(4 * 1024 * 1024 * 1024);
+            defer self.releaseVram();
+            for (req.ref_images) |img_bytes| {
+                var rgb = try vision.image.decode(gpa, img_bytes);
+                defer rgb.deinit(gpa);
+                const rh: u32 = @max((rgb.height / 16) * 16, 16);
+                const rw: u32 = @max((rgb.width / 16) * 16, 16);
+                const rgba_in = try rgbToRgbaF32Crop(gpa, rgb, rw, rh);
+                defer gpa.free(rgba_in);
+
+                const z = try self.vae.encode(gpa, io, &self.fns, rgba_in, rh, rw, null);
+                errdefer gpa.free(z);
+                // Normalize latent: (z - mean) / std
+                const n_rpix: usize = @as(usize, rh / 16) * (rw / 16);
+                for (0..n_rpix) |p| {
+                    for (0..64) |c| {
+                        z[p * 64 + c] = (z[p * 64 + c] - vae_mod.latents_mean[c]) / vae_mod.latents_std[c];
+                    }
+                }
+                try ref_bufs.append(gpa, z);
+                try ref_latents.append(gpa, .{ .data = z, .h_lat = rh / 16, .w_lat = rw / 16 });
+            }
+            const t_enc1 = std.Io.Timestamp.now(io, .awake);
+            vae_ms += @as(f64, @floatFromInt(t_enc0.durationTo(t_enc1).nanoseconds)) / 1e6;
+        }
+
+        // 2. Tokenize prompt with QwenImage21 ChatML template (recording exact image_slots after `<imageN>`).
+        var tok_res = try tokenizeQwenImage21Prompt(gpa, &self.tok, req.prompt, req.ref_images.len);
+        defer tok_res.deinit(gpa);
+
+        // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB).
+        const t_te0 = std.Io.Timestamp.now(io, .awake);
+        var cond = blk: {
+            try self.acquireVram(7600 * 1024 * 1024);
+            defer self.releaseVram();
+            break :blk try self.te.encodeTokens(gpa, io, &self.fns, tok_res.ids, .{ .crop_system_turn = true }, null);
+        };
+        defer cond.deinit(gpa);
+        const t_te1 = std.Io.Timestamp.now(io, .awake);
+        const te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
+
+        // 4. Ephemeral Qwen-Image-2.1 32L DiT denoising (~8-10 GiB -> 0 MiB).
+        const noise = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * 64);
+        defer gpa.free(noise);
+        fillGaussian(noise, seed);
+
+        const t_dit0 = std.Io.Timestamp.now(io, .awake);
+        const lat_norm = blk: {
+            const est_dit_vram: u64 = if (ref_latents.items.len > 0) 11 * 1024 * 1024 * 1024 else 8500 * 1024 * 1024;
+            try self.acquireVram(est_dit_vram);
+            defer self.releaseVram();
+            var sess = try self.dit.loadSession(io, &self.fns);
+            defer sess.deinit();
+            break :blk try sess.sample(
+                gpa,
+                noise,
+                h_lat,
+                w_lat,
+                cond.hidden,
+                cond.n_tokens,
+                ref_latents.items,
+                tok_res.image_slots,
+                .{ .steps = req.steps, .shift = req.shift, .use_prefix_cache = true },
+                null,
+            );
+        };
+        defer gpa.free(lat_norm);
+        const t_dit1 = std.Io.Timestamp.now(io, .awake);
+        const dit_ms = @as(f64, @floatFromInt(t_dit0.durationTo(t_dit1).nanoseconds)) / 1e6;
+
+        // Unnormalize latent: z * latents_std + latents_mean
+        for (0..@as(usize, h_lat) * w_lat) |pix| {
+            const base = pix * 64;
+            for (0..64) |c| {
+                lat_norm[base + c] = lat_norm[base + c] * vae_mod.latents_std[c] + vae_mod.latents_mean[c];
+            }
+        }
+
+        // 5. Ephemeral Qwen-Image-2.1 RGBA VAE decode (~4.5 GiB -> 0 MiB) + pure-Zig PNG encode.
+        const t_dec0 = std.Io.Timestamp.now(io, .awake);
+        const rgba = blk: {
+            try self.acquireVram(5 * 1024 * 1024 * 1024);
+            defer self.releaseVram();
+            break :blk try self.vae.decode(gpa, io, &self.fns, lat_norm, h_lat, w_lat, null);
+        };
+        defer gpa.free(rgba);
+        const t_dec1 = std.Io.Timestamp.now(io, .awake);
+        vae_ms += @as(f64, @floatFromInt(t_dec0.durationTo(t_dec1).nanoseconds)) / 1e6;
+
+        const png_bytes = try png.encodeFromRgbaF32(gpa, rgba, req.width, req.height, if (req.rgba) .rgba else .rgb);
+        return .{
+            .png_bytes = png_bytes,
+            .width = req.width,
+            .height = req.height,
+            .seed = seed,
+            .te_ms = te_ms,
+            .dit_ms = dit_ms,
+            .vae_ms = vae_ms,
+        };
+    }
+
+    fn acquireVram(self: *const QwenImage21Pipeline, need_bytes: u64) Error!void {
+        if (self.vram_hooks) |h| {
+            if (!h.acquire(h.ctx, need_bytes)) return error.VramLimitExceeded;
+        }
+    }
+
+    fn releaseVram(self: *const QwenImage21Pipeline) void {
+        if (self.vram_hooks) |h| h.release(h.ctx);
+    }
+};
+
+const PromptTokens = struct {
+    ids: []u32,
+    image_slots: []u32,
+
+    fn deinit(self: *PromptTokens, gpa: Allocator) void {
+        gpa.free(self.ids);
+        gpa.free(self.image_slots);
+        self.* = undefined;
+    }
+};
+
+/// Format and tokenize a `Qwen-Image-2.1` prompt (T2I or multi-ref edit) using `tok`.
+/// User prompt bytes are encoded with `allow_special = false` (anti-injection), while
+/// template headers use `allow_special = true`.
+pub fn tokenizeQwenImage21Prompt(
+    gpa: Allocator,
+    tok: *const tokenizer.Tokenizer,
+    prompt: []const u8,
+    n_refs: usize,
+) tokenizer.Error!PromptTokens {
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(gpa);
+    var slots: std.ArrayList(u32) = .empty;
+    errdefer slots.deinit(gpa);
+
+    const sys_ids = try tok.encode(gpa, system_prefix, true);
+    defer gpa.free(sys_ids);
+    try ids.appendSlice(gpa, sys_ids);
+
+    // Find the 2nd `<|im_start|>` offset so `image_slots` are relative to the post-crop sequence!
+    var drop: usize = 0;
+    var seen: u32 = 0;
+    for (sys_ids, 0..) |tid, i| {
+        if (tid == te_mod.im_start_token_id) {
+            seen += 1;
+            if (seen == 2) {
+                drop = i;
+                break;
+            }
+        }
+    }
+
+    // For multi-ref editing, splice `<image1>`, `<image2>`, ... tags and record exact slot positions.
+    var tag_buf: [32]u8 = undefined;
+    for (0..n_refs) |ri| {
+        const tag = std.mem.print(&tag_buf, "{s}<image{d}>", .{ if (ri > 0) " " else "", ri + 1 }) catch return error.OutOfMemory;
+        const tag_ids = try tok.encode(gpa, tag, false);
+        defer gpa.free(tag_ids);
+        try ids.appendSlice(gpa, tag_ids);
+        try slots.append(gpa, @intCast(ids.items.len - drop));
+    }
+
+    const body_ids = try tok.encode(gpa, prompt, false);
+    defer gpa.free(body_ids);
+    try ids.appendSlice(gpa, body_ids);
+
+    const suf_ids = try tok.encode(gpa, assistant_suffix, true);
+    defer gpa.free(suf_ids);
+    try ids.appendSlice(gpa, suf_ids);
+
+    return .{
+        .ids = try ids.toOwnedSlice(gpa),
+        .image_slots = try slots.toOwnedSlice(gpa),
+    };
+}
+
+fn rgbToRgbaF32Crop(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
+    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * 4);
+    for (0..target_h) |y| {
+        const sy = @min(y, rgb.height - 1);
+        for (0..target_w) |x| {
+            const sx = @min(x, rgb.width - 1);
+            const sp = (sy * rgb.width + sx) * 3;
+            const dp = (y * target_w + x) * 4;
+            out[dp + 0] = (@as(f32, @floatFromInt(rgb.pixels[sp + 0])) / 255.0) * 2.0 - 1.0;
+            out[dp + 1] = (@as(f32, @floatFromInt(rgb.pixels[sp + 1])) / 255.0) * 2.0 - 1.0;
+            out[dp + 2] = (@as(f32, @floatFromInt(rgb.pixels[sp + 2])) / 255.0) * 2.0 - 1.0;
+            out[dp + 3] = 1.0;
+        }
+    }
+    return out;
+}
+
+fn fillGaussian(buf: []f32, seed: u64) void {
+    var rng = std.Random.DefaultPrng.init(seed);
+    const r = rng.random();
+    var i: usize = 0;
+    while (i + 1 < buf.len) : (i += 2) {
+        const rv1 = @max(r.float(f64), 1e-12);
+        const rv2 = r.float(f64);
+        const mag = @sqrt(-2.0 * @log(rv1));
+        const ang = 2.0 * std.math.pi * rv2;
+        buf[i] = @floatCast(mag * @cos(ang));
+        buf[i + 1] = @floatCast(mag * @sin(ang));
+    }
+    if (i < buf.len) buf[i] = 0.0;
+}

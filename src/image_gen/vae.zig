@@ -771,7 +771,7 @@ fn readScalarF32(raw: []const u8, dtype: weights.safetensors.DType, idx: usize) 
         .f32 => @bitCast(std.mem.readInt(u32, raw[idx * 4 ..][0..4], .little)),
         .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little)) << 16),
         .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little)))),
-        else => 0.0,
+        .i8, .u8, .i16, .i32, .i64 => 0.0,
     };
 }
 
@@ -783,7 +783,7 @@ fn readScalarBf16(raw: []const u8, dtype: weights.safetensors.DType, idx: usize)
             const f: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little))));
             break :blk @truncate(@as(u32, @bitCast(f)) >> 16);
         },
-        else => 0,
+        .i8, .u8, .i16, .i32, .i64 => 0,
     };
 }
 

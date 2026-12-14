@@ -6,12 +6,14 @@ const serve = @import("serve");
 const tokenizer = @import("tokenizer");
 const weights = @import("weights");
 const audio = @import("audio");
+const image_gen = @import("image_gen");
 const serve_options = @import("serve_options");
 
 const main_images = @import("main_images").images;
 const mtp_images = @import("mtp_images").images;
 const prefill_images = @import("prefill_images").images;
 const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
+const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
 
 const SttArbiterBridge = struct {
     arbiter: *serve.vram_arbiter.VramArbiter,
@@ -53,13 +55,33 @@ const TtsArbiterBridge = struct {
     }
 };
 
+const ImageArbiterBridge = struct {
+    arbiter: *serve.vram_arbiter.VramArbiter,
+    io: std.Io,
+
+    fn nowMs(io: std.Io) i64 {
+        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
+    }
+
+    fn acquire(ctx: *anyopaque, need_bytes: u64) bool {
+        const self: *ImageArbiterBridge = @ptrCast(@alignCast(ctx));
+        _ = self.arbiter.acquire(.image_gen, need_bytes, nowMs(self.io));
+        return true;
+    }
+
+    fn release(ctx: *anyopaque) void {
+        const self: *ImageArbiterBridge = @ptrCast(@alignCast(ctx));
+        self.arbiter.release(.{ .kind = .image_gen, .requested_bytes = 0 }, false, nowMs(self.io));
+    }
+};
+
 const Error = error{
     OutOfMemory,
     InvalidArguments,
     InvalidPort,
     InvalidPleMode,
     InvalidReasoningEffort,
-} || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error;
+} || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || image_gen.pipeline.Error;
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
@@ -94,6 +116,10 @@ pub fn main(init: std.process.Init) Error!void {
     var tts_voices_dir: ?[]const u8 = null;
     var tts_default_voice: []const u8 = "amy";
     var tts_ttl_s: u64 = 120;
+    var image_dit_path: ?[]const u8 = null;
+    var image_te_path: ?[]const u8 = null;
+    var image_vae_path: ?[]const u8 = null;
+    var image_tokenizer_dir: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -204,6 +230,22 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             tts_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--image-dit")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            image_dit_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--image-te")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            image_te_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--image-vae")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            image_vae_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--image-tokenizer")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            image_tokenizer_dir = args[i];
         } else {
             std.debug.print("unknown argument: {s}\n", .{arg});
             printUsage();
@@ -315,6 +357,35 @@ pub fn main(init: std.process.Init) Error!void {
             std.debug.print("warning: --tts-dir ignored (rebuild with -Denable-tts=true or -Dprofile=voice-1m)\n", .{});
         }
 
+        var image_pipe: ?image_gen.QwenImage21Pipeline = null;
+        defer if (image_pipe) |*p| p.deinit(gpa);
+        var image_bridge: ImageArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
+        var image_backend: ?image_gen.ImageGenBackend = null;
+        if (image_dit_path) |dp| {
+            const tp = image_te_path orelse return error.InvalidArguments;
+            const vp = image_vae_path orelse return error.InvalidArguments;
+            const tk = image_tokenizer_dir orelse return error.InvalidArguments;
+            image_pipe = try image_gen.QwenImage21Pipeline.open(gpa, io, image_gen_kernel_image, .{
+                .dit_path = dp,
+                .te_path = tp,
+                .vae_path = vp,
+                .tokenizer_dir = tk,
+                .vram_ceiling_bytes = vram_max_mib * (1 << 20),
+                .vram_hooks = .{
+                    .ctx = &image_bridge,
+                    .acquire = ImageArbiterBridge.acquire,
+                    .release = ImageArbiterBridge.release,
+                },
+            });
+            sched.arbiter.register(.image_gen, .{
+                .initial_state = .cold,
+                .pinned_bytes = 0,
+                .idle_ttl_ms = 0,
+            });
+            image_backend = image_pipe.?.backend();
+            std.debug.print("loaded Qwen-Image-2.1 ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)\n", .{dp});
+        }
+
         try serve.http.serveMultiClient(gpa, io, &sched, .{
             .host = host,
             .port = port,
@@ -330,6 +401,9 @@ pub fn main(init: std.process.Init) Error!void {
                 .tts = tts_backend,
                 .stt_compiled = serve_options.enable_stt,
                 .tts_compiled = serve_options.enable_tts,
+            },
+            .image_ctx = .{
+                .backend = image_backend,
             },
         });
     } else {
@@ -395,6 +469,10 @@ fn printUsage() void {
         \\  --tts-voices-dir <dir>      Directory of cached <voice>.vxp speaker prompt files
         \\  --tts-voice <name>          Default speaker voice name (default: amy)
         \\  --tts-ttl-s <sec>           Idle VRAM residency TTL for TTS before evicting to pinned RAM (default: 120)
+        \\  --image-dit <path>          Qwen-Image-2.1 int8_convrot DiT safetensors for /v1/images/generations & /edits (0 MiB VRAM at rest)
+        \\  --image-te <path>           Shared Qwen3-VL 8B int8_convrot text encoder safetensors (required with --image-dit)
+        \\  --image-vae <path>          Qwen-Image-2.1 RGBA VAE safetensors (required with --image-dit)
+        \\  --image-tokenizer <dir>     HuggingFace Qwen2.5 tokenizer dir with vocab.json + merges.txt (required with --image-dit)
         \\
     , .{});
 }

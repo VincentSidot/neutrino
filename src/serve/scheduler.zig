@@ -1331,7 +1331,8 @@ pub fn Scheduler(comptime Spec: type) type {
             return self.arbiter.tickEvictions(now_ms);
         }
 
-        fn bindArbiterElastic(self: *Self) void {
+        /// Binds `arbiter` to the active `ElasticExpertPool` so auxiliary engines can borrow MoE slabs immediately.
+        pub fn bindArbiterElastic(self: *Self) void {
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool != null) {
                     const adapter = struct {

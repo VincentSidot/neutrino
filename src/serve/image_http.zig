@@ -1,0 +1,323 @@
+//! OpenAI-compatible `/v1/images/*` HTTP handlers (`#83` Lot 5).
+//!
+//! Kept in a dedicated module (matching `audio_http.zig`) so `src/serve/http.zig`
+//! stays lean (+4 lines of dispatch).
+//!
+//! Supported routes:
+//! - `POST /v1/images/generations`: OpenAI JSON `{prompt, size, steps, shift, seed, rgba, response_format}`
+//!   returning `{"created": ..., "model": ..., "data": [{"b64_json": "..."}], "timings": ...}`
+//!   (or raw `image/png` when `response_format == "png"`).
+//! - `POST /v1/images/edits`: JSON `{prompt, images: ["data:image/png;base64,..."], size, steps, shift, seed, rgba, response_format}`
+//!   for multi-reference image editing via `image_gen.ImageGenBackend`.
+
+const std = @import("std");
+const image_gen = @import("image_gen");
+const openai = @import("openai.zig");
+const Allocator = std.mem.Allocator;
+
+/// Maximum accepted JSON body size (64 MiB — allows multiple base64 reference PNGs for `/v1/images/edits`).
+pub const max_image_body_bytes: usize = 64 << 20;
+
+/// Runtime image generation service handle passed into `dispatch`.
+pub const ImageContext = struct {
+    /// Registered ephemeral image generation backend (`null` if `--image-dit` was not passed).
+    backend: ?image_gen.ImageGenBackend = null,
+};
+
+const json_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+};
+
+const png_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "image/png" },
+};
+
+const ResponseFormat = enum { b64_json, png };
+
+const ParsedImageRequest = struct {
+    prompt: []const u8,
+    width: u32 = 1024,
+    height: u32 = 1024,
+    steps: u32 = 6,
+    shift: f32 = 0.69,
+    seed: ?u64 = null,
+    rgba: bool = false,
+    response_format: ResponseFormat = .b64_json,
+};
+
+/// Dispatches `/v1/images/*` requests cleanly without bloating `src/serve/http.zig`.
+pub fn dispatch(
+    gpa: Allocator,
+    io: std.Io,
+    ctx: ImageContext,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (method == .POST and std.mem.eql(u8, path, "/v1/images/generations")) {
+        try handleImageRequest(gpa, io, ctx, req, false);
+        return;
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/v1/images/edits")) {
+        try handleImageRequest(gpa, io, ctx, req, true);
+        return;
+    }
+    try respondJsonError(gpa, req, .not_found, "unknown image endpoint");
+}
+
+fn handleImageRequest(
+    gpa: Allocator,
+    io: std.Io,
+    ctx: ImageContext,
+    req: *std.http.Server.Request,
+    is_edit: bool,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const backend = ctx.backend orelse {
+        try respondJsonError(gpa, req, .not_implemented, "no image generation model loaded (start neutrino-serve with --image-dit/--image-te/--image-vae/--image-tokenizer)");
+        return;
+    };
+
+    const body = (try readBodyLimited(gpa, req, max_image_body_bytes)) orelse {
+        try respondJsonError(gpa, req, .payload_too_large, "image request body exceeds 64 MiB limit");
+        return;
+    };
+    defer gpa.free(body);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid JSON body");
+        return;
+    };
+    defer parsed.deinit();
+
+    const params = parseImageRequest(parsed.value) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid image request fields (expected non-empty prompt and valid WxH multiple of 16)");
+        return;
+    };
+
+    // Decode optional base64 reference images for `/v1/images/edits` (or `"images"` array on either route).
+    var ref_owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ref_owned.items) |buf| gpa.free(buf);
+        ref_owned.deinit(gpa);
+    }
+    var ref_slices: std.ArrayList([]const u8) = .empty;
+    defer ref_slices.deinit(gpa);
+
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("images")) |imgs_val| {
+            if (imgs_val != .array) {
+                try respondJsonError(gpa, req, .bad_request, "`images` must be an array of base64 strings or data URIs");
+                return;
+            }
+            for (imgs_val.array.items) |item| {
+                if (item != .string) {
+                    try respondJsonError(gpa, req, .bad_request, "each element of `images` must be a string");
+                    return;
+                }
+                const decoded = decodeBase64OrDataUri(gpa, item.string) catch {
+                    try respondJsonError(gpa, req, .bad_request, "invalid base64 image in `images`");
+                    return;
+                };
+                try ref_owned.append(gpa, decoded);
+                try ref_slices.append(gpa, decoded);
+            }
+        } else if (parsed.value.object.get("image")) |img_val| {
+            if (img_val == .string) {
+                const decoded = decodeBase64OrDataUri(gpa, img_val.string) catch {
+                    try respondJsonError(gpa, req, .bad_request, "invalid base64 image in `image`");
+                    return;
+                };
+                try ref_owned.append(gpa, decoded);
+                try ref_slices.append(gpa, decoded);
+            }
+        }
+    }
+    if (is_edit and ref_slices.items.len == 0) {
+        try respondJsonError(gpa, req, .bad_request, "/v1/images/edits requires at least one base64 image in `images` or `image`");
+        return;
+    }
+
+    var res = backend.generate(gpa, io, .{
+        .prompt = params.prompt,
+        .width = params.width,
+        .height = params.height,
+        .steps = params.steps,
+        .shift = params.shift,
+        .seed = params.seed,
+        .rgba = params.rgba,
+        .ref_images = ref_slices.items,
+    }) catch |err| {
+        const status: std.http.Status = switch (err) {
+            error.InvalidDimensions, error.InvalidPrompt, error.InvalidImage, error.UnsupportedFormat => .bad_request,
+            error.VramLimitExceeded => .service_unavailable,
+            else => .internal_server_error,
+        };
+        var msg_buf: [128]u8 = undefined;
+        const msg = std.mem.print(&msg_buf, "image generation failed: {t}", .{err}) catch "image generation failed";
+        try respondJsonError(gpa, req, status, msg);
+        return;
+    };
+    defer res.deinit(gpa);
+
+    switch (params.response_format) {
+        .png => {
+            try req.respond(res.png_bytes, .{ .status = .ok, .extra_headers = &png_headers });
+        },
+        .b64_json => {
+            const enc_len = std.base64.standard.Encoder.calcSize(res.png_bytes.len);
+            const b64 = try gpa.alloc(u8, enc_len);
+            defer gpa.free(b64);
+            _ = std.base64.standard.Encoder.encode(b64, res.png_bytes);
+
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            try out.ensureTotalCapacity(gpa, enc_len + 256);
+            try out.print(gpa, "{{\"created\":{d},\"model\":", .{@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s)});
+            try openai.appendJsonString(gpa, &out, backend.model_name);
+            try out.appendSlice(gpa, ",\"data\":[{\"b64_json\":\"");
+            try out.appendSlice(gpa, b64);
+            try out.print(
+                gpa,
+                "\"}}],\"width\":{d},\"height\":{d},\"seed\":{d},\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}}}}\n",
+                .{ res.width, res.height, res.seed, res.te_ms, res.dit_ms, res.vae_ms, res.te_ms + res.dit_ms + res.vae_ms },
+            );
+            try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
+        },
+    }
+}
+
+fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageRequest {
+    const obj = switch (val) {
+        .object => |o| o,
+        else => return error.InvalidRequest,
+    };
+    const prompt_v = obj.get("prompt") orelse return error.InvalidRequest;
+    const prompt = switch (prompt_v) {
+        .string => |s| std.mem.trim(u8, s, " \t\r\n"),
+        else => return error.InvalidRequest,
+    };
+    if (prompt.len == 0) return error.InvalidRequest;
+
+    var out: ParsedImageRequest = .{ .prompt = prompt };
+
+    if (obj.get("size")) |sv| {
+        if (sv != .string) return error.InvalidRequest;
+        const x_pos = std.mem.findScalar(u8, sv.string, 'x') orelse return error.InvalidRequest;
+        out.width = std.fmt.parseInt(u32, sv.string[0..x_pos], 10) catch return error.InvalidRequest;
+        out.height = std.fmt.parseInt(u32, sv.string[x_pos + 1 ..], 10) catch return error.InvalidRequest;
+    }
+    if (obj.get("width")) |wv| {
+        if (wv == .integer and wv.integer > 0) out.width = @intCast(wv.integer);
+    }
+    if (obj.get("height")) |hv| {
+        if (hv == .integer and hv.integer > 0) out.height = @intCast(hv.integer);
+    }
+    if (out.width < 64 or out.height < 64 or out.width > 2048 or out.height > 2048 or out.width % 16 != 0 or out.height % 16 != 0) {
+        return error.InvalidRequest;
+    }
+
+    if (obj.get("steps")) |stv| {
+        if (stv != .integer or stv.integer < 1 or stv.integer > 100) return error.InvalidRequest;
+        out.steps = @intCast(stv.integer);
+    }
+    if (obj.get("shift")) |shv| {
+        out.shift = switch (shv) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => return error.InvalidRequest,
+        };
+    }
+    if (obj.get("seed")) |sdv| {
+        if (sdv == .integer and sdv.integer >= 0) out.seed = @intCast(sdv.integer);
+    }
+    if (obj.get("rgba")) |rv| {
+        if (rv == .bool) out.rgba = rv.bool;
+    }
+    if (obj.get("response_format")) |rfv| {
+        if (rfv != .string) return error.InvalidRequest;
+        if (std.mem.eql(u8, rfv.string, "b64_json")) {
+            out.response_format = .b64_json;
+        } else if (std.mem.eql(u8, rfv.string, "png")) {
+            out.response_format = .png;
+        } else {
+            return error.InvalidRequest;
+        }
+    }
+    return out;
+}
+
+fn decodeBase64OrDataUri(gpa: Allocator, raw: []const u8) error{ OutOfMemory, InvalidBase64 }![]u8 {
+    var payload = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, payload, "data:")) {
+        const comma = std.mem.findScalar(u8, payload, ',') orelse return error.InvalidBase64;
+        payload = payload[comma + 1 ..];
+    }
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(gpa);
+    try clean.ensureTotalCapacity(gpa, payload.len);
+    for (payload) |ch| {
+        if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') clean.appendAssumeCapacity(ch);
+    }
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(clean.items) catch return error.InvalidBase64;
+    const out = try gpa.alloc(u8, dec_len);
+    errdefer gpa.free(out);
+    std.base64.standard.Decoder.decode(out, clean.items) catch return error.InvalidBase64;
+    return out;
+}
+
+fn readBodyLimited(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    max_bytes: usize,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!?[]u8 {
+    var transfer_buf: [4096]u8 = undefined;
+    const reader = try req.readerExpectContinue(&transfer_buf);
+    return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => return null,
+        else => return err,
+    };
+}
+
+fn respondJsonError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    message: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"error\":{\"message\":");
+    try openai.appendJsonString(gpa, &out, message);
+    try out.appendSlice(gpa, ",\"type\":\"invalid_request_error\"}}\n");
+    try req.respond(out.items, .{ .status = status, .extra_headers = &json_headers });
+}
+
+test "parseImageRequest validates OpenAI fields, size, and defaults" {
+    const gpa = std.testing.allocator;
+    var p = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"red panda astronaut\",\"size\":\"768x1024\",\"steps\":6,\"seed\":42,\"rgba\":true,\"response_format\":\"png\"}",
+        .{},
+    );
+    defer p.deinit();
+    const r = try parseImageRequest(p.value);
+    try std.testing.expectEqualStrings("red panda astronaut", r.prompt);
+    try std.testing.expectEqual(@as(u32, 768), r.width);
+    try std.testing.expectEqual(@as(u32, 1024), r.height);
+    try std.testing.expectEqual(@as(u32, 6), r.steps);
+    try std.testing.expectEqual(@as(?u64, 42), r.seed);
+    try std.testing.expect(r.rgba);
+    try std.testing.expectEqual(ResponseFormat.png, r.response_format);
+
+    var bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"size\":\"100x100\"}", .{});
+    defer bad.deinit();
+    try std.testing.expectError(error.InvalidRequest, parseImageRequest(bad.value));
+}
+
+test "decodeBase64OrDataUri strips data URI prefix and decodes bytes" {
+    const gpa = std.testing.allocator;
+    const raw = try decodeBase64OrDataUri(gpa, "data:image/png;base64,aGVsbG8=");
+    defer gpa.free(raw);
+    try std.testing.expectEqualStrings("hello", raw);
+}

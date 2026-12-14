@@ -83,6 +83,7 @@ pub fn main(init: std.process.Init) Error!void {
     var prefill_chunk: u32 = 0;
     var ui_dir: ?[]const u8 = null;
     var api_key: ?[]const u8 = null;
+    var vram_ceiling_mib: u64 = 22_000;
     var vram_max_mib: u64 = 22 * 1024;
     var kv_disk_dir: ?[]const u8 = null;
     var kv_disk_max_gib: u64 = 24;
@@ -158,6 +159,11 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             api_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--vram-ceiling")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            vram_ceiling_mib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+            if (vram_ceiling_mib > vram_max_mib) vram_max_mib = vram_ceiling_mib;
         } else if (std.mem.eql(u8, arg, "--vram-max")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -237,6 +243,7 @@ pub fn main(init: std.process.Init) Error!void {
             .prefill_chunk = prefill_chunk,
             .initial_moe_vram_mib = initial_moe_vram_mib,
             .elastic_policy = elastic_policy,
+            .vram_limit = vram_max_mib * (1 << 20),
             .mmproj_path = mmproj_path,
             .vision_kernel_image = if (mmproj_path != null) vision_kernel_image else null,
             .kv_disk_dir = kv_disk_dir,
@@ -313,6 +320,8 @@ pub fn main(init: std.process.Init) Error!void {
             .port = port,
             .default_reasoning_effort = reasoning_effort,
             .auto_vram = auto_vram,
+            .vram_high_water_mib = vram_ceiling_mib,
+            .vram_low_water_mib = if (vram_ceiling_mib > 800) vram_ceiling_mib - 800 else vram_ceiling_mib,
             .ui_dir = ui_dir,
             .api_key = api_key,
             .max_vram_ceiling_mib = vram_max_mib,
@@ -375,6 +384,7 @@ fn printUsage() void {
         \\  --vram-policy <policy>      Elastic cache policy: auto|wtinylfu|decay_lfu|lru|pinned
         \\  --ui-dir <dir>              Serve ui.html and metrics.html directly from disk (live reload)
         \\  --api-key <token>           Require Authorization: Bearer <token> on all /v1/* endpoints
+        \\  --vram-ceiling <MiB>        Initial Auto-VRAM card ceiling in MiB (default: 22000; auto-raises --vram-max)
         \\  --vram-max <MiB>            Hard cap on card VRAM ceiling writable via /v1/vram/budget (default: 22528)
         \\  --kv-disk-dir <dir>         Enable L3 Merkle CoW NVMe cold store in <dir> (persists KV across restarts)
         \\  --kv-disk-max-gib <GiB>     Max L3 disk cache size in GiB when --kv-disk-dir is set (default: 24)

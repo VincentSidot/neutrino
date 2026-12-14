@@ -229,6 +229,9 @@ The GPU also drives the desktop (Hyprland). Breaking it means a reboot.
   heaps/bitsets, intrusive links, and SoA hot/cold splits once tables grow past
   a few hundred entries). Keep pass-1 structures simple when `N` is tiny, and
   log a measured follow-up ticket once the prototype proves out.
+- **Logging:** use `std.log.scoped(.<subsystem>)` for all runtime diagnostics
+  (never `std.debug.print` in server/engine code; reserve raw `stdout`/`stderr`
+  for CLI usage, JSON/data stdout, and `-Dclock=true` harness tables).
 - Comments explain *why*, with the measurement or reference behind a number.
 - Commit messages: `[TAG] scope: summary`, with tags such as `[ADD]`, `[FIX]`,
   `[TUNE]`, `[PERF]`, `[DOC]`.

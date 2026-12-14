@@ -1902,3 +1902,740 @@ export fn llmCausalAttnF32Gqa(
     dst[lane * 4 + 2] = o2 * inv_sum;
     dst[lane * 4 + 3] = o3 * inv_sum;
 }
+
+// ============================================================================
+// 6. Flux2 VAE GroupNorm + Ideogram 4.6 (`d_head = 256`) Kernels (`#83` Lot 5b)
+// ============================================================================
+
+var gn32_smem_sum: [8]f32 addrspace(.shared) = undefined;
+var gn32_smem_sq: [8]f32 addrspace(.shared) = undefined;
+
+/// 32-group GroupNorm (`eps = 1e-6`) + optional SiLU on `NHWC` tensor `[n_pix, c_total]` f32.
+/// Grid: (32, 1, 1) (1 CTA per channel group), Block: (256, 1, 1).
+export fn vaeGroupNorm32Silu(
+    x: [*]const f32,
+    weight: [*]const f32,
+    bias: [*]const f32,
+    out: [*]f32,
+    n_pix: u32,
+    c_total: u32,
+    apply_silu: u32,
+) callconv(.kernel) void {
+    const g: u32 = @workGroupId(0); // 0..31
+    const tid: u32 = @workItemId(0); // 0..255
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const g_size: u32 = c_total >> 5;
+    const c_base: u32 = g * g_size;
+    const total: usize = @as(usize, n_pix) * g_size;
+
+    // Pass 1: mean and E[x^2] via double-precision accumulation for exact GroupNorm parity.
+    var sum_v: f64 = 0.0;
+    var sq_v: f64 = 0.0;
+    var idx: usize = tid;
+    while (idx < total) : (idx += 256) {
+        const p: usize = idx / g_size;
+        const lc: usize = idx % g_size;
+        const v: f64 = x[p * c_total + c_base + lc];
+        sum_v += v;
+        sq_v += v * v;
+    }
+    const wsum = warpSumF32(@floatCast(sum_v));
+    const wsq = warpSumF32(@floatCast(sq_v));
+    if (lane == 0) {
+        gn32_smem_sum[warp] = wsum;
+        gn32_smem_sq[warp] = wsq;
+    }
+    barSync();
+
+    const tot_sum: f32 = ((gn32_smem_sum[0] + gn32_smem_sum[1]) + (gn32_smem_sum[2] + gn32_smem_sum[3])) +
+        ((gn32_smem_sum[4] + gn32_smem_sum[5]) + (gn32_smem_sum[6] + gn32_smem_sum[7]));
+    const tot_sq: f32 = ((gn32_smem_sq[0] + gn32_smem_sq[1]) + (gn32_smem_sq[2] + gn32_smem_sq[3])) +
+        ((gn32_smem_sq[4] + gn32_smem_sq[5]) + (gn32_smem_sq[6] + gn32_smem_sq[7]));
+
+    const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(total));
+    const mean: f32 = tot_sum * inv_n;
+    const var_v: f32 = @max(tot_sq * inv_n - mean * mean, 0.0);
+    const inv_std: f32 = 1.0 / @sqrt(var_v + 1e-6);
+
+    // Pass 2: normalize, affine, optional SiLU.
+    idx = tid;
+    while (idx < total) : (idx += 256) {
+        const p: usize = idx / g_size;
+        const lc: usize = idx % g_size;
+        const ch: usize = c_base + lc;
+        const off: usize = p * c_total + ch;
+        var y: f32 = (x[off] - mean) * inv_std * weight[ch] + bias[ch];
+        if (apply_silu != 0) y = fastSilu(y);
+        out[off] = y;
+    }
+}
+
+/// Fused `RMSNorm(x, eps) * rms_w * scale_mod` -> `ConvRot-256` -> dynamic INT8.
+/// `x`: `[n_rows, k_dim]` f32; `rms_w`: `[k_dim]` bf16; `scale_mod`: `[k_dim]` f32 (`1 + scale`).
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1).
+export fn ditRmsScaleConvrot256QuantI8(
+    x: [*]const f32,
+    rms_w: [*]const u16,
+    scale_mod: [*]const f32,
+    out_q: [*]align(16) u32,
+    out_scale: [*]f32,
+    k_dim: u32,
+    eps: f32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const src = x + @as(usize, row) * k_dim;
+    var ss: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < k_dim) : (c += 256) {
+        const v = src[c];
+        ss = @mulAdd(f32, v, v, ss);
+    }
+    const wsum = warpSumF32(ss);
+    if (lane == 0) convrot_smem_max[warp] = wsum;
+    barSync();
+
+    const total_ss = ((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]));
+    const inv_rms: f32 = 1.0 / @sqrt(total_ss / @as(f32, @floatFromInt(k_dim)) + eps);
+    barSync();
+
+    const n_groups: u32 = k_dim >> 8;
+    var local_max: f32 = 0.0;
+    var g: u32 = warp;
+    while (g < n_groups) : (g += 8) {
+        const base: u32 = g * 256 + lane * 8;
+        var v: [8]f32 = undefined;
+        inline for (0..8) |i| {
+            const idx = base + @as(u32, @intCast(i));
+            v[i] = bf16ToF32(f32ToBf16(src[idx] * inv_rms * bf16ToF32(rms_w[idx]) * scale_mod[idx]));
+        }
+        convrot256Warp(&v);
+        inline for (0..8) |i| {
+            const b = f32ToBf16(v[i]);
+            convrot_smem_rot[base + @as(u32, @intCast(i))] = b;
+            local_max = @max(local_max, @abs(bf16ToF32(b)));
+        }
+    }
+
+    quantSmemRotToI8(local_max, out_q, out_scale, row, tid, warp, lane, k_dim);
+}
+
+/// In-place gated post-norm residual: `x[row, c] += gate[c] * RMSNorm(y[row], eps) * rms_w[c]`.
+/// `x`, `y`: `[n_rows, k_dim]` f32; `rms_w`: `[k_dim]` bf16; `gate`: `[k_dim]` f32 (`tanh(g)`).
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1).
+export fn ditRmsGateResidualAdd(
+    x: [*]f32,
+    y: [*]const f32,
+    rms_w: [*]const u16,
+    gate: [*]const f32,
+    k_dim: u32,
+    eps: f32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const y_row = y + @as(usize, row) * k_dim;
+    var ss: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < k_dim) : (c += 256) {
+        const v = y_row[c];
+        ss = @mulAdd(f32, v, v, ss);
+    }
+    const wsum = warpSumF32(ss);
+    if (lane == 0) convrot_smem_max[warp] = wsum;
+    barSync();
+
+    const total_ss = ((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]));
+    const inv_rms: f32 = 1.0 / @sqrt(total_ss / @as(f32, @floatFromInt(k_dim)) + eps);
+
+    const x_row = x + @as(usize, row) * k_dim;
+    c = tid;
+    while (c < k_dim) : (c += 256) {
+        const ny = y_row[c] * inv_rms * bf16ToF32(rms_w[c]);
+        x_row[c] = @mulAdd(f32, gate[c], ny, x_row[c]);
+    }
+}
+
+/// Standalone `RMSNorm(x, eps) * rms_w` on arbitrary `k_dim` (e.g. `llm_cond_norm`, `k_dim = 53248`).
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1).
+export fn ditRmsNormF32(
+    x: [*]const f32,
+    rms_w: [*]const u16,
+    out: [*]f32,
+    k_dim: u32,
+    eps: f32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const src = x + @as(usize, row) * k_dim;
+    var ss: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < k_dim) : (c += 256) {
+        const v = src[c];
+        ss = @mulAdd(f32, v, v, ss);
+    }
+    const wsum = warpSumF32(ss);
+    if (lane == 0) convrot_smem_max[warp] = wsum;
+    barSync();
+
+    const total_ss = ((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]));
+    const inv_rms: f32 = 1.0 / @sqrt(total_ss / @as(f32, @floatFromInt(k_dim)) + eps);
+
+    const dst = out + @as(usize, row) * k_dim;
+    c = tid;
+    while (c < k_dim) : (c += 256) {
+        dst[c] = src[c] * inv_rms * bf16ToF32(rms_w[c]);
+    }
+}
+
+/// Unpack `qkv [n_tokens, 3, n_heads, 256]` -> `q_out`, `k_out`, `v_out` (`[n_tokens, n_heads, 256]`)
+/// with fused per-head `RMSNorm(256, eps)` + split-half MRoPE on Q & K.
+/// `rope_cs`: `[n_tokens, 128, 2]` (`cos, sin` pairs for indices `0..127`).
+/// Grid: (n_tokens, n_heads, 1), Block: (128, 1, 1) (1 thread per pair `(j, j+128)`).
+export fn ditQkvRmsRope256(
+    qkv: [*]const f32,
+    norm_q_w: [*]const u16,
+    norm_k_w: [*]const u16,
+    rope_cs: [*]const f32,
+    q_out: [*]f32,
+    k_out: [*]f32,
+    v_out: [*]f32,
+    n_heads: u32,
+    eps: f32,
+) callconv(.kernel) void {
+    const tok: u32 = @workGroupId(0);
+    const h: u32 = @workGroupId(1);
+    const tid: u32 = @workItemId(0); // 0..127
+    const warp: u32 = tid >> 5; // 0..3
+    const lane: u32 = tid & 31;
+
+    const dim: usize = @as(usize, n_heads) * 256;
+    const tok_qkv = qkv + @as(usize, tok) * (dim * 3);
+    const q_src = tok_qkv + @as(usize, h) * 256;
+    const k_src = tok_qkv + dim + @as(usize, h) * 256;
+    const v_src = tok_qkv + dim * 2 + @as(usize, h) * 256;
+
+    const q0 = q_src[tid];
+    const q1 = q_src[tid + 128];
+    const k0 = k_src[tid];
+    const k1 = k_src[tid + 128];
+
+    const wq_ss = warpSumF32(q0 * q0 + q1 * q1);
+    const wk_ss = warpSumF32(k0 * k0 + k1 * k1);
+    if (lane == 0) {
+        gn32_smem_sum[warp] = wq_ss;
+        gn32_smem_sq[warp] = wk_ss;
+    }
+    barSync();
+
+    const q_ss = (gn32_smem_sum[0] + gn32_smem_sum[1]) + (gn32_smem_sum[2] + gn32_smem_sum[3]);
+    const k_ss = (gn32_smem_sq[0] + gn32_smem_sq[1]) + (gn32_smem_sq[2] + gn32_smem_sq[3]);
+    const q_inv: f32 = 1.0 / @sqrt(q_ss * (1.0 / 256.0) + eps);
+    const k_inv: f32 = 1.0 / @sqrt(k_ss * (1.0 / 256.0) + eps);
+
+    const nq0 = q0 * q_inv * bf16ToF32(norm_q_w[tid]);
+    const nq1 = q1 * q_inv * bf16ToF32(norm_q_w[tid + 128]);
+    const nk0 = k0 * k_inv * bf16ToF32(norm_k_w[tid]);
+    const nk1 = k1 * k_inv * bf16ToF32(norm_k_w[tid + 128]);
+
+    const cs = rope_cs + @as(usize, tok) * 256 + @as(usize, tid) * 2;
+    const cv = cs[0];
+    const sv = cs[1];
+
+    const out_off: usize = (@as(usize, tok) * n_heads + h) * 256;
+    q_out[out_off + tid] = @mulAdd(f32, cv, nq0, -sv * nq1);
+    q_out[out_off + tid + 128] = @mulAdd(f32, sv, nq0, cv * nq1);
+    k_out[out_off + tid] = @mulAdd(f32, cv, nk0, -sv * nk1);
+    k_out[out_off + tid + 128] = @mulAdd(f32, sv, nk0, cv * nk1);
+    v_out[out_off + tid] = v_src[tid];
+    v_out[out_off + tid + 128] = v_src[tid + 128];
+}
+
+// ============================================================================
+// 7. Pure INT8 Tensor Core FlashAttention (`d_head = 256`, Ideogram 4.6)
+// ============================================================================
+
+const fa256_d: u32 = 256;
+const fa256_d_u32: u32 = 64;
+const fa256_q_stride: u32 = 68; // 64 + 4 pad (0 bank conflicts)
+const fa256_pv_stride: u32 = 20; // 16 + 4 pad (0 bank conflicts)
+
+// Static SMEM overlay: sK[64][68] (4,352 u32) and sVt[256][20] (5,120 u32) share `fa256_sk_svt`!
+// Total static SMEM for `flashAttnInt8Imma256`: 17,408 + 20,480 + 5,120 + 256 + 1,024 = 44,288 B (< 48 KiB!).
+var fa256_sq: [fa_bq * fa256_q_stride]u32 addrspace(.shared) = undefined;
+var fa256_sk_svt: [fa256_d * fa256_pv_stride]u32 addrspace(.shared) = undefined;
+var fa256_sp: [fa_bq * fa256_pv_stride]u32 addrspace(.shared) = undefined;
+var fa256_sks: [fa_bkv]f32 addrspace(.shared) = undefined;
+var fa256_svs: [fa256_d]f32 addrspace(.shared) = undefined;
+
+/// Compute per-head mean of K `[s_kv, n_head, 256]` -> `k_mean[n_head, 256]` (for SmoothK).
+/// Grid: (n_head, 1, 1), Block: (256, 1, 1).
+export fn flashAttnKMean256(
+    k: [*]const f32,
+    k_mean: [*]f32,
+    s_kv: u32,
+    n_head: u32,
+) callconv(.kernel) void {
+    const h: u32 = @workGroupId(0);
+    const d_i: u32 = @workItemId(0); // 0..255
+    const stride: usize = @as(usize, n_head) * fa256_d;
+    var acc: f32 = 0.0;
+    var t: u32 = 0;
+    while (t < s_kv) : (t += 1) {
+        acc += k[@as(usize, t) * stride + @as(usize, h) * fa256_d + d_i];
+    }
+    k_mean[@as(usize, h) * fa256_d + d_i] = if (s_kv > 0) acc / @as(f32, @floatFromInt(s_kv)) else 0.0;
+}
+
+/// Quantize Q `[s_q, n_head, 256]` -> `q_q[n_head, s_q, 64]` (`u32`) + `q_s[n_head, s_q]` (`f32`).
+/// Grid: (ceil(s_q / 8), n_head, 1), Block: (256, 1, 1) (8 warps = 8 rows, 8 elems/lane).
+export fn flashAttnQuantQ256(
+    q: [*]const f32,
+    q_q: [*]align(16) u32,
+    q_s: [*]f32,
+    s_q: u32,
+    n_head: u32,
+    attn_scale: f32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0) * 8 + (@workItemId(0) >> 5);
+    const h: u32 = @workGroupId(1);
+    const lane: u32 = @workItemId(0) & 31;
+    if (row >= s_q) return;
+
+    const src = q + (@as(usize, row) * n_head + h) * fa256_d;
+    const p0 = src + lane * 4;
+    const p1 = src + 128 + lane * 4;
+    const a0 = p0[0];
+    const a1 = p0[1];
+    const a2 = p0[2];
+    const a3 = p0[3];
+    const b0 = p1[0];
+    const b1 = p1[1];
+    const b2 = p1[2];
+    const b3 = p1[3];
+    const lmax0 = @max(@max(@abs(a0), @abs(a1)), @max(@abs(a2), @abs(a3)));
+    const lmax1 = @max(@max(@abs(b0), @abs(b1)), @max(@abs(b2), @abs(b3)));
+    const rmax = warpMax(@max(lmax0, lmax1));
+    const scale: f32 = if (rmax > 0.0) rmax / 127.0 else 1.0;
+    const inv_scale: f32 = if (rmax > 0.0) 127.0 / rmax else 0.0;
+    if (lane == 0) q_s[@as(usize, h) * s_q + row] = scale * attn_scale;
+
+    const dst = q_q + (@as(usize, h) * s_q + row) * fa256_d_u32;
+    dst[lane] = quantI8Byte(a0, inv_scale) | (quantI8Byte(a1, inv_scale) << 8) |
+        (quantI8Byte(a2, inv_scale) << 16) | (quantI8Byte(a3, inv_scale) << 24);
+    dst[lane + 32] = quantI8Byte(b0, inv_scale) | (quantI8Byte(b1, inv_scale) << 8) |
+        (quantI8Byte(b2, inv_scale) << 16) | (quantI8Byte(b3, inv_scale) << 24);
+}
+
+/// Quantize K `[s_kv, n_head, 256]` with SmoothK (`k - k_mean`) -> `k_q[n_head, s_kv, 64]` + `k_s`.
+/// Grid: (ceil(s_kv / 8), n_head, 1), Block: (256, 1, 1).
+export fn flashAttnQuantK256(
+    k: [*]const f32,
+    k_mean: [*]const f32,
+    k_q: [*]align(16) u32,
+    k_s: [*]f32,
+    s_kv: u32,
+    n_head: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0) * 8 + (@workItemId(0) >> 5);
+    const h: u32 = @workGroupId(1);
+    const lane: u32 = @workItemId(0) & 31;
+    if (row >= s_kv) return;
+
+    const src = k + (@as(usize, row) * n_head + h) * fa256_d;
+    const km = k_mean + @as(usize, h) * fa256_d;
+    const p0 = src + lane * 4;
+    const p1 = src + 128 + lane * 4;
+    const m0 = km + lane * 4;
+    const m1 = km + 128 + lane * 4;
+    const a0 = p0[0] - m0[0];
+    const a1 = p0[1] - m0[1];
+    const a2 = p0[2] - m0[2];
+    const a3 = p0[3] - m0[3];
+    const b0 = p1[0] - m1[0];
+    const b1 = p1[1] - m1[1];
+    const b2 = p1[2] - m1[2];
+    const b3 = p1[3] - m1[3];
+    const lmax0 = @max(@max(@abs(a0), @abs(a1)), @max(@abs(a2), @abs(a3)));
+    const lmax1 = @max(@max(@abs(b0), @abs(b1)), @max(@abs(b2), @abs(b3)));
+    const rmax = warpMax(@max(lmax0, lmax1));
+    const scale: f32 = if (rmax > 0.0) rmax / 127.0 else 1.0;
+    const inv_scale: f32 = if (rmax > 0.0) 127.0 / rmax else 0.0;
+    if (lane == 0) k_s[@as(usize, h) * s_kv + row] = scale;
+
+    const dst = k_q + (@as(usize, h) * s_kv + row) * fa256_d_u32;
+    dst[lane] = quantI8Byte(a0, inv_scale) | (quantI8Byte(a1, inv_scale) << 8) |
+        (quantI8Byte(a2, inv_scale) << 16) | (quantI8Byte(a3, inv_scale) << 24);
+    dst[lane + 32] = quantI8Byte(b0, inv_scale) | (quantI8Byte(b1, inv_scale) << 8) |
+        (quantI8Byte(b2, inv_scale) << 16) | (quantI8Byte(b3, inv_scale) << 24);
+}
+
+/// Quantize & transpose V `[s_kv, n_head, 256]` into per-tile-64 per-dim INT8:
+/// `v_qt[n_head, n_tiles, 256, 16]` (`u32`) + `v_s[n_head, n_tiles, 256]` (`f32`).
+/// Grid: (n_tiles, n_head, 1), Block: (256, 1, 1).
+export fn flashAttnQuantV256(
+    v: [*]const f32,
+    v_qt: [*]align(16) u32,
+    v_s: [*]f32,
+    s_kv: u32,
+    n_head: u32,
+    n_tiles: u32,
+) callconv(.kernel) void {
+    const tile: u32 = @workGroupId(0);
+    const h: u32 = @workGroupId(1);
+    const d_i: u32 = @workItemId(0); // 0..255
+
+    const kv_base: u32 = tile * fa_bkv;
+    const stride: usize = @as(usize, n_head) * fa256_d;
+    const h_off: usize = @as(usize, h) * fa256_d + d_i;
+
+    var vmax: f32 = 0.0;
+    var j: u32 = 0;
+    while (j < fa_bkv) : (j += 1) {
+        const kv = kv_base + j;
+        if (kv < s_kv) vmax = @max(vmax, @abs(v[@as(usize, kv) * stride + h_off]));
+    }
+    const scale: f32 = if (vmax > 0.0) vmax / 127.0 else 1.0;
+    const inv_scale: f32 = if (vmax > 0.0) 127.0 / vmax else 0.0;
+
+    const tile_idx: usize = @as(usize, h) * n_tiles + tile;
+    v_s[tile_idx * fa256_d + d_i] = scale;
+
+    const dst = v_qt + (tile_idx * fa256_d + d_i) * 16;
+    var w: u32 = 0;
+    while (w < 16) : (w += 1) {
+        const kv0 = kv_base + w * 4;
+        const x0: f32 = if (kv0 + 0 < s_kv) v[@as(usize, kv0 + 0) * stride + h_off] else 0.0;
+        const x1: f32 = if (kv0 + 1 < s_kv) v[@as(usize, kv0 + 1) * stride + h_off] else 0.0;
+        const x2: f32 = if (kv0 + 2 < s_kv) v[@as(usize, kv0 + 2) * stride + h_off] else 0.0;
+        const x3: f32 = if (kv0 + 3 < s_kv) v[@as(usize, kv0 + 3) * stride + h_off] else 0.0;
+        dst[w] = quantI8Byte(x0, inv_scale) |
+            (quantI8Byte(x1, inv_scale) << 8) |
+            (quantI8Byte(x2, inv_scale) << 16) |
+            (quantI8Byte(x3, inv_scale) << 24);
+    }
+}
+
+/// Pure INT8 FlashAttention (`d_head = 256`, BOTH `Q@K^T` and `P@V` on `IMMA.16832`!).
+/// Grid: (ceil(s_q / 64), n_head, 1), Block: (128, 1, 1) (4 warps x 16 Q rows = 64 Q rows).
+/// Output `out`: `[s_q, n_head, 256]` f32.
+export fn flashAttnInt8Imma256(
+    q_q: [*]align(16) const u32,
+    q_s: [*]const f32,
+    k_q: [*]align(16) const u32,
+    k_s: [*]const f32,
+    v_qt: [*]align(16) const u32,
+    v_s: [*]const f32,
+    out: [*]f32,
+    s_q: u32,
+    s_kv: u32,
+    n_head: u32,
+    is_causal: u32,
+    causal_offset: u32,
+) callconv(.kernel) void {
+    const q_tile: u32 = @workGroupId(0) * fa_bq;
+    const h: u32 = @workGroupId(1);
+    const tid: u32 = @workItemId(0); // 0..127
+    const warp: u32 = tid >> 5; // 0..3
+    const lane: u32 = tid & 31;
+    const group: u32 = lane >> 2; // 0..7
+    const tid4: u32 = lane & 3; // 0..3
+
+    const V4 = @Vector(4, u32);
+    const q_v4: [*]const V4 = @ptrCast(q_q);
+    const k_v4: [*]const V4 = @ptrCast(k_q);
+    const v_v4: [*]const V4 = @ptrCast(v_qt);
+    const n_tiles: u32 = (s_kv + fa_bkv - 1) / fa_bkv;
+
+    // 1. Load Q[64][64 u32] = 1024 V4 via LDG.E.128 (8 V4 per thread).
+    const q_head_base: usize = @as(usize, h) * s_q;
+    var qi: u32 = tid;
+    while (qi < fa_bq * 16) : (qi += 128) {
+        const r = qi >> 4; // 0..63
+        const c4 = qi & 15; // 0..15
+        const gr = q_tile + r;
+        const v: V4 = if (gr < s_q) q_v4[(q_head_base + gr) * 16 + c4] else @splat(0);
+        const off = r * fa256_q_stride + c4 * 4;
+        fa256_sq[off + 0] = v[0];
+        fa256_sq[off + 1] = v[1];
+        fa256_sq[off + 2] = v[2];
+        fa256_sq[off + 3] = v[3];
+    }
+    barSync();
+
+    const wr0: u32 = warp * 16 + group;
+    const wr1: u32 = wr0 + 8;
+    const gr0: u32 = q_tile + wr0;
+    const gr1: u32 = q_tile + wr1;
+    const qs0: f32 = if (gr0 < s_q) q_s[q_head_base + gr0] else 0.0;
+    const qs1: f32 = if (gr1 < s_q) q_s[q_head_base + gr1] else 0.0;
+
+    var row_max0: f32 = -1e30;
+    var row_max1: f32 = -1e30;
+    var row_sum0: f32 = 0.0;
+    var row_sum1: f32 = 0.0;
+    // Output accumulator: 32 n8 tiles = 256 dims x 4 elements/lane = 128 f32 regs (0 spills!).
+    var out_acc: [32][4]f32 = @splat(@splat(0.0));
+
+    const k_head_base: usize = @as(usize, h) * s_kv;
+    const max_tile: u32 = if (is_causal != 0) blk: {
+        const max_q_end = @min(s_q - 1, q_tile + fa_bq - 1);
+        const max_kv = @min(s_kv - 1, causal_offset + max_q_end);
+        break :blk (max_kv / fa_bkv) + 1;
+    } else n_tiles;
+
+    var tile: u32 = 0;
+    while (tile < max_tile) : (tile += 1) {
+        const kv_base: u32 = tile * fa_bkv;
+
+        // 2a. Load K[64][64 u32] into shared overlay `fa256_sk_svt` + K_s[64].
+        var ki: u32 = tid;
+        while (ki < fa_bkv * 16) : (ki += 128) {
+            const r = ki >> 4;
+            const c4 = ki & 15;
+            const gk = kv_base + r;
+            const v: V4 = if (gk < s_kv) k_v4[(k_head_base + gk) * 16 + c4] else @splat(0);
+            const off = r * fa256_q_stride + c4 * 4;
+            fa256_sk_svt[off + 0] = v[0];
+            fa256_sk_svt[off + 1] = v[1];
+            fa256_sk_svt[off + 2] = v[2];
+            fa256_sk_svt[off + 3] = v[3];
+        }
+        if (tid < fa_bkv) {
+            const gk = kv_base + tid;
+            fa256_sks[tid] = if (gk < s_kv) k_s[k_head_base + gk] else 0.0;
+        }
+        barSync();
+
+        // 2b. Scores S[16, 64] = Q_q[16, 256] @ K_q[64, 256]^T via 8 x 8 = 64 IMMA.16832!
+        var s_i32: [8][4]i32 = @splat(@splat(0));
+        inline for (0..8) |ks| {
+            const col0: u32 = @as(u32, @intCast(ks)) * 8 + tid4;
+            const col1: u32 = col0 + 4;
+            const a0 = fa256_sq[wr0 * fa256_q_stride + col0];
+            const a1 = fa256_sq[wr1 * fa256_q_stride + col0];
+            const a2 = fa256_sq[wr0 * fa256_q_stride + col1];
+            const a3 = fa256_sq[wr1 * fa256_q_stride + col1];
+            inline for (0..8) |ni| {
+                const kr = @as(u32, @intCast(ni)) * 8 + group;
+                const b0 = fa256_sk_svt[kr * fa256_q_stride + col0];
+                const b1 = fa256_sk_svt[kr * fa256_q_stride + col1];
+                imma16832Acc(&s_i32[ni], a0, a1, a2, a3, b0, b1);
+            }
+        }
+
+        // 2c. Dequantize S -> f32, mask OOB/causal, online softmax & quantize tile-local u8 P -> fa256_sp.
+        var s_f32: [8][4]f32 = undefined;
+        var lmax0: f32 = -1e30;
+        var lmax1: f32 = -1e30;
+        const lim0: u32 = if (is_causal != 0) causal_offset + gr0 else s_kv;
+        const lim1: u32 = if (is_causal != 0) causal_offset + gr1 else s_kv;
+        inline for (0..8) |ni| {
+            const lc0 = @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const lc1 = lc0 + 1;
+            const gk0 = kv_base + lc0;
+            const gk1 = kv_base + lc1;
+            const ks0 = fa256_sks[lc0];
+            const ks1 = fa256_sks[lc1];
+
+            const ok00 = gk0 < s_kv and (is_causal == 0 or gk0 <= lim0);
+            const ok01 = gk1 < s_kv and (is_causal == 0 or gk1 <= lim0);
+            const ok10 = gk0 < s_kv and (is_causal == 0 or gk0 <= lim1);
+            const ok11 = gk1 < s_kv and (is_causal == 0 or gk1 <= lim1);
+
+            const v0 = if (ok00) @as(f32, @floatFromInt(s_i32[ni][0])) * (qs0 * ks0) else -1e30;
+            const v1 = if (ok01) @as(f32, @floatFromInt(s_i32[ni][1])) * (qs0 * ks1) else -1e30;
+            const v2 = if (ok10) @as(f32, @floatFromInt(s_i32[ni][2])) * (qs1 * ks0) else -1e30;
+            const v3 = if (ok11) @as(f32, @floatFromInt(s_i32[ni][3])) * (qs1 * ks1) else -1e30;
+            s_f32[ni][0] = v0;
+            s_f32[ni][1] = v1;
+            s_f32[ni][2] = v2;
+            s_f32[ni][3] = v3;
+            lmax0 = @max(lmax0, @max(v0, v1));
+            lmax1 = @max(lmax1, @max(v2, v3));
+        }
+        lmax0 = @max(lmax0, shflBflyF32(lmax0, 1));
+        lmax0 = @max(lmax0, shflBflyF32(lmax0, 2));
+        lmax1 = @max(lmax1, shflBflyF32(lmax1, 1));
+        lmax1 = @max(lmax1, shflBflyF32(lmax1, 2));
+
+        const new_max0 = @max(row_max0, lmax0);
+        const new_max1 = @max(row_max1, lmax1);
+        const rescale0 = if (row_max0 > -1e29) fastExp(row_max0 - new_max0) else 0.0;
+        const rescale1 = if (row_max1 > -1e29) fastExp(row_max1 - new_max1) else 0.0;
+
+        inline for (0..32) |di| {
+            out_acc[di][0] *= rescale0;
+            out_acc[di][1] *= rescale0;
+            out_acc[di][2] *= rescale1;
+            out_acc[di][3] *= rescale1;
+        }
+
+        const tile_scale0: f32 = if (lmax0 > -1e29) fastExp(lmax0 - new_max0) else 0.0;
+        const tile_scale1: f32 = if (lmax1 > -1e29) fastExp(lmax1 - new_max1) else 0.0;
+        var lsum0: f32 = 0.0;
+        var lsum1: f32 = 0.0;
+        const p_inv_scale: f32 = 255.0;
+        inline for (0..8) |ni| {
+            const p0: f32 = if (s_f32[ni][0] > -1e29) fastExp(s_f32[ni][0] - lmax0) else 0.0;
+            const p1: f32 = if (s_f32[ni][1] > -1e29) fastExp(s_f32[ni][1] - lmax0) else 0.0;
+            const p2: f32 = if (s_f32[ni][2] > -1e29) fastExp(s_f32[ni][2] - lmax1) else 0.0;
+            const p3: f32 = if (s_f32[ni][3] > -1e29) fastExp(s_f32[ni][3] - lmax1) else 0.0;
+            lsum0 += p0 + p1;
+            lsum1 += p2 + p3;
+
+            const q01: u32 = quantU8Byte(p0, p_inv_scale) | (quantU8Byte(p1, p_inv_scale) << 8);
+            const q23: u32 = quantU8Byte(p2, p_inv_scale) | (quantU8Byte(p3, p_inv_scale) << 8);
+            const peer01 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
+                : [out] "=r" (-> u32),
+                : [in] "r" (q01),
+            );
+            const peer23 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
+                : [out] "=r" (-> u32),
+                : [in] "r" (q23),
+            );
+            if ((tid4 & 1) == 0) {
+                const w_col: u32 = @as(u32, @intCast(ni)) * 2 + (tid4 >> 1);
+                fa256_sp[wr0 * fa256_pv_stride + w_col] = q01 | (peer01 << 16);
+                fa256_sp[wr1 * fa256_pv_stride + w_col] = q23 | (peer23 << 16);
+            }
+        }
+        lsum0 += shflBflyF32(lsum0, 1);
+        lsum0 += shflBflyF32(lsum0, 2);
+        lsum1 += shflBflyF32(lsum1, 1);
+        lsum1 += shflBflyF32(lsum1, 2);
+
+        row_sum0 = @mulAdd(f32, lsum0, tile_scale0, row_sum0 * rescale0);
+        row_sum1 = @mulAdd(f32, lsum1, tile_scale1, row_sum1 * rescale1);
+        row_max0 = new_max0;
+        row_max1 = new_max1;
+
+        // Sync before reusing `fa256_sk_svt` for V_t[256][16 u32]!
+        barSync();
+
+        // 2d. Load transposed V_qt[256][16 u32] = 1024 V4 + V_s[256].
+        const v_tile_base: usize = (@as(usize, h) * n_tiles + tile) * fa256_d;
+        var vi: u32 = tid;
+        while (vi < fa256_d * 4) : (vi += 128) {
+            const d_i = vi >> 2; // 0..255
+            const c4 = vi & 3; // 0..3
+            const v: V4 = v_v4[(v_tile_base + d_i) * 4 + c4];
+            const off = d_i * fa256_pv_stride + c4 * 4;
+            fa256_sk_svt[off + 0] = v[0];
+            fa256_sk_svt[off + 1] = v[1];
+            fa256_sk_svt[off + 2] = v[2];
+            fa256_sk_svt[off + 3] = v[3];
+        }
+        fa256_svs[tid] = v_s[v_tile_base + tid];
+        fa256_svs[tid + 128] = v_s[v_tile_base + tid + 128];
+        barSync();
+
+        // 2e. Output O[16, 256] += (P_u8[16, 64] @ V_qt_s8[256, 64]^T) * (tile_scale / 255) * V_s[d]
+        //     via 2 x 32 = 64 IMMA.16832 u8.s8 (142 TOPS!).
+        const s_p0: f32 = tile_scale0 * (1.0 / 255.0);
+        const s_p1: f32 = tile_scale1 * (1.0 / 255.0);
+        var pv_a0: [2][4]u32 = undefined;
+        inline for (0..2) |kw| {
+            const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
+            const col1: u32 = col0 + 4;
+            pv_a0[kw][0] = fa256_sp[wr0 * fa256_pv_stride + col0];
+            pv_a0[kw][1] = fa256_sp[wr1 * fa256_pv_stride + col0];
+            pv_a0[kw][2] = fa256_sp[wr0 * fa256_pv_stride + col1];
+            pv_a0[kw][3] = fa256_sp[wr1 * fa256_pv_stride + col1];
+        }
+
+        inline for (0..32) |di| {
+            var pv_i32: [4]i32 = .{ 0, 0, 0, 0 };
+            const d_row: u32 = @as(u32, @intCast(di)) * 8 + group;
+            inline for (0..2) |kw| {
+                const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
+                const col1: u32 = col0 + 4;
+                const b0 = fa256_sk_svt[d_row * fa256_pv_stride + col0];
+                const b1 = fa256_sk_svt[d_row * fa256_pv_stride + col1];
+                imma16832U8S8Acc(&pv_i32, pv_a0[kw][0], pv_a0[kw][1], pv_a0[kw][2], pv_a0[kw][3], b0, b1);
+            }
+            const c0: u32 = @as(u32, @intCast(di)) * 8 + tid4 * 2;
+            const c1: u32 = c0 + 1;
+            const vs0 = fa256_svs[c0];
+            const vs1 = fa256_svs[c1];
+            out_acc[di][0] = @mulAdd(f32, @floatFromInt(pv_i32[0]), vs0 * s_p0, out_acc[di][0]);
+            out_acc[di][1] = @mulAdd(f32, @floatFromInt(pv_i32[1]), vs1 * s_p0, out_acc[di][1]);
+            out_acc[di][2] = @mulAdd(f32, @floatFromInt(pv_i32[2]), vs0 * s_p1, out_acc[di][2]);
+            out_acc[di][3] = @mulAdd(f32, @floatFromInt(pv_i32[3]), vs1 * s_p1, out_acc[di][3]);
+        }
+        barSync();
+    }
+
+    // 3. Normalize and write O[s_q, n_head, 256].
+    const inv_sum0: f32 = if (row_sum0 > 0.0) 1.0 / row_sum0 else 0.0;
+    const inv_sum1: f32 = if (row_sum1 > 0.0) 1.0 / row_sum1 else 0.0;
+    inline for (0..32) |di| {
+        const c0: u32 = @as(u32, @intCast(di)) * 8 + tid4 * 2;
+        const c1: u32 = c0 + 1;
+        if (gr0 < s_q) {
+            const dst0 = out + (@as(usize, gr0) * n_head + h) * fa256_d;
+            dst0[c0] = out_acc[di][0] * inv_sum0;
+            dst0[c1] = out_acc[di][1] * inv_sum0;
+        }
+        if (gr1 < s_q) {
+            const dst1 = out + (@as(usize, gr1) * n_head + h) * fa256_d;
+            dst1[c0] = out_acc[di][2] * inv_sum1;
+            dst1[c1] = out_acc[di][3] * inv_sum1;
+        }
+    }
+}
+
+/// Add a `[dim]` f32 bias vector in-place to every row of `x[n_rows, dim]` f32.
+/// Grid: (ceil(n_rows * dim / 256), 1, 1), Block: (256, 1, 1).
+export fn ditAddBiasF32(
+    x: [*]f32,
+    bias: [*]const f32,
+    n_rows: u32,
+    dim: u32,
+) callconv(.kernel) void {
+    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const total: u32 = n_rows * dim;
+    if (idx >= total) return;
+    x[idx] += bias[idx % dim];
+}
+
+/// In-place Ideogram 4 AdaLN-4 post-processing on `[4 * dim]`:
+/// adds BF16 `bias`, then transforms chunks `[0..dim)` -> `1 + v`, `[dim..2*dim)` -> `tanh(v)`,
+/// `[2*dim..3*dim)` -> `1 + v`, `[3*dim..4*dim)` -> `tanh(v)`.
+/// Grid: (ceil(dim / 256), 1, 1), Block: (256, 1, 1).
+export fn ditAdalnSplit4(
+    mod: [*]f32,
+    bias_bf16: [*]const u16,
+    dim: u32,
+) callconv(.kernel) void {
+    const c: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    if (c >= dim) return;
+    const c0 = c;
+    const c1 = c + dim;
+    const c2 = c + 2 * dim;
+    const c3 = c + 3 * dim;
+    mod[c0] = 1.0 + (mod[c0] + bf16ToF32(bias_bf16[c0]));
+    mod[c1] = fastTanh(mod[c1] + bf16ToF32(bias_bf16[c1]));
+    mod[c2] = 1.0 + (mod[c2] + bf16ToF32(bias_bf16[c2]));
+    mod[c3] = fastTanh(mod[c3] + bf16ToF32(bias_bf16[c3]));
+}
+
+inline fn fastTanh(x: f32) f32 {
+    const ax = @abs(x);
+    const e = if (ax > 10.0) 0.0 else fastExp(-2.0 * ax);
+    const t = (1.0 - e) / (1.0 + e);
+    return if (x >= 0.0) t else -t;
+}

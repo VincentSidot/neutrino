@@ -357,7 +357,7 @@ pub fn main(init: std.process.Init) Error!void {
             std.debug.print("warning: --tts-dir ignored (rebuild with -Denable-tts=true or -Dprofile=voice-1m)\n", .{});
         }
 
-        var image_pipe: ?image_gen.QwenImage21Pipeline = null;
+        var image_pipe: ?image_gen.AutoPipeline = null;
         defer if (image_pipe) |*p| p.deinit(gpa);
         var image_bridge: ImageArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
         var image_backend: ?image_gen.ImageGenBackend = null;
@@ -365,7 +365,7 @@ pub fn main(init: std.process.Init) Error!void {
             const tp = image_te_path orelse return error.InvalidArguments;
             const vp = image_vae_path orelse return error.InvalidArguments;
             const tk = image_tokenizer_dir orelse return error.InvalidArguments;
-            image_pipe = try image_gen.QwenImage21Pipeline.open(gpa, io, image_gen_kernel_image, .{
+            image_pipe = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
                 .dit_path = dp,
                 .te_path = tp,
                 .vae_path = vp,
@@ -383,7 +383,7 @@ pub fn main(init: std.process.Init) Error!void {
                 .idle_ttl_ms = 0,
             });
             image_backend = image_pipe.?.backend();
-            std.debug.print("loaded Qwen-Image-2.1 ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)\n", .{dp});
+            std.debug.print("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)\n", .{ image_pipe.?.familyName(), dp });
         }
 
         try serve.http.serveMultiClient(gpa, io, &sched, .{
@@ -469,9 +469,9 @@ fn printUsage() void {
         \\  --tts-voices-dir <dir>      Directory of cached <voice>.vxp speaker prompt files
         \\  --tts-voice <name>          Default speaker voice name (default: amy)
         \\  --tts-ttl-s <sec>           Idle VRAM residency TTL for TTS before evicting to pinned RAM (default: 120)
-        \\  --image-dit <path>          Qwen-Image-2.1 int8_convrot DiT safetensors for /v1/images/generations & /edits (0 MiB VRAM at rest)
+        \\  --image-dit <path>          DiT int8_convrot safetensors (auto-detects Qwen-Image-2.1 or Ideogram 4.6; 0 MiB VRAM at rest)
         \\  --image-te <path>           Shared Qwen3-VL 8B int8_convrot text encoder safetensors (required with --image-dit)
-        \\  --image-vae <path>          Qwen-Image-2.1 RGBA VAE safetensors (required with --image-dit)
+        \\  --image-vae <path>          Matching VAE safetensors (Qwen-Image-2.1 RGBA VAE or Flux.2 VAE; required with --image-dit)
         \\  --image-tokenizer <dir>     HuggingFace Qwen2.5 tokenizer dir with vocab.json + merges.txt (required with --image-dit)
         \\
     , .{});

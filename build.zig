@@ -546,6 +546,12 @@ pub fn build(b: *std.Build) void {
             .path = "tests/qwen_image21_e2e.zig",
             .about = "Validate Qwen3-VL 8B parity + full ephemeral 1024x1024 Qwen-Image-2.1 Turbo E2E pipeline (GPU)",
         },
+        .{
+            .name = "ideogram46",
+            .step = "test-ideogram46",
+            .path = "tests/ideogram46_test.zig",
+            .about = "Validate Ideogram 4.6 TE 13-tap, Flux2 VAE, FA256, and DiT against ComfyUI (GPU)",
+        },
     }) |ih| {
         const mod = b.createModule(.{
             .root_source_file = b.path(ih.path),
@@ -554,6 +560,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "cuda", .module = cuda_mod },
                 .{ .name = "image_gen", .module = image_gen_mod },
+                .{ .name = "tokenizer", .module = tokenizer_mod },
             },
         });
         mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = image_gen_image });

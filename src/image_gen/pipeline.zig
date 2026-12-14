@@ -13,10 +13,13 @@ const std = @import("std");
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
+const weights = @import("weights");
 const root = @import("root.zig");
 const png = @import("png.zig");
 const vae_mod = @import("vae.zig");
+const flux2_vae_mod = @import("flux2_vae.zig");
 const dit_mod = @import("qwen_image21.zig");
+const ideogram_mod = @import("ideogram46.zig");
 const te_mod = @import("qwen3vl.zig");
 
 const Allocator = std.mem.Allocator;
@@ -36,7 +39,8 @@ pub const GenerateRequest = struct {
     prompt: []const u8,
     width: u32 = 1024,
     height: u32 = 1024,
-    steps: u32 = 6,
+    /// Optional denoising steps (`null` uses model default: `6` for Qwen-Image-2.1 Turbo, `12` for Ideogram 4.6).
+    steps: ?u32 = null,
     shift: f32 = 0.69,
     seed: ?u64 = null,
     /// Emit 4-channel RGBA PNG (`true`) or standard 3-channel RGB PNG (`false`).
@@ -68,7 +72,7 @@ pub const Error = error{
     InvalidPrompt,
     VramLimitExceeded,
     OutOfMemory,
-} || dit_mod.Error || te_mod.Error || vae_mod.Error || tokenizer.Error || vision.image.Error;
+} || dit_mod.Error || ideogram_mod.Error || te_mod.Error || vae_mod.Error || flux2_vae_mod.Error || tokenizer.Error || vision.image.Error;
 
 /// Model-agnostic ephemeral image generation handle (used by `src/serve/image_http.zig`).
 pub const ImageGenBackend = struct {
@@ -170,7 +174,8 @@ pub const QwenImage21Pipeline = struct {
         if (req.prompt.len == 0) return error.InvalidPrompt;
         if (req.width < 64 or req.height < 64 or req.width > 2048 or req.height > 2048) return error.InvalidDimensions;
         if (req.width % 16 != 0 or req.height % 16 != 0) return error.InvalidDimensions;
-        if (req.steps == 0 or req.steps > 100) return error.InvalidDimensions;
+        const steps = req.steps orelse 6;
+        if (steps == 0 or steps > 100) return error.InvalidDimensions;
 
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -255,7 +260,7 @@ pub const QwenImage21Pipeline = struct {
                 cond.n_tokens,
                 ref_latents.items,
                 tok_res.image_slots,
-                .{ .steps = req.steps, .shift = req.shift, .use_prefix_cache = true },
+                .{ .steps = req.steps orelse 6, .shift = req.shift, .use_prefix_cache = true },
                 null,
             );
         };
@@ -304,6 +309,283 @@ pub const QwenImage21Pipeline = struct {
         if (self.vram_hooks) |h| h.release(h.ctx);
     }
 };
+
+/// Ephemeral `Ideogram 4.6` + `Flux.2 VAE` T2I + multi-ref Edit pipeline (`0 MiB` VRAM at rest).
+pub const Ideogram46Pipeline = struct {
+    fns: root.KernelFns,
+    tok: tokenizer.Tokenizer,
+    te: te_mod.Qwen3VlEncoder,
+    dit: ideogram_mod.Ideogram46Dit,
+    vae: flux2_vae_mod.Flux2Vae,
+    model_name: []const u8,
+    cuda_ctx: ?cuda.Context = null,
+    vram_hooks: ?VramHooks = null,
+    mu: std.Io.Mutex = .init,
+
+    /// Load kernel module, HF BPE tokenizer, and parse all 3 Safetensors headers (`0 MiB` weight VRAM).
+    pub fn open(gpa: Allocator, io: std.Io, kernel_image: [:0]const u8, cfg: QwenImage21Config) Error!Ideogram46Pipeline {
+        const cuda_ctx = cuda.Context.current() catch null;
+        var fns = try root.KernelFns.load(kernel_image);
+        errdefer fns.unload();
+
+        var tok = try tokenizer.Tokenizer.fromHfDir(gpa, io, cfg.tokenizer_dir);
+        errdefer tok.deinit();
+
+        var te = try te_mod.Qwen3VlEncoder.open(gpa, io, cfg.te_path);
+        errdefer te.deinit(gpa);
+        te.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+
+        var dit = try ideogram_mod.Ideogram46Dit.open(gpa, io, cfg.dit_path);
+        errdefer dit.deinit(gpa);
+        dit.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+
+        var vae = try flux2_vae_mod.Flux2Vae.open(gpa, io, cfg.vae_path);
+        errdefer vae.deinit();
+        vae.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+
+        return .{
+            .fns = fns,
+            .tok = tok,
+            .te = te,
+            .dit = dit,
+            .vae = vae,
+            .model_name = cfg.model_name,
+            .cuda_ctx = cuda_ctx,
+            .vram_hooks = cfg.vram_hooks,
+        };
+    }
+
+    /// Release all host resources (`0 MiB` GPU VRAM was resident).
+    pub fn deinit(self: *Ideogram46Pipeline, gpa: Allocator) void {
+        self.vae.deinit();
+        self.dit.deinit(gpa);
+        self.te.deinit(gpa);
+        self.tok.deinit();
+        self.fns.unload();
+        self.* = undefined;
+    }
+
+    /// Return a model-agnostic `ImageGenBackend` view over this pipeline.
+    pub fn backend(self: *Ideogram46Pipeline) ImageGenBackend {
+        return .{
+            .ctx = self,
+            .model_name = self.model_name,
+            .generateFn = generateErased,
+        };
+    }
+
+    fn generateErased(ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
+        const self: *Ideogram46Pipeline = @ptrCast(@alignCast(ctx));
+        return self.generate(gpa, io, req);
+    }
+
+    /// Run one ephemeral `Ideogram 4.6` generation or multi-ref edit (`0 MiB` VRAM on return).
+    pub fn generate(self: *Ideogram46Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
+        if (req.prompt.len == 0) return error.InvalidPrompt;
+        if (req.width < 64 or req.height < 64 or req.width > 2048 or req.height > 2048 or
+            req.width % 16 != 0 or req.height % 16 != 0)
+        {
+            return error.InvalidDimensions;
+        }
+
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.cuda_ctx) |c| try c.setCurrent();
+
+        const h_lat: u32 = req.height / 16;
+        const w_lat: u32 = req.width / 16;
+        const seed: u64 = req.seed orelse @as(u64, @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .awake).nanoseconds))));
+
+        // 1. Optional reference images: decode via `vision.image` & encode via ephemeral Flux.2 VAE.
+        var ref_bufs: std.ArrayList([]f32) = .empty;
+        defer {
+            for (ref_bufs.items) |b| gpa.free(b);
+            ref_bufs.deinit(gpa);
+        }
+        var ref_latents: std.ArrayList(ideogram_mod.RefLatent) = .empty;
+        defer ref_latents.deinit(gpa);
+
+        var vae_ms: f64 = 0.0;
+        if (req.ref_images.len > 0) {
+            const t_enc0 = std.Io.Timestamp.now(io, .awake);
+            try self.acquireVram(3500 * 1024 * 1024);
+            defer self.releaseVram();
+            for (req.ref_images) |img_bytes| {
+                var rgb = try vision.image.decode(gpa, img_bytes);
+                defer rgb.deinit(gpa);
+                const rh: u32 = @max((rgb.height / 16) * 16, 16);
+                const rw: u32 = @max((rgb.width / 16) * 16, 16);
+                const rgb_01 = try rgbToF3201Crop(gpa, rgb, rw, rh);
+                defer gpa.free(rgb_01);
+
+                const z = try self.vae.encode(gpa, io, &self.fns, rgb_01, rh, rw, null);
+                errdefer gpa.free(z);
+                ideogram_mod.processLatentIn(z, rh / 16, rw / 16);
+                try ref_bufs.append(gpa, z);
+                try ref_latents.append(gpa, .{ .data = z, .h_lat = rh / 16, .w_lat = rw / 16 });
+            }
+            const t_enc1 = std.Io.Timestamp.now(io, .awake);
+            vae_ms += @as(f64, @floatFromInt(t_enc0.durationTo(t_enc1).nanoseconds)) / 1e6;
+        }
+
+        // 2. Tokenize prompt with Ideogram 4 ChatML template (anti-injection: user text allow_special=false).
+        const ids = try tokenizeIdeogram4Prompt(gpa, &self.tok, req.prompt);
+        defer gpa.free(ids);
+
+        // 3. Ephemeral Qwen3-VL 8B 13-layer tap encoder (`[seq, 53248]`, `~7.4 GiB -> 0 MiB`).
+        const t_te0 = std.Io.Timestamp.now(io, .awake);
+        var cond = blk: {
+            try self.acquireVram(7600 * 1024 * 1024);
+            defer self.releaseVram();
+            break :blk try self.te.encodeTokens(gpa, io, &self.fns, ids, .{
+                .crop_system_turn = false,
+                .tap_layers = &te_mod.ideogram4_tap_layers,
+            }, null);
+        };
+        defer cond.deinit(gpa);
+        const t_te1 = std.Io.Timestamp.now(io, .awake);
+        const te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
+
+        // 4. Ephemeral Ideogram 4.6 34L DiT denoising (`~9.5 GiB -> 0 MiB`).
+        const noise = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * ideogram_mod.in_channels);
+        defer gpa.free(noise);
+        fillGaussian(noise, seed);
+
+        const t_dit0 = std.Io.Timestamp.now(io, .awake);
+        const lat = blk: {
+            const est_vram: u64 = if (ref_latents.items.len > 0) 11 * 1024 * 1024 * 1024 else 10 * 1024 * 1024 * 1024;
+            try self.acquireVram(est_vram);
+            defer self.releaseVram();
+            break :blk try self.dit.sample(
+                gpa,
+                io,
+                &self.fns,
+                noise,
+                h_lat,
+                w_lat,
+                cond.hidden,
+                cond.n_tokens,
+                ref_latents.items,
+                .{ .steps = req.steps orelse 12 },
+                null,
+            );
+        };
+        defer gpa.free(lat);
+        const t_dit1 = std.Io.Timestamp.now(io, .awake);
+        const dit_ms = @as(f64, @floatFromInt(t_dit0.durationTo(t_dit1).nanoseconds)) / 1e6;
+
+        ideogram_mod.processLatentOut(lat, h_lat, w_lat);
+
+        // 5. Ephemeral Flux.2 VAE decode (`~3.0 GiB -> 0 MiB`) + pure-Zig PNG encode.
+        const t_dec0 = std.Io.Timestamp.now(io, .awake);
+        const rgb_out = blk: {
+            try self.acquireVram(3500 * 1024 * 1024);
+            defer self.releaseVram();
+            break :blk try self.vae.decode(gpa, io, &self.fns, lat, h_lat, w_lat, null);
+        };
+        defer gpa.free(rgb_out);
+        const t_dec1 = std.Io.Timestamp.now(io, .awake);
+        vae_ms += @as(f64, @floatFromInt(t_dec0.durationTo(t_dec1).nanoseconds)) / 1e6;
+
+        const png_bytes = try png.encodeFromRgb01F32(gpa, rgb_out, req.width, req.height);
+        return .{
+            .png_bytes = png_bytes,
+            .width = req.width,
+            .height = req.height,
+            .seed = seed,
+            .te_ms = te_ms,
+            .dit_ms = dit_ms,
+            .vae_ms = vae_ms,
+        };
+    }
+
+    fn acquireVram(self: *const Ideogram46Pipeline, need_bytes: u64) Error!void {
+        if (self.vram_hooks) |h| {
+            if (!h.acquire(h.ctx, need_bytes)) return error.VramLimitExceeded;
+        }
+    }
+
+    fn releaseVram(self: *const Ideogram46Pipeline) void {
+        if (self.vram_hooks) |h| h.release(h.ctx);
+    }
+};
+
+/// Auto-detecting ephemeral image generation pipeline (`Qwen-Image-2.1` or `Ideogram 4.6`).
+pub const AutoPipeline = union(enum) {
+    qwen_image21: QwenImage21Pipeline,
+    ideogram46: Ideogram46Pipeline,
+
+    /// Peek `cfg.dit_path` Safetensors header and open the matching ephemeral pipeline (`0 MiB` VRAM).
+    pub fn open(gpa: Allocator, io: std.Io, kernel_image: [:0]const u8, cfg: QwenImage21Config) Error!AutoPipeline {
+        const is_ideogram = blk: {
+            var sf = try weights.safetensors.SafetensorsFile.open(gpa, io, cfg.dit_path);
+            defer sf.deinit();
+            break :blk sf.tensors.contains("layers.0.attention.qkv.weight");
+        };
+        if (is_ideogram) {
+            var c = cfg;
+            if (std.mem.eql(u8, c.model_name, "qwen-image-2.1-turbo")) c.model_name = "ideogram-4.6";
+            return .{ .ideogram46 = try Ideogram46Pipeline.open(gpa, io, kernel_image, c) };
+        }
+        return .{ .qwen_image21 = try QwenImage21Pipeline.open(gpa, io, kernel_image, cfg) };
+    }
+
+    /// Release all host resources.
+    pub fn deinit(self: *AutoPipeline, gpa: Allocator) void {
+        switch (self.*) {
+            .qwen_image21 => |*p| p.deinit(gpa),
+            .ideogram46 => |*p| p.deinit(gpa),
+        }
+        self.* = undefined;
+    }
+
+    /// Return a model-agnostic `ImageGenBackend` handle.
+    pub fn backend(self: *AutoPipeline) ImageGenBackend {
+        return switch (self.*) {
+            .qwen_image21 => |*p| p.backend(),
+            .ideogram46 => |*p| p.backend(),
+        };
+    }
+
+    /// Human-readable model family name.
+    pub fn familyName(self: *const AutoPipeline) []const u8 {
+        return switch (self.*) {
+            .qwen_image21 => "Qwen-Image-2.1",
+            .ideogram46 => "Ideogram-4.6",
+        };
+    }
+};
+
+fn tokenizeIdeogram4Prompt(gpa: Allocator, tok: *const tokenizer.Tokenizer, prompt: []const u8) tokenizer.Error![]u32 {
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(gpa);
+    const pfx = try tok.encode(gpa, "<|im_start|>user\n", true);
+    defer gpa.free(pfx);
+    try ids.appendSlice(gpa, pfx);
+    const body = try tok.encode(gpa, prompt, false);
+    defer gpa.free(body);
+    try ids.appendSlice(gpa, body);
+    const sfx = try tok.encode(gpa, assistant_suffix, true);
+    defer gpa.free(sfx);
+    try ids.appendSlice(gpa, sfx);
+    return try ids.toOwnedSlice(gpa);
+}
+
+fn rgbToF3201Crop(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
+    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * 3);
+    for (0..target_h) |y| {
+        const sy = @min(y, rgb.height - 1);
+        for (0..target_w) |x| {
+            const sx = @min(x, rgb.width - 1);
+            const sp = (sy * rgb.width + sx) * 3;
+            const dp = (y * target_w + x) * 3;
+            out[dp + 0] = @as(f32, @floatFromInt(rgb.pixels[sp + 0])) / 255.0;
+            out[dp + 1] = @as(f32, @floatFromInt(rgb.pixels[sp + 1])) / 255.0;
+            out[dp + 2] = @as(f32, @floatFromInt(rgb.pixels[sp + 2])) / 255.0;
+        }
+    }
+    return out;
+}
 
 const PromptTokens = struct {
     ids: []u32,

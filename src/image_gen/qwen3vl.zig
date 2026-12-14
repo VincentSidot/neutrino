@@ -51,22 +51,31 @@ pub const Error = error{
     OutOfMemory,
 } || cuda.Error || weights.safetensors.Error;
 
+/// Ideogram 4 / 4.6 13-layer tap indices (0-based outputs of `Qwen3-VL 8B` layers).
+pub const ideogram4_tap_layers = [_]u32{ 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35 };
+
 /// Conditioning output options for `Qwen3VlEncoder.encodeTokens`.
 pub const EncodeOptions = struct {
     /// Drop the system turn (everything before the 2nd `<|im_start|>`, matching `QwenImage21TEModel`).
     crop_system_turn: bool = true,
-    /// Apply final `model.norm` (`false` for `Qwen-Image-2.1`, `true` if a model wants normalized states).
+    /// Apply final `model.norm` (`false` for `Qwen-Image-2.1` & `Ideogram 4.6`, `true` if normalized states requested).
     apply_final_norm: bool = false,
     /// Optional early stop layer count (`num_layers` = all 36 layers; `1` = layer 0 parity debug).
     max_layers: u32 = num_layers,
+    /// Optional sorted ascending 0-based layer output indices to tap and interleave into
+    /// `[n_tokens, 4096 * tap_layers.len]` (`(seq, 4096, n_taps)` row-major, matching `Ideogram4TEModel`).
+    /// Empty slice keeps the default single last-layer output `[n_tokens, 4096]`.
+    tap_layers: []const u32 = &.{},
 };
 
 /// Result returned by `Qwen3VlEncoder.encodeTokens`.
 pub const ConditionResult = struct {
-    /// Hidden states `[n_tokens, 4096]` in row-major `f32`.
+    /// Hidden states `[n_tokens, hidden_dim]` in row-major `f32`.
     hidden: []f32,
     /// Number of conditioning tokens kept after cropping.
     n_tokens: u32,
+    /// Feature dimension per token (`4096` normally, `4096 * tap_layers.len` when multi-layer tapped).
+    hidden_dim: u32 = hidden_size,
 
     /// Free the returned hidden state slice.
     pub fn deinit(self: *ConditionResult, gpa: Allocator) void {
@@ -218,6 +227,31 @@ pub const Qwen3VlEncoder = struct {
         try cuda.memory.copyHtoD(x_dev, std.mem.sliceAsBytes(embeds));
         try cuda.memory.copyHtoD(rope_dev, std.mem.sliceAsBytes(rope_cs));
 
+        // Optional crop offset before 2nd `<|im_start|>` (QwenImage21TEModel).
+        var drop: usize = 0;
+        if (opts.crop_system_turn) {
+            var seen: u32 = 0;
+            for (token_ids, 0..) |tid, i| {
+                if (tid == im_start_token_id) {
+                    seen += 1;
+                    if (seen == 2) {
+                        drop = i;
+                        break;
+                    }
+                }
+            }
+        }
+        const keep_tokens: u32 = n_seq - @as(u32, @intCast(drop));
+        const src_off = @as(u64, drop) * hidden_size * @sizeOf(f32);
+
+        const n_taps: usize = opts.tap_layers.len;
+        const out_dim: u32 = if (n_taps > 0) hidden_size * @as(u32, @intCast(n_taps)) else hidden_size;
+        const out = try gpa.alloc(f32, @as(usize, keep_tokens) * out_dim);
+        errdefer gpa.free(out);
+        const tap_scratch: ?[]f32 = if (n_taps > 0) try gpa.alloc(f32, @as(usize, keep_tokens) * hidden_size) else null;
+        defer if (tap_scratch) |ts| gpa.free(ts);
+        var next_tap: usize = 0;
+
         // 4. Execute Transformer layers (`0 .. n_run_layers`).
         for (0..n_run_layers) |li| {
             const ly = self.layout.layers[li];
@@ -290,48 +324,46 @@ pub const Qwen3VlEncoder = struct {
             }, .{ gate_dev, up_dev, xq_dev, xs_dev, intermediate_size });
 
             try launchGemmI8(fns, xq_dev, xs_dev, w_dev, ly.down_proj, x_dev, x_dev, n_seq, hidden_size, intermediate_size, 2, stream);
+
+            // Capture multi-layer tap if requested (Ideogram 4 / 4.6: permute (n_taps, seq, 4096) -> (seq, 4096, n_taps)).
+            if (next_tap < n_taps and opts.tap_layers[next_tap] == li) {
+                if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+                const tmp = tap_scratch.?;
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(tmp), x_dev + src_off);
+                for (0..keep_tokens) |ti| {
+                    const src_row = tmp[ti * hidden_size ..][0..hidden_size];
+                    const dst_base = ti * @as(usize, out_dim);
+                    for (0..hidden_size) |c| {
+                        out[dst_base + c * n_taps + next_tap] = src_row[c];
+                    }
+                }
+                next_tap += 1;
+            }
         }
 
         if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
 
-        // 5. Optional crop before 2nd `<|im_start|>` (QwenImage21TEModel).
-        var drop: usize = 0;
-        if (opts.crop_system_turn) {
-            var seen: u32 = 0;
-            for (token_ids, 0..) |tid, i| {
-                if (tid == im_start_token_id) {
-                    seen += 1;
-                    if (seen == 2) {
-                        drop = i;
-                        break;
+        if (n_taps == 0) {
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), x_dev + src_off);
+
+            if (opts.apply_final_norm) {
+                // Apply CPU RMSNorm using `model.norm.weight` if requested.
+                var norm_bf16: [hidden_size]u16 = undefined;
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&norm_bf16), w_dev + self.layout.final_norm);
+                for (0..keep_tokens) |ti| {
+                    const row = out[ti * hidden_size ..][0..hidden_size];
+                    var ss: f64 = 0.0;
+                    for (row) |v| ss += @as(f64, v) * @as(f64, v);
+                    const inv_rms: f32 = @floatCast(1.0 / @sqrt(ss / @as(f64, hidden_size) + 1e-6));
+                    for (0..hidden_size) |c| {
+                        const w: f32 = @bitCast(@as(u32, norm_bf16[c]) << 16);
+                        row[c] = row[c] * inv_rms * w;
                     }
                 }
             }
         }
 
-        const keep_tokens: u32 = n_seq - @as(u32, @intCast(drop));
-        const out = try gpa.alloc(f32, @as(usize, keep_tokens) * hidden_size);
-        errdefer gpa.free(out);
-        const src_off = @as(u64, drop) * hidden_size * @sizeOf(f32);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), x_dev + src_off);
-
-        if (opts.apply_final_norm) {
-            // Apply CPU RMSNorm using `model.norm.weight` if requested (e.g. Ideogram 4.6).
-            var norm_bf16: [hidden_size]u16 = undefined;
-            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&norm_bf16), w_dev + self.layout.final_norm);
-            for (0..keep_tokens) |ti| {
-                const row = out[ti * hidden_size ..][0..hidden_size];
-                var ss: f64 = 0.0;
-                for (row) |v| ss += @as(f64, v) * @as(f64, v);
-                const inv_rms: f32 = @floatCast(1.0 / @sqrt(ss / @as(f64, hidden_size) + 1e-6));
-                for (0..hidden_size) |c| {
-                    const w: f32 = @bitCast(@as(u32, norm_bf16[c]) << 16);
-                    row[c] = row[c] * inv_rms * w;
-                }
-            }
-        }
-
-        return .{ .hidden = out, .n_tokens = keep_tokens };
+        return .{ .hidden = out, .n_tokens = keep_tokens, .hidden_dim = out_dim };
     }
 };
 

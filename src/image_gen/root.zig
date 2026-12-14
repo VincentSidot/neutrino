@@ -16,22 +16,34 @@ const cuda = @import("cuda");
 pub const vae = @import("vae.zig");
 /// See `vae.QwenImage21Vae`.
 pub const QwenImage21Vae = vae.QwenImage21Vae;
+/// Ephemeral `Flux.2` / `Ideogram 4.6` 32-channel `AutoencoderKL` VAE (`0 MiB` at rest).
+pub const flux2_vae = @import("flux2_vae.zig");
+/// See `flux2_vae.Flux2Vae`.
+pub const Flux2Vae = flux2_vae.Flux2Vae;
 /// Ephemeral `Qwen-Image-2.1` 32L Single-Stream DiT (`0 MiB` at rest, Prefix KV Cache).
 pub const qwen_image21 = @import("qwen_image21.zig");
 /// See `qwen_image21.QwenImage21Dit`.
 pub const QwenImage21Dit = qwen_image21.QwenImage21Dit;
+/// Ephemeral `Ideogram 4.6` 34L Single-Stream DiT (`0 MiB` at rest, T2I + multi-ref Edit).
+pub const ideogram46 = @import("ideogram46.zig");
+/// See `ideogram46.Ideogram46Dit`.
+pub const Ideogram46Dit = ideogram46.Ideogram46Dit;
 /// Shared ephemeral `Qwen3-VL 8B int8_convrot` condition encoder (`Qwen-Image-2.1` & `Ideogram 4.6`).
 pub const qwen3vl = @import("qwen3vl.zig");
 /// See `qwen3vl.Qwen3VlEncoder`.
 pub const Qwen3VlEncoder = qwen3vl.Qwen3VlEncoder;
 /// Minimal pure-Zig PNG encoder (`RGB` and `RGBA`, zero external dependencies).
 pub const png = @import("png.zig");
-/// High-level ephemeral T2I + multi-ref Edit pipeline (`ImageGenBackend`, `QwenImage21Pipeline`).
+/// High-level ephemeral T2I + multi-ref Edit pipelines (`QwenImage21Pipeline`, `Ideogram46Pipeline`, `AutoPipeline`).
 pub const pipeline = @import("pipeline.zig");
 /// See `pipeline.ImageGenBackend`.
 pub const ImageGenBackend = pipeline.ImageGenBackend;
 /// See `pipeline.QwenImage21Pipeline`.
 pub const QwenImage21Pipeline = pipeline.QwenImage21Pipeline;
+/// See `pipeline.Ideogram46Pipeline`.
+pub const Ideogram46Pipeline = pipeline.Ideogram46Pipeline;
+/// See `pipeline.AutoPipeline`.
+pub const AutoPipeline = pipeline.AutoPipeline;
 
 const DevicePtr = cuda.DevicePtr;
 
@@ -65,6 +77,18 @@ pub const KernelFns = struct {
     llm_swiglu_sep_convrot: cuda.Function,
     llm_rms_rope_half: cuda.Function,
     llm_causal_attn_gqa: cuda.Function,
+    vae_gn32_silu: cuda.Function,
+    dit_rms_scale_convrot: cuda.Function,
+    dit_rms_gate_res_add: cuda.Function,
+    dit_rms_norm_f32: cuda.Function,
+    dit_qkv_rms_rope_256: cuda.Function,
+    fa_k_mean_256: cuda.Function,
+    fa_quant_q_256: cuda.Function,
+    fa_quant_k_256: cuda.Function,
+    fa_quant_v_256: cuda.Function,
+    fa_int8_imma_256: cuda.Function,
+    dit_add_bias_f32: cuda.Function,
+    dit_adaln_split4: cuda.Function,
 
     /// Load compiled `image_gen` NVPTX/CUBIN module (0 MiB weight VRAM).
     pub fn load(kernel_image: [:0]const u8) cuda.Error!KernelFns {
@@ -97,6 +121,18 @@ pub const KernelFns = struct {
             .llm_swiglu_sep_convrot = try module.function("llmSwigluSepConvrot256QuantI8"),
             .llm_rms_rope_half = try module.function("llmRmsNormRopeSplitHalf"),
             .llm_causal_attn_gqa = try module.function("llmCausalAttnF32Gqa"),
+            .vae_gn32_silu = try module.function("vaeGroupNorm32Silu"),
+            .dit_rms_scale_convrot = try module.function("ditRmsScaleConvrot256QuantI8"),
+            .dit_rms_gate_res_add = try module.function("ditRmsGateResidualAdd"),
+            .dit_rms_norm_f32 = try module.function("ditRmsNormF32"),
+            .dit_qkv_rms_rope_256 = try module.function("ditQkvRmsRope256"),
+            .fa_k_mean_256 = try module.function("flashAttnKMean256"),
+            .fa_quant_q_256 = try module.function("flashAttnQuantQ256"),
+            .fa_quant_k_256 = try module.function("flashAttnQuantK256"),
+            .fa_quant_v_256 = try module.function("flashAttnQuantV256"),
+            .fa_int8_imma_256 = try module.function("flashAttnInt8Imma256"),
+            .dit_add_bias_f32 = try module.function("ditAddBiasF32"),
+            .dit_adaln_split4 = try module.function("ditAdalnSplit4"),
         };
     }
 
@@ -165,25 +201,31 @@ pub const KernelFns = struct {
 
         /// Compute 256-byte aligned scratch offsets for `(s_q, s_kv, n_head)` (`d_head = 128`).
         pub fn init(s_q: u32, s_kv: u32, n_head: u32) AttnScratch {
+            return initForDim(s_q, s_kv, n_head, 128);
+        }
+
+        /// Compute 256-byte aligned scratch offsets for arbitrary `d_head` (`128` or `256`).
+        pub fn initForDim(s_q: u32, s_kv: u32, n_head: u32, d_head: u32) AttnScratch {
             const h: u64 = n_head;
+            const d: u64 = d_head;
             const sq: u64 = s_q;
             const skv: u64 = s_kv;
             const n_tiles: u64 = (skv + 63) / 64;
             var cur: u64 = 0;
             const off_k_mean = cur;
-            cur = alignUp(cur + h * 128 * @sizeOf(f32), 256);
+            cur = alignUp(cur + h * d * @sizeOf(f32), 256);
             const off_q_q = cur;
-            cur = alignUp(cur + h * sq * 128, 256);
+            cur = alignUp(cur + h * sq * d, 256);
             const off_q_s = cur;
             cur = alignUp(cur + h * sq * @sizeOf(f32), 256);
             const off_k_q = cur;
-            cur = alignUp(cur + h * skv * 128, 256);
+            cur = alignUp(cur + h * skv * d, 256);
             const off_k_s = cur;
             cur = alignUp(cur + h * skv * @sizeOf(f32), 256);
             const off_v_qt = cur;
-            cur = alignUp(cur + h * n_tiles * 128 * 64, 256);
+            cur = alignUp(cur + h * n_tiles * d * 64, 256);
             const off_v_s = cur;
-            cur = alignUp(cur + h * n_tiles * 128 * @sizeOf(f32), 256);
+            cur = alignUp(cur + h * n_tiles * d * @sizeOf(f32), 256);
             return .{
                 .off_k_mean = off_k_mean,
                 .off_q_q = off_q_q,
@@ -248,6 +290,76 @@ pub const KernelFns = struct {
         }, .{ v, d_vq, d_vs, s_kv, n_head, n_tiles });
 
         try cuda.launch(self.fa_int8_imma_128, .{
+            .grid = .{ .x = (s_q + 63) / 64, .y = n_head },
+            .block = .{ .x = 128 },
+            .stream = stream,
+        }, .{
+            d_qq,
+            d_qs,
+            d_kq,
+            d_ks,
+            d_vq,
+            d_vs,
+            out,
+            s_q,
+            s_kv,
+            n_head,
+            @as(u32, if (is_causal) 1 else 0),
+            causal_offset,
+        });
+    }
+
+    /// Launch pure INT8 Tensor Core FlashAttention (`d_head = 256`, SmoothK + `IMMA.16832`, Ideogram 4.6).
+    pub fn launchFlashAttnInt8Dim256(
+        self: *const KernelFns,
+        q: DevicePtr,
+        k: DevicePtr,
+        v: DevicePtr,
+        scratch_dev: DevicePtr,
+        scratch: AttnScratch,
+        out: DevicePtr,
+        s_q: u32,
+        s_kv: u32,
+        n_head: u32,
+        attn_scale: f32,
+        is_causal: bool,
+        causal_offset: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        const n_tiles: u32 = (s_kv + 63) / 64;
+        const d_km = scratch_dev + scratch.off_k_mean;
+        const d_qq = scratch_dev + scratch.off_q_q;
+        const d_qs = scratch_dev + scratch.off_q_s;
+        const d_kq = scratch_dev + scratch.off_k_q;
+        const d_ks = scratch_dev + scratch.off_k_s;
+        const d_vq = scratch_dev + scratch.off_v_qt;
+        const d_vs = scratch_dev + scratch.off_v_s;
+
+        try cuda.launch(self.fa_k_mean_256, .{
+            .grid = .{ .x = n_head },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ k, d_km, s_kv, n_head });
+
+        try cuda.launch(self.fa_quant_q_256, .{
+            .grid = .{ .x = (s_q + 7) / 8, .y = n_head },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ q, d_qq, d_qs, s_q, n_head, attn_scale });
+
+        try cuda.launch(self.fa_quant_k_256, .{
+            .grid = .{ .x = (s_kv + 7) / 8, .y = n_head },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ k, d_km, d_kq, d_ks, s_kv, n_head });
+
+        try cuda.launch(self.fa_quant_v_256, .{
+            .grid = .{ .x = n_tiles, .y = n_head },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ v, d_vq, d_vs, s_kv, n_head, n_tiles });
+
+        try cuda.launch(self.fa_int8_imma_256, .{
             .grid = .{ .x = (s_q + 63) / 64, .y = n_head },
             .block = .{ .x = 128 },
             .stream = stream,

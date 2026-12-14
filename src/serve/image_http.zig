@@ -38,7 +38,7 @@ const ParsedImageRequest = struct {
     prompt: []const u8,
     width: u32 = 1024,
     height: u32 = 1024,
-    steps: u32 = 6,
+    steps: ?u32 = null,
     shift: f32 = 0.69,
     seed: ?u64 = null,
     rgba: bool = false,
@@ -305,7 +305,7 @@ test "parseImageRequest validates OpenAI fields, size, and defaults" {
     try std.testing.expectEqualStrings("red panda astronaut", r.prompt);
     try std.testing.expectEqual(@as(u32, 768), r.width);
     try std.testing.expectEqual(@as(u32, 1024), r.height);
-    try std.testing.expectEqual(@as(u32, 6), r.steps);
+    try std.testing.expectEqual(@as(?u32, 6), r.steps);
     try std.testing.expectEqual(@as(?u64, 42), r.seed);
     try std.testing.expect(r.rgba);
     try std.testing.expectEqual(ResponseFormat.png, r.response_format);

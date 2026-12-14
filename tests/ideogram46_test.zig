@@ -1,0 +1,340 @@
+//! GPU validation harness for Ideogram 4.6 components (`#83` Lot 5b):
+//! 1. Pure INT8 FlashAttention `d_head = 256` (`flashAttnInt8Imma256`) vs CPU FP32 SDPA
+//! 2. `Qwen3VlEncoder` 13-layer tap (`[seq, 53248]`) vs ComfyUI `Ideogram4TEModel`
+//! 3. `Flux2Vae` decode & encode vs ComfyUI `flux2-vae.safetensors` (+ 1024x1024 timing & 0 MiB leak)
+
+const std = @import("std");
+const cuda = @import("cuda");
+const image_gen = @import("image_gen");
+const tokenizer = @import("tokenizer");
+
+const kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
+
+const te_path = "/home/vsidot/probe/ComfyUI/models/text_encoders/qwen3vl_8b_int8_convrot.safetensors";
+const vae_path = "/home/vsidot/probe/ComfyUI/models/vae/flux2-vae.safetensors";
+const dit_path = "/home/vsidot/probe/ComfyUI/models/diffusion_models/ideogram_4.6_int8_convrot.safetensors";
+const tok_dir = "/home/vsidot/probe/ComfyUI/comfy/text_encoders/qwen25_tokenizer";
+const ref_dir = "zig-out/ref_ideogram46";
+
+test "Ideogram 4.6 FA256, 13-layer TE, and Flux2 VAE match ComfyUI" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    try cuda.init();
+    const dev = try cuda.Device.get(0);
+    const ctx = try cuda.Context.create(dev, .{});
+    defer ctx.destroy() catch |err| std.log.warn("ctx destroy failed: {t}", .{err});
+
+    var fns = try image_gen.KernelFns.load(kernel_image);
+    defer fns.unload();
+
+    // 1. Validate `flashAttnInt8Imma256` against exact CPU FP32 attention
+    try testFlashAttn256(gpa, &fns);
+
+    // 2. Validate `Qwen3VlEncoder` 13-layer tap vs ComfyUI `Ideogram4TEModel`
+    try testIdeogram4Te(gpa, io, &fns);
+
+    // 3. Validate `Flux2Vae` decode & encode vs ComfyUI + 1024x1024 bench
+    try testFlux2Vae(gpa, io, &fns);
+
+    // 4. Validate `Ideogram46Dit` 1-step T2I & Edit parity + 1024x1024 12-step E2E PNG!
+    try testIdeogram46Dit(gpa, io, &fns);
+
+    std.debug.print("IDEOGRAM 4.6 FULL STACK (FA256 + TE + FLUX2 VAE + 34L DiT T2I/EDIT + E2E) ALL PASSED!\n", .{});
+}
+
+fn testFlashAttn256(gpa: std.mem.Allocator, fns: *const image_gen.KernelFns) !void {
+    const s_q: u32 = 137;
+    const s_kv: u32 = 199;
+    const n_head: u32 = 4;
+    const d: u32 = 256;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, d));
+
+    const q = try gpa.alloc(f32, s_q * n_head * d);
+    defer gpa.free(q);
+    const k = try gpa.alloc(f32, s_kv * n_head * d);
+    defer gpa.free(k);
+    const v = try gpa.alloc(f32, s_kv * n_head * d);
+    defer gpa.free(v);
+    var st: u32 = 0x1234_5678;
+    for (q) |*x| {
+        st = st *% 1664525 +% 1013904223;
+        x.* = (@as(f32, @floatFromInt(st >> 8)) / 16777216.0 - 0.5) * 2.0;
+    }
+    for (k) |*x| {
+        st = st *% 1664525 +% 1013904223;
+        x.* = (@as(f32, @floatFromInt(st >> 8)) / 16777216.0 - 0.5) * 2.0 + 0.3;
+    }
+    for (v) |*x| {
+        st = st *% 1664525 +% 1013904223;
+        x.* = (@as(f32, @floatFromInt(st >> 8)) / 16777216.0 - 0.5) * 2.0;
+    }
+
+    const q_dev = try cuda.memory.alloc(q.len * 4);
+    defer cuda.memory.free(q_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+    const k_dev = try cuda.memory.alloc(k.len * 4);
+    defer cuda.memory.free(k_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+    const v_dev = try cuda.memory.alloc(v.len * 4);
+    defer cuda.memory.free(v_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+    const out_dev = try cuda.memory.alloc(q.len * 4);
+    defer cuda.memory.free(out_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+    const sc = image_gen.KernelFns.AttnScratch.initForDim(s_q, s_kv, n_head, d);
+    const sc_dev = try cuda.memory.alloc(sc.total_bytes);
+    defer cuda.memory.free(sc_dev) catch |err| std.log.warn("free failed: {t}", .{err});
+
+    try cuda.memory.copyHtoD(q_dev, std.mem.sliceAsBytes(q));
+    try cuda.memory.copyHtoD(k_dev, std.mem.sliceAsBytes(k));
+    try cuda.memory.copyHtoD(v_dev, std.mem.sliceAsBytes(v));
+
+    try fns.launchFlashAttnInt8Dim256(q_dev, k_dev, v_dev, sc_dev, sc, out_dev, s_q, s_kv, n_head, scale, false, 0, null);
+    try cuda.Context.synchronize();
+
+    const got = try gpa.alloc(f32, q.len);
+    defer gpa.free(got);
+    try cuda.memory.copyDtoH(std.mem.sliceAsBytes(got), out_dev);
+
+    // Exact CPU reference
+    const ref = try gpa.alloc(f32, q.len);
+    defer gpa.free(ref);
+    const probs = try gpa.alloc(f32, s_kv);
+    defer gpa.free(probs);
+    for (0..n_head) |h| {
+        for (0..s_q) |qi| {
+            var mmax: f32 = -1e30;
+            for (0..s_kv) |ki| {
+                var dot: f32 = 0.0;
+                for (0..d) |di| {
+                    dot += q[(qi * n_head + h) * d + di] * k[(ki * n_head + h) * d + di];
+                }
+                probs[ki] = dot * scale;
+                if (probs[ki] > mmax) mmax = probs[ki];
+            }
+            var sum: f32 = 0.0;
+            for (0..s_kv) |ki| {
+                probs[ki] = @exp(probs[ki] - mmax);
+                sum += probs[ki];
+            }
+            for (0..d) |di| {
+                var acc: f32 = 0.0;
+                for (0..s_kv) |ki| acc += probs[ki] * v[(ki * n_head + h) * d + di];
+                ref[(qi * n_head + h) * d + di] = acc / sum;
+            }
+        }
+    }
+
+    const cos = cosineSim(got, ref);
+    std.debug.print("[FA256] s_q={d} s_kv={d} H={d} D=256: cos={d:.6}\n", .{ s_q, s_kv, n_head, cos });
+    if (cos < 0.999) return error.AttentionParityFailed;
+}
+
+fn testIdeogram4Te(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.KernelFns) !void {
+    const prompt = "A studio portrait photo of a fluffy ginger cat sitting on a wooden desk in warm afternoon sunlight, sharp focus, 85mm lens";
+    var tok = try tokenizer.Tokenizer.fromHfDir(gpa, io, tok_dir);
+    defer tok.deinit();
+
+    const templated = try std.mem.concat(gpa, u8, &.{ "<|im_start|>user\n", prompt, "<|im_end|>\n<|im_start|>assistant\n" });
+    defer gpa.free(templated);
+    const ids = try tok.encode(gpa, templated, true);
+    defer gpa.free(ids);
+
+    const ref_cond = try loadNpyF32(gpa, io, ref_dir ++ "/te_cond.npy");
+    defer gpa.free(ref_cond);
+
+    const vram_before = try vramUsedMib();
+    var te = try image_gen.Qwen3VlEncoder.open(gpa, io, te_path);
+    defer te.deinit(gpa);
+
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    var res = try te.encodeTokens(gpa, io, fns, ids, .{
+        .crop_system_turn = false,
+        .tap_layers = &image_gen.qwen3vl.ideogram4_tap_layers,
+    }, null);
+    defer res.deinit(gpa);
+    const t1 = std.Io.Timestamp.now(io, .awake);
+    const ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+    const vram_after = try vramUsedMib();
+
+    const cos = cosineSim(res.hidden, ref_cond);
+    std.debug.print("[TE Ideogram4 13-tap] tokens={d} dim={d} time={d:.1} ms cos={d:.6} vram_delta={d:.2} MiB\n", .{
+        res.n_tokens,
+        res.hidden_dim,
+        ms,
+        cos,
+        vram_after - vram_before,
+    });
+    if (res.hidden.len != ref_cond.len or cos < 0.995) return error.TeParityFailed;
+    if (vram_after - vram_before > 4.0) return error.VramLeak;
+}
+
+fn testFlux2Vae(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.KernelFns) !void {
+    const z_in = try loadNpyF32(gpa, io, ref_dir ++ "/vae_z_in.npy");
+    defer gpa.free(z_in);
+    const img_ref = try loadNpyF32(gpa, io, ref_dir ++ "/vae_img_out.npy");
+    defer gpa.free(img_ref);
+    const z_enc_ref = try loadNpyF32(gpa, io, ref_dir ++ "/vae_z_enc.npy");
+    defer gpa.free(z_enc_ref);
+
+    const vram_before = try vramUsedMib();
+    var vae = try image_gen.Flux2Vae.open(gpa, io, vae_path);
+    defer vae.deinit();
+
+    const img_got = try vae.decode(gpa, io, fns, z_in, 16, 16, null);
+    defer gpa.free(img_got);
+    const dec_cos = cosineSim(img_got, img_ref);
+    const dec_psnr = psnr01(img_got, img_ref);
+
+    const z_enc_got = try vae.encode(gpa, io, fns, img_ref, 256, 256, null);
+    defer gpa.free(z_enc_got);
+    const enc_cos = cosineSim(z_enc_got, z_enc_ref);
+
+    // 1024x1024 warm decode timing
+    const z_1024 = try gpa.alloc(f32, 128 * 64 * 64);
+    defer gpa.free(z_1024);
+    @memset(z_1024, 0.0);
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const img_1024 = try vae.decode(gpa, io, fns, z_1024, 64, 64, null);
+    defer gpa.free(img_1024);
+    const t1 = std.Io.Timestamp.now(io, .awake);
+    const ms_1024 = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+    const vram_after = try vramUsedMib();
+
+    std.debug.print("[Flux2 VAE] dec256 cos={d:.6} PSNR={d:.2} dB | enc256 cos={d:.6} | dec1024={d:.1} ms | vram_delta={d:.2} MiB\n", .{
+        dec_cos,
+        dec_psnr,
+        enc_cos,
+        ms_1024,
+        vram_after - vram_before,
+    });
+    if (dec_cos < 0.9999 or dec_psnr < 48.0 or enc_cos < 0.9999) return error.VaeParityFailed;
+    if (vram_after - vram_before > 4.0) return error.VramLeak;
+}
+
+fn testIdeogram46Dit(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.KernelFns) !void {
+    const cond_ref = try loadNpyF32(gpa, io, ref_dir ++ "/te_cond.npy");
+    defer gpa.free(cond_ref);
+    const x_in = try loadNpyF32(gpa, io, ref_dir ++ "/dit_x_in.npy");
+    defer gpa.free(x_in);
+    const out_t2i_ref = try loadNpyF32(gpa, io, ref_dir ++ "/dit_out_t2i.npy");
+    defer gpa.free(out_t2i_ref);
+    const out_edit_ref = try loadNpyF32(gpa, io, ref_dir ++ "/dit_out_edit.npy");
+    defer gpa.free(out_edit_ref);
+    const ref_proc = try loadNpyF32(gpa, io, ref_dir ++ "/dit_ref_proc.npy");
+    defer gpa.free(ref_proc);
+
+    const n_tokens: u32 = @intCast(cond_ref.len / image_gen.ideogram46.llm_features_dim);
+    const sigma0: f32 = 0.9998769760131836;
+
+    const vram_before = try vramUsedMib();
+    var dit = try image_gen.Ideogram46Dit.open(gpa, io, dit_path);
+    defer dit.deinit(gpa);
+
+    // 4a. 1-step T2I parity against ComfyUI
+    const got_t2i = try dit.forwardStepOnce(gpa, io, fns, x_in, 16, 16, sigma0, cond_ref, n_tokens, &.{}, null);
+    defer gpa.free(got_t2i);
+    const cos_t2i = cosineSim(got_t2i, out_t2i_ref);
+
+    // 4b. 1-step Edit parity against ComfyUI (1 reference latent, trailing 3 assistant tokens dropped!)
+    const refs = [_]image_gen.ideogram46.RefLatent{.{ .data = ref_proc, .h_lat = 16, .w_lat = 16 }};
+    const got_edit = try dit.forwardStepOnce(gpa, io, fns, x_in, 16, 16, sigma0, cond_ref, n_tokens, &refs, null);
+    defer gpa.free(got_edit);
+    const cos_edit = cosineSim(got_edit, out_edit_ref);
+
+    // 4c. Full 1024x1024 12-step E2E T2I generation -> save PNG for visual inspection!
+    const noise = try gpa.alloc(f32, 128 * 64 * 64);
+    defer gpa.free(noise);
+    fillGaussian(noise, 42);
+
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const lat = try dit.sample(gpa, io, fns, noise, 64, 64, cond_ref, n_tokens, &.{}, .{ .steps = 12 }, null);
+    defer gpa.free(lat);
+    const t1 = std.Io.Timestamp.now(io, .awake);
+    const dit_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+    image_gen.ideogram46.processLatentOut(lat, 64, 64);
+
+    var vae = try image_gen.Flux2Vae.open(gpa, io, vae_path);
+    defer vae.deinit();
+    const t2 = std.Io.Timestamp.now(io, .awake);
+    const rgb = try vae.decode(gpa, io, fns, lat, 64, 64, null);
+    defer gpa.free(rgb);
+    const t3 = std.Io.Timestamp.now(io, .awake);
+    const vae_ms = @as(f64, @floatFromInt(t2.durationTo(t3).nanoseconds)) / 1e6;
+
+    const png_bytes = try image_gen.png.encodeFromRgb01F32(gpa, rgb, 1024, 1024);
+    defer gpa.free(png_bytes);
+    const f = try std.Io.Dir.cwd().createFile(io, ref_dir ++ "/e2e_1024.png", .{});
+    defer f.close(io);
+    try f.writePositionalAll(io, png_bytes, 0);
+
+    const vram_after = try vramUsedMib();
+    std.debug.print("[Ideogram 4.6 DiT] 1-step T2I cos={d:.6} | 1-step Edit cos={d:.6} | 1024x1024 12-step DiT={d:.1} ms ({d:.1} ms/step) + VAE={d:.1} ms | vram_delta={d:.2} MiB\n", .{
+        cos_t2i,
+        cos_edit,
+        dit_ms,
+        dit_ms / 12.0,
+        vae_ms,
+        vram_after - vram_before,
+    });
+    if (cos_t2i < 0.995 or cos_edit < 0.995) return error.DitParityFailed;
+    if (vram_after - vram_before > 4.0) return error.VramLeak;
+}
+
+fn fillGaussian(out: []f32, seed: u64) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var i: usize = 0;
+    while (i < out.len) : (i += 2) {
+        const v1 = @max(rng.float(f64), 1e-12);
+        const v2 = rng.float(f64);
+        const r = @sqrt(-2.0 * @log(v1));
+        const theta = 2.0 * std.math.pi * v2;
+        out[i] = @floatCast(r * @cos(theta));
+        if (i + 1 < out.len) out[i + 1] = @floatCast(r * @sin(theta));
+    }
+}
+
+fn loadNpyF32(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]f32 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const st = try file.stat(io);
+    const raw = try gpa.alloc(u8, @intCast(st.size));
+    defer gpa.free(raw);
+    _ = try file.readPositionalAll(io, raw, 0);
+    if (raw.len < 10 or !std.mem.eql(u8, raw[0..6], "\x93NUMPY")) return error.InvalidNpy;
+    const hdr_len: usize = std.mem.readInt(u16, raw[8..10], .little);
+    const data = raw[10 + hdr_len ..];
+    const out = try gpa.alloc(f32, data.len / 4);
+    @memcpy(std.mem.sliceAsBytes(out), data);
+    return out;
+}
+
+fn cosineSim(a: []const f32, b: []const f32) f64 {
+    const n = @min(a.len, b.len);
+    var dot: f64 = 0;
+    var na: f64 = 0;
+    var nb: f64 = 0;
+    for (0..n) |i| {
+        const x: f64 = a[i];
+        const y: f64 = b[i];
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    return dot / (@sqrt(na) * @sqrt(nb) + 1e-30);
+}
+
+fn psnr01(a: []const f32, b: []const f32) f64 {
+    var mse: f64 = 0;
+    for (0..a.len) |i| {
+        const d: f64 = @as(f64, a[i]) - @as(f64, b[i]);
+        mse += d * d;
+    }
+    mse /= @as(f64, @floatFromInt(a.len));
+    if (mse <= 1e-12) return 99.0;
+    return -10.0 * std.math.log10(mse);
+}
+
+fn vramUsedMib() !f64 {
+    const info = try cuda.memInfo();
+    return @as(f64, @floatFromInt(info.total - info.free)) / (1024.0 * 1024.0);
+}

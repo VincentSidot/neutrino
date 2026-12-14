@@ -57,6 +57,35 @@ pub fn encodeFromRgbaF32(
     return encodeRawScanlines(gpa, raw, width, height, fmt);
 }
 
+/// Encode an `f32` NHWC RGB image in `[0, 1]` (`[height * width * 3]`) into 8-bit RGB PNG bytes.
+pub fn encodeFromRgb01F32(
+    gpa: Allocator,
+    rgb: []const f32,
+    width: u32,
+    height: u32,
+) error{ OutOfMemory, InvalidDimensions }![]u8 {
+    const n_pix: usize = @as(usize, width) * height;
+    if (width == 0 or height == 0 or rgb.len != n_pix * 3) return error.InvalidDimensions;
+
+    const row_bytes: usize = @as(usize, width) * 3;
+    const raw_len: usize = @as(usize, height) * (1 + row_bytes);
+    const raw = try gpa.alloc(u8, raw_len);
+    defer gpa.free(raw);
+
+    for (0..height) |y| {
+        const dst_row = raw[y * (1 + row_bytes) ..][0 .. 1 + row_bytes];
+        dst_row[0] = 0;
+        const pix_dst = dst_row[1..];
+        const src_row = rgb[y * row_bytes ..][0..row_bytes];
+        for (0..row_bytes) |i| {
+            const v = std.math.clamp(src_row[i], 0.0, 1.0);
+            pix_dst[i] = @intFromFloat(@round(v * 255.0));
+        }
+    }
+
+    return encodeRawScanlines(gpa, raw, width, height, .rgb);
+}
+
 /// Encode an 8-bit `u8` RGB or RGBA pixel buffer (`[height * width * ch]`) into PNG bytes.
 pub fn encodeFromU8(
     gpa: Allocator,

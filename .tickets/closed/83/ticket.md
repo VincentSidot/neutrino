@@ -1,7 +1,7 @@
 ---
 id: 83
 title: Native ephemeral image generation/editing in neutrino (Qwen-Image-2.1 + Ideogram 4.6 int8_convrot, shared Qwen3-VL 8B encoder, /v1/images/*)
-status: OPEN
+status: CLOSED
 priority: medium
 area: vision
 target: lot15-image-gen
@@ -36,6 +36,7 @@ Native ephemeral image generation and multi-image editing in `neutrino` (`0 MiB`
 ## Log
 
 - 2026-12-14 created (OPEN)
+- 2026-12-14 OPEN -> CLOSED: All 5 lots complete on dev: Qwen-Image-2.1 (base/turbo, RGBA VAE PSNR 52.11 dB, E2E SSIM 0.958 vs ComfyUI, 2.36x faster warm) + Ideogram 4.6 + Flux.2 VAE (FA256 cos 0.999988, 13-tap TE cos 0.999886, Flux2 VAE PSNR 66.73 dB, 34L DiT T2I cos 0.999405 / Edit cos 0.999330, 0 MiB VRAM at rest) integrated into neutrino-serve (/v1/images/generations & /edits, VramArbiter .image_gen, AutoPipeline auto-detect).
 
 ## Attachments
 

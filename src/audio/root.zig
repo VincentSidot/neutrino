@@ -32,6 +32,15 @@ pub const tts = struct {
     /// Pure-Zig CUDA Driver API streaming VoXtream3 + Mimi TTS engine.
     pub const voxtream3 = @import("tts/voxtream3.zig");
 };
+/// Audio decision model (`Qwen-Audio-3.1-Jev-Tiny`, `#87`): EOU, barge-in vs backchannel, FR mood/prosody.
+pub const jev = struct {
+    /// Exact Whisper 128-mel spectrogram frontend (`n_fft=400`, `hop=160`, embedded `mel_128.npy`).
+    pub const whisper_mel = @import("jev/whisper_mel.zig");
+    /// Self-contained GGUF v3 parser + embedded HF tokenizer/mel extractor (`0 MiB` VRAM).
+    pub const gguf = @import("jev/gguf.zig");
+    /// Native GPU `Qwen-Audio-3.1-Jev-Tiny` engine (`0 MiB` at rest, `~720 MiB` warm).
+    pub const engine = @import("jev/engine.zig");
+};
 
 /// Errors returned by pluggable STT and TTS engines.
 pub const BackendError = error{
@@ -87,6 +96,84 @@ pub const SttBackend = struct {
     /// Transcribes `req` using the registered STT engine.
     pub fn transcribe(self: SttBackend, gpa: Allocator, req: TranscriptionRequest) BackendError!TranscriptionResult {
         return self.transcribeFn(self.ctx, gpa, req);
+    }
+};
+
+/// Audio decision task kind (`POST /v1/audio/decide`, `#87`).
+pub const DecideTask = enum {
+    choice,
+    noul,
+    score,
+};
+
+/// Built-in voice presets for `POST /v1/audio/decide` (`#87`).
+pub const DecidePreset = enum {
+    mood,
+    eou,
+    barge_in,
+};
+
+/// Request payload for `DecideBackend.decide`.
+pub const DecideHttpRequest = struct {
+    pcm: []const f32,
+    sample_rate: u32 = 16_000,
+    preset: ?DecidePreset = null,
+    task: DecideTask = .noul,
+    question_id: []const u8 = "q1",
+    question: []const u8 = "",
+    criteria_json: []const u8 = "",
+    labels: []const []const u8 = &.{},
+};
+
+/// Result returned by `DecideBackend.decide`.
+pub const DecideHttpResult = struct {
+    choice: []u8,
+    coarse: []u8,
+    probability: f32 = 0.0,
+    noul_logit: f32 = 0.0,
+    score: f32 = 0.0,
+    probabilities: []f32 = &.{},
+    elapsed_ms: f64 = 0.0,
+
+    /// Release owned heap slices.
+    pub fn deinit(self: *DecideHttpResult, gpa: Allocator) void {
+        gpa.free(self.choice);
+        gpa.free(self.coarse);
+        if (self.probabilities.len > 0) gpa.free(self.probabilities);
+        self.* = undefined;
+    }
+};
+
+/// Compact vocal mood / prosody classification result (for optional `mood=true` on `/v1/audio/transcriptions`).
+pub const MoodResult = struct {
+    label: []u8,
+    coarse: []u8,
+    confidence: f32 = 0.0,
+    elapsed_ms: f64 = 0.0,
+
+    /// Release owned strings.
+    pub fn deinit(self: *MoodResult, gpa: Allocator) void {
+        gpa.free(self.label);
+        gpa.free(self.coarse);
+        self.* = undefined;
+    }
+};
+
+/// Pluggable audio decision backend (`#87` Qwen-Audio-3.1-Jev-Tiny).
+pub const DecideBackend = struct {
+    ctx: *anyopaque,
+    model_name: []const u8,
+    decideFn: *const fn (ctx: *anyopaque, gpa: Allocator, req: DecideHttpRequest) BackendError!DecideHttpResult,
+    moodFn: *const fn (ctx: *anyopaque, gpa: Allocator, pcm: []const f32, sample_rate: u32) BackendError!MoodResult,
+
+    /// Run an audio decision (`preset` or custom `choice`/`noul`/`score`).
+    pub fn decide(self: DecideBackend, gpa: Allocator, req: DecideHttpRequest) BackendError!DecideHttpResult {
+        return self.decideFn(self.ctx, gpa, req);
+    }
+
+    /// Run the built-in 7-class / 4-class FR vocal mood classifier.
+    pub fn mood(self: DecideBackend, gpa: Allocator, pcm: []const f32, sample_rate: u32) BackendError!MoodResult {
+        return self.moodFn(self.ctx, gpa, pcm, sample_rate);
     }
 };
 
@@ -303,4 +390,7 @@ test {
     _ = tts.voxtream3_gguf;
     _ = tts.mimi;
     _ = tts.voxtream3;
+    _ = jev.whisper_mel;
+    _ = jev.gguf;
+    _ = jev.engine;
 }

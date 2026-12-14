@@ -533,7 +533,8 @@ fn dispatchRequest(
         // and binary/multipart audio uploads (`/v1/audio/transcriptions`, `#72`).
         const is_fork = std.mem.startsWith(u8, path, "/v1/sessions/") and std.mem.endsWith(u8, path, "/fork");
         const is_audio_upload = std.mem.eql(u8, path, "/v1/audio/transcriptions") or
-            std.mem.eql(u8, path, "/v1/audio/speech/stream");
+            std.mem.eql(u8, path, "/v1/audio/speech/stream") or
+            std.mem.eql(u8, path, "/v1/audio/decide");
         if (!is_fork and !is_audio_upload and !isJsonContentType(req.head.content_type)) {
             if (control) {
                 try respondControlError(req, .unsupported_media_type, "Content-Type must be application/json");
@@ -577,7 +578,7 @@ fn dispatchRequest(
                 "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
                 "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d}," ++
                 "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{}," ++
-                "\"aux\":{{\"vision\":\"{s}\",\"stt\":\"{s}\",\"tts\":\"{s}\",\"image_gen\":\"{s}\",\"vram_mib\":{d},\"pinned_mib\":{d}}}}}\n",
+                "\"aux\":{{\"vision\":\"{s}\",\"stt\":\"{s}\",\"tts\":\"{s}\",\"image_gen\":\"{s}\",\"audio_decide\":\"{s}\",\"vram_mib\":{d},\"pinned_mib\":{d}}}}}\n",
             .{
                 t.max_ctx,
                 t.prefill_rows,
@@ -602,6 +603,7 @@ fn dispatchRequest(
                 t.aux.stt.state.asStr(),
                 t.aux.tts.state.asStr(),
                 t.aux.image_gen.state.asStr(),
+                t.aux.audio_decide.state.asStr(),
                 t.aux.total_aux_vram_mib,
                 t.aux.total_aux_pinned_mib,
             },

@@ -14,6 +14,7 @@ const mtp_images = @import("mtp_images").images;
 const prefill_images = @import("prefill_images").images;
 const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
+const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 
 const SttArbiterBridge = struct {
     arbiter: *serve.vram_arbiter.VramArbiter,
@@ -75,13 +76,32 @@ const ImageArbiterBridge = struct {
     }
 };
 
+const JevArbiterBridge = struct {
+    arbiter: *serve.vram_arbiter.VramArbiter,
+    io: std.Io,
+
+    fn nowMs(io: std.Io) i64 {
+        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
+    }
+
+    fn acquire(ctx: *anyopaque, need_bytes: u64) void {
+        const self: *JevArbiterBridge = @ptrCast(@alignCast(ctx));
+        _ = self.arbiter.acquire(.audio_decide, need_bytes, nowMs(self.io));
+    }
+
+    fn release(ctx: *anyopaque, keep_resident: bool) void {
+        const self: *JevArbiterBridge = @ptrCast(@alignCast(ctx));
+        self.arbiter.release(.{ .kind = .audio_decide, .requested_bytes = 0 }, keep_resident, nowMs(self.io));
+    }
+};
+
 const Error = error{
     OutOfMemory,
     InvalidArguments,
     InvalidPort,
     InvalidPleMode,
     InvalidReasoningEffort,
-} || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || image_gen.pipeline.Error;
+} || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
@@ -116,6 +136,8 @@ pub fn main(init: std.process.Init) Error!void {
     var tts_voices_dir: ?[]const u8 = null;
     var tts_default_voice: []const u8 = "amy";
     var tts_ttl_s: u64 = 120;
+    var jev_model_path: ?[]const u8 = null;
+    var jev_ttl_s: u64 = 120;
     var image_dit_path: ?[]const u8 = null;
     var image_te_path: ?[]const u8 = null;
     var image_vae_path: ?[]const u8 = null;
@@ -230,6 +252,14 @@ pub fn main(init: std.process.Init) Error!void {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             tts_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--jev-model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            jev_model_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--jev-ttl-s")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            jev_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--image-dit")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -357,6 +387,30 @@ pub fn main(init: std.process.Init) Error!void {
             std.debug.print("warning: --tts-dir ignored (rebuild with -Denable-tts=true or -Dprofile=voice-1m)\n", .{});
         }
 
+        var jev_engine: ?audio.jev.engine.JevEngine = null;
+        defer if (jev_engine) |*e| e.deinit();
+        var jev_bridge: JevArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
+        var jev_backend: ?audio.DecideBackend = null;
+        if (jev_model_path) |jp| {
+            jev_engine = try audio.jev.engine.JevEngine.open(gpa, io, jp, jev_kernel_image);
+            jev_engine.?.keep_warm_in_vram = jev_ttl_s > 0;
+            jev_engine.?.vram_ceiling_bytes = vram_max_mib * (1 << 20);
+            jev_engine.?.residency_hook = .{
+                .ctx = &jev_bridge,
+                .acquireFn = JevArbiterBridge.acquire,
+                .releaseFn = JevArbiterBridge.release,
+            };
+            sched.arbiter.register(.audio_decide, .{
+                .initial_state = .cold,
+                .pinned_bytes = jev_engine.?.weights_bytes,
+                .idle_ttl_ms = jev_ttl_s * 1000,
+                .evict_ctx = &jev_engine.?,
+                .evictFn = audio.jev.engine.JevEngine.evictCallback,
+            });
+            jev_backend = jev_engine.?.asBackend();
+            std.debug.print("loaded Qwen-Audio-3.1-Jev-Tiny from {s} (0 MiB VRAM at rest, ttl={d}s)\n", .{ jp, jev_ttl_s });
+        }
+
         var image_pipe: ?image_gen.AutoPipeline = null;
         defer if (image_pipe) |*p| p.deinit(gpa);
         var image_bridge: ImageArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
@@ -399,6 +453,7 @@ pub fn main(init: std.process.Init) Error!void {
             .audio_ctx = .{
                 .stt = stt_backend,
                 .tts = tts_backend,
+                .decide = jev_backend,
                 .stt_compiled = serve_options.enable_stt,
                 .tts_compiled = serve_options.enable_tts,
             },
@@ -469,6 +524,8 @@ fn printUsage() void {
         \\  --tts-voices-dir <dir>      Directory of cached <voice>.vxp speaker prompt files
         \\  --tts-voice <name>          Default speaker voice name (default: amy)
         \\  --tts-ttl-s <sec>           Idle VRAM residency TTL for TTS before evicting to pinned RAM (default: 120)
+        \\  --jev-model <path>          Qwen-Audio-3.1-Jev-Tiny GGUF for /v1/audio/decide & mood=true (0 MiB VRAM at rest)
+        \\  --jev-ttl-s <sec>           Idle VRAM residency TTL for Jev before evicting to pinned RAM (default: 120)
         \\  --image-dit <path>          DiT int8_convrot safetensors (auto-detects Qwen-Image-2.1 or Ideogram 4.6; 0 MiB VRAM at rest)
         \\  --image-te <path>           Shared Qwen3-VL 8B int8_convrot text encoder safetensors (required with --image-dit)
         \\  --image-vae <path>          Matching VAE safetensors (Qwen-Image-2.1 RGBA VAE or Flux.2 VAE; required with --image-dit)

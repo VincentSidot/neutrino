@@ -338,6 +338,22 @@ pub fn build(b: *std.Build) void {
     if (has_ptxas) all_kernels_step.dependOn(&image_gen_ptxas.step);
     const image_gen_image = if (use_cubin) image_gen_cubin else image_gen_ptx;
 
+    // Audio decision kernels (`Qwen-Audio-3.1-Jev-Tiny`, `src/audio/jev/kernels.zig`, #87).
+    const jev_kernels_mod = b.createModule(.{
+        .root_source_file = b.path("src/audio/jev/kernels.zig"),
+        .target = gpu_target,
+        .optimize = .ReleaseFast,
+    });
+    const jev_kernels_obj = b.addObject(.{ .name = "kernels_jev", .root_module = jev_kernels_mod });
+    const jev_ptx = jev_kernels_obj.getEmittedAsm();
+    const jev_ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
+    jev_ptxas.addFileArg(jev_ptx);
+    jev_ptxas.addArg("-o");
+    const jev_cubin = jev_ptxas.addOutputFileArg("kernels_jev.cubin");
+    all_kernels_step.dependOn(&jev_kernels_obj.step);
+    if (has_ptxas) all_kernels_step.dependOn(&jev_ptxas.step);
+    const jev_image = if (use_cubin) jev_cubin else jev_ptx;
+
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
         .root_source_file = b.path("src/weights/root.zig"),
@@ -418,6 +434,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cuda", .module = cuda_mod },
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "quant", .module = quant.module(b, &cache) },
+            .{ .name = "tokenizer", .module = tokenizer_mod },
         },
     });
     const serve_mod = b.createModule(.{
@@ -567,6 +584,23 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(b.addTest(.{ .name = ih.name, .root_module = mod }));
         run.has_side_effects = true;
         b.step(ih.step, ih.about).dependOn(&run.step);
+    }
+
+    // Standalone GPU parity harness for `Qwen-Audio-3.1-Jev-Tiny` (`#87`).
+    {
+        const jev_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/jev_test.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "audio", .module = audio_mod },
+            },
+        });
+        jev_test_mod.addAnonymousImport("jev_kernel_image", .{ .root_source_file = jev_image });
+        const jev_run = b.addRunArtifact(b.addTest(.{ .name = "jev-test", .root_module = jev_test_mod }));
+        jev_run.has_side_effects = true;
+        b.step("test-jev", "Validate Qwen-Audio-3.1-Jev-Tiny mel, audio encoder, and Mood/EOU/Barge-in on GPU (#87)").dependOn(&jev_run.step);
     }
 
     // `test-gpu` runs on the card. Machine safety (AGENTS.md) applies.
@@ -909,6 +943,7 @@ pub fn build(b: *std.Build) void {
         serve_exe_mod.addOptions("serve_options", serve_options);
         serve_exe_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = vision_image });
         serve_exe_mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = image_gen_image });
+        serve_exe_mod.addAnonymousImport("jev_kernel_image", .{ .root_source_file = jev_image });
         if (audio_artifacts.stt_image) |stt_img| {
             serve_exe_mod.addAnonymousImport("stt_kernel_image", .{ .root_source_file = stt_img });
         }

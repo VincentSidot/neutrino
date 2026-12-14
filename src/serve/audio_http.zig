@@ -29,6 +29,8 @@ pub const AudioContext = struct {
     stt: ?audio.SttBackend = null,
     /// Registered runtime TTS backend (`null` if `--tts-model` was not passed).
     tts: ?audio.TtsBackend = null,
+    /// Registered runtime audio decision backend (`null` if `--jev-model` was not passed, `#87`).
+    decide: ?audio.DecideBackend = null,
 };
 
 const json_headers = [_]std.http.Header{
@@ -55,7 +57,11 @@ pub fn dispatch(
     stream_fd: std.posix.fd_t,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {
-        try handleTranscriptions(gpa, ctx, req);
+        try handleTranscriptions(gpa, ctx, req, query);
+        return;
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/decide")) {
+        try handleDecide(gpa, ctx, req, query);
         return;
     }
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech")) {
@@ -77,6 +83,7 @@ fn handleTranscriptions(
     gpa: Allocator,
     ctx: AudioContext,
     req: *std.http.Server.Request,
+    query: []const u8,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (!ctx.stt_compiled) {
         try respondJsonError(gpa, req, .not_implemented, "STT backend not compiled into this binary (rebuild with -Denable-stt=true or -Dprofile=voice-1m)");
@@ -124,12 +131,123 @@ fn handleTranscriptions(
     };
     defer result.deinit(gpa);
 
+    var mood_res: ?audio.MoodResult = null;
+    defer if (mood_res) |*m| m.deinit(gpa);
+    const want_mood = parsed.mood or queryBool(query, "mood");
+    if (want_mood) {
+        if (ctx.decide) |decide| {
+            mood_res = decide.mood(gpa, mono.samples, mono.sample_rate) catch |err| blk: {
+                std.log.warn("audio mood classification failed: {t}", .{err});
+                break :blk null;
+            };
+        }
+    }
+
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     std.debug.print("[stt] elapsed={d:.1}ms lang={s} text_bytes={d}\n", .{ result.elapsed_ms, result.language, result.text.len });
-    try formatTranscriptionJson(gpa, &out, result.text, result.language, result.elapsed_ms);
+    try formatTranscriptionJson(gpa, &out, result.text, result.language, result.elapsed_ms, mood_res);
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
     _ = &parsed;
+}
+
+fn handleDecide(
+    gpa: Allocator,
+    ctx: AudioContext,
+    req: *std.http.Server.Request,
+    query: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const decide = ctx.decide orelse {
+        try respondJsonError(gpa, req, .not_implemented, "no audio decision model loaded (start neutrino-serve with --jev-model <path>)");
+        return;
+    };
+
+    const body = (try readBodyLimited(gpa, req, max_audio_body_bytes)) orelse {
+        try respondJsonError(gpa, req, .payload_too_large, "audio decide payload exceeds 32 MiB limit");
+        return;
+    };
+    defer gpa.free(body);
+
+    const is_raw_wav = body.len >= 4 and std.mem.eql(u8, body[0..4], "RIFF");
+    if (is_raw_wav) {
+        const preset = if (queryParam(query, "preset")) |ps|
+            parseDecidePreset(ps) orelse {
+                try respondJsonError(gpa, req, .bad_request, "unknown preset (expected mood, eou, or barge_in)");
+                return;
+            }
+        else
+            audio.DecidePreset.eou;
+
+        var mono = audio.wav.decodeWav(gpa, body) catch {
+            try respondJsonError(gpa, req, .bad_request, "invalid or unsupported WAV payload (expected PCM16 or IEEE float32 RIFF WAV)");
+            return;
+        };
+        defer mono.deinit(gpa);
+
+        var res = decide.decide(gpa, .{
+            .pcm = mono.samples,
+            .sample_rate = mono.sample_rate,
+            .preset = preset,
+        }) catch |err| {
+            const msg = switch (err) {
+                error.InvalidAudio => "audio could not be decoded by decision backend",
+                error.OutOfMemory => "out of memory during audio decision",
+                else => "audio decision failed",
+            };
+            try respondJsonError(gpa, req, .internal_server_error, msg);
+            return;
+        };
+        defer res.deinit(gpa);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try formatDecideJson(gpa, &out, decide.model_name, preset, res);
+        try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
+        return;
+    }
+
+    const parsed_json = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch {
+        try respondJsonError(gpa, req, .bad_request, "expected raw audio/wav body or JSON object");
+        return;
+    };
+    defer parsed_json.deinit();
+
+    var jreq = parseDecideJsonRequest(gpa, parsed_json.value) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid decide JSON request (requires audio_b64 and preset or task+question+criteria)");
+        return;
+    };
+    defer jreq.deinit(gpa);
+
+    var mono = audio.wav.decodeWav(gpa, jreq.wav_bytes) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid or unsupported WAV inside audio_b64");
+        return;
+    };
+    defer mono.deinit(gpa);
+
+    var res = decide.decide(gpa, .{
+        .pcm = mono.samples,
+        .sample_rate = mono.sample_rate,
+        .preset = jreq.preset,
+        .task = jreq.task,
+        .question_id = jreq.question_id,
+        .question = jreq.question,
+        .criteria_json = jreq.criteria_json,
+        .labels = jreq.labels.items,
+    }) catch |err| {
+        const msg = switch (err) {
+            error.InvalidAudio => "audio could not be decoded by decision backend",
+            error.OutOfMemory => "out of memory during audio decision",
+            else => "audio decision failed",
+        };
+        try respondJsonError(gpa, req, .internal_server_error, msg);
+        return;
+    };
+    defer res.deinit(gpa);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try formatDecideJson(gpa, &out, decide.model_name, jreq.preset, res);
+    try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
 }
 
 fn handleSpeech(
@@ -486,6 +604,163 @@ fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+fn queryBool(query: []const u8, key: []const u8) bool {
+    const val = queryParam(query, key) orelse return false;
+    return std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "1");
+}
+
+/// Parses a `preset` identifier (`"mood"`, `"eou"`, `"barge_in"`).
+pub fn parseDecidePreset(s: []const u8) ?audio.DecidePreset {
+    if (std.mem.eql(u8, s, "mood")) return .mood;
+    if (std.mem.eql(u8, s, "eou")) return .eou;
+    if (std.mem.eql(u8, s, "barge_in")) return .barge_in;
+    return null;
+}
+
+const ParsedDecideJson = struct {
+    wav_bytes: []u8,
+    preset: ?audio.DecidePreset = null,
+    task: audio.DecideTask = .noul,
+    question_id: []const u8 = "q1",
+    question: []const u8 = "",
+    criteria_json: []u8,
+    labels: std.ArrayList([]const u8) = .empty,
+
+    fn deinit(self: *ParsedDecideJson, gpa: Allocator) void {
+        gpa.free(self.wav_bytes);
+        gpa.free(self.criteria_json);
+        self.labels.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+fn parseDecideJsonRequest(gpa: Allocator, root: std.json.Value) error{ InvalidDecideRequest, OutOfMemory }!ParsedDecideJson {
+    if (root != .object) return error.InvalidDecideRequest;
+    const obj = root.object;
+
+    const b64_val = obj.get("audio_b64") orelse return error.InvalidDecideRequest;
+    if (b64_val != .string or b64_val.string.len == 0) return error.InvalidDecideRequest;
+    var b64_raw = b64_val.string;
+    if (std.mem.find(u8, b64_raw, ",")) |comma| {
+        if (std.mem.startsWith(u8, b64_raw, "data:")) b64_raw = b64_raw[comma + 1 ..];
+    }
+    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(b64_raw) catch return error.InvalidDecideRequest;
+    const wav_bytes = try gpa.alloc(u8, decoded_len);
+    errdefer gpa.free(wav_bytes);
+    std.base64.standard.Decoder.decode(wav_bytes, b64_raw) catch return error.InvalidDecideRequest;
+
+    if (obj.get("preset")) |pv| {
+        if (pv != .string) return error.InvalidDecideRequest;
+        const preset = parseDecidePreset(pv.string) orelse return error.InvalidDecideRequest;
+        return .{
+            .wav_bytes = wav_bytes,
+            .preset = preset,
+            .criteria_json = try gpa.dupe(u8, ""),
+        };
+    }
+
+    const task_val = obj.get("task") orelse return error.InvalidDecideRequest;
+    if (task_val != .string) return error.InvalidDecideRequest;
+    const task: audio.DecideTask = if (std.mem.eql(u8, task_val.string, "choice"))
+        .choice
+    else if (std.mem.eql(u8, task_val.string, "noul"))
+        .noul
+    else if (std.mem.eql(u8, task_val.string, "score"))
+        .score
+    else
+        return error.InvalidDecideRequest;
+
+    const q_val = obj.get("question") orelse return error.InvalidDecideRequest;
+    if (q_val != .string or q_val.string.len == 0) return error.InvalidDecideRequest;
+    const qid: []const u8 = if (obj.get("question_id")) |v|
+        (if (v == .string and v.string.len > 0) v.string else "q1")
+    else
+        "q1";
+
+    var labels: std.ArrayList([]const u8) = .empty;
+    errdefer labels.deinit(gpa);
+    var crit_buf: std.ArrayList(u8) = .empty;
+    errdefer crit_buf.deinit(gpa);
+
+    if (obj.get("criteria")) |cv| {
+        switch (cv) {
+            .object => |co| {
+                try crit_buf.append(gpa, '{');
+                var it = co.iterator();
+                var idx: usize = 0;
+                while (it.next()) |entry| : (idx += 1) {
+                    if (entry.value_ptr.* != .string) return error.InvalidDecideRequest;
+                    if (idx > 0) try crit_buf.append(gpa, ',');
+                    try openai.appendJsonString(gpa, &crit_buf, entry.key_ptr.*);
+                    try crit_buf.append(gpa, ':');
+                    try openai.appendJsonString(gpa, &crit_buf, entry.value_ptr.string);
+                    if (task != .noul) try labels.append(gpa, entry.key_ptr.*);
+                }
+                try crit_buf.append(gpa, '}');
+            },
+            .string => |cs| {
+                if (task != .noul) return error.InvalidDecideRequest;
+                try crit_buf.appendSlice(gpa, cs);
+            },
+            else => return error.InvalidDecideRequest,
+        }
+    } else if (task == .noul) {
+        try crit_buf.appendSlice(gpa, "{\"true\":\"The proposition in the question is true.\",\"false\":\"The proposition in the question is false.\"}");
+    } else {
+        return error.InvalidDecideRequest;
+    }
+
+    if (task == .choice and (labels.items.len < 2 or labels.items.len > 64)) return error.InvalidDecideRequest;
+    if (task == .score and (labels.items.len < 2 or labels.items.len > 10)) return error.InvalidDecideRequest;
+
+    return .{
+        .wav_bytes = wav_bytes,
+        .preset = null,
+        .task = task,
+        .question_id = qid,
+        .question = q_val.string,
+        .criteria_json = try crit_buf.toOwnedSlice(gpa),
+        .labels = labels,
+    };
+}
+
+/// Formats a `/v1/audio/decide` JSON response.
+pub fn formatDecideJson(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    model_name: []const u8,
+    preset: ?audio.DecidePreset,
+    res: audio.DecideHttpResult,
+) Allocator.Error!void {
+    try out.appendSlice(gpa, "{\"model\":");
+    try openai.appendJsonString(gpa, out, model_name);
+    if (preset) |p| {
+        try out.print(gpa, ",\"preset\":\"{s}\"", .{@tagName(p)});
+    }
+    if (res.choice.len > 0) {
+        try out.appendSlice(gpa, ",\"choice\":");
+        try openai.appendJsonString(gpa, out, res.choice);
+    }
+    if (res.coarse.len > 0) {
+        try out.appendSlice(gpa, ",\"coarse\":");
+        try openai.appendJsonString(gpa, out, res.coarse);
+    }
+    try out.print(gpa, ",\"probability\":{d:.6},\"noul_logit\":{d:.6},\"score\":{d:.6}", .{
+        res.probability,
+        res.noul_logit,
+        res.score,
+    });
+    if (res.probabilities.len > 0) {
+        try out.appendSlice(gpa, ",\"probabilities\":[");
+        for (res.probabilities, 0..) |p, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.print(gpa, "{d:.6}", .{p});
+        }
+        try out.append(gpa, ']');
+    }
+    try out.print(gpa, ",\"elapsed_ms\":{d:.2}}}\n", .{res.elapsed_ms});
+}
+
 fn readExactFd(fd: std.posix.fd_t, dst: []u8) bool {
     if (comptime builtin.os.tag != .linux) return false;
     var off: usize = 0;
@@ -517,6 +792,7 @@ pub const ParsedTranscription = struct {
     wav_bytes: []const u8,
     language: ?[]const u8 = null,
     clean_mode: bool = true,
+    mood: bool = false,
 };
 
 /// Parses either a raw WAV payload or a `multipart/form-data` upload containing
@@ -563,6 +839,9 @@ pub fn parseTranscriptionBody(body: []const u8, content_type: []const u8) error{
         } else if (headerHasFieldName(headers_slice, "mode")) {
             const trimmed = std.mem.trim(u8, part_data, " \t\r\n");
             if (std.mem.eql(u8, trimmed, "verbatim")) res.clean_mode = false;
+        } else if (headerHasFieldName(headers_slice, "mood")) {
+            const trimmed = std.mem.trim(u8, part_data, " \t\r\n");
+            if (std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "1")) res.mood = true;
         }
     }
 
@@ -644,19 +923,27 @@ pub fn parseSpeechRequest(root: std.json.Value) error{InvalidSpeechRequest}!audi
     return req;
 }
 
-/// Formats an OpenAI-compatible transcription JSON response.
+/// Formats an OpenAI-compatible transcription JSON response (with optional Jev mood tag).
 pub fn formatTranscriptionJson(
     gpa: Allocator,
     out: *std.ArrayList(u8),
     text: []const u8,
     language: []const u8,
     elapsed_ms: f64,
+    mood: ?audio.MoodResult,
 ) Allocator.Error!void {
     try out.appendSlice(gpa, "{\"text\":");
     try openai.appendJsonString(gpa, out, text);
     if (language.len > 0) {
         try out.appendSlice(gpa, ",\"language\":");
         try openai.appendJsonString(gpa, out, language);
+    }
+    if (mood) |m| {
+        try out.appendSlice(gpa, ",\"mood\":{\"label\":");
+        try openai.appendJsonString(gpa, out, m.label);
+        try out.appendSlice(gpa, ",\"coarse\":");
+        try openai.appendJsonString(gpa, out, m.coarse);
+        try out.print(gpa, ",\"confidence\":{d:.4},\"elapsed_ms\":{d:.2}}}", .{ m.confidence, m.elapsed_ms });
     }
     try out.print(gpa, ",\"elapsed_ms\":{d:.2}}}\n", .{elapsed_ms});
 }
@@ -767,13 +1054,54 @@ test "parseSpeechRequest validates OpenAI fields and defaults" {
     try std.testing.expectError(error.InvalidSpeechRequest, parseSpeechRequest(bad.value));
 }
 
-test "formatTranscriptionJson emits valid escaped JSON" {
+test "formatTranscriptionJson emits valid escaped JSON with optional mood" {
     const gpa = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    try formatTranscriptionJson(gpa, &out, "Bonjour \"Neutrino\" !", "fr", 182.4);
+    try formatTranscriptionJson(gpa, &out, "Bonjour \"Neutrino\" !", "fr", 182.4, .{
+        .label = @constCast("neutral"),
+        .coarse = @constCast("neutral"),
+        .confidence = 0.9941,
+        .elapsed_ms = 14.2,
+    });
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("Bonjour \"Neutrino\" !", parsed.value.object.get("text").?.string);
     try std.testing.expectEqualStrings("fr", parsed.value.object.get("language").?.string);
+    const mood_obj = parsed.value.object.get("mood").?.object;
+    try std.testing.expectEqualStrings("neutral", mood_obj.get("label").?.string);
+    try std.testing.expectEqualStrings("neutral", mood_obj.get("coarse").?.string);
+}
+
+test "parseDecideJsonRequest and formatDecideJson handle presets and custom choice" {
+    const gpa = std.testing.allocator;
+    var p = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"audio_b64\":\"UklGRg==\",\"task\":\"choice\",\"question_id\":\"emo\",\"question\":\"Mood?\",\"criteria\":{\"joy\":\"joy\",\"neutral\":\"neutral\"}}",
+        .{},
+    );
+    defer p.deinit();
+    var req = try parseDecideJsonRequest(gpa, p.value);
+    defer req.deinit(gpa);
+    try std.testing.expectEqualStrings("RIFF", req.wav_bytes);
+    try std.testing.expectEqual(audio.DecideTask.choice, req.task);
+    try std.testing.expectEqual(@as(usize, 2), req.labels.items.len);
+    try std.testing.expectEqualStrings("joy", req.labels.items[0]);
+    try std.testing.expectEqualStrings("{\"joy\":\"joy\",\"neutral\":\"neutral\"}", req.criteria_json);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const probs = [_]f32{ 0.1, 0.9 };
+    try formatDecideJson(gpa, &out, "qwen-audio-3.1-jev-tiny", .mood, .{
+        .choice = @constCast("neutral"),
+        .coarse = @constCast("neutral"),
+        .probability = 0.9,
+        .probabilities = @constCast(&probs),
+        .elapsed_ms = 12.5,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("mood", parsed.value.object.get("preset").?.string);
+    try std.testing.expectEqualStrings("neutral", parsed.value.object.get("choice").?.string);
 }

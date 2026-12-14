@@ -22,9 +22,10 @@ pub const AuxKind = enum(u8) {
     stt = 1,
     tts = 2,
     image_gen = 3,
+    audio_decide = 4,
 
     /// Number of auxiliary engine slots tracked by `VramArbiter`.
-    pub const count: usize = 4;
+    pub const count: usize = 5;
 
     /// Stable lowercase JSON/telemetry name.
     pub fn asStr(self: AuxKind) []const u8 {
@@ -33,6 +34,7 @@ pub const AuxKind = enum(u8) {
             .stt => "stt",
             .tts => "tts",
             .image_gen => "image_gen",
+            .audio_decide => "audio_decide",
         };
     }
 };
@@ -108,6 +110,7 @@ pub const Snapshot = struct {
     stt: SlotTelemetry = .{},
     tts: SlotTelemetry = .{},
     image_gen: SlotTelemetry = .{},
+    audio_decide: SlotTelemetry = .{},
     total_aux_vram_mib: u64 = 0,
     total_aux_pinned_mib: u64 = 0,
 };
@@ -208,7 +211,7 @@ pub const VramArbiter = struct {
 
         s.registered = true;
         s.active_leases += 1;
-        if (kind == .tts or kind == .stt) {
+        if (kind == .tts or kind == .stt or kind == .audio_decide) {
             _ = self.audio_active.fetchAdd(1, .acq_rel);
         }
         s.last_used_ms = now_ms;
@@ -243,7 +246,7 @@ pub const VramArbiter = struct {
         const s = &self.slots[@backingInt(lease.kind)];
         if (s.active_leases > 0) {
             s.active_leases -= 1;
-            if (lease.kind == .tts or lease.kind == .stt) {
+            if (lease.kind == .tts or lease.kind == .stt or lease.kind == .audio_decide) {
                 _ = self.audio_active.fetchSub(1, .acq_rel);
             }
         }
@@ -341,6 +344,7 @@ pub const VramArbiter = struct {
             .stt = out_slots[@backingInt(AuxKind.stt)],
             .tts = out_slots[@backingInt(AuxKind.tts)],
             .image_gen = out_slots[@backingInt(AuxKind.image_gen)],
+            .audio_decide = out_slots[@backingInt(AuxKind.audio_decide)],
             .total_aux_vram_mib = total_vram >> 20,
             .total_aux_pinned_mib = total_pinned >> 20,
         };

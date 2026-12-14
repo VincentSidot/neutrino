@@ -362,10 +362,6 @@ pub const Tokenizer = struct {
     /// Loads a HuggingFace GPT-2 byte-level BPE tokenizer from a directory containing
     /// `vocab.json`, `merges.txt`, and optionally `tokenizer_config.json` (e.g. Qwen2.5 / Qwen3-VL).
     pub fn fromHfDir(gpa: Allocator, io: std.Io, dir_path: []const u8) Error!Tokenizer {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
-        const a = arena.allocator();
-
         const vocab_path = try gpa.print("{s}/vocab.json", .{dir_path});
         defer gpa.free(vocab_path);
         const merges_path = try gpa.print("{s}/merges.txt", .{dir_path});
@@ -382,6 +378,21 @@ pub const Tokenizer = struct {
             else => return err,
         };
         defer if (cfg_bytes) |cb| gpa.free(cb);
+
+        return fromHfSlices(gpa, vocab_bytes, merges_bytes, cfg_bytes);
+    }
+
+    /// Loads a HuggingFace GPT-2 byte-level BPE tokenizer directly from in-memory
+    /// `vocab.json`, `merges.txt`, and optional `tokenizer_config.json` byte slices.
+    pub fn fromHfSlices(
+        gpa: Allocator,
+        vocab_bytes: []const u8,
+        merges_bytes: []const u8,
+        cfg_bytes: ?[]const u8,
+    ) Error!Tokenizer {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
 
         const parsed_vocab = std.json.parseFromSlice(std.json.Value, gpa, vocab_bytes, .{}) catch return error.InvalidJson;
         defer parsed_vocab.deinit();

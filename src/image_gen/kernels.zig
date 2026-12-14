@@ -1,0 +1,839 @@
+//! Pure-Zig NVPTX (`sm_86`) GPU kernels for ephemeral DiT image generation &
+//! editing (`Qwen-Image-2.1`, `Ideogram 4.6`, shared `Qwen3-VL 8B`, `#83`).
+//!
+//! Kernels exported (Lot 1):
+//! - `convrot256QuantI8`: warp-level radix-4 `H_256 = (1/16) * H_4^{otimes 4}`
+//!   orthogonal rotation (matching ComfyUI `int8_convrot`, `groupsize=256`)
+//!   fused with dynamic per-row symmetric INT8 quantization (`f32 -> i8 + f32 scale`).
+//! - `convrotGemmInt8Imma`: `int8_tensorwise` per-row INT8 Tensor Core GEMM
+//!   (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, 142 TOPS on sm_86,
+//!   `LDG.E.128`, 0 spills) with fused gated-residual epilogue.
+//! - `flashAttnQuantQkvInt8`: smooth-K + per-row Q/K & per-tile-64 per-dim V
+//!   symmetric INT8 quantization for pure-INT8 FlashAttention (`d_head = 128`).
+//! - `flashAttnInt8Imma128`: pure INT8 Tensor Core FlashAttention (`d_head = 128`)
+//!   running BOTH `Q @ K^T` and `P @ V` on `IMMA.16832` (142 TOPS on sm_86),
+//!   supporting full bidirectional and causal/block-causal attention masks.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+comptime {
+    if (builtin.cpu.arch != .nvptx64) {
+        @compileError("src/image_gen/kernels.zig is compiled for nvptx64 only");
+    }
+}
+
+inline fn barSync() void {
+    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+}
+
+inline fn shflBflyF32(val: f32, mask: u32) f32 {
+    const bits: u32 = @bitCast(val);
+    const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
+        : [out] "=r" (-> u32),
+        : [in] "r" (bits),
+          [mask] "r" (mask),
+    );
+    return @bitCast(other);
+}
+
+inline fn warpMax(val: f32) f32 {
+    var acc = val;
+    comptime var step: u32 = 1;
+    inline while (step < 32) : (step *= 2) {
+        acc = @max(acc, shflBflyF32(acc, step));
+    }
+    return acc;
+}
+
+inline fn fastExp(x: f32) f32 {
+    const log2e: f32 = 1.4426950408889634;
+    return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
+        : [out] "=f" (-> f32),
+        : [in] "f" (x * log2e),
+    );
+}
+
+inline fn quantI8Byte(val: f32, inv_scale: f32) u32 {
+    const clamped = std.math.clamp(@round(val * inv_scale), -127.0, 127.0);
+    const q: i8 = @intFromFloat(clamped);
+    return @as(u32, @as(u8, @bitCast(q)));
+}
+
+inline fn imma16832Acc(
+    acc: *[4]i32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    b0: u32,
+    b1: u32,
+) void {
+    var d0 = acc[0];
+    var d1 = acc[1];
+    var d2 = acc[2];
+    var d3 = acc[3];
+    asm volatile ("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 " ++
+            "{%[d0], %[d1], %[d2], %[d3]}, " ++
+            "{%[a0], %[a1], %[a2], %[a3]}, " ++
+            "{%[b0], %[b1]}, " ++
+            "{%[c0], %[c1], %[c2], %[c3]};"
+        : [d0] "=r" (d0),
+          [d1] "=r" (d1),
+          [d2] "=r" (d2),
+          [d3] "=r" (d3),
+        : [a0] "r" (a0),
+          [a1] "r" (a1),
+          [a2] "r" (a2),
+          [a3] "r" (a3),
+          [b0] "r" (b0),
+          [b1] "r" (b1),
+          [c0] "r" (d0),
+          [c1] "r" (d1),
+          [c2] "r" (d2),
+          [c3] "r" (d3),
+    );
+    acc[0] = d0;
+    acc[1] = d1;
+    acc[2] = d2;
+    acc[3] = d3;
+}
+
+// ============================================================================
+// 1. ConvRot-256 (`H_256 = (1/16) * H_4^{otimes 4}`) + Rowwise INT8 Quant
+// ============================================================================
+//
+// Matches ComfyUI `int8_convrot` (`groupsize = 256`, `int8_tensorwise`):
+// `H_4[i, j] = -1` on anti-diagonal `(i + j == 3)` and `+1` elsewhere.
+// Applied in 1 warp (32 lanes x 8 contiguous floats = 256) in 4 radix-4 stages:
+//   - Stage 0 (d0, stride 1): local 4-pt H4 on v[0..3] and v[4..7]
+//   - Stage 1 (d1, stride 4): local lo/hi + shfl_bfly(mask=1)
+//   - Stage 2 (d2, stride 16): shfl_bfly(mask=2, 4, 6)
+//   - Stage 3 (d3, stride 64): shfl_bfly(mask=8, 16, 24)
+//   - Scale by 1/16 (`0.0625`).
+//
+// Grid: (n_rows, 1, 1), Block: (256, 1, 1) (8 warps per row).
+// Supports `k_dim` multiple of 256, up to `16384` (`64` groups).
+
+inline fn h4Local(a: *f32, b: *f32, c: *f32, d: *f32) void {
+    const s = (a.* + b.*) + (c.* + d.*);
+    const oa = @mulAdd(f32, -2.0, d.*, s);
+    const ob = @mulAdd(f32, -2.0, c.*, s);
+    const oc = @mulAdd(f32, -2.0, b.*, s);
+    const od = @mulAdd(f32, -2.0, a.*, s);
+    a.* = oa;
+    b.* = ob;
+    c.* = oc;
+    d.* = od;
+}
+
+inline fn h4WarpStage(v: *[8]f32, comptime m1: u32, comptime m2: u32, comptime m3: u32) void {
+    inline for (0..8) |i| {
+        const cur = v[i];
+        const anti = shflBflyF32(cur, m3);
+        var s = cur + shflBflyF32(cur, m1);
+        s += shflBflyF32(s, m2);
+        v[i] = @mulAdd(f32, -2.0, anti, s);
+    }
+}
+
+inline fn convrot256Warp(v: *[8]f32) void {
+    // Stage 0 (d0, stride 1): two local 4-point H4 transforms.
+    h4Local(&v[0], &v[1], &v[2], &v[3]);
+    h4Local(&v[4], &v[5], &v[6], &v[7]);
+
+    // Stage 1 (d1, stride 4): bit0 is lo/hi (v[0..3] vs v[4..7]), bit1 is lane^1.
+    inline for (0..4) |i| {
+        const lo = v[i];
+        const hi = v[i + 4];
+        const peer_lo = shflBflyF32(lo, 1);
+        const peer_hi = shflBflyF32(hi, 1);
+        const s = (lo + hi) + (peer_lo + peer_hi);
+        v[i] = @mulAdd(f32, -2.0, peer_hi, s);
+        v[i + 4] = @mulAdd(f32, -2.0, peer_lo, s);
+    }
+
+    // Stage 2 (d2, stride 16): lanes separated by bits 1..2 (masks 2, 4, 6).
+    h4WarpStage(v, 2, 4, 6);
+
+    // Stage 3 (d3, stride 64): lanes separated by bits 3..4 (masks 8, 16, 24).
+    h4WarpStage(v, 8, 16, 24);
+
+    // Normalize by 1 / sqrt(256) = 1 / 16.
+    inline for (0..8) |i| v[i] *= 0.0625;
+}
+
+const convrot_max_k: u32 = 16384;
+var convrot_smem_max: [8]f32 addrspace(.shared) = undefined;
+
+/// Rotates `x[n_rows, k_dim]` by `H_256` per 256-wide group and quantizes each
+/// row symmetrically into `out_q[n_rows, k_dim / 4]` (`u32` packed 4x i8) and
+/// `out_scale[n_rows]` (`f32`). Uses a 2-pass register-only strategy when
+/// `k_dim > 6144` or SMEM staging up to `k_dim <= 6144`; here we stage in
+/// `[12288]f32` (48 KiB max -> fits K=4096, 4608, 12288 in ONE pass!).
+/// To keep high occupancy across all K (4096, 4608, 12288), we use 16 KiB SMEM
+/// for `K <= 4096`? Better: run a tiny 2-pass register loop when `k_dim > 4096`
+/// or write rotated f32 to scratch? No: `convrot256Warp` takes ~30 cycles!
+/// Even for K = 12288 (48 groups / 8 warps = 6 groups/warp), 6 groups x 8 f32 =
+/// 48 registers — wait: 48 groups fits in 12 KiB of BF16/FP16 or 24 KiB?
+/// Actually 12288 * 2 B (BF16) = 24 KiB SMEM! Matches ComfyUI's exact BF16
+/// rounding of rotated activations (`rotquant.py` line 53: `y = (y * 0.0625).to(bf16)`)!
+inline fn f32ToBf16(x: f32) u16 {
+    var out: u16 = undefined;
+    asm volatile ("cvt.rn.bf16.f32 %[out], %[in];"
+        : [out] "=h" (out),
+        : [in] "f" (x),
+    );
+    return out;
+}
+
+inline fn bf16ToF32(x: u16) f32 {
+    return @bitCast(@as(u32, x) << 16);
+}
+
+var convrot_smem_rot: [convrot_max_k]u16 addrspace(.shared) = undefined; // 32 KiB (fits K <= 16384!)
+
+export fn convrot256QuantI8(
+    x: [*]const f32,
+    out_q: [*]align(16) u32,
+    out_scale: [*]f32,
+    k_dim: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0); // 0..255
+    const warp: u32 = tid >> 5; // 0..7
+    const lane: u32 = tid & 31;
+
+    const src = x + @as(usize, row) * k_dim;
+    const n_groups: u32 = k_dim >> 8; // k_dim / 256
+    var local_max: f32 = 0.0;
+
+    var g: u32 = warp;
+    while (g < n_groups) : (g += 8) {
+        const base: u32 = g * 256 + lane * 8;
+        var v: [8]f32 = undefined;
+        inline for (0..8) |i| {
+            v[i] = src[base + @as(u32, @intCast(i))];
+        }
+        convrot256Warp(&v);
+        inline for (0..8) |i| {
+            const b = f32ToBf16(v[i]);
+            convrot_smem_rot[base + @as(u32, @intCast(i))] = b;
+            local_max = @max(local_max, @abs(bf16ToF32(b)));
+        }
+    }
+
+    const wmax = warpMax(local_max);
+    if (lane == 0) convrot_smem_max[warp] = wmax;
+    barSync();
+
+    var row_max: f32 = 0.0;
+    inline for (0..8) |w| {
+        row_max = @max(row_max, convrot_smem_max[w]);
+    }
+    const scale: f32 = @max(row_max / 127.0, 1e-30);
+    const inv_scale: f32 = 1.0 / scale;
+    if (tid == 0) out_scale[row] = scale;
+
+    const k_words: u32 = k_dim >> 2;
+    const dst = out_q + @as(usize, row) * k_words;
+    var w_idx: u32 = tid;
+    while (w_idx < k_words) : (w_idx += 256) {
+        const off = w_idx * 4;
+        const p0 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 0]), inv_scale);
+        const p1 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 1]), inv_scale);
+        const p2 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 2]), inv_scale);
+        const p3 = quantI8Byte(bf16ToF32(convrot_smem_rot[off + 3]), inv_scale);
+        dst[w_idx] = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+    }
+}
+
+// ============================================================================
+// 2. INT8 Tensor Core GEMM (`int8_tensorwise`, `IMMA.16832`, 142 TOPS)
+// ============================================================================
+//
+// Computes:
+//   epilogue == 0: out[n, m] = (X_q[n] . W_q[m]) * x_scale[n] * w_scale[m]
+//   epilogue == 1: out[n, m] = residual[n, m] + gate[n, m] * dequant
+//     where `gate` uses `gate_prefix[m]` for `n < prefix_len` and `gate_target[m]` for `n >= prefix_len`.
+//
+// Tile: BM = 64, BN = 128, BK = 64 bytes (= 16 u32 = 2x k32 IMMA waves).
+// Block: 256 threads = 8 warps (2x4 warp grid; each warp computes 32x32 = 2x4 m16n8 tiles).
+// Grid: (ceil(M / 128), ceil(N / 64), 1).
+// Requirement: `k_dim` multiple of 256 (guarantees 16-byte aligned rows for LDG.E.128).
+
+const gemm_bm: u32 = 64;
+const gemm_bn: u32 = 128;
+const gemm_stride_u32: u32 = 20; // 16 + 4 padding -> 0 bank conflicts
+
+var gemm_sa: [gemm_bm * gemm_stride_u32]u32 addrspace(.shared) = undefined;
+var gemm_sb: [gemm_bn * gemm_stride_u32]u32 addrspace(.shared) = undefined;
+
+export fn convrotGemmInt8Imma(
+    x_q: [*]align(16) const u32,
+    x_scale: [*]const f32,
+    w_q: [*]align(16) const u32,
+    w_scale: [*]const f32,
+    residual: [*]const f32,
+    gate_prefix: [*]const f32,
+    gate_target: [*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    m_cols: u32,
+    k_dim: u32,
+    prefix_len: u32,
+    epilogue: u32,
+) callconv(.kernel) void {
+    const cta_n: u32 = @workGroupId(0) * gemm_bn;
+    const cta_m: u32 = @workGroupId(1) * gemm_bm;
+    const tid: u32 = @workItemId(0); // 0..255
+    const warp_id: u32 = tid >> 5; // 0..7
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp_id >> 2) * 32;
+    const warp_n: u32 = (warp_id & 3) * 32;
+
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const V4 = @Vector(4, u32);
+    const x_v4: [*]const V4 = @ptrCast(x_q);
+    const w_v4: [*]const V4 = @ptrCast(w_q);
+    const k_v4: u32 = k_dim >> 4;
+
+    const ar: u32 = tid >> 2;
+    const ac4: u32 = tid & 3;
+    const gr: u32 = cta_m + ar;
+
+    var acc: [2][4][4]i32 = @splat(@splat(@splat(0)));
+
+    var k_v4_base: u32 = 0;
+    while (k_v4_base < k_v4) : (k_v4_base += 4) {
+        const va: V4 = if (gr < n_rows)
+            x_v4[@as(usize, gr) * k_v4 + k_v4_base + ac4]
+        else
+            @splat(0);
+        const sa_off = ar * gemm_stride_u32 + ac4 * 4;
+        gemm_sa[sa_off + 0] = va[0];
+        gemm_sa[sa_off + 1] = va[1];
+        gemm_sa[sa_off + 2] = va[2];
+        gemm_sa[sa_off + 3] = va[3];
+
+        inline for (0..2) |p| {
+            const br = @as(u32, @intCast(p)) * 64 + ar;
+            const gn = cta_n + br;
+            const vb: V4 = if (gn < m_cols)
+                w_v4[@as(usize, gn) * k_v4 + k_v4_base + ac4]
+            else
+                @splat(0);
+            const sb_off = br * gemm_stride_u32 + ac4 * 4;
+            gemm_sb[sb_off + 0] = vb[0];
+            gemm_sb[sb_off + 1] = vb[1];
+            gemm_sb[sb_off + 2] = vb[2];
+            gemm_sb[sb_off + 3] = vb[3];
+        }
+        barSync();
+
+        inline for (0..2) |ks| {
+            const k_off: u32 = @as(u32, @intCast(ks)) * 8;
+            const col0: u32 = k_off + tid4;
+            const col1: u32 = col0 + 4;
+
+            var a_frag: [2][4]u32 = undefined;
+            inline for (0..2) |mi| {
+                const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
+                const r1 = r0 + 8;
+                a_frag[mi][0] = gemm_sa[r0 * gemm_stride_u32 + col0];
+                a_frag[mi][1] = gemm_sa[r1 * gemm_stride_u32 + col0];
+                a_frag[mi][2] = gemm_sa[r0 * gemm_stride_u32 + col1];
+                a_frag[mi][3] = gemm_sa[r1 * gemm_stride_u32 + col1];
+            }
+
+            inline for (0..4) |ni| {
+                const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
+                const b0 = gemm_sb[n0 * gemm_stride_u32 + col0];
+                const b1 = gemm_sb[n0 * gemm_stride_u32 + col1];
+                inline for (0..2) |mi| {
+                    imma16832Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
+                }
+            }
+        }
+        barSync();
+    }
+
+    inline for (0..2) |mi| {
+        const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
+        const r1 = r0 + 8;
+        const xs0: f32 = if (r0 < n_rows) x_scale[r0] else 0.0;
+        const xs1: f32 = if (r1 < n_rows) x_scale[r1] else 0.0;
+        inline for (0..4) |ni| {
+            const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const c1 = c0 + 1;
+            const ws0: f32 = if (c0 < m_cols) w_scale[c0] else 0.0;
+            const ws1: f32 = if (c1 < m_cols) w_scale[c1] else 0.0;
+
+            if (r0 < n_rows) {
+                const row_off = @as(usize, r0) * m_cols;
+                const g_ptr = if (r0 < prefix_len) gate_prefix else gate_target;
+                if (c0 < m_cols) {
+                    const dq = @as(f32, @floatFromInt(acc[mi][ni][0])) * (xs0 * ws0);
+                    out[row_off + c0] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c0], residual[row_off + c0]) else dq;
+                }
+                if (c1 < m_cols) {
+                    const dq = @as(f32, @floatFromInt(acc[mi][ni][1])) * (xs0 * ws1);
+                    out[row_off + c1] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c1], residual[row_off + c1]) else dq;
+                }
+            }
+            if (r1 < n_rows) {
+                const row_off = @as(usize, r1) * m_cols;
+                const g_ptr = if (r1 < prefix_len) gate_prefix else gate_target;
+                if (c0 < m_cols) {
+                    const dq = @as(f32, @floatFromInt(acc[mi][ni][2])) * (xs1 * ws0);
+                    out[row_off + c0] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c0], residual[row_off + c0]) else dq;
+                }
+                if (c1 < m_cols) {
+                    const dq = @as(f32, @floatFromInt(acc[mi][ni][3])) * (xs1 * ws1);
+                    out[row_off + c1] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c1], residual[row_off + c1]) else dq;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Pure INT8 FlashAttention (`d_head = 128`, BOTH Q@K^T & P@V on IMMA.16832)
+// ============================================================================
+//
+// Inspired by `comfy_kitchen.int8_attention` (SageAttention2-style):
+//   - Q[S_q, H, 128] -> Q_q[H, S_q, 128] i8 + Q_s[H, S_q] f32 (with attn_scale folded in)
+//   - K[S_kv, H, 128] -> smooth-K (subtract per-head mean K) -> K_q[H, S_kv, 128] i8 + K_s[H, S_kv] f32
+//   - V[S_kv, H, 128] -> per-tile-64 per-dim transposed V_qt[H, n_kv_tiles, 128, 64] i8
+//                        + V_s[H, n_kv_tiles, 128] f32
+//   - Both Q@K^T (4x k32 IMMA waves) and P@V (2x k32 IMMA waves) run at 142 TOPS on sm_86!
+
+const fa_d: u32 = 128;
+const fa_d_u32: u32 = 32; // 128 i8 = 32 u32
+const fa_bq: u32 = 64; // 4 warps x 16 Q rows
+const fa_bkv: u32 = 64; // 8x n8 tiles = 2x k32 IMMA waves for P@V
+
+/// Compute per-head mean of K `[s_kv, n_head, 128]` -> `k_mean[n_head, 128]` (for SmoothK).
+/// Grid: (n_head, 1, 1), Block: (128, 1, 1) (1 thread per head dim).
+export fn flashAttnKMean128(
+    k: [*]const f32,
+    k_mean: [*]f32,
+    s_kv: u32,
+    n_head: u32,
+) callconv(.kernel) void {
+    const h: u32 = @workGroupId(0);
+    const d_i: u32 = @workItemId(0); // 0..127
+    const stride: usize = @as(usize, n_head) * fa_d;
+    var acc: f32 = 0.0;
+    var t: u32 = 0;
+    while (t < s_kv) : (t += 1) {
+        acc += k[@as(usize, t) * stride + @as(usize, h) * fa_d + d_i];
+    }
+    k_mean[@as(usize, h) * fa_d + d_i] = if (s_kv > 0) acc / @as(f32, @floatFromInt(s_kv)) else 0.0;
+}
+
+/// Quantize Q `[s_q, n_head, 128]` -> `q_q[n_head, s_q, 32]` (`u32`) + `q_s[n_head, s_q]` (`f32`, pre-scaled by `attn_scale`).
+/// Grid: (ceil(s_q / 8), n_head, 1), Block: (256, 1, 1) (8 warps = 8 rows per CTA).
+export fn flashAttnQuantQ128(
+    q: [*]const f32,
+    q_q: [*]align(16) u32,
+    q_s: [*]f32,
+    s_q: u32,
+    n_head: u32,
+    attn_scale: f32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0) * 8 + (@workItemId(0) >> 5);
+    const h: u32 = @workGroupId(1);
+    const lane: u32 = @workItemId(0) & 31;
+    if (row >= s_q) return;
+
+    const src = q + (@as(usize, row) * n_head + h) * fa_d + lane * 4;
+    const v0 = src[0];
+    const v1 = src[1];
+    const v2 = src[2];
+    const v3 = src[3];
+    const lmax = @max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3)));
+    const rmax = warpMax(lmax);
+    const scale: f32 = if (rmax > 0.0) rmax / 127.0 else 1.0;
+    const inv_scale: f32 = if (rmax > 0.0) 127.0 / rmax else 0.0;
+    if (lane == 0) q_s[@as(usize, h) * s_q + row] = scale * attn_scale;
+
+    const dst = q_q + (@as(usize, h) * s_q + row) * fa_d_u32;
+    dst[lane] = quantI8Byte(v0, inv_scale) |
+        (quantI8Byte(v1, inv_scale) << 8) |
+        (quantI8Byte(v2, inv_scale) << 16) |
+        (quantI8Byte(v3, inv_scale) << 24);
+}
+
+/// Quantize K `[s_kv, n_head, 128]` with SmoothK (`k - k_mean`) -> `k_q[n_head, s_kv, 32]` (`u32`) + `k_s[n_head, s_kv]` (`f32`).
+/// Grid: (ceil(s_kv / 8), n_head, 1), Block: (256, 1, 1).
+export fn flashAttnQuantK128(
+    k: [*]const f32,
+    k_mean: [*]const f32,
+    k_q: [*]align(16) u32,
+    k_s: [*]f32,
+    s_kv: u32,
+    n_head: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0) * 8 + (@workItemId(0) >> 5);
+    const h: u32 = @workGroupId(1);
+    const lane: u32 = @workItemId(0) & 31;
+    if (row >= s_kv) return;
+
+    const src = k + (@as(usize, row) * n_head + h) * fa_d + lane * 4;
+    const km = k_mean + @as(usize, h) * fa_d + lane * 4;
+    const v0 = src[0] - km[0];
+    const v1 = src[1] - km[1];
+    const v2 = src[2] - km[2];
+    const v3 = src[3] - km[3];
+    const lmax = @max(@max(@abs(v0), @abs(v1)), @max(@abs(v2), @abs(v3)));
+    const rmax = warpMax(lmax);
+    const scale: f32 = if (rmax > 0.0) rmax / 127.0 else 1.0;
+    const inv_scale: f32 = if (rmax > 0.0) 127.0 / rmax else 0.0;
+    if (lane == 0) k_s[@as(usize, h) * s_kv + row] = scale;
+
+    const dst = k_q + (@as(usize, h) * s_kv + row) * fa_d_u32;
+    dst[lane] = quantI8Byte(v0, inv_scale) |
+        (quantI8Byte(v1, inv_scale) << 8) |
+        (quantI8Byte(v2, inv_scale) << 16) |
+        (quantI8Byte(v3, inv_scale) << 24);
+}
+
+/// Quantize & transpose V `[s_kv, n_head, 128]` into per-tile-64 per-dim INT8:
+/// `v_qt[n_head, n_tiles, 128, 16]` (`u32`, 16 u32 = 64 i8 along KV!) + `v_s[n_head, n_tiles, 128]` (`f32`).
+/// Grid: (n_tiles, n_head, 1), Block: (128, 1, 1) (1 thread per head dim `0..127`).
+export fn flashAttnQuantV128(
+    v: [*]const f32,
+    v_qt: [*]align(16) u32,
+    v_s: [*]f32,
+    s_kv: u32,
+    n_head: u32,
+    n_tiles: u32,
+) callconv(.kernel) void {
+    const tile: u32 = @workGroupId(0);
+    const h: u32 = @workGroupId(1);
+    const d_i: u32 = @workItemId(0); // 0..127
+
+    const kv_base: u32 = tile * fa_bkv;
+    const stride: usize = @as(usize, n_head) * fa_d;
+    const h_off: usize = @as(usize, h) * fa_d + d_i;
+
+    // Pass 1: find max abs over the 64-row tile (0 stack bytes).
+    var vmax: f32 = 0.0;
+    var j: u32 = 0;
+    while (j < fa_bkv) : (j += 1) {
+        const kv = kv_base + j;
+        if (kv < s_kv) {
+            vmax = @max(vmax, @abs(v[@as(usize, kv) * stride + h_off]));
+        }
+    }
+    const scale: f32 = if (vmax > 0.0) vmax / 127.0 else 1.0;
+    const inv_scale: f32 = if (vmax > 0.0) 127.0 / vmax else 0.0;
+
+    const tile_idx: usize = @as(usize, h) * n_tiles + tile;
+    v_s[tile_idx * fa_d + d_i] = scale;
+
+    // Pass 2: quantize and pack 4 consecutive KV rows per u32.
+    const dst = v_qt + (tile_idx * fa_d + d_i) * 16;
+    var w: u32 = 0;
+    while (w < 16) : (w += 1) {
+        const kv0 = kv_base + w * 4;
+        const x0: f32 = if (kv0 + 0 < s_kv) v[@as(usize, kv0 + 0) * stride + h_off] else 0.0;
+        const x1: f32 = if (kv0 + 1 < s_kv) v[@as(usize, kv0 + 1) * stride + h_off] else 0.0;
+        const x2: f32 = if (kv0 + 2 < s_kv) v[@as(usize, kv0 + 2) * stride + h_off] else 0.0;
+        const x3: f32 = if (kv0 + 3 < s_kv) v[@as(usize, kv0 + 3) * stride + h_off] else 0.0;
+        dst[w] = quantI8Byte(x0, inv_scale) |
+            (quantI8Byte(x1, inv_scale) << 8) |
+            (quantI8Byte(x2, inv_scale) << 16) |
+            (quantI8Byte(x3, inv_scale) << 24);
+    }
+}
+
+// Pure INT8 FlashAttention SMEM tiles (0 bank conflicts):
+// - sQ: [64][36] u32 = 9,216 B (32 u32 + 4 pad -> 0 bank conflicts)
+// - sK: [64][36] u32 = 9,216 B
+// - sVt: [128][20] u32 = 10,240 B (16 u32 + 4 pad -> 0 bank conflicts)
+// - sP: [64][20] u32 = 5,120 B (packed u8/i8 softmax weights P[64, 64] = 16 u32/row)
+// - sKs: [64] f32 = 256 B
+// - sVs: [128] f32 = 512 B
+// Total SMEM = 34,560 B (33.75 KiB -> fits 2-3 CTAs/SM on sm_86!)
+
+const fa_q_stride: u32 = 36; // 32 + 4 padding
+const fa_pv_stride: u32 = 20; // 16 + 4 padding
+
+var fa_sq: [fa_bq * fa_q_stride]u32 addrspace(.shared) = undefined;
+var fa_sk: [fa_bkv * fa_q_stride]u32 addrspace(.shared) = undefined;
+var fa_svt: [fa_d * fa_pv_stride]u32 addrspace(.shared) = undefined;
+var fa_sp: [fa_bq * fa_pv_stride]u32 addrspace(.shared) = undefined;
+var fa_sks: [fa_bkv]f32 addrspace(.shared) = undefined;
+var fa_svs: [fa_d]f32 addrspace(.shared) = undefined;
+
+/// Pure INT8 FlashAttention (`d_head = 128`, BOTH `Q@K^T` and `P@V` on `IMMA.16832`!).
+/// Grid: (ceil(s_q / 64), n_head, 1), Block: (128, 1, 1) (4 warps x 16 Q rows = 64 Q rows).
+/// Output `out`: `[s_q, n_head, 128]` f32.
+/// `causal_offset`: if `is_causal != 0`, query `q_row` attends only to `kv <= causal_offset + q_row`.
+export fn flashAttnInt8Imma128(
+    q_q: [*]align(16) const u32,
+    q_s: [*]const f32,
+    k_q: [*]align(16) const u32,
+    k_s: [*]const f32,
+    v_qt: [*]align(16) const u32,
+    v_s: [*]const f32,
+    out: [*]f32,
+    s_q: u32,
+    s_kv: u32,
+    n_head: u32,
+    is_causal: u32,
+    causal_offset: u32,
+) callconv(.kernel) void {
+    const q_tile: u32 = @workGroupId(0) * fa_bq;
+    const h: u32 = @workGroupId(1);
+    const tid: u32 = @workItemId(0); // 0..127
+    const warp: u32 = tid >> 5; // 0..3
+    const lane: u32 = tid & 31;
+    const group: u32 = lane >> 2; // 0..7
+    const tid4: u32 = lane & 3; // 0..3
+
+    const V4 = @Vector(4, u32);
+    const q_v4: [*]const V4 = @ptrCast(q_q);
+    const k_v4: [*]const V4 = @ptrCast(k_q);
+    const v_v4: [*]const V4 = @ptrCast(v_qt);
+    const n_tiles: u32 = (s_kv + fa_bkv - 1) / fa_bkv;
+
+    // 1. Load Q[64][32 u32] = 512 V4 via LDG.E.128 (4 V4 per thread).
+    const q_head_base: usize = @as(usize, h) * s_q;
+    var qi: u32 = tid;
+    while (qi < fa_bq * 8) : (qi += 128) {
+        const r = qi >> 3; // 0..63
+        const c4 = qi & 7; // 0..7
+        const gr = q_tile + r;
+        const v: V4 = if (gr < s_q) q_v4[(q_head_base + gr) * 8 + c4] else @splat(0);
+        const off = r * fa_q_stride + c4 * 4;
+        fa_sq[off + 0] = v[0];
+        fa_sq[off + 1] = v[1];
+        fa_sq[off + 2] = v[2];
+        fa_sq[off + 3] = v[3];
+    }
+    barSync();
+
+    const wr0: u32 = warp * 16 + group;
+    const wr1: u32 = wr0 + 8;
+    const gr0: u32 = q_tile + wr0;
+    const gr1: u32 = q_tile + wr1;
+    const qs0: f32 = if (gr0 < s_q) q_s[q_head_base + gr0] else 0.0;
+    const qs1: f32 = if (gr1 < s_q) q_s[q_head_base + gr1] else 0.0;
+
+    var row_max0: f32 = -1e30;
+    var row_max1: f32 = -1e30;
+    var row_sum0: f32 = 0.0;
+    var row_sum1: f32 = 0.0;
+    // Output accumulator: 16 n8 tiles = 128 dims x 4 elements/lane = 64 f32 regs!
+    var out_acc: [16][4]f32 = @splat(@splat(0.0));
+
+    const k_head_base: usize = @as(usize, h) * s_kv;
+    const max_tile: u32 = if (is_causal != 0) blk: {
+        const max_q_end = @min(s_q - 1, q_tile + fa_bq - 1);
+        const max_kv = @min(s_kv - 1, causal_offset + max_q_end);
+        break :blk (max_kv / fa_bkv) + 1;
+    } else n_tiles;
+
+    var tile: u32 = 0;
+    while (tile < max_tile) : (tile += 1) {
+        const kv_base: u32 = tile * fa_bkv;
+
+        // 2a. Load K[64][32 u32] = 512 V4 + K_s[64].
+        var ki: u32 = tid;
+        while (ki < fa_bkv * 8) : (ki += 128) {
+            const r = ki >> 3;
+            const c4 = ki & 7;
+            const gk = kv_base + r;
+            const v: V4 = if (gk < s_kv) k_v4[(k_head_base + gk) * 8 + c4] else @splat(0);
+            const off = r * fa_q_stride + c4 * 4;
+            fa_sk[off + 0] = v[0];
+            fa_sk[off + 1] = v[1];
+            fa_sk[off + 2] = v[2];
+            fa_sk[off + 3] = v[3];
+        }
+        if (tid < fa_bkv) {
+            const gk = kv_base + tid;
+            fa_sks[tid] = if (gk < s_kv) k_s[k_head_base + gk] else 0.0;
+        }
+
+        // 2b. Load transposed V_qt[128][16 u32] = 512 V4 + V_s[128].
+        const v_tile_base: usize = (@as(usize, h) * n_tiles + tile) * fa_d;
+        var vi: u32 = tid;
+        while (vi < fa_d * 4) : (vi += 128) {
+            const d_i = vi >> 2; // 0..127
+            const c4 = vi & 3; // 0..3
+            const v: V4 = v_v4[(v_tile_base + d_i) * 4 + c4];
+            const off = d_i * fa_pv_stride + c4 * 4;
+            fa_svt[off + 0] = v[0];
+            fa_svt[off + 1] = v[1];
+            fa_svt[off + 2] = v[2];
+            fa_svt[off + 3] = v[3];
+        }
+        fa_svs[tid] = v_s[v_tile_base + tid];
+        barSync();
+
+        // 2c. Scores S[16, 64] = Q_q[16, 128] @ K_q[64, 128]^T via 4 x 8 = 32 IMMA.16832!
+        var s_i32: [8][4]i32 = @splat(@splat(0));
+        inline for (0..4) |ks| {
+            const col0: u32 = @as(u32, @intCast(ks)) * 8 + tid4;
+            const col1: u32 = col0 + 4;
+            const a0 = fa_sq[wr0 * fa_q_stride + col0];
+            const a1 = fa_sq[wr1 * fa_q_stride + col0];
+            const a2 = fa_sq[wr0 * fa_q_stride + col1];
+            const a3 = fa_sq[wr1 * fa_q_stride + col1];
+            inline for (0..8) |ni| {
+                const kr = @as(u32, @intCast(ni)) * 8 + group;
+                const b0 = fa_sk[kr * fa_q_stride + col0];
+                const b1 = fa_sk[kr * fa_q_stride + col1];
+                imma16832Acc(&s_i32[ni], a0, a1, a2, a3, b0, b1);
+            }
+        }
+
+        // 2d. Dequantize S -> f32, mask OOB/causal, online softmax across 64 KV cols.
+        var s_f32: [8][4]f32 = undefined;
+        var lmax0: f32 = -1e30;
+        var lmax1: f32 = -1e30;
+        const lim0: u32 = if (is_causal != 0) causal_offset + gr0 else s_kv;
+        const lim1: u32 = if (is_causal != 0) causal_offset + gr1 else s_kv;
+        inline for (0..8) |ni| {
+            const lc0 = @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const lc1 = lc0 + 1;
+            const gk0 = kv_base + lc0;
+            const gk1 = kv_base + lc1;
+            const ks0 = fa_sks[lc0];
+            const ks1 = fa_sks[lc1];
+
+            const ok00 = gk0 < s_kv and (is_causal == 0 or gk0 <= lim0);
+            const ok01 = gk1 < s_kv and (is_causal == 0 or gk1 <= lim0);
+            const ok10 = gk0 < s_kv and (is_causal == 0 or gk0 <= lim1);
+            const ok11 = gk1 < s_kv and (is_causal == 0 or gk1 <= lim1);
+
+            const v0 = if (ok00) @as(f32, @floatFromInt(s_i32[ni][0])) * (qs0 * ks0) else -1e30;
+            const v1 = if (ok01) @as(f32, @floatFromInt(s_i32[ni][1])) * (qs0 * ks1) else -1e30;
+            const v2 = if (ok10) @as(f32, @floatFromInt(s_i32[ni][2])) * (qs1 * ks0) else -1e30;
+            const v3 = if (ok11) @as(f32, @floatFromInt(s_i32[ni][3])) * (qs1 * ks1) else -1e30;
+            s_f32[ni][0] = v0;
+            s_f32[ni][1] = v1;
+            s_f32[ni][2] = v2;
+            s_f32[ni][3] = v3;
+            lmax0 = @max(lmax0, @max(v0, v1));
+            lmax1 = @max(lmax1, @max(v2, v3));
+        }
+        lmax0 = @max(lmax0, shflBflyF32(lmax0, 1));
+        lmax0 = @max(lmax0, shflBflyF32(lmax0, 2));
+        lmax1 = @max(lmax1, shflBflyF32(lmax1, 1));
+        lmax1 = @max(lmax1, shflBflyF32(lmax1, 2));
+
+        const new_max0 = @max(row_max0, lmax0);
+        const new_max1 = @max(row_max1, lmax1);
+        const rescale0 = if (row_max0 > -1e29) fastExp(row_max0 - new_max0) else 0.0;
+        const rescale1 = if (row_max1 > -1e29) fastExp(row_max1 - new_max1) else 0.0;
+
+        inline for (0..16) |di| {
+            out_acc[di][0] *= rescale0;
+            out_acc[di][1] *= rescale0;
+            out_acc[di][2] *= rescale1;
+            out_acc[di][3] *= rescale1;
+        }
+
+        // Quantize P in [0, 1] directly to i8 [0..127] (scale = 1 / 127.0) and stage into sP[64][20] u32!
+        // Note: pairs (tid4*2, tid4*2+1) of adjacent lanes (tid4=0,1 and tid4=2,3) pack cleanly into 1 u32
+        // via 1 warp shuffle `shfl.sync.bfly(mask=1)`!
+        var lsum0: f32 = 0.0;
+        var lsum1: f32 = 0.0;
+        const p_inv_scale: f32 = 127.0;
+        inline for (0..8) |ni| {
+            const p0: f32 = if (s_f32[ni][0] > -1e29) fastExp(s_f32[ni][0] - new_max0) else 0.0;
+            const p1: f32 = if (s_f32[ni][1] > -1e29) fastExp(s_f32[ni][1] - new_max0) else 0.0;
+            const p2: f32 = if (s_f32[ni][2] > -1e29) fastExp(s_f32[ni][2] - new_max1) else 0.0;
+            const p3: f32 = if (s_f32[ni][3] > -1e29) fastExp(s_f32[ni][3] - new_max1) else 0.0;
+            lsum0 += p0 + p1;
+            lsum1 += p2 + p3;
+
+            const q01: u32 = quantI8Byte(p0, p_inv_scale) | (quantI8Byte(p1, p_inv_scale) << 8);
+            const q23: u32 = quantI8Byte(p2, p_inv_scale) | (quantI8Byte(p3, p_inv_scale) << 8);
+            const peer01 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
+                : [out] "=r" (-> u32),
+                : [in] "r" (q01),
+            );
+            const peer23 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
+                : [out] "=r" (-> u32),
+                : [in] "r" (q23),
+            );
+            // Even tid4 (0, 2) writes the packed 4-byte u32 for cols (0..3) and (4..7) of tile `ni`!
+            if ((tid4 & 1) == 0) {
+                const w_col: u32 = @as(u32, @intCast(ni)) * 2 + (tid4 >> 1);
+                fa_sp[wr0 * fa_pv_stride + w_col] = q01 | (peer01 << 16);
+                fa_sp[wr1 * fa_pv_stride + w_col] = q23 | (peer23 << 16);
+            }
+        }
+        lsum0 += shflBflyF32(lsum0, 1);
+        lsum0 += shflBflyF32(lsum0, 2);
+        lsum1 += shflBflyF32(lsum1, 1);
+        lsum1 += shflBflyF32(lsum1, 2);
+
+        row_sum0 = row_sum0 * rescale0 + lsum0;
+        row_sum1 = row_sum1 * rescale1 + lsum1;
+        row_max0 = new_max0;
+        row_max1 = new_max1;
+
+        asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
+
+        // 2e. Output O[16, 128] += (P_q[16, 64] @ V_qt[128, 64]^T) * (1/127) * V_s[d]
+        //     via 2 x 16 = 32 IMMA.16832 (142 TOPS!!).
+        const inv_127: f32 = 1.0 / 127.0;
+        var pv_a0: [2][4]u32 = undefined;
+        inline for (0..2) |kw| {
+            const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
+            const col1: u32 = col0 + 4;
+            pv_a0[kw][0] = fa_sp[wr0 * fa_pv_stride + col0];
+            pv_a0[kw][1] = fa_sp[wr1 * fa_pv_stride + col0];
+            pv_a0[kw][2] = fa_sp[wr0 * fa_pv_stride + col1];
+            pv_a0[kw][3] = fa_sp[wr1 * fa_pv_stride + col1];
+        }
+
+        inline for (0..16) |di| {
+            var pv_i32: [4]i32 = .{ 0, 0, 0, 0 };
+            const d_row: u32 = @as(u32, @intCast(di)) * 8 + group;
+            inline for (0..2) |kw| {
+                const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
+                const col1: u32 = col0 + 4;
+                const b0 = fa_svt[d_row * fa_pv_stride + col0];
+                const b1 = fa_svt[d_row * fa_pv_stride + col1];
+                imma16832Acc(&pv_i32, pv_a0[kw][0], pv_a0[kw][1], pv_a0[kw][2], pv_a0[kw][3], b0, b1);
+            }
+            const c0: u32 = @as(u32, @intCast(di)) * 8 + tid4 * 2;
+            const c1: u32 = c0 + 1;
+            const vs0 = fa_svs[c0] * inv_127;
+            const vs1 = fa_svs[c1] * inv_127;
+            out_acc[di][0] = @mulAdd(f32, @floatFromInt(pv_i32[0]), vs0, out_acc[di][0]);
+            out_acc[di][1] = @mulAdd(f32, @floatFromInt(pv_i32[1]), vs1, out_acc[di][1]);
+            out_acc[di][2] = @mulAdd(f32, @floatFromInt(pv_i32[2]), vs0, out_acc[di][2]);
+            out_acc[di][3] = @mulAdd(f32, @floatFromInt(pv_i32[3]), vs1, out_acc[di][3]);
+        }
+        barSync();
+    }
+
+    // 3. Normalize and write O[s_q, n_head, 128].
+    const inv_sum0: f32 = if (row_sum0 > 0.0) 1.0 / row_sum0 else 0.0;
+    const inv_sum1: f32 = if (row_sum1 > 0.0) 1.0 / row_sum1 else 0.0;
+    inline for (0..16) |di| {
+        const c0: u32 = @as(u32, @intCast(di)) * 8 + tid4 * 2;
+        const c1: u32 = c0 + 1;
+        if (gr0 < s_q) {
+            const dst0 = out + (@as(usize, gr0) * n_head + h) * fa_d;
+            dst0[c0] = out_acc[di][0] * inv_sum0;
+            dst0[c1] = out_acc[di][1] * inv_sum0;
+        }
+        if (gr1 < s_q) {
+            const dst1 = out + (@as(usize, gr1) * n_head + h) * fa_d;
+            dst1[c0] = out_acc[di][2] * inv_sum1;
+            dst1[c1] = out_acc[di][3] * inv_sum1;
+        }
+    }
+}

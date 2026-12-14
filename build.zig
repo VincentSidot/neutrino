@@ -322,6 +322,22 @@ pub fn build(b: *std.Build) void {
     if (has_ptxas) all_kernels_step.dependOn(&vision_ptxas.step);
     const vision_image = if (use_cubin) vision_cubin else vision_ptx;
 
+    // Ephemeral DiT image generation kernels (`src/image_gen/kernels.zig`, #83).
+    const image_gen_kernels_mod = b.createModule(.{
+        .root_source_file = b.path("src/image_gen/kernels.zig"),
+        .target = gpu_target,
+        .optimize = .ReleaseFast,
+    });
+    const image_gen_kernels_obj = b.addObject(.{ .name = "kernels_image_gen", .root_module = image_gen_kernels_mod });
+    const image_gen_ptx = image_gen_kernels_obj.getEmittedAsm();
+    const image_gen_ptxas = b.addSystemCommand(&.{ "ptxas", "--gpu-name", "sm_86", "-O3" });
+    image_gen_ptxas.addFileArg(image_gen_ptx);
+    image_gen_ptxas.addArg("-o");
+    const image_gen_cubin = image_gen_ptxas.addOutputFileArg("kernels_image_gen.cubin");
+    all_kernels_step.dependOn(&image_gen_kernels_obj.step);
+    if (has_ptxas) all_kernels_step.dependOn(&image_gen_ptxas.step);
+    const image_gen_image = if (use_cubin) image_gen_cubin else image_gen_ptx;
+
     // ---- Host modules --------------------------------------------------------
     const weights_mod = b.createModule(.{
         .root_source_file = b.path("src/weights/root.zig"),
@@ -381,6 +397,14 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cuda", .module = cuda_mod },
             .{ .name = "weights", .module = weights_mod },
+        },
+    });
+    const image_gen_mod = b.createModule(.{
+        .root_source_file = b.path("src/image_gen/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
         },
     });
     const audio_mod = b.createModule(.{
@@ -474,6 +498,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "weights", .module = weights_mod },
         .{ .name = "tokenizer", .module = tokenizer_mod },
         .{ .name = "vision", .module = vision_mod },
+        .{ .name = "image-gen", .module = image_gen_mod },
         .{ .name = "audio", .module = audio_mod },
         .{ .name = "serve", .module = serve_mod },
         .{ .name = "cuda", .module = cuda_mod },
@@ -489,6 +514,23 @@ pub fn build(b: *std.Build) void {
     // (or `-Dtarget-model=inkling2_mini`) to also compile/assemble Inkling.
     for (selected_kernel_objects[0..selected_kernel_count]) |kernels| test_step.dependOn(&kernels.step);
     if (has_ptxas) test_step.dependOn(assemble_step);
+
+    // Standalone Lot 1 GPU parity harness for `src/image_gen/` (`#83`).
+    {
+        const lot1_mod = b.createModule(.{
+            .root_source_file = b.path("tests/qwen_image21_lot1.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "image_gen", .module = image_gen_mod },
+            },
+        });
+        lot1_mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = image_gen_image });
+        const run_lot1 = b.addRunArtifact(b.addTest(.{ .name = "qwen-image21-lot1", .root_module = lot1_mod }));
+        run_lot1.has_side_effects = true;
+        b.step("test-image-gen-lot1", "Validate ConvRot-256 IMMA.16832 and pure INT8 FlashAttention against ComfyUI (GPU)").dependOn(&run_lot1.step);
+    }
 
     // `test-gpu` runs on the card. Machine safety (AGENTS.md) applies.
     const gpu_tests_mod = b.createModule(.{

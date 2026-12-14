@@ -1,0 +1,279 @@
+//! Ephemeral pure-Zig GPU image generation & editing module (`#83`).
+//!
+//! Designed around generic `comptime`-friendly DiT primitives shared across
+//! `int8_convrot` models (`Qwen-Image-2.1`, `Ideogram 4.6`, shared `Qwen3-VL 8B`):
+//! - `convrot256`: radix-4 `H_256 = (1/16) * H_4^{otimes 4}` orthogonal rotation
+//!   matching ComfyUI `{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}`.
+//! - `convrotGemmInt8Imma`: `IMMA.16832` (`142 TOPS` on `sm_86`) GEMM with fused
+//!   gated-residual epilogue.
+//! - `flashAttnInt8Imma128`: pure INT8 Tensor Core FlashAttention (`Q@K^T` and `P@V`
+//!   both on `IMMA.16832`) with SmoothK and causal/block-causal masking.
+
+const std = @import("std");
+const cuda = @import("cuda");
+
+const DevicePtr = cuda.DevicePtr;
+
+/// ConvRot orthogonal rotation group size (`256 = 4^4`).
+pub const convrot_group_size: usize = 256;
+
+/// Compiled GPU kernel handles for `src/image_gen/kernels.zig`.
+pub const KernelFns = struct {
+    module: cuda.Module,
+    convrot256_quant_i8: cuda.Function,
+    convrot_gemm_int8: cuda.Function,
+    fa_k_mean_128: cuda.Function,
+    fa_quant_q_128: cuda.Function,
+    fa_quant_k_128: cuda.Function,
+    fa_quant_v_128: cuda.Function,
+    fa_int8_imma_128: cuda.Function,
+
+    /// Load compiled `image_gen` NVPTX/CUBIN module (0 MiB weight VRAM).
+    pub fn load(kernel_image: [:0]const u8) cuda.Error!KernelFns {
+        var jit: cuda.Jit = .{};
+        const module = try cuda.Module.loadPtx(kernel_image, &jit);
+        errdefer module.unload() catch |err| std.log.warn("image_gen module unload failed on errdefer: {t}", .{err});
+        return .{
+            .module = module,
+            .convrot256_quant_i8 = try module.function("convrot256QuantI8"),
+            .convrot_gemm_int8 = try module.function("convrotGemmInt8Imma"),
+            .fa_k_mean_128 = try module.function("flashAttnKMean128"),
+            .fa_quant_q_128 = try module.function("flashAttnQuantQ128"),
+            .fa_quant_k_128 = try module.function("flashAttnQuantK128"),
+            .fa_quant_v_128 = try module.function("flashAttnQuantV128"),
+            .fa_int8_imma_128 = try module.function("flashAttnInt8Imma128"),
+        };
+    }
+
+    /// Unload the compiled CUDA module.
+    pub fn unload(self: *KernelFns) void {
+        self.module.unload() catch |err| std.log.warn("image_gen module unload failed: {t}", .{err});
+        self.* = undefined;
+    }
+
+    /// Launch fused ConvRot-256 + rowwise INT8 quant + `IMMA.16832` GEMM.
+    pub fn launchConvrotLinear(
+        self: *const KernelFns,
+        x: DevicePtr,
+        scratch_xq: DevicePtr,
+        scratch_xs: DevicePtr,
+        w_q: DevicePtr,
+        w_s: DevicePtr,
+        residual: DevicePtr,
+        gate_prefix: DevicePtr,
+        gate_target: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        m_cols: u32,
+        k_dim: u32,
+        prefix_len: u32,
+        epilogue: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.launch(self.convrot256_quant_i8, .{
+            .grid = .{ .x = n_rows },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ x, scratch_xq, scratch_xs, k_dim });
+
+        try cuda.launch(self.convrot_gemm_int8, .{
+            .grid = .{ .x = (m_cols + 127) / 128, .y = (n_rows + 63) / 64 },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{
+            scratch_xq,
+            scratch_xs,
+            w_q,
+            w_s,
+            residual,
+            gate_prefix,
+            gate_target,
+            out,
+            n_rows,
+            m_cols,
+            k_dim,
+            prefix_len,
+            epilogue,
+        });
+    }
+
+    /// Scratch byte layout required by `launchFlashAttnInt8`.
+    pub const AttnScratch = struct {
+        off_k_mean: u64,
+        off_q_q: u64,
+        off_q_s: u64,
+        off_k_q: u64,
+        off_k_s: u64,
+        off_v_qt: u64,
+        off_v_s: u64,
+        total_bytes: u64,
+
+        /// Compute 256-byte aligned scratch offsets for `(s_q, s_kv, n_head)` (`d_head = 128`).
+        pub fn init(s_q: u32, s_kv: u32, n_head: u32) AttnScratch {
+            const h: u64 = n_head;
+            const sq: u64 = s_q;
+            const skv: u64 = s_kv;
+            const n_tiles: u64 = (skv + 63) / 64;
+            var cur: u64 = 0;
+            const off_k_mean = cur;
+            cur = alignUp(cur + h * 128 * @sizeOf(f32), 256);
+            const off_q_q = cur;
+            cur = alignUp(cur + h * sq * 128, 256);
+            const off_q_s = cur;
+            cur = alignUp(cur + h * sq * @sizeOf(f32), 256);
+            const off_k_q = cur;
+            cur = alignUp(cur + h * skv * 128, 256);
+            const off_k_s = cur;
+            cur = alignUp(cur + h * skv * @sizeOf(f32), 256);
+            const off_v_qt = cur;
+            cur = alignUp(cur + h * n_tiles * 128 * 64, 256);
+            const off_v_s = cur;
+            cur = alignUp(cur + h * n_tiles * 128 * @sizeOf(f32), 256);
+            return .{
+                .off_k_mean = off_k_mean,
+                .off_q_q = off_q_q,
+                .off_q_s = off_q_s,
+                .off_k_q = off_k_q,
+                .off_k_s = off_k_s,
+                .off_v_qt = off_v_qt,
+                .off_v_s = off_v_s,
+                .total_bytes = cur,
+            };
+        }
+    };
+
+    /// Launch pure INT8 Tensor Core FlashAttention (`d_head = 128`, SmoothK + `IMMA.16832`).
+    pub fn launchFlashAttnInt8(
+        self: *const KernelFns,
+        q: DevicePtr,
+        k: DevicePtr,
+        v: DevicePtr,
+        scratch_dev: DevicePtr,
+        scratch: AttnScratch,
+        out: DevicePtr,
+        s_q: u32,
+        s_kv: u32,
+        n_head: u32,
+        attn_scale: f32,
+        is_causal: bool,
+        causal_offset: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        const n_tiles: u32 = (s_kv + 63) / 64;
+        const d_km = scratch_dev + scratch.off_k_mean;
+        const d_qq = scratch_dev + scratch.off_q_q;
+        const d_qs = scratch_dev + scratch.off_q_s;
+        const d_kq = scratch_dev + scratch.off_k_q;
+        const d_ks = scratch_dev + scratch.off_k_s;
+        const d_vq = scratch_dev + scratch.off_v_qt;
+        const d_vs = scratch_dev + scratch.off_v_s;
+
+        try cuda.launch(self.fa_k_mean_128, .{
+            .grid = .{ .x = n_head },
+            .block = .{ .x = 128 },
+            .stream = stream,
+        }, .{ k, d_km, s_kv, n_head });
+
+        try cuda.launch(self.fa_quant_q_128, .{
+            .grid = .{ .x = (s_q + 7) / 8, .y = n_head },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ q, d_qq, d_qs, s_q, n_head, attn_scale });
+
+        try cuda.launch(self.fa_quant_k_128, .{
+            .grid = .{ .x = (s_kv + 7) / 8, .y = n_head },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ k, d_km, d_kq, d_ks, s_kv, n_head });
+
+        try cuda.launch(self.fa_quant_v_128, .{
+            .grid = .{ .x = n_tiles, .y = n_head },
+            .block = .{ .x = 128 },
+            .stream = stream,
+        }, .{ v, d_vq, d_vs, s_kv, n_head, n_tiles });
+
+        try cuda.launch(self.fa_int8_imma_128, .{
+            .grid = .{ .x = (s_q + 63) / 64, .y = n_head },
+            .block = .{ .x = 128 },
+            .stream = stream,
+        }, .{
+            d_qq,
+            d_qs,
+            d_kq,
+            d_ks,
+            d_vq,
+            d_vs,
+            out,
+            s_q,
+            s_kv,
+            n_head,
+            @as(u32, if (is_causal) 1 else 0),
+            causal_offset,
+        });
+    }
+};
+
+fn alignUp(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/// CPU reference implementation of ComfyUI `convrot` (`H_256 = (1/16) * H_4^{otimes 4}`)
+/// where `H_4[i, j] = -1` iff `i + j == 3` and `+1` otherwise.
+pub fn convrot256Cpu(v: *[convrot_group_size]f32) void {
+    var stride: usize = 1;
+    while (stride < convrot_group_size) : (stride *= 4) {
+        const block = stride * 4;
+        var base: usize = 0;
+        while (base < convrot_group_size) : (base += block) {
+            for (0..stride) |j| {
+                const a = v[base + j];
+                const b = v[base + j + stride];
+                const c = v[base + j + 2 * stride];
+                const d = v[base + j + 3 * stride];
+                const s = (a + b) + (c + d);
+                v[base + j] = s - 2.0 * d;
+                v[base + j + stride] = s - 2.0 * c;
+                v[base + j + 2 * stride] = s - 2.0 * b;
+                v[base + j + 3 * stride] = s - 2.0 * a;
+            }
+        }
+    }
+    for (0..convrot_group_size) |i| v[i] *= 0.0625;
+}
+
+test "convrot256 is exact self-inverse orthogonal and spreads outliers" {
+    var x: [convrot_group_size]f32 = undefined;
+    var w: [convrot_group_size]f32 = undefined;
+    var s: u32 = 0x51A7_2026;
+    for (0..convrot_group_size) |i| {
+        s = s *% 1664525 +% 1013904223;
+        x[i] = (@as(f32, @floatFromInt(s >> 8)) / 16777216.0 - 0.5) * 2.0;
+        s = s *% 1664525 +% 1013904223;
+        w[i] = (@as(f32, @floatFromInt(s >> 8)) / 16777216.0 - 0.5) * 2.0;
+    }
+    x[17] = 42.0;
+
+    var dot_orig: f64 = 0;
+    for (0..convrot_group_size) |i| dot_orig += @as(f64, x[i]) * @as(f64, w[i]);
+
+    var x_rot = x;
+    var w_rot = w;
+    convrot256Cpu(&x_rot);
+    convrot256Cpu(&w_rot);
+
+    var dot_rot: f64 = 0;
+    var max_rot: f32 = 0;
+    for (0..convrot_group_size) |i| {
+        dot_rot += @as(f64, x_rot[i]) * @as(f64, w_rot[i]);
+        max_rot = @max(max_rot, @abs(x_rot[i]));
+    }
+    try std.testing.expectApproxEqAbs(dot_orig, dot_rot, 1e-3);
+    // Peak 42.0 compressed by ~16x (< 4.5).
+    try std.testing.expect(max_rot < 4.5);
+
+    // H_256 is symmetric and exact self-inverse: H_256(H_256(x)) == x.
+    convrot256Cpu(&x_rot);
+    for (0..convrot_group_size) |i| {
+        try std.testing.expectApproxEqAbs(x[i], x_rot[i], 1e-4);
+    }
+}

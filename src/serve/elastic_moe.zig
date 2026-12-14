@@ -759,12 +759,13 @@ pub fn Pool(comptime Spec: type) type {
                 const dec = decodeSlot(free_sid);
                 const dst = self.slabs[dec.slab] + @as(u64, dec.sub) * slot_b;
                 const src_ptr: [*]const u8 = @as([*]const u8, @ptrCast(self.host_mirror.ptr)) + @as(usize, expert_key) * slot_b;
-                cuda.memory.copyHtoDAsync(dst, src_ptr[0..slot_b], self.copy_stream) catch {
+                cuda.memory.copyHtoDAsync(dst, src_ptr[0..slot_b], self.copy_stream) catch |err| {
+                    std.log.warn("elastic_moe copyHtoDAsync failed: {t}", .{err});
                     inf.active = false;
-                    self.free_slots.append(self.gpa, free_sid) catch {};
+                    self.free_slots.append(self.gpa, free_sid) catch |aerr| std.log.warn("elastic_moe free_slots restore failed: {t}", .{aerr});
                     return false;
                 };
-                inf.event.record(self.copy_stream) catch {};
+                inf.event.record(self.copy_stream) catch |err| std.log.warn("elastic_moe event.record failed: {t}", .{err});
                 return true;
             }
 
@@ -919,7 +920,8 @@ fn parseElasticName(name: []const u8) ParsedElastic {
     std.debug.assert(std.mem.startsWith(u8, name, "blk."));
     const rest = name["blk.".len..];
     const dot = std.mem.findScalar(u8, rest, '.').?;
-    const layer = std.fmt.parseInt(usize, rest[0..dot], 10) catch unreachable;
+    const layer = std.fmt.parseInt(usize, rest[0..dot], 10) catch |err|
+        std.debug.panic("invalid elastic tensor layer index in {s}: {t}", .{ name, err });
     const tail = rest[dot + 1 ..];
     const kind: MatrixKind = if (std.mem.startsWith(u8, tail, "ffn_gate_exps"))
         .gate

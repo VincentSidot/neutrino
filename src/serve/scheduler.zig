@@ -1177,7 +1177,7 @@ pub fn Scheduler(comptime Spec: type) type {
             const req = &self.requests.items[idx];
             if (req.status == .finished or req.status == .cancelled) return;
             if (self.solo_mtp_req == id) {
-                self.exitSoloMtp() catch {};
+                self.exitSoloMtp() catch |err| std.log.warn("cancel exitSoloMtp failed: {t}", .{err});
             }
             req.status = .cancelled;
             if (req.session_id) |sid| {
@@ -1262,7 +1262,8 @@ pub fn Scheduler(comptime Spec: type) type {
         pub fn clearRadixCache(self: *Self) void {
             const max_bytes = self.radix.max_checkpoint_bytes;
             self.radix.deinit(&self.pool);
-            self.radix = page_cache.RadixPageCache.init(self.gpa, max_bytes) catch unreachable;
+            self.radix = page_cache.RadixPageCache.init(self.gpa, max_bytes) catch |err|
+                std.debug.panic("RadixPageCache re-init failed: {t}", .{err});
         }
 
         /// Returns current page pool, radix cache, slot, and VRAM usage statistics.
@@ -1640,7 +1641,7 @@ pub fn Scheduler(comptime Spec: type) type {
             const base_id = branch_ids[base_pos];
             const fork_res = try self.forkSession(base_id);
             const merged_id = fork_res.id;
-            errdefer self.deleteSession(merged_id) catch {};
+            errdefer self.deleteSession(merged_id) catch |err| std.log.warn("mergeSessions errdefer deleteSession failed: {t}", .{err});
 
             // Collect divergent delta tokens (and any divergent images, `#70`) from all non-base branches.
             const base_idx = self.findSessionIndex(base_id).?;

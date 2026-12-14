@@ -147,7 +147,7 @@ const byte_table: ByteEncoder = blk: {
         codepoints[b] = cp;
         table.decode[cp] = @intCast(b);
         var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+        const n = std.unicode.utf8Encode(cp, &buf) catch @compileError("invalid byte-level BPE codepoint");
         table.utf8[b][0] = buf[0];
         if (n > 1) table.utf8[b][1] = buf[1];
         table.len[b] = @intCast(n);
@@ -470,7 +470,8 @@ pub const Tokenizer = struct {
             // Qwen4 mandatory reasoning-effort system header (+ optional `# Tools` block).
             try out.append(gpa, im_start);
             var preamble_buf: [64]u8 = undefined;
-            const preamble = std.mem.print(&preamble_buf, "system\nReasoning effort is set to {s}.", .{opts.reasoning_effort.asStr()}) catch unreachable;
+            const preamble = std.mem.print(&preamble_buf, "system\nReasoning effort is set to {s}.", .{opts.reasoning_effort.asStr()}) catch |err|
+                std.debug.panic("reasoning preamble buffer overflow: {t}", .{err});
             try self.encodePlain(gpa, preamble, &out);
             if (opts.tools_block) |tb| {
                 if (tb.len > 0) {

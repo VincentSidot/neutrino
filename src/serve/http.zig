@@ -241,7 +241,7 @@ pub fn serveMultiClient(
 
 fn autoVramWatchdogLoop(hub: *MultiClientHub) void {
     while (!hub.stopping.load(.acquire)) {
-        hub.io.sleep(.fromMilliseconds(200), .awake) catch {};
+        hub.io.sleep(.fromMilliseconds(200), .awake) catch |err| std.log.debug("auto-vram watchdog sleep interrupted: {t}", .{err});
         if (hub.stopping.load(.acquire)) break;
         hub.auto_vram_tick_pending.store(true, .release);
         hub.mu.lockUncancelable(hub.io);
@@ -259,15 +259,15 @@ fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_sec: u32) void {
             std.posix.SOL.SOCKET,
             std.posix.SO.RCVTIMEO,
             std.mem.asBytes(&tv),
-        ) catch {};
+        ) catch |err| std.log.debug("setsockopt SO_RCVTIMEO failed: {t}", .{err});
     }
 }
 
 fn writeRawHttpAndClose(io: std.Io, stream: std.Io.net.Stream, raw: []const u8) void {
     var wbuf: [256]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
-    sw.interface.writeAll(raw) catch {};
-    sw.interface.flush() catch {};
+    sw.interface.writeAll(raw) catch |err| std.log.debug("raw http write failed: {t}", .{err});
+    sw.interface.flush() catch |err| std.log.debug("raw http flush failed: {t}", .{err});
     stream.close(io);
 }
 
@@ -355,8 +355,8 @@ fn handleConnection(
             error.HttpHeadersOversize => {
                 // Reply 431 instead of silently dropping the socket (#51).
                 const resp_431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 55\r\n\r\n{\"error\":{\"message\":\"request headers exceed 16 KiB\"}}\n";
-                stream_writer.interface.writeAll(resp_431) catch {};
-                stream_writer.interface.flush() catch {};
+                stream_writer.interface.writeAll(resp_431) catch |werr| std.log.debug("431 write failed: {t}", .{werr});
+                stream_writer.interface.flush() catch |ferr| std.log.debug("431 flush failed: {t}", .{ferr});
                 return;
             },
             else => {

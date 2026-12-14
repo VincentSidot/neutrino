@@ -1,5 +1,5 @@
 #!/bin/sh
-# pre-commit: lint (advisory) + tests (blocking).
+# pre-commit: lint (blocking, 0 errors & 0 warnings) + tests (blocking).
 # Enabled per clone with: git config core.hooksPath .githooks
 # Uses `zig` from PATH; set ZIG to use another launcher or binary.
 set -u
@@ -9,9 +9,13 @@ command -v "$ZIG" >/dev/null 2>&1 || { echo "pre-commit: '$ZIG' not found (set Z
 
 cd "$(git rev-parse --show-toplevel)" || exit 1
 
-echo "pre-commit: zig build lint (advisory)"
-if ! "$ZIG" build lint; then
-    echo "pre-commit: lint reported errors -- commit allowed, fix them soon" >&2
+echo "pre-commit: zig build lint (blocking, 0 warnings)"
+lint_out=$("$ZIG" build lint 2>&1)
+lint_rc=$?
+printf '%s\n' "$lint_out"
+if [ "$lint_rc" -ne 0 ] || printf '%s\n' "$lint_out" | grep -qE '^warning |^x [0-9]+ warning'; then
+    echo "pre-commit: lint reported errors or warnings -- commit aborted (bypass: git commit --no-verify)" >&2
+    exit 1
 fi
 
 echo "pre-commit: zig build test (blocking)"

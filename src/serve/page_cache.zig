@@ -574,7 +574,7 @@ pub const RadixPageCache = struct {
         node.phys_page = 0xffff_ffff;
         node.parent = null;
         node.alive = false;
-        self.free_nodes.append(self.gpa, idx) catch {};
+        self.free_nodes.append(self.gpa, idx) catch |err| std.log.warn("radix free_nodes append failed: {t}", .{err});
     }
 
     fn allocNode(self: *RadixPageCache) Allocator.Error!u32 {

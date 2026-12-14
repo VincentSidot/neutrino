@@ -256,7 +256,8 @@ fn parseXmlToolCall(
     try args_json.append(gpa, '}');
 
     var id_buf: [32]u8 = undefined;
-    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch unreachable;
+    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch |err|
+        std.debug.panic("tool call id buffer overflow: {t}", .{err});
     const id_owned = try gpa.dupe(u8, id_str);
     errdefer gpa.free(id_owned);
     const name_owned = try gpa.dupe(u8, fn_name);
@@ -291,7 +292,8 @@ fn parseJsonToolCall(gpa: Allocator, body: []const u8, call_seq: u32) Allocator.
     errdefer gpa.free(args_owned);
 
     var id_buf: [32]u8 = undefined;
-    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch unreachable;
+    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch |err|
+        std.debug.panic("tool call id buffer overflow: {t}", .{err});
     const id_owned = try gpa.dupe(u8, id_str);
     errdefer gpa.free(id_owned);
     const name_owned = try gpa.dupe(u8, name_val.string);
@@ -342,7 +344,8 @@ fn appendJsonString(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allo
             else => {
                 if (c < 0x20) {
                     var buf: [6]u8 = undefined;
-                    const esc = std.mem.print(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
+                    const esc = std.mem.print(&buf, "\\u{x:0>4}", .{c}) catch |err|
+                        std.debug.panic("json unicode escape buffer overflow: {t}", .{err});
                     try out.appendSlice(gpa, esc);
                 } else {
                     try out.append(gpa, c);

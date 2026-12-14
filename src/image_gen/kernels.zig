@@ -420,11 +420,11 @@ export fn convrotGemmInt8Imma(
                 const g_ptr = if (r0 < prefix_len) gate_prefix else gate_target;
                 if (c0 < m_cols) {
                     const dq = @as(f32, @floatFromInt(acc[mi][ni][0])) * (xs0 * ws0);
-                    out[row_off + c0] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c0], residual[row_off + c0]) else dq;
+                    out[row_off + c0] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c0], residual[row_off + c0]) else if (epilogue == 2) dq + residual[row_off + c0] else dq;
                 }
                 if (c1 < m_cols) {
                     const dq = @as(f32, @floatFromInt(acc[mi][ni][1])) * (xs0 * ws1);
-                    out[row_off + c1] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c1], residual[row_off + c1]) else dq;
+                    out[row_off + c1] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c1], residual[row_off + c1]) else if (epilogue == 2) dq + residual[row_off + c1] else dq;
                 }
             }
             if (r1 < n_rows) {
@@ -432,11 +432,11 @@ export fn convrotGemmInt8Imma(
                 const g_ptr = if (r1 < prefix_len) gate_prefix else gate_target;
                 if (c0 < m_cols) {
                     const dq = @as(f32, @floatFromInt(acc[mi][ni][2])) * (xs1 * ws0);
-                    out[row_off + c0] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c0], residual[row_off + c0]) else dq;
+                    out[row_off + c0] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c0], residual[row_off + c0]) else if (epilogue == 2) dq + residual[row_off + c0] else dq;
                 }
                 if (c1 < m_cols) {
                     const dq = @as(f32, @floatFromInt(acc[mi][ni][3])) * (xs1 * ws1);
-                    out[row_off + c1] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c1], residual[row_off + c1]) else dq;
+                    out[row_off + c1] = if (epilogue == 1) @mulAdd(f32, dq, g_ptr[c1], residual[row_off + c1]) else if (epilogue == 2) dq + residual[row_off + c1] else dq;
                 }
             }
         }
@@ -1707,4 +1707,198 @@ export fn ditCastBf16(
     } else {
         f32_ptr[idx] = bf16ToF32(bf16_ptr[idx]);
     }
+}
+
+// ============================================================================
+// 6. Generic `int8_convrot` VLM/LLM Text Encoder Kernels (`Qwen3-VL 8B`)
+// ============================================================================
+
+/// Fused `RMSNorm(x, w_bf16, 1e-6)` -> `ConvRot-256` -> dynamic INT8.
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires `k_dim` multiple of 256, `<= 16384`.
+export fn llmRmsNormConvrot256QuantI8(
+    x: [*]const f32,
+    w_bf16: [*]const u16,
+    out_q: [*]align(16) u32,
+    out_scale: [*]f32,
+    k_dim: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const src = x + @as(usize, row) * k_dim;
+
+    var ss: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < k_dim) : (c += 256) {
+        const v = src[c];
+        ss = @mulAdd(f32, v, v, ss);
+    }
+    const ws = warpSumF32(ss);
+    if (lane == 0) convrot_smem_max[warp] = ws;
+    barSync();
+    const total = ((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
+        ((convrot_smem_max[4] + convrot_smem_max[5]) + (convrot_smem_max[6] + convrot_smem_max[7]));
+    const inv_rms: f32 = 1.0 / @sqrt(total / @as(f32, @floatFromInt(k_dim)) + 1e-6);
+    barSync();
+
+    const n_groups: u32 = k_dim >> 8;
+    var local_max: f32 = 0.0;
+    var g: u32 = warp;
+    while (g < n_groups) : (g += 8) {
+        const base: u32 = g * 256 + lane * 8;
+        var v: [8]f32 = undefined;
+        inline for (0..8) |i| {
+            const idx = base + @as(u32, @intCast(i));
+            v[i] = bf16ToF32(f32ToBf16(src[idx] * inv_rms * bf16ToF32(w_bf16[idx])));
+        }
+        convrot256Warp(&v);
+        inline for (0..8) |i| {
+            const b = f32ToBf16(v[i]);
+            convrot_smem_rot[base + @as(u32, @intCast(i))] = b;
+            local_max = @max(local_max, @abs(bf16ToF32(b)));
+        }
+    }
+    quantSmemRotToI8(local_max, out_q, out_scale, row, tid, warp, lane, k_dim);
+}
+
+/// Fused `SiLU(gate) * up` (separate buffers) -> `ConvRot-256` -> dynamic INT8.
+/// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires `k_dim` multiple of 256, `<= 16384`.
+export fn llmSwigluSepConvrot256QuantI8(
+    gate: [*]const f32,
+    up: [*]const f32,
+    out_q: [*]align(16) u32,
+    out_scale: [*]f32,
+    k_dim: u32,
+) callconv(.kernel) void {
+    const row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const g_ptr = gate + @as(usize, row) * k_dim;
+    const u_ptr = up + @as(usize, row) * k_dim;
+    const n_groups: u32 = k_dim >> 8;
+    var local_max: f32 = 0.0;
+
+    var g: u32 = warp;
+    while (g < n_groups) : (g += 8) {
+        const base: u32 = g * 256 + lane * 8;
+        var v: [8]f32 = undefined;
+        inline for (0..8) |i| {
+            const idx = base + @as(u32, @intCast(i));
+            v[i] = fastSilu(g_ptr[idx]) * u_ptr[idx];
+        }
+        convrot256Warp(&v);
+        inline for (0..8) |i| {
+            const b = f32ToBf16(v[i]);
+            convrot_smem_rot[base + @as(u32, @intCast(i))] = b;
+            local_max = @max(local_max, @abs(bf16ToF32(b)));
+        }
+    }
+    quantSmemRotToI8(local_max, out_q, out_scale, row, tid, warp, lane, k_dim);
+}
+
+/// In-place `RMSNorm(128, w_bf16, 1e-6)` + split-half RoPE `(j, j + 64)` on `[n_seq, n_head, 128]`.
+/// `rope_cs`: `[n_seq, 64, 2]` f32 (`cos, sin` for pair `(j, j+64)`).
+/// Grid: (n_seq, n_head, 1), Block: (32, 1, 1) (1 warp per (token, head), 0 SMEM, 0 spills).
+export fn llmRmsNormRopeSplitHalf(
+    qk: [*]f32,
+    norm_w: [*]const u16,
+    rope_cs: [*]const f32,
+    n_head: u32,
+) callconv(.kernel) void {
+    const tok: u32 = @workGroupId(0);
+    const head: u32 = @workGroupId(1);
+    const lane: u32 = @workItemId(0); // 0..31
+
+    const vec = qk + (@as(usize, tok) * n_head + head) * 128;
+    const j0: u32 = lane; // 0..31 -> pair (j0, j0 + 64)
+    const j1: u32 = lane + 32; // 32..63 -> pair (j1, j1 + 64)
+
+    const a0 = vec[j0];
+    const b0 = vec[j0 + 64];
+    const a1 = vec[j1];
+    const b1 = vec[j1 + 64];
+
+    const ss = (a0 * a0 + b0 * b0) + (a1 * a1 + b1 * b1);
+    const inv_rms: f32 = 1.0 / @sqrt(warpSumF32(ss) * (1.0 / 128.0) + 1e-6);
+
+    const qa0 = a0 * inv_rms * bf16ToF32(norm_w[j0]);
+    const qb0 = b0 * inv_rms * bf16ToF32(norm_w[j0 + 64]);
+    const qa1 = a1 * inv_rms * bf16ToF32(norm_w[j1]);
+    const qb1 = b1 * inv_rms * bf16ToF32(norm_w[j1 + 64]);
+
+    const cs = rope_cs + @as(usize, tok) * 128;
+    const c0 = cs[j0 * 2 + 0];
+    const s0 = cs[j0 * 2 + 1];
+    const c1 = cs[j1 * 2 + 0];
+    const s1 = cs[j1 * 2 + 1];
+
+    vec[j0] = @mulAdd(f32, c0, qa0, -s0 * qb0);
+    vec[j0 + 64] = @mulAdd(f32, s0, qa0, c0 * qb0);
+    vec[j1] = @mulAdd(f32, c1, qa1, -s1 * qb1);
+    vec[j1 + 64] = @mulAdd(f32, s1, qa1, c1 * qb1);
+}
+
+/// Exact FP32 causal GQA online-softmax attention (`d_head = 128`).
+/// `q`, `out`: `[n_seq, n_head_q, 128]` f32; `k`, `v`: `[n_seq, n_head_kv, 128]` f32.
+/// Grid: (n_seq, n_head_q, 1), Block: (32, 1, 1) (1 warp per (q_row, q_head), 4 dims/lane -> 0 SMEM, 0 spills).
+export fn llmCausalAttnF32Gqa(
+    q: [*]const f32,
+    k: [*]const f32,
+    v: [*]const f32,
+    out: [*]f32,
+    n_head_q: u32,
+    n_head_kv: u32,
+) callconv(.kernel) void {
+    const q_row: u32 = @workGroupId(0);
+    const hq: u32 = @workGroupId(1);
+    const lane: u32 = @workItemId(0); // 0..31
+
+    const gqa_ratio: u32 = n_head_q / n_head_kv;
+    const hkv: u32 = hq / gqa_ratio;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+
+    const q_ptr = q + (@as(usize, q_row) * n_head_q + hq) * 128;
+    const q0 = q_ptr[lane * 4 + 0] * scale;
+    const q1 = q_ptr[lane * 4 + 1] * scale;
+    const q2 = q_ptr[lane * 4 + 2] * scale;
+    const q3 = q_ptr[lane * 4 + 3] * scale;
+
+    var o0: f32 = 0.0;
+    var o1: f32 = 0.0;
+    var o2: f32 = 0.0;
+    var o3: f32 = 0.0;
+    var row_max: f32 = -1e30;
+    var row_sum: f32 = 0.0;
+
+    const kv_stride: usize = @as(usize, n_head_kv) * 128;
+    const kv_hoff: usize = @as(usize, hkv) * 128 + lane * 4;
+
+    var kv: u32 = 0;
+    while (kv <= q_row) : (kv += 1) {
+        const k_ptr = k + @as(usize, kv) * kv_stride + kv_hoff;
+        const dot_local = @mulAdd(f32, q0, k_ptr[0], @mulAdd(f32, q1, k_ptr[1], @mulAdd(f32, q2, k_ptr[2], q3 * k_ptr[3])));
+        const score = warpSumF32(dot_local);
+
+        const new_max = @max(row_max, score);
+        const rescale = if (row_max > -1e29) fastExp(row_max - new_max) else 0.0;
+        const p = fastExp(score - new_max);
+        row_sum = row_sum * rescale + p;
+        row_max = new_max;
+
+        const v_ptr = v + @as(usize, kv) * kv_stride + kv_hoff;
+        o0 = @mulAdd(f32, p, v_ptr[0], o0 * rescale);
+        o1 = @mulAdd(f32, p, v_ptr[1], o1 * rescale);
+        o2 = @mulAdd(f32, p, v_ptr[2], o2 * rescale);
+        o3 = @mulAdd(f32, p, v_ptr[3], o3 * rescale);
+    }
+
+    const inv_sum: f32 = if (row_sum > 0.0) 1.0 / row_sum else 0.0;
+    const dst = out + (@as(usize, q_row) * n_head_q + hq) * 128;
+    dst[lane * 4 + 0] = o0 * inv_sum;
+    dst[lane * 4 + 1] = o1 * inv_sum;
+    dst[lane * 4 + 2] = o2 * inv_sum;
+    dst[lane * 4 + 3] = o3 * inv_sum;
 }

@@ -537,6 +537,12 @@ pub fn build(b: *std.Build) void {
             .path = "tests/qwen_image21_dit.zig",
             .about = "Validate ephemeral Qwen-Image-2.1 32L DiT (T2I + Edit + Prefix KV Cache) against ComfyUI (GPU)",
         },
+        .{
+            .name = "qwen-image21-e2e",
+            .step = "test-image-gen-e2e",
+            .path = "tests/qwen_image21_e2e.zig",
+            .about = "Validate Qwen3-VL 8B parity + full ephemeral 1024x1024 Qwen-Image-2.1 Turbo E2E pipeline (GPU)",
+        },
     }) |ih| {
         const mod = b.createModule(.{
             .root_source_file = b.path(ih.path),

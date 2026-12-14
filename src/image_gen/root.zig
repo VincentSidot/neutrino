@@ -20,6 +20,10 @@ pub const QwenImage21Vae = vae.QwenImage21Vae;
 pub const qwen_image21 = @import("qwen_image21.zig");
 /// See `qwen_image21.QwenImage21Dit`.
 pub const QwenImage21Dit = qwen_image21.QwenImage21Dit;
+/// Shared ephemeral `Qwen3-VL 8B int8_convrot` condition encoder (`Qwen-Image-2.1` & `Ideogram 4.6`).
+pub const qwen3vl = @import("qwen3vl.zig");
+/// See `qwen3vl.Qwen3VlEncoder`.
+pub const Qwen3VlEncoder = qwen3vl.Qwen3VlEncoder;
 
 const DevicePtr = cuda.DevicePtr;
 
@@ -49,6 +53,10 @@ pub const KernelFns = struct {
     dit_zc_rms_norm: cuda.Function,
     dit_last_ln: cuda.Function,
     dit_cast_bf16: cuda.Function,
+    llm_rms_convrot: cuda.Function,
+    llm_swiglu_sep_convrot: cuda.Function,
+    llm_rms_rope_half: cuda.Function,
+    llm_causal_attn_gqa: cuda.Function,
 
     /// Load compiled `image_gen` NVPTX/CUBIN module (0 MiB weight VRAM).
     pub fn load(kernel_image: [:0]const u8) cuda.Error!KernelFns {
@@ -77,6 +85,10 @@ pub const KernelFns = struct {
             .dit_zc_rms_norm = try module.function("ditZeroCenteredRmsNorm"),
             .dit_last_ln = try module.function("ditLastLayerNorm"),
             .dit_cast_bf16 = try module.function("ditCastBf16"),
+            .llm_rms_convrot = try module.function("llmRmsNormConvrot256QuantI8"),
+            .llm_swiglu_sep_convrot = try module.function("llmSwigluSepConvrot256QuantI8"),
+            .llm_rms_rope_half = try module.function("llmRmsNormRopeSplitHalf"),
+            .llm_causal_attn_gqa = try module.function("llmCausalAttnF32Gqa"),
         };
     }
 

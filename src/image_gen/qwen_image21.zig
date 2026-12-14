@@ -826,12 +826,15 @@ fn launchCastBf16(fns: *const KernelFns, f32_ptr: DevicePtr, bf16_ptr: DevicePtr
 // Sequence / 3D RoPE / Timestep / FlowMatch Helpers
 // ============================================================================
 
-/// Compute ComfyUI-compatible FlowMatch sigma schedule (`steps + 1` values from `1.0` -> `0.0`).
+/// Compute ComfyUI-compatible `ModelSamplingFlux` FlowMatch sigma schedule
+/// (`steps + 1` values from `1.0` -> `0.0`, using `mu = exp(shift)` so `shift = 0.69`
+/// yields `[1.0, 0.9089, 0.7995, 0.6660, 0.4993, 0.2851, 0.0]`).
 pub fn computeFlowMatchSigmas(gpa: Allocator, steps: u32, shift: f32) error{OutOfMemory}![]f32 {
     const out = try gpa.alloc(f32, steps + 1);
+    const mu: f32 = @exp(shift);
     for (0..steps) |i| {
         const s: f32 = 1.0 - @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
-        out[i] = (shift * s) / (1.0 + (shift - 1.0) * s);
+        out[i] = (mu * s) / (1.0 + (mu - 1.0) * s);
     }
     out[steps] = 0.0;
     return out;

@@ -379,7 +379,7 @@ fn handleConnection(
             std.log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
-        if (!allow_keep_alive) return;
+        if (!allow_keep_alive or !req.head.keep_alive) return;
     }
 }
 

@@ -393,6 +393,7 @@ pub const Voxtream3Tts = struct {
     mu: std.Io.Mutex = .init,
     next_seed: std.atomic.Value(u64) = .init(42),
     cuda_ctx: ?cuda.Context = null,
+    stream: ?cuda.Stream = null,
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
     keep_warm_in_vram: bool = true,
     residency_hook: ?ResidencyHook = null,
@@ -481,6 +482,11 @@ pub const Voxtream3Tts = struct {
         const def_voice_dup = try gpa.dupe(u8, cfg.default_voice);
         errdefer gpa.free(def_voice_dup);
 
+        // Dedicated non-blocking CUDA stream (`#79`) so VoXtream3 + Mimi never
+        // serialize against concurrent Qwen4 decode work on legacy stream 0.
+        const tts_stream: ?cuda.Stream = cuda.Stream.create(.{ .non_blocking = true }) catch null;
+        mimi.stream = tts_stream;
+
         return .{
             .gpa = gpa,
             .io = io,
@@ -496,6 +502,7 @@ pub const Voxtream3Tts = struct {
             .voices_dir = voices_dir_dup,
             .default_voice = def_voice_dup,
             .cuda_ctx = cuda.Context.current() catch null,
+            .stream = tts_stream,
             .module = module,
             .mimi_fns = mimi_fns,
             .fn_rms_norm = try module.function("ttsRmsNorm"),
@@ -525,6 +532,7 @@ pub const Voxtream3Tts = struct {
         if (self.voices_dir) |d| self.gpa.free(d);
         self.gpa.free(self.default_voice);
         self.module.unload() catch |err| std.log.warn("voxtream3 module unload failed: {t}", .{err});
+        if (self.stream) |s| s.destroy() catch |err| std.log.warn("voxtream3 stream destroy failed: {t}", .{err});
         self.cpu_sf.deinit();
         self.manifest.deinit(self.gpa);
         self.* = undefined;
@@ -631,11 +639,12 @@ pub const Voxtream3Tts = struct {
 
         errdefer self.evictFromGpu();
 
-        self.gpu_cpu = try uploadPinned(self.pinned_cpu.?);
-        self.gpu_temp = try uploadPinned(self.pinned_temp.?);
-        self.gpu_dep = try uploadPinned(self.pinned_dep.?);
-        self.gpu_mog = try uploadPinned(self.pinned_mog.?);
+        self.gpu_cpu = try uploadPinned(self.pinned_cpu.?, self.stream);
+        self.gpu_temp = try uploadPinned(self.pinned_temp.?, self.stream);
+        self.gpu_dep = try uploadPinned(self.pinned_dep.?, self.stream);
+        self.gpu_mog = try uploadPinned(self.pinned_mog.?, self.stream);
         self.gpu_work = try cuda.memory.alloc(WorkLayout.init(0).total_bytes);
+        if (self.stream) |s| try s.synchronize();
         try self.mimi.ensureOnGpu();
     }
 
@@ -646,7 +655,115 @@ pub const Voxtream3Tts = struct {
             .model_name = "voxtream3",
             .sample_rate = output_sample_rate,
             .synthesizeFn = backendSynthesize,
+            .warmFn = backendWarm,
         };
+    }
+
+    fn backendWarm(
+        raw_ctx: *anyopaque,
+        gpa: Allocator,
+        voice: []const u8,
+        language: ?[]const u8,
+    ) audio.BackendError!void {
+        const self: *Voxtream3Tts = @ptrCast(@alignCast(raw_ctx));
+        self.warm(gpa, voice, language) catch |err| switch (err) {
+            error.MissingVoicePrompt => return error.UnsupportedVoice,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.err("voxtream3 warm failed: {t}", .{err});
+                return error.BackendFailed;
+            },
+        };
+    }
+
+    /// Pre-warms GPU weights and `(voice, lang)` speaker prompt KV prefix caches (`#79`)
+    /// so the very first spoken turn starts at warm TTFA (`~26 ms`) instead of cold (`~736 ms`).
+    pub fn warm(self: *Voxtream3Tts, gpa: Allocator, voice: []const u8, language: ?[]const u8) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| try c.setCurrent();
+
+        const t0 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const was_on_gpu = self.isOnGpu();
+        const prompt = try self.resolveVoice(voice);
+        const prompt_len: u32 = prompt.num_frames + 1;
+        if (prompt_len >= 512) return error.SequenceTooLong;
+
+        const lang_str = language orelse "fr";
+        const lang_key: u32 = self.manifest.languageId(lang_str);
+        const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
+        const prefix_len: u32 = if (prompt_len > 31) prompt_len - 31 else 0;
+
+        const already_warm = was_on_gpu and
+            self.cached_prompt_voice_ptr == voice_key and
+            self.cached_prompt_audio_host != null and
+            self.cached_prompt_len == prompt_len and
+            (prefix_len == 0 or (self.cached_prompt_lang_id == lang_key and
+                self.cached_prefix_len == prefix_len and
+                self.gpu_phone_prefix_k != null and
+                self.gpu_prefix_k != null));
+        if (already_warm) {
+            // Refresh arbiter lease timestamp so warm TTL resets cleanly.
+            if (self.residency_hook) |hook| {
+                _ = hook.acquireFn(hook.ctx, self.requiredVramBytes());
+                hook.releaseFn(hook.ctx, self.keep_warm_in_vram);
+            }
+            return;
+        }
+
+        try self.ensureOnGpu();
+        defer {
+            if (!self.keep_warm_in_vram) self.evictFromGpu();
+            if (self.residency_hook) |hook| {
+                hook.releaseFn(hook.ctx, self.keep_warm_in_vram);
+            }
+        }
+
+        const wl = WorkLayout.init(self.gpu_work.?);
+        const cpu_host = self.pinned_cpu.?;
+        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
+
+        if (prefix_len > 0 and (self.cached_prompt_lang_id != lang_key or self.cached_prefix_len != prefix_len or self.gpu_phone_prefix_k == null or self.gpu_prefix_k == null)) {
+            const phone_total_len: u32 = prompt_len + 1;
+            const phone_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
+            defer gpa.free(phone_in);
+            @memset(phone_in, 0.0);
+            for (0..2) |b| {
+                const lang_id: u32 = if (b == 0) lang_key else 0;
+                for (0..phone_total_len) |t| {
+                    const dst = phone_in[(b * phone_total_len + t) * d_model ..][0..d_model];
+                    const root_tok: u32 = if (t == 0) phonemizer.root_bos else if (t < prompt_len) phonemizer.root_prompt else if (b == 0) phonemizer.root_eos else phonemizer.root_unk;
+                    addBf16Row(dst, cpu_host, self.cpu_refs.phone_emb, root_tok, d_model);
+                    for (0..6) |attr_idx| {
+                        addBf16Row(dst, cpu_host, self.cpu_refs.phone_attr_emb, phone_attr_offsets[attr_idx], d_model);
+                    }
+                    addBf16Row(dst, cpu_host, self.cpu_refs.lang_emb, lang_id, d_model);
+                }
+            }
+            const phone_emb = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
+            defer gpa.free(phone_emb);
+            try self.runPhoneFormer(wl, phone_in, phone_total_len, 0, prefix_len, phone_emb);
+
+            const prompt_audio_only = self.cached_prompt_audio_host.?;
+            const temp_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, prompt_len) * d_model);
+            defer gpa.free(temp_in);
+            for (0..2) |b| {
+                for (0..prompt_len) |t| {
+                    const dst = temp_in[(b * prompt_len + t) * d_model ..][0..d_model];
+                    const pe = phone_emb[(b * phone_total_len + t) * d_model ..][0..d_model];
+                    const au = prompt_audio_only[(b * prompt_len + t) * d_model ..][0..d_model];
+                    for (0..d_model) |d| dst[d] = pe[d] + pe[d] + au[d];
+                }
+            }
+            var dummy_h: [2 * d_model]f32 = undefined;
+            var dummy_logits: [2 * sem_head_rows]f32 = undefined;
+            try self.runTempFormer(wl, temp_in, prompt_len, 0, prompt_len, 0.0, &dummy_h, &dummy_logits);
+            try self.savePrefixKv(wl, prefix_len, lang_key);
+        }
+
+        const t1 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const ms: f64 = if (t1 > t0) @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0 else 0.0;
+        std.debug.print("[tts] warm voice={s} lang={s} was_cold={} elapsed={d:.1}ms\n", .{ voice, lang_str, !was_on_gpu, ms });
     }
 
     fn backendSynthesize(
@@ -694,8 +811,11 @@ pub const Voxtream3Tts = struct {
 
         if (cancel_flag.load(.acquire)) return error.Aborted;
 
+        const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const was_on_gpu = self.isOnGpu();
         const prompt = try self.resolveVoice(req.voice);
         try self.ensureOnGpu();
+        const t_after_ensure = std.Io.Clock.awake.now(self.io).nanoseconds;
         defer {
             if (!self.keep_warm_in_vram) self.evictFromGpu();
             if (self.residency_hook) |hook| {
@@ -735,6 +855,7 @@ pub const Voxtream3Tts = struct {
             try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
             break :blk @intCast(owned_rows.items.len);
         };
+        const t_after_phonemize = std.Io.Clock.awake.now(self.io).nanoseconds;
         const phone_seq_len: u32 = phone_total_len - 1;
         const max_phone_idx: u32 = phone_total_len - 1;
 
@@ -743,106 +864,7 @@ pub const Voxtream3Tts = struct {
         const lang_id_cond: u32 = self.manifest.languageId(req.language orelse "fr");
         const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
         const lang_key: u32 = lang_id_cond;
-        if (self.cached_prompt_voice_ptr != voice_key or self.cached_prompt_audio_host == null or self.cached_prompt_len != prompt_len) {
-            if (self.cached_prompt_audio_host) |old| self.gpa.free(old);
-            self.cached_prompt_audio_host = null;
-            if (self.gpu_prefix_k) |p| {
-                cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free prefix_k failed: {t}", .{err});
-                self.gpu_prefix_k = null;
-            }
-            if (self.gpu_prefix_v) |p| {
-                cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free prefix_v failed: {t}", .{err});
-                self.gpu_prefix_v = null;
-            }
-            if (self.gpu_phone_prefix_k) |p| {
-                cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free phone_prefix_k failed: {t}", .{err});
-                self.gpu_phone_prefix_k = null;
-            }
-            if (self.gpu_phone_prefix_v) |p| {
-                cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free phone_prefix_v failed: {t}", .{err});
-                self.gpu_phone_prefix_v = null;
-            }
-            self.cached_prompt_lang_id = std.math.maxInt(u32);
-            self.cached_prefix_len = 0;
-
-            // Project speaker embedding (`row 0 = spk_emb_proj(spk)`, `row 1 = 0`).
-            @memset(&self.cached_spk_proj_host, 0.0);
-            try cuda.memory.copyHtoD(wl.spk_in, std.mem.sliceAsBytes(prompt.spk_embedding[0..192]));
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.spk_in, self.gpu_cpu.? + self.cpu_refs.spk_emb_proj, 0, wl.spk_out, 1, d_model, 192, 0, 0);
-            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(self.cached_spk_proj_host[0..d_model]), wl.spk_out);
-
-            // Build prompt audio-only embeddings `[2 * prompt_len * d_model]` once per voice (batched `mog_input_proj`!).
-            const audio_only = try self.gpa.alloc(f32, @as(usize, 2) * @as(usize, prompt_len) * d_model);
-            errdefer self.gpa.free(audio_only);
-            @memset(audio_only, 0.0);
-
-            // Batch all valid latent vectors in one GPU matmul instead of 187 individual launches.
-            const valid_lats = try gpa.alloc(f32, @as(usize, 2) * @as(usize, prompt_len) * mog_latent_dim);
-            defer gpa.free(valid_lats);
-            const valid_dst_idx = try gpa.alloc(usize, @as(usize, 2) * @as(usize, prompt_len));
-            defer gpa.free(valid_dst_idx);
-            var n_valid: usize = 0;
-
-            for (0..2) |b| {
-                for (0..prompt_len) |t| {
-                    const row_idx = b * prompt_len + t;
-                    const dst = audio_only[row_idx * d_model ..][0..d_model];
-                    for (0..num_embedded_codebooks) |cb| {
-                        const tok = delayedPromptToken(prompt, b, cb, t);
-                        addBf16Row(dst, cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
-                    }
-                    var max_tail_tok: u16 = 0;
-                    var all_valid = true;
-                    var lat_sum: [mog_latent_dim]f32 = @splat(0.0);
-                    for (num_embedded_codebooks..num_codebooks) |cb| {
-                        const tok = delayedPromptToken(prompt, b, cb, t);
-                        if (tok >= mimi_vocab_size) {
-                            all_valid = false;
-                            if (tok > max_tail_tok) max_tail_tok = tok;
-                        } else if (all_valid) {
-                            const cb_row: u32 = @as(u32, @intCast(cb - 1)) * mimi_vocab_size + tok;
-                            addBf16Row(&lat_sum, cpu_host, self.cpu_refs.mog_codebooks, cb_row, mog_latent_dim);
-                        }
-                    }
-                    if (all_valid) {
-                        @memcpy(valid_lats[n_valid * mog_latent_dim ..][0..mog_latent_dim], &lat_sum);
-                        valid_dst_idx[n_valid] = row_idx;
-                        n_valid += 1;
-                    } else {
-                        const spec_idx: u32 = @as(u32, max_tail_tok - @as(u16, mimi_vocab_size));
-                        addBf16Row(dst, cpu_host, self.cpu_refs.mog_input_special, spec_idx, d_model);
-                    }
-                }
-            }
-            if (n_valid > 0) {
-                const proj_all = try gpa.alloc(f32, n_valid * d_model);
-                defer gpa.free(proj_all);
-                // Reuse `wl.temp_k_tmp` (`[1024, 256]`) and `wl.temp_x` (`[1024, 1024]`) for single batched matmul.
-                try cuda.memory.copyHtoD(wl.temp_k_tmp, std.mem.sliceAsBytes(valid_lats[0 .. n_valid * mog_latent_dim]));
-                try launchMatmulBf16(
-                    self.fn_matmul_bf16,
-                    wl.temp_k_tmp,
-                    self.gpu_cpu.? + self.cpu_refs.mog_input_proj_w,
-                    self.gpu_cpu.? + self.cpu_refs.mog_input_proj_b,
-                    wl.temp_x,
-                    @intCast(n_valid),
-                    d_model,
-                    mog_latent_dim,
-                    1,
-                    0,
-                );
-                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(proj_all), wl.temp_x);
-                for (0..n_valid) |vi| {
-                    const dst = audio_only[valid_dst_idx[vi] * d_model ..][0..d_model];
-                    const src = proj_all[vi * d_model ..][0..d_model];
-                    for (0..d_model) |d| dst[d] += src[d];
-                }
-            }
-
-            self.cached_prompt_audio_host = audio_only;
-            self.cached_prompt_voice_ptr = voice_key;
-            self.cached_prompt_len = prompt_len;
-        }
+        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
         const spk_proj_host = self.cached_spk_proj_host;
         const prompt_audio_only = self.cached_prompt_audio_host.?;
 
@@ -896,6 +918,7 @@ pub const Voxtream3Tts = struct {
             if (can_cache_prefix and !phone_prefix_hit) prefix_len else 0,
             phone_emb_tail,
         );
+        const t_after_phone = std.Io.Clock.awake.now(self.io).nanoseconds;
 
         const phone_emb_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
         defer gpa.free(phone_emb_host);
@@ -947,15 +970,57 @@ pub const Voxtream3Tts = struct {
         var step_in_host: [2 * d_model]f32 = undefined;
         var pcm_buf: [mimi_mod.frame_samples]f32 = undefined;
 
+        // Per-request latency breakdown metrics (`#78`).
+        var t_after_prefill: i96 = t_after_phone;
+        var t_first_audio: ?i96 = null;
+        var first_audio_silent_frames: usize = 0;
+        var emitted_frames: u32 = 0;
+        var final_attempts: u32 = 0;
+        defer if (opts.trace == null) {
+            const t_end = std.Io.Clock.awake.now(self.io).nanoseconds;
+            const ns_to_ms = struct {
+                fn f(a: i96, b: i96) f64 {
+                    return if (b > a) @as(f64, @floatFromInt(b - a)) / 1_000_000.0 else 0.0;
+                }
+            }.f;
+            const ttfa_ms = if (t_first_audio) |tfa| ns_to_ms(t_start, tfa) else ns_to_ms(t_start, t_end);
+            const ensure_ms = ns_to_ms(t_start, t_after_ensure);
+            const phonemize_ms = ns_to_ms(t_after_ensure, t_after_phonemize);
+            const phone_ms = ns_to_ms(t_after_phonemize, t_after_phone);
+            const prefill_ms = ns_to_ms(t_after_phone, t_after_prefill);
+            const decode_to_audio_ms = if (t_first_audio) |tfa| ns_to_ms(t_after_prefill, tfa) else 0.0;
+            const total_ms = ns_to_ms(t_start, t_end);
+            std.debug.print(
+                "[tts] ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phonemize={d:.1}ms phone={d:.1}ms[{s}] prefill={d:.1}ms[{s}] first_frames={d:.1}ms) opening_silent={d} attempts={d} frames={d} total={d:.1}ms bytes={d}\n",
+                .{
+                    ttfa_ms,
+                    ensure_ms,
+                    if (was_on_gpu) "warm" else "cold",
+                    phonemize_ms,
+                    phone_ms,
+                    if (phone_prefix_hit) "hit" else "miss",
+                    prefill_ms,
+                    if (prefix_hit) "hit" else "miss",
+                    decode_to_audio_ms,
+                    first_audio_silent_frames,
+                    final_attempts,
+                    emitted_frames,
+                    total_ms,
+                    req.input.len,
+                },
+            );
+        };
+
         var attempt: u32 = 0;
         while (attempt < total_attempts) : (attempt += 1) {
+            final_attempts = attempt + 1;
             const is_last_attempt = (attempt + 1 == total_attempts);
             const active_retry_budget: u32 = if (retry_budget > 0 and !is_last_attempt) retry_budget else 0;
 
             // On retry attempts, restore cached prefix KV (now populated from attempt 0!).
             const cur_prefix_hit = prefix_hit or (attempt > 0 and can_cache_prefix and self.gpu_prefix_k != null and self.gpu_prefix_v != null);
             if (cur_prefix_hit) {
-                try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len);
+                try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len, self.stream);
             }
 
             // Reset Mimi streaming state and per-draw autoregressive state.
@@ -1005,6 +1070,7 @@ pub const Voxtream3Tts = struct {
                     if (can_cache_prefix and !cur_prefix_hit) {
                         try self.savePrefixKv(wl, prefix_len, lang_key);
                     }
+                    if (attempt == 0) t_after_prefill = std.Io.Clock.awake.now(self.io).nanoseconds;
                     kv_pos = prompt_len;
                 } else {
                     // Assemble single decode input frame `[2, d_model]`.
@@ -1095,6 +1161,8 @@ pub const Voxtream3Tts = struct {
                         speech_onset_idx = step;
                     }
                     if (started_stream) {
+                        if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
+                        emitted_frames += 1;
                         sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate) catch |err| switch (err) {
                             error.Aborted => return error.Aborted,
                             error.OutOfMemory => return error.OutOfMemory,
@@ -1102,8 +1170,11 @@ pub const Voxtream3Tts = struct {
                         };
                     } else if (has_speech) {
                         started_stream = true;
+                        first_audio_silent_frames = opening_buf.items.len;
+                        if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
                         const keep_start = if (opening_buf.items.len > lead_in_keep) opening_buf.items.len - lead_in_keep else 0;
                         for (opening_buf.items[keep_start..]) |*held| {
+                            emitted_frames += 1;
                             sink.onChunk(sink.ctx, held, output_sample_rate) catch |err| switch (err) {
                                 error.Aborted => return error.Aborted,
                                 error.OutOfMemory => return error.OutOfMemory,
@@ -1111,6 +1182,7 @@ pub const Voxtream3Tts = struct {
                             };
                         }
                         opening_buf.clearRetainingCapacity();
+                        emitted_frames += 1;
                         sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate) catch |err| switch (err) {
                             error.Aborted => return error.Aborted,
                             error.OutOfMemory => return error.OutOfMemory,
@@ -1159,7 +1231,10 @@ pub const Voxtream3Tts = struct {
 
             if (started_stream) return;
             if (!draw_failed_silent and is_last_attempt) {
+                first_audio_silent_frames = opening_buf.items.len;
+                if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
                 for (opening_buf.items) |*held| {
+                    emitted_frames += 1;
                     sink.onChunk(sink.ctx, held, output_sample_rate) catch |err| switch (err) {
                         error.Aborted => return error.Aborted,
                         error.OutOfMemory => return error.OutOfMemory,
@@ -1189,6 +1264,120 @@ pub const Voxtream3Tts = struct {
         return error.MissingVoicePrompt;
     }
 
+    fn ensureVoicePromptAudioCache(
+        self: *Voxtream3Tts,
+        gpa: Allocator,
+        wl: WorkLayout,
+        cpu_host: []const u8,
+        prompt: *const phonemizer.VoicePrompt,
+        prompt_len: u32,
+        voice_key: usize,
+    ) Error!void {
+        if (self.cached_prompt_voice_ptr == voice_key and self.cached_prompt_audio_host != null and self.cached_prompt_len == prompt_len) {
+            return;
+        }
+        const st = self.stream;
+        if (self.cached_prompt_audio_host) |old| self.gpa.free(old);
+        self.cached_prompt_audio_host = null;
+        if (self.gpu_prefix_k) |p| {
+            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free prefix_k failed: {t}", .{err});
+            self.gpu_prefix_k = null;
+        }
+        if (self.gpu_prefix_v) |p| {
+            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free prefix_v failed: {t}", .{err});
+            self.gpu_prefix_v = null;
+        }
+        if (self.gpu_phone_prefix_k) |p| {
+            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free phone_prefix_k failed: {t}", .{err});
+            self.gpu_phone_prefix_k = null;
+        }
+        if (self.gpu_phone_prefix_v) |p| {
+            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free phone_prefix_v failed: {t}", .{err});
+            self.gpu_phone_prefix_v = null;
+        }
+        self.cached_prompt_lang_id = std.math.maxInt(u32);
+        self.cached_prefix_len = 0;
+
+        // Project speaker embedding (`row 0 = spk_emb_proj(spk)`, `row 1 = 0`).
+        @memset(&self.cached_spk_proj_host, 0.0);
+        try cuda.memory.copyHtoDAsync(wl.spk_in, std.mem.sliceAsBytes(prompt.spk_embedding[0..192]), st);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.spk_in, self.gpu_cpu.? + self.cpu_refs.spk_emb_proj, 0, wl.spk_out, 1, d_model, 192, 0, 0, st);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(self.cached_spk_proj_host[0..d_model]), wl.spk_out, st);
+        if (st) |s| try s.synchronize();
+
+        // Build prompt audio-only embeddings `[2 * prompt_len * d_model]` once per voice (batched `mog_input_proj`!).
+        const audio_only = try self.gpa.alloc(f32, @as(usize, 2) * @as(usize, prompt_len) * d_model);
+        errdefer self.gpa.free(audio_only);
+        @memset(audio_only, 0.0);
+
+        const valid_lats = try gpa.alloc(f32, @as(usize, 2) * @as(usize, prompt_len) * mog_latent_dim);
+        defer gpa.free(valid_lats);
+        const valid_dst_idx = try gpa.alloc(usize, @as(usize, 2) * @as(usize, prompt_len));
+        defer gpa.free(valid_dst_idx);
+        var n_valid: usize = 0;
+
+        for (0..2) |b| {
+            for (0..prompt_len) |t| {
+                const row_idx = b * prompt_len + t;
+                const dst = audio_only[row_idx * d_model ..][0..d_model];
+                for (0..num_embedded_codebooks) |cb| {
+                    const tok = delayedPromptToken(prompt, b, cb, t);
+                    addBf16Row(dst, cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
+                }
+                var max_tail_tok: u16 = 0;
+                var all_valid = true;
+                var lat_sum: [mog_latent_dim]f32 = @splat(0.0);
+                for (num_embedded_codebooks..num_codebooks) |cb| {
+                    const tok = delayedPromptToken(prompt, b, cb, t);
+                    if (tok >= mimi_vocab_size) {
+                        all_valid = false;
+                        if (tok > max_tail_tok) max_tail_tok = tok;
+                    } else if (all_valid) {
+                        const cb_row: u32 = @as(u32, @intCast(cb - 1)) * mimi_vocab_size + tok;
+                        addBf16Row(&lat_sum, cpu_host, self.cpu_refs.mog_codebooks, cb_row, mog_latent_dim);
+                    }
+                }
+                if (all_valid) {
+                    @memcpy(valid_lats[n_valid * mog_latent_dim ..][0..mog_latent_dim], &lat_sum);
+                    valid_dst_idx[n_valid] = row_idx;
+                    n_valid += 1;
+                } else {
+                    const spec_idx: u32 = @as(u32, max_tail_tok - @as(u16, mimi_vocab_size));
+                    addBf16Row(dst, cpu_host, self.cpu_refs.mog_input_special, spec_idx, d_model);
+                }
+            }
+        }
+        if (n_valid > 0) {
+            const proj_all = try gpa.alloc(f32, n_valid * d_model);
+            defer gpa.free(proj_all);
+            try cuda.memory.copyHtoDAsync(wl.temp_k_tmp, std.mem.sliceAsBytes(valid_lats[0 .. n_valid * mog_latent_dim]), st);
+            try launchMatmulBf16(
+                self.fn_matmul_bf16,
+                wl.temp_k_tmp,
+                self.gpu_cpu.? + self.cpu_refs.mog_input_proj_w,
+                self.gpu_cpu.? + self.cpu_refs.mog_input_proj_b,
+                wl.temp_x,
+                @intCast(n_valid),
+                d_model,
+                mog_latent_dim,
+                1,
+                0,
+                st,
+            );
+            try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(proj_all), wl.temp_x, st);
+            if (st) |s| try s.synchronize();
+            for (0..n_valid) |vi| {
+                const dst = audio_only[valid_dst_idx[vi] * d_model ..][0..d_model];
+                const src = proj_all[vi * d_model ..][0..d_model];
+                for (0..d_model) |d| dst[d] += src[d];
+            }
+        }
+
+        self.cached_prompt_audio_host = audio_only;
+        self.cached_prompt_voice_ptr = voice_key;
+        self.cached_prompt_len = prompt_len;
+    }
+
     fn runPhoneFormer(
         self: *Voxtream3Tts,
         wl: WorkLayout,
@@ -1202,7 +1391,8 @@ pub const Voxtream3Tts = struct {
         const rope_freqs = self.gpu_dep.? + self.dep_refs.rope_freqs;
         const run_len: u32 = total_seq_len - pos_start;
         const rows: u32 = 2 * run_len;
-        try cuda.memory.copyHtoD(wl.phone_x, std.mem.sliceAsBytes(phone_in));
+        const st = self.stream;
+        try cuda.memory.copyHtoDAsync(wl.phone_x, std.mem.sliceAsBytes(phone_in), st);
 
         if (save_prefix_len > 0) {
             if (self.gpu_phone_prefix_k) |p| {
@@ -1227,13 +1417,13 @@ pub const Voxtream3Tts = struct {
 
         for (0..6) |li| {
             const lr = self.cpu_refs.phone_layers[li];
-            try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + lr.attn_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_q, 0, wl.phone_q, rows, d_model, d_model, 0, 0);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_k, 0, wl.phone_k, rows, 256, d_model, 0, 0);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_v, 0, wl.phone_v, rows, 256, d_model, 0, 0);
+            try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + lr.attn_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0, st);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_q, 0, wl.phone_q, rows, d_model, d_model, 0, 0, st);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_k, 0, wl.phone_k, rows, 256, d_model, 0, 0, st);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.attn_v, 0, wl.phone_v, rows, 256, d_model, 0, 0, st);
 
-            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_q, rope_freqs, 2, run_len, 8, 128, pos_start, 500000.0, 1);
-            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_k, rope_freqs, 2, run_len, 2, 128, pos_start, 500000.0, 1);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_q, rope_freqs, 2, run_len, 8, 128, pos_start, 500000.0, 1, st);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.phone_k, rope_freqs, 2, run_len, 2, 128, pos_start, 500000.0, 1, st);
 
             if (save_prefix_len > 0) {
                 const slice_bytes: u64 = @as(u64, save_prefix_len) * 256 * @sizeOf(f32);
@@ -1241,8 +1431,8 @@ pub const Voxtream3Tts = struct {
                 for (0..2) |b| {
                     const dst_off = (@as(u64, li) * 2 + @as(u64, b)) * slice_bytes;
                     const src_off = @as(u64, b) * src_batch_stride;
-                    try cuda.memory.copyDtoD(self.gpu_phone_prefix_k.? + dst_off, wl.phone_k + src_off, slice_bytes);
-                    try cuda.memory.copyDtoD(self.gpu_phone_prefix_v.? + dst_off, wl.phone_v + src_off, slice_bytes);
+                    try cuda.memory.copyDtoDAsync(self.gpu_phone_prefix_k.? + dst_off, wl.phone_k + src_off, slice_bytes, st);
+                    try cuda.memory.copyDtoDAsync(self.gpu_phone_prefix_v.? + dst_off, wl.phone_v + src_off, slice_bytes, st);
                 }
             }
 
@@ -1252,11 +1442,11 @@ pub const Voxtream3Tts = struct {
                 for (0..2) |b| {
                     const src_off = (@as(u64, li) * 2 + @as(u64, b)) * pref_bytes;
                     const dst_off = @as(u64, b) * dst_batch_stride;
-                    try cuda.memory.copyDtoD(kv_k_full + dst_off, self.gpu_phone_prefix_k.? + src_off, pref_bytes);
-                    try cuda.memory.copyDtoD(kv_v_full + dst_off, self.gpu_phone_prefix_v.? + src_off, pref_bytes);
+                    try cuda.memory.copyDtoDAsync(kv_k_full + dst_off, self.gpu_phone_prefix_k.? + src_off, pref_bytes, st);
+                    try cuda.memory.copyDtoDAsync(kv_v_full + dst_off, self.gpu_phone_prefix_v.? + src_off, pref_bytes, st);
                 }
-                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_k, kv_k_full, 2, run_len, 256, total_seq_len, pos_start);
-                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_v, kv_v_full, 2, run_len, 256, total_seq_len, pos_start);
+                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_k, kv_k_full, 2, run_len, 256, total_seq_len, pos_start, st);
+                try launchCopyToKv(self.fn_copy_to_kv, wl.phone_v, kv_v_full, 2, run_len, 256, total_seq_len, pos_start, st);
             }
 
             try launchGqa(
@@ -1278,21 +1468,23 @@ pub const Voxtream3Tts = struct {
                 2,
                 128,
                 scale,
+                st,
             );
 
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_attn, w_cpu + lr.attn_o, 0, wl.phone_norm, rows, d_model, d_model, 0, 0);
-            try launchAddScale(self.mimi_fns.add_scale, wl.phone_x, wl.phone_norm, 0, rows * d_model, d_model, 0);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_attn, w_cpu + lr.attn_o, 0, wl.phone_norm, rows, d_model, d_model, 0, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.phone_x, wl.phone_norm, 0, rows * d_model, d_model, 0, st);
 
-            try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + lr.ffn_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.ffn_gate, 0, wl.phone_gate, rows, ffn_dim, d_model, 0, 0);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.ffn_up, 0, wl.phone_up, rows, ffn_dim, d_model, 0, 0);
-            try launchGatedAct(self.fn_gated_act, wl.phone_gate, wl.phone_up, wl.phone_gate, rows * ffn_dim, 0);
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_gate, w_cpu + lr.ffn_down, 0, wl.phone_norm, rows, d_model, ffn_dim, 0, 0);
-            try launchAddScale(self.mimi_fns.add_scale, wl.phone_x, wl.phone_norm, 0, rows * d_model, d_model, 0);
+            try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + lr.ffn_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0, st);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.ffn_gate, 0, wl.phone_gate, rows, ffn_dim, d_model, 0, 0, st);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_norm, w_cpu + lr.ffn_up, 0, wl.phone_up, rows, ffn_dim, d_model, 0, 0, st);
+            try launchGatedAct(self.fn_gated_act, wl.phone_gate, wl.phone_up, wl.phone_gate, rows * ffn_dim, 0, st);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.phone_gate, w_cpu + lr.ffn_down, 0, wl.phone_norm, rows, d_model, ffn_dim, 0, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.phone_x, wl.phone_norm, 0, rows * d_model, d_model, 0, st);
         }
 
-        try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + self.cpu_refs.phone_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_host), wl.phone_norm);
+        try launchRmsNorm(self.fn_rms_norm, wl.phone_x, w_cpu + self.cpu_refs.phone_norm, wl.phone_norm, rows, d_model, 1.0e-5, 0, st);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(out_host), wl.phone_norm, st);
+        if (st) |s| try s.synchronize();
     }
 
     fn runTempFormer(
@@ -1312,24 +1504,25 @@ pub const Voxtream3Tts = struct {
         const kv_len: u32 = pos_start + seq_len;
         const kv_layer_stride: u64 = 2 * @as(u64, max_audio_seq) * 256 * @sizeOf(f32);
         const scale: f32 = 1.0 / @sqrt(@as(f32, 64.0));
+        const st = self.stream;
 
-        try cuda.memory.copyHtoD(wl.temp_x, std.mem.sliceAsBytes(inp_host));
+        try cuda.memory.copyHtoDAsync(wl.temp_x, std.mem.sliceAsBytes(inp_host), st);
 
         for (0..12) |li| {
             const lr = self.temp_refs.layers[li];
             const k_cache = wl.temp_k_cache + @as(u64, li) * kv_layer_stride;
             const v_cache = wl.temp_v_cache + @as(u64, li) * kv_layer_stride;
 
-            try launchRmsNorm(self.fn_rms_norm, wl.temp_x, w_t + lr.attn_norm, wl.temp_norm, rows, d_model, 1.0e-5, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_q, 0, wl.temp_q, rows, d_model, d_model, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_k, 0, wl.temp_k_tmp, rows, 256, d_model, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_v, 0, wl.temp_v_tmp, rows, 256, d_model, 0);
+            try launchRmsNorm(self.fn_rms_norm, wl.temp_x, w_t + lr.attn_norm, wl.temp_norm, rows, d_model, 1.0e-5, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_q, 0, wl.temp_q, rows, d_model, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_k, 0, wl.temp_k_tmp, rows, 256, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.attn_v, 0, wl.temp_v_tmp, rows, 256, d_model, 0, st);
 
-            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_q, rope_freqs, 2, seq_len, 16, 64, pos_start, 500000.0, 1);
-            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_k_tmp, rope_freqs, 2, seq_len, 4, 64, pos_start, 500000.0, 1);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_q, rope_freqs, 2, seq_len, 16, 64, pos_start, 500000.0, 1, st);
+            try launchRope(self.mimi_fns.rope_interleaved, wl.temp_k_tmp, rope_freqs, 2, seq_len, 4, 64, pos_start, 500000.0, 1, st);
 
-            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_k_tmp, k_cache, 2, seq_len, 256, max_audio_seq, pos_start);
-            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_v_tmp, v_cache, 2, seq_len, 256, max_audio_seq, pos_start);
+            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_k_tmp, k_cache, 2, seq_len, 256, max_audio_seq, pos_start, st);
+            try launchCopyToKv(self.fn_copy_to_kv, wl.temp_v_tmp, v_cache, 2, seq_len, 256, max_audio_seq, pos_start, st);
 
             try launchGqa(
                 self.mimi_fns.gqa_batched,
@@ -1350,29 +1543,31 @@ pub const Voxtream3Tts = struct {
                 4,
                 64,
                 scale,
+                st,
             );
 
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_attn, w_t + lr.attn_o, 0, wl.temp_norm, rows, d_model, d_model, 0);
-            try launchAddScale(self.mimi_fns.add_scale, wl.temp_x, wl.temp_norm, 0, rows * d_model, d_model, 0);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_attn, w_t + lr.attn_o, 0, wl.temp_norm, rows, d_model, d_model, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.temp_x, wl.temp_norm, 0, rows * d_model, d_model, 0, st);
 
-            try launchRmsNorm(self.fn_rms_norm, wl.temp_x, w_t + lr.ffn_norm, wl.temp_norm, rows, d_model, 1.0e-5, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.ffn_gate, 0, wl.temp_gate, rows, ffn_dim, d_model, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.ffn_up, 0, wl.temp_up, rows, ffn_dim, d_model, 0);
-            try launchGatedAct(self.fn_gated_act, wl.temp_gate, wl.temp_up, wl.temp_gate, rows * ffn_dim, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_gate, w_t + lr.ffn_down, 0, wl.temp_norm, rows, d_model, ffn_dim, 0);
-            try launchAddScale(self.mimi_fns.add_scale, wl.temp_x, wl.temp_norm, 0, rows * d_model, d_model, 0);
+            try launchRmsNorm(self.fn_rms_norm, wl.temp_x, w_t + lr.ffn_norm, wl.temp_norm, rows, d_model, 1.0e-5, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.ffn_gate, 0, wl.temp_gate, rows, ffn_dim, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_norm, w_t + lr.ffn_up, 0, wl.temp_up, rows, ffn_dim, d_model, 0, st);
+            try launchGatedAct(self.fn_gated_act, wl.temp_gate, wl.temp_up, wl.temp_gate, rows * ffn_dim, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.temp_gate, w_t + lr.ffn_down, 0, wl.temp_norm, rows, d_model, ffn_dim, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.temp_x, wl.temp_norm, 0, rows * d_model, d_model, 0, st);
         }
 
         // Gather the last position of each of the 2 batch rows into `wl.mog_tmp` (`[2, d_model]`).
         const row_bytes: u64 = @as(u64, d_model) * @sizeOf(f32);
-        try cuda.memory.copyDtoD(wl.mog_tmp, wl.temp_x + @as(u64, seq_len - 1) * row_bytes, row_bytes);
-        try cuda.memory.copyDtoD(wl.mog_tmp + row_bytes, wl.temp_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes);
+        try cuda.memory.copyDtoDAsync(wl.mog_tmp, wl.temp_x + @as(u64, seq_len - 1) * row_bytes, row_bytes, st);
+        try cuda.memory.copyDtoDAsync(wl.mog_tmp + row_bytes, wl.temp_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes, st);
 
-        try launchRmsNorm(self.fn_rms_norm, wl.mog_tmp, w_t + self.temp_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0);
-        try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_t + self.temp_refs.sem_head, 0, wl.sem_logits, 2, sem_head_rows, d_model, 0);
+        try launchRmsNorm(self.fn_rms_norm, wl.mog_tmp, w_t + self.temp_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0, st);
+        try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_t + self.temp_refs.sem_head, 0, wl.sem_logits, 2, sem_head_rows, d_model, 0, st);
 
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(last_h_out), wl.mog_norm);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(c0_logits_out), wl.sem_logits);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(last_h_out), wl.mog_norm, st);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(c0_logits_out), wl.sem_logits, st);
+        if (st) |s| try s.synchronize();
     }
 
     fn runDepAndMog(
@@ -1392,6 +1587,7 @@ pub const Voxtream3Tts = struct {
         const rope_freqs = w_d + self.dep_refs.rope_freqs;
         const kv_layer_stride: u64 = 2 * 8 * 256 * @sizeOf(f32);
         const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+        const st = self.stream;
 
         var prefix: [mog_latent_dim]f32 = @splat(0.0);
         var dep_h_last: [2 * d_model]f32 = undefined;
@@ -1409,13 +1605,13 @@ pub const Voxtream3Tts = struct {
                 addBf16Row(dep_in[d_model .. 2 * d_model], cpu_host, self.cpu_refs.audio_emb, c0, d_model);
                 @memcpy(dep_in[2 * d_model .. 3 * d_model], last_h_spk[d_model .. 2 * d_model]);
                 @memcpy(dep_in[3 * d_model .. 4 * d_model], dep_in[d_model .. 2 * d_model]);
-                try cuda.memory.copyHtoD(wl.dep_x, std.mem.sliceAsBytes(&dep_in));
+                try cuda.memory.copyHtoDAsync(wl.dep_x, std.mem.sliceAsBytes(&dep_in), st);
             } else {
                 var dep_in: [2 * d_model]f32 = @splat(0.0);
                 const tok_prev = ar_out[level - 1];
                 addBf16Row(dep_in[0..d_model], cpu_host, self.cpu_refs.audio_emb, @as(u32, @intCast(level)) * audio_vocab_size + tok_prev, d_model);
                 @memcpy(dep_in[d_model .. 2 * d_model], dep_in[0..d_model]);
-                try cuda.memory.copyHtoD(wl.dep_x, std.mem.sliceAsBytes(&dep_in));
+                try cuda.memory.copyHtoDAsync(wl.dep_x, std.mem.sliceAsBytes(&dep_in), st);
             }
 
             const kv_len = curr_pos + seq_len;
@@ -1424,43 +1620,44 @@ pub const Voxtream3Tts = struct {
                 const k_cache = wl.dep_k_cache + @as(u64, li) * kv_layer_stride;
                 const v_cache = wl.dep_v_cache + @as(u64, li) * kv_layer_stride;
 
-                try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.attn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_q, 0, wl.dep_q, rows, d_model, d_model, 0);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_k, 0, wl.dep_k_tmp, rows, 256, d_model, 0);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_v, 0, wl.dep_v_tmp, rows, 256, d_model, 0);
+                try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.attn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0, st);
+                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_q, 0, wl.dep_q, rows, d_model, d_model, 0, st);
+                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_k, 0, wl.dep_k_tmp, rows, 256, d_model, 0, st);
+                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.attn_v, 0, wl.dep_v_tmp, rows, 256, d_model, 0, st);
 
-                try launchRope(self.mimi_fns.rope_interleaved, wl.dep_q, rope_freqs, 2, seq_len, 8, 128, curr_pos, 500000.0, 1);
-                try launchRope(self.mimi_fns.rope_interleaved, wl.dep_k_tmp, rope_freqs, 2, seq_len, 2, 128, curr_pos, 500000.0, 1);
+                try launchRope(self.mimi_fns.rope_interleaved, wl.dep_q, rope_freqs, 2, seq_len, 8, 128, curr_pos, 500000.0, 1, st);
+                try launchRope(self.mimi_fns.rope_interleaved, wl.dep_k_tmp, rope_freqs, 2, seq_len, 2, 128, curr_pos, 500000.0, 1, st);
 
-                try launchCopyToKv(self.fn_copy_to_kv, wl.dep_k_tmp, k_cache, 2, seq_len, 256, 8, curr_pos);
-                try launchCopyToKv(self.fn_copy_to_kv, wl.dep_v_tmp, v_cache, 2, seq_len, 256, 8, curr_pos);
+                try launchCopyToKv(self.fn_copy_to_kv, wl.dep_k_tmp, k_cache, 2, seq_len, 256, 8, curr_pos, st);
+                try launchCopyToKv(self.fn_copy_to_kv, wl.dep_v_tmp, v_cache, 2, seq_len, 256, 8, curr_pos, st);
 
-                try launchGqa(self.mimi_fns.gqa_batched, wl.dep_q, k_cache, v_cache, wl.dep_attn, 2, seq_len, kv_len, 8, curr_pos, 0, 0, 0, 0.0, 8, 2, 128, scale);
+                try launchGqa(self.mimi_fns.gqa_batched, wl.dep_q, k_cache, v_cache, wl.dep_attn, 2, seq_len, kv_len, 8, curr_pos, 0, 0, 0, 0.0, 8, 2, 128, scale, st);
 
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_attn, w_d + lr.attn_o, 0, wl.dep_norm, rows, d_model, d_model, 0);
-                try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0);
+                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_attn, w_d + lr.attn_o, 0, wl.dep_norm, rows, d_model, d_model, 0, st);
+                try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0, st);
 
-                try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.ffn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.ffn_gate, 0, wl.dep_gate, rows, ffn_dim, d_model, 0);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.ffn_up, 0, wl.dep_up, rows, ffn_dim, d_model, 0);
-                try launchGatedAct(self.fn_gated_act, wl.dep_gate, wl.dep_up, wl.dep_gate, rows * ffn_dim, 0);
-                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_gate, w_d + lr.ffn_down, 0, wl.dep_norm, rows, d_model, ffn_dim, 0);
-                try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0);
+                try launchRmsNorm(self.fn_rms_norm, wl.dep_x, w_d + lr.ffn_norm, wl.dep_norm, rows, d_model, 1.0e-5, 0, st);
+                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.ffn_gate, 0, wl.dep_gate, rows, ffn_dim, d_model, 0, st);
+                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_norm, w_d + lr.ffn_up, 0, wl.dep_up, rows, ffn_dim, d_model, 0, st);
+                try launchGatedAct(self.fn_gated_act, wl.dep_gate, wl.dep_up, wl.dep_gate, rows * ffn_dim, 0, st);
+                try launchMatmulQ80(self.fn_matmul_q80, wl.dep_gate, w_d + lr.ffn_down, 0, wl.dep_norm, rows, d_model, ffn_dim, 0, st);
+                try launchAddScale(self.mimi_fns.add_scale, wl.dep_x, wl.dep_norm, 0, rows * d_model, d_model, 0, st);
             }
             curr_pos = kv_len;
 
             const row_bytes: u64 = @as(u64, d_model) * @sizeOf(f32);
-            try cuda.memory.copyDtoD(wl.mog_tmp, wl.dep_x + @as(u64, seq_len - 1) * row_bytes, row_bytes);
-            try cuda.memory.copyDtoD(wl.mog_tmp + row_bytes, wl.dep_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes);
-            try launchRmsNorm(self.fn_rms_norm, wl.mog_tmp, w_d + self.dep_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0);
+            try cuda.memory.copyDtoDAsync(wl.mog_tmp, wl.dep_x + @as(u64, seq_len - 1) * row_bytes, row_bytes, st);
+            try cuda.memory.copyDtoDAsync(wl.mog_tmp + row_bytes, wl.dep_x + @as(u64, 2 * seq_len - 1) * row_bytes, row_bytes, st);
+            try launchRmsNorm(self.fn_rms_norm, wl.mog_tmp, w_d + self.dep_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-5, 0, st);
 
             // AR head matmul: `mog_ar_head[level]` is BF16 [1024, 2050] -> `trans = 1`.
             const ar_w_off = self.cpu_refs.mog_ar_head + @as(u64, level) * @as(u64, d_model) * @as(u64, audio_vocab_size) * 2;
-            try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_norm, w_cpu + ar_w_off, 0, wl.ar_logits, 2, audio_vocab_size, d_model, 0, 1);
-            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&ar_logits_host), wl.ar_logits);
+            try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_norm, w_cpu + ar_w_off, 0, wl.ar_logits, 2, audio_vocab_size, d_model, 0, 1, st);
+            try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&ar_logits_host), wl.ar_logits, st);
             if (level + 1 == mog_ar_levels) {
-                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&dep_h_last), wl.mog_norm);
+                try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&dep_h_last), wl.mog_norm, st);
             }
+            if (st) |s| try s.synchronize();
 
             // Greedy acoustic token with CFG (`cfg_ac_gamma`) over `0..2048`.
             var best_tok: u32 = 0;
@@ -1479,54 +1676,56 @@ pub const Voxtream3Tts = struct {
         }
 
         // Assemble MoG input: `x[b] = dep_h_last[b] + mog_step_embedding + mog_temp_proj(last_h_spk[b]) + mog_prefix_proj(prefix)`
-        try cuda.memory.copyHtoD(wl.mog_x, std.mem.sliceAsBytes(&dep_h_last));
-        try cuda.memory.copyHtoD(wl.mog_tmp, std.mem.sliceAsBytes(last_h_spk));
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_tmp, w_cpu + self.cpu_refs.mog_temp_proj, 0, wl.mog_norm, 2, d_model, d_model, 0, 0);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0);
+        try cuda.memory.copyHtoDAsync(wl.mog_x, std.mem.sliceAsBytes(&dep_h_last), st);
+        try cuda.memory.copyHtoDAsync(wl.mog_tmp, std.mem.sliceAsBytes(last_h_spk), st);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_tmp, w_cpu + self.cpu_refs.mog_temp_proj, 0, wl.mog_norm, 2, d_model, d_model, 0, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0, st);
 
-        try cuda.memory.copyHtoD(wl.mog_lat_in, std.mem.sliceAsBytes(&prefix));
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_lat_in, w_cpu + self.cpu_refs.mog_prefix_proj, 0, wl.mog_lat_out, 1, d_model, mog_latent_dim, 0, 0);
+        try cuda.memory.copyHtoDAsync(wl.mog_lat_in, std.mem.sliceAsBytes(&prefix), st);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_lat_in, w_cpu + self.cpu_refs.mog_prefix_proj, 0, wl.mog_lat_out, 1, d_model, mog_latent_dim, 0, 0, st);
         // Add `mog_prefix_proj(prefix)` and `mog_step_embedding` to BOTH batch rows.
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_lat_out, 0, d_model, d_model, 0);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, wl.mog_lat_out, 0, d_model, d_model, 0);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0);
-        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_lat_out, 0, d_model, d_model, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, wl.mog_lat_out, 0, d_model, d_model, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0, st);
+        try launchAddScale(self.mimi_fns.add_scale, wl.mog_x + @as(u64, d_model) * 4, w_cpu + self.cpu_refs.mog_step_emb, 0, d_model, d_model, 0, st);
 
         // 3-layer Gemma2 MLP (`mog_head-q8_0.gguf`, norm weights already include `1.0 + w` -> `unit_offset = 0`).
         for (0..3) |li| {
             const ml = self.mog_refs.layers[li];
-            try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + ml.ffn_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_mog + ml.ffn_gate, 0, wl.mog_gate, 2, ffn_dim, d_model, 0);
-            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_mog + ml.ffn_up, 0, wl.mog_up, 2, ffn_dim, d_model, 0);
-            try launchGatedAct(self.fn_gated_act, wl.mog_gate, wl.mog_up, wl.mog_gate, 2 * ffn_dim, 1); // GeGLU tanh
-            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_gate, w_mog + ml.ffn_down, 0, wl.mog_down, 2, d_model, ffn_dim, 0);
-            try launchRmsNorm(self.fn_rms_norm, wl.mog_down, w_mog + ml.post_ffw_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0);
-            try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0);
+            try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + ml.ffn_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_mog + ml.ffn_gate, 0, wl.mog_gate, 2, ffn_dim, d_model, 0, st);
+            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_norm, w_mog + ml.ffn_up, 0, wl.mog_up, 2, ffn_dim, d_model, 0, st);
+            try launchGatedAct(self.fn_gated_act, wl.mog_gate, wl.mog_up, wl.mog_gate, 2 * ffn_dim, 1, st); // GeGLU tanh
+            try launchMatmulQ80(self.fn_matmul_q80, wl.mog_gate, w_mog + ml.ffn_down, 0, wl.mog_down, 2, d_model, ffn_dim, 0, st);
+            try launchRmsNorm(self.fn_rms_norm, wl.mog_down, w_mog + ml.post_ffw_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
+            try launchAddScale(self.mimi_fns.add_scale, wl.mog_x, wl.mog_norm, 0, 2 * d_model, d_model, 0, st);
         }
-        try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + self.mog_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0);
+        try launchRmsNorm(self.fn_rms_norm, wl.mog_x, w_mog + self.mog_refs.output_norm, wl.mog_norm, 2, d_model, 1.0e-6, 0, st);
 
         // Apply MoG CFG: `h = h_uncond + mog_cfg_gamma * (h_cond - h_uncond)`
         var mh_both: [2 * d_model]f32 = undefined;
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&mh_both), wl.mog_norm);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&mh_both), wl.mog_norm, st);
+        if (st) |s| try s.synchronize();
         var mh_cfg: [d_model]f32 = undefined;
         for (0..d_model) |d| {
             const hc = mh_both[d];
             const hu = mh_both[d_model + d];
             mh_cfg[d] = hu + opts.mog_cfg_gamma * (hc - hu);
         }
-        try cuda.memory.copyHtoD(wl.mog_h_cfg, std.mem.sliceAsBytes(&mh_cfg));
+        try cuda.memory.copyHtoDAsync(wl.mog_h_cfg, std.mem.sliceAsBytes(&mh_cfg), st);
 
         // Predict mixture component logits, log_std, mu_res.
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_logits, 0, wl.mog_logits, 1, mog_num_components, d_model, 0, 0);
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_mu_res, 0, wl.mog_mu_res, 1, mog_latent_dim, d_model, 0, 0);
-        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_log_std, 0, wl.mog_log_std, 1, 1, d_model, 0, 0);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_logits, 0, wl.mog_logits, 1, mog_num_components, d_model, 0, 0, st);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_mu_res, 0, wl.mog_mu_res, 1, mog_latent_dim, d_model, 0, 0, st);
+        try launchMatmulBf16(self.fn_matmul_bf16, wl.mog_h_cfg, w_cpu + self.cpu_refs.mog_proj_log_std, 0, wl.mog_log_std, 1, 1, d_model, 0, 0, st);
 
         var mog_logits_h: [mog_num_components]f32 = undefined;
         var mu_res_h: [mog_latent_dim]f32 = undefined;
         var log_std_arr: [1]f32 = undefined;
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&mog_logits_h), wl.mog_logits);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&mu_res_h), wl.mog_mu_res);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&log_std_arr), wl.mog_log_std);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&mog_logits_h), wl.mog_logits, st);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&mu_res_h), wl.mog_mu_res, st);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&log_std_arr), wl.mog_log_std, st);
+        if (st) |s| try s.synchronize();
 
         var best_comp: u32 = 0;
         var best_comp_v: f32 = -1.0e30;
@@ -1541,14 +1740,15 @@ pub const Voxtream3Tts = struct {
         // Component mean: `mus = proj_mus_q8[idx] @ h` (`[64]`), `mean = low_mat_q8[idx] @ mus` (`[256]`).
         const pm_vals = w_cpu + self.cpu_refs.mog_proj_mus_q8 + @as(u64, best_comp) * mog_low_rank * d_model;
         const pm_scales = w_cpu + self.cpu_refs.mog_proj_mus_scale + @as(u64, best_comp) * mog_low_rank * (d_model / 32) * 2;
-        try launchMatmulSplitQ8(self.fn_matmul_split_q8, wl.mog_h_cfg, pm_vals, pm_scales, wl.mog_mus, mog_low_rank, d_model);
+        try launchMatmulSplitQ8(self.fn_matmul_split_q8, wl.mog_h_cfg, pm_vals, pm_scales, wl.mog_mus, mog_low_rank, d_model, st);
 
         const lm_vals = w_cpu + self.cpu_refs.mog_low_mat_q8 + @as(u64, best_comp) * mog_latent_dim * mog_low_rank;
         const lm_scales = w_cpu + self.cpu_refs.mog_low_mat_scale + @as(u64, best_comp) * mog_latent_dim * (mog_low_rank / 32) * 2;
-        try launchMatmulSplitQ8(self.fn_matmul_split_q8, wl.mog_mus, lm_vals, lm_scales, wl.mog_mean, mog_latent_dim, mog_low_rank);
+        try launchMatmulSplitQ8(self.fn_matmul_split_q8, wl.mog_mus, lm_vals, lm_scales, wl.mog_mean, mog_latent_dim, mog_low_rank, st);
 
         var mean_h: [mog_latent_dim]f32 = undefined;
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&mean_h), wl.mog_mean);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&mean_h), wl.mog_mean, st);
+        if (st) |s| try s.synchronize();
 
         var z_h: [mog_latent_dim]f32 = undefined;
         for (0..mog_latent_dim) |d| {
@@ -1580,8 +1780,8 @@ pub const Voxtream3Tts = struct {
             for (0..2) |b| {
                 const src_off = @as(u64, li) * src_layer_stride + @as(u64, b) * src_batch_stride;
                 const dst_off = (@as(u64, li) * 2 + @as(u64, b)) * slice_bytes;
-                try cuda.memory.copyDtoD(pk + dst_off, wl.temp_k_cache + src_off, slice_bytes);
-                try cuda.memory.copyDtoD(pv + dst_off, wl.temp_v_cache + src_off, slice_bytes);
+                try cuda.memory.copyDtoDAsync(pk + dst_off, wl.temp_k_cache + src_off, slice_bytes, self.stream);
+                try cuda.memory.copyDtoDAsync(pv + dst_off, wl.temp_v_cache + src_off, slice_bytes, self.stream);
             }
         }
         self.gpu_prefix_k = pk;
@@ -1597,7 +1797,8 @@ pub const Voxtream3Tts = struct {
         out_host: *[d_model]f32,
     ) cuda.Error!void {
         const w_cpu = self.gpu_cpu.?;
-        try cuda.memory.copyHtoD(wl.mog_lat_in, std.mem.sliceAsBytes(latent));
+        const st = self.stream;
+        try cuda.memory.copyHtoDAsync(wl.mog_lat_in, std.mem.sliceAsBytes(latent), st);
         try launchMatmulBf16(
             self.fn_matmul_bf16,
             wl.mog_lat_in,
@@ -1609,12 +1810,14 @@ pub const Voxtream3Tts = struct {
             mog_latent_dim,
             1,
             0,
+            st,
         );
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_host), wl.mog_lat_out);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(out_host), wl.mog_lat_out, st);
+        if (st) |s| try s.synchronize();
     }
 };
 
-fn restorePrefixKv(wl: WorkLayout, pk: DevicePtr, pv: DevicePtr, prefix_len: u32) cuda.Error!void {
+fn restorePrefixKv(wl: WorkLayout, pk: DevicePtr, pv: DevicePtr, prefix_len: u32, stream: ?cuda.Stream) cuda.Error!void {
     const slice_bytes: u64 = @as(u64, prefix_len) * 256 * @sizeOf(f32);
     const dst_layer_stride: u64 = 2 * @as(u64, max_audio_seq) * 256 * @sizeOf(f32);
     const dst_batch_stride: u64 = @as(u64, max_audio_seq) * 256 * @sizeOf(f32);
@@ -1622,8 +1825,8 @@ fn restorePrefixKv(wl: WorkLayout, pk: DevicePtr, pv: DevicePtr, prefix_len: u32
         for (0..2) |b| {
             const dst_off = @as(u64, li) * dst_layer_stride + @as(u64, b) * dst_batch_stride;
             const src_off = (@as(u64, li) * 2 + @as(u64, b)) * slice_bytes;
-            try cuda.memory.copyDtoD(wl.temp_k_cache + dst_off, pk + src_off, slice_bytes);
-            try cuda.memory.copyDtoD(wl.temp_v_cache + dst_off, pv + src_off, slice_bytes);
+            try cuda.memory.copyDtoDAsync(wl.temp_k_cache + dst_off, pk + src_off, slice_bytes, stream);
+            try cuda.memory.copyDtoDAsync(wl.temp_v_cache + dst_off, pv + src_off, slice_bytes, stream);
         }
     }
 }
@@ -1907,10 +2110,10 @@ fn computeMogCodebook0Norm(gpa: Allocator, io: std.Io, cpu_sf: *const Safetensor
     return @sqrt(norm_sq);
 }
 
-fn uploadPinned(hb: cuda.memory.HostBuffer) cuda.Error!DevicePtr {
+fn uploadPinned(hb: cuda.memory.HostBuffer, stream: ?cuda.Stream) cuda.Error!DevicePtr {
     const dev = try cuda.memory.alloc(hb.len);
     errdefer cuda.memory.free(dev) catch |err| std.log.warn("voxtream3 uploadPinned errdefer free failed: {t}", .{err});
-    try cuda.memory.copyHtoD(dev, hb);
+    try cuda.memory.copyHtoDAsync(dev, hb, stream);
     return dev;
 }
 
@@ -2029,6 +2232,7 @@ fn launchRmsNorm(
     dim: u32,
     eps: f32,
     unit_offset: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     var a_i = inp;
     var a_w = w;
@@ -2037,7 +2241,7 @@ fn launchRmsNorm(
     var a_e = eps;
     var a_u = unit_offset;
     var params = [_]?*anyopaque{ &a_i, &a_w, &a_o, &a_d, &a_e, &a_u };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 }, .stream = stream }, &params);
 }
 
 fn launchRope(
@@ -2051,6 +2255,7 @@ fn launchRope(
     pos_start: u32,
     rope_theta: f32,
     use_freqs: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     var a_b = buf;
     var a_rf = rope_freqs;
@@ -2061,7 +2266,7 @@ fn launchRope(
     var a_th = rope_theta;
     var a_uf = use_freqs;
     var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 }, .stream = stream }, &params);
 }
 
 fn launchCopyToKv(
@@ -2073,6 +2278,7 @@ fn launchCopyToKv(
     kv_dim: u32,
     max_seq: u32,
     pos_start: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     const total = batch_size * seq_len * kv_dim;
     const grid = (total + 255) / 256;
@@ -2084,7 +2290,7 @@ fn launchCopyToKv(
     var a_ms = max_seq;
     var a_ps = pos_start;
     var params = [_]?*anyopaque{ &a_s, &a_c, &a_b, &a_sl, &a_kd, &a_ms, &a_ps };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
 }
 
 fn launchGqa(
@@ -2106,6 +2312,7 @@ fn launchGqa(
     n_kv_heads: u32,
     head_dim: u32,
     scale: f32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     var a_q = q;
     var a_k = k_cache;
@@ -2124,7 +2331,7 @@ fn launchGqa(
     var a_hd = head_dim;
     var a_sc = scale;
     var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 
 fn launchAddScale(
@@ -2135,6 +2342,7 @@ fn launchAddScale(
     n_elems: u32,
     stride: u32,
     has_scale: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     const grid = (n_elems + 255) / 256;
     var a_d = dst;
@@ -2144,7 +2352,7 @@ fn launchAddScale(
     var a_st = stride;
     var a_hs = has_scale;
     var params = [_]?*anyopaque{ &a_d, &a_s, &a_sc, &a_n, &a_st, &a_hs };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
 }
 
 fn launchMatmulQ80(
@@ -2157,6 +2365,7 @@ fn launchMatmulQ80(
     n_cols: u32,
     k_dim: u32,
     has_bias: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     const gx = (n_cols + 3) / 4;
     const gy = (m_rows + 7) / 8;
@@ -2169,7 +2378,7 @@ fn launchMatmulQ80(
     var a_k = k_dim;
     var a_hb = has_bias;
     var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 
 fn launchMatmulBf16(
@@ -2183,6 +2392,7 @@ fn launchMatmulBf16(
     k_dim: u32,
     has_bias: u32,
     trans: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     const gx = (n_cols + 3) / 4;
     const gy = (m_rows + 7) / 8;
@@ -2196,7 +2406,7 @@ fn launchMatmulBf16(
     var a_hb = has_bias;
     var a_tr = trans;
     var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb, &a_tr };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 
 fn launchMatmulSplitQ8(
@@ -2207,6 +2417,7 @@ fn launchMatmulSplitQ8(
     y: DevicePtr,
     n_cols: u32,
     k_dim: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     const gx = (n_cols + 3) / 4;
     var a_x = x;
@@ -2216,7 +2427,7 @@ fn launchMatmulSplitQ8(
     var a_n = n_cols;
     var a_k = k_dim;
     var params = [_]?*anyopaque{ &a_x, &a_v, &a_s, &a_y, &a_n, &a_k };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx }, .block = .{ .x = 128 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = gx }, .block = .{ .x = 128 }, .stream = stream }, &params);
 }
 
 fn launchGatedAct(
@@ -2226,6 +2437,7 @@ fn launchGatedAct(
     out: DevicePtr,
     n_elems: u32,
     use_gelu: u32,
+    stream: ?cuda.Stream,
 ) cuda.Error!void {
     const grid = (n_elems + 255) / 256;
     var a_g = gate;
@@ -2234,7 +2446,7 @@ fn launchGatedAct(
     var a_n = n_elems;
     var a_ug = use_gelu;
     var params = [_]?*anyopaque{ &a_g, &a_u, &a_o, &a_n, &a_ug };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 } }, &params);
+    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
 }
 
 test "SpeakingRateState interpolates VoXtream3 speaking_rate table and biases shift states" {

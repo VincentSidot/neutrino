@@ -58,6 +58,10 @@ pub fn dispatch(
         try handleSpeech(gpa, ctx, req);
         return;
     }
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/warm")) {
+        try handleWarm(gpa, ctx, req);
+        return;
+    }
     try respondJsonError(gpa, req, .not_found, "unknown audio endpoint");
 }
 
@@ -111,6 +115,7 @@ fn handleTranscriptions(
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
+    std.debug.print("[stt] elapsed={d:.1}ms lang={s} text_bytes={d}\n", .{ result.elapsed_ms, result.language, result.text.len });
     try formatTranscriptionJson(gpa, &out, result.text, result.language, result.elapsed_ms);
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
     _ = &parsed;
@@ -235,6 +240,51 @@ fn handleSpeech(
         defer gpa.free(wav_bytes);
         try req.respond(wav_bytes, .{ .status = .ok, .extra_headers = &wav_headers });
     }
+}
+
+fn handleWarm(
+    gpa: Allocator,
+    ctx: AudioContext,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBodyLimited(gpa, req, 64 << 10)) orelse {
+        try respondJsonError(gpa, req, .payload_too_large, "warm request body too large");
+        return;
+    };
+    defer gpa.free(body);
+
+    var voice: []const u8 = "default";
+    var language: ?[]const u8 = null;
+    var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed_opt) |p| p.deinit();
+    if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, gpa, body, .{})) |p| {
+            parsed_opt = p;
+            if (p.value == .object) {
+                if (p.value.object.get("voice")) |v| {
+                    if (v == .string and v.string.len > 0) voice = v.string;
+                }
+                if (p.value.object.get("language")) |v| {
+                    if (v == .string and v.string.len > 0) language = v.string;
+                }
+            }
+        } else |err| {
+            std.log.warn("audio warm invalid JSON body ignored: {t}", .{err});
+        }
+    }
+
+    if (ctx.tts) |tts| {
+        tts.warm(gpa, voice, language) catch |err| {
+            const msg = switch (err) {
+                error.UnsupportedVoice => "unknown voice identifier",
+                error.OutOfMemory => "out of memory during TTS warm",
+                else => "TTS warm failed",
+            };
+            try respondJsonError(gpa, req, .internal_server_error, msg);
+            return;
+        };
+    }
+    try req.respond("{\"ok\":true}\n", .{ .status = .ok, .extra_headers = &json_headers });
 }
 
 /// Extracted fields from an OpenAI `/v1/audio/transcriptions` body.

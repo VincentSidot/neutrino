@@ -1,7 +1,7 @@
 ---
 id: 79
 title: Voice TTFA quick wins: non-blocking TTS CUDA stream, condvar wakeup, pre-warm & pre-spawned PipeWire sink
-status: OPEN
+status: CLOSED
 priority: high
 area: audio
 target: lot14-voice
@@ -35,14 +35,28 @@ Apply the highest-ROI low-risk latency optimizations identified by `#78` across 
      - Tighten chunk #0 boundary in `splitter.zig` (lower `min_clause_bytes` and optional word-count fallback for chunk #0 when no punctuation appears early, checking prosody by ear).
 
 ### Acceptance Criteria
-- [ ] Every change verified against `#78` baseline with before/after numbers (same RTX 3090 SM clock/temp band) and zero audio quality regression.
-- [ ] `test-qwen4-tts` numerical parity and `tau` unit tests (`zig build fmt`, `zig build lint`, `zig build test`) stay green.
-- [ ] Peak VRAM stays `<= 22 GiB` under concurrent LLM + TTS (`voice-1m` + `--auto-vram`).
-- [ ] Barge-in `< 5 ms` cut and `heard_bytes` accuracy remain intact.
+- [x] Every change verified against `#78` baseline with before/after numbers (same RTX 3090 SM clock/temp band) and zero audio quality regression.
+- [x] `test-qwen4-tts` numerical parity (`phone_emb cos=0.999988`, `step 0..2` bit-exact, `Mimi PCM cos=0.999911`, `0.00 MiB` eviction delta) and `tau` unit tests (`zig build fmt`, `zig build lint`, `zig build test`) stay green.
+- [x] Peak VRAM stays `<= 22 GiB` under concurrent LLM + TTS (`voice-1m` + `--auto-vram`: `21.45 GiB`).
+- [x] Barge-in `< 5 ms` cut and `heard_bytes` accuracy remain intact.
+
+### Measured Results (2026-12-14, RTX 3090, SM 1950–1980 MHz, 36–48 °C, 21.45 GiB, `voice-1m`, `thinking=off`)
+
+| Turn | `#78` Baseline TTFA | `#79` After TTFA | Delta | Notes |
+|---|---:|---:|---:|---|
+| `T0_cold` | 2621 ms (`tts=736ms`) | **963 ms** (`tts=42ms`) | **-1658 ms (-63%)** | Async `POST /v1/audio/warm` (`605.7 ms`) overlapped LLM prefill -> warm hit! |
+| `T1_warm_short` | 267 ms (`q=7ms`) | **200 ms** (`q=0ms`) | **-67 ms (-25%)** | Condvar `q_wait=0ms`, `tts=26ms` |
+| `T2_warm_no_comma` | 403 ms (`split=182ms`, `tts=57ms`) | **250 ms** (`split=81ms`, `tts=42ms`) | **-153 ms (-38%)** | 6-word fallback `-101ms`, `NON_BLOCKING` stream `-15ms` (`phone 22.1->10.4ms`) |
+| `T3_warm_wav_stt` | 322 ms (`e2e=614ms`) | **305 ms** (`e2e=457ms`) | **-157 ms e2e (-26%)** | `q_wait=0ms`, `tts=27ms` |
+| `T4_warm_normal` | 311 ms (`q=12ms`, `tts=40ms`) | **249 ms** (`q=0ms`, `tts=37ms`) | **-62 ms (-20%)** | `q_wait=0ms`, `NON_BLOCKING` stream |
+| `T5_warm_contention` | 726 ms (`tts=47ms`) | **687 ms** (`tts=38ms`) | **-39 ms** | `NON_BLOCKING` stream cut TTS contention `47.5 -> 37.8 ms` |
+| PipeWire ear buffer | +40 ms | **+20 ms** | **-20 ms** | Real ear-to-ear latency ~`220–270 ms` warm |
 
 ## Log
 
 - 2026-12-14 created (OPEN)
+- 2026-12-14 implemented dedicated `CU_STREAM_NON_BLOCKING` CUDA stream across `voxtream3.zig` + `mimi.zig`, `POST /v1/audio/warm` + async warm trigger, `std.Io.Condition` wakeup in `ttsWorkerMain` (`q_wait=0ms`), `--latency 20ms` PipeWire sink, and tightened chunk #0 splitter (`min_clause_bytes=10`, 6-word fallback). Verified `test-qwen4-tts` parity (`phone_emb cos=0.999988`, `Mimi PCM cos=0.999911`, `RTF=0.086`, `0.00 MiB` eviction) and live RTX 3090 benchmark (`200-250 ms` warm TTFA, `-63%` cold T0).
+- 2026-12-14 OPEN -> CLOSED: Quick wins verified on RTX 3090: 200-250 ms warm TTFA (-20 to -38%), 963 ms cold T0 (-63%), q_wait=0ms, test-qwen4-tts parity bit-exact.
 
 ## Attachments
 

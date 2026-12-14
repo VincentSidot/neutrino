@@ -132,6 +132,13 @@ pub const TtsBackend = struct {
         sink: PcmSink,
         cancel_flag: *const std.atomic.Value(bool),
     ) BackendError!void,
+    /// Optional pre-warm hook (`#79`) staging GPU weights and speaker prompt KV prefix caches.
+    warmFn: ?*const fn (
+        ctx: *anyopaque,
+        gpa: Allocator,
+        voice: []const u8,
+        language: ?[]const u8,
+    ) BackendError!void = null,
 
     /// Synthesizes `req`, pushing PCM chunks into `sink` until completion or `cancel_flag`.
     pub fn synthesize(
@@ -142,6 +149,16 @@ pub const TtsBackend = struct {
         cancel_flag: *const std.atomic.Value(bool),
     ) BackendError!void {
         return self.synthesizeFn(self.ctx, gpa, req, sink, cancel_flag);
+    }
+
+    /// Pre-warms GPU residency and voice prompt caches (`no-op` if unsupported).
+    pub fn warm(
+        self: TtsBackend,
+        gpa: Allocator,
+        voice: []const u8,
+        language: ?[]const u8,
+    ) BackendError!void {
+        if (self.warmFn) |f| return f(self.ctx, gpa, voice, language);
     }
 };
 

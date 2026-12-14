@@ -1201,6 +1201,7 @@ fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: session.Error) std.Io.Writ
         .{msg},
     ) catch "data: {\"error\":{\"message\":\"generation failed\"}}\n\ndata: [DONE]\n\n";
     try bw.writer.writeAll(event);
+    try bw.writer.flush();
     try bw.flush();
     try bw.end();
 }
@@ -1707,6 +1708,9 @@ const SseChatContext = struct {
             ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
         );
         try self.bw.writer.writeAll(self.scratch.items);
+        // Zig 0.17 `BodyWriter.flush()` only flushes `http_protocol_output`, not
+        // `bw.writer`'s 4 KiB buffer; drain `bw.writer` first for live token streaming.
+        try self.bw.writer.flush();
         try self.bw.flush();
     }
 
@@ -1714,6 +1718,7 @@ const SseChatContext = struct {
         self.scratch.clearRetainingCapacity();
         try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .content, text);
         try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
         try self.bw.flush();
     }
 
@@ -1721,6 +1726,7 @@ const SseChatContext = struct {
         self.scratch.clearRetainingCapacity();
         try openai.formatChatToolCallSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, index, call);
         try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
         try self.bw.flush();
     }
 
@@ -1731,6 +1737,7 @@ const SseChatContext = struct {
                 self.scratch.clearRetainingCapacity();
                 try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .reasoning, text);
                 self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
+                self.bw.writer.flush() catch return error.CallbackFailed;
                 self.bw.flush() catch return error.CallbackFailed;
             },
             .content => {
@@ -1779,6 +1786,7 @@ const SseChatContext = struct {
             },
         );
         try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
         try self.bw.flush();
         return finish_str;
     }
@@ -1805,6 +1813,7 @@ const SseCompletionContext = struct {
         try appendJsonString(self.gpa, &self.scratch, text);
         try self.scratch.appendSlice(self.gpa, ",\"finish_reason\":null}]}\n\n");
         self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
+        self.bw.writer.flush() catch return error.CallbackFailed;
         self.bw.flush() catch return error.CallbackFailed;
     }
 
@@ -1832,6 +1841,7 @@ const SseCompletionContext = struct {
             },
         );
         try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
         try self.bw.flush();
     }
 };

@@ -179,6 +179,12 @@ fn handleSpeech(
                     self.cancel.store(true, .release);
                     return error.Aborted;
                 };
+                // Zig 0.17 `BodyWriter.flush()` only flushes `http_protocol_output`, not
+                // `bw.writer`'s 8 KiB buffer; drain `bw.writer` first for 80 ms frame streaming.
+                self.bw.writer.flush() catch {
+                    self.cancel.store(true, .release);
+                    return error.Aborted;
+                };
                 self.bw.flush() catch {
                     self.cancel.store(true, .release);
                     return error.Aborted;

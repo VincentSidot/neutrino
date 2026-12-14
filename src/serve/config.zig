@@ -1,0 +1,983 @@
+//! Configuration loader for `neutrino-serve` (`--config <path>` + CLI overrides, `#81`).
+//!
+//! Supports both ZON (`.zon`) and JSON (`.json`) config files with `~/` tilde
+//! expansion on all path fields, strict unknown-field rejection, and deterministic
+//! precedence:
+//!
+//!     built-in defaults < `--config <file>` < explicit CLI flags
+
+const std = @import("std");
+const weights = @import("weights");
+const tokenizer = @import("tokenizer");
+const elastic_moe = @import("elastic_moe.zig");
+
+/// Errors returned while loading, parsing, or validating server configuration.
+pub const Error = error{
+    OutOfMemory,
+    InvalidArguments,
+    InvalidPort,
+    InvalidPleMode,
+    InvalidReasoningEffort,
+    InvalidVramPolicy,
+    ConfigReadFailed,
+    InvalidConfig,
+};
+
+/// Config file format supported by `--config`.
+pub const Format = enum {
+    zon,
+    json,
+};
+
+/// Schema accepted inside `.zon` and `.json` config files.
+///
+/// Every field is optional so a file can specify only the subset it wants to
+/// override; unknown fields are rejected by both the ZON and JSON parsers.
+pub const FileConfig = struct {
+    // Server
+    host: ?[]const u8 = null,
+    port: ?u16 = null,
+    api_key: ?[]const u8 = null,
+    ui_dir: ?[]const u8 = null,
+
+    // LLM
+    model: ?[]const u8 = null,
+    ple_path: ?[]const u8 = null,
+    model_name: ?[]const u8 = null,
+    ple: ?[]const u8 = null,
+    reasoning_effort: ?[]const u8 = null,
+    mtp: ?bool = null,
+    prefill_chunk: ?u32 = null,
+
+    // Vision
+    mmproj: ?[]const u8 = null,
+    no_vision: ?bool = null,
+
+    // VRAM
+    auto_vram: ?bool = null,
+    vram_budget: ?u64 = null,
+    vram_ceiling: ?u64 = null,
+    vram_max: ?u64 = null,
+    vram_policy: ?[]const u8 = null,
+
+    // KV Disk
+    kv_disk_dir: ?[]const u8 = null,
+    kv_disk_max_gib: ?u64 = null,
+
+    // Audio
+    stt_model: ?[]const u8 = null,
+    stt_ttl_s: ?u64 = null,
+    tts_dir: ?[]const u8 = null,
+    tts_mimi: ?[]const u8 = null,
+    tts_voices_dir: ?[]const u8 = null,
+    tts_voice: ?[]const u8 = null,
+    tts_ttl_s: ?u64 = null,
+    jev_model: ?[]const u8 = null,
+    jev_ttl_s: ?u64 = null,
+
+    // Image Gen
+    image_dit: ?[]const u8 = null,
+    image_te: ?[]const u8 = null,
+    image_vae: ?[]const u8 = null,
+    image_tokenizer: ?[]const u8 = null,
+};
+
+/// Fully resolved `neutrino-serve` runtime configuration.
+pub const ServeConfig = struct {
+    // Server
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 8081,
+    api_key: ?[]const u8 = null,
+    ui_dir: ?[]const u8 = null,
+
+    // LLM
+    model: []const u8,
+    ple_path: ?[]const u8 = null,
+    model_name: ?[]const u8 = null,
+    ple: weights.ple.Mode = .mmap,
+    reasoning_effort: tokenizer.ReasoningEffort = .high,
+    mtp: bool = true,
+    prefill_chunk: u32 = 0,
+
+    // Vision
+    mmproj: ?[]const u8 = null,
+    no_vision: bool = false,
+
+    // VRAM
+    auto_vram: bool = false,
+    vram_budget: u64 = 0,
+    vram_ceiling: u64 = 22_000,
+    vram_max: u64 = 22 * 1024,
+    vram_policy: elastic_moe.Policy = .auto,
+
+    // KV Disk
+    kv_disk_dir: ?[]const u8 = null,
+    kv_disk_max_gib: u64 = 24,
+
+    // Audio
+    stt_model: ?[]const u8 = null,
+    stt_ttl_s: u64 = 120,
+    tts_dir: ?[]const u8 = null,
+    tts_mimi: ?[]const u8 = null,
+    tts_voices_dir: ?[]const u8 = null,
+    tts_voice: []const u8 = "amy",
+    tts_ttl_s: u64 = 120,
+    jev_model: ?[]const u8 = null,
+    jev_ttl_s: u64 = 120,
+
+    // Image Gen
+    image_dit: ?[]const u8 = null,
+    image_te: ?[]const u8 = null,
+    image_vae: ?[]const u8 = null,
+    image_tokenizer: ?[]const u8 = null,
+
+    /// Returns a `ServeConfig` populated with built-in defaults.
+    pub fn initDefaults(default_model_path: []const u8) ServeConfig {
+        return .{ .model = default_model_path };
+    }
+};
+
+/// Options controlling `loadFromArgs`.
+pub const LoadOptions = struct {
+    /// Fallback GGUF path when neither `--config` nor `--model` specifies one.
+    default_model_path: []const u8,
+    /// Value of `HOME` used for `~/` tilde expansion on all path fields.
+    home_dir: ?[]const u8 = null,
+    /// Print diagnostic messages to stderr on parse/CLI errors.
+    log_errors: bool = true,
+};
+
+/// Result of `loadFromArgs`, owning the arena that backs parsed strings and expanded paths.
+pub const LoadedConfig = struct {
+    config: ServeConfig,
+    /// Expanded path of the `--config` file if one was loaded.
+    config_path: ?[]const u8 = null,
+    /// Set when `--help` or `-h` was requested.
+    show_help: bool = false,
+    arena: std.heap.ArenaAllocator,
+
+    /// Frees all strings allocated during config parsing and tilde expansion.
+    pub fn deinit(self: *LoadedConfig) void {
+        self.arena.deinit();
+    }
+};
+
+/// Parses `--ple` mode names (`mmap`, `prefetch`, `direct`).
+pub fn parsePleMode(s: []const u8) ?weights.ple.Mode {
+    if (std.mem.eql(u8, s, "mmap")) return .mmap;
+    if (std.mem.eql(u8, s, "prefetch")) return .prefetch;
+    if (std.mem.eql(u8, s, "direct")) return .direct_uring;
+    return null;
+}
+
+/// Expands a leading `~` or `~/` using `home_dir`.
+///
+/// Leaves paths without a leading `~`, `~user/...` paths, and all paths when
+/// `home_dir` is null/empty unchanged.
+pub fn expandTilde(arena: std.mem.Allocator, path: []const u8, home_dir: ?[]const u8) error{OutOfMemory}![]const u8 {
+    const home = home_dir orelse return path;
+    if (home.len == 0 or path.len == 0 or path[0] != '~') return path;
+    if (path.len == 1) return try arena.dupe(u8, home);
+    if (path[1] != '/') return path;
+
+    const trimmed_home = std.mem.trimEnd(u8, home, "/");
+    return arena.print("{s}{s}", .{ trimmed_home, path[1..] });
+}
+
+fn expandOptionalTilde(arena: std.mem.Allocator, path: ?[]const u8, home_dir: ?[]const u8) error{OutOfMemory}!?[]const u8 {
+    const p = path orelse return null;
+    return try expandTilde(arena, p, home_dir);
+}
+
+/// Detects config format from the file extension (`.zon` / `.json`), falling
+/// back to inspecting the first non-whitespace token.
+pub fn detectFormat(path_hint: []const u8, bytes: []const u8) ?Format {
+    if (std.mem.endsWith(u8, path_hint, ".zon")) return .zon;
+    if (std.mem.endsWith(u8, path_hint, ".json")) return .json;
+
+    const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (trimmed[0] == '{') return .json;
+    if (trimmed[0] == '.' or (trimmed.len >= 2 and trimmed[0] == '/' and trimmed[1] == '/')) return .zon;
+    return null;
+}
+
+/// Parses a ZON config buffer into `FileConfig` (rejecting unknown fields).
+pub fn parseZon(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    path_hint: []const u8,
+    source: [:0]const u8,
+    log_errors: bool,
+) Error!FileConfig {
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    return std.zon.parse.fromSlice(FileConfig, .{
+        .gpa = gpa,
+        .arena = arena,
+        .source = source,
+        .diagnostics = &diagnostics,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => {
+            if (log_errors) {
+                std.debug.print("invalid ZON config '{s}':\n{f}\n", .{ path_hint, diagnostics.fmt(path_hint) });
+            }
+            return error.InvalidConfig;
+        },
+    };
+}
+
+/// Parses a JSON config buffer into `FileConfig` (rejecting unknown fields).
+pub fn parseJson(
+    arena: std.mem.Allocator,
+    path_hint: []const u8,
+    source: []const u8,
+    log_errors: bool,
+) Error!FileConfig {
+    return std.json.parseFromSliceLeaky(FileConfig, arena, source, .{
+        .ignore_unknown_fields = false,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (log_errors) {
+                std.debug.print("invalid JSON config '{s}' ({t})\n", .{ path_hint, err });
+            }
+            return error.InvalidConfig;
+        },
+    };
+}
+
+/// Parses either ZON or JSON config bytes according to `path_hint` or content.
+pub fn parseFileBytes(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    path_hint: []const u8,
+    bytes: []const u8,
+    log_errors: bool,
+) Error!FileConfig {
+    const fmt = detectFormat(path_hint, bytes) orelse {
+        if (log_errors) {
+            std.debug.print("unrecognized config format for '{s}' (expected .zon or .json)\n", .{path_hint});
+        }
+        return error.InvalidConfig;
+    };
+    return switch (fmt) {
+        .zon => blk: {
+            const z = try arena.dupeSentinel(u8, bytes, 0);
+            break :blk parseZon(gpa, arena, path_hint, z, log_errors);
+        },
+        .json => parseJson(arena, path_hint, bytes, log_errors),
+    };
+}
+
+/// Applies non-null fields from `file_cfg` onto `cfg`, expanding `~/` on paths.
+pub fn applyFileConfig(
+    arena: std.mem.Allocator,
+    cfg: *ServeConfig,
+    file_cfg: FileConfig,
+    home_dir: ?[]const u8,
+    log_errors: bool,
+) Error!void {
+    if (file_cfg.host) |v| cfg.host = v;
+    if (file_cfg.port) |v| cfg.port = v;
+    if (file_cfg.api_key) |v| cfg.api_key = v;
+    if (file_cfg.ui_dir) |v| cfg.ui_dir = try expandTilde(arena, v, home_dir);
+
+    if (file_cfg.model) |v| cfg.model = try expandTilde(arena, v, home_dir);
+    if (file_cfg.ple_path) |v| cfg.ple_path = try expandTilde(arena, v, home_dir);
+    if (file_cfg.model_name) |v| cfg.model_name = v;
+    if (file_cfg.ple) |v| {
+        cfg.ple = parsePleMode(v) orelse {
+            if (log_errors) std.debug.print("invalid config value for 'ple': {s}\n", .{v});
+            return error.InvalidPleMode;
+        };
+    }
+    if (file_cfg.reasoning_effort) |v| {
+        cfg.reasoning_effort = tokenizer.ReasoningEffort.parse(v) orelse {
+            if (log_errors) std.debug.print("invalid config value for 'reasoning_effort': {s}\n", .{v});
+            return error.InvalidReasoningEffort;
+        };
+    }
+    if (file_cfg.mtp) |v| cfg.mtp = v;
+    if (file_cfg.prefill_chunk) |v| cfg.prefill_chunk = v;
+
+    if (file_cfg.mmproj) |v| cfg.mmproj = try expandTilde(arena, v, home_dir);
+    if (file_cfg.no_vision) |v| cfg.no_vision = v;
+
+    if (file_cfg.auto_vram) |v| cfg.auto_vram = v;
+    if (file_cfg.vram_budget) |v| cfg.vram_budget = v;
+    if (file_cfg.vram_max) |v| cfg.vram_max = v;
+    if (file_cfg.vram_ceiling) |v| {
+        cfg.vram_ceiling = v;
+        if (file_cfg.vram_max == null and v > cfg.vram_max) {
+            cfg.vram_max = v;
+        }
+    }
+    if (file_cfg.vram_policy) |v| {
+        cfg.vram_policy = elastic_moe.Policy.parse(v) orelse {
+            if (log_errors) std.debug.print("invalid config value for 'vram_policy': {s}\n", .{v});
+            return error.InvalidVramPolicy;
+        };
+    }
+
+    if (file_cfg.kv_disk_dir) |v| cfg.kv_disk_dir = try expandTilde(arena, v, home_dir);
+    if (file_cfg.kv_disk_max_gib) |v| cfg.kv_disk_max_gib = v;
+
+    if (file_cfg.stt_model) |v| cfg.stt_model = try expandTilde(arena, v, home_dir);
+    if (file_cfg.stt_ttl_s) |v| cfg.stt_ttl_s = v;
+    if (file_cfg.tts_dir) |v| cfg.tts_dir = try expandTilde(arena, v, home_dir);
+    if (file_cfg.tts_mimi) |v| cfg.tts_mimi = try expandTilde(arena, v, home_dir);
+    if (file_cfg.tts_voices_dir) |v| cfg.tts_voices_dir = try expandTilde(arena, v, home_dir);
+    if (file_cfg.tts_voice) |v| cfg.tts_voice = v;
+    if (file_cfg.tts_ttl_s) |v| cfg.tts_ttl_s = v;
+    if (file_cfg.jev_model) |v| cfg.jev_model = try expandTilde(arena, v, home_dir);
+    if (file_cfg.jev_ttl_s) |v| cfg.jev_ttl_s = v;
+
+    if (file_cfg.image_dit) |v| cfg.image_dit = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image_te) |v| cfg.image_te = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image_vae) |v| cfg.image_vae = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image_tokenizer) |v| cfg.image_tokenizer = try expandTilde(arena, v, home_dir);
+}
+
+fn flagTakesValue(arg: []const u8) bool {
+    const value_flags = [_][]const u8{
+        "--config",
+        "--model",
+        "--ple-path",
+        "--model-name",
+        "--mmproj",
+        "--host",
+        "--port",
+        "--ple",
+        "--reasoning-effort",
+        "--vram-budget",
+        "--vram-policy",
+        "--prefill-chunk",
+        "--ui-dir",
+        "--api-key",
+        "--vram-ceiling",
+        "--vram-max",
+        "--kv-disk-dir",
+        "--kv-disk-max-gib",
+        "--stt-model",
+        "--stt-ttl-s",
+        "--tts-dir",
+        "--tts-mimi",
+        "--tts-voices-dir",
+        "--tts-voice",
+        "--tts-ttl-s",
+        "--jev-model",
+        "--jev-ttl-s",
+        "--image-dit",
+        "--image-te",
+        "--image-vae",
+        "--image-tokenizer",
+    };
+    for (value_flags) |f| {
+        if (std.mem.eql(u8, arg, f)) return true;
+    }
+    return false;
+}
+
+/// Applies explicit CLI arguments (starting at `args[1..]`) onto `cfg`,
+/// overriding values from defaults and `--config`.
+pub fn applyCliArgs(
+    arena: std.mem.Allocator,
+    cfg: *ServeConfig,
+    args: []const []const u8,
+    home_dir: ?[]const u8,
+    log_errors: bool,
+) Error!void {
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--config")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+        } else if (std.mem.startsWith(u8, arg, "--config=")) {
+            if (arg.len == "--config=".len) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.model = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--ple-path")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.ple_path = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--model-name")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.model_name = args[i];
+        } else if (std.mem.eql(u8, arg, "--mmproj")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.mmproj = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--no-vision")) {
+            cfg.no_vision = true;
+        } else if (std.mem.eql(u8, arg, "--vision")) {
+            cfg.no_vision = false;
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.host = args[i];
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.port = std.fmt.parseInt(u16, args[i], 10) catch return error.InvalidPort;
+        } else if (std.mem.eql(u8, arg, "--ple")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.ple = parsePleMode(args[i]) orelse return error.InvalidPleMode;
+        } else if (std.mem.eql(u8, arg, "--reasoning-effort")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.reasoning_effort = tokenizer.ReasoningEffort.parse(args[i]) orelse return error.InvalidReasoningEffort;
+        } else if (std.mem.eql(u8, arg, "--no-mtp")) {
+            cfg.mtp = false;
+        } else if (std.mem.eql(u8, arg, "--mtp")) {
+            cfg.mtp = true;
+        } else if (std.mem.eql(u8, arg, "--auto-vram")) {
+            cfg.auto_vram = true;
+        } else if (std.mem.eql(u8, arg, "--no-auto-vram")) {
+            cfg.auto_vram = false;
+        } else if (std.mem.eql(u8, arg, "--vram-budget")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.vram_budget = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--vram-policy")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.vram_policy = elastic_moe.Policy.parse(args[i]) orelse return error.InvalidVramPolicy;
+        } else if (std.mem.eql(u8, arg, "--prefill-chunk")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.prefill_chunk = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--ui-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.ui_dir = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--api-key")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.api_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--vram-ceiling")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.vram_ceiling = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+            if (cfg.vram_ceiling > cfg.vram_max) cfg.vram_max = cfg.vram_ceiling;
+        } else if (std.mem.eql(u8, arg, "--vram-max")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.vram_max = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--kv-disk-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.kv_disk_dir = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--kv-disk-max-gib")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.kv_disk_max_gib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--stt-model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.stt_model = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--stt-ttl-s")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.stt_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--tts-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.tts_dir = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--tts-mimi")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.tts_mimi = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--tts-voices-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.tts_voices_dir = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--tts-voice")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.tts_voice = args[i];
+        } else if (std.mem.eql(u8, arg, "--tts-ttl-s")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.tts_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--jev-model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.jev_model = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--jev-ttl-s")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.jev_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--image-dit")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image_dit = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image-te")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image_te = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image-vae")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image_vae = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image-tokenizer")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image_tokenizer = try expandTilde(arena, args[i], home_dir);
+        } else {
+            if (log_errors) {
+                std.debug.print("unknown argument: {s}\n", .{arg});
+                printUsage();
+            }
+            return error.InvalidArguments;
+        }
+    }
+}
+
+/// Loads `neutrino-serve` configuration from `args` (argv slice including argv[0]).
+///
+/// Precedence is always `defaults < --config <file> < explicit CLI flags`,
+/// regardless of where `--config` appears on the command line.
+pub fn loadFromArgs(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    opts: LoadOptions,
+) Error!LoadedConfig {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Pass 1: locate `--help`/`-h` and `--config <path>` before applying overrides.
+    var raw_config_path: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return .{
+                .config = ServeConfig.initDefaults(opts.default_model_path),
+                .show_help = true,
+                .arena = arena,
+            };
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            raw_config_path = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--config=")) {
+            const val = arg["--config=".len..];
+            if (val.len == 0) return error.InvalidArguments;
+            raw_config_path = val;
+        } else if (flagTakesValue(arg)) {
+            i += 1;
+        }
+    }
+
+    var cfg = ServeConfig.initDefaults(opts.default_model_path);
+    const expanded_config_path = try expandOptionalTilde(alloc, raw_config_path, opts.home_dir);
+
+    if (expanded_config_path) |cfg_path| {
+        const raw = std.Io.Dir.cwd().readFileAllocOptions(
+            io,
+            cfg_path,
+            alloc,
+            .limited(256 * 1024),
+            .of(u8),
+            0,
+        ) catch |err| {
+            if (opts.log_errors) {
+                std.debug.print("failed to read config '{s}' ({t})\n", .{ cfg_path, err });
+            }
+            return error.ConfigReadFailed;
+        };
+        const file_cfg = try parseFileBytes(gpa, alloc, cfg_path, raw, opts.log_errors);
+        try applyFileConfig(alloc, &cfg, file_cfg, opts.home_dir, opts.log_errors);
+    }
+
+    // Pass 2: explicit CLI flags always override config file values.
+    try applyCliArgs(alloc, &cfg, args, opts.home_dir, opts.log_errors);
+
+    return .{
+        .config = cfg,
+        .config_path = expanded_config_path,
+        .show_help = false,
+        .arena = arena,
+    };
+}
+
+/// Prints the `neutrino-serve` CLI usage help to stderr.
+pub fn printUsage() void {
+    std.debug.print(
+        \\usage: neutrino-serve [options]
+        \\  --config <path>             Load options from a .zon or .json config file (CLI flags override)
+        \\  --model <path>              GGUF shard 1 or single-file path (default: Qwen4-35B-A3B-UD-IQ4_XS)
+        \\  --ple-path <path>           Explicit GGUF path for per_layer_token_embd.weight (auto-detected if omitted)
+        \\  --model-name <id>           Advertised model ID for /v1/models & responses (default: GGUF general.name)
+        \\  --mmproj <path>             Multimodal vision projector GGUF (auto-detected if present; 0 MiB VRAM at rest)
+        \\  --no-vision / --vision      Disable or re-enable multimodal vision auto-detection
+        \\  --host <ip>                 Bind address (default: 127.0.0.1)
+        \\  --port <port>               Bind port (default: 8081)
+        \\  --ple <mmap|prefetch|direct> Host PLE shard 2 backend (default: mmap)
+        \\  --reasoning-effort <off|low|high|xhigh> Default chat reasoning effort (default: high)
+        \\  --no-mtp / --mtp            Disable or re-enable native MTP speculative decoding
+        \\  --prefill-chunk <tokens>    Max tokens per interleaved prefill chunk (default: full prefill-rows)
+        \\  --auto-vram / --no-auto-vram Enable or disable proactive elastic VRAM Auto-Guard (-Delastic-vram=true)
+        \\  --vram-budget <MiB>         Initial elastic MoE VRAM budget in MiB (default: full 16640)
+        \\  --vram-policy <policy>      Elastic cache policy: auto|wtinylfu|decay_lfu|lru|pinned
+        \\  --ui-dir <dir>              Serve ui.html and metrics.html directly from disk (live reload)
+        \\  --api-key <token>           Require Authorization: Bearer <token> on all /v1/* endpoints
+        \\  --vram-ceiling <MiB>        Initial Auto-VRAM card ceiling in MiB (default: 22000; auto-raises --vram-max)
+        \\  --vram-max <MiB>            Hard cap on card VRAM ceiling writable via /v1/vram/budget (default: 22528)
+        \\  --kv-disk-dir <dir>         Enable L3 Merkle CoW NVMe cold store in <dir> (persists KV across restarts)
+        \\  --kv-disk-max-gib <GiB>     Max L3 disk cache size in GiB when --kv-disk-dir is set (default: 24)
+        \\  --stt-model <path>          Cohere Transcribe 2.0 Nano GGUF for /v1/audio/transcriptions (-Denable-stt=true)
+        \\  --stt-ttl-s <sec>           Idle VRAM residency TTL for STT before evicting to pinned RAM (default: 120)
+        \\  --tts-dir <dir>             VoXtream3 snapshot directory for /v1/audio/speech (-Denable-tts=true)
+        \\  --tts-mimi <path>           Kyutai Mimi safetensors path (required when --tts-dir is set)
+        \\  --tts-voices-dir <dir>      Directory of cached <voice>.vxp speaker prompt files
+        \\  --tts-voice <name>          Default speaker voice name (default: amy)
+        \\  --tts-ttl-s <sec>           Idle VRAM residency TTL for TTS before evicting to pinned RAM (default: 120)
+        \\  --jev-model <path>          Qwen-Audio-3.1-Jev-Tiny GGUF for /v1/audio/decide & mood=true (0 MiB VRAM at rest)
+        \\  --jev-ttl-s <sec>           Idle VRAM residency TTL for Jev before evicting to pinned RAM (default: 120)
+        \\  --image-dit <path>          DiT int8_convrot safetensors (auto-detects Qwen-Image-2.1 or Ideogram 4.6; 0 MiB VRAM at rest)
+        \\  --image-te <path>           Shared Qwen3-VL 8B int8_convrot text encoder safetensors (required with --image-dit)
+        \\  --image-vae <path>          Matching VAE safetensors (Qwen-Image-2.1 RGBA VAE or Flux.2 VAE; required with --image-dit)
+        \\  --image-tokenizer <dir>     HuggingFace Qwen2.5 tokenizer dir with vocab.json + merges.txt (required with --image-dit)
+        \\
+    , .{});
+}
+
+test "expandTilde handles home, tilde-slash, other users, and absolute paths" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    try std.testing.expectEqualStrings(
+        "/home/alice/models/qwen4.gguf",
+        try expandTilde(alloc, "~/models/qwen4.gguf", "/home/alice"),
+    );
+    try std.testing.expectEqualStrings(
+        "/home/alice/models/qwen4.gguf",
+        try expandTilde(alloc, "~/models/qwen4.gguf", "/home/alice/"),
+    );
+    try std.testing.expectEqualStrings(
+        "/home/alice",
+        try expandTilde(alloc, "~", "/home/alice"),
+    );
+    try std.testing.expectEqualStrings(
+        "~bob/models",
+        try expandTilde(alloc, "~bob/models", "/home/alice"),
+    );
+    try std.testing.expectEqualStrings(
+        "/abs/path.gguf",
+        try expandTilde(alloc, "/abs/path.gguf", "/home/alice"),
+    );
+    try std.testing.expectEqualStrings(
+        "~/unchanged",
+        try expandTilde(alloc, "~/unchanged", null),
+    );
+}
+
+test "parseZon parses all fields and expands tilde on path fields" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const zon_src =
+        \\.{
+        \\    .host = "0.0.0.0",
+        \\    .port = 9090,
+        \\    .api_key = "secret-token",
+        \\    .ui_dir = "~/ui",
+        \\    .model = "~/models/qwen4.gguf",
+        \\    .ple_path = "~/models/ple.gguf",
+        \\    .model_name = "qwen4-local",
+        \\    .ple = "direct",
+        \\    .reasoning_effort = "low",
+        \\    .mtp = false,
+        \\    .prefill_chunk = 512,
+        \\    .mmproj = "~/models/mmproj.gguf",
+        \\    .no_vision = true,
+        \\    .auto_vram = true,
+        \\    .vram_budget = 13312,
+        \\    .vram_ceiling = 23200,
+        \\    .vram_policy = "wtinylfu",
+        \\    .kv_disk_dir = "~/.cache/kv",
+        \\    .kv_disk_max_gib = 48,
+        \\    .stt_model = "~/.local/share/neutrino/models/stt.gguf",
+        \\    .stt_ttl_s = 60,
+        \\    .tts_dir = "~/tts/voxtream3",
+        \\    .tts_mimi = "~/tts/mimi.safetensors",
+        \\    .tts_voices_dir = "~/voices",
+        \\    .tts_voice = "larafale",
+        \\    .tts_ttl_s = 90,
+        \\    .jev_model = "~/jev.gguf",
+        \\    .jev_ttl_s = 45,
+        \\    .image_dit = "~/img/dit.safetensors",
+        \\    .image_te = "~/img/te.safetensors",
+        \\    .image_vae = "~/img/vae.safetensors",
+        \\    .image_tokenizer = "~/img/tok",
+        \\}
+    ;
+
+    const file_cfg = try parseFileBytes(gpa, alloc, "voice.zon", zon_src, false);
+    var cfg = ServeConfig.initDefaults("/default/model.gguf");
+    try applyFileConfig(alloc, &cfg, file_cfg, "/home/vsidot", false);
+
+    try std.testing.expectEqualStrings("0.0.0.0", cfg.host);
+    try std.testing.expectEqual(@as(u16, 9090), cfg.port);
+    try std.testing.expectEqualStrings("secret-token", cfg.api_key.?);
+    try std.testing.expectEqualStrings("/home/vsidot/ui", cfg.ui_dir.?);
+    try std.testing.expectEqualStrings("/home/vsidot/models/qwen4.gguf", cfg.model);
+    try std.testing.expectEqualStrings("/home/vsidot/models/ple.gguf", cfg.ple_path.?);
+    try std.testing.expectEqualStrings("qwen4-local", cfg.model_name.?);
+    try std.testing.expectEqual(weights.ple.Mode.direct_uring, cfg.ple);
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.low, cfg.reasoning_effort);
+    try std.testing.expect(!cfg.mtp);
+    try std.testing.expectEqual(@as(u32, 512), cfg.prefill_chunk);
+    try std.testing.expectEqualStrings("/home/vsidot/models/mmproj.gguf", cfg.mmproj.?);
+    try std.testing.expect(cfg.no_vision);
+    try std.testing.expect(cfg.auto_vram);
+    try std.testing.expectEqual(@as(u64, 13312), cfg.vram_budget);
+    try std.testing.expectEqual(@as(u64, 23200), cfg.vram_ceiling);
+    // Omitted vram_max auto-raises to vram_ceiling when ceiling > default 22528.
+    try std.testing.expectEqual(@as(u64, 23200), cfg.vram_max);
+    try std.testing.expectEqual(elastic_moe.Policy.wtinylfu, cfg.vram_policy);
+    try std.testing.expectEqualStrings("/home/vsidot/.cache/kv", cfg.kv_disk_dir.?);
+    try std.testing.expectEqual(@as(u64, 48), cfg.kv_disk_max_gib);
+    try std.testing.expectEqualStrings("/home/vsidot/.local/share/neutrino/models/stt.gguf", cfg.stt_model.?);
+    try std.testing.expectEqual(@as(u64, 60), cfg.stt_ttl_s);
+    try std.testing.expectEqualStrings("/home/vsidot/tts/voxtream3", cfg.tts_dir.?);
+    try std.testing.expectEqualStrings("/home/vsidot/tts/mimi.safetensors", cfg.tts_mimi.?);
+    try std.testing.expectEqualStrings("/home/vsidot/voices", cfg.tts_voices_dir.?);
+    try std.testing.expectEqualStrings("larafale", cfg.tts_voice);
+    try std.testing.expectEqual(@as(u64, 90), cfg.tts_ttl_s);
+    try std.testing.expectEqualStrings("/home/vsidot/jev.gguf", cfg.jev_model.?);
+    try std.testing.expectEqual(@as(u64, 45), cfg.jev_ttl_s);
+    try std.testing.expectEqualStrings("/home/vsidot/img/dit.safetensors", cfg.image_dit.?);
+    try std.testing.expectEqualStrings("/home/vsidot/img/te.safetensors", cfg.image_te.?);
+    try std.testing.expectEqualStrings("/home/vsidot/img/vae.safetensors", cfg.image_vae.?);
+    try std.testing.expectEqualStrings("/home/vsidot/img/tok", cfg.image_tokenizer.?);
+}
+
+test "parseJson parses subset and preserves built-in defaults" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const json_src =
+        \\{
+        \\  "port": 8089,
+        \\  "model": "~/models/swift.gguf",
+        \\  "auto_vram": true,
+        \\  "vram_budget": 13312,
+        \\  "vram_ceiling": 23200,
+        \\  "vram_max": 23552,
+        \\  "tts_voice": "larafale"
+        \\}
+    ;
+
+    const file_cfg = try parseFileBytes(gpa, alloc, "serve.json", json_src, false);
+    var cfg = ServeConfig.initDefaults("/default/model.gguf");
+    try applyFileConfig(alloc, &cfg, file_cfg, "/home/tester", false);
+
+    try std.testing.expectEqualStrings("127.0.0.1", cfg.host);
+    try std.testing.expectEqual(@as(u16, 8089), cfg.port);
+    try std.testing.expectEqualStrings("/home/tester/models/swift.gguf", cfg.model);
+    try std.testing.expect(cfg.auto_vram);
+    try std.testing.expectEqual(@as(u64, 13312), cfg.vram_budget);
+    try std.testing.expectEqual(@as(u64, 23200), cfg.vram_ceiling);
+    try std.testing.expectEqual(@as(u64, 23552), cfg.vram_max);
+    try std.testing.expectEqualStrings("larafale", cfg.tts_voice);
+    try std.testing.expect(cfg.mtp);
+}
+
+test "unknown fields are rejected in both ZON and JSON" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    try std.testing.expectError(
+        error.InvalidConfig,
+        parseFileBytes(gpa, alloc, "bad.zon", ".{ .port = 8081, .not_a_real_option = true }", false),
+    );
+    try std.testing.expectError(
+        error.InvalidConfig,
+        parseFileBytes(gpa, alloc, "bad.json", "{\"port\": 8081, \"not_a_real_option\": true}", false),
+    );
+}
+
+test "invalid enum values in config are rejected" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var cfg = ServeConfig.initDefaults("/default.gguf");
+    const bad_ple = try parseFileBytes(gpa, alloc, "p.zon", ".{ .ple = \"bogus\" }", false);
+    try std.testing.expectError(error.InvalidPleMode, applyFileConfig(alloc, &cfg, bad_ple, null, false));
+
+    const bad_eff = try parseFileBytes(gpa, alloc, "e.json", "{\"reasoning_effort\": \"turbo\"}", false);
+    try std.testing.expectError(error.InvalidReasoningEffort, applyFileConfig(alloc, &cfg, bad_eff, null, false));
+
+    const bad_pol = try parseFileBytes(gpa, alloc, "v.zon", ".{ .vram_policy = \"random\" }", false);
+    try std.testing.expectError(error.InvalidVramPolicy, applyFileConfig(alloc, &cfg, bad_pol, null, false));
+}
+
+test "CLI override precedence beats config file regardless of argument order" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const zon_content =
+        \\.{
+        \\    .port = 8081,
+        \\    .host = "127.0.0.1",
+        \\    .model = "~/models/from-config.gguf",
+        \\    .auto_vram = true,
+        \\    .vram_budget = 13312,
+        \\    .vram_ceiling = 23200,
+        \\    .mtp = false,
+        \\    .tts_voice = "larafale",
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "voice.zon", .data = zon_content });
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, "voice.zon", gpa);
+    defer gpa.free(dir_path);
+
+    // Case 1: CLI flags AFTER --config
+    {
+        const args = [_][]const u8{
+            "neutrino-serve",
+            "--config",
+            dir_path,
+            "--port",
+            "8082",
+            "--mtp",
+            "--tts-voice",
+            "amy",
+        };
+        var loaded = try loadFromArgs(gpa, io, &args, .{
+            .default_model_path = "/default.gguf",
+            .home_dir = "/home/tester",
+            .log_errors = false,
+        });
+        defer loaded.deinit();
+
+        try std.testing.expect(!loaded.show_help);
+        try std.testing.expectEqual(@as(u16, 8082), loaded.config.port);
+        try std.testing.expectEqualStrings("/home/tester/models/from-config.gguf", loaded.config.model);
+        try std.testing.expect(loaded.config.auto_vram);
+        try std.testing.expectEqual(@as(u64, 13312), loaded.config.vram_budget);
+        try std.testing.expectEqual(@as(u64, 23200), loaded.config.vram_ceiling);
+        try std.testing.expectEqual(@as(u64, 23200), loaded.config.vram_max);
+        try std.testing.expect(loaded.config.mtp);
+        try std.testing.expectEqualStrings("amy", loaded.config.tts_voice);
+    }
+
+    // Case 2: CLI flags BEFORE --config=... still win over file values
+    {
+        const eq_arg = try gpa.print("--config={s}", .{dir_path});
+        defer gpa.free(eq_arg);
+
+        const args = [_][]const u8{
+            "neutrino-serve",
+            "--port",
+            "8099",
+            "--no-auto-vram",
+            "--model",
+            "~/models/from-cli.gguf",
+            eq_arg,
+        };
+        var loaded = try loadFromArgs(gpa, io, &args, .{
+            .default_model_path = "/default.gguf",
+            .home_dir = "/home/tester",
+            .log_errors = false,
+        });
+        defer loaded.deinit();
+
+        try std.testing.expectEqual(@as(u16, 8099), loaded.config.port);
+        try std.testing.expect(!loaded.config.auto_vram);
+        try std.testing.expectEqualStrings("/home/tester/models/from-cli.gguf", loaded.config.model);
+        try std.testing.expectEqualStrings("larafale", loaded.config.tts_voice);
+    }
+
+    // Case 3: JSON config file loaded via --config
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "voice.json",
+            .data = "{\"port\": 8085, \"tts_voice\": \"gaspard\", \"stt_model\": \"~/stt.gguf\"}",
+        });
+        const json_path = try tmp.dir.realPathFileAlloc(io, "voice.json", gpa);
+        defer gpa.free(json_path);
+
+        const args = [_][]const u8{ "neutrino-serve", "--config", json_path, "--port", "8086" };
+        var loaded = try loadFromArgs(gpa, io, &args, .{
+            .default_model_path = "/default.gguf",
+            .home_dir = "/home/tester",
+            .log_errors = false,
+        });
+        defer loaded.deinit();
+
+        try std.testing.expectEqual(@as(u16, 8086), loaded.config.port);
+        try std.testing.expectEqualStrings("gaspard", loaded.config.tts_voice);
+        try std.testing.expectEqualStrings("/home/tester/stt.gguf", loaded.config.stt_model.?);
+    }
+
+    // Case 4: --help short-circuits without requiring config file read
+    {
+        const args = [_][]const u8{ "neutrino-serve", "--config", "/does/not/exist.zon", "--help" };
+        var loaded = try loadFromArgs(gpa, io, &args, .{
+            .default_model_path = "/default.gguf",
+            .log_errors = false,
+        });
+        defer loaded.deinit();
+        try std.testing.expect(loaded.show_help);
+    }
+
+    // Case 5: missing config file returns ConfigReadFailed
+    {
+        const args = [_][]const u8{ "neutrino-serve", "--config", "/nonexistent/neutrino_missing.zon" };
+        try std.testing.expectError(
+            error.ConfigReadFailed,
+            loadFromArgs(gpa, io, &args, .{
+                .default_model_path = "/default.gguf",
+                .log_errors = false,
+            }),
+        );
+    }
+}
+
+test "configs/serve.example.zon parses cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const args = [_][]const u8{ "neutrino-serve", "--config", "configs/serve.example.zon" };
+    var loaded = try loadFromArgs(gpa, io, &args, .{
+        .default_model_path = "/default.gguf",
+        .home_dir = "/home/example",
+        .log_errors = false,
+    });
+    defer loaded.deinit();
+
+    try std.testing.expectEqual(@as(u16, 8081), loaded.config.port);
+    try std.testing.expect(loaded.config.auto_vram);
+    try std.testing.expectEqual(@as(u64, 13312), loaded.config.vram_budget);
+    try std.testing.expectEqual(@as(u64, 22000), loaded.config.vram_ceiling);
+    try std.testing.expectEqualStrings(
+        "/home/example/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        loaded.config.model,
+    );
+}

@@ -1,0 +1,56 @@
+// Example configuration file for `neutrino-serve --config <path>`.
+//
+// Both `.zon` (Zig Object Notation) and `.json` formats are supported.
+// Every field is optional; omitted fields keep their built-in defaults.
+// Explicit CLI flags always override values set in this file, e.g.:
+//   neutrino-serve --config configs/serve.example.zon --port 8082
+//
+// All path fields expand a leading `~/` using `$HOME`.
+.{
+    // --- Server ---
+    .host = "127.0.0.1",
+    .port = 8081,
+    // .api_key = "your-secret-bearer-token",
+    // .ui_dir = "src/serve",
+
+    // --- LLM ---
+    .model = "~/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    // .ple_path = "~/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+    // .model_name = "qwen4-35b-a3b",
+    .ple = "mmap", // "mmap" | "prefetch" | "direct"
+    .reasoning_effort = "high", // "off" | "low" | "high" | "xhigh"
+    .mtp = true,
+    .prefill_chunk = 0, // 0 = full compiled prefill_rows
+
+    // --- Vision (0 MiB VRAM at rest) ---
+    // .mmproj = "~/.local/share/llamacpp-models/Qwen4-35B-A3B-mmproj-BF16.gguf",
+    .no_vision = false,
+
+    // --- Elastic VRAM (-Delastic-vram=true) ---
+    .auto_vram = true,
+    .vram_budget = 13312, // initial MoE VRAM budget in MiB (0 = full)
+    .vram_ceiling = 22000, // initial Auto-VRAM card ceiling in MiB (auto-raises vram_max)
+    // .vram_max = 22528, // hard cap for /v1/vram/budget in MiB
+    .vram_policy = "auto", // "auto" | "wtinylfu" | "decay_lfu" | "lru" | "pinned"
+
+    // --- L3 KV Disk Cold Store ---
+    // .kv_disk_dir = "~/.cache/neutrino-kv",
+    .kv_disk_max_gib = 24,
+
+    // --- Audio (STT / TTS / Jev, 0 MiB VRAM at rest) ---
+    // .stt_model = "~/.local/share/neutrino/models/cohere-transcribe-2-nano-q4_k.gguf",
+    .stt_ttl_s = 120,
+    // .tts_dir = "~/.cache/huggingface/hub/models--herimor--voxtream3/snapshots/<rev>",
+    // .tts_mimi = "~/.cache/huggingface/hub/models--kyutai--moshiko-pytorch-bf16/snapshots/<rev>/tokenizer-e351c8d8-checkpoint125.safetensors",
+    // .tts_voices_dir = "~/.local/share/neutrino/voices",
+    .tts_voice = "amy",
+    .tts_ttl_s = 120,
+    // .jev_model = "~/.local/share/neutrino/models/qwen-audio-3.1-jev-tiny-q8_0.gguf",
+    .jev_ttl_s = 120,
+
+    // --- Ephemeral Image Generation (0 MiB VRAM at rest) ---
+    // .image_dit = "~/models/image/dit_int8.safetensors",
+    // .image_te = "~/models/image/qwen3_vl_8b_int8.safetensors",
+    // .image_vae = "~/models/image/vae.safetensors",
+    // .image_tokenizer = "~/models/image/tokenizer",
+}

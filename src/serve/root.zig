@@ -1,6 +1,8 @@
 //! Serving layer for neutrino: token sampling, stateful Qwen4+MTP inference
 //! sessions, and the OpenAI-compatible HTTP/SSE server.
 
+/// Configuration loader (`--config <path>` ZON/JSON + CLI overrides, `#81`).
+pub const config = @import("config.zig");
 /// Comptime serving specifications decoupling `src/serve/` from concrete models (`#30`).
 pub const spec = @import("spec.zig");
 /// Shared serving primitives (options/stats, `StopMatcher`, `PleSource`, `NgramIndex`, weight arena loader).
@@ -39,6 +41,7 @@ pub const hub = @import("hub.zig");
 pub const http = @import("http.zig");
 
 test {
+    _ = config;
     _ = common;
     _ = sampler;
     _ = prefix_cache;

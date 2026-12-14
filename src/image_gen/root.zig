@@ -12,6 +12,11 @@
 const std = @import("std");
 const cuda = @import("cuda");
 
+/// Ephemeral `Qwen-Image-2.1` RGB/RGBA 2D VAE (decoder + encoder, `0 MiB` at rest).
+pub const vae = @import("vae.zig");
+/// See `vae.QwenImage21Vae`.
+pub const QwenImage21Vae = vae.QwenImage21Vae;
+
 const DevicePtr = cuda.DevicePtr;
 
 /// ConvRot orthogonal rotation group size (`256 = 4^4`).
@@ -27,6 +32,12 @@ pub const KernelFns = struct {
     fa_quant_k_128: cuda.Function,
     fa_quant_v_128: cuda.Function,
     fa_int8_imma_128: cuda.Function,
+    vae_rms_norm_silu: cuda.Function,
+    vae_conv2d_hmma: cuda.Function,
+    vae_upsample_2x: cuda.Function,
+    vae_dup_up_add: cuda.Function,
+    vae_avg_down_add: cuda.Function,
+    vae_mid_attn: cuda.Function,
 
     /// Load compiled `image_gen` NVPTX/CUBIN module (0 MiB weight VRAM).
     pub fn load(kernel_image: [:0]const u8) cuda.Error!KernelFns {
@@ -42,6 +53,12 @@ pub const KernelFns = struct {
             .fa_quant_k_128 = try module.function("flashAttnQuantK128"),
             .fa_quant_v_128 = try module.function("flashAttnQuantV128"),
             .fa_int8_imma_128 = try module.function("flashAttnInt8Imma128"),
+            .vae_rms_norm_silu = try module.function("vaeRmsNormSilu"),
+            .vae_conv2d_hmma = try module.function("vaeConv2dHmma"),
+            .vae_upsample_2x = try module.function("vaeUpsample2xNearest"),
+            .vae_dup_up_add = try module.function("vaeDupUpShortcutAdd"),
+            .vae_avg_down_add = try module.function("vaeAvgDownShortcutAdd"),
+            .vae_mid_attn = try module.function("vaeMidAttn1Head"),
         };
     }
 

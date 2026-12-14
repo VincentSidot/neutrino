@@ -9,6 +9,8 @@ pub const profile_zon = @import("profile_zon.zig");
 pub const arena = @import("arena.zig");
 /// Host-resident Per-Layer N-Gram Embedding (PLE / Engram) table and hash.
 pub const ple = @import("ple.zig");
+/// Zero-dependency Safetensors header parser and byte-range reader.
+pub const safetensors = @import("safetensors.zig");
 
 /// See `gguf.Header`.
 pub const Header = gguf.Header;
@@ -22,5 +24,6 @@ test {
     _ = profile_zon;
     _ = arena;
     _ = ple;
+    _ = safetensors;
     _ = @import("gguf_test.zig");
 }

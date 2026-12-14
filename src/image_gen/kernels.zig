@@ -837,3 +837,420 @@ export fn flashAttnInt8Imma128(
         }
     }
 }
+
+// ============================================================================
+// 4. Generic 2D VAE Kernels (`Qwen-Image-2.1` RGBA WanVAE & `flux2-vae`)
+// ============================================================================
+
+inline fn f32x2ToBf16x2(lo: f32, hi: f32) u32 {
+    return asm volatile ("cvt.rn.bf16x2.f32 %[out], %[hi], %[lo];"
+        : [out] "=r" (-> u32),
+        : [hi] "f" (hi),
+          [lo] "f" (lo),
+    );
+}
+
+inline fn hmma16816Bf16Acc(acc: *[4]f32, a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32) void {
+    var d0 = acc[0];
+    var d1 = acc[1];
+    var d2 = acc[2];
+    var d3 = acc[3];
+    asm volatile ("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 " ++
+            "{%[d0], %[d1], %[d2], %[d3]}, " ++
+            "{%[a0], %[a1], %[a2], %[a3]}, " ++
+            "{%[b0], %[b1]}, " ++
+            "{%[c0], %[c1], %[c2], %[c3]};"
+        : [d0] "=f" (d0),
+          [d1] "=f" (d1),
+          [d2] "=f" (d2),
+          [d3] "=f" (d3),
+        : [a0] "r" (a0),
+          [a1] "r" (a1),
+          [a2] "r" (a2),
+          [a3] "r" (a3),
+          [b0] "r" (b0),
+          [b1] "r" (b1),
+          [c0] "f" (d0),
+          [c1] "f" (d1),
+          [c2] "f" (d2),
+          [c3] "f" (d3),
+    );
+    acc[0] = d0;
+    acc[1] = d1;
+    acc[2] = d2;
+    acc[3] = d3;
+}
+
+inline fn warpSumF32(val: f32) f32 {
+    var acc = val;
+    comptime var step: u32 = 1;
+    inline while (step < 32) : (step *= 2) {
+        acc += shflBflyF32(acc, step);
+    }
+    return acc;
+}
+
+var vae_norm_smem: [4]f32 addrspace(.shared) = undefined;
+
+/// Channel-wise `RMS_norm` (`F.normalize(x, dim=-1) * sqrt(C) * gamma`) + optional SiLU.
+/// `x`, `out`: `[n_pix, c_dim]` f32 (`NHWC`); `gamma`: `[c_dim]` f32.
+/// Grid: (n_pix, 1, 1), Block: (128, 1, 1).
+export fn vaeRmsNormSilu(
+    x: [*]const f32,
+    gamma: [*]const f32,
+    out: [*]f32,
+    c_dim: u32,
+    do_silu: u32,
+) callconv(.kernel) void {
+    const pix: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const src = x + @as(usize, pix) * c_dim;
+    const dst = out + @as(usize, pix) * c_dim;
+
+    var ss: f32 = 0.0;
+    var c: u32 = tid;
+    while (c < c_dim) : (c += 128) {
+        const v = src[c];
+        ss = @mulAdd(f32, v, v, ss);
+    }
+    const wsum = warpSumF32(ss);
+    if (lane == 0) vae_norm_smem[warp] = wsum;
+    barSync();
+
+    const total_ss = (vae_norm_smem[0] + vae_norm_smem[1]) + (vae_norm_smem[2] + vae_norm_smem[3]);
+    const scale: f32 = @sqrt(@as(f32, @floatFromInt(c_dim))) / @max(@sqrt(total_ss), 1e-12);
+
+    c = tid;
+    while (c < c_dim) : (c += 128) {
+        var y = src[c] * scale * gamma[c];
+        if (do_silu != 0) {
+            y = y / (1.0 + fastExp(-y));
+        }
+        dst[c] = y;
+    }
+}
+
+/// Implicit-GEMM BF16 Tensor Core `Conv2d` (`HMMA.16816`, `k = 1` or `3`, `stride = 1` or `2`).
+/// - `x`: `[h_in, w_in, c_in]` f32 (`NHWC`)
+/// - `w`: `[c_out, k_size * k_size, c_in_pad / 2]` u32 (packed `bf16x2`, `c_in_pad = alignUp(c_in, 16)`)
+/// - `bias`: `[c_out]` f32
+/// - `residual`: `[h_out * w_out, c_out]` f32 (used when `add_res != 0`)
+/// - `out`: `[h_out * w_out, c_out]` f32 (`NHWC`)
+/// Grid: (ceil(c_out / 64), ceil((h_out * w_out) / 64), 1), Block: (128, 1, 1).
+const vae_bm: u32 = 64;
+const vae_bn: u32 = 64;
+const vae_stride_u32: u32 = 12; // 8 u32 (16 bf16) + 4 pad -> 0 bank conflicts
+
+var vae_sa: [vae_bm * vae_stride_u32]u32 addrspace(.shared) = undefined;
+var vae_sb: [vae_bn * vae_stride_u32]u32 addrspace(.shared) = undefined;
+
+export fn vaeConv2dHmma(
+    x: [*]const f32,
+    w: [*]const u32,
+    bias: [*]const f32,
+    residual: [*]const f32,
+    out: [*]f32,
+    h_in: u32,
+    w_in: u32,
+    c_in: u32,
+    h_out: u32,
+    w_out: u32,
+    c_out: u32,
+    k_size: u32,
+    stride: u32,
+    add_res: u32,
+) callconv(.kernel) void {
+    const cta_n: u32 = @workGroupId(0) * vae_bn;
+    const cta_m: u32 = @workGroupId(1) * vae_bm;
+    const tid: u32 = @workItemId(0); // 0..127
+    const warp: u32 = tid >> 5; // 0..3
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp >> 1) * 32;
+    const warp_n: u32 = (warp & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const n_out_pix: u32 = h_out * w_out;
+    const n_taps: u32 = k_size * k_size;
+    const c_in_pad: u32 = (c_in + 15) & ~@as(u32, 15);
+    const c_in_u32: u32 = c_in_pad >> 1;
+    const pad: i32 = if (k_size == 3 and stride == 1) 1 else 0;
+    const hi_i: i32 = @intCast(h_in);
+    const wi_i: i32 = @intCast(w_in);
+
+    var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
+
+    var tap: u32 = 0;
+    while (tap < n_taps) : (tap += 1) {
+        const ky: i32 = @intCast(tap / k_size);
+        const kx: i32 = @intCast(tap % k_size);
+
+        var ku: u32 = 0;
+        while (ku < c_in_u32) : (ku += 8) {
+            // Load sA[64][8 u32] and sB[64][8 u32]: 512 u32 / 128 threads = 4 u32/thread.
+            var idx: u32 = tid;
+            while (idx < vae_bm * 8) : (idx += 128) {
+                const r = idx >> 3; // 0..63
+                const cu = idx & 7; // 0..7
+
+                const opix = cta_m + r;
+                var packed_a: u32 = 0;
+                if (opix < n_out_pix) {
+                    const oy: i32 = @intCast(opix / w_out);
+                    const ox: i32 = @intCast(opix % w_out);
+                    const iy: i32 = oy * @as(i32, @intCast(stride)) + ky - pad;
+                    const ix: i32 = ox * @as(i32, @intCast(stride)) + kx - pad;
+                    if (iy >= 0 and iy < hi_i and ix >= 0 and ix < wi_i) {
+                        const kc0: u32 = (ku + cu) * 2;
+                        const kc1: u32 = kc0 + 1;
+                        const base: usize = (@as(usize, @intCast(iy)) * w_in + @as(usize, @intCast(ix))) * c_in;
+                        const v0: f32 = if (kc0 < c_in) x[base + kc0] else 0.0;
+                        const v1: f32 = if (kc1 < c_in) x[base + kc1] else 0.0;
+                        packed_a = f32x2ToBf16x2(v0, v1);
+                    }
+                }
+                vae_sa[r * vae_stride_u32 + cu] = packed_a;
+
+                const wn = cta_n + r;
+                vae_sb[r * vae_stride_u32 + cu] = if (wn < c_out)
+                    w[(@as(usize, wn) * n_taps + tap) * c_in_u32 + ku + cu]
+                else
+                    0;
+            }
+            barSync();
+
+            const col0: u32 = tid4;
+            const col1: u32 = tid4 + 4;
+            var a_frag: [2][4]u32 = undefined;
+            inline for (0..2) |mi| {
+                const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
+                const r1 = r0 + 8;
+                a_frag[mi][0] = vae_sa[r0 * vae_stride_u32 + col0];
+                a_frag[mi][1] = vae_sa[r1 * vae_stride_u32 + col0];
+                a_frag[mi][2] = vae_sa[r0 * vae_stride_u32 + col1];
+                a_frag[mi][3] = vae_sa[r1 * vae_stride_u32 + col1];
+            }
+
+            inline for (0..4) |ni| {
+                const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
+                const b0 = vae_sb[n0 * vae_stride_u32 + col0];
+                const b1 = vae_sb[n0 * vae_stride_u32 + col1];
+                inline for (0..2) |mi| {
+                    hmma16816Bf16Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
+                }
+            }
+            barSync();
+        }
+    }
+
+    inline for (0..2) |mi| {
+        const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
+        const r1 = r0 + 8;
+        inline for (0..4) |ni| {
+            const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const c1 = c0 + 1;
+            const b0_val: f32 = if (c0 < c_out) bias[c0] else 0.0;
+            const b1_val: f32 = if (c1 < c_out) bias[c1] else 0.0;
+
+            if (r0 < n_out_pix) {
+                const off = @as(usize, r0) * c_out;
+                if (c0 < c_out) {
+                    var v = acc[mi][ni][0] + b0_val;
+                    if (add_res != 0) v += residual[off + c0];
+                    out[off + c0] = v;
+                }
+                if (c1 < c_out) {
+                    var v = acc[mi][ni][1] + b1_val;
+                    if (add_res != 0) v += residual[off + c1];
+                    out[off + c1] = v;
+                }
+            }
+            if (r1 < n_out_pix) {
+                const off = @as(usize, r1) * c_out;
+                if (c0 < c_out) {
+                    var v = acc[mi][ni][2] + b0_val;
+                    if (add_res != 0) v += residual[off + c0];
+                    out[off + c0] = v;
+                }
+                if (c1 < c_out) {
+                    var v = acc[mi][ni][3] + b1_val;
+                    if (add_res != 0) v += residual[off + c1];
+                    out[off + c1] = v;
+                }
+            }
+        }
+    }
+}
+
+/// 2x nearest-neighbor spatial upsample (`NHWC`: `[h_in, w_in, c] -> [2*h_in, 2*w_in, c]`).
+/// Grid: (ceil(total / 256), 1, 1), Block: (256, 1, 1).
+export fn vaeUpsample2xNearest(
+    x: [*]const f32,
+    out: [*]f32,
+    h_in: u32,
+    w_in: u32,
+    c_dim: u32,
+) callconv(.kernel) void {
+    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const w_out: u32 = w_in * 2;
+    const total: u32 = (h_in * 2) * w_out * c_dim;
+    if (idx >= total) return;
+
+    const c: u32 = idx % c_dim;
+    const pix: u32 = idx / c_dim;
+    const oy: u32 = pix / w_out;
+    const ox: u32 = pix % w_out;
+    const src_idx: usize = (@as(usize, oy >> 1) * w_in + (ox >> 1)) * c_dim + c;
+    out[idx] = x[src_idx];
+}
+
+/// `WanVAE` `DupUp3D(first_chunk=True)` shortcut added in-place to `out` (`NHWC`).
+/// `x`: `[h_in, w_in, c_in]`, `out`: `[2*h_in, 2*w_in, c_out]`.
+/// Grid: (ceil(total / 256), 1, 1), Block: (256, 1, 1).
+export fn vaeDupUpShortcutAdd(
+    x: [*]const f32,
+    out: [*]f32,
+    h_in: u32,
+    w_in: u32,
+    c_in: u32,
+    c_out: u32,
+    factor_t: u32,
+) callconv(.kernel) void {
+    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const w_out: u32 = w_in * 2;
+    const total: u32 = (h_in * 2) * w_out * c_out;
+    if (idx >= total) return;
+
+    const oc: u32 = idx % c_out;
+    const pix: u32 = idx / c_out;
+    const oy: u32 = pix / w_out;
+    const ox: u32 = pix % w_out;
+    const sy: u32 = oy & 1;
+    const sx: u32 = ox & 1;
+    const factor: u32 = factor_t * 4;
+    const repeats: u32 = (c_out * factor) / c_in;
+    const ft: u32 = factor_t - 1;
+    const flat_u: u32 = oc * factor + ft * 4 + sy * 2 + sx;
+    const src_c: u32 = flat_u / repeats;
+    const src_idx: usize = (@as(usize, oy >> 1) * w_in + (ox >> 1)) * c_in + src_c;
+    out[idx] += x[src_idx];
+}
+
+/// `WanVAE` `AvgDown3D` shortcut added in-place to `out` (`NHWC`, single frame `T = 1`).
+/// `x`: `[h_in, w_in, c_in]`, `out`: `[h_out, w_out, c_out]`.
+/// Grid: (ceil(total / 256), 1, 1), Block: (256, 1, 1).
+export fn vaeAvgDownShortcutAdd(
+    x: [*]const f32,
+    out: [*]f32,
+    h_in: u32,
+    w_in: u32,
+    c_in: u32,
+    c_out: u32,
+    factor_t: u32,
+    factor_s: u32,
+) callconv(.kernel) void {
+    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const h_out: u32 = h_in / factor_s;
+    const w_out: u32 = w_in / factor_s;
+    const total: u32 = h_out * w_out * c_out;
+    if (idx >= total) return;
+
+    const oc: u32 = idx % c_out;
+    const pix: u32 = idx / c_out;
+    const oy: u32 = pix / w_out;
+    const ox: u32 = pix % w_out;
+
+    const fs2: u32 = factor_s * factor_s;
+    const factor: u32 = factor_t * fs2;
+    const group_size: u32 = (c_in * factor) / c_out;
+    const pad_t: u32 = factor_t - 1;
+
+    var sum: f32 = 0.0;
+    var g: u32 = 0;
+    while (g < group_size) : (g += 1) {
+        const u: u32 = oc * group_size + g;
+        const ic: u32 = u / factor;
+        const rem: u32 = u % factor;
+        const ft: u32 = rem / fs2;
+        if (ft >= pad_t) {
+            const srem: u32 = rem % fs2;
+            const sy: u32 = srem / factor_s;
+            const sx: u32 = srem % factor_s;
+            const iy: u32 = oy * factor_s + sy;
+            const ix: u32 = ox * factor_s + sx;
+            sum += x[(@as(usize, iy) * w_in + ix) * c_in + ic];
+        }
+    }
+    out[idx] += sum / @as(f32, @floatFromInt(group_size));
+}
+
+var vae_attn_smem: [8]f32 addrspace(.shared) = undefined;
+
+/// Single-head online-softmax FlashAttention for `WanVAE` middle `AttentionBlock` (`D <= 1280`).
+/// `qkv`: `[n_pix, 3 * d_dim]` f32 (`[Q | K | V]` per pixel); `out`: `[n_pix, d_dim]` f32.
+/// Grid: (n_pix, 1, 1), Block: (256, 1, 1) (each thread holds up to 5 dims in registers -> 0 spills).
+export fn vaeMidAttn1Head(
+    qkv: [*]const f32,
+    out: [*]f32,
+    n_pix: u32,
+    d_dim: u32,
+) callconv(.kernel) void {
+    const q_row: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0); // 0..255
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const stride: usize = @as(usize, 3) * d_dim;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d_dim)));
+
+    // Cache this pixel's Q slice in 5 registers (5 * 256 = 1280 >= 1152).
+    const q_ptr = qkv + @as(usize, q_row) * stride;
+    var q_reg: [5]f32 = @splat(0.0);
+    var o_reg: [5]f32 = @splat(0.0);
+    inline for (0..5) |k| {
+        const c = tid + @as(u32, @intCast(k)) * 256;
+        if (c < d_dim) q_reg[k] = q_ptr[c] * scale;
+    }
+
+    var row_max: f32 = -1e30;
+    var row_sum: f32 = 0.0;
+
+    var kv: u32 = 0;
+    while (kv < n_pix) : (kv += 1) {
+        const kv_base = qkv + @as(usize, kv) * stride;
+        const k_ptr = kv_base + d_dim;
+        const v_ptr = kv_base + 2 * @as(usize, d_dim);
+
+        var partial: f32 = 0.0;
+        inline for (0..5) |k| {
+            const c = tid + @as(u32, @intCast(k)) * 256;
+            if (c < d_dim) partial = @mulAdd(f32, q_reg[k], k_ptr[c], partial);
+        }
+        const wsum = warpSumF32(partial);
+        if (lane == 0) vae_attn_smem[warp] = wsum;
+        barSync();
+
+        const score = ((vae_attn_smem[0] + vae_attn_smem[1]) + (vae_attn_smem[2] + vae_attn_smem[3])) +
+            ((vae_attn_smem[4] + vae_attn_smem[5]) + (vae_attn_smem[6] + vae_attn_smem[7]));
+        const new_max = @max(row_max, score);
+        const rescale = if (row_max > -1e29) fastExp(row_max - new_max) else 0.0;
+        const p = fastExp(score - new_max);
+        row_sum = row_sum * rescale + p;
+        row_max = new_max;
+
+        inline for (0..5) |k| {
+            const c = tid + @as(u32, @intCast(k)) * 256;
+            if (c < d_dim) o_reg[k] = @mulAdd(f32, p, v_ptr[c], o_reg[k] * rescale);
+        }
+        barSync();
+    }
+
+    const inv_sum: f32 = if (row_sum > 0.0) 1.0 / row_sum else 0.0;
+    const dst = out + @as(usize, q_row) * d_dim;
+    inline for (0..5) |k| {
+        const c = tid + @as(u32, @intCast(k)) * 256;
+        if (c < d_dim) dst[c] = o_reg[k] * inv_sum;
+    }
+}

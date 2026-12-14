@@ -405,6 +405,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "weights", .module = weights_mod },
         },
     });
     const audio_mod = b.createModule(.{
@@ -515,10 +516,24 @@ pub fn build(b: *std.Build) void {
     for (selected_kernel_objects[0..selected_kernel_count]) |kernels| test_step.dependOn(&kernels.step);
     if (has_ptxas) test_step.dependOn(assemble_step);
 
-    // Standalone Lot 1 GPU parity harness for `src/image_gen/` (`#83`).
-    {
-        const lot1_mod = b.createModule(.{
-            .root_source_file = b.path("tests/qwen_image21_lot1.zig"),
+    // Standalone GPU parity harnesses for `src/image_gen/` (`#83`).
+    const ImageGenHarness = struct { name: []const u8, step: []const u8, path: []const u8, about: []const u8 };
+    for ([_]ImageGenHarness{
+        .{
+            .name = "qwen-image21-lot1",
+            .step = "test-image-gen-lot1",
+            .path = "tests/qwen_image21_lot1.zig",
+            .about = "Validate ConvRot-256 IMMA.16832 and pure INT8 FlashAttention against ComfyUI (GPU)",
+        },
+        .{
+            .name = "qwen-image21-vae",
+            .step = "test-image-gen-vae",
+            .path = "tests/qwen_image21_vae.zig",
+            .about = "Validate ephemeral Qwen-Image-2.1 RGBA VAE decode/encode against ComfyUI (GPU)",
+        },
+    }) |ih| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(ih.path),
             .target = target,
             .optimize = .ReleaseSafe,
             .imports = &.{
@@ -526,10 +541,10 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "image_gen", .module = image_gen_mod },
             },
         });
-        lot1_mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = image_gen_image });
-        const run_lot1 = b.addRunArtifact(b.addTest(.{ .name = "qwen-image21-lot1", .root_module = lot1_mod }));
-        run_lot1.has_side_effects = true;
-        b.step("test-image-gen-lot1", "Validate ConvRot-256 IMMA.16832 and pure INT8 FlashAttention against ComfyUI (GPU)").dependOn(&run_lot1.step);
+        mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = image_gen_image });
+        const run = b.addRunArtifact(b.addTest(.{ .name = ih.name, .root_module = mod }));
+        run.has_side_effects = true;
+        b.step(ih.step, ih.about).dependOn(&run.step);
     }
 
     // `test-gpu` runs on the card. Machine safety (AGENTS.md) applies.

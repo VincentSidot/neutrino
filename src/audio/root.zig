@@ -120,6 +120,103 @@ pub const PcmSink = struct {
     onChunk: *const fn (ctx: *anyopaque, samples: []const f32, sample_rate: u32) BackendError!void,
 };
 
+/// Streaming PCM chunk callback carrying exact spoken source-byte alignment (`#80`).
+pub const AlignedPcmSink = struct {
+    ctx: *anyopaque,
+    /// Receives one mono float32 PCM frame plus the exclusive UTF-8 byte offset
+    /// (`spoken_src_end`) reached in the caller's original text stream.
+    onChunk: *const fn (ctx: *anyopaque, samples: []const f32, sample_rate: u32, spoken_src_end: u32) BackendError!void,
+};
+
+/// One incremental text delta fed into a word-in / frame-out TTS session (`#80`).
+pub const TextChunk = struct {
+    text: []u8,
+    src_end: u32,
+};
+
+/// Thread-safe incremental text feed for continuous word-in TTS streaming (`#80`).
+pub const TextStreamFeed = struct {
+    gpa: Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    chunks: std.ArrayList(TextChunk) = .empty,
+    finished: bool = false,
+    aborted: bool = false,
+
+    /// Releases any undrained queued text chunks.
+    pub fn deinit(self: *TextStreamFeed) void {
+        self.mu.lockUncancelable(self.io);
+        for (self.chunks.items) |c| self.gpa.free(c.text);
+        self.chunks.deinit(self.gpa);
+        self.mu.unlock(self.io);
+    }
+
+    /// Appends one UTF-8 text delta with its source-text end byte offset and wakes consumer.
+    pub fn push(self: *TextStreamFeed, text: []const u8, src_end: u32) Allocator.Error!void {
+        if (text.len == 0) return;
+        const dup = try self.gpa.dupe(u8, text);
+        self.mu.lockUncancelable(self.io);
+        if (self.aborted or self.finished) {
+            self.mu.unlock(self.io);
+            self.gpa.free(dup);
+            return;
+        }
+        self.chunks.append(self.gpa, .{ .text = dup, .src_end = src_end }) catch |err| {
+            self.mu.unlock(self.io);
+            self.gpa.free(dup);
+            return err;
+        };
+        self.cond.signal(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    /// Marks end-of-text (LLM finished speaking) so TTS glides cleanly to EOS.
+    pub fn finish(self: *TextStreamFeed) void {
+        self.mu.lockUncancelable(self.io);
+        self.finished = true;
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    /// Immediately aborts the stream (barge-in / socket disconnect).
+    pub fn abort(self: *TextStreamFeed) void {
+        self.mu.lockUncancelable(self.io);
+        self.aborted = true;
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    /// Snapshot returned by `drain`.
+    pub const DrainStatus = struct {
+        finished: bool,
+        aborted: bool,
+    };
+
+    /// Moves all queued chunks into `out`. When `wait_if_empty` is true, blocks until
+    /// at least one chunk arrives or `finished`/`aborted` is set.
+    pub fn drain(
+        self: *TextStreamFeed,
+        gpa: Allocator,
+        out: *std.ArrayList(TextChunk),
+        wait_if_empty: bool,
+    ) Allocator.Error!DrainStatus {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        if (wait_if_empty) {
+            while (self.chunks.items.len == 0 and !self.finished and !self.aborted) {
+                self.cond.waitUncancelable(self.io, &self.mu);
+            }
+        }
+        if (self.chunks.items.len > 0) {
+            try out.appendSlice(gpa, self.chunks.items);
+            self.chunks.clearRetainingCapacity();
+        }
+        return .{ .finished = self.finished, .aborted = self.aborted };
+    }
+};
+
 /// Pluggable Text-to-Speech backend interface (`#74` VoXtream3).
 pub const TtsBackend = struct {
     ctx: *anyopaque,
@@ -132,6 +229,17 @@ pub const TtsBackend = struct {
         sink: PcmSink,
         cancel_flag: *const std.atomic.Value(bool),
     ) BackendError!void,
+    /// Optional word-in / frame-out continuous streaming hook (`#80`).
+    synthesizeStreamFn: ?*const fn (
+        ctx: *anyopaque,
+        gpa: Allocator,
+        voice: []const u8,
+        language: ?[]const u8,
+        speed: f32,
+        feed: *TextStreamFeed,
+        sink: AlignedPcmSink,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) BackendError!void = null,
     /// Optional pre-warm hook (`#79`) staging GPU weights and speaker prompt KV prefix caches.
     warmFn: ?*const fn (
         ctx: *anyopaque,
@@ -149,6 +257,21 @@ pub const TtsBackend = struct {
         cancel_flag: *const std.atomic.Value(bool),
     ) BackendError!void {
         return self.synthesizeFn(self.ctx, gpa, req, sink, cancel_flag);
+    }
+
+    /// Synthesizes an incremental word stream (`#80`) with frame-level source alignment.
+    pub fn synthesizeStream(
+        self: TtsBackend,
+        gpa: Allocator,
+        voice: []const u8,
+        language: ?[]const u8,
+        speed: f32,
+        feed: *TextStreamFeed,
+        sink: AlignedPcmSink,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) BackendError!void {
+        const f = self.synthesizeStreamFn orelse return error.NotEnabled;
+        return f(self.ctx, gpa, voice, language, speed, feed, sink, cancel_flag);
     }
 
     /// Pre-warms GPU residency and voice prompt caches (`no-op` if unsupported).

@@ -11,6 +11,7 @@
 //!   RIFF WAV (`response_format="wav"`) from `audio.TtsBackend`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const audio = @import("audio");
 const openai = @import("openai.zig");
 const Allocator = std.mem.Allocator;
@@ -45,10 +46,13 @@ const pcm_headers = [_]std.http.Header{
 /// Dispatches `/v1/audio/*` requests cleanly without bloating `src/serve/http.zig`.
 pub fn dispatch(
     gpa: Allocator,
+    io: std.Io,
     ctx: AudioContext,
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
+    query: []const u8,
+    stream_fd: std.posix.fd_t,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {
         try handleTranscriptions(gpa, ctx, req);
@@ -56,6 +60,10 @@ pub fn dispatch(
     }
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech")) {
         try handleSpeech(gpa, ctx, req);
+        return;
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech/stream")) {
+        try handleSpeechStream(gpa, io, ctx, req, query, stream_fd);
         return;
     }
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/warm")) {
@@ -285,6 +293,220 @@ fn handleWarm(
         };
     }
     try req.respond("{\"ok\":true}\n", .{ .status = .ok, .extra_headers = &json_headers });
+}
+
+/// Full-duplex binary word-in / PCM-out TTS stream upgraded from HTTP/1.1 (`#80`).
+///
+/// Protocol after `101 Switching Protocols`:
+/// - Client -> Server: `[u8 tag][u32 le len][u32 le src_end][payload]`
+///   - `0x01` TEXT: append cleaned UTF-8 word delta ending at `src_end`
+///   - `0x02` FINISH: end of text stream (flush remaining audio to EOS)
+/// - Server -> Client: `[u8 tag][u32 le len][u32 le spoken_src_end][payload]`
+///   - `0x10` PCM: `s16le` 24 kHz mono PCM frame + exact spoken `src_end`
+///   - `0x11` DONE: end of audio stream
+///   - `0x12` ERR: UTF-8 error message
+fn handleSpeechStream(
+    gpa: Allocator,
+    io: std.Io,
+    ctx: AudioContext,
+    req: *std.http.Server.Request,
+    query: []const u8,
+    stream_fd: std.posix.fd_t,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (!ctx.tts_compiled) {
+        try respondJsonError(gpa, req, .not_implemented, "TTS backend not compiled into this binary");
+        return;
+    }
+    const tts = ctx.tts orelse {
+        try respondJsonError(gpa, req, .not_implemented, "no TTS model loaded");
+        return;
+    };
+    if (tts.synthesizeStreamFn == null) {
+        try respondJsonError(gpa, req, .not_implemented, "TTS backend does not support word streaming");
+        return;
+    }
+
+    const voice = queryParam(query, "voice") orelse "default";
+    const lang = queryParam(query, "lang") orelse queryParam(query, "language");
+    const speed: f32 = if (queryParam(query, "speed")) |sp|
+        std.math.clamp(std.fmt.parseFloat(f32, sp) catch 1.0, 0.25, 4.0)
+    else
+        1.0;
+
+    req.head.keep_alive = false;
+    const resp_101 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n";
+    if (!writeAllFd(stream_fd, resp_101)) return;
+
+    var feed: audio.TextStreamFeed = .{ .gpa = gpa, .io = io };
+    defer feed.deinit();
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+
+    const ReaderCtx = struct {
+        gpa: Allocator,
+        fd: std.posix.fd_t,
+        feed: *audio.TextStreamFeed,
+        cancel: *std.atomic.Value(bool),
+
+        fn run(rctx: *@This()) void {
+            var hdr: [9]u8 = undefined;
+            while (!rctx.cancel.load(.acquire)) {
+                if (!readExactFd(rctx.fd, &hdr)) {
+                    rctx.cancel.store(true, .release);
+                    rctx.feed.abort();
+                    return;
+                }
+                const tag = hdr[0];
+                const len = std.mem.readInt(u32, hdr[1..5], .little);
+                const src_end = std.mem.readInt(u32, hdr[5..9], .little);
+                if (tag == 0x02) {
+                    rctx.feed.finish();
+                    return;
+                }
+                if (tag != 0x01 or len > (1 << 20)) {
+                    rctx.cancel.store(true, .release);
+                    rctx.feed.abort();
+                    return;
+                }
+                if (len == 0) continue;
+                const buf = rctx.gpa.alloc(u8, len) catch {
+                    rctx.cancel.store(true, .release);
+                    rctx.feed.abort();
+                    return;
+                };
+                defer rctx.gpa.free(buf);
+                if (!readExactFd(rctx.fd, buf)) {
+                    rctx.cancel.store(true, .release);
+                    rctx.feed.abort();
+                    return;
+                }
+                rctx.feed.push(buf, src_end) catch {
+                    rctx.cancel.store(true, .release);
+                    rctx.feed.abort();
+                    return;
+                };
+            }
+        }
+    };
+
+    var rctx: ReaderCtx = .{
+        .gpa = gpa,
+        .fd = stream_fd,
+        .feed = &feed,
+        .cancel = &cancel_flag,
+    };
+    const reader_thread = std.Thread.spawn(.{}, ReaderCtx.run, .{&rctx}) catch {
+        var ehdr: [9]u8 = undefined;
+        ehdr[0] = 0x12;
+        std.mem.writeInt(u32, ehdr[1..5], 0, .little);
+        std.mem.writeInt(u32, ehdr[5..9], 0, .little);
+        _ = writeAllFd(stream_fd, &ehdr);
+        return;
+    };
+    defer {
+        cancel_flag.store(true, .release);
+        feed.abort();
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.shutdown(stream_fd, std.posix.SHUT.RD);
+        }
+        reader_thread.join();
+    }
+
+    const AlignedSinkCtx = struct {
+        gpa: Allocator,
+        fd: std.posix.fd_t,
+        cancel: *std.atomic.Value(bool),
+        last_spoken: u32 = 0,
+        scratch: std.ArrayList(u8) = .empty,
+
+        fn onChunk(raw_ctx: *anyopaque, samples: []const f32, _: u32, spoken_src_end: u32) audio.BackendError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            self.last_spoken = spoken_src_end;
+            const pcm_bytes: usize = samples.len * 2;
+            self.scratch.clearRetainingCapacity();
+            self.scratch.ensureTotalCapacity(self.gpa, 9 + pcm_bytes) catch return error.OutOfMemory;
+            var hdr: [9]u8 = undefined;
+            hdr[0] = 0x10;
+            std.mem.writeInt(u32, hdr[1..5], @intCast(pcm_bytes), .little);
+            std.mem.writeInt(u32, hdr[5..9], spoken_src_end, .little);
+            self.scratch.appendSliceAssumeCapacity(&hdr);
+            for (samples) |s| {
+                const clamped = std.math.clamp(s, -1.0, 1.0);
+                const scaled: i32 = @intFromFloat(@round(clamped * 32767.0));
+                const pcm: i16 = @intCast(std.math.clamp(scaled, -32768, 32767));
+                var le: [2]u8 = undefined;
+                std.mem.writeInt(i16, &le, pcm, .little);
+                self.scratch.appendSliceAssumeCapacity(&le);
+            }
+            if (!writeAllFd(self.fd, self.scratch.items)) {
+                self.cancel.store(true, .release);
+                return error.Aborted;
+            }
+        }
+    };
+
+    var sctx: AlignedSinkCtx = .{ .gpa = gpa, .fd = stream_fd, .cancel = &cancel_flag };
+    defer sctx.scratch.deinit(gpa);
+
+    tts.synthesizeStream(
+        gpa,
+        voice,
+        lang,
+        speed,
+        &feed,
+        .{ .ctx = &sctx, .onChunk = AlignedSinkCtx.onChunk },
+        &cancel_flag,
+    ) catch |err| {
+        if (err != error.Aborted) {
+            var ehdr: [9]u8 = undefined;
+            ehdr[0] = 0x12;
+            std.mem.writeInt(u32, ehdr[1..5], 0, .little);
+            std.mem.writeInt(u32, ehdr[5..9], sctx.last_spoken, .little);
+            _ = writeAllFd(stream_fd, &ehdr);
+        }
+        return;
+    };
+
+    var done_hdr: [9]u8 = undefined;
+    done_hdr[0] = 0x11;
+    std.mem.writeInt(u32, done_hdr[1..5], 0, .little);
+    std.mem.writeInt(u32, done_hdr[5..9], sctx.last_spoken, .little);
+    _ = writeAllFd(stream_fd, &done_hdr);
+}
+
+fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
+    if (query.len == 0) return null;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
+    }
+    return null;
+}
+
+fn readExactFd(fd: std.posix.fd_t, dst: []u8) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    var off: usize = 0;
+    while (off < dst.len) {
+        const rc = std.os.linux.read(fd, dst[off..].ptr, dst.len - off);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return false;
+        off += rc;
+    }
+    return true;
+}
+
+fn writeAllFd(fd: std.posix.fd_t, src: []const u8) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    var off: usize = 0;
+    while (off < src.len) {
+        const rc = std.os.linux.write(fd, src[off..].ptr, src.len - off);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return false;
+        off += rc;
+    }
+    return true;
 }
 
 /// Extracted fields from an OpenAI `/v1/audio/transcriptions` body.

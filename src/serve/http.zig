@@ -372,10 +372,12 @@ fn handleConnection(
         const target_len = @min(raw_target.len, target_buf.len);
         @memcpy(target_buf[0..target_len], raw_target[0..target_len]);
         const full_target = target_buf[0..target_len];
-        const path = if (std.mem.findScalar(u8, full_target, '?')) |q| full_target[0..q] else full_target;
+        const q_idx = std.mem.findScalar(u8, full_target, '?');
+        const path = if (q_idx) |q| full_target[0..q] else full_target;
+        const query = if (q_idx) |q| full_target[q + 1 ..] else "";
 
         const req_id = req_seq.fetchAdd(1, .monotonic) + 1;
-        dispatchRequest(gpa, io, backend, mstore, config, &req, method, path, req_id) catch |err| {
+        dispatchRequest(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id) catch |err| {
             std.log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
@@ -488,6 +490,8 @@ fn dispatchRequest(
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
+    query: []const u8,
+    stream_fd: std.posix.fd_t,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     const host_hdr = findRequestHeader(req, "host");
@@ -527,7 +531,8 @@ fn dispatchRequest(
         // (blocks `text/plain` simple-request CSRF, `#44`). Skip for body-less fork POSTs
         // and binary/multipart audio uploads (`/v1/audio/transcriptions`, `#72`).
         const is_fork = std.mem.startsWith(u8, path, "/v1/sessions/") and std.mem.endsWith(u8, path, "/fork");
-        const is_audio_upload = std.mem.eql(u8, path, "/v1/audio/transcriptions");
+        const is_audio_upload = std.mem.eql(u8, path, "/v1/audio/transcriptions") or
+            std.mem.eql(u8, path, "/v1/audio/speech/stream");
         if (!is_fork and !is_audio_upload and !isJsonContentType(req.head.content_type)) {
             if (control) {
                 try respondControlError(req, .unsupported_media_type, "Content-Type must be application/json");
@@ -630,7 +635,7 @@ fn dispatchRequest(
     }
 
     if (std.mem.startsWith(u8, path, "/v1/audio/")) {
-        try audio_http.dispatch(gpa, config.audio_ctx, req, method, path);
+        try audio_http.dispatch(gpa, io, config.audio_ctx, req, method, path, query, stream_fd);
         return;
     }
 

@@ -156,25 +156,59 @@ test "Lot 4: Qwen3-VL 8B parity + full ephemeral 1024x1024 Qwen-Image-2.1 Turbo 
     // -------------------------------------------------------------------------
     const h_lat: u32 = 64;
     const w_lat: u32 = 64;
-    const noise = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * 64);
+    const cmp_noise_path = "zig-out/ref_image21/cmp/init_noise.f32";
+    const noise = readF32File(gpa, io, cmp_noise_path) catch blk: {
+        const buf = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * 64);
+        fillGaussian(buf, 42);
+        break :blk buf;
+    };
     defer gpa.free(noise);
-    fillGaussian(noise, 42);
 
     const t_dit0 = std.Io.Timestamp.now(io, .awake);
     var dit = try image_gen.QwenImage21Dit.open(gpa, io, dit_path);
     defer dit.deinit(gpa);
+    var dit_load_ms: f64 = 0;
+    var dit_sample_cold_ms: f64 = 0;
+    var dit_sample_warm_ms: f64 = 0;
     const lat_norm = blk: {
         var sess = try dit.loadSession(io, &fns);
         defer sess.deinit();
-        break :blk try sess.sample(gpa, noise, h_lat, w_lat, cond.hidden, cond.n_tokens, &.{}, &.{}, .{
+        const t_loaded = std.Io.Timestamp.now(io, .awake);
+        dit_load_ms = @as(f64, @floatFromInt(t_dit0.durationTo(t_loaded).nanoseconds)) / 1e6;
+
+        const out_cold = try sess.sample(gpa, noise, h_lat, w_lat, cond.hidden, cond.n_tokens, &.{}, &.{}, .{
             .steps = 6,
             .shift = 0.69,
             .use_prefix_cache = true,
         }, null);
+        const t_s1 = std.Io.Timestamp.now(io, .awake);
+        dit_sample_cold_ms = @as(f64, @floatFromInt(t_loaded.durationTo(t_s1).nanoseconds)) / 1e6;
+
+        // Warm 2nd sample using ComfyUI's exact golden `cond_ref` (isolates DiT error from TE error!)
+        const out_warm = try sess.sample(gpa, noise, h_lat, w_lat, cond_ref, cond.n_tokens, &.{}, &.{}, .{
+            .steps = 6,
+            .shift = 0.69,
+            .use_prefix_cache = true,
+        }, null);
+        defer gpa.free(out_warm);
+        const t_s2 = std.Io.Timestamp.now(io, .awake);
+        dit_sample_warm_ms = @as(f64, @floatFromInt(t_s1.durationTo(t_s2).nanoseconds)) / 1e6;
+        if (readF32File(gpa, io, "zig-out/ref_image21/cmp/comfy_latent.f32")) |clat_chk| {
+            defer gpa.free(clat_chk);
+            const m_dit_only = cosine(out_warm, clat_chk);
+            std.debug.print("[image_gen] ABLATION DiT-ONLY (comfy_cond -> neutrino DiT 6-step): cos={d:.6} mae={e:.3}\n", .{ m_dit_only.cos, m_dit_only.mae });
+        } else |err| if (err != error.FileNotFound) return err;
+
+        break :blk out_cold;
     };
     defer gpa.free(lat_norm);
-    const t_dit1 = std.Io.Timestamp.now(io, .awake);
-    const dit_ms = @as(f64, @floatFromInt(t_dit0.durationTo(t_dit1).nanoseconds)) / 1e6;
+
+    // Compare final 6-step latent vs ComfyUI if golden dump is present.
+    if (readF32File(gpa, io, "zig-out/ref_image21/cmp/comfy_latent.f32")) |comfy_lat| {
+        defer gpa.free(comfy_lat);
+        const ml = cosine(lat_norm, comfy_lat);
+        std.debug.print("[image_gen] E2E 6-step latent vs ComfyUI (same noise): cos={d:.6} mae={e:.3}\n", .{ ml.cos, ml.mae });
+    } else |err| if (err != error.FileNotFound) return err;
 
     // Unnormalize latent: z * latents_std + latents_mean
     for (0..@as(usize, h_lat) * w_lat) |pix| {
@@ -190,14 +224,83 @@ test "Lot 4: Qwen3-VL 8B parity + full ephemeral 1024x1024 Qwen-Image-2.1 Turbo 
     const rgba = try vae.decode(gpa, io, &fns, lat_norm, h_lat, w_lat, null);
     defer gpa.free(rgba);
     const t_vae1 = std.Io.Timestamp.now(io, .awake);
-    const vae_ms = @as(f64, @floatFromInt(t_vae0.durationTo(t_vae1).nanoseconds)) / 1e6;
+    const vae_cold_ms = @as(f64, @floatFromInt(t_vae0.durationTo(t_vae1).nanoseconds)) / 1e6;
+
+    // Warm 2nd VAE decode (pinned host pack already populated)
+    const rgba_warm = try vae.decode(gpa, io, &fns, lat_norm, h_lat, w_lat, null);
+    defer gpa.free(rgba_warm);
+    const t_vae2 = std.Io.Timestamp.now(io, .awake);
+    const vae_warm_ms = @as(f64, @floatFromInt(t_vae1.durationTo(t_vae2).nanoseconds)) / 1e6;
 
     try writeRgbPpm(gpa, io, out_ppm, rgba, h_lat * 16, w_lat * 16);
 
+    if (readF32File(gpa, io, "zig-out/ref_image21/cmp/comfy_rgba.f32")) |comfy_rgba| {
+        defer gpa.free(comfy_rgba);
+        const mi = cosine(rgba, comfy_rgba);
+        var mse: f64 = 0.0;
+        var mae_u8: f64 = 0.0;
+        const n_pix: usize = @as(usize, h_lat * 16) * (w_lat * 16);
+        for (0..n_pix) |p| {
+            for (0..3) |c| {
+                const a = std.math.clamp((rgba[p * 4 + c] + 1.0) * 0.5, 0.0, 1.0) * 255.0;
+                const b = std.math.clamp((comfy_rgba[p * 4 + c] + 1.0) * 0.5, 0.0, 1.0) * 255.0;
+                const d = a - b;
+                mse += d * d;
+                mae_u8 += @abs(d);
+            }
+        }
+        const n_rgb: f64 = @floatFromInt(n_pix * 3);
+        mse /= n_rgb;
+        mae_u8 /= n_rgb;
+        const psnr = if (mse > 0.0) 10.0 * @log10((255.0 * 255.0) / mse) else 99.0;
+        std.debug.print(
+            "[image_gen] E2E 1024x1024 RGB pixels vs ComfyUI (same noise): cos={d:.6} PSNR={d:.2} dB MAE={d:.2}/255\n",
+            .{ mi.cos, psnr, mae_u8 },
+        );
+
+        // Ablation A: ComfyUI's own 6-step latent decoded by neutrino's VAE (isolates 100% of VAE error!)
+        if (readF32File(gpa, io, "zig-out/ref_image21/cmp/comfy_latent.f32")) |clat| {
+            defer gpa.free(clat);
+            for (0..@as(usize, h_lat) * w_lat) |pix| {
+                const base = pix * 64;
+                for (0..64) |c| {
+                    clat[base + c] = clat[base + c] * image_gen.vae.latents_std[c] + image_gen.vae.latents_mean[c];
+                }
+            }
+            const rgba_from_comfy_lat = try vae.decode(gpa, io, &fns, clat, h_lat, w_lat, null);
+            defer gpa.free(rgba_from_comfy_lat);
+            var vmse: f64 = 0.0;
+            var vmae: f64 = 0.0;
+            for (0..n_pix) |p| {
+                for (0..3) |c| {
+                    const a = std.math.clamp((rgba_from_comfy_lat[p * 4 + c] + 1.0) * 0.5, 0.0, 1.0) * 255.0;
+                    const b = std.math.clamp((comfy_rgba[p * 4 + c] + 1.0) * 0.5, 0.0, 1.0) * 255.0;
+                    const d = a - b;
+                    vmse += d * d;
+                    vmae += @abs(d);
+                }
+            }
+            vmse /= n_rgb;
+            vmae /= n_rgb;
+            const vpsnr = if (vmse > 0.0) 10.0 * @log10((255.0 * 255.0) / vmse) else 99.0;
+            std.debug.print(
+                "[image_gen] ABLATION VAE-ONLY (comfy_lat -> neutrino VAE): cos={d:.6} PSNR={d:.2} dB MAE={d:.2}/255\n",
+                .{ cosine(rgba_from_comfy_lat, comfy_rgba).cos, vpsnr, vmae },
+            );
+            try writeRgbPpm(gpa, io, "zig-out/ref_image21/cmp/ablation_vae_only.ppm", rgba_from_comfy_lat, h_lat * 16, w_lat * 16);
+        } else |err| if (err != error.FileNotFound) return err;
+    } else |err| if (err != error.FileNotFound) return err;
+
     const vram_end = try usedVramMiB();
+    const cold_total = te_ms + dit_load_ms + dit_sample_cold_ms + vae_cold_ms;
+    const warm_resident_total = dit_sample_warm_ms + vae_warm_ms;
     std.debug.print(
-        "[image_gen] E2E 1024x1024 Qwen-Image-2.1 Turbo: TE={d:.0} ms + DiT(load+6steps)={d:.0} ms + VAE={d:.0} ms = {d:.0} ms total | end_VRAM_delta={d:.2} MiB -> {s}\n",
-        .{ te_ms, dit_ms, vae_ms, te_ms + dit_ms + vae_ms, vram_end - vram_base, out_ppm },
+        "[image_gen] E2E 1024x1024 COLD (0 MiB rest): TE={d:.0} ms + DiT(load={d:.0} ms + 6steps={d:.0} ms) + VAE={d:.0} ms = {d:.0} ms total\n",
+        .{ te_ms, dit_load_ms, dit_sample_cold_ms, vae_cold_ms, cold_total },
+    );
+    std.debug.print(
+        "[image_gen] E2E 1024x1024 WARM (resident):   DiT(6steps)={d:.0} ms ({d:.0} ms/step) + VAE(pinned)={d:.0} ms = {d:.0} ms total | end_VRAM_delta={d:.2} MiB -> {s}\n",
+        .{ dit_sample_warm_ms, dit_sample_warm_ms / 6.0, vae_warm_ms, warm_resident_total, vram_end - vram_base, out_ppm },
     );
     try testing.expect(vram_end - vram_base < 4.0);
 }

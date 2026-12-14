@@ -22,6 +22,25 @@ pub const Stream = struct {
         return .{ .handle = handle orelse return error.Unknown };
     }
 
+    /// `cuStreamCreateWithPriority` (lower `priority` = higher hardware priority).
+    pub fn createWithPriority(flags: driver.StreamFlags, priority: i32) Error!Stream {
+        var handle: ?driver.Stream = null;
+        try check(driver.cuStreamCreateWithPriority(&handle, flags, @intCast(priority)));
+        return .{ .handle = handle orelse return error.Unknown };
+    }
+
+    /// Creates a stream at the context's highest scheduling priority (e.g. `-5`
+    /// on sm_86 so real-time audio kernels preempt background LLM CTAs), falling
+    /// back to a normal-priority stream if priority ranges are unsupported.
+    pub fn createHighPriority(flags: driver.StreamFlags) Error!Stream {
+        var least: c_int = 0;
+        var greatest: c_int = 0;
+        if (driver.cuCtxGetStreamPriorityRange(&least, &greatest) == .success and greatest < least) {
+            return createWithPriority(flags, @intCast(greatest)) catch create(flags);
+        }
+        return create(flags);
+    }
+
     /// `cuStreamDestroy`. Pending work still completes.
     pub fn destroy(self: Stream) Error!void {
         try check(driver.cuStreamDestroy_v2(self.handle));

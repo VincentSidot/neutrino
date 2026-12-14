@@ -87,7 +87,10 @@ fn handleTranscriptions(
         return;
     };
 
-    const content_type = findHeaderValue(req, "content-type") orelse "";
+    // Copy `content-type` BEFORE `readBodyLimited`: large (>32 KiB) audio uploads
+    // refill and overwrite `req`'s internal HTTP header receive buffer in place.
+    const content_type = try gpa.dupe(u8, findHeaderValue(req, "content-type") orelse "");
+    defer gpa.free(content_type);
     const body = (try readBodyLimited(gpa, req, max_audio_body_bytes)) orelse {
         try respondJsonError(gpa, req, .payload_too_large, "audio upload exceeds 32 MiB limit");
         return;
@@ -592,6 +595,42 @@ pub fn parseSpeechRequest(root: std.json.Value) error{InvalidSpeechRequest}!audi
         if (sp <= 0.0 or sp > 4.0) return error.InvalidSpeechRequest;
         req.speed = sp;
     }
+    if (obj.get("temperature")) |v| {
+        const t: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => return error.InvalidSpeechRequest,
+        };
+        if (t < 0.0 or t > 2.0) return error.InvalidSpeechRequest;
+        req.temperature = t;
+    }
+    if (obj.get("top_p")) |v| {
+        const tp: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => return error.InvalidSpeechRequest,
+        };
+        if (tp <= 0.0 or tp > 1.0) return error.InvalidSpeechRequest;
+        req.top_p = tp;
+    }
+    if (obj.get("cfg_gamma")) |v| {
+        const cg: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => return error.InvalidSpeechRequest,
+        };
+        if (cg < 0.5 or cg > 6.0) return error.InvalidSpeechRequest;
+        req.cfg_gamma = cg;
+    }
+    if (obj.get("mog_cfg_gamma")) |v| {
+        const mcg: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => return error.InvalidSpeechRequest,
+        };
+        if (mcg < 0.5 or mcg > 6.0) return error.InvalidSpeechRequest;
+        req.mog_cfg_gamma = mcg;
+    }
     if (obj.get("response_format")) |v| {
         if (v != .string) return error.InvalidSpeechRequest;
         if (std.mem.eql(u8, v.string, "pcm")) {
@@ -708,7 +747,7 @@ test "parseSpeechRequest validates OpenAI fields and defaults" {
     var p = try std.json.parseFromSlice(
         std.json.Value,
         gpa,
-        "{\"model\":\"voxtream3\",\"input\":\"Bonjour !\",\"voice\":\"amy\",\"response_format\":\"wav\",\"speed\":1.25,\"language\":\"fr\"}",
+        "{\"model\":\"voxtream3\",\"input\":\"Bonjour !\",\"voice\":\"amy\",\"response_format\":\"wav\",\"speed\":1.25,\"language\":\"fr\",\"temperature\":0.65,\"top_p\":0.8,\"cfg_gamma\":1.8,\"mog_cfg_gamma\":1.9}",
         .{},
     );
     defer p.deinit();
@@ -718,6 +757,10 @@ test "parseSpeechRequest validates OpenAI fields and defaults" {
     try std.testing.expectEqual(audio.OutputFormat.wav, req.response_format);
     try std.testing.expectApproxEqAbs(@as(f32, 1.25), req.speed, 1e-6);
     try std.testing.expectEqualStrings("fr", req.language.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), req.temperature.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), req.top_p.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.8), req.cfg_gamma.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.9), req.mog_cfg_gamma.?, 1e-6);
 
     var bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"input\":\"   \"}", .{});
     defer bad.deinit();

@@ -301,6 +301,8 @@ pub extern "cuda" fn cuCtxSetCurrent(ctx: ?Context) callconv(.c) Result;
 pub extern "cuda" fn cuCtxGetCurrent(pctx: *?Context) callconv(.c) Result;
 /// `cuCtxSynchronize`.
 pub extern "cuda" fn cuCtxSynchronize() callconv(.c) Result;
+/// `cuCtxGetStreamPriorityRange`: lower numerical values mean higher priority.
+pub extern "cuda" fn cuCtxGetStreamPriorityRange(least_priority: *c_int, greatest_priority: *c_int) callconv(.c) Result;
 /// `cuMemGetInfo` (header: `cuMemGetInfo_v2`).
 pub extern "cuda" fn cuMemGetInfo_v2(free: *usize, total: *usize) callconv(.c) Result;
 
@@ -355,6 +357,8 @@ pub extern "cuda" fn cuMemcpyDtoDAsync_v2(dst_device: DevicePtr, src_device: Dev
 
 /// `cuStreamCreate`.
 pub extern "cuda" fn cuStreamCreate(phstream: *?Stream, flags: StreamFlags) callconv(.c) Result;
+/// `cuStreamCreateWithPriority`: lower `priority` means higher scheduling priority.
+pub extern "cuda" fn cuStreamCreateWithPriority(phstream: *?Stream, flags: StreamFlags, priority: c_int) callconv(.c) Result;
 /// `cuStreamDestroy` (header: `cuStreamDestroy_v2`).
 pub extern "cuda" fn cuStreamDestroy_v2(stream: Stream) callconv(.c) Result;
 /// `cuStreamSynchronize`.

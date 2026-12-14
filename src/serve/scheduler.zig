@@ -2042,7 +2042,8 @@ pub fn Scheduler(comptime Spec: type) type {
             const is_multimodal = sess.images.items.len > 0;
             while (sess.kv_pos < target) {
                 const remaining = target - sess.kv_pos;
-                const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
+                const eff_chunk: u32 = if (self.arbiter.isAudioActive()) @min(self.prefill_chunk, 128) else self.prefill_chunk;
+                const max_c: usize = if (self.prefill_gpu != null) eff_chunk else 1;
                 const raw_chunk = @min(max_c, remaining);
                 const chunk = if (self.prefill_gpu != null) prefill_ladder.snap(raw_chunk) else raw_chunk;
 
@@ -2283,7 +2284,8 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             const remaining = prefill_end - req.pos;
-            const max_c: usize = if (self.prefill_gpu != null) self.prefill_chunk else 1;
+            const eff_chunk: u32 = if (self.arbiter.isAudioActive()) @min(self.prefill_chunk, 128) else self.prefill_chunk;
+            const max_c: usize = if (self.prefill_gpu != null) eff_chunk else 1;
             var chunk = @min(max_c, remaining);
 
             // Land cleanly on the prompt's deepest 1,024-token L3 segment boundary (when

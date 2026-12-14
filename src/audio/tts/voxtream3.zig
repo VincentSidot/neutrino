@@ -136,9 +136,10 @@ pub const SynthesizeOptions = struct {
     greedy: bool = false,
     /// Optional explicit cap on autoregressive frame steps (`0` = default max 3750 = 5 min).
     max_steps: u32 = 0,
-    /// Sampling parameters matching `generator.json`.
-    temperature: f32 = 0.9,
-    top_p: f32 = 0.9,
+    /// Tuned acoustic sampling defaults (`0.7 / 0.82` reduces mid-utterance timbre
+    /// glitches vs raw `0.9 / 0.9` while keeping natural expressivity).
+    temperature: f32 = 0.7,
+    top_p: f32 = 0.82,
     top_k: u32 = 50,
     cfg_gamma: f32 = 2.0,
     cfg_ac_gamma: f32 = 2.0,
@@ -482,9 +483,9 @@ pub const Voxtream3Tts = struct {
         const def_voice_dup = try gpa.dupe(u8, cfg.default_voice);
         errdefer gpa.free(def_voice_dup);
 
-        // Dedicated non-blocking CUDA stream (`#79`) so VoXtream3 + Mimi never
-        // serialize against concurrent Qwen4 decode work on legacy stream 0.
-        const tts_stream: ?cuda.Stream = cuda.Stream.create(.{ .non_blocking = true }) catch null;
+        // Dedicated high-priority non-blocking CUDA stream (`#79`) so real-time
+        // VoXtream3 + Mimi frames preempt background Qwen4 work on sm_86.
+        const tts_stream: ?cuda.Stream = cuda.Stream.createHighPriority(.{ .non_blocking = true }) catch null;
         mimi.stream = tts_stream;
 
         return .{
@@ -1240,8 +1241,13 @@ pub const Voxtream3Tts = struct {
             std.math.clamp(req.speed * 4.0, 2.0, 6.0)
         else
             null;
+        const defaults: SynthesizeOptions = .{};
         self.synthesizeWithOptions(gpa, req, sink, cancel_flag, .{
             .seed = seed,
+            .temperature = req.temperature orelse defaults.temperature,
+            .top_p = req.top_p orelse defaults.top_p,
+            .cfg_gamma = req.cfg_gamma orelse defaults.cfg_gamma,
+            .mog_cfg_gamma = req.mog_cfg_gamma orelse defaults.mog_cfg_gamma,
             .start_retry_frames = 12,
             .start_retry_attempts = 3,
             .start_lead_in_frames = 1,

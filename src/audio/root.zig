@@ -108,6 +108,14 @@ pub const SpeechRequest = struct {
     language: ?[]const u8 = null,
     /// Optional speaking-rate multiplier or target syllables/sec (`1.0` = default).
     speed: f32 = 1.0,
+    /// Optional sampling temperature override (`null` = engine default `0.7`).
+    temperature: ?f32 = null,
+    /// Optional nucleus top-p override (`null` = engine default `0.82`).
+    top_p: ?f32 = null,
+    /// Optional classifier-free guidance weight override (`null` = engine default `2.0`).
+    cfg_gamma: ?f32 = null,
+    /// Optional MoG acoustic CFG weight override (`null` = engine default `2.0`).
+    mog_cfg_gamma: ?f32 = null,
     /// Output container format (`pcm` for streaming, `wav` for buffered file).
     response_format: OutputFormat = .pcm,
 };

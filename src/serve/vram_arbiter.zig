@@ -133,6 +133,14 @@ pub const VramArbiter = struct {
     /// MoE slab budget observed immediately before the first auxiliary borrow,
     /// restored cleanly once all auxiliary engines return to `0` VRAM bytes.
     saved_moe_mib: ?u64 = null,
+    /// Lock-free count of active real-time audio (`stt`/`tts`) GPU leases,
+    /// checked by `ContinuousScheduler` to cap LLM prefill chunks while audio runs.
+    audio_active: std.atomic.Value(u32) = .init(0),
+
+    /// True while any real-time STT or TTS lease is actively executing on the GPU.
+    pub fn isAudioActive(self: *const VramArbiter) bool {
+        return self.audio_active.load(.acquire) > 0;
+    }
 
     /// Initializes an arbiter with all auxiliary slots `.cold`.
     pub fn init(io: std.Io, vram_ceiling_mib: u64) VramArbiter {
@@ -197,6 +205,9 @@ pub const VramArbiter = struct {
 
         s.registered = true;
         s.active_leases += 1;
+        if (kind == .tts or kind == .stt) {
+            _ = self.audio_active.fetchAdd(1, .acq_rel);
+        }
         s.last_used_ms = now_ms;
         if (need_bytes > s.vram_bytes) {
             s.vram_bytes = need_bytes;
@@ -227,7 +238,12 @@ pub const VramArbiter = struct {
         defer self.mu.unlock(self.io);
 
         const s = &self.slots[@backingInt(lease.kind)];
-        if (s.active_leases > 0) s.active_leases -= 1;
+        if (s.active_leases > 0) {
+            s.active_leases -= 1;
+            if (lease.kind == .tts or lease.kind == .stt) {
+                _ = self.audio_active.fetchSub(1, .acq_rel);
+            }
+        }
         s.last_used_ms = now_ms;
 
         if (!stay_resident and s.active_leases == 0 and s.state == .gpu_resident) {
@@ -471,15 +487,20 @@ test "VramArbiter overlapping STT + TTS TTL residency restores exact base MoE bu
     });
 
     // Turn 1: STT borrows 500 MiB and stays hot (TTL = 60s).
+    try std.testing.expect(!arb.isAudioActive());
     const l_stt = arb.acquire(.stt, 500 << 20, 1_000);
+    try std.testing.expect(arb.isAudioActive());
     try std.testing.expectEqual(@as(u64, 16640 - 604), mock.moe_mib);
     arb.release(l_stt, true, 1_200);
+    try std.testing.expect(!arb.isAudioActive());
     try std.testing.expectEqual(Residency.gpu_resident, arb.snapshot().stt.state);
 
     // TTS borrows 700 MiB while STT is still warm (total aux = 1200 MiB + 104 MiB slab = 1304 MiB).
     const l_tts = arb.acquire(.tts, 700 << 20, 1_500);
+    try std.testing.expect(arb.isAudioActive());
     try std.testing.expectEqual(@as(u64, 16640 - 1304), mock.moe_mib);
     arb.release(l_tts, true, 2_000);
+    try std.testing.expect(!arb.isAudioActive());
 
     // At t = 50s: neither TTL expired.
     try std.testing.expectEqual(@as(u32, 0), arb.tickEvictions(50_000));

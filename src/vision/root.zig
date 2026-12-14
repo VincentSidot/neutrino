@@ -14,6 +14,8 @@ pub const PreprocessOpts = image.PreprocessOpts;
 pub const PreprocessedImage = image.PreprocessedImage;
 /// Ephemeral GPU ViT encoder instance (`0 MiB` VRAM at rest).
 pub const VisionEncoder = encoder.VisionEncoder;
+/// Weight & activation quantization mode for `VisionEncoder` (`int8_rht`, `int8`, `bf16`).
+pub const QuantMode = encoder.QuantMode;
 /// Encoded visual embeddings `[nx * ny, d_model]` and grid dimensions.
 pub const EncodedImage = encoder.EncodedImage;
 /// Optional callback to borrow temporary VRAM headroom from Elastic MoE during vision encode.
@@ -21,4 +23,5 @@ pub const VramBorrowHook = encoder.VramBorrowHook;
 
 test {
     _ = image;
+    _ = encoder;
 }

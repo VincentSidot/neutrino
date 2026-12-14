@@ -163,8 +163,8 @@ test "end-to-end Qwen4 multimodal vision + M-RoPE prefill + decode matches llama
             nb += @as(f64, r) * @as(f64, r);
         }
         const cos = dot / (@sqrt(na) * @sqrt(nb));
-        std.debug.print("[vision] zig_jpeg -> GPU ViT vs llama.cpp: cos={d:.6}\n", .{cos});
-        try testing.expect(cos > 0.997);
+        std.debug.print("[vision] zig_jpeg -> GPU ViT ({s}) vs llama.cpp: cos={d:.6}\n", .{ @tagName(enc.quant_mode), cos });
+        try testing.expect(cos > 0.995);
     }
 
     // 4. Load Qwen4-35B-A3B backbone + prefill engine + PLE + tokenizer.

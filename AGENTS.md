@@ -39,6 +39,11 @@ No CUDA C++, no `nvcc` in the build.
   description and its blocks.
 - **Measure, then optimise.** Every step has a number before and after.
 - **Correct before fast.** Every optimisation re-runs the correctness checks.
+- **Prove fast, then specialize — with cheap guardrails on pass 1.** Move fast
+  to prove a feature or engine end to end before deep optimisation; defer heavy
+  specialisation to a measured second pass (tracked as a ticket), *but* apply
+  cheap pass-1 hygiene (shared hooks, right allocator lifetime, no obvious
+  `O(N²)` or per-token heap churn) so prototypes stay easy to harden.
 - **Understand the hardware.** Read the SASS; know the bandwidth and latency
   budget of each kernel.
 
@@ -197,10 +202,33 @@ The GPU also drives the desktop (Hyprland). Breaking it means a reboot.
 
 ## Code conventions
 
-- `zig fmt` formatting; `zig build lint` clean of errors.
+- `zig fmt` formatting; `zig build lint` clean of errors and warnings.
 - Public functions: explicit error sets and a `///` doc comment.
 - No hidden allocations: allocators are passed in. No global mutable state,
   except kernel shared-memory buffers.
+- **Reuse shared plumbing on pass 1 (avoid copy-paste bridges).** Before adding
+  a new auxiliary engine or stage, wire into shared hooks/loaders (`VramArbiter`,
+  `weights.safetensors`, `cuda` transfers, shared device primitives) instead of
+  duplicating ceiling checks or bridge structs. Split host files when they pass
+  ~1,500 lines or mix 3+ responsibilities (never split hand-tuned SASS kernels
+  without `tools/ptx_same.py`).
+- **Match the Zig allocator to the lifetime:**
+  - Per-request / per-call temporaries: `ArenaAllocator` (reuse with
+    `.reset(.retain_capacity)` on workers/engines) rather than scattered
+    `gpa.alloc` + `defer`.
+  - Bounded hot formatting (SSE chunks, HTTP errors, small JSON, short chunks):
+    stack `FixedBufferAllocator` / `StackFallbackAllocator`.
+  - Inner decode, audio-frame, and token loops: **zero steady-state heap
+    allocations** — pre-allocate ring/scratch buffers and reuse via
+    `.clearRetainingCapacity()`.
+  - Fixed-size large buffers (e.g. recurrent snapshots): single contiguous slab
+    or pool rather than N small allocations.
+- **Avoid obvious data-structure traps on pass 1; specialize on pass 2.** Don't
+  introduce `O(N²)` rescans, `O(K)` linear rescans inside `O(V)` loops, or
+  string-concat `StringHashMap` lookups in inner loops (prefer integer keys,
+  heaps/bitsets, intrusive links, and SoA hot/cold splits once tables grow past
+  a few hundred entries). Keep pass-1 structures simple when `N` is tiny, and
+  log a measured follow-up ticket once the prototype proves out.
 - Comments explain *why*, with the measurement or reference behind a number.
 - Commit messages: `[TAG] scope: summary`, with tags such as `[ADD]`, `[FIX]`,
   `[TUNE]`, `[PERF]`, `[DOC]`.

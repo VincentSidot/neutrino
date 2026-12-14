@@ -1,7 +1,7 @@
 ---
 id: 76
 title: Async task wakeup -> main model re-trigger with voice self-interrupt & heard_bytes rewrite
-status: OPEN
+status: CLOSED
 priority: high
 area: tau
 target: lot14-voice
@@ -35,14 +35,16 @@ When a background `delegate_async` sub-agent finishes, route its completion dire
    - Surface completed async tasks and persist them into session context (with optional auto-synthesis turn when idle).
 
 ### Acceptance Criteria
-- [ ] Unit/E2E test in `tau`: `delegate_async` completion feeds back into session history and triggers a main-model turn seeing the result (plus a follow-up turn referencing it without calling `task_status`).
-- [ ] Voice `speaking` self-interrupt test: `heard_bytes` truncates the interrupted assistant node cleanly before the wakeup turn runs.
-- [ ] Voice `recording` deferral test: task completing while mic is open waits and merges with the user's utterance without cutting capture.
-- [ ] Live manual test in `tau voice` (`neutrino-serve` `voice-1m` + `tau daemon`).
+- [x] Unit/E2E test in `tau`: `delegate_async` completion feeds back into session history via `source="task"`, guards against duplicate `delegate_async` re-delegation loops, triggers a main-model wakeup turn seeing the result, and a follow-up turn answers directly from session context without `task_status`.
+- [x] Voice `speaking` self-interrupt test: `interruptActive` computes exact UTF-8 `heard_bytes` via `HeardMapper`, marks `cut_bytes`, increments epoch, and cancels cleanly before the wakeup turn runs.
+- [x] Voice `recording` deferral test: `task_done` arriving while `.recording` buffers into `pending_task_notes` without cutting mic capture and bundles onto the user's incoming utterance on release.
+- [x] Live RTX 3090 E2E test (`neutrino-serve` `voice-1m` + `tau daemon`): `delegate_async` (`t-1`) -> `task_done` -> `source="task"` main-model wakeup (`tools=[]`, `"Zig 0.17.1"`) -> follow-up turn (`tool_mode="none"`, `"0.17.1"`).
 
 ## Log
 
 - 2026-12-14 created (OPEN)
+- 2026-12-14 implemented `source`/`task_id` on `protocol.TurnRequest`, terminal wakeup formatting + `delegate_async` anti-loop guard in `tau/src/core/root.zig`, 3-state voice policy (`idle` wakeup, `speaking`/`thinking` self-interrupt + `heard_bytes` cut + wakeup, `recording` deferred bundling) in `tau/src/voice/root.zig`, and `tau chat` idle wakeup in `tau/src/cli/chat.zig`. Verified with unit tests (core + voice), `zlinter` (`No issues!`), and live RTX 3090 E2E (`Swift-Qwen4-35B-A3B`).
+- 2026-12-14 OPEN -> CLOSED: Implemented source=task wakeup with delegate_async anti-loop guard, 3-state voice interruption policy (idle/speaking self-interrupt + heard_bytes/recording deferral), and chat wakeup; verified via unit tests and live RTX 3090 E2E.
 
 ## Attachments
 

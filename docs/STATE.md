@@ -209,7 +209,12 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `NEUTRINO_LOG`/`--log-level` per-scope filtering and `std.log.scoped` across all serving/auxiliary
   subsystems, `0` residual runtime `std.debug.print`), and `#91` (generic `Session(Spec)` /
   `DefaultSession` driven by `ServeSpec`, zero model-name leaks outside `models/`/`blocks/`,
-  leak-checked CPU unit tests on `layout.zig` & `jev/engine.zig`) closed;
+  leak-checked CPU unit tests on `layout.zig` & `jev/engine.zig`), and `#108`
+  (QA hardening: expanded `zlinter` rules + custom `no_debug_print` / `no_host_global_vars`,
+  `std.testing.fuzz` + `checkAllAllocationFailures` + steady-state 0-alloc tests across
+  `weights`/`vision`/`audio`/`tokenizer`/`serve`, `tools/gpu_sanitizer.py` passing all 4
+  `compute-sanitizer` tools with 0 errors on `gpu-levels`, `tools/sass_budget.py` 0-spill/0-stack
+  gate, `tools/py_lint.py`, and tiered `zig build qa` / `qa-full` + `.githooks/pre-push`) closed;
   `#88` `VramArbiter v2` atomic orchestrator (Lots 1–3 core landed:
   sovereign controller, GDSF cascade, EWMA Markov predictor,
   `/v1/vram/{status,policy,workflows}`; Lot 3.4 async `copy_stream` worker + 3090

@@ -103,9 +103,13 @@ pub const ColorMode = enum(u8) {
 };
 
 // Process-wide immutable-after-startup logger configuration (configured once in `main` before spawning threads).
+// zlinter-disable-next-line no_host_global_vars - Process-wide std_options.logFn state required by std.log ABI
 var g_default_level: std.atomic.Value(u8) = .init(@backingInt(std.log.Level.info));
+// zlinter-disable-next-line no_host_global_vars - Process-wide std_options.logFn state required by std.log ABI
 var g_rule_count: std.atomic.Value(usize) = .init(0);
+// zlinter-disable-next-line no_host_global_vars - Process-wide std_options.logFn state required by std.log ABI
 var g_rules: [max_scope_rules]ScopeRule = @splat(.{});
+// zlinter-disable-next-line no_host_global_vars - Process-wide std_options.logFn state required by std.log ABI
 var g_use_color: std.atomic.Value(u8) = .init(0); // 0 = unset/auto, 1 = plain, 2 = ansi
 
 /// Configures the process-wide runtime log filter from `spec` (called at startup before spawning threads).

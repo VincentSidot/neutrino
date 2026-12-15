@@ -87,6 +87,7 @@ fn expectFixture(format: quant.Format, raw: []const u8, expected: []const u8) !v
             const want = std.mem.readInt(u32, expected[(row * row_elems + index) * 4 ..][0..4], .little);
             const got: u32 = @bitCast(value(layout, device, row_elems, index));
             if (want != got) {
+                // zlinter-disable-next-line no_debug_print - test-only fixture diagnostic
                 std.debug.print("{t} row {d} element {d}: want 0x{x:0>8}, got 0x{x:0>8}\n", .{ format, row, index, want, got });
                 return error.TestExpectedEqual;
             }

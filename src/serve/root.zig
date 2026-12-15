@@ -68,4 +68,5 @@ test {
     _ = openai;
     _ = hub;
     _ = http;
+    _ = @import("qa_test.zig");
 }

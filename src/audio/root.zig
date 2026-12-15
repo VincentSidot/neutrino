@@ -396,4 +396,5 @@ test {
     _ = jev.whisper_mel;
     _ = jev.gguf;
     _ = jev.engine;
+    _ = @import("qa_test.zig");
 }

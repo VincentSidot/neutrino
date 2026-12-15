@@ -290,7 +290,7 @@ pub const QwenImage21Pipeline = struct {
         defer tok_res.deinit(gpa);
 
         // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB), skipped on prompt cache hit (`#86`).
-        var uncached_cond: ?te_mod.TextConditioning = null;
+        var uncached_cond: ?te_mod.ConditionResult = null;
         defer if (uncached_cond) |*c| c.deinit(gpa);
 
         var cond_hidden: []const f32 = &.{};
@@ -309,7 +309,7 @@ pub const QwenImage21Pipeline = struct {
             };
             const t_te1 = std.Io.Timestamp.now(io, .awake);
             te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
-            const cached = self.te_cache.storeOwned(gpa, tok_res.ids, cond.hidden, cond.n_tokens, cond.dim) catch false;
+            const cached = self.te_cache.storeOwned(gpa, tok_res.ids, cond.hidden, cond.n_tokens, cond.hidden_dim) catch false;
             if (cached) {
                 const hit = self.te_cache.lookup(tok_res.ids).?;
                 cond_hidden = hit.hidden;
@@ -518,7 +518,7 @@ pub const Ideogram46Pipeline = struct {
 
         // 3. Ephemeral Qwen3-VL 8B 13-layer tap encoder (`[seq, 53248]`, `~7.4 GiB -> 0 MiB`),
         //    skipped completely on prompt cache hit (`0.0 ms`, `#86`).
-        var uncached_cond: ?te_mod.TextConditioning = null;
+        var uncached_cond: ?te_mod.ConditionResult = null;
         defer if (uncached_cond) |*c| c.deinit(gpa);
 
         var cond_hidden: []const f32 = &.{};
@@ -540,7 +540,7 @@ pub const Ideogram46Pipeline = struct {
             };
             const t_te1 = std.Io.Timestamp.now(io, .awake);
             te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
-            const cached = self.te_cache.storeOwned(gpa, ids, cond.hidden, cond.n_tokens, cond.dim) catch false;
+            const cached = self.te_cache.storeOwned(gpa, ids, cond.hidden, cond.n_tokens, cond.hidden_dim) catch false;
             if (cached) {
                 const hit = self.te_cache.lookup(ids).?;
                 cond_hidden = hit.hidden;

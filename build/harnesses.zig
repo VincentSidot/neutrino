@@ -6,6 +6,7 @@ const zlinter = @import("zlinter");
 const nvptx = @import("nvptx.zig");
 const audio_build = @import("audio.zig");
 const profiles = @import("profiles.zig");
+const qa_build = @import("qa.zig");
 
 /// Bundle of modules and kernel images passed from `build.zig` into harness setup.
 pub const Context = struct {
@@ -152,6 +153,7 @@ pub fn configure(b: *std.Build, ctx: Context) void {
     b.step("test-barrier", "Stress test of the grid barrier on the card").dependOn(&barrier_run.step);
     test_gpu_step.dependOn(&barrier_run.step);
     ctx.test_step.dependOn(&barrier_test.step);
+    qa_build.configure(b, levels_test, barrier_test);
 
     // 4. Reference dumps (`test-ref`, `test-layer`, `test-inkling`, `test-qwen4-layer`, `test-qwen4`).
     const home = b.graph.environ_map.get("HOME") orelse "";
@@ -415,6 +417,15 @@ pub fn addFmtAndLint(b: *std.Build) void {
         lint.addRule(.{ .builtin = .require_exhaustive_enum_switch }, .{});
         lint.addRule(.{ .builtin = .no_inferred_error_unions }, .{});
         lint.addRule(.{ .builtin = .require_doc_comment }, .{});
+        lint.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
+        lint.addRule(.{ .builtin = .require_errdefer_dealloc }, .{ .severity = .@"error" });
+        lint.addRule(.{ .builtin = .no_panic }, .{
+            .severity = .@"error",
+            .exclude_panic_with_content = &.{"OOM"},
+        });
+        lint.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{ .severity = .@"error" });
+        lint.addCustomRule("no_debug_print", b.path("build/lint_rules/no_debug_print.zig"), .{});
+        lint.addCustomRule("no_host_global_vars", b.path("build/lint_rules/no_host_global_vars.zig"), .{});
         break :lint lint.build();
     });
 }

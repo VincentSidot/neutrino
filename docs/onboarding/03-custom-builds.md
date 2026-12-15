@@ -1,119 +1,90 @@
-# 03 — Custom Builds (Compile Exactly What You Want)
+# 03 — Custom Builds
 
-Because `neutrino` specializes kernel layouts, KV quantization, slot counts, and auxiliary backends at `comptime`, you choose the exact feature set you want when running `zig build`.
-
-You have two ways to configure a build:
-1. **Pick a named profile** from `profiles/*.zon` (`-Dprofile=<name>`).
-2. **Override or combine explicit `-D` flags** (explicit flags always override profile values).
+`neutrino` specializes scheduler mode, KV layout, context ceiling, and audio backends at `comptime`. Select a base profile (`-Dprofile=<name|path>`) and override any field with explicit `-D` flags.
 
 ---
 
 ## 1. Built-in Profiles (`zig build profiles`)
 
-List all profiles anytime with:
+| Profile | Slots | `max_rows` | `prefill_rows` | `max_ctx` | KV Tier | Elastic VRAM | STT/TTS | Target Use |
+|---|---|---|---|---|---|---|---|---|
+| `solo-32k` | 1 | 4 | 1024 | 32k | SealKV `q4_1` (VRAM) | Off | Off | Max-speed single-client + MTP |
+| `solo-1m` | 1 | 4 | 1024 | 1M | SealKV `q4_1` + Host + 2048 LRU | Off | Off | Single-client 1M context |
+| `full-1m` | 4 | 6 | 1024 | 1M | SealKV `q4_1` + Host + 512 LRU | On | Off | Multi-client + Elastic VRAM |
+| `voice-1m` | 4 | 6 | 1024 | 1M | SealKV `q4_1` + Host + 512 LRU | On | **On** | Full multimodal + voice stack |
+| `low-vram-elastic` | 4 | 4 | 256 | 64k | SealKV `q4_1` + Host + 1024 LRU | On | Off | Coexisting with other GPU workloads |
 
-```sh
-zig build profiles
-```
-
-| Profile | Slots | Max Context | KV Mode | Elastic VRAM | STT & TTS | Best For |
-|---|---|---|---|---|---|---|
-| `solo-32k` | `1` | `32,768` | SealKV `q4_1` (VRAM) | Off | Off | Fastest single-client chat/coding with MTP |
-| `solo-1m` | `1` | `1,048,576` | SealKV `q4_1` + Host RAM + 2048 hot blocks | Off | Off | Single-client ultra-long context (up to 1M tokens) |
-| `full-1m` | `4` | `1,048,576` | SealKV `q4_1` + Host RAM + 512 hot blocks | **On** | Off | Multi-client server (e.g. `tau` + sub-agents + Web UI) |
-| `voice-1m` | `4` | `1,048,576` | SealKV `q4_1` + Host RAM + 512 hot blocks | **On** | **On** | Full multimodal stack (LLM + Vision + STT + TTS + Jev + Image Gen) |
-| `low-vram-elastic` | `4` | `65,536` | SealKV `q4_1` + Host RAM + 1024 hot blocks | **On** | Off | Sharing the GPU with Blender, games, or other CUDA apps |
-
-> **Note:** Vision (`mmproj`), Audio Decide (`Jev-Tiny`), and Image Gen/Edit are always compiled into `neutrino-serve` (they hold `0 MiB` VRAM unless configured and called). Only **STT** (`-Denable-stt=true`) and **TTS** (`-Denable-tts=true`) are compile-time opt-ins because they carry larger dedicated NVPTX kernel sets.
+Vision, Jev-Tiny, and Image Gen/Edit are always compiled in (`0 MiB` VRAM unless configured/invoked). Only STT (`-Denable-stt=true`) and TTS (`-Denable-tts=true`) are compile-time opt-ins.
 
 ---
 
-## 2. Complete `-D` Build Options Reference
+## 2. `-D` Build Options Matrix
 
 ### Model & Precision
-| Flag | Default | What It Controls |
+| Flag | Default | Effect |
 |---|---|---|
-| `-Dprofile=<name\|path>` | *(none)* | Loads defaults from `profiles/<name>.zon` or any `.zon` path |
+| `-Dprofile=<name\|path>` | *(none)* | Load defaults from `profiles/<name>.zon` or a `.zon` file path |
 | `-Dtarget-model=<name>` | `toy` | Target for `run`, `test`, `ptx`, `sass`, `assemble` (`toy`, `inkling2_mini`, `qwen4_35b_a3b`, `qwen4_mtp`) |
-| `-Dact-bits=8\|16` | `16` | Activation quantization for `dp4a`: `8` for Qwen4 headline speed, `16` for Inkling reference parity |
+| `-Dact-bits=8\|16` | `16` | Activation quantization for `dp4a` (`8` for Qwen4 speed, `16` for Inkling reference parity) |
 
-### Concurrency, Batching & Context
-| Flag | Default | What It Controls |
+### Scheduling, Batching & Context
+| Flag | Default | Effect |
 |---|---|---|
-| `-Dmax-slots=<N>` | `1` | Active concurrent sequence slots. `1` compiles `SoloSession`; `> 1` compiles `ContinuousScheduler` (paged multi-client + CoW radix + queued requests) |
-| `-Dmax-rows=<N>` | `1` | Token rows processed per decode step (`4` for solo MTP, `6` for multi-client / MTP `K<=5`) |
-| `-Dprefill-rows=<N>` | `32` | Batched prefill chunk size (up to `1024`; `1024` gives peak prefill throughput, `256` uses less scratch VRAM) |
-| `-Dmax-ctx=<N>` | `0` | Context length override in tokens (`0` = model default; e.g. `32768`, `65536`, `1048576`) |
+| `-Dmax-slots=<N>` | `1` | `1` compiles `SoloSession`; `> 1` compiles `ContinuousScheduler` (paged multi-client + CoW radix) |
+| `-Dmax-rows=<N>` | `1` | Rows per decode step (`4` solo MTP, `6` multi-client / MTP `K<=5`) |
+| `-Dprefill-rows=<N>` | `32` | Batched prefill chunk cap (up to `1024`) |
+| `-Dmax-ctx=<N>` | `0` | Context ceiling override in tokens (`0` = model default) |
 
-### KV Cache & Elastic VRAM
-| Flag | Default | What It Controls |
+### KV Cache & Elastic MoE
+| Flag | Default | Effect |
 |---|---|---|
-| `-Dkv-q4-1=true` | `false` | SealKV 4-bit (`RHT256 + q4_1 + Sink16`, `3.2×` smaller than F16) — recommended for Qwen4 |
-| `-Dkv-q8-0=true` | `false` | 8-bit KV cache (`q8_0`, `~3×` smaller than F16) — alternative if you prefer 8-bit over 4-bit |
-| `-Dkv-host=true` | `false` | Store full-context KV in zero-copy pinned host RAM (required for 256k–1M context) |
-| `-Dkv-hot-blocks=<N>` | `0` | Per-QSA-layer VRAM hot LRU cache in 4-token blocks when `-Dkv-host=true` (e.g. `512`, `1024`, `2048`) |
-| `-Delastic-vram=true` | `false` | Enable dynamic MoE expert VRAM slabs + pinned host mirror (`--auto-vram`, `--vram-ceiling`, `/v1/vram/budget`) |
+| `-Dkv-q4-1=true` | `false` | SealKV 4-bit (`RHT256 + q4_1 + Sink16`, `3.2×` smaller than F16) |
+| `-Dkv-q8-0=true` | `false` | 8-bit KV (`q8_0`, `~3×` smaller than F16) |
+| `-Dkv-host=true` | `false` | Zero-copy pinned host RAM KV store (required for 256k–1M ctx) |
+| `-Dkv-hot-blocks=<N>` | `0` | Per-QSA-layer VRAM LRU size in 4-token blocks when `-Dkv-host=true` |
+| `-Delastic-vram=true` | `false` | Dynamic `104 MiB` MoE VRAM slabs + pinned host mirror |
 
-### Speculative Decoding (MTP)
-| Flag | Default | What It Controls |
+### MTP Speculative Decoding
+| Flag | Default | Effect |
 |---|---|---|
 | `-Dmtp-head-q4k=true` | `false` | Requantize MTP draft LM head to full-vocab SoA `Q4_K` (`~273 MiB` VRAM, zero language bias) |
-| `-Dmtp-draft-vocab=<N>` | `0` | Vocabulary prefix shortlist for MTP draft head (`0` = full vocab; `65536` is standard in profiles) |
+| `-Dmtp-draft-vocab=<N>` | `0` | Vocabulary prefix shortlist for MTP draft head (`0` = full vocab; `65536` in standard profiles) |
 
-### Audio Backends & Build Speed
-| Flag | Default | What It Controls |
+### Audio, Build Speed & Profiling
+| Flag | Default | Effect |
 |---|---|---|
-| `-Denable-stt=true` | `false` | Compile native NVPTX Cohere Transcribe 2.0 Nano STT kernels into `neutrino-serve` |
-| `-Denable-tts=true` | `false` | Compile native NVPTX VoXtream3 + Mimi Streaming TTS kernels into `neutrino-serve` |
-| `-Dfast-host=true` | `false` | Build host binary in `.Debug` (`~8 s` rebuild) while GPU NVPTX kernels stay `.ReleaseFast` |
-| `-Dstrip=true` | `false` | Strip debug symbols from `ReleaseSafe` `neutrino-serve` (`~10 s` faster build) |
-| `-Dcubin=false` | `true` (if `ptxas` found) | Embed raw PTX instead of `ptxas`-assembled cubin (JIT-compiled by NVIDIA driver at load time) |
-| `-Dclock=true` | `false` | Instrument kernels with SM cycle counters for `tools/clock_table.py` (benchmarking only) |
-| `-Dpack=false` | `true` | Launch small fused phases individually so `nsys` can time each one separately (profiling only) |
+| `-Denable-stt=true` | `false` | Embed native NVPTX Cohere2 STT kernels |
+| `-Denable-tts=true` | `false` | Embed native NVPTX VoXtream3 + Mimi TTS kernels |
+| `-Dfast-host=true` | `false` | `.Debug` host binary (`~8 s` rebuild) while GPU kernels stay `.ReleaseFast` |
+| `-Dstrip=true` | `false` | Strip debug info from `ReleaseSafe` `neutrino-serve` (`~10 s` faster build) |
+| `-Dcubin=false` | `true` (if `ptxas` present) | Embed raw PTX instead of `ptxas`-assembled cubin |
+| `-Dclock=true` | `false` | SM cycle counter instrumentation for `tools/clock_table.py` |
+| `-Dpack=false` | `true` | Unpack small fused phases for per-phase `nsys` timing |
 
 ---
 
-## 3. Concrete Build Recipes
+## 3. Recipes
 
-### Recipe A: Fastest possible solo coding/chat server (32k ctx)
 ```sh
+# Max-speed solo 32k
 zig build build-serve -Dprofile=solo-32k -Dstrip=true
-```
 
-### Recipe B: Full daily-driver server (1M ctx, multi-client, Elastic VRAM, Vision, Voice STT+TTS, Jev, Image Gen)
-```sh
+# Full multimodal + voice 1M
 zig build build-serve -Dprofile=voice-1m -Dstrip=true
-```
 
-### Recipe C: Solo 32k, but with native STT + TTS enabled (override a profile!)
-```sh
+# Solo 32k + native STT/TTS (profile override)
 zig build build-serve -Dprofile=solo-32k -Denable-stt=true -Denable-tts=true
-```
 
-### Recipe D: Multi-client 128k context with Elastic VRAM, no audio, custom prefill chunk
-```sh
-zig build build-serve \
-  -Dprofile=full-1m \
-  -Dmax-ctx=131072 \
-  -Dprefill-rows=512
-```
+# Custom multi-client 128k with smaller prefill scratch
+zig build build-serve -Dprofile=full-1m -Dmax-ctx=131072 -Dprefill-rows=512
 
-### Recipe E: Fast host-code iteration while developing HTTP/scheduler features (`~8 s`)
-```sh
+# Fast host iteration (~8 s rebuild)
 zig build build-serve -Dprofile=solo-32k -Dfast-host=true
-```
 
-### Recipe F: Build & run unit tests for Inkling 2 Mini
-```sh
-zig build test -Dtarget-model=inkling2_mini
-```
-
-### Recipe G: Custom reusable `.zon` profile
-You can save your own profile anywhere and pass its path:
-```sh
-zig build build-serve -Dprofile=my-custom-profile.zon
+# Custom .zon profile file
+zig build build-serve -Dprofile=path/to/custom.zon
 ```
 
 ---
 
-**Next:** [04 — Usage & Testing](04-usage-and-testing.md)
+**Next:** [04 — Usage & Verification](04-usage-and-testing.md)

@@ -1,174 +1,98 @@
-# 04 — Usage & Testing
+# 04 — Usage & Verification
 
-This guide covers running `neutrino-serve`, calling its HTTP/SSE APIs, managing VRAM at runtime, and testing your build.
+## 1. Runtime Configuration & Logging
 
----
-
-## 1. Launching `neutrino-serve`
-
-Configuration follows strict precedence:
-```text
-built-in defaults  <  --config <file.zon|file.json>  <  explicit CLI flags
-```
-
-Start from a config file and override any flag on the command line:
+Precedence: `built-in defaults < --config <file.zon|file.json> < explicit CLI flags`.
 
 ```sh
-./zig-out/bin/neutrino-serve --config configs/serve.local.zon --port 8081
-```
-
-Or build and run in one command:
-
-```sh
-zig build serve -Dprofile=solo-32k -- --config configs/serve.local.zon
-```
-
-Print all CLI flags:
-
-```sh
+./zig-out/bin/neutrino-serve --config serve.zon --port 8081
+# Build + launch directly:
+zig build serve -Dprofile=solo-32k -- --config serve.zon
+# Full CLI flag reference:
 ./zig-out/bin/neutrino-serve --help
 ```
 
-### Runtime Logging
-Control structured logs via `NEUTRINO_LOG` or `--log-level` (no rebuild needed):
-```sh
-NEUTRINO_LOG=info ./zig-out/bin/neutrino-serve --config configs/serve.local.zon
-NEUTRINO_LOG=info,http=debug ./zig-out/bin/neutrino-serve --config configs/serve.local.zon
-```
+Structured logging is filtered at runtime via `NEUTRINO_LOG` or `--log-level` (e.g. `info`, `debug`, `info,http=debug`).
 
 ---
 
-## 2. Core HTTP Endpoints
+## 2. HTTP / SSE API Surface
 
-### Health, Models & Built-in Dashboards
-```sh
-curl -s http://127.0.0.1:8081/health | jq .
-curl -s http://127.0.0.1:8081/v1/models | jq .
-```
-- **Embedded Web UI:** open `http://127.0.0.1:8081/` in a browser.
-- **Live Metrics Dashboard:** open `http://127.0.0.1:8081/metrics` (JSON on `/v1/metrics`).
+### Health, Models & Telemetry
+- `GET /health`, `GET /v1/models`
+- `GET /` (embedded Web UI), `GET /metrics` (HTML dashboard), `GET /v1/metrics` (JSON)
 
-### Chat Completions (Streaming SSE + Tool Restrictions)
-```sh
-curl -N http://127.0.0.1:8081/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen4-35b-a3b",
-    "stream": true,
-    "messages": [{"role": "user", "content": "Explain SealKV in two sentences."}],
-    "max_tokens": 128
-  }'
-```
+### Chat & Completions
+- `POST /v1/chat/completions`, `POST /v1/completions` (JSON or `stream: true` SSE).
+- Native extensions:
+  - `allowed_tools` / `tool_mode` — sampler-level tool masking with zero KV cache invalidation.
+  - `cache_namespace` / `cache_policy: "pin"` — Radix / L3 disk KV isolation & pinning.
+  - `image_url` (base64 PNG/JPEG data URI) — invokes ephemeral INT8 Vision encoder when `.mmproj` is configured.
 
-Key `neutrino` extensions on `/v1/chat/completions`:
-- `allowed_tools` & `tool_mode` — restrict callable tools via sampler mask without invalidating the KV prefix cache.
-- `cache_namespace` & `cache_policy` (`"pin"`) — isolate and pin Radix/L3 disk KV prefixes.
-- Multimodal `image_url` (data URI PNG/JPEG) — automatically triggers the ephemeral INT8 Vision encoder when `.mmproj` is configured.
-
-### Free Fork / Merge Sessions
-Create a persistent branchable session, fork it in `< 1 ms` (CoW), or merge branches:
-- `POST /v1/sessions`
-- `POST /v1/sessions/:id/fork`
-- `POST /v1/sessions/merge`
+### Sessions & Cache Control
+- `POST /v1/sessions` — create persistent branchable session.
+- `POST /v1/sessions/:id/fork` — `< 1 ms` CoW fork.
+- `POST /v1/sessions/merge` — longest-branch CoW + exact delta replay.
 - `POST /v1/cache/pin` / `DELETE /v1/cache/namespace/:ns`
 
-### Audio Endpoints (`0 MiB` VRAM at rest)
-Requires `-Denable-stt=true` / `-Denable-tts=true` (included in `voice-1m`) and model paths in your config:
-
-- **Speech-to-Text (`POST /v1/audio/transcriptions`):**
-  ```sh
-  curl -s -F file=@sample.wav "http://127.0.0.1:8081/v1/audio/transcriptions?mood=true" | jq .
-  ```
-- **Text-to-Speech (`POST /v1/audio/speech`):**
-  ```sh
-  curl -s http://127.0.0.1:8081/v1/audio/speech \
-    -H "Content-Type: application/json" \
-    -d '{"input": "Hello from neutrino.", "voice": "amy", "style": "warm", "speed": 1.0}' \
-    --output out.wav
-  ```
-- **Full-Duplex Streaming TTS:** `POST /v1/audio/speech/stream` (word-in / PCM-out, used by `tau voice`).
-- **Audio Decision (`POST /v1/audio/decide`):** Jev-Tiny End-of-Utterance, barge-in, and mood detection.
+### Audio (`0 MiB` VRAM at rest)
+Requires `-Denable-stt=true` / `-Denable-tts=true` (included in `voice-1m`) and configured weights:
+- `POST /v1/audio/transcriptions` (`?mood=true` enables Jev-Tiny mood tagging)
+- `POST /v1/audio/speech` (`voice`, `style`, `speed`/`speaking_rate`)
+- `POST /v1/audio/speech/stream` (full-duplex word-in / PCM-out streaming)
+- `POST /v1/audio/decide` (Jev-Tiny EOU, barge-in, mood)
 
 ### Image Generation & Editing (`0 MiB` VRAM at rest)
-Requires `.image_dit`, `.image_te`, `.image_vae`, and `.image_tokenizer` in config:
-- `POST /v1/images/generations` (supports opt-in `taylorseer` / `dicache` acceleration)
+Requires `.image_dit`, `.image_te`, `.image_vae`, `.image_tokenizer`:
+- `POST /v1/images/generations` (opt-in `taylorseer` / `dicache` acceleration)
 - `POST /v1/images/edits`
 
-### Live VRAM Arbitration (`Elastic VRAM` + `VramArbiter`)
-Inspect live residency and adjust VRAM budgets without restarting the server:
-
+### Live VRAM Arbitration
 ```sh
-# Inspect VRAM status across LLM + auxiliary engines
 curl -s http://127.0.0.1:8081/v1/vram/status | jq .
-
-# Temporarily shrink MoE VRAM budget to 10 GiB (e.g. to launch Blender)
 curl -s -X POST http://127.0.0.1:8081/v1/vram/budget \
-  -H "Content-Type: application/json" \
-  -d '{"vram_budget_mib": 10240}' | jq .
+  -H "Content-Type: application/json" -d '{"vram_budget_mib": 10240}' | jq .
 ```
-
-Also available: `POST /v1/vram/policy` and `POST /v1/vram/workflows`.
+Also: `POST /v1/vram/policy`, `POST /v1/vram/workflows`.
 
 ---
 
-## 3. Testing & Verification
+## 3. Verification & Test Suites
 
-### Level 1 — CPU Unit Tests & Kernel Assembly (No GPU Required)
-Runs all host/shared unit tests, fuzz corpus, OOM failure injection, zero-alloc guards, and assembles NVPTX kernels via `ptxas`:
+### CPU unit tests & kernel assembly (no GPU required)
 ```sh
-zig build test
-```
-Run a single module's tests:
-```sh
-zig build test-serve
-zig build test-tokenizer
-zig build test-weights
+zig build test                          # all modules (unit + fuzz + OOM + 0-alloc) + ptxas assembly
+zig build test-serve                    # single module (test-tokenizer, test-weights, test-audio, ...)
+zig build qa                            # lint (0 warnings), tests, py_lint, doc_drift, file budgets, profile matrix
 ```
 
-### Level 2 — Fast QA Suite (Lint + Tests + Profile Matrix)
+### GPU smoke & numerical fingerprints
+Confirm `<= 22 GiB` peak VRAM headroom (`nvidia-smi`) before GPU runs:
 ```sh
-zig build qa
+zig build test-gpu                      # CUDA smoke + level tests
+zig build test-barrier                  # grid-barrier stress test
+python3 tools/check.py --model qwen4    # Qwen4 numerical fingerprints (tests/fingerprints.json)
+python3 tools/check.py --full           # Inkling + Qwen4 + long-context + prefill + scheduler
 ```
 
-### Level 3 — GPU Smoke & Numerical Fingerprint Suite
-Check `nvidia-smi` first to ensure VRAM headroom (`<= 22 GiB` peak).
-
-Low-level CUDA & grid-barrier smoke tests:
-```sh
-zig build test-gpu
-zig build test-barrier
-```
-
-Full Qwen4 numerical correctness suite against recorded fingerprints (`tests/fingerprints.json`):
-```sh
-python3 tools/check.py --model qwen4
-```
-
-Full cross-model suite (Inkling + Qwen4, plus long-context, prefill, and scheduler with `--full`):
-```sh
-python3 tools/check.py
-python3 tools/check.py --full
-```
-
-### Level 4 — Targeted GPU Subsystem Harnesses
-Pass `-Dmodel=<gguf> -Dref=<ref_dir>` when overriding default paths:
+### Targeted GPU harnesses (override paths via `-Dmodel=<gguf> -Dref=<ref_dir>`)
 - **LLM:** `test-qwen4-tokenizer`, `test-qwen4-layer`, `test-qwen4`, `test-qwen4-mtp`, `test-qwen4-prefill`, `test-qwen4-kv2tier`, `test-qwen4-prefix-cache`, `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`
 - **Multimodal:** `test-qwen4-vision`, `test-qwen4-stt` (`-Denable-stt=true`), `test-qwen4-tts` (`-Denable-tts=true`), `test-jev`
 - **Image Gen:** `test-image-gen-lot1`, `test-image-gen-vae`, `test-image-gen-dit`, `test-image-gen-e2e`, `test-ideogram46`
 
 ---
 
-## 4. Troubleshooting
+## 4. Common Diagnostics
 
 | Symptom | Cause & Fix |
 |---|---|
 | `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition` | Wrong Zig version (likely `0.16.0`). Check `zig version`; `build.zig.zon` requires `0.17.1`. |
-| `OutOfMemory` / CUDA OOM at startup | Another process (e.g. `llamacpp@router.service`) is holding VRAM. Check `nvidia-smi`, unload external models, or switch to `-Dprofile=low-vram-elastic` / lower `.vram_ceiling`. |
-| `InvalidConfig` on `--config` | Unknown field name or syntax error in `.zon`/`.json`. Compare against `configs/serve.example.zon`. |
-| `/v1/audio/transcriptions` or `/v1/audio/speech` returns unavailable | Binary was built without `-Denable-stt=true` / `-Denable-tts=true` (use `-Dprofile=voice-1m`), or model paths are unset in config. |
-| Slow build when editing only HTTP/server code | Pass `-Dfast-host=true` (`~8 s` host rebuild while keeping GPU kernels `.ReleaseFast`). |
+| CUDA OOM at startup | Insufficient free VRAM. Check `nvidia-smi`, free external GPU allocations, or use `-Dprofile=low-vram-elastic` / lower `.vram_ceiling`. |
+| `InvalidConfig` on `--config` | Unknown field or syntax error in `.zon`/`.json`; diff against `configs/serve.example.zon`. |
+| Audio endpoints unavailable | Binary built without `-Denable-stt=true` / `-Denable-tts=true` (use `voice-1m`), or model paths unset. |
+| Slow host rebuilds | Pass `-Dfast-host=true` (`~8 s` host rebuild, GPU kernels stay `.ReleaseFast`). |
 
 ---
 
-**Want to contribute or modify the engine?** Continue to [05 — Development Onboarding](05-development.md).
-**Want to connect an agent CLI / voice TUI to `neutrino-serve`?** See [../tau/docs/onboarding/README.md](../../../tau/docs/onboarding/README.md).
+**Contributing?** See [05 — Development Guide](05-development.md).
+**Agent harness (`tau`):** See [../tau/docs/onboarding/README.md](../../../tau/docs/onboarding/README.md).

@@ -19,6 +19,8 @@ pub const prefill = @import("prefill.zig");
 pub const sealkv = @import("sealkv.zig");
 /// Twig parallel tree speculative decoding helpers and NVPTX GDN kernels (`#97`, arXiv:2608.01651).
 pub const twig = @import("twig.zig");
+/// EVICT MoE-aware adaptive draft tree truncation for speculative decoding (`#102`, arXiv:2605.00342).
+pub const evict = @import("evict.zig");
 
 /// Dimensions of a Qwen4 (`qwen4exp`) model.
 pub const Dims = struct {
@@ -84,6 +86,11 @@ pub const Dims = struct {
     pub fn ssmConvChannels(self: Dims) u32 {
         return 2 * self.ssm_n_group * self.ssm_state_size + self.ssm_d_inner;
     }
+
+    /// Twig tree speculative decoding helpers (`#97`), re-exported for harnesses importing `models`.
+    pub const twig_api = twig;
+    /// EVICT MoE-aware adaptive draft tree pruning helpers (`#102`), re-exported for harnesses importing `models`.
+    pub const evict_api = evict;
 };
 
 /// Attention mechanism of a Qwen4 layer.
@@ -478,4 +485,5 @@ test "qwen4 gdn and qsa twig opt-in hooks" {
 test {
     _ = sealkv;
     _ = twig;
+    _ = evict;
 }

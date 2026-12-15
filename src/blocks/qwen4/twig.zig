@@ -54,6 +54,18 @@ pub const TopologyError = error{
     InvalidRootParent,
     /// Non-root node `i` must have `0 <= parent_idx[i] < i` (topological order).
     InvalidParentIndex,
+    /// Subtree bitmask must keep root node 0, stay within `0 .. n_nodes`, and be prefix-closed.
+    InvalidSubtreeMask,
+};
+
+/// Compacted prefix-closed subtree extracted from a `TreeTopology`.
+pub const Subtree = struct {
+    /// Valid, re-indexed topology containing only the surviving nodes (`0 .. n_nodes`).
+    topology: TreeTopology,
+    /// Maps each compacted node index `new_idx` back to its original node index.
+    orig_node_idx: [max_nodes]u8,
+    /// Bitmask of kept original node indices (bit 0 always set).
+    keep_mask: u8,
 };
 
 /// Geometry of a Gated DeltaNet layer for Twig tree recurrence.
@@ -328,6 +340,32 @@ pub const TreeTopology = struct {
                 out_mask[q * cols + kv] = self.canAttend(ctx_len, @intCast(q), @intCast(kv));
             }
         }
+    }
+
+    /// Extracts and compacts the prefix-closed subtree selected by `keep_mask`,
+    /// preserving topological order and returning the exact `orig_node_idx` map.
+    pub fn extractSubtree(self: TreeTopology, keep_mask: u8) TopologyError!Subtree {
+        const valid_mask: u8 = @intCast((@as(u16, 1) << @as(u4, @intCast(self.n_nodes))) - 1);
+        if ((keep_mask & 1) == 0 or (keep_mask & ~valid_mask) != 0) return error.InvalidSubtreeMask;
+
+        var old_to_new: [max_nodes]i8 = @splat(-1);
+        var orig_node_idx: [max_nodes]u8 = @splat(0);
+        var new_parents: [max_nodes]i8 = @splat(-1);
+        var kept: u8 = 0;
+
+        for (0..self.n_nodes) |old| {
+            if (((keep_mask >> @as(u3, @intCast(old))) & 1) == 0) continue;
+            if ((self.ancestor_mask[old] & keep_mask) != self.ancestor_mask[old]) return error.InvalidSubtreeMask;
+            orig_node_idx[kept] = @intCast(old);
+            old_to_new[old] = @intCast(kept);
+            new_parents[kept] = if (old == 0) -1 else old_to_new[@intCast(self.parent_idx[old])];
+            kept += 1;
+        }
+        return .{
+            .topology = try init(new_parents[0..kept]),
+            .orig_node_idx = orig_node_idx,
+            .keep_mask = keep_mask,
+        };
     }
 };
 

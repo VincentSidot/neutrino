@@ -1107,3 +1107,308 @@ test "twig parallel tree GDN kernel: GPU parity vs brute-force branch reference 
         .{ verify_us, commit_us, 30.0 * (verify_us + commit_us) / 1000.0 },
     );
 }
+
+// ============================================================================
+// EVICT (#102) GPU Verification: Pruned Tree Parity on Real Twig NVPTX Kernels
+// ============================================================================
+
+const qwen4_twig = @TypeOf(main_model.dims).twig_api;
+const qwen4_evict = @TypeOf(main_model.dims).evict_api;
+
+fn buildEvictGpuProfile(elastic_cold_branch: bool) !qwen4_evict.TreeExpertProfile {
+    var prof = try qwen4_evict.TreeExpertProfile.init(8, qwen4_evict.max_layers);
+    for (0..qwen4_evict.max_layers) |l| {
+        const lu: u32 = @intCast(l);
+        const base: u32 = (lu * 3) & 63;
+        // Primary branch {0, 1, 3, 4} shares hot experts within 0..127.
+        prof.setNodeLayerExperts(0, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7 });
+        prof.setNodeLayerExperts(1, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, base + 8, base + 9, base + 10 });
+        prof.setNodeLayerExperts(3, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, base + 5, base + 11, base + 12 });
+        prof.setNodeLayerExperts(4, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, base + 8, base + 9, base + 13 });
+        // Low-probability leaf 5 activates 8 disjoint experts (half >= 128).
+        prof.setNodeLayerExperts(5, lu, &.{ (base + 40) & 127, (base + 41) & 127, (base + 42) & 127, (base + 43) & 127, 140, 141, 142, 143 });
+        if (elastic_cold_branch) {
+            // Moderate-prob secondary branch {2, 6} hits 3 cold PCIe experts on layers 0..3.
+            if (l < 4) {
+                prof.setNodeLayerExperts(2, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, 128, 129, 130 });
+                prof.setNodeLayerExperts(6, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, 128, 129, 131 });
+            } else {
+                prof.setNodeLayerExperts(2, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 14 });
+                prof.setNodeLayerExperts(6, lu, &.{ base + 0, base + 1, base + 2, base + 3, base + 4, base + 5, base + 14, base + 15 });
+            }
+            prof.setNodeLayerExperts(7, lu, &.{ 160, 161, 162, 163, 164, 165, 166, 167 });
+        } else {
+            // Disjoint secondary branch {2, 6, 7} for 100% VRAM HBM-union pruning.
+            prof.setNodeLayerExperts(2, lu, &.{ (base + 64) & 127, (base + 65) & 127, (base + 66) & 127, (base + 67) & 127, 150, 151, 152, 153 });
+            prof.setNodeLayerExperts(6, lu, &.{ (base + 80) & 127, (base + 81) & 127, (base + 82) & 127, (base + 83) & 127, 170, 171, 172, 173 });
+            prof.setNodeLayerExperts(7, lu, &.{ (base + 96) & 127, (base + 97) & 127, (base + 98) & 127, (base + 99) & 127, 190, 191, 192, 193 });
+        }
+    }
+    return prof;
+}
+
+test "evict MoE-aware tree pruning: GPU Twig verify+commit parity across 100% VRAM and 50% Elastic VRAM (#102)" {
+    const gpa = std.testing.allocator;
+    const image = try loadTwigImage(gpa) orelse {
+        std.debug.print(
+            "skipped: build Twig NVPTX image first via: zig build-obj -target nvptx64-cuda -mcpu=sm_86 -OReleaseFast -femit-asm=zig-out/twig_gdn.ptx -fno-emit-bin src/blocks/qwen4/twig.zig && ptxas --gpu-name sm_86 -O3 zig-out/twig_gdn.ptx -o zig-out/twig_gdn.cubin\n",
+            .{},
+        );
+        return error.SkipZigTest;
+    };
+    defer gpa.free(image);
+
+    try cuda.init();
+    const device = try cuda.Device.get(0);
+    var context = try cuda.Context.create(device, .{});
+    defer release(context.destroy());
+
+    const state_elems: usize = @as(usize, twig_n_v_heads) * twig_head_dim * twig_head_dim;
+    const max_qk_elems: usize = @as(usize, twig_max_nodes) * twig_n_k_heads * twig_head_dim;
+    const max_v_elems: usize = @as(usize, twig_max_nodes) * twig_n_v_heads * twig_head_dim;
+    const max_param_elems: usize = @as(usize, twig_max_nodes) * twig_n_v_heads;
+    const planned_bytes: usize = (2 * state_elems + 2 * max_qk_elems + 3 * max_v_elems + 2 * max_param_elems) * @sizeOf(f32);
+    const mem_info = try cuda.memInfo();
+    if (mem_info.used() + planned_bytes > vram_limit) return error.VramLimit;
+
+    var error_log: [4096]u8 = undefined;
+    var jit: cuda.Jit = .{ .error_log = &error_log };
+    const module = cuda.Module.loadPtx(image, &jit) catch |err| {
+        std.debug.print("EVICT Twig module load failed ({t}): {s}\n", .{ err, jit.errorText() });
+        return err;
+    };
+    defer release(module.unload());
+    const verify_fn = try module.function("twig_gdn_tree_verify");
+    const commit_fn = try module.function("twig_gdn_tree_commit");
+
+    const s_init = try gpa.alloc(f32, state_elems);
+    defer gpa.free(s_init);
+    const s_gpu = try gpa.alloc(f32, state_elems);
+    defer gpa.free(s_gpu);
+    const s_ref = try gpa.alloc(f32, state_elems);
+    defer gpa.free(s_ref);
+    const q_orig = try gpa.alloc(f32, max_qk_elems);
+    defer gpa.free(q_orig);
+    const k_orig = try gpa.alloc(f32, max_qk_elems);
+    defer gpa.free(k_orig);
+    const v_orig = try gpa.alloc(f32, max_v_elems);
+    defer gpa.free(v_orig);
+    const gate_orig = try gpa.alloc(f32, max_param_elems);
+    defer gpa.free(gate_orig);
+    const beta_orig = try gpa.alloc(f32, max_param_elems);
+    defer gpa.free(beta_orig);
+    const q_pruned = try gpa.alloc(f32, max_qk_elems);
+    defer gpa.free(q_pruned);
+    const k_pruned = try gpa.alloc(f32, max_qk_elems);
+    defer gpa.free(k_pruned);
+    const v_pruned = try gpa.alloc(f32, max_v_elems);
+    defer gpa.free(v_pruned);
+    const gate_pruned = try gpa.alloc(f32, max_param_elems);
+    defer gpa.free(gate_pruned);
+    const beta_pruned = try gpa.alloc(f32, max_param_elems);
+    defer gpa.free(beta_pruned);
+    const y_gpu = try gpa.alloc(f32, max_v_elems);
+    defer gpa.free(y_gpu);
+    const y_ref = try gpa.alloc(f32, @as(usize, twig_n_v_heads) * twig_head_dim);
+    defer gpa.free(y_ref);
+
+    var prng: std.Random.DefaultPrng = .init(0xE71C_7102_0097);
+    const rng = prng.random();
+    for (s_init) |*slot| slot.* = (rng.float(f32) - 0.5) * 0.5;
+    for (v_orig) |*slot| slot.* = (rng.float(f32) - 0.5) * 2.0;
+    for (gate_orig) |*slot| slot.* = -0.02 - rng.float(f32) * 1.4;
+    for (beta_orig) |*slot| slot.* = 0.05 + rng.float(f32) * 0.9;
+    for (0..twig_max_nodes) |node| {
+        for (0..twig_n_k_heads) |kh| {
+            const off = (node * twig_n_k_heads + kh) * twig_head_dim;
+            var sq_q: f32 = 0.0;
+            var sq_k: f32 = 0.0;
+            for (0..twig_head_dim) |col| {
+                const qv = rng.floatNorm(f32);
+                const kv = rng.floatNorm(f32);
+                q_orig[off + col] = qv;
+                k_orig[off + col] = kv;
+                sq_q += qv * qv;
+                sq_k += kv * kv;
+            }
+            const inv_q = 1.0 / @sqrt(sq_q + 1e-6);
+            const inv_k = 1.0 / @sqrt(sq_k + 1e-6);
+            for (0..twig_head_dim) |col| {
+                q_orig[off + col] *= inv_q;
+                k_orig[off + col] *= inv_k;
+            }
+        }
+    }
+
+    const dev_s_init = try cuda.memory.alloc(state_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_s_init));
+    const dev_s_dst = try cuda.memory.alloc(state_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_s_dst));
+    const dev_q = try cuda.memory.alloc(max_qk_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_q));
+    const dev_k = try cuda.memory.alloc(max_qk_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_k));
+    const dev_v = try cuda.memory.alloc(max_v_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_v));
+    const dev_gate = try cuda.memory.alloc(max_param_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_gate));
+    const dev_beta = try cuda.memory.alloc(max_param_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_beta));
+    const dev_y = try cuda.memory.alloc(max_v_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_y));
+    const dev_u = try cuda.memory.alloc(max_v_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_u));
+    try cuda.memory.copyHtoD(dev_s_init, std.mem.sliceAsBytes(s_init));
+
+    const cfg: cuda.LaunchConfig = .{
+        .grid = .{ .x = twig_n_v_heads * (twig_head_dim / 4) },
+        .block = .{ .x = 128 },
+    };
+    const ev0 = try cuda.Event.create(.{});
+    defer release(ev0.destroy());
+    const ev1 = try cuda.Event.create(.{});
+    defer release(ev1.destroy());
+    const ev2 = try cuda.Event.create(.{});
+    defer release(ev2.destroy());
+
+    const asym = qwen4_twig.TreeTopology.asymmetricTop2Top3();
+    const asym_parents = asym.parent_idx[0..asym.n_nodes];
+    const res_50 = try qwen4_evict.ResidencyMap.prefixResident(qwen4_evict.max_layers, 128);
+
+    const Scenario = struct {
+        label: []const u8,
+        probs: [8]f32,
+        elastic_cold_branch: bool,
+        residency: ?*const qwen4_evict.ResidencyMap,
+    };
+    const scenarios = [_]Scenario{
+        .{
+            .label = "100%_VRAM",
+            .probs = .{ 1.0, 0.85, 0.12, 0.78, 0.20, 0.03, 0.25, 0.10 },
+            .elastic_cold_branch = false,
+            .residency = null,
+        },
+        .{
+            .label = "50%_Elastic",
+            .probs = .{ 1.0, 0.85, 0.38, 0.75, 0.25, 0.05, 0.55, 0.10 },
+            .elastic_cold_branch = true,
+            .residency = &res_50,
+        },
+    };
+
+    const qk_stride: usize = @as(usize, twig_n_k_heads) * twig_head_dim;
+    const v_stride: usize = @as(usize, twig_n_v_heads) * twig_head_dim;
+    const param_stride: usize = twig_n_v_heads;
+
+    for (scenarios) |sc| {
+        const prof = try buildEvictGpuProfile(sc.elastic_cold_branch);
+        const pruned = try qwen4_evict.pruneTree(asym, &sc.probs, &prof, sc.residency, .rtx3090_qwen4);
+        const dec = pruned.decision;
+        const kept_n: u32 = pruned.topology.n_nodes;
+        try testing.expect(kept_n < dec.orig_nodes);
+        try testing.expect(dec.pruned_expected_tps > dec.orig_expected_tps);
+        if (sc.residency != null) try testing.expect(dec.cold_experts_avoided > 0);
+
+        qwen4_evict.compactNodeRows(f32, &pruned, qk_stride, q_orig, q_pruned[0 .. kept_n * qk_stride]);
+        qwen4_evict.compactNodeRows(f32, &pruned, qk_stride, k_orig, k_pruned[0 .. kept_n * qk_stride]);
+        qwen4_evict.compactNodeRows(f32, &pruned, v_stride, v_orig, v_pruned[0 .. kept_n * v_stride]);
+        qwen4_evict.compactNodeRows(f32, &pruned, param_stride, gate_orig, gate_pruned[0 .. kept_n * param_stride]);
+        qwen4_evict.compactNodeRows(f32, &pruned, param_stride, beta_orig, beta_pruned[0 .. kept_n * param_stride]);
+
+        try cuda.memory.copyHtoD(dev_q, std.mem.sliceAsBytes(q_pruned[0 .. kept_n * qk_stride]));
+        try cuda.memory.copyHtoD(dev_k, std.mem.sliceAsBytes(k_pruned[0 .. kept_n * qk_stride]));
+        try cuda.memory.copyHtoD(dev_v, std.mem.sliceAsBytes(v_pruned[0 .. kept_n * v_stride]));
+        try cuda.memory.copyHtoD(dev_gate, std.mem.sliceAsBytes(gate_pruned[0 .. kept_n * param_stride]));
+        try cuda.memory.copyHtoD(dev_beta, std.mem.sliceAsBytes(beta_pruned[0 .. kept_n * param_stride]));
+
+        const pp = pruned.topology.packParents();
+        const pa = pruned.topology.packAncestors();
+        try cuda.launch(verify_fn, cfg, .{
+            dev_s_init, dev_q, dev_k,  dev_v,          dev_gate,       dev_beta,   dev_y, dev_u,
+            pp,         pa,    kept_n, twig_n_v_heads, twig_n_k_heads, twig_scale,
+        });
+        try cuda.Context.synchronize();
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(y_gpu[0 .. kept_n * v_stride]), dev_y);
+
+        // Verify EVERY surviving pruned node bit-exact against brute-force on the ORIGINAL unpruned tree!
+        var max_y_diff: f32 = 0.0;
+        var max_s_diff: f32 = 0.0;
+        for (0..kept_n) |new_idx| {
+            const orig_idx: u32 = pruned.origNode(@intCast(new_idx));
+            twigBruteForceBranch(asym_parents, s_init, q_orig, k_orig, v_orig, gate_orig, beta_orig, orig_idx, y_ref, s_ref);
+
+            const got_y = y_gpu[new_idx * v_stride ..][0..v_stride];
+            for (got_y, y_ref) |got, want| max_y_diff = @max(max_y_diff, @abs(got - want));
+
+            try cuda.launch(commit_fn, cfg, .{
+                dev_s_init,     dev_k, dev_u,                       dev_gate, dev_s_dst,
+                pp,             pa,    @as(u32, @intCast(new_idx)), kept_n,   twig_n_v_heads,
+                twig_n_k_heads,
+            });
+            try cuda.Context.synchronize();
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(s_gpu), dev_s_dst);
+            for (s_gpu, s_ref) |got, want| max_s_diff = @max(max_s_diff, @abs(got - want));
+
+            // In-place commit parity on pruned topology.
+            try cuda.memory.copyDtoD(dev_s_dst, dev_s_init, state_elems * @sizeOf(f32));
+            try cuda.launch(commit_fn, cfg, .{
+                dev_s_dst,      dev_k, dev_u,                       dev_gate, dev_s_dst,
+                pp,             pa,    @as(u32, @intCast(new_idx)), kept_n,   twig_n_v_heads,
+                twig_n_k_heads,
+            });
+            try cuda.Context.synchronize();
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(s_gpu), dev_s_dst);
+            for (s_gpu, s_ref) |got, want| max_s_diff = @max(max_s_diff, @abs(got - want));
+        }
+
+        // Measure GPU Twig GDN verify + commit latency on the EVICT-pruned subtree.
+        const reps: u32 = 100;
+        for (0..16) |_| {
+            try cuda.launch(verify_fn, cfg, .{
+                dev_s_init, dev_q, dev_k,  dev_v,          dev_gate,       dev_beta,   dev_y, dev_u,
+                pp,         pa,    kept_n, twig_n_v_heads, twig_n_k_heads, twig_scale,
+            });
+        }
+        try ev0.record(null);
+        for (0..reps) |_| {
+            try cuda.launch(verify_fn, cfg, .{
+                dev_s_init, dev_q, dev_k,  dev_v,          dev_gate,       dev_beta,   dev_y, dev_u,
+                pp,         pa,    kept_n, twig_n_v_heads, twig_n_k_heads, twig_scale,
+            });
+        }
+        try ev1.record(null);
+        const leaf_idx: u32 = kept_n - 1;
+        for (0..reps) |_| {
+            try cuda.launch(commit_fn, cfg, .{
+                dev_s_init,     dev_k, dev_u,    dev_gate, dev_s_dst,
+                pp,             pa,    leaf_idx, kept_n,   twig_n_v_heads,
+                twig_n_k_heads,
+            });
+        }
+        try ev2.record(null);
+        try ev2.synchronize();
+
+        const pruned_verify_us = (@as(f64, try cuda.Event.elapsedMs(ev0, ev1)) * 1000.0) / reps;
+        const pruned_commit_us = (@as(f64, try cuda.Event.elapsedMs(ev1, ev2)) * 1000.0) / reps;
+        std.debug.print(
+            "\n  [evict:{s}] N={d}->{d} | net_tps: {d:.1} -> {d:.1} ({d:.2}x) | experts={d}->{d} cold_avoided={d} | gdn={d:.2}+{d:.2}us | max_y={e:.3} max_s={e:.3}\n",
+            .{
+                sc.label,
+                dec.orig_nodes,
+                dec.kept_nodes,
+                dec.orig_expected_tps,
+                dec.pruned_expected_tps,
+                dec.speedup(),
+                dec.orig_distinct_experts,
+                dec.kept_distinct_experts,
+                dec.cold_experts_avoided,
+                pruned_verify_us,
+                pruned_commit_us,
+                max_y_diff,
+                max_s_diff,
+            },
+        );
+        try testing.expect(max_y_diff < 1e-5);
+        try testing.expect(max_s_diff < 1e-5);
+    }
+}

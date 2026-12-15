@@ -9,6 +9,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const predictor_mod = @import("vram_predictor.zig");
+const dma_worker_mod = @import("vram_dma_worker.zig");
 
 /// Atomic GPU/Pinned-RAM resource identifier (`llm.moe`, `audio.tts`, `image.dit`, ...).
 pub const ResourceId = predictor_mod.ResourceId;
@@ -109,8 +110,11 @@ pub const EvictFn = *const fn (ctx: *anyopaque) void;
 /// Optional callback invoked when `VramArbiter` drops pinned host RAM (`max_pinned_mib`).
 pub const EvictPinnedFn = *const fn (ctx: *anyopaque) void;
 
-/// Optional callback invoked to preload a resource onto GPU (or async stream).
+/// Optional callback invoked to preload a resource onto GPU synchronously.
 pub const PreloadFn = *const fn (ctx: *anyopaque) bool;
+
+/// Optional non-reentrant callback invoked on `DmaWorker`'s `copy_stream` (`#88` Lot 3.4).
+pub const PreloadAsyncFn = *const fn (ctx: *anyopaque, stream: ?cuda.Stream) bool;
 
 /// Card-wide VRAM sample returned by `MemInfoHook`.
 pub const CardMemSample = struct {
@@ -169,6 +173,8 @@ pub const RegisterConfig = struct {
     evictPinnedFn: ?EvictPinnedFn = null,
     /// Optional callback preloading GPU VRAM buffers ahead of use.
     preloadFn: ?PreloadFn = null,
+    /// Optional non-reentrant async preload hook executed on `DmaWorker.copy_stream`.
+    preloadAsyncFn: ?PreloadAsyncFn = null,
 };
 
 /// Active VRAM lease token returned by `acquire` / `acquireResource`.
@@ -261,6 +267,9 @@ const ResourceSlot = struct {
     evictFn: ?EvictFn = null,
     evictPinnedFn: ?EvictPinnedFn = null,
     preloadFn: ?PreloadFn = null,
+    preloadAsyncFn: ?PreloadAsyncFn = null,
+    in_flight_preload: bool = false,
+    preload_gen: u64 = 0,
 
     fn gdsfScore(self: ResourceSlot) f32 {
         const vram_mib: f32 = @max(1.0, @as(f32, @floatFromInt(self.vram_bytes >> 20)));
@@ -316,6 +325,15 @@ pub const VramArbiter = struct {
 
     /// Lock-free count of active real-time audio (`stt`/`tts`/`jev`) GPU leases.
     audio_active: std.atomic.Value(u32) = .init(0),
+    preload_cond: std.Io.Condition = .init,
+    dma_worker: ?*dma_worker_mod.DmaWorker = null,
+
+    /// Attaches or detaches the background `copy_stream` DMA worker (`#88` Lot 3.4).
+    pub fn attachDmaWorker(self: *VramArbiter, worker: ?*dma_worker_mod.DmaWorker) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.dma_worker = worker;
+    }
 
     /// Initializes a sovereign `VramArbiter v2` with all resource slots `.cold`.
     pub fn init(io: std.Io, vram_ceiling_mib: u64) VramArbiter {
@@ -428,6 +446,7 @@ pub const VramArbiter = struct {
             .evictFn = cfg.evictFn,
             .evictPinnedFn = cfg.evictPinnedFn,
             .preloadFn = cfg.preloadFn,
+            .preloadAsyncFn = cfg.preloadAsyncFn,
         };
         self.enforcePinnedBudgetLocked(res);
     }
@@ -465,6 +484,7 @@ pub const VramArbiter = struct {
 
         const idx = @backingInt(res);
         const s = &self.slots[idx];
+        while (s.in_flight_preload) self.preload_cond.waitUncancelable(self.io, &self.mu);
         if (s.mode == .off) {
             self.mu.unlock(self.io);
             return .{ .res = res, .requested_bytes = need_bytes, .granted = false };
@@ -591,6 +611,7 @@ pub const VramArbiter = struct {
         self.mu.lockUncancelable(self.io);
         {
             const s = &self.slots[@backingInt(res)];
+            if (s.in_flight_preload) s.preload_gen +%= 1;
             if ((s.state != .gpu_resident and s.state != .reclaimable) or s.active_leases > 0) {
                 self.mu.unlock(self.io);
                 return false;
@@ -1227,8 +1248,116 @@ pub const VramArbiter = struct {
         }
     }
 
+    /// Non-blocking MoE slab regrow entry point invoked by `DmaWorker`.
+    pub fn regrowMoeAsync(self: *VramArbiter) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.regrowMoeToCeilingLocked(false);
+    }
+
+    /// Executes one queued speculative preload on `DmaWorker`'s `copy_stream` (`#88` Lot 3.4).
+    pub fn executeDmaPreload(
+        self: *VramArbiter,
+        src: ResourceId,
+        target: ResourceId,
+        issued_ms: i64,
+        gen: u64,
+        copy_stream: ?cuda.Stream,
+    ) dma_worker_mod.PreloadOutcome {
+        self.mu.lockUncancelable(self.io);
+        const slot = &self.slots[@backingInt(target)];
+        const finish_abort = struct {
+            fn f(arb: *VramArbiter, sl: *ResourceSlot, out: dma_worker_mod.PreloadOutcome) dma_worker_mod.PreloadOutcome {
+                sl.in_flight_preload = false;
+                arb.preload_cond.broadcast(arb.io);
+                arb.mu.unlock(arb.io);
+                return out;
+            }
+        }.f;
+
+        if (slot.preload_gen != gen) return finish_abort(self, slot, .cancelled);
+        if (!slot.registered or slot.mode == .off or slot.state == .gpu_resident or slot.state == .reclaimable) {
+            return finish_abort(self, slot, .skipped_or_failed);
+        }
+        const bus = self.buildBusContextLocked();
+        if (!target.isRealTimeAudio() and (bus.audio_active or bus.moe_hit_rate < self.predictor.min_moe_hit_rate_for_bg)) {
+            return finish_abort(self, slot, .deferred_bus);
+        }
+        const need_bytes = if (slot.typical_vram_bytes > 0) slot.typical_vram_bytes else slot.pinned_bytes;
+        const need_mib = (need_bytes + (1 << 20) - 1) >> 20;
+        if (need_mib > 0 and !self.ensureVramRoomLocked(target, need_mib)) return finish_abort(self, slot, .skipped_or_failed);
+        const ctx_opt = slot.evict_ctx;
+        const async_cb = slot.preloadAsyncFn;
+        const sync_cb = slot.preloadFn;
+        self.mu.unlock(self.io);
+
+        var ok = true;
+        if (ctx_opt) |ctx| {
+            if (async_cb) |f| {
+                ok = f(ctx, copy_stream);
+            } else if (sync_cb) |f| {
+                ok = f(ctx);
+            }
+        }
+
+        var cancel_hook: struct { ctx: ?*anyopaque = null, cb: ?EvictFn = null } = .{};
+        self.mu.lockUncancelable(self.io);
+        const sl = &self.slots[@backingInt(target)];
+        var outcome: dma_worker_mod.PreloadOutcome = .skipped_or_failed;
+        if (ok) {
+            if (sl.preload_gen != gen or sl.mode == .off) {
+                cancel_hook = .{ .ctx = sl.evict_ctx, .cb = sl.evictFn };
+                self.predictor.recordPrefetchWasted(target);
+                outcome = .cancelled;
+            } else {
+                sl.state = .reclaimable;
+                sl.vram_bytes = need_bytes;
+                sl.last_used_ms = issued_ms;
+                sl.total_reloads += 1;
+                self.predictor.recordPrefetchIssued(src, target, issued_ms);
+                outcome = .completed;
+            }
+        }
+        sl.in_flight_preload = false;
+        self.preload_cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+
+        if (cancel_hook.cb) |cb| {
+            if (cancel_hook.ctx) |cx| cb(cx);
+        }
+        return outcome;
+    }
+
     fn executePredictedActions(self: *VramArbiter, src: ResourceId, actions: []const predictor_mod.Action, now_ms: i64) void {
+        self.mu.lockUncancelable(self.io);
+        const worker_opt = self.dma_worker;
+        self.mu.unlock(self.io);
+        const use_async = if (worker_opt) |w| w.isRunning() else false;
+
         for (actions) |act| {
+            if (use_async) {
+                const w = worker_opt.?;
+                if (act.kind == .preload) {
+                    self.mu.lockUncancelable(self.io);
+                    const s = &self.slots[@backingInt(act.target)];
+                    if (!s.registered or s.mode == .off or s.state == .gpu_resident or s.state == .reclaimable or s.in_flight_preload) {
+                        self.mu.unlock(self.io);
+                        continue;
+                    }
+                    s.in_flight_preload = true;
+                    const gen = s.preload_gen;
+                    self.mu.unlock(self.io);
+                    if (!w.enqueue(.{ .kind = .preload, .src = src, .target = act.target, .issued_ms = now_ms, .gen = gen })) {
+                        self.mu.lockUncancelable(self.io);
+                        self.slots[@backingInt(act.target)].in_flight_preload = false;
+                        self.preload_cond.broadcast(self.io);
+                        self.mu.unlock(self.io);
+                    }
+                } else {
+                    _ = w.enqueue(.{ .kind = act.kind, .src = src, .target = act.target, .issued_ms = now_ms });
+                }
+                continue;
+            }
             switch (act.kind) {
                 .offload => {
                     _ = self.evictResource(act.target);
@@ -1262,290 +1391,4 @@ pub const VramArbiter = struct {
 fn monotonicMs(io: std.Io) i64 {
     const ts = std.Io.Clock.awake.now(io);
     return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
-}
-
-// ============================================================================
-// Unit Tests (CPU-only, deterministic mocks covering all #88 exit criteria)
-// ============================================================================
-
-const MockCard = struct {
-    total_mib: u64 = 24_576,
-    external_mib: u64 = 1_500,
-    moe_mib: u64 = 16_640,
-    max_moe_mib: u64 = 16_640,
-    moe_hit_rate: f64 = 0.995,
-    kv_mib: u64 = 2_000,
-    aux_vram_mib: [ResourceId.count]u64 = @splat(0),
-    last_sync: bool = false,
-
-    fn usedMib(self: *const MockCard) u64 {
-        var sum = self.external_mib + self.moe_mib + self.kv_mib;
-        for (self.aux_vram_mib) |v| sum += v;
-        return sum;
-    }
-
-    fn queryMem(raw: *anyopaque) ?CardMemSample {
-        const m: *MockCard = @ptrCast(@alignCast(raw));
-        return .{ .used_mib = m.usedMib(), .total_mib = m.total_mib };
-    }
-
-    fn currentMoe(raw: *anyopaque) u64 {
-        const m: *MockCard = @ptrCast(@alignCast(raw));
-        return m.moe_mib;
-    }
-
-    fn setMoe(raw: *anyopaque, target_mib: u64, sync: bool) void {
-        const m: *MockCard = @ptrCast(@alignCast(raw));
-        m.moe_mib = @min(m.max_moe_mib, target_mib);
-        m.last_sync = sync;
-    }
-
-    fn hitRate(raw: *anyopaque) f64 {
-        const m: *MockCard = @ptrCast(@alignCast(raw));
-        return m.moe_hit_rate;
-    }
-
-    fn currentKv(raw: *anyopaque) u64 {
-        const m: *MockCard = @ptrCast(@alignCast(raw));
-        return m.kv_mib;
-    }
-
-    fn setKv(raw: *anyopaque, target_mib: u64) void {
-        const m: *MockCard = @ptrCast(@alignCast(raw));
-        m.kv_mib = target_mib;
-    }
-};
-
-test "VramArbiter v2 zero split-brain: external desktop VRAM spike blocks over-ceiling MoE restore" {
-    var card: MockCard = .{ .external_mib = 2_000, .moe_mib = 16_640, .kv_mib = 2_000 };
-    var arb = VramArbiter.init(std.testing.io, 22_000);
-    arb.setMemInfoHook(.{ .ctx = &card, .queryFn = MockCard.queryMem });
-    arb.setElasticHook(.{
-        .ctx = &card,
-        .currentMoeMib = MockCard.currentMoe,
-        .setMoeMib = MockCard.setMoe,
-        .hitRateFn = MockCard.hitRate,
-        .slab_bytes = 104 << 20,
-        .max_moe_mib = 16_640,
-    });
-    arb.setKvElasticHook(.{
-        .ctx = &card,
-        .currentKvMib = MockCard.currentKv,
-        .setKvMib = MockCard.setKv,
-    });
-    arb.kv_hot_min_mib = 1_000;
-    arb.register(.vision, .{ .initial_state = .pinned_host, .pinned_bytes = 454 << 20, .idle_ttl_ms = 0 });
-
-    // Borrow 2000 MiB for vision -> MoE shrinks so card fits <= 22,000 MiB.
-    const l = arb.acquire(.vision, 2_000 << 20, 1_000);
-    try std.testing.expect(l.granted);
-    card.aux_vram_mib[@backingInt(ResourceId.vision_vit)] = 2_000;
-    try std.testing.expect(card.usedMib() <= 22_000);
-
-    // Simulate Blender / desktop grabbing +3,000 MiB while vision is running!
-    card.external_mib += 3_000;
-
-    // Release vision: v1 would have blindly restored saved_moe_mib=16,640 (OOM: 23,640 MiB!).
-    // Sovereign v2 recomputes from live card VRAM and NEVER exceeds ceiling.
-    card.aux_vram_mib[@backingInt(ResourceId.vision_vit)] = 0;
-    arb.release(l, false, 1_500);
-    try std.testing.expect(card.usedMib() <= 22_000);
-}
-
-test "VramArbiter v2 eviction cascade: MoE knee -> GDSF discrete -> MoE floor -> streaming fallback" {
-    const AuxMock = struct {
-        card: *MockCard,
-        rid: ResourceId,
-        evicts: u32 = 0,
-        fn onEvict(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.card.aux_vram_mib[@backingInt(self.rid)] = 0;
-            self.evicts += 1;
-        }
-    };
-
-    var card: MockCard = .{ .external_mib = 4_000, .moe_mib = 16_640, .kv_mib = 1_000 };
-    var stt_m: AuxMock = .{ .card = &card, .rid = .audio_stt };
-    var tts_m: AuxMock = .{ .card = &card, .rid = .audio_tts };
-
-    var arb = VramArbiter.init(std.testing.io, 22_000);
-    arb.moe_min_mib = 10_000;
-    arb.setMemInfoHook(.{ .ctx = &card, .queryFn = MockCard.queryMem });
-    arb.setElasticHook(.{
-        .ctx = &card,
-        .currentMoeMib = MockCard.currentMoe,
-        .setMoeMib = MockCard.setMoe,
-        .hitRateFn = MockCard.hitRate,
-        .slab_bytes = 104 << 20,
-        .max_moe_mib = 16_640,
-    });
-    arb.setKvElasticHook(.{
-        .ctx = &card,
-        .currentKvMib = MockCard.currentKv,
-        .setKvMib = MockCard.setKv,
-    });
-    arb.kv_hot_min_mib = 1_000;
-    arb.registerResource(.audio_stt, .{
-        .initial_state = .pinned_host,
-        .pinned_bytes = 500 << 20,
-        .idle_ttl_ms = 60_000,
-        .reload_cost_ms = 20.0, // lower reload cost -> lower GDSF score -> evicted first
-        .evict_ctx = &stt_m,
-        .evictFn = AuxMock.onEvict,
-    });
-    arb.registerResource(.audio_tts, .{
-        .initial_state = .pinned_host,
-        .pinned_bytes = 800 << 20,
-        .idle_ttl_ms = 60_000,
-        .reload_cost_ms = 300.0, // much higher reload cost -> higher GDSF score -> preserved longer
-        .evict_ctx = &tts_m,
-        .evictFn = AuxMock.onEvict,
-    });
-    arb.registerResource(.audio_jev, .{
-        .initial_state = .pinned_host,
-        .pinned_bytes = 680 << 20,
-        .streaming_fallback_bytes = 120 << 20,
-    });
-
-    // Warm up STT (1000 MiB) and TTS (1000 MiB), both idle resident.
-    const ls = arb.acquireResource(.audio_stt, 1_000 << 20, 1_000);
-    try std.testing.expect(ls.granted);
-    card.aux_vram_mib[@backingInt(ResourceId.audio_stt)] = 1_000;
-    arb.release(ls, true, 1_100);
-
-    const lt = arb.acquireResource(.audio_tts, 1_000 << 20, 1_200);
-    try std.testing.expect(lt.granted);
-    card.aux_vram_mib[@backingInt(ResourceId.audio_tts)] = 1_000;
-    arb.release(lt, true, 1_300);
-
-    // Now MoE hit rate drops (knee no longer cheap) and ImageDiT wants 4,500 MiB:
-    // STT (low GDSF score) must be evicted before TTS (high GDSF score).
-    card.moe_hit_rate = 0.90;
-    const li = arb.acquireResource(.image_dit, 4_500 << 20, 2_000);
-    try std.testing.expect(li.granted);
-    try std.testing.expectEqual(@as(u32, 1), stt_m.evicts);
-    card.aux_vram_mib[@backingInt(ResourceId.image_dit)] = 4_500;
-    try std.testing.expect(card.usedMib() <= 22_000);
-    try std.testing.expect(card.moe_mib >= arb.moe_min_mib);
-
-    // Pin TTS + external spike so full 800 MiB Jev cannot fit, but 120 MiB streaming fallback fits!
-    arb.setResourceMode(.audio_tts, .pinned);
-    card.moe_mib = arb.moe_min_mib;
-    card.external_mib = 22_000 - card.moe_mib - card.kv_mib - 4_500 - 300; // only 300 MiB free!
-    card.aux_vram_mib[@backingInt(ResourceId.audio_tts)] = 0;
-    const lj = arb.acquireResource(.audio_jev, 800 << 20, 2_500);
-    try std.testing.expect(lj.granted);
-    try std.testing.expect(lj.streaming_fallback);
-    try std.testing.expectEqual(@as(u64, 120 << 20), lj.requested_bytes);
-}
-
-test "VramArbiter v2 global pinned RAM budget evicts lowest-GDSF resource with hysteresis" {
-    const PinMock = struct {
-        pin_evicts: u32 = 0,
-        fn onEvictPinned(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.pin_evicts += 1;
-        }
-    };
-    var m1: PinMock = .{};
-    var m2: PinMock = .{};
-
-    var arb = VramArbiter.init(std.testing.io, 22_000);
-    arb.setBounds(null, null, null, 2_000, null);
-    arb.pinned_hysteresis_mib = 500;
-
-    arb.registerResource(.audio_stt, .{
-        .initial_state = .pinned_host,
-        .pinned_bytes = 1_200 << 20,
-        .reload_cost_ms = 10.0,
-        .evict_ctx = &m1,
-        .evictPinnedFn = PinMock.onEvictPinned,
-    });
-    // Adding TTS (1,200 MiB) exceeds 2,000 MiB max_pinned -> STT (lower GDSF) demoted to .cold!
-    arb.registerResource(.audio_tts, .{
-        .initial_state = .pinned_host,
-        .pinned_bytes = 1_200 << 20,
-        .reload_cost_ms = 200.0,
-        .evict_ctx = &m2,
-        .evictPinnedFn = PinMock.onEvictPinned,
-    });
-
-    try std.testing.expectEqual(@as(u32, 1), m1.pin_evicts);
-    try std.testing.expectEqual(@as(u32, 0), m2.pin_evicts);
-    const st = arb.statusSnapshot();
-    try std.testing.expectEqual(Residency.cold, st.resources[@backingInt(ResourceId.audio_stt)].state);
-    try std.testing.expectEqual(Residency.pinned_host, st.resources[@backingInt(ResourceId.audio_tts)].state);
-    try std.testing.expectEqual(@as(u64, 1_200), st.total_pinned_mib);
-}
-
-test "VramArbiter v2 voice preset preloads audio.tts on audio.stt done and credits prefetch hit" {
-    const PreloadMock = struct {
-        preloads: u32 = 0,
-        fn onPreload(raw: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.preloads += 1;
-            return true;
-        }
-    };
-    var tts_p: PreloadMock = .{};
-    var arb = VramArbiter.init(std.testing.io, 22_000);
-    try std.testing.expect(arb.applyPreset("voice"));
-    arb.registerResource(.audio_tts, .{
-        .initial_state = .pinned_host,
-        .mode = .pinned,
-        .pinned_bytes = 750 << 20,
-        .typical_vram_bytes = 750 << 20,
-        .evict_ctx = &tts_p,
-        .preloadFn = PreloadMock.onPreload,
-    });
-
-    // STT completes -> voice workflow triggers preload(audio.tts)!
-    arb.onStageEvent(.audio_stt, .done, 1.0, 1_000);
-    try std.testing.expectEqual(@as(u32, 1), tts_p.preloads);
-    try std.testing.expectEqual(Residency.reclaimable, arb.statusSnapshot().resources[@backingInt(ResourceId.audio_tts)].state);
-
-    // TTS now acquires -> 0 extra reload, transitions to .gpu_resident and increments prefetch_hits!
-    const lt = arb.acquireResource(.audio_tts, 750 << 20, 1_050);
-    try std.testing.expect(lt.granted);
-    const st = arb.statusSnapshot();
-    try std.testing.expectEqual(@as(u64, 1), st.prefetch_hits);
-    try std.testing.expectEqual(@as(u64, 1), st.resources[@backingInt(ResourceId.audio_tts)].total_reloads);
-}
-
-test "VramArbiter v2 sovereign tickAutoVram shrinks on spike and regrows after cooldown" {
-    var card: MockCard = .{ .external_mib = 2_000, .moe_mib = 16_640, .kv_mib = 2_000 };
-    var arb = VramArbiter.init(std.testing.io, 22_000);
-    arb.setMemInfoHook(.{ .ctx = &card, .queryFn = MockCard.queryMem });
-    arb.setElasticHook(.{
-        .ctx = &card,
-        .currentMoeMib = MockCard.currentMoe,
-        .setMoeMib = MockCard.setMoe,
-        .hitRateFn = MockCard.hitRate,
-        .slab_bytes = 104 << 20,
-        .max_moe_mib = 16_640,
-    });
-    arb.setKvElasticHook(.{
-        .ctx = &card,
-        .currentKvMib = MockCard.currentKv,
-        .setKvMib = MockCard.setKv,
-    });
-    arb.kv_hot_min_mib = 1_000;
-    arb.configureAutoVram(true, 22_000, 22_528, 520, 2_000);
-
-    // External app grabs +3,000 MiB (total 23,640 > 22,000) -> immediate shrink!
-    card.external_mib = 5_000;
-    const t1 = arb.tickAutoVram(1_000);
-    try std.testing.expect(t1.shrunk_moe);
-    try std.testing.expect(card.usedMib() <= 22_000);
-
-    // External app closes -> first low-water tick arms cooldown (no grow yet).
-    card.external_mib = 2_000;
-    const t2 = arb.tickAutoVram(2_000);
-    try std.testing.expect(!t2.grew_moe);
-
-    // After 2,000 ms cooldown -> grows MoE smoothly by 1 step!
-    const t3 = arb.tickAutoVram(4_100);
-    try std.testing.expect(t3.grew_moe);
-    try std.testing.expect(t3.new_moe_mib > t1.new_moe_mib);
-    try std.testing.expect(card.usedMib() <= 22_000);
 }

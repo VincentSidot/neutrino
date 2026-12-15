@@ -423,6 +423,16 @@ pub const JevEngine = struct {
         self.evict();
     }
 
+    /// Non-reentrant async preload callback for `VramArbiter` `DmaWorker.copy_stream` (`#88` Lot 3.4).
+    pub fn preloadCallback(raw_ctx: *anyopaque, copy_stream: ?cuda.Stream) bool {
+        const self: *JevEngine = @ptrCast(@alignCast(raw_ctx));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| c.setCurrent() catch return false;
+        self.ensureGpuLoadedOnStreamLocked(32 * 1024 * 1024, copy_stream) catch return false;
+        return true;
+    }
+
     /// Run a built-in voice preset (`.mood`, `.eou`, or `.barge_in`) on `pcm`.
     pub fn decidePreset(self: *JevEngine, gpa: Allocator, preset: Preset, pcm: []const f32, sample_rate: u32) Error!DecideResult {
         return switch (preset) {
@@ -992,6 +1002,10 @@ pub const JevEngine = struct {
     }
 
     fn ensureGpuLoadedLocked(self: *JevEngine, need_scratch: u64) Error!void {
+        return self.ensureGpuLoadedOnStreamLocked(need_scratch, null);
+    }
+
+    fn ensureGpuLoadedOnStreamLocked(self: *JevEngine, need_scratch: u64, copy_stream: ?cuda.Stream) Error!void {
         if (self.w_host == null) {
             const host = try cuda.memory.allocHost(self.weights_bytes);
             errdefer cuda.memory.freeHost(host) catch |err| log.warn("jev w_host free failed: {t}", .{err});
@@ -1008,7 +1022,11 @@ pub const JevEngine = struct {
             try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, self.weights_bytes + need_scratch + mel_tables_bytes);
             const wd = try cuda.memory.alloc(self.weights_bytes);
             errdefer cuda.memory.free(wd) catch |err| log.warn("jev w_dev free failed: {t}", .{err});
-            try cuda.memory.copyHtoD(wd, self.w_host.?);
+            if (copy_stream) |s| {
+                try cuda.memory.copyHtoDAsync(wd, self.w_host.?, s);
+            } else {
+                try cuda.memory.copyHtoD(wd, self.w_host.?);
+            }
             self.w_dev = wd;
         }
 
@@ -1036,6 +1054,7 @@ pub const JevEngine = struct {
             self.sc_dev = try cuda.memory.alloc(cap);
             self.sc_cap = cap;
         }
+        if (copy_stream) |s| try s.synchronize();
     }
 
     fn findPrefixCacheLocked(self: *const JevEngine, hash: u64, pfx_ids: []const u32) ?usize {

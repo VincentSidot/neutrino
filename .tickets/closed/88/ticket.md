@@ -1,7 +1,7 @@
 ---
 id: 88
 title: VramArbiter v2: Atomic Resource Orchestrator (Elastic MoE/KV + Discrete Sub-Stages, Explicit Policy API, Predictive Workflow Graph & Online Auto-Learning Async DMA)
-status: IN_PROGRESS
+status: CLOSED
 priority: high
 area: serve
 target: lot16-vram-arbiter
@@ -105,6 +105,7 @@ Each resource exposes hooks:
 - 2026-12-15 created (OPEN)
 - 2026-12-15 OPEN -> IN_PROGRESS: Starting VramArbiter v2 (vram_predictor.zig + sovereign vram_arbiter.zig + /v1/vram/* HTTP API)
 - 2026-12-15 note: Lots 1+2+3 core landed: vram_predictor.zig (EWMA Markov + workflow graph + PCIe Gen3 guard), sovereign vram_arbiter.zig (zero split-brain, .reclaimable soft-evict, GDSF cascade, pinned RAM hysteresis, streaming fallback, tickAutoVram), /v1/vram/{status,policy,workflows} HTTP API + /v1/metrics telemetry; 0 PTX diff, 0 lint warnings, 8 unit tests passing. Remaining for close: Lot 3.4 dedicated CUDA copy_stream background DMA worker + non-reentrant preloadAsync hooks + RTX 3090 overlap benchmark with #86.
+- 2026-12-15 IN_PROGRESS -> CLOSED: VramArbiter v2 complete (Lots 1-3 + Lot 3.4 async copy_stream DMA worker): dedicated src/serve/vram_dma_worker.zig (zero-alloc 32-slot ring, std.Io.Condition, non-blocking CUDA copy_stream, cancellation gen counter, PCIe Gen3 congestion guard), non-reentrant preloadCallback hooks on Cohere2Stt, Voxtream3Tts, and JevEngine wired in neutrino-serve, plus deterministic threaded unit tests and live RTX 3090 benchmark (test-jev: sync_reload+decide 96.54 ms -> 23.03 ms = 4.19x, async_trigger 2.4 us, prefetch_hits=1, 0.00 MiB VRAM leak).
 
 ## Attachments
 

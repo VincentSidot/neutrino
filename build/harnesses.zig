@@ -102,6 +102,7 @@ pub fn configure(b: *std.Build, ctx: Context) void {
             .imports = &.{
                 .{ .name = "cuda", .module = ctx.cuda_mod },
                 .{ .name = "audio", .module = ctx.audio_mod },
+                .{ .name = "serve", .module = ctx.serve_mod },
             },
         });
         jev_test_mod.addAnonymousImport("jev_kernel_image", .{ .root_source_file = ctx.jev_image });

@@ -163,6 +163,16 @@ pub const Cohere2Stt = struct {
         self.evictFromGpu();
     }
 
+    /// Non-reentrant async preload callback for `VramArbiter` `DmaWorker.copy_stream` (`#88` Lot 3.4).
+    pub fn preloadCallback(ctx: *anyopaque, copy_stream: ?cuda.Stream) bool {
+        const self: *Cohere2Stt = @ptrCast(@alignCast(ctx));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| c.setCurrent() catch return false;
+        self.ensureGpuWeightsOnStreamLocked(0, copy_stream) catch return false;
+        return true;
+    }
+
     /// Returns a pluggable `audio.SttBackend` handle for `src/serve/audio_http.zig`.
     pub fn asSttBackend(self: *Cohere2Stt) audio.SttBackend {
         const adapter = struct {
@@ -284,6 +294,10 @@ pub const Cohere2Stt = struct {
     }
 
     fn ensureGpuWeightsLocked(self: *Cohere2Stt, scratch_bytes: u64) Error!void {
+        return self.ensureGpuWeightsOnStreamLocked(scratch_bytes, null);
+    }
+
+    fn ensureGpuWeightsOnStreamLocked(self: *Cohere2Stt, scratch_bytes: u64, copy_stream: ?cuda.Stream) Error!void {
         if (self.gpu_weights != null and self.gpu_bn != null) return;
 
         // Populate page-locked host mirror once on first use.
@@ -304,7 +318,11 @@ pub const Cohere2Stt = struct {
         errdefer cuda.memory.free(w_dev) catch |err| {
             log.warn("stt w_dev cleanup failed: {t}", .{err});
         };
-        try cuda.memory.copyHtoD(w_dev, self.pinned_weights.?);
+        if (copy_stream) |s| {
+            try cuda.memory.copyHtoDAsync(w_dev, self.pinned_weights.?, s);
+        } else {
+            try cuda.memory.copyHtoD(w_dev, self.pinned_weights.?);
+        }
 
         const bn_dev = try cuda.memory.alloc(self.bnBytes());
         errdefer cuda.memory.free(bn_dev) catch |err| {
@@ -314,6 +332,7 @@ pub const Cohere2Stt = struct {
         const bias_bytes = std.mem.sliceAsBytes(self.folded_bn_bias);
         try cuda.memory.copyHtoD(bn_dev, scale_bytes);
         try cuda.memory.copyHtoD(bn_dev + scale_bytes.len, bias_bytes);
+        if (copy_stream) |s| try s.synchronize();
 
         self.gpu_weights = w_dev;
         self.gpu_bn = bn_dev;

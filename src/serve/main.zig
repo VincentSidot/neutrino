@@ -23,7 +23,7 @@ const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
 const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 
-const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
+const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
@@ -122,6 +122,7 @@ pub fn main(init: std.process.Init) Error!void {
                     .reload_cost_ms = 25.0,
                     .evict_ctx = &stt_engine.?,
                     .evictFn = audio.stt.cohere2.Cohere2Stt.evictCallback,
+                    .preloadAsyncFn = audio.stt.cohere2.Cohere2Stt.preloadCallback,
                 });
                 stt_backend = stt_engine.?.asSttBackend();
                 log.info("loaded Cohere Transcribe 2.0 Nano STT from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ sp, cfg.stt_ttl_s });
@@ -152,6 +153,7 @@ pub fn main(init: std.process.Init) Error!void {
                     .reload_cost_ms = 90.0,
                     .evict_ctx = &tts_engine.?,
                     .evictFn = audio.tts.voxtream3.Voxtream3Tts.evictCallback,
+                    .preloadAsyncFn = audio.tts.voxtream3.Voxtream3Tts.preloadCallback,
                 });
                 tts_backend = tts_engine.?.asBackend();
                 log.info("loaded VoXtream3 + Mimi TTS from {s} (0 MiB VRAM at rest, voice={s}, ttl={d}s)", .{ td, cfg.tts_voice, cfg.tts_ttl_s });
@@ -175,6 +177,7 @@ pub fn main(init: std.process.Init) Error!void {
                 .streaming_fallback_bytes = 120 << 20,
                 .evict_ctx = &jev_engine.?,
                 .evictFn = audio.jev.engine.JevEngine.evictCallback,
+                .preloadAsyncFn = audio.jev.engine.JevEngine.preloadCallback,
             });
             jev_backend = jev_engine.?.asBackend();
             log.info("loaded Qwen-Audio-3.1-Jev-Tiny from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ jp, cfg.jev_ttl_s });
@@ -205,6 +208,12 @@ pub fn main(init: std.process.Init) Error!void {
             image_backend = image_pipe.?.backend();
             log.info("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ image_pipe.?.familyName(), dp });
         }
+
+        // Start dedicated background `copy_stream` DMA worker AFTER all auxiliary
+        // engines so `defer dma_worker.stop()` joins cleanly before any engine deinit (`#88` Lot 3.4).
+        var dma_worker = serve.vram_dma_worker.DmaWorker.init(io);
+        try dma_worker.start(&sched.arbiter, sched.context);
+        defer dma_worker.stop();
 
         try serve.http.serveMultiClient(gpa, io, &sched, .{
             .host = cfg.host,

@@ -23,6 +23,8 @@ pub const elastic_moe = @import("elastic_moe.zig");
 pub const vram_predictor = @import("vram_predictor.zig");
 /// Unified auxiliary GPU VRAM residency manager (`VramArbiter v2`, `#72`, `#88`).
 pub const vram_arbiter = @import("vram_arbiter.zig");
+/// Dedicated background CUDA `copy_stream` DMA worker (`#88` Lot 3.4).
+pub const vram_dma_worker = @import("vram_dma_worker.zig");
 /// OpenAI-compatible `/v1/audio/*` HTTP handlers (`#72`).
 pub const audio_http = @import("audio_http.zig");
 /// OpenAI-compatible `/v1/images/*` HTTP handlers (`#83`).
@@ -57,6 +59,8 @@ test {
     _ = elastic_moe;
     _ = vram_predictor;
     _ = vram_arbiter;
+    _ = vram_dma_worker;
+    _ = @import("vram_arbiter_test.zig");
     _ = audio_http;
     _ = image_http;
     _ = http_transport;

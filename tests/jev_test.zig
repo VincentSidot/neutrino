@@ -9,6 +9,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const audio = @import("audio");
+const serve = @import("serve");
 
 const kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 const gguf_path = "/home/vsidot/.local/share/neutrino/models/qwen-audio-3.1-jev-tiny-q8_0.gguf";
@@ -127,6 +128,66 @@ test "Qwen-Audio-3.1-Jev-Tiny matches ONNX references on mel, encoder, Mood, EOU
         vram_evicted - vram_base,
     });
     if (vram_evicted - vram_base > 4.0) return error.VramLeakAfterEvict;
+
+    // 7. Real RTX 3090 `VramArbiter v2` + `DmaWorker` (`copy_stream`) async preload benchmark (`#88` Lot 3.4):
+    //    Evict Jev (0 MiB VRAM, pinned host mirror warm), trigger `"voice"` workflow `audio.tts` done ->
+    //    background `copy_stream` preloads Jev (~680 MiB) asynchronously -> measure `decidePreset` latency!
+    {
+        var arb = serve.vram_arbiter.VramArbiter.init(io, 22_000);
+        arb.setMemInfoHook(serve.vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+        var worker = serve.vram_dma_worker.DmaWorker.init(io);
+        try worker.start(&arb, ctx);
+        defer worker.stop();
+
+        eng.keep_warm_in_vram = true;
+        eng.residency_hook = arb.asResourceHook(.audio_decide);
+        arb.registerResource(.audio_jev, .{
+            .initial_state = .pinned_host,
+            .pinned_bytes = eng.weights_bytes,
+            .typical_vram_bytes = eng.weights_bytes,
+            .idle_ttl_ms = 60_000,
+            .reload_cost_ms = 55.0,
+            .evict_ctx = &eng,
+            .evictFn = audio.jev.engine.JevEngine.evictCallback,
+            .preloadAsyncFn = audio.jev.engine.JevEngine.preloadCallback,
+        });
+        try std.testing.expect(arb.applyWorkflowPreset("voice", true));
+
+        // 7a. Baseline: synchronous cold reload from pinned host RAM on first decidePreset.
+        const t_sync0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+        var r_sync = try eng.decidePreset(gpa, .mood, wav_mood.pcm, wav_mood.sample_rate);
+        const sync_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t_sync0)) / 1e6;
+        r_sync.deinit(gpa);
+        try std.testing.expect(arb.evictResource(.audio_jev));
+
+        // 7b. Async `copy_stream` preload triggered by `audio.tts` done (returns < 1 ms immediately!).
+        const t_trig0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+        arb.onStageEvent(.audio_tts, .done, 1.0, 10_000);
+        const trigger_us = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t_trig0)) / 1e3;
+
+        // Wait for background `copy_stream` DMA to finish (representing overlapped TTS/LLM tail).
+        worker.drain();
+        const t_async0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+        var r_async = try eng.decidePreset(gpa, .mood, wav_mood.pcm, wav_mood.sample_rate);
+        const async_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t_async0)) / 1e6;
+        r_async.deinit(gpa);
+
+        const st = arb.statusSnapshot();
+        std.debug.print("[#88 DmaWorker 3090] sync_reload+decide={d:.2}ms | async_trigger={d:.1}us | post_preload_decide={d:.2}ms | prefetch_hits={d} | jobs={d}\n", .{
+            sync_ms,
+            trigger_us,
+            async_ms,
+            st.prefetch_hits,
+            worker.jobs_completed.load(.acquire),
+        });
+        try std.testing.expectEqual(@as(u64, 1), st.prefetch_hits);
+        try std.testing.expect(async_ms < sync_ms * 0.5);
+
+        eng.residency_hook = null;
+        eng.evict();
+        const vram_end = try vramUsedMib();
+        if (vram_end - vram_base > 4.0) return error.VramLeakAfterDmaWorker;
+    }
 }
 
 const WavBuf = struct {

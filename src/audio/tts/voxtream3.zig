@@ -458,14 +458,29 @@ pub const Voxtream3Tts = struct {
         self.evictFromGpu();
     }
 
+    /// Non-reentrant async preload callback for `VramArbiter` `DmaWorker.copy_stream` (`#88` Lot 3.4).
+    pub fn preloadCallback(ctx: *anyopaque, copy_stream: ?cuda.Stream) bool {
+        const self: *Voxtream3Tts = @ptrCast(@alignCast(ctx));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.ensureOnGpuInternal(copy_stream, false) catch return false;
+        return true;
+    }
+
     /// Stages pinned host mirrors on first call and DMAs weights + work buffers onto GPU
     /// under the 22 GiB safety ceiling.
     pub fn ensureOnGpu(self: *Voxtream3Tts) Error!void {
+        return self.ensureOnGpuInternal(self.stream, true);
+    }
+
+    fn ensureOnGpuInternal(self: *Voxtream3Tts, transfer_stream: ?cuda.Stream, invoke_hook: bool) Error!void {
         if (self.isOnGpu()) return;
 
         const need = self.requiredVramBytes();
-        if (self.residency_hook) |hook| {
-            _ = hook.acquireFn(hook.ctx, need);
+        if (invoke_hook) {
+            if (self.residency_hook) |hook| {
+                _ = hook.acquireFn(hook.ctx, need);
+            }
         }
 
         // Enforce hard card-wide VRAM safety ceiling (`<= 22 GiB`).
@@ -510,12 +525,12 @@ pub const Voxtream3Tts = struct {
 
         errdefer self.evictFromGpu();
 
-        self.gpu_cpu = try uploadPinned(self.pinned_cpu.?, self.stream);
-        self.gpu_temp = try uploadPinned(self.pinned_temp.?, self.stream);
-        self.gpu_dep = try uploadPinned(self.pinned_dep.?, self.stream);
-        self.gpu_mog = try uploadPinned(self.pinned_mog.?, self.stream);
+        self.gpu_cpu = try uploadPinned(self.pinned_cpu.?, transfer_stream);
+        self.gpu_temp = try uploadPinned(self.pinned_temp.?, transfer_stream);
+        self.gpu_dep = try uploadPinned(self.pinned_dep.?, transfer_stream);
+        self.gpu_mog = try uploadPinned(self.pinned_mog.?, transfer_stream);
         self.gpu_work = try cuda.memory.alloc(WorkLayout.init(0).total_bytes);
-        if (self.stream) |s| try s.synchronize();
+        if (transfer_stream) |s| try s.synchronize();
         try self.mimi.ensureOnGpu();
     }
 

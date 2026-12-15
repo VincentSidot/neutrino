@@ -221,11 +221,11 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `std.testing.fuzz` + `checkAllAllocationFailures` + steady-state 0-alloc tests across
   `weights`/`vision`/`audio`/`tokenizer`/`serve`, `tools/gpu_sanitizer.py` passing all 4
   `compute-sanitizer` tools with 0 errors on `gpu-levels`, `tools/sass_budget.py` 0-spill/0-stack
-  gate, `tools/py_lint.py`, and tiered `zig build qa` / `qa-full` + `.githooks/pre-push`) closed;
-  `#88` `VramArbiter v2` atomic orchestrator (Lots 1–3 core landed:
-  sovereign controller, GDSF cascade, EWMA Markov predictor,
-  `/v1/vram/{status,policy,workflows}`; Lot 3.4 async `copy_stream` worker + 3090
-  overlap bench remains with `#86`).
+  gate, `tools/py_lint.py`, and tiered `zig build qa` / `qa-full` + `.githooks/pre-push`), and
+  `#88` (`VramArbiter v2` sovereign atomic orchestrator: GDSF cascade, EWMA Markov predictor,
+  `/v1/vram/{status,policy,workflows}`, dedicated `copy_stream` `DmaWorker` in `vram_dma_worker.zig`,
+  non-reentrant `preloadCallback` hooks on STT/TTS/Jev; 3090 `test-jev` async preload `96.54 -> 23.03 ms`
+  `4.19×`, `2.4 µs` trigger, `0.00 MiB` leak) closed.
 - **Voice UX (`lot14-voice`)**: `#104` VoXtream3 FR/EN diction & IPA tech
   lexicon, `#105` multi-style `.vxp` LRU + dynamic `style`/`speaking_rate`,
   `#82` live vision via NVDEC/OFA, `#106` next-gen TTS research.

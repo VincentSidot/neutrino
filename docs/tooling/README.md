@@ -51,3 +51,4 @@ Succinct index of scripts and utilities under `tools/`. Run all commands from th
 | `tools/make_vxp.py` | Build compact VoXtream3 `.vxp` (`VXP1`) voice prompt files on CPU | `python3 tools/make_vxp.py ...` |
 | `tools/ticket.py` | Zero-dep `.tickets/` tracker backed by `TODO#<id>` code anchors | `python3 tools/ticket.py {list\|show\|new\|note\|close\|refs\|check}` |
 | `tools/refdump/` | Reference C++ tensor/vision dumper (`llama.cpp`) for parity harnesses | See [tools/refdump/README.md](../../tools/refdump/README.md) |
+| `.zvm` (`zvm`) | Optional POSIX `/bin/sh` Zig + ZLS per-directory version manager | See [docs/tooling/zvm.md](zvm.md) |

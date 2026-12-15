@@ -25,6 +25,12 @@ pub const CaseMode = case_skip.CaseMode;
 pub const CaseConfig = case_skip.CaseConfig;
 /// Cumulative CASE skipping telemetry.
 pub const CaseStats = case_skip.CaseStats;
+/// Speculative MTP Activation-Utility Prefetch & Eviction (`#100`, arXiv:2603.09983).
+pub const moe_spac = @import("moe_spac.zig");
+/// Runtime configuration for MoE-SpAc (`#100`).
+pub const SpacConfig = moe_spac.SpacConfig;
+/// Cumulative MoE-SpAc prefetch & eviction-shield telemetry (`#100`).
+pub const SpacStats = moe_spac.SpacStats;
 
 const Allocator = std.mem.Allocator;
 
@@ -43,14 +49,17 @@ pub const Policy = enum {
     lru,
     /// Frozen residency (zero dynamic promotions/evictions).
     pinned,
+    /// MoE-SpAc: speculative MTP activation-utility prefetch + eviction shielding (`#100`).
+    moe_spac,
 
-    /// Parses a policy name from JSON/CLI (`auto`, `wtinylfu`, `decay_lfu`, `lru`, `pinned`).
+    /// Parses a policy name from JSON/CLI (`auto`, `wtinylfu`, `decay_lfu`, `lru`, `pinned`, `moe_spac`).
     pub fn parse(s: []const u8) ?Policy {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "wtinylfu")) return .wtinylfu;
         if (std.mem.eql(u8, s, "decay_lfu")) return .decay_lfu;
         if (std.mem.eql(u8, s, "lru")) return .lru;
         if (std.mem.eql(u8, s, "pinned")) return .pinned;
+        if (std.mem.eql(u8, s, "moe_spac")) return .moe_spac;
         return null;
     }
 
@@ -85,6 +94,10 @@ pub const Stats = struct {
     case_skip_rate: f64 = 0.0,
     case_skipped: u64 = 0,
     case_cold_skipped: u64 = 0,
+    spac_prefetches_queued: u64 = 0,
+    spac_prefetch_hits: u64 = 0,
+    spac_eviction_shields: u64 = 0,
+    spac_precision: f64 = 0.0,
 };
 
 /// Outcome of `ElasticExpertPool.setBudget`.
@@ -185,7 +198,10 @@ pub fn CacheTrackerFor(comptime n_layers_val: usize, comptime n_experts_val: usi
         /// O(1) lazy exponential decay for layer `layer` (1 float multiply instead of `n_experts` multiplies, `#92`).
         /// Renormalizes the layer only when `layer_weight` exceeds `1e18` (~every 5,150–8,250 tokens).
         pub fn decayLayer(self: *Self, layer: usize) void {
-            const inv_decay: f32 = if (self.active_policy == .wtinylfu) (1.0 / 0.992) else (1.0 / 0.995);
+            const inv_decay: f32 = if (self.active_policy == .wtinylfu or self.active_policy == .moe_spac)
+                (1.0 / 0.992)
+            else
+                (1.0 / 0.995);
             self.layer_weight[layer] *= inv_decay;
             if (self.layer_weight[layer] > 1.0e18) {
                 self.renormalizeLayer(layer);
@@ -211,19 +227,38 @@ pub fn CacheTrackerFor(comptime n_layers_val: usize, comptime n_experts_val: usi
             return words;
         }
 
+        /// Outcome of a cache access (`promote` with optional eviction `victim` key).
+        pub const AccessDecision = struct { promote: bool, victim: ?u32 };
+
         /// Records an expert access and returns whether this cold miss should be
-        /// promoted into VRAM (`victim_key` is populated if eviction is required).
+        /// promoted into VRAM (`victim` is populated if eviction is required).
         pub fn recordAccess(
             self: *Self,
             layer: usize,
             expert: u32,
             resident_map: []const u32,
             has_free_slot: bool,
-        ) ?struct { promote: bool, victim: ?u32 } {
+        ) ?AccessDecision {
+            return self.recordAccessWithSpac(layer, expert, resident_map, has_free_slot, null);
+        }
+
+        /// Like `recordAccess`, with optional MoE-SpAc speculative hit tracking and
+        /// eviction shielding (`#100`). Zero overhead when `spac` is `null` or disabled.
+        pub fn recordAccessWithSpac(
+            self: *Self,
+            layer: usize,
+            expert: u32,
+            resident_map: []const u32,
+            has_free_slot: bool,
+            spac: anytype,
+        ) ?AccessDecision {
             const key: u32 = @intCast(layer * n_experts_val + expert);
             self.tick += 1;
             self.scores[key] += self.layer_weight[layer];
             self.last_used[key] = self.tick;
+            if (comptime @TypeOf(spac) != @TypeOf(null)) {
+                if (spac.cfg.enabled) spac.onRealAccess(layer, expert);
+            }
 
             if (resident_map[key] != invalid_slot) {
                 self.total_hits += 1;
@@ -235,7 +270,7 @@ pub fn CacheTrackerFor(comptime n_layers_val: usize, comptime n_experts_val: usi
 
             if (self.policy == .pinned) return null;
             if (has_free_slot) {
-                self.setWindow(layer, expert, self.active_policy == .wtinylfu);
+                self.setWindow(layer, expert, self.active_policy == .wtinylfu or self.active_policy == .moe_spac);
                 self.total_promotions += 1;
                 self.bandit_proms += 1;
                 return .{ .promote = true, .victim = null };
@@ -293,7 +328,21 @@ pub fn CacheTrackerFor(comptime n_layers_val: usize, comptime n_experts_val: usi
                     }
                     return null;
                 },
-                .wtinylfu => {
+                .wtinylfu, .moe_spac => {
+                    // When MoE-SpAc is enabled and this layer has active speculative draft
+                    // predictions, shield predicted resident experts via `evictionScore` (#100).
+                    if (comptime @TypeOf(spac) != @TypeOf(null)) {
+                        if (spac.cfg.enabled and spac.layerHasSpec(layer)) {
+                            if (spac.selectShieldedVictim(layer, &res_words, &self.scores, self.layer_weight[layer])) |v| {
+                                self.setWindow(layer, v - base, false);
+                                self.setWindow(layer, expert, true);
+                                self.total_promotions += 1;
+                                self.bandit_proms += 1;
+                                return .{ .promote = true, .victim = v };
+                            }
+                            return null;
+                        }
+                    }
                     // Split resident bitset into recency window (`res & win`) and protected main (`res & ~win`).
                     var res_count: usize = 0;
                     var win_count: usize = 0;
@@ -440,6 +489,8 @@ pub fn Pool(comptime Spec: type) type {
 
         /// Cache tracker specialized to this model's `(n_layers, n_experts)`.
         pub const Tracker = CacheTrackerFor(nl, ne);
+        /// MoE-SpAc speculative activation-utility estimator specialized to this model (`#100`).
+        pub const Spac = moe_spac.SpecUtilityEstimatorFor(nl, ne, 64, 4, @max(tk, 8));
 
         gpa: Allocator,
         io: std.Io,
@@ -470,6 +521,8 @@ pub fn Pool(comptime Spec: type) type {
 
         /// Adaptive multi-policy cache tracker.
         tracker: Tracker = .{},
+        /// MoE-SpAc speculative activation-utility estimator (`#100`, heap-allocated once in `init`).
+        spac: *Spac,
 
         /// Opt-in CASE configuration (default `.disabled`, `#94`).
         case_cfg: CaseConfig = .{},
@@ -577,6 +630,10 @@ pub fn Pool(comptime Spec: type) type {
             const host_ptrs = try gpa.create([nl][3][ne]u64);
             errdefer gpa.destroy(host_ptrs);
 
+            const spac = try gpa.create(Spac);
+            errdefer gpa.destroy(spac);
+            spac.* = .{ .cfg = if (policy == .moe_spac) SpacConfig.default_enabled else .{} };
+
             var self: Self = .{
                 .gpa = gpa,
                 .io = io,
@@ -587,6 +644,7 @@ pub fn Pool(comptime Spec: type) type {
                 .expert_slot = expert_slot,
                 .slot_owner = slot_owner,
                 .host_ptrs = host_ptrs,
+                .spac = spac,
                 .tracker = .{
                     .policy = policy,
                     .active_policy = if (policy == .auto) .wtinylfu else policy,
@@ -627,6 +685,7 @@ pub fn Pool(comptime Spec: type) type {
                 self.case_scales_dev = 0;
             }
             self.free_slots.deinit(self.gpa);
+            self.gpa.destroy(self.spac);
             self.gpa.destroy(self.host_ptrs);
             self.gpa.free(self.slot_owner);
             self.gpa.free(self.expert_slot);
@@ -653,6 +712,9 @@ pub fn Pool(comptime Spec: type) type {
             if (new_policy) |p| {
                 self.tracker.policy = p;
                 if (p != .auto) self.tracker.active_policy = p;
+                var sc = self.spac.cfg;
+                sc.enabled = (p == .moe_spac);
+                self.spac.setConfig(sc);
             }
 
             // Drain any inflight async copies before changing slab count.
@@ -781,6 +843,7 @@ pub fn Pool(comptime Spec: type) type {
             }
 
             // 3. Update cache tracker from the real routed expert IDs of this step.
+            if (self.spac.cfg.enabled) self.spac.advanceStep();
             var queued_this_step: usize = 0;
             const max_queue_per_step: usize = max_inflight;
 
@@ -813,7 +876,13 @@ pub fn Pool(comptime Spec: type) type {
                         }
                         if (raw >= ne) continue;
                         self.case_stats.total_routed += 1;
-                        const decision = self.tracker.recordAccess(l, raw, self.expert_slot, self.free_slots.items.len > 0);
+                        const decision = self.tracker.recordAccessWithSpac(
+                            l,
+                            raw,
+                            self.expert_slot,
+                            self.free_slots.items.len > 0,
+                            self.spac,
+                        );
                         if (decision) |d| {
                             if (d.promote and queued_this_step < max_queue_per_step) {
                                 const key: u32 = @intCast(l * ne + raw);
@@ -906,6 +975,140 @@ pub fn Pool(comptime Spec: type) type {
             self.case_stats.reset();
         }
 
+        /// Configures opt-in MoE-SpAc speculative activation-utility prefetch & eviction (`#100`).
+        /// 100 % lossless & bit-exact: only alters VRAM vs host residency, never expert outputs.
+        pub fn enableSpac(self: *Self, cfg: SpacConfig) void {
+            self.spac.setConfig(cfg);
+        }
+
+        /// Returns cumulative MoE-SpAc prefetch & eviction-shield telemetry (`#100`).
+        pub fn spacStats(self: *const Self) SpacStats {
+            return self.spac.stats;
+        }
+
+        /// Resets MoE-SpAc telemetry counters (preserving learned `TokenExpertTable` profiles).
+        pub fn resetSpacStats(self: *Self) void {
+            self.spac.stats.reset();
+        }
+
+        /// Resets cache hit/miss/promotion counters for clean per-benchmark windows.
+        pub fn resetTrackerStats(self: *Self) void {
+            self.tracker.total_hits = 0;
+            self.tracker.total_misses = 0;
+            self.tracker.total_promotions = 0;
+        }
+
+        /// Feeds observed `(token_id, layer, routed_experts)` rows from `moe_log` into the
+        /// MoE-SpAc `TokenExpertTable` (`#100`). Zero heap allocations.
+        pub fn observeTokenStep(
+            self: *Self,
+            token_ids: []const u32,
+            moe_log: []const u32,
+            max_rows_stride: u32,
+            active_rows: u32,
+        ) void {
+            const rows = @min(@as(usize, active_rows), token_ids.len);
+            var routed_buf: [tk]u32 = undefined;
+            for (0..rows) |r| {
+                const tok_id = token_ids[r];
+                for (0..nl) |l| {
+                    const row_off = (l * max_rows_stride + r) * tk;
+                    var n_valid: usize = 0;
+                    for (0..tk) |p| {
+                        const raw = moe_log[row_off + p];
+                        const exp = raw & ~case_skip.moe_log_skip_bit;
+                        if (exp < ne) {
+                            routed_buf[n_valid] = exp;
+                            n_valid += 1;
+                        }
+                    }
+                    if (n_valid > 0) self.spac.observeStep(tok_id, l, routed_buf[0..n_valid]);
+                }
+            }
+        }
+
+        /// Runs `onDecodeStep` and records `(token_id -> routed_experts)` profiles into
+        /// MoE-SpAc when enabled (`#100`).
+        pub fn onDecodeStepWithTokens(
+            self: *Self,
+            token_ids: []const u32,
+            moe_log: []const u32,
+            max_rows_stride: u32,
+            active_rows: u32,
+            main_stream: ?cuda.Stream,
+        ) Error!void {
+            try self.onDecodeStep(moe_log, max_rows_stride, active_rows, main_stream);
+            if (self.spac.cfg.enabled) {
+                self.observeTokenStep(token_ids, moe_log, max_rows_stride, active_rows);
+            }
+        }
+
+        /// Processes upcoming MTP speculative `draft_tokens` (`d_1..d_K`) and `draft_probs`,
+        /// updating O(1) eviction shielding and asynchronously staging the highest-utility
+        /// cold experts over `copy_stream` via the race-free 1-step quarantine pipeline (`#100`).
+        /// Returns the number of speculative prefetches queued. Zero heap allocations.
+        pub fn onMtpDraftLookahead(
+            self: *Self,
+            draft_tokens: []const u32,
+            draft_probs: []const f32,
+            main_stream: ?cuda.Stream,
+        ) Error!usize {
+            if (!self.spac.cfg.enabled or self.isFullyResident() or draft_tokens.len == 0) return 0;
+
+            var cands: [max_inflight]moe_spac.PrefetchCandidate = undefined;
+            const n_cands = self.spac.predictDraftExperts(
+                draft_tokens,
+                draft_probs,
+                &self.tracker.scores,
+                &self.tracker.layer_weight,
+                self.expert_slot,
+                invalid_slot,
+                &cands,
+            );
+            if (n_cands == 0) return 0;
+
+            var inflight_active: usize = 0;
+            for (self.inflight) |inf| {
+                if (inf.active) inflight_active += 1;
+            }
+
+            var spec_queued: usize = 0;
+            for (cands[0..n_cands]) |c| {
+                if (!self.spac.canIssueSpecPrefetch(c.spec_prob, c.expected_utility, inflight_active, spec_queued)) {
+                    self.spac.recordPrefetchGated();
+                    continue;
+                }
+                const key = c.key(ne);
+                const victim: ?u32 = if (self.free_slots.items.len > 0) null else blk: {
+                    const res_words = self.tracker.resident_mask[c.layer];
+                    const hist_freq = self.tracker.scores[key] / @max(self.tracker.layer_weight[c.layer], 1e-12);
+                    break :blk self.spac.selectPrefetchVictim(
+                        c.layer,
+                        c.spec_prob,
+                        hist_freq,
+                        &res_words,
+                        &self.tracker.scores,
+                        self.tracker.layer_weight[c.layer],
+                    ) orelse {
+                        self.spac.recordPrefetchGated();
+                        continue;
+                    };
+                };
+
+                if (self.queuePromotion(key, victim)) {
+                    if (victim) |v| self.tracker.setWindow(c.layer, v % ne, false);
+                    self.tracker.setWindow(c.layer, c.expert, true);
+                    self.tracker.total_promotions += 1;
+                    self.spac.recordPrefetchQueued(key);
+                    inflight_active += 1;
+                    spec_queued += 1;
+                }
+            }
+
+            if (spec_queued > 0) try self.flushDirtyPtrs(main_stream);
+            return spec_queued;
+        }
+
         /// Returns current residency, VRAM footprint, and cache hit-rate statistics.
         pub fn stats(self: *const Self) Stats {
             var res: u32 = 0;
@@ -931,6 +1134,10 @@ pub fn Pool(comptime Spec: type) type {
                 .case_skip_rate = self.case_stats.skipRate(),
                 .case_skipped = self.case_stats.total_skipped,
                 .case_cold_skipped = self.case_stats.cold_skipped,
+                .spac_prefetches_queued = self.spac.stats.spec_prefetches_queued,
+                .spac_prefetch_hits = self.spac.stats.spec_prefetch_hits,
+                .spac_eviction_shields = self.spac.stats.eviction_shields,
+                .spac_precision = self.spac.stats.precision(),
             };
         }
 
@@ -1228,4 +1435,40 @@ test "ElasticExpertPool CASE integration with CacheTracker residency" {
     var sum_w: f32 = 0.0;
     for (dec.out_weights) |w| sum_w += w;
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_w, 1e-6);
+}
+
+test "ElasticExpertPool MoE-SpAc policy wiring and CacheTracker shielding" {
+    _ = moe_spac;
+    try std.testing.expectEqual(Policy.moe_spac, Policy.parse("moe_spac").?);
+    try std.testing.expectEqualStrings("moe_spac", Policy.moe_spac.asStr());
+
+    const SmallTracker = CacheTrackerFor(2, 16);
+    const SmallSpac = moe_spac.SpecUtilityEstimatorFor(2, 16, 8, 4, 4);
+    var tracker: SmallTracker = .{ .policy = .moe_spac, .active_policy = .moe_spac };
+    var spac: SmallSpac = .{ .cfg = SpacConfig.default_enabled };
+
+    var res_map: [32]u32 = @splat(invalid_slot);
+    // Experts 0, 1, 2, 3 resident on layer 0; expert 1 has lowest historical score (1 hit)
+    // while expert 2 has 2 hits and experts 0, 3 have 5 hits each.
+    for ([_]usize{ 0, 1, 2, 3 }) |e| {
+        res_map[e] = @intCast(e);
+        tracker.setResident(0, e, true);
+    }
+    _ = tracker.recordAccessWithSpac(0, 1, &res_map, false, &spac);
+    for (0..2) |_| _ = tracker.recordAccessWithSpac(0, 2, &res_map, false, &spac);
+    for (0..5) |_| {
+        _ = tracker.recordAccessWithSpac(0, 0, &res_map, false, &spac);
+        _ = tracker.recordAccessWithSpac(0, 3, &res_map, false, &spac);
+    }
+
+    // Train token 77 -> layer 0 expert 1, then issue draft lookahead predicting token 77.
+    spac.observeStep(77, 0, &.{1});
+    var cands: [4]moe_spac.PrefetchCandidate = undefined;
+    _ = spac.predictDraftExperts(&.{77}, &.{0.90}, &tracker.scores, &tracker.layer_weight, &res_map, invalid_slot, &cands);
+
+    // Cold miss on expert 12 must shield resident expert 1 and evict expert 2 instead!
+    const dec = tracker.recordAccessWithSpac(0, 12, &res_map, false, &spac).?;
+    try std.testing.expect(dec.promote);
+    try std.testing.expectEqual(@as(?u32, 2), dec.victim);
+    try std.testing.expectEqual(@as(u64, 1), spac.stats.eviction_shields);
 }

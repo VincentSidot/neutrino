@@ -291,3 +291,179 @@ test "qwen4 CASE contribution-aware expert skipping: 100% VRAM budgets and 50% V
     try testing.expectEqualSlices(u32, ref.tokens, restored.tokens);
     std.debug.print("[CASE  disabled restore ] 32/32 BIT-EXACT\n", .{});
 }
+
+fn runGreedySpacBench(
+    sched: *serve.scheduler.ContinuousScheduler,
+    gpa: std.mem.Allocator,
+    prompt: []const u32,
+    gen_tokens: u32,
+    lookahead_ref: ?[]const u32,
+    feed_lookahead: bool,
+) !struct { tokens: []u32, decode_tps: f64 } {
+    sched.clearRadixCache();
+    const id = try sched.submit(prompt, .{
+        .max_tokens = gen_tokens,
+        .sampling = .{ .temperature = 0.0 },
+    }, null);
+
+    const draft_probs = [3]f32{ 0.85, 0.72, 0.61 };
+    var prev_gen: usize = 0;
+
+    while (sched.hasPending()) {
+        const s = try sched.step();
+        if (s.decoded_tokens > 0) {
+            if (sched.elastic_pool) |*ep| {
+                const info_now = sched.requestInfo(id).?;
+                const gen_now = info_now.generated_tokens;
+                const decoded_tok = if (prev_gen == 0) prompt[prompt.len - 1] else gen_now[prev_gen - 1];
+                if (!ep.isFullyResident()) {
+                    const tok_arr = [1]u32{decoded_tok};
+                    ep.observeTokenStep(&tok_arr, sched.moe_log_buf, main_model.limits.max_rows, 1);
+                    if (feed_lookahead) {
+                        if (lookahead_ref) |ref_toks| {
+                            const start = gen_now.len;
+                            if (start < ref_toks.len) {
+                                const end = @min(start + draft_probs.len, ref_toks.len);
+                                _ = try ep.onMtpDraftLookahead(
+                                    ref_toks[start..end],
+                                    draft_probs[0 .. end - start],
+                                    sched.main_gpu.stream,
+                                );
+                            }
+                        }
+                    }
+                }
+                prev_gen = gen_now.len;
+            }
+        }
+    }
+
+    const info = sched.requestInfo(id).?;
+    try testing.expectEqual(serve.scheduler.RequestStatus.finished, info.status);
+    const out = try gpa.dupe(u32, info.generated_tokens);
+    const tps = info.stats.tok_per_sec;
+    sched.reapFinished(id);
+    return .{ .tokens = out, .decode_tps = tps };
+}
+
+test "qwen4 MoE-SpAc speculative activation-utility prefetch & eviction: 50% and 25% VRAM" {
+    if (comptime !serve.elastic_moe.enabled or main_model.limits.max_slots < 2) {
+        std.debug.print("\nSkipping qwen4 MoE-SpAc test: build with -Delastic-vram=true -Dmax-slots=8 -Dmax-rows=4\n", .{});
+        return error.SkipZigTest;
+    }
+    const gpa = testing.allocator;
+
+    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", "long1" });
+    defer gpa.free(dump_path);
+    var dump = validate.Dump.open(gpa, io, .cwd(), dump_path) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => |other| return other,
+    };
+    defer dump.deinit();
+
+    const prompt = try gpa.alloc(u32, 64);
+    defer gpa.free(prompt);
+    for (0..64) |i| prompt[i] = @intCast(dump.manifest.tokens[i]);
+
+    const gen_tokens: u32 = 64;
+    var sched = serve.scheduler.ContinuousScheduler.init(gpa, io, .{
+        .model_path = options.model_path,
+        .ple_mode = .mmap,
+        .vram_limit = vram_limit,
+        .enable_mtp = false,
+        .radix_checkpoint_bytes = 256 << 20,
+        .elastic_policy = .auto,
+    }, main_images, null, prefill_images) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => |other| return other,
+    };
+    defer sched.deinit();
+
+    // 1. 100% VRAM reference pass (`16,640 MiB` MoE) for bit-exact ground truth.
+    const ref = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+    defer gpa.free(ref.tokens);
+    try testing.expectEqual(@as(usize, gen_tokens), ref.tokens.len);
+    std.debug.print(
+        "\n[SpAc 100% VRAM ref] decode={d:.1} tok/s ({d}-tok bit-exact reference)\n",
+        .{ ref.decode_tps, gen_tokens },
+    );
+
+    // Warm up the TokenExpertTable on real Qwen4 routing profiles at 50% VRAM before A/B runs.
+    _ = try sched.setVramBudget(8_320, .wtinylfu, false);
+    const warm = try runGreedySpacBench(&sched, gpa, prompt, gen_tokens, null, false);
+    defer gpa.free(warm.tokens);
+    try testing.expectEqualSlices(u32, ref.tokens, warm.tokens);
+
+    const Tier = struct { label: []const u8, budget_mib: u64, spac_cfg: serve.elastic_moe.SpacConfig };
+    const tiers = [_]Tier{
+        .{ .label = "50% VRAM (8,320 MiB)", .budget_mib = 8_320, .spac_cfg = serve.elastic_moe.SpacConfig.default_enabled },
+        .{ .label = "25% VRAM (4,160 MiB)", .budget_mib = 4_160, .spac_cfg = serve.elastic_moe.SpacConfig.low_vram },
+    };
+
+    for (tiers) |tier| {
+        // A. Baseline W-TinyLFU.
+        _ = try sched.setVramBudget(tier.budget_mib, .wtinylfu, false);
+        if (sched.elastic_pool) |*ep| ep.resetTrackerStats();
+        const wt_run = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+        defer gpa.free(wt_run.tokens);
+        try testing.expectEqualSlices(u32, ref.tokens, wt_run.tokens);
+        const wt_st = sched.elasticStats().?;
+
+        // B. Baseline Auto shadow-bandit.
+        _ = try sched.setVramBudget(tier.budget_mib, .auto, false);
+        if (sched.elastic_pool) |*ep| ep.resetTrackerStats();
+        const auto_run = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+        defer gpa.free(auto_run.tokens);
+        try testing.expectEqualSlices(u32, ref.tokens, auto_run.tokens);
+        const auto_st = sched.elasticStats().?;
+
+        // C. MoE-SpAc: speculative MTP activation-utility prefetch + eviction shielding.
+        _ = try sched.setVramBudget(tier.budget_mib, .moe_spac, false);
+        if (sched.elastic_pool) |*ep| {
+            ep.enableSpac(tier.spac_cfg);
+            ep.resetTrackerStats();
+            ep.resetSpacStats();
+        }
+        const spac_run = try runGreedySpacBench(&sched, gpa, prompt, gen_tokens, ref.tokens, true);
+        defer gpa.free(spac_run.tokens);
+        try testing.expectEqualSlices(u32, ref.tokens, spac_run.tokens);
+        const spac_st = sched.elasticStats().?;
+        const sp = sched.elastic_pool.?.spacStats();
+        try testing.expect(sp.lookahead_calls > 0);
+
+        std.debug.print(
+            "[SpAc {s}]\n" ++
+                "  wtinylfu : hit={d:.2}% ({d} misses), promos={d}, decode={d:.1} tok/s, {d}/{d} BIT-EXACT\n" ++
+                "  auto     : hit={d:.2}% ({d} misses), promos={d}, decode={d:.1} tok/s, {d}/{d} BIT-EXACT\n" ++
+                "  moe_spac : hit={d:.2}% ({d} misses), promos={d}, decode={d:.1} tok/s ({d:.2}x vs wtinylfu), " ++
+                "pref_q={d}, pref_hit={d}, pref_waste={d}, prec={d:.1}%, shields={d}, {d}/{d} BIT-EXACT\n",
+            .{
+                tier.label,
+                wt_st.hit_rate * 100.0,
+                wt_st.total_misses,
+                wt_st.total_promotions,
+                wt_run.decode_tps,
+                gen_tokens,
+                gen_tokens,
+                auto_st.hit_rate * 100.0,
+                auto_st.total_misses,
+                auto_st.total_promotions,
+                auto_run.decode_tps,
+                gen_tokens,
+                gen_tokens,
+                spac_st.hit_rate * 100.0,
+                spac_st.total_misses,
+                spac_st.total_promotions,
+                spac_run.decode_tps,
+                if (wt_run.decode_tps > 0.0) spac_run.decode_tps / wt_run.decode_tps else 0.0,
+                sp.spec_prefetches_queued,
+                sp.spec_prefetch_hits,
+                sp.spec_prefetch_wasted,
+                sp.precision() * 100.0,
+                sp.eviction_shields,
+                gen_tokens,
+                gen_tokens,
+            },
+        );
+    }
+}

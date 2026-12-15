@@ -164,9 +164,13 @@ pub const SynthesizeOptions = struct {
     /// Tuned acoustic sampling defaults (`0.7 / 0.82` reduces mid-utterance timbre
     /// glitches vs raw `0.9 / 0.9` while keeping natural expressivity).
     temperature: f32 = 0.7,
+    /// Optional separate temperature for `pred_shift` duration sampling (`null` uses `temperature`).
+    shift_temperature: ?f32 = null,
     top_p: f32 = 0.82,
     top_k: u32 = 50,
     cfg_gamma: f32 = 2.0,
+    /// When true and `speaking_rate != null`, let `SpeakingRateState.cfg_gamma` drive semantic CFG.
+    use_rate_cfg_gamma: bool = false,
     cfg_ac_gamma: f32 = 2.0,
     mog_cfg_gamma: f32 = 2.0,
     /// PRNG seed for reproducible stochastic sampling.
@@ -589,9 +593,7 @@ pub const Voxtream3Tts = struct {
     fn backendSynthesizeStream(
         raw_ctx: *anyopaque,
         gpa: Allocator,
-        voice: []const u8,
-        language: ?[]const u8,
-        speed: f32,
+        sreq: audio.StreamSpeechOptions,
         feed: *audio.TextStreamFeed,
         sink: audio.AlignedPcmSink,
         cancel_flag: *const std.atomic.Value(bool),
@@ -599,16 +601,25 @@ pub const Voxtream3Tts = struct {
         const self: *Voxtream3Tts = @ptrCast(@alignCast(raw_ctx));
         const seed = self.next_seed.fetchAdd(1, .monotonic);
         const defaults: SynthesizeOptions = .{};
-        const style_opt = parseInlineVoiceStyle(voice);
+        const style_opt = parseInlineVoiceStyle(sreq.voice);
         const sp = if (style_opt) |s| s.params() else audio.VoiceStyle.neutral.params();
-        const speaking_rate: ?f32 = if (@abs(speed - 1.0) > 0.01)
-            std.math.clamp(speed * 4.0, 2.0, 6.0)
+        const speaking_rate: ?f32 = if (sreq.speaking_rate) |sr|
+            std.math.clamp(sr, 2.0, 6.0)
+        else if (@abs(sreq.speed - 1.0) > 0.01)
+            std.math.clamp(sreq.speed * 4.0, 2.0, 6.0)
         else
             sp.speaking_rate;
-        self.synthesizeStreamWithOptions(gpa, voice, language, feed, sink, cancel_flag, .{
+        self.synthesizeStreamWithOptions(gpa, sreq.voice, sreq.language, feed, sink, cancel_flag, .{
             .seed = seed,
-            .temperature = if (style_opt != null) sp.temperature else defaults.temperature,
-            .cfg_gamma = if (style_opt != null) sp.cfg_gamma else defaults.cfg_gamma,
+            .temperature = sreq.temperature orelse (if (style_opt != null) sp.temperature else defaults.temperature),
+            .shift_temperature = sreq.shift_temperature orelse 0.55,
+            .top_p = sreq.top_p orelse defaults.top_p,
+            .cfg_gamma = sreq.cfg_gamma orelse (if (style_opt != null) sp.cfg_gamma else defaults.cfg_gamma),
+            .use_rate_cfg_gamma = (sreq.cfg_gamma == null and style_opt == null),
+            .mog_cfg_gamma = sreq.mog_cfg_gamma orelse defaults.mog_cfg_gamma,
+            .start_retry_frames = 12,
+            .start_retry_attempts = 2,
+            .start_lead_in_frames = 1,
             .speaking_rate = speaking_rate,
         }) catch |err| switch (err) {
             error.Aborted => return error.Aborted,
@@ -743,9 +754,11 @@ pub const Voxtream3Tts = struct {
         const sem_sample = ops.sampleSemanticToken(c0_logits_host, .{
             .greedy = opts.greedy,
             .temperature = opts.temperature,
+            .shift_temperature = opts.shift_temperature,
             .top_p = opts.top_p,
             .top_k = opts.top_k,
             .cfg_gamma = opts.cfg_gamma,
+            .use_rate_cfg_gamma = opts.use_rate_cfg_gamma,
         }, if (rate_state) |rs| rs else null, rng);
         if (rate_state) |rs| rs.record(sem_sample.pred_shift);
 
@@ -1003,9 +1016,17 @@ pub const Voxtream3Tts = struct {
         defer gpa.free(temp_in_prefill);
         buildTempPrefillInput(temp_in_prefill, phone_emb_host, max_phone_seq, prompt_audio_only, prompt_len, prefill_start, prefill_len);
 
-        if (prefix_hit) try restorePrefixKv(wl, pslot.gpu_prefix_k.?, pslot.gpu_prefix_v.?, prefix_len, self.stream);
-        try self.mimi.resetStreaming();
-        self.state_counter.clearRetainingCapacity();
+        const retry_budget: u32 = if (!opts.greedy) opts.start_retry_frames else 0;
+        const total_attempts: u32 = if (retry_budget > 0 and opts.start_retry_attempts > 1) opts.start_retry_attempts else 1;
+        const lead_in_keep: usize = @intCast(opts.start_lead_in_frames);
+        const max_steps: u32 = if (opts.max_steps > 0) opts.max_steps else 3750;
+
+        const OpeningStreamFrame = struct {
+            pcm: [mimi_mod.frame_samples]f32,
+            spoken_end: u32,
+        };
+        var opening_buf: std.ArrayList(OpeningStreamFrame) = .empty;
+        defer opening_buf.deinit(gpa);
 
         var last_h_host: [2 * d_model]f32 = undefined;
         var c0_logits_host: [2 * sem_head_rows]f32 = undefined;
@@ -1014,11 +1035,13 @@ pub const Voxtream3Tts = struct {
 
         var t_after_prefill: i96 = t_after_phone;
         var t_first_audio: ?i96 = null;
+        var first_audio_silent_frames: usize = 0;
         var emitted_frames: u32 = 0;
+        var final_attempts: u32 = 0;
         defer {
             const t_end = std.Io.Clock.awake.now(self.io).nanoseconds;
             log.info(
-                "stream ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phone0={d:.1}ms prefill={d:.1}ms[{s}] first_frames={d:.1}ms) phone_runs={d} frames={d} total={d:.1}ms bytes={d}",
+                "stream ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phone0={d:.1}ms prefill={d:.1}ms[{s}] first_frames={d:.1}ms) opening_silent={d} attempts={d} phone_runs={d} frames={d} total={d:.1}ms bytes={d}",
                 .{
                     if (t_first_audio) |tfa| nsToMs(t_start, tfa) else nsToMs(t_start, t_end),
                     nsToMs(t_start, t_after_ensure),
@@ -1027,6 +1050,8 @@ pub const Voxtream3Tts = struct {
                     nsToMs(t_after_phone, t_after_prefill),
                     if (prefix_hit) "hit" else "miss",
                     if (t_first_audio) |tfa| nsToMs(t_after_prefill, tfa) else 0.0,
+                    first_audio_silent_frames,
+                    final_attempts,
                     phone_runs,
                     emitted_frames,
                     nsToMs(t_start, t_end),
@@ -1035,111 +1060,170 @@ pub const Voxtream3Tts = struct {
             );
         }
 
-        const max_steps: u32 = if (opts.max_steps > 0) opts.max_steps else 3750;
-        var prng = std.Random.DefaultPrng.init(opts.seed);
-        const rng = prng.random();
+        var attempt: u32 = 0;
+        while (attempt < total_attempts) : (attempt += 1) {
+            final_attempts = attempt + 1;
+            const is_last_attempt = (attempt + 1 == total_attempts);
+            const active_retry_budget: u32 = if (retry_budget > 0 and !is_last_attempt) retry_budget else 0;
 
-        var kv_pos: u32 = 0;
-        var cursor: PhoneCursor = .{
-            .max_idx = prompt_len - 1,
-            .pair = .{ prompt_len - 1, prompt_len - 1 },
-            .eos_idx = max_steps,
-        };
-        var prev_sem_code: u32 = 0;
-        var speech_onset_idx: ?u32 = null;
-        var last_frame_tokens: [4]u32 = .{ 0, 0, 0, 0 };
-        var last_latent_input: [d_model]f32 = @splat(0.0);
-        var rate_state: ?SpeakingRateState = if (opts.speaking_rate) |sr| SpeakingRateState.init(sr) else null;
+            const cur_prefix_hit = prefix_hit or (attempt > 0 and can_cache_prefix and pslot.gpu_prefix_k != null and pslot.gpu_prefix_v != null);
+            if (cur_prefix_hit) try restorePrefixKv(wl, pslot.gpu_prefix_k.?, pslot.gpu_prefix_v.?, prefix_len, self.stream);
+            try self.mimi.resetStreaming();
+            opening_buf.clearRetainingCapacity();
+            self.state_counter.clearRetainingCapacity();
 
-        var step: u32 = 0;
-        while (step < max_steps) : (step += 1) {
-            if (cancel_flag.load(.acquire)) return error.Aborted;
+            var prng = std.Random.DefaultPrng.init(opts.seed +% @as(u64, attempt) *% 1_000_003);
+            const rng = prng.random();
 
-            if (step > 0 and !eos_appended) {
-                const need_wait = (cursor.max_idx + 2 >= encoded_len) and (owned_rows.items.len == encoded_len);
-                feed_finished = try self.drainFeedChunks(
-                    gpa,
-                    ph_ptr,
-                    lang_str,
-                    lang_key,
-                    en_lang_id,
-                    opts.code_switch_lang_emb,
-                    feed,
-                    &pending_chunks,
-                    &owned_rows,
-                    &owned_row_langs,
-                    &row_src_end,
-                    &total_text_bytes,
-                    &last_src_end,
-                    need_wait,
-                    cancel_flag,
-                );
-                if ((feed_finished or owned_rows.items.len + 1 >= max_phone_seq) and !eos_appended) {
-                    try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
-                    try owned_row_langs.append(gpa, lang_key);
-                    try row_src_end.append(gpa, last_src_end);
-                    eos_appended = true;
-                }
-                if (owned_rows.items.len > encoded_len and (eos_appended or cursor.max_idx + 8 >= encoded_len)) {
-                    encoded_len = @intCast(owned_rows.items.len);
-                    _ = try self.refreshPhoneEmbeddings(
-                        wl,
-                        cpu_host,
-                        owned_rows.items,
-                        owned_row_langs.items,
-                        null,
-                        encoded_len,
-                        prompt_len,
-                        prefix_len,
-                        can_cache_prefix,
-                        pslot,
+            var kv_pos: u32 = 0;
+            var cursor: PhoneCursor = .{
+                .max_idx = prompt_len - 1,
+                .pair = .{ prompt_len - 1, prompt_len - 1 },
+                .eos_idx = max_steps,
+            };
+            var prev_sem_code: u32 = 0;
+            var speech_onset_idx: ?u32 = null;
+            var started_stream = (retry_budget == 0);
+            var draw_failed_silent = false;
+            var last_frame_tokens: [4]u32 = .{ 0, 0, 0, 0 };
+            var last_latent_input: [d_model]f32 = @splat(0.0);
+            var rate_state: ?SpeakingRateState = if (opts.speaking_rate) |sr| SpeakingRateState.init(sr) else null;
+
+            var step: u32 = 0;
+            while (step < max_steps) : (step += 1) {
+                if (cancel_flag.load(.acquire)) return error.Aborted;
+
+                if (step > 0 and !eos_appended) {
+                    const need_wait = (cursor.max_idx + 2 >= encoded_len) and (owned_rows.items.len == encoded_len);
+                    feed_finished = try self.drainFeedChunks(
+                        gpa,
+                        ph_ptr,
+                        lang_str,
                         lang_key,
-                        phone_in_scratch,
-                        phone_out_scratch,
-                        phone_emb_host,
-                        max_phone_seq,
+                        en_lang_id,
+                        opts.code_switch_lang_emb,
+                        feed,
+                        &pending_chunks,
+                        &owned_rows,
+                        &owned_row_langs,
+                        &row_src_end,
+                        &total_text_bytes,
+                        &last_src_end,
+                        need_wait,
+                        cancel_flag,
                     );
-                    phone_runs += 1;
+                    if ((feed_finished or owned_rows.items.len + 1 >= max_phone_seq) and !eos_appended) {
+                        try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
+                        try owned_row_langs.append(gpa, lang_key);
+                        try row_src_end.append(gpa, last_src_end);
+                        eos_appended = true;
+                    }
+                    // Keep `phone_former`'s full 6x5=30 phoneme lookahead receptive field populated (`#109`).
+                    if (owned_rows.items.len > encoded_len and (eos_appended or cursor.max_idx + 28 >= encoded_len)) {
+                        encoded_len = @intCast(owned_rows.items.len);
+                        _ = try self.refreshPhoneEmbeddings(
+                            wl,
+                            cpu_host,
+                            owned_rows.items,
+                            owned_row_langs.items,
+                            null,
+                            encoded_len,
+                            prompt_len,
+                            prefix_len,
+                            can_cache_prefix,
+                            pslot,
+                            lang_key,
+                            phone_in_scratch,
+                            phone_out_scratch,
+                            phone_emb_host,
+                            max_phone_seq,
+                        );
+                        phone_runs += 1;
+                    }
                 }
+
+                const p_bias: f32 = if (step >= 625) 1.0 else 0.0;
+                if (step == 0) {
+                    const run_prefill_start: u32 = if (cur_prefix_hit) prefix_len else prefill_start;
+                    const run_prefill_len: u32 = prompt_len - run_prefill_start;
+                    if (run_prefill_start == prefill_start) {
+                        try self.runTempFormer(wl, temp_in_prefill, prefill_len, prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
+                    } else {
+                        const retry_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, run_prefill_len) * d_model);
+                        defer gpa.free(retry_in);
+                        for (0..2) |b| {
+                            const src = temp_in_prefill[(b * prefill_len + prefix_len) * d_model ..][0 .. run_prefill_len * d_model];
+                            const dst = retry_in[(b * run_prefill_len) * d_model ..][0 .. run_prefill_len * d_model];
+                            @memcpy(dst, src);
+                        }
+                        try self.runTempFormer(wl, retry_in, run_prefill_len, run_prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
+                    }
+                    if (can_cache_prefix and !cur_prefix_hit) try self.savePrefixKv(wl, pslot, prefix_len);
+                    if (attempt == 0) t_after_prefill = std.Io.Clock.awake.now(self.io).nanoseconds;
+                    kv_pos = prompt_len;
+                } else {
+                    self.buildDecodeStepInput(cpu_host, phone_emb_host, max_phone_seq, cursor.pair, &last_latent_input, &last_frame_tokens, &step_in_host);
+                    if (kv_pos >= max_audio_seq) break;
+                    try self.runTempFormer(wl, &step_in_host, 1, kv_pos, prompt_len, p_bias, &last_h_host, &c0_logits_host);
+                    kv_pos += 1;
+                }
+
+                const frame = try self.runPostTempStep(
+                    wl,
+                    cpu_host,
+                    &spk_proj_host,
+                    &last_h_host,
+                    &c0_logits_host,
+                    opts,
+                    if (rate_state) |*rs| rs else null,
+                    rng,
+                    &last_latent_input,
+                    &last_frame_tokens,
+                );
+
+                if (step >= audio_delay_frames) {
+                    try self.mimi.decodeFrame(&self.mimi_fns, prev_sem_code, &frame.acoustic_latent, self.mimi_latent_scale, &pcm_buf, null);
+                    const has_speech = frameHasSpeech(&pcm_buf);
+                    if (speech_onset_idx == null and has_speech) speech_onset_idx = step;
+                    const spoken_end = row_src_end.items[@min(cursor.max_idx, row_src_end.items.len - 1)];
+                    if (started_stream) {
+                        if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
+                        emitted_frames += 1;
+                        try emitAlignedPcm(sink, &pcm_buf, spoken_end);
+                    } else if (has_speech) {
+                        started_stream = true;
+                        first_audio_silent_frames = opening_buf.items.len;
+                        if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
+                        const keep_start = if (opening_buf.items.len > lead_in_keep) opening_buf.items.len - lead_in_keep else 0;
+                        for (opening_buf.items[keep_start..]) |*held| {
+                            emitted_frames += 1;
+                            try emitAlignedPcm(sink, &held.pcm, held.spoken_end);
+                        }
+                        opening_buf.clearRetainingCapacity();
+                        emitted_frames += 1;
+                        try emitAlignedPcm(sink, &pcm_buf, spoken_end);
+                    } else if (active_retry_budget > 0 and opening_buf.items.len >= active_retry_budget) {
+                        draw_failed_silent = true;
+                        break;
+                    } else {
+                        try opening_buf.append(gpa, .{ .pcm = pcm_buf, .spoken_end = spoken_end });
+                    }
+                }
+                prev_sem_code = frame.c0;
+
+                if (try cursor.advance(self.gpa, &self.state_counter, step, frame.pred_shift, encoded_len, eos_appended, speech_onset_idx)) break;
             }
 
-            const p_bias: f32 = if (step >= 625) 1.0 else 0.0;
-            if (step == 0) {
-                try self.runTempFormer(wl, temp_in_prefill, prefill_len, prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
-                if (can_cache_prefix and !prefix_hit) try self.savePrefixKv(wl, pslot, prefix_len);
-                t_after_prefill = std.Io.Clock.awake.now(self.io).nanoseconds;
-                kv_pos = prompt_len;
-            } else {
-                self.buildDecodeStepInput(cpu_host, phone_emb_host, max_phone_seq, cursor.pair, &last_latent_input, &last_frame_tokens, &step_in_host);
-                if (kv_pos >= max_audio_seq) break;
-                try self.runTempFormer(wl, &step_in_host, 1, kv_pos, prompt_len, p_bias, &last_h_host, &c0_logits_host);
-                kv_pos += 1;
-            }
-
-            const frame = try self.runPostTempStep(
-                wl,
-                cpu_host,
-                &spk_proj_host,
-                &last_h_host,
-                &c0_logits_host,
-                opts,
-                if (rate_state) |*rs| rs else null,
-                rng,
-                &last_latent_input,
-                &last_frame_tokens,
-            );
-
-            if (step >= audio_delay_frames) {
-                try self.mimi.decodeFrame(&self.mimi_fns, prev_sem_code, &frame.acoustic_latent, self.mimi_latent_scale, &pcm_buf, null);
-                if (speech_onset_idx == null and frameHasSpeech(&pcm_buf)) speech_onset_idx = step;
+            if (started_stream) return;
+            if (!draw_failed_silent and is_last_attempt) {
+                first_audio_silent_frames = opening_buf.items.len;
                 if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
-                emitted_frames += 1;
-                const spoken_end = row_src_end.items[@min(cursor.max_idx, row_src_end.items.len - 1)];
-                try emitAlignedPcm(sink, &pcm_buf, spoken_end);
+                for (opening_buf.items) |*held| {
+                    emitted_frames += 1;
+                    try emitAlignedPcm(sink, &held.pcm, held.spoken_end);
+                }
+                return;
             }
-            prev_sem_code = frame.c0;
-
-            if (try cursor.advance(self.gpa, &self.state_counter, step, frame.pred_shift, encoded_len, eos_appended, speech_onset_idx)) break;
         }
     }
 
@@ -1268,8 +1352,10 @@ pub const Voxtream3Tts = struct {
         self.synthesizeWithOptions(gpa, req, sink, cancel_flag, .{
             .seed = seed,
             .temperature = req.temperature orelse (if (style_opt != null) sp.temperature else defaults.temperature),
+            .shift_temperature = req.shift_temperature orelse 0.55,
             .top_p = req.top_p orelse defaults.top_p,
             .cfg_gamma = req.cfg_gamma orelse (if (style_opt != null) sp.cfg_gamma else defaults.cfg_gamma),
+            .use_rate_cfg_gamma = (req.cfg_gamma == null and style_opt == null),
             .mog_cfg_gamma = req.mog_cfg_gamma orelse defaults.mog_cfg_gamma,
             .start_retry_frames = 12,
             .start_retry_attempts = 3,

@@ -477,13 +477,17 @@ pub const PhonemeVocab = struct {
                                 try self.emitEspeakSpan(gpa, ph, "en-us", en_span.items, en_row_lang, en_row_lang, rows, row_langs);
                                 en_span.clearRetainingCapacity();
                             }
-                            if (prefix_elision.len > 0) {
+                            const elision_ipa = frenchElisionIpa(prefix_elision);
+                            if (prefix_elision.len > 0 and elision_ipa == null) {
                                 if (base_span.items.len > 0) try base_span.append(gpa, ' ');
                                 try base_span.appendSlice(gpa, prefix_elision);
                             }
                             if (base_span.items.len > 0) {
                                 try self.emitEspeakSpan(gpa, ph, lang, base_span.items, opts.base_lang_id, en_row_lang, rows, row_langs);
                                 base_span.clearRetainingCapacity();
+                            }
+                            if (elision_ipa) |eipa| {
+                                try self.emitElisionPhoneme(gpa, eipa, opts.base_lang_id, rows, row_langs);
                             }
                             try self.emitDelimitedIpaWord(gpa, entry.value, opts.base_lang_id, rows, row_langs);
                             continue;
@@ -503,13 +507,21 @@ pub const PhonemeVocab = struct {
                 }
 
                 if (is_en_word) {
-                    if (prefix_elision.len > 0) {
+                    const elision_ipa = frenchElisionIpa(prefix_elision);
+                    if (prefix_elision.len > 0 and elision_ipa == null) {
                         if (base_span.items.len > 0) try base_span.append(gpa, ' ');
                         try base_span.appendSlice(gpa, prefix_elision);
                     }
                     if (base_span.items.len > 0) {
                         try self.emitEspeakSpan(gpa, ph, lang, base_span.items, opts.base_lang_id, en_row_lang, rows, row_langs);
                         base_span.clearRetainingCapacity();
+                    }
+                    if (elision_ipa) |eipa| {
+                        if (en_span.items.len > 0) {
+                            try self.emitEspeakSpan(gpa, ph, "en-us", en_span.items, en_row_lang, en_row_lang, rows, row_langs);
+                            en_span.clearRetainingCapacity();
+                        }
+                        try self.emitElisionPhoneme(gpa, eipa, opts.base_lang_id, rows, row_langs);
                     }
                     if (en_span.items.len > 0) try en_span.append(gpa, ' ');
                     try en_span.appendSlice(gpa, core);
@@ -534,6 +546,20 @@ pub const PhonemeVocab = struct {
             rows.items[rows.items.len - 1][3] = punct_id;
             rows.items[rows.items.len - 1][4] = 1;
         }
+    }
+
+    fn emitElisionPhoneme(
+        self: *const PhonemeVocab,
+        gpa: Allocator,
+        ipa_phone: []const u8,
+        lang_id: u32,
+        rows: *std.ArrayList(PhoneRow),
+        row_langs: *std.ArrayList(u32),
+    ) Allocator.Error!void {
+        // Attach elided French proclitic (`l'`, `d'`, `qu'`, ...) directly onto the following
+        // `.ipa`/`.en` word (`EOW=0`) instead of asking espeak-ng to spell `"l'"` as `"elle"` (`#109`).
+        try rows.append(gpa, self.encodePhonemeRow(ipa_phone));
+        try row_langs.append(gpa, lang_id);
     }
 
     fn emitDelimitedIpaWord(
@@ -728,6 +754,24 @@ fn markName(cp: u21) ?[]const u8 {
         0x0306 => "extra-short", // ̆
         else => null,
     };
+}
+
+fn frenchElisionIpa(prefix: []const u8) ?[]const u8 {
+    if (prefix.len < 2 or prefix[prefix.len - 1] != '\'') return null;
+    if (prefix.len == 2) {
+        return switch (std.ascii.toLower(prefix[0])) {
+            'l' => "l",
+            'd' => "d",
+            'j' => "ʒ",
+            'n' => "n",
+            's', 'c' => "s",
+            'm' => "m",
+            't' => "t",
+            else => null,
+        };
+    }
+    if (prefix.len == 3 and std.ascii.eqlIgnoreCase(prefix, "qu'")) return "k";
+    return null;
 }
 
 fn isLeadingTrimPunct(c: u8) bool {
@@ -1169,4 +1213,26 @@ test "PhonemeVocab encodeTextRich applies IPA lexicon, EN-in-FR code-switching, 
     // Final phoneme row carries period punct_id=1 and EOW=1.
     try std.testing.expectEqual(@as(u16, 1), enc.rows[enc.rows.len - 1][3]);
     try std.testing.expectEqual(@as(u16, 1), enc.rows[enc.rows.len - 1][4]);
+
+    // Verify French elisions before `.ipa` ("l'API") and `.en` ("d'endpoint") emit single
+    // consonant rows (`l`/`d`, EOW=0) rather than espeak spelling `"l'"` as `"elle"` (`/ɛl/`).
+    var elided = try vocab.encodeTextRich(gpa, &ph, "fr", "l'API d'endpoint", .{
+        .lexicon = &lex,
+        .base_lang_id = 12,
+        .en_lang_id = 5,
+        .switch_lang_emb = true,
+        .spoken_form_fr = true,
+    });
+    defer elided.deinit(gpa);
+    const l_id = vocab.lookupRoot("l").?;
+    const a_id = vocab.lookupRoot("a").?;
+    const d_id = vocab.lookupRoot("d").?;
+    // "l'API" -> [l (EOW=0), a, p, e, i (EOW=1)]
+    try std.testing.expect(elided.rows.len >= 6);
+    try std.testing.expectEqual(l_id, elided.rows[0][0]);
+    try std.testing.expectEqual(@as(u16, 0), elided.rows[0][4]);
+    try std.testing.expectEqual(a_id, elided.rows[1][0]);
+    // "d'endpoint" starts with [d (EOW=0)] right after "l'API" (5 rows).
+    try std.testing.expectEqual(d_id, elided.rows[5][0]);
+    try std.testing.expectEqual(@as(u16, 0), elided.rows[5][4]);
 }

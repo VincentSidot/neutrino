@@ -40,9 +40,15 @@ def prep_wav(src: Path, dst: Path, max_sec: float, trim_silence: bool) -> None:
     """Converts any audio file to clean 24 kHz mono PCM16 WAV."""
     filters = []
     if trim_silence:
+        # Trim both leading and trailing silence so the VoXtream3 KV prefix never ends on dead air.
         filters.append(
             "silenceremove=start_periods=1:start_threshold=-42dB:start_silence=0.15"
         )
+        filters.append("areverse")
+        filters.append(
+            "silenceremove=start_periods=1:start_threshold=-42dB:start_silence=0.10"
+        )
+        filters.append("areverse")
     # Gentle EBU R128 loudness normalization + high-pass rumble cut (70 Hz)
     filters.append("highpass=f=70")
     filters.append("loudnorm=I=-18:TP=-1.5:LRA=11")

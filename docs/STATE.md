@@ -252,7 +252,14 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `#105` (6-slot multi-style `.vxp` LRU prefix cache, `voice:style` resolution
   + prosodic presets, `/v1/audio/speech{,/stream}` `style`/`speaking_rate` API,
   `make_vxp.py --styles`; `test-qwen4-tts` TTFA `18.8 ms`, `RTF 0.045`, `0.00 MiB`
-  leak), and `#82` (GA102 live vision pipeline at `0 MiB` at rest: pure-Zig
+  leak), `#109` (VoXtream3 streaming parity & polish: fixed `SpeakingRateState`
+  overwriting style `cfg_gamma`, expanded streaming `phone_former` lookahead
+  `+8 -> +28` + opening-silence retry/trim + query params, separated
+  `shift_temperature`, direct FR elision phonemes `l'`/`d'`/`qu'` + `-ing`
+  stoplist & acronym lexicon, click-free `Pcm16WireEncoder` 5 ms fade-in/out +
+  soft-knee limiter, trailing silence trim in `make_vxp.py`; 3090 `test-qwen4-tts`
+  `0.000e0` graph diff, warm TTFA `20.7 ms`, `RTF 0.048`, `0.00 MiB` leak), and
+  `#82` (GA102 live vision pipeline at `0 MiB` at rest: pure-Zig
   `dlopen` NVDEC `libnvcuvid` + Ampere OFA v5.0 `libnvidia-opticalflow` +
   zero-alloc 28px-aligned `MotionGate` + fused NV12/RGB8 bilinear+ROI kernels
   at `37`/`32` regs `0` spills; 3090 `test-qwen4-vision`: 6/6 bit-exact

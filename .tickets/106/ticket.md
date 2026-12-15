@@ -31,8 +31,14 @@ Evaluate whether a BPE Speech-LLM TTS (no `espeak-ng`) justifies a second TTS ba
      - Exact continuous numeric `speaking_rate` (`2.0..6.0`) without timbre distortion.
      - Tiny footprint (`~775 MiB`, `~30 ms` PCIe reload) and already validated/CUDA-graphed in `neutrino`.
 
-### Evaluation Protocol (in `~/void`, before any `neutrino` port)
-1. **10-sentence FR+EN technical & conversational test suite**:
+### Evaluation Protocol (Python-first in `~/void`, before any `neutrino` port)
+0. **Pre-requisite / ruled-out candidates**:
+   - Polish VoXtream3 baseline first (`#109`).
+   - `Zyphra/ZONOS3-Mini` was already evaluated previously and ruled out (weaker than `Qwen3-TTS` on FR quality).
+   - Zero-shot voice cloning is **not mandatory**: a lightweight single-speaker LoRA merged at 0 inference overhead is acceptable and preferred for timbre stability + full `Instruct` expressivity.
+1. **Stage 1 (Python stack, zero LoRA)**: validate `Qwen3-TTS-12Hz-1.7B-CustomVoice` (and optionally `0.6B`) on the 10-sentence FR+EN technical & conversational suite to prove `Instruct` emotional control, FR/franglais diction, and streaming TTFA.
+2. **Stage 2 (Python stack, light single-speaker LoRA)**: train a light LoRA (10–20 min clean 24 kHz audio, `lr=2e-6`, merge scale `~0.30–0.35`) and verify timbre lock + intact `Instruct` control.
+3. **10-sentence FR+EN technical & conversational test suite**:
    - Dense franglais (`commit`, `kernel CUDA`, `KV-cache`, `benchmark`, `streaming`, `neutrino`, `tau`, `22 GiB`, `185.6 tok/s`).
    - Emotional turns (`calm`, `warm`, `excited`, `serious`, plus inline `[laugh]` / `[sigh]` / `[whisper]` on Fish S2-Pro and equivalent `Instruct` prompts on Qwen3-TTS).
 2. **Measure & compare by ear + numbers**:

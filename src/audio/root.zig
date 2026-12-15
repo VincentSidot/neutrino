@@ -247,6 +247,8 @@ pub const SpeechRequest = struct {
     speaking_rate: ?f32 = null,
     /// Optional sampling temperature override (`null` = style or engine default `0.7`).
     temperature: ?f32 = null,
+    /// Optional phoneme-shift duration temperature override (`null` = engine default `0.55`).
+    shift_temperature: ?f32 = null,
     /// Optional nucleus top-p override (`null` = engine default `0.82`).
     top_p: ?f32 = null,
     /// Optional classifier-free guidance weight override (`null` = style or engine default `2.0`).
@@ -362,6 +364,19 @@ pub const TextStreamFeed = struct {
     }
 };
 
+/// Request options for incremental word-in / frame-out streaming TTS (`#80`, `#109`).
+pub const StreamSpeechOptions = struct {
+    voice: []const u8 = "default",
+    language: ?[]const u8 = null,
+    speed: f32 = 1.0,
+    speaking_rate: ?f32 = null,
+    temperature: ?f32 = null,
+    shift_temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    cfg_gamma: ?f32 = null,
+    mog_cfg_gamma: ?f32 = null,
+};
+
 /// Pluggable Text-to-Speech backend interface (`#74` VoXtream3).
 pub const TtsBackend = struct {
     ctx: *anyopaque,
@@ -378,9 +393,7 @@ pub const TtsBackend = struct {
     synthesizeStreamFn: ?*const fn (
         ctx: *anyopaque,
         gpa: Allocator,
-        voice: []const u8,
-        language: ?[]const u8,
-        speed: f32,
+        opts: StreamSpeechOptions,
         feed: *TextStreamFeed,
         sink: AlignedPcmSink,
         cancel_flag: *const std.atomic.Value(bool),
@@ -408,15 +421,13 @@ pub const TtsBackend = struct {
     pub fn synthesizeStream(
         self: TtsBackend,
         gpa: Allocator,
-        voice: []const u8,
-        language: ?[]const u8,
-        speed: f32,
+        opts: StreamSpeechOptions,
         feed: *TextStreamFeed,
         sink: AlignedPcmSink,
         cancel_flag: *const std.atomic.Value(bool),
     ) BackendError!void {
         const f = self.synthesizeStreamFn orelse return error.NotEnabled;
-        return f(self.ctx, gpa, voice, language, speed, feed, sink, cancel_flag);
+        return f(self.ctx, gpa, opts, feed, sink, cancel_flag);
     }
 
     /// Pre-warms GPU residency and voice prompt caches (`no-op` if unsupported).

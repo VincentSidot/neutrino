@@ -298,20 +298,14 @@ fn handleSpeech(
             gpa: Allocator,
             bw: *std.http.BodyWriter,
             cancel: *std.atomic.Value(bool),
+            enc: Pcm16WireEncoder = .{},
             scratch: std.ArrayList(u8) = .empty,
 
             fn onChunk(raw_ctx: *anyopaque, samples: []const f32, _: u32) audio.BackendError!void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx));
                 self.scratch.clearRetainingCapacity();
                 self.scratch.ensureTotalCapacity(self.gpa, samples.len * 2) catch return error.OutOfMemory;
-                for (samples) |s| {
-                    const clamped = std.math.clamp(s, -1.0, 1.0);
-                    const scaled: i32 = @intFromFloat(@round(clamped * 32767.0));
-                    const pcm: i16 = @intCast(std.math.clamp(scaled, -32768, 32767));
-                    var le: [2]u8 = undefined;
-                    std.mem.writeInt(i16, &le, pcm, .little);
-                    self.scratch.appendSliceAssumeCapacity(&le);
-                }
+                self.enc.encodeIntoAssumeCapacity(samples, &self.scratch);
                 self.bw.writer.writeAll(self.scratch.items) catch {
                     self.cancel.store(true, .release);
                     return error.Aborted;
@@ -339,6 +333,18 @@ fn handleSpeech(
             req.head.keep_alive = false;
             return;
         };
+        var tail_bytes: [Pcm16WireEncoder.fade_out_samples * 2]u8 = undefined;
+        const tail = sctx.enc.encodeTailRamp(&tail_bytes);
+        if (tail.len > 0) {
+            bw.writer.writeAll(tail) catch {
+                req.head.keep_alive = false;
+                return;
+            };
+            bw.writer.flush() catch {
+                req.head.keep_alive = false;
+                return;
+            };
+        }
         bw.end() catch {
             req.head.keep_alive = false;
             return;
@@ -461,7 +467,7 @@ fn handleSpeechStream(
         break :blk std.mem.print(&voice_style_buf, "{s}:{s}", .{ voice_raw, sq }) catch voice_raw;
     } else voice_raw;
     const lang = queryParam(query, "lang") orelse queryParam(query, "language");
-    const speed: f32 = if (queryParam(query, "speaking_rate")) |sr_str| blk: {
+    const speaking_rate_opt: ?f32 = if (queryParam(query, "speaking_rate")) |sr_str| blk: {
         const sr = std.fmt.parseFloat(f32, sr_str) catch {
             try respondJsonError(gpa, req, .bad_request, "invalid speaking_rate (expected float in 2.0..6.0)");
             return;
@@ -470,11 +476,43 @@ fn handleSpeechStream(
             try respondJsonError(gpa, req, .bad_request, "speaking_rate out of range (expected 2.0..6.0)");
             return;
         }
-        break :blk sr / 4.0;
-    } else if (queryParam(query, "speed")) |sp|
+        break :blk sr;
+    } else null;
+    const speed: f32 = if (queryParam(query, "speed")) |sp|
         std.math.clamp(std.fmt.parseFloat(f32, sp) catch 1.0, 0.25, 4.0)
     else
         1.0;
+    const temperature_opt = parseOptionalQueryFloat(query, "temperature", 0.0, 2.0) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid temperature (expected float in 0.0..2.0)");
+        return;
+    };
+    const shift_temp_opt = parseOptionalQueryFloat(query, "shift_temperature", 0.0, 2.0) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid shift_temperature (expected float in 0.0..2.0)");
+        return;
+    };
+    const top_p_opt = parseOptionalQueryFloat(query, "top_p", 0.01, 1.0) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid top_p (expected float in 0.01..1.0)");
+        return;
+    };
+    const cfg_gamma_opt = parseOptionalQueryFloat(query, "cfg_gamma", 0.5, 6.0) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid cfg_gamma (expected float in 0.5..6.0)");
+        return;
+    };
+    const mog_cfg_gamma_opt = parseOptionalQueryFloat(query, "mog_cfg_gamma", 0.5, 6.0) catch {
+        try respondJsonError(gpa, req, .bad_request, "invalid mog_cfg_gamma (expected float in 0.5..6.0)");
+        return;
+    };
+    const stream_opts: audio.StreamSpeechOptions = .{
+        .voice = voice,
+        .language = lang,
+        .speed = speed,
+        .speaking_rate = speaking_rate_opt,
+        .temperature = temperature_opt,
+        .shift_temperature = shift_temp_opt,
+        .top_p = top_p_opt,
+        .cfg_gamma = cfg_gamma_opt,
+        .mog_cfg_gamma = mog_cfg_gamma_opt,
+    };
 
     req.head.keep_alive = false;
     const resp_101 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n";
@@ -559,6 +597,7 @@ fn handleSpeechStream(
         fd: std.posix.fd_t,
         cancel: *std.atomic.Value(bool),
         last_spoken: u32 = 0,
+        enc: Pcm16WireEncoder = .{},
         scratch: std.ArrayList(u8) = .empty,
 
         fn onChunk(raw_ctx: *anyopaque, samples: []const f32, _: u32, spoken_src_end: u32) audio.BackendError!void {
@@ -572,14 +611,7 @@ fn handleSpeechStream(
             std.mem.writeInt(u32, hdr[1..5], @intCast(pcm_bytes), .little);
             std.mem.writeInt(u32, hdr[5..9], spoken_src_end, .little);
             self.scratch.appendSliceAssumeCapacity(&hdr);
-            for (samples) |s| {
-                const clamped = std.math.clamp(s, -1.0, 1.0);
-                const scaled: i32 = @intFromFloat(@round(clamped * 32767.0));
-                const pcm: i16 = @intCast(std.math.clamp(scaled, -32768, 32767));
-                var le: [2]u8 = undefined;
-                std.mem.writeInt(i16, &le, pcm, .little);
-                self.scratch.appendSliceAssumeCapacity(&le);
-            }
+            self.enc.encodeIntoAssumeCapacity(samples, &self.scratch);
             if (!writeAllFd(self.fd, self.scratch.items)) {
                 self.cancel.store(true, .release);
                 return error.Aborted;
@@ -592,9 +624,7 @@ fn handleSpeechStream(
 
     tts.synthesizeStream(
         gpa,
-        voice,
-        lang,
-        speed,
+        stream_opts,
         &feed,
         .{ .ctx = &sctx, .onChunk = AlignedSinkCtx.onChunk },
         &cancel_flag,
@@ -609,11 +639,87 @@ fn handleSpeechStream(
         return;
     };
 
+    var tail_bytes: [Pcm16WireEncoder.fade_out_samples * 2]u8 = undefined;
+    const tail = sctx.enc.encodeTailRamp(&tail_bytes);
+    if (tail.len > 0) {
+        var thdr: [9]u8 = undefined;
+        thdr[0] = 0x10;
+        std.mem.writeInt(u32, thdr[1..5], @intCast(tail.len), .little);
+        std.mem.writeInt(u32, thdr[5..9], sctx.last_spoken, .little);
+        if (writeAllFd(stream_fd, &thdr)) {
+            _ = writeAllFd(stream_fd, tail);
+        }
+    }
+
     var done_hdr: [9]u8 = undefined;
     done_hdr[0] = 0x11;
     std.mem.writeInt(u32, done_hdr[1..5], 0, .little);
     std.mem.writeInt(u32, done_hdr[5..9], sctx.last_spoken, .little);
     _ = writeAllFd(stream_fd, &done_hdr);
+}
+
+/// Click-free float32 -> s16le PCM wire encoder (`#109`):
+/// applies a 5 ms linear fade-in (`120` samples @ 24 kHz), soft-knee limiter
+/// above `0.92` (`tanh` shoulder avoiding harsh digital clipping), and an optional
+/// zero-latency 5 ms trailing ramp-to-zero on clean end-of-stream.
+pub const Pcm16WireEncoder = struct {
+    /// Leading linear fade-in ramp length (`5 ms` @ `24 kHz`).
+    pub const fade_in_samples: usize = 120;
+    /// Trailing linear fade-out ramp length (`5 ms` @ `24 kHz`).
+    pub const fade_out_samples: usize = 120;
+    /// Soft-knee amplitude threshold above which `tanh` saturation engages.
+    pub const soft_knee: f32 = 0.92;
+
+    samples_emitted: usize = 0,
+    last_sample: f32 = 0.0,
+
+    /// Soft-limits `x` smoothly into `(-1.0, 1.0)` above `soft_knee`.
+    pub fn softLimit(x: f32) f32 {
+        const ax = @abs(x);
+        if (ax <= soft_knee) return x;
+        const head: f32 = 1.0 - soft_knee;
+        const excess = (ax - soft_knee) / head;
+        const shaped = soft_knee + head * std.math.tanh(excess);
+        return if (x < 0.0) -shaped else shaped;
+    }
+
+    /// Encodes `samples` into `dst` (caller must have ensured `2 * samples.len` capacity).
+    pub fn encodeIntoAssumeCapacity(self: *Pcm16WireEncoder, samples: []const f32, dst: *std.ArrayList(u8)) void {
+        for (samples) |raw| {
+            var v = softLimit(raw);
+            if (self.samples_emitted < fade_in_samples) {
+                const gain = @as(f32, @floatFromInt(self.samples_emitted)) / @as(f32, @floatFromInt(fade_in_samples));
+                v *= gain;
+            }
+            self.samples_emitted += 1;
+            self.last_sample = v;
+            const scaled: i32 = @intFromFloat(@round(std.math.clamp(v, -1.0, 1.0) * 32767.0));
+            const pcm: i16 = @intCast(std.math.clamp(scaled, -32768, 32767));
+            var le: [2]u8 = undefined;
+            std.mem.writeInt(i16, &le, pcm, .little);
+            dst.appendSliceAssumeCapacity(&le);
+        }
+    }
+
+    /// Encodes a 5 ms ramp down to zero if the stream ended on a non-silent sample.
+    pub fn encodeTailRamp(self: *const Pcm16WireEncoder, out: *[fade_out_samples * 2]u8) []const u8 {
+        if (self.samples_emitted == 0 or @abs(self.last_sample) < 0.002) return &.{};
+        for (0..fade_out_samples) |i| {
+            const frac = 1.0 - @as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(fade_out_samples));
+            const v = self.last_sample * frac;
+            const scaled: i32 = @intFromFloat(@round(std.math.clamp(v, -1.0, 1.0) * 32767.0));
+            const pcm: i16 = @intCast(std.math.clamp(scaled, -32768, 32767));
+            std.mem.writeInt(i16, out[i * 2 ..][0..2], pcm, .little);
+        }
+        return out[0..];
+    }
+};
+
+fn parseOptionalQueryFloat(query: []const u8, key: []const u8, min_v: f32, max_v: f32) error{InvalidQueryFloat}!?f32 {
+    const raw = queryParam(query, key) orelse return null;
+    const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidQueryFloat;
+    if (val < min_v or val > max_v) return error.InvalidQueryFloat;
+    return val;
 }
 
 fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
@@ -921,6 +1027,15 @@ pub fn parseSpeechRequest(root: std.json.Value) error{InvalidSpeechRequest}!audi
         if (t < 0.0 or t > 2.0) return error.InvalidSpeechRequest;
         req.temperature = t;
     }
+    if (obj.get("shift_temperature")) |v| {
+        const st: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => return error.InvalidSpeechRequest,
+        };
+        if (st < 0.0 or st > 2.0) return error.InvalidSpeechRequest;
+        req.shift_temperature = st;
+    }
     if (obj.get("top_p")) |v| {
         const tp: f32 = switch (v) {
             .float => @floatCast(v.float),
@@ -1126,4 +1241,34 @@ test "parseDecideJsonRequest and formatDecideJson handle presets and custom choi
     defer parsed.deinit();
     try std.testing.expectEqualStrings("mood", parsed.value.object.get("preset").?.string);
     try std.testing.expectEqualStrings("neutral", parsed.value.object.get("choice").?.string);
+}
+
+test "Pcm16WireEncoder applies 5ms fade-in, soft knee limiter, and click-free tail ramp" {
+    const gpa = std.testing.allocator;
+    var enc: Pcm16WireEncoder = .{};
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    var in_pcm: [240]f32 = @splat(0.5);
+    in_pcm[200] = 1.0; // above soft knee (0.92): 0.92 + 0.08 * tanh(1.0) ~= 0.9809 -> ~32142
+    in_pcm[201] = 1.4; // further above knee: stays <= 32767 and >= s200
+    try buf.ensureTotalCapacity(gpa, in_pcm.len * 2);
+    enc.encodeIntoAssumeCapacity(&in_pcm, &buf);
+
+    // Sample 0 starts at 0 (fade-in), sample 120 reaches full 0.5 amplitude.
+    const s0 = std.mem.readInt(i16, buf.items[0..2], .little);
+    const s120 = std.mem.readInt(i16, buf.items[240..242], .little);
+    const s200 = std.mem.readInt(i16, buf.items[400..402], .little);
+    const s201 = std.mem.readInt(i16, buf.items[402..404], .little);
+    try std.testing.expectEqual(@as(i16, 0), s0);
+    try std.testing.expect(s120 >= 16_300 and s120 <= 16_450);
+    try std.testing.expect(s200 > 31_000 and s200 < 32_500);
+    try std.testing.expect(s201 >= s200 and s201 <= 32_767);
+
+    // Tail ramp decays cleanly to 0 when ending on non-zero amplitude.
+    var tail_buf: [Pcm16WireEncoder.fade_out_samples * 2]u8 = undefined;
+    const tail = enc.encodeTailRamp(&tail_buf);
+    try std.testing.expectEqual(tail_buf.len, tail.len);
+    const tail_end = std.mem.readInt(i16, tail[tail.len - 2 ..][0..2], .little);
+    try std.testing.expectEqual(@as(i16, 0), tail_end);
 }

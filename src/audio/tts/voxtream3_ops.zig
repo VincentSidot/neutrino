@@ -286,9 +286,14 @@ pub const SemanticSample = struct {
 pub const SemanticSampleConfig = struct {
     greedy: bool,
     temperature: f32,
+    /// Optional separate temperature for `pred_shift` duration sampling (`null` uses `temperature`).
+    shift_temperature: ?f32 = null,
     top_p: f32,
     top_k: u32,
     cfg_gamma: f32,
+    /// When true and `rate_state != null`, adopt `rate_state.cfg_gamma`; when false,
+    /// preserve explicit/style `cfg_gamma` (`#109`).
+    use_rate_cfg_gamma: bool = false,
 };
 
 /// Sliding-window (`2.0 s` = 25 frames) duration-state guidance matching VoXtream3's
@@ -415,7 +420,8 @@ pub fn sampleSemanticToken(
             }
             break :blk best;
         }
-        const inv_t = 1.0 / @max(cfg.temperature, 1.0e-4);
+        const shift_t = cfg.shift_temperature orelse cfg.temperature;
+        const inv_t = 1.0 / @max(shift_t, 1.0e-4);
         var m: f32 = -1.0e30;
         for (state_lse) |v| m = @max(m, v * inv_t);
         var probs: [num_phone_states]f32 = undefined;
@@ -428,7 +434,7 @@ pub fn sampleSemanticToken(
         break :blk sampleTopP(&probs, cfg.top_p, rng);
     };
 
-    const cfg_gamma: f32 = if (rate_state) |rs| rs.cfg_gamma else cfg.cfg_gamma;
+    const cfg_gamma: f32 = if (cfg.use_rate_cfg_gamma and rate_state != null) rate_state.?.cfg_gamma else cfg.cfg_gamma;
     const base = @as(usize, pred_shift) * audio_vocab_size;
     var cfg_row: [audio_vocab_size]f32 = undefined;
     for (0..audio_vocab_size) |k| {
@@ -1312,4 +1318,46 @@ test "SpeakingRateState interpolates VoXtream3 speaking_rate table and biases sh
     try std.testing.expectEqual(@as(u32, 26), st.cur_cnt[3]);
     for (0..30) |_| st.record(0);
     try std.testing.expectEqual(@as(u32, 1), st.cur_cnt[3]);
+}
+
+test "sampleSemanticToken honors explicit style cfg_gamma unless use_rate_cfg_gamma is set" {
+    var logits: [2 * sem_head_rows]f32 = @splat(-10.0);
+    // Force pred_shift = 0 strongly in conditional branch.
+    // Token 7: cond=1.0, uncond=0.0 -> score = gamma
+    // Token 9: cond=0.8, uncond=-1.0 -> score = 1.8*gamma - 1.0
+    // Crossing point: gamma = 1.8*gamma - 1.0 => gamma = 1.25.
+    // Wait: at gamma=1.75 -> tok7=1.75, tok9=2.15 (tok9 wins).
+    // Let's pick crossing at gamma = 2.0:
+    // Token 7: cond=1.0, uncond=0.5 -> 0.5*gamma + 0.5 (at 1.75: 1.375; at 2.3: 1.65)
+    // Token 9: cond=1.5, uncond=1.5 -> 1.5 (at 1.75: 1.500 > 1.375 -> tok9; at 2.3: 1.500 < 1.65 -> tok7)
+    logits[7] = 1.0;
+    logits[sem_head_rows + 7] = 0.5;
+    logits[9] = 1.5;
+    logits[sem_head_rows + 9] = 1.5;
+
+    const rs = SpeakingRateState.init(3.5); // rs.cfg_gamma = 1.75
+    var prng = std.Random.DefaultPrng.init(1);
+    const rng = prng.random();
+
+    // Explicit style cfg_gamma=2.3 (`use_rate_cfg_gamma=false`) must win -> token 7.
+    const explicit = sampleSemanticToken(&logits, .{
+        .greedy = true,
+        .temperature = 0.7,
+        .top_p = 0.82,
+        .top_k = 50,
+        .cfg_gamma = 2.3,
+        .use_rate_cfg_gamma = false,
+    }, &rs, rng);
+    try std.testing.expectEqual(@as(u32, 7), explicit.c0);
+
+    // Rate-derived cfg_gamma (`use_rate_cfg_gamma=true`, 1.75) -> token 9.
+    const from_rate = sampleSemanticToken(&logits, .{
+        .greedy = true,
+        .temperature = 0.7,
+        .top_p = 0.82,
+        .top_k = 50,
+        .cfg_gamma = 2.3,
+        .use_rate_cfg_gamma = true,
+    }, &rs, rng);
+    try std.testing.expectEqual(@as(u32, 9), from_rate.c0);
 }

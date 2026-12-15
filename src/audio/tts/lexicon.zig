@@ -81,6 +81,32 @@ const builtin_entries = [_]StaticEntry{
     .{ .key = "lru", .entry = .{ .kind = .ipa, .value = "ɛ_l_ɛ_ʁ_y" } },
     .{ .key = "ideogram", .entry = .{ .kind = .ipa, .value = "i_d_e_o_ɡ_ʁ_a_m" } },
     .{ .key = "comfyui", .entry = .{ .kind = .ipa, .value = "k_ɔ_m_f_i_y_i" } },
+    .{ .key = "bf16", .entry = .{ .kind = .ipa, .value = "b_e_ɛ_f_s_ɛ_z" } },
+    .{ .key = "fp16", .entry = .{ .kind = .ipa, .value = "ɛ_f_p_e_s_ɛ_z" } },
+    .{ .key = "fp8", .entry = .{ .kind = .ipa, .value = "ɛ_f_p_e_ɥ_i_t" } },
+    .{ .key = "int8", .entry = .{ .kind = .ipa, .value = "i_ɛ_n_t_e_ɥ_i_t" } },
+    .{ .key = "q4_k", .entry = .{ .kind = .ipa, .value = "k_y_k_a_t_ʁ_k_a" } },
+    .{ .key = "q8_0", .entry = .{ .kind = .ipa, .value = "k_y_ɥ_i_t_z_e_ʁ_o" } },
+    .{ .key = "rope", .entry = .{ .kind = .ipa, .value = "ʁ_o_p" } },
+    .{ .key = "gqa", .entry = .{ .kind = .ipa, .value = "ʒ_e_k_y_a" } },
+    .{ .key = "gdn", .entry = .{ .kind = .ipa, .value = "ʒ_e_d_e_ɛ_n" } },
+    .{ .key = "vad", .entry = .{ .kind = .ipa, .value = "v_e_a_d_e" } },
+    .{ .key = "eou", .entry = .{ .kind = .ipa, .value = "ø_o_y" } },
+    .{ .key = "aec", .entry = .{ .kind = .ipa, .value = "a_ø_s_e" } },
+    .{ .key = "mimi", .entry = .{ .kind = .ipa, .value = "m_i_m_i" } },
+    .{ .key = "kyutai", .entry = .{ .kind = .ipa, .value = "k_j_u_t_a_j" } },
+    .{ .key = "qwen4", .entry = .{ .kind = .ipa, .value = "k_w_ɛ_n_k_a_t_ʁ" } },
+    .{ .key = "pipewire", .entry = .{ .kind = .ipa, .value = "p_a_j_p_w_a_j_ə_ʁ" } },
+    .{ .key = "hyprland", .entry = .{ .kind = .ipa, .value = "a_j_p_ə_ʁ_l_a_n_d" } },
+    .{ .key = "github", .entry = .{ .kind = .ipa, .value = "ɡ_i_t_œ_b" } },
+    .{ .key = "docker", .entry = .{ .kind = .ipa, .value = "d_ɔ_k_œ_ʁ" } },
+    .{ .key = "ssh", .entry = .{ .kind = .ipa, .value = "ɛ_s_ɛ_s_a_ʃ" } },
+    .{ .key = "tcp", .entry = .{ .kind = .ipa, .value = "t_e_s_e_p_e" } },
+    .{ .key = "wav", .entry = .{ .kind = .ipa, .value = "w_a_v" } },
+    .{ .key = "pcm", .entry = .{ .kind = .ipa, .value = "p_e_s_e_ɛ_m" } },
+    .{ .key = "vllm", .entry = .{ .kind = .ipa, .value = "v_e_ɛ_l_ɛ_l_ɛ_m" } },
+    .{ .key = "ggml", .entry = .{ .kind = .ipa, .value = "ʒ_e_ʒ_e_ɛ_m_ɛ_l" } },
+    .{ .key = "ptxas", .entry = .{ .kind = .ipa, .value = "p_e_t_e_i_k_s_a_ɛ_s" } },
 
     // English tech loanwords phonemized via `espeak-ng en-us`.
     .{ .key = "commit", .entry = .{ .kind = .en } },
@@ -241,8 +267,31 @@ pub const PronunciationLexicon = struct {
     }
 };
 
+/// Common Frenchified `-ing`/`-ck` loanwords that should stay in French G2P (`#109`).
+const french_loanword_stoplist = [_][]const u8{
+    "parking",
+    "parkings",
+    "camping",
+    "campings",
+    "footing",
+    "pressing",
+    "shampooing",
+    "jogging",
+    "brushing",
+    "planning",
+    "plannings",
+    "meeting",
+    "meetings",
+    "casting",
+    "lifting",
+    "zapping",
+    "stock",
+    "stocks",
+    "rock",
+};
+
 /// True if `word` looks like an English tech loanword not already in French
-/// (lightweight orthographic heuristic: trailing `-ing` / `-sh` / `oo` / `ee` / `ck` / `wh` / `th`).
+/// (lightweight orthographic heuristic: trailing `-ing` / `-ck` / leading `wh`).
 pub fn looksLikeEnglishTechWord(word: []const u8) bool {
     if (word.len < 4 or word.len > 32) return false;
     var low: [32]u8 = undefined;
@@ -251,6 +300,9 @@ pub fn looksLikeEnglishTechWord(word: []const u8) bool {
         low[i] = std.ascii.toLower(c);
     }
     const s = low[0..word.len];
+    for (french_loanword_stoplist) |fr| {
+        if (std.mem.eql(u8, s, fr)) return false;
+    }
     if (std.mem.endsWith(u8, s, "ing") and s.len >= 5) return true;
     if (std.mem.endsWith(u8, s, "ck") or std.mem.endsWith(u8, s, "cks")) return true;
     if (std.mem.startsWith(u8, s, "wh")) return true;
@@ -528,6 +580,9 @@ test "PronunciationLexicon default lookup and ZON override parsing" {
     try std.testing.expectEqual(EntryKind.en, lex.lookup("MYTOOL").?.kind);
     try std.testing.expectEqual(EntryKind.rewrite, lex.lookup("vbar").?.kind);
     try std.testing.expectEqualStrings("vé barre", lex.lookup("VBAR").?.value);
+    try std.testing.expect(!looksLikeEnglishTechWord("parking"));
+    try std.testing.expect(!looksLikeEnglishTechWord("stock"));
+    try std.testing.expect(looksLikeEnglishTechWord("streaming"));
 }
 
 test "expandSpokenFormFr expands units, decimals, versions, dimensions and operators" {

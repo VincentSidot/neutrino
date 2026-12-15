@@ -63,6 +63,7 @@ pub fn serverSnapshotFromTelemetry(active_model: []const u8, t: TelemetrySnapsho
         .kv_total_tokens = t.kv_total_tokens,
         .shared_prefix_pages = @intCast(t.shared_prefix_pages),
         .aggregate_decode_tps = t.aggregate_decode_tps,
+        .aggregate_prefill_tps = t.aggregate_prefill_tps,
         .elastic_enabled = t.elastic_enabled,
         .auto_vram = t.auto_vram,
         .moe_vram_mib = t.moe_vram_mib,
@@ -96,7 +97,7 @@ pub fn handleHealth(
             "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
             "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
             "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
-            "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
+            "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2},\"aggregate_prefill_tps\":{d:.1}," ++
             "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d}," ++
             "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{}," ++
             "\"aux\":{{\"vision\":\"{s}\",\"stt\":\"{s}\",\"tts\":\"{s}\",\"image_gen\":\"{s}\",\"audio_decide\":\"{s}\",\"vram_mib\":{d},\"pinned_mib\":{d}}}}}\n",
@@ -112,6 +113,7 @@ pub fn handleHealth(
             t.kv_total_tokens,
             t.shared_prefix_pages,
             t.aggregate_decode_tps,
+            t.aggregate_prefill_tps,
             t.elastic_enabled,
             t.auto_vram,
             t.vram_ceiling_mib,

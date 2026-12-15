@@ -53,6 +53,7 @@ pub const ServerSnapshot = struct {
     kv_total_tokens: u64,
     shared_prefix_pages: u32,
     aggregate_decode_tps: f64,
+    aggregate_prefill_tps: f64 = 0.0,
     elastic_enabled: bool,
     auto_vram: bool,
     moe_vram_mib: u64,
@@ -184,19 +185,19 @@ pub const MetricsStore = struct {
             ",\"uptime_s\":{d:.1},\"max_ctx\":{d},\"prefill_rows\":{d}," ++
                 "\"vram_used_mib\":{d},\"vram_total_mib\":{d},\"active_slots\":{d},\"max_slots\":{d}," ++
                 "\"queued_requests\":{d},\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
-                "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
+                "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2},\"aggregate_prefill_tps\":{d:.1}," ++
                 "\"elastic_enabled\":{},\"auto_vram\":{},\"moe_vram_mib\":{d}," ++
                 "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"," ++
                 "\"aux_vram_mib\":{d},\"aux_pinned_mib\":{d},\"prefetch_hits\":{d},\"prefetch_wasted\":{d}}},",
             .{
-                uptime_s,             srv.max_ctx,             srv.prefill_rows,
-                srv.vram_used_mib,    srv.vram_total_mib,      srv.active_slots,
-                srv.max_slots,        srv.queued_requests,     srv.kv_used_tokens,
-                srv.kv_total_tokens,  srv.shared_prefix_pages, srv.aggregate_decode_tps,
-                srv.elastic_enabled,  srv.auto_vram,           srv.moe_vram_mib,
-                srv.moe_resident_pct, srv.moe_hit_rate,        srv.moe_policy,
-                srv.aux_vram_mib,     srv.aux_pinned_mib,      srv.prefetch_hits,
-                srv.prefetch_wasted,
+                uptime_s,                  srv.max_ctx,             srv.prefill_rows,
+                srv.vram_used_mib,         srv.vram_total_mib,      srv.active_slots,
+                srv.max_slots,             srv.queued_requests,     srv.kv_used_tokens,
+                srv.kv_total_tokens,       srv.shared_prefix_pages, srv.aggregate_decode_tps,
+                srv.aggregate_prefill_tps, srv.elastic_enabled,     srv.auto_vram,
+                srv.moe_vram_mib,          srv.moe_resident_pct,    srv.moe_hit_rate,
+                srv.moe_policy,            srv.aux_vram_mib,        srv.aux_pinned_mib,
+                srv.prefetch_hits,         srv.prefetch_wasted,
             },
         );
 

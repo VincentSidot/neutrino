@@ -61,6 +61,7 @@ pub const TelemetrySnapshot = struct {
     kv_total_tokens: u64 = 0,
     shared_prefix_pages: u32 = 0,
     aggregate_decode_tps: f64 = 0.0,
+    aggregate_prefill_tps: f64 = 0.0,
     elastic_enabled: bool = false,
     auto_vram: bool = false,
     vram_ceiling_mib: u64 = 22_000,
@@ -386,7 +387,7 @@ pub const MultiClientHub = struct {
         return self.telemetry;
     }
 
-    fn updateTelemetry(self: *MultiClientHub, queued: u32, agg_tps: f64) void {
+    fn updateTelemetry(self: *MultiClientHub, queued: u32, agg_tps: f64, agg_prefill_tps: f64) void {
         const ps = self.sched.poolStats();
         const es = self.sched.elasticStats();
         self.telemetry_mu.lockUncancelable(self.io);
@@ -402,6 +403,7 @@ pub const MultiClientHub = struct {
             .kv_total_tokens = @as(u64, ps.total_pages) * page_cache.page_size,
             .shared_prefix_pages = ps.radix_cached_pages,
             .aggregate_decode_tps = agg_tps,
+            .aggregate_prefill_tps = agg_prefill_tps,
             .elastic_enabled = es != null,
             .auto_vram = self.auto_vram_enabled and es != null,
             .vram_ceiling_mib = self.vram_ceiling_mib,
@@ -480,7 +482,7 @@ pub const MultiClientHub = struct {
         return self.sched.setVramBudget(es.vram_moe_mib, req_b.policy, req_b.sync_hydrate);
     }
 
-    fn handleAutoVramTick(self: *MultiClientHub, ema_decode_tps: f64) void {
+    fn handleAutoVramTick(self: *MultiClientHub, ema_decode_tps: f64, ema_prefill_tps: f64) void {
         self.sched.bindArbiterElastic();
         const ts = std.Io.Clock.awake.now(self.io);
         const now_ms: i64 = @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
@@ -500,7 +502,7 @@ pub const MultiClientHub = struct {
                 .{ self.sched.arbiter.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
             );
         }
-        self.updateTelemetry(0, ema_decode_tps);
+        self.updateTelemetry(0, ema_decode_tps, ema_prefill_tps);
     }
 
     /// Enqueues a generation request and streams deltas back until completion.
@@ -677,6 +679,8 @@ pub const MultiClientHub = struct {
         defer local_ctrl.deinit(self.gpa);
 
         var ema_decode_tps: f64 = 0.0;
+        var ema_prefill_tps: f64 = 0.0;
+        var last_prefill_ms: i64 = 0;
         var idle_steps: u32 = 0;
 
         while (!self.stopping.load(.acquire)) {
@@ -703,7 +707,9 @@ pub const MultiClientHub = struct {
 
             // 1a. Run proactive Auto-Guard VRAM check if signaled by the watchdog thread.
             if (self.auto_vram_tick_pending.swap(false, .acq_rel)) {
-                self.handleAutoVramTick(ema_decode_tps);
+                const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
+                if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > 3_000) ema_prefill_tps = 0.0;
+                self.handleAutoVramTick(ema_decode_tps, ema_prefill_tps);
             }
 
             // 1a. Execute any pending session control RPCs (`create`/`fork`/`merge`/`delete`/`list`).
@@ -763,7 +769,7 @@ pub const MultiClientHub = struct {
                 ctrl.done = true;
                 ctrl.cond.signal(self.io);
                 ctrl.mu.unlock(self.io);
-                self.updateTelemetry(0, ema_decode_tps);
+                self.updateTelemetry(0, ema_decode_tps, ema_prefill_tps);
             }
             local_ctrl.clearRetainingCapacity();
 
@@ -867,7 +873,9 @@ pub const MultiClientHub = struct {
 
             if (!self.sched.hasPending()) {
                 ema_decode_tps = 0.0;
-                self.updateTelemetry(0, 0.0);
+                const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
+                if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > 3_000) ema_prefill_tps = 0.0;
+                self.updateTelemetry(0, 0.0, ema_prefill_tps);
                 continue;
             }
 
@@ -886,12 +894,22 @@ pub const MultiClientHub = struct {
                 }
                 active.clearRetainingCapacity();
                 ema_decode_tps = 0.0;
-                self.updateTelemetry(0, 0.0);
+                ema_prefill_tps = 0.0;
+                self.updateTelemetry(0, 0.0, 0.0);
                 continue;
             };
             const step_ns: u64 = @intCast(@max(@as(i96, 1), t_step.untilNow(self.io, .awake).toNanoseconds()));
+            const step_s: f64 = @as(f64, @floatFromInt(step_ns)) / 1e9;
+            const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
+            if (summary.prefilled_tokens > 0) {
+                const inst_pre = @as(f64, @floatFromInt(summary.prefilled_tokens)) / step_s;
+                ema_prefill_tps = if (ema_prefill_tps == 0.0) inst_pre else (0.65 * ema_prefill_tps + 0.35 * inst_pre);
+                last_prefill_ms = now_ms;
+            } else if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > 3_000) {
+                ema_prefill_tps = 0.0;
+            }
             if (summary.decoded_tokens > 0) {
-                const inst_tps = @as(f64, @floatFromInt(summary.decoded_tokens)) / (@as(f64, @floatFromInt(step_ns)) / 1e9);
+                const inst_tps = @as(f64, @floatFromInt(summary.decoded_tokens)) / step_s;
                 ema_decode_tps = if (ema_decode_tps == 0.0) inst_tps else (0.75 * ema_decode_tps + 0.25 * inst_tps);
                 idle_steps = 0;
             } else {
@@ -917,7 +935,7 @@ pub const MultiClientHub = struct {
                 }
             }
 
-            self.updateTelemetry(summary.queued + summary.swapped, ema_decode_tps);
+            self.updateTelemetry(summary.queued + summary.swapped, ema_decode_tps, ema_prefill_tps);
         }
     }
 };

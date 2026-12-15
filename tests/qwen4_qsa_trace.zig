@@ -96,7 +96,7 @@ pub fn main(init: std.process.Init) Error!void {
         .{ target_len, n_decode, main_model.limits.max_ctx },
     );
 
-    var sess = try serve.session.Qwen4Session.init(gpa, io, .{
+    var sess = try serve.session.DefaultSession.init(gpa, io, .{
         .model_path = model_path,
         .ple_mode = .mmap,
         .enable_mtp = true,

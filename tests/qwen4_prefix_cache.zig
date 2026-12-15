@@ -41,7 +41,7 @@ const TextCapture = struct {
 test "qwen4 hybrid prefix cache: bit-exactness and multi-turn TTFT speedup" {
     const gpa = testing.allocator;
 
-    var sess = serve.session.Qwen4Session.init(gpa, io, .{
+    var sess = serve.session.DefaultSession.init(gpa, io, .{
         .model_path = serve_options.default_model_path,
         .ple_mode = .mmap,
         .enable_mtp = (std.c.getenv("NEUTRINO_NO_MTP") == null),

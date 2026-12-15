@@ -1178,3 +1178,65 @@ fn softmaxSlice(logits: []const f32, out: []f32) void {
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
+
+test "coarseMoodLabel maps fine FR/EN prosody labels to 4 coarse classes" {
+    try std.testing.expectEqualStrings("neutral", coarseMoodLabel("neutral"));
+    try std.testing.expectEqualStrings("positive", coarseMoodLabel("joy"));
+    try std.testing.expectEqualStrings("positive", coarseMoodLabel("surprise"));
+    try std.testing.expectEqualStrings("frustrated", coarseMoodLabel("anger"));
+    try std.testing.expectEqualStrings("frustrated", coarseMoodLabel("disgust"));
+    try std.testing.expectEqualStrings("worried_down", coarseMoodLabel("sadness"));
+    try std.testing.expectEqualStrings("worried_down", coarseMoodLabel("fear"));
+    try std.testing.expectEqualStrings("neutral", coarseMoodLabel("unknown"));
+}
+
+test "ScratchLayout aligns all audio and text backbone buffers to 256 bytes without overlapping acoustic output" {
+    const s_short = ScratchLayout.init(1600, 10, 64);
+    const s_long = ScratchLayout.init(48_000, 300, 256);
+
+    for ([_]ScratchLayout{ s_short, s_long }) |sc| {
+        try std.testing.expectEqual(@as(u64, 0), sc.off_acoustic);
+        try std.testing.expectEqual(@as(u64, 0), sc.off_pcm % 256);
+        try std.testing.expectEqual(@as(u64, 0), sc.off_mel % 256);
+        try std.testing.expectEqual(@as(u64, 0), sc.off_x % 256);
+        try std.testing.expectEqual(@as(u64, 0), sc.off_head_out % 256);
+        try std.testing.expectEqual(@as(u64, 0), sc.total_bytes % 256);
+        // Text backbone aliases with audio scratch strictly AFTER acoustic output.
+        try std.testing.expectEqual(sc.off_pcm, sc.off_x);
+        try std.testing.expect(sc.off_x > sc.off_acoustic);
+        try std.testing.expect(sc.total_bytes > sc.off_head_out);
+    }
+    try std.testing.expect(s_long.total_bytes > s_short.total_bytes);
+}
+
+test "appendJsonEscaped, hashTokenIds, sigmoidF32, softmaxSlice, and DecideResult.deinit are leak-free and accurate" {
+    const gpa = std.testing.allocator;
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try appendJsonEscaped(gpa, &buf, "say \"hi\"\n\\path\t\r");
+    try std.testing.expectEqualStrings("\"say \\\"hi\\\"\\n\\\\path\\t\\r\"", buf.items);
+
+    const a = [_]u32{ 1, 2, 3, 4 };
+    const b = [_]u32{ 1, 2, 3, 5 };
+    try std.testing.expectEqual(hashTokenIds(&a), hashTokenIds(&a));
+    try std.testing.expect(hashTokenIds(&a) != hashTokenIds(&b));
+
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), sigmoidF32(0.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sigmoidF32(20.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sigmoidF32(-20.0), 1e-6);
+
+    const logits = [_]f32{ 1000.0, 1002.0, 999.0 };
+    var probs: [3]f32 = undefined;
+    softmaxSlice(&logits, &probs);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), probs[0] + probs[1] + probs[2], 1e-5);
+    try std.testing.expect(probs[1] > probs[0] and probs[0] > probs[2]);
+
+    var res: DecideResult = .{
+        .task = .choice,
+        .top_index = 1,
+        .probability = probs[1],
+        .probabilities = try gpa.dupe(f32, &probs),
+    };
+    res.deinit(gpa);
+}

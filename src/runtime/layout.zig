@@ -802,7 +802,7 @@ pub fn Layout(comptime bound: model.resolve.Bound, comptime limits: model.budget
     }
 }
 
-/// A model name as the start of a symbol: `inkling-2-mini` -> `inkling_2_mini`.
+/// A model name as the start of a symbol: `my-model-2` -> `my_model_2`.
 fn symbolPrefix(comptime name: []const u8) []const u8 {
     var out: [name.len]u8 = undefined;
     for (name, 0..) |char, idx| out[idx] = if (std.ascii.isAlphanumeric(char)) char else '_';
@@ -913,4 +913,108 @@ pub fn PhaseBinding(
             return self.visit.pass;
         }
     };
+}
+
+test "symbolPrefix normalizes non-alphanumeric model name characters" {
+    try std.testing.expectEqualStrings("my_model_2_mini", comptime symbolPrefix("my-model-2.mini"));
+    try std.testing.expectEqualStrings("toy_v1_0", comptime symbolPrefix("toy/v1:0"));
+}
+
+test "Layout aligns registers, overlays non-zero alias groups, and populates visit tables" {
+    const dummy_block = struct {
+        /// Synthetic block kind for layout unit testing.
+        pub const kind = "test.Dummy";
+        /// Single weight tensor per layer.
+        pub const tensors: []const model.desc.TensorSlot = &.{
+            .{ .field = "w", .name = "blk.{l}.w.weight", .shape = &.{ 32, 32 }, .accept = &.{.f32} },
+        };
+        /// Single recurrent state buffer per visit.
+        pub const state: []const model.desc.StateSlot = &.{
+            .{ .field = "s", .kind = .{ .recurrent = .{ .elems = 64, .per_slot_elems = 64 } } },
+        };
+        /// Input register read.
+        pub const reads: []const []const u8 = &.{"x"};
+        /// Output register written.
+        pub const writes: []const []const u8 = &.{"x"};
+        /// Minimal single-op phase list.
+        pub const ops: []const model.desc.Phase = &.{
+            .{
+                .name = "noop",
+                .lanes = 32,
+                .items = itemsOne,
+                .run = noopBody,
+            },
+        };
+        fn itemsOne(_: u32) u32 {
+            return 1;
+        }
+        fn noopBody(_: anytype, _: anytype, _: u32) void {
+            // Deliberately empty no-op test phase.
+        }
+    };
+
+    const make_layer = struct {
+        fn make(_: u32, _: u32) model.desc.Block {
+            return .of(dummy_block);
+        }
+    }.make;
+
+    const test_desc: model.Desc = .{
+        .name = "test-model-1",
+        .arch = "test_arch",
+        .registers = &.{
+            .{ .name = "x", .width = 32, .input = true, .alias_group = 0 },
+            .{ .name = "tmp_a", .width = 64, .alias_group = 1 },
+            .{ .name = "tmp_b", .width = 128, .alias_group = 2 },
+        },
+        .program = &.{
+            .{ .layers = .{ .from = 0, .end = 2, .make = make_layer } },
+        },
+    };
+    const test_profile: model.Profile = .{
+        .arch = "test_arch",
+        .file = "test.gguf",
+        .header_sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        .data_offset = 0,
+        .tensors = &.{
+            .{ .name = "blk.0.w.weight", .format = .f32, .shape = &.{ 32, 32 }, .offset = 0, .bytes = 32 * 32 * 4 },
+            .{ .name = "blk.1.w.weight", .format = .f32, .shape = &.{ 32, 32 }, .offset = 32 * 32 * 4, .bytes = 32 * 32 * 4 },
+        },
+    };
+
+    const bound = comptime model.resolve.resolve(test_desc, test_profile, .{});
+    const L = Layout(bound, .{ .max_ctx = 16, .max_rows = 4 });
+
+    // Persistent register `x` sits at offset 0; alias_group 1 and 2 share the exact same base offset!
+    const rx = comptime L.register("x");
+    const ra = comptime L.register("tmp_a");
+    const rb = comptime L.register("tmp_b");
+    try std.testing.expectEqual(@as(u64, 0), rx.offset);
+    try std.testing.expectEqual(@as(u64, 0), ra.offset % buffer_align);
+    try std.testing.expectEqual(ra.offset, rb.offset);
+    try std.testing.expect(ra.offset >= rx.row_bytes * 4);
+    try std.testing.expectEqual(
+        std.mem.alignForward(u64, rb.offset + rb.row_bytes * 4, buffer_align),
+        L.registers_bytes,
+    );
+
+    // State offsets are 256B-aligned and distinct across the 2 visits.
+    try std.testing.expectEqual(@as(usize, 2), L.visit_count);
+    try std.testing.expect(L.state_bytes >= 2 * buffer_align);
+    try std.testing.expectEqual(@as(u64, 0), L.state_bytes % buffer_align);
+
+    // Populate visit table in heap memory allocated with std.testing.allocator (leak-checked).
+    const gpa = std.testing.allocator;
+    const visits = try gpa.create([L.visit_count]L.Visit);
+    defer gpa.destroy(visits);
+    const weights_base: u64 = 0x10000;
+    const state_base: u64 = 0x20000;
+    L.fill(visits, weights_base, state_base);
+
+    try std.testing.expectEqual(@as(u32, 0), visits[0].layer);
+    try std.testing.expectEqual(@as(u32, 1), visits[1].layer);
+    try std.testing.expect(visits[1].tensors[0] > visits[0].tensors[0]);
+    try std.testing.expect(visits[1].state[0] > visits[0].state[0]);
+    try std.testing.expectEqual(@as(u64, 0), (visits[0].state[0] - state_base) % buffer_align);
+    try std.testing.expectEqual(@as(u64, 0), (visits[1].state[0] - state_base) % buffer_align);
 }

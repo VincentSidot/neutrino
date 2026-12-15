@@ -790,7 +790,7 @@ pub fn printUsage() void {
     std.debug.print(
         \\usage: neutrino-serve [options]
         \\  --config <path>             Load options from a .zon or .json config file (CLI flags override)
-        \\  --model <path>              GGUF shard 1 or single-file path (default: Qwen4-35B-A3B-UD-IQ4_XS)
+        \\  --model <path>              GGUF shard 1 or single-file model path
         \\  --ple-path <path>           Explicit GGUF path for per_layer_token_embd.weight (auto-detected if omitted)
         \\  --model-name <id>           Advertised model ID for /v1/models & responses (default: GGUF general.name)
         \\  --mmproj <path>             Multimodal vision projector GGUF (auto-detected if present; 0 MiB VRAM at rest)

@@ -87,7 +87,7 @@ pub const checkBearerAuth = transport.checkBearerAuth;
 const MultiClientHub = hub_mod.MultiClientHub;
 
 /// Comptime-specialized backend handle so multi-client builds never compile or
-/// instantiate `Qwen4Session` (and solo builds never compile `ContinuousScheduler`, `#63`).
+/// instantiate `DefaultSession` (and solo builds never compile `ContinuousScheduler`, `#63`).
 const Backend = if (scheduler.is_multi_client) struct {
     hub: *MultiClientHub,
 
@@ -133,7 +133,7 @@ const Backend = if (scheduler.is_multi_client) struct {
         return self.hub;
     }
 } else struct {
-    sess: *session.Qwen4Session,
+    sess: *session.DefaultSession,
 
     /// Returns the loaded BPE tokenizer.
     pub fn tok(self: @This()) *const tokenizer.Tokenizer {
@@ -147,13 +147,13 @@ const Backend = if (scheduler.is_multi_client) struct {
 
     /// Returns the maximum context length in tokens.
     pub fn maxContext(_: @This()) u32 {
-        return session.Qwen4Session.maxContext();
+        return session.DefaultSession.maxContext();
     }
 
     /// Returns a telemetry snapshot for the solo session.
     pub fn telemetry(self: @This()) TelemetrySnapshot {
         return .{
-            .max_ctx = session.Qwen4Session.maxContext(),
+            .max_ctx = session.DefaultSession.maxContext(),
             .prefill_rows = spec_mod.default.prefill_model.limits.max_rows,
             .vram_used_mib = self.sess.vram_used_mib,
             .vram_total_mib = self.sess.vram_total_mib,
@@ -161,7 +161,7 @@ const Backend = if (scheduler.is_multi_client) struct {
             .max_slots = 1,
             .queued_requests = 0,
             .kv_used_tokens = self.sess.live_tokens.items.len,
-            .kv_total_tokens = session.Qwen4Session.maxContext(),
+            .kv_total_tokens = session.DefaultSession.maxContext(),
             .shared_prefix_pages = 0,
             .aggregate_decode_tps = 0.0,
         };
@@ -172,7 +172,7 @@ const Backend = if (scheduler.is_multi_client) struct {
         return false;
     }
 
-    /// Runs synchronous single-client generation on `Qwen4Session`.
+    /// Runs synchronous single-client generation on `DefaultSession`.
     pub fn generate(
         self: @This(),
         prompt_ids: []const u32,
@@ -234,7 +234,7 @@ pub fn serveMultiClient(
 pub fn serve(
     gpa: Allocator,
     io: std.Io,
-    sess: *session.Qwen4Session,
+    sess: *session.DefaultSession,
     config: Config,
 ) Error!void {
     const addr = std.Io.net.IpAddress.parse(config.host, config.port) catch return error.InvalidAddress;
@@ -243,7 +243,7 @@ pub fn serve(
 
     log.info(
         "neutrino-serve listening on http://{s}:{d} (model={s}, max_ctx={d}, vram={d}/{d} MiB)",
-        .{ config.host, config.port, sess.model_name, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
+        .{ config.host, config.port, sess.model_name, session.DefaultSession.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
     );
 
     var mstore = metrics.MetricsStore.init(io);

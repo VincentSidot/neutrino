@@ -1,5 +1,5 @@
-//! Serving layer for neutrino: token sampling, stateful Qwen4+MTP inference
-//! sessions, and the OpenAI-compatible HTTP/SSE server.
+//! Serving layer for neutrino: token sampling, stateful single-client and
+//! continuous-batching inference sessions, and the OpenAI-compatible HTTP/SSE server.
 
 /// Configuration loader (`--config <path>` ZON/JSON + CLI overrides, `#81`).
 pub const config = @import("config.zig");
@@ -29,7 +29,7 @@ pub const audio_http = @import("audio_http.zig");
 pub const image_http = @import("image_http.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
 pub const scheduler = @import("scheduler.zig");
-/// Stateful Qwen4-35B-A3B + native MTP (`blk.40`) streaming session.
+/// Stateful single-client streaming session parameterized over `ServeSpec` (`#91`).
 pub const session = @import("session.zig");
 /// OpenAI-compatible tool calling formatter & streaming parser (`#42`).
 pub const tool_call = @import("tool_call.zig");

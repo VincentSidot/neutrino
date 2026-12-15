@@ -1,13 +1,9 @@
 //! Host-resident Per-Layer N-Gram Embedding (PLE / Engram) table and hash.
 //!
-//! Qwen4 (`qwen4exp`) keeps a ~20.5B-parameter lookup table
-//! (`per_layer_token_embd.weight`, ~11.5 GB in IQ4_NL) in a separate GGUF
-//! shard. Each token reads only 16 tiny rows (8 bigram + 8 trigram heads,
-//! 128 elements = 72 bytes each in IQ4_NL, 1.15 KiB total per token), so the
-//! table stays on host storage / OS page cache and never occupies GPU VRAM.
-//!
-//! Hash semantics match llama.cpp `src/models/qwen4exp.cpp`
-//! (`llm_graph_input_qwen4exp_ple::set_input`, commit 4e79b8616).
+//! Large sparse n-gram embedding tables (`per_layer_token_embd.weight`) live in
+//! a separate GGUF shard on host storage. Each token reads a small fixed number
+//! of rows (e.g. 16 tiny rows = ~1.15 KiB in IQ4_NL), so the table stays in
+//! host storage / OS page cache and never occupies GPU VRAM.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -107,7 +103,7 @@ pub const Config = struct {
     }
 
     /// Computes the `headCount()` row indices for `tokens[pos]`, matching
-    /// llama.cpp `llm_graph_input_qwen4exp_ple::set_input`:
+    /// Multi-head multiplicative n-gram hash into `[0, n_rows)`.
     ///
     ///   mixed_n = (ctx[0] * m[0]) ^ ... ^ (ctx[n-1] * m[n-1])
     ///   row     = mixed_n % vocab[h] + offset[h]
@@ -421,7 +417,7 @@ pub const Table = struct {
         std.debug.assert(out.len == rows.len * self.head_dim);
         if (self.direct != null) return self.gatherDirect(rows, out);
 
-        // Up to 512 floats in F32 (2 KiB) fits on stack; Qwen4 IQ4_NL row is 72 B.
+        // Up to 512 floats in F32 (2 KiB) fits on stack; IQ4_NL 128-elem row is 72 B.
         var raw_buf: [2048]u8 = undefined;
         std.debug.assert(self.row_bytes <= raw_buf.len);
         const row_len: usize = @intCast(self.row_bytes);

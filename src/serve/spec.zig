@@ -19,6 +19,8 @@ pub const qwen4 = struct {
     pub const prefill_model = models.qwen4_prefill;
     /// Native speculative draft model definition (`blk.40` MTP).
     pub const draft_model = models.qwen4_mtp;
+    /// Companion batched draft prefill model for solo MTP catch-up (`qwen4_mtp_prefill`).
+    pub const draft_prefill_model = models.qwen4_mtp_prefill;
 
     /// True when the model uses a host-backed Per-Layer Embedding (PLE/Engram) table.
     pub const has_ple: bool = true;

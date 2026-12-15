@@ -16,7 +16,7 @@ const tool_mask = @import("tool_mask.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Base errors shared by `Qwen4Session` and `ContinuousScheduler`.
+/// Base errors shared by `DefaultSession` and `ContinuousScheduler`.
 pub const Error = error{
     OutOfMemory,
     EmptyPrompt,

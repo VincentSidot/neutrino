@@ -414,8 +414,10 @@ pub const Tokenizer = struct {
             else => null,
         } else null;
         const chat_format = ChatFormat.detect(chat_tpl, arch_str);
-        const has_reasoning_preamble = (if (chat_tpl) |t| std.mem.find(u8, t, "Reasoning effort is set to") != null else false) or
-            (if (arch_str) |ar| std.mem.eql(u8, ar, "qwen4exp") else false);
+        const has_reasoning_preamble = if (chat_tpl) |t|
+            std.mem.find(u8, t, "Reasoning effort is set to") != null
+        else
+            false;
 
         return .{
             .arena = arena,

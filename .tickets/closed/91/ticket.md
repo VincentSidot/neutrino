@@ -1,7 +1,7 @@
 ---
 id: 91
 title: Converge solo serve/session.zig with Scheduler(Spec), remove remaining model-specific leaks & add host unit tests
-status: OPEN
+status: CLOSED
 priority: low
 area: serve
 target: lot16-refactor
@@ -32,6 +32,7 @@ Long-term architectural hygiene enforcing the `AGENTS.md` principle (*"nothing m
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Parameterized solo serve/session.zig as generic Session(Spec) + DefaultSession driven by ServeSpec (preserving contiguous non-paged max_slots=1 fast path with zero page-table overhead, zero models.qwen4_* imports outside spec.zig), removed remaining model-name leaks (qwen4exp check in src/tokenizer/root.zig, doc leaks in src/weights/ple.zig, src/runtime/layout.zig, src/serve/{main,config,http,common,root}.zig), and added leak-checked CPU unit tests for src/runtime/layout.zig and src/audio/jev/engine.zig. Verified zig build lint (0 warnings), zig build test, solo-32k & voice-1m builds, and full tools/check.py --model qwen4 (6/6 PASS on RTX 3090).
 
 ## Attachments
 

@@ -1,5 +1,5 @@
 //! CLI entry point for `neutrino-serve` (OpenAI-compatible HTTP/SSE server
-//! backed by Qwen4-35B-A3B + native MTP `blk.40`).
+//! parameterized by `serve.spec.default`).
 
 const std = @import("std");
 const serve = @import("serve");
@@ -73,7 +73,8 @@ pub fn main(init: std.process.Init) Error!void {
         }
     }
 
-    log.info("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={}, vision={}, disk_cache={s})...", .{
+    log.info("loading {s} from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={}, vision={}, disk_cache={s})...", .{
+        serve.spec.default.model_id,
         cfg.model,
         @tagName(cfg.ple),
         cfg.mtp,
@@ -228,7 +229,7 @@ pub fn main(init: std.process.Init) Error!void {
         });
     } else {
         const mtp_prefill_images = @import("mtp_prefill_images").images;
-        var sess = try serve.session.Qwen4Session.init(gpa, io, .{
+        var sess = try serve.session.DefaultSession.init(gpa, io, .{
             .model_path = cfg.model,
             .ple_path = cfg.ple_path,
             .model_name = cfg.model_name,

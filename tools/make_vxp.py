@@ -13,7 +13,7 @@ Runs strictly on CPU (`CUDA_VISIBLE_DEVICES=""`) so it never touches GPU VRAM.
 
 Usage:
   uv run --offline --python 3.12 --with voxtream --with soundfile \
-      tools/make_vxp.py --name larafale --prompt clean_10s.wav \
+      tools/make_vxp.py --name custom_voice --prompt clean_10s.wav \
       --spk-clips clip1.wav clip2.wav clip3.wav
 """
 

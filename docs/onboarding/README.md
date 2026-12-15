@@ -17,5 +17,6 @@ Pure-Zig (`0.17.1`) LLM and multimodal GPU inference engine compiling hand-fused
 
 - **AI Agents:** [docs/ai-onboarding.md](../ai-onboarding.md) · [AGENTS.md](../../AGENTS.md)
 - **Tooling Reference:** [docs/tooling/README.md](../tooling/README.md)
+- **Supported Models & Licenses:** [docs/models/README.md](../models/README.md)
 - **Benchmarks & Precision Policy:** [docs/STATE.md](../STATE.md)
 - **Companion Agent Harness:** `tau` (separate repository; see `docs/onboarding/README.md` in `tau`)

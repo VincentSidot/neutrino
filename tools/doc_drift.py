@@ -210,7 +210,7 @@ def check_src_subsystems(root: str, dev_doc: str) -> list[str]:
 
 
 def check_markdown_links(root: str) -> list[str]:
-    doc_files = [README_PATH, AGENTS_PATH, AI_ONBOARDING_PATH]
+    doc_files = [README_PATH, AGENTS_PATH, AI_ONBOARDING_PATH, "docs/models/README.md"]
     for subdir in (ONBOARDING_DIR, "docs/tooling"):
         sdir = os.path.join(root, subdir)
         if os.path.isdir(sdir):

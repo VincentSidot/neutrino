@@ -16,7 +16,7 @@ Models are described at `comptime` as data (`ServeSpec` + reusable block ops). E
 | **Audio Decide** (`src/audio/jev/`) | `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`) | **`9.7 ms`** E2E (`73×` vs ONNX CPU — EOU, barge-in, mood) | `0 -> 800 MiB` |
 | **Image Gen / Edit** (`src/image_gen/`) | **Qwen-Image-2.1** & **Ideogram 4.6** (`int8_convrot`) | **`3.22 s`** warm (`1.81 s` TaylorSeer) / **`8.02 s`** TE-hit (`5.28 s` TaylorSeer) | **`0 MiB`** (ephemeral stage-by-stage) |
 
-Full benchmark conditions and precision policy live in [docs/STATE.md](docs/STATE.md).
+Full benchmark conditions and precision policy live in [docs/STATE.md](docs/STATE.md). See [docs/models/README.md](docs/models/README.md) for the full supported models and upstream licenses matrix.
 
 ## Build
 

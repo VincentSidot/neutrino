@@ -901,7 +901,7 @@ test "parseZon parses all fields and expands tilde on path fields" {
         \\    .tts_dir = "~/tts/voxtream3",
         \\    .tts_mimi = "~/tts/mimi.safetensors",
         \\    .tts_voices_dir = "~/voices",
-        \\    .tts_voice = "larafale",
+        \\    .tts_voice = "custom_voice",
         \\    .tts_ttl_s = 90,
         \\    .jev_model = "~/jev.gguf",
         \\    .jev_ttl_s = 45,
@@ -942,7 +942,7 @@ test "parseZon parses all fields and expands tilde on path fields" {
     try std.testing.expectEqualStrings("/home/vsidot/tts/voxtream3", cfg.tts_dir.?);
     try std.testing.expectEqualStrings("/home/vsidot/tts/mimi.safetensors", cfg.tts_mimi.?);
     try std.testing.expectEqualStrings("/home/vsidot/voices", cfg.tts_voices_dir.?);
-    try std.testing.expectEqualStrings("larafale", cfg.tts_voice);
+    try std.testing.expectEqualStrings("custom_voice", cfg.tts_voice);
     try std.testing.expectEqual(@as(u64, 90), cfg.tts_ttl_s);
     try std.testing.expectEqualStrings("/home/vsidot/jev.gguf", cfg.jev_model.?);
     try std.testing.expectEqual(@as(u64, 45), cfg.jev_ttl_s);
@@ -966,7 +966,7 @@ test "parseJson parses subset and preserves built-in defaults" {
         \\  "vram_budget": 13312,
         \\  "vram_ceiling": 23200,
         \\  "vram_max": 23552,
-        \\  "tts_voice": "larafale"
+        \\  "tts_voice": "custom_voice"
         \\}
     ;
 
@@ -981,7 +981,7 @@ test "parseJson parses subset and preserves built-in defaults" {
     try std.testing.expectEqual(@as(u64, 13312), cfg.vram_budget);
     try std.testing.expectEqual(@as(u64, 23200), cfg.vram_ceiling);
     try std.testing.expectEqual(@as(u64, 23552), cfg.vram_max);
-    try std.testing.expectEqualStrings("larafale", cfg.tts_voice);
+    try std.testing.expectEqualStrings("custom_voice", cfg.tts_voice);
     try std.testing.expect(cfg.mtp);
 }
 
@@ -1034,7 +1034,7 @@ test "CLI override precedence beats config file regardless of argument order" {
         \\    .vram_budget = 13312,
         \\    .vram_ceiling = 23200,
         \\    .mtp = false,
-        \\    .tts_voice = "larafale",
+        \\    .tts_voice = "custom_voice",
         \\}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "voice.zon", .data = zon_content });
@@ -1096,7 +1096,7 @@ test "CLI override precedence beats config file regardless of argument order" {
         try std.testing.expectEqual(@as(u16, 8099), loaded.config.port);
         try std.testing.expect(!loaded.config.auto_vram);
         try std.testing.expectEqualStrings("/home/tester/models/from-cli.gguf", loaded.config.model);
-        try std.testing.expectEqualStrings("larafale", loaded.config.tts_voice);
+        try std.testing.expectEqualStrings("custom_voice", loaded.config.tts_voice);
     }
 
     // Case 3: JSON config file loaded via --config

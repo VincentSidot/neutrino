@@ -24,7 +24,7 @@ Add per-utterance vocal expressivity / emotion control to VoXtream3 TTS while ke
    - Replace the single `(cached_prompt_voice_ptr, cached_prompt_lang_id)` slot with a fixed-capacity LRU cache (e.g. 6 entries, ~5.4 MiB VRAM per cached prefix = ~32 MiB max; fully freed on `evictFromGpu()` so idle VRAM stays `0.00 MiB`).
    - Switching between `<voice>_neutral`, `<voice>_warm`, `<voice>_excited`, `<voice>_calm`, `<voice>_serious` becomes instant (`0 ms` prompt prefill).
 2. **Voice + style resolution & prosodic presets**:
-   - Convention: if request specifies `voice="larafale"` and `style="warm"` (or `voice="larafale:warm"`), resolve `larafale_warm.vxp` if present, gracefully falling back to `larafale.vxp` while still applying the style's prosodic parameters (`speaking_rate`, `temperature`, `cfg_gamma`).
+   - Convention: if request specifies `voice="custom"` and `style="warm"` (or `voice="custom:warm"`), resolve `custom_warm.vxp` if present, gracefully falling back to `custom.vxp` while still applying the style's prosodic parameters (`speaking_rate`, `temperature`, `cfg_gamma`).
    - Suggested initial style presets (tunable by ear):
      - `neutral`: `speaking_rate = null` (`4.0`), `temperature = 0.70`, `cfg_gamma = 2.0`
      - `warm`: `speaking_rate = 3.9`, `temperature = 0.72`, `cfg_gamma = 2.0`

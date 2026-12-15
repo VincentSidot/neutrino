@@ -1174,7 +1174,7 @@ test "parseSpeechRequest validates OpenAI fields and defaults" {
     var styled = try std.json.parseFromSlice(
         std.json.Value,
         gpa,
-        "{\"input\":\"Salut\",\"voice\":\"larafale\",\"style\":\"warm\",\"speaking_rate\":3.9}",
+        "{\"input\":\"Salut\",\"voice\":\"amy\",\"style\":\"warm\",\"speaking_rate\":3.9}",
         .{},
     );
     defer styled.deinit();

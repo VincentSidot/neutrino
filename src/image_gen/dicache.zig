@@ -51,26 +51,26 @@ pub const Config = struct {
     /// Disabled (100% bit-exact sampling, zero extra allocations, `0 MiB` VRAM).
     pub const disabled: Config = .{};
 
-    /// Balanced opt-in preset (1-layer probe, conservative `0.08` L1 threshold, dynamic alignment).
+    /// Balanced opt-in preset (1-layer online probe, `warmup=4`, calibrated `0.12` L1 drift threshold).
     pub const balanced: Config = .{
         .enabled = true,
         .probe_layers = 1,
-        .rel_l1_thresh = 0.08,
-        .warmup_steps = 3,
+        .rel_l1_thresh = 0.12,
+        .warmup_steps = 4,
         .exact_tail_steps = 1,
         .max_consecutive_skips = 2,
-        .use_dynamic_extrap = true,
+        .use_dynamic_extrap = false,
     };
 
-    /// Aggressive opt-in preset (1-layer probe, looser `0.14` L1 threshold, shorter warmup).
+    /// Aggressive opt-in preset (1-layer online probe, `warmup=3`, looser `0.18` L1 threshold).
     pub const fast: Config = .{
         .enabled = true,
         .probe_layers = 1,
-        .rel_l1_thresh = 0.14,
-        .warmup_steps = 2,
+        .rel_l1_thresh = 0.18,
+        .warmup_steps = 3,
         .exact_tail_steps = 1,
         .max_consecutive_skips = 2,
-        .use_dynamic_extrap = true,
+        .use_dynamic_extrap = false,
     };
 
     /// Returns the 0-based DiT layer index after which the online shallow probe is evaluated.

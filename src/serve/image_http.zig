@@ -371,7 +371,7 @@ test "parseImageRequest validates OpenAI fields, size, and defaults" {
     defer dc_bool.deinit();
     const r_dc_bool = try parseImageRequest(dc_bool.value);
     try std.testing.expect(r_dc_bool.dicache.enabled);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.08), r_dc_bool.dicache.rel_l1_thresh, 1e-6);
+    try std.testing.expectApproxEqAbs(image_gen.dicache.Config.balanced.rel_l1_thresh, r_dc_bool.dicache.rel_l1_thresh, 1e-6);
 
     var dc_fast = try std.json.parseFromSlice(
         std.json.Value,
@@ -382,7 +382,7 @@ test "parseImageRequest validates OpenAI fields, size, and defaults" {
     defer dc_fast.deinit();
     const r_dc_fast = try parseImageRequest(dc_fast.value);
     try std.testing.expect(r_dc_fast.dicache.enabled);
-    try std.testing.expectEqual(@as(u32, 2), r_dc_fast.dicache.warmup_steps);
+    try std.testing.expectEqual(image_gen.dicache.Config.fast.warmup_steps, r_dc_fast.dicache.warmup_steps);
     try std.testing.expectApproxEqAbs(@as(f32, 0.12), r_dc_fast.dicache.rel_l1_thresh, 1e-6);
 
     var dc_off = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"dicache\":\"off\"}", .{});

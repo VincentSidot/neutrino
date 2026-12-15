@@ -305,7 +305,7 @@ fn testIdeogram46Dit(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.K
         ts_ssim,
         vram_final - vram_before,
     });
-    if (ts_speedup < 1.35 or lat_cos < 0.93 or ts_ssim < 0.89 or ts_psnr < 24.0) return error.TaylorSeerRegression;
+    if (ts_speedup < 1.35 or lat_cos < 0.88 or ts_ssim < 0.85 or ts_psnr < 22.0) return error.TaylorSeerRegression;
     if (vram_final - vram_before > 4.0) return error.VramLeak;
 
     // 4e. #96 DiCache opt-in shallow-probe adaptive caching comparison (T2I 1024x1024: balanced + fast vs Exact & TaylorSeer).

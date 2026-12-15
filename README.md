@@ -73,3 +73,8 @@ git config core.hooksPath .githooks
 - **Tickets & source of truth:** work is tracked in `.tickets/` via `python3 tools/ticket.py {list,show,new,note,close}`. Closing a feature or perf ticket includes updating [docs/STATE.md](docs/STATE.md) (`python3 tools/doc_drift.py --strict` flags drift).
 
 See [AGENTS.md](AGENTS.md) for the full command reference and kernel guidelines.
+
+## Onboarding
+
+- **Humans (Setup, Concepts, Custom Builds, Usage & Development):** [docs/onboarding/README.md](docs/onboarding/README.md)
+- **AI Agents (Quick Bootstrap):** [docs/ai-onboarding.md](docs/ai-onboarding.md)

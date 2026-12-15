@@ -17,7 +17,8 @@ engines (**Vision**, **STT**, **Streaming TTS**, **Audio Decision / Jev**, and
 `docs/STATE.md` says where the engine is now: speed, precision policy,
 what is checked, open leads and decisions. Read it first and keep it true;
 `docs/design/architecture.md` (Inkling) and `docs/design/qwen4-notebook.md`
-(Qwen4) are the notebooks behind it.
+(Qwen4) are the notebooks behind it. For quick agent setup/operation see
+`docs/ai-onboarding.md`; for human-paced guides see `docs/onboarding/README.md`.
 
 Kernels are written in Zig and compiled through Zig's NVPTX backend
 (Zig → PTX → SASS). The host side is Zig on the CUDA Driver API (`libcuda`).
@@ -48,10 +49,12 @@ No CUDA C++, no `nvcc` in the build.
   `O(N²)` or per-token heap churn) so prototypes stay easy to harden.
 - **Understand the hardware.** Read the SASS; know the bandwidth and latency
   budget of each kernel.
-- **Keep `docs/STATE.md` true on every milestone.** Closing a feature or perf
-  ticket (`tools/ticket.py close`) includes updating `docs/STATE.md` (and
-  `AGENTS.md` if profiles, commands, or harnesses changed); `tools/doc_drift.py`
-  flags drift.
+- **Keep `docs/STATE.md` and onboarding docs true on every milestone.** Closing a
+  feature or perf ticket (`tools/ticket.py close`) includes updating
+  `docs/STATE.md` (and `AGENTS.md`, `configs/serve.example.zon`,
+  `docs/ai-onboarding.md`, `docs/onboarding/` whenever profiles, `-D` build
+  options, `FileConfig` fields, or top-level `src/` subsystems change);
+  `tools/doc_drift.py --strict` enforces alignment in `qa` / `pre-push`.
 
 ## Commands
 

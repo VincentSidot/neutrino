@@ -12,144 +12,18 @@
 // Device Intrinsics & Shared Helpers
 // ============================================================================
 
-inline fn barSync() void {
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-}
+const prim = @import("prim");
 
-inline fn bf16ToF32(bits: u16) f32 {
-    return @bitCast(@as(u32, bits) << 16);
-}
-
-inline fn f16ToF32(bits: u16) f32 {
-    return @floatCast(@as(f16, @bitCast(bits)));
-}
-
-inline fn fastExp(x: f32) f32 {
-    const scaled = x * 1.4426950408889634;
-    return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (scaled),
-    );
-}
-
-inline fn fastLog(x: f32) f32 {
-    const lg2 = asm volatile ("lg2.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-    return lg2 * 0.6931471805599453;
-}
-
-inline fn fastLog10(x: f32) f32 {
-    const lg2 = asm volatile ("lg2.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-    return lg2 * 0.3010299956639812;
-}
-
-inline fn fastSin(x: f32) f32 {
-    return asm volatile ("sin.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastCos(x: f32) f32 {
-    return asm volatile ("cos.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastSilu(x: f32) f32 {
-    if (x >= 0.0) return x / (1.0 + fastExp(-x));
-    const ex = fastExp(x);
-    return (x * ex) / (1.0 + ex);
-}
-
-inline fn fastSigmoid(x: f32) f32 {
-    if (x >= 0.0) return 1.0 / (1.0 + fastExp(-x));
-    const ex = fastExp(x);
-    return ex / (1.0 + ex);
-}
-
-inline fn fastSoftplus(x: f32) f32 {
-    if (x > 20.0) return x;
-    return fastLog(1.0 + fastExp(x));
-}
-
-/// Exact `F.gelu(x) = 0.5 * x * (1 + erf(x / sqrt(2)))` via Abramowitz-Stegun 7.1.26 (`< 1.5e-7`).
-inline fn exactGelu(x: f32) f32 {
-    const z = x * 0.7071067811865475;
-    const az = @abs(z);
-    const t = 1.0 / (1.0 + 0.3275911 * az);
-    const poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    const erf_abs = 1.0 - poly * fastExp(-az * az);
-    const erf_z = if (z >= 0.0) erf_abs else -erf_abs;
-    return 0.5 * x * (1.0 + erf_z);
-}
-
-inline fn warpSumF32(v: f32) f32 {
-    var acc = v;
-    inline for (.{ 16, 8, 4, 2, 1 }) |off| {
-        const peer = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[off], 0x1f, 0xffffffff;"
-            : [out] "=f" (-> f32),
-            : [in] "f" (acc),
-              [off] "r" (@as(u32, off)),
-        );
-        acc += peer;
-    }
-    return acc;
-}
-
-inline fn warpMaxF32(v: f32) f32 {
-    var acc = v;
-    inline for (.{ 16, 8, 4, 2, 1 }) |off| {
-        const peer = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[off], 0x1f, 0xffffffff;"
-            : [out] "=f" (-> f32),
-            : [in] "f" (acc),
-              [off] "r" (@as(u32, off)),
-        );
-        if (peer > acc) acc = peer;
-    }
-    return acc;
-}
-
-inline fn f32x2ToBf16x2(lo: f32, hi: f32) u32 {
-    return asm volatile ("cvt.rn.bf16x2.f32 %[out], %[hi], %[lo];"
-        : [out] "=r" (-> u32),
-        : [hi] "f" (hi),
-          [lo] "f" (lo),
-    );
-}
-
-inline fn hmma16816Bf16Acc(acc: *[4]f32, a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32) void {
-    var d0 = acc[0];
-    var d1 = acc[1];
-    var d2 = acc[2];
-    var d3 = acc[3];
-    asm volatile ("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%[d0], %[d1], %[d2], %[d3]}, {%[a0], %[a1], %[a2], %[a3]}, {%[b0], %[b1]}, {%[c0], %[c1], %[c2], %[c3]};"
-        : [d0] "=f" (d0),
-          [d1] "=f" (d1),
-          [d2] "=f" (d2),
-          [d3] "=f" (d3),
-        : [a0] "r" (a0),
-          [a1] "r" (a1),
-          [a2] "r" (a2),
-          [a3] "r" (a3),
-          [b0] "r" (b0),
-          [b1] "r" (b1),
-          [c0] "f" (d0),
-          [c1] "f" (d1),
-          [c2] "f" (d2),
-          [c3] "f" (d3),
-    );
-    acc[0] = d0;
-    acc[1] = d1;
-    acc[2] = d2;
-    acc[3] = d3;
-}
+const barSync = prim.barSync;
+const bf16ToF32 = prim.bf16ToF32;
+const f16ToF32 = prim.f16ToF32;
+const fastExp = prim.fastExp;
+const fastLog = prim.fastLog;
+const fastLog10 = prim.fastLog10;
+const fastSin = prim.fastSin;
+const fastCos = prim.fastCos;
+const f32x2ToBf16x2 = prim.f32x2ToBf16x2;
+const hmma16816Bf16Acc = prim.hmma16816Bf16Acc;
 
 inline fn reflectIndex(pos: i32, len: i32) u32 {
     if (len <= 1) return 0;
@@ -238,7 +112,7 @@ export fn jevWhisperMelFrame(
         mel_out[@as(usize, frame) * 128 + tid] = lv;
     }
 
-    const wmax = warpMaxF32(lv);
+    const wmax = prim.warpMax(lv);
     if (lane == 0) jev_red_smem[warp] = wmax;
     barSync();
     if (tid == 0) {
@@ -265,7 +139,7 @@ export fn jevWhisperMelNorm(
         const v = frame_max[f];
         if (v > tmax) tmax = v;
     }
-    const wmax = warpMaxF32(tmax);
+    const wmax = prim.warpMax(tmax);
     if (lane == 0) jev_red_smem[warp] = wmax;
     barSync();
 
@@ -388,13 +262,13 @@ export fn jevConv1dGelu(
             const bv1: f32 = if (c1 < c_out) bf16ToF32(b_bf16[c1]) else 0.0;
             if (r0 < t_out) {
                 const off = @as(usize, r0) * c_out;
-                if (c0 < c_out) out[off + c0] = exactGelu(acc[mi][ni][0] + bv0);
-                if (c1 < c_out) out[off + c1] = exactGelu(acc[mi][ni][1] + bv1);
+                if (c0 < c_out) out[off + c0] = prim.geluErf(acc[mi][ni][0] + bv0);
+                if (c1 < c_out) out[off + c1] = prim.geluErf(acc[mi][ni][1] + bv1);
             }
             if (r1 < t_out) {
                 const off = @as(usize, r1) * c_out;
-                if (c0 < c_out) out[off + c0] = exactGelu(acc[mi][ni][2] + bv0);
-                if (c1 < c_out) out[off + c1] = exactGelu(acc[mi][ni][3] + bv1);
+                if (c0 < c_out) out[off + c0] = prim.geluErf(acc[mi][ni][2] + bv0);
+                if (c1 < c_out) out[off + c1] = prim.geluErf(acc[mi][ni][3] + bv1);
             }
         }
     }
@@ -447,7 +321,7 @@ export fn jevRmsNorm(
         const v = src[c];
         ss = @mulAdd(f32, v, v, ss);
     }
-    const ws = warpSumF32(ss);
+    const ws = prim.warpSum(ss);
     if (lane == 0) jev_red_smem[warp] = ws;
     barSync();
 
@@ -474,7 +348,7 @@ export fn jevSiluMul(
 ) callconv(.kernel) void {
     const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
     if (idx >= total) return;
-    out[idx] = fastSilu(gate[idx]) * up[idx];
+    out[idx] = prim.silu(gate[idx]) * up[idx];
 }
 
 /// Coalesced Tensor Core (`HMMA.16816`) `Q8_0` GEMM (`BM=32, BN=64, BK=64`, 128 threads, `~64` regs):
@@ -805,7 +679,7 @@ export fn jevAudioQkRope128(
     const a1 = vec[j1];
     const b1 = vec[j1 + 64];
 
-    const ss = warpSumF32((a0 * a0 + b0 * b0) + (a1 * a1 + b1 * b1));
+    const ss = prim.warpSum((a0 * a0 + b0 * b0) + (a1 * a1 + b1 * b1));
     const inv_rms: f32 = 1.0 / @sqrt(ss * (1.0 / 128.0) + 1.0e-6);
 
     const qa0 = a0 * inv_rms * bf16ToF32(w_bf16[j0]);
@@ -869,7 +743,7 @@ export fn jevAudioBlockCausalAttn128(
     while (kv < max_kv) : (kv += 1) {
         const kp = k + @as(usize, kv) * kv_stride + kv_off;
         const dot = @mulAdd(f32, q0, kp[0], @mulAdd(f32, q1, kp[1], @mulAdd(f32, q2, kp[2], q3 * kp[3])));
-        const score = warpSumF32(dot);
+        const score = prim.warpSum(dot);
 
         const new_max = @max(row_max, score);
         const rescale = if (row_max > -1e29) fastExp(row_max - new_max) else 0.0;
@@ -922,7 +796,7 @@ export fn jevCausalConv1dSilu(
             acc = @mulAdd(f32, prev_tail[@as(usize, p_idx) * channels + ch], bf16ToF32(w_ptr[tap]), acc);
         }
     }
-    out[@as(usize, t) * channels + ch] = fastSilu(acc);
+    out[@as(usize, t) * channels + ch] = prim.silu(acc);
 }
 
 var gdn_sq: [128]f32 addrspace(.shared) = undefined;
@@ -974,8 +848,8 @@ export fn jevGatedDeltaNet128(
         if (k_half == 0) {
             const q_raw = qkv_t[@as(usize, h) * 128 + v_col];
             const k_raw = qkv_t[2048 + @as(usize, h) * 128 + v_col];
-            const wq = warpSumF32(q_raw * q_raw);
-            const wk = warpSumF32(k_raw * k_raw);
+            const wq = prim.warpSum(q_raw * q_raw);
+            const wk = prim.warpSum(k_raw * k_raw);
             if (lane == 0) {
                 jev_red_smem[warp] = wq;
                 jev_red_smem[4 + warp] = wk;
@@ -984,9 +858,9 @@ export fn jevGatedDeltaNet128(
             gdn_sk[v_col] = k_raw;
         }
         if (tid == 0) {
-            const g_log = -a_exp * fastSoftplus(a[@as(usize, t) * 16 + h] + dt_b);
+            const g_log = -a_exp * prim.softplus(a[@as(usize, t) * 16 + h] + dt_b);
             gdn_meta[0] = fastExp(g_log);
-            gdn_meta[1] = fastSigmoid(b[@as(usize, t) * 16 + h]);
+            gdn_meta[1] = prim.sigmoid(b[@as(usize, t) * 16 + h]);
         }
         barSync();
 
@@ -1030,7 +904,7 @@ export fn jevGatedDeltaNet128(
         var o_val: f32 = 0.0;
         if (k_half == 0) {
             o_val = o_part + gdn_so[v_col];
-            const wo = warpSumF32(o_val * o_val);
+            const wo = prim.warpSum(o_val * o_val);
             if (lane == 0) jev_red_smem[warp] = wo;
         }
         barSync();
@@ -1039,7 +913,7 @@ export fn jevGatedDeltaNet128(
             const o_ss = (jev_red_smem[0] + jev_red_smem[1]) + (jev_red_smem[2] + jev_red_smem[3]);
             const o_inv = 1.0 / @sqrt(o_ss * (1.0 / 128.0) + 1.0e-6);
             const z_val = z[@as(usize, t) * 2048 + @as(usize, h) * 128 + v_col];
-            out[@as(usize, t) * 2048 + @as(usize, h) * 128 + v_col] = o_val * o_inv * nw * fastSilu(z_val);
+            out[@as(usize, t) * 2048 + @as(usize, h) * 128 + v_col] = o_val * o_inv * nw * prim.silu(z_val);
         }
         barSync();
     }
@@ -1078,7 +952,7 @@ export fn jevFullQUnpackNormRope256(
     const q0 = src_base[tid];
     const q1 = src_base[tid + 128];
 
-    const ws = warpSumF32(q0 * q0 + q1 * q1);
+    const ws = prim.warpSum(q0 * q0 + q1 * q1);
     if (lane == 0) jev_red_smem[warp] = ws;
     barSync();
     const ss = (jev_red_smem[0] + jev_red_smem[1]) + (jev_red_smem[2] + jev_red_smem[3]);
@@ -1128,7 +1002,7 @@ export fn jevFullKNormRope256(
     const k0 = vec[tid];
     const k1 = vec[tid + 128];
 
-    const ws = warpSumF32(k0 * k0 + k1 * k1);
+    const ws = prim.warpSum(k0 * k0 + k1 * k1);
     if (lane == 0) jev_red_smem[warp] = ws;
     barSync();
     const ss = (jev_red_smem[0] + jev_red_smem[1]) + (jev_red_smem[2] + jev_red_smem[3]);
@@ -1192,7 +1066,7 @@ export fn jevFullCausalAttnGqa256(
         const kp = k_pfx + @as(usize, pkv) * kv_stride + kv_off;
         var dot: f32 = 0.0;
         inline for (0..8) |i| dot = @mulAdd(f32, q_reg[i], kp[i], dot);
-        const score = warpSumF32(dot);
+        const score = prim.warpSum(dot);
 
         const new_max = @max(row_max, score);
         const rescale = if (row_max > -1e29) fastExp(row_max - new_max) else 0.0;
@@ -1210,7 +1084,7 @@ export fn jevFullCausalAttnGqa256(
         const kp = k + @as(usize, kv) * kv_stride + kv_off;
         var dot: f32 = 0.0;
         inline for (0..8) |i| dot = @mulAdd(f32, q_reg[i], kp[i], dot);
-        const score = warpSumF32(dot);
+        const score = prim.warpSum(dot);
 
         const new_max = @max(row_max, score);
         const rescale = if (row_max > -1e29) fastExp(row_max - new_max) else 0.0;
@@ -1226,6 +1100,6 @@ export fn jevFullCausalAttnGqa256(
     const g_ptr = gate + (@as(usize, q_pos) * n_q_heads + hq) * 256 + lane * 8;
     const dst = out + (@as(usize, q_pos) * n_q_heads + hq) * 256 + lane * 8;
     inline for (0..8) |i| {
-        dst[i] = (o_reg[i] * inv_sum) * fastSigmoid(g_ptr[i]);
+        dst[i] = (o_reg[i] * inv_sum) * prim.sigmoid(g_ptr[i]);
     }
 }

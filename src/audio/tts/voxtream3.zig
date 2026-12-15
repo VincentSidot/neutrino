@@ -21,6 +21,7 @@ const phonemizer = @import("phonemizer.zig");
 const safetensors = @import("safetensors.zig");
 const gguf_mod = @import("voxtream3_gguf.zig");
 const mimi_mod = @import("mimi.zig");
+const ops = @import("voxtream3_ops.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -31,21 +32,21 @@ pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_b
 /// VoXtream3 / Mimi native output sample rate (24 kHz).
 pub const output_sample_rate: u32 = 24000;
 /// Hidden dimension across `phone_former`, `temp_former`, `dep_former`, and `mog_head`.
-pub const d_model: u32 = 1024;
+pub const d_model: u32 = ops.d_model;
 /// Intermediate FFN dimension across all VoXtream3 stacks.
-pub const ffn_dim: u32 = 4096;
+pub const ffn_dim: u32 = ops.ffn_dim;
 /// Audio vocabulary size per embedded codebook (`2048` Mimi + `UNK(2048)` + `PAD(2049)`).
-pub const audio_vocab_size: u32 = 2050;
+pub const audio_vocab_size: u32 = ops.audio_vocab_size;
 /// Active Mimi RVQ codebook vocabulary size (`2048`).
-pub const mimi_vocab_size: u32 = 2048;
+pub const mimi_vocab_size: u32 = ops.mimi_vocab_size;
 /// Special token ID representing masked/unconditional CFG audio frames.
-pub const audio_unk_token: u16 = 2048;
+pub const audio_unk_token: u16 = ops.audio_unk_token;
 /// Special token ID representing delayed padding audio frames.
-pub const audio_pad_token: u16 = 2049;
+pub const audio_pad_token: u16 = ops.audio_pad_token;
 /// Semantic head output dimension (`6` phone shift states × `2050` tokens).
-pub const sem_head_rows: u32 = 12300;
+pub const sem_head_rows: u32 = ops.sem_head_rows;
 /// Number of phoneme pointer shift states predicted jointly with `c0`.
-pub const num_phone_states: u32 = 6;
+pub const num_phone_states: u32 = ops.num_phone_states;
 /// Number of AR acoustic codebooks predicted by `dep_former` before the MoG head.
 pub const mog_ar_levels: u32 = 3;
 /// Number of embedded codebooks (`1` semantic + `3` AR acoustic; remaining `28` via MoG latent).
@@ -53,15 +54,15 @@ pub const num_embedded_codebooks: u32 = 4;
 /// Total codebooks in Mimi prompts.
 pub const num_codebooks: u32 = 32;
 /// MoG continuous latent dimension (`256`).
-pub const mog_latent_dim: u32 = 256;
+pub const mog_latent_dim: u32 = ops.mog_latent_dim;
 /// Number of isotropic Gaussian components in the VoXtream3 MoG head (`1024`).
-pub const mog_num_components: u32 = 1024;
+pub const mog_num_components: u32 = ops.mog_num_components;
 /// Low-rank basis rank of each MoG component (`64`).
-pub const mog_low_rank: u32 = 64;
+pub const mog_low_rank: u32 = ops.mog_low_rank;
 /// Maximum phoneme sequence length supported by GPU scratch buffers.
-pub const max_phone_seq: u32 = 512;
+pub const max_phone_seq: u32 = ops.max_phone_seq;
 /// Maximum audio frame sequence length supported by `temp_former` KV cache.
-pub const max_audio_seq: u32 = 768;
+pub const max_audio_seq: u32 = ops.max_audio_seq;
 /// Sliding attention window for `temp_former` (frames).
 pub const audio_window_size: u32 = 625;
 /// Sliding attention window for `phone_former` (phoneme rows).
@@ -69,20 +70,46 @@ pub const phone_window_size: u32 = 625;
 /// Maximum look-ahead window for `phone_former` (`5` rows per layer).
 pub const phone_look_ahead: u32 = 5;
 /// Delay between semantic token `c0` and acoustic codebooks (`1` frame = 80 ms).
-pub const audio_delay_frames: u32 = 1;
+pub const audio_delay_frames: u32 = ops.audio_delay_frames;
+/// Whether `temp_former` 12L linear weights are packed as `Q4_0` (false = `Q8_0` parity).
+pub const temp_former_q4_0: bool = ops.temp_former_q4_0;
 
 const phone_attr_offsets = [6]u32{ 0, 4, 6, 11, 13, 31 };
 
-/// Phoneme pointer state map (`state -> {shift, num_tokens}`) matching `generator.json`.
-const ShiftRule = struct { shift: u32, count: u32 };
-const phoneme_index_map = [6]ShiftRule{
-    .{ .shift = 0, .count = 1 },
-    .{ .shift = 0, .count = 2 },
-    .{ .shift = 1, .count = 1 },
-    .{ .shift = 1, .count = 2 },
-    .{ .shift = 2, .count = 1 },
-    .{ .shift = 2, .count = 2 },
-};
+const CpuHostRefs = ops.CpuHostRefs;
+const CpuWeightsRef = ops.CpuWeightsRef;
+const TempRefs = ops.TempRefs;
+const DepRefs = ops.DepRefs;
+const MogRefs = ops.MogRefs;
+const WorkLayout = ops.WorkLayout;
+const SpeakingRateState = ops.SpeakingRateState;
+const PhoneCursor = ops.PhoneCursor;
+
+const restorePrefixKv = ops.restorePrefixKv;
+const delayedPromptToken = ops.delayedPromptToken;
+const frameHasSpeech = ops.frameHasSpeech;
+const addBf16Row = ops.addBf16Row;
+const computeMogCodebook0Norm = ops.computeMogCodebook0Norm;
+const uploadPinned = ops.uploadPinned;
+const resolveCpuHostRefs = ops.resolveCpuHostRefs;
+const resolveCpuRefs = ops.resolveCpuRefs;
+const packCpuHostTables = ops.packCpuHostTables;
+const packCpuGpuWeights = ops.packCpuGpuWeights;
+const resolveTempRefs = ops.resolveTempRefs;
+const resolveDepRefs = ops.resolveDepRefs;
+const resolveMogRefs = ops.resolveMogRefs;
+const packTempStack = ops.packTempStack;
+const packDepStack = ops.packDepStack;
+const packMogStack = ops.packMogStack;
+const launchRmsNorm = ops.launchRmsNorm;
+const launchRope = ops.launchRope;
+const launchCopyToKv = ops.launchCopyToKv;
+const launchGqa = ops.launchGqa;
+const launchAddScale = ops.launchAddScale;
+const launchMatmulQ80 = ops.launchMatmulQ80;
+const launchMatmulBf16 = ops.launchMatmulBf16;
+const launchMatmulSplitQ8 = ops.launchMatmulSplitQ8;
+const launchGatedAct = ops.launchGatedAct;
 
 /// Unified host-level VRAM residency callback (`cuda.transfer.ResourceHook`).
 pub const ResidencyHook = cuda.transfer.ResourceHook;
@@ -165,210 +192,6 @@ pub const Error = error{
     SequenceTooLong,
     Aborted,
 } || cuda.Error || gguf_mod.Error || safetensors.Error || mimi_mod.Error || phonemizer.Error;
-
-const LlamaLayerRef = struct {
-    attn_norm: u64,
-    attn_q: u64,
-    attn_k: u64,
-    attn_v: u64,
-    attn_o: u64,
-    ffn_norm: u64,
-    ffn_gate: u64,
-    ffn_up: u64,
-    ffn_down: u64,
-};
-
-const MogLayerRef = struct {
-    ffn_norm: u64,
-    ffn_gate: u64,
-    ffn_up: u64,
-    ffn_down: u64,
-    post_ffw_norm: u64,
-};
-
-const CpuHostRefs = struct {
-    phone_emb: u64,
-    phone_attr_emb: u64,
-    lang_emb: u64,
-    audio_emb: u64,
-    mog_codebooks: u64,
-    mog_input_special: u64,
-    total_bytes: u64,
-};
-
-const CpuWeightsRef = struct {
-    phone_layers: [6]LlamaLayerRef,
-    phone_norm: u64,
-    spk_emb_proj: u64,
-    mog_ar_head: u64,
-    mog_input_proj_w: u64,
-    mog_input_proj_b: u64,
-    mog_prefix_proj: u64,
-    mog_temp_proj: u64,
-    mog_step_emb: u64,
-    mog_proj_logits: u64,
-    mog_proj_mu_res: u64,
-    mog_proj_log_std: u64,
-    mog_proj_mus_q8: u64,
-    mog_proj_mus_scale: u64,
-    mog_low_mat_q8: u64,
-    mog_low_mat_scale: u64,
-    total_bytes: u64,
-};
-
-/// Whether to pack `temp_former` 12L linear weights into `Q4_0` on the fly
-/// (keeping `sem_head`, `dep_former`, and `mog_head` strictly in `Q8_0`).
-/// Measured `Q4_0` on `temp_former` dropped `cos(temp_h)` to `0.9898` (< `0.995`),
-/// while `Q8_0 + dp4a` keeps `0.9999` — so `false` is the default.
-pub const temp_former_q4_0: bool = false;
-
-const TempRefs = struct {
-    layers: [12]LlamaLayerRef,
-    output_norm: u64,
-    rope_freqs: u64,
-    sem_head: u64,
-    total_bytes: u64,
-};
-
-const DepRefs = struct {
-    layers: [2]LlamaLayerRef,
-    output_norm: u64,
-    rope_freqs: u64,
-    total_bytes: u64,
-};
-
-const MogRefs = struct {
-    layers: [3]MogLayerRef,
-    output_norm: u64,
-    total_bytes: u64,
-};
-
-const WorkLayout = struct {
-    // PhoneFormer buffers (`2 * max_phone_seq * d_model`)
-    phone_x: DevicePtr,
-    phone_norm: DevicePtr,
-    phone_q: DevicePtr,
-    phone_k: DevicePtr,
-    phone_v: DevicePtr,
-    phone_attn: DevicePtr,
-    phone_gate: DevicePtr,
-    phone_up: DevicePtr,
-    // TempFormer buffers (`2 * max_audio_seq * d_model` prefill & decode)
-    temp_x: DevicePtr,
-    temp_norm: DevicePtr,
-    temp_q: DevicePtr,
-    temp_k_tmp: DevicePtr,
-    temp_v_tmp: DevicePtr,
-    temp_attn: DevicePtr,
-    temp_gate: DevicePtr,
-    temp_up: DevicePtr,
-    temp_k_cache: DevicePtr, // 12L * 2 * max_audio_seq * 256
-    temp_v_cache: DevicePtr, // 12L * 2 * max_audio_seq * 256
-    sem_logits: DevicePtr, // 2 * 12300
-    // DepFormer + MoG buffers (tiny: max 2 batch × 2 seq)
-    dep_x: DevicePtr, // 2 * 2 * 1024
-    dep_norm: DevicePtr, // 2 * 2 * 1024
-    dep_q: DevicePtr, // 2 * 2 * 1024
-    dep_k_tmp: DevicePtr, // 2 * 2 * 256
-    dep_v_tmp: DevicePtr, // 2 * 2 * 256
-    dep_attn: DevicePtr, // 2 * 2 * 1024
-    dep_gate: DevicePtr, // 2 * 2 * 4096
-    dep_up: DevicePtr, // 2 * 2 * 4096
-    dep_k_cache: DevicePtr, // 2L * 2 * 8 * 256
-    dep_v_cache: DevicePtr, // 2L * 2 * 8 * 256
-    ar_logits: DevicePtr, // 2 * 2050
-    // MoG head scratch
-    mog_x: DevicePtr, // 2 * 1024
-    mog_norm: DevicePtr, // 2 * 1024
-    mog_gate: DevicePtr, // 2 * 4096
-    mog_up: DevicePtr, // 2 * 4096
-    mog_down: DevicePtr, // 2 * 1024
-    mog_tmp: DevicePtr, // 2 * 1024
-    mog_h_cfg: DevicePtr, // 1024
-    mog_logits: DevicePtr, // 1024
-    mog_mu_res: DevicePtr, // 256
-    mog_log_std: DevicePtr, // 1
-    mog_mus: DevicePtr, // 64
-    mog_mean: DevicePtr, // 256
-    mog_lat_in: DevicePtr, // 256
-    mog_lat_out: DevicePtr, // 1024
-    spk_in: DevicePtr, // 192
-    spk_out: DevicePtr, // 1024
-    temp_step_params: DevicePtr, // [4] u32: { kv_pos, prompt_len, bitCast(prompt_bias), 0 }
-    total_bytes: u64,
-
-    fn next(cur: *u64, base: DevicePtr, elems: u64) DevicePtr {
-        const off = align256(cur.*);
-        cur.* = off + elems * @sizeOf(f32);
-        return base + off;
-    }
-
-    fn init(base: DevicePtr) WorkLayout {
-        var cur: u64 = 0;
-        var w: WorkLayout = undefined;
-        // Overlay `phone_*` and `temp_*` transient activation buffers (never active concurrently!).
-        const p_rows: u64 = 2 * @as(u64, max_phone_seq);
-        const scratch_start = cur;
-        w.phone_x = next(&cur, base, p_rows * d_model);
-        w.phone_norm = next(&cur, base, p_rows * d_model);
-        w.phone_q = next(&cur, base, p_rows * d_model);
-        w.phone_k = next(&cur, base, p_rows * 256);
-        w.phone_v = next(&cur, base, p_rows * 256);
-        w.phone_attn = next(&cur, base, p_rows * d_model);
-        w.phone_gate = next(&cur, base, p_rows * ffn_dim);
-        w.phone_up = next(&cur, base, p_rows * ffn_dim);
-        const after_phone = cur;
-
-        var t_cur = scratch_start;
-        const t_prefill_rows: u64 = 2 * 512; // max prompt length ~512 frames (~40 s)
-        w.temp_x = next(&t_cur, base, t_prefill_rows * d_model);
-        w.temp_norm = next(&t_cur, base, t_prefill_rows * d_model);
-        w.temp_q = next(&t_cur, base, t_prefill_rows * d_model);
-        w.temp_k_tmp = next(&t_cur, base, t_prefill_rows * 256);
-        w.temp_v_tmp = next(&t_cur, base, t_prefill_rows * 256);
-        w.temp_attn = next(&t_cur, base, t_prefill_rows * d_model);
-        w.temp_gate = next(&t_cur, base, t_prefill_rows * ffn_dim);
-        w.temp_up = next(&t_cur, base, t_prefill_rows * ffn_dim);
-        cur = @max(after_phone, t_cur);
-
-        const kv_elems: u64 = 12 * 2 * @as(u64, max_audio_seq) * 256;
-        w.temp_k_cache = next(&cur, base, kv_elems);
-        w.temp_v_cache = next(&cur, base, kv_elems);
-        w.sem_logits = next(&cur, base, 2 * sem_head_rows);
-
-        w.dep_x = next(&cur, base, 4 * d_model);
-        w.dep_norm = next(&cur, base, 4 * d_model);
-        w.dep_q = next(&cur, base, 4 * d_model);
-        w.dep_k_tmp = next(&cur, base, 4 * 256);
-        w.dep_v_tmp = next(&cur, base, 4 * 256);
-        w.dep_attn = next(&cur, base, 4 * d_model);
-        w.dep_gate = next(&cur, base, 4 * ffn_dim);
-        w.dep_up = next(&cur, base, 4 * ffn_dim);
-        w.dep_k_cache = next(&cur, base, 2 * 2 * 8 * 256);
-        w.dep_v_cache = next(&cur, base, 2 * 2 * 8 * 256);
-        w.ar_logits = next(&cur, base, 2 * audio_vocab_size);
-
-        w.mog_x = next(&cur, base, 2 * d_model);
-        w.mog_norm = next(&cur, base, 2 * d_model);
-        w.mog_gate = next(&cur, base, 2 * ffn_dim);
-        w.mog_up = next(&cur, base, 2 * ffn_dim);
-        w.mog_down = next(&cur, base, 2 * d_model);
-        w.mog_tmp = next(&cur, base, 2 * d_model);
-        w.mog_h_cfg = next(&cur, base, d_model);
-        w.mog_logits = next(&cur, base, mog_num_components);
-        w.mog_mu_res = next(&cur, base, mog_latent_dim);
-        w.mog_log_std = next(&cur, base, 4);
-        w.mog_mus = next(&cur, base, mog_low_rank);
-        w.mog_mean = next(&cur, base, mog_latent_dim);
-        w.mog_lat_in = next(&cur, base, mog_latent_dim);
-        w.mog_lat_out = next(&cur, base, d_model);
-        w.spk_in = next(&cur, base, 192);
-        w.spk_out = next(&cur, base, d_model);
-        w.temp_step_params = next(&cur, base, 4);
-        w.total_bytes = align256(cur);
-        return w;
-    }
-};
 
 /// Compiled pure-Zig NVPTX **VoXtream3 + Mimi** streaming TTS engine.
 pub const Voxtream3Tts = struct {
@@ -737,6 +560,225 @@ pub const Voxtream3Tts = struct {
         };
     }
 
+    fn nsToMs(a: i96, b: i96) f64 {
+        return if (b > a) @as(f64, @floatFromInt(b - a)) / 1_000_000.0 else 0.0;
+    }
+
+    /// Embeds phoneme rows `[p_start..total_l]` and runs 6L `phone_former`,
+    /// writing results into `emb_full` (stride `emb_stride` rows per batch).
+    /// Returns whether the cached prompt prefix was hit.
+    fn refreshPhoneEmbeddings(
+        self: *Voxtream3Tts,
+        wl: WorkLayout,
+        cpu_host: []const u8,
+        rows_slice: []const phonemizer.PhoneRow,
+        override_tokens: ?[]const i32,
+        total_l: u32,
+        prompt_len: u32,
+        prefix_len: u32,
+        can_cache_prefix: bool,
+        voice_key: usize,
+        lang_key: u32,
+        in_buf: []f32,
+        out_buf: []f32,
+        emb_full: []f32,
+        emb_stride: u32,
+    ) cuda.Error!bool {
+        const phone_prefix_hit = can_cache_prefix and
+            self.cached_prompt_voice_ptr == voice_key and
+            self.cached_prompt_lang_id == lang_key and
+            self.cached_prefix_len == prefix_len and
+            self.gpu_phone_prefix_k != null and self.gpu_phone_prefix_v != null;
+        const p_start: u32 = if (phone_prefix_hit) prefix_len else 0;
+        const p_run: u32 = total_l - p_start;
+        const in_slice = in_buf[0 .. @as(usize, 2) * @as(usize, p_run) * d_model];
+        @memset(in_slice, 0.0);
+
+        for (0..2) |b| {
+            const lid: u32 = if (b == 0) lang_key else 0;
+            for (0..p_run) |ti| {
+                const t = p_start + ti;
+                const dst = in_slice[(b * p_run + ti) * d_model ..][0..d_model];
+                var row: phonemizer.PhoneRow = undefined;
+                if (override_tokens) |ov| {
+                    const base = (b * total_l + t) * phonemizer.num_streams;
+                    for (0..phonemizer.num_streams) |s| row[s] = @intCast(ov[base + s]);
+                } else {
+                    row = if (b == 0 or t < prompt_len)
+                        rows_slice[t]
+                    else
+                        .{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
+                }
+                addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_emb, row[0], d_model);
+                for (0..6) |attr_idx| {
+                    const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
+                    addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_attr_emb, attr_tok, d_model);
+                }
+                addBf16Row(dst, cpu_host, self.cpu_host_refs.lang_emb, lid, d_model);
+            }
+        }
+        const out_slice = out_buf[0 .. @as(usize, 2) * @as(usize, p_run) * d_model];
+        try self.runPhoneFormer(
+            wl,
+            in_slice,
+            total_l,
+            p_start,
+            if (can_cache_prefix and !phone_prefix_hit) prefix_len else 0,
+            out_slice,
+        );
+        for (0..2) |b| {
+            const dst = emb_full[(b * emb_stride + p_start) * d_model ..][0 .. p_run * d_model];
+            const src = out_slice[(b * p_run) * d_model ..][0 .. p_run * d_model];
+            @memcpy(dst, src);
+        }
+        return phone_prefix_hit;
+    }
+
+    fn buildTempPrefillInput(
+        dst_buf: []f32,
+        phone_emb_host: []const f32,
+        phone_stride: u32,
+        prompt_audio_only: []const f32,
+        prompt_len: u32,
+        prefill_start: u32,
+        prefill_len: u32,
+    ) void {
+        for (0..2) |b| {
+            for (0..prefill_len) |ti| {
+                const t = prefill_start + ti;
+                const dst = dst_buf[(b * prefill_len + ti) * d_model ..][0..d_model];
+                const pe = phone_emb_host[(b * phone_stride + t) * d_model ..][0..d_model];
+                const au = prompt_audio_only[(b * prompt_len + t) * d_model ..][0..d_model];
+                for (0..d_model) |d| dst[d] = pe[d] + pe[d] + au[d];
+            }
+        }
+    }
+
+    const FrameDecodeOut = struct {
+        c0: u32,
+        pred_shift: u32,
+        ar_tokens: [3]u32,
+        acoustic_latent: [mog_latent_dim]f32,
+    };
+
+    /// Runs one autoregressive step (single-row `temp_former` when `step > 0` or already-prefilled
+    /// logits/hidden from `step == 0`), samples `c0` + `pred_shift`, and runs `dep_former` + `mog_head`.
+    fn runPostTempStep(
+        self: *Voxtream3Tts,
+        wl: WorkLayout,
+        cpu_host: []const u8,
+        spk_proj_host: *const [2 * d_model]f32,
+        last_h_host: *const [2 * d_model]f32,
+        c0_logits_host: *const [2 * sem_head_rows]f32,
+        opts: SynthesizeOptions,
+        rate_state: ?*SpeakingRateState,
+        rng: std.Random,
+        last_latent_input: *[d_model]f32,
+        last_frame_tokens: *[4]u32,
+    ) Error!FrameDecodeOut {
+        const sem_sample = ops.sampleSemanticToken(c0_logits_host, .{
+            .greedy = opts.greedy,
+            .temperature = opts.temperature,
+            .top_p = opts.top_p,
+            .top_k = opts.top_k,
+            .cfg_gamma = opts.cfg_gamma,
+        }, if (rate_state) |rs| rs else null, rng);
+        if (rate_state) |rs| rs.record(sem_sample.pred_shift);
+
+        var last_h_spk: [2 * d_model]f32 = last_h_host.*;
+        for (0..d_model) |d| last_h_spk[d] += spk_proj_host[d];
+
+        var ar_tokens: [3]u32 = undefined;
+        var acoustic_latent: [mog_latent_dim]f32 = undefined;
+        try self.runDepAndMog(
+            wl,
+            cpu_host,
+            &last_h_spk,
+            sem_sample.c0,
+            opts,
+            &ar_tokens,
+            last_latent_input,
+            &acoustic_latent,
+        );
+        last_frame_tokens.* = .{ sem_sample.c0, ar_tokens[0], ar_tokens[1], ar_tokens[2] };
+        return .{
+            .c0 = sem_sample.c0,
+            .pred_shift = sem_sample.pred_shift,
+            .ar_tokens = ar_tokens,
+            .acoustic_latent = acoustic_latent,
+        };
+    }
+
+    fn buildDecodeStepInput(
+        self: *const Voxtream3Tts,
+        cpu_host: []const u8,
+        phone_emb_host: []const f32,
+        phone_stride: u32,
+        phone_idx_pair: [2]u32,
+        last_latent_input: *const [d_model]f32,
+        last_frame_tokens: *const [4]u32,
+        step_in_host: *[2 * d_model]f32,
+    ) void {
+        @memset(step_in_host, 0.0);
+        for (0..2) |b| {
+            const dst = step_in_host[b * d_model ..][0..d_model];
+            const p0 = phone_emb_host[(b * phone_stride + phone_idx_pair[0]) * d_model ..][0..d_model];
+            const p1 = phone_emb_host[(b * phone_stride + phone_idx_pair[1]) * d_model ..][0..d_model];
+            for (0..d_model) |d| dst[d] = p0[d] + p1[d] + last_latent_input[d];
+            for (0..num_embedded_codebooks) |cb| {
+                const tok = last_frame_tokens[cb];
+                addBf16Row(dst, cpu_host, self.cpu_host_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
+            }
+        }
+    }
+
+    fn drainFeedChunks(
+        self: *Voxtream3Tts,
+        gpa: Allocator,
+        ph_ptr: *phonemizer.EspeakPhonemizer,
+        lang_str: []const u8,
+        feed: *audio.TextStreamFeed,
+        pending_chunks: *std.ArrayList(audio.TextChunk),
+        owned_rows: *std.ArrayList(phonemizer.PhoneRow),
+        row_src_end: *std.ArrayList(u32),
+        total_text_bytes: *usize,
+        last_src_end: *u32,
+        wait_if_empty: bool,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Error!bool {
+        const st = try feed.drain(gpa, pending_chunks, wait_if_empty);
+        if (st.aborted or cancel_flag.load(.acquire)) return error.Aborted;
+        for (pending_chunks.items) |ch| {
+            defer feed.gpa.free(ch.text);
+            total_text_bytes.* += ch.text.len;
+            last_src_end.* = @max(last_src_end.*, ch.src_end);
+            const text_rows = try self.manifest.vocab.encodeText(gpa, ph_ptr, lang_str, ch.text);
+            defer gpa.free(text_rows);
+            const avail = max_phone_seq - 1 - owned_rows.items.len;
+            const keep = @min(text_rows.len, avail);
+            try owned_rows.appendSlice(gpa, text_rows[0..keep]);
+            for (0..keep) |_| try row_src_end.append(gpa, ch.src_end);
+        }
+        pending_chunks.clearRetainingCapacity();
+        return st.finished;
+    }
+
+    fn emitAlignedPcm(sink: audio.AlignedPcmSink, pcm: []const f32, spoken_end: u32) Error!void {
+        sink.onChunk(sink.ctx, pcm, output_sample_rate, spoken_end) catch |err| switch (err) {
+            error.Aborted => return error.Aborted,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Aborted,
+        };
+    }
+
+    fn emitPcm(sink: audio.PcmSink, pcm: []const f32) Error!void {
+        sink.onChunk(sink.ctx, pcm, output_sample_rate) catch |err| switch (err) {
+            error.Aborted => return error.Aborted,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Aborted,
+        };
+    }
+
     /// True word-in / frame-out continuous streaming synthesis (`#80`):
     /// consumes incremental word chunks from `feed` into a single unbroken
     /// `TempFormer` KV + `MimiDecoder` state, refreshing `phone_former` lazily
@@ -764,9 +806,7 @@ pub const Voxtream3Tts = struct {
         const t_after_ensure = std.Io.Clock.awake.now(self.io).nanoseconds;
         defer {
             if (!self.keep_warm_in_vram) self.evictFromGpu();
-            if (self.residency_hook) |hook| {
-                hook.releaseFn(hook.ctx, self.keep_warm_in_vram);
-            }
+            if (self.residency_hook) |hook| hook.releaseFn(hook.ctx, self.keep_warm_in_vram);
         }
 
         const wl = WorkLayout.init(self.gpu_work.?);
@@ -775,15 +815,13 @@ pub const Voxtream3Tts = struct {
         if (prompt_len >= 512) return error.SequenceTooLong;
 
         const lang_str = language orelse "fr";
-        const lang_id_cond: u32 = self.manifest.languageId(lang_str);
+        const lang_key: u32 = self.manifest.languageId(lang_str);
         const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
-        const lang_key: u32 = lang_id_cond;
         try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
         const spk_proj_host = self.cached_spk_proj_host;
         const prompt_audio_only = self.cached_prompt_audio_host.?;
         const ph_ptr = &(self.espeak orelse return error.LibraryNotFound);
 
-        // Prompt rows: [BOS] + (prompt_len - 1) * [PROMPT]
         var owned_rows: std.ArrayList(phonemizer.PhoneRow) = .empty;
         defer owned_rows.deinit(gpa);
         var row_src_end: std.ArrayList(u32) = .empty;
@@ -809,26 +847,23 @@ pub const Voxtream3Tts = struct {
         var last_src_end: u32 = 0;
         var total_text_bytes: usize = 0;
 
-        // Wait for the initial word chunk(s) before starting GPU prefill.
         while (owned_rows.items.len == prompt_len and !feed_finished) {
             if (cancel_flag.load(.acquire)) return error.Aborted;
-            const st = try feed.drain(gpa, &pending_chunks, true);
-            if (st.aborted or cancel_flag.load(.acquire)) return error.Aborted;
-            feed_finished = st.finished;
-            for (pending_chunks.items) |ch| {
-                defer feed.gpa.free(ch.text);
-                total_text_bytes += ch.text.len;
-                last_src_end = @max(last_src_end, ch.src_end);
-                const text_rows = try self.manifest.vocab.encodeText(gpa, ph_ptr, lang_str, ch.text);
-                defer gpa.free(text_rows);
-                const avail = max_phone_seq - 1 - owned_rows.items.len;
-                const keep = @min(text_rows.len, avail);
-                try owned_rows.appendSlice(gpa, text_rows[0..keep]);
-                for (0..keep) |_| try row_src_end.append(gpa, ch.src_end);
-            }
-            pending_chunks.clearRetainingCapacity();
+            feed_finished = try self.drainFeedChunks(
+                gpa,
+                ph_ptr,
+                lang_str,
+                feed,
+                &pending_chunks,
+                &owned_rows,
+                &row_src_end,
+                &total_text_bytes,
+                &last_src_end,
+                true,
+                cancel_flag,
+            );
         }
-        if (owned_rows.items.len == prompt_len) return; // empty text stream
+        if (owned_rows.items.len == prompt_len) return;
 
         if (feed_finished and !eos_appended) {
             try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
@@ -839,7 +874,6 @@ pub const Voxtream3Tts = struct {
         const can_cache_prefix = (prompt_len > 31);
         const prefix_len: u32 = if (can_cache_prefix) prompt_len - 31 else 0;
 
-        // Preallocated full phoneme embedding table `[2][max_phone_seq][d_model]` (4 MiB).
         const phone_emb_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, max_phone_seq) * d_model);
         defer gpa.free(phone_emb_host);
         const phone_in_scratch = try gpa.alloc(f32, @as(usize, 2) * @as(usize, max_phone_seq) * d_model);
@@ -847,75 +881,14 @@ pub const Voxtream3Tts = struct {
         const phone_out_scratch = try gpa.alloc(f32, @as(usize, 2) * @as(usize, max_phone_seq) * d_model);
         defer gpa.free(phone_out_scratch);
 
-        var phone_runs: u32 = 0;
-        var encoded_len: u32 = 0;
-
-        // Helper namespace to refresh `phone_emb_host` for `owned_rows.items`.
-        const phone_refresher = struct {
-            fn refresh(
-                ts: *Voxtream3Tts,
-                work: WorkLayout,
-                chost: []const u8,
-                rows_slice: []const phonemizer.PhoneRow,
-                p_len: u32,
-                pref_len: u32,
-                can_pref: bool,
-                v_key: usize,
-                l_key: u32,
-                in_buf: []f32,
-                out_buf: []f32,
-                emb_full: []f32,
-                runs_out: *u32,
-            ) cuda.Error!u32 {
-                const total_l: u32 = @intCast(rows_slice.len);
-                const p_hit = can_pref and
-                    ts.cached_prompt_voice_ptr == v_key and
-                    ts.cached_prompt_lang_id == l_key and
-                    ts.cached_prefix_len == pref_len and
-                    ts.gpu_phone_prefix_k != null and ts.gpu_phone_prefix_v != null;
-                const p_start: u32 = if (p_hit) pref_len else 0;
-                const p_run: u32 = total_l - p_start;
-                const in_slice = in_buf[0 .. @as(usize, 2) * @as(usize, p_run) * d_model];
-                @memset(in_slice, 0.0);
-
-                for (0..2) |b| {
-                    const lid: u32 = if (b == 0) l_key else 0;
-                    for (0..p_run) |ti| {
-                        const t = p_start + ti;
-                        const dst = in_slice[(b * p_run + ti) * d_model ..][0..d_model];
-                        const row = if (b == 0 or t < p_len) rows_slice[t] else phonemizer.PhoneRow{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
-                        addBf16Row(dst, chost, ts.cpu_host_refs.phone_emb, row[0], d_model);
-                        for (0..6) |attr_idx| {
-                            const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
-                            addBf16Row(dst, chost, ts.cpu_host_refs.phone_attr_emb, attr_tok, d_model);
-                        }
-                        addBf16Row(dst, chost, ts.cpu_host_refs.lang_emb, lid, d_model);
-                    }
-                }
-                const out_slice = out_buf[0 .. @as(usize, 2) * @as(usize, p_run) * d_model];
-                try ts.runPhoneFormer(
-                    work,
-                    in_slice,
-                    total_l,
-                    p_start,
-                    if (can_pref and !p_hit) pref_len else 0,
-                    out_slice,
-                );
-                for (0..2) |b| {
-                    const dst = emb_full[(b * max_phone_seq + p_start) * d_model ..][0 .. p_run * d_model];
-                    const src = out_slice[(b * p_run) * d_model ..][0 .. p_run * d_model];
-                    @memcpy(dst, src);
-                }
-                runs_out.* += 1;
-                return total_l;
-            }
-        };
-
-        encoded_len = try phone_refresher.refresh(
-            self,
+        var phone_runs: u32 = 1;
+        var encoded_len: u32 = @intCast(owned_rows.items.len);
+        _ = try self.refreshPhoneEmbeddings(
             wl,
             cpu_host,
             owned_rows.items,
+            null,
+            encoded_len,
             prompt_len,
             prefix_len,
             can_cache_prefix,
@@ -924,11 +897,10 @@ pub const Voxtream3Tts = struct {
             phone_in_scratch,
             phone_out_scratch,
             phone_emb_host,
-            &phone_runs,
+            max_phone_seq,
         );
         const t_after_phone = std.Io.Clock.awake.now(self.io).nanoseconds;
 
-        // Prepare prompt tail input for `temp_former` step 0.
         const prefix_hit = can_cache_prefix and
             self.cached_prompt_lang_id == lang_key and
             self.cached_prefix_len == prefix_len and
@@ -938,23 +910,11 @@ pub const Voxtream3Tts = struct {
 
         const temp_in_prefill = try gpa.alloc(f32, @as(usize, 2) * @as(usize, prefill_len) * d_model);
         defer gpa.free(temp_in_prefill);
-        for (0..2) |b| {
-            for (0..prefill_len) |ti| {
-                const t = prefill_start + ti;
-                const dst = temp_in_prefill[(b * prefill_len + ti) * d_model ..][0..d_model];
-                const pe = phone_emb_host[(b * max_phone_seq + t) * d_model ..][0..d_model];
-                const au = prompt_audio_only[(b * prompt_len + t) * d_model ..][0..d_model];
-                for (0..d_model) |d| dst[d] = pe[d] + pe[d] + au[d];
-            }
-        }
+        buildTempPrefillInput(temp_in_prefill, phone_emb_host, max_phone_seq, prompt_audio_only, prompt_len, prefill_start, prefill_len);
 
-        if (prefix_hit) {
-            try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len, self.stream);
-        }
+        if (prefix_hit) try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len, self.stream);
         try self.mimi.resetStreaming();
-
-        const state_counter = &self.state_counter;
-        state_counter.clearRetainingCapacity();
+        self.state_counter.clearRetainingCapacity();
 
         var last_h_host: [2 * d_model]f32 = undefined;
         var c0_logits_host: [2 * sem_head_rows]f32 = undefined;
@@ -966,30 +926,19 @@ pub const Voxtream3Tts = struct {
         var emitted_frames: u32 = 0;
         defer {
             const t_end = std.Io.Clock.awake.now(self.io).nanoseconds;
-            const ns_to_ms = struct {
-                fn f(a: i96, b: i96) f64 {
-                    return if (b > a) @as(f64, @floatFromInt(b - a)) / 1_000_000.0 else 0.0;
-                }
-            }.f;
-            const ttfa_ms = if (t_first_audio) |tfa| ns_to_ms(t_start, tfa) else ns_to_ms(t_start, t_end);
-            const ensure_ms = ns_to_ms(t_start, t_after_ensure);
-            const phone_ms = ns_to_ms(t_after_ensure, t_after_phone);
-            const prefill_ms = ns_to_ms(t_after_phone, t_after_prefill);
-            const decode_ms = if (t_first_audio) |tfa| ns_to_ms(t_after_prefill, tfa) else 0.0;
-            const total_ms = ns_to_ms(t_start, t_end);
             std.debug.print(
                 "[tts-stream] ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phone0={d:.1}ms prefill={d:.1}ms[{s}] first_frames={d:.1}ms) phone_runs={d} frames={d} total={d:.1}ms bytes={d}\n",
                 .{
-                    ttfa_ms,
-                    ensure_ms,
+                    if (t_first_audio) |tfa| nsToMs(t_start, tfa) else nsToMs(t_start, t_end),
+                    nsToMs(t_start, t_after_ensure),
                     if (was_on_gpu) "warm" else "cold",
-                    phone_ms,
-                    prefill_ms,
+                    nsToMs(t_after_ensure, t_after_phone),
+                    nsToMs(t_after_phone, t_after_prefill),
                     if (prefix_hit) "hit" else "miss",
-                    decode_ms,
+                    if (t_first_audio) |tfa| nsToMs(t_after_prefill, tfa) else 0.0,
                     phone_runs,
                     emitted_frames,
-                    total_ms,
+                    nsToMs(t_start, t_end),
                     total_text_bytes,
                 },
             );
@@ -1000,9 +949,11 @@ pub const Voxtream3Tts = struct {
         const rng = prng.random();
 
         var kv_pos: u32 = 0;
-        var phone_emb_max_idx: u32 = prompt_len - 1;
-        var phone_idx_pair: [2]u32 = .{ prompt_len - 1, prompt_len - 1 };
-        var eos_idx: u32 = max_steps;
+        var cursor: PhoneCursor = .{
+            .max_idx = prompt_len - 1,
+            .pair = .{ prompt_len - 1, prompt_len - 1 },
+            .eos_idx = max_steps,
+        };
         var prev_sem_code: u32 = 0;
         var speech_onset_idx: ?u32 = null;
         var last_frame_tokens: [4]u32 = .{ 0, 0, 0, 0 };
@@ -1013,42 +964,34 @@ pub const Voxtream3Tts = struct {
         while (step < max_steps) : (step += 1) {
             if (cancel_flag.load(.acquire)) return error.Aborted;
 
-            // Pull any newly arrived LLM words and lazily refresh `phone_former` when needed.
             if (step > 0 and !eos_appended) {
-                // Only block waiting for more words when the pointer is within 2 phonemes of
-                // the encoded tail so step 1 emits frame 0 immediately on 1-2 short words (`#80`).
-                const need_wait = (phone_emb_max_idx + 2 >= encoded_len) and (owned_rows.items.len == encoded_len);
-                const st = try feed.drain(gpa, &pending_chunks, need_wait);
-                if (st.aborted or cancel_flag.load(.acquire)) return error.Aborted;
-                feed_finished = st.finished;
-                for (pending_chunks.items) |ch| {
-                    defer feed.gpa.free(ch.text);
-                    total_text_bytes += ch.text.len;
-                    last_src_end = @max(last_src_end, ch.src_end);
-                    const text_rows = try self.manifest.vocab.encodeText(gpa, ph_ptr, lang_str, ch.text);
-                    defer gpa.free(text_rows);
-                    const avail = max_phone_seq - 1 - owned_rows.items.len;
-                    const keep = @min(text_rows.len, avail);
-                    try owned_rows.appendSlice(gpa, text_rows[0..keep]);
-                    for (0..keep) |_| try row_src_end.append(gpa, ch.src_end);
-                }
-                pending_chunks.clearRetainingCapacity();
-
+                const need_wait = (cursor.max_idx + 2 >= encoded_len) and (owned_rows.items.len == encoded_len);
+                feed_finished = try self.drainFeedChunks(
+                    gpa,
+                    ph_ptr,
+                    lang_str,
+                    feed,
+                    &pending_chunks,
+                    &owned_rows,
+                    &row_src_end,
+                    &total_text_bytes,
+                    &last_src_end,
+                    need_wait,
+                    cancel_flag,
+                );
                 if ((feed_finished or owned_rows.items.len + 1 >= max_phone_seq) and !eos_appended) {
                     try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
                     try row_src_end.append(gpa, last_src_end);
                     eos_appended = true;
                 }
-
-                // Lazily refresh `phone_former` only on final EOS or when the audio pointer
-                // approaches the end of currently encoded phonemes (8-phoneme lookahead margin).
-                const has_new = (owned_rows.items.len > encoded_len);
-                if (has_new and (eos_appended or phone_emb_max_idx + 8 >= encoded_len)) {
-                    encoded_len = try phone_refresher.refresh(
-                        self,
+                if (owned_rows.items.len > encoded_len and (eos_appended or cursor.max_idx + 8 >= encoded_len)) {
+                    encoded_len = @intCast(owned_rows.items.len);
+                    _ = try self.refreshPhoneEmbeddings(
                         wl,
                         cpu_host,
                         owned_rows.items,
+                        null,
+                        encoded_len,
                         prompt_len,
                         prefix_len,
                         can_cache_prefix,
@@ -1057,113 +1000,49 @@ pub const Voxtream3Tts = struct {
                         phone_in_scratch,
                         phone_out_scratch,
                         phone_emb_host,
-                        &phone_runs,
+                        max_phone_seq,
                     );
+                    phone_runs += 1;
                 }
             }
 
             const p_bias: f32 = if (step >= 625) 1.0 else 0.0;
             if (step == 0) {
                 try self.runTempFormer(wl, temp_in_prefill, prefill_len, prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
-                if (can_cache_prefix and !prefix_hit) {
-                    try self.savePrefixKv(wl, prefix_len, lang_key);
-                }
+                if (can_cache_prefix and !prefix_hit) try self.savePrefixKv(wl, prefix_len, lang_key);
                 t_after_prefill = std.Io.Clock.awake.now(self.io).nanoseconds;
                 kv_pos = prompt_len;
             } else {
-                @memset(&step_in_host, 0.0);
-                for (0..2) |b| {
-                    const dst = step_in_host[b * d_model ..][0..d_model];
-                    const p0 = phone_emb_host[(b * max_phone_seq + phone_idx_pair[0]) * d_model ..][0..d_model];
-                    const p1 = phone_emb_host[(b * max_phone_seq + phone_idx_pair[1]) * d_model ..][0..d_model];
-                    for (0..d_model) |d| dst[d] = p0[d] + p1[d] + last_latent_input[d];
-                    for (0..num_embedded_codebooks) |cb| {
-                        const tok = last_frame_tokens[cb];
-                        addBf16Row(dst, cpu_host, self.cpu_host_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
-                    }
-                }
+                self.buildDecodeStepInput(cpu_host, phone_emb_host, max_phone_seq, cursor.pair, &last_latent_input, &last_frame_tokens, &step_in_host);
                 if (kv_pos >= max_audio_seq) break;
                 try self.runTempFormer(wl, &step_in_host, 1, kv_pos, prompt_len, p_bias, &last_h_host, &c0_logits_host);
                 kv_pos += 1;
             }
 
-            const sem_sample = sampleSemanticToken(&c0_logits_host, opts, if (rate_state) |*rs| rs else null, rng);
-            const c0 = sem_sample.c0;
-            const pred_shift = sem_sample.pred_shift;
-            if (rate_state) |*rs| rs.record(pred_shift);
-
-            var last_h_spk: [2 * d_model]f32 = last_h_host;
-            for (0..d_model) |d| last_h_spk[d] += spk_proj_host[d];
-
-            var ar_tokens: [3]u32 = undefined;
-            var acoustic_latent: [mog_latent_dim]f32 = undefined;
-            try self.runDepAndMog(
+            const frame = try self.runPostTempStep(
                 wl,
                 cpu_host,
-                &last_h_spk,
-                c0,
+                &spk_proj_host,
+                &last_h_host,
+                &c0_logits_host,
                 opts,
-                &ar_tokens,
+                if (rate_state) |*rs| rs else null,
+                rng,
                 &last_latent_input,
-                &acoustic_latent,
+                &last_frame_tokens,
             );
-            last_frame_tokens = .{ c0, ar_tokens[0], ar_tokens[1], ar_tokens[2] };
 
             if (step >= audio_delay_frames) {
-                try self.mimi.decodeFrame(
-                    &self.mimi_fns,
-                    prev_sem_code,
-                    &acoustic_latent,
-                    self.mimi_latent_scale,
-                    &pcm_buf,
-                    null,
-                );
-                if (speech_onset_idx == null and frameHasSpeech(&pcm_buf)) {
-                    speech_onset_idx = step;
-                }
+                try self.mimi.decodeFrame(&self.mimi_fns, prev_sem_code, &frame.acoustic_latent, self.mimi_latent_scale, &pcm_buf, null);
+                if (speech_onset_idx == null and frameHasSpeech(&pcm_buf)) speech_onset_idx = step;
                 if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
                 emitted_frames += 1;
-                const spoken_end = row_src_end.items[@min(phone_emb_max_idx, row_src_end.items.len - 1)];
-                sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate, spoken_end) catch |err| switch (err) {
-                    error.Aborted => return error.Aborted,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.Aborted,
-                };
+                const spoken_end = row_src_end.items[@min(cursor.max_idx, row_src_end.items.len - 1)];
+                try emitAlignedPcm(sink, &pcm_buf, spoken_end);
             }
-            prev_sem_code = c0;
+            prev_sem_code = frame.c0;
 
-            const eos_reached = (eos_appended and eos_idx <= step);
-            if (!eos_reached) {
-                const max_phone_idx: u32 = encoded_len - 1;
-                const phone_seq_len: u32 = encoded_len - 1;
-                const rule = phoneme_index_map[pred_shift];
-                var start: u32 = phone_emb_max_idx + rule.shift;
-                var key: u64 = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                if (state_counter.get(key)) |repeats| {
-                    const hold: u32 = 4;
-                    const spoken_ok = if (speech_onset_idx) |onset| (step >= onset + hold) else false;
-                    if (eos_appended and start + 1 >= phone_seq_len and repeats >= hold and spoken_ok) {
-                        start += 1;
-                        key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                    } else if (repeats > 25) {
-                        start += 1;
-                        key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                    }
-                }
-                if (eos_appended and start >= phone_seq_len) {
-                    const clamped = @min(start, max_phone_idx);
-                    phone_idx_pair = .{ clamped, clamped };
-                    eos_idx = step;
-                } else {
-                    const idx0 = @min(start, max_phone_idx);
-                    const idx1 = if (rule.count >= 2) @min(start + 1, max_phone_idx) else idx0;
-                    phone_idx_pair = .{ idx0, idx1 };
-                }
-                phone_emb_max_idx = phone_idx_pair[1];
-                const gop = try state_counter.getOrPut(self.gpa, key);
-                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
-            }
-            if (eos_reached) break;
+            if (try cursor.advance(self.gpa, &self.state_counter, step, frame.pred_shift, encoded_len, eos_appended, speech_onset_idx)) break;
         }
     }
 
@@ -1255,14 +1134,7 @@ pub const Voxtream3Tts = struct {
             const prompt_audio_only = self.cached_prompt_audio_host.?;
             const temp_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, prompt_len) * d_model);
             defer gpa.free(temp_in);
-            for (0..2) |b| {
-                for (0..prompt_len) |t| {
-                    const dst = temp_in[(b * prompt_len + t) * d_model ..][0..d_model];
-                    const pe = phone_emb[(b * phone_total_len + t) * d_model ..][0..d_model];
-                    const au = prompt_audio_only[(b * prompt_len + t) * d_model ..][0..d_model];
-                    for (0..d_model) |d| dst[d] = pe[d] + pe[d] + au[d];
-                }
-            }
+            buildTempPrefillInput(temp_in, phone_emb, phone_total_len, prompt_audio_only, prompt_len, 0, prompt_len);
             var dummy_h: [2 * d_model]f32 = undefined;
             var dummy_logits: [2 * sem_head_rows]f32 = undefined;
             try self.runTempFormer(wl, temp_in, prompt_len, 0, prompt_len, 0.0, &dummy_h, &dummy_logits);
@@ -1321,7 +1193,6 @@ pub const Voxtream3Tts = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.cuda_ctx) |c| try c.setCurrent();
-
         if (cancel_flag.load(.acquire)) return error.Aborted;
 
         const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -1331,9 +1202,7 @@ pub const Voxtream3Tts = struct {
         const t_after_ensure = std.Io.Clock.awake.now(self.io).nanoseconds;
         defer {
             if (!self.keep_warm_in_vram) self.evictFromGpu();
-            if (self.residency_hook) |hook| {
-                hook.releaseFn(hook.ctx, self.keep_warm_in_vram);
-            }
+            if (self.residency_hook) |hook| hook.releaseFn(hook.ctx, self.keep_warm_in_vram);
         }
 
         const wl = WorkLayout.init(self.gpu_work.?);
@@ -1341,7 +1210,6 @@ pub const Voxtream3Tts = struct {
         const prompt_len: u32 = prompt.num_frames + 1;
         if (prompt_len >= 512) return error.SequenceTooLong;
 
-        // 1. Build factored phoneme token rows `[2][phone_total_len][7]` (cond + uncond).
         var owned_rows: std.ArrayList(phonemizer.PhoneRow) = .empty;
         defer owned_rows.deinit(gpa);
 
@@ -1353,93 +1221,51 @@ pub const Voxtream3Tts = struct {
                 }
                 break :blk l;
             }
-            // Prompt rows: [BOS] + (prompt_len - 1) * [PROMPT]
             try owned_rows.append(gpa, .{ phonemizer.root_bos, 0, 0, 0, 0, 0, 0 });
-            for (1..prompt_len) |_| {
-                try owned_rows.append(gpa, .{ phonemizer.root_prompt, 0, 0, 0, 0, 0, 0 });
-            }
+            for (1..prompt_len) |_| try owned_rows.append(gpa, .{ phonemizer.root_prompt, 0, 0, 0, 0, 0, 0 });
             const ph_ptr = &(self.espeak orelse return error.LibraryNotFound);
-            const lang = req.language orelse "fr";
-            const text_rows = try self.manifest.vocab.encodeText(gpa, ph_ptr, lang, req.input);
+            const text_rows = try self.manifest.vocab.encodeText(gpa, ph_ptr, req.language orelse "fr", req.input);
             defer gpa.free(text_rows);
-            const max_text = max_phone_seq - prompt_len - 1;
-            const keep = @min(text_rows.len, max_text);
+            const keep = @min(text_rows.len, max_phone_seq - prompt_len - 1);
             try owned_rows.appendSlice(gpa, text_rows[0..keep]);
             try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
             break :blk @intCast(owned_rows.items.len);
         };
         const t_after_phonemize = std.Io.Clock.awake.now(self.io).nanoseconds;
-        const phone_seq_len: u32 = phone_total_len - 1;
-        const max_phone_idx: u32 = phone_total_len - 1;
 
-        // 2. Reuse or rebuild cached voice audio-input embeddings & speaker projection FIRST
-        // so voice changes invalidate KV prefix caches BEFORE `runPhoneFormer` saves new ones.
-        const lang_id_cond: u32 = self.manifest.languageId(req.language orelse "fr");
+        const lang_key: u32 = self.manifest.languageId(req.language orelse "fr");
         const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
-        const lang_key: u32 = lang_id_cond;
         try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
         const spk_proj_host = self.cached_spk_proj_host;
         const prompt_audio_only = self.cached_prompt_audio_host.?;
 
-        // 3. Embed phoneme rows + language embedding on CPU and run 6L `phone_former` on GPU.
         const can_cache_prefix = (opts.override_phone_tokens == null) and (prompt_len > 31);
         const prefix_len: u32 = if (can_cache_prefix) prompt_len - 31 else 0;
-        const phone_prefix_hit = can_cache_prefix and
-            self.cached_prompt_voice_ptr == voice_key and
-            self.cached_prompt_lang_id == lang_key and
-            self.cached_prefix_len == prefix_len and
-            self.gpu_phone_prefix_k != null and self.gpu_phone_prefix_v != null;
-        const phone_start: u32 = if (phone_prefix_hit) prefix_len else 0;
-        const phone_run_len: u32 = phone_total_len - phone_start;
+        const phone_buf_elems: usize = @as(usize, 2) * @as(usize, phone_total_len) * d_model;
+        const phone_in_scratch = try gpa.alloc(f32, phone_buf_elems);
+        defer gpa.free(phone_in_scratch);
+        const phone_out_scratch = try gpa.alloc(f32, phone_buf_elems);
+        defer gpa.free(phone_out_scratch);
+        const phone_emb_host = try gpa.alloc(f32, phone_buf_elems);
+        defer gpa.free(phone_emb_host);
 
-        const phone_in_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_run_len) * d_model);
-        defer gpa.free(phone_in_host);
-        @memset(phone_in_host, 0.0);
-
-        for (0..2) |b| {
-            const lang_id: u32 = if (b == 0) lang_id_cond else 0;
-            for (0..phone_run_len) |ti| {
-                const t = phone_start + ti;
-                const dst = phone_in_host[(b * phone_run_len + ti) * d_model ..][0..d_model];
-                var row: phonemizer.PhoneRow = undefined;
-                if (opts.override_phone_tokens) |ov| {
-                    const base = (b * phone_total_len + t) * phonemizer.num_streams;
-                    for (0..phonemizer.num_streams) |s| row[s] = @intCast(ov[base + s]);
-                } else {
-                    if (b == 0 or t < prompt_len) {
-                        row = owned_rows.items[t];
-                    } else {
-                        row = .{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
-                    }
-                }
-                addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_emb, row[0], d_model);
-                for (0..6) |attr_idx| {
-                    const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
-                    addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_attr_emb, attr_tok, d_model);
-                }
-                addBf16Row(dst, cpu_host, self.cpu_host_refs.lang_emb, lang_id, d_model);
-            }
-        }
-
-        const phone_emb_tail = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_run_len) * d_model);
-        defer gpa.free(phone_emb_tail);
-        try self.runPhoneFormer(
+        const phone_prefix_hit = try self.refreshPhoneEmbeddings(
             wl,
-            phone_in_host,
+            cpu_host,
+            owned_rows.items,
+            opts.override_phone_tokens,
             phone_total_len,
-            phone_start,
-            if (can_cache_prefix and !phone_prefix_hit) prefix_len else 0,
-            phone_emb_tail,
+            prompt_len,
+            prefix_len,
+            can_cache_prefix,
+            voice_key,
+            lang_key,
+            phone_in_scratch,
+            phone_out_scratch,
+            phone_emb_host,
+            phone_total_len,
         );
         const t_after_phone = std.Io.Clock.awake.now(self.io).nanoseconds;
-
-        const phone_emb_host = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
-        defer gpa.free(phone_emb_host);
-        for (0..2) |b| {
-            const dst = phone_emb_host[(b * phone_total_len + phone_start) * d_model ..][0 .. phone_run_len * d_model];
-            const src = phone_emb_tail[(b * phone_run_len) * d_model ..][0 .. phone_run_len * d_model];
-            @memcpy(dst, src);
-        }
 
         if (opts.trace) |tr| {
             if (tr.phone_emb) |dst| {
@@ -1448,7 +1274,6 @@ pub const Voxtream3Tts = struct {
             }
         }
 
-        // 4. Assemble prompt input (either full `prompt_len` on miss or only tail `31` frames on exact KV prefix hit!).
         const prefix_hit = can_cache_prefix and
             self.cached_prompt_lang_id == lang_key and
             self.cached_prefix_len == prefix_len and
@@ -1458,15 +1283,7 @@ pub const Voxtream3Tts = struct {
 
         const temp_in_prefill = try gpa.alloc(f32, @as(usize, 2) * @as(usize, prefill_len) * d_model);
         defer gpa.free(temp_in_prefill);
-        for (0..2) |b| {
-            for (0..prefill_len) |ti| {
-                const t = prefill_start + ti;
-                const dst = temp_in_prefill[(b * prefill_len + ti) * d_model ..][0..d_model];
-                const pe = phone_emb_host[(b * phone_total_len + t) * d_model ..][0..d_model];
-                const au = prompt_audio_only[(b * prompt_len + t) * d_model ..][0..d_model];
-                for (0..d_model) |d| dst[d] = pe[d] + pe[d] + au[d];
-            }
-        }
+        buildTempPrefillInput(temp_in_prefill, phone_emb_host, phone_total_len, prompt_audio_only, prompt_len, prefill_start, prefill_len);
 
         const retry_budget: u32 = if (!opts.greedy and opts.trace == null) opts.start_retry_frames else 0;
         const total_attempts: u32 = if (retry_budget > 0 and opts.start_retry_attempts > 1) opts.start_retry_attempts else 1;
@@ -1475,15 +1292,11 @@ pub const Voxtream3Tts = struct {
 
         var opening_buf: std.ArrayList([mimi_mod.frame_samples]f32) = .empty;
         defer opening_buf.deinit(gpa);
-        const state_counter = &self.state_counter;
-        state_counter.clearRetainingCapacity();
-
         var last_h_host: [2 * d_model]f32 = undefined;
         var c0_logits_host: [2 * sem_head_rows]f32 = undefined;
         var step_in_host: [2 * d_model]f32 = undefined;
         var pcm_buf: [mimi_mod.frame_samples]f32 = undefined;
 
-        // Per-request latency breakdown metrics (`#78`).
         var t_after_prefill: i96 = t_after_phone;
         var t_first_audio: ?i96 = null;
         var first_audio_silent_frames: usize = 0;
@@ -1491,34 +1304,22 @@ pub const Voxtream3Tts = struct {
         var final_attempts: u32 = 0;
         defer if (opts.trace == null) {
             const t_end = std.Io.Clock.awake.now(self.io).nanoseconds;
-            const ns_to_ms = struct {
-                fn f(a: i96, b: i96) f64 {
-                    return if (b > a) @as(f64, @floatFromInt(b - a)) / 1_000_000.0 else 0.0;
-                }
-            }.f;
-            const ttfa_ms = if (t_first_audio) |tfa| ns_to_ms(t_start, tfa) else ns_to_ms(t_start, t_end);
-            const ensure_ms = ns_to_ms(t_start, t_after_ensure);
-            const phonemize_ms = ns_to_ms(t_after_ensure, t_after_phonemize);
-            const phone_ms = ns_to_ms(t_after_phonemize, t_after_phone);
-            const prefill_ms = ns_to_ms(t_after_phone, t_after_prefill);
-            const decode_to_audio_ms = if (t_first_audio) |tfa| ns_to_ms(t_after_prefill, tfa) else 0.0;
-            const total_ms = ns_to_ms(t_start, t_end);
             std.debug.print(
                 "[tts] ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phonemize={d:.1}ms phone={d:.1}ms[{s}] prefill={d:.1}ms[{s}] first_frames={d:.1}ms) opening_silent={d} attempts={d} frames={d} total={d:.1}ms bytes={d}\n",
                 .{
-                    ttfa_ms,
-                    ensure_ms,
+                    if (t_first_audio) |tfa| nsToMs(t_start, tfa) else nsToMs(t_start, t_end),
+                    nsToMs(t_start, t_after_ensure),
                     if (was_on_gpu) "warm" else "cold",
-                    phonemize_ms,
-                    phone_ms,
+                    nsToMs(t_after_ensure, t_after_phonemize),
+                    nsToMs(t_after_phonemize, t_after_phone),
                     if (phone_prefix_hit) "hit" else "miss",
-                    prefill_ms,
+                    nsToMs(t_after_phone, t_after_prefill),
                     if (prefix_hit) "hit" else "miss",
-                    decode_to_audio_ms,
+                    if (t_first_audio) |tfa| nsToMs(t_after_prefill, tfa) else 0.0,
                     first_audio_silent_frames,
                     final_attempts,
                     emitted_frames,
-                    total_ms,
+                    nsToMs(t_start, t_end),
                     req.input.len,
                 },
             );
@@ -1530,25 +1331,22 @@ pub const Voxtream3Tts = struct {
             const is_last_attempt = (attempt + 1 == total_attempts);
             const active_retry_budget: u32 = if (retry_budget > 0 and !is_last_attempt) retry_budget else 0;
 
-            // On retry attempts, restore cached prefix KV (now populated from attempt 0!).
             const cur_prefix_hit = prefix_hit or (attempt > 0 and can_cache_prefix and self.gpu_prefix_k != null and self.gpu_prefix_v != null);
-            if (cur_prefix_hit) {
-                try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len, self.stream);
-            }
+            if (cur_prefix_hit) try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len, self.stream);
 
-            // Reset Mimi streaming state and per-draw autoregressive state.
             try self.mimi.resetStreaming();
             opening_buf.clearRetainingCapacity();
-            state_counter.clearRetainingCapacity();
+            self.state_counter.clearRetainingCapacity();
 
-            const draw_seed: u64 = opts.seed +% @as(u64, attempt) *% 1_000_003;
-            var prng = std.Random.DefaultPrng.init(draw_seed);
+            var prng = std.Random.DefaultPrng.init(opts.seed +% @as(u64, attempt) *% 1_000_003);
             const rng = prng.random();
 
             var kv_pos: u32 = 0;
-            var phone_emb_max_idx: u32 = prompt_len - 1;
-            var phone_idx_pair: [2]u32 = .{ prompt_len - 1, prompt_len - 1 };
-            var eos_idx: u32 = max_steps;
+            var cursor: PhoneCursor = .{
+                .max_idx = prompt_len - 1,
+                .pair = .{ prompt_len - 1, prompt_len - 1 },
+                .eos_idx = max_steps,
+            };
             var prev_sem_code: u32 = 0;
             var speech_onset_idx: ?u32 = null;
             var started_stream = (retry_budget == 0);
@@ -1561,16 +1359,13 @@ pub const Voxtream3Tts = struct {
             while (step < max_steps) : (step += 1) {
                 if (cancel_flag.load(.acquire)) return error.Aborted;
 
-                // Prompt attention bias applies after 50 s (`625` frames) per `generator.json`.
                 const p_bias: f32 = if (step >= 625) 1.0 else 0.0;
-
                 if (step == 0) {
                     const run_prefill_start: u32 = if (cur_prefix_hit) prefix_len else prefill_start;
                     const run_prefill_len: u32 = prompt_len - run_prefill_start;
                     if (run_prefill_start == prefill_start) {
                         try self.runTempFormer(wl, temp_in_prefill, prefill_len, prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
                     } else {
-                        // Retry after cold attempt 0: slice tail `prompt_len - prefix_len` from `temp_in_prefill`.
                         const retry_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, run_prefill_len) * d_model);
                         defer gpa.free(retry_in);
                         for (0..2) |b| {
@@ -1580,76 +1375,47 @@ pub const Voxtream3Tts = struct {
                         }
                         try self.runTempFormer(wl, retry_in, run_prefill_len, run_prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
                     }
-                    if (can_cache_prefix and !cur_prefix_hit) {
-                        try self.savePrefixKv(wl, prefix_len, lang_key);
-                    }
+                    if (can_cache_prefix and !cur_prefix_hit) try self.savePrefixKv(wl, prefix_len, lang_key);
                     if (attempt == 0) t_after_prefill = std.Io.Clock.awake.now(self.io).nanoseconds;
                     kv_pos = prompt_len;
                 } else {
-                    // Assemble single decode input frame `[2, d_model]`.
-                    @memset(&step_in_host, 0.0);
-                    for (0..2) |b| {
-                        const dst = step_in_host[b * d_model ..][0..d_model];
-                        const p0 = phone_emb_host[(b * phone_total_len + phone_idx_pair[0]) * d_model ..][0..d_model];
-                        const p1 = phone_emb_host[(b * phone_total_len + phone_idx_pair[1]) * d_model ..][0..d_model];
-                        for (0..d_model) |d| dst[d] = p0[d] + p1[d] + last_latent_input[d];
-                        for (0..num_embedded_codebooks) |cb| {
-                            const tok = last_frame_tokens[cb];
-                            addBf16Row(dst, cpu_host, self.cpu_host_refs.audio_emb, @as(u32, @intCast(cb)) * audio_vocab_size + tok, d_model);
-                        }
-                    }
-                    // Compact KV cache if nearing `max_audio_seq` (keep prompt + recent tail).
+                    self.buildDecodeStepInput(cpu_host, phone_emb_host, phone_total_len, cursor.pair, &last_latent_input, &last_frame_tokens, &step_in_host);
                     if (kv_pos >= max_audio_seq) break;
                     try self.runTempFormer(wl, &step_in_host, 1, kv_pos, prompt_len, p_bias, &last_h_host, &c0_logits_host);
                     kv_pos += 1;
                 }
 
-                // Sample semantic token `c0` + phoneme shift state `pred_shift`.
-                const sem_sample = sampleSemanticToken(&c0_logits_host, opts, if (rate_state) |*rs| rs else null, rng);
-                const c0 = sem_sample.c0;
-                const pred_shift = sem_sample.pred_shift;
-                if (rate_state) |*rs| rs.record(pred_shift);
-
-                // Add speaker projection to `last_h` -> `last_h_spk`.
-                var last_h_spk: [2 * d_model]f32 = last_h_host;
-                for (0..d_model) |d| last_h_spk[d] += spk_proj_host[d];
-
-                // Run 2L `dep_former` (3 AR acoustic codebooks) + 3L `mog_head` (remaining 28 codebooks latent).
-                var ar_tokens: [3]u32 = undefined;
-                var acoustic_latent: [mog_latent_dim]f32 = undefined;
-                try self.runDepAndMog(
+                const frame = try self.runPostTempStep(
                     wl,
                     cpu_host,
-                    &last_h_spk,
-                    c0,
+                    &spk_proj_host,
+                    &last_h_host,
+                    &c0_logits_host,
                     opts,
-                    &ar_tokens,
+                    if (rate_state) |*rs| rs else null,
+                    rng,
                     &last_latent_input,
-                    &acoustic_latent,
+                    &last_frame_tokens,
                 );
 
-                last_frame_tokens = .{ c0, ar_tokens[0], ar_tokens[1], ar_tokens[2] };
-
-                // Capture optional step trace entry.
                 var trace_slot: ?*StepTrace = null;
                 if (opts.trace) |tr| {
                     if (tr.steps_written < tr.steps.len) {
                         const slot = &tr.steps[tr.steps_written];
                         slot.step = step;
-                        slot.pred_shift = pred_shift;
-                        slot.c0 = c0;
-                        slot.ar = ar_tokens;
+                        slot.pred_shift = frame.pred_shift;
+                        slot.c0 = frame.c0;
+                        slot.ar = frame.ar_tokens;
                         slot.temp_h = last_h_host;
                         slot.c0_logits = c0_logits_host;
                         slot.latent_input = last_latent_input;
-                        slot.acoustic_latent = acoustic_latent;
+                        slot.acoustic_latent = frame.acoustic_latent;
                         slot.has_mimi = false;
                         trace_slot = slot;
                         tr.steps_written += 1;
                     }
                 }
 
-                // Decode Mimi frame (respecting `audio_delay_frames = 1`).
                 if (step >= audio_delay_frames) {
                     var m_trace: mimi_mod.FrameTrace = .{};
                     if (trace_slot) |slot| {
@@ -1660,7 +1426,7 @@ pub const Voxtream3Tts = struct {
                     try self.mimi.decodeFrame(
                         &self.mimi_fns,
                         prev_sem_code,
-                        &acoustic_latent,
+                        &frame.acoustic_latent,
                         self.mimi_latent_scale,
                         &pcm_buf,
                         if (trace_slot != null) &m_trace else null,
@@ -1670,17 +1436,11 @@ pub const Voxtream3Tts = struct {
                         slot.mimi_pcm = pcm_buf;
                     }
                     const has_speech = frameHasSpeech(&pcm_buf);
-                    if (speech_onset_idx == null and has_speech) {
-                        speech_onset_idx = step;
-                    }
+                    if (speech_onset_idx == null and has_speech) speech_onset_idx = step;
                     if (started_stream) {
                         if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
                         emitted_frames += 1;
-                        sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate) catch |err| switch (err) {
-                            error.Aborted => return error.Aborted,
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => return error.Aborted,
-                        };
+                        try emitPcm(sink, &pcm_buf);
                     } else if (has_speech) {
                         started_stream = true;
                         first_audio_silent_frames = opening_buf.items.len;
@@ -1688,19 +1448,11 @@ pub const Voxtream3Tts = struct {
                         const keep_start = if (opening_buf.items.len > lead_in_keep) opening_buf.items.len - lead_in_keep else 0;
                         for (opening_buf.items[keep_start..]) |*held| {
                             emitted_frames += 1;
-                            sink.onChunk(sink.ctx, held, output_sample_rate) catch |err| switch (err) {
-                                error.Aborted => return error.Aborted,
-                                error.OutOfMemory => return error.OutOfMemory,
-                                else => return error.Aborted,
-                            };
+                            try emitPcm(sink, held);
                         }
                         opening_buf.clearRetainingCapacity();
                         emitted_frames += 1;
-                        sink.onChunk(sink.ctx, &pcm_buf, output_sample_rate) catch |err| switch (err) {
-                            error.Aborted => return error.Aborted,
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => return error.Aborted,
-                        };
+                        try emitPcm(sink, &pcm_buf);
                     } else if (active_retry_budget > 0 and opening_buf.items.len >= active_retry_budget) {
                         draw_failed_silent = true;
                         break;
@@ -1708,38 +1460,9 @@ pub const Voxtream3Tts = struct {
                         try opening_buf.append(gpa, pcm_buf);
                     }
                 }
-                prev_sem_code = c0;
+                prev_sem_code = frame.c0;
 
-                const eos_reached = (eos_idx <= step);
-                if (!eos_reached) {
-                    const rule = phoneme_index_map[pred_shift];
-                    var start: u32 = phone_emb_max_idx + rule.shift;
-                    var key: u64 = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                    if (state_counter.get(key)) |repeats| {
-                        const hold: u32 = 4; // final_phone_hold_frames
-                        const spoken_ok = if (speech_onset_idx) |onset| (step >= onset + hold) else false;
-                        if (start + 1 >= phone_seq_len and repeats >= hold and spoken_ok) {
-                            start += 1;
-                            key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                        } else if (repeats > 25) {
-                            start += 1;
-                            key = (@as(u64, start) << 32) | @as(u64, start + rule.count);
-                        }
-                    }
-                    if (start >= phone_seq_len) {
-                        const clamped = @min(start, max_phone_idx);
-                        phone_idx_pair = .{ clamped, clamped };
-                        eos_idx = step;
-                    } else {
-                        const idx0 = @min(start, max_phone_idx);
-                        const idx1 = if (rule.count >= 2) @min(start + 1, max_phone_idx) else idx0;
-                        phone_idx_pair = .{ idx0, idx1 };
-                    }
-                    phone_emb_max_idx = phone_idx_pair[1];
-                    const gop = try state_counter.getOrPut(self.gpa, key);
-                    gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
-                }
-                if (eos_reached) break;
+                if (try cursor.advance(self.gpa, &self.state_counter, step, frame.pred_shift, phone_total_len, true, speech_onset_idx)) break;
             }
 
             if (started_stream) return;
@@ -1748,11 +1471,7 @@ pub const Voxtream3Tts = struct {
                 if (t_first_audio == null) t_first_audio = std.Io.Clock.awake.now(self.io).nanoseconds;
                 for (opening_buf.items) |*held| {
                     emitted_frames += 1;
-                    sink.onChunk(sink.ctx, held, output_sample_rate) catch |err| switch (err) {
-                        error.Aborted => return error.Aborted,
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => return error.Aborted,
-                    };
+                    try emitPcm(sink, held);
                 }
                 return;
             }
@@ -2449,964 +2168,3 @@ pub const Voxtream3Tts = struct {
         if (st) |s| try s.synchronize();
     }
 };
-
-fn restorePrefixKv(wl: WorkLayout, pk: DevicePtr, pv: DevicePtr, prefix_len: u32, stream: ?cuda.Stream) cuda.Error!void {
-    const slice_bytes: u64 = @as(u64, prefix_len) * 256 * @sizeOf(f32);
-    const dst_layer_stride: u64 = 2 * @as(u64, max_audio_seq) * 256 * @sizeOf(f32);
-    const dst_batch_stride: u64 = @as(u64, max_audio_seq) * 256 * @sizeOf(f32);
-    for (0..12) |li| {
-        for (0..2) |b| {
-            const dst_off = @as(u64, li) * dst_layer_stride + @as(u64, b) * dst_batch_stride;
-            const src_off = (@as(u64, li) * 2 + @as(u64, b)) * slice_bytes;
-            try cuda.memory.copyDtoDAsync(wl.temp_k_cache + dst_off, pk + src_off, slice_bytes, stream);
-            try cuda.memory.copyDtoDAsync(wl.temp_v_cache + dst_off, pv + src_off, slice_bytes, stream);
-        }
-    }
-}
-
-// ============================================================================
-// Sampling, Prompt Token Indexing, and BF16 Lookup Helpers
-// ============================================================================
-
-const SemanticSample = struct {
-    c0: u32,
-    pred_shift: u32,
-};
-
-/// Sliding-window (`2.0 s` = 25 frames) duration-state guidance matching VoXtream3's
-/// `speaking_rate.json` and `voxtream/utils/generator/runtime.py`.
-const SpeakingRateState = struct {
-    const window_frames: usize = 25;
-    const TableEntry = struct {
-        rate: f32,
-        target: [num_phone_states]f32,
-        weight: f32,
-        cfg_gamma: f32,
-    };
-    const table = [_]TableEntry{
-        .{ .rate = 2.0, .target = .{ 52, 15, 1, 2, 1, 3 }, .weight = 2.0, .cfg_gamma = 1.25 },
-        .{ .rate = 3.0, .target = .{ 29, 24, 2, 3, 1, 1 }, .weight = 2.0, .cfg_gamma = 1.50 },
-        .{ .rate = 4.0, .target = .{ 40, 59, 5, 12, 1, 2 }, .weight = 2.0, .cfg_gamma = 2.00 },
-        .{ .rate = 5.0, .target = .{ 27, 69, 6, 30, 2, 7 }, .weight = 2.0, .cfg_gamma = 2.50 },
-        .{ .rate = 6.0, .target = .{ 24, 83, 6, 41, 1, 15 }, .weight = 2.0, .cfg_gamma = 3.00 },
-    };
-
-    target_log_p: [num_phone_states]f32,
-    weight: f32,
-    cfg_gamma: f32,
-    cur_cnt: [num_phone_states]u32 = .{ 1, 1, 1, 1, 1, 1 },
-    history: [window_frames]u32 = @splat(0),
-    hist_len: usize = 0,
-    hist_head: usize = 0,
-
-    fn init(raw_rate: f32) SpeakingRateState {
-        const rate = std.math.clamp(raw_rate, table[0].rate, table[table.len - 1].rate);
-        var lo: usize = 0;
-        var hi: usize = table.len - 1;
-        for (1..table.len) |idx| {
-            if (table[idx].rate >= rate) {
-                lo = idx - 1;
-                hi = idx;
-                break;
-            }
-        }
-        const a = table[lo];
-        const b = table[hi];
-        const span = b.rate - a.rate;
-        const alpha: f32 = if (span > 0.0) (rate - a.rate) / span else 0.0;
-
-        var sum_a: f32 = 0.0;
-        var sum_b: f32 = 0.0;
-        for (0..num_phone_states) |s| {
-            sum_a += a.target[s];
-            sum_b += b.target[s];
-        }
-        const target_total = sum_a + alpha * (sum_b - sum_a);
-        var target_cnt: [num_phone_states]f32 = undefined;
-        var norm_sum: f32 = 0.0;
-        for (0..num_phone_states) |s| {
-            const p = (a.target[s] / sum_a) + alpha * ((b.target[s] / sum_b) - (a.target[s] / sum_a));
-            target_cnt[s] = @max(1.0, @round(target_total * p));
-            norm_sum += target_cnt[s];
-        }
-        var log_p: [num_phone_states]f32 = undefined;
-        for (0..num_phone_states) |s| {
-            log_p[s] = @log(target_cnt[s] / norm_sum);
-        }
-        return .{
-            .target_log_p = log_p,
-            .weight = a.weight + alpha * (b.weight - a.weight),
-            .cfg_gamma = a.cfg_gamma + alpha * (b.cfg_gamma - a.cfg_gamma),
-        };
-    }
-
-    fn applyBias(self: *const SpeakingRateState, state_lse: *[num_phone_states]f32) void {
-        var cur_sum: f32 = 0.0;
-        for (self.cur_cnt) |c| cur_sum += @floatFromInt(c);
-        const inv_sum = 1.0 / @max(cur_sum, 1.0);
-        for (0..num_phone_states) |s| {
-            const cur_p = @max(@as(f32, @floatFromInt(self.cur_cnt[s])) * inv_sum, 1.0e-6);
-            state_lse[s] += self.weight * (self.target_log_p[s] - @log(cur_p));
-        }
-    }
-
-    fn record(self: *SpeakingRateState, pred_shift: u32) void {
-        const s: usize = @min(pred_shift, num_phone_states - 1);
-        self.cur_cnt[s] += 1;
-        if (self.hist_len < window_frames) {
-            self.history[self.hist_len] = @intCast(s);
-            self.hist_len += 1;
-        } else {
-            const dropped = self.history[self.hist_head];
-            if (self.cur_cnt[dropped] > 1) self.cur_cnt[dropped] -= 1;
-            self.history[self.hist_head] = @intCast(s);
-            self.hist_head = (self.hist_head + 1) % window_frames;
-        }
-    }
-};
-
-fn sampleSemanticToken(
-    logits: *const [2 * sem_head_rows]f32,
-    opts: SynthesizeOptions,
-    rate_state: ?*const SpeakingRateState,
-    rng: std.Random,
-) SemanticSample {
-    const cond = logits[0..sem_head_rows];
-    const uncond = logits[sem_head_rows .. 2 * sem_head_rows];
-
-    // Shift state logits = logsumexp over `audio_vocab_size` on `cond` (un-CFG'd, per `utils/model.py`).
-    var state_lse: [num_phone_states]f32 = undefined;
-    for (0..num_phone_states) |s| {
-        const row = cond[s * audio_vocab_size ..][0..audio_vocab_size];
-        var m: f32 = -1.0e30;
-        for (row) |v| m = @max(m, v);
-        var sum: f32 = 0.0;
-        for (row) |v| sum += @exp(v - m);
-        state_lse[s] = m + @log(sum);
-    }
-    if (rate_state) |rs| rs.applyBias(&state_lse);
-
-    const pred_shift: u32 = blk: {
-        if (opts.greedy) {
-            var best: u32 = 0;
-            for (1..num_phone_states) |s| {
-                if (state_lse[s] > state_lse[best]) best = @intCast(s);
-            }
-            break :blk best;
-        }
-        // Softmax(state_lse / temperature) + top-p sampling
-        const inv_t = 1.0 / @max(opts.temperature, 1.0e-4);
-        var m: f32 = -1.0e30;
-        for (state_lse) |v| m = @max(m, v * inv_t);
-        var probs: [num_phone_states]f32 = undefined;
-        var sum: f32 = 0.0;
-        for (0..num_phone_states) |s| {
-            probs[s] = @exp(state_lse[s] * inv_t - m);
-            sum += probs[s];
-        }
-        for (&probs) |*p| p.* /= sum;
-        break :blk sampleTopP(&probs, opts.top_p, rng);
-    };
-
-    // Semantic token from CFG'd logits of selected `pred_shift`.
-    const cfg_gamma: f32 = if (rate_state) |rs| rs.cfg_gamma else opts.cfg_gamma;
-    const base = @as(usize, pred_shift) * audio_vocab_size;
-    var cfg_row: [audio_vocab_size]f32 = undefined;
-    for (0..audio_vocab_size) |k| {
-        cfg_row[k] = cond[base + k] * cfg_gamma + (1.0 - cfg_gamma) * uncond[base + k];
-    }
-
-    const c0: u32 = blk: {
-        if (opts.greedy) {
-            var best: u32 = 0;
-            for (1..audio_vocab_size) |k| {
-                if (cfg_row[k] > cfg_row[best]) best = @intCast(k);
-            }
-            break :blk best;
-        }
-        const inv_t = 1.0 / @max(opts.temperature, 1.0e-4);
-        var m: f32 = -1.0e30;
-        for (cfg_row) |v| m = @max(m, v * inv_t);
-        var probs: [audio_vocab_size]f32 = undefined;
-        var sum: f32 = 0.0;
-        for (0..audio_vocab_size) |k| {
-            probs[k] = @exp(cfg_row[k] * inv_t - m);
-            sum += probs[k];
-        }
-        for (&probs) |*p| p.* /= sum;
-        break :blk sampleTopK(&probs, opts.top_k, rng);
-    };
-
-    return .{ .c0 = c0, .pred_shift = pred_shift };
-}
-
-fn sampleTopP(probs: []const f32, top_p: f32, rng: std.Random) u32 {
-    const Entry = struct { idx: u32, p: f32 };
-    var entries: [num_phone_states]Entry = undefined;
-    for (probs, 0..) |p, i| entries[i] = .{ .idx = @intCast(i), .p = p };
-    std.mem.sort(Entry, &entries, {}, struct {
-        fn gt(_: void, a: Entry, b: Entry) bool {
-            return a.p > b.p;
-        }
-    }.gt);
-
-    var cum: f32 = 0.0;
-    var kept: usize = 0;
-    for (entries) |e| {
-        cum += e.p;
-        kept += 1;
-        if (cum >= top_p) break;
-    }
-    var r = rng.float(f32) * cum;
-    for (entries[0..kept]) |e| {
-        if (r <= e.p) return e.idx;
-        r -= e.p;
-    }
-    return entries[0].idx;
-}
-
-fn sampleTopK(probs: []const f32, top_k: u32, rng: std.Random) u32 {
-    const k_cap: usize = @min(@as(usize, @max(top_k, 1)), 64);
-    const Entry = struct { idx: u32, p: f32 };
-    var top: [64]Entry = undefined;
-    var n: usize = 0;
-
-    for (probs, 0..) |p, idx| {
-        if (n < k_cap) {
-            top[n] = .{ .idx = @intCast(idx), .p = p };
-            n += 1;
-        } else {
-            var min_i: usize = 0;
-            for (1..k_cap) |j| {
-                if (top[j].p < top[min_i].p) min_i = j;
-            }
-            if (p > top[min_i].p) {
-                top[min_i] = .{ .idx = @intCast(idx), .p = p };
-            }
-        }
-    }
-    var sum: f32 = 0.0;
-    for (top[0..n]) |e| sum += e.p;
-    var r = rng.float(f32) * sum;
-    for (top[0..n]) |e| {
-        if (r <= e.p) return e.idx;
-        r -= e.p;
-    }
-    return top[0].idx;
-}
-
-fn delayedPromptToken(prompt: *const phonemizer.VoicePrompt, batch: usize, cb: usize, t: usize) u16 {
-    const raw_tok: u16 = blk: {
-        if (cb == 0) {
-            if (t == 0) break :blk audio_pad_token;
-            break :blk prompt.audio_tokens[t - 1];
-        }
-        if (t < audio_delay_frames + 1) break :blk audio_pad_token;
-        break :blk prompt.audio_tokens[cb * prompt.num_frames + (t - audio_delay_frames - 1)];
-    };
-    if (batch == 1 and raw_tok != audio_pad_token) return audio_unk_token;
-    return raw_tok;
-}
-
-fn frameHasSpeech(pcm: []const f32) bool {
-    var sum_sq: f64 = 0.0;
-    for (pcm) |s| sum_sq += @as(f64, s) * @as(f64, s);
-    const power = sum_sq / @as(f64, @floatFromInt(pcm.len));
-    return 10.0 * std.math.log10(power + 1.0e-12) > -50.0;
-}
-
-fn addBf16Row(dst: []f32, blob: []const u8, table_off: u64, row_idx: u32, cols: u32) void {
-    const start: usize = @intCast(table_off + @as(u64, row_idx) * @as(u64, cols) * 2);
-    for (0..cols) |c| {
-        const bits: u16 = std.mem.readInt(u16, blob[start + c * 2 ..][0..2], .little);
-        const val: f32 = @bitCast(@as(u32, bits) << 16);
-        dst[c] += val;
-    }
-}
-
-fn computeMogCodebook0Norm(gpa: Allocator, io: std.Io, cpu_sf: *const SafetensorsFile) Error!f64 {
-    const info = try cpu_sf.get("mog_codebooks");
-    const cb0_bytes: usize = mimi_vocab_size * mog_latent_dim * 2;
-    if (info.dtype != .bf16 or info.byte_len < cb0_bytes) return error.InvalidConfig;
-    const raw = try gpa.alloc(u8, cb0_bytes);
-    defer gpa.free(raw);
-    const file = std.Io.Dir.cwd().openFile(io, cpu_sf.path, .{ .mode = .read_only }) catch return error.ReadFailed;
-    defer file.close(io);
-    const n = file.readPositionalAll(io, raw, cpu_sf.data_offset + info.offset) catch return error.ReadFailed;
-    if (n != cb0_bytes) return error.ReadFailed;
-    var norm_sq: f64 = 0.0;
-    for (0..mimi_vocab_size * mog_latent_dim) |i| {
-        const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-        const v: f32 = @bitCast(@as(u32, bits) << 16);
-        norm_sq += @as(f64, v) * @as(f64, v);
-    }
-    return @sqrt(norm_sq);
-}
-
-fn uploadPinned(hb: cuda.memory.HostBuffer, stream: ?cuda.Stream) cuda.Error!DevicePtr {
-    const dev = try cuda.memory.alloc(hb.len);
-    errdefer cuda.memory.free(dev) catch |err| std.log.warn("voxtream3 uploadPinned errdefer free failed: {t}", .{err});
-    try cuda.memory.copyHtoDAsync(dev, hb, stream);
-    return dev;
-}
-
-// ============================================================================
-// Checkpoint Tensor Offset Resolution
-// ============================================================================
-
-fn fmtBuf(buf: *[128]u8, comptime fmt: []const u8, args: anytype) Error![]const u8 {
-    return std.mem.print(buf, fmt, args) catch return error.InvalidConfig;
-}
-
-fn allocSfRaw(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
-    const info = try sf.get(name);
-    const off = align256(cursor.*);
-    cursor.* = off + info.byte_len;
-    return off;
-}
-
-fn allocSfQ80(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
-    const info = try sf.get(name);
-    if (info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidConfig;
-    const n_cols = info.shape[0];
-    const k_dim = info.shape[1];
-    const row_bytes = k_dim + (k_dim / 32) * 2;
-    const off = align256(cursor.*);
-    cursor.* = off + n_cols * row_bytes;
-    return off;
-}
-
-fn resolveCpuHostRefs(sf: *const SafetensorsFile) Error!CpuHostRefs {
-    var cur: u64 = 0;
-    const r: CpuHostRefs = .{
-        .phone_emb = try allocSfRaw(&cur, sf, "phone_embeddings.weight"),
-        .phone_attr_emb = try allocSfRaw(&cur, sf, "phone_attr_embeddings.weight"),
-        .lang_emb = try allocSfRaw(&cur, sf, "lang_embeddings.weight"),
-        .audio_emb = try allocSfRaw(&cur, sf, "audio_embeddings.weight"),
-        .mog_codebooks = try allocSfRaw(&cur, sf, "mog_codebooks"),
-        .mog_input_special = try allocSfRaw(&cur, sf, "mog_input_special.weight"),
-        .total_bytes = align256(cur),
-    };
-    return r;
-}
-
-fn resolveCpuRefs(sf: *const SafetensorsFile) Error!CpuWeightsRef {
-    var cur: u64 = 0;
-    var r: CpuWeightsRef = undefined;
-    var nbuf: [128]u8 = undefined;
-    for (0..6) |li| {
-        r.phone_layers[li] = .{
-            .attn_norm = try allocSfRaw(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.sa_norm.scale", .{li})),
-            .attn_q = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.q_proj.weight", .{li})),
-            .attn_k = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.k_proj.weight", .{li})),
-            .attn_v = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.v_proj.weight", .{li})),
-            .attn_o = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.output_proj.weight", .{li})),
-            .ffn_norm = try allocSfRaw(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp_norm.scale", .{li})),
-            .ffn_gate = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w1.weight", .{li})),
-            .ffn_down = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w2.weight", .{li})),
-            .ffn_up = try allocSfQ80(&cur, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w3.weight", .{li})),
-        };
-    }
-    r.phone_norm = try allocSfRaw(&cur, sf, "phone_former.norm.scale");
-    r.spk_emb_proj = try allocSfRaw(&cur, sf, "spk_emb_proj.weight");
-    r.mog_ar_head = try allocSfRaw(&cur, sf, "mog_ar_head");
-    r.mog_input_proj_w = try allocSfRaw(&cur, sf, "mog_input_proj.weight");
-    r.mog_input_proj_b = try allocSfRaw(&cur, sf, "mog_input_proj.bias");
-    r.mog_prefix_proj = try allocSfRaw(&cur, sf, "mog_prefix_proj.weight");
-    r.mog_temp_proj = try allocSfRaw(&cur, sf, "mog_temp_proj.weight");
-    r.mog_step_emb = try allocSfRaw(&cur, sf, "mog_step_embedding");
-    r.mog_proj_logits = try allocSfRaw(&cur, sf, "mog_head.proj_logits.weight");
-    r.mog_proj_mu_res = try allocSfRaw(&cur, sf, "mog_head.proj_mu_res.weight");
-    r.mog_proj_log_std = try allocSfRaw(&cur, sf, "mog_head.proj_log_std.weight");
-    r.mog_proj_mus_q8 = try allocSfRaw(&cur, sf, "mog_head.proj_mus_q8");
-    r.mog_proj_mus_scale = try allocSfRaw(&cur, sf, "mog_head.proj_mus_q8_scale");
-    r.mog_low_mat_q8 = try allocSfRaw(&cur, sf, "mog_head.low_mat_q8");
-    r.mog_low_mat_scale = try allocSfRaw(&cur, sf, "mog_head.low_mat_q8_scale");
-    r.total_bytes = align256(cur);
-    return r;
-}
-
-fn copySfRaw(raw: []const u8, sf: *const SafetensorsFile, name: []const u8, dst: []u8, dst_off: u64) Error!void {
-    const info = try sf.get(name);
-    const src = raw[@intCast(info.offset)..][0..@intCast(info.byte_len)];
-    const off: usize = @intCast(dst_off);
-    @memcpy(dst[off .. off + src.len], src);
-}
-
-fn packSfBf16ToQ80(raw: []const u8, sf: *const SafetensorsFile, name: []const u8, dst: []u8, dst_off: u64) Error!void {
-    const info = try sf.get(name);
-    if (info.dtype != .bf16 or info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidConfig;
-    const n_cols: usize = @intCast(info.shape[0]);
-    const k_dim: usize = @intCast(info.shape[1]);
-    const n_blocks: usize = k_dim / 32;
-    const dst_row_bytes: usize = k_dim + n_blocks * 2;
-    const src = raw[@intCast(info.offset)..][0..@intCast(info.byte_len)];
-    const base: usize = @intCast(dst_off);
-
-    for (0..n_cols) |r| {
-        const srow = src[r * k_dim * 2 ..][0 .. k_dim * 2];
-        const drow = dst[base + r * dst_row_bytes ..][0..dst_row_bytes];
-        for (0..n_blocks) |blk| {
-            var vals: [32]f32 = undefined;
-            var amax: f32 = 0.0;
-            for (0..32) |j| {
-                const bits = std.mem.readInt(u16, srow[(blk * 32 + j) * 2 ..][0..2], .little);
-                const fv: f32 = @bitCast(@as(u32, bits) << 16);
-                vals[j] = fv;
-                amax = @max(amax, @abs(fv));
-            }
-            const scale_f16: f16 = @floatCast(amax / 127.0);
-            const eff_scale: f32 = @floatCast(scale_f16);
-            const inv: f32 = if (eff_scale > 0.0) 1.0 / eff_scale else 0.0;
-            for (0..32) |j| {
-                const clamped: i32 = @intFromFloat(std.math.clamp(@round(vals[j] * inv), -127.0, 127.0));
-                drow[blk * 32 + j] = @bitCast(@as(i8, @intCast(clamped)));
-            }
-            std.mem.writeInt(u16, drow[k_dim + blk * 2 ..][0..2], @bitCast(scale_f16), .little);
-        }
-    }
-}
-
-fn packCpuHostTables(raw: []const u8, sf: *const SafetensorsFile, refs: *const CpuHostRefs, dst: []u8) Error!void {
-    try copySfRaw(raw, sf, "phone_embeddings.weight", dst, refs.phone_emb);
-    try copySfRaw(raw, sf, "phone_attr_embeddings.weight", dst, refs.phone_attr_emb);
-    try copySfRaw(raw, sf, "lang_embeddings.weight", dst, refs.lang_emb);
-    try copySfRaw(raw, sf, "audio_embeddings.weight", dst, refs.audio_emb);
-    try copySfRaw(raw, sf, "mog_codebooks", dst, refs.mog_codebooks);
-    try copySfRaw(raw, sf, "mog_input_special.weight", dst, refs.mog_input_special);
-}
-
-fn packCpuGpuWeights(raw: []const u8, sf: *const SafetensorsFile, refs: *const CpuWeightsRef, dst: []u8) Error!void {
-    var nbuf: [128]u8 = undefined;
-    for (0..6) |li| {
-        const lr = refs.phone_layers[li];
-        try copySfRaw(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.sa_norm.scale", .{li}), dst, lr.attn_norm);
-        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.q_proj.weight", .{li}), dst, lr.attn_q);
-        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.k_proj.weight", .{li}), dst, lr.attn_k);
-        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.v_proj.weight", .{li}), dst, lr.attn_v);
-        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.attn.output_proj.weight", .{li}), dst, lr.attn_o);
-        try copySfRaw(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp_norm.scale", .{li}), dst, lr.ffn_norm);
-        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w1.weight", .{li}), dst, lr.ffn_gate);
-        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w2.weight", .{li}), dst, lr.ffn_down);
-        try packSfBf16ToQ80(raw, sf, try fmtBuf(&nbuf, "phone_former.layers.{d}.mlp.w3.weight", .{li}), dst, lr.ffn_up);
-    }
-    try copySfRaw(raw, sf, "phone_former.norm.scale", dst, refs.phone_norm);
-    try copySfRaw(raw, sf, "spk_emb_proj.weight", dst, refs.spk_emb_proj);
-    try copySfRaw(raw, sf, "mog_ar_head", dst, refs.mog_ar_head);
-    try copySfRaw(raw, sf, "mog_input_proj.weight", dst, refs.mog_input_proj_w);
-    try copySfRaw(raw, sf, "mog_input_proj.bias", dst, refs.mog_input_proj_b);
-    try copySfRaw(raw, sf, "mog_prefix_proj.weight", dst, refs.mog_prefix_proj);
-    try copySfRaw(raw, sf, "mog_temp_proj.weight", dst, refs.mog_temp_proj);
-    try copySfRaw(raw, sf, "mog_step_embedding", dst, refs.mog_step_emb);
-    try copySfRaw(raw, sf, "mog_head.proj_logits.weight", dst, refs.mog_proj_logits);
-    try copySfRaw(raw, sf, "mog_head.proj_mu_res.weight", dst, refs.mog_proj_mu_res);
-    try copySfRaw(raw, sf, "mog_head.proj_log_std.weight", dst, refs.mog_proj_log_std);
-    try copySfRaw(raw, sf, "mog_head.proj_mus_q8", dst, refs.mog_proj_mus_q8);
-    try copySfRaw(raw, sf, "mog_head.proj_mus_q8_scale", dst, refs.mog_proj_mus_scale);
-    try copySfRaw(raw, sf, "mog_head.low_mat_q8", dst, refs.mog_low_mat_q8);
-    try copySfRaw(raw, sf, "mog_head.low_mat_q8_scale", dst, refs.mog_low_mat_scale);
-}
-
-fn align256(v: u64) u64 {
-    return (v + 255) & ~@as(u64, 255);
-}
-
-fn allocPackedTensor(cursor: *u64, stack: *const gguf_mod.StackInfo, name: []const u8, as_q4_0: bool) Error!u64 {
-    const t = try stack.getTensor(name);
-    const off = align256(cursor.*);
-    const bytes: u64 = if (as_q4_0) blk: {
-        const k_dim = t.ne[0];
-        const n_cols = t.ne[1];
-        if ((k_dim % 32) != 0) return error.InvalidConfig;
-        break :blk n_cols * (k_dim / 2 + (k_dim / 32) * 2);
-    } else t.byte_len;
-    cursor.* = off + bytes;
-    return off;
-}
-
-fn resolveLlamaStack(
-    comptime n: usize,
-    cursor: *u64,
-    stack: *const gguf_mod.StackInfo,
-    linear_q4_0: bool,
-) Error![n]LlamaLayerRef {
-    var layers: [n]LlamaLayerRef = undefined;
-    var nbuf: [128]u8 = undefined;
-    for (0..n) |li| {
-        layers[li] = .{
-            .attn_norm = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_norm.weight", .{li}), false),
-            .attn_q = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_q.weight", .{li}), linear_q4_0),
-            .attn_k = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_k.weight", .{li}), linear_q4_0),
-            .attn_v = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_v.weight", .{li}), linear_q4_0),
-            .attn_o = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.attn_output.weight", .{li}), linear_q4_0),
-            .ffn_norm = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), false),
-            .ffn_gate = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), linear_q4_0),
-            .ffn_up = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), linear_q4_0),
-            .ffn_down = try allocPackedTensor(cursor, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), linear_q4_0),
-        };
-    }
-    return layers;
-}
-
-fn resolveTempRefs(stack: *const gguf_mod.StackInfo) Error!TempRefs {
-    var cur: u64 = 0;
-    const layers = try resolveLlamaStack(12, &cur, stack, temp_former_q4_0);
-    const output_norm = try allocPackedTensor(&cur, stack, "output_norm.weight", false);
-    const rope_freqs = try allocPackedTensor(&cur, stack, "rope_freqs.weight", false);
-    // Keep `sem_head` (`output.weight`) strictly in Q8_0 (never 4-bit!).
-    const sem_head = try allocPackedTensor(&cur, stack, "output.weight", false);
-    return .{
-        .layers = layers,
-        .output_norm = output_norm,
-        .rope_freqs = rope_freqs,
-        .sem_head = sem_head,
-        .total_bytes = align256(cur),
-    };
-}
-
-fn resolveDepRefs(stack: *const gguf_mod.StackInfo) Error!DepRefs {
-    var cur: u64 = 0;
-    const layers = try resolveLlamaStack(2, &cur, stack, false);
-    const output_norm = try allocPackedTensor(&cur, stack, "output_norm.weight", false);
-    const rope_freqs = try allocPackedTensor(&cur, stack, "rope_freqs.weight", false);
-    return .{
-        .layers = layers,
-        .output_norm = output_norm,
-        .rope_freqs = rope_freqs,
-        .total_bytes = align256(cur),
-    };
-}
-
-fn resolveMogRefs(stack: *const gguf_mod.StackInfo) Error!MogRefs {
-    var cur: u64 = 0;
-    var layers: [3]MogLayerRef = undefined;
-    var nbuf: [128]u8 = undefined;
-    for (0..3) |li| {
-        layers[li] = .{
-            .ffn_norm = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), false),
-            .ffn_gate = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), false),
-            .ffn_up = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), false),
-            .ffn_down = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), false),
-            .post_ffw_norm = try allocPackedTensor(&cur, stack, try fmtBuf(&nbuf, "blk.{d}.post_ffw_norm.weight", .{li}), false),
-        };
-    }
-    const output_norm = try allocPackedTensor(&cur, stack, "output_norm.weight", false);
-    return .{
-        .layers = layers,
-        .output_norm = output_norm,
-        .total_bytes = align256(cur),
-    };
-}
-
-/// Copies a raw GGUF tensor verbatim (norms, rope_freqs) or repacks a `Q8_0` matrix
-/// into aligned split-row `Q8_0` (or `Q4_0` when `as_q4_0 == true`).
-fn packGgufTensor(
-    raw: []const u8,
-    stack: *const gguf_mod.StackInfo,
-    name: []const u8,
-    dst: []u8,
-    dst_off: u64,
-    as_q4_0: bool,
-) Error!void {
-    const t = try stack.getTensor(name);
-    const src = raw[@intCast(t.offset)..][0..@intCast(t.byte_len)];
-    const off: usize = @intCast(dst_off);
-    if (t.format != .q8_0) {
-        @memcpy(dst[off .. off + src.len], src);
-        return;
-    }
-
-    const k_dim: usize = @intCast(t.ne[0]);
-    const n_cols: usize = @intCast(t.ne[1]);
-    const n_blocks: usize = k_dim / 32;
-    const src_row_bytes: usize = n_blocks * 34;
-
-    if (!as_q4_0) {
-        const dst_row_bytes: usize = k_dim + n_blocks * 2;
-        for (0..n_cols) |r| {
-            const srow = src[r * src_row_bytes ..][0..src_row_bytes];
-            const drow = dst[off + r * dst_row_bytes ..][0..dst_row_bytes];
-            for (0..n_blocks) |blk| {
-                const sb = srow[blk * 34 ..][0..34];
-                @memcpy(drow[blk * 32 ..][0..32], sb[2..34]);
-                @memcpy(drow[k_dim + blk * 2 ..][0..2], sb[0..2]);
-            }
-        }
-        return;
-    }
-
-    // Re-quantize GGML Q8_0 blocks -> aligned split-row Q4_0 (`u[j] = s[j] + 8 in 0..15`).
-    const q_bytes: usize = k_dim / 2;
-    const dst_row_bytes: usize = q_bytes + n_blocks * 2;
-    for (0..n_cols) |r| {
-        const srow = src[r * src_row_bytes ..][0..src_row_bytes];
-        const drow = dst[off + r * dst_row_bytes ..][0..dst_row_bytes];
-        for (0..n_blocks) |blk| {
-            const sb = srow[blk * 34 ..][0..34];
-            const d8: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, sb[0..2], .little))));
-            var vals: [32]f32 = undefined;
-            var max_abs: f32 = 0.0;
-            var v_max: f32 = 0.0;
-            for (0..32) |j| {
-                const q8: i8 = @bitCast(sb[2 + j]);
-                const fv = @as(f32, @floatFromInt(q8)) * d8;
-                vals[j] = fv;
-                const av = @abs(fv);
-                if (av > max_abs) {
-                    max_abs = av;
-                    v_max = fv;
-                }
-            }
-            const d4_f16: f16 = @floatCast(v_max / -8.0);
-            const d4_eff: f32 = @floatCast(d4_f16);
-            const inv: f32 = if (d4_eff != 0.0) 1.0 / d4_eff else 0.0;
-            var u: [32]u8 = undefined;
-            for (0..32) |j| {
-                const s_i32: i32 = @intFromFloat(std.math.clamp(@round(vals[j] * inv), -8.0, 7.0));
-                u[j] = @intCast(s_i32 + 8);
-            }
-            // Pack each 16-elem half into 8 bytes matching `ttsMatmulQ40Dp4a`:
-            // bytes 0..3 = u[0..3] | (u[4..7] << 4), bytes 4..7 = u[8..11] | (u[12..15] << 4).
-            const db = drow[blk * 16 ..][0..16];
-            for (0..4) |b| {
-                db[b] = u[b] | (u[b + 4] << 4);
-                db[4 + b] = u[8 + b] | (u[12 + b] << 4);
-                db[8 + b] = u[16 + b] | (u[20 + b] << 4);
-                db[12 + b] = u[24 + b] | (u[28 + b] << 4);
-            }
-            const d4_bits: u16 = @bitCast(d4_f16);
-            std.mem.writeInt(u16, drow[q_bytes + blk * 2 ..][0..2], d4_bits, .little);
-        }
-    }
-}
-
-fn packTempStack(gpa: Allocator, io: std.Io, stack: *const gguf_mod.StackInfo, refs: *const TempRefs, dst: []u8) Error!void {
-    const raw = try gpa.alloc(u8, @intCast(stack.weights_bytes));
-    defer gpa.free(raw);
-    try stack.readPayload(io, raw);
-
-    var nbuf: [128]u8 = undefined;
-    for (0..12) |li| {
-        const lr = refs.layers[li];
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_norm.weight", .{li}), dst, lr.attn_norm, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_q.weight", .{li}), dst, lr.attn_q, temp_former_q4_0);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_k.weight", .{li}), dst, lr.attn_k, temp_former_q4_0);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_v.weight", .{li}), dst, lr.attn_v, temp_former_q4_0);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_output.weight", .{li}), dst, lr.attn_o, temp_former_q4_0);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), dst, lr.ffn_norm, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), dst, lr.ffn_gate, temp_former_q4_0);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), dst, lr.ffn_up, temp_former_q4_0);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), dst, lr.ffn_down, temp_former_q4_0);
-    }
-    try packGgufTensor(raw, stack, "output_norm.weight", dst, refs.output_norm, false);
-    try packGgufTensor(raw, stack, "rope_freqs.weight", dst, refs.rope_freqs, false);
-    try packGgufTensor(raw, stack, "output.weight", dst, refs.sem_head, false);
-}
-
-fn packDepStack(gpa: Allocator, io: std.Io, stack: *const gguf_mod.StackInfo, refs: *const DepRefs, dst: []u8) Error!void {
-    const raw = try gpa.alloc(u8, @intCast(stack.weights_bytes));
-    defer gpa.free(raw);
-    try stack.readPayload(io, raw);
-
-    var nbuf: [128]u8 = undefined;
-    for (0..2) |li| {
-        const lr = refs.layers[li];
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_norm.weight", .{li}), dst, lr.attn_norm, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_q.weight", .{li}), dst, lr.attn_q, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_k.weight", .{li}), dst, lr.attn_k, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_v.weight", .{li}), dst, lr.attn_v, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.attn_output.weight", .{li}), dst, lr.attn_o, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), dst, lr.ffn_norm, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), dst, lr.ffn_gate, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), dst, lr.ffn_up, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), dst, lr.ffn_down, false);
-    }
-    try packGgufTensor(raw, stack, "output_norm.weight", dst, refs.output_norm, false);
-    try packGgufTensor(raw, stack, "rope_freqs.weight", dst, refs.rope_freqs, false);
-}
-
-fn packMogStack(gpa: Allocator, io: std.Io, stack: *const gguf_mod.StackInfo, refs: *const MogRefs, dst: []u8) Error!void {
-    const raw = try gpa.alloc(u8, @intCast(stack.weights_bytes));
-    defer gpa.free(raw);
-    try stack.readPayload(io, raw);
-
-    var nbuf: [128]u8 = undefined;
-    for (0..3) |li| {
-        const ml = refs.layers[li];
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_norm.weight", .{li}), dst, ml.ffn_norm, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_gate.weight", .{li}), dst, ml.ffn_gate, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_up.weight", .{li}), dst, ml.ffn_up, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.ffn_down.weight", .{li}), dst, ml.ffn_down, false);
-        try packGgufTensor(raw, stack, try fmtBuf(&nbuf, "blk.{d}.post_ffw_norm.weight", .{li}), dst, ml.post_ffw_norm, false);
-    }
-    try packGgufTensor(raw, stack, "output_norm.weight", dst, refs.output_norm, false);
-}
-
-// ============================================================================
-// CUDA Kernel Launch Wrappers
-// ============================================================================
-
-fn launchRmsNorm(
-    func: cuda.Function,
-    inp: DevicePtr,
-    w: DevicePtr,
-    out: DevicePtr,
-    rows: u32,
-    dim: u32,
-    eps: f32,
-    unit_offset: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    var a_i = inp;
-    var a_w = w;
-    var a_o = out;
-    var a_d = dim;
-    var a_e = eps;
-    var a_u = unit_offset;
-    var params = [_]?*anyopaque{ &a_i, &a_w, &a_o, &a_d, &a_e, &a_u };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 }, .stream = stream }, &params);
-}
-
-fn launchRope(
-    func: cuda.Function,
-    buf: DevicePtr,
-    rope_freqs: DevicePtr,
-    batch_size: u32,
-    seq_len: u32,
-    n_heads: u32,
-    head_dim: u32,
-    pos_start: u32,
-    rope_theta: f32,
-    use_freqs: u32,
-    pos_ptr: DevicePtr,
-    pos_flags: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    var a_b = buf;
-    var a_rf = rope_freqs;
-    var a_sl = seq_len;
-    var a_nh = n_heads;
-    var a_hd = head_dim;
-    var a_ps = pos_start;
-    var a_th = rope_theta;
-    var a_uf = use_freqs;
-    var a_pp = pos_ptr;
-    var a_pf = pos_flags;
-    var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf, &a_pp, &a_pf };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 }, .stream = stream }, &params);
-}
-
-fn launchCopyToKv(
-    func: cuda.Function,
-    src: DevicePtr,
-    cache: DevicePtr,
-    batch_size: u32,
-    seq_len: u32,
-    kv_dim: u32,
-    max_seq: u32,
-    pos_start: u32,
-    pos_ptr: DevicePtr,
-    use_dev_pos: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const total = batch_size * seq_len * kv_dim;
-    const grid = (total + 255) / 256;
-    var a_s = src;
-    var a_c = cache;
-    var a_b = batch_size;
-    var a_sl = seq_len;
-    var a_kd = kv_dim;
-    var a_ms = max_seq;
-    var a_ps = pos_start;
-    var a_pp = pos_ptr;
-    var a_dp = use_dev_pos;
-    var params = [_]?*anyopaque{ &a_s, &a_c, &a_b, &a_sl, &a_kd, &a_ms, &a_ps, &a_pp, &a_dp };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
-}
-
-fn launchGqa(
-    func: cuda.Function,
-    q: DevicePtr,
-    k_cache: DevicePtr,
-    v_cache: DevicePtr,
-    out: DevicePtr,
-    batch_size: u32,
-    q_len: u32,
-    kv_len: u32,
-    max_seq: u32,
-    q_pos_offset: u32,
-    look_ahead: u32,
-    window: u32,
-    prompt_len: u32,
-    prompt_bias: f32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    scale: f32,
-    params_ptr: DevicePtr,
-    dev_mode: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    var a_q = q;
-    var a_k = k_cache;
-    var a_v = v_cache;
-    var a_o = out;
-    var a_ql = q_len;
-    var a_kl = kv_len;
-    var a_ms = max_seq;
-    var a_qo = q_pos_offset;
-    var a_la = look_ahead;
-    var a_w = window;
-    var a_pl = prompt_len;
-    var a_pb = prompt_bias;
-    var a_nh = n_heads;
-    var a_nkv = n_kv_heads;
-    var a_hd = head_dim;
-    var a_sc = scale;
-    var a_pp = params_ptr;
-    var a_dm = dev_mode;
-    var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc, &a_pp, &a_dm };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 }, .stream = stream }, &params);
-}
-
-fn launchAddScale(
-    func: cuda.Function,
-    dst: DevicePtr,
-    src: DevicePtr,
-    scale: DevicePtr,
-    n_elems: u32,
-    stride: u32,
-    has_scale: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const grid = (n_elems + 255) / 256;
-    var a_d = dst;
-    var a_s = src;
-    var a_sc = scale;
-    var a_n = n_elems;
-    var a_st = stride;
-    var a_hs = has_scale;
-    var params = [_]?*anyopaque{ &a_d, &a_s, &a_sc, &a_n, &a_st, &a_hs };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
-}
-
-fn launchMatmulQ80(
-    func: cuda.Function,
-    x: DevicePtr,
-    w: DevicePtr,
-    bias: DevicePtr,
-    y: DevicePtr,
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-    has_bias: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    const gy = (m_rows + 7) / 8;
-    var a_x = x;
-    var a_w = w;
-    var a_b = bias;
-    var a_y = y;
-    var a_m = m_rows;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var a_hb = has_bias;
-    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
-}
-
-fn launchMatmulBf16(
-    func: cuda.Function,
-    x: DevicePtr,
-    w: DevicePtr,
-    bias: DevicePtr,
-    y: DevicePtr,
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-    has_bias: u32,
-    trans: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    const gy = (m_rows + 7) / 8;
-    var a_x = x;
-    var a_w = w;
-    var a_b = bias;
-    var a_y = y;
-    var a_m = m_rows;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var a_hb = has_bias;
-    var a_tr = trans;
-    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb, &a_tr };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
-}
-
-fn launchMatmulSplitQ8(
-    func: cuda.Function,
-    x: DevicePtr,
-    vals: DevicePtr,
-    scales: DevicePtr,
-    y: DevicePtr,
-    n_cols: u32,
-    k_dim: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    var a_x = x;
-    var a_v = vals;
-    var a_s = scales;
-    var a_y = y;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var params = [_]?*anyopaque{ &a_x, &a_v, &a_s, &a_y, &a_n, &a_k };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx }, .block = .{ .x = 128 }, .stream = stream }, &params);
-}
-
-fn launchGatedAct(
-    func: cuda.Function,
-    gate: DevicePtr,
-    up: DevicePtr,
-    out: DevicePtr,
-    n_elems: u32,
-    use_gelu: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const grid = (n_elems + 255) / 256;
-    var a_g = gate;
-    var a_u = up;
-    var a_o = out;
-    var a_n = n_elems;
-    var a_ug = use_gelu;
-    var params = [_]?*anyopaque{ &a_g, &a_u, &a_o, &a_n, &a_ug };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
-}
-
-test "SpeakingRateState interpolates VoXtream3 speaking_rate table and biases shift states" {
-    const slow = SpeakingRateState.init(2.0);
-    const mid = SpeakingRateState.init(4.0);
-    const fast = SpeakingRateState.init(6.0);
-    const interp = SpeakingRateState.init(4.5);
-
-    try std.testing.expectApproxEqAbs(@as(f32, 1.25), slow.cfg_gamma, 1.0e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 2.00), mid.cfg_gamma, 1.0e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 3.00), fast.cfg_gamma, 1.0e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 2.25), interp.cfg_gamma, 1.0e-5);
-
-    // Slow pace favors state 0 (hold) over state 5 (jump+2); fast pace shifts toward higher states.
-    var lse_slow: [num_phone_states]f32 = @splat(0.0);
-    var lse_fast: [num_phone_states]f32 = @splat(0.0);
-    slow.applyBias(&lse_slow);
-    fast.applyBias(&lse_fast);
-    try std.testing.expect(lse_slow[0] > lse_fast[0]);
-    try std.testing.expect(lse_fast[5] > lse_slow[5]);
-
-    // Sliding window caps history to 25 frames and keeps counts >= 1.
-    var st = SpeakingRateState.init(5.0);
-    for (0..30) |_| st.record(3);
-    try std.testing.expectEqual(@as(u32, 26), st.cur_cnt[3]);
-    for (0..30) |_| st.record(0);
-    try std.testing.expectEqual(@as(u32, 1), st.cur_cnt[3]);
-}

@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const prim = @import("prim");
 
 comptime {
     if (builtin.cpu.arch != .nvptx64) {
@@ -23,36 +24,14 @@ comptime {
     }
 }
 
-inline fn barSync() void {
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-}
-
-inline fn shflBflyF32(val: f32, mask: u32) f32 {
-    const bits: u32 = @bitCast(val);
-    const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-        : [out] "=r" (-> u32),
-        : [in] "r" (bits),
-          [mask] "r" (mask),
-    );
-    return @bitCast(other);
-}
-
-inline fn warpMax(val: f32) f32 {
-    var acc = val;
-    comptime var step: u32 = 1;
-    inline while (step < 32) : (step *= 2) {
-        acc = @max(acc, shflBflyF32(acc, step));
-    }
-    return acc;
-}
-
-inline fn fastExp(x: f32) f32 {
-    const log2e: f32 = 1.4426950408889634;
-    return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x * log2e),
-    );
-}
+const barSync = prim.barSync;
+const shflBflyF32 = prim.shflBflyF32;
+const warpMax = prim.warpMax;
+const fastExp = prim.fastExp;
+const f32ToBf16 = prim.f32ToBf16;
+const bf16ToF32 = prim.bf16ToF32;
+const f32x2ToBf16x2 = prim.f32x2ToBf16x2;
+const hmma16816Bf16Acc = prim.hmma16816Bf16Acc;
 
 inline fn quantI8Byte(val: f32, inv_scale: f32) u32 {
     const clamped = std.math.clamp(@round(val * inv_scale), -127.0, 127.0);
@@ -222,19 +201,6 @@ var convrot_smem_max: [8]f32 addrspace(.shared) = undefined;
 /// 48 registers — wait: 48 groups fits in 12 KiB of BF16/FP16 or 24 KiB?
 /// Actually 12288 * 2 B (BF16) = 24 KiB SMEM! Matches ComfyUI's exact BF16
 /// rounding of rotated activations (`rotquant.py` line 53: `y = (y * 0.0625).to(bf16)`)!
-inline fn f32ToBf16(x: f32) u16 {
-    var out: u16 = undefined;
-    asm volatile ("cvt.rn.bf16.f32 %[out], %[in];"
-        : [out] "=h" (out),
-        : [in] "f" (x),
-    );
-    return out;
-}
-
-inline fn bf16ToF32(x: u16) f32 {
-    return @bitCast(@as(u32, x) << 16);
-}
-
 var convrot_smem_rot: [convrot_max_k]u16 addrspace(.shared) = undefined; // 32 KiB (fits K <= 16384!)
 
 export fn convrot256QuantI8(
@@ -888,54 +854,6 @@ export fn flashAttnInt8Imma128(
 // 4. Generic 2D VAE Kernels (`Qwen-Image-2.1` RGBA WanVAE & `flux2-vae`)
 // ============================================================================
 
-inline fn f32x2ToBf16x2(lo: f32, hi: f32) u32 {
-    return asm volatile ("cvt.rn.bf16x2.f32 %[out], %[hi], %[lo];"
-        : [out] "=r" (-> u32),
-        : [hi] "f" (hi),
-          [lo] "f" (lo),
-    );
-}
-
-inline fn hmma16816Bf16Acc(acc: *[4]f32, a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32) void {
-    var d0 = acc[0];
-    var d1 = acc[1];
-    var d2 = acc[2];
-    var d3 = acc[3];
-    asm volatile ("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 " ++
-            "{%[d0], %[d1], %[d2], %[d3]}, " ++
-            "{%[a0], %[a1], %[a2], %[a3]}, " ++
-            "{%[b0], %[b1]}, " ++
-            "{%[c0], %[c1], %[c2], %[c3]};"
-        : [d0] "=f" (d0),
-          [d1] "=f" (d1),
-          [d2] "=f" (d2),
-          [d3] "=f" (d3),
-        : [a0] "r" (a0),
-          [a1] "r" (a1),
-          [a2] "r" (a2),
-          [a3] "r" (a3),
-          [b0] "r" (b0),
-          [b1] "r" (b1),
-          [c0] "f" (d0),
-          [c1] "f" (d1),
-          [c2] "f" (d2),
-          [c3] "f" (d3),
-    );
-    acc[0] = d0;
-    acc[1] = d1;
-    acc[2] = d2;
-    acc[3] = d3;
-}
-
-inline fn warpSumF32(val: f32) f32 {
-    var acc = val;
-    comptime var step: u32 = 1;
-    inline while (step < 32) : (step *= 2) {
-        acc += shflBflyF32(acc, step);
-    }
-    return acc;
-}
-
 var vae_norm_smem: [4]f32 addrspace(.shared) = undefined;
 
 /// Channel-wise `RMS_norm` (`F.normalize(x, dim=-1) * sqrt(C) * gamma`) + optional SiLU.
@@ -962,7 +880,7 @@ export fn vaeRmsNormSilu(
         const v = src[c];
         ss = @mulAdd(f32, v, v, ss);
     }
-    const wsum = warpSumF32(ss);
+    const wsum = prim.warpSum(ss);
     if (lane == 0) vae_norm_smem[warp] = wsum;
     barSync();
 
@@ -1274,7 +1192,7 @@ export fn vaeMidAttn1Head(
             const c = tid + @as(u32, @intCast(k)) * 256;
             if (c < d_dim) partial = @mulAdd(f32, q_reg[k], k_ptr[c], partial);
         }
-        const wsum = warpSumF32(partial);
+        const wsum = prim.warpSum(partial);
         if (lane == 0) vae_attn_smem[warp] = wsum;
         barSync();
 
@@ -1305,28 +1223,10 @@ export fn vaeMidAttn1Head(
 // 5. Generic DiT Kernels (`Qwen-Image-2.1`, `Ideogram 4.6`, `Qwen3-VL 8B`)
 // ============================================================================
 
-inline fn fastSilu(x: f32) f32 {
-    if (x >= 0.0) {
-        return x / (1.0 + fastExp(-x));
-    }
-    const ex = fastExp(x);
-    return (x * ex) / (1.0 + ex);
-}
-
-inline fn fastGeluTanh(x: f32) f32 {
-    const k0: f32 = 0.7978845608028654; // sqrt(2 / pi)
-    const u = k0 * (x + 0.044715 * x * x * x);
-    const au = @abs(u);
-    const e = if (au > 10.0) 0.0 else fastExp(-2.0 * au);
-    const t = (1.0 - e) / (1.0 + e);
-    const th = if (u >= 0.0) t else -t;
-    return 0.5 * x * (1.0 + th);
-}
-
 inline fn applyAct(v: f32, act: u32) f32 {
     return switch (act) {
-        1 => fastSilu(v),
-        2 => fastGeluTanh(v),
+        1 => prim.silu(v),
+        2 => prim.geluTanh(v),
         else => v,
     };
 }
@@ -1391,7 +1291,7 @@ export fn ditModLnConvrot256QuantI8(
     var s: f32 = 0.0;
     var c: u32 = tid;
     while (c < k_dim) : (c += 256) s += src[c];
-    const ws = warpSumF32(s);
+    const ws = prim.warpSum(s);
     if (lane == 0) convrot_smem_max[warp] = ws;
     barSync();
     const mean: f32 = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
@@ -1405,7 +1305,7 @@ export fn ditModLnConvrot256QuantI8(
         const d = src[c] - mean;
         vs = @mulAdd(f32, d, d, vs);
     }
-    const wvs = warpSumF32(vs);
+    const wvs = prim.warpSum(vs);
     if (lane == 0) convrot_smem_max[warp] = wvs;
     barSync();
     const var_val: f32 = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
@@ -1462,7 +1362,7 @@ export fn ditSwigluConvrot256QuantI8(
         var v: [8]f32 = undefined;
         inline for (0..8) |i| {
             const idx = base + @as(u32, @intCast(i));
-            v[i] = fastSilu(gate_ptr[idx]) * up_ptr[idx];
+            v[i] = prim.silu(gate_ptr[idx]) * up_ptr[idx];
         }
         convrot256Warp(&v);
         inline for (0..8) |i| {
@@ -1505,7 +1405,7 @@ export fn ditRmsNormRope3d(
     const b1 = vec[p1 * 2 + 1];
 
     const ss_local = (a0 * a0 + a1 * a1) + (b0 * b0 + b1 * b1);
-    const inv_rms: f32 = 1.0 / @sqrt(warpSumF32(ss_local) * (1.0 / 128.0) + 1e-6);
+    const inv_rms: f32 = 1.0 / @sqrt(prim.warpSum(ss_local) * (1.0 / 128.0) + 1e-6);
 
     const qa0 = a0 * inv_rms * bf16ToF32(nw[p0 * 2 + 0]);
     const qa1 = a1 * inv_rms * bf16ToF32(nw[p0 * 2 + 1]);
@@ -1634,7 +1534,7 @@ export fn ditZeroCenteredRmsNorm(
         const v = src[c];
         ss = @mulAdd(f32, v, v, ss);
     }
-    const ws = warpSumF32(ss);
+    const ws = prim.warpSum(ss);
     if (lane == 0) convrot_smem_max[warp] = ws;
     barSync();
     const total = ((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
@@ -1666,7 +1566,7 @@ export fn ditLastLayerNorm(
     var s: f32 = 0.0;
     var c: u32 = tid;
     while (c < dim) : (c += 256) s += src[c];
-    const ws = warpSumF32(s);
+    const ws = prim.warpSum(s);
     if (lane == 0) convrot_smem_max[warp] = ws;
     barSync();
     const mean = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
@@ -1679,7 +1579,7 @@ export fn ditLastLayerNorm(
         const d = src[c] - mean;
         vs = @mulAdd(f32, d, d, vs);
     }
-    const wvs = warpSumF32(vs);
+    const wvs = prim.warpSum(vs);
     if (lane == 0) convrot_smem_max[warp] = wvs;
     barSync();
     const var_val = (((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
@@ -1734,7 +1634,7 @@ export fn llmRmsNormConvrot256QuantI8(
         const v = src[c];
         ss = @mulAdd(f32, v, v, ss);
     }
-    const ws = warpSumF32(ss);
+    const ws = prim.warpSum(ss);
     if (lane == 0) convrot_smem_max[warp] = ws;
     barSync();
     const total = ((convrot_smem_max[0] + convrot_smem_max[1]) + (convrot_smem_max[2] + convrot_smem_max[3])) +
@@ -1787,7 +1687,7 @@ export fn llmSwigluSepConvrot256QuantI8(
         var v: [8]f32 = undefined;
         inline for (0..8) |i| {
             const idx = base + @as(u32, @intCast(i));
-            v[i] = fastSilu(g_ptr[idx]) * u_ptr[idx];
+            v[i] = prim.silu(g_ptr[idx]) * u_ptr[idx];
         }
         convrot256Warp(&v);
         inline for (0..8) |i| {
@@ -1822,7 +1722,7 @@ export fn llmRmsNormRopeSplitHalf(
     const b1 = vec[j1 + 64];
 
     const ss = (a0 * a0 + b0 * b0) + (a1 * a1 + b1 * b1);
-    const inv_rms: f32 = 1.0 / @sqrt(warpSumF32(ss) * (1.0 / 128.0) + 1e-6);
+    const inv_rms: f32 = 1.0 / @sqrt(prim.warpSum(ss) * (1.0 / 128.0) + 1e-6);
 
     const qa0 = a0 * inv_rms * bf16ToF32(norm_w[j0]);
     const qb0 = b0 * inv_rms * bf16ToF32(norm_w[j0 + 64]);
@@ -1880,7 +1780,7 @@ export fn llmCausalAttnF32Gqa(
     while (kv <= q_row) : (kv += 1) {
         const k_ptr = k + @as(usize, kv) * kv_stride + kv_hoff;
         const dot_local = @mulAdd(f32, q0, k_ptr[0], @mulAdd(f32, q1, k_ptr[1], @mulAdd(f32, q2, k_ptr[2], q3 * k_ptr[3])));
-        const score = warpSumF32(dot_local);
+        const score = prim.warpSum(dot_local);
 
         const new_max = @max(row_max, score);
         const rescale = if (row_max > -1e29) fastExp(row_max - new_max) else 0.0;
@@ -1941,8 +1841,8 @@ export fn vaeGroupNorm32Silu(
         sum_v += v;
         sq_v += v * v;
     }
-    const wsum = warpSumF32(@floatCast(sum_v));
-    const wsq = warpSumF32(@floatCast(sq_v));
+    const wsum = prim.warpSum(@floatCast(sum_v));
+    const wsq = prim.warpSum(@floatCast(sq_v));
     if (lane == 0) {
         gn32_smem_sum[warp] = wsum;
         gn32_smem_sq[warp] = wsq;
@@ -1967,7 +1867,7 @@ export fn vaeGroupNorm32Silu(
         const ch: usize = c_base + lc;
         const off: usize = p * c_total + ch;
         var y: f32 = (x[off] - mean) * inv_std * weight[ch] + bias[ch];
-        if (apply_silu != 0) y = fastSilu(y);
+        if (apply_silu != 0) y = prim.silu(y);
         out[off] = y;
     }
 }
@@ -1996,7 +1896,7 @@ export fn ditRmsScaleConvrot256QuantI8(
         const v = src[c];
         ss = @mulAdd(f32, v, v, ss);
     }
-    const wsum = warpSumF32(ss);
+    const wsum = prim.warpSum(ss);
     if (lane == 0) convrot_smem_max[warp] = wsum;
     barSync();
 
@@ -2049,7 +1949,7 @@ export fn ditRmsGateResidualAdd(
         const v = y_row[c];
         ss = @mulAdd(f32, v, v, ss);
     }
-    const wsum = warpSumF32(ss);
+    const wsum = prim.warpSum(ss);
     if (lane == 0) convrot_smem_max[warp] = wsum;
     barSync();
 
@@ -2086,7 +1986,7 @@ export fn ditRmsNormF32(
         const v = src[c];
         ss = @mulAdd(f32, v, v, ss);
     }
-    const wsum = warpSumF32(ss);
+    const wsum = prim.warpSum(ss);
     if (lane == 0) convrot_smem_max[warp] = wsum;
     barSync();
 
@@ -2133,8 +2033,8 @@ export fn ditQkvRmsRope256(
     const k0 = k_src[tid];
     const k1 = k_src[tid + 128];
 
-    const wq_ss = warpSumF32(q0 * q0 + q1 * q1);
-    const wk_ss = warpSumF32(k0 * k0 + k1 * k1);
+    const wq_ss = prim.warpSum(q0 * q0 + q1 * q1);
+    const wk_ss = prim.warpSum(k0 * k0 + k1 * k1);
     if (lane == 0) {
         gn32_smem_sum[warp] = wq_ss;
         gn32_smem_sq[warp] = wk_ss;

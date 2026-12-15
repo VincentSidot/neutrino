@@ -29,6 +29,8 @@ pub const tts = struct {
     pub const voxtream3_gguf = @import("tts/voxtream3_gguf.zig");
     /// Streaming Kyutai Mimi GPU decoder (`1920` samples / 80 ms @ 24 kHz per frame).
     pub const mimi = @import("tts/mimi.zig");
+    /// VoXtream3 weight packing, scratch layout, sampling & CUDA kernel launch helpers (`#90`).
+    pub const voxtream3_ops = @import("tts/voxtream3_ops.zig");
     /// Pure-Zig CUDA Driver API streaming VoXtream3 + Mimi TTS engine.
     pub const voxtream3 = @import("tts/voxtream3.zig");
 };
@@ -389,6 +391,7 @@ test {
     _ = tts.phonemizer;
     _ = tts.voxtream3_gguf;
     _ = tts.mimi;
+    _ = tts.voxtream3_ops;
     _ = tts.voxtream3;
     _ = jev.whisper_mel;
     _ = jev.gguf;

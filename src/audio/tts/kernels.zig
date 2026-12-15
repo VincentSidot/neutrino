@@ -26,6 +26,7 @@
 //! - `ttsTranspose2d`: Out-of-place 2D matrix transpose.
 
 const builtin = @import("builtin");
+const prim = @import("prim");
 
 comptime {
     if (builtin.cpu.arch != .nvptx64) {
@@ -33,29 +34,21 @@ comptime {
     }
 }
 
-inline fn barSync() void {
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-}
-
-inline fn shflBflyF32(val: f32, mask: u32) f32 {
-    const bits: u32 = @bitCast(val);
-    const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-        : [out] "=r" (-> u32),
-        : [in] "r" (bits),
-          [mask] "r" (mask),
-    );
-    return @bitCast(other);
-}
-
-inline fn shflBflyI32(val: i32, mask: u32) i32 {
-    const bits: u32 = @bitCast(val);
-    const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-        : [out] "=r" (-> u32),
-        : [in] "r" (bits),
-          [mask] "r" (mask),
-    );
-    return @bitCast(other);
-}
+const barSync = prim.barSync;
+const shflBflyF32 = prim.shflBflyF32;
+const shflBflyI32 = prim.shflBflyI32;
+const warpSum = prim.warpSum;
+const fastExp2 = prim.fastExp2;
+const fastLog2 = prim.fastLog2;
+const fastExp = prim.fastExp;
+const fastRsqrt = prim.fastRsqrt;
+const fastSin = prim.fastSin;
+const fastCos = prim.fastCos;
+const f16ToF32 = prim.f16ToF32;
+const bf16ToF32 = prim.bf16ToF32;
+const silu = prim.silu;
+const geluTanh = prim.geluTanh;
+const geluErf = prim.geluErf;
 
 inline fn dp4a(a: u32, b: u32, acc: i32) i32 {
     return asm volatile ("dp4a.s32.s32 %[out], %[a], %[b], %[acc];"
@@ -71,99 +64,6 @@ inline fn cvtRniS32(x: f32) i32 {
         : [out] "=r" (-> i32),
         : [in] "f" (x),
     );
-}
-
-inline fn warpSum(val: f32) f32 {
-    var acc = val;
-    comptime var step: u32 = 1;
-    inline while (step < 32) : (step *= 2) {
-        const bits: u32 = @bitCast(acc);
-        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-            : [out] "=r" (-> u32),
-            : [in] "r" (bits),
-              [mask] "r" (step),
-        );
-        acc += @as(f32, @bitCast(other));
-    }
-    return acc;
-}
-
-inline fn fastExp2(x: f32) f32 {
-    return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastLog2(x: f32) f32 {
-    return asm volatile ("lg2.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastExp(x: f32) f32 {
-    const log2e: f32 = 1.4426950408889634;
-    return fastExp2(x * log2e);
-}
-
-inline fn fastRsqrt(x: f32) f32 {
-    return asm volatile ("rsqrt.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastSin(x: f32) f32 {
-    return asm volatile ("sin.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastCos(x: f32) f32 {
-    return asm volatile ("cos.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn f16ToF32(bits: u16) f32 {
-    return @as(f32, @as(f16, @bitCast(bits)));
-}
-
-inline fn bf16ToF32(bits: u16) f32 {
-    return @bitCast(@as(u32, bits) << 16);
-}
-
-inline fn silu(x: f32) f32 {
-    if (x >= 0.0) return x / (1.0 + fastExp(-x));
-    const e = fastExp(x);
-    return x * (e / (1.0 + e));
-}
-
-inline fn geluTanh(x: f32) f32 {
-    const c: f32 = 0.7978845608028654;
-    const inner = c * (x + 0.044715 * x * x * x);
-    const az = @abs(inner);
-    const e = if (az > 10.0) @as(f32, 0.0) else fastExp(-2.0 * az);
-    const t = (1.0 - e) / (1.0 + e);
-    const th = if (inner < 0.0) -t else t;
-    return 0.5 * x * (1.0 + th);
-}
-
-// Abramowitz & Stegun 7.1.26 rational approximation to erf(x), max error < 1.5e-7.
-inline fn approxErf(x: f32) f32 {
-    const sign: f32 = if (x < 0.0) -1.0 else 1.0;
-    const ax = @abs(x);
-    const t = 1.0 / (1.0 + 0.3275911 * ax);
-    const poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-    const e = if (ax > 6.0) @as(f32, 0.0) else fastExp(-ax * ax);
-    return sign * (1.0 - poly * e);
-}
-
-inline fn geluErf(x: f32) f32 {
-    return 0.5 * x * (1.0 + approxErf(x * 0.7071067811865475));
 }
 
 // ============================================================================

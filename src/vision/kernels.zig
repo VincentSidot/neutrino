@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const prim = @import("prim");
 
 comptime {
     if (builtin.cpu.arch != .nvptx64) {
@@ -25,74 +26,14 @@ comptime {
     }
 }
 
-inline fn barSync() void {
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-}
-
-inline fn warpSum(val: f32) f32 {
-    var acc = val;
-    comptime var step: u32 = 1;
-    inline while (step < 32) : (step *= 2) {
-        const bits: u32 = @bitCast(acc);
-        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-            : [out] "=r" (-> u32),
-            : [in] "r" (bits),
-              [mask] "r" (step),
-        );
-        acc += @as(f32, @bitCast(other));
-    }
-    return acc;
-}
-
-inline fn warpMax(val: f32) f32 {
-    var acc = val;
-    comptime var step: u32 = 1;
-    inline while (step < 32) : (step *= 2) {
-        const bits: u32 = @bitCast(acc);
-        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-            : [out] "=r" (-> u32),
-            : [in] "r" (bits),
-              [mask] "r" (step),
-        );
-        acc = @max(acc, @as(f32, @bitCast(other)));
-    }
-    return acc;
-}
-
-inline fn fastExp(x: f32) f32 {
-    const log2e: f32 = 1.4426950408889634;
-    return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x * log2e),
-    );
-}
-
-inline fn fastSin(x: f32) f32 {
-    return asm volatile ("sin.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastCos(x: f32) f32 {
-    return asm volatile ("cos.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn geluTanh(x: f32) f32 {
-    // Matches ggml_gelu (tanh approximation).
-    const c_sqrt_2_over_pi: f32 = 0.7978845608028654;
-    const c_coef: f32 = 0.044715;
-    const inner = c_sqrt_2_over_pi * (x + c_coef * x * x * x);
-    // Numerically stable tanh(z): sign(z) * (1 - exp(-2|z|)) / (1 + exp(-2|z|))
-    const az = @abs(inner);
-    const e = if (az > 10.0) @as(f32, 0.0) else fastExp(-2.0 * az);
-    const t = (1.0 - e) / (1.0 + e);
-    const th = if (inner < 0.0) -t else t;
-    return 0.5 * x * (1.0 + th);
-}
+const barSync = prim.barSync;
+const shflBflyF32 = prim.shflBflyF32;
+const warpSum = prim.warpSum;
+const warpMax = prim.warpMax;
+const fastExp = prim.fastExp;
+const fastSin = prim.fastSin;
+const fastCos = prim.fastCos;
+const geluTanh = prim.geluTanh;
 
 // ============================================================================
 // 1. Fused patch Conv3D (w0 + w1) + bias + bilinear pos_embd + 2x2 merge order
@@ -518,16 +459,6 @@ inline fn f32x2ToF16x2(lo: f32, hi: f32) u32 {
         : [hi] "f" (chi),
           [lo] "f" (clo),
     );
-}
-
-inline fn shflBflyF32(val: f32, mask: u32) f32 {
-    const bits: u32 = @bitCast(val);
-    const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-        : [out] "=r" (-> u32),
-        : [in] "r" (bits),
-          [mask] "r" (mask),
-    );
-    return @bitCast(other);
 }
 
 inline fn hmma16816F16Acc(acc: *[4]f32, a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32) void {

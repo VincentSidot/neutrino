@@ -1,7 +1,7 @@
 ---
 id: 90
 title: Deduplicate auxiliary GPU primitives (src/kernels/prim.zig), unify voxtream3.zig synthesis loops & modularize build.zig
-status: OPEN
+status: CLOSED
 priority: medium
 area: kernels
 target: lot16-refactor
@@ -35,6 +35,7 @@ Reduce maintenance overhead across auxiliary engines (`vision`, `audio/stt`, `au
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Extracted src/kernels/prim.zig across all 5 auxiliary GPU engines (0 Qwen4 PTX diff via tools/ptx_same.py), modularized build.zig (1033 -> 267 L via build/{profiles,nvptx,harnesses,audio}.zig), and deduplicated voxtream3.zig (3412 -> 2173 L, -1239 L + voxtream3_ops.zig). Verified zig build lint (0 warnings), zig build test (default + inkling2_mini), voice-1m build, and RTX 3090 test-qwen4-tts (cos=0.999976, 0.000e0 graph diff, warm TTFA 18.8 ms, RTF 0.045, 0.00 MiB evict leak).
 
 ## Attachments
 

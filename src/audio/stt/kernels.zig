@@ -22,6 +22,7 @@
 //! - `sttEmbedLookupQ80` / `sttEmbedLookupQ4K`: Single-token dequant from `dec.emb.weight`.
 
 const builtin = @import("builtin");
+const prim = @import("prim");
 
 comptime {
     if (builtin.cpu.arch != .nvptx64) {
@@ -29,76 +30,17 @@ comptime {
     }
 }
 
-inline fn barSync() void {
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-}
-
-inline fn warpSum(val: f32) f32 {
-    var acc = val;
-    comptime var step: u32 = 1;
-    inline while (step < 32) : (step *= 2) {
-        const bits: u32 = @bitCast(acc);
-        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[mask], 0x1f, 0xffffffff;"
-            : [out] "=r" (-> u32),
-            : [in] "r" (bits),
-              [mask] "r" (step),
-        );
-        acc += @as(f32, @bitCast(other));
-    }
-    return acc;
-}
-
-inline fn fastLog2(x: f32) f32 {
-    return asm volatile ("lg2.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastExp2(x: f32) f32 {
-    return asm volatile ("ex2.approx.ftz.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastExp(x: f32) f32 {
-    const log2e: f32 = 1.4426950408889634;
-    return fastExp2(x * log2e);
-}
-
-inline fn fastRsqrt(x: f32) f32 {
-    return asm volatile ("rsqrt.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastSin(x: f32) f32 {
-    return asm volatile ("sin.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn fastCos(x: f32) f32 {
-    return asm volatile ("cos.approx.f32 %[out], %[in];"
-        : [out] "=f" (-> f32),
-        : [in] "f" (x),
-    );
-}
-
-inline fn sigmoid(x: f32) f32 {
-    if (x >= 0.0) {
-        return 1.0 / (1.0 + fastExp(-x));
-    }
-    const e = fastExp(x);
-    return e / (1.0 + e);
-}
-
-inline fn silu(x: f32) f32 {
-    return x * sigmoid(x);
-}
+const barSync = prim.barSync;
+const warpSum = prim.warpSum;
+const fastLog2 = prim.fastLog2;
+const fastExp2 = prim.fastExp2;
+const fastExp = prim.fastExp;
+const fastRsqrt = prim.fastRsqrt;
+const fastSin = prim.fastSin;
+const fastCos = prim.fastCos;
+const sigmoid = prim.sigmoid;
+const silu = prim.silu;
+const f16ToF32 = prim.f16ToF32;
 
 inline fn readU16Le(ptr: [*]const u8, off: usize) u16 {
     return @as(u16, ptr[off]) | (@as(u16, ptr[off + 1]) << 8);
@@ -109,10 +51,6 @@ inline fn readU32Le(ptr: [*]const u8, off: usize) u32 {
         (@as(u32, ptr[off + 1]) << 8) |
         (@as(u32, ptr[off + 2]) << 16) |
         (@as(u32, ptr[off + 3]) << 24);
-}
-
-inline fn f16ToF32(bits: u16) f32 {
-    return @as(f32, @as(f16, @bitCast(bits)));
 }
 
 // ============================================================================

@@ -95,4 +95,4 @@ python3 tools/check.py --full           # Inkling + Qwen4 + long-context + prefi
 ---
 
 **Contributing?** See [05 — Development Guide](05-development.md).
-**Agent harness (`tau`):** See [../tau/docs/onboarding/README.md](../../../tau/docs/onboarding/README.md).
+**Agent harness:** See the companion `tau` repository (`docs/onboarding/README.md`).

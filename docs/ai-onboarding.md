@@ -11,7 +11,7 @@
 - **Stack:** Pure-Zig (`0.17.1`, `build.zig.zon`) LLM & multimodal GPU inference engine compiling hand-fused NVPTX kernels (`Zig -> PTX -> SASS`, no CUDA C++, no `nvcc`, direct `libcuda`).
 - **Target GPU:** NVIDIA Ampere `sm_86` (24 GiB RTX 3090, 936 GB/s HBM, PCIe Gen3 x16 ~12.7 GB/s). Keep peak VRAM `<= 22 GiB` (check `nvidia-smi` before GPU runs).
 - **Zig version:** `zig version` must be `0.17.1` (`0.16.x` fails on NVPTX kernels with `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition`).
-- **Companion harness:** `../tau` ([../tau/docs/ai-onboarding.md](../../tau/docs/ai-onboarding.md)).
+- **Companion harness:** `tau` (separate repository; see `docs/ai-onboarding.md` in the `tau` repo).
 
 ---
 

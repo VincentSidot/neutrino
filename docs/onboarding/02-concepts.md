@@ -50,7 +50,7 @@ Because dimensions, slot counts, KV format, and context ceiling are `comptime` p
 
 ## 6. Pairing with `tau`
 
-`neutrino-serve` is strictly an inference server. [`../tau`](../../../tau/docs/onboarding/README.md) provides the agent daemon, scriptable CLI, REPL, and voice TUI wired natively to `neutrino`'s sampler masks, CoW forks, L3 cache namespaces, VRAM budget API, and audio endpoints.
+`neutrino-serve` is strictly an inference server. The companion `tau` repository provides the agent daemon, scriptable CLI, REPL, and voice TUI wired natively to `neutrino`'s sampler masks, CoW forks, L3 cache namespaces, VRAM budget API, and audio endpoints.
 
 ---
 

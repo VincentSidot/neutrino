@@ -68,7 +68,8 @@ pub fn writeRawHttpAndClose(io: std.Io, stream: std.Io.net.Stream, raw: []const 
 
 /// True when `path` targets a state-changing control endpoint subject to same-origin checks (`#44`).
 pub fn isControlPath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "/v1/vram/budget") or
+    return std.mem.eql(u8, path, "/v1/vram") or
+        std.mem.startsWith(u8, path, "/v1/vram/") or
         std.mem.eql(u8, path, "/v1/sessions") or
         std.mem.startsWith(u8, path, "/v1/sessions/") or
         std.mem.eql(u8, path, "/v1/cache") or
@@ -308,5 +309,9 @@ test "security validators block DNS rebinding, cross-origin control, non-JSON PO
     try std.testing.expect(isControlPath("/v1/cache/stats"));
     try std.testing.expect(isControlPath("/v1/cache/pin"));
     try std.testing.expect(isControlPath("/v1/cache/namespace/sess-1"));
+    try std.testing.expect(isControlPath("/v1/vram/budget"));
+    try std.testing.expect(isControlPath("/v1/vram/status"));
+    try std.testing.expect(isControlPath("/v1/vram/policy"));
+    try std.testing.expect(isControlPath("/v1/vram/workflows"));
     try std.testing.expect(!isControlPath("/v1/chat/completions"));
 }

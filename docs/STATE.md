@@ -185,7 +185,10 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   L2 swizzle), `#86` async double-buffered PCIe streaming + prompt TE cache +
   Ideogram 4.6 vs ComfyUI bench, `#95` TaylorSeer / `#96` DiCache.
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#88` `VramArbiter v2`
-  atomic orchestrator -> `#90` (`prim.zig`, `voxtream3.zig`, `build.zig`), `#92`
+  atomic orchestrator (Lots 1–3 core landed: sovereign controller, GDSF cascade,
+  EWMA Markov predictor, `/v1/vram/{status,policy,workflows}`; Lot 3.4 async
+  `copy_stream` worker + 3090 overlap bench remains with `#86`), `#90`
+  (`prim.zig`, `voxtream3.zig`, `build.zig`), `#92`
   hot-path DS (sampler SIMD+min-heap, BPE `u64`, RadixPageCache SoA, ElasticMoE
   lazy decay, hub SPSC), `#77` allocator audit, `#81` CLI/config consolidation,
   `#103` `std.log.scoped` + zero-alloc `logFn`, `#91` solo session convergence.

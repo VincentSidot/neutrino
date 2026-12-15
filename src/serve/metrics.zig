@@ -59,6 +59,10 @@ pub const ServerSnapshot = struct {
     moe_resident_pct: f64,
     moe_hit_rate: f64,
     moe_policy: []const u8,
+    aux_vram_mib: u64 = 0,
+    aux_pinned_mib: u64 = 0,
+    prefetch_hits: u64 = 0,
+    prefetch_wasted: u64 = 0,
 };
 
 /// Fixed-capacity ring buffer of recent requests + lifetime counters.
@@ -182,7 +186,8 @@ pub const MetricsStore = struct {
                 "\"queued_requests\":{d},\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
                 "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
                 "\"elastic_enabled\":{},\"auto_vram\":{},\"moe_vram_mib\":{d}," ++
-                "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"}},",
+                "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"," ++
+                "\"aux_vram_mib\":{d},\"aux_pinned_mib\":{d},\"prefetch_hits\":{d},\"prefetch_wasted\":{d}}},",
             .{
                 uptime_s,             srv.max_ctx,             srv.prefill_rows,
                 srv.vram_used_mib,    srv.vram_total_mib,      srv.active_slots,
@@ -190,6 +195,8 @@ pub const MetricsStore = struct {
                 srv.kv_total_tokens,  srv.shared_prefix_pages, srv.aggregate_decode_tps,
                 srv.elastic_enabled,  srv.auto_vram,           srv.moe_vram_mib,
                 srv.moe_resident_pct, srv.moe_hit_rate,        srv.moe_policy,
+                srv.aux_vram_mib,     srv.aux_pinned_mib,      srv.prefetch_hits,
+                srv.prefetch_wasted,
             },
         );
 

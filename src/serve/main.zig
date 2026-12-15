@@ -90,7 +90,9 @@ pub fn main(init: std.process.Init) Error!void {
                 sched.arbiter.register(.stt, .{
                     .initial_state = .cold,
                     .pinned_bytes = stt_engine.?.weights_bytes,
+                    .typical_vram_bytes = stt_engine.?.weights_bytes,
                     .idle_ttl_ms = cfg.stt_ttl_s * 1000,
+                    .reload_cost_ms = 25.0,
                     .evict_ctx = &stt_engine.?,
                     .evictFn = audio.stt.cohere2.Cohere2Stt.evictCallback,
                 });
@@ -120,7 +122,9 @@ pub fn main(init: std.process.Init) Error!void {
                 sched.arbiter.register(.tts, .{
                     .initial_state = .cold,
                     .pinned_bytes = tts_engine.?.requiredVramBytes(),
+                    .typical_vram_bytes = tts_engine.?.requiredVramBytes(),
                     .idle_ttl_ms = cfg.tts_ttl_s * 1000,
+                    .reload_cost_ms = 90.0,
                     .evict_ctx = &tts_engine.?,
                     .evictFn = audio.tts.voxtream3.Voxtream3Tts.evictCallback,
                 });
@@ -142,7 +146,10 @@ pub fn main(init: std.process.Init) Error!void {
             sched.arbiter.register(.audio_decide, .{
                 .initial_state = .cold,
                 .pinned_bytes = jev_engine.?.weights_bytes,
+                .typical_vram_bytes = jev_engine.?.weights_bytes,
                 .idle_ttl_ms = cfg.jev_ttl_s * 1000,
+                .reload_cost_ms = 35.0,
+                .streaming_fallback_bytes = 120 << 20,
                 .evict_ctx = &jev_engine.?,
                 .evictFn = audio.jev.engine.JevEngine.evictCallback,
             });
@@ -167,8 +174,10 @@ pub fn main(init: std.process.Init) Error!void {
             });
             sched.arbiter.register(.image_gen, .{
                 .initial_state = .cold,
+                .mode = .ephemeral,
                 .pinned_bytes = 0,
                 .idle_ttl_ms = 0,
+                .reload_cost_ms = 1100.0,
             });
             image_backend = image_pipe.?.backend();
             std.debug.print("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)\n", .{ image_pipe.?.familyName(), dp });

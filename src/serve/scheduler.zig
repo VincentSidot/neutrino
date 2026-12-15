@@ -504,14 +504,20 @@ pub fn Scheduler(comptime Spec: type) type {
             return self.arbiter.tickEvictions(now_ms);
         }
 
-        /// Binds `arbiter` to the active `ElasticExpertPool` so auxiliary engines can borrow MoE slabs immediately.
+        /// Binds `arbiter` to live `cuda.memInfo()` and the active `ElasticExpertPool`
+        /// so all VRAM decisions go through one sovereign controller (`#88`).
         pub fn bindArbiterElastic(self: *Self) void {
+            self.arbiter.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool != null) {
                     const adapter = struct {
                         fn current(raw: *anyopaque) u64 {
                             const s: *Self = @ptrCast(@alignCast(raw));
                             return if (s.elastic_pool) |*ep| ep.stats().vram_moe_mib else 0;
+                        }
+                        fn hitRate(raw: *anyopaque) f64 {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            return if (s.elastic_pool) |*ep| ep.stats().hit_rate else 1.0;
                         }
                         fn set(raw: *anyopaque, target_mib: u64, sync: bool) void {
                             const s: *Self = @ptrCast(@alignCast(raw));
@@ -527,6 +533,8 @@ pub fn Scheduler(comptime Spec: type) type {
                         .currentMoeMib = adapter.current,
                         .setMoeMib = adapter.set,
                         .slab_bytes = ElasticPoolC.slab_bytes,
+                        .max_moe_mib = ElasticPoolC.host_mirror_bytes >> 20,
+                        .hitRateFn = adapter.hitRate,
                     });
                     return;
                 }

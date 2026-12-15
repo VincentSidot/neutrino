@@ -55,6 +55,10 @@ pub const CreateSessionRequest = openai.CreateSessionRequest;
 pub const MergeSessionsRequest = openai.MergeSessionsRequest;
 /// Parsed `POST /v1/vram/budget` payload (`#22` dynamic elastic MoE VRAM resize).
 pub const VramBudgetRequest = openai.VramBudgetRequest;
+/// Parsed `POST /v1/vram/policy` payload (`VramArbiter v2`, `#88`).
+pub const VramPolicyRequest = openai.VramPolicyRequest;
+/// Parsed `POST /v1/vram/workflows` payload (`VramArbiter v2`, `#88`).
+pub const VramWorkflowsRequest = openai.VramWorkflowsRequest;
 /// Extracts up to `max_stop_sequences` non-empty UTF-8 stop strings.
 pub const extractStopSequences = openai.extractStopSequences;
 /// Extracts plain UTF-8 text from an OpenAI message `content` field.
@@ -466,6 +470,33 @@ fn dispatchRequest(
             try control_http.handleVramBudget(gpa, backend, req, method);
         } else {
             try transport.respondError(req, .bad_request, "VRAM budget API requires multi-client build (-Dmax-slots > 1 -Delastic-vram=true)");
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, path, "/v1/vram/status")) {
+        if (comptime scheduler.is_multi_client) {
+            try control_http.handleVramStatus(gpa, backend, req, method);
+        } else {
+            try transport.respondControlError(req, .bad_request, "VRAM status API requires multi-client build (-Dmax-slots > 1)");
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, path, "/v1/vram/policy")) {
+        if (comptime scheduler.is_multi_client) {
+            try control_http.handleVramPolicy(gpa, backend, req, method);
+        } else {
+            try transport.respondControlError(req, .bad_request, "VRAM policy API requires multi-client build (-Dmax-slots > 1)");
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, path, "/v1/vram/workflows")) {
+        if (comptime scheduler.is_multi_client) {
+            try control_http.handleVramWorkflows(gpa, backend, req, method);
+        } else {
+            try transport.respondControlError(req, .bad_request, "VRAM workflows API requires multi-client build (-Dmax-slots > 1)");
         }
         return;
     }

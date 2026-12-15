@@ -142,6 +142,56 @@ pub const VramBudgetRequest = struct {
     sync_hydrate: ?bool = null,
 };
 
+/// Parsed `POST /v1/vram/policy` payload (`VramArbiter v2`, `#88`).
+pub const VramPolicyRequest = struct {
+    /// Target total GPU card VRAM ceiling in MiB (clamped to `hard_ceiling_mib`).
+    ceiling_mib: ?u64 = null,
+    /// Minimum protected MoE VRAM floor in MiB (`llm.moe`).
+    moe_min_mib: ?u64 = null,
+    /// Minimum protected hot KV VRAM floor in MiB (`llm.kv_hot`).
+    kv_hot_min_mib: ?u64 = null,
+    /// Global host pinned RAM budget in MiB (`0` = unlimited).
+    max_pinned_mib: ?u64 = null,
+    /// Enable or disable sovereign Auto-VRAM governance.
+    auto_vram: ?bool = null,
+    /// Named workload preset (`"auto"`, `"voice"`, `"code"`, `"image"`).
+    preset: ?[]const u8 = null,
+    /// Per-resource mode map (`{"audio.tts":"pinned","image.dit":"ephemeral"}`).
+    modes: ?std.json.Value = null,
+    /// Optional resource names to preload onto GPU immediately.
+    preload: ?[]const []const u8 = null,
+    /// Optional resource names to evict from GPU immediately.
+    evict: ?[]const []const u8 = null,
+};
+
+/// Single declarative transition rule inside `POST /v1/vram/workflows` (`#88`).
+pub const VramWorkflowRuleJson = struct {
+    /// Source resource name (`"audio.stt"`, `"image.dit"`, ...).
+    from: []const u8,
+    /// Trigger phase (`"start"`, `"progress"`, `"done"`).
+    event: []const u8 = "done",
+    /// Minimum progress fraction in `[0.0, 1.0]` when `event == "progress"`.
+    min_progress: ?f64 = null,
+    /// Action to trigger (`"preload"`, `"offload"`, `"regrow_moe"`).
+    action: []const u8 = "preload",
+    /// Target resource name (`"audio.tts"`, `"image.vae"`, ...).
+    target: []const u8,
+    /// Prior confidence in `(0.0, 1.0]`.
+    prior: ?f64 = null,
+};
+
+/// Parsed `POST /v1/vram/workflows` payload (`#88`).
+pub const VramWorkflowsRequest = struct {
+    /// Named built-in workflow preset (`"voice"`, `"image"`, `"vision"`).
+    preset: ?[]const u8 = null,
+    /// Explicit transition rules to install.
+    rules: ?[]const VramWorkflowRuleJson = null,
+    /// Replace existing rules (default `true`) or append (`false`).
+    replace: ?bool = null,
+    /// Reset online Markov transition counts alongside replacement.
+    reset_learning: ?bool = null,
+};
+
 /// Maximum number of user-supplied stop sequences honored per request.
 pub const max_stop_sequences: usize = 8;
 

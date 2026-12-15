@@ -6,6 +6,8 @@ const std = @import("std");
 const vision = @import("vision");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
+const vram_arbiter = @import("vram_arbiter.zig");
+const vram_predictor = @import("vram_predictor.zig");
 const disk_cache = @import("disk_cache.zig");
 const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
@@ -67,6 +69,10 @@ pub fn serverSnapshotFromTelemetry(active_model: []const u8, t: TelemetrySnapsho
         .moe_resident_pct = t.moe_resident_pct,
         .moe_hit_rate = t.moe_hit_rate,
         .moe_policy = t.moe_policy.asStr(),
+        .aux_vram_mib = t.aux.total_aux_vram_mib,
+        .aux_pinned_mib = t.aux.total_aux_pinned_mib,
+        .prefetch_hits = t.aux.prefetch_hits,
+        .prefetch_wasted = t.aux.prefetch_wasted,
     };
 }
 
@@ -242,6 +248,268 @@ pub fn handleVramBudget(
     }
 
     try transport.respondControlError(req, .method_not_allowed, "use GET or POST");
+}
+
+/// Formats a `VramArbiter v2` `StatusSnapshot` as JSON for `/v1/vram/*` (`#88`).
+pub fn renderVramStatusJson(gpa: Allocator, st: vram_arbiter.StatusSnapshot) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.print(
+        gpa,
+        "{{\"card_used_mib\":{d},\"card_total_mib\":{d},\"vram_ceiling_mib\":{d},\"hard_ceiling_mib\":{d}," ++
+            "\"auto_vram\":{},\"moe_vram_mib\":{d},\"moe_max_mib\":{d},\"moe_min_mib\":{d},\"moe_hit_rate\":{d:.4}," ++
+            "\"kv_hot_mib\":{d},\"kv_hot_min_mib\":{d},\"total_aux_vram_mib\":{d},\"total_pinned_mib\":{d}," ++
+            "\"max_pinned_mib\":{d},\"prefetch_hits\":{d},\"prefetch_wasted\":{d},\"workflow_rules\":{d},\"resources\":[",
+        .{
+            st.card_used_mib,
+            st.card_total_mib,
+            st.vram_ceiling_mib,
+            st.hard_ceiling_mib,
+            st.auto_vram_enabled,
+            st.moe_vram_mib,
+            st.moe_max_mib,
+            st.moe_min_mib,
+            st.moe_hit_rate,
+            st.kv_hot_mib,
+            st.kv_hot_min_mib,
+            st.total_aux_vram_mib,
+            st.total_pinned_mib,
+            st.max_pinned_mib,
+            st.prefetch_hits,
+            st.prefetch_wasted,
+            st.workflow_rules,
+        },
+    );
+    for (st.resources, 0..) |r, idx| {
+        if (idx > 0) try out.append(gpa, ',');
+        try out.print(
+            gpa,
+            "{{\"id\":\"{s}\",\"registered\":{},\"state\":\"{s}\",\"mode\":\"{s}\"," ++
+                "\"vram_mib\":{d},\"pinned_mib\":{d},\"idle_ttl_ms\":{d}," ++
+                "\"active_leases\":{d},\"reloads\":{d},\"evictions\":{d},\"gdsf_score\":{d:.3}}}",
+            .{
+                r.id.asStr(),
+                r.registered,
+                r.state.asStr(),
+                r.mode.asStr(),
+                r.vram_bytes >> 20,
+                r.pinned_bytes >> 20,
+                r.idle_ttl_ms,
+                r.active_leases,
+                r.total_reloads,
+                r.total_evictions,
+                r.gdsf_score,
+            },
+        );
+    }
+    try out.appendSlice(gpa, "]}\n");
+    return out.toOwnedSlice(gpa);
+}
+
+/// Handles `GET /v1/vram/status` returning the unified `VramArbiter v2` snapshot (`#88`).
+pub fn handleVramStatus(
+    gpa: Allocator,
+    backend: anytype,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    if (method != .GET) {
+        try transport.respondControlError(req, .method_not_allowed, "use GET");
+        return;
+    }
+    const hub = backend.multiHub();
+    switch (hub.runControl(.get_vram_status)) {
+        .vram_status => |st| {
+            const body = try renderVramStatusJson(gpa, st);
+            defer gpa.free(body);
+            try req.respond(body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+        },
+        else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+    }
+}
+
+/// Handles `POST /v1/vram/policy` for bounds, presets, per-resource modes, preload, and evict (`#88`).
+pub fn handleVramPolicy(
+    gpa: Allocator,
+    backend: anytype,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (method != .POST) {
+        try transport.respondControlError(req, .method_not_allowed, "use POST");
+        return;
+    }
+    const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+    defer gpa.free(body);
+    const parsed = std.json.parseFromSlice(openai.VramPolicyRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        try transport.respondControlError(req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+    const p = parsed.value;
+
+    if (p.preset) |pr| {
+        const valid = std.mem.eql(u8, pr, "auto") or std.mem.eql(u8, pr, "voice") or
+            std.mem.eql(u8, pr, "code") or std.mem.eql(u8, pr, "image");
+        if (!valid) {
+            try transport.respondControlError(req, .bad_request, "invalid preset (expected auto|voice|code|image)");
+            return;
+        }
+    }
+
+    var mode_buf: [vram_arbiter.ResourceId.count]hub_mod.ModeUpdate = undefined;
+    var mode_len: usize = 0;
+    if (p.modes) |mv| {
+        if (mv != .object) {
+            try transport.respondControlError(req, .bad_request, "modes must be a JSON object");
+            return;
+        }
+        var it = mv.object.iterator();
+        while (it.next()) |kv| {
+            if (mode_len >= mode_buf.len) break;
+            const res = vram_arbiter.ResourceId.parse(kv.key_ptr.*) orelse {
+                try transport.respondControlError(req, .bad_request, "unknown resource name in modes");
+                return;
+            };
+            if (kv.value_ptr.* != .string) {
+                try transport.respondControlError(req, .bad_request, "resource mode must be a string (auto|pinned|ephemeral|off)");
+                return;
+            }
+            const mode = vram_arbiter.ResourceMode.parse(kv.value_ptr.string) orelse {
+                try transport.respondControlError(req, .bad_request, "invalid resource mode (expected auto|pinned|ephemeral|off)");
+                return;
+            };
+            mode_buf[mode_len] = .{ .res = res, .mode = mode };
+            mode_len += 1;
+        }
+    }
+
+    var preload_buf: [vram_arbiter.ResourceId.count]vram_arbiter.ResourceId = undefined;
+    var preload_len: usize = 0;
+    if (p.preload) |pl| {
+        for (pl) |raw| {
+            if (preload_len >= preload_buf.len) break;
+            const res = vram_arbiter.ResourceId.parse(raw) orelse {
+                try transport.respondControlError(req, .bad_request, "unknown resource name in preload");
+                return;
+            };
+            preload_buf[preload_len] = res;
+            preload_len += 1;
+        }
+    }
+
+    var evict_buf: [vram_arbiter.ResourceId.count]vram_arbiter.ResourceId = undefined;
+    var evict_len: usize = 0;
+    if (p.evict) |ev| {
+        for (ev) |raw| {
+            if (evict_len >= evict_buf.len) break;
+            const res = vram_arbiter.ResourceId.parse(raw) orelse {
+                try transport.respondControlError(req, .bad_request, "unknown resource name in evict");
+                return;
+            };
+            evict_buf[evict_len] = res;
+            evict_len += 1;
+        }
+    }
+
+    const hub = backend.multiHub();
+    switch (hub.runControl(.{ .set_vram_policy = .{
+        .ceiling_mib = p.ceiling_mib,
+        .moe_min_mib = p.moe_min_mib,
+        .kv_hot_min_mib = p.kv_hot_min_mib,
+        .max_pinned_mib = p.max_pinned_mib,
+        .auto_vram = p.auto_vram,
+        .preset = p.preset,
+        .modes = mode_buf[0..mode_len],
+        .preload = preload_buf[0..preload_len],
+        .evict = evict_buf[0..evict_len],
+    } })) {
+        .vram_status => |st| {
+            const resp = try renderVramStatusJson(gpa, st);
+            defer gpa.free(resp);
+            try req.respond(resp, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+        },
+        else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+    }
+}
+
+/// Handles `POST /v1/vram/workflows` to declare predictive transition rules or presets (`#88`).
+pub fn handleVramWorkflows(
+    gpa: Allocator,
+    backend: anytype,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (method != .POST) {
+        try transport.respondControlError(req, .method_not_allowed, "use POST");
+        return;
+    }
+    const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+    defer gpa.free(body);
+    const parsed = std.json.parseFromSlice(openai.VramWorkflowsRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        try transport.respondControlError(req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+    const p = parsed.value;
+
+    if (p.preset) |pr| {
+        const valid = std.mem.eql(u8, pr, "voice") or std.mem.eql(u8, pr, "image") or std.mem.eql(u8, pr, "vision");
+        if (!valid) {
+            try transport.respondControlError(req, .bad_request, "invalid workflow preset (expected voice|image|vision)");
+            return;
+        }
+    }
+
+    var rule_buf: [vram_predictor.max_workflow_rules]vram_arbiter.WorkflowRule = undefined;
+    var rule_len: usize = 0;
+    if (p.rules) |raw_rules| {
+        for (raw_rules) |rr| {
+            if (rule_len >= rule_buf.len) break;
+            const from_res = vram_arbiter.ResourceId.parse(rr.from) orelse {
+                try transport.respondControlError(req, .bad_request, "unknown from resource in workflow rule");
+                return;
+            };
+            const ev = vram_arbiter.StageEvent.parse(rr.event) orelse {
+                try transport.respondControlError(req, .bad_request, "invalid event in workflow rule (expected start|progress|done)");
+                return;
+            };
+            const act = vram_arbiter.ActionKind.parse(rr.action) orelse {
+                try transport.respondControlError(req, .bad_request, "invalid action in workflow rule (expected preload|offload|regrow_moe)");
+                return;
+            };
+            const target_res = vram_arbiter.ResourceId.parse(rr.target) orelse {
+                try transport.respondControlError(req, .bad_request, "unknown target resource in workflow rule");
+                return;
+            };
+            const min_prog: f32 = if (rr.min_progress) |mp| @floatCast(std.math.clamp(mp, 0.0, 1.0)) else 0.0;
+            const prior: f32 = if (rr.prior) |pr| @floatCast(std.math.clamp(pr, 0.05, 1.0)) else 0.85;
+            rule_buf[rule_len] = .{
+                .trigger_res = from_res,
+                .trigger_event = ev,
+                .min_progress = min_prog,
+                .action = act,
+                .target_res = target_res,
+                .prior = prior,
+            };
+            rule_len += 1;
+        }
+    }
+
+    const hub = backend.multiHub();
+    switch (hub.runControl(.{ .set_vram_workflows = .{
+        .preset = p.preset,
+        .rules = rule_buf[0..rule_len],
+        .replace = p.replace orelse true,
+        .reset_learning = p.reset_learning orelse false,
+    } })) {
+        .vram_status => |st| {
+            const resp = try renderVramStatusJson(gpa, st);
+            defer gpa.free(resp);
+            try req.respond(resp, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+        },
+        else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+    }
 }
 
 /// Handles `/v1/sessions` (list, create, fork, merge, delete).
@@ -579,4 +847,25 @@ test "embedded Web UI and metrics HTML are present" {
     try std.testing.expect(std.mem.find(u8, ui_html, "/v1/chat/completions") != null);
     try std.testing.expect(std.mem.startsWith(u8, metrics_html, "<!doctype html>"));
     try std.testing.expect(std.mem.find(u8, metrics_html, "/v1/metrics") != null);
+}
+
+test "renderVramStatusJson produces valid JSON covering all 9 atomic resources (#88)" {
+    const gpa = std.testing.allocator;
+    var arb = vram_arbiter.VramArbiter.init(std.testing.io, 22_000);
+    arb.configureAutoVram(true, 23_200, 23_400, 520, 2_000);
+    _ = arb.applyPreset("voice");
+    const st = arb.statusSnapshot();
+    const json = try renderVramStatusJson(gpa, st);
+    defer gpa.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 23_200), root.get("vram_ceiling_mib").?.integer);
+    try std.testing.expectEqual(@as(i64, 23_400), root.get("hard_ceiling_mib").?.integer);
+    try std.testing.expect(root.get("auto_vram").?.bool);
+    const resources = root.get("resources").?.array.items;
+    try std.testing.expectEqual(vram_arbiter.ResourceId.count, resources.len);
+    try std.testing.expectEqualStrings("llm.moe", resources[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("pinned", resources[@backingInt(vram_arbiter.ResourceId.audio_tts)].object.get("mode").?.string);
 }

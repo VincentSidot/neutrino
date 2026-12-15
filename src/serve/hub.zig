@@ -159,12 +159,36 @@ pub const ControlOp = union(enum) {
         policy: ?elastic_moe.Policy,
         sync_hydrate: bool,
     },
+    get_vram_status,
+    set_vram_policy: struct {
+        ceiling_mib: ?u64 = null,
+        moe_min_mib: ?u64 = null,
+        kv_hot_min_mib: ?u64 = null,
+        max_pinned_mib: ?u64 = null,
+        auto_vram: ?bool = null,
+        preset: ?[]const u8 = null,
+        modes: []const ModeUpdate = &.{},
+        preload: []const vram_arbiter.ResourceId = &.{},
+        evict: []const vram_arbiter.ResourceId = &.{},
+    },
+    set_vram_workflows: struct {
+        preset: ?[]const u8 = null,
+        rules: []const vram_arbiter.WorkflowRule = &.{},
+        replace: bool = true,
+        reset_learning: bool = false,
+    },
     get_cache_stats,
     evict_cache_namespace: u64,
     pin_cache_namespace: struct {
         ns_hash: u64,
         pinned: bool,
     },
+};
+
+/// Per-resource mode update submitted via `POST /v1/vram/policy` (`#88`).
+pub const ModeUpdate = struct {
+    res: vram_arbiter.ResourceId,
+    mode: vram_arbiter.ResourceMode,
 };
 
 /// Result of a `ControlOp` executed on the GPU scheduler thread.
@@ -177,6 +201,7 @@ pub const ControlResult = union(enum) {
     deleted,
     vram_stats: ?elastic_moe.Stats,
     vram_budget: elastic_moe.BudgetResult,
+    vram_status: vram_arbiter.StatusSnapshot,
     cache_stats: scheduler.CacheStats,
     cache_evicted: scheduler.CacheEvictResult,
     cache_pinned: scheduler.CachePinResult,
@@ -244,6 +269,13 @@ pub const MultiClientHub = struct {
         sched.bindArbiterElastic();
         const ps = sched.poolStats();
         const es = sched.elasticStats();
+        sched.arbiter.configureAutoVram(
+            config.auto_vram and es != null,
+            config.vram_high_water_mib,
+            config.max_vram_ceiling_mib,
+            config.vram_step_mib,
+            config.vram_grow_cooldown_ms,
+        );
         return .{
             .gpa = gpa,
             .io = io,
@@ -374,12 +406,14 @@ pub const MultiClientHub = struct {
             self.vram_ceiling_mib = std.math.clamp(ceil, @as(u64, 4096), hard_ceil);
             self.auto_vram_enabled = req_b.auto_vram orelse true;
             self.low_water_since = null;
+            self.sched.arbiter.setBounds(self.vram_ceiling_mib, null, null, null, self.auto_vram_enabled);
             const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
             return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
         }
         if (req_b.target_moe_mib) |manual_moe| {
             self.auto_vram_enabled = req_b.auto_vram orelse false;
             self.low_water_since = null;
+            self.sched.arbiter.setBounds(null, null, null, null, self.auto_vram_enabled);
             // Clamp manual growth so total card VRAM cannot exceed `max_vram_ceiling_mib` (#44).
             const safe_moe = blk: {
                 const mi = cuda.memInfo() catch break :blk manual_moe;
@@ -397,6 +431,7 @@ pub const MultiClientHub = struct {
         if (req_b.auto_vram) |en| {
             self.auto_vram_enabled = en;
             self.low_water_since = null;
+            self.sched.arbiter.setBounds(null, null, null, null, en);
             if (en) {
                 const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
                 return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
@@ -406,68 +441,24 @@ pub const MultiClientHub = struct {
     }
 
     fn handleAutoVramTick(self: *MultiClientHub, ema_decode_tps: f64) void {
-        _ = self.sched.tickAuxEvictions();
-        const es = self.sched.elasticStats() orelse return;
-        const mi = cuda.memInfo() catch return;
-        const card_used_mib = mi.used() >> 20;
-        self.sched.vram_used_mib = card_used_mib;
-        self.sched.vram_total_mib = mi.total >> 20;
-
-        if (!self.auto_vram_enabled) {
-            self.updateTelemetry(0, ema_decode_tps);
-            return;
+        self.sched.bindArbiterElastic();
+        const ts = std.Io.Clock.awake.now(self.io);
+        const now_ms: i64 = @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
+        const tick = self.sched.arbiter.tickAutoVram(now_ms);
+        if (tick.card_total_mib > 0) {
+            self.sched.vram_used_mib = tick.card_used_mib;
+            self.sched.vram_total_mib = tick.card_total_mib;
         }
-
-        const slab_mib: u64 = elastic_moe.slab_bytes >> 20;
-        const headroom_mib: u64 = 384;
-        const ceiling_mib = self.vram_ceiling_mib;
-        const target_card_mib = if (ceiling_mib > headroom_mib) ceiling_mib - headroom_mib else 0;
-        const low_water_mib = if (target_card_mib > 4 * slab_mib) target_card_mib - 4 * slab_mib else 0;
-
-        if (card_used_mib > ceiling_mib and es.allocated_slabs > 0) {
-            // Pressure detected: shrink precisely enough slabs to land at `target_card_mib`.
-            const excess = card_used_mib - target_card_mib;
-            const drop = @max(slab_mib, ((excess + slab_mib - 1) / slab_mib) * slab_mib);
-            const next_mib = if (drop >= es.vram_moe_mib) 0 else es.vram_moe_mib - drop;
-            if (self.sched.setVramBudget(next_mib, null, false)) |br| {
-                std.debug.print(
-                    "[auto-vram] shrink (ceil={d} MiB): card={d} MiB -> moe={d} MiB ({d}/160 slabs) in {d:.1} ms\n",
-                    .{ ceiling_mib, card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
-                );
-            } else |err| {
-                std.log.warn("auto-vram shrink failed: {t}", .{err});
-            }
-            self.low_water_since = null;
-            self.updateTelemetry(0, ema_decode_tps);
-            return;
-        }
-
-        if (self.sched.auxTelemetry().total_aux_vram_mib == 0 and card_used_mib < low_water_mib and es.allocated_slabs < es.max_slabs) {
-            const now = std.Io.Timestamp.now(self.io, .awake);
-            if (self.low_water_since) |since| {
-                const elapsed_ms: u64 = @intCast(@divTrunc(@max(@as(i96, 0), since.untilNow(self.io, .awake).toNanoseconds()), std.time.ns_per_ms));
-                if (elapsed_ms >= self.config.vram_grow_cooldown_ms) {
-                    const headroom = if (target_card_mib > card_used_mib) target_card_mib - card_used_mib else 0;
-                    const add = @min(headroom, self.config.vram_step_mib);
-                    if (add >= slab_mib) {
-                        const next_mib = es.vram_moe_mib + add;
-                        if (self.sched.setVramBudget(next_mib, null, false)) |br| {
-                            std.debug.print(
-                                "[auto-vram] grow (ceil={d} MiB): card={d} MiB -> moe={d} MiB ({d}/160 slabs, async hydrate) in {d:.1} ms\n",
-                                .{ ceiling_mib, card_used_mib, br.actual_moe_mib, br.allocated_slabs, br.elapsed_ms },
-                            );
-                        } else |err| {
-                            std.log.warn("auto-vram grow failed: {t}", .{err});
-                        }
-                        self.low_water_since = now;
-                        self.updateTelemetry(0, ema_decode_tps);
-                    }
-                }
-            } else {
-                self.low_water_since = now;
-            }
-        } else {
-            self.low_water_since = null;
+        if (tick.shrunk_moe) {
+            std.debug.print(
+                "[auto-vram] shrink (ceil={d} MiB): card={d} MiB -> moe={d} MiB\n",
+                .{ self.sched.arbiter.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
+            );
+        } else if (tick.grew_moe) {
+            std.debug.print(
+                "[auto-vram] grow (ceil={d} MiB): card={d} MiB -> moe={d} MiB (async hydrate)\n",
+                .{ self.sched.arbiter.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
+            );
         }
         self.updateTelemetry(0, ema_decode_tps);
     }
@@ -694,6 +685,30 @@ pub const MultiClientHub = struct {
                     .delete_session => |sid| if (self.sched.deleteSession(sid)) |_| .deleted else |err| .{ .err = err },
                     .get_vram_budget => .{ .vram_stats = self.sched.elasticStats() },
                     .set_vram_budget => |b| if (self.applyVramControl(b)) |br| .{ .vram_budget = br } else |err| .{ .err = err },
+                    .get_vram_status => blk: {
+                        self.sched.bindArbiterElastic();
+                        break :blk .{ .vram_status = self.sched.arbiter.statusSnapshot() };
+                    },
+                    .set_vram_policy => |pol| blk: {
+                        self.sched.bindArbiterElastic();
+                        if (pol.preset) |pr| _ = self.sched.arbiter.applyPreset(pr);
+                        self.sched.arbiter.setBounds(pol.ceiling_mib, pol.moe_min_mib, pol.kv_hot_min_mib, pol.max_pinned_mib, pol.auto_vram);
+                        if (pol.ceiling_mib != null) self.vram_ceiling_mib = self.sched.arbiter.vram_ceiling_mib;
+                        if (pol.auto_vram != null) self.auto_vram_enabled = self.sched.arbiter.auto_vram_enabled;
+                        for (pol.modes) |mu| self.sched.arbiter.setResourceMode(mu.res, mu.mode);
+                        for (pol.evict) |ev_r| _ = self.sched.arbiter.evictResource(ev_r);
+                        const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
+                        for (pol.preload) |pl_r| _ = self.sched.arbiter.preloadResource(pl_r, now_ms);
+                        break :blk .{ .vram_status = self.sched.arbiter.statusSnapshot() };
+                    },
+                    .set_vram_workflows => |wf| blk: {
+                        if (wf.preset) |pr| {
+                            _ = self.sched.arbiter.applyWorkflowPreset(pr, wf.replace);
+                        } else {
+                            _ = self.sched.arbiter.setWorkflowRules(wf.rules, wf.replace, wf.reset_learning);
+                        }
+                        break :blk .{ .vram_status = self.sched.arbiter.statusSnapshot() };
+                    },
                     .get_cache_stats => .{ .cache_stats = self.sched.cacheStats() },
                     .evict_cache_namespace => |ns_hash| .{ .cache_evicted = self.sched.evictCacheNamespace(ns_hash) },
                     .pin_cache_namespace => |p| .{ .cache_pinned = self.sched.pinCacheNamespace(p.ns_hash, p.pinned) },

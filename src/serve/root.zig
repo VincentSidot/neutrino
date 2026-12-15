@@ -17,7 +17,9 @@ pub const page_cache = @import("page_cache.zig");
 pub const disk_cache = @import("disk_cache.zig");
 /// Elastic MoE expert VRAM slabs, zero-copy pinned mirror, and adaptive auto cache (`#22`).
 pub const elastic_moe = @import("elastic_moe.zig");
-/// Unified auxiliary GPU VRAM residency manager for vision, STT, and TTS (`#72`).
+/// Predictive Markov + workflow transition graph for `VramArbiter v2` (`#88`).
+pub const vram_predictor = @import("vram_predictor.zig");
+/// Unified auxiliary GPU VRAM residency manager (`VramArbiter v2`, `#72`, `#88`).
 pub const vram_arbiter = @import("vram_arbiter.zig");
 /// OpenAI-compatible `/v1/audio/*` HTTP handlers (`#72`).
 pub const audio_http = @import("audio_http.zig");
@@ -50,6 +52,7 @@ test {
     _ = page_cache;
     _ = disk_cache;
     _ = elastic_moe;
+    _ = vram_predictor;
     _ = vram_arbiter;
     _ = audio_http;
     _ = image_http;

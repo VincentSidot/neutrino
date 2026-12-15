@@ -318,6 +318,8 @@ pub extern "cuda" fn cuModuleLoadDataEx(
 pub extern "cuda" fn cuModuleUnload(hmod: Module) callconv(.c) Result;
 /// `cuModuleGetFunction`.
 pub extern "cuda" fn cuModuleGetFunction(hfunc: *?Function, hmod: Module, name: [*:0]const u8) callconv(.c) Result;
+/// `cuFuncSetAttribute` (`CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8`).
+pub extern "cuda" fn cuFuncSetAttribute(hfunc: Function, attrib: c_int, value: c_int) callconv(.c) Result;
 
 /// `cuMemAlloc` (header: `cuMemAlloc_v2`).
 pub extern "cuda" fn cuMemAlloc_v2(dptr: *DevicePtr, bytesize: usize) callconv(.c) Result;

@@ -464,9 +464,8 @@ const RunState = struct {
     off_cond_emb: u64, // [l_cond, emb_dim] pre-projected [text_emb, ref_emb]
     off_h: u64, // [l_total, emb_dim]
     off_qkv: u64, // [l_total, 3 * emb_dim]
-    off_q: u64, // [l_total, emb_dim]
+    off_q: u64, // [l_total, emb_dim] (reused scratch for attn_out / ff_out)
     off_k: u64, // [l_total, emb_dim]
-    off_v: u64, // [l_total, emb_dim]
     off_ao: u64, // [l_total, emb_dim]
     off_ff1: u64, // [l_total, intermediate_size]
     off_ff3: u64, // [l_total, intermediate_size]
@@ -562,8 +561,6 @@ const RunState = struct {
         const off_q = cur;
         cur = alignUp(cur + @as(u64, l_total) * emb_dim * @sizeOf(f32), 256);
         const off_k = cur;
-        cur = alignUp(cur + @as(u64, l_total) * emb_dim * @sizeOf(f32), 256);
-        const off_v = cur;
         cur = alignUp(cur + @as(u64, l_total) * emb_dim * @sizeOf(f32), 256);
         const off_ao = cur;
         cur = alignUp(cur + @as(u64, l_total) * emb_dim * @sizeOf(f32), 256);
@@ -662,7 +659,6 @@ const RunState = struct {
             .off_qkv = off_qkv,
             .off_q = off_q,
             .off_k = off_k,
-            .off_v = off_v,
             .off_ao = off_ao,
             .off_ff1 = off_ff1,
             .off_ff3 = off_ff3,
@@ -833,7 +829,7 @@ const RunState = struct {
 
             try launchGemmI8(fns, a + self.off_xq, a + self.off_xs, w_dev, ly.qkv, a + self.off_qkv, l_total, 3 * emb_dim, emb_dim, stream);
 
-            // 3c. Unpack QKV + Q/K RMSNorm(256, 1e-5) + 3D Interleaved MRoPE
+            // 3c. Fused Q/K RMSNorm(256, 1e-5) + 3D MRoPE + direct INT8 Q quant (`#107`, zero Q/V HBM copy!)
             try cuda.launch(fns.dit_qkv_rms_rope_256, .{
                 .grid = .{ .x = l_total, .y = num_heads },
                 .block = .{ .x = 128 },
@@ -843,25 +839,26 @@ const RunState = struct {
                 w_dev + ly.norm_q,
                 w_dev + ly.norm_k,
                 a + self.off_rope,
-                a + self.off_q,
+                a + self.off_attn_sc + self.attn_sc.off_q_q,
+                a + self.off_attn_sc + self.attn_sc.off_q_s,
                 a + self.off_k,
-                a + self.off_v,
+                l_total,
                 num_heads,
                 block_norm_eps,
+                attn_scale,
             });
 
-            // 3d. Pure INT8 Tensor Core FlashAttention (`d_head = 256`, 142 TOPS!)
-            try fns.launchFlashAttnInt8Dim256(
-                a + self.off_q,
+            // 3d. Pure INT8 Tensor Core FlashAttention (`d_head = 256`), reading V straight from `qkv`!
+            try fns.launchFlashAttnInt8Dim256PreQuantQ(
                 a + self.off_k,
-                a + self.off_v,
+                a + self.off_qkv + @as(u64, 2) * emb_dim * @sizeOf(f32),
+                3 * emb_dim,
                 a + self.off_attn_sc,
                 self.attn_sc,
                 a + self.off_ao,
                 l_total,
                 l_total,
                 num_heads,
-                attn_scale,
                 false,
                 0,
                 stream,

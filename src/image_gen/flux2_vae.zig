@@ -193,7 +193,8 @@ pub const Flux2Vae = struct {
         const buf_elems: u64 = @max(@as(u64, h_img) * w_img * 256, @as(u64, h0) * w0 * 1536);
         const buf_bytes: u64 = alignUp(buf_elems * @sizeOf(f32), 256);
         const w_bytes: u64 = alignUp(layout.total_bytes, 256);
-        const total_vram: u64 = w_bytes + 3 * buf_bytes;
+        const stats_bytes: u64 = 256;
+        const total_vram: u64 = w_bytes + 3 * buf_bytes + stats_bytes;
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
@@ -203,6 +204,7 @@ pub const Flux2Vae = struct {
         var a_dev = arena + w_bytes;
         var b_dev = a_dev + buf_bytes;
         const c_dev = b_dev + buf_bytes;
+        const gn_stats = c_dev + buf_bytes;
 
         try cuda.memory.copyHtoD(w_dev, host_blob);
         try cuda.memory.copyHtoD(a_dev, std.mem.sliceAsBytes(z_unpatched));
@@ -215,16 +217,16 @@ pub const Flux2Vae = struct {
         try launchConv(fns, b_dev, w_dev, layout.conv_in, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
 
         // 4. mid_block: res0 -> attn -> res1
-        try runResBlock(fns, a_dev, b_dev, c_dev, w_dev, layout.mid_res0, cur_h, cur_w, stream);
+        try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res0, cur_h, cur_w, stream);
         std.mem.swap(DevicePtr, &a_dev, &b_dev);
-        try runMidAttn(fns, a_dev, b_dev, c_dev, w_dev, layout.mid_attn, cur_h, cur_w, stream);
-        try runResBlock(fns, a_dev, b_dev, c_dev, w_dev, layout.mid_res1, cur_h, cur_w, stream);
+        try runMidAttn(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_attn, cur_h, cur_w, stream);
+        try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res1, cur_h, cur_w, stream);
         std.mem.swap(DevicePtr, &a_dev, &b_dev);
 
         // 5. 4 up_blocks (512 -> 512 -> 256 -> 128)
         for (layout.up) |ub| {
             for (ub.res) |rb| {
-                try runResBlock(fns, a_dev, b_dev, c_dev, w_dev, rb, cur_h, cur_w, stream);
+                try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, rb, cur_h, cur_w, stream);
                 std.mem.swap(DevicePtr, &a_dev, &b_dev);
             }
             if (ub.upsample) |up_conv| {
@@ -240,7 +242,7 @@ pub const Flux2Vae = struct {
         }
 
         // 6. conv_norm_out (GN32+SiLU, 128) -> conv_out (3x3: 128 -> 3)
-        try launchGn32(fns, a_dev, w_dev, layout.norm_out, b_dev, cur_h * cur_w, 128, 1, stream);
+        try launchGn32(fns, a_dev, gn_stats, w_dev, layout.norm_out, b_dev, cur_h * cur_w, 128, 1, stream);
         try launchConv(fns, b_dev, w_dev, layout.conv_out, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
 
         if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
@@ -284,7 +286,8 @@ pub const Flux2Vae = struct {
         const buf_elems: u64 = @max(@as(u64, h_img) * w_img * 128, @as(u64, h_mid) * w_mid * 1536);
         const buf_bytes: u64 = alignUp(buf_elems * @sizeOf(f32), 256);
         const w_bytes: u64 = alignUp(layout.total_bytes, 256);
-        const total_vram: u64 = w_bytes + 3 * buf_bytes;
+        const stats_bytes: u64 = 256;
+        const total_vram: u64 = w_bytes + 3 * buf_bytes + stats_bytes;
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
@@ -294,6 +297,7 @@ pub const Flux2Vae = struct {
         var a_dev = arena + w_bytes;
         var b_dev = a_dev + buf_bytes;
         const c_dev = b_dev + buf_bytes;
+        const gn_stats = c_dev + buf_bytes;
 
         try cuda.memory.copyHtoD(w_dev, host_blob);
         try cuda.memory.copyHtoD(b_dev, std.mem.sliceAsBytes(rgb_m11));
@@ -307,7 +311,7 @@ pub const Flux2Vae = struct {
         // 2. 4 down_blocks (128 -> 256 -> 512 -> 512)
         for (layout.down) |db| {
             for (db.res) |rb| {
-                try runResBlock(fns, a_dev, b_dev, c_dev, w_dev, rb, cur_h, cur_w, stream);
+                try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, rb, cur_h, cur_w, stream);
                 std.mem.swap(DevicePtr, &a_dev, &b_dev);
             }
             if (db.downsample) |ds_conv| {
@@ -321,14 +325,14 @@ pub const Flux2Vae = struct {
         }
 
         // 3. mid_block: res0 -> attn -> res1
-        try runResBlock(fns, a_dev, b_dev, c_dev, w_dev, layout.mid_res0, cur_h, cur_w, stream);
+        try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res0, cur_h, cur_w, stream);
         std.mem.swap(DevicePtr, &a_dev, &b_dev);
-        try runMidAttn(fns, a_dev, b_dev, c_dev, w_dev, layout.mid_attn, cur_h, cur_w, stream);
-        try runResBlock(fns, a_dev, b_dev, c_dev, w_dev, layout.mid_res1, cur_h, cur_w, stream);
+        try runMidAttn(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_attn, cur_h, cur_w, stream);
+        try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res1, cur_h, cur_w, stream);
         std.mem.swap(DevicePtr, &a_dev, &b_dev);
 
         // 4. conv_norm_out (GN32+SiLU, 512) -> conv_out (3x3: 512 -> 64) -> quant_conv (1x1: 64 -> 64)
-        try launchGn32(fns, a_dev, w_dev, layout.norm_out, b_dev, cur_h * cur_w, 512, 1, stream);
+        try launchGn32(fns, a_dev, gn_stats, w_dev, layout.norm_out, b_dev, cur_h * cur_w, 512, 1, stream);
         try launchConv(fns, b_dev, w_dev, layout.conv_out, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
         try launchConv(fns, a_dev, w_dev, layout.quant_conv, 0, b_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
 
@@ -476,6 +480,7 @@ pub const Flux2Vae = struct {
 fn launchGn32(
     fns: *const KernelFns,
     x: DevicePtr,
+    stats_dev: DevicePtr,
     w_dev: DevicePtr,
     gn: GnOffsets,
     out: DevicePtr,
@@ -484,11 +489,7 @@ fn launchGn32(
     apply_silu: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    try cuda.launch(fns.vae_gn32_silu, .{
-        .grid = .{ .x = 32 },
-        .block = .{ .x = 256 },
-        .stream = stream,
-    }, .{ x, w_dev + gn.w, w_dev + gn.b, out, n_pix, c_total, apply_silu });
+    try fns.launchVaeGroupNorm32(x, stats_dev, w_dev + gn.w, w_dev + gn.b, out, n_pix, c_total, apply_silu, stream);
 }
 
 fn launchConv(
@@ -530,6 +531,7 @@ fn runResBlock(
     x_dev: DevicePtr,
     out_dev: DevicePtr,
     tmp_dev: DevicePtr,
+    stats_dev: DevicePtr,
     w_dev: DevicePtr,
     rb: ResBlockOffsets,
     h: u32,
@@ -538,9 +540,9 @@ fn runResBlock(
 ) cuda.Error!void {
     const n_pix = h * w;
     // norm1 + SiLU -> tmp, conv1 -> out, norm2 + SiLU -> tmp
-    try launchGn32(fns, x_dev, w_dev, rb.norm1, tmp_dev, n_pix, rb.conv1.c_in, 1, stream);
+    try launchGn32(fns, x_dev, stats_dev, w_dev, rb.norm1, tmp_dev, n_pix, rb.conv1.c_in, 1, stream);
     try launchConv(fns, tmp_dev, w_dev, rb.conv1, 0, out_dev, h, w, h, w, 1, 0, stream);
-    try launchGn32(fns, out_dev, w_dev, rb.norm2, tmp_dev, n_pix, rb.conv2.c_in, 1, stream);
+    try launchGn32(fns, out_dev, stats_dev, w_dev, rb.norm2, tmp_dev, n_pix, rb.conv2.c_in, 1, stream);
     if (rb.shortcut) |sc| {
         // Compute shortcut(x) into out_dev, then conv2(tmp) + out_dev -> out_dev (safe: out_dev read per pixel!)
         try launchConv(fns, x_dev, w_dev, sc, 0, out_dev, h, w, h, w, 1, 0, stream);
@@ -555,6 +557,7 @@ fn runMidAttn(
     x_dev: DevicePtr,
     tmp1_dev: DevicePtr,
     tmp2_dev: DevicePtr,
+    stats_dev: DevicePtr,
     w_dev: DevicePtr,
     attn: MidAttnOffsets,
     h: u32,
@@ -564,13 +567,9 @@ fn runMidAttn(
     const n_pix = h * w;
     const d_dim = attn.out.c_out;
     // group_norm (no SiLU!) -> tmp1, fused 1x1 QKV -> tmp2, 1-head attn -> tmp1, out_proj + x_dev -> x_dev
-    try launchGn32(fns, x_dev, w_dev, attn.norm, tmp1_dev, n_pix, d_dim, 0, stream);
+    try launchGn32(fns, x_dev, stats_dev, w_dev, attn.norm, tmp1_dev, n_pix, d_dim, 0, stream);
     try launchConv(fns, tmp1_dev, w_dev, attn.qkv, 0, tmp2_dev, h, w, h, w, 1, 0, stream);
-    try cuda.launch(fns.vae_mid_attn, .{
-        .grid = .{ .x = n_pix },
-        .block = .{ .x = 256 },
-        .stream = stream,
-    }, .{ tmp2_dev, tmp1_dev, n_pix, d_dim });
+    try fns.launchVaeMidAttn(tmp2_dev, tmp1_dev, n_pix, d_dim, stream);
     try launchConv(fns, tmp1_dev, w_dev, attn.out, x_dev, x_dev, h, w, h, w, 1, 1, stream);
 }
 

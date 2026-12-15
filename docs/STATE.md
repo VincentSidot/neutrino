@@ -75,8 +75,8 @@ and coordinate VRAM headroom dynamically with `ElasticExpertPool` via
 | **STT** (`src/audio/stt/`) | Cohere Transcribe 2.0 Nano (`Q4_K` / `Q8_0`, 13 kernels) | **`172.0 ms`** (`64× RT`, `Q4_K`) / `195.5 ms` (`56× RT`, `Q8_0`) on 11 s `jfk` | `0 -> ~0.85–1.06 GiB` (TTL) | Exact vs `CrispASR`, `3.95 %` FR WER, `0` silence hallucinations |
 | **TTS** (`src/audio/tts/`) | VoXtream3 + Mimi (`Q8_0`/FP16, `dp4a`, per-frame CUDA Graphs) | Direct TTFA **`~26–32.7 ms`**, **`RTF 0.091`** (`11× RT`); live `tau voice` TTFA **`188–229 ms`** | `0 -> ~0.72–0.94 GiB` (`-24 %` via `cbb19fe`, TTL) | `100 %` char-exact FR STT round-trip, Mimi `cos 0.9999`, `< 5 ms` barge-in |
 | **Audio Decide** (`src/audio/jev/`) | `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`, GPU Whisper mel + 4-slot prefix cache, 15 kernels) | **`9.66 ms`** E2E (`9.48 ms` GPU, **`73×`** vs CPU ONNX) | `0 -> +800 MiB` (`embed_tokens` `508 MiB` host/disk, TTL) | `mel cos 1.000000`, Mood `logits_cos 0.999985`, EOU `-11.47` vs `-11.43` |
-| **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`3.37 s`** warm (`1024×1024`, 6 steps = **`462–464 ms/step`**, **`214.8 TOPS`** GEMM / `88.4 TOPS` FA128 + `552–586 ms` VAE); **`5.42 s`** cold (`4.68 s` TE cache hit; `12.08 GB/s` PCIe; **`~5.0×`** warm vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage; `<= 16 MiB` host TE cache) | RGBA VAE `PSNR 52.11 dB`, E2E `cos 0.9971` / `SSIM 0.958` vs ComfyUI |
-| **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`9.84 s`** cold / **`9.24 s`** TE-hit (`1024×1024`, 12 steps = `7.94 s` incl. `8.93 GiB` load / `~599 ms/step` compute + `603 ms` TE + `1,082 ms` warm VAE; **`1.22–2.08×`** vs ComfyUI `12.02–20.49 s` swap) | `0 MiB` at rest (ComfyUI holds `6.66–21.1 GiB` VRAM) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.73 dB`, DiT `cos 0.9994` |
+| **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`3.22 s`** warm (`1024×1024`, 6 steps = **`441–445 ms/step`**, **`214.7 TOPS`** GEMM / **`95.6 TOPS`** FA128 + `510–548 ms` VAE); **`5.44 s`** cold (`4.69 s` TE cache hit; `12.16 GB/s` PCIe; **`~5.2×`** warm vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage; `<= 16 MiB` host TE cache) | RGBA VAE `PSNR 52.11 dB`, E2E `cos 0.9971` / `SSIM 0.958` vs ComfyUI |
+| **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`8.63 s`** cold / **`8.02 s`** TE-hit (`1024×1024`, 12 steps = **`7.48 s`** incl. `8.93 GiB` load / **`~566 ms/step`** compute + `616 ms` TE + **`303.7 ms`** warm / `535 ms` cold VAE; **`1.39–2.37×`** vs ComfyUI `12.02–20.49 s` swap) | `0 MiB` at rest (ComfyUI holds `6.66–21.1 GiB` VRAM) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.76 dB`, DiT `cos 0.9994` |
 
 ### Precision policy & what "lossless" means (`#54`)
 
@@ -190,9 +190,16 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `2×16 MiB` write-combined `pread + cuMemcpyHtoDAsync` hitting **`12.08 GB/s`**
   = `95%` PCIe Gen3 x16 ceiling, `-49.2%` DiT load `1,183 -> 600.8 ms`, TE
   `1,172 -> 603 ms`; `PromptCondCache` `<= 16 MiB` host RAM `0.0 ms` same-prompt
-  TE hit; Qwen-Image-2.1 cold `5.42 s` / `4.68 s` TE-hit; Ideogram 4.6 cold
-  `9.84 s` / `9.24 s` TE-hit vs ComfyUI `--use-ck-attention` `12.02–20.49 s`
-  stage-swap); open: `#95` TaylorSeer / `#96` DiCache.
+  TE hit), `#107` closed (100%-exact compute pass 2, `0` spills across all 37
+  kernels, `0` Qwen4 PTX diff: BF16 `HMMA.16816` `vaeMidAttn1Head` + 2-pass
+  parallel `V4f` `vaeGroupNorm32` cut Flux.2 VAE **`1,082 -> 303.7 ms`** `3.56×`
+  `PSNR 66.76 dB` & WanVAE `546 -> 510 ms` / `174 -> 142 ms`; parallel split-S
+  `KMean`, 1-pass SMEM `QuantV` with zero-copy `qkv` stride, fused
+  `ditQkvRmsRope256`+`QuantQ256`, and `LDG/STG.E.128` 1-pass register-cached
+  ConvRot/SwiGLU/Residual cut Ideogram 4.6 DiT `7,970 -> 7,482 ms` (`8.63 s`
+  cold / `8.02 s` TE-hit) & Qwen-Image-2.1 warm `3.37 -> 3.22 s` (`441 ms/step`,
+  FA128 `95.6 TOPS`; 80 KiB dyn-SMEM FA256 rejected at `+267 ms` due to
+  `2 -> 1 CTA/SM` occupancy drop); open: `#95` TaylorSeer / `#96` DiCache.
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#89` (`cuda/transfer.zig`,
   `scheduler.zig`/`http.zig` split), `#92` (hot-path DS: `sampler` SIMD+min-heap
   `11.1×` / `1.65×` live `top_k=0` decode, BPE `u64` `3.29×`/`14.9 M tok/s`,

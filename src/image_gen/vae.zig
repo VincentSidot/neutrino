@@ -478,11 +478,7 @@ fn launchMidAttn(
     // RMSNorm (no SiLU) -> buf_t1 -> to_qkv -> buf_t2 -> 1-head attn -> buf_t1 -> proj + buf_x -> buf_t2 -> copy buf_x
     try launchRmsNormSilu(fns, w_dev + attn.norm_g, buf_x, buf_t1, n_pix, d, false, stream);
     try launchConv(fns, w_dev, attn.to_qkv, buf_t1, 0, buf_t2, h, w, h, w, 1, false, stream);
-    try cuda.launch(fns.vae_mid_attn, .{
-        .grid = .{ .x = n_pix },
-        .block = .{ .x = 256 },
-        .stream = stream,
-    }, .{ buf_t2, buf_t1, n_pix, d });
+    try fns.launchVaeMidAttn(buf_t2, buf_t1, n_pix, d, stream);
     try launchConv(fns, w_dev, attn.proj, buf_t1, buf_x, buf_t2, h, w, h, w, 1, true, stream);
     const bytes = @as(usize, n_pix) * d * @sizeOf(f32);
     try cuda.memory.copyDtoDAsync(buf_x, buf_t2, bytes, stream);

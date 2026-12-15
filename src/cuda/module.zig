@@ -122,6 +122,12 @@ pub const Module = struct {
 /// A kernel of a loaded module. Valid until the module is unloaded.
 pub const Function = struct {
     handle: driver.Function,
+
+    /// Opt in to dynamic shared memory above the 48 KiB default (`sm_86` up to `99 KiB`).
+    pub fn setMaxDynamicSharedMemory(self: Function, bytes: u32) Error!void {
+        const attr_max_dyn_smem_bytes: c_int = 8;
+        try check(driver.cuFuncSetAttribute(self.handle, attr_max_dyn_smem_bytes, @intCast(bytes)));
+    }
 };
 
 comptime {

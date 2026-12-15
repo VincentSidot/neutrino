@@ -78,6 +78,7 @@ pub const KernelFns = struct {
     llm_swiglu_sep_convrot: cuda.Function,
     llm_rms_rope_half: cuda.Function,
     llm_causal_attn_gqa: cuda.Function,
+    vae_gn32_stats: cuda.Function,
     vae_gn32_silu: cuda.Function,
     dit_rms_scale_convrot: cuda.Function,
     dit_rms_gate_res_add: cuda.Function,
@@ -122,6 +123,7 @@ pub const KernelFns = struct {
             .llm_swiglu_sep_convrot = try module.function("llmSwigluSepConvrot256QuantI8"),
             .llm_rms_rope_half = try module.function("llmRmsNormRopeSplitHalf"),
             .llm_causal_attn_gqa = try module.function("llmCausalAttnF32Gqa"),
+            .vae_gn32_stats = try module.function("vaeGroupNorm32Stats"),
             .vae_gn32_silu = try module.function("vaeGroupNorm32Silu"),
             .dit_rms_scale_convrot = try module.function("ditRmsScaleConvrot256QuantI8"),
             .dit_rms_gate_res_add = try module.function("ditRmsGateResidualAdd"),
@@ -283,6 +285,52 @@ pub const KernelFns = struct {
         });
     }
 
+    /// Launch single-head BF16 Tensor Core FlashAttention (`vaeMidAttn1Head`, `#107`).
+    pub fn launchVaeMidAttn(
+        self: *const KernelFns,
+        qkv: DevicePtr,
+        out: DevicePtr,
+        n_pix: u32,
+        d_dim: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.launch(self.vae_mid_attn, .{
+            .grid = .{ .x = (n_pix + 31) / 32, .y = (d_dim + 511) / 512 },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ qkv, out, n_pix, d_dim });
+    }
+
+    /// Launch 2-pass parallel vectorized 32-group GroupNorm + optional SiLU (`#107`).
+    /// `stats_dev` must point to a 256-byte scratch buffer (`[32][2]f32`).
+    pub fn launchVaeGroupNorm32(
+        self: *const KernelFns,
+        x: DevicePtr,
+        stats_dev: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n_pix: u32,
+        c_total: u32,
+        apply_silu: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.memory.memsetD8Async(stats_dev, 0, 256, stream);
+        const n_splits: u32 = @max(1, @min((n_pix + 1023) / 1024, 32));
+        try cuda.launch(self.vae_gn32_stats, .{
+            .grid = .{ .x = n_splits, .y = 32 },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ x, stats_dev, n_pix, c_total });
+
+        const total_v4: u32 = n_pix * (c_total >> 2);
+        try cuda.launch(self.vae_gn32_silu, .{
+            .grid = .{ .x = (total_v4 + 255) / 256 },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ x, stats_dev, weight, bias, out, n_pix, c_total, apply_silu });
+    }
+
     /// Scratch byte layout required by `launchFlashAttnInt8`.
     pub const AttnScratch = struct {
         off_k_mean: u64,
@@ -360,8 +408,10 @@ pub const KernelFns = struct {
         const d_vq = scratch_dev + scratch.off_v_qt;
         const d_vs = scratch_dev + scratch.off_v_s;
 
+        const k_splits: u32 = @max(1, @min((s_kv + 255) / 256, 16));
+        try cuda.memory.memsetD8Async(d_km, 0, @as(usize, n_head) * 128 * @sizeOf(f32), stream);
         try cuda.launch(self.fa_k_mean_128, .{
-            .grid = .{ .x = n_head },
+            .grid = .{ .x = k_splits, .y = n_head },
             .block = .{ .x = 128 },
             .stream = stream,
         }, .{ k, d_km, s_kv, n_head });
@@ -421,6 +471,47 @@ pub const KernelFns = struct {
         causal_offset: u32,
         stream: ?cuda.Stream,
     ) cuda.Error!void {
+        const d_qq = scratch_dev + scratch.off_q_q;
+        const d_qs = scratch_dev + scratch.off_q_s;
+        try cuda.launch(self.fa_quant_q_256, .{
+            .grid = .{ .x = (s_q + 7) / 8, .y = n_head },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ q, d_qq, d_qs, s_q, n_head, attn_scale });
+
+        try self.launchFlashAttnInt8Dim256PreQuantQ(
+            k,
+            v,
+            n_head * 256,
+            scratch_dev,
+            scratch,
+            out,
+            s_q,
+            s_kv,
+            n_head,
+            is_causal,
+            causal_offset,
+            stream,
+        );
+    }
+
+    /// Launch `d_head = 256` INT8 FlashAttention with pre-quantized `(q_q, q_s)` in `scratch_dev`
+    /// and arbitrary row stride `v_stride_elems` (e.g. `3 * n_head * 256` directly inside packed QKV, `#107`).
+    pub fn launchFlashAttnInt8Dim256PreQuantQ(
+        self: *const KernelFns,
+        k: DevicePtr,
+        v: DevicePtr,
+        v_stride_elems: u32,
+        scratch_dev: DevicePtr,
+        scratch: AttnScratch,
+        out: DevicePtr,
+        s_q: u32,
+        s_kv: u32,
+        n_head: u32,
+        is_causal: bool,
+        causal_offset: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
         const n_tiles: u32 = (s_kv + 63) / 64;
         const d_km = scratch_dev + scratch.off_k_mean;
         const d_qq = scratch_dev + scratch.off_q_q;
@@ -430,17 +521,13 @@ pub const KernelFns = struct {
         const d_vq = scratch_dev + scratch.off_v_qt;
         const d_vs = scratch_dev + scratch.off_v_s;
 
+        const k_splits: u32 = @max(1, @min((s_kv + 255) / 256, 16));
+        try cuda.memory.memsetD8Async(d_km, 0, @as(usize, n_head) * 256 * @sizeOf(f32), stream);
         try cuda.launch(self.fa_k_mean_256, .{
-            .grid = .{ .x = n_head },
+            .grid = .{ .x = k_splits, .y = n_head },
             .block = .{ .x = 256 },
             .stream = stream,
         }, .{ k, d_km, s_kv, n_head });
-
-        try cuda.launch(self.fa_quant_q_256, .{
-            .grid = .{ .x = (s_q + 7) / 8, .y = n_head },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ q, d_qq, d_qs, s_q, n_head, attn_scale });
 
         try cuda.launch(self.fa_quant_k_256, .{
             .grid = .{ .x = (s_kv + 7) / 8, .y = n_head },
@@ -449,10 +536,10 @@ pub const KernelFns = struct {
         }, .{ k, d_km, d_kq, d_ks, s_kv, n_head });
 
         try cuda.launch(self.fa_quant_v_256, .{
-            .grid = .{ .x = n_tiles, .y = n_head },
-            .block = .{ .x = 256 },
+            .grid = .{ .x = n_tiles, .y = n_head, .z = 2 },
+            .block = .{ .x = 128 },
             .stream = stream,
-        }, .{ v, d_vq, d_vs, s_kv, n_head, n_tiles });
+        }, .{ v, d_vq, d_vs, s_kv, v_stride_elems, n_tiles });
 
         try cuda.launch(self.fa_int8_imma_256, .{
             .grid = .{ .x = (s_q + 63) / 64, .y = n_head },

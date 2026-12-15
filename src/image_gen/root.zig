@@ -37,6 +37,8 @@ pub const Qwen3VlEncoder = qwen3vl.Qwen3VlEncoder;
 pub const png = @import("png.zig");
 /// Training-free TaylorSeer feature forecasting for Flow-Matching DiTs (`#95`).
 pub const taylorseer = @import("taylorseer.zig");
+/// Training-free DiCache shallow-layer online probe adaptive caching for Flow-Matching DiTs (`#96`).
+pub const dicache = @import("dicache.zig");
 /// High-level ephemeral T2I + multi-ref Edit pipelines (`QwenImage21Pipeline`, `Ideogram46Pipeline`, `AutoPipeline`).
 pub const pipeline = @import("pipeline.zig");
 /// See `pipeline.ImageGenBackend`.
@@ -632,6 +634,7 @@ test "convrot256 is exact self-inverse orthogonal and spreads outliers" {
 test {
     _ = png;
     _ = taylorseer;
+    _ = dicache;
     _ = qwen_image21;
     _ = pipeline;
 }

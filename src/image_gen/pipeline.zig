@@ -22,6 +22,7 @@ const dit_mod = @import("qwen_image21.zig");
 const ideogram_mod = @import("ideogram46.zig");
 const te_mod = @import("qwen3vl.zig");
 const taylorseer_mod = @import("taylorseer.zig");
+const dicache_mod = @import("dicache.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.image_gen);
@@ -109,6 +110,8 @@ pub const GenerateRequest = struct {
     ref_images: []const []const u8 = &.{},
     /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
     taylorseer: taylorseer_mod.Config = .disabled,
+    /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
+    dicache: dicache_mod.Config = .disabled,
 };
 
 /// Result returned by `ImageGenBackend.generate`.
@@ -345,7 +348,7 @@ pub const QwenImage21Pipeline = struct {
                 cond_n_tokens,
                 ref_latents.items,
                 tok_res.image_slots,
-                .{ .steps = req.steps orelse 6, .shift = req.shift, .use_prefix_cache = true, .taylorseer = req.taylorseer },
+                .{ .steps = req.steps orelse 6, .shift = req.shift, .use_prefix_cache = true, .taylorseer = req.taylorseer, .dicache = req.dicache },
                 null,
             );
         };
@@ -575,7 +578,7 @@ pub const Ideogram46Pipeline = struct {
                 cond_hidden,
                 cond_n_tokens,
                 ref_latents.items,
-                .{ .steps = req.steps orelse 12, .taylorseer = req.taylorseer },
+                .{ .steps = req.steps orelse 12, .taylorseer = req.taylorseer, .dicache = req.dicache },
                 null,
             );
         };

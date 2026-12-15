@@ -307,6 +307,148 @@ fn testIdeogram46Dit(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.K
     });
     if (ts_speedup < 1.35 or lat_cos < 0.93 or ts_ssim < 0.89 or ts_psnr < 24.0) return error.TaylorSeerRegression;
     if (vram_final - vram_before > 4.0) return error.VramLeak;
+
+    // 4e. #96 DiCache opt-in shallow-probe adaptive caching comparison (T2I 1024x1024: balanced + fast vs Exact & TaylorSeer).
+    try benchDiCachePreset(
+        gpa,
+        io,
+        fns,
+        &dit,
+        &vae,
+        noise,
+        cond_ref,
+        n_tokens,
+        &.{},
+        lat,
+        rgb,
+        dit_ms,
+        vram_before,
+        "T2I DiCache balanced",
+        image_gen.dicache.Config.balanced,
+        ref_dir ++ "/e2e_1024_dicache_balanced.png",
+    );
+    try benchDiCachePreset(
+        gpa,
+        io,
+        fns,
+        &dit,
+        &vae,
+        noise,
+        cond_ref,
+        n_tokens,
+        &.{},
+        lat,
+        rgb,
+        dit_ms,
+        vram_before,
+        "T2I DiCache fast",
+        image_gen.dicache.Config.fast,
+        ref_dir ++ "/e2e_1024_dicache_fast.png",
+    );
+
+    // 4f. #96 Multi-ref Edit 1024x1024 comparison: Exact 12-step vs TaylorSeer #95 vs DiCache #96!
+    const ed0 = std.Io.Timestamp.now(io, .awake);
+    const edit_lat = try dit.sample(gpa, io, fns, noise, 64, 64, cond_ref, n_tokens, &refs, .{ .steps = 12 }, null);
+    defer gpa.free(edit_lat);
+    const ed1 = std.Io.Timestamp.now(io, .awake);
+    const edit_dit_ms = @as(f64, @floatFromInt(ed0.durationTo(ed1).nanoseconds)) / 1e6;
+    image_gen.ideogram46.processLatentOut(edit_lat, 64, 64);
+    const edit_rgb = try vae.decode(gpa, io, fns, edit_lat, 64, 64, null);
+    defer gpa.free(edit_rgb);
+    std.debug.print("[Edit Exact 12-step] DiT={d:.1} ms ({d:.1} ms/step)\n", .{ edit_dit_ms, edit_dit_ms / 12.0 });
+
+    const ed_ts0 = std.Io.Timestamp.now(io, .awake);
+    const edit_ts_lat = try dit.sample(gpa, io, fns, noise, 64, 64, cond_ref, n_tokens, &refs, .{
+        .steps = 12,
+        .taylorseer = image_gen.taylorseer.Config.balanced,
+    }, null);
+    defer gpa.free(edit_ts_lat);
+    const ed_ts1 = std.Io.Timestamp.now(io, .awake);
+    const edit_ts_ms = @as(f64, @floatFromInt(ed_ts0.durationTo(ed_ts1).nanoseconds)) / 1e6;
+    image_gen.ideogram46.processLatentOut(edit_ts_lat, 64, 64);
+    const edit_ts_rgb = try vae.decode(gpa, io, fns, edit_ts_lat, 64, 64, null);
+    defer gpa.free(edit_ts_rgb);
+    std.debug.print("[Edit TaylorSeer balanced] DiT={d:.1} ms ({d:.2}x) | lat_cos={d:.5} | PSNR={d:.2} dB | SSIM={d:.4}\n", .{
+        edit_ts_ms,
+        edit_dit_ms / edit_ts_ms,
+        cosineSim(edit_ts_lat, edit_lat),
+        psnr01(edit_ts_rgb, edit_rgb),
+        ssim01Rgb(edit_ts_rgb, edit_rgb, 1024, 1024),
+    });
+
+    try benchDiCachePreset(
+        gpa,
+        io,
+        fns,
+        &dit,
+        &vae,
+        noise,
+        cond_ref,
+        n_tokens,
+        &refs,
+        edit_lat,
+        edit_rgb,
+        edit_dit_ms,
+        vram_before,
+        "Edit DiCache balanced",
+        image_gen.dicache.Config.balanced,
+        ref_dir ++ "/e2e_1024_edit_dicache_balanced.png",
+    );
+}
+
+fn benchDiCachePreset(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    fns: *const image_gen.KernelFns,
+    dit: *const image_gen.Ideogram46Dit,
+    vae: *image_gen.Flux2Vae,
+    noise: []const f32,
+    cond_ref: []const f32,
+    n_tokens: u32,
+    refs: []const image_gen.ideogram46.RefLatent,
+    ref_lat: []const f32,
+    ref_rgb: []const f32,
+    exact_dit_ms: f64,
+    vram_before: f64,
+    label: []const u8,
+    cfg: image_gen.dicache.Config,
+    png_path: []const u8,
+) !void {
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const dc_lat = try dit.sample(gpa, io, fns, noise, 64, 64, cond_ref, n_tokens, refs, .{
+        .steps = 12,
+        .dicache = cfg,
+    }, null);
+    defer gpa.free(dc_lat);
+    const t1 = std.Io.Timestamp.now(io, .awake);
+    const dc_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+    image_gen.ideogram46.processLatentOut(dc_lat, 64, 64);
+    const lat_cos = cosineSim(dc_lat, ref_lat);
+
+    const dc_rgb = try vae.decode(gpa, io, fns, dc_lat, 64, 64, null);
+    defer gpa.free(dc_rgb);
+    const dc_psnr = psnr01(dc_rgb, ref_rgb);
+    const dc_ssim = ssim01Rgb(dc_rgb, ref_rgb, 1024, 1024);
+
+    const png_bytes = try image_gen.png.encodeFromRgb01F32(gpa, dc_rgb, 1024, 1024);
+    defer gpa.free(png_bytes);
+    const out_file = try std.Io.Dir.cwd().createFile(io, png_path, .{});
+    defer out_file.close(io);
+    try out_file.writePositionalAll(io, png_bytes, 0);
+
+    const vram_now = try vramUsedMib();
+    std.debug.print("[{s}] DiT={d:.1} ms ({d:.2}x) | lat_cos={d:.5} | PSNR={d:.2} dB | SSIM={d:.4} | vram_delta={d:.2} MiB\n", .{
+        label,
+        dc_ms,
+        exact_dit_ms / dc_ms,
+        lat_cos,
+        dc_psnr,
+        dc_ssim,
+        vram_now - vram_before,
+    });
+    if (lat_cos < 0.85 or dc_ssim < 0.80) return error.DiCacheRegression;
+    if (vram_now - vram_before > 4.0) return error.VramLeak;
 }
 
 fn fillGaussian(out: []f32, seed: u64) void {

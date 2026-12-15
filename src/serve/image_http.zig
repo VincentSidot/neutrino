@@ -45,6 +45,7 @@ const ParsedImageRequest = struct {
     rgba: bool = false,
     response_format: ResponseFormat = .b64_json,
     taylorseer: image_gen.taylorseer.Config = .disabled,
+    dicache: image_gen.dicache.Config = .disabled,
 };
 
 /// Dispatches `/v1/images/*` requests cleanly without bloating `src/serve/http.zig`.
@@ -149,6 +150,7 @@ fn handleImageRequest(
         .rgba = params.rgba,
         .ref_images = ref_slices.items,
         .taylorseer = params.taylorseer,
+        .dicache = params.dicache,
     }) catch |err| {
         const status: std.http.Status = switch (err) {
             error.InvalidDimensions, error.InvalidPrompt, error.InvalidImage, error.UnsupportedFormat => .bad_request,
@@ -265,6 +267,36 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
         out.taylorseer.stride = @intCast(tsdv.integer);
         if (tsdv.integer > 1) out.taylorseer.enabled = true;
     }
+    if (obj.get("dicache")) |dcv| {
+        switch (dcv) {
+            .bool => |b| {
+                out.dicache = if (b) image_gen.dicache.Config.balanced else .disabled;
+            },
+            .string => |s| {
+                if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "none")) {
+                    out.dicache = .disabled;
+                } else if (std.mem.eql(u8, s, "balanced")) {
+                    out.dicache = image_gen.dicache.Config.balanced;
+                } else if (std.mem.eql(u8, s, "fast")) {
+                    out.dicache = image_gen.dicache.Config.fast;
+                } else {
+                    return error.InvalidRequest;
+                }
+            },
+            else => return error.InvalidRequest,
+        }
+    }
+    if (obj.get("dicache_thresh")) |dtv| {
+        const thresh: f32 = switch (dtv) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => return error.InvalidRequest,
+        };
+        if (!std.math.isFinite(thresh) or thresh <= 0.0 or thresh > 1.0) return error.InvalidRequest;
+        if (!out.dicache.enabled) out.dicache = image_gen.dicache.Config.balanced;
+        out.dicache.rel_l1_thresh = thresh;
+    }
+    if (out.taylorseer.enabled and out.dicache.enabled) return error.InvalidRequest;
     if (obj.get("response_format")) |rfv| {
         if (rfv != .string) return error.InvalidRequest;
         if (std.mem.eql(u8, rfv.string, "b64_json")) {
@@ -334,6 +366,49 @@ test "parseImageRequest validates OpenAI fields, size, and defaults" {
     var ts_bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"taylorseer_order\":5}", .{});
     defer ts_bad.deinit();
     try std.testing.expectError(error.InvalidRequest, parseImageRequest(ts_bad.value));
+
+    var dc_bool = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"dicache\":true}", .{});
+    defer dc_bool.deinit();
+    const r_dc_bool = try parseImageRequest(dc_bool.value);
+    try std.testing.expect(r_dc_bool.dicache.enabled);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.08), r_dc_bool.dicache.rel_l1_thresh, 1e-6);
+
+    var dc_fast = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"hi\",\"dicache\":\"fast\",\"dicache_thresh\":0.12}",
+        .{},
+    );
+    defer dc_fast.deinit();
+    const r_dc_fast = try parseImageRequest(dc_fast.value);
+    try std.testing.expect(r_dc_fast.dicache.enabled);
+    try std.testing.expectEqual(@as(u32, 2), r_dc_fast.dicache.warmup_steps);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.12), r_dc_fast.dicache.rel_l1_thresh, 1e-6);
+
+    var dc_off = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"dicache\":\"off\"}", .{});
+    defer dc_off.deinit();
+    try std.testing.expect(!(try parseImageRequest(dc_off.value)).dicache.enabled);
+
+    var dc_bad_mode = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"dicache\":\"turbo\"}", .{});
+    defer dc_bad_mode.deinit();
+    try std.testing.expectError(error.InvalidRequest, parseImageRequest(dc_bad_mode.value));
+
+    var dc_bad_thresh = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"dicache_thresh\":0.0}", .{});
+    defer dc_bad_thresh.deinit();
+    try std.testing.expectError(error.InvalidRequest, parseImageRequest(dc_bad_thresh.value));
+
+    var dc_bad_hi = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"dicache_thresh\":1.5}", .{});
+    defer dc_bad_hi.deinit();
+    try std.testing.expectError(error.InvalidRequest, parseImageRequest(dc_bad_hi.value));
+
+    var both_bad = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"hi\",\"taylorseer\":\"balanced\",\"dicache\":\"balanced\"}",
+        .{},
+    );
+    defer both_bad.deinit();
+    try std.testing.expectError(error.InvalidRequest, parseImageRequest(both_bad.value));
 }
 
 test "decodeBase64OrDataUri strips data URI prefix and decodes bytes" {

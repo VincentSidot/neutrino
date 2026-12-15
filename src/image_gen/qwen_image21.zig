@@ -18,6 +18,7 @@ const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
 const taylorseer = @import("taylorseer.zig");
+const dicache = @import("dicache.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -63,6 +64,9 @@ pub const SampleConfig = struct {
     use_prefix_cache: bool = true,
     /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
     taylorseer: taylorseer.Config = .disabled,
+    /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
+    /// Takes precedence over `taylorseer` when both are enabled.
+    dicache: dicache.Config = .disabled,
 };
 
 const LinearI8Offsets = struct {
@@ -316,14 +320,18 @@ pub const QwenImage21Dit = struct {
             errdefer gpa.free(x);
             @memcpy(x, init_noise_nhwc);
 
-            var fc = try taylorseer.Forecaster.init(gpa, n_lat, cfg.taylorseer);
+            const ts_cfg = if (cfg.dicache.enabled) taylorseer.Config.disabled else cfg.taylorseer;
+            var fc = try taylorseer.Forecaster.init(gpa, n_lat, ts_cfg);
             defer fc.deinit(gpa);
-            const v_forecast: []f32 = if (cfg.taylorseer.enabled and cfg.taylorseer.stride > 1)
+            var dc = try dicache.Controller.init(gpa, n_lat, cfg.dicache);
+            defer dc.deinit(gpa);
+            const v_forecast: []f32 = if ((ts_cfg.enabled and ts_cfg.stride > 1) or dc.isActive())
                 try gpa.alloc(f32, n_lat)
             else
                 &.{};
             defer if (v_forecast.len > 0) gpa.free(v_forecast);
 
+            const probe_idx: u32 = dc.cfg.probeLayerIndex(num_layers);
             const target_rope = scratch.rope_cs + @as(u64, plan.prefix_len) * 128 * @sizeOf(f32);
             for (0..cfg.steps) |step| {
                 const step_u32: u32 = @intCast(step);
@@ -334,25 +342,50 @@ pub const QwenImage21Dit = struct {
 
                 if (fc.shouldComputeFull(step_u32, cfg.steps)) {
                     try self.computeModulation(&scratch, sigma, stream);
-                    const v_pred = if (use_cache) blk: {
+                    var skipped_deep = false;
+                    const v_pred_opt: ?[]f32 = if (use_cache) blk: {
                         try self.assembleTargetTokens(&scratch, x, img_len, stream);
                         for (0..num_layers) |li| {
                             try self.runBlockCachedTarget(&scratch, li, plan.prefix_len, plan.img_len, target_rope, stream);
+                            if (dc.isActive() and li == probe_idx and (dc.shouldRunProbeOnly(step_u32, cfg.steps) or step_u32 + 1 < cfg.steps)) {
+                                const n_probe = try dicache.copyProbeSketchFromDevice(scratch.x_dev, img_len, inner_dim, dc.probeBuffer(), stream);
+                                if (dc.evaluateProbe(step_u32, cfg.steps, dc.probeBuffer()[0..n_probe])) {
+                                    skipped_deep = true;
+                                    break;
+                                }
+                            }
                         }
+                        if (skipped_deep) break :blk null;
                         break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
                     } else blk: {
                         try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
+                        const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
                         for (0..num_layers) |li| {
                             try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
+                            if (dc.isActive() and li == probe_idx and (dc.shouldRunProbeOnly(step_u32, cfg.steps) or step_u32 + 1 < cfg.steps)) {
+                                const n_probe = try dicache.copyProbeSketchFromDevice(target_x, img_len, inner_dim, dc.probeBuffer(), stream);
+                                if (dc.evaluateProbe(step_u32, cfg.steps, dc.probeBuffer()[0..n_probe])) {
+                                    skipped_deep = true;
+                                    break;
+                                }
+                            }
                         }
-                        const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
+                        if (skipped_deep) break :blk null;
                         break :blk try self.finishHead(gpa, &scratch, target_x, img_len, stream);
                     };
-                    defer gpa.free(v_pred);
 
-                    fc.recordFull(u, v_pred);
-                    for (x, v_pred) |*xv, vp| {
-                        xv.* += dt * vp;
+                    if (v_pred_opt) |v_pred| {
+                        defer gpa.free(v_pred);
+                        dc.recordFullOutput(v_pred);
+                        fc.recordFull(u, v_pred);
+                        for (x, v_pred) |*xv, vp| {
+                            xv.* += dt * vp;
+                        }
+                    } else {
+                        dc.emitCachedOutput(v_forecast);
+                        for (x, v_forecast) |*xv, vp| {
+                            xv.* += dt * vp;
+                        }
                     }
                 } else {
                     fc.forecast(u, v_forecast);
@@ -360,6 +393,14 @@ pub const QwenImage21Dit = struct {
                         xv.* += dt * vp;
                     }
                 }
+            }
+            if (dc.isActive()) {
+                log.info("QwenImage21 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{
+                    dc.full_steps,
+                    cfg.steps,
+                    dc.skipped_steps,
+                    dc.last_rel_l1,
+                });
             }
             return x;
         }

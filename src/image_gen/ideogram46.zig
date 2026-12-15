@@ -16,6 +16,7 @@ const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
 const taylorseer = @import("taylorseer.zig");
+const dicache = @import("dicache.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -115,6 +116,9 @@ pub const SampleOptions = struct {
     alpha: f64 = 0.25,
     /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
     taylorseer: taylorseer.Config = .disabled,
+    /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
+    /// Takes precedence over `taylorseer` when both are enabled.
+    dicache: dicache.Config = .disabled,
 };
 
 /// Convert Flux.2 VAE latent (`[128, h_lat, w_lat]`) -> Ideogram 4.6 DiT latent space in-place.
@@ -409,8 +413,11 @@ pub const Ideogram46Dit = struct {
         defer gpa.free(img_tokens);
         const out_tokens = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * in_channels);
         defer gpa.free(out_tokens);
-        var fc = try taylorseer.Forecaster.init(gpa, out_tokens.len, opts.taylorseer);
+        const ts_cfg = if (opts.dicache.enabled) taylorseer.Config.disabled else opts.taylorseer;
+        var fc = try taylorseer.Forecaster.init(gpa, out_tokens.len, ts_cfg);
         defer fc.deinit(gpa);
+        var dc = try dicache.Controller.init(gpa, out_tokens.len, opts.dicache);
+        defer dc.deinit(gpa);
 
         for (0..opts.steps) |step| {
             const step_u32: u32 = @intCast(step);
@@ -421,13 +428,24 @@ pub const Ideogram46Dit = struct {
 
             if (fc.shouldComputeFull(step_u32, opts.steps)) {
                 imgToTokens(x, h_lat, w_lat, img_tokens);
-                try run.forwardStep(self, &sess, img_tokens, sigma, out_tokens, stream);
-                fc.recordFull(u, out_tokens);
+                const skipped = try run.forwardStep(self, &sess, img_tokens, sigma, out_tokens, &dc, step_u32, opts.steps, stream);
+                if (!skipped) {
+                    dc.recordFullOutput(out_tokens);
+                    fc.recordFull(u, out_tokens);
+                }
             } else {
                 fc.forecast(u, out_tokens);
             }
             // Model output is `-tokens_to_img(out_tokens)`; Euler update: x += v * dt.
             applyNegTokensEuler(out_tokens, h_lat, w_lat, dt, x);
+        }
+        if (dc.isActive()) {
+            log.info("Ideogram46 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{
+                dc.full_steps,
+                opts.steps,
+                dc.skipped_steps,
+                dc.last_rel_l1,
+            });
         }
         return x;
     }
@@ -709,8 +727,11 @@ const RunState = struct {
         img_tokens: []const f32,
         sigma: f32,
         out_tokens: []f32,
+        dc: ?*dicache.Controller,
+        step: u32,
+        total_steps: u32,
         stream: ?cuda.Stream,
-    ) Error!void {
+    ) Error!bool {
         _ = dit;
         const fns = sess.fns;
         const w_dev = sess.w_dev;
@@ -800,9 +821,10 @@ const RunState = struct {
             .stream = stream,
         }, .{ h_img_dev, a + self.off_biases + self.b_img_off, self.l_img, emb_dim });
 
-        // 3. Run 34 Single-Stream Transformer Blocks!
+        // 3. Run 34 Single-Stream Transformer Blocks (with optional `#96` DiCache shallow-probe exit)!
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-        for (sess.layout.layers) |ly| {
+        const probe_idx: u32 = if (dc) |c| c.cfg.probeLayerIndex(num_layers) else num_layers;
+        for (sess.layout.layers, 0..) |ly, li| {
             // 3a. AdaLN-4 modulation (`1 × 512 -> 1 × 18432`)
             try fns.launchConvrotLinear(
                 a + self.off_adaln_in,
@@ -924,6 +946,17 @@ const RunState = struct {
                 .block = .{ .x = 256 },
                 .stream = stream,
             }, .{ h_dev, a + self.off_q, w_dev + ly.ffn_norm2, gate_mlp, emb_dim, block_norm_eps });
+
+            // 3h. Optional DiCache online shallow probe (`#96`): DtoH <= 64 KiB sketch and skip deep blocks if stable.
+            if (dc) |c| {
+                if (c.isActive() and li == probe_idx and (c.shouldRunProbeOnly(step, total_steps) or step + 1 < total_steps)) {
+                    const n_probe = try dicache.copyProbeSketchFromDevice(h_img_dev, self.l_img, emb_dim, c.probeBuffer(), stream);
+                    if (c.evaluateProbe(step, total_steps, c.probeBuffer()[0..n_probe])) {
+                        c.emitCachedOutput(out_tokens);
+                        return true;
+                    }
+                }
+            }
         }
 
         // 4. FinalLayer on image tokens (`h[l_cond .. l_total]`):
@@ -959,6 +992,7 @@ const RunState = struct {
 
         if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
         try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_tokens), a + self.off_img_out);
+        return false;
     }
 };
 
@@ -994,7 +1028,7 @@ pub fn runSingleStep(
     defer gpa.free(out_tokens);
     imgToTokens(x_nchw, h_lat, w_lat, img_tokens);
 
-    try run.forwardStep(dit, &sess, img_tokens, sigma, out_tokens, stream);
+    _ = try run.forwardStep(dit, &sess, img_tokens, sigma, out_tokens, null, 0, 1, stream);
 
     const out_img = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * in_channels);
     @memset(out_img, 0.0);

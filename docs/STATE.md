@@ -211,8 +211,11 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   **`1.59×`** cold / `1.71×` compute at `SSIM 0.929`, `9/12` steps `SSIM 0.985`
   / `PSNR 36.16 dB`; Qwen-Image-2.1 Turbo 6-step `4/6` steps **`1,813 ms`**
   warm DiT = **`1.50×`** at `lat_cos 0.99688`, `5/6` steps `2,260 ms` =
-  `1.20×` at `lat_cos 0.99818`; output velocity beat block-residual on
-  Rectified Flow, `0.00 MiB` leak); open: `#96` DiCache.
+  `1.20×` at `lat_cos 0.99818`; Qwen-Image-2.1 Base 28-step (`shift=3.0`)
+  `12/28` steps **`5,340 ms`** = **`2.30×`** (`SSIM 0.9683`, `PSNR 29.70 dB`)
+  and `o1_s4` `10/28` steps **`4,501 ms`** = **`2.73×`** (`SSIM 0.9521`,
+  `PSNR 28.01 dB`, `+2.35 dB` over naive reuse); output velocity beat
+  block-residual on Rectified Flow, `0.00 MiB` leak); open: `#96` DiCache.
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#89` (`cuda/transfer.zig`,
   `scheduler.zig`/`http.zig` split), `#92` (hot-path DS: `sampler` SIMD+min-heap
   `11.1×` / `1.65×` live `top_k=0` decode, BPE `u64` `3.29×`/`14.9 M tok/s`,

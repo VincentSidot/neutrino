@@ -44,6 +44,7 @@
     // .tts_dir = "~/.cache/huggingface/hub/models--herimor--voxtream3/snapshots/<rev>",
     // .tts_mimi = "~/.cache/huggingface/hub/models--kyutai--moshiko-pytorch-bf16/snapshots/<rev>/tokenizer-e351c8d8-checkpoint125.safetensors",
     // .tts_voices_dir = "~/.local/share/neutrino/voices",
+    // .tts_lexicon = "~/.config/neutrino/pronunciation.zon", // optional FR/EN IPA overrides (#104)
     .tts_voice = "amy",
     .tts_ttl_s = 120,
     // .jev_model = "~/.local/share/neutrino/models/qwen-audio-3.1-jev-tiny-q8_0.gguf",

@@ -612,14 +612,11 @@ pub const Voxtream3Tts = struct {
         self.synthesizeStreamWithOptions(gpa, sreq.voice, sreq.language, feed, sink, cancel_flag, .{
             .seed = seed,
             .temperature = sreq.temperature orelse (if (style_opt != null) sp.temperature else defaults.temperature),
-            .shift_temperature = sreq.shift_temperature orelse 0.55,
+            .shift_temperature = sreq.shift_temperature,
             .top_p = sreq.top_p orelse defaults.top_p,
             .cfg_gamma = sreq.cfg_gamma orelse (if (style_opt != null) sp.cfg_gamma else defaults.cfg_gamma),
             .use_rate_cfg_gamma = (sreq.cfg_gamma == null and style_opt == null),
             .mog_cfg_gamma = sreq.mog_cfg_gamma orelse defaults.mog_cfg_gamma,
-            .start_retry_frames = 12,
-            .start_retry_attempts = 2,
-            .start_lead_in_frames = 1,
             .speaking_rate = speaking_rate,
         }) catch |err| switch (err) {
             error.Aborted => return error.Aborted,
@@ -1118,8 +1115,9 @@ pub const Voxtream3Tts = struct {
                         try row_src_end.append(gpa, last_src_end);
                         eos_appended = true;
                     }
-                    // Keep `phone_former`'s full 6x5=30 phoneme lookahead receptive field populated (`#109`).
-                    if (owned_rows.items.len > encoded_len and (eos_appended or cursor.max_idx + 28 >= encoded_len)) {
+                    // Refresh `phone_former` lazily as cursor nears the end of encoded rows
+                    // (avoid rewriting live contextual embeddings mid-word on every chunk).
+                    if (owned_rows.items.len > encoded_len and (eos_appended or cursor.max_idx + 8 >= encoded_len)) {
                         encoded_len = @intCast(owned_rows.items.len);
                         _ = try self.refreshPhoneEmbeddings(
                             wl,
@@ -1352,7 +1350,7 @@ pub const Voxtream3Tts = struct {
         self.synthesizeWithOptions(gpa, req, sink, cancel_flag, .{
             .seed = seed,
             .temperature = req.temperature orelse (if (style_opt != null) sp.temperature else defaults.temperature),
-            .shift_temperature = req.shift_temperature orelse 0.55,
+            .shift_temperature = req.shift_temperature,
             .top_p = req.top_p orelse defaults.top_p,
             .cfg_gamma = req.cfg_gamma orelse (if (style_opt != null) sp.cfg_gamma else defaults.cfg_gamma),
             .use_rate_cfg_gamma = (req.cfg_gamma == null and style_opt == null),

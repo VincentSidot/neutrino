@@ -465,10 +465,9 @@ pub const PhonemeVocab = struct {
                 }
 
                 const hit_opt = lex.lookup(core);
-                const is_en_word = if (hit_opt) |e|
-                    e.kind == .en
-                else
-                    lexicon_mod.looksLikeEnglishTechWord(core);
+                // Only split a clause for explicit `.en` lexicon overrides; `espeak-ng -v fr`
+                // already handles inline English loanwords (`(en)...(fr)`) without breaking prosody.
+                const is_en_word = if (hit_opt) |e| e.kind == .en else false;
 
                 if (hit_opt) |entry| {
                     switch (entry.kind) {
@@ -1190,7 +1189,17 @@ test "PhonemeVocab encodeTextRich applies IPA lexicon, EN-in-FR code-switching, 
     var vocab = try PhonemeVocab.parseJson(gpa, raw_vocab);
     defer vocab.deinit();
 
-    // Verify direct IPA ("GPU"), EN switch ("benchmark"), FR spoken-form ("185.6 tok/s"), and per-row lang_id!
+    // Add explicit `.ipa` and `.en` user overrides to exercise both inline `.rewrite`
+    // and explicit user `.ipa`/`.en` + elision paths cleanly.
+    _ = try lex.loadOverridesText(
+        \\.{
+        \\    .api = "ipa:a_p_e_i",
+        \\    .endpoint = "en",
+        \\}
+    );
+
+    // Verify default unbroken FR clause (`GPU`, `benchmark` via native espeak `(en)`, `185.6 tok/s`)
+    // and per-row lang_id switching!
     var enc = try vocab.encodeTextRich(gpa, &ph, "fr", "Le GPU benchmark à 185.6 tok/s.", .{
         .lexicon = &lex,
         .base_lang_id = 12,

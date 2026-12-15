@@ -219,14 +219,15 @@ pub const VoiceStyle = enum(u8) {
         return @tagName(self);
     }
 
-    /// Returns tuned prosodic parameters (`speaking_rate`, `temperature`, `cfg_gamma`).
+    /// Returns gentle prosodic parameters (`speaking_rate`, `temperature`, `cfg_gamma`)
+    /// tuned to avoid choppy duration locking when sharing a single `.vxp` prompt.
     pub fn params(self: VoiceStyle) Params {
         return switch (self) {
             .neutral => .{ .speaking_rate = null, .temperature = 0.70, .cfg_gamma = 2.0 },
-            .warm => .{ .speaking_rate = 3.9, .temperature = 0.72, .cfg_gamma = 2.0 },
-            .excited => .{ .speaking_rate = 4.4, .temperature = 0.78, .cfg_gamma = 1.9 },
-            .calm => .{ .speaking_rate = 3.5, .temperature = 0.62, .cfg_gamma = 2.1 },
-            .serious => .{ .speaking_rate = 3.9, .temperature = 0.62, .cfg_gamma = 2.3 },
+            .warm => .{ .speaking_rate = null, .temperature = 0.72, .cfg_gamma = 2.0 },
+            .excited => .{ .speaking_rate = 4.2, .temperature = 0.74, .cfg_gamma = 1.95 },
+            .calm => .{ .speaking_rate = 3.7, .temperature = 0.68, .cfg_gamma = 2.0 },
+            .serious => .{ .speaking_rate = null, .temperature = 0.68, .cfg_gamma = 2.0 },
         };
     }
 };

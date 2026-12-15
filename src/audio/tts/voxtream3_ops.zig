@@ -38,10 +38,11 @@ pub const mog_latent_dim: u32 = 256;
 pub const mog_num_components: u32 = 1024;
 /// Low-rank basis rank of each MoG component (`64`).
 pub const mog_low_rank: u32 = 64;
-/// Maximum phoneme sequence length supported by GPU scratch buffers.
-pub const max_phone_seq: u32 = 512;
-/// Maximum audio frame sequence length supported by `temp_former` KV cache.
-pub const max_audio_seq: u32 = 768;
+/// Maximum phoneme sequence length supported by GPU scratch buffers (`1024` = ~770 phonemes
+/// past a 20 s voice prompt, preventing mid-reply EOS truncation on long turns).
+pub const max_phone_seq: u32 = 1024;
+/// Maximum audio frame sequence length supported by `temp_former` KV cache (`1536` = ~102 s past a 20 s prompt).
+pub const max_audio_seq: u32 = 1536;
 /// Delay between semantic token `c0` and acoustic codebooks (`1` frame = 80 ms).
 pub const audio_delay_frames: u32 = 1;
 

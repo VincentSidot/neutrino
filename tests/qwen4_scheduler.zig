@@ -448,4 +448,68 @@ test "qwen4 continuous scheduler 12-client stress, CoW radix, swapOut, and zero 
         try testing.expectEqual(@as(u32, 0), sched.poolStats().used_pages);
         std.debug.print("Phase 5 (#47) Session Cancel -> Resubmit & Merge PASS: 100% bit-exact, 0 page leaks\n", .{});
     }
+
+    // -------------------------------------------------------------------------
+    // Phase 6 (#93): ASD regret-gated suffix reuse sweep on solo MTP (`eps = 0..0.5`).
+    // -------------------------------------------------------------------------
+    {
+        const asd_prompt = dump.manifest.tokens[0..256];
+        const eps_grid = [_]f32{ 0.0, 0.05, 0.10, 0.25, 0.50 };
+        var strict_tokens: []u32 = &.{};
+        defer if (strict_tokens.len > 0) gpa.free(strict_tokens);
+
+        std.debug.print("\nPhase 6 (#93) ASD regret-threshold sweep (256-tok prompt, 128 gen tokens, greedy MTP):\n", .{});
+        for (eps_grid) |eps| {
+            sched.clearRadixCache();
+            sched.setAsdConfig(serve.asd.AsdConfig.withEps(eps));
+            sched.resetAsdStats();
+
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            const req_id = try sched.submit(asd_prompt, .{
+                .max_tokens = 128,
+                .sampling = .{ .temperature = 0.0 },
+            }, null);
+            try sched.runUntilIdle();
+            const t1 = std.Io.Timestamp.now(io, .awake);
+
+            const info = sched.requestInfo(req_id).?;
+            try testing.expectEqual(serve.scheduler.RequestStatus.finished, info.status);
+            const elapsed_s = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e9;
+            const tok_s = if (elapsed_s > 0.0) @as(f64, @floatFromInt(info.generated_tokens.len)) / elapsed_s else 0.0;
+            const st = sched.asdStats();
+
+            if (eps == 0.0) {
+                strict_tokens = try gpa.dupe(u32, info.generated_tokens);
+            }
+            var exact_prefix: usize = 0;
+            for (strict_tokens, info.generated_tokens) |a, b| {
+                if (a != b) break;
+                exact_prefix += 1;
+            }
+            std.debug.print(
+                "  [ASD eps={d:.2}] gen={d} tok | {d:.1} tok/s | strict_acc={d:.2} asd_acc={d:.2} | relaxed={d} salvaged={d} mean_regret={d:.4} | match_prefix={d}\n",
+                .{
+                    eps,
+                    info.generated_tokens.len,
+                    tok_s,
+                    st.meanStrictAccepted(),
+                    st.meanAsdAccepted(),
+                    st.relaxed_tokens,
+                    st.salvaged_suffix_tokens,
+                    st.meanRegretPerRelaxed(),
+                    exact_prefix,
+                },
+            );
+            sched.reapFinished(req_id);
+        }
+        // Reset ASD to strict disabled and confirm bit-exact restoration.
+        sched.setAsdConfig(.{});
+        sched.clearRadixCache();
+        const check_ref = try runSoloReference(&sched, gpa, asd_prompt, 128);
+        defer gpa.free(check_ref.tokens);
+        try testing.expectEqualSlices(u32, strict_tokens, check_ref.tokens);
+        sched.clearRadixCache();
+        try testing.expectEqual(@as(u32, 0), sched.poolStats().used_pages);
+        std.debug.print("Phase 6 (#93) ASD PASS: eps=0.0 bit-exact restored, 0 page leaks\n", .{});
+    }
 }

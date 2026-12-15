@@ -746,12 +746,20 @@ pub fn Pool(comptime Spec: type) type {
             main_stream: ?cuda.Stream,
         ) Error!void {
             // 1. Finalize any completed async H2D promotions (non-blocking `cuEventQuery`).
+            //    Track keys promoted AFTER the GPU ran this step so `moe_log` CASE accounting
+            //    classifies them with the residency the GPU actually observed.
+            var just_promoted: [max_inflight]u32 = undefined;
+            var n_just_promoted: usize = 0;
             for (&self.inflight) |*inf| {
                 if (!inf.active or inf.quarantined) continue;
                 if (try inf.event.query()) {
                     const key = inf.expert_key;
                     const l = key / ne;
                     const e = key % ne;
+                    if (n_just_promoted < max_inflight) {
+                        just_promoted[n_just_promoted] = key;
+                        n_just_promoted += 1;
+                    }
                     self.expert_slot[key] = inf.slot_id;
                     self.slot_owner[inf.slot_id] = key;
                     self.tracker.setResident(l, e, true);
@@ -786,7 +794,17 @@ pub fn Pool(comptime Spec: type) type {
                             const exp = raw & ~case_skip.moe_log_skip_bit;
                             self.case_stats.total_routed += 1;
                             self.case_stats.total_skipped += 1;
-                            if (exp < ne and self.expert_slot[l * ne + exp] == invalid_slot) {
+                            const key: u32 = @intCast(l * ne + exp);
+                            var was_cold = exp < ne and self.expert_slot[key] == invalid_slot;
+                            if (!was_cold) {
+                                for (just_promoted[0..n_just_promoted]) |pk| {
+                                    if (pk == key) {
+                                        was_cold = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (was_cold) {
                                 self.case_stats.cold_skipped += 1;
                             } else {
                                 self.case_stats.hot_skipped += 1;

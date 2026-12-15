@@ -23,6 +23,72 @@ const ideogram_mod = @import("ideogram46.zig");
 const te_mod = @import("qwen3vl.zig");
 
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.image_gen);
+
+/// Host-RAM single-entry prompt conditioning cache (`<= 16 MiB`, `#86`).
+///
+/// Keyed by exact tokenized prompt IDs (guarded by a Wyhash fast path), so
+/// seed re-rolls or resolution/step tweaks on the same prompt skip the
+/// ephemeral 6.75 GiB `Qwen3-VL 8B` text encoder completely (`0.0 ms` TE).
+pub const PromptCondCache = struct {
+    /// Hard host-RAM cap (`16 MiB`, covers both Qwen-Image-2.1 and 13-tap Ideogram 4.6 prompts).
+    pub const max_cached_bytes: usize = 16 * 1024 * 1024;
+
+    /// Borrowed view returned on cache hit (valid until the next `storeOwned`/`deinit`).
+    pub const Hit = struct {
+        hidden: []const f32,
+        n_tokens: u32,
+        dim: u32,
+    };
+
+    hash: u64 = 0,
+    tokens: []u32 = &.{},
+    hidden: []f32 = &.{},
+    n_tokens: u32 = 0,
+    dim: u32 = 0,
+
+    /// Free owned token key and cached conditioning tensor.
+    pub fn deinit(self: *PromptCondCache, gpa: Allocator) void {
+        if (self.tokens.len > 0) gpa.free(self.tokens);
+        if (self.hidden.len > 0) gpa.free(self.hidden);
+        self.* = .{};
+    }
+
+    /// Look up cached conditioning by exact token-ID match.
+    pub fn lookup(self: *const PromptCondCache, ids: []const u32) ?Hit {
+        if (ids.len == 0 or self.tokens.len != ids.len or self.hidden.len == 0) return null;
+        if (self.hash != hashIds(ids)) return null;
+        if (!std.mem.eql(u32, self.tokens, ids)) return null;
+        return .{ .hidden = self.hidden, .n_tokens = self.n_tokens, .dim = self.dim };
+    }
+
+    /// Take ownership of `hidden` (`gpa`-allocated) if it fits under `max_cached_bytes`.
+    /// Returns `true` when ownership was transferred into the cache (caller must NOT free `hidden`);
+    /// returns `false` when over cap (caller retains ownership and must free `hidden`).
+    pub fn storeOwned(
+        self: *PromptCondCache,
+        gpa: Allocator,
+        ids: []const u32,
+        hidden: []f32,
+        n_tokens: u32,
+        dim: u32,
+    ) error{OutOfMemory}!bool {
+        if (ids.len == 0 or hidden.len == 0) return false;
+        if (hidden.len * @sizeOf(f32) > max_cached_bytes) return false;
+        const tok_copy = try gpa.dupe(u32, ids);
+        self.deinit(gpa);
+        self.hash = hashIds(ids);
+        self.tokens = tok_copy;
+        self.hidden = hidden;
+        self.n_tokens = n_tokens;
+        self.dim = dim;
+        return true;
+    }
+
+    fn hashIds(ids: []const u32) u64 {
+        return std.hash.Wyhash.hash(0x517cc1b727220a95, std.mem.sliceAsBytes(ids));
+    }
+};
 
 /// Unified host-level VRAM arbitration hook (`cuda.transfer.ResourceHook`).
 pub const VramHooks = cuda.transfer.ResourceHook;
@@ -103,6 +169,7 @@ pub const QwenImage21Pipeline = struct {
     model_name: []const u8,
     cuda_ctx: ?cuda.Context = null,
     vram_hooks: ?VramHooks = null,
+    te_cache: PromptCondCache = .{},
     mu: std.Io.Mutex = .init,
 
     /// Load kernel module, HF BPE tokenizer, and parse all 3 Safetensors headers (`0 MiB` weight VRAM).
@@ -140,6 +207,7 @@ pub const QwenImage21Pipeline = struct {
 
     /// Release all CPU resources and the CUDA kernel module.
     pub fn deinit(self: *QwenImage21Pipeline, gpa: Allocator) void {
+        self.te_cache.deinit(gpa);
         self.vae.deinit(gpa);
         self.dit.deinit(gpa);
         self.te.deinit(gpa);
@@ -221,16 +289,37 @@ pub const QwenImage21Pipeline = struct {
         var tok_res = try tokenizeQwenImage21Prompt(gpa, &self.tok, req.prompt, req.ref_images.len);
         defer tok_res.deinit(gpa);
 
-        // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB).
-        const t_te0 = std.Io.Timestamp.now(io, .awake);
-        var cond = blk: {
-            try self.acquireVram(7600 * 1024 * 1024);
-            defer self.releaseVram();
-            break :blk try self.te.encodeTokens(gpa, io, &self.fns, tok_res.ids, .{ .crop_system_turn = true }, null);
-        };
-        defer cond.deinit(gpa);
-        const t_te1 = std.Io.Timestamp.now(io, .awake);
-        const te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
+        // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB), skipped on prompt cache hit (`#86`).
+        var uncached_cond: ?te_mod.TextConditioning = null;
+        defer if (uncached_cond) |*c| c.deinit(gpa);
+
+        var cond_hidden: []const f32 = &.{};
+        var cond_n_tokens: u32 = 0;
+        var te_ms: f64 = 0.0;
+        if (self.te_cache.lookup(tok_res.ids)) |hit| {
+            cond_hidden = hit.hidden;
+            cond_n_tokens = hit.n_tokens;
+            log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
+        } else {
+            const t_te0 = std.Io.Timestamp.now(io, .awake);
+            const cond = blk: {
+                try self.acquireVram(7600 * 1024 * 1024);
+                defer self.releaseVram();
+                break :blk try self.te.encodeTokens(gpa, io, &self.fns, tok_res.ids, .{ .crop_system_turn = true }, null);
+            };
+            const t_te1 = std.Io.Timestamp.now(io, .awake);
+            te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
+            const cached = self.te_cache.storeOwned(gpa, tok_res.ids, cond.hidden, cond.n_tokens, cond.dim) catch false;
+            if (cached) {
+                const hit = self.te_cache.lookup(tok_res.ids).?;
+                cond_hidden = hit.hidden;
+                cond_n_tokens = hit.n_tokens;
+            } else {
+                cond_hidden = cond.hidden;
+                cond_n_tokens = cond.n_tokens;
+                uncached_cond = cond;
+            }
+        }
 
         // 4. Ephemeral Qwen-Image-2.1 32L DiT denoising (~8-10 GiB -> 0 MiB).
         const noise = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * 64);
@@ -249,8 +338,8 @@ pub const QwenImage21Pipeline = struct {
                 noise,
                 h_lat,
                 w_lat,
-                cond.hidden,
-                cond.n_tokens,
+                cond_hidden,
+                cond_n_tokens,
                 ref_latents.items,
                 tok_res.image_slots,
                 .{ .steps = req.steps orelse 6, .shift = req.shift, .use_prefix_cache = true },
@@ -313,6 +402,7 @@ pub const Ideogram46Pipeline = struct {
     model_name: []const u8,
     cuda_ctx: ?cuda.Context = null,
     vram_hooks: ?VramHooks = null,
+    te_cache: PromptCondCache = .{},
     mu: std.Io.Mutex = .init,
 
     /// Load kernel module, HF BPE tokenizer, and parse all 3 Safetensors headers (`0 MiB` weight VRAM).
@@ -350,6 +440,7 @@ pub const Ideogram46Pipeline = struct {
 
     /// Release all host resources (`0 MiB` GPU VRAM was resident).
     pub fn deinit(self: *Ideogram46Pipeline, gpa: Allocator) void {
+        self.te_cache.deinit(gpa);
         self.vae.deinit();
         self.dit.deinit(gpa);
         self.te.deinit(gpa);
@@ -425,19 +516,41 @@ pub const Ideogram46Pipeline = struct {
         const ids = try tokenizeIdeogram4Prompt(gpa, &self.tok, req.prompt);
         defer gpa.free(ids);
 
-        // 3. Ephemeral Qwen3-VL 8B 13-layer tap encoder (`[seq, 53248]`, `~7.4 GiB -> 0 MiB`).
-        const t_te0 = std.Io.Timestamp.now(io, .awake);
-        var cond = blk: {
-            try self.acquireVram(7600 * 1024 * 1024);
-            defer self.releaseVram();
-            break :blk try self.te.encodeTokens(gpa, io, &self.fns, ids, .{
-                .crop_system_turn = false,
-                .tap_layers = &te_mod.ideogram4_tap_layers,
-            }, null);
-        };
-        defer cond.deinit(gpa);
-        const t_te1 = std.Io.Timestamp.now(io, .awake);
-        const te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
+        // 3. Ephemeral Qwen3-VL 8B 13-layer tap encoder (`[seq, 53248]`, `~7.4 GiB -> 0 MiB`),
+        //    skipped completely on prompt cache hit (`0.0 ms`, `#86`).
+        var uncached_cond: ?te_mod.TextConditioning = null;
+        defer if (uncached_cond) |*c| c.deinit(gpa);
+
+        var cond_hidden: []const f32 = &.{};
+        var cond_n_tokens: u32 = 0;
+        var te_ms: f64 = 0.0;
+        if (self.te_cache.lookup(ids)) |hit| {
+            cond_hidden = hit.hidden;
+            cond_n_tokens = hit.n_tokens;
+            log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
+        } else {
+            const t_te0 = std.Io.Timestamp.now(io, .awake);
+            const cond = blk: {
+                try self.acquireVram(7600 * 1024 * 1024);
+                defer self.releaseVram();
+                break :blk try self.te.encodeTokens(gpa, io, &self.fns, ids, .{
+                    .crop_system_turn = false,
+                    .tap_layers = &te_mod.ideogram4_tap_layers,
+                }, null);
+            };
+            const t_te1 = std.Io.Timestamp.now(io, .awake);
+            te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
+            const cached = self.te_cache.storeOwned(gpa, ids, cond.hidden, cond.n_tokens, cond.dim) catch false;
+            if (cached) {
+                const hit = self.te_cache.lookup(ids).?;
+                cond_hidden = hit.hidden;
+                cond_n_tokens = hit.n_tokens;
+            } else {
+                cond_hidden = cond.hidden;
+                cond_n_tokens = cond.n_tokens;
+                uncached_cond = cond;
+            }
+        }
 
         // 4. Ephemeral Ideogram 4.6 34L DiT denoising (`~9.5 GiB -> 0 MiB`).
         const noise = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * ideogram_mod.in_channels);
@@ -456,8 +569,8 @@ pub const Ideogram46Pipeline = struct {
                 noise,
                 h_lat,
                 w_lat,
-                cond.hidden,
-                cond.n_tokens,
+                cond_hidden,
+                cond_n_tokens,
                 ref_latents.items,
                 .{ .steps = req.steps orelse 12 },
                 null,
@@ -676,4 +789,38 @@ fn fillGaussian(buf: []f32, seed: u64) void {
         buf[i + 1] = @floatCast(mag * @sin(ang));
     }
     if (i < buf.len) buf[i] = 0.0;
+}
+
+test "PromptCondCache hit, miss, replacement, and size cap" {
+    const gpa = std.testing.allocator;
+    var cache: PromptCondCache = .{};
+    defer cache.deinit(gpa);
+
+    const k1 = [_]u32{ 10, 20, 30 };
+    const k2 = [_]u32{ 10, 20, 31 };
+    try std.testing.expect(cache.lookup(&k1) == null);
+
+    const h1 = try gpa.alloc(f32, 6);
+    @memcpy(h1, &[_]f32{ 1, 2, 3, 4, 5, 6 });
+    try std.testing.expect(try cache.storeOwned(gpa, &k1, h1, 3, 2));
+
+    const hit1 = cache.lookup(&k1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 3), hit1.n_tokens);
+    try std.testing.expectEqual(@as(u32, 2), hit1.dim);
+    try std.testing.expectEqual(@as(f32, 6.0), hit1.hidden[5]);
+    try std.testing.expect(cache.lookup(&k2) == null);
+
+    // Replace previous entry without leaking `h1` or `k1`.
+    const h2 = try gpa.alloc(f32, 4);
+    @memcpy(h2, &[_]f32{ 9, 8, 7, 6 });
+    try std.testing.expect(try cache.storeOwned(gpa, &k2, h2, 2, 2));
+    try std.testing.expect(cache.lookup(&k1) == null);
+    const hit2 = cache.lookup(&k2) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f32, 9.0), hit2.hidden[0]);
+
+    // Reject oversized tensors (> 16 MiB) while leaving existing entry intact.
+    const big = try gpa.alloc(f32, PromptCondCache.max_cached_bytes / @sizeOf(f32) + 1);
+    defer gpa.free(big);
+    try std.testing.expect(!try cache.storeOwned(gpa, &k1, big, 1024, 4096));
+    try std.testing.expect(cache.lookup(&k2) != null);
 }

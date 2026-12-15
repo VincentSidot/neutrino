@@ -75,8 +75,8 @@ and coordinate VRAM headroom dynamically with `ElasticExpertPool` via
 | **STT** (`src/audio/stt/`) | Cohere Transcribe 2.0 Nano (`Q4_K` / `Q8_0`, 13 kernels) | **`172.0 ms`** (`64× RT`, `Q4_K`) / `195.5 ms` (`56× RT`, `Q8_0`) on 11 s `jfk` | `0 -> ~0.85–1.06 GiB` (TTL) | Exact vs `CrispASR`, `3.95 %` FR WER, `0` silence hallucinations |
 | **TTS** (`src/audio/tts/`) | VoXtream3 + Mimi (`Q8_0`/FP16, `dp4a`, per-frame CUDA Graphs) | Direct TTFA **`~26–32.7 ms`**, **`RTF 0.091`** (`11× RT`); live `tau voice` TTFA **`188–229 ms`** | `0 -> ~0.72–0.94 GiB` (`-24 %` via `cbb19fe`, TTL) | `100 %` char-exact FR STT round-trip, Mimi `cos 0.9999`, `< 5 ms` barge-in |
 | **Audio Decide** (`src/audio/jev/`) | `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`, GPU Whisper mel + 4-slot prefix cache, 15 kernels) | **`9.66 ms`** E2E (`9.48 ms` GPU, **`73×`** vs CPU ONNX) | `0 -> +800 MiB` (`embed_tokens` `508 MiB` host/disk, TTL) | `mel cos 1.000000`, Mood `logits_cos 0.999985`, EOU `-11.47` vs `-11.43` |
-| **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`3.37 s`** warm (`1024×1024`, 6 steps = **`462–464 ms/step`**, **`214.8 TOPS`** GEMM / `88.4 TOPS` FA128 + `552–586 ms` VAE; `6.44 s` cold; **`~5.0×`** vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage) | RGBA VAE `PSNR 52.11 dB`, E2E `cos 0.9971` / `SSIM 0.958` vs ComfyUI |
-| **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`9.70 s`** warm (`1024×1024`, 12 steps = **`718.9 ms/step`**, `114.4 TOPS` E2E + `1,075 ms` Flux2 VAE; `1.17 s` TE) | `0 MiB` at rest (ephemeral stage-by-stage) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.73 dB`, DiT `cos 0.9994` |
+| **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`3.37 s`** warm (`1024×1024`, 6 steps = **`462–464 ms/step`**, **`214.8 TOPS`** GEMM / `88.4 TOPS` FA128 + `552–586 ms` VAE); **`5.42 s`** cold (`4.68 s` TE cache hit; `12.08 GB/s` PCIe; **`~5.0×`** warm vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage; `<= 16 MiB` host TE cache) | RGBA VAE `PSNR 52.11 dB`, E2E `cos 0.9971` / `SSIM 0.958` vs ComfyUI |
+| **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`9.84 s`** cold / **`9.24 s`** TE-hit (`1024×1024`, 12 steps = `7.94 s` incl. `8.93 GiB` load / `~599 ms/step` compute + `603 ms` TE + `1,082 ms` warm VAE; **`1.22–2.08×`** vs ComfyUI `12.02–20.49 s` swap) | `0 MiB` at rest (ComfyUI holds `6.66–21.1 GiB` VRAM) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.73 dB`, DiT `cos 0.9994` |
 
 ### Precision policy & what "lossless" means (`#54`)
 
@@ -185,10 +185,14 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `convrotGemmInt8Imma` `76.4 -> 214.8 TOPS` `2.81×`, `flashAttnInt8Imma128`
   `53.8 -> 88.4 TOPS` `1.64×`, `flashAttnInt8Imma256` `cp.async` V overlap +
   `ldmatrix.x4` `0` spills, `vaeConv2dHmma` `128×128×32` 8-warp `991 -> 552 ms`
-  RGBA / `1,415 -> 1,075 ms` Flux2; Qwen-Image-2.1 warm `7.21 -> 3.37 s`,
-  Ideogram 4.6 warm `~15.5 -> 9.70 s`); open: `#86` async double-buffered PCIe
-  streaming + prompt TE cache + Ideogram 4.6 vs ComfyUI bench, `#95` TaylorSeer
-  / `#96` DiCache.
+  RGBA / `1,415 -> 1,075 ms` Flux2; Qwen-Image-2.1 warm `7.21 -> 3.37 s`),
+  `#86` closed (`cuda.transfer.uploadFileSpans` upgraded to async double-buffered
+  `2×16 MiB` write-combined `pread + cuMemcpyHtoDAsync` hitting **`12.08 GB/s`**
+  = `95%` PCIe Gen3 x16 ceiling, `-49.2%` DiT load `1,183 -> 600.8 ms`, TE
+  `1,172 -> 603 ms`; `PromptCondCache` `<= 16 MiB` host RAM `0.0 ms` same-prompt
+  TE hit; Qwen-Image-2.1 cold `5.42 s` / `4.68 s` TE-hit; Ideogram 4.6 cold
+  `9.84 s` / `9.24 s` TE-hit vs ComfyUI `--use-ck-attention` `12.02–20.49 s`
+  stage-swap); open: `#95` TaylorSeer / `#96` DiCache.
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#89` (`cuda/transfer.zig`,
   `scheduler.zig`/`http.zig` split), `#92` (hot-path DS: `sampler` SIMD+min-heap
   `11.1×` / `1.65×` live `top_k=0` decode, BPE `u64` `3.29×`/`14.9 M tok/s`,

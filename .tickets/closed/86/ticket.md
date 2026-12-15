@@ -1,7 +1,7 @@
 ---
 id: 86
 title: Eliminate image_gen cold-start I/O overhead (async double-buffered PCIe streaming, optional pinned host cache / idle TTL, Ideogram 4.6 vs ComfyUI bench)
-status: OPEN
+status: CLOSED
 priority: medium
 area: runtime
 target: lot15-image-gen-perf
@@ -36,6 +36,7 @@ Once compute kernels are accelerated (#85), cold-start weight loading (`~1.5-4.5
 ## Log
 
 - 2026-12-14 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Upgraded cuda.transfer.uploadFileSpans to async double-buffered 2x16 MiB write-combined pread + cuMemcpyHtoDAsync with contiguous span coalescing: Qwen-Image-2.1 6.76 GiB DiT load dropped 1,183.1 ms (6.13 GB/s) -> 600.8 ms (12.08 GB/s, -49.2%, 95% of PCIe Gen3 x16 ceiling); Qwen3-VL 8B TE dropped 1,232 -> 741 ms (Qwen2.1) and 1,172 -> 603 ms (Ideogram 4.6 13-tap). Added <=16 MiB host PromptCondCache in src/image_gen/pipeline.zig for both QwenImage21Pipeline and Ideogram46Pipeline (0.0 ms TE on same-prompt re-rolls, leak-checked unit test). Head-to-head Ideogram 4.6 1024x1024 12-step vs ComfyUI 0.48 (--use-ck-attention, RTX 3090 37-69 C, 1590-1815 MHz): Neutrino 9.84 s cold / 9.24 s TE-hit (TE 0.60 s + DiT 7.94 s incl. 8.93 GiB upload / ~599 ms/step compute + VAE 1.30 s, 0.00 MiB VRAM at rest) vs ComfyUI 20.49 s cold-1 / 12.02 s page-cached swap (TE 1.06 s + DiT 7.42 s + VAE 0.27 s + swap 3.27 s, holding 6.66-11.64 GiB VRAM; 6.33 s warm resident DiT holding 21.08 GiB VRAM, OOM at 22.81 GiB if unswapped). Qwen-Image-2.1 full cold E2E dropped 8.77 -> 5.42 s (4.68 s TE-hit), 0.00 MiB leak.
 
 ## Attachments
 

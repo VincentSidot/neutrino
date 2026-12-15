@@ -8,12 +8,14 @@ const std = @import("std");
 const driver = @import("driver.zig");
 const device = @import("device.zig");
 const memory = @import("memory.zig");
+const stream_mod = @import("stream.zig");
 
 /// Hard card-wide VRAM safety ceiling (`22 GiB`) matching `AGENTS.md` machine safety.
 pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
 
-/// Default pinned staging chunk size (`64 MiB`) for file-to-GPU weight streaming.
-pub const default_stage_bytes: usize = 64 * 1024 * 1024;
+/// Default total pinned staging budget (`32 MiB`, split into `2 x 16 MiB`
+/// double-buffered async slots) for file-to-GPU weight streaming (`#86`).
+pub const default_stage_bytes: usize = 32 * 1024 * 1024;
 
 /// Generic host-level GPU VRAM lease hook (wired to `VramArbiter` by `neutrino-serve`).
 ///
@@ -66,9 +68,10 @@ pub const FileSpan = struct {
     n_bytes: u64,
 };
 
-/// Streams `spans` from `path` into `dev_base` through a single reusable pinned
-/// host staging buffer capped at `stage_cap_bytes` (typically `default_stage_bytes`).
-/// Ready to upgrade to double-buffered `pread + cuMemcpyHtoDAsync` in `#86`.
+/// Streams `spans` from `path` into `dev_base` using async double-buffered
+/// `pread` + `cuMemcpyHtoDAsync` overlap on a dedicated non-blocking stream
+/// (`#86`). Total pinned staging memory is capped at `stage_cap_bytes`
+/// (split into two write-combined slots so host reads overlap PCIe H2D DMA).
 pub fn uploadFileSpans(
     io: std.Io,
     path: []const u8,
@@ -78,15 +81,9 @@ pub fn uploadFileSpans(
 ) UploadError!void {
     if (spans.len == 0) return;
 
-    var max_span: u64 = 0;
-    for (spans) |sp| {
-        if (sp.n_bytes > max_span) max_span = sp.n_bytes;
-    }
-    if (max_span == 0) return;
-
-    const stage_len: usize = @intCast(@min(max_span, @as(u64, @max(stage_cap_bytes, 1))));
-    const stage = try memory.hostAlloc(stage_len, .{});
-    defer memory.freeHost(stage) catch |err| std.log.warn("cuda.transfer stage freeHost failed: {t}", .{err});
+    var total_bytes: u64 = 0;
+    for (spans) |sp| total_bytes += sp.n_bytes;
+    if (total_bytes == 0) return;
 
     const file = (if (std.Io.Dir.path.isAbsolute(path))
         std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only })
@@ -94,18 +91,126 @@ pub fn uploadFileSpans(
         std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only })) catch return error.OpenFailed;
     defer file.close(io);
 
-    for (spans) |sp| {
-        var rem: u64 = sp.n_bytes;
-        var off: u64 = 0;
-        while (rem > 0) {
-            const chunk: usize = @intCast(@min(rem, @as(u64, stage_len)));
-            const n = file.readPositionalAll(io, stage[0..chunk], sp.file_off + off) catch return error.ReadFailed;
-            if (n != chunk) return error.ReadFailed;
-            try memory.copyHtoD(dev_base + sp.dev_off + off, stage[0..chunk]);
-            off += chunk;
-            rem -= chunk;
+    const budget: usize = @max(stage_cap_bytes, 4096);
+    const half_budget: usize = @max(budget / 2, 4096);
+
+    // Tiny uploads (<= 4 MiB or fitting inside one slot with a single span): skip stream/event setup.
+    if (total_bytes <= 4 * 1024 * 1024) {
+        const stage_len: usize = @intCast(@min(total_bytes, @as(u64, budget)));
+        const stage = try memory.hostAlloc(stage_len, .{ .writecombined = true });
+        defer memory.freeHost(stage) catch |err| std.log.warn("cuda.transfer stage freeHost failed: {t}", .{err});
+
+        for (spans) |sp| {
+            var rem: u64 = sp.n_bytes;
+            var off: u64 = 0;
+            while (rem > 0) {
+                const chunk: usize = @intCast(@min(rem, @as(u64, stage_len)));
+                const n = file.readPositionalAll(io, stage[0..chunk], sp.file_off + off) catch return error.ReadFailed;
+                if (n != chunk) return error.ReadFailed;
+                try memory.copyHtoD(dev_base + sp.dev_off + off, stage[0..chunk]);
+                off += chunk;
+                rem -= chunk;
+            }
+        }
+        return;
+    }
+
+    const slot_len: usize = @intCast(@min(total_bytes, @as(u64, half_budget)));
+    var bufs: [2]memory.HostBuffer = undefined;
+    bufs[0] = try memory.hostAlloc(slot_len, .{ .writecombined = true });
+    defer memory.freeHost(bufs[0]) catch |err| std.log.warn("cuda.transfer slot0 freeHost failed: {t}", .{err});
+    bufs[1] = try memory.hostAlloc(slot_len, .{ .writecombined = true });
+    defer memory.freeHost(bufs[1]) catch |err| std.log.warn("cuda.transfer slot1 freeHost failed: {t}", .{err});
+
+    const copy_stream = try stream_mod.Stream.create(.{ .non_blocking = true });
+    defer copy_stream.destroy() catch |err| std.log.warn("cuda.transfer stream destroy failed: {t}", .{err});
+
+    var evs: [2]stream_mod.Event = undefined;
+    evs[0] = try stream_mod.Event.create(.{ .disable_timing = true });
+    defer evs[0].destroy() catch |err| std.log.warn("cuda.transfer ev0 destroy failed: {t}", .{err});
+    evs[1] = try stream_mod.Event.create(.{ .disable_timing = true });
+    defer evs[1].destroy() catch |err| std.log.warn("cuda.transfer ev1 destroy failed: {t}", .{err});
+
+    const PendingCopy = struct {
+        buf_off: usize,
+        dev_off: u64,
+        len: usize,
+    };
+    var pending: [256]PendingCopy = undefined;
+    var in_flight: [2]bool = .{ false, false };
+    var slot: usize = 0;
+    var sp_idx: usize = 0;
+    var sp_off: u64 = 0;
+
+    while (sp_idx < spans.len) {
+        if (in_flight[slot]) {
+            try evs[slot].synchronize();
+            in_flight[slot] = false;
+        }
+
+        var used: usize = 0;
+        var n_pending: usize = 0;
+        while (sp_idx < spans.len and used < slot_len and n_pending < pending.len) {
+            const sp = spans[sp_idx];
+            if (sp.n_bytes == 0) {
+                sp_idx += 1;
+                sp_off = 0;
+                continue;
+            }
+            // Coalesce consecutive file-and-device-contiguous spans into one pread + one H2D.
+            const start_file_off = sp.file_off + sp_off;
+            const start_dev_off = sp.dev_off + sp_off;
+            const run_rem: u64 = sp.n_bytes - sp_off;
+            const avail: u64 = slot_len - used;
+            var take: usize = @intCast(@min(run_rem, avail));
+            sp_off += take;
+            if (sp_off == sp.n_bytes) {
+                sp_idx += 1;
+                sp_off = 0;
+                while (sp_idx < spans.len and used + take < slot_len) {
+                    const nxt = spans[sp_idx];
+                    if (nxt.file_off != start_file_off + take or nxt.dev_off != start_dev_off + take) break;
+                    const extra: usize = @intCast(@min(nxt.n_bytes, @as(u64, slot_len - used - take)));
+                    take += extra;
+                    if (extra == nxt.n_bytes) {
+                        sp_idx += 1;
+                    } else {
+                        sp_off = extra;
+                        break;
+                    }
+                }
+            }
+
+            const n = file.readPositionalAll(io, bufs[slot][used .. used + take], start_file_off) catch return error.ReadFailed;
+            if (n != take) return error.ReadFailed;
+
+            if (n_pending > 0 and
+                pending[n_pending - 1].dev_off + pending[n_pending - 1].len == start_dev_off and
+                pending[n_pending - 1].buf_off + pending[n_pending - 1].len == used)
+            {
+                pending[n_pending - 1].len += take;
+            } else {
+                pending[n_pending] = .{
+                    .buf_off = used,
+                    .dev_off = start_dev_off,
+                    .len = take,
+                };
+                n_pending += 1;
+            }
+            used += take;
+        }
+
+        if (n_pending > 0) {
+            for (pending[0..n_pending]) |p| {
+                try memory.copyHtoDAsync(dev_base + p.dev_off, bufs[slot][p.buf_off .. p.buf_off + p.len], copy_stream);
+            }
+            try evs[slot].record(copy_stream);
+            in_flight[slot] = true;
+            slot ^= 1;
         }
     }
+
+    try copy_stream.synchronize();
 }
 
 test "ResourceHook forwards acquire and release calls" {

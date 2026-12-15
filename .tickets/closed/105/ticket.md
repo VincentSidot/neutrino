@@ -1,7 +1,7 @@
 ---
 id: 105
 title: VoXtream3 expressive voice: multi-style .vxp LRU prefix KV cache & dynamic style/speaking_rate API
-status: OPEN
+status: CLOSED
 priority: medium
 area: audio
 target: lot14-voice
@@ -47,6 +47,7 @@ Add per-utterance vocal expressivity / emotion control to VoXtream3 TTS while ke
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Upgraded VoXtream3 prompt prefix KV cache to 6-slot LRU (0 ms prefill on alternating styles, 0.00 MiB VRAM leak after evictFromGpu), added voice:style resolution (<base>_<style>.vxp with graceful fallback to <base>.vxp) + 5 prosodic presets (neutral, warm, excited, calm, serious), exposed style & speed/speaking_rate on /v1/audio/speech and /v1/audio/speech/stream with strict validation, and added --styles shared-spk_emb multi-style builder to tools/make_vxp.py. Verified on RTX 3090 via zig build test-qwen4-tts (alternating style prefix hits gained=2, TTFA 18.8 ms, RTF 0.045, 0.00 MiB leak).
 
 ## Attachments
 

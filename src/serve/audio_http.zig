@@ -450,9 +450,28 @@ fn handleSpeechStream(
         return;
     }
 
-    const voice = queryParam(query, "voice") orelse "default";
+    const voice_raw = queryParam(query, "voice") orelse "default";
+    const style_q = queryParam(query, "style");
+    var voice_style_buf: [128]u8 = undefined;
+    const voice: []const u8 = if (style_q) |sq| blk: {
+        if (audio.VoiceStyle.parse(sq) == null) {
+            try respondJsonError(gpa, req, .bad_request, "unknown style (expected neutral, warm, excited, calm, or serious)");
+            return;
+        }
+        break :blk std.mem.print(&voice_style_buf, "{s}:{s}", .{ voice_raw, sq }) catch voice_raw;
+    } else voice_raw;
     const lang = queryParam(query, "lang") orelse queryParam(query, "language");
-    const speed: f32 = if (queryParam(query, "speed")) |sp|
+    const speed: f32 = if (queryParam(query, "speaking_rate")) |sr_str| blk: {
+        const sr = std.fmt.parseFloat(f32, sr_str) catch {
+            try respondJsonError(gpa, req, .bad_request, "invalid speaking_rate (expected float in 2.0..6.0)");
+            return;
+        };
+        if (sr < 2.0 or sr > 6.0) {
+            try respondJsonError(gpa, req, .bad_request, "speaking_rate out of range (expected 2.0..6.0)");
+            return;
+        }
+        break :blk sr / 4.0;
+    } else if (queryParam(query, "speed")) |sp|
         std.math.clamp(std.fmt.parseFloat(f32, sp) catch 1.0, 0.25, 4.0)
     else
         1.0;
@@ -865,6 +884,13 @@ pub fn parseSpeechRequest(root: std.json.Value) error{InvalidSpeechRequest}!audi
     if (obj.get("voice")) |v| {
         if (v == .string and v.string.len > 0) req.voice = v.string;
     }
+    if (obj.get("style")) |v| {
+        if (v != .string) return error.InvalidSpeechRequest;
+        if (v.string.len > 0) {
+            if (audio.VoiceStyle.parse(v.string) == null) return error.InvalidSpeechRequest;
+            req.style = v.string;
+        }
+    }
     if (obj.get("language")) |v| {
         if (v == .string and v.string.len > 0) req.language = v.string;
     }
@@ -876,6 +902,15 @@ pub fn parseSpeechRequest(root: std.json.Value) error{InvalidSpeechRequest}!audi
         };
         if (sp <= 0.0 or sp > 4.0) return error.InvalidSpeechRequest;
         req.speed = sp;
+    }
+    if (obj.get("speaking_rate")) |v| {
+        const sr: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => return error.InvalidSpeechRequest,
+        };
+        if (sr < 2.0 or sr > 6.0) return error.InvalidSpeechRequest;
+        req.speaking_rate = sr;
     }
     if (obj.get("temperature")) |v| {
         const t: f32 = switch (v) {
@@ -1020,6 +1055,25 @@ test "parseSpeechRequest validates OpenAI fields and defaults" {
     var bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"input\":\"   \"}", .{});
     defer bad.deinit();
     try std.testing.expectError(error.InvalidSpeechRequest, parseSpeechRequest(bad.value));
+
+    var styled = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"input\":\"Salut\",\"voice\":\"larafale\",\"style\":\"warm\",\"speaking_rate\":3.9}",
+        .{},
+    );
+    defer styled.deinit();
+    const sreq = try parseSpeechRequest(styled.value);
+    try std.testing.expectEqualStrings("warm", sreq.style.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.9), sreq.speaking_rate.?, 1e-6);
+
+    var bad_style = try std.json.parseFromSlice(std.json.Value, gpa, "{\"input\":\"Hi\",\"style\":\"angry\"}", .{});
+    defer bad_style.deinit();
+    try std.testing.expectError(error.InvalidSpeechRequest, parseSpeechRequest(bad_style.value));
+
+    var bad_rate = try std.json.parseFromSlice(std.json.Value, gpa, "{\"input\":\"Hi\",\"speaking_rate\":9.5}", .{});
+    defer bad_rate.deinit();
+    try std.testing.expectError(error.InvalidSpeechRequest, parseSpeechRequest(bad_rate.value));
 }
 
 test "formatTranscriptionJson emits valid escaped JSON with optional mood" {

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const lexicon_mod = @import("lexicon.zig");
 
 /// Errors returned while loading `libespeak-ng`, phonemizing text, or loading prompts.
 pub const Error = error{
@@ -52,6 +53,32 @@ pub const num_root_special: u16 = 5;
 
 /// One VoXtream3 factored phoneme row across all 7 streams.
 pub const PhoneRow = [num_streams]u16;
+
+/// Encoded phoneme rows paired with per-row `lang_embeddings` IDs (`#104`).
+pub const EncodedText = struct {
+    rows: []PhoneRow,
+    row_langs: []u32,
+
+    /// Releases both owned slices.
+    pub fn deinit(self: *EncodedText, gpa: Allocator) void {
+        gpa.free(self.rows);
+        gpa.free(self.row_langs);
+        self.* = undefined;
+    }
+};
+
+/// Options controlling pronunciation lexicon overrides, EN-in-FR code-switching,
+/// per-row `lang_emb` switching, and French spoken-form normalization (`#104`).
+pub const EncodeOptions = struct {
+    lexicon: ?*const lexicon_mod.PronunciationLexicon = null,
+    base_lang_id: u32 = 0,
+    en_lang_id: u32 = 0,
+    /// When true, EN code-switched rows emit `en_lang_id` instead of `base_lang_id`.
+    /// Default false (`IPA(en-us) + lang_emb(fr)`) keeps a smooth bilingual FR timbre.
+    switch_lang_emb: bool = false,
+    /// Expand FR technical units, decimals, versions, and symbols (`tok/s`, `GiB`, `v3.2`, `%`).
+    spoken_form_fr: bool = true,
+};
 
 /// Thread-safe runtime wrapper over `libespeak-ng.so.1` (espeak-ng is process-global).
 pub const EspeakPhonemizer = struct {
@@ -149,6 +176,10 @@ fn mapLangCode(raw: []const u8) []const u8 {
     }
     if (std.ascii.eqlIgnoreCase(raw, "fr-fr") or std.ascii.eqlIgnoreCase(raw, "fr_fr")) return "fr";
     return raw;
+}
+
+fn isFrenchLang(raw: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(raw, "fr") or std.ascii.eqlIgnoreCase(raw, "fr-fr") or std.ascii.eqlIgnoreCase(raw, "fr_fr");
 }
 
 /// VoXtream3 multilingual factored phoneme vocabulary (`phoneme_vocab.json`).
@@ -302,9 +333,8 @@ pub const PhonemeVocab = struct {
 
     /// Encodes UTF-8 `text` in `lang` into VoXtream3 factored phoneme rows using
     /// `ph` (`libespeak-ng`) at **clause level** (matching `voxtream`'s `EspeakG2P`),
-    /// normalizing Unicode typography (`«»—–…’\u00a0`), stripping espeak `(lang)` voice
-    /// switch flags, preserving French liaisons/unstressed function words, and attaching
-    /// clause-final punctuation (`.,?!`) and EOW flags.
+    /// normalizing Unicode typography (`«»—–…’\u00a0`), preserving French liaisons/unstressed
+    /// function words, and attaching clause-final punctuation (`.,?!`) and EOW flags.
     pub fn encodeText(
         self: *const PhonemeVocab,
         gpa: Allocator,
@@ -312,23 +342,46 @@ pub const PhonemeVocab = struct {
         lang: []const u8,
         text: []const u8,
     ) Error![]PhoneRow {
-        const norm = try normalizeTextForSpeech(gpa, text);
+        const enc = try self.encodeTextRich(gpa, ph, lang, text, .{ .spoken_form_fr = false });
+        gpa.free(enc.row_langs);
+        return enc.rows;
+    }
+
+    /// Rich clause-level encoder with configurable FR/EN pronunciation lexicon,
+    /// word/span-level `en-us` code-switching, per-row `lang_id` metadata, and
+    /// French spoken-form normalization (`#104`).
+    pub fn encodeTextRich(
+        self: *const PhonemeVocab,
+        gpa: Allocator,
+        ph: *EspeakPhonemizer,
+        lang: []const u8,
+        text: []const u8,
+        opts: EncodeOptions,
+    ) Error!EncodedText {
+        const is_fr = isFrenchLang(lang);
+        var expanded_opt: ?[]u8 = null;
+        defer if (expanded_opt) |buf| gpa.free(buf);
+        const pre_norm: []const u8 = if (is_fr and opts.spoken_form_fr) blk: {
+            expanded_opt = try lexicon_mod.expandSpokenFormFr(gpa, text);
+            break :blk expanded_opt.?;
+        } else text;
+
+        const norm = try normalizeTextForSpeech(gpa, pre_norm);
         defer gpa.free(norm);
 
         var rows: std.ArrayList(PhoneRow) = .empty;
         errdefer rows.deinit(gpa);
+        var row_langs: std.ArrayList(u32) = .empty;
+        errdefer row_langs.deinit(gpa);
 
-        // Split normalized text into clauses separated by `.,?!` (matching `EspeakG2P.clause_spans`)
-        // so `espeak-ng` phonemizes whole clauses in context instead of stressing every function word.
         var clause: std.ArrayList(u8) = .empty;
         defer clause.deinit(gpa);
 
         var word_it = std.mem.tokenizeScalar(u8, norm, ' ');
         while (word_it.next()) |raw_word| {
             var word = raw_word;
-            // Standalone dash (`—` / `–` / `-` between spaces) acts as a clause pause (`,`).
             if (std.mem.eql(u8, word, "-")) {
-                try self.flushClause(gpa, ph, lang, &clause, 2, &rows);
+                try self.flushClauseRich(gpa, ph, lang, is_fr, &clause, 2, opts, &rows, &row_langs);
                 continue;
             }
             while (word.len > 0 and isLeadingTrimPunct(word[0])) {
@@ -354,23 +407,29 @@ pub const PhonemeVocab = struct {
                 try clause.appendSlice(gpa, word);
             }
             if (punct_id != 0) {
-                try self.flushClause(gpa, ph, lang, &clause, punct_id, &rows);
+                try self.flushClauseRich(gpa, ph, lang, is_fr, &clause, punct_id, opts, &rows, &row_langs);
             }
         }
         if (clause.items.len > 0) {
-            try self.flushClause(gpa, ph, lang, &clause, 0, &rows);
+            try self.flushClauseRich(gpa, ph, lang, is_fr, &clause, 0, opts, &rows, &row_langs);
         }
-        return rows.toOwnedSlice(gpa);
+        const out_rows = try rows.toOwnedSlice(gpa);
+        errdefer gpa.free(out_rows);
+        const out_langs = try row_langs.toOwnedSlice(gpa);
+        return .{ .rows = out_rows, .row_langs = out_langs };
     }
 
-    fn flushClause(
+    fn flushClauseRich(
         self: *const PhonemeVocab,
         gpa: Allocator,
         ph: *EspeakPhonemizer,
         lang: []const u8,
+        is_fr: bool,
         clause: *std.ArrayList(u8),
         punct_id: u16,
+        opts: EncodeOptions,
         rows: *std.ArrayList(PhoneRow),
+        row_langs: *std.ArrayList(u32),
     ) Error!void {
         if (clause.items.len == 0) {
             if (punct_id != 0 and rows.items.len > 0) {
@@ -381,31 +440,176 @@ pub const PhonemeVocab = struct {
         }
         defer clause.clearRetainingCapacity();
 
-        const raw_ipa = try ph.textToDelimitedIpa(gpa, lang, clause.items);
-        defer gpa.free(raw_ipa);
-        const clean_ipa = try stripEspeakLangFlags(gpa, raw_ipa);
-        defer gpa.free(clean_ipa);
+        const start_total = rows.items.len;
+        const en_row_lang: u32 = if (opts.switch_lang_emb and opts.en_lang_id != 0) opts.en_lang_id else opts.base_lang_id;
 
-        var added_any = false;
-        var word_it = std.mem.tokenizeAny(u8, clean_ipa, " \t\r\n");
-        while (word_it.next()) |ipa_word| {
-            const start_idx = rows.items.len;
-            var ph_it = std.mem.tokenizeScalar(u8, ipa_word, '_');
-            while (ph_it.next()) |raw_ph| {
-                var cbuf: [64]u8 = undefined;
-                const cleaned = cleanEspeakPhone(raw_ph, &cbuf);
-                if (cleaned.len == 0 or isStressOnly(cleaned)) continue;
-                const r = self.encodePhonemeRow(cleaned);
-                try rows.append(gpa, r);
-                added_any = true;
+        if (!is_fr or opts.lexicon == null) {
+            try self.emitEspeakSpan(gpa, ph, lang, clause.items, opts.base_lang_id, en_row_lang, rows, row_langs);
+        } else {
+            const lex = opts.lexicon.?;
+            var base_span: std.ArrayList(u8) = .empty;
+            defer base_span.deinit(gpa);
+            var en_span: std.ArrayList(u8) = .empty;
+            defer en_span.deinit(gpa);
+
+            var wit = std.mem.tokenizeScalar(u8, clause.items, ' ');
+            while (wit.next()) |tok| {
+                // Split optional French elision prefix (`l'API`, `d'un`, `qu'on`).
+                var prefix_elision: []const u8 = "";
+                var core: []const u8 = tok;
+                if (std.mem.findScalar(u8, tok, '\'')) |apos| {
+                    if (apos > 0 and apos <= 2 and apos + 1 < tok.len) {
+                        prefix_elision = tok[0 .. apos + 1];
+                        core = tok[apos + 1 ..];
+                    }
+                }
+
+                const hit_opt = lex.lookup(core);
+                const is_en_word = if (hit_opt) |e|
+                    e.kind == .en
+                else
+                    lexicon_mod.looksLikeEnglishTechWord(core);
+
+                if (hit_opt) |entry| {
+                    switch (entry.kind) {
+                        .ipa => {
+                            if (en_span.items.len > 0) {
+                                try self.emitEspeakSpan(gpa, ph, "en-us", en_span.items, en_row_lang, en_row_lang, rows, row_langs);
+                                en_span.clearRetainingCapacity();
+                            }
+                            if (prefix_elision.len > 0) {
+                                if (base_span.items.len > 0) try base_span.append(gpa, ' ');
+                                try base_span.appendSlice(gpa, prefix_elision);
+                            }
+                            if (base_span.items.len > 0) {
+                                try self.emitEspeakSpan(gpa, ph, lang, base_span.items, opts.base_lang_id, en_row_lang, rows, row_langs);
+                                base_span.clearRetainingCapacity();
+                            }
+                            try self.emitDelimitedIpaWord(gpa, entry.value, opts.base_lang_id, rows, row_langs);
+                            continue;
+                        },
+                        .rewrite => {
+                            if (en_span.items.len > 0) {
+                                try self.emitEspeakSpan(gpa, ph, "en-us", en_span.items, en_row_lang, en_row_lang, rows, row_langs);
+                                en_span.clearRetainingCapacity();
+                            }
+                            if (base_span.items.len > 0) try base_span.append(gpa, ' ');
+                            if (prefix_elision.len > 0) try base_span.appendSlice(gpa, prefix_elision);
+                            try base_span.appendSlice(gpa, entry.value);
+                            continue;
+                        },
+                        .en => {},
+                    }
+                }
+
+                if (is_en_word) {
+                    if (prefix_elision.len > 0) {
+                        if (base_span.items.len > 0) try base_span.append(gpa, ' ');
+                        try base_span.appendSlice(gpa, prefix_elision);
+                    }
+                    if (base_span.items.len > 0) {
+                        try self.emitEspeakSpan(gpa, ph, lang, base_span.items, opts.base_lang_id, en_row_lang, rows, row_langs);
+                        base_span.clearRetainingCapacity();
+                    }
+                    if (en_span.items.len > 0) try en_span.append(gpa, ' ');
+                    try en_span.appendSlice(gpa, core);
+                } else {
+                    if (en_span.items.len > 0) {
+                        try self.emitEspeakSpan(gpa, ph, "en-us", en_span.items, en_row_lang, en_row_lang, rows, row_langs);
+                        en_span.clearRetainingCapacity();
+                    }
+                    if (base_span.items.len > 0) try base_span.append(gpa, ' ');
+                    try base_span.appendSlice(gpa, tok);
+                }
             }
-            if (rows.items.len > start_idx) {
-                rows.items[rows.items.len - 1][4] = 1; // EOW
+            if (en_span.items.len > 0) {
+                try self.emitEspeakSpan(gpa, ph, "en-us", en_span.items, en_row_lang, en_row_lang, rows, row_langs);
+            }
+            if (base_span.items.len > 0) {
+                try self.emitEspeakSpan(gpa, ph, lang, base_span.items, opts.base_lang_id, en_row_lang, rows, row_langs);
             }
         }
-        if (added_any and punct_id != 0) {
+
+        if (rows.items.len > start_total and punct_id != 0) {
             rows.items[rows.items.len - 1][3] = punct_id;
             rows.items[rows.items.len - 1][4] = 1;
+        }
+    }
+
+    fn emitDelimitedIpaWord(
+        self: *const PhonemeVocab,
+        gpa: Allocator,
+        ipa_word: []const u8,
+        lang_id: u32,
+        rows: *std.ArrayList(PhoneRow),
+        row_langs: *std.ArrayList(u32),
+    ) Allocator.Error!void {
+        const start_idx = rows.items.len;
+        var ph_it = std.mem.tokenizeScalar(u8, ipa_word, '_');
+        while (ph_it.next()) |raw_ph| {
+            var cbuf: [64]u8 = undefined;
+            const cleaned = cleanEspeakPhone(raw_ph, &cbuf);
+            if (cleaned.len == 0 or isStressOnly(cleaned)) continue;
+            try rows.append(gpa, self.encodePhonemeRow(cleaned));
+            try row_langs.append(gpa, lang_id);
+        }
+        if (rows.items.len > start_idx) {
+            rows.items[rows.items.len - 1][4] = 1; // EOW
+        }
+    }
+
+    fn emitEspeakSpan(
+        self: *const PhonemeVocab,
+        gpa: Allocator,
+        ph: *EspeakPhonemizer,
+        voice_lang: []const u8,
+        span_text: []const u8,
+        base_lang_id: u32,
+        en_lang_id: u32,
+        rows: *std.ArrayList(PhoneRow),
+        row_langs: *std.ArrayList(u32),
+    ) Error!void {
+        const raw_ipa = try ph.textToDelimitedIpa(gpa, voice_lang, span_text);
+        defer gpa.free(raw_ipa);
+
+        // Preserve inline espeak-ng `(en)` / `(fr)` switches instead of blindly discarding them!
+        var active_lang_id: u32 = base_lang_id;
+        var i: usize = 0;
+        var word_buf: std.ArrayList(u8) = .empty;
+        defer word_buf.deinit(gpa);
+
+        while (i < raw_ipa.len) {
+            if (raw_ipa[i] == '(') {
+                if (std.mem.findScalarPos(u8, raw_ipa, i + 1, ')')) |close| {
+                    const tag = raw_ipa[i + 1 .. close];
+                    if (isEspeakLangTag(tag)) {
+                        if (word_buf.items.len > 0) {
+                            try self.emitDelimitedIpaWord(gpa, word_buf.items, active_lang_id, rows, row_langs);
+                            word_buf.clearRetainingCapacity();
+                        }
+                        if (std.ascii.startsWithIgnoreCase(tag, "en")) {
+                            active_lang_id = en_lang_id;
+                        } else {
+                            active_lang_id = base_lang_id;
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            const c = raw_ipa[i];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                if (word_buf.items.len > 0) {
+                    try self.emitDelimitedIpaWord(gpa, word_buf.items, active_lang_id, rows, row_langs);
+                    word_buf.clearRetainingCapacity();
+                }
+            } else {
+                try word_buf.append(gpa, c);
+            }
+            i += 1;
+        }
+        if (word_buf.items.len > 0) {
+            try self.emitDelimitedIpaWord(gpa, word_buf.items, active_lang_id, rows, row_langs);
         }
     }
 
@@ -921,4 +1125,48 @@ test "EspeakPhonemizer dynamically loads libespeak-ng.so.1 when installed" {
     const ipa = try ph.textToDelimitedIpa(gpa, "fr", "Bonjour");
     defer gpa.free(ipa);
     try std.testing.expect(ipa.len > 0);
+}
+
+test "PhonemeVocab encodeTextRich applies IPA lexicon, EN-in-FR code-switching, spoken form and per-row lang_id" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var ph = EspeakPhonemizer.open(io) catch |err| switch (err) {
+        error.LibraryNotFound => return,
+        else => return err,
+    };
+    defer ph.deinit();
+
+    var lex = try lexicon_mod.PronunciationLexicon.initDefault(gpa);
+    defer lex.deinit();
+
+    const raw_vocab =
+        \\{"roots":["b","ɔ","ʒ","u","ʁ","ə","s","y","i","n","ø","t","m","o","œ","d","ɛ","f","e","ɑ","v","k","a","l","p","w","z","j","ɡ","ʃ","ŋ","ɹ","ɪ","æ","ʊ","ʌ","ɜ","θ","ð","h"],"tones":[],"marks":["nasalized"]}
+    ;
+    var vocab = try PhonemeVocab.parseJson(gpa, raw_vocab);
+    defer vocab.deinit();
+
+    // Verify direct IPA ("GPU"), EN switch ("benchmark"), FR spoken-form ("185.6 tok/s"), and per-row lang_id!
+    var enc = try vocab.encodeTextRich(gpa, &ph, "fr", "Le GPU benchmark à 185.6 tok/s.", .{
+        .lexicon = &lex,
+        .base_lang_id = 12,
+        .en_lang_id = 5,
+        .switch_lang_emb = true,
+        .spoken_form_fr = true,
+    });
+    defer enc.deinit(gpa);
+
+    try std.testing.expectEqual(enc.rows.len, enc.row_langs.len);
+    try std.testing.expect(enc.rows.len >= 20);
+    var saw_fr = false;
+    var saw_en = false;
+    for (enc.row_langs) |lid| {
+        if (lid == 12) saw_fr = true;
+        if (lid == 5) saw_en = true;
+    }
+    try std.testing.expect(saw_fr);
+    try std.testing.expect(saw_en);
+    // Final phoneme row carries period punct_id=1 and EOW=1.
+    try std.testing.expectEqual(@as(u16, 1), enc.rows[enc.rows.len - 1][3]);
+    try std.testing.expectEqual(@as(u16, 1), enc.rows[enc.rows.len - 1][4]);
 }

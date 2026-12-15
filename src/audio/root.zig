@@ -23,6 +23,8 @@ pub const stt = struct {
 pub const tts = struct {
     /// Zero-dependency Safetensors header parser and byte-range reader.
     pub const safetensors = @import("tts/safetensors.zig");
+    /// Configurable FR/EN tech pronunciation lexicon and spoken-form normalizer (`#104`).
+    pub const lexicon = @import("tts/lexicon.zig");
     /// Zero-link runtime `libespeak-ng.so.1` IPA phonemizer and VoXtream3 phoneme vocab.
     pub const phonemizer = @import("tts/phonemizer.zig");
     /// VoXtream3 4-GGUF stack validator (`temp_former`, `dep_former`, `mog_head`, `mimi_decoder_transformer`).
@@ -187,21 +189,67 @@ pub const OutputFormat = enum {
     wav,
 };
 
+/// Expressive vocal style preset for VoXtream3 TTS (`#105`).
+pub const VoiceStyle = enum(u8) {
+    neutral,
+    warm,
+    excited,
+    calm,
+    serious,
+
+    /// Prosodic modulation defaults applied for this style.
+    pub const Params = struct {
+        speaking_rate: ?f32,
+        temperature: f32,
+        cfg_gamma: f32,
+    };
+
+    /// Parses a case-insensitive style name (`neutral`, `warm`, `excited`, `calm`, `serious`).
+    pub fn parse(raw: []const u8) ?VoiceStyle {
+        if (std.ascii.eqlIgnoreCase(raw, "neutral")) return .neutral;
+        if (std.ascii.eqlIgnoreCase(raw, "warm")) return .warm;
+        if (std.ascii.eqlIgnoreCase(raw, "excited")) return .excited;
+        if (std.ascii.eqlIgnoreCase(raw, "calm")) return .calm;
+        if (std.ascii.eqlIgnoreCase(raw, "serious")) return .serious;
+        return null;
+    }
+
+    /// Canonical lowercase style name (also used as `<voice>_<style>.vxp` suffix).
+    pub fn asStr(self: VoiceStyle) []const u8 {
+        return @tagName(self);
+    }
+
+    /// Returns tuned prosodic parameters (`speaking_rate`, `temperature`, `cfg_gamma`).
+    pub fn params(self: VoiceStyle) Params {
+        return switch (self) {
+            .neutral => .{ .speaking_rate = null, .temperature = 0.70, .cfg_gamma = 2.0 },
+            .warm => .{ .speaking_rate = 3.9, .temperature = 0.72, .cfg_gamma = 2.0 },
+            .excited => .{ .speaking_rate = 4.4, .temperature = 0.78, .cfg_gamma = 1.9 },
+            .calm => .{ .speaking_rate = 3.5, .temperature = 0.62, .cfg_gamma = 2.1 },
+            .serious => .{ .speaking_rate = 3.9, .temperature = 0.62, .cfg_gamma = 2.3 },
+        };
+    }
+};
+
 /// Parameters for a single Text-to-Speech request (`POST /v1/audio/speech`).
 pub const SpeechRequest = struct {
     /// UTF-8 text to speak.
     input: []const u8,
-    /// Voice identifier / cached speaker prompt key.
+    /// Voice identifier / cached speaker prompt key (supports `"voice:style"` syntax, `#105`).
     voice: []const u8 = "default",
+    /// Optional explicit expressive style (`"neutral"`, `"warm"`, `"excited"`, `"calm"`, `"serious"`, `#105`).
+    style: ?[]const u8 = null,
     /// Optional language hint (`"fr"`, `"en"`, ...).
     language: ?[]const u8 = null,
-    /// Optional speaking-rate multiplier or target syllables/sec (`1.0` = default).
+    /// Optional OpenAI speaking-rate multiplier (`1.0` = default, mapped into `2.0..6.0`).
     speed: f32 = 1.0,
-    /// Optional sampling temperature override (`null` = engine default `0.7`).
+    /// Optional direct VoXtream3 speaking-rate guidance (`2.0..6.0`, `4.0` = 1.0x, overrides `speed`/`style`).
+    speaking_rate: ?f32 = null,
+    /// Optional sampling temperature override (`null` = style or engine default `0.7`).
     temperature: ?f32 = null,
     /// Optional nucleus top-p override (`null` = engine default `0.82`).
     top_p: ?f32 = null,
-    /// Optional classifier-free guidance weight override (`null` = engine default `2.0`).
+    /// Optional classifier-free guidance weight override (`null` = style or engine default `2.0`).
     cfg_gamma: ?f32 = null,
     /// Optional MoG acoustic CFG weight override (`null` = engine default `2.0`).
     mog_cfg_gamma: ?f32 = null,
@@ -388,6 +436,7 @@ test {
     _ = stt.cohere2_gguf;
     _ = stt.cohere2;
     _ = tts.safetensors;
+    _ = tts.lexicon;
     _ = tts.phonemizer;
     _ = tts.voxtream3_gguf;
     _ = tts.mimi;

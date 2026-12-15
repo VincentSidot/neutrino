@@ -1,7 +1,7 @@
 ---
 id: 104
 title: VoXtream3 FR/EN diction: configurable IPA tech lexicon, word-level code-switching & spoken-form normalization
-status: OPEN
+status: CLOSED
 priority: medium
 area: audio
 target: lot14-voice
@@ -39,6 +39,7 @@ Improve French + English/tech diction in VoXtream3 TTS without retraining weight
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Added configurable FR/EN IPA tech lexicon (src/audio/tts/lexicon.zig, 45 direct IPA acronyms + 65 EN loanwords + --tts-lexicon/.zon overrides), FR spoken-form normalization (tok/s, GiB/MiB, ms, MHz, decimals, versions, ratios, symbols), word-level EN-in-FR code-switching preserving espeak-ng inline (en)/(fr) markers, and per-row lang_id in phone_former (prompt rows pinned to base lang_id for bit-exact prefix KV cache). Verified on RTX 3090 via zig build test-qwen4-tts (CUDA Graph max_abs_diff=0.000e0, 0.00 MiB leak) and unit tests.
 
 ## Attachments
 

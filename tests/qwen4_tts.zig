@@ -296,6 +296,52 @@ test "VoXtream3 + Mimi GPU parity, TTFA/RTF streaming, barge-in cancel & VRAM ev
         }
     }
 
+    // 2b. Multi-style `.vxp` LRU prefix KV cache (`#105`) + FR/EN tech lexicon & spoken-form (`#104`):
+    //     Register `amy_warm` (distinct voice buffer -> distinct LRU slot), alternate `amy:warm` & `amy:calm`
+    //     (which falls back cleanly to `amy`), and verify LRU hits on alternating styles + 0 leak!
+    {
+        try engine.registerVoiceFile("amy_warm", default_ref_dir ++ "/amy.vxp");
+        const hits_before = engine.prefix_cache_hits;
+        var s_sink: NullSink = .{};
+
+        // Call 1: `amy` + `style="warm"` -> resolves `amy_warm` (populates LRU slot #2).
+        try engine.synthesizeWithOptions(
+            gpa,
+            .{
+                .input = "Qwen4 35B tourne à 185.6 tok/s sur GPU avec CUDA et KV cache.",
+                .voice = "amy",
+                .style = "warm",
+                .language = "fr",
+            },
+            .{ .ctx = &s_sink, .onChunk = NullSink.onChunk },
+            &cancel,
+            .{ .seed = 101, .max_steps = 8 },
+        );
+        // Call 2: `amy:calm` -> no `amy_calm.vxp`, gracefully falls back to `amy` (LRU slot #1 HIT!).
+        try engine.synthesizeWithOptions(
+            gpa,
+            .{ .input = "On reste calme, le benchmark est stable à 98%.", .voice = "amy:calm", .language = "fr" },
+            .{ .ctx = &s_sink, .onChunk = NullSink.onChunk },
+            &cancel,
+            .{ .seed = 102, .max_steps = 8 },
+        );
+        // Call 3: `amy:warm` again -> LRU slot #2 HIT (0 ms prompt prefill across alternating styles!).
+        try engine.synthesizeWithOptions(
+            gpa,
+            .{ .input = "Super, le workflow streaming tourne au poil !", .voice = "amy:warm", .language = "fr" },
+            .{ .ctx = &s_sink, .onChunk = NullSink.onChunk },
+            &cancel,
+            .{ .seed = 103, .max_steps = 8 },
+        );
+        const hits_gained = engine.prefix_cache_hits - hits_before;
+        std.debug.print("[#104+#105 LRU] alternating style prefix hits gained={d} (total hits={d}, misses={d})\n", .{
+            hits_gained,
+            engine.prefix_cache_hits,
+            engine.prefix_cache_misses,
+        });
+        try std.testing.expect(hits_gained >= 2);
+    }
+
     // 3. Barge-in cancellation test: abort after 2 frames (`<= 160 ms` audio).
     const CancelSink = struct {
         cancel_flag: *std.atomic.Value(bool),

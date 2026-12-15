@@ -18,6 +18,7 @@ const std = @import("std");
 const log = std.log.scoped(.tts);
 const cuda = @import("cuda");
 const audio = @import("../root.zig");
+const lexicon_mod = @import("lexicon.zig");
 const phonemizer = @import("phonemizer.zig");
 const safetensors = @import("safetensors.zig");
 const gguf_mod = @import("voxtream3_gguf.zig");
@@ -126,6 +127,8 @@ pub const OpenConfig = struct {
     voices_dir: ?[]const u8 = null,
     /// Default voice name used when request asks for `"default"` or an unknown name.
     default_voice: []const u8 = "amy",
+    /// Optional user pronunciation lexicon override file (`#104`, defaults to built-in FR/tech table).
+    lexicon_path: ?[]const u8 = null,
 };
 
 /// Per-frame trace record captured when `SynthesizeOptions.trace` is non-null.
@@ -177,6 +180,8 @@ pub const SynthesizeOptions = struct {
     /// Optional VoXtream3 speaking-rate guidance (`2.0..6.0`, where `4.0` = 1.0x natural pace).
     /// `null` leaves duration unguided (natural voice tempo).
     speaking_rate: ?f32 = null,
+    /// When true, EN code-switched words switch `lang_emb` per phoneme row (`#104`).
+    code_switch_lang_emb: bool = false,
     /// Optional pre-encoded phoneme rows `[2][L][7]` (cond + uncond, including prompt+EOS) for exact parity tests.
     override_phone_tokens: ?[]const i32 = null,
     override_phone_len: u32 = 0,
@@ -208,6 +213,7 @@ pub const Voxtream3Tts = struct {
     mimi: mimi_mod.MimiDecoder,
     mimi_latent_scale: f32,
     espeak: ?phonemizer.EspeakPhonemizer,
+    lexicon: lexicon_mod.PronunciationLexicon,
 
     voices_dir: ?[]u8,
     default_voice: []u8,
@@ -253,20 +259,53 @@ pub const Voxtream3Tts = struct {
     graph_mog_mlp: ?cuda.GraphExec = null,
     graph_mog_proj: ?cuda.GraphExec = null,
 
-    // Exact `(voice, lang)` prompt prefix cache (receptive field of 6L look_ahead=5 is 30 rows,
-    // so positions `0..prompt_len - 31` are 100% text-independent and bit-exact).
-    cached_prompt_voice_ptr: usize = 0,
-    cached_prompt_lang_id: u32 = std.math.maxInt(u32),
-    cached_prompt_len: u32 = 0,
-    cached_prefix_len: u32 = 0,
-    cached_prompt_audio_host: ?[]f32 = null, // [2 * prompt_len * d_model] (audio-only part)
-    cached_spk_proj_host: [2 * d_model]f32 = @splat(0.0),
-    gpu_prefix_k: ?DevicePtr = null,
-    gpu_prefix_v: ?DevicePtr = null,
-    gpu_phone_prefix_k: ?DevicePtr = null,
-    gpu_phone_prefix_v: ?DevicePtr = null,
+    // Multi-style `(voice, lang)` prompt prefix LRU cache (`#105`, 6 slots ~32 MiB max VRAM;
+    // receptive field of 6L look_ahead=5 is 30 rows, so `0..prompt_len-31` is 100% bit-exact).
+    prefix_cache: [prefix_cache_slots]PrefixCacheSlot = @splat(.{}),
+    prefix_lru_tick: u64 = 0,
+    prefix_cache_hits: u64 = 0,
+    prefix_cache_misses: u64 = 0,
     /// Reusable phoneme-alignment repeat counter cleared per synthesis call (`#77`).
     state_counter: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+
+    const prefix_cache_slots: usize = 6;
+
+    const PrefixCacheSlot = struct {
+        voice_ptr: usize = 0,
+        lang_id: u32 = std.math.maxInt(u32),
+        prompt_len: u32 = 0,
+        prefix_len: u32 = 0,
+        last_use: u64 = 0,
+        prompt_audio_host: ?[]f32 = null,
+        spk_proj_host: [2 * d_model]f32 = @splat(0.0),
+        gpu_prefix_k: ?DevicePtr = null,
+        gpu_prefix_v: ?DevicePtr = null,
+        gpu_phone_prefix_k: ?DevicePtr = null,
+        gpu_phone_prefix_v: ?DevicePtr = null,
+
+        fn freeBuffers(self: *PrefixCacheSlot, gpa: Allocator) void {
+            inline for (.{ &self.gpu_phone_prefix_v, &self.gpu_phone_prefix_k, &self.gpu_prefix_v, &self.gpu_prefix_k }) |slot| {
+                if (slot.*) |p| {
+                    cuda.memory.free(p) catch |err| log.warn("voxtream3 prefix free failed: {t}", .{err});
+                    slot.* = null;
+                }
+            }
+            if (self.prompt_audio_host) |buf| {
+                gpa.free(buf);
+                self.prompt_audio_host = null;
+            }
+            self.voice_ptr = 0;
+            self.lang_id = std.math.maxInt(u32);
+            self.prompt_len = 0;
+            self.prefix_len = 0;
+            self.last_use = 0;
+        }
+    };
+
+    const ResolvedVoice = struct {
+        prompt: *const phonemizer.VoicePrompt,
+        style: ?audio.VoiceStyle,
+    };
 
     /// Opens VoXtream3 + Mimi checkpoints and loads `kernel_image` (**0 MiB weight VRAM**).
     pub fn open(
@@ -301,6 +340,12 @@ pub const Voxtream3Tts = struct {
             var tmp = e.*;
             tmp.deinit();
         };
+
+        var lex = try lexicon_mod.PronunciationLexicon.initDefault(gpa);
+        errdefer lex.deinit();
+        if (cfg.lexicon_path) |lp| {
+            _ = try lex.loadOverridesFile(io, lp);
+        }
 
         var jit: cuda.Jit = .{};
         const module = try cuda.Module.loadPtx(kernel_image, &jit);
@@ -346,6 +391,7 @@ pub const Voxtream3Tts = struct {
             .mimi = mimi,
             .mimi_latent_scale = mimi_latent_scale,
             .espeak = espeak,
+            .lexicon = lex,
             .voices_dir = voices_dir_dup,
             .default_voice = def_voice_dup,
             .cuda_ctx = cuda.Context.current() catch null,
@@ -372,6 +418,7 @@ pub const Voxtream3Tts = struct {
         if (self.pinned_mog) |h| cuda.memory.freeHost(h) catch |err| log.warn("voxtream3 freeHost mog failed: {t}", .{err});
         self.mimi.deinit();
         if (self.espeak) |*e| e.deinit();
+        self.lexicon.deinit();
         var vit = self.voices.iterator();
         while (vit.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -434,20 +481,13 @@ pub const Voxtream3Tts = struct {
             }
         }
         self.mimi.evictFromGpu();
-        inline for (.{ &self.gpu_phone_prefix_v, &self.gpu_phone_prefix_k, &self.gpu_prefix_v, &self.gpu_prefix_k, &self.gpu_work, &self.gpu_mog, &self.gpu_dep, &self.gpu_temp, &self.gpu_cpu }) |slot| {
+        for (&self.prefix_cache) |*slot| slot.freeBuffers(self.gpa);
+        inline for (.{ &self.gpu_work, &self.gpu_mog, &self.gpu_dep, &self.gpu_temp, &self.gpu_cpu }) |slot| {
             if (slot.*) |p| {
                 cuda.memory.free(p) catch |err| log.warn("voxtream3 gpu free failed: {t}", .{err});
                 slot.* = null;
             }
         }
-        if (self.cached_prompt_audio_host) |buf| {
-            self.gpa.free(buf);
-            self.cached_prompt_audio_host = null;
-        }
-        self.cached_prompt_voice_ptr = 0;
-        self.cached_prompt_lang_id = std.math.maxInt(u32);
-        self.cached_prompt_len = 0;
-        self.cached_prefix_len = 0;
     }
 
     /// `VramArbiter` eviction callback (`evictFn`) matching `src/serve/vram_arbiter.zig`.
@@ -558,12 +598,17 @@ pub const Voxtream3Tts = struct {
     ) audio.BackendError!void {
         const self: *Voxtream3Tts = @ptrCast(@alignCast(raw_ctx));
         const seed = self.next_seed.fetchAdd(1, .monotonic);
+        const defaults: SynthesizeOptions = .{};
+        const style_opt = parseInlineVoiceStyle(voice);
+        const sp = if (style_opt) |s| s.params() else audio.VoiceStyle.neutral.params();
         const speaking_rate: ?f32 = if (@abs(speed - 1.0) > 0.01)
             std.math.clamp(speed * 4.0, 2.0, 6.0)
         else
-            null;
+            sp.speaking_rate;
         self.synthesizeStreamWithOptions(gpa, voice, language, feed, sink, cancel_flag, .{
             .seed = seed,
+            .temperature = if (style_opt != null) sp.temperature else defaults.temperature,
+            .cfg_gamma = if (style_opt != null) sp.cfg_gamma else defaults.cfg_gamma,
             .speaking_rate = speaking_rate,
         }) catch |err| switch (err) {
             error.Aborted => return error.Aborted,
@@ -580,20 +625,21 @@ pub const Voxtream3Tts = struct {
         return if (b > a) @as(f64, @floatFromInt(b - a)) / 1_000_000.0 else 0.0;
     }
 
-    /// Embeds phoneme rows `[p_start..total_l]` and runs 6L `phone_former`,
+    /// Embeds phoneme rows `[p_start..total_l]` (with per-row `lang_id`, `#104`) and runs 6L `phone_former`,
     /// writing results into `emb_full` (stride `emb_stride` rows per batch).
-    /// Returns whether the cached prompt prefix was hit.
+    /// Returns whether the cached prompt prefix in `slot` was hit.
     fn refreshPhoneEmbeddings(
         self: *Voxtream3Tts,
         wl: WorkLayout,
         cpu_host: []const u8,
         rows_slice: []const phonemizer.PhoneRow,
+        row_langs: []const u32,
         override_tokens: ?[]const i32,
         total_l: u32,
         prompt_len: u32,
         prefix_len: u32,
         can_cache_prefix: bool,
-        voice_key: usize,
+        slot: *PrefixCacheSlot,
         lang_key: u32,
         in_buf: []f32,
         out_buf: []f32,
@@ -601,17 +647,14 @@ pub const Voxtream3Tts = struct {
         emb_stride: u32,
     ) cuda.Error!bool {
         const phone_prefix_hit = can_cache_prefix and
-            self.cached_prompt_voice_ptr == voice_key and
-            self.cached_prompt_lang_id == lang_key and
-            self.cached_prefix_len == prefix_len and
-            self.gpu_phone_prefix_k != null and self.gpu_phone_prefix_v != null;
+            slot.prefix_len == prefix_len and
+            slot.gpu_phone_prefix_k != null and slot.gpu_phone_prefix_v != null;
         const p_start: u32 = if (phone_prefix_hit) prefix_len else 0;
         const p_run: u32 = total_l - p_start;
         const in_slice = in_buf[0 .. @as(usize, 2) * @as(usize, p_run) * d_model];
         @memset(in_slice, 0.0);
 
         for (0..2) |b| {
-            const lid: u32 = if (b == 0) lang_key else 0;
             for (0..p_run) |ti| {
                 const t = p_start + ti;
                 const dst = in_slice[(b * p_run + ti) * d_model ..][0..d_model];
@@ -625,6 +668,10 @@ pub const Voxtream3Tts = struct {
                     else
                         .{ phonemizer.root_unk, 0, 0, 0, 0, 0, 0 };
                 }
+                const lid: u32 = if (b == 0)
+                    (if (t < row_langs.len and t >= prompt_len) row_langs[t] else lang_key)
+                else
+                    0;
                 addBf16Row(dst, cpu_host, self.cpu_host_refs.phone_emb, row[0], d_model);
                 for (0..6) |attr_idx| {
                     const attr_tok: u32 = @as(u32, row[1 + attr_idx]) + phone_attr_offsets[attr_idx];
@@ -636,6 +683,7 @@ pub const Voxtream3Tts = struct {
         const out_slice = out_buf[0 .. @as(usize, 2) * @as(usize, p_run) * d_model];
         try self.runPhoneFormer(
             wl,
+            slot,
             in_slice,
             total_l,
             p_start,
@@ -753,9 +801,13 @@ pub const Voxtream3Tts = struct {
         gpa: Allocator,
         ph_ptr: *phonemizer.EspeakPhonemizer,
         lang_str: []const u8,
+        lang_key: u32,
+        en_lang_id: u32,
+        switch_lang_emb: bool,
         feed: *audio.TextStreamFeed,
         pending_chunks: *std.ArrayList(audio.TextChunk),
         owned_rows: *std.ArrayList(phonemizer.PhoneRow),
+        owned_row_langs: *std.ArrayList(u32),
         row_src_end: *std.ArrayList(u32),
         total_text_bytes: *usize,
         last_src_end: *u32,
@@ -768,11 +820,18 @@ pub const Voxtream3Tts = struct {
             defer feed.gpa.free(ch.text);
             total_text_bytes.* += ch.text.len;
             last_src_end.* = @max(last_src_end.*, ch.src_end);
-            const text_rows = try self.manifest.vocab.encodeText(gpa, ph_ptr, lang_str, ch.text);
-            defer gpa.free(text_rows);
+            var enc = try self.manifest.vocab.encodeTextRich(gpa, ph_ptr, lang_str, ch.text, .{
+                .lexicon = &self.lexicon,
+                .base_lang_id = lang_key,
+                .en_lang_id = en_lang_id,
+                .switch_lang_emb = switch_lang_emb,
+                .spoken_form_fr = true,
+            });
+            defer enc.deinit(gpa);
             const avail = max_phone_seq - 1 - owned_rows.items.len;
-            const keep = @min(text_rows.len, avail);
-            try owned_rows.appendSlice(gpa, text_rows[0..keep]);
+            const keep = @min(enc.rows.len, avail);
+            try owned_rows.appendSlice(gpa, enc.rows[0..keep]);
+            try owned_row_langs.appendSlice(gpa, enc.row_langs[0..keep]);
             for (0..keep) |_| try row_src_end.append(gpa, ch.src_end);
         }
         pending_chunks.clearRetainingCapacity();
@@ -817,7 +876,8 @@ pub const Voxtream3Tts = struct {
 
         const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
         const was_on_gpu = self.isOnGpu();
-        const prompt = try self.resolveVoice(voice);
+        const resolved = try self.resolveVoiceWithStyle(voice, null);
+        const prompt = resolved.prompt;
         try self.ensureOnGpu();
         const t_after_ensure = std.Io.Clock.awake.now(self.io).nanoseconds;
         defer {
@@ -832,23 +892,30 @@ pub const Voxtream3Tts = struct {
 
         const lang_str = language orelse "fr";
         const lang_key: u32 = self.manifest.languageId(lang_str);
+        const en_lang_id: u32 = self.manifest.languageId("en");
         const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
-        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
-        const spk_proj_host = self.cached_spk_proj_host;
-        const prompt_audio_only = self.cached_prompt_audio_host.?;
+        const pslot = self.findOrAllocPrefixSlot(voice_key, lang_key);
+        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, pslot);
+        const spk_proj_host = pslot.spk_proj_host;
+        const prompt_audio_only = pslot.prompt_audio_host.?;
         const ph_ptr = &(self.espeak orelse return error.LibraryNotFound);
 
         var owned_rows: std.ArrayList(phonemizer.PhoneRow) = .empty;
         defer owned_rows.deinit(gpa);
+        var owned_row_langs: std.ArrayList(u32) = .empty;
+        defer owned_row_langs.deinit(gpa);
         var row_src_end: std.ArrayList(u32) = .empty;
         defer row_src_end.deinit(gpa);
         try owned_rows.ensureTotalCapacity(gpa, max_phone_seq);
+        try owned_row_langs.ensureTotalCapacity(gpa, max_phone_seq);
         try row_src_end.ensureTotalCapacity(gpa, max_phone_seq);
 
         try owned_rows.append(gpa, .{ phonemizer.root_bos, 0, 0, 0, 0, 0, 0 });
+        try owned_row_langs.append(gpa, lang_key);
         try row_src_end.append(gpa, 0);
         for (1..prompt_len) |_| {
             try owned_rows.append(gpa, .{ phonemizer.root_prompt, 0, 0, 0, 0, 0, 0 });
+            try owned_row_langs.append(gpa, lang_key);
             try row_src_end.append(gpa, 0);
         }
 
@@ -869,9 +936,13 @@ pub const Voxtream3Tts = struct {
                 gpa,
                 ph_ptr,
                 lang_str,
+                lang_key,
+                en_lang_id,
+                opts.code_switch_lang_emb,
                 feed,
                 &pending_chunks,
                 &owned_rows,
+                &owned_row_langs,
                 &row_src_end,
                 &total_text_bytes,
                 &last_src_end,
@@ -883,6 +954,7 @@ pub const Voxtream3Tts = struct {
 
         if (feed_finished and !eos_appended) {
             try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
+            try owned_row_langs.append(gpa, lang_key);
             try row_src_end.append(gpa, last_src_end);
             eos_appended = true;
         }
@@ -903,12 +975,13 @@ pub const Voxtream3Tts = struct {
             wl,
             cpu_host,
             owned_rows.items,
+            owned_row_langs.items,
             null,
             encoded_len,
             prompt_len,
             prefix_len,
             can_cache_prefix,
-            voice_key,
+            pslot,
             lang_key,
             phone_in_scratch,
             phone_out_scratch,
@@ -918,9 +991,11 @@ pub const Voxtream3Tts = struct {
         const t_after_phone = std.Io.Clock.awake.now(self.io).nanoseconds;
 
         const prefix_hit = can_cache_prefix and
-            self.cached_prompt_lang_id == lang_key and
-            self.cached_prefix_len == prefix_len and
-            self.gpu_prefix_k != null and self.gpu_prefix_v != null;
+            pslot.prefix_len == prefix_len and
+            pslot.gpu_prefix_k != null and pslot.gpu_prefix_v != null;
+        if (can_cache_prefix) {
+            if (prefix_hit) self.prefix_cache_hits += 1 else self.prefix_cache_misses += 1;
+        }
         const prefill_start: u32 = if (prefix_hit) prefix_len else 0;
         const prefill_len: u32 = prompt_len - prefill_start;
 
@@ -928,7 +1003,7 @@ pub const Voxtream3Tts = struct {
         defer gpa.free(temp_in_prefill);
         buildTempPrefillInput(temp_in_prefill, phone_emb_host, max_phone_seq, prompt_audio_only, prompt_len, prefill_start, prefill_len);
 
-        if (prefix_hit) try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len, self.stream);
+        if (prefix_hit) try restorePrefixKv(wl, pslot.gpu_prefix_k.?, pslot.gpu_prefix_v.?, prefix_len, self.stream);
         try self.mimi.resetStreaming();
         self.state_counter.clearRetainingCapacity();
 
@@ -986,9 +1061,13 @@ pub const Voxtream3Tts = struct {
                     gpa,
                     ph_ptr,
                     lang_str,
+                    lang_key,
+                    en_lang_id,
+                    opts.code_switch_lang_emb,
                     feed,
                     &pending_chunks,
                     &owned_rows,
+                    &owned_row_langs,
                     &row_src_end,
                     &total_text_bytes,
                     &last_src_end,
@@ -997,6 +1076,7 @@ pub const Voxtream3Tts = struct {
                 );
                 if ((feed_finished or owned_rows.items.len + 1 >= max_phone_seq) and !eos_appended) {
                     try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
+                    try owned_row_langs.append(gpa, lang_key);
                     try row_src_end.append(gpa, last_src_end);
                     eos_appended = true;
                 }
@@ -1006,12 +1086,13 @@ pub const Voxtream3Tts = struct {
                         wl,
                         cpu_host,
                         owned_rows.items,
+                        owned_row_langs.items,
                         null,
                         encoded_len,
                         prompt_len,
                         prefix_len,
                         can_cache_prefix,
-                        voice_key,
+                        pslot,
                         lang_key,
                         phone_in_scratch,
                         phone_out_scratch,
@@ -1025,7 +1106,7 @@ pub const Voxtream3Tts = struct {
             const p_bias: f32 = if (step >= 625) 1.0 else 0.0;
             if (step == 0) {
                 try self.runTempFormer(wl, temp_in_prefill, prefill_len, prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
-                if (can_cache_prefix and !prefix_hit) try self.savePrefixKv(wl, prefix_len, lang_key);
+                if (can_cache_prefix and !prefix_hit) try self.savePrefixKv(wl, pslot, prefix_len);
                 t_after_prefill = std.Io.Clock.awake.now(self.io).nanoseconds;
                 kv_pos = prompt_len;
             } else {
@@ -1088,7 +1169,8 @@ pub const Voxtream3Tts = struct {
 
         const t0 = std.Io.Clock.awake.now(self.io).nanoseconds;
         const was_on_gpu = self.isOnGpu();
-        const prompt = try self.resolveVoice(voice);
+        const resolved = try self.resolveVoiceWithStyle(voice, null);
+        const prompt = resolved.prompt;
         const prompt_len: u32 = prompt.num_frames + 1;
         if (prompt_len >= 512) return error.SequenceTooLong;
 
@@ -1097,14 +1179,13 @@ pub const Voxtream3Tts = struct {
         const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
         const prefix_len: u32 = if (prompt_len > 31) prompt_len - 31 else 0;
 
-        const already_warm = was_on_gpu and
-            self.cached_prompt_voice_ptr == voice_key and
-            self.cached_prompt_audio_host != null and
-            self.cached_prompt_len == prompt_len and
-            (prefix_len == 0 or (self.cached_prompt_lang_id == lang_key and
-                self.cached_prefix_len == prefix_len and
-                self.gpu_phone_prefix_k != null and
-                self.gpu_prefix_k != null));
+        const existing_slot = self.findPrefixSlot(voice_key, lang_key);
+        const already_warm = was_on_gpu and existing_slot != null and
+            existing_slot.?.prompt_audio_host != null and
+            existing_slot.?.prompt_len == prompt_len and
+            (prefix_len == 0 or (existing_slot.?.prefix_len == prefix_len and
+                existing_slot.?.gpu_phone_prefix_k != null and
+                existing_slot.?.gpu_prefix_k != null));
         if (already_warm) {
             // Refresh arbiter lease timestamp so warm TTL resets cleanly.
             if (self.residency_hook) |hook| {
@@ -1124,9 +1205,10 @@ pub const Voxtream3Tts = struct {
 
         const wl = WorkLayout.init(self.gpu_work.?);
         const cpu_host = self.host_cpu_tables.?;
-        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
+        const pslot = self.findOrAllocPrefixSlot(voice_key, lang_key);
+        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, pslot);
 
-        if (prefix_len > 0 and (self.cached_prompt_lang_id != lang_key or self.cached_prefix_len != prefix_len or self.gpu_phone_prefix_k == null or self.gpu_prefix_k == null)) {
+        if (prefix_len > 0 and (pslot.prefix_len != prefix_len or pslot.gpu_phone_prefix_k == null or pslot.gpu_prefix_k == null)) {
             const phone_total_len: u32 = prompt_len + 1;
             const phone_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
             defer gpa.free(phone_in);
@@ -1145,16 +1227,16 @@ pub const Voxtream3Tts = struct {
             }
             const phone_emb = try gpa.alloc(f32, @as(usize, 2) * @as(usize, phone_total_len) * d_model);
             defer gpa.free(phone_emb);
-            try self.runPhoneFormer(wl, phone_in, phone_total_len, 0, prefix_len, phone_emb);
+            try self.runPhoneFormer(wl, pslot, phone_in, phone_total_len, 0, prefix_len, phone_emb);
 
-            const prompt_audio_only = self.cached_prompt_audio_host.?;
+            const prompt_audio_only = pslot.prompt_audio_host.?;
             const temp_in = try gpa.alloc(f32, @as(usize, 2) * @as(usize, prompt_len) * d_model);
             defer gpa.free(temp_in);
             buildTempPrefillInput(temp_in, phone_emb, phone_total_len, prompt_audio_only, prompt_len, 0, prompt_len);
             var dummy_h: [2 * d_model]f32 = undefined;
             var dummy_logits: [2 * sem_head_rows]f32 = undefined;
             try self.runTempFormer(wl, temp_in, prompt_len, 0, prompt_len, 0.0, &dummy_h, &dummy_logits);
-            try self.savePrefixKv(wl, prefix_len, lang_key);
+            try self.savePrefixKv(wl, pslot, prefix_len);
         }
 
         const t1 = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -1171,16 +1253,23 @@ pub const Voxtream3Tts = struct {
     ) audio.BackendError!void {
         const self: *Voxtream3Tts = @ptrCast(@alignCast(raw_ctx));
         const seed = self.next_seed.fetchAdd(1, .monotonic);
-        const speaking_rate: ?f32 = if (@abs(req.speed - 1.0) > 0.01)
+        const defaults: SynthesizeOptions = .{};
+        const style_opt: ?audio.VoiceStyle = if (req.style) |s|
+            audio.VoiceStyle.parse(s)
+        else
+            parseInlineVoiceStyle(req.voice);
+        const sp = if (style_opt) |s| s.params() else audio.VoiceStyle.neutral.params();
+        const speaking_rate: ?f32 = if (req.speaking_rate) |sr|
+            std.math.clamp(sr, 2.0, 6.0)
+        else if (@abs(req.speed - 1.0) > 0.01)
             std.math.clamp(req.speed * 4.0, 2.0, 6.0)
         else
-            null;
-        const defaults: SynthesizeOptions = .{};
+            sp.speaking_rate;
         self.synthesizeWithOptions(gpa, req, sink, cancel_flag, .{
             .seed = seed,
-            .temperature = req.temperature orelse defaults.temperature,
+            .temperature = req.temperature orelse (if (style_opt != null) sp.temperature else defaults.temperature),
             .top_p = req.top_p orelse defaults.top_p,
-            .cfg_gamma = req.cfg_gamma orelse defaults.cfg_gamma,
+            .cfg_gamma = req.cfg_gamma orelse (if (style_opt != null) sp.cfg_gamma else defaults.cfg_gamma),
             .mog_cfg_gamma = req.mog_cfg_gamma orelse defaults.mog_cfg_gamma,
             .start_retry_frames = 12,
             .start_retry_attempts = 3,
@@ -1213,7 +1302,8 @@ pub const Voxtream3Tts = struct {
 
         const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
         const was_on_gpu = self.isOnGpu();
-        const prompt = try self.resolveVoice(req.voice);
+        const resolved = try self.resolveVoiceWithStyle(req.voice, req.style);
+        const prompt = resolved.prompt;
         try self.ensureOnGpu();
         const t_after_ensure = std.Io.Clock.awake.now(self.io).nanoseconds;
         defer {
@@ -1226,8 +1316,14 @@ pub const Voxtream3Tts = struct {
         const prompt_len: u32 = prompt.num_frames + 1;
         if (prompt_len >= 512) return error.SequenceTooLong;
 
+        const lang_str = req.language orelse "fr";
+        const lang_key: u32 = self.manifest.languageId(lang_str);
+        const en_lang_id: u32 = self.manifest.languageId("en");
+
         var owned_rows: std.ArrayList(phonemizer.PhoneRow) = .empty;
         defer owned_rows.deinit(gpa);
+        var owned_row_langs: std.ArrayList(u32) = .empty;
+        defer owned_row_langs.deinit(gpa);
 
         const phone_total_len: u32 = blk: {
             if (opts.override_phone_tokens) |ov| {
@@ -1238,22 +1334,34 @@ pub const Voxtream3Tts = struct {
                 break :blk l;
             }
             try owned_rows.append(gpa, .{ phonemizer.root_bos, 0, 0, 0, 0, 0, 0 });
-            for (1..prompt_len) |_| try owned_rows.append(gpa, .{ phonemizer.root_prompt, 0, 0, 0, 0, 0, 0 });
+            try owned_row_langs.append(gpa, lang_key);
+            for (1..prompt_len) |_| {
+                try owned_rows.append(gpa, .{ phonemizer.root_prompt, 0, 0, 0, 0, 0, 0 });
+                try owned_row_langs.append(gpa, lang_key);
+            }
             const ph_ptr = &(self.espeak orelse return error.LibraryNotFound);
-            const text_rows = try self.manifest.vocab.encodeText(gpa, ph_ptr, req.language orelse "fr", req.input);
-            defer gpa.free(text_rows);
-            const keep = @min(text_rows.len, max_phone_seq - prompt_len - 1);
-            try owned_rows.appendSlice(gpa, text_rows[0..keep]);
+            var enc = try self.manifest.vocab.encodeTextRich(gpa, ph_ptr, lang_str, req.input, .{
+                .lexicon = &self.lexicon,
+                .base_lang_id = lang_key,
+                .en_lang_id = en_lang_id,
+                .switch_lang_emb = opts.code_switch_lang_emb,
+                .spoken_form_fr = true,
+            });
+            defer enc.deinit(gpa);
+            const keep = @min(enc.rows.len, max_phone_seq - prompt_len - 1);
+            try owned_rows.appendSlice(gpa, enc.rows[0..keep]);
+            try owned_row_langs.appendSlice(gpa, enc.row_langs[0..keep]);
             try owned_rows.append(gpa, .{ phonemizer.root_eos, 0, 0, 0, 0, 0, 0 });
+            try owned_row_langs.append(gpa, lang_key);
             break :blk @intCast(owned_rows.items.len);
         };
         const t_after_phonemize = std.Io.Clock.awake.now(self.io).nanoseconds;
 
-        const lang_key: u32 = self.manifest.languageId(req.language orelse "fr");
         const voice_key: usize = @intFromPtr(prompt.audio_tokens.ptr);
-        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, voice_key);
-        const spk_proj_host = self.cached_spk_proj_host;
-        const prompt_audio_only = self.cached_prompt_audio_host.?;
+        const pslot = self.findOrAllocPrefixSlot(voice_key, lang_key);
+        try self.ensureVoicePromptAudioCache(gpa, wl, cpu_host, prompt, prompt_len, pslot);
+        const spk_proj_host = pslot.spk_proj_host;
+        const prompt_audio_only = pslot.prompt_audio_host.?;
 
         const can_cache_prefix = (opts.override_phone_tokens == null) and (prompt_len > 31);
         const prefix_len: u32 = if (can_cache_prefix) prompt_len - 31 else 0;
@@ -1269,12 +1377,13 @@ pub const Voxtream3Tts = struct {
             wl,
             cpu_host,
             owned_rows.items,
+            owned_row_langs.items,
             opts.override_phone_tokens,
             phone_total_len,
             prompt_len,
             prefix_len,
             can_cache_prefix,
-            voice_key,
+            pslot,
             lang_key,
             phone_in_scratch,
             phone_out_scratch,
@@ -1291,9 +1400,11 @@ pub const Voxtream3Tts = struct {
         }
 
         const prefix_hit = can_cache_prefix and
-            self.cached_prompt_lang_id == lang_key and
-            self.cached_prefix_len == prefix_len and
-            self.gpu_prefix_k != null and self.gpu_prefix_v != null;
+            pslot.prefix_len == prefix_len and
+            pslot.gpu_prefix_k != null and pslot.gpu_prefix_v != null;
+        if (can_cache_prefix) {
+            if (prefix_hit) self.prefix_cache_hits += 1 else self.prefix_cache_misses += 1;
+        }
         const prefill_start: u32 = if (prefix_hit) prefix_len else 0;
         const prefill_len: u32 = prompt_len - prefill_start;
 
@@ -1347,8 +1458,8 @@ pub const Voxtream3Tts = struct {
             const is_last_attempt = (attempt + 1 == total_attempts);
             const active_retry_budget: u32 = if (retry_budget > 0 and !is_last_attempt) retry_budget else 0;
 
-            const cur_prefix_hit = prefix_hit or (attempt > 0 and can_cache_prefix and self.gpu_prefix_k != null and self.gpu_prefix_v != null);
-            if (cur_prefix_hit) try restorePrefixKv(wl, self.gpu_prefix_k.?, self.gpu_prefix_v.?, prefix_len, self.stream);
+            const cur_prefix_hit = prefix_hit or (attempt > 0 and can_cache_prefix and pslot.gpu_prefix_k != null and pslot.gpu_prefix_v != null);
+            if (cur_prefix_hit) try restorePrefixKv(wl, pslot.gpu_prefix_k.?, pslot.gpu_prefix_v.?, prefix_len, self.stream);
 
             try self.mimi.resetStreaming();
             opening_buf.clearRetainingCapacity();
@@ -1391,7 +1502,7 @@ pub const Voxtream3Tts = struct {
                         }
                         try self.runTempFormer(wl, retry_in, run_prefill_len, run_prefill_start, prompt_len, 0.0, &last_h_host, &c0_logits_host);
                     }
-                    if (can_cache_prefix and !cur_prefix_hit) try self.savePrefixKv(wl, prefix_len, lang_key);
+                    if (can_cache_prefix and !cur_prefix_hit) try self.savePrefixKv(wl, pslot, prefix_len);
                     if (attempt == 0) t_after_prefill = std.Io.Clock.awake.now(self.io).nanoseconds;
                     kv_pos = prompt_len;
                 } else {
@@ -1494,22 +1605,95 @@ pub const Voxtream3Tts = struct {
         }
     }
 
-    fn resolveVoice(self: *Voxtream3Tts, requested: []const u8) Error!*const phonemizer.VoicePrompt {
-        const name = if (requested.len == 0 or std.mem.eql(u8, requested, "default")) self.default_voice else requested;
+    fn parseInlineVoiceStyle(voice: []const u8) ?audio.VoiceStyle {
+        const colon = std.mem.findScalar(u8, voice, ':') orelse return null;
+        if (colon + 1 >= voice.len) return null;
+        return audio.VoiceStyle.parse(voice[colon + 1 ..]);
+    }
+
+    fn tryLoadVoiceByName(self: *Voxtream3Tts, name: []const u8) Allocator.Error!?*const phonemizer.VoicePrompt {
         if (self.voices.getPtr(name)) |p| return p;
-        // Lazy-load `<voices_dir>/<name>.vxp` if configured.
         if (self.voices_dir) |dir| {
             const path = try self.gpa.print("{s}/{s}.vxp", .{ dir, name });
             defer self.gpa.free(path);
-            if (self.registerVoiceFile(name, path)) |_| {
-                return self.voices.getPtr(name).?;
-            } else |err| {
-                log.warn("voxtream3 lazy voice load '{s}' failed ({t}); falling back to default voice", .{ name, err });
+            self.registerVoiceFile(name, path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    log.debug("voxtream3: optional voice '{s}' not loaded ({s})", .{ name, @errorName(err) });
+                    return null;
+                },
+            };
+            return self.voices.getPtr(name).?;
+        }
+        return null;
+    }
+
+    /// Resolves `voice` + optional `style` (also accepting `"voice:style"` syntax, `#105`).
+    /// Tries `<base>_<style>.vxp` first, gracefully falling back to `<base>.vxp` then `default_voice`.
+    fn resolveVoiceWithStyle(self: *Voxtream3Tts, requested: []const u8, style_str: ?[]const u8) Error!ResolvedVoice {
+        var base_raw = requested;
+        var parsed_style: ?audio.VoiceStyle = if (style_str) |s| audio.VoiceStyle.parse(s) else null;
+        if (std.mem.findScalar(u8, requested, ':')) |colon| {
+            base_raw = requested[0..colon];
+            if (parsed_style == null and colon + 1 < requested.len) {
+                parsed_style = audio.VoiceStyle.parse(requested[colon + 1 ..]);
             }
         }
-        // Fallback to default voice if registered.
-        if (self.voices.getPtr(self.default_voice)) |p| return p;
+        const base_name = if (base_raw.len == 0 or std.mem.eql(u8, base_raw, "default")) self.default_voice else base_raw;
+
+        if (parsed_style) |st| {
+            const st_str = st.asStr();
+            var style_buf: [128]u8 = undefined;
+            if (base_name.len + 1 + st_str.len <= style_buf.len) {
+                @memcpy(style_buf[0..base_name.len], base_name);
+                style_buf[base_name.len] = '_';
+                @memcpy(style_buf[base_name.len + 1 .. base_name.len + 1 + st_str.len], st_str);
+                const styled_name = style_buf[0 .. base_name.len + 1 + st_str.len];
+                if (try self.tryLoadVoiceByName(styled_name)) |p| {
+                    return .{ .prompt = p, .style = st };
+                }
+            }
+        }
+        if (try self.tryLoadVoiceByName(base_name)) |p| {
+            return .{ .prompt = p, .style = parsed_style };
+        }
+        if (self.voices.getPtr(self.default_voice)) |p| {
+            return .{ .prompt = p, .style = parsed_style };
+        }
         return error.MissingVoicePrompt;
+    }
+
+    fn findPrefixSlot(self: *Voxtream3Tts, voice_key: usize, lang_key: u32) ?*PrefixCacheSlot {
+        for (&self.prefix_cache) |*s| {
+            if (s.voice_ptr == voice_key and s.lang_id == lang_key) return s;
+        }
+        return null;
+    }
+
+    fn findOrAllocPrefixSlot(self: *Voxtream3Tts, voice_key: usize, lang_key: u32) *PrefixCacheSlot {
+        self.prefix_lru_tick += 1;
+        if (self.findPrefixSlot(voice_key, lang_key)) |s| {
+            s.last_use = self.prefix_lru_tick;
+            return s;
+        }
+        var victim_idx: usize = 0;
+        var min_use: u64 = std.math.maxInt(u64);
+        for (&self.prefix_cache, 0..) |*s, idx| {
+            if (s.voice_ptr == 0) {
+                victim_idx = idx;
+                break;
+            }
+            if (s.last_use < min_use) {
+                min_use = s.last_use;
+                victim_idx = idx;
+            }
+        }
+        const slot = &self.prefix_cache[victim_idx];
+        slot.freeBuffers(self.gpa);
+        slot.voice_ptr = voice_key;
+        slot.lang_id = lang_key;
+        slot.last_use = self.prefix_lru_tick;
+        return slot;
     }
 
     fn ensureVoicePromptAudioCache(
@@ -1519,38 +1703,27 @@ pub const Voxtream3Tts = struct {
         cpu_host: []const u8,
         prompt: *const phonemizer.VoicePrompt,
         prompt_len: u32,
-        voice_key: usize,
+        slot: *PrefixCacheSlot,
     ) Error!void {
-        if (self.cached_prompt_voice_ptr == voice_key and self.cached_prompt_audio_host != null and self.cached_prompt_len == prompt_len) {
+        if (slot.prompt_audio_host != null and slot.prompt_len == prompt_len) {
             return;
         }
         const st = self.stream;
-        if (self.cached_prompt_audio_host) |old| self.gpa.free(old);
-        self.cached_prompt_audio_host = null;
-        if (self.gpu_prefix_k) |p| {
-            cuda.memory.free(p) catch |err| log.warn("voxtream3 free prefix_k failed: {t}", .{err});
-            self.gpu_prefix_k = null;
+        if (slot.prompt_audio_host) |old| self.gpa.free(old);
+        slot.prompt_audio_host = null;
+        inline for (.{ &slot.gpu_phone_prefix_v, &slot.gpu_phone_prefix_k, &slot.gpu_prefix_v, &slot.gpu_prefix_k }) |p_slot| {
+            if (p_slot.*) |p| {
+                cuda.memory.free(p) catch |err| log.warn("voxtream3 free prefix failed: {t}", .{err});
+                p_slot.* = null;
+            }
         }
-        if (self.gpu_prefix_v) |p| {
-            cuda.memory.free(p) catch |err| log.warn("voxtream3 free prefix_v failed: {t}", .{err});
-            self.gpu_prefix_v = null;
-        }
-        if (self.gpu_phone_prefix_k) |p| {
-            cuda.memory.free(p) catch |err| log.warn("voxtream3 free phone_prefix_k failed: {t}", .{err});
-            self.gpu_phone_prefix_k = null;
-        }
-        if (self.gpu_phone_prefix_v) |p| {
-            cuda.memory.free(p) catch |err| log.warn("voxtream3 free phone_prefix_v failed: {t}", .{err});
-            self.gpu_phone_prefix_v = null;
-        }
-        self.cached_prompt_lang_id = std.math.maxInt(u32);
-        self.cached_prefix_len = 0;
+        slot.prefix_len = 0;
 
         // Project speaker embedding (`row 0 = spk_emb_proj(spk)`, `row 1 = 0`).
-        @memset(&self.cached_spk_proj_host, 0.0);
+        @memset(&slot.spk_proj_host, 0.0);
         try cuda.memory.copyHtoDAsync(wl.spk_in, std.mem.sliceAsBytes(prompt.spk_embedding[0..192]), st);
         try launchMatmulBf16(self.fn_matmul_bf16, wl.spk_in, self.gpu_cpu.? + self.cpu_refs.spk_emb_proj, 0, wl.spk_out, 1, d_model, 192, 0, 0, st);
-        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(self.cached_spk_proj_host[0..d_model]), wl.spk_out, st);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(slot.spk_proj_host[0..d_model]), wl.spk_out, st);
         if (st) |s| try s.synchronize();
 
         // Build prompt audio-only embeddings `[2 * prompt_len * d_model]` once per voice (batched `mog_input_proj`!).
@@ -1621,14 +1794,14 @@ pub const Voxtream3Tts = struct {
             }
         }
 
-        self.cached_prompt_audio_host = audio_only;
-        self.cached_prompt_voice_ptr = voice_key;
-        self.cached_prompt_len = prompt_len;
+        slot.prompt_audio_host = audio_only;
+        slot.prompt_len = prompt_len;
     }
 
     fn runPhoneFormer(
         self: *Voxtream3Tts,
         wl: WorkLayout,
+        slot: *PrefixCacheSlot,
         phone_in: []const f32,
         total_seq_len: u32,
         pos_start: u32,
@@ -1643,17 +1816,18 @@ pub const Voxtream3Tts = struct {
         try cuda.memory.copyHtoDAsync(wl.phone_x, std.mem.sliceAsBytes(phone_in), st);
 
         if (save_prefix_len > 0) {
-            if (self.gpu_phone_prefix_k) |p| {
+            if (slot.gpu_phone_prefix_k) |p| {
                 cuda.memory.free(p) catch |err| log.warn("voxtream3 free old phone_prefix_k failed: {t}", .{err});
-                self.gpu_phone_prefix_k = null;
+                slot.gpu_phone_prefix_k = null;
             }
-            if (self.gpu_phone_prefix_v) |p| {
+            if (slot.gpu_phone_prefix_v) |p| {
                 cuda.memory.free(p) catch |err| log.warn("voxtream3 free old phone_prefix_v failed: {t}", .{err});
-                self.gpu_phone_prefix_v = null;
+                slot.gpu_phone_prefix_v = null;
             }
             const total_p_bytes: u64 = 6 * 2 * @as(u64, save_prefix_len) * 256 * @sizeOf(f32);
-            self.gpu_phone_prefix_k = try cuda.memory.alloc(total_p_bytes);
-            self.gpu_phone_prefix_v = try cuda.memory.alloc(total_p_bytes);
+            slot.gpu_phone_prefix_k = try cuda.memory.alloc(total_p_bytes);
+            slot.gpu_phone_prefix_v = try cuda.memory.alloc(total_p_bytes);
+            slot.prefix_len = save_prefix_len;
         }
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
@@ -1680,8 +1854,8 @@ pub const Voxtream3Tts = struct {
                 for (0..2) |b| {
                     const dst_off = (@as(u64, li) * 2 + @as(u64, b)) * slice_bytes;
                     const src_off = @as(u64, b) * src_batch_stride;
-                    try cuda.memory.copyDtoDAsync(self.gpu_phone_prefix_k.? + dst_off, wl.phone_k + src_off, slice_bytes, st);
-                    try cuda.memory.copyDtoDAsync(self.gpu_phone_prefix_v.? + dst_off, wl.phone_v + src_off, slice_bytes, st);
+                    try cuda.memory.copyDtoDAsync(slot.gpu_phone_prefix_k.? + dst_off, wl.phone_k + src_off, slice_bytes, st);
+                    try cuda.memory.copyDtoDAsync(slot.gpu_phone_prefix_v.? + dst_off, wl.phone_v + src_off, slice_bytes, st);
                 }
             }
 
@@ -1691,8 +1865,8 @@ pub const Voxtream3Tts = struct {
                 for (0..2) |b| {
                     const src_off = (@as(u64, li) * 2 + @as(u64, b)) * pref_bytes;
                     const dst_off = @as(u64, b) * dst_batch_stride;
-                    try cuda.memory.copyDtoDAsync(kv_k_full + dst_off, self.gpu_phone_prefix_k.? + src_off, pref_bytes, st);
-                    try cuda.memory.copyDtoDAsync(kv_v_full + dst_off, self.gpu_phone_prefix_v.? + src_off, pref_bytes, st);
+                    try cuda.memory.copyDtoDAsync(kv_k_full + dst_off, slot.gpu_phone_prefix_k.? + src_off, pref_bytes, st);
+                    try cuda.memory.copyDtoDAsync(kv_v_full + dst_off, slot.gpu_phone_prefix_v.? + src_off, pref_bytes, st);
                 }
                 try launchCopyToKv(self.fn_copy_to_kv, wl.phone_k, kv_k_full, 2, run_len, 256, total_seq_len, pos_start, 0, 0, st);
                 try launchCopyToKv(self.fn_copy_to_kv, wl.phone_v, kv_v_full, 2, run_len, 256, total_seq_len, pos_start, 0, 0, st);
@@ -2126,14 +2300,14 @@ pub const Voxtream3Tts = struct {
         try self.runMogInputProj(wl, &z_h, latent_input_out);
     }
 
-    fn savePrefixKv(self: *Voxtream3Tts, wl: WorkLayout, prefix_len: u32, lang_id: u32) cuda.Error!void {
-        if (self.gpu_prefix_k) |p| {
+    fn savePrefixKv(self: *Voxtream3Tts, wl: WorkLayout, slot: *PrefixCacheSlot, prefix_len: u32) cuda.Error!void {
+        if (slot.gpu_prefix_k) |p| {
             cuda.memory.free(p) catch |err| log.warn("voxtream3 free old prefix_k failed: {t}", .{err});
-            self.gpu_prefix_k = null;
+            slot.gpu_prefix_k = null;
         }
-        if (self.gpu_prefix_v) |p| {
+        if (slot.gpu_prefix_v) |p| {
             cuda.memory.free(p) catch |err| log.warn("voxtream3 free old prefix_v failed: {t}", .{err});
-            self.gpu_prefix_v = null;
+            slot.gpu_prefix_v = null;
         }
         const slice_bytes: u64 = @as(u64, prefix_len) * 256 * @sizeOf(f32);
         const total_bytes: u64 = 12 * 2 * slice_bytes;
@@ -2152,10 +2326,9 @@ pub const Voxtream3Tts = struct {
                 try cuda.memory.copyDtoDAsync(pv + dst_off, wl.temp_v_cache + src_off, slice_bytes, self.stream);
             }
         }
-        self.gpu_prefix_k = pk;
-        self.gpu_prefix_v = pv;
-        self.cached_prefix_len = prefix_len;
-        self.cached_prompt_lang_id = lang_id;
+        slot.gpu_prefix_k = pk;
+        slot.gpu_prefix_v = pv;
+        slot.prefix_len = prefix_len;
     }
 
     fn runMogInputProj(

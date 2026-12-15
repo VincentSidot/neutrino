@@ -140,6 +140,7 @@ pub fn main(init: std.process.Init) Error!void {
                     .model_dir = td,
                     .mimi_path = mimi_path,
                     .voices_dir = cfg.tts_voices_dir,
+                    .lexicon_path = cfg.tts_lexicon,
                     .default_voice = cfg.tts_voice,
                 }, tts_img);
                 tts_engine.?.keep_warm_in_vram = cfg.tts_ttl_s > 0;

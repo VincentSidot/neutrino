@@ -29,10 +29,12 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      VRAM vs BF16).
    - **STT (`--stt-model`, `#73`)**: Cohere Transcribe 2.0 Nano (`Q4_K`/`Q8_0`,
      24L FastConformer + 4L GQA, `POST /v1/audio/transcriptions`).
-   - **Streaming TTS (`--tts-dir`, `#74`, `#80`, `cbb19fe`)**: VoXtream3 +
+   - **Streaming TTS (`--tts-dir`, `#74`, `#80`, `#104`, `#105`, `cbb19fe`)**: VoXtream3 +
      Kyutai Mimi (`Q8_0`/FP16 + `dp4a` + per-frame CUDA Graphs), true word-in /
      frame-out streaming (`POST /v1/audio/speech` & full-duplex
-     `/v1/audio/speech/stream`, `/v1/audio/warm`, `< 5 ms` barge-in abort).
+     `/v1/audio/speech/stream`, `/v1/audio/warm`, `< 5 ms` barge-in abort),
+     FR/EN IPA tech lexicon + spoken-form normalization (`--tts-lexicon`), and
+     6-slot multi-style `.vxp` LRU prefix KV cache (`style`/`speaking_rate`).
    - **Audio Decision (`--jev-model`, `#87`, `2479211`)**:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
@@ -73,7 +75,7 @@ and coordinate VRAM headroom dynamically with `ElasticExpertPool` via
 |---|---|---|---|---|
 | **Vision** (`src/vision/`) | `Qwen4 mmproj` INT8 `RHT128` + `IMMA.16832` + FP16 HMMA FA | **`82.5 ms`** (`640×488`, `3.51×`) / **`177.7 ms`** (`1280×720`, **`6.14×`**) | `0 -> 454 MiB` (`-47 %` vs BF16) | `cos 0.996922`, E2E KL **`7.77e-4`**, exact top-1 |
 | **STT** (`src/audio/stt/`) | Cohere Transcribe 2.0 Nano (`Q4_K` / `Q8_0`, 13 kernels) | **`172.0 ms`** (`64× RT`, `Q4_K`) / `195.5 ms` (`56× RT`, `Q8_0`) on 11 s `jfk` | `0 -> ~0.85–1.06 GiB` (TTL) | Exact vs `CrispASR`, `3.95 %` FR WER, `0` silence hallucinations |
-| **TTS** (`src/audio/tts/`) | VoXtream3 + Mimi (`Q8_0`/FP16, `dp4a`, per-frame CUDA Graphs) | Direct TTFA **`~26–32.7 ms`**, **`RTF 0.091`** (`11× RT`); live `tau voice` TTFA **`188–229 ms`** | `0 -> ~0.72–0.94 GiB` (`-24 %` via `cbb19fe`, TTL) | `100 %` char-exact FR STT round-trip, Mimi `cos 0.9999`, `< 5 ms` barge-in |
+| **TTS** (`src/audio/tts/`) | VoXtream3 + Mimi (`Q8_0`/FP16, `dp4a`, per-frame CUDA Graphs, 6-slot style LRU + FR/EN IPA lexicon) | Direct TTFA **`18.8–32.7 ms`**, **`RTF 0.045–0.091`** (`11–22× RT`); live `tau voice` TTFA **`188–229 ms`** | `0 -> ~0.72–0.94 GiB` (`-24 %` via `cbb19fe`, TTL, `0.00 MiB` leak) | `100 %` char-exact FR STT round-trip, Mimi `cos 0.9999`, Graph diff `0.000e0`, `< 5 ms` barge-in |
 | **Audio Decide** (`src/audio/jev/`) | `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`, GPU Whisper mel + 4-slot prefix cache, 15 kernels) | **`9.66 ms`** E2E (`9.48 ms` GPU, **`73×`** vs CPU ONNX) | `0 -> +800 MiB` (`embed_tokens` `508 MiB` host/disk, TTL) | `mel cos 1.000000`, Mood `logits_cos 0.999985`, EOU `-11.47` vs `-11.43` |
 | **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`3.22 s`** warm (`1024×1024`, 6 steps = **`441–445 ms/step`**, **`214.7 TOPS`** GEMM / **`95.6 TOPS`** FA128 + `510–548 ms` VAE); **`5.44 s`** cold (`4.69 s` TE cache hit; `12.16 GB/s` PCIe; **`~5.2×`** warm vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage; `<= 16 MiB` host TE cache) | RGBA VAE `PSNR 52.11 dB`, E2E `cos 0.9971` / `SSIM 0.958` vs ComfyUI |
 | **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`8.63 s`** cold / **`8.02 s`** TE-hit (`1024×1024`, 12 steps = **`7.48 s`** incl. `8.93 GiB` load / **`~566 ms/step`** compute + `616 ms` TE + **`303.7 ms`** warm / `535 ms` cold VAE; **`1.39–2.37×`** vs ComfyUI `12.02–20.49 s` swap) | `0 MiB` at rest (ComfyUI holds `6.66–21.1 GiB` VRAM) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.76 dB`, DiT `cos 0.9994` |
@@ -226,9 +228,13 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `/v1/vram/{status,policy,workflows}`, dedicated `copy_stream` `DmaWorker` in `vram_dma_worker.zig`,
   non-reentrant `preloadCallback` hooks on STT/TTS/Jev; 3090 `test-jev` async preload `96.54 -> 23.03 ms`
   `4.19×`, `2.4 µs` trigger, `0.00 MiB` leak) closed.
-- **Voice UX (`lot14-voice`)**: `#104` VoXtream3 FR/EN diction & IPA tech
-  lexicon, `#105` multi-style `.vxp` LRU + dynamic `style`/`speaking_rate`,
-  `#82` live vision via NVDEC/OFA, `#106` next-gen TTS research.
+- **Voice UX (`lot14-voice`)**: `#104` (FR/EN IPA tech lexicon, spoken-form
+  normalization, word-level code-switching & per-row `lang_id`) and `#105`
+  (6-slot multi-style `.vxp` LRU prefix cache, `voice:style` resolution +
+  prosodic presets, `/v1/audio/speech{,/stream}` `style`/`speaking_rate` API,
+  `make_vxp.py --styles`) closed (`test-qwen4-tts` TTFA `18.8 ms`, `RTF 0.045`,
+  alternating style LRU hits verified, `0.00 MiB` leak). Open: `#82` live
+  vision via NVDEC/OFA, `#106` next-gen TTS research.
 - **Research & multi-arch**: `#94` CASE MoE skipping, `#97`/`#102` Twig/EVICT
   tree MTP, `#93` ASD, `#98` GateSight, `#99` LaTER, `#100` MoE-SpAc, `#101`
   Bevy, `#84` dLLM, `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.

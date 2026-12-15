@@ -74,6 +74,7 @@ pub const FileConfig = struct {
     tts_dir: ?[]const u8 = null,
     tts_mimi: ?[]const u8 = null,
     tts_voices_dir: ?[]const u8 = null,
+    tts_lexicon: ?[]const u8 = null,
     tts_voice: ?[]const u8 = null,
     tts_ttl_s: ?u64 = null,
     jev_model: ?[]const u8 = null,
@@ -125,6 +126,7 @@ pub const ServeConfig = struct {
     tts_dir: ?[]const u8 = null,
     tts_mimi: ?[]const u8 = null,
     tts_voices_dir: ?[]const u8 = null,
+    tts_lexicon: ?[]const u8 = null,
     tts_voice: []const u8 = "amy",
     tts_ttl_s: u64 = 120,
     jev_model: ?[]const u8 = null,
@@ -349,6 +351,7 @@ pub fn applyFileConfig(
     if (file_cfg.tts_dir) |v| cfg.tts_dir = try expandTilde(arena, v, home_dir);
     if (file_cfg.tts_mimi) |v| cfg.tts_mimi = try expandTilde(arena, v, home_dir);
     if (file_cfg.tts_voices_dir) |v| cfg.tts_voices_dir = try expandTilde(arena, v, home_dir);
+    if (file_cfg.tts_lexicon) |v| cfg.tts_lexicon = try expandTilde(arena, v, home_dir);
     if (file_cfg.tts_voice) |v| cfg.tts_voice = v;
     if (file_cfg.tts_ttl_s) |v| cfg.tts_ttl_s = v;
     if (file_cfg.jev_model) |v| cfg.jev_model = try expandTilde(arena, v, home_dir);
@@ -386,6 +389,7 @@ fn flagTakesValue(arg: []const u8) bool {
         "--tts-dir",
         "--tts-mimi",
         "--tts-voices-dir",
+        "--tts-lexicon",
         "--tts-voice",
         "--tts-ttl-s",
         "--jev-model",
@@ -522,6 +526,10 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.tts_voices_dir = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--tts-lexicon")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.tts_lexicon = try expandTilde(arena, args[i], home_dir);
         } else if (std.mem.eql(u8, arg, "--tts-voice")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;

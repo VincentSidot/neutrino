@@ -91,8 +91,14 @@ def main() -> None:
     ap.add_argument("--name", required=True, help="Output voice name (writes <out-dir>/<name>.vxp)")
     ap.add_argument(
         "--prompt",
-        required=True,
-        help="Primary clean reference audio (6-12s dry speech recommended for Mimi acoustic tokens)",
+        default=None,
+        help="Primary clean reference audio (6-12s dry speech recommended for Mimi acoustic tokens; omit when using --styles)",
+    )
+    ap.add_argument(
+        "--styles",
+        nargs="*",
+        default=[],
+        help="Multi-style build (#105): style=clip.wav pairs (e.g. neutral=a.wav warm=b.wav excited=c.wav). Computes one shared averaged spk_emb and writes <name>_<style>.vxp (plus <name>.vxp for neutral).",
     )
     ap.add_argument(
         "--spk-clips",
@@ -110,9 +116,25 @@ def main() -> None:
     args = ap.parse_args()
 
     max_sec = max(2.0, min(float(args.max_sec), 20.0))
-    prompt_src = Path(args.prompt).expanduser().resolve()
-    if not prompt_src.exists():
-        raise SystemExit(f"error: prompt file not found: {prompt_src}")
+    style_pairs: list[tuple[str, Path]] = []
+    for raw_pair in args.styles:
+        if "=" not in raw_pair:
+            raise SystemExit(f"error: --styles entry must be style=path.wav, got: {raw_pair}")
+        st_name, st_path_raw = raw_pair.split("=", 1)
+        st_name = st_name.strip().lower()
+        st_path = Path(st_path_raw).expanduser().resolve()
+        if not st_name or not st_path.exists():
+            raise SystemExit(f"error: invalid style clip: {raw_pair}")
+        style_pairs.append((st_name, st_path))
+
+    if not style_pairs and not args.prompt:
+        raise SystemExit("error: provide either --prompt <clip.wav> or --styles style=clip.wav ...")
+
+    prompt_src: Path | None = None
+    if args.prompt:
+        prompt_src = Path(args.prompt).expanduser().resolve()
+        if not prompt_src.exists():
+            raise SystemExit(f"error: prompt file not found: {prompt_src}")
 
     cfg_dict = json.loads(Path(find_file("configs/generator.json")).read_text())
     cfg_dict["gguf"] = False
@@ -123,11 +145,25 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="make_vxp_") as td:
         tmp_dir = Path(td)
-        p_wav = tmp_dir / "prompt.wav"
-        prep_wav(prompt_src, p_wav, max_sec=max_sec, trim_silence=not args.no_trim)
-        enc = gen.encode_prompt(p_wav)
-        toks = enc[0].squeeze(0).detach().cpu().numpy().astype(np.uint16)
-        spk_list = [enc[1].squeeze(0).detach().float().cpu().numpy().astype(np.float32)]
+        encoded_styles: list[tuple[str, np.ndarray]] = []
+        primary_toks: np.ndarray | None = None
+        spk_list: list[np.ndarray] = []
+
+        if prompt_src is not None:
+            p_wav = tmp_dir / "prompt.wav"
+            prep_wav(prompt_src, p_wav, max_sec=max_sec, trim_silence=not args.no_trim)
+            enc = gen.encode_prompt(p_wav)
+            primary_toks = enc[0].squeeze(0).detach().cpu().numpy().astype(np.uint16)
+            spk_list.append(enc[1].squeeze(0).detach().float().cpu().numpy().astype(np.float32))
+
+        for s_idx, (st_name, st_path) in enumerate(style_pairs):
+            sw = tmp_dir / f"style_{s_idx}_{st_name}.wav"
+            prep_wav(st_path, sw, max_sec=max_sec, trim_silence=not args.no_trim)
+            s_enc = gen.encode_prompt(sw)
+            s_toks = s_enc[0].squeeze(0).detach().cpu().numpy().astype(np.uint16)
+            s_spk = s_enc[1].squeeze(0).detach().float().cpu().numpy().astype(np.float32)
+            encoded_styles.append((st_name, s_toks))
+            spk_list.append(s_spk)
 
         for idx, extra in enumerate(args.spk_clips):
             ep = Path(extra).expanduser().resolve()
@@ -145,12 +181,17 @@ def main() -> None:
         if len(spk_list) > 1:
             normed = [v / max(float(np.linalg.norm(v)), 1e-8) for v in spk_list]
             spk = np.mean(normed, axis=0).astype(np.float32)
-            print(f"Averaged speaker embedding across {len(spk_list)} clips (primary + {len(spk_list) - 1} extra).")
+            print(f"Averaged shared speaker embedding across {len(spk_list)} clips.")
         else:
             spk = spk_list[0]
 
-        out_path = Path(args.out_dir).expanduser() / f"{args.name}.vxp"
-        save_vxp(out_path, toks, spk)
+        out_dir = Path(args.out_dir).expanduser()
+        if primary_toks is not None:
+            save_vxp(out_dir / f"{args.name}.vxp", primary_toks, spk)
+        for st_name, s_toks in encoded_styles:
+            save_vxp(out_dir / f"{args.name}_{st_name}.vxp", s_toks, spk)
+            if st_name == "neutral" and primary_toks is None:
+                save_vxp(out_dir / f"{args.name}.vxp", s_toks, spk)
 
 
 if __name__ == "__main__":

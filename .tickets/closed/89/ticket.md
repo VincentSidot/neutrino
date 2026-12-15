@@ -1,7 +1,7 @@
 ---
 id: 89
 title: Refactor serve & aux GPU scaffolding: unified ResourceHook + cuda/transfer.zig, decompose scheduler.zig and http.zig
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot16-refactor
@@ -41,6 +41,8 @@ Eliminate duplicated host GPU scaffolding across auxiliary engines and break up 
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> IN_PROGRESS: Starting Lot 89.1: unified ResourceHook + src/cuda/transfer.zig
+- 2026-12-15 IN_PROGRESS -> CLOSED: Unified ResourceHook + cuda/transfer.zig (deleted 4 *ArbiterBridge structs, 6 checkVramCeiling copies, 3 uploadWeightsDirect copies); decomposed scheduler.zig (3,665 -> 1,257 L across 7 submodules) & http.zig (1,906 -> 475 L across http_transport/control_http/chat_http, reused by audio_http/image_http). 0 PTX diff, 0 lint warnings, check.py --model qwen4 + test-qwen4-scheduler Phases 1-5 bit-exact PASS.
 
 ## Attachments
 

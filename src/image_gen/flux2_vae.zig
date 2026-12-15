@@ -18,7 +18,7 @@ const SafetensorsFile = weights.safetensors.SafetensorsFile;
 const KernelFns = root.KernelFns;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 /// Batch-norm epsilon matching `comfy/ldm/models/autoencoder.py` (`self.bn_eps = 1e-4`).
 pub const bn_eps: f32 = 1e-4;
 
@@ -193,7 +193,7 @@ pub const Flux2Vae = struct {
         const buf_bytes: u64 = alignUp(buf_elems * @sizeOf(f32), 256);
         const w_bytes: u64 = alignUp(layout.total_bytes, 256);
         const total_vram: u64 = w_bytes + 3 * buf_bytes;
-        try checkVramCeiling(self.vram_ceiling_bytes, total_vram);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
         defer cuda.memory.free(arena) catch |err| std.log.warn("flux2_vae dec arena free failed: {t}", .{err});
@@ -284,7 +284,7 @@ pub const Flux2Vae = struct {
         const buf_bytes: u64 = alignUp(buf_elems * @sizeOf(f32), 256);
         const w_bytes: u64 = alignUp(layout.total_bytes, 256);
         const total_vram: u64 = w_bytes + 3 * buf_bytes;
-        try checkVramCeiling(self.vram_ceiling_bytes, total_vram);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
         defer cuda.memory.free(arena) catch |err| std.log.warn("flux2_vae enc arena free failed: {t}", .{err});
@@ -747,10 +747,4 @@ fn f32ToBf16(x: f32) u16 {
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
-}
-
-fn checkVramCeiling(ceiling: u64, need_bytes: u64) Error!void {
-    const mem = try cuda.memInfo();
-    const used = mem.total - mem.free;
-    if (used + need_bytes > ceiling) return error.VramLimitExceeded;
 }

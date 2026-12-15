@@ -21,7 +21,7 @@ const SafetensorsFile = weights.safetensors.SafetensorsFile;
 const KernelFns = root.KernelFns;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 
 /// Number of Transformer layers in `Ideogram 4.6`.
 pub const num_layers: u32 = 34;
@@ -180,12 +180,6 @@ const LayerOffsets = struct {
     ffn_norm2: u64,
 };
 
-const UploadOp = struct {
-    file_off: u64,
-    dev_off: u64,
-    n_bytes: u64,
-};
-
 const BackboneLayout = struct {
     input_proj_w: u64,
     ref_proj_w: u64,
@@ -195,7 +189,7 @@ const BackboneLayout = struct {
     final_adaln_w: u64,
     final_linear_w: u64,
     layers: [num_layers]LayerOffsets,
-    ops: []UploadOp,
+    ops: []cuda.transfer.FileSpan,
     total_bytes: u64,
 };
 
@@ -316,16 +310,16 @@ pub const Ideogram46Dit = struct {
         const off_in: u64 = alignUp(off_bias + emb_dim * @sizeOf(f32), 256);
         const off_out: u64 = alignUp(off_in + @as(u64, l_text) * llm_features_dim * @sizeOf(f32), 256);
         const total_vram: u64 = alignUp(off_out + @as(u64, l_text) * emb_dim * @sizeOf(f32), 256);
-        try checkVramCeiling(self.vram_ceiling_bytes, total_vram);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
         defer cuda.memory.free(arena) catch |err| std.log.warn("ideogram46 text_proj arena free failed: {t}", .{err});
 
-        const ops = [_]UploadOp{
+        const ops = [_]cuda.transfer.FileSpan{
             .{ .file_off = self.sf.data_offset + norm_ti.offset, .dev_off = off_norm, .n_bytes = norm_ti.byte_len },
             .{ .file_off = self.sf.data_offset + proj_ti.offset, .dev_off = off_proj, .n_bytes = proj_ti.byte_len },
         };
-        try uploadWeightsDirect(&self.sf, io, &ops, arena);
+        try cuda.transfer.uploadFileSpans(io, self.sf.path, &ops, arena, cuda.transfer.default_stage_bytes);
         try cuda.memory.copyHtoD(arena + off_bias, std.mem.sliceAsBytes(&self.bias_text));
         try cuda.memory.copyHtoD(arena + off_in, std.mem.sliceAsBytes(llm_features[0 .. @as(usize, l_text) * llm_features_dim]));
 
@@ -429,11 +423,11 @@ pub const Ideogram46Dit = struct {
     pub fn loadSession(self: *const Ideogram46Dit, io: std.Io, fns: *const KernelFns) Error!Session {
         const w_bytes = alignUp(self.layout.total_bytes, 256);
         // Reserve ~700 MiB headroom for activations/scratch under the ceiling.
-        try checkVramCeiling(self.vram_ceiling_bytes, w_bytes + 700 * 1024 * 1024);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, w_bytes + 700 * 1024 * 1024);
 
         const w_dev = try cuda.memory.alloc(w_bytes);
         errdefer cuda.memory.free(w_dev) catch |err| std.log.warn("ideogram46 w_dev free failed: {t}", .{err});
-        try uploadWeightsDirect(&self.sf, io, self.layout.ops, w_dev);
+        try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
 
         return .{
             .fns = fns,
@@ -621,7 +615,7 @@ const RunState = struct {
         cur = alignUp(cur + attn_sc.total_bytes, 256);
 
         // Optional temp ref_in buffer (aliased with `off_ff1` which is huge!)
-        try checkVramCeiling(dit.vram_ceiling_bytes, cur);
+        try cuda.transfer.checkVramCeiling(dit.vram_ceiling_bytes, cur);
         const arena = try cuda.memory.alloc(cur);
         errdefer cuda.memory.free(arena) catch |err| std.log.warn("ideogram46 run arena free failed: {t}", .{err});
 
@@ -1037,12 +1031,12 @@ fn launchGemmI8(
 }
 
 fn buildBackboneLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!BackboneLayout {
-    var ops: std.ArrayList(UploadOp) = .empty;
+    var ops: std.ArrayList(cuda.transfer.FileSpan) = .empty;
     errdefer ops.deinit(gpa);
     var cur: u64 = 0;
 
     const add_tensor = struct {
-        fn f(g: Allocator, f_sf: *const SafetensorsFile, list: *std.ArrayList(UploadOp), off: *u64, name: []const u8) Error!u64 {
+        fn f(g: Allocator, f_sf: *const SafetensorsFile, list: *std.ArrayList(cuda.transfer.FileSpan), off: *u64, name: []const u8) Error!u64 {
             const ti = try f_sf.get(name);
             const d_off = alignUp(off.*, 256);
             try list.append(g, .{ .file_off = f_sf.data_offset + ti.offset, .dev_off = d_off, .n_bytes = ti.byte_len });
@@ -1052,7 +1046,7 @@ fn buildBackboneLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!Backbon
     }.f;
 
     const add_linear_i8 = struct {
-        fn f(g: Allocator, f_sf: *const SafetensorsFile, list: *std.ArrayList(UploadOp), off: *u64, prefix: []const u8) Error!LinearI8Offsets {
+        fn f(g: Allocator, f_sf: *const SafetensorsFile, list: *std.ArrayList(cuda.transfer.FileSpan), off: *u64, prefix: []const u8) Error!LinearI8Offsets {
             var wb: [128]u8 = undefined;
             var sb: [128]u8 = undefined;
             const wn = std.mem.print(&wb, "{s}.weight", .{prefix}) catch return error.InvalidDitShape;
@@ -1104,28 +1098,6 @@ fn buildBackboneLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!Backbon
         .ops = try ops.toOwnedSlice(gpa),
         .total_bytes = alignUp(cur, 256),
     };
-}
-
-fn uploadWeightsDirect(sf: *const SafetensorsFile, io: std.Io, ops: []const UploadOp, dev_base: DevicePtr) Error!void {
-    const stage_bytes: usize = 64 * 1024 * 1024;
-    const stage = try cuda.memory.allocHost(stage_bytes);
-    defer cuda.memory.freeHost(stage) catch |err| std.log.warn("ideogram46 stage free failed: {t}", .{err});
-
-    const file = std.Io.Dir.cwd().openFile(io, sf.path, .{}) catch return error.OpenFailed;
-    defer file.close(io);
-
-    for (ops) |op| {
-        var rem: u64 = op.n_bytes;
-        var off: u64 = 0;
-        while (rem > 0) {
-            const chunk: usize = @intCast(@min(rem, stage_bytes));
-            const n = file.readPositionalAll(io, stage[0..chunk], op.file_off + off) catch return error.ReadFailed;
-            if (n != chunk) return error.ReadFailed;
-            try cuda.memory.copyHtoD(dev_base + op.dev_off + off, stage[0..chunk]);
-            off += chunk;
-            rem -= chunk;
-        }
-    }
 }
 
 /// `_img_to_tokens`: NCHW `[128=(32,2,2), gh, gw]` -> `[gh*gw, (pi, pj, c)]`.
@@ -1273,12 +1245,6 @@ fn ndtriF64(p: f64) f64 {
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
-}
-
-fn checkVramCeiling(ceiling: u64, need_bytes: u64) Error!void {
-    const mem = try cuda.memInfo();
-    const used = mem.total - mem.free;
-    if (used + need_bytes > ceiling) return error.VramLimitExceeded;
 }
 
 test "Ideogram 4.6 sigmas match ComfyUI Ideogram4Scheduler" {

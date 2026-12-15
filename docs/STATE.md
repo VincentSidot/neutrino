@@ -184,13 +184,11 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   roofline (`65 -> 170+ TOPS` via `128×128`, 3-stage `cp.async`, `ldmatrix`,
   L2 swizzle), `#86` async double-buffered PCIe streaming + prompt TE cache +
   Ideogram 4.6 vs ComfyUI bench, `#95` TaylorSeer / `#96` DiCache.
-- **Serving architecture & runtime hardening (`lot16-*`)**: `#89` unified
-  `ResourceHook` + `src/cuda/transfer.zig` + `scheduler.zig`/`http.zig` split
-  -> `#88` `VramArbiter v2` atomic orchestrator -> `#90` (`prim.zig`,
-  `voxtream3.zig`, `build.zig`), `#92` hot-path DS (sampler SIMD+min-heap, BPE
-  `u64`, RadixPageCache SoA, ElasticMoE lazy decay, hub SPSC), `#77` allocator
-  audit, `#81` CLI/config consolidation, `#103` `std.log.scoped` + zero-alloc
-  `logFn`, `#91` solo session convergence.
+- **Serving architecture & runtime hardening (`lot16-*`)**: `#88` `VramArbiter v2`
+  atomic orchestrator -> `#90` (`prim.zig`, `voxtream3.zig`, `build.zig`), `#92`
+  hot-path DS (sampler SIMD+min-heap, BPE `u64`, RadixPageCache SoA, ElasticMoE
+  lazy decay, hub SPSC), `#77` allocator audit, `#81` CLI/config consolidation,
+  `#103` `std.log.scoped` + zero-alloc `logFn`, `#91` solo session convergence.
 - **Voice UX (`lot14-voice`)**: `#104` VoXtream3 FR/EN diction & IPA tech
   lexicon, `#105` multi-style `.vxp` LRU + dynamic `style`/`speaking_rate`,
   `#82` live vision via NVDEC/OFA, `#106` next-gen TTS research.

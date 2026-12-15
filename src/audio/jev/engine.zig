@@ -18,7 +18,7 @@ const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 
 /// Hard default VRAM ceiling (`22 GiB`, `AGENTS.md`).
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 /// Maximum sequence length supported by `Qwen-Audio-3.1-Jev-Tiny` (matching `JevProcessor`).
 pub const max_seq_len: u32 = 2048;
 /// Maximum audio mel frames per window (`60 s` at `100 fps`).
@@ -38,12 +38,8 @@ pub const Error = error{
     OutOfMemory,
 } || cuda.Error || gguf_mod.Error || mel_mod.Error || tokenizer.Error;
 
-/// Optional `VramArbiter` residency hook (identical pattern to `Cohere2Stt` / `Voxtream3Tts`).
-pub const ResidencyHook = struct {
-    ctx: *anyopaque,
-    acquireFn: *const fn (ctx: *anyopaque, need_bytes: u64) void,
-    releaseFn: *const fn (ctx: *anyopaque, stay_resident: bool) void,
-};
+/// Unified host-level VRAM residency callback (`cuda.transfer.ResourceHook`).
+pub const ResidencyHook = cuda.transfer.ResourceHook;
 
 /// Jev decision head kind.
 pub const TaskKind = enum {
@@ -517,10 +513,10 @@ pub const JevEngine = struct {
         const sc_layout = ScratchLayout.init(n_samples, n_frames, sc_n_seq);
         const extra_pfx: u64 = if (use_pfx_cache and cached_slot_idx == null) pfx_entry_bytes else 0;
         const need_bytes = self.weights_bytes + sc_layout.total_bytes + extra_pfx;
-        if (self.residency_hook) |hk| hk.acquireFn(hk.ctx, need_bytes);
+        if (self.residency_hook) |hk| _ = hk.acquire(need_bytes);
         defer {
             if (!self.keep_warm_in_vram) self.freeGpuLocked();
-            if (self.residency_hook) |hk| hk.releaseFn(hk.ctx, self.keep_warm_in_vram);
+            if (self.residency_hook) |hk| hk.release(self.keep_warm_in_vram);
         }
 
         try self.ensureGpuLoadedLocked(sc_layout.total_bytes);
@@ -1017,7 +1013,7 @@ pub const JevEngine = struct {
         }
 
         if (self.w_dev == null) {
-            try checkVramCeiling(self.vram_ceiling_bytes, self.weights_bytes + need_scratch + mel_tables_bytes);
+            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, self.weights_bytes + need_scratch + mel_tables_bytes);
             const wd = try cuda.memory.alloc(self.weights_bytes);
             errdefer cuda.memory.free(wd) catch |err| std.log.warn("jev w_dev free failed: {t}", .{err});
             try cuda.memory.copyHtoD(wd, self.w_host.?);
@@ -1044,7 +1040,7 @@ pub const JevEngine = struct {
                 self.sc_cap = 0;
             }
             const cap = alignUp(@max(need_scratch, 32 * 1024 * 1024), 4096);
-            try checkVramCeiling(self.vram_ceiling_bytes, cap);
+            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, cap);
             self.sc_dev = try cuda.memory.alloc(cap);
             self.sc_cap = cap;
         }
@@ -1074,7 +1070,7 @@ pub const JevEngine = struct {
         }
         const slot = &self.pfx_cache[victim];
         if (slot.dev == 0) {
-            try checkVramCeiling(self.vram_ceiling_bytes, pfx_entry_bytes);
+            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, pfx_entry_bytes);
             slot.dev = try cuda.memory.alloc(pfx_entry_bytes);
         }
         if (slot.pfx_ids.len > 0) self.gpa.free(slot.pfx_ids);
@@ -1189,10 +1185,4 @@ fn softmaxSlice(logits: []const f32, out: []f32) void {
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
-}
-
-fn checkVramCeiling(ceiling: u64, need_bytes: u64) Error!void {
-    const mem = try cuda.memInfo();
-    const used = mem.total - mem.free;
-    if (used + need_bytes > ceiling) return error.VramLimitExceeded;
 }

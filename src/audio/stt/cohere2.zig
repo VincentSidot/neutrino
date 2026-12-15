@@ -23,16 +23,10 @@ const DevicePtr = cuda.DevicePtr;
 const TensorRef = gguf_mod.TensorRef;
 
 /// Hard card-wide VRAM ceiling (22 GiB) matching `AGENTS.md` machine safety.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 
-/// Optional host-level VRAM residency callback (wired to `VramArbiter` by `neutrino-serve`).
-pub const ResidencyHook = struct {
-    ctx: *anyopaque,
-    /// Called before allocating `need_bytes` on GPU so the arbiter can shrink elastic MoE slabs.
-    acquireFn: *const fn (ctx: *anyopaque, need_bytes: u64) bool,
-    /// Called after GPU execution finishes (`keep_resident = true` when warm TTL is active).
-    releaseFn: *const fn (ctx: *anyopaque, keep_resident: bool) void,
-};
+/// Unified host-level VRAM residency callback (`cuda.transfer.ResourceHook`).
+pub const ResidencyHook = cuda.transfer.ResourceHook;
 
 /// Errors returned while opening or running `Cohere2Stt`.
 pub const Error = error{
@@ -302,12 +296,8 @@ pub const Cohere2Stt = struct {
         }
 
         // Enforce 22 GiB desktop VRAM ceiling before allocating GPU weight slab.
-        const mem_info = try cuda.memInfo();
-        const used_now = mem_info.total - mem_info.free;
         const delta = self.weights_bytes + self.bnBytes() + scratch_bytes;
-        if (used_now + delta > self.vram_ceiling_bytes) {
-            return error.VramLimitExceeded;
-        }
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, delta);
 
         const w_dev = try cuda.memory.alloc(self.weights_bytes);
         errdefer cuda.memory.free(w_dev) catch |err| {

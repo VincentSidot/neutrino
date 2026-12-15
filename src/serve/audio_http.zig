@@ -14,7 +14,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const audio = @import("audio");
 const openai = @import("openai.zig");
+const transport = @import("http_transport.zig");
 const Allocator = std.mem.Allocator;
+
+const findHeaderValue = transport.findRequestHeader;
+const readBodyLimited = transport.readBodyLimited;
+const respondJsonError = transport.respondJsonError;
+const json_headers = transport.json_headers;
 
 /// Maximum accepted audio upload size (32 MiB — ~17 min of 16 kHz PCM16 WAV).
 pub const max_audio_body_bytes: usize = 32 << 20;
@@ -31,10 +37,6 @@ pub const AudioContext = struct {
     tts: ?audio.TtsBackend = null,
     /// Registered runtime audio decision backend (`null` if `--jev-model` was not passed, `#87`).
     decide: ?audio.DecideBackend = null,
-};
-
-const json_headers = [_]std.http.Header{
-    .{ .name = "content-type", .value = "application/json" },
 };
 
 const wav_headers = [_]std.http.Header{
@@ -972,41 +974,6 @@ fn headerHasFieldName(headers: []const u8, field: []const u8) bool {
     var needle_buf: [64]u8 = undefined;
     const needle = std.mem.print(&needle_buf, "name=\"{s}\"", .{field}) catch return false;
     return std.mem.find(u8, headers, needle) != null;
-}
-
-fn findHeaderValue(req: *std.http.Server.Request, name: []const u8) ?[]const u8 {
-    var it = req.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
-    }
-    return null;
-}
-
-fn readBodyLimited(
-    gpa: Allocator,
-    req: *std.http.Server.Request,
-    max_bytes: usize,
-) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!?[]u8 {
-    var transfer_buf: [4096]u8 = undefined;
-    const reader = try req.readerExpectContinue(&transfer_buf);
-    return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => return null,
-        else => return err,
-    };
-}
-
-fn respondJsonError(
-    gpa: Allocator,
-    req: *std.http.Server.Request,
-    status: std.http.Status,
-    message: []const u8,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try out.appendSlice(gpa, "{\"error\":{\"message\":");
-    try openai.appendJsonString(gpa, &out, message);
-    try out.appendSlice(gpa, ",\"type\":\"invalid_request_error\"}}\n");
-    try req.respond(out.items, .{ .status = status, .extra_headers = &json_headers });
 }
 
 test "parseTranscriptionBody extracts multipart file, language, and verbatim mode" {

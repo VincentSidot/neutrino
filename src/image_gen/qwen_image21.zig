@@ -20,11 +20,10 @@ const root = @import("root.zig");
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const SafetensorsFile = weights.safetensors.SafetensorsFile;
-const TensorInfo = weights.safetensors.TensorInfo;
 const KernelFns = root.KernelFns;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 
 /// Transformer block count of `Qwen-Image-2.1`.
 pub const num_layers: u32 = 32;
@@ -78,11 +77,6 @@ const BlockOffsets = struct {
     mlp_out: LinearI8Offsets,
 };
 
-const CopyOp = struct {
-    info: TensorInfo,
-    dst_off: u64,
-};
-
 const WeightLayout = struct {
     img_in: u64,
     txt_norm: u64,
@@ -95,7 +89,7 @@ const WeightLayout = struct {
     proj_out: u64,
     blocks: [num_layers]BlockOffsets,
     total_bytes: u64,
-    ops: []CopyOp,
+    ops: []cuda.transfer.FileSpan,
 };
 
 const Segment = struct {
@@ -146,12 +140,12 @@ pub const QwenImage21Dit = struct {
     /// Caller MUST call `session.deinit()` to restore `0 MiB` VRAM.
     pub fn loadSession(self: *const QwenImage21Dit, io: std.Io, fns: *const KernelFns) Error!Session {
         const w_bytes = alignUp(self.layout.total_bytes, 256);
-        try checkVramCeiling(self.vram_ceiling_bytes, w_bytes);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, w_bytes);
 
         const w_dev = try cuda.memory.alloc(w_bytes);
         errdefer cuda.memory.free(w_dev) catch |err| std.log.warn("dit w_dev free on err failed: {t}", .{err});
 
-        try uploadWeightsDirect(&self.sf, io, self.layout.ops, w_dev);
+        try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
 
         return .{
             .dit = self,
@@ -760,7 +754,7 @@ const WorkScratch = struct {
         const o_pk = bump(&cur, pkv_bytes);
         const o_pv = bump(&cur, pkv_bytes);
 
-        try checkVramCeiling(vram_ceiling, cur);
+        try cuda.transfer.checkVramCeiling(vram_ceiling, cur);
         const arena = try cuda.memory.alloc(cur);
         return .{
             .arena = arena,
@@ -971,7 +965,7 @@ fn bf16Round(x: f32) f32 {
 const LayoutBuilder = struct {
     sf: *const SafetensorsFile,
     gpa: Allocator,
-    ops: std.ArrayList(CopyOp) = .empty,
+    ops: std.ArrayList(cuda.transfer.FileSpan) = .empty,
     cur: u64 = 0,
 
     fn deinit(self: *LayoutBuilder) void {
@@ -983,7 +977,11 @@ const LayoutBuilder = struct {
         if (info.dtype != expected_dtype or info.byte_len != expected_bytes) return error.InvalidDitShape;
         const off = alignUp(self.cur, 256);
         self.cur = alignUp(off + info.byte_len, 256);
-        try self.ops.append(self.gpa, .{ .info = info, .dst_off = off });
+        try self.ops.append(self.gpa, .{
+            .file_off = self.sf.data_offset + info.offset,
+            .dev_off = off,
+            .n_bytes = info.byte_len,
+        });
         return off;
     }
 
@@ -1053,31 +1051,6 @@ fn buildWeightLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!WeightLay
         .total_bytes = b.cur,
         .ops = try b.ops.toOwnedSlice(gpa),
     };
-}
-
-fn uploadWeightsDirect(sf: *const SafetensorsFile, io: std.Io, ops: []const CopyOp, w_dev: DevicePtr) Error!void {
-    const file = std.Io.Dir.cwd().openFile(io, sf.path, .{ .mode = .read_only }) catch return error.OpenFailed;
-    defer file.close(io);
-
-    // Reusable 128 MiB pinned staging buffer (covers largest tensor: modulation = 128 MiB, gate_up = 96 MiB).
-    var max_len: u64 = 0;
-    for (ops) |op| {
-        if (op.info.byte_len > max_len) max_len = op.info.byte_len;
-    }
-    const stage = try cuda.memory.hostAlloc(@intCast(max_len), .{});
-    defer cuda.memory.freeHost(stage) catch |err| std.log.warn("dit stage freeHost failed: {t}", .{err});
-
-    for (ops) |op| {
-        const slice = stage[0..@intCast(op.info.byte_len)];
-        try sf.readTensorInto(io, file, op.info, slice);
-        try cuda.memory.copyHtoD(w_dev + op.dst_off, slice);
-    }
-}
-
-fn checkVramCeiling(ceiling: u64, need_bytes: u64) Error!void {
-    const mi = try cuda.memInfo();
-    const used: u64 = mi.total - mi.free;
-    if (used + need_bytes > ceiling) return error.VramLimitExceeded;
 }
 
 fn alignUp(v: u64, a: u64) u64 {

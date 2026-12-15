@@ -37,6 +37,8 @@ pub const metrics = @import("metrics.zig");
 pub const openai = @import("openai.zig");
 /// Multi-client HTTP-to-GPU coordinator (`MultiClientHub`) and Auto-VRAM guard.
 pub const hub = @import("hub.zig");
+/// Shared HTTP transport, security validators, and JSON/SSE error framing (`#89`).
+pub const http_transport = @import("http_transport.zig");
 /// OpenAI-compatible HTTP/1.1 + SSE server.
 pub const http = @import("http.zig");
 
@@ -51,6 +53,7 @@ test {
     _ = vram_arbiter;
     _ = audio_http;
     _ = image_http;
+    _ = http_transport;
     _ = scheduler;
     _ = session;
     _ = tool_call;

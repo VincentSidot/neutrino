@@ -14,6 +14,8 @@ pub const driver = @import("driver.zig");
 const device = @import("device.zig");
 /// Device memory, page-locked host memory, copies, memsets.
 pub const memory = @import("memory.zig");
+/// Shared GPU resource-lease hook, VRAM ceiling guards, and file-to-GPU streaming.
+pub const transfer = @import("transfer.zig");
 const module = @import("module.zig");
 const stream = @import("stream.zig");
 const launch_mod = @import("launch.zig");
@@ -78,6 +80,7 @@ test {
     std.testing.refAllDecls(device.Device);
     std.testing.refAllDecls(device.Context);
     std.testing.refAllDecls(memory);
+    std.testing.refAllDecls(transfer);
     std.testing.refAllDecls(module);
     std.testing.refAllDecls(module.Module);
     std.testing.refAllDecls(stream);

@@ -22,7 +22,7 @@ const TensorInfo = weights.safetensors.TensorInfo;
 const KernelFns = root.KernelFns;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 
 /// Number of LLM Transformer layers in `Qwen3-VL 8B`.
 pub const num_layers: u32 = 36;
@@ -103,18 +103,13 @@ const LayerOffsets = struct {
     down_proj: LinearI8Offsets,
 };
 
-const CopyOp = struct {
-    info: TensorInfo,
-    dst_off: u64,
-};
-
 const LlmLayout = struct {
     embed_w: TensorInfo,
     embed_s: TensorInfo,
     final_norm: u64,
     layers: [num_layers]LayerOffsets,
     total_bytes: u64,
-    ops: []CopyOp,
+    ops: []cuda.transfer.FileSpan,
 };
 
 /// Ephemeral GPU `Qwen3-VL 8B int8_convrot` condition encoder (`0 MiB` VRAM at rest).
@@ -204,14 +199,14 @@ pub const Qwen3VlEncoder = struct {
         const w_bytes = alignUp(self.layout.total_bytes, 256);
         const sc_layout = ScratchLayout.init(n_seq);
         const total_vram = w_bytes + sc_layout.total_bytes;
-        try checkVramCeiling(self.vram_ceiling_bytes, total_vram);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
         defer cuda.memory.free(arena) catch |err| std.log.warn("qwen3vl arena free failed: {t}", .{err});
 
         const w_dev = arena;
         const sc_dev = arena + w_bytes;
-        try uploadWeightsDirect(&self.sf, io, self.layout.ops, w_dev);
+        try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
 
         const x_dev = sc_dev + sc_layout.off_x;
         const q_dev = sc_dev + sc_layout.off_q;
@@ -476,7 +471,7 @@ fn buildTextRopeTable(gpa: Allocator, n_seq: u32) error{OutOfMemory}![]f32 {
 const LayoutBuilder = struct {
     sf: *const SafetensorsFile,
     gpa: Allocator,
-    ops: std.ArrayList(CopyOp) = .empty,
+    ops: std.ArrayList(cuda.transfer.FileSpan) = .empty,
     cur: u64 = 0,
 
     fn deinit(self: *LayoutBuilder) void {
@@ -488,7 +483,11 @@ const LayoutBuilder = struct {
         if (info.dtype != expected_dtype or info.byte_len != expected_bytes) return error.InvalidEncoderShape;
         const off = alignUp(self.cur, 256);
         self.cur = alignUp(off + info.byte_len, 256);
-        try self.ops.append(self.gpa, .{ .info = info, .dst_off = off });
+        try self.ops.append(self.gpa, .{
+            .file_off = self.sf.data_offset + info.offset,
+            .dev_off = off,
+            .n_bytes = info.byte_len,
+        });
         return off;
     }
 
@@ -553,30 +552,6 @@ fn buildLlmLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!LlmLayout {
         .total_bytes = b.cur,
         .ops = try b.ops.toOwnedSlice(gpa),
     };
-}
-
-fn uploadWeightsDirect(sf: *const SafetensorsFile, io: std.Io, ops: []const CopyOp, w_dev: DevicePtr) Error!void {
-    const file = std.Io.Dir.cwd().openFile(io, sf.path, .{ .mode = .read_only }) catch return error.OpenFailed;
-    defer file.close(io);
-
-    var max_len: u64 = 0;
-    for (ops) |op| {
-        if (op.info.byte_len > max_len) max_len = op.info.byte_len;
-    }
-    const stage = try cuda.memory.hostAlloc(@intCast(max_len), .{});
-    defer cuda.memory.freeHost(stage) catch |err| std.log.warn("qwen3vl stage freeHost failed: {t}", .{err});
-
-    for (ops) |op| {
-        const slice = stage[0..@intCast(op.info.byte_len)];
-        try sf.readTensorInto(io, file, op.info, slice);
-        try cuda.memory.copyHtoD(w_dev + op.dst_off, slice);
-    }
-}
-
-fn checkVramCeiling(ceiling: u64, need_bytes: u64) Error!void {
-    const mi = try cuda.memInfo();
-    const used: u64 = mi.total - mi.free;
-    if (used + need_bytes > ceiling) return error.VramLimitExceeded;
 }
 
 fn alignUp(v: u64, a: u64) u64 {

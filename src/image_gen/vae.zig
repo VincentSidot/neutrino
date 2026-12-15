@@ -19,7 +19,7 @@ const TensorInfo = weights.safetensors.TensorInfo;
 const KernelFns = root.KernelFns;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 
 /// Per-channel latent mean (`[64]`) for `Qwen-Image-2.1` (`comfy/latent_formats.py`).
 pub const latents_mean: [64]f32 = .{
@@ -214,7 +214,7 @@ pub const QwenImage21Vae = struct {
         const scratch_bytes = buf_bytes * 3 + stage_save_bytes;
         const total_vram = w_bytes + scratch_bytes;
 
-        try self.checkVramCeiling(total_vram);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena_dev = try cuda.memory.alloc(total_vram);
         defer cuda.memory.free(arena_dev) catch |err| std.log.warn("vae decode arena free failed: {t}", .{err});
@@ -300,7 +300,7 @@ pub const QwenImage21Vae = struct {
         const w_bytes = alignUp(self.enc.total_bytes, 256);
         const total_vram = w_bytes + buf_bytes * 4;
 
-        try self.checkVramCeiling(total_vram);
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena_dev = try cuda.memory.alloc(total_vram);
         defer cuda.memory.free(arena_dev) catch |err| std.log.warn("vae encode arena free failed: {t}", .{err});
@@ -353,12 +353,6 @@ pub const QwenImage21Vae = struct {
         errdefer gpa.free(out);
         try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), buf_b);
         return out;
-    }
-
-    fn checkVramCeiling(self: *const QwenImage21Vae, need_bytes: u64) Error!void {
-        const mi = try cuda.memInfo();
-        const used: u64 = mi.total - mi.free;
-        if (used + need_bytes > self.vram_ceiling_bytes) return error.VramLimitExceeded;
     }
 
     fn uploadPack(

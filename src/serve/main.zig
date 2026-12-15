@@ -14,85 +14,6 @@ const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
 const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 
-const SttArbiterBridge = struct {
-    arbiter: *serve.vram_arbiter.VramArbiter,
-    io: std.Io,
-
-    fn nowMs(io: std.Io) i64 {
-        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
-    }
-
-    fn acquire(ctx: *anyopaque, need_bytes: u64) bool {
-        const self: *SttArbiterBridge = @ptrCast(@alignCast(ctx));
-        _ = self.arbiter.acquire(.stt, need_bytes, nowMs(self.io));
-        return true;
-    }
-
-    fn release(ctx: *anyopaque, keep_resident: bool) void {
-        const self: *SttArbiterBridge = @ptrCast(@alignCast(ctx));
-        self.arbiter.release(.{ .kind = .stt, .requested_bytes = 0 }, keep_resident, nowMs(self.io));
-    }
-};
-
-const TtsArbiterBridge = struct {
-    arbiter: *serve.vram_arbiter.VramArbiter,
-    io: std.Io,
-
-    fn nowMs(io: std.Io) i64 {
-        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
-    }
-
-    fn acquire(ctx: *anyopaque, need_bytes: u64) bool {
-        const self: *TtsArbiterBridge = @ptrCast(@alignCast(ctx));
-        _ = self.arbiter.acquire(.tts, need_bytes, nowMs(self.io));
-        return true;
-    }
-
-    fn release(ctx: *anyopaque, keep_resident: bool) void {
-        const self: *TtsArbiterBridge = @ptrCast(@alignCast(ctx));
-        self.arbiter.release(.{ .kind = .tts, .requested_bytes = 0 }, keep_resident, nowMs(self.io));
-    }
-};
-
-const ImageArbiterBridge = struct {
-    arbiter: *serve.vram_arbiter.VramArbiter,
-    io: std.Io,
-
-    fn nowMs(io: std.Io) i64 {
-        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
-    }
-
-    fn acquire(ctx: *anyopaque, need_bytes: u64) bool {
-        const self: *ImageArbiterBridge = @ptrCast(@alignCast(ctx));
-        _ = self.arbiter.acquire(.image_gen, need_bytes, nowMs(self.io));
-        return true;
-    }
-
-    fn release(ctx: *anyopaque) void {
-        const self: *ImageArbiterBridge = @ptrCast(@alignCast(ctx));
-        self.arbiter.release(.{ .kind = .image_gen, .requested_bytes = 0 }, false, nowMs(self.io));
-    }
-};
-
-const JevArbiterBridge = struct {
-    arbiter: *serve.vram_arbiter.VramArbiter,
-    io: std.Io,
-
-    fn nowMs(io: std.Io) i64 {
-        return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
-    }
-
-    fn acquire(ctx: *anyopaque, need_bytes: u64) void {
-        const self: *JevArbiterBridge = @ptrCast(@alignCast(ctx));
-        _ = self.arbiter.acquire(.audio_decide, need_bytes, nowMs(self.io));
-    }
-
-    fn release(ctx: *anyopaque, keep_resident: bool) void {
-        const self: *JevArbiterBridge = @ptrCast(@alignCast(ctx));
-        self.arbiter.release(.{ .kind = .audio_decide, .requested_bytes = 0 }, keep_resident, nowMs(self.io));
-    }
-};
-
 const Error = serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
 
 /// Entry point for `neutrino-serve`.
@@ -158,7 +79,6 @@ pub fn main(init: std.process.Init) Error!void {
 
         var stt_engine: ?audio.stt.cohere2.Cohere2Stt = null;
         defer if (stt_engine) |*e| e.deinit();
-        var stt_bridge: SttArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
         var stt_backend: ?audio.SttBackend = null;
         if (comptime serve_options.enable_stt) {
             if (cfg.stt_model) |sp| {
@@ -166,11 +86,7 @@ pub fn main(init: std.process.Init) Error!void {
                 stt_engine = try audio.stt.cohere2.Cohere2Stt.open(gpa, io, sp, stt_img);
                 stt_engine.?.keep_warm_in_vram = cfg.stt_ttl_s > 0;
                 stt_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
-                stt_engine.?.residency_hook = .{
-                    .ctx = &stt_bridge,
-                    .acquireFn = SttArbiterBridge.acquire,
-                    .releaseFn = SttArbiterBridge.release,
-                };
+                stt_engine.?.residency_hook = sched.arbiter.asResourceHook(.stt);
                 sched.arbiter.register(.stt, .{
                     .initial_state = .cold,
                     .pinned_bytes = stt_engine.?.weights_bytes,
@@ -187,7 +103,6 @@ pub fn main(init: std.process.Init) Error!void {
 
         var tts_engine: ?audio.tts.voxtream3.Voxtream3Tts = null;
         defer if (tts_engine) |*e| e.deinit();
-        var tts_bridge: TtsArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
         var tts_backend: ?audio.TtsBackend = null;
         if (comptime serve_options.enable_tts) {
             if (cfg.tts_dir) |td| {
@@ -201,11 +116,7 @@ pub fn main(init: std.process.Init) Error!void {
                 }, tts_img);
                 tts_engine.?.keep_warm_in_vram = cfg.tts_ttl_s > 0;
                 tts_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
-                tts_engine.?.residency_hook = .{
-                    .ctx = &tts_bridge,
-                    .acquireFn = TtsArbiterBridge.acquire,
-                    .releaseFn = TtsArbiterBridge.release,
-                };
+                tts_engine.?.residency_hook = sched.arbiter.asResourceHook(.tts);
                 sched.arbiter.register(.tts, .{
                     .initial_state = .cold,
                     .pinned_bytes = tts_engine.?.requiredVramBytes(),
@@ -222,17 +133,12 @@ pub fn main(init: std.process.Init) Error!void {
 
         var jev_engine: ?audio.jev.engine.JevEngine = null;
         defer if (jev_engine) |*e| e.deinit();
-        var jev_bridge: JevArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
         var jev_backend: ?audio.DecideBackend = null;
         if (cfg.jev_model) |jp| {
             jev_engine = try audio.jev.engine.JevEngine.open(gpa, io, jp, jev_kernel_image);
             jev_engine.?.keep_warm_in_vram = cfg.jev_ttl_s > 0;
             jev_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
-            jev_engine.?.residency_hook = .{
-                .ctx = &jev_bridge,
-                .acquireFn = JevArbiterBridge.acquire,
-                .releaseFn = JevArbiterBridge.release,
-            };
+            jev_engine.?.residency_hook = sched.arbiter.asResourceHook(.audio_decide);
             sched.arbiter.register(.audio_decide, .{
                 .initial_state = .cold,
                 .pinned_bytes = jev_engine.?.weights_bytes,
@@ -246,7 +152,6 @@ pub fn main(init: std.process.Init) Error!void {
 
         var image_pipe: ?image_gen.AutoPipeline = null;
         defer if (image_pipe) |*p| p.deinit(gpa);
-        var image_bridge: ImageArbiterBridge = .{ .arbiter = &sched.arbiter, .io = io };
         var image_backend: ?image_gen.ImageGenBackend = null;
         if (cfg.image_dit) |dp| {
             const tp = cfg.image_te orelse return error.InvalidArguments;
@@ -258,11 +163,7 @@ pub fn main(init: std.process.Init) Error!void {
                 .vae_path = vp,
                 .tokenizer_dir = tk,
                 .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
-                .vram_hooks = .{
-                    .ctx = &image_bridge,
-                    .acquire = ImageArbiterBridge.acquire,
-                    .release = ImageArbiterBridge.release,
-                },
+                .vram_hooks = sched.arbiter.asResourceHook(.image_gen),
             });
             sched.arbiter.register(.image_gen, .{
                 .initial_state = .cold,

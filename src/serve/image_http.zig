@@ -13,7 +13,12 @@
 const std = @import("std");
 const image_gen = @import("image_gen");
 const openai = @import("openai.zig");
+const transport = @import("http_transport.zig");
 const Allocator = std.mem.Allocator;
+
+const readBodyLimited = transport.readBodyLimited;
+const respondJsonError = transport.respondJsonError;
+const json_headers = transport.json_headers;
 
 /// Maximum accepted JSON body size (64 MiB — allows multiple base64 reference PNGs for `/v1/images/edits`).
 pub const max_image_body_bytes: usize = 64 << 20;
@@ -22,10 +27,6 @@ pub const max_image_body_bytes: usize = 64 << 20;
 pub const ImageContext = struct {
     /// Registered ephemeral image generation backend (`null` if `--image-dit` was not passed).
     backend: ?image_gen.ImageGenBackend = null,
-};
-
-const json_headers = [_]std.http.Header{
-    .{ .name = "content-type", .value = "application/json" },
 };
 
 const png_headers = [_]std.http.Header{
@@ -263,33 +264,6 @@ fn decodeBase64OrDataUri(gpa: Allocator, raw: []const u8) error{ OutOfMemory, In
     errdefer gpa.free(out);
     std.base64.standard.Decoder.decode(out, clean.items) catch return error.InvalidBase64;
     return out;
-}
-
-fn readBodyLimited(
-    gpa: Allocator,
-    req: *std.http.Server.Request,
-    max_bytes: usize,
-) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!?[]u8 {
-    var transfer_buf: [4096]u8 = undefined;
-    const reader = try req.readerExpectContinue(&transfer_buf);
-    return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => return null,
-        else => return err,
-    };
-}
-
-fn respondJsonError(
-    gpa: Allocator,
-    req: *std.http.Server.Request,
-    status: std.http.Status,
-    message: []const u8,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try out.appendSlice(gpa, "{\"error\":{\"message\":");
-    try openai.appendJsonString(gpa, &out, message);
-    try out.appendSlice(gpa, ",\"type\":\"invalid_request_error\"}}\n");
-    try req.respond(out.items, .{ .status = status, .extra_headers = &json_headers });
 }
 
 test "parseImageRequest validates OpenAI fields, size, and defaults" {

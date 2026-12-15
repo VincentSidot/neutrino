@@ -14,7 +14,7 @@
 //!   returning 100 % of MoE slabs to the LLM once voice/vision traffic is idle.
 
 const std = @import("std");
-const vision = @import("vision");
+const cuda = @import("cuda");
 
 /// Auxiliary GPU engine category arbitrated alongside the main LLM.
 pub const AuxKind = enum(u8) {
@@ -350,25 +350,25 @@ pub const VramArbiter = struct {
         };
     }
 
-    /// Returns a `vision.VramBorrowHook` backed by this arbiter (`.vision` slot,
-    /// ephemeral borrow/release matching `#67` semantics).
-    pub fn asVisionBorrowHook(self: *VramArbiter) vision.VramBorrowHook {
+    /// Returns a `cuda.transfer.ResourceHook` bound to `kind` on this arbiter.
+    /// Specialized at comptime per `AuxKind` so callers need no per-engine bridge struct.
+    pub fn asResourceHook(self: *VramArbiter, comptime kind: AuxKind) cuda.transfer.ResourceHook {
+        const adapter = struct {
+            fn acquire(raw_ctx: *anyopaque, need_bytes: u64) bool {
+                const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
+                _ = arb.acquire(kind, need_bytes, monotonicMs(arb.io));
+                return true;
+            }
+            fn release(raw_ctx: *anyopaque, stay_resident: bool) void {
+                const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
+                arb.release(.{ .kind = kind, .requested_bytes = 0 }, stay_resident, monotonicMs(arb.io));
+            }
+        };
         return .{
             .ctx = self,
-            .acquire = visionBorrowAcquire,
-            .release = visionBorrowRelease,
+            .acquireFn = adapter.acquire,
+            .releaseFn = adapter.release,
         };
-    }
-
-    fn visionBorrowAcquire(raw_ctx: *anyopaque, need_bytes: u64) u64 {
-        const self: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
-        const lease = self.acquire(.vision, need_bytes, monotonicMs(self.io));
-        return lease.requested_bytes;
-    }
-
-    fn visionBorrowRelease(raw_ctx: *anyopaque, handle: u64) void {
-        const self: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
-        self.release(.{ .kind = .vision, .requested_bytes = handle }, false, monotonicMs(self.io));
     }
 
     fn totalVramBytesLocked(self: *const VramArbiter) u64 {
@@ -429,9 +429,9 @@ test "VramArbiter ephemeral borrow (vision) shrinks and restores Elastic MoE exa
     try std.testing.expectEqual(@as(u64, 0), snap0.total_aux_vram_mib);
     try std.testing.expectEqual(@as(u64, 860), snap0.total_aux_pinned_mib);
 
-    // Borrow via VramBorrowHook adapter (900 MiB vision arena + 104 MiB slab headroom = 1004 MiB).
-    const hook = arb.asVisionBorrowHook();
-    const h = hook.acquire(hook.ctx, 900 << 20);
+    // Borrow via unified ResourceHook adapter (900 MiB vision arena + 104 MiB slab headroom = 1004 MiB).
+    const hook = arb.asResourceHook(.vision);
+    try std.testing.expect(hook.acquire(900 << 20));
     try std.testing.expectEqual(@as(u64, 16640 - 1004), mock.moe_mib);
     try std.testing.expect(!mock.last_sync);
     const snap1 = arb.snapshot();
@@ -439,7 +439,7 @@ test "VramArbiter ephemeral borrow (vision) shrinks and restores Elastic MoE exa
     try std.testing.expectEqual(@as(u64, 900), snap1.total_aux_vram_mib);
     try std.testing.expectEqual(@as(u64, 1), snap1.vision.total_reloads);
 
-    hook.release(hook.ctx, h);
+    hook.release(false);
     try std.testing.expectEqual(@as(u64, 16640), mock.moe_mib);
     try std.testing.expect(mock.last_sync);
     const snap2 = arb.snapshot();

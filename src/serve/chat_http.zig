@@ -1,0 +1,632 @@
+//! OpenAI `/v1/chat/completions` and `/v1/completions` HTTP + SSE handlers
+//! extracted from `http.zig` (`#89`).
+
+const std = @import("std");
+const vision = @import("vision");
+const common = @import("common.zig");
+const page_cache = @import("page_cache.zig");
+const disk_cache = @import("disk_cache.zig");
+const tool_call = @import("tool_call.zig");
+const metrics = @import("metrics.zig");
+const openai = @import("openai.zig");
+const hub_mod = @import("hub.zig");
+const transport = @import("http_transport.zig");
+
+const Allocator = std.mem.Allocator;
+const Config = hub_mod.Config;
+
+/// Handles `POST /v1/chat/completions` (streaming SSE and non-streaming JSON,
+/// multimodal `image_url`, reasoning split, and OpenAI tool calling).
+pub fn handleChatCompletions(
+    gpa: Allocator,
+    io: std.Io,
+    backend: anytype,
+    mstore: *metrics.MetricsStore,
+    config: Config,
+    req: *std.http.Server.Request,
+    req_id: u64,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    // Capture optional cache & tool-mode headers before reading body (readerExpectContinue invalidates head strings).
+    var hdr_policy_buf: [32]u8 = undefined;
+    const hdr_policy = transport.copyRequestHeader(req, "x-neutrino-cache-policy", &hdr_policy_buf);
+    var hdr_ns_buf: [128]u8 = undefined;
+    const hdr_ns = transport.copyRequestHeader(req, "x-neutrino-namespace", &hdr_ns_buf) orelse
+        transport.copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
+    var hdr_tool_mode_buf: [16]u8 = undefined;
+    const hdr_tool_mode = transport.copyRequestHeader(req, "x-neutrino-tool-mode", &hdr_tool_mode_buf);
+
+    const body = (try transport.readBodyOr413(gpa, req, false)) orelse return;
+    defer gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(openai.ChatRequest, gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try transport.respondError(req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+    const payload = parsed.value;
+
+    if (payload.messages.len == 0) {
+        try transport.respondError(req, .bad_request, "messages must not be empty");
+        return;
+    }
+
+    var raw_images: std.ArrayList(vision.RgbImage) = .empty;
+    defer {
+        for (raw_images.items) |*img| {
+            if (img.pixels.len > 0) img.deinit(gpa);
+        }
+        raw_images.deinit(gpa);
+    }
+
+    var built = openai.buildChatMessages(gpa, payload.messages, &raw_images) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try transport.respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+            return;
+        },
+    };
+    defer built.deinit(gpa);
+
+    if (raw_images.items.len > 0 and !backend.hasVision()) {
+        try transport.respondError(req, .bad_request, "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>");
+        return;
+    }
+
+    const has_tools = openai.toolsEnabled(payload);
+    var tools_block: ?[]u8 = null;
+    defer if (tools_block) |tb| gpa.free(tb);
+    if (has_tools) {
+        tools_block = try tool_call.formatToolsSection(gpa, payload.tools.?);
+    }
+
+    // Early byte-length context check before BPE tokenization (#52).
+    var total_input_bytes: usize = if (tools_block) |tb| tb.len else 0;
+    for (built.msgs) |m| total_input_bytes += m.content.len + m.reasoning_content.len + m.tool_calls_xml.len;
+    if (backend.tok().exceedsMaxContextBytes(total_input_bytes, backend.maxContext())) {
+        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
+
+    const effort = openai.resolveReasoningEffort(payload, config.default_reasoning_effort);
+    const prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
+        .reasoning_effort = effort,
+        .add_generation_prompt = true,
+        .tools_block = tools_block,
+    }) catch |err| {
+        const msg = switch (err) {
+            error.InvalidRole => "unsupported message role for this chat template",
+            error.UnsupportedTools => "tools are not supported by this model's chat template",
+            else => "failed to tokenize messages",
+        };
+        try transport.respondError(req, .bad_request, msg);
+        return;
+    };
+    defer gpa.free(prompt_ids);
+    if (prompt_ids.len >= backend.maxContext()) {
+        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
+
+    var stop_buf: [openai.max_stop_sequences][]const u8 = undefined;
+    const stop_seqs = openai.extractStopSequences(payload.stop, &stop_buf);
+
+    const raw_policy = payload.cache_policy orelse hdr_policy;
+    const cache_policy: page_cache.CachePolicy = if (raw_policy) |rp|
+        page_cache.CachePolicy.parse(rp) orelse {
+            try transport.respondError(req, .bad_request, "invalid cache_policy (expected: normal, ephemeral, pin)");
+            return;
+        }
+    else
+        .normal;
+    const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
+
+    var single_tool_buf: [1][]const u8 = undefined;
+    const tool_ctrl = openai.resolveToolControl(payload, hdr_tool_mode, &single_tool_buf) catch {
+        try transport.respondError(req, .bad_request, "invalid tool_mode or tool_choice (expected: auto, none, required)");
+        return;
+    };
+
+    const gen_opts: common.GenerateOptions = .{
+        .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 10240,
+        .sampling = .{
+            .temperature = payload.temperature orelse 0.0,
+            .top_p = payload.top_p orelse 0.95,
+            .top_k = payload.top_k orelse 40,
+            .seed = payload.seed orelse 0,
+        },
+        .reasoning_effort = effort,
+        .stop_sequences = stop_seqs,
+        .cache_policy = cache_policy,
+        .cache_namespace_hash = cache_ns_hash,
+        .tool_mode = tool_ctrl.mode,
+        .allowed_tools = tool_ctrl.allowed_tools,
+    };
+    const is_stream = payload.stream orelse false;
+    const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
+
+    if (is_stream) {
+        var stream_buf: [4096]u8 = undefined;
+        var bw = try req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &transport.sse_headers,
+            },
+        });
+        var sse_ctx: SseChatContext = .{
+            .gpa = gpa,
+            .bw = &bw,
+            .model = backend.modelName(),
+            .req_id = req_id,
+            .created = created,
+            .scratch = .empty,
+            .tool_parser = tool_call.StreamParser.initWithTools(gpa, has_tools, payload.tools),
+        };
+        defer sse_ctx.scratch.deinit(gpa);
+        defer sse_ctx.tool_parser.deinit();
+
+        sse_ctx.writeRoleHeader() catch return;
+
+        const stats = backend.generate(prompt_ids, gen_opts, .{
+            .ctx = &sse_ctx,
+            .emitFn = SseChatContext.onDelta,
+        }, payload.session_id, raw_images.items) catch |err| {
+            std.log.err("chat stream #{d} failed: {t}", .{ req_id, err });
+            transport.writeSseErrorAndEnd(&bw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        };
+
+        const finish_str = sse_ctx.writeFinal(stats) catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
+        bw.end() catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
+        logStats("chat", true, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, true, sse_ctx.tool_parser.call_count, finish_str);
+    } else {
+        var acc: CollectContext = .{ .gpa = gpa };
+        defer acc.deinit();
+
+        const stats = backend.generate(prompt_ids, gen_opts, .{
+            .ctx = &acc,
+            .emitFn = CollectContext.onDelta,
+        }, payload.session_id, raw_images.items) catch |err| {
+            const msg = switch (err) {
+                error.ContextExceeded => "prompt exceeds max_ctx",
+                error.EmptyPrompt => "empty prompt",
+                else => "generation failed",
+            };
+            try transport.respondError(req, .bad_request, msg);
+            return;
+        };
+
+        var clean_content: std.ArrayList(u8) = .empty;
+        defer clean_content.deinit(gpa);
+        var parsed_calls: std.ArrayList(tool_call.ToolCall) = .empty;
+        defer {
+            for (parsed_calls.items) |*tc| tc.deinit(gpa);
+            parsed_calls.deinit(gpa);
+        }
+
+        const content_to_emit: []const u8 = if (has_tools) blk: {
+            var sp = tool_call.StreamParser.initWithTools(gpa, true, payload.tools);
+            defer sp.deinit();
+            const CollectSink = struct {
+                gpa: Allocator,
+                text: *std.ArrayList(u8),
+                calls: *std.ArrayList(tool_call.ToolCall),
+
+                fn onText(self: *@This(), s: []const u8) anyerror!void {
+                    try self.text.appendSlice(self.gpa, s);
+                }
+
+                fn onCall(self: *@This(), _: u32, call: *const tool_call.ToolCall) anyerror!void {
+                    const id_dup = try self.gpa.dupe(u8, call.id);
+                    errdefer self.gpa.free(id_dup);
+                    const name_dup = try self.gpa.dupe(u8, call.name);
+                    errdefer self.gpa.free(name_dup);
+                    const args_dup = try self.gpa.dupe(u8, call.arguments);
+                    errdefer self.gpa.free(args_dup);
+                    try self.calls.append(self.gpa, .{
+                        .id = id_dup,
+                        .name = name_dup,
+                        .arguments = args_dup,
+                    });
+                }
+            };
+            var sink: CollectSink = .{ .gpa = gpa, .text = &clean_content, .calls = &parsed_calls };
+            sp.feed(acc.content.items, &sink, CollectSink.onText, CollectSink.onCall) catch return error.OutOfMemory;
+            sp.finish(&sink, CollectSink.onText, CollectSink.onCall) catch return error.OutOfMemory;
+            break :blk clean_content.items;
+        } else acc.content.items;
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try openai.formatChatResponseForModel(gpa, &out, backend.modelName(), req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
+        try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        const finish_str = if (stats.finish_reason == .length)
+            "length"
+        else if (parsed_calls.items.len > 0)
+            "tool_calls"
+        else
+            stats.finish_reason.asStr();
+        logStats("chat", false, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, false, @intCast(parsed_calls.items.len), finish_str);
+    }
+}
+
+/// Handles `POST /v1/completions` (streaming SSE and non-streaming JSON).
+pub fn handleCompletions(
+    gpa: Allocator,
+    io: std.Io,
+    backend: anytype,
+    mstore: *metrics.MetricsStore,
+    req: *std.http.Server.Request,
+    req_id: u64,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    var hdr_policy_buf: [32]u8 = undefined;
+    const hdr_policy = transport.copyRequestHeader(req, "x-neutrino-cache-policy", &hdr_policy_buf);
+    var hdr_ns_buf: [128]u8 = undefined;
+    const hdr_ns = transport.copyRequestHeader(req, "x-neutrino-namespace", &hdr_ns_buf) orelse
+        transport.copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
+
+    const body = (try transport.readBodyOr413(gpa, req, false)) orelse return;
+    defer gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(openai.CompletionRequest, gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try transport.respondError(req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+    const payload = parsed.value;
+
+    if (backend.tok().exceedsMaxContextBytes(payload.prompt.len, backend.maxContext())) {
+        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
+
+    const prompt_ids = backend.tok().encode(gpa, payload.prompt, true) catch {
+        try transport.respondError(req, .bad_request, "failed to tokenize prompt");
+        return;
+    };
+    defer gpa.free(prompt_ids);
+    if (prompt_ids.len == 0) {
+        try transport.respondError(req, .bad_request, "prompt must not be empty");
+        return;
+    }
+    if (prompt_ids.len >= backend.maxContext()) {
+        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+        return;
+    }
+
+    var stop_buf: [openai.max_stop_sequences][]const u8 = undefined;
+    const stop_seqs = openai.extractStopSequences(payload.stop, &stop_buf);
+
+    const raw_policy = payload.cache_policy orelse hdr_policy;
+    const cache_policy: page_cache.CachePolicy = if (raw_policy) |rp|
+        page_cache.CachePolicy.parse(rp) orelse {
+            try transport.respondError(req, .bad_request, "invalid cache_policy (expected: normal, ephemeral, pin)");
+            return;
+        }
+    else
+        .normal;
+    const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
+
+    const gen_opts: common.GenerateOptions = .{
+        .max_tokens = payload.max_tokens orelse 256,
+        .sampling = .{
+            .temperature = payload.temperature orelse 0.0,
+            .top_p = payload.top_p orelse 0.95,
+            .top_k = payload.top_k orelse 40,
+            .seed = payload.seed orelse 0,
+        },
+        .reasoning_effort = .off,
+        .stop_sequences = stop_seqs,
+        .cache_policy = cache_policy,
+        .cache_namespace_hash = cache_ns_hash,
+    };
+    const is_stream = payload.stream orelse false;
+    const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
+
+    if (is_stream) {
+        var stream_buf: [4096]u8 = undefined;
+        var bw = try req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &transport.sse_headers,
+            },
+        });
+        var sse_ctx: SseCompletionContext = .{
+            .gpa = gpa,
+            .bw = &bw,
+            .model = backend.modelName(),
+            .req_id = req_id,
+            .created = created,
+            .scratch = .empty,
+        };
+        defer sse_ctx.scratch.deinit(gpa);
+
+        const stats = backend.generate(prompt_ids, gen_opts, .{
+            .ctx = &sse_ctx,
+            .emitFn = SseCompletionContext.onDelta,
+        }, payload.session_id, &.{}) catch |err| {
+            std.log.err("completion stream #{d} failed: {t}", .{ req_id, err });
+            transport.writeSseErrorAndEnd(&bw, err) catch {
+                req.head.keep_alive = false;
+                return error.WriteFailed;
+            };
+            return;
+        };
+
+        sse_ctx.writeFinal(stats) catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
+        bw.end() catch {
+            req.head.keep_alive = false;
+            return error.WriteFailed;
+        };
+        logStats("cmpl", true, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
+    } else {
+        var acc: CollectContext = .{ .gpa = gpa };
+        defer acc.deinit();
+
+        const stats = backend.generate(prompt_ids, gen_opts, .{
+            .ctx = &acc,
+            .emitFn = CollectContext.onDelta,
+        }, payload.session_id, &.{}) catch |err| {
+            const msg = switch (err) {
+                error.ContextExceeded => "prompt exceeds max_ctx",
+                else => "generation failed",
+            };
+            try transport.respondError(req, .bad_request, msg);
+            return;
+        };
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try openai.formatCompletionResponseForModel(gpa, &out, backend.modelName(), req_id, created, acc.content.items, stats);
+        try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        logStats("cmpl", false, req_id, stats);
+        recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());
+    }
+}
+
+fn recordRequestMetrics(
+    mstore: *metrics.MetricsStore,
+    backend: anytype,
+    stats: common.GenerateStats,
+    streamed: bool,
+    tool_calls_count: u32,
+    finish_reason: []const u8,
+) void {
+    var rec: metrics.RequestRecord = .{
+        .stream = streamed,
+        .prompt_tokens = stats.prompt_tokens,
+        .cached_tokens = stats.cached_tokens,
+        .completion_tokens = stats.completion_tokens,
+        .prompt_ms = stats.ttft_ms,
+        .prompt_tps = stats.prompt_per_second,
+        .ttft_ms = stats.ttft_ms,
+        .decode_ms = stats.decode_ms,
+        .decode_tps = stats.tok_per_sec,
+        .mtp_accepted = stats.mtp_accepted,
+        .mtp_drafted = stats.mtp_drafted,
+        .tool_calls = tool_calls_count,
+        .vram_used_mib = backend.telemetry().vram_used_mib,
+    };
+    rec.setFinishReason(finish_reason);
+    mstore.record(rec);
+}
+
+fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: common.GenerateStats) void {
+    const acc_pct: f64 = if (stats.mtp_drafted > 0)
+        100.0 * @as(f64, @floatFromInt(stats.mtp_accepted)) / @as(f64, @floatFromInt(stats.mtp_drafted))
+    else
+        0.0;
+    std.debug.print(
+        "[#{d}] {s} stream={} prompt={d} ({d:.1} tok/s) gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}\n",
+        .{
+            req_id,
+            kind,
+            streamed,
+            stats.prompt_tokens,
+            stats.prompt_per_second,
+            stats.completion_tokens,
+            stats.ttft_ms,
+            stats.decode_ms,
+            stats.tok_per_sec,
+            acc_pct,
+            stats.mtp_accepted,
+            stats.mtp_drafted,
+            stats.finish_reason.asStr(),
+        },
+    );
+}
+
+const CollectContext = struct {
+    gpa: Allocator,
+    content: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *CollectContext) void {
+        self.content.deinit(self.gpa);
+        self.reasoning.deinit(self.gpa);
+    }
+
+    fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
+        const self: *CollectContext = @ptrCast(@alignCast(ctx));
+        switch (kind) {
+            .content => try self.content.appendSlice(self.gpa, text),
+            .reasoning => try self.reasoning.appendSlice(self.gpa, text),
+        }
+    }
+};
+
+const SseChatContext = struct {
+    gpa: Allocator,
+    bw: *std.http.BodyWriter,
+    model: []const u8,
+    req_id: u64,
+    created: i64,
+    scratch: std.ArrayList(u8),
+    tool_parser: tool_call.StreamParser,
+
+    fn writeRoleHeader(self: *SseChatContext) (Allocator.Error || std.Io.Writer.Error)!void {
+        self.scratch.clearRetainingCapacity();
+        try self.scratch.print(
+            self.gpa,
+            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
+        );
+        try openai.appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.appendSlice(
+            self.gpa,
+            ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        );
+        try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
+        try self.bw.flush();
+    }
+
+    fn emitTextChunk(self: *SseChatContext, text: []const u8) anyerror!void {
+        self.scratch.clearRetainingCapacity();
+        try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .content, text);
+        try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
+        try self.bw.flush();
+    }
+
+    fn emitToolCallChunk(self: *SseChatContext, index: u32, call: *const tool_call.ToolCall) anyerror!void {
+        self.scratch.clearRetainingCapacity();
+        try openai.formatChatToolCallSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, index, call);
+        try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
+        try self.bw.flush();
+    }
+
+    fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
+        const self: *SseChatContext = @ptrCast(@alignCast(ctx));
+        switch (kind) {
+            .reasoning => {
+                self.scratch.clearRetainingCapacity();
+                try openai.formatChatSseChunkForModel(self.gpa, &self.scratch, self.model, self.req_id, self.created, .reasoning, text);
+                self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
+                self.bw.writer.flush() catch return error.CallbackFailed;
+                self.bw.flush() catch return error.CallbackFailed;
+            },
+            .content => {
+                self.tool_parser.feed(text, self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CallbackFailed,
+                };
+            },
+        }
+    }
+
+    fn writeFinal(self: *SseChatContext, stats: common.GenerateStats) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
+        self.tool_parser.finish(self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.WriteFailed,
+        };
+        const finish_str = if (stats.finish_reason == .length)
+            "length"
+        else if (self.tool_parser.call_count > 0)
+            "tool_calls"
+        else
+            stats.finish_reason.asStr();
+        self.scratch.clearRetainingCapacity();
+        try self.scratch.print(
+            self.gpa,
+            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
+        );
+        try openai.appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.print(
+            self.gpa,
+            ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
+            .{
+                finish_str,
+                stats.prompt_tokens,
+                stats.completion_tokens,
+                stats.prompt_tokens + stats.completion_tokens,
+                stats.ttft_ms,
+                stats.prompt_per_second,
+                stats.cached_tokens,
+                stats.ttft_ms,
+                stats.decode_ms,
+                stats.tok_per_sec,
+                stats.mtp_accepted,
+                stats.mtp_drafted,
+            },
+        );
+        try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
+        try self.bw.flush();
+        return finish_str;
+    }
+};
+
+const SseCompletionContext = struct {
+    gpa: Allocator,
+    bw: *std.http.BodyWriter,
+    model: []const u8,
+    req_id: u64,
+    created: i64,
+    scratch: std.ArrayList(u8),
+
+    fn onDelta(ctx: *anyopaque, _: common.DeltaKind, text: []const u8) common.Error!void {
+        const self: *SseCompletionContext = @ptrCast(@alignCast(ctx));
+        self.scratch.clearRetainingCapacity();
+        try self.scratch.print(
+            self.gpa,
+            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
+        );
+        try openai.appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.appendSlice(self.gpa, ",\"choices\":[{\"index\":0,\"text\":");
+        try openai.appendJsonString(self.gpa, &self.scratch, text);
+        try self.scratch.appendSlice(self.gpa, ",\"finish_reason\":null}]}\n\n");
+        self.bw.writer.writeAll(self.scratch.items) catch return error.CallbackFailed;
+        self.bw.writer.flush() catch return error.CallbackFailed;
+        self.bw.flush() catch return error.CallbackFailed;
+    }
+
+    fn writeFinal(self: *SseCompletionContext, stats: common.GenerateStats) (Allocator.Error || std.Io.Writer.Error)!void {
+        self.scratch.clearRetainingCapacity();
+        try self.scratch.print(
+            self.gpa,
+            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":",
+            .{ self.req_id, self.created },
+        );
+        try openai.appendJsonString(self.gpa, &self.scratch, self.model);
+        try self.scratch.print(
+            self.gpa,
+            ",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n\ndata: [DONE]\n\n",
+            .{
+                stats.finish_reason.asStr(),
+                stats.prompt_tokens,
+                stats.completion_tokens,
+                stats.prompt_tokens + stats.completion_tokens,
+                stats.ttft_ms,
+                stats.prompt_per_second,
+                stats.ttft_ms,
+                stats.decode_ms,
+                stats.tok_per_sec,
+            },
+        );
+        try self.bw.writer.writeAll(self.scratch.items);
+        try self.bw.writer.flush();
+        try self.bw.flush();
+    }
+};

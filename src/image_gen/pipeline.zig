@@ -24,15 +24,8 @@ const te_mod = @import("qwen3vl.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Optional VRAM arbitration hooks (wired by `src/serve/main.zig` to `VramArbiter`).
-pub const VramHooks = struct {
-    ctx: *anyopaque,
-    /// Acquire `need_bytes` of ephemeral VRAM (e.g. shrink elastic MoE slabs).
-    /// Returns `false` if the request cannot fit under the card VRAM ceiling.
-    acquire: *const fn (ctx: *anyopaque, need_bytes: u64) bool,
-    /// Release the ephemeral VRAM lease (allowing elastic MoE slabs to regrow).
-    release: *const fn (ctx: *anyopaque) void,
-};
+/// Unified host-level VRAM arbitration hook (`cuda.transfer.ResourceHook`).
+pub const VramHooks = cuda.transfer.ResourceHook;
 
 /// Request parameters for text-to-image generation or multi-reference image editing.
 pub const GenerateRequest = struct {
@@ -301,12 +294,12 @@ pub const QwenImage21Pipeline = struct {
 
     fn acquireVram(self: *const QwenImage21Pipeline, need_bytes: u64) Error!void {
         if (self.vram_hooks) |h| {
-            if (!h.acquire(h.ctx, need_bytes)) return error.VramLimitExceeded;
+            if (!h.acquire(need_bytes)) return error.VramLimitExceeded;
         }
     }
 
     fn releaseVram(self: *const QwenImage21Pipeline) void {
-        if (self.vram_hooks) |h| h.release(h.ctx);
+        if (self.vram_hooks) |h| h.release(false);
     }
 };
 
@@ -501,12 +494,12 @@ pub const Ideogram46Pipeline = struct {
 
     fn acquireVram(self: *const Ideogram46Pipeline, need_bytes: u64) Error!void {
         if (self.vram_hooks) |h| {
-            if (!h.acquire(h.ctx, need_bytes)) return error.VramLimitExceeded;
+            if (!h.acquire(need_bytes)) return error.VramLimitExceeded;
         }
     }
 
     fn releaseVram(self: *const Ideogram46Pipeline) void {
-        if (self.vram_hooks) |h| h.release(h.ctx);
+        if (self.vram_hooks) |h| h.release(false);
     }
 };
 

@@ -1,0 +1,582 @@
+//! Control-plane, telemetry, and Web UI HTTP handlers extracted from `http.zig` (`#89`):
+//! `/`, `/metrics`, `/v1/metrics`, `/health`, `/v1/models`, `/v1/vram/budget`,
+//! `/v1/sessions*`, and `/v1/cache*`.
+
+const std = @import("std");
+const vision = @import("vision");
+const scheduler = @import("scheduler.zig");
+const elastic_moe = @import("elastic_moe.zig");
+const disk_cache = @import("disk_cache.zig");
+const tool_call = @import("tool_call.zig");
+const metrics = @import("metrics.zig");
+const openai = @import("openai.zig");
+const hub_mod = @import("hub.zig");
+const transport = @import("http_transport.zig");
+
+const Allocator = std.mem.Allocator;
+const Config = hub_mod.Config;
+const TelemetrySnapshot = hub_mod.TelemetrySnapshot;
+
+/// Embedded zero-dependency single-file Web UI served on `GET /`.
+pub const ui_html: []const u8 = @embedFile("ui.html");
+
+/// Embedded live metrics dashboard served on `GET /metrics`.
+pub const metrics_html: []const u8 = @embedFile("metrics.html");
+
+/// Serves an embedded HTML page, checking `config.ui_dir` first for live overrides (`#64`).
+pub fn respondUiFile(
+    gpa: Allocator,
+    io: std.Io,
+    config: Config,
+    req: *std.http.Server.Request,
+    filename: []const u8,
+    fallback: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (config.ui_dir) |dir_path| {
+        const full_path = try std.Io.Dir.path.join(gpa, &.{ dir_path, filename });
+        defer gpa.free(full_path);
+        if (std.Io.Dir.cwd().readFileAlloc(io, full_path, gpa, .limited(2 << 20))) |disk_html| {
+            defer gpa.free(disk_html);
+            try req.respond(disk_html, .{ .status = .ok, .extra_headers = &transport.html_headers });
+            return;
+        } else |_| {
+            // Fall back to embedded HTML if the override file is absent or unreadable.
+        }
+    }
+    try req.respond(fallback, .{ .status = .ok, .extra_headers = &transport.html_headers });
+}
+
+/// Converts a `TelemetrySnapshot` into a `metrics.ServerSnapshot` for `/v1/metrics`.
+pub fn serverSnapshotFromTelemetry(active_model: []const u8, t: TelemetrySnapshot) metrics.ServerSnapshot {
+    return .{
+        .model = active_model,
+        .max_ctx = t.max_ctx,
+        .prefill_rows = t.prefill_rows,
+        .vram_used_mib = t.vram_used_mib,
+        .vram_total_mib = t.vram_total_mib,
+        .active_slots = @intCast(t.active_slots),
+        .max_slots = @intCast(t.max_slots),
+        .queued_requests = @intCast(t.queued_requests),
+        .kv_used_tokens = t.kv_used_tokens,
+        .kv_total_tokens = t.kv_total_tokens,
+        .shared_prefix_pages = @intCast(t.shared_prefix_pages),
+        .aggregate_decode_tps = t.aggregate_decode_tps,
+        .elastic_enabled = t.elastic_enabled,
+        .auto_vram = t.auto_vram,
+        .moe_vram_mib = t.moe_vram_mib,
+        .moe_resident_pct = t.moe_resident_pct,
+        .moe_hit_rate = t.moe_hit_rate,
+        .moe_policy = t.moe_policy.asStr(),
+    };
+}
+
+/// Handles `GET /health` with VRAM, elastic MoE, and `VramArbiter` auxiliary status.
+pub fn handleHealth(
+    gpa: Allocator,
+    backend: anytype,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    const active_model = backend.modelName();
+    const t = backend.telemetry();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"status\":\"ok\",\"model\":");
+    try openai.appendJsonString(gpa, &out, active_model);
+    try out.print(
+        gpa,
+        ",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
+            "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
+            "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
+            "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
+            "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2}," ++
+            "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d}," ++
+            "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{}," ++
+            "\"aux\":{{\"vision\":\"{s}\",\"stt\":\"{s}\",\"tts\":\"{s}\",\"image_gen\":\"{s}\",\"audio_decide\":\"{s}\",\"vram_mib\":{d},\"pinned_mib\":{d}}}}}\n",
+        .{
+            t.max_ctx,
+            t.prefill_rows,
+            t.vram_used_mib,
+            t.vram_total_mib,
+            t.active_slots,
+            t.max_slots,
+            t.queued_requests,
+            t.kv_used_tokens,
+            t.kv_total_tokens,
+            t.shared_prefix_pages,
+            t.aggregate_decode_tps,
+            t.elastic_enabled,
+            t.auto_vram,
+            t.vram_ceiling_mib,
+            t.moe_vram_mib,
+            t.moe_resident_pct,
+            t.moe_hit_rate,
+            t.moe_policy.asStr(),
+            t.vision_enabled,
+            t.aux.vision.state.asStr(),
+            t.aux.stt.state.asStr(),
+            t.aux.tts.state.asStr(),
+            t.aux.image_gen.state.asStr(),
+            t.aux.audio_decide.state.asStr(),
+            t.aux.total_aux_vram_mib,
+            t.aux.total_aux_pinned_mib,
+        },
+    );
+    try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+}
+
+/// Handles `GET /v1/models` returning OpenAI-compatible model metadata.
+pub fn handleModels(
+    gpa: Allocator,
+    backend: anytype,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    const active_model = backend.modelName();
+    const has_vis = backend.hasVision();
+    const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"object\":\"list\",\"data\":[{\"id\":");
+    try openai.appendJsonString(gpa, &out, active_model);
+    try out.print(
+        gpa,
+        ",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}}}}]}}\n",
+        .{ backend.maxContext(), input_json, has_vis },
+    );
+    try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+}
+
+/// Handles `GET`/`POST /v1/vram/budget` for elastic MoE VRAM inspection and resizing.
+pub fn handleVramBudget(
+    gpa: Allocator,
+    backend: anytype,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const hub = backend.multiHub();
+
+    if (method == .GET) {
+        switch (hub.runControl(.get_vram_budget)) {
+            .vram_stats => |maybe_st| {
+                if (maybe_st) |st| {
+                    var buf: [512]u8 = undefined;
+                    const body = std.mem.print(
+                        &buf,
+                        "{{\"enabled\":true,\"vram_moe_mib\":{d},\"host_mirror_mib\":{d},\"allocated_slabs\":{d},\"max_slabs\":{d}," ++
+                            "\"resident_experts\":{d},\"total_experts\":{d},\"policy\":\"{s}\",\"active_policy\":\"{s}\"," ++
+                            "\"hit_rate\":{d:.4},\"total_hits\":{d},\"total_misses\":{d},\"total_promotions\":{d}}}\n",
+                        .{
+                            st.vram_moe_mib,
+                            st.host_mirror_mib,
+                            st.allocated_slabs,
+                            st.max_slabs,
+                            st.resident_experts,
+                            st.total_experts,
+                            st.policy.asStr(),
+                            st.active_policy.asStr(),
+                            st.hit_rate,
+                            st.total_hits,
+                            st.total_misses,
+                            st.total_promotions,
+                        },
+                    ) catch "{\"enabled\":true}\n";
+                    try req.respond(body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+                } else {
+                    try req.respond("{\"enabled\":false}\n", .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+                }
+            },
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    if (method == .POST) {
+        const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(openai.VramBudgetRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try transport.respondControlError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        const p = parsed.value;
+
+        const max_moe_mib: u64 = elastic_moe.host_mirror_bytes >> 20;
+        const target_moe_mib: ?u64 = if (p.moe_vram_mib) |m|
+            m
+        else if (p.free_mib) |f|
+            (if (f >= max_moe_mib) 0 else max_moe_mib - f)
+        else
+            null;
+
+        var pol: ?elastic_moe.Policy = null;
+        if (p.policy) |raw_pol| {
+            pol = elastic_moe.Policy.parse(raw_pol) orelse {
+                try transport.respondControlError(req, .bad_request, "invalid policy (expected auto|wtinylfu|decay_lfu|lru|pinned)");
+                return;
+            };
+        }
+
+        switch (hub.runControl(.{ .set_vram_budget = .{
+            .target_moe_mib = target_moe_mib,
+            .vram_ceiling_mib = p.vram_ceiling_mib,
+            .auto_vram = p.auto_vram,
+            .policy = pol,
+            .sync_hydrate = p.sync_hydrate orelse false,
+        } })) {
+            .vram_budget => |br| {
+                const snap = hub.snapshotTelemetry();
+                var buf: [512]u8 = undefined;
+                const resp_body = std.mem.print(
+                    &buf,
+                    "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\",\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"vram_used_mib\":{d}}}\n",
+                    .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr(), snap.auto_vram, snap.vram_ceiling_mib, snap.vram_used_mib },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            },
+            .err => |err| switch (err) {
+                error.ElasticVramNotEnabled => try transport.respondControlError(req, .bad_request, "server was built without -Delastic-vram=true"),
+                else => try transport.respondControlError(req, .internal_server_error, "failed to resize VRAM budget"),
+            },
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    try transport.respondControlError(req, .method_not_allowed, "use GET or POST");
+}
+
+/// Handles `/v1/sessions` (list, create, fork, merge, delete).
+pub fn handleSessions(
+    gpa: Allocator,
+    backend: anytype,
+    config: Config,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const hub = backend.multiHub();
+
+    if (method == .GET and std.mem.eql(u8, path, "/v1/sessions")) {
+        switch (hub.runControl(.list_sessions)) {
+            .list => |list| {
+                defer gpa.free(list);
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(gpa);
+                try out.appendSlice(gpa, "{\"object\":\"list\",\"data\":[");
+                for (list, 0..) |s, i| {
+                    if (i > 0) try out.append(gpa, ',');
+                    try out.print(gpa, "{{\"id\":{d},\"parent_id\":", .{s.id});
+                    if (s.parent_id) |pid| try out.print(gpa, "{d}", .{pid}) else try out.appendSlice(gpa, "null");
+                    try out.print(gpa, ",\"token_count\":{d},\"kv_pos\":{d},\"total_pages\":{d},\"shared_pages\":{d},\"private_pages\":{d},\"resident_slot\":", .{
+                        s.token_count, s.kv_pos, s.total_pages, s.shared_pages, s.private_pages,
+                    });
+                    if (s.resident_slot) |sl| try out.print(gpa, "{d}", .{sl}) else try out.appendSlice(gpa, "null");
+                    try out.print(gpa, ",\"busy\":{}}}", .{s.busy});
+                }
+                try out.appendSlice(gpa, "]}\n");
+                try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            },
+            .err => try transport.respondControlError(req, .internal_server_error, "failed to list sessions"),
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/sessions")) {
+        const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(openai.CreateSessionRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try transport.respondControlError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        const p = parsed.value;
+
+        var prompt_ids: []u32 = &.{};
+        defer if (prompt_ids.len > 0) gpa.free(prompt_ids);
+        var raw_images: std.ArrayList(vision.RgbImage) = .empty;
+        defer {
+            for (raw_images.items) |*img| {
+                if (img.pixels.len > 0) img.deinit(gpa);
+            }
+            raw_images.deinit(gpa);
+        }
+        var tools_block: ?[]u8 = null;
+        defer if (tools_block) |tb| gpa.free(tb);
+        if (p.tools) |tools| {
+            if (tools.len > 0) {
+                tools_block = try tool_call.formatToolsSection(gpa, tools);
+            }
+        }
+        if (p.messages) |raw_msgs| {
+            if (raw_msgs.len == 0) {
+                try transport.respondError(req, .bad_request, "messages must not be empty");
+                return;
+            }
+            var built = openai.buildChatMessages(gpa, raw_msgs, &raw_images) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try transport.respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                    return;
+                },
+            };
+            defer built.deinit(gpa);
+            if (raw_images.items.len > 0 and !backend.hasVision()) {
+                try transport.respondError(req, .bad_request, "vision input requires starting neutrino-serve with --mmproj <mmproj.gguf>");
+                return;
+            }
+            const effort = openai.resolveReasoningEffort(.{
+                .messages = raw_msgs,
+                .reasoning_effort = p.reasoning_effort,
+                .enable_thinking = p.enable_thinking,
+                .chat_template_kwargs = p.chat_template_kwargs,
+                .thinking_budget_tokens = p.thinking_budget_tokens,
+            }, config.default_reasoning_effort);
+            prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
+                .reasoning_effort = effort,
+                .add_generation_prompt = false,
+                .tools_block = tools_block,
+            }) catch {
+                try transport.respondError(req, .bad_request, "failed to tokenize messages");
+                return;
+            };
+        } else if (p.prompt) |raw_prompt| {
+            prompt_ids = backend.tok().encode(gpa, raw_prompt, true) catch {
+                try transport.respondError(req, .bad_request, "failed to tokenize prompt");
+                return;
+            };
+        } else {
+            try transport.respondError(req, .bad_request, "either prompt or messages is required");
+            return;
+        }
+        if (prompt_ids.len == 0) {
+            try transport.respondError(req, .bad_request, "empty prompt");
+            return;
+        }
+
+        switch (hub.runControl(.{ .create_session = .{
+            .tokens = prompt_ids,
+            .raw_images = raw_images.items,
+        } })) {
+            .created => |info| {
+                var buf: [384]u8 = undefined;
+                const resp_body = std.mem.print(
+                    &buf,
+                    "{{\"id\":{d},\"token_count\":{d},\"kv_pos\":{d},\"total_pages\":{d},\"shared_pages\":{d},\"private_pages\":{d}}}\n",
+                    .{ info.id, info.token_count, info.kv_pos, info.total_pages, info.shared_pages, info.private_pages },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            },
+            .err => |err| try respondSessionError(req, err),
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/sessions/merge")) {
+        const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(openai.MergeSessionsRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try transport.respondControlError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value.session_ids.len == 0) {
+            try transport.respondError(req, .bad_request, "session_ids must not be empty");
+            return;
+        }
+        var sep_ids: []u32 = &.{};
+        defer if (sep_ids.len > 0) gpa.free(sep_ids);
+        if (parsed.value.separator) |sep| {
+            if (sep.len > 0) {
+                sep_ids = backend.tok().encode(gpa, sep, false) catch {
+                    try transport.respondError(req, .bad_request, "failed to tokenize separator");
+                    return;
+                };
+            }
+        }
+        switch (hub.runControl(.{ .merge_sessions = .{ .ids = parsed.value.session_ids, .sep = sep_ids } })) {
+            .merged => |mr| {
+                var buf: [384]u8 = undefined;
+                const resp_body = std.mem.print(
+                    &buf,
+                    "{{\"id\":{d},\"base_session_id\":{d},\"token_count\":{d},\"reused_tokens\":{d},\"replayed_tokens\":{d},\"merge_ms\":{d:.3}}}\n",
+                    .{ mr.id, mr.base_session_id, mr.token_count, mr.reused_tokens, mr.replayed_tokens, mr.merge_ms },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            },
+            .err => |err| try respondSessionError(req, err),
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    if (std.mem.startsWith(u8, path, "/v1/sessions/")) {
+        const rest = path["/v1/sessions/".len..];
+        if (method == .POST and std.mem.endsWith(u8, rest, "/fork")) {
+            const id_str = rest[0 .. rest.len - "/fork".len];
+            const sid = std.fmt.parseInt(scheduler.SessionId, id_str, 10) catch {
+                try transport.respondControlError(req, .bad_request, "invalid session id");
+                return;
+            };
+            switch (hub.runControl(.{ .fork_session = sid })) {
+                .forked => |fr| {
+                    var buf: [384]u8 = undefined;
+                    const resp_body = std.mem.print(
+                        &buf,
+                        "{{\"id\":{d},\"parent_id\":{d},\"token_count\":{d},\"shared_pages\":{d},\"private_pages\":{d},\"fork_us\":{d:.1},\"in_vram\":{}}}\n",
+                        .{ fr.id, fr.parent_id, fr.token_count, fr.shared_pages, fr.private_pages, fr.fork_us, fr.in_vram },
+                    ) catch "{}\n";
+                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+                },
+                .err => |err| try respondSessionError(req, err),
+                else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+            }
+            return;
+        }
+        if (method == .DELETE) {
+            const sid = std.fmt.parseInt(scheduler.SessionId, rest, 10) catch {
+                try transport.respondControlError(req, .bad_request, "invalid session id");
+                return;
+            };
+            switch (hub.runControl(.{ .delete_session = sid })) {
+                .deleted => {
+                    var buf: [128]u8 = undefined;
+                    const resp_body = std.mem.print(&buf, "{{\"deleted\":true,\"id\":{d}}}\n", .{sid}) catch "{\"deleted\":true}\n";
+                    try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+                },
+                .err => |err| try respondSessionError(req, err),
+                else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+            }
+            return;
+        }
+    }
+
+    try transport.respondError(req, .not_found, "unknown sessions endpoint");
+}
+
+/// Handles `/v1/cache` (stats, namespace eviction, namespace pinning).
+pub fn handleCache(
+    gpa: Allocator,
+    backend: anytype,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const hub = backend.multiHub();
+
+    if (method == .GET and (std.mem.eql(u8, path, "/v1/cache/stats") or std.mem.eql(u8, path, "/v1/cache"))) {
+        switch (hub.runControl(.get_cache_stats)) {
+            .cache_stats => |cs| {
+                var buf: [1024]u8 = undefined;
+                const resp_body = std.mem.print(
+                    &buf,
+                    "{{\"radix\":{{\"cached_pages\":{d},\"pinned_pages\":{d},\"checkpoints\":{d},\"checkpoint_bytes\":{d},\"max_checkpoint_bytes\":{d}}}," ++
+                        "\"disk\":{{\"enabled\":{},\"blocks\":{d},\"snaps\":{d},\"used_bytes\":{d},\"max_bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d},\"bytes_read\":{d},\"bytes_written\":{d},\"pending_writes\":{d}}}}}\n",
+                    .{
+                        cs.radix.cached_pages,
+                        cs.radix.pinned_pages,
+                        cs.radix.checkpoints,
+                        cs.radix.checkpoint_bytes,
+                        cs.radix.max_checkpoint_bytes,
+                        cs.disk.enabled,
+                        cs.disk.blocks,
+                        cs.disk.snaps,
+                        cs.disk.used_bytes,
+                        cs.disk.max_bytes,
+                        cs.disk.hits,
+                        cs.disk.misses,
+                        cs.disk.evictions,
+                        cs.disk.bytes_read,
+                        cs.disk.bytes_written,
+                        cs.disk.pending_writes,
+                    },
+                ) catch "{}\n";
+                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            },
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    if (method == .DELETE and std.mem.startsWith(u8, path, "/v1/cache/namespace/")) {
+        const ns = path["/v1/cache/namespace/".len..];
+        if (ns.len == 0 or !std.unicode.utf8ValidateSlice(ns)) {
+            try transport.respondControlError(req, .bad_request, "invalid or empty namespace");
+            return;
+        }
+        const ns_hash = disk_cache.hashNamespace(ns);
+        switch (hub.runControl(.{ .evict_cache_namespace = ns_hash })) {
+            .cache_evicted => |ev| {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(gpa);
+                try out.appendSlice(gpa, "{\"namespace\":");
+                try openai.appendJsonString(gpa, &out, ns);
+                try out.print(
+                    gpa,
+                    ",\"ram_pages_freed\":{d},\"ram_checkpoints_freed\":{d},\"ram_bytes_freed\":{d},\"disk_bytes_freed\":{d}}}\n",
+                    .{ ev.ram_pages_freed, ev.ram_checkpoints_freed, ev.ram_bytes_freed, ev.disk_bytes_freed },
+                );
+                try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            },
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/cache/pin")) {
+        const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+        defer gpa.free(body);
+        const parsed = std.json.parseFromSlice(openai.CachePinRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try transport.respondControlError(req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        const ns = parsed.value.namespace;
+        if (ns.len == 0 or !std.unicode.utf8ValidateSlice(ns)) {
+            try transport.respondControlError(req, .bad_request, "namespace must not be empty");
+            return;
+        }
+        const pinned = parsed.value.pinned orelse true;
+        const ns_hash = disk_cache.hashNamespace(ns);
+        switch (hub.runControl(.{ .pin_cache_namespace = .{ .ns_hash = ns_hash, .pinned = pinned } })) {
+            .cache_pinned => |pr| {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(gpa);
+                try out.appendSlice(gpa, "{\"namespace\":");
+                try openai.appendJsonString(gpa, &out, ns);
+                try out.print(
+                    gpa,
+                    ",\"pinned\":{},\"ram_nodes_updated\":{d},\"disk_blocks_updated\":{d}}}\n",
+                    .{ pinned, pr.ram_nodes_updated, pr.disk_blocks_updated },
+                );
+                try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            },
+            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        }
+        return;
+    }
+
+    try transport.respondControlError(req, .not_found, "unknown cache endpoint");
+}
+
+fn respondSessionError(
+    req: *std.http.Server.Request,
+    err: scheduler.Error,
+) std.http.Server.Request.ExpectContinueError!void {
+    switch (err) {
+        error.SessionNotFound => try transport.respondControlError(req, .not_found, "session not found"),
+        error.SessionBusy => try transport.respondControlError(req, .conflict, "session is busy or all VRAM slots are active"),
+        error.EmptyPrompt => try transport.respondControlError(req, .bad_request, "empty prompt"),
+        error.EmptyMerge => try transport.respondControlError(req, .bad_request, "session_ids must not be empty"),
+        error.ContextExceeded => try transport.respondControlError(req, .bad_request, "prompt exceeds max_ctx"),
+        error.OutOfPages => try transport.respondControlError(req, .service_unavailable, "physical KV page pool exhausted"),
+        else => try transport.respondControlError(req, .internal_server_error, "session operation failed"),
+    }
+}
+
+test "embedded Web UI and metrics HTML are present" {
+    try std.testing.expect(std.mem.startsWith(u8, ui_html, "<!doctype html>"));
+    try std.testing.expect(std.mem.find(u8, ui_html, "/v1/chat/completions") != null);
+    try std.testing.expect(std.mem.startsWith(u8, metrics_html, "<!doctype html>"));
+    try std.testing.expect(std.mem.find(u8, metrics_html, "/v1/metrics") != null);
+}

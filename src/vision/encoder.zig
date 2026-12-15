@@ -19,15 +19,10 @@ const DevicePtr = cuda.DevicePtr;
 const gguf = weights.gguf;
 
 /// Hard card-wide VRAM ceiling (22 GiB) matching `AGENTS.md` machine safety.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
 
-/// Callback allowing the host server (e.g. `ElasticExpertPool`) to temporarily
-/// yield `need_bytes` of VRAM while the vision tower runs, then restore it.
-pub const VramBorrowHook = struct {
-    ctx: *anyopaque,
-    acquire: *const fn (ctx: *anyopaque, need_bytes: u64) u64,
-    release: *const fn (ctx: *anyopaque, handle: u64) void,
-};
+/// Unified host-level VRAM lease hook (`cuda.transfer.ResourceHook`).
+pub const VramBorrowHook = cuda.transfer.ResourceHook;
 
 /// Encoded visual embeddings for one image, ready to inject into backbone prefill.
 pub const EncodedImage = struct {
@@ -584,24 +579,19 @@ pub const VisionEncoder = struct {
         const total_vram_need: u64 = alignUp(self.weights_bytes, 256) + scratch.total_bytes;
 
         // 2. Enforce strict <= 22 GiB total card VRAM ceiling (borrowing elastic slabs if needed).
-        var borrow_handle: ?u64 = null;
-        defer if (borrow) |hook| {
-            if (borrow_handle) |h| hook.release(hook.ctx, h);
+        var borrowed = false;
+        defer if (borrowed) {
+            if (borrow) |hook| hook.release(false);
         };
 
         const safety_margin: u64 = 128 * 1024 * 1024;
-        const mi0 = try cuda.memInfo();
-        const used0: u64 = mi0.total - mi0.free;
+        const used0 = try cuda.transfer.usedVramBytes();
         if (used0 + total_vram_need + safety_margin > self.vram_ceiling_bytes) {
             if (borrow) |hook| {
                 const deficit = (used0 + total_vram_need + safety_margin) - self.vram_ceiling_bytes;
-                borrow_handle = hook.acquire(hook.ctx, deficit);
+                if (hook.acquire(deficit)) borrowed = true;
             }
-            const mi1 = try cuda.memInfo();
-            const used1: u64 = mi1.total - mi1.free;
-            if (used1 + total_vram_need > self.vram_ceiling_bytes) {
-                return error.VramLimitExceeded;
-            }
+            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram_need);
         }
 
         // 3. Allocate ephemeral device arena (weights + scratch), guaranteed freed on exit.

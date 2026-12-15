@@ -1,5 +1,7 @@
 # neutrino
 
+> **Let's blow your RTX 3090** — hand-fused pure-Zig NVPTX LLM & multimodal inference, zero CUDA C++.
+
 A pure-Zig (`0.17.1`) LLM and multimodal GPU inference engine built around **hand-fused NVPTX kernels** (`Zig -> PTX -> SASS`, no CUDA C++, no `nvcc`), engineered for a single **RTX 3090** (`sm_86`, 24 GiB, 936 GB/s HBM, PCIe Gen3 x16).
 
 Models are described at `comptime` as data (`ServeSpec` + reusable block ops). Everything auxiliary (Vision, STT, TTS, Audio Decision, Image Gen/Edit) holds **`0 MiB` VRAM at rest** and arbitrates headroom dynamically with Elastic MoE via `VramArbiter`.

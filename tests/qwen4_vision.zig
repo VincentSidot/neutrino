@@ -374,3 +374,254 @@ test "end-to-end Qwen4 multimodal vision + M-RoPE prefill + decode matches llama
         std.mem.find(u8, got_text, "1969") != null;
     try testing.expect(sees_nyt);
 }
+
+fn fillSyntheticNv12Box(y_buf: []u8, uv_buf: []u8, w: u32, h: u32, box_x: u32, box_y: u32, box_w: u32, box_h: u32) void {
+    @memset(uv_buf, 128);
+    for (0..h) |yy| {
+        const y: u32 = @intCast(yy);
+        for (0..w) |xx| {
+            const x: u32 = @intCast(xx);
+            // Subtle static background texture so OFA has zero ambiguity outside the moving window.
+            const bg: u8 = @intCast(40 + ((x / 8 + y / 8) & 1) * 16);
+            const in_box = x >= box_x and x < box_x + box_w and y >= box_y and y < box_y + box_h;
+            if (in_box) {
+                const lx = x - box_x;
+                const ly = y - box_y;
+                // High-contrast internal pattern inside the moving window so OFA locks on the displacement.
+                const stripe: u8 = if (((lx / 4) ^ (ly / 4)) & 1 == 0) 220 else 140;
+                y_buf[yy * w + xx] = stripe;
+            } else {
+                y_buf[yy * w + xx] = bg;
+            }
+        }
+    }
+}
+
+test "GA102 live vision hardware blocks: NVDEC/OFA lifecycle, GPU resize/norm parity, OFA motion gating" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    try cuda.init();
+    const dev = try cuda.Device.get(0);
+    const ctx = try cuda.Context.create(dev, .{});
+    defer ctx.destroy() catch |err| std.debug.print("[live-vision] ctx.destroy failed: {t}\n", .{err});
+
+    // 1. Live `libnvcuvid.so.1` capability probe + NVDEC session init/teardown (0 MiB VRAM leak).
+    const nvdec_probe = vision.NvdecLib.probe();
+    std.debug.print("\n[live-vision] NVDEC probe: available={} has_ctx_lock={}\n", .{
+        nvdec_probe.available, nvdec_probe.has_ctx_lock,
+    });
+    try testing.expect(nvdec_probe.available);
+    {
+        var nlib = try vision.NvdecLib.load();
+        defer nlib.close();
+        const h264_caps = try nlib.queryCaps(.h264, .yuv420, 0);
+        const hevc_caps = try nlib.queryCaps(.hevc, .yuv420, 0);
+        const jpeg_caps = try nlib.queryCaps(.jpeg, .yuv420, 0);
+        std.debug.print("[live-vision] NVDEC caps: H264={} (nvdecs={d}, max={d}x{d}) HEVC={} JPEG={}\n", .{
+            h264_caps.supported(), h264_caps.num_nvdecs,  h264_caps.max_width, h264_caps.max_height,
+            hevc_caps.supported(), jpeg_caps.supported(),
+        });
+        try testing.expect(h264_caps.supported());
+        try testing.expect(hevc_caps.supported());
+
+        const mi_before = try cuda.memInfo();
+        var dec_sess = try vision.NvdecSession.init(gpa, ctx, .{ .codec = .h264 }, null);
+        dec_sess.deinit(gpa);
+        const mi_after = try cuda.memInfo();
+        const leak_mib = @as(f64, @floatFromInt(mi_before.free -| mi_after.free)) / (1024.0 * 1024.0);
+        std.debug.print("[live-vision] NVDEC session init/teardown VRAM delta: {d:.2} MiB\n", .{leak_mib});
+        try testing.expect(leak_mib < 4.0);
+    }
+
+    // 2. GPU `visionNv12ResizeNormalizeQwen3Vl` & `visionRgbResizeNormalizeQwen3Vl` parity vs CPU twin.
+    {
+        const mi_before = try cuda.memInfo();
+        var jit: cuda.Jit = .{};
+        const mod = try cuda.Module.loadPtx(vision_kernel_image, &jit);
+        defer mod.unload() catch |err| std.debug.print("[live-vision] mod.unload failed: {t}\n", .{err});
+
+        const fn_nv12 = try mod.function("visionNv12ResizeNormalizeQwen3Vl");
+        const fn_rgb = try mod.function("visionRgbResizeNormalizeQwen3Vl");
+
+        const src_w: u32 = 160;
+        const src_h: u32 = 120;
+        const out_w: u32 = 96;
+        const out_h: u32 = 64;
+        const opts: vision.PreprocessOpts = .{};
+        const inv_std = [3]f32{ 1.0 / opts.std_dev[0], 1.0 / opts.std_dev[1], 1.0 / opts.std_dev[2] };
+
+        const host_y = try gpa.alloc(u8, src_w * src_h);
+        defer gpa.free(host_y);
+        const host_uv = try gpa.alloc(u8, src_w * (src_h / 2));
+        defer gpa.free(host_uv);
+        const host_rgb = try gpa.alloc(u8, src_w * src_h * 3);
+        defer gpa.free(host_rgb);
+
+        for (0..src_h) |y| {
+            for (0..src_w) |x| {
+                host_y[y * src_w + x] = @intCast(16 + ((x * 3 + y * 5) % 220));
+                const off = (y * src_w + x) * 3;
+                host_rgb[off + 0] = @intCast((x * 7 + y) & 255);
+                host_rgb[off + 1] = @intCast((x * 2 + y * 5) & 255);
+                host_rgb[off + 2] = @intCast((x + y * 9) & 255);
+            }
+        }
+        for (0..src_h / 2) |cy| {
+            for (0..src_w / 2) |cx| {
+                host_uv[cy * src_w + cx * 2 + 0] = @intCast(64 + ((cx * 5 + cy * 3) % 128));
+                host_uv[cy * src_w + cx * 2 + 1] = @intCast(64 + ((cx * 3 + cy * 7) % 128));
+            }
+        }
+
+        const d_y = try cuda.memory.alloc(host_y.len);
+        defer cuda.memory.free(d_y) catch |err| std.debug.print("[live-vision] free d_y failed: {t}\n", .{err});
+        const d_uv = try cuda.memory.alloc(host_uv.len);
+        defer cuda.memory.free(d_uv) catch |err| std.debug.print("[live-vision] free d_uv failed: {t}\n", .{err});
+        const d_rgb = try cuda.memory.alloc(host_rgb.len);
+        defer cuda.memory.free(d_rgb) catch |err| std.debug.print("[live-vision] free d_rgb failed: {t}\n", .{err});
+        const chw_elems: usize = 3 * out_w * out_h;
+        const d_chw = try cuda.memory.alloc(chw_elems * @sizeOf(f32));
+        defer cuda.memory.free(d_chw) catch |err| std.debug.print("[live-vision] free d_chw failed: {t}\n", .{err});
+
+        try cuda.memory.copyHtoD(d_y, host_y);
+        try cuda.memory.copyHtoD(d_uv, host_uv);
+        try cuda.memory.copyHtoD(d_rgb, host_rgb);
+
+        const cpu_chw = try gpa.alloc(f32, chw_elems);
+        defer gpa.free(cpu_chw);
+        const gpu_chw = try gpa.alloc(f32, chw_elems);
+        defer gpa.free(gpu_chw);
+
+        const rois = [_]?vision.RoiBox{
+            null,
+            .{ .x = 28, .y = 28, .width = 84, .height = 56 },
+        };
+
+        // Check NV12 full-frame & ROI crop across BT.709 limited and full range.
+        for (rois) |roi| {
+            const rx: u32 = if (roi) |r| r.x else 0;
+            const ry: u32 = if (roi) |r| r.y else 0;
+            const rw: u32 = if (roi) |r| r.width else src_w;
+            const rh: u32 = if (roi) |r| r.height else src_h;
+            for ([_]vision.ColorMatrix{ .bt709_limited, .bt709_full }) |mat| {
+                try vision.stream.nv12ResizeNormalizeCpu(host_y, host_uv, src_w, src_h, src_w, src_w, roi, out_w, out_h, opts, mat, cpu_chw);
+                try cuda.launch(fn_nv12, .{
+                    .grid = .{ .x = (out_w + 15) / 16, .y = (out_h + 15) / 16 },
+                    .block = .{ .x = 16, .y = 16 },
+                }, .{
+                    d_y,          d_uv,         d_chw,      src_w,      src_h,      src_w,            src_w,
+                    rx,           ry,           rw,         rh,         out_w,      out_h,            opts.mean[0],
+                    opts.mean[1], opts.mean[2], inv_std[0], inv_std[1], inv_std[2], @backingInt(mat),
+                });
+                try cuda.Context.synchronize();
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(gpu_chw), d_chw);
+
+                var max_diff: f32 = 0.0;
+                for (cpu_chw, gpu_chw) |c, g| {
+                    const d = @abs(c - g);
+                    if (d > max_diff) max_diff = d;
+                }
+                std.debug.print("[live-vision] NV12 GPU vs CPU ({s}, roi={}): max_abs_diff={e:.3}\n", .{
+                    @tagName(mat), roi != null, max_diff,
+                });
+                try testing.expect(max_diff < 1e-3);
+            }
+
+            // Check RGB8 full-frame & ROI crop.
+            try vision.stream.rgbResizeNormalizeCpu(host_rgb, src_w, src_h, src_w * 3, roi, out_w, out_h, opts, cpu_chw);
+            try cuda.launch(fn_rgb, .{
+                .grid = .{ .x = (out_w + 15) / 16, .y = (out_h + 15) / 16 },
+                .block = .{ .x = 16, .y = 16 },
+            }, .{
+                d_rgb,        d_chw,        src_w,      src_h,      src_w * 3,  rx,
+                ry,           rw,           rh,         out_w,      out_h,      opts.mean[0],
+                opts.mean[1], opts.mean[2], inv_std[0], inv_std[1], inv_std[2],
+            });
+            try cuda.Context.synchronize();
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(gpu_chw), d_chw);
+
+            var max_diff: f32 = 0.0;
+            for (cpu_chw, gpu_chw) |c, g| {
+                const d = @abs(c - g);
+                if (d > max_diff) max_diff = d;
+            }
+            std.debug.print("[live-vision] RGB8 GPU vs CPU (roi={}): max_abs_diff={e:.3}\n", .{ roi != null, max_diff });
+            try testing.expect(max_diff < 1e-3);
+        }
+
+        const mi_after = try cuda.memInfo();
+        const delta_mib = @as(f64, @floatFromInt(mi_before.free -| mi_after.free)) / (1024.0 * 1024.0);
+        std.debug.print("[live-vision] resize/norm kernel test VRAM delta: {d:.2} MiB\n", .{delta_mib});
+    }
+
+    // 3. Hardware OFA (`libnvidia-opticalflow.so.1`) init/teardown (0 MiB leak) + static vs moving gating.
+    const ofa_probe = vision.OfaLib.probe();
+    std.debug.print("[live-vision] OFA probe: available={} max_ver=0x{x} negotiated=0x{x}\n", .{
+        ofa_probe.available, ofa_probe.max_api_version, ofa_probe.negotiated_version,
+    });
+    try testing.expect(ofa_probe.available);
+    {
+        const mi_before = try cuda.memInfo();
+        const fw: u32 = 256;
+        const fh: u32 = 256;
+        var ofa_sess = try vision.OfaSession.init(gpa, ctx, .{
+            .width = fw,
+            .height = fh,
+            .grid_size = .size_4,
+            .perf_level = .fast,
+            .input_format = .nv12,
+        }, null);
+        {
+            defer ofa_sess.deinit(gpa);
+
+            const y0 = try gpa.alloc(u8, fw * fh);
+            defer gpa.free(y0);
+            const uv0 = try gpa.alloc(u8, fw * (fh / 2));
+            defer gpa.free(uv0);
+            const y1 = try gpa.alloc(u8, fw * fh);
+            defer gpa.free(y1);
+            const uv1 = try gpa.alloc(u8, fw * (fh / 2));
+            defer gpa.free(uv1);
+
+            fillSyntheticNv12Box(y0, uv0, fw, fh, 56, 56, 56, 56);
+            fillSyntheticNv12Box(y1, uv1, fw, fh, 72, 56, 56, 56); // +16 px shift inside localized ROI
+
+            var gate = vision.MotionGate.init(.{
+                .frame_width = fw,
+                .frame_height = fh,
+                .grid_size = 4,
+                .patch_align = 28,
+            });
+
+            // Frame 0: seed first frame -> `.encode_full`.
+            try ofa_sess.uploadHostNv12ToSlot(0, y0, uv0, fw, fw);
+            const a0 = gate.evaluate(&.{}, 0, 0);
+            try testing.expectEqual(vision.MotionAction.encode_full, a0.action);
+
+            // Frame 1: identical static frame -> OFA reports zero motion -> `.skip`!
+            try ofa_sess.uploadHostNv12ToSlot(1, y0, uv0, fw, fw);
+            const flow_static = try ofa_sess.executeAndReadFlow(0, 1, true, null);
+            const a_static = gate.evaluate(flow_static, ofa_sess.grid_w, ofa_sess.grid_h);
+            std.debug.print("[live-vision] OFA static frame: mean={d:.3}px max={d:.3}px active={d:.4} action={s}\n", .{
+                a_static.mean_motion_px, a_static.max_motion_px, a_static.active_cell_ratio, @tagName(a_static.action),
+            });
+            try testing.expectEqual(vision.MotionAction.skip, a_static.action);
+
+            // Frame 2: shifted localized window -> OFA detects motion -> `.encode_roi` (or `.encode_full`)!
+            try ofa_sess.uploadHostNv12ToSlot(0, y1, uv1, fw, fw);
+            const flow_move = try ofa_sess.executeAndReadFlow(1, 0, true, null);
+            const a_move = gate.evaluate(flow_move, ofa_sess.grid_w, ofa_sess.grid_h);
+            std.debug.print("[live-vision] OFA moving window: mean={d:.3}px max={d:.3}px active={d:.4} action={s}\n", .{
+                a_move.mean_motion_px, a_move.max_motion_px, a_move.active_cell_ratio, @tagName(a_move.action),
+            });
+            try testing.expect(a_move.max_motion_px > 1.0);
+            try testing.expect(a_move.action != .skip);
+        }
+
+        const mi_after = try cuda.memInfo();
+        const leak_mib = @as(f64, @floatFromInt(mi_before.free -| mi_after.free)) / (1024.0 * 1024.0);
+        std.debug.print("[live-vision] OFA session init/teardown VRAM delta: {d:.2} MiB\n", .{leak_mib});
+        try testing.expect(leak_mib < 4.0);
+    }
+}

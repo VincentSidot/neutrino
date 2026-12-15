@@ -14,6 +14,7 @@ const log = std.log.scoped(.vision);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const image = @import("image.zig");
+const ofa = @import("ofa.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -21,6 +22,18 @@ const gguf = weights.gguf;
 
 /// Hard card-wide VRAM ceiling (22 GiB) matching `AGENTS.md` machine safety.
 pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
+
+/// YUV -> RGB color matrix selector matching `visionNv12ResizeNormalizeQwen3Vl`.
+pub const ColorMatrix = enum(u32) {
+    /// Rec.709 limited range (`Y` in `[16, 235]`, `UV` in `[16, 240]`, default HD/NVDEC).
+    bt709_limited = 0,
+    /// Rec.601 limited range (`Y` in `[16, 235]`, `UV` in `[16, 240]`).
+    bt601_limited = 1,
+    /// Rec.709 full range (`[0, 255]`).
+    bt709_full = 2,
+    /// Rec.601 full range (`[0, 255]`).
+    bt601_full = 3,
+};
 
 /// Unified host-level VRAM lease hook (`cuda.transfer.ResourceHook`).
 pub const VramBorrowHook = cuda.transfer.ResourceHook;
@@ -203,6 +216,8 @@ pub const VisionEncoder = struct {
     fn_gemm_int8: cuda.Function,
     fn_rope_2d: cuda.Function,
     fn_flash_attn: cuda.Function,
+    fn_nv12_resize_norm: cuda.Function,
+    fn_rgb_resize_norm: cuda.Function,
 
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
     /// Optional lazily-populated pinned host mirror of `mmproj` weights (0 MiB VRAM at rest,
@@ -466,6 +481,8 @@ pub const VisionEncoder = struct {
             .fn_gemm_int8 = try module.function("visionGemmInt8Imma"),
             .fn_rope_2d = try module.function("visionRope2d"),
             .fn_flash_attn = try module.function("visionFlashAttn"),
+            .fn_nv12_resize_norm = try module.function("visionNv12ResizeNormalizeQwen3Vl"),
+            .fn_rgb_resize_norm = try module.function("visionRgbResizeNormalizeQwen3Vl"),
         };
     }
 
@@ -628,6 +645,258 @@ pub const VisionEncoder = struct {
         return results;
     }
 
+    /// Launches the fused GPU NV12 -> ROI crop -> bilinear resize -> Qwen3-VL CHW
+    /// normalization kernel directly into `dst_chw` (`[3, out_h, out_w]` f32).
+    pub fn launchNv12ResizeNormalize(
+        self: *const VisionEncoder,
+        y_dev: DevicePtr,
+        uv_dev: DevicePtr,
+        dst_chw: DevicePtr,
+        src_w: u32,
+        src_h: u32,
+        y_pitch: u32,
+        uv_pitch: u32,
+        roi: ?ofa.RoiBox,
+        out_w: u32,
+        out_h: u32,
+        color_matrix: ColorMatrix,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        const rx: u32 = if (roi) |r| r.x else 0;
+        const ry: u32 = if (roi) |r| r.y else 0;
+        const rw: u32 = if (roi) |r| r.width else src_w;
+        const rh: u32 = if (roi) |r| r.height else src_h;
+        const inv_std = [3]f32{
+            1.0 / self.preproc_opts.std_dev[0],
+            1.0 / self.preproc_opts.std_dev[1],
+            1.0 / self.preproc_opts.std_dev[2],
+        };
+        try cuda.launch(self.fn_nv12_resize_norm, .{
+            .grid = .{ .x = (out_w + 15) / 16, .y = (out_h + 15) / 16 },
+            .block = .{ .x = 16, .y = 16 },
+            .stream = stream,
+        }, .{
+            y_dev,
+            uv_dev,
+            dst_chw,
+            src_w,
+            src_h,
+            y_pitch,
+            uv_pitch,
+            rx,
+            ry,
+            rw,
+            rh,
+            out_w,
+            out_h,
+            self.preproc_opts.mean[0],
+            self.preproc_opts.mean[1],
+            self.preproc_opts.mean[2],
+            inv_std[0],
+            inv_std[1],
+            inv_std[2],
+            @backingInt(color_matrix),
+        });
+    }
+
+    /// Launches the fused GPU RGB8 -> ROI crop -> bilinear resize -> Qwen3-VL CHW
+    /// normalization kernel directly into `dst_chw` (`[3, out_h, out_w]` f32).
+    pub fn launchRgbResizeNormalize(
+        self: *const VisionEncoder,
+        rgb_dev: DevicePtr,
+        dst_chw: DevicePtr,
+        src_w: u32,
+        src_h: u32,
+        src_pitch: u32,
+        roi: ?ofa.RoiBox,
+        out_w: u32,
+        out_h: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        const rx: u32 = if (roi) |r| r.x else 0;
+        const ry: u32 = if (roi) |r| r.y else 0;
+        const rw: u32 = if (roi) |r| r.width else src_w;
+        const rh: u32 = if (roi) |r| r.height else src_h;
+        const inv_std = [3]f32{
+            1.0 / self.preproc_opts.std_dev[0],
+            1.0 / self.preproc_opts.std_dev[1],
+            1.0 / self.preproc_opts.std_dev[2],
+        };
+        try cuda.launch(self.fn_rgb_resize_norm, .{
+            .grid = .{ .x = (out_w + 15) / 16, .y = (out_h + 15) / 16 },
+            .block = .{ .x = 16, .y = 16 },
+            .stream = stream,
+        }, .{
+            rgb_dev,
+            dst_chw,
+            src_w,
+            src_h,
+            src_pitch,
+            rx,
+            ry,
+            rw,
+            rh,
+            out_w,
+            out_h,
+            self.preproc_opts.mean[0],
+            self.preproc_opts.mean[1],
+            self.preproc_opts.mean[2],
+            inv_std[0],
+            inv_std[1],
+            inv_std[2],
+        });
+    }
+
+    /// Ephemerally encodes a GPU-resident NV12 frame (with optional ROI crop)
+    /// directly via `visionNv12ResizeNormalizeQwen3Vl` + ViT + projector, bypassing
+    /// CPU `preprocessQwen3Vl` completely and releasing 100% of vision VRAM before return.
+    pub fn encodeDeviceNv12(
+        self: *VisionEncoder,
+        gpa: Allocator,
+        io: std.Io,
+        y_dev: DevicePtr,
+        uv_dev: DevicePtr,
+        src_w: u32,
+        src_h: u32,
+        y_pitch: u32,
+        uv_pitch: u32,
+        roi: ?ofa.RoiBox,
+        color_matrix: ColorMatrix,
+        stream: ?cuda.Stream,
+        borrow: ?VramBorrowHook,
+    ) Error!EncodedImage {
+        return self.encodeDeviceSurface(gpa, io, .{
+            .nv12 = .{
+                .y_dev = y_dev,
+                .uv_dev = uv_dev,
+                .y_pitch = y_pitch,
+                .uv_pitch = uv_pitch,
+                .color_matrix = color_matrix,
+            },
+        }, src_w, src_h, roi, stream, borrow);
+    }
+
+    /// Ephemerally encodes a GPU-resident interleaved RGB8 frame (with optional ROI crop)
+    /// directly via `visionRgbResizeNormalizeQwen3Vl` + ViT + projector, releasing
+    /// 100% of vision VRAM before return.
+    pub fn encodeDeviceRgb(
+        self: *VisionEncoder,
+        gpa: Allocator,
+        io: std.Io,
+        rgb_dev: DevicePtr,
+        src_w: u32,
+        src_h: u32,
+        src_pitch: u32,
+        roi: ?ofa.RoiBox,
+        stream: ?cuda.Stream,
+        borrow: ?VramBorrowHook,
+    ) Error!EncodedImage {
+        return self.encodeDeviceSurface(gpa, io, .{
+            .rgb = .{
+                .rgb_dev = rgb_dev,
+                .src_pitch = src_pitch,
+            },
+        }, src_w, src_h, roi, stream, borrow);
+    }
+
+    const DeviceSurface = union(enum) {
+        nv12: struct {
+            y_dev: DevicePtr,
+            uv_dev: DevicePtr,
+            y_pitch: u32,
+            uv_pitch: u32,
+            color_matrix: ColorMatrix,
+        },
+        rgb: struct {
+            rgb_dev: DevicePtr,
+            src_pitch: u32,
+        },
+    };
+
+    fn encodeDeviceSurface(
+        self: *VisionEncoder,
+        gpa: Allocator,
+        io: std.Io,
+        surface: DeviceSurface,
+        src_w: u32,
+        src_h: u32,
+        roi: ?ofa.RoiBox,
+        stream: ?cuda.Stream,
+        borrow: ?VramBorrowHook,
+    ) Error!EncodedImage {
+        const eff_w: u32 = if (roi) |r| r.width else src_w;
+        const eff_h: u32 = if (roi) |r| r.height else src_h;
+        if (src_w == 0 or src_h == 0 or eff_w == 0 or eff_h == 0) return error.InvalidImage;
+
+        const factor = self.preproc_opts.patch_size * self.preproc_opts.merge_size;
+        const target = image.smartResize(eff_w, eff_h, factor, self.preproc_opts.min_pixels, self.preproc_opts.max_pixels);
+        const nx: u32 = target.width / factor;
+        const ny: u32 = target.height / factor;
+        const n_patches: u32 = nx * ny * 4;
+
+        const scratch = self.scratchLayout(n_patches);
+        const total_vram_need: u64 = alignUp(self.weights_bytes, 256) + scratch.total_bytes;
+
+        var borrowed = false;
+        defer if (borrowed) {
+            if (borrow) |hook| hook.release(false);
+        };
+
+        const safety_margin: u64 = 128 * 1024 * 1024;
+        const used0 = try cuda.transfer.usedVramBytes();
+        if (used0 + total_vram_need + safety_margin > self.vram_ceiling_bytes) {
+            if (borrow) |hook| {
+                const deficit = (used0 + total_vram_need + safety_margin) - self.vram_ceiling_bytes;
+                if (hook.acquire(deficit)) borrowed = true;
+            }
+            try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram_need);
+        }
+
+        const arena_dev = try cuda.memory.alloc(total_vram_need);
+        defer cuda.memory.free(arena_dev) catch |err| log.warn("vision arena free failed: {t}", .{err});
+
+        const weights_dev: DevicePtr = arena_dev;
+        const scratch_dev: DevicePtr = arena_dev + alignUp(self.weights_bytes, 256);
+        try self.uploadWeights(gpa, io, weights_dev);
+
+        const d_chw = scratch_dev + scratch.off_chw;
+        switch (surface) {
+            .nv12 => |s| try self.launchNv12ResizeNormalize(
+                s.y_dev,
+                s.uv_dev,
+                d_chw,
+                src_w,
+                src_h,
+                s.y_pitch,
+                s.uv_pitch,
+                roi,
+                target.width,
+                target.height,
+                s.color_matrix,
+                stream,
+            ),
+            .rgb => |s| try self.launchRgbResizeNormalize(
+                s.rgb_dev,
+                d_chw,
+                src_w,
+                src_h,
+                s.src_pitch,
+                roi,
+                target.width,
+                target.height,
+                stream,
+            ),
+        }
+
+        const embd = try self.runFromDeviceChw(gpa, weights_dev, scratch_dev, scratch, nx, ny, stream);
+        return .{
+            .nx = nx,
+            .ny = ny,
+            .d_proj = self.d_proj,
+            .embd = embd,
+        };
+    }
+
     fn openPath(io: std.Io, path: []const u8) Error!std.Io.File {
         if (std.Io.Dir.path.isAbsolute(path)) {
             return std.Io.Dir.openFileAbsolute(io, path, .{}) catch return error.ReadFailed;
@@ -742,7 +1011,21 @@ pub const VisionEncoder = struct {
         pre: image.PreprocessedImage,
         stream: ?cuda.Stream,
     ) Error![]f32 {
-        const n_img: u32 = pre.nTokens();
+        try cuda.memory.copyHtoD(s_dev + scratch.off_chw, std.mem.sliceAsBytes(pre.chw));
+        return self.runFromDeviceChw(gpa, w_dev, s_dev, scratch, pre.nx, pre.ny, stream);
+    }
+
+    fn runFromDeviceChw(
+        self: *const VisionEncoder,
+        gpa: Allocator,
+        w_dev: DevicePtr,
+        s_dev: DevicePtr,
+        scratch: ScratchLayout,
+        nx: u32,
+        ny: u32,
+        stream: ?cuda.Stream,
+    ) Error![]f32 {
+        const n_img: u32 = nx * ny;
         const n_patches: u32 = n_img * 4;
         const d: u32 = self.d_embd;
         const d_ff: u32 = self.d_ff;
@@ -757,8 +1040,6 @@ pub const VisionEncoder = struct {
         const d_xq = s_dev + scratch.off_xq;
         const d_xs = s_dev + scratch.off_xs;
 
-        try cuda.memory.copyHtoD(d_chw, std.mem.sliceAsBytes(pre.chw));
-
         // 1. Patch Conv3D (w0 + w1) + bias + bilinear pos_embd + 2x2 spatial-merge order.
         try cuda.launch(self.fn_patch_embed, .{
             .grid = .{ .x = n_patches },
@@ -771,8 +1052,8 @@ pub const VisionEncoder = struct {
             w_dev + self.offsets.patch_b,
             w_dev + self.offsets.pos_embd,
             d_x,
-            pre.nx,
-            pre.ny,
+            nx,
+            ny,
             d,
             self.pos_grid,
         });
@@ -805,7 +1086,7 @@ pub const VisionEncoder = struct {
                 .stream = stream,
             }, .{
                 d_work_a,
-                pre.nx,
+                nx,
                 self.n_head,
             });
 

@@ -15,6 +15,10 @@
 //!   142 TOPS on sm_86) GEMM with fused per-row dequant + bias + GELU/residual.
 //! - `vision_rope_2d`: in-place Qwen3-VL 2D Vision RoPE on fused QKV (`d_head=72`).
 //! - `vision_flash_attn`: O(N)-VRAM online-softmax FlashAttention (`d_head=72`).
+//! - `vision_nv12_resize_normalize_qwen3_vl`: fused NV12 -> ROI crop -> bilinear
+//!   resize -> Qwen3-VL CHW normalization directly into `d_chw` (`#82`).
+//! - `vision_rgb_resize_normalize_qwen3_vl`: fused RGB8 -> ROI crop -> bilinear
+//!   resize -> Qwen3-VL CHW normalization directly into `d_chw` (`#82`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1018,4 +1022,219 @@ export fn visionGemmInt8Imma(
             }
         }
     }
+}
+
+// ============================================================================
+// 8. Fused Live-Vision GPU Bilinear Resize + ROI Crop + Qwen3-VL Normalize (#82)
+// ============================================================================
+//
+// Eliminates the CPU `preprocessQwen3Vl` round-trip by converting NVDEC NV12
+// surfaces (or device RGB8 frames) directly into planar `[3, out_h, out_w]` f32
+// `d_chw` ready for `visionPatchEmbed`.
+//
+// Grid: (ceil(out_w / 16), ceil(out_h / 16), 1), Block: (16, 16, 1).
+// Zero shared memory, zero spills, coalesced 2D spatial reads & planar stores.
+
+inline fn bilerp4(v00: f32, v01: f32, v10: f32, v11: f32, wx: f32, wy: f32) f32 {
+    const top = @mulAdd(f32, v01 - v00, wx, v00);
+    const bot = @mulAdd(f32, v11 - v10, wx, v10);
+    return @mulAdd(f32, bot - top, wy, top);
+}
+
+inline fn yuvToRgb255(y_val: f32, u_val: f32, v_val: f32, color_matrix: u32) [3]f32 {
+    const d = u_val - 128.0;
+    const e = v_val - 128.0;
+    var r: f32 = undefined;
+    var g: f32 = undefined;
+    var b: f32 = undefined;
+    if (color_matrix == 0) {
+        // BT.709 limited range (Y in [16, 235], UV in [16, 240]).
+        const c = (y_val - 16.0) * 1.16438356;
+        r = @mulAdd(f32, 1.79274107, e, c);
+        g = @mulAdd(f32, -0.53290933, e, @mulAdd(f32, -0.21324861, d, c));
+        b = @mulAdd(f32, 2.11240179, d, c);
+    } else if (color_matrix == 1) {
+        // BT.601 limited range.
+        const c = (y_val - 16.0) * 1.16438356;
+        r = @mulAdd(f32, 1.59602678, e, c);
+        g = @mulAdd(f32, -0.81296765, e, @mulAdd(f32, -0.39176229, d, c));
+        b = @mulAdd(f32, 2.01723214, d, c);
+    } else if (color_matrix == 2) {
+        // BT.709 full range [0, 255].
+        r = @mulAdd(f32, 1.5748, e, y_val);
+        g = @mulAdd(f32, -0.46812427, e, @mulAdd(f32, -0.18732427, d, y_val));
+        b = @mulAdd(f32, 1.8556, d, y_val);
+    } else {
+        // BT.601 full range [0, 255].
+        r = @mulAdd(f32, 1.402, e, y_val);
+        g = @mulAdd(f32, -0.71413629, e, @mulAdd(f32, -0.34413629, d, y_val));
+        b = @mulAdd(f32, 1.772, d, y_val);
+    }
+    return .{
+        std.math.clamp(r, 0.0, 255.0),
+        std.math.clamp(g, 0.0, 255.0),
+        std.math.clamp(b, 0.0, 255.0),
+    };
+}
+
+/// Fused NV12 (BT.709/BT.601 Y + interleaved UV) -> optional ROI crop ->
+/// bilinear resize -> Qwen3-VL `(x/255 - mean) * inv_std` planar CHW f32 kernel.
+export fn visionNv12ResizeNormalizeQwen3Vl(
+    y_plane: [*]const u8,
+    uv_plane: [*]const u8,
+    dst_chw: [*]f32,
+    src_w: u32,
+    src_h: u32,
+    y_pitch: u32,
+    uv_pitch: u32,
+    roi_x: u32,
+    roi_y: u32,
+    roi_w: u32,
+    roi_h: u32,
+    out_w: u32,
+    out_h: u32,
+    mean_r: f32,
+    mean_g: f32,
+    mean_b: f32,
+    inv_std_r: f32,
+    inv_std_g: f32,
+    inv_std_b: f32,
+    color_matrix: u32,
+) callconv(.kernel) void {
+    const ox: u32 = @workGroupId(0) * 16 + @workItemId(0);
+    const oy: u32 = @workGroupId(1) * 16 + @workItemId(1);
+    if (ox >= out_w or oy >= out_h) return;
+
+    const fx_rel: f32 = (@as(f32, @floatFromInt(ox)) + 0.5) * (@as(f32, @floatFromInt(roi_w)) / @as(f32, @floatFromInt(out_w))) - 0.5;
+    const fy_rel: f32 = (@as(f32, @floatFromInt(oy)) + 0.5) * (@as(f32, @floatFromInt(roi_h)) / @as(f32, @floatFromInt(out_h))) - 0.5;
+    const max_rx: f32 = @floatFromInt(roi_w - 1);
+    const max_ry: f32 = @floatFromInt(roi_h - 1);
+    const sx: f32 = @as(f32, @floatFromInt(roi_x)) + std.math.clamp(fx_rel, 0.0, max_rx);
+    const sy: f32 = @as(f32, @floatFromInt(roi_y)) + std.math.clamp(fy_rel, 0.0, max_ry);
+
+    const max_sx: f32 = @floatFromInt(src_w - 1);
+    const max_sy: f32 = @floatFromInt(src_h - 1);
+    const csx = std.math.clamp(sx, 0.0, max_sx);
+    const csy = std.math.clamp(sy, 0.0, max_sy);
+
+    const x0: u32 = @intFromFloat(@floor(csx));
+    const y0: u32 = @intFromFloat(@floor(csy));
+    const x1: u32 = @min(x0 + 1, src_w - 1);
+    const y1: u32 = @min(y0 + 1, src_h - 1);
+    const wx: f32 = csx - @as(f32, @floatFromInt(x0));
+    const wy: f32 = csy - @as(f32, @floatFromInt(y0));
+
+    const y_row0: usize = @as(usize, y0) * y_pitch;
+    const y_row1: usize = @as(usize, y1) * y_pitch;
+    const y_val = bilerp4(
+        @floatFromInt(y_plane[y_row0 + x0]),
+        @floatFromInt(y_plane[y_row0 + x1]),
+        @floatFromInt(y_plane[y_row1 + x0]),
+        @floatFromInt(y_plane[y_row1 + x1]),
+        wx,
+        wy,
+    );
+
+    const cw: u32 = @max(@as(u32, 1), src_w >> 1);
+    const ch: u32 = @max(@as(u32, 1), src_h >> 1);
+    const max_cx: f32 = @floatFromInt(cw - 1);
+    const max_cy: f32 = @floatFromInt(ch - 1);
+    const cx = std.math.clamp(csx * 0.5 - 0.25, 0.0, max_cx);
+    const cy = std.math.clamp(csy * 0.5 - 0.25, 0.0, max_cy);
+    const cx0: u32 = @intFromFloat(@floor(cx));
+    const cy0: u32 = @intFromFloat(@floor(cy));
+    const cx1: u32 = @min(cx0 + 1, cw - 1);
+    const cy1: u32 = @min(cy0 + 1, ch - 1);
+    const cwx: f32 = cx - @as(f32, @floatFromInt(cx0));
+    const cwy: f32 = cy - @as(f32, @floatFromInt(cy0));
+
+    const uv_row0: usize = @as(usize, cy0) * uv_pitch;
+    const uv_row1: usize = @as(usize, cy1) * uv_pitch;
+    const u_val = bilerp4(
+        @floatFromInt(uv_plane[uv_row0 + cx0 * 2]),
+        @floatFromInt(uv_plane[uv_row0 + cx1 * 2]),
+        @floatFromInt(uv_plane[uv_row1 + cx0 * 2]),
+        @floatFromInt(uv_plane[uv_row1 + cx1 * 2]),
+        cwx,
+        cwy,
+    );
+    const v_val = bilerp4(
+        @floatFromInt(uv_plane[uv_row0 + cx0 * 2 + 1]),
+        @floatFromInt(uv_plane[uv_row0 + cx1 * 2 + 1]),
+        @floatFromInt(uv_plane[uv_row1 + cx0 * 2 + 1]),
+        @floatFromInt(uv_plane[uv_row1 + cx1 * 2 + 1]),
+        cwx,
+        cwy,
+    );
+
+    const rgb = yuvToRgb255(y_val, u_val, v_val, color_matrix);
+    const inv255: f32 = 1.0 / 255.0;
+    const plane: usize = @as(usize, out_w) * out_h;
+    const idx: usize = @as(usize, oy) * out_w + ox;
+    dst_chw[idx] = (@mulAdd(f32, rgb[0], inv255, -mean_r)) * inv_std_r;
+    dst_chw[plane + idx] = (@mulAdd(f32, rgb[1], inv255, -mean_g)) * inv_std_g;
+    dst_chw[2 * plane + idx] = (@mulAdd(f32, rgb[2], inv255, -mean_b)) * inv_std_b;
+}
+
+/// Fused interleaved RGB8 -> optional ROI crop -> bilinear resize ->
+/// Qwen3-VL `(x/255 - mean) * inv_std` planar CHW f32 kernel.
+export fn visionRgbResizeNormalizeQwen3Vl(
+    rgb: [*]const u8,
+    dst_chw: [*]f32,
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    roi_x: u32,
+    roi_y: u32,
+    roi_w: u32,
+    roi_h: u32,
+    out_w: u32,
+    out_h: u32,
+    mean_r: f32,
+    mean_g: f32,
+    mean_b: f32,
+    inv_std_r: f32,
+    inv_std_g: f32,
+    inv_std_b: f32,
+) callconv(.kernel) void {
+    const ox: u32 = @workGroupId(0) * 16 + @workItemId(0);
+    const oy: u32 = @workGroupId(1) * 16 + @workItemId(1);
+    if (ox >= out_w or oy >= out_h) return;
+
+    const fx_rel: f32 = (@as(f32, @floatFromInt(ox)) + 0.5) * (@as(f32, @floatFromInt(roi_w)) / @as(f32, @floatFromInt(out_w))) - 0.5;
+    const fy_rel: f32 = (@as(f32, @floatFromInt(oy)) + 0.5) * (@as(f32, @floatFromInt(roi_h)) / @as(f32, @floatFromInt(out_h))) - 0.5;
+    const max_rx: f32 = @floatFromInt(roi_w - 1);
+    const max_ry: f32 = @floatFromInt(roi_h - 1);
+    const sx: f32 = @as(f32, @floatFromInt(roi_x)) + std.math.clamp(fx_rel, 0.0, max_rx);
+    const sy: f32 = @as(f32, @floatFromInt(roi_y)) + std.math.clamp(fy_rel, 0.0, max_ry);
+
+    const max_sx: f32 = @floatFromInt(src_w - 1);
+    const max_sy: f32 = @floatFromInt(src_h - 1);
+    const csx = std.math.clamp(sx, 0.0, max_sx);
+    const csy = std.math.clamp(sy, 0.0, max_sy);
+
+    const x0: u32 = @intFromFloat(@floor(csx));
+    const y0: u32 = @intFromFloat(@floor(csy));
+    const x1: u32 = @min(x0 + 1, src_w - 1);
+    const y1: u32 = @min(y0 + 1, src_h - 1);
+    const wx: f32 = csx - @as(f32, @floatFromInt(x0));
+    const wy: f32 = csy - @as(f32, @floatFromInt(y0));
+
+    const row0: usize = @as(usize, y0) * src_pitch;
+    const row1: usize = @as(usize, y1) * src_pitch;
+    const p00: usize = row0 + @as(usize, x0) * 3;
+    const p01: usize = row0 + @as(usize, x1) * 3;
+    const p10: usize = row1 + @as(usize, x0) * 3;
+    const p11: usize = row1 + @as(usize, x1) * 3;
+
+    const r = bilerp4(@floatFromInt(rgb[p00]), @floatFromInt(rgb[p01]), @floatFromInt(rgb[p10]), @floatFromInt(rgb[p11]), wx, wy);
+    const g = bilerp4(@floatFromInt(rgb[p00 + 1]), @floatFromInt(rgb[p01 + 1]), @floatFromInt(rgb[p10 + 1]), @floatFromInt(rgb[p11 + 1]), wx, wy);
+    const b = bilerp4(@floatFromInt(rgb[p00 + 2]), @floatFromInt(rgb[p01 + 2]), @floatFromInt(rgb[p10 + 2]), @floatFromInt(rgb[p11 + 2]), wx, wy);
+
+    const inv255: f32 = 1.0 / 255.0;
+    const plane: usize = @as(usize, out_w) * out_h;
+    const idx: usize = @as(usize, oy) * out_w + ox;
+    dst_chw[idx] = (@mulAdd(f32, r, inv255, -mean_r)) * inv_std_r;
+    dst_chw[plane + idx] = (@mulAdd(f32, g, inv255, -mean_g)) * inv_std_g;
+    dst_chw[2 * plane + idx] = (@mulAdd(f32, b, inv255, -mean_b)) * inv_std_b;
 }

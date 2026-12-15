@@ -3,6 +3,7 @@
 //! `/v1/sessions*`, and `/v1/cache*`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const vision = @import("vision");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
@@ -77,14 +78,71 @@ pub fn serverSnapshotFromTelemetry(active_model: []const u8, t: TelemetrySnapsho
     };
 }
 
-/// Handles `GET /health` with VRAM, elastic MoE, and `VramArbiter` auxiliary status.
+/// System host RAM sample in MiB (`MemTotal` and `MemTotal - MemAvailable`).
+pub const SystemRamMib = struct {
+    used_mib: u64 = 0,
+    total_mib: u64 = 0,
+};
+
+/// Parses Linux `/proc/meminfo` bytes into total and used MiB (`MemTotal - MemAvailable`),
+/// matching `free`/`htop`/`btop` accounting so reclaimable page cache is not counted as used.
+pub fn parseProcMeminfo(raw: []const u8) SystemRamMib {
+    var total_kib: ?u64 = null;
+    var avail_kib: ?u64 = null;
+    var free_kib: ?u64 = null;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "MemTotal:")) {
+            total_kib = parseMeminfoKib(line["MemTotal:".len..]);
+        } else if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+            avail_kib = parseMeminfoKib(line["MemAvailable:".len..]);
+        } else if (std.mem.startsWith(u8, line, "MemFree:")) {
+            free_kib = parseMeminfoKib(line["MemFree:".len..]);
+        }
+        if (total_kib != null and avail_kib != null) break;
+    }
+    const tot = total_kib orelse return .{};
+    const av = avail_kib orelse free_kib orelse 0;
+    return .{
+        .total_mib = tot >> 10,
+        .used_mib = (tot -| av) >> 10,
+    };
+}
+
+fn parseMeminfoKib(rest: []const u8) ?u64 {
+    const trimmed = std.mem.trimStart(u8, rest, " \t");
+    var end: usize = 0;
+    while (end < trimmed.len and trimmed[end] >= '0' and trimmed[end] <= '9') : (end += 1) {}
+    if (end == 0) return null;
+    return std.fmt.parseInt(u64, trimmed[0..end], 10) catch null;
+}
+
+fn readSystemRamMib(io: std.Io) SystemRamMib {
+    if (comptime builtin.os.tag != .linux) return .{};
+    const file = std.Io.Dir.openFileAbsolute(io, "/proc/meminfo", .{}) catch return .{};
+    defer file.close(io);
+    var buf: [2048]u8 = undefined;
+    var reader = file.readerStreaming(io, &.{});
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        var slices = [_][]u8{buf[filled..]};
+        const n = reader.interface.readVec(&slices) catch break;
+        if (n == 0) break;
+        filled += n;
+    }
+    return parseProcMeminfo(buf[0..filled]);
+}
+
+/// Handles `GET /health` with VRAM, Host RAM, elastic MoE, KV, and `VramArbiter` auxiliary status.
 pub fn handleHealth(
     gpa: Allocator,
+    io: std.Io,
     backend: anytype,
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     const active_model = backend.modelName();
     const t = backend.telemetry();
+    const ram = readSystemRamMib(io);
     var sfa = transport.StackFallback(2048).init(gpa);
     const a = sfa.allocator();
     var out: std.ArrayList(u8) = .empty;
@@ -95,22 +153,27 @@ pub fn handleHealth(
         a,
         ",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
             "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
+            "\"ram_used_mib\":{d},\"ram_total_mib\":{d}," ++
             "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
             "\"kv_used_tokens\":{d},\"kv_total_tokens\":{d}," ++
+            "\"kv_vram_mib\":{d},\"kv_host_mib\":{d}," ++
             "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2},\"aggregate_prefill_tps\":{d:.1}," ++
-            "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d}," ++
-            "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{}," ++
-            "\"aux\":{{\"vision\":\"{s}\",\"stt\":\"{s}\",\"tts\":\"{s}\",\"image_gen\":\"{s}\",\"audio_decide\":\"{s}\",\"vram_mib\":{d},\"pinned_mib\":{d}}}}}\n",
+            "\"elastic_enabled\":{},\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"moe_vram_mib\":{d},\"moe_host_mib\":{d}," ++
+            "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\",\"vision\":{},",
         .{
             t.max_ctx,
             t.prefill_rows,
             t.vram_used_mib,
             t.vram_total_mib,
+            ram.used_mib,
+            ram.total_mib,
             t.active_slots,
             t.max_slots,
             t.queued_requests,
             t.kv_used_tokens,
             t.kv_total_tokens,
+            t.kv_vram_mib,
+            t.kv_host_mib,
             t.shared_prefix_pages,
             t.aggregate_decode_tps,
             t.aggregate_prefill_tps,
@@ -118,15 +181,29 @@ pub fn handleHealth(
             t.auto_vram,
             t.vram_ceiling_mib,
             t.moe_vram_mib,
+            t.moe_host_mib,
             t.moe_resident_pct,
             t.moe_hit_rate,
             t.moe_policy.asStr(),
             t.vision_enabled,
+        },
+    );
+    try out.print(
+        a,
+        "\"aux\":{{\"vision\":\"{s}\",\"stt\":\"{s}\",\"tts\":\"{s}\",\"image_gen\":\"{s}\",\"audio_decide\":\"{s}\"," ++
+            "\"vision_vram_mib\":{d},\"stt_vram_mib\":{d},\"tts_vram_mib\":{d},\"img_vram_mib\":{d},\"jev_vram_mib\":{d}," ++
+            "\"vram_mib\":{d},\"pinned_mib\":{d}}}}}\n",
+        .{
             t.aux.vision.state.asStr(),
             t.aux.stt.state.asStr(),
             t.aux.tts.state.asStr(),
             t.aux.image_gen.state.asStr(),
             t.aux.audio_decide.state.asStr(),
+            t.aux.vision.vram_bytes >> 20,
+            t.aux.stt.vram_bytes >> 20,
+            t.aux.tts.vram_bytes >> 20,
+            t.aux.image_gen.vram_bytes >> 20,
+            t.aux.audio_decide.vram_bytes >> 20,
             t.aux.total_aux_vram_mib,
             t.aux.total_aux_pinned_mib,
         },
@@ -874,4 +951,20 @@ test "renderVramStatusJson produces valid JSON covering all 9 atomic resources (
     try std.testing.expectEqual(vram_arbiter.ResourceId.count, resources.len);
     try std.testing.expectEqualStrings("llm.moe", resources[0].object.get("id").?.string);
     try std.testing.expectEqualStrings("pinned", resources[@backingInt(vram_arbiter.ResourceId.audio_tts)].object.get("mode").?.string);
+}
+
+test "parseProcMeminfo extracts total and used MiB from Linux /proc/meminfo" {
+    const sample =
+        \\MemTotal:       65536000 kB
+        \\MemFree:        10485760 kB
+        \\MemAvailable:   32768000 kB
+        \\Buffers:          512000 kB
+    ;
+    const ram = parseProcMeminfo(sample);
+    try std.testing.expectEqual(@as(u64, 64_000), ram.total_mib);
+    try std.testing.expectEqual(@as(u64, 32_000), ram.used_mib);
+
+    const empty = parseProcMeminfo("invalid\n");
+    try std.testing.expectEqual(@as(u64, 0), empty.total_mib);
+    try std.testing.expectEqual(@as(u64, 0), empty.used_mib);
 }

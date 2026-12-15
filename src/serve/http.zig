@@ -428,7 +428,7 @@ fn dispatchRequest(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
-        try control_http.handleHealth(gpa, backend, req);
+        try control_http.handleHealth(gpa, io, backend, req);
         return;
     }
 

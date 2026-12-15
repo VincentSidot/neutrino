@@ -201,7 +201,18 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   ConvRot/SwiGLU/Residual cut Ideogram 4.6 DiT `7,970 -> 7,482 ms` (`8.63 s`
   cold / `8.02 s` TE-hit) & Qwen-Image-2.1 warm `3.37 -> 3.22 s` (`441 ms/step`,
   FA128 `95.6 TOPS`; 80 KiB dyn-SMEM FA256 rejected at `+267 ms` due to
-  `2 -> 1 CTA/SM` occupancy drop); open: `#95` TaylorSeer / `#96` DiCache.
+  `2 -> 1 CTA/SM` occupancy drop), and `#95` closed (opt-in training-free
+  TaylorSeer velocity forecasting in `src/image_gen/taylorseer.zig`, `0 MiB`
+  extra VRAM, `< 0.3 ms` CPU, wired into `Ideogram46Dit`, `QwenImage21Dit`,
+  `pipeline.zig`, and `/v1/images/{generations,edits}`; 3090 `1024×1024`
+  Ideogram 4.6 12-step `balanced` `8/12` steps **`5,279–5,284 ms`** = **`1.43×`**
+  cold / `1.50×` compute at `SSIM 0.943–0.950` / `PSNR 28.1–28.9 dB` vs
+  `0.9597` exact-vs-exact baseline, `fast` `7/12` steps **`4,760 ms`** =
+  **`1.59×`** cold / `1.71×` compute at `SSIM 0.929`, `9/12` steps `SSIM 0.985`
+  / `PSNR 36.16 dB`; Qwen-Image-2.1 Turbo 6-step `4/6` steps **`1,813 ms`**
+  warm DiT = **`1.50×`** at `lat_cos 0.99688`, `5/6` steps `2,260 ms` =
+  `1.20×` at `lat_cos 0.99818`; output velocity beat block-residual on
+  Rectified Flow, `0.00 MiB` leak); open: `#96` DiCache.
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#89` (`cuda/transfer.zig`,
   `scheduler.zig`/`http.zig` split), `#92` (hot-path DS: `sampler` SIMD+min-heap
   `11.1×` / `1.65×` live `top_k=0` decode, BPE `u64` `3.29×`/`14.9 M tok/s`,

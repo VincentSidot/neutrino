@@ -35,6 +35,8 @@ pub const qwen3vl = @import("qwen3vl.zig");
 pub const Qwen3VlEncoder = qwen3vl.Qwen3VlEncoder;
 /// Minimal pure-Zig PNG encoder (`RGB` and `RGBA`, zero external dependencies).
 pub const png = @import("png.zig");
+/// Training-free TaylorSeer feature forecasting for Flow-Matching DiTs (`#95`).
+pub const taylorseer = @import("taylorseer.zig");
 /// High-level ephemeral T2I + multi-ref Edit pipelines (`QwenImage21Pipeline`, `Ideogram46Pipeline`, `AutoPipeline`).
 pub const pipeline = @import("pipeline.zig");
 /// See `pipeline.ImageGenBackend`.
@@ -629,6 +631,7 @@ test "convrot256 is exact self-inverse orthogonal and spreads outliers" {
 
 test {
     _ = png;
+    _ = taylorseer;
     _ = qwen_image21;
     _ = pipeline;
 }

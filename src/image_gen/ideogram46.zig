@@ -15,6 +15,7 @@ const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
+const taylorseer = @import("taylorseer.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -112,6 +113,8 @@ pub const SampleOptions = struct {
     mu: f64 = 1.25,
     std_dev: f64 = 2.25,
     alpha: f64 = 0.25,
+    /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
+    taylorseer: taylorseer.Config = .disabled,
 };
 
 /// Convert Flux.2 VAE latent (`[128, h_lat, w_lat]`) -> Ideogram 4.6 DiT latent space in-place.
@@ -406,14 +409,23 @@ pub const Ideogram46Dit = struct {
         defer gpa.free(img_tokens);
         const out_tokens = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * in_channels);
         defer gpa.free(out_tokens);
+        var fc = try taylorseer.Forecaster.init(gpa, out_tokens.len, opts.taylorseer);
+        defer fc.deinit(gpa);
 
         for (0..opts.steps) |step| {
+            const step_u32: u32 = @intCast(step);
             const sigma = sigmas[step];
             const sigma_next = sigmas[step + 1];
             const dt = sigma_next - sigma;
+            const u = fc.coordFor(step_u32, sigma);
 
-            imgToTokens(x, h_lat, w_lat, img_tokens);
-            try run.forwardStep(self, &sess, img_tokens, sigma, out_tokens, stream);
+            if (fc.shouldComputeFull(step_u32, opts.steps)) {
+                imgToTokens(x, h_lat, w_lat, img_tokens);
+                try run.forwardStep(self, &sess, img_tokens, sigma, out_tokens, stream);
+                fc.recordFull(u, out_tokens);
+            } else {
+                fc.forecast(u, out_tokens);
+            }
             // Model output is `-tokens_to_img(out_tokens)`; Euler update: x += v * dt.
             applyNegTokensEuler(out_tokens, h_lat, w_lat, dt, x);
         }

@@ -1,7 +1,7 @@
 ---
 id: 95
 title: Research [arXiv:2503.06923] TaylorSeer: Taylor-series feature forecasting for Ideogram 4.6 & Qwen-Image-2.1 DiT
-status: OPEN
+status: CLOSED
 priority: medium
 area: runtime
 target: lot15-image-gen-perf
@@ -29,6 +29,7 @@ Instead of naively reusing cached DiT layer outputs across denoising steps (whic
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented opt-in training-free TaylorSeer DiT output forecasting (src/image_gen/taylorseer.zig: Newton divided-difference order 0/1/2 on step/sigma axes, configurable stride/warmup/tail/damping, <0.3 ms CPU, 0 MiB extra GPU VRAM, disabled by default for bit-exact parity) across Ideogram46Dit, QwenImage21Dit, pipeline.zig, and /v1/images/{generations,edits}. Measured on RTX 3090 (51 C): Ideogram 4.6 1024x1024 12-step DiT balanced (o1_s2_w4_t1, 8/12 steps) = 5,279-5,284 ms vs 7,515-7,575 ms (1.42-1.43x cold / 1.50x compute, lat_cos 0.964-0.968, PSNR 28.1-28.9 dB, SSIM 0.943-0.950 vs 0.9597 exact-vs-exact fa_k_mean_256 atomicAdd baseline); fast (o0_s3_w4_t1, 7/12 steps) = 4,760 ms (1.59x cold / 1.71x compute, SSIM 0.9292); hq (9/12 steps) = 5,839 ms (1.29x, SSIM 0.9847, PSNR 36.16 dB). Output velocity beat block-residual h_out-h_in (1.43x SSIM 0.950 vs 1.35x SSIM 0.928) on Rectified Flow. Qwen-Image-2.1 Turbo 6-step: 4/6 steps = 1,813 ms warm DiT (1.50x vs 2,712 ms, lat_cos 0.99688); 5/6 steps = 2,260 ms (1.20x, lat_cos 0.99818). 0.00 MiB VRAM leak, 0 Qwen4 PTX diff.
 
 ## Attachments
 

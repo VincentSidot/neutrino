@@ -277,6 +277,36 @@ fn testIdeogram46Dit(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.K
     });
     if (cos_t2i < 0.995 or cos_edit < 0.995) return error.DitParityFailed;
     if (vram_after - vram_before > 4.0) return error.VramLeak;
+
+    // 4d. #95 TaylorSeer opt-in forecasting verification (calibrated `balanced` preset vs exact 12-step reference).
+    const ts0 = std.Io.Timestamp.now(io, .awake);
+    const ts_lat = try dit.sample(gpa, io, fns, noise, 64, 64, cond_ref, n_tokens, &.{}, .{
+        .steps = 12,
+        .taylorseer = image_gen.taylorseer.Config.balanced,
+    }, null);
+    defer gpa.free(ts_lat);
+    const ts1 = std.Io.Timestamp.now(io, .awake);
+    const ts_dit_ms = @as(f64, @floatFromInt(ts0.durationTo(ts1).nanoseconds)) / 1e6;
+
+    image_gen.ideogram46.processLatentOut(ts_lat, 64, 64);
+    const lat_cos = cosineSim(ts_lat, lat);
+
+    const ts_rgb = try vae.decode(gpa, io, fns, ts_lat, 64, 64, null);
+    defer gpa.free(ts_rgb);
+    const ts_psnr = psnr01(ts_rgb, rgb);
+    const ts_ssim = ssim01Rgb(ts_rgb, rgb, 1024, 1024);
+    const ts_speedup = dit_ms / ts_dit_ms;
+    const vram_final = try vramUsedMib();
+    std.debug.print("[TaylorSeer balanced] DiT={d:.1} ms ({d:.2}x) | lat_cos={d:.5} | PSNR={d:.2} dB | SSIM={d:.4} | vram_delta={d:.2} MiB\n", .{
+        ts_dit_ms,
+        ts_speedup,
+        lat_cos,
+        ts_psnr,
+        ts_ssim,
+        vram_final - vram_before,
+    });
+    if (ts_speedup < 1.35 or lat_cos < 0.93 or ts_ssim < 0.89 or ts_psnr < 24.0) return error.TaylorSeerRegression;
+    if (vram_final - vram_before > 4.0) return error.VramLeak;
 }
 
 fn fillGaussian(out: []f32, seed: u64) void {
@@ -332,6 +362,60 @@ fn psnr01(a: []const f32, b: []const f32) f64 {
     mse /= @as(f64, @floatFromInt(a.len));
     if (mse <= 1e-12) return 99.0;
     return -10.0 * std.math.log10(mse);
+}
+
+fn ssim01Rgb(a: []const f32, b: []const f32, width: usize, height: usize) f64 {
+    // Standard Wang et al. (2004) 8x8 windowed SSIM averaged over 3 RGB channels on [0, 1].
+    const c1: f64 = 0.01 * 0.01;
+    const c2: f64 = 0.03 * 0.03;
+    const win: usize = 8;
+    const bx_n = width / win;
+    const by_n = height / win;
+    var sum_ssim: f64 = 0;
+    var count: usize = 0;
+    for (0..by_n) |by| {
+        for (0..bx_n) |bx| {
+            for (0..3) |ch| {
+                var mu_a: f64 = 0;
+                var mu_b: f64 = 0;
+                for (0..win) |dy| {
+                    const y = by * win + dy;
+                    for (0..win) |dx| {
+                        const x = bx * win + dx;
+                        const idx = (y * width + x) * 3 + ch;
+                        mu_a += a[idx];
+                        mu_b += b[idx];
+                    }
+                }
+                const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(win * win));
+                mu_a *= inv_n;
+                mu_b *= inv_n;
+                var var_a: f64 = 0;
+                var var_b: f64 = 0;
+                var cov: f64 = 0;
+                for (0..win) |dy| {
+                    const y = by * win + dy;
+                    for (0..win) |dx| {
+                        const x = bx * win + dx;
+                        const idx = (y * width + x) * 3 + ch;
+                        const da = @as(f64, a[idx]) - mu_a;
+                        const db = @as(f64, b[idx]) - mu_b;
+                        var_a += da * da;
+                        var_b += db * db;
+                        cov += da * db;
+                    }
+                }
+                var_a *= inv_n;
+                var_b *= inv_n;
+                cov *= inv_n;
+                const num = (2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2);
+                const den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2);
+                sum_ssim += num / den;
+                count += 1;
+            }
+        }
+    }
+    return sum_ssim / @as(f64, @floatFromInt(count));
 }
 
 fn vramUsedMib() !f64 {

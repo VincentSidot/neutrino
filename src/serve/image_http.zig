@@ -44,6 +44,7 @@ const ParsedImageRequest = struct {
     seed: ?u64 = null,
     rgba: bool = false,
     response_format: ResponseFormat = .b64_json,
+    taylorseer: image_gen.taylorseer.Config = .disabled,
 };
 
 /// Dispatches `/v1/images/*` requests cleanly without bloating `src/serve/http.zig`.
@@ -147,6 +148,7 @@ fn handleImageRequest(
         .seed = params.seed,
         .rgba = params.rgba,
         .ref_images = ref_slices.items,
+        .taylorseer = params.taylorseer,
     }) catch |err| {
         const status: std.http.Status = switch (err) {
             error.InvalidDimensions, error.InvalidPrompt, error.InvalidImage, error.UnsupportedFormat => .bad_request,
@@ -234,6 +236,35 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
     if (obj.get("rgba")) |rv| {
         if (rv == .bool) out.rgba = rv.bool;
     }
+    if (obj.get("taylorseer")) |tsv| {
+        switch (tsv) {
+            .bool => |b| {
+                if (b) out.taylorseer = image_gen.taylorseer.Config.balanced;
+            },
+            .string => |s| {
+                if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "none")) {
+                    out.taylorseer = .disabled;
+                } else if (std.mem.eql(u8, s, "balanced")) {
+                    out.taylorseer = image_gen.taylorseer.Config.balanced;
+                } else if (std.mem.eql(u8, s, "fast")) {
+                    out.taylorseer = image_gen.taylorseer.Config.fast;
+                } else {
+                    return error.InvalidRequest;
+                }
+            },
+            else => return error.InvalidRequest,
+        }
+    }
+    if (obj.get("taylorseer_order")) |tov| {
+        if (tov != .integer or tov.integer < 0 or tov.integer > 2) return error.InvalidRequest;
+        out.taylorseer.enabled = true;
+        out.taylorseer.order = @intCast(tov.integer);
+    }
+    if (obj.get("taylorseer_stride")) |tsdv| {
+        if (tsdv != .integer or tsdv.integer < 1 or tsdv.integer > 6) return error.InvalidRequest;
+        out.taylorseer.stride = @intCast(tsdv.integer);
+        if (tsdv.integer > 1) out.taylorseer.enabled = true;
+    }
     if (obj.get("response_format")) |rfv| {
         if (rfv != .string) return error.InvalidRequest;
         if (std.mem.eql(u8, rfv.string, "b64_json")) {
@@ -287,6 +318,22 @@ test "parseImageRequest validates OpenAI fields, size, and defaults" {
     var bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"size\":\"100x100\"}", .{});
     defer bad.deinit();
     try std.testing.expectError(error.InvalidRequest, parseImageRequest(bad.value));
+
+    var ts_ok = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"hi\",\"taylorseer\":\"fast\",\"taylorseer_order\":2,\"taylorseer_stride\":3}",
+        .{},
+    );
+    defer ts_ok.deinit();
+    const r_ts = try parseImageRequest(ts_ok.value);
+    try std.testing.expect(r_ts.taylorseer.enabled);
+    try std.testing.expectEqual(@as(u8, 2), r_ts.taylorseer.order);
+    try std.testing.expectEqual(@as(u32, 3), r_ts.taylorseer.stride);
+
+    var ts_bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"taylorseer_order\":5}", .{});
+    defer ts_bad.deinit();
+    try std.testing.expectError(error.InvalidRequest, parseImageRequest(ts_bad.value));
 }
 
 test "decodeBase64OrDataUri strips data URI prefix and decodes bytes" {

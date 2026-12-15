@@ -17,6 +17,7 @@ const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
+const taylorseer = @import("taylorseer.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -60,6 +61,8 @@ pub const SampleConfig = struct {
     shift: f32 = 0.69,
     guidance_scale: f32 = 1.0,
     use_prefix_cache: bool = true,
+    /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
+    taylorseer: taylorseer.Config = .disabled,
 };
 
 const LinearI8Offsets = struct {
@@ -313,31 +316,49 @@ pub const QwenImage21Dit = struct {
             errdefer gpa.free(x);
             @memcpy(x, init_noise_nhwc);
 
+            var fc = try taylorseer.Forecaster.init(gpa, n_lat, cfg.taylorseer);
+            defer fc.deinit(gpa);
+            const v_forecast: []f32 = if (cfg.taylorseer.enabled and cfg.taylorseer.stride > 1)
+                try gpa.alloc(f32, n_lat)
+            else
+                &.{};
+            defer if (v_forecast.len > 0) gpa.free(v_forecast);
+
             const target_rope = scratch.rope_cs + @as(u64, plan.prefix_len) * 128 * @sizeOf(f32);
             for (0..cfg.steps) |step| {
+                const step_u32: u32 = @intCast(step);
                 const sigma = sigmas[step];
                 const sigma_next = sigmas[step + 1];
                 const dt = sigma_next - sigma;
+                const u = fc.coordFor(step_u32, sigma);
 
-                try self.computeModulation(&scratch, sigma, stream);
-                const v_pred = if (use_cache) blk: {
-                    try self.assembleTargetTokens(&scratch, x, img_len, stream);
-                    for (0..num_layers) |li| {
-                        try self.runBlockCachedTarget(&scratch, li, plan.prefix_len, plan.img_len, target_rope, stream);
-                    }
-                    break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
-                } else blk: {
-                    try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
-                    for (0..num_layers) |li| {
-                        try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
-                    }
-                    const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
-                    break :blk try self.finishHead(gpa, &scratch, target_x, img_len, stream);
-                };
-                defer gpa.free(v_pred);
+                if (fc.shouldComputeFull(step_u32, cfg.steps)) {
+                    try self.computeModulation(&scratch, sigma, stream);
+                    const v_pred = if (use_cache) blk: {
+                        try self.assembleTargetTokens(&scratch, x, img_len, stream);
+                        for (0..num_layers) |li| {
+                            try self.runBlockCachedTarget(&scratch, li, plan.prefix_len, plan.img_len, target_rope, stream);
+                        }
+                        break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
+                    } else blk: {
+                        try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
+                        for (0..num_layers) |li| {
+                            try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
+                        }
+                        const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
+                        break :blk try self.finishHead(gpa, &scratch, target_x, img_len, stream);
+                    };
+                    defer gpa.free(v_pred);
 
-                for (x, v_pred) |*xv, vp| {
-                    xv.* += dt * vp;
+                    fc.recordFull(u, v_pred);
+                    for (x, v_pred) |*xv, vp| {
+                        xv.* += dt * vp;
+                    }
+                } else {
+                    fc.forecast(u, v_forecast);
+                    for (x, v_forecast) |*xv, vp| {
+                        xv.* += dt * vp;
+                    }
                 }
             }
             return x;

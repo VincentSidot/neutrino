@@ -199,6 +199,27 @@ test "Lot 4: Qwen3-VL 8B parity + full ephemeral 1024x1024 Qwen-Image-2.1 Turbo 
             std.debug.print("[image_gen] ABLATION DiT-ONLY (comfy_cond -> neutrino DiT 6-step): cos={d:.6} mae={e:.3}\n", .{ m_dit_only.cos, m_dit_only.mae });
         } else |err| if (err != error.FileNotFound) return err;
 
+        // #95 TaylorSeer opt-in forecasting verification on 6-step Qwen-Image-2.1 Turbo (`4/6` full steps = `1.50x`).
+        const qts0 = std.Io.Timestamp.now(io, .awake);
+        const qts_lat = try sess.sample(gpa, noise, h_lat, w_lat, cond.hidden, cond.n_tokens, &.{}, &.{}, .{
+            .steps = 6,
+            .shift = 0.69,
+            .use_prefix_cache = true,
+            .taylorseer = .{ .enabled = true, .order = 0, .stride = 2, .warmup_steps = 2, .exact_tail_steps = 1, .coord = .step },
+        }, null);
+        defer gpa.free(qts_lat);
+        const qts1 = std.Io.Timestamp.now(io, .awake);
+        const qts_ms = @as(f64, @floatFromInt(qts0.durationTo(qts1).nanoseconds)) / 1e6;
+        const qm = cosine(qts_lat, out_cold);
+        std.debug.print("[Qwen2.1 TaylorSeer 4/6] DiT_warm={d:.1} ms ({d:.2}x vs {d:.1} ms) | lat_cos={d:.5} mae={e:.3}\n", .{
+            qts_ms,
+            dit_sample_warm_ms / qts_ms,
+            dit_sample_warm_ms,
+            qm.cos,
+            qm.mae,
+        });
+        try testing.expect(qm.cos > 0.994);
+
         break :blk out_cold;
     };
     defer gpa.free(lat_norm);

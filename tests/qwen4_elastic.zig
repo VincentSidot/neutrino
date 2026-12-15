@@ -139,3 +139,155 @@ test "qwen4 elastic MoE VRAM shrink/grow is <100ms, frees real VRAM, and is 100%
         .{ gr100.elapsed_ms, used_back_mib, gr100.allocated_slabs, run_back.decode_tps },
     );
 }
+
+fn applyCaseConfig(
+    sched: *serve.scheduler.ContinuousScheduler,
+    cfg: serve.elastic_moe.CaseConfig,
+) !void {
+    if (sched.elastic_pool) |*ep| {
+        const moe_probs_dev = sched.main_gpu.registerPtr("moe_probs", 0);
+        try ep.setCaseConfig(cfg, moe_probs_dev, sched.main_gpu.stream);
+        ep.resetCaseStats();
+        try sched.main_gpu.wait();
+    } else {
+        return error.ElasticVramNotEnabled;
+    }
+}
+
+fn countMatchingTokens(ref: []const u32, cand: []const u32) usize {
+    const n = @min(ref.len, cand.len);
+    var exact: usize = 0;
+    for (0..n) |i| {
+        if (ref[i] == cand[i]) exact += 1;
+    }
+    return exact;
+}
+
+test "qwen4 CASE contribution-aware expert skipping: 100% VRAM budgets and 50% VRAM cold-PCIe" {
+    if (comptime !serve.elastic_moe.enabled or main_model.limits.max_slots < 2) {
+        std.debug.print("\nSkipping qwen4 CASE test: build with -Delastic-vram=true -Dmax-slots=8 -Dmax-rows=4\n", .{});
+        return error.SkipZigTest;
+    }
+    const gpa = testing.allocator;
+
+    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", "long1" });
+    defer gpa.free(dump_path);
+    var dump = validate.Dump.open(gpa, io, .cwd(), dump_path) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => |other| return other,
+    };
+    defer dump.deinit();
+
+    const prompt = try gpa.alloc(u32, 64);
+    defer gpa.free(prompt);
+    for (0..64) |i| prompt[i] = @intCast(dump.manifest.tokens[i]);
+
+    var sched = serve.scheduler.ContinuousScheduler.init(gpa, io, .{
+        .model_path = options.model_path,
+        .ple_mode = .mmap,
+        .vram_limit = vram_limit,
+        .enable_mtp = false,
+        .radix_checkpoint_bytes = 256 << 20,
+        .elastic_policy = .auto,
+    }, main_images, null, prefill_images) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => |other| return other,
+    };
+    defer sched.deinit();
+
+    // 1. 100% VRAM baseline (CASE disabled).
+    try applyCaseConfig(&sched, .{});
+    const ref = try runGreedyBench(&sched, gpa, prompt, 32);
+    defer gpa.free(ref.tokens);
+    std.debug.print(
+        "\n[CASE 100% VRAM baseline] decode={d:.1} tok/s (32-tok reference)\n",
+        .{ref.decode_tps},
+    );
+
+    // 2. 100% VRAM general CASE budgets (~10%, ~25%, ~40% skip targets).
+    const CaseBudget = struct { label: []const u8, cfg: serve.elastic_moe.CaseConfig };
+    for ([_]CaseBudget{
+        .{ .label = "100% always ~10%", .cfg = serve.elastic_moe.CaseConfig.budget_10pct },
+        .{ .label = "100% always ~25%", .cfg = serve.elastic_moe.CaseConfig.budget_25pct },
+        .{ .label = "100% always ~40%", .cfg = serve.elastic_moe.CaseConfig.budget_40pct },
+    }) |b| {
+        try applyCaseConfig(&sched, b.cfg);
+        const run = try runGreedyBench(&sched, gpa, prompt, 32);
+        defer gpa.free(run.tokens);
+        // Sample the last decode step's `moe_log` to confirm GPU-side skipping without perturbing timing.
+        try sched.main_gpu.readMoeLog(sched.moe_log_buf);
+        const cs = if (sched.elastic_pool) |*ep| blk: {
+            ep.observeCaseMoeLog(sched.moe_log_buf, main_model.limits.max_rows, 1);
+            break :blk ep.caseStats();
+        } else serve.elastic_moe.CaseStats{};
+        const match = countMatchingTokens(ref.tokens, run.tokens);
+        std.debug.print(
+            "[CASE {s}] tau={d:.3}, min_kept={d}, last_step_skip={d:.1}%, match={d}/32, decode={d:.1} tok/s ({d:.2}x)\n",
+            .{ b.label, b.cfg.min_contrib_ratio, b.cfg.min_kept, cs.skipRate() * 100.0, match, run.decode_tps, run.decode_tps / ref.decode_tps },
+        );
+    }
+
+    // 3. 50% Elastic VRAM (`8,320 MiB`, -8 GiB): baseline vs cold_pcie_only (uncalibrated & L2-calibrated).
+    try applyCaseConfig(&sched, .{});
+    _ = try sched.setVramBudget(8_320, .auto, false);
+    const base50 = try runGreedyBench(&sched, gpa, prompt, 32);
+    defer gpa.free(base50.tokens);
+    try testing.expectEqualSlices(u32, ref.tokens, base50.tokens);
+    const st_base50 = sched.elasticStats().?;
+    std.debug.print(
+        "[CASE  50% VRAM baseline] hit={d:.2}%, decode={d:.1} tok/s, 32/32 BIT-EXACT\n",
+        .{ st_base50.hit_rate * 100.0, base50.decode_tps },
+    );
+
+    const cold_cfg = serve.elastic_moe.CaseConfig.cold_pcie_default;
+    try applyCaseConfig(&sched, cold_cfg);
+    const cold50 = try runGreedyBench(&sched, gpa, prompt, 32);
+    defer gpa.free(cold50.tokens);
+    const st_cold50 = sched.elasticStats().?;
+    const cs_cold50 = sched.elastic_pool.?.caseStats();
+    try testing.expectEqual(@as(u64, 0), cs_cold50.hot_skipped);
+    std.debug.print(
+        "[CASE  50% cold_pcie    ] tau={d:.3}, min_kept={d}, hit={d:.2}%, cold_skipped={d} ({d:.2}%), hot_skipped={d}, match={d}/32, decode={d:.1} tok/s ({d:.2}x vs 50% base)\n",
+        .{
+            cold_cfg.min_contrib_ratio,
+            cold_cfg.min_kept,
+            st_cold50.hit_rate * 100.0,
+            cs_cold50.cold_skipped,
+            cs_cold50.skipRate() * 100.0,
+            cs_cold50.hot_skipped,
+            countMatchingTokens(ref.tokens, cold50.tokens),
+            cold50.decode_tps,
+            cold50.decode_tps / base50.decode_tps,
+        },
+    );
+
+    var cold_scaled = cold_cfg;
+    cold_scaled.use_weight_scales = true;
+    try applyCaseConfig(&sched, cold_scaled);
+    const scaled50 = try runGreedyBench(&sched, gpa, prompt, 32);
+    defer gpa.free(scaled50.tokens);
+    const st_scaled50 = sched.elasticStats().?;
+    const cs_scaled50 = sched.elastic_pool.?.caseStats();
+    try testing.expectEqual(@as(u64, 0), cs_scaled50.hot_skipped);
+    std.debug.print(
+        "[CASE  50% cold+L2scale ] tau={d:.3}, min_kept={d}, hit={d:.2}%, cold_skipped={d} ({d:.2}%), hot_skipped={d}, match={d}/32, decode={d:.1} tok/s ({d:.2}x vs 50% base)\n",
+        .{
+            cold_scaled.min_contrib_ratio,
+            cold_scaled.min_kept,
+            st_scaled50.hit_rate * 100.0,
+            cs_scaled50.cold_skipped,
+            cs_scaled50.skipRate() * 100.0,
+            cs_scaled50.hot_skipped,
+            countMatchingTokens(ref.tokens, scaled50.tokens),
+            scaled50.decode_tps,
+            scaled50.decode_tps / base50.decode_tps,
+        },
+    );
+
+    // 4. Disable CASE and verify 100% bit-exact restoration.
+    try applyCaseConfig(&sched, .{});
+    const restored = try runGreedyBench(&sched, gpa, prompt, 32);
+    defer gpa.free(restored.tokens);
+    try testing.expectEqualSlices(u32, ref.tokens, restored.tokens);
+    std.debug.print("[CASE  disabled restore ] 32/32 BIT-EXACT\n", .{});
+}

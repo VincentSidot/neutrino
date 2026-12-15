@@ -195,6 +195,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             var vals = [8]f32{ v0, v1, v2, v3, v4, v5, v6, v7 };
                             var picked_logit: f32 = 0;
                             var top0_logit: f32 = 0;
+                            var picked_exp: if (cfg.elastic_vram) u32 else void = if (cfg.elastic_vram) 0 else @as(void, {});
 
                             inline for (0..dims.top_k) |pick| {
                                 var best_val = vals[0];
@@ -228,9 +229,13 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 if (comptime pick == 0) top0_logit = best_val;
                                 if (lane == pick) {
                                     picked_logit = best_val;
-                                    b.regInts("moe_topk", token)[pick] = best_idx;
-                                    logMoePick(b, token, pick, best_idx);
-                                    if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + pick] = best_idx;
+                                    if (comptime cfg.elastic_vram) {
+                                        picked_exp = best_idx;
+                                    } else {
+                                        b.regInts("moe_topk", token)[pick] = best_idx;
+                                        logMoePick(b, token, pick, best_idx);
+                                        if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + pick] = best_idx;
+                                    }
                                 }
                                 inline for (0..8) |slot| {
                                     if (base + @as(u32, @intCast(slot)) == best_idx) vals[slot] = -std.math.floatMax(f32);
@@ -249,8 +254,131 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 );
                                 sum_exp += @as(f32, @bitCast(v_bits));
                             }
-                            if (lane < dims.top_k) {
-                                b.reg("moe_weights", token)[lane] = exp_val * (1.0 / sum_exp);
+                            if (comptime !cfg.elastic_vram) {
+                                if (lane < dims.top_k) {
+                                    b.reg("moe_weights", token)[lane] = exp_val * (1.0 / sum_exp);
+                                }
+                            } else {
+                                const raw_w = exp_val * (1.0 / sum_exp);
+                                const case_ctrl = b.regInts("moe_probs", 0);
+                                const case_hdr = case_ctrl[0];
+                                // Opt-in CASE (#94): active only when `moe_probs[0]` carries magic `0xCA5E_xxxx`
+                                // and non-zero mode (1 = cold_pcie_only, 2 = always). Default zero = exact baseline.
+                                if ((case_hdr & 0xffff_0000) == 0xca5e_0000 and (case_hdr & 0x3) != 0) {
+                                    const case_mode = case_hdr & 0x3;
+                                    const renorm = (case_hdr & 4) != 0;
+                                    const min_kept_raw = (case_hdr >> 4) & 0xf;
+                                    const min_kept: u32 = @max(@as(u32, 1), @as(u32, @min(min_kept_raw, dims.top_k)));
+                                    const use_scales = (case_hdr & 0x100) != 0;
+                                    const tau: f32 = @bitCast(case_ctrl[1]);
+
+                                    var is_cold = false;
+                                    if (case_mode == 2) {
+                                        is_cold = (lane < dims.top_k);
+                                    } else if (lane < dims.top_k) {
+                                        const host_base = @as(u64, case_ctrl[2]) | (@as(u64, case_ctrl[3]) << 32);
+                                        const host_end = @as(u64, case_ctrl[4]) | (@as(u64, case_ctrl[5]) << 32);
+                                        const gate_base = b.tensor("ffn_gate_exps");
+                                        const g_space = comptime @typeInfo(@TypeOf(gate_base)).pointer.attrs.@"addrspace" orelse .generic;
+                                        const gate_tbl: [*]addrspace(g_space) const u64 = @ptrCast(@alignCast(gate_base));
+                                        const exp_ptr = gate_tbl[picked_exp];
+                                        is_cold = (exp_ptr >= host_base) and (exp_ptr < host_end);
+                                    }
+
+                                    var scale_i: f32 = 1.0;
+                                    if (use_scales and lane < dims.top_k) {
+                                        const scales_addr = @as(u64, case_ctrl[6]) | (@as(u64, case_ctrl[7]) << 32);
+                                        const lyr = b.layer();
+                                        if (scales_addr != 0 and lyr < 40) {
+                                            const s_ptr: [*]addrspace(.global) const f32 = @ptrFromInt(scales_addr);
+                                            scale_i = s_ptr[@as(u64, lyr) * dims.n_expert + picked_exp];
+                                        }
+                                    }
+
+                                    const contrib: f32 = if (lane < dims.top_k) raw_w * scale_i else 0.0;
+                                    const contrib_bits: u32 = @bitCast(contrib);
+                                    var total_contrib: f32 = 0.0;
+                                    inline for (0..dims.top_k) |lane_i| {
+                                        const src_lane: u32 = @intCast(lane_i);
+                                        const c_bits = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[lane], 0x1f, 0xffffffff;"
+                                            : [out] "=r" (-> u32),
+                                            : [in] "r" (contrib_bits),
+                                              [lane] "r" (src_lane),
+                                        );
+                                        total_contrib += @as(f32, @bitCast(c_bits));
+                                    }
+                                    const ratio: f32 = if (total_contrib > 0.0) contrib / total_contrib else 0.0;
+                                    const is_cand: bool = (lane < dims.top_k) and is_cold and (ratio < tau);
+                                    const is_mand: bool = (lane < dims.top_k) and !is_cand;
+
+                                    const cand_mask = asm volatile (
+                                        \\{
+                                        \\  .reg .pred %p;
+                                        \\  setp.ne.u32 %p, %[pred], 0;
+                                        \\  vote.sync.ballot.b32 %[out], %p, 0xffffffff;
+                                        \\}
+                                        : [out] "=r" (-> u32),
+                                        : [pred] "r" (@as(u32, @intFromBool(is_cand))),
+                                    ) & 0xff;
+                                    const mand_mask = asm volatile (
+                                        \\{
+                                        \\  .reg .pred %p;
+                                        \\  setp.ne.u32 %p, %[pred], 0;
+                                        \\  vote.sync.ballot.b32 %[out], %p, 0xffffffff;
+                                        \\}
+                                        : [out] "=r" (-> u32),
+                                        : [pred] "r" (@as(u32, @intFromBool(is_mand))),
+                                    ) & 0xff;
+                                    const n_mand: u32 = @popCount(mand_mask);
+                                    const need_extra: u32 = if (n_mand < min_kept) min_kept - n_mand else 0;
+
+                                    var cand_rank: u32 = 0;
+                                    inline for (0..dims.top_k) |lane_i| {
+                                        const src_lane: u32 = @intCast(lane_i);
+                                        const other_bits = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[lane], 0x1f, 0xffffffff;"
+                                            : [out] "=r" (-> u32),
+                                            : [in] "r" (contrib_bits),
+                                              [lane] "r" (src_lane),
+                                        );
+                                        const other_c: f32 = @bitCast(other_bits);
+                                        const other_is_cand = (cand_mask & (@as(u32, 1) << @intCast(lane_i))) != 0;
+                                        if (is_cand and other_is_cand and (other_c > contrib or (other_c == contrib and src_lane < lane))) {
+                                            cand_rank += 1;
+                                        }
+                                    }
+
+                                    const do_skip: bool = is_cand and (cand_rank >= need_extra);
+                                    const kept_w: f32 = if (lane < dims.top_k and !do_skip) raw_w else 0.0;
+                                    var final_w: f32 = kept_w;
+                                    if (renorm) {
+                                        const kw_bits: u32 = @bitCast(kept_w);
+                                        var sum_kept: f32 = 0.0;
+                                        inline for (0..dims.top_k) |lane_i| {
+                                            const src_lane: u32 = @intCast(lane_i);
+                                            const w_bits = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[lane], 0x1f, 0xffffffff;"
+                                                : [out] "=r" (-> u32),
+                                                : [in] "r" (kw_bits),
+                                                  [lane] "r" (src_lane),
+                                            );
+                                            sum_kept += @as(f32, @bitCast(w_bits));
+                                        }
+                                        if (sum_kept > 0.0) final_w = kept_w * (1.0 / sum_kept);
+                                    }
+
+                                    if (lane < dims.top_k) {
+                                        b.reg("moe_weights", token)[lane] = final_w;
+                                        const out_exp: u32 = if (do_skip) 0xffff_ffff else picked_exp;
+                                        const log_exp: u32 = if (do_skip) (0x8000_0000 | picked_exp) else picked_exp;
+                                        b.regInts("moe_topk", token)[lane] = out_exp;
+                                        logMoePick(b, token, lane, log_exp);
+                                        if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + lane] = out_exp;
+                                    }
+                                } else if (lane < dims.top_k) {
+                                    b.reg("moe_weights", token)[lane] = raw_w;
+                                    b.regInts("moe_topk", token)[lane] = picked_exp;
+                                    logMoePick(b, token, lane, picked_exp);
+                                    if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + lane] = picked_exp;
+                                }
                             }
                         }
 
@@ -259,7 +387,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const dedup_lanes: u32 = if (cfg.max_rows <= 4) quant.float.row_lanes else 2 * quant.float.row_lanes;
                             if (x.lane < dedup_lanes) {
                                 const total_slots = live * dims.top_k;
-                                const valid = x.lane < total_slots;
+                                const in_range = x.lane < total_slots;
                                 const smem_v = x.staged(@Vector(4, u32), 0);
                                 var all_exp: [cfg.max_rows][dims.top_k]u32 = undefined;
                                 inline for (0..cfg.max_rows) |tok| {
@@ -271,7 +399,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         all_exp[tok] = @splat(0xffffffff);
                                     }
                                 }
-                                const my_exp: u32 = if (valid) smem_topk[x.lane] else 0xffffffff;
+                                const my_exp: u32 = if (in_range) smem_topk[x.lane] else 0xffffffff;
+                                const valid = if (comptime cfg.elastic_vram) (in_range and my_exp < dims.n_expert) else in_range;
                                 var is_first = valid;
                                 var meta: u32 = 0;
                                 if (valid) {
@@ -347,6 +476,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         while (tok < live) : (tok += 1) {
                             for (0..dims.n_expert) |expert| routeTopK(b, tok, @intCast(expert));
                             routeWeights(b, tok, 0);
+                            if (comptime cfg.elastic_vram) {
+                                applyCpuCaseSkip(b, tok);
+                            }
                             if (comptime cfg.max_rows > 1) {
                                 const topk = b.regInts("moe_topk", tok);
                                 for (0..dims.top_k) |pick| smem_topk[tok * dims.top_k + pick] = topk[pick];
@@ -359,6 +491,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             var slot: u32 = 0;
                             while (slot < total_slots) : (slot += 1) {
                                 const exp = smem_topk[slot];
+                                if (comptime cfg.elastic_vram) {
+                                    if (exp >= dims.n_expert) continue;
+                                }
                                 var seen = false;
                                 var prev: u32 = 0;
                                 while (prev < slot) : (prev += 1) {
@@ -455,6 +590,83 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             }
             const inv_sum = 1.0 / sum_exp;
             inline for (0..dims.top_k) |pick| weights[pick] = picked_w[pick] * inv_sum;
+        }
+
+        /// CPU-twin mirror of the GPU warp CASE filter in `routerAndShexpPhase` (`#94`).
+        fn applyCpuCaseSkip(b: anytype, token: u32) void {
+            const topk = b.regInts("moe_topk", token);
+            const weights = b.reg("moe_weights", token);
+            const case_ctrl = b.regInts("moe_probs", 0);
+            const case_hdr = case_ctrl[0];
+            if ((case_hdr & 0xffff_0000) != 0xca5e_0000 or (case_hdr & 0x3) == 0) {
+                for (0..dims.top_k) |p| logMoePick(b, token, @intCast(p), topk[p]);
+                return;
+            }
+            const case_mode = case_hdr & 0x3;
+            const renorm = (case_hdr & 4) != 0;
+            const min_kept_raw = (case_hdr >> 4) & 0xf;
+            const min_kept: u32 = @max(@as(u32, 1), @as(u32, @min(min_kept_raw, dims.top_k)));
+            const use_scales = (case_hdr & 0x100) != 0;
+            const tau: f32 = @bitCast(case_ctrl[1]);
+            const host_base = @as(u64, case_ctrl[2]) | (@as(u64, case_ctrl[3]) << 32);
+            const host_end = @as(u64, case_ctrl[4]) | (@as(u64, case_ctrl[5]) << 32);
+            const scales_addr = @as(u64, case_ctrl[6]) | (@as(u64, case_ctrl[7]) << 32);
+            const gate_tbl: [*]const u64 = @ptrCast(@alignCast(b.tensor("ffn_gate_exps")));
+            const lyr = b.layer();
+
+            var contrib: [dims.top_k]f32 = undefined;
+            var total_contrib: f32 = 0.0;
+            var is_cold: [dims.top_k]bool = @splat(false);
+            for (0..dims.top_k) |p| {
+                const exp = topk[p];
+                is_cold[p] = if (case_mode == 2) true else blk: {
+                    const ptr = gate_tbl[exp];
+                    break :blk (ptr >= host_base) and (ptr < host_end);
+                };
+                const sc: f32 = if (use_scales and scales_addr != 0 and lyr < 40)
+                    @as([*]const f32, @ptrFromInt(scales_addr))[@as(u64, lyr) * dims.n_expert + exp]
+                else
+                    1.0;
+                contrib[p] = weights[p] * sc;
+                total_contrib += contrib[p];
+            }
+            var is_cand: [dims.top_k]bool = @splat(false);
+            var n_mand: u32 = 0;
+            for (0..dims.top_k) |p| {
+                const ratio: f32 = if (total_contrib > 0.0) contrib[p] / total_contrib else 0.0;
+                if (is_cold[p] and ratio < tau) {
+                    is_cand[p] = true;
+                } else {
+                    n_mand += 1;
+                }
+            }
+            const need_extra: u32 = if (n_mand < min_kept) min_kept - n_mand else 0;
+            var do_skip: [dims.top_k]bool = @splat(false);
+            var sum_kept: f32 = 0.0;
+            for (0..dims.top_k) |p| {
+                if (is_cand[p]) {
+                    var rank: u32 = 0;
+                    for (0..dims.top_k) |q| {
+                        if (is_cand[q] and (contrib[q] > contrib[p] or (contrib[q] == contrib[p] and q < p))) {
+                            rank += 1;
+                        }
+                    }
+                    do_skip[p] = rank >= need_extra;
+                }
+                if (!do_skip[p]) sum_kept += weights[p];
+            }
+            const inv_kept: f32 = if (renorm and sum_kept > 0.0) 1.0 / sum_kept else 1.0;
+            for (0..dims.top_k) |p| {
+                const exp = topk[p];
+                if (do_skip[p]) {
+                    weights[p] = 0.0;
+                    topk[p] = 0xffff_ffff;
+                    logMoePick(b, token, @intCast(p), 0x8000_0000 | exp);
+                } else {
+                    if (renorm) weights[p] *= inv_kept;
+                    logMoePick(b, token, @intCast(p), exp);
+                }
+            }
         }
 
         /// Single-warp (1 CTA x 32 threads, zero SMEM, zero `bar.sync`) register
@@ -775,6 +987,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
                 fn prepare(x: anytype, b: anytype, first: u32) void {
                     const token = first / total_per_tok;
+                    if (comptime cfg.elastic_vram) {
+                        const pick = (first % total_per_tok) / dims.d_ff;
+                        if (pick < dims.top_k and b.regInts("moe_topk", token)[pick] >= dims.n_expert) return;
+                    }
                     prim.stageOperand(x, b.regInts("cur_q", token), b.reg("cur_s", token), b.regAs(i32, "cur_n", token), subs);
                 }
                 fn parts(x: anytype, b: anytype, item: u32, member: u32) @Vector(4, f32) {
@@ -787,6 +1003,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const sn = x.staged(i32, subs * (quant.act.words + 1) * 4);
                     if (pick < dims.top_k) {
                         const expert = b.regInts("moe_topk", token)[pick];
+                        if (comptime cfg.elastic_vram) {
+                            if (expert >= dims.n_expert) return .{ 0, 0, 0, 0 };
+                        }
                         const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                         const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
                         const gate_row = expertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
@@ -822,6 +1041,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const pick = idx / dims.d_ff;
                         const sub_in_pick = (idx % dims.d_ff) / quant.act.sub_elems;
                         if (pick < dims.top_k) {
+                            if (comptime cfg.elastic_vram) {
+                                if (b.regInts("moe_topk", token)[pick] >= dims.n_expert) return;
+                            }
                             const sub = pick * (dims.d_ff / quant.act.sub_elems) + sub_in_pick;
                             quant.act.quantizeSub(
                                 quant.rows.act_order,
@@ -1187,40 +1409,82 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         inline for (0..2) |wave| {
                             var qls: [4]@Vector(2, u32) = undefined;
                             var hdrs: [4]@Vector(4, u32) = undefined;
+                            var active: [4]bool = undefined;
                             inline for (0..4) |step| {
                                 const pick = wave * 4 + step;
                                 const expert = topk[pick];
-                                const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
-                                qls[step] = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
-                                hdrs[step] = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
+                                if (comptime cfg.elastic_vram) {
+                                    active[step] = expert < dims.n_expert;
+                                    if (active[step]) {
+                                        const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
+                                        qls[step] = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
+                                        hdrs[step] = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
+                                    }
+                                } else {
+                                    active[step] = true;
+                                    const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
+                                    qls[step] = @as(Wide8, @ptrCast(@alignCast(w + @as(usize, member) * 8))).*;
+                                    hdrs[step] = @as(Wide16, @ptrCast(@alignCast(w + 128 * blocks + block * 16))).*;
+                                }
                             }
                             inline for (0..4) |step| {
                                 const pick = wave * 4 + step;
                                 const sub_off = pick * subs + member;
-                                out[pick] = quant.k_quants.dotSubQ4(
-                                    qls[step],
-                                    hdrs[step],
-                                    sub32,
-                                    routed_q + sub_off * quant.act.words,
-                                    routed_s[sub_off],
-                                    routed_n[sub_off],
-                                );
+                                if (comptime cfg.elastic_vram) {
+                                    out[pick] = if (active[step])
+                                        quant.k_quants.dotSubQ4(
+                                            qls[step],
+                                            hdrs[step],
+                                            sub32,
+                                            routed_q + sub_off * quant.act.words,
+                                            routed_s[sub_off],
+                                            routed_n[sub_off],
+                                        )
+                                    else
+                                        0.0;
+                                } else {
+                                    out[pick] = quant.k_quants.dotSubQ4(
+                                        qls[step],
+                                        hdrs[step],
+                                        sub32,
+                                        routed_q + sub_off * quant.act.words,
+                                        routed_s[sub_off],
+                                        routed_n[sub_off],
+                                    );
+                                }
                             }
                         }
                     } else {
                         inline for (0..dims.top_k) |pick| {
                             const expert = topk[pick];
-                            const weights = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
                             const sub_off = pick * subs;
-                            out[pick] = quant.rows.formatRowPart(
-                                down_fmt,
-                                weights,
-                                dims.d_ff,
-                                routed_q + sub_off * quant.act.words,
-                                routed_s + sub_off,
-                                routed_n + sub_off,
-                                member,
-                            );
+                            if (comptime cfg.elastic_vram) {
+                                if (expert >= dims.n_expert) {
+                                    out[pick] = 0.0;
+                                } else {
+                                    const weights = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
+                                    out[pick] = quant.rows.formatRowPart(
+                                        down_fmt,
+                                        weights,
+                                        dims.d_ff,
+                                        routed_q + sub_off * quant.act.words,
+                                        routed_s + sub_off,
+                                        routed_n + sub_off,
+                                        member,
+                                    );
+                                }
+                            } else {
+                                const weights = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
+                                out[pick] = quant.rows.formatRowPart(
+                                    down_fmt,
+                                    weights,
+                                    dims.d_ff,
+                                    routed_q + sub_off * quant.act.words,
+                                    routed_s + sub_off,
+                                    routed_n + sub_off,
+                                    member,
+                                );
+                            }
                         }
                     }
                     const shexp_fmt = comptime @TypeOf(b).format("ffn_down_shexp");

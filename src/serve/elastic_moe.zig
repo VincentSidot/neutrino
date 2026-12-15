@@ -17,6 +17,15 @@ const cuda = @import("cuda");
 const weights = @import("weights");
 const spec_mod = @import("spec.zig");
 
+/// Contribution-Aware Expert Skipping (`#94`, arXiv:2612.18209).
+pub const case_skip = @import("case_skip.zig");
+/// Expert skipping mode for CASE (`.disabled`, `.cold_pcie_only`, `.always`).
+pub const CaseMode = case_skip.CaseMode;
+/// Runtime configuration for CASE (`#94`).
+pub const CaseConfig = case_skip.CaseConfig;
+/// Cumulative CASE skipping telemetry.
+pub const CaseStats = case_skip.CaseStats;
+
 const Allocator = std.mem.Allocator;
 
 const max_inflight: usize = 16;
@@ -72,6 +81,10 @@ pub const Stats = struct {
     total_hits: u64,
     total_misses: u64,
     total_promotions: u64,
+    case_mode: CaseMode = .disabled,
+    case_skip_rate: f64 = 0.0,
+    case_skipped: u64 = 0,
+    case_cold_skipped: u64 = 0,
 };
 
 /// Outcome of `ElasticExpertPool.setBudget`.
@@ -458,6 +471,15 @@ pub fn Pool(comptime Spec: type) type {
         /// Adaptive multi-policy cache tracker.
         tracker: Tracker = .{},
 
+        /// Opt-in CASE configuration (default `.disabled`, `#94`).
+        case_cfg: CaseConfig = .{},
+        /// Cumulative CASE skip telemetry decoded from `moe_log`.
+        case_stats: CaseStats = .{},
+        /// Lazily allocated `[nl][ne]f32` per-expert L2 norm scales in VRAM (`0` when unused).
+        case_scales_dev: cuda.DevicePtr = 0,
+        /// Reusable zero-alloc staging buffer for the `moe_probs` row-0 CASE control block.
+        case_ctrl_buf: [case_skip.control_words]u32 = @splat(0),
+
         fn encodeSlot(slab: usize, sub: usize) u32 {
             return @intCast(slab * slab_exp + sub);
         }
@@ -599,6 +621,10 @@ pub fn Pool(comptime Spec: type) type {
             for (0..self.allocated_slabs) |s| {
                 if (self.slabs[s] != 0) release(cuda.memory.free(self.slabs[s]));
                 self.slabs[s] = 0;
+            }
+            if (self.case_scales_dev != 0) {
+                release(cuda.memory.free(self.case_scales_dev));
+                self.case_scales_dev = 0;
             }
             self.free_slots.deinit(self.gpa);
             self.gpa.destroy(self.host_ptrs);
@@ -755,12 +781,24 @@ pub fn Pool(comptime Spec: type) type {
                     self.tracker.decayLayer(l);
                     const row_off = (l * max_rows_stride + r) * tk;
                     for (0..tk) |p| {
-                        const exp = moe_log[row_off + p];
-                        if (exp >= ne) continue;
-                        const decision = self.tracker.recordAccess(l, exp, self.expert_slot, self.free_slots.items.len > 0);
+                        const raw = moe_log[row_off + p];
+                        if ((raw & case_skip.moe_log_skip_bit) != 0) {
+                            const exp = raw & ~case_skip.moe_log_skip_bit;
+                            self.case_stats.total_routed += 1;
+                            self.case_stats.total_skipped += 1;
+                            if (exp < ne and self.expert_slot[l * ne + exp] == invalid_slot) {
+                                self.case_stats.cold_skipped += 1;
+                            } else {
+                                self.case_stats.hot_skipped += 1;
+                            }
+                            continue;
+                        }
+                        if (raw >= ne) continue;
+                        self.case_stats.total_routed += 1;
+                        const decision = self.tracker.recordAccess(l, raw, self.expert_slot, self.free_slots.items.len > 0);
                         if (decision) |d| {
                             if (d.promote and queued_this_step < max_queue_per_step) {
-                                const key: u32 = @intCast(l * ne + exp);
+                                const key: u32 = @intCast(l * ne + raw);
                                 if (self.queuePromotion(key, d.victim)) {
                                     queued_this_step += 1;
                                 }
@@ -787,6 +825,69 @@ pub fn Pool(comptime Spec: type) type {
             return true;
         }
 
+        /// Configures opt-in CASE (Contribution-Aware Expert Skipping, `#94`) on GPU
+        /// by writing the 32-byte control block to row 0 of `moe_probs` (`moe_probs_dev`).
+        /// Lazily calibrates per-expert L2 weight scales when `cfg.use_weight_scales == true`.
+        pub fn setCaseConfig(
+            self: *Self,
+            cfg: CaseConfig,
+            moe_probs_dev: cuda.DevicePtr,
+            stream: ?cuda.Stream,
+        ) Error!void {
+            if (cfg.isEnabled() and cfg.use_weight_scales and self.case_scales_dev == 0) {
+                try self.calibrateCaseScales();
+            }
+            const scales_ptr: u64 = if (cfg.use_weight_scales) self.case_scales_dev else 0;
+            self.case_ctrl_buf = cfg.encodeControlBlock(self.host_dev, self.host_dev + mirror_b, scales_ptr);
+            const bytes = std.mem.asBytes(&self.case_ctrl_buf);
+            if (stream) |st| {
+                try cuda.memory.copyHtoDAsync(moe_probs_dev, bytes, st);
+            } else {
+                try cuda.memory.copyHtoD(moe_probs_dev, bytes);
+            }
+            self.case_cfg = cfg;
+        }
+
+        /// Tallies CASE skip telemetry from a raw `moe_log` snapshot without running
+        /// cache eviction (useful when evaluating `.always` mode at 100 % VRAM).
+        pub fn observeCaseMoeLog(
+            self: *Self,
+            moe_log: []const u32,
+            max_rows_stride: u32,
+            active_rows: u32,
+        ) void {
+            for (0..active_rows) |r| {
+                for (0..nl) |l| {
+                    const row_off = (l * max_rows_stride + r) * tk;
+                    for (0..tk) |p| {
+                        const raw = moe_log[row_off + p];
+                        if ((raw & case_skip.moe_log_skip_bit) != 0) {
+                            const exp = raw & ~case_skip.moe_log_skip_bit;
+                            self.case_stats.total_routed += 1;
+                            self.case_stats.total_skipped += 1;
+                            if (exp < ne and self.expert_slot[l * ne + exp] == invalid_slot) {
+                                self.case_stats.cold_skipped += 1;
+                            } else {
+                                self.case_stats.hot_skipped += 1;
+                            }
+                        } else if (raw < ne) {
+                            self.case_stats.total_routed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Returns cumulative CASE routing/skip telemetry.
+        pub fn caseStats(self: *const Self) CaseStats {
+            return self.case_stats;
+        }
+
+        /// Resets cumulative CASE telemetry counters.
+        pub fn resetCaseStats(self: *Self) void {
+            self.case_stats.reset();
+        }
+
         /// Returns current residency, VRAM footprint, and cache hit-rate statistics.
         pub fn stats(self: *const Self) Stats {
             var res: u32 = 0;
@@ -808,10 +909,48 @@ pub fn Pool(comptime Spec: type) type {
                 .total_hits = self.tracker.total_hits,
                 .total_misses = self.tracker.total_misses,
                 .total_promotions = self.tracker.total_promotions,
+                .case_mode = self.case_cfg.mode,
+                .case_skip_rate = self.case_stats.skipRate(),
+                .case_skipped = self.case_stats.total_skipped,
+                .case_cold_skipped = self.case_stats.cold_skipped,
             };
         }
 
         // ---- Internal Helpers ---------------------------------------------------
+
+        fn calibrateCaseScales(self: *Self) Error!void {
+            const down_fmt = comptime blk: {
+                @setEvalBranchQuota(100_000);
+                break :blk main_model.profile.find("blk.0.ffn_down_exps.weight").?.format;
+            };
+            const scales_host = try self.gpa.alloc(f32, tot_exp);
+            defer self.gpa.free(scales_host);
+
+            const mirror_bytes: [*]const u8 = @ptrCast(self.host_mirror.ptr);
+            for (0..nl) |l| {
+                const layer_slice = scales_host[l * ne ..][0..ne];
+                for (0..ne) |e| {
+                    if (comptime down_fmt == .q4_k) {
+                        const key = l * ne + e;
+                        const down_off = key * slot_b + gate_b + up_b;
+                        layer_slice[e] = case_skip.calibrateDownScaleQ4K(
+                            mirror_bytes[down_off..][0..down_b],
+                            Spec.d_model,
+                            Spec.d_ff,
+                            4,
+                        );
+                    } else {
+                        layer_slice[e] = 1.0;
+                    }
+                }
+                case_skip.normalizeLayerScales(layer_slice);
+            }
+
+            const dev = try cuda.memory.alloc(tot_exp * @sizeOf(f32));
+            errdefer release(cuda.memory.free(dev));
+            try cuda.memory.copyHtoD(dev, std.mem.sliceAsBytes(scales_host));
+            self.case_scales_dev = dev;
+        }
 
         fn queuePromotion(self: *Self, expert_key: u32, victim_key: ?u32) bool {
             // Avoid duplicating an already-inflight promotion for the same expert.
@@ -1044,4 +1183,31 @@ test "ElasticExpertPool geometry and CacheTracker policies" {
     try std.testing.expect(dec != null and dec.?.promote and dec.?.victim != null);
     try std.testing.expectEqual(@as(u64, 4), tracker.total_hits);
     try std.testing.expectEqual(@as(u64, 1), tracker.total_misses);
+}
+
+test "ElasticExpertPool CASE integration with CacheTracker residency" {
+    _ = case_skip;
+
+    var res_map: [total_experts]u32 = @splat(invalid_slot);
+    // Experts 0, 1, 2, 5 are hot in VRAM; experts 3, 4, 6, 7 are cold on PCIe.
+    for ([_]usize{ 0, 1, 2, 5 }) |e| res_map[e] = @intCast(e);
+
+    const routed = [top_k]u32{ 0, 3, 1, 4, 2, 6, 5, 7 };
+    const probs = [top_k]f32{ 0.34, 0.22, 0.14, 0.09, 0.07, 0.06, 0.05, 0.03 };
+    var is_cold: [top_k]bool = undefined;
+    for (0..top_k) |i| is_cold[i] = (res_map[routed[i]] == invalid_slot);
+
+    const dec = case_skip.evaluateToken(top_k, CaseConfig.cold_pcie_default, &routed, &probs, &is_cold, null);
+    // Hot experts 0, 1, 2, 5 MUST be kept; cold high-contrib expert 3 (0.22) and 4 (0.09 >= 0.08) MUST be kept;
+    // cold low-contrib experts 6 (0.06 < 0.08) and 7 (0.03 < 0.08) MUST be skipped.
+    try std.testing.expectEqual(@as(u8, 6), dec.kept_count);
+    try std.testing.expectEqual(@as(u8, 2), dec.skipped_count);
+    try std.testing.expectEqual(case_skip.skip_sentinel, dec.out_ids[5]);
+    try std.testing.expectEqual(case_skip.skip_sentinel, dec.out_ids[7]);
+    // Hot expert 5 (pick 6, prob 0.05 < 0.08) MUST NOT be skipped!
+    try std.testing.expectEqual(@as(u32, 5), dec.out_ids[6]);
+
+    var sum_w: f32 = 0.0;
+    for (dec.out_weights) |w| sum_w += w;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_w, 1e-6);
 }

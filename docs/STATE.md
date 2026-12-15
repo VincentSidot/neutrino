@@ -262,15 +262,26 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   elastic `moe.zig`, `0` default PTX diff, `0` spills: 3090 50% Elastic VRAM
   `37.5 -> 47.6 tok/s` `1.27×` / **`62.4 tok/s`** **`1.67×`** with L2 scale
   skipping only `2.06%` cold PCIe experts, `0` hot skipped, `32/32` bit-exact
-  when disabled), `#97` (Twig parallel tree GDN + QSA mask in `twig.zig`, `40`
-  regs `0` spills, `84×` less state `3.75 MiB`: 3090 `1.49e-8` parity, `N=8`
-  verify `32.52 us` + commit `7.30 us` = `1.19 ms` est / 30L), and `#93`
-  (host-only opt-in ASD regret-gated suffix reuse in `asd.zig`, `0` kernel
-  changes, `0` overhead via `shouldReadLogits`, `128/128` bit-exact at
+  when disabled), `#100` (MoE-SpAc speculative activation-utility prefetch &
+  eviction shielding in `moe_spac.zig` + `elastic_moe.zig`, 100% bit-exact:
+  3090 50% Elastic VRAM `56.8` `wtinylfu` / `96.0` `auto` -> **`142.6 tok/s`**
+  **`2.51×`** / `97.95%` hit rate / `96.3%` prefetch precision; 25% VRAM
+  `61.2 -> 83.4 tok/s` `1.36×`, `64/64` bit-exact), `#97` (Twig parallel tree
+  GDN + QSA mask in `twig.zig`, `40` regs `0` spills, `84×` less state
+  `3.75 MiB`: 3090 `1.49e-8` parity, `N=8` verify `32.52 us` + commit
+  `7.30 us` = `1.19 ms` est / 30L), `#102` (EVICT exact MoE-aware draft tree
+  pruning in `evict.zig`, `7.67 us/call` 0-alloc DFS: 3090 `1.49e-8` parity,
+  GPU GDN verify `32.56 -> 16.48 us` `1.98×`, `1,840 -> 560` experts `1.66×`
+  @ 100% VRAM & `496` cold PCIe experts avoided `15.45×` @ 50% Elastic VRAM),
+  `#98` (GateSight DeltaNet-gate-guided 2-tier KV eviction in `gatesight.zig`,
+  `0` PTX diff: 3090 `long1` `21,120` real QSA accesses bit-exact `KL 6.15e-5`,
+  hot-pool hit rate `15.2% -> 30.3%` `2.00×` @ 36% hot & `15.5% -> 33.9%`
+  `2.19×` @ 48% hot; 76k/150k NIAH sim `2.12–2.26×` / 100% needle retention),
+  and `#93` (host-only opt-in ASD regret-gated suffix reuse in `asd.zig`, `0`
+  kernel changes, `0` overhead via `shouldReadLogits`, `128/128` bit-exact at
   `eps=0.0`; Qwen4 `blk.40` `K=1..3` already hits `0.94` strict acceptance)
-  closed. Open: `#102` EVICT (unblocked by `#97`), `#98` GateSight, `#99`
-  LaTER, `#100` MoE-SpAc, `#101` Bevy, `#84` dLLM, `#40` Pascal `sm_61`,
-  `#41` Blackwell `sm_120`.
+  closed. Open: `#99` LaTER, `#101` Bevy, `#106` next-gen TTS eval, `#84`
+  dLLM, `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.
 
 ### Decisions
 - **Megakernel (Inkling & Qwen4)**: not pursued — on sm_86 inside a CUDA graph,

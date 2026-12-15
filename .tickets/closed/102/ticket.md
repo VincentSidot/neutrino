@@ -1,7 +1,7 @@
 ---
 id: 102
 title: Research [arXiv:2605.00342] EVICT: MoE-aware adaptive draft tree truncation for speculative decoding
-status: OPEN
+status: CLOSED
 priority: low
 area: mtp
 target: research-2026
@@ -28,6 +28,7 @@ Expanding speculative draft trees on sparse MoE models causes different tree bra
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented EVICT MoE-aware exact adaptive draft tree pruning on top of Twig (src/blocks/qwen4/evict.zig + TreeTopology.extractSubtree in twig.zig; exact DFS over prefix-closed subtrees in 7.67 us/call with zero heap allocations, RTX 3090 HBM/PCIe cost model, 0% default Qwen4 PTX diff). Verified on RTX 3090 (test-qwen4-mtp): 100% lossless FP32 parity (max_y=1.49e-8, max_s=5.96e-8), GPU GDN verify cut 32.56 -> 16.48 us (1.98x); 100% VRAM N=8->4 cuts distinct experts 1,840->560 (437.2 -> 726.7 net tok/s, 1.66x); 50% Elastic VRAM avoids 496 cold PCIe experts (47.3 -> 731.4 net tok/s, 15.45x).
 
 ## Attachments
 

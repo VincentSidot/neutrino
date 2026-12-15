@@ -221,11 +221,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             return kv_ops.sinkValues(KvElem, b, slot, pos);
         }
 
-        inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
+        inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(2) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
             return kv_ops.q8HeadScalesPtr(head_ptr);
         }
 
-        inline fn q8HeadScalesConst(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const f16 {
+        inline fn q8HeadScalesConst(head_ptr: anytype) [*]align(2) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const f16 {
             return kv_ops.q8HeadScalesConst(head_ptr);
         }
 

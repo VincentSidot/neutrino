@@ -1,7 +1,7 @@
 ---
 id: 100
 title: Research [arXiv:2603.09983] MoE-SpAc: speculative MTP activation-utility prefetch & eviction for ElasticExpertPool
-status: OPEN
+status: CLOSED
 priority: low
 area: memory
 target: research-2026
@@ -27,6 +27,7 @@ Uses speculative drafting (in our case Qwen4's native `blk.40` MTP drafts!) as a
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented MoE-SpAc speculative activation-utility prefetch & eviction shielding for ElasticExpertPool (src/serve/moe_spac.zig + Policy.moe_spac wiring in elastic_moe.zig, zero steady-state allocations, 100% lossless bit-exact). Measured on RTX 3090 (test-qwen4-elastic, 64/64 BIT-EXACT): at 50% Elastic VRAM (8,320 MiB, -8 GiB freed), moe_spac jumped 56.8 (wtinylfu) / 96.0 (auto) -> 142.6 tok/s (2.51x vs wtinylfu, 1.49x vs auto) with 97.95% hit rate (419 vs 5,435 misses), 96.3% prefetch precision (130/135 hits), and 22 eviction shields; at 25% Elastic VRAM (4,160 MiB, -12 GiB freed), 61.2 (wtinylfu) / 70.7 (auto) -> 83.4 tok/s (1.36x vs wtinylfu, 228 shields).
 
 ## Attachments
 

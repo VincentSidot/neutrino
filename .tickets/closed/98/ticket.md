@@ -1,7 +1,7 @@
 ---
 id: 98
 title: Research [arXiv:2610.14754] GateSight: DeltaNet-gate-guided KV eviction for 2-tier 1M ctx QSA hot pool
-status: OPEN
+status: CLOSED
 priority: low
 area: kv
 target: research-2026
@@ -27,6 +27,7 @@ In hybrid linear-attention + full-attention LLMs (like Qwen4's 30 Gated DeltaNet
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented GateSight DeltaNet-gate-guided 2-tier KV eviction policy & salience scorer (src/serve/gatesight.zig + zero-kernel prefill_gdn.zig host hook metadata, 0% PTX diff on both qwen4 decode & prefill, zero steady-state allocations, 100% exact KV semantics; also fixed qsa.zig q8HeadScalesPtr align(2) for -Dkv-q8-0=true). Verified on RTX 3090 (test-qwen4-kv2tier, 20,189 MiB, long1 21,120 real 10L QSA sparse accesses, 100% bit-exact parity_fp=0xc8e95c311558e56e, KL=6.15e-5, 120.8 tok/s @ 131k): GateSight boosted hot-pool hit rate from 15.2% -> 30.3% (+15.1 pp, 2.00x) at 12/33 hot pages and 15.5% -> 33.9% (+18.4 pp, 2.19x, -3,883 PCIe fetches) at 16/33 hot pages; 76k/150k NIAH+Zipf sim achieved 2.12-2.26x hit rate with 100% needle retention.
 
 ## Attachments
 

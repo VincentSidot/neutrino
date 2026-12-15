@@ -38,7 +38,6 @@ Succinct index of scripts and utilities under `tools/`. Run all commands from th
 | `tools/trace_medians.py` | Decile/median/mean kernel durations matching a regex from an `nsys` SQLite trace | `python3 tools/trace_medians.py trace.sqlite kernels.txt REGEX` |
 | `tools/budget.py` | Kernel time vs HBM bytes read against the 936 GB/s bandwidth floor | `python3 tools/budget.py OPS_TABLE [--context 1100] [--bandwidth 936]` |
 | `tools/clock_table.py` | Stage-level timing table from `-Dclock=true` SM cycle counter logs | `python3 tools/clock_table.py run.log MHZ [--trace ops.txt]` |
-| `tools/spec_accept.py` | Speculative draft acceptance measurement (`tools/spec_accept/` prompts) | `python3 tools/spec_accept.py [--depths 1,2,3,5,7]` |
 
 ---
 
@@ -52,4 +51,3 @@ Succinct index of scripts and utilities under `tools/`. Run all commands from th
 | `tools/make_vxp.py` | Build compact VoXtream3 `.vxp` (`VXP1`) voice prompt files on CPU | `python3 tools/make_vxp.py ...` |
 | `tools/ticket.py` | Zero-dep `.tickets/` tracker backed by `TODO#<id>` code anchors | `python3 tools/ticket.py {list\|show\|new\|note\|close\|refs\|check}` |
 | `tools/refdump/` | Reference C++ tensor/vision dumper (`llama.cpp`) for parity harnesses | See [tools/refdump/README.md](../../tools/refdump/README.md) |
-| `tools/sim/` | Offline trace simulators (`qsa_sim.py`, `sealkv_sim.py`, `kv_prefetch_sim.py`, `moe_cache_sim.py`) | `python3 tools/sim/<script>.py ...` |

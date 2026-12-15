@@ -1,8 +1,0 @@
-{
-  "model": "fable",
-  "effortLevel": "high",
-  "env": {
-    "CLAUDE_CODE_SUBAGENT_MODEL": "opus",
-    "CLAUDE_CODE_SUBAGENT_EFFORT": "high"
-  }
-}

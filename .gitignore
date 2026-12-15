@@ -10,8 +10,8 @@ zig-pkg/
 *.nsys-rep
 *.ncu-rep
 
-# Claude Code personal overrides
-.claude/settings.local.json
+# Claude Code local directory
+.claude/
 
 # refdump build output
 tools/refdump/build/

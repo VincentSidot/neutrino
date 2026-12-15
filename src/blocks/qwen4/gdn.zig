@@ -10,6 +10,7 @@ const prim = @import("../prim.zig");
 const family = @import("root.zig");
 const hc = @import("hc.zig");
 const ctx_mod = @import("ctx.zig");
+const twig = @import("twig.zig");
 
 const each = prim.each;
 const byWarp = prim.byWarp;
@@ -99,6 +100,42 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             gdnDeltaUpdateSq(),
             splitK2Q8Gemv("linear_attn_out", "ssm_out", width, dims.ssm_d_inner, gdn_op, cfg.max_rows),
         };
+
+        /// Opt-in Twig tree-structured Gated DeltaNet geometry matching this layer (`#97`).
+        pub const twig_gdn_dims: twig.GdnDims = .{
+            .n_v_heads = n_v_heads,
+            .n_k_heads = n_k_heads,
+            .head_dim = head_dim,
+            .scale = gdn_scale,
+        };
+
+        /// Opt-in Twig parallel tree GDN verification hook (CPU twin; GPU uses `twig.twigGdnTreeVerifyKernel`).
+        pub fn twigTreeVerifyCpu(
+            topo: twig.TreeTopology,
+            s_init: []const f32,
+            q: []const f32,
+            k: []const f32,
+            v: []const f32,
+            gate: []const f32,
+            beta: []const f32,
+            y_out: []f32,
+            u_out: []f32,
+        ) void {
+            twig.gdnTreeVerifyCpu(twig_gdn_dims, topo, s_init, q, k, v, gate, beta, y_out, u_out);
+        }
+
+        /// Opt-in Twig parallel tree GDN state commit hook (CPU twin; GPU uses `twig.twigGdnTreeCommitKernel`).
+        pub fn twigTreeCommitCpu(
+            topo: twig.TreeTopology,
+            s_init: []const f32,
+            k: []const f32,
+            u: []const f32,
+            gate: []const f32,
+            accepted_node: u32,
+            s_dst: []f32,
+        ) void {
+            twig.gdnTreeCommitCpu(twig_gdn_dims, topo, s_init, k, u, gate, accepted_node, s_dst);
+        }
 
         // ---- PLE / Engram (`blk.1`) ----------------------------------------
 

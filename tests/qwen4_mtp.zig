@@ -771,3 +771,339 @@ test "qwen4 native MTP (blk.40): correctness, draft latency, and lossless specul
         try benchmarkPrompt(gpa, &main_gpu, &mtp_gpu, &catchup_graphs, &ple_source, ple_batch, prev_h_dev, logits_buf, mtp_options.prompt, prompt_ids, gen_len);
     }
 }
+
+// ============================================================================
+// Twig (#97) GPU Parity & Micro-Benchmark Hook (standalone NVPTX GDN kernels)
+// ============================================================================
+
+const twig_max_nodes: u32 = 8;
+const twig_n_v_heads: u32 = main_model.dims.ssm_dt_rank; // 32
+const twig_n_k_heads: u32 = main_model.dims.ssm_n_group; // 16
+const twig_head_dim: u32 = main_model.dims.ssm_state_size; // 128
+const twig_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(twig_head_dim)));
+
+const TwigCase = struct {
+    name: []const u8,
+    parents: []const i8,
+    commit_nodes: []const u32,
+};
+
+fn twigPackTopology(parents: []const i8) struct { packed_parents: u64, packed_ancestors: u64 } {
+    var p_arr: [twig_max_nodes]i8 = @splat(-1);
+    var anc_arr: [twig_max_nodes]u8 = @splat(0);
+    for (parents, 0..) |p, idx| {
+        p_arr[idx] = p;
+        anc_arr[idx] = if (idx == 0)
+            1
+        else
+            anc_arr[@intCast(p)] | (@as(u8, 1) << @as(u3, @intCast(idx)));
+    }
+    return .{
+        .packed_parents = @bitCast(p_arr),
+        .packed_ancestors = @bitCast(anc_arr),
+    };
+}
+
+fn twigBruteForceBranch(
+    parents: []const i8,
+    s_init: []const f32,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    gate: []const f32,
+    beta: []const f32,
+    target_node: u32,
+    y_out: []f32,
+    s_out: []f32,
+) void {
+    const d: usize = twig_head_dim;
+    var rev_path: [twig_max_nodes]u8 = undefined;
+    var path_len: usize = 0;
+    var cur: i8 = @intCast(target_node);
+    while (cur >= 0) {
+        rev_path[path_len] = @intCast(cur);
+        path_len += 1;
+        cur = parents[@intCast(cur)];
+    }
+
+    @memcpy(s_out, s_init);
+    var step: usize = 0;
+    while (step < path_len) : (step += 1) {
+        const node: usize = rev_path[path_len - 1 - step];
+        const is_last = (step + 1 == path_len);
+        for (0..twig_n_v_heads) |head_idx| {
+            const qk_head = head_idx % twig_n_k_heads;
+            const decay = @exp(gate[node * twig_n_v_heads + head_idx]);
+            const beta_h = beta[node * twig_n_v_heads + head_idx];
+            const k_vec = k[(node * twig_n_k_heads + qk_head) * d ..][0..d];
+            const q_vec = q[(node * twig_n_k_heads + qk_head) * d ..][0..d];
+            for (0..d) |row| {
+                const s_row = s_out[(head_idx * d + row) * d ..][0..d];
+                var sk: f32 = 0.0;
+                for (0..d) |col| sk = @mulAdd(f32, s_row[col] * decay, k_vec[col], sk);
+                const v_val = v[(node * twig_n_v_heads + head_idx) * d + row];
+                const delta = (v_val - sk) * beta_h;
+                var sq: f32 = 0.0;
+                for (0..d) |col| {
+                    const updated = @mulAdd(f32, k_vec[col], delta, s_row[col] * decay);
+                    s_row[col] = updated;
+                    if (is_last) sq = @mulAdd(f32, updated, q_vec[col], sq);
+                }
+                if (is_last) y_out[head_idx * d + row] = sq * twig_scale;
+            }
+        }
+    }
+}
+
+fn loadTwigImage(gpa: std.mem.Allocator) error{OutOfMemory}!?[:0]u8 {
+    const candidates = [_][]const u8{ "zig-out/twig_gdn.cubin", "zig-out/twig_gdn.ptx" };
+    for (candidates) |path| {
+        const bytes = std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .limited(4 << 20), .of(u8), 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        return bytes;
+    }
+    return null;
+}
+
+test "twig parallel tree GDN kernel: GPU parity vs brute-force branch reference (#97)" {
+    const gpa = std.testing.allocator;
+    const image = try loadTwigImage(gpa) orelse {
+        std.debug.print(
+            "skipped: build Twig NVPTX image first via: zig build-obj -target nvptx64-cuda -mcpu=sm_86 -OReleaseFast -femit-asm=zig-out/twig_gdn.ptx -fno-emit-bin src/blocks/qwen4/twig.zig && ptxas --gpu-name sm_86 -O3 zig-out/twig_gdn.ptx -o zig-out/twig_gdn.cubin\n",
+            .{},
+        );
+        return error.SkipZigTest;
+    };
+    defer gpa.free(image);
+
+    try cuda.init();
+    const device = try cuda.Device.get(0);
+    var context = try cuda.Context.create(device, .{});
+    defer release(context.destroy());
+
+    const state_elems: usize = @as(usize, twig_n_v_heads) * twig_head_dim * twig_head_dim;
+    const max_qk_elems: usize = @as(usize, twig_max_nodes) * twig_n_k_heads * twig_head_dim;
+    const max_v_elems: usize = @as(usize, twig_max_nodes) * twig_n_v_heads * twig_head_dim;
+    const max_param_elems: usize = @as(usize, twig_max_nodes) * twig_n_v_heads;
+    const planned_bytes: usize = (2 * state_elems + 2 * max_qk_elems + 3 * max_v_elems + 2 * max_param_elems) * @sizeOf(f32);
+    const mem_info = try cuda.memInfo();
+    if (mem_info.used() + planned_bytes > vram_limit) return error.VramLimit;
+
+    var error_log: [4096]u8 = undefined;
+    var jit: cuda.Jit = .{ .error_log = &error_log };
+    const module = cuda.Module.loadPtx(image, &jit) catch |err| {
+        std.debug.print("Twig module load failed ({t}): {s}\n", .{ err, jit.errorText() });
+        return err;
+    };
+    defer release(module.unload());
+    const verify_fn = try module.function("twig_gdn_tree_verify");
+    const commit_fn = try module.function("twig_gdn_tree_commit");
+
+    const s_init = try gpa.alloc(f32, state_elems);
+    defer gpa.free(s_init);
+    const s_gpu = try gpa.alloc(f32, state_elems);
+    defer gpa.free(s_gpu);
+    const s_ref = try gpa.alloc(f32, state_elems);
+    defer gpa.free(s_ref);
+    const q = try gpa.alloc(f32, max_qk_elems);
+    defer gpa.free(q);
+    const k = try gpa.alloc(f32, max_qk_elems);
+    defer gpa.free(k);
+    const v = try gpa.alloc(f32, max_v_elems);
+    defer gpa.free(v);
+    const gate = try gpa.alloc(f32, max_param_elems);
+    defer gpa.free(gate);
+    const beta = try gpa.alloc(f32, max_param_elems);
+    defer gpa.free(beta);
+    const y_gpu = try gpa.alloc(f32, max_v_elems);
+    defer gpa.free(y_gpu);
+    const y_ref = try gpa.alloc(f32, @as(usize, twig_n_v_heads) * twig_head_dim);
+    defer gpa.free(y_ref);
+
+    const dev_s_init = try cuda.memory.alloc(state_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_s_init));
+    const dev_s_dst = try cuda.memory.alloc(state_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_s_dst));
+    const dev_q = try cuda.memory.alloc(max_qk_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_q));
+    const dev_k = try cuda.memory.alloc(max_qk_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_k));
+    const dev_v = try cuda.memory.alloc(max_v_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_v));
+    const dev_gate = try cuda.memory.alloc(max_param_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_gate));
+    const dev_beta = try cuda.memory.alloc(max_param_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_beta));
+    const dev_y = try cuda.memory.alloc(max_v_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_y));
+    const dev_u = try cuda.memory.alloc(max_v_elems * @sizeOf(f32));
+    defer release(cuda.memory.free(dev_u));
+
+    const cfg: cuda.LaunchConfig = .{
+        .grid = .{ .x = twig_n_v_heads * (twig_head_dim / 4) },
+        .block = .{ .x = 128 },
+    };
+
+    const cases = [_]TwigCase{
+        .{ .name = "chain_n4", .parents = &.{ -1, 0, 1, 2 }, .commit_nodes = &.{ 0, 2, 3 } },
+        .{ .name = "binary_n7", .parents = &.{ -1, 0, 0, 1, 1, 2, 2 }, .commit_nodes = &.{ 0, 2, 6 } },
+        .{ .name = "asym_top2_top3_n8", .parents = &.{ -1, 0, 0, 1, 1, 1, 2, 2 }, .commit_nodes = &.{ 0, 1, 5, 7 } },
+    };
+
+    var prng: std.Random.DefaultPrng = .init(0x7477_6967_0097);
+    const rng = prng.random();
+    for (s_init) |*slot| slot.* = (rng.float(f32) - 0.5) * 0.5;
+    for (v) |*slot| slot.* = (rng.float(f32) - 0.5) * 2.0;
+    for (gate) |*slot| slot.* = -0.02 - rng.float(f32) * 1.4;
+    for (beta) |*slot| slot.* = 0.05 + rng.float(f32) * 0.9;
+    for (0..twig_max_nodes) |node| {
+        for (0..twig_n_k_heads) |kh| {
+            const off = (node * twig_n_k_heads + kh) * twig_head_dim;
+            var sq_q: f32 = 0.0;
+            var sq_k: f32 = 0.0;
+            for (0..twig_head_dim) |col| {
+                const qv = rng.floatNorm(f32);
+                const kv = rng.floatNorm(f32);
+                q[off + col] = qv;
+                k[off + col] = kv;
+                sq_q += qv * qv;
+                sq_k += kv * kv;
+            }
+            const inv_q = 1.0 / @sqrt(sq_q + 1e-6);
+            const inv_k = 1.0 / @sqrt(sq_k + 1e-6);
+            for (0..twig_head_dim) |col| {
+                q[off + col] *= inv_q;
+                k[off + col] *= inv_k;
+            }
+        }
+    }
+
+    try cuda.memory.copyHtoD(dev_s_init, std.mem.sliceAsBytes(s_init));
+    try cuda.memory.copyHtoD(dev_q, std.mem.sliceAsBytes(q));
+    try cuda.memory.copyHtoD(dev_k, std.mem.sliceAsBytes(k));
+    try cuda.memory.copyHtoD(dev_v, std.mem.sliceAsBytes(v));
+    try cuda.memory.copyHtoD(dev_gate, std.mem.sliceAsBytes(gate));
+    try cuda.memory.copyHtoD(dev_beta, std.mem.sliceAsBytes(beta));
+
+    for (cases) |tc| {
+        const n_nodes: u32 = @intCast(tc.parents.len);
+        const packed_topo = twigPackTopology(tc.parents);
+        try cuda.launch(verify_fn, cfg, .{
+            dev_s_init,
+            dev_q,
+            dev_k,
+            dev_v,
+            dev_gate,
+            dev_beta,
+            dev_y,
+            dev_u,
+            packed_topo.packed_parents,
+            packed_topo.packed_ancestors,
+            n_nodes,
+            twig_n_v_heads,
+            twig_n_k_heads,
+            twig_scale,
+        });
+        try cuda.Context.synchronize();
+        const active_y = @as(usize, n_nodes) * twig_n_v_heads * twig_head_dim;
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(y_gpu[0..active_y]), dev_y);
+
+        var max_y_diff: f32 = 0.0;
+        var max_s_diff: f32 = 0.0;
+        for (0..n_nodes) |node_idx| {
+            twigBruteForceBranch(tc.parents, s_init, q, k, v, gate, beta, @intCast(node_idx), y_ref, s_ref);
+            const node_y = y_gpu[node_idx * twig_n_v_heads * twig_head_dim ..][0 .. twig_n_v_heads * twig_head_dim];
+            for (node_y, y_ref) |got, want| max_y_diff = @max(max_y_diff, @abs(got - want));
+        }
+
+        for (tc.commit_nodes) |acc_node| {
+            twigBruteForceBranch(tc.parents, s_init, q, k, v, gate, beta, acc_node, y_ref, s_ref);
+            // Out-of-place commit check.
+            try cuda.launch(commit_fn, cfg, .{
+                dev_s_init,
+                dev_k,
+                dev_u,
+                dev_gate,
+                dev_s_dst,
+                packed_topo.packed_parents,
+                packed_topo.packed_ancestors,
+                acc_node,
+                n_nodes,
+                twig_n_v_heads,
+                twig_n_k_heads,
+            });
+            try cuda.Context.synchronize();
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(s_gpu), dev_s_dst);
+            for (s_gpu, s_ref) |got, want| max_s_diff = @max(max_s_diff, @abs(got - want));
+
+            // In-place commit check (`dev_s_dst` as both source and destination).
+            try cuda.memory.copyDtoD(dev_s_dst, dev_s_init, state_elems * @sizeOf(f32));
+            try cuda.launch(commit_fn, cfg, .{
+                dev_s_dst,
+                dev_k,
+                dev_u,
+                dev_gate,
+                dev_s_dst,
+                packed_topo.packed_parents,
+                packed_topo.packed_ancestors,
+                acc_node,
+                n_nodes,
+                twig_n_v_heads,
+                twig_n_k_heads,
+            });
+            try cuda.Context.synchronize();
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(s_gpu), dev_s_dst);
+            for (s_gpu, s_ref) |got, want| max_s_diff = @max(max_s_diff, @abs(got - want));
+        }
+
+        std.debug.print(
+            "\n  [twig:{s}] N={d} max_y_diff={e:.3} max_s_diff={e:.3} (limit 1e-5)",
+            .{ tc.name, n_nodes, max_y_diff, max_s_diff },
+        );
+        try testing.expect(max_y_diff < 1e-5);
+        try testing.expect(max_s_diff < 1e-5);
+    }
+
+    // Quick CUDA-event timing of `N = 8` verify + commit (1 GDN layer = 2 MiB state).
+    const asym = twigPackTopology(cases[2].parents);
+    const ev0 = try cuda.Event.create(.{});
+    defer release(ev0.destroy());
+    const ev1 = try cuda.Event.create(.{});
+    defer release(ev1.destroy());
+    const ev2 = try cuda.Event.create(.{});
+    defer release(ev2.destroy());
+
+    const reps: u32 = 100;
+    for (0..16) |_| {
+        try cuda.launch(verify_fn, cfg, .{
+            dev_s_init,          dev_q,                 dev_k,       dev_v,          dev_gate,       dev_beta,   dev_y, dev_u,
+            asym.packed_parents, asym.packed_ancestors, @as(u32, 8), twig_n_v_heads, twig_n_k_heads, twig_scale,
+        });
+    }
+    try ev0.record(null);
+    for (0..reps) |_| {
+        try cuda.launch(verify_fn, cfg, .{
+            dev_s_init,          dev_q,                 dev_k,       dev_v,          dev_gate,       dev_beta,   dev_y, dev_u,
+            asym.packed_parents, asym.packed_ancestors, @as(u32, 8), twig_n_v_heads, twig_n_k_heads, twig_scale,
+        });
+    }
+    try ev1.record(null);
+    for (0..reps) |_| {
+        try cuda.launch(commit_fn, cfg, .{
+            dev_s_init,          dev_k,                 dev_u,       dev_gate,    dev_s_dst,
+            asym.packed_parents, asym.packed_ancestors, @as(u32, 7), @as(u32, 8), twig_n_v_heads,
+            twig_n_k_heads,
+        });
+    }
+    try ev2.record(null);
+    try ev2.synchronize();
+
+    const verify_us = (@as(f64, try cuda.Event.elapsedMs(ev0, ev1)) * 1000.0) / reps;
+    const commit_us = (@as(f64, try cuda.Event.elapsedMs(ev1, ev2)) * 1000.0) / reps;
+    std.debug.print(
+        "\n  [twig:timing] N=8 (32H x 128x128): verify={d:.2} us, commit={d:.2} us (30L est={d:.2} ms)\n",
+        .{ verify_us, commit_us, 30.0 * (verify_us + commit_us) / 1000.0 },
+    );
+}

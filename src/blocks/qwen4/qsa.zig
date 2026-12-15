@@ -11,6 +11,7 @@ const family = @import("root.zig");
 const sealkv = @import("sealkv.zig");
 const hc = @import("hc.zig");
 const ctx_mod = @import("ctx.zig");
+const twig = @import("twig.zig");
 
 const each = prim.each;
 const byWarp = prim.byWarp;
@@ -149,6 +150,36 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         };
         /// Level-1 fused QSA phases.
         pub const qsa_fused_phases: []const desc.Phase = qsa_fused_pre_select ++ qsa_kv_fill_phases ++ qsa_fused_post_select;
+
+        /// Opt-in Twig causal QSA tree attention visibility predicate (`#97`):
+        /// returns true iff tree node `query_node` may attend to KV position `kv_pos`
+        /// given committed prefix length `ctx_len`. Zero cost on linear decode PTX.
+        pub inline fn twigCanAttend(
+            packed_ancestors: u64,
+            n_nodes: u32,
+            ctx_len: u32,
+            query_node: u32,
+            kv_pos: u32,
+        ) bool {
+            return twig.TreeTopology.canAttendPacked(packed_ancestors, n_nodes, ctx_len, query_node, kv_pos);
+        }
+
+        /// Opt-in Twig causal QSA tree score masking helper (`#97`).
+        pub inline fn twigMaskScore(
+            packed_ancestors: u64,
+            n_nodes: u32,
+            ctx_len: u32,
+            query_node: u32,
+            kv_pos: u32,
+            score: f32,
+        ) f32 {
+            return if (twigCanAttend(packed_ancestors, n_nodes, ctx_len, query_node, kv_pos)) score else -std.math.inf(f32);
+        }
+
+        /// Opt-in Twig tree-aware RoPE position (`ctx_len + depth[query_node] - rope_delta`).
+        pub inline fn twigRopePos(topo: twig.TreeTopology, ctx_len: u32, rope_delta: u32, query_node: u32) u32 {
+            return topo.ropePos(ctx_len, query_node) - rope_delta;
+        }
 
         // ---- QSA (Qwen Sparse Attention + k-pool indexer + IMRoPE) ---------
 

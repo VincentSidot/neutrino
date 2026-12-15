@@ -17,6 +17,8 @@ pub const layer = @import("layer.zig");
 pub const prefill = @import("prefill.zig");
 /// SealKV 4-bit QSA KV compression (`RHT256 + asymmetric q4_1 blk32 + F16 sink`).
 pub const sealkv = @import("sealkv.zig");
+/// Twig parallel tree speculative decoding helpers and NVPTX GDN kernels (`#97`, arXiv:2608.01651).
+pub const twig = @import("twig.zig");
 
 /// Dimensions of a Qwen4 (`qwen4exp`) model.
 pub const Dims = struct {
@@ -428,6 +430,52 @@ pub fn MtpHead(comptime dims: Dims, comptime max_rows: u32, comptime draft_vocab
     };
 }
 
+test "qwen4 gdn and qsa twig opt-in hooks" {
+    const gdn = @import("gdn.zig");
+    const qsa = @import("qsa.zig");
+    const test_dims: Dims = .{
+        .d_model = 2048,
+        .hc_mult = 4,
+        .hc_low_rank = 256,
+        .n_head = 16,
+        .n_kv_head = 2,
+        .head_dim = 256,
+        .rope_dims = 64,
+        .rope_freq_base = 10_000_000.0,
+        .indexer_heads = 4,
+        .indexer_dim = 128,
+        .indexer_top_k = 2048,
+        .compress_ratio = 4,
+        .ssm_conv_kernel = 4,
+        .ssm_state_size = 128,
+        .ssm_n_group = 16,
+        .ssm_dt_rank = 32,
+        .ssm_d_inner = 4096,
+        .n_expert = 256,
+        .top_k = 8,
+        .d_ff = 512,
+        .d_ff_shared = 512,
+        .ple_dim = 2048,
+        .ple_conv_kernel = 4,
+        .ple_ngram_size = 3,
+        .vocab = 248320,
+        .norm_eps = 1e-6,
+    };
+    const gdn_ops = gdn.Ops(.{ .dims = test_dims, .kind = .delta_net });
+    const qsa_ops = qsa.Ops(.{ .dims = test_dims, .kind = .qsa });
+    try std.testing.expectEqual(@as(u32, 32), gdn_ops.twig_gdn_dims.n_v_heads);
+    try std.testing.expectEqual(@as(u32, 16), gdn_ops.twig_gdn_dims.n_k_heads);
+    try std.testing.expectEqual(@as(u32, 128), gdn_ops.twig_gdn_dims.head_dim);
+
+    const topo = twig.TreeTopology.asymmetricTop2Top3();
+    const pa = topo.packAncestors();
+    try std.testing.expect(qsa_ops.twigCanAttend(pa, topo.n_nodes, 64, 5, 64 + 1));
+    try std.testing.expect(!qsa_ops.twigCanAttend(pa, topo.n_nodes, 64, 5, 64 + 2));
+    try std.testing.expect(std.math.isNegativeInf(qsa_ops.twigMaskScore(pa, topo.n_nodes, 64, 5, 64 + 2, 0.75)));
+    try std.testing.expectEqual(@as(u32, 66), qsa_ops.twigRopePos(topo, 64, 0, 5));
+}
+
 test {
     _ = sealkv;
+    _ = twig;
 }

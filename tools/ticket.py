@@ -937,7 +937,29 @@ def cmd_close(root: str, args) -> int:
     )
     if unblocked:
         print("Unblocked: " + ", ".join(f"#{u}" for u in unblocked))
+    _remind_state_doc(root)
     return 0
+
+
+def _remind_state_doc(root: str) -> None:
+    """Print a gentle reminder if docs/STATE.md has not been refreshed today."""
+    state_rel = os.path.join("docs", "STATE.md")
+    state_path = os.path.join(root, state_rel)
+    if not os.path.isfile(state_path):
+        return
+    m = re.search(r"Last update:\s*(\d{4}-\d{2}-\d{2})", read_text(state_path))
+    last_date = m.group(1) if m else "unknown"
+    dirty = subprocess.run(
+        ["git", "-C", root, "status", "--porcelain", "--", state_rel],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if not dirty.stdout.strip() or last_date < today():
+        print(
+            f"Reminder: refresh {state_rel} (Last update: {last_date}) — "
+            f"and AGENTS.md if profiles/commands/harnesses changed."
+        )
 
 
 def _strip_marker(line: str, token: str, todo_col: int) -> Optional[str]:

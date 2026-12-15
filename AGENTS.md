@@ -1,16 +1,18 @@
 # neutrino
 
-A learning project: build an LLM inference engine around **fused kernels and a
-persistent megakernel**, in pure Zig, on **one RTX 3090** (sm_86, 24 GB,
-936 GB/s, no FP4/FP8 hardware), and measure how close it gets to the hardware
-limits.
+A learning project: build an LLM and multimodal GPU inference engine around
+**fused kernels**, in pure Zig, on **one RTX 3090** (sm_86, 24 GB, 936 GB/s
+HBM, PCIe Gen3 x16 ~12.7 GB/s, no FP4/FP8 hardware), and measure how close it
+gets to the hardware limits.
 
 The model is a pretext. The first target is **Inkling 2 Mini** (see
 `docs/models/inkling-2-mini.md`), chosen because it is latency-bound: that is
 where fusion matters most. The second (and active serving) target is
 **Qwen4-35B-A3B** (`qwen4exp`, see `docs/models/qwen4-35b-a3b.md`), proving the
 engine is generic across hybrid GDN + sparse QSA + MoE + PLE/Engram + native
-MTP architectures.
+MTP architectures — complemented by native pure-Zig NVPTX multimodal auxiliary
+engines (**Vision**, **STT**, **Streaming TTS**, **Audio Decision / Jev**, and
+**Image Gen / Edit**) all held at `0 MiB` VRAM at rest under `VramArbiter`.
 
 `docs/STATE.md` says where the engine is now: speed, precision policy,
 what is checked, open leads and decisions. Read it first and keep it true;
@@ -46,6 +48,10 @@ No CUDA C++, no `nvcc` in the build.
   `O(N²)` or per-token heap churn) so prototypes stay easy to harden.
 - **Understand the hardware.** Read the SASS; know the bandwidth and latency
   budget of each kernel.
+- **Keep `docs/STATE.md` true on every milestone.** Closing a feature or perf
+  ticket (`tools/ticket.py close`) includes updating `docs/STATE.md` (and
+  `AGENTS.md` if profiles, commands, or harnesses changed); `tools/doc_drift.py`
+  flags drift.
 
 ## Commands
 
@@ -65,21 +71,23 @@ zig build                                    # build default target
 zig build run -- …                           # run CLI info/tool
 zig build test                               # unit tests (default / Qwen4 + serve + tokenizer)
 zig build test -Dtarget-model=inkling2_mini  # unit tests + Inkling kernels
-zig build lint                               # zlinter; must pass (warnings allowed, errors not)
+zig build lint                               # zlinter; must pass with 0 errors and 0 warnings
 zig build fmt                                # format in place
 zig build profiles                           # list ZON build profiles in profiles/
-zig build build-serve -Dprofile=full-1m      # build zig-out/bin/neutrino-serve (see profiles/)
+zig build build-serve -Dprofile=voice-1m     # build zig-out/bin/neutrino-serve (see profiles/)
 zig build serve -Dprofile=solo-32k -- …      # build and launch OpenAI-compatible HTTP/SSE server
+./zig-out/bin/neutrino-serve --config …      # launch from .zon/.json config (template: configs/serve.example.zon)
 ```
 
 Key build options (combinable or selected via `-Dprofile=<name>`):
 - `-Dtarget-model=<name>`: `toy` (default), `inkling2_mini`, `qwen4_35b_a3b`, `qwen4_mtp`, etc.
-- `-Dprofile=<name>`: `full-1m`, `solo-32k`, `solo-1m`, `low-vram-elastic` (`profiles/*.zon`).
+- `-Dprofile=<name>`: `full-1m`, `voice-1m`, `solo-32k`, `solo-1m`, `low-vram-elastic` (`profiles/*.zon`).
 - `-Dact-bits=8|16`: activation quantisation (`16` default so Inkling fingerprints stay untouched; `8` for Qwen4 headline speed — see precision policy in `docs/STATE.md`).
 - `-Dmax-rows=N`, `-Dmax-slots=N`, `-Dprefill-rows=N`, `-Dmax-ctx=N`: batching, multi-client slots (`> 1` selects `ContinuousScheduler`), batched prefill chunk cap, and context ceiling.
 - `-Dkv-q8-0=true`, `-Dkv-q4-1=true` (SealKV `RHT256 + q4_1 + Sink16`), `-Dkv-host=true -Dkv-hot-blocks=N` (2-tier pinned host RAM + VRAM LRU).
-- `-Delastic-vram=true`: elastic MoE expert offloading (`160 x 104 MiB` VRAM slabs + host mirror, `--auto-vram`).
+- `-Delastic-vram=true`: elastic MoE expert offloading (`160 x 104 MiB` VRAM slabs + host mirror, `--auto-vram`, `--vram-ceiling`).
 - `-Dmtp-head-q4k=true`, `-Dmtp-draft-vocab=N`: compact MTP draft LM head.
+- `-Denable-stt=true`, `-Denable-tts=true`: compile native NVPTX STT (Cohere2) & TTS (VoXtream3+Mimi) backends into `neutrino-serve` (enabled in `voice-1m`).
 - `-Dfast-host=true`: `.Debug` host binary while GPU NVPTX kernels stay `.ReleaseFast` (`~8.3 s` host iteration); `-Dstrip=true` strips debug info from ReleaseSafe `neutrino-serve` (`~23 s`).
 
 GPU & reference harnesses (pass `-Dmodel=<gguf> -Dref=<ref_dir>` for Qwen4):
@@ -88,13 +96,18 @@ GPU & reference harnesses (pass `-Dmodel=<gguf> -Dref=<ref_dir>` for Qwen4):
   `test-qwen4-prefill`, `test-qwen4-kv2tier`, `test-qwen4-prefix-cache`,
   `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`,
   `test-qwen4-vision`.
+- Audio: `test-qwen4-stt` (`-Denable-stt=true`), `test-qwen4-tts`
+  (`-Denable-tts=true`), `test-jev`.
+- Image Gen: `test-image-gen-lot1`, `test-image-gen-vae`, `test-image-gen-dit`,
+  `test-image-gen-e2e`, `test-ideogram46`.
 
 Tickets live in `.tickets/` and are managed with `tools/ticket.py` (`list`,
-`show <id>`, `new`, `note <id>`, `close <id>`, `refs`). A git pre-commit hook
-(`.githooks/pre-commit`) runs `zig build lint` (advisory), `tools/ticket.py`
-marker check, and `zig build test` (blocking). Enable it once per clone with
-`git config core.hooksPath .githooks`; it uses `zig` from PATH, or `$ZIG` if
-set. Run `zig build fmt` before committing.
+`show <id>`, `new`, `note <id>`, `close <id>`, `refs`, `check`). A git
+pre-commit hook (`.githooks/pre-commit`) runs `zig build lint` (**blocking, 0
+errors & 0 warnings**), `tools/ticket.py check` (blocking on errors),
+`zig build test` (blocking), and `tools/doc_drift.py --staged` (advisory).
+Enable it once per clone with `git config core.hooksPath .githooks`; it uses
+`zig` from PATH, or `$ZIG` if set. Run `zig build fmt` before committing.
 
 The harnesses embed kernels assembled by `ptxas` when it is installed
 (`-Dcubin=false` embeds PTX for the driver to JIT at first load instead).
@@ -132,8 +145,10 @@ guards and watch it fail (add the breakage to `mutate`).
 
 ## Performance methodology
 
-- Know the ceiling: bytes read per token ÷ 936 GB/s for decode, FLOPs ÷ tensor
-  throughput for prefill. Report results as a fraction of it.
+- Know the ceiling: bytes read per token ÷ **936 GB/s** HBM for decode,
+  host↔GPU transfers ÷ **~12.7 GB/s** (PCIe Gen3 x16 on this machine) for
+  offload/DMA, and FLOPs ÷ Tensor Core throughput (~200 TOPS sustained INT8 at
+  350 W TDP) for prefill/DiT. Report results as a fraction of it.
 - Report decode tok/s and prefill tok/s separately, with the context length.
 - **Always record the GPU SM clock and temperature.** This card throttles
   (1800-1950 MHz normally, as low as 600 MHz when hot), and tok/s tracks the
@@ -259,3 +274,7 @@ is met. Steps are generic; the first target model is where they are proven.
    multi-row passes and stand-in draft transactions)*
 8. A second model, to prove the engine is generic. *(Done: Qwen4-35B-A3B on the
    same engine, `ServeSpec`, and reusable `src/blocks/ops/`)*
+9. Native multimodal auxiliary engines (`0 MiB` VRAM at rest under
+   `VramArbiter`). *(Done: INT8 `RHT128` Vision, Cohere2 STT, word-in/frame-out
+   VoXtream3+Mimi TTS, `9.7 ms` Qwen-Audio-3.1-Jev-Tiny, and `int8_convrot`
+   Qwen-Image-2.1 + Ideogram 4.6)*

@@ -3,27 +3,46 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-13.
+2026-12-15.
 
 ## Where the project is
 
-Two architectures run end to end on one **RTX 3090** (sm_86, 24 GB, 936 GB/s,
-strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
+Two LLM architectures and a full multimodal GPU serving stack run end to end on
+one **RTX 3090** (sm_86, 24 GB, 936 GB/s HBM, PCIe Gen3 x16 ~12.7 GB/s,
+strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
 
 1. **Qwen4-35B-A3B (`qwen4exp`, Unsloth `UD-IQ4_XS`, active serving target)**:
    40-layer hybrid GDN (30) + PLE/Engram (1, host `mmap`/`io_uring`) + sparse
    top-512 QSA (10) + 256+1 MoE + native MTP (`blk.40`), continuous batching
    up to `8` concurrent slots and `1M` pooled context (`SealKV q4_1` + 2-tier
-   pinned host KV), Elastic MoE VRAM (`--auto-vram`), multimodal Free Agent
-   Fork & Exact Merge (`/v1/sessions`), batched prefill (`r=1024`), ephemeral
-   multimodal vision (`--mmproj`, `Qwen4-35B-A3B-mmproj-BF16.gguf`, `0 MiB`
-   VRAM at rest, OpenAI `image_url`), L3 NVMe Merkle CoW disk cold store
-   (`--kv-disk-dir`, `--kv-disk-max-gib`), cache lifecycle control
-   (`/v1/cache/stats`, `/v1/cache/pin`, `DELETE /v1/cache/namespace/:id`,
-   `cache_namespace`/`cache_policy`), OpenAI HTTP/SSE server with tool calling
-   and zero-invalidation dynamic `allowed_tools` / `tool_mode` sampler masking,
-   embedded Web UI (`/`), and live metrics (`/metrics`).
-2. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
+   pinned host KV), Elastic MoE VRAM (`--auto-vram`, `--vram-ceiling`),
+   multimodal Free Agent Fork & Exact Merge (`/v1/sessions`), batched prefill
+   (`r=1024`), L3 NVMe Merkle CoW disk cold store (`--kv-disk-dir`,
+   `--kv-disk-max-gib`), cache lifecycle control (`/v1/cache/*`), OpenAI
+   HTTP/SSE server with tool calling, zero-invalidation dynamic `allowed_tools`
+   / `tool_mode` sampler masking, `--config <path>` (`.zon`/`.json`), embedded
+   Web UI (`/`), and live metrics (`/metrics`).
+2. **Multimodal Auxiliary GPU Stack (all `0 MiB` VRAM at rest under
+   `VramArbiter`)**:
+   - **Vision (`--mmproj`, `#67`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`
+     27L ViT + FP16 `HMMA.16816` FlashAttn + M-RoPE (`6.14×` faster, `-47 %`
+     VRAM vs BF16).
+   - **STT (`--stt-model`, `#73`)**: Cohere Transcribe 2.0 Nano (`Q4_K`/`Q8_0`,
+     24L FastConformer + 4L GQA, `POST /v1/audio/transcriptions`).
+   - **Streaming TTS (`--tts-dir`, `#74`, `#80`, `cbb19fe`)**: VoXtream3 +
+     Kyutai Mimi (`Q8_0`/FP16 + `dp4a` + per-frame CUDA Graphs), true word-in /
+     frame-out streaming (`POST /v1/audio/speech` & full-duplex
+     `/v1/audio/speech/stream`, `/v1/audio/warm`, `< 5 ms` barge-in abort).
+   - **Audio Decision (`--jev-model`, `#87`, `2479211`)**:
+     `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
+     backchannel, and FR vocal mood via `POST /v1/audio/decide` and
+     `/v1/audio/transcriptions?mood=true`).
+   - **Ephemeral Image Generation & Editing (`--image-dit`, `#83`)**:
+     `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
+     shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (Base/Turbo +
+     RGBA VAE) and **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE) via
+     `POST /v1/images/generations` & `/v1/images/edits` (`AutoPipeline`).
+3. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).
 
@@ -31,10 +50,10 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
 
 ### Speed (RTX 3090, `phases_graph`, `-Dact-bits=8`, SM ~1905–1975 MHz)
 
-| Workload / Mode | Config | Throughput | Latency | Peak VRAM | vs `llama.cpp` |
+| Workload / Mode | Config | Throughput | Latency | Peak VRAM | vs Reference |
 |---|---|---|---|---|---|
-| Single-token decode (`r=1`, F16 KV) | `p1` (ctx ~76) / `long1` (ctx ~2180) | **`185.6`** / **`167.7 tok/s`** | `5.4` / `6.0 ms` | `20,152 MiB` | **`+28–36 %`** (`136.5` @ ctx 76) |
-| Native MTP (`blk.40`, 32k `q8_0` VRAM) | `r=4`, `Q4_K+64k`, `K in {1..3}` | **`241–261`** (`343.4` `long1@256`) | draft `305 us` | `22,103 MiB` | **`+39–47 %`** (`187.4` `tech_en`) |
+| Single-token decode (`r=1`, F16 KV) | `p1` (ctx ~76) / `long1` (ctx ~2180) | **`185.6`** / **`167.7 tok/s`** | `5.4` / `6.0 ms` | `20,152 MiB` | **`+28–36 %`** vs `llama.cpp` (`136.5` @ ctx 76) |
+| Native MTP (`blk.40`, 32k `q8_0` VRAM) | `r=4`, `Q4_K+64k`, `K in {1..3}` | **`241–261`** (`343.4` `long1@256`) | draft `305 us` | `22,103 MiB` | **`+39–47 %`** vs `llama.cpp` (`187.4` `tech_en`) |
 | 1M ctx single-token (`kv_host`) | `kv_q4_1`, `hot=4096` (512k) / `q8_0` (1M) | **`114.7`** (512k) / **`95.1 tok/s`** (1M) | `8.7` / `10.5 ms` | `21,105–21,308 MiB` | — |
 | Multi-client continuous batch (`B=1/2/4/8`) | `1M` pooled (`kv_q4_1+host`, `S=8`) | **`144 / 197 / 305 / 415 tok/s`** | `6.9–19.3 ms/step` | `21,231 MiB` | (`429 tok/s` `B=8` @ 32k VRAM) |
 | Batched prefill (`r=1024`, F16 KV) | `1024` / `2048` tok (`max_ctx=4096`) | **`4,591`** / **`4,526 tok/s`** | `223` / `453 ms` | `21,081 MiB` | **`25.2x`** vs `r=1` |
@@ -42,7 +61,22 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
 | Live `full-1m --auto-vram` serve (`K<=5` + `Q4_K` MTP + MM Radix) | tech / code-edit / vision repeat | **`227.5`** / **`247.1`** / **`225.3 tok/s`** | MM Turn 2 `ttft 124 ms` (`99 %` hit) | `21,904–22,288 MiB` | `100.0%` MoE hit rate |
 | Free Agent Fork / Exact Branch Merge | `2055`-tok sparse (`4` forks) + multimodal (`#70`) | fork **`<= 364 us`** (`974 us` MM) | merge `30.6` / `50.0 ms` | `21,351–22,298 MiB` | 10/10 bit-exact + exact M-RoPE |
 | Elastic MoE VRAM (`-Delastic-vram=true`) | `160 x 104 MiB` slabs (`--auto-vram`) | **`171.0 tok/s`** @ 100 % | shrink `-4/-8 GiB` in `51 ms` | `12.9–21.3 GiB` | 32/32 bit-exact |
-| Ephemeral Vision (`--mmproj`, `#67`) | Pure-Zig JPEG/PNG + TF32 27L ViT + M-RoPE | `300` tok (`640x488`) | `337 ms` (incl. HtoD) | `0 MiB` at rest (`<= 22 GiB` peak) | KL **`2.07e-3`**, `cos 0.9980` |
+
+## Multimodal Auxiliary Engines (`VramArbiter`, `0 MiB` VRAM at rest)
+
+All auxiliary GPU models run pure-Zig `sm_86` NVPTX kernels (`0` register spills
+verified via `ptxas`), release 100 % of GPU VRAM on eviction (`0.00 MiB` leak),
+and coordinate VRAM headroom dynamically with `ElasticExpertPool` via
+`VramArbiter` (`src/serve/vram_arbiter.zig`).
+
+| Engine | Model / Precision | Warm Latency / Speed | Resident VRAM (Rest -> Warm) | Parity / Quality |
+|---|---|---|---|---|
+| **Vision** (`src/vision/`) | `Qwen4 mmproj` INT8 `RHT128` + `IMMA.16832` + FP16 HMMA FA | **`82.5 ms`** (`640×488`, `3.51×`) / **`177.7 ms`** (`1280×720`, **`6.14×`**) | `0 -> 454 MiB` (`-47 %` vs BF16) | `cos 0.996922`, E2E KL **`7.77e-4`**, exact top-1 |
+| **STT** (`src/audio/stt/`) | Cohere Transcribe 2.0 Nano (`Q4_K` / `Q8_0`, 13 kernels) | **`172.0 ms`** (`64× RT`, `Q4_K`) / `195.5 ms` (`56× RT`, `Q8_0`) on 11 s `jfk` | `0 -> ~0.85–1.06 GiB` (TTL) | Exact vs `CrispASR`, `3.95 %` FR WER, `0` silence hallucinations |
+| **TTS** (`src/audio/tts/`) | VoXtream3 + Mimi (`Q8_0`/FP16, `dp4a`, per-frame CUDA Graphs) | Direct TTFA **`~26–32.7 ms`**, **`RTF 0.091`** (`11× RT`); live `tau voice` TTFA **`188–229 ms`** | `0 -> ~0.72–0.94 GiB` (`-24 %` via `cbb19fe`, TTL) | `100 %` char-exact FR STT round-trip, Mimi `cos 0.9999`, `< 5 ms` barge-in |
+| **Audio Decide** (`src/audio/jev/`) | `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`, GPU Whisper mel + 4-slot prefix cache, 15 kernels) | **`9.66 ms`** E2E (`9.48 ms` GPU, **`73×`** vs CPU ONNX) | `0 -> +800 MiB` (`embed_tokens` `508 MiB` host/disk, TTL) | `mel cos 1.000000`, Mood `logits_cos 0.999985`, EOU `-11.47` vs `-11.43` |
+| **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`7.21 s`** warm (`1024×1024`, 6 steps = `1036 ms/step`, `63.7 TOPS` + `991 ms` VAE; **`2.36×`** vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage) | RGBA VAE `PSNR 52.11 dB`, E2E `SSIM 0.958` vs ComfyUI |
+| **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`~15.5 s`** compute (`1024×1024`, 12 steps = `1163 ms/step`, `70.7 TOPS` + `1415 ms` VAE; `23.0 s` cold T2I / `26.4 s` Edit HTTP) | `0 MiB` at rest (ephemeral stage-by-stage) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.73 dB`, DiT `cos 0.9994` |
 
 ### Precision policy & what "lossless" means (`#54`)
 
@@ -72,16 +106,21 @@ strict `<= 22 GiB` peak VRAM budget) through the same generic comptime engine:
   `64, 128, 256, 512, 1024` are **100 % bit-exact identical to each other** (`0`
   diff bytes across all 40 layers at fixed `qsa_prefill_splits`), with `2112`
   sparse KL `1.073e-5` (`r >= 512`, `splits=2`) / `1.916e-5` (`r < 512`,
-  `splits=4`) vs single-step `main_gpu` (`Q8_32` IMMA + BF16 WY GDN + FP16 HMMA
-  QSA vs `Q8_16` + FP32). Compact MTP draft heads (`Q4_K` / `64k`–`96k`
-  shortlist) affect draft acceptance only, never verified output tokens.
+  `splits=4`) vs single-step `main_gpu`. Compact MTP draft heads (`Q4_K` /
+  `64k`–`96k` shortlist) affect draft acceptance only, never verified output
+  tokens.
 
-### How to run Qwen4
+### How to run Qwen4 & multimodal serve
 
 ```sh
-zig build build-serve -Dprofile=full-1m
+# Multimodal voice + vision + Jev + image-gen server (recommended profile):
+zig build build-serve -Dprofile=voice-1m -Dstrip=true
+./zig-out/bin/neutrino-serve --config ~/.config/neutrino/voice.zon  # template: configs/serve.example.zon
+
+# Text/vision-only 1M context server:
+zig build build-serve -Dprofile=full-1m -Dstrip=true
 ./zig-out/bin/neutrino-serve --port 8081 --auto-vram --kv-disk-dir ~/.cache/neutrino-kv --kv-disk-max-gib 24
-# Other profiles: solo-32k, solo-1m, low-vram-elastic (`zig build profiles`)
+# All profiles (`zig build profiles`): full-1m, voice-1m, solo-32k, solo-1m, low-vram-elastic
 ```
 
 ## Inkling 2 Mini (`-Dtarget-model=inkling2_mini`)
@@ -108,39 +147,56 @@ against GPU ops and fused plan.
 
 ## Correctness
 
-`tools/check.py` verifies both models against `tests/fingerprints.json`:
-
-- **Default (`tools/check.py`, or `--model qwen4` / `--model inkling`)**:
-  - `zig build lint`, `zig build test` (default + `inkling2_mini`), `test-qwen4-tokenizer`.
-  - Inkling: `test-barrier` (1.3B words, 754k barriers, 0 wrong), `p1` fused +
-    context edges, `long1@1100`.
-  - Qwen4 (`-Dact-bits=8`): `qwen4:p1`, `qwen4:rows4` (4-row bit-exact vs
-    single steps), `qwen4:mtp` (native `blk.40` lossless parity on `p1`).
-- **`--full`**: adds Inkling `long1@2048` + `p1` CPU twin, and Qwen4
-  `qwen4:long1` (2112 sparse top-512), `qwen4:prefill` (`r=256`, KL bounds +
-  bit-exact pass-size state sweep `#55`), and `qwen4:scheduler` (Phases 1–5:
-  12-client stress, `swapOut`, CoW radix, Free Fork/Merge, cancel/merge `#47`).
-- **`tools/check.py mutate`**: 9 mutations (5 Inkling + 4 Qwen4:
-  `qwen4-cta-after`, `qwen4-dedup-mask`, `qwen4-page-table`,
-  `qwen4-alias-group`), all verified `CAUGHT`.
+- **Pre-commit gate (`.githooks/pre-commit`)**: blocking **0-error / 0-warning**
+  `zig build lint` (`d38cede`), blocking `zig build test`, blocking
+  `tools/ticket.py check`, plus advisory `tools/doc_drift.py --staged`.
+- **`tools/check.py`** verifies both LLM models against `tests/fingerprints.json`:
+  - **Default (`tools/check.py`, or `--model qwen4` / `--model inkling`)**:
+    `zig build lint`, `zig build test` (default + `inkling2_mini`),
+    `test-qwen4-tokenizer`, Inkling (`test-barrier`, `p1` fused + edges,
+    `long1@1100`), and Qwen4 (`qwen4:p1`, `qwen4:rows4`, `qwen4:mtp`).
+  - **`--full`**: adds Inkling `long1@2048` + `p1` CPU twin, and Qwen4
+    `qwen4:long1` (2112 sparse top-512), `qwen4:prefill` (`r=256`, KL bounds +
+    bit-exact pass-size sweep `#55`), and `qwen4:scheduler` (Phases 1–5 `#47`).
+  - **`tools/check.py mutate`**: 9 mutations (5 Inkling + 4 Qwen4), all
+    verified `CAUGHT`.
+- **Multimodal GPU harnesses** (run on demand per subsystem):
+  `test-qwen4-vision`, `test-qwen4-stt` (`-Denable-stt=true`), `test-qwen4-tts`
+  (`-Denable-tts=true`), `test-jev`, `test-image-gen-lot1`,
+  `test-image-gen-vae`, `test-image-gen-dit`, `test-image-gen-e2e`,
+  `test-ideogram46`.
 
 ## How to work on it
 
 See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
-- `tools/check.py` (correctness & mutations), `tools/bench.py` (`build`, `ab`,
-  `trace`), `tools/budget.py`, `tools/kernels.py` (`occupancy`, `pressure`,
-  `lines`), `tools/ptx_same.py`, `tools/ticket.py`.
+- `tools/check.py` (correctness & mutations), `tools/doc_drift.py` (doc/profile/ticket drift),
+  `tools/bench.py` (`build`, `ab`, `trace`), `tools/budget.py`,
+  `tools/kernels.py` (`occupancy`, `pressure`, `lines`), `tools/ptx_same.py`,
+  `tools/ticket.py`.
 - Use `-Dfast-host=true` (`8.3 s` host rebuild, GPU kernels stay `.ReleaseFast`),
   `-Dstrip=true` (`23.0 s` ReleaseSafe host rebuild), and `--ui-dir src/serve`
   when iterating on `neutrino-serve` or the Web UI (`#64`).
 
 ## Open leads, decisions & known holes
 
-### Open leads
-- **Multi-arch GPU targets (`#40` sm_61 Pascal, `#41` sm_120 Blackwell)**.
-- **Inkling single-CTA level chains**: packing small Inkling level chains
-  (`attn_mix_scale..8`) in one CTA's SMEM remains untried (`architecture.md`
-  section 45).
+### Open leads (tracked in `.tickets/`)
+- **Image Gen performance (`lot15-image-gen-perf`)**: `#85` Tensor Core
+  roofline (`65 -> 170+ TOPS` via `128×128`, 3-stage `cp.async`, `ldmatrix`,
+  L2 swizzle), `#86` async double-buffered PCIe streaming + prompt TE cache +
+  Ideogram 4.6 vs ComfyUI bench, `#95` TaylorSeer / `#96` DiCache.
+- **Serving architecture & runtime hardening (`lot16-*`)**: `#89` unified
+  `ResourceHook` + `src/cuda/transfer.zig` + `scheduler.zig`/`http.zig` split
+  -> `#88` `VramArbiter v2` atomic orchestrator -> `#90` (`prim.zig`,
+  `voxtream3.zig`, `build.zig`), `#92` hot-path DS (sampler SIMD+min-heap, BPE
+  `u64`, RadixPageCache SoA, ElasticMoE lazy decay, hub SPSC), `#77` allocator
+  audit, `#81` CLI/config consolidation, `#103` `std.log.scoped` + zero-alloc
+  `logFn`, `#91` solo session convergence.
+- **Voice UX (`lot14-voice`)**: `#104` VoXtream3 FR/EN diction & IPA tech
+  lexicon, `#105` multi-style `.vxp` LRU + dynamic `style`/`speaking_rate`,
+  `#82` live vision via NVDEC/OFA, `#106` next-gen TTS research.
+- **Research & multi-arch**: `#94` CASE MoE skipping, `#97`/`#102` Twig/EVICT
+  tree MTP, `#93` ASD, `#98` GateSight, `#99` LaTER, `#100` MoE-SpAc, `#101`
+  Bevy, `#84` dLLM, `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.
 
 ### Decisions
 - **Megakernel (Inkling & Qwen4)**: not pursued — on sm_86 inside a CUDA graph,
@@ -150,13 +206,15 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   (matches `llama.cpp` `Q8_1` path, better `long1` ppl than `act-bits=16`,
   `+16 %` decode & `4.6k tok/s` prefill); `-Dact-bits=16` remains default for
   Inkling.
+- **Auxiliary GPU residency (`#72`)**: every non-LLM engine (Vision, STT, TTS,
+  Jev-Tiny, Image Gen) keeps **`0 MiB` VRAM at rest** and allocates/evicts via
+  `VramArbiter` (`--vram-ceiling`, idle TTL, or ephemeral stage-by-stage drop).
 
 ### Known holes
 - **Full external audit of Qwen4 kernels (`#57`)**: targeted hazard audit of
-  `@min` narrowing, all 8 `ctaAfter` epilogues, radix `@atomicRmw` histograms
-  (fixed missing `ld.global.cg.u32` in `qsaIdxHistMultiCta`), SMEM bounds, and
-  quant unit tests is complete, but a line-by-line independent read of the
-  12,000 lines in `layer.zig` + `prefill.zig` has not been done yet.
+  `@min` narrowing, all 8 `ctaAfter` epilogues, radix `@atomicRmw` histograms,
+  SMEM bounds, and quant unit tests is complete, but a line-by-line independent
+  read of the 12,000 lines in `layer.zig` + `prefill.zig` has not been done yet.
 - **Inkling grid barrier**: verified by stress test and `barrier-fence` mutation,
   not yet converted to PTX `acq_rel.gpu` release/acquire with explicit memory
   clobbers (`docs/reviews/`).

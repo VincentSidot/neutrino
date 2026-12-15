@@ -647,7 +647,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
                                 smem[dim] = full[dim] * scale * norm_w[dim];
                             }
-                            asm volatile ("bar.warp.sync 0xffffffff;");
+                            asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
 
                             var q_vec: [8]f32 = undefined;
                             inline for (0..8) |off| q_vec[off] = smem[member * 8 + off];
@@ -692,7 +692,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 const dim = @as(u32, @intCast(grp)) * quant.float.row_lanes + member;
                                 smem[dim] = k_src[dim] * scale * norm_w[dim];
                             }
-                            asm volatile ("bar.warp.sync 0xffffffff;");
+                            asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
 
                             var k_vec: [8]f32 = undefined;
                             inline for (0..8) |off| k_vec[off] = smem[member * 8 + off];
@@ -1906,14 +1906,14 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 b0 -= 1;
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         const thresh_b0 = meta[0];
                         const gt0 = meta[1];
 
                         // Pass 2: middle 11-bit histogram [20:10] within thresh_b0.
                         bi = tid;
                         while (bi < hist_bins) : (bi += lanes) hist[bi] = 0;
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         p = tid;
                         while (p < n_pools) : (p += lanes) {
@@ -1922,7 +1922,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 _ = @atomicRmw(u32, &hist[(k >> 10) & 0x7FF], .Add, 1, .monotonic);
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         if (tid == 0) {
                             var acc: u32 = gt0;
@@ -1939,7 +1939,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 b1 -= 1;
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         const thresh_b1 = meta[2];
                         const gt1 = meta[3];
                         const hi22 = (thresh_b0 << 11) | thresh_b1;
@@ -1947,7 +1947,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         // Pass 3: low 10-bit histogram [9:0] within hi22.
                         bi = tid;
                         while (bi < 1024) : (bi += lanes) hist[bi] = 0;
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         p = tid;
                         while (p < n_pools) : (p += lanes) {
@@ -1956,7 +1956,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 _ = @atomicRmw(u32, &hist[k & 0x3FF], .Add, 1, .monotonic);
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         if (tid == 0) {
                             var acc: u32 = gt1;
@@ -1975,7 +1975,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 b2 -= 1;
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         const thresh_key = meta[4];
                         const need_eq = meta[5];
                         const eq_total = meta[6];
@@ -1991,7 +1991,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 top_keys[slot] = k;
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         if (!take_all_eq and tid == 0) {
                             var rem_eq = need_eq;
@@ -2007,7 +2007,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         // Pass 5: exact rank-sort of the 512 winners in SMEM -> write sel_cells.
                         inline for (0..2) |half| {
@@ -2292,7 +2292,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 return;
                             }
                         } else {
-                            if (pool_idx + 2 > n_pools or ((comptime kv_q4) and cell < sealkv.sink_tokens)) {
+                            // Never cache any pool overlapping the uncommitted/rollback window `[step.pos ..]` (#57).
+                            if (pool_idx >= b.step().pos / kpool or ((comptime kv_q4) and cell < sealkv.sink_tokens)) {
                                 if (lane == 0) sel_slots[rank] = 0xFFFF_FFFF;
                                 return;
                             }
@@ -2390,7 +2391,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             while (ci < vec_chunks) : (ci += lanes) {
                                 dst_v[ci] = src_v[ci];
                             }
-                            asm volatile ("bar.warp.sync 0xffffffff;");
+                            asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
                             if (lane == 0) {
                                 const victim_way = slot & 3;
                                 const clk = @atomicLoad(u32, &set_meta[12], .monotonic) + 1;
@@ -2562,7 +2563,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                             v_smem_s[(t_cell0 + 4) * q8_subs_per_head + t_lane] = q8HeadScalesConst(head1)[t_lane];
                                         }
                                     }
-                                    asm volatile ("bar.sync 0;");
+                                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                                     var scores: [tile_cells]f32 = undefined;
                                     inline for (0..tile_cells) |t_idx| {
@@ -2621,7 +2622,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                             if (t_lane < q8_subs_per_head) v_smem_s[(t_cell0 + 4) * q8_subs_per_head + t_lane] = q8HeadScalesConst(head1)[t_lane];
                                         }
                                     }
-                                    asm volatile ("bar.sync 0;");
+                                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                                     var t_idx: u32 = 0;
                                     while (t_idx < tile_len) : (t_idx += 1) {
@@ -2648,7 +2649,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         acc_hi = @mulAdd(@Vector(4, f32), w_v, v_hi, acc_hi * res_v);
                                     }
                                 }
-                                if (step + tile_cells < end) asm volatile ("bar.sync 0;");
+                                if (step + tile_cells < end) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             }
                         } else {
                             const k_smem = x.staged(@Vector(8, KvElem), 0);
@@ -2670,7 +2671,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         v_smem[t_cell0 * 32 + t_lane] = vec0;
                                         v_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
                                     }
-                                    asm volatile ("bar.sync 0;");
+                                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                                     // Compute all 8 scores in the tile first -> 1 rescale per 8 cells!
                                     var scores: [tile_cells]f32 = undefined;
@@ -2720,7 +2721,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                             v_smem[(t_cell0 + 4) * 32 + t_lane] = vec1;
                                         }
                                     }
-                                    asm volatile ("bar.sync 0;");
+                                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                                     var t_idx: u32 = 0;
                                     while (t_idx < tile_len) : (t_idx += 1) {
@@ -2745,7 +2746,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         acc_hi = @mulAdd(@Vector(4, f32), w_v, v_hi, acc_hi * res_v);
                                     }
                                 }
-                                if (step + tile_cells < end) asm volatile ("bar.sync 0;");
+                                if (step + tile_cells < end) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             }
                         }
 
@@ -2947,7 +2948,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     out_smem[x.lane * 8 + off] = o_vec[off] * mathx.fastSigmoid(gate[off]);
                                 }
                             }
-                            asm volatile ("bar.sync 0;");
+                            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         } else if (x.lane == 0) {
                             var tmp: [qsa_head_dim]f32 = undefined;
                             for (0..qsa_head_dim) |d| tmp[d] = out_smem[d];

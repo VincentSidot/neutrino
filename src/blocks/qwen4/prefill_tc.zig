@@ -917,7 +917,7 @@ pub fn prefillGemm(
                     var blk: u32 = 0;
                     while (blk < n_blocks) : (blk += 1) {
                         stageImmaSuperblock32(x, b, op, tile_t, need_sums, tile_start, tile_len, blk * 16);
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         if (comptime fmt == .q8_0) {
                             const w_blk0 = row0_ptr + @as(u64, blk) * 256;
@@ -952,7 +952,7 @@ pub fn prefillGemm(
                                     const qw = @as(Wide16, @ptrCast(@alignCast(warp_base + @as(u64, lr) * row_stride + qs_off))).*;
                                     qs_smem_v4[lr * 4 + (r_run4 ^ (lr & 3))] = qw;
                                 }
-                                asm volatile ("bar.warp.sync 0xffffffff;");
+                                asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
                                 var loc_pair: u32 = 0;
                                 while (loc_pair < 2) : (loc_pair += 1) {
                                     const swiz_lo: u32 = (loc_pair * 2) ^ (group_id & 3);
@@ -978,11 +978,11 @@ pub fn prefillGemm(
                                         imma1632AccumSub32Compact(x, tile_t, true, tile_len, sub32, group_id, tid, low0_lo | high0_lo, low1_lo | high1_lo, low0_hi | high0_hi, low1_hi | high1_hi, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
                                     }
                                 }
-                                if (half64 == 0) asm volatile ("bar.warp.sync 0xffffffff;");
+                                if (half64 == 0) asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
                             }
                         } else @compileError("prefillGemm IMMA unsupported format " ++ @tagName(fmt));
 
-                        if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;");
+                        if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
 
                     inline for (0..n_tiles) |nt| {
@@ -998,7 +998,7 @@ pub fn prefillGemm(
                         }
                     }
                     if (comptime !grid_tokens) {
-                        if (tile_start + tile_t < tile_end) asm volatile ("bar.sync 0;");
+                        if (tile_start + tile_t < tile_end) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
                 }
             }
@@ -1040,7 +1040,7 @@ pub fn prefillGemm(
             while (tile_start < live) : (tile_start += tile_t) {
                 const tile_len: u32 = @min(tile_t, live - tile_start);
                 stageOperandTile(x, b, op, tile_t, tile_start, tile_len, 0, subs);
-                asm volatile ("bar.sync 0;");
+                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                 var t: u32 = 0;
                 while (t < tile_len) : (t += 1) {
                     const base_w = t * one_words;
@@ -1048,7 +1048,7 @@ pub fn prefillGemm(
                     const total = quant.group.warpSum(quant.float.row_lanes, dot);
                     if (member == 0) b.reg(out_reg, tile_start + t)[row] = total;
                 }
-                if (tile_start + tile_t < live) asm volatile ("bar.sync 0;");
+                if (tile_start + tile_t < live) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
             }
         }
     };
@@ -1150,13 +1150,13 @@ pub fn prefillSplitKQ8Gemm(
                     while (blk < n_blocks) : (blk += 1) {
                         if (comptime fmt == .q5_k) {
                             stageImmaSuperblock32(x, b, op, tile_t, true, tile_start, tile_len, split * slice_subs + blk * 16);
-                            asm volatile ("bar.sync 0;");
+                            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             const b0 = w_ptr + @as(u64, blk) * 176;
                             const b1 = row1_ptr + @as(u64, split) * slice_bytes + @as(u64, blk) * 176;
                             imma1632AccumQ5KBlockCompact(x, tile_t, tile_len, b0, b1, group_id, tid, &accs, &accs_hi);
                         } else {
                             stageImmaSuperblock(x, b, op, tile_t, false, tile_start, tile_len, split * slice_subs + blk * 16);
-                            asm volatile ("bar.sync 0;");
+                            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             if (comptime coalesced_q8 and (row_stride % 16 == 0)) {
                                 const w_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * (rows_per_warp * 4);
                                 const w_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * (rows_per_warp * 16);
@@ -1171,7 +1171,7 @@ pub fn prefillSplitKQ8Gemm(
                                         const qw = @as(Wide16, @ptrCast(@alignCast(w_exp + @as(u64, lr) * row_stride + blk_off))).*;
                                         w_smem_v4[lr * 4 + (r_run4 ^ (lr & 3))] = qw;
                                     }
-                                    asm volatile ("bar.warp.sync 0xffffffff;");
+                                    asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
                                     var s32: u32 = 0;
                                     while (s32 < 2) : (s32 += 1) {
                                         const sub32: u32 = chunk64 * 2 + s32;
@@ -1197,7 +1197,7 @@ pub fn prefillSplitKQ8Gemm(
                                             }
                                         }
                                     }
-                                    if (chunk64 < 3) asm volatile ("bar.warp.sync 0xffffffff;");
+                                    if (chunk64 < 3) asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
                                 }
                             } else {
                                 const w_blk0 = w_ptr + @as(u64, blk) * 256;
@@ -1215,7 +1215,7 @@ pub fn prefillSplitKQ8Gemm(
                                 }
                             }
                         }
-                        if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;");
+                        if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
 
                     if (raw_row < out_rows) {
@@ -1237,7 +1237,7 @@ pub fn prefillSplitKQ8Gemm(
                         }
                     }
                     if (comptime !grid_tokens) {
-                        if (tile_start + tile_t < tile_end) asm volatile ("bar.sync 0;");
+                        if (tile_start + tile_t < tile_end) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
                 }
             }
@@ -1292,7 +1292,7 @@ pub fn prefillSplitKQ8Gemm(
             while (tile_start < live) : (tile_start += tile_t) {
                 const tile_len: u32 = @min(tile_t, live - tile_start);
                 stageOperandTile(x, b, op, tile_t, tile_start, tile_len, split * slice_subs, slice_subs);
-                asm volatile ("bar.sync 0;");
+                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                 var t: u32 = 0;
                 while (t < tile_len) : (t += 1) {
                     const base_w = t * one_words;
@@ -1306,7 +1306,7 @@ pub fn prefillSplitKQ8Gemm(
                     const total = quant.group.warpSum(quant.float.row_lanes, acc);
                     if (member == 0) b.reg(out_reg, tile_start + t)[split * out_rows + row] = total;
                 }
-                if (tile_start + tile_t < live) asm volatile ("bar.sync 0;");
+                if (tile_start + tile_t < live) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
             }
         }
     };
@@ -1422,7 +1422,7 @@ pub fn prefillFloatGemm(
                             const w_ptr = warp_w + @as(u64, lr) * (elems / 2) + kw_base + r_col * 4;
                             w_smem_v4[lr * 16 + r_col] = @as(Wide16, @ptrCast(@alignCast(w_ptr))).*;
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         inline for (0..8) |ks| {
                             const s_off = @as(u32, @intCast(ks)) * 8 + tid;
@@ -1441,7 +1441,7 @@ pub fn prefillFloatGemm(
                                 accs_hi[2 * nt + 1] = res.d3;
                             }
                         }
-                        if (k_base + k_chunk < elems) asm volatile ("bar.sync 0;");
+                        if (k_base + k_chunk < elems) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
                 } else if (comptime fmt == .f32) {
                     // K-chunk = 64 f32 -> 8 `m16n8k8` TF32 steps per chunk, 100%-coalesced `LDG.E.128` weights.
@@ -1467,7 +1467,7 @@ pub fn prefillFloatGemm(
                             const wf = @as(Wide16F, @ptrCast(@alignCast(w_ptr))).*;
                             w_smem_v4[lr * 16 + r_col] = .{ cvtTf32(wf[0]), cvtTf32(wf[1]), cvtTf32(wf[2]), cvtTf32(wf[3]) };
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         inline for (0..8) |ks| {
                             const s_off = @as(u32, @intCast(ks)) * 8 + tid;
@@ -1486,7 +1486,7 @@ pub fn prefillFloatGemm(
                                 accs_hi[2 * nt + 1] = res.d3;
                             }
                         }
-                        if (k_base + k_chunk < elems) asm volatile ("bar.sync 0;");
+                        if (k_base + k_chunk < elems) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
                 } else @compileError("prefillFloatGemm unsupported format " ++ @tagName(fmt));
 
@@ -1503,7 +1503,7 @@ pub fn prefillFloatGemm(
                     }
                 }
                 if (comptime !grid_tokens) {
-                    if (tile_start + tile_t < tile_end) asm volatile ("bar.sync 0;");
+                    if (tile_start + tile_t < tile_end) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                 }
             }
         }
@@ -1618,7 +1618,7 @@ pub fn hcMixPrefill(
                         @as(DWide, @ptrCast(@alignCast(dst_ptr + off))).* = val;
                         smem_v[four] = val;
                     }
-                    if (comptime builtin.cpu.arch == .nvptx64) asm volatile ("bar.sync 0;");
+                    if (comptime builtin.cpu.arch == .nvptx64) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     if (sub < subs_per_stream / 2) {
                         const sub_out = stream * subs_per_stream + sub * 2;
                         quantizeSub32(
@@ -1761,7 +1761,7 @@ pub fn hcMixPrefill(
                 const Wide16 = *align(16) addrspace(w_space) const @Vector(4, u32);
 
                 stageImmaSuperblock(x, b, lo_op, tile_t, need_sums, tile_start, tile_len, 0);
-                asm volatile ("bar.sync 0;");
+                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                 var mixed_lo: [2 * n_tiles]f32 = @splat(0);
                 var mixed_hi: [2 * n_tiles]f32 = @splat(0);
@@ -1860,7 +1860,7 @@ pub fn hcMixPrefill(
                         }
                     }
                 }
-                asm volatile ("bar.sync 0;");
+                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                 // Stage `cur_smem[tile_t][64]` for coalesced `STG.E.128` to `cur` + fused parallel `quantizeSub32`.
                 const cur_smem = x.staged(f32, 0);
@@ -1876,7 +1876,7 @@ pub fn hcMixPrefill(
                         cur_smem[t1 * 64 + local_col1] = mixed_hi[2 * nt + 1] * inv_hc;
                     }
                 }
-                asm volatile ("bar.sync 0;");
+                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                 const cur_smem_v4 = x.staged(@Vector(4, f32), 0);
                 const total_v4 = tile_len * 16;
                 var v_idx = x.lane;
@@ -1976,7 +1976,7 @@ pub fn hcMixPrefill(
                 while (tile_start < live) : (tile_start += tile_t) {
                     const tile_len: u32 = @min(tile_t, live - tile_start);
                     stageOperandTile(x, b, lo_op, tile_t, tile_start, tile_len, 0, lo_subs);
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     var t: u32 = 0;
                     while (t < tile_len) : (t += 1) {
@@ -1995,7 +1995,7 @@ pub fn hcMixPrefill(
                         }
                         if (member == 0) b.regEntry("cur", tok, out_entry)[col] = mixed * inv_hc;
                     }
-                    if (tile_start + tile_t < live) asm volatile ("bar.sync 0;");
+                    if (tile_start + tile_t < live) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                 }
             }
         };

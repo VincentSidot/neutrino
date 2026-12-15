@@ -217,10 +217,7 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `VramArbiter` (`--vram-ceiling`, idle TTL, or ephemeral stage-by-stage drop).
 
 ### Known holes
-- **Full external audit of Qwen4 kernels (`#57`)**: targeted hazard audit of
-  `@min` narrowing, all 8 `ctaAfter` epilogues, radix `@atomicRmw` histograms,
-  SMEM bounds, and quant unit tests is complete, but a line-by-line independent
-  read of the 12,000 lines in `layer.zig` + `prefill.zig` has not been done yet.
+- **Qwen4 kernel audit (`#57`)**: **closed** (`2026-12-15`, 100% line-by-line audit across 26 files / 18,053 lines; fixed missing `.memory = true` clobbers on `bar.sync`/`atom.global.acq_rel`, `qsaKvFill` solo `live >= 5` off-by-one guard, `ctx.zig` `stateRows()`, `prim.floatGemv` `u64` offset, `ops/attn` `align(2)`, and `ple.zig` `io_uring` CQE drain; full Inkling + Qwen4 `tools/check.py` green). Remaining minor notes tracked in `#57`: dead `moeTopKWarp` cleanup, `moe_exp_active` explicit width, and `gdnDeltaUpdateSq` distinct-slot-per-row invariant in multi-client mode.
 - **Inkling grid barrier**: verified by stress test and `barrier-fence` mutation,
   not yet converted to PTX `acq_rel.gpu` release/acquire with explicit memory
   clobbers (`docs/reviews/`).

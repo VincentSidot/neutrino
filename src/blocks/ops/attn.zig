@@ -90,12 +90,12 @@ pub fn PagedKv(comptime cfg: PagedKvConfig) type {
         }
 
         /// Mutable pointer to per-subblock F16 scales following the quantized `i8` head payload.
-        pub inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
+        pub inline fn q8HeadScalesPtr(head_ptr: anytype) [*]align(2) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) f16 {
             return @ptrCast(@alignCast(head_ptr + cfg.head_dim));
         }
 
         /// Const pointer to per-subblock F16 scales following the quantized `i8` head payload.
-        pub inline fn q8HeadScalesConst(head_ptr: anytype) [*]align(16) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const f16 {
+        pub inline fn q8HeadScalesConst(head_ptr: anytype) [*]align(2) addrspace(@typeInfo(@TypeOf(head_ptr)).pointer.attrs.@"addrspace" orelse .generic) const f16 {
             return @ptrCast(@alignCast(head_ptr + cfg.head_dim));
         }
 

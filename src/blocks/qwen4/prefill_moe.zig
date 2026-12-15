@@ -154,7 +154,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const smem_cnt = x.staged(u32, 0);
                     const smem_off = x.staged(u32, dims.n_expert * 4);
                     smem_cnt[tid] = 0;
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     const total_v4 = live * (dims.top_k / 4);
                     var load_i = tid;
@@ -168,7 +168,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             _ = @atomicRmw(u32, &smem_cnt[vec[j]], .Add, 1, .monotonic);
                         }
                     }
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     b.regInts("moe_exp_count", 0)[tid] = smem_cnt[tid];
 
@@ -210,7 +210,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             active_dst[dims.n_expert] = n_active;
                         }
                     }
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     const items_dst = b.regInts("moe_exp_items", 0);
                     load_i = tid;
@@ -298,11 +298,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         while (blk < n_blocks) : (blk += 1) {
                             if (comptime gate_fmt == .q5_k) {
                                 stageImmaSuperblock32(x, b, cur_op, tile_t, true, tile_start, tile_len, blk * 16);
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                                 imma1632AccumQ5KBlockCompact(x, tile_t, tile_len, w_row0 + @as(u64, blk) * 176, w_row1 + @as(u64, blk) * 176, group_id, tid, &accs_lo, &accs_hi);
                             } else {
                                 stageImmaSuperblock(x, b, cur_op, tile_t, false, tile_start, tile_len, blk * 16);
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                                 const w_blk0 = w_row0 + @as(u64, blk) * 256;
                                 const w_blk1 = w_row1 + @as(u64, blk) * 256;
                                 var sub32: u32 = 0;
@@ -317,7 +317,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     imma1632AccumSub32(x, tile_t, false, tile_len, sub32, group_id, tid, w0, w1, w2, w3, ws0, ws1, 0, 0, &accs_lo, &accs_hi);
                                 }
                             }
-                            asm volatile ("bar.sync 0;");
+                            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         }
 
                         // Reuse SMEM for `hid[tile_t][32]` (`2 KiB`): gate warps write `silu(g)`, up warps multiply `u`.
@@ -340,7 +340,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (is_up != 0) {
                             inline for (0..n_tiles) |nt| {
                                 const t0: u32 = @intCast(nt * 8 + tid * 2);
@@ -355,7 +355,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (x.lane < tile_len) {
                             const tok = tile_start + x.lane;
                             quantizeSub32(
@@ -408,7 +408,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     while (tile_start < live) : (tile_start += tile_t) {
                         const tile_len: u32 = @min(tile_t, live - tile_start);
                         stageOperandTile(x, b, cur_op, tile_t, tile_start, tile_len, 0, subs);
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         var g_vals: [tile_t]f32 = undefined;
                         {
                             const gate_share = quant.rows.formatRowLoad(gate_fmt, gate_row, width, member);
@@ -431,12 +431,12 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (x.lane < tile_len) {
                             const tok = tile_start + x.lane;
                             quant.act.quantizeSub(quant.rows.act_order, hid + x.lane * per_cta, b.regInts("shexp_hq", tok) + sub_in_pick * quant.act.words, &b.reg("shexp_hs", tok)[sub_in_pick], &b.regAs(i32, "shexp_hn", tok)[sub_in_pick]);
                         }
-                        if (tile_start + tile_t < live) asm volatile ("bar.sync 0;");
+                        if (tile_start + tile_t < live) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
                 }
             };
@@ -538,9 +538,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             var blk: u32 = 0;
                             while (blk < n_blocks) : (blk += 1) {
                                 stageIndirectImmaSuperblock32(x, b, cur_op, tile_t, true, items_ptr, offset + k_base, tile_len, 0, blk * 16);
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                                 imma1632AccumQ5KBlockCompact(x, tile_t, tile_len, w_row0 + @as(u64, blk) * 176, w_row1 + @as(u64, blk) * 176, group_id, tid, &accs_lo, &accs_hi);
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             }
                         } else {
                             // Preload all 8 block headers (64 contiguous bytes/row) via coalesced `LDG.E.128`.
@@ -560,7 +560,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     const lr: u32 = r_sub + @as(u32, @intCast(g)) * 4;
                                     w_smem_v4[lr * 8 + (r_run ^ (lr & 7))] = @as(Wide16, @ptrCast(@alignCast(w_exp + @as(u64, lr) * row_stride + blk_off))).*;
                                 }
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                                 const src_lane = group_id * 4 + (blk >> 1);
                                 const odd = (blk & 1) != 0;
@@ -601,7 +601,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         &accs_hi,
                                     );
                                 }
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             }
                         }
 
@@ -624,7 +624,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (is_up != 0) {
                             inline for (0..n_tiles) |nt| {
                                 const t0: u32 = @intCast(nt * 8 + tid * 2);
@@ -639,7 +639,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (x.lane < tile_len) {
                             const t_idx = x.lane;
                             const pk = items_ptr[offset + k_base + t_idx];
@@ -705,7 +705,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     while (k_base < count) : (k_base += tile_t) {
                         const tile_len: u32 = @min(tile_t, count - k_base);
                         stageIndirectOperandTile(x, b, cur_op, items_ptr, offset + k_base, tile_len, 0, subs);
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         var g_vals: [tile_t]f32 = @splat(0);
                         {
                             const gate_share = quant.rows.formatRowLoad(gate_fmt, gate_row, width, member);
@@ -728,7 +728,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (x.lane < tile_len) {
                             const pk = items_ptr[offset + k_base + x.lane];
                             const tok = pk >> 3;
@@ -736,7 +736,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const sub = pick * subs_ff + sub_in_pick;
                             quant.act.quantizeSub(quant.rows.act_order, hid + x.lane * per_cta, b.regInts("moe_hq", tok) + sub * quant.act.words, &b.reg("moe_hs", tok)[sub], &b.regAs(i32, "moe_hn", tok)[sub]);
                         }
-                        if (k_base + tile_t < count) asm volatile ("bar.sync 0;");
+                        if (k_base + tile_t < count) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
                 }
             };
@@ -815,9 +815,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             var blk: u32 = 0;
                             while (blk < n_blocks) : (blk += 1) {
                                 stageIndirectImmaSuperblock32(x, b, moe_op, tile_t, true, items_ptr, offset + k_base, tile_len, subs_ff, blk * 16);
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                                 imma1632AccumQ5KBlockCompact(x, tile_t, tile_len, down_row0 + @as(u64, blk) * 176, down_row1 + @as(u64, blk) * 176, group_id, tid, &accs_lo, &accs_hi);
-                                if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;");
+                                if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             }
                         } else {
                             const q_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * 128;
@@ -832,7 +832,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     const qw = @as(Wide16, @ptrCast(@alignCast(down_exp + @as(u64, lr) * row_stride + blk_off))).*;
                                     q_smem_v4[lr * 8 + (r_run ^ (lr & 7))] = qw;
                                 }
-                                asm volatile ("bar.sync 0;");
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                                 const hdr0 = @as(Wide16, @ptrCast(@alignCast(down_row0 + 128 * n_blocks + @as(u64, blk) * 16))).*;
                                 const hdr1 = @as(Wide16, @ptrCast(@alignCast(down_row1 + 128 * n_blocks + @as(u64, blk) * 16))).*;
@@ -852,7 +852,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     const w_a3 = if ((tid & 2) != 0) (ql1_hi >> 4) & 0x0f0f0f0f else ql1_hi & 0x0f0f0f0f;
                                     imma1632AccumSub32(x, tile_t, true, tile_len, @intCast(sub32), group_id, tid, w_a0, w_a1, w_a2, w_a3, f0.scale, f1.scale, f0.min, f1.min, &accs_lo, &accs_hi);
                                 }
-                                if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;");
+                                if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             }
                         }
 
@@ -916,7 +916,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     while (k_base < count) : (k_base += tile_t) {
                         const tile_len: u32 = @min(tile_t, count - k_base);
                         stageIndirectOperandTile(x, b, moe_op, items_ptr, offset + k_base, tile_len, subs_ff, subs_ff);
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         var t: u32 = 0;
                         while (t < tile_len) : (t += 1) {
                             const base_w = t * one_words;
@@ -927,7 +927,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 b.reg("moe_down", pk >> 3)[(pk & 7) * width + row] = total;
                             }
                         }
-                        if (k_base + tile_t < count) asm volatile ("bar.sync 0;");
+                        if (k_base + tile_t < count) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
                 }
             };

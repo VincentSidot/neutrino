@@ -393,15 +393,21 @@ pub const Table = struct {
 
         var cqes: [max_heads]std.os.linux.io_uring_cqe = undefined;
         var reaped: u32 = 0;
+        var first_err: ?ReadError = null;
+        // Drain every submitted CQE before returning an error so the ring stays synchronized (#57).
         while (reaped < n_reqs) {
             const got = dir_ring.ring.copy_cqes(cqes[0 .. n_reqs - reaped], n_reqs - reaped) catch return error.DirectIoFailed;
             for (cqes[0..got]) |cqe| {
                 const idx: usize = @intCast(cqe.user_data);
-                if (cqe.res < 0) return error.DirectIoFailed;
-                if (@as(usize, @intCast(cqe.res)) < in_pages[idx] + row_len) return error.Truncated;
+                if (cqe.res < 0) {
+                    if (first_err == null) first_err = error.DirectIoFailed;
+                } else if (@as(usize, @intCast(cqe.res)) < in_pages[idx] + row_len) {
+                    if (first_err == null) first_err = error.Truncated;
+                }
             }
             reaped += got;
         }
+        if (first_err) |err| return err;
 
         for (0..rows.len) |idx| {
             const raw = dir_ring.buf[idx * direct_slot_bytes + in_pages[idx] ..][0..row_len];

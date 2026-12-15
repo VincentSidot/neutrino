@@ -1,7 +1,7 @@
 ---
 id: 57
 title: Review: the Qwen4 kernels were only sampled (12 000 lines in layer.zig and prefill.zig)
-status: OPEN
+status: CLOSED
 priority: medium
 area: kernels
 target: review-2026-12-10
@@ -27,6 +27,7 @@ Source: read-only review of 2026-12-10 at commit `5265767` (nothing compiled, no
 - 2026-12-10 created (OPEN)
 - 2026-12-11 note: Targeted hazard audit completed across src/blocks/qwen4/{layer,prefill,sealkv}.zig, src/blocks/ops/attn.zig, src/quant/{iq4,k_quants,q6_k}.zig, and src/weights/ple.zig: (1) all @min calls checked for integer narrowing trap (0 defects); (2) all 8 ctaAfter epilogues checked (only gdn_delta_update_sq and moe_router use cross-CTA atomics, both follow acq_rel + bar.sync + ld.global.cg); (3) all @atomicRmw histograms checked — found 1 missing L1 bypass on global g_hist[b0] read in qsaIdxHistMultiCta (layer.zig:2684), hardened to ld.global.cg.u32 in commit 4659a89; (4) multi-row cross-row reads guarded by qwen4:rows4 + qwen4-dedup-mask mutation; (5) host slot/pos/page-table bounds guarded in #60; (6) all SMEM <= 24 KiB on 2-CTA/SM kernels and all quant decoders have bit-exact ggml unit tests.
 - 2026-12-13 note: Split layer.zig (7,242 -> 234 lines) and prefill.zig (5,573 -> 190 lines) into focused subsystem modules (hc, head, ctx, qsa, gdn, moe, prefill_tc, prefill_gdn, prefill_qsa, prefill_moe), verified 100% PTX-identical via tools/ptx_same.py across 307,839 lines of full-1m decode/prefill/MTP PTX.
+- 2026-12-15 OPEN -> CLOSED: Independent 100% line-by-line review completed across 26 files (18,053 lines: all src/blocks/qwen4/*.zig, blocks/prim.zig, blocks/ops/*.zig, quant/{iq4,k_quants,q6_k,group,act}.zig, weights/ple.zig). Verified clean: all 44 @min sites (0 narrowing bugs), 1M ctx u64 addressing, SMEM budgets <= 46.5 KiB, IMMA/HMMA prefill & WY GDN & SealKV & quant decoders. Fixed all high-priority + safe low findings: (HIGH-1) added .memory = true clobbers to all bar.sync, bar.warp.sync, membar.gl, atom.global.acq_rel, and st.global.relaxed inline PTX across kernels/exec.zig and blocks/qwen4/{gdn,moe,qsa,prefill_tc,prefill_qsa,prefill_gdn,prefill_moe}.zig; (HIGH-2) fixed qsaKvFill solo !paged off-by-one uncommitted-pool guard (pool_idx >= step.pos / kpool) in qsa.zig; (LOW-2) ctx.zig ring capacities use cfg.stateRows(); (LOW-4) prim.floatGemv uses u64 row offset; (LOW-5) ops/attn.zig q8HeadScales align(2); (LOW-6) ple.zig gatherDirect drains all submitted io_uring CQEs before returning error. Full tools/check.py (Inkling + Qwen4 p1/rows4/mtp/barrier/tokenizer/lint) 100% PASS.
 
 ## Attachments
 

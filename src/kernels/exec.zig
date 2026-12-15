@@ -28,12 +28,12 @@ pub const stamps = struct {
 
 /// Barrier across the threads of one CTA.
 pub inline fn blockBarrier() void {
-    asm volatile ("bar.sync 0;");
+    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 }
 
 /// Makes the calling thread's earlier global writes visible device-wide.
 inline fn fence() void {
-    asm volatile ("membar.gl;");
+    asm volatile ("membar.gl;" ::: .{ .memory = true });
 }
 
 /// One butterfly step: the value of the lane whose index differs by `mask`.

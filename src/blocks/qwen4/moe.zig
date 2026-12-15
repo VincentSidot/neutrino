@@ -151,17 +151,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const old = asm volatile ("atom.global.acq_rel.gpu.add.u32 %[old], [%[ptr]], 1;"
                                 : [old] "=r" (-> u32),
                                 : [ptr] "l" (done_ptr),
-                            );
+                                : .{ .memory = true });
                             const is_last: u32 = @intFromBool(old == n_rows - 1);
                             if (is_last != 0) {
                                 asm volatile ("st.global.relaxed.gpu.u32 [%[ptr]], 0;"
                                     :
                                     : [ptr] "l" (done_ptr),
-                                );
+                                    : .{ .memory = true });
                             }
                             x.staged(u32, flag_off)[0] = is_last;
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (x.staged(u32, flag_off)[0] == 0) return;
 
                         const warp_id = x.lane / quant.float.row_lanes;
@@ -255,7 +255,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
 
                         if (comptime cfg.max_rows > 1) {
-                            asm volatile ("bar.sync 0;");
+                            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             const dedup_lanes: u32 = if (cfg.max_rows <= 4) quant.float.row_lanes else 2 * quant.float.row_lanes;
                             if (x.lane < dedup_lanes) {
                                 const total_slots = live * dims.top_k;
@@ -318,7 +318,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 } else {
                                     const smem_masks = x.staged(u32, masks_off);
                                     if (lane == 0) smem_masks[warp_id] = warp_first_mask;
-                                    asm volatile ("bar.sync 1, 64;");
+                                    asm volatile ("bar.sync 1, 64;" ::: .{ .memory = true });
                                     const mask_lo = smem_masks[0];
                                     const mask_hi = smem_masks[1];
                                     if (is_first) {

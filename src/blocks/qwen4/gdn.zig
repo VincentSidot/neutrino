@@ -540,17 +540,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const old = asm volatile ("atom.global.acq_rel.gpu.add.u32 %[old], [%[ptr]], 1;"
                                 : [old] "=r" (-> u32),
                                 : [ptr] "l" (done_ptr),
-                            );
+                                : .{ .memory = true });
                             const is_last: u32 = @intFromBool(old == ctas_per_head - 1);
                             if (is_last != 0) {
                                 asm volatile ("st.global.relaxed.gpu.u32 [%[ptr]], 0;"
                                     :
                                     : [ptr] "l" (done_ptr),
-                                );
+                                    : .{ .memory = true });
                             }
                             x.staged(u32, flag_off)[0] = is_last;
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (x.staged(u32, flag_off)[0] == 0) return;
 
                         // Read `gdn_attn_out` via `.cg` (L2 cache-global) so
@@ -584,7 +584,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 gated[k] = (vals[k] * scale * norm_w[k]) * mathx.fastSigmoid(z_vec[k]);
                             }
                             @as(*align(16) addrspace(.shared) @Vector(4, f32), @ptrCast(@alignCast(warp_smem + member * 4))).* = gated;
-                            asm volatile ("bar.warp.sync 0xffffffff;");
+                            asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
 
                             if (member < subs_per_head) {
                                 const sub = head * subs_per_head + member;
@@ -596,7 +596,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     &b.regAs(i32, gdn_op.sums, tok)[sub],
                                 );
                             }
-                            asm volatile ("bar.warp.sync 0xffffffff;");
+                            asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
                         }
                     } else {
                         const cta_in_head = (first / (per_cta * quant.float.row_lanes)) % ctas_per_head;

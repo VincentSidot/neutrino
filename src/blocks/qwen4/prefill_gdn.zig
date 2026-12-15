@@ -393,7 +393,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         smem_g[member] = g_cum;
                         smem_beta[member] = b_val;
                     }
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     // Compute BOTH K K^T and Q K^T (`32 x 32` each) in one pass over `smem_k_u32`.
                     var kk_acc: [2][4]f32 = .{ @splat(0), @splat(0) };
@@ -445,7 +445,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             b.regInts("gdn_wy_tp", chunk_start + r1)[tp_head_off + 16 + (c0 >> 1)] = packBf16x2(d10 * qk_acc[nt][2], d11 * qk_acc[nt][3]);
                         }
                     }
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     // Invert M = I + A -> T (`bf16`) in `smem_t_bf16`, then store `T` coalesced to `gdn_wy_tp`.
                     if (warp == 0) {
@@ -467,7 +467,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             }
                         }
                     }
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     idx = x.lane;
                     while (idx < chunk_len * 16) : (idx += 128) {
@@ -559,7 +559,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     while (idx < 16 * 32) : (idx += 128) {
                         smem_s_v4[idx] = @as(S4Const, @ptrCast(@alignCast(s_src + @as(u64, idx) * 4))).*;
                     }
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                     const tp_head_off = head * 32;
                     const v_head_off = 2 * qk_width + head * head_dim + v_base;
@@ -608,7 +608,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             smem_exp_g[member] = fastExp2(g_cum * log2_e);
                             smem_exp_g_end[member] = fastExp2((g_end - g_cum) * log2_e);
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         // Step 1: KS = K @ S^T (`32 x 16`, 8 BF16 MMAs/warp) -> RHS into `smem_rhs`.
                         var ks_d0: f32 = 0;
@@ -642,7 +642,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         smem_rhs[r0 * 16 + cv1] = b_r0 * (v01 - eg_r0 * ks_d1);
                         smem_rhs[r1 * 16 + cv0] = b_r1 * (v10 - eg_r1 * ks_d2);
                         smem_rhs[r1 * 16 + cv1] = b_r1 * (v11 - eg_r1 * ks_d3);
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         // Step 2: U_eff = T @ RHS (`32 x 16`, 2 BF16 MMAs/warp) -> `smem_ueff`.
                         var u_d0: f32 = 0;
@@ -669,7 +669,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         smem_ueff[r0 * 16 + cv1] = u_d1;
                         smem_ueff[r1 * 16 + cv0] = u_d2;
                         smem_ueff[r1 * 16 + cv1] = u_d3;
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         // Step 3: Stage P into `smem_tp_u32` (T is dead!) and stream Q into `smem_qt_u32` for QS = Q @ S^T.
                         idx = x.lane;
@@ -700,7 +700,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                     smem_qt_u32[t * 16 + m * 2 + 1] = 0;
                                 }
                             }
-                            asm volatile ("bar.sync 0;");
+                            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                             inline for (0..2) |k_s| {
                                 const kw: u32 = @intCast(k_s * 8);
                                 const a0 = smem_qt_u32[r0 * 16 + kw + tid];
@@ -716,7 +716,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 qs_d2 = rs.d2;
                                 qs_d3 = rs.d3;
                             }
-                            asm volatile ("bar.sync 0;");
+                            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         }
 
                         // Step 4: O = gdn_scale * (exp_g * QS + P @ U_eff) (`2` BF16 MMAs/warp) -> `gdn_attn_out`.
@@ -750,7 +750,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
 
                         // Step 5: S <- exp(G[31]) * S + U_eff_tilde^T @ K (`8` BF16 MMAs/warp).
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         idx = x.lane;
                         while (idx < 16 * 16) : (idx += 128) {
                             const v_r = idx >> 4;
@@ -759,7 +759,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             const ue1 = smem_ueff[(t_p + 1) * 16 + v_r] * smem_exp_g_end[t_p + 1];
                             smem_tp_u32[v_r * 16 + (idx & 15)] = packBf16x2(ue0, ue1);
                         }
-                        asm volatile ("bar.sync 0;");
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 
                         const exp_g_total = smem_exp_g[31];
                         const vr0 = group_id;
@@ -795,11 +795,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             smem_s[vr1 * 128 + c0] = d2;
                             smem_s[vr1 * 128 + c1] = d3;
                         }
-                        if (chunk_start + chunk_size < live) asm volatile ("bar.sync 0;");
+                        if (chunk_start + chunk_size < live) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     }
 
                     // Write final state snapshot S ONCE back to `ssm_state`.
-                    asm volatile ("bar.sync 0;");
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                     const cur_off = if (direct_slot) @as(u64, targetSlot(b)) * ssm_elems else ssmCurSlot(pos0 + live - 1);
                     const s_dst = state_base + cur_off + s_tile_off;
                     idx = x.lane;
@@ -848,7 +848,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                     const warp_smem = x.staged(f32, 0) + warp_local * head_dim;
                     @as(*align(16) addrspace(.shared) @Vector(4, f32), @ptrCast(@alignCast(warp_smem + member * 4))).* = gated;
-                    asm volatile ("bar.warp.sync 0xffffffff;");
+                    asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
 
                     if (comptime quant.act.bits == 8) {
                         if (member < subs_per_head / 2) {

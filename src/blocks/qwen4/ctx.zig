@@ -23,7 +23,7 @@ pub fn Ctx(comptime cfg: family.LayerConfig) type {
         /// Comptime Qwen4 layer geometry/layout constant.
         pub const ple_lags = (dims.ple_conv_kernel - 1) * dims.ple_ngram_size;
         /// Comptime Qwen4 layer geometry/layout constant.
-        pub const ple_cells = desc.shiftCells(ple_lags, cfg.max_rows);
+        pub const ple_cells = desc.shiftCells(ple_lags, cfg.stateRows());
         /// Comptime Qwen4 layer geometry/layout constant.
         pub const inv_sqrt_width: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(width)));
         /// Comptime Qwen4 layer geometry/layout constant.
@@ -31,9 +31,9 @@ pub fn Ctx(comptime cfg: family.LayerConfig) type {
         /// Comptime Qwen4 layer geometry/layout constant.
         pub const conv_lags = dims.ssm_conv_kernel - 1;
         /// Comptime Qwen4 layer geometry/layout constant.
-        pub const conv_cells = desc.shiftCells(conv_lags, cfg.max_rows);
+        pub const conv_cells = desc.shiftCells(conv_lags, cfg.stateRows());
         /// Comptime Qwen4 layer geometry/layout constant.
-        pub const ssm_slots: u32 = cfg.max_rows;
+        pub const ssm_slots: u32 = cfg.stateRows();
         /// Comptime Qwen4 layer geometry/layout constant.
         pub const ssm_elems: u64 = @as(u64, dims.ssm_dt_rank) * dims.ssm_state_size * dims.ssm_state_size;
         /// Comptime Qwen4 layer geometry/layout constant.
@@ -121,7 +121,7 @@ pub fn Ctx(comptime cfg: family.LayerConfig) type {
         /// Comptime Qwen4 layer geometry/layout constant.
         pub const conv_slot_stride: u64 = @as(u64, conv_ch) * conv_cells;
         /// Comptime Qwen4 layer geometry/layout constant.
-        pub const idx_raw_ring: u32 = family.idxRawRing(kpool, cfg.max_rows);
+        pub const idx_raw_ring: u32 = family.idxRawRing(kpool, cfg.stateRows());
         /// Comptime Qwen4 layer geometry/layout constant.
         pub const idx_raw_mask: u32 = idx_raw_ring - 1;
         /// Comptime Qwen4 layer geometry/layout constant.

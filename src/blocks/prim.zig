@@ -661,12 +661,13 @@ pub fn floatGemv(comptime name: []const u8, comptime field: []const u8, comptime
     const impl = struct {
         fn part(b: anytype, token: u32, idx: u32, member: u32) f32 {
             const x = b.regEntry(source, token, source_entry);
+            const row_off: u64 = @as(u64, idx) * elems;
             return switch (comptime @TypeOf(b).format(field)) {
-                .f32 => floatRowPart(b.tensor(field) + idx * elems, x, elems, member),
+                .f32 => floatRowPart(b.tensor(field) + row_off, x, elems, member),
                 .bf16 => if (comptime quant.float.wideFits(elems))
-                    quant.float.rowPartWideBf16(view(u16, b.tensor(field)) + idx * elems, x, elems, member)
+                    quant.float.rowPartWideBf16(view(u16, b.tensor(field)) + row_off, x, elems, member)
                 else
-                    quant.float.rowPart(u16, view(u16, b.tensor(field)) + idx * elems, x, elems, member),
+                    quant.float.rowPart(u16, view(u16, b.tensor(field)) + row_off, x, elems, member),
                 else => |format| @compileError("floatGemv on " ++ @tagName(format)),
             };
         }

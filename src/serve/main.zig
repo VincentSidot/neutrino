@@ -25,6 +25,12 @@ pub fn main(init: std.process.Init) Error!void {
     var loaded = try serve.config.loadFromArgs(gpa, io, args, .{
         .default_model_path = serve_options.default_model_path,
         .home_dir = init.environ_map.get("HOME"),
+        .capabilities = .{
+            .multi_client = serve.scheduler.is_multi_client,
+            .elastic_vram = serve.elastic_moe.enabled,
+            .enable_stt = serve_options.enable_stt,
+            .enable_tts = serve_options.enable_tts,
+        },
     });
     defer loaded.deinit();
     if (loaded.show_help) {
@@ -99,8 +105,6 @@ pub fn main(init: std.process.Init) Error!void {
                 stt_backend = stt_engine.?.asSttBackend();
                 std.debug.print("loaded Cohere Transcribe 2.0 Nano STT from {s} (0 MiB VRAM at rest, ttl={d}s)\n", .{ sp, cfg.stt_ttl_s });
             }
-        } else if (cfg.stt_model != null) {
-            std.debug.print("warning: --stt-model ignored (rebuild with -Denable-stt=true or -Dprofile=voice-1m)\n", .{});
         }
 
         var tts_engine: ?audio.tts.voxtream3.Voxtream3Tts = null;
@@ -131,8 +135,6 @@ pub fn main(init: std.process.Init) Error!void {
                 tts_backend = tts_engine.?.asBackend();
                 std.debug.print("loaded VoXtream3 + Mimi TTS from {s} (0 MiB VRAM at rest, voice={s}, ttl={d}s)\n", .{ td, cfg.tts_voice, cfg.tts_ttl_s });
             }
-        } else if (cfg.tts_dir != null) {
-            std.debug.print("warning: --tts-dir ignored (rebuild with -Denable-tts=true or -Dprofile=voice-1m)\n", .{});
         }
 
         var jev_engine: ?audio.jev.engine.JevEngine = null;

@@ -1,7 +1,7 @@
 ---
 id: 81
 title: Refonte CLI et configuration neutrino-serve (consolidation des flags --vram-*, audio, KV)
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: qwen4
@@ -23,6 +23,7 @@ Objectifs :
 ## Log
 
 - 2026-12-14 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Consolidated neutrino-serve CLI & config: unified .zon/.json config loader with ~/ expansion & strict unknown-field rejection, elastic auto_vram enabled by default when -Delastic-vram=true, clear --vram-ceiling primary ceiling with automatic vram_max tracking, --log-level hook for #103, and strict upfront config.validate() rejecting contradictory/incomplete/profile-incompatible flags before GPU load. Verified zig build lint (0 warnings), zig build test, voice-1m & solo-32k builds.
 
 ## Attachments
 

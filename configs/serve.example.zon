@@ -12,6 +12,7 @@
     .port = 8081,
     // .api_key = "your-secret-bearer-token",
     // .ui_dir = "src/serve",
+    // .log_level = "info", // "err" | "warn" | "info" | "debug" or "info,http=debug"
 
     // --- LLM ---
     .model = "~/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
@@ -26,11 +27,11 @@
     // .mmproj = "~/.local/share/llamacpp-models/Qwen4-35B-A3B-mmproj-BF16.gguf",
     .no_vision = false,
 
-    // --- Elastic VRAM (-Delastic-vram=true) ---
+    // --- Elastic VRAM (-Delastic-vram=true; auto_vram defaults to on when compiled) ---
     .auto_vram = true,
-    .vram_budget = 13312, // initial MoE VRAM budget in MiB (0 = full)
-    .vram_ceiling = 22000, // initial Auto-VRAM card ceiling in MiB (auto-raises vram_max)
-    // .vram_max = 22528, // hard cap for /v1/vram/budget in MiB
+    .vram_ceiling = 22000, // primary card-wide VRAM ceiling in MiB (auto-raises vram_max if omitted)
+    .vram_budget = 13312, // optional initial MoE VRAM budget in MiB (0 = full, must be <= vram_ceiling)
+    // .vram_max = 22528, // optional hard cap for /v1/vram/budget API in MiB
     .vram_policy = "auto", // "auto" | "wtinylfu" | "decay_lfu" | "lru" | "pinned"
 
     // --- L3 KV Disk Cold Store ---

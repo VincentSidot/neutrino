@@ -39,6 +39,7 @@ pub const FileConfig = struct {
     port: ?u16 = null,
     api_key: ?[]const u8 = null,
     ui_dir: ?[]const u8 = null,
+    log_level: ?[]const u8 = null,
 
     // LLM
     model: ?[]const u8 = null,
@@ -89,6 +90,7 @@ pub const ServeConfig = struct {
     port: u16 = 8081,
     api_key: ?[]const u8 = null,
     ui_dir: ?[]const u8 = null,
+    log_level: ?[]const u8 = null,
 
     // LLM
     model: []const u8,
@@ -137,14 +139,28 @@ pub const ServeConfig = struct {
     }
 };
 
+/// Compile-time binary capabilities checked by `validate` and `loadFromArgs` (`#81`).
+pub const BuildCapabilities = struct {
+    /// Compiled with `-Dmax-slots > 1` (`ContinuousScheduler`, vision, audio, L3 disk, image_gen).
+    multi_client: bool = true,
+    /// Compiled with `-Delastic-vram=true` (`ElasticExpertPool` + `VramArbiter`).
+    elastic_vram: bool = true,
+    /// Compiled with `-Denable-stt=true`.
+    enable_stt: bool = true,
+    /// Compiled with `-Denable-tts=true`.
+    enable_tts: bool = true,
+};
+
 /// Options controlling `loadFromArgs`.
 pub const LoadOptions = struct {
     /// Fallback GGUF path when neither `--config` nor `--model` specifies one.
     default_model_path: []const u8,
     /// Value of `HOME` used for `~/` tilde expansion on all path fields.
     home_dir: ?[]const u8 = null,
-    /// Print diagnostic messages to stderr on parse/CLI errors.
+    /// Print diagnostic messages to stderr on parse/CLI/validation errors.
     log_errors: bool = true,
+    /// Compiled server capabilities used for defaults (`auto_vram`) and strict startup validation.
+    capabilities: BuildCapabilities = .{},
 };
 
 /// Result of `loadFromArgs`, owning the arena that backs parsed strings and expanded paths.
@@ -283,6 +299,7 @@ pub fn applyFileConfig(
     if (file_cfg.port) |v| cfg.port = v;
     if (file_cfg.api_key) |v| cfg.api_key = v;
     if (file_cfg.ui_dir) |v| cfg.ui_dir = try expandTilde(arena, v, home_dir);
+    if (file_cfg.log_level) |v| cfg.log_level = v;
 
     if (file_cfg.model) |v| cfg.model = try expandTilde(arena, v, home_dir);
     if (file_cfg.ple_path) |v| cfg.ple_path = try expandTilde(arena, v, home_dir);
@@ -356,6 +373,7 @@ fn flagTakesValue(arg: []const u8) bool {
         "--prefill-chunk",
         "--ui-dir",
         "--api-key",
+        "--log-level",
         "--vram-ceiling",
         "--vram-max",
         "--kv-disk-dir",
@@ -461,11 +479,14 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.api_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--log-level")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.log_level = args[i];
         } else if (std.mem.eql(u8, arg, "--vram-ceiling")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.vram_ceiling = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
-            if (cfg.vram_ceiling > cfg.vram_max) cfg.vram_max = cfg.vram_ceiling;
         } else if (std.mem.eql(u8, arg, "--vram-max")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -540,6 +561,137 @@ pub fn applyCliArgs(
     }
 }
 
+fn failValidation(log_errors: bool, comptime fmt: []const u8, args: anytype, err: Error) Error {
+    if (log_errors) std.debug.print("invalid configuration: " ++ fmt ++ "\n", args);
+    return err;
+}
+
+/// Strictly validates `cfg` against compiled `caps` before loading any GPU model (`#81`).
+///
+/// Catches contradictory flags, incomplete subsystem bundles, invalid bounds, and
+/// options that would otherwise be silently ignored by the compiled build profile.
+pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bool) Error!void {
+    if (cfg.host.len == 0) {
+        return failValidation(log_errors, "host must not be empty", .{}, error.InvalidConfig);
+    }
+    if (cfg.port == 0) {
+        return failValidation(log_errors, "port must be in 1..65535", .{}, error.InvalidPort);
+    }
+    if (cfg.model.len == 0) {
+        return failValidation(log_errors, "model path must not be empty", .{}, error.InvalidConfig);
+    }
+
+    // Vision contradiction check.
+    if (cfg.no_vision and cfg.mmproj != null) {
+        return failValidation(log_errors, "--mmproj cannot be combined with --no-vision", .{}, error.InvalidConfig);
+    }
+
+    // VRAM semantics & bounds.
+    if (cfg.vram_ceiling == 0) {
+        return failValidation(log_errors, "--vram-ceiling must be > 0 MiB", .{}, error.InvalidConfig);
+    }
+    if (cfg.vram_max < cfg.vram_ceiling) {
+        return failValidation(
+            log_errors,
+            "--vram-max ({d} MiB) cannot be lower than --vram-ceiling ({d} MiB)",
+            .{ cfg.vram_max, cfg.vram_ceiling },
+            error.InvalidConfig,
+        );
+    }
+    if (cfg.vram_budget > 0 and cfg.vram_budget > cfg.vram_ceiling) {
+        return failValidation(
+            log_errors,
+            "--vram-budget ({d} MiB) exceeds --vram-ceiling ({d} MiB)",
+            .{ cfg.vram_budget, cfg.vram_ceiling },
+            error.InvalidConfig,
+        );
+    }
+    if (!caps.elastic_vram) {
+        if (cfg.auto_vram) {
+            return failValidation(
+                log_errors,
+                "--auto-vram requires a build with -Delastic-vram=true (e.g. -Dprofile=voice-1m or full-1m)",
+                .{},
+                error.InvalidConfig,
+            );
+        }
+        if (cfg.vram_budget > 0) {
+            return failValidation(
+                log_errors,
+                "--vram-budget requires a build with -Delastic-vram=true",
+                .{},
+                error.InvalidConfig,
+            );
+        }
+    }
+
+    // Multi-client-only subsystems would be silently dropped in solo builds.
+    if (!caps.multi_client) {
+        if (cfg.mmproj != null) {
+            return failValidation(log_errors, "--mmproj requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
+        }
+        if (cfg.kv_disk_dir != null) {
+            return failValidation(log_errors, "--kv-disk-dir requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
+        }
+        if (cfg.stt_model != null) {
+            return failValidation(log_errors, "--stt-model requires a multi-client build with -Denable-stt=true (-Dprofile=voice-1m)", .{}, error.InvalidConfig);
+        }
+        if (cfg.tts_dir != null or cfg.tts_mimi != null or cfg.tts_voices_dir != null) {
+            return failValidation(log_errors, "--tts-* requires a multi-client build with -Denable-tts=true (-Dprofile=voice-1m)", .{}, error.InvalidConfig);
+        }
+        if (cfg.jev_model != null) {
+            return failValidation(log_errors, "--jev-model requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
+        }
+        if (cfg.image_dit != null or cfg.image_te != null or cfg.image_vae != null or cfg.image_tokenizer != null) {
+            return failValidation(log_errors, "--image-* requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
+        }
+    }
+
+    // L3 KV disk cache.
+    if (cfg.kv_disk_dir != null and cfg.kv_disk_max_gib == 0) {
+        return failValidation(log_errors, "--kv-disk-max-gib must be > 0 when --kv-disk-dir is set", .{}, error.InvalidConfig);
+    }
+
+    // Compile-time audio capabilities & TTS bundle completeness.
+    if (cfg.stt_model != null and !caps.enable_stt) {
+        return failValidation(
+            log_errors,
+            "--stt-model requires a build with -Denable-stt=true (e.g. -Dprofile=voice-1m)",
+            .{},
+            error.InvalidConfig,
+        );
+    }
+    if (cfg.tts_dir != null) {
+        if (!caps.enable_tts) {
+            return failValidation(
+                log_errors,
+                "--tts-dir requires a build with -Denable-tts=true (e.g. -Dprofile=voice-1m)",
+                .{},
+                error.InvalidConfig,
+            );
+        }
+        if (cfg.tts_mimi == null) {
+            return failValidation(log_errors, "--tts-dir requires --tts-mimi", .{}, error.InvalidConfig);
+        }
+    } else if (cfg.tts_mimi != null or cfg.tts_voices_dir != null) {
+        return failValidation(log_errors, "--tts-mimi / --tts-voices-dir require --tts-dir", .{}, error.InvalidConfig);
+    }
+
+    // ImageGen bundle completeness (all 4 or none).
+    const img_count: u8 = @as(u8, @intFromBool(cfg.image_dit != null)) +
+        @as(u8, @intFromBool(cfg.image_te != null)) +
+        @as(u8, @intFromBool(cfg.image_vae != null)) +
+        @as(u8, @intFromBool(cfg.image_tokenizer != null));
+    if (img_count > 0 and img_count < 4) {
+        return failValidation(
+            log_errors,
+            "ephemeral image_gen requires all four of --image-dit, --image-te, --image-vae, and --image-tokenizer",
+            .{},
+            error.InvalidConfig,
+        );
+    }
+}
+
 /// Loads `neutrino-serve` configuration from `args` (argv slice including argv[0]).
 ///
 /// Precedence is always `defaults < --config <file> < explicit CLI flags`,
@@ -554,8 +706,9 @@ pub fn loadFromArgs(
     errdefer arena.deinit();
     const alloc = arena.allocator();
 
-    // Pass 1: locate `--help`/`-h` and `--config <path>` before applying overrides.
+    // Pass 1: locate `--help`/`-h`, `--config <path>`, and explicit `--vram-max`.
     var raw_config_path: ?[]const u8 = null;
+    var cli_vram_max_explicit = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -573,13 +726,19 @@ pub fn loadFromArgs(
             const val = arg["--config=".len..];
             if (val.len == 0) return error.InvalidArguments;
             raw_config_path = val;
+        } else if (std.mem.eql(u8, arg, "--vram-max")) {
+            cli_vram_max_explicit = true;
+            i += 1;
         } else if (flagTakesValue(arg)) {
             i += 1;
         }
     }
 
     var cfg = ServeConfig.initDefaults(opts.default_model_path);
+    // Elastic Auto-VRAM defaults to enabled when compiled with `-Delastic-vram=true` (#81).
+    cfg.auto_vram = opts.capabilities.elastic_vram;
     const expanded_config_path = try expandOptionalTilde(alloc, raw_config_path, opts.home_dir);
+    var file_vram_max_explicit = false;
 
     if (expanded_config_path) |cfg_path| {
         const raw = std.Io.Dir.cwd().readFileAllocOptions(
@@ -596,11 +755,19 @@ pub fn loadFromArgs(
             return error.ConfigReadFailed;
         };
         const file_cfg = try parseFileBytes(gpa, alloc, cfg_path, raw, opts.log_errors);
+        file_vram_max_explicit = file_cfg.vram_max != null;
         try applyFileConfig(alloc, &cfg, file_cfg, opts.home_dir, opts.log_errors);
     }
 
     // Pass 2: explicit CLI flags always override config file values.
     try applyCliArgs(alloc, &cfg, args, opts.home_dir, opts.log_errors);
+
+    // If `--vram-max` was never explicitly set, keep it >= `vram_ceiling`.
+    if (!file_vram_max_explicit and !cli_vram_max_explicit and cfg.vram_ceiling > cfg.vram_max) {
+        cfg.vram_max = cfg.vram_ceiling;
+    }
+
+    try validate(&cfg, opts.capabilities, opts.log_errors);
 
     return .{
         .config = cfg,
@@ -626,13 +793,14 @@ pub fn printUsage() void {
         \\  --reasoning-effort <off|low|high|xhigh> Default chat reasoning effort (default: high)
         \\  --no-mtp / --mtp            Disable or re-enable native MTP speculative decoding
         \\  --prefill-chunk <tokens>    Max tokens per interleaved prefill chunk (default: full prefill-rows)
-        \\  --auto-vram / --no-auto-vram Enable or disable proactive elastic VRAM Auto-Guard (-Delastic-vram=true)
-        \\  --vram-budget <MiB>         Initial elastic MoE VRAM budget in MiB (default: full 16640)
+        \\  --auto-vram / --no-auto-vram Override elastic VRAM Auto-Guard (default: on when -Delastic-vram=true)
+        \\  --vram-ceiling <MiB>        Primary card-wide VRAM ceiling in MiB (default: 22000; auto-raises --vram-max)
+        \\  --vram-budget <MiB>         Optional initial elastic MoE VRAM budget in MiB (0 = full, must be <= ceiling)
+        \\  --vram-max <MiB>            Optional hard cap for /v1/vram/budget API in MiB (default: max(22528, ceiling))
         \\  --vram-policy <policy>      Elastic cache policy: auto|wtinylfu|decay_lfu|lru|pinned
         \\  --ui-dir <dir>              Serve ui.html and metrics.html directly from disk (live reload)
         \\  --api-key <token>           Require Authorization: Bearer <token> on all /v1/* endpoints
-        \\  --vram-ceiling <MiB>        Initial Auto-VRAM card ceiling in MiB (default: 22000; auto-raises --vram-max)
-        \\  --vram-max <MiB>            Hard cap on card VRAM ceiling writable via /v1/vram/budget (default: 22528)
+        \\  --log-level <spec>          Log filter (e.g. info, debug, warn,http=debug; overrides NEUTRINO_LOG)
         \\  --kv-disk-dir <dir>         Enable L3 Merkle CoW NVMe cold store in <dir> (persists KV across restarts)
         \\  --kv-disk-max-gib <GiB>     Max L3 disk cache size in GiB when --kv-disk-dir is set (default: 24)
         \\  --stt-model <path>          Cohere Transcribe 2.0 Nano GGUF for /v1/audio/transcriptions (-Denable-stt=true)
@@ -980,4 +1148,96 @@ test "configs/serve.example.zon parses cleanly" {
         "/home/example/.local/share/llamacpp-models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
         loaded.config.model,
     );
+}
+
+test "validate catches contradictory, incomplete, and profile-incompatible flags (#81)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Elastic auto_vram defaults to ON when compiled with elastic_vram, OFF otherwise.
+    {
+        const args = [_][]const u8{"neutrino-serve"};
+        var elastic_cfg = try loadFromArgs(gpa, io, &args, .{
+            .default_model_path = "/m.gguf",
+            .log_errors = false,
+            .capabilities = .{ .elastic_vram = true },
+        });
+        defer elastic_cfg.deinit();
+        try std.testing.expect(elastic_cfg.config.auto_vram);
+
+        var solo_cfg = try loadFromArgs(gpa, io, &args, .{
+            .default_model_path = "/m.gguf",
+            .log_errors = false,
+            .capabilities = .{ .multi_client = false, .elastic_vram = false, .enable_stt = false, .enable_tts = false },
+        });
+        defer solo_cfg.deinit();
+        try std.testing.expect(!solo_cfg.config.auto_vram);
+    }
+
+    // 2. Contradictory --mmproj + --no-vision.
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--mmproj", "/mm.gguf", "--no-vision",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+
+    // 3. Explicit --vram-max < --vram-ceiling and --vram-budget > --vram-ceiling.
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--vram-ceiling", "23000", "--vram-max", "22000",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--vram-ceiling", "20000", "--vram-budget", "21000",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+
+    // 4. Elastic flags on non-elastic build.
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--auto-vram",
+    }, .{
+        .default_model_path = "/m.gguf",
+        .log_errors = false,
+        .capabilities = .{ .elastic_vram = false },
+    }));
+
+    // 5. Missing compile-time STT/TTS capabilities.
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--stt-model", "/stt.gguf",
+    }, .{
+        .default_model_path = "/m.gguf",
+        .log_errors = false,
+        .capabilities = .{ .enable_stt = false },
+    }));
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--tts-dir", "/tts", "--tts-mimi", "/mimi.st",
+    }, .{
+        .default_model_path = "/m.gguf",
+        .log_errors = false,
+        .capabilities = .{ .enable_tts = false },
+    }));
+
+    // 6. Incomplete TTS & ImageGen bundles caught upfront.
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--tts-dir", "/tts",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--tts-mimi", "/mimi.st",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--image-dit", "/dit.st", "--image-vae", "/vae.st",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+
+    // 7. Multi-client-only options rejected on solo builds.
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--jev-model", "/jev.gguf",
+    }, .{
+        .default_model_path = "/m.gguf",
+        .log_errors = false,
+        .capabilities = .{ .multi_client = false, .elastic_vram = false, .enable_stt = false, .enable_tts = false },
+    }));
+
+    // 8. --log-level parses cleanly in CLI.
+    {
+        var loaded = try loadFromArgs(gpa, io, &.{
+            "neutrino-serve", "--log-level", "warn,http=debug",
+        }, .{ .default_model_path = "/m.gguf", .log_errors = false });
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("warn,http=debug", loaded.config.log_level.?);
+    }
 }

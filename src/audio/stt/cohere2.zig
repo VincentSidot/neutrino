@@ -158,15 +158,20 @@ pub const Cohere2Stt = struct {
     }
 
     /// Type-erased eviction callback compatible with `VramArbiter.EvictFn`.
+    /// Uses `tryLock()` to avoid AB-BA deadlock when a foreground `transcribe()` owns `self.mu`.
     pub fn evictCallback(ctx: *anyopaque) void {
         const self: *Cohere2Stt = @ptrCast(@alignCast(ctx));
-        self.evictFromGpu();
+        if (!self.mu.tryLock()) return;
+        defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| c.setCurrent() catch |err| log.warn("stt setCurrent on evict failed: {t}", .{err});
+        self.freeGpuWeightsLocked();
     }
 
     /// Non-reentrant async preload callback for `VramArbiter` `DmaWorker.copy_stream` (`#88` Lot 3.4).
+    /// Uses `tryLock()` so speculative background DMA never deadlocks with foreground `acquireResource`.
     pub fn preloadCallback(ctx: *anyopaque, copy_stream: ?cuda.Stream) bool {
         const self: *Cohere2Stt = @ptrCast(@alignCast(ctx));
-        self.mu.lockUncancelable(self.io);
+        if (!self.mu.tryLock()) return false;
         defer self.mu.unlock(self.io);
         if (self.cuda_ctx) |c| c.setCurrent() catch return false;
         self.ensureGpuWeightsOnStreamLocked(0, copy_stream) catch return false;

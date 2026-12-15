@@ -332,3 +332,54 @@ test "DmaWorker cancels contradicted speculative preload and guards PCIe Gen3 du
     worker.drain();
     try std.testing.expectEqual(@as(u32, 1), mock.preload_calls.load(.acquire));
 }
+
+test "DmaWorker tryLock preloadCallback avoids AB-BA deadlock with foreground engine.mu" {
+    const MockJev = struct {
+        io: std.Io,
+        mu: std.Io.Mutex = .init,
+        bailed: std.atomic.Value(u32) = .init(0),
+
+        fn preloadAsync(raw: *anyopaque, _: ?cuda.Stream) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.mu.tryLock()) {
+                _ = self.bailed.fetchAdd(1, .acq_rel);
+                return false;
+            }
+            defer self.mu.unlock(self.io);
+            return true;
+        }
+    };
+
+    const io = std.testing.io;
+    var arb = vram_arbiter.VramArbiter.init(io, 22_000);
+    var worker = DmaWorker.init(io);
+    try worker.start(&arb, null);
+    defer worker.stop();
+
+    var mock: MockJev = .{ .io = io };
+    arb.registerResource(.audio_jev, .{
+        .initial_state = .pinned_host,
+        .pinned_bytes = 687 << 20,
+        .typical_vram_bytes = 687 << 20,
+        .reload_cost_ms = 55.0,
+        .evict_ctx = &mock,
+        .preloadAsyncFn = MockJev.preloadAsync,
+    });
+    try std.testing.expectEqual(@as(usize, 1), arb.setWorkflowRules(&.{.{
+        .trigger_res = .audio_stt,
+        .trigger_event = .done,
+        .action = .preload,
+        .target_res = .audio_jev,
+    }}, true, false));
+
+    // Simulate foreground `JevEngine.decide()` holding `engine.mu` while `audio.stt` done
+    // triggers background `DmaWorker` preload of `audio.jev`, then foreground calls `acquireResource`.
+    mock.mu.lockUncancelable(io);
+    arb.onStageEvent(.audio_stt, .done, 1.0, 2_000);
+    const lease = arb.acquireResource(.audio_jev, 687 << 20, 2_005);
+    mock.mu.unlock(io);
+
+    try std.testing.expect(lease.granted);
+    arb.release(lease, true, 2_020);
+    worker.drain();
+}

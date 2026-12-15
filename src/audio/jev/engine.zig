@@ -418,15 +418,22 @@ pub const JevEngine = struct {
     }
 
     /// Type-erased eviction callback for `VramArbiter.register`.
+    /// Uses `tryLock()` so `VramArbiter` never AB-BA deadlocks with a foreground `decide()`
+    /// thread that already holds `self.mu` and is waiting on `VramArbiter`.
     pub fn evictCallback(raw_ctx: *anyopaque) void {
         const self: *JevEngine = @ptrCast(@alignCast(raw_ctx));
-        self.evict();
+        if (!self.mu.tryLock()) return;
+        defer self.mu.unlock(self.io);
+        if (self.cuda_ctx) |c| c.setCurrent() catch |err| log.warn("jev evict setCurrent failed: {t}", .{err});
+        self.freeGpuLocked();
     }
 
     /// Non-reentrant async preload callback for `VramArbiter` `DmaWorker.copy_stream` (`#88` Lot 3.4).
+    /// Uses `tryLock()` so speculative background DMA bails immediately if a foreground
+    /// request already owns `self.mu` (prevents `engine.mu <-> in_flight_preload` AB-BA deadlock).
     pub fn preloadCallback(raw_ctx: *anyopaque, copy_stream: ?cuda.Stream) bool {
         const self: *JevEngine = @ptrCast(@alignCast(raw_ctx));
-        self.mu.lockUncancelable(self.io);
+        if (!self.mu.tryLock()) return false;
         defer self.mu.unlock(self.io);
         if (self.cuda_ctx) |c| c.setCurrent() catch return false;
         self.ensureGpuLoadedOnStreamLocked(32 * 1024 * 1024, copy_stream) catch return false;

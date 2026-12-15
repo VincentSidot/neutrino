@@ -495,17 +495,19 @@ pub const Voxtream3Tts = struct {
     }
 
     /// `VramArbiter` eviction callback (`evictFn`) matching `src/serve/vram_arbiter.zig`.
+    /// Uses `tryLock()` to avoid AB-BA deadlock when a foreground synthesis owns `self.mu`.
     pub fn evictCallback(ctx: *anyopaque) void {
         const self: *Voxtream3Tts = @ptrCast(@alignCast(ctx));
-        self.mu.lockUncancelable(self.io);
+        if (!self.mu.tryLock()) return;
         defer self.mu.unlock(self.io);
         self.evictFromGpu();
     }
 
     /// Non-reentrant async preload callback for `VramArbiter` `DmaWorker.copy_stream` (`#88` Lot 3.4).
+    /// Uses `tryLock()` so speculative background DMA never deadlocks with foreground `acquireResource`.
     pub fn preloadCallback(ctx: *anyopaque, copy_stream: ?cuda.Stream) bool {
         const self: *Voxtream3Tts = @ptrCast(@alignCast(ctx));
-        self.mu.lockUncancelable(self.io);
+        if (!self.mu.tryLock()) return false;
         defer self.mu.unlock(self.io);
         self.ensureOnGpuInternal(copy_stream, false) catch return false;
         return true;

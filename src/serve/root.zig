@@ -17,6 +17,8 @@ pub const asd = @import("asd.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
 /// Physical 64-token page allocator and Copy-on-Write radix tree for paged multi-client inference.
 pub const page_cache = @import("page_cache.zig");
+/// GateSight DeltaNet-gate-guided KV eviction for 2-tier 1M ctx QSA hot pools (`#98`).
+pub const gatesight = @import("gatesight.zig");
 /// L3 Disk Cold Store: content-addressed Merkle CoW KV + snapshot cache (`#68`).
 pub const disk_cache = @import("disk_cache.zig");
 /// Elastic MoE expert VRAM slabs, zero-copy pinned mirror, and adaptive auto cache (`#22`).
@@ -58,6 +60,7 @@ test {
     _ = asd;
     _ = prefix_cache;
     _ = page_cache;
+    _ = gatesight;
     _ = disk_cache;
     _ = elastic_moe;
     _ = vram_predictor;

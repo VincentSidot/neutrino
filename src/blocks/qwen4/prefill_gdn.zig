@@ -881,5 +881,44 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .own_grid = true,
             };
         }
+
+        /// GateSight prefill hook contract (`#98`): `gdn_conv_prefill` writes
+        /// `gdn_beta` (`sigmoid(b_t)`) and `gdn_gate` (`g_t = log(alpha_t)`) for
+        /// `rows` tokens x `n_v_heads` value heads. When disabled, zero extra GPU
+        /// kernels are launched and PTX is bit-identical.
+        pub const gatesight_phase_name = "gdn_conv_prefill";
+        /// Register name holding per-token DeltaNet write gates `beta_t`.
+        pub const gatesight_beta_reg = "gdn_beta";
+        /// Register name holding per-token DeltaNet log-retention gates `g_t`.
+        pub const gatesight_gate_reg = "gdn_gate";
+        /// Number of value heads per token in `gdn_beta` / `gdn_gate`.
+        pub const gatesight_heads: u32 = n_v_heads;
+
+        /// Host-side per-token GateSight summary struct produced by `summarizeTokenGates`.
+        pub const GateSightTokenSummary = struct {
+            mean_beta: f32,
+            mean_alpha: f32,
+            max_beta: f32,
+        };
+
+        /// Reduces one DeltaNet layer's per-token `(gdn_beta, gdn_gate)` slice on the
+        /// host into `(mean_beta, mean_alpha, max_beta)` with zero allocations.
+        pub fn summarizeTokenGates(beta: []const f32, gate: []const f32) GateSightTokenSummary {
+            const count = @min(beta.len, gate.len);
+            if (count == 0) return .{ .mean_beta = 0, .mean_alpha = 0, .max_beta = 0 };
+            var sum_b: f32 = 0;
+            var sum_a: f32 = 0;
+            var peak_b: f32 = 0;
+            for (beta[0..count], gate[0..count]) |b_raw, g_raw| {
+                const b = if (std.math.isFinite(b_raw)) std.math.clamp(b_raw, 0.0, 1.0) else 0.0;
+                const a_raw = if (std.math.isFinite(g_raw)) @exp(@min(g_raw, 0.0)) else 0.0;
+                const a = if (std.math.isFinite(a_raw)) std.math.clamp(a_raw, 0.0, 1.0) else 0.0;
+                sum_b += b;
+                sum_a += a;
+                if (b > peak_b) peak_b = b;
+            }
+            const inv = 1.0 / @as(f32, @floatFromInt(count));
+            return .{ .mean_beta = sum_b * inv, .mean_alpha = sum_a * inv, .max_beta = peak_b };
+        }
     };
 }

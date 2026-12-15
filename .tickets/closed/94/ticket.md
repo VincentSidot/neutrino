@@ -1,7 +1,7 @@
 ---
 id: 94
 title: Research [arXiv:2612.18209] CASE: Contribution-Aware Expert Skipping for Qwen4 MoE & cold PCIe experts
-status: OPEN
+status: CLOSED
 priority: medium
 area: kernels
 target: research-2026
@@ -28,6 +28,7 @@ Fixed top-K MoE routing over-activates experts whose router scores reflect load-
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented opt-in CASE contribution-aware expert skipping (src/serve/case_skip.zig + warp-local skip in src/blocks/qwen4/moe.zig gated behind elastic_vram with 0% default PTX diff & 0 spills/stack in ptxas + dynamic 32B control block in moe_probs with 0 CUDA Graph recapture + residency accounting in elastic_moe.zig). Measured on RTX 3090 (test-qwen4-elastic): at 50% Elastic VRAM (-8 GiB, 80/160 slabs), cold_pcie_only jumped 37.5 -> 47.6 tok/s (1.27x, 2.63% skipped, 0 hot skipped) and cold_pcie_only + L2 scale jumped 37.5 -> 62.4 tok/s (1.67x, only 2.06% cold experts skipped, 0 hot skipped); at 100% VRAM, 170.1 -> 177.8 tok/s (1.05x at 39.4% skip); disabling restores 32/32 BIT-EXACT.
 
 ## Attachments
 

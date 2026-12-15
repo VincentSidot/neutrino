@@ -1,7 +1,7 @@
 ---
 id: 82
 title: Live continuous vision stream using dedicated GA102 hardware blocks (NVDEC/NVENC, OFA motion gating, TMU resize)
-status: OPEN
+status: CLOSED
 priority: low
 area: vision
 target: lot14-voice
@@ -29,6 +29,7 @@ Upgrade desktop/camera live vision from on-demand single screenshots (`grim` / J
 ## Log
 
 - 2026-12-14 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented GA102 hardware live continuous vision stream pipeline (0 MiB VRAM at rest): pure-Zig std.DynLib bindings for NVDEC (src/vision/nvdec.zig, libnvcuvid.so.1) and Ampere OFA v5.0 (src/vision/ofa.zig, libnvidia-opticalflow.so.1 + zero-alloc 28px-aligned MotionGate calibrated to GA102 static noise floor), fused GPU NV12/RGB8 bilinear+ROI resize & Qwen3-VL normalize kernels in src/vision/kernels.zig (37/32 regs, 0 stack, 0 spills), and LiveVisionStream (src/vision/stream.zig). Verified on RTX 3090 (test-qwen4-vision): NVDEC H264/HEVC/JPEG 4096x4096 (0.00 MiB leak), 6/6 NV12 & RGB8 GPU vs CPU bit-exact (0.000e0), OFA v5.0 static -> skip (0.349 px) & moving -> encode_full (4.78 px, 0.00 MiB leak), E2E ViT KL=7.77e-4 top1 760/760.
 
 ## Attachments
 

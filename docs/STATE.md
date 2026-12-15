@@ -215,7 +215,12 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `12/28` steps **`5,340 ms`** = **`2.30×`** (`SSIM 0.9683`, `PSNR 29.70 dB`)
   and `o1_s4` `10/28` steps **`4,501 ms`** = **`2.73×`** (`SSIM 0.9521`,
   `PSNR 28.01 dB`, `+2.35 dB` over naive reuse); output velocity beat
-  block-residual on Rectified Flow, `0.00 MiB` leak); open: `#96` DiCache.
+  block-residual on Rectified Flow, `0.00 MiB` leak), and `#96` closed
+  (opt-in DiCache shallow-layer probe in `src/image_gen/dicache.zig`,
+  `<= 64 KiB` `< 50 us` probe DtoH, `0 MiB` extra VRAM; 3090 Ideogram 4.6
+  Multi-Ref Edit `balanced` **`5,951 ms`** = **`1.26×`** at `SSIM 0.9495` /
+  `PSNR 27.57 dB`, beating static TaylorSeer by `+4.53 dB` / `+0.058` SSIM;
+  T2I `balanced` `1.18×` / `fast` `1.41×`, `0.00 MiB` leak).
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#89` (`cuda/transfer.zig`,
   `scheduler.zig`/`http.zig` split), `#92` (hot-path DS: `sampler` SIMD+min-heap
   `11.1×` / `1.65×` live `top_k=0` decode, BPE `u64` `3.29×`/`14.9 M tok/s`,
@@ -242,16 +247,30 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `/v1/vram/{status,policy,workflows}`, dedicated `copy_stream` `DmaWorker` in `vram_dma_worker.zig`,
   non-reentrant `preloadCallback` hooks on STT/TTS/Jev; 3090 `test-jev` async preload `96.54 -> 23.03 ms`
   `4.19×`, `2.4 µs` trigger, `0.00 MiB` leak) closed.
-- **Voice UX (`lot14-voice`)**: `#104` (FR/EN IPA tech lexicon, spoken-form
-  normalization, word-level code-switching & per-row `lang_id`) and `#105`
-  (6-slot multi-style `.vxp` LRU prefix cache, `voice:style` resolution +
-  prosodic presets, `/v1/audio/speech{,/stream}` `style`/`speaking_rate` API,
-  `make_vxp.py --styles`) closed (`test-qwen4-tts` TTFA `18.8 ms`, `RTF 0.045`,
-  alternating style LRU hits verified, `0.00 MiB` leak). Open: `#82` live
-  vision via NVDEC/OFA, `#106` next-gen TTS research.
-- **Research & multi-arch**: `#94` CASE MoE skipping, `#97`/`#102` Twig/EVICT
-  tree MTP, `#93` ASD, `#98` GateSight, `#99` LaTER, `#100` MoE-SpAc, `#101`
-  Bevy, `#84` dLLM, `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.
+- **Voice UX & Live Vision (`lot14-voice`)**: `#104` (FR/EN IPA tech lexicon,
+  spoken-form normalization, word-level code-switching & per-row `lang_id`),
+  `#105` (6-slot multi-style `.vxp` LRU prefix cache, `voice:style` resolution
+  + prosodic presets, `/v1/audio/speech{,/stream}` `style`/`speaking_rate` API,
+  `make_vxp.py --styles`; `test-qwen4-tts` TTFA `18.8 ms`, `RTF 0.045`, `0.00 MiB`
+  leak), and `#82` (GA102 live vision pipeline at `0 MiB` at rest: pure-Zig
+  `dlopen` NVDEC `libnvcuvid` + Ampere OFA v5.0 `libnvidia-opticalflow` +
+  zero-alloc 28px-aligned `MotionGate` + fused NV12/RGB8 bilinear+ROI kernels
+  at `37`/`32` regs `0` spills; 3090 `test-qwen4-vision`: 6/6 bit-exact
+  `0.000e0`, OFA static `0.35 px -> skip` / moving `4.78 px -> encode_full`,
+  `0.00 MiB` leak) closed. Open: `#106` next-gen TTS research.
+- **Research & multi-arch**: `#94` (CASE MoE skipping in `case_skip.zig` +
+  elastic `moe.zig`, `0` default PTX diff, `0` spills: 3090 50% Elastic VRAM
+  `37.5 -> 47.6 tok/s` `1.27×` / **`62.4 tok/s`** **`1.67×`** with L2 scale
+  skipping only `2.06%` cold PCIe experts, `0` hot skipped, `32/32` bit-exact
+  when disabled), `#97` (Twig parallel tree GDN + QSA mask in `twig.zig`, `40`
+  regs `0` spills, `84×` less state `3.75 MiB`: 3090 `1.49e-8` parity, `N=8`
+  verify `32.52 us` + commit `7.30 us` = `1.19 ms` est / 30L), and `#93`
+  (host-only opt-in ASD regret-gated suffix reuse in `asd.zig`, `0` kernel
+  changes, `0` overhead via `shouldReadLogits`, `128/128` bit-exact at
+  `eps=0.0`; Qwen4 `blk.40` `K=1..3` already hits `0.94` strict acceptance)
+  closed. Open: `#102` EVICT (unblocked by `#97`), `#98` GateSight, `#99`
+  LaTER, `#100` MoE-SpAc, `#101` Bevy, `#84` dLLM, `#40` Pascal `sm_61`,
+  `#41` Blackwell `sm_120`.
 
 ### Decisions
 - **Megakernel (Inkling & Qwen4)**: not pursued — on sm_86 inside a CUDA graph,

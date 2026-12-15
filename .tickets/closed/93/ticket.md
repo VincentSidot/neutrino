@@ -1,7 +1,7 @@
 ---
 id: 93
 title: Research [arXiv:2608.03447] ASD: Approximate Speculative Decoding (regret-gated suffix reuse on Qwen4 MTP)
-status: OPEN
+status: CLOSED
 priority: low
 area: mtp
 target: research-2026
@@ -29,6 +29,7 @@ Standard strict greedy speculative verification discards the entire target-score
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented opt-in host-side ASD regret-gated suffix reuse for greedy MTP (src/serve/asd.zig + opt-in wiring in session.zig/scheduler.zig, 0 GPU kernel changes, zero steady-state allocations, PCIe logit-read gate shouldReadLogits, strict eps=0.0 default remains 100% bit-exact). Verified on RTX 3090 (test-qwen4-scheduler Phase 6, 21,367 MiB <= 22 GiB, 0 leaks): eps=0.0 restores 128/128 bit-exact tokens; on Qwen4 native blk.40 MTP (K=1..3 adaptive), strict_acc is already 0.94 with zero overhead (137.4-137.7 tok/s across eps=0.05..0.50, 0 relaxed/salvaged suffixes under require_suffix_match=true).
 
 ## Attachments
 

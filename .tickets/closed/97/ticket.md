@@ -1,7 +1,7 @@
 ---
 id: 97
 title: Research [arXiv:2608.01651] Twig: parallel tree speculative decoding for hybrid Gated DeltaNet + QSA
-status: OPEN
+status: CLOSED
 priority: medium
 area: mtp
 target: research-2026
@@ -29,6 +29,7 @@ Tree speculative decoding on hybrid linear-attention models (30 Gated DeltaNet +
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented Twig parallel tree-structured Gated DeltaNet recurrence, tree-aware causal conv1d, and QSA tree attention mask (src/blocks/qwen4/twig.zig + opt-in hooks in gdn.zig/qsa.zig/root.zig; 0% default Qwen4 PTX diff). NVPTX kernels twig_gdn_tree_verify and twig_gdn_tree_commit compile to 40 registers, 0 stack, 0 spills on sm_86 with 84x less transient state memory (3.75 MiB vs 480 MiB). Verified on RTX 3090 (test-qwen4-mtp): max_y_diff=1.49e-8 and max_s_diff=3.17e-8..5.96e-8 across chain_n4, binary_n7, and asym_top2_top3_n8; N=8 32H x 128x128 latency = 32.52 us verify + 7.30 us commit (1.19 ms est across 30 GDN layers).
 
 ## Attachments
 

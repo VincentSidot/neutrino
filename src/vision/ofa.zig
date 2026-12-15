@@ -789,12 +789,14 @@ pub const MotionGateConfig = struct {
     roi_pad_px: u32 = 28,
     /// Minimum aligned ROI side length in pixels.
     min_roi_px: u32 = 56,
-    /// Per-cell displacement threshold in pixels to classify a cell as active.
-    cell_motion_threshold_px: f32 = 0.75,
+    /// Per-cell displacement threshold in pixels to classify a cell as active
+    /// (calibrated above GA102 Ampere OFA v5.0 static sub-pixel noise floor ~0.78 px).
+    cell_motion_threshold_px: f32 = 1.0,
     /// Active-cell ratio below which a frame is considered static (when mean motion is also below `skip_mean_motion_px`).
     skip_active_ratio: f32 = 0.005,
-    /// Mean displacement below which a frame is considered static.
-    skip_mean_motion_px: f32 = 0.15,
+    /// Mean displacement below which a frame is considered static
+    /// (calibrated above GA102 Ampere OFA v5.0 static mean noise ~0.35 px).
+    skip_mean_motion_px: f32 = 0.50,
     /// Active-cell ratio at or above which a frame is classified as a full-screen scene cut.
     full_frame_active_ratio: f32 = 0.40,
     /// If the aligned ROI covers at least this fraction of the frame, promote to `.encode_full`.

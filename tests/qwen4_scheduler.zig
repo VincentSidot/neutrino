@@ -453,7 +453,7 @@ test "qwen4 continuous scheduler 12-client stress, CoW radix, swapOut, and zero 
     // Phase 6 (#93): ASD regret-gated suffix reuse sweep on solo MTP (`eps = 0..0.5`).
     // -------------------------------------------------------------------------
     {
-        const asd_prompt = dump.manifest.tokens[0..256];
+        const asd_prompt = all_toks[0..256];
         const eps_grid = [_]f32{ 0.0, 0.05, 0.10, 0.25, 0.50 };
         var strict_tokens: []u32 = &.{};
         defer if (strict_tokens.len > 0) gpa.free(strict_tokens);
@@ -464,17 +464,17 @@ test "qwen4 continuous scheduler 12-client stress, CoW radix, swapOut, and zero 
             sched.setAsdConfig(serve.asd.AsdConfig.withEps(eps));
             sched.resetAsdStats();
 
-            const t0 = std.Io.Timestamp.now(io, .awake);
+            const asd_t0 = std.Io.Timestamp.now(io, .awake);
             const req_id = try sched.submit(asd_prompt, .{
                 .max_tokens = 128,
                 .sampling = .{ .temperature = 0.0 },
             }, null);
             try sched.runUntilIdle();
-            const t1 = std.Io.Timestamp.now(io, .awake);
+            const asd_t1 = std.Io.Timestamp.now(io, .awake);
 
             const info = sched.requestInfo(req_id).?;
             try testing.expectEqual(serve.scheduler.RequestStatus.finished, info.status);
-            const elapsed_s = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e9;
+            const elapsed_s = @as(f64, @floatFromInt(asd_t0.durationTo(asd_t1).nanoseconds)) / 1e9;
             const tok_s = if (elapsed_s > 0.0) @as(f64, @floatFromInt(info.generated_tokens.len)) / elapsed_s else 0.0;
             const st = sched.asdStats();
 

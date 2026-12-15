@@ -1,7 +1,7 @@
 ---
 id: 96
 title: Research [arXiv:2508.17356] DiCache: shallow-layer online probe adaptive caching for image_gen DiTs
-status: OPEN
+status: CLOSED
 priority: low
 area: runtime
 target: lot15-image-gen-perf
@@ -27,6 +27,7 @@ Static caching schedules fail across diverse prompts and edit references. **DiCa
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Implemented opt-in DiCache shallow-layer online probe adaptive caching (src/image_gen/dicache.zig: 1-2 layer probe sketch <= 64 KiB < 50 us PCIe DtoH, cumulative rel-L1 drift gate, optional dynamic alignment, 0 MiB extra VRAM, 0 kernel changes) wired into Ideogram46Dit, QwenImage21Dit, pipeline.zig, and /v1/images/{generations,edits}. Verified on RTX 3090 (test-ideogram46 1024x1024, 0.00 MiB leak): on Multi-Ref Edit, DiCache balanced beat static TaylorSeer by +4.53 dB / +0.058 SSIM (5,951 ms = 1.26x, SSIM 0.9495, PSNR 27.57 dB, lat_cos 0.9646 vs TaylorSeer SSIM 0.8912 / PSNR 23.04 dB); on T2I, balanced = 1.18x (SSIM 0.9119) and fast = 1.41x (SSIM 0.8861).
 
 ## Attachments
 

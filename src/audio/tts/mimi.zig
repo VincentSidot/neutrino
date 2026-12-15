@@ -14,6 +14,7 @@
 //! alongside VoXtream3 under `VramArbiter` control (**0 MiB VRAM when evicted**).
 
 const std = @import("std");
+const log = std.log.scoped(.tts);
 const cuda = @import("cuda");
 const safetensors = @import("safetensors.zig");
 
@@ -195,7 +196,7 @@ pub const MimiDecoder = struct {
     pub fn deinit(self: *MimiDecoder) void {
         self.evictFromGpu();
         if (self.pinned_weights) |hb| {
-            cuda.memory.freeHost(hb) catch |err| std.log.warn("mimi freeHost failed: {t}", .{err});
+            cuda.memory.freeHost(hb) catch |err| log.warn("mimi freeHost failed: {t}", .{err});
             self.pinned_weights = null;
         }
         self.gpa.free(self.rvq_first_codebook);
@@ -216,7 +217,7 @@ pub const MimiDecoder = struct {
         }
         if (self.gpu_weights == null) {
             const dev = try cuda.memory.alloc(self.layout.total_bytes);
-            errdefer cuda.memory.free(dev) catch |err| std.log.warn("mimi gpu_weights errdefer free failed: {t}", .{err});
+            errdefer cuda.memory.free(dev) catch |err| log.warn("mimi gpu_weights errdefer free failed: {t}", .{err});
             const pinned = self.pinned_weights.?;
             try cuda.memory.copyHtoDAsync(dev, pinned, self.stream);
             if (self.stream) |s| try s.synchronize();
@@ -225,7 +226,7 @@ pub const MimiDecoder = struct {
         if (self.gpu_state == null) {
             const sz = stateTotalBytes();
             const st = try cuda.memory.alloc(sz);
-            errdefer cuda.memory.free(st) catch |err| std.log.warn("mimi gpu_state errdefer free failed: {t}", .{err});
+            errdefer cuda.memory.free(st) catch |err| log.warn("mimi gpu_state errdefer free failed: {t}", .{err});
             self.gpu_state = st;
             self.state_bytes = sz;
             try self.resetStreaming();
@@ -236,17 +237,17 @@ pub const MimiDecoder = struct {
     pub fn evictFromGpu(self: *MimiDecoder) void {
         for (&self.graph_exec) |*slot| {
             if (slot.*) |exec| {
-                exec.destroy() catch |err| std.log.warn("mimi destroy graph_exec failed: {t}", .{err});
+                exec.destroy() catch |err| log.warn("mimi destroy graph_exec failed: {t}", .{err});
                 slot.* = null;
             }
         }
         if (self.gpu_state) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("mimi free gpu_state failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("mimi free gpu_state failed: {t}", .{err});
             self.gpu_state = null;
             self.state_bytes = 0;
         }
         if (self.gpu_weights) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("mimi free gpu_weights failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("mimi free gpu_weights failed: {t}", .{err});
             self.gpu_weights = null;
         }
         self.tr_pos = 0;
@@ -319,11 +320,11 @@ pub const MimiDecoder = struct {
                 try s.beginCapture(.thread_local);
                 self.enqueueFrameOps(fns, w_base, sl, cur_pp, nxt_pp, null, true, st) catch |err| {
                     const partial = s.endCapture() catch return err;
-                    partial.destroy() catch |derr| std.log.warn("mimi destroy partial graph failed: {t}", .{derr});
+                    partial.destroy() catch |derr| log.warn("mimi destroy partial graph failed: {t}", .{derr});
                     return err;
                 };
                 const graph = try s.endCapture();
-                defer graph.destroy() catch |derr| std.log.warn("mimi destroy captured graph failed: {t}", .{derr});
+                defer graph.destroy() catch |derr| log.warn("mimi destroy captured graph failed: {t}", .{derr});
                 self.graph_exec[cur_pp] = try graph.instantiate(.{});
             }
             try self.graph_exec[cur_pp].?.launch(st);
@@ -491,7 +492,7 @@ pub const MimiDecoder = struct {
 
     fn stagePinnedWeights(self: *MimiDecoder) Error!void {
         const hb = try cuda.memory.allocHost(self.layout.total_bytes);
-        errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("mimi stagePinnedWeights freeHost failed: {t}", .{err});
+        errdefer cuda.memory.freeHost(hb) catch |err| log.warn("mimi stagePinnedWeights freeHost failed: {t}", .{err});
         const dst = hb;
 
         try self.copyTensorInto(dst, self.layout.rvq_first_out_w, "quantizer.rvq_first.output_proj.weight");

@@ -12,6 +12,7 @@
 //! - `slot_ops.zig`: generic GPU slot, page-table, and physical-page copy helpers.
 
 const std = @import("std");
+const log = std.log.scoped(.scheduler);
 const cuda = @import("cuda");
 const runtime = @import("runtime");
 const engine = @import("engine");
@@ -353,7 +354,7 @@ pub fn Scheduler(comptime Spec: type) type {
             const req = &self.requests.items[idx];
             if (req.status == .finished or req.status == .cancelled) return;
             if (self.solo_mtp_req == id) {
-                self.exitSoloMtp() catch |err| std.log.warn("cancel exitSoloMtp failed: {t}", .{err});
+                self.exitSoloMtp() catch |err| log.warn("cancel exitSoloMtp failed: {t}", .{err});
             }
             req.status = .cancelled;
             if (req.session_id) |sid| {
@@ -523,7 +524,7 @@ pub fn Scheduler(comptime Spec: type) type {
                             const s: *Self = @ptrCast(@alignCast(raw));
                             if (s.elastic_pool) |*ep| {
                                 _ = ep.setBudget(target_mib, null, s.main_gpu.stream, sync) catch |err| {
-                                    std.log.warn("arbiter elastic rebalance failed: {t}", .{err});
+                                    log.warn("arbiter elastic rebalance failed: {t}", .{err});
                                 };
                             }
                         }

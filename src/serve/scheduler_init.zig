@@ -2,6 +2,7 @@
 //! extracted from `scheduler.zig` (`#89`).
 
 const std = @import("std");
+const log = std.log.scoped(.scheduler);
 const cuda = @import("cuda");
 const quant = @import("quant");
 const runtime = @import("runtime");
@@ -108,7 +109,7 @@ pub fn init(
     var use_mtp = config.enable_mtp and mtp_images != null and max_rows > 1;
     if (use_mtp) {
         common.verifyDraftCompatible(&header, main_model, mtp_model, &diag) catch |err| {
-            std.log.warn("GGUF lacks compatible blk.40 MTP tensors ({t}); disabling MTP", .{err});
+            log.warn("GGUF lacks compatible blk.40 MTP tensors ({t}); disabling MTP", .{err});
             use_mtp = false;
         };
     }

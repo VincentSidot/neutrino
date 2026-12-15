@@ -4,6 +4,7 @@
 //! indexing, CUDA graph size ladders, and GGUF weight-arena loading.
 
 const std = @import("std");
+const log = std.log.scoped(.serve);
 const cuda = @import("cuda");
 const runtime = @import("runtime");
 const engine = @import("engine");
@@ -559,7 +560,7 @@ pub fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
 
 /// Logs any CUDA error returned during `deinit` / `errdefer` cleanup.
 pub fn releaseCuda(result: cuda.Error!void) void {
-    result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
+    result catch |err| log.err("CUDA cleanup failed: {t}", .{err});
 }
 
 test "lookupNgramDraft finds most recent matching span" {

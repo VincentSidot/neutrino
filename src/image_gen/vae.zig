@@ -8,6 +8,7 @@
 //! implicit-GEMM convolutions, and immediately freed before returning.
 
 const std = @import("std");
+const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
@@ -174,8 +175,8 @@ pub const QwenImage21Vae = struct {
 
     /// Free CPU plans and any lazily allocated pinned host mirrors.
     pub fn deinit(self: *QwenImage21Vae, gpa: Allocator) void {
-        if (self.pinned_dec) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("vae freeHost dec failed: {t}", .{err});
-        if (self.pinned_enc) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("vae freeHost enc failed: {t}", .{err});
+        if (self.pinned_dec) |h| cuda.memory.freeHost(h) catch |err| log.warn("vae freeHost dec failed: {t}", .{err});
+        if (self.pinned_enc) |h| cuda.memory.freeHost(h) catch |err| log.warn("vae freeHost enc failed: {t}", .{err});
         gpa.free(self.dec.ops);
         gpa.free(self.enc.ops);
         self.sf.deinit();
@@ -217,7 +218,7 @@ pub const QwenImage21Vae = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena_dev = try cuda.memory.alloc(total_vram);
-        defer cuda.memory.free(arena_dev) catch |err| std.log.warn("vae decode arena free failed: {t}", .{err});
+        defer cuda.memory.free(arena_dev) catch |err| log.warn("vae decode arena free failed: {t}", .{err});
 
         const w_dev = arena_dev;
         const buf_a = arena_dev + w_bytes;
@@ -303,7 +304,7 @@ pub const QwenImage21Vae = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena_dev = try cuda.memory.alloc(total_vram);
-        defer cuda.memory.free(arena_dev) catch |err| std.log.warn("vae encode arena free failed: {t}", .{err});
+        defer cuda.memory.free(arena_dev) catch |err| log.warn("vae encode arena free failed: {t}", .{err});
 
         const w_dev = arena_dev;
         const buf_a = arena_dev + w_bytes;
@@ -366,7 +367,7 @@ pub const QwenImage21Vae = struct {
     ) Error!void {
         if (cache_slot.* == null) {
             const buf = try cuda.memory.hostAlloc(@intCast(total_bytes), .{});
-            errdefer cuda.memory.freeHost(buf) catch |err| std.log.warn("vae freeHost on err failed: {t}", .{err});
+            errdefer cuda.memory.freeHost(buf) catch |err| log.warn("vae freeHost on err failed: {t}", .{err});
             try populatePackBuffer(&self.sf, gpa, io, ops, buf);
             cache_slot.* = buf;
         }

@@ -11,6 +11,7 @@
 //!   attention, and frees 100% of VRAM before returning.
 
 const std = @import("std");
+const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
@@ -202,7 +203,7 @@ pub const Qwen3VlEncoder = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
-        defer cuda.memory.free(arena) catch |err| std.log.warn("qwen3vl arena free failed: {t}", .{err});
+        defer cuda.memory.free(arena) catch |err| log.warn("qwen3vl arena free failed: {t}", .{err});
 
         const w_dev = arena;
         const sc_dev = arena + w_bytes;

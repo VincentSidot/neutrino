@@ -2,6 +2,7 @@
 //! extracted from `scheduler.zig` (`#28`, `#70`, `#89`).
 
 const std = @import("std");
+const log = std.log.scoped(.http);
 const runtime = @import("runtime");
 const sampler = @import("sampler.zig");
 const tool_mask = @import("tool_mask.zig");
@@ -196,7 +197,7 @@ pub fn mergeSessions(
     const base_id = branch_ids[base_pos];
     const fork_res = try forkSession(self, base_id);
     const merged_id = fork_res.id;
-    errdefer deleteSession(self, merged_id) catch |err| std.log.warn("mergeSessions errdefer deleteSession failed: {t}", .{err});
+    errdefer deleteSession(self, merged_id) catch |err| log.warn("mergeSessions errdefer deleteSession failed: {t}", .{err});
 
     // Collect divergent delta tokens (and any divergent images, `#70`) from all non-base branches.
     const base_idx = findSessionIndex(self, base_id).?;

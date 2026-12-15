@@ -12,6 +12,7 @@
 //!   at page boundaries for instant cross-client reuse and slot preemption.
 
 const std = @import("std");
+const log = std.log.scoped(.scheduler);
 const Allocator = std.mem.Allocator;
 
 /// Number of tokens per physical KV / indexer page (matches `Limits.page_size`).
@@ -708,7 +709,7 @@ pub const RadixPageCache = struct {
         pool.release(phys);
         self.cached_pages -= 1;
         self.meta.items[idx] = .{};
-        self.free_nodes.append(self.gpa, idx) catch |err| std.log.warn("radix free_nodes append failed: {t}", .{err});
+        self.free_nodes.append(self.gpa, idx) catch |err| log.warn("radix free_nodes append failed: {t}", .{err});
     }
 
     fn allocNode(self: *RadixPageCache) Allocator.Error!u32 {

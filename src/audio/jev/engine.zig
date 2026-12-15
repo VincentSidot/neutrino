@@ -7,6 +7,7 @@
 //!   (18L Gated DeltaNet + 6L Full GQA) -> `Choice`/`Noul`/`Score` heads in `~5-15 ms` on RTX 3090.
 
 const std = @import("std");
+const log = std.log.scoped(.jev);
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
 const wav_mod = @import("../wav.zig");
@@ -125,7 +126,7 @@ const KernelFns = struct {
     fn load(kernel_image: [:0]const u8) cuda.Error!KernelFns {
         var jit: cuda.Jit = .{};
         const module = try cuda.Module.loadPtx(kernel_image, &jit);
-        errdefer module.unload() catch |err| std.log.warn("jev module unload failed: {t}", .{err});
+        errdefer module.unload() catch |err| log.warn("jev module unload failed: {t}", .{err});
         return .{
             .module = module,
             .whisper_mel_frame = try module.function("jevWhisperMelFrame"),
@@ -147,7 +148,7 @@ const KernelFns = struct {
     }
 
     fn unload(self: *KernelFns) void {
-        self.module.unload() catch |err| std.log.warn("jev module unload failed: {t}", .{err});
+        self.module.unload() catch |err| log.warn("jev module unload failed: {t}", .{err});
         self.* = undefined;
     }
 };
@@ -394,7 +395,7 @@ pub const JevEngine = struct {
     pub fn deinit(self: *JevEngine) void {
         self.freeGpuLocked();
         if (self.w_host) |h| {
-            cuda.memory.freeHost(h) catch |err| std.log.warn("jev w_host free failed: {t}", .{err});
+            cuda.memory.freeHost(h) catch |err| log.warn("jev w_host free failed: {t}", .{err});
         }
         self.fns.unload();
         self.tok.deinit();
@@ -412,7 +413,7 @@ pub const JevEngine = struct {
     pub fn evict(self: *JevEngine) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        if (self.cuda_ctx) |c| c.setCurrent() catch |err| std.log.warn("jev evict setCurrent failed: {t}", .{err});
+        if (self.cuda_ctx) |c| c.setCurrent() catch |err| log.warn("jev evict setCurrent failed: {t}", .{err});
         self.freeGpuLocked();
     }
 
@@ -993,7 +994,7 @@ pub const JevEngine = struct {
     fn ensureGpuLoadedLocked(self: *JevEngine, need_scratch: u64) Error!void {
         if (self.w_host == null) {
             const host = try cuda.memory.allocHost(self.weights_bytes);
-            errdefer cuda.memory.freeHost(host) catch |err| std.log.warn("jev w_host free failed: {t}", .{err});
+            errdefer cuda.memory.freeHost(host) catch |err| log.warn("jev w_host free failed: {t}", .{err});
             const file = std.Io.Dir.cwd().openFile(self.io, self.gguf.path, .{}) catch return error.OpenFailed;
             defer file.close(self.io);
             for (self.gguf.layout.ops) |op| {
@@ -1006,14 +1007,14 @@ pub const JevEngine = struct {
         if (self.w_dev == null) {
             try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, self.weights_bytes + need_scratch + mel_tables_bytes);
             const wd = try cuda.memory.alloc(self.weights_bytes);
-            errdefer cuda.memory.free(wd) catch |err| std.log.warn("jev w_dev free failed: {t}", .{err});
+            errdefer cuda.memory.free(wd) catch |err| log.warn("jev w_dev free failed: {t}", .{err});
             try cuda.memory.copyHtoD(wd, self.w_host.?);
             self.w_dev = wd;
         }
 
         if (self.mel_tables_dev == null) {
             const mt = try cuda.memory.alloc(mel_tables_bytes);
-            errdefer cuda.memory.free(mt) catch |err| std.log.warn("jev mel_tables free failed: {t}", .{err});
+            errdefer cuda.memory.free(mt) catch |err| log.warn("jev mel_tables free failed: {t}", .{err});
             var cos_tab: [400]f32 = undefined;
             for (0..400) |m| {
                 cos_tab[m] = @floatCast(@cos(2.0 * std.math.pi * @as(f64, @floatFromInt(m)) / 400.0));
@@ -1026,7 +1027,7 @@ pub const JevEngine = struct {
 
         if (self.sc_dev == null or self.sc_cap < need_scratch) {
             if (self.sc_dev) |old| {
-                cuda.memory.free(old) catch |err| std.log.warn("jev sc_dev free failed: {t}", .{err});
+                cuda.memory.free(old) catch |err| log.warn("jev sc_dev free failed: {t}", .{err});
                 self.sc_dev = null;
                 self.sc_cap = 0;
             }
@@ -1077,7 +1078,7 @@ pub const JevEngine = struct {
     fn freeGpuLocked(self: *JevEngine) void {
         for (&self.pfx_cache) |*e| {
             if (e.dev != 0) {
-                cuda.memory.free(e.dev) catch |err| std.log.warn("jev pfx_cache free failed: {t}", .{err});
+                cuda.memory.free(e.dev) catch |err| log.warn("jev pfx_cache free failed: {t}", .{err});
                 e.dev = 0;
             }
             if (e.pfx_ids.len > 0) {
@@ -1090,16 +1091,16 @@ pub const JevEngine = struct {
             e.last_used = 0;
         }
         if (self.mel_tables_dev) |mt| {
-            cuda.memory.free(mt) catch |err| std.log.warn("jev mel_tables free failed: {t}", .{err});
+            cuda.memory.free(mt) catch |err| log.warn("jev mel_tables free failed: {t}", .{err});
             self.mel_tables_dev = null;
         }
         if (self.sc_dev) |sd| {
-            cuda.memory.free(sd) catch |err| std.log.warn("jev sc_dev free failed: {t}", .{err});
+            cuda.memory.free(sd) catch |err| log.warn("jev sc_dev free failed: {t}", .{err});
             self.sc_dev = null;
             self.sc_cap = 0;
         }
         if (self.w_dev) |wd| {
-            cuda.memory.free(wd) catch |err| std.log.warn("jev w_dev free failed: {t}", .{err});
+            cuda.memory.free(wd) catch |err| log.warn("jev w_dev free failed: {t}", .{err});
             self.w_dev = null;
         }
     }

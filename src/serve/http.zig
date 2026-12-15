@@ -10,6 +10,7 @@
 //! - `image_http.zig`: `/v1/images/*` (Qwen-Image-2.1 & Ideogram 4.6).
 
 const std = @import("std");
+const log = std.log.scoped(.http);
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const spec_mod = @import("spec.zig");
@@ -203,8 +204,8 @@ pub fn serveMultiClient(
     defer hub.deinit();
 
     const ps = sched.poolStats();
-    std.debug.print(
-        "neutrino-serve (multi-client) listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, vram={d}/{d} MiB)\n",
+    log.info(
+        "neutrino-serve (multi-client) listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, vram={d}/{d} MiB)",
         .{ config.host, config.port, sched.model_name, scheduler.ContinuousScheduler.max_ctx, ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
     );
 
@@ -216,8 +217,8 @@ pub fn serveMultiClient(
 
     if (sched.elasticStats() != null) {
         if (config.auto_vram) {
-            std.debug.print(
-                "auto-vram guard enabled (ceiling={d} MiB, step={d} MiB, cooldown={d} ms)\n",
+            log.info(
+                "auto-vram guard enabled (ceiling={d} MiB, step={d} MiB, cooldown={d} ms)",
                 .{ config.vram_high_water_mib, config.vram_step_mib, config.vram_grow_cooldown_ms },
             );
         }
@@ -240,8 +241,8 @@ pub fn serve(
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
-    std.debug.print(
-        "neutrino-serve listening on http://{s}:{d} (model={s}, max_ctx={d}, vram={d}/{d} MiB)\n",
+    log.info(
+        "neutrino-serve listening on http://{s}:{d} (model={s}, max_ctx={d}, vram={d}/{d} MiB)",
         .{ config.host, config.port, sess.model_name, session.Qwen4Session.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
     );
 
@@ -249,7 +250,7 @@ pub fn serve(
     var req_seq: std.atomic.Value(u64) = .init(0);
     while (true) {
         const stream = listener.accept(io) catch |err| {
-            std.log.err("accept failed: {t}", .{err});
+            log.err("accept failed: {t}", .{err});
             continue;
         };
         defer stream.close(io);
@@ -260,7 +261,7 @@ pub fn serve(
 
 fn autoVramWatchdogLoop(hub: *MultiClientHub) void {
     while (!hub.stopping.load(.acquire)) {
-        hub.io.sleep(.fromMilliseconds(200), .awake) catch |err| std.log.debug("auto-vram watchdog sleep interrupted: {t}", .{err});
+        hub.io.sleep(.fromMilliseconds(200), .awake) catch |err| log.debug("auto-vram watchdog sleep interrupted: {t}", .{err});
         if (hub.stopping.load(.acquire)) break;
         hub.auto_vram_tick_pending.store(true, .release);
         hub.mu.lockUncancelable(hub.io);
@@ -273,7 +274,7 @@ fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
     const busy_resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 45\r\n\r\n{\"error\":{\"message\":\"too many connections\"}}\n";
     while (!hub.stopping.load(.acquire)) {
         const stream = listener.accept(hub.io) catch |err| {
-            std.log.err("accept failed: {t}", .{err});
+            log.err("accept failed: {t}", .{err});
             continue;
         };
         const cur = hub.active_connections.fetchAdd(1, .acq_rel);
@@ -284,7 +285,7 @@ fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
         }
         const worker = std.Thread.spawn(.{}, handleMultiConnection, .{ hub, stream }) catch |err| {
             _ = hub.active_connections.fetchSub(1, .acq_rel);
-            std.log.err("worker spawn failed: {t}", .{err});
+            log.err("worker spawn failed: {t}", .{err});
             stream.close(hub.io);
             continue;
         };
@@ -320,12 +321,12 @@ fn handleConnection(
             error.HttpConnectionClosing => return,
             error.HttpHeadersOversize => {
                 const resp_431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 55\r\n\r\n{\"error\":{\"message\":\"request headers exceed 16 KiB\"}}\n";
-                stream_writer.interface.writeAll(resp_431) catch |werr| std.log.debug("431 write failed: {t}", .{werr});
-                stream_writer.interface.flush() catch |ferr| std.log.debug("431 flush failed: {t}", .{ferr});
+                stream_writer.interface.writeAll(resp_431) catch |werr| log.debug("431 write failed: {t}", .{werr});
+                stream_writer.interface.flush() catch |ferr| log.debug("431 flush failed: {t}", .{ferr});
                 return;
             },
             else => {
-                std.log.warn("receiveHead failed: {t}", .{err});
+                log.warn("receiveHead failed: {t}", .{err});
                 return;
             },
         };
@@ -342,7 +343,7 @@ fn handleConnection(
 
         const req_id = req_seq.fetchAdd(1, .monotonic) + 1;
         dispatchRequest(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id) catch |err| {
-            std.log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
+            log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
         if (!allow_keep_alive or !req.head.keep_alive) return;

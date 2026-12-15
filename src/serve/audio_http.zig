@@ -11,6 +11,7 @@
 //!   RIFF WAV (`response_format="wav"`) from `audio.TtsBackend`.
 
 const std = @import("std");
+const log = std.log.scoped(.http);
 const builtin = @import("builtin");
 const audio = @import("audio");
 const openai = @import("openai.zig");
@@ -139,7 +140,7 @@ fn handleTranscriptions(
     if (want_mood) {
         if (ctx.decide) |decide| {
             mood_res = decide.mood(gpa, mono.samples, mono.sample_rate) catch |err| blk: {
-                std.log.warn("audio mood classification failed: {t}", .{err});
+                log.warn("audio mood classification failed: {t}", .{err});
                 break :blk null;
             };
         }
@@ -147,7 +148,7 @@ fn handleTranscriptions(
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    std.debug.print("[stt] elapsed={d:.1}ms lang={s} text_bytes={d}\n", .{ result.elapsed_ms, result.language, result.text.len });
+    log.info("stt elapsed={d:.1}ms lang={s} text_bytes={d}", .{ result.elapsed_ms, result.language, result.text.len });
     try formatTranscriptionJson(gpa, &out, result.text, result.language, result.elapsed_ms, mood_res);
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
     _ = &parsed;
@@ -400,7 +401,7 @@ fn handleWarm(
                 }
             }
         } else |err| {
-            std.log.warn("audio warm invalid JSON body ignored: {t}", .{err});
+            log.warn("audio warm invalid JSON body ignored: {t}", .{err});
         }
     }
 

@@ -2,6 +2,7 @@
 //! extracted from `scheduler.zig` (`#68`, `#89`).
 
 const std = @import("std");
+const log = std.log.scoped(.disk);
 const cuda = @import("cuda");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
@@ -304,8 +305,8 @@ pub fn tryRestoreFromDisk(
     }
 
     const ms = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
-    std.debug.print(
-        "[disk-cache] restored {d} tokens ({d} segments) from L3 NVMe in {d:.1} ms\n",
+    log.info(
+        "restored {d} tokens ({d} segments) from L3 NVMe in {d:.1} ms",
         .{ dm.matched_tokens, dm.matched_segments, ms },
     );
     return true;

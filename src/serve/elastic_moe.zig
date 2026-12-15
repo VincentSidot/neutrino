@@ -12,6 +12,7 @@
 //!   `96.05 %` at 50 % VRAM (`-8 GiB`), `84.97 %` at 25 % VRAM (`-12 GiB`).
 
 const std = @import("std");
+const log = std.log.scoped(.elastic);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const spec_mod = @import("spec.zig");
@@ -838,12 +839,12 @@ pub fn Pool(comptime Spec: type) type {
                 const dst = self.slabs[dec.slab] + @as(u64, dec.sub) * slot_b;
                 const src_ptr: [*]const u8 = @as([*]const u8, @ptrCast(self.host_mirror.ptr)) + @as(usize, expert_key) * slot_b;
                 cuda.memory.copyHtoDAsync(dst, src_ptr[0..slot_b], self.copy_stream) catch |err| {
-                    std.log.warn("elastic_moe copyHtoDAsync failed: {t}", .{err});
+                    log.warn("elastic_moe copyHtoDAsync failed: {t}", .{err});
                     inf.active = false;
-                    self.free_slots.append(self.gpa, free_sid) catch |aerr| std.log.warn("elastic_moe free_slots restore failed: {t}", .{aerr});
+                    self.free_slots.append(self.gpa, free_sid) catch |aerr| log.warn("elastic_moe free_slots restore failed: {t}", .{aerr});
                     return false;
                 };
-                inf.event.record(self.copy_stream) catch |err| std.log.warn("elastic_moe event.record failed: {t}", .{err});
+                inf.event.record(self.copy_stream) catch |err| log.warn("elastic_moe event.record failed: {t}", .{err});
                 return true;
             }
 
@@ -1016,7 +1017,7 @@ fn parseElasticName(name: []const u8) ParsedElastic {
 }
 
 fn release(result: cuda.Error!void) void {
-    result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
+    result catch |err| log.err("CUDA cleanup failed: {t}", .{err});
 }
 
 test "ElasticExpertPool geometry and CacheTracker policies" {

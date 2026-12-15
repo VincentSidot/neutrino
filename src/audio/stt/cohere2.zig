@@ -12,6 +12,7 @@
 //!   eviction (`evictFromGpu`) or immediate release (`idle_ttl_ms == 0`).
 
 const std = @import("std");
+const log = std.log.scoped(.stt);
 const cuda = @import("cuda");
 const audio = @import("../root.zig");
 const wav = @import("../wav.zig");
@@ -99,7 +100,7 @@ pub const Cohere2Stt = struct {
         var jit: cuda.Jit = .{};
         const module = try cuda.Module.loadPtx(kernel_image, &jit);
         errdefer module.unload() catch |err| {
-            std.log.warn("stt module unload failed on errdefer: {t}", .{err});
+            log.warn("stt module unload failed on errdefer: {t}", .{err});
         };
 
         return .{
@@ -133,12 +134,12 @@ pub const Cohere2Stt = struct {
         self.evictFromGpu();
         if (self.pinned_weights) |buf| {
             cuda.memory.freeHost(buf) catch |err| {
-                std.log.warn("stt freeHost failed: {t}", .{err});
+                log.warn("stt freeHost failed: {t}", .{err});
             };
             self.pinned_weights = null;
         }
         self.module.unload() catch |err| {
-            std.log.warn("stt module unload failed: {t}", .{err});
+            log.warn("stt module unload failed: {t}", .{err});
         };
         self.gpa.free(self.folded_bn_scale);
         self.gpa.free(self.folded_bn_bias);
@@ -152,7 +153,7 @@ pub const Cohere2Stt = struct {
     pub fn evictFromGpu(self: *Cohere2Stt) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        if (self.cuda_ctx) |c| c.setCurrent() catch |err| std.log.warn("stt setCurrent on evict failed: {t}", .{err});
+        if (self.cuda_ctx) |c| c.setCurrent() catch |err| log.warn("stt setCurrent on evict failed: {t}", .{err});
         self.freeGpuWeightsLocked();
     }
 
@@ -232,7 +233,7 @@ pub const Cohere2Stt = struct {
 
         const scratch_dev = try cuda.memory.alloc(scratch_layout.total_bytes);
         defer cuda.memory.free(scratch_dev) catch |err| {
-            std.log.warn("stt scratch free failed: {t}", .{err});
+            log.warn("stt scratch free failed: {t}", .{err});
         };
 
         // 3. Run 8x Conv2D subsampling + 24L FastConformer encoder + 4L GQA/cross decoder.
@@ -270,13 +271,13 @@ pub const Cohere2Stt = struct {
     fn freeGpuWeightsLocked(self: *Cohere2Stt) void {
         if (self.gpu_weights) |w| {
             cuda.memory.free(w) catch |err| {
-                std.log.warn("stt gpu_weights free failed: {t}", .{err});
+                log.warn("stt gpu_weights free failed: {t}", .{err});
             };
             self.gpu_weights = null;
         }
         if (self.gpu_bn) |b| {
             cuda.memory.free(b) catch |err| {
-                std.log.warn("stt gpu_bn free failed: {t}", .{err});
+                log.warn("stt gpu_bn free failed: {t}", .{err});
             };
             self.gpu_bn = null;
         }
@@ -289,7 +290,7 @@ pub const Cohere2Stt = struct {
         if (self.pinned_weights == null) {
             const host_buf = try cuda.memory.allocHost(self.weights_bytes);
             errdefer cuda.memory.freeHost(host_buf) catch |err| {
-                std.log.warn("stt pinned host cleanup failed: {t}", .{err});
+                log.warn("stt pinned host cleanup failed: {t}", .{err});
             };
             try readFileRangeExact(self.io, self.path, host_buf, self.model.data_offset);
             self.pinned_weights = host_buf;
@@ -301,13 +302,13 @@ pub const Cohere2Stt = struct {
 
         const w_dev = try cuda.memory.alloc(self.weights_bytes);
         errdefer cuda.memory.free(w_dev) catch |err| {
-            std.log.warn("stt w_dev cleanup failed: {t}", .{err});
+            log.warn("stt w_dev cleanup failed: {t}", .{err});
         };
         try cuda.memory.copyHtoD(w_dev, self.pinned_weights.?);
 
         const bn_dev = try cuda.memory.alloc(self.bnBytes());
         errdefer cuda.memory.free(bn_dev) catch |err| {
-            std.log.warn("stt bn_dev cleanup failed: {t}", .{err});
+            log.warn("stt bn_dev cleanup failed: {t}", .{err});
         };
         const scale_bytes = std.mem.sliceAsBytes(self.folded_bn_scale);
         const bias_bytes = std.mem.sliceAsBytes(self.folded_bn_bias);
@@ -553,7 +554,7 @@ pub const Cohere2Stt = struct {
                 }
             }
             if (self.debug_stats and generated.items.len < 6) {
-                std.debug.print("[stt dbg] step={d} top1={d}({s}) logit={d:.3} eos={d:.3} nospeech={d:.3}\n", .{
+                log.debug("step={d} top1={d}({s}) logit={d:.3} eos={d:.3} nospeech={d:.3}", .{
                     step,
                     best_id,
                     if (best_id < self.model.tokenizer.tokens.len) self.model.tokenizer.tokens[best_id] else "?",
@@ -739,7 +740,7 @@ fn printDevStats(gpa: Allocator, label: []const u8, ptr: DevicePtr, n: u32) Erro
         if (v > max_v) max_v = v;
     }
     const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(@max(n, 1))));
-    std.debug.print("[stt dbg] {s}: n={d} rms={d:.5} min={d:.4} max={d:.4} nans={d}\n", .{ label, n, rms, min_v, max_v, nans });
+    log.debug("{s}: n={d} rms={d:.5} min={d:.4} max={d:.4} nans={d}", .{ label, n, rms, min_v, max_v, nans });
 }
 
 fn alignUp(v: u64, a: u64) u64 {

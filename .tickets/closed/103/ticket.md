@@ -1,7 +1,7 @@
 ---
 id: 103
 title: Migrate runtime std.debug.print to std.log.scoped & add custom zero-alloc std_options.logFn (NEUTRINO_LOG / --log-level)
-status: OPEN
+status: CLOSED
 priority: low
 area: serve
 target: lot16-refactor
@@ -31,6 +31,7 @@ Audit of logging in `neutrino` (2026-12-15) found `293` `std.log.*` calls across
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Migrated all 28 runtime std.debug.print calls across src/serve/ and src/audio/ (0 residual outside CLI printUsage and -Dclock=true) and adopted std.log.scoped(.<subsystem>) across 29 files (.serve, .http, .scheduler, .vram, .elastic, .disk, .vision, .stt, .tts, .jev, .image_gen, .cuda). Added zero-alloc stack-buffered [1024]u8 src/serve/log.zig std_options.logFn with runtime NEUTRINO_LOG / --log-level per-scope filtering and TTY ANSI detection. Verified zig build lint (0 warnings), zig build test, voice-1m build, and live CLI smoke test.
 
 ## Attachments
 

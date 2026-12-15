@@ -17,6 +17,7 @@
 //!   payload checksum; any mismatch or corruption cleanly falls back to prefill.
 
 const std = @import("std");
+const log = std.log.scoped(.disk);
 const page_cache = @import("page_cache.zig");
 
 const Allocator = std.mem.Allocator;
@@ -484,7 +485,7 @@ pub const DiskCache = struct {
         }
         const checksum = std.hash.Wyhash.hash(hdr.schema_fp, dst);
         if (checksum != hdr.payload_checksum) {
-            dir.deleteFile(self.io, name) catch |err| std.log.warn("disk_cache delete corrupt file failed: {t}", .{err});
+            dir.deleteFile(self.io, name) catch |err| log.warn("disk_cache delete corrupt file failed: {t}", .{err});
             self.dropEntryOnError(kind, seg_hash);
             return error.CorruptOrMissing;
         }
@@ -648,12 +649,12 @@ pub const DiskCache = struct {
         };
         file.close(self.io);
         if (!ok) {
-            dir.deleteFile(self.io, tmp_name) catch |err| std.log.debug("disk_cache delete tmp failed: {t}", .{err});
+            dir.deleteFile(self.io, tmp_name) catch |err| log.debug("disk_cache delete tmp failed: {t}", .{err});
             return;
         }
         std.Io.Dir.rename(dir, tmp_name, dir, final_name, self.io) catch |rerr| {
-            std.log.warn("disk_cache rename failed: {t}", .{rerr});
-            dir.deleteFile(self.io, tmp_name) catch |err| std.log.debug("disk_cache delete tmp after rename failed: {t}", .{err});
+            log.warn("disk_cache rename failed: {t}", .{rerr});
+            dir.deleteFile(self.io, tmp_name) catch |err| log.debug("disk_cache delete tmp after rename failed: {t}", .{err});
             return;
         };
 
@@ -689,7 +690,7 @@ pub const DiskCache = struct {
         while (iter.next(self.io) catch return error.IoFailed) |entry| {
             if (entry.kind != .file) continue;
             if (std.mem.endsWith(u8, entry.name, ".tmp")) {
-                dir.deleteFile(self.io, entry.name) catch |err| std.log.debug("disk_cache prune stale tmp failed: {t}", .{err});
+                dir.deleteFile(self.io, entry.name) catch |err| log.debug("disk_cache prune stale tmp failed: {t}", .{err});
                 continue;
             }
             if (!std.mem.endsWith(u8, entry.name, expected_ext)) continue;
@@ -819,13 +820,13 @@ pub const DiskCache = struct {
         var freed: u64 = 0;
         var name_buf: [32]u8 = undefined;
         if (m.has_block) {
-            self.blocks_dir.deleteFile(self.io, formatFilename(&name_buf, seg_hash, ".nkv")) catch |err| std.log.debug("disk_cache delete .nkv failed: {t}", .{err});
+            self.blocks_dir.deleteFile(self.io, formatFilename(&name_buf, seg_hash, ".nkv")) catch |err| log.debug("disk_cache delete .nkv failed: {t}", .{err});
             self.used_bytes -|= m.block_bytes;
             self.block_count -|= 1;
             freed += m.block_bytes;
         }
         if (m.has_snap) {
-            self.snaps_dir.deleteFile(self.io, formatFilename(&name_buf, seg_hash, ".nsnp")) catch |err| std.log.debug("disk_cache delete .nsnp failed: {t}", .{err});
+            self.snaps_dir.deleteFile(self.io, formatFilename(&name_buf, seg_hash, ".nsnp")) catch |err| log.debug("disk_cache delete .nsnp failed: {t}", .{err});
             self.used_bytes -|= m.snap_bytes;
             self.snap_count -|= 1;
             freed += m.snap_bytes;

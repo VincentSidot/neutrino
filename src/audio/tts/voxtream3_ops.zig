@@ -5,6 +5,7 @@
 //! residency, prefix caching, and streaming/batch synthesis orchestration.
 
 const std = @import("std");
+const log = std.log.scoped(.tts);
 const cuda = @import("cuda");
 const phonemizer = @import("phonemizer.zig");
 const safetensors = @import("safetensors.zig");
@@ -621,7 +622,7 @@ pub fn computeMogCodebook0Norm(gpa: Allocator, io: std.Io, cpu_sf: *const Safete
 /// Allocates GPU memory matching `hb.len` and uploads `hb` asynchronously on `stream`.
 pub fn uploadPinned(hb: cuda.memory.HostBuffer, stream: ?cuda.Stream) cuda.Error!DevicePtr {
     const dev = try cuda.memory.alloc(hb.len);
-    errdefer cuda.memory.free(dev) catch |err| std.log.warn("voxtream3 uploadPinned errdefer free failed: {t}", .{err});
+    errdefer cuda.memory.free(dev) catch |err| log.warn("voxtream3 uploadPinned errdefer free failed: {t}", .{err});
     try cuda.memory.copyHtoDAsync(dev, hb, stream);
     return dev;
 }

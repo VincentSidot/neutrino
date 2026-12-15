@@ -2,6 +2,7 @@
 //! extracted from `http.zig` (`#89`).
 
 const std = @import("std");
+const log = std.log.scoped(.http);
 const vision = @import("vision");
 const common = @import("common.zig");
 const page_cache = @import("page_cache.zig");
@@ -177,7 +178,7 @@ pub fn handleChatCompletions(
             .ctx = &sse_ctx,
             .emitFn = SseChatContext.onDelta,
         }, payload.session_id, raw_images.items) catch |err| {
-            std.log.err("chat stream #{d} failed: {t}", .{ req_id, err });
+            log.err("chat stream #{d} failed: {t}", .{ req_id, err });
             transport.writeSseErrorAndEnd(&bw, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
@@ -367,7 +368,7 @@ pub fn handleCompletions(
             .ctx = &sse_ctx,
             .emitFn = SseCompletionContext.onDelta,
         }, payload.session_id, &.{}) catch |err| {
-            std.log.err("completion stream #{d} failed: {t}", .{ req_id, err });
+            log.err("completion stream #{d} failed: {t}", .{ req_id, err });
             transport.writeSseErrorAndEnd(&bw, err) catch {
                 req.head.keep_alive = false;
                 return error.WriteFailed;
@@ -442,8 +443,8 @@ fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: common.Generat
         100.0 * @as(f64, @floatFromInt(stats.mtp_accepted)) / @as(f64, @floatFromInt(stats.mtp_drafted))
     else
         0.0;
-    std.debug.print(
-        "[#{d}] {s} stream={} prompt={d} ({d:.1} tok/s) gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}\n",
+    log.info(
+        "[#{d}] {s} stream={} prompt={d} ({d:.1} tok/s) gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}",
         .{
             req_id,
             kind,

@@ -7,6 +7,15 @@ const audio = @import("audio");
 const image_gen = @import("image_gen");
 const serve_options = @import("serve_options");
 
+const log = std.log.scoped(.serve);
+
+/// Zero-allocation structured logger compiled at `.debug` and filtered at
+/// runtime via `NEUTRINO_LOG` / `--log-level` (`#103`).
+pub const std_options: std.Options = .{
+    .log_level = .debug,
+    .logFn = serve.log.logFn,
+};
+
 const main_images = @import("main_images").images;
 const mtp_images = @import("mtp_images").images;
 const prefill_images = @import("prefill_images").images;
@@ -14,13 +23,21 @@ const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
 const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 
-const Error = serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
+const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.http.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
     const gpa = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const no_color = init.environ_map.get("NO_COLOR") != null;
+    if (init.environ_map.get("NEUTRINO_LOG")) |env_spec| {
+        serve.log.configure(env_spec, no_color) catch |err| {
+            log.warn("invalid NEUTRINO_LOG='{s}' ({t}); falling back to info", .{ env_spec, err });
+        };
+    } else {
+        try serve.log.configure(null, no_color);
+    }
 
     var loaded = try serve.config.loadFromArgs(gpa, io, args, .{
         .default_model_path = serve_options.default_model_path,
@@ -39,8 +56,11 @@ pub fn main(init: std.process.Init) Error!void {
     }
 
     var cfg = loaded.config;
+    if (cfg.log_level) |spec| {
+        try serve.log.configure(spec, no_color);
+    }
     if (loaded.config_path) |cp| {
-        std.debug.print("loaded server config from {s}\n", .{cp});
+        log.info("loaded server config from {s}", .{cp});
     }
 
     // Auto-enable ephemeral vision encoder (0 MiB VRAM at rest) when the default
@@ -53,7 +73,7 @@ pub fn main(init: std.process.Init) Error!void {
         }
     }
 
-    std.debug.print("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={}, vision={}, disk_cache={s})...\n", .{
+    log.info("loading Qwen4-35B-A3B from {s} (ple={s}, mtp={}, prefill_rows={d}, multi_client={}, elastic={}, auto_vram={}, vision={}, disk_cache={s})...", .{
         cfg.model,
         @tagName(cfg.ple),
         cfg.mtp,
@@ -103,7 +123,7 @@ pub fn main(init: std.process.Init) Error!void {
                     .evictFn = audio.stt.cohere2.Cohere2Stt.evictCallback,
                 });
                 stt_backend = stt_engine.?.asSttBackend();
-                std.debug.print("loaded Cohere Transcribe 2.0 Nano STT from {s} (0 MiB VRAM at rest, ttl={d}s)\n", .{ sp, cfg.stt_ttl_s });
+                log.info("loaded Cohere Transcribe 2.0 Nano STT from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ sp, cfg.stt_ttl_s });
             }
         }
 
@@ -133,7 +153,7 @@ pub fn main(init: std.process.Init) Error!void {
                     .evictFn = audio.tts.voxtream3.Voxtream3Tts.evictCallback,
                 });
                 tts_backend = tts_engine.?.asBackend();
-                std.debug.print("loaded VoXtream3 + Mimi TTS from {s} (0 MiB VRAM at rest, voice={s}, ttl={d}s)\n", .{ td, cfg.tts_voice, cfg.tts_ttl_s });
+                log.info("loaded VoXtream3 + Mimi TTS from {s} (0 MiB VRAM at rest, voice={s}, ttl={d}s)", .{ td, cfg.tts_voice, cfg.tts_ttl_s });
             }
         }
 
@@ -156,7 +176,7 @@ pub fn main(init: std.process.Init) Error!void {
                 .evictFn = audio.jev.engine.JevEngine.evictCallback,
             });
             jev_backend = jev_engine.?.asBackend();
-            std.debug.print("loaded Qwen-Audio-3.1-Jev-Tiny from {s} (0 MiB VRAM at rest, ttl={d}s)\n", .{ jp, cfg.jev_ttl_s });
+            log.info("loaded Qwen-Audio-3.1-Jev-Tiny from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ jp, cfg.jev_ttl_s });
         }
 
         var image_pipe: ?image_gen.AutoPipeline = null;
@@ -182,7 +202,7 @@ pub fn main(init: std.process.Init) Error!void {
                 .reload_cost_ms = 1100.0,
             });
             image_backend = image_pipe.?.backend();
-            std.debug.print("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)\n", .{ image_pipe.?.familyName(), dp });
+            log.info("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ image_pipe.?.familyName(), dp });
         }
 
         try serve.http.serveMultiClient(gpa, io, &sched, .{

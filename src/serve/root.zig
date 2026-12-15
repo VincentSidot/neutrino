@@ -3,6 +3,8 @@
 
 /// Configuration loader (`--config <path>` ZON/JSON + CLI overrides, `#81`).
 pub const config = @import("config.zig");
+/// Zero-allocation structured logger & runtime `NEUTRINO_LOG` filter (`#103`).
+pub const log = @import("log.zig");
 /// Comptime serving specifications decoupling `src/serve/` from concrete models (`#30`).
 pub const spec = @import("spec.zig");
 /// Shared serving primitives (options/stats, `StopMatcher`, `PleSource`, `NgramIndex`, weight arena loader).
@@ -46,6 +48,7 @@ pub const http = @import("http.zig");
 
 test {
     _ = config;
+    _ = log;
     _ = common;
     _ = sampler;
     _ = prefix_cache;

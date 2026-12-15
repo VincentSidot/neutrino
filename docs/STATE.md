@@ -193,14 +193,16 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   per-request HTTP `ArenaAllocator`, `JevEngine` reusable `call_arena`, `Voxtream3Tts`
   retained `state_counter`), and `#90` (`src/kernels/prim.zig` shared across all 5 auxiliary GPU engines
   with 0 Qwen4 PTX diff, `build.zig` `1,033 -> 267 L` via `build/{profiles,nvptx,harnesses,audio}.zig`,
-  `voxtream3.zig` `3,412 -> 2,173 L` + `voxtream3_ops.zig` verified on 3090 `test-qwen4-tts`), and `#81`
+  `voxtream3.zig` `3,412 -> 2,173 L` + `voxtream3_ops.zig` verified on 3090 `test-qwen4-tts`), `#81`
   (`neutrino-serve` CLI & `.zon`/`.json` config consolidation, elastic `auto_vram` default-on when
-  compiled, `--log-level` hook, and strict upfront `config.validate()`) closed;
+  compiled, `--log-level` hook, and strict upfront `config.validate()`), and `#103`
+  (zero-alloc stack `[1024]u8` `std_options.logFn` in `src/serve/log.zig` with runtime
+  `NEUTRINO_LOG`/`--log-level` per-scope filtering and `std.log.scoped` across all serving/auxiliary
+  subsystems, `0` residual runtime `std.debug.print`) closed;
   `#88` `VramArbiter v2` atomic orchestrator (Lots 1–3 core landed:
   sovereign controller, GDSF cascade, EWMA Markov predictor,
   `/v1/vram/{status,policy,workflows}`; Lot 3.4 async `copy_stream` worker + 3090
-  overlap bench remains with `#86`); open:
-  `#103` `std.log.scoped` + zero-alloc `logFn`, `#91` solo session convergence.
+  overlap bench remains with `#86`); open: `#91` solo session convergence.
 - **Voice UX (`lot14-voice`)**: `#104` VoXtream3 FR/EN diction & IPA tech
   lexicon, `#105` multi-style `.vxp` LRU + dynamic `style`/`speaking_rate`,
   `#82` live vision via NVDEC/OFA, `#106` next-gen TTS research.

@@ -10,6 +10,9 @@ const std = @import("std");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
+const log_mod = @import("log.zig");
+
+const log = std.log.scoped(.serve);
 
 /// Errors returned while loading, parsing, or validating server configuration.
 pub const Error = error{
@@ -236,7 +239,7 @@ pub fn parseZon(
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             if (log_errors) {
-                std.debug.print("invalid ZON config '{s}':\n{f}\n", .{ path_hint, diagnostics.fmt(path_hint) });
+                log.err("invalid ZON config '{s}':\n{f}", .{ path_hint, diagnostics.fmt(path_hint) });
             }
             return error.InvalidConfig;
         },
@@ -257,7 +260,7 @@ pub fn parseJson(
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             if (log_errors) {
-                std.debug.print("invalid JSON config '{s}' ({t})\n", .{ path_hint, err });
+                log.err("invalid JSON config '{s}' ({t})", .{ path_hint, err });
             }
             return error.InvalidConfig;
         },
@@ -274,7 +277,7 @@ pub fn parseFileBytes(
 ) Error!FileConfig {
     const fmt = detectFormat(path_hint, bytes) orelse {
         if (log_errors) {
-            std.debug.print("unrecognized config format for '{s}' (expected .zon or .json)\n", .{path_hint});
+            log.err("unrecognized config format for '{s}' (expected .zon or .json)", .{path_hint});
         }
         return error.InvalidConfig;
     };
@@ -306,13 +309,13 @@ pub fn applyFileConfig(
     if (file_cfg.model_name) |v| cfg.model_name = v;
     if (file_cfg.ple) |v| {
         cfg.ple = parsePleMode(v) orelse {
-            if (log_errors) std.debug.print("invalid config value for 'ple': {s}\n", .{v});
+            if (log_errors) log.err("invalid config value for 'ple': {s}", .{v});
             return error.InvalidPleMode;
         };
     }
     if (file_cfg.reasoning_effort) |v| {
         cfg.reasoning_effort = tokenizer.ReasoningEffort.parse(v) orelse {
-            if (log_errors) std.debug.print("invalid config value for 'reasoning_effort': {s}\n", .{v});
+            if (log_errors) log.err("invalid config value for 'reasoning_effort': {s}", .{v});
             return error.InvalidReasoningEffort;
         };
     }
@@ -333,7 +336,7 @@ pub fn applyFileConfig(
     }
     if (file_cfg.vram_policy) |v| {
         cfg.vram_policy = elastic_moe.Policy.parse(v) orelse {
-            if (log_errors) std.debug.print("invalid config value for 'vram_policy': {s}\n", .{v});
+            if (log_errors) log.err("invalid config value for 'vram_policy': {s}", .{v});
             return error.InvalidVramPolicy;
         };
     }
@@ -553,7 +556,7 @@ pub fn applyCliArgs(
             cfg.image_tokenizer = try expandTilde(arena, args[i], home_dir);
         } else {
             if (log_errors) {
-                std.debug.print("unknown argument: {s}\n", .{arg});
+                log.err("unknown argument: {s}", .{arg});
                 printUsage();
             }
             return error.InvalidArguments;
@@ -562,7 +565,7 @@ pub fn applyCliArgs(
 }
 
 fn failValidation(log_errors: bool, comptime fmt: []const u8, args: anytype, err: Error) Error {
-    if (log_errors) std.debug.print("invalid configuration: " ++ fmt ++ "\n", args);
+    if (log_errors) log.err("invalid configuration: " ++ fmt, args);
     return err;
 }
 
@@ -579,6 +582,11 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
     }
     if (cfg.model.len == 0) {
         return failValidation(log_errors, "model path must not be empty", .{}, error.InvalidConfig);
+    }
+    if (cfg.log_level) |spec| {
+        _ = log_mod.Filter.parse(spec) catch {
+            return failValidation(log_errors, "invalid --log-level spec '{s}'", .{spec}, error.InvalidConfig);
+        };
     }
 
     // Vision contradiction check.
@@ -750,7 +758,7 @@ pub fn loadFromArgs(
             0,
         ) catch |err| {
             if (opts.log_errors) {
-                std.debug.print("failed to read config '{s}' ({t})\n", .{ cfg_path, err });
+                log.err("failed to read config '{s}' ({t})", .{ cfg_path, err });
             }
             return error.ConfigReadFailed;
         };

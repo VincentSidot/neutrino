@@ -13,6 +13,7 @@
 //!   image tokens (`H_lat * W_lat`).
 
 const std = @import("std");
+const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
@@ -143,7 +144,7 @@ pub const QwenImage21Dit = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, w_bytes);
 
         const w_dev = try cuda.memory.alloc(w_bytes);
-        errdefer cuda.memory.free(w_dev) catch |err| std.log.warn("dit w_dev free on err failed: {t}", .{err});
+        errdefer cuda.memory.free(w_dev) catch |err| log.warn("dit w_dev free on err failed: {t}", .{err});
 
         try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
 
@@ -162,7 +163,7 @@ pub const QwenImage21Dit = struct {
 
         /// Free 100% of GPU weight VRAM.
         pub fn deinit(self: *Session) void {
-            cuda.memory.free(self.w_dev) catch |err| std.log.warn("dit w_dev free failed: {t}", .{err});
+            cuda.memory.free(self.w_dev) catch |err| log.warn("dit w_dev free failed: {t}", .{err});
             self.* = undefined;
         }
 
@@ -779,7 +780,7 @@ const WorkScratch = struct {
     }
 
     fn deinit(self: *WorkScratch) void {
-        cuda.memory.free(self.arena) catch |err| std.log.warn("dit scratch free failed: {t}", .{err});
+        cuda.memory.free(self.arena) catch |err| log.warn("dit scratch free failed: {t}", .{err});
         self.* = undefined;
     }
 

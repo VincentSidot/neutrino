@@ -15,6 +15,7 @@
 //!   barge-in cancellation.
 
 const std = @import("std");
+const log = std.log.scoped(.tts);
 const cuda = @import("cuda");
 const audio = @import("../root.zig");
 const phonemizer = @import("phonemizer.zig");
@@ -303,7 +304,7 @@ pub const Voxtream3Tts = struct {
 
         var jit: cuda.Jit = .{};
         const module = try cuda.Module.loadPtx(kernel_image, &jit);
-        errdefer module.unload() catch |err| std.log.warn("voxtream3 module unload failed on errdefer: {t}", .{err});
+        errdefer module.unload() catch |err| log.warn("voxtream3 module unload failed on errdefer: {t}", .{err});
 
         const mimi_fns: mimi_mod.KernelFns = .{
             .prep_conv_in = try module.function("ttsPrepConvIn"),
@@ -365,10 +366,10 @@ pub const Voxtream3Tts = struct {
     pub fn deinit(self: *Voxtream3Tts) void {
         self.evictFromGpu();
         if (self.host_cpu_tables) |buf| self.gpa.free(buf);
-        if (self.pinned_cpu) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("voxtream3 freeHost cpu failed: {t}", .{err});
-        if (self.pinned_temp) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("voxtream3 freeHost temp failed: {t}", .{err});
-        if (self.pinned_dep) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("voxtream3 freeHost dep failed: {t}", .{err});
-        if (self.pinned_mog) |h| cuda.memory.freeHost(h) catch |err| std.log.warn("voxtream3 freeHost mog failed: {t}", .{err});
+        if (self.pinned_cpu) |h| cuda.memory.freeHost(h) catch |err| log.warn("voxtream3 freeHost cpu failed: {t}", .{err});
+        if (self.pinned_temp) |h| cuda.memory.freeHost(h) catch |err| log.warn("voxtream3 freeHost temp failed: {t}", .{err});
+        if (self.pinned_dep) |h| cuda.memory.freeHost(h) catch |err| log.warn("voxtream3 freeHost dep failed: {t}", .{err});
+        if (self.pinned_mog) |h| cuda.memory.freeHost(h) catch |err| log.warn("voxtream3 freeHost mog failed: {t}", .{err});
         self.mimi.deinit();
         if (self.espeak) |*e| e.deinit();
         var vit = self.voices.iterator();
@@ -380,8 +381,8 @@ pub const Voxtream3Tts = struct {
         self.state_counter.deinit(self.gpa);
         if (self.voices_dir) |d| self.gpa.free(d);
         self.gpa.free(self.default_voice);
-        self.module.unload() catch |err| std.log.warn("voxtream3 module unload failed: {t}", .{err});
-        if (self.stream) |s| s.destroy() catch |err| std.log.warn("voxtream3 stream destroy failed: {t}", .{err});
+        self.module.unload() catch |err| log.warn("voxtream3 module unload failed: {t}", .{err});
+        if (self.stream) |s| s.destroy() catch |err| log.warn("voxtream3 stream destroy failed: {t}", .{err});
         self.cpu_sf.deinit();
         self.manifest.deinit(self.gpa);
         self.* = undefined;
@@ -418,24 +419,24 @@ pub const Voxtream3Tts = struct {
 
     /// Releases 100% of GPU weight, cached CUDA Graphs, KV-cache, and scratch VRAM (`0 MiB` at rest).
     pub fn evictFromGpu(self: *Voxtream3Tts) void {
-        if (self.cuda_ctx) |c| c.setCurrent() catch |err| std.log.warn("voxtream3 setCurrent on evict failed: {t}", .{err});
-        if (self.stream) |s| s.synchronize() catch |err| std.log.warn("voxtream3 stream sync on evict failed: {t}", .{err});
+        if (self.cuda_ctx) |c| c.setCurrent() catch |err| log.warn("voxtream3 setCurrent on evict failed: {t}", .{err});
+        if (self.stream) |s| s.synchronize() catch |err| log.warn("voxtream3 stream sync on evict failed: {t}", .{err});
         inline for (.{ &self.graph_temp_decode, &self.graph_mog_mlp, &self.graph_mog_proj }) |gslot| {
             if (gslot.*) |exec| {
-                exec.destroy() catch |err| std.log.warn("voxtream3 destroy graph_exec failed: {t}", .{err});
+                exec.destroy() catch |err| log.warn("voxtream3 destroy graph_exec failed: {t}", .{err});
                 gslot.* = null;
             }
         }
         for (&self.graph_dep) |*gslot| {
             if (gslot.*) |exec| {
-                exec.destroy() catch |err| std.log.warn("voxtream3 destroy dep graph_exec failed: {t}", .{err});
+                exec.destroy() catch |err| log.warn("voxtream3 destroy dep graph_exec failed: {t}", .{err});
                 gslot.* = null;
             }
         }
         self.mimi.evictFromGpu();
         inline for (.{ &self.gpu_phone_prefix_v, &self.gpu_phone_prefix_k, &self.gpu_prefix_v, &self.gpu_prefix_k, &self.gpu_work, &self.gpu_mog, &self.gpu_dep, &self.gpu_temp, &self.gpu_cpu }) |slot| {
             if (slot.*) |p| {
-                cuda.memory.free(p) catch |err| std.log.warn("voxtream3 gpu free failed: {t}", .{err});
+                cuda.memory.free(p) catch |err| log.warn("voxtream3 gpu free failed: {t}", .{err});
                 slot.* = null;
             }
         }
@@ -483,26 +484,26 @@ pub const Voxtream3Tts = struct {
             }
             if (self.pinned_cpu == null) {
                 const hb = try cuda.memory.allocHost(self.cpu_refs.total_bytes);
-                errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost cpu errdefer failed: {t}", .{err});
+                errdefer cuda.memory.freeHost(hb) catch |err| log.warn("voxtream3 freeHost cpu errdefer failed: {t}", .{err});
                 try packCpuGpuWeights(raw, &self.cpu_sf, &self.cpu_refs, hb);
                 self.pinned_cpu = hb;
             }
         }
         if (self.pinned_temp == null) {
             const hb = try cuda.memory.allocHost(self.temp_refs.total_bytes);
-            errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost temp errdefer failed: {t}", .{err});
+            errdefer cuda.memory.freeHost(hb) catch |err| log.warn("voxtream3 freeHost temp errdefer failed: {t}", .{err});
             try packTempStack(self.gpa, self.io, &self.manifest.temp_former, &self.temp_refs, hb);
             self.pinned_temp = hb;
         }
         if (self.pinned_dep == null) {
             const hb = try cuda.memory.allocHost(self.dep_refs.total_bytes);
-            errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost dep errdefer failed: {t}", .{err});
+            errdefer cuda.memory.freeHost(hb) catch |err| log.warn("voxtream3 freeHost dep errdefer failed: {t}", .{err});
             try packDepStack(self.gpa, self.io, &self.manifest.dep_former, &self.dep_refs, hb);
             self.pinned_dep = hb;
         }
         if (self.pinned_mog == null) {
             const hb = try cuda.memory.allocHost(self.mog_refs.total_bytes);
-            errdefer cuda.memory.freeHost(hb) catch |err| std.log.warn("voxtream3 freeHost mog errdefer failed: {t}", .{err});
+            errdefer cuda.memory.freeHost(hb) catch |err| log.warn("voxtream3 freeHost mog errdefer failed: {t}", .{err});
             try packMogStack(self.gpa, self.io, &self.manifest.mog_head, &self.mog_refs, hb);
             self.pinned_mog = hb;
         }
@@ -554,7 +555,7 @@ pub const Voxtream3Tts = struct {
             error.MissingVoicePrompt => return error.UnsupportedVoice,
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                std.log.err("voxtream3 stream synthesize failed: {t}", .{err});
+                log.err("voxtream3 stream synthesize failed: {t}", .{err});
                 return error.BackendFailed;
             },
         };
@@ -926,8 +927,8 @@ pub const Voxtream3Tts = struct {
         var emitted_frames: u32 = 0;
         defer {
             const t_end = std.Io.Clock.awake.now(self.io).nanoseconds;
-            std.debug.print(
-                "[tts-stream] ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phone0={d:.1}ms prefill={d:.1}ms[{s}] first_frames={d:.1}ms) phone_runs={d} frames={d} total={d:.1}ms bytes={d}\n",
+            log.info(
+                "stream ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phone0={d:.1}ms prefill={d:.1}ms[{s}] first_frames={d:.1}ms) phone_runs={d} frames={d} total={d:.1}ms bytes={d}",
                 .{
                     if (t_first_audio) |tfa| nsToMs(t_start, tfa) else nsToMs(t_start, t_end),
                     nsToMs(t_start, t_after_ensure),
@@ -1057,7 +1058,7 @@ pub const Voxtream3Tts = struct {
             error.MissingVoicePrompt => return error.UnsupportedVoice,
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                std.log.err("voxtream3 warm failed: {t}", .{err});
+                log.err("voxtream3 warm failed: {t}", .{err});
                 return error.BackendFailed;
             },
         };
@@ -1143,7 +1144,7 @@ pub const Voxtream3Tts = struct {
 
         const t1 = std.Io.Clock.awake.now(self.io).nanoseconds;
         const ms: f64 = if (t1 > t0) @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0 else 0.0;
-        std.debug.print("[tts] warm voice={s} lang={s} was_cold={} elapsed={d:.1}ms\n", .{ voice, lang_str, !was_on_gpu, ms });
+        log.info("warm voice={s} lang={s} was_cold={} elapsed={d:.1}ms", .{ voice, lang_str, !was_on_gpu, ms });
     }
 
     fn backendSynthesize(
@@ -1175,7 +1176,7 @@ pub const Voxtream3Tts = struct {
             error.MissingVoicePrompt => return error.UnsupportedVoice,
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                std.log.err("voxtream3 synthesize failed: {t}", .{err});
+                log.err("voxtream3 synthesize failed: {t}", .{err});
                 return error.BackendFailed;
             },
         };
@@ -1304,8 +1305,8 @@ pub const Voxtream3Tts = struct {
         var final_attempts: u32 = 0;
         defer if (opts.trace == null) {
             const t_end = std.Io.Clock.awake.now(self.io).nanoseconds;
-            std.debug.print(
-                "[tts] ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phonemize={d:.1}ms phone={d:.1}ms[{s}] prefill={d:.1}ms[{s}] first_frames={d:.1}ms) opening_silent={d} attempts={d} frames={d} total={d:.1}ms bytes={d}\n",
+            log.info(
+                "ttfa={d:.1}ms (ensure={d:.1}ms[{s}] phonemize={d:.1}ms phone={d:.1}ms[{s}] prefill={d:.1}ms[{s}] first_frames={d:.1}ms) opening_silent={d} attempts={d} frames={d} total={d:.1}ms bytes={d}",
                 .{
                     if (t_first_audio) |tfa| nsToMs(t_start, tfa) else nsToMs(t_start, t_end),
                     nsToMs(t_start, t_after_ensure),
@@ -1488,7 +1489,7 @@ pub const Voxtream3Tts = struct {
             if (self.registerVoiceFile(name, path)) |_| {
                 return self.voices.getPtr(name).?;
             } else |err| {
-                std.log.warn("voxtream3 lazy voice load '{s}' failed ({t}); falling back to default voice", .{ name, err });
+                log.warn("voxtream3 lazy voice load '{s}' failed ({t}); falling back to default voice", .{ name, err });
             }
         }
         // Fallback to default voice if registered.
@@ -1512,19 +1513,19 @@ pub const Voxtream3Tts = struct {
         if (self.cached_prompt_audio_host) |old| self.gpa.free(old);
         self.cached_prompt_audio_host = null;
         if (self.gpu_prefix_k) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free prefix_k failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("voxtream3 free prefix_k failed: {t}", .{err});
             self.gpu_prefix_k = null;
         }
         if (self.gpu_prefix_v) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free prefix_v failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("voxtream3 free prefix_v failed: {t}", .{err});
             self.gpu_prefix_v = null;
         }
         if (self.gpu_phone_prefix_k) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free phone_prefix_k failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("voxtream3 free phone_prefix_k failed: {t}", .{err});
             self.gpu_phone_prefix_k = null;
         }
         if (self.gpu_phone_prefix_v) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free phone_prefix_v failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("voxtream3 free phone_prefix_v failed: {t}", .{err});
             self.gpu_phone_prefix_v = null;
         }
         self.cached_prompt_lang_id = std.math.maxInt(u32);
@@ -1628,11 +1629,11 @@ pub const Voxtream3Tts = struct {
 
         if (save_prefix_len > 0) {
             if (self.gpu_phone_prefix_k) |p| {
-                cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free old phone_prefix_k failed: {t}", .{err});
+                cuda.memory.free(p) catch |err| log.warn("voxtream3 free old phone_prefix_k failed: {t}", .{err});
                 self.gpu_phone_prefix_k = null;
             }
             if (self.gpu_phone_prefix_v) |p| {
-                cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free old phone_prefix_v failed: {t}", .{err});
+                cuda.memory.free(p) catch |err| log.warn("voxtream3 free old phone_prefix_v failed: {t}", .{err});
                 self.gpu_phone_prefix_v = null;
             }
             const total_p_bytes: u64 = 6 * 2 * @as(u64, save_prefix_len) * 256 * @sizeOf(f32);
@@ -1828,11 +1829,11 @@ pub const Voxtream3Tts = struct {
                 try s.beginCapture(.thread_local);
                 self.enqueueTempFormerOps(wl, 1, 0, 0, 0.0, true, st) catch |err| {
                     const partial = s.endCapture() catch return err;
-                    partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial temp graph failed: {t}", .{derr});
+                    partial.destroy() catch |derr| log.warn("voxtream3 destroy partial temp graph failed: {t}", .{derr});
                     return err;
                 };
                 const graph = try s.endCapture();
-                defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy temp graph failed: {t}", .{derr});
+                defer graph.destroy() catch |derr| log.warn("voxtream3 destroy temp graph failed: {t}", .{derr});
                 self.graph_temp_decode = try graph.instantiate(.{});
             }
             try self.graph_temp_decode.?.launch(st);
@@ -1982,11 +1983,11 @@ pub const Voxtream3Tts = struct {
                     try s.beginCapture(.thread_local);
                     self.enqueueDepLevelOps(wl, level, curr_pos, st) catch |err| {
                         const partial = s.endCapture() catch return err;
-                        partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial dep graph failed: {t}", .{derr});
+                        partial.destroy() catch |derr| log.warn("voxtream3 destroy partial dep graph failed: {t}", .{derr});
                         return err;
                     };
                     const graph = try s.endCapture();
-                    defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy dep graph failed: {t}", .{derr});
+                    defer graph.destroy() catch |derr| log.warn("voxtream3 destroy dep graph failed: {t}", .{derr});
                     self.graph_dep[level] = try graph.instantiate(.{});
                 }
                 try self.graph_dep[level].?.launch(st);
@@ -2028,11 +2029,11 @@ pub const Voxtream3Tts = struct {
                 try s.beginCapture(.thread_local);
                 self.enqueueMogMlpOps(wl, st) catch |err| {
                     const partial = s.endCapture() catch return err;
-                    partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial mog_mlp graph failed: {t}", .{derr});
+                    partial.destroy() catch |derr| log.warn("voxtream3 destroy partial mog_mlp graph failed: {t}", .{derr});
                     return err;
                 };
                 const graph = try s.endCapture();
-                defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy mog_mlp graph failed: {t}", .{derr});
+                defer graph.destroy() catch |derr| log.warn("voxtream3 destroy mog_mlp graph failed: {t}", .{derr});
                 self.graph_mog_mlp = try graph.instantiate(.{});
             }
             try self.graph_mog_mlp.?.launch(st);
@@ -2059,11 +2060,11 @@ pub const Voxtream3Tts = struct {
                 try s.beginCapture(.thread_local);
                 self.enqueueMogProjOps(wl, st) catch |err| {
                     const partial = s.endCapture() catch return err;
-                    partial.destroy() catch |derr| std.log.warn("voxtream3 destroy partial mog_proj graph failed: {t}", .{derr});
+                    partial.destroy() catch |derr| log.warn("voxtream3 destroy partial mog_proj graph failed: {t}", .{derr});
                     return err;
                 };
                 const graph = try s.endCapture();
-                defer graph.destroy() catch |derr| std.log.warn("voxtream3 destroy mog_proj graph failed: {t}", .{derr});
+                defer graph.destroy() catch |derr| log.warn("voxtream3 destroy mog_proj graph failed: {t}", .{derr});
                 self.graph_mog_proj = try graph.instantiate(.{});
             }
             try self.graph_mog_proj.?.launch(st);
@@ -2112,19 +2113,19 @@ pub const Voxtream3Tts = struct {
 
     fn savePrefixKv(self: *Voxtream3Tts, wl: WorkLayout, prefix_len: u32, lang_id: u32) cuda.Error!void {
         if (self.gpu_prefix_k) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free old prefix_k failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("voxtream3 free old prefix_k failed: {t}", .{err});
             self.gpu_prefix_k = null;
         }
         if (self.gpu_prefix_v) |p| {
-            cuda.memory.free(p) catch |err| std.log.warn("voxtream3 free old prefix_v failed: {t}", .{err});
+            cuda.memory.free(p) catch |err| log.warn("voxtream3 free old prefix_v failed: {t}", .{err});
             self.gpu_prefix_v = null;
         }
         const slice_bytes: u64 = @as(u64, prefix_len) * 256 * @sizeOf(f32);
         const total_bytes: u64 = 12 * 2 * slice_bytes;
         const pk = try cuda.memory.alloc(total_bytes);
-        errdefer cuda.memory.free(pk) catch |err| std.log.warn("voxtream3 errdefer free prefix_k failed: {t}", .{err});
+        errdefer cuda.memory.free(pk) catch |err| log.warn("voxtream3 errdefer free prefix_k failed: {t}", .{err});
         const pv = try cuda.memory.alloc(total_bytes);
-        errdefer cuda.memory.free(pv) catch |err| std.log.warn("voxtream3 errdefer free prefix_v failed: {t}", .{err});
+        errdefer cuda.memory.free(pv) catch |err| log.warn("voxtream3 errdefer free prefix_v failed: {t}", .{err});
 
         const src_layer_stride: u64 = 2 * @as(u64, max_audio_seq) * 256 * @sizeOf(f32);
         const src_batch_stride: u64 = @as(u64, max_audio_seq) * 256 * @sizeOf(f32);

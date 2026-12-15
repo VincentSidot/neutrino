@@ -6,6 +6,7 @@
 //! per-request GPU allocations and pre-captured CUDA graphs.
 
 const std = @import("std");
+const log = std.log.scoped(.serve);
 const cuda = @import("cuda");
 const runtime = @import("runtime");
 const engine = @import("engine");
@@ -163,7 +164,7 @@ pub const Qwen4Session = struct {
         var use_mtp = config.enable_mtp and max_rows > 1;
         if (use_mtp) {
             common.verifyDraftCompatible(&header, main_model, mtp_model, &diag) catch |err| {
-                std.log.warn("GGUF lacks compatible blk.40 MTP tensors ({t}); disabling MTP", .{err});
+                log.warn("GGUF lacks compatible blk.40 MTP tensors ({t}); disabling MTP", .{err});
                 use_mtp = false;
             };
         }
@@ -677,7 +678,7 @@ pub const Qwen4Session = struct {
         self.live_tokens.clearRetainingCapacity();
         try self.live_tokens.appendSlice(self.gpa, self.history[0..live_len]);
         if (self.prefix_cache.max_bytes > 0 and live_len >= prompt_ids.len + 16) {
-            self.saveCheckpoint(self.live_tokens.items) catch |err| std.log.warn("saveCheckpoint end-of-turn failed: {t}", .{err});
+            self.saveCheckpoint(self.live_tokens.items) catch |err| log.warn("saveCheckpoint end-of-turn failed: {t}", .{err});
         }
 
         try flushAll(&stream_dec, in_thinking, self.gpa, &delta_buf, &stop_matcher, sink);
@@ -1156,7 +1157,7 @@ pub const Qwen4Session = struct {
         self.live_tokens.clearRetainingCapacity();
         try self.live_tokens.appendSlice(self.gpa, prompt);
         if (self.prefix_cache.max_bytes > 0 and prompt.len >= 32 and prompt.len - start_pos >= 8) {
-            self.saveCheckpoint(prompt) catch |err| std.log.warn("saveCheckpoint prefill failed: {t}", .{err});
+            self.saveCheckpoint(prompt) catch |err| log.warn("saveCheckpoint prefill failed: {t}", .{err});
         }
         return last_tok;
     }

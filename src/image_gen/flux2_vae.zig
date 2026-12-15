@@ -8,6 +8,7 @@
 //! `vaeGroupNorm32Silu`, and immediately freed before returning.
 
 const std = @import("std");
+const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
@@ -133,10 +134,10 @@ pub const Flux2Vae = struct {
     /// Release Safetensors header and any lazily packed pinned host mirrors.
     pub fn deinit(self: *Flux2Vae) void {
         if (self.dec_host) |buf| {
-            cuda.memory.freeHost(buf) catch |err| std.log.warn("flux2_vae dec_host free failed: {t}", .{err});
+            cuda.memory.freeHost(buf) catch |err| log.warn("flux2_vae dec_host free failed: {t}", .{err});
         }
         if (self.enc_host) |buf| {
-            cuda.memory.freeHost(buf) catch |err| std.log.warn("flux2_vae enc_host free failed: {t}", .{err});
+            cuda.memory.freeHost(buf) catch |err| log.warn("flux2_vae enc_host free failed: {t}", .{err});
         }
         self.sf.deinit();
         self.* = undefined;
@@ -196,7 +197,7 @@ pub const Flux2Vae = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
-        defer cuda.memory.free(arena) catch |err| std.log.warn("flux2_vae dec arena free failed: {t}", .{err});
+        defer cuda.memory.free(arena) catch |err| log.warn("flux2_vae dec arena free failed: {t}", .{err});
 
         const w_dev = arena;
         var a_dev = arena + w_bytes;
@@ -287,7 +288,7 @@ pub const Flux2Vae = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
-        defer cuda.memory.free(arena) catch |err| std.log.warn("flux2_vae enc arena free failed: {t}", .{err});
+        defer cuda.memory.free(arena) catch |err| log.warn("flux2_vae enc arena free failed: {t}", .{err});
 
         const w_dev = arena;
         var a_dev = arena + w_bytes;

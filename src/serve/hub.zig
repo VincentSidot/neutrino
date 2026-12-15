@@ -2,6 +2,8 @@
 //! delta channels, control-plane RPCs, and proactive Auto-VRAM guard.
 
 const std = @import("std");
+const log = std.log.scoped(.http);
+const vram_log = std.log.scoped(.vram);
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
@@ -488,13 +490,13 @@ pub const MultiClientHub = struct {
             self.sched.vram_total_mib = tick.card_total_mib;
         }
         if (tick.shrunk_moe) {
-            std.debug.print(
-                "[auto-vram] shrink (ceil={d} MiB): card={d} MiB -> moe={d} MiB\n",
+            vram_log.info(
+                "shrink (ceil={d} MiB): card={d} MiB -> moe={d} MiB",
                 .{ self.sched.arbiter.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
             );
         } else if (tick.grew_moe) {
-            std.debug.print(
-                "[auto-vram] grow (ceil={d} MiB): card={d} MiB -> moe={d} MiB (async hydrate)\n",
+            vram_log.info(
+                "grow (ceil={d} MiB): card={d} MiB -> moe={d} MiB (async hydrate)",
                 .{ self.sched.arbiter.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
             );
         }
@@ -711,7 +713,7 @@ pub const MultiClientHub = struct {
                     .create_session => |cs| blk: {
                         if (cs.raw_images.len > 0) {
                             var mm = self.sched.encodeAndSpliceImages(cs.tokens, cs.raw_images) catch |err| {
-                                std.log.err("session vision encode failed: {t}", .{err});
+                                log.err("session vision encode failed: {t}", .{err});
                                 break :blk .{ .err = err };
                             };
                             const info = self.sched.createSessionMultimodal(mm.tokens, mm.images) catch |err| {
@@ -793,7 +795,7 @@ pub const MultiClientHub = struct {
                     self.gpa.free(sub.raw_images);
                     sub.raw_images = &.{};
                     spliced_mm = enc_res catch |err| {
-                        std.log.err("vision encode failed: {t}", .{err});
+                        log.err("vision encode failed: {t}", .{err});
                         const mapped: session.Error = switch (err) {
                             error.OutOfMemory => error.OutOfMemory,
                             error.ContextExceeded => error.ContextExceeded,
@@ -872,7 +874,7 @@ pub const MultiClientHub = struct {
             // 3. Run 1 iteration of the continuous batching scheduler.
             const t_step = std.Io.Timestamp.now(self.io, .awake);
             const summary = self.sched.step() catch |err| {
-                std.log.err("scheduler step failed: {t}", .{err});
+                log.err("scheduler step failed: {t}", .{err});
                 // Fail all active requests cleanly and continue serving.
                 for (active.items) |entry| {
                     self.sched.cancel(entry.sched_id);

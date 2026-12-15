@@ -10,6 +10,7 @@
 //!   both on `IMMA.16832`) with SmoothK and causal/block-causal masking.
 
 const std = @import("std");
+const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 
 /// Ephemeral `Qwen-Image-2.1` RGB/RGBA 2D VAE (decoder + encoder, `0 MiB` at rest).
@@ -94,7 +95,7 @@ pub const KernelFns = struct {
     pub fn load(kernel_image: [:0]const u8) cuda.Error!KernelFns {
         var jit: cuda.Jit = .{};
         const module = try cuda.Module.loadPtx(kernel_image, &jit);
-        errdefer module.unload() catch |err| std.log.warn("image_gen module unload failed on errdefer: {t}", .{err});
+        errdefer module.unload() catch |err| log.warn("image_gen module unload failed on errdefer: {t}", .{err});
         return .{
             .module = module,
             .convrot256_quant_i8 = try module.function("convrot256QuantI8"),
@@ -138,7 +139,7 @@ pub const KernelFns = struct {
 
     /// Unload the compiled CUDA module.
     pub fn unload(self: *KernelFns) void {
-        self.module.unload() catch |err| std.log.warn("image_gen module unload failed: {t}", .{err});
+        self.module.unload() catch |err| log.warn("image_gen module unload failed: {t}", .{err});
         self.* = undefined;
     }
 

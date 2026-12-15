@@ -11,6 +11,7 @@
 //!   34-layer backbone and is immediately freed, keeping denoising peak VRAM `~9.0 GiB`.
 
 const std = @import("std");
+const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
@@ -313,7 +314,7 @@ pub const Ideogram46Dit = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
 
         const arena = try cuda.memory.alloc(total_vram);
-        defer cuda.memory.free(arena) catch |err| std.log.warn("ideogram46 text_proj arena free failed: {t}", .{err});
+        defer cuda.memory.free(arena) catch |err| log.warn("ideogram46 text_proj arena free failed: {t}", .{err});
 
         const ops = [_]cuda.transfer.FileSpan{
             .{ .file_off = self.sf.data_offset + norm_ti.offset, .dev_off = off_norm, .n_bytes = norm_ti.byte_len },
@@ -426,7 +427,7 @@ pub const Ideogram46Dit = struct {
         try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, w_bytes + 700 * 1024 * 1024);
 
         const w_dev = try cuda.memory.alloc(w_bytes);
-        errdefer cuda.memory.free(w_dev) catch |err| std.log.warn("ideogram46 w_dev free failed: {t}", .{err});
+        errdefer cuda.memory.free(w_dev) catch |err| log.warn("ideogram46 w_dev free failed: {t}", .{err});
         try cuda.transfer.uploadFileSpans(io, self.sf.path, self.layout.ops, w_dev, cuda.transfer.default_stage_bytes);
 
         return .{
@@ -445,7 +446,7 @@ pub const Session = struct {
 
     /// Free all backbone GPU VRAM.
     pub fn deinit(self: *Session) void {
-        cuda.memory.free(self.w_dev) catch |err| std.log.warn("ideogram46 session free failed: {t}", .{err});
+        cuda.memory.free(self.w_dev) catch |err| log.warn("ideogram46 session free failed: {t}", .{err});
         self.* = undefined;
     }
 };
@@ -617,7 +618,7 @@ const RunState = struct {
         // Optional temp ref_in buffer (aliased with `off_ff1` which is huge!)
         try cuda.transfer.checkVramCeiling(dit.vram_ceiling_bytes, cur);
         const arena = try cuda.memory.alloc(cur);
-        errdefer cuda.memory.free(arena) catch |err| std.log.warn("ideogram46 run arena free failed: {t}", .{err});
+        errdefer cuda.memory.free(arena) catch |err| log.warn("ideogram46 run arena free failed: {t}", .{err});
 
         // Upload static biases, MRoPE table, and pre-projected `text_emb`.
         try cuda.memory.copyHtoD(arena + off_biases + b_img_off, std.mem.sliceAsBytes(&dit.bias_img));
@@ -689,7 +690,7 @@ const RunState = struct {
     }
 
     fn deinit(self: *RunState) void {
-        cuda.memory.free(self.arena) catch |err| std.log.warn("ideogram46 run free failed: {t}", .{err});
+        cuda.memory.free(self.arena) catch |err| log.warn("ideogram46 run free failed: {t}", .{err});
         self.* = undefined;
     }
 

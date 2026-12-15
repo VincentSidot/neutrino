@@ -10,6 +10,7 @@
 //! before returning.
 
 const std = @import("std");
+const log = std.log.scoped(.vision);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const image = @import("image.zig");
@@ -436,7 +437,7 @@ pub const VisionEncoder = struct {
 
         var jit: cuda.Jit = .{};
         const module = try cuda.Module.loadPtx(kernel_image, &jit);
-        errdefer module.unload() catch |err| std.log.warn("vision module unload failed on errdefer: {t}", .{err});
+        errdefer module.unload() catch |err| log.warn("vision module unload failed on errdefer: {t}", .{err});
 
         return .{
             .path = path_copy,
@@ -470,9 +471,9 @@ pub const VisionEncoder = struct {
 
     /// Release CPU metadata, pinned host mirror (if populated), and unload the CUDA kernel module.
     pub fn deinit(self: *VisionEncoder, gpa: Allocator) void {
-        if (self.pinned_weights) |buf| cuda.memory.freeHost(buf) catch |err| std.log.warn("vision freeHost failed: {t}", .{err});
+        if (self.pinned_weights) |buf| cuda.memory.freeHost(buf) catch |err| log.warn("vision freeHost failed: {t}", .{err});
         if (self.host_weights_fallback) |buf| gpa.free(buf);
-        self.module.unload() catch |err| std.log.warn("vision module unload failed: {t}", .{err});
+        self.module.unload() catch |err| log.warn("vision module unload failed: {t}", .{err});
         gpa.free(self.copy_spans);
         gpa.free(self.quant_mats);
         gpa.free(self.offsets.layers);
@@ -596,7 +597,7 @@ pub const VisionEncoder = struct {
 
         // 3. Allocate ephemeral device arena (weights + scratch), guaranteed freed on exit.
         const arena_dev = try cuda.memory.alloc(total_vram_need);
-        defer cuda.memory.free(arena_dev) catch |err| std.log.warn("vision arena free failed: {t}", .{err});
+        defer cuda.memory.free(arena_dev) catch |err| log.warn("vision arena free failed: {t}", .{err});
 
         const weights_dev: DevicePtr = arena_dev;
         const scratch_dev: DevicePtr = arena_dev + alignUp(self.weights_bytes, 256);
@@ -641,7 +642,7 @@ pub const VisionEncoder = struct {
         if (self.pinned_weights == null and self.host_weights_fallback == null) {
             if (cuda.memory.hostAlloc(@intCast(self.weights_bytes), .{})) |buf| {
                 self.populateWeightBuffer(gpa, io, buf) catch |err| {
-                    cuda.memory.freeHost(buf) catch |ferr| std.log.warn("vision freeHost after populate error failed: {t}", .{ferr});
+                    cuda.memory.freeHost(buf) catch |ferr| log.warn("vision freeHost after populate error failed: {t}", .{ferr});
                     return err;
                 };
                 self.pinned_weights = buf;

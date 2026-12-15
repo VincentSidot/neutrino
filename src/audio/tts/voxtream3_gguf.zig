@@ -8,6 +8,7 @@
 //! - `mimi_decoder_transformer-q8_0.gguf` (`gptneox`, 8L, d=576, 9H, d_head=64)
 
 const std = @import("std");
+const log = std.log.scoped(.tts);
 const weights = @import("weights");
 const quant = @import("quant");
 const phonemizer = @import("phonemizer.zig");
@@ -145,10 +146,10 @@ pub fn loadDir(gpa: Allocator, io: std.Io, model_dir: []const u8) Error!Voxtream
         })) |parsed| {
             languages = parsed.languages;
         } else |err| {
-            std.log.warn("voxtream3 config.json language parse skipped: {t}", .{err});
+            log.warn("voxtream3 config.json language parse skipped: {t}", .{err});
         }
     } else |err| {
-        std.log.warn("voxtream3 config.json not readable ({t}); defaulting to unknown language", .{err});
+        log.warn("voxtream3 config.json not readable ({t}); defaulting to unknown language", .{err});
     }
 
     const total = temp.weights_bytes + dep.weights_bytes + mog.weights_bytes + mimi.weights_bytes;

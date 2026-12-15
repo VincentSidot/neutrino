@@ -3,6 +3,7 @@
 //! `chat_http.zig`, `audio_http.zig`, and `image_http.zig` (`#89`).
 
 const std = @import("std");
+const log = std.log.scoped(.http);
 const builtin = @import("builtin");
 const common = @import("common.zig");
 const openai = @import("openai.zig");
@@ -53,7 +54,7 @@ pub fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_sec: u32) void {
             std.posix.SOL.SOCKET,
             std.posix.SO.RCVTIMEO,
             std.mem.asBytes(&tv),
-        ) catch |err| std.log.debug("setsockopt SO_RCVTIMEO failed: {t}", .{err});
+        ) catch |err| log.debug("setsockopt SO_RCVTIMEO failed: {t}", .{err});
     }
 }
 
@@ -61,8 +62,8 @@ pub fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_sec: u32) void {
 pub fn writeRawHttpAndClose(io: std.Io, stream: std.Io.net.Stream, raw: []const u8) void {
     var wbuf: [256]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
-    sw.interface.writeAll(raw) catch |err| std.log.debug("raw http write failed: {t}", .{err});
-    sw.interface.flush() catch |err| std.log.debug("raw http flush failed: {t}", .{err});
+    sw.interface.writeAll(raw) catch |err| log.debug("raw http write failed: {t}", .{err});
+    sw.interface.flush() catch |err| log.debug("raw http flush failed: {t}", .{err});
     stream.close(io);
 }
 

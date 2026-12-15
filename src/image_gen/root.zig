@@ -143,6 +143,53 @@ pub const KernelFns = struct {
         self.* = undefined;
     }
 
+    /// Tile height (`BM`) of `convrotGemmInt8Imma` (updated centrally for all callers).
+    pub const convrot_gemm_bm: u32 = 128;
+    /// Tile width (`BN`) of `convrotGemmInt8Imma`.
+    pub const convrot_gemm_bn: u32 = 128;
+
+    /// Launch `convrotGemmInt8Imma` on pre-quantized INT8 activations `scratch_xq`/`scratch_xs`.
+    pub fn launchConvrotGemmInt8(
+        self: *const KernelFns,
+        scratch_xq: DevicePtr,
+        scratch_xs: DevicePtr,
+        w_q: DevicePtr,
+        w_s: DevicePtr,
+        residual: DevicePtr,
+        gate_prefix: DevicePtr,
+        gate_target: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        m_cols: u32,
+        k_dim: u32,
+        prefix_len: u32,
+        epilogue: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.launch(self.convrot_gemm_int8, .{
+            .grid = .{
+                .x = (m_cols + convrot_gemm_bn - 1) / convrot_gemm_bn,
+                .y = (n_rows + convrot_gemm_bm - 1) / convrot_gemm_bm,
+            },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{
+            scratch_xq,
+            scratch_xs,
+            w_q,
+            w_s,
+            residual,
+            gate_prefix,
+            gate_target,
+            out,
+            n_rows,
+            m_cols,
+            k_dim,
+            prefix_len,
+            epilogue,
+        });
+    }
+
     /// Launch fused ConvRot-256 + rowwise INT8 quant + `IMMA.16832` GEMM.
     pub fn launchConvrotLinear(
         self: *const KernelFns,
@@ -168,11 +215,7 @@ pub const KernelFns = struct {
             .stream = stream,
         }, .{ x, scratch_xq, scratch_xs, k_dim });
 
-        try cuda.launch(self.convrot_gemm_int8, .{
-            .grid = .{ .x = (m_cols + 127) / 128, .y = (n_rows + 63) / 64 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{
+        try self.launchConvrotGemmInt8(
             scratch_xq,
             scratch_xs,
             w_q,
@@ -186,6 +229,57 @@ pub const KernelFns = struct {
             k_dim,
             prefix_len,
             epilogue,
+            stream,
+        );
+    }
+
+    /// CTA tile height (`M`, output pixels) for `vaeConv2dHmma`.
+    pub const vae_conv_bm: u32 = 128;
+    /// CTA tile width (`N`, output channels) for `vaeConv2dHmma`.
+    pub const vae_conv_bn: u32 = 128;
+
+    /// Launch BF16 Tensor Core implicit-GEMM `Conv2d` (`vaeConv2dHmma`).
+    pub fn launchVaeConv2d(
+        self: *const KernelFns,
+        x: DevicePtr,
+        w: DevicePtr,
+        bias: DevicePtr,
+        residual: DevicePtr,
+        out: DevicePtr,
+        h_in: u32,
+        w_in: u32,
+        c_in: u32,
+        h_out: u32,
+        w_out: u32,
+        c_out: u32,
+        k_size: u32,
+        stride: u32,
+        add_res: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        const n_out_pix = h_out * w_out;
+        try cuda.launch(self.vae_conv2d_hmma, .{
+            .grid = .{
+                .x = (c_out + vae_conv_bn - 1) / vae_conv_bn,
+                .y = (n_out_pix + vae_conv_bm - 1) / vae_conv_bm,
+            },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{
+            x,
+            w,
+            bias,
+            residual,
+            out,
+            h_in,
+            w_in,
+            c_in,
+            h_out,
+            w_out,
+            c_out,
+            k_size,
+            stride,
+            add_res,
         });
     }
 

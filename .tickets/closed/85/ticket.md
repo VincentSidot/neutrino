@@ -1,7 +1,7 @@
 ---
 id: 85
 title: Push image_gen INT8/BF16 Tensor Core kernels toward RTX 3090 sustained roofline (65 -> 170+ TOPS: cp.async, 128x128, ldmatrix, L2 swizzle)
-status: OPEN
+status: CLOSED
 priority: high
 area: kernels
 target: lot15-image-gen-perf
@@ -37,6 +37,7 @@ At `1024x1024` (`L_img = 4096`), both **Qwen-Image-2.1** (`65.97 T-ops/step`, `8
 ## Log
 
 - 2026-12-14 created (OPEN)
+- 2026-12-15 OPEN -> CLOSED: Upgraded all 4 hot image_gen Tensor Core kernels (0 spills across all 36 kernels via ptxas): convrotGemmInt8Imma 128x128x64 3-stage cp.async.cg + ldmatrix.x4 + XOR swizzle + L2 super-blocks (76.4 -> 214.8 TOPS, 2.81x, 128 regs, 48 KiB SMEM); flashAttnInt8Imma128 2-stage cp.async K/V + ldmatrix.x4 (53.8 -> 88.4 TOPS, 1.64x); flashAttnInt8Imma256 cp.async V overlap with softmax + ldmatrix.x4 (0 spills); vaeConv2dHmma 128x128x32 8-warp 2-stage cp.async + V4f + precomputed (oy,ox) (121 regs, 0 spills, RGBA VAE 991 -> 552 ms, Flux2 VAE 1415 -> 1075 ms). RTX 3090 (30-40 C): Qwen-Image-2.1 warm 1024x1024 7.21 -> 3.37 s (462-464 ms/step, 2.14x, cos 0.9971, PSNR 52.11 dB); Ideogram 4.6 warm 1024x1024 ~15.5 -> 9.70 s (718.9 ms/step, cos 0.999405, Flux2 PSNR 66.73 dB), 0.00 MiB leak.
 
 ## Attachments
 

@@ -658,11 +658,7 @@ pub const QwenImage21Dit = struct {
             epilogue: u32,
             stream: ?cuda.Stream,
         ) cuda.Error!void {
-            try cuda.launch(self.fns.convrot_gemm_int8, .{
-                .grid = .{ .x = (m_cols + 127) / 128, .y = (n_rows + 63) / 64 },
-                .block = .{ .x = 256 },
-                .stream = stream,
-            }, .{
+            try self.fns.launchConvrotGemmInt8(
                 xq,
                 xs,
                 self.w_dev + lin.w_q,
@@ -676,7 +672,8 @@ pub const QwenImage21Dit = struct {
                 k_dim,
                 prefix_len,
                 epilogue,
-            });
+                stream,
+            );
         }
 
         fn finishHead(self: *const Session, gpa: Allocator, sc: *const WorkScratch, target_x: DevicePtr, img_len: u32, stream: ?cuda.Stream) Error![]f32 {

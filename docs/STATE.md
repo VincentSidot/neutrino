@@ -75,8 +75,8 @@ and coordinate VRAM headroom dynamically with `ElasticExpertPool` via
 | **STT** (`src/audio/stt/`) | Cohere Transcribe 2.0 Nano (`Q4_K` / `Q8_0`, 13 kernels) | **`172.0 ms`** (`64× RT`, `Q4_K`) / `195.5 ms` (`56× RT`, `Q8_0`) on 11 s `jfk` | `0 -> ~0.85–1.06 GiB` (TTL) | Exact vs `CrispASR`, `3.95 %` FR WER, `0` silence hallucinations |
 | **TTS** (`src/audio/tts/`) | VoXtream3 + Mimi (`Q8_0`/FP16, `dp4a`, per-frame CUDA Graphs) | Direct TTFA **`~26–32.7 ms`**, **`RTF 0.091`** (`11× RT`); live `tau voice` TTFA **`188–229 ms`** | `0 -> ~0.72–0.94 GiB` (`-24 %` via `cbb19fe`, TTL) | `100 %` char-exact FR STT round-trip, Mimi `cos 0.9999`, `< 5 ms` barge-in |
 | **Audio Decide** (`src/audio/jev/`) | `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`, GPU Whisper mel + 4-slot prefix cache, 15 kernels) | **`9.66 ms`** E2E (`9.48 ms` GPU, **`73×`** vs CPU ONNX) | `0 -> +800 MiB` (`embed_tokens` `508 MiB` host/disk, TTL) | `mel cos 1.000000`, Mood `logits_cos 0.999985`, EOU `-11.47` vs `-11.43` |
-| **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`7.21 s`** warm (`1024×1024`, 6 steps = `1036 ms/step`, `63.7 TOPS` + `991 ms` VAE; **`2.36×`** vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage) | RGBA VAE `PSNR 52.11 dB`, E2E `SSIM 0.958` vs ComfyUI |
-| **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`~15.5 s`** compute (`1024×1024`, 12 steps = `1163 ms/step`, `70.7 TOPS` + `1415 ms` VAE; `23.0 s` cold T2I / `26.4 s` Edit HTTP) | `0 MiB` at rest (ephemeral stage-by-stage) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.73 dB`, DiT `cos 0.9994` |
+| **Image Gen** (`src/image_gen/`) | **Qwen-Image-2.1** Turbo (`int8_convrot` 32L DiT + RGBA VAE + `Qwen3-VL 8B`) | **`3.37 s`** warm (`1024×1024`, 6 steps = **`462–464 ms/step`**, **`214.8 TOPS`** GEMM / `88.4 TOPS` FA128 + `552–586 ms` VAE; `6.44 s` cold; **`~5.0×`** vs ComfyUI) | `0 MiB` at rest (ephemeral stage-by-stage) | RGBA VAE `PSNR 52.11 dB`, E2E `cos 0.9971` / `SSIM 0.958` vs ComfyUI |
+| **Image Gen** (`src/image_gen/`) | **Ideogram 4.6** (`int8_convrot` 34L DiT + `Flux.2` VAE + 13-tap `Qwen3-VL 8B`) | **`9.70 s`** warm (`1024×1024`, 12 steps = **`718.9 ms/step`**, `114.4 TOPS` E2E + `1,075 ms` Flux2 VAE; `1.17 s` TE) | `0 MiB` at rest (ephemeral stage-by-stage) | `FA256 cos 0.999988`, `TE cos 0.999886`, `Flux2 VAE PSNR 66.73 dB`, DiT `cos 0.9994` |
 
 ### Precision policy & what "lossless" means (`#54`)
 
@@ -180,10 +180,15 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
 ## Open leads, decisions & known holes
 
 ### Open leads (tracked in `.tickets/`)
-- **Image Gen performance (`lot15-image-gen-perf`)**: `#85` Tensor Core
-  roofline (`65 -> 170+ TOPS` via `128×128`, 3-stage `cp.async`, `ldmatrix`,
-  L2 swizzle), `#86` async double-buffered PCIe streaming + prompt TE cache +
-  Ideogram 4.6 vs ComfyUI bench, `#95` TaylorSeer / `#96` DiCache.
+- **Image Gen performance (`lot15-image-gen-perf`)**: `#85` closed (Tensor Core
+  roofline across all 4 hot kernels, `0` spills across all 36 kernels:
+  `convrotGemmInt8Imma` `76.4 -> 214.8 TOPS` `2.81×`, `flashAttnInt8Imma128`
+  `53.8 -> 88.4 TOPS` `1.64×`, `flashAttnInt8Imma256` `cp.async` V overlap +
+  `ldmatrix.x4` `0` spills, `vaeConv2dHmma` `128×128×32` 8-warp `991 -> 552 ms`
+  RGBA / `1,415 -> 1,075 ms` Flux2; Qwen-Image-2.1 warm `7.21 -> 3.37 s`,
+  Ideogram 4.6 warm `~15.5 -> 9.70 s`); open: `#86` async double-buffered PCIe
+  streaming + prompt TE cache + Ideogram 4.6 vs ComfyUI bench, `#95` TaylorSeer
+  / `#96` DiCache.
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#89` (`cuda/transfer.zig`,
   `scheduler.zig`/`http.zig` split), `#92` (hot-path DS: `sampler` SIMD+min-heap
   `11.1×` / `1.65×` live `top_k=0` decode, BPE `u64` `3.29×`/`14.9 M tok/s`,

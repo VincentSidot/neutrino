@@ -206,5 +206,33 @@ test "Lot 1: ConvRot-256 IMMA.16832 and pure INT8 FlashAttention match ComfyUI" 
         const attn_flops: f64 = 4.0 * @as(f64, bench_s) * @as(f64, bench_s) * 128.0 * @as(f64, bench_h);
         const attn_tops: f64 = attn_flops / (attn_ms * 1e9);
         std.debug.print("[image_gen] 1024x1024 DiT Attention (4096 tok, 32H x 128): {d:.2} ms/layer ({d:.1} TOPS effective)\n", .{ attn_ms, attn_tops });
+
+        // Quick 1024x1024 DiT GEMM roofline benchmark: N=4096, M=12288, K=4096 (412.32 G-ops).
+        const gm_n: u32 = 4096;
+        const gm_m: u32 = 12288;
+        const gm_k: u32 = 4096;
+        const g_xq = try cuda.memory.alloc(@as(u64, gm_n) * gm_k);
+        defer cuda.memory.free(g_xq) catch {};
+        const g_xs = try cuda.memory.alloc(@as(u64, gm_n) * @sizeOf(f32));
+        defer cuda.memory.free(g_xs) catch {};
+        const g_wq = try cuda.memory.alloc(@as(u64, gm_m) * gm_k);
+        defer cuda.memory.free(g_wq) catch {};
+        const g_ws = try cuda.memory.alloc(@as(u64, gm_m) * @sizeOf(f32));
+        defer cuda.memory.free(g_ws) catch {};
+        const g_out = try cuda.memory.alloc(@as(u64, gm_n) * gm_m * @sizeOf(f32));
+        defer cuda.memory.free(g_out) catch {};
+
+        try fns.launchConvrotGemmInt8(g_xq, g_xs, g_wq, g_ws, 0, 0, 0, g_out, gm_n, gm_m, gm_k, 0, 0, null);
+        try cuda.Context.synchronize();
+        const tg0 = std.Io.Clock.awake.now(io);
+        const gm_iters: usize = 10;
+        for (0..gm_iters) |_| {
+            try fns.launchConvrotGemmInt8(g_xq, g_xs, g_wq, g_ws, 0, 0, 0, g_out, gm_n, gm_m, gm_k, 0, 0, null);
+        }
+        try cuda.Context.synchronize();
+        const gm_ms = (@as(f64, @floatFromInt(tg0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6) / @as(f64, @floatFromInt(gm_iters));
+        const gm_ops: f64 = 2.0 * @as(f64, gm_n) * @as(f64, gm_m) * @as(f64, gm_k);
+        const gm_tops: f64 = gm_ops / (gm_ms * 1e9);
+        std.debug.print("[image_gen] 1024x1024 DiT GEMM (4096x12288x4096 IMMA): {d:.2} ms ({d:.1} TOPS effective)\n", .{ gm_ms, gm_tops });
     }
 }

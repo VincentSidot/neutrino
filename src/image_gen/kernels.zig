@@ -267,17 +267,100 @@ export fn convrot256QuantI8(
 //   epilogue == 1: out[n, m] = residual[n, m] + gate[n, m] * dequant
 //     where `gate` uses `gate_prefix[m]` for `n < prefix_len` and `gate_target[m]` for `n >= prefix_len`.
 //
-// Tile: BM = 64, BN = 128, BK = 64 bytes (= 16 u32 = 2x k32 IMMA waves).
-// Block: 256 threads = 8 warps (2x4 warp grid; each warp computes 32x32 = 2x4 m16n8 tiles).
-// Grid: (ceil(M / 128), ceil(N / 64), 1).
-// Requirement: `k_dim` multiple of 256 (guarantees 16-byte aligned rows for LDG.E.128).
+// Tile: BM = 128, BN = 128, BK = 64 bytes (= 16 u32 = 2x k32 IMMA waves).
+// Pipeline: 3-stage `cp.async.cg.shared.global` (48 KiB static SMEM, 1 barrier/tile)
+// + XOR SMEM swizzling (0 bank conflicts) + `ldmatrix.sync.aligned.m8n8.x4`
+// + L2 CTA swizzling (8-row super-blocks, `#85`).
+// Block: 256 threads = 8 warps (2x4 warp grid; each warp computes 64x32 = 4x4 m16n8 tiles).
+// Grid: (ceil(M / 128), ceil(N / 128), 1).
+// Requirement: `k_dim` multiple of 256 (`k_tiles >= 4`, 16-byte aligned rows).
 
-const gemm_bm: u32 = 64;
+const gemm_bm: u32 = 128;
 const gemm_bn: u32 = 128;
-const gemm_stride_u32: u32 = 20; // 16 + 4 padding -> 0 bank conflicts
+const gemm_bk_u32: u32 = 16; // 64 bytes = 4 x 16B chunks
+const gemm_stages: u32 = 3;
 
-var gemm_sa: [gemm_bm * gemm_stride_u32]u32 addrspace(.shared) = undefined;
-var gemm_sb: [gemm_bn * gemm_stride_u32]u32 addrspace(.shared) = undefined;
+var gemm_sa: [gemm_stages][gemm_bm * gemm_bk_u32]u32 align(16) addrspace(.shared) = undefined;
+var gemm_sb: [gemm_stages][gemm_bn * gemm_bk_u32]u32 align(16) addrspace(.shared) = undefined;
+
+inline fn cpAsyncCg16(smem_addr: u32, gmem_addr: u64, src_size: u32) void {
+    asm volatile ("cp.async.cg.shared.global [%[dst]], [%[src]], 16, %[sz];"
+        :
+        : [dst] "r" (smem_addr),
+          [src] "l" (gmem_addr),
+          [sz] "r" (src_size),
+        : .{ .memory = true });
+}
+
+inline fn cpAsyncCa4(smem_addr: u32, gmem_addr: u64, src_size: u32) void {
+    asm volatile ("cp.async.ca.shared.global [%[dst]], [%[src]], 4, %[sz];"
+        :
+        : [dst] "r" (smem_addr),
+          [src] "l" (gmem_addr),
+          [sz] "r" (src_size),
+        : .{ .memory = true });
+}
+
+inline fn cpAsyncCommit() void {
+    asm volatile ("cp.async.commit_group;" ::: .{ .memory = true });
+}
+
+inline fn cpAsyncWait(comptime n: u32) void {
+    asm volatile (std.fmt.comptimePrint("cp.async.wait_group {d};", .{n}) ::: .{ .memory = true });
+}
+
+inline fn ldmatrixX4(smem_addr: u32) [4]u32 {
+    var d0: u32 = undefined;
+    var d1: u32 = undefined;
+    var d2: u32 = undefined;
+    var d3: u32 = undefined;
+    asm volatile ("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%[d0], %[d1], %[d2], %[d3]}, [%[addr]];"
+        : [d0] "=r" (d0),
+          [d1] "=r" (d1),
+          [d2] "=r" (d2),
+          [d3] "=r" (d3),
+        : [addr] "r" (smem_addr),
+    );
+    return .{ d0, d1, d2, d3 };
+}
+
+inline fn gemmIssueStage(
+    stage: u32,
+    k_tile: u32,
+    x_base: u64,
+    w_base: u64,
+    k_dim: u32,
+    cta_m: u32,
+    cta_n: u32,
+    n_rows: u32,
+    m_cols: u32,
+    ar: u32,
+    ac4: u32,
+    sa_base: u32,
+    sb_base: u32,
+) void {
+    const stage_bytes: u32 = stage * (gemm_bm * gemm_bk_u32 * 4);
+    const k_byte_off: u64 = @as(u64, k_tile) << 6;
+    const k_stride: u64 = k_dim;
+    const max_r: u32 = if (n_rows > 0) n_rows - 1 else 0;
+    const max_c: u32 = if (m_cols > 0) m_cols - 1 else 0;
+
+    inline for (0..2) |p| {
+        const r_loc: u32 = @as(u32, @intCast(p)) * 64 + ar;
+        const swiz_c: u32 = ac4 ^ ((r_loc >> 1) & 3);
+        const smem_off: u32 = stage_bytes + ((r_loc << 2) | swiz_c) * 16;
+
+        const gr: u32 = cta_m + r_loc;
+        const gr_safe: u32 = @min(gr, max_r);
+        const x_addr: u64 = x_base + @as(u64, gr_safe) * k_stride + k_byte_off + @as(u64, ac4) * 16;
+        cpAsyncCg16(sa_base + smem_off, x_addr, if (gr < n_rows) 16 else 0);
+
+        const gn: u32 = cta_n + r_loc;
+        const gn_safe: u32 = @min(gn, max_c);
+        const w_addr: u64 = w_base + @as(u64, gn_safe) * k_stride + k_byte_off + @as(u64, ac4) * 16;
+        cpAsyncCg16(sb_base + smem_off, w_addr, if (gn < m_cols) 16 else 0);
+    }
+}
 
 export fn convrotGemmInt8Imma(
     x_q: [*]align(16) const u32,
@@ -294,83 +377,113 @@ export fn convrotGemmInt8Imma(
     prefix_len: u32,
     epilogue: u32,
 ) callconv(.kernel) void {
-    const cta_n: u32 = @workGroupId(0) * gemm_bn;
-    const cta_m: u32 = @workGroupId(1) * gemm_bm;
+    // L2 CTA swizzling: 8-tile M super-blocks sweep N together so W stays L2-resident.
+    const grid_n: u32 = (m_cols + gemm_bn - 1) >> 7;
+    const grid_m: u32 = (n_rows + gemm_bm - 1) >> 7;
+    const linear_id: u32 = @workGroupId(1) * grid_n + @workGroupId(0);
+    const group_m: u32 = 8;
+    const group_size: u32 = group_m * grid_n;
+    const group_id: u32 = linear_id / group_size;
+    const first_m: u32 = group_id * group_m;
+    const actual_gm: u32 = @min(group_m, grid_m - first_m);
+    const in_group: u32 = linear_id - group_id * group_size;
+    const cta_m: u32 = (first_m + (in_group % actual_gm)) * gemm_bm;
+    const cta_n: u32 = (in_group / actual_gm) * gemm_bn;
+
     const tid: u32 = @workItemId(0); // 0..255
     const warp_id: u32 = tid >> 5; // 0..7
     const lane: u32 = tid & 31;
-    const warp_m: u32 = (warp_id >> 2) * 32;
-    const warp_n: u32 = (warp_id & 3) * 32;
+    const warp_m: u32 = (warp_id >> 2) * 64; // 0 or 64
+    const warp_n: u32 = (warp_id & 3) * 32; // 0, 32, 64, 96
 
     const group: u32 = lane >> 2;
     const tid4: u32 = lane & 3;
+    const ar: u32 = tid >> 2; // 0..63
+    const ac4: u32 = tid & 3; // 0..3
 
-    const V4 = @Vector(4, u32);
-    const x_v4: [*]const V4 = @ptrCast(x_q);
-    const w_v4: [*]const V4 = @ptrCast(w_q);
-    const k_v4: u32 = k_dim >> 4;
+    const x_base: u64 = @intFromPtr(x_q);
+    const w_base: u64 = @intFromPtr(w_q);
+    const sa_base: u32 = @truncate(@intFromPtr(&gemm_sa[0][0]));
+    const sb_base: u32 = @truncate(@intFromPtr(&gemm_sb[0][0]));
 
-    const ar: u32 = tid >> 2;
-    const ac4: u32 = tid & 3;
-    const gr: u32 = cta_m + ar;
+    // Precompute warp ldmatrix lane offsets (invariant across all K tiles).
+    const lane_a_row: u32 = lane & 15;
+    const lane_a_c: u32 = lane >> 4; // 0 or 1
+    const lane_b_hi: u32 = lane >> 4; // 0 or 1 (selects ni vs ni+1)
+    const lane_b_c: u32 = (lane >> 3) & 1; // 0 or 1 (chunk 0 vs 1 inside k32)
+    const lane_b_r: u32 = lane & 7;
 
-    var acc: [2][4][4]i32 = @splat(@splat(@splat(0)));
-
-    var k_v4_base: u32 = 0;
-    while (k_v4_base < k_v4) : (k_v4_base += 4) {
-        const va: V4 = if (gr < n_rows)
-            x_v4[@as(usize, gr) * k_v4 + k_v4_base + ac4]
-        else
-            @splat(0);
-        const sa_off = ar * gemm_stride_u32 + ac4 * 4;
-        gemm_sa[sa_off + 0] = va[0];
-        gemm_sa[sa_off + 1] = va[1];
-        gemm_sa[sa_off + 2] = va[2];
-        gemm_sa[sa_off + 3] = va[3];
-
-        inline for (0..2) |p| {
-            const br = @as(u32, @intCast(p)) * 64 + ar;
-            const gn = cta_n + br;
-            const vb: V4 = if (gn < m_cols)
-                w_v4[@as(usize, gn) * k_v4 + k_v4_base + ac4]
-            else
-                @splat(0);
-            const sb_off = br * gemm_stride_u32 + ac4 * 4;
-            gemm_sb[sb_off + 0] = vb[0];
-            gemm_sb[sb_off + 1] = vb[1];
-            gemm_sb[sb_off + 2] = vb[2];
-            gemm_sb[sb_off + 3] = vb[3];
+    var a_ld_off: [2][4]u32 = undefined;
+    var b_ld_off: [2][2]u32 = undefined;
+    inline for (0..2) |ks| {
+        const c_base: u32 = @as(u32, @intCast(ks)) * 2;
+        inline for (0..4) |mi| {
+            const r = warp_m + @as(u32, @intCast(mi)) * 16 + lane_a_row;
+            const swiz_c = (c_base + lane_a_c) ^ ((r >> 1) & 3);
+            a_ld_off[ks][mi] = sa_base + ((r << 2) | swiz_c) * 16;
         }
+        inline for (0..2) |nb| {
+            const r = warp_n + (@as(u32, @intCast(nb)) * 2 + lane_b_hi) * 8 + lane_b_r;
+            const swiz_c = (c_base + lane_b_c) ^ ((r >> 1) & 3);
+            b_ld_off[ks][nb] = sb_base + ((r << 2) | swiz_c) * 16;
+        }
+    }
+
+    const k_tiles: u32 = k_dim >> 6; // k_dim / 64 (k_dim multiple of 256 -> >= 4)
+    var acc: [4][4][4]i32 = @splat(@splat(@splat(0)));
+
+    // Prologue: prime stages 0 and 1 into SMEM.
+    gemmIssueStage(0, 0, x_base, w_base, k_dim, cta_m, cta_n, n_rows, m_cols, ar, ac4, sa_base, sb_base);
+    cpAsyncCommit();
+    if (k_tiles > 1) {
+        gemmIssueStage(1, 1, x_base, w_base, k_dim, cta_m, cta_n, n_rows, m_cols, ar, ac4, sa_base, sb_base);
+    }
+    cpAsyncCommit();
+
+    var read_stage: u32 = 0;
+    var write_stage: u32 = 2;
+    var kt: u32 = 0;
+    while (kt < k_tiles) : (kt += 1) {
+        cpAsyncWait(1);
         barSync();
 
+        // Issue prefetch for `kt + 2` into `write_stage` (disjoint from `read_stage` & in-flight stage).
+        const next_kt = kt + 2;
+        if (next_kt < k_tiles) {
+            gemmIssueStage(write_stage, next_kt, x_base, w_base, k_dim, cta_m, cta_n, n_rows, m_cols, ar, ac4, sa_base, sb_base);
+        }
+        cpAsyncCommit();
+
+        const stage_bytes: u32 = read_stage * (gemm_bm * gemm_bk_u32 * 4);
+
+        // Double-buffer k32 fragments across `ks = 0` and `ks = 1`.
+        var a_frag: [4][4]u32 = undefined;
+        var b_frag: [4][2]u32 = undefined;
+
         inline for (0..2) |ks| {
-            const k_off: u32 = @as(u32, @intCast(ks)) * 8;
-            const col0: u32 = k_off + tid4;
-            const col1: u32 = col0 + 4;
-
-            var a_frag: [2][4]u32 = undefined;
-            inline for (0..2) |mi| {
-                const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
-                const r1 = r0 + 8;
-                a_frag[mi][0] = gemm_sa[r0 * gemm_stride_u32 + col0];
-                a_frag[mi][1] = gemm_sa[r1 * gemm_stride_u32 + col0];
-                a_frag[mi][2] = gemm_sa[r0 * gemm_stride_u32 + col1];
-                a_frag[mi][3] = gemm_sa[r1 * gemm_stride_u32 + col1];
+            inline for (0..4) |mi| {
+                a_frag[mi] = ldmatrixX4(a_ld_off[ks][mi] + stage_bytes);
             }
-
+            inline for (0..2) |nb| {
+                const bv = ldmatrixX4(b_ld_off[ks][nb] + stage_bytes);
+                b_frag[nb * 2 + 0] = .{ bv[0], bv[1] };
+                b_frag[nb * 2 + 1] = .{ bv[2], bv[3] };
+            }
             inline for (0..4) |ni| {
-                const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
-                const b0 = gemm_sb[n0 * gemm_stride_u32 + col0];
-                const b1 = gemm_sb[n0 * gemm_stride_u32 + col1];
-                inline for (0..2) |mi| {
+                const b0 = b_frag[ni][0];
+                const b1 = b_frag[ni][1];
+                inline for (0..4) |mi| {
                     imma16832Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
                 }
             }
         }
-        barSync();
-    }
 
-    inline for (0..2) |mi| {
+        read_stage = if (read_stage == 2) 0 else read_stage + 1;
+        write_stage = if (write_stage == 2) 0 else write_stage + 1;
+    }
+    cpAsyncWait(0);
+
+    inline for (0..4) |mi| {
         const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
         const r1 = r0 + 8;
         const xs0: f32 = if (r0 < n_rows) x_scale[r0] else 0.0;
@@ -564,23 +677,75 @@ export fn flashAttnQuantV128(
 // Pure INT8 FlashAttention SMEM tiles (0 bank conflicts):
 // - sQ: [64][36] u32 = 9,216 B (32 u32 + 4 pad -> 0 bank conflicts)
 // - sK: [64][36] u32 = 9,216 B
-// - sVt: [128][20] u32 = 10,240 B (16 u32 + 4 pad -> 0 bank conflicts)
-// - sP: [64][20] u32 = 5,120 B (packed u8/i8 softmax weights P[64, 64] = 16 u32/row)
-// - sKs: [64] f32 = 256 B
-// - sVs: [128] f32 = 512 B
-// Total SMEM = 34,560 B (33.75 KiB -> fits 2-3 CTAs/SM on sm_86!)
+// Double-buffered XOR-swizzled SMEM for `flashAttnInt8Imma128` (`45.5 KiB <= 48 KiB`, 0 bank conflicts, `#85`):
+// - `fa_sq`:  64 x 128 B =  8 KiB (`swiz = c ^ (r & 7)`)
+// - `fa_sk`:  2 x 64 x 128 B = 16 KiB (`cp.async.cg` double-buffered)
+// - `fa_svt`: 2 x 128 x 64 B = 16 KiB (`cp.async.cg` double-buffered, `swiz = c ^ ((r >> 1) & 3)`)
+// - `fa_sp`:  64 x 64 B = 4 KiB (`swiz = c ^ ((r >> 1) & 3)`)
+// - `fa_sks`/`fa_svs`: 2 x (256 + 512) B = 1.5 KiB (`cp.async.ca` 4B)
+var fa_sq: [fa_bq * 32]u32 align(16) addrspace(.shared) = undefined;
+var fa_sk: [2][fa_bkv * 32]u32 align(16) addrspace(.shared) = undefined;
+var fa_svt: [2][fa_d * 16]u32 align(16) addrspace(.shared) = undefined;
+var fa_sp: [fa_bq * 16]u32 align(16) addrspace(.shared) = undefined;
+var fa_sks: [2][fa_bkv]f32 align(16) addrspace(.shared) = undefined;
+var fa_svs: [2][fa_d]f32 align(16) addrspace(.shared) = undefined;
 
-const fa_q_stride: u32 = 36; // 32 + 4 padding
-const fa_pv_stride: u32 = 20; // 16 + 4 padding
+inline fn fa128IssueKvStage(
+    stage: u32,
+    tile: u32,
+    h: u32,
+    s_kv: u32,
+    n_tiles: u32,
+    tid: u32,
+    k_base: u64,
+    ks_base: u64,
+    v_base: u64,
+    vs_base: u64,
+    sk_base: u32,
+    sks_base: u32,
+    svt_base: u32,
+    svs_base: u32,
+) void {
+    const kv_base: u32 = tile * fa_bkv;
+    const k_head_base: u64 = @as(u64, h) * s_kv;
+    const max_kv: u32 = if (s_kv > 0) s_kv - 1 else 0;
+    const sk_stage: u32 = sk_base + stage * (fa_bkv * 32 * 4);
+    const svt_stage: u32 = svt_base + stage * (fa_d * 16 * 4);
+    const sks_stage: u32 = sks_base + stage * (fa_bkv * 4);
+    const svs_stage: u32 = svs_base + stage * (fa_d * 4);
 
-var fa_sq: [fa_bq * fa_q_stride]u32 addrspace(.shared) = undefined;
-var fa_sk: [fa_bkv * fa_q_stride]u32 addrspace(.shared) = undefined;
-var fa_svt: [fa_d * fa_pv_stride]u32 addrspace(.shared) = undefined;
-var fa_sp: [fa_bq * fa_pv_stride]u32 addrspace(.shared) = undefined;
-var fa_sks: [fa_bkv]f32 addrspace(.shared) = undefined;
-var fa_svs: [fa_d]f32 addrspace(.shared) = undefined;
+    // K[64][128B] = 512 chunks / 128 threads = 4 chunks/thread (`cp.async.cg`).
+    inline for (0..4) |it| {
+        const ki: u32 = tid + @as(u32, @intCast(it)) * 128;
+        const r: u32 = ki >> 3; // 0..63
+        const c4: u32 = ki & 7; // 0..7
+        const swiz_c: u32 = c4 ^ (r & 7);
+        const gk: u32 = kv_base + r;
+        const gk_safe: u32 = @min(gk, max_kv);
+        const g_addr: u64 = k_base + ((k_head_base + gk_safe) * 8 + c4) * 16;
+        cpAsyncCg16(sk_stage + ((r << 3) | swiz_c) * 16, g_addr, if (gk < s_kv) 16 else 0);
+    }
+    if (tid < fa_bkv) {
+        const gk: u32 = kv_base + tid;
+        const gk_safe: u32 = @min(gk, max_kv);
+        cpAsyncCa4(sks_stage + tid * 4, ks_base + (k_head_base + gk_safe) * 4, if (gk < s_kv) 4 else 0);
+    }
+
+    // V_qt[128][64B] = 512 chunks / 128 threads = 4 chunks/thread (`cp.async.cg`).
+    const v_tile_base: u64 = (@as(u64, h) * n_tiles + tile) * fa_d;
+    inline for (0..4) |it| {
+        const vi: u32 = tid + @as(u32, @intCast(it)) * 128;
+        const d_i: u32 = vi >> 2; // 0..127
+        const c4: u32 = vi & 3; // 0..3
+        const swiz_c: u32 = c4 ^ ((d_i >> 1) & 3);
+        const g_addr: u64 = v_base + ((v_tile_base + d_i) * 4 + c4) * 16;
+        cpAsyncCg16(svt_stage + ((d_i << 2) | swiz_c) * 16, g_addr, 16);
+    }
+    cpAsyncCa4(svs_stage + tid * 4, vs_base + (v_tile_base + tid) * 4, 4);
+}
 
 /// Pure INT8 FlashAttention (`d_head = 128`, BOTH `Q@K^T` and `P@V` on `IMMA.16832`!).
+/// Upgraded with 2-stage `cp.async.cg` K/V pipelining + `ldmatrix.x4` + XOR SMEM swizzle (`#85`).
 /// Grid: (ceil(s_q / 64), n_head, 1), Block: (128, 1, 1) (4 warps x 16 Q rows = 64 Q rows).
 /// Output `out`: `[s_q, n_head, 128]` f32.
 /// `causal_offset`: if `is_causal != 0`, query `q_row` attends only to `kv <= causal_offset + q_row`.
@@ -606,27 +771,42 @@ export fn flashAttnInt8Imma128(
     const group: u32 = lane >> 2; // 0..7
     const tid4: u32 = lane & 3; // 0..3
 
-    const V4 = @Vector(4, u32);
-    const q_v4: [*]const V4 = @ptrCast(q_q);
-    const k_v4: [*]const V4 = @ptrCast(k_q);
-    const v_v4: [*]const V4 = @ptrCast(v_qt);
     const n_tiles: u32 = (s_kv + fa_bkv - 1) / fa_bkv;
+    const max_tile: u32 = if (is_causal != 0) blk: {
+        const max_q_end = @min(s_q - 1, q_tile + fa_bq - 1);
+        const max_kv = @min(s_kv - 1, causal_offset + max_q_end);
+        break :blk (max_kv / fa_bkv) + 1;
+    } else n_tiles;
 
-    // 1. Load Q[64][32 u32] = 512 V4 via LDG.E.128 (4 V4 per thread).
-    const q_head_base: usize = @as(usize, h) * s_q;
-    var qi: u32 = tid;
-    while (qi < fa_bq * 8) : (qi += 128) {
-        const r = qi >> 3; // 0..63
-        const c4 = qi & 7; // 0..7
-        const gr = q_tile + r;
-        const v: V4 = if (gr < s_q) q_v4[(q_head_base + gr) * 8 + c4] else @splat(0);
-        const off = r * fa_q_stride + c4 * 4;
-        fa_sq[off + 0] = v[0];
-        fa_sq[off + 1] = v[1];
-        fa_sq[off + 2] = v[2];
-        fa_sq[off + 3] = v[3];
+    const q_base: u64 = @intFromPtr(q_q);
+    const k_base: u64 = @intFromPtr(k_q);
+    const ks_base: u64 = @intFromPtr(k_s);
+    const v_base: u64 = @intFromPtr(v_qt);
+    const vs_base: u64 = @intFromPtr(v_s);
+    const sq_base: u32 = @truncate(@intFromPtr(&fa_sq[0]));
+    const sk_base: u32 = @truncate(@intFromPtr(&fa_sk[0][0]));
+    const svt_base: u32 = @truncate(@intFromPtr(&fa_svt[0][0]));
+    const sp_base: u32 = @truncate(@intFromPtr(&fa_sp[0]));
+    const sks_base: u32 = @truncate(@intFromPtr(&fa_sks[0][0]));
+    const svs_base: u32 = @truncate(@intFromPtr(&fa_svs[0][0]));
+
+    // 1. Load Q[64][128B] via `cp.async.cg` + prime KV tile 0 in the same group!
+    const q_head_base: u64 = @as(u64, h) * s_q;
+    const max_q: u32 = if (s_q > 0) s_q - 1 else 0;
+    inline for (0..4) |it| {
+        const qi: u32 = tid + @as(u32, @intCast(it)) * 128;
+        const r: u32 = qi >> 3;
+        const c4: u32 = qi & 7;
+        const swiz_c: u32 = c4 ^ (r & 7);
+        const gr: u32 = q_tile + r;
+        const gr_safe: u32 = @min(gr, max_q);
+        const g_addr: u64 = q_base + ((q_head_base + gr_safe) * 8 + c4) * 16;
+        cpAsyncCg16(sq_base + ((r << 3) | swiz_c) * 16, g_addr, if (gr < s_q) 16 else 0);
     }
-    barSync();
+    if (max_tile > 0) {
+        fa128IssueKvStage(0, 0, h, s_kv, n_tiles, tid, k_base, ks_base, v_base, vs_base, sk_base, sks_base, svt_base, svs_base);
+    }
+    cpAsyncCommit();
 
     const wr0: u32 = warp * 16 + group;
     const wr1: u32 = wr0 + 8;
@@ -635,72 +815,58 @@ export fn flashAttnInt8Imma128(
     const qs0: f32 = if (gr0 < s_q) q_s[q_head_base + gr0] else 0.0;
     const qs1: f32 = if (gr1 < s_q) q_s[q_head_base + gr1] else 0.0;
 
+    // Precompute `ldmatrix.x4` SMEM addresses for Q (4 waves), K (4 waves x 4 pairs), P (2 waves).
+    const lane_a_row: u32 = warp * 16 + (lane & 15);
+    const lane_a_c: u32 = lane >> 4;
+    const lane_b_hi: u32 = lane >> 4;
+    const lane_b_c: u32 = (lane >> 3) & 1;
+    const lane_b_r: u32 = lane & 7;
+
+    var q_ld_addr: [4]u32 = undefined;
+    inline for (0..4) |ks| {
+        const swiz_c = (@as(u32, @intCast(ks)) * 2 + lane_a_c) ^ (lane_a_row & 7);
+        q_ld_addr[ks] = sq_base + ((lane_a_row << 3) | swiz_c) * 16;
+    }
+    var p_ld_addr: [2]u32 = undefined;
+    inline for (0..2) |kw| {
+        const swiz_c = (@as(u32, @intCast(kw)) * 2 + lane_a_c) ^ ((lane_a_row >> 1) & 3);
+        p_ld_addr[kw] = sp_base + ((lane_a_row << 2) | swiz_c) * 16;
+    }
+
     var row_max0: f32 = -1e30;
     var row_max1: f32 = -1e30;
     var row_sum0: f32 = 0.0;
     var row_sum1: f32 = 0.0;
-    // Output accumulator: 16 n8 tiles = 128 dims x 4 elements/lane = 64 f32 regs!
     var out_acc: [16][4]f32 = @splat(@splat(0.0));
 
-    const k_head_base: usize = @as(usize, h) * s_kv;
-    const max_tile: u32 = if (is_causal != 0) blk: {
-        const max_q_end = @min(s_q - 1, q_tile + fa_bq - 1);
-        const max_kv = @min(s_kv - 1, causal_offset + max_q_end);
-        break :blk (max_kv / fa_bkv) + 1;
-    } else n_tiles;
-
+    var stage: u32 = 0;
     var tile: u32 = 0;
     while (tile < max_tile) : (tile += 1) {
-        const kv_base: u32 = tile * fa_bkv;
-
-        // 2a. Load K[64][32 u32] = 512 V4 + K_s[64].
-        var ki: u32 = tid;
-        while (ki < fa_bkv * 8) : (ki += 128) {
-            const r = ki >> 3;
-            const c4 = ki & 7;
-            const gk = kv_base + r;
-            const v: V4 = if (gk < s_kv) k_v4[(k_head_base + gk) * 8 + c4] else @splat(0);
-            const off = r * fa_q_stride + c4 * 4;
-            fa_sk[off + 0] = v[0];
-            fa_sk[off + 1] = v[1];
-            fa_sk[off + 2] = v[2];
-            fa_sk[off + 3] = v[3];
-        }
-        if (tid < fa_bkv) {
-            const gk = kv_base + tid;
-            fa_sks[tid] = if (gk < s_kv) k_s[k_head_base + gk] else 0.0;
-        }
-
-        // 2b. Load transposed V_qt[128][16 u32] = 512 V4 + V_s[128].
-        const v_tile_base: usize = (@as(usize, h) * n_tiles + tile) * fa_d;
-        var vi: u32 = tid;
-        while (vi < fa_d * 4) : (vi += 128) {
-            const d_i = vi >> 2; // 0..127
-            const c4 = vi & 3; // 0..3
-            const v: V4 = v_v4[(v_tile_base + d_i) * 4 + c4];
-            const off = d_i * fa_pv_stride + c4 * 4;
-            fa_svt[off + 0] = v[0];
-            fa_svt[off + 1] = v[1];
-            fa_svt[off + 2] = v[2];
-            fa_svt[off + 3] = v[3];
-        }
-        fa_svs[tid] = v_s[v_tile_base + tid];
+        cpAsyncWait(0);
         barSync();
 
-        // 2c. Scores S[16, 64] = Q_q[16, 128] @ K_q[64, 128]^T via 4 x 8 = 32 IMMA.16832!
+        // Overlap next KV tile DMA completely with current tile's Q@K^T + Softmax + P@V!
+        const next_stage: u32 = stage ^ 1;
+        if (tile + 1 < max_tile) {
+            fa128IssueKvStage(next_stage, tile + 1, h, s_kv, n_tiles, tid, k_base, ks_base, v_base, vs_base, sk_base, sks_base, svt_base, svs_base);
+        }
+        cpAsyncCommit();
+
+        const kv_base: u32 = tile * fa_bkv;
+        const sk_stage: u32 = sk_base + stage * (fa_bkv * 32 * 4);
+        const svt_stage: u32 = svt_base + stage * (fa_d * 16 * 4);
+
+        // 2c. Scores S[16, 64] = Q_q[16, 128] @ K_q[64, 128]^T via `ldmatrix.x4` + 32 IMMA.16832!
         var s_i32: [8][4]i32 = @splat(@splat(0));
         inline for (0..4) |ks| {
-            const col0: u32 = @as(u32, @intCast(ks)) * 8 + tid4;
-            const col1: u32 = col0 + 4;
-            const a0 = fa_sq[wr0 * fa_q_stride + col0];
-            const a1 = fa_sq[wr1 * fa_q_stride + col0];
-            const a2 = fa_sq[wr0 * fa_q_stride + col1];
-            const a3 = fa_sq[wr1 * fa_q_stride + col1];
-            inline for (0..8) |ni| {
-                const kr = @as(u32, @intCast(ni)) * 8 + group;
-                const b0 = fa_sk[kr * fa_q_stride + col0];
-                const b1 = fa_sk[kr * fa_q_stride + col1];
-                imma16832Acc(&s_i32[ni], a0, a1, a2, a3, b0, b1);
+            const qf = ldmatrixX4(q_ld_addr[ks]);
+            const c_base: u32 = @as(u32, @intCast(ks)) * 2;
+            inline for (0..4) |nb| {
+                const kr = (@as(u32, @intCast(nb)) * 2 + lane_b_hi) * 8 + lane_b_r;
+                const swiz_c = (c_base + lane_b_c) ^ (kr & 7);
+                const kf = ldmatrixX4(sk_stage + ((kr << 3) | swiz_c) * 16);
+                imma16832Acc(&s_i32[nb * 2 + 0], qf[0], qf[1], qf[2], qf[3], kf[0], kf[1]);
+                imma16832Acc(&s_i32[nb * 2 + 1], qf[0], qf[1], qf[2], qf[3], kf[2], kf[3]);
             }
         }
 
@@ -715,8 +881,8 @@ export fn flashAttnInt8Imma128(
             const lc1 = lc0 + 1;
             const gk0 = kv_base + lc0;
             const gk1 = kv_base + lc1;
-            const ks0 = fa_sks[lc0];
-            const ks1 = fa_sks[lc1];
+            const ks0 = fa_sks[stage][lc0];
+            const ks1 = fa_sks[stage][lc1];
 
             const ok00 = gk0 < s_kv and (is_causal == 0 or gk0 <= lim0);
             const ok01 = gk1 < s_kv and (is_causal == 0 or gk1 <= lim0);
@@ -751,13 +917,13 @@ export fn flashAttnInt8Imma128(
             out_acc[di][3] *= rescale1;
         }
 
-        // Quantize tile-local P_local = exp(S - lmax) in [0, 1] to unsigned u8 [0..255]
-        // (full 8-bit dynamic range per KV tile -> zero underflow when lmax < row_max!).
         const tile_scale0: f32 = if (lmax0 > -1e29) fastExp(lmax0 - new_max0) else 0.0;
         const tile_scale1: f32 = if (lmax1 > -1e29) fastExp(lmax1 - new_max1) else 0.0;
         var lsum0: f32 = 0.0;
         var lsum1: f32 = 0.0;
         const p_inv_scale: f32 = 255.0;
+        const wr0_swiz_mask: u32 = (wr0 >> 1) & 3;
+        const wr1_swiz_mask: u32 = (wr1 >> 1) & 3;
         inline for (0..8) |ni| {
             const p0: f32 = if (s_f32[ni][0] > -1e29) fastExp(s_f32[ni][0] - lmax0) else 0.0;
             const p1: f32 = if (s_f32[ni][1] > -1e29) fastExp(s_f32[ni][1] - lmax0) else 0.0;
@@ -776,11 +942,12 @@ export fn flashAttnInt8Imma128(
                 : [out] "=r" (-> u32),
                 : [in] "r" (q23),
             );
-            // Even tid4 (0, 2) writes the packed 4-byte u32 for cols (0..3) and (4..7) of tile `ni`!
             if ((tid4 & 1) == 0) {
                 const w_col: u32 = @as(u32, @intCast(ni)) * 2 + (tid4 >> 1);
-                fa_sp[wr0 * fa_pv_stride + w_col] = q01 | (peer01 << 16);
-                fa_sp[wr1 * fa_pv_stride + w_col] = q23 | (peer23 << 16);
+                const c4: u32 = w_col >> 2;
+                const sub: u32 = w_col & 3;
+                fa_sp[(((wr0 << 2) | (c4 ^ wr0_swiz_mask)) << 2) | sub] = q01 | (peer01 << 16);
+                fa_sp[(((wr1 << 2) | (c4 ^ wr1_swiz_mask)) << 2) | sub] = q23 | (peer23 << 16);
             }
         }
         lsum0 += shflBflyF32(lsum0, 1);
@@ -793,43 +960,52 @@ export fn flashAttnInt8Imma128(
         row_max0 = new_max0;
         row_max1 = new_max1;
 
-        asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
+        prim.barWarpSync();
 
-        // 2e. Output O[16, 128] += (P_u8[16, 64] @ V_qt_s8[128, 64]^T) * (tile_scale / 255) * V_s[d]
-        //     via 2 x 16 = 32 IMMA.16832 u8.s8 (142 TOPS!!).
+        // 2e. Output O[16, 128] += (P_u8[16, 64] @ V_qt_s8[128, 64]^T) via `ldmatrix.x4` + 32 IMMA u8.s8!
         const s_p0: f32 = tile_scale0 * (1.0 / 255.0);
         const s_p1: f32 = tile_scale1 * (1.0 / 255.0);
-        var pv_a0: [2][4]u32 = undefined;
-        inline for (0..2) |kw| {
-            const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
-            const col1: u32 = col0 + 4;
-            pv_a0[kw][0] = fa_sp[wr0 * fa_pv_stride + col0];
-            pv_a0[kw][1] = fa_sp[wr1 * fa_pv_stride + col0];
-            pv_a0[kw][2] = fa_sp[wr0 * fa_pv_stride + col1];
-            pv_a0[kw][3] = fa_sp[wr1 * fa_pv_stride + col1];
+        const pv_a0 = ldmatrixX4(p_ld_addr[0]);
+        const pv_a1 = ldmatrixX4(p_ld_addr[1]);
+
+        inline for (0..8) |db| {
+            var pv0: [4]i32 = .{ 0, 0, 0, 0 };
+            var pv1: [4]i32 = .{ 0, 0, 0, 0 };
+            const dr = (@as(u32, @intCast(db)) * 2 + lane_b_hi) * 8 + lane_b_r;
+            const swiz0 = lane_b_c ^ ((dr >> 1) & 3);
+            const vf0 = ldmatrixX4(svt_stage + ((dr << 2) | swiz0) * 16);
+            imma16832U8S8Acc(&pv0, pv_a0[0], pv_a0[1], pv_a0[2], pv_a0[3], vf0[0], vf0[1]);
+            imma16832U8S8Acc(&pv1, pv_a0[0], pv_a0[1], pv_a0[2], pv_a0[3], vf0[2], vf0[3]);
+
+            const swiz1 = (2 + lane_b_c) ^ ((dr >> 1) & 3);
+            const vf1 = ldmatrixX4(svt_stage + ((dr << 2) | swiz1) * 16);
+            imma16832U8S8Acc(&pv0, pv_a1[0], pv_a1[1], pv_a1[2], pv_a1[3], vf1[0], vf1[1]);
+            imma16832U8S8Acc(&pv1, pv_a1[0], pv_a1[1], pv_a1[2], pv_a1[3], vf1[2], vf1[3]);
+
+            const di0 = db * 2 + 0;
+            const c00: u32 = @as(u32, @intCast(di0)) * 8 + tid4 * 2;
+            const vs00 = fa_svs[stage][c00];
+            const vs01 = fa_svs[stage][c00 + 1];
+            out_acc[di0][0] = @mulAdd(f32, @floatFromInt(pv0[0]), vs00 * s_p0, out_acc[di0][0]);
+            out_acc[di0][1] = @mulAdd(f32, @floatFromInt(pv0[1]), vs01 * s_p0, out_acc[di0][1]);
+            out_acc[di0][2] = @mulAdd(f32, @floatFromInt(pv0[2]), vs00 * s_p1, out_acc[di0][2]);
+            out_acc[di0][3] = @mulAdd(f32, @floatFromInt(pv0[3]), vs01 * s_p1, out_acc[di0][3]);
+
+            const di1 = db * 2 + 1;
+            const c10: u32 = @as(u32, @intCast(di1)) * 8 + tid4 * 2;
+            const vs10 = fa_svs[stage][c10];
+            const vs11 = fa_svs[stage][c10 + 1];
+            out_acc[di1][0] = @mulAdd(f32, @floatFromInt(pv1[0]), vs10 * s_p0, out_acc[di1][0]);
+            out_acc[di1][1] = @mulAdd(f32, @floatFromInt(pv1[1]), vs11 * s_p0, out_acc[di1][1]);
+            out_acc[di1][2] = @mulAdd(f32, @floatFromInt(pv1[2]), vs10 * s_p1, out_acc[di1][2]);
+            out_acc[di1][3] = @mulAdd(f32, @floatFromInt(pv1[3]), vs11 * s_p1, out_acc[di1][3]);
+            // Prevent ptxas from hoisting all 32 `ldmatrix.x4` across `db = 0..15` (0 spills!).
+            asm volatile ("" ::: .{ .memory = true });
         }
 
-        inline for (0..16) |di| {
-            var pv_i32: [4]i32 = .{ 0, 0, 0, 0 };
-            const d_row: u32 = @as(u32, @intCast(di)) * 8 + group;
-            inline for (0..2) |kw| {
-                const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
-                const col1: u32 = col0 + 4;
-                const b0 = fa_svt[d_row * fa_pv_stride + col0];
-                const b1 = fa_svt[d_row * fa_pv_stride + col1];
-                imma16832U8S8Acc(&pv_i32, pv_a0[kw][0], pv_a0[kw][1], pv_a0[kw][2], pv_a0[kw][3], b0, b1);
-            }
-            const c0: u32 = @as(u32, @intCast(di)) * 8 + tid4 * 2;
-            const c1: u32 = c0 + 1;
-            const vs0 = fa_svs[c0];
-            const vs1 = fa_svs[c1];
-            out_acc[di][0] = @mulAdd(f32, @floatFromInt(pv_i32[0]), vs0 * s_p0, out_acc[di][0]);
-            out_acc[di][1] = @mulAdd(f32, @floatFromInt(pv_i32[1]), vs1 * s_p0, out_acc[di][1]);
-            out_acc[di][2] = @mulAdd(f32, @floatFromInt(pv_i32[2]), vs0 * s_p1, out_acc[di][2]);
-            out_acc[di][3] = @mulAdd(f32, @floatFromInt(pv_i32[3]), vs1 * s_p1, out_acc[di][3]);
-        }
-        barSync();
+        stage = next_stage;
     }
+    cpAsyncWait(0);
 
     // 3. Normalize and write O[s_q, n_head, 128].
     const inv_sum0: f32 = if (row_sum0 > 0.0) 1.0 / row_sum0 else 0.0;
@@ -898,18 +1074,106 @@ export fn vaeRmsNormSilu(
 }
 
 /// Implicit-GEMM BF16 Tensor Core `Conv2d` (`HMMA.16816`, `k = 1` or `3`, `stride = 1` or `2`).
+/// 128x64x32 (BF16) 2-stage double-buffered pipeline with XOR-swizzled SMEM (0 bank conflicts),
+/// `cp.async.cg` weight streaming, vectorized 128-bit f32->bf16x2 input packing, precomputed
+/// `(oy, ox)` pixel table (0 divisions in inner loop), and `ldmatrix.x4` fragment loads.
 /// - `x`: `[h_in, w_in, c_in]` f32 (`NHWC`)
 /// - `w`: `[c_out, k_size * k_size, c_in_pad / 2]` u32 (packed `bf16x2`, `c_in_pad = alignUp(c_in, 16)`)
 /// - `bias`: `[c_out]` f32
 /// - `residual`: `[h_out * w_out, c_out]` f32 (used when `add_res != 0`)
 /// - `out`: `[h_out * w_out, c_out]` f32 (`NHWC`)
-/// Grid: (ceil(c_out / 64), ceil((h_out * w_out) / 64), 1), Block: (128, 1, 1).
-const vae_bm: u32 = 64;
-const vae_bn: u32 = 64;
-const vae_stride_u32: u32 = 12; // 8 u32 (16 bf16) + 4 pad -> 0 bank conflicts
+/// Grid: (ceil(c_out / 128), ceil((h_out * w_out) / 128), 1), Block: (256, 1, 1).
+const vae_bm: u32 = 128;
+const vae_bn: u32 = 128;
+const vae_bk_u32: u32 = 16; // 32 bf16 = 64 B = 4 x 16 B chunks per row
 
-var vae_sa: [vae_bm * vae_stride_u32]u32 addrspace(.shared) = undefined;
-var vae_sb: [vae_bn * vae_stride_u32]u32 addrspace(.shared) = undefined;
+// Total static SMEM: 16 KiB (sA) + 16 KiB (sB) + 1 KiB (oy/ox) = 33 KiB <= 48 KiB (2 CTAs/SM!).
+var vae_sa: [2][vae_bm * vae_bk_u32]u32 align(16) addrspace(.shared) = undefined;
+var vae_sb: [2][vae_bn * vae_bk_u32]u32 align(16) addrspace(.shared) = undefined;
+var vae_oy: [vae_bm]i32 addrspace(.shared) = undefined;
+var vae_ox: [vae_bm]i32 addrspace(.shared) = undefined;
+
+inline fn vaeIssueWeightStage(
+    stage: u32,
+    tap: u32,
+    ku: u32,
+    cta_n: u32,
+    c_out: u32,
+    n_taps: u32,
+    c_in_u32: u32,
+    tid: u32,
+    w_base: usize,
+    sb_base: u32,
+) void {
+    const sb_stage: u32 = sb_base + stage * (vae_bn * vae_bk_u32 * 4);
+    const max_n: u32 = c_out - 1;
+    const max_ku: u32 = c_in_u32 - 4;
+    // 128 rows x 4 chunks of 16B = 512 chunks / 256 threads = 2 cp.async.cg per thread.
+    inline for (0..2) |it| {
+        const idx: u32 = @as(u32, @intCast(it)) * 256 + tid;
+        const r: u32 = idx >> 2;
+        const c4: u32 = idx & 3;
+        const swiz_c: u32 = c4 ^ ((r >> 1) & 3);
+        const wn: u32 = cta_n + r;
+        const ku_off: u32 = ku + c4 * 4;
+        const g_n: u32 = @min(wn, max_n);
+        const g_ku: u32 = @min(ku_off, max_ku);
+        const dst: u32 = sb_stage + ((r << 2) | swiz_c) * 16;
+        const src: usize = w_base + ((@as(usize, g_n) * n_taps + tap) * c_in_u32 + g_ku) * 4;
+        const nbytes: u32 = if (wn < c_out and ku_off < c_in_u32) 16 else 0;
+        cpAsyncCg16(dst, src, nbytes);
+    }
+}
+
+inline fn vaeLoadInputStage(
+    stage: u32,
+    ky: i32,
+    kx: i32,
+    ku: u32,
+    x: [*]const f32,
+    x_v4: [*]align(16) const @Vector(4, f32),
+    c_in: u32,
+    c_in_aligned4: bool,
+    hi_i: i32,
+    wi_i: i32,
+    w_in: u32,
+    tid: u32,
+) void {
+    // 128 rows x 8 groups of 4 f32 (2 u32) = 1024 groups / 256 threads = 4 groups/thread.
+    // 8 consecutive threads read 32 contiguous f32 (128 B cache line) from the same input pixel!
+    const c2: u32 = tid & 7; // 0..7 (4 f32 -> 2 u32)
+    const c4: u32 = c2 >> 1; // 0..3 (16B chunk)
+    const h2: u32 = (c2 & 1) << 1; // 0 or 2 (u32 offset within 16B chunk)
+    const kc: u32 = ku * 2 + c2 * 4;
+    const t_row: u32 = tid >> 3; // 0..31
+
+    inline for (0..4) |it| {
+        const r: u32 = @as(u32, @intCast(it)) * 32 + t_row;
+        const iy: i32 = vae_oy[r] + ky;
+        const ix: i32 = vae_ox[r] + kx;
+        var p0: u32 = 0;
+        var p1: u32 = 0;
+        if (iy >= 0 and iy < hi_i and ix >= 0 and ix < wi_i and kc < c_in) {
+            const base: usize = (@as(usize, @intCast(iy)) * w_in + @as(usize, @intCast(ix))) * c_in;
+            if (c_in_aligned4 and kc + 3 < c_in) {
+                const v = x_v4[(base + kc) >> 2];
+                p0 = f32x2ToBf16x2(v[0], v[1]);
+                p1 = f32x2ToBf16x2(v[2], v[3]);
+            } else {
+                const v0: f32 = x[base + kc];
+                const v1: f32 = if (kc + 1 < c_in) x[base + kc + 1] else 0.0;
+                const v2: f32 = if (kc + 2 < c_in) x[base + kc + 2] else 0.0;
+                const v3: f32 = if (kc + 3 < c_in) x[base + kc + 3] else 0.0;
+                p0 = f32x2ToBf16x2(v0, v1);
+                p1 = f32x2ToBf16x2(v2, v3);
+            }
+        }
+        const swiz_c: u32 = c4 ^ ((r >> 1) & 3);
+        const dst_off: u32 = (((r << 2) | swiz_c) << 2) | h2;
+        vae_sa[stage][dst_off + 0] = p0;
+        vae_sa[stage][dst_off + 1] = p1;
+    }
+}
 
 export fn vaeConv2dHmma(
     x: [*]const f32,
@@ -929,11 +1193,11 @@ export fn vaeConv2dHmma(
 ) callconv(.kernel) void {
     const cta_n: u32 = @workGroupId(0) * vae_bn;
     const cta_m: u32 = @workGroupId(1) * vae_bm;
-    const tid: u32 = @workItemId(0); // 0..127
-    const warp: u32 = tid >> 5; // 0..3
+    const tid: u32 = @workItemId(0); // 0..255
+    const warp: u32 = tid >> 5; // 0..7
     const lane: u32 = tid & 31;
-    const warp_m: u32 = (warp >> 1) * 32;
-    const warp_n: u32 = (warp & 1) * 32;
+    const warp_m: u32 = (warp >> 2) * 64; // 0 or 64 (2x4 warp grid)
+    const warp_n: u32 = (warp & 3) * 32; // 0, 32, 64, 96
     const group: u32 = lane >> 2;
     const tid4: u32 = lane & 3;
 
@@ -941,106 +1205,142 @@ export fn vaeConv2dHmma(
     const n_taps: u32 = k_size * k_size;
     const c_in_pad: u32 = (c_in + 15) & ~@as(u32, 15);
     const c_in_u32: u32 = c_in_pad >> 1;
+    const n_k_tiles: u32 = (c_in_u32 + vae_bk_u32 - 1) / vae_bk_u32;
+    const total_steps: u32 = n_taps * n_k_tiles;
     const pad: i32 = if (k_size == 3 and stride == 1) 1 else 0;
     const hi_i: i32 = @intCast(h_in);
     const wi_i: i32 = @intCast(w_in);
+    const stride_i: i32 = @intCast(stride);
 
-    var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
-
-    var tap: u32 = 0;
-    while (tap < n_taps) : (tap += 1) {
-        const ky: i32 = @intCast(tap / k_size);
-        const kx: i32 = @intCast(tap % k_size);
-
-        var ku: u32 = 0;
-        while (ku < c_in_u32) : (ku += 8) {
-            // Load sA[64][8 u32] and sB[64][8 u32]: 512 u32 / 128 threads = 4 u32/thread.
-            var idx: u32 = tid;
-            while (idx < vae_bm * 8) : (idx += 128) {
-                const r = idx >> 3; // 0..63
-                const cu = idx & 7; // 0..7
-
-                const opix = cta_m + r;
-                var packed_a: u32 = 0;
-                if (opix < n_out_pix) {
-                    const oy: i32 = @intCast(opix / w_out);
-                    const ox: i32 = @intCast(opix % w_out);
-                    const iy: i32 = oy * @as(i32, @intCast(stride)) + ky - pad;
-                    const ix: i32 = ox * @as(i32, @intCast(stride)) + kx - pad;
-                    if (iy >= 0 and iy < hi_i and ix >= 0 and ix < wi_i) {
-                        const kc0: u32 = (ku + cu) * 2;
-                        const kc1: u32 = kc0 + 1;
-                        const base: usize = (@as(usize, @intCast(iy)) * w_in + @as(usize, @intCast(ix))) * c_in;
-                        const v0: f32 = if (kc0 < c_in) x[base + kc0] else 0.0;
-                        const v1: f32 = if (kc1 < c_in) x[base + kc1] else 0.0;
-                        packed_a = f32x2ToBf16x2(v0, v1);
-                    }
-                }
-                vae_sa[r * vae_stride_u32 + cu] = packed_a;
-
-                const wn = cta_n + r;
-                vae_sb[r * vae_stride_u32 + cu] = if (wn < c_out)
-                    w[(@as(usize, wn) * n_taps + tap) * c_in_u32 + ku + cu]
-                else
-                    0;
-            }
-            barSync();
-
-            const col0: u32 = tid4;
-            const col1: u32 = tid4 + 4;
-            var a_frag: [2][4]u32 = undefined;
-            inline for (0..2) |mi| {
-                const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
-                const r1 = r0 + 8;
-                a_frag[mi][0] = vae_sa[r0 * vae_stride_u32 + col0];
-                a_frag[mi][1] = vae_sa[r1 * vae_stride_u32 + col0];
-                a_frag[mi][2] = vae_sa[r0 * vae_stride_u32 + col1];
-                a_frag[mi][3] = vae_sa[r1 * vae_stride_u32 + col1];
-            }
-
-            inline for (0..4) |ni| {
-                const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
-                const b0 = vae_sb[n0 * vae_stride_u32 + col0];
-                const b1 = vae_sb[n0 * vae_stride_u32 + col1];
-                inline for (0..2) |mi| {
-                    hmma16816Bf16Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
-                }
-            }
-            barSync();
+    // Precompute base `(oy * stride - pad, ox * stride - pad)` once per CTA (0 divisions in inner loop!).
+    if (tid < vae_bm) {
+        const opix: u32 = cta_m + tid;
+        if (opix < n_out_pix) {
+            const oy: i32 = @intCast(opix / w_out);
+            const ox: i32 = @intCast(opix % w_out);
+            vae_oy[tid] = oy * stride_i - pad;
+            vae_ox[tid] = ox * stride_i - pad;
+        } else {
+            vae_oy[tid] = -1000000;
+            vae_ox[tid] = -1000000;
         }
     }
+    barSync();
 
-    inline for (0..2) |mi| {
+    const sa_base: u32 = @truncate(@intFromPtr(&vae_sa[0][0]));
+    const sb_base: u32 = @truncate(@intFromPtr(&vae_sb[0][0]));
+    const w_base: usize = @intFromPtr(w);
+    const x_v4: [*]align(16) const @Vector(4, f32) = @ptrCast(@alignCast(x));
+    const c_in_aligned4: bool = (c_in & 3) == 0 and (@intFromPtr(x) & 15) == 0;
+
+    // Precompute `ldmatrix.x4` SMEM offsets for stage 0 (stage 1 adds constant stride).
+    const lane_a_r: u32 = lane & 15;
+    const lane_a_c: u32 = lane >> 4;
+    const lane_b_hi: u32 = lane >> 4;
+    const lane_b_c: u32 = (lane >> 3) & 1;
+    const lane_b_r: u32 = lane & 7;
+
+    var acc: [4][4][4]f32 = @splat(@splat(@splat(0.0)));
+
+    // Prologue: load step 0 (`tap = 0, ku = 0`) into stage 0.
+    vaeIssueWeightStage(0, 0, 0, cta_n, c_out, n_taps, c_in_u32, tid, w_base, sb_base);
+    cpAsyncCommit();
+    vaeLoadInputStage(0, 0, 0, 0, x, x_v4, c_in, c_in_aligned4, hi_i, wi_i, w_in, tid);
+
+    var stage: u32 = 0;
+    var step: u32 = 0;
+    var cur_tap: u32 = 0;
+    var cur_kt: u32 = 0;
+    while (step < total_steps) : (step += 1) {
+        cpAsyncWait(0);
+        barSync();
+
+        const next_stage: u32 = stage ^ 1;
+        // Advance `(cur_tap, cur_kt)` to `step + 1` and overlap weight DMA + input packing!
+        var next_kt: u32 = cur_kt + 1;
+        var next_tap: u32 = cur_tap;
+        if (next_kt >= n_k_tiles) {
+            next_kt = 0;
+            next_tap += 1;
+        }
+        if (step + 1 < total_steps) {
+            const next_ku: u32 = next_kt * vae_bk_u32;
+            vaeIssueWeightStage(next_stage, next_tap, next_ku, cta_n, c_out, n_taps, c_in_u32, tid, w_base, sb_base);
+            cpAsyncCommit();
+            const n_ky: i32 = @intCast(next_tap / k_size);
+            const n_kx: i32 = @intCast(next_tap % k_size);
+            vaeLoadInputStage(next_stage, n_ky, n_kx, next_ku, x, x_v4, c_in, c_in_aligned4, hi_i, wi_i, w_in, tid);
+        }
+
+        const sa_stage: u32 = sa_base + stage * (vae_bm * vae_bk_u32 * 4);
+        const sb_stage: u32 = sb_base + stage * (vae_bn * vae_bk_u32 * 4);
+
+        // Compute 2 waves of `HMMA.16816` (32 BF16 total) via `ldmatrix.x4` (0 bank conflicts!).
+        inline for (0..2) |kw| {
+            const c_base: u32 = @as(u32, @intCast(kw)) * 2;
+            var a_frag: [4][4]u32 = undefined;
+            inline for (0..4) |mi| {
+                const ar: u32 = warp_m + @as(u32, @intCast(mi)) * 16 + lane_a_r;
+                const swiz_a: u32 = (c_base + lane_a_c) ^ ((ar >> 1) & 3);
+                a_frag[mi] = ldmatrixX4(sa_stage + ((ar << 2) | swiz_a) * 16);
+            }
+            inline for (0..2) |nb| {
+                const br: u32 = warp_n + (@as(u32, @intCast(nb)) * 2 + lane_b_hi) * 8 + lane_b_r;
+                const swiz_b: u32 = (c_base + lane_b_c) ^ ((br >> 1) & 3);
+                const bf = ldmatrixX4(sb_stage + ((br << 2) | swiz_b) * 16);
+                inline for (0..4) |mi| {
+                    hmma16816Bf16Acc(&acc[mi][nb * 2 + 0], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], bf[0], bf[1]);
+                    hmma16816Bf16Acc(&acc[mi][nb * 2 + 1], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], bf[2], bf[3]);
+                }
+            }
+        }
+
+        cur_tap = next_tap;
+        cur_kt = next_kt;
+        stage = next_stage;
+    }
+
+    // Load bias once per N tile and write `64 x 32` warp tile.
+    var b_val: [4][2]f32 = undefined;
+    inline for (0..4) |ni| {
+        const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+        const c1 = c0 + 1;
+        b_val[ni][0] = if (c0 < c_out) bias[c0] else 0.0;
+        b_val[ni][1] = if (c1 < c_out) bias[c1] else 0.0;
+    }
+
+    inline for (0..4) |mi| {
         const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
         const r1 = r0 + 8;
-        inline for (0..4) |ni| {
-            const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
-            const c1 = c0 + 1;
-            const b0_val: f32 = if (c0 < c_out) bias[c0] else 0.0;
-            const b1_val: f32 = if (c1 < c_out) bias[c1] else 0.0;
-
-            if (r0 < n_out_pix) {
-                const off = @as(usize, r0) * c_out;
+        if (r0 < n_out_pix) {
+            const off = @as(usize, r0) * c_out;
+            inline for (0..4) |ni| {
+                const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+                const c1 = c0 + 1;
                 if (c0 < c_out) {
-                    var v = acc[mi][ni][0] + b0_val;
+                    var v = acc[mi][ni][0] + b_val[ni][0];
                     if (add_res != 0) v += residual[off + c0];
                     out[off + c0] = v;
                 }
                 if (c1 < c_out) {
-                    var v = acc[mi][ni][1] + b1_val;
+                    var v = acc[mi][ni][1] + b_val[ni][1];
                     if (add_res != 0) v += residual[off + c1];
                     out[off + c1] = v;
                 }
             }
-            if (r1 < n_out_pix) {
-                const off = @as(usize, r1) * c_out;
+        }
+        if (r1 < n_out_pix) {
+            const off = @as(usize, r1) * c_out;
+            inline for (0..4) |ni| {
+                const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+                const c1 = c0 + 1;
                 if (c0 < c_out) {
-                    var v = acc[mi][ni][2] + b0_val;
+                    var v = acc[mi][ni][2] + b_val[ni][0];
                     if (add_res != 0) v += residual[off + c0];
                     out[off + c0] = v;
                 }
                 if (c1 < c_out) {
-                    var v = acc[mi][ni][3] + b1_val;
+                    var v = acc[mi][ni][3] + b_val[ni][1];
                     if (add_res != 0) v += residual[off + c1];
                     out[off + c1] = v;
                 }
@@ -1424,6 +1724,12 @@ export fn ditRmsNormRope3d(
     vec[p1 * 2 + 1] = @mulAdd(f32, s1, qb0, c1 * qb1);
 }
 
+const dit_bf16_bm: u32 = 64;
+const dit_bf16_bn: u32 = 64;
+const dit_bf16_stride: u32 = 12;
+var dit_bf16_sa: [dit_bf16_bm * dit_bf16_stride]u32 addrspace(.shared) = undefined;
+var dit_bf16_sb: [dit_bf16_bn * dit_bf16_stride]u32 addrspace(.shared) = undefined;
+
 /// BF16 Tensor Core GEMM (`HMMA.16816`): `out[n_rows, m_cols] = act(x[n_rows, k_dim] @ w[m_cols, k_dim]^T)`.
 /// `x`: f32 `[n_rows, k_dim]`; `w`: raw Safetensors BF16 `[m_cols, k_dim]` (as `u32` pairs, `k_dim` multiple of 16);
 /// `act`: `0 = none`, `1 = SiLU`, `2 = GELU(tanh)`.
@@ -1437,8 +1743,8 @@ export fn ditBf16Gemm(
     k_dim: u32,
     act: u32,
 ) callconv(.kernel) void {
-    const cta_n: u32 = @workGroupId(0) * vae_bn;
-    const cta_m: u32 = @workGroupId(1) * vae_bm;
+    const cta_n: u32 = @workGroupId(0) * dit_bf16_bn;
+    const cta_m: u32 = @workGroupId(1) * dit_bf16_bm;
     const tid: u32 = @workItemId(0);
     const warp: u32 = tid >> 5;
     const lane: u32 = tid & 31;
@@ -1453,7 +1759,7 @@ export fn ditBf16Gemm(
     var ku: u32 = 0;
     while (ku < k_u32) : (ku += 8) {
         var idx: u32 = tid;
-        while (idx < vae_bm * 8) : (idx += 128) {
+        while (idx < dit_bf16_bm * 8) : (idx += 128) {
             const r = idx >> 3;
             const cu = idx & 7;
             const gr = cta_m + r;
@@ -1463,10 +1769,10 @@ export fn ditBf16Gemm(
                 const base = @as(usize, gr) * k_dim;
                 pa = f32x2ToBf16x2(x[base + kc0], x[base + kc0 + 1]);
             }
-            vae_sa[r * vae_stride_u32 + cu] = pa;
+            dit_bf16_sa[r * dit_bf16_stride + cu] = pa;
 
             const wn = cta_n + r;
-            vae_sb[r * vae_stride_u32 + cu] = if (wn < m_cols) w[@as(usize, wn) * k_u32 + ku + cu] else 0;
+            dit_bf16_sb[r * dit_bf16_stride + cu] = if (wn < m_cols) w[@as(usize, wn) * k_u32 + ku + cu] else 0;
         }
         barSync();
 
@@ -1476,16 +1782,16 @@ export fn ditBf16Gemm(
         inline for (0..2) |mi| {
             const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
             const r1 = r0 + 8;
-            a_frag[mi][0] = vae_sa[r0 * vae_stride_u32 + col0];
-            a_frag[mi][1] = vae_sa[r1 * vae_stride_u32 + col0];
-            a_frag[mi][2] = vae_sa[r0 * vae_stride_u32 + col1];
-            a_frag[mi][3] = vae_sa[r1 * vae_stride_u32 + col1];
+            a_frag[mi][0] = dit_bf16_sa[r0 * dit_bf16_stride + col0];
+            a_frag[mi][1] = dit_bf16_sa[r1 * dit_bf16_stride + col0];
+            a_frag[mi][2] = dit_bf16_sa[r0 * dit_bf16_stride + col1];
+            a_frag[mi][3] = dit_bf16_sa[r1 * dit_bf16_stride + col1];
         }
 
         inline for (0..4) |ni| {
             const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
-            const b0 = vae_sb[n0 * vae_stride_u32 + col0];
-            const b1 = vae_sb[n0 * vae_stride_u32 + col1];
+            const b0 = dit_bf16_sb[n0 * dit_bf16_stride + col0];
+            const b1 = dit_bf16_sb[n0 * dit_bf16_stride + col1];
             inline for (0..2) |mi| {
                 hmma16816Bf16Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
             }
@@ -2070,16 +2376,15 @@ export fn ditQkvRmsRope256(
 
 const fa256_d: u32 = 256;
 const fa256_d_u32: u32 = 64;
-const fa256_q_stride: u32 = 68; // 64 + 4 pad (0 bank conflicts)
-const fa256_pv_stride: u32 = 20; // 16 + 4 pad (0 bank conflicts)
 
-// Static SMEM overlay: sK[64][68] (4,352 u32) and sVt[256][20] (5,120 u32) share `fa256_sk_svt`!
-// Total static SMEM for `flashAttnInt8Imma256`: 17,408 + 20,480 + 5,120 + 256 + 1,024 = 44,288 B (< 48 KiB!).
-var fa256_sq: [fa_bq * fa256_q_stride]u32 addrspace(.shared) = undefined;
-var fa256_sk_svt: [fa256_d * fa256_pv_stride]u32 addrspace(.shared) = undefined;
-var fa256_sp: [fa_bq * fa256_pv_stride]u32 addrspace(.shared) = undefined;
-var fa256_sks: [fa_bkv]f32 addrspace(.shared) = undefined;
-var fa256_svs: [fa256_d]f32 addrspace(.shared) = undefined;
+// Unpadded XOR-swizzled static SMEM (`cp.async` + `ldmatrix.x4`, 0 bank conflicts):
+// `fa256_sk_svt` overlays sK[64][64 u32] and sVt[256][16 u32] (both exactly 16 KiB!).
+// Total static SMEM: 16,384 + 16,384 + 4,096 + 256 + 1,024 = 38,144 B (37.25 KiB <= 48 KiB!).
+var fa256_sq: [fa_bq * fa256_d_u32]u32 align(16) addrspace(.shared) = undefined;
+var fa256_sk_svt: [fa256_d * 16]u32 align(16) addrspace(.shared) = undefined;
+var fa256_sp: [fa_bq * 16]u32 align(16) addrspace(.shared) = undefined;
+var fa256_sks: [fa_bkv]f32 align(16) addrspace(.shared) = undefined;
+var fa256_svs: [fa256_d]f32 align(16) addrspace(.shared) = undefined;
 
 /// Compute per-head mean of K `[s_kv, n_head, 256]` -> `k_mean[n_head, 256]` (for SmoothK).
 /// Grid: (n_head, 1, 1), Block: (256, 1, 1).
@@ -2229,7 +2534,66 @@ export fn flashAttnQuantV256(
     }
 }
 
+inline fn fa256IssueK(
+    tile: u32,
+    h: u32,
+    s_kv: u32,
+    tid: u32,
+    k_base: usize,
+    ks_base: usize,
+    sk_base: u32,
+    sks_base: u32,
+) void {
+    const kv_base: u32 = tile * fa_bkv;
+    const k_head_base: usize = @as(usize, h) * s_kv;
+    const max_kv: u32 = s_kv - 1;
+    // K[64][64 u32] = 1024 x 16B chunks / 128 threads = 8 cp.async.cg/thread.
+    var ki: u32 = tid;
+    while (ki < fa_bkv * 16) : (ki += 128) {
+        const r: u32 = ki >> 4;
+        const c4: u32 = ki & 15;
+        const swiz_c: u32 = c4 ^ (r & 7);
+        const gk: u32 = kv_base + r;
+        const g_row: u32 = @min(gk, max_kv);
+        const dst: u32 = sk_base + ((r << 4) | swiz_c) * 16;
+        const src: usize = k_base + ((k_head_base + g_row) * 16 + c4) * 16;
+        cpAsyncCg16(dst, src, if (gk < s_kv) 16 else 0);
+    }
+    if (tid < fa_bkv) {
+        const gk: u32 = kv_base + tid;
+        const g_row: u32 = @min(gk, max_kv);
+        cpAsyncCa4(sks_base + tid * 4, ks_base + (k_head_base + g_row) * 4, if (gk < s_kv) 4 else 0);
+    }
+}
+
+inline fn fa256IssueV(
+    tile: u32,
+    h: u32,
+    n_tiles: u32,
+    tid: u32,
+    v_base: usize,
+    vs_base: usize,
+    svt_base: u32,
+    svs_base: u32,
+) void {
+    const v_tile_base: usize = (@as(usize, h) * n_tiles + tile) * fa256_d;
+    // V_qt[256][16 u32] = 1024 x 16B chunks / 128 threads = 8 cp.async.cg/thread.
+    var vi: u32 = tid;
+    while (vi < fa256_d * 4) : (vi += 128) {
+        const d_i: u32 = vi >> 2;
+        const c4: u32 = vi & 3;
+        const swiz_c: u32 = c4 ^ ((d_i >> 1) & 3);
+        const dst: u32 = svt_base + ((d_i << 2) | swiz_c) * 16;
+        const src: usize = v_base + ((v_tile_base + d_i) * 4 + c4) * 16;
+        cpAsyncCg16(dst, src, 16);
+    }
+    cpAsyncCa4(svs_base + tid * 4, vs_base + (v_tile_base + tid) * 4, 4);
+    cpAsyncCa4(svs_base + (tid + 128) * 4, vs_base + (v_tile_base + tid + 128) * 4, 4);
+}
+
 /// Pure INT8 FlashAttention (`d_head = 256`, BOTH `Q@K^T` and `P@V` on `IMMA.16832`!).
+/// Uses `cp.async.cg` (overlapping 100% of V DMA with online softmax + 128-reg output rescale!),
+/// `ldmatrix.x4` fragment loads, and XOR-swizzled SMEM (37.25 KiB <= 48 KiB, 0 bank conflicts).
 /// Grid: (ceil(s_q / 64), n_head, 1), Block: (128, 1, 1) (4 warps x 16 Q rows = 64 Q rows).
 /// Output `out`: `[s_q, n_head, 256]` f32.
 export fn flashAttnInt8Imma256(
@@ -2254,27 +2618,28 @@ export fn flashAttnInt8Imma256(
     const group: u32 = lane >> 2; // 0..7
     const tid4: u32 = lane & 3; // 0..3
 
-    const V4 = @Vector(4, u32);
-    const q_v4: [*]const V4 = @ptrCast(q_q);
-    const k_v4: [*]const V4 = @ptrCast(k_q);
-    const v_v4: [*]const V4 = @ptrCast(v_qt);
     const n_tiles: u32 = (s_kv + fa_bkv - 1) / fa_bkv;
+    const max_tile: u32 = if (is_causal != 0) blk: {
+        const max_q_end = @min(s_q - 1, q_tile + fa_bq - 1);
+        const max_kv = @min(s_kv - 1, causal_offset + max_q_end);
+        break :blk (max_kv / fa_bkv) + 1;
+    } else n_tiles;
 
-    // 1. Load Q[64][64 u32] = 1024 V4 via LDG.E.128 (8 V4 per thread).
+    const sq_base: u32 = @truncate(@intFromPtr(&fa256_sq[0]));
     const q_head_base: usize = @as(usize, h) * s_q;
+    const max_q: u32 = s_q - 1;
     var qi: u32 = tid;
     while (qi < fa_bq * 16) : (qi += 128) {
-        const r = qi >> 4; // 0..63
-        const c4 = qi & 15; // 0..15
-        const gr = q_tile + r;
-        const v: V4 = if (gr < s_q) q_v4[(q_head_base + gr) * 16 + c4] else @splat(0);
-        const off = r * fa256_q_stride + c4 * 4;
-        fa256_sq[off + 0] = v[0];
-        fa256_sq[off + 1] = v[1];
-        fa256_sq[off + 2] = v[2];
-        fa256_sq[off + 3] = v[3];
+        const r: u32 = qi >> 4;
+        const c4: u32 = qi & 15;
+        const swiz_c: u32 = c4 ^ (r & 7);
+        const gr: u32 = q_tile + r;
+        const g_row: u32 = @min(gr, max_q);
+        const dst: u32 = sq_base + ((r << 4) | swiz_c) * 16;
+        const src: usize = @intFromPtr(q_q) + ((q_head_base + g_row) * 16 + c4) * 16;
+        cpAsyncCg16(dst, src, if (gr < s_q) 16 else 0);
     }
-    barSync();
+    cpAsyncCommit();
 
     const wr0: u32 = warp * 16 + group;
     const wr1: u32 = wr0 + 8;
@@ -2290,61 +2655,68 @@ export fn flashAttnInt8Imma256(
     // Output accumulator: 32 n8 tiles = 256 dims x 4 elements/lane = 128 f32 regs (0 spills!).
     var out_acc: [32][4]f32 = @splat(@splat(0.0));
 
-    const k_head_base: usize = @as(usize, h) * s_kv;
-    const max_tile: u32 = if (is_causal != 0) blk: {
-        const max_q_end = @min(s_q - 1, q_tile + fa_bq - 1);
-        const max_kv = @min(s_kv - 1, causal_offset + max_q_end);
-        break :blk (max_kv / fa_bkv) + 1;
-    } else n_tiles;
+    cpAsyncWait(0);
+    barSync();
 
     var tile: u32 = 0;
     while (tile < max_tile) : (tile += 1) {
         const kv_base: u32 = tile * fa_bkv;
+        const sk_svt_base: u32 = @truncate(@intFromPtr(&fa256_sk_svt[0]));
+        const sks_base: u32 = @truncate(@intFromPtr(&fa256_sks[0]));
+        const svs_base: u32 = @truncate(@intFromPtr(&fa256_svs[0]));
+        const sp_base: u32 = @truncate(@intFromPtr(&fa256_sp[0]));
 
-        // 2a. Load K[64][64 u32] into shared overlay `fa256_sk_svt` + K_s[64].
-        var ki: u32 = tid;
-        while (ki < fa_bkv * 16) : (ki += 128) {
-            const r = ki >> 4;
-            const c4 = ki & 15;
-            const gk = kv_base + r;
-            const v: V4 = if (gk < s_kv) k_v4[(k_head_base + gk) * 16 + c4] else @splat(0);
-            const off = r * fa256_q_stride + c4 * 4;
-            fa256_sk_svt[off + 0] = v[0];
-            fa256_sk_svt[off + 1] = v[1];
-            fa256_sk_svt[off + 2] = v[2];
-            fa256_sk_svt[off + 3] = v[3];
-        }
-        if (tid < fa_bkv) {
-            const gk = kv_base + tid;
-            fa256_sks[tid] = if (gk < s_kv) k_s[k_head_base + gk] else 0.0;
-        }
+        // 2a. Async-load K[tile] + K_s[tile] into `fa256_sk_svt` + `fa256_sks`.
+        fa256IssueK(tile, h, s_kv, tid, @intFromPtr(k_q), @intFromPtr(k_s), sk_svt_base, sks_base);
+        cpAsyncCommit();
+        cpAsyncWait(0);
         barSync();
 
-        // 2b. Scores S[16, 64] = Q_q[16, 256] @ K_q[64, 256]^T via 8 x 8 = 64 IMMA.16832!
+        const lane_a_row: u32 = warp * 16 + (lane & 15);
+        const lane_a_c: u32 = lane >> 4;
+        const lane_b_hi: u32 = lane >> 4;
+        const lane_b_c: u32 = (lane >> 3) & 1;
+        const lane_b_r: u32 = lane & 7;
+
+        // 2b. Scores S[16, 64] = Q_q[16, 256] @ K_q[64, 256]^T via `ldmatrix.x4` + 64 IMMA.16832!
+        // Keep `ks` rolled so LLVM LICM does not hoist 40+ SMEM addresses out of the tile loop (0 spills!).
         var s_i32: [8][4]i32 = @splat(@splat(0));
-        inline for (0..8) |ks| {
-            const col0: u32 = @as(u32, @intCast(ks)) * 8 + tid4;
-            const col1: u32 = col0 + 4;
-            const a0 = fa256_sq[wr0 * fa256_q_stride + col0];
-            const a1 = fa256_sq[wr1 * fa256_q_stride + col0];
-            const a2 = fa256_sq[wr0 * fa256_q_stride + col1];
-            const a3 = fa256_sq[wr1 * fa256_q_stride + col1];
-            inline for (0..8) |ni| {
-                const kr = @as(u32, @intCast(ni)) * 8 + group;
-                const b0 = fa256_sk_svt[kr * fa256_q_stride + col0];
-                const b1 = fa256_sk_svt[kr * fa256_q_stride + col1];
-                imma16832Acc(&s_i32[ni], a0, a1, a2, a3, b0, b1);
+        var ks: u32 = 0;
+        while (ks < 8) : (ks += 1) {
+            const ks_r: u32 = asm volatile (""
+                : [out] "=r" (-> u32),
+                : [in] "0" (ks),
+            );
+            const c_base: u32 = ks_r * 2;
+            const swiz_q: u32 = (c_base + lane_a_c) ^ (lane_a_row & 7);
+            const qf = ldmatrixX4(sq_base + ((lane_a_row << 4) | swiz_q) * 16);
+            inline for (0..4) |nb| {
+                const kr: u32 = (@as(u32, @intCast(nb)) * 2 + lane_b_hi) * 8 + lane_b_r;
+                const swiz_k: u32 = (c_base + lane_b_c) ^ (kr & 7);
+                const kf = ldmatrixX4(sk_svt_base + ((kr << 4) | swiz_k) * 16);
+                imma16832Acc(&s_i32[nb * 2 + 0], qf[0], qf[1], qf[2], qf[3], kf[0], kf[1]);
+                imma16832Acc(&s_i32[nb * 2 + 1], qf[0], qf[1], qf[2], qf[3], kf[2], kf[3]);
             }
         }
 
-        // 2c. Dequantize S -> f32, mask OOB/causal, online softmax & quantize tile-local u8 P -> fa256_sp.
+        // 2c. All warps finished reading K -> immediately issue V[tile] `cp.async.cg`
+        //     so 100% of V DMA overlaps with online softmax + 128-reg output rescale!
+        barSync();
+        fa256IssueV(tile, h, n_tiles, tid, @intFromPtr(v_qt), @intFromPtr(v_s), sk_svt_base, svs_base);
+        cpAsyncCommit();
+
+        // 2d. Dequantize S -> f32, mask OOB/causal, online softmax & quantize tile-local u8 P -> fa256_sp.
         var s_f32: [8][4]f32 = undefined;
         var lmax0: f32 = -1e30;
         var lmax1: f32 = -1e30;
         const lim0: u32 = if (is_causal != 0) causal_offset + gr0 else s_kv;
         const lim1: u32 = if (is_causal != 0) causal_offset + gr1 else s_kv;
+        const tid4_x2: u32 = asm volatile (""
+            : [out] "=r" (-> u32),
+            : [in] "0" (tid4 * 2),
+        );
         inline for (0..8) |ni| {
-            const lc0 = @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const lc0 = @as(u32, @intCast(ni)) * 8 + tid4_x2;
             const lc1 = lc0 + 1;
             const gk0 = kv_base + lc0;
             const gk1 = kv_base + lc1;
@@ -2389,6 +2761,8 @@ export fn flashAttnInt8Imma256(
         var lsum0: f32 = 0.0;
         var lsum1: f32 = 0.0;
         const p_inv_scale: f32 = 255.0;
+        const wr0_swiz_mask: u32 = (wr0 >> 1) & 3;
+        const wr1_swiz_mask: u32 = (wr1 >> 1) & 3;
         inline for (0..8) |ni| {
             const p0: f32 = if (s_f32[ni][0] > -1e29) fastExp(s_f32[ni][0] - lmax0) else 0.0;
             const p1: f32 = if (s_f32[ni][1] > -1e29) fastExp(s_f32[ni][1] - lmax0) else 0.0;
@@ -2409,8 +2783,10 @@ export fn flashAttnInt8Imma256(
             );
             if ((tid4 & 1) == 0) {
                 const w_col: u32 = @as(u32, @intCast(ni)) * 2 + (tid4 >> 1);
-                fa256_sp[wr0 * fa256_pv_stride + w_col] = q01 | (peer01 << 16);
-                fa256_sp[wr1 * fa256_pv_stride + w_col] = q23 | (peer23 << 16);
+                const c4: u32 = w_col >> 2;
+                const sub: u32 = w_col & 3;
+                fa256_sp[(((wr0 << 2) | (c4 ^ wr0_swiz_mask)) << 2) | sub] = q01 | (peer01 << 16);
+                fa256_sp[(((wr1 << 2) | (c4 ^ wr1_swiz_mask)) << 2) | sub] = q23 | (peer23 << 16);
             }
         }
         lsum0 += shflBflyF32(lsum0, 1);
@@ -2423,58 +2799,52 @@ export fn flashAttnInt8Imma256(
         row_max0 = new_max0;
         row_max1 = new_max1;
 
-        // Sync before reusing `fa256_sk_svt` for V_t[256][16 u32]!
+        // Wait for overlapped V[tile] + V_s[tile] DMA and make `fa256_sp` visible.
+        cpAsyncWait(0);
         barSync();
 
-        // 2d. Load transposed V_qt[256][16 u32] = 1024 V4 + V_s[256].
-        const v_tile_base: usize = (@as(usize, h) * n_tiles + tile) * fa256_d;
-        var vi: u32 = tid;
-        while (vi < fa256_d * 4) : (vi += 128) {
-            const d_i = vi >> 2; // 0..255
-            const c4 = vi & 3; // 0..3
-            const v: V4 = v_v4[(v_tile_base + d_i) * 4 + c4];
-            const off = d_i * fa256_pv_stride + c4 * 4;
-            fa256_sk_svt[off + 0] = v[0];
-            fa256_sk_svt[off + 1] = v[1];
-            fa256_sk_svt[off + 2] = v[2];
-            fa256_sk_svt[off + 3] = v[3];
-        }
-        fa256_svs[tid] = v_s[v_tile_base + tid];
-        fa256_svs[tid + 128] = v_s[v_tile_base + tid + 128];
-        barSync();
-
-        // 2e. Output O[16, 256] += (P_u8[16, 64] @ V_qt_s8[256, 64]^T) * (tile_scale / 255) * V_s[d]
-        //     via 2 x 32 = 64 IMMA.16832 u8.s8 (142 TOPS!).
+        // 2e. Output O[16, 256] += (P_u8[16, 64] @ V_qt_s8[256, 64]^T) via `ldmatrix.x4` + 64 IMMA u8.s8!
         const s_p0: f32 = tile_scale0 * (1.0 / 255.0);
         const s_p1: f32 = tile_scale1 * (1.0 / 255.0);
-        var pv_a0: [2][4]u32 = undefined;
-        inline for (0..2) |kw| {
-            const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
-            const col1: u32 = col0 + 4;
-            pv_a0[kw][0] = fa256_sp[wr0 * fa256_pv_stride + col0];
-            pv_a0[kw][1] = fa256_sp[wr1 * fa256_pv_stride + col0];
-            pv_a0[kw][2] = fa256_sp[wr0 * fa256_pv_stride + col1];
-            pv_a0[kw][3] = fa256_sp[wr1 * fa256_pv_stride + col1];
-        }
+        const pv_a0 = ldmatrixX4(sp_base + ((lane_a_row << 2) | (lane_a_c ^ ((lane_a_row >> 1) & 3))) * 16);
+        const pv_a1 = ldmatrixX4(sp_base + ((lane_a_row << 2) | ((2 + lane_a_c) ^ ((lane_a_row >> 1) & 3))) * 16);
+        const pv_tid4_x2: u32 = asm volatile (""
+            : [out] "=r" (-> u32),
+            : [in] "0" (tid4 * 2),
+        );
 
-        inline for (0..32) |di| {
-            var pv_i32: [4]i32 = .{ 0, 0, 0, 0 };
-            const d_row: u32 = @as(u32, @intCast(di)) * 8 + group;
-            inline for (0..2) |kw| {
-                const col0: u32 = @as(u32, @intCast(kw)) * 8 + tid4;
-                const col1: u32 = col0 + 4;
-                const b0 = fa256_sk_svt[d_row * fa256_pv_stride + col0];
-                const b1 = fa256_sk_svt[d_row * fa256_pv_stride + col1];
-                imma16832U8S8Acc(&pv_i32, pv_a0[kw][0], pv_a0[kw][1], pv_a0[kw][2], pv_a0[kw][3], b0, b1);
-            }
-            const c0: u32 = @as(u32, @intCast(di)) * 8 + tid4 * 2;
-            const c1: u32 = c0 + 1;
-            const vs0 = fa256_svs[c0];
-            const vs1 = fa256_svs[c1];
-            out_acc[di][0] = @mulAdd(f32, @floatFromInt(pv_i32[0]), vs0 * s_p0, out_acc[di][0]);
-            out_acc[di][1] = @mulAdd(f32, @floatFromInt(pv_i32[1]), vs1 * s_p0, out_acc[di][1]);
-            out_acc[di][2] = @mulAdd(f32, @floatFromInt(pv_i32[2]), vs0 * s_p1, out_acc[di][2]);
-            out_acc[di][3] = @mulAdd(f32, @floatFromInt(pv_i32[3]), vs1 * s_p1, out_acc[di][3]);
+        inline for (0..16) |db| {
+            var pv0: [4]i32 = .{ 0, 0, 0, 0 };
+            var pv1: [4]i32 = .{ 0, 0, 0, 0 };
+            const dr: u32 = (@as(u32, @intCast(db)) * 2 + lane_b_hi) * 8 + lane_b_r;
+            const swiz0: u32 = lane_b_c ^ ((dr >> 1) & 3);
+            var vf = ldmatrixX4(sk_svt_base + ((dr << 2) | swiz0) * 16);
+            imma16832U8S8Acc(&pv0, pv_a0[0], pv_a0[1], pv_a0[2], pv_a0[3], vf[0], vf[1]);
+            imma16832U8S8Acc(&pv1, pv_a0[0], pv_a0[1], pv_a0[2], pv_a0[3], vf[2], vf[3]);
+
+            const swiz1: u32 = (2 + lane_b_c) ^ ((dr >> 1) & 3);
+            vf = ldmatrixX4(sk_svt_base + ((dr << 2) | swiz1) * 16);
+            imma16832U8S8Acc(&pv0, pv_a1[0], pv_a1[1], pv_a1[2], pv_a1[3], vf[0], vf[1]);
+            imma16832U8S8Acc(&pv1, pv_a1[0], pv_a1[1], pv_a1[2], pv_a1[3], vf[2], vf[3]);
+
+            const di0 = db * 2 + 0;
+            const c00: u32 = @as(u32, @intCast(di0)) * 8 + pv_tid4_x2;
+            const vs00 = fa256_svs[c00];
+            const vs01 = fa256_svs[c00 + 1];
+            out_acc[di0][0] = @mulAdd(f32, @floatFromInt(pv0[0]), vs00 * s_p0, out_acc[di0][0]);
+            out_acc[di0][1] = @mulAdd(f32, @floatFromInt(pv0[1]), vs01 * s_p0, out_acc[di0][1]);
+            out_acc[di0][2] = @mulAdd(f32, @floatFromInt(pv0[2]), vs00 * s_p1, out_acc[di0][2]);
+            out_acc[di0][3] = @mulAdd(f32, @floatFromInt(pv0[3]), vs01 * s_p1, out_acc[di0][3]);
+
+            const di1 = db * 2 + 1;
+            const c10: u32 = @as(u32, @intCast(di1)) * 8 + pv_tid4_x2;
+            const vs10 = fa256_svs[c10];
+            const vs11 = fa256_svs[c10 + 1];
+            out_acc[di1][0] = @mulAdd(f32, @floatFromInt(pv1[0]), vs10 * s_p0, out_acc[di1][0]);
+            out_acc[di1][1] = @mulAdd(f32, @floatFromInt(pv1[1]), vs11 * s_p0, out_acc[di1][1]);
+            out_acc[di1][2] = @mulAdd(f32, @floatFromInt(pv1[2]), vs10 * s_p1, out_acc[di1][2]);
+            out_acc[di1][3] = @mulAdd(f32, @floatFromInt(pv1[3]), vs11 * s_p1, out_acc[di1][3]);
+            asm volatile ("" ::: .{ .memory = true });
         }
         barSync();
     }

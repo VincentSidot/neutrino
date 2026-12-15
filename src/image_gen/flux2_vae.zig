@@ -506,12 +506,7 @@ fn launchConv(
     add_res: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const n_out_pix = h_out * w_out;
-    try cuda.launch(fns.vae_conv2d_hmma, .{
-        .grid = .{ .x = (conv.c_out + 63) / 64, .y = (n_out_pix + 63) / 64 },
-        .block = .{ .x = 128 },
-        .stream = stream,
-    }, .{
+    try fns.launchVaeConv2d(
         x,
         w_dev + conv.w,
         w_dev + conv.b,
@@ -526,7 +521,8 @@ fn launchConv(
         conv.k_size,
         stride,
         add_res,
-    });
+        stream,
+    );
 }
 
 fn runResBlock(

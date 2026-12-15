@@ -429,25 +429,22 @@ fn launchGemmI8(
     epilogue: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    try cuda.launch(fns.convrot_gemm_int8, .{
-        .grid = .{ .x = (m_cols + 127) / 128, .y = (n_rows + 63) / 64 },
-        .block = .{ .x = 256 },
-        .stream = stream,
-    }, .{
+    try fns.launchConvrotGemmInt8(
         xq,
         xs,
         w_dev + lin.w_q,
         w_dev + lin.w_s,
         residual,
-        @as(DevicePtr, 0),
-        @as(DevicePtr, 0),
+        0,
+        0,
         out,
         n_rows,
         m_cols,
         k_dim,
-        @as(u32, 0),
+        0,
         epilogue,
-    });
+        stream,
+    );
 }
 
 fn buildTextRopeTable(gpa: Allocator, n_seq: u32) error{OutOfMemory}![]f32 {

@@ -73,6 +73,8 @@ zig build test                               # unit tests (default / Qwen4 + ser
 zig build test -Dtarget-model=inkling2_mini  # unit tests + Inkling kernels
 zig build lint                               # zlinter; must pass with 0 errors and 0 warnings
 zig build fmt                                # format in place
+zig build qa                                 # fast QA suite (lint, tests, py_lint, file budgets, light profile matrix)
+zig build qa-full                            # full QA suite (+ SASS 0-spill budget + GPU compute-sanitizer)
 zig build profiles                           # list ZON build profiles in profiles/
 zig build build-serve -Dprofile=voice-1m     # build zig-out/bin/neutrino-serve (see profiles/)
 zig build serve -Dprofile=solo-32k -- …      # build and launch OpenAI-compatible HTTP/SSE server
@@ -102,12 +104,22 @@ GPU & reference harnesses (pass `-Dmodel=<gguf> -Dref=<ref_dir>` for Qwen4):
   `test-image-gen-e2e`, `test-ideogram46`.
 
 Tickets live in `.tickets/` and are managed with `tools/ticket.py` (`list`,
-`show <id>`, `new`, `note <id>`, `close <id>`, `refs`, `check`). A git
-pre-commit hook (`.githooks/pre-commit`) runs `zig build lint` (**blocking, 0
-errors & 0 warnings**), `tools/ticket.py check` (blocking on errors),
-`zig build test` (blocking), and `tools/doc_drift.py --staged` (advisory).
-Enable it once per clone with `git config core.hooksPath .githooks`; it uses
-`zig` from PATH, or `$ZIG` if set. Run `zig build fmt` before committing.
+`show <id>`, `new`, `note <id>`, `close <id>`, `refs`, `check`). Git hooks in
+`.githooks/` (`git config core.hooksPath .githooks`) run:
+- `pre-commit`: `zig build lint` (**blocking, 0 errors & 0 warnings**, including
+  `no_hidden_allocations`, `require_errdefer_dealloc`, `no_panic`,
+  `no_literal_only_bool_expression`, and custom `no_debug_print` +
+  `no_host_global_vars`), `tools/ticket.py check` (blocking), `zig build test`
+  (blocking, including fuzz corpus + OOM failure injection + zero-alloc guards),
+  `tools/py_lint.py` (blocking), and `tools/doc_drift.py --staged` (advisory).
+- `pre-push`: `python3 tools/qa.py --fast --no-matrix` (lint, tickets, strict
+  doc drift, Python lint, host file-size budget, and CPU/fuzz/OOM tests).
+Use `zig build qa` (`tools/qa.py --fast`) for the lightweight profile compile
+matrix (`voice-1m`, `solo-32k`, `inkling2_mini`), `tools/sass_budget.py` for
+GPU-free 0-spill/0-stack/register checks, and `tools/gpu_sanitizer.py` for
+VRAM-guarded `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`,
+`synccheck`) on lightweight GPU harnesses (`zig build build-gpu-qa`). Run
+`zig build fmt` before committing.
 
 The harnesses embed kernels assembled by `ptxas` when it is installed
 (`-Dcubin=false` embeds PTX for the driver to JIT at first load instead).

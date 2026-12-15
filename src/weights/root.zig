@@ -26,4 +26,5 @@ test {
     _ = ple;
     _ = safetensors;
     _ = @import("gguf_test.zig");
+    _ = @import("qa_test.zig");
 }

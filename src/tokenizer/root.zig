@@ -326,6 +326,7 @@ pub const Tokenizer = struct {
         try bpe_to_id.ensureTotalCapacity(a, @intCast(tokens.len));
 
         var specials_list: std.ArrayList(SpecialToken) = .empty;
+        errdefer specials_list.deinit(a);
         var im_start_id: ?u32 = null;
         var im_end_id: ?u32 = null;
         var think_start_id: ?u32 = null;
@@ -546,6 +547,7 @@ pub const Tokenizer = struct {
         }
 
         var specials_list: std.ArrayList(SpecialToken) = .empty;
+        errdefer specials_list.deinit(a);
         var im_start_id: ?u32 = null;
         var im_end_id: ?u32 = null;
         var think_start_id: ?u32 = null;
@@ -1367,6 +1369,7 @@ fn decodeUtf8Codepoint(slice: []const u8) ?u21 {
 
 fn decodeGpt2Bytes(a: Allocator, encoded: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
     var view = std.unicode.Utf8View.initUnchecked(encoded);
     var iter = view.iterator();
     while (iter.nextCodepointSlice()) |cp_slice| {
@@ -1862,4 +1865,85 @@ test "fromHfDir matches ComfyUI Qwen2.5 tokenizer bit-for-bit when present" {
         19057,  304,    3550, 11,     64665, 17716, 151645, 198,   151644, 77091, 198,
     };
     try std.testing.expectEqualSlices(u32, &expected, ids);
+}
+
+fn buildTinyQaTokenizer(gpa: Allocator) Allocator.Error!Tokenizer {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const extra_toks = [_][]const u8{ "aa", "aaaa", "ab", "abab" };
+    const vocab = try a.alloc([]const u8, 256 + extra_toks.len);
+    var bpe_to_id: std.StringHashMapUnmanaged(u32) = .{};
+    errdefer bpe_to_id.deinit(a);
+    try bpe_to_id.ensureTotalCapacity(a, @intCast(vocab.len));
+    for (0..256) |b| {
+        const raw = try a.alloc(u8, 1);
+        raw[0] = @intCast(b);
+        vocab[b] = raw;
+        const enc = try a.dupe(u8, byte_table.utf8[b][0..byte_table.len[b]]);
+        bpe_to_id.putAssumeCapacity(enc, @intCast(b));
+    }
+    for (extra_toks, 0..) |t, i| {
+        const id: u32 = @intCast(256 + i);
+        vocab[id] = t;
+        bpe_to_id.putAssumeCapacity(t, id);
+    }
+    var merge_table: std.AutoHashMapUnmanaged(u64, MergeVal) = .{};
+    errdefer merge_table.deinit(a);
+    try merge_table.put(a, pairKey('a', 'a'), .{ .rank = 0, .merged_id = 256 });
+    try merge_table.put(a, pairKey(256, 256), .{ .rank = 1, .merged_id = 257 });
+    try merge_table.put(a, pairKey('a', 'b'), .{ .rank = 2, .merged_id = 258 });
+    try merge_table.put(a, pairKey(258, 258), .{ .rank = 3, .merged_id = 259 });
+
+    return .{
+        .arena = arena,
+        .vocab = vocab,
+        .bpe_to_id = bpe_to_id,
+        .byte_token_id = buildByteTokenIds(&bpe_to_id),
+        .merge_table = merge_table,
+        .specials = &.{},
+        .eos_id = 0,
+        .pad_id = 0,
+        .bos_id = null,
+        .add_bos = false,
+        .im_start_id = null,
+        .im_end_id = null,
+        .think_start_id = null,
+        .think_end_id = null,
+        .endoftext_id = null,
+        .max_token_bytes = 4,
+    };
+}
+
+fn fuzzTokenizerRoundtrip(tok: *const Tokenizer, smith: *std.testing.Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    const ids = try tok.encode(std.testing.allocator, input, false);
+    defer std.testing.allocator.free(ids);
+    const decoded = try tok.decode(std.testing.allocator, ids);
+    defer std.testing.allocator.free(decoded);
+    try std.testing.expectEqualSlices(u8, input, decoded);
+}
+
+test "fuzz tokenizer byte-BPE encode/decode roundtrip" {
+    var tok = try buildTinyQaTokenizer(std.testing.allocator);
+    defer tok.deinit();
+    try std.testing.fuzz(&tok, fuzzTokenizerRoundtrip, .{
+        .corpus = &.{ "", "aaaaa", "ababab", "hello \x00\xff world \xf0\x9f\x9a\x80", "<|im_start|>test" },
+    });
+}
+
+fn checkTokenizerEncodeOom(gpa: Allocator, tok: *const Tokenizer) Error!void {
+    const ids = try tok.encode(gpa, "aaaaababa hello world 12345", false);
+    defer gpa.free(ids);
+    const decoded = try tok.decode(gpa, ids);
+    defer gpa.free(decoded);
+}
+
+test "tokenizer encode/decode handles every OOM without leaking" {
+    var tok = try buildTinyQaTokenizer(std.testing.allocator);
+    defer tok.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkTokenizerEncodeOom, .{&tok});
 }

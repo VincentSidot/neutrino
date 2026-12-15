@@ -531,6 +531,7 @@ const Parser = struct {
         // Smallest key/value: 8-byte length, 1-byte key, 4-byte type, 1 byte.
         try self.checkFits(kv_count, 14);
         var metadata: std.array_hash_map.String(Value) = .empty;
+        errdefer metadata.deinit(self.arena);
         try metadata.ensureTotalCapacity(self.arena, @intCast(kv_count));
         for (0..@intCast(kv_count)) |_| {
             const key_pos = self.pos;

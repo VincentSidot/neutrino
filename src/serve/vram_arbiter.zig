@@ -360,6 +360,7 @@ pub const VramArbiter = struct {
     /// Returns a production `MemInfoHook` backed by `cuda.memInfo()`.
     pub fn defaultCudaMemInfoHook() MemInfoHook {
         const adapter = struct {
+            // zlinter-disable-next-line no_host_global_vars - Stateless non-null ctx sentinel for C-style MemInfoHook vtable
             var sentinel: u8 = 0;
             fn query(_: *anyopaque) ?CardMemSample {
                 const mi = cuda.memInfo() catch return null;

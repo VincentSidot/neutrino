@@ -37,6 +37,7 @@ const Fixture = struct {
         errdefer release(context.destroy());
         const baseline = try cuda.memInfo();
         if (baseline.used() + planned_bytes > vram_limit) {
+            // zlinter-disable-next-line no_debug_print - GPU smoke test harness diagnostic
             std.debug.print("VRAM guard: {d} MiB used + {d} MiB planned > {d} MiB\n", .{
                 baseline.used() / mib, planned_bytes / mib, vram_limit / mib,
             });
@@ -80,6 +81,7 @@ fn expectSameBits(expected: []const f32, actual: []const f32) error{TestUnexpect
     if (expected.len != actual.len) return error.TestUnexpectedResult;
     for (expected, actual, 0..) |e, a, i| {
         if (@as(u32, @bitCast(e)) != @as(u32, @bitCast(a))) {
+            // zlinter-disable-next-line no_debug_print - GPU smoke test harness diagnostic
             std.debug.print("mismatch at {d}: expected {e} got {e}\n", .{ i, e, a });
             return error.TestUnexpectedResult;
         }

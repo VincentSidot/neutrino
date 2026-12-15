@@ -33,6 +33,14 @@ if ! "$ZIG" build test; then
     exit 1
 fi
 
+if command -v python3 >/dev/null 2>&1 && [ -f tools/py_lint.py ]; then
+    echo "pre-commit: tools/py_lint.py (blocking)"
+    if ! python3 tools/py_lint.py >/dev/null; then
+        echo "pre-commit: Python lint check failed -- commit aborted (bypass: git commit --no-verify)" >&2
+        exit 1
+    fi
+fi
+
 if command -v python3 >/dev/null 2>&1 && [ -f tools/doc_drift.py ]; then
     python3 tools/doc_drift.py --staged || true
 fi

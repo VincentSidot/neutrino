@@ -51,6 +51,7 @@ fn key(arena: std.mem.Allocator, tensor: dump.Tensor, occurrence: u32) std.mem.A
 /// tensors of the same position and name seen so far.
 fn keys(arena: std.mem.Allocator, tensors_list: []const dump.Tensor) std.mem.Allocator.Error![]const []const u8 {
     var seen: std.StringHashMapUnmanaged(u32) = .empty;
+    errdefer seen.deinit(arena);
     const out = try arena.alloc([]const u8, tensors_list.len);
     for (tensors_list, out) |tensor, *slot| {
         const entry = try seen.getOrPut(arena, try key(arena, tensor, std.math.maxInt(u32)));
@@ -69,13 +70,18 @@ pub fn tensors(arena: std.mem.Allocator, reference: *const dump.Dump, other: *co
     const other_keys = try keys(arena, other_list);
 
     var by_key: std.StringHashMapUnmanaged(u32) = .empty;
+    errdefer by_key.deinit(arena);
     for (other_keys, 0..) |other_key, index| try by_key.put(arena, other_key, @intCast(index));
 
     var taps: std.ArrayList(Tap) = .empty;
+    errdefer taps.deinit(arena);
     var tap_index: std.StringHashMapUnmanaged(u32) = .empty;
+    errdefer tap_index.deinit(arena);
     var matched: u32 = 0;
     var scratch_ref: std.ArrayList(f32) = .empty;
+    errdefer scratch_ref.deinit(arena);
     var scratch_other: std.ArrayList(f32) = .empty;
+    errdefer scratch_other.deinit(arena);
 
     for (ref_list, ref_keys) |ref_tensor, ref_key| {
         const other_tensor = other_list[by_key.get(ref_key) orelse continue];

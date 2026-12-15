@@ -787,6 +787,7 @@ pub fn loadFromArgs(
 
 /// Prints the `neutrino-serve` CLI usage help to stderr.
 pub fn printUsage() void {
+    // zlinter-disable-next-line no_debug_print - CLI usage output
     std.debug.print(
         \\usage: neutrino-serve [options]
         \\  --config <path>             Load options from a .zon or .json config file (CLI flags override)

@@ -729,8 +729,11 @@ pub fn Engine(comptime Model: type) type {
                     const row = words[offset * slots ..][0..slots];
                     if (row[0] == 0 and row[4] == 0) continue;
                     const kernel = Model.kernel_info[first + offset];
+                    // zlinter-disable-next-line no_debug_print - -Dclock=true cycle table for tools/clock_table.py
                     std.debug.print("clock {s} {s} [{s}]", .{ kernel.name, kernel.phase, stages[first + offset] });
+                    // zlinter-disable-next-line no_debug_print - -Dclock=true cycle table for tools/clock_table.py
                     for (row) |word| std.debug.print(" {d}", .{word});
+                    // zlinter-disable-next-line no_debug_print - -Dclock=true cycle table for tools/clock_table.py
                     std.debug.print("\n", .{});
                 }
             }

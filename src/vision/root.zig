@@ -24,4 +24,5 @@ pub const VramBorrowHook = encoder.VramBorrowHook;
 test {
     _ = image;
     _ = encoder;
+    _ = @import("qa_test.zig");
 }

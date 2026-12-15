@@ -9,8 +9,8 @@ with the codebase:
    `docs/ai-onboarding.md`, and `docs/onboarding/03-custom-builds.md`.
 3. Every closed ticket in `.tickets/closed/` whose latest `-> CLOSED` log date
    is newer than `docs/STATE.md`'s `Last update:` date is flagged.
-4. Zig version pinned in `.zvm` matches `README.md`, `AGENTS.md`,
-   `docs/ai-onboarding.md`, and `docs/onboarding/01-setup-from-scratch.md`.
+4. Zig version in `build.zig.zon` (`minimum_zig_version`) matches `README.md`,
+   `AGENTS.md`, `docs/ai-onboarding.md`, and `docs/onboarding/01-setup-from-scratch.md`.
 5. Every user-facing `-D` build option in `build.zig` and `build/harnesses.zig`
    is documented in `docs/onboarding/03-custom-builds.md`.
 6. Every field of `FileConfig` in `src/serve/config.zig` appears in
@@ -68,6 +68,7 @@ FRONTMATTER_TITLE_RE = re.compile(r"^title:\s*(.+)$", re.MULTILINE)
 BUILD_OPT_RE = re.compile(r'b\.option\([^,]+,\s*"([a-z0-9-]+)"')
 FILE_CONFIG_BLOCK_RE = re.compile(r"pub const FileConfig = struct \{(.*?)\n\};", re.DOTALL)
 FIELD_NAME_RE = re.compile(r"^\s*([a-z][a-z0-9_]*)\s*:", re.MULTILINE)
+MIN_ZIG_VER_RE = re.compile(r'\.minimum_zig_version\s*=\s*"([^"]+)"')
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
 
@@ -148,17 +149,18 @@ def check_closed_tickets(root: str, state_date: Optional[date]) -> list[str]:
     return warns
 
 
-def check_zvm_version(root: str, docs: dict[str, str]) -> list[str]:
-    zvm_path = os.path.join(root, ".zvm")
-    if not os.path.isfile(zvm_path):
+def check_zig_version(root: str, docs: dict[str, str]) -> list[str]:
+    zon_path = os.path.join(root, "build.zig.zon")
+    if not os.path.isfile(zon_path):
         return []
-    zvm_ver = read_text(zvm_path).strip()
-    if not zvm_ver:
+    m = MIN_ZIG_VER_RE.search(read_text(zon_path))
+    if not m:
         return []
+    zig_ver = m.group(1).strip()
     warns: list[str] = []
     for doc_rel in (README_PATH, AGENTS_PATH, AI_ONBOARDING_PATH, ONBOARDING_SETUP_PATH):
-        if zvm_ver not in docs.get(doc_rel, ""):
-            warns.append(f"Zig version '{zvm_ver}' from .zvm is not mentioned in {doc_rel}")
+        if zig_ver not in docs.get(doc_rel, ""):
+            warns.append(f"Zig version '{zig_ver}' from build.zig.zon is not mentioned in {doc_rel}")
     return warns
 
 
@@ -354,7 +356,7 @@ def main(argv: list[str]) -> int:
     warns: list[str] = []
     warns.extend(check_profiles(root, docs))
     warns.extend(check_closed_tickets(root, state_date))
-    warns.extend(check_zvm_version(root, docs))
+    warns.extend(check_zig_version(root, docs))
     warns.extend(check_build_options(root, docs[ONBOARDING_BUILDS_PATH]))
     warns.extend(check_serve_config_example(root))
     warns.extend(check_src_subsystems(root, docs[ONBOARDING_DEV_PATH]))

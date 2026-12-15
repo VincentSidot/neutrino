@@ -11,24 +11,23 @@ This guide takes you from a clean Linux machine to a running `neutrino-serve` in
 | **OS** | Linux `x86_64` |
 | **GPU** | NVIDIA RTX 3090 (`sm_86`, 24 GiB VRAM) — kernels are explicitly targeted to `sm_86` |
 | **NVIDIA Driver** | Working `libcuda.so` (`nvidia-smi` succeeds) |
-| **Zig** | **`0.17.1`** exact (required by `build.zig.zon`, pinned in `.zvm`) |
+| **Zig** | **`0.17.1`** exact (required by `build.zig.zon`) |
 | **CUDA `ptxas`** | Recommended (e.g. CUDA toolkit `/opt/cuda/bin/ptxas`). Without it, pass `-Dcubin=false` to let the driver JIT-compile PTX on first load |
 | **Python 3** | Needed only for helper scripts (`tools/check.py`, `tools/qa.py`, `tools/bench.py`) |
 
 ---
 
-## 2. Install Zig `0.17.1` (and Avoid the `zvm` Trap)
+## 2. Install Zig `0.17.1`
 
-`neutrino` pins Zig `0.17.1` in `.zvm`. If you use `zvm`:
+Install **Zig `0.17.1`** from [ziglang.org/download](https://ziglang.org/download/) (or your preferred Zig version manager) and make sure it is on your `PATH`:
 
 ```sh
-zvm i 0.17.1
 cd /path/to/neutrino
 zig version
 # Expected: 0.17.1
 ```
 
-> **Important (`zvm` directory trap):** `zvm` reads `.zvm` from your **current working directory**. If you run `zig` from `/tmp` or a scratch directory outside the repo, `zvm` may silently select an older Zig (such as `0.16.0`), which fails to compile NVPTX kernels with `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition`. Always run `zig` from the repository root and check `zig version` first if you see a strange compiler error.
+> **Important:** Zig `0.16.x` cannot compile `neutrino`'s NVPTX kernels (it fails with `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition`). If you see that error, check `zig version` first and ensure `0.17.1` is active.
 
 ---
 

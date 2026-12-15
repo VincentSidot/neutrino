@@ -162,7 +162,7 @@ Pass `-Dmodel=<gguf> -Dref=<ref_dir>` when overriding default paths:
 
 | Symptom | Cause & Fix |
 |---|---|
-| `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition` | Wrong Zig version (likely `0.16.0`). Run `zig version` from the repo root; `.zvm` requires `0.17.1`. |
+| `LLVM ERROR: NVPTX aliasee must be a non-kernel function definition` | Wrong Zig version (likely `0.16.0`). Check `zig version`; `build.zig.zon` requires `0.17.1`. |
 | `OutOfMemory` / CUDA OOM at startup | Another process (e.g. `llamacpp@router.service`) is holding VRAM. Check `nvidia-smi`, unload external models, or switch to `-Dprofile=low-vram-elastic` / lower `.vram_ceiling`. |
 | `InvalidConfig` on `--config` | Unknown field name or syntax error in `.zon`/`.json`. Compare against `configs/serve.example.zon`. |
 | `/v1/audio/transcriptions` or `/v1/audio/speech` returns unavailable | Binary was built without `-Denable-stt=true` / `-Denable-tts=true` (use `-Dprofile=voice-1m`), or model paths are unset in config. |

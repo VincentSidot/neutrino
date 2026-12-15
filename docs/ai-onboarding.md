@@ -16,7 +16,7 @@
     ```sh
     curl -X POST http://127.0.0.1:8080/models/unload -d '{"model":"<id>"}'
     ```
-- **Zig version & `zvm` trap (CRITICAL):** `.zvm` pins Zig `0.17.1` **per working directory**. Always execute `zig` from the repo root (`/path/to/neutrino`) and verify `zig version` is `0.17.1`. Running `zig` from `/tmp` or a scratch folder may fall back to `0.16.0` and fail on NVPTX kernels (`LLVM ERROR: NVPTX aliasee must be a non-kernel function definition`).
+- **Zig version (CRITICAL):** `build.zig.zon` requires **Zig `0.17.1`** (`zig version` must print `0.17.1`). Older versions such as `0.16.0` fail on NVPTX kernels (`LLVM ERROR: NVPTX aliasee must be a non-kernel function definition`). Always run `zig` from the repo root.
 - **Companion harness:** `../tau` is the pure-Zig agent daemon/CLI/voice frontend designed for `neutrino-serve` (see [../tau/docs/ai-onboarding.md](../../tau/docs/ai-onboarding.md)).
 
 ---

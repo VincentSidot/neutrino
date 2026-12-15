@@ -9,7 +9,7 @@ This documentation is split into two independent tracks so you only read what yo
 Follow these four guides in order to go from a fresh checkout to a running, tested server compiled for your exact workload:
 
 1. **[01 — Setup From Scratch](01-setup-from-scratch.md)**
-   Install prerequisites (Zig `0.17.1` via `zvm`, NVIDIA driver, `ptxas`), check VRAM safety, obtain model weights, write a `.zon` config, and run your first build.
+   Install prerequisites (Zig `0.17.1`, NVIDIA driver, `ptxas`), check VRAM safety, obtain model weights, write a `.zon` config, and run your first build.
 2. **[02 — Core Concepts](02-concepts.md)**
    Understand how `neutrino` works under the hood: pure-Zig NVPTX, `comptime` model-as-data, Qwen4's hybrid architecture, SealKV & 2-tier/3-tier KV caching, Elastic MoE VRAM, and `VramArbiter` (`0 MiB` at rest for multimodal engines).
 3. **[03 — Custom Builds (Compile Exactly What You Want)](03-custom-builds.md)**

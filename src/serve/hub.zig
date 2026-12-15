@@ -689,7 +689,9 @@ pub const MultiClientHub = struct {
 
         var ema_decode_tps: f64 = 0.0;
         var ema_prefill_tps: f64 = 0.0;
+        var last_decode_ms: i64 = 0;
         var last_prefill_ms: i64 = 0;
+        const tps_hold_ms: i64 = 10_000;
         var idle_steps: u32 = 0;
 
         while (!self.stopping.load(.acquire)) {
@@ -717,7 +719,8 @@ pub const MultiClientHub = struct {
             // 1a. Run proactive Auto-Guard VRAM check if signaled by the watchdog thread.
             if (self.auto_vram_tick_pending.swap(false, .acq_rel)) {
                 const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
-                if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > 3_000) ema_prefill_tps = 0.0;
+                if (ema_decode_tps > 0.0 and now_ms - last_decode_ms > tps_hold_ms) ema_decode_tps = 0.0;
+                if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > tps_hold_ms) ema_prefill_tps = 0.0;
                 self.handleAutoVramTick(ema_decode_tps, ema_prefill_tps);
             }
 
@@ -881,10 +884,10 @@ pub const MultiClientHub = struct {
             }
 
             if (!self.sched.hasPending()) {
-                ema_decode_tps = 0.0;
                 const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
-                if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > 3_000) ema_prefill_tps = 0.0;
-                self.updateTelemetry(0, 0.0, ema_prefill_tps);
+                if (ema_decode_tps > 0.0 and now_ms - last_decode_ms > tps_hold_ms) ema_decode_tps = 0.0;
+                if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > tps_hold_ms) ema_prefill_tps = 0.0;
+                self.updateTelemetry(0, ema_decode_tps, ema_prefill_tps);
                 continue;
             }
 
@@ -914,16 +917,17 @@ pub const MultiClientHub = struct {
                 const inst_pre = @as(f64, @floatFromInt(summary.prefilled_tokens)) / step_s;
                 ema_prefill_tps = if (ema_prefill_tps == 0.0) inst_pre else (0.65 * ema_prefill_tps + 0.35 * inst_pre);
                 last_prefill_ms = now_ms;
-            } else if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > 3_000) {
+            } else if (ema_prefill_tps > 0.0 and now_ms - last_prefill_ms > tps_hold_ms) {
                 ema_prefill_tps = 0.0;
             }
             if (summary.decoded_tokens > 0) {
                 const inst_tps = @as(f64, @floatFromInt(summary.decoded_tokens)) / step_s;
-                ema_decode_tps = if (ema_decode_tps == 0.0) inst_tps else (0.75 * ema_decode_tps + 0.25 * inst_tps);
+                ema_decode_tps = if (ema_decode_tps == 0.0 or idle_steps > 0) inst_tps else (0.75 * ema_decode_tps + 0.25 * inst_tps);
+                last_decode_ms = now_ms;
                 idle_steps = 0;
             } else {
                 idle_steps += 1;
-                if (idle_steps > 4) ema_decode_tps = 0.0;
+                if (ema_decode_tps > 0.0 and now_ms - last_decode_ms > tps_hold_ms) ema_decode_tps = 0.0;
             }
 
             // 4. Signal any finished/cancelled channels and reap their scheduler entries.

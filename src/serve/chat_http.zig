@@ -35,16 +35,18 @@ pub fn handleChatCompletions(
     var hdr_tool_mode_buf: [16]u8 = undefined;
     const hdr_tool_mode = transport.copyRequestHeader(req, "x-neutrino-tool-mode", &hdr_tool_mode_buf);
 
-    const body = (try transport.readBodyOr413(gpa, req, false)) orelse return;
-    defer gpa.free(body);
+    var req_arena = std.heap.ArenaAllocator.init(gpa);
+    defer req_arena.deinit();
+    const ra = req_arena.allocator();
 
-    const parsed = std.json.parseFromSlice(openai.ChatRequest, gpa, body, .{
+    const body = (try transport.readBodyOr413(ra, req, false)) orelse return;
+
+    const parsed = std.json.parseFromSlice(openai.ChatRequest, ra, body, .{
         .ignore_unknown_fields = true,
     }) catch {
         try transport.respondError(req, .bad_request, "invalid JSON payload");
         return;
     };
-    defer parsed.deinit();
     const payload = parsed.value;
 
     if (payload.messages.len == 0) {
@@ -52,6 +54,8 @@ pub fn handleChatCompletions(
         return;
     }
 
+    // Raw decoded RGB pixel buffers stay on `gpa` because `MultiClientHub.generate`
+    // transfers ownership of `img.pixels` to the GPU scheduler thread.
     var raw_images: std.ArrayList(vision.RgbImage) = .empty;
     defer {
         for (raw_images.items) |*img| {
@@ -76,9 +80,8 @@ pub fn handleChatCompletions(
 
     const has_tools = openai.toolsEnabled(payload);
     var tools_block: ?[]u8 = null;
-    defer if (tools_block) |tb| gpa.free(tb);
     if (has_tools) {
-        tools_block = try tool_call.formatToolsSection(gpa, payload.tools.?);
+        tools_block = try tool_call.formatToolsSection(ra, payload.tools.?);
     }
 
     // Early byte-length context check before BPE tokenization (#52).
@@ -90,7 +93,7 @@ pub fn handleChatCompletions(
     }
 
     const effort = openai.resolveReasoningEffort(payload, config.default_reasoning_effort);
-    const prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
+    const prompt_ids = backend.tok().encodeChat(ra, built.msgs, .{
         .reasoning_effort = effort,
         .add_generation_prompt = true,
         .tools_block = tools_block,
@@ -103,7 +106,6 @@ pub fn handleChatCompletions(
         try transport.respondError(req, .bad_request, msg);
         return;
     };
-    defer gpa.free(prompt_ids);
     if (prompt_ids.len >= backend.maxContext()) {
         try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
         return;
@@ -154,8 +156,11 @@ pub fn handleChatCompletions(
                 .extra_headers = &transport.sse_headers,
             },
         });
+        // Stack-backed fallback allocator keeps per-token SSE chunk formatting 0-alloc (#77).
+        var sse_sfa = transport.StackFallback(2048).init(gpa);
+        const sse_alloc = sse_sfa.allocator();
         var sse_ctx: SseChatContext = .{
-            .gpa = gpa,
+            .gpa = sse_alloc,
             .bw = &bw,
             .model = backend.modelName(),
             .req_id = req_id,
@@ -163,7 +168,7 @@ pub fn handleChatCompletions(
             .scratch = .empty,
             .tool_parser = tool_call.StreamParser.initWithTools(gpa, has_tools, payload.tools),
         };
-        defer sse_ctx.scratch.deinit(gpa);
+        defer sse_ctx.scratch.deinit(sse_alloc);
         defer sse_ctx.tool_parser.deinit();
 
         sse_ctx.writeRoleHeader() catch return;
@@ -277,16 +282,18 @@ pub fn handleCompletions(
     const hdr_ns = transport.copyRequestHeader(req, "x-neutrino-namespace", &hdr_ns_buf) orelse
         transport.copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
 
-    const body = (try transport.readBodyOr413(gpa, req, false)) orelse return;
-    defer gpa.free(body);
+    var req_arena = std.heap.ArenaAllocator.init(gpa);
+    defer req_arena.deinit();
+    const ra = req_arena.allocator();
 
-    const parsed = std.json.parseFromSlice(openai.CompletionRequest, gpa, body, .{
+    const body = (try transport.readBodyOr413(ra, req, false)) orelse return;
+
+    const parsed = std.json.parseFromSlice(openai.CompletionRequest, ra, body, .{
         .ignore_unknown_fields = true,
     }) catch {
         try transport.respondError(req, .bad_request, "invalid JSON payload");
         return;
     };
-    defer parsed.deinit();
     const payload = parsed.value;
 
     if (backend.tok().exceedsMaxContextBytes(payload.prompt.len, backend.maxContext())) {
@@ -294,11 +301,10 @@ pub fn handleCompletions(
         return;
     }
 
-    const prompt_ids = backend.tok().encode(gpa, payload.prompt, true) catch {
+    const prompt_ids = backend.tok().encode(ra, payload.prompt, true) catch {
         try transport.respondError(req, .bad_request, "failed to tokenize prompt");
         return;
     };
-    defer gpa.free(prompt_ids);
     if (prompt_ids.len == 0) {
         try transport.respondError(req, .bad_request, "prompt must not be empty");
         return;
@@ -345,15 +351,17 @@ pub fn handleCompletions(
                 .extra_headers = &transport.sse_headers,
             },
         });
+        var sse_sfa = transport.StackFallback(2048).init(gpa);
+        const sse_alloc = sse_sfa.allocator();
         var sse_ctx: SseCompletionContext = .{
-            .gpa = gpa,
+            .gpa = sse_alloc,
             .bw = &bw,
             .model = backend.modelName(),
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
         };
-        defer sse_ctx.scratch.deinit(gpa);
+        defer sse_ctx.scratch.deinit(sse_alloc);
 
         const stats = backend.generate(prompt_ids, gen_opts, .{
             .ctx = &sse_ctx,

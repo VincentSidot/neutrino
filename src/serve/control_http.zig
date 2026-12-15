@@ -84,12 +84,14 @@ pub fn handleHealth(
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     const active_model = backend.modelName();
     const t = backend.telemetry();
+    var sfa = transport.StackFallback(2048).init(gpa);
+    const a = sfa.allocator();
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try out.appendSlice(gpa, "{\"status\":\"ok\",\"model\":");
-    try openai.appendJsonString(gpa, &out, active_model);
+    defer out.deinit(a);
+    try out.appendSlice(a, "{\"status\":\"ok\",\"model\":");
+    try openai.appendJsonString(a, &out, active_model);
     try out.print(
-        gpa,
+        a,
         ",\"max_ctx\":{d},\"prefill_rows\":{d}," ++
             "\"vram_used_mib\":{d},\"vram_total_mib\":{d}," ++
             "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
@@ -139,12 +141,14 @@ pub fn handleModels(
     const active_model = backend.modelName();
     const has_vis = backend.hasVision();
     const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
+    var sfa = transport.StackFallback(1024).init(gpa);
+    const a = sfa.allocator();
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try out.appendSlice(gpa, "{\"object\":\"list\",\"data\":[{\"id\":");
-    try openai.appendJsonString(gpa, &out, active_model);
+    defer out.deinit(a);
+    try out.appendSlice(a, "{\"object\":\"list\",\"data\":[{\"id\":");
+    try openai.appendJsonString(a, &out, active_model);
     try out.print(
-        gpa,
+        a,
         ",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}}}}]}}\n",
         .{ backend.maxContext(), input_json, has_vis },
     );

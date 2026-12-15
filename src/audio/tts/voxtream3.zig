@@ -441,6 +441,8 @@ pub const Voxtream3Tts = struct {
     gpu_prefix_v: ?DevicePtr = null,
     gpu_phone_prefix_k: ?DevicePtr = null,
     gpu_phone_prefix_v: ?DevicePtr = null,
+    /// Reusable phoneme-alignment repeat counter cleared per synthesis call (`#77`).
+    state_counter: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 
     /// Opens VoXtream3 + Mimi checkpoints and loads `kernel_image` (**0 MiB weight VRAM**).
     pub fn open(
@@ -552,6 +554,7 @@ pub const Voxtream3Tts = struct {
             entry.value_ptr.deinit(self.gpa);
         }
         self.voices.deinit(self.gpa);
+        self.state_counter.deinit(self.gpa);
         if (self.voices_dir) |d| self.gpa.free(d);
         self.gpa.free(self.default_voice);
         self.module.unload() catch |err| std.log.warn("voxtream3 module unload failed: {t}", .{err});
@@ -950,8 +953,8 @@ pub const Voxtream3Tts = struct {
         }
         try self.mimi.resetStreaming();
 
-        var state_counter: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-        defer state_counter.deinit(gpa);
+        const state_counter = &self.state_counter;
+        state_counter.clearRetainingCapacity();
 
         var last_h_host: [2 * d_model]f32 = undefined;
         var c0_logits_host: [2 * sem_head_rows]f32 = undefined;
@@ -1157,7 +1160,7 @@ pub const Voxtream3Tts = struct {
                     phone_idx_pair = .{ idx0, idx1 };
                 }
                 phone_emb_max_idx = phone_idx_pair[1];
-                const gop = try state_counter.getOrPut(gpa, key);
+                const gop = try state_counter.getOrPut(self.gpa, key);
                 gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
             }
             if (eos_reached) break;
@@ -1472,8 +1475,8 @@ pub const Voxtream3Tts = struct {
 
         var opening_buf: std.ArrayList([mimi_mod.frame_samples]f32) = .empty;
         defer opening_buf.deinit(gpa);
-        var state_counter: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-        defer state_counter.deinit(gpa);
+        const state_counter = &self.state_counter;
+        state_counter.clearRetainingCapacity();
 
         var last_h_host: [2 * d_model]f32 = undefined;
         var c0_logits_host: [2 * sem_head_rows]f32 = undefined;
@@ -1733,7 +1736,7 @@ pub const Voxtream3Tts = struct {
                         phone_idx_pair = .{ idx0, idx1 };
                     }
                     phone_emb_max_idx = phone_idx_pair[1];
-                    const gop = try state_counter.getOrPut(gpa, key);
+                    const gop = try state_counter.getOrPut(self.gpa, key);
                     gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
                 }
                 if (eos_reached) break;

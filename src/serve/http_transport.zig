@@ -245,18 +245,91 @@ pub fn respondControlError(
     try respondErrorWithHeaders(req, status, message, &control_json_headers);
 }
 
+/// Fixed-size stack buffer backed by a fallback `Allocator` (`#77`).
+/// Serves small per-request / per-SSE-token formatting buffers directly from the
+/// stack (`0` heap allocations in steady state) and spills cleanly to `fallback`
+/// if an oversized payload exceeds `size` bytes.
+pub fn StackFallback(comptime size: usize) type {
+    return struct {
+        const Self = @This();
+
+        buf: [size]u8 = undefined,
+        fba: std.heap.FixedBufferAllocator = undefined,
+        fallback: Allocator,
+
+        /// Initializes the stack-first allocator with `fallback`.
+        pub fn init(fallback: Allocator) Self {
+            return .{ .fallback = fallback };
+        }
+
+        /// Returns an `Allocator` backed by the stack buffer first, then `fallback`.
+        pub fn allocator(self: *Self) Allocator {
+            self.fba = std.heap.FixedBufferAllocator.init(&self.buf);
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn inStack(self: *const Self, ptr: [*]u8) bool {
+            const addr = @intFromPtr(ptr);
+            const lo = @intFromPtr(&self.buf);
+            return addr >= lo and addr < lo + size;
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.fba.allocator().rawAlloc(len, alignment, ret_addr) orelse
+                self.fallback.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.inStack(memory.ptr)) {
+                return self.fba.allocator().rawResize(memory, alignment, new_len, ret_addr);
+            }
+            return self.fallback.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.inStack(memory.ptr)) {
+                return self.fba.allocator().rawRemap(memory, alignment, new_len, ret_addr);
+            }
+            return self.fallback.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.inStack(memory.ptr)) {
+                self.fba.allocator().rawFree(memory, alignment, ret_addr);
+            } else {
+                self.fallback.rawFree(memory, alignment, ret_addr);
+            }
+        }
+    };
+}
+
 /// Sends a JSON error object with proper RFC 8259 string escaping for arbitrary `message` text.
+/// Formats on a 1 KiB stack buffer first (`0` heap allocs for typical errors, `#77`).
 pub fn respondJsonError(
     gpa: Allocator,
     req: *std.http.Server.Request,
     status: std.http.Status,
     message: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var sfa = StackFallback(1024).init(gpa);
+    const a = sfa.allocator();
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try out.appendSlice(gpa, "{\"error\":{\"message\":");
-    try openai.appendJsonString(gpa, &out, message);
-    try out.appendSlice(gpa, ",\"type\":\"invalid_request_error\"}}\n");
+    defer out.deinit(a);
+    try out.appendSlice(a, "{\"error\":{\"message\":");
+    try openai.appendJsonString(a, &out, message);
+    try out.appendSlice(a, ",\"type\":\"invalid_request_error\"}}\n");
     try req.respond(out.items, .{ .status = status, .extra_headers = &json_headers });
 }
 
@@ -314,4 +387,20 @@ test "security validators block DNS rebinding, cross-origin control, non-JSON PO
     try std.testing.expect(isControlPath("/v1/vram/policy"));
     try std.testing.expect(isControlPath("/v1/vram/workflows"));
     try std.testing.expect(!isControlPath("/v1/chat/completions"));
+}
+
+test "StackFallback serves small buffers with zero heap allocations and spills cleanly (#77)" {
+    var sfa = StackFallback(256).init(std.testing.allocator);
+    const a = sfa.allocator();
+
+    // Small formatting fits in the 256 B stack buffer (0 fallback allocs).
+    var small: std.ArrayList(u8) = .empty;
+    defer small.deinit(a);
+    try small.appendSlice(a, "{\"status\":\"ok\"}");
+    try std.testing.expect(sfa.inStack(small.items.ptr));
+
+    // Oversized allocation spills to fallback allocator and frees cleanly without leaks.
+    const big = try a.alloc(u8, 1024);
+    defer a.free(big);
+    try std.testing.expect(!sfa.inStack(big.ptr));
 }

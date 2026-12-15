@@ -350,6 +350,8 @@ pub const JevEngine = struct {
     keep_warm_in_vram: bool = true,
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
     residency_hook: ?ResidencyHook = null,
+    /// Reusable per-call scratch arena reset via `.reset(.retain_capacity)` under `mu` (`#77`).
+    call_arena: std.heap.ArenaAllocator,
     mu: std.Io.Mutex = .init,
 
     /// Parse GGUF header, load embedded Whisper mel filterbank + 248k tokenizer, load CUBIN (`0 MiB` weight VRAM).
@@ -384,6 +386,7 @@ pub const JevEngine = struct {
             .fns = fns,
             .cuda_ctx = cuda_ctx,
             .weights_bytes = gguf.layout.total_bytes,
+            .call_arena = std.heap.ArenaAllocator.init(gpa),
         };
     }
 
@@ -396,6 +399,7 @@ pub const JevEngine = struct {
         self.fns.unload();
         self.tok.deinit();
         self.gguf.deinit(self.gpa);
+        self.call_arena.deinit();
         self.* = undefined;
     }
 
@@ -462,25 +466,21 @@ pub const JevEngine = struct {
         const t_total0 = std.Io.Timestamp.now(self.io, .awake);
 
         // 1. Optional resample to 16 kHz and pad tiny inputs to >= 320 samples (matching WhisperFrontend).
-        var resampled: ?wav_mod.MonoAudio = null;
-        defer if (resampled) |*r| r.deinit(gpa);
+        _ = self.call_arena.reset(.retain_capacity);
+        const ca = self.call_arena.allocator();
+
         const pcm16: []const f32 = if (req.sample_rate != 16_000) blk: {
-            const r = try wav_mod.resampleLinear(gpa, req.pcm, req.sample_rate, 16_000);
-            resampled = r;
+            const r = try wav_mod.resampleLinear(ca, req.pcm, req.sample_rate, 16_000);
             break :blk r.samples;
         } else req.pcm;
 
         // Clamp to 60s window (keep last 60s for streaming/EOU safety).
         const max_samples: usize = max_mel_frames * mel_mod.hop_length;
         const pcm_raw = if (pcm16.len > max_samples) pcm16[pcm16.len - max_samples ..] else pcm16;
-        var padded_pcm: ?[]f32 = null;
-        defer if (padded_pcm) |b| gpa.free(b);
+        var pad_buf: [320]f32 = @splat(0.0);
         const pcm_win: []const f32 = if (pcm_raw.len < 320) blk: {
-            const b = try gpa.alloc(f32, 320);
-            @memset(b, 0.0);
-            @memcpy(b[0..pcm_raw.len], pcm_raw);
-            padded_pcm = b;
-            break :blk b;
+            @memcpy(pad_buf[0..pcm_raw.len], pcm_raw);
+            break :blk &pad_buf;
         } else pcm_raw;
 
         const n_samples: u32 = @intCast(pcm_win.len);
@@ -491,8 +491,7 @@ pub const JevEngine = struct {
         const n_audio_toks: u32 = (t2 + 3) / 4;
 
         // 2. Tokenize system prefix `<|im_start|>system ... <|audio_start|>` & suffix `<|audio_end|><decide>`.
-        var split = try self.buildPromptSplit(gpa, req);
-        defer split.deinit(gpa);
+        const split = try self.buildPromptSplit(ca, req);
         const pfx_len: u32 = @intCast(split.pfx_ids.len);
         const sfx_len: u32 = @intCast(split.sfx_ids.len);
         const n_tail: u32 = n_audio_toks + sfx_len;
@@ -543,8 +542,7 @@ pub const JevEngine = struct {
             } else blk: {
                 // Populate prefix cache entry on miss (`pfx_ids` only -> saves conv tails, GDN states, Full KV).
                 const s = try self.allocPrefixSlotLocked(split.pfx_ids, pfx_hash);
-                const pfx_embeds = try self.gguf.lookupEmbeddingsCpu(gpa, self.io, split.pfx_ids, 0, 0);
-                defer gpa.free(pfx_embeds);
+                const pfx_embeds = try self.gguf.lookupEmbeddingsCpu(ca, self.io, split.pfx_ids, 0, 0);
                 try cuda.memory.copyHtoD(x_dev, std.mem.sliceAsBytes(pfx_embeds));
                 try self.runTextBackboneLocked(w_dev, sc_dev, sc_layout, pfx_len, 0, null, s);
                 s.valid = true;
@@ -552,8 +550,7 @@ pub const JevEngine = struct {
             };
 
             // Fast suffix path: copy GPU `off_acoustic` + tiny 2-token CPU `sfx_ids` embedding (~4 KiB!).
-            const sfx_embeds = try self.gguf.lookupEmbeddingsCpu(gpa, self.io, split.sfx_ids, 0, 0);
-            defer gpa.free(sfx_embeds);
+            const sfx_embeds = try self.gguf.lookupEmbeddingsCpu(ca, self.io, split.sfx_ids, 0, 0);
             try cuda.memory.copyDtoDAsync(
                 x_dev,
                 sc_dev + sc_layout.off_acoustic,
@@ -567,14 +564,12 @@ pub const JevEngine = struct {
             try self.runTextBackboneLocked(w_dev, sc_dev, sc_layout, n_tail, pfx_len, slot, null);
             out_rows = n_tail;
         } else {
-            const full_ids = try gpa.alloc(u32, total_seq);
-            defer gpa.free(full_ids);
+            const full_ids = try ca.alloc(u32, total_seq);
             @memcpy(full_ids[0..pfx_len], split.pfx_ids);
             @memset(full_ids[pfx_len .. pfx_len + n_audio_toks], 0);
             @memcpy(full_ids[pfx_len + n_audio_toks ..], split.sfx_ids);
 
-            const text_embeds = try self.gguf.lookupEmbeddingsCpu(gpa, self.io, full_ids, pfx_len, n_audio_toks);
-            defer gpa.free(text_embeds);
+            const text_embeds = try self.gguf.lookupEmbeddingsCpu(ca, self.io, full_ids, pfx_len, n_audio_toks);
             try cuda.memory.copyHtoD(x_dev, std.mem.sliceAsBytes(text_embeds));
             try cuda.memory.copyDtoDAsync(
                 x_dev + @as(u64, pfx_len) * 1024 * @sizeOf(f32),
@@ -649,14 +644,10 @@ pub const JevEngine = struct {
         defer self.mu.unlock(self.io);
         if (self.cuda_ctx) |c| try c.setCurrent();
 
-        var padded: ?[]f32 = null;
-        defer if (padded) |b| gpa.free(b);
+        var pad_buf: [320]f32 = @splat(0.0);
         const pcm_win: []const f32 = if (pcm16.len < 320) blk: {
-            const b = try gpa.alloc(f32, 320);
-            @memset(b, 0.0);
-            @memcpy(b[0..pcm16.len], pcm16);
-            padded = b;
-            break :blk b;
+            @memcpy(pad_buf[0..pcm16.len], pcm16);
+            break :blk &pad_buf;
         } else pcm16;
         const n_samples: u32 = @intCast(pcm_win.len);
         const n_frames: u32 = n_samples / @as(u32, mel_mod.hop_length);

@@ -158,55 +158,80 @@ pub const PagePool = struct {
 /// Generic host-RAM recurrent state snapshot for one active sequence slot (`#30`).
 /// Sized directly from `Layout.per_slot_state_sizes` (empty 0-byte snapshot for
 /// pure Transformer models; `~62.5 MiB` for Qwen4-35B-A3B, zero KV bytes copied).
+/// Backed by a single 64-byte-aligned contiguous slab (`#77`) so `alloc`, `clone`,
+/// and `deinit` perform O(1) allocator calls and a single `@memcpy`.
 pub const RecurrentSnapshot = struct {
+    /// Single 64-byte-aligned contiguous backing slab shared by all `buffers` views.
+    backing: []align(64) u8 = &.{},
     buffers: [][]u8 = &.{},
     total_bytes: usize = 0,
 
-    /// Allocates host buffers matching `sizes` (one buffer per per-slot state).
+    /// Allocates a single 64B-aligned contiguous host slab and slices `buffers` matching `sizes`.
     pub fn alloc(gpa: Allocator, sizes: []const usize) Allocator.Error!RecurrentSnapshot {
         if (sizes.len == 0) return .{};
-        const buffers = try gpa.alloc([]u8, sizes.len);
-        @memset(buffers, &.{});
-        var self: RecurrentSnapshot = .{
-            .buffers = buffers,
-            .total_bytes = 0,
-        };
-        errdefer self.deinit(gpa);
-
-        for (sizes, 0..) |sz, i| {
+        var total_bytes: usize = 0;
+        var slab_bytes: usize = 0;
+        for (sizes) |sz| {
             if (sz > 0) {
-                self.buffers[i] = try gpa.alloc(u8, sz);
-                self.total_bytes += sz;
+                total_bytes += sz;
+                slab_bytes += std.mem.alignForward(usize, sz, 64);
             }
         }
-        return self;
+        const buffers = try gpa.alloc([]u8, sizes.len);
+        errdefer gpa.free(buffers);
+        @memset(buffers, &.{});
+
+        const backing: []align(64) u8 = if (slab_bytes > 0)
+            try gpa.alignedAlloc(u8, .@"64", slab_bytes)
+        else
+            &.{};
+        errdefer if (backing.len > 0) gpa.free(backing);
+
+        var off: usize = 0;
+        for (sizes, 0..) |sz, i| {
+            if (sz > 0) {
+                buffers[i] = backing[off .. off + sz];
+                off += std.mem.alignForward(usize, sz, 64);
+            }
+        }
+        return .{
+            .backing = backing,
+            .buffers = buffers,
+            .total_bytes = total_bytes,
+        };
     }
 
-    /// Deep-copies this host-RAM recurrent snapshot into a newly allocated one.
+    /// Deep-copies this host-RAM recurrent snapshot with one slab allocation and one `@memcpy`.
     pub fn clone(self: *const RecurrentSnapshot, gpa: Allocator) Allocator.Error!RecurrentSnapshot {
         if (self.buffers.len == 0) return .{};
         const buffers = try gpa.alloc([]u8, self.buffers.len);
+        errdefer gpa.free(buffers);
         @memset(buffers, &.{});
-        var copy: RecurrentSnapshot = .{
-            .buffers = buffers,
-            .total_bytes = 0,
-        };
-        errdefer copy.deinit(gpa);
 
+        const backing: []align(64) u8 = if (self.backing.len > 0)
+            try gpa.alignedAlloc(u8, .@"64", self.backing.len)
+        else
+            &.{};
+        errdefer if (backing.len > 0) gpa.free(backing);
+        if (backing.len > 0) @memcpy(backing, self.backing);
+
+        var off: usize = 0;
         for (self.buffers, 0..) |src, i| {
             if (src.len > 0) {
-                copy.buffers[i] = try gpa.dupe(u8, src);
-                copy.total_bytes += src.len;
+                buffers[i] = backing[off .. off + src.len];
+                off += std.mem.alignForward(usize, src.len, 64);
             }
         }
-        return copy;
+        return .{
+            .backing = backing,
+            .buffers = buffers,
+            .total_bytes = self.total_bytes,
+        };
     }
 
-    /// Frees all host buffers owned by this snapshot.
+    /// Frees the single backing slab and view table owned by this snapshot.
     pub fn deinit(self: *RecurrentSnapshot, gpa: Allocator) void {
-        for (self.buffers) |buf| {
-            if (buf.len > 0) gpa.free(buf);
-        }
+        if (self.backing.len > 0) gpa.free(self.backing);
         if (self.buffers.len > 0) gpa.free(self.buffers);
         self.* = .{};
     }
@@ -837,4 +862,33 @@ test "RadixPageCache: pin protection, cost-aware eviction, and namespace purge (
     try std.testing.expect(cache.evictOneLeaf(&pool));
     try std.testing.expect(cache.evictOneLeaf(&pool));
     try std.testing.expectEqual(@as(u32, 0), pool.usedCount());
+}
+
+test "RecurrentSnapshot single 64B-aligned slab alloc and clone (#77)" {
+    const gpa = std.testing.allocator;
+    const sizes = [_]usize{ 17, 0, 128, 33 };
+    var snap = try RecurrentSnapshot.alloc(gpa, &sizes);
+    defer snap.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 17 + 128 + 33), snap.total_bytes);
+    try std.testing.expectEqual(@as(usize, 4), snap.buffers.len);
+    try std.testing.expectEqual(@as(usize, 0), snap.buffers[1].len);
+    for (snap.buffers) |buf| {
+        if (buf.len > 0) {
+            try std.testing.expectEqual(@as(usize, 0), @intFromPtr(buf.ptr) % 64);
+        }
+    }
+    @memset(snap.buffers[0], 0xAA);
+    @memset(snap.buffers[2], 0xBB);
+    @memset(snap.buffers[3], 0xCC);
+
+    var copy = try snap.clone(gpa);
+    defer copy.deinit(gpa);
+    try std.testing.expectEqual(snap.total_bytes, copy.total_bytes);
+    try std.testing.expectEqualSlices(u8, snap.buffers[0], copy.buffers[0]);
+    try std.testing.expectEqualSlices(u8, snap.buffers[2], copy.buffers[2]);
+    try std.testing.expectEqualSlices(u8, snap.buffers[3], copy.buffers[3]);
+    // Mutating clone must not alias original slab.
+    copy.buffers[0][0] = 0x11;
+    try std.testing.expectEqual(@as(u8, 0xAA), snap.buffers[0][0]);
 }

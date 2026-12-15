@@ -185,14 +185,17 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   L2 swizzle), `#86` async double-buffered PCIe streaming + prompt TE cache +
   Ideogram 4.6 vs ComfyUI bench, `#95` TaylorSeer / `#96` DiCache.
 - **Serving architecture & runtime hardening (`lot16-*`)**: `#89` (`cuda/transfer.zig`,
-  `scheduler.zig`/`http.zig` split) and `#92` (hot-path DS: `sampler` SIMD+min-heap
-  `11.1×`, BPE `u64` `3.29×`/`14.9 M tok/s`, `RadixPageCache` SoA `578×` ns-evict /
-  `75×` leaf-evict, `ElasticMoE` lazy decay+bitsets `3.44×`, `hub` `0`-alloc byte ring
-  `9.0×`) closed; `#88` `VramArbiter v2` atomic orchestrator (Lots 1–3 core landed:
+  `scheduler.zig`/`http.zig` split), `#92` (hot-path DS: `sampler` SIMD+min-heap
+  `11.1×` / `1.65×` live `top_k=0` decode, BPE `u64` `3.29×`/`14.9 M tok/s`,
+  `RadixPageCache` SoA `578×` ns-evict / `75×` leaf-evict, `ElasticMoE` lazy
+  decay+bitsets `3.44×`, `hub` `0`-alloc byte ring `9.0×`), and `#77` (allocator
+  pass: 64B-aligned single-slab `RecurrentSnapshot`, `StackFallback` 0-alloc SSE/health/error,
+  per-request HTTP `ArenaAllocator`, `JevEngine` reusable `call_arena`, `Voxtream3Tts`
+  retained `state_counter`) closed; `#88` `VramArbiter v2` atomic orchestrator (Lots 1–3 core landed:
   sovereign controller, GDSF cascade, EWMA Markov predictor,
   `/v1/vram/{status,policy,workflows}`; Lot 3.4 async `copy_stream` worker + 3090
   overlap bench remains with `#86`); open: `#90` (`prim.zig`, `voxtream3.zig`,
-  `build.zig`), `#77` allocator audit, `#81` CLI/config consolidation,
+  `build.zig`), `#81` CLI/config consolidation,
   `#103` `std.log.scoped` + zero-alloc `logFn`, `#91` solo session convergence.
 - **Voice UX (`lot14-voice`)**: `#104` VoXtream3 FR/EN diction & IPA tech
   lexicon, `#105` multi-style `.vxp` LRU + dynamic `style`/`speaking_rate`,

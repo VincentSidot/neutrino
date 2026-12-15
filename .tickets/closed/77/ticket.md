@@ -1,7 +1,7 @@
 ---
 id: 77
 title: Memory & allocator audit across neutrino & tau (Arena, FixedBufferAllocator, GPA/SMP, sentinel safety)
-status: OPEN
+status: CLOSED
 priority: medium
 area: runtime
 target: audit-memory
@@ -53,6 +53,7 @@ Prioritized action items (`neutrino`):
 
 - 2026-12-14 created (OPEN)
 - 2026-12-15 note: Completed neutrino allocator audit: 0 uses of FixedBufferAllocator/StackFallbackAllocator/MemoryPool/Arena.reset(.retain_capacity); identified 5 high-ROI targets (hub.zig per-token gpa.dupe, tokenizer 150k-300k allocs/prompt, HTTP per-worker Arena + stack FBA, RecurrentSnapshot single-slab pool, voxtream3/jev call arena) + ReleaseSafe init.gpa vs smp_allocator check.
+- 2026-12-15 OPEN -> CLOSED: Allocator audit & pass completed across both tau (tau #2) and neutrino: (1) hub.zig SPSC inline 16 KiB buffer & tokenizer/root.zig stack/EncodeScratch landed in #92; (2) page_cache.zig RecurrentSnapshot upgraded to single 64B-aligned contiguous slab (1 alignedAlloc + 1 memcpy on clone, 2 frees vs 100+, unit tested); (3) http_transport.zig StackFallback(N) zero-alloc stack-first allocator wired into respondJsonError (1 KiB), control_http /health & /v1/models (1-2 KiB), and chat_http SseChatContext/SseCompletionContext per-token SSE scratch (2 KiB) + per-request ArenaAllocator in handleChatCompletions/handleCompletions; (4) JevEngine reusable call_arena (.reset(.retain_capacity)) + stack [320]f32 pad; (5) Voxtream3Tts retains state_counter across calls. Verified 0 lint warnings, 0 leaks, 0 PTX diff, voice-1m & solo-32k builds green.
 
 ## Attachments
 

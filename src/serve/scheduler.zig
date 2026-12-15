@@ -20,6 +20,7 @@ const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
+const asd = @import("asd.zig");
 const tool_mask = @import("tool_mask.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
@@ -76,6 +77,10 @@ pub const CacheEvictResult = types.CacheEvictResult;
 pub const CachePinResult = types.CachePinResult;
 /// Work completed during a single `ContinuousScheduler.step()` iteration.
 pub const StepSummary = types.StepSummary;
+/// Opt-in Approximate Speculative Decoding configuration (`#93`).
+pub const AsdConfig = asd.AsdConfig;
+/// Cumulative Approximate Speculative Decoding telemetry (`#93`).
+pub const AsdStats = asd.AsdStats;
 
 const Request = types.Request;
 const Session = types.Session;
@@ -198,6 +203,10 @@ pub fn Scheduler(comptime Spec: type) type {
         solo_mtp_pending_from_main: bool = false,
         solo_mtp_pending_toks: [max_rows_c]u32 = @splat(0),
         ngram_index: session.NgramIndex,
+        /// Opt-in Approximate Speculative Decoding configuration (`#93`; disabled by default).
+        asd_cfg: asd.AsdConfig = .{},
+        /// Cumulative Approximate Speculative Decoding telemetry (`#93`).
+        asd_stats: asd.AsdStats = .{},
 
         // Reusable host scratch buffers (zero per-step allocations).
         ple_batch: if (Spec.has_ple) []f32 else void,
@@ -243,6 +252,21 @@ pub fn Scheduler(comptime Spec: type) type {
         /// True when an ephemeral `mmproj` vision encoder is loaded (`#67`).
         pub fn hasVision(self: *const Self) bool {
             return self.vision_enc != null and self.tok.image_pad_id != null;
+        }
+
+        /// Updates the opt-in Approximate Speculative Decoding configuration (`#93`).
+        pub fn setAsdConfig(self: *Self, cfg: asd.AsdConfig) void {
+            self.asd_cfg = cfg;
+        }
+
+        /// Returns cumulative Approximate Speculative Decoding telemetry (`#93`).
+        pub fn asdStats(self: *const Self) asd.AsdStats {
+            return self.asd_stats;
+        }
+
+        /// Resets cumulative Approximate Speculative Decoding telemetry (`#93`).
+        pub fn resetAsdStats(self: *Self) void {
+            self.asd_stats.reset();
         }
 
         /// Ephemerally encodes `raw_images` on GPU (using the 64 MiB host-RAM LRU cache)
@@ -618,7 +642,10 @@ pub fn Scheduler(comptime Spec: type) type {
                     };
 
                 if (solo_mtp_eligible) {
-                    const emitted = try solo_mtp.stepSoloMtp(self, batch_indices[0]);
+                    const emitted = if (self.asd_cfg.isActive())
+                        try asd.stepSoloMtpAsd(self, batch_indices[0])
+                    else
+                        try solo_mtp.stepSoloMtp(self, batch_indices[0]);
                     summary.did_work = true;
                     summary.decoded_clients = 1;
                     summary.decoded_tokens = emitted;

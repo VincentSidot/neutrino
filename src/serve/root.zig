@@ -11,6 +11,8 @@ pub const spec = @import("spec.zig");
 pub const common = @import("common.zig");
 /// Token sampling (greedy, top-k/top-p, exact speculative rejection).
 pub const sampler = @import("sampler.zig");
+/// Opt-in Approximate Speculative Decoding (regret-gated suffix reuse on MTP, `#93`).
+pub const asd = @import("asd.zig");
 /// Exact token-ID radix tree & host-RAM checkpoint pool for hybrid prefix caching.
 pub const prefix_cache = @import("prefix_cache.zig");
 /// Physical 64-token page allocator and Copy-on-Write radix tree for paged multi-client inference.
@@ -53,6 +55,7 @@ test {
     _ = log;
     _ = common;
     _ = sampler;
+    _ = asd;
     _ = prefix_cache;
     _ = page_cache;
     _ = disk_cache;

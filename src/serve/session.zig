@@ -15,6 +15,7 @@ const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
+const asd = @import("asd.zig");
 const common = @import("common.zig");
 const prefix_cache = @import("prefix_cache.zig");
 
@@ -41,7 +42,14 @@ pub const Config = struct {
     prefix_cache_bytes: usize = 2 << 30,
     /// Optional kernel images for batched draft prefill catch-up (`Spec.draft_prefill_model`).
     mtp_prefill_images: ?[]const [:0]const u8 = null,
+    /// Opt-in Approximate Speculative Decoding config (`#93`; disabled by default).
+    asd: asd.AsdConfig = .{},
 };
+
+/// Opt-in Approximate Speculative Decoding configuration (`#93`).
+pub const AsdConfig = asd.AsdConfig;
+/// Cumulative Approximate Speculative Decoding telemetry (`#93`).
+pub const AsdStats = asd.AsdStats;
 
 /// Stream channel for emitted text deltas.
 pub const DeltaKind = common.DeltaKind;
@@ -117,6 +125,10 @@ pub fn Session(comptime Spec: type) type {
         live_tokens: std.ArrayList(u32) = .empty,
         /// Host-RAM token-ID radix tree holding GDN/conv + delta QSA KV checkpoints (`#11`).
         prefix_cache: prefix_cache.PrefixCache,
+        /// Opt-in Approximate Speculative Decoding configuration (`#93`; disabled by default).
+        asd_cfg: asd.AsdConfig = .{},
+        /// Cumulative Approximate Speculative Decoding verification telemetry (`#93`).
+        asd_stats: asd.AsdStats = .{},
         vram_used_mib: u64,
         vram_total_mib: u64,
 
@@ -298,6 +310,7 @@ pub fn Session(comptime Spec: type) type {
                 .logits_batch = logits_batch,
                 .live_tokens = .empty,
                 .prefix_cache = pcache,
+                .asd_cfg = config.asd,
                 .vram_used_mib = used_mib,
                 .vram_total_mib = total_mib,
             };
@@ -336,6 +349,21 @@ pub fn Session(comptime Spec: type) type {
         /// Maximum batched prefill chunk size compiled into `Spec.prefill_model`.
         pub fn prefillRows() u32 {
             return prefill_rows;
+        }
+
+        /// Updates the opt-in Approximate Speculative Decoding configuration (`#93`).
+        pub fn setAsdConfig(self: *Self, cfg: asd.AsdConfig) void {
+            self.asd_cfg = cfg;
+        }
+
+        /// Returns cumulative Approximate Speculative Decoding telemetry (`#93`).
+        pub fn asdStats(self: *const Self) asd.AsdStats {
+            return self.asd_stats;
+        }
+
+        /// Resets cumulative Approximate Speculative Decoding telemetry (`#93`).
+        pub fn resetAsdStats(self: *Self) void {
+            self.asd_stats.reset();
         }
 
         /// Clears all cached host-RAM checkpoints and resets live token tracking
@@ -560,8 +588,21 @@ pub fn Session(comptime Spec: type) type {
                 var next_tok: u32 = 0;
                 if (greedy) {
                     try self.main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
-                    while (n_accepted < actual_k and verify_top1[2 * n_accepted] == pass_tokens[n_accepted + 1]) : (n_accepted += 1) {}
-                    next_tok = verify_top1[2 * n_accepted];
+                    if (!self.asd_cfg.isActive()) {
+                        while (n_accepted < actual_k and verify_top1[2 * n_accepted] == pass_tokens[n_accepted + 1]) : (n_accepted += 1) {}
+                        next_tok = verify_top1[2 * n_accepted];
+                    } else {
+                        const drafts = pass_tokens[1 .. 1 + actual_k];
+                        const top1_slice = verify_top1[0 .. 2 * verify_rows];
+                        const decision = if (asd.shouldReadLogits(self.asd_cfg, drafts, top1_slice)) blk: {
+                            const rows_logits = self.logits_batch[0 .. verify_rows * vocab_size];
+                            try self.main_gpu.readRows("logits", rows_logits);
+                            break :blk asd.selectAcceptedPrefixFromLogits(self.asd_cfg, drafts, top1_slice, rows_logits, vocab_size);
+                        } else asd.selectStrictFromTop1(drafts, top1_slice);
+                        self.asd_stats.record(decision);
+                        n_accepted = decision.accepted_count;
+                        next_tok = decision.bonus_token;
+                    }
                 } else {
                     const rows_logits = self.logits_batch[0 .. verify_rows * vocab_size];
                     try self.main_gpu.readRows("logits", rows_logits);

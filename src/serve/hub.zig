@@ -70,40 +70,64 @@ pub const TelemetrySnapshot = struct {
     aux: vram_arbiter.Snapshot = .{},
 };
 
-const DeltaItem = struct {
-    kind: session.DeltaKind,
-    text: []u8,
-};
-
 /// Thread-safe, ref-counted per-request delta channel bridging an HTTP worker
-/// thread and the GPU `ContinuousScheduler` thread.
+/// thread and the GPU `ContinuousScheduler` thread via a contiguous 16 KiB
+/// inline byte buffer (`0` heap allocs/token in steady state, `#77`, `#92`).
+///
+/// Frame layout: `[kind: u8][len: u32 LE][payload: len bytes]`.
+/// Oversized bursts (> 16 KiB unread) spill into a single contiguous `overflow`
+/// buffer rather than per-token heap allocations.
 const Channel = struct {
+    const inline_cap: usize = 16 * 1024;
+    const frame_hdr_len: usize = 5;
+
     ref_count: std.atomic.Value(u32) = .init(2),
     cancelled: std.atomic.Value(bool) = .init(false),
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
-    queue: std.ArrayList(DeltaItem) = .empty,
+    inline_buf: [inline_cap]u8 = undefined,
+    inline_len: usize = 0,
+    overflow: std.ArrayList(u8) = .empty,
     done: bool = false,
     err: ?session.Error = null,
     stats: session.GenerateStats = .{},
 
     fn release(self: *Channel, gpa: Allocator) void {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
-            for (self.queue.items) |item| gpa.free(item.text);
-            self.queue.deinit(gpa);
+            self.overflow.deinit(gpa);
             gpa.destroy(self);
         }
     }
 
+    fn hasData(self: *const Channel) bool {
+        return self.inline_len > 0 or self.overflow.items.len > 0;
+    }
+
     fn pushDelta(self: *Channel, gpa: Allocator, io: std.Io, kind: session.DeltaKind, text: []const u8) session.Error!void {
         if (self.cancelled.load(.acquire)) return;
-        const copy = gpa.dupe(u8, text) catch return error.OutOfMemory;
+        const need = frame_hdr_len + text.len;
+        const len_u32: u32 = @intCast(text.len);
+
         self.mu.lockUncancelable(io);
-        self.queue.append(gpa, .{ .kind = kind, .text = copy }) catch {
-            self.mu.unlock(io);
-            gpa.free(copy);
-            return error.OutOfMemory;
-        };
+        if (self.overflow.items.len == 0 and self.inline_len + need <= inline_cap) {
+            // Fast path: 0 heap allocations, single contiguous write into inline buffer.
+            var dst = self.inline_buf[self.inline_len..][0..need];
+            dst[0] = @backingInt(kind);
+            std.mem.writeInt(u32, dst[1..5], len_u32, .little);
+            if (text.len > 0) @memcpy(dst[5..], text);
+            self.inline_len += need;
+        } else {
+            // Slow-consumer burst fallback: single contiguous overflow buffer.
+            self.overflow.ensureUnusedCapacity(gpa, need) catch {
+                self.mu.unlock(io);
+                return error.OutOfMemory;
+            };
+            self.overflow.appendAssumeCapacity(@backingInt(kind));
+            var len_bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_bytes, len_u32, .little);
+            self.overflow.appendSliceAssumeCapacity(&len_bytes);
+            if (text.len > 0) self.overflow.appendSliceAssumeCapacity(text);
+        }
         self.cond.signal(io);
         self.mu.unlock(io);
     }
@@ -115,6 +139,20 @@ const Channel = struct {
         self.done = true;
         self.cond.signal(io);
         self.mu.unlock(io);
+    }
+
+    fn emitFramedBatch(bytes: []const u8, sink: ?session.DeltaSink) session.Error!void {
+        const s = sink orelse return;
+        var pos: usize = 0;
+        while (pos + frame_hdr_len <= bytes.len) {
+            const kind: session.DeltaKind = @fromBackingInt(@intCast(bytes[pos]));
+            const payload_len = std.mem.readInt(u32, bytes[pos + 1 ..][0..4], .little);
+            pos += frame_hdr_len;
+            const end = pos + payload_len;
+            if (end > bytes.len) break;
+            try s.emit(kind, bytes[pos..end]);
+            pos = end;
+        }
     }
 };
 
@@ -563,46 +601,51 @@ pub const MultiClientHub = struct {
         self.cond.signal(self.io);
         self.mu.unlock(self.io);
 
-        // Stream deltas to the HTTP client as soon as each GPU step emits them.
-        var local_batch: std.ArrayList(DeltaItem) = .empty;
-        defer {
-            for (local_batch.items) |item| {
-                if (item.text.len > 0) self.gpa.free(item.text);
-            }
-            local_batch.deinit(self.gpa);
-        }
+        // Stream deltas to the HTTP client as soon as each GPU step emits them (0 allocs/token, #92).
+        var local_inline: [Channel.inline_cap]u8 = undefined;
+        var local_overflow: std.ArrayList(u8) = .empty;
+        defer local_overflow.deinit(self.gpa);
 
         while (true) {
             ch.mu.lockUncancelable(self.io);
-            while (ch.queue.items.len == 0 and !ch.done) {
+            while (!ch.hasData() and !ch.done) {
                 ch.cond.waitUncancelable(self.io, &ch.mu);
             }
             const is_done = ch.done;
             const final_err = ch.err;
             const final_stats = ch.stats;
-            // Swap queued items into our thread-local batch so we never hold `ch.mu` during TCP I/O.
-            const tmp = local_batch;
-            local_batch = ch.queue;
-            ch.queue = tmp;
-            ch.queue.clearRetainingCapacity();
+            const inline_n = ch.inline_len;
+            if (inline_n > 0) {
+                @memcpy(local_inline[0..inline_n], ch.inline_buf[0..inline_n]);
+                ch.inline_len = 0;
+            }
+            if (ch.overflow.items.len > 0) {
+                const tmp = local_overflow;
+                local_overflow = ch.overflow;
+                ch.overflow = tmp;
+                ch.overflow.clearRetainingCapacity();
+            }
             ch.mu.unlock(self.io);
 
-            for (local_batch.items) |*item| {
-                const text = item.text;
-                item.text = &.{};
-                defer self.gpa.free(text);
-                if (sink) |s| {
-                    s.emit(item.kind, text) catch |err| {
-                        // Client disconnected (`BrokenPipe` / `CallbackFailed`): cancel immediately.
-                        ch.cancelled.store(true, .release);
-                        self.mu.lockUncancelable(self.io);
-                        self.cond.signal(self.io);
-                        self.mu.unlock(self.io);
-                        return err;
-                    };
-                }
+            if (inline_n > 0) {
+                Channel.emitFramedBatch(local_inline[0..inline_n], sink) catch |err| {
+                    ch.cancelled.store(true, .release);
+                    self.mu.lockUncancelable(self.io);
+                    self.cond.signal(self.io);
+                    self.mu.unlock(self.io);
+                    return err;
+                };
             }
-            local_batch.clearRetainingCapacity();
+            if (local_overflow.items.len > 0) {
+                Channel.emitFramedBatch(local_overflow.items, sink) catch |err| {
+                    ch.cancelled.store(true, .release);
+                    self.mu.lockUncancelable(self.io);
+                    self.cond.signal(self.io);
+                    self.mu.unlock(self.io);
+                    return err;
+                };
+                local_overflow.clearRetainingCapacity();
+            }
 
             if (is_done) {
                 if (final_err) |e| return e;
@@ -876,3 +919,53 @@ pub const MultiClientHub = struct {
         }
     }
 };
+
+test "Channel contiguous byte ring: zero steady-state allocs and exact overflow ordering (#92)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ch = try gpa.create(Channel);
+    ch.* = .{ .ref_count = .init(1) };
+    defer ch.release(gpa);
+
+    // 1. Steady-state inline path: 100 token deltas fit inside the 16 KiB buffer with 0 overflow allocs.
+    var rec: std.ArrayList(u8) = .empty;
+    defer rec.deinit(gpa);
+    const Collector = struct {
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        count: usize = 0,
+        fn onEmit(raw: *anyopaque, kind: session.DeltaKind, text: []const u8) session.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = kind;
+            self.out.appendSlice(self.gpa, text) catch return error.OutOfMemory;
+            self.count += 1;
+        }
+    };
+    var col: Collector = .{ .gpa = gpa, .out = &rec };
+    const sink: session.DeltaSink = .{ .ctx = &col, .emitFn = Collector.onEmit };
+
+    for (0..100) |_| {
+        try ch.pushDelta(gpa, io, .content, "tok ");
+    }
+    try std.testing.expectEqual(@as(usize, 0), ch.overflow.capacity);
+    try Channel.emitFramedBatch(ch.inline_buf[0..ch.inline_len], sink);
+    ch.inline_len = 0;
+    try std.testing.expectEqual(@as(usize, 100), col.count);
+    try std.testing.expectEqual(@as(usize, 400), rec.items.len);
+
+    // 2. Overflow burst (> 16 KiB unread): preserves strict FIFO order across inline + overflow.
+    rec.clearRetainingCapacity();
+    col.count = 0;
+    const chunk: [512]u8 = @splat('x');
+    for (0..40) |_| {
+        try ch.pushDelta(gpa, io, .content, &chunk);
+    }
+    try std.testing.expect(ch.overflow.items.len > 0);
+    try Channel.emitFramedBatch(ch.inline_buf[0..ch.inline_len], sink);
+    try Channel.emitFramedBatch(ch.overflow.items, sink);
+    ch.inline_len = 0;
+    ch.overflow.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 40), col.count);
+    try std.testing.expectEqual(@as(usize, 40 * chunk.len), rec.items.len);
+}

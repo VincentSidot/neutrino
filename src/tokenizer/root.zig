@@ -158,16 +158,105 @@ const byte_table: ByteEncoder = blk: {
     break :blk table;
 };
 
+const invalid_tok_id: u32 = std.math.maxInt(u32);
+
+const MergeVal = struct {
+    rank: u32,
+    merged_id: u32,
+};
+
+inline fn pairKey(left_id: u32, right_id: u32) u64 {
+    return (@as(u64, left_id) << 32) | @as(u64, right_id);
+}
+
+const BpeNode = struct {
+    tok_id: u32,
+    prev: u32,
+    next: u32,
+    ver: u32,
+    alive: bool,
+};
+
+const BpeCand = struct {
+    rank: u32,
+    merged_id: u32,
+    left: u32,
+    right: u32,
+    left_ver: u32,
+    right_ver: u32,
+};
+
+fn bpeCandOrder(_: void, a: BpeCand, b: BpeCand) std.math.Order {
+    if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
+    return std.math.order(a.left, b.left);
+}
+
+/// Reusable scratch buffers for `O(n log n)` BPE encoding of long chunks (`#77`, `#92`).
+const EncodeScratch = struct {
+    nodes_heap: std.ArrayList(BpeNode) = .empty,
+    pq: std.PriorityQueue(BpeCand, void, bpeCandOrder) = .empty,
+
+    fn deinit(self: *EncodeScratch, gpa: Allocator) void {
+        self.nodes_heap.deinit(gpa);
+        self.pq.deinit(gpa);
+    }
+};
+
+fn buildByteTokenIds(bpe_to_id: *const std.StringHashMapUnmanaged(u32)) [256]u32 {
+    var table: [256]u32 = @splat(invalid_tok_id);
+    for (0..256) |b| {
+        const sym = byte_table.utf8[b][0..byte_table.len[b]];
+        if (bpe_to_id.get(sym)) |id| table[b] = id;
+    }
+    return table;
+}
+
+fn insertCompiledMerge(
+    a: Allocator,
+    bpe_to_id: *const std.StringHashMapUnmanaged(u32),
+    merge_table: *std.AutoHashMapUnmanaged(u64, MergeVal),
+    rule: []const u8,
+    rank: u32,
+    tmp_buf: *std.ArrayList(u8),
+) Allocator.Error!void {
+    const sp = std.mem.findScalar(u8, rule, ' ') orelse return;
+    const lhs = rule[0..sp];
+    const rhs = rule[sp + 1 ..];
+    const left_id = bpe_to_id.get(lhs) orelse return;
+    const right_id = bpe_to_id.get(rhs) orelse return;
+
+    var stack_concat: [256]u8 = undefined;
+    const merged_slice: []const u8 = if (lhs.len + rhs.len <= stack_concat.len) blk: {
+        @memcpy(stack_concat[0..lhs.len], lhs);
+        @memcpy(stack_concat[lhs.len..][0..rhs.len], rhs);
+        break :blk stack_concat[0 .. lhs.len + rhs.len];
+    } else blk: {
+        tmp_buf.clearRetainingCapacity();
+        try tmp_buf.ensureTotalCapacity(a, lhs.len + rhs.len);
+        tmp_buf.appendSliceAssumeCapacity(lhs);
+        tmp_buf.appendSliceAssumeCapacity(rhs);
+        break :blk tmp_buf.items;
+    };
+    const merged_id = bpe_to_id.get(merged_slice) orelse return;
+    const key = pairKey(left_id, right_id);
+    const gop = try merge_table.getOrPut(a, key);
+    if (!gop.found_existing or rank < gop.value_ptr.rank) {
+        gop.value_ptr.* = .{ .rank = rank, .merged_id = merged_id };
+    }
+}
+
 /// Loaded GGUF BPE tokenizer.
 pub const Tokenizer = struct {
-    /// Arena owning all decoded token strings, merge key strings, and slices.
+    /// Arena owning all decoded token strings and slices.
     arena: std.heap.ArenaAllocator,
     /// Raw decoded bytes per token ID (`0..vocab.len`).
     vocab: [][]const u8,
     /// Maps GPT-2 byte-encoded token string -> token ID.
     bpe_to_id: std.StringHashMapUnmanaged(u32),
-    /// Maps `"left right"` merge rule string -> merge rank (lower merges first).
-    merge_ranks: std.StringHashMapUnmanaged(u32),
+    /// Direct byte (`0..255`) -> token ID lookup table (`invalid_tok_id` if absent, `#92`).
+    byte_token_id: [256]u32,
+    /// Pre-compiled integer BPE merge table: `(left_id << 32) | right_id -> { rank, merged_id }` (`#92`).
+    merge_table: std.AutoHashMapUnmanaged(u64, MergeVal),
     /// Control / special tokens sorted by descending text length.
     specials: []SpecialToken,
     eos_id: u32,
@@ -299,11 +388,13 @@ pub const Tokenizer = struct {
             }
         }.lessThan);
 
-        var merge_ranks: std.StringHashMapUnmanaged(u32) = .{};
-        try merge_ranks.ensureTotalCapacity(a, @intCast(merges.len));
+        const byte_token_id = buildByteTokenIds(&bpe_to_id);
+        var merge_table: std.AutoHashMapUnmanaged(u64, MergeVal) = .{};
+        try merge_table.ensureTotalCapacity(a, @intCast(merges.len));
+        var concat_tmp: std.ArrayList(u8) = .empty;
+        defer concat_tmp.deinit(gpa);
         for (merges, 0..) |rule, rank| {
-            const owned = try a.dupe(u8, rule);
-            merge_ranks.putAssumeCapacity(owned, @intCast(rank));
+            try insertCompiledMerge(a, &bpe_to_id, &merge_table, rule, @intCast(rank), &concat_tmp);
         }
 
         const eos_id = lookupU32(header, "tokenizer.ggml.eos_token_id") orelse (im_end_id orelse 0);
@@ -330,7 +421,8 @@ pub const Tokenizer = struct {
             .arena = arena,
             .vocab = vocab,
             .bpe_to_id = bpe_to_id,
-            .merge_ranks = merge_ranks,
+            .byte_token_id = byte_token_id,
+            .merge_table = merge_table,
             .specials = specials_list.items,
             .eos_id = eos_id,
             .pad_id = pad_id,
@@ -502,8 +594,9 @@ pub const Tokenizer = struct {
             }
         }.lessThan);
 
-        // Parse merges.txt (skip header line starting with `#`).
-        var merge_ranks: std.StringHashMapUnmanaged(u32) = .{};
+        // Parse merges.txt (skip header line starting with `#`) into integer u64 merge table (#92).
+        const byte_token_id = buildByteTokenIds(&bpe_to_id);
+        var merge_table: std.AutoHashMapUnmanaged(u64, MergeVal) = .{};
         var line_count: u32 = 0;
         var cit = std.mem.splitScalar(u8, merges_bytes, '\n');
         while (cit.next()) |raw_line| {
@@ -511,14 +604,15 @@ pub const Tokenizer = struct {
             if (line.len == 0 or line[0] == '#') continue;
             line_count += 1;
         }
-        try merge_ranks.ensureTotalCapacity(a, line_count);
+        try merge_table.ensureTotalCapacity(a, line_count);
+        var concat_tmp: std.ArrayList(u8) = .empty;
+        defer concat_tmp.deinit(gpa);
         var rank: u32 = 0;
         var mit = std.mem.splitScalar(u8, merges_bytes, '\n');
         while (mit.next()) |raw_line| {
             const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (line.len == 0 or line[0] == '#') continue;
-            const owned = try a.dupe(u8, line);
-            merge_ranks.putAssumeCapacity(owned, rank);
+            try insertCompiledMerge(a, &bpe_to_id, &merge_table, line, rank, &concat_tmp);
             rank += 1;
         }
 
@@ -528,7 +622,8 @@ pub const Tokenizer = struct {
             .arena = arena,
             .vocab = vocab,
             .bpe_to_id = bpe_to_id,
-            .merge_ranks = merge_ranks,
+            .byte_token_id = byte_token_id,
+            .merge_table = merge_table,
             .specials = specials_list.items,
             .eos_id = eos_id,
             .pad_id = pad_id,
@@ -993,64 +1088,99 @@ pub const Tokenizer = struct {
     }
 
     fn encodePlain(self: *const Tokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) Error!void {
+        var scratch: EncodeScratch = .{};
+        defer scratch.deinit(gpa);
         var pos: usize = 0;
         while (pos < text.len) {
             const chunk = nextQwenChunk(text[pos..]);
-            try self.encodeChunk(gpa, chunk, out);
+            try self.encodeChunk(gpa, chunk, &scratch, out);
             pos += chunk.len;
         }
     }
 
-    fn encodeChunk(self: *const Tokenizer, gpa: Allocator, chunk: []const u8, out: *std.ArrayList(u32)) Error!void {
+    fn encodeChunk(
+        self: *const Tokenizer,
+        gpa: Allocator,
+        chunk: []const u8,
+        scratch: *EncodeScratch,
+        out: *std.ArrayList(u32),
+    ) Error!void {
         if (chunk.len == 0) return;
 
-        // Fast path for single-byte chunks (digits, single punctuation, etc.).
+        // Fast path 1: single-byte chunks (digits, punctuation, whitespace) — 0 hash lookups.
         if (chunk.len == 1) {
-            const b = chunk[0];
-            const sym = byte_table.utf8[b][0..byte_table.len[b]];
-            const id = self.bpe_to_id.get(sym) orelse return error.UnknownToken;
+            const id = self.byte_token_id[chunk[0]];
+            if (id == invalid_tok_id) return error.UnknownToken;
             try out.append(gpa, id);
             return;
         }
 
-        // Convert raw bytes to GPT-2 byte-unicode string in a scratch buffer.
-        var encoded_bytes: std.ArrayList(u8) = .empty;
-        defer encoded_bytes.deinit(gpa);
-        try encoded_bytes.ensureTotalCapacity(gpa, chunk.len * 2);
-
-        const none: u32 = std.math.maxInt(u32);
-        const Node = struct {
-            start: u32,
-            len: u32,
-            prev: u32,
-            next: u32,
-            ver: u32,
-            alive: bool,
-        };
-        const Cand = struct {
-            rank: u32,
-            left: u32,
-            right: u32,
-            left_ver: u32,
-            right_ver: u32,
-        };
-        const cand_cmp = struct {
-            fn order(_: void, a: Cand, b: Cand) std.math.Order {
-                if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
-                return std.math.order(a.left, b.left);
+        // Fast path 2: 2-byte chunks — 1 u64 lookup, zero linked list / PQ overhead.
+        if (chunk.len == 2) {
+            const a_id = self.byte_token_id[chunk[0]];
+            const b_id = self.byte_token_id[chunk[1]];
+            if (a_id == invalid_tok_id or b_id == invalid_tok_id) return error.UnknownToken;
+            if (self.merge_table.get(pairKey(a_id, b_id))) |mv| {
+                try out.append(gpa, mv.merged_id);
+            } else {
+                try out.ensureUnusedCapacity(gpa, 2);
+                out.appendAssumeCapacity(a_id);
+                out.appendAssumeCapacity(b_id);
             }
-        };
+            return;
+        }
 
-        const nodes = try gpa.alloc(Node, chunk.len);
-        defer gpa.free(nodes);
+        // Fast path 3: short chunks (`<= 24 bytes`, >99% of words) — stack-only, zero heap
+        // allocations, pure u64 integer hash lookups, leftmost-first merge order (#92, #77).
+        if (chunk.len <= 24) {
+            var ids: [24]u32 = undefined;
+            var n: usize = chunk.len;
+            for (chunk, 0..) |b, i| {
+                const id = self.byte_token_id[b];
+                if (id == invalid_tok_id) return error.UnknownToken;
+                ids[i] = id;
+            }
+            while (n > 1) {
+                var best_rank: u32 = std.math.maxInt(u32);
+                var best_merged: u32 = 0;
+                var best_pos: usize = n;
+                var i: usize = 0;
+                while (i + 1 < n) : (i += 1) {
+                    if (self.merge_table.get(pairKey(ids[i], ids[i + 1]))) |mv| {
+                        if (mv.rank < best_rank) {
+                            best_rank = mv.rank;
+                            best_merged = mv.merged_id;
+                            best_pos = i;
+                        }
+                    }
+                }
+                if (best_pos == n) break;
+                ids[best_pos] = best_merged;
+                var j: usize = best_pos + 1;
+                while (j + 1 < n) : (j += 1) ids[j] = ids[j + 1];
+                n -= 1;
+            }
+            try out.appendSlice(gpa, ids[0..n]);
+            return;
+        }
+
+        // General O(n log n) BPE merge for long chunks (> 24 bytes) using reusable `EncodeScratch`
+        // (0 per-chunk reallocations) + integer `u64` merge table (#52, #92).
+        const none: u32 = std.math.maxInt(u32);
+        var stack_nodes: [64]BpeNode = undefined;
+        const nodes: []BpeNode = if (chunk.len <= stack_nodes.len)
+            stack_nodes[0..chunk.len]
+        else blk: {
+            scratch.nodes_heap.clearRetainingCapacity();
+            try scratch.nodes_heap.resize(gpa, chunk.len);
+            break :blk scratch.nodes_heap.items;
+        };
 
         for (chunk, 0..) |b, i| {
-            const start: u32 = @intCast(encoded_bytes.items.len);
-            const n = byte_table.len[b];
-            encoded_bytes.appendSliceAssumeCapacity(byte_table.utf8[b][0..n]);
+            const id = self.byte_token_id[b];
+            if (id == invalid_tok_id) return error.UnknownToken;
             nodes[i] = .{
-                .start = start,
-                .len = n,
+                .tok_id = id,
                 .prev = if (i == 0) none else @intCast(i - 1),
                 .next = if (i + 1 == chunk.len) none else @intCast(i + 1),
                 .ver = 0,
@@ -1058,21 +1188,14 @@ pub const Tokenizer = struct {
             };
         }
 
-        const buf = encoded_bytes.items;
-        var key_buf: std.ArrayList(u8) = .empty;
-        defer key_buf.deinit(gpa);
-
-        // O(n log n) BPE merge using a doubly linked list + min-heap priority queue
-        // keyed on `(rank, left_pos)` so equal-rank merges happen strictly leftmost-first (#52).
-        var pq: std.PriorityQueue(Cand, void, cand_cmp.order) = .empty;
-        defer pq.deinit(gpa);
-
+        scratch.pq.clearRetainingCapacity();
         for (0..chunk.len - 1) |i| {
             const left: u32 = @intCast(i);
             const right: u32 = @intCast(i + 1);
-            if (try self.lookupPairRank(gpa, buf, nodes[left].start, nodes[left].len, nodes[right].start, nodes[right].len, &key_buf)) |rank| {
-                try pq.push(gpa, .{
-                    .rank = rank,
+            if (self.merge_table.get(pairKey(nodes[left].tok_id, nodes[right].tok_id))) |mv| {
+                try scratch.pq.push(gpa, .{
+                    .rank = mv.rank,
+                    .merged_id = mv.merged_id,
                     .left = left,
                     .right = right,
                     .left_ver = 0,
@@ -1081,15 +1204,15 @@ pub const Tokenizer = struct {
             }
         }
 
-        while (pq.pop()) |cand| {
+        while (scratch.pq.pop()) |cand| {
             const left_node = &nodes[cand.left];
             const right_node = &nodes[cand.right];
             if (!left_node.alive or !right_node.alive) continue;
             if (left_node.next != cand.right) continue;
             if (left_node.ver != cand.left_ver or right_node.ver != cand.right_ver) continue;
 
-            // Merge `right` into `left`.
-            left_node.len += right_node.len;
+            // Merge `right` into `left` in O(1) via pre-compiled `merged_id`.
+            left_node.tok_id = cand.merged_id;
             left_node.ver += 1;
             right_node.alive = false;
             const after = right_node.next;
@@ -1098,9 +1221,10 @@ pub const Tokenizer = struct {
 
             if (left_node.prev != none) {
                 const prev = left_node.prev;
-                if (try self.lookupPairRank(gpa, buf, nodes[prev].start, nodes[prev].len, left_node.start, left_node.len, &key_buf)) |rank| {
-                    try pq.push(gpa, .{
-                        .rank = rank,
+                if (self.merge_table.get(pairKey(nodes[prev].tok_id, left_node.tok_id))) |mv| {
+                    try scratch.pq.push(gpa, .{
+                        .rank = mv.rank,
+                        .merged_id = mv.merged_id,
                         .left = prev,
                         .right = cand.left,
                         .left_ver = nodes[prev].ver,
@@ -1109,9 +1233,10 @@ pub const Tokenizer = struct {
                 }
             }
             if (after != none) {
-                if (try self.lookupPairRank(gpa, buf, left_node.start, left_node.len, nodes[after].start, nodes[after].len, &key_buf)) |rank| {
-                    try pq.push(gpa, .{
-                        .rank = rank,
+                if (self.merge_table.get(pairKey(left_node.tok_id, nodes[after].tok_id))) |mv| {
+                    try scratch.pq.push(gpa, .{
+                        .rank = mv.rank,
+                        .merged_id = mv.merged_id,
                         .left = cand.left,
                         .right = after,
                         .left_ver = left_node.ver,
@@ -1123,30 +1248,8 @@ pub const Tokenizer = struct {
 
         var cur: u32 = 0;
         while (cur != none) : (cur = nodes[cur].next) {
-            const sym = buf[nodes[cur].start..][0..nodes[cur].len];
-            const id = self.bpe_to_id.get(sym) orelse return error.UnknownToken;
-            try out.append(gpa, id);
+            try out.append(gpa, nodes[cur].tok_id);
         }
-    }
-
-    fn lookupPairRank(
-        self: *const Tokenizer,
-        gpa: Allocator,
-        buf: []const u8,
-        l_start: u32,
-        l_len: u32,
-        r_start: u32,
-        r_len: u32,
-        key_buf: *std.ArrayList(u8),
-    ) Allocator.Error!?u32 {
-        const lhs = buf[l_start..][0..l_len];
-        const rhs = buf[r_start..][0..r_len];
-        key_buf.clearRetainingCapacity();
-        try key_buf.ensureTotalCapacity(gpa, lhs.len + 1 + rhs.len);
-        key_buf.appendSliceAssumeCapacity(lhs);
-        key_buf.appendAssumeCapacity(' ');
-        key_buf.appendSliceAssumeCapacity(rhs);
-        return self.merge_ranks.get(key_buf.items);
     }
 };
 
@@ -1569,7 +1672,8 @@ test "encodeChat supports ChatML, Llama-3, Gemma, and Mistral with anti-injectio
         .arena = arena,
         .vocab = vocab,
         .bpe_to_id = bpe_to_id,
-        .merge_ranks = .{},
+        .byte_token_id = buildByteTokenIds(&bpe_to_id),
+        .merge_table = .{},
         .specials = specials,
         .eos_id = 268,
         .pad_id = 268,
@@ -1687,17 +1791,18 @@ test "O(n log n) BPE leftmost-first merges and 64 KiB single-chunk run (#52)" {
         vocab[id] = t;
         bpe_to_id.putAssumeCapacity(t, id);
     }
-    var merge_ranks: std.StringHashMapUnmanaged(u32) = .{};
-    try merge_ranks.put(a, "a a", 0);
-    try merge_ranks.put(a, "aa aa", 1);
-    try merge_ranks.put(a, "a b", 2);
-    try merge_ranks.put(a, "ab ab", 3);
+    var merge_table: std.AutoHashMapUnmanaged(u64, MergeVal) = .{};
+    try merge_table.put(a, pairKey('a', 'a'), .{ .rank = 0, .merged_id = 256 });
+    try merge_table.put(a, pairKey(256, 256), .{ .rank = 1, .merged_id = 257 });
+    try merge_table.put(a, pairKey('a', 'b'), .{ .rank = 2, .merged_id = 258 });
+    try merge_table.put(a, pairKey(258, 258), .{ .rank = 3, .merged_id = 259 });
 
     var tok: Tokenizer = .{
         .arena = arena,
         .vocab = vocab,
         .bpe_to_id = bpe_to_id,
-        .merge_ranks = merge_ranks,
+        .byte_token_id = buildByteTokenIds(&bpe_to_id),
+        .merge_table = merge_table,
         .specials = &.{},
         .eos_id = 0,
         .pad_id = 0,

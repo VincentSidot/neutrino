@@ -51,6 +51,11 @@ const Candidate = struct {
     prob: f32 = 0,
 };
 
+const HeapItem = struct {
+    logit: f32,
+    id: u32,
+};
+
 /// Deterministic argmax over `logits` (lowest index breaks ties, matching on-device `argmaxPhases`).
 pub fn argmax(logits: []const f32) u32 {
     var best_val: f32 = -std.math.inf(f32);
@@ -169,7 +174,32 @@ fn sampleFullVocab(logits: []const f32, temperature: f32, u: f32) u32 {
     return last_valid;
 }
 
-/// Selects top-K finite candidates, applies nucleus top-P truncation on raw
+inline fn isWorseItem(a: HeapItem, b: HeapItem) bool {
+    // Min-heap root is the worst candidate: lowest logit, and on exact tie, highest token ID.
+    return (a.logit < b.logit) or (a.logit == b.logit and a.id > b.id);
+}
+
+inline fn siftDownMinHeap(heap: []HeapItem, start_idx: usize) void {
+    var i = start_idx;
+    const n = heap.len;
+    const item = heap[i];
+    while (true) {
+        const left = (i << 1) + 1;
+        if (left >= n) break;
+        const right = left + 1;
+        // Branchless child selection cuts ~50% of branch mispredictions in deep top-1024 sifts.
+        const use_right = right < n and isWorseItem(heap[right], heap[left]);
+        const worst = left + @intFromBool(use_right);
+        const child = heap[worst];
+        if (!isWorseItem(child, item)) break;
+        heap[i] = child;
+        i = worst;
+    }
+    heap[i] = item;
+}
+
+/// Selects top-K finite candidates via a `@Vector(8, f32)` SIMD threshold skip +
+/// 8-byte in-place stack binary min-heap (`#92`), applies nucleus top-P truncation on raw
 /// softmax probabilities (matching llama.cpp's `top_k -> top_p -> temp` chain),
 /// then applies temperature scaling and normalizes `buf[0..count]` to sum to 1.
 fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_k]Candidate) usize {
@@ -178,37 +208,60 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
     else
         @min(@as(usize, params.top_k), logits.len);
 
+    var heap: [Params.max_top_k]HeapItem = undefined;
     var count: usize = 0;
-    var min_val: f32 = std.math.inf(f32);
-    var min_idx: usize = 0;
-
-    for (logits, 0..) |val, idx| {
+    var idx: usize = 0;
+    while (idx < logits.len and count < k_limit) : (idx += 1) {
+        const val = logits[idx];
         if (!std.math.isFinite(val)) continue;
-        if (count < k_limit) {
-            buf[count] = .{ .id = @intCast(idx), .logit = val };
-            if (val < min_val) {
-                min_val = val;
-                min_idx = count;
+        heap[count] = .{ .logit = val, .id = @intCast(idx) };
+        count += 1;
+    }
+
+    if (idx < logits.len and k_limit > 0) {
+        // Floyd bottom-up heapify in O(k_limit) so `heap[0]` holds the current cutoff threshold.
+        if (k_limit > 1) {
+            var h: usize = k_limit >> 1;
+            while (h > 0) {
+                h -= 1;
+                siftDownMinHeap(heap[0..k_limit], h);
             }
-            count += 1;
-        } else if (val > min_val) {
-            buf[min_idx] = .{ .id = @intCast(idx), .logit = val };
-            var new_min = buf[0].logit;
-            var new_min_idx: usize = 0;
-            for (buf[1..count], 1..) |c, i| {
-                if (c.logit < new_min) {
-                    new_min = c.logit;
-                    new_min_idx = i;
+        }
+        var min_val: f32 = heap[0].logit;
+
+        // 8-wide SIMD skip: rejects ~98% of vocabulary blocks in 2 vector instructions.
+        // IEEE 754 `NaN > min_val` and `-inf > min_val` are both false; `+inf` is filtered in the rare scalar lane hit.
+        while (idx + 8 <= logits.len) : (idx += 8) {
+            const v: @Vector(8, f32) = logits[idx..][0..8].*;
+            const thresh: @Vector(8, f32) = @splat(min_val);
+            if (!@reduce(.Or, v > thresh)) continue;
+            inline for (0..8) |lane| {
+                const val = v[lane];
+                if (val > min_val and std.math.isFinite(val)) {
+                    heap[0] = .{ .logit = val, .id = @intCast(idx + lane) };
+                    siftDownMinHeap(heap[0..k_limit], 0);
+                    min_val = heap[0].logit;
                 }
             }
-            min_val = new_min;
-            min_idx = new_min_idx;
+        }
+
+        while (idx < logits.len) : (idx += 1) {
+            const val = logits[idx];
+            if (val > min_val and std.math.isFinite(val)) {
+                heap[0] = .{ .logit = val, .id = @intCast(idx) };
+                siftDownMinHeap(heap[0..k_limit], 0);
+                min_val = heap[0].logit;
+            }
         }
     }
 
     if (count == 0) {
         buf[0] = .{ .id = argmax(logits), .logit = 0, .prob = 1.0 };
         return 1;
+    }
+
+    for (heap[0..count], 0..) |item, i| {
+        buf[i] = .{ .id = item.id, .logit = item.logit };
     }
 
     // Sort descending by logit (lowest ID breaks ties).
@@ -295,4 +348,50 @@ test "position-keyed fixed seed is identical across sampleAt and verifyDraftAt (
     const bad_logits = [_]f32{ std.math.nan(f32), std.math.nan(f32), std.math.nan(f32) };
     _ = samp.sampleAt(&bad_logits, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 }, 0);
     _ = samp.sampleAt(&bad_logits, .{ .temperature = 1.0, .top_p = 0.9, .top_k = 2 }, 0);
+}
+
+test "SIMD min-heap top-K matches exact full sort across NaN, Inf, and tied logits (#92)" {
+    const gpa = std.testing.allocator;
+    const n: usize = 4099; // non-multiple of 8 to exercise SIMD + scalar tail
+    const logits = try gpa.alloc(f32, n);
+    defer gpa.free(logits);
+
+    var prng = std.Random.DefaultPrng.init(0x92_beef);
+    const rnd = prng.random();
+    for (logits, 0..) |*v, i| {
+        if (i % 97 == 0) {
+            v.* = std.math.nan(f32);
+        } else if (i % 131 == 0) {
+            v.* = std.math.inf(f32);
+        } else if (i % 137 == 0) {
+            v.* = -std.math.inf(f32);
+        } else if (i % 53 == 0) {
+            v.* = 4.25; // deliberate exact ties
+        } else {
+            v.* = rnd.floatNorm(f32) * 2.5;
+        }
+    }
+
+    var all: std.ArrayList(Candidate) = .empty;
+    defer all.deinit(gpa);
+    for (logits, 0..) |v, i| {
+        if (std.math.isFinite(v)) try all.append(gpa, .{ .id = @intCast(i), .logit = v });
+    }
+    std.sort.heap(Candidate, all.items, {}, struct {
+        fn lessThan(_: void, lhs: Candidate, rhs: Candidate) bool {
+            if (lhs.logit != rhs.logit) return lhs.logit > rhs.logit;
+            return lhs.id < rhs.id;
+        }
+    }.lessThan);
+
+    for ([_]u32{ 0, 5, 40, 256, 1024 }) |tk| {
+        var buf: [Params.max_top_k]Candidate = undefined;
+        const kept = buildDistribution(logits, .{ .temperature = 0.9, .top_p = 1.0, .top_k = tk }, &buf);
+        const exp_k: usize = if (tk == 0) Params.max_top_k else @as(usize, tk);
+        try std.testing.expectEqual(exp_k, kept);
+        for (0..kept) |i| {
+            try std.testing.expectEqual(all.items[i].id, buf[i].id);
+            try std.testing.expectEqual(all.items[i].logit, buf[i].logit);
+        }
+    }
 }

@@ -224,30 +224,56 @@ pub const MatchResult = struct {
     snapshot: ?*const RecurrentSnapshot = null,
 };
 
-const Node = struct {
-    /// Exact 64-token block stored on this edge (`undefined` for root).
-    tokens: [page_size]u32,
-    /// Hash of `tokens` for O(1) child rejection.
-    hash: u64,
-    /// Retained physical page ID in `PagePool` (`0xffff_ffff` for root).
-    phys_page: u32,
-    /// Depth in pages (`0` for root, `1` for first 64 tokens, ...).
-    depth: u32,
-    /// Parent node index (`null` for root).
-    parent: ?u32,
-    /// Child node indices.
-    children: std.ArrayList(u32) = .empty,
-    /// Optional host-RAM recurrent snapshot at the end of this page.
-    snapshot: ?RecurrentSnapshot = null,
+const no_node: u32 = std.math.maxInt(u32);
+
+const flag_alive: u8 = 1 << 0;
+const flag_pinned: u8 = 1 << 1;
+const flag_has_snapshot: u8 = 1 << 2;
+
+/// Hot radix node metadata (`56 B`, < 1 cache line — ~6x denser than AoS with inline tokens, `#92`).
+/// Cold 256-byte token blocks and optional `RecurrentSnapshot`s live in parallel SoA arrays.
+const NodeMeta = struct {
+    /// Hash of the 64-token block for O(1) child rejection.
+    hash: u64 = 0,
     /// Monotonic LRU access counter.
     lru_tick: u64 = 0,
-    /// Protected from automatic LRU eviction when pinned via `CachePolicy.pin` or `/v1/cache/pin` (`#69`).
-    pinned: bool = false,
-    /// Optional owner namespace hash (`0` = default) for instant post-compact / post-fork purge (`#69`).
+    /// Optional owner namespace hash (`0` = default) for instant purge (`#69`).
     namespace_hash: u64 = 0,
-    /// False when the node has been evicted and placed on the free list.
-    alive: bool = true,
+    /// Retained physical page ID in `PagePool` (`no_node` for root / dead).
+    phys_page: u32 = no_node,
+    /// Depth in pages (`0` for root, `1` for first 64 tokens, ...).
+    depth: u32 = 0,
+    /// Parent node index (`no_node` for root / dead).
+    parent: u32 = no_node,
+    /// Intrusive singly-linked child list head (`no_node` when leaf — 0 heap allocs per node).
+    first_child: u32 = no_node,
+    /// Next sibling in parent's intrusive child list (`no_node` at tail).
+    next_sibling: u32 = no_node,
+    /// Position in `RadixPageCache.leaves` (`no_node` when internal, root, or dead).
+    leaf_pos: u32 = no_node,
+    /// Bitmask: `flag_alive`, `flag_pinned`, `flag_has_snapshot`.
+    flags: u8 = 0,
+
+    inline fn isAlive(self: NodeMeta) bool {
+        return (self.flags & flag_alive) != 0;
+    }
+
+    inline fn isPinned(self: NodeMeta) bool {
+        return (self.flags & flag_pinned) != 0;
+    }
+
+    inline fn hasSnapshot(self: NodeMeta) bool {
+        return (self.flags & flag_has_snapshot) != 0;
+    }
+
+    inline fn setPinned(self: *NodeMeta, p: bool) void {
+        if (p) self.flags |= flag_pinned else self.flags &= ~flag_pinned;
+    }
 };
+
+inline fn edgeKey(parent_idx: u32, block_hash: u64) u64 {
+    return block_hash ^ (@as(u64, parent_idx) *% 0x9e3779b97f4a7c15);
+}
 
 fn hashBlock(tokens: *const [page_size]u32) u64 {
     var h: u64 = 0xcbf29ce484222325;
@@ -259,10 +285,19 @@ fn hashBlock(tokens: *const [page_size]u32) u64 {
 }
 
 /// Page-granular Copy-on-Write radix tree indexing immutable 64-token KV pages
-/// and host-RAM recurrent checkpoints (`#26`).
+/// and host-RAM recurrent checkpoints (`#26`, SoA + intrusive children + leaf index `#92`).
 pub const RadixPageCache = struct {
     gpa: Allocator,
-    nodes: std.ArrayList(Node) = .empty,
+    /// Hot per-node metadata (SoA).
+    meta: std.ArrayList(NodeMeta) = .empty,
+    /// Cold 64-token blocks parallel to `meta` (touched only on hash hit).
+    tokens: std.ArrayList([page_size]u32) = .empty,
+    /// Cold optional recurrent checkpoints parallel to `meta`.
+    snapshots: std.ArrayList(?RecurrentSnapshot) = .empty,
+    /// Compact dense list of all currently alive leaf node indices (`idx != 0, first_child == no_node`).
+    leaves: std.ArrayList(u32) = .empty,
+    /// O(1) `(parent_idx, block_hash) -> child_idx` index for high fan-out prefix matching.
+    child_index: std.AutoHashMapUnmanaged(u64, u32) = .{},
     free_nodes: std.ArrayList(u32) = .empty,
     tick: u64 = 0,
     checkpoint_bytes: usize = 0,
@@ -276,28 +311,30 @@ pub const RadixPageCache = struct {
             .gpa = gpa,
             .max_checkpoint_bytes = max_checkpoint_bytes,
         };
-        try self.nodes.append(gpa, .{
-            .tokens = @splat(0),
-            .hash = 0,
-            .phys_page = 0xffff_ffff,
-            .depth = 0,
-            .parent = null,
-            .lru_tick = 0,
-            .alive = true,
-        });
+        errdefer {
+            self.meta.deinit(gpa);
+            self.tokens.deinit(gpa);
+            self.snapshots.deinit(gpa);
+        }
+        try self.meta.append(gpa, .{ .flags = flag_alive });
+        try self.tokens.append(gpa, @splat(0));
+        try self.snapshots.append(gpa, null);
         return self;
     }
 
     /// Releases all retained physical pages back to `pool` and frees host memory.
     pub fn deinit(self: *RadixPageCache, pool: *PagePool) void {
-        for (self.nodes.items) |*node| {
-            if (node.alive) {
-                if (node.phys_page != 0xffff_ffff) pool.release(node.phys_page);
-                if (node.snapshot) |*snap| snap.deinit(self.gpa);
+        for (self.meta.items, self.snapshots.items) |m, *snap_slot| {
+            if (m.isAlive()) {
+                if (m.phys_page != no_node) pool.release(m.phys_page);
+                if (snap_slot.*) |*snap| snap.deinit(self.gpa);
             }
-            node.children.deinit(self.gpa);
         }
-        self.nodes.deinit(self.gpa);
+        self.meta.deinit(self.gpa);
+        self.tokens.deinit(self.gpa);
+        self.snapshots.deinit(self.gpa);
+        self.leaves.deinit(self.gpa);
+        self.child_index.deinit(self.gpa);
         self.free_nodes.deinit(self.gpa);
         self.* = undefined;
     }
@@ -325,22 +362,14 @@ pub const RadixPageCache = struct {
         for (0..max_full_pages) |page_i| {
             const block: *const [page_size]u32 = @ptrCast(prompt[page_i * page_size ..][0..page_size]);
             const h = hashBlock(block);
-            var found: ?u32 = null;
-            for (self.nodes.items[cur_idx].children.items) |child_idx| {
-                const child = &self.nodes.items[child_idx];
-                if (child.hash == h and std.mem.eql(u32, &child.tokens, block)) {
-                    found = child_idx;
-                    break;
-                }
-            }
-            const next_idx = found orelse break;
-            const child = &self.nodes.items[next_idx];
+            const next_idx = self.findChild(cur_idx, h, block) orelse break;
+            const child = &self.meta.items[next_idx];
             child.lru_tick = now;
             out_pages[page_i] = child.phys_page;
             cur_idx = next_idx;
-            if (child.snapshot != null) {
+            if (child.hasSnapshot()) {
                 best_pages = page_i + 1;
-                best_snap = &child.snapshot.?;
+                best_snap = &self.snapshots.items[next_idx].?;
             }
         }
 
@@ -392,36 +421,45 @@ pub const RadixPageCache = struct {
         for (0..n_pages) |page_i| {
             const block: *const [page_size]u32 = @ptrCast(tokens[page_i * page_size ..][0..page_size]);
             const h = hashBlock(block);
-            var found: ?u32 = null;
-            for (self.nodes.items[cur_idx].children.items) |child_idx| {
-                const child = &self.nodes.items[child_idx];
-                if (child.hash == h and std.mem.eql(u32, &child.tokens, block)) {
-                    found = child_idx;
-                    break;
-                }
-            }
-            if (found) |existing| {
-                self.nodes.items[existing].lru_tick = now;
-                if (pinned) self.nodes.items[existing].pinned = true;
+            if (self.findChild(cur_idx, h, block)) |existing| {
+                self.meta.items[existing].lru_tick = now;
+                if (pinned) self.meta.items[existing].setPinned(true);
                 cur_idx = existing;
             } else {
-                // Reserve child capacity BEFORE allocating/retaining so OOM cannot leak a page (#61).
-                try self.nodes.items[cur_idx].children.ensureUnusedCapacity(self.gpa, 1);
+                // Reserve all capacities BEFORE retaining the physical page so OOM cannot leak (#61).
+                try self.leaves.ensureUnusedCapacity(self.gpa, 1);
+                try self.child_index.ensureUnusedCapacity(self.gpa, 1);
                 const new_idx = try self.allocNode();
                 pool.retain(phys_pages[page_i]);
                 self.cached_pages += 1;
-                self.nodes.items[new_idx] = .{
-                    .tokens = block.*,
+
+                // If `cur_idx` (non-root) was a leaf, it now gains a child and leaves `leaves`.
+                if (cur_idx != 0 and self.meta.items[cur_idx].first_child == no_node) {
+                    self.removeLeafIndex(cur_idx);
+                }
+
+                const prev_first = self.meta.items[cur_idx].first_child;
+                self.meta.items[new_idx] = .{
                     .hash = h,
+                    .lru_tick = now,
+                    .namespace_hash = namespace_hash,
                     .phys_page = phys_pages[page_i],
                     .depth = @intCast(page_i + 1),
                     .parent = cur_idx,
-                    .lru_tick = now,
-                    .pinned = pinned,
-                    .namespace_hash = namespace_hash,
-                    .alive = true,
+                    .first_child = no_node,
+                    .next_sibling = prev_first,
+                    .leaf_pos = no_node,
+                    .flags = flag_alive | (if (pinned) flag_pinned else 0),
                 };
-                self.nodes.items[cur_idx].children.appendAssumeCapacity(new_idx);
+                self.tokens.items[new_idx] = block.*;
+                self.snapshots.items[new_idx] = null;
+                self.meta.items[cur_idx].first_child = new_idx;
+                self.addLeafIndexAssumeCapacity(new_idx);
+
+                const ek = edgeKey(cur_idx, h);
+                if (!self.child_index.contains(ek)) {
+                    self.child_index.putAssumeCapacityNoClobber(ek, new_idx);
+                }
                 cur_idx = new_idx;
             }
         }
@@ -432,11 +470,12 @@ pub const RadixPageCache = struct {
                 owned.deinit(self.gpa);
                 return;
             }
-            const leaf = &self.nodes.items[cur_idx];
-            if (leaf.snapshot) |*old| {
+            const leaf_meta = &self.meta.items[cur_idx];
+            if (self.snapshots.items[cur_idx]) |*old| {
                 self.checkpoint_bytes -= old.total_bytes;
                 old.deinit(self.gpa);
-                leaf.snapshot = null;
+                self.snapshots.items[cur_idx] = null;
+                leaf_meta.flags &= ~flag_has_snapshot;
             }
             // Evict lowest-value unpinned checkpoints if over host-RAM budget.
             while (self.checkpoint_bytes + owned.total_bytes > self.max_checkpoint_bytes) {
@@ -444,27 +483,28 @@ pub const RadixPageCache = struct {
             }
             if (self.checkpoint_bytes + owned.total_bytes <= self.max_checkpoint_bytes) {
                 self.checkpoint_bytes += owned.total_bytes;
-                leaf.snapshot = owned;
+                self.snapshots.items[cur_idx] = owned;
+                leaf_meta.flags |= flag_has_snapshot;
             } else {
                 owned.deinit(self.gpa);
             }
         }
     }
 
-    /// Cost-aware LRU eviction (`#69`): evicts the unpinned leaf node whose physical
-    /// page is only referenced by this cache (`pool.refCount(page) == 1`) with the
-    /// lowest `lru_tick * max(1, depth)` score (protecting deep, expensive-to-recompute
-    /// prefixes against shallow one-shot prompts).
+    /// Cost-aware LRU eviction (`#69`): scans only the compact `leaves` index (`O(L)`, `#92`)
+    /// to evict the unpinned leaf whose physical page is solely referenced by this cache
+    /// (`pool.refCount(page) == 1`) with the lowest `lru_tick * max(1, depth)` score.
     pub fn evictOneLeaf(self: *RadixPageCache, pool: *PagePool) bool {
         var best_idx: ?u32 = null;
         var best_score: u128 = std.math.maxInt(u128);
-        for (self.nodes.items[1..], 1..) |*node, i| {
-            if (!node.alive or node.pinned or node.children.items.len != 0) continue;
-            if (pool.refCount(node.phys_page) != 1) continue;
-            const score: u128 = @as(u128, node.lru_tick) * @max(@as(u128, 1), @as(u128, node.depth));
+        for (self.leaves.items) |idx| {
+            const m = &self.meta.items[idx];
+            if (m.isPinned()) continue;
+            if (pool.refCount(m.phys_page) != 1) continue;
+            const score: u128 = @as(u128, m.lru_tick) * @max(@as(u128, 1), @as(u128, m.depth));
             if (score < best_score) {
                 best_score = score;
-                best_idx = @intCast(i);
+                best_idx = idx;
             }
         }
         const victim_idx = best_idx orelse return false;
@@ -474,38 +514,37 @@ pub const RadixPageCache = struct {
 
     /// Immediately reclaims all leaf nodes exclusively owned by `namespace_hash`
     /// whose physical pages are not actively held by an in-flight request (`refCount == 1`),
-    /// preserving any shared ancestor pages (`children.len > 0`).
+    /// propagating bottom-up to parents in `O(L + K)` (`#92`, replacing the old `O(N^2)` scan).
     pub fn evictNamespace(self: *RadixPageCache, pool: *PagePool, namespace_hash: u64) NamespaceEvictStats {
         if (namespace_hash == 0) return .{};
         var out: NamespaceEvictStats = .{};
-        while (true) {
-            var victim_idx: ?u32 = null;
-            for (self.nodes.items[1..], 1..) |*node, i| {
-                if (!node.alive or node.children.items.len != 0) continue;
-                if (node.namespace_hash != namespace_hash) continue;
-                if (pool.refCount(node.phys_page) != 1) continue;
-                victim_idx = @intCast(i);
-                break;
+        var i: usize = 0;
+        while (i < self.leaves.items.len) {
+            const idx = self.leaves.items[i];
+            const m = &self.meta.items[idx];
+            if (m.namespace_hash != namespace_hash or pool.refCount(m.phys_page) != 1) {
+                i += 1;
+                continue;
             }
-            const vi = victim_idx orelse break;
-            if (self.nodes.items[vi].snapshot) |snap| {
+            if (self.snapshots.items[idx]) |snap| {
                 out.checkpoints_freed += 1;
                 out.checkpoint_bytes_freed += snap.total_bytes;
             }
-            self.removeLeaf(pool, vi);
+            // `removeLeaf` swap-removes `leaves[i]` and appends `parent` if `parent` became a leaf,
+            // so keeping `i` unchanged visits the swapped element and cascades bottom-up in O(L + K).
+            self.removeLeaf(pool, idx);
             out.pages_freed += 1;
         }
         return out;
     }
 
-    /// Sets `pinned` on all alive nodes belonging to `namespace_hash` (when pinning,
-    /// also pins their ancestor checkpoints so the prefix remains warm).
+    /// Sets `pinned` on all alive nodes belonging to `namespace_hash`.
     pub fn pinNamespace(self: *RadixPageCache, namespace_hash: u64, pinned: bool) u32 {
         if (namespace_hash == 0) return 0;
         var updated: u32 = 0;
-        for (self.nodes.items[1..]) |*node| {
-            if (node.alive and node.namespace_hash == namespace_hash) {
-                node.pinned = pinned;
+        for (self.meta.items[1..]) |*m| {
+            if (m.isAlive() and m.namespace_hash == namespace_hash) {
+                m.setPinned(pinned);
                 updated += 1;
             }
         }
@@ -516,10 +555,10 @@ pub const RadixPageCache = struct {
     pub fn stats(self: *const RadixPageCache) RadixStats {
         var pinned_pages: u32 = 0;
         var checkpoints: u32 = 0;
-        for (self.nodes.items[1..]) |*node| {
-            if (!node.alive) continue;
-            if (node.pinned) pinned_pages += 1;
-            if (node.snapshot != null) checkpoints += 1;
+        for (self.meta.items[1..]) |m| {
+            if (!m.isAlive()) continue;
+            if (m.isPinned()) pinned_pages += 1;
+            if (m.hasSnapshot()) checkpoints += 1;
         }
         return .{
             .cached_pages = self.cached_pages,
@@ -530,50 +569,120 @@ pub const RadixPageCache = struct {
         };
     }
 
+    fn findChild(self: *const RadixPageCache, parent_idx: u32, block_hash: u64, block: *const [page_size]u32) ?u32 {
+        // Fast O(1) hash lookup first (eliminates O(fan-out) scans on root / forked branches).
+        if (self.child_index.get(edgeKey(parent_idx, block_hash))) |c_idx| {
+            const cm = &self.meta.items[c_idx];
+            if (cm.hash == block_hash and std.mem.eql(u32, &self.tokens.items[c_idx], block)) {
+                return c_idx;
+            }
+        }
+        // Fallback sibling scan only on rare 64-bit hash collision.
+        var cur = self.meta.items[parent_idx].first_child;
+        while (cur != no_node) : (cur = self.meta.items[cur].next_sibling) {
+            const cm = &self.meta.items[cur];
+            if (cm.hash == block_hash and std.mem.eql(u32, &self.tokens.items[cur], block)) {
+                return cur;
+            }
+        }
+        return null;
+    }
+
+    inline fn addLeafIndexAssumeCapacity(self: *RadixPageCache, idx: u32) void {
+        std.debug.assert(idx != 0 and self.meta.items[idx].leaf_pos == no_node);
+        self.meta.items[idx].leaf_pos = @intCast(self.leaves.items.len);
+        self.leaves.appendAssumeCapacity(idx);
+    }
+
+    inline fn removeLeafIndex(self: *RadixPageCache, idx: u32) void {
+        const pos = self.meta.items[idx].leaf_pos;
+        std.debug.assert(pos != no_node and self.leaves.items[pos] == idx);
+        const last_idx = self.leaves.pop().?;
+        if (pos < self.leaves.items.len) {
+            self.leaves.items[pos] = last_idx;
+            self.meta.items[last_idx].leaf_pos = pos;
+        }
+        self.meta.items[idx].leaf_pos = no_node;
+    }
+
     fn evictOldestCheckpoint(self: *RadixPageCache, protect_idx: u32) bool {
         var best_idx: ?u32 = null;
         var best_score: u128 = std.math.maxInt(u128);
-        for (self.nodes.items[1..], 1..) |*node, i| {
-            if (!node.alive or node.pinned or node.snapshot == null) continue;
+        for (self.meta.items[1..], 1..) |m, i| {
+            if (!m.isAlive() or m.isPinned() or !m.hasSnapshot()) continue;
             if (@as(u32, @intCast(i)) == protect_idx) continue;
-            const score: u128 = @as(u128, node.lru_tick) * @max(@as(u128, 1), @as(u128, node.depth));
+            const score: u128 = @as(u128, m.lru_tick) * @max(@as(u128, 1), @as(u128, m.depth));
             if (score < best_score) {
                 best_score = score;
                 best_idx = @intCast(i);
             }
         }
         const victim_idx = best_idx orelse return false;
-        const node = &self.nodes.items[victim_idx];
-        if (node.snapshot) |*snap| {
+        if (self.snapshots.items[victim_idx]) |*snap| {
             self.checkpoint_bytes -= snap.total_bytes;
             snap.deinit(self.gpa);
-            node.snapshot = null;
+            self.snapshots.items[victim_idx] = null;
         }
+        self.meta.items[victim_idx].flags &= ~flag_has_snapshot;
         return true;
     }
 
     fn removeLeaf(self: *RadixPageCache, pool: *PagePool, idx: u32) void {
-        const node = &self.nodes.items[idx];
-        std.debug.assert(node.alive and node.children.items.len == 0);
-        if (node.parent) |p_idx| {
-            const p_children = &self.nodes.items[p_idx].children;
-            for (p_children.items, 0..) |c, ci| {
-                if (c == idx) {
-                    _ = p_children.swapRemove(ci);
+        const m = &self.meta.items[idx];
+        std.debug.assert(idx != 0 and m.isAlive() and m.first_child == no_node);
+        const p_idx = m.parent;
+        const h = m.hash;
+        const phys = m.phys_page;
+
+        // 1. Remove from `leaves` (frees 1 slot, so adding `parent` below never reallocates).
+        self.removeLeafIndex(idx);
+
+        // 2. Unlink from parent's intrusive singly-linked child list and update `child_index`.
+        if (p_idx != no_node) {
+            var prev: u32 = no_node;
+            var cur = self.meta.items[p_idx].first_child;
+            while (cur != no_node) {
+                const nxt = self.meta.items[cur].next_sibling;
+                if (cur == idx) {
+                    if (prev == no_node) {
+                        self.meta.items[p_idx].first_child = nxt;
+                    } else {
+                        self.meta.items[prev].next_sibling = nxt;
+                    }
                     break;
                 }
+                prev = cur;
+                cur = nxt;
+            }
+            const ek = edgeKey(p_idx, h);
+            if (self.child_index.get(ek)) |indexed| {
+                if (indexed == idx) {
+                    _ = self.child_index.remove(ek);
+                    // Re-index any rare colliding sibling sharing `(p_idx, h)`.
+                    var sib = self.meta.items[p_idx].first_child;
+                    while (sib != no_node) : (sib = self.meta.items[sib].next_sibling) {
+                        if (self.meta.items[sib].hash == h) {
+                            self.child_index.putAssumeCapacity(ek, sib);
+                            break;
+                        }
+                    }
+                }
+            }
+            // If parent (non-root) now has zero children, it becomes a leaf immediately.
+            if (p_idx != 0 and self.meta.items[p_idx].first_child == no_node) {
+                self.addLeafIndexAssumeCapacity(p_idx);
             }
         }
-        if (node.snapshot) |*snap| {
+
+        // 3. Release snapshot & physical KV page, recycle node index.
+        if (self.snapshots.items[idx]) |*snap| {
             self.checkpoint_bytes -= snap.total_bytes;
             snap.deinit(self.gpa);
-            node.snapshot = null;
+            self.snapshots.items[idx] = null;
         }
-        pool.release(node.phys_page);
+        pool.release(phys);
         self.cached_pages -= 1;
-        node.phys_page = 0xffff_ffff;
-        node.parent = null;
-        node.alive = false;
+        self.meta.items[idx] = .{};
         self.free_nodes.append(self.gpa, idx) catch |err| std.log.warn("radix free_nodes append failed: {t}", .{err});
     }
 
@@ -581,8 +690,13 @@ pub const RadixPageCache = struct {
         if (self.free_nodes.items.len > 0) {
             return self.free_nodes.pop().?;
         }
-        const idx: u32 = @intCast(self.nodes.items.len);
-        try self.nodes.append(self.gpa, undefined);
+        try self.meta.ensureUnusedCapacity(self.gpa, 1);
+        try self.tokens.ensureUnusedCapacity(self.gpa, 1);
+        try self.snapshots.ensureUnusedCapacity(self.gpa, 1);
+        const idx: u32 = @intCast(self.meta.items.len);
+        self.meta.appendAssumeCapacity(.{});
+        self.tokens.appendAssumeCapacity(undefined);
+        self.snapshots.appendAssumeCapacity(null);
         return idx;
     }
 };

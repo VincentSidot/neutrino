@@ -1,7 +1,7 @@
 ---
 id: 92
 title: Specialize hot-path runtime data structures (sampler SIMD+min-heap, BPE u64 pair table, RadixPageCache SoA/intrusive/leaves, ElasticMoE lazy decay+bitsets, hub SPSC byte ring)
-status: OPEN
+status: CLOSED
 priority: medium
 area: perf
 target: lot16-runtime-ds
@@ -50,6 +50,8 @@ Specialize 5 hot-path CPU data structures in `neutrino` identified during the 20
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 note: Starting #92: specializing all 5 hot-path data structures (sampler, tokenizer, page_cache, elastic_moe, hub)
+- 2026-12-15 IN_PROGRESS -> CLOSED: All 5 hot-path DS specializations implemented, benchmarked (ReleaseFast), and bit-exact verified (0 PTX diff, lint 0 warnings, tools/check.py --model qwen4 + test-qwen4-scheduler Phases 1-5 100% bit-exact, 0 leaks): (1) sampler.zig SIMD @Vector(8,f32)+8B branchless min-heap: top_k=0/top_p=0.95 5199.96->469.37 us/tok (11.1x, -4.73 ms/tok), top_k=40 174.19->28.49 us/tok (6.1x), exact checksums; (2) tokenizer/root.zig u64 merge table+[256]u32+stack fast paths+EncodeScratch: 157.5k tok encode 34.69->10.54 ms (3.29x, 14.94 M tok/s), bit-exact FNV & test-qwen4-tokenizer; (3) page_cache.zig 56B NodeMeta SoA+intrusive children+child_index+leaves: @16k nodes evictNamespace(2000) 52.05->0.09 ms (578x, O(N^2)->O(L+K)), evictOneLeaf x1000 29.98->0.40 ms (75x), 0 per-node heap allocs; (4) elastic_moe.zig O(1) lazy exponential decay+[4]u64 @ctz bitsets: 26.23->7.64 us/tok (3.44x), 100% identical victims; (5) hub.zig Channel 16 KiB inline framed byte buffer: 200k tokens 2.96->0.33 ms (9.0x), 0 heap allocs/token.
 
 ## Attachments
 

@@ -5,24 +5,15 @@ generic across architectures while tackling a modern hybrid-attention MoE with
 Hyper-Connections and an offloaded Per-Layer N-Gram Embedding table (PLE /
 Engram).
 
-> Status: **End-to-end validated, deeply optimized (`phases_graph`, Lot 4c), and
-> running native MTP (`blk.40`, Lot 5) speculative decoding (bit-exact against
-> neutrino's own `-Dact-bits=8` single-step decode, which sits at `p1` KL
-> `7.0–7.6e-3` and `long1` ppl `4.9507` vs `llama.cpp` `4.9170`) on RTX 3090
-> (2026-12-08, updated 2026-12-11).** Single-token decode hits **173.9–185.6
-> tok/s** (ctx ~76, **+28–36 % faster than `llama.cpp` CUDA `136.5 tok/s`**,
-> peak **20,186 MiB**) and **167.7 tok/s** (ctx ~2180 sparse top-512). Native
-> MTP (`blk.40`, sharing `token_embd` + `output` with 0 duplication,
-> `-Dmax-rows=3`, adaptive `K ∈ {1, 2}` gated on `top1 − top2 ≥ 1.5`, peak
-> **20,900 MiB**) hits **208–247 tok/s** across diverse prose/code workloads
-> (mean **228.0 tok/s**, **+31.6 % faster than `llama.cpp` MTP `187.4 tok/s`**
-> on the exact same prompt) and **274.0 tok/s** on sparse recall at ctx 2048 —
-> **100 % bit-exact against neutrino's own `-Dact-bits=8` greedy decode** (see
-> `docs/STATE.md` for `-Dact-bits=16` vs `-Dact-bits=8` precision comparison).
-> Facts marked `[gguf]` were read directly from the downloaded Unsloth
-> `UD-IQ4_XS` shards with `tools/gguf_list.py --meta`, and operator equations
-> were verified against `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp` and
-> `common/speculative.cpp`).
+> Status: **Production serving target (updated 2026-12-15).** Single-token decode
+> `185.6 tok/s`, native MTP (`blk.40`) `241–343 tok/s`, batched prefill `4,591 tok/s`,
+> `B=8` multi-client `415 tok/s` (1M pooled ctx, SealKV `q4_1` + 2-tier host KV +
+> Elastic MoE VRAM, `<= 22 GiB` peak). See [docs/STATE.md](../STATE.md) for current
+> benchmarks and precision policy, and [docs/design/qwen4-notebook.md](../design/qwen4-notebook.md)
+> for the full lot history.
+> Facts marked `[gguf]` were read directly from the Unsloth `UD-IQ4_XS` shards
+> with `tools/gguf_list.py --meta`, and operator equations were verified against
+> `llama.cpp` `4e79b8616` (`src/models/qwen4exp.cpp` and `common/speculative.cpp`).
 
 ## Weights on disk `[gguf]`
 
@@ -385,9 +376,9 @@ Verified on RTX 3090 via `zig build test-qwen4-multiclient` (`-Dmax-rows=8 -Dmax
 | **`1M` pooled ctx (after `#25` tuning)** | **`21,231 MiB` (`20.73 GiB`)** | `6,400 MiB` | **`144.3 tok/s`** (`6.93 ms`) | **`196.9 tok/s`** (`10.16 ms`) | **`305.1 tok/s`** (`13.11 ms`, `76.3/cli`) | **`415.4 tok/s`** (`19.26 ms`, `51.9/cli`, **`+11.3 %`**) |
 | **`32k` in-VRAM (`kv=q4_1`)** | **`21,009 MiB` (`20.52 GiB`)** | `0 MiB` | **`144.6 tok/s`** (`6.92 ms`) | **`204.9 tok/s`** (`9.76 ms`) | **`316.0 tok/s`** (`12.66 ms`, `79.0/cli`) | **`429.0 tok/s`** (`18.65 ms`, `53.6/cli`) |
 
-## Next steps
+## Current status
 
-1. **Lot 6 — KV cache compression & host RAM offload**: reduce QSA KV VRAM
-   pressure for long contexts (`>= 32k`) and test RAM offload strategies.
-2. **Default target switch**: make `qwen4_35b_a3b` the default `-Dtarget-model`
-   once long-context fingerprints are locked in `tests/fingerprints.json`.
+All planned Qwen4-35B-A3B serving lots (SealKV 4-bit, 1M 2-tier host KV, L3 disk
+cache, continuous batching, Elastic MoE VRAM, native MTP, batched `r=1024` prefill,
+and multimodal auxiliary engines) are implemented and verified. See
+[docs/STATE.md](../STATE.md) for current numbers and open leads.

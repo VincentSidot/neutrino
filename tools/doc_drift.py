@@ -211,11 +211,12 @@ def check_src_subsystems(root: str, dev_doc: str) -> list[str]:
 
 def check_markdown_links(root: str) -> list[str]:
     doc_files = [README_PATH, AGENTS_PATH, AI_ONBOARDING_PATH]
-    odir = os.path.join(root, ONBOARDING_DIR)
-    if os.path.isdir(odir):
-        for name in sorted(os.listdir(odir)):
-            if name.endswith(".md"):
-                doc_files.append(f"{ONBOARDING_DIR}/{name}")
+    for subdir in (ONBOARDING_DIR, "docs/tooling"):
+        sdir = os.path.join(root, subdir)
+        if os.path.isdir(sdir):
+            for name in sorted(os.listdir(sdir)):
+                if name.endswith(".md"):
+                    doc_files.append(f"{subdir}/{name}")
     warns: list[str] = []
     for rel in doc_files:
         full_doc = os.path.join(root, rel)

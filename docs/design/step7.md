@@ -1,5 +1,8 @@
 # Step 7: what to decide before writing it
 
+> **Archived design brief (2026-11-24, Inkling 2 Mini).** Step 7 is complete; see
+> [docs/STATE.md](../STATE.md) and [qwen4-notebook.md](qwen4-notebook.md) for current state.
+
 Roadmap step 7 is prefill, speculative decoding and an OpenAI-compatible
 server. This page is the brief for it: what is known, what the owner has to
 decide, the order of work proposed and the first measurement to make. Nothing
@@ -7,8 +10,7 @@ of it is implemented. Written 2026-11-24.
 
 Sources: `docs/STATE.md`; the notebook (`architecture.md`), sections 30 to
 33; the readings of Strata, Basalt and llamAmpere (section 32, by reader
-agents, not checked line by line); the two outside reviews in
-`docs/reviews/`.
+agents, not checked line by line); and the Nov 2026 external reviews.
 
 ## What the step is for, and how it is measured
 

@@ -89,7 +89,7 @@ python3 tools/bench.py build candidate -Dprofile=solo-32k
 python3 tools/bench.py ab zig-out/bench/baseline zig-out/bench/candidate
 ```
 
-Additional tools:
+Additional tools (full index in [docs/tooling/README.md](../tooling/README.md)):
 - `tools/bench.py trace TAG BIN` · `tools/budget.py TABLE` · `tools/clock_table.py LOG MHZ`
 - `tools/kernels.py {occupancy,pressure,lines}` · `tools/sass_kernel.py` · `tools/sass_budget.py` · `tools/ptx_same.py`
 - `tools/gpu_sanitizer.py` (`memcheck`, `racecheck`, `initcheck`, `synccheck`)

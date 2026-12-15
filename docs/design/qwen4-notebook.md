@@ -170,3 +170,23 @@ what is true now. Inkling 2 Mini's experiment notebook remains in
   `top_k=0` (`#59`); multi-client bounds & `abi.Step` offset asserts (`#60`);
   HTML escaping, `u64` KV metrics, role/tool validation, OOM page cleanup (`#61`);
   bit-exact pass-size prefill state invariance across `64..1024` (`#55`).
+
+## Lot 13 — Multimodal Engines, L3 Disk Cache, VramArbiter & QA Hardening (2026-12-12..15)
+
+- **Vision (`#67`, `src/vision/`):** Pure-Zig INT8 `RHT128` ViT (`0 -> 454 MiB`,
+  `82.5 ms` @ `640x488`, `177.7 ms` @ `1280x720`, `6.14x` vs BF16, `0 MiB` at rest).
+- **L3 NVMe KV Disk Cache (`#68`–`#69`):** `.kv_disk_dir` cold store keyed by
+  `cache_namespace`, `POST /v1/cache/pin`, `DELETE /v1/cache/namespace/:ns`,
+  plus zero-invalidation `allowed_tools` / `tool_mode` sampler masking (`#70`).
+- **Native Audio (`#72`–`#74`, `#87`, `#104`–`#105`, `src/audio/`):**
+  - Cohere Transcribe 2.0 Nano STT (`Q4_K`, `172 ms` on 11 s audio = `64x RT`, `0 -> ~0.85 GiB`).
+  - VoXtream3 + Mimi Streaming TTS (CUDA Graphs, `18.8–32.7 ms` TTFA, `< 5 ms` barge-in, 6-slot style LRU, `0 -> ~0.72–0.94 GiB`).
+  - `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`, `9.7 ms` E2E for EOU/barge-in/mood, `0 -> 800 MiB`).
+- **Ephemeral Image Gen / Edit (`#83`, `src/image_gen/`):** `int8_convrot`
+  Qwen-Image-2.1 (`3.22 s` warm / `1.81 s` TaylorSeer) & Ideogram 4.6 (`8.02 s`
+  TE-hit / `5.28 s` TaylorSeer), stage-by-stage at **`0 MiB`** VRAM at rest.
+- **Serving & QA (`#57`, `#81`, `#88`–`#90`, `#103`, `#108`):** `VramArbiter v2`
+  (`/v1/vram/{status,budget,policy,workflows}`), `.zon`/`.json` `--config`,
+  `NEUTRINO_LOG` structured logging, `voice-1m` profile, 100% Qwen4 kernel audit
+  (`#57`), and `tools/qa.py` / `sass_budget.py` / `gpu_sanitizer.py` / `doc_drift.py`.
+  See [docs/STATE.md](../STATE.md) for current headline numbers.

@@ -528,6 +528,7 @@ fn dispatchRequest(
 
 test {
     _ = transport;
+    _ = chat_http;
     _ = control_http;
     _ = vision_http;
 }

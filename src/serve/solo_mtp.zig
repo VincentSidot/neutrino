@@ -94,21 +94,25 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         try self.main_gpu.enqueue(.phases_graph);
 
         var next_tok: u32 = 0;
-        if (req.opts.sampling.isGreedy() and !req.tool_mask.needsHostLogits(req.in_thinking)) {
+        if (req.opts.sampling.isGreedy() and !req.tool_mask.needsHostLogits(req.thinking.in_thinking)) {
             var top1: [2]u32 = undefined;
             try self.main_gpu.readInts("top1", &top1);
             next_tok = top1[0];
-            if (req.tool_mask.blocksTop1(next_tok, req.in_thinking)) {
+            if (req.tool_mask.blocksTop1(next_tok, req.thinking.in_thinking)) {
                 try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
-                req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.in_thinking);
-                next_tok = req.samp.sampleAt(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
+                req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.thinking.in_thinking);
+                const sampled = req.samp.sampleAtWithEntropy(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
+                next_tok = sampled.token;
+                req.recordEntropy(sampled.entropy);
             }
         } else {
             try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
             if (req.tool_mask.isEnabled()) {
-                req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.in_thinking);
+                req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.thinking.in_thinking);
             }
-            next_tok = req.samp.sampleAt(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
+            const sampled = req.samp.sampleAtWithEntropy(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
+            next_tok = sampled.token;
+            req.recordEntropy(sampled.entropy);
         }
         try cuda.memory.copyDtoDAsync(self.prev_h_dev, self.main_gpu.registerPtr("res_hc", 0), hc_row_bytes, self.main_gpu.stream);
         try self.main_gpu.wait();
@@ -125,7 +129,9 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
     const mtp = &self.mtp_gpu.?;
     const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
     const rem_ctx = Self.max_ctx - req.pos - 1;
-    const lookup_max_k: u32 = @intCast(@min(@as(usize, max_rows - 1), @min(rem_gen - 1, rem_ctx)));
+    const raw_lookup_max_k: u32 = @intCast(@min(@as(usize, max_rows - 1), @min(rem_gen - 1, rem_ctx)));
+    // Prevent MTP / prompt-lookup drafts from overshooting `thinking_budget_tokens` (#110).
+    const lookup_max_k: u32 = req.thinking.maxDraftTokens(self.tok.think_end_id, raw_lookup_max_k);
     const mtp_max_k: u32 = @min(lookup_max_k, 5);
     if (lookup_max_k == 0) {
         try exitSoloMtp(self);
@@ -238,8 +244,9 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
 
     var accepted: u32 = 0;
     var emitted: [max_rows]u32 = undefined;
+    var emitted_entropy: [max_rows]f32 = @splat(std.math.nan(f32));
     const mask_on = req.tool_mask.isEnabled();
-    var sim_thinking = req.in_thinking;
+    var sim_thinking = req.thinking.in_thinking;
     if (req.opts.sampling.isGreedy()) {
         var verify_top1: [2 * max_rows]u32 = undefined;
         try self.main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
@@ -293,8 +300,9 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         while (i < actual_k) : (i += 1) {
             const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
             if (mask_on) req.tool_mask.applyMask(row_logits, self.tok.vocab, sim_thinking);
-            const outcome = req.samp.verifyDraftAt(pass_tokens[i + 1], row_logits, req.opts.sampling, req.pos + i);
+            const outcome = req.samp.verifyDraftAtWithEntropy(pass_tokens[i + 1], row_logits, req.opts.sampling, req.pos + i);
             emitted[i] = outcome.token;
+            emitted_entropy[i] = outcome.entropy;
             var next_thinking = sim_thinking;
             if (self.tok.think_start_id) |ts| {
                 if (outcome.token == ts) next_thinking = true;
@@ -316,7 +324,9 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         if (accepted == actual_k) {
             const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
             if (mask_on) req.tool_mask.applyMask(bonus_logits, self.tok.vocab, sim_thinking);
-            emitted[actual_k] = req.samp.sampleAt(bonus_logits, req.opts.sampling, req.pos + actual_k);
+            const bonus = req.samp.sampleAtWithEntropy(bonus_logits, req.opts.sampling, req.pos + actual_k);
+            emitted[actual_k] = bonus.token;
+            emitted_entropy[actual_k] = bonus.entropy;
         }
     }
 
@@ -330,6 +340,7 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
     // and the `ssm_state` ring slot for token `i`, never overshooting past EOS).
     var committed: u32 = 0;
     for (0..n_emit) |i| {
+        req.recordEntropy(emitted_entropy[i]);
         req.pos += 1;
         committed += 1;
         try self.commitEmittedToken(req, emitted[i]);

@@ -349,7 +349,13 @@ pub fn Scheduler(comptime Spec: type) type {
                     self.tok.tool_call_start_id,
                     self.tok.tool_call_end_id,
                 ),
-                .in_thinking = (opts.reasoning_effort != .off),
+                .thinking = common.ThinkingBudget.init(
+                    opts.reasoning_effort,
+                    opts.thinking_budget_tokens,
+                    prompt_tokens,
+                    self.tok.think_start_id,
+                    self.tok.think_end_id,
+                ),
                 .t_submit = now,
                 .stats = stats,
                 .images = images,
@@ -638,8 +644,10 @@ pub fn Scheduler(comptime Spec: type) type {
                         const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
                         break :blk rem_gen >= 2 and
                             (req.pos + 2 < max_ctx) and
-                            !req.tool_mask.needsHostLogits(req.in_thinking) and
-                            (req.opts.probe_logit_ids == null or req.stats.probe_logits != null);
+                            !req.tool_mask.needsHostLogits(req.thinking.in_thinking) and
+                            !req.thinking.shouldForceClose(self.tok.think_end_id) and
+                            (req.opts.probe_logit_ids == null or req.stats.probe_logits != null) and
+                            (!req.opts.include_entropy or req.stats.first_step_entropy != null or !req.opts.sampling.isGreedy());
                     };
 
                 if (solo_mtp_eligible) {
@@ -1071,9 +1079,11 @@ pub fn Scheduler(comptime Spec: type) type {
                 row_pos[bi] = @intCast(req.pos);
                 row_rope_delta[bi] = req.rope_delta;
                 row_slot[bi] = req.slot.?;
-                if (!req.opts.sampling.isGreedy() or
-                    req.tool_mask.needsHostLogits(req.in_thinking) or
-                    (req.opts.probe_logit_ids != null and req.stats.probe_logits == null))
+                const force_think_end = req.thinking.shouldForceClose(self.tok.think_end_id);
+                if (!force_think_end and (!req.opts.sampling.isGreedy() or
+                    req.tool_mask.needsHostLogits(req.thinking.in_thinking) or
+                    (req.opts.probe_logit_ids != null and req.stats.probe_logits == null) or
+                    (req.opts.include_entropy and req.stats.first_step_entropy == null)))
                 {
                     need_host_logits = true;
                 }
@@ -1100,9 +1110,13 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.main_gpu.readInts("top1", top1_buf[0 .. 2 * b_len]);
                 for (batch, 0..) |req_idx, bi| {
                     const req = &self.requests.items[req_idx];
-                    next_toks[bi] = top1_buf[2 * bi];
-                    if (req.tool_mask.blocksTop1(next_toks[bi], req.in_thinking)) {
-                        need_host_logits = true;
+                    if (req.thinking.shouldForceClose(self.tok.think_end_id)) {
+                        next_toks[bi] = self.tok.think_end_id.?;
+                    } else {
+                        next_toks[bi] = top1_buf[2 * bi];
+                        if (req.tool_mask.blocksTop1(next_toks[bi], req.thinking.in_thinking)) {
+                            need_host_logits = true;
+                        }
                     }
                 }
             }
@@ -1110,6 +1124,10 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.main_gpu.readRows("logits", self.logits_batch[0 .. b_len * vocab_size_c]);
                 for (batch, 0..) |req_idx, bi| {
                     const req = &self.requests.items[req_idx];
+                    if (req.thinking.shouldForceClose(self.tok.think_end_id)) {
+                        next_toks[bi] = self.tok.think_end_id.?;
+                        continue;
+                    }
                     const row_logits = self.logits_batch[bi * vocab_size_c ..][0..vocab_size_c];
                     if (req.opts.probe_logit_ids) |pids| {
                         if (req.stats.probe_logits == null) {
@@ -1119,9 +1137,11 @@ pub fn Scheduler(comptime Spec: type) type {
                         }
                     }
                     if (req.tool_mask.isEnabled()) {
-                        req.tool_mask.applyMask(row_logits, self.tok.vocab, req.in_thinking);
+                        req.tool_mask.applyMask(row_logits, self.tok.vocab, req.thinking.in_thinking);
                     }
-                    next_toks[bi] = req.samp.sampleAt(row_logits, req.opts.sampling, req.pos);
+                    const sampled = req.samp.sampleAtWithEntropy(row_logits, req.opts.sampling, req.pos);
+                    next_toks[bi] = sampled.token;
+                    req.recordEntropy(sampled.entropy);
                 }
             }
 
@@ -1184,31 +1204,33 @@ pub fn Scheduler(comptime Spec: type) type {
             if (self.tok.think_start_id) |ts| {
                 if (id == ts) {
                     if (try self.flushDecoder(req)) return true;
-                    req.in_thinking = true;
+                    _ = req.thinking.onToken(id, self.tok.think_start_id, self.tok.think_end_id);
                     return false;
                 }
             }
             if (self.tok.think_end_id) |te| {
                 if (id == te) {
                     if (try self.flushDecoder(req)) return true;
-                    req.in_thinking = false;
+                    _ = req.thinking.onToken(id, self.tok.think_start_id, self.tok.think_end_id);
                     return false;
                 }
             }
+            const ev = req.thinking.onToken(id, self.tok.think_start_id, self.tok.think_end_id);
+            if (ev == .reasoning_token) req.stats.thinking_tokens = req.thinking.emitted;
             const piece = self.tok.tokenBytes(id);
             if (req.tool_mask.isEnabled()) {
-                req.tool_mask.onToken(id, piece, req.in_thinking);
+                req.tool_mask.onToken(id, piece, req.thinking.in_thinking);
             }
             self.delta_buf.clearRetainingCapacity();
             try req.stream_dec.push(piece, self.gpa, &self.delta_buf);
-            const kind: session.DeltaKind = if (req.in_thinking) .reasoning else .content;
+            const kind: session.DeltaKind = if (req.thinking.in_thinking) .reasoning else .content;
             return try req.stop_matcher.push(self.gpa, kind, self.delta_buf.items, req.sink);
         }
 
         fn flushDecoder(self: *Self, req: *Request) Error!bool {
             self.delta_buf.clearRetainingCapacity();
             try req.stream_dec.flush(self.gpa, &self.delta_buf);
-            const kind: session.DeltaKind = if (req.in_thinking) .reasoning else .content;
+            const kind: session.DeltaKind = if (req.thinking.in_thinking) .reasoning else .content;
             return try req.stop_matcher.push(self.gpa, kind, self.delta_buf.items, req.sink);
         }
 
@@ -1305,6 +1327,45 @@ test "scheduler generic per_slot_states and kv_full_buffers match Qwen4 layout" 
         }
     }
     try std.testing.expectEqual(@as(usize, 30), ssm_ring_count);
+}
+
+test "scheduler Request tracks first_step_entropy, mean_entropy, and thinking budget (#110)" {
+    const io = std.testing.io;
+    var req: Request = .{
+        .id = 1,
+        .status = .decoding,
+        .opts = .{ .reasoning_effort = .high, .thinking_budget_tokens = 2 },
+        .sink = null,
+        .prompt_len = 3,
+        .samp = sampler.Sampler.init(1),
+        .stop_matcher = common.StopMatcher.init(&.{}),
+        .thinking = common.ThinkingBudget.init(.high, 2, &.{ 1, 2, 151667 }, 151667, 151668),
+        .t_submit = std.Io.Timestamp.now(io, .awake),
+    };
+
+    // Step 0 records first_step_entropy and initializes mean_entropy.
+    req.recordEntropy(1.2);
+    try std.testing.expect(@abs(req.stats.first_step_entropy.? - 1.2) < 1e-5);
+    try std.testing.expect(@abs(req.stats.mean_entropy.? - 1.2) < 1e-5);
+    req.stats.completion_tokens = 1;
+
+    // Step 1 updates mean_entropy without overwriting first_step_entropy.
+    req.recordEntropy(0.4);
+    try std.testing.expect(@abs(req.stats.first_step_entropy.? - 1.2) < 1e-5);
+    try std.testing.expect(@abs(req.stats.mean_entropy.? - 0.8) < 1e-5);
+
+    // Non-finite entropy observations are ignored.
+    req.recordEntropy(std.math.nan(f32));
+    try std.testing.expect(@abs(req.stats.mean_entropy.? - 0.8) < 1e-5);
+
+    // Budget forces </think> after 2 reasoning tokens.
+    try std.testing.expect(!req.thinking.shouldForceClose(151668));
+    _ = req.thinking.onToken(10, 151667, 151668);
+    _ = req.thinking.onToken(11, 151667, 151668);
+    try std.testing.expect(req.thinking.shouldForceClose(151668));
+    _ = req.thinking.onToken(151668, 151667, 151668);
+    try std.testing.expect(!req.thinking.in_thinking);
+    try std.testing.expect(!req.thinking.shouldForceClose(151668));
 }
 
 test {

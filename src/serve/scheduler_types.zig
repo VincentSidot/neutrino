@@ -198,7 +198,11 @@ pub const Request = struct {
     tool_mask: tool_mask.ToolMask = .{},
     stream_dec: tokenizer.StreamDecoder = .{},
     stop_matcher: common.StopMatcher,
-    in_thinking: bool = false,
+    /// Mid-generation thinking state & optional soft `</think>` token budget (`#110`).
+    thinking: common.ThinkingBudget = .{},
+    /// Running top-k logit entropy accumulator (`#110`).
+    entropy_sum: f64 = 0.0,
+    entropy_steps: u32 = 0,
     /// Timing & stats.
     t_submit: std.Io.Timestamp,
     t_decode_start: ?std.Io.Timestamp = null,
@@ -235,6 +239,17 @@ pub const Request = struct {
     pub fn generatedSlice(self: *const Request) []const u32 {
         if (self.tokens.items.len <= self.prompt_len) return &.{};
         return self.tokens.items[self.prompt_len..];
+    }
+
+    /// Records one host-side top-k logit Shannon entropy observation (nats, `#110`).
+    pub fn recordEntropy(self: *Request, h: f32) void {
+        if (!std.math.isFinite(h)) return;
+        if (self.stats.first_step_entropy == null and self.stats.completion_tokens == 0) {
+            self.stats.first_step_entropy = h;
+        }
+        self.entropy_sum += @as(f64, h);
+        self.entropy_steps += 1;
+        self.stats.mean_entropy = @floatCast(self.entropy_sum / @as(f64, @floatFromInt(self.entropy_steps)));
     }
 };
 

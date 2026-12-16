@@ -140,6 +140,8 @@ pub fn handleChatCompletions(
             .seed = payload.seed orelse 0,
         },
         .reasoning_effort = effort,
+        .thinking_budget_tokens = openai.resolveThinkingBudget(payload, effort),
+        .include_entropy = payload.include_entropy orelse false,
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
@@ -482,6 +484,46 @@ const CollectContext = struct {
     }
 };
 
+/// Formats the final SSE `data: {...}\n\ndata: [DONE]\n\n` frame for
+/// `/v1/chat/completions`, including optional `thinking_tokens` and logit
+/// entropy signals inside `usage` (`#110`).
+pub fn formatChatFinalSseChunk(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    model: []const u8,
+    req_id: u64,
+    created: i64,
+    finish_str: []const u8,
+    stats: common.GenerateStats,
+) Allocator.Error!void {
+    try out.print(
+        gpa,
+        "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
+        .{ req_id, created },
+    );
+    try openai.appendJsonString(gpa, out, model);
+    try out.print(
+        gpa,
+        ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":",
+        .{finish_str},
+    );
+    try openai.appendUsageJson(gpa, out, stats);
+    try out.print(
+        gpa,
+        ",\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
+        .{
+            stats.ttft_ms,
+            stats.prompt_per_second,
+            stats.cached_tokens,
+            stats.ttft_ms,
+            stats.decode_ms,
+            stats.tok_per_sec,
+            stats.mtp_accepted,
+            stats.mtp_drafted,
+        },
+    );
+}
+
 const SseChatContext = struct {
     gpa: Allocator,
     bw: *std.http.BodyWriter,
@@ -555,30 +597,7 @@ const SseChatContext = struct {
         else
             stats.finish_reason.asStr();
         self.scratch.clearRetainingCapacity();
-        try self.scratch.print(
-            self.gpa,
-            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":",
-            .{ self.req_id, self.created },
-        );
-        try openai.appendJsonString(self.gpa, &self.scratch, self.model);
-        try self.scratch.print(
-            self.gpa,
-            ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
-            .{
-                finish_str,
-                stats.prompt_tokens,
-                stats.completion_tokens,
-                stats.prompt_tokens + stats.completion_tokens,
-                stats.ttft_ms,
-                stats.prompt_per_second,
-                stats.cached_tokens,
-                stats.ttft_ms,
-                stats.decode_ms,
-                stats.tok_per_sec,
-                stats.mtp_accepted,
-                stats.mtp_drafted,
-            },
-        );
+        try formatChatFinalSseChunk(self.gpa, &self.scratch, self.model, self.req_id, self.created, finish_str, stats);
         try self.bw.writer.writeAll(self.scratch.items);
         try self.bw.writer.flush();
         try self.bw.flush();
@@ -639,3 +658,47 @@ const SseCompletionContext = struct {
         try self.bw.flush();
     }
 };
+
+test "formatChatFinalSseChunk emits OpenAI usage with optional thinking_tokens and entropy (#110)" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    // 1. With thinking_tokens and entropy populated.
+    try formatChatFinalSseChunk(gpa, &out, "qwen4-35b-a3b", 42, 1700000100, "stop", .{
+        .prompt_tokens = 200,
+        .completion_tokens = 80,
+        .thinking_tokens = 64,
+        .first_step_entropy = 1.2345,
+        .mean_entropy = 0.75,
+        .finish_reason = .stop,
+    });
+    const done_marker = "\n\ndata: [DONE]\n\n";
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "data: {"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, done_marker));
+    const json1 = out.items["data: ".len .. out.items.len - done_marker.len];
+    var p1 = try std.json.parseFromSlice(std.json.Value, gpa, json1, .{});
+    defer p1.deinit();
+    const usage1 = p1.value.object.get("usage").?.object;
+    try std.testing.expectEqual(@as(i64, 200), usage1.get("prompt_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 80), usage1.get("completion_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 280), usage1.get("total_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 64), usage1.get("thinking_tokens").?.integer);
+    try std.testing.expect(@abs(usage1.get("first_step_entropy").?.float - 1.2345) < 1e-4);
+    try std.testing.expect(@abs(usage1.get("mean_entropy").?.float - 0.75) < 1e-4);
+
+    // 2. Without thinking or entropy: optional fields are cleanly omitted.
+    out.clearRetainingCapacity();
+    try formatChatFinalSseChunk(gpa, &out, "qwen4-35b-a3b", 43, 1700000101, "stop", .{
+        .prompt_tokens = 50,
+        .completion_tokens = 10,
+        .finish_reason = .stop,
+    });
+    const json2 = out.items["data: ".len .. out.items.len - done_marker.len];
+    var p2 = try std.json.parseFromSlice(std.json.Value, gpa, json2, .{});
+    defer p2.deinit();
+    const usage2 = p2.value.object.get("usage").?.object;
+    try std.testing.expect(usage2.get("thinking_tokens") == null);
+    try std.testing.expect(usage2.get("first_step_entropy") == null);
+    try std.testing.expect(usage2.get("mean_entropy") == null);
+}

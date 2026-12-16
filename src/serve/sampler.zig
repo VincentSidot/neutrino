@@ -45,6 +45,115 @@ pub const SpecOutcome = struct {
     token: u32,
 };
 
+/// Result of sampling one token alongside its top-k raw-logit Shannon entropy (nats, `#110`).
+pub const SampleWithEntropy = struct {
+    token: u32,
+    entropy: f32,
+};
+
+/// Outcome of verifying one draft token alongside target top-k raw-logit entropy (nats, `#110`).
+pub const SpecOutcomeWithEntropy = struct {
+    accepted: bool,
+    token: u32,
+    entropy: f32,
+};
+
+/// Default number of top logits used for host-side Shannon entropy (`#110`).
+pub const entropy_top_k: usize = 8;
+
+/// Computes Shannon entropy (in nats, `H = -sum p_i ln(p_i)`) over raw finite
+/// logits `vals` at temperature `1.0`. Returns `0.0` for empty or degenerate inputs.
+pub fn logitsEntropy(vals: []const f32) f32 {
+    if (vals.len <= 1) return 0.0;
+    var max_v: f32 = -std.math.inf(f32);
+    for (vals) |v| {
+        if (std.math.isFinite(v) and v > max_v) max_v = v;
+    }
+    if (!std.math.isFinite(max_v)) return 0.0;
+
+    var sum_w: f64 = 0.0;
+    var sum_w_logw: f64 = 0.0;
+    for (vals) |v| {
+        if (!std.math.isFinite(v)) continue;
+        const d: f64 = @as(f64, v) - @as(f64, max_v);
+        const w = @exp(d);
+        if (w > 0.0) {
+            sum_w += w;
+            sum_w_logw += w * d;
+        }
+    }
+    if (!(sum_w > 0.0)) return 0.0;
+    // H = ln(Z) - (1/Z) * sum(w_i * d_i), avoiding per-element log calls.
+    const h = @log(sum_w) - (sum_w_logw / sum_w);
+    if (!std.math.isFinite(h) or h <= 0.0) return 0.0;
+    return @floatCast(h);
+}
+
+/// Computes Shannon entropy (in nats) over the top-`k` finite raw logits in `logits`
+/// using an 8-wide SIMD threshold skip and zero heap allocations (`#110`).
+pub fn topKEntropy(logits: []const f32, comptime k: usize) f32 {
+    comptime std.debug.assert(k >= 2 and k <= 32);
+    if (logits.len <= 1) return 0.0;
+
+    var top: [k]f32 = undefined;
+    var count: usize = 0;
+    var idx: usize = 0;
+    while (idx < logits.len and count < k) : (idx += 1) {
+        const val = logits[idx];
+        if (!std.math.isFinite(val)) continue;
+        top[count] = val;
+        count += 1;
+    }
+    if (count <= 1) return 0.0;
+
+    if (idx < logits.len) {
+        var min_idx: usize = 0;
+        var min_val: f32 = top[0];
+        for (1..k) |j| {
+            if (top[j] < min_val) {
+                min_val = top[j];
+                min_idx = j;
+            }
+        }
+
+        while (idx + 8 <= logits.len) : (idx += 8) {
+            const v: @Vector(8, f32) = logits[idx..][0..8].*;
+            const thresh: @Vector(8, f32) = @splat(min_val);
+            if (!@reduce(.Or, v > thresh)) continue;
+            inline for (0..8) |lane| {
+                const val = v[lane];
+                if (val > min_val and std.math.isFinite(val)) {
+                    top[min_idx] = val;
+                    min_idx = 0;
+                    min_val = top[0];
+                    for (1..k) |j| {
+                        if (top[j] < min_val) {
+                            min_val = top[j];
+                            min_idx = j;
+                        }
+                    }
+                }
+            }
+        }
+
+        while (idx < logits.len) : (idx += 1) {
+            const val = logits[idx];
+            if (val > min_val and std.math.isFinite(val)) {
+                top[min_idx] = val;
+                min_idx = 0;
+                min_val = top[0];
+                for (1..k) |j| {
+                    if (top[j] < min_val) {
+                        min_val = top[j];
+                        min_idx = j;
+                    }
+                }
+            }
+        }
+    }
+    return logitsEntropy(top[0..count]);
+}
+
 const Candidate = struct {
     id: u32,
     logit: f32,
@@ -101,8 +210,29 @@ pub const Sampler = struct {
             return sampleFullVocab(logits, params.temperature, u);
         }
         var buf: [Params.max_top_k]Candidate = undefined;
-        const count = buildDistribution(logits, params, &buf);
+        const count = buildDistribution(logits, params, &buf, null);
         return drawFrom(buf[0..count], u);
+    }
+
+    /// Samples one token from `logits` at exact position `pos` and simultaneously
+    /// returns the top-k raw-logit Shannon entropy in nats with zero extra vocab
+    /// scan when top-k/top-p sampling is active (`#110`).
+    pub fn sampleAtWithEntropy(self: *const Sampler, logits: []const f32, params: Params, pos: usize) SampleWithEntropy {
+        if (logits.len == 0) return .{ .token = 0, .entropy = 0.0 };
+        if (params.isGreedy()) {
+            return .{ .token = argmax(logits), .entropy = topKEntropy(logits, entropy_top_k) };
+        }
+        const u = uniformAt(self.seed, @intCast(pos));
+        if (params.top_k == 0 and params.top_p >= 1.0) {
+            return .{
+                .token = sampleFullVocab(logits, params.temperature, u),
+                .entropy = topKEntropy(logits, entropy_top_k),
+            };
+        }
+        var buf: [Params.max_top_k]Candidate = undefined;
+        var ent: f32 = 0.0;
+        const count = buildDistribution(logits, params, &buf, &ent);
+        return .{ .token = drawFrom(buf[0..count], u), .entropy = ent };
     }
 
     /// Verifies greedy `draft_tok` against `target_logits` at exact token position `pos`.
@@ -111,6 +241,19 @@ pub const Sampler = struct {
     pub fn verifyDraftAt(self: *const Sampler, draft_tok: u32, target_logits: []const f32, params: Params, pos: usize) SpecOutcome {
         const tok = self.sampleAt(target_logits, params, pos);
         return .{ .accepted = tok == draft_tok, .token = tok };
+    }
+
+    /// Verifies greedy `draft_tok` against `target_logits` and returns the target
+    /// top-k raw-logit Shannon entropy in nats (`#110`).
+    pub fn verifyDraftAtWithEntropy(
+        self: *const Sampler,
+        draft_tok: u32,
+        target_logits: []const f32,
+        params: Params,
+        pos: usize,
+    ) SpecOutcomeWithEntropy {
+        const res = self.sampleAtWithEntropy(target_logits, params, pos);
+        return .{ .accepted = res.token == draft_tok, .token = res.token, .entropy = res.entropy };
     }
 
     /// Convenience wrapper using an internal monotonic position counter.
@@ -202,7 +345,7 @@ inline fn siftDownMinHeap(heap: []HeapItem, start_idx: usize) void {
 /// 8-byte in-place stack binary min-heap (`#92`), applies nucleus top-P truncation on raw
 /// softmax probabilities (matching llama.cpp's `top_k -> top_p -> temp` chain),
 /// then applies temperature scaling and normalizes `buf[0..count]` to sum to 1.
-fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_k]Candidate) usize {
+fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_k]Candidate, entropy_out: ?*f32) usize {
     const k_limit: usize = if (params.top_k == 0 or params.top_k > Params.max_top_k)
         @min(Params.max_top_k, logits.len)
     else
@@ -257,6 +400,7 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
 
     if (count == 0) {
         buf[0] = .{ .id = argmax(logits), .logit = 0, .prob = 1.0 };
+        if (entropy_out) |eo| eo.* = 0.0;
         return 1;
     }
 
@@ -271,6 +415,13 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
             return lhs.id < rhs.id;
         }
     }.lessThan);
+
+    if (entropy_out) |eo| {
+        var top_vals: [entropy_top_k]f32 = undefined;
+        const n_ent = @min(count, entropy_top_k);
+        for (0..n_ent) |ei| top_vals[ei] = buf[ei].logit;
+        eo.* = logitsEntropy(top_vals[0..n_ent]);
+    }
 
     // Step 1: Nucleus top-P truncation on raw probabilities (always keep >= 1 token).
     const max_logit = buf[0].logit;
@@ -314,7 +465,7 @@ test "greedy sampling and exact speculative rejection distribution match target"
     // Empirical check: 40,000 draws of `verifyDraft(draft=0)` must match exact softmax probabilities.
     const params: Params = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 4 };
     var exact_buf: [Params.max_top_k]Candidate = undefined;
-    const n = buildDistribution(&logits, params, &exact_buf);
+    const n = buildDistribution(&logits, params, &exact_buf, null);
     var expected: [4]f64 = @splat(0);
     for (exact_buf[0..n]) |c| expected[c.id] = c.prob;
 
@@ -386,7 +537,7 @@ test "SIMD min-heap top-K matches exact full sort across NaN, Inf, and tied logi
 
     for ([_]u32{ 0, 5, 40, 256, 1024 }) |tk| {
         var buf: [Params.max_top_k]Candidate = undefined;
-        const kept = buildDistribution(logits, .{ .temperature = 0.9, .top_p = 1.0, .top_k = tk }, &buf);
+        const kept = buildDistribution(logits, .{ .temperature = 0.9, .top_p = 1.0, .top_k = tk }, &buf, null);
         const exp_k: usize = if (tk == 0) Params.max_top_k else @as(usize, tk);
         try std.testing.expectEqual(exp_k, kept);
         for (0..kept) |i| {
@@ -394,4 +545,30 @@ test "SIMD min-heap top-K matches exact full sort across NaN, Inf, and tied logi
             try std.testing.expectEqual(all.items[i].logit, buf[i].logit);
         }
     }
+}
+
+test "topKEntropy and sampleAtWithEntropy compute exact Shannon entropy in nats (#110)" {
+    // Uniform over 8 logits -> H = ln(8).
+    const uniform8 = [_]f32{ 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, -50.0, -50.0 };
+    const h_uni = topKEntropy(&uniform8, 8);
+    try std.testing.expect(@abs(h_uni - @as(f32, @floatCast(@log(@as(f64, 8.0))))) < 1e-4);
+
+    // Strongly peaked logit -> H ~ 0.
+    const peaked = [_]f32{ 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    try std.testing.expect(topKEntropy(&peaked, 8) < 1e-5);
+
+    // Non-finite logits are safely ignored.
+    const bad = [_]f32{ std.math.nan(f32), -std.math.inf(f32), std.math.inf(f32), 1.0, 1.0 };
+    const h_two = topKEntropy(&bad, 8);
+    try std.testing.expect(@abs(h_two - @as(f32, @floatCast(@log(@as(f64, 2.0))))) < 1e-4);
+
+    // sampleAtWithEntropy agrees with topKEntropy across greedy and stochastic paths.
+    const samp = Sampler.init(77);
+    const mixed = [_]f32{ 0.1, 3.5, 2.9, 1.8, 1.2, 0.4, -0.5, -1.0, -2.0, -3.0, -4.0, -5.0 };
+    const ref_h = topKEntropy(&mixed, 8);
+    const greedy_res = samp.sampleAtWithEntropy(&mixed, .{ .temperature = 0.0 }, 0);
+    const stoch_res = samp.sampleAtWithEntropy(&mixed, .{ .temperature = 0.7, .top_k = 10, .top_p = 0.95 }, 0);
+    try std.testing.expectEqual(@as(u32, 1), greedy_res.token);
+    try std.testing.expect(@abs(greedy_res.entropy - ref_h) < 1e-5);
+    try std.testing.expect(@abs(stoch_res.entropy - ref_h) < 1e-5);
 }

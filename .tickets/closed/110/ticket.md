@@ -1,7 +1,7 @@
 ---
 id: 110
 title: Mid-generation thinking_budget_tokens soft </think> enforcement + optional logit entropy signal
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: qwen4
@@ -23,6 +23,7 @@ To enable continuous per-step adaptive reasoning budgets for multi-step agent lo
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-16 OPEN -> CLOSED: Implemented mid-generation thinking_budget_tokens soft </think> enforcement (with MTP draft capping and zero overhead when unset) and host-side top-k raw-logit Shannon entropy signals (thinking_tokens, first_step_entropy, mean_entropy) on /v1/chat/completions JSON and SSE usage; lint/test/voice-1m build/doc_drift all pass.
 
 ## Attachments
 

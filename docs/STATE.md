@@ -20,8 +20,10 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    (`r=1024`), L3 NVMe Merkle CoW disk cold store (`--kv-disk-dir`,
    `--kv-disk-max-gib`), cache lifecycle control (`/v1/cache/*`), OpenAI
    HTTP/SSE server with tool calling, zero-invalidation dynamic `allowed_tools`
-   / `tool_mode` sampler masking, `--config <path>` (`.zon`/`.json`), embedded
-   Web UI (`/`), and live metrics (`/metrics`).
+   / `tool_mode` sampler masking, mid-generation `thinking_budget_tokens` soft
+   `</think>` enforcement + optional top-k logit entropy on SSE `usage` (`#110`),
+   `--config <path>` (`.zon`/`.json`), embedded Web UI (`/`), and live metrics
+   (`/metrics`).
 2. **Multimodal Auxiliary GPU Stack (all `0 MiB` VRAM at rest under
    `VramArbiter`)**:
    - **Vision (`--mmproj`, `#67`, `#113`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`

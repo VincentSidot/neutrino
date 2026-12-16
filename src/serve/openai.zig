@@ -62,6 +62,8 @@ pub const ChatRequest = struct {
     enable_thinking: ?bool = null,
     chat_template_kwargs: ?ChatTemplateKwargsJson = null,
     thinking_budget_tokens: ?i64 = null,
+    /// Optional opt-in flag forcing step-0 top-k logit entropy on greedy requests (`#110`).
+    include_entropy: ?bool = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
     /// Optional persistent session ID (`#28`) to continue from (delta tokens only).
@@ -255,8 +257,19 @@ pub fn resolveReasoningEffort(req: ChatRequest, default_effort: tokenizer.Reason
     }
     if (req.thinking_budget_tokens) |budget| {
         if (budget == 0) return .off;
+        if (budget > 0 and default_effort == .off) return .low;
     }
     return default_effort;
+}
+
+/// Resolves an optional positive mid-generation `thinking_budget_tokens` cap
+/// (`#110`). Returns `null` when thinking is disabled (`effort == .off`), unset,
+/// or non-positive.
+pub fn resolveThinkingBudget(req: ChatRequest, effort: tokenizer.ReasoningEffort) ?u32 {
+    if (effort == .off) return null;
+    const raw = req.thinking_budget_tokens orelse return null;
+    if (raw <= 0) return null;
+    return @intCast(@min(raw, @as(i64, std.math.maxInt(u32))));
 }
 
 /// Converted chat messages and their heap-owned backing strings.
@@ -579,6 +592,34 @@ pub fn formatChatResponse(
     return formatChatResponseForModel(gpa, out, model_id, req_id, created, content, reasoning, tool_calls, stats);
 }
 
+/// Appends the OpenAI `usage` JSON object (including optional `thinking_tokens`,
+/// `first_step_entropy`, and `mean_entropy` when present, `#110`).
+pub fn appendUsageJson(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    stats: session.GenerateStats,
+) Allocator.Error!void {
+    try out.print(
+        gpa,
+        "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}",
+        .{ stats.prompt_tokens, stats.completion_tokens, stats.prompt_tokens + stats.completion_tokens },
+    );
+    if (stats.thinking_tokens > 0) {
+        try out.print(gpa, ",\"thinking_tokens\":{d}", .{stats.thinking_tokens});
+    }
+    if (stats.first_step_entropy) |h0| {
+        if (std.math.isFinite(h0)) {
+            try out.print(gpa, ",\"first_step_entropy\":{d:.4}", .{h0});
+        }
+    }
+    if (stats.mean_entropy) |hm| {
+        if (std.math.isFinite(hm)) {
+            try out.print(gpa, ",\"mean_entropy\":{d:.4}", .{hm});
+        }
+    }
+    try out.append(gpa, '}');
+}
+
 /// Formats a non-streaming `/v1/chat/completions` JSON response with an explicit runtime `model`.
 pub fn formatChatResponseForModel(
     gpa: Allocator,
@@ -627,14 +668,12 @@ pub fn formatChatResponseForModel(
         "tool_calls"
     else
         stats.finish_reason.asStr();
+    try out.print(gpa, "}},\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_str});
+    try appendUsageJson(gpa, out, stats);
     try out.print(
         gpa,
-        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
+        ",\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
         .{
-            finish_str,
-            stats.prompt_tokens,
-            stats.completion_tokens,
-            stats.prompt_tokens + stats.completion_tokens,
             stats.ttft_ms,
             stats.prompt_per_second,
             stats.cached_tokens,
@@ -972,4 +1011,68 @@ test "formatChatResponseForModel and formatChatSseChunkForModel emit and escape 
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(custom_name, parsed.value.object.get("model").?.string);
+}
+
+test "resolveThinkingBudget preserves positive budgets and disables on zero or effort=.off (#110)" {
+    const gpa = std.testing.allocator;
+
+    const pos_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"thinking_budget_tokens":256,"include_entropy":true}
+    ;
+    const pos_p = try std.json.parseFromSlice(ChatRequest, gpa, pos_raw, .{ .ignore_unknown_fields = true });
+    defer pos_p.deinit();
+    const pos_eff = resolveReasoningEffort(pos_p.value, .off);
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.low, pos_eff);
+    try std.testing.expectEqual(@as(?u32, 256), resolveThinkingBudget(pos_p.value, pos_eff));
+    try std.testing.expectEqual(@as(?bool, true), pos_p.value.include_entropy);
+
+    // Explicit enable_thinking=false overrides positive budget.
+    const off_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false,"thinking_budget_tokens":256}
+    ;
+    const off_p = try std.json.parseFromSlice(ChatRequest, gpa, off_raw, .{ .ignore_unknown_fields = true });
+    defer off_p.deinit();
+    const off_eff = resolveReasoningEffort(off_p.value, .high);
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.off, off_eff);
+    try std.testing.expectEqual(@as(?u32, null), resolveThinkingBudget(off_p.value, off_eff));
+
+    // Zero or negative budget returns null (zero also sets effort=.off).
+    const zero_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"thinking_budget_tokens":0}
+    ;
+    const zero_p = try std.json.parseFromSlice(ChatRequest, gpa, zero_raw, .{ .ignore_unknown_fields = true });
+    defer zero_p.deinit();
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.off, resolveReasoningEffort(zero_p.value, .high));
+    try std.testing.expectEqual(@as(?u32, null), resolveThinkingBudget(zero_p.value, .high));
+
+    const neg_raw =
+        \\{"messages":[{"role":"user","content":"hi"}],"thinking_budget_tokens":-1}
+    ;
+    const neg_p = try std.json.parseFromSlice(ChatRequest, gpa, neg_raw, .{ .ignore_unknown_fields = true });
+    defer neg_p.deinit();
+    try std.testing.expectEqual(@as(?u32, null), resolveThinkingBudget(neg_p.value, .high));
+}
+
+test "formatChatResponse includes thinking_tokens and entropy signals in usage when present (#110)" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try formatChatResponse(gpa, &out, 11, 1700000011, "answer", "thought", &.{}, .{
+        .prompt_tokens = 100,
+        .completion_tokens = 42,
+        .thinking_tokens = 30,
+        .first_step_entropy = 0.625,
+        .mean_entropy = 0.4125,
+        .finish_reason = .stop,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const usage = parsed.value.object.get("usage").?.object;
+    try std.testing.expectEqual(@as(i64, 100), usage.get("prompt_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 42), usage.get("completion_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 142), usage.get("total_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 30), usage.get("thinking_tokens").?.integer);
+    try std.testing.expect(@abs(usage.get("first_step_entropy").?.float - 0.625) < 1e-3);
+    try std.testing.expect(@abs(usage.get("mean_entropy").?.float - 0.4125) < 1e-3);
 }

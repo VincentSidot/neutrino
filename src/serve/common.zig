@@ -69,6 +69,16 @@ pub const GenerateOptions = struct {
     /// first decode step (`#113` 1-pass VQAScore). `null` keeps the fast GPU-only
     /// `top1` path untouched with zero extra D2H traffic.
     probe_logit_ids: ?[2]u32 = null,
+    /// Optional mid-generation cap on emitted thinking tokens (`#110`).
+    /// When non-null and `> 0` while `in_thinking == true`, reaching the cap
+    /// cleanly force-emits `</think>` on the next decode step and flips
+    /// `in_thinking = false` so the model immediately produces its answer or tool call.
+    /// `null` keeps the decode fast path untouched with zero overhead.
+    thinking_budget_tokens: ?u32 = null,
+    /// When `true`, forces a host-side top-k Shannon entropy read on decode step 0
+    /// even for greedy (`temperature == 0`) requests (`#110`). Stochastic requests
+    /// already compute entropy for free from host logits already read for sampling.
+    include_entropy: bool = false,
 };
 
 /// Timing and acceptance statistics returned after `generate`.
@@ -77,6 +87,8 @@ pub const GenerateStats = struct {
     /// Number of leading prompt tokens reused from live state or prefix cache (`#11`).
     cached_tokens: u32 = 0,
     completion_tokens: u32 = 0,
+    /// Number of reasoning tokens emitted inside `<think>...</think>` (`#110`).
+    thinking_tokens: u32 = 0,
     ttft_ms: f64 = 0,
     prompt_per_second: f64 = 0,
     decode_ms: f64 = 0,
@@ -86,6 +98,115 @@ pub const GenerateStats = struct {
     finish_reason: FinishReason = .stop,
     /// Raw logits for `opts.probe_logit_ids` captured on the first decode step (`#113`).
     probe_logits: ?[2]f32 = null,
+    /// Top-k raw-logit Shannon entropy (in nats) of decode step 0 (`#110`), or `null`
+    /// when step 0 ran on the 0-copy GPU `top1` fast path without host logits.
+    first_step_entropy: ?f32 = null,
+    /// Mean top-k raw-logit Shannon entropy (in nats) across decode steps with host logits (`#110`).
+    mean_entropy: ?f32 = null,
+};
+
+/// Token transition event reported by `ThinkingBudget.onToken` (`#110`).
+pub const ThinkingEvent = enum {
+    entered_thinking,
+    exited_thinking,
+    reasoning_token,
+    content_token,
+};
+
+/// Returns `true` when generation starts inside `<think>...</think>` based on
+/// `reasoning_effort` or a prompt suffix ending with `<think>` / `<think>\n` (`#110`).
+pub fn promptStartsInThinking(
+    effort: tokenizer.ReasoningEffort,
+    budget: ?u32,
+    prompt_tokens: []const u32,
+    think_start_id: ?u32,
+    think_end_id: ?u32,
+) bool {
+    if (effort != .off) return true;
+    const b = budget orelse return false;
+    if (b == 0) return false;
+    const ts = think_start_id orelse return false;
+    const scan_len = @min(prompt_tokens.len, 4);
+    var i: usize = prompt_tokens.len;
+    const stop_at = prompt_tokens.len - scan_len;
+    while (i > stop_at) {
+        i -= 1;
+        const tid = prompt_tokens[i];
+        if (think_end_id) |te| {
+            if (tid == te) return false;
+        }
+        if (tid == ts) return true;
+    }
+    return false;
+}
+
+/// Per-request mid-generation thinking budget state machine (`#110`).
+/// Tracks `in_thinking` and emitted reasoning tokens, caps MTP draft length so
+/// speculative steps never overshoot `budget`, and signals when to force-emit
+/// `</think>` on the next decode step. Zero overhead when `budget == null`.
+pub const ThinkingBudget = struct {
+    budget: ?u32 = null,
+    emitted: u32 = 0,
+    in_thinking: bool = false,
+
+    /// Initializes the state machine for a newly submitted request.
+    pub fn init(
+        effort: tokenizer.ReasoningEffort,
+        budget: ?u32,
+        prompt_tokens: []const u32,
+        think_start_id: ?u32,
+        think_end_id: ?u32,
+    ) ThinkingBudget {
+        const eff_budget: ?u32 = if (budget) |b| (if (b > 0) b else null) else null;
+        return .{
+            .budget = eff_budget,
+            .emitted = 0,
+            .in_thinking = promptStartsInThinking(effort, eff_budget, prompt_tokens, think_start_id, think_end_id),
+        };
+    }
+
+    /// Returns remaining thinking tokens before forced `</think>`, or `null` when
+    /// no budget is actively gating generation.
+    pub fn remaining(self: ThinkingBudget, think_end_id: ?u32) ?u32 {
+        if (!self.in_thinking or think_end_id == null) return null;
+        const b = self.budget orelse return null;
+        return if (b > self.emitted) b - self.emitted else 0;
+    }
+
+    /// True when the next decode step must force-emit `think_end_id` (`</think>`).
+    pub fn shouldForceClose(self: ThinkingBudget, think_end_id: ?u32) bool {
+        const rem = self.remaining(think_end_id) orelse return false;
+        return rem == 0;
+    }
+
+    /// Caps speculative draft count `max_k` so `1 + draft_k` emitted tokens can
+    /// never overshoot `budget` while `in_thinking == true`.
+    pub fn maxDraftTokens(self: ThinkingBudget, think_end_id: ?u32, max_k: u32) u32 {
+        const rem = self.remaining(think_end_id) orelse return max_k;
+        if (rem <= 1) return 0;
+        return @min(max_k, rem - 1);
+    }
+
+    /// Advances thinking state for emitted `tok_id` and returns its channel event.
+    pub fn onToken(self: *ThinkingBudget, tok_id: u32, think_start_id: ?u32, think_end_id: ?u32) ThinkingEvent {
+        if (think_start_id) |ts| {
+            if (tok_id == ts) {
+                self.in_thinking = true;
+                return .entered_thinking;
+            }
+        }
+        if (think_end_id) |te| {
+            if (tok_id == te) {
+                self.in_thinking = false;
+                return .exited_thinking;
+            }
+        }
+        if (self.in_thinking) {
+            self.emitted += 1;
+            return .reasoning_token;
+        }
+        return .content_token;
+    }
 };
 
 /// Callback interface receiving UTF-8 text deltas during streaming generation.
@@ -704,4 +825,65 @@ test "resolveModelId prefers override, then GGUF general.name, then fallback" {
         .sha256_hex = "",
     };
     try std.testing.expectEqualStrings("qwen4-35b-a3b", resolveModelId(null, &empty_hdr, "qwen4-35b-a3b"));
+}
+
+test "ThinkingBudget enforces soft </think> transition and caps MTP drafts without overshoot (#110)" {
+    const ts: u32 = 151667; // <think>
+    const te: u32 = 151668; // </think>
+    const nl: u32 = 198; // \n
+
+    // 1. Prompt ending with <think>\n initializes in_thinking=true even if effort=.off when budget > 0.
+    const prompt_think = [_]u32{ 10, 20, ts, nl };
+    var tb = ThinkingBudget.init(.off, 3, &prompt_think, ts, te);
+    try std.testing.expect(tb.in_thinking);
+    try std.testing.expectEqual(@as(?u32, 3), tb.remaining(te));
+    try std.testing.expect(!tb.shouldForceClose(te));
+    // With 3 remaining, max draft is 2 (so 1 + 2 = 3 tokens cannot overshoot).
+    try std.testing.expectEqual(@as(u32, 2), tb.maxDraftTokens(te, 5));
+
+    // Emit 2 thinking tokens -> 1 remaining -> max draft = 0 (single-row step to hit exact budget).
+    try std.testing.expectEqual(ThinkingEvent.reasoning_token, tb.onToken(100, ts, te));
+    try std.testing.expectEqual(ThinkingEvent.reasoning_token, tb.onToken(101, ts, te));
+    try std.testing.expectEqual(@as(u32, 2), tb.emitted);
+    try std.testing.expectEqual(@as(?u32, 1), tb.remaining(te));
+    try std.testing.expectEqual(@as(u32, 0), tb.maxDraftTokens(te, 5));
+    try std.testing.expect(!tb.shouldForceClose(te));
+
+    // Emit 3rd thinking token -> budget reached -> next step must force </think>.
+    try std.testing.expectEqual(ThinkingEvent.reasoning_token, tb.onToken(102, ts, te));
+    try std.testing.expectEqual(@as(u32, 3), tb.emitted);
+    try std.testing.expect(tb.shouldForceClose(te));
+    try std.testing.expectEqual(@as(u32, 0), tb.maxDraftTokens(te, 5));
+
+    // Forced </think> flips in_thinking=false and lifts draft cap for final answer.
+    try std.testing.expectEqual(ThinkingEvent.exited_thinking, tb.onToken(te, ts, te));
+    try std.testing.expect(!tb.in_thinking);
+    try std.testing.expect(!tb.shouldForceClose(te));
+    try std.testing.expectEqual(@as(u32, 5), tb.maxDraftTokens(te, 5));
+
+    // Content tokens do not increment thinking counter.
+    try std.testing.expectEqual(ThinkingEvent.content_token, tb.onToken(200, ts, te));
+    try std.testing.expectEqual(@as(u32, 3), tb.emitted);
+
+    // 2. Natural </think> before budget completes cleanly.
+    var natural = ThinkingBudget.init(.high, 16, &.{ 1, 2, ts }, ts, te);
+    try std.testing.expectEqual(ThinkingEvent.reasoning_token, natural.onToken(42, ts, te));
+    try std.testing.expectEqual(ThinkingEvent.exited_thinking, natural.onToken(te, ts, te));
+    try std.testing.expect(!natural.in_thinking);
+    try std.testing.expect(!natural.shouldForceClose(te));
+    try std.testing.expectEqual(@as(u32, 1), natural.emitted);
+
+    // 3. Unset budget (null) never forces close and never caps drafts.
+    var unbounded = ThinkingBudget.init(.high, null, &.{ 1, ts }, ts, te);
+    for (0..20) |i| {
+        try std.testing.expectEqual(ThinkingEvent.reasoning_token, unbounded.onToken(@intCast(300 + i), ts, te));
+    }
+    try std.testing.expect(!unbounded.shouldForceClose(te));
+    try std.testing.expectEqual(@as(u32, 7), unbounded.maxDraftTokens(te, 7));
+    try std.testing.expectEqual(@as(u32, 20), unbounded.emitted);
+
+    // 4. Closed prompt (<think></think>) does not start in_thinking when effort=.off.
+    const prompt_closed = [_]u32{ 10, ts, te };
+    const closed = ThinkingBudget.init(.off, 8, &prompt_closed, ts, te);
+    try std.testing.expect(!closed.in_thinking);
 }

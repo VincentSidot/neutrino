@@ -37,6 +37,21 @@ Investigate whether internal activations of the already-resident Qwen4-35B-A3B m
 - **Class-weighted `result_norm` L2 linear probe (`reg=100.0`, `w_high=2.0`, 5-fold CV)**: **`70.7%` accuracy** (`+9.1 pp`), `under=11.6%`, `high->off=5.1%` (matches lexical safety floor at `< 1 us` inference, `24 KB` weights, `0 MiB` VRAM, `0` extra forward passes).
 - **Verdict**: Strong **POSITIVE** signal directly inside Qwen4's `result_norm` residual stream before `lm_head` collapse! Next step (Pass 2): expand training set (~1,000+ labeled turns + confidence threshold `P(off) > 0.75` to push `high->off < 2%`), export `24 KB` weights, and run the 3-class dot product natively at end of prefill in `neutrino` (`thinking_effort: "auto"`).
 
+## Test 2b — Large-Scale & OOD Validation (`tools/bench_hidden_probe.py`, `N=1,732`, 2026-12-16)
+Dataset: `1,490` public EN + deconfounded FR/EN (`AmirMohseni/reasoning-router-data-v2`, `agentlans/prompt-difficulty`, `agentlans/alpaca-prompts-annotated`, `90` FR/EN hard-negatives) + `242` real `tau` turns (`428 off / 685 low / 619 high`; extracted `1,732 x 2048` `result_norm` vectors in `341.1 s`, `197 ms/prompt`).
+
+1. **5-fold CV on Public + Deconfounded (`N=1,490`)**:
+   - Length-only: `47.1%` | Lexical FR+EN: `41.3%` | **`result_norm` probe (`reg=20`)**: **`55.4%`** (`+8.3 pp` vs length, `+14.1 pp` vs lexical -> genuine non-length signal).
+   - Confidence gate `P(off) >= 0.85` on combined `N=1,732`: drives `high->off` down to **`1.9%`** (at `53.7%` overall acc).
+2. **Zero-Shot OOD Transfer (Train public `N=1,490` -> Test unseen real `tau` `N=242`)**:
+   - Lexical FR+EN: **`61.6%`** (`high->off = 5.1%`).
+   - `result_norm` OOD probe: **`37.2% - 45.0%`** (`under = 34-58%`, `high->off = 23-74%`).
+3. **Combined 5-fold CV (`N=1,732`, evaluated on `REAL_TAU` subset)**:
+   - **`66.9%`** (`gate=0.65`) — beats lexical (`61.6%`), but **worse** than the pure in-domain `tau` probe (`72.7%`).
+4. **Scientific Conclusions**:
+   - **Domain shift kills public-EN -> real-FR-agent transfer**: English math/trivia complexity != French voice/tool-agent thinking need. A production probe MUST be trained on **in-domain `tau` transcripts** (self-collected as the user uses `tau`!), NOT generic English QA datasets.
+   - **Layer depth**: `result_norm` (final pre-`lm_head` layer L40) is rotated toward next-token/language projection. Next experiment if revisiting: probe a **mid-layer (`L24`, ~60% depth)** on in-domain `tau` turns once `>= 600` real turns are collected, OR keep the zero-cost `tau` lexical router (`61.6%`, `0.02 ms`, `5.1%` `high->off`) until in-domain logs grow.
+
 ## Relations
 - **Related**: `tau#11` (adaptive `thinking=auto` benchmark & lexical baseline), `neutrino#110` (`thinking_budget_tokens` & `first_step_entropy`), `neutrino#99` (LaTER latent reasoning).
 

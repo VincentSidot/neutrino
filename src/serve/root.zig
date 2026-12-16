@@ -13,6 +13,8 @@ pub const common = @import("common.zig");
 pub const sampler = @import("sampler.zig");
 /// Opt-in Approximate Speculative Decoding (regret-gated suffix reuse on MTP, `#93`).
 pub const asd = @import("asd.zig");
+/// Opt-in training-free LaTER latent-then-explicit test-time reasoning (`#99`).
+pub const later = @import("later.zig");
 /// Exact token-ID radix tree & host-RAM checkpoint pool for hybrid prefix caching.
 pub const prefix_cache = @import("prefix_cache.zig");
 /// Physical 64-token page allocator and Copy-on-Write radix tree for paged multi-client inference.
@@ -60,6 +62,7 @@ test {
     _ = common;
     _ = sampler;
     _ = asd;
+    _ = later;
     _ = prefix_cache;
     _ = page_cache;
     _ = gatesight;

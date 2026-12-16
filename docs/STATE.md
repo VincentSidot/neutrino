@@ -293,9 +293,20 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   `2.19×` @ 48% hot; 76k/150k NIAH sim `2.12–2.26×` / 100% needle retention),
   and `#93` (host-only opt-in ASD regret-gated suffix reuse in `asd.zig`, `0`
   kernel changes, `0` overhead via `shouldReadLogits`, `128/128` bit-exact at
-  `eps=0.0`; Qwen4 `blk.40` `K=1..3` already hits `0.94` strict acceptance)
-  closed. Open: `#99` LaTER, `#101` Bevy, `#106` next-gen TTS eval, `#84`
-  dLLM, `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.
+  `eps=0.0`; Qwen4 `blk.40` `K=1..3` already hits `0.94` strict acceptance),
+  `#99` (training-free LaTER continuous latent-then-explicit reasoning in
+  `src/serve/later.zig` + `scheduler.zig`, `0` kernel edits / `0` PTX diff /
+  `0` overhead at rest; 3090 Qwen4-35B-A3B + MTP `k=1` sanity 8/8 `diff=+0`;
+  interleaved 24-problem Olympiad A/B `LaTER-16` `23/24` `+4.1 pp` / `-18.3%`
+  total steps / `-20.1%` explicit tokens / **`-20.4%` wall-clock `3724 -> 2965 ms`**
+  = **`1.26×`**, `LaTER-32-sharp` `k=8, T=0.6` **`24/24` `100%`** / `-15.8%`
+  steps / `-15.5%` wall-clock), and `#101` (Bevy RTX 3090 headroom study closed
+  NO-GO/deferred: `1.45–1.9×` projected ceiling at `50%` MoE VRAM `B=4` does
+  not justify dismantling 1-launch 40L `phases_graph` into 80 sub-graphs + 40
+  host syncs/step on a 24 GiB single-user card; side finding: `pinned` beats
+  `auto`/`wtinylfu` by `+8–53%` on warmed 50% cache due to promotion PCIe
+  contention) closed. Open: `#106` next-gen TTS eval, `#84` dLLM, `#114`
+  NVPTX image decision engine, `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.
 
 ### Decisions
 - **Megakernel (Inkling & Qwen4)**: not pursued — on sm_86 inside a CUDA graph,

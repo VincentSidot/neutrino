@@ -11,6 +11,7 @@ const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const common = @import("common.zig");
 const mm_vision = @import("mm_vision.zig");
+const later = @import("later.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -24,7 +25,7 @@ pub const Error = error{
     EmptyMerge,
     VisionNotConfigured,
     ImageCountMismatch,
-} || disk_cache.Error || elastic_moe.Error || common.Error || vision.encoder.Error;
+} || disk_cache.Error || elastic_moe.Error || common.Error || vision.encoder.Error || later.Error;
 
 /// Opaque unique identifier assigned to each persistent branchable session (`#28`).
 pub const SessionId = u64;
@@ -203,6 +204,10 @@ pub const Request = struct {
     /// Running top-k logit entropy accumulator (`#110`).
     entropy_sum: f64 = 0.0,
     entropy_steps: u32 = 0,
+    /// Training-free LaTER remaining latent steps + continuous soft embeddings (`#99`).
+    latent_remaining: u32 = 0,
+    latent_embd: []f32 = &.{},
+    latent_ple: []f32 = &.{},
     /// Timing & stats.
     t_submit: std.Io.Timestamp,
     t_decode_start: ?std.Io.Timestamp = null,
@@ -218,6 +223,8 @@ pub const Request = struct {
 
     /// Releases all heap allocations and physical KV pages retained by this request.
     pub fn deinit(self: *Request, gpa: Allocator, pool: *page_cache.PagePool) void {
+        if (self.latent_embd.len > 0) gpa.free(self.latent_embd);
+        if (self.latent_ple.len > 0) gpa.free(self.latent_ple);
         self.cache_tokens.deinit(gpa);
         for (self.images) |*img| img.deinit(gpa);
         if (self.images.len > 0) gpa.free(self.images);

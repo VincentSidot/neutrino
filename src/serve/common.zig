@@ -82,6 +82,17 @@ pub const GenerateOptions = struct {
     /// When `true`, captures the step-0 post-final-norm residual vector `result_norm`
     /// (`f32[d_model]`) for linear-probe research (`#115`). Zero overhead when `false`.
     include_hidden_state: bool = false,
+    /// Opt-in training-free LaTER latent exploration steps before explicit CoT (`#99`).
+    /// `0` disables completely with zero overhead.
+    latent_steps: u32 = 0,
+    /// Top-K logits mixed into each continuous soft embedding (`#99`).
+    latent_top_k: u32 = 16,
+    /// Softmax temperature for LaTER soft embeddings (`#99`).
+    latent_temp: f32 = 1.0,
+    /// Minimum top-K entropy (nats) to continue LaTER latent steps (`#99`; `0.0` = no early exit on subword confidence).
+    latent_min_entropy: f32 = 0.0,
+    /// Stop-token probability threshold (`</think>` / `eos`) to switch to explicit CoT (`#99`).
+    latent_stop_prob: f32 = 0.5,
 };
 
 /// Timing and acceptance statistics returned after `generate`.
@@ -108,6 +119,8 @@ pub const GenerateStats = struct {
     mean_entropy: ?f32 = null,
     /// Optional owned step-0 `result_norm` hidden vector (`f32[d_model]`, `#115`). Caller frees.
     hidden_state: ?[]f32 = null,
+    /// Number of continuous LaTER latent exploration steps executed (`#99`).
+    latent_steps_used: u32 = 0,
 };
 
 /// Token transition event reported by `ThinkingBudget.onToken` (`#110`).

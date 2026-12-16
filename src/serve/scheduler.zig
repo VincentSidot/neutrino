@@ -33,6 +33,7 @@ const mm_vision = @import("mm_vision.zig");
 const slot_ops = @import("slot_ops.zig");
 const disk_io = @import("disk_io.zig");
 const solo_mtp = @import("solo_mtp.zig");
+const later = @import("later.zig");
 const branch_sessions = @import("branch_sessions.zig");
 const scheduler_init = @import("scheduler_init.zig");
 
@@ -165,6 +166,10 @@ pub fn Scheduler(comptime Spec: type) type {
         io: std.Io,
         /// Advertised model identifier resolved from `--model-name`, GGUF `general.name`, or `Spec.model_id`.
         model_name: []u8,
+        /// Owned path to main GGUF shard (used lazily by `later.TokenEmbdReader`, `#99`).
+        model_path: []u8,
+        /// Lazy GGUF `token_embd.weight` reader for training-free LaTER (`#99`; `null` until used).
+        later_reader: ?later.TokenEmbdReader = null,
         context: cuda.Context,
         /// GGUF BPE tokenizer (public for callers encoding chat templates / prompts).
         tok: tokenizer.Tokenizer,
@@ -356,6 +361,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     self.tok.think_start_id,
                     self.tok.think_end_id,
                 ),
+                .latent_remaining = opts.latent_steps,
                 .t_submit = now,
                 .stats = stats,
                 .images = images,
@@ -648,7 +654,9 @@ pub fn Scheduler(comptime Spec: type) type {
                             !req.thinking.shouldForceClose(self.tok.think_end_id) and
                             (req.opts.probe_logit_ids == null or req.stats.probe_logits != null) and
                             (!req.opts.include_entropy or req.stats.first_step_entropy != null or !req.opts.sampling.isGreedy()) and
-                            (!req.opts.include_hidden_state or req.stats.hidden_state != null);
+                            (!req.opts.include_hidden_state or req.stats.hidden_state != null) and
+                            req.latent_remaining == 0 and
+                            req.pending_token != runtime.abi.Step.ext_embd_sentinel;
                     };
 
                 if (solo_mtp_eligible) {
@@ -1070,6 +1078,7 @@ pub fn Scheduler(comptime Spec: type) type {
             var row_rope_delta: [max_rows_c]u32 = @splat(0);
             var row_slot: [max_rows_c]u32 = @splat(0);
             var need_host_logits = false;
+            var has_ext_embd = false;
 
             for (batch, 0..) |req_idx, bi| {
                 const req = &self.requests.items[req_idx];
@@ -1077,27 +1086,44 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.ensureWritablePages(req, lp, lp);
 
                 self.tok_batch[bi] = req.pending_token;
+                if (req.pending_token == runtime.abi.Step.ext_embd_sentinel) {
+                    has_ext_embd = true;
+                }
                 row_pos[bi] = @intCast(req.pos);
                 row_rope_delta[bi] = req.rope_delta;
                 row_slot[bi] = req.slot.?;
                 const force_think_end = req.thinking.shouldForceClose(self.tok.think_end_id);
-                if (!force_think_end and (!req.opts.sampling.isGreedy() or
+                if (req.latent_remaining > 0 or (!force_think_end and (!req.opts.sampling.isGreedy() or
                     req.tool_mask.needsHostLogits(req.thinking.in_thinking) or
                     (req.opts.probe_logit_ids != null and req.stats.probe_logits == null) or
-                    (req.opts.include_entropy and req.stats.first_step_entropy == null)))
+                    (req.opts.include_entropy and req.stats.first_step_entropy == null))))
                 {
                     need_host_logits = true;
                 }
 
                 if (comptime Spec.has_ple) {
-                    const pv = try self.ple.gather(self.io, req.tokens.items, req.pos);
-                    @memcpy(self.ple_batch[bi * ple_dim_c ..][0..ple_dim_c], pv);
+                    if (req.pending_token == runtime.abi.Step.ext_embd_sentinel and req.latent_ple.len == ple_dim_c) {
+                        @memcpy(self.ple_batch[bi * ple_dim_c ..][0..ple_dim_c], req.latent_ple);
+                    } else {
+                        const pv = try self.ple.gather(self.io, req.tokens.items, req.pos);
+                        @memcpy(self.ple_batch[bi * ple_dim_c ..][0..ple_dim_c], pv);
+                    }
                 }
             }
 
-            try self.main_gpu.setStepFlagsAsync(runtime.abi.Step.flag_multi_client);
+            const decode_flags: u32 = runtime.abi.Step.flag_multi_client |
+                (if (has_ext_embd) runtime.abi.Step.flag_ext_embd else 0);
+            try self.main_gpu.setStepFlagsAsync(decode_flags);
             try self.main_gpu.setRowsAsync(b_len);
             try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..b_len]));
+            if (has_ext_embd) {
+                for (batch, 0..) |req_idx, bi| {
+                    const req = &self.requests.items[req_idx];
+                    if (req.pending_token == runtime.abi.Step.ext_embd_sentinel and req.latent_embd.len == main_model_c.dims.d_model) {
+                        try self.main_gpu.writeRowSliceAsync("embd", @intCast(bi), std.mem.sliceAsBytes(req.latent_embd));
+                    }
+                }
+            }
             if (comptime Spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. b_len * ple_dim_c]));
             try self.main_gpu.writeRowPositionsAsync(row_pos[0..b_len]);
             try self.main_gpu.writeRowsAsync("row_rope_delta", std.mem.sliceAsBytes(row_rope_delta[0..b_len]));
@@ -1128,6 +1154,7 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             var next_toks: [max_rows_c]u32 = @splat(0);
+            var continued_latent: [max_rows_c]bool = @splat(false);
             if (!need_host_logits) {
                 var top1_buf: [2 * max_rows_c]u32 = undefined;
                 try self.main_gpu.readInts("top1", top1_buf[0 .. 2 * b_len]);
@@ -1147,11 +1174,56 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.main_gpu.readRows("logits", self.logits_batch[0 .. b_len * vocab_size_c]);
                 for (batch, 0..) |req_idx, bi| {
                     const req = &self.requests.items[req_idx];
+                    const row_logits = self.logits_batch[bi * vocab_size_c ..][0..vocab_size_c];
+                    if (req.latent_remaining > 0 and req.pos + 2 < max_ctx) {
+                        if (self.later_reader == null) {
+                            self.later_reader = try later.TokenEmbdReader.open(self.gpa, self.io, self.model_path);
+                        }
+                        if (req.latent_embd.len == 0) {
+                            req.latent_embd = try self.gpa.alloc(f32, main_model_c.dims.d_model);
+                        }
+                        if (comptime Spec.has_ple) {
+                            if (req.latent_ple.len == 0) {
+                                req.latent_ple = try self.gpa.alloc(f32, ple_dim_c);
+                            }
+                        }
+                        try req.tokens.append(self.gpa, 0);
+                        const next_pos = req.pos + 1;
+                        const dec = try later.synthesizeSoftStep(
+                            self.io,
+                            &self.later_reader.?,
+                            row_logits,
+                            .{
+                                .steps = req.opts.latent_steps,
+                                .top_k = req.opts.latent_top_k,
+                                .temp = req.opts.latent_temp,
+                                .min_entropy = req.opts.latent_min_entropy,
+                                .stop_prob = req.opts.latent_stop_prob,
+                            },
+                            self.tok.think_end_id,
+                            self.tok.eos_id,
+                            if (comptime Spec.has_ple) &self.ple else null,
+                            req.tokens.items,
+                            next_pos,
+                            req.latent_embd,
+                            if (comptime Spec.has_ple) req.latent_ple else null,
+                        );
+                        req.recordEntropy(dec.entropy);
+                        if (dec.continue_latent) {
+                            req.pos = next_pos;
+                            req.pending_token = runtime.abi.Step.ext_embd_sentinel;
+                            req.latent_remaining -= 1;
+                            req.stats.latent_steps_used += 1;
+                            continued_latent[bi] = true;
+                            continue;
+                        }
+                        _ = req.tokens.pop();
+                        req.latent_remaining = 0;
+                    }
                     if (req.thinking.shouldForceClose(self.tok.think_end_id)) {
                         next_toks[bi] = self.tok.think_end_id.?;
                         continue;
                     }
-                    const row_logits = self.logits_batch[bi * vocab_size_c ..][0..vocab_size_c];
                     if (req.opts.probe_logit_ids) |pids| {
                         if (req.stats.probe_logits == null) {
                             const l0 = if (pids[0] < vocab_size_c) row_logits[pids[0]] else -std.math.inf(f32);
@@ -1169,6 +1241,7 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             for (batch, 0..) |req_idx, bi| {
+                if (continued_latent[bi]) continue;
                 const req = &self.requests.items[req_idx];
                 req.pos += 1;
                 try self.commitEmittedToken(req, next_toks[bi]);

@@ -66,6 +66,12 @@ pub const ChatRequest = struct {
     include_entropy: ?bool = null,
     /// Optional opt-in flag returning step-0 `result_norm` hidden state (`#115`).
     include_hidden_state: ?bool = null,
+    /// Opt-in training-free LaTER latent exploration steps (`#99`; `0`/omitted = disabled).
+    latent_steps: ?u32 = null,
+    latent_top_k: ?u32 = null,
+    latent_temp: ?f32 = null,
+    latent_min_entropy: ?f32 = null,
+    latent_stop_prob: ?f32 = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
     /// Optional persistent session ID (`#28`) to continue from (delta tokens only).
@@ -608,6 +614,9 @@ pub fn appendUsageJson(
     );
     if (stats.thinking_tokens > 0) {
         try out.print(gpa, ",\"thinking_tokens\":{d}", .{stats.thinking_tokens});
+    }
+    if (stats.latent_steps_used > 0) {
+        try out.print(gpa, ",\"latent_steps\":{d}", .{stats.latent_steps_used});
     }
     if (stats.first_step_entropy) |h0| {
         if (std.math.isFinite(h0)) {

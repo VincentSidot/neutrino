@@ -277,10 +277,14 @@ pub fn init(
     }
     errdefer if (vision_enc) |*ve| ve.deinit(gpa);
 
+    const model_path_owned = try gpa.dupe(u8, config.model_path);
+    errdefer gpa.free(model_path_owned);
+
     return .{
         .gpa = gpa,
         .io = io,
         .model_name = model_name,
+        .model_path = model_path_owned,
         .context = context,
         .tok = tok,
         .ple = ple,
@@ -348,6 +352,8 @@ pub fn deinit(self: anytype) void {
     self.main_gpu.deinit();
     if (comptime spec.has_ple) self.ple.deinit(self.gpa, self.io);
     self.tok.deinit();
+    if (self.later_reader) |*lr| lr.deinit(self.gpa, self.io);
+    self.gpa.free(self.model_path);
     self.gpa.free(self.model_name);
     release(self.context.destroy());
     self.* = undefined;

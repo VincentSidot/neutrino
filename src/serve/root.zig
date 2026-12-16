@@ -33,6 +33,8 @@ pub const vram_dma_worker = @import("vram_dma_worker.zig");
 pub const audio_http = @import("audio_http.zig");
 /// OpenAI-compatible `/v1/images/*` HTTP handlers (`#83`).
 pub const image_http = @import("image_http.zig");
+/// Native 1-pass `VQAScore` `/v1/vision/score` HTTP handler (`#113`).
+pub const vision_http = @import("vision_http.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
 pub const scheduler = @import("scheduler.zig");
 /// Stateful single-client streaming session parameterized over `ServeSpec` (`#91`).
@@ -69,6 +71,7 @@ test {
     _ = @import("vram_arbiter_test.zig");
     _ = audio_http;
     _ = image_http;
+    _ = vision_http;
     _ = http_transport;
     _ = scheduler;
     _ = session;

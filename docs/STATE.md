@@ -24,9 +24,11 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    Web UI (`/`), and live metrics (`/metrics`).
 2. **Multimodal Auxiliary GPU Stack (all `0 MiB` VRAM at rest under
    `VramArbiter`)**:
-   - **Vision (`--mmproj`, `#67`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`
+   - **Vision (`--mmproj`, `#67`, `#113`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`
      27L ViT + FP16 `HMMA.16816` FlashAttn + M-RoPE (`6.14×` faster, `-47 %`
-     VRAM vs BF16).
+     VRAM vs BF16), plus native 1-pass `VQAScore` (`POST /v1/vision/score`,
+     shared image KV prefix + direct `"Yes"`/`"No"` logit readout, `0 MiB`
+     extra VRAM, advertised via `vision.vqa_score` in `GET /v1/capabilities`).
    - **STT (`--stt-model`, `#73`)**: Cohere Transcribe 2.0 Nano (`Q4_K`/`Q8_0`,
      24L FastConformer + 4L GQA, `POST /v1/audio/transcriptions`).
    - **Streaming TTS (`--tts-dir`, `#74`, `#80`, `#104`, `#105`, `cbb19fe`)**: VoXtream3 +

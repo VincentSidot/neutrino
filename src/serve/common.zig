@@ -65,6 +65,10 @@ pub const GenerateOptions = struct {
     tool_mode: tool_mask.ToolMode = .auto,
     /// Optional subset of tool names permitted inside `<tool_call><function=<name>>` (`#70`).
     allowed_tools: []const []const u8 = &.{},
+    /// Optional pair of vocabulary token IDs whose raw logits are captured on the
+    /// first decode step (`#113` 1-pass VQAScore). `null` keeps the fast GPU-only
+    /// `top1` path untouched with zero extra D2H traffic.
+    probe_logit_ids: ?[2]u32 = null,
 };
 
 /// Timing and acceptance statistics returned after `generate`.
@@ -80,6 +84,8 @@ pub const GenerateStats = struct {
     mtp_drafted: u32 = 0,
     mtp_accepted: u32 = 0,
     finish_reason: FinishReason = .stop,
+    /// Raw logits for `opts.probe_logit_ids` captured on the first decode step (`#113`).
+    probe_logits: ?[2]f32 = null,
 };
 
 /// Callback interface receiving UTF-8 text deltas during streaming generation.

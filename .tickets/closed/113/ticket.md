@@ -1,7 +1,7 @@
 ---
 id: 113
 title: Native 1-pass VQAScore (POST /v1/vision/score) on resident Qwen4-35B-A3B (0 MiB extra VRAM)
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: tau-imagine
@@ -32,6 +32,7 @@ Implement native **1-pass `VQAScore`** ([arXiv:2404.01291](https://arxiv.org/abs
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-16 OPEN -> CLOSED: Implemented native 1-pass VQAScore endpoint POST /v1/vision/score in src/serve/vision_http.zig with shared image KV prefix checkpointing and direct Yes/No logit probing (probe_logit_ids/probe_logits) on resident Qwen4-35B-A3B + mmproj (0 MiB extra VRAM), advertised vision.vqa_score in GET /v1/capabilities, added unit tests, verified lint/test/voice-1m build/doc_drift, and updated docs/STATE.md.
 
 ## Attachments
 

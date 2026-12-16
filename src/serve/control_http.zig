@@ -251,7 +251,7 @@ pub fn formatCapabilitiesJson(
         gpa,
         ",\"max_ctx\":{d},\"vision\":{},\"elastic_vram\":{},\"vram_ceiling_mib\":{d}}}," ++
             "\"audio\":{{\"stt\":{},\"tts\":{},\"jev\":{}}}," ++
-            "\"vision\":{{\"vqa_score\":false}}," ++
+            "\"vision\":{{\"vqa_score\":{}}}," ++
             "\"image\":{{",
         .{
             max_ctx,
@@ -261,6 +261,7 @@ pub fn formatCapabilitiesJson(
             config.audio_ctx.stt != null,
             config.audio_ctx.tts != null,
             config.audio_ctx.decide != null,
+            has_vision,
         },
     );
     var img_buf: [@import("image_http.zig").max_image_backends]@import("image_gen").ImageGenBackend = undefined;
@@ -1103,6 +1104,7 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
     defer parsed.deinit();
     const root = parsed.value.object;
     try std.testing.expect(root.get("llm").?.object.get("vision").?.bool);
+    try std.testing.expect(root.get("vision").?.object.get("vqa_score").?.bool);
     const img = root.get("image").?.object;
     try std.testing.expect(img.get("enabled").?.bool);
     try std.testing.expectEqualStrings("qwen-image-2.1-turbo", img.get("default_model").?.string);
@@ -1114,4 +1116,16 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
     try std.testing.expectEqualStrings("json_bbox", models[1].object.get("prompt_format").?.string);
     try std.testing.expect(!models[1].object.get("supports_rgba").?.bool);
     try std.testing.expect(models[1].object.get("supports_denoise").?.bool);
+
+    // When vision is disabled, `vision.vqa_score` must advertise false (#113).
+    const json_no_vis = try formatCapabilitiesJson(gpa, "qwen4-35b-a3b", 1_048_576, false, .{
+        .max_ctx = 1_048_576,
+        .prefill_rows = 1024,
+        .vram_used_mib = 18_000,
+        .vram_total_mib = 24_576,
+    }, .{});
+    defer gpa.free(json_no_vis);
+    const parsed_no_vis = try std.json.parseFromSlice(std.json.Value, gpa, json_no_vis, .{});
+    defer parsed_no_vis.deinit();
+    try std.testing.expect(!parsed_no_vis.value.object.get("vision").?.object.get("vqa_score").?.bool);
 }

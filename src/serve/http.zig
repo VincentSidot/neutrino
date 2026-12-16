@@ -8,6 +8,7 @@
 //! - `chat_http.zig`: `/v1/chat/completions` and `/v1/completions` (JSON + SSE).
 //! - `audio_http.zig`: `/v1/audio/*` (STT, streaming TTS, Jev-Tiny decide).
 //! - `image_http.zig`: `/v1/images/*` (Qwen-Image-2.1 & Ideogram 4.6).
+//! - `vision_http.zig`: `/v1/vision/score` (native 1-pass `VQAScore`, `#113`).
 
 const std = @import("std");
 const log = std.log.scoped(.http);
@@ -20,6 +21,7 @@ const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const audio_http = @import("audio_http.zig");
 const image_http = @import("image_http.zig");
+const vision_http = @import("vision_http.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const control_http = @import("control_http.zig");
@@ -462,6 +464,11 @@ fn dispatchRequest(
         return;
     }
 
+    if (method == .POST and std.mem.eql(u8, path, "/v1/vision/score")) {
+        try vision_http.handleScore(gpa, io, backend, req, req_id);
+        return;
+    }
+
     if (std.mem.eql(u8, path, "/v1/sessions") or std.mem.startsWith(u8, path, "/v1/sessions/")) {
         if (comptime scheduler.is_multi_client) {
             try control_http.handleSessions(gpa, backend, config, req, method, path);
@@ -522,4 +529,5 @@ fn dispatchRequest(
 test {
     _ = transport;
     _ = control_http;
+    _ = vision_http;
 }

@@ -638,7 +638,8 @@ pub fn Scheduler(comptime Spec: type) type {
                         const rem_gen = req.opts.max_tokens - req.stats.completion_tokens;
                         break :blk rem_gen >= 2 and
                             (req.pos + 2 < max_ctx) and
-                            !req.tool_mask.needsHostLogits(req.in_thinking);
+                            !req.tool_mask.needsHostLogits(req.in_thinking) and
+                            (req.opts.probe_logit_ids == null or req.stats.probe_logits != null);
                     };
 
                 if (solo_mtp_eligible) {
@@ -900,8 +901,14 @@ pub fn Scheduler(comptime Spec: type) type {
 
             const deepest_page_tok = (prefill_end / page_size) * page_size;
             const deepest_seg_tok = (prefill_end / disk_cache.segment_tokens) * disk_cache.segment_tokens;
+            const img_page_tok: usize = if (req.opts.probe_logit_ids != null and req.images.len > 0) blk: {
+                const last_im = req.images[req.images.len - 1];
+                break :blk ((last_im.token_offset + last_im.nTokens()) / page_size) * page_size;
+            } else 0;
             const persist_disk = (self.disk_cache_store != null) and (req.opts.cache_policy != .ephemeral);
-            if (persist_disk and deepest_seg_tok > req.pos and req.pos + chunk > deepest_seg_tok) {
+            if (img_page_tok > req.pos and req.pos + chunk > img_page_tok) {
+                chunk = img_page_tok - req.pos;
+            } else if (persist_disk and deepest_seg_tok > req.pos and req.pos + chunk > deepest_seg_tok) {
                 chunk = deepest_seg_tok - req.pos;
             } else if (deepest_page_tok > req.pos and req.pos + chunk > deepest_page_tok) {
                 chunk = deepest_page_tok - req.pos;
@@ -969,7 +976,9 @@ pub fn Scheduler(comptime Spec: type) type {
                     if (next_pos < prefill_end) {
                         const next_rem = prefill_end - next_pos;
                         var next_chunk = @min(max_c, next_rem);
-                        if (persist_disk and deepest_seg_tok > next_pos and next_pos + next_chunk > deepest_seg_tok) {
+                        if (img_page_tok > next_pos and next_pos + next_chunk > img_page_tok) {
+                            next_chunk = img_page_tok - next_pos;
+                        } else if (persist_disk and deepest_seg_tok > next_pos and next_pos + next_chunk > deepest_seg_tok) {
                             next_chunk = deepest_seg_tok - next_pos;
                         } else if (deepest_page_tok > next_pos and next_pos + next_chunk > deepest_page_tok) {
                             next_chunk = deepest_page_tok - next_pos;
@@ -1007,7 +1016,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     req.pos >= page_size and
                     (req.pos % page_size) == 0 and
                     req.pos > req.last_checkpoint_pos and
-                    (req.pos == deepest_page_tok or req.pos - req.last_checkpoint_pos >= 4096);
+                    (req.pos == deepest_page_tok or req.pos == img_page_tok or req.pos - req.last_checkpoint_pos >= 4096);
                 const cur_segs = req.pos / disk_cache.segment_tokens;
                 const at_seg_boundary = req.pos >= disk_cache.segment_tokens and (req.pos % disk_cache.segment_tokens) == 0;
                 const want_l3_snap = persist_disk and at_seg_boundary and
@@ -1062,7 +1071,10 @@ pub fn Scheduler(comptime Spec: type) type {
                 row_pos[bi] = @intCast(req.pos);
                 row_rope_delta[bi] = req.rope_delta;
                 row_slot[bi] = req.slot.?;
-                if (!req.opts.sampling.isGreedy() or req.tool_mask.needsHostLogits(req.in_thinking)) {
+                if (!req.opts.sampling.isGreedy() or
+                    req.tool_mask.needsHostLogits(req.in_thinking) or
+                    (req.opts.probe_logit_ids != null and req.stats.probe_logits == null))
+                {
                     need_host_logits = true;
                 }
 
@@ -1099,6 +1111,13 @@ pub fn Scheduler(comptime Spec: type) type {
                 for (batch, 0..) |req_idx, bi| {
                     const req = &self.requests.items[req_idx];
                     const row_logits = self.logits_batch[bi * vocab_size_c ..][0..vocab_size_c];
+                    if (req.opts.probe_logit_ids) |pids| {
+                        if (req.stats.probe_logits == null) {
+                            const l0 = if (pids[0] < vocab_size_c) row_logits[pids[0]] else -std.math.inf(f32);
+                            const l1 = if (pids[1] < vocab_size_c) row_logits[pids[1]] else -std.math.inf(f32);
+                            req.stats.probe_logits = .{ l0, l1 };
+                        }
+                    }
                     if (req.tool_mask.isEnabled()) {
                         req.tool_mask.applyMask(row_logits, self.tok.vocab, req.in_thinking);
                     }

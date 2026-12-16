@@ -59,6 +59,15 @@ Measured live ReleaseSafe `neutrino-serve` (`voice-1m`, Qwen4-35B-A3B `IQ4_XS`, 
 3. **Architecture cost vs payoff**: Full Bevy requires dismantling the 1-launch 40-layer `phases_graph` into **80 per-layer sub-graphs + 40 host-GPU router syncs/step + scratch VRAM staging ring + `2+2` micro-batch remapping** — high complexity and regression risk on the 100% VRAM fast path for a regime (`B >= 2` sustained at `<= 50%` MoE VRAM) that rarely occurs on a 24 GiB single-user RTX 3090 where `VramArbiter` holds auxiliary engines at `0 MiB` at rest (`100%` MoE residency >95% of the time).
 4. **Actionable side finding (reproducing Bevy's core empirical observation #1)**: On a warmed 50% cache, `auto`/`wtinylfu` unconditional window promotions saturate PCIe and slow decode by **`-8%` to `-35%`** vs `pinned` (`80.2` vs `70.9`/`52.4 tok/s` on `B=1`; `121.0` vs `111.8`/`86.9 tok/s` on `B=4 ToT`). If heavy 50% VRAM serving is ever needed (e.g. a 12–16 GiB GPU or permanent co-resident 10 GiB workload), a cheap promotion-throttle / hit-rate-gated freeze in `elastic_moe.zig` captures `+14–53%` with zero graph surgery; Bevy itself should only be revisited on a 12–16 GiB card or multi-tenant server.
 
+### Follow-up Fix Landed: Dynamic ROI + Hit-Rate `Policy.auto` (2026-12-16)
+Extracted `CacheTrackerFor` into `src/serve/elastic_cache_tracker.zig` (`elastic_moe.zig` `1,474 -> 1,151 L`), fixed `Pool.onStepComplete` to only count actually DMA-queued promotions (`planAccess` + `recordPromotion`), and replaced the static `resident_frac >= 0.70` rule in `Policy.auto` with a dynamic 32-token 3-regime controller (`wtinylfu` <-> `decay_lfu` <-> `pinned`) driven by 2-generation in-VRAM reuse ROI (`prom_hits / proms`) and sliding hit rate.
+
+**Measured RTX 3090 paired A/B (`@ 50%` MoE VRAM = `8,320 MiB`, `--no-mtp`, fresh `100% -> 50%` reset per policy, SM `1950–1980 MHz`, `39–62 °C`)**:
+- `B=1 sustained` (`192t`): old `auto` (`wtinylfu`) `44.5 tok/s` (`hit 69.3%`, `1536` proms) -> **new `auto` `102.6 tok/s` (`2.31×`, `hit 96.4%`, `449` proms, `wtinylfu->pinned`; vs `pinned` `103.8`)**
+- `B=1 domain shift` (Code -> FR prose -> Math, `288t`): old `auto` `47.3 tok/s` (`hit 75.6%`) -> **new `auto` `78.3 tok/s` (`1.66×`, `hit 93.0%`, `wtinylfu->decay_lfu->pinned`; vs `pinned` `81.2`)**
+- `B=4 hetero` (`384t`): old `auto` `67.5 tok/s` (`hit 78.8%`) -> **new `auto` `100.0 tok/s` (`1.48×`, `hit 89.6%`, `wtinylfu->pinned`, beating static `pinned` `95.0 tok/s` / `87.9%`!)**
+- `B=4 ToT` (`384t`): old `auto` `87.7 tok/s` (`hit 87.3%`) -> **new `auto` `147.6 tok/s` (`1.68×`, `hit 97.1%`, `96` proms, `wtinylfu->pinned`; vs `pinned` `147.9`)**
+
 ## Log
 
 - 2026-12-15 created (OPEN)

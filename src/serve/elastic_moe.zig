@@ -32,42 +32,16 @@ pub const SpacConfig = moe_spac.SpacConfig;
 /// Cumulative MoE-SpAc prefetch & eviction-shield telemetry (`#100`).
 pub const SpacStats = moe_spac.SpacStats;
 
+/// Pure-CPU cache replacement & dynamic ROI `.auto` controller (`#22`, `#92`, `#101`).
+pub const cache_tracker = @import("elastic_cache_tracker.zig");
+/// Cache replacement policy for elastic MoE expert residency.
+pub const Policy = cache_tracker.Policy;
+/// Pure-CPU cache policy engine parameterized over MoE dimensions.
+pub const CacheTrackerFor = cache_tracker.CacheTrackerFor;
+
 const Allocator = std.mem.Allocator;
 
 const max_inflight: usize = 16;
-
-/// Cache replacement policy for elastic MoE expert residency.
-pub const Policy = enum {
-    /// Adaptive shadow-bandit switching between `wtinylfu` (max hit rate) and
-    /// `decay_lfu` (2-7x lower PCIe promotion traffic), plus MTP lookahead when `<= 50 %` resident.
-    auto,
-    /// Windowed TinyLFU (20 % recency window + 80 % Decay-LFU protected segment).
-    wtinylfu,
-    /// Exponential-decay LFU with admission gating (`score >= 1.05 * victim`).
-    decay_lfu,
-    /// Pure Least-Recently-Used per layer.
-    lru,
-    /// Frozen residency (zero dynamic promotions/evictions).
-    pinned,
-    /// MoE-SpAc: speculative MTP activation-utility prefetch + eviction shielding (`#100`).
-    moe_spac,
-
-    /// Parses a policy name from JSON/CLI (`auto`, `wtinylfu`, `decay_lfu`, `lru`, `pinned`, `moe_spac`).
-    pub fn parse(s: []const u8) ?Policy {
-        if (std.mem.eql(u8, s, "auto")) return .auto;
-        if (std.mem.eql(u8, s, "wtinylfu")) return .wtinylfu;
-        if (std.mem.eql(u8, s, "decay_lfu")) return .decay_lfu;
-        if (std.mem.eql(u8, s, "lru")) return .lru;
-        if (std.mem.eql(u8, s, "pinned")) return .pinned;
-        if (std.mem.eql(u8, s, "moe_spac")) return .moe_spac;
-        return null;
-    }
-
-    /// Canonical string representation.
-    pub fn asStr(self: Policy) []const u8 {
-        return @tagName(self);
-    }
-};
 
 /// Errors returned by `ElasticExpertPool`.
 pub const Error = error{
@@ -117,7 +91,7 @@ const SlotId = struct {
     sub: u16,
 };
 
-const invalid_slot: u32 = 0xFFFF_FFFF;
+const invalid_slot: u32 = cache_tracker.invalid_slot;
 
 const InflightCopy = struct {
     active: bool = false,
@@ -128,306 +102,6 @@ const InflightCopy = struct {
     slot_id: u32 = invalid_slot,
     event: cuda.Event = undefined,
 };
-
-/// Pure-CPU cache policy engine parameterized over MoE dimensions
-/// (`n_layers_val`, `n_experts_val`), separated so it can be unit-tested without a GPU.
-/// Uses O(1) lazy exponential scaling + per-layer `[4]u64` bitsets (`#92`).
-pub fn CacheTrackerFor(comptime n_layers_val: usize, comptime n_experts_val: usize) type {
-    const total_exp: usize = n_layers_val * n_experts_val;
-    const mask_words: usize = (n_experts_val + 63) / 64;
-    return struct {
-        const Self = @This();
-
-        policy: Policy = .auto,
-        active_policy: Policy = .wtinylfu,
-        tick: u64 = 0,
-
-        // Per-expert metadata.
-        scores: [total_exp]f32 = @splat(0),
-        last_used: [total_exp]u64 = @splat(0),
-        /// Per-layer lazy exponential scale (`add_weight *= 1/decay`, renormalized every ~5k tokens, `#92`).
-        layer_weight: [n_layers_val]f32 = @splat(1.0),
-        /// Compact bitset: bit `e` is 1 iff expert `e` is in the W-TinyLFU recency window (`32 B/layer`).
-        window_mask: [n_layers_val][mask_words]u64 = @splat(@splat(0)),
-        /// Compact bitset: bit `e` is 1 iff expert `e` is currently resident in VRAM (`32 B/layer`).
-        resident_mask: [n_layers_val][mask_words]u64 = @splat(@splat(0)),
-        /// True once the caller maintains `resident_mask` via `setResident` (skips scanning `resident_map`).
-        resident_mask_synced: bool = false,
-
-        // Shadow-bandit window counters for `.auto` mode (`wtinylfu` vs `decay_lfu`).
-        bandit_toks: u32 = 0,
-        bandit_misses: u32 = 0,
-        bandit_proms: u32 = 0,
-        auto_switches: u32 = 0,
-
-        // Cumulative telemetry.
-        total_hits: u64 = 0,
-        total_misses: u64 = 0,
-        total_promotions: u64 = 0,
-
-        /// Updates the W-TinyLFU recency window bit for `(layer, exp)`.
-        pub inline fn setWindow(self: *Self, layer: usize, exp: usize, in_win: bool) void {
-            const word = exp >> 6;
-            const bit: u64 = @as(u64, 1) << @as(u6, @intCast(exp & 63));
-            if (in_win) {
-                self.window_mask[layer][word] |= bit;
-            } else {
-                self.window_mask[layer][word] &= ~bit;
-            }
-        }
-
-        /// Returns whether `(layer, exp)` is currently in the W-TinyLFU recency window.
-        pub inline fn isWindow(self: *const Self, layer: usize, exp: usize) bool {
-            const word = exp >> 6;
-            const bit: u64 = @as(u64, 1) << @as(u6, @intCast(exp & 63));
-            return (self.window_mask[layer][word] & bit) != 0;
-        }
-
-        /// Updates the resident bitset for `(layer, exp)` (enables O(popcount) bitset victim scan).
-        pub inline fn setResident(self: *Self, layer: usize, exp: usize, is_res: bool) void {
-            self.resident_mask_synced = true;
-            const word = exp >> 6;
-            const bit: u64 = @as(u64, 1) << @as(u6, @intCast(exp & 63));
-            if (is_res) {
-                self.resident_mask[layer][word] |= bit;
-            } else {
-                self.resident_mask[layer][word] &= ~bit;
-            }
-        }
-
-        /// O(1) lazy exponential decay for layer `layer` (1 float multiply instead of `n_experts` multiplies, `#92`).
-        /// Renormalizes the layer only when `layer_weight` exceeds `1e18` (~every 5,150–8,250 tokens).
-        pub fn decayLayer(self: *Self, layer: usize) void {
-            const inv_decay: f32 = if (self.active_policy == .wtinylfu or self.active_policy == .moe_spac)
-                (1.0 / 0.992)
-            else
-                (1.0 / 0.995);
-            self.layer_weight[layer] *= inv_decay;
-            if (self.layer_weight[layer] > 1.0e18) {
-                self.renormalizeLayer(layer);
-            }
-        }
-
-        fn renormalizeLayer(self: *Self, layer: usize) void {
-            const inv: f32 = 1.0 / self.layer_weight[layer];
-            const base = layer * n_experts_val;
-            for (self.scores[base..][0..n_experts_val]) |*s| s.* *= inv;
-            self.layer_weight[layer] = 1.0;
-        }
-
-        inline fn buildResidentWords(self: *const Self, layer: usize, resident_map: []const u32) [mask_words]u64 {
-            if (self.resident_mask_synced) return self.resident_mask[layer];
-            var words: [mask_words]u64 = @splat(0);
-            const base = layer * n_experts_val;
-            for (0..n_experts_val) |e| {
-                if (resident_map[base + e] != invalid_slot) {
-                    words[e >> 6] |= @as(u64, 1) << @as(u6, @intCast(e & 63));
-                }
-            }
-            return words;
-        }
-
-        /// Outcome of a cache access (`promote` with optional eviction `victim` key).
-        pub const AccessDecision = struct { promote: bool, victim: ?u32 };
-
-        /// Records an expert access and returns whether this cold miss should be
-        /// promoted into VRAM (`victim` is populated if eviction is required).
-        pub fn recordAccess(
-            self: *Self,
-            layer: usize,
-            expert: u32,
-            resident_map: []const u32,
-            has_free_slot: bool,
-        ) ?AccessDecision {
-            return self.recordAccessWithSpac(layer, expert, resident_map, has_free_slot, null);
-        }
-
-        /// Like `recordAccess`, with optional MoE-SpAc speculative hit tracking and
-        /// eviction shielding (`#100`). Zero overhead when `spac` is `null` or disabled.
-        pub fn recordAccessWithSpac(
-            self: *Self,
-            layer: usize,
-            expert: u32,
-            resident_map: []const u32,
-            has_free_slot: bool,
-            spac: anytype,
-        ) ?AccessDecision {
-            const key: u32 = @intCast(layer * n_experts_val + expert);
-            self.tick += 1;
-            self.scores[key] += self.layer_weight[layer];
-            self.last_used[key] = self.tick;
-            if (comptime @TypeOf(spac) != @TypeOf(null)) {
-                if (spac.cfg.enabled) spac.onRealAccess(layer, expert);
-            }
-
-            if (resident_map[key] != invalid_slot) {
-                self.total_hits += 1;
-                return null;
-            }
-
-            self.total_misses += 1;
-            self.bandit_misses += 1;
-
-            if (self.policy == .pinned) return null;
-            if (has_free_slot) {
-                self.setWindow(layer, expert, self.active_policy == .wtinylfu or self.active_policy == .moe_spac);
-                self.total_promotions += 1;
-                self.bandit_proms += 1;
-                return .{ .promote = true, .victim = null };
-            }
-
-            // Find eviction victim within the same layer using compact `[mask_words]u64` bitsets (`@ctz`).
-            const base = layer * n_experts_val;
-            const eff_pol = if (self.policy == .auto) self.active_policy else self.policy;
-            const res_words = self.buildResidentWords(layer, resident_map);
-            switch (eff_pol) {
-                .pinned, .auto => return null,
-                .lru => {
-                    var best_v: ?u32 = null;
-                    var oldest: u64 = std.math.maxInt(u64);
-                    for (res_words, 0..) |word_in, wi| {
-                        var w = word_in;
-                        const word_base = wi << 6;
-                        while (w != 0) : (w &= w - 1) {
-                            const e = word_base + @ctz(w);
-                            const k: u32 = @intCast(base + e);
-                            if (self.last_used[k] < oldest) {
-                                oldest = self.last_used[k];
-                                best_v = k;
-                            }
-                        }
-                    }
-                    if (best_v) |v| {
-                        self.total_promotions += 1;
-                        self.bandit_proms += 1;
-                        return .{ .promote = true, .victim = v };
-                    }
-                    return null;
-                },
-                .decay_lfu => {
-                    var best_v: ?u32 = null;
-                    var min_sc: f32 = std.math.inf(f32);
-                    for (res_words, 0..) |word_in, wi| {
-                        var w = word_in;
-                        const word_base = wi << 6;
-                        while (w != 0) : (w &= w - 1) {
-                            const e = word_base + @ctz(w);
-                            const k: u32 = @intCast(base + e);
-                            if (self.scores[k] < min_sc) {
-                                min_sc = self.scores[k];
-                                best_v = k;
-                            }
-                        }
-                    }
-                    if (best_v) |v| {
-                        if (self.scores[key] >= 1.05 * min_sc) {
-                            self.total_promotions += 1;
-                            self.bandit_proms += 1;
-                            return .{ .promote = true, .victim = v };
-                        }
-                    }
-                    return null;
-                },
-                .wtinylfu, .moe_spac => {
-                    // When MoE-SpAc is enabled and this layer has active speculative draft
-                    // predictions, shield predicted resident experts via `evictionScore` (#100).
-                    if (comptime @TypeOf(spac) != @TypeOf(null)) {
-                        if (spac.cfg.enabled and spac.layerHasSpec(layer)) {
-                            if (spac.selectShieldedVictim(layer, &res_words, &self.scores, self.layer_weight[layer])) |v| {
-                                self.setWindow(layer, v - base, false);
-                                self.setWindow(layer, expert, true);
-                                self.total_promotions += 1;
-                                self.bandit_proms += 1;
-                                return .{ .promote = true, .victim = v };
-                            }
-                            return null;
-                        }
-                    }
-                    // Split resident bitset into recency window (`res & win`) and protected main (`res & ~win`).
-                    var res_count: usize = 0;
-                    var win_count: usize = 0;
-                    var oldest_win: ?u32 = null;
-                    var oldest_win_tick: u64 = std.math.maxInt(u64);
-                    var coldest_main: ?u32 = null;
-                    var coldest_main_sc: f32 = std.math.inf(f32);
-
-                    for (res_words, self.window_mask[layer], 0..) |rw, ww, wi| {
-                        if (rw == 0) continue;
-                        const word_base = wi << 6;
-                        res_count += @popCount(rw);
-                        var w_win = rw & ww;
-                        win_count += @popCount(w_win);
-                        while (w_win != 0) : (w_win &= w_win - 1) {
-                            const e = word_base + @ctz(w_win);
-                            const k: u32 = @intCast(base + e);
-                            if (self.last_used[k] < oldest_win_tick) {
-                                oldest_win_tick = self.last_used[k];
-                                oldest_win = k;
-                            }
-                        }
-                        var w_main = rw & ~ww;
-                        while (w_main != 0) : (w_main &= w_main - 1) {
-                            const e = word_base + @ctz(w_main);
-                            const k: u32 = @intCast(base + e);
-                            if (self.scores[k] < coldest_main_sc) {
-                                coldest_main_sc = self.scores[k];
-                                coldest_main = k;
-                            }
-                        }
-                    }
-                    if (res_count == 0) return null;
-                    const target_win = @max(@as(usize, 1), res_count / 5);
-                    var victim: ?u32 = null;
-                    if (win_count >= target_win and oldest_win != null) {
-                        const w_cand = oldest_win.?;
-                        if (coldest_main) |m_vic| {
-                            if (self.scores[w_cand] > coldest_main_sc) {
-                                // Graduate `w_cand` to protected main; evict `m_vic`.
-                                self.setWindow(layer, w_cand - base, false);
-                                victim = m_vic;
-                            } else {
-                                victim = w_cand;
-                            }
-                        } else {
-                            victim = w_cand;
-                        }
-                    } else {
-                        victim = coldest_main orelse oldest_win;
-                    }
-                    if (victim) |v| {
-                        self.setWindow(layer, v - base, false);
-                        self.setWindow(layer, expert, true);
-                        self.total_promotions += 1;
-                        self.bandit_proms += 1;
-                        return .{ .promote = true, .victim = v };
-                    }
-                    return null;
-                },
-            }
-        }
-
-        /// Updates the `.auto` shadow-bandit decision every 64 tokens based on
-        /// resident fraction and promotion-to-miss ratio.
-        pub fn maybeUpdateAuto(self: *Self, resident_frac: f64) void {
-            if (self.policy != .auto) {
-                self.active_policy = self.policy;
-                return;
-            }
-            self.bandit_toks += 1;
-            if (self.bandit_toks < 64) return;
-            // High VRAM (>= 70% resident): Decay-LFU matches W-TinyLFU hit rate with 2-3x fewer promotions.
-            // Constrained VRAM (< 70% resident): W-TinyLFU beats Decay-LFU by +1.4 to +3.8% hit rate.
-            const desired: Policy = if (resident_frac >= 0.70) .decay_lfu else .wtinylfu;
-            if (desired != self.active_policy) {
-                self.active_policy = desired;
-                self.auto_switches += 1;
-            }
-            self.bandit_toks = 0;
-            self.bandit_misses = 0;
-            self.bandit_proms = 0;
-        }
-    };
-}
 
 /// Manages the pinned host mirror, elastic VRAM slabs, device pointer tables
 /// (`gpu.weights`), async `copy_stream` with 1-step quarantine, and adaptive
@@ -780,10 +454,10 @@ pub fn Pool(comptime Spec: type) type {
             }
 
             const elapsed_ms = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
-            // Immediately align `.auto` active policy with the new resident fraction.
+            // Reset dynamic `.auto` window and start warming cleanly under the new slab ceiling.
             if (self.tracker.policy == .auto) {
                 const res_frac = @as(f64, @floatFromInt(self.allocated_slabs * slab_exp)) / @as(f64, @floatFromInt(tot_exp));
-                self.tracker.active_policy = if (res_frac >= 0.70) .decay_lfu else .wtinylfu;
+                self.tracker.onBudgetChange(res_frac);
             }
             const st = self.stats();
             return .{
@@ -876,17 +550,19 @@ pub fn Pool(comptime Spec: type) type {
                         }
                         if (raw >= ne) continue;
                         self.case_stats.total_routed += 1;
-                        const decision = self.tracker.recordAccessWithSpac(
+                        const decision = self.tracker.planAccess(
                             l,
                             raw,
                             self.expert_slot,
                             self.free_slots.items.len > 0,
+                            queued_this_step < max_queue_per_step,
                             self.spac,
                         );
                         if (decision) |d| {
                             if (d.promote and queued_this_step < max_queue_per_step) {
                                 const key: u32 = @intCast(l * ne + raw);
                                 if (self.queuePromotion(key, d.victim)) {
+                                    self.tracker.recordPromotion(l, raw, d.victim);
                                     queued_this_step += 1;
                                 }
                             }
@@ -1438,6 +1114,7 @@ test "ElasticExpertPool CASE integration with CacheTracker residency" {
 }
 
 test "ElasticExpertPool MoE-SpAc policy wiring and CacheTracker shielding" {
+    _ = cache_tracker;
     _ = moe_spac;
     try std.testing.expectEqual(Policy.moe_spac, Policy.parse("moe_spac").?);
     try std.testing.expectEqualStrings("moe_spac", Policy.moe_spac.asStr());

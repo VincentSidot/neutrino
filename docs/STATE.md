@@ -303,10 +303,16 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   steps / `-15.5%` wall-clock), and `#101` (Bevy RTX 3090 headroom study closed
   NO-GO/deferred: `1.45–1.9×` projected ceiling at `50%` MoE VRAM `B=4` does
   not justify dismantling 1-launch 40L `phases_graph` into 80 sub-graphs + 40
-  host syncs/step on a 24 GiB single-user card; side finding: `pinned` beats
-  `auto`/`wtinylfu` by `+8–53%` on warmed 50% cache due to promotion PCIe
-  contention) closed. Open: `#106` next-gen TTS eval, `#84` dLLM, `#114`
-  NVPTX image decision engine, `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.
+  host syncs/step on a 24 GiB single-user card; follow-up fix landed in
+  `src/serve/elastic_cache_tracker.zig`: replaced static `resident_frac >= 0.70`
+  in `Policy.auto` with a dynamic 32-token ROI + hit-rate controller
+  (`wtinylfu` <-> `decay_lfu` <-> `pinned`) + exact DMA-queued promotion
+  accounting, lifting 50% Elastic MoE VRAM decode on 3090 `--no-mtp` by
+  **`1.48–2.31×`** vs old `auto`: `B=1` `44.5 -> 102.6 tok/s`, domain-shift
+  `47.3 -> 78.3 tok/s`, `B=4 hetero` `67.5 -> 100.0 tok/s` beating `pinned`
+  `95.0`, `B=4 ToT` `87.7 -> 147.6 tok/s`) closed. Open: `#106` next-gen TTS
+  eval, `#84` dLLM, `#114` NVPTX image decision engine, `#40` Pascal `sm_61`,
+  `#41` Blackwell `sm_120`.
 
 ### Decisions
 - **Megakernel (Inkling & Qwen4)**: not pursued — on sm_86 inside a CUDA graph,

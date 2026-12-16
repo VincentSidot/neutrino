@@ -4,11 +4,11 @@
 //! stays lean (+4 lines of dispatch).
 //!
 //! Supported routes:
-//! - `POST /v1/images/generations`: OpenAI JSON `{prompt, size, steps, shift, seed, rgba, response_format}`
-//!   returning `{"created": ..., "model": ..., "data": [{"b64_json": "..."}], "timings": ...}`
-//!   (or raw `image/png` when `response_format == "png"`).
-//! - `POST /v1/images/edits`: JSON `{prompt, images: ["data:image/png;base64,..."], size, steps, shift, seed, rgba, response_format}`
-//!   for multi-reference image editing via `image_gen.ImageGenBackend`.
+//! - `POST /v1/images/generations`: OpenAI JSON `{prompt, size, steps, shift, seed, seeds, n, denoise, rgba, response_format}`
+//!   returning `{"created": ..., "model": ..., "data": [{"b64_json": "...", "seed": ...}], "timings": ...}`
+//!   (or raw `image/png` when `response_format == "png"` and `n == 1`).
+//! - `POST /v1/images/edits`: JSON `{prompt, images: ["data:image/png;base64,..."], size, steps, shift, seed, seeds, n, denoise, rgba, response_format}`
+//!   for multi-reference image editing and low-denoise `img2img` refinement via `image_gen.ImageGenBackend`.
 
 const std = @import("std");
 const image_gen = @import("image_gen");
@@ -25,6 +25,9 @@ pub const max_image_body_bytes: usize = 64 << 20;
 
 /// Maximum number of concurrent ephemeral image generation backends (`#111`).
 pub const max_image_backends: usize = 4;
+
+/// Maximum number of seeds accepted in one multi-seed macro-batch request (`#112`).
+pub const max_batch_seeds: usize = image_gen.pipeline.max_batch_seeds;
 
 /// Runtime image generation service handle passed into `dispatch`.
 pub const ImageContext = struct {
@@ -99,10 +102,22 @@ const ParsedImageRequest = struct {
     steps: ?u32 = null,
     shift: f32 = 0.69,
     seed: ?u64 = null,
+    denoise: f32 = 1.0,
+    n: u32 = 1,
+    seeds_buf: [max_batch_seeds]u64 = @splat(0),
+    seeds_len: usize = 0,
     rgba: bool = false,
     response_format: ResponseFormat = .b64_json,
     taylorseer: image_gen.taylorseer.Config = .disabled,
     dicache: image_gen.dicache.Config = .disabled,
+
+    fn seedsSlice(self: *const ParsedImageRequest) []const u64 {
+        return self.seeds_buf[0..self.seeds_len];
+    }
+
+    fn batchCount(self: *const ParsedImageRequest) usize {
+        return if (self.seeds_len > 0) self.seeds_len else @as(usize, self.n);
+    }
 };
 
 /// Dispatches `/v1/images/*` requests cleanly without bloating `src/serve/http.zig`.
@@ -202,13 +217,26 @@ fn handleImageRequest(
         return;
     }
 
-    var res = backend.generate(gpa, io, .{
+    var derived_seeds: [max_batch_seeds]u64 = undefined;
+    const req_seeds: []const u64 = if (params.seeds_len > 0)
+        params.seedsSlice()
+    else if (params.n > 1) blk: {
+        const base_seed: u64 = params.seed orelse @as(u64, @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .awake).nanoseconds))));
+        for (0..params.n) |i| {
+            derived_seeds[i] = base_seed +% @as(u64, @intCast(i));
+        }
+        break :blk derived_seeds[0..params.n];
+    } else &.{};
+
+    var res = backend.generateBatch(gpa, io, .{
         .prompt = params.prompt,
         .width = params.width,
         .height = params.height,
         .steps = params.steps,
         .shift = params.shift,
         .seed = params.seed,
+        .seeds = req_seeds,
+        .denoise = params.denoise,
         .rgba = params.rgba,
         .ref_images = ref_slices.items,
         .taylorseer = params.taylorseer,
@@ -228,25 +256,33 @@ fn handleImageRequest(
 
     switch (params.response_format) {
         .png => {
-            try req.respond(res.png_bytes, .{ .status = .ok, .extra_headers = &png_headers });
+            try req.respond(res.items[0].png_bytes, .{ .status = .ok, .extra_headers = &png_headers });
         },
         .b64_json => {
-            const enc_len = std.base64.standard.Encoder.calcSize(res.png_bytes.len);
-            const b64 = try gpa.alloc(u8, enc_len);
-            defer gpa.free(b64);
-            _ = std.base64.standard.Encoder.encode(b64, res.png_bytes);
-
+            var total_b64: usize = 0;
+            for (res.items) |it| {
+                total_b64 += std.base64.standard.Encoder.calcSize(it.png_bytes.len) + 48;
+            }
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(gpa);
-            try out.ensureTotalCapacity(gpa, enc_len + 256);
+            try out.ensureTotalCapacity(gpa, total_b64 + 256);
             try out.print(gpa, "{{\"created\":{d},\"model\":", .{@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s)});
             try openai.appendJsonString(gpa, &out, backend.model_name);
-            try out.appendSlice(gpa, ",\"data\":[{\"b64_json\":\"");
-            try out.appendSlice(gpa, b64);
+            try out.appendSlice(gpa, ",\"data\":[");
+            for (res.items, 0..) |it, idx| {
+                if (idx > 0) try out.append(gpa, ',');
+                const enc_len = std.base64.standard.Encoder.calcSize(it.png_bytes.len);
+                const b64 = try gpa.alloc(u8, enc_len);
+                defer gpa.free(b64);
+                _ = std.base64.standard.Encoder.encode(b64, it.png_bytes);
+                try out.appendSlice(gpa, "{\"b64_json\":\"");
+                try out.appendSlice(gpa, b64);
+                try out.print(gpa, "\",\"seed\":{d}}}", .{it.seed});
+            }
             try out.print(
                 gpa,
-                "\"}}],\"width\":{d},\"height\":{d},\"seed\":{d},\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}}}}\n",
-                .{ res.width, res.height, res.seed, res.te_ms, res.dit_ms, res.vae_ms, res.te_ms + res.dit_ms + res.vae_ms },
+                "],\"width\":{d},\"height\":{d},\"seed\":{d},\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}}}}\n",
+                .{ res.width, res.height, res.items[0].seed, res.te_ms, res.dit_ms, res.vae_ms, res.te_ms + res.dit_ms + res.vae_ms },
             );
             try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         },
@@ -301,6 +337,32 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
     if (obj.get("seed")) |sdv| {
         if (sdv == .integer and sdv.integer >= 0) out.seed = @intCast(sdv.integer);
     }
+    if (obj.get("denoise") orelse obj.get("strength")) |dv| {
+        const d: f32 = switch (dv) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => return error.InvalidRequest,
+        };
+        if (!std.math.isFinite(d) or d < 0.05 or d > 1.0) return error.InvalidRequest;
+        out.denoise = d;
+    }
+    var has_n = false;
+    if (obj.get("n")) |nv| {
+        if (nv != .integer or nv.integer < 1 or nv.integer > max_batch_seeds) return error.InvalidRequest;
+        out.n = @intCast(nv.integer);
+        has_n = true;
+    }
+    if (obj.get("seeds")) |ssv| {
+        if (ssv != .array or ssv.array.items.len == 0 or ssv.array.items.len > max_batch_seeds) {
+            return error.InvalidRequest;
+        }
+        for (ssv.array.items, 0..) |item, idx| {
+            if (item != .integer or item.integer < 0) return error.InvalidRequest;
+            out.seeds_buf[idx] = @intCast(item.integer);
+        }
+        out.seeds_len = ssv.array.items.len;
+    }
+    if (has_n and out.seeds_len > 0 and out.n != out.seeds_len) return error.InvalidRequest;
     if (obj.get("rgba")) |rv| {
         if (rv == .bool) out.rgba = rv.bool;
     }
@@ -373,6 +435,7 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
             return error.InvalidRequest;
         }
     }
+    if (out.response_format == .png and out.batchCount() > 1) return error.InvalidRequest;
     return out;
 }
 
@@ -475,6 +538,57 @@ test "parseImageRequest validates OpenAI fields, size, and defaults" {
     );
     defer both_bad.deinit();
     try std.testing.expectError(error.InvalidRequest, parseImageRequest(both_bad.value));
+}
+
+test "parseImageRequest validates denoise, n, and seeds bounds (#112)" {
+    const gpa = std.testing.allocator;
+
+    // Valid denoise + multi-seed array
+    var ok = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"refine\",\"denoise\":0.35,\"seeds\":[101,202,303,404]}",
+        .{},
+    );
+    defer ok.deinit();
+    const r_ok = try parseImageRequest(ok.value);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), r_ok.denoise, 1e-6);
+    try std.testing.expectEqual(@as(usize, 4), r_ok.batchCount());
+    try std.testing.expectEqualSlices(u64, &.{ 101, 202, 303, 404 }, r_ok.seedsSlice());
+
+    // Valid `strength` alias + `n`
+    var ok_n = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"refine\",\"strength\":0.5,\"n\":3,\"seed\":10}",
+        .{},
+    );
+    defer ok_n.deinit();
+    const r_n = try parseImageRequest(ok_n.value);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), r_n.denoise, 1e-6);
+    try std.testing.expectEqual(@as(u32, 3), r_n.n);
+    try std.testing.expectEqual(@as(usize, 3), r_n.batchCount());
+
+    // Invalid denoise bounds (< 0.05 or > 1.0)
+    const bad_payloads = [_][]const u8{
+        "{\"prompt\":\"hi\",\"denoise\":0.0}",
+        "{\"prompt\":\"hi\",\"denoise\":0.04}",
+        "{\"prompt\":\"hi\",\"denoise\":1.05}",
+        "{\"prompt\":\"hi\",\"denoise\":\"half\"}",
+        "{\"prompt\":\"hi\",\"n\":0}",
+        "{\"prompt\":\"hi\",\"n\":9}",
+        "{\"prompt\":\"hi\",\"seeds\":[]}",
+        "{\"prompt\":\"hi\",\"seeds\":[1,2,3,4,5,6,7,8,9]}",
+        "{\"prompt\":\"hi\",\"seeds\":[1,-2]}",
+        "{\"prompt\":\"hi\",\"n\":2,\"seeds\":[1,2,3]}",
+        "{\"prompt\":\"hi\",\"n\":2,\"response_format\":\"png\"}",
+        "{\"prompt\":\"hi\",\"seeds\":[1,2],\"response_format\":\"png\"}",
+    };
+    for (bad_payloads) |payload| {
+        var bad = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        defer bad.deinit();
+        try std.testing.expectError(error.InvalidRequest, parseImageRequest(bad.value));
+    }
 }
 
 test "decodeBase64OrDataUri strips data URI prefix and decodes bytes" {

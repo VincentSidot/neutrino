@@ -195,8 +195,29 @@ pub const QwenImage21Vae = struct {
         w_lat: u32,
         stream: ?cuda.Stream,
     ) Error![]f32 {
+        const batch = [_][]const f32{z_nhwc};
+        const outs = try self.decodeBatch(gpa, io, fns, &batch, h_lat, w_lat, stream);
+        defer gpa.free(outs);
+        return outs[0];
+    }
+
+    /// Decode a batch of latents (`[h_lat, w_lat, 64]` f32 each) in ONE VRAM allocation & ONE
+    /// decoder weight upload (`#112`). Frees 100% of VRAM before returning.
+    pub fn decodeBatch(
+        self: *QwenImage21Vae,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        latents: []const []const f32,
+        h_lat: u32,
+        w_lat: u32,
+        stream: ?cuda.Stream,
+    ) Error![][]f32 {
+        if (latents.len == 0) return error.InvalidVaeShape;
         const expected = @as(usize, h_lat) * w_lat * self.z_dim;
-        if (z_nhwc.len != expected) return error.InvalidVaeShape;
+        for (latents) |z_nhwc| {
+            if (z_nhwc.len != expected) return error.InvalidVaeShape;
+        }
 
         const h_img: u32 = h_lat * 16;
         const w_img: u32 = w_lat * 16;
@@ -228,48 +249,59 @@ pub const QwenImage21Vae = struct {
 
         try self.uploadPack(gpa, io, &self.pinned_dec, self.dec.ops, self.dec.total_bytes, w_dev);
 
-        // Upload latent -> buf_a, conv2 -> buf_b, conv1 -> buf_a
-        try cuda.memory.copyHtoD(buf_a, std.mem.sliceAsBytes(z_nhwc));
-        try launchConv(fns, w_dev, self.dec.conv2, buf_a, 0, buf_b, h_lat, w_lat, h_lat, w_lat, 1, false, stream);
-        try launchConv(fns, w_dev, self.dec.conv1, buf_b, 0, buf_a, h_lat, w_lat, h_lat, w_lat, 1, false, stream);
-
-        // Middle: ResBlock0 -> AttentionBlock -> ResBlock2 (all in buf_a)
-        try launchResBlock(fns, w_dev, self.dec.mid_res0, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
-        try launchMidAttn(fns, w_dev, self.dec.mid_attn, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
-        try launchResBlock(fns, w_dev, self.dec.mid_res2, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
-
-        // 5 Upsample stages (4x spatial 2x upsample = 16x total)
-        var cur_h: u32 = h_lat;
-        var cur_w: u32 = w_lat;
-        for (self.dec.stages) |st| {
-            const has_up = st.resample != null;
-            if (has_up) {
-                const save_bytes = @as(usize, cur_h) * cur_w * st.in_dim * @sizeOf(f32);
-                try cuda.memory.copyDtoDAsync(buf_stage, buf_a, save_bytes, stream);
-            }
-            for (st.res) |rb| {
-                try launchResBlock(fns, w_dev, rb, buf_a, buf_b, buf_c, cur_h, cur_w, stream);
-            }
-            if (st.resample) |rc| {
-                const next_h = cur_h * 2;
-                const next_w = cur_w * 2;
-                try launchUpsample2x(fns, buf_a, buf_b, cur_h, cur_w, st.out_dim, stream);
-                try launchConv(fns, w_dev, rc, buf_b, 0, buf_a, next_h, next_w, next_h, next_w, 1, false, stream);
-                try launchDupUpAdd(fns, buf_stage, buf_a, cur_h, cur_w, st.in_dim, st.out_dim, st.factor_t, stream);
-                cur_h = next_h;
-                cur_w = next_w;
-            }
+        const outs = try gpa.alloc([]f32, latents.len);
+        var completed: usize = 0;
+        errdefer {
+            for (outs[0..completed]) |o| gpa.free(o);
+            gpa.free(outs);
         }
 
-        // Head: RMSNorm + SiLU -> Conv3x3(144 -> 4)
-        try launchRmsNormSilu(fns, w_dev + self.dec.head_norm_g, buf_a, buf_b, cur_h * cur_w, 144, true, stream);
-        try launchConv(fns, w_dev, self.dec.head_conv, buf_b, 0, buf_a, cur_h, cur_w, cur_h, cur_w, 1, false, stream);
+        for (latents, 0..) |z_nhwc, idx| {
+            // Upload latent -> buf_a, conv2 -> buf_b, conv1 -> buf_a
+            try cuda.memory.copyHtoD(buf_a, std.mem.sliceAsBytes(z_nhwc));
+            try launchConv(fns, w_dev, self.dec.conv2, buf_a, 0, buf_b, h_lat, w_lat, h_lat, w_lat, 1, false, stream);
+            try launchConv(fns, w_dev, self.dec.conv1, buf_b, 0, buf_a, h_lat, w_lat, h_lat, w_lat, 1, false, stream);
 
-        if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
-        const out = try gpa.alloc(f32, @as(usize, h_img) * w_img * self.img_channels);
-        errdefer gpa.free(out);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), buf_a);
-        return out;
+            // Middle: ResBlock0 -> AttentionBlock -> ResBlock2 (all in buf_a)
+            try launchResBlock(fns, w_dev, self.dec.mid_res0, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
+            try launchMidAttn(fns, w_dev, self.dec.mid_attn, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
+            try launchResBlock(fns, w_dev, self.dec.mid_res2, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
+
+            // 5 Upsample stages (4x spatial 2x upsample = 16x total)
+            var cur_h: u32 = h_lat;
+            var cur_w: u32 = w_lat;
+            for (self.dec.stages) |st| {
+                const has_up = st.resample != null;
+                if (has_up) {
+                    const save_bytes = @as(usize, cur_h) * cur_w * st.in_dim * @sizeOf(f32);
+                    try cuda.memory.copyDtoDAsync(buf_stage, buf_a, save_bytes, stream);
+                }
+                for (st.res) |rb| {
+                    try launchResBlock(fns, w_dev, rb, buf_a, buf_b, buf_c, cur_h, cur_w, stream);
+                }
+                if (st.resample) |rc| {
+                    const next_h = cur_h * 2;
+                    const next_w = cur_w * 2;
+                    try launchUpsample2x(fns, buf_a, buf_b, cur_h, cur_w, st.out_dim, stream);
+                    try launchConv(fns, w_dev, rc, buf_b, 0, buf_a, next_h, next_w, next_h, next_w, 1, false, stream);
+                    try launchDupUpAdd(fns, buf_stage, buf_a, cur_h, cur_w, st.in_dim, st.out_dim, st.factor_t, stream);
+                    cur_h = next_h;
+                    cur_w = next_w;
+                }
+            }
+
+            // Head: RMSNorm + SiLU -> Conv3x3(144 -> 4)
+            try launchRmsNormSilu(fns, w_dev + self.dec.head_norm_g, buf_a, buf_b, cur_h * cur_w, 144, true, stream);
+            try launchConv(fns, w_dev, self.dec.head_conv, buf_b, 0, buf_a, cur_h, cur_w, cur_h, cur_w, 1, false, stream);
+
+            if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+            const out = try gpa.alloc(f32, @as(usize, h_img) * w_img * self.img_channels);
+            errdefer gpa.free(out);
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), buf_a);
+            outs[idx] = out;
+            completed = idx + 1;
+        }
+        return outs;
     }
 
     /// Encode RGBA image `img_nhwc` (`[h_img, w_img, 4]` f32 in `[-1, 1]`, `h_img, w_img`

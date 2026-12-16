@@ -17,6 +17,7 @@ const weights = @import("weights");
 const root = @import("root.zig");
 const taylorseer = @import("taylorseer.zig");
 const dicache = @import("dicache.zig");
+const flow = @import("qwen_image21.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -114,6 +115,8 @@ pub const SampleOptions = struct {
     mu: f64 = 1.25,
     std_dev: f64 = 2.25,
     alpha: f64 = 0.25,
+    /// Flow-matching img2img denoise strength in `[0.05, 1.0]` (`1.0` = full T2I/edit from pure noise, `#112`).
+    denoise: f32 = 1.0,
     /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
     taylorseer: taylorseer.Config = .disabled,
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
@@ -391,63 +394,116 @@ pub const Ideogram46Dit = struct {
         opts: SampleOptions,
         stream: ?cuda.Stream,
     ) Error![]f32 {
+        const noises = [_][]const f32{noise_nchw};
+        const batch = try self.sampleBatch(gpa, io, fns, &noises, null, h_lat, w_lat, llm_features, n_tokens, refs, opts, stream);
+        defer gpa.free(batch);
+        return batch[0];
+    }
+
+    /// Ephemerally run multi-seed `Ideogram4Scheduler` Euler sampling in ONE backbone load + ONE `RunState` (`#112`).
+    /// When `base_latent != null` and `opts.denoise < 1.0`, starts from
+    /// `x_t = sigma_start * noise + (1 - sigma_start) * base_latent` on the truncated sigma schedule.
+    pub fn sampleBatch(
+        self: *const Ideogram46Dit,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        init_noises: []const []const f32,
+        base_latent: ?[]const f32,
+        h_lat: u32,
+        w_lat: u32,
+        llm_features: []const f32,
+        n_tokens: u32,
+        refs: []const RefLatent,
+        opts: SampleOptions,
+        stream: ?cuda.Stream,
+    ) Error![][]f32 {
+        if (init_noises.len == 0) return error.InvalidDitShape;
+        const n_lat: usize = @as(usize, h_lat) * w_lat * in_channels;
+        for (init_noises) |noise| {
+            if (noise.len != n_lat) return error.InvalidDitShape;
+        }
+        if (base_latent) |z_base| {
+            if (z_base.len != n_lat) return error.InvalidDitShape;
+        }
+
         // 1. Project 13-layer LLM text features once & free 490 MiB `llm_cond_proj` before loading 34L backbone!
         const text_emb = try self.projectTextCond(gpa, io, fns, llm_features, n_tokens, refs.len > 0, stream);
         defer gpa.free(text_emb);
         const l_text: u32 = @intCast(text_emb.len / emb_dim);
 
-        const sigmas = try computeSigmas(gpa, opts.steps, w_lat * 16, h_lat * 16, opts.mu, opts.std_dev, opts.alpha);
-        defer gpa.free(sigmas);
+        const full_sigmas = try computeSigmas(gpa, opts.steps, w_lat * 16, h_lat * 16, opts.mu, opts.std_dev, opts.alpha);
+        defer gpa.free(full_sigmas);
+        const use_img2img = base_latent != null and opts.denoise < 1.0;
+        const sigmas = if (use_img2img) flow.truncateSigmasForDenoise(full_sigmas, opts.denoise) else full_sigmas;
+        const active_steps: u32 = @intCast(sigmas.len - 1);
 
         var sess = try self.loadSession(io, fns);
         defer sess.deinit();
 
-        const x = try gpa.dupe(f32, noise_nchw);
-        errdefer gpa.free(x);
-
-        // Prepare reusable per-sampling-run buffers on GPU (ref tokens, MRoPE table, scratch arena).
+        // Prepare reusable per-batch buffers on GPU (ref tokens, MRoPE table, scratch arena) ONCE.
         var run = try RunState.init(gpa, self, &sess, h_lat, w_lat, text_emb, l_text, refs, stream);
         defer run.deinit();
 
-        const img_tokens = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * in_channels);
+        const img_tokens = try gpa.alloc(f32, n_lat);
         defer gpa.free(img_tokens);
-        const out_tokens = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * in_channels);
+        const out_tokens = try gpa.alloc(f32, n_lat);
         defer gpa.free(out_tokens);
         const ts_cfg = if (opts.dicache.enabled) taylorseer.Config.disabled else opts.taylorseer;
-        var fc = try taylorseer.Forecaster.init(gpa, out_tokens.len, ts_cfg);
-        defer fc.deinit(gpa);
-        var dc = try dicache.Controller.init(gpa, out_tokens.len, opts.dicache);
-        defer dc.deinit(gpa);
 
-        for (0..opts.steps) |step| {
-            const step_u32: u32 = @intCast(step);
-            const sigma = sigmas[step];
-            const sigma_next = sigmas[step + 1];
-            const dt = sigma_next - sigma;
-            const u = fc.coordFor(step_u32, sigma);
+        const results = try gpa.alloc([]f32, init_noises.len);
+        var completed: usize = 0;
+        errdefer {
+            for (results[0..completed]) |r| gpa.free(r);
+            gpa.free(results);
+        }
 
-            if (fc.shouldComputeFull(step_u32, opts.steps)) {
-                imgToTokens(x, h_lat, w_lat, img_tokens);
-                const skipped = try run.forwardStep(self, &sess, img_tokens, sigma, out_tokens, &dc, step_u32, opts.steps, stream);
-                if (!skipped) {
-                    dc.recordFullOutput(out_tokens);
-                    fc.recordFull(u, out_tokens);
-                }
+        for (init_noises, 0..) |noise_nchw, seed_idx| {
+            const x = try gpa.alloc(f32, n_lat);
+            errdefer gpa.free(x);
+            if (use_img2img) {
+                flow.blendFlowMatchLatent(x, noise_nchw, base_latent.?, sigmas[0]);
             } else {
-                fc.forecast(u, out_tokens);
+                @memcpy(x, noise_nchw);
             }
-            // Model output is `-tokens_to_img(out_tokens)`; Euler update: x += v * dt.
-            applyNegTokensEuler(out_tokens, h_lat, w_lat, dt, x);
+
+            var fc = try taylorseer.Forecaster.init(gpa, out_tokens.len, ts_cfg);
+            defer fc.deinit(gpa);
+            var dc = try dicache.Controller.init(gpa, out_tokens.len, opts.dicache);
+            defer dc.deinit(gpa);
+
+            for (0..active_steps) |step| {
+                const step_u32: u32 = @intCast(step);
+                const sigma = sigmas[step];
+                const sigma_next = sigmas[step + 1];
+                const dt = sigma_next - sigma;
+                const u = fc.coordFor(step_u32, sigma);
+
+                if (fc.shouldComputeFull(step_u32, active_steps)) {
+                    imgToTokens(x, h_lat, w_lat, img_tokens);
+                    const skipped = try run.forwardStep(self, &sess, img_tokens, sigma, out_tokens, &dc, step_u32, active_steps, stream);
+                    if (!skipped) {
+                        dc.recordFullOutput(out_tokens);
+                        fc.recordFull(u, out_tokens);
+                    }
+                } else {
+                    fc.forecast(u, out_tokens);
+                }
+                // Model output is `-tokens_to_img(out_tokens)`; Euler update: x += v * dt.
+                applyNegTokensEuler(out_tokens, h_lat, w_lat, dt, x);
+            }
+            if (dc.isActive()) {
+                log.info("Ideogram46 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{
+                    dc.full_steps,
+                    active_steps,
+                    dc.skipped_steps,
+                    dc.last_rel_l1,
+                });
+            }
+            results[seed_idx] = x;
+            completed = seed_idx + 1;
         }
-        if (dc.isActive()) {
-            log.info("Ideogram46 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{
-                dc.full_steps,
-                opts.steps,
-                dc.skipped_steps,
-                dc.last_rel_l1,
-            });
-        }
-        return x;
+        return results;
     }
 
     /// Stream the 34-layer `int8_convrot` backbone (`~8.44 GiB`) into ephemeral VRAM.
@@ -1300,4 +1356,10 @@ test "Ideogram 4.6 sigmas match ComfyUI Ideogram4Scheduler" {
     for (expected, 0..) |e, i| {
         try std.testing.expect(@abs(sigmas[i] - e) < 1e-5);
     }
+
+    // Truncation for denoise=0.25 keeps 3 steps (len = 4) ending at 0.0 (#112).
+    const trunc = flow.truncateSigmasForDenoise(sigmas, 0.25);
+    try std.testing.expectEqual(@as(usize, 4), trunc.len);
+    try std.testing.expectApproxEqAbs(sigmas[9], trunc[0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), trunc[3]);
 }

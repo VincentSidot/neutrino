@@ -155,38 +155,40 @@ pub const Flux2Vae = struct {
         w_lat: u32,
         stream: ?cuda.Stream,
     ) Error![]f32 {
+        const batch = [_][]const f32{z_nchw};
+        const outs = try self.decodeBatch(gpa, io, fns, &batch, h_lat, w_lat, stream);
+        defer gpa.free(outs);
+        return outs[0];
+    }
+
+    /// Ephemerally decode a batch of Flux.2 BN-normalized latents (`[128, h_lat, w_lat]` each)
+    /// in ONE VRAM allocation & ONE decoder weight upload (`#112`). Leaves **0 MiB** VRAM on return.
+    pub fn decodeBatch(
+        self: *Flux2Vae,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        latents: []const []const f32,
+        h_lat: u32,
+        w_lat: u32,
+        stream: ?cuda.Stream,
+    ) Error![][]f32 {
+        if (latents.len == 0) return error.InvalidVaeShape;
         const n_lat_pix: usize = @as(usize, h_lat) * w_lat;
-        if (z_nchw.len != n_lat_pix * 128) return error.InvalidVaeShape;
+        for (latents) |z_nchw| {
+            if (z_nchw.len != n_lat_pix * 128) return error.InvalidVaeShape;
+        }
 
         try self.ensureDecoderPacked(gpa, io);
         const layout = self.dec_layout.?;
         const host_blob = self.dec_host.?;
 
-        // 1. CPU un-BN + 2x2 unpatchify: `[128, h_lat, w_lat]` -> `[h_lat*2, w_lat*2, 32]` NHWC.
         const h0: u32 = h_lat * 2;
         const w0: u32 = w_lat * 2;
         const z_unpatched = try gpa.alloc(f32, @as(usize, h0) * w0 * 32);
         defer gpa.free(z_unpatched);
-        for (0..32) |c| {
-            for (0..2) |pi| {
-                for (0..2) |pj| {
-                    const ch128 = (c * 2 + pi) * 2 + pj;
-                    const s = self.bn_std[ch128];
-                    const m = self.bn_mean[ch128];
-                    const src_plane = z_nchw[ch128 * n_lat_pix ..][0..n_lat_pix];
-                    for (0..h_lat) |i| {
-                        const oy = i * 2 + pi;
-                        for (0..w_lat) |j| {
-                            const ox = j * 2 + pj;
-                            const dst_off = (oy * w0 + ox) * 32 + c;
-                            z_unpatched[dst_off] = src_plane[i * w_lat + j] * s + m;
-                        }
-                    }
-                }
-            }
-        }
 
-        // 2. Allocate ephemeral weight + activation arena under card VRAM ceiling.
+        // Allocate ephemeral weight + activation arena ONCE under card VRAM ceiling.
         const h_img: u32 = h_lat * 16;
         const w_img: u32 = w_lat * 16;
         // Peak buffer: up_blocks.3 input `[h_img, w_img, 256]` (1.0 GiB at 1024x1024).
@@ -201,59 +203,93 @@ pub const Flux2Vae = struct {
         defer cuda.memory.free(arena) catch |err| log.warn("flux2_vae dec arena free failed: {t}", .{err});
 
         const w_dev = arena;
-        var a_dev = arena + w_bytes;
-        var b_dev = a_dev + buf_bytes;
-        const c_dev = b_dev + buf_bytes;
+        const a_base = arena + w_bytes;
+        const b_base = a_base + buf_bytes;
+        const c_dev = b_base + buf_bytes;
         const gn_stats = c_dev + buf_bytes;
 
         try cuda.memory.copyHtoD(w_dev, host_blob);
-        try cuda.memory.copyHtoD(a_dev, std.mem.sliceAsBytes(z_unpatched));
 
-        var cur_h: u32 = h0;
-        var cur_w: u32 = w0;
-
-        // 3. post_quant_conv (1x1: 32 -> 32) + conv_in (3x3: 32 -> 512)
-        try launchConv(fns, a_dev, w_dev, layout.post_quant_conv, 0, b_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
-        try launchConv(fns, b_dev, w_dev, layout.conv_in, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
-
-        // 4. mid_block: res0 -> attn -> res1
-        try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res0, cur_h, cur_w, stream);
-        std.mem.swap(DevicePtr, &a_dev, &b_dev);
-        try runMidAttn(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_attn, cur_h, cur_w, stream);
-        try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res1, cur_h, cur_w, stream);
-        std.mem.swap(DevicePtr, &a_dev, &b_dev);
-
-        // 5. 4 up_blocks (512 -> 512 -> 256 -> 128)
-        for (layout.up) |ub| {
-            for (ub.res) |rb| {
-                try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, rb, cur_h, cur_w, stream);
-                std.mem.swap(DevicePtr, &a_dev, &b_dev);
-            }
-            if (ub.upsample) |up_conv| {
-                try cuda.launch(fns.vae_upsample_2x, .{
-                    .grid = .{ .x = (cur_h * 2 * cur_w * 2 * ub.c_out + 255) / 256 },
-                    .block = .{ .x = 256 },
-                    .stream = stream,
-                }, .{ a_dev, b_dev, cur_h, cur_w, ub.c_out });
-                cur_h *= 2;
-                cur_w *= 2;
-                try launchConv(fns, b_dev, w_dev, up_conv, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
-            }
+        const outs = try gpa.alloc([]f32, latents.len);
+        var completed: usize = 0;
+        errdefer {
+            for (outs[0..completed]) |o| gpa.free(o);
+            gpa.free(outs);
         }
 
-        // 6. conv_norm_out (GN32+SiLU, 128) -> conv_out (3x3: 128 -> 3)
-        try launchGn32(fns, a_dev, gn_stats, w_dev, layout.norm_out, b_dev, cur_h * cur_w, 128, 1, stream);
-        try launchConv(fns, b_dev, w_dev, layout.conv_out, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
+        for (latents, 0..) |z_nchw, idx| {
+            // 1. CPU un-BN + 2x2 unpatchify: `[128, h_lat, w_lat]` -> `[h_lat*2, w_lat*2, 32]` NHWC.
+            for (0..32) |c| {
+                for (0..2) |pi| {
+                    for (0..2) |pj| {
+                        const ch128 = (c * 2 + pi) * 2 + pj;
+                        const s = self.bn_std[ch128];
+                        const m = self.bn_mean[ch128];
+                        const src_plane = z_nchw[ch128 * n_lat_pix ..][0..n_lat_pix];
+                        for (0..h_lat) |i| {
+                            const oy = i * 2 + pi;
+                            for (0..w_lat) |j| {
+                                const ox = j * 2 + pj;
+                                const dst_off = (oy * w0 + ox) * 32 + c;
+                                z_unpatched[dst_off] = src_plane[i * w_lat + j] * s + m;
+                            }
+                        }
+                    }
+                }
+            }
 
-        if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+            var a_dev = a_base;
+            var b_dev = b_base;
+            try cuda.memory.copyHtoD(a_dev, std.mem.sliceAsBytes(z_unpatched));
 
-        const rgb_out = try gpa.alloc(f32, @as(usize, h_img) * w_img * 3);
-        errdefer gpa.free(rgb_out);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(rgb_out), a_dev);
-        for (rgb_out) |*v| {
-            v.* = std.math.clamp((v.* + 1.0) * 0.5, 0.0, 1.0);
+            var cur_h: u32 = h0;
+            var cur_w: u32 = w0;
+
+            // 2. post_quant_conv (1x1: 32 -> 32) + conv_in (3x3: 32 -> 512)
+            try launchConv(fns, a_dev, w_dev, layout.post_quant_conv, 0, b_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
+            try launchConv(fns, b_dev, w_dev, layout.conv_in, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
+
+            // 3. mid_block: res0 -> attn -> res1
+            try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res0, cur_h, cur_w, stream);
+            std.mem.swap(DevicePtr, &a_dev, &b_dev);
+            try runMidAttn(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_attn, cur_h, cur_w, stream);
+            try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, layout.mid_res1, cur_h, cur_w, stream);
+            std.mem.swap(DevicePtr, &a_dev, &b_dev);
+
+            // 4. 4 up_blocks (512 -> 512 -> 256 -> 128)
+            for (layout.up) |ub| {
+                for (ub.res) |rb| {
+                    try runResBlock(fns, a_dev, b_dev, c_dev, gn_stats, w_dev, rb, cur_h, cur_w, stream);
+                    std.mem.swap(DevicePtr, &a_dev, &b_dev);
+                }
+                if (ub.upsample) |up_conv| {
+                    try cuda.launch(fns.vae_upsample_2x, .{
+                        .grid = .{ .x = (cur_h * 2 * cur_w * 2 * ub.c_out + 255) / 256 },
+                        .block = .{ .x = 256 },
+                        .stream = stream,
+                    }, .{ a_dev, b_dev, cur_h, cur_w, ub.c_out });
+                    cur_h *= 2;
+                    cur_w *= 2;
+                    try launchConv(fns, b_dev, w_dev, up_conv, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
+                }
+            }
+
+            // 5. conv_norm_out (GN32+SiLU, 128) -> conv_out (3x3: 128 -> 3)
+            try launchGn32(fns, a_dev, gn_stats, w_dev, layout.norm_out, b_dev, cur_h * cur_w, 128, 1, stream);
+            try launchConv(fns, b_dev, w_dev, layout.conv_out, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, 0, stream);
+
+            if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
+
+            const rgb_out = try gpa.alloc(f32, @as(usize, h_img) * w_img * 3);
+            errdefer gpa.free(rgb_out);
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(rgb_out), a_dev);
+            for (rgb_out) |*v| {
+                v.* = std.math.clamp((v.* + 1.0) * 0.5, 0.0, 1.0);
+            }
+            outs[idx] = rgb_out;
+            completed = idx + 1;
         }
-        return rgb_out;
+        return outs;
     }
 
     /// Ephemerally encode RGB f32 `[h_img, w_img, 3]` in `[0, 1]` into Flux.2 BN-normalized

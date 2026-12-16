@@ -1,7 +1,7 @@
 ---
 id: 112
 title: Low-denoise img2img refinement (denoise/strength) & multi-seed macro-batching on /v1/images/*
-status: OPEN
+status: CLOSED
 priority: medium
 area: image_gen
 target: tau-imagine
@@ -32,6 +32,7 @@ Two targeted extensions to `src/image_gen/pipeline.zig` and `src/serve/image_htt
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-16 OPEN -> CLOSED: Implemented low-denoise img2img refinement (denoise/strength in 0.05..1.0, truncated FlowMatch sigma schedule + base-latent resize/encode + supports_denoise: true) and single-window multi-seed macro-batching (seeds/n in 1..8 across Qwen-Image-2.1 and Ideogram 4.6 DiT + VAE decodeBatch) on /v1/images/*.
 
 ## Attachments
 

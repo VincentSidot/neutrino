@@ -62,6 +62,8 @@ pub const SampleConfig = struct {
     shift: f32 = 0.69,
     guidance_scale: f32 = 1.0,
     use_prefix_cache: bool = true,
+    /// Flow-matching img2img denoise strength in `[0.05, 1.0]` (`1.0` = full T2I/edit from pure noise, `#112`).
+    denoise: f32 = 1.0,
     /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
     taylorseer: taylorseer.Config = .disabled,
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
@@ -287,9 +289,39 @@ pub const QwenImage21Dit = struct {
             cfg: SampleConfig,
             stream: ?cuda.Stream,
         ) Error![]f32 {
+            const noises = [_][]const f32{init_noise_nhwc};
+            const batch = try self.sampleBatch(gpa, &noises, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, cfg, stream);
+            defer gpa.free(batch);
+            return batch[0];
+        }
+
+        /// Multi-seed FlowMatch Euler denoising (`#112`): computes RoPE, `WorkScratch`, and the 32-layer
+        /// BF16 Prefix KV Cache ONCE and denoises all `init_noises` back-to-back in a single VRAM session.
+        /// When `base_latent != null` and `cfg.denoise < 1.0`, starts from
+        /// `x_t = sigma_start * noise + (1 - sigma_start) * base_latent` on the truncated sigma schedule.
+        pub fn sampleBatch(
+            self: *const Session,
+            gpa: Allocator,
+            init_noises: []const []const f32,
+            base_latent: ?[]const f32,
+            h_lat: u32,
+            w_lat: u32,
+            context: []const f32,
+            n_txt: u32,
+            ref_latents: []const RefLatent,
+            image_slots: []const u32,
+            cfg: SampleConfig,
+            stream: ?cuda.Stream,
+        ) Error![][]f32 {
+            if (init_noises.len == 0) return error.InvalidDitShape;
             const img_len = h_lat * w_lat;
             const n_lat = @as(usize, img_len) * latent_channels;
-            if (init_noise_nhwc.len != n_lat) return error.InvalidDitShape;
+            for (init_noises) |noise| {
+                if (noise.len != n_lat) return error.InvalidDitShape;
+            }
+            if (base_latent) |z_base| {
+                if (z_base.len != n_lat) return error.InvalidDitShape;
+            }
             if (context.len != @as(usize, n_txt) * inner_dim) return error.InvalidDitShape;
 
             var plan = try buildSequencePlan(gpa, h_lat, w_lat, n_txt, ref_latents, image_slots);
@@ -303,7 +335,7 @@ pub const QwenImage21Dit = struct {
 
             try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
 
-            // Pre-compute prefix KV cache ONCE across all 32 blocks (t = 0 modulation).
+            // Pre-compute prefix KV cache ONCE across all 32 blocks (t = 0 modulation) for all seeds.
             if (use_cache) {
                 try self.computeModulation(&scratch, 1.0, stream);
                 try self.assembleTokens(&scratch, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, true, stream);
@@ -313,96 +345,116 @@ pub const QwenImage21Dit = struct {
                 }
             }
 
-            const sigmas = try computeFlowMatchSigmas(gpa, cfg.steps, cfg.shift);
-            defer gpa.free(sigmas);
+            const full_sigmas = try computeFlowMatchSigmas(gpa, cfg.steps, cfg.shift);
+            defer gpa.free(full_sigmas);
+            const use_img2img = base_latent != null and cfg.denoise < 1.0;
+            const sigmas = if (use_img2img) truncateSigmasForDenoise(full_sigmas, cfg.denoise) else full_sigmas;
+            const active_steps: u32 = @intCast(sigmas.len - 1);
 
-            const x = try gpa.alloc(f32, n_lat);
-            errdefer gpa.free(x);
-            @memcpy(x, init_noise_nhwc);
+            const results = try gpa.alloc([]f32, init_noises.len);
+            var completed: usize = 0;
+            errdefer {
+                for (results[0..completed]) |r| gpa.free(r);
+                gpa.free(results);
+            }
 
             const ts_cfg = if (cfg.dicache.enabled) taylorseer.Config.disabled else cfg.taylorseer;
-            var fc = try taylorseer.Forecaster.init(gpa, n_lat, ts_cfg);
-            defer fc.deinit(gpa);
-            var dc = try dicache.Controller.init(gpa, n_lat, cfg.dicache);
-            defer dc.deinit(gpa);
-            const v_forecast: []f32 = if ((ts_cfg.enabled and ts_cfg.stride > 1) or dc.isActive())
+            const v_forecast: []f32 = if ((ts_cfg.enabled and ts_cfg.stride > 1) or cfg.dicache.enabled)
                 try gpa.alloc(f32, n_lat)
             else
                 &.{};
             defer if (v_forecast.len > 0) gpa.free(v_forecast);
 
-            const probe_idx: u32 = dc.cfg.probeLayerIndex(num_layers);
             const target_rope = scratch.rope_cs + @as(u64, plan.prefix_len) * 128 * @sizeOf(f32);
-            for (0..cfg.steps) |step| {
-                const step_u32: u32 = @intCast(step);
-                const sigma = sigmas[step];
-                const sigma_next = sigmas[step + 1];
-                const dt = sigma_next - sigma;
-                const u = fc.coordFor(step_u32, sigma);
 
-                if (fc.shouldComputeFull(step_u32, cfg.steps)) {
-                    try self.computeModulation(&scratch, sigma, stream);
-                    var skipped_deep = false;
-                    const v_pred_opt: ?[]f32 = if (use_cache) blk: {
-                        try self.assembleTargetTokens(&scratch, x, img_len, stream);
-                        for (0..num_layers) |li| {
-                            try self.runBlockCachedTarget(&scratch, li, plan.prefix_len, plan.img_len, target_rope, stream);
-                            if (dc.isActive() and li == probe_idx and (dc.shouldRunProbeOnly(step_u32, cfg.steps) or step_u32 + 1 < cfg.steps)) {
-                                const n_probe = try dicache.copyProbeSketchFromDevice(scratch.x_dev, img_len, inner_dim, dc.probeBuffer(), stream);
-                                if (dc.evaluateProbe(step_u32, cfg.steps, dc.probeBuffer()[0..n_probe])) {
-                                    skipped_deep = true;
-                                    break;
+            for (init_noises, 0..) |init_noise_nhwc, seed_idx| {
+                const x = try gpa.alloc(f32, n_lat);
+                errdefer gpa.free(x);
+                if (use_img2img) {
+                    blendFlowMatchLatent(x, init_noise_nhwc, base_latent.?, sigmas[0]);
+                } else {
+                    @memcpy(x, init_noise_nhwc);
+                }
+
+                var fc = try taylorseer.Forecaster.init(gpa, n_lat, ts_cfg);
+                defer fc.deinit(gpa);
+                var dc = try dicache.Controller.init(gpa, n_lat, cfg.dicache);
+                defer dc.deinit(gpa);
+                const probe_idx: u32 = dc.cfg.probeLayerIndex(num_layers);
+
+                for (0..active_steps) |step| {
+                    const step_u32: u32 = @intCast(step);
+                    const sigma = sigmas[step];
+                    const sigma_next = sigmas[step + 1];
+                    const dt = sigma_next - sigma;
+                    const u = fc.coordFor(step_u32, sigma);
+
+                    if (fc.shouldComputeFull(step_u32, active_steps)) {
+                        try self.computeModulation(&scratch, sigma, stream);
+                        var skipped_deep = false;
+                        const v_pred_opt: ?[]f32 = if (use_cache) blk: {
+                            try self.assembleTargetTokens(&scratch, x, img_len, stream);
+                            for (0..num_layers) |li| {
+                                try self.runBlockCachedTarget(&scratch, li, plan.prefix_len, plan.img_len, target_rope, stream);
+                                if (dc.isActive() and li == probe_idx and (dc.shouldRunProbeOnly(step_u32, active_steps) or step_u32 + 1 < active_steps)) {
+                                    const n_probe = try dicache.copyProbeSketchFromDevice(scratch.x_dev, img_len, inner_dim, dc.probeBuffer(), stream);
+                                    if (dc.evaluateProbe(step_u32, active_steps, dc.probeBuffer()[0..n_probe])) {
+                                        skipped_deep = true;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        if (skipped_deep) break :blk null;
-                        break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
-                    } else blk: {
-                        try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
-                        const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
-                        for (0..num_layers) |li| {
-                            try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
-                            if (dc.isActive() and li == probe_idx and (dc.shouldRunProbeOnly(step_u32, cfg.steps) or step_u32 + 1 < cfg.steps)) {
-                                const n_probe = try dicache.copyProbeSketchFromDevice(target_x, img_len, inner_dim, dc.probeBuffer(), stream);
-                                if (dc.evaluateProbe(step_u32, cfg.steps, dc.probeBuffer()[0..n_probe])) {
-                                    skipped_deep = true;
-                                    break;
+                            if (skipped_deep) break :blk null;
+                            break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
+                        } else blk: {
+                            try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
+                            const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
+                            for (0..num_layers) |li| {
+                                try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
+                                if (dc.isActive() and li == probe_idx and (dc.shouldRunProbeOnly(step_u32, active_steps) or step_u32 + 1 < active_steps)) {
+                                    const n_probe = try dicache.copyProbeSketchFromDevice(target_x, img_len, inner_dim, dc.probeBuffer(), stream);
+                                    if (dc.evaluateProbe(step_u32, active_steps, dc.probeBuffer()[0..n_probe])) {
+                                        skipped_deep = true;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        if (skipped_deep) break :blk null;
-                        break :blk try self.finishHead(gpa, &scratch, target_x, img_len, stream);
-                    };
+                            if (skipped_deep) break :blk null;
+                            break :blk try self.finishHead(gpa, &scratch, target_x, img_len, stream);
+                        };
 
-                    if (v_pred_opt) |v_pred| {
-                        defer gpa.free(v_pred);
-                        dc.recordFullOutput(v_pred);
-                        fc.recordFull(u, v_pred);
-                        for (x, v_pred) |*xv, vp| {
-                            xv.* += dt * vp;
+                        if (v_pred_opt) |v_pred| {
+                            defer gpa.free(v_pred);
+                            dc.recordFullOutput(v_pred);
+                            fc.recordFull(u, v_pred);
+                            for (x, v_pred) |*xv, vp| {
+                                xv.* += dt * vp;
+                            }
+                        } else {
+                            dc.emitCachedOutput(v_forecast);
+                            for (x, v_forecast) |*xv, vp| {
+                                xv.* += dt * vp;
+                            }
                         }
                     } else {
-                        dc.emitCachedOutput(v_forecast);
+                        fc.forecast(u, v_forecast);
                         for (x, v_forecast) |*xv, vp| {
                             xv.* += dt * vp;
                         }
                     }
-                } else {
-                    fc.forecast(u, v_forecast);
-                    for (x, v_forecast) |*xv, vp| {
-                        xv.* += dt * vp;
-                    }
                 }
+                if (dc.isActive()) {
+                    log.info("QwenImage21 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{
+                        dc.full_steps,
+                        active_steps,
+                        dc.skipped_steps,
+                        dc.last_rel_l1,
+                    });
+                }
+                results[seed_idx] = x;
+                completed = seed_idx + 1;
             }
-            if (dc.isActive()) {
-                log.info("QwenImage21 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{
-                    dc.full_steps,
-                    cfg.steps,
-                    dc.skipped_steps,
-                    dc.last_rel_l1,
-                });
-            }
-            return x;
+            return results;
         }
 
         // ---- Internal GPU stage runners ------------------------------------
@@ -894,6 +946,27 @@ pub fn computeFlowMatchSigmas(gpa: Allocator, steps: u32, shift: f32) error{OutO
     return out;
 }
 
+/// Truncate a descending sigma schedule (`len = steps + 1`, ending in `0.0`) for low-denoise
+/// `img2img` refinement (`denoise` in `[0.05, 1.0]`, `#112`).
+/// Returns the tail slice `sigmas[steps - n_run ..]` with `n_run = clamp(round(steps * denoise), 1, steps)`.
+pub fn truncateSigmasForDenoise(sigmas: []const f32, denoise: f32) []const f32 {
+    if (sigmas.len <= 2 or denoise >= 1.0) return sigmas;
+    const total_steps: usize = sigmas.len - 1;
+    const clamped = std.math.clamp(denoise, 0.05, 1.0);
+    const raw_run: usize = @intFromFloat(@round(@as(f64, @floatFromInt(total_steps)) * @as(f64, clamped)));
+    const n_run: usize = std.math.clamp(raw_run, 1, total_steps);
+    return sigmas[total_steps - n_run ..];
+}
+
+/// Flow-matching forward noising for `img2img`: `x_t = sigma_start * noise + (1 - sigma_start) * z_base` (`#112`).
+pub fn blendFlowMatchLatent(x_out: []f32, noise: []const f32, z_base: []const f32, sigma_start: f32) void {
+    std.debug.assert(x_out.len == noise.len and x_out.len == z_base.len);
+    const one_minus_s: f32 = 1.0 - sigma_start;
+    for (x_out, noise, z_base) |*dst, n, z| {
+        dst.* = sigma_start * n + one_minus_s * z;
+    }
+}
+
 fn buildSequencePlan(
     gpa: Allocator,
     h_tgt: u32,
@@ -1125,4 +1198,38 @@ test "FlowMatch sigma schedule endpoints and monotonicity" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), sigmas[0], 1e-6);
     try std.testing.expectEqual(@as(f32, 0.0), sigmas[6]);
     for (0..6) |i| try std.testing.expect(sigmas[i] > sigmas[i + 1]);
+}
+
+test "truncateSigmasForDenoise and blendFlowMatchLatent (#112)" {
+    const gpa = std.testing.allocator;
+    const full = try computeFlowMatchSigmas(gpa, 6, 0.69);
+    defer gpa.free(full);
+
+    // denoise = 1.0 -> exact full schedule
+    const s_full = truncateSigmasForDenoise(full, 1.0);
+    try std.testing.expectEqual(full.len, s_full.len);
+    try std.testing.expectApproxEqAbs(full[0], s_full[0], 1e-6);
+
+    // denoise = 0.5 -> 3 remaining steps (len = 4), starting at full[3] and ending at 0.0
+    const s_half = truncateSigmasForDenoise(full, 0.5);
+    try std.testing.expectEqual(@as(usize, 4), s_half.len);
+    try std.testing.expectApproxEqAbs(full[3], s_half[0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), s_half[3]);
+
+    // denoise = 0.05 -> at least 1 step (len = 2), starting at full[5] and ending at 0.0
+    const s_min = truncateSigmasForDenoise(full, 0.05);
+    try std.testing.expectEqual(@as(usize, 2), s_min.len);
+    try std.testing.expectApproxEqAbs(full[5], s_min[0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), s_min[1]);
+
+    // Flow-matching linear blend: x_t = sigma * noise + (1 - sigma) * z_base
+    const noise = [_]f32{ 2.0, -4.0, 0.5, 1.0 };
+    const z_base = [_]f32{ 10.0, 6.0, -3.5, 0.0 };
+    var blended: [4]f32 = undefined;
+    const sigma_start: f32 = 0.35;
+    blendFlowMatchLatent(&blended, &noise, &z_base, sigma_start);
+    for (0..4) |i| {
+        const expected = sigma_start * noise[i] + (1.0 - sigma_start) * z_base[i];
+        try std.testing.expectApproxEqAbs(expected, blended[i], 1e-6);
+    }
 }

@@ -1066,6 +1066,7 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
                     .family = "Qwen-Image-2.1",
                     .prompt_format = .natural_text,
                     .supports_rgba = true,
+                    .supports_denoise = true,
                     .default_steps = 6,
                 },
                 .generateFn = dummyCapImageGen,
@@ -1078,6 +1079,7 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
                         .family = "Ideogram-4.6",
                         .prompt_format = .json_bbox,
                         .supports_rgba = false,
+                        .supports_denoise = true,
                         .default_steps = 12,
                     },
                     .generateFn = dummyCapImageGen,
@@ -1108,6 +1110,8 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
     try std.testing.expectEqual(@as(usize, 2), models.len);
     try std.testing.expectEqualStrings("natural_text", models[0].object.get("prompt_format").?.string);
     try std.testing.expect(models[0].object.get("supports_rgba").?.bool);
+    try std.testing.expect(models[0].object.get("supports_denoise").?.bool);
     try std.testing.expectEqualStrings("json_bbox", models[1].object.get("prompt_format").?.string);
     try std.testing.expect(!models[1].object.get("supports_rgba").?.bool);
+    try std.testing.expect(models[1].object.get("supports_denoise").?.bool);
 }

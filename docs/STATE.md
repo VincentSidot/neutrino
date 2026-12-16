@@ -39,12 +39,14 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
      `/v1/audio/transcriptions?mood=true`).
-   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`)**:
+   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`, `#112`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
      shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (Base/Turbo +
      RGBA VAE) and **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE + JSON bbox)
      simultaneously in one server via `POST /v1/images/generations`,
-     `/v1/images/edits` (`"model"` selection), and `GET /v1/capabilities`.
+     `/v1/images/edits` (`"model"` selection, low-denoise `img2img` refinement
+     `denoise` in `0.05..1.0`, and single-window multi-seed macro-batching
+     `seeds`/`n` in `1..8`), and `GET /v1/capabilities`.
 3. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).

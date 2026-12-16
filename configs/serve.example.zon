@@ -32,7 +32,7 @@
     .vram_ceiling = 22000, // primary card-wide VRAM ceiling in MiB (auto-raises vram_max if omitted)
     .vram_budget = 13312, // optional initial MoE VRAM budget in MiB (0 = full, must be <= vram_ceiling)
     // .vram_max = 22528, // optional hard cap for /v1/vram/budget API in MiB
-    .vram_policy = "auto", // "auto" | "wtinylfu" | "decay_lfu" | "lru" | "pinned"
+    .vram_policy = "auto", // "auto" (dynamic ROI) | "wtinylfu" | "decay_lfu" | "lru" | "pinned" | "moe_spac"
 
     // --- L3 KV Disk Cold Store ---
     // .kv_disk_dir = "~/.cache/neutrino-kv",

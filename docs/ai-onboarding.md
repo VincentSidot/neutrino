@@ -42,11 +42,11 @@ NEUTRINO_LOG=info,http=debug ./zig-out/bin/neutrino-serve --config serve.zon
 ```
 
 ### HTTP surface
-- **Inference:** `POST /v1/chat/completions` (SSE, tool calling, `allowed_tools`, `tool_mode`, `image_url`, `cache_namespace`, `cache_policy`), `POST /v1/completions`
+- **Inference:** `POST /v1/chat/completions` (SSE, tool calling, `allowed_tools`, `tool_mode`, `thinking_budget_tokens`, `include_entropy`, opt-in LaTER `latent_steps`, `image_url`, `cache_namespace`, `cache_policy`), `POST /v1/completions`, `POST /v1/vision/score` (1-pass `VQAScore`)
 - **Sessions / KV:** `POST /v1/sessions`, `POST /v1/sessions/:id/fork`, `POST /v1/sessions/merge`, `POST /v1/cache/pin`, `DELETE /v1/cache/namespace/:ns`
 - **Audio (`0 MiB` at rest):** `POST /v1/audio/transcriptions` (`?mood=true`), `POST /v1/audio/speech`, `POST /v1/audio/speech/stream`, `POST /v1/audio/decide`
-- **Images (`0 MiB` at rest):** `POST /v1/images/generations`, `POST /v1/images/edits`
-- **Control:** `GET /health`, `GET /v1/models`, `GET /v1/vram/status`, `POST /v1/vram/{budget,policy,workflows}`, `GET /metrics`, `GET /`
+- **Images (`0 MiB` at rest):** `POST /v1/images/generations`, `POST /v1/images/edits` (`model`, `denoise`, `seeds`/`n`, `taylorseer`, `dicache`)
+- **Control:** `GET /health`, `GET /v1/models`, `GET /v1/capabilities`, `GET /v1/vram/status`, `POST /v1/vram/{budget,policy,workflows}`, `GET /metrics`, `GET /`
 
 ---
 

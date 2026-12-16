@@ -42,10 +42,11 @@ Start from a `.zon` or `.json` config file (template in [configs/serve.example.z
 ```
 
 Key HTTP endpoints (OpenAI-compatible + native extensions):
-- `POST /v1/chat/completions` — streaming SSE, tool calling, dynamic `allowed_tools` / `tool_mode`, multimodal images, Free Fork/Merge (`/v1/sessions`).
+- `POST /v1/chat/completions` — streaming SSE, tool calling, dynamic `allowed_tools` / `tool_mode`, `thinking_budget_tokens` + `include_entropy`, training-free LaTER `latent_steps`, multimodal images, Free Fork/Merge (`/v1/sessions`).
+- `POST /v1/vision/score` — native 1-pass `VQAScore` on resident Qwen4 (`0 MiB` extra VRAM).
 - `POST /v1/audio/transcriptions` (`?mood=true`), `POST /v1/audio/speech` (`style`, `speed`/`speaking_rate`), `POST /v1/audio/speech/stream` (full-duplex word-in / PCM-out), `POST /v1/audio/decide` (EOU / barge-in / mood).
-- `POST /v1/images/generations`, `POST /v1/images/edits` (opt-in `taylorseer` / `dicache` acceleration).
-- `GET /v1/vram/status`, `POST /v1/vram/{budget,policy}`, `GET /metrics`, `GET /` (embedded Web UI).
+- `POST /v1/images/generations`, `POST /v1/images/edits` (`model`, `denoise`, `seeds`/`n`, opt-in `taylorseer` / `dicache` acceleration).
+- `GET /v1/capabilities`, `GET /v1/vram/status`, `POST /v1/vram/{budget,policy,workflows}`, `GET /metrics`, `GET /` (embedded Web UI).
 
 ## Developing & Constraints
 

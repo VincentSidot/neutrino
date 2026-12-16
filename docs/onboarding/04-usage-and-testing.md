@@ -19,15 +19,18 @@ Structured logging is filtered at runtime via `NEUTRINO_LOG` or `--log-level` (e
 ## 2. HTTP / SSE API Surface
 
 ### Health, Models & Telemetry
-- `GET /health`, `GET /v1/models`
+- `GET /health`, `GET /v1/models`, `GET /v1/capabilities`
 - `GET /` (embedded Web UI), `GET /metrics` (HTML dashboard), `GET /v1/metrics` (JSON)
 
-### Chat & Completions
+### Chat, Vision & Completions
 - `POST /v1/chat/completions`, `POST /v1/completions` (JSON or `stream: true` SSE).
 - Native extensions:
   - `allowed_tools` / `tool_mode` — sampler-level tool masking with zero KV cache invalidation.
+  - `thinking_budget_tokens` / `include_entropy` — mid-generation soft `</think>` enforcement and top-k logit entropy (`#110`).
+  - `latent_steps` (`latent_top_k`, `latent_temp`) — opt-in training-free LaTER continuous latent reasoning (`#99`).
   - `cache_namespace` / `cache_policy: "pin"` — Radix / L3 disk KV isolation & pinning.
   - `image_url` (base64 PNG/JPEG data URI) — invokes ephemeral INT8 Vision encoder when `.mmproj` is configured.
+- `POST /v1/vision/score` — native 1-pass `VQAScore` on resident Qwen4 (`0 MiB` extra VRAM).
 
 ### Sessions & Cache Control
 - `POST /v1/sessions` — create persistent branchable session.
@@ -43,15 +46,15 @@ Requires `-Denable-stt=true` / `-Denable-tts=true` (included in `voice-1m`) and 
 - `POST /v1/audio/decide` (Jev-Tiny EOU, barge-in, mood)
 
 ### Image Generation & Editing (`0 MiB` VRAM at rest)
-Requires `.image_dit`, `.image_te`, `.image_vae`, `.image_tokenizer`:
-- `POST /v1/images/generations` (opt-in `taylorseer` / `dicache` acceleration)
-- `POST /v1/images/edits`
+Requires `.image_dit`, `.image_te`, `.image_vae`, `.image_tokenizer` (optional secondary `.image2_*` for dual-model serving):
+- `POST /v1/images/generations` (`model`, `seeds`/`n`, opt-in `taylorseer` / `dicache` acceleration)
+- `POST /v1/images/edits` (supports low-denoise `img2img` via `denoise` in `0.05..1.0`)
 
 ### Live VRAM Arbitration
 ```sh
 curl -s http://127.0.0.1:8081/v1/vram/status | jq .
 curl -s -X POST http://127.0.0.1:8081/v1/vram/budget \
-  -H "Content-Type: application/json" -d '{"vram_budget_mib": 10240}' | jq .
+  -H "Content-Type: application/json" -d '{"moe_vram_mib": 10240}' | jq .
 ```
 Also: `POST /v1/vram/policy`, `POST /v1/vram/workflows`.
 

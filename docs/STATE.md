@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-15.
+2026-12-16.
 
 ## Where the project is
 
@@ -39,11 +39,12 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
      `/v1/audio/transcriptions?mood=true`).
-   - **Ephemeral Image Generation & Editing (`--image-dit`, `#83`)**:
+   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
      shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (Base/Turbo +
-     RGBA VAE) and **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE) via
-     `POST /v1/images/generations` & `/v1/images/edits` (`AutoPipeline`).
+     RGBA VAE) and **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE + JSON bbox)
+     simultaneously in one server via `POST /v1/images/generations`,
+     `/v1/images/edits` (`"model"` selection), and `GET /v1/capabilities`.
 3. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).

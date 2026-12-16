@@ -55,4 +55,9 @@
     // .image_te = "~/models/image/qwen3_vl_8b_int8.safetensors",
     // .image_vae = "~/models/image/vae.safetensors",
     // .image_tokenizer = "~/models/image/tokenizer",
+    // Optional secondary image model (e.g. Ideogram 4.6 alongside Qwen-Image-2.1, `#111`):
+    // .image2_dit = "~/models/image/ideogram46_int8.safetensors",
+    // .image2_vae = "~/models/image/flux2_vae.safetensors",
+    // .image2_te = "~/models/image/qwen3_vl_8b_int8.safetensors", // optional: defaults to image_te
+    // .image2_tokenizer = "~/models/image/tokenizer", // optional: defaults to image_tokenizer
 }

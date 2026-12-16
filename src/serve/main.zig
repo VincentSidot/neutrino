@@ -187,6 +187,7 @@ pub fn main(init: std.process.Init) Error!void {
         var image_pipe: ?image_gen.AutoPipeline = null;
         defer if (image_pipe) |*p| p.deinit(gpa);
         var image_backend: ?image_gen.ImageGenBackend = null;
+        var image_arbiter_registered = false;
         if (cfg.image_dit) |dp| {
             const tp = cfg.image_te orelse return error.InvalidArguments;
             const vp = cfg.image_vae orelse return error.InvalidArguments;
@@ -206,8 +207,37 @@ pub fn main(init: std.process.Init) Error!void {
                 .idle_ttl_ms = 0,
                 .reload_cost_ms = 1100.0,
             });
+            image_arbiter_registered = true;
             image_backend = image_pipe.?.backend();
             log.info("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ image_pipe.?.familyName(), dp });
+        }
+
+        var image_pipe2: ?image_gen.AutoPipeline = null;
+        defer if (image_pipe2) |*p| p.deinit(gpa);
+        var image_backend2: ?image_gen.ImageGenBackend = null;
+        if (cfg.image2_dit) |dp2| {
+            const tp2 = (cfg.image2_te orelse cfg.image_te) orelse return error.InvalidArguments;
+            const vp2 = cfg.image2_vae orelse return error.InvalidArguments;
+            const tk2 = (cfg.image2_tokenizer orelse cfg.image_tokenizer) orelse return error.InvalidArguments;
+            image_pipe2 = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
+                .dit_path = dp2,
+                .te_path = tp2,
+                .vae_path = vp2,
+                .tokenizer_dir = tk2,
+                .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
+                .vram_hooks = sched.arbiter.asResourceHook(.image_gen),
+            });
+            if (!image_arbiter_registered) {
+                sched.arbiter.register(.image_gen, .{
+                    .initial_state = .cold,
+                    .mode = .ephemeral,
+                    .pinned_bytes = 0,
+                    .idle_ttl_ms = 0,
+                    .reload_cost_ms = 1100.0,
+                });
+            }
+            image_backend2 = image_pipe2.?.backend();
+            log.info("loaded secondary {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ image_pipe2.?.familyName(), dp2 });
         }
 
         // Start dedicated background `copy_stream` DMA worker AFTER all auxiliary
@@ -235,6 +265,7 @@ pub fn main(init: std.process.Init) Error!void {
             },
             .image_ctx = .{
                 .backend = image_backend,
+                .extra_backends = .{ image_backend2, null, null },
             },
         });
     } else {

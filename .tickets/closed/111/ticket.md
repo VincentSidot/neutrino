@@ -1,7 +1,7 @@
 ---
 id: 111
 title: Capability discovery (GET /v1/capabilities) & dual-model image serving (Qwen-Image-2.1 + Ideogram 4.6)
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: tau-imagine
@@ -32,6 +32,7 @@ Expose structured server capabilities so clients (`tau`, `tau imagine`, Web UIs)
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-16 OPEN -> CLOSED: Implemented GET /v1/capabilities and dual-model ephemeral image serving (Qwen-Image-2.1 + Ideogram 4.6) via --image2-* and per-request model selection
 
 ## Attachments
 

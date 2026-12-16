@@ -234,6 +234,86 @@ pub fn handleModels(
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
 }
 
+/// Formats `GET /v1/capabilities` JSON describing active LLM/Vision, Audio, and Image models (`#111`).
+pub fn formatCapabilitiesJson(
+    gpa: Allocator,
+    active_model: []const u8,
+    max_ctx: u32,
+    has_vision: bool,
+    t: TelemetrySnapshot,
+    config: Config,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"llm\":{\"model\":");
+    try openai.appendJsonString(gpa, &out, active_model);
+    try out.print(
+        gpa,
+        ",\"max_ctx\":{d},\"vision\":{},\"elastic_vram\":{},\"vram_ceiling_mib\":{d}}}," ++
+            "\"audio\":{{\"stt\":{},\"tts\":{},\"jev\":{}}}," ++
+            "\"vision\":{{\"vqa_score\":false}}," ++
+            "\"image\":{{",
+        .{
+            max_ctx,
+            has_vision,
+            t.elastic_enabled,
+            t.vram_ceiling_mib,
+            config.audio_ctx.stt != null,
+            config.audio_ctx.tts != null,
+            config.audio_ctx.decide != null,
+        },
+    );
+    var img_buf: [@import("image_http.zig").max_image_backends]@import("image_gen").ImageGenBackend = undefined;
+    const img_backends = config.image_ctx.listBackends(&img_buf);
+    try out.print(gpa, "\"enabled\":{},\"default_model\":", .{img_backends.len > 0});
+    if (img_backends.len > 0) {
+        try openai.appendJsonString(gpa, &out, img_backends[0].model_name);
+    } else {
+        try out.appendSlice(gpa, "null");
+    }
+    try out.appendSlice(gpa, ",\"models\":[");
+    for (img_backends, 0..) |b, idx| {
+        if (idx > 0) try out.append(gpa, ',');
+        try out.appendSlice(gpa, "{\"id\":");
+        try openai.appendJsonString(gpa, &out, b.model_name);
+        try out.appendSlice(gpa, ",\"family\":");
+        try openai.appendJsonString(gpa, &out, b.meta.family);
+        try out.print(
+            gpa,
+            ",\"modes\":[\"generate\",\"edit\"],\"prompt_format\":\"{s}\"," ++
+                "\"supports_rgba\":{},\"supports_denoise\":{}," ++
+                "\"supports_acceleration\":[\"dicache\",\"taylorseer\"],\"default_steps\":{d}}}",
+            .{
+                b.meta.prompt_format.asStr(),
+                b.meta.supports_rgba,
+                b.meta.supports_denoise,
+                b.meta.default_steps,
+            },
+        );
+    }
+    try out.appendSlice(gpa, "]}}\n");
+    return try out.toOwnedSlice(gpa);
+}
+
+/// Handles `GET /v1/capabilities` returning structured LLM/Vision, Audio, and Image capabilities (`#111`).
+pub fn handleCapabilities(
+    gpa: Allocator,
+    backend: anytype,
+    config: Config,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    const body = try formatCapabilitiesJson(
+        gpa,
+        backend.modelName(),
+        backend.maxContext(),
+        backend.hasVision(),
+        backend.telemetry(),
+        config,
+    );
+    defer gpa.free(body);
+    try req.respond(body, .{ .status = .ok, .extra_headers = &transport.json_headers });
+}
+
 /// Handles `GET`/`POST /v1/vram/budget` for elastic MoE VRAM inspection and resizing.
 pub fn handleVramBudget(
     gpa: Allocator,
@@ -967,4 +1047,67 @@ test "parseProcMeminfo extracts total and used MiB from Linux /proc/meminfo" {
     const empty = parseProcMeminfo("invalid\n");
     try std.testing.expectEqual(@as(u64, 0), empty.total_mib);
     try std.testing.expectEqual(@as(u64, 0), empty.used_mib);
+}
+
+fn dummyCapImageGen(_: *anyopaque, _: Allocator, _: std.Io, _: @import("image_gen").pipeline.GenerateRequest) @import("image_gen").pipeline.Error!@import("image_gen").pipeline.GenerateResult {
+    return error.InvalidPrompt;
+}
+
+test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
+    const gpa = std.testing.allocator;
+    var da: u8 = 0;
+    var db: u8 = 1;
+    const cfg: Config = .{
+        .image_ctx = .{
+            .backend = .{
+                .ctx = &da,
+                .model_name = "qwen-image-2.1-turbo",
+                .meta = .{
+                    .family = "Qwen-Image-2.1",
+                    .prompt_format = .natural_text,
+                    .supports_rgba = true,
+                    .default_steps = 6,
+                },
+                .generateFn = dummyCapImageGen,
+            },
+            .extra_backends = .{
+                .{
+                    .ctx = &db,
+                    .model_name = "ideogram-4.6",
+                    .meta = .{
+                        .family = "Ideogram-4.6",
+                        .prompt_format = .json_bbox,
+                        .supports_rgba = false,
+                        .default_steps = 12,
+                    },
+                    .generateFn = dummyCapImageGen,
+                },
+                null,
+                null,
+            },
+        },
+    };
+    const json = try formatCapabilitiesJson(gpa, "qwen4-35b-a3b", 1_048_576, true, .{
+        .max_ctx = 1_048_576,
+        .prefill_rows = 1024,
+        .vram_used_mib = 18_000,
+        .vram_total_mib = 24_576,
+        .elastic_enabled = true,
+        .vram_ceiling_mib = 22_000,
+    }, cfg);
+    defer gpa.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expect(root.get("llm").?.object.get("vision").?.bool);
+    const img = root.get("image").?.object;
+    try std.testing.expect(img.get("enabled").?.bool);
+    try std.testing.expectEqualStrings("qwen-image-2.1-turbo", img.get("default_model").?.string);
+    const models = img.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("natural_text", models[0].object.get("prompt_format").?.string);
+    try std.testing.expect(models[0].object.get("supports_rgba").?.bool);
+    try std.testing.expectEqualStrings("json_bbox", models[1].object.get("prompt_format").?.string);
+    try std.testing.expect(!models[1].object.get("supports_rgba").?.bool);
 }

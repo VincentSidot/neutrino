@@ -139,10 +139,34 @@ pub const Error = error{
     OutOfMemory,
 } || dit_mod.Error || ideogram_mod.Error || te_mod.Error || vae_mod.Error || flux2_vae_mod.Error || tokenizer.Error || vision.image.Error;
 
+/// Prompt encoding convention expected by an image generation model (`#111`).
+pub const PromptFormat = enum {
+    natural_text,
+    json_bbox,
+
+    /// Wire string advertised in `GET /v1/capabilities`.
+    pub fn asStr(self: PromptFormat) []const u8 {
+        return switch (self) {
+            .natural_text => "natural_text",
+            .json_bbox => "json_bbox",
+        };
+    }
+};
+
+/// Capability metadata advertised per image backend in `GET /v1/capabilities` (`#111`).
+pub const BackendMeta = struct {
+    family: []const u8 = "Qwen-Image-2.1",
+    prompt_format: PromptFormat = .natural_text,
+    supports_rgba: bool = false,
+    supports_denoise: bool = false,
+    default_steps: u32 = 6,
+};
+
 /// Model-agnostic ephemeral image generation handle (used by `src/serve/image_http.zig`).
 pub const ImageGenBackend = struct {
     ctx: *anyopaque,
     model_name: []const u8,
+    meta: BackendMeta = .{},
     generateFn: *const fn (ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult,
 
     /// Run one ephemeral generation or multi-ref edit and return PNG bytes.
@@ -227,6 +251,13 @@ pub const QwenImage21Pipeline = struct {
         return .{
             .ctx = self,
             .model_name = self.model_name,
+            .meta = .{
+                .family = "Qwen-Image-2.1",
+                .prompt_format = .natural_text,
+                .supports_rgba = true,
+                .supports_denoise = false,
+                .default_steps = 6,
+            },
             .generateFn = generateErased,
         };
     }
@@ -460,6 +491,13 @@ pub const Ideogram46Pipeline = struct {
         return .{
             .ctx = self,
             .model_name = self.model_name,
+            .meta = .{
+                .family = "Ideogram-4.6",
+                .prompt_format = .json_bbox,
+                .supports_rgba = false,
+                .supports_denoise = false,
+                .default_steps = 12,
+            },
             .generateFn = generateErased,
         };
     }

@@ -85,6 +85,11 @@ pub const FileConfig = struct {
     image_te: ?[]const u8 = null,
     image_vae: ?[]const u8 = null,
     image_tokenizer: ?[]const u8 = null,
+    // Optional secondary Image Gen pipeline (e.g. Ideogram 4.6 alongside Qwen-Image-2.1, `#111`)
+    image2_dit: ?[]const u8 = null,
+    image2_vae: ?[]const u8 = null,
+    image2_te: ?[]const u8 = null,
+    image2_tokenizer: ?[]const u8 = null,
 };
 
 /// Fully resolved `neutrino-serve` runtime configuration.
@@ -137,6 +142,10 @@ pub const ServeConfig = struct {
     image_te: ?[]const u8 = null,
     image_vae: ?[]const u8 = null,
     image_tokenizer: ?[]const u8 = null,
+    image2_dit: ?[]const u8 = null,
+    image2_vae: ?[]const u8 = null,
+    image2_te: ?[]const u8 = null,
+    image2_tokenizer: ?[]const u8 = null,
 
     /// Returns a `ServeConfig` populated with built-in defaults.
     pub fn initDefaults(default_model_path: []const u8) ServeConfig {
@@ -361,6 +370,10 @@ pub fn applyFileConfig(
     if (file_cfg.image_te) |v| cfg.image_te = try expandTilde(arena, v, home_dir);
     if (file_cfg.image_vae) |v| cfg.image_vae = try expandTilde(arena, v, home_dir);
     if (file_cfg.image_tokenizer) |v| cfg.image_tokenizer = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image2_dit) |v| cfg.image2_dit = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image2_vae) |v| cfg.image2_vae = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image2_te) |v| cfg.image2_te = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image2_tokenizer) |v| cfg.image2_tokenizer = try expandTilde(arena, v, home_dir);
 }
 
 fn flagTakesValue(arg: []const u8) bool {
@@ -398,6 +411,10 @@ fn flagTakesValue(arg: []const u8) bool {
         "--image-te",
         "--image-vae",
         "--image-tokenizer",
+        "--image2-dit",
+        "--image2-vae",
+        "--image2-te",
+        "--image2-tokenizer",
     };
     for (value_flags) |f| {
         if (std.mem.eql(u8, arg, f)) return true;
@@ -562,6 +579,22 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.image_tokenizer = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image2-dit")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image2_dit = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image2-vae")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image2_vae = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image2-te")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image2_te = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image2-tokenizer")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image2_tokenizer = try expandTilde(arena, args[i], home_dir);
         } else {
             if (log_errors) {
                 log.err("unknown argument: {s}", .{arg});
@@ -658,8 +691,10 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
         if (cfg.jev_model != null) {
             return failValidation(log_errors, "--jev-model requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
         }
-        if (cfg.image_dit != null or cfg.image_te != null or cfg.image_vae != null or cfg.image_tokenizer != null) {
-            return failValidation(log_errors, "--image-* requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
+        if (cfg.image_dit != null or cfg.image_te != null or cfg.image_vae != null or cfg.image_tokenizer != null or
+            cfg.image2_dit != null or cfg.image2_vae != null or cfg.image2_te != null or cfg.image2_tokenizer != null)
+        {
+            return failValidation(log_errors, "--image-* / --image2-* require a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
         }
     }
 
@@ -705,6 +740,28 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
             .{},
             error.InvalidConfig,
         );
+    }
+
+    // Secondary ImageGen pipeline (`#111`): requires --image2-dit + --image2-vae and either
+    // explicit --image2-te/--image2-tokenizer or inherited primary --image-te/--image-tokenizer.
+    const has_img2_any = cfg.image2_dit != null or cfg.image2_vae != null or cfg.image2_te != null or cfg.image2_tokenizer != null;
+    if (has_img2_any) {
+        if (cfg.image2_dit == null or cfg.image2_vae == null) {
+            return failValidation(
+                log_errors,
+                "secondary image_gen requires both --image2-dit and --image2-vae",
+                .{},
+                error.InvalidConfig,
+            );
+        }
+        if ((cfg.image2_te orelse cfg.image_te) == null or (cfg.image2_tokenizer orelse cfg.image_tokenizer) == null) {
+            return failValidation(
+                log_errors,
+                "secondary image_gen requires --image2-te/--image2-tokenizer (or primary --image-te/--image-tokenizer)",
+                .{},
+                error.InvalidConfig,
+            );
+        }
     }
 }
 
@@ -1256,5 +1313,30 @@ test "validate catches contradictory, incomplete, and profile-incompatible flags
         }, .{ .default_model_path = "/m.gguf", .log_errors = false });
         defer loaded.deinit();
         try std.testing.expectEqualStrings("warn,http=debug", loaded.config.log_level.?);
+    }
+
+    // 9. Secondary image_gen pipeline inherits primary TE/tokenizer or fails if missing (`#111`).
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--image2-dit", "/ideo.st", "--image2-vae", "/flux_vae.st",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+    {
+        var loaded = try loadFromArgs(gpa, io, &.{
+            "neutrino-serve",
+            "--image-dit",
+            "/qwen.st",
+            "--image-te",
+            "/te.st",
+            "--image-vae",
+            "/qvae.st",
+            "--image-tokenizer",
+            "/tok",
+            "--image2-dit",
+            "/ideo.st",
+            "--image2-vae",
+            "/fvae.st",
+        }, .{ .default_model_path = "/m.gguf", .log_errors = false });
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("/ideo.st", loaded.config.image2_dit.?);
+        try std.testing.expectEqualStrings("/fvae.st", loaded.config.image2_vae.?);
     }
 }

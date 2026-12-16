@@ -23,11 +23,67 @@ const json_headers = transport.json_headers;
 /// Maximum accepted JSON body size (64 MiB — allows multiple base64 reference PNGs for `/v1/images/edits`).
 pub const max_image_body_bytes: usize = 64 << 20;
 
+/// Maximum number of concurrent ephemeral image generation backends (`#111`).
+pub const max_image_backends: usize = 4;
+
 /// Runtime image generation service handle passed into `dispatch`.
 pub const ImageContext = struct {
-    /// Registered ephemeral image generation backend (`null` if `--image-dit` was not passed).
+    /// Primary/default ephemeral image generation backend (`null` if `--image-dit` was not passed).
     backend: ?image_gen.ImageGenBackend = null,
+    /// Optional additional backends selectable via `"model"` (e.g. Qwen-Image-2.1 + Ideogram 4.6, `#111`).
+    extra_backends: [max_image_backends - 1]?image_gen.ImageGenBackend = .{ null, null, null },
+
+    /// Collects all registered backends into `buf` (primary first) and returns the populated slice.
+    pub fn listBackends(self: ImageContext, buf: *[max_image_backends]image_gen.ImageGenBackend) []const image_gen.ImageGenBackend {
+        var n: usize = 0;
+        if (self.backend) |b| {
+            buf[n] = b;
+            n += 1;
+        }
+        for (self.extra_backends) |maybe_b| {
+            if (maybe_b) |b| {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    /// True if at least one image generation backend is registered.
+    pub fn hasAny(self: ImageContext) bool {
+        var buf: [max_image_backends]image_gen.ImageGenBackend = undefined;
+        return self.listBackends(&buf).len > 0;
+    }
+
+    /// Resolves `requested_model` (`null` / `""` / `"auto"` -> primary backend; otherwise exact or
+    /// case-insensitive prefix/family match across registered backends).
+    pub fn resolve(self: ImageContext, requested_model: ?[]const u8) ?image_gen.ImageGenBackend {
+        var buf: [max_image_backends]image_gen.ImageGenBackend = undefined;
+        const all = self.listBackends(&buf);
+        if (all.len == 0) return null;
+        const req_m = requested_model orelse return all[0];
+        const trimmed = std.mem.trim(u8, req_m, " \t\r\n");
+        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "auto")) return all[0];
+        // Exact id or family match first.
+        for (all) |b| {
+            if (std.ascii.eqlIgnoreCase(b.model_name, trimmed) or std.ascii.eqlIgnoreCase(b.meta.family, trimmed)) {
+                return b;
+            }
+        }
+        // Prefix / shorthand alias match (e.g. "qwen-image-2.1", "ideogram", "qwen").
+        for (all) |b| {
+            if (startsWithIgnoreCase(b.model_name, trimmed) or startsWithIgnoreCase(b.meta.family, trimmed)) {
+                return b;
+            }
+        }
+        return null;
+    }
 };
+
+fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (prefix.len == 0 or prefix.len > haystack.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
 
 const png_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "image/png" },
@@ -36,6 +92,7 @@ const png_headers = [_]std.http.Header{
 const ResponseFormat = enum { b64_json, png };
 
 const ParsedImageRequest = struct {
+    model: ?[]const u8 = null,
     prompt: []const u8,
     width: u32 = 1024,
     height: u32 = 1024,
@@ -75,10 +132,10 @@ fn handleImageRequest(
     req: *std.http.Server.Request,
     is_edit: bool,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const backend = ctx.backend orelse {
+    if (!ctx.hasAny()) {
         try respondJsonError(gpa, req, .not_implemented, "no image generation model loaded (start neutrino-serve with --image-dit/--image-te/--image-vae/--image-tokenizer)");
         return;
-    };
+    }
 
     const body = (try readBodyLimited(gpa, req, max_image_body_bytes)) orelse {
         try respondJsonError(gpa, req, .payload_too_large, "image request body exceeds 64 MiB limit");
@@ -94,6 +151,11 @@ fn handleImageRequest(
 
     const params = parseImageRequest(parsed.value) catch {
         try respondJsonError(gpa, req, .bad_request, "invalid image request fields (expected non-empty prompt and valid WxH multiple of 16)");
+        return;
+    };
+
+    const backend = ctx.resolve(params.model) orelse {
+        try respondJsonError(gpa, req, .bad_request, "unknown image model (inspect GET /v1/capabilities for loaded models)");
         return;
     };
 
@@ -204,6 +266,10 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
     if (prompt.len == 0) return error.InvalidRequest;
 
     var out: ParsedImageRequest = .{ .prompt = prompt };
+    if (obj.get("model")) |mv| {
+        if (mv != .string) return error.InvalidRequest;
+        out.model = mv.string;
+    }
 
     if (obj.get("size")) |sv| {
         if (sv != .string) return error.InvalidRequest;
@@ -416,4 +482,50 @@ test "decodeBase64OrDataUri strips data URI prefix and decodes bytes" {
     const raw = try decodeBase64OrDataUri(gpa, "data:image/png;base64,aGVsbG8=");
     defer gpa.free(raw);
     try std.testing.expectEqualStrings("hello", raw);
+}
+
+fn dummyImageGen(_: *anyopaque, _: Allocator, _: std.Io, _: image_gen.pipeline.GenerateRequest) image_gen.pipeline.Error!image_gen.pipeline.GenerateResult {
+    return error.InvalidPrompt;
+}
+
+test "ImageContext resolves primary, secondary, auto, and alias image models (#111)" {
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 1;
+    const qwen_b: image_gen.ImageGenBackend = .{
+        .ctx = &dummy_a,
+        .model_name = "qwen-image-2.1-turbo",
+        .meta = .{
+            .family = "Qwen-Image-2.1",
+            .prompt_format = .natural_text,
+            .supports_rgba = true,
+            .default_steps = 6,
+        },
+        .generateFn = dummyImageGen,
+    };
+    const ideo_b: image_gen.ImageGenBackend = .{
+        .ctx = &dummy_b,
+        .model_name = "ideogram-4.6",
+        .meta = .{
+            .family = "Ideogram-4.6",
+            .prompt_format = .json_bbox,
+            .supports_rgba = false,
+            .default_steps = 12,
+        },
+        .generateFn = dummyImageGen,
+    };
+    const ctx: ImageContext = .{
+        .backend = qwen_b,
+        .extra_backends = .{ ideo_b, null, null },
+    };
+
+    try std.testing.expect(ctx.hasAny());
+    var buf: [max_image_backends]image_gen.ImageGenBackend = undefined;
+    try std.testing.expectEqual(@as(usize, 2), ctx.listBackends(&buf).len);
+
+    try std.testing.expectEqualStrings("qwen-image-2.1-turbo", ctx.resolve(null).?.model_name);
+    try std.testing.expectEqualStrings("qwen-image-2.1-turbo", ctx.resolve("auto").?.model_name);
+    try std.testing.expectEqualStrings("ideogram-4.6", ctx.resolve("ideogram-4.6").?.model_name);
+    try std.testing.expectEqualStrings("ideogram-4.6", ctx.resolve("ideogram").?.model_name);
+    try std.testing.expectEqualStrings("qwen-image-2.1-turbo", ctx.resolve("qwen-image-2.1").?.model_name);
+    try std.testing.expect(ctx.resolve("flux-unknown") == null);
 }

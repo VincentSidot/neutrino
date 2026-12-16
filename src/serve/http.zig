@@ -437,6 +437,11 @@ fn dispatchRequest(
         return;
     }
 
+    if (method == .GET and std.mem.eql(u8, path, "/v1/capabilities")) {
+        try control_http.handleCapabilities(gpa, backend, config, req);
+        return;
+    }
+
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
         try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id);
         return;

@@ -64,6 +64,8 @@ pub const ChatRequest = struct {
     thinking_budget_tokens: ?i64 = null,
     /// Optional opt-in flag forcing step-0 top-k logit entropy on greedy requests (`#110`).
     include_entropy: ?bool = null,
+    /// Optional opt-in flag returning step-0 `result_norm` hidden state (`#115`).
+    include_hidden_state: ?bool = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
     /// Optional persistent session ID (`#28`) to continue from (delta tokens only).
@@ -616,6 +618,14 @@ pub fn appendUsageJson(
         if (std.math.isFinite(hm)) {
             try out.print(gpa, ",\"mean_entropy\":{d:.4}", .{hm});
         }
+    }
+    if (stats.hidden_state) |hs| {
+        try out.appendSlice(gpa, ",\"hidden_state\":[");
+        for (hs, 0..) |v, idx| {
+            if (idx > 0) try out.append(gpa, ',');
+            try out.print(gpa, "{d:.4}", .{v});
+        }
+        try out.append(gpa, ']');
     }
     try out.append(gpa, '}');
 }

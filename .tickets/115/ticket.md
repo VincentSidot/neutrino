@@ -28,6 +28,15 @@ Investigate whether internal activations of the already-resident Qwen4-35B-A3B m
 - Best lexical+entropy hybrid: **`61.6%`** (`+0.0 pp` over lexical alone).
 - **Root cause**: immediately after `<think>\n`, Qwen4 emits a near-deterministic boilerplate opener token (`entropy ~ 0.001-0.002 nats`) regardless of task difficulty. Step-0 logit entropy after `<think>\n` is therefore **refuted** as a difficulty signal; Test 2 (`h_l` residual stream linear probe + MoE router profile before `lm_head` collapse) is the right next experiment.
 
+## Test 2 Measured Results (2026-12-16, RTX 3090, 242 real `tau` turns, 5-fold stratified CV)
+- Extracted step-0 `result_norm` (`f32[2048]`, `35.1 s` total, zero kernel/PTX changes) via opt-in `include_hidden_state: true` on `/v1/chat/completions`.
+- **Pure `result_norm` L2 linear probe (`reg=20.0`, 5-fold CV)**: **`72.7%` accuracy** (**`+11.1 pp`** over `61.6%` lexical baseline!), `over=14.0%`, `under=13.2%`, `high->off=10.3%`.
+  - Recall `off`: **`67.6%`** (`+28.2 pp` vs lexical `39.4%`).
+  - Recall `low`: **`78.0%`**.
+  - Recall `high`: **`64.1%`** (`+30.8 pp` vs lexical `33.3%`, nearly 2x!).
+- **Class-weighted `result_norm` L2 linear probe (`reg=100.0`, `w_high=2.0`, 5-fold CV)**: **`70.7%` accuracy** (`+9.1 pp`), `under=11.6%`, `high->off=5.1%` (matches lexical safety floor at `< 1 us` inference, `24 KB` weights, `0 MiB` VRAM, `0` extra forward passes).
+- **Verdict**: Strong **POSITIVE** signal directly inside Qwen4's `result_norm` residual stream before `lm_head` collapse! Next step (Pass 2): expand training set (~1,000+ labeled turns + confidence threshold `P(off) > 0.75` to push `high->off < 2%`), export `24 KB` weights, and run the 3-class dot product natively at end of prefill in `neutrino` (`thinking_effort: "auto"`).
+
 ## Relations
 - **Related**: `tau#11` (adaptive `thinking=auto` benchmark & lexical baseline), `neutrino#110` (`thinking_budget_tokens` & `first_step_entropy`), `neutrino#99` (LaTER latent reasoning).
 

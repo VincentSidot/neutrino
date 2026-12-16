@@ -647,7 +647,8 @@ pub fn Scheduler(comptime Spec: type) type {
                             !req.tool_mask.needsHostLogits(req.thinking.in_thinking) and
                             !req.thinking.shouldForceClose(self.tok.think_end_id) and
                             (req.opts.probe_logit_ids == null or req.stats.probe_logits != null) and
-                            (!req.opts.include_entropy or req.stats.first_step_entropy != null or !req.opts.sampling.isGreedy());
+                            (!req.opts.include_entropy or req.stats.first_step_entropy != null or !req.opts.sampling.isGreedy()) and
+                            (!req.opts.include_hidden_state or req.stats.hidden_state != null);
                     };
 
                 if (solo_mtp_eligible) {
@@ -1103,6 +1104,28 @@ pub fn Scheduler(comptime Spec: type) type {
             try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
             try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
             try self.main_gpu.enqueue(.phases_graph);
+
+            // Opt-in step-0 `result_norm` capture for linear-probe research (`#115`).
+            var want_hidden = false;
+            for (batch) |req_idx| {
+                const req = &self.requests.items[req_idx];
+                if (req.opts.include_hidden_state and req.stats.hidden_state == null) {
+                    want_hidden = true;
+                    break;
+                }
+            }
+            if (want_hidden) {
+                const d_model_c: usize = main_model_c.dims.d_model;
+                const h_buf = try self.gpa.alloc(f32, b_len * d_model_c);
+                defer self.gpa.free(h_buf);
+                try self.main_gpu.readRows("result_norm", h_buf);
+                for (batch, 0..) |req_idx, bi| {
+                    const req = &self.requests.items[req_idx];
+                    if (req.opts.include_hidden_state and req.stats.hidden_state == null) {
+                        req.stats.hidden_state = try self.gpa.dupe(f32, h_buf[bi * d_model_c ..][0..d_model_c]);
+                    }
+                }
+            }
 
             var next_toks: [max_rows_c]u32 = @splat(0);
             if (!need_host_logits) {

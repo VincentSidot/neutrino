@@ -142,6 +142,7 @@ pub fn handleChatCompletions(
         .reasoning_effort = effort,
         .thinking_budget_tokens = openai.resolveThinkingBudget(payload, effort),
         .include_entropy = payload.include_entropy orelse false,
+        .include_hidden_state = payload.include_hidden_state orelse false,
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
@@ -187,6 +188,7 @@ pub fn handleChatCompletions(
             };
             return;
         };
+        defer if (stats.hidden_state) |h| gpa.free(h);
 
         const finish_str = sse_ctx.writeFinal(stats) catch {
             req.head.keep_alive = false;
@@ -214,6 +216,7 @@ pub fn handleChatCompletions(
             try transport.respondError(req, .bad_request, msg);
             return;
         };
+        defer if (stats.hidden_state) |h| gpa.free(h);
 
         var clean_content: std.ArrayList(u8) = .empty;
         defer clean_content.deinit(gpa);

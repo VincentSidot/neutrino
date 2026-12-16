@@ -79,6 +79,9 @@ pub const GenerateOptions = struct {
     /// even for greedy (`temperature == 0`) requests (`#110`). Stochastic requests
     /// already compute entropy for free from host logits already read for sampling.
     include_entropy: bool = false,
+    /// When `true`, captures the step-0 post-final-norm residual vector `result_norm`
+    /// (`f32[d_model]`) for linear-probe research (`#115`). Zero overhead when `false`.
+    include_hidden_state: bool = false,
 };
 
 /// Timing and acceptance statistics returned after `generate`.
@@ -103,6 +106,8 @@ pub const GenerateStats = struct {
     first_step_entropy: ?f32 = null,
     /// Mean top-k raw-logit Shannon entropy (in nats) across decode steps with host logits (`#110`).
     mean_entropy: ?f32 = null,
+    /// Optional owned step-0 `result_norm` hidden vector (`f32[d_model]`, `#115`). Caller frees.
+    hidden_state: ?[]f32 = null,
 };
 
 /// Token transition event reported by `ThinkingBudget.onToken` (`#110`).

@@ -51,6 +51,16 @@ const default_stream_min_cnt: u32 = 8;
 /// Number of ring-buffered PCIe streaming slabs (`4 × 3.19 MiB = 12.75 MiB` VRAM).
 const num_stream_slabs: usize = 4;
 
+/// Optional visual embedding overrides for multimodal prefill (`#128`).
+/// Each occurrence of `image_token_id` (`10`, `[IMG]`) in `prompt_ids` is
+/// substituted in order by the next `[3072]` row of `embeds`.
+pub const VisionOverride = struct {
+    /// Contiguous `[N_img][3072]` F32 projected Pixtral vision embeddings.
+    embeds: []const [dim]f32,
+    /// Placeholder token ID to replace (`10` = `[IMG]` in Tekken v15).
+    image_token_id: u32 = 10,
+};
+
 /// Configuration for `prefillBatched`.
 pub const PrefillConfig = struct {
     /// Tokens processed per chunk (`1..2048`; `512..2048` recommended for max throughput).
@@ -64,6 +74,8 @@ pub const PrefillConfig = struct {
     populate_mtp: bool = false,
     /// When true, runs `lm_head` + argmax on the final prompt token (`P - 1`).
     compute_last_logits: bool = true,
+    /// Optional visual embedding overrides for multimodal prompts (`#128`).
+    vision: ?VisionOverride = null,
     /// Optional capture buffer for final token's `[3072]` post-readout `final_norm`.
     capture_final_norm: ?[]f32 = null,
     /// Optional capture buffer for final token's `[262144]` FP32 logits.
@@ -886,6 +898,27 @@ fn launchHotMoePrefillWaves(
     }
 }
 
+fn fillEmbedChunk(
+    eng: *const NemoChonkEngine,
+    tokens: []const u32,
+    emb_dst: [][dim]f32,
+    vis_opt: ?VisionOverride,
+    vis_cursor: *usize,
+) void {
+    if (vis_opt) |vis| {
+        for (tokens, 0..) |tid, t| {
+            if (tid == vis.image_token_id and vis_cursor.* < vis.embeds.len) {
+                emb_dst[t] = vis.embeds[vis_cursor.*];
+                vis_cursor.* += 1;
+            } else {
+                eng.ckpt.lookupEmbedF32(tid, &emb_dst[t]);
+            }
+        }
+    } else {
+        for (tokens, 0..) |tid, t| eng.ckpt.lookupEmbedF32(tid, &emb_dst[t]);
+    }
+}
+
 /// Fast batched KV-only MTP-3 cache population for positions `mtp_pos0 .. mtp_pos0 + m_tok - 1`.
 fn mtpPopulateKvChunk(
     eng: *NemoChonkEngine,
@@ -893,6 +926,8 @@ fn mtpPopulateKvChunk(
     tokens: []const u32,
     d_h_in: DevicePtr,
     mtp_pos0: u32,
+    vis_opt: ?VisionOverride,
+    vis_start: usize,
 ) cuda.Error!void {
     const m_tok = tokens.len;
     if (m_tok == 0) return;
@@ -900,7 +935,8 @@ fn mtpPopulateKvChunk(
     const mtp = eng.ckpt.mtp;
 
     const emb_dst: [][dim]f32 = @alignCast(std.mem.bytesAsSlice([dim]f32, ws.host_buf[ws.h_emb_off..][0 .. m_tok * dim * 4]));
-    for (tokens, 0..) |tid, t| eng.ckpt.lookupEmbedF32(tid, &emb_dst[t]);
+    var mtp_vis_cur = vis_start;
+    fillEmbedChunk(eng, tokens, emb_dst, vis_opt, &mtp_vis_cur);
     try cuda.memory.copyHtoDAsync(ws.d_mtp_emb, ws.host_buf[ws.h_emb_off..][0 .. m_tok * dim * 4], eng.stream);
 
     try cuda.launch(eng.k.mtp_input_prep, .{
@@ -957,6 +993,7 @@ pub fn prefillBatched(
 
     var stats = PrefillStats{};
     var offset: usize = 0;
+    var vision_cursor: usize = 0;
     if (eng.cfg.enable_promotion and eng.num_slabs > 0) {
         eng.cache.policy.beginPrefillHistogram();
     }
@@ -971,9 +1008,10 @@ pub fn prefillBatched(
         const free_slabs_at_start: u32 = eng.cache.policy.freeBackboneSlabs();
         var promote_len: usize = 0;
 
-        // 1. CPU mmap embeddings -> pinned async HtoD -> GPU 3-stream broadcast
+        // 1. CPU mmap embeddings (with optional Pixtral visual substitutions) -> pinned async HtoD -> GPU 3-stream broadcast
+        const chunk_vis_start = vision_cursor;
         const emb_dst: [][dim]f32 = @alignCast(std.mem.bytesAsSlice([dim]f32, ws.host_buf[ws.h_emb_off..][0 .. n_tok * dim * 4]));
-        for (chunk_toks, 0..) |tid, t| eng.ckpt.lookupEmbedF32(tid, &emb_dst[t]);
+        fillEmbedChunk(eng, chunk_toks, emb_dst, cfg.vision, &vision_cursor);
         try cuda.memory.copyHtoDAsync(ws.d_x_f32, ws.host_buf[ws.h_emb_off..][0 .. n_tok * dim * 4], eng.stream);
         try cuda.launch(eng.k.embed_broadcast_prefill, .{
             .grid = .{ .x = 12, .y = r_u32 },
@@ -1291,10 +1329,11 @@ pub fn prefillBatched(
 
             if (offset == 0) {
                 if (n_tok > 1) {
-                    try mtpPopulateKvChunk(eng, ws, prompt_ids[1..n_tok], d_cur_h, chunk_pos0);
+                    const skip0: usize = if (cfg.vision) |v| (if (prompt_ids[0] == v.image_token_id) 1 else 0) else 0;
+                    try mtpPopulateKvChunk(eng, ws, prompt_ids[1..n_tok], d_cur_h, chunk_pos0, cfg.vision, chunk_vis_start + skip0);
                 }
             } else {
-                try mtpPopulateKvChunk(eng, ws, chunk_toks, ws.d_target_h, chunk_pos0 - 1);
+                try mtpPopulateKvChunk(eng, ws, chunk_toks, ws.d_target_h, chunk_pos0 - 1, cfg.vision, chunk_vis_start);
             }
 
             const d_last_h = d_cur_h + (n_tok - 1) * dim * 4;
@@ -1376,6 +1415,25 @@ pub fn prefillBatched(
     const t1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
     stats.total_ns = t1 - t0;
     return stats;
+}
+
+/// Convenience wrapper for multimodal batched prefill: replaces each occurrence of
+/// `image_token_id` (`10`) in `prompt_ids` with the corresponding `[3072]` row from
+/// `vision_embeds` across both target backbone and MTP KV caches (`#128`).
+pub fn prefillTokensWithVision(
+    eng: *NemoChonkEngine,
+    prompt_ids: []const u32,
+    pos0: u32,
+    vision_embeds: []const [dim]f32,
+    image_token_id: u32,
+    cfg: PrefillConfig,
+) engine_mod.Error!PrefillStats {
+    var mm_cfg = cfg;
+    mm_cfg.vision = .{
+        .embeds = vision_embeds,
+        .image_token_id = image_token_id,
+    };
+    return prefillBatched(eng, prompt_ids, pos0, mm_cfg);
 }
 
 /// Batched drop-in replacement for `mtp.prefillForMtp`: prefills `prompt_ids` through

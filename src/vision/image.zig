@@ -22,7 +22,7 @@ pub const RgbImage = struct {
     }
 };
 
-/// Preprocessing parameters for Qwen3-VL / Qwen4 vision models.
+/// Preprocessing parameters for Qwen3-VL / Qwen4 and Pixtral vision models.
 pub const PreprocessOpts = struct {
     patch_size: u32 = 16,
     merge_size: u32 = 2,
@@ -30,8 +30,24 @@ pub const PreprocessOpts = struct {
     min_pixels: u64 = 8 * 32 * 32,
     /// Maximum pixel count (`46 * 46 * 32 * 32 = 2,166,784` default cap in `llama.cpp`).
     max_pixels: u64 = 46 * 46 * 32 * 32,
+    /// Longest-edge pixel cap for Pixtral (`1540` in NemoChonk; `0` = unused).
+    max_image_size: u32 = 0,
     mean: [3]f32 = .{ 0.5, 0.5, 0.5 },
     std_dev: [3]f32 = .{ 0.5, 0.5, 0.5 },
+
+    /// Pixtral / NemoChonk-Nano-95B-A7B preprocessing preset (`patch=14`, `merge=2`,
+    /// `max_image_size=1540`, CLIP mean/std).
+    pub fn pixtral() PreprocessOpts {
+        return .{
+            .patch_size = 14,
+            .merge_size = 2,
+            .min_pixels = 28 * 28,
+            .max_pixels = 1540 * 1540,
+            .max_image_size = 1540,
+            .mean = .{ 0.48145466, 0.4578275, 0.40821073 },
+            .std_dev = .{ 0.26862954, 0.26130258, 0.27577711 },
+        };
+    }
 };
 
 /// Preprocessed floating-point image ready for the ViT patch convolution.
@@ -333,6 +349,60 @@ pub fn resizeBicubicPillow(gpa: Allocator, src: RgbImage, target_w: u32, target_
 pub fn preprocessQwen3Vl(gpa: Allocator, src: RgbImage, opts: PreprocessOpts) Error!PreprocessedImage {
     const factor = opts.patch_size * opts.merge_size;
     const target = smartResize(src.width, src.height, factor, opts.min_pixels, opts.max_pixels);
+    var resized = try resizeBicubicPillow(gpa, src, target.width, target.height);
+    defer resized.deinit(gpa);
+
+    const n_pix: usize = @as(usize, target.width) * target.height;
+    const chw = try gpa.alloc(f32, n_pix * 3);
+    errdefer gpa.free(chw);
+
+    const inv255: f32 = 1.0 / 255.0;
+    const inv_std = [3]f32{ 1.0 / opts.std_dev[0], 1.0 / opts.std_dev[1], 1.0 / opts.std_dev[2] };
+    for (0..n_pix) |i| {
+        const r = (@as(f32, @floatFromInt(resized.pixels[i * 3 + 0])) * inv255 - opts.mean[0]) * inv_std[0];
+        const g = (@as(f32, @floatFromInt(resized.pixels[i * 3 + 1])) * inv255 - opts.mean[1]) * inv_std[1];
+        const b = (@as(f32, @floatFromInt(resized.pixels[i * 3 + 2])) * inv255 - opts.mean[2]) * inv_std[2];
+        chw[i] = r;
+        chw[n_pix + i] = g;
+        chw[2 * n_pix + i] = b;
+    }
+
+    return .{
+        .width = target.width,
+        .height = target.height,
+        .nx = target.width / factor,
+        .ny = target.height / factor,
+        .chw = chw,
+    };
+}
+
+/// Exact Pixtral resize target dimensions matching `PixtralImageProcessor.get_resize_output_image_size`
+/// with `factor = patch_size * spatial_merge_size` (`28`) and `max_image_size` (`1540`).
+/// Preserves aspect ratio when either edge exceeds `max_image_size`, then rounds each
+/// dimension up to a multiple of `factor` (`(dim - 1) / factor + 1`).
+pub fn pixtralResizeDims(width: u32, height: u32, max_size: u32, factor: u32) struct { width: u32, height: u32 } {
+    std.debug.assert(width > 0 and height > 0 and max_size > 0 and factor > 0);
+    var h: u32 = height;
+    var w: u32 = width;
+    const max_f: f64 = @floatFromInt(max_size);
+    const ratio = @max(@as(f64, @floatFromInt(h)) / max_f, @as(f64, @floatFromInt(w)) / max_f);
+    if (ratio > 1.0) {
+        h = @max(@as(u32, 1), @as(u32, @intFromFloat(@floor(@as(f64, @floatFromInt(h)) / ratio))));
+        w = @max(@as(u32, 1), @as(u32, @intFromFloat(@floor(@as(f64, @floatFromInt(w)) / ratio))));
+    }
+    const ny: u32 = (h - 1) / factor + 1;
+    const nx: u32 = (w - 1) / factor + 1;
+    return .{ .width = nx * factor, .height = ny * factor };
+}
+
+/// Preprocess an RGB image for Pixtral / NemoChonk: aspect-preserving resize aligned
+/// to `patch_size * merge_size` (`28`) capped at `max_image_size` (`1540`), Pillow
+/// bicubic resampling, and planar CHW CLIP `(px/255 - mean) / std` normalisation.
+pub fn preprocessPixtral(gpa: Allocator, src: RgbImage, opts: PreprocessOpts) Error!PreprocessedImage {
+    if (src.width == 0 or src.height == 0) return error.InvalidImage;
+    const factor = opts.patch_size * opts.merge_size;
+    const max_size = if (opts.max_image_size > 0) opts.max_image_size else 1540;
+    const target = pixtralResizeDims(src.width, src.height, max_size, factor);
     var resized = try resizeBicubicPillow(gpa, src, target.width, target.height);
     defer resized.deinit(gpa);
 
@@ -1164,4 +1234,50 @@ test "PPM decode roundtrip" {
     try testing.expectEqual(@as(u32, 2), img.width);
     try testing.expectEqual(@as(u32, 1), img.height);
     try testing.expectEqualSlices(u8, &.{ 0xff, 0x00, 0x80, 0x10, 0x20, 0x30 }, img.pixels);
+}
+
+test "pixtralResizeDims and preprocessPixtral match PixtralImageProcessor" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // Exact multiple of 28 stays unchanged.
+    const r0 = pixtralResizeDims(336, 224, 1540, 28);
+    try testing.expectEqual(@as(u32, 336), r0.width);
+    try testing.expectEqual(@as(u32, 224), r0.height);
+
+    // Non-multiple rounds up to next multiple of 28.
+    const r1 = pixtralResizeDims(300, 200, 1540, 28);
+    try testing.expectEqual(@as(u32, 308), r1.width);
+    try testing.expectEqual(@as(u32, 224), r1.height);
+
+    // Oversized 4K downscales preserving aspect ratio with longest edge <= 1540.
+    const r2 = pixtralResizeDims(3840, 2160, 1540, 28);
+    try testing.expect(r2.width <= 1540 and r2.height <= 1540);
+    try testing.expectEqual(@as(u32, 0), r2.width % 28);
+    try testing.expectEqual(@as(u32, 0), r2.height % 28);
+    try testing.expectEqual(@as(u32, 1540), r2.width);
+    try testing.expectEqual(@as(u32, 868), r2.height);
+
+    // Tiny image rounds up to 28x28 (1 merged token).
+    const r3 = pixtralResizeDims(1, 1, 1540, 28);
+    try testing.expectEqual(@as(u32, 28), r3.width);
+    try testing.expectEqual(@as(u32, 28), r3.height);
+
+    const pix = try gpa.alloc(u8, 56 * 28 * 3);
+    defer gpa.free(pix);
+    for (0..56 * 28) |i| {
+        pix[i * 3 + 0] = 255;
+        pix[i * 3 + 1] = 0;
+        pix[i * 3 + 2] = 128;
+    }
+    const opts = PreprocessOpts.pixtral();
+    var pre = try preprocessPixtral(gpa, .{ .width = 56, .height = 28, .pixels = pix }, opts);
+    defer pre.deinit(gpa);
+    try testing.expectEqual(@as(u32, 56), pre.width);
+    try testing.expectEqual(@as(u32, 28), pre.height);
+    try testing.expectEqual(@as(u32, 2), pre.nx);
+    try testing.expectEqual(@as(u32, 1), pre.ny);
+    try testing.expectApproxEqAbs(@as(f32, (1.0 - opts.mean[0]) / opts.std_dev[0]), pre.chw[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, (0.0 - opts.mean[1]) / opts.std_dev[1]), pre.chw[56 * 28], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, (128.0 / 255.0 - opts.mean[2]) / opts.std_dev[2]), pre.chw[2 * 56 * 28], 1e-5);
 }

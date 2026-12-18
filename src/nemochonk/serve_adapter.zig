@@ -82,6 +82,10 @@ pub const GenerateRequest = struct {
     eos_id: u32 = 2,
     is_greedy: bool = true,
     sampler: ?SampleHook = null,
+    /// Optional projected Pixtral visual embeddings `[N_img][3072]` F32 (`#128`).
+    vision_embeds: ?[]const [dim]f32 = null,
+    /// Placeholder token ID replaced by `vision_embeds` (`10` = `[IMG]` in Tekken v15).
+    image_token_id: u32 = 10,
 };
 
 /// Telemetry returned by `ServeAdapter.generate`.
@@ -119,6 +123,10 @@ pub const ServeAdapter = struct {
     prompt_ckpt_ssm: ?[]u8 = null,
     prompt_ckpt_target_h: [dim]f32 = @splat(0.0),
     has_prompt_ckpt: bool = false,
+    /// Content hashes of visual embeddings baked into `cached_tokens` / `prompt_ckpt_tokens`
+    /// so distinct images with identical `[IMG]` token counts never falsely collide in prefix cache.
+    cached_vision_hash: u64 = 0,
+    ckpt_vision_hash: u64 = 0,
     /// Lazily allocated `[max_batch * vocab_size]f32` staging buffer for `temp > 0` sampling.
     host_logits: ?[]f32 = null,
     /// Cumulative MTP-verify + single-step hot/cold counters (includes `stepBatch`!).
@@ -287,6 +295,7 @@ pub const ServeAdapter = struct {
         try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&self.prompt_ckpt_target_h), self.eng.d_target_h);
         self.prompt_ckpt_tokens.clearRetainingCapacity();
         try self.prompt_ckpt_tokens.appendSlice(self.gpa, prompt_ids);
+        self.ckpt_vision_hash = self.cached_vision_hash;
         self.has_prompt_ckpt = true;
     }
 
@@ -295,8 +304,16 @@ pub const ServeAdapter = struct {
         try cuda.memory.copyHtoD(self.eng.gdp_ssm_state, self.prompt_ckpt_ssm.?);
         self.last_target_h = self.prompt_ckpt_target_h;
         self.has_last_target_h = true;
+        self.cached_vision_hash = self.ckpt_vision_hash;
         self.cached_tokens.clearRetainingCapacity();
         try self.cached_tokens.appendSlice(self.gpa, self.prompt_ckpt_tokens.items);
+    }
+
+    fn hashVisionEmbeds(vis_opt: ?[]const [dim]f32) u64 {
+        const vis = vis_opt orelse return 0;
+        if (vis.len == 0) return 0;
+        const h = std.hash.Wyhash.hash(0x5049_5854_5241_4c31, std.mem.sliceAsBytes(vis));
+        return if (h == 0) 1 else h;
     }
 
     /// Runs exact prefix-cached prefill + streaming decode (`MTP-1..3` or `W=1`),
@@ -314,6 +331,8 @@ pub const ServeAdapter = struct {
         // the next request cleanly resets GDP/KV state.
         errdefer {
             self.cached_tokens.clearRetainingCapacity();
+            self.cached_vision_hash = 0;
+            self.ckpt_vision_hash = 0;
             self.has_last_target_h = false;
             self.has_prompt_ckpt = false;
         }
@@ -321,6 +340,11 @@ pub const ServeAdapter = struct {
         const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
         const use_mtp = self.mtp_depth > 0;
         const use_sampler = !req.is_greedy and req.sampler != null;
+        const req_vis_hash = hashVisionEmbeds(req.vision_embeds);
+        const vis_override: ?prefill_mod.VisionOverride = if (req.vision_embeds) |ve|
+            (if (ve.len > 0) .{ .embeds = ve, .image_token_id = req.image_token_id } else null)
+        else
+            null;
 
         // Enable frequency-sorted thrash-free promotion during prefill.
         self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
@@ -328,19 +352,23 @@ pub const ServeAdapter = struct {
 
         // 1. Exact Prefix KV Cache check:
         //    (a) Prefer live tail `cached_tokens` (0 ms restore) when `prompt_ids` extends it.
-        //    (b) Otherwise check host GDP prompt checkpoint (`prompt_ckpt_tokens`, ~2.5 ms HtoD),
-        //        which guarantees a 100% multi-turn prefix hit even when OpenAI clients strip
-        //        `reasoning_content` or re-tokenize prior assistant replies!
+        //    (b) Otherwise check host GDP prompt checkpoint (`prompt_ckpt_tokens`, ~2.5 ms HtoD).
+        //    For multimodal prompts, also require matching visual embedding content hashes AND
+        //    no new `[IMG]` tokens inside the delta suffix so distinct images never alias.
         const live_len = self.cached_tokens.items.len;
         const live_hit = live_len > 0 and
+            req_vis_hash == self.cached_vision_hash and
             prompt_ids.len > live_len and
-            std.mem.eql(u32, prompt_ids[0..live_len], self.cached_tokens.items);
+            std.mem.eql(u32, prompt_ids[0..live_len], self.cached_tokens.items) and
+            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[live_len..], req.image_token_id) == null);
 
         const ckpt_len = self.prompt_ckpt_tokens.items.len;
         const ckpt_hit = !live_hit and self.has_prompt_ckpt and
+            req_vis_hash == self.ckpt_vision_hash and
             ckpt_len > 0 and
             prompt_ids.len > ckpt_len and
-            std.mem.eql(u32, prompt_ids[0..ckpt_len], self.prompt_ckpt_tokens.items);
+            std.mem.eql(u32, prompt_ids[0..ckpt_len], self.prompt_ckpt_tokens.items) and
+            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[ckpt_len..], req.image_token_id) == null);
 
         var cached_len: usize = 0;
         var pstats = prefill_mod.PrefillStats{};
@@ -367,12 +395,15 @@ pub const ServeAdapter = struct {
         } else {
             try self.eng.resetState();
             self.cached_tokens.clearRetainingCapacity();
+            self.cached_vision_hash = req_vis_hash;
+            self.ckpt_vision_hash = 0;
             self.has_last_target_h = false;
             self.has_prompt_ckpt = false;
             pstats = try prefill_mod.prefillBatched(&self.eng, prompt_ids, 0, .{
                 .chunk_size = self.prefill_chunk,
                 .populate_mtp = use_mtp,
                 .compute_last_logits = true,
+                .vision = vis_override,
             });
             try self.cached_tokens.appendSlice(self.gpa, prompt_ids);
         }

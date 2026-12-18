@@ -156,6 +156,21 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         const nc_prefill_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-prefill-gpu", .root_module = nc_prefill_mod }));
         nc_prefill_run.has_side_effects = true;
         b.step("test-nemochonk-prefill", "Validate NemoChonk batched prefill parity, MTP continuation, and speed on RTX 3090 (#121)").dependOn(&nc_prefill_run.step);
+
+        const nc_vision_mod = b.createModule(.{
+            .root_source_file = b.path("tests/nemochonk_vision.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "vision", .module = ctx.vision_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+            },
+        });
+        const nc_vision_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-vision-gpu", .root_module = nc_vision_mod }));
+        nc_vision_run.has_side_effects = true;
+        b.step("test-nemochonk-vision", "Validate NemoChonk Pixtral Vision parity, 0 MiB at rest, and E2E multimodal decode on RTX 3090 (#128)").dependOn(&nc_vision_run.step);
     }
 
     // 3. Low-level CUDA smoke, levels, and grid-barrier tests (`test-gpu`, `test-barrier`).

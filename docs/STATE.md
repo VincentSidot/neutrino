@@ -80,6 +80,13 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      - `SealKV-Q4_1` (`160 B/vec` = **`2.81 GiB`** @ `1M`, reclaiming **`+652..696` hot slabs** vs `Q8_0` `4.78 GiB`):
        **`52.4–59.7 tok/s`** (`W=1` steady-state @ `1,048,576` tokens, `85–90 %` hot hit, **`21,886–21,889 MiB` peak VRAM `<= 22 GiB`**),
        **`KL = 0.001263`** (`+F32 Sink16`) / `0.00255` (`pure Q4_1`), **100 % NIAH (`739184` & post-Sink16 `482917`) + `MTP-2` bit-exact past `2048`**.
+   - **Pixtral Vision (`src/vision/pixtral.zig`, `#128`, `0 MiB` VRAM at rest under `VramArbiter`)**:
+     double-buffered layer-streamed 30-layer Pixtral ViT + `2×2` `F.unfold` patch merger + `gelu_tanh`
+     adapter (`2 × 55.3 MiB` GPU weight slots, `~135 MiB` ephemeral peak VRAM, `0 MiB` VRAM & `0 MiB`
+     pinned RAM at rest, `11` NVPTX kernels with `0` register spills, auto-detected from `model_dir`
+     in `neutrino-serve`): **`399 ms`** (`336×224`, `384` patches → `96` tokens), **`cos 0.999843`**
+     vs PyTorch FP32 (`.q8_tf32`) / `0.9863` (`.q8_imma` via `#124` `ops.imma_gemm`), live OpenAI
+     `/v1/chat/completions` `image_url` + MTP-2 decode verified end-to-end (`<= 21.4 GiB` card VRAM).
    - **Correctness & SASS**: `58` NVPTX kernels, **`0` register spills** (`137`
      `LDG.E.128`, `248` `IDP.4A`, `40` `IMMA.16832`); verified against official
      PyTorch BF16+MXFP4 reference (`block_0..39 cos 0.99997..0.99957`,
@@ -114,6 +121,7 @@ and coordinate VRAM headroom dynamically with `ElasticExpertPool` via
 | Engine | Model / Precision | Warm Latency / Speed | Resident VRAM (Rest -> Warm) | Parity / Quality |
 |---|---|---|---|---|
 | **Vision** (`src/vision/`) | `Qwen4 mmproj` INT8 `RHT128` + `IMMA.16832` + FP16 HMMA FA | **`82.5 ms`** (`640×488`, `3.51×`) / **`177.7 ms`** (`1280×720`, **`6.14×`**) | `0 -> 454 MiB` (`-47 %` vs BF16) | `cos 0.996922`, E2E KL **`7.77e-4`**, exact top-1 |
+| **Vision** (`src/vision/pixtral.zig`) | `NemoChonk Pixtral` 30L ViT + `2×2` `F.unfold` (`Q8_0` double-buffered layer-streamed, `11` kernels `0` spills) | **`399 ms`** cold (`336×224`, `384p -> 96t`) | `0 -> 135 MiB` (ephemeral, `0 MiB` pinned RAM at rest) | **`cos 0.999843`** vs PyTorch FP32, E2E NemoChonk + HTTP PNG verified |
 | **STT** (`src/audio/stt/`) | Cohere Transcribe 2.0 Nano (`Q4_K` / `Q8_0`, 13 kernels) | **`172.0 ms`** (`64× RT`, `Q4_K`) / `195.5 ms` (`56× RT`, `Q8_0`) on 11 s `jfk` | `0 -> ~0.85–1.06 GiB` (TTL) | Exact vs `CrispASR`, `3.95 %` FR WER, `0` silence hallucinations |
 | **TTS** (`src/audio/tts/`) | VoXtream3 + Mimi (`Q8_0`/FP16, `dp4a`, per-frame CUDA Graphs, 6-slot style LRU + FR/EN IPA lexicon) | Direct TTFA **`18.8–32.7 ms`**, **`RTF 0.045–0.091`** (`11–22× RT`); live `tau voice` TTFA **`188–229 ms`** | `0 -> ~0.72–0.94 GiB` (`-24 %` via `cbb19fe`, TTL, `0.00 MiB` leak) | `100 %` char-exact FR STT round-trip, Mimi `cos 0.9999`, Graph diff `0.000e0`, `< 5 ms` barge-in |
 | **Audio Decide** (`src/audio/jev/`) | `Qwen-Audio-3.1-Jev-Tiny` (`Q8_0`, GPU Whisper mel + 4-slot prefix cache, 15 kernels) | **`9.66 ms`** E2E (`9.48 ms` GPU, **`73×`** vs CPU ONNX) | `0 -> +800 MiB` (`embed_tokens` `508 MiB` host/disk, TTL) | `mel cos 1.000000`, Mood `logits_cos 0.999985`, EOU `-11.47` vs `-11.43` |

@@ -33,10 +33,22 @@ pub const ChatToolCall = struct {
     arguments: []const u8 = "{}",
 };
 
+/// One multimodal content part inside a Tekken v15 chat message (`.text` or `.image`).
+pub const ContentPart = root_tok.ContentPart;
+
+/// Merged Pixtral 2D visual token grid dimensions (`nx` columns x `ny` rows).
+pub const ImageGrid = struct {
+    nx: u32,
+    ny: u32,
+};
+
 /// One message in a Tekken v15 multi-turn conversation.
 pub const ChatMessage = struct {
     role: []const u8,
     content: []const u8 = "",
+    /// Optional structured multimodal content parts (`.text` / `.image`, `#128`).
+    /// When non-empty, takes precedence over `content` during prompt encoding.
+    content_parts: []const ContentPart = &.{},
     reasoning_content: []const u8 = "",
     tool_calls: []const ChatToolCall = &.{},
     tool_call_id: []const u8 = "",
@@ -50,6 +62,11 @@ pub const ChatOptions = struct {
     tools_json: ?[]const u8 = null,
     /// When true (default), emits the prompt ready for assistant completion.
     add_generation_prompt: bool = true,
+    /// Optional per-image Pixtral merged grid dimensions (`nx x ny`). When provided,
+    /// each `.image` part expands into `ny` rows of `nx x [IMG]` + `[IMG_BREAK]`/`[IMG_END]`.
+    /// When empty, each `.image` emits a single `[IMG]` placeholder to be expanded later by
+    /// `expandImagePlaceholders` (`LlmBackend.prefillMultimodal`).
+    image_grids: []const ImageGrid = &.{},
 };
 
 /// Loaded Tekken v15 tokenizer (`special_tokens` + base64 byte BPE `vocab`).
@@ -67,6 +84,9 @@ pub const TekkenTokenizer = struct {
     tool_results_open_id: u32,
     tool_results_close_id: u32,
     tool_calls_id: u32,
+    image_token_id: u32,
+    image_break_token_id: u32,
+    image_end_token_id: u32,
     sys_open_id: u32,
     sys_close_id: u32,
     tool_content_id: u32,
@@ -188,6 +208,9 @@ pub const TekkenTokenizer = struct {
             .tool_results_open_id = special_to_id.get("[TOOL_RESULTS]") orelse 7,
             .tool_results_close_id = special_to_id.get("[/TOOL_RESULTS]") orelse 8,
             .tool_calls_id = special_to_id.get("[TOOL_CALLS]") orelse 9,
+            .image_token_id = special_to_id.get("[IMG]") orelse 10,
+            .image_break_token_id = special_to_id.get("[IMG_BREAK]") orelse 12,
+            .image_end_token_id = special_to_id.get("[IMG_END]") orelse 13,
             .sys_open_id = special_to_id.get("[SYSTEM_PROMPT]") orelse 17,
             .sys_close_id = special_to_id.get("[/SYSTEM_PROMPT]") orelse 18,
             .tool_content_id = special_to_id.get("[TOOL_CONTENT]") orelse 19,
@@ -249,10 +272,60 @@ pub const TekkenTokenizer = struct {
         return out.toOwnedSlice(gpa);
     }
 
+    /// Appends the exact Tekken v15 / Pixtral 2D image token sequence for one
+    /// `grid.nx x grid.ny` merged image: `ny` rows of `nx x [IMG]` separated by
+    /// `[IMG_BREAK]` (`12`) and terminated by `[IMG_END]` (`13`).
+    pub fn appendImageGrid(self: *const TekkenTokenizer, gpa: Allocator, grid: ImageGrid, out: *std.ArrayList(u32)) Allocator.Error!void {
+        if (grid.nx == 0 or grid.ny == 0) return;
+        const total = @as(usize, grid.ny) * (@as(usize, grid.nx) + 1);
+        try out.ensureUnusedCapacity(gpa, total);
+        for (0..grid.ny) |row| {
+            for (0..grid.nx) |_| out.appendAssumeCapacity(self.image_token_id);
+            const sep = if (row + 1 < grid.ny) self.image_break_token_id else self.image_end_token_id;
+            out.appendAssumeCapacity(sep);
+        }
+    }
+
+    /// Expands single `[IMG]` placeholder tokens in `prompt_ids` into their full
+    /// Pixtral 2D token grids (`nx x [IMG]` + `[IMG_BREAK]`/`[IMG_END]`).
+    pub fn expandImagePlaceholders(
+        self: *const TekkenTokenizer,
+        gpa: Allocator,
+        prompt_ids: []const u32,
+        grids: []const ImageGrid,
+    ) Allocator.Error![]u32 {
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(gpa);
+        var extra: usize = 0;
+        for (grids) |g| extra += @as(usize, g.ny) * (@as(usize, g.nx) + 1);
+        try out.ensureTotalCapacity(gpa, prompt_ids.len + extra);
+        var img_idx: usize = 0;
+        for (prompt_ids) |tid| {
+            if (tid == self.image_token_id and img_idx < grids.len) {
+                try self.appendImageGrid(gpa, grids[img_idx], &out);
+                img_idx += 1;
+            } else {
+                try out.append(gpa, tid);
+            }
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Encodes a single-turn multimodal user instruction with one or more Pixtral
+    /// images followed by text in Mistral v15 format (`<s>[MODEL_SETTINGS]...[INST]<images><prompt>[/INST]`).
+    pub fn encodeChatMultimodal(
+        self: *const TekkenTokenizer,
+        gpa: Allocator,
+        messages: []const ChatMessage,
+        opts: ChatOptions,
+    ) (Allocator.Error || error{InvalidRole})![]u32 {
+        return self.encodeChatMessages(gpa, messages, opts);
+    }
+
     /// Encodes a full multi-turn Mistral v15 (Tekken v15) conversation with
     /// `[MODEL_SETTINGS]` (`reasoning_effort` = `low`/`high`/`max`), `[SYSTEM_PROMPT]`,
-    /// `[AVAILABLE_TOOLS]`, `[INST]`/`[/INST]`, `[THINK]`/`[/THINK]`,
-    /// `[TOOL_CALLS]`/`[CALL_ID]`/`[ARGS]`, and `[TOOL_RESULTS]`/`[TOOL_CONTENT]`.
+    /// `[AVAILABLE_TOOLS]`, `[INST]`/`[/INST]`, `[IMG]`/`[IMG_BREAK]`/`[IMG_END]`,
+    /// `[THINK]`/`[/THINK]`, `[TOOL_CALLS]`/`[CALL_ID]`/`[ARGS]`, and `[TOOL_RESULTS]`/`[TOOL_CONTENT]`.
     pub fn encodeChatMessages(
         self: *const TekkenTokenizer,
         gpa: Allocator,
@@ -306,11 +379,30 @@ pub const TekkenTokenizer = struct {
         }
 
         // 4. Conversation turns.
+        var img_idx: usize = 0;
         while (idx < messages.len) : (idx += 1) {
             const msg = messages[idx];
             if (std.mem.eql(u8, msg.role, "user")) {
                 try out.append(gpa, self.inst_open_id);
-                try self.encodeInto(gpa, msg.content, &out);
+                if (msg.content_parts.len > 0) {
+                    for (msg.content_parts) |part| {
+                        switch (part) {
+                            .text => |t| {
+                                if (t.len > 0) try self.encodeInto(gpa, t, &out);
+                            },
+                            .image => {
+                                if (img_idx < opts.image_grids.len) {
+                                    try self.appendImageGrid(gpa, opts.image_grids[img_idx], &out);
+                                    img_idx += 1;
+                                } else {
+                                    try out.append(gpa, self.image_token_id);
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    try self.encodeInto(gpa, msg.content, &out);
+                }
                 try out.append(gpa, self.inst_close_id);
             } else if (std.mem.eql(u8, msg.role, "assistant")) {
                 if (msg.reasoning_content.len > 0) {
@@ -1071,4 +1163,60 @@ test "Tekken StreamParser splits [THINK], [TOOL_CALLS] native/JSON, and multi-by
     try std.testing.expectEqual(@as(usize, 1), sink2.calls.items.len);
     try std.testing.expectEqualStrings("ping", sink2.calls.items[0].name);
     try std.testing.expectEqualStrings("{\"host\":\"127.0.0.1\"}", sink2.calls.items[0].arguments);
+}
+
+test "TekkenTokenizer encodeChatMultimodal and expandImagePlaceholders emit exact Pixtral 2D grid" {
+    const gpa = std.testing.allocator;
+    const sample =
+        \\{"config":{"default_num_special_tokens":40,"default_vocab_size":50},
+        \\"special_tokens":[
+        \\  {"rank":1,"token_str":"<s>","is_control":true},
+        \\  {"rank":2,"token_str":"</s>","is_control":true},
+        \\  {"rank":3,"token_str":"[INST]","is_control":true},
+        \\  {"rank":4,"token_str":"[/INST]","is_control":true},
+        \\  {"rank":10,"token_str":"[IMG]","is_control":true},
+        \\  {"rank":12,"token_str":"[IMG_BREAK]","is_control":true},
+        \\  {"rank":13,"token_str":"[IMG_END]","is_control":true},
+        \\  {"rank":36,"token_str":"[MODEL_SETTINGS]","is_control":true},
+        \\  {"rank":37,"token_str":"[/MODEL_SETTINGS]","is_control":true}
+        \\],"vocab":[
+        \\  {"rank":0,"token_bytes":"aA=="},
+        \\  {"rank":1,"token_bytes":"aQ=="},
+        \\  {"rank":2,"token_bytes":"aGk="}
+        \\]}
+    ;
+    var tok = try TekkenTokenizer.parseSlice(gpa, sample);
+    defer tok.deinit();
+
+    const parts = [_]ContentPart{
+        .image,
+        .{ .text = "hi" },
+    };
+    const msgs = [_]ChatMessage{
+        .{ .role = "user", .content_parts = &parts },
+    };
+    const grids = [_]ImageGrid{.{ .nx = 3, .ny = 2 }};
+
+    // 1. Direct grid expansion via encodeChatMultimodal.
+    const direct = try tok.encodeChatMultimodal(gpa, &msgs, .{
+        .reasoning_effort = .off,
+        .image_grids = &grids,
+    });
+    defer gpa.free(direct);
+
+    // 2. Placeholder mode followed by expandImagePlaceholders (serve path).
+    const ph = try tok.encodeChatMessages(gpa, &msgs, .{
+        .reasoning_effort = .off,
+    });
+    defer gpa.free(ph);
+    const expanded = try tok.expandImagePlaceholders(gpa, ph, &grids);
+    defer gpa.free(expanded);
+
+    try std.testing.expectEqualSlices(u32, direct, expanded);
+
+    // Verify exact 2x3 Pixtral layout inside [INST] ... [/INST]:
+    // [IMG, IMG, IMG, IMG_BREAK, IMG, IMG, IMG, IMG_END]
+    const inst_pos = std.mem.findScalar(u32, direct, tok.inst_open_id).?;
+    const expected_grid = [_]u32{ 10, 10, 10, 12, 10, 10, 10, 13 };
+    try std.testing.expectEqualSlices(u32, &expected_grid, direct[inst_pos + 1 ..][0..expected_grid.len]);
 }

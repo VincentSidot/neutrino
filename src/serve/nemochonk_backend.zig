@@ -10,6 +10,7 @@ const std = @import("std");
 const log = std.log.scoped(.nemochonk_http);
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
+const vision = @import("vision");
 const nemochonk = @import("nemochonk");
 const common = @import("common.zig");
 const sampler_mod = @import("sampler.zig");
@@ -74,7 +75,10 @@ pub const NemoChonkBackend = struct {
     tok: TekkenTokenizer,
     adapter: ServeAdapter,
     arbiter: vram_arbiter.VramArbiter,
+    model_dir: []u8,
     model_name: []u8,
+    has_vision: bool = false,
+    pixtral_enc: ?vision.PixtralEncoder = null,
     vram_ceiling_mib: u64,
     auto_vram: bool,
     engine_mu: std.Io.Mutex = .init,
@@ -97,7 +101,7 @@ pub const NemoChonkBackend = struct {
         .encodeText = encodeTextImpl,
         .prefillDelta = prefillDeltaImpl,
         // `#128` Pixtral Vision plugs directly into `.prefillMultimodal` without touching HTTP/OpenAI parsing.
-        .prefillMultimodal = null,
+        .prefillMultimodal = prefillMultimodalImpl,
         .arbiter = arbiterImpl,
         .vramStatus = vramStatusImpl,
         .elasticStatus = elasticStatusImpl,
@@ -140,14 +144,28 @@ pub const NemoChonkBackend = struct {
         }, opts.mtp_depth, opts.prefill_chunk);
         errdefer adapter.deinit();
 
+        const dir_owned = try gpa.dupe(u8, opts.model_dir);
+        errdefer gpa.free(dir_owned);
+
         const name_owned = try gpa.dupe(u8, opts.model_name orelse default_model_id);
         errdefer gpa.free(name_owned);
+
+        const has_vision = vision.PixtralEncoder.hasPixtralWeights(gpa, io, opts.model_dir);
 
         const self = try gpa.create(NemoChonkBackend);
         errdefer gpa.destroy(self);
 
         var arbiter = vram_arbiter.VramArbiter.init(io, opts.vram_ceiling_mib);
         arbiter.configureAutoVram(opts.auto_vram, opts.vram_ceiling_mib, opts.vram_max_mib, 512, 2_000);
+        if (has_vision) {
+            arbiter.register(.vision, .{
+                .initial_state = .cold,
+                .mode = .ephemeral,
+                .pinned_bytes = 0,
+                .typical_vram_bytes = 256 << 20,
+                .idle_ttl_ms = 0,
+            });
+        }
 
         self.* = .{
             .gpa = gpa,
@@ -156,7 +174,9 @@ pub const NemoChonkBackend = struct {
             .tok = tok,
             .adapter = adapter,
             .arbiter = arbiter,
+            .model_dir = dir_owned,
             .model_name = name_owned,
+            .has_vision = has_vision,
             .vram_ceiling_mib = opts.vram_ceiling_mib,
             .auto_vram = opts.auto_vram,
         };
@@ -166,12 +186,13 @@ pub const NemoChonkBackend = struct {
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const vb = self.cached_breakdown;
         log.info(
-            "NemoChonk ready in {d:.2}s | model={s} ctx={d} mtp={d} | VRAM={d}/{d} MiB (dense={d} kv_dsa={d} hot_slabs={d} cold_mmap={d} MiB)",
+            "NemoChonk ready in {d:.2}s | model={s} ctx={d} mtp={d} vision={} | VRAM={d}/{d} MiB (dense={d} kv_dsa={d} hot_slabs={d} cold_mmap={d} MiB)",
             .{
                 @as(f64, @floatFromInt(t1 - t0)) / 1e9,
                 self.model_name,
                 opts.max_ctx,
                 self.adapter.mtp_depth,
+                self.has_vision,
                 self.cached_vram_used_mib,
                 self.cached_vram_total_mib,
                 vb.dense_mib,
@@ -186,9 +207,11 @@ pub const NemoChonkBackend = struct {
     /// Releases GPU buffers, tokenizer, CUDA context, and backend allocation.
     pub fn deinit(self: *NemoChonkBackend) void {
         self.context.setCurrent() catch |err| log.warn("nemochonk deinit setCurrent failed: {t}", .{err});
+        if (self.pixtral_enc) |*pe| pe.deinit();
         self.adapter.deinit();
         self.tok.deinit();
         self.gpa.free(self.model_name);
+        self.gpa.free(self.model_dir);
         self.context.destroy() catch |err| log.warn("nemochonk ctx destroy failed: {t}", .{err});
         self.gpa.destroy(self);
     }
@@ -285,9 +308,9 @@ pub const NemoChonkBackend = struct {
         return self.adapter.eng.cfg.max_ctx;
     }
 
-    /// Vision encoder is not yet wired into NemoChonk serve mode (`#128`).
-    pub fn hasVision(_: *const NemoChonkBackend) bool {
-        return false;
+    /// True when Pixtral Vision weights were auto-detected in `model_dir` (`#128`).
+    pub fn hasVision(self: *const NemoChonkBackend) bool {
+        return self.has_vision;
     }
 
     /// Returns a thread-safe live telemetry snapshot for `/health`, `/v1/metrics`, and `/v1/capabilities`.
@@ -329,7 +352,7 @@ pub const NemoChonkBackend = struct {
             .moe_resident_pct = resident_pct,
             .moe_hit_rate = vb.hot_hit_pct / 100.0,
             .moe_policy = .lru,
-            .vision_enabled = false,
+            .vision_enabled = self.has_vision,
             .aux = self.arbiter.snapshot(),
             .vram_breakdown = .{
                 .dense_mib = vb.dense_mib,
@@ -359,9 +382,10 @@ pub const NemoChonkBackend = struct {
         };
     }
 
-    fn capabilitiesImpl(_: *anyopaque) llm_backend.Capabilities {
+    fn capabilitiesImpl(ptr: *anyopaque) llm_backend.Capabilities {
+        const self = cast(ptr);
         return .{
-            .vision = false,
+            .vision = self.has_vision,
             .vqa_score = false,
             .elastic_vram = true,
             .vram_arbiter = true,
@@ -382,7 +406,7 @@ pub const NemoChonkBackend = struct {
 
     fn chatFormatImpl(ptr: *anyopaque, ra: Allocator, req: llm_backend.ChatFormatRequest) llm_backend.EncodeError![]u32 {
         const self = cast(ptr);
-        const msgs = try buildTekkenMessages(ra, req.raw_messages);
+        const msgs = try buildTekkenMessages(ra, req.raw_messages, req.messages);
 
         var tools_json: ?[]u8 = null;
         if (req.tools) |tools| {
@@ -421,6 +445,25 @@ pub const NemoChonkBackend = struct {
         sink: ?llm_backend.StreamSink,
     ) common.Error!common.GenerateStats {
         const self = cast(ptr);
+        return self.dispatchGenerate(req, sink, &.{});
+    }
+
+    fn prefillMultimodalImpl(
+        ptr: *anyopaque,
+        req: llm_backend.GenerateRequest,
+        sink: ?llm_backend.StreamSink,
+    ) common.Error!common.GenerateStats {
+        const self = cast(ptr);
+        if (!self.has_vision) return error.CallbackFailed;
+        return self.dispatchGenerate(req, sink, req.raw_images);
+    }
+
+    fn dispatchGenerate(
+        self: *NemoChonkBackend,
+        req: llm_backend.GenerateRequest,
+        sink: ?llm_backend.StreamSink,
+        raw_images: []const vision.RgbImage,
+    ) common.Error!common.GenerateStats {
         const sampling_params = req.opts.sampling;
         var samp_holder: SamplerAdapter = .{
             .sampler = sampler_mod.Sampler.init(sampling_params.seed),
@@ -431,6 +474,7 @@ pub const NemoChonkBackend = struct {
             .eos_id = self.tok.eos_id,
             .is_greedy = sampling_params.isGreedy(),
             .sampler = if (sampling_params.isGreedy()) null else samp_holder.asHook(),
+            .image_token_id = self.tok.image_token_id,
         };
 
         switch (req.kind) {
@@ -444,7 +488,7 @@ pub const NemoChonkBackend = struct {
                 };
                 defer driver.deinit();
 
-                const gen_res = self.runLockedGenerate(req.prompt_ids, gen_req, driver.asTokenSink()) catch |err| {
+                const gen_res = self.runLockedGenerate(req.prompt_ids, raw_images, gen_req, driver.asTokenSink()) catch |err| {
                     return mapAdapterError(err);
                 };
                 driver.finish() catch |err| return mapStreamError(err);
@@ -459,7 +503,7 @@ pub const NemoChonkBackend = struct {
                 };
                 defer driver.deinit();
 
-                const gen_res = self.runLockedGenerate(req.prompt_ids, gen_req, driver.asTokenSink()) catch |err| {
+                const gen_res = self.runLockedGenerate(req.prompt_ids, raw_images, gen_req, driver.asTokenSink()) catch |err| {
                     return mapAdapterError(err);
                 };
                 driver.finish() catch |err| return mapStreamError(err);
@@ -566,12 +610,45 @@ pub const NemoChonkBackend = struct {
         _ = self.arbiter.tickAutoVram(now_ms);
     }
 
+    fn nowMs(self: *const NemoChonkBackend) i64 {
+        return @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
+    }
+
+    fn ensurePixtralEncoderLocked(self: *NemoChonkBackend) nemochonk.serve_adapter.Error!*vision.PixtralEncoder {
+        if (self.pixtral_enc) |*pe| {
+            pe.vram_ceiling_bytes = self.vram_ceiling_mib << 20;
+            return pe;
+        }
+        var pe = vision.PixtralEncoder.open(self.gpa, self.io, self.model_dir, .q8_tf32, 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.VramLimitExceeded => return error.VramLimitExceeded,
+            else => return error.CallbackFailed,
+        };
+        pe.vram_ceiling_bytes = self.vram_ceiling_mib << 20;
+        self.pixtral_enc = pe;
+        return &self.pixtral_enc.?;
+    }
+
     fn runLockedGenerate(
         self: *NemoChonkBackend,
         prompt_ids: []const u32,
-        gen_req: nemochonk.serve_adapter.GenerateRequest,
+        raw_images: []const vision.RgbImage,
+        gen_req_in: nemochonk.serve_adapter.GenerateRequest,
         sink: nemochonk.serve_adapter.TokenSink,
     ) nemochonk.serve_adapter.Error!nemochonk.serve_adapter.GenerateResult {
+        // Acquire ephemeral VramArbiter lease for Pixtral Vision BEFORE locking `engine_mu`
+        // so elastic MoE slab shrink (if ever needed) cannot deadlock on `engine_mu`.
+        var vis_lease: ?vram_arbiter.Lease = null;
+        if (raw_images.len > 0) {
+            const est_bytes = vision.PixtralEncoder.estimateVramBytes(raw_images, .q8_tf32);
+            const lease = self.arbiter.acquire(.vision, est_bytes, self.nowMs());
+            if (!lease.granted) return error.VramLimitExceeded;
+            vis_lease = lease;
+        }
+        defer if (vis_lease) |lease| {
+            self.arbiter.release(lease, false, self.nowMs());
+        };
+
         _ = self.queued_requests.fetchAdd(1, .acq_rel);
         self.engine_mu.lockUncancelable(self.io);
         _ = self.queued_requests.fetchSub(1, .acq_rel);
@@ -583,7 +660,53 @@ pub const NemoChonkBackend = struct {
         }
 
         try self.context.setCurrent();
-        const res = try self.adapter.generate(prompt_ids, gen_req, sink);
+
+        var gen_req = gen_req_in;
+        var eff_prompt: []const u32 = prompt_ids;
+        var expanded_owned: ?[]u32 = null;
+        defer if (expanded_owned) |buf| self.gpa.free(buf);
+        var embeds_owned: ?[][nemochonk.engine.dim]f32 = null;
+        defer if (embeds_owned) |buf| self.gpa.free(buf);
+
+        if (raw_images.len > 0) {
+            const pe = try self.ensurePixtralEncoderLocked();
+            const encoded = pe.encodeBatch(self.gpa, raw_images, self.adapter.eng.stream, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.VramLimitExceeded => return error.VramLimitExceeded,
+                else => return error.CallbackFailed,
+            };
+            defer {
+                for (encoded) |*img| img.deinit(self.gpa);
+                self.gpa.free(encoded);
+            }
+
+            const grids = try self.gpa.alloc(tokenizer.tekken.ImageGrid, encoded.len);
+            defer self.gpa.free(grids);
+            var total_img_toks: usize = 0;
+            for (encoded, 0..) |img, i| {
+                grids[i] = .{ .nx = img.nx, .ny = img.ny };
+                total_img_toks += img.nTokens();
+            }
+
+            const expanded = try self.tok.expandImagePlaceholders(self.gpa, prompt_ids, grids);
+            expanded_owned = expanded;
+            if (expanded.len >= self.maxContext()) return error.ContextExceeded;
+            eff_prompt = expanded;
+
+            const flat_embeds = try self.gpa.alloc([nemochonk.engine.dim]f32, total_img_toks);
+            embeds_owned = flat_embeds;
+            var cursor: usize = 0;
+            for (encoded) |img| {
+                const nt: usize = img.nTokens();
+                const src_rows: []const [nemochonk.engine.dim]f32 = @alignCast(std.mem.bytesAsSlice([nemochonk.engine.dim]f32, std.mem.sliceAsBytes(img.embd)));
+                @memcpy(flat_embeds[cursor .. cursor + nt], src_rows[0..nt]);
+                cursor += nt;
+            }
+            gen_req.vision_embeds = flat_embeds;
+            gen_req.image_token_id = self.tok.image_token_id;
+        }
+
+        const res = try self.adapter.generate(eff_prompt, gen_req, sink);
 
         self.stats_mu.lockUncancelable(self.io);
         if (res.tok_per_sec > 0) self.last_decode_tps = res.tok_per_sec;
@@ -626,14 +749,17 @@ fn toCommonStats(r: nemochonk.serve_adapter.GenerateResult, thinking_tokens: u32
     };
 }
 
-/// Converts OpenAI JSON messages into Tekken v15 `ChatMessage`s inside an arena.
+/// Converts OpenAI JSON messages (and optional extracted multimodal content parts)
+/// into Tekken v15 `ChatMessage`s inside an arena.
 pub fn buildTekkenMessages(
     ra: Allocator,
     raw_msgs: []const openai.MessageJson,
+    parsed_msgs: []const tokenizer.ChatMessage,
 ) Allocator.Error![]tokenizer.tekken.ChatMessage {
     const out = try ra.alloc(tokenizer.tekken.ChatMessage, raw_msgs.len);
-    for (raw_msgs, out) |src, *dst| {
+    for (raw_msgs, out, 0..) |src, *dst, i| {
         const content_slice: []const u8 = (try openai.extractMessageText(ra, src.content)) orelse "";
+        const content_parts: []const tokenizer.ContentPart = if (i < parsed_msgs.len) parsed_msgs[i].content_parts else &.{};
         var calls_slice: []const tokenizer.tekken.ChatToolCall = &.{};
         if (src.tool_calls) |calls| {
             if (calls.len > 0) {
@@ -656,6 +782,7 @@ pub fn buildTekkenMessages(
         dst.* = .{
             .role = src.role,
             .content = content_slice,
+            .content_parts = content_parts,
             .reasoning_content = src.reasoning_content orelse "",
             .tool_calls = calls_slice,
             .tool_call_id = src.tool_call_id orelse "",
@@ -794,7 +921,7 @@ test "buildTekkenMessages converts OpenAI tool_calls and tool results" {
         \\}
     ;
     const parsed = try std.json.parseFromSlice(openai.ChatRequest, ra, raw, .{ .ignore_unknown_fields = true });
-    const msgs = try buildTekkenMessages(ra, parsed.value.messages);
+    const msgs = try buildTekkenMessages(ra, parsed.value.messages, &.{});
     try std.testing.expectEqual(@as(usize, 4), msgs.len);
     try std.testing.expectEqualStrings("You are helpful.", msgs[0].content);
     try std.testing.expectEqualStrings("check", msgs[2].reasoning_content);

@@ -105,6 +105,13 @@ pub fn build(b: *std.Build) void {
         .label = "ViT Vision",
         .all_kernels_step = model_kernels.all_kernels_step,
     }).image;
+    const pixtral_vision_image = nvptx.compileAuxKernel(b, gpu_target, aux_prim_mod, has_ptxas, use_cubin, .{
+        .tag = "pixtral_vision",
+        .src_path = "src/vision/pixtral_kernels.zig",
+        .label = "Pixtral Vision",
+        .register_steps = true,
+        .all_kernels_step = model_kernels.all_kernels_step,
+    }).image;
     const image_gen_image = nvptx.compileAuxKernel(b, gpu_target, aux_prim_mod, has_ptxas, use_cubin, .{
         .tag = "image_gen",
         .src_path = "src/image_gen/kernels.zig",
@@ -171,6 +178,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "cuda", .module = cuda_mod }, .{ .name = "weights", .module = weights_mod } },
     });
+    vision_mod.addAnonymousImport("pixtral_vision_kernel_image", .{ .root_source_file = pixtral_vision_image });
     const image_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/image_gen/root.zig"),
         .target = target,

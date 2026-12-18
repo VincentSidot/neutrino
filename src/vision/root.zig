@@ -6,6 +6,8 @@
 pub const image = @import("image.zig");
 /// Ephemeral GPU ViT vision encoder (`mmproj-BF16.gguf`).
 pub const encoder = @import("encoder.zig");
+/// Ephemeral double-buffered layer-streamed Pixtral Vision encoder for NemoChonk (`#128`).
+pub const pixtral = @import("pixtral.zig");
 /// Hardware NVDEC H.264/HEVC/MJPEG video decoder (`libnvcuvid.so.1`, dynamic).
 pub const nvdec = @import("nvdec.zig");
 /// Hardware Optical Flow Accelerator (`libnvidia-opticalflow.so.1`) and motion gating / ROI detector.
@@ -21,6 +23,8 @@ pub const PreprocessOpts = image.PreprocessOpts;
 pub const PreprocessedImage = image.PreprocessedImage;
 /// Ephemeral GPU ViT encoder instance (`0 MiB` VRAM at rest).
 pub const VisionEncoder = encoder.VisionEncoder;
+/// Ephemeral double-buffered Pixtral Vision encoder instance (`0 MiB` VRAM at rest, `#128`).
+pub const PixtralEncoder = pixtral.PixtralEncoder;
 /// Weight & activation quantization mode for `VisionEncoder` (`int8_rht`, `int8`, `bf16`).
 pub const QuantMode = encoder.QuantMode;
 /// YUV -> RGB color matrix selector (`bt709_limited`, `bt601_limited`, `bt709_full`, `bt601_full`).
@@ -56,6 +60,7 @@ pub const StreamFrameResult = stream.StreamFrameResult;
 test {
     _ = image;
     _ = encoder;
+    _ = pixtral;
     _ = nvdec;
     _ = ofa;
     _ = stream;

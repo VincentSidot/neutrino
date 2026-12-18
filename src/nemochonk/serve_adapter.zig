@@ -318,6 +318,14 @@ pub const ServeAdapter = struct {
         return if (h == 0) 1 else h;
     }
 
+    fn firstDiffPos(a: []const u32, b: []const u32) usize {
+        const n = @min(a.len, b.len);
+        for (0..n) |i| {
+            if (a[i] != b[i]) return i;
+        }
+        return n;
+    }
+
     /// Runs exact prefix-cached prefill + streaming decode (`MTP-1..3` or `W=1`),
     /// emitting each accepted token immediately to `sink`.
     pub fn generate(
@@ -401,6 +409,29 @@ pub const ServeAdapter = struct {
             }
             try self.cached_tokens.appendSlice(self.gpa, suffix);
         } else {
+            if (live_len > 0 or (self.has_prompt_ckpt and ckpt_len > 0)) {
+                const live_diff = firstDiffPos(prompt_ids, self.cached_tokens.items);
+                const ckpt_diff = if (self.has_prompt_ckpt) firstDiffPos(prompt_ids, self.prompt_ckpt_tokens.items) else 0;
+                const got_live: i64 = if (live_diff < prompt_ids.len) @intCast(prompt_ids[live_diff]) else -1;
+                const exp_live: i64 = if (live_diff < live_len) @intCast(self.cached_tokens.items[live_diff]) else -1;
+                const got_ckpt: i64 = if (self.has_prompt_ckpt and ckpt_diff < prompt_ids.len) @intCast(prompt_ids[ckpt_diff]) else -1;
+                const exp_ckpt: i64 = if (self.has_prompt_ckpt and ckpt_diff < ckpt_len) @intCast(self.prompt_ckpt_tokens.items[ckpt_diff]) else -1;
+                log.debug(
+                    "prefix cache miss: prompt={d} live={d} ckpt={d} vis_match={} | live_diff@{d} (got={d} vs live={d}) | ckpt_diff@{d} (got={d} vs ckpt={d})",
+                    .{
+                        prompt_ids.len,
+                        live_len,
+                        if (self.has_prompt_ckpt) ckpt_len else 0,
+                        req_vis_hash == self.cached_vision_hash,
+                        live_diff,
+                        got_live,
+                        exp_live,
+                        ckpt_diff,
+                        got_ckpt,
+                        exp_ckpt,
+                    },
+                );
+            }
             try self.eng.resetState();
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = req_vis_hash;
@@ -651,4 +682,11 @@ test "VramBreakdown default values are well-formed" {
     const vb: VramBreakdown = .{};
     try std.testing.expectEqual(@as(u32, num_moe_blocks * num_experts), vb.total_experts);
     try std.testing.expectEqual(@as(u64, 0), vb.dense_mib);
+}
+
+test "firstDiffPos finds exact first diverging token index" {
+    const a = [_]u32{ 1, 24, 500, 999, 25 };
+    const b = [_]u32{ 1, 24, 500, 777, 25 };
+    try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(&a, &b));
+    try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(a[0..3], &a));
 }

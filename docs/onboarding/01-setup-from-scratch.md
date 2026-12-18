@@ -23,7 +23,9 @@ nvidia-smi
 
 ## 2. Model Weights
 
-- **LLM (required):** Qwen4-35B-A3B GGUF shards (e.g. `UD-IQ4_XS` 2-shard split). Shard 2 (PLE tables) is auto-discovered alongside shard 1 or overridden via `.ple_path`.
+- **LLM (pick one):**
+  - **Qwen4-35B-A3B:** GGUF shards (e.g. `UD-IQ4_XS` 2-shard split). Shard 2 (PLE tables) is auto-discovered alongside shard 1 or overridden via `.ple_path`.
+  - **NemoChonk-Nano-95B-A7B (Mistral Large 5):** Native OCP `MXFP4` Safetensors snapshot directory (`~50 GiB` disk, cold experts mmap'd from host RAM; configure via `.nemochonk_dir` / `--nemochonk-dir`).
 - **Optional auxiliary engines (all `0 MiB` VRAM at rest):**
   - **Vision:** `Qwen4-35B-A3B-mmproj-BF16.gguf` (`.mmproj`; auto-loaded if present at default path unless `--no-vision`).
   - **STT:** Cohere Transcribe 2.0 Nano GGUF (`.stt_model`; requires `-Denable-stt=true`).

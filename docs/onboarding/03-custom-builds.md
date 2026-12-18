@@ -14,7 +14,7 @@
 | `voice-1m` | 4 | 6 | 1024 | 1M | SealKV `q4_1` + Host + 512 LRU | On | **On** | Full multimodal + voice stack |
 | `low-vram-elastic` | 4 | 4 | 256 | 64k | SealKV `q4_1` + Host + 1024 LRU | On | Off | Coexisting with other GPU workloads |
 
-Vision, Jev-Tiny, and Image Gen/Edit are always compiled in (`0 MiB` VRAM unless configured/invoked). Only STT (`-Denable-stt=true`) and TTS (`-Denable-tts=true`) are compile-time opt-ins.
+**NemoChonk-Nano-95B-A7B**, Vision, Jev-Tiny, and Image Gen/Edit are always compiled in (`0 MiB` VRAM unless configured/invoked; pass `-Doptimize=ReleaseFast` when serving NemoChonk for peak AVX2 cold-expert throughput). Only STT (`-Denable-stt=true`) and TTS (`-Denable-tts=true`) are compile-time opt-ins.
 
 ---
 

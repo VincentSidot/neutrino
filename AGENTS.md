@@ -10,9 +10,12 @@ The model is a pretext. The first target is **Inkling 2 Mini** (see
 where fusion matters most. The second (and active serving) target is
 **Qwen4-35B-A3B** (`qwen4exp`, see `docs/models/qwen4-35b-a3b.md`), proving the
 engine is generic across hybrid GDN + sparse QSA + MoE + PLE/Engram + native
-MTP architectures — complemented by native pure-Zig NVPTX multimodal auxiliary
+MTP architectures. The third target is **NemoChonk-Nano-95B-A7B** (Mistral
+Large 5 / `src/nemochonk/`), running a 95B native OCP `MXFP4` Shortcut-MoE +
+GDP `H=3` + NoPE DSA `1M` (`SealKV`) + native MTP-3 model live on one 24 GiB
+RTX 3090 — all complemented by native pure-Zig NVPTX multimodal auxiliary
 engines (**Vision**, **STT**, **Streaming TTS**, **Audio Decision / Jev**, and
-**Image Gen / Edit**) all held at `0 MiB` VRAM at rest under `VramArbiter`.
+**Image Gen / Edit**) held at `0 MiB` VRAM at rest under `VramArbiter`.
 
 `docs/STATE.md` says where the engine is now: speed, precision policy,
 what is checked, open leads and decisions. Read it first and keep it true;
@@ -296,3 +299,9 @@ is met. Steps are generic; the first target model is where they are proven.
    `VramArbiter`). *(Done: INT8 `RHT128` Vision, Cohere2 STT, word-in/frame-out
    VoXtream3+Mimi TTS, `9.7 ms` Qwen-Audio-3.1-Jev-Tiny, and `int8_convrot`
    Qwen-Image-2.1 + Ideogram 4.6)*
+10. Third LLM architecture — 95B hybrid GPU/CPU `MXFP4` (`NemoChonk-Nano-95B-A7B`,
+    Mistral Large 5). *(Done: `112–123.6 tok/s` lossless MTP-2/Adaptive prose,
+    `110.9 tok/s` code, `1,404 tok/s` `IMMA.16832` prefill, `52.4–59.7 tok/s`
+    @ `1M` ctx all-in-VRAM via `SealKV` + DSA Lightning Indexer, W-TinyLFU +
+    zero-stall async swap + `silent`/`balanced`/`max` CPU budgets, live
+    `neutrino-serve` HTTP/SSE + Tekken v15 tool calling + `VramArbiter`)*

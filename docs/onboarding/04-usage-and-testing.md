@@ -6,6 +6,9 @@ Precedence: `built-in defaults < --config <file.zon|file.json> < explicit CLI fl
 
 ```sh
 ./zig-out/bin/neutrino-serve --config serve.zon --port 8081
+# NemoChonk-Nano-95B-A7B (Mistral Large 5 safetensors, up to 1M SealKV, silent/balanced/max CPU budget):
+./zig-out/bin/neutrino-serve --nemochonk-dir <snapshot_dir> --port 8081 \
+  --nemochonk-ctx 32768 --nemochonk-mtp 2 --nemochonk-cold-policy balanced --vram-ceiling 22000
 # Build + launch directly:
 zig build serve -Dprofile=solo-32k -- --config serve.zon
 # Full CLI flag reference:
@@ -79,7 +82,7 @@ python3 tools/check.py --full           # Inkling + Qwen4 + long-context + prefi
 ```
 
 ### Targeted GPU harnesses (override paths via `-Dmodel=<gguf> -Dref=<ref_dir>`)
-- **LLM:** `test-qwen4-tokenizer`, `test-qwen4-layer`, `test-qwen4`, `test-qwen4-mtp`, `test-qwen4-prefill`, `test-qwen4-kv2tier`, `test-qwen4-prefix-cache`, `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`
+- **LLM:** `test-qwen4-tokenizer`, `test-qwen4-layer`, `test-qwen4`, `test-qwen4-mtp`, `test-qwen4-prefill`, `test-qwen4-kv2tier`, `test-qwen4-prefix-cache`, `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`, `test-nemochonk`, `test-nemochonk-prefill`, `test-nemochonk-dsa` (`-Doptimize=ReleaseFast`), `sass-nemochonk`
 - **Multimodal:** `test-qwen4-vision`, `test-qwen4-stt` (`-Denable-stt=true`), `test-qwen4-tts` (`-Denable-tts=true`), `test-jev`
 - **Image Gen:** `test-image-gen-lot1`, `test-image-gen-vae`, `test-image-gen-dit`, `test-image-gen-e2e`, `test-ideogram46`
 

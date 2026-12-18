@@ -39,6 +39,9 @@ Precedence: `defaults < --config <file.zon|file.json> < CLI flags` (template: [c
 ```sh
 ./zig-out/bin/neutrino-serve --config serve.zon --port 8081
 NEUTRINO_LOG=info,http=debug ./zig-out/bin/neutrino-serve --config serve.zon
+# NemoChonk-Nano-95B-A7B (Mistral Large 5 safetensors, skips Qwen4 GGUF):
+./zig-out/bin/neutrino-serve --nemochonk-dir <snapshot_dir> --port 8081 \
+  --nemochonk-ctx 32768 --nemochonk-mtp 2 --nemochonk-cold-policy balanced --nemochonk-kv-mode auto
 ```
 
 ### HTTP surface
@@ -57,8 +60,9 @@ Read [AGENTS.md](../AGENTS.md) and [docs/STATE.md](STATE.md) before modifying co
 ### Module map
 - `src/quant/`, `src/model/`, `src/runtime/`, `src/mathx/`, `src/blocks/`, `src/models/` — shared host+GPU (`comptime` model-as-data).
 - `src/kernels/` — NVPTX primitives (`prim.zig`) & launchers.
-- `src/cuda/`, `src/weights/`, `src/tokenizer/`, `src/engine/`, `src/bench/`, `src/validate/` — host CUDA Driver API, GGUF/Safetensors/PLE, BPE, execution & validation.
-- `src/serve/` — HTTP/SSE server, `ContinuousScheduler(Spec)`, `VramArbiter`, `ElasticExpertPool`, Radix + L3 disk KV.
+- `src/cuda/`, `src/weights/`, `src/tokenizer/`, `src/engine/`, `src/bench/`, `src/validate/` — host CUDA Driver API, GGUF/Safetensors/PLE, BPE + Tekken v15, execution & validation.
+- `src/serve/` — HTTP/SSE server, `ContinuousScheduler(Spec)`, `NemoChonkBackend`, `VramArbiter`, `ElasticExpertPool`, Radix + L3 disk KV.
+- `src/nemochonk/` — Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU `MXFP4` engine (`kernels.zig`, `expert_cache.zig`, `prefill.zig`, `dsa_indexer.zig`, `mtp.zig`, `serve_adapter.zig`).
 - `src/vision/`, `src/audio/` (`stt/`, `tts/`, `jev/`), `src/image_gen/` — pure-Zig NVPTX auxiliary engines (`0 MiB` VRAM at rest).
 
 ### Hard rules
@@ -75,5 +79,8 @@ zig build fmt && zig build lint && zig build test
 zig build qa                                 # lint, tests, py_lint, doc_drift, file budgets, profile matrix
 zig build qa-full                            # + SASS 0-spill budget + GPU compute-sanitizer
 python3 tools/check.py --model qwen4         # GPU numerical fingerprints
+zig build test-nemochonk -Doptimize=ReleaseFast  # NemoChonk parity + MTP + ColdPolicy A/B
+zig build test-nemochonk-prefill -Doptimize=ReleaseFast  # NemoChonk IMMA prefill
+zig build test-nemochonk-dsa -Doptimize=ReleaseFast      # NemoChonk DSA 1M + SealKV
 python3 tools/doc_drift.py --strict          # docs <-> code alignment
 ```

@@ -10,6 +10,7 @@ Models are described at `comptime` as data (`ServeSpec` + reusable block ops). E
 
 | Subsystem | Model | Measured Speed (RTX 3090) | VRAM (Rest -> Warm) |
 |---|---|---|---|
+| **LLM** (`src/nemochonk/`) | **NemoChonk-Nano-95B-A7B** (Mistral 5, native `MXFP4`, `1M` ctx) | **`83.6 tok/s`** raw · **`112–123.6 tok/s`** MTP-2/Adaptive (prose) · **`110.9 tok/s`** code · **`1,404 tok/s`** IMMA prefill · **`52.4–59.7 tok/s`** @ `1M` SealKV (`91.8 tok/s` `.silent` @ `0` CPU workers) | `19.95–21.89 GiB` (W-TinyLFU hot slabs + `mmap` cold + `1M` SealKV all-in-VRAM) |
 | **LLM** (`src/blocks/qwen4/`) | **Qwen4-35B-A3B** (`UD-IQ4_XS`, 1M ctx) | **`185.6 tok/s`** decode · **`241–343 tok/s`** native MTP · **`4,591 tok/s`** prefill · **`415 tok/s`** `B=8` | `12.9–22.0 GiB` (Elastic MoE + 2-tier KV) |
 | **LLM** (`src/blocks/inkling/`) | **Inkling 2 Mini** (`NVFP4`) | **`98 tok/s`** (`1.65×` llama.cpp) | `<= 22 GiB` |
 | **Vision** (`src/vision/`) | `Qwen4 mmproj` (INT8 `RHT128`) | **`82.5 ms`** (`640×488`) / **`177.7 ms`** (`1280×720`, `6.14×` vs BF16) | `0 -> 454 MiB` |
@@ -39,6 +40,10 @@ Start from a `.zon` or `.json` config file (template in [configs/serve.example.z
 
 ```sh
 ./zig-out/bin/neutrino-serve --config configs/serve.example.zon --port 8081
+
+# Or serve Mistral 5 / NemoChonk-Nano-95B-A7B directly from safetensors (`silent` / `balanced` / `max` CPU budget, up to 1M SealKV):
+./zig-out/bin/neutrino-serve --nemochonk-dir ~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/<rev> \
+  --port 8081 --nemochonk-ctx 32768 --nemochonk-mtp 2 --nemochonk-cold-policy balanced --vram-ceiling 22000
 ```
 
 Key HTTP endpoints (OpenAI-compatible + native extensions):
@@ -52,6 +57,7 @@ Key HTTP endpoints (OpenAI-compatible + native extensions):
 
 ### Repository layout
 - `src/blocks/` — `comptime` model ops (`qwen4/`, `inkling/`, shared `ops/`).
+- `src/nemochonk/` — Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU `MXFP4` engine (W-TinyLFU + async PCIe swap, `IMMA.16832` prefill, DSA `1M` + `SealKV`, native MTP-3, `ServeAdapter`).
 - `src/kernels/` — shared NVPTX primitives (`prim.zig`) and launchers.
 - `src/serve/` — HTTP/SSE server, `ContinuousScheduler(Spec)`, `VramArbiter`, `ElasticExpertPool`, Radix KV cache.
 - `src/vision/`, `src/audio/`, `src/image_gen/` — self-contained pure-Zig NVPTX auxiliary engines (`0 MiB` at rest).

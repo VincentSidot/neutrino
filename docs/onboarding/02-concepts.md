@@ -26,6 +26,15 @@ Because dimensions, slot counts, KV format, and context ceiling are `comptime` p
 
 ---
 
+## 3b. NemoChonk-Nano-95B-A7B (Mistral Large 5) Execution Model
+
+- **Shortcut Latent MoE (`shortcut_moe_pos1 = true`):** Unlike standard sequential MoE, the router and 512 native OCP `MXFP4` routed experts (`top-10`, 768-dim latent bottleneck) read the pre-attention residual stream, allowing cold experts to execute concurrently on CPU AVX2 / PCIe DMA while GPU attention (32 `H=3` GDP linear layers + 8 NoPE MQA layers) and the dense shared expert run.
+- **W-TinyLFU Hot Slab Cache, Zero-Stall Async Swap & `ColdPolicy`:** Dynamic VRAM slabs (`~3.19 MiB` each) adapt continuously on a dedicated `.non_blocking` `copy_stream` with zero decode stalls, prefill-histogram warm-start, and 3 desktop-ergonomic CPU/GPU budgets (`--nemochonk-cold-policy`: `silent` = 0 CPU workers 100% PCIe→GPU, `balanced` = 3–4 quiet CPU cores + PCIe split, `max` = full CPU+PCIe overlap).
+- **1M Context All-in-VRAM (`DSA` + `SealKV`):** 32 GDP layers use a fixed `30.2 MiB` FP32 state; the 8+1 NoPE MQA layers use a 4-head `int8` DSA Lightning Indexer (`topk = 2048`, `1.16 GiB` @ 1M) paired with pure-warp Split-K `SealKV` (`RHT256 + Q4_1 + F32 Sink16`, `2.81 GiB` @ 1M) — keeping full `1,048,576`-token context resident under `22 GiB` VRAM alongside `3,432+` hot expert slabs.
+- **Native MTP-3 & Adaptive Depth (`K in {1..3}`):** `mtp_layers.0` (with pinned hot slabs and a `432 MiB` `Q4_0` draft LM head) adapts draft depth from `top1 - top2` logit margin and verifies losslessly via exact GDP state snapshots & rollback.
+
+---
+
 ## 4. 3-Tier KV Cache, SealKV & Zero-Invalidation Prefix Sharing
 
 - **L1 (VRAM):** SealKV (`-Dkv-q4-1=true`: `RHT256` rotation + asymmetric `q4_1` blk32 + 16-token F16 sink, `3.2×` smaller than F16) or `q8_0` (`-Dkv-q8-0=true`).

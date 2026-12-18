@@ -1,10 +1,12 @@
-//! OpenAI-compatible HTTP/1.1 + SSE server entry point and request router.
+//! Unified OpenAI-compatible HTTP/1.1 + SSE server entry point and request
+//! router backed by `LlmBackend` (`#89`, `#126`).
 //!
-//! Cohesive route/transport modules (`#89`):
+//! Cohesive route/transport modules:
+//! - `llm_backend.zig`: thin host-side `LlmBackend` vtable + Qwen4 adapters.
 //! - `http_transport.zig`: socket timeouts, Host/Origin/Bearer/CSRF checks,
 //!   `readBodyOr413`, JSON/SSE error framing, and shared header tables.
 //! - `control_http.zig`: `/`, `/metrics`, `/v1/metrics`, `/health`, `/v1/models`,
-//!   `/v1/vram/budget`, `/v1/sessions*`, and `/v1/cache*`.
+//!   `/v1/capabilities`, `/v1/vram/*`, `/v1/sessions*`, and `/v1/cache*`.
 //! - `chat_http.zig`: `/v1/chat/completions` and `/v1/completions` (JSON + SSE).
 //! - `audio_http.zig`: `/v1/audio/*` (STT, streaming TTS, Jev-Tiny decide).
 //! - `image_http.zig`: `/v1/images/*` (Qwen-Image-2.1 & Ideogram 4.6).
@@ -15,7 +17,7 @@ const log = std.log.scoped(.http);
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const spec_mod = @import("spec.zig");
-const session = @import("session.zig");
+const common = @import("common.zig");
 const scheduler = @import("scheduler.zig");
 const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
@@ -26,9 +28,10 @@ const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const control_http = @import("control_http.zig");
 const chat_http = @import("chat_http.zig");
-const nemochonk_backend = @import("nemochonk_backend.zig");
+const llm_backend = @import("llm_backend.zig");
 
 const Allocator = std.mem.Allocator;
+const LlmBackend = llm_backend.LlmBackend;
 
 /// Public model identifier advertised by `/v1/models` and responses.
 pub const model_id: []const u8 = spec_mod.default.model_id;
@@ -87,315 +90,179 @@ pub const isJsonContentType = transport.isJsonContentType;
 /// Constant-time check for `Authorization: Bearer <api_key>` (`#44`).
 pub const checkBearerAuth = transport.checkBearerAuth;
 
-const MultiClientHub = hub_mod.MultiClientHub;
+const ServerRuntime = struct {
+    gpa: Allocator,
+    io: std.Io,
+    backend: LlmBackend,
+    mstore: *metrics.MetricsStore,
+    config: Config,
+    listener: *std.Io.net.Server,
+    req_seq: std.atomic.Value(u64) = .init(0),
+    active_connections: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    concurrent: bool,
+};
 
-/// Comptime-specialized backend handle so multi-client builds never compile or
-/// instantiate `DefaultSession` (and solo builds never compile `ContinuousScheduler`, `#63`).
-const Backend = if (scheduler.is_multi_client) struct {
-    hub: *MultiClientHub,
+/// Thin shim adapting `LlmBackend` + Qwen4 BPE tokenizer for `vision_http.handleScore`.
+const VisionScoreShim = struct {
+    backend: LlmBackend,
+    tok_ptr: *const tokenizer.Tokenizer,
 
-    /// Returns the loaded BPE tokenizer.
-    pub fn tok(self: @This()) *const tokenizer.Tokenizer {
-        return &self.hub.sched.tok;
+    /// Returns the Qwen4 BPE tokenizer.
+    pub fn tok(self: VisionScoreShim) *const tokenizer.Tokenizer {
+        return self.tok_ptr;
     }
 
     /// Returns the advertised model identifier.
-    pub fn modelName(self: @This()) []const u8 {
-        return self.hub.sched.model_name;
+    pub fn modelName(self: VisionScoreShim) []const u8 {
+        return self.backend.modelName();
     }
 
     /// Returns the maximum context length in tokens.
-    pub fn maxContext(_: @This()) u32 {
-        return scheduler.ContinuousScheduler.max_ctx;
+    pub fn maxContext(self: VisionScoreShim) u32 {
+        return self.backend.maxContext();
     }
 
-    /// Returns a lock-protected server telemetry snapshot.
-    pub fn telemetry(self: @This()) TelemetrySnapshot {
-        return self.hub.snapshotTelemetry();
+    /// True when multimodal vision encoding is active.
+    pub fn hasVision(self: VisionScoreShim) bool {
+        return self.backend.hasVision();
     }
 
-    /// True when an ephemeral vision encoder is loaded.
-    pub fn hasVision(self: @This()) bool {
-        return self.hub.sched.hasVision();
-    }
-
-    /// Submits a generation request through `MultiClientHub`.
+    /// Forwards 1-pass VQAScore generation through `LlmBackend.generate`.
     pub fn generate(
-        self: @This(),
+        self: VisionScoreShim,
         prompt_ids: []const u32,
-        opts: session.GenerateOptions,
-        sink: ?session.DeltaSink,
+        opts: common.GenerateOptions,
+        sink: ?common.DeltaSink,
         session_id: ?scheduler.SessionId,
         raw_images: []vision.RgbImage,
-    ) session.Error!session.GenerateStats {
-        return self.hub.generate(prompt_ids, opts, sink, session_id, raw_images);
-    }
-
-    /// Returns the underlying `MultiClientHub` for control-plane RPCs.
-    pub fn multiHub(self: @This()) *MultiClientHub {
-        return self.hub;
-    }
-} else struct {
-    sess: *session.DefaultSession,
-
-    /// Returns the loaded BPE tokenizer.
-    pub fn tok(self: @This()) *const tokenizer.Tokenizer {
-        return &self.sess.tok;
-    }
-
-    /// Returns the advertised model identifier.
-    pub fn modelName(self: @This()) []const u8 {
-        return self.sess.model_name;
-    }
-
-    /// Returns the maximum context length in tokens.
-    pub fn maxContext(_: @This()) u32 {
-        return session.DefaultSession.maxContext();
-    }
-
-    /// Returns a telemetry snapshot for the solo session.
-    pub fn telemetry(self: @This()) TelemetrySnapshot {
-        return .{
-            .max_ctx = session.DefaultSession.maxContext(),
-            .prefill_rows = spec_mod.default.prefill_model.limits.max_rows,
-            .vram_used_mib = self.sess.vram_used_mib,
-            .vram_total_mib = self.sess.vram_total_mib,
-            .active_slots = 0,
-            .max_slots = 1,
-            .queued_requests = 0,
-            .kv_used_tokens = self.sess.live_tokens.items.len,
-            .kv_total_tokens = session.DefaultSession.maxContext(),
-            .shared_prefix_pages = 0,
-            .aggregate_decode_tps = 0.0,
-        };
-    }
-
-    /// Vision is unavailable in solo mode.
-    pub fn hasVision(_: @This()) bool {
-        return false;
-    }
-
-    /// Runs synchronous single-client generation on `DefaultSession`.
-    pub fn generate(
-        self: @This(),
-        prompt_ids: []const u32,
-        opts: session.GenerateOptions,
-        sink: ?session.DeltaSink,
-        _: ?scheduler.SessionId,
-        raw_images: []vision.RgbImage,
-    ) session.Error!session.GenerateStats {
-        if (raw_images.len > 0) return error.CallbackFailed;
-        return self.sess.generate(prompt_ids, opts, sink);
+    ) common.Error!common.GenerateStats {
+        const stream_sink: ?llm_backend.StreamSink = if (sink) |s| .{
+            .ctx = s.ctx,
+            .onDeltaFn = s.emitFn,
+        } else null;
+        return self.backend.generate(.{
+            .kind = .chat,
+            .prompt_ids = prompt_ids,
+            .opts = opts,
+            .session_id = session_id,
+            .raw_images = raw_images,
+        }, stream_sink);
     }
 };
 
-/// Starts the concurrent multi-client HTTP/1.1 + SSE server backed by
-/// `ContinuousScheduler`. Runs the GPU scheduler loop on the calling thread
-/// (preserving CUDA context affinity) while spawning a TCP accept thread and
-/// one worker thread per client connection.
-pub fn serveMultiClient(
+/// Starts the unified OpenAI-compatible HTTP/1.1 + SSE server for any `LlmBackend`
+/// (Qwen4 solo/multi-client, NemoChonk-95B, or future models, `#126`).
+///
+/// Backends with a main-thread GPU scheduler loop (`backend.hasEventLoop() == true`)
+/// run that loop on the calling thread to preserve CUDA context affinity while the
+/// TCP accept loop runs in a background thread. All other backends run the accept
+/// loop directly on the calling thread (concurrent workers when `capabilities().concurrent_http`
+/// is true, or sequential otherwise).
+pub fn serveHttp(
     gpa: Allocator,
     io: std.Io,
-    sched: *scheduler.ContinuousScheduler,
+    backend: LlmBackend,
     config: Config,
 ) Error!void {
     const addr = std.Io.net.IpAddress.parse(config.host, config.port) catch return error.InvalidAddress;
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
-    var hub = MultiClientHub.init(gpa, io, sched, config);
-    defer hub.deinit();
-
-    const ps = sched.poolStats();
+    const info = backend.modelInfo();
+    const caps = backend.capabilities();
+    const t = backend.telemetry();
     log.info(
-        "neutrino-serve (multi-client) listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, vram={d}/{d} MiB)",
-        .{ config.host, config.port, sched.model_name, scheduler.ContinuousScheduler.max_ctx, ps.max_slots, ps.vram_used_mib, ps.vram_total_mib },
+        "neutrino-serve listening on http://{s}:{d} (model={s}, max_ctx={d}, slots={d}, mtp={d}, vram={d}/{d} MiB)",
+        .{ config.host, config.port, info.model_name, info.max_ctx, t.max_slots, info.mtp_depth, t.vram_used_mib, t.vram_total_mib },
     );
 
-    const accept_thread = std.Thread.spawn(.{}, acceptLoop, .{ &hub, &listener }) catch return error.OutOfMemory;
+    var local_mstore = metrics.MetricsStore.init(io);
+    const mstore = backend.metricsStore() orelse &local_mstore;
+
+    var rt: ServerRuntime = .{
+        .gpa = gpa,
+        .io = io,
+        .backend = backend,
+        .mstore = mstore,
+        .config = config,
+        .listener = &listener,
+        .concurrent = caps.concurrent_http,
+    };
     defer {
-        hub.stopping.store(true, .release);
-        accept_thread.detach();
+        rt.stopping.store(true, .release);
+        backend.stopEventLoop();
     }
 
-    if (sched.elasticStats() != null) {
+    if (backend.wantsAutoVramWatchdog(config.auto_vram)) {
         if (config.auto_vram) {
             log.info(
                 "auto-vram guard enabled (ceiling={d} MiB, step={d} MiB, cooldown={d} ms)",
                 .{ config.vram_high_water_mib, config.vram_step_mib, config.vram_grow_cooldown_ms },
             );
         }
-        const guard_thread = std.Thread.spawn(.{}, autoVramWatchdogLoop, .{&hub}) catch return error.OutOfMemory;
+        const guard_thread = std.Thread.spawn(.{}, autoVramWatchdogLoop, .{&rt}) catch return error.OutOfMemory;
         guard_thread.detach();
     }
 
-    hub.runSchedulerLoop();
-}
-
-/// Starts the blocking HTTP/1.1 server loop and serves requests sequentially
-/// against `sess`.
-pub fn serve(
-    gpa: Allocator,
-    io: std.Io,
-    sess: *session.DefaultSession,
-    config: Config,
-) Error!void {
-    const addr = std.Io.net.IpAddress.parse(config.host, config.port) catch return error.InvalidAddress;
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-
-    log.info(
-        "neutrino-serve listening on http://{s}:{d} (model={s}, max_ctx={d}, vram={d}/{d} MiB)",
-        .{ config.host, config.port, sess.model_name, session.DefaultSession.maxContext(), sess.vram_used_mib, sess.vram_total_mib },
-    );
-
-    var mstore = metrics.MetricsStore.init(io);
-    var req_seq: std.atomic.Value(u64) = .init(0);
-    while (true) {
-        const stream = listener.accept(io) catch |err| {
-            log.err("accept failed: {t}", .{err});
-            continue;
-        };
-        defer stream.close(io);
-        transport.setSocketReadTimeout(stream, @min(config.read_timeout_sec, 10));
-        handleConnection(gpa, io, Backend{ .sess = sess }, &mstore, config, stream, &req_seq, false);
+    if (backend.hasEventLoop()) {
+        const accept_thread = std.Thread.spawn(.{}, acceptLoop, .{&rt}) catch return error.OutOfMemory;
+        defer accept_thread.detach();
+        backend.runEventLoop();
+    } else {
+        acceptLoop(&rt);
     }
 }
 
-const NemoChonkConnCtx = struct {
-    gpa: Allocator,
-    io: std.Io,
-    nc: *nemochonk_backend.NemoChonkBackend,
-    mstore: *metrics.MetricsStore,
-    config: Config,
-    req_seq: *std.atomic.Value(u64),
-    active_connections: *std.atomic.Value(u32),
-};
-
-/// Starts the concurrent HTTP/1.1 + SSE server backed by `NemoChonkBackend` (`#121`).
-/// Non-GPU control/telemetry endpoints (`/health`, `/v1/models`, `/v1/capabilities`,
-/// `/v1/metrics`, `/v1/vram/status`) respond immediately without blocking behind
-/// active streaming completions.
-pub fn serveNemoChonk(
-    gpa: Allocator,
-    io: std.Io,
-    nc: *nemochonk_backend.NemoChonkBackend,
-    config: Config,
-) Error!void {
-    const addr = std.Io.net.IpAddress.parse(config.host, config.port) catch return error.InvalidAddress;
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-
-    const t = nc.telemetry();
-    log.info(
-        "neutrino-serve (nemochonk) listening on http://{s}:{d} (model={s}, max_ctx={d}, mtp={d}, vram={d}/{d} MiB)",
-        .{ config.host, config.port, nc.modelName(), nc.maxContext(), nc.adapter.mtp_depth, t.vram_used_mib, t.vram_total_mib },
-    );
-
-    var mstore = metrics.MetricsStore.init(io);
-    var req_seq: std.atomic.Value(u64) = .init(0);
-    var active_connections: std.atomic.Value(u32) = .init(0);
-    var stopping: std.atomic.Value(bool) = .init(false);
-
-    if (config.auto_vram) {
-        const wd = std.Thread.spawn(.{}, nemoChonkAutoVramLoop, .{ nc, &stopping }) catch return error.OutOfMemory;
-        wd.detach();
+fn autoVramWatchdogLoop(rt: *ServerRuntime) void {
+    while (!rt.stopping.load(.acquire)) {
+        rt.io.sleep(.fromMilliseconds(200), .awake) catch |err| log.debug("auto-vram watchdog sleep interrupted: {t}", .{err});
+        if (rt.stopping.load(.acquire)) break;
+        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(rt.io, .real).toNanoseconds(), 1_000_000));
+        rt.backend.tickAutoVram(now_ms);
     }
-    defer stopping.store(true, .release);
+}
 
+fn acceptLoop(rt: *ServerRuntime) void {
     const busy_resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 45\r\n\r\n{\"error\":{\"message\":\"too many connections\"}}\n";
-    var conn_ctx: NemoChonkConnCtx = .{
-        .gpa = gpa,
-        .io = io,
-        .nc = nc,
-        .mstore = &mstore,
-        .config = config,
-        .req_seq = &req_seq,
-        .active_connections = &active_connections,
-    };
-
-    while (true) {
-        const stream = listener.accept(io) catch |err| {
+    while (!rt.stopping.load(.acquire)) {
+        const stream = rt.listener.accept(rt.io) catch |err| {
             log.err("accept failed: {t}", .{err});
             continue;
         };
-        const cur = active_connections.fetchAdd(1, .acq_rel);
-        if (cur >= config.max_connections) {
-            _ = active_connections.fetchSub(1, .acq_rel);
-            transport.writeRawHttpAndClose(io, stream, busy_resp);
+        if (!rt.concurrent) {
+            defer stream.close(rt.io);
+            transport.setSocketReadTimeout(stream, @min(rt.config.read_timeout_sec, 10));
+            handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, false);
             continue;
         }
-        const worker = std.Thread.spawn(.{}, handleNemoChonkConnection, .{ &conn_ctx, stream }) catch |err| {
-            _ = active_connections.fetchSub(1, .acq_rel);
-            log.err("nemochonk worker spawn failed: {t}", .{err});
-            stream.close(io);
-            continue;
-        };
-        worker.detach();
-    }
-}
-
-fn nemoChonkAutoVramLoop(nc: *nemochonk_backend.NemoChonkBackend, stopping: *const std.atomic.Value(bool)) void {
-    while (!stopping.load(.acquire)) {
-        nc.io.sleep(.fromMilliseconds(250), .awake) catch |err| log.debug("nemochonk auto-vram sleep interrupted: {t}", .{err});
-        if (stopping.load(.acquire)) break;
-        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(nc.io, .real).toNanoseconds(), 1_000_000));
-        _ = nc.arbiter.tickAutoVram(now_ms);
-    }
-}
-
-fn handleNemoChonkConnection(ctx: *NemoChonkConnCtx, stream: std.Io.net.Stream) void {
-    defer _ = ctx.active_connections.fetchSub(1, .acq_rel);
-    defer stream.close(ctx.io);
-    transport.setSocketReadTimeout(stream, ctx.config.read_timeout_sec);
-    handleConnection(ctx.gpa, ctx.io, ctx.nc, ctx.mstore, ctx.config, stream, ctx.req_seq, true);
-}
-
-fn autoVramWatchdogLoop(hub: *MultiClientHub) void {
-    while (!hub.stopping.load(.acquire)) {
-        hub.io.sleep(.fromMilliseconds(200), .awake) catch |err| log.debug("auto-vram watchdog sleep interrupted: {t}", .{err});
-        if (hub.stopping.load(.acquire)) break;
-        hub.auto_vram_tick_pending.store(true, .release);
-        hub.mu.lockUncancelable(hub.io);
-        hub.cond.signal(hub.io);
-        hub.mu.unlock(hub.io);
-    }
-}
-
-fn acceptLoop(hub: *MultiClientHub, listener: *std.Io.net.Server) void {
-    const busy_resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 45\r\n\r\n{\"error\":{\"message\":\"too many connections\"}}\n";
-    while (!hub.stopping.load(.acquire)) {
-        const stream = listener.accept(hub.io) catch |err| {
-            log.err("accept failed: {t}", .{err});
-            continue;
-        };
-        const cur = hub.active_connections.fetchAdd(1, .acq_rel);
-        if (cur >= hub.config.max_connections) {
-            _ = hub.active_connections.fetchSub(1, .acq_rel);
-            transport.writeRawHttpAndClose(hub.io, stream, busy_resp);
+        const cur = rt.active_connections.fetchAdd(1, .acq_rel);
+        if (cur >= rt.config.max_connections) {
+            _ = rt.active_connections.fetchSub(1, .acq_rel);
+            transport.writeRawHttpAndClose(rt.io, stream, busy_resp);
             continue;
         }
-        const worker = std.Thread.spawn(.{}, handleMultiConnection, .{ hub, stream }) catch |err| {
-            _ = hub.active_connections.fetchSub(1, .acq_rel);
+        const worker = std.Thread.spawn(.{}, handleWorkerConnection, .{ rt, stream }) catch |err| {
+            _ = rt.active_connections.fetchSub(1, .acq_rel);
             log.err("worker spawn failed: {t}", .{err});
-            stream.close(hub.io);
+            stream.close(rt.io);
             continue;
         };
         worker.detach();
     }
 }
 
-fn handleMultiConnection(hub: *MultiClientHub, stream: std.Io.net.Stream) void {
-    defer _ = hub.active_connections.fetchSub(1, .acq_rel);
-    defer stream.close(hub.io);
-    transport.setSocketReadTimeout(stream, hub.config.read_timeout_sec);
-    handleConnection(hub.gpa, hub.io, Backend{ .hub = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq, true);
+fn handleWorkerConnection(rt: *ServerRuntime, stream: std.Io.net.Stream) void {
+    defer _ = rt.active_connections.fetchSub(1, .acq_rel);
+    defer stream.close(rt.io);
+    transport.setSocketReadTimeout(stream, rt.config.read_timeout_sec);
+    handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, true);
 }
 
 fn handleConnection(
     gpa: Allocator,
     io: std.Io,
-    backend: anytype,
+    backend: LlmBackend,
     mstore: *metrics.MetricsStore,
     config: Config,
     stream: std.Io.net.Stream,
@@ -442,10 +309,11 @@ fn handleConnection(
     }
 }
 
-fn dispatchRequest(
+/// Dispatches one validated HTTP request to the unified `LlmBackend` + auxiliary route table.
+pub fn dispatchRequest(
     gpa: Allocator,
     io: std.Io,
-    backend: anytype,
+    backend: LlmBackend,
     mstore: *metrics.MetricsStore,
     config: Config,
     req: *std.http.Server.Request,
@@ -455,8 +323,6 @@ fn dispatchRequest(
     stream_fd: std.posix.fd_t,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const B = @TypeOf(backend);
-    const BackendT = if (@typeInfo(B) == .pointer) @typeInfo(B).pointer.child else B;
     const host_hdr = transport.findRequestHeader(req, "host");
     if (!transport.isAllowedHost(host_hdr, config.host, config.port)) {
         try transport.respondControlError(req, .forbidden, "invalid Host header");
@@ -515,7 +381,7 @@ fn dispatchRequest(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/v1/metrics")) {
-        const body = try mstore.renderJson(gpa, control_http.serverSnapshotFromTelemetry(backend.modelName(), backend.telemetry()));
+        const body = try mstore.renderJson(gpa, backend.metricsSnapshot());
         defer gpa.free(body);
         try req.respond(body, .{ .status = .ok, .extra_headers = &transport.json_headers });
         return;
@@ -537,20 +403,12 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        if (comptime @hasDecl(BackendT, "handleChatCompletions")) {
-            try backend.handleChatCompletions(gpa, io, mstore, config, req, req_id);
-        } else {
-            try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id);
-        }
+        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        if (comptime @hasDecl(BackendT, "handleCompletions")) {
-            try backend.handleCompletions(gpa, io, mstore, req, req_id);
-        } else {
-            try chat_http.handleCompletions(gpa, io, backend, mstore, req, req_id);
-        }
+        try chat_http.handleCompletions(gpa, io, backend, mstore, req, req_id);
         return;
     }
 
@@ -565,16 +423,21 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/vision/score")) {
-        if (comptime @hasDecl(BackendT, "tok")) {
-            try vision_http.handleScore(gpa, io, backend, req, req_id);
+        if (backend.qwen4Tokenizer()) |tok_ptr| {
+            try vision_http.handleScore(gpa, io, VisionScoreShim{
+                .backend = backend,
+                .tok_ptr = tok_ptr,
+            }, req, req_id);
         } else {
             try transport.respondError(req, .bad_request, "vision score requires a Qwen4 --mmproj backend");
         }
         return;
     }
 
+    const caps = backend.capabilities();
+
     if (std.mem.eql(u8, path, "/v1/sessions") or std.mem.startsWith(u8, path, "/v1/sessions/")) {
-        if (comptime @hasDecl(BackendT, "multiHub")) {
+        if (caps.sessions) {
             try control_http.handleSessions(gpa, backend, config, req, method, path);
         } else {
             try transport.respondError(req, .bad_request, "sessions API requires multi-client Qwen4 backend (-Dmax-slots > 1)");
@@ -583,47 +446,43 @@ fn dispatchRequest(
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/budget")) {
-        if (comptime @hasDecl(BackendT, "handleVramBudget")) {
-            try backend.handleVramBudget(gpa, req, method);
-        } else if (comptime @hasDecl(BackendT, "multiHub")) {
+        if (caps.vram_arbiter or caps.elastic_vram) {
             try control_http.handleVramBudget(gpa, backend, req, method);
         } else {
-            try transport.respondError(req, .bad_request, "VRAM budget API requires multi-client build (-Dmax-slots > 1 -Delastic-vram=true)");
+            try transport.respondError(req, .bad_request, "VRAM budget API requires an elastic-VRAM-enabled backend");
         }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/status")) {
-        if (comptime @hasDecl(BackendT, "handleVramStatus")) {
-            try backend.handleVramStatus(gpa, req, method);
-        } else if (comptime @hasDecl(BackendT, "multiHub")) {
+        if (caps.vram_arbiter) {
             try control_http.handleVramStatus(gpa, backend, req, method);
         } else {
-            try transport.respondControlError(req, .bad_request, "VRAM status API requires multi-client build (-Dmax-slots > 1)");
+            try transport.respondControlError(req, .bad_request, "VRAM status API requires a VramArbiter-enabled backend");
         }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/policy")) {
-        if (comptime @hasDecl(BackendT, "multiHub")) {
+        if (caps.vram_arbiter) {
             try control_http.handleVramPolicy(gpa, backend, req, method);
         } else {
-            try transport.respondControlError(req, .bad_request, "VRAM policy API requires multi-client Qwen4 build (-Dmax-slots > 1)");
+            try transport.respondControlError(req, .bad_request, "VRAM policy API requires a VramArbiter-enabled backend");
         }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/workflows")) {
-        if (comptime @hasDecl(BackendT, "multiHub")) {
+        if (caps.vram_arbiter) {
             try control_http.handleVramWorkflows(gpa, backend, req, method);
         } else {
-            try transport.respondControlError(req, .bad_request, "VRAM workflows API requires multi-client Qwen4 build (-Dmax-slots > 1)");
+            try transport.respondControlError(req, .bad_request, "VRAM workflows API requires a VramArbiter-enabled backend");
         }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/cache") or std.mem.startsWith(u8, path, "/v1/cache/")) {
-        if (comptime @hasDecl(BackendT, "multiHub")) {
+        if (caps.cache_control) {
             try control_http.handleCache(gpa, backend, req, method, path);
         } else {
             try transport.respondControlError(req, .bad_request, "cache lifecycle API requires multi-client Qwen4 build (-Dmax-slots > 1)");

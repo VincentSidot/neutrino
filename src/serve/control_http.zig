@@ -10,15 +10,15 @@ const elastic_moe = @import("elastic_moe.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const vram_predictor = @import("vram_predictor.zig");
 const disk_cache = @import("disk_cache.zig");
-const tool_call = @import("tool_call.zig");
-const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
+const llm_backend = @import("llm_backend.zig");
 
 const Allocator = std.mem.Allocator;
 const Config = hub_mod.Config;
 const TelemetrySnapshot = hub_mod.TelemetrySnapshot;
+const LlmBackend = llm_backend.LlmBackend;
 
 /// Embedded zero-dependency single-file Web UI served on `GET /`.
 pub const ui_html: []const u8 = @embedFile("ui.html");
@@ -50,34 +50,7 @@ pub fn respondUiFile(
 }
 
 /// Converts a `TelemetrySnapshot` into a `metrics.ServerSnapshot` for `/v1/metrics`.
-pub fn serverSnapshotFromTelemetry(active_model: []const u8, t: TelemetrySnapshot) metrics.ServerSnapshot {
-    return .{
-        .model = active_model,
-        .max_ctx = t.max_ctx,
-        .prefill_rows = t.prefill_rows,
-        .vram_used_mib = t.vram_used_mib,
-        .vram_total_mib = t.vram_total_mib,
-        .active_slots = @intCast(t.active_slots),
-        .max_slots = @intCast(t.max_slots),
-        .queued_requests = @intCast(t.queued_requests),
-        .kv_used_tokens = t.kv_used_tokens,
-        .kv_total_tokens = t.kv_total_tokens,
-        .shared_prefix_pages = @intCast(t.shared_prefix_pages),
-        .aggregate_decode_tps = t.aggregate_decode_tps,
-        .aggregate_prefill_tps = t.aggregate_prefill_tps,
-        .elastic_enabled = t.elastic_enabled,
-        .auto_vram = t.auto_vram,
-        .moe_vram_mib = t.moe_vram_mib,
-        .moe_resident_pct = t.moe_resident_pct,
-        .moe_hit_rate = t.moe_hit_rate,
-        .moe_policy = t.moe_policy.asStr(),
-        .aux_vram_mib = t.aux.total_aux_vram_mib,
-        .aux_pinned_mib = t.aux.total_aux_pinned_mib,
-        .prefetch_hits = t.aux.prefetch_hits,
-        .prefetch_wasted = t.aux.prefetch_wasted,
-        .vram_breakdown = t.vram_breakdown,
-    };
-}
+pub const serverSnapshotFromTelemetry = llm_backend.serverSnapshotFromTelemetry;
 
 /// System host RAM sample in MiB (`MemTotal` and `MemTotal - MemAvailable`).
 pub const SystemRamMib = struct {
@@ -138,7 +111,7 @@ fn readSystemRamMib(io: std.Io) SystemRamMib {
 pub fn handleHealth(
     gpa: Allocator,
     io: std.Io,
-    backend: anytype,
+    backend: LlmBackend,
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     const active_model = backend.modelName();
@@ -223,7 +196,7 @@ pub fn handleHealth(
 /// Handles `GET /v1/models` returning OpenAI-compatible model metadata.
 pub fn handleModels(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     const active_model = backend.modelName();
@@ -249,6 +222,18 @@ pub fn formatCapabilitiesJson(
     active_model: []const u8,
     max_ctx: u32,
     has_vision: bool,
+    t: TelemetrySnapshot,
+    config: Config,
+) Allocator.Error![]u8 {
+    return formatCapabilitiesJsonWithVqa(gpa, active_model, max_ctx, has_vision, has_vision, t, config);
+}
+
+fn formatCapabilitiesJsonWithVqa(
+    gpa: Allocator,
+    active_model: []const u8,
+    max_ctx: u32,
+    has_vision: bool,
+    has_vqa_score: bool,
     t: TelemetrySnapshot,
     config: Config,
 ) Allocator.Error![]u8 {
@@ -282,7 +267,7 @@ pub fn formatCapabilitiesJson(
             config.audio_ctx.stt != null,
             config.audio_ctx.tts != null,
             config.audio_ctx.decide != null,
-            has_vision,
+            has_vqa_score,
         },
     );
     var img_buf: [@import("image_http.zig").max_image_backends]@import("image_gen").ImageGenBackend = undefined;
@@ -320,15 +305,17 @@ pub fn formatCapabilitiesJson(
 /// Handles `GET /v1/capabilities` returning structured LLM/Vision, Audio, and Image capabilities (`#111`).
 pub fn handleCapabilities(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     config: Config,
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
-    const body = try formatCapabilitiesJson(
+    const caps = backend.capabilities();
+    const body = try formatCapabilitiesJsonWithVqa(
         gpa,
         backend.modelName(),
         backend.maxContext(),
         backend.hasVision(),
+        caps.vqa_score,
         backend.telemetry(),
         config,
     );
@@ -336,46 +323,49 @@ pub fn handleCapabilities(
     try req.respond(body, .{ .status = .ok, .extra_headers = &transport.json_headers });
 }
 
-/// Handles `GET`/`POST /v1/vram/budget` for elastic MoE VRAM inspection and resizing.
+/// Handles `GET`/`POST /v1/vram/budget` for elastic MoE VRAM inspection and resizing (`#126`).
 pub fn handleVramBudget(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     req: *std.http.Server.Request,
     method: std.http.Method,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const hub = backend.multiHub();
-
     if (method == .GET) {
-        switch (hub.runControl(.get_vram_budget)) {
-            .vram_stats => |maybe_st| {
-                if (maybe_st) |st| {
-                    var buf: [512]u8 = undefined;
-                    const body = std.mem.print(
-                        &buf,
-                        "{{\"enabled\":true,\"vram_moe_mib\":{d},\"host_mirror_mib\":{d},\"allocated_slabs\":{d},\"max_slabs\":{d}," ++
-                            "\"resident_experts\":{d},\"total_experts\":{d},\"policy\":\"{s}\",\"active_policy\":\"{s}\"," ++
-                            "\"hit_rate\":{d:.4},\"total_hits\":{d},\"total_misses\":{d},\"total_promotions\":{d}}}\n",
-                        .{
-                            st.vram_moe_mib,
-                            st.host_mirror_mib,
-                            st.allocated_slabs,
-                            st.max_slabs,
-                            st.resident_experts,
-                            st.total_experts,
-                            st.policy.asStr(),
-                            st.active_policy.asStr(),
-                            st.hit_rate,
-                            st.total_hits,
-                            st.total_misses,
-                            st.total_promotions,
-                        },
-                    ) catch "{\"enabled\":true}\n";
-                    try req.respond(body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
-                } else {
-                    try req.respond("{\"enabled\":false}\n", .{ .status = .ok, .extra_headers = &transport.control_json_headers });
-                }
-            },
-            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
+        if (backend.elasticStatus()) |st| {
+            var sfa = transport.StackFallback(1024).init(gpa);
+            const a = sfa.allocator();
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a);
+            try out.print(
+                a,
+                "{{\"enabled\":true,\"vram_moe_mib\":{d},\"host_mirror_mib\":{d},\"allocated_slabs\":{d},\"max_slabs\":{d}," ++
+                    "\"resident_experts\":{d},\"total_experts\":{d},\"policy\":\"{s}\",\"active_policy\":\"{s}\"," ++
+                    "\"hit_rate\":{d:.4},\"total_hits\":{d},\"total_misses\":{d},\"total_promotions\":{d}," ++
+                    "\"vram_ceiling_mib\":{d},\"vram_used_mib\":{d}",
+                .{
+                    st.vram_moe_mib,
+                    st.host_mirror_mib,
+                    st.allocated_slabs,
+                    st.max_slabs,
+                    st.resident_experts,
+                    st.total_experts,
+                    st.policy.asStr(),
+                    st.active_policy.asStr(),
+                    st.hit_rate,
+                    st.total_hits,
+                    st.total_misses,
+                    st.total_promotions,
+                    st.vram_ceiling_mib,
+                    st.vram_used_mib,
+                },
+            );
+            if (st.vram_breakdown) |vb| {
+                try out.print(a, ",\"dense_mib\":{d},\"kv_dsa_mib\":{d}", .{ vb.dense_mib, vb.kv_dsa_mib });
+            }
+            try out.appendSlice(a, "}\n");
+            try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+        } else {
+            try req.respond("{\"enabled\":false}\n", .{ .status = .ok, .extra_headers = &transport.control_json_headers });
         }
         return;
     }
@@ -390,14 +380,6 @@ pub fn handleVramBudget(
         defer parsed.deinit();
         const p = parsed.value;
 
-        const max_moe_mib: u64 = elastic_moe.host_mirror_bytes >> 20;
-        const target_moe_mib: ?u64 = if (p.moe_vram_mib) |m|
-            m
-        else if (p.free_mib) |f|
-            (if (f >= max_moe_mib) 0 else max_moe_mib - f)
-        else
-            null;
-
         var pol: ?elastic_moe.Policy = null;
         if (p.policy) |raw_pol| {
             pol = elastic_moe.Policy.parse(raw_pol) orelse {
@@ -406,29 +388,31 @@ pub fn handleVramBudget(
             };
         }
 
-        switch (hub.runControl(.{ .set_vram_budget = .{
-            .target_moe_mib = target_moe_mib,
+        const br = backend.resizeElastic(.{
+            .moe_vram_mib = p.moe_vram_mib,
+            .free_mib = p.free_mib,
             .vram_ceiling_mib = p.vram_ceiling_mib,
             .auto_vram = p.auto_vram,
             .policy = pol,
             .sync_hydrate = p.sync_hydrate orelse false,
-        } })) {
-            .vram_budget => |br| {
-                const snap = hub.snapshotTelemetry();
-                var buf: [512]u8 = undefined;
-                const resp_body = std.mem.print(
-                    &buf,
-                    "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\",\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"vram_used_mib\":{d}}}\n",
-                    .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr(), snap.auto_vram, snap.vram_ceiling_mib, snap.vram_used_mib },
-                ) catch "{}\n";
-                try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+        }) catch |err| switch (err) {
+            error.ElasticVramNotEnabled => {
+                try transport.respondControlError(req, .bad_request, "server was built without -Delastic-vram=true");
+                return;
             },
-            .err => |err| switch (err) {
-                error.ElasticVramNotEnabled => try transport.respondControlError(req, .bad_request, "server was built without -Delastic-vram=true"),
-                else => try transport.respondControlError(req, .internal_server_error, "failed to resize VRAM budget"),
+            error.ResizeFailed => {
+                try transport.respondControlError(req, .internal_server_error, "failed to resize VRAM budget");
+                return;
             },
-            else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
-        }
+        };
+
+        var buf: [512]u8 = undefined;
+        const resp_body = std.mem.print(
+            &buf,
+            "{{\"target_moe_mib\":{d},\"actual_moe_mib\":{d},\"allocated_slabs\":{d},\"resident_experts\":{d},\"elapsed_ms\":{d:.2},\"policy\":\"{s}\",\"auto_vram\":{},\"vram_ceiling_mib\":{d},\"vram_used_mib\":{d}}}\n",
+            .{ br.target_moe_mib, br.actual_moe_mib, br.allocated_slabs, br.resident_experts, br.elapsed_ms, br.policy.asStr(), br.auto_vram, br.vram_ceiling_mib, br.vram_used_mib },
+        ) catch "{}\n";
+        try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
         return;
     }
 
@@ -491,10 +475,10 @@ pub fn renderVramStatusJson(gpa: Allocator, st: vram_arbiter.StatusSnapshot) All
     return out.toOwnedSlice(gpa);
 }
 
-/// Handles `GET /v1/vram/status` returning the unified `VramArbiter v2` snapshot (`#88`).
+/// Handles `GET /v1/vram/status` returning the unified `VramArbiter v2` snapshot (`#88`, `#126`).
 pub fn handleVramStatus(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     req: *std.http.Server.Request,
     method: std.http.Method,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
@@ -502,21 +486,19 @@ pub fn handleVramStatus(
         try transport.respondControlError(req, .method_not_allowed, "use GET");
         return;
     }
-    const hub = backend.multiHub();
-    switch (hub.runControl(.get_vram_status)) {
-        .vram_status => |st| {
-            const body = try renderVramStatusJson(gpa, st);
-            defer gpa.free(body);
-            try req.respond(body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
-        },
-        else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
-    }
+    const st = backend.vramStatus() orelse {
+        try transport.respondControlError(req, .bad_request, "VRAM status API requires a VramArbiter-enabled backend");
+        return;
+    };
+    const body = try renderVramStatusJson(gpa, st);
+    defer gpa.free(body);
+    try req.respond(body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
 }
 
-/// Handles `POST /v1/vram/policy` for bounds, presets, per-resource modes, preload, and evict (`#88`).
+/// Handles `POST /v1/vram/policy` for bounds, presets, per-resource modes, preload, and evict (`#88`, `#126`).
 pub fn handleVramPolicy(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     req: *std.http.Server.Request,
     method: std.http.Method,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
@@ -597,8 +579,7 @@ pub fn handleVramPolicy(
         }
     }
 
-    const hub = backend.multiHub();
-    switch (hub.runControl(.{ .set_vram_policy = .{
+    const st = backend.applyVramPolicy(.{
         .ceiling_mib = p.ceiling_mib,
         .moe_min_mib = p.moe_min_mib,
         .kv_hot_min_mib = p.kv_hot_min_mib,
@@ -608,20 +589,19 @@ pub fn handleVramPolicy(
         .modes = mode_buf[0..mode_len],
         .preload = preload_buf[0..preload_len],
         .evict = evict_buf[0..evict_len],
-    } })) {
-        .vram_status => |st| {
-            const resp = try renderVramStatusJson(gpa, st);
-            defer gpa.free(resp);
-            try req.respond(resp, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
-        },
-        else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
-    }
+    }) orelse {
+        try transport.respondControlError(req, .bad_request, "VRAM policy API requires a VramArbiter-enabled backend");
+        return;
+    };
+    const resp = try renderVramStatusJson(gpa, st);
+    defer gpa.free(resp);
+    try req.respond(resp, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
 }
 
-/// Handles `POST /v1/vram/workflows` to declare predictive transition rules or presets (`#88`).
+/// Handles `POST /v1/vram/workflows` to declare predictive transition rules or presets (`#88`, `#126`).
 pub fn handleVramWorkflows(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     req: *std.http.Server.Request,
     method: std.http.Method,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
@@ -681,35 +661,31 @@ pub fn handleVramWorkflows(
         }
     }
 
-    const hub = backend.multiHub();
-    switch (hub.runControl(.{ .set_vram_workflows = .{
+    const st = backend.applyVramWorkflows(.{
         .preset = p.preset,
         .rules = rule_buf[0..rule_len],
         .replace = p.replace orelse true,
         .reset_learning = p.reset_learning orelse false,
-    } })) {
-        .vram_status => |st| {
-            const resp = try renderVramStatusJson(gpa, st);
-            defer gpa.free(resp);
-            try req.respond(resp, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
-        },
-        else => try transport.respondControlError(req, .internal_server_error, "unexpected response"),
-    }
+    }) orelse {
+        try transport.respondControlError(req, .bad_request, "VRAM workflows API requires a VramArbiter-enabled backend");
+        return;
+    };
+    const resp = try renderVramStatusJson(gpa, st);
+    defer gpa.free(resp);
+    try req.respond(resp, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
 }
 
 /// Handles `/v1/sessions` (list, create, fork, merge, delete).
 pub fn handleSessions(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     config: Config,
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const hub = backend.multiHub();
-
     if (method == .GET and std.mem.eql(u8, path, "/v1/sessions")) {
-        switch (hub.runControl(.list_sessions)) {
+        switch (backend.runControl(.list_sessions) orelse .none) {
             .list => |list| {
                 defer gpa.free(list);
                 var out: std.ArrayList(u8) = .empty;
@@ -735,30 +711,24 @@ pub fn handleSessions(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/sessions")) {
-        const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
-        defer gpa.free(body);
-        const parsed = std.json.parseFromSlice(openai.CreateSessionRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        var req_arena = std.heap.ArenaAllocator.init(gpa);
+        defer req_arena.deinit();
+        const ra = req_arena.allocator();
+
+        const body = (try transport.readBodyOr413(ra, req, true)) orelse return;
+        const parsed = std.json.parseFromSlice(openai.CreateSessionRequest, ra, body, .{ .ignore_unknown_fields = true }) catch {
             try transport.respondControlError(req, .bad_request, "invalid JSON payload");
             return;
         };
-        defer parsed.deinit();
         const p = parsed.value;
 
         var prompt_ids: []u32 = &.{};
-        defer if (prompt_ids.len > 0) gpa.free(prompt_ids);
         var raw_images: std.ArrayList(vision.RgbImage) = .empty;
         defer {
             for (raw_images.items) |*img| {
                 if (img.pixels.len > 0) img.deinit(gpa);
             }
             raw_images.deinit(gpa);
-        }
-        var tools_block: ?[]u8 = null;
-        defer if (tools_block) |tb| gpa.free(tb);
-        if (p.tools) |tools| {
-            if (tools.len > 0) {
-                tools_block = try tool_call.formatToolsSection(gpa, tools);
-            }
         }
         if (p.messages) |raw_msgs| {
             if (raw_msgs.len == 0) {
@@ -784,18 +754,34 @@ pub fn handleSessions(
                 .chat_template_kwargs = p.chat_template_kwargs,
                 .thinking_budget_tokens = p.thinking_budget_tokens,
             }, config.default_reasoning_effort);
-            prompt_ids = backend.tok().encodeChat(gpa, built.msgs, .{
+            prompt_ids = backend.chatFormat(ra, .{
+                .raw_messages = raw_msgs,
+                .messages = built.msgs,
+                .tools = p.tools,
                 .reasoning_effort = effort,
                 .add_generation_prompt = false,
-                .tools_block = tools_block,
-            }) catch {
-                try transport.respondError(req, .bad_request, "failed to tokenize messages");
-                return;
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ContextExceeded => {
+                    try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+                    return;
+                },
+                else => {
+                    try transport.respondError(req, .bad_request, "failed to tokenize messages");
+                    return;
+                },
             };
         } else if (p.prompt) |raw_prompt| {
-            prompt_ids = backend.tok().encode(gpa, raw_prompt, true) catch {
-                try transport.respondError(req, .bad_request, "failed to tokenize prompt");
-                return;
+            prompt_ids = backend.encodeText(ra, raw_prompt, true) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ContextExceeded => {
+                    try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+                    return;
+                },
+                else => {
+                    try transport.respondError(req, .bad_request, "failed to tokenize prompt");
+                    return;
+                },
             };
         } else {
             try transport.respondError(req, .bad_request, "either prompt or messages is required");
@@ -806,10 +792,10 @@ pub fn handleSessions(
             return;
         }
 
-        switch (hub.runControl(.{ .create_session = .{
+        switch (backend.runControl(.{ .create_session = .{
             .tokens = prompt_ids,
             .raw_images = raw_images.items,
-        } })) {
+        } }) orelse .none) {
             .created => |info| {
                 var buf: [384]u8 = undefined;
                 const resp_body = std.mem.print(
@@ -826,28 +812,32 @@ pub fn handleSessions(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/sessions/merge")) {
-        const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
-        defer gpa.free(body);
-        const parsed = std.json.parseFromSlice(openai.MergeSessionsRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        var req_arena = std.heap.ArenaAllocator.init(gpa);
+        defer req_arena.deinit();
+        const ra = req_arena.allocator();
+
+        const body = (try transport.readBodyOr413(ra, req, true)) orelse return;
+        const parsed = std.json.parseFromSlice(openai.MergeSessionsRequest, ra, body, .{ .ignore_unknown_fields = true }) catch {
             try transport.respondControlError(req, .bad_request, "invalid JSON payload");
             return;
         };
-        defer parsed.deinit();
         if (parsed.value.session_ids.len == 0) {
             try transport.respondError(req, .bad_request, "session_ids must not be empty");
             return;
         }
         var sep_ids: []u32 = &.{};
-        defer if (sep_ids.len > 0) gpa.free(sep_ids);
         if (parsed.value.separator) |sep| {
             if (sep.len > 0) {
-                sep_ids = backend.tok().encode(gpa, sep, false) catch {
-                    try transport.respondError(req, .bad_request, "failed to tokenize separator");
-                    return;
+                sep_ids = backend.encodeText(ra, sep, false) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        try transport.respondError(req, .bad_request, "failed to tokenize separator");
+                        return;
+                    },
                 };
             }
         }
-        switch (hub.runControl(.{ .merge_sessions = .{ .ids = parsed.value.session_ids, .sep = sep_ids } })) {
+        switch (backend.runControl(.{ .merge_sessions = .{ .ids = parsed.value.session_ids, .sep = sep_ids } }) orelse .none) {
             .merged => |mr| {
                 var buf: [384]u8 = undefined;
                 const resp_body = std.mem.print(
@@ -871,7 +861,7 @@ pub fn handleSessions(
                 try transport.respondControlError(req, .bad_request, "invalid session id");
                 return;
             };
-            switch (hub.runControl(.{ .fork_session = sid })) {
+            switch (backend.runControl(.{ .fork_session = sid }) orelse .none) {
                 .forked => |fr| {
                     var buf: [384]u8 = undefined;
                     const resp_body = std.mem.print(
@@ -891,7 +881,7 @@ pub fn handleSessions(
                 try transport.respondControlError(req, .bad_request, "invalid session id");
                 return;
             };
-            switch (hub.runControl(.{ .delete_session = sid })) {
+            switch (backend.runControl(.{ .delete_session = sid }) orelse .none) {
                 .deleted => {
                     var buf: [128]u8 = undefined;
                     const resp_body = std.mem.print(&buf, "{{\"deleted\":true,\"id\":{d}}}\n", .{sid}) catch "{\"deleted\":true}\n";
@@ -910,15 +900,13 @@ pub fn handleSessions(
 /// Handles `/v1/cache` (stats, namespace eviction, namespace pinning).
 pub fn handleCache(
     gpa: Allocator,
-    backend: anytype,
+    backend: LlmBackend,
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    const hub = backend.multiHub();
-
     if (method == .GET and (std.mem.eql(u8, path, "/v1/cache/stats") or std.mem.eql(u8, path, "/v1/cache"))) {
-        switch (hub.runControl(.get_cache_stats)) {
+        switch (backend.runControl(.get_cache_stats) orelse .none) {
             .cache_stats => |cs| {
                 var buf: [1024]u8 = undefined;
                 const resp_body = std.mem.print(
@@ -958,7 +946,7 @@ pub fn handleCache(
             return;
         }
         const ns_hash = disk_cache.hashNamespace(ns);
-        switch (hub.runControl(.{ .evict_cache_namespace = ns_hash })) {
+        switch (backend.runControl(.{ .evict_cache_namespace = ns_hash }) orelse .none) {
             .cache_evicted => |ev| {
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(gpa);
@@ -991,7 +979,7 @@ pub fn handleCache(
         }
         const pinned = parsed.value.pinned orelse true;
         const ns_hash = disk_cache.hashNamespace(ns);
-        switch (hub.runControl(.{ .pin_cache_namespace = .{ .ns_hash = ns_hash, .pinned = pinned } })) {
+        switch (backend.runControl(.{ .pin_cache_namespace = .{ .ns_hash = ns_hash, .pinned = pinned } }) orelse .none) {
             .cache_pinned => |pr| {
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(gpa);

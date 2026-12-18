@@ -1,10 +1,11 @@
-//! OpenAI `/v1/chat/completions` and `/v1/completions` HTTP + SSE handlers
-//! extracted from `http.zig` (`#89`).
+//! Unified OpenAI `/v1/chat/completions` and `/v1/completions` HTTP + SSE
+//! handlers routed through `LlmBackend` (`#89`, `#126`).
 
 const std = @import("std");
 const log = std.log.scoped(.http);
 const vision = @import("vision");
 const common = @import("common.zig");
+const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const tool_call = @import("tool_call.zig");
@@ -12,16 +13,42 @@ const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
+const llm_backend = @import("llm_backend.zig");
 
 const Allocator = std.mem.Allocator;
 const Config = hub_mod.Config;
+const LlmBackend = llm_backend.LlmBackend;
+
+fn resolveSampling(
+    io: std.Io,
+    info: llm_backend.ModelInfo,
+    defaults: sampler.Params,
+    temperature: ?f32,
+    top_p: ?f32,
+    top_k: ?u32,
+    min_p: ?f32,
+    seed_opt: ?u64,
+) sampler.Params {
+    const seed: u64 = seed_opt orelse if (info.random_seed_when_omitted)
+        @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())))
+    else
+        defaults.seed;
+    return .{
+        .temperature = temperature orelse defaults.temperature,
+        .top_p = top_p orelse defaults.top_p,
+        .top_k = top_k orelse defaults.top_k,
+        .min_p = min_p orelse defaults.min_p,
+        .seed = seed,
+    };
+}
 
 /// Handles `POST /v1/chat/completions` (streaming SSE and non-streaming JSON,
-/// multimodal `image_url`, reasoning split, and OpenAI tool calling).
+/// multimodal `image_url`, reasoning split, and OpenAI tool calling) for any
+/// `LlmBackend` (`#126`).
 pub fn handleChatCompletions(
     gpa: Allocator,
     io: std.Io,
-    backend: anytype,
+    backend: LlmBackend,
     mstore: *metrics.MetricsStore,
     config: Config,
     req: *std.http.Server.Request,
@@ -56,7 +83,7 @@ pub fn handleChatCompletions(
     }
 
     // Raw decoded RGB pixel buffers stay on `gpa` because `MultiClientHub.generate`
-    // transfers ownership of `img.pixels` to the GPU scheduler thread.
+    // may transfer ownership of `img.pixels` to the GPU scheduler thread.
     var raw_images: std.ArrayList(vision.RgbImage) = .empty;
     defer {
         for (raw_images.items) |*img| {
@@ -79,35 +106,37 @@ pub fn handleChatCompletions(
         return;
     }
 
+    const info = backend.modelInfo();
+    const caps = backend.capabilities();
     const has_tools = openai.toolsEnabled(payload);
-    var tools_block: ?[]u8 = null;
-    if (has_tools) {
-        tools_block = try tool_call.formatToolsSection(ra, payload.tools.?);
-    }
-
-    // Early byte-length context check before BPE tokenization (#52).
-    var total_input_bytes: usize = if (tools_block) |tb| tb.len else 0;
-    for (built.msgs) |m| total_input_bytes += m.content.len + m.reasoning_content.len + m.tool_calls_xml.len;
-    if (backend.tok().exceedsMaxContextBytes(total_input_bytes, backend.maxContext())) {
-        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
-        return;
-    }
-
     const effort = openai.resolveReasoningEffort(payload, config.default_reasoning_effort);
-    const prompt_ids = backend.tok().encodeChat(ra, built.msgs, .{
+
+    const prompt_ids = backend.chatFormat(ra, .{
+        .raw_messages = payload.messages,
+        .messages = built.msgs,
+        .tools = if (has_tools) payload.tools else null,
         .reasoning_effort = effort,
         .add_generation_prompt = true,
-        .tools_block = tools_block,
-    }) catch |err| {
-        const msg = switch (err) {
-            error.InvalidRole => "unsupported message role for this chat template",
-            error.UnsupportedTools => "tools are not supported by this model's chat template",
-            else => "failed to tokenize messages",
-        };
-        try transport.respondError(req, .bad_request, msg);
-        return;
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ContextExceeded => {
+            try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+            return;
+        },
+        error.InvalidRole => {
+            try transport.respondError(req, .bad_request, "unsupported message role for this chat template");
+            return;
+        },
+        error.UnsupportedTools => {
+            try transport.respondError(req, .bad_request, "tools are not supported by this model's chat template");
+            return;
+        },
+        error.TokenizeFailed => {
+            try transport.respondError(req, .bad_request, "failed to tokenize messages");
+            return;
+        },
     };
-    if (prompt_ids.len >= backend.maxContext()) {
+    if (prompt_ids.len >= info.max_ctx) {
         try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
         return;
     }
@@ -133,13 +162,16 @@ pub fn handleChatCompletions(
 
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 10240,
-        .sampling = .{
-            .temperature = payload.temperature orelse 0.0,
-            .top_p = payload.top_p orelse 0.95,
-            .top_k = payload.top_k orelse 40,
-            .min_p = payload.min_p orelse 0.0,
-            .seed = payload.seed orelse 0,
-        },
+        .sampling = resolveSampling(
+            io,
+            info,
+            info.default_chat_sampling,
+            payload.temperature,
+            payload.top_p,
+            payload.top_k,
+            payload.min_p,
+            payload.seed,
+        ),
         .reasoning_effort = effort,
         .thinking_budget_tokens = openai.resolveThinkingBudget(payload, effort),
         .include_entropy = payload.include_entropy orelse false,
@@ -155,6 +187,15 @@ pub fn handleChatCompletions(
         .tool_mode = tool_ctrl.mode,
         .allowed_tools = tool_ctrl.allowed_tools,
     };
+    const gen_req: llm_backend.GenerateRequest = .{
+        .kind = .chat,
+        .prompt_ids = prompt_ids,
+        .opts = gen_opts,
+        .session_id = payload.session_id,
+        .raw_images = raw_images.items,
+    };
+
+    const use_xml_tool_parser = has_tools and !caps.native_tool_calls;
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
 
@@ -172,21 +213,19 @@ pub fn handleChatCompletions(
         var sse_ctx: SseChatContext = .{
             .gpa = sse_alloc,
             .bw = &bw,
-            .model = backend.modelName(),
+            .model = info.model_name,
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
-            .tool_parser = tool_call.StreamParser.initWithTools(gpa, has_tools, payload.tools),
+            .use_xml_tool_parser = use_xml_tool_parser,
+            .tool_parser = tool_call.StreamParser.initWithTools(gpa, use_xml_tool_parser, payload.tools),
         };
         defer sse_ctx.scratch.deinit(sse_alloc);
         defer sse_ctx.tool_parser.deinit();
 
         sse_ctx.writeRoleHeader() catch return;
 
-        const stats = backend.generate(prompt_ids, gen_opts, .{
-            .ctx = &sse_ctx,
-            .emitFn = SseChatContext.onDelta,
-        }, payload.session_id, raw_images.items) catch |err| {
+        const stats = backend.generate(gen_req, sse_ctx.asStreamSink()) catch |err| {
             log.err("chat stream #{d} failed: {t}", .{ req_id, err });
             transport.writeSseErrorAndEnd(&bw, err) catch {
                 req.head.keep_alive = false;
@@ -205,15 +244,12 @@ pub fn handleChatCompletions(
             return error.WriteFailed;
         };
         logStats("chat", true, req_id, stats);
-        recordRequestMetrics(mstore, backend, stats, true, sse_ctx.tool_parser.call_count, finish_str);
+        recordRequestMetrics(mstore, backend, stats, true, sse_ctx.totalToolCalls(), finish_str);
     } else {
         var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
 
-        const stats = backend.generate(prompt_ids, gen_opts, .{
-            .ctx = &acc,
-            .emitFn = CollectContext.onDelta,
-        }, payload.session_id, raw_images.items) catch |err| {
+        const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 error.EmptyPrompt => "empty prompt",
@@ -232,7 +268,7 @@ pub fn handleChatCompletions(
             parsed_calls.deinit(gpa);
         }
 
-        const content_to_emit: []const u8 = if (has_tools) blk: {
+        const content_to_emit: []const u8 = if (use_xml_tool_parser) blk: {
             var sp = tool_call.StreamParser.initWithTools(gpa, true, payload.tools);
             defer sp.deinit();
             const CollectSink = struct {
@@ -264,26 +300,29 @@ pub fn handleChatCompletions(
             break :blk clean_content.items;
         } else acc.content.items;
 
+        const calls_to_emit: []const tool_call.ToolCall = if (use_xml_tool_parser) parsed_calls.items else acc.native_calls.items;
+
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        try openai.formatChatResponseForModel(gpa, &out, backend.modelName(), req_id, created, content_to_emit, acc.reasoning.items, parsed_calls.items, stats);
+        try openai.formatChatResponseForModel(gpa, &out, info.model_name, req_id, created, content_to_emit, acc.reasoning.items, calls_to_emit, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
         const finish_str = if (stats.finish_reason == .length)
             "length"
-        else if (parsed_calls.items.len > 0)
+        else if (calls_to_emit.len > 0)
             "tool_calls"
         else
             stats.finish_reason.asStr();
         logStats("chat", false, req_id, stats);
-        recordRequestMetrics(mstore, backend, stats, false, @intCast(parsed_calls.items.len), finish_str);
+        recordRequestMetrics(mstore, backend, stats, false, @intCast(calls_to_emit.len), finish_str);
     }
 }
 
-/// Handles `POST /v1/completions` (streaming SSE and non-streaming JSON).
+/// Handles `POST /v1/completions` (streaming SSE and non-streaming JSON) for any
+/// `LlmBackend` (`#126`).
 pub fn handleCompletions(
     gpa: Allocator,
     io: std.Io,
-    backend: anytype,
+    backend: LlmBackend,
     mstore: *metrics.MetricsStore,
     req: *std.http.Server.Request,
     req_id: u64,
@@ -307,21 +346,24 @@ pub fn handleCompletions(
         return;
     };
     const payload = parsed.value;
+    const info = backend.modelInfo();
 
-    if (backend.tok().exceedsMaxContextBytes(payload.prompt.len, backend.maxContext())) {
-        try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
-        return;
-    }
-
-    const prompt_ids = backend.tok().encode(ra, payload.prompt, true) catch {
-        try transport.respondError(req, .bad_request, "failed to tokenize prompt");
-        return;
+    const prompt_ids = backend.encodeText(ra, payload.prompt, true) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ContextExceeded => {
+            try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+            return;
+        },
+        else => {
+            try transport.respondError(req, .bad_request, "failed to tokenize prompt");
+            return;
+        },
     };
     if (prompt_ids.len == 0) {
         try transport.respondError(req, .bad_request, "prompt must not be empty");
         return;
     }
-    if (prompt_ids.len >= backend.maxContext()) {
+    if (prompt_ids.len >= info.max_ctx) {
         try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
         return;
     }
@@ -341,17 +383,26 @@ pub fn handleCompletions(
 
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_tokens orelse 256,
-        .sampling = .{
-            .temperature = payload.temperature orelse 0.0,
-            .top_p = payload.top_p orelse 0.95,
-            .top_k = payload.top_k orelse 40,
-            .min_p = payload.min_p orelse 0.0,
-            .seed = payload.seed orelse 0,
-        },
+        .sampling = resolveSampling(
+            io,
+            info,
+            info.default_completion_sampling,
+            payload.temperature,
+            payload.top_p,
+            payload.top_k,
+            payload.min_p,
+            payload.seed,
+        ),
         .reasoning_effort = .off,
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
+    };
+    const gen_req: llm_backend.GenerateRequest = .{
+        .kind = .completion,
+        .prompt_ids = prompt_ids,
+        .opts = gen_opts,
+        .session_id = payload.session_id,
     };
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
@@ -369,17 +420,17 @@ pub fn handleCompletions(
         var sse_ctx: SseCompletionContext = .{
             .gpa = sse_alloc,
             .bw = &bw,
-            .model = backend.modelName(),
+            .model = info.model_name,
             .req_id = req_id,
             .created = created,
             .scratch = .empty,
         };
         defer sse_ctx.scratch.deinit(sse_alloc);
 
-        const stats = backend.generate(prompt_ids, gen_opts, .{
+        const stats = backend.generate(gen_req, .{
             .ctx = &sse_ctx,
-            .emitFn = SseCompletionContext.onDelta,
-        }, payload.session_id, &.{}) catch |err| {
+            .onDeltaFn = SseCompletionContext.onDelta,
+        }) catch |err| {
             log.err("completion stream #{d} failed: {t}", .{ req_id, err });
             transport.writeSseErrorAndEnd(&bw, err) catch {
                 req.head.keep_alive = false;
@@ -402,10 +453,7 @@ pub fn handleCompletions(
         var acc: CollectContext = .{ .gpa = gpa };
         defer acc.deinit();
 
-        const stats = backend.generate(prompt_ids, gen_opts, .{
-            .ctx = &acc,
-            .emitFn = CollectContext.onDelta,
-        }, payload.session_id, &.{}) catch |err| {
+        const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 else => "generation failed",
@@ -416,7 +464,7 @@ pub fn handleCompletions(
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        try openai.formatCompletionResponseForModel(gpa, &out, backend.modelName(), req_id, created, acc.content.items, stats);
+        try openai.formatCompletionResponseForModel(gpa, &out, info.model_name, req_id, created, acc.content.items, stats);
         try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
         logStats("cmpl", false, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());
@@ -425,7 +473,7 @@ pub fn handleCompletions(
 
 fn recordRequestMetrics(
     mstore: *metrics.MetricsStore,
-    backend: anytype,
+    backend: LlmBackend,
     stats: common.GenerateStats,
     streamed: bool,
     tool_calls_count: u32,
@@ -456,12 +504,13 @@ fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: common.Generat
     else
         0.0;
     log.info(
-        "[#{d}] {s} stream={} prompt={d} ({d:.1} tok/s) gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}",
+        "[#{d}] {s} stream={} prompt={d} cached={d} ({d:.1} tok/s) gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}",
         .{
             req_id,
             kind,
             streamed,
             stats.prompt_tokens,
+            stats.cached_tokens,
             stats.prompt_per_second,
             stats.completion_tokens,
             stats.ttft_ms,
@@ -479,10 +528,21 @@ const CollectContext = struct {
     gpa: Allocator,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+    native_calls: std.ArrayList(tool_call.ToolCall) = .empty,
 
     fn deinit(self: *CollectContext) void {
         self.content.deinit(self.gpa);
         self.reasoning.deinit(self.gpa);
+        for (self.native_calls.items) |*tc| tc.deinit(self.gpa);
+        self.native_calls.deinit(self.gpa);
+    }
+
+    fn asStreamSink(self: *CollectContext) llm_backend.StreamSink {
+        return .{
+            .ctx = self,
+            .onDeltaFn = onDelta,
+            .onToolCallFn = onToolCall,
+        };
     }
 
     fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
@@ -491,6 +551,21 @@ const CollectContext = struct {
             .content => try self.content.appendSlice(self.gpa, text),
             .reasoning => try self.reasoning.appendSlice(self.gpa, text),
         }
+    }
+
+    fn onToolCall(ctx: *anyopaque, _: u32, call: *const tool_call.ToolCall) common.Error!void {
+        const self: *CollectContext = @ptrCast(@alignCast(ctx));
+        const id_dup = try self.gpa.dupe(u8, call.id);
+        errdefer self.gpa.free(id_dup);
+        const name_dup = try self.gpa.dupe(u8, call.name);
+        errdefer self.gpa.free(name_dup);
+        const args_dup = try self.gpa.dupe(u8, call.arguments);
+        errdefer self.gpa.free(args_dup);
+        try self.native_calls.append(self.gpa, .{
+            .id = id_dup,
+            .name = name_dup,
+            .arguments = args_dup,
+        });
     }
 };
 
@@ -543,7 +618,21 @@ const SseChatContext = struct {
     req_id: u64,
     created: i64,
     scratch: std.ArrayList(u8),
+    use_xml_tool_parser: bool,
     tool_parser: tool_call.StreamParser,
+    native_tool_calls: u32 = 0,
+
+    fn asStreamSink(self: *SseChatContext) llm_backend.StreamSink {
+        return .{
+            .ctx = self,
+            .onDeltaFn = onDelta,
+            .onToolCallFn = onNativeToolCall,
+        };
+    }
+
+    fn totalToolCalls(self: *const SseChatContext) u32 {
+        return self.tool_parser.call_count + self.native_tool_calls;
+    }
 
     fn writeRoleHeader(self: *SseChatContext) (Allocator.Error || std.Io.Writer.Error)!void {
         self.scratch.clearRetainingCapacity();
@@ -578,6 +667,15 @@ const SseChatContext = struct {
         try self.bw.flush();
     }
 
+    fn onNativeToolCall(ctx: *anyopaque, index: u32, call: *const tool_call.ToolCall) common.Error!void {
+        const self: *SseChatContext = @ptrCast(@alignCast(ctx));
+        self.native_tool_calls += 1;
+        self.emitToolCallChunk(index, call) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.CallbackFailed,
+        };
+    }
+
     fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
         const self: *SseChatContext = @ptrCast(@alignCast(ctx));
         switch (kind) {
@@ -589,22 +687,31 @@ const SseChatContext = struct {
                 self.bw.flush() catch return error.CallbackFailed;
             },
             .content => {
-                self.tool_parser.feed(text, self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.CallbackFailed,
-                };
+                if (self.use_xml_tool_parser) {
+                    self.tool_parser.feed(text, self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.CallbackFailed,
+                    };
+                } else {
+                    self.emitTextChunk(text) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.CallbackFailed,
+                    };
+                }
             },
         }
     }
 
     fn writeFinal(self: *SseChatContext, stats: common.GenerateStats) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
-        self.tool_parser.finish(self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.WriteFailed,
-        };
+        if (self.use_xml_tool_parser) {
+            self.tool_parser.finish(self, emitTextChunk, emitToolCallChunk) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.WriteFailed,
+            };
+        }
         const finish_str = if (stats.finish_reason == .length)
             "length"
-        else if (self.tool_parser.call_count > 0)
+        else if (self.totalToolCalls() > 0)
             "tool_calls"
         else
             stats.finish_reason.asStr();
@@ -652,7 +759,7 @@ const SseCompletionContext = struct {
         try openai.appendJsonString(self.gpa, &self.scratch, self.model);
         try self.scratch.print(
             self.gpa,
-            ",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}\n\ndata: [DONE]\n\n",
+            ",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"prefill_tok_s\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"decode_tok_s\":{d:.2}}}}}\n\ndata: [DONE]\n\n",
             .{
                 stats.finish_reason.asStr(),
                 stats.prompt_tokens,
@@ -660,8 +767,11 @@ const SseCompletionContext = struct {
                 stats.prompt_tokens + stats.completion_tokens,
                 stats.ttft_ms,
                 stats.prompt_per_second,
+                stats.prompt_per_second,
+                stats.cached_tokens,
                 stats.ttft_ms,
                 stats.decode_ms,
+                stats.tok_per_sec,
                 stats.tok_per_sec,
             },
         );

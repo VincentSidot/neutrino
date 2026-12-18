@@ -281,7 +281,7 @@ pub fn main(init: std.process.Init) Error!void {
         try dma_worker.start(&nc.arbiter, nc.context);
         defer dma_worker.stop();
 
-        try serve.http.serveNemoChonk(gpa, io, nc, .{
+        try serve.http.serveHttp(gpa, io, nc.asLlmBackend(), .{
             .host = cfg.host,
             .port = cfg.port,
             .default_reasoning_effort = cfg.reasoning_effort,
@@ -350,7 +350,7 @@ pub fn main(init: std.process.Init) Error!void {
         try dma_worker.start(&sched.arbiter, sched.context);
         defer dma_worker.stop();
 
-        try serve.http.serveMultiClient(gpa, io, &sched, .{
+        const http_cfg: serve.http.Config = .{
             .host = cfg.host,
             .port = cfg.port,
             .default_reasoning_effort = cfg.reasoning_effort,
@@ -362,7 +362,11 @@ pub fn main(init: std.process.Init) Error!void {
             .max_vram_ceiling_mib = cfg.vram_max,
             .audio_ctx = aux.audioCtx(),
             .image_ctx = aux.imageCtx(),
-        });
+        };
+        var hub = serve.hub.MultiClientHub.init(gpa, io, &sched, http_cfg);
+        defer hub.deinit();
+        var backend_adapter = serve.llm_backend.MultiClientAdapter.init(&hub);
+        try serve.http.serveHttp(gpa, io, backend_adapter.asLlmBackend(), http_cfg);
     } else {
         const mtp_prefill_images = @import("mtp_prefill_images").images;
         var sess = try serve.session.DefaultSession.init(gpa, io, .{
@@ -375,7 +379,8 @@ pub fn main(init: std.process.Init) Error!void {
         }, main_images, mtp_images, prefill_images);
         defer sess.deinit();
 
-        try serve.http.serve(gpa, io, &sess, .{
+        var backend_adapter = serve.llm_backend.SoloSessionAdapter.init(&sess);
+        try serve.http.serveHttp(gpa, io, backend_adapter.asLlmBackend(), .{
             .host = cfg.host,
             .port = cfg.port,
             .default_reasoning_effort = cfg.reasoning_effort,

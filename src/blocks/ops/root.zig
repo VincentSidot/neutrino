@@ -12,10 +12,22 @@ pub const attn = @import("attn.zig");
 pub const moe = @import("moe.zig");
 /// Gated DeltaNet activations, exponential decay, and delta-rule state updates.
 pub const gdn = @import("gdn.zig");
+/// Comptime-parameterized `sm_86` `IMMA.16832` INT8 Tensor Core GEMM tiles (`Q8_0`, `MXFP4`).
+pub const imma_gemm = @import("imma_gemm.zig");
+/// `RHT256`/`RHT128` FWHT, `SealKV` (`Q4_1 + Sink16`) & `Q8_0` KV compaction, and Split-K FlashDecoding.
+pub const kv_compact = @import("kv_compact.zig");
+/// Parameterized 3-stage multi-CTA IEEE-754 radix top-K + deterministic tie-break + Bitonic sort.
+pub const sparse_topk = @import("sparse_topk.zig");
+/// Reusable two-stage vocabulary argmax returning `(top1_id, top1_val, margin = top1 - top2)`.
+pub const reduce_argmax = @import("reduce_argmax.zig");
 
 test {
     _ = rope;
     _ = attn;
     _ = moe;
     _ = gdn;
+    _ = imma_gemm;
+    _ = kv_compact;
+    _ = sparse_topk;
+    _ = reduce_argmax;
 }

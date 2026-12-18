@@ -36,8 +36,19 @@ pub fn createAuxPrimModule(b: *std.Build) *std.Build.Module {
     });
 }
 
+/// Creates the shared target-less auxiliary device ops module (`src/blocks/ops/root.zig`).
+pub fn createAuxOpsModule(b: *std.Build) *std.Build.Module {
+    const mathx_mod = b.createModule(.{
+        .root_source_file = b.path("src/mathx/root.zig"),
+    });
+    return b.createModule(.{
+        .root_source_file = b.path("src/blocks/ops/root.zig"),
+        .imports = &.{.{ .name = "mathx", .module = mathx_mod }},
+    });
+}
+
 /// Compiles a standalone auxiliary NVPTX kernel (`Zig -> PTX -> ptxas sm_86 -O3`)
-/// with the shared `prim` device module imported automatically.
+/// with the shared `prim` and `ops` device modules imported automatically.
 pub fn compileAuxKernel(
     b: *std.Build,
     gpu_target: std.Build.ResolvedTarget,
@@ -46,11 +57,15 @@ pub fn compileAuxKernel(
     use_cubin: bool,
     spec: AuxKernelSpec,
 ) AuxKernel {
+    const aux_ops_mod = createAuxOpsModule(b);
     const kmod = b.createModule(.{
         .root_source_file = b.path(spec.src_path),
         .target = gpu_target,
         .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "prim", .module = aux_prim_mod }},
+        .imports = &.{
+            .{ .name = "prim", .module = aux_prim_mod },
+            .{ .name = "ops", .module = aux_ops_mod },
+        },
     });
     const obj = b.addObject(.{ .name = b.fmt("kernels_{s}", .{spec.tag}), .root_module = kmod });
     const ptx = obj.getEmittedAsm();

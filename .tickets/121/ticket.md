@@ -21,6 +21,7 @@ Follow-up to `#116` (which delivered the 40-block NemoChonk-Nano-95B-A7B hybrid 
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 note: Scope #1 (Native MTP-3 / MTP-2 lossless speculative decode) COMPLETE on RTX 3090 (1965 MHz, 53.6 C, 19,923 MiB VRAM, 0 spills): raw W=1 82.9-83.6 tok/s (KL=0.001077 via gdpDeltaFastKernel + gdpONormQ8Kernel + 2-op exact w2 AVX2), MTP-2 prose 120.5-123.6 tok/s (1.45-1.48x, 80/80 bit-exact), MTP-3 prose 107.7 tok/s (80/80), MTP-2 code 103.2-104.0 tok/s & MTP-3 code 96.5 tok/s (128/128 bit-exact). Remaining scope: #2 DSA Lightning Indexer (>2048), #3 Batched Prefill, #4 neutrino-serve integration.
 
 ## Attachments
 

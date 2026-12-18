@@ -23,8 +23,14 @@ pub const num_blocks = loader_mod.num_blocks;
 pub const num_gdp_blocks = loader_mod.num_gdp_blocks;
 /// Number of NoPE Sparse MQA blocks (`8`).
 pub const num_mqa_blocks = loader_mod.num_mqa_blocks;
-/// Number of Shortcut Latent MoE blocks (`28`).
+/// Number of Shortcut Latent MoE blocks in the backbone (`28`).
 pub const num_moe_blocks = loader_mod.num_moe_blocks;
+/// Total MoE expert banks (`28` backbone + `1` native MTP-3 layer = `29`).
+pub const num_total_moe_slots = loader_mod.num_total_moe_slots;
+/// MoE slot index assigned to `mtp_layers.0.experts.*`.
+pub const mtp_moe_slot = loader_mod.mtp_moe_slot;
+/// Maximum speculative verify batch width (`1` base + `3` MTP-3 drafts).
+pub const max_batch = pool_mod.max_batch_tokens;
 /// Routed MXFP4 experts per MoE block (`512`).
 pub const num_experts = loader_mod.num_experts;
 /// Model hidden dimension (`3072`).
@@ -91,13 +97,22 @@ const SlabOwner = struct {
     valid: bool = false,
 };
 
+/// Contiguous hot-expert routing table uploaded in ONE `copyHtoDAsync` (`2,240 B`) per MoE layer.
+pub const HotBatchMeta = extern struct {
+    uniq_slabs: [40]u32,
+    uniq_counts: [40]u32,
+    uniq_toks: [40 * 4]u32,
+    uniq_out_slots: [40 * 4]u32,
+    uniq_weights: [40 * 4]f32,
+};
+
 const Kernels = struct {
     wide_read_norm_q8: cuda.Function,
     wide_write: cuda.Function,
     quantize_q8: cuda.Function,
     gemv_q8: cuda.Function,
+    gemv_q4_0: cuda.Function,
     gdp_conv_silu: cuda.Function,
-    gdp_delta_norm: cuda.Function,
     mqa_attn: cuda.Function,
     router_topk: cuda.Function,
     mxfp4_hot_w1: cuda.Function,
@@ -105,6 +120,26 @@ const Kernels = struct {
     routed_epilogue_norm_q8: cuda.Function,
     argmax_stage1: cuda.Function,
     argmax_stage2: cuda.Function,
+    // Multi-token verify (`W <= 4`) + native MTP-3 kernels (`#121`)
+    wide_read_norm_q8_batch: cuda.Function,
+    wide_write_batch: cuda.Function,
+    gemv_q8_batch: cuda.Function,
+    gemv_q8_batch4: cuda.Function,
+    gdp_conv_silu_batch: cuda.Function,
+    gdp_delta_fast: cuda.Function,
+    gdp_o_norm_q8: cuda.Function,
+    gdp_ssm_rollback: cuda.Function,
+    gdp_conv_rollback: cuda.Function,
+    mqa_write_kv_batch: cuda.Function,
+    mqa_attn_batch: cuda.Function,
+    router_topk_batch: cuda.Function,
+    mxfp4_hot_w1_batch: cuda.Function,
+    mxfp4_hot_w2_accum_batch: cuda.Function,
+    routed_epilogue_batch: cuda.Function,
+    argmax_stage1_batch: cuda.Function,
+    argmax_stage2_batch: cuda.Function,
+    mtp_input_prep: cuda.Function,
+    rms_norm_q8_batch: cuda.Function,
 };
 
 /// Pure-Zig Hybrid GPU/CPU inference engine for `NemoChonk-Nano-95B-A7B`.
@@ -118,56 +153,69 @@ pub const NemoChonkEngine = struct {
     stream: cuda.Stream,
     cpu_pool: *CpuMxfp4Pool,
 
-    // Recurrent & KV states on GPU
+    // Recurrent & KV states on GPU (+ speculative rollback snapshots & MTP KV cache)
     gdp_conv_state: DevicePtr, // [32 * 16896 * 3] F32 (~6.2 MiB)
     gdp_ssm_state: DevicePtr, // [32 * 24 * 64 * 128] F32 (24.0 MiB)
+    gdp_conv_snap: DevicePtr, // [32 * 4 * 16896 * 3] F32 (~24.7 MiB)
+    gdp_ssm_snap: DevicePtr, // [32 * 4 * 24 * 64 * 128] F32 (96.0 MiB)
     mqa_k_cache: DevicePtr, // [8 * max_ctx * 256] F16
     mqa_v_cache: DevicePtr, // [8 * max_ctx * 256] F16
+    mtp_k_cache: DevicePtr, // [max_ctx * 256] F16 (~2 MiB @ 4096)
+    mtp_v_cache: DevicePtr, // [max_ctx * 256] F16 (~2 MiB @ 4096)
 
-    // Single contiguous scratch buffer for per-token activations (~16 MiB)
+    // Single contiguous scratch buffer for per-token / batched (`W <= 4`) activations (~42 MiB)
     scratch_buf: DevicePtr,
-    d_streams: DevicePtr, // [3 * 3072] F32
-    d_x_f32: DevicePtr, // [3072] F32
-    d_x_q8: DevicePtr, // [12288 / 4] u32 (reused up to 12288 elems)
-    d_x_sc: DevicePtr, // [12288 / 32] F32
-    d_q_raw: DevicePtr, // [4096] F32 (3072 for GDP, 4096 for MQA)
-    d_k_raw: DevicePtr, // [9216] F32
-    d_v_raw: DevicePtr, // [4608] F32
-    d_gate: DevicePtr, // [1536] F32
-    d_decay: DevicePtr, // [24] F32
-    d_beta: DevicePtr, // [72] F32
-    d_qkv_act: DevicePtr, // [16896] F32
-    d_attn_out: DevicePtr, // [4096] F32
-    d_mixer_out: DevicePtr, // [3072] F32
-    d_ffn_h1: DevicePtr, // [12288] F32 (reused for Dense 12288 and Shared 4096)
-    d_shared_out: DevicePtr, // [3072] F32
-    d_router_logits: DevicePtr, // [512] F32
-    d_top_ids: DevicePtr, // [10] u32
-    d_top_weights: DevicePtr, // [10] F32
-    d_routed_in: DevicePtr, // [768] F32
-    d_routed_in_q8: DevicePtr, // [192] u32
-    d_routed_in_sc: DevicePtr, // [24] F32
-    d_hot_slabs: DevicePtr, // [10] u32
-    d_hot_weights: DevicePtr, // [10] F32
-    d_hot_h1: DevicePtr, // [10 * 4096] F32
-    d_hot_h1_q8: DevicePtr, // [10 * 1024] u32
-    d_hot_h1_sc: DevicePtr, // [10 * 128] F32
-    d_gpu_acc: DevicePtr, // [768] F32
-    d_cpu_acc: DevicePtr, // [768] F32
-    d_routed_out: DevicePtr, // [3072] F32
-    d_logits: DevicePtr, // [262144] F32
-    d_am_val: DevicePtr, // [256] F32
-    d_am_idx: DevicePtr, // [256] u32
-    d_best_id: DevicePtr, // [1] u32
-    d_best_val: DevicePtr, // [1] F32
+    d_streams: DevicePtr, // [4 * 3 * 3072] F32
+    d_x_f32: DevicePtr, // [4 * 3072] F32
+    d_x_q8: DevicePtr, // [4 * 12288 / 4] u32
+    d_x_sc: DevicePtr, // [4 * 12288 / 32] F32
+    d_q_raw: DevicePtr, // [4 * 4096] F32
+    d_k_raw: DevicePtr, // [4 * 9216] F32
+    d_v_raw: DevicePtr, // [4 * 4608] F32
+    d_gate: DevicePtr, // [4 * 1536] F32
+    d_decay: DevicePtr, // [4 * 24] F32
+    d_beta: DevicePtr, // [4 * 72] F32
+    d_qkv_act: DevicePtr, // [4 * 16896] F32
+    d_attn_out: DevicePtr, // [4 * 4096] F32
+    d_mixer_out: DevicePtr, // [4 * 3072] F32
+    d_ffn_h1: DevicePtr, // [4 * 12288] F32
+    d_shared_out: DevicePtr, // [4 * 3072] F32
+    d_router_logits: DevicePtr, // [4 * 512] F32
+    d_top_ids: DevicePtr, // [4 * 10] u32
+    d_top_weights: DevicePtr, // [4 * 10] F32
+    d_routed_in: DevicePtr, // [4 * 768] F32
+    d_routed_in_q8: DevicePtr, // [4 * 192] u32
+    d_routed_in_sc: DevicePtr, // [4 * 24] F32
+    d_hot_meta: DevicePtr, // `HotBatchMeta` (2240 B contiguous)
+    d_hot_slabs: DevicePtr, // [40] u32
+    d_hot_counts: DevicePtr, // [40] u32
+    d_hot_toks: DevicePtr, // [40 * 4] u32
+    d_hot_out_slots: DevicePtr, // [40 * 4] u32
+    d_hot_weights: DevicePtr, // [40 * 4] F32
+    d_hot_h1: DevicePtr, // [40 * 4096] F32
+    d_hot_h1_q8: DevicePtr, // [40 * 1024] u32
+    d_hot_h1_sc: DevicePtr, // [40 * 128] F32
+    d_gpu_acc: DevicePtr, // [4 * 768] F32
+    d_cpu_acc: DevicePtr, // [4 * 768] F32
+    d_routed_out: DevicePtr, // [4 * 3072] F32
+    d_logits: DevicePtr, // [4 * 262144] F32
+    d_am_val: DevicePtr, // [4 * 256] F32
+    d_am_idx: DevicePtr, // [4 * 256] u32
+    d_best_id: DevicePtr, // [4] u32
+    d_best_val: DevicePtr, // [4] F32
+    // MTP-3 working buffers
+    d_target_h: DevicePtr, // [4 * 3072] F32 saved target final_norm hidden states
+    d_mtp_emb: DevicePtr, // [4 * 3072] F32
+    d_mtp_res: DevicePtr, // [4 * 3072] F32
+    d_mtp_h_out: DevicePtr, // [4 * 3072] F32
 
-    // Contiguous pinned host buffer for zero-overhead router/routed_in/cpu_acc/hot DMA (~8 KiB)
+    // Contiguous pinned host buffer for zero-overhead batched router/routed_in/cpu_acc/hot DMA (~128 KiB)
     host_xfer: cuda.memory.HostBuffer,
 
-    // Dynamic VRAM Hot-Expert Slab Cache
+    // Dynamic VRAM Hot-Expert Slab Cache (shared across 28 backbone + 1 MTP MoE layers = 29 slots)
     slab_pool: DevicePtr,
     num_slabs: u32,
-    slab_map: *[num_moe_blocks][num_experts]u16,
+    slab_map: *[num_total_moe_slots][num_experts]u16,
     slab_owners: []SlabOwner,
     slab_last_used: []u64,
     lru_tick: u64 = 0,
@@ -192,8 +240,8 @@ pub const NemoChonkEngine = struct {
             .wide_write = try module.function("wideWriteKernel"),
             .quantize_q8 = try module.function("quantizeQ8Kernel"),
             .gemv_q8 = try module.function("gemvQ8Kernel"),
+            .gemv_q4_0 = try module.function("gemvQ4Kernel"),
             .gdp_conv_silu = try module.function("gdpConvSiluKernel"),
-            .gdp_delta_norm = try module.function("gdpDeltaNormKernel"),
             .mqa_attn = try module.function("mqaAttnKernel"),
             .router_topk = try module.function("routerTopkKernel"),
             .mxfp4_hot_w1 = try module.function("mxfp4HotW1Kernel"),
@@ -201,26 +249,54 @@ pub const NemoChonkEngine = struct {
             .routed_epilogue_norm_q8 = try module.function("routedEpilogueNormQ8Kernel"),
             .argmax_stage1 = try module.function("argmaxStage1Kernel"),
             .argmax_stage2 = try module.function("argmaxStage2Kernel"),
+            .wide_read_norm_q8_batch = try module.function("wideReadNormQ8BatchKernel"),
+            .wide_write_batch = try module.function("wideWriteBatchKernel"),
+            .gemv_q8_batch = try module.function("gemvQ8BatchKernel"),
+            .gemv_q8_batch4 = try module.function("gemvQ8Batch4Kernel"),
+            .gdp_conv_silu_batch = try module.function("gdpConvSiluBatchKernel"),
+            .gdp_delta_fast = try module.function("gdpDeltaFastKernel"),
+            .gdp_o_norm_q8 = try module.function("gdpONormQ8Kernel"),
+            .gdp_ssm_rollback = try module.function("gdpSsmRollbackKernel"),
+            .gdp_conv_rollback = try module.function("gdpConvRollbackKernel"),
+            .mqa_write_kv_batch = try module.function("mqaWriteKvBatchKernel"),
+            .mqa_attn_batch = try module.function("mqaAttnBatchKernel"),
+            .router_topk_batch = try module.function("routerTopkBatchKernel"),
+            .mxfp4_hot_w1_batch = try module.function("mxfp4HotW1BatchKernel"),
+            .mxfp4_hot_w2_accum_batch = try module.function("mxfp4HotW2AccumBatchKernel"),
+            .routed_epilogue_batch = try module.function("routedEpilogueBatchKernel"),
+            .argmax_stage1_batch = try module.function("argmaxStage1BatchKernel"),
+            .argmax_stage2_batch = try module.function("argmaxStage2BatchKernel"),
+            .mtp_input_prep = try module.function("mtpInputPrepKernel"),
+            .rms_norm_q8_batch = try module.function("rmsNormQ8BatchKernel"),
         };
 
         var stream = try cuda.Stream.create(.{ .non_blocking = true });
         errdefer stream.destroy() catch |err| log.warn("nemochonk stream destroy failed: {t}", .{err});
 
-        // Allocate recurrent + KV states
+        // Allocate recurrent + KV states + rollback snapshots + MTP KV cache
         const gdp_conv_bytes: usize = num_gdp_blocks * 16896 * 3 * 4;
         const gdp_ssm_bytes: usize = num_gdp_blocks * 24 * 64 * 128 * 4;
         const mqa_kv_bytes: usize = num_mqa_blocks * @as(usize, cfg.max_ctx) * 256 * 2;
+        const mtp_kv_bytes: usize = @as(usize, cfg.max_ctx) * 256 * 2;
 
         const gdp_conv_state = try cuda.memory.alloc(gdp_conv_bytes);
         errdefer cuda.memory.free(gdp_conv_state) catch |err| log.warn("nemochonk gdp_conv free failed: {t}", .{err});
         const gdp_ssm_state = try cuda.memory.alloc(gdp_ssm_bytes);
         errdefer cuda.memory.free(gdp_ssm_state) catch |err| log.warn("nemochonk gdp_ssm free failed: {t}", .{err});
+        const gdp_conv_snap = try cuda.memory.alloc(gdp_conv_bytes * max_batch);
+        errdefer cuda.memory.free(gdp_conv_snap) catch |err| log.warn("nemochonk gdp_conv_snap free failed: {t}", .{err});
+        const gdp_ssm_snap = try cuda.memory.alloc(gdp_ssm_bytes * max_batch);
+        errdefer cuda.memory.free(gdp_ssm_snap) catch |err| log.warn("nemochonk gdp_ssm_snap free failed: {t}", .{err});
         const mqa_k_cache = try cuda.memory.alloc(mqa_kv_bytes);
         errdefer cuda.memory.free(mqa_k_cache) catch |err| log.warn("nemochonk mqa_k free failed: {t}", .{err});
         const mqa_v_cache = try cuda.memory.alloc(mqa_kv_bytes);
         errdefer cuda.memory.free(mqa_v_cache) catch |err| log.warn("nemochonk mqa_v free failed: {t}", .{err});
+        const mtp_k_cache = try cuda.memory.alloc(mtp_kv_bytes);
+        errdefer cuda.memory.free(mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
+        const mtp_v_cache = try cuda.memory.alloc(mtp_kv_bytes);
+        errdefer cuda.memory.free(mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
 
-        // Plan contiguous scratch buffer
+        // Plan contiguous scratch buffer sized for `W <= 4` batched verify + MTP-3
         var off: usize = 0;
         const alloc_off = struct {
             fn f(cur: *usize, bytes: usize) usize {
@@ -230,40 +306,44 @@ pub const NemoChonkEngine = struct {
             }
         }.f;
 
-        const o_streams = alloc_off(&off, 3 * dim * 4);
-        const o_x_f32 = alloc_off(&off, dim * 4);
-        const o_x_q8 = alloc_off(&off, 12288);
-        const o_x_sc = alloc_off(&off, (12288 / 32) * 4);
-        const o_q_raw = alloc_off(&off, 4096 * 4);
-        const o_k_raw = alloc_off(&off, 9216 * 4);
-        const o_v_raw = alloc_off(&off, 4608 * 4);
-        const o_gate = alloc_off(&off, 1536 * 4);
-        const o_decay = alloc_off(&off, 24 * 4);
-        const o_beta = alloc_off(&off, 72 * 4);
-        const o_qkv_act = alloc_off(&off, 16896 * 4);
-        const o_attn_out = alloc_off(&off, 4096 * 4);
-        const o_mixer_out = alloc_off(&off, dim * 4);
-        const o_ffn_h1 = alloc_off(&off, 12288 * 4);
-        const o_shared_out = alloc_off(&off, dim * 4);
-        const o_router_logits = alloc_off(&off, 512 * 4);
-        const o_top_ids = alloc_off(&off, 10 * 4);
-        const o_top_weights = alloc_off(&off, 10 * 4);
-        const o_routed_in = alloc_off(&off, 768 * 4);
-        const o_routed_in_q8 = alloc_off(&off, 768);
-        const o_routed_in_sc = alloc_off(&off, 24 * 4);
-        const o_hot_slabs = alloc_off(&off, 10 * 4);
-        const o_hot_weights = alloc_off(&off, 10 * 4);
-        const o_hot_h1 = alloc_off(&off, 10 * 4096 * 4);
-        const o_hot_h1_q8 = alloc_off(&off, 10 * 4096);
-        const o_hot_h1_sc = alloc_off(&off, 10 * 128 * 4);
-        const o_gpu_acc = alloc_off(&off, 768 * 4);
-        const o_cpu_acc = alloc_off(&off, 768 * 4);
-        const o_routed_out = alloc_off(&off, dim * 4);
-        const o_logits = alloc_off(&off, vocab_size * 4);
-        const o_am_val = alloc_off(&off, 256 * 4);
-        const o_am_idx = alloc_off(&off, 256 * 4);
-        const o_best_id = alloc_off(&off, 4);
-        const o_best_val = alloc_off(&off, 4);
+        const o_streams = alloc_off(&off, max_batch * 3 * dim * 4);
+        const o_x_f32 = alloc_off(&off, max_batch * dim * 4);
+        const o_x_q8 = alloc_off(&off, max_batch * 12288);
+        const o_x_sc = alloc_off(&off, max_batch * (12288 / 32) * 4);
+        const o_q_raw = alloc_off(&off, max_batch * 4096 * 4);
+        const o_k_raw = alloc_off(&off, max_batch * 9216 * 4);
+        const o_v_raw = alloc_off(&off, max_batch * 4608 * 4);
+        const o_gate = alloc_off(&off, max_batch * 1536 * 4);
+        const o_decay = alloc_off(&off, max_batch * 24 * 4);
+        const o_beta = alloc_off(&off, max_batch * 72 * 4);
+        const o_qkv_act = alloc_off(&off, max_batch * 16896 * 4);
+        const o_attn_out = alloc_off(&off, max_batch * 4096 * 4);
+        const o_mixer_out = alloc_off(&off, max_batch * dim * 4);
+        const o_ffn_h1 = alloc_off(&off, max_batch * 12288 * 4);
+        const o_shared_out = alloc_off(&off, max_batch * dim * 4);
+        const o_router_logits = alloc_off(&off, max_batch * 512 * 4);
+        const o_top_ids = alloc_off(&off, max_batch * 10 * 4);
+        const o_top_weights = alloc_off(&off, max_batch * 10 * 4);
+        const o_routed_in = alloc_off(&off, max_batch * 768 * 4);
+        std.debug.assert(o_top_weights == o_top_ids + 256 and o_routed_in == o_top_ids + 512);
+        const o_routed_in_q8 = alloc_off(&off, max_batch * 768);
+        const o_routed_in_sc = alloc_off(&off, max_batch * 24 * 4);
+        const o_hot_meta = alloc_off(&off, @sizeOf(HotBatchMeta));
+        const o_hot_h1 = alloc_off(&off, 40 * 4096 * 4);
+        const o_hot_h1_q8 = alloc_off(&off, 40 * 4096);
+        const o_hot_h1_sc = alloc_off(&off, 40 * 128 * 4);
+        const o_gpu_acc = alloc_off(&off, max_batch * 768 * 4);
+        const o_cpu_acc = alloc_off(&off, max_batch * 768 * 4);
+        const o_routed_out = alloc_off(&off, max_batch * dim * 4);
+        const o_logits = alloc_off(&off, max_batch * vocab_size * 4);
+        const o_am_val = alloc_off(&off, max_batch * 256 * 4);
+        const o_am_idx = alloc_off(&off, max_batch * 256 * 4);
+        const o_best_id = alloc_off(&off, max_batch * 4);
+        const o_best_val = alloc_off(&off, max_batch * 4);
+        const o_target_h = alloc_off(&off, max_batch * dim * 4);
+        const o_mtp_emb = alloc_off(&off, max_batch * dim * 4);
+        const o_mtp_res = alloc_off(&off, max_batch * dim * 4);
+        const o_mtp_h_out = alloc_off(&off, max_batch * dim * 4);
 
         const scratch_buf = try cuda.memory.alloc(off);
         errdefer cuda.memory.free(scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
@@ -278,7 +358,7 @@ pub const NemoChonkEngine = struct {
             0;
         const want_bytes: u64 = @as(u64, cfg.hot_expert_budget_mib) * 1024 * 1024;
         const slab_bytes_budget = @min(want_bytes, max_avail);
-        const max_possible_slabs: u32 = num_moe_blocks * num_experts;
+        const max_possible_slabs: u32 = num_total_moe_slots * num_experts;
         const num_slabs: u32 = @intCast(@min(max_possible_slabs, slab_bytes_budget / slab_total_bytes));
 
         const slab_pool: DevicePtr = if (num_slabs > 0)
@@ -287,7 +367,7 @@ pub const NemoChonkEngine = struct {
             0;
         errdefer if (slab_pool != 0) cuda.memory.free(slab_pool) catch |err| log.warn("nemochonk slab_pool free failed: {t}", .{err});
 
-        const slab_map = try gpa.create([num_moe_blocks][num_experts]u16);
+        const slab_map = try gpa.create([num_total_moe_slots][num_experts]u16);
         errdefer gpa.destroy(slab_map);
         for (slab_map) |*row| @memset(row, cold_sentinel);
 
@@ -302,7 +382,7 @@ pub const NemoChonkEngine = struct {
         const promote_stage = try cuda.memory.allocHost(slab_total_bytes);
         errdefer cuda.memory.freeHost(promote_stage) catch |err| log.warn("nemochonk promote_stage free failed: {t}", .{err});
 
-        const host_xfer = try cuda.memory.allocHost(3 * dim * 4 + 8192);
+        const host_xfer = try cuda.memory.allocHost(512 * 1024);
         errdefer cuda.memory.freeHost(host_xfer) catch |err| log.warn("nemochonk host_xfer free failed: {t}", .{err});
 
         const cpu_pool = CpuMxfp4Pool.init(gpa, io, cfg.cpu_threads) catch return error.OutOfMemory;
@@ -319,8 +399,12 @@ pub const NemoChonkEngine = struct {
             .cpu_pool = cpu_pool,
             .gdp_conv_state = gdp_conv_state,
             .gdp_ssm_state = gdp_ssm_state,
+            .gdp_conv_snap = gdp_conv_snap,
+            .gdp_ssm_snap = gdp_ssm_snap,
             .mqa_k_cache = mqa_k_cache,
             .mqa_v_cache = mqa_v_cache,
+            .mtp_k_cache = mtp_k_cache,
+            .mtp_v_cache = mtp_v_cache,
             .scratch_buf = scratch_buf,
             .d_streams = scratch_buf + o_streams,
             .d_x_f32 = scratch_buf + o_x_f32,
@@ -343,8 +427,12 @@ pub const NemoChonkEngine = struct {
             .d_routed_in = scratch_buf + o_routed_in,
             .d_routed_in_q8 = scratch_buf + o_routed_in_q8,
             .d_routed_in_sc = scratch_buf + o_routed_in_sc,
-            .d_hot_slabs = scratch_buf + o_hot_slabs,
-            .d_hot_weights = scratch_buf + o_hot_weights,
+            .d_hot_meta = scratch_buf + o_hot_meta,
+            .d_hot_slabs = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_slabs"),
+            .d_hot_counts = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_counts"),
+            .d_hot_toks = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_toks"),
+            .d_hot_out_slots = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_out_slots"),
+            .d_hot_weights = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_weights"),
             .d_hot_h1 = scratch_buf + o_hot_h1,
             .d_hot_h1_q8 = scratch_buf + o_hot_h1_q8,
             .d_hot_h1_sc = scratch_buf + o_hot_h1_sc,
@@ -356,6 +444,10 @@ pub const NemoChonkEngine = struct {
             .d_am_idx = scratch_buf + o_am_idx,
             .d_best_id = scratch_buf + o_best_id,
             .d_best_val = scratch_buf + o_best_val,
+            .d_target_h = scratch_buf + o_target_h,
+            .d_mtp_emb = scratch_buf + o_mtp_emb,
+            .d_mtp_res = scratch_buf + o_mtp_res,
+            .d_mtp_h_out = scratch_buf + o_mtp_h_out,
             .slab_pool = slab_pool,
             .num_slabs = num_slabs,
             .slab_map = slab_map,
@@ -392,8 +484,12 @@ pub const NemoChonkEngine = struct {
         self.gpa.destroy(self.slab_map);
         if (self.slab_pool != 0) cuda.memory.free(self.slab_pool) catch |err| log.warn("nemochonk slab_pool free failed: {t}", .{err});
         cuda.memory.free(self.scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
+        cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
+        cuda.memory.free(self.mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
         cuda.memory.free(self.mqa_v_cache) catch |err| log.warn("nemochonk mqa_v free failed: {t}", .{err});
         cuda.memory.free(self.mqa_k_cache) catch |err| log.warn("nemochonk mqa_k free failed: {t}", .{err});
+        cuda.memory.free(self.gdp_ssm_snap) catch |err| log.warn("nemochonk gdp_ssm_snap free failed: {t}", .{err});
+        cuda.memory.free(self.gdp_conv_snap) catch |err| log.warn("nemochonk gdp_conv_snap free failed: {t}", .{err});
         cuda.memory.free(self.gdp_ssm_state) catch |err| log.warn("nemochonk gdp_ssm free failed: {t}", .{err});
         cuda.memory.free(self.gdp_conv_state) catch |err| log.warn("nemochonk gdp_conv free failed: {t}", .{err});
         self.stream.destroy() catch |err| log.warn("nemochonk stream destroy failed: {t}", .{err});
@@ -417,7 +513,32 @@ pub const NemoChonkEngine = struct {
         }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode });
     }
 
-    fn launchQuantQ8(self: *NemoChonkEngine, src: DevicePtr, out_q8: DevicePtr, out_sc: DevicePtr, n_elems: u32) cuda.Error!void {
+    /// Launches batched `Q8_0` GEMV (`W in 1..4`) reading weights ONCE via `LDG.E.128`.
+    pub fn launchGemvQ8Batch(self: *NemoChonkEngine, w: DevicePtr, x_q8: DevicePtr, x_sc: DevicePtr, out: DevicePtr, n_rows: u32, k_cols: u32, n_tok: u32, act_mode: u32) cuda.Error!void {
+        const grid_x = (n_rows + 3) / 4;
+        if (n_tok == 1) {
+            try cuda.launch(self.k.gemv_q8, .{
+                .grid = .{ .x = grid_x },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode });
+        } else if (n_tok == 4) {
+            try cuda.launch(self.k.gemv_q8_batch4, .{
+                .grid = .{ .x = grid_x },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode });
+        } else {
+            try cuda.launch(self.k.gemv_q8_batch, .{
+                .grid = .{ .x = grid_x },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, n_tok, act_mode });
+        }
+    }
+
+    /// Quantizes `n_elems` FP32 values into `(out_q8, out_sc)` (`n_elems` multiple of 32).
+    pub fn launchQuantQ8(self: *NemoChonkEngine, src: DevicePtr, out_q8: DevicePtr, out_sc: DevicePtr, n_elems: u32) cuda.Error!void {
         const grid_x = (n_elems + 255) / 256;
         try cuda.launch(self.k.quantize_q8, .{
             .grid = .{ .x = grid_x },
@@ -427,7 +548,7 @@ pub const NemoChonkEngine = struct {
     }
 
     /// Promotes one cold expert `(moe_slot, expert_id)` from `mmap` into a GPU VRAM slab.
-    fn promoteExpert(self: *NemoChonkEngine, moe_slot: u8, expert_id: u16) cuda.Error!bool {
+    pub fn promoteExpert(self: *NemoChonkEngine, moe_slot: u8, expert_id: u16) cuda.Error!bool {
         if (self.num_slabs == 0) return false;
         if (self.slab_map[moe_slot][expert_id] != cold_sentinel) return false;
 
@@ -512,17 +633,13 @@ pub const NemoChonkEngine = struct {
                 }, .{ self.d_router_logits, bw.moe_ffn.router_biases, self.d_top_ids, self.d_top_weights, routed_scale });
                 try self.launchGemvQ8(bw.moe_ffn.down_proj, self.d_x_q8, self.d_x_sc, self.d_routed_in, 768, dim, 0);
                 try self.launchQuantQ8(self.d_routed_in, self.d_routed_in_q8, self.d_routed_in_sc, 768);
-                // Single contiguous pinned DtoH transfer of (top_ids[10], top_weights[10], routed_in[768])!
-                const xfer_u32: [*]u32 = @ptrCast(@alignCast(self.host_xfer.ptr));
-                const xfer_f32: [*]f32 = @ptrCast(@alignCast(self.host_xfer.ptr));
-                try cuda.memory.copyDtoHAsync(self.host_xfer[0..40], self.d_top_ids, self.stream);
-                try cuda.memory.copyDtoHAsync(self.host_xfer[40..80], self.d_top_weights, self.stream);
-                try cuda.memory.copyDtoHAsync(self.host_xfer[80 .. 80 + 768 * 4], self.d_routed_in, self.stream);
+                // Single contiguous pinned DtoH transfer of (top_ids @ +0, top_weights @ +256, routed_in @ +512)!
+                try cuda.memory.copyDtoHAsync(self.host_xfer[0 .. 512 + 768 * 4], self.d_top_ids, self.stream);
                 try self.stream.synchronize();
 
-                const top_ids: *const [10]u32 = @ptrCast(xfer_u32);
-                const top_weights: *const [10]f32 = @ptrCast(xfer_f32 + 10);
-                const routed_in: *const [768]f32 = @ptrCast(xfer_f32 + 20);
+                const top_ids: *const [10]u32 = @ptrCast(@alignCast(self.host_xfer[0..40].ptr));
+                const top_weights: *const [10]f32 = @ptrCast(@alignCast(self.host_xfer[256..296].ptr));
+                const routed_in: *const [768]f32 = @ptrCast(@alignCast(self.host_xfer[512 .. 512 + 768 * 4].ptr));
 
                 if (capture) |cap| {
                     cap.router_ids[sp.moe_slot] = top_ids.*;
@@ -591,13 +708,17 @@ pub const NemoChonkEngine = struct {
                     .stream = self.stream,
                 }, .{ self.d_q_raw, self.d_k_raw, self.d_v_raw, conv_ptr, bw.gdp.conv_w, self.d_qkv_act });
 
-                try cuda.launch(self.k.gdp_delta_norm, .{
-                    .grid = .{ .x = 24 },
+                try cuda.launch(self.k.gdp_delta_fast, .{
+                    .grid = .{ .x = 24, .y = 4 },
                     .block = .{ .x = 128 },
                     .stream = self.stream,
-                }, .{ self.d_qkv_act, self.d_gate, self.d_decay, self.d_beta, bw.gdp.a_log, bw.gdp.dt_bias, bw.gdp.o_norm, ssm_ptr, self.d_attn_out, eps });
+                }, .{ self.d_qkv_act, self.d_decay, self.d_beta, bw.gdp.a_log, bw.gdp.dt_bias, ssm_ptr, ssm_ptr, self.d_attn_out, @as(u32, 1), @as(u32, 0) });
 
-                try self.launchQuantQ8(self.d_attn_out, self.d_x_q8, self.d_x_sc, 1536);
+                try cuda.launch(self.k.gdp_o_norm_q8, .{
+                    .grid = .{ .x = 24, .y = 1 },
+                    .block = .{ .x = 64 },
+                    .stream = self.stream,
+                }, .{ self.d_attn_out, self.d_gate, bw.gdp.o_norm, self.d_x_q8, self.d_x_sc, eps });
                 try self.launchGemvQ8(bw.gdp.wo, self.d_x_q8, self.d_x_sc, self.d_mixer_out, dim, 1536, 0);
             } else {
                 try self.launchGemvQ8(bw.mqa.wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, 4096, dim, 0);

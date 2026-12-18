@@ -53,19 +53,30 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `denoise` in `0.05..1.0`, and single-window multi-seed macro-batching
      `seeds`/`n` in `1..8`), and `GET /v1/capabilities`.
 3. **NemoChonk-Nano-95B-A7B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, Mistral
-   Large 5 / ML5, `src/nemochonk/`, `#116`)**: 40-block hybrid architecture
+   Large 5 / ML5, `src/nemochonk/`, `#116`, `#121`)**: 40-block hybrid architecture
    (32 GDP `H=3` Householder linear attention + 8 NoPE Sparse MQA + 4 Dense FFN
    + 28 Shortcut Latent MoE with 512 native OCP `MXFP4` experts top-10, 3-stream
-   Wide Residual, `clamped_relu2(16.0)`, Tekken v15 `262k` tokenizer). Loads in
-   `6.08 s` (`4` `mmap`'d safetensors shards, `0` pinned RAM for `44.6 GiB` cold
-   experts, online `BF16 -> Q8_0` dense upload `~4.2 GiB` + `4,235` hot VRAM
-   slabs = `19,281 MiB` peak VRAM) with overlapped Shortcut-MoE GPU + 7-worker
-   CPU AVX2 cold-expert execution: **`73.0–73.7 tok/s`** (`13.6–13.7 ms/tok`,
-   `83.9 %` hot-cache hit rate, `cpu_wait 4.4–4.6 ms/tok`, `1950–1980 MHz`,
-   `42–45 °C`, `0` register spills in SASS, `34` `LDG.E.128`), verified against
-   official PyTorch BF16+MXFP4 reference (`block_0..39 cos 0.99997..0.99952`,
-   `final_norm cos 0.99969`, logits **`KL = 0.001668`**, exact `6/6` prefill &
-   `16/16` greedy match).
+   Wide Residual, `clamped_relu2(16.0)`, Tekken v15 `262k` tokenizer, plus
+   native single-layer `mtp_layers.0` MTP-3 drafter + `432 MiB` `Q4_0` draft LM
+   head). Loads in `7.6 s` (`4` `mmap`'d safetensors shards, `0` pinned RAM for
+   `44.6 GiB` cold experts, online `BF16 -> Q8_0` dense upload + `4,235` shared
+   hot VRAM slabs + `121 MiB` GDP rollback snapshots = `19,923 MiB` peak VRAM)
+   with zero-`barSync` register-resident `gdpDeltaFastKernel`, deduplicated
+   Hot GPU + 8-worker AVX2 (`2-op` `w2` + `i32`-exact `w1`, lock-free wake)
+   overlapped MoE:
+   - **Raw single-token decode (`W=1`)**: **`82.9–83.6 tok/s`** (`11.96–12.06 ms/tok`,
+     `84.0 %` hot hit, `cpu_wait 4.1–4.2 ms/tok`, `1965 MHz`, `53.6 °C`).
+   - **Lossless Native MTP (`src/nemochonk/mtp.zig`)**: **`120.5–123.6 tok/s`**
+     (`8.09–8.30 ms/tok`, **`1.45–1.48x`** vs raw) on `MTP-2` (`W=3`, `avg_acc 2.22`,
+     `verify 16.0–16.5 ms + draft 1.93 ms`, `92.9 %` hot hit) and **`107.7 tok/s`**
+     on `MTP-3` (`W=4`, `avg_acc 2.29`, `verify 18.44 ms + draft 2.78 ms`) on prose
+     (**`80/80`** bit-exact lossless parity vs `W=1`); **`103.2–104.0 tok/s`**
+     (`MTP-2`) / **`96.5 tok/s`** (`MTP-3`, `avg_acc 2.56`) on Zig code
+     (**`128/128`** bit-exact cross-depth parity, `82.2 %` hot hit).
+   - **Correctness & SASS**: `0` register spills across the entire cubin (`62`
+     `LDG.E.128`, `192` `IDP.4A`); verified against official PyTorch BF16+MXFP4
+     reference (`block_0..39 cos 0.99997..0.99957`, `final_norm cos 0.99968`,
+     logits **`KL = 0.001077`**, exact `6/6` prefill & `16/16` greedy match).
 4. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).

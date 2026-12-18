@@ -26,8 +26,12 @@ pub const num_blocks: usize = 40;
 pub const num_gdp_blocks: usize = 32;
 /// Number of NoPE Sparse MQA blocks.
 pub const num_mqa_blocks: usize = 8;
-/// Number of Shortcut Latent MoE blocks.
+/// Number of Shortcut Latent MoE blocks in the backbone (`28`).
 pub const num_moe_blocks: usize = 28;
+/// Total MoE expert banks (`28` backbone + `1` native MTP-3 layer = `29`).
+pub const num_total_moe_slots: usize = num_moe_blocks + 1;
+/// MoE slot index assigned to `mtp_layers.0.experts.*`.
+pub const mtp_moe_slot: u8 = num_moe_blocks;
 /// Routed MXFP4 experts per MoE block.
 pub const num_experts: usize = 512;
 /// Model hidden dimension (`dim`).
@@ -123,6 +127,28 @@ pub const MoeFfnWeights = struct {
     shared_w2: DevicePtr = 0, // Q8 [3072, 4096]
 };
 
+/// Device pointers for the native 1-layer MTP-3 drafter (`mtp_*`).
+pub const MtpWeights = struct {
+    norm_e: DevicePtr = 0, // F32 [3072]
+    norm_h: DevicePtr = 0, // F32 [3072]
+    linear: DevicePtr = 0, // Q8 [3072, 6144]
+    attn_norm: DevicePtr = 0, // F32 [3072]
+    wq: DevicePtr = 0, // Q8 [4096, 3072]
+    wk: DevicePtr = 0, // Q8 [256, 3072]
+    wv: DevicePtr = 0, // Q8 [256, 3072]
+    wo: DevicePtr = 0, // Q8 [3072, 4096]
+    ffn_norm: DevicePtr = 0, // F32 [3072]
+    shortcut_norm: DevicePtr = 0, // F32 [3072]
+    gate: DevicePtr = 0, // Q8 [512, 3072]
+    router_biases: DevicePtr = 0, // F32 [512]
+    down_proj: DevicePtr = 0, // Q8 [768, 3072]
+    latent_norm: DevicePtr = 0, // F32 [768]
+    up_proj: DevicePtr = 0, // Q8 [3072, 768]
+    shared_w1: DevicePtr = 0, // Q8 [4096, 3072]
+    shared_w2: DevicePtr = 0, // Q8 [3072, 4096]
+    final_norm: DevicePtr = 0, // F32 [3072]
+};
+
 /// Device pointers for one complete decoder block.
 pub const BlockWeights = struct {
     spec: BlockSpec,
@@ -215,6 +241,10 @@ fn q8Bytes(rows: usize, cols: usize) usize {
     return align256(rows * (cols + (cols / 32) * 2));
 }
 
+fn q4Bytes(rows: usize, cols: usize) usize {
+    return align256(rows * (cols / 2 + (cols / 32) * 2));
+}
+
 fn f32Bytes(n: usize) usize {
     return align256(n * 4);
 }
@@ -237,10 +267,11 @@ pub const Checkpoint = struct {
 
     /// Raw BF16 `tok_embeddings.weight [262144, 3072]` in CPU `mmap` (`0 MiB` VRAM).
     tok_embeddings_bf16: []const u8,
-    /// Direct `mmap` pointers for all `28 * 512 = 14,336` routed MXFP4 experts.
-    experts: *[num_moe_blocks][num_experts]ExpertMmapPtrs,
+    /// Direct `mmap` pointers for all `(28 + 1) * 512 = 14,848` routed MXFP4 experts
+    /// (slots `0..27` = backbone MoE, slot `28` = `mtp_layers.0`).
+    experts: *[num_total_moe_slots][num_experts]ExpertMmapPtrs,
 
-    /// Single contiguous GPU allocation holding all `Q8_0` dense weights + `output.weight`.
+    /// Single contiguous GPU allocation holding all `Q8_0` dense weights + `output.weight` + MTP dense.
     gpu_q8_buf: DevicePtr,
     gpu_q8_bytes: usize,
     /// Single contiguous GPU allocation holding all small FP32 norms/logits/conv/biases.
@@ -248,9 +279,12 @@ pub const Checkpoint = struct {
     gpu_f32_bytes: usize,
 
     blocks: [num_blocks]BlockWeights,
+    mtp: MtpWeights,
     wide_readout_logit: DevicePtr,
     final_norm: DevicePtr,
     lm_head: DevicePtr,
+    /// Compact `Q4_0` copy (`432 MiB`) of `output.weight` for 2x faster lossless MTP drafting.
+    lm_head_q4: DevicePtr,
 
     /// Opens the 4-shard checkpoint directory, `mmap`s shards, and uploads dense weights to GPU.
     pub fn load(gpa: Allocator, io: std.Io, model_dir: []const u8, vram_ceiling_bytes: u64) Error!Checkpoint {
@@ -341,8 +375,8 @@ pub const Checkpoint = struct {
 
         const tok_emb = try getSlice(shards, &tensor_to_shard, "tok_embeddings.weight");
 
-        // 3. Index all 28 * 512 routed MXFP4 expert pointers directly in mmap!
-        const experts = try gpa.create([num_moe_blocks][num_experts]ExpertMmapPtrs);
+        // 3. Index all (28 backbone + 1 MTP) * 512 routed MXFP4 expert pointers directly in mmap!
+        const experts = try gpa.create([num_total_moe_slots][num_experts]ExpertMmapPtrs);
         errdefer gpa.destroy(experts);
 
         var name_buf: [160]u8 = undefined;
@@ -360,6 +394,18 @@ pub const Checkpoint = struct {
                     .w2_s = w2s.ptr,
                 };
             }
+        }
+        for (0..num_experts) |e| {
+            const w1q = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight", .{e}));
+            const w1s = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight_scale", .{e}));
+            const w2q = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight", .{e}));
+            const w2s = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight_scale", .{e}));
+            experts[mtp_moe_slot][e] = .{
+                .w1_q = w1q.ptr,
+                .w1_s = w1s.ptr,
+                .w2_q = w2q.ptr,
+                .w2_s = w2s.ptr,
+            };
         }
 
         // 4. Plan exact Q8_0 and F32 GPU buffer sizes (256-byte aligned sub-allocations)
@@ -465,6 +511,48 @@ pub const Checkpoint = struct {
         f32_off += f32Bytes(dim);
         const lm_head_off = q8_off;
         q8_off += q8Bytes(vocab_size, dim);
+        const lm_head_q4_off = q8_off;
+        q8_off += q4Bytes(vocab_size, dim);
+
+        // Native MTP-3 single layer (~85 MiB Q8_0 + ~0.1 MiB F32)
+        var mtp = MtpWeights{};
+        mtp.norm_e = f32_off;
+        f32_off += f32Bytes(dim);
+        mtp.norm_h = f32_off;
+        f32_off += f32Bytes(dim);
+        mtp.attn_norm = f32_off;
+        f32_off += f32Bytes(dim);
+        mtp.ffn_norm = f32_off;
+        f32_off += f32Bytes(dim);
+        mtp.shortcut_norm = f32_off;
+        f32_off += f32Bytes(dim);
+        mtp.router_biases = f32_off;
+        f32_off += f32Bytes(512);
+        mtp.latent_norm = f32_off;
+        f32_off += f32Bytes(768);
+        mtp.final_norm = f32_off;
+        f32_off += f32Bytes(dim);
+
+        mtp.linear = q8_off;
+        q8_off += q8Bytes(dim, dim * 2);
+        mtp.wq = q8_off;
+        q8_off += q8Bytes(4096, dim);
+        mtp.wk = q8_off;
+        q8_off += q8Bytes(256, dim);
+        mtp.wv = q8_off;
+        q8_off += q8Bytes(256, dim);
+        mtp.wo = q8_off;
+        q8_off += q8Bytes(dim, 4096);
+        mtp.gate = q8_off;
+        q8_off += q8Bytes(512, dim);
+        mtp.down_proj = q8_off;
+        q8_off += q8Bytes(768, dim);
+        mtp.up_proj = q8_off;
+        q8_off += q8Bytes(dim, 768);
+        mtp.shared_w1 = q8_off;
+        q8_off += q8Bytes(4096, dim);
+        mtp.shared_w2 = q8_off;
+        q8_off += q8Bytes(dim, 4096);
 
         // 5. VRAM safety check BEFORE allocation!
         const mem_info = try cuda.memInfo();
@@ -526,6 +614,26 @@ pub const Checkpoint = struct {
         const wide_readout_logit = gpu_f32_buf + wide_readout_off;
         const final_norm = gpu_f32_buf + final_norm_off;
         const lm_head = gpu_q8_buf + lm_head_off;
+        const lm_head_q4 = gpu_q8_buf + lm_head_q4_off;
+
+        mtp.norm_e += gpu_f32_buf;
+        mtp.norm_h += gpu_f32_buf;
+        mtp.attn_norm += gpu_f32_buf;
+        mtp.ffn_norm += gpu_f32_buf;
+        mtp.shortcut_norm += gpu_f32_buf;
+        mtp.router_biases += gpu_f32_buf;
+        mtp.latent_norm += gpu_f32_buf;
+        mtp.final_norm += gpu_f32_buf;
+        mtp.linear += gpu_q8_buf;
+        mtp.wq += gpu_q8_buf;
+        mtp.wk += gpu_q8_buf;
+        mtp.wv += gpu_q8_buf;
+        mtp.wo += gpu_q8_buf;
+        mtp.gate += gpu_q8_buf;
+        mtp.down_proj += gpu_q8_buf;
+        mtp.up_proj += gpu_q8_buf;
+        mtp.shared_w1 += gpu_q8_buf;
+        mtp.shared_w2 += gpu_q8_buf;
 
         // 6. Stream BF16 -> Q8_0 and BF16/F32 -> F32 uploads using a single reusable staging buffer!
         const staging = try gpa.alloc(u8, 64 * 1024 * 1024);
@@ -573,6 +681,55 @@ pub const Checkpoint = struct {
                         );
                     }
                     try cuda.memory.copyHtoD(dst + r * row_q8_bytes, self.stg[0 .. take * row_q8_bytes]);
+                    r += take;
+                }
+            }
+
+            /// Quantizes BF16 `[rows, cols]` into compact symmetric `Q4_0` (`cols/2 + (cols/32)*2`
+            /// bytes/row, split-8 lo/hi nibbles shifted `+8` in `1..15` + F16 block scales).
+            fn uploadQ4(self: *@This(), dst: DevicePtr, name: []const u8, rows: usize, cols: usize) Error!void {
+                const raw = try getSlice(self.shs, self.map, name);
+                const n_blocks = cols / 32;
+                const row_q_bytes = cols / 2;
+                const row_q4_bytes = row_q_bytes + n_blocks * 2;
+                const row_bf16_bytes = cols * 2;
+                const chunk_rows = @max(@as(usize, 1), self.stg.len / row_q4_bytes);
+                var r: usize = 0;
+                while (r < rows) {
+                    const take = @min(chunk_rows, rows - r);
+                    for (0..take) |i| {
+                        const src_row = raw[(r + i) * row_bf16_bytes ..][0..row_bf16_bytes];
+                        const dst_row = self.stg[i * row_q4_bytes ..][0..row_q4_bytes];
+                        const dst_q = dst_row[0..row_q_bytes];
+                        const dst_s = dst_row[row_q_bytes..][0 .. n_blocks * 2];
+                        for (0..n_blocks) |b| {
+                            var vals: [32]f32 = undefined;
+                            var amax: f32 = 0.0;
+                            inline for (0..32) |j| {
+                                const elem = b * 32 + j;
+                                const hi: u32 = std.mem.readInt(u16, src_row[elem * 2 ..][0..2], .little);
+                                const v: f32 = @bitCast(hi << 16);
+                                vals[j] = v;
+                                const av = @abs(v);
+                                if (av > amax) amax = av;
+                            }
+                            const sc: f32 = amax * (1.0 / 7.0);
+                            const inv: f32 = if (sc > 0.0) 1.0 / sc else 0.0;
+                            const sc_f16: u16 = @bitCast(@as(f16, @floatCast(sc)));
+                            std.mem.writeInt(u16, dst_s[b * 2 ..][0..2], sc_f16, .little);
+                            inline for (0..4) |k| {
+                                const base = k * 8;
+                                inline for (0..4) |j| {
+                                    const q_lo: i32 = @intFromFloat(std.math.clamp(@round(vals[base + j] * inv), -7.0, 7.0));
+                                    const q_hi: i32 = @intFromFloat(std.math.clamp(@round(vals[base + 4 + j] * inv), -7.0, 7.0));
+                                    const u_lo: u8 = @intCast(q_lo + 8);
+                                    const u_hi: u8 = @intCast(q_hi + 8);
+                                    dst_q[b * 16 + k * 4 + j] = u_lo | (u_hi << 4);
+                                }
+                            }
+                        }
+                    }
+                    try cuda.memory.copyHtoD(dst + r * row_q4_bytes, self.stg[0 .. take * row_q4_bytes]);
                     r += take;
                 }
             }
@@ -639,6 +796,28 @@ pub const Checkpoint = struct {
         try up.uploadF32(wide_readout_logit, "wide_residual_readout.read_logit");
         try up.uploadF32(final_norm, "norm.weight");
         try up.uploadQ8(lm_head, "output.weight", vocab_size, dim);
+        try up.uploadQ4(lm_head_q4, "output.weight", vocab_size, dim);
+
+        // Upload MTP-3 dense weights
+        try up.uploadF32(mtp.norm_e, "mtp_norm_e.weight");
+        try up.uploadF32(mtp.norm_h, "mtp_norm_h.weight");
+        try up.uploadF32(mtp.attn_norm, "mtp_layers.0.attention_norm.weight");
+        try up.uploadF32(mtp.ffn_norm, "mtp_layers.0.ffn_norm.weight");
+        try up.uploadF32(mtp.shortcut_norm, "mtp_layers.0.shortcut_moe_pre_norm.weight");
+        try up.uploadF32(mtp.router_biases, "mtp_layers.0.router_biases");
+        try up.uploadF32(mtp.latent_norm, "mtp_layers.0.routed_expert_norm.weight");
+        try up.uploadF32(mtp.final_norm, "mtp_norm.weight");
+
+        try up.uploadQ8(mtp.linear, "mtp_linear.weight", dim, dim * 2);
+        try up.uploadQ8(mtp.wq, "mtp_layers.0.attention.wq.weight", 4096, dim);
+        try up.uploadQ8(mtp.wk, "mtp_layers.0.attention.wk.weight", 256, dim);
+        try up.uploadQ8(mtp.wv, "mtp_layers.0.attention.wv.weight", 256, dim);
+        try up.uploadQ8(mtp.wo, "mtp_layers.0.attention.wo.weight", dim, 4096);
+        try up.uploadQ8(mtp.gate, "mtp_layers.0.gate.weight", 512, dim);
+        try up.uploadQ8(mtp.down_proj, "mtp_layers.0.routed_expert_down_proj.weight", 768, dim);
+        try up.uploadQ8(mtp.up_proj, "mtp_layers.0.routed_expert_up_proj.weight", dim, 768);
+        try up.uploadQ8(mtp.shared_w1, "mtp_layers.0.shared_experts.w1.weight", 4096, dim);
+        try up.uploadQ8(mtp.shared_w2, "mtp_layers.0.shared_experts.w2.weight", dim, 4096);
 
         return .{
             .gpa = gpa,
@@ -652,9 +831,11 @@ pub const Checkpoint = struct {
             .gpu_f32_buf = gpu_f32_buf,
             .gpu_f32_bytes = f32_off,
             .blocks = blocks,
+            .mtp = mtp,
             .wide_readout_logit = wide_readout_logit,
             .final_norm = final_norm,
             .lm_head = lm_head,
+            .lm_head_q4 = lm_head_q4,
         };
     }
 

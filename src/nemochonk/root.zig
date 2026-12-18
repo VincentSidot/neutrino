@@ -7,6 +7,8 @@ pub const loader = @import("loader.zig");
 pub const cpu_mxfp4_pool = @import("cpu_mxfp4_pool.zig");
 /// Hybrid GPU/CPU inference engine with dynamic VRAM hot-expert slab cache.
 pub const engine = @import("engine.zig");
+/// Multi-token verify (`W <= 4`) + native sequential MTP-3 speculative decoder.
+pub const mtp = @import("mtp.zig");
 
 /// Main NemoChonk-Nano-95B-A7B inference engine.
 pub const NemoChonkEngine = engine.NemoChonkEngine;

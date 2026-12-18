@@ -265,4 +265,173 @@ test "NemoChonk-Nano-95B-A7B reference parity and decode benchmark on RTX 3090" 
         },
     );
     try out.flush();
+
+    // 5. Native MTP-3 Lossless Bit-Exact Parity + RTX 3090 Speed Benchmark (`#121`)
+    // Warm up MTP experts once on the same prompt, then time lossless MTP-3 decode!
+    try eng.resetState();
+    eng.cfg.enable_promotion = true;
+    {
+        var warm_ids: std.ArrayList(u32) = .empty;
+        defer warm_ids.deinit(gpa);
+        const first_warm = try nemochonk.mtp.prefillForMtp(&eng, gpa, prompt_ids);
+        _ = try nemochonk.mtp.decodeMtpLoop(&eng, gpa, @intCast(prompt_ids.len - 1), first_warm, 32, 3, tok.eos_id, &warm_ids);
+    }
+
+    // Now run timed lossless MTP-3 on the exact 80-token prompt and verify bit-exact match vs `gen_ids`!
+    try eng.resetState();
+    eng.cfg.enable_promotion = false;
+    var mtp_ids: std.ArrayList(u32) = .empty;
+    defer mtp_ids.deinit(gpa);
+    const first_mtp = try nemochonk.mtp.prefillForMtp(&eng, gpa, prompt_ids);
+    const t_m0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const mstats = try nemochonk.mtp.decodeMtpLoop(&eng, gpa, @intCast(prompt_ids.len - 1), first_mtp, @intCast(gen_ids.items.len), 3, tok.eos_id, &mtp_ids);
+    const t_m1 = std.Io.Clock.awake.now(io).nanoseconds;
+
+    const mtp_sec = @as(f64, @floatFromInt(t_m1 - t_m0)) / 1e9;
+    const mtp_tok_s = @as(f64, @floatFromInt(mstats.tokens_emitted)) / mtp_sec;
+    const avg_acc = if (mstats.verify_rounds > 0)
+        @as(f64, @floatFromInt(mstats.tokens_emitted)) / @as(f64, @floatFromInt(mstats.verify_rounds))
+    else
+        0.0;
+    const accept_rate = if (mstats.drafts_proposed > 0)
+        @as(f64, @floatFromInt(mstats.drafts_accepted)) * 100.0 / @as(f64, @floatFromInt(mstats.drafts_proposed))
+    else
+        0.0;
+    const avg_verify_ms = if (mstats.verify_rounds > 0)
+        @as(f64, @floatFromInt(mstats.verify_ns)) / 1e6 / @as(f64, @floatFromInt(mstats.verify_rounds))
+    else
+        0.0;
+    const avg_draft_ms = if (mstats.verify_rounds > 0)
+        @as(f64, @floatFromInt(mstats.draft_ns)) / 1e6 / @as(f64, @floatFromInt(mstats.verify_rounds))
+    else
+        0.0;
+    const mtp_hit_pct = if (mstats.hot_experts + mstats.cold_experts > 0)
+        @as(f64, @floatFromInt(mstats.hot_experts)) * 100.0 / @as(f64, @floatFromInt(mstats.hot_experts + mstats.cold_experts))
+    else
+        0.0;
+
+    var exact_match: usize = 0;
+    const cmp_n = @min(gen_ids.items.len, mtp_ids.items.len);
+    for (0..cmp_n) |i| {
+        if (gen_ids.items[i] == mtp_ids.items[i]) exact_match += 1;
+    }
+    try out.print(
+        "[MTP-3 PROSE ({d} tok)]: {d:.2} tok/s ({d:.2} ms/tok, {d:.2}x vs raw) | " ++
+            "parity={d}/{d} | avg_acc={d:.2} tok/round (draft_acc={d:.1}%) | " ++
+            "verify={d:.2} ms + draft={d:.2} ms | cpu_wait={d:.2} ms/round | hot_hit={d:.1}%\n",
+        .{
+            mstats.tokens_emitted,
+            mtp_tok_s,
+            mtp_sec * 1000.0 / @as(f64, @floatFromInt(mstats.tokens_emitted)),
+            if (tok_s > 0) mtp_tok_s / tok_s else 0.0,
+            exact_match,
+            cmp_n,
+            avg_acc,
+            accept_rate,
+            avg_verify_ms,
+            avg_draft_ms,
+            if (mstats.verify_rounds > 0) @as(f64, @floatFromInt(mstats.cpu_wait_us)) / 1000.0 / @as(f64, @floatFromInt(mstats.verify_rounds)) else 0.0,
+            mtp_hit_pct,
+        },
+    );
+    try out.flush();
+    try std.testing.expectEqualSlices(u32, gen_ids.items, mtp_ids.items);
+
+    // 5b. Also compare depth=2 (`W=3`) on the same 80-token prose!
+    try eng.resetState();
+    eng.cfg.enable_promotion = false;
+    var mtp2_ids: std.ArrayList(u32) = .empty;
+    defer mtp2_ids.deinit(gpa);
+    const first_mtp2 = try nemochonk.mtp.prefillForMtp(&eng, gpa, prompt_ids);
+    const t_m20 = std.Io.Clock.awake.now(io).nanoseconds;
+    const m2stats = try nemochonk.mtp.decodeMtpLoop(&eng, gpa, @intCast(prompt_ids.len - 1), first_mtp2, @intCast(gen_ids.items.len), 2, tok.eos_id, &mtp2_ids);
+    const t_m21 = std.Io.Clock.awake.now(io).nanoseconds;
+    const m2_sec = @as(f64, @floatFromInt(t_m21 - t_m20)) / 1e9;
+    try out.print(
+        "[MTP-2 PROSE ({d} tok)]: {d:.2} tok/s ({d:.2} ms/tok, {d:.2}x vs raw) | " ++
+            "avg_acc={d:.2} tok/round | verify={d:.2} ms + draft={d:.2} ms | cpu_wait={d:.2} ms/round\n",
+        .{
+            m2stats.tokens_emitted,
+            @as(f64, @floatFromInt(m2stats.tokens_emitted)) / m2_sec,
+            m2_sec * 1000.0 / @as(f64, @floatFromInt(m2stats.tokens_emitted)),
+            if (tok_s > 0) (@as(f64, @floatFromInt(m2stats.tokens_emitted)) / m2_sec) / tok_s else 0.0,
+            @as(f64, @floatFromInt(m2stats.tokens_emitted)) / @as(f64, @floatFromInt(m2stats.verify_rounds)),
+            @as(f64, @floatFromInt(m2stats.verify_ns)) / 1e6 / @as(f64, @floatFromInt(m2stats.verify_rounds)),
+            @as(f64, @floatFromInt(m2stats.draft_ns)) / 1e6 / @as(f64, @floatFromInt(m2stats.verify_rounds)),
+            @as(f64, @floatFromInt(m2stats.cpu_wait_us)) / 1000.0 / @as(f64, @floatFromInt(m2stats.verify_rounds)),
+        },
+    );
+    try out.flush();
+    try std.testing.expectEqualSlices(u32, gen_ids.items, mtp2_ids.items);
+
+    // 6. Code generation MTP-3 benchmark (128 tokens)
+    const code_prompt = try tok.encodeChat(gpa, "Write a clean Zig function implementing binary search on a sorted slice of u32.");
+    defer gpa.free(code_prompt);
+    // Warm up on 1 pass (populates hot experts for code), then benchmark!
+    try eng.resetState();
+    eng.cfg.enable_promotion = true;
+    {
+        var cw: std.ArrayList(u32) = .empty;
+        defer cw.deinit(gpa);
+        const f0 = try nemochonk.mtp.prefillForMtp(&eng, gpa, code_prompt);
+        _ = try nemochonk.mtp.decodeMtpLoop(&eng, gpa, @intCast(code_prompt.len - 1), f0, 128, 3, tok.eos_id, &cw);
+    }
+    try eng.resetState();
+    eng.cfg.enable_promotion = false;
+    var code_ids: std.ArrayList(u32) = .empty;
+    defer code_ids.deinit(gpa);
+    const cf0 = try nemochonk.mtp.prefillForMtp(&eng, gpa, code_prompt);
+    const t_c0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const cstats = try nemochonk.mtp.decodeMtpLoop(&eng, gpa, @intCast(code_prompt.len - 1), cf0, 128, 3, tok.eos_id, &code_ids);
+    const t_c1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const c_sec = @as(f64, @floatFromInt(t_c1 - t_c0)) / 1e9;
+    const c_tok_s = @as(f64, @floatFromInt(cstats.tokens_emitted)) / c_sec;
+    const c_avg_acc = @as(f64, @floatFromInt(cstats.tokens_emitted)) / @as(f64, @floatFromInt(cstats.verify_rounds));
+    const code_text = try tok.decode(gpa, code_ids.items, true);
+    defer gpa.free(code_text);
+    const end_mem = try cuda.memInfo();
+    try out.print(
+        "[MTP-3 CODE ({d} tok)]: {d:.2} tok/s ({d:.2} ms/tok) | avg_acc={d:.2} tok/round | " ++
+            "verify={d:.2} ms + draft={d:.2} ms | cpu_wait={d:.2} ms/round | hot_hit={d:.1}% | VRAM={d} MiB\n",
+        .{
+            cstats.tokens_emitted,
+            c_tok_s,
+            c_sec * 1000.0 / @as(f64, @floatFromInt(cstats.tokens_emitted)),
+            c_avg_acc,
+            @as(f64, @floatFromInt(cstats.verify_ns)) / 1e6 / @as(f64, @floatFromInt(cstats.verify_rounds)),
+            @as(f64, @floatFromInt(cstats.draft_ns)) / 1e6 / @as(f64, @floatFromInt(cstats.verify_rounds)),
+            @as(f64, @floatFromInt(cstats.cpu_wait_us)) / 1000.0 / @as(f64, @floatFromInt(cstats.verify_rounds)),
+            if (cstats.hot_experts + cstats.cold_experts > 0) @as(f64, @floatFromInt(cstats.hot_experts)) * 100.0 / @as(f64, @floatFromInt(cstats.hot_experts + cstats.cold_experts)) else 0.0,
+            (end_mem.total - end_mem.free) / (1024 * 1024),
+        },
+    );
+
+    // 6b. MTP-2 CODE (128 tok) + bit-exact cross-depth parity vs MTP-3 CODE!
+    try eng.resetState();
+    eng.cfg.enable_promotion = false;
+    var code2_ids: std.ArrayList(u32) = .empty;
+    defer code2_ids.deinit(gpa);
+    const cf20 = try nemochonk.mtp.prefillForMtp(&eng, gpa, code_prompt);
+    const t_c20 = std.Io.Clock.awake.now(io).nanoseconds;
+    const c2stats = try nemochonk.mtp.decodeMtpLoop(&eng, gpa, @intCast(code_prompt.len - 1), cf20, 128, 2, tok.eos_id, &code2_ids);
+    const t_c21 = std.Io.Clock.awake.now(io).nanoseconds;
+    const c2_sec = @as(f64, @floatFromInt(t_c21 - t_c20)) / 1e9;
+    try out.print(
+        "[MTP-2 CODE ({d} tok)]: {d:.2} tok/s ({d:.2} ms/tok) | avg_acc={d:.2} tok/round | " ++
+            "verify={d:.2} ms + draft={d:.2} ms | cpu_wait={d:.2} ms/round | hot_hit={d:.1}%\n" ++
+            "[CODE SAMPLE]:\n{s}\n",
+        .{
+            c2stats.tokens_emitted,
+            @as(f64, @floatFromInt(c2stats.tokens_emitted)) / c2_sec,
+            c2_sec * 1000.0 / @as(f64, @floatFromInt(c2stats.tokens_emitted)),
+            @as(f64, @floatFromInt(c2stats.tokens_emitted)) / @as(f64, @floatFromInt(c2stats.verify_rounds)),
+            @as(f64, @floatFromInt(c2stats.verify_ns)) / 1e6 / @as(f64, @floatFromInt(c2stats.verify_rounds)),
+            @as(f64, @floatFromInt(c2stats.draft_ns)) / 1e6 / @as(f64, @floatFromInt(c2stats.verify_rounds)),
+            @as(f64, @floatFromInt(c2stats.cpu_wait_us)) / 1000.0 / @as(f64, @floatFromInt(c2stats.verify_rounds)),
+            if (c2stats.hot_experts + c2stats.cold_experts > 0) @as(f64, @floatFromInt(c2stats.hot_experts)) * 100.0 / @as(f64, @floatFromInt(c2stats.hot_experts + c2stats.cold_experts)) else 0.0,
+            code_text,
+        },
+    );
+    try out.flush();
+    try std.testing.expectEqualSlices(u32, code_ids.items, code2_ids.items);
 }

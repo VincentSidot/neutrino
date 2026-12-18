@@ -40,6 +40,32 @@
   .tag.stop{border-color:var(--ok);color:var(--ok)}
   .tag.len{border-color:var(--warn);color:var(--warn)}
   .empty{padding:28px;text-align:center;color:var(--muted)}
+  .live-bar{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:11px 15px;display:flex;flex-direction:column;gap:9px;transition:border-color .2s ease,padding .2s ease}
+  .live-bar.idle{padding:7px 14px;background:rgba(20,25,35,.72)}
+  .live-bar.prefilling{border-color:rgba(108,168,255,.45);box-shadow:inset 0 0 0 1px rgba(108,168,255,.12)}
+  .live-bar.decoding{border-color:rgba(74,222,128,.45);box-shadow:inset 0 0 0 1px rgba(74,222,128,.12)}
+  .live-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+  .live-left,.live-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .live-badge{display:inline-flex;align-items:center;gap:7px;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;border:1px solid var(--border);background:var(--panel2);color:var(--muted)}
+  .live-badge .ldot{width:7px;height:7px;border-radius:50%;background:var(--muted);flex-shrink:0}
+  .live-bar.prefilling .live-badge{color:var(--accent);border-color:rgba(108,168,255,.45);background:rgba(108,168,255,.1)}
+  .live-bar.prefilling .ldot{background:var(--accent);animation:livePulseBlue 1.4s ease-in-out infinite}
+  .live-bar.decoding .live-badge{color:var(--ok);border-color:rgba(74,222,128,.45);background:rgba(74,222,128,.1)}
+  .live-bar.decoding .ldot{background:var(--ok);animation:livePulseGreen 1.2s ease-in-out infinite}
+  .live-main{font-size:13.5px;font-weight:600;color:var(--text)}
+  .live-bar.idle .live-main{font-size:12px;font-weight:400;color:var(--muted)}
+  .live-stat{font-size:12.5px;color:var(--muted)}
+  .live-stat strong{color:var(--text);font-weight:600}
+  .live-stat.speed-pre strong{color:var(--accent)}
+  .live-stat.cached strong{color:var(--warn)}
+  .prog-track{width:100%;height:8px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);overflow:hidden;position:relative}
+  .prog-track.hidden{display:none}
+  .prog-fill{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#3b82f6 0%,#6ca8ff 50%,#93c5fd 100%);background-size:200% 100%;animation:barFlow 1.6s linear infinite;transition:width .35s ease}
+  .prog-fill.indeterminate{width:35%!important;position:relative;animation:barIndet 1.3s ease-in-out infinite}
+  @keyframes livePulseBlue{0%,100%{box-shadow:0 0 0 0 rgba(108,168,255,.7)}50%{box-shadow:0 0 0 5px rgba(108,168,255,0)}}
+  @keyframes livePulseGreen{0%,100%{box-shadow:0 0 0 0 rgba(74,222,128,.7)}50%{box-shadow:0 0 0 5px rgba(74,222,128,0)}}
+  @keyframes barFlow{0%{background-position:200% 0}100%{background-position:0 0}}
+  @keyframes barIndet{0%{left:-35%}100%{left:100%}}
 </style>
 </head>
 <body>
@@ -59,6 +85,19 @@
   </div>
 </header>
 <main>
+  <section id="liveBar" class="live-bar idle" aria-live="polite">
+    <div class="live-row">
+      <div class="live-left">
+        <span class="live-badge"><span class="ldot"></span><span id="livePhase">IDLE</span></span>
+        <span id="liveMain" class="live-main">No active request</span>
+      </div>
+      <div id="liveRight" class="live-right"></div>
+    </div>
+    <div id="progTrack" class="prog-track hidden">
+      <div id="progFill" class="prog-fill"></div>
+    </div>
+  </section>
+
   <section class="kpis">
     <div class="card"><div class="klabel">Decode Speed</div><div id="kDec" class="kval" style="color:var(--ok)">—</div><div id="kDecSub" class="ksub">avg / p50 tok/s</div></div>
     <div class="card"><div class="klabel">Prefill Speed</div><div id="kPre" class="kval" style="color:var(--accent)">—</div><div id="kPreSub" class="ksub">r=— · avg tok/s</div></div>
@@ -94,9 +133,11 @@
 (() => {
   "use strict";
   const $ = (id) => document.getElementById(id);
-  let paused = false, lastRaw = "";
+  let paused = false, lastRaw = "", pollTimer = null, inFlight = false;
 
   const fmtTok = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
+  const fmtInt = (n) => Math.round(Number(n) || 0).toLocaleString("en-US");
+  const fmtElapsed = (ms) => { const s = Math.max(0, (Number(ms) || 0) / 1000); if (s < 60) return `${s.toFixed(1)}s`; const m = Math.floor(s / 60), r = Math.floor(s % 60); return `${m}m ${r}s`; };
   const fmtUp = (s) => { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60; return h ? `${h}h ${m}m` : m ? `${m}m ${r}s` : `${r}s`; };
   const fmtTime = (ms) => new Date(ms).toLocaleTimeString();
 
@@ -117,8 +158,74 @@
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+  function renderLive(lv, sv) {
+    const bar = $("liveBar"), phaseEl = $("livePhase"), mainEl = $("liveMain"), rightEl = $("liveRight");
+    const track = $("progTrack"), fill = $("progFill");
+    const phase = (lv && typeof lv.phase === "string") ? lv.phase : "idle";
+
+    if (phase === "prefilling") {
+      const done = Number(lv.prefill_done) || 0;
+      const total = Number(lv.prefill_total) || 0;
+      const cached = Number(lv.cached_tokens) || 0;
+      const tps = Number(lv.live_tps) || 0;
+      const elapsed = Number(lv.elapsed_ms) || 0;
+      const pct = total > 0 ? Math.min(100, Math.max(0, (done / total) * 100)) : 0;
+
+      bar.className = "live-bar prefilling";
+      phaseEl.textContent = "PREFILLING";
+      mainEl.textContent = total > 0
+        ? `${fmtInt(done)} / ${fmtInt(total)} tok (${pct.toFixed(1)}%)`
+        : "Preparing prompt…";
+      const stats = [];
+      if (cached > 0) stats.push(`<span class="live-stat cached">cached <strong>${esc(fmtInt(cached))}</strong> tok</span>`);
+      stats.push(`<span class="live-stat speed-pre"><strong>${tps > 0 ? esc(fmtInt(tps)) + " tok/s" : "—"}</strong></span>`);
+      stats.push(`<span class="live-stat">elapsed <strong>${esc(fmtElapsed(elapsed))}</strong></span>`);
+      rightEl.innerHTML = stats.join("");
+      track.className = "prog-track";
+      if (total > 0) {
+        fill.className = "prog-fill";
+        fill.style.width = `${pct.toFixed(2)}%`;
+      } else {
+        fill.className = "prog-fill indeterminate";
+        fill.style.width = "";
+      }
+      return "prefilling";
+    }
+
+    if (phase === "decoding") {
+      const decTok = Number(lv.decode_tokens) || 0;
+      const tps = Number(lv.live_tps) || 0;
+      const elapsed = Number(lv.elapsed_ms) || 0;
+      const preTotal = Number(lv.prefill_total) || 0;
+      const cached = Number(lv.cached_tokens) || 0;
+
+      bar.className = "live-bar decoding";
+      phaseEl.textContent = "DECODING";
+      mainEl.textContent = `${fmtInt(decTok)} tok · ${tps > 0 ? tps.toFixed(1) + " tok/s" : "—"} · ${fmtElapsed(elapsed)}`;
+      const stats = [];
+      if (preTotal > 0) stats.push(`<span class="live-stat">prompt <strong>${esc(fmtInt(preTotal))}</strong> tok</span>`);
+      if (cached > 0) stats.push(`<span class="live-stat cached">cached <strong>${esc(fmtInt(cached))}</strong> tok</span>`);
+      rightEl.innerHTML = stats.join("");
+      track.className = "prog-track hidden";
+      fill.className = "prog-fill";
+      fill.style.width = "0%";
+      return "decoding";
+    }
+
+    bar.className = "live-bar idle";
+    phaseEl.textContent = "IDLE";
+    const q = Number(sv.queued_requests) || 0;
+    mainEl.textContent = q > 0 ? `${q} queued` : "Ready";
+    rightEl.innerHTML = sv.active_slots > 0 ? `<span class="live-stat">slots <strong>${esc(sv.active_slots)} / ${esc(sv.max_slots || 1)}</strong></span>` : "";
+    track.className = "prog-track hidden";
+    fill.className = "prog-fill";
+    fill.style.width = "0%";
+    return "idle";
+  }
+
   function render(d) {
     const sv = d.server || {}, sm = d.summary || {}, rec = d.recent || [];
+    const activePhase = renderLive(d.live, sv);
     $("dot").className = "dot ok";
     $("mdl").innerHTML = `<strong>${esc(sv.model || "neutrino")}</strong> · ctx ${esc(fmtTok(sv.max_ctx || 0))} · r=${esc(sv.prefill_rows || 0)}`;
     $("vram").innerHTML = `VRAM <strong>${((sv.vram_used_mib || 0) / 1024).toFixed(1)} / ${((sv.vram_total_mib || 0) / 1024).toFixed(1)} GiB</strong>${sv.elastic_enabled ? ` · MoE ${Math.round(sv.moe_resident_pct || 0)}%` : ""}`;
@@ -161,27 +268,46 @@
       }).join("");
     }
     $("lastUpd").textContent = `updated ${new Date().toLocaleTimeString()}`;
+    return activePhase;
+  }
+
+  function schedulePoll(ms) {
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    if (!paused) pollTimer = setTimeout(poll, ms);
   }
 
   async function poll() {
-    if (paused) return;
+    if (paused || inFlight) return;
+    inFlight = true;
+    let nextMs = 1500;
     try {
       const r = await fetch("/v1/metrics", { cache: "no-store" });
       if (!r.ok) throw 0;
       lastRaw = await r.text();
-      render(JSON.parse(lastRaw));
+      const phase = render(JSON.parse(lastRaw));
+      if (phase === "prefilling" || phase === "decoding") nextMs = 500;
     } catch {
       $("dot").className = "dot err";
+    } finally {
+      inFlight = false;
+      schedulePoll(nextMs);
     }
   }
 
-  $("pauseBtn").addEventListener("click", () => { paused = !paused; $("pauseBtn").textContent = paused ? "Resume" : "Pause"; if (!paused) poll(); });
+  $("pauseBtn").addEventListener("click", () => {
+    paused = !paused;
+    $("pauseBtn").textContent = paused ? "Resume" : "Pause";
+    if (paused) {
+      if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+    } else {
+      poll();
+    }
+  });
   $("copyBtn").addEventListener("click", async () => {
     if (!lastRaw) return;
     try { await navigator.clipboard.writeText(lastRaw); $("copyBtn").textContent = "Copied!"; setTimeout(() => $("copyBtn").textContent = "Copy JSON", 1200); } catch {}
   });
   poll();
-  setInterval(poll, 1500);
 })();
 </script>
 </body>

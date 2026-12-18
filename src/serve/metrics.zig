@@ -76,6 +76,162 @@ pub const ServerSnapshot = struct {
     vram_breakdown: ?VramBreakdown = null,
 };
 
+/// Active execution phase of the current in-flight inference request (`#134`).
+pub const Phase = enum(u8) {
+    idle = 0,
+    prefilling = 1,
+    decoding = 2,
+
+    /// Returns the lowercase JSON tag for this phase (`"idle"`, `"prefilling"`, `"decoding"`).
+    pub fn asStr(self: Phase) []const u8 {
+        return switch (self) {
+            .idle => "idle",
+            .prefilling => "prefilling",
+            .decoding => "decoding",
+        };
+    }
+};
+
+/// Point-in-time snapshot of the currently active request's live progress (`#134`).
+pub const LiveSnapshot = struct {
+    phase: Phase = .idle,
+    prefill_done: u32 = 0,
+    prefill_total: u32 = 0,
+    cached_tokens: u32 = 0,
+    decode_tokens: u32 = 0,
+    elapsed_ms: u64 = 0,
+    live_tps: f64 = 0.0,
+};
+
+/// Lock-free atomic progress tracker for the active request (`#134`).
+///
+/// Uses an atomic seqlock counter (`seq`, even = stable, odd = writer active) with
+/// bounded reader retries so writers never block and `/v1/metrics` reads remain
+/// tear-free, allocation-free, and wait-free.
+pub const LiveProgress = struct {
+    seq: std.atomic.Value(u32) = .init(0),
+    phase: std.atomic.Value(u8) = .init(@backingInt(Phase.idle)),
+    prefill_done: std.atomic.Value(u32) = .init(0),
+    prefill_total: std.atomic.Value(u32) = .init(0),
+    cached_tokens: std.atomic.Value(u32) = .init(0),
+    decode_tokens: std.atomic.Value(u32) = .init(0),
+    phase_start_ms: std.atomic.Value(i64) = .init(0),
+    last_update_ms: std.atomic.Value(i64) = .init(0),
+
+    /// Marks the start of a prefill phase for `total_tokens` (with `cached_tokens` reused).
+    pub fn beginPrefill(self: *LiveProgress, total_tokens: u32, cached_tokens: u32, now_ms: i64) void {
+        _ = self.seq.fetchAdd(1, .acq_rel);
+        self.phase.store(@backingInt(Phase.prefilling), .monotonic);
+        self.prefill_done.store(0, .monotonic);
+        self.prefill_total.store(total_tokens, .monotonic);
+        self.cached_tokens.store(cached_tokens, .monotonic);
+        self.decode_tokens.store(0, .monotonic);
+        self.phase_start_ms.store(now_ms, .monotonic);
+        self.last_update_ms.store(now_ms, .monotonic);
+        _ = self.seq.fetchAdd(1, .release);
+    }
+
+    /// Updates the completed prefill token count and timestamp after a prefill chunk.
+    pub fn updatePrefill(self: *LiveProgress, done_tokens: u32, now_ms: i64) void {
+        _ = self.seq.fetchAdd(1, .acq_rel);
+        self.prefill_done.store(done_tokens, .monotonic);
+        self.last_update_ms.store(now_ms, .monotonic);
+        _ = self.seq.fetchAdd(1, .release);
+    }
+
+    /// Transitions the active request into the decode phase and resets the decode timer.
+    pub fn beginDecode(self: *LiveProgress, now_ms: i64) void {
+        _ = self.seq.fetchAdd(1, .acq_rel);
+        const total = self.prefill_total.load(.monotonic);
+        if (total > 0) self.prefill_done.store(total, .monotonic);
+        self.decode_tokens.store(0, .monotonic);
+        self.phase_start_ms.store(now_ms, .monotonic);
+        self.last_update_ms.store(now_ms, .monotonic);
+        self.phase.store(@backingInt(Phase.decoding), .monotonic);
+        _ = self.seq.fetchAdd(1, .release);
+    }
+
+    /// Updates the generated decode token count and timestamp after a decode step.
+    pub fn updateDecode(self: *LiveProgress, generated_tokens: u32, now_ms: i64) void {
+        _ = self.seq.fetchAdd(1, .acq_rel);
+        self.decode_tokens.store(generated_tokens, .monotonic);
+        self.last_update_ms.store(now_ms, .monotonic);
+        _ = self.seq.fetchAdd(1, .release);
+    }
+
+    /// Resets the live progress tracker back to `.idle`.
+    pub fn finish(self: *LiveProgress) void {
+        _ = self.seq.fetchAdd(1, .acq_rel);
+        self.phase.store(@backingInt(Phase.idle), .monotonic);
+        self.prefill_done.store(0, .monotonic);
+        self.prefill_total.store(0, .monotonic);
+        self.cached_tokens.store(0, .monotonic);
+        self.decode_tokens.store(0, .monotonic);
+        self.phase_start_ms.store(0, .monotonic);
+        self.last_update_ms.store(0, .monotonic);
+        _ = self.seq.fetchAdd(1, .release);
+    }
+
+    /// Reads a consistent lock-free snapshot of the active request progress at `now_ms`.
+    pub fn snapshot(self: *const LiveProgress, now_ms: i64) LiveSnapshot {
+        var raw_phase: u8 = @backingInt(Phase.idle);
+        var prefill_done: u32 = 0;
+        var prefill_total: u32 = 0;
+        var cached_tokens: u32 = 0;
+        var decode_tokens: u32 = 0;
+        var start_ms: i64 = 0;
+        var last_ms: i64 = 0;
+
+        for (0..8) |_| {
+            const s1 = self.seq.load(.acquire);
+            if ((s1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            raw_phase = self.phase.load(.acquire);
+            prefill_done = self.prefill_done.load(.acquire);
+            prefill_total = self.prefill_total.load(.acquire);
+            cached_tokens = self.cached_tokens.load(.acquire);
+            decode_tokens = self.decode_tokens.load(.acquire);
+            start_ms = self.phase_start_ms.load(.acquire);
+            last_ms = self.last_update_ms.load(.acquire);
+            const s2 = self.seq.load(.acquire);
+            if (s1 == s2) break;
+        }
+
+        const phase: Phase = switch (raw_phase) {
+            @backingInt(Phase.prefilling) => .prefilling,
+            @backingInt(Phase.decoding) => .decoding,
+            else => .idle,
+        };
+        if (phase == .idle) return .{};
+
+        const effective_now: i64 = @max(now_ms, last_ms);
+        const elapsed_i64: i64 = if (effective_now > start_ms) effective_now - start_ms else 0;
+        const elapsed_ms: u64 = @intCast(elapsed_i64);
+        const tps_window_i64: i64 = if (last_ms > start_ms) last_ms - start_ms else elapsed_i64;
+        const active_tokens: u32 = switch (phase) {
+            .prefilling => prefill_done,
+            .decoding => decode_tokens,
+            .idle => 0,
+        };
+        const live_tps: f64 = if (active_tokens > 0 and tps_window_i64 > 0)
+            @as(f64, @floatFromInt(active_tokens)) * 1000.0 / @as(f64, @floatFromInt(tps_window_i64))
+        else
+            0.0;
+
+        return .{
+            .phase = phase,
+            .prefill_done = prefill_done,
+            .prefill_total = prefill_total,
+            .cached_tokens = cached_tokens,
+            .decode_tokens = if (phase == .decoding) decode_tokens else 0,
+            .elapsed_ms = elapsed_ms,
+            .live_tps = live_tps,
+        };
+    }
+};
+
 /// Fixed-capacity ring buffer of recent requests + lifetime counters.
 pub const MetricsStore = struct {
     /// Maximum number of recent requests retained in the ring buffer.
@@ -83,6 +239,7 @@ pub const MetricsStore = struct {
 
     io: std.Io,
     mu: std.Io.Mutex = .init,
+    live: LiveProgress = .{},
     start_ms: i64,
     next_id: u64 = 1,
     total_requests: u64 = 0,
@@ -102,6 +259,36 @@ pub const MetricsStore = struct {
             .io = io,
             .start_ms = nowMs(io),
         };
+    }
+
+    /// Lock-free: starts tracking a live prefill phase (`total_tokens`, `cached_tokens`).
+    pub fn beginPrefill(self: *MetricsStore, total_tokens: u32, cached_tokens: u32, now_ms: i64) void {
+        self.live.beginPrefill(total_tokens, cached_tokens, now_ms);
+    }
+
+    /// Lock-free: records completed prefill tokens after a prefill chunk.
+    pub fn updatePrefill(self: *MetricsStore, done_tokens: u32, now_ms: i64) void {
+        self.live.updatePrefill(done_tokens, now_ms);
+    }
+
+    /// Lock-free: transitions the live tracker from prefill into decode.
+    pub fn beginDecode(self: *MetricsStore, now_ms: i64) void {
+        self.live.beginDecode(now_ms);
+    }
+
+    /// Lock-free: records generated decode tokens after a decode step.
+    pub fn updateDecode(self: *MetricsStore, generated_tokens: u32, now_ms: i64) void {
+        self.live.updateDecode(generated_tokens, now_ms);
+    }
+
+    /// Lock-free: resets the live request tracker back to `.idle`.
+    pub fn finishLive(self: *MetricsStore) void {
+        self.live.finish();
+    }
+
+    /// Lock-free: returns a consistent snapshot of the live request progress at `now_ms`.
+    pub fn liveSnapshot(self: *const MetricsStore, now_ms: i64) LiveSnapshot {
+        return self.live.snapshot(now_ms);
     }
 
     /// Appends a completed request record to the ring buffer and updates lifetime totals.
@@ -143,8 +330,10 @@ pub const MetricsStore = struct {
         const tot_mtp_acc = self.total_mtp_accepted;
         const tot_mtp_drf = self.total_mtp_drafted;
         const tot_tools = self.total_tool_calls;
-        const uptime_s: f64 = @as(f64, @floatFromInt(@max(@as(i64, 0), nowMs(self.io) - self.start_ms))) / 1000.0;
+        const now_ms = nowMs(self.io);
+        const uptime_s: f64 = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.start_ms))) / 1000.0;
         self.mu.unlock(self.io);
+        const live = self.liveSnapshot(now_ms);
 
         var ttfts: [capacity]f64 = undefined;
         var dec_tps: [capacity]f64 = undefined;
@@ -221,6 +410,21 @@ pub const MetricsStore = struct {
 
         try out.print(
             gpa,
+            "\"live\":{{\"phase\":\"{s}\",\"prefill_done\":{d},\"prefill_total\":{d}," ++
+                "\"cached_tokens\":{d},\"decode_tokens\":{d},\"elapsed_ms\":{d},\"live_tps\":{d:.2}}},",
+            .{
+                live.phase.asStr(),
+                live.prefill_done,
+                live.prefill_total,
+                live.cached_tokens,
+                live.decode_tokens,
+                live.elapsed_ms,
+                live.live_tps,
+            },
+        );
+
+        try out.print(
+            gpa,
             "\"summary\":{{\"total_requests\":{d},\"total_prompt_tokens\":{d},\"total_cached_tokens\":{d}," ++
                 "\"cache_hit_pct\":{d:.2},\"total_completion_tokens\":{d},\"total_tool_calls\":{d}," ++
                 "\"mtp_accepted\":{d},\"mtp_drafted\":{d},\"mtp_accept_pct\":{d:.2}," ++
@@ -261,7 +465,8 @@ fn percentile(sorted: []const f64, p: f64) f64 {
     return sorted[@min(idx, sorted.len - 1)];
 }
 
-fn nowMs(io: std.Io) i64 {
+/// Returns current wall-clock time in milliseconds.
+pub fn nowMs(io: std.Io) i64 {
     const ts = std.Io.Timestamp.now(io, .real);
     return @intCast(@divTrunc(ts.toNanoseconds(), 1_000_000));
 }
@@ -315,4 +520,185 @@ test "MetricsStore records ring buffer and renders valid JSON" {
     try std.testing.expectEqual(@as(i64, 1), summary.get("total_requests").?.integer);
     try std.testing.expectEqual(@as(i64, 1), summary.get("total_tool_calls").?.integer);
     try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("recent").?.array.items.len);
+    const live_obj = parsed.value.object.get("live").?.object;
+    try std.testing.expectEqualStrings("idle", live_obj.get("phase").?.string);
+    try std.testing.expectEqual(@as(i64, 0), live_obj.get("prefill_done").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), live_obj.get("prefill_total").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), live_obj.get("cached_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), live_obj.get("decode_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), live_obj.get("elapsed_ms").?.integer);
+}
+
+fn testServerSnapshot() ServerSnapshot {
+    return .{
+        .model = "mistralai/NemoChonk-Nano-95B",
+        .max_ctx = 262144,
+        .prefill_rows = 1024,
+        .vram_used_mib = 21360,
+        .vram_total_mib = 24576,
+        .active_slots = 1,
+        .max_slots = 1,
+        .queued_requests = 0,
+        .kv_used_tokens = 40419,
+        .kv_total_tokens = 262144,
+        .shared_prefix_pages = 0,
+        .aggregate_decode_tps = 0,
+        .elastic_enabled = true,
+        .auto_vram = true,
+        .moe_vram_mib = 13000,
+        .moe_resident_pct = 33.0,
+        .moe_hit_rate = 0.92,
+        .moe_policy = "wtinylfu",
+    };
+}
+
+test "MetricsStore live progress transitions idle -> prefilling -> decoding -> idle" {
+    var store = MetricsStore.init(std.testing.io);
+
+    // 1. Initial state is idle with zero counters.
+    const s0 = store.liveSnapshot(1000);
+    try std.testing.expectEqual(Phase.idle, s0.phase);
+    try std.testing.expectEqual(@as(u32, 0), s0.prefill_done);
+    try std.testing.expectEqual(@as(u32, 0), s0.prefill_total);
+    try std.testing.expectEqual(@as(u32, 0), s0.cached_tokens);
+    try std.testing.expectEqual(@as(u32, 0), s0.decode_tokens);
+    try std.testing.expectEqual(@as(u64, 0), s0.elapsed_ms);
+    try std.testing.expectEqual(@as(f64, 0.0), s0.live_tps);
+
+    // 2. Begin prefill: elapsed ticks up before the first chunk completes, tps stays 0.
+    store.beginPrefill(40419, 10240, 10_000);
+    const s1 = store.liveSnapshot(10_500);
+    try std.testing.expectEqual(Phase.prefilling, s1.phase);
+    try std.testing.expectEqual(@as(u32, 0), s1.prefill_done);
+    try std.testing.expectEqual(@as(u32, 40419), s1.prefill_total);
+    try std.testing.expectEqual(@as(u32, 10240), s1.cached_tokens);
+    try std.testing.expectEqual(@as(u32, 0), s1.decode_tokens);
+    try std.testing.expectEqual(@as(u64, 500), s1.elapsed_ms);
+    try std.testing.expectEqual(@as(f64, 0.0), s1.live_tps);
+
+    // 3. Update prefill after chunks: live_tps uses measured chunk window while elapsed advances.
+    store.updatePrefill(12288, 20_000);
+    const s2 = store.liveSnapshot(20_500);
+    try std.testing.expectEqual(Phase.prefilling, s2.phase);
+    try std.testing.expectEqual(@as(u32, 12288), s2.prefill_done);
+    try std.testing.expectEqual(@as(u32, 40419), s2.prefill_total);
+    try std.testing.expectEqual(@as(u32, 10240), s2.cached_tokens);
+    try std.testing.expectEqual(@as(u64, 10_500), s2.elapsed_ms);
+    try std.testing.expectApproxEqAbs(@as(f64, 1228.8), s2.live_tps, 1e-6);
+
+    // 4. Transition to decoding: timer resets to decode start, prefill_done snaps to total.
+    store.beginDecode(35_000);
+    const s3 = store.liveSnapshot(35_200);
+    try std.testing.expectEqual(Phase.decoding, s3.phase);
+    try std.testing.expectEqual(@as(u32, 40419), s3.prefill_done);
+    try std.testing.expectEqual(@as(u32, 40419), s3.prefill_total);
+    try std.testing.expectEqual(@as(u32, 10240), s3.cached_tokens);
+    try std.testing.expectEqual(@as(u32, 0), s3.decode_tokens);
+    try std.testing.expectEqual(@as(u64, 200), s3.elapsed_ms);
+    try std.testing.expectEqual(@as(f64, 0.0), s3.live_tps);
+
+    // 5. Update decode steps: live_tps reflects decode throughput.
+    store.updateDecode(120, 36_200);
+    const s4 = store.liveSnapshot(36_200);
+    try std.testing.expectEqual(Phase.decoding, s4.phase);
+    try std.testing.expectEqual(@as(u32, 120), s4.decode_tokens);
+    try std.testing.expectEqual(@as(u64, 1_200), s4.elapsed_ms);
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), s4.live_tps, 1e-6);
+
+    // 6. Finish live: returns cleanly to idle with all fields cleared.
+    store.finishLive();
+    const s5 = store.liveSnapshot(40_000);
+    try std.testing.expectEqual(Phase.idle, s5.phase);
+    try std.testing.expectEqual(@as(u32, 0), s5.prefill_done);
+    try std.testing.expectEqual(@as(u32, 0), s5.prefill_total);
+    try std.testing.expectEqual(@as(u32, 0), s5.cached_tokens);
+    try std.testing.expectEqual(@as(u32, 0), s5.decode_tokens);
+    try std.testing.expectEqual(@as(u64, 0), s5.elapsed_ms);
+    try std.testing.expectEqual(@as(f64, 0.0), s5.live_tps);
+}
+
+test "MetricsStore.renderJson serializes live prefilling and decoding state" {
+    const gpa = std.testing.allocator;
+    var store = MetricsStore.init(std.testing.io);
+    const t0 = nowMs(std.testing.io) - 2_000;
+
+    // Prefilling phase JSON
+    store.beginPrefill(32768, 8192, t0);
+    store.updatePrefill(16384, t0 + 2_000);
+    {
+        const json = try store.renderJson(gpa, testServerSnapshot());
+        defer gpa.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+        defer parsed.deinit();
+        const live_obj = parsed.value.object.get("live").?.object;
+        try std.testing.expectEqualStrings("prefilling", live_obj.get("phase").?.string);
+        try std.testing.expectEqual(@as(i64, 16384), live_obj.get("prefill_done").?.integer);
+        try std.testing.expectEqual(@as(i64, 32768), live_obj.get("prefill_total").?.integer);
+        try std.testing.expectEqual(@as(i64, 8192), live_obj.get("cached_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), live_obj.get("decode_tokens").?.integer);
+        try std.testing.expect(live_obj.get("elapsed_ms").?.integer >= 2_000);
+        const tps = switch (live_obj.get("live_tps").?) {
+            .float => |f| f,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectApproxEqAbs(@as(f64, 8192.0), tps, 0.05);
+    }
+
+    // Decoding phase JSON
+    store.beginDecode(t0);
+    store.updateDecode(200, t0 + 2_000);
+    {
+        const json = try store.renderJson(gpa, testServerSnapshot());
+        defer gpa.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+        defer parsed.deinit();
+        const live_obj = parsed.value.object.get("live").?.object;
+        try std.testing.expectEqualStrings("decoding", live_obj.get("phase").?.string);
+        try std.testing.expectEqual(@as(i64, 32768), live_obj.get("prefill_done").?.integer);
+        try std.testing.expectEqual(@as(i64, 32768), live_obj.get("prefill_total").?.integer);
+        try std.testing.expectEqual(@as(i64, 8192), live_obj.get("cached_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 200), live_obj.get("decode_tokens").?.integer);
+        try std.testing.expect(live_obj.get("elapsed_ms").?.integer >= 2_000);
+        const tps = switch (live_obj.get("live_tps").?) {
+            .float => |f| f,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectApproxEqAbs(@as(f64, 100.0), tps, 0.05);
+    }
+
+    // Back to idle
+    store.finishLive();
+    {
+        const json = try store.renderJson(gpa, testServerSnapshot());
+        defer gpa.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+        defer parsed.deinit();
+        const live_obj = parsed.value.object.get("live").?.object;
+        try std.testing.expectEqualStrings("idle", live_obj.get("phase").?.string);
+        try std.testing.expectEqual(@as(i64, 0), live_obj.get("decode_tokens").?.integer);
+    }
+}
+
+test "MetricsStore live progress handles clock skew and direct decode" {
+    var store = MetricsStore.init(std.testing.io);
+
+    // Direct decode without prior beginPrefill keeps prefill counters at 0.
+    store.beginDecode(5_000);
+    const s0 = store.liveSnapshot(4_000); // now_ms behind start_ms (clock skew)
+    try std.testing.expectEqual(Phase.decoding, s0.phase);
+    try std.testing.expectEqual(@as(u32, 0), s0.prefill_done);
+    try std.testing.expectEqual(@as(u32, 0), s0.prefill_total);
+    try std.testing.expectEqual(@as(u64, 0), s0.elapsed_ms);
+    try std.testing.expectEqual(@as(f64, 0.0), s0.live_tps);
+
+    // Update at same ms as start falls back to now_ms - start_ms for live_tps.
+    store.updateDecode(25, 5_000);
+    const s1 = store.liveSnapshot(5_500);
+    try std.testing.expectEqual(@as(u32, 25), s1.decode_tokens);
+    try std.testing.expectEqual(@as(u64, 500), s1.elapsed_ms);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), s1.live_tps, 1e-6);
+
+    store.finishLive();
 }

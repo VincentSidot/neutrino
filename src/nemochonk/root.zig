@@ -15,6 +15,8 @@ pub const mtp = @import("mtp.zig");
 pub const dsa = @import("dsa_indexer.zig");
 /// High-throughput batched prefill (`r = 32..2048`) with `IMMA.16832` Q8_0/MXFP4 GEMMs.
 pub const prefill = @import("prefill.zig");
+/// Multi-branch host-RAM prefix cache & CoW `/v1/sessions` store (`#129`).
+pub const session_store = @import("session_store.zig");
 /// Server adapter for `neutrino-serve` (prefix KV reuse, streaming MTP, `VramArbiter` hooks).
 pub const serve_adapter = @import("serve_adapter.zig");
 
@@ -38,4 +40,6 @@ test {
     _ = cpu_mxfp4_pool;
     _ = expert_cache;
     _ = dsa;
+    _ = session_store;
+    _ = serve_adapter;
 }

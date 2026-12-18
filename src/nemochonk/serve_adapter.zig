@@ -1,9 +1,12 @@
-//! Serving adapter wrapping `NemoChonkEngine` for `neutrino-serve` (`#121` Scope #4).
+//! Serving adapter wrapping `NemoChonkEngine` for `neutrino-serve` (`#121`, `#129`, `#130`, `#131`).
 //!
 //! Provides:
-//! - Exact single-session multi-turn KV + GDP + MTP prefix cache reuse
+//! - Multi-branch host-RAM prefix cache & zero-cost CoW `/v1/sessions` fork/merge (`#129`, `0 MiB` extra GPU VRAM)
 //! - Streaming lossless `MTP-1..3` speculative decode (0-copy GPU argmax when greedy,
 //!   exact position-keyed rejection sampling when `temperature > 0`)
+//! - `thinking_budget_tokens` soft `[/THINK]` enforcement, optional top-k logit entropy,
+//!   and mask-aware boundary rollback for zero-invalidation `allowed_tools`/`tool_mode` (`#130`)
+//! - Native 1-pass Pixtral `VQAScore` image-prefix checkpoint + 8-byte logit probe (`#131`)
 //! - Live VRAM breakdown (`dense_mib`, `kv_dsa_mib`, `hot_slabs_mib`, `cold_mmap_mib`, `hot_hit_pct`)
 //! - Dynamic hot-expert slab shrink/grow for `VramArbiter` compatibility (`<= 22 GiB` peak)
 
@@ -15,10 +18,15 @@ const mtp_mod = @import("mtp.zig");
 const prefill_mod = @import("prefill.zig");
 const dsa_mod = @import("dsa_indexer.zig");
 const expert_cache_mod = @import("expert_cache.zig");
+const session_store_mod = @import("session_store.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const NemoChonkEngine = engine_mod.NemoChonkEngine;
+const SessionStore = session_store_mod.SessionStore;
+const SessionEntry = session_store_mod.SessionEntry;
+const GdpBlob = session_store_mod.GdpBlob;
+const KvBlob = session_store_mod.KvBlob;
 
 const dim = engine_mod.dim;
 const vocab_size = engine_mod.vocab_size;
@@ -27,14 +35,16 @@ const num_experts = engine_mod.num_experts;
 const num_moe_blocks = engine_mod.num_moe_blocks;
 const num_total_moe_slots = engine_mod.num_total_moe_slots;
 const slab_total_bytes = engine_mod.slab_total_bytes;
-const gdp_conv_bytes: usize = engine_mod.num_gdp_blocks * 16896 * 3 * 4;
-const gdp_ssm_bytes: usize = engine_mod.num_gdp_blocks * 24 * 64 * 128 * 4;
+const gdp_conv_bytes = session_store_mod.gdp_conv_bytes;
+const gdp_ssm_bytes = session_store_mod.gdp_ssm_bytes;
 
 /// Errors returned by `ServeAdapter`.
 pub const Error = error{
     EmptyPrompt,
     ContextExceeded,
     CallbackFailed,
+    SessionNotFound,
+    EmptyMerge,
 } || engine_mod.Error;
 
 /// Live VRAM and host-mmap breakdown for NemoChonk-Nano-95B-A7B.
@@ -65,14 +75,137 @@ pub const TokenSink = struct {
     }
 };
 
-/// Pluggable host-side token sampler invoked when `temperature > 0`.
+/// Result of one host-side sampling call (`#130`).
+pub const SampleOutcome = struct {
+    token: u32,
+    /// Top-k raw-logit Shannon entropy in nats (`NaN` when not computed).
+    entropy: f32 = std.math.nan(f32),
+};
+
+/// Pluggable host-side token sampler & dynamic logit mask hook (`#130`).
 pub const SampleHook = struct {
     ctx: *anyopaque,
-    sampleFn: *const fn (ctx: *anyopaque, logits: []const f32, pos: usize) u32,
+    sampleFn: *const fn (ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome,
+    needsHostLogitsFn: ?*const fn (ctx: *anyopaque, in_thinking: bool) bool = null,
+    blocksTop1Fn: ?*const fn (ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool = null,
+    triggersBoundaryFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool = null,
+    onCommittedFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) void = null,
 
-    /// Draws one token ID from `logits` at sequence position `pos`.
-    pub fn sample(self: SampleHook, logits: []const f32, pos: usize) u32 {
-        return self.sampleFn(self.ctx, logits, pos);
+    /// Draws one token ID from mutable `logits` at sequence position `pos`.
+    pub fn sample(self: SampleHook, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome {
+        return self.sampleFn(self.ctx, logits, pos, in_thinking);
+    }
+
+    /// True when the current decode step requires reading host logits (masking / sampling).
+    pub fn needsHostLogits(self: SampleHook, in_thinking: bool) bool {
+        if (self.needsHostLogitsFn) |f| return f(self.ctx, in_thinking);
+        return false;
+    }
+
+    /// True when a greedy GPU `top1` token is forbidden by an active mask.
+    pub fn blocksTop1(self: SampleHook, top1_tok: u32, in_thinking: bool) bool {
+        if (self.blocksTop1Fn) |f| return f(self.ctx, top1_tok, in_thinking);
+        return false;
+    }
+
+    /// True when committing `tok_id` enters a masked boundary requiring `k_draft = 0` on the next token.
+    pub fn triggersBoundary(self: SampleHook, tok_id: u32, in_thinking: bool) bool {
+        if (self.triggersBoundaryFn) |f| return f(self.ctx, tok_id, in_thinking);
+        return false;
+    }
+
+    /// Notifies the hook that `tok_id` has been committed to the output stream.
+    pub fn onCommitted(self: SampleHook, tok_id: u32, in_thinking: bool) void {
+        if (self.onCommittedFn) |f| f(self.ctx, tok_id, in_thinking);
+    }
+};
+
+/// Mid-generation thinking budget tracker for Tekken v15 `[THINK]` (`34`) / `[/THINK]` (`35`) (`#130`).
+pub const ThinkingBudgetState = struct {
+    budget: ?u32 = null,
+    think_open_id: u32 = 34,
+    think_close_id: u32 = 35,
+    emitted: u32 = 0,
+    in_thinking: bool = false,
+
+    /// Initializes thinking state by inspecting whether the prompt tail ends inside `[THINK]`.
+    pub fn init(budget: ?u32, prompt_ids: []const u32, think_open_id: u32, think_close_id: u32) ThinkingBudgetState {
+        const eff_budget: ?u32 = if (budget) |b| (if (b > 0) b else null) else null;
+        var in_think = false;
+        const scan = @min(prompt_ids.len, 4);
+        var i: usize = prompt_ids.len;
+        const stop_at = prompt_ids.len - scan;
+        while (i > stop_at) {
+            i -= 1;
+            const tid = prompt_ids[i];
+            if (tid == think_close_id) {
+                in_think = false;
+                break;
+            }
+            if (tid == think_open_id) {
+                in_think = true;
+                break;
+            }
+        }
+        return .{
+            .budget = eff_budget,
+            .think_open_id = think_open_id,
+            .think_close_id = think_close_id,
+            .in_thinking = in_think,
+        };
+    }
+
+    /// True when the next emitted token must be forced to `think_close_id` (`[/THINK]`).
+    pub fn shouldForceClose(self: ThinkingBudgetState) bool {
+        const b = self.budget orelse return false;
+        return self.in_thinking and self.emitted >= b;
+    }
+
+    /// Caps MTP draft count `max_k` so speculative verify never overshoots `budget`.
+    pub fn maxDraftTokens(self: ThinkingBudgetState, max_k: usize) usize {
+        const b = self.budget orelse return max_k;
+        if (!self.in_thinking) return max_k;
+        const rem: usize = if (b > self.emitted) @as(usize, b - self.emitted) else 0;
+        if (rem <= 1) return 0;
+        return @min(max_k, rem - 1);
+    }
+
+    /// Advances thinking state after emitting `tid`.
+    pub fn onToken(self: *ThinkingBudgetState, tid: u32) void {
+        if (tid == self.think_open_id) {
+            self.in_thinking = true;
+            return;
+        }
+        if (tid == self.think_close_id) {
+            self.in_thinking = false;
+            return;
+        }
+        if (self.in_thinking) {
+            self.emitted += 1;
+        }
+    }
+};
+
+/// Running top-k Shannon entropy accumulator over emitted tokens (`#130`).
+pub const EntropyAccumulator = struct {
+    first: ?f32 = null,
+    sum: f64 = 0.0,
+    max: ?f32 = null,
+    count: u32 = 0,
+
+    /// Records one finite entropy observation (in nats). Non-finite values are ignored.
+    pub fn record(self: *EntropyAccumulator, h: f32) void {
+        if (!std.math.isFinite(h)) return;
+        if (self.first == null) self.first = h;
+        self.sum += @as(f64, h);
+        self.count += 1;
+        if (self.max == null or h > self.max.?) self.max = h;
+    }
+
+    /// Returns the mean entropy across recorded observations, or `null` if none recorded.
+    pub fn mean(self: EntropyAccumulator) ?f32 {
+        if (self.count == 0) return null;
+        return @floatCast(self.sum / @as(f64, @floatFromInt(self.count)));
     }
 };
 
@@ -88,6 +221,20 @@ pub const GenerateRequest = struct {
     image_token_id: u32 = 10,
     /// Optional cooperative cancellation flag polled between prefill chunks & decode steps (`POST /v1/cancel`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional mid-generation thinking token cap (`#130`; forces `think_close_id` cleanly).
+    thinking_budget_tokens: ?u32 = null,
+    /// Tekken v15 `[THINK]` opening control token ID (`34`).
+    think_open_id: u32 = 34,
+    /// Tekken v15 `[/THINK]` closing control token ID (`35`).
+    think_close_id: u32 = 35,
+    /// When `true`, forces step-0 host logit entropy read even for greedy requests (`#130`).
+    include_entropy: bool = false,
+    /// Optional prefix cache namespace hash for `/v1/cache/*` (`#129`).
+    cache_namespace_hash: u64 = 0,
+    /// When `true`, skips persisting this request's branch into `SessionStore`.
+    cache_ephemeral: bool = false,
+    /// When `true`, pins this request's archived branch against auto-LRU eviction.
+    cache_pinned: bool = false,
 };
 
 /// Telemetry returned by `ServeAdapter.generate`.
@@ -102,11 +249,23 @@ pub const GenerateResult = struct {
     mtp_drafted: u32 = 0,
     mtp_accepted: u32 = 0,
     hit_length: bool = false,
+    first_step_entropy: ?f32 = null,
+    mean_entropy: ?f32 = null,
+    max_entropy: ?f32 = null,
 };
 
-/// Stateful serving adapter over `NemoChonkEngine` with prefix KV reuse,
-/// streaming MTP-1..3 (greedy + lossless speculative sampling), and dynamic
-/// `VramArbiter` hot-slab shrink/grow.
+/// Result of merging explicit sessions via `ServeAdapter.mergeSessions` (`#129`).
+pub const MergeSessionResult = struct {
+    id: u64,
+    base_session_id: u64,
+    token_count: usize,
+    reused_tokens: usize,
+    replayed_tokens: usize,
+};
+
+/// Stateful serving adapter over `NemoChonkEngine` with multi-branch prefix KV reuse,
+/// CoW `/v1/sessions` fork/merge, streaming MTP-1..3, soft thinking budget + tool masking,
+/// 1-pass `VQAScore`, and dynamic `VramArbiter` hot-slab shrink/grow.
 pub const ServeAdapter = struct {
     gpa: Allocator,
     io: std.Io,
@@ -114,6 +273,7 @@ pub const ServeAdapter = struct {
     mtp_depth: u32,
     prefill_chunk: u32,
     max_hot_slabs: u32,
+    store: SessionStore,
     cached_tokens: std.ArrayList(u32) = .empty,
     last_target_h: [dim]f32 = @splat(0.0),
     has_last_target_h: bool = false,
@@ -124,12 +284,17 @@ pub const ServeAdapter = struct {
     prompt_ckpt_conv: ?[]u8 = null,
     prompt_ckpt_ssm: ?[]u8 = null,
     prompt_ckpt_target_h: [dim]f32 = @splat(0.0),
+    prompt_ckpt_has_target_h: bool = false,
     has_prompt_ckpt: bool = false,
     /// Content hashes of visual embeddings baked into `cached_tokens` / `prompt_ckpt_tokens`
     /// so distinct images with identical `[IMG]` token counts never falsely collide in prefix cache.
     cached_vision_hash: u64 = 0,
     ckpt_vision_hash: u64 = 0,
-    /// Lazily allocated `[max_batch * vocab_size]f32` staging buffer for `temp > 0` sampling.
+    /// Cache metadata for the currently live GPU branch (used when archiving to `SessionStore`).
+    live_namespace_hash: u64 = 0,
+    live_ephemeral: bool = false,
+    live_pinned: bool = false,
+    /// Lazily allocated `[max_batch * vocab_size]f32` staging buffer for sampling/masking.
     host_logits: ?[]f32 = null,
     /// Cumulative MTP-verify + single-step hot/cold counters (includes `stepBatch`!).
     cum_hot: u64 = 0,
@@ -159,11 +324,13 @@ pub const ServeAdapter = struct {
             .mtp_depth = @min(mtp_depth, 3),
             .prefill_chunk = eff_chunk,
             .max_hot_slabs = eng.num_slabs,
+            .store = SessionStore.init(gpa, session_store_mod.default_max_auto_branches, session_store_mod.default_max_host_bytes),
         };
     }
 
-    /// Releases all GPU buffers, host staging buffers, and mmap'd shards.
+    /// Releases all GPU buffers, host snapshots, staging buffers, and mmap'd shards.
     pub fn deinit(self: *ServeAdapter) void {
+        self.store.deinit();
         if (self.host_logits) |hl| {
             self.gpa.free(hl);
             self.host_logits = null;
@@ -211,9 +378,7 @@ pub const ServeAdapter = struct {
         const dense_bytes: u64 = @intCast(self.eng.ckpt.gpu_q8_bytes + self.eng.ckpt.gpu_f32_bytes);
         const kv_bytes: u64 = @intCast(dsa_mod.totalKvCacheBytesForMode(self.eng.cfg.max_ctx, self.eng.kv_mode));
         const dsa_bytes: u64 = @intCast(dsa_mod.totalStateBytes(self.eng.cfg.max_ctx));
-        const gdp_bytes: u64 = @intCast(
-            (engine_mod.num_gdp_blocks * 16896 * 3 * 4 + engine_mod.num_gdp_blocks * 24 * 64 * 128 * 4) * (1 + max_batch),
-        );
+        const gdp_bytes: u64 = @intCast((gdp_conv_bytes + gdp_ssm_bytes) * (1 + max_batch));
         const hot_bytes: u64 = @as(u64, self.eng.cache.policy.total_slabs) * slab_total_bytes;
         const total_expert_bytes: u64 = @as(u64, num_total_moe_slots) * @as(u64, num_experts) * slab_total_bytes;
         const embed_bytes: u64 = @intCast(self.eng.ckpt.tok_embeddings_bf16.len);
@@ -231,8 +396,7 @@ pub const ServeAdapter = struct {
     }
 
     /// Dynamically shrinks or regrows the GPU hot-expert slab pool to `target_mib`
-    /// for `VramArbiter` compatibility when auxiliary engines (STT/TTS/ImageGen/Jev)
-    /// request VRAM headroom. Safe to call between tokens/requests under `engine_mu`.
+    /// for `VramArbiter` compatibility when auxiliary engines request VRAM headroom.
     pub fn resizeHotSlabs(self: *ServeAdapter, target_mib: u64) cuda.Error!void {
         const target_bytes = target_mib << 20;
         const want_slabs_raw: u64 = target_bytes / slab_total_bytes;
@@ -242,7 +406,6 @@ pub const ServeAdapter = struct {
         try self.eng.stream.synchronize();
         try self.eng.cache.copy_stream.synchronize();
 
-        // Release lazy prefill workspace when shrinking so aux engines reclaim maximum VRAM.
         if (target_slabs < self.eng.num_slabs) {
             if (self.eng.prefill_ws) |ws| {
                 ws.deinit(self.eng.gpa);
@@ -281,34 +444,116 @@ pub const ServeAdapter = struct {
 
     fn saveTargetH(self: *ServeAdapter, slot_idx: usize) cuda.Error!void {
         const src: DevicePtr = self.eng.d_target_h + slot_idx * dim * 4;
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&self.last_target_h), src);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&self.last_target_h), src, self.eng.stream);
+        try self.eng.stream.synchronize();
         self.has_last_target_h = true;
     }
 
-    fn savePromptCheckpoint(self: *ServeAdapter, prompt_ids: []const u32) Error!void {
+    fn savePromptCheckpoint(self: *ServeAdapter, prompt_ids: []const u32, save_target_h: bool) Error!void {
         if (self.prompt_ckpt_conv == null) {
             self.prompt_ckpt_conv = try self.gpa.alloc(u8, gdp_conv_bytes);
         }
         if (self.prompt_ckpt_ssm == null) {
             self.prompt_ckpt_ssm = try self.gpa.alloc(u8, gdp_ssm_bytes);
         }
-        try cuda.memory.copyDtoH(self.prompt_ckpt_conv.?, self.eng.gdp_conv_state);
-        try cuda.memory.copyDtoH(self.prompt_ckpt_ssm.?, self.eng.gdp_ssm_state);
-        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&self.prompt_ckpt_target_h), self.eng.d_target_h);
+        try cuda.memory.copyDtoHAsync(self.prompt_ckpt_conv.?, self.eng.gdp_conv_state, self.eng.stream);
+        try cuda.memory.copyDtoHAsync(self.prompt_ckpt_ssm.?, self.eng.gdp_ssm_state, self.eng.stream);
+        if (save_target_h) {
+            try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&self.prompt_ckpt_target_h), self.eng.d_target_h, self.eng.stream);
+        }
+        try self.eng.stream.synchronize();
         self.prompt_ckpt_tokens.clearRetainingCapacity();
         try self.prompt_ckpt_tokens.appendSlice(self.gpa, prompt_ids);
         self.ckpt_vision_hash = self.cached_vision_hash;
+        self.prompt_ckpt_has_target_h = save_target_h;
         self.has_prompt_ckpt = true;
     }
 
     fn restorePromptCheckpoint(self: *ServeAdapter) Error!void {
-        try cuda.memory.copyHtoD(self.eng.gdp_conv_state, self.prompt_ckpt_conv.?);
-        try cuda.memory.copyHtoD(self.eng.gdp_ssm_state, self.prompt_ckpt_ssm.?);
+        try cuda.memory.copyHtoDAsync(self.eng.gdp_conv_state, self.prompt_ckpt_conv.?, self.eng.stream);
+        try cuda.memory.copyHtoDAsync(self.eng.gdp_ssm_state, self.prompt_ckpt_ssm.?, self.eng.stream);
+        try self.eng.stream.synchronize();
         self.last_target_h = self.prompt_ckpt_target_h;
-        self.has_last_target_h = true;
+        self.has_last_target_h = self.prompt_ckpt_has_target_h;
         self.cached_vision_hash = self.ckpt_vision_hash;
         self.cached_tokens.clearRetainingCapacity();
         try self.cached_tokens.appendSlice(self.gpa, self.prompt_ckpt_tokens.items);
+    }
+
+    /// Captures the live GPU branch (and shares its `KvBlob` with `prompt_ckpt` when shorter)
+    /// into `self.store` before switching away so alternating branches stay warm (`#129`).
+    fn archiveLiveBranch(self: *ServeAdapter) Error!void {
+        const live_len = self.cached_tokens.items.len;
+        if (live_len == 0 or self.live_ephemeral) return;
+
+        const kv_blob = try KvBlob.captureFromEngine(self.gpa, &self.eng, @intCast(live_len));
+        defer kv_blob.release(self.gpa);
+
+        const live_gdp = try GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h);
+        defer live_gdp.release(self.gpa);
+
+        _ = try self.store.putAutoBranch(
+            self.cached_tokens.items,
+            self.cached_vision_hash,
+            live_gdp,
+            kv_blob,
+            self.live_namespace_hash,
+            self.live_pinned,
+        );
+
+        // Also preserve `prompt_ckpt` sharing the exact same `kv_blob` (0 extra KV bytes, 0 extra DtoH!)
+        // so follow-up turns that stripped reasoning_content still achieve a 100% prompt prefix hit.
+        if (self.has_prompt_ckpt and
+            self.prompt_ckpt_tokens.items.len > 0 and
+            self.prompt_ckpt_tokens.items.len < live_len and
+            self.ckpt_vision_hash == self.cached_vision_hash and
+            self.prompt_ckpt_conv != null and
+            self.prompt_ckpt_ssm != null)
+        {
+            const ckpt_gdp = try GdpBlob.createFromSlices(
+                self.gpa,
+                self.prompt_ckpt_conv.?,
+                self.prompt_ckpt_ssm.?,
+                self.prompt_ckpt_target_h,
+                self.prompt_ckpt_has_target_h,
+            );
+            defer ckpt_gdp.release(self.gpa);
+
+            _ = try self.store.putAutoBranch(
+                self.prompt_ckpt_tokens.items,
+                self.ckpt_vision_hash,
+                ckpt_gdp,
+                kv_blob,
+                self.live_namespace_hash,
+                self.live_pinned,
+            );
+        }
+    }
+
+    /// Restores GPU state from a stored `SessionEntry`, skipping any `[0..lcp)` KV prefix
+    /// already bit-exact on GPU (`#129`).
+    fn restoreFromEntry(self: *ServeAdapter, entry: *const SessionEntry) Error!void {
+        const gdp = entry.gdp orelse return error.CallbackFailed;
+        const kv = entry.kv orelse return error.CallbackFailed;
+        const range = session_store_mod.computeRestoreRange(
+            self.cached_tokens.items,
+            self.cached_vision_hash,
+            entry.tokens,
+            entry.vision_hash,
+        );
+        try kv.restoreToEngine(&self.eng, @intCast(entry.tokens.len), range.mqa_start, range.mtp_start);
+        try gdp.restoreToEngine(&self.eng);
+
+        self.last_target_h = gdp.target_h;
+        self.has_last_target_h = gdp.has_target_h;
+        self.cached_vision_hash = entry.vision_hash;
+        self.cached_tokens.clearRetainingCapacity();
+        try self.cached_tokens.appendSlice(self.gpa, entry.tokens);
+        self.has_prompt_ckpt = false;
+        self.ckpt_vision_hash = 0;
+        self.live_namespace_hash = entry.namespace_hash;
+        self.live_ephemeral = false;
+        self.live_pinned = entry.pinned;
     }
 
     fn hashVisionEmbeds(vis_opt: ?[]const [dim]f32) u64 {
@@ -326,51 +571,246 @@ pub const ServeAdapter = struct {
         return n;
     }
 
-    /// Runs exact prefix-cached prefill + streaming decode (`MTP-1..3` or `W=1`),
-    /// emitting each accepted token immediately to `sink`.
-    pub fn generate(
+    /// Creates a new explicit persistent `/v1/sessions` snapshot by prefilling `prompt_ids`
+    /// (reusing any cached prefix) and saving its host-RAM GDP + KV state (`#129`).
+    pub fn createSession(
         self: *ServeAdapter,
         prompt_ids: []const u32,
-        req: GenerateRequest,
-        sink: TokenSink,
-    ) Error!GenerateResult {
+        vision_embeds: ?[]const [dim]f32,
+        image_token_id: u32,
+    ) Error!u64 {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
         if (prompt_ids.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
 
-        // If any CUDA or client-stream error aborts mid-turn, invalidate prefix cache so
-        // the next request cleanly resets GDP/KV state.
-        errdefer {
-            self.cached_tokens.clearRetainingCapacity();
-            self.cached_vision_hash = 0;
-            self.ckpt_vision_hash = 0;
-            self.has_last_target_h = false;
-            self.has_prompt_ckpt = false;
-        }
-
-        const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
         const use_mtp = self.mtp_depth > 0;
-        const use_sampler = !req.is_greedy and req.sampler != null;
-        const req_vis_hash = hashVisionEmbeds(req.vision_embeds);
-        const vis_override: ?prefill_mod.VisionOverride = if (req.vision_embeds) |ve|
-            (if (ve.len > 0) .{ .embeds = ve, .image_token_id = req.image_token_id } else null)
+        const req_vis_hash = hashVisionEmbeds(vision_embeds);
+        const vis_override: ?prefill_mod.VisionOverride = if (vision_embeds) |ve|
+            (if (ve.len > 0) .{ .embeds = ve, .image_token_id = image_token_id } else null)
         else
             null;
 
-        // Enable frequency-sorted thrash-free promotion during prefill.
         self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
         self.eng.cfg.max_promote_per_token = 280;
 
-        // 1. Exact Prefix KV Cache check:
-        //    (a) Prefer live tail `cached_tokens` (0 ms restore) when `prompt_ids` extends it.
-        //    (b) Otherwise check host GDP prompt checkpoint (`prompt_ckpt_tokens`, ~2.5 ms HtoD).
-        //    For multimodal prompts, also require matching visual embedding content hashes AND
-        //    no new `[IMG]` tokens inside the delta suffix so distinct images never alias.
+        // Check if already exact live match -> capture directly without re-prefill.
+        const exact_live = self.cached_tokens.items.len == prompt_ids.len and
+            req_vis_hash == self.cached_vision_hash and
+            std.mem.eql(u32, self.cached_tokens.items, prompt_ids);
+        if (!exact_live) {
+            const prepared = try self.preparePrefixAndPrefill(
+                prompt_ids,
+                req_vis_hash,
+                vis_override,
+                image_token_id,
+                use_mtp,
+                false,
+                null,
+            );
+            if (prepared.cancelled) return error.CallbackFailed;
+            if (use_mtp) try self.saveTargetH(0);
+        }
+
+        const kv_blob = try KvBlob.captureFromEngine(self.gpa, &self.eng, @intCast(prompt_ids.len));
+        defer kv_blob.release(self.gpa);
+        const gdp_blob = try GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h);
+        defer gdp_blob.release(self.gpa);
+
+        return try self.store.createExplicit(prompt_ids, req_vis_hash, gdp_blob, kv_blob);
+    }
+
+    /// Zero-cost CoW fork of explicit session `parent_id` (`< 50 us`, `0 MiB` extra VRAM, `#129`).
+    pub fn forkSession(self: *ServeAdapter, parent_id: u64) session_store_mod.Error!u64 {
+        return self.store.forkExplicit(parent_id);
+    }
+
+    /// Deletes explicit session `session_id` (`#129`).
+    pub fn deleteSession(self: *ServeAdapter, session_id: u64) session_store_mod.Error!void {
+        return self.store.deleteExplicit(session_id);
+    }
+
+    /// Exact Longest-Branch CoW + Delta Replay merge across explicit sessions (`#129`).
+    pub fn mergeSessions(
+        self: *ServeAdapter,
+        branch_ids: []const u64,
+        separator: []const u32,
+    ) Error!MergeSessionResult {
+        var plan = self.store.computeMergePlan(self.gpa, branch_ids, separator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SessionNotFound => return error.SessionNotFound,
+            error.EmptyMerge => return error.EmptyMerge,
+        };
+        defer plan.deinit(self.gpa);
+
+        if (plan.base_len + plan.delta.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
+
+        const merged_id = self.store.forkExplicit(plan.base_id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.SessionNotFound,
+        };
+        errdefer self.store.deleteExplicit(merged_id) catch |err| log.warn("mergeSessions cleanup deleteExplicit failed: {t}", .{err});
+
+        if (plan.delta.len > 0) {
+            try self.archiveLiveBranch();
+            const base_entry = self.store.findExplicit(plan.base_id) orelse return error.SessionNotFound;
+            const base_vis_hash = base_entry.vision_hash;
+            try self.restoreFromEntry(base_entry);
+
+            const use_mtp = self.mtp_depth > 0;
+            self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
+            self.eng.cfg.max_promote_per_token = 280;
+
+            if (use_mtp and self.has_last_target_h and plan.base_len > 0) {
+                @memcpy(self.eng.host_xfer[0 .. dim * 4], std.mem.sliceAsBytes(&self.last_target_h));
+                try cuda.memory.copyHtoDAsync(self.eng.d_target_h, self.eng.host_xfer[0 .. dim * 4], self.eng.stream);
+                _ = try mtp_mod.mtpStepBatch(&self.eng, &.{plan.delta[0]}, self.eng.d_target_h, @intCast(plan.base_len - 1), false);
+            }
+            const pstats = try prefill_mod.prefillBatched(&self.eng, plan.delta, @intCast(plan.base_len), .{
+                .chunk_size = self.prefill_chunk,
+                .populate_mtp = use_mtp,
+                .compute_last_logits = false,
+            });
+            self.cum_hot += pstats.hot_experts;
+            self.cum_cold += pstats.cold_experts;
+            try self.cached_tokens.appendSlice(self.gpa, plan.delta);
+            if (use_mtp) try self.saveTargetH(0);
+
+            const kv_blob = try KvBlob.captureFromEngine(self.gpa, &self.eng, @intCast(self.cached_tokens.items.len));
+            defer kv_blob.release(self.gpa);
+            const gdp_blob = try GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h);
+            defer gdp_blob.release(self.gpa);
+
+            self.store.updateExplicit(merged_id, self.cached_tokens.items, base_vis_hash, gdp_blob, kv_blob) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.SessionNotFound,
+            };
+        }
+
+        return .{
+            .id = merged_id,
+            .base_session_id = plan.base_id,
+            .token_count = plan.base_len + plan.delta.len,
+            .reused_tokens = plan.base_len,
+            .replayed_tokens = plan.delta.len,
+        };
+    }
+
+    /// Updates explicit session `session_id` with the current live GPU state after generation.
+    pub fn snapshotLiveIntoSession(self: *ServeAdapter, session_id: u64) Error!void {
+        const len = self.cached_tokens.items.len;
+        if (len == 0) return;
+        const kv_blob = try KvBlob.captureFromEngine(self.gpa, &self.eng, @intCast(len));
+        defer kv_blob.release(self.gpa);
+        const gdp_blob = try GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h);
+        defer gdp_blob.release(self.gpa);
+        self.store.updateExplicit(session_id, self.cached_tokens.items, self.cached_vision_hash, gdp_blob, kv_blob) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.SessionNotFound,
+        };
+    }
+
+    /// Native 1-pass `VQAScore` evaluator (`#131`): prefills the shared `base_prefix`
+    /// (with Pixtral `vision_embeds`) ONCE, checkpoints the `30.2 MiB` GDP state, then
+    /// evaluates each clause suffix with a single forward pass + 8-byte `(Yes, No)` logit read.
+    pub fn scoreVisionClauses(
+        self: *ServeAdapter,
+        base_prefix: []const u32,
+        vision_embeds: []const [dim]f32,
+        image_token_id: u32,
+        clause_suffixes: []const []const u32,
+        yes_id: u32,
+        no_id: u32,
+        out_logits: [][2]f32,
+    ) Error!void {
+        if (base_prefix.len == 0 or clause_suffixes.len == 0) return error.EmptyPrompt;
+        if (out_logits.len < clause_suffixes.len) return error.CallbackFailed;
+        for (clause_suffixes) |suf| {
+            if (suf.len == 0) return error.EmptyPrompt;
+            if (base_prefix.len + suf.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
+        }
+
+        const vis_hash = hashVisionEmbeds(vision_embeds);
+        const vis_override: prefill_mod.VisionOverride = .{
+            .embeds = vision_embeds,
+            .image_token_id = image_token_id,
+        };
+
+        self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
+        self.eng.cfg.max_promote_per_token = 280;
+
+        // Reuse base_prefix if already live on GPU; otherwise archive current chat branch and prefill once.
+        const base_already_live = self.cached_tokens.items.len == base_prefix.len and
+            self.cached_vision_hash == vis_hash and
+            std.mem.eql(u32, self.cached_tokens.items, base_prefix);
+        if (!base_already_live) {
+            try self.archiveLiveBranch();
+            try self.eng.resetState();
+            self.cached_tokens.clearRetainingCapacity();
+            self.cached_vision_hash = vis_hash;
+            self.ckpt_vision_hash = 0;
+            self.has_last_target_h = false;
+            self.has_prompt_ckpt = false;
+
+            const pstats = try prefill_mod.prefillBatched(&self.eng, base_prefix, 0, .{
+                .chunk_size = self.prefill_chunk,
+                .populate_mtp = false,
+                .compute_last_logits = false,
+                .vision = vis_override,
+            });
+            self.cum_hot += pstats.hot_experts;
+            self.cum_cold += pstats.cold_experts;
+            try self.cached_tokens.appendSlice(self.gpa, base_prefix);
+        }
+
+        // Save 30.2 MiB GDP checkpoint at end of image prefix; MQA/DSA KV[0..base_prefix.len] stays intact on GPU.
+        try self.savePromptCheckpoint(base_prefix, false);
+        self.live_ephemeral = true;
+
+        for (clause_suffixes, 0..) |suf, idx| {
+            if (idx > 0) {
+                try self.restorePromptCheckpoint();
+            }
+            const cstats = try prefill_mod.prefillBatched(&self.eng, suf, @intCast(base_prefix.len), .{
+                .chunk_size = self.prefill_chunk,
+                .populate_mtp = false,
+                .compute_last_logits = true,
+            });
+            self.cum_hot += cstats.hot_experts;
+            self.cum_cold += cstats.cold_experts;
+
+            var ly: f32 = 0.0;
+            var ln: f32 = 0.0;
+            try cuda.memory.copyDtoHAsync(std.mem.asBytes(&ly), self.eng.d_logits + @as(usize, yes_id) * 4, self.eng.stream);
+            try cuda.memory.copyDtoHAsync(std.mem.asBytes(&ln), self.eng.d_logits + @as(usize, no_id) * 4, self.eng.stream);
+            try self.eng.stream.synchronize();
+            out_logits[idx] = .{ ly, ln };
+        }
+
+        // Leave GPU restored cleanly at `base_prefix` so repeat scoring of the same image skips prefill.
+        try self.restorePromptCheckpoint();
+    }
+
+    const PrefillPrepResult = struct {
+        cached_len: usize = 0,
+        pstats: prefill_mod.PrefillStats = .{},
+        cancelled: bool = false,
+    };
+
+    fn preparePrefixAndPrefill(
+        self: *ServeAdapter,
+        prompt_ids: []const u32,
+        req_vis_hash: u64,
+        vis_override: ?prefill_mod.VisionOverride,
+        image_token_id: u32,
+        use_mtp: bool,
+        compute_last_logits: bool,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) Error!PrefillPrepResult {
         const live_len = self.cached_tokens.items.len;
         const live_hit = live_len > 0 and
             req_vis_hash == self.cached_vision_hash and
             prompt_ids.len > live_len and
             std.mem.eql(u32, prompt_ids[0..live_len], self.cached_tokens.items) and
-            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[live_len..], req.image_token_id) == null);
+            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[live_len..], image_token_id) == null);
 
         const ckpt_len = self.prompt_ckpt_tokens.items.len;
         const ckpt_hit = !live_hit and self.has_prompt_ckpt and
@@ -378,19 +818,44 @@ pub const ServeAdapter = struct {
             ckpt_len > 0 and
             prompt_ids.len > ckpt_len and
             std.mem.eql(u32, prompt_ids[0..ckpt_len], self.prompt_ckpt_tokens.items) and
-            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[ckpt_len..], req.image_token_id) == null);
+            (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[ckpt_len..], image_token_id) == null);
+
+        // Search multi-branch `SessionStore` for any longer or divergent matching branch (`#129`).
+        const store_match_id: ?u64 = if (!live_hit) blk: {
+            if (self.store.findBestPrefix(prompt_ids, req_vis_hash, image_token_id)) |best| {
+                if (!ckpt_hit or best.tokens.len > ckpt_len) {
+                    break :blk best.id;
+                }
+            }
+            break :blk null;
+        } else null;
 
         var cached_len: usize = 0;
         var pstats = prefill_mod.PrefillStats{};
-        if (live_hit or ckpt_hit) {
-            if (ckpt_hit) {
+
+        if (live_hit or ckpt_hit or store_match_id != null) {
+            if (store_match_id) |hit_id| {
+                try self.archiveLiveBranch();
+                // Re-lookup by ID after potential array growth during archiving.
+                const hit_entry = blk: {
+                    for (self.store.entries.items) |*e| {
+                        if (e.id == hit_id) break :blk e;
+                    }
+                    return error.CallbackFailed;
+                };
+                try self.restoreFromEntry(hit_entry);
+                cached_len = self.cached_tokens.items.len;
+            } else if (ckpt_hit) {
+                if (live_len > ckpt_len) {
+                    try self.archiveLiveBranch();
+                }
                 try self.restorePromptCheckpoint();
                 cached_len = ckpt_len;
             } else {
                 cached_len = live_len;
             }
+
             const suffix = prompt_ids[cached_len..];
-            // Bridge MTP KV at position `cached_len - 1` using saved `last_target_h` + `suffix[0]`.
             if (use_mtp and self.has_last_target_h) {
                 @memcpy(self.eng.host_xfer[0 .. dim * 4], std.mem.sliceAsBytes(&self.last_target_h));
                 try cuda.memory.copyHtoDAsync(self.eng.d_target_h, self.eng.host_xfer[0 .. dim * 4], self.eng.stream);
@@ -399,13 +864,13 @@ pub const ServeAdapter = struct {
             pstats = try prefill_mod.prefillBatched(&self.eng, suffix, @intCast(cached_len), .{
                 .chunk_size = self.prefill_chunk,
                 .populate_mtp = use_mtp,
-                .compute_last_logits = true,
-                .cancel_flag = req.cancel_flag,
+                .compute_last_logits = compute_last_logits,
+                .cancel_flag = cancel_flag,
             });
             if (pstats.cancelled) {
                 self.cached_tokens.clearRetainingCapacity();
                 self.has_last_target_h = false;
-                return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = @intCast(cached_len) };
+                return .{ .cached_len = cached_len, .pstats = pstats, .cancelled = true };
             }
             try self.cached_tokens.appendSlice(self.gpa, suffix);
         } else {
@@ -417,11 +882,12 @@ pub const ServeAdapter = struct {
                 const got_ckpt: i64 = if (self.has_prompt_ckpt and ckpt_diff < prompt_ids.len) @intCast(prompt_ids[ckpt_diff]) else -1;
                 const exp_ckpt: i64 = if (self.has_prompt_ckpt and ckpt_diff < ckpt_len) @intCast(self.prompt_ckpt_tokens.items[ckpt_diff]) else -1;
                 log.debug(
-                    "prefix cache miss: prompt={d} live={d} ckpt={d} vis_match={} | live_diff@{d} (got={d} vs live={d}) | ckpt_diff@{d} (got={d} vs ckpt={d})",
+                    "prefix cache miss: prompt={d} live={d} ckpt={d} branches={d} vis_match={} | live_diff@{d} ({d} vs {d}) | ckpt_diff@{d} ({d} vs {d})",
                     .{
                         prompt_ids.len,
                         live_len,
                         if (self.has_prompt_ckpt) ckpt_len else 0,
+                        self.store.entries.items.len,
                         req_vis_hash == self.cached_vision_hash,
                         live_diff,
                         got_live,
@@ -432,6 +898,7 @@ pub const ServeAdapter = struct {
                     },
                 );
             }
+            try self.archiveLiveBranch();
             try self.eng.resetState();
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = req_vis_hash;
@@ -441,32 +908,103 @@ pub const ServeAdapter = struct {
             pstats = try prefill_mod.prefillBatched(&self.eng, prompt_ids, 0, .{
                 .chunk_size = self.prefill_chunk,
                 .populate_mtp = use_mtp,
-                .compute_last_logits = true,
+                .compute_last_logits = compute_last_logits,
                 .vision = vis_override,
-                .cancel_flag = req.cancel_flag,
+                .cancel_flag = cancel_flag,
             });
             if (pstats.cancelled) {
                 self.cached_tokens.clearRetainingCapacity();
                 self.has_last_target_h = false;
-                return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = 0 };
+                return .{ .cached_len = 0, .pstats = pstats, .cancelled = true };
             }
             try self.cached_tokens.appendSlice(self.gpa, prompt_ids);
         }
+
         self.cum_hot += pstats.hot_experts;
         self.cum_cold += pstats.cold_experts;
+        return .{ .cached_len = cached_len, .pstats = pstats, .cancelled = false };
+    }
 
-        // Snapshot GDP + target_h at the end of this prompt (30.2 MiB host RAM, 0 MiB VRAM)
-        // so the next turn in this conversation hits 100% of `prompt_ids`.
-        try self.savePromptCheckpoint(prompt_ids);
+    /// Runs exact multi-branch prefix-cached prefill + streaming decode (`MTP-1..3` or `W=1`),
+    /// enforcing `thinking_budget_tokens`, optional top-k logit entropy, and dynamic tool masking.
+    pub fn generate(
+        self: *ServeAdapter,
+        prompt_ids: []const u32,
+        req: GenerateRequest,
+        sink: TokenSink,
+    ) Error!GenerateResult {
+        if (prompt_ids.len == 0) return error.EmptyPrompt;
+        if (prompt_ids.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
+
+        errdefer {
+            self.cached_tokens.clearRetainingCapacity();
+            self.cached_vision_hash = 0;
+            self.ckpt_vision_hash = 0;
+            self.has_last_target_h = false;
+            self.has_prompt_ckpt = false;
+        }
+
+        const t_start = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const use_mtp = self.mtp_depth > 0;
+        const use_stochastic = !req.is_greedy and req.sampler != null;
+        const req_vis_hash = hashVisionEmbeds(req.vision_embeds);
+        const vis_override: ?prefill_mod.VisionOverride = if (req.vision_embeds) |ve|
+            (if (ve.len > 0) .{ .embeds = ve, .image_token_id = req.image_token_id } else null)
+        else
+            null;
+
+        self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
+        self.eng.cfg.max_promote_per_token = 280;
+
+        const prep = try self.preparePrefixAndPrefill(
+            prompt_ids,
+            req_vis_hash,
+            vis_override,
+            req.image_token_id,
+            use_mtp,
+            true,
+            req.cancel_flag,
+        );
+        if (prep.cancelled) {
+            return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = @intCast(prep.cached_len) };
+        }
+        self.live_namespace_hash = req.cache_namespace_hash;
+        self.live_ephemeral = req.cache_ephemeral;
+        self.live_pinned = req.cache_pinned;
+
+        const cached_len = prep.cached_len;
+        const pstats = prep.pstats;
+
+        // Snapshot GDP + target_h at the end of this prompt (30.2 MiB host RAM, 0 MiB VRAM).
+        try self.savePromptCheckpoint(prompt_ids, use_mtp);
+
+        var thinking = ThinkingBudgetState.init(
+            req.thinking_budget_tokens,
+            prompt_ids,
+            req.think_open_id,
+            req.think_close_id,
+        );
+        var ent_acc: EntropyAccumulator = .{};
 
         // Determine first generated token (`pred[P - 1]`).
-        const first_tok: u32 = if (!use_sampler)
-            pstats.next_token
-        else blk: {
-            const hl = try self.ensureHostLogits();
-            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits);
-            break :blk req.sampler.?.sample(hl[0..vocab_size], prompt_ids.len - 1);
-        };
+        var first_tok: u32 = pstats.next_token;
+        var first_entropy: f32 = std.math.nan(f32);
+        if (thinking.shouldForceClose()) {
+            first_tok = req.think_close_id;
+        } else if (req.sampler) |hook| {
+            const need_host = use_stochastic or
+                req.include_entropy or
+                hook.needsHostLogits(thinking.in_thinking) or
+                hook.blocksTop1(first_tok, thinking.in_thinking);
+            if (need_host) {
+                const hl = try self.ensureHostLogits();
+                try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits, self.eng.stream);
+                try self.eng.stream.synchronize();
+                const out = hook.sample(hl[0..vocab_size], prompt_ids.len - 1, thinking.in_thinking);
+                first_tok = out.token;
+                first_entropy = out.entropy;
+            }
+        }
 
         const t_first = std.Io.Clock.awake.now(self.io).nanoseconds;
         const prefill_ns = @max(@as(i96, 1), t_first - t_start);
@@ -484,22 +1022,28 @@ pub const ServeAdapter = struct {
             return res;
         }
 
-        // Emit first generated token immediately!
+        ent_acc.record(first_entropy);
         if (first_tok == req.eos_id) {
             try self.saveTargetH(0);
+            applyEntropyStats(&res, ent_acc);
             return res;
         }
+
         res.completion_tokens = 1;
+        {
+            const was_in_thinking = thinking.in_thinking;
+            thinking.onToken(first_tok);
+            if (req.sampler) |hook| hook.onCommitted(first_tok, was_in_thinking);
+        }
         const act0 = try sink.onToken(first_tok);
         if (act0 == .stop or res.completion_tokens >= req.max_tokens) {
             try self.saveTargetH(0);
             res.hit_length = (act0 != .stop and res.completion_tokens >= req.max_tokens);
+            applyEntropyStats(&res, ent_acc);
             return res;
         }
 
         // 2. Decode loop (`W = 1` when `mtp_depth == 0`, or streaming `MTP-1..3`).
-        // Avoid synchronous PCIe thrashing once the 13.5 GiB hot-slab pool is full:
-        // only promote during decode while free slabs remain, capped at 16/step.
         self.eng.cfg.max_promote_per_token = 16;
         self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
         const t_dec0 = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -518,16 +1062,32 @@ pub const ServeAdapter = struct {
                 self.cum_cold += vres.cold_experts;
                 try self.cached_tokens.append(self.gpa, cur_tok);
 
-                const next_tok: u32 = if (!use_sampler)
-                    vres.preds[0]
-                else blk: {
-                    const hl = try self.ensureHostLogits();
-                    try cuda.memory.copyDtoH(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits);
-                    break :blk req.sampler.?.sample(hl[0..vocab_size], cur_pos);
-                };
+                var next_tok: u32 = vres.preds[0];
+                var step_ent: f32 = std.math.nan(f32);
+                if (thinking.shouldForceClose()) {
+                    next_tok = req.think_close_id;
+                } else if (req.sampler) |hook| {
+                    const need_host = use_stochastic or
+                        hook.needsHostLogits(thinking.in_thinking) or
+                        hook.blocksTop1(next_tok, thinking.in_thinking);
+                    if (need_host) {
+                        const hl = try self.ensureHostLogits();
+                        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits, self.eng.stream);
+                        try self.eng.stream.synchronize();
+                        const out = hook.sample(hl[0..vocab_size], cur_pos, thinking.in_thinking);
+                        next_tok = out.token;
+                        step_ent = out.entropy;
+                    }
+                }
 
+                ent_acc.record(step_ent);
                 if (next_tok == req.eos_id) break;
                 res.completion_tokens += 1;
+                {
+                    const was_in_thinking = thinking.in_thinking;
+                    thinking.onToken(next_tok);
+                    if (req.sampler) |hook| hook.onCommitted(next_tok, was_in_thinking);
+                }
                 const act = try sink.onToken(next_tok);
                 if (act == .stop) break;
                 cur_tok = next_tok;
@@ -536,7 +1096,6 @@ pub const ServeAdapter = struct {
             res.hit_length = (res.completion_tokens >= req.max_tokens) or (cur_pos + 1 >= self.eng.cfg.max_ctx);
         } else {
             var base_tok = first_tok;
-            // Bootstrap Draft 1 at MTP pos = `cur_pos` using `(base_tok, d_target_h[0])`.
             var d1 = try mtp_mod.mtpStepBatch(&self.eng, &.{base_tok}, self.eng.d_target_h, cur_pos, true);
             var mtp_h1_ptr: DevicePtr = self.eng.d_mtp_h_out;
             var hit_eos_or_stop = false;
@@ -551,7 +1110,19 @@ pub const ServeAdapter = struct {
                 self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
                 const rem = req.max_tokens - res.completion_tokens;
                 const ctx_rem = self.eng.cfg.max_ctx - (cur_pos + 1);
-                const k_draft: usize = @intCast(@min(self.mtp_depth, @min(rem -| 1, ctx_rem -| 1)));
+                var k_draft: usize = @intCast(@min(self.mtp_depth, @min(rem -| 1, ctx_rem -| 1)));
+
+                // Cap speculative drafting at thinking budget & active mask boundaries (`#130`).
+                if (thinking.shouldForceClose()) {
+                    k_draft = 0;
+                } else {
+                    k_draft = thinking.maxDraftTokens(k_draft);
+                }
+                if (k_draft > 0) {
+                    if (req.sampler) |hook| {
+                        if (hook.needsHostLogits(thinking.in_thinking)) k_draft = 0;
+                    }
+                }
 
                 var drafts: [3]u32 = .{ d1, 0, 0 };
                 if (k_draft >= 2) {
@@ -571,26 +1142,61 @@ pub const ServeAdapter = struct {
                 self.cum_cold += vres.cold_experts;
                 res.mtp_drafted += @intCast(k_draft);
 
-                // Compute verified predictions (greedy GPU argmax or exact position-keyed rejection sampling).
-                // Early-exit on the first rejected draft so discarded verify slots skip CPU logit scanning (`#134`).
+                // Verify slots sequentially with exact thinking-budget & tool-mask guards.
                 var preds: [max_batch]u32 = vres.preds;
+                var slot_ent: [max_batch]f32 = @splat(std.math.nan(f32));
                 var acc: usize = 0;
-                if (use_sampler) {
-                    const hl = try self.ensureHostLogits();
-                    try cuda.memory.copyDtoH(std.mem.sliceAsBytes(hl[0 .. w * vocab_size]), self.eng.d_logits);
-                    for (0..w) |slot| {
-                        preds[slot] = req.sampler.?.sample(
-                            hl[slot * vocab_size .. (slot + 1) * vocab_size],
-                            @as(usize, cur_pos) + 1 + slot,
-                        );
-                        if (slot < k_draft and preds[slot] == drafts[slot]) {
-                            acc = slot + 1;
-                        } else {
-                            break;
+                var sim_think = thinking;
+                var copied_host_logits = false;
+                var hl_slice: []f32 = &.{};
+
+                for (0..w) |slot| {
+                    if (sim_think.shouldForceClose()) {
+                        preds[slot] = req.think_close_id;
+                    } else if (req.sampler) |hook| {
+                        const need_host = use_stochastic or
+                            hook.needsHostLogits(sim_think.in_thinking) or
+                            hook.blocksTop1(preds[slot], sim_think.in_thinking);
+                        if (need_host) {
+                            if (!copied_host_logits) {
+                                hl_slice = try self.ensureHostLogits();
+                                try cuda.memory.copyDtoHAsync(
+                                    std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]),
+                                    self.eng.d_logits,
+                                    self.eng.stream,
+                                );
+                                try self.eng.stream.synchronize();
+                                copied_host_logits = true;
+                            }
+                            const out = hook.sample(
+                                hl_slice[slot * vocab_size .. (slot + 1) * vocab_size],
+                                @as(usize, cur_pos) + 1 + slot,
+                                sim_think.in_thinking,
+                            );
+                            preds[slot] = out.token;
+                            slot_ent[slot] = out.entropy;
                         }
                     }
-                } else {
-                    while (acc < k_draft and preds[acc] == drafts[acc]) : (acc += 1) {}
+
+                    if (slot < k_draft and preds[slot] == drafts[slot]) {
+                        const prev_in_think = sim_think.in_thinking;
+                        const triggers_mask = if (req.sampler) |hook|
+                            hook.triggersBoundary(drafts[slot], prev_in_think)
+                        else
+                            false;
+                        sim_think.onToken(drafts[slot]);
+                        const next_needs_boundary = triggers_mask or
+                            sim_think.shouldForceClose() or
+                            (if (req.sampler) |hook| hook.needsHostLogits(sim_think.in_thinking) else false);
+                        if (next_needs_boundary) {
+                            // Stop draft acceptance right BEFORE this token so it is emitted as `bonus`,
+                            // GDP rolls back to `slot`, and the next step starts cleanly with `k_draft = 0`.
+                            break;
+                        }
+                        acc = slot + 1;
+                    } else {
+                        break;
+                    }
                 }
                 res.mtp_accepted += @intCast(acc);
 
@@ -598,6 +1204,7 @@ pub const ServeAdapter = struct {
                 var keep_acc: usize = acc;
                 var stopped_during_drafts = false;
                 for (0..acc) |i| {
+                    ent_acc.record(slot_ent[i]);
                     if (drafts[i] == req.eos_id) {
                         keep_acc = i;
                         stopped_during_drafts = true;
@@ -605,6 +1212,11 @@ pub const ServeAdapter = struct {
                         break;
                     }
                     res.completion_tokens += 1;
+                    {
+                        const was_in_thinking = thinking.in_thinking;
+                        thinking.onToken(drafts[i]);
+                        if (req.sampler) |hook| hook.onCommitted(drafts[i], was_in_thinking);
+                    }
                     const act = try sink.onToken(drafts[i]);
                     if (act == .stop or res.completion_tokens >= req.max_tokens) {
                         keep_acc = i;
@@ -614,11 +1226,9 @@ pub const ServeAdapter = struct {
                     }
                 }
 
-                // Rollback GDP state to exact `keep_acc` snapshot if needed.
                 if (keep_acc < k_draft) {
                     try mtp_mod.rollbackGdp(&self.eng, @intCast(keep_acc));
                 }
-                // Record the exact tokens fed into the target model up through `keep_acc`.
                 try self.cached_tokens.appendSlice(self.gpa, verify_toks[0 .. keep_acc + 1]);
 
                 if (stopped_during_drafts) {
@@ -631,12 +1241,18 @@ pub const ServeAdapter = struct {
 
                 // Emit the bonus target token `preds[acc]`.
                 const bonus = preds[acc];
+                ent_acc.record(slot_ent[acc]);
                 var stop_after_bonus = false;
                 if (bonus == req.eos_id) {
                     stop_after_bonus = true;
                     hit_eos_or_stop = true;
                 } else {
                     res.completion_tokens += 1;
+                    {
+                        const was_in_thinking = thinking.in_thinking;
+                        thinking.onToken(bonus);
+                        if (req.sampler) |hook| hook.onCommitted(bonus, was_in_thinking);
+                    }
                     const act = try sink.onToken(bonus);
                     if (act == .stop) {
                         stop_after_bonus = true;
@@ -674,9 +1290,16 @@ pub const ServeAdapter = struct {
             @as(f64, @floatFromInt(dec_toks)) * 1e9 / @as(f64, @floatFromInt(dec_ns))
         else
             0.0;
+        applyEntropyStats(&res, ent_acc);
         return res;
     }
 };
+
+fn applyEntropyStats(res: *GenerateResult, acc: EntropyAccumulator) void {
+    res.first_step_entropy = acc.first;
+    res.mean_entropy = acc.mean();
+    res.max_entropy = acc.max;
+}
 
 test "VramBreakdown default values are well-formed" {
     const vb: VramBreakdown = .{};
@@ -689,4 +1312,59 @@ test "firstDiffPos finds exact first diverging token index" {
     const b = [_]u32{ 1, 24, 500, 777, 25 };
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(&a, &b));
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(a[0..3], &a));
+}
+
+test "ThinkingBudgetState enforces soft [/THINK] at exact budget and caps MTP drafts (#130)" {
+    // 1. Prompt ends with [/INST] (4) -> enters thinking when model emits [THINK] (34).
+    var tb = ThinkingBudgetState.init(4, &.{ 1, 3, 100, 4 }, 34, 35);
+    try std.testing.expect(!tb.in_thinking);
+    try std.testing.expect(!tb.shouldForceClose());
+    try std.testing.expectEqual(@as(usize, 3), tb.maxDraftTokens(3));
+
+    tb.onToken(34); // [THINK]
+    try std.testing.expect(tb.in_thinking);
+    try std.testing.expectEqual(@as(u32, 0), tb.emitted);
+    try std.testing.expectEqual(@as(usize, 3), tb.maxDraftTokens(3)); // rem=4 -> max 3 drafts
+
+    tb.onToken(1001);
+    tb.onToken(1002);
+    try std.testing.expectEqual(@as(u32, 2), tb.emitted);
+    try std.testing.expectEqual(@as(usize, 1), tb.maxDraftTokens(3)); // rem=2 -> max 1 draft
+
+    tb.onToken(1003);
+    try std.testing.expectEqual(@as(usize, 0), tb.maxDraftTokens(3)); // rem=1 -> 0 drafts
+    try std.testing.expect(!tb.shouldForceClose());
+
+    tb.onToken(1004);
+    try std.testing.expectEqual(@as(u32, 4), tb.emitted);
+    try std.testing.expect(tb.shouldForceClose()); // exact budget hit -> force [/THINK]!
+
+    // Emitting [/THINK] (35) exits thinking cleanly and restores full MTP drafting.
+    tb.onToken(35);
+    try std.testing.expect(!tb.in_thinking);
+    try std.testing.expect(!tb.shouldForceClose());
+    try std.testing.expectEqual(@as(usize, 3), tb.maxDraftTokens(3));
+
+    // 2. Prompt ending directly with [THINK] starts inside thinking immediately.
+    const tb2 = ThinkingBudgetState.init(2, &.{ 1, 3, 100, 4, 34 }, 34, 35);
+    try std.testing.expect(tb2.in_thinking);
+    try std.testing.expectEqual(@as(usize, 1), tb2.maxDraftTokens(3));
+}
+
+test "EntropyAccumulator tracks first, mean, and max ignoring NaN/Inf (#130)" {
+    var acc: EntropyAccumulator = .{};
+    try std.testing.expect(acc.first == null);
+    try std.testing.expect(acc.mean() == null);
+    try std.testing.expect(acc.max == null);
+
+    acc.record(std.math.nan(f32));
+    acc.record(std.math.inf(f32));
+    try std.testing.expectEqual(@as(u32, 0), acc.count);
+
+    acc.record(1.2);
+    acc.record(0.4);
+    acc.record(2.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), acc.first.?, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), acc.mean().?, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), acc.max.?, 1e-5);
 }

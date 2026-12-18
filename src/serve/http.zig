@@ -14,11 +14,7 @@
 
 const std = @import("std");
 const log = std.log.scoped(.http);
-const tokenizer = @import("tokenizer");
-const vision = @import("vision");
 const spec_mod = @import("spec.zig");
-const common = @import("common.zig");
-const scheduler = @import("scheduler.zig");
 const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const audio_http = @import("audio_http.zig");
@@ -101,54 +97,6 @@ const ServerRuntime = struct {
     active_connections: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     concurrent: bool,
-};
-
-/// Thin shim adapting `LlmBackend` + Qwen4 BPE tokenizer for `vision_http.handleScore`.
-const VisionScoreShim = struct {
-    backend: LlmBackend,
-    tok_ptr: *const tokenizer.Tokenizer,
-
-    /// Returns the Qwen4 BPE tokenizer.
-    pub fn tok(self: VisionScoreShim) *const tokenizer.Tokenizer {
-        return self.tok_ptr;
-    }
-
-    /// Returns the advertised model identifier.
-    pub fn modelName(self: VisionScoreShim) []const u8 {
-        return self.backend.modelName();
-    }
-
-    /// Returns the maximum context length in tokens.
-    pub fn maxContext(self: VisionScoreShim) u32 {
-        return self.backend.maxContext();
-    }
-
-    /// True when multimodal vision encoding is active.
-    pub fn hasVision(self: VisionScoreShim) bool {
-        return self.backend.hasVision();
-    }
-
-    /// Forwards 1-pass VQAScore generation through `LlmBackend.generate`.
-    pub fn generate(
-        self: VisionScoreShim,
-        prompt_ids: []const u32,
-        opts: common.GenerateOptions,
-        sink: ?common.DeltaSink,
-        session_id: ?scheduler.SessionId,
-        raw_images: []vision.RgbImage,
-    ) common.Error!common.GenerateStats {
-        const stream_sink: ?llm_backend.StreamSink = if (sink) |s| .{
-            .ctx = s.ctx,
-            .onDeltaFn = s.emitFn,
-        } else null;
-        return self.backend.generate(.{
-            .kind = .chat,
-            .prompt_ids = prompt_ids,
-            .opts = opts,
-            .session_id = session_id,
-            .raw_images = raw_images,
-        }, stream_sink);
-    }
 };
 
 /// Starts the unified OpenAI-compatible HTTP/1.1 + SSE server for any `LlmBackend`
@@ -430,14 +378,7 @@ pub fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/vision/score")) {
-        if (backend.qwen4Tokenizer()) |tok_ptr| {
-            try vision_http.handleScore(gpa, io, VisionScoreShim{
-                .backend = backend,
-                .tok_ptr = tok_ptr,
-            }, req, req_id);
-        } else {
-            try transport.respondError(req, .bad_request, "vision score requires a Qwen4 --mmproj backend");
-        }
+        try vision_http.handleScoreBackend(gpa, io, backend, req, req_id);
         return;
     }
 

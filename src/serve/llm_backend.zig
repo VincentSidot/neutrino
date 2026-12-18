@@ -167,6 +167,13 @@ pub const SpeculativeStepResult = struct {
     finished: bool = false,
 };
 
+/// Per-clause raw logit + calibrated `VQAScore` output returned by `LlmBackend.scoreVision` (`#131`).
+pub const VisionClauseScore = struct {
+    logit_yes: f32,
+    logit_no: f32,
+    p_yes: f64,
+};
+
 /// Opaque identifier returned by `snapshotPrefix` and accepted by `restorePrefix`.
 pub const PrefixSnapshotId = u64;
 
@@ -297,6 +304,14 @@ pub const LlmBackend = struct {
         cancelActive: ?*const fn (ptr: *anyopaque) bool = null,
         /// Optional Qwen4 BPE tokenizer hook for native `/v1/vision/score` (`VQAScore`, `#113`).
         qwen4Tokenizer: ?*const fn (ptr: *anyopaque) ?*const tokenizer.Tokenizer = null,
+        /// Optional native 1-pass `VQAScore` hook (`POST /v1/vision/score`, `#131`).
+        scoreVision: ?*const fn (
+            ptr: *anyopaque,
+            ra: Allocator,
+            image: *const vision.RgbImage,
+            clauses: []const []const u8,
+            out_scores: []VisionClauseScore,
+        ) common.Error!void = null,
     };
 
     /// Returns static model metadata and default sampling parameters.
@@ -483,6 +498,23 @@ pub const LlmBackend = struct {
     pub fn qwen4Tokenizer(self: LlmBackend) ?*const tokenizer.Tokenizer {
         const f = self.vtable.qwen4Tokenizer orelse return null;
         return f(self.ptr);
+    }
+
+    /// True when the backend implements the unified `scoreVision` hook (`#131`).
+    pub fn hasScoreVisionHook(self: LlmBackend) bool {
+        return self.vtable.scoreVision != null;
+    }
+
+    /// Evaluates 1-pass `VQAScore` clauses against `image` via `vtable.scoreVision` (`#131`).
+    pub fn scoreVision(
+        self: LlmBackend,
+        ra: Allocator,
+        image: *const vision.RgbImage,
+        clauses: []const []const u8,
+        out_scores: []VisionClauseScore,
+    ) common.Error!void {
+        const f = self.vtable.scoreVision orelse return error.CallbackFailed;
+        return f(self.ptr, ra, image, clauses, out_scores);
     }
 };
 
@@ -946,6 +978,7 @@ const MockBackend = struct {
     speculative_steps: u32 = 0,
     next_snap_id: PrefixSnapshotId = 1,
     last_snap_len: u32 = 0,
+    vqa_score_calls: u32 = 0,
 
     const vtable_with_mm: LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -964,6 +997,7 @@ const MockBackend = struct {
         .resizeElastic = resizeElasticImpl,
         .applyVramPolicy = applyVramPolicyImpl,
         .applyVramWorkflows = applyVramWorkflowsImpl,
+        .scoreVision = scoreVisionImpl,
     };
     const vtable_text_only: LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -993,8 +1027,10 @@ const MockBackend = struct {
         };
     }
     fn capabilitiesImpl(ptr: *anyopaque) Capabilities {
+        const has_vis = cast(ptr).vision_enabled;
         return .{
-            .vision = cast(ptr).vision_enabled,
+            .vision = has_vis,
+            .vqa_score = has_vis,
             .elastic_vram = true,
             .vram_arbiter = true,
             .concurrent_http = true,
@@ -1086,6 +1122,22 @@ const MockBackend = struct {
     }
     fn applyVramWorkflowsImpl(ptr: *anyopaque, upd: VramWorkflowsUpdate) ?vram_arbiter.StatusSnapshot {
         return applyWorkflowsToArbiter(&cast(ptr).arb, upd);
+    }
+    fn scoreVisionImpl(
+        ptr: *anyopaque,
+        _: Allocator,
+        _: *const vision.RgbImage,
+        clauses: []const []const u8,
+        out_scores: []VisionClauseScore,
+    ) common.Error!void {
+        cast(ptr).vqa_score_calls += 1;
+        for (clauses, 0..) |c, i| {
+            const is_red = std.mem.find(u8, c, "red") != null;
+            out_scores[i] = if (is_red)
+                .{ .logit_yes = 4.0, .logit_no = 0.0, .p_yes = 0.98201379 }
+            else
+                .{ .logit_yes = -2.0, .logit_no = 2.0, .p_yes = 0.01798621 };
+        }
     }
 };
 
@@ -1266,7 +1318,7 @@ test "unified HTTP router dispatches /health, /v1/models, /v1/capabilities, /v1/
         const caps = try dispatchInMemoryHttp(gpa, io, llm, &mstore, "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n\r\n");
         defer gpa.free(caps);
         try std.testing.expect(std.mem.find(u8, caps, "\"vision\":true") != null);
-        try std.testing.expect(std.mem.find(u8, caps, "\"vqa_score\":false") != null);
+        try std.testing.expect(std.mem.find(u8, caps, "\"vqa_score\":true") != null);
         try std.testing.expect(std.mem.find(u8, caps, "\"hot_slabs_mib\":10000") != null);
     }
 
@@ -1354,6 +1406,23 @@ test "unified HTTP router dispatches /health, /v1/models, /v1/capabilities, /v1/
         defer gpa.free(rej);
         try std.testing.expect(std.mem.startsWith(u8, rej, "HTTP/1.1 400 Bad Request\r\n"));
         try std.testing.expectEqual(@as(u32, 0), no_vis.multimodal_calls);
+
+        // 6b. POST /v1/vision/score dispatches through `LlmBackend.scoreVision` (#131).
+        const vqa_body = try gpa.print(
+            "{{\"image\":\"data:image/x-portable-pixmap;base64,{s}\",\"clauses\":[\"Is there a red pixel?\",\"Is there a blue dog?\"]}}",
+            .{b64},
+        );
+        defer gpa.free(vqa_body);
+        const vqa_raw = try gpa.print(
+            "POST /v1/vision/score HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ vqa_body.len, vqa_body },
+        );
+        defer gpa.free(vqa_raw);
+        const vqa_res = try dispatchInMemoryHttp(gpa, io, llm, &mstore, vqa_raw);
+        defer gpa.free(vqa_res);
+        try std.testing.expect(std.mem.startsWith(u8, vqa_res, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.find(u8, vqa_res, "\"mean_score\":0.500000") != null);
+        try std.testing.expectEqual(@as(u32, 1), mock.vqa_score_calls);
     }
 
     // 7. POST /v1/completions + GET /v1/metrics

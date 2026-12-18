@@ -238,6 +238,229 @@ pub const ToolMask = struct {
     }
 };
 
+/// Per-request finite-state logit mask for Tekken v15 `[TOOL_CALLS]<name>[CALL_ID|ARGS]` (`#130`).
+/// Enforces `tool_mode` (`auto` / `none` / `required`) and `allowed_tools` subsets
+/// directly on decode logits without mutating `[AVAILABLE_TOOLS]` at position 0,
+/// preserving 100% KV prefix cache hits across mode switches.
+pub const TekkenToolMask = struct {
+    mode: ToolMode = .auto,
+    allowed_tools: []const []const u8 = &.{},
+    tool_calls_id: u32 = 9,
+    call_id_tok: u32 = 33,
+    args_id: u32 = 32,
+    think_open_id: u32 = 34,
+    think_close_id: u32 = 35,
+    eos_id: u32 = 2,
+    allow_think_open: bool = true,
+    state: State = .normal,
+    name_buf: [256]u8 = @splat(0),
+    name_len: usize = 0,
+    tool_calls_started: u32 = 0,
+    thinking_seen: bool = false,
+    required_ws_budget: u8 = 2,
+
+    /// FSM state of the Tekken tool-name matcher.
+    pub const State = enum {
+        normal,
+        in_tool_name,
+    };
+
+    /// Token ID configuration pulled dynamically from `TekkenTokenizer`.
+    pub const TokenIds = struct {
+        tool_calls_id: u32 = 9,
+        call_id_tok: u32 = 33,
+        args_id: u32 = 32,
+        think_open_id: u32 = 34,
+        think_close_id: u32 = 35,
+        eos_id: u32 = 2,
+    };
+
+    /// Creates a `TekkenToolMask` for one request.
+    pub fn init(
+        mode: ToolMode,
+        allowed_tools: []const []const u8,
+        ids: TokenIds,
+        allow_think_open: bool,
+    ) TekkenToolMask {
+        return .{
+            .mode = mode,
+            .allowed_tools = allowed_tools,
+            .tool_calls_id = ids.tool_calls_id,
+            .call_id_tok = ids.call_id_tok,
+            .args_id = ids.args_id,
+            .think_open_id = ids.think_open_id,
+            .think_close_id = ids.think_close_id,
+            .eos_id = ids.eos_id,
+            .allow_think_open = allow_think_open,
+        };
+    }
+
+    /// True when any dynamic tool constraint is configured.
+    pub fn isEnabled(self: *const TekkenToolMask) bool {
+        return self.mode != .auto or self.allowed_tools.len > 0;
+    }
+
+    /// True when the current decode step must read host logits and apply masking.
+    pub fn needsHostLogits(self: *const TekkenToolMask, in_thinking: bool) bool {
+        if (!self.isEnabled() or in_thinking) return false;
+        if (self.state == .in_tool_name) return true;
+        if (self.mode == .required and self.tool_calls_started == 0) return true;
+        return false;
+    }
+
+    /// True when a greedy GPU `top1_tok` is forbidden by the active mask.
+    pub fn blocksTop1(self: *const TekkenToolMask, top1_tok: u32, in_thinking: bool) bool {
+        if (self.needsHostLogits(in_thinking)) return true;
+        return !in_thinking and self.mode == .none and top1_tok == self.tool_calls_id;
+    }
+
+    /// True when committing `tok_id` crosses into a masked phase so MTP must stop
+    /// accepting subsequent unmasked draft tokens and drop to `k_draft = 0`.
+    pub fn triggersBoundary(self: *const TekkenToolMask, tok_id: u32, in_thinking: bool) bool {
+        if (!self.isEnabled()) return false;
+        if (!in_thinking and self.allowed_tools.len > 0 and tok_id == self.tool_calls_id) return true;
+        if (in_thinking and self.mode == .required and self.tool_calls_started == 0 and tok_id == self.think_close_id) return true;
+        return false;
+    }
+
+    /// Masks disallowed tokens in `logits` to `-inf` in place.
+    pub fn applyMask(
+        self: *const TekkenToolMask,
+        logits: []f32,
+        id_to_bytes: []const []const u8,
+        is_special: []const bool,
+        in_thinking: bool,
+    ) void {
+        if (!self.isEnabled() or in_thinking) return;
+        const n = @min(logits.len, @min(id_to_bytes.len, is_special.len));
+
+        if (self.mode == .none) {
+            if (self.tool_calls_id < logits.len) logits[self.tool_calls_id] = -std.math.inf(f32);
+            return;
+        }
+
+        if (self.state == .in_tool_name and self.allowed_tools.len > 0) {
+            const prefix = self.name_buf[0..self.name_len];
+            var exact_match = false;
+            var first_ok: [4]u64 = @splat(0);
+            for (self.allowed_tools) |name| {
+                if (name.len == 0) continue;
+                if (std.mem.eql(u8, prefix, name)) {
+                    exact_match = true;
+                } else if (prefix.len < name.len and std.mem.startsWith(u8, name, prefix)) {
+                    const b = name[prefix.len];
+                    first_ok[b >> 6] |= (@as(u64, 1) << @as(u6, @truncate(b)));
+                }
+            }
+            const has_cont = (first_ok[0] | first_ok[1] | first_ok[2] | first_ok[3]) != 0;
+
+            var kept: usize = 0;
+            var best_fallback_id: usize = 0;
+            var best_fallback_val: f32 = -std.math.inf(f32);
+            for (0..n) |id| {
+                const v = logits[id];
+                if (v > best_fallback_val) {
+                    best_fallback_val = v;
+                    best_fallback_id = id;
+                }
+                if (exact_match and (id == self.call_id_tok or id == self.args_id)) {
+                    kept += 1;
+                    continue;
+                }
+                if (is_special[id] or !has_cont) {
+                    logits[id] = -std.math.inf(f32);
+                    continue;
+                }
+                const piece = id_to_bytes[id];
+                if (piece.len == 0) {
+                    logits[id] = -std.math.inf(f32);
+                    continue;
+                }
+                const b0 = piece[0];
+                if ((first_ok[b0 >> 6] & (@as(u64, 1) << @as(u6, @truncate(b0)))) == 0 or
+                    !isTekkenNamePieceAllowed(prefix, piece, self.allowed_tools))
+                {
+                    logits[id] = -std.math.inf(f32);
+                } else {
+                    kept += 1;
+                }
+            }
+            if (n < logits.len) {
+                for (n..logits.len) |id| logits[id] = -std.math.inf(f32);
+            }
+            if (kept == 0 and n > 0) {
+                if (self.args_id < logits.len) {
+                    logits[self.args_id] = 0.0;
+                } else {
+                    logits[best_fallback_id] = best_fallback_val;
+                }
+            }
+            return;
+        }
+
+        if (self.mode == .required and self.tool_calls_started == 0 and self.state == .normal) {
+            const allow_think = !self.thinking_seen and self.allow_think_open;
+            for (0..logits.len) |id| {
+                if (id == self.tool_calls_id) continue;
+                if (allow_think and id == self.think_open_id) continue;
+                if (self.required_ws_budget > 0 and id < n and !is_special[id] and isShortAsciiWhitespace(id_to_bytes[id])) {
+                    continue;
+                }
+                logits[id] = -std.math.inf(f32);
+            }
+        }
+    }
+
+    /// Advances the FSM after `tok_id` is committed to the output stream.
+    pub fn onToken(self: *TekkenToolMask, tok_id: u32, piece: []const u8, in_thinking: bool) void {
+        if (tok_id == self.think_open_id or tok_id == self.think_close_id) {
+            self.thinking_seen = true;
+        }
+        if (!self.isEnabled() or in_thinking) return;
+
+        if (self.state == .normal) {
+            if (tok_id == self.tool_calls_id) {
+                self.tool_calls_started += 1;
+                if (self.allowed_tools.len > 0) {
+                    self.state = .in_tool_name;
+                    self.name_len = 0;
+                }
+            } else if (self.mode == .required and self.tool_calls_started == 0 and tok_id != self.think_open_id) {
+                if (self.required_ws_budget > 0) self.required_ws_budget -= 1;
+            }
+            return;
+        }
+
+        if (tok_id == self.call_id_tok or tok_id == self.args_id or tok_id == self.eos_id) {
+            self.state = .normal;
+            self.name_len = 0;
+            return;
+        }
+        const avail = self.name_buf.len - self.name_len;
+        const copy_len = @min(avail, piece.len);
+        if (copy_len > 0) {
+            @memcpy(self.name_buf[self.name_len .. self.name_len + copy_len], piece[0..copy_len]);
+            self.name_len += copy_len;
+        }
+        if (self.name_len >= self.name_buf.len) {
+            self.state = .normal;
+            self.name_len = 0;
+        }
+    }
+};
+
+fn isTekkenNamePieceAllowed(prefix: []const u8, piece: []const u8, allowed_tools: []const []const u8) bool {
+    for (allowed_tools) |name| {
+        if (name.len == 0 or prefix.len + piece.len > name.len) continue;
+        if (std.mem.startsWith(u8, name, prefix) and
+            std.mem.eql(u8, name[prefix.len .. prefix.len + piece.len], piece))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn isShortAsciiWhitespace(piece: []const u8) bool {
     if (piece.len == 0 or piece.len > 4) return false;
     for (piece) |b| {
@@ -415,4 +638,126 @@ test "ToolMask gracefully falls back instead of panicking when allowed_tools is 
     // Must not crash or produce an all-`-inf` distribution; falls back to `tool_call_end_id` (1).
     try std.testing.expect(std.math.isFinite(logits[1]));
     try std.testing.expect(!std.math.isFinite(logits[2]));
+}
+
+test "TekkenToolMask enforces mode none, required after [/THINK], and allowed_tools subsets (#130)" {
+    // Synthetic Tekken v15 vocab:
+    // 0: "[TOOL_CALLS]", 1: "[CALL_ID]", 2: "[ARGS]", 3: "[THINK]", 4: "[/THINK]",
+    // 5: "read", 6: "_file", 7: "bash", 8: "hello", 9: " "
+    const vocab = [_][]const u8{
+        "[TOOL_CALLS]",
+        "[CALL_ID]",
+        "[ARGS]",
+        "[THINK]",
+        "[/THINK]",
+        "read",
+        "_file",
+        "bash",
+        "hello",
+        " ",
+    };
+    const is_sp = [_]bool{ true, true, true, true, true, false, false, false, false, false };
+    const ids: TekkenToolMask.TokenIds = .{
+        .tool_calls_id = 0,
+        .call_id_tok = 1,
+        .args_id = 2,
+        .think_open_id = 3,
+        .think_close_id = 4,
+        .eos_id = 99,
+    };
+
+    // 1. mode = none blocks [TOOL_CALLS] outside thinking, never inside thinking.
+    {
+        const m = TekkenToolMask.init(.none, &.{}, ids, true);
+        try std.testing.expect(m.blocksTop1(0, false));
+        try std.testing.expect(!m.blocksTop1(8, false));
+        try std.testing.expect(!m.blocksTop1(0, true));
+        var logits = [_]f32{ 50, 1, 1, 1, 1, 1, 1, 1, 5, 1 };
+        m.applyMask(&logits, &vocab, &is_sp, false);
+        try std.testing.expect(!std.math.isFinite(logits[0]));
+        try std.testing.expect(std.math.isFinite(logits[8]));
+    }
+
+    // 2. mode = required allows [THINK] first, then forces [TOOL_CALLS] once [/THINK] closes.
+    {
+        var m = TekkenToolMask.init(.required, &.{"read_file"}, ids, true);
+        try std.testing.expect(m.needsHostLogits(false));
+        var l0 = [_]f32{ 2, 1, 1, 9, 1, 1, 1, 1, 99, 1 };
+        m.applyMask(&l0, &vocab, &is_sp, false);
+        try std.testing.expect(std.math.isFinite(l0[0])); // [TOOL_CALLS] allowed
+        try std.testing.expect(std.math.isFinite(l0[3])); // [THINK] allowed initially
+        try std.testing.expect(!std.math.isFinite(l0[8])); // prose blocked
+
+        // Model opens [THINK] -> free inside thinking; [/THINK] triggers boundary!
+        m.onToken(3, vocab[3], false);
+        try std.testing.expect(!m.needsHostLogits(true));
+        try std.testing.expect(m.triggersBoundary(4, true));
+        m.onToken(4, vocab[4], true);
+        try std.testing.expect(m.thinking_seen);
+
+        // After [/THINK], [THINK] is no longer allowed; only [TOOL_CALLS] (+ ws) allowed.
+        m.required_ws_budget = 0;
+        var l1 = [_]f32{ 2, 1, 1, 99, 1, 1, 1, 1, 99, 99 };
+        m.applyMask(&l1, &vocab, &is_sp, false);
+        try std.testing.expect(std.math.isFinite(l1[0]));
+        try std.testing.expect(!std.math.isFinite(l1[3]));
+        try std.testing.expect(!std.math.isFinite(l1[8]));
+        try std.testing.expect(!std.math.isFinite(l1[9]));
+
+        // Commit [TOOL_CALLS] -> enters .in_tool_name for "read_file".
+        try std.testing.expect(m.triggersBoundary(0, false));
+        m.onToken(0, vocab[0], false);
+        try std.testing.expectEqual(TekkenToolMask.State.in_tool_name, m.state);
+
+        // Step A: only "read" (5) allowed; "bash" (7) and [ARGS] (2) blocked!
+        var la = [_]f32{ 1, 99, 99, 1, 1, 3, 1, 88, 77, 1 };
+        m.applyMask(&la, &vocab, &is_sp, false);
+        try std.testing.expect(std.math.isFinite(la[5]));
+        try std.testing.expect(!std.math.isFinite(la[7]));
+        try std.testing.expect(!std.math.isFinite(la[2]));
+        m.onToken(5, vocab[5], false);
+
+        // Step B: only "_file" (6) allowed.
+        var lb = [_]f32{ 1, 99, 99, 1, 1, 1, 4, 88, 77, 1 };
+        m.applyMask(&lb, &vocab, &is_sp, false);
+        try std.testing.expect(std.math.isFinite(lb[6]));
+        try std.testing.expect(!std.math.isFinite(lb[1]));
+        m.onToken(6, vocab[6], false);
+
+        // Step C: exact match "read_file" -> ONLY [CALL_ID] (1) or [ARGS] (2) allowed!
+        var lc = [_]f32{ 1, 5, 6, 1, 1, 99, 99, 99, 99, 1 };
+        m.applyMask(&lc, &vocab, &is_sp, false);
+        try std.testing.expect(std.math.isFinite(lc[1]));
+        try std.testing.expect(std.math.isFinite(lc[2]));
+        try std.testing.expect(!std.math.isFinite(lc[5]));
+        try std.testing.expect(!std.math.isFinite(lc[8]));
+
+        // Commit [CALL_ID] -> returns cleanly to .normal with 0 overhead!
+        m.onToken(1, vocab[1], false);
+        try std.testing.expectEqual(TekkenToolMask.State.normal, m.state);
+        try std.testing.expect(!m.needsHostLogits(false));
+    }
+
+    // 3. Overlapping tool names ("read" and "read_file") allow both continuation and termination.
+    {
+        var m = TekkenToolMask.init(.auto, &.{ "read", "read_file" }, ids, false);
+        m.onToken(0, vocab[0], false);
+        m.onToken(5, vocab[5], false); // prefix = "read"
+        var l = [_]f32{ 1, 2, 3, 1, 1, 99, 4, 99, 99, 1 };
+        m.applyMask(&l, &vocab, &is_sp, false);
+        try std.testing.expect(std.math.isFinite(l[1])); // [CALL_ID] for "read"
+        try std.testing.expect(std.math.isFinite(l[2])); // [ARGS] for "read"
+        try std.testing.expect(std.math.isFinite(l[6])); // "_file" for "read_file"
+        try std.testing.expect(!std.math.isFinite(l[7])); // "bash" blocked
+    }
+
+    // 4. Unspellable tool name gracefully falls back to [ARGS] instead of all -inf.
+    {
+        var m = TekkenToolMask.init(.auto, &.{"zzz_missing"}, ids, false);
+        m.onToken(0, vocab[0], false);
+        var l = [_]f32{ 1, 1, 1, 1, 1, 5, 5, 5, 5, 1 };
+        m.applyMask(&l, &vocab, &is_sp, false);
+        try std.testing.expect(std.math.isFinite(l[2]));
+        try std.testing.expect(!std.math.isFinite(l[8]));
+    }
 }

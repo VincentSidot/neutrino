@@ -13,6 +13,8 @@ const vision = @import("vision");
 const common = @import("common.zig");
 const openai = @import("openai.zig");
 const transport = @import("http_transport.zig");
+const scheduler = @import("scheduler.zig");
+const llm_backend = @import("llm_backend.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -297,6 +299,166 @@ pub fn handleScore(
         "vision score #{d}: clauses={d} mean={d:.4} elapsed={d:.1}ms",
         .{ req_id, payload.clauses.len, mean_score, elapsed_ms },
     );
+}
+
+/// Thin shim adapting Qwen4 `LlmBackend` + BPE tokenizer for legacy `handleScore`.
+const Qwen4ScoreShim = struct {
+    backend: llm_backend.LlmBackend,
+    tok_ptr: *const tokenizer.Tokenizer,
+
+    /// Returns the Qwen4 BPE tokenizer.
+    pub fn tok(self: Qwen4ScoreShim) *const tokenizer.Tokenizer {
+        return self.tok_ptr;
+    }
+
+    /// Returns the advertised model identifier.
+    pub fn modelName(self: Qwen4ScoreShim) []const u8 {
+        return self.backend.modelName();
+    }
+
+    /// Returns the maximum context length in tokens.
+    pub fn maxContext(self: Qwen4ScoreShim) u32 {
+        return self.backend.maxContext();
+    }
+
+    /// True when multimodal vision encoding is active.
+    pub fn hasVision(self: Qwen4ScoreShim) bool {
+        return self.backend.hasVision();
+    }
+
+    /// Forwards 1-pass VQAScore generation through `LlmBackend.generate`.
+    pub fn generate(
+        self: Qwen4ScoreShim,
+        prompt_ids: []const u32,
+        opts: common.GenerateOptions,
+        sink: ?common.DeltaSink,
+        session_id: ?scheduler.SessionId,
+        raw_images: []vision.RgbImage,
+    ) common.Error!common.GenerateStats {
+        const stream_sink: ?llm_backend.StreamSink = if (sink) |s| .{
+            .ctx = s.ctx,
+            .onDeltaFn = s.emitFn,
+        } else null;
+        return self.backend.generate(.{
+            .kind = .chat,
+            .prompt_ids = prompt_ids,
+            .opts = opts,
+            .session_id = session_id,
+            .raw_images = raw_images,
+        }, stream_sink);
+    }
+};
+
+/// Unified `POST /v1/vision/score` handler for any `LlmBackend` (`#113`, `#131`).
+/// Uses `backend.scoreVision` when implemented (e.g. NemoChonk Pixtral 1-pass VQAScore),
+/// or falls back to the Qwen4 BPE `probe_logit_ids` path when `backend.qwen4Tokenizer()` is present.
+pub fn handleScoreBackend(
+    gpa: Allocator,
+    io: std.Io,
+    backend: llm_backend.LlmBackend,
+    req: *std.http.Server.Request,
+    req_id: u64,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (!backend.hasVision() or !backend.capabilities().vqa_score) {
+        try transport.respondError(req, .not_implemented, "vision scoring requires a vision-enabled backend");
+        return;
+    }
+
+    if (backend.hasScoreVisionHook()) {
+        const t0 = std.Io.Timestamp.now(io, .awake);
+
+        var req_arena = std.heap.ArenaAllocator.init(gpa);
+        defer req_arena.deinit();
+        const ra = req_arena.allocator();
+
+        const body = (try transport.readBodyOr413(ra, req, false)) orelse return;
+        const parsed = parseScoreRequest(ra, body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidJson => {
+                try transport.respondError(req, .bad_request, "invalid JSON payload");
+                return;
+            },
+            error.EmptyImage => {
+                try transport.respondError(req, .bad_request, "image must not be empty");
+                return;
+            },
+            error.EmptyClauses => {
+                try transport.respondError(req, .bad_request, "clauses must not be empty");
+                return;
+            },
+            error.TooManyClauses => {
+                try transport.respondError(req, .bad_request, "clauses exceeds maximum of 32");
+                return;
+            },
+            error.InvalidClause => {
+                try transport.respondError(req, .bad_request, "clauses must be non-empty UTF-8 strings");
+                return;
+            },
+        };
+        const payload = parsed.value;
+
+        var base_img = vision.image.decodeDataUri(gpa, payload.image) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                return;
+            },
+        };
+        defer if (base_img.pixels.len > 0) base_img.deinit(gpa);
+
+        var raw_scores: [max_clauses]llm_backend.VisionClauseScore = undefined;
+        backend.scoreVision(ra, &base_img, payload.clauses, raw_scores[0..payload.clauses.len]) catch |err| {
+            log.err("vision score #{d} failed: {t}", .{ req_id, err });
+            const msg = switch (err) {
+                error.ContextExceeded => "prompt exceeds max_ctx",
+                error.EmptyPrompt => "empty prompt",
+                else => "vision scoring failed",
+            };
+            try transport.respondError(req, .bad_request, msg);
+            return;
+        };
+
+        var scores_buf: [max_clauses]ClauseScore = undefined;
+        var score_sum: f64 = 0.0;
+        for (payload.clauses, 0..) |clause, idx| {
+            const rs = raw_scores[idx];
+            scores_buf[idx] = .{
+                .clause = clause,
+                .p_yes = rs.p_yes,
+                .logit_yes = rs.logit_yes,
+                .logit_no = rs.logit_no,
+            };
+            score_sum += rs.p_yes;
+        }
+
+        const elapsed_ns: u64 = @intCast(@max(@as(i96, 1), t0.untilNow(io, .awake).toNanoseconds()));
+        const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1e6;
+        const mean_score = score_sum / @as(f64, @floatFromInt(payload.clauses.len));
+
+        const resp_body = try formatScoreResponseJson(
+            ra,
+            backend.modelName(),
+            scores_buf[0..payload.clauses.len],
+            mean_score,
+            elapsed_ms,
+        );
+        try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        log.info(
+            "vision score #{d}: clauses={d} mean={d:.4} elapsed={d:.1}ms",
+            .{ req_id, payload.clauses.len, mean_score, elapsed_ms },
+        );
+        return;
+    }
+
+    if (backend.qwen4Tokenizer()) |tok_ptr| {
+        try handleScore(gpa, io, Qwen4ScoreShim{
+            .backend = backend,
+            .tok_ptr = tok_ptr,
+        }, req, req_id);
+        return;
+    }
+
+    try transport.respondError(req, .not_implemented, "vision scoring is not supported by this backend");
 }
 
 test "parseScoreRequest accepts valid payloads and rejects invalid inputs (#113)" {

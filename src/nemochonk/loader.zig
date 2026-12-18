@@ -1,25 +1,31 @@
-//! Sharded Safetensors `mmap` + online `BF16 -> Q8_0` GPU loader for NemoChonk-Nano-95B-A7B (`#116`).
+//! Sharded Safetensors `mmap` + multi-threaded streaming `BF16 -> Q8_0 / Q4_0`
+//! GPU loader for NemoChonk-Nano-95B-A7B (`#116`, `#127`).
 //!
 //! Memory architecture on RTX 3090 (24 GiB VRAM, <= 22 GiB peak) + 62 GiB DDR4:
-//!   - All 4 safetensors shards (`63.3 GB`) are `mmap`'d read-only (`MAP.SHARED`, 0 pinned RAM):
+//!   - All 4 safetensors shards (`63.3 GB`) are `mmap`'d read-only via the shared
+//!     `weights.safetensors_loader.SafetensorsLoader` (`MAP.SHARED`, 0 pinned RAM):
 //!     - `tok_embeddings.weight` (`1.54 GiB` BF16): read 1 row (`6 KiB`) per token on CPU (`0 MiB` VRAM).
-//!     - `14,336` routed MXFP4 experts (`44.6 GiB` U8): directly addressable by CPU AVX2 pointers
-//!       (`ExpertMmapPtrs`) AND streamed on demand into the GPU hot-expert slab cache!
-//!   - All `1,051` dense BF16 backbone projections + `output.weight` (`7.81 GiB` BF16) are
-//!     quantized online to `q8_0_rows` (`~4.15 GiB` VRAM) in one contiguous GPU buffer!
+//!     - `14,848` routed MXFP4 experts (`46.2 GiB` U8): directly addressable by CPU AVX2 pointers
+//!       (`ExpertMmapPtrs`) AND streamed on demand into the GPU hot-expert slab cache.
+//!   - Dense BF16 backbone projections + `output.weight` (`7.81 GiB` BF16) are
+//!     quantized online in parallel (`QuantPool`, up to 8 SIMD workers) into double-buffered
+//!     pinned staging (`2 x 16 MiB`) overlapped with async PCIe HtoD DMA into one contiguous
+//!     GPU buffer (`~4.58 GiB` VRAM for `Q8_0` trunk + `Q8_0`/`Q4_0` LM head + MTP).
 //!   - Small norms, wide-residual logits, conv1d weights, GDP decay params, and router biases
 //!     live in one contiguous FP32 GPU buffer (`~16 MiB` VRAM).
 
 const std = @import("std");
 const log = std.log.scoped(.nemochonk_loader);
 const cuda = @import("cuda");
-const quant = @import("quant");
 const weights = @import("weights");
 const dsa = @import("dsa_indexer.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
-const SafetensorsFile = weights.safetensors.SafetensorsFile;
+const sf_loader = weights.safetensors_loader;
+const SafetensorsLoader = sf_loader.SafetensorsLoader;
+const QuantPool = sf_loader.QuantPool;
+const VramBudgetTracker = sf_loader.VramBudgetTracker;
 
 /// Total logical ML5 decoder blocks parsed from `hybrid_layer_pattern`.
 pub const num_blocks: usize = 40;
@@ -52,7 +58,7 @@ pub const Error = error{
     TensorNotFound,
     VramLimitExceeded,
     OutOfMemory,
-} || cuda.Error || weights.safetensors.Error;
+} || cuda.Error || weights.safetensors.Error || sf_loader.Error;
 
 /// Attention mixer type for one decoder block.
 pub const MixerKind = enum { gdp, mqa };
@@ -165,12 +171,6 @@ pub const BlockWeights = struct {
     moe_ffn: MoeFfnWeights = .{},
 };
 
-const MappedShard = struct {
-    name: []u8,
-    sf: SafetensorsFile,
-    mapped: []align(std.heap.page_size_min) const u8,
-};
-
 /// Parses Mistral's `hybrid_layer_pattern` into the 40 logical decoder blocks.
 pub fn parseHybridPattern(pattern: []const u8) Error![num_blocks]BlockSpec {
     var out: [num_blocks]BlockSpec = undefined;
@@ -236,37 +236,233 @@ fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) Error![]const u8 
     return std.mem.print(buf, fmt, args) catch return error.InvalidArchitecture;
 }
 
+fn align16(v: usize) usize {
+    return (v + 15) & ~@as(usize, 15);
+}
+
 fn align256(v: usize) usize {
     return (v + 255) & ~@as(usize, 255);
 }
 
 fn q8Bytes(rows: usize, cols: usize) usize {
-    return align256(rows * (cols + (cols / 32) * 2));
+    return align256(rows * sf_loader.q8RowBytes(cols));
 }
 
 fn q4Bytes(rows: usize, cols: usize) usize {
-    return align256(rows * (cols / 2 + (cols / 32) * 2));
+    return align256(rows * sf_loader.q4RowBytes(cols));
 }
 
 fn f32Bytes(n: usize) usize {
     return align256(n * 4);
 }
 
-fn getSlice(shs: []const MappedShard, map: *const std.StringHashMapUnmanaged(u16), name: []const u8) Error![]const u8 {
-    const sid = map.get(name) orelse return error.TensorNotFound;
-    const sh = &shs[sid];
-    const info = try sh.sf.get(name);
-    const start: usize = @intCast(sh.sf.data_offset + info.offset);
-    const len: usize = @intCast(info.byte_len);
-    return sh.mapped[start..][0..len];
-}
+/// Double-buffered pinned staging (`2 x 16 MiB`) + persistent multi-threaded
+/// `QuantPool` overlapping CPU `BF16 -> Q8_0/Q4_0/F32` quantization with async
+/// PCIe HtoD DMA on a dedicated non-blocking CUDA stream.
+const PipelinedUploader = struct {
+    const slot_bytes: usize = 16 * 1024 * 1024;
+    const flush_threshold: usize = 8 * 1024 * 1024;
+
+    const PendingCopy = struct {
+        buf_off: usize,
+        dst: DevicePtr,
+        len: usize,
+    };
+
+    loader: *const SafetensorsLoader,
+    pool: *QuantPool,
+    bufs: [2]cuda.memory.HostBuffer,
+    copy_stream: cuda.Stream,
+    evs: [2]cuda.Event,
+    in_flight: [2]bool = .{ false, false },
+    slot: usize = 0,
+    used: usize = 0,
+    pending: [256]PendingCopy = undefined,
+    n_pending: usize = 0,
+
+    fn init(gpa: Allocator, io: std.Io, loader: *const SafetensorsLoader) Error!PipelinedUploader {
+        const pool = try QuantPool.init(gpa, io, 0);
+        errdefer pool.deinit();
+
+        const buf0 = try cuda.memory.allocHost(slot_bytes);
+        errdefer cuda.memory.freeHost(buf0) catch |err| log.warn("nemochonk stage0 freeHost failed: {t}", .{err});
+        const buf1 = try cuda.memory.allocHost(slot_bytes);
+        errdefer cuda.memory.freeHost(buf1) catch |err| log.warn("nemochonk stage1 freeHost failed: {t}", .{err});
+
+        const copy_stream = try cuda.Stream.create(.{ .non_blocking = true });
+        errdefer copy_stream.destroy() catch |err| log.warn("nemochonk upload stream destroy failed: {t}", .{err});
+
+        const ev0 = try cuda.Event.create(.{ .disable_timing = true });
+        errdefer ev0.destroy() catch |err| log.warn("nemochonk upload ev0 destroy failed: {t}", .{err});
+        const ev1 = try cuda.Event.create(.{ .disable_timing = true });
+        errdefer ev1.destroy() catch |err| log.warn("nemochonk upload ev1 destroy failed: {t}", .{err});
+
+        return .{
+            .loader = loader,
+            .pool = pool,
+            .bufs = .{ buf0, buf1 },
+            .copy_stream = copy_stream,
+            .evs = .{ ev0, ev1 },
+        };
+    }
+
+    fn deinit(self: *PipelinedUploader) void {
+        self.copy_stream.synchronize() catch |err| log.warn("nemochonk upload stream sync failed: {t}", .{err});
+        self.evs[1].destroy() catch |err| log.warn("nemochonk upload ev1 destroy failed: {t}", .{err});
+        self.evs[0].destroy() catch |err| log.warn("nemochonk upload ev0 destroy failed: {t}", .{err});
+        self.copy_stream.destroy() catch |err| log.warn("nemochonk upload stream destroy failed: {t}", .{err});
+        cuda.memory.freeHost(self.bufs[1]) catch |err| log.warn("nemochonk stage1 freeHost failed: {t}", .{err});
+        cuda.memory.freeHost(self.bufs[0]) catch |err| log.warn("nemochonk stage0 freeHost failed: {t}", .{err});
+        self.pool.deinit();
+    }
+
+    fn finish(self: *PipelinedUploader) Error!void {
+        try self.flushSlot();
+        try self.copy_stream.synchronize();
+        self.in_flight = .{ false, false };
+    }
+
+    fn ensureSlotReady(self: *PipelinedUploader) Error!void {
+        if (self.in_flight[self.slot]) {
+            try self.evs[self.slot].synchronize();
+            self.in_flight[self.slot] = false;
+        }
+    }
+
+    fn flushSlot(self: *PipelinedUploader) Error!void {
+        if (self.n_pending == 0) return;
+        for (self.pending[0..self.n_pending]) |p| {
+            try cuda.memory.copyHtoDAsync(p.dst, self.bufs[self.slot][p.buf_off .. p.buf_off + p.len], self.copy_stream);
+        }
+        try self.evs[self.slot].record(self.copy_stream);
+        self.in_flight[self.slot] = true;
+        self.slot ^= 1;
+        self.used = 0;
+        self.n_pending = 0;
+    }
+
+    fn queueCopy(self: *PipelinedUploader, buf_off: usize, dst: DevicePtr, len: usize) void {
+        if (len == 0) return;
+        if (self.n_pending > 0) {
+            const prev = &self.pending[self.n_pending - 1];
+            if (prev.dst + prev.len == dst and prev.buf_off + prev.len == buf_off) {
+                prev.len += len;
+                return;
+            }
+        }
+        self.pending[self.n_pending] = .{ .buf_off = buf_off, .dst = dst, .len = len };
+        self.n_pending += 1;
+    }
+
+    fn uploadF32(self: *PipelinedUploader, dst: DevicePtr, name: []const u8) Error!void {
+        const ts = try self.loader.getTensor(name);
+        const n: usize = @intCast(ts.info.numel());
+        const elem_bytes: usize = switch (ts.info.dtype) {
+            .f32 => 4,
+            .bf16, .f16 => 2,
+            .i8, .u8, .i16, .i32, .i64 => return error.UnsupportedDType,
+        };
+        var done: usize = 0;
+        while (done < n) {
+            if (self.n_pending == self.pending.len or align16(self.used) + 16 > slot_bytes) {
+                try self.flushSlot();
+            }
+            try self.ensureSlotReady();
+            const off = align16(self.used);
+            const take = @min(n - done, (slot_bytes - off) / 4);
+            const out_bytes = take * 4;
+            const dst_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, self.bufs[self.slot][off .. off + out_bytes]));
+            try sf_loader.convertBytesToF32(
+                ts.info.dtype,
+                ts.bytes[done * elem_bytes ..][0 .. take * elem_bytes],
+                dst_f32,
+            );
+            self.queueCopy(off, dst + done * 4, out_bytes);
+            self.used = off + out_bytes;
+            done += take;
+            if (self.used >= flush_threshold or done < n) try self.flushSlot();
+        }
+    }
+
+    fn uploadQ8(self: *PipelinedUploader, dst: DevicePtr, name: []const u8, rows: usize, cols: usize) Error!void {
+        const ts = try self.loader.getTensor(name);
+        const row_dst = sf_loader.q8RowBytes(cols);
+        const row_src = cols * 2;
+        if (ts.bytes.len != rows * row_src) return error.OutOfBounds;
+
+        var r: usize = 0;
+        while (r < rows) {
+            const aligned = align16(self.used);
+            const need_flush = self.n_pending == self.pending.len or
+                aligned + row_dst > slot_bytes or
+                (self.used >= flush_threshold / 2 and (rows - r) * row_dst > slot_bytes - aligned);
+            if (need_flush) try self.flushSlot();
+
+            try self.ensureSlotReady();
+            const off = align16(self.used);
+            const take = @min(rows - r, (slot_bytes - off) / row_dst);
+            const n_bytes = take * row_dst;
+            const src_chunk = ts.bytes[r * row_src ..][0 .. take * row_src];
+            const dst_chunk = self.bufs[self.slot][off..][0..n_bytes];
+            switch (ts.info.dtype) {
+                .bf16 => self.pool.quantizeBf16ToQ80(src_chunk, dst_chunk, take, cols),
+                .f16 => self.pool.quantizeF16ToQ80(src_chunk, dst_chunk, take, cols),
+                .f32, .i8, .u8, .i16, .i32, .i64 => return error.UnsupportedDType,
+            }
+            self.queueCopy(off, dst + r * row_dst, n_bytes);
+            self.used = off + n_bytes;
+            r += take;
+            if (self.used >= flush_threshold or r < rows) try self.flushSlot();
+        }
+    }
+
+    /// Streams `output.weight` once from `mmap`, quantizing each row chunk into
+    /// both `Q8_0` (`dst_q8`) and compact symmetric `Q4_0` (`dst_q4`) in parallel.
+    fn uploadQ8AndQ4(
+        self: *PipelinedUploader,
+        dst_q8: DevicePtr,
+        dst_q4: DevicePtr,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+    ) Error!void {
+        const ts = try self.loader.getTensor(name);
+        if (ts.info.dtype != .bf16) return error.UnsupportedDType;
+        const row_q8 = sf_loader.q8RowBytes(cols);
+        const row_q4 = sf_loader.q4RowBytes(cols);
+        const row_src = cols * 2;
+        if (ts.bytes.len != rows * row_src) return error.OutOfBounds;
+
+        const cap_rows = @max(@as(usize, 1), (slot_bytes - 16) / (row_q8 + row_q4));
+        var r: usize = 0;
+        while (r < rows) {
+            if (self.used > 0) try self.flushSlot();
+            try self.ensureSlotReady();
+            const take = @min(rows - r, cap_rows);
+            const q8_len = take * row_q8;
+            const q4_off = align16(q8_len);
+            const q4_len = take * row_q4;
+            const src_chunk = ts.bytes[r * row_src ..][0 .. take * row_src];
+            self.pool.quantizeBf16ToQ80AndQ40(
+                src_chunk,
+                self.bufs[self.slot][0..q8_len],
+                self.bufs[self.slot][q4_off..][0..q4_len],
+                take,
+                cols,
+            );
+            self.queueCopy(0, dst_q8 + r * row_q8, q8_len);
+            self.queueCopy(q4_off, dst_q4 + r * row_q4, q4_len);
+            self.used = q4_off + q4_len;
+            r += take;
+            try self.flushSlot();
+        }
+    }
+};
 
 /// Holds `mmap`'d safetensors shards, GPU dense weights, and CPU/GPU expert tables.
 pub const Checkpoint = struct {
     gpa: Allocator,
-    shards: []MappedShard,
-    tensor_to_shard: std.StringHashMapUnmanaged(u16),
-    name_arena: std.heap.ArenaAllocator,
+    sf: SafetensorsLoader,
 
     /// Raw BF16 `tok_embeddings.weight [262144, 3072]` in CPU `mmap` (`0 MiB` VRAM).
     tok_embeddings_bf16: []const u8,
@@ -289,96 +485,18 @@ pub const Checkpoint = struct {
     /// Compact `Q4_0` copy (`432 MiB`) of `output.weight` for 2x faster lossless MTP drafting.
     lm_head_q4: DevicePtr,
 
-    /// Opens the 4-shard checkpoint directory, `mmap`s shards, and uploads dense weights to GPU.
+    /// Opens the sharded checkpoint directory, `mmap`s shards, and streams dense weights to GPU.
     pub fn load(gpa: Allocator, io: std.Io, model_dir: []const u8, vram_ceiling_bytes: u64) Error!Checkpoint {
         const pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
         const specs = try parseHybridPattern(pattern);
 
-        // 1. Parse consolidated.safetensors.index.json
-        const idx_path = try gpa.print("{s}/consolidated.safetensors.index.json", .{model_dir});
-        defer gpa.free(idx_path);
-        const idx_file = std.Io.Dir.cwd().openFile(io, idx_path, .{ .mode = .read_only }) catch return error.OpenFailed;
-        defer idx_file.close(io);
-        const idx_stat = idx_file.stat(io) catch return error.ReadFailed;
-        const idx_raw = try gpa.alloc(u8, @intCast(idx_stat.size));
-        defer gpa.free(idx_raw);
-        if ((idx_file.readPositionalAll(io, idx_raw, 0) catch return error.ReadFailed) != idx_raw.len) return error.ReadFailed;
+        // 1. Open and read-only mmap all checkpoint shards (zero pinned RAM for cold tensors)
+        var sf = try SafetensorsLoader.open(gpa, io, model_dir);
+        errdefer sf.deinit();
 
-        var parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{}) catch return error.InvalidJson;
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidJson;
-        const wm_v = parsed.value.object.get("weight_map") orelse return error.InvalidJson;
-        if (wm_v != .object) return error.InvalidJson;
+        const tok_emb = try sf.getTensorBytes("tok_embeddings.weight");
 
-        var name_arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer name_arena.deinit();
-        const aa = name_arena.allocator();
-
-        // Collect unique shard filenames
-        var shard_names: std.ArrayList([]const u8) = .empty;
-        defer shard_names.deinit(gpa);
-        var shard_lookup: std.StringHashMapUnmanaged(u16) = .empty;
-        defer shard_lookup.deinit(gpa);
-
-        var tensor_to_shard: std.StringHashMapUnmanaged(u16) = .empty;
-        errdefer tensor_to_shard.deinit(gpa);
-        try tensor_to_shard.ensureTotalCapacity(gpa, @intCast(wm_v.object.count()));
-
-        var it = wm_v.object.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* != .string) continue;
-            const fn_str = entry.value_ptr.*.string;
-            const sid = shard_lookup.get(fn_str) orelse blk: {
-                const new_id: u16 = @intCast(shard_names.items.len);
-                const fn_dup = try aa.dupe(u8, fn_str);
-                try shard_names.append(gpa, fn_dup);
-                try shard_lookup.put(gpa, fn_dup, new_id);
-                break :blk new_id;
-            };
-            const k_dup = try aa.dupe(u8, entry.key_ptr.*);
-            tensor_to_shard.putAssumeCapacity(k_dup, sid);
-        }
-
-        // 2. Open + mmap every shard
-        const shards = try gpa.alloc(MappedShard, shard_names.items.len);
-        var opened_count: usize = 0;
-        errdefer {
-            for (shards[0..opened_count]) |*sh| {
-                std.posix.munmap(sh.mapped);
-                sh.sf.deinit();
-                gpa.free(sh.name);
-            }
-            gpa.free(shards);
-        }
-
-        for (shard_names.items, 0..) |fn_str, si| {
-            const full_path = try gpa.print("{s}/{s}", .{ model_dir, fn_str });
-            defer gpa.free(full_path);
-            var sf = try SafetensorsFile.open(gpa, io, full_path);
-            errdefer sf.deinit();
-
-            const shard_file = std.Io.Dir.cwd().openFile(io, full_path, .{ .mode = .read_only }) catch return error.OpenFailed;
-            defer shard_file.close(io);
-            const mapped = std.posix.mmap(
-                null,
-                @intCast(sf.file_size),
-                .{ .READ = true },
-                .{ .TYPE = .SHARED },
-                shard_file.handle,
-                0,
-            ) catch return error.MmapFailed;
-
-            shards[si] = .{
-                .name = try gpa.dupe(u8, fn_str),
-                .sf = sf,
-                .mapped = mapped,
-            };
-            opened_count += 1;
-        }
-
-        const tok_emb = try getSlice(shards, &tensor_to_shard, "tok_embeddings.weight");
-
-        // 3. Index all (28 backbone + 1 MTP) * 512 routed MXFP4 expert pointers directly in mmap!
+        // 2. Index all (28 backbone + 1 MTP) * 512 routed MXFP4 expert pointers directly in mmap
         const experts = try gpa.create([num_total_moe_slots][num_experts]ExpertMmapPtrs);
         errdefer gpa.destroy(experts);
 
@@ -386,36 +504,25 @@ pub const Checkpoint = struct {
         for (specs) |sp| {
             if (sp.ffn != .moe) continue;
             for (0..num_experts) |e| {
-                const w1q = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "layers.{d}.experts.{d}.w1.weight", .{ sp.ffn_sublayer, e }));
-                const w1s = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "layers.{d}.experts.{d}.w1.weight_scale", .{ sp.ffn_sublayer, e }));
-                const w2q = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "layers.{d}.experts.{d}.w2.weight", .{ sp.ffn_sublayer, e }));
-                const w2s = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "layers.{d}.experts.{d}.w2.weight_scale", .{ sp.ffn_sublayer, e }));
-                experts[sp.moe_slot][e] = .{
-                    .w1_q = w1q.ptr,
-                    .w1_s = w1s.ptr,
-                    .w2_q = w2q.ptr,
-                    .w2_s = w2s.ptr,
-                };
+                const w1q = try sf.getTensorBytes(try fmtName(&name_buf, "layers.{d}.experts.{d}.w1.weight", .{ sp.ffn_sublayer, e }));
+                const w1s = try sf.getTensorBytes(try fmtName(&name_buf, "layers.{d}.experts.{d}.w1.weight_scale", .{ sp.ffn_sublayer, e }));
+                const w2q = try sf.getTensorBytes(try fmtName(&name_buf, "layers.{d}.experts.{d}.w2.weight", .{ sp.ffn_sublayer, e }));
+                const w2s = try sf.getTensorBytes(try fmtName(&name_buf, "layers.{d}.experts.{d}.w2.weight_scale", .{ sp.ffn_sublayer, e }));
+                experts[sp.moe_slot][e] = .{ .w1_q = w1q.ptr, .w1_s = w1s.ptr, .w2_q = w2q.ptr, .w2_s = w2s.ptr };
             }
         }
         for (0..num_experts) |e| {
-            const w1q = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight", .{e}));
-            const w1s = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight_scale", .{e}));
-            const w2q = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight", .{e}));
-            const w2s = try getSlice(shards, &tensor_to_shard, try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight_scale", .{e}));
-            experts[mtp_moe_slot][e] = .{
-                .w1_q = w1q.ptr,
-                .w1_s = w1s.ptr,
-                .w2_q = w2q.ptr,
-                .w2_s = w2s.ptr,
-            };
+            const w1q = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight", .{e}));
+            const w1s = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight_scale", .{e}));
+            const w2q = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight", .{e}));
+            const w2s = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight_scale", .{e}));
+            experts[mtp_moe_slot][e] = .{ .w1_q = w1q.ptr, .w1_s = w1s.ptr, .w2_q = w2q.ptr, .w2_s = w2s.ptr };
         }
 
-        // 4. Plan exact Q8_0 and F32 GPU buffer sizes (256-byte aligned sub-allocations)
+        // 3. Plan exact Q8_0 and F32 GPU buffer sizes (256-byte aligned sub-allocations)
         var q8_off: usize = 0;
         var f32_off: usize = 0;
 
-        // Reserve space for every block + head
         var blocks: [num_blocks]BlockWeights = undefined;
         for (specs, 0..) |sp, bi| {
             var bw = BlockWeights{ .spec = sp };
@@ -461,7 +568,6 @@ pub const Checkpoint = struct {
                 q8_off += q8Bytes(256, 3072);
                 bw.mqa.wo = q8_off;
                 q8_off += q8Bytes(3072, 4096);
-                // DSA Lightning Indexer (~2.0 MiB Q8 + 25 KiB F32 per MQA layer)
                 bw.mqa.indexer.q_ln_w = f32_off;
                 f32_off += f32Bytes(dim);
                 bw.mqa.indexer.q_ln_b = f32_off;
@@ -569,7 +675,6 @@ pub const Checkpoint = struct {
         q8_off += q8Bytes(4096, dim);
         mtp.shared_w2 = q8_off;
         q8_off += q8Bytes(dim, 4096);
-        // Native MTP-3 DSA Lightning Indexer
         mtp.indexer.q_ln_w = f32_off;
         f32_off += f32Bytes(dim);
         mtp.indexer.q_ln_b = f32_off;
@@ -583,10 +688,11 @@ pub const Checkpoint = struct {
         mtp.indexer.wk_wproj = q8_off;
         q8_off += q8Bytes(dsa.head_dim + dsa.n_heads, dim);
 
-        // 5. VRAM safety check BEFORE allocation!
-        const mem_info = try cuda.memInfo();
-        const used_now = mem_info.total - mem_info.free;
-        if (used_now + q8_off + f32_off > vram_ceiling_bytes) return error.VramLimitExceeded;
+        // 4. Pre-allocation VRAM safety check via shared VramBudgetTracker
+        const used_now = try cuda.transfer.usedVramBytes();
+        var vram_budget = VramBudgetTracker.init(vram_ceiling_bytes, used_now);
+        try vram_budget.reserve(q8_off);
+        try vram_budget.reserve(f32_off);
 
         const gpu_q8_buf = try cuda.memory.alloc(q8_off);
         errdefer cuda.memory.free(gpu_q8_buf) catch |err| log.warn("nemochonk gpu_q8 free failed: {t}", .{err});
@@ -676,107 +782,9 @@ pub const Checkpoint = struct {
         mtp.indexer.wq_b += gpu_q8_buf;
         mtp.indexer.wk_wproj += gpu_q8_buf;
 
-        // 6. Stream BF16 -> Q8_0 and BF16/F32 -> F32 uploads using a single reusable staging buffer!
-        const staging = try gpa.alloc(u8, 64 * 1024 * 1024);
-        defer gpa.free(staging);
-
-        const Uploader = struct {
-            shs: []const MappedShard,
-            map: *const std.StringHashMapUnmanaged(u16),
-            stg: []u8,
-
-            fn uploadF32(self: *@This(), dst: DevicePtr, name: []const u8) Error!void {
-                const sid = self.map.get(name) orelse return error.TensorNotFound;
-                const sh = &self.shs[sid];
-                const info = try sh.sf.get(name);
-                const start: usize = @intCast(sh.sf.data_offset + info.offset);
-                const raw = sh.mapped[start..][0..@intCast(info.byte_len)];
-                const n: usize = @intCast(info.numel());
-                const dst_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, self.stg[0 .. n * 4]));
-                switch (info.dtype) {
-                    .f32 => @memcpy(std.mem.sliceAsBytes(dst_f32), raw),
-                    .bf16 => {
-                        for (0..n) |k| {
-                            const hi: u32 = std.mem.readInt(u16, raw[k * 2 ..][0..2], .little);
-                            dst_f32[k] = @bitCast(hi << 16);
-                        }
-                    },
-                    else => return error.UnsupportedDType,
-                }
-                try cuda.memory.copyHtoD(dst, std.mem.sliceAsBytes(dst_f32));
-            }
-
-            fn uploadQ8(self: *@This(), dst: DevicePtr, name: []const u8, rows: usize, cols: usize) Error!void {
-                const raw = try getSlice(self.shs, self.map, name);
-                const row_q8_bytes = cols + (cols / 32) * 2;
-                const row_bf16_bytes = cols * 2;
-                const chunk_rows = @max(@as(usize, 1), self.stg.len / row_q8_bytes);
-                var r: usize = 0;
-                while (r < rows) {
-                    const take = @min(chunk_rows, rows - r);
-                    for (0..take) |i| {
-                        const row_idx = r + i;
-                        quant.mxfp4.quantizeBf16RowToQ8Device(
-                            raw[row_idx * row_bf16_bytes ..][0..row_bf16_bytes],
-                            self.stg[i * row_q8_bytes ..][0..row_q8_bytes],
-                        );
-                    }
-                    try cuda.memory.copyHtoD(dst + r * row_q8_bytes, self.stg[0 .. take * row_q8_bytes]);
-                    r += take;
-                }
-            }
-
-            /// Quantizes BF16 `[rows, cols]` into compact symmetric `Q4_0` (`cols/2 + (cols/32)*2`
-            /// bytes/row, split-8 lo/hi nibbles shifted `+8` in `1..15` + F16 block scales).
-            fn uploadQ4(self: *@This(), dst: DevicePtr, name: []const u8, rows: usize, cols: usize) Error!void {
-                const raw = try getSlice(self.shs, self.map, name);
-                const n_blocks = cols / 32;
-                const row_q_bytes = cols / 2;
-                const row_q4_bytes = row_q_bytes + n_blocks * 2;
-                const row_bf16_bytes = cols * 2;
-                const chunk_rows = @max(@as(usize, 1), self.stg.len / row_q4_bytes);
-                var r: usize = 0;
-                while (r < rows) {
-                    const take = @min(chunk_rows, rows - r);
-                    for (0..take) |i| {
-                        const src_row = raw[(r + i) * row_bf16_bytes ..][0..row_bf16_bytes];
-                        const dst_row = self.stg[i * row_q4_bytes ..][0..row_q4_bytes];
-                        const dst_q = dst_row[0..row_q_bytes];
-                        const dst_s = dst_row[row_q_bytes..][0 .. n_blocks * 2];
-                        for (0..n_blocks) |b| {
-                            var vals: [32]f32 = undefined;
-                            var amax: f32 = 0.0;
-                            inline for (0..32) |j| {
-                                const elem = b * 32 + j;
-                                const hi: u32 = std.mem.readInt(u16, src_row[elem * 2 ..][0..2], .little);
-                                const v: f32 = @bitCast(hi << 16);
-                                vals[j] = v;
-                                const av = @abs(v);
-                                if (av > amax) amax = av;
-                            }
-                            const sc: f32 = amax * (1.0 / 7.0);
-                            const inv: f32 = if (sc > 0.0) 1.0 / sc else 0.0;
-                            const sc_f16: u16 = @bitCast(@as(f16, @floatCast(sc)));
-                            std.mem.writeInt(u16, dst_s[b * 2 ..][0..2], sc_f16, .little);
-                            inline for (0..4) |k| {
-                                const base = k * 8;
-                                inline for (0..4) |j| {
-                                    const q_lo: i32 = @intFromFloat(std.math.clamp(@round(vals[base + j] * inv), -7.0, 7.0));
-                                    const q_hi: i32 = @intFromFloat(std.math.clamp(@round(vals[base + 4 + j] * inv), -7.0, 7.0));
-                                    const u_lo: u8 = @intCast(q_lo + 8);
-                                    const u_hi: u8 = @intCast(q_hi + 8);
-                                    dst_q[b * 16 + k * 4 + j] = u_lo | (u_hi << 4);
-                                }
-                            }
-                        }
-                    }
-                    try cuda.memory.copyHtoD(dst + r * row_q4_bytes, self.stg[0 .. take * row_q4_bytes]);
-                    r += take;
-                }
-            }
-        };
-
-        var up = Uploader{ .shs = shards, .map = &tensor_to_shard, .stg = staging };
+        // 5. Parallel streaming BF16 -> Q8_0/Q4_0/F32 + double-buffered async HtoD upload
+        var up = try PipelinedUploader.init(gpa, io, &sf);
+        defer up.deinit();
 
         for (blocks) |bw| {
             const ms = bw.spec.mixer_sublayer;
@@ -794,7 +802,6 @@ pub const Checkpoint = struct {
                 try up.uploadQ8(bw.gdp.w_beta, try fmtName(&name_buf, "layers.{d}.attention.w_beta.weight", .{ms}), 72, 3072);
                 try up.uploadQ8(bw.gdp.wo, try fmtName(&name_buf, "layers.{d}.attention.wo.weight", .{ms}), 3072, 1536);
 
-                // Concatenate q_conv1d [3072,4], k_conv1d [9216,4], v_conv1d [4608,4]
                 try up.uploadF32(bw.gdp.conv_w, try fmtName(&name_buf, "layers.{d}.attention.q_conv1d.weight", .{ms}));
                 try up.uploadF32(bw.gdp.conv_w + 3072 * 4 * 4, try fmtName(&name_buf, "layers.{d}.attention.k_conv1d.weight", .{ms}));
                 try up.uploadF32(bw.gdp.conv_w + (3072 + 9216) * 4 * 4, try fmtName(&name_buf, "layers.{d}.attention.v_conv1d.weight", .{ms}));
@@ -806,13 +813,12 @@ pub const Checkpoint = struct {
                 try up.uploadQ8(bw.mqa.wk, try fmtName(&name_buf, "layers.{d}.attention.wk.weight", .{ms}), 256, 3072);
                 try up.uploadQ8(bw.mqa.wv, try fmtName(&name_buf, "layers.{d}.attention.wv.weight", .{ms}), 256, 3072);
                 try up.uploadQ8(bw.mqa.wo, try fmtName(&name_buf, "layers.{d}.attention.wo.weight", .{ms}), 3072, 4096);
-                // DSA Lightning Indexer weights
                 try up.uploadF32(bw.mqa.indexer.q_ln_w, try fmtName(&name_buf, "layers.{d}.attention.indexer.q_input_norm.weight", .{ms}));
                 try up.uploadF32(bw.mqa.indexer.q_ln_b, try fmtName(&name_buf, "layers.{d}.attention.indexer.q_input_norm.bias", .{ms}));
                 try up.uploadF32(bw.mqa.indexer.k_ln_w, try fmtName(&name_buf, "layers.{d}.attention.indexer.k_norm.weight", .{ms}));
                 try up.uploadF32(bw.mqa.indexer.k_ln_b, try fmtName(&name_buf, "layers.{d}.attention.indexer.k_norm.bias", .{ms}));
                 try up.uploadQ8(bw.mqa.indexer.wq_b, try fmtName(&name_buf, "layers.{d}.attention.indexer.wq_b.weight", .{ms}), dsa.n_heads * dsa.head_dim, dim);
-                const idx_k_q8_bytes = @as(usize, dsa.head_dim) * (dim + (dim / 32) * 2);
+                const idx_k_q8_bytes = @as(usize, dsa.head_dim) * sf_loader.q8RowBytes(dim);
                 try up.uploadQ8(bw.mqa.indexer.wk_wproj, try fmtName(&name_buf, "layers.{d}.attention.indexer.wk.weight", .{ms}), dsa.head_dim, dim);
                 try up.uploadQ8(bw.mqa.indexer.wk_wproj + idx_k_q8_bytes, try fmtName(&name_buf, "layers.{d}.attention.indexer.weights_proj.weight", .{ms}), dsa.n_heads, dim);
             }
@@ -845,8 +851,7 @@ pub const Checkpoint = struct {
 
         try up.uploadF32(wide_readout_logit, "wide_residual_readout.read_logit");
         try up.uploadF32(final_norm, "norm.weight");
-        try up.uploadQ8(lm_head, "output.weight", vocab_size, dim);
-        try up.uploadQ4(lm_head_q4, "output.weight", vocab_size, dim);
+        try up.uploadQ8AndQ4(lm_head, lm_head_q4, "output.weight", vocab_size, dim);
 
         // Upload MTP-3 dense weights
         try up.uploadF32(mtp.norm_e, "mtp_norm_e.weight");
@@ -868,21 +873,20 @@ pub const Checkpoint = struct {
         try up.uploadQ8(mtp.up_proj, "mtp_layers.0.routed_expert_up_proj.weight", dim, 768);
         try up.uploadQ8(mtp.shared_w1, "mtp_layers.0.shared_experts.w1.weight", 4096, dim);
         try up.uploadQ8(mtp.shared_w2, "mtp_layers.0.shared_experts.w2.weight", dim, 4096);
-        // Upload MTP-3 DSA Lightning Indexer weights
         try up.uploadF32(mtp.indexer.q_ln_w, "mtp_layers.0.attention.indexer.q_input_norm.weight");
         try up.uploadF32(mtp.indexer.q_ln_b, "mtp_layers.0.attention.indexer.q_input_norm.bias");
         try up.uploadF32(mtp.indexer.k_ln_w, "mtp_layers.0.attention.indexer.k_norm.weight");
         try up.uploadF32(mtp.indexer.k_ln_b, "mtp_layers.0.attention.indexer.k_norm.bias");
         try up.uploadQ8(mtp.indexer.wq_b, "mtp_layers.0.attention.indexer.wq_b.weight", dsa.n_heads * dsa.head_dim, dim);
-        const mtp_idx_k_q8_bytes = @as(usize, dsa.head_dim) * (dim + (dim / 32) * 2);
+        const mtp_idx_k_q8_bytes = @as(usize, dsa.head_dim) * sf_loader.q8RowBytes(dim);
         try up.uploadQ8(mtp.indexer.wk_wproj, "mtp_layers.0.attention.indexer.wk.weight", dsa.head_dim, dim);
         try up.uploadQ8(mtp.indexer.wk_wproj + mtp_idx_k_q8_bytes, "mtp_layers.0.attention.indexer.weights_proj.weight", dsa.n_heads, dim);
 
+        try up.finish();
+
         return .{
             .gpa = gpa,
-            .shards = shards,
-            .tensor_to_shard = tensor_to_shard,
-            .name_arena = name_arena,
+            .sf = sf,
             .tok_embeddings_bf16 = tok_emb,
             .experts = experts,
             .gpu_q8_buf = gpu_q8_buf,
@@ -903,14 +907,7 @@ pub const Checkpoint = struct {
         cuda.memory.free(self.gpu_q8_buf) catch |err| log.warn("nemochonk gpu_q8 free failed: {t}", .{err});
         cuda.memory.free(self.gpu_f32_buf) catch |err| log.warn("nemochonk gpu_f32 free failed: {t}", .{err});
         self.gpa.destroy(self.experts);
-        for (self.shards) |*sh| {
-            std.posix.munmap(sh.mapped);
-            sh.sf.deinit();
-            self.gpa.free(sh.name);
-        }
-        self.gpa.free(self.shards);
-        self.tensor_to_shard.deinit(self.gpa);
-        self.name_arena.deinit();
+        self.sf.deinit();
         self.* = undefined;
     }
 
@@ -918,10 +915,7 @@ pub const Checkpoint = struct {
     pub fn lookupEmbedF32(self: *const Checkpoint, tid: u32, dst: *[dim]f32) void {
         const off = @as(usize, tid) * dim * 2;
         const row = self.tok_embeddings_bf16[off..][0 .. dim * 2];
-        for (0..dim) |i| {
-            const hi: u32 = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
-            dst[i] = @bitCast(hi << 16);
-        }
+        sf_loader.bf16BytesToF32(row, dst);
     }
 };
 

@@ -11,6 +11,8 @@ pub const arena = @import("arena.zig");
 pub const ple = @import("ple.zig");
 /// Zero-dependency Safetensors header parser and byte-range reader.
 pub const safetensors = @import("safetensors.zig");
+/// Unified multi-shard / single-file Safetensors `mmap` loader, parallel quant pool, and VRAM guard (`#127`).
+pub const safetensors_loader = @import("safetensors_loader.zig");
 
 /// See `gguf.Header`.
 pub const Header = gguf.Header;
@@ -25,6 +27,7 @@ test {
     _ = arena;
     _ = ple;
     _ = safetensors;
+    _ = safetensors_loader;
     _ = @import("gguf_test.zig");
     _ = @import("qa_test.zig");
 }

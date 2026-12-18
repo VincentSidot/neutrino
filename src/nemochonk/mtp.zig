@@ -12,6 +12,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const engine_mod = @import("engine.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
+const dsa_mod = @import("dsa_indexer.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -330,20 +331,30 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
             try eng.launchGemvQ8Batch(bw.mqa.wk, eng.d_x_q8, eng.d_x_sc, eng.d_k_raw, 256, dim, w_u32, 0);
             try eng.launchGemvQ8Batch(bw.mqa.wv, eng.d_x_q8, eng.d_x_sc, eng.d_v_raw, 256, dim, w_u32, 0);
 
-            const kv_stride: usize = @as(usize, eng.cfg.max_ctx) * 256 * 2;
-            const kc_ptr = eng.mqa_k_cache + @as(usize, sp.mixer_slot) * kv_stride;
-            const vc_ptr = eng.mqa_v_cache + @as(usize, sp.mixer_slot) * kv_stride;
-
-            try cuda.launch(eng.k.mqa_write_kv_batch, .{
-                .grid = .{ .x = w_u32 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ eng.d_k_raw, eng.d_v_raw, kc_ptr, vc_ptr, pos0 });
-            try cuda.launch(eng.k.mqa_attn_batch, .{
-                .grid = .{ .x = 16, .y = w_u32 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ eng.d_q_raw, kc_ptr, vc_ptr, eng.d_attn_out, pos0 });
+            const use_sparse = try eng.dsa_state.scoreAndSelectTopK(
+                eng,
+                bw.mqa.indexer,
+                sp.mixer_slot,
+                eng.d_x_f32,
+                eng.d_x_q8,
+                eng.d_x_sc,
+                pos0,
+                w_u32,
+            );
+            const kc_ptr = eng.mqa_k_cache + @as(usize, sp.mixer_slot) * eng.mqa_kv_layer_stride;
+            const vc_ptr = eng.mqa_v_cache + @as(usize, sp.mixer_slot) * eng.mqa_kv_layer_stride;
+            try eng.dsa_state.runMqaAttention(
+                eng,
+                eng.d_q_raw,
+                eng.d_k_raw,
+                eng.d_v_raw,
+                kc_ptr,
+                vc_ptr,
+                eng.d_attn_out,
+                pos0,
+                w_u32,
+                use_sparse,
+            );
 
             try eng.launchQuantQ8(eng.d_attn_out, eng.d_x_q8, eng.d_x_sc, w_u32 * 4096);
             try eng.launchGemvQ8Batch(bw.mqa.wo, eng.d_x_q8, eng.d_x_sc, eng.d_mixer_out, dim, 4096, w_u32, 0);
@@ -559,16 +570,28 @@ pub fn mtpStepBatch(
     try eng.launchGemvQ8Batch(mtp.wk, eng.d_x_q8, eng.d_x_sc, eng.d_k_raw, 256, dim, w_u32, 0);
     try eng.launchGemvQ8Batch(mtp.wv, eng.d_x_q8, eng.d_x_sc, eng.d_v_raw, 256, dim, w_u32, 0);
 
-    try cuda.launch(eng.k.mqa_write_kv_batch, .{
-        .grid = .{ .x = w_u32 },
-        .block = .{ .x = 256 },
-        .stream = eng.stream,
-    }, .{ eng.d_k_raw, eng.d_v_raw, eng.mtp_k_cache, eng.mtp_v_cache, mtp_pos0 });
-    try cuda.launch(eng.k.mqa_attn_batch, .{
-        .grid = .{ .x = 16, .y = w_u32 },
-        .block = .{ .x = 256 },
-        .stream = eng.stream,
-    }, .{ eng.d_q_raw, eng.mtp_k_cache, eng.mtp_v_cache, eng.d_attn_out, mtp_pos0 });
+    const mtp_use_sparse = try eng.dsa_state.scoreAndSelectTopK(
+        eng,
+        mtp.indexer,
+        dsa_mod.mtp_slot,
+        eng.d_x_f32,
+        eng.d_x_q8,
+        eng.d_x_sc,
+        mtp_pos0,
+        w_u32,
+    );
+    try eng.dsa_state.runMqaAttention(
+        eng,
+        eng.d_q_raw,
+        eng.d_k_raw,
+        eng.d_v_raw,
+        eng.mtp_k_cache,
+        eng.mtp_v_cache,
+        eng.d_attn_out,
+        mtp_pos0,
+        w_u32,
+        mtp_use_sparse,
+    );
     try eng.launchQuantQ8(eng.d_attn_out, eng.d_x_q8, eng.d_x_sc, w_u32 * 4096);
     try eng.launchGemvQ8Batch(mtp.wo, eng.d_x_q8, eng.d_x_sc, eng.d_mixer_out, dim, 4096, w_u32, 0);
 

@@ -128,6 +128,34 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         const nc_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-gpu", .root_module = nc_test_mod }));
         nc_run.has_side_effects = true;
         b.step("test-nemochonk", "Validate NemoChonk-Nano-95B-A7B reference parity and decode speed on RTX 3090 (#116)").dependOn(&nc_run.step);
+
+        const nc_dsa_mod = b.createModule(.{
+            .root_source_file = b.path("tests/nemochonk_dsa.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+            },
+        });
+        const nc_dsa_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-dsa-gpu", .root_module = nc_dsa_mod }));
+        nc_dsa_run.has_side_effects = true;
+        b.step("test-nemochonk-dsa", "Validate NemoChonk DSA Lightning Indexer (ctx > 2048..1M) and compact Q8_0 KV cache (#121)").dependOn(&nc_dsa_run.step);
+
+        const nc_prefill_mod = b.createModule(.{
+            .root_source_file = b.path("tests/nemochonk_prefill.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+            },
+        });
+        const nc_prefill_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-prefill-gpu", .root_module = nc_prefill_mod }));
+        nc_prefill_run.has_side_effects = true;
+        b.step("test-nemochonk-prefill", "Validate NemoChonk batched prefill parity, MTP continuation, and speed on RTX 3090 (#121)").dependOn(&nc_prefill_run.step);
     }
 
     // 3. Low-level CUDA smoke, levels, and grid-barrier tests (`test-gpu`, `test-barrier`).

@@ -9,6 +9,8 @@ const log = std.log.scoped(.nemochonk);
 const cuda = @import("cuda");
 const loader_mod = @import("loader.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
+const dsa_mod = @import("dsa_indexer.zig");
+const prefill_mod = @import("prefill.zig");
 const kernels_image: [:0]const u8 = @embedFile("nemochonk_kernel_image");
 
 const Allocator = std.mem.Allocator;
@@ -55,8 +57,11 @@ pub const Error = error{
 pub const Config = struct {
     /// Hard VRAM ceiling (`22 GiB` default for Hyprland desktop safety).
     vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes,
-    /// Maximum context length for the 8 NoPE MQA F16 KV caches (`2048` = 16 MiB, `16384` = 128 MiB).
+    /// Maximum context length for the 8 NoPE MQA + 1 MTP KV caches (`4096`..`1_048_576`).
     max_ctx: u32 = 4096,
+    /// Compact `Q8_0` MQA KV cache (`272 B/vec`, fits `1M` ctx in `4.78 GiB` VRAM across all 9 layers).
+    /// `null` = automatic (`false` / F16 for `max_ctx <= 65536`, `true` / Q8_0 for `max_ctx > 65536`).
+    kv_q8: ?bool = null,
     /// Desired VRAM budget for the dynamic MXFP4 hot-expert slab cache (`0` = all-CPU cold MoE).
     hot_expert_budget_mib: u32 = 13_500,
     /// Number of persistent CPU AVX2 worker threads (`0` = auto `min(cpus - 1, 7)`).
@@ -140,6 +145,18 @@ const Kernels = struct {
     argmax_stage2_batch: cuda.Function,
     mtp_input_prep: cuda.Function,
     rms_norm_q8_batch: cuda.Function,
+    // Batched prefill (`r = 32..2048`, IMMA.16832, `#121`)
+    embed_broadcast_prefill: cuda.Function,
+    gemm_q8_imma32: cuda.Function,
+    gemm_q8_imma64: cuda.Function,
+    gdp_conv_silu_prefill: cuda.Function,
+    gdp_delta_prefill: cuda.Function,
+    mxfp4_hot_w1_prefill: cuda.Function,
+    mxfp4_hot_w2_prefill: cuda.Function,
+    mxfp4_hot_w1_imma: cuda.Function,
+    mxfp4_hot_w2_imma: cuda.Function,
+    routed_epilogue_prefill: cuda.Function,
+    mqa_attn_prefill: cuda.Function,
 };
 
 /// Pure-Zig Hybrid GPU/CPU inference engine for `NemoChonk-Nano-95B-A7B`.
@@ -150,8 +167,12 @@ pub const NemoChonkEngine = struct {
     ckpt: Checkpoint,
     module: cuda.Module,
     k: Kernels,
+    dsa_k: dsa_mod.DsaKernels,
     stream: cuda.Stream,
     cpu_pool: *CpuMxfp4Pool,
+    use_kv_q8: bool,
+    mqa_kv_layer_stride: usize,
+    dsa_state: dsa_mod.DsaState,
 
     // Recurrent & KV states on GPU (+ speculative rollback snapshots & MTP KV cache)
     gdp_conv_state: DevicePtr, // [32 * 16896 * 3] F32 (~6.2 MiB)
@@ -225,6 +246,8 @@ pub const NemoChonkEngine = struct {
     // Cumulative telemetry
     total_hot: u64 = 0,
     total_cold: u64 = 0,
+    // Lazily allocated reusable batched prefill workspace (freed in `deinit`)
+    prefill_ws: ?*prefill_mod.PrefillWorkspace = null,
 
     /// Loads checkpoint, compiles/loads NVPTX kernels, allocates states & hot-expert slab cache.
     pub fn init(gpa: Allocator, io: std.Io, model_dir: []const u8, cfg: Config) Error!NemoChonkEngine {
@@ -268,16 +291,43 @@ pub const NemoChonkEngine = struct {
             .argmax_stage2_batch = try module.function("argmaxStage2BatchKernel"),
             .mtp_input_prep = try module.function("mtpInputPrepKernel"),
             .rms_norm_q8_batch = try module.function("rmsNormQ8BatchKernel"),
+            .embed_broadcast_prefill = try module.function("embedBroadcastPrefillKernel"),
+            .gemm_q8_imma32 = try module.function("gemmQ8Imma32Kernel"),
+            .gemm_q8_imma64 = try module.function("gemmQ8Imma64Kernel"),
+            .gdp_conv_silu_prefill = try module.function("gdpConvSiluPrefillKernel"),
+            .gdp_delta_prefill = try module.function("gdpDeltaPrefillKernel"),
+            .mxfp4_hot_w1_prefill = try module.function("mxfp4HotW1PrefillKernel"),
+            .mxfp4_hot_w2_prefill = try module.function("mxfp4HotW2PrefillKernel"),
+            .mxfp4_hot_w1_imma = try module.function("mxfp4HotW1ImmaKernel"),
+            .mxfp4_hot_w2_imma = try module.function("mxfp4HotW2ImmaKernel"),
+            .routed_epilogue_prefill = try module.function("routedEpiloguePrefillKernel"),
+            .mqa_attn_prefill = try module.function("mqaAttnPrefillKernel"),
         };
+        const dsa_k = try dsa_mod.DsaKernels.load(&module);
 
         var stream = try cuda.Stream.create(.{ .non_blocking = true });
         errdefer stream.destroy() catch |err| log.warn("nemochonk stream destroy failed: {t}", .{err});
 
-        // Allocate recurrent + KV states + rollback snapshots + MTP KV cache
+        // Allocate recurrent + KV states (F16 or compact Q8_0) + DSA indexer K cache
+        const use_kv_q8 = cfg.kv_q8 orelse (cfg.max_ctx > dsa_mod.auto_kv_q8_threshold);
+        const kv_row_bytes: usize = if (use_kv_q8) dsa_mod.kv_q8_row_bytes else dsa_mod.kv_f16_row_bytes;
+        const mqa_kv_layer_stride: usize = @as(usize, cfg.max_ctx) * kv_row_bytes;
         const gdp_conv_bytes: usize = num_gdp_blocks * 16896 * 3 * 4;
         const gdp_ssm_bytes: usize = num_gdp_blocks * 24 * 64 * 128 * 4;
-        const mqa_kv_bytes: usize = num_mqa_blocks * @as(usize, cfg.max_ctx) * 256 * 2;
-        const mtp_kv_bytes: usize = @as(usize, cfg.max_ctx) * 256 * 2;
+        const mqa_kv_bytes: usize = num_mqa_blocks * mqa_kv_layer_stride;
+        const mtp_kv_bytes: usize = mqa_kv_layer_stride;
+        const dsa_total_bytes: usize = dsa_mod.totalStateBytes(cfg.max_ctx);
+
+        // Enforce strict VRAM safety BEFORE allocating KV + DSA caches!
+        {
+            const pre_mem = try cuda.memInfo();
+            const pre_used = pre_mem.total - pre_mem.free;
+            const fixed_need: u64 = @intCast(
+                (gdp_conv_bytes + gdp_ssm_bytes) * (1 + max_batch) +
+                    2 * mqa_kv_bytes + 2 * mtp_kv_bytes + dsa_total_bytes + 64 * 1024 * 1024,
+            );
+            if (pre_used + fixed_need > cfg.vram_ceiling_bytes) return error.VramLimitExceeded;
+        }
 
         const gdp_conv_state = try cuda.memory.alloc(gdp_conv_bytes);
         errdefer cuda.memory.free(gdp_conv_state) catch |err| log.warn("nemochonk gdp_conv free failed: {t}", .{err});
@@ -295,6 +345,8 @@ pub const NemoChonkEngine = struct {
         errdefer cuda.memory.free(mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
         const mtp_v_cache = try cuda.memory.alloc(mtp_kv_bytes);
         errdefer cuda.memory.free(mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
+        var dsa_state = try dsa_mod.DsaState.init(cfg.max_ctx);
+        errdefer dsa_state.deinit();
 
         // Plan contiguous scratch buffer sized for `W <= 4` batched verify + MTP-3
         var off: usize = 0;
@@ -348,10 +400,10 @@ pub const NemoChonkEngine = struct {
         const scratch_buf = try cuda.memory.alloc(off);
         errdefer cuda.memory.free(scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
 
-        // Auto-size hot-expert VRAM slab cache strictly under `vram_ceiling_bytes` (with 512 MiB headroom!)
+        // Auto-size hot-expert VRAM slab cache strictly under `vram_ceiling_bytes` (with 640 MiB headroom -> <= 21.88 GiB!)
         const mem_info = try cuda.memInfo();
         const used_now = mem_info.total - mem_info.free;
-        const headroom: u64 = 512 * 1024 * 1024;
+        const headroom: u64 = 640 * 1024 * 1024;
         const max_avail = if (cfg.vram_ceiling_bytes > used_now + headroom)
             cfg.vram_ceiling_bytes - used_now - headroom
         else
@@ -395,8 +447,12 @@ pub const NemoChonkEngine = struct {
             .ckpt = ckpt,
             .module = module,
             .k = k,
+            .dsa_k = dsa_k,
             .stream = stream,
             .cpu_pool = cpu_pool,
+            .use_kv_q8 = use_kv_q8,
+            .mqa_kv_layer_stride = mqa_kv_layer_stride,
+            .dsa_state = dsa_state,
             .gdp_conv_state = gdp_conv_state,
             .gdp_ssm_state = gdp_ssm_state,
             .gdp_conv_snap = gdp_conv_snap,
@@ -461,9 +517,12 @@ pub const NemoChonkEngine = struct {
         const final_mem = try cuda.memInfo();
         const final_used_mib = (final_mem.total - final_mem.free) / (1024 * 1024);
         log.info(
-            "NemoChonk ready: dense={d} MiB, hot_slabs={d} ({d} MiB, {d:.1}% of 14336 experts), cpu_workers={d}, total_vram={d} MiB",
+            "NemoChonk ready: dense={d} MiB, max_ctx={d} ({s} KV + int8 DSA={d} MiB), hot_slabs={d} ({d} MiB, {d:.1}% of 14336 experts), cpu_workers={d}, total_vram={d} MiB",
             .{
                 (ckpt.gpu_q8_bytes + ckpt.gpu_f32_bytes) / (1024 * 1024),
+                cfg.max_ctx,
+                if (use_kv_q8) "Q8_0" else "F16",
+                (2 * mqa_kv_bytes + 2 * mtp_kv_bytes + dsa_total_bytes) / (1024 * 1024),
                 num_slabs,
                 (@as(u64, num_slabs) * slab_total_bytes) / (1024 * 1024),
                 @as(f64, @floatFromInt(num_slabs)) * 100.0 / @as(f64, num_moe_blocks * num_experts),
@@ -476,6 +535,10 @@ pub const NemoChonkEngine = struct {
 
     /// Releases all GPU buffers, worker threads, and mmap'd checkpoint shards.
     pub fn deinit(self: *NemoChonkEngine) void {
+        if (self.prefill_ws) |ws| {
+            ws.deinit(self.gpa);
+            self.prefill_ws = null;
+        }
         self.cpu_pool.deinit();
         cuda.memory.freeHost(self.host_xfer) catch |err| log.warn("nemochonk host_xfer free failed: {t}", .{err});
         cuda.memory.freeHost(self.promote_stage) catch |err| log.warn("nemochonk promote_stage free failed: {t}", .{err});
@@ -484,6 +547,7 @@ pub const NemoChonkEngine = struct {
         self.gpa.destroy(self.slab_map);
         if (self.slab_pool != 0) cuda.memory.free(self.slab_pool) catch |err| log.warn("nemochonk slab_pool free failed: {t}", .{err});
         cuda.memory.free(self.scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
+        self.dsa_state.deinit();
         cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
         cuda.memory.free(self.mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
         cuda.memory.free(self.mqa_v_cache) catch |err| log.warn("nemochonk mqa_v free failed: {t}", .{err});
@@ -498,10 +562,11 @@ pub const NemoChonkEngine = struct {
         self.* = undefined;
     }
 
-    /// Zeroes all 32 GDP recurrent/conv states (call before starting a new sequence).
+    /// Zeroes all 32 GDP recurrent/conv states and DSA radix counters (call before a new sequence).
     pub fn resetState(self: *NemoChonkEngine) cuda.Error!void {
         try cuda.memory.memsetD8(self.gdp_conv_state, 0, num_gdp_blocks * 16896 * 3 * 4);
         try cuda.memory.memsetD8(self.gdp_ssm_state, 0, num_gdp_blocks * 24 * 64 * 128 * 4);
+        try self.dsa_state.reset();
     }
 
     fn launchGemvQ8(self: *NemoChonkEngine, w: DevicePtr, x_q8: DevicePtr, x_sc: DevicePtr, out: DevicePtr, n_rows: u32, k_cols: u32, act_mode: u32) cuda.Error!void {
@@ -725,15 +790,30 @@ pub const NemoChonkEngine = struct {
                 try self.launchGemvQ8(bw.mqa.wk, self.d_x_q8, self.d_x_sc, self.d_k_raw, 256, dim, 0);
                 try self.launchGemvQ8(bw.mqa.wv, self.d_x_q8, self.d_x_sc, self.d_v_raw, 256, dim, 0);
 
-                const kv_stride: usize = @as(usize, self.cfg.max_ctx) * 256 * 2;
-                const kc_ptr = self.mqa_k_cache + @as(usize, sp.mixer_slot) * kv_stride;
-                const vc_ptr = self.mqa_v_cache + @as(usize, sp.mixer_slot) * kv_stride;
-                const n_sel: u32 = 0; // dense causal for <= 2048; sparse indexer hooks here for > 2048
-                try cuda.launch(self.k.mqa_attn, .{
-                    .grid = .{ .x = 16 },
-                    .block = .{ .x = 256 },
-                    .stream = self.stream,
-                }, .{ self.d_q_raw, self.d_k_raw, self.d_v_raw, kc_ptr, vc_ptr, self.d_top_ids, self.d_attn_out, pos, n_sel });
+                const use_sparse = try self.dsa_state.scoreAndSelectTopK(
+                    self,
+                    bw.mqa.indexer,
+                    sp.mixer_slot,
+                    self.d_x_f32,
+                    self.d_x_q8,
+                    self.d_x_sc,
+                    pos,
+                    1,
+                );
+                const kc_ptr = self.mqa_k_cache + @as(usize, sp.mixer_slot) * self.mqa_kv_layer_stride;
+                const vc_ptr = self.mqa_v_cache + @as(usize, sp.mixer_slot) * self.mqa_kv_layer_stride;
+                try self.dsa_state.runMqaAttention(
+                    self,
+                    self.d_q_raw,
+                    self.d_k_raw,
+                    self.d_v_raw,
+                    kc_ptr,
+                    vc_ptr,
+                    self.d_attn_out,
+                    pos,
+                    1,
+                    use_sparse,
+                );
 
                 try self.launchQuantQ8(self.d_attn_out, self.d_x_q8, self.d_x_sc, 4096);
                 try self.launchGemvQ8(bw.mqa.wo, self.d_x_q8, self.d_x_sc, self.d_mixer_out, dim, 4096, 0);

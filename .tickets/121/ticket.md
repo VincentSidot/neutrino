@@ -22,6 +22,7 @@ Follow-up to `#116` (which delivered the 40-block NemoChonk-Nano-95B-A7B hybrid 
 
 - 2026-12-18 created (OPEN)
 - 2026-12-18 note: Scope #1 (Native MTP-3 / MTP-2 lossless speculative decode) COMPLETE on RTX 3090 (1965 MHz, 53.6 C, 19,923 MiB VRAM, 0 spills): raw W=1 82.9-83.6 tok/s (KL=0.001077 via gdpDeltaFastKernel + gdpONormQ8Kernel + 2-op exact w2 AVX2), MTP-2 prose 120.5-123.6 tok/s (1.45-1.48x, 80/80 bit-exact), MTP-3 prose 107.7 tok/s (80/80), MTP-2 code 103.2-104.0 tok/s & MTP-3 code 96.5 tok/s (128/128 bit-exact). Remaining scope: #2 DSA Lightning Indexer (>2048), #3 Batched Prefill, #4 neutrino-serve integration.
+- 2026-12-18 note: Scopes #2 (DSA Lightning Indexer + 1M ctx all-in-VRAM) and #3 (Batched Prefill IMMA.16832 + hybrid PCIe/CPU) MERGED & VALIDATED on RTX 3090 (1950 MHz, 64.4 C, 54 kernels, 0 spills, 0 lint warnings, 0 PTX diff): test-nemochonk PASS (82.0 tok/s raw, 115.7-123.6 tok/s MTP-2 80/80 bit-exact), test-nemochonk-prefill PASS (1,391-1,404 tok/s @ 2048 tok, 99.4% overlap, chunk=32==64==96 bit-exact, 32/32 MTP-2 match, 20,471 MiB VRAM), test-nemochonk-dsa PASS (score_cos 0.99986, recall 99.0-99.7%, NIAH 739184 @ 3086 + MTP-2 bit-exact, 1,048,576-tok 1M ctx @ 41.8 tok/s W=1 & 21,887 MiB VRAM). Remaining scope in #121: #4 neutrino-serve HTTP/SSE & VramArbiter integration.
 
 ## Attachments
 

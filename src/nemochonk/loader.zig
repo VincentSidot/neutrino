@@ -15,6 +15,7 @@ const log = std.log.scoped(.nemochonk_loader);
 const cuda = @import("cuda");
 const quant = @import("quant");
 const weights = @import("weights");
+const dsa = @import("dsa_indexer.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -98,6 +99,7 @@ pub const MqaWeights = struct {
     wk: DevicePtr = 0, // Q8 [256, 3072]
     wv: DevicePtr = 0, // Q8 [256, 3072]
     wo: DevicePtr = 0, // Q8 [3072, 4096]
+    indexer: dsa.IndexerWeights = .{},
 };
 
 /// Device pointers for one Dense FFN (`-`).
@@ -147,6 +149,7 @@ pub const MtpWeights = struct {
     shared_w1: DevicePtr = 0, // Q8 [4096, 3072]
     shared_w2: DevicePtr = 0, // Q8 [3072, 4096]
     final_norm: DevicePtr = 0, // F32 [3072]
+    indexer: dsa.IndexerWeights = .{},
 };
 
 /// Device pointers for one complete decoder block.
@@ -458,6 +461,19 @@ pub const Checkpoint = struct {
                 q8_off += q8Bytes(256, 3072);
                 bw.mqa.wo = q8_off;
                 q8_off += q8Bytes(3072, 4096);
+                // DSA Lightning Indexer (~2.0 MiB Q8 + 25 KiB F32 per MQA layer)
+                bw.mqa.indexer.q_ln_w = f32_off;
+                f32_off += f32Bytes(dim);
+                bw.mqa.indexer.q_ln_b = f32_off;
+                f32_off += f32Bytes(dim);
+                bw.mqa.indexer.k_ln_w = f32_off;
+                f32_off += f32Bytes(dsa.head_dim);
+                bw.mqa.indexer.k_ln_b = f32_off;
+                f32_off += f32Bytes(dsa.head_dim);
+                bw.mqa.indexer.wq_b = q8_off;
+                q8_off += q8Bytes(dsa.n_heads * dsa.head_dim, dim);
+                bw.mqa.indexer.wk_wproj = q8_off;
+                q8_off += q8Bytes(dsa.head_dim + dsa.n_heads, dim);
             }
 
             if (sp.ffn == .dense) {
@@ -553,6 +569,19 @@ pub const Checkpoint = struct {
         q8_off += q8Bytes(4096, dim);
         mtp.shared_w2 = q8_off;
         q8_off += q8Bytes(dim, 4096);
+        // Native MTP-3 DSA Lightning Indexer
+        mtp.indexer.q_ln_w = f32_off;
+        f32_off += f32Bytes(dim);
+        mtp.indexer.q_ln_b = f32_off;
+        f32_off += f32Bytes(dim);
+        mtp.indexer.k_ln_w = f32_off;
+        f32_off += f32Bytes(dsa.head_dim);
+        mtp.indexer.k_ln_b = f32_off;
+        f32_off += f32Bytes(dsa.head_dim);
+        mtp.indexer.wq_b = q8_off;
+        q8_off += q8Bytes(dsa.n_heads * dsa.head_dim, dim);
+        mtp.indexer.wk_wproj = q8_off;
+        q8_off += q8Bytes(dsa.head_dim + dsa.n_heads, dim);
 
         // 5. VRAM safety check BEFORE allocation!
         const mem_info = try cuda.memInfo();
@@ -587,6 +616,12 @@ pub const Checkpoint = struct {
                 bw.mqa.wk += gpu_q8_buf;
                 bw.mqa.wv += gpu_q8_buf;
                 bw.mqa.wo += gpu_q8_buf;
+                bw.mqa.indexer.q_ln_w += gpu_f32_buf;
+                bw.mqa.indexer.q_ln_b += gpu_f32_buf;
+                bw.mqa.indexer.k_ln_w += gpu_f32_buf;
+                bw.mqa.indexer.k_ln_b += gpu_f32_buf;
+                bw.mqa.indexer.wq_b += gpu_q8_buf;
+                bw.mqa.indexer.wk_wproj += gpu_q8_buf;
             }
             if (bw.spec.ffn == .dense) {
                 bw.dense_ffn.read_logit += gpu_f32_buf;
@@ -634,6 +669,12 @@ pub const Checkpoint = struct {
         mtp.up_proj += gpu_q8_buf;
         mtp.shared_w1 += gpu_q8_buf;
         mtp.shared_w2 += gpu_q8_buf;
+        mtp.indexer.q_ln_w += gpu_f32_buf;
+        mtp.indexer.q_ln_b += gpu_f32_buf;
+        mtp.indexer.k_ln_w += gpu_f32_buf;
+        mtp.indexer.k_ln_b += gpu_f32_buf;
+        mtp.indexer.wq_b += gpu_q8_buf;
+        mtp.indexer.wk_wproj += gpu_q8_buf;
 
         // 6. Stream BF16 -> Q8_0 and BF16/F32 -> F32 uploads using a single reusable staging buffer!
         const staging = try gpa.alloc(u8, 64 * 1024 * 1024);
@@ -765,6 +806,15 @@ pub const Checkpoint = struct {
                 try up.uploadQ8(bw.mqa.wk, try fmtName(&name_buf, "layers.{d}.attention.wk.weight", .{ms}), 256, 3072);
                 try up.uploadQ8(bw.mqa.wv, try fmtName(&name_buf, "layers.{d}.attention.wv.weight", .{ms}), 256, 3072);
                 try up.uploadQ8(bw.mqa.wo, try fmtName(&name_buf, "layers.{d}.attention.wo.weight", .{ms}), 3072, 4096);
+                // DSA Lightning Indexer weights
+                try up.uploadF32(bw.mqa.indexer.q_ln_w, try fmtName(&name_buf, "layers.{d}.attention.indexer.q_input_norm.weight", .{ms}));
+                try up.uploadF32(bw.mqa.indexer.q_ln_b, try fmtName(&name_buf, "layers.{d}.attention.indexer.q_input_norm.bias", .{ms}));
+                try up.uploadF32(bw.mqa.indexer.k_ln_w, try fmtName(&name_buf, "layers.{d}.attention.indexer.k_norm.weight", .{ms}));
+                try up.uploadF32(bw.mqa.indexer.k_ln_b, try fmtName(&name_buf, "layers.{d}.attention.indexer.k_norm.bias", .{ms}));
+                try up.uploadQ8(bw.mqa.indexer.wq_b, try fmtName(&name_buf, "layers.{d}.attention.indexer.wq_b.weight", .{ms}), dsa.n_heads * dsa.head_dim, dim);
+                const idx_k_q8_bytes = @as(usize, dsa.head_dim) * (dim + (dim / 32) * 2);
+                try up.uploadQ8(bw.mqa.indexer.wk_wproj, try fmtName(&name_buf, "layers.{d}.attention.indexer.wk.weight", .{ms}), dsa.head_dim, dim);
+                try up.uploadQ8(bw.mqa.indexer.wk_wproj + idx_k_q8_bytes, try fmtName(&name_buf, "layers.{d}.attention.indexer.weights_proj.weight", .{ms}), dsa.n_heads, dim);
             }
 
             const fs = bw.spec.ffn_sublayer;
@@ -818,6 +868,15 @@ pub const Checkpoint = struct {
         try up.uploadQ8(mtp.up_proj, "mtp_layers.0.routed_expert_up_proj.weight", dim, 768);
         try up.uploadQ8(mtp.shared_w1, "mtp_layers.0.shared_experts.w1.weight", 4096, dim);
         try up.uploadQ8(mtp.shared_w2, "mtp_layers.0.shared_experts.w2.weight", dim, 4096);
+        // Upload MTP-3 DSA Lightning Indexer weights
+        try up.uploadF32(mtp.indexer.q_ln_w, "mtp_layers.0.attention.indexer.q_input_norm.weight");
+        try up.uploadF32(mtp.indexer.q_ln_b, "mtp_layers.0.attention.indexer.q_input_norm.bias");
+        try up.uploadF32(mtp.indexer.k_ln_w, "mtp_layers.0.attention.indexer.k_norm.weight");
+        try up.uploadF32(mtp.indexer.k_ln_b, "mtp_layers.0.attention.indexer.k_norm.bias");
+        try up.uploadQ8(mtp.indexer.wq_b, "mtp_layers.0.attention.indexer.wq_b.weight", dsa.n_heads * dsa.head_dim, dim);
+        const mtp_idx_k_q8_bytes = @as(usize, dsa.head_dim) * (dim + (dim / 32) * 2);
+        try up.uploadQ8(mtp.indexer.wk_wproj, "mtp_layers.0.attention.indexer.wk.weight", dsa.head_dim, dim);
+        try up.uploadQ8(mtp.indexer.wk_wproj + mtp_idx_k_q8_bytes, "mtp_layers.0.attention.indexer.weights_proj.weight", dsa.n_heads, dim);
 
         return .{
             .gpa = gpa,

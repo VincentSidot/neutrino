@@ -367,6 +367,8 @@ pub extern "cuda" fn cuStreamDestroy_v2(stream: Stream) callconv(.c) Result;
 pub extern "cuda" fn cuStreamSynchronize(stream: ?Stream) callconv(.c) Result;
 /// `cuStreamQuery`: `success` when idle, `not_ready` while work is pending.
 pub extern "cuda" fn cuStreamQuery(stream: ?Stream) callconv(.c) Result;
+/// `cuStreamWaitEvent`: makes all future work submitted to `stream` wait for `event` on the GPU.
+pub extern "cuda" fn cuStreamWaitEvent(stream: ?Stream, event: Event, flags: c_uint) callconv(.c) Result;
 
 /// `cuLaunchKernel`. `kernel_params[i]` points at the value of parameter `i`;
 /// the driver copies the values before returning.

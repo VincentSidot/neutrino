@@ -59,6 +59,11 @@ pub const Stream = struct {
         return true;
     }
 
+    /// Makes all subsequent operations queued on `self` wait for `event` on the GPU.
+    pub fn waitEvent(self: Stream, event: Event) Error!void {
+        try check(driver.cuStreamWaitEvent(self.handle, event.handle, 0));
+    }
+
     /// Starts capturing the work queued on this stream into a graph instead
     /// of running it. The legacy default stream cannot be captured.
     pub fn beginCapture(self: Stream, mode: driver.StreamCaptureMode) Error!void {

@@ -199,6 +199,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "engine", .module = engine_mod },
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "quant", .module = quant_mod },
             .{ .name = "tokenizer", .module = tokenizer_mod },
@@ -283,6 +284,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "audio", .module = audio_mod },
         .{ .name = "nemochonk-unit", .module = nemochonk_mod },
         .{ .name = "serve", .module = serve_mod },
+        .{ .name = "engine", .module = engine_mod },
         .{ .name = "cuda", .module = cuda_mod },
         .{ .name = "validate", .module = validate_mod },
         .{ .name = "cli", .module = exe.root_module },

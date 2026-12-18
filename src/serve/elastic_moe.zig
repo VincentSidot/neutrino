@@ -14,8 +14,18 @@
 const std = @import("std");
 const log = std.log.scoped(.elastic);
 const cuda = @import("cuda");
+const engine = @import("engine");
 const weights = @import("weights");
 const spec_mod = @import("spec.zig");
+
+const hybrid_cache = engine.hybrid_moe_cache;
+
+/// Quantization format descriptor shared across `HybridMoECache` models (`#125`).
+pub const ExpertQuant = hybrid_cache.ExpertQuant;
+/// Comptime slab geometry descriptor shared across `HybridMoECache` models (`#125`).
+pub const ExpertLayout = hybrid_cache.ExpertLayout;
+/// Configurable CPU/GPU cold-expert execution policy (`.silent` / `.balanced` / `.max`, `#125`).
+pub const ColdPolicy = hybrid_cache.ColdPolicy;
 
 /// Contribution-Aware Expert Skipping (`#94`, arXiv:2612.18209).
 pub const case_skip = @import("case_skip.zig");
@@ -91,26 +101,13 @@ pub const BudgetResult = struct {
 
 const MatrixKind = enum(u2) { gate = 0, up = 1, down = 2 };
 
-const SlotId = struct {
-    slab: u16,
-    sub: u16,
-};
-
-const invalid_slot: u32 = cache_tracker.invalid_slot;
-
-const InflightCopy = struct {
-    active: bool = false,
-    /// True while waiting 1 decode step after evicting the previous owner so
-    /// no running kernel can still read `slot_id`.
-    quarantined: bool = false,
-    expert_key: u32 = 0,
-    slot_id: u32 = invalid_slot,
-    event: cuda.Event = undefined,
-};
+const invalid_slot: u32 = hybrid_cache.invalid_slot;
 
 /// Manages the pinned host mirror, elastic VRAM slabs, device pointer tables
-/// (`gpu.weights`), async `copy_stream` with 1-step quarantine, and adaptive
-/// `auto` cache replacement for any MoE `ServeSpec` (`#22`, `#30`).
+/// (`gpu.weights`), async `.non_blocking` `copy_stream` with 1-step quarantine
+/// (`HybridMoECache.QuarantineSwapQueue`), residency slab table
+/// (`HybridMoECache.SlabSlotTable`), and adaptive `auto` cache replacement for
+/// any MoE `ServeSpec` (`#22`, `#30`, `#125`).
 pub fn Pool(comptime Spec: type) type {
     const main_model = Spec.main_model;
     const main_layout = main_model.layout;
@@ -128,6 +125,17 @@ pub fn Pool(comptime Spec: type) type {
                 return @intCast(main_model.profile.find(name).?.format.deviceBytes(k, n));
             }
         }
+        fn primaryQuant() ExpertQuant {
+            comptime {
+                @setEvalBranchQuota(100_000);
+                return switch (main_model.profile.find("blk.0.ffn_gate_exps.weight").?.format) {
+                    .iq4_xs => .iq4_xs,
+                    .q4_k => .q4_k,
+                    .nvfp4 => .nvfp4,
+                    .f32, .f16, .bf16, .q4_1, .q8_0, .q5_0, .q5_k, .q6_k, .iq4_nl => .q4_k,
+                };
+            }
+        }
     };
     const gate_b: usize = find_helper.expertBytes("blk.0.ffn_gate_exps.weight", Spec.d_model, Spec.d_ff);
     const up_b: usize = find_helper.expertBytes("blk.0.ffn_up_exps.weight", Spec.d_model, Spec.d_ff);
@@ -135,10 +143,26 @@ pub fn Pool(comptime Spec: type) type {
     const slot_b: usize = gate_b + up_b + down_b;
     const slab_b: usize = slab_exp * slot_b;
     const mirror_b: usize = tot_exp * slot_b;
+    const layout_cfg: ExpertLayout = .{
+        .quant = find_helper.primaryQuant(),
+        .num_slots = nl,
+        .num_experts = ne,
+        .expert_bytes = slot_b,
+        .slab_experts = slab_exp,
+        .priority_slot = null,
+        .max_ring_slabs = 0,
+        .num_cold_stage_bufs = 0,
+        .num_promote_bufs = max_inflight,
+    };
+    const CoreCacheT: type = hybrid_cache.HybridMoECache(layout_cfg);
 
     return struct {
         const Self = @This();
 
+        /// Comptime `ExpertLayout` specializing `HybridMoECache` for `Spec`.
+        pub const cache_layout: ExpertLayout = layout_cfg;
+        /// Unified `HybridMoECache` core specialized for `Spec` (`#125`).
+        pub const CoreCache: type = CoreCacheT;
         /// True when compiled with `-Delastic-vram=true` for `Spec.main_model`.
         pub const enabled: bool = main_layout.elastic_placements.len > 0;
         /// Number of backbone MoE layers.
@@ -176,29 +200,21 @@ pub fn Pool(comptime Spec: type) type {
         gpa: Allocator,
         io: std.Io,
         main_weights_dev: cuda.DevicePtr,
-        copy_stream: cuda.Stream,
 
         /// Full pinned zero-copy host mirror of all routed experts.
         host_mirror: cuda.memory.HostBuffer,
         host_dev: cuda.DevicePtr,
 
-        /// Elastic VRAM slabs (`0 .. allocated_slabs - 1` are live `cuMemAlloc` buffers).
+        /// Elastic VRAM slabs (`0 .. table.allocated_slabs - 1` are live `cuMemAlloc` buffers).
         slabs: [max_sl]cuda.DevicePtr = @splat(0),
-        allocated_slabs: u32 = 0,
-
-        /// Map `expert_key -> packed VRAM slot_id` (`invalid_slot` = cold Zero-Copy).
-        expert_slot: []u32,
-        /// Map `packed VRAM slot_id -> expert_key` (`invalid_slot` = free slot).
-        slot_owner: []u32,
-        /// Stack of currently free VRAM `slot_id`s (from newly grown slabs).
-        free_slots: std.ArrayList(u32) = .empty,
+        /// Unified grouped-slab residency map & dynamic shrink/grow table (`HybridMoECache`).
+        table: CoreCache.SlabSlotTable,
+        /// Unified `.non_blocking` async promotion queue with 1-step quarantine (`HybridMoECache`).
+        swap_queue: CoreCache.QuarantineSwapQueue,
 
         /// Host mirror of the `[n_layers][3][n_experts]u64` device pointer tables inside `gpu.weights`.
         host_ptrs: *[nl][3][ne]u64,
         dirty_layer: [nl]bool = @splat(false),
-
-        /// Dedicated async promotion ring with 1-step quarantine (zero data-races).
-        inflight: [max_inflight]InflightCopy = @splat(.{}),
 
         /// Adaptive multi-policy cache tracker.
         tracker: Tracker = .{},
@@ -217,23 +233,6 @@ pub fn Pool(comptime Spec: type) type {
         cpu_pool: ?*CpuPool = null,
         /// Reusable staging buffer for the `moe_probs[8..15]` hybrid control block (`#117`).
         hybrid_ctrl_buf: [cpu_moe.mailbox.ctrl_words]u32 = @splat(0),
-
-        fn encodeSlot(slab: usize, sub: usize) u32 {
-            return @intCast(slab * slab_exp + sub);
-        }
-
-        fn decodeSlot(packed_id: u32) SlotId {
-            return .{
-                .slab = @intCast(packed_id / slab_exp),
-                .sub = @intCast(packed_id % slab_exp),
-            };
-        }
-
-        fn slabsForMib(mib: u64) u32 {
-            const slab_mib: u64 = slab_b >> 20;
-            const n = mib / slab_mib;
-            return @intCast(@min(n, @as(u64, max_sl)));
-        }
 
         fn buildPtrTableOffsets() [nl][3]u64 {
             comptime {
@@ -301,16 +300,11 @@ pub fn Pool(comptime Spec: type) type {
                 }
             }
 
-            const copy_stream = try cuda.Stream.create(.{});
-            errdefer release(copy_stream.destroy());
+            var swap_queue = try CoreCache.QuarantineSwapQueue.init();
+            errdefer swap_queue.deinit();
 
-            const expert_slot = try gpa.alloc(u32, tot_exp);
-            errdefer gpa.free(expert_slot);
-            @memset(expert_slot, invalid_slot);
-
-            const slot_owner = try gpa.alloc(u32, tot_exp);
-            errdefer gpa.free(slot_owner);
-            @memset(slot_owner, invalid_slot);
+            var table = try CoreCache.SlabSlotTable.init(gpa);
+            errdefer table.deinit(gpa);
 
             const host_ptrs = try gpa.create([nl][3][ne]u64);
             errdefer gpa.destroy(host_ptrs);
@@ -323,11 +317,10 @@ pub fn Pool(comptime Spec: type) type {
                 .gpa = gpa,
                 .io = io,
                 .main_weights_dev = main_weights_dev,
-                .copy_stream = copy_stream,
                 .host_mirror = host_mirror,
                 .host_dev = host_dev,
-                .expert_slot = expert_slot,
-                .slot_owner = slot_owner,
+                .table = table,
+                .swap_queue = swap_queue,
                 .host_ptrs = host_ptrs,
                 .spac = spac,
                 .tracker = .{
@@ -336,11 +329,6 @@ pub fn Pool(comptime Spec: type) type {
                     .resident_mask_synced = true,
                 },
             };
-
-            for (&self.inflight) |*inf| {
-                inf.event = try cuda.Event.create(.{ .disable_timing = true });
-            }
-            errdefer for (&self.inflight) |*inf| release(inf.event.destroy());
 
             // Point every expert initially to its Zero-Copy host mirror address.
             for (0..nl) |l| {
@@ -351,7 +339,7 @@ pub fn Pool(comptime Spec: type) type {
             }
 
             // Allocate initial VRAM slabs and hydrate synchronously so the first token is fast.
-            const target_slabs = slabsForMib(initial_moe_mib);
+            const target_slabs = CoreCache.slabsForMib(initial_moe_mib);
             try self.growSlabsSync(target_slabs);
             try self.flushDirtyPtrs(null);
             return self;
@@ -359,13 +347,12 @@ pub fn Pool(comptime Spec: type) type {
 
         /// Releases all VRAM slabs, async events, copy stream, and the pinned host mirror.
         pub fn deinit(self: *Self) void {
-            release(self.copy_stream.synchronize());
+            self.swap_queue.deinit();
             if (self.cpu_pool) |cp| {
                 cp.deinit();
                 self.cpu_pool = null;
             }
-            for (&self.inflight) |*inf| release(inf.event.destroy());
-            for (0..self.allocated_slabs) |s| {
+            for (0..self.table.allocated_slabs) |s| {
                 if (self.slabs[s] != 0) release(cuda.memory.free(self.slabs[s]));
                 self.slabs[s] = 0;
             }
@@ -373,14 +360,29 @@ pub fn Pool(comptime Spec: type) type {
                 release(cuda.memory.free(self.case_scales_dev));
                 self.case_scales_dev = 0;
             }
-            self.free_slots.deinit(self.gpa);
+            self.table.deinit(self.gpa);
             self.gpa.destroy(self.spac);
             self.gpa.destroy(self.host_ptrs);
-            self.gpa.free(self.slot_owner);
-            self.gpa.free(self.expert_slot);
-            release(self.copy_stream.destroy());
             release(cuda.memory.freeHost(self.host_mirror));
             self.* = undefined;
+        }
+
+        fn onShrinkEvict(self: *Self, layer: usize, expert: usize) void {
+            self.tracker.setResident(layer, expert, false);
+            self.tracker.setWindow(layer, expert, false);
+            self.setExpertPtrHost(layer, expert);
+            self.dirty_layer[layer] = true;
+        }
+
+        /// Dynamically resizes the VRAM expert pool to `target_moe_mib` (in MiB)
+        /// (`VramArbiter`-compatible alias for `setBudget`).
+        pub fn resizeHotSlabs(
+            self: *Self,
+            target_moe_mib: u64,
+            main_stream: ?cuda.Stream,
+            sync_hydrate: bool,
+        ) Error!BudgetResult {
+            return self.setBudget(target_moe_mib, null, main_stream, sync_hydrate);
         }
 
         /// Dynamically resizes the VRAM expert pool to `target_moe_mib` (in MiB)
@@ -409,69 +411,41 @@ pub fn Pool(comptime Spec: type) type {
             // Drain any inflight async copies before changing slab count.
             try self.drainInflight(main_stream);
 
-            const target_slabs = slabsForMib(target_moe_mib);
-            if (target_slabs < self.allocated_slabs) {
-                // Shrink: demote all experts living in slabs `[target_slabs .. allocated_slabs)` to Zero-Copy.
-                for (target_slabs..self.allocated_slabs) |s| {
-                    for (0..slab_exp) |sub| {
-                        const sid = encodeSlot(s, sub);
-                        const owner = self.slot_owner[sid];
-                        if (owner != invalid_slot) {
-                            const l = owner / ne;
-                            const e = owner % ne;
-                            self.expert_slot[owner] = invalid_slot;
-                            self.slot_owner[sid] = invalid_slot;
-                            self.tracker.setResident(l, e, false);
-                            self.tracker.setWindow(l, e, false);
-                            self.setExpertPtrHost(l, e);
-                            self.dirty_layer[l] = true;
-                        }
-                    }
-                }
-                // Remove any free_slots referencing freed slabs.
-                var fi: usize = 0;
-                while (fi < self.free_slots.items.len) {
-                    const dec = decodeSlot(self.free_slots.items[fi]);
-                    if (dec.slab >= target_slabs) {
-                        _ = self.free_slots.swapRemove(fi);
-                    } else {
-                        fi += 1;
-                    }
-                }
+            const target_slabs = CoreCache.slabsForMib(target_moe_mib);
+            if (target_slabs < self.table.allocated_slabs) {
+                const old_allocated = self.table.allocated_slabs;
+                _ = self.table.shrinkTo(target_slabs, self, onShrinkEvict);
 
                 // Push updated Zero-Copy pointers and wait for all GPU kernels before `cuMemFree`.
                 try self.flushDirtyPtrs(main_stream);
                 if (main_stream) |ms| try ms.synchronize();
-                try self.copy_stream.synchronize();
+                try self.swap_queue.copy_stream.synchronize();
 
-                for (target_slabs..self.allocated_slabs) |s| {
+                for (target_slabs..old_allocated) |s| {
                     if (self.slabs[s] != 0) {
                         try cuda.memory.free(self.slabs[s]);
                         self.slabs[s] = 0;
                     }
                 }
-                self.allocated_slabs = target_slabs;
-            } else if (target_slabs > self.allocated_slabs) {
+            } else if (target_slabs > self.table.allocated_slabs) {
                 if (sync_hydrate) {
                     try self.growSlabsSync(target_slabs);
                     try self.flushDirtyPtrs(main_stream);
                 } else {
                     // Non-blocking grow: allocate slabs (~7 ms) and push their slots onto `free_slots`
                     // for progressive background hydration on `copy_stream`.
-                    for (self.allocated_slabs..target_slabs) |s| {
+                    for (self.table.allocated_slabs..target_slabs) |s| {
                         self.slabs[s] = try cuda.memory.alloc(slab_b);
-                        for (0..slab_exp) |sub| {
-                            try self.free_slots.append(self.gpa, encodeSlot(s, sub));
-                        }
+                        try self.table.appendGrownSlabSlots(self.gpa, s);
                     }
-                    self.allocated_slabs = target_slabs;
+                    self.table.allocated_slabs = target_slabs;
                 }
             }
 
             const elapsed_ms = @as(f64, @floatFromInt(t0.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
             // Reset dynamic `.auto` window and start warming cleanly under the new slab ceiling.
             if (self.tracker.policy == .auto) {
-                const res_frac = @as(f64, @floatFromInt(self.allocated_slabs * slab_exp)) / @as(f64, @floatFromInt(tot_exp));
+                const res_frac = @as(f64, @floatFromInt(self.table.allocated_slabs * slab_exp)) / @as(f64, @floatFromInt(tot_exp));
                 self.tracker.onBudgetChange(res_frac);
             }
             if (self.cpu_pool) |cp| {
@@ -506,37 +480,20 @@ pub fn Pool(comptime Spec: type) type {
             // 1. Finalize any completed async H2D promotions (non-blocking `cuEventQuery`).
             //    Track keys promoted AFTER the GPU ran this step so `moe_log` CASE accounting
             //    classifies them with the residency the GPU actually observed.
-            var just_promoted: [max_inflight]u32 = undefined;
-            var n_just_promoted: usize = 0;
-            for (&self.inflight) |*inf| {
-                if (!inf.active or inf.quarantined) continue;
-                if (try inf.event.query()) {
-                    const key = inf.expert_key;
-                    const l = key / ne;
-                    const e = key % ne;
-                    if (n_just_promoted < max_inflight) {
-                        just_promoted[n_just_promoted] = key;
-                        n_just_promoted += 1;
-                    }
-                    self.expert_slot[key] = inf.slot_id;
-                    self.slot_owner[inf.slot_id] = key;
-                    self.tracker.setResident(l, e, true);
-                    self.setExpertPtrVram(l, e, inf.slot_id);
-                    self.dirty_layer[l] = true;
-                    inf.active = false;
-                }
+            var completed: [max_inflight]hybrid_cache.CompletedSwap = undefined;
+            const n_just_promoted = try self.swap_queue.pollCompleted(&completed);
+            for (completed[0..n_just_promoted]) |c| {
+                const key = c.expert_key;
+                const l = key / ne;
+                const e = key % ne;
+                self.table.assignSlot(key, c.slot_id);
+                self.tracker.setResident(l, e, true);
+                self.setExpertPtrVram(l, e, c.slot_id);
+                self.dirty_layer[l] = true;
             }
 
             // 2. Start copies for slots that completed their 1-step quarantine (guaranteed race-free!).
-            for (&self.inflight) |*inf| {
-                if (!inf.active or !inf.quarantined) continue;
-                const dec = decodeSlot(inf.slot_id);
-                const dst = self.slabs[dec.slab] + @as(u64, dec.sub) * slot_b;
-                const src_ptr: [*]const u8 = @as([*]const u8, @ptrCast(self.host_mirror.ptr)) + @as(usize, inf.expert_key) * slot_b;
-                try cuda.memory.copyHtoDAsync(dst, src_ptr[0..slot_b], self.copy_stream);
-                try inf.event.record(self.copy_stream);
-                inf.quarantined = false;
-            }
+            try self.swap_queue.launchQuarantined(&self.slabs, @ptrCast(self.host_mirror.ptr));
 
             // 3. Update cache tracker from the real routed expert IDs of this step.
             if (self.spac.cfg.enabled) self.spac.advanceStep();
@@ -554,10 +511,10 @@ pub fn Pool(comptime Spec: type) type {
                             self.case_stats.total_routed += 1;
                             self.case_stats.total_skipped += 1;
                             const key: u32 = @intCast(l * ne + exp);
-                            var was_cold = exp < ne and self.expert_slot[key] == invalid_slot;
+                            var was_cold = exp < ne and !self.table.isResident(key);
                             if (!was_cold) {
-                                for (just_promoted[0..n_just_promoted]) |pk| {
-                                    if (pk == key) {
+                                for (completed[0..n_just_promoted]) |pk| {
+                                    if (pk.expert_key == key) {
                                         was_cold = true;
                                         break;
                                     }
@@ -575,8 +532,8 @@ pub fn Pool(comptime Spec: type) type {
                         const decision = self.tracker.planAccess(
                             l,
                             raw,
-                            self.expert_slot,
-                            self.free_slots.items.len > 0,
+                            self.table.expert_slot,
+                            self.table.hasFreeSlot(),
                             queued_this_step < max_queue_per_step,
                             self.spac,
                         );
@@ -591,7 +548,7 @@ pub fn Pool(comptime Spec: type) type {
                         }
                     }
                 }
-                const res_frac = @as(f64, @floatFromInt(self.allocated_slabs * slab_exp)) / @as(f64, @floatFromInt(tot_exp));
+                const res_frac = @as(f64, @floatFromInt(self.table.allocated_slabs * slab_exp)) / @as(f64, @floatFromInt(tot_exp));
                 self.tracker.maybeUpdateAuto(res_frac);
             }
 
@@ -602,12 +559,7 @@ pub fn Pool(comptime Spec: type) type {
         /// True when all slabs are allocated, all experts are resident in VRAM, and no
         /// async H2D promotions are inflight (decode steps can skip `readMoeLog` DtoH).
         pub fn isFullyResident(self: *const Self) bool {
-            if (self.allocated_slabs < max_sl) return false;
-            if (self.free_slots.items.len > 0) return false;
-            for (self.inflight) |inf| {
-                if (inf.active) return false;
-            }
-            return true;
+            return self.table.isFullyResident(self.swap_queue.hasActive());
         }
 
         /// Configures opt-in CASE (Contribution-Aware Expert Skipping, `#94`) on GPU
@@ -650,7 +602,7 @@ pub fn Pool(comptime Spec: type) type {
                             const exp = raw & ~case_skip.moe_log_skip_bit;
                             self.case_stats.total_routed += 1;
                             self.case_stats.total_skipped += 1;
-                            if (exp < ne and self.expert_slot[l * ne + exp] == invalid_slot) {
+                            if (exp < ne and !self.table.isResident(@intCast(l * ne + exp))) {
                                 self.case_stats.cold_skipped += 1;
                             } else {
                                 self.case_stats.hot_skipped += 1;
@@ -671,6 +623,20 @@ pub fn Pool(comptime Spec: type) type {
         /// Resets cumulative CASE telemetry counters.
         pub fn resetCaseStats(self: *Self) void {
             self.case_stats.reset();
+        }
+
+        /// Configures cold-expert CPU/GPU execution using the shared `HybridMoECache`
+        /// `ColdPolicy` (`.silent` = 0 CPU threads / pure Zero-Copy PCIe, `.balanced` / `.max` =
+        /// AVX2 worker pool sized via `resolveWorkerCount`, `#125`).
+        pub fn setColdPolicy(
+            self: *Self,
+            policy: ColdPolicy,
+            override_workers: usize,
+            moe_probs_dev: cuda.DevicePtr,
+            stream: ?cuda.Stream,
+        ) Error!void {
+            const workers = hybrid_cache.resolveWorkerCount(policy, override_workers);
+            try self.setHybridCpuMoe(workers > 0, workers, moe_probs_dev, stream);
         }
 
         /// Enables or disables Hybrid GPU+CPU AVX2 cold-expert MoE execution (`#117`).
@@ -840,16 +806,13 @@ pub fn Pool(comptime Spec: type) type {
                 draft_probs,
                 &self.tracker.scores,
                 &self.tracker.layer_weight,
-                self.expert_slot,
+                self.table.expert_slot,
                 invalid_slot,
                 &cands,
             );
             if (n_cands == 0) return 0;
 
-            var inflight_active: usize = 0;
-            for (self.inflight) |inf| {
-                if (inf.active) inflight_active += 1;
-            }
+            var inflight_active: usize = self.swap_queue.activeCount();
 
             var spec_queued: usize = 0;
             for (cands[0..n_cands]) |c| {
@@ -858,7 +821,7 @@ pub fn Pool(comptime Spec: type) type {
                     continue;
                 }
                 const key = c.key(ne);
-                const victim: ?u32 = if (self.free_slots.items.len > 0) null else blk: {
+                const victim: ?u32 = if (self.table.hasFreeSlot()) null else blk: {
                     const res_words = self.tracker.resident_mask[c.layer];
                     const hist_freq = self.tracker.scores[key] / @max(self.tracker.layer_weight[c.layer], 1e-12);
                     break :blk self.spac.selectPrefetchVictim(
@@ -890,18 +853,15 @@ pub fn Pool(comptime Spec: type) type {
 
         /// Returns current residency, VRAM footprint, and cache hit-rate statistics.
         pub fn stats(self: *const Self) Stats {
-            var res: u32 = 0;
-            for (self.expert_slot) |s| {
-                if (s != invalid_slot) res += 1;
-            }
+            const res = self.table.residentCount();
             const tot = self.tracker.total_hits + self.tracker.total_misses;
             const hr: f64 = if (tot > 0) @as(f64, @floatFromInt(self.tracker.total_hits)) / @as(f64, @floatFromInt(tot)) else 1.0;
             return .{
                 .resident_experts = res,
                 .total_experts = tot_exp,
-                .allocated_slabs = self.allocated_slabs,
+                .allocated_slabs = self.table.allocated_slabs,
                 .max_slabs = max_sl,
-                .vram_moe_mib = (@as(u64, self.allocated_slabs) * slab_b) >> 20,
+                .vram_moe_mib = (@as(u64, self.table.allocated_slabs) * slab_b) >> 20,
                 .host_mirror_mib = mirror_b >> 20,
                 .policy = self.tracker.policy,
                 .active_policy = self.tracker.active_policy,
@@ -957,90 +917,61 @@ pub fn Pool(comptime Spec: type) type {
         }
 
         fn queuePromotion(self: *Self, expert_key: u32, victim_key: ?u32) bool {
-            // Avoid duplicating an already-inflight promotion for the same expert.
-            for (&self.inflight) |*inf| {
-                if (inf.active and inf.expert_key == expert_key) return false;
-            }
-            // Find a free inflight tracker slot.
-            var slot_inf: ?*InflightCopy = null;
-            for (&self.inflight) |*inf| {
-                if (!inf.active) {
-                    slot_inf = inf;
-                    break;
-                }
-            }
-            const inf = slot_inf orelse return false;
+            if (self.swap_queue.isExpertInflight(expert_key) or !self.swap_queue.hasFreeSlot()) return false;
 
-            if (self.free_slots.items.len > 0) {
-                const free_sid = self.free_slots.pop().?;
-                inf.active = true;
-                inf.quarantined = false; // Free slot was never read by a kernel -> copy immediately next poll!
-                inf.expert_key = expert_key;
-                inf.slot_id = free_sid;
-                // Launch async H2D immediately on `copy_stream`.
-                const dec = decodeSlot(free_sid);
+            if (self.table.popFreeSlot()) |free_sid| {
+                const dec = CoreCache.decodeSlot(free_sid);
                 const dst = self.slabs[dec.slab] + @as(u64, dec.sub) * slot_b;
                 const src_ptr: [*]const u8 = @as([*]const u8, @ptrCast(self.host_mirror.ptr)) + @as(usize, expert_key) * slot_b;
-                cuda.memory.copyHtoDAsync(dst, src_ptr[0..slot_b], self.copy_stream) catch |err| {
-                    log.warn("elastic_moe copyHtoDAsync failed: {t}", .{err});
-                    inf.active = false;
-                    self.free_slots.append(self.gpa, free_sid) catch |aerr| log.warn("elastic_moe free_slots restore failed: {t}", .{aerr});
+                const ok = self.swap_queue.enqueueImmediate(expert_key, free_sid, dst, src_ptr[0..slot_b]) catch |err| {
+                    log.warn("elastic_moe enqueueImmediate failed: {t}", .{err});
+                    self.table.pushFreeSlot(self.gpa, free_sid) catch |aerr| log.warn("elastic_moe free_slots restore failed: {t}", .{aerr});
                     return false;
                 };
-                inf.event.record(self.copy_stream) catch |err| log.warn("elastic_moe event.record failed: {t}", .{err});
+                if (!ok) {
+                    self.table.pushFreeSlot(self.gpa, free_sid) catch |aerr| log.warn("elastic_moe free_slots restore failed: {t}", .{aerr});
+                    return false;
+                }
                 return true;
             }
 
             const vic = victim_key orelse return false;
-            const vic_sid = self.expert_slot[vic];
-            if (vic_sid == invalid_slot) return false;
+            const vic_sid = self.table.evictKey(vic) orelse return false;
 
             // Demote victim to Zero-Copy NOW and place `vic_sid` into 1-step quarantine
-            // so `copy_stream` only overwrites it after the current decode step finishes!
+            // so `copy_stream` only overwrites it after the current decode step finishes.
             const vl = vic / ne;
             const ve = vic % ne;
-            self.expert_slot[vic] = invalid_slot;
-            self.slot_owner[vic_sid] = invalid_slot;
             self.tracker.setResident(vl, ve, false);
             self.setExpertPtrHost(vl, ve);
             self.dirty_layer[vl] = true;
-
-            inf.active = true;
-            inf.quarantined = true;
-            inf.expert_key = expert_key;
-            inf.slot_id = vic_sid;
-            return true;
+            return self.swap_queue.enqueueQuarantined(expert_key, vic_sid);
         }
 
         fn drainInflight(self: *Self, main_stream: ?cuda.Stream) Error!void {
-            if (main_stream) |ms| try ms.synchronize();
-            try self.copy_stream.synchronize();
-            for (&self.inflight) |*inf| {
-                if (!inf.active) continue;
-                if (inf.quarantined) {
-                    // Copy never started; return slot to free_slots.
-                    try self.free_slots.append(self.gpa, inf.slot_id);
-                } else {
-                    const key = inf.expert_key;
-                    const l = key / ne;
-                    const e = key % ne;
-                    self.expert_slot[key] = inf.slot_id;
-                    self.slot_owner[inf.slot_id] = key;
-                    self.tracker.setResident(l, e, true);
-                    self.setExpertPtrVram(l, e, inf.slot_id);
-                    self.dirty_layer[l] = true;
-                }
-                inf.active = false;
-                inf.quarantined = false;
+            var completed: [max_inflight]hybrid_cache.CompletedSwap = undefined;
+            var cancelled: [max_inflight]u32 = undefined;
+            const res = try self.swap_queue.drain(main_stream, &completed, &cancelled);
+            for (cancelled[0..res.cancelled]) |sid| {
+                try self.table.pushFreeSlot(self.gpa, sid);
+            }
+            for (completed[0..res.completed]) |c| {
+                const key = c.expert_key;
+                const l = key / ne;
+                const e = key % ne;
+                self.table.assignSlot(key, c.slot_id);
+                self.tracker.setResident(l, e, true);
+                self.setExpertPtrVram(l, e, c.slot_id);
+                self.dirty_layer[l] = true;
             }
         }
 
         fn growSlabsSync(self: *Self, target_slabs: u32) Error!void {
-            if (target_slabs <= self.allocated_slabs) return;
-            const start_slab = self.allocated_slabs;
+            if (target_slabs <= self.table.allocated_slabs) return;
+            const start_slab = self.table.allocated_slabs;
             for (start_slab..target_slabs) |s| {
                 self.slabs[s] = try cuda.memory.alloc(slab_b);
-                self.allocated_slabs = @intCast(s + 1);
+                self.table.allocated_slabs = @intCast(s + 1);
             }
 
             // Fill newly allocated slabs evenly across all layers (cold experts -> VRAM).
@@ -1050,15 +981,14 @@ pub fn Pool(comptime Spec: type) type {
 
             outer: for (0..ne) |e| {
                 for (0..nl) |l| {
-                    const key = l * ne + e;
-                    if (self.expert_slot[key] != invalid_slot) continue;
+                    const key: u32 = @intCast(l * ne + e);
+                    if (self.table.isResident(key)) continue;
                     if (next_slab >= target_slabs) break :outer;
-                    const sid = encodeSlot(next_slab, next_sub);
+                    const sid = CoreCache.encodeSlot(next_slab, next_sub);
                     const dst = self.slabs[next_slab] + @as(u64, next_sub) * slot_b;
-                    const src = mirror_bytes[key * slot_b ..][0..slot_b];
-                    try cuda.memory.copyHtoDAsync(dst, src, self.copy_stream);
-                    self.expert_slot[key] = sid;
-                    self.slot_owner[sid] = @intCast(key);
+                    const src = mirror_bytes[@as(usize, key) * slot_b ..][0..slot_b];
+                    try cuda.memory.copyHtoDAsync(dst, src, self.swap_queue.copy_stream);
+                    self.table.assignSlot(key, sid);
                     self.tracker.setResident(l, e, true);
                     self.setExpertPtrVram(l, e, sid);
                     self.dirty_layer[l] = true;
@@ -1069,7 +999,7 @@ pub fn Pool(comptime Spec: type) type {
                     }
                 }
             }
-            try self.copy_stream.synchronize();
+            try self.swap_queue.copy_stream.synchronize();
         }
 
         fn setExpertPtrHost(self: *Self, layer: usize, expert: usize) void {
@@ -1081,7 +1011,7 @@ pub fn Pool(comptime Spec: type) type {
         }
 
         fn setExpertPtrVram(self: *Self, layer: usize, expert: usize, sid: u32) void {
-            const dec = decodeSlot(sid);
+            const dec = CoreCache.decodeSlot(sid);
             const base = self.slabs[dec.slab] + @as(u64, dec.sub) * slot_b;
             self.host_ptrs[layer][0][expert] = base;
             self.host_ptrs[layer][1][expert] = base + gate_b;

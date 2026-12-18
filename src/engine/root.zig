@@ -9,6 +9,9 @@ const cuda = @import("cuda");
 const runtime = @import("runtime");
 const abi = runtime.abi;
 
+/// Generic, comptime-parameterized Hybrid GPU/CPU MoE Expert Cache (`#125`).
+pub const hybrid_moe_cache = @import("hybrid_moe_cache.zig");
+
 /// How one token step is executed. All modes must leave the same bits.
 pub const Mode = enum {
     /// One kernel launch per op.
@@ -806,4 +809,8 @@ pub fn Engine(comptime Model: type) type {
 /// Cleanup paths cannot fail upwards; a failed release is logged as an error.
 fn release(result: cuda.Error!void) void {
     result catch |err| std.log.err("CUDA cleanup failed: {t}", .{err});
+}
+
+test {
+    _ = hybrid_moe_cache;
 }

@@ -18,6 +18,8 @@ pub const rows = @import("rows.zig");
 pub const q8_0 = @import("q8_0.zig");
 /// NVFP4 layout, reference decoder and canonical row dot product.
 pub const nvfp4 = @import("nvfp4.zig");
+/// OCP MXFP4 layout (even=lo, odd=hi E2M1 + UE8M0 block-32) and BF16->Q8_0 helper.
+pub const mxfp4 = @import("mxfp4.zig");
 /// Q5_0 layout, reference decoder and conversion to the Q8_0 device layout.
 pub const q5_0 = @import("q5_0.zig");
 /// IQ4_NL and IQ4_XS layouts, reference decoders and device conversions.
@@ -171,6 +173,7 @@ test {
     _ = float;
     _ = group;
     _ = nvfp4;
+    _ = mxfp4;
     _ = q8_0;
     _ = rows;
     _ = q5_0;

@@ -13,6 +13,9 @@
 const std = @import("std");
 const weights = @import("weights");
 
+/// Pure-Zig Tekken v15 JSON tokenizer (`tekken.json`, Mistral Large 5 / NemoChonk).
+pub const tekken = @import("tekken.zig");
+
 const Allocator = std.mem.Allocator;
 
 /// Errors returned while loading or using the tokenizer.
@@ -1946,4 +1949,8 @@ test "tokenizer encode/decode handles every OOM without leaking" {
     var tok = try buildTinyQaTokenizer(std.testing.allocator);
     defer tok.deinit();
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkTokenizerEncodeOom, .{&tok});
+}
+
+test {
+    _ = tekken;
 }

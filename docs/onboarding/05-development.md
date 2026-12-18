@@ -11,7 +11,7 @@
 
 ```text
 src/
-├── quant/        # Shared (host+GPU): IQ4_XS, Q4_K, Q5_K, Q6_K, NVFP4, SealKV block formats
+├── quant/        # Shared (host+GPU): IQ4_XS, Q4_K, Q5_K, Q6_K, NVFP4, MXFP4, SealKV block formats
 ├── mathx/        # Shared (host+GPU): math primitives
 ├── model/        # Shared (host+GPU): comptime model-as-data descriptors
 ├── runtime/      # Shared (host+GPU): tensor layouts, state rings, execution plans
@@ -20,11 +20,12 @@ src/
 ├── kernels/      # Device NVPTX primitives (prim.zig) and kernel entry points
 ├── cuda/         # Host: libcuda Driver API wrapper
 ├── weights/      # Host: GGUF / Safetensors / PLE loaders
-├── tokenizer/    # Host: GGUF BPE tokenizer & chat templates
+├── tokenizer/    # Host: GGUF BPE + Tekken v15 JSON tokenizers & chat templates
 ├── engine/       # Host: execution driver & CUDA graphs
 ├── bench/        # Host: microbenchmark & clock-table helpers
 ├── validate/     # Host: KL/top-1/fingerprint numerical validation helpers
 ├── serve/        # Host: HTTP/SSE server, ContinuousScheduler(Spec), VramArbiter, ElasticExpertPool, Radix/L3 KV
+├── nemochonk/    # Self-contained Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU MXFP4 engine (kernels.zig)
 ├── vision/       # Self-contained INT8 RHT128 ViT encoder (host + kernels.zig)
 ├── audio/        # Self-contained STT (stt/), Streaming TTS (tts/), Audio Decide (jev/)
 └── image_gen/    # Self-contained ephemeral DiT/VAE/TE pipeline (Qwen-Image-2.1, Ideogram 4.6)

@@ -24,6 +24,7 @@ pub const Context = struct {
     vision_image: std.Build.LazyPath,
     image_gen_image: std.Build.LazyPath,
     jev_image: std.Build.LazyPath,
+    nemochonk_image: std.Build.LazyPath,
     test_step: *std.Build.Step,
     quant_mod: *std.Build.Module,
     model_mod: *std.Build.Module,
@@ -38,6 +39,7 @@ pub const Context = struct {
     vision_mod: *std.Build.Module,
     image_gen_mod: *std.Build.Module,
     audio_mod: *std.Build.Module,
+    nemochonk_mod: *std.Build.Module,
     serve_mod: *std.Build.Module,
 };
 
@@ -109,6 +111,23 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         const jev_run = b.addRunArtifact(b.addTest(.{ .name = "jev-test", .root_module = jev_test_mod }));
         jev_run.has_side_effects = true;
         b.step("test-jev", "Validate Qwen-Audio-3.1-Jev-Tiny mel, audio encoder, and Mood/EOU/Barge-in on GPU (#87)").dependOn(&jev_run.step);
+    }
+
+    // 2b. Standalone NemoChonk-Nano-95B-A7B GPU parity & benchmark harness (`#116`).
+    {
+        const nc_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/nemochonk.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+            },
+        });
+        const nc_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-gpu", .root_module = nc_test_mod }));
+        nc_run.has_side_effects = true;
+        b.step("test-nemochonk", "Validate NemoChonk-Nano-95B-A7B reference parity and decode speed on RTX 3090 (#116)").dependOn(&nc_run.step);
     }
 
     // 3. Low-level CUDA smoke, levels, and grid-barrier tests (`test-gpu`, `test-barrier`).

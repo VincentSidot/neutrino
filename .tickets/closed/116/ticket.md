@@ -1,7 +1,7 @@
 ---
 id: 116
 title: Add NemoChonk-Nano-95B-A7B (Mistral 5 Nano) architecture: MXFP4, FP8 block-32, Gated DeltaProduct (GDP), NoPE DSA, Latent MoE & MTP-3
-status: OPEN
+status: CLOSED
 priority: medium
 area: runtime
 target: lot17-nemochonk
@@ -43,6 +43,7 @@ Add **Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`)** as the 3rd `
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 OPEN -> CLOSED: Implemented NemoChonk-Nano-95B-A7B (Mistral Large 5) end to end in pure Zig + NVPTX + Hybrid GPU/CPU AVX2 (src/nemochonk/, src/quant/mxfp4.zig, src/tokenizer/tekken.zig, tests/nemochonk.zig): 0 register spills, 34 LDG.E.128, 6.08s load, 19,281 MiB peak VRAM (4,235 hot MXFP4 slabs + mmap cold experts with 0 pinned RAM), KL=0.001668 vs official PyTorch reference (cos=0.99969, exact greedy parity), and 73.0-73.7 tok/s steady-state raw decode on RTX 3090 (83.9% hot hit rate, 4.4-4.6 ms/tok overlapped CPU AVX2 wait).
 
 ## Attachments
 

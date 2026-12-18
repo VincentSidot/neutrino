@@ -7,7 +7,7 @@ Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
 
 ## Where the project is
 
-Two LLM architectures and a full multimodal GPU serving stack run end to end on
+Three LLM architectures and a full multimodal GPU serving stack run end to end on
 one **RTX 3090** (sm_86, 24 GB, 936 GB/s HBM, PCIe Gen3 x16 ~12.7 GB/s,
 strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
 
@@ -52,7 +52,21 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `/v1/images/edits` (`"model"` selection, low-denoise `img2img` refinement
      `denoise` in `0.05..1.0`, and single-window multi-seed macro-batching
      `seeds`/`n` in `1..8`), and `GET /v1/capabilities`.
-3. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
+3. **NemoChonk-Nano-95B-A7B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, Mistral
+   Large 5 / ML5, `src/nemochonk/`, `#116`)**: 40-block hybrid architecture
+   (32 GDP `H=3` Householder linear attention + 8 NoPE Sparse MQA + 4 Dense FFN
+   + 28 Shortcut Latent MoE with 512 native OCP `MXFP4` experts top-10, 3-stream
+   Wide Residual, `clamped_relu2(16.0)`, Tekken v15 `262k` tokenizer). Loads in
+   `6.08 s` (`4` `mmap`'d safetensors shards, `0` pinned RAM for `44.6 GiB` cold
+   experts, online `BF16 -> Q8_0` dense upload `~4.2 GiB` + `4,235` hot VRAM
+   slabs = `19,281 MiB` peak VRAM) with overlapped Shortcut-MoE GPU + 7-worker
+   CPU AVX2 cold-expert execution: **`73.0–73.7 tok/s`** (`13.6–13.7 ms/tok`,
+   `83.9 %` hot-cache hit rate, `cpu_wait 4.4–4.6 ms/tok`, `1950–1980 MHz`,
+   `42–45 °C`, `0` register spills in SASS, `34` `LDG.E.128`), verified against
+   official PyTorch BF16+MXFP4 reference (`block_0..39 cos 0.99997..0.99952`,
+   `final_norm cos 0.99969`, logits **`KL = 0.001668`**, exact `6/6` prefill &
+   `16/16` greedy match).
+4. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).
 

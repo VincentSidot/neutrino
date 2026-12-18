@@ -516,10 +516,95 @@ pub fn dotRowQ4KSoaMulti(
     for (0..n_tok) |t| out_dots[t] = accs[t];
 }
 
+/// Quantizes a float activation vector (`elems` multiple of 32) into per-32
+/// signed `i8` blocks pre-reordered as `[even_0..15, odd_0..15]` per block so
+/// OCP MXFP4 (`even=lo, odd=hi`) dot products need ZERO inner-loop deinterleave.
+pub fn quantizeMxfp4ActEvenOdd(x: []const f32, out_q: []i8, out_scales: []f32) void {
+    const n_blocks = out_scales.len;
+    std.debug.assert(x.len == n_blocks * 32 and out_q.len == n_blocks * 32);
+    for (0..n_blocks) |b| {
+        const src = x[b * 32 ..][0..32];
+        var amax: f32 = 0.0;
+        inline for (0..32) |j| {
+            const av = @abs(src[j]);
+            if (av > amax) amax = av;
+        }
+        const scale: f32 = amax / 127.0;
+        const inv: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
+        out_scales[b] = scale;
+        const dst = out_q[b * 32 ..][0..32];
+        inline for (0..16) |j| {
+            const qe: i32 = @intFromFloat(std.math.clamp(@round(src[2 * j] * inv), -127.0, 127.0));
+            const qo: i32 = @intFromFloat(std.math.clamp(@round(src[2 * j + 1] * inv), -127.0, 127.0));
+            dst[j] = @intCast(qe);
+            dst[16 + j] = @intCast(qo);
+        }
+    }
+}
+
+/// Computes 4 consecutive OCP `MXFP4` row dot products simultaneously using
+/// 256-bit AVX2 (`vpshufb + vpabsb + vpsignb + vpmaddubsw + vpmaddwd`) on
+/// raw `mmap`'d safetensors split `(qs, e8m0)` pointers against pre-reordered
+/// `[even_0..15, odd_0..15]` Q8 activations (`quantizeMxfp4ActEvenOdd`).
+pub fn dotRowMxfp4Split1x4(
+    comptime n_blocks: usize,
+    qs_base: [*]const u8,
+    qs_stride: usize,
+    sc_base: [*]const u8,
+    sc_stride: usize,
+    x_even_odd: [*]const i8,
+    x_scales: [*]const f32,
+) [4]f32 {
+    const q0 = qs_base;
+    const q1 = qs_base + qs_stride;
+    const q2 = qs_base + 2 * qs_stride;
+    const q3 = qs_base + 3 * qs_stride;
+    const s0 = sc_base;
+    const s1 = sc_base + sc_stride;
+    const s2 = sc_base + 2 * sc_stride;
+    const s3 = sc_base + 3 * sc_stride;
+
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var acc1: @Vector(8, f32) = @splat(0.0);
+    var acc2: @Vector(8, f32) = @splat(0.0);
+    var acc3: @Vector(8, f32) = @splat(0.0);
+
+    for (0..n_blocks) |b| {
+        const xv: @Vector(32, i8) = (x_even_odd + b * 32)[0..32].*;
+        const xsc = x_scales[b];
+
+        const w0 = lookup32(mxfp4_lut_32, unpackIq4RunNibs(q0 + b * 16));
+        const w1 = lookup32(mxfp4_lut_32, unpackIq4RunNibs(q1 + b * 16));
+        const w2 = lookup32(mxfp4_lut_32, unpackIq4RunNibs(q2 + b * 16));
+        const w3 = lookup32(mxfp4_lut_32, unpackIq4RunNibs(q3 + b * 16));
+
+        const p0 = dotSigned32Vec(w0, xv);
+        const p1 = dotSigned32Vec(w1, xv);
+        const p2 = dotSigned32Vec(w2, xv);
+        const p3 = dotSigned32Vec(w3, xv);
+
+        const f0: @Vector(8, f32) = @splat(quant.mxfp4.scale_half_table[s0[b]] * xsc);
+        const f1: @Vector(8, f32) = @splat(quant.mxfp4.scale_half_table[s1[b]] * xsc);
+        const f2: @Vector(8, f32) = @splat(quant.mxfp4.scale_half_table[s2[b]] * xsc);
+        const f3: @Vector(8, f32) = @splat(quant.mxfp4.scale_half_table[s3[b]] * xsc);
+
+        acc0 = @mulAdd(@Vector(8, f32), @floatFromInt(p0), f0, acc0);
+        acc1 = @mulAdd(@Vector(8, f32), @floatFromInt(p1), f1, acc1);
+        acc2 = @mulAdd(@Vector(8, f32), @floatFromInt(p2), f2, acc2);
+        acc3 = @mulAdd(@Vector(8, f32), @floatFromInt(p3), f3, acc3);
+    }
+    return .{
+        @reduce(.Add, acc0),
+        @reduce(.Add, acc1),
+        @reduce(.Add, acc2),
+        @reduce(.Add, acc3),
+    };
+}
+
 /// Computes the exact 256-bit AVX2 dot product of one OCP `MXFP4` row (`elems`
-/// multiple of 32: `qs[elems/2]` packed nibbles `[lo=0..15, hi=16..31]` per
-/// 32-element block + `e8m0_scales[elems/32]`) against an `act_bits=8` Q8 input
-/// (`x_i8[elems]` + per-32-elem `x_scales[elems/32]`). Ready for `#116` NemoChonk.
+/// multiple of 32: `qs[elems/2]` packed nibbles `[even=lo, odd=hi]` per byte +
+/// `e8m0_scales[elems/32]`) against an `act_bits=8` Q8 input in natural order
+/// (`x_i8[elems]` + per-32-elem `x_scales[elems/32]`).
 pub fn dotRowMxfp4(
     qs: []const u8,
     e8m0_scales: []const u8,
@@ -528,17 +613,17 @@ pub fn dotRowMxfp4(
 ) f32 {
     const n_blocks = e8m0_scales.len;
     std.debug.assert(qs.len == n_blocks * 16 and x_i8.len == n_blocks * 32 and x_scales_32.len == n_blocks);
+    const even_odd_idx = [32]i32{
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+        1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+    };
     var acc: f32 = 0.0;
     for (0..n_blocks) |b| {
         const w = lookup32(mxfp4_lut_32, unpackIq4RunNibs(qs.ptr + b * 16));
-        const x: @Vector(32, i8) = x_i8[b * 32 ..][0..32].*;
-        const d = dotSigned32(w, x);
-        // E8M0 scale = 2^(e - 127), combined with 0.5 factor from `2 * E2M1` LUT -> exponent (e - 1).
-        const e: u32 = e8m0_scales[b];
-        const w_scale_half: f32 = if (e == 0)
-            0.5 * @as(f32, @bitCast(@as(u32, 1) << 23)) * 0.5
-        else
-            @bitCast((e - 1) << 23);
+        const x_nat: @Vector(32, i8) = x_i8[b * 32 ..][0..32].*;
+        const x_eo = @shuffle(i8, x_nat, undefined, even_odd_idx);
+        const d = dotSigned32(w, x_eo);
+        const w_scale_half = quant.mxfp4.scale_half_table[e8m0_scales[b]];
         acc = @mulAdd(f32, @floatFromInt(d[0] + d[1]), w_scale_half * x_scales_32[b], acc);
     }
     return acc;
@@ -1197,8 +1282,8 @@ test "AVX2 MXFP4 256-bit dot matches exact E2M1 x E8M0 scalar reference" {
             const byte = qs[b * 16 + j];
             const w_lo = @as(f32, @floatFromInt(mxfp4_x2_lut_16[byte & 0x0f])) * 0.5;
             const w_hi = @as(f32, @floatFromInt(mxfp4_x2_lut_16[byte >> 4])) * 0.5;
-            bsum += w_lo * @as(f32, @floatFromInt(x_i8[b * 32 + j]));
-            bsum += w_hi * @as(f32, @floatFromInt(x_i8[b * 32 + 16 + j]));
+            bsum += w_lo * @as(f32, @floatFromInt(x_i8[b * 32 + 2 * j]));
+            bsum += w_hi * @as(f32, @floatFromInt(x_i8[b * 32 + 2 * j + 1]));
         }
         want += bsum * w_sc * x_sc[b];
     }

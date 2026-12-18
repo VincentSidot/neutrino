@@ -1,7 +1,7 @@
 ---
 id: 125
 title: Refactor: Generic HybridMoECache(ExpertQuant) unifying Qwen4 ElasticExpertPool and NemoChonk ExpertCache
-status: OPEN
+status: CLOSED
 priority: medium
 area: runtime
 target: lot19-multi-model-platform
@@ -27,6 +27,7 @@ Unify Qwen4's `ElasticExpertPool` (`src/serve/elastic_moe.zig`) and NemoChonk's 
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 OPEN -> CLOSED: Merged in f4d605e: generic HybridMoECache + GpuSwapEngine in src/engine/ unifying Qwen4 ElasticExpertPool and NemoChonk ExpertCache, 0 regression across test-nemochonk (80/80 prose, 128/128 code, .max/.balanced/.silent) and live Qwen4 Elastic HTTP smoke test.
 
 ## Attachments
 

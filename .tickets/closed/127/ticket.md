@@ -1,7 +1,7 @@
 ---
 id: 127
 title: Refactor: Shared multi-threaded SafetensorsLoader + streaming BF16->Q8/Q4 quant pipeline (<2s startup)
-status: OPEN
+status: CLOSED
 priority: low
 area: weights
 target: lot19-multi-model-platform
@@ -25,6 +25,7 @@ Extract a shared, multi-threaded safetensors shard loader & online quantization 
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 OPEN -> CLOSED: Merged in 709e5bc: multi-threaded SIMD SafetensorsLoader + pipelined Q8_0/Q4_0 uploader in src/weights/safetensors_loader.zig (7.9x quant speedup, exhaustive 65536 BF16 bit-exact parity); NemoChonk startup cut from 7.60s to 1.04s warm / 2.23s cold (1.11s at 1M SealKV) with KL=0.001077 unchanged.
 
 ## Attachments
 

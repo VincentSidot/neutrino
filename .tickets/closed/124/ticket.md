@@ -1,7 +1,7 @@
 ---
 id: 124
 title: Refactor: Shared comptime/inline NVPTX GPU ops library (IMMA, SealKV, Split-K FlashDecode, RadixTopK, ArgmaxMargin)
-status: OPEN
+status: CLOSED
 priority: medium
 area: kernels
 target: lot19-multi-model-platform
@@ -26,6 +26,7 @@ Extract the duplicated GPU kernel building blocks shared between Qwen4 (`src/mod
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 OPEN -> CLOSED: Merged in 94b4afb: shared comptime/inline NVPTX ops (imma_gemm, kv_compact, sparse_topk, reduce_argmax), -1096L in src/nemochonk/kernels.zig, 0 SASS spills, max_regs=95, 0 PTX diff on Qwen4, KL=0.001077 & prefill/DSA 1M verified on RTX 3090.
 
 ## Attachments
 

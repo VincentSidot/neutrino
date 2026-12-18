@@ -1,7 +1,7 @@
 ---
 id: 126
 title: Refactor: Thin LlmBackend interface in src/serve/ to unify HTTP/SSE, VramArbiter, Sampler, and prefix cache across models
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot19-multi-model-platform
@@ -27,6 +27,7 @@ Introduce a thin host-side `LlmBackend` interface in `src/serve/` (called once p
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 OPEN -> CLOSED: Merged in 75f47fd: thin LlmBackend vtable in src/serve/llm_backend.zig unifying HTTP/SSE/control/VramArbiter/multimodal dispatch across Qwen4 and NemoChonk (MockBackend 155L), live HTTP/SSE smoke tests PASS for both NemoChonk (2.02s ready) and Qwen4 Elastic.
 
 ## Attachments
 

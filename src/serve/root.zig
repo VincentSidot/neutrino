@@ -25,6 +25,8 @@ pub const gatesight = @import("gatesight.zig");
 pub const disk_cache = @import("disk_cache.zig");
 /// Elastic MoE expert VRAM slabs, zero-copy pinned mirror, and adaptive auto cache (`#22`).
 pub const elastic_moe = @import("elastic_moe.zig");
+/// Hybrid GPU hot-cache + CPU AVX2 cold-expert MoE execution pool (`#117`).
+pub const cpu_moe_pool = @import("cpu_moe_pool.zig");
 /// Predictive Markov + workflow transition graph for `VramArbiter v2` (`#88`).
 pub const vram_predictor = @import("vram_predictor.zig");
 /// Unified auxiliary GPU VRAM residency manager (`VramArbiter v2`, `#72`, `#88`).
@@ -68,6 +70,7 @@ test {
     _ = gatesight;
     _ = disk_cache;
     _ = elastic_moe;
+    _ = cpu_moe_pool;
     _ = vram_predictor;
     _ = vram_arbiter;
     _ = vram_dma_worker;

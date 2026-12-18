@@ -33,6 +33,8 @@
     .vram_budget = 13312, // optional initial MoE VRAM budget in MiB (0 = full, must be <= vram_ceiling)
     // .vram_max = 22528, // optional hard cap for /v1/vram/budget API in MiB
     .vram_policy = "auto", // "auto" (dynamic ROI) | "wtinylfu" | "decay_lfu" | "lru" | "pinned" | "moe_spac"
+    .hybrid_cpu_moe = false, // offload cold elastic MoE misses to host AVX2 workers (#117; 2.14x at 0% VRAM, 1.36x at 25% VRAM)
+    .hybrid_cpu_threads = 0, // 0 = auto (7 physical cores on 8c/16t host, 0% idle CPU via auto-park)
 
     // --- L3 KV Disk Cold Store ---
     // .kv_disk_dir = "~/.cache/neutrino-kv",

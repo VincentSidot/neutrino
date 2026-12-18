@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-16.
+2026-12-18.
 
 ## Where the project is
 
@@ -311,9 +311,21 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   accounting, lifting 50% Elastic MoE VRAM decode on 3090 `--no-mtp` by
   **`1.48–2.31×`** vs old `auto`: `B=1` `44.5 -> 102.6 tok/s`, domain-shift
   `47.3 -> 78.3 tok/s`, `B=4 hetero` `67.5 -> 100.0 tok/s` beating `pinned`
-  `95.0`, `B=4 ToT` `87.7 -> 147.6 tok/s`) closed. Open: `#106` next-gen TTS
-  eval, `#84` dLLM, `#114` NVPTX image decision engine, `#40` Pascal `sm_61`,
-  `#41` Blackwell `sm_120`.
+  `95.0`, `B=4 ToT` `87.7 -> 147.6 tok/s`), and **`#117`** (Hybrid GPU Hot-Cache
+  + CPU AVX2 Cold-Expert MoE Engine in `src/serve/cpu_moe_pool.zig` +
+  `src/blocks/ops/moe.zig` + `src/blocks/qwen4/moe.zig`, `--hybrid-cpu-moe` /
+  `--hybrid-cpu-threads`, zero CUDA Graph break via 128 KiB `DEVICEMAP|PORTABLE`
+  pinned mailbox `st.release.sys.global`/`ld.acquire.sys.global`, `0` default PTX
+  diff, `0` spills, `0%` idle CPU via 50 ms auto-park; RTX 3090 `1935 MHz` /
+  `63.4 °C` + i9-9900KF 7 workers: 0%-VRAM all-CPU logit check `top1` exact match
+  `KL = 1.566e-3`; ABBA vs Zero-Copy PCIe Gen3: **0% VRAM `20.4 -> 43.7 tok/s`
+  (`2.14×`, `32.0 GB/s` DDR4 = `73%` ceiling, `48/48` bit-exact)**, **25% VRAM
+  `89.8 -> 122.0 tok/s` (`1.36×`, `29.8 GB/s`, `48/48` bit-exact)**, **50% VRAM
+  `100.1 -> 117.3 tok/s` (`1.17×`, `30.1 GB/s`)**, `B=4` 25% VRAM
+  `19.4 -> 22.6 tok/s` (`1.16×`); includes 256-bit AVX2 `MXFP4` kernel ready for
+  `#116` NemoChonk) closed. Open: `#116` NemoChonk-Nano-95B-A7B (`#118`–`#120`
+  R&D), `#106` next-gen TTS eval, `#84` dLLM, `#114` NVPTX image decision engine,
+  `#40` Pascal `sm_61`, `#41` Blackwell `sm_120`.
 
 ### Decisions
 - **Megakernel (Inkling & Qwen4)**: not pursued — on sm_86 inside a CUDA graph,

@@ -242,6 +242,13 @@ pub fn init(
         try main_gpu.run(.phases_graph);
     }
     try main_gpu.reset();
+    if (comptime spec.is_moe) {
+        if (config.hybrid_cpu_moe) {
+            if (elastic_pool) |*ep| {
+                try ep.setHybridCpuMoe(true, config.hybrid_cpu_threads, main_gpu.registerPtr("moe_probs", 0), null);
+            }
+        }
+    }
 
     if (prefill_gpu) |*p| {
         const slot0 = [_]u32{0};

@@ -96,6 +96,8 @@ pub fn main(init: std.process.Init) Error!void {
             .prefill_chunk = cfg.prefill_chunk,
             .initial_moe_vram_mib = cfg.vram_budget,
             .elastic_policy = cfg.vram_policy,
+            .hybrid_cpu_moe = cfg.hybrid_cpu_moe,
+            .hybrid_cpu_threads = cfg.hybrid_cpu_threads,
             .vram_limit = cfg.vram_max * (1 << 20),
             .mmproj_path = cfg.mmproj,
             .vision_kernel_image = if (cfg.mmproj != null) vision_kernel_image else null,

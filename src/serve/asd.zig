@@ -509,6 +509,9 @@ pub fn stepSoloMtpAsd(self: anytype, req_idx: usize) types.Error!u32 {
     try self.main_gpu.setStepAsync(@intCast(req.pos), verify_rows);
     try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
     if (comptime spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. verify_rows * ple_dim]));
+    if (comptime spec.is_moe) {
+        if (self.elastic_pool) |*ep| ep.armHybridIfActive();
+    }
     try self.main_gpu.enqueue(.phases_graph);
 
     var verify_top1: [2 * max_rows]u32 = undefined;

@@ -87,6 +87,10 @@ pub const Config = struct {
     initial_moe_vram_mib: u64 = 0,
     /// Elastic MoE cache policy when built with `-Delastic-vram=true`.
     elastic_policy: elastic_moe.Policy = .auto,
+    /// Enable Hybrid GPU hot-cache + CPU AVX2 cold-expert MoE execution (`#117`).
+    hybrid_cpu_moe: bool = false,
+    /// Worker thread count for Hybrid CPU-MoE (`0` = default 7 physical cores, `#117`).
+    hybrid_cpu_threads: usize = 0,
     /// Optional path to `mmproj-BF16.gguf` for ephemeral multimodal vision (`#67`).
     mmproj_path: ?[]const u8 = null,
     /// Compiled NVPTX/CUBIN vision kernel image (required when `mmproj_path != null`).

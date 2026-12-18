@@ -7,6 +7,7 @@ const mathx = @import("mathx");
 const model = @import("model");
 const desc = model.desc;
 const prim = @import("../prim.zig");
+const ops = @import("../ops/root.zig");
 const family = @import("root.zig");
 const hc = @import("hc.zig");
 const ctx_mod = @import("ctx.zig");
@@ -76,6 +77,10 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const smem_stride: u32 = if (builtin.cpu.arch == .nvptx64) warps_per_row else cta_lanes;
             const flag_off: u32 = cfg.max_rows * dims.top_k * 4; // up to 256 B (after `smem_topk[max_rows * 8]`)
             const masks_off: u32 = flag_off + 16;
+            const cold_ids_off: u32 = masks_off + 16;
+            const cold_w_off: u32 = cold_ids_off + cfg.max_rows * dims.top_k * 4;
+            const cold_tok_off: u32 = cold_w_off + cfg.max_rows * dims.top_k * 4;
+            const hybrid_smem_end: u32 = cold_tok_off + cfg.max_rows * 4;
             const shared = struct {
                 fn items(_: u32) u32 {
                     return n_rows * cta_lanes;
@@ -161,8 +166,32 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             }
                             x.staged(u32, flag_off)[0] = is_last;
                         }
+                        if (comptime cfg.elastic_vram) {
+                            if (x.lane < cfg.max_rows) x.staged(u32, cold_tok_off)[x.lane] = 0;
+                        }
                         asm volatile ("bar.sync 0;" ::: .{ .memory = true });
                         if (x.staged(u32, flag_off)[0] == 0) return;
+
+                        const hm = ops.moe.hybrid_mailbox;
+                        const moe_ctrl_all = if (comptime cfg.elastic_vram) b.regInts("moe_probs", 0) else @as(void, {});
+                        const hybrid_on: bool = if (comptime cfg.elastic_vram)
+                            (moe_ctrl_all[hm.ctrl_word_offset] == hm.ctrl_magic)
+                        else
+                            false;
+                        const hyb_host_base: u64 = if (comptime cfg.elastic_vram)
+                            (if (hybrid_on)
+                                (@as(u64, moe_ctrl_all[hm.ctrl_word_offset + 4]) | (@as(u64, moe_ctrl_all[hm.ctrl_word_offset + 5]) << 32))
+                            else
+                                0)
+                        else
+                            0;
+                        const hyb_host_end: u64 = if (comptime cfg.elastic_vram)
+                            (if (hybrid_on)
+                                (@as(u64, moe_ctrl_all[hm.ctrl_word_offset + 6]) | (@as(u64, moe_ctrl_all[hm.ctrl_word_offset + 7]) << 32))
+                            else
+                                0)
+                        else
+                            0;
 
                         const warp_id = x.lane / quant.float.row_lanes;
                         const lane = x.lane % quant.float.row_lanes;
@@ -365,25 +394,80 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         if (sum_kept > 0.0) final_w = kept_w * (1.0 / sum_kept);
                                     }
 
+                                    var out_exp: u32 = if (lane < dims.top_k and !do_skip) picked_exp else 0xffff_ffff;
+                                    const log_exp: u32 = if (do_skip) (0x8000_0000 | picked_exp) else picked_exp;
+                                    var offload_cpu = false;
+                                    if (hybrid_on) {
+                                        if (lane < dims.top_k and out_exp < dims.n_expert) {
+                                            const gate_base = b.tensor("ffn_gate_exps");
+                                            const g_space = comptime @typeInfo(@TypeOf(gate_base)).pointer.attrs.@"addrspace" orelse .generic;
+                                            const gate_tbl: [*]addrspace(g_space) const u64 = @ptrCast(@alignCast(gate_base));
+                                            const exp_ptr = gate_tbl[out_exp];
+                                            offload_cpu = (exp_ptr >= hyb_host_base) and (exp_ptr < hyb_host_end);
+                                        }
+                                        const cold_ballot = asm volatile (
+                                            \\{
+                                            \\  .reg .pred %p;
+                                            \\  setp.ne.u32 %p, %[pred], 0;
+                                            \\  vote.sync.ballot.b32 %[out], %p, 0xffffffff;
+                                            \\}
+                                            : [out] "=r" (-> u32),
+                                            : [pred] "r" (@as(u32, @intFromBool(offload_cpu))),
+                                        ) & 0xff;
+                                        if (lane == 0 and cold_ballot != 0) x.staged(u32, cold_tok_off)[token] = 1;
+                                        if (lane < dims.top_k) {
+                                            x.staged(u32, cold_ids_off)[token * dims.top_k + lane] = if (offload_cpu) out_exp else hm.invalid_expert;
+                                            x.staged(f32, cold_w_off)[token * dims.top_k + lane] = if (offload_cpu) final_w else 0.0;
+                                            if (offload_cpu) out_exp = hm.invalid_expert;
+                                        }
+                                    }
                                     if (lane < dims.top_k) {
                                         b.reg("moe_weights", token)[lane] = final_w;
-                                        const out_exp: u32 = if (do_skip) 0xffff_ffff else picked_exp;
-                                        const log_exp: u32 = if (do_skip) (0x8000_0000 | picked_exp) else picked_exp;
                                         b.regInts("moe_topk", token)[lane] = out_exp;
                                         logMoePick(b, token, lane, log_exp);
                                         if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + lane] = out_exp;
                                     }
-                                } else if (lane < dims.top_k) {
-                                    b.reg("moe_weights", token)[lane] = raw_w;
-                                    b.regInts("moe_topk", token)[lane] = picked_exp;
-                                    logMoePick(b, token, lane, picked_exp);
-                                    if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + lane] = picked_exp;
+                                } else {
+                                    var out_exp: u32 = picked_exp;
+                                    var offload_cpu = false;
+                                    if (hybrid_on) {
+                                        if (lane < dims.top_k) {
+                                            const gate_base = b.tensor("ffn_gate_exps");
+                                            const g_space = comptime @typeInfo(@TypeOf(gate_base)).pointer.attrs.@"addrspace" orelse .generic;
+                                            const gate_tbl: [*]addrspace(g_space) const u64 = @ptrCast(@alignCast(gate_base));
+                                            const exp_ptr = gate_tbl[picked_exp];
+                                            offload_cpu = (exp_ptr >= hyb_host_base) and (exp_ptr < hyb_host_end);
+                                        }
+                                        const cold_ballot = asm volatile (
+                                            \\{
+                                            \\  .reg .pred %p;
+                                            \\  setp.ne.u32 %p, %[pred], 0;
+                                            \\  vote.sync.ballot.b32 %[out], %p, 0xffffffff;
+                                            \\}
+                                            : [out] "=r" (-> u32),
+                                            : [pred] "r" (@as(u32, @intFromBool(offload_cpu))),
+                                        ) & 0xff;
+                                        if (lane == 0 and cold_ballot != 0) x.staged(u32, cold_tok_off)[token] = 1;
+                                        if (lane < dims.top_k) {
+                                            x.staged(u32, cold_ids_off)[token * dims.top_k + lane] = if (offload_cpu) picked_exp else hm.invalid_expert;
+                                            x.staged(f32, cold_w_off)[token * dims.top_k + lane] = if (offload_cpu) raw_w else 0.0;
+                                            if (offload_cpu) out_exp = hm.invalid_expert;
+                                        }
+                                    }
+                                    if (lane < dims.top_k) {
+                                        b.reg("moe_weights", token)[lane] = raw_w;
+                                        b.regInts("moe_topk", token)[lane] = out_exp;
+                                        logMoePick(b, token, lane, picked_exp);
+                                        if (comptime cfg.max_rows > 1) smem_topk[token * dims.top_k + lane] = out_exp;
+                                    }
                                 }
                             }
                         }
 
-                        if (comptime cfg.max_rows > 1) {
+                        if (comptime cfg.max_rows > 1 or cfg.elastic_vram) {
                             asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                        }
+                        if (comptime cfg.max_rows > 1) {
                             const dedup_lanes: u32 = if (cfg.max_rows <= 4) quant.float.row_lanes else 2 * quant.float.row_lanes;
                             if (x.lane < dedup_lanes) {
                                 const total_slots = live * dims.top_k;
@@ -471,6 +555,66 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                 }
                             }
                         }
+                        if (comptime cfg.elastic_vram) {
+                            if (hybrid_on) {
+                                var cold_mask: u32 = 0;
+                                inline for (0..cfg.max_rows) |tok_i| {
+                                    if (tok_i < live and x.staged(u32, cold_tok_off)[tok_i] != 0) {
+                                        cold_mask |= (@as(u32, 1) << @intCast(tok_i));
+                                    }
+                                }
+                                if (cold_mask == 0) {
+                                    if (x.lane == 0) moe_ctrl_all[hm.sync_wait_seq_word] = 0;
+                                } else {
+                                    const mb_addr = @as(u64, moe_ctrl_all[hm.ctrl_word_offset + 2]) | (@as(u64, moe_ctrl_all[hm.ctrl_word_offset + 3]) << 32);
+                                    const mb_u32: [*]addrspace(.global) u32 = @ptrFromInt(mb_addr);
+                                    const mb_f32: [*]addrspace(.global) f32 = @ptrFromInt(mb_addr);
+                                    const total_slots = live * dims.top_k;
+                                    if (x.lane < total_slots) {
+                                        const tok = x.lane / dims.top_k;
+                                        const pick = x.lane % dims.top_k;
+                                        const mb_slot = tok * hm.max_top_k + pick;
+                                        mb_u32[hm.cold_ids_u32 + mb_slot] = x.staged(u32, cold_ids_off)[x.lane];
+                                        mb_f32[hm.cold_weights_u32 + mb_slot] = x.staged(f32, cold_w_off)[x.lane];
+                                    }
+                                    const q_words_per_row: u32 = (width / quant.act.sub_elems) * quant.act.words;
+                                    const s_words_per_row: u32 = width / quant.act.sub_elems;
+                                    inline for (0..cfg.max_rows) |tok_i| {
+                                        if ((cold_mask & (@as(u32, 1) << @intCast(tok_i))) != 0) {
+                                            const src_q = b.regInts("cur_q", tok_i);
+                                            const src_s = b.reg("cur_s", tok_i);
+                                            const dst_q = mb_u32 + hm.cur_q_u32 + tok_i * hm.cur_q_stride_u32;
+                                            const dst_s = mb_f32 + hm.cur_s_u32 + tok_i * hm.cur_sub_stride_u32;
+                                            var wi: u32 = x.lane;
+                                            while (wi < q_words_per_row) : (wi += cta_lanes) {
+                                                dst_q[wi] = src_q[wi];
+                                            }
+                                            if (x.lane < s_words_per_row) {
+                                                dst_s[x.lane] = src_s[x.lane];
+                                            }
+                                        }
+                                    }
+                                    // Single convergent barrier before thread 0 publishes `req_seq` to CPU.
+                                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                                    if (x.lane == 0) {
+                                        const next_seq = moe_ctrl_all[hm.sync_seq_counter_word] + 1;
+                                        mb_u32[hm.layer_u32] = b.layer();
+                                        mb_u32[hm.live_rows_u32] = live;
+                                        mb_u32[hm.cold_mask_u32] = cold_mask;
+                                        moe_ctrl_all[hm.sync_wait_seq_word] = next_seq;
+                                        moe_ctrl_all[hm.sync_vram_done_word] = 0;
+                                        moe_ctrl_all[hm.sync_vram_poller_word] = 0;
+                                        moe_ctrl_all[hm.sync_seq_counter_word] = next_seq;
+                                        moe_ctrl_all[hm.sync_cold_mask_word] = cold_mask;
+                                        asm volatile ("st.release.sys.global.u32 [%[ptr]], %[val];"
+                                            :
+                                            : [ptr] "l" (&mb_u32[hm.req_seq_u32]),
+                                              [val] "r" (next_seq),
+                                            : .{ .memory = true });
+                                    }
+                                }
+                            }
+                        }
                     } else if (first / cta_lanes == n_rows - 1 and x.lane == 0) {
                         var tok: u32 = 0;
                         while (tok < live) : (tok += 1) {
@@ -537,7 +681,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .items = shared.items,
                 .run = shared.run,
                 .ctaAfter = shared.ctaAfter,
-                .scratch_bytes = @max(cfg.max_rows * smem_stride * 4, masks_off + 16),
+                .scratch_bytes = @max(cfg.max_rows * smem_stride * 4, if (cfg.elastic_vram) hybrid_smem_end else masks_off + 16),
                 .prepare = shared.prepare,
                 .own_grid = true,
             };
@@ -1516,6 +1660,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         res[idx] = res[idx] + ffn_val * (2.0 * mathx.fastSigmoid(inject[stream]));
                     }
                 }
+                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    const warp = x.lane / quant.float.row_lanes;
+                    const item = first + warp;
+                    hybridColdJoin(x, b, item % width, true, item / width);
+                }
             };
             if (cfg.max_rows <= 1) return .{
                 .name = "ffn_moe_shexp_down",
@@ -1527,6 +1676,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .batchStores = impl.batchStores,
                 .scratch_bytes = prim.stagedBytes(routed_subs + subs),
                 .prepare = impl.prepare,
+                .ctaAfter = if (cfg.elastic_vram) impl.ctaAfter else null,
                 .own_grid = true,
             };
             // Multi-row deduplicated MoE down: 164 CTAs (2 CTAs/SM exact on RTX 3090)
@@ -1802,6 +1952,11 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
                     }
                 }
+                fn ctaAfter(x: anytype, b: anytype, first: u32) void {
+                    const warp = x.lane / quant.float.row_lanes;
+                    const item = first + warp;
+                    hybridColdJoin(x, b, itemToRow(item), false, 0);
+                }
             };
             if (cfg.max_rows > 4) return .{
                 .name = "ffn_moe_shexp_down",
@@ -1813,6 +1968,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .batchStores = shared.batchStores,
                 .scratch_bytes = shexp_gate_off + cfg.max_rows * 4,
                 .prepare = shared.prepare,
+                .ctaAfter = if (cfg.elastic_vram) shared.ctaAfter else null,
                 .own_grid = true,
             };
             return .{
@@ -1825,8 +1981,119 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .stores = shared.stores,
                 .scratch_bytes = shexp_gate_off + cfg.max_rows * 4,
                 .prepare = shared.prepare,
+                .ctaAfter = if (cfg.elastic_vram) shared.ctaAfter else null,
                 .own_grid = true,
             };
+        }
+
+        /// Overlapped GPU+CPU cold-expert join epilogue for `moeAndShexpDown` (`#117`).
+        /// Short-circuits in 1 VRAM L2 read (`wait_seq == 0`) on 100 %-hit layers or when
+        /// hybrid mode is disabled. Otherwise, 1 winning CTA polls `done_seq` over PCIe
+        /// while remaining CTAs spin on VRAM L2, then every warp folds `mailbox.out`
+        /// (`ld.global.cv.f32`) into `res_hc`.
+        fn hybridColdJoin(
+            x: anytype,
+            b: anytype,
+            col_opt: ?u32,
+            comptime single_tok: bool,
+            single_token: u32,
+        ) void {
+            if (comptime builtin.cpu.arch != .nvptx64 or !cfg.elastic_vram) return;
+            const hm = ops.moe.hybrid_mailbox;
+            const moe_ctrl = b.regInts("moe_probs", 0);
+            const wait_seq = moe_ctrl[hm.sync_wait_seq_word];
+            if (wait_seq == 0) return;
+
+            const mb_addr = @as(u64, moe_ctrl[hm.ctrl_word_offset + 2]) | (@as(u64, moe_ctrl[hm.ctrl_word_offset + 3]) << 32);
+            const mb_u32: [*]addrspace(.global) u32 = @ptrFromInt(mb_addr);
+
+            if (x.lane == 0) {
+                const done_ptr = &moe_ctrl[hm.sync_vram_done_word];
+                const poll_ptr = &moe_ctrl[hm.sync_vram_poller_word];
+                const already_done = asm volatile ("ld.acquire.gpu.global.u32 %[out], [%[ptr]];"
+                    : [out] "=r" (-> u32),
+                    : [ptr] "l" (done_ptr),
+                    : .{ .memory = true });
+                if (already_done == 0) {
+                    const prev = asm volatile ("atom.global.acq_rel.gpu.exch.b32 %[old], [%[ptr]], 1;"
+                        : [old] "=r" (-> u32),
+                        : [ptr] "l" (poll_ptr),
+                        : .{ .memory = true });
+                    if (prev == 0) {
+                        const t0 = asm volatile ("mov.u64 %[out], %globaltimer;"
+                            : [out] "=l" (-> u64),
+                        );
+                        while (true) {
+                            const cur_done = asm volatile ("ld.acquire.sys.global.u32 %[out], [%[ptr]];"
+                                : [out] "=r" (-> u32),
+                                : [ptr] "l" (&mb_u32[hm.done_seq_u32]),
+                                : .{ .memory = true });
+                            if (cur_done == wait_seq) break;
+                            const now = asm volatile ("mov.u64 %[out], %globaltimer;"
+                                : [out] "=l" (-> u64),
+                            );
+                            if (now - t0 > 2_000_000_000) break;
+                            asm volatile ("nanosleep.u32 128;");
+                        }
+                        asm volatile ("st.release.gpu.global.u32 [%[ptr]], 1;"
+                            :
+                            : [ptr] "l" (done_ptr),
+                            : .{ .memory = true });
+                    } else {
+                        const t0 = asm volatile ("mov.u64 %[out], %globaltimer;"
+                            : [out] "=l" (-> u64),
+                        );
+                        while (true) {
+                            const d = asm volatile ("ld.acquire.gpu.global.u32 %[out], [%[ptr]];"
+                                : [out] "=r" (-> u32),
+                                : [ptr] "l" (done_ptr),
+                                : .{ .memory = true });
+                            if (d != 0) break;
+                            const now = asm volatile ("mov.u64 %[out], %globaltimer;"
+                                : [out] "=l" (-> u64),
+                            );
+                            if (now - t0 > 2_000_000_000) break;
+                            asm volatile ("nanosleep.u32 64;");
+                        }
+                    }
+                }
+            }
+            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+            if ((x.lane % quant.float.row_lanes) != 0) return;
+            const col = col_opt orelse return;
+            const cold_mask = moe_ctrl[hm.sync_cold_mask_word];
+            const mb_out: [*]addrspace(.global) const f32 = @ptrCast(mb_u32 + hm.out_u32);
+
+            if (comptime single_tok) {
+                if ((cold_mask & (@as(u32, 1) << @intCast(single_token))) == 0) return;
+                const y_cold = asm volatile ("ld.global.cv.f32 %[out], [%[ptr]];"
+                    : [out] "=f" (-> f32),
+                    : [ptr] "l" (&mb_out[@as(usize, single_token) * hm.max_d_model + col]),
+                );
+                const inject = b.regEntry("hc_inject", single_token, 1);
+                const res = b.reg("res_hc", single_token);
+                inline for (0..dims.hc_mult) |stream| {
+                    const idx = @as(u32, @intCast(stream)) * width + col;
+                    res[idx] = res[idx] + y_cold * (2.0 * mathx.fastSigmoid(inject[stream]));
+                }
+            } else {
+                const live = b.step().rows;
+                inline for (0..cfg.max_rows) |token| {
+                    if (token < live and (cold_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                        const y_cold = asm volatile ("ld.global.cv.f32 %[out], [%[ptr]];"
+                            : [out] "=f" (-> f32),
+                            : [ptr] "l" (&mb_out[token * hm.max_d_model + col]),
+                        );
+                        const inject = b.regEntry("hc_inject", token, 1);
+                        const res = b.reg("res_hc", token);
+                        inline for (0..dims.hc_mult) |stream| {
+                            const idx = @as(u32, @intCast(stream)) * width + col;
+                            res[idx] = res[idx] + y_cold * (2.0 * mathx.fastSigmoid(inject[stream]));
+                        }
+                    }
+                }
+            }
         }
 
         fn moeExpertGemv(

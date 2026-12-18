@@ -199,6 +199,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "image_gen", .module = image_gen_mod },
             .{ .name = "audio", .module = audio_mod },
             .{ .name = "quant", .module = quant_mod },
+            .{ .name = "blocks", .module = blocks_mod },
             .{ .name = "runtime", .module = runtime_mod },
             .{ .name = "models", .module = models_mod },
         },

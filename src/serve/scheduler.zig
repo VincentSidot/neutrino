@@ -528,6 +528,27 @@ pub fn Scheduler(comptime Spec: type) type {
             return null;
         }
 
+        /// Enables or disables Hybrid GPU+CPU AVX2 cold-expert MoE offloading (`#117`).
+        pub fn setHybridCpuMoe(self: *Self, enable: bool, n_workers: usize) Error!void {
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| {
+                    const moe_probs_dev = self.main_gpu.registerPtr("moe_probs", 0);
+                    try ep.setHybridCpuMoe(enable, n_workers, moe_probs_dev, self.main_gpu.stream);
+                    try self.main_gpu.wait();
+                    return;
+                }
+            }
+            return error.ElasticVramNotEnabled;
+        }
+
+        /// Returns cumulative hybrid GPU+CPU cold-expert MoE telemetry, or `null` if unavailable.
+        pub fn hybridStats(self: *const Self) ?elastic_moe.HybridStats {
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| return ep.hybridStats();
+            }
+            return null;
+        }
+
         /// Returns live auxiliary GPU residency telemetry (`vision`, `stt`, `tts`, `#72`).
         pub fn auxTelemetry(self: *Self) vram_arbiter.Snapshot {
             return self.arbiter.snapshot();
@@ -1023,6 +1044,9 @@ pub fn Scheduler(comptime Spec: type) type {
                 try self.main_gpu.writeRowsAsync("row_rope_delta", std.mem.sliceAsBytes(&delta_arr));
                 try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
                 try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&slot_arr));
+                if (comptime Spec.is_moe) {
+                    if (self.elastic_pool) |*ep| ep.armHybridIfActive();
+                }
                 try self.main_gpu.run(.phases_graph);
             }
 
@@ -1129,6 +1153,9 @@ pub fn Scheduler(comptime Spec: type) type {
             try self.main_gpu.writeRowsAsync("row_rope_delta", std.mem.sliceAsBytes(row_rope_delta[0..b_len]));
             try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
             try self.main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(row_slot[0..b_len]));
+            if (comptime Spec.is_moe) {
+                if (self.elastic_pool) |*ep| ep.armHybridIfActive();
+            }
             try self.main_gpu.enqueue(.phases_graph);
 
             // Opt-in step-0 `result_norm` capture for linear-probe research (`#115`).

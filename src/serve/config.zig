@@ -63,6 +63,8 @@ pub const FileConfig = struct {
     vram_ceiling: ?u64 = null,
     vram_max: ?u64 = null,
     vram_policy: ?[]const u8 = null,
+    hybrid_cpu_moe: ?bool = null,
+    hybrid_cpu_threads: ?usize = null,
 
     // KV Disk
     kv_disk_dir: ?[]const u8 = null,
@@ -120,6 +122,8 @@ pub const ServeConfig = struct {
     vram_ceiling: u64 = 22_000,
     vram_max: u64 = 22 * 1024,
     vram_policy: elastic_moe.Policy = .auto,
+    hybrid_cpu_moe: bool = false,
+    hybrid_cpu_threads: usize = 0,
 
     // KV Disk
     kv_disk_dir: ?[]const u8 = null,
@@ -351,6 +355,8 @@ pub fn applyFileConfig(
             return error.InvalidVramPolicy;
         };
     }
+    if (file_cfg.hybrid_cpu_moe) |v| cfg.hybrid_cpu_moe = v;
+    if (file_cfg.hybrid_cpu_threads) |v| cfg.hybrid_cpu_threads = v;
 
     if (file_cfg.kv_disk_dir) |v| cfg.kv_disk_dir = try expandTilde(arena, v, home_dir);
     if (file_cfg.kv_disk_max_gib) |v| cfg.kv_disk_max_gib = v;
@@ -491,6 +497,14 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.vram_policy = elastic_moe.Policy.parse(args[i]) orelse return error.InvalidVramPolicy;
+        } else if (std.mem.eql(u8, arg, "--hybrid-cpu-moe")) {
+            cfg.hybrid_cpu_moe = true;
+        } else if (std.mem.eql(u8, arg, "--no-hybrid-cpu-moe")) {
+            cfg.hybrid_cpu_moe = false;
+        } else if (std.mem.eql(u8, arg, "--hybrid-cpu-threads")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.hybrid_cpu_threads = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--prefill-chunk")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;

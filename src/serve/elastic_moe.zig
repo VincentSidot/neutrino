@@ -34,6 +34,10 @@ pub const SpacStats = moe_spac.SpacStats;
 
 /// Pure-CPU cache replacement & dynamic ROI `.auto` controller (`#22`, `#92`, `#101`).
 pub const cache_tracker = @import("elastic_cache_tracker.zig");
+/// Hybrid GPU hot-cache + CPU AVX2 cold-expert MoE worker pool (`#117`).
+pub const cpu_moe = @import("cpu_moe_pool.zig");
+/// Cumulative telemetry for hybrid GPU+CPU cold-expert MoE execution (`#117`).
+pub const HybridStats = cpu_moe.Stats;
 /// Cache replacement policy for elastic MoE expert residency.
 pub const Policy = cache_tracker.Policy;
 /// Pure-CPU cache policy engine parameterized over MoE dimensions.
@@ -48,6 +52,7 @@ pub const Error = error{
     OutOfMemory,
     ElasticVramNotEnabled,
     InvalidBudget,
+    ThreadSpawnFailed,
 } || cuda.Error || weights.arena.ReadFromHeaderError || std.Io.File.OpenError || std.Io.File.ReadPositionalError;
 
 /// Live residency & cache telemetry of `ElasticExpertPool`.
@@ -165,6 +170,8 @@ pub fn Pool(comptime Spec: type) type {
         pub const Tracker = CacheTrackerFor(nl, ne);
         /// MoE-SpAc speculative activation-utility estimator specialized to this model (`#100`).
         pub const Spac = moe_spac.SpecUtilityEstimatorFor(nl, ne, 64, 4, @max(tk, 8));
+        /// Hybrid AVX2 CPU cold-expert MoE worker pool specialized to this model (`#117`).
+        pub const CpuPool = cpu_moe.Pool(Spec);
 
         gpa: Allocator,
         io: std.Io,
@@ -206,6 +213,10 @@ pub fn Pool(comptime Spec: type) type {
         case_scales_dev: cuda.DevicePtr = 0,
         /// Reusable zero-alloc staging buffer for the `moe_probs` row-0 CASE control block.
         case_ctrl_buf: [case_skip.control_words]u32 = @splat(0),
+        /// Lazily initialized hybrid AVX2 CPU cold-expert worker pool (`#117`).
+        cpu_pool: ?*CpuPool = null,
+        /// Reusable staging buffer for the `moe_probs[8..15]` hybrid control block (`#117`).
+        hybrid_ctrl_buf: [cpu_moe.mailbox.ctrl_words]u32 = @splat(0),
 
         fn encodeSlot(slab: usize, sub: usize) u32 {
             return @intCast(slab * slab_exp + sub);
@@ -349,6 +360,10 @@ pub fn Pool(comptime Spec: type) type {
         /// Releases all VRAM slabs, async events, copy stream, and the pinned host mirror.
         pub fn deinit(self: *Self) void {
             release(self.copy_stream.synchronize());
+            if (self.cpu_pool) |cp| {
+                cp.deinit();
+                self.cpu_pool = null;
+            }
             for (&self.inflight) |*inf| release(inf.event.destroy());
             for (0..self.allocated_slabs) |s| {
                 if (self.slabs[s] != 0) release(cuda.memory.free(self.slabs[s]));
@@ -458,6 +473,13 @@ pub fn Pool(comptime Spec: type) type {
             if (self.tracker.policy == .auto) {
                 const res_frac = @as(f64, @floatFromInt(self.allocated_slabs * slab_exp)) / @as(f64, @floatFromInt(tot_exp));
                 self.tracker.onBudgetChange(res_frac);
+            }
+            if (self.cpu_pool) |cp| {
+                if (cp.enabled and !self.isFullyResident()) {
+                    cp.arm();
+                } else {
+                    cp.disarm();
+                }
             }
             const st = self.stats();
             return .{
@@ -649,6 +671,87 @@ pub fn Pool(comptime Spec: type) type {
         /// Resets cumulative CASE telemetry counters.
         pub fn resetCaseStats(self: *Self) void {
             self.case_stats.reset();
+        }
+
+        /// Enables or disables Hybrid GPU+CPU AVX2 cold-expert MoE execution (`#117`).
+        /// Lazily spawns the persistent worker pool on first enable, writes the
+        /// `moe_probs[8..15]` device control block, and parks workers at `0 %` CPU
+        /// whenever disabled or at 100 % VRAM residency.
+        pub fn setHybridCpuMoe(
+            self: *Self,
+            enable: bool,
+            n_workers: usize,
+            moe_probs_dev: cuda.DevicePtr,
+            stream: ?cuda.Stream,
+        ) Error!void {
+            const hm = cpu_moe.mailbox;
+            var newly_created = false;
+            if (enable and self.cpu_pool == null) {
+                const workers = if (n_workers == 0) cpu_moe.default_workers else n_workers;
+                self.cpu_pool = try CpuPool.init(self.gpa, self.io, @ptrCast(self.host_mirror.ptr), workers);
+                newly_created = true;
+            }
+            const cp = self.cpu_pool orelse {
+                self.hybrid_ctrl_buf = @splat(0);
+                const ctrl_dev = moe_probs_dev + hm.ctrl_word_offset * @sizeOf(u32);
+                const zero_wait: [1]u32 = .{0};
+                if (stream) |st| {
+                    try cuda.memory.copyHtoDAsync(ctrl_dev, std.mem.asBytes(&self.hybrid_ctrl_buf), st);
+                    try cuda.memory.copyHtoDAsync(moe_probs_dev + hm.sync_wait_seq_word * @sizeOf(u32), std.mem.asBytes(&zero_wait), st);
+                } else {
+                    try cuda.memory.copyHtoD(ctrl_dev, std.mem.asBytes(&self.hybrid_ctrl_buf));
+                    try cuda.memory.copyHtoD(moe_probs_dev + hm.sync_wait_seq_word * @sizeOf(u32), std.mem.asBytes(&zero_wait));
+                }
+                return;
+            };
+
+            cp.enabled = enable;
+            self.hybrid_ctrl_buf = cp.encodeControl(enable, self.host_dev, self.host_dev + mirror_b);
+            const ctrl_dev = moe_probs_dev + hm.ctrl_word_offset * @sizeOf(u32);
+            if (newly_created) {
+                const zero_sync: [5]u32 = @splat(0);
+                if (stream) |st| {
+                    try cuda.memory.copyHtoDAsync(moe_probs_dev + hm.sync_wait_seq_word * @sizeOf(u32), std.mem.asBytes(&zero_sync), st);
+                } else {
+                    try cuda.memory.copyHtoD(moe_probs_dev + hm.sync_wait_seq_word * @sizeOf(u32), std.mem.asBytes(&zero_sync));
+                }
+            } else if (!enable) {
+                const zero_wait: [1]u32 = .{0};
+                if (stream) |st| {
+                    try cuda.memory.copyHtoDAsync(moe_probs_dev + hm.sync_wait_seq_word * @sizeOf(u32), std.mem.asBytes(&zero_wait), st);
+                } else {
+                    try cuda.memory.copyHtoD(moe_probs_dev + hm.sync_wait_seq_word * @sizeOf(u32), std.mem.asBytes(&zero_wait));
+                }
+            }
+            if (stream) |st| {
+                try cuda.memory.copyHtoDAsync(ctrl_dev, std.mem.asBytes(&self.hybrid_ctrl_buf), st);
+            } else {
+                try cuda.memory.copyHtoD(ctrl_dev, std.mem.asBytes(&self.hybrid_ctrl_buf));
+            }
+            if (enable and !self.isFullyResident()) {
+                cp.arm();
+            } else {
+                cp.disarm();
+            }
+        }
+
+        /// Wakes parked CPU cold-expert workers right before a GPU decode step when
+        /// hybrid mode is active and VRAM is partially resident (`~1 ns` fast path).
+        pub inline fn armHybridIfActive(self: *Self) void {
+            if (self.cpu_pool) |cp| {
+                if (cp.enabled and !self.isFullyResident()) cp.arm();
+            }
+        }
+
+        /// Returns cumulative hybrid CPU-MoE telemetry, or `null` if never initialized.
+        pub fn hybridStats(self: *const Self) ?HybridStats {
+            if (self.cpu_pool) |cp| return cp.stats();
+            return null;
+        }
+
+        /// Resets cumulative hybrid CPU-MoE telemetry counters.
+        pub fn resetHybridStats(self: *Self) void {
+            if (self.cpu_pool) |cp| cp.resetStats();
         }
 
         /// Configures opt-in MoE-SpAc speculative activation-utility prefetch & eviction (`#100`).

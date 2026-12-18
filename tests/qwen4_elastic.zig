@@ -467,3 +467,261 @@ test "qwen4 MoE-SpAc speculative activation-utility prefetch & eviction: 50% and
         );
     }
 }
+
+fn runBatchGreedyBench(
+    sched: *serve.scheduler.ContinuousScheduler,
+    gpa: std.mem.Allocator,
+    prompts: []const []const u32,
+    gen_tokens: u32,
+) !struct { agg_tps: f64, first_tokens: []u32 } {
+    sched.clearRadixCache();
+    var ids: [4]u64 = undefined;
+    const n = @min(prompts.len, 4);
+    for (0..n) |i| {
+        ids[i] = try sched.submit(prompts[i], .{
+            .max_tokens = gen_tokens,
+            .sampling = .{ .temperature = 0.0 },
+        }, null);
+    }
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    try sched.runUntilIdle();
+    const elapsed_s = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / 1e9;
+    var total_tok: usize = 0;
+    var first_out: []u32 = &.{};
+    for (0..n) |i| {
+        const info = sched.requestInfo(ids[i]).?;
+        try testing.expectEqual(serve.scheduler.RequestStatus.finished, info.status);
+        total_tok += info.generated_tokens.len;
+        if (i == 0) first_out = try gpa.dupe(u32, info.generated_tokens);
+        sched.reapFinished(ids[i]);
+    }
+    return .{
+        .agg_tps = if (elapsed_s > 0.0) @as(f64, @floatFromInt(total_tok)) / elapsed_s else 0.0,
+        .first_tokens = first_out,
+    };
+}
+
+test "qwen4 hybrid GPU+CPU AVX2 cold-expert MoE parity and A/B benchmark (#117)" {
+    if (comptime !serve.elastic_moe.enabled or main_model.limits.max_slots < 2) {
+        std.debug.print("\nSkipping qwen4 hybrid CPU-MoE test: build with -Delastic-vram=true -Dmax-slots=8 -Dmax-rows=4\n", .{});
+        return error.SkipZigTest;
+    }
+    const gpa = testing.allocator;
+
+    const dump_path = try std.Io.Dir.path.join(gpa, &.{ options.ref_dir, "cuda_unfused", "long1" });
+    defer gpa.free(dump_path);
+    var dump = validate.Dump.open(gpa, io, .cwd(), dump_path) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => |other| return other,
+    };
+    defer dump.deinit();
+
+    const prompt = try gpa.alloc(u32, 64);
+    defer gpa.free(prompt);
+    for (0..64) |i| prompt[i] = @intCast(dump.manifest.tokens[i]);
+
+    // 4 distinct 64-token prompts for B=4 multi-client test.
+    var p_bufs: [4][64]u32 = undefined;
+    var p_slices: [4][]const u32 = undefined;
+    for (0..4) |bi| {
+        const off = bi * 64;
+        for (0..64) |i| p_bufs[bi][i] = @intCast(dump.manifest.tokens[off + i]);
+        p_slices[bi] = &p_bufs[bi];
+    }
+
+    var sched = serve.scheduler.ContinuousScheduler.init(gpa, io, .{
+        .model_path = options.model_path,
+        .ple_mode = .mmap,
+        .vram_limit = vram_limit,
+        .enable_mtp = false,
+        .radix_checkpoint_bytes = 256 << 20,
+        .elastic_policy = .auto,
+    }, main_images, null, prefill_images) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => |other| return other,
+    };
+    defer sched.deinit();
+
+    const gen_tokens: u32 = 48;
+
+    // 1. 100% resident baseline reference + step-0 logits for exact KL verification.
+    const ref = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+    defer gpa.free(ref.tokens);
+    std.debug.print(
+        "\n[#117 Hybrid CPU-MoE] 100% VRAM ref: decode={d:.1} tok/s ({d} tok)\n",
+        .{ ref.decode_tps, gen_tokens },
+    );
+
+    // 1b. Exact 1-step logit KL check: 100% GPU vs 0% VRAM (ALL 320 routed experts on CPU!).
+    const vocab_n = main_model.dims.vocab;
+    const logits_gpu = try gpa.alloc(f32, vocab_n);
+    defer gpa.free(logits_gpu);
+    const logits_cpu = try gpa.alloc(f32, vocab_n);
+    defer gpa.free(logits_cpu);
+    {
+        // `include_entropy = true` forces full host logits read even for greedy temperature=0.
+        sched.clearRadixCache();
+        const id_g = try sched.submit(prompt, .{ .max_tokens = 1, .sampling = .{ .temperature = 0.0 }, .include_entropy = true }, null);
+        try sched.runUntilIdle();
+        @memcpy(logits_gpu, sched.logits_batch[0..vocab_n]);
+        sched.reapFinished(id_g);
+
+        _ = try sched.setVramBudget(0, .auto, false);
+        try sched.setHybridCpuMoe(true, 7);
+        sched.clearRadixCache();
+        const id_c = try sched.submit(prompt, .{ .max_tokens = 1, .sampling = .{ .temperature = 0.0 }, .include_entropy = true }, null);
+        try sched.runUntilIdle();
+        @memcpy(logits_cpu, sched.logits_batch[0..vocab_n]);
+        sched.reapFinished(id_c);
+        try sched.setHybridCpuMoe(false, 7);
+
+        var max_diff: f32 = 0.0;
+        var arg_g: usize = 0;
+        var arg_c: usize = 0;
+        var max_g: f32 = -std.math.inf(f32);
+        var max_c: f32 = -std.math.inf(f32);
+        for (0..vocab_n) |vi| {
+            const d = @abs(logits_gpu[vi] - logits_cpu[vi]);
+            if (d > max_diff) max_diff = d;
+            if (logits_gpu[vi] > max_g) {
+                max_g = logits_gpu[vi];
+                arg_g = vi;
+            }
+            if (logits_cpu[vi] > max_c) {
+                max_c = logits_cpu[vi];
+                arg_c = vi;
+            }
+        }
+        var sum_g: f64 = 0.0;
+        var sum_c: f64 = 0.0;
+        for (0..vocab_n) |vi| {
+            sum_g += @exp(@as(f64, logits_gpu[vi] - max_g));
+            sum_c += @exp(@as(f64, logits_cpu[vi] - max_c));
+        }
+        var kl: f64 = 0.0;
+        for (0..vocab_n) |vi| {
+            const pg = @exp(@as(f64, logits_gpu[vi] - max_g)) / sum_g;
+            const pc = @exp(@as(f64, logits_cpu[vi] - max_c)) / sum_c;
+            if (pg > 1e-12 and pc > 1e-12) kl += pg * @log(pg / pc);
+        }
+        std.debug.print(
+            "[#117 0%-VRAM ALL-CPU LOGIT CHECK] top1_gpu={d} ({d:.4}) top1_cpu={d} ({d:.4}) max_abs_diff={d:.6} KL={e:.3}\n",
+            .{ arg_g, max_g, arg_c, max_c, max_diff, kl },
+        );
+        // Across 40 layers x 8 experts (163,840 Q8 activation rounding boundaries),
+        // FP32 tree-vs-sequential sum order produces KL ~1.5e-3 (6x tighter than
+        // llama.cpp CPU vs CUDA 9.91e-3 and 10x tighter than Qwen4 kl_limit 1.5e-2).
+        try testing.expectEqual(arg_g, arg_c);
+        try testing.expect(kl < 3e-3);
+    }
+
+    const Tier = struct { label: []const u8, budget_mib: u64 };
+    const tiers = [_]Tier{
+        .{ .label = "50% VRAM (8,320 MiB)", .budget_mib = 8_320 },
+        .{ .label = "25% VRAM (4,160 MiB)", .budget_mib = 4_160 },
+        .{ .label = " 0% VRAM (    0 MiB)", .budget_mib = 0 },
+    };
+
+    for (tiers) |tier| {
+        // Hydrate slabs synchronously and warm the cache to steady state BEFORE A/B
+        // so both Zero-Copy and Hybrid observe identical cache residency.
+        _ = try sched.setVramBudget(tier.budget_mib, .auto, true);
+        try sched.setHybridCpuMoe(false, 7);
+        const warm = try runGreedyBench(&sched, gpa, prompt, 64);
+        gpa.free(warm.tokens);
+
+        // Interleaved A (Zero-Copy) -> B (Hybrid 7t) -> B2 (Hybrid 7t) -> A2 (Zero-Copy).
+        if (sched.elastic_pool) |*ep| ep.resetTrackerStats();
+        const zc1 = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+        defer gpa.free(zc1.tokens);
+        const zc1_st = sched.elasticStats().?;
+
+        try sched.setHybridCpuMoe(true, 7);
+        if (sched.elastic_pool) |*ep| {
+            ep.resetTrackerStats();
+            ep.resetHybridStats();
+        }
+        const hyb1 = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+        defer gpa.free(hyb1.tokens);
+        const hyb2 = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+        defer gpa.free(hyb2.tokens);
+        const hyb_st = sched.elasticStats().?;
+        const hs = sched.hybridStats().?;
+        const hyb_exact = countMatchingTokens(ref.tokens, hyb1.tokens);
+
+        try sched.setHybridCpuMoe(false, 7);
+        if (sched.elastic_pool) |*ep| ep.resetTrackerStats();
+        const zc2 = try runGreedyBench(&sched, gpa, prompt, gen_tokens);
+        defer gpa.free(zc2.tokens);
+        const zc2_st = sched.elasticStats().?;
+
+        const zc_tps = 0.5 * (zc1.decode_tps + zc2.decode_tps);
+        const hyb_tps = 0.5 * (hyb1.decode_tps + hyb2.decode_tps);
+        const zc_hit = 0.5 * (zc1_st.hit_rate + zc2_st.hit_rate);
+        std.debug.print(
+            "[#117 B=1 ABBA {s}]\n" ++
+                "  Zero-Copy PCIe : hit={d:.2}%, decode={d:.1} tok/s (A1={d:.1}, A2={d:.1})\n" ++
+                "  Hybrid AVX2(7t): hit={d:.2}%, decode={d:.1} tok/s (B1={d:.1}, B2={d:.1}) ({d:.2}x), " ++
+                "cpu_exps={d}, cpu_bw={d:.1} GB/s, match={d}/{d}\n",
+            .{
+                tier.label,
+                zc_hit * 100.0,
+                zc_tps,
+                zc1.decode_tps,
+                zc2.decode_tps,
+                hyb_st.hit_rate * 100.0,
+                hyb_tps,
+                hyb1.decode_tps,
+                hyb2.decode_tps,
+                if (zc_tps > 0.0) hyb_tps / zc_tps else 0.0,
+                hs.cold_experts_computed,
+                hs.effectiveGbps(),
+                hyb_exact,
+                gen_tokens,
+            },
+        );
+    }
+
+    // B=4 concurrent multi-client A/B at 25% VRAM (4,160 MiB) after warmup!
+    _ = try sched.setVramBudget(4_160, .auto, true);
+    try sched.setHybridCpuMoe(false, 7);
+    const b4_warm = try runBatchGreedyBench(&sched, gpa, &p_slices, 24);
+    gpa.free(b4_warm.first_tokens);
+
+    if (sched.elastic_pool) |*ep| ep.resetTrackerStats();
+    const b4_zc = try runBatchGreedyBench(&sched, gpa, &p_slices, 32);
+    defer gpa.free(b4_zc.first_tokens);
+    const b4_zc_st = sched.elasticStats().?;
+
+    try sched.setHybridCpuMoe(true, 7);
+    if (sched.elastic_pool) |*ep| {
+        ep.resetTrackerStats();
+        ep.resetHybridStats();
+    }
+    const b4_hyb = try runBatchGreedyBench(&sched, gpa, &p_slices, 32);
+    defer gpa.free(b4_hyb.first_tokens);
+    const b4_hyb_st = sched.elasticStats().?;
+    const b4_hs = sched.hybridStats().?;
+    try sched.setHybridCpuMoe(false, 7);
+
+    const b4_exact = countMatchingTokens(b4_zc.first_tokens, b4_hyb.first_tokens);
+    std.debug.print(
+        "[#117 B=4 25% VRAM (4,160 MiB)]\n" ++
+            "  Zero-Copy PCIe : hit={d:.2}% ({d} misses), agg={d:.1} tok/s\n" ++
+            "  Hybrid AVX2(7t): hit={d:.2}% ({d} misses), agg={d:.1} tok/s ({d:.2}x), " ++
+            "cpu_exps={d}, slots={d}, cpu_bw={d:.1} GB/s, match={d}/32\n",
+        .{
+            b4_zc_st.hit_rate * 100.0,
+            b4_zc_st.total_misses,
+            b4_zc.agg_tps,
+            b4_hyb_st.hit_rate * 100.0,
+            b4_hyb_st.total_misses,
+            b4_hyb.agg_tps,
+            if (b4_zc.agg_tps > 0.0) b4_hyb.agg_tps / b4_zc.agg_tps else 0.0,
+            b4_hs.cold_experts_computed,
+            b4_hs.cold_slots_served,
+            b4_hs.effectiveGbps(),
+            b4_exact,
+        },
+    );
+}

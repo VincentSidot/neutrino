@@ -91,6 +91,9 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         try self.main_gpu.setStepAsync(@intCast(req.pos), 1);
         try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(self.tok_batch[0..1]));
         if (comptime spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0..ple_dim]));
+        if (comptime spec.is_moe) {
+            if (self.elastic_pool) |*ep| ep.armHybridIfActive();
+        }
         try self.main_gpu.enqueue(.phases_graph);
 
         var next_tok: u32 = 0;
@@ -240,6 +243,9 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
     try self.main_gpu.setStepAsync(@intCast(req.pos), verify_rows);
     try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
     if (comptime spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. verify_rows * ple_dim]));
+    if (comptime spec.is_moe) {
+        if (self.elastic_pool) |*ep| ep.armHybridIfActive();
+    }
     try self.main_gpu.enqueue(.phases_graph);
 
     var accepted: u32 = 0;

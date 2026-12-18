@@ -27,6 +27,8 @@ pub const Params = struct {
     top_p: f32 = 0.95,
     /// Top-K candidate shortlist (`0` = disabled; `1` = greedy).
     top_k: u32 = 40,
+    /// Min-P relative probability cutoff in `[0, 1)` (`0.0` = disabled; keeps tokens with `p >= min_p * p_max`).
+    min_p: f32 = 0.0,
     /// PRNG seed (`0` picks a non-deterministic timestamp-derived seed in session).
     seed: u64 = 0,
 
@@ -207,7 +209,7 @@ pub const Sampler = struct {
         const u = uniformAt(self.seed, @intCast(pos));
         // Exact full-vocabulary sampling when `top_k == 0` and `top_p >= 1.0` (0 allocations).
         if (params.top_k == 0 and params.top_p >= 1.0) {
-            return sampleFullVocab(logits, params.temperature, u);
+            return sampleFullVocab(logits, params.temperature, params.min_p, u);
         }
         var buf: [Params.max_top_k]Candidate = undefined;
         const count = buildDistribution(logits, params, &buf, null);
@@ -225,7 +227,7 @@ pub const Sampler = struct {
         const u = uniformAt(self.seed, @intCast(pos));
         if (params.top_k == 0 and params.top_p >= 1.0) {
             return .{
-                .token = sampleFullVocab(logits, params.temperature, u),
+                .token = sampleFullVocab(logits, params.temperature, params.min_p, u),
                 .entropy = topKEntropy(logits, entropy_top_k),
             };
         }
@@ -286,18 +288,26 @@ fn drawFrom(cands: []const Candidate, u: f32) u32 {
     return last_nonzero;
 }
 
-/// Exact two-pass full-vocabulary temperature sampling when `top_k == 0` and `top_p >= 1.0`.
-fn sampleFullVocab(logits: []const f32, temperature: f32, u: f32) u32 {
+/// Exact two-pass full-vocabulary temperature + optional `min_p` sampling
+/// when `top_k == 0` and `top_p >= 1.0`.
+fn sampleFullVocab(logits: []const f32, temperature: f32, min_p: f32, u: f32) u32 {
     var max_logit: f32 = -std.math.inf(f32);
     for (logits) |v| {
         if (std.math.isFinite(v) and v > max_logit) max_logit = v;
     }
     if (!std.math.isFinite(max_logit)) return argmax(logits);
 
-    const inv_temp: f32 = 1.0 / @max(temperature, 1e-4);
+    const temp: f32 = @max(temperature, 1e-4);
+    const inv_temp: f32 = 1.0 / temp;
+    const clamped_min_p: f32 = if (min_p > 0.0 and min_p < 1.0) min_p else 0.0;
+    const min_logit: f32 = if (clamped_min_p > 0.0)
+        max_logit + temp * @as(f32, @floatCast(@log(@as(f64, clamped_min_p))))
+    else
+        -std.math.inf(f32);
+
     var sum_exp: f64 = 0;
     for (logits) |v| {
-        if (!std.math.isFinite(v)) continue;
+        if (!std.math.isFinite(v) or v < min_logit) continue;
         sum_exp += @exp(@as(f64, (v - max_logit) * inv_temp));
     }
     if (!(sum_exp > 0)) return argmax(logits);
@@ -306,7 +316,7 @@ fn sampleFullVocab(logits: []const f32, temperature: f32, u: f32) u32 {
     var cdf: f64 = 0;
     var last_valid: u32 = 0;
     for (logits, 0..) |v, idx| {
-        if (!std.math.isFinite(v)) continue;
+        if (!std.math.isFinite(v) or v < min_logit) continue;
         const w = @exp(@as(f64, (v - max_logit) * inv_temp));
         if (w > 0) {
             last_valid = @intCast(idx);
@@ -423,29 +433,37 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
         eo.* = logitsEntropy(top_vals[0..n_ent]);
     }
 
-    // Step 1: Nucleus top-P truncation on raw probabilities (always keep >= 1 token).
+    // Step 1: Min-P truncation (always keep >= 1 token) and nucleus top-P truncation.
     const max_logit = buf[0].logit;
     var kept: usize = count;
+    const temp_clamped: f32 = @max(params.temperature, 1e-4);
+    if (params.min_p > 0.0 and params.min_p < 1.0) {
+        const min_logit: f32 = max_logit + temp_clamped * @as(f32, @floatCast(@log(@as(f64, params.min_p))));
+        var mp_kept: usize = 1;
+        while (mp_kept < kept and buf[mp_kept].logit >= min_logit) : (mp_kept += 1) {}
+        kept = mp_kept;
+    }
     const top_p = std.math.clamp(params.top_p, 1e-6, 1.0);
     if (top_p < 1.0) {
         var raw_sum: f64 = 0;
-        for (buf[0..count]) |*cand| {
+        for (buf[0..kept]) |*cand| {
             const w = @exp(cand.logit - max_logit);
             cand.prob = w;
             raw_sum += w;
         }
         const inv_raw: f32 = @floatCast(1.0 / raw_sum);
         var cum: f32 = 0;
-        kept = 0;
-        for (buf[0..count]) |cand| {
+        var tp_kept: usize = 0;
+        for (buf[0..kept]) |cand| {
             cum += cand.prob * inv_raw;
-            kept += 1;
+            tp_kept += 1;
             if (cum >= top_p) break;
         }
+        kept = tp_kept;
     }
 
     // Step 2: Temperature scaling and renormalization over `buf[0..kept]`.
-    const inv_temp: f32 = 1.0 / @max(params.temperature, 1e-4);
+    const inv_temp: f32 = 1.0 / temp_clamped;
     var sum_exp: f64 = 0;
     for (buf[0..kept]) |*cand| {
         const w = @exp((cand.logit - max_logit) * inv_temp);
@@ -571,4 +589,30 @@ test "topKEntropy and sampleAtWithEntropy compute exact Shannon entropy in nats 
     try std.testing.expectEqual(@as(u32, 1), greedy_res.token);
     try std.testing.expect(@abs(greedy_res.entropy - ref_h) < 1e-5);
     try std.testing.expect(@abs(stoch_res.entropy - ref_h) < 1e-5);
+}
+
+test "min_p sampling filters low-probability tail across full-vocab and top-k/top-p paths" {
+    // Token 0 has logit 10.0, token 1 has logit 9.0 (ratio e^-1 = 0.368),
+    // token 2 has logit 1.0 (ratio e^-9 = 0.000123 < min_p=0.05).
+    const logits = [_]f32{ 10.0, 9.0, 1.0, -5.0 };
+    const samp = Sampler.init(2026);
+
+    // Full-vocab path (Mistral default shape: top_k=0, top_p=1.0, min_p=0.05).
+    const full_params: Params = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.05 };
+    var seen_tok0: usize = 0;
+    var seen_tok1: usize = 0;
+    for (0..2000) |pos| {
+        const tok = samp.sampleAt(&logits, full_params, pos);
+        try std.testing.expect(tok == 0 or tok == 1);
+        if (tok == 0) seen_tok0 += 1 else seen_tok1 += 1;
+    }
+    try std.testing.expect(seen_tok0 > 0 and seen_tok1 > 0);
+
+    // Top-k/top-p path with min_p=0.05 must also reject tokens 2 and 3.
+    const topk_params: Params = .{ .temperature = 1.0, .top_p = 0.99, .top_k = 4, .min_p = 0.05 };
+    var buf: [Params.max_top_k]Candidate = undefined;
+    const kept = buildDistribution(&logits, topk_params, &buf, null);
+    try std.testing.expectEqual(@as(usize, 2), kept);
+    try std.testing.expectEqual(@as(u32, 0), buf[0].id);
+    try std.testing.expectEqual(@as(u32, 1), buf[1].id);
 }

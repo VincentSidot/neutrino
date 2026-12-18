@@ -12,6 +12,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const engine_mod = @import("engine.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
+const cache_mod = @import("expert_cache.zig");
 const dsa_mod = @import("dsa_indexer.zig");
 
 const Allocator = std.mem.Allocator;
@@ -34,8 +35,15 @@ pub const BatchVerifyResult = struct {
     cold_experts: u32 = 0,
     uniq_hot: u32 = 0,
     uniq_cold: u32 = 0,
+    uniq_pcie: u32 = 0,
     promoted: u32 = 0,
     cpu_wait_us: u64 = 0,
+};
+
+/// Result of one MTP draft step (`mtpStepBatchWithMargin`).
+pub const DraftResult = struct {
+    token: u32 = 0,
+    margin: f32 = 0.0,
 };
 
 /// Result and telemetry of a lossless MTP-3 speculative generation run.
@@ -44,6 +52,10 @@ pub const MtpGenStats = struct {
     tokens_emitted: u32 = 0,
     /// Number of target verify passes executed.
     verify_rounds: u32 = 0,
+    /// Rounds executed at each draft depth (`K = 1, 2, 3`).
+    rounds_k1: u32 = 0,
+    rounds_k2: u32 = 0,
+    rounds_k3: u32 = 0,
     /// Total draft tokens proposed across all rounds.
     drafts_proposed: u32 = 0,
     /// Total draft tokens accepted across all rounds.
@@ -55,19 +67,47 @@ pub const MtpGenStats = struct {
     /// Cumulative hot/cold MoE expert slots during verifies.
     hot_experts: u64 = 0,
     cold_experts: u64 = 0,
+    /// Cumulative experts promoted (async + O(1) ring swap) during generation.
+    promoted: u32 = 0,
     /// Cumulative CPU wait microseconds during verifies.
     cpu_wait_us: u64 = 0,
+    /// Empirical draft acceptance vs margin bins (`<0.5, <1, <2, <3.5, <6, >=6`).
+    d1_margin_prop: [6]u32 = @splat(0),
+    d1_margin_acc: [6]u32 = @splat(0),
+    d2_margin_prop: [6]u32 = @splat(0),
+    d2_margin_acc: [6]u32 = @splat(0),
+    d3_margin_prop: [6]u32 = @splat(0),
+    d3_margin_acc: [6]u32 = @splat(0),
 };
+
+fn marginBin(m: f32) usize {
+    if (m < 0.5) return 0;
+    if (m < 1.0) return 1;
+    if (m < 2.0) return 2;
+    if (m < 3.5) return 3;
+    if (m < 6.0) return 4;
+    return 5;
+}
 
 const PromoteItem = struct { slot: u8, eid: u16 };
 
+const PcieColdBatch = struct {
+    n_pcie: usize = 0,
+    eids: [40]u16 = undefined,
+    counts: [40]u8 = undefined,
+    toks: [40][max_batch]u8 = undefined,
+    weights: [40][max_batch]f32 = undefined,
+};
+
 /// Helper: partitions `W * 10` routed experts for one MoE layer (`moe_slot`) into
-/// deduplicated GPU Hot lists and deduplicated CPU Cold batch jobs, dispatches CPU,
-/// and uploads Hot metadata into GPU scratch.
+/// deduplicated GPU Hot lists, PCIe-streamed GPU Cold lists, and CPU Cold batch
+/// jobs according to `eng.cfg.cold_policy`, dispatches CPU immediately, and uploads
+/// Hot metadata into GPU scratch.
 fn routeAndDispatchBatchMoE(
     eng: *NemoChonkEngine,
     moe_slot: u8,
     n_tok: usize,
+    record_prefill_hist: bool,
     top_ids: []const u32, // [n_tok * 10]
     top_weights: []const f32, // [n_tok * 10]
     routed_in: []const [768]f32, // [n_tok]
@@ -78,23 +118,25 @@ fn routeAndDispatchBatchMoE(
     out_has_gpu_mask: *u32,
     out_has_cpu_mask: *u32,
     out_n_cold_jobs: *usize,
+    out_pcie_cold: *PcieColdBatch,
     stats_hot: *u32,
     stats_cold: *u32,
     stats_uniq_hot: *u32,
     stats_uniq_cold: *u32,
+    stats_uniq_pcie: *u32,
 ) cuda.Error!void {
-    eng.lru_tick += 1;
+    _ = try eng.cache.pollAsync();
+    eng.cache.policy.decaySlot(moe_slot, n_tok);
 
-    // Deduplicate hot experts (`slab_idx`) and cold experts (`eid`) across `n_tok` tokens
+    // Deduplicate hot experts (`slab_idx`) and cold experts (`eid`) across `n_tok` tokens.
     // Write directly into pinned `host_xfer[65536..]` as ONE contiguous `HotBatchMeta` (2240 B)!
     const meta: *engine_mod.HotBatchMeta = @ptrCast(@alignCast(eng.host_xfer[65536..][0..@sizeOf(engine_mod.HotBatchMeta)].ptr));
     var n_uniq_hot: u32 = 0;
     var hot_h1_cursor: u32 = 0;
 
     var cold_eids: [40]u16 = undefined;
-    var cold_jobs: [40]ColdBatchJob = undefined;
+    var cold_all: [40]ColdBatchJob = undefined;
     var n_cold_uniq: usize = 0;
-    var cold_h1_cursor: u8 = 0;
 
     var has_gpu_mask: u32 = 0;
     var has_cpu_mask: u32 = 0;
@@ -104,13 +146,16 @@ fn routeAndDispatchBatchMoE(
         for (0..10) |ki| {
             const eid: u16 = @intCast(top_ids[tok * 10 + ki]);
             const wt = top_weights[tok * 10 + ki];
-            const slab = eng.slab_map[moe_slot][eid];
+            if (record_prefill_hist) {
+                eng.cache.policy.recordPrefillAccess(moe_slot, eid, wt);
+            } else {
+                eng.cache.policy.recordAccess(moe_slot, eid, wt);
+            }
+            const slab = eng.cache.policy.slab_map[moe_slot][eid];
             if (slab != cold_sentinel) {
-                eng.slab_last_used[slab] = eng.lru_tick;
                 has_gpu_mask |= bit;
                 stats_hot.* += 1;
 
-                // Find or insert unique hot slab
                 var u_idx: u32 = n_uniq_hot;
                 for (0..n_uniq_hot) |u| {
                     if (meta.uniq_slabs[u] == slab) {
@@ -131,7 +176,6 @@ fn routeAndDispatchBatchMoE(
                 meta.uniq_weights[u_idx * 4 + c] = wt;
                 meta.uniq_counts[u_idx] = c + 1;
             } else {
-                has_cpu_mask |= bit;
                 stats_cold.* += 1;
                 var c_idx: usize = n_cold_uniq;
                 for (0..n_cold_uniq) |ci| {
@@ -143,7 +187,7 @@ fn routeAndDispatchBatchMoE(
                 if (c_idx == n_cold_uniq) {
                     const ptrs = eng.ckpt.experts[moe_slot][eid];
                     cold_eids[c_idx] = eid;
-                    cold_jobs[c_idx] = .{
+                    cold_all[c_idx] = .{
                         .w1_q = ptrs.w1_q,
                         .w1_s = ptrs.w1_s,
                         .w2_q = ptrs.w2_q,
@@ -151,41 +195,251 @@ fn routeAndDispatchBatchMoE(
                         .n_tok = 0,
                     };
                     n_cold_uniq += 1;
-                    if (eng.cfg.enable_promotion and promote_len.* < promote_queue.len) {
-                        promote_queue[promote_len.*] = .{ .slot = moe_slot, .eid = eid };
-                        promote_len.* += 1;
-                    }
                 }
-                const ct = cold_jobs[c_idx].n_tok;
-                cold_jobs[c_idx].tokens[ct] = @intCast(tok);
-                cold_jobs[c_idx].weights[ct] = wt;
-                cold_jobs[c_idx].n_tok = ct + 1;
+                const ct = cold_all[c_idx].n_tok;
+                cold_all[c_idx].tokens[ct] = @intCast(tok);
+                cold_all[c_idx].weights[ct] = wt;
+                cold_all[c_idx].n_tok = ct + 1;
             }
         }
     }
 
-    // Assign contiguous h1 slots to each unique cold expert
-    for (0..n_cold_uniq) |ci| {
-        cold_jobs[ci].h1_base = cold_h1_cursor;
-        cold_h1_cursor += cold_jobs[ci].n_tok;
+    // Optional drafter hot-only fast path (`100%` lossless — verified by target `stepBatch`!).
+    const full_tok_mask: u32 = (@as(u32, 1) << @intCast(n_tok)) - 1;
+    const skip_drafter_cold = (moe_slot == engine_mod.mtp_moe_slot) and
+        eng.cfg.drafter_hot_only and
+        (has_gpu_mask == full_tok_mask) and
+        (hot_h1_cursor >= @as(u32, @intCast(n_tok)) * 6);
+
+    out_pcie_cold.n_pcie = 0;
+    var cpu_jobs: [40]ColdBatchJob = undefined;
+    var cpu_eids: [40]u16 = undefined;
+    var n_cpu_jobs: usize = 0;
+    var cpu_h1_cursor: u8 = 0;
+
+    if (skip_drafter_cold) {
+        if (eng.cfg.enable_promotion) {
+            for (0..n_cold_uniq) |ci| {
+                if (eng.cfg.async_promotion) {
+                    eng.cache.policy.enqueueCandidate(moe_slot, cold_eids[ci]);
+                } else if (promote_len.* < promote_queue.len) {
+                    promote_queue[promote_len.*] = .{ .slot = moe_slot, .eid = cold_eids[ci] };
+                    promote_len.* += 1;
+                }
+            }
+        }
+    } else if (n_cold_uniq > 0) {
+        const allow_pcie_here = (moe_slot != engine_mod.mtp_moe_slot) or (eng.cpu_pool.n_workers == 0);
+        const has_ring = eng.cache.policy.num_ring > 0;
+        var n_pcie: usize = 0;
+
+        // Deterministic W-invariant routing: each cold expert's backend (GPU PCIe DMA vs
+        // CPU AVX2) depends ONLY on `(cold_policy, expert_id)`, guaranteeing 100% bit-exact
+        // lossless speculative parity across `W in {1, 2, 3, 4}` in every mode!
+        for (0..n_cold_uniq) |ci| {
+            const eid = cold_eids[ci];
+            const use_pcie = allow_pcie_here and cache_mod.shouldUsePcieCold(
+                eng.cfg.cold_policy,
+                eid,
+                eng.cpu_pool.n_workers,
+                has_ring,
+            );
+            if (use_pcie) {
+                const job = cold_all[ci];
+                out_pcie_cold.eids[n_pcie] = eid;
+                out_pcie_cold.counts[n_pcie] = job.n_tok;
+                out_pcie_cold.toks[n_pcie] = job.tokens;
+                out_pcie_cold.weights[n_pcie] = job.weights;
+                for (0..job.n_tok) |ti| {
+                    has_gpu_mask |= (@as(u32, 1) << @intCast(job.tokens[ti]));
+                }
+                n_pcie += 1;
+            } else {
+                const job = cold_all[ci];
+                for (0..job.n_tok) |ti| {
+                    has_cpu_mask |= (@as(u32, 1) << @intCast(job.tokens[ti]));
+                }
+                cpu_eids[n_cpu_jobs] = eid;
+                cpu_jobs[n_cpu_jobs] = job;
+                n_cpu_jobs += 1;
+                if (eng.cfg.enable_promotion) {
+                    if (eng.cfg.async_promotion) {
+                        eng.cache.policy.enqueueCandidate(moe_slot, eid);
+                    } else if (promote_len.* < promote_queue.len) {
+                        promote_queue[promote_len.*] = .{ .slot = moe_slot, .eid = eid };
+                        promote_len.* += 1;
+                    }
+                }
+            }
+        }
+        // Canonical `eid`-ascending order for CPU cold jobs too -> 100% bit-identical FP32
+        // summation order across any `W in {1..4}` and any draft token sequence!
+        {
+            var ci: usize = 1;
+            while (ci < n_cpu_jobs) : (ci += 1) {
+                const key_eid = cpu_eids[ci];
+                const key_job = cpu_jobs[ci];
+                var cj: usize = ci;
+                while (cj > 0 and cpu_eids[cj - 1] > key_eid) : (cj -= 1) {
+                    cpu_eids[cj] = cpu_eids[cj - 1];
+                    cpu_jobs[cj] = cpu_jobs[cj - 1];
+                }
+                cpu_eids[cj] = key_eid;
+                cpu_jobs[cj] = key_job;
+            }
+            for (0..n_cpu_jobs) |j| {
+                cpu_jobs[j].h1_base = cpu_h1_cursor;
+                cpu_h1_cursor += cpu_jobs[j].n_tok;
+            }
+        }
+        // Canonical `eid`-ascending order guarantees identical FP32 summation order in
+        // `mxfp4HotW2AccumBatchKernel` across `W in {1, 2, 3, 4}` (100% bit-exact parity
+        // even on razor-thin logit ties in `.silent` and `.balanced`!).
+        var si: usize = 1;
+        while (si < n_pcie) : (si += 1) {
+            const key_eid = out_pcie_cold.eids[si];
+            const key_cnt = out_pcie_cold.counts[si];
+            const key_toks = out_pcie_cold.toks[si];
+            const key_wts = out_pcie_cold.weights[si];
+            var sj: usize = si;
+            while (sj > 0 and out_pcie_cold.eids[sj - 1] > key_eid) : (sj -= 1) {
+                out_pcie_cold.eids[sj] = out_pcie_cold.eids[sj - 1];
+                out_pcie_cold.counts[sj] = out_pcie_cold.counts[sj - 1];
+                out_pcie_cold.toks[sj] = out_pcie_cold.toks[sj - 1];
+                out_pcie_cold.weights[sj] = out_pcie_cold.weights[sj - 1];
+            }
+            out_pcie_cold.eids[sj] = key_eid;
+            out_pcie_cold.counts[sj] = key_cnt;
+            out_pcie_cold.toks[sj] = key_toks;
+            out_pcie_cold.weights[sj] = key_wts;
+        }
+        out_pcie_cold.n_pcie = n_pcie;
     }
 
     stats_uniq_hot.* += n_uniq_hot;
     stats_uniq_cold.* += @intCast(n_cold_uniq);
+    stats_uniq_pcie.* += @intCast(out_pcie_cold.n_pcie);
     out_n_uniq_hot.* = n_uniq_hot;
     out_n_hot_slots.* = hot_h1_cursor;
     out_has_gpu_mask.* = has_gpu_mask;
     out_has_cpu_mask.* = has_cpu_mask;
-    out_n_cold_jobs.* = n_cold_uniq;
+    out_n_cold_jobs.* = n_cpu_jobs;
 
     // DISPATCH CPU COLD EXPERTS IMMEDIATELY — OVERLAPS WITH ENTIRE ATTENTION + SHARED + HOT!
-    if (n_cold_uniq > 0) {
-        eng.cpu_pool.dispatchBatch(routed_in, cold_jobs[0..n_cold_uniq]);
+    if (n_cpu_jobs > 0) {
+        eng.cpu_pool.dispatchBatch(routed_in, cpu_jobs[0..n_cpu_jobs]);
+    }
+
+    // Canonical `slab`-ascending order guarantees identical FP32 summation order in
+    // `mxfp4HotW2AccumBatchKernel` across `W in {1, 2, 3, 4}`!
+    {
+        var hi: usize = 1;
+        while (hi < n_uniq_hot) : (hi += 1) {
+            const key_slab = meta.uniq_slabs[hi];
+            const key_cnt = meta.uniq_counts[hi];
+            var key_toks: [4]u32 = undefined;
+            var key_outs: [4]u32 = undefined;
+            var key_wts: [4]f32 = undefined;
+            for (0..4) |c| {
+                key_toks[c] = meta.uniq_toks[hi * 4 + c];
+                key_outs[c] = meta.uniq_out_slots[hi * 4 + c];
+                key_wts[c] = meta.uniq_weights[hi * 4 + c];
+            }
+            var hj: usize = hi;
+            while (hj > 0 and meta.uniq_slabs[hj - 1] > key_slab) : (hj -= 1) {
+                meta.uniq_slabs[hj] = meta.uniq_slabs[hj - 1];
+                meta.uniq_counts[hj] = meta.uniq_counts[hj - 1];
+                for (0..4) |c| {
+                    meta.uniq_toks[hj * 4 + c] = meta.uniq_toks[(hj - 1) * 4 + c];
+                    meta.uniq_out_slots[hj * 4 + c] = meta.uniq_out_slots[(hj - 1) * 4 + c];
+                    meta.uniq_weights[hj * 4 + c] = meta.uniq_weights[(hj - 1) * 4 + c];
+                }
+            }
+            meta.uniq_slabs[hj] = key_slab;
+            meta.uniq_counts[hj] = key_cnt;
+            for (0..4) |c| {
+                meta.uniq_toks[hj * 4 + c] = key_toks[c];
+                meta.uniq_out_slots[hj * 4 + c] = key_outs[c];
+                meta.uniq_weights[hj * 4 + c] = key_wts[c];
+            }
+        }
     }
 
     // Upload entire deduplicated GPU hot-expert table in ONE single async HtoD DMA (2240 B)!
     if (n_uniq_hot > 0) {
         try cuda.memory.copyHtoDAsync(eng.d_hot_meta, eng.host_xfer[65536..][0..@sizeOf(engine_mod.HotBatchMeta)], eng.stream);
+    }
+}
+
+/// Streams `pcie_cold.n_pcie` cold experts over `copy_stream` via 4-chunk pipelined
+/// pack+HtoD DMA (overlapped with Attention + Shared + Hot GPU MoE already queued on
+/// `eng.stream`!), executes them on GPU, and promotes eligible experts via O(1) swap!
+fn launchPcieColdBatch(
+    eng: *NemoChonkEngine,
+    moe_slot: u8,
+    w_u32: u32,
+    pcie_cold: *const PcieColdBatch,
+    had_hot: bool,
+    promoted_out: *u32,
+) cuda.Error!void {
+    if (pcie_cold.n_pcie == 0) return;
+    const ring_cap: usize = eng.cache.policy.num_ring;
+    var wave_idx: usize = 0;
+    var w0: usize = 0;
+    while (w0 < pcie_cold.n_pcie) : (wave_idx += 1) {
+        const w1 = @min(pcie_cold.n_pcie, w0 + ring_cap);
+        const wave_n = w1 - w0;
+        var h1_cursor: u32 = 0;
+        const meta_off: usize = 73728 + (wave_idx & 7) * 4096;
+        const cmeta: *engine_mod.HotBatchMeta = @ptrCast(@alignCast(eng.host_xfer[meta_off..][0..@sizeOf(engine_mod.HotBatchMeta)].ptr));
+
+        var ring_slots: [cache_mod.num_ring_slabs]usize = undefined;
+        for (0..wave_n) |r| {
+            const idx = w0 + r;
+            const rpos = eng.cache.cold_ring_cursor;
+            eng.cache.cold_ring_cursor = (rpos + 1) % ring_cap;
+            ring_slots[r] = rpos;
+            const slab_idx = try eng.cache.stageColdToRing(&eng.ckpt, rpos, moe_slot, pcie_cold.eids[idx], eng.cfg.cold_policy == .silent);
+            const cnt: u32 = pcie_cold.counts[idx];
+            cmeta.uniq_slabs[r] = slab_idx;
+            cmeta.uniq_counts[r] = cnt;
+            for (0..cnt) |ti| {
+                cmeta.uniq_toks[r * 4 + ti] = pcie_cold.toks[idx][ti];
+                cmeta.uniq_out_slots[r * 4 + ti] = h1_cursor;
+                cmeta.uniq_weights[r * 4 + ti] = pcie_cold.weights[idx][ti];
+                h1_cursor += 1;
+            }
+        }
+
+        // Upload compact wave metadata on `eng.stream`, wait for PCIe DMA on GPU, execute!
+        try cuda.memory.copyHtoDAsync(eng.d_cold_meta, eng.host_xfer[meta_off..][0..@sizeOf(engine_mod.HotBatchMeta)], eng.stream);
+        for (0..wave_n) |r| try eng.cache.waitColdRingH2D(eng.stream, ring_slots[r]);
+
+        try cuda.launch(eng.k.mxfp4_hot_w1_batch, .{
+            .grid = .{ .x = 1024, .y = @intCast(wave_n) },
+            .block = .{ .x = 128 },
+            .stream = eng.stream,
+        }, .{ eng.slab_pool, eng.d_cold_slabs, eng.d_cold_counts, eng.d_cold_toks, eng.d_cold_out_slots, eng.d_routed_in_q8, eng.d_routed_in_sc, eng.d_hot_h1 });
+        try eng.launchQuantQ8(eng.d_hot_h1, eng.d_hot_h1_q8, eng.d_hot_h1_sc, h1_cursor * 4096);
+        const accum_mode: u32 = if (had_hot or w0 > 0) 1 else 0;
+        try cuda.launch(eng.k.mxfp4_hot_w2_accum_batch, .{
+            .grid = .{ .x = 384 },
+            .block = .{ .x = 64 },
+            .stream = eng.stream,
+        }, .{ eng.slab_pool, eng.d_cold_slabs, eng.d_cold_counts, eng.d_cold_toks, eng.d_cold_out_slots, eng.d_cold_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, @as(u32, @intCast(wave_n)), w_u32, accum_mode });
+
+        // O(1) zero-double-copy promotion BEFORE recording `ev_cold_comp`!
+        for (0..wave_n) |r| {
+            const idx = w0 + r;
+            if (eng.cfg.enable_promotion) {
+                if (eng.cache.policy.tryClaimRingPromotion(ring_slots[r], moe_slot, pcie_cold.eids[idx])) {
+                    promoted_out.* += 1;
+                }
+            }
+            try eng.cache.recordColdRingComp(eng.stream, ring_slots[r]);
+        }
+
+        w0 = w1;
     }
 }
 
@@ -206,6 +460,15 @@ pub fn rollbackGdp(eng: *NemoChonkEngine, keep_idx: u32) cuda.Error!void {
 /// Runs ONE batched 40-block forward pass over `tokens` (`1 <= tokens.len <= 4`)
 /// starting at `pos0`, saving GDP rollback snapshots and `d_target_h[0..W]`.
 pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_mod.Error!BatchVerifyResult {
+    return stepBatchInternal(eng, tokens, pos0, false);
+}
+
+fn stepBatchInternal(
+    eng: *NemoChonkEngine,
+    tokens: []const u32,
+    pos0: u32,
+    record_prefill_hist: bool,
+) engine_mod.Error!BatchVerifyResult {
     const n_tok = tokens.len;
     std.debug.assert(n_tok >= 1 and n_tok <= max_batch);
     if (pos0 + n_tok > eng.cfg.max_ctx) return error.ContextFull;
@@ -236,6 +499,7 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
         var has_gpu_mask: u32 = 0;
         var has_cpu_mask: u32 = 0;
         var n_cold_jobs: usize = 0;
+        var pcie_cold = PcieColdBatch{};
 
         // --- A. Shortcut MoE Prologue (PRE-attention!) -> dispatch CPU cold experts EARLY ---
         if (sp.ffn == .moe) {
@@ -259,7 +523,7 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
             const rin_b = n_tok * 768 * 4;
             // Single contiguous async DtoH copy of (top_ids @ +0, top_weights @ +256, routed_in @ +512)!
             try cuda.memory.copyDtoHAsync(eng.host_xfer[0 .. 512 + rin_b], eng.d_top_ids, eng.stream);
-            try eng.stream.synchronize();
+            try eng.syncStream();
 
             const top_ids: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, eng.host_xfer[0..ids_b]));
             const top_wts: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, eng.host_xfer[256..][0..wts_b]));
@@ -269,6 +533,7 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
                 eng,
                 sp.moe_slot,
                 n_tok,
+                record_prefill_hist,
                 top_ids,
                 top_wts,
                 routed_in,
@@ -279,10 +544,12 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
                 &has_gpu_mask,
                 &has_cpu_mask,
                 &n_cold_jobs,
+                &pcie_cold,
                 &res.hot_experts,
                 &res.cold_experts,
                 &res.uniq_hot,
                 &res.uniq_cold,
+                &res.uniq_pcie,
             );
         }
 
@@ -381,6 +648,11 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
                 .block = .{ .x = 256 },
                 .stream = eng.stream,
             }, .{ eng.d_streams, eng.d_shared_out, eng.d_shared_out, bw.dense_ffn.write_logit, bw.dense_ffn.ret_logit, @as(u32, 0) });
+            // End of Dense blocks (block 11): GPU has ~4.0 ms of queued Dense compute with
+            // 0 MoE/DDR4 traffic -> pump up to 2 async swaps with literal 0.00 ms stall!
+            if (bw.spec.block_idx == 11 and eng.cfg.enable_promotion and eng.cfg.async_promotion and eng.cache.policy.hasQueuedCandidates()) {
+                res.promoted += try eng.cache.pumpAsync(&eng.ckpt, eng.stream, 2, false);
+            }
         } else if (sp.ffn == .moe) {
             try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
                 .grid = .{ .x = w_u32 },
@@ -402,7 +674,14 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
                     .grid = .{ .x = 384 },
                     .block = .{ .x = 64 },
                     .stream = eng.stream,
-                }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32 });
+                }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32, @as(u32, 0) });
+            }
+
+            if (pcie_cold.n_pcie > 0) {
+                try launchPcieColdBatch(eng, sp.moe_slot, w_u32, &pcie_cold, n_uniq_hot > 0, &res.promoted);
+            } else if (n_cold_jobs == 0 and eng.cfg.enable_promotion and eng.cfg.async_promotion and eng.cache.policy.hasQueuedCandidates()) {
+                // 100%-hot MoE layer: CPU is idle while GPU runs Attention + Shared + Hot (~0.35 ms) -> 0.00 ms stall!
+                res.promoted += try eng.cache.pumpAsync(&eng.ckpt, eng.stream, 1, false);
             }
 
             if (n_cold_jobs > 0) {
@@ -427,6 +706,12 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
                 .block = .{ .x = 256 },
                 .stream = eng.stream,
             }, .{ eng.d_streams, eng.d_routed_out, eng.d_shared_out, bw.moe_ffn.ffn_write_logit, bw.moe_ffn.ffn_ret_logit, @as(u32, 1) });
+
+            // On cold domain-switch layers (n_cold_jobs >= 2), also pump after CPU workers go idle
+            // so cold domains (e.g., Prose -> Code) rapidly converge to 90%+ hit rate!
+            if (n_cold_jobs >= 2 and pcie_cold.n_pcie == 0 and eng.cfg.enable_promotion and eng.cfg.async_promotion and eng.cache.policy.hasQueuedCandidates()) {
+                res.promoted += try eng.cache.pumpAsync(&eng.ckpt, eng.stream, 1, false);
+            }
         }
     }
 
@@ -442,28 +727,34 @@ pub fn stepBatch(eng: *NemoChonkEngine, tokens: []const u32, pos0: u32) engine_m
         .grid = .{ .x = 256, .y = w_u32 },
         .block = .{ .x = 256 },
         .stream = eng.stream,
-    }, .{ eng.d_logits, eng.d_am_val, eng.d_am_idx, @as(u32, vocab_size) });
+    }, .{ eng.d_logits, eng.d_am_val, eng.d_am_idx, eng.d_am_val2, @as(u32, vocab_size) });
     try cuda.launch(eng.k.argmax_stage2_batch, .{
         .grid = .{ .x = w_u32 },
         .block = .{ .x = 256 },
         .stream = eng.stream,
-    }, .{ eng.d_am_val, eng.d_am_idx, eng.d_best_id, eng.d_best_val });
+    }, .{ eng.d_am_val, eng.d_am_idx, eng.d_am_val2, eng.d_best_id, eng.d_best_val, eng.d_best_margin });
 
     try cuda.memory.copyDtoHAsync(eng.host_xfer[0 .. n_tok * 4], eng.d_best_id, eng.stream);
-    try eng.stream.synchronize();
+    try eng.syncStream();
     const ids_out: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, eng.host_xfer[0 .. n_tok * 4]));
     for (0..n_tok) |t| res.preds[t] = ids_out[t];
 
-    // Optional promotion of cold experts
+    // Optional online promotion: async mode ONLY polls finished swaps here (`0.00 ms` stall;
+    // all launches overlap inside Dense & 100%-hot MoE layers above!).
     if (eng.cfg.enable_promotion and eng.num_slabs > 0) {
-        const limit: usize = if (eng.cfg.max_promote_per_token == 0)
-            promote_len
-        else
-            @min(promote_len, eng.cfg.max_promote_per_token);
-        for (promote_queue[0..limit]) |item| {
-            if (try eng.promoteExpert(item.slot, item.eid)) res.promoted += 1;
+        if (eng.cfg.async_promotion) {
+            res.promoted += try eng.cache.pollAsync();
+        } else {
+            const limit: usize = if (eng.cfg.max_promote_per_token == 0)
+                promote_len
+            else
+                @min(promote_len, eng.cfg.max_promote_per_token);
+            for (promote_queue[0..limit]) |item| {
+                if (try eng.promoteExpert(item.slot, item.eid)) res.promoted += 1;
+            }
         }
     }
+    eng.syncSlabTelemetry();
 
     return res;
 }
@@ -480,6 +771,20 @@ pub fn mtpStepBatch(
     mtp_pos0: u32,
     predict_last: bool,
 ) engine_mod.Error!u32 {
+    const dr = try mtpStepBatchWithMargin(eng, tokens, d_h_in, mtp_pos0, predict_last, false);
+    return dr.token;
+}
+
+/// Same as `mtpStepBatch`, also returning the exact global `margin = top1 - top2`
+/// logit confidence gap for adaptive MTP depth (`K in {1, 2, 3}`).
+pub fn mtpStepBatchWithMargin(
+    eng: *NemoChonkEngine,
+    tokens: []const u32,
+    d_h_in: DevicePtr,
+    mtp_pos0: u32,
+    predict_last: bool,
+    record_prefill_hist: bool,
+) engine_mod.Error!DraftResult {
     const n_tok = tokens.len;
     std.debug.assert(n_tok >= 1 and n_tok <= max_batch);
     if (mtp_pos0 + n_tok > eng.cfg.max_ctx) return error.ContextFull;
@@ -522,7 +827,7 @@ pub fn mtpStepBatch(
     const wts_b = n_tok * 10 * 4;
     const rin_b = n_tok * 768 * 4;
     try cuda.memory.copyDtoHAsync(eng.host_xfer[0 .. 512 + rin_b], eng.d_top_ids, eng.stream);
-    try eng.stream.synchronize();
+    try eng.syncStream();
 
     const top_ids: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, eng.host_xfer[0..ids_b]));
     const top_wts: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, eng.host_xfer[256..][0..wts_b]));
@@ -535,15 +840,19 @@ pub fn mtpStepBatch(
     var has_gpu_mask: u32 = 0;
     var has_cpu_mask: u32 = 0;
     var n_cold_jobs: usize = 0;
+    var pcie_cold = PcieColdBatch{};
     var d_h: u32 = 0;
     var d_c: u32 = 0;
     var d_uh: u32 = 0;
     var d_uc: u32 = 0;
+    var d_up: u32 = 0;
+    var d_prom: u32 = 0;
 
     try routeAndDispatchBatchMoE(
         eng,
         engine_mod.mtp_moe_slot,
         n_tok,
+        record_prefill_hist,
         top_ids,
         top_wts,
         routed_in,
@@ -554,10 +863,12 @@ pub fn mtpStepBatch(
         &has_gpu_mask,
         &has_cpu_mask,
         &n_cold_jobs,
+        &pcie_cold,
         &d_h,
         &d_c,
         &d_uh,
         &d_uc,
+        &d_up,
     );
 
     // 4. Single-layer NoPE MQA attention on MTP KV cache
@@ -616,7 +927,11 @@ pub fn mtpStepBatch(
             .grid = .{ .x = 384 },
             .block = .{ .x = 64 },
             .stream = eng.stream,
-        }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32 });
+        }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32, @as(u32, 0) });
+    }
+
+    if (pcie_cold.n_pcie > 0) {
+        try launchPcieColdBatch(eng, engine_mod.mtp_moe_slot, w_u32, &pcie_cold, n_uniq_hot > 0, &d_prom);
     }
 
     if (n_cold_jobs > 0) {
@@ -641,7 +956,7 @@ pub fn mtpStepBatch(
         .stream = eng.stream,
     }, .{ eng.d_mtp_res, eng.d_routed_out, eng.d_shared_out, mtp.final_norm, eng.d_mtp_h_out, eng.d_x_q8, eng.d_x_sc, @as(u32, 2), eps });
 
-    var draft_tok: u32 = 0;
+    var out = DraftResult{};
     if (predict_last) {
         // Run compact Q4_0 draft LM head (432 MiB, 2x faster, 100% lossless!) on the LAST slot ONLY
         const last = n_tok - 1;
@@ -656,32 +971,43 @@ pub fn mtpStepBatch(
             .grid = .{ .x = 256, .y = 1 },
             .block = .{ .x = 256 },
             .stream = eng.stream,
-        }, .{ eng.d_logits, eng.d_am_val, eng.d_am_idx, @as(u32, vocab_size) });
+        }, .{ eng.d_logits, eng.d_am_val, eng.d_am_idx, eng.d_am_val2, @as(u32, vocab_size) });
         try cuda.launch(eng.k.argmax_stage2_batch, .{
             .grid = .{ .x = 1 },
             .block = .{ .x = 256 },
             .stream = eng.stream,
-        }, .{ eng.d_am_val, eng.d_am_idx, eng.d_best_id, eng.d_best_val });
-        try cuda.memory.copyDtoHAsync(eng.host_xfer[0..4], eng.d_best_id, eng.stream);
-        try eng.stream.synchronize();
-        draft_tok = std.mem.readInt(u32, eng.host_xfer[0..4], .little);
+        }, .{ eng.d_am_val, eng.d_am_idx, eng.d_am_val2, eng.d_best_id, eng.d_best_val, eng.d_best_margin });
+        // Single 48-byte contiguous DtoH copy: [id(0..16), val(16..32), margin(32..48)]
+        try cuda.memory.copyDtoHAsync(eng.host_xfer[0 .. max_batch * 12], eng.d_best_id, eng.stream);
+        try eng.syncStream();
+        out.token = std.mem.readInt(u32, eng.host_xfer[0..4], .little);
+        out.margin = @bitCast(std.mem.readInt(u32, eng.host_xfer[max_batch * 8 ..][0..4], .little));
     } else {
-        try eng.stream.synchronize();
+        try eng.syncStream();
     }
 
-    // Promote cold MTP experts into shared VRAM slabs too!
+    // Async mode ONLY polls finished swaps here (`0.00 ms` draft stall; `mtp_queue`
+    // has strict priority during `stepBatch`'s 12 Dense + idle MoE GPU overlap windows!).
     if (eng.cfg.enable_promotion and eng.num_slabs > 0) {
-        for (promote_queue[0..promote_len]) |item| {
-            _ = try eng.promoteExpert(item.slot, item.eid);
+        if (eng.cfg.async_promotion) {
+            _ = try eng.cache.pollAsync();
+        } else {
+            for (promote_queue[0..promote_len]) |item| {
+                _ = try eng.promoteExpert(item.slot, item.eid);
+            }
         }
     }
-    return draft_tok;
+    eng.syncSlabTelemetry();
+    return out;
 }
 
 /// Runs a complete lossless MTP-3 speculative decode loop starting from an
 /// already-prefilled prompt (`cur_pos` = last verified target pos, `base_tok` =
 /// verified next token to emit & feed at `cur_pos + 1`, with verified `target_h[cur_pos]`
 /// sitting in `eng.d_target_h[0]` and MTP KV populated for `0 .. cur_pos - 1`).
+///
+/// Pass `depth = 1..3` for fixed draft depth, or `depth = 0` for adaptive MTP depth
+/// (`K in {1, 2, 3}` driven by exact drafter `top1 - top2` logit confidence margin!).
 pub fn decodeMtpLoop(
     eng: *NemoChonkEngine,
     gpa: Allocator,
@@ -692,7 +1018,8 @@ pub fn decodeMtpLoop(
     eos_id: u32,
     out_tokens: *std.ArrayList(u32),
 ) engine_mod.Error!MtpGenStats {
-    std.debug.assert(depth >= 1 and depth <= 3);
+    std.debug.assert(depth <= 3);
+    const adaptive = (depth == 0);
     var stats = MtpGenStats{};
     var cur_pos = start_pos;
     var base_tok = first_tok;
@@ -704,26 +1031,46 @@ pub fn decodeMtpLoop(
 
     // Bootstrap Draft 1 at MTP pos = `cur_pos` using `(base_tok, d_target_h[0])`
     var t_d0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-    var d1 = try mtpStepBatch(eng, &.{base_tok}, eng.d_target_h, cur_pos, true);
+    var d1_res = try mtpStepBatchWithMargin(eng, &.{base_tok}, eng.d_target_h, cur_pos, true, false);
     var t_d1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
     stats.draft_ns += (t_d1 - t_d0);
     var mtp_h1_ptr: DevicePtr = eng.d_mtp_h_out;
 
     while (stats.tokens_emitted < n_gen) {
         const rem = n_gen - stats.tokens_emitted;
-        const k_draft: usize = @intCast(@min(depth, rem -| 1));
+        const max_k: usize = @intCast(@min(if (adaptive) @as(u32, 3) else depth, rem -| 1));
 
-        // Build draft chain `drafts[0..k_draft]` (Draft 1 `d1` is already computed and its hidden state is at `mtp_h1_ptr`!)
-        var drafts: [3]u32 = .{ d1, 0, 0 };
-        if (k_draft >= 2) {
-            t_d0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-            // Draft 2 reads `mtp_h1_ptr` at step 2 and writes `d_mtp_h_out[0]` at step 6 -> safe in place!
-            drafts[1] = try mtpStepBatch(eng, &.{drafts[0]}, mtp_h1_ptr, cur_pos + 1, true);
-            if (k_draft >= 3) {
-                drafts[2] = try mtpStepBatch(eng, &.{drafts[1]}, eng.d_mtp_h_out, cur_pos + 2, true);
+        // Build draft chain `drafts[0..k_draft]` (Draft 1 `d1_res` is already computed!)
+        var drafts: [3]u32 = .{ d1_res.token, 0, 0 };
+        var margins: [3]f32 = .{ d1_res.margin, 0.0, 0.0 };
+        var k_draft: usize = 1;
+        if (max_k >= 2) {
+            const want_d2 = !adaptive or (d1_res.margin >= eng.cfg.adaptive_mtp.tau1);
+            if (want_d2) {
+                t_d0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
+                const d2_res = try mtpStepBatchWithMargin(eng, &.{drafts[0]}, mtp_h1_ptr, cur_pos + 1, true, false);
+                drafts[1] = d2_res.token;
+                margins[1] = d2_res.margin;
+                k_draft = 2;
+                const want_d3 = max_k >= 3 and (!adaptive or
+                    (d1_res.margin >= eng.cfg.adaptive_mtp.tau2_a and d2_res.margin >= eng.cfg.adaptive_mtp.tau2_b));
+                if (want_d3) {
+                    const d3_res = try mtpStepBatchWithMargin(eng, &.{drafts[1]}, eng.d_mtp_h_out, cur_pos + 2, true, false);
+                    drafts[2] = d3_res.token;
+                    margins[2] = d3_res.margin;
+                    k_draft = 3;
+                }
+                t_d1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
+                stats.draft_ns += (t_d1 - t_d0);
             }
-            t_d1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-            stats.draft_ns += (t_d1 - t_d0);
+        }
+        if (max_k == 0) k_draft = 0;
+
+        switch (k_draft) {
+            1 => stats.rounds_k1 += 1,
+            2 => stats.rounds_k2 += 1,
+            3 => stats.rounds_k3 += 1,
+            else => {},
         }
 
         // Target verify `W = 1 + k_draft` tokens: `[base_tok, drafts[0..k_draft]]` at `cur_pos + 1`
@@ -740,12 +1087,30 @@ pub fn decodeMtpLoop(
         stats.drafts_proposed += @intCast(k_draft);
         stats.hot_experts += vres.hot_experts;
         stats.cold_experts += vres.cold_experts;
+        stats.promoted += vres.promoted;
         stats.cpu_wait_us += vres.cpu_wait_us;
 
         // Greedy exact verification: count matching prefix `acc in 0..k_draft`
         var acc: usize = 0;
         while (acc < k_draft and vres.preds[acc] == drafts[acc]) : (acc += 1) {}
         stats.drafts_accepted += @intCast(acc);
+
+        // Record empirical margin vs acceptance telemetry
+        if (k_draft >= 1) {
+            const b0 = marginBin(margins[0]);
+            stats.d1_margin_prop[b0] += 1;
+            if (acc >= 1) stats.d1_margin_acc[b0] += 1;
+        }
+        if (k_draft >= 2) {
+            const b1 = marginBin(margins[1]);
+            stats.d2_margin_prop[b1] += 1;
+            if (acc >= 2) stats.d2_margin_acc[b1] += 1;
+        }
+        if (k_draft >= 3) {
+            const b2 = marginBin(margins[2]);
+            stats.d3_margin_prop[b2] += 1;
+            if (acc >= 3) stats.d3_margin_acc[b2] += 1;
+        }
 
         // Exact GDP rollback if any draft was rejected
         if (acc < k_draft) {
@@ -776,10 +1141,8 @@ pub fn decodeMtpLoop(
         if (hit_eos or stats.tokens_emitted >= n_gen) break;
 
         // Fused MTP KV catch-up + next Draft 1 in ONE single batched 1-layer pass!
-        // `d_target_h[0..acc]` holds verified target hidden states at `cur_pos + 1 .. cur_pos + 1 + acc`,
-        // paired with `catchup_toks[0..acc]` (`[d1, ..., d_acc, bonus]`)!
         t_d0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-        d1 = try mtpStepBatch(eng, catchup_toks[0 .. acc + 1], eng.d_target_h, cur_pos + 1, true);
+        d1_res = try mtpStepBatchWithMargin(eng, catchup_toks[0 .. acc + 1], eng.d_target_h, cur_pos + 1, true, false);
         t_d1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
         stats.draft_ns += (t_d1 - t_d0);
 
@@ -795,7 +1158,9 @@ pub fn decodeMtpLoop(
 
 /// Prefills `prompt_ids` through both the 40-block target model (in chunks of up
 /// to `4` tokens via `stepBatch`) AND the 1-layer MTP KV cache (`0 .. P-2`),
-/// leaving `eng.d_target_h[0]` holding `target_h[P-1]` and returning `pred[P-1]`!
+/// warm-starting the W-TinyLFU expert cache from the prompt's weighted router
+/// histogram before decode token 0, leaving `eng.d_target_h[0]` holding
+/// `target_h[P-1]` and returning `pred[P-1]`!
 pub fn prefillForMtp(eng: *NemoChonkEngine, gpa: Allocator, prompt_ids: []const u32) engine_mod.Error!u32 {
     std.debug.assert(prompt_ids.len >= 1);
     const p_len = prompt_ids.len;
@@ -803,11 +1168,14 @@ pub fn prefillForMtp(eng: *NemoChonkEngine, gpa: Allocator, prompt_ids: []const 
     const saved_h = try gpa.alloc(f32, p_len * dim);
     defer gpa.free(saved_h);
 
+    const do_warm = eng.cfg.enable_promotion and eng.num_slabs > 0;
+    if (do_warm) eng.cache.policy.beginPrefillHistogram();
+
     var last_pred: u32 = 0;
     var pos: usize = 0;
     while (pos < p_len) {
         const chunk = @min(max_batch, p_len - pos);
-        const vr = try stepBatch(eng, prompt_ids[pos .. pos + chunk], @intCast(pos));
+        const vr = try stepBatchInternal(eng, prompt_ids[pos .. pos + chunk], @intCast(pos), do_warm);
         last_pred = vr.preds[chunk - 1];
         const nbytes = chunk * dim * 4;
         try cuda.memory.copyDtoHAsync(eng.host_xfer[0..nbytes], eng.d_target_h, eng.stream);
@@ -823,8 +1191,15 @@ pub fn prefillForMtp(eng: *NemoChonkEngine, gpa: Allocator, prompt_ids: []const 
         const nbytes = chunk * dim * 4;
         @memcpy(eng.host_xfer[0..nbytes], std.mem.sliceAsBytes(saved_h[mp * dim .. (mp + chunk) * dim]));
         try cuda.memory.copyHtoDAsync(eng.d_target_h, eng.host_xfer[0..nbytes], eng.stream);
-        _ = try mtpStepBatch(eng, prompt_ids[mp + 1 .. mp + 1 + chunk], eng.d_target_h, @intCast(mp), false);
+        _ = try mtpStepBatchWithMargin(eng, prompt_ids[mp + 1 .. mp + 1 + chunk], eng.d_target_h, @intCast(mp), false, do_warm);
         mp += chunk;
+    }
+
+    // Prefill warm-start: bulk-promote top domain experts before decode token 0!
+    if (do_warm) {
+        const warm_cap: u32 = if (eng.cfg.max_promote_per_token == 0) 0 else @max(eng.cfg.max_promote_per_token * 4, 1024);
+        _ = try eng.cache.warmStartFromPrefill(&eng.ckpt, eng.stream, warm_cap, true);
+        eng.syncSlabTelemetry();
     }
 
     // Leave `saved_h[p_len - 1]` in `eng.d_target_h[0]` ready for `decodeMtpLoop`!

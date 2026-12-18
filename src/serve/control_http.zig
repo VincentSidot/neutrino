@@ -75,6 +75,7 @@ pub fn serverSnapshotFromTelemetry(active_model: []const u8, t: TelemetrySnapsho
         .aux_pinned_mib = t.aux.total_aux_pinned_mib,
         .prefetch_hits = t.aux.prefetch_hits,
         .prefetch_wasted = t.aux.prefetch_wasted,
+        .vram_breakdown = t.vram_breakdown,
     };
 }
 
@@ -192,7 +193,7 @@ pub fn handleHealth(
         a,
         "\"aux\":{{\"vision\":\"{s}\",\"stt\":\"{s}\",\"tts\":\"{s}\",\"image_gen\":\"{s}\",\"audio_decide\":\"{s}\"," ++
             "\"vision_vram_mib\":{d},\"stt_vram_mib\":{d},\"tts_vram_mib\":{d},\"img_vram_mib\":{d},\"jev_vram_mib\":{d}," ++
-            "\"vram_mib\":{d},\"pinned_mib\":{d}}}}}\n",
+            "\"vram_mib\":{d},\"pinned_mib\":{d}}}",
         .{
             t.aux.vision.state.asStr(),
             t.aux.stt.state.asStr(),
@@ -208,6 +209,14 @@ pub fn handleHealth(
             t.aux.total_aux_pinned_mib,
         },
     );
+    if (t.vram_breakdown) |vb| {
+        try out.print(
+            a,
+            ",\"vram_breakdown\":{{\"dense_mib\":{d},\"kv_dsa_mib\":{d},\"hot_slabs_mib\":{d},\"cold_mmap_mib\":{d},\"hot_hit_pct\":{d:.2}}}",
+            .{ vb.dense_mib, vb.kv_dsa_mib, vb.hot_slabs_mib, vb.cold_mmap_mib, vb.hot_hit_pct },
+        );
+    }
+    try out.appendSlice(a, "}\n");
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
 }
 
@@ -249,15 +258,27 @@ pub fn formatCapabilitiesJson(
     try openai.appendJsonString(gpa, &out, active_model);
     try out.print(
         gpa,
-        ",\"max_ctx\":{d},\"vision\":{},\"elastic_vram\":{},\"vram_ceiling_mib\":{d}}}," ++
-            "\"audio\":{{\"stt\":{},\"tts\":{},\"jev\":{}}}," ++
-            "\"vision\":{{\"vqa_score\":{}}}," ++
-            "\"image\":{{",
+        ",\"max_ctx\":{d},\"vision\":{},\"elastic_vram\":{},\"vram_ceiling_mib\":{d}",
         .{
             max_ctx,
             has_vision,
             t.elastic_enabled,
             t.vram_ceiling_mib,
+        },
+    );
+    if (t.vram_breakdown) |vb| {
+        try out.print(
+            gpa,
+            ",\"vram_breakdown\":{{\"dense_mib\":{d},\"kv_dsa_mib\":{d},\"hot_slabs_mib\":{d},\"cold_mmap_mib\":{d},\"hot_hit_pct\":{d:.2}}}",
+            .{ vb.dense_mib, vb.kv_dsa_mib, vb.hot_slabs_mib, vb.cold_mmap_mib, vb.hot_hit_pct },
+        );
+    }
+    try out.print(
+        gpa,
+        "}},\"audio\":{{\"stt\":{},\"tts\":{},\"jev\":{}}}," ++
+            "\"vision\":{{\"vqa_score\":{}}}," ++
+            "\"image\":{{",
+        .{
             config.audio_ctx.stt != null,
             config.audio_ctx.tts != null,
             config.audio_ctx.decide != null,

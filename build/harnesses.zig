@@ -402,7 +402,11 @@ pub fn configure(b: *std.Build, ctx: Context) void {
     serve_exe_mod.addImport("prefill_images", qwen4_prefill_imgs);
     if (!ctx.is_multi_client) serve_exe_mod.addImport("mtp_prefill_images", qwen4_mtp_prefill_imgs);
 
-    const serve_exe = b.addExecutable(.{ .name = "neutrino-serve", .root_module = serve_exe_mod });
+    const serve_exe = b.addExecutable(.{
+        .name = "neutrino-serve",
+        .root_module = serve_exe_mod,
+        .use_llvm = true,
+    });
     const install_serve = b.addInstallArtifact(serve_exe, .{});
     b.step("build-serve", "Build and install zig-out/bin/neutrino-serve (Qwen4 + MTP HTTP server)").dependOn(&install_serve.step);
     const serve_run = b.addRunArtifact(serve_exe);

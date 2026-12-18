@@ -55,6 +55,8 @@ pub const openai = @import("openai.zig");
 pub const hub = @import("hub.zig");
 /// Shared HTTP transport, security validators, and JSON/SSE error framing (`#89`).
 pub const http_transport = @import("http_transport.zig");
+/// OpenAI HTTP/SSE & `VramArbiter` serving backend for NemoChonk-Nano-95B-A7B (`#121`).
+pub const nemochonk_backend = @import("nemochonk_backend.zig");
 /// OpenAI-compatible HTTP/1.1 + SSE server.
 pub const http = @import("http.zig");
 
@@ -86,6 +88,7 @@ test {
     _ = metrics;
     _ = openai;
     _ = hub;
+    _ = nemochonk_backend;
     _ = http;
     _ = @import("qa_test.zig");
 }

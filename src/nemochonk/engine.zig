@@ -9,6 +9,7 @@ const log = std.log.scoped(.nemochonk);
 const cuda = @import("cuda");
 const loader_mod = @import("loader.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
+const cache_mod = @import("expert_cache.zig");
 const dsa_mod = @import("dsa_indexer.zig");
 const prefill_mod = @import("prefill.zig");
 const kernels_image: [:0]const u8 = @embedFile("nemochonk_kernel_image");
@@ -18,6 +19,11 @@ const DevicePtr = cuda.DevicePtr;
 const Checkpoint = loader_mod.Checkpoint;
 const CpuMxfp4Pool = pool_mod.CpuMxfp4Pool;
 const ColdJob = pool_mod.ColdJob;
+
+/// Configurable CPU/GPU cold-expert execution policy (`.silent`, `.balanced`, `.max`).
+pub const ColdPolicy = cache_mod.ColdPolicy;
+/// W-TinyLFU expert slab cache + zero-stall async PCIe swapper + ephemeral cold ring.
+pub const ExpertCache = cache_mod.ExpertCache;
 
 /// Total logical ML5 decoder blocks (`40`).
 pub const num_blocks = loader_mod.num_blocks;
@@ -53,23 +59,51 @@ pub const Error = error{
     OutOfMemory,
 } || cuda.Error || loader_mod.Error;
 
+/// MQA KV cache storage format (`F16`, compact `Q8_0`, or `SealKV RHT256 + Q4_1 + Sink16`).
+pub const KvMode = dsa_mod.KvMode;
+
+/// Drafter logit-margin thresholds for adaptive MTP depth (`K in {1, 2, 3}`).
+/// Empirically tuned on Prose & Code margin-vs-acceptance histograms:
+/// - `margin(d1) < 1.0`: `d1` acceptance drops to ~25% -> stop at `K = 1` (`W = 2`).
+/// - `margin(d1) >= 2.0` & `margin(d2) >= 3.0`: `d2` acceptance is 80-100%, `d3` is 63%+ -> extend to `K = 3` (`W = 4`).
+pub const AdaptiveMtpConfig = struct {
+    /// Stop drafting at `K = 1` (`W = 2`) when `margin(d1) < tau1`.
+    tau1: f32 = 1.0,
+    /// Require `margin(d1) >= tau2_a` AND `margin(d2) >= tau2_b` to extend to `K = 3` (`W = 4`).
+    tau2_a: f32 = 2.0,
+    tau2_b: f32 = 3.0,
+};
+
 /// Configuration for `NemoChonkEngine.init`.
 pub const Config = struct {
     /// Hard VRAM ceiling (`22 GiB` default for Hyprland desktop safety).
     vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes,
     /// Maximum context length for the 8 NoPE MQA + 1 MTP KV caches (`4096`..`1_048_576`).
     max_ctx: u32 = 4096,
-    /// Compact `Q8_0` MQA KV cache (`272 B/vec`, fits `1M` ctx in `4.78 GiB` VRAM across all 9 layers).
-    /// `null` = automatic (`false` / F16 for `max_ctx <= 65536`, `true` / Q8_0 for `max_ctx > 65536`).
+    /// Legacy compact `Q8_0` MQA KV toggle (`null` = automatic: `F16` <= 64k, `SealKV-Q4_1` > 64k).
     kv_q8: ?bool = null,
-    /// Desired VRAM budget for the dynamic MXFP4 hot-expert slab cache (`0` = all-CPU cold MoE).
+    /// Explicit MQA KV cache mode (`.f16`, `.q8_0`, `.sealkv_q4_1`); overrides `kv_q8` when set.
+    kv_mode: ?KvMode = null,
+    /// Desired VRAM budget for the dynamic MXFP4 hot-expert slab cache (`0` = all-cold MoE).
     hot_expert_budget_mib: u32 = 13_500,
-    /// Number of persistent CPU AVX2 worker threads (`0` = auto `min(cpus - 1, 7)`).
+    /// CPU/GPU cold-expert execution budget (`.silent`, `.balanced`, `.max`).
+    cold_policy: ColdPolicy = .max,
+    /// Number of persistent CPU AVX2 worker threads (`0` = auto from `cold_policy`).
     cpu_threads: usize = 0,
-    /// Enable dynamic LRU hot-cache promotion of cold experts into VRAM slabs after each step.
+    /// Spin-wait before futex parking in `CpuMxfp4Pool` (`null` = `true` for `.max`, `false` for `.balanced`/`.silent`).
+    cpu_spin_wait: ?bool = null,
+    /// Enable dynamic W-TinyLFU hot-cache promotion of cold experts into VRAM slabs.
     enable_promotion: bool = true,
-    /// Maximum cold experts promoted into VRAM per token (`0` = unlimited until full).
+    /// Use non-blocking zero-stall async PCIe swap (`copy_stream` + double-buffered staging) for live promotions.
+    async_promotion: bool = true,
+    /// Maximum cold experts promoted into VRAM per token (`0` = unlimited).
     max_promote_per_token: u32 = 280,
+    /// Protected minimum VRAM slabs pinned for `mtp_layers.0` drafter experts (`0` = unpinned).
+    mtp_pin_slabs: u32 = 160,
+    /// Skip cold experts inside `mtp_layers.0` when `>= 6` experts are hot (100% lossless; verified by target!).
+    drafter_hot_only: bool = false,
+    /// Drafter logit-margin thresholds when `decodeMtpLoop(..., depth = 0)` runs adaptive MTP depth.
+    adaptive_mtp: AdaptiveMtpConfig = .{},
 };
 
 /// Per-step telemetry returned by `stepToken`.
@@ -94,12 +128,6 @@ pub const Capture = struct {
     router_ids: [num_moe_blocks][10]u32 = @splat(@splat(0)),
     /// Captures routed top-10 weights per MoE block (`moe_slot`).
     router_weights: [num_moe_blocks][10]f32 = @splat(@splat(0.0)),
-};
-
-const SlabOwner = struct {
-    moe_slot: u8 = 0,
-    expert_id: u16 = 0,
-    valid: bool = false,
 };
 
 /// Contiguous hot-expert routing table uploaded in ONE `copyHtoDAsync` (`2,240 B`) per MoE layer.
@@ -169,7 +197,9 @@ pub const NemoChonkEngine = struct {
     k: Kernels,
     dsa_k: dsa_mod.DsaKernels,
     stream: cuda.Stream,
+    sync_ev: cuda.Event,
     cpu_pool: *CpuMxfp4Pool,
+    kv_mode: KvMode,
     use_kv_q8: bool,
     mqa_kv_layer_stride: usize,
     dsa_state: dsa_mod.DsaState,
@@ -213,6 +243,12 @@ pub const NemoChonkEngine = struct {
     d_hot_toks: DevicePtr, // [40 * 4] u32
     d_hot_out_slots: DevicePtr, // [40 * 4] u32
     d_hot_weights: DevicePtr, // [40 * 4] F32
+    d_cold_meta: DevicePtr, // `HotBatchMeta` (2240 B contiguous) for PCIe-streamed cold experts
+    d_cold_slabs: DevicePtr, // [40] u32
+    d_cold_counts: DevicePtr, // [40] u32
+    d_cold_toks: DevicePtr, // [40 * 4] u32
+    d_cold_out_slots: DevicePtr, // [40 * 4] u32
+    d_cold_weights: DevicePtr, // [40 * 4] F32
     d_hot_h1: DevicePtr, // [40 * 4096] F32
     d_hot_h1_q8: DevicePtr, // [40 * 1024] u32
     d_hot_h1_sc: DevicePtr, // [40 * 128] F32
@@ -222,26 +258,24 @@ pub const NemoChonkEngine = struct {
     d_logits: DevicePtr, // [4 * 262144] F32
     d_am_val: DevicePtr, // [4 * 256] F32
     d_am_idx: DevicePtr, // [4 * 256] u32
-    d_best_id: DevicePtr, // [4] u32
+    d_am_val2: DevicePtr, // [4 * 256] F32 (exact 2nd-best per CTA for margin)
+    d_best_id: DevicePtr, // [4] u32 (contiguous with d_best_val & d_best_margin!)
     d_best_val: DevicePtr, // [4] F32
+    d_best_margin: DevicePtr, // [4] F32
     // MTP-3 working buffers
     d_target_h: DevicePtr, // [4 * 3072] F32 saved target final_norm hidden states
     d_mtp_emb: DevicePtr, // [4 * 3072] F32
     d_mtp_res: DevicePtr, // [4 * 3072] F32
     d_mtp_h_out: DevicePtr, // [4 * 3072] F32
 
-    // Contiguous pinned host buffer for zero-overhead batched router/routed_in/cpu_acc/hot DMA (~128 KiB)
+    // Contiguous pinned host buffer for zero-overhead batched router/routed_in/cpu_acc/hot DMA (~512 KiB)
     host_xfer: cuda.memory.HostBuffer,
 
-    // Dynamic VRAM Hot-Expert Slab Cache (shared across 28 backbone + 1 MTP MoE layers = 29 slots)
+    // W-TinyLFU Hot-Expert Slab Cache + Zero-Stall Async PCIe Swap + Ephemeral Cold Ring (`#122`)
+    cache: ExpertCache,
     slab_pool: DevicePtr,
     num_slabs: u32,
-    slab_map: *[num_total_moe_slots][num_experts]u16,
-    slab_owners: []SlabOwner,
-    slab_last_used: []u64,
-    lru_tick: u64 = 0,
     next_free_slab: u32 = 0,
-    promote_stage: cuda.memory.HostBuffer, // 3.19 MiB pinned staging buffer for race-free async slab HtoD copies
 
     // Cumulative telemetry
     total_hot: u64 = 0,
@@ -307,10 +341,18 @@ pub const NemoChonkEngine = struct {
 
         var stream = try cuda.Stream.create(.{ .non_blocking = true });
         errdefer stream.destroy() catch |err| log.warn("nemochonk stream destroy failed: {t}", .{err});
+        const sync_ev = try cuda.Event.create(.{ .disable_timing = true });
+        errdefer sync_ev.destroy() catch |err| log.warn("nemochonk sync_ev destroy failed: {t}", .{err});
 
-        // Allocate recurrent + KV states (F16 or compact Q8_0) + DSA indexer K cache
-        const use_kv_q8 = cfg.kv_q8 orelse (cfg.max_ctx > dsa_mod.auto_kv_q8_threshold);
-        const kv_row_bytes: usize = if (use_kv_q8) dsa_mod.kv_q8_row_bytes else dsa_mod.kv_f16_row_bytes;
+        // Allocate recurrent + KV states (F16, compact Q8_0, or SealKV Q4_1) + DSA indexer K cache
+        const kv_mode: KvMode = cfg.kv_mode orelse if (cfg.kv_q8) |q8|
+            (if (q8) KvMode.q8_0 else KvMode.f16)
+        else if (cfg.max_ctx > dsa_mod.auto_kv_q8_threshold)
+            KvMode.sealkv_q4_1
+        else
+            KvMode.f16;
+        const use_kv_q8 = (kv_mode == .q8_0);
+        const kv_row_bytes: usize = dsa_mod.kvRowBytes(kv_mode);
         const mqa_kv_layer_stride: usize = @as(usize, cfg.max_ctx) * kv_row_bytes;
         const gdp_conv_bytes: usize = num_gdp_blocks * 16896 * 3 * 4;
         const gdp_ssm_bytes: usize = num_gdp_blocks * 24 * 64 * 128 * 4;
@@ -381,6 +423,7 @@ pub const NemoChonkEngine = struct {
         const o_routed_in_q8 = alloc_off(&off, max_batch * 768);
         const o_routed_in_sc = alloc_off(&off, max_batch * 24 * 4);
         const o_hot_meta = alloc_off(&off, @sizeOf(HotBatchMeta));
+        const o_cold_meta = alloc_off(&off, @sizeOf(HotBatchMeta));
         const o_hot_h1 = alloc_off(&off, 40 * 4096 * 4);
         const o_hot_h1_q8 = alloc_off(&off, 40 * 4096);
         const o_hot_h1_sc = alloc_off(&off, 40 * 128 * 4);
@@ -390,8 +433,8 @@ pub const NemoChonkEngine = struct {
         const o_logits = alloc_off(&off, max_batch * vocab_size * 4);
         const o_am_val = alloc_off(&off, max_batch * 256 * 4);
         const o_am_idx = alloc_off(&off, max_batch * 256 * 4);
-        const o_best_id = alloc_off(&off, max_batch * 4);
-        const o_best_val = alloc_off(&off, max_batch * 4);
+        const o_am_val2 = alloc_off(&off, max_batch * 256 * 4);
+        const o_best_pack = alloc_off(&off, max_batch * 12); // contiguous [id(16B), val(16B), margin(16B)]
         const o_target_h = alloc_off(&off, max_batch * dim * 4);
         const o_mtp_emb = alloc_off(&off, max_batch * dim * 4);
         const o_mtp_res = alloc_off(&off, max_batch * dim * 4);
@@ -400,45 +443,23 @@ pub const NemoChonkEngine = struct {
         const scratch_buf = try cuda.memory.alloc(off);
         errdefer cuda.memory.free(scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
 
-        // Auto-size hot-expert VRAM slab cache strictly under `vram_ceiling_bytes` (with 640 MiB headroom -> <= 21.88 GiB!)
-        const mem_info = try cuda.memInfo();
-        const used_now = mem_info.total - mem_info.free;
-        const headroom: u64 = 640 * 1024 * 1024;
-        const max_avail = if (cfg.vram_ceiling_bytes > used_now + headroom)
-            cfg.vram_ceiling_bytes - used_now - headroom
-        else
-            0;
-        const want_bytes: u64 = @as(u64, cfg.hot_expert_budget_mib) * 1024 * 1024;
-        const slab_bytes_budget = @min(want_bytes, max_avail);
-        const max_possible_slabs: u32 = num_total_moe_slots * num_experts;
-        const num_slabs: u32 = @intCast(@min(max_possible_slabs, slab_bytes_budget / slab_total_bytes));
-
-        const slab_pool: DevicePtr = if (num_slabs > 0)
-            try cuda.memory.alloc(@as(usize, num_slabs) * slab_total_bytes)
-        else
-            0;
-        errdefer if (slab_pool != 0) cuda.memory.free(slab_pool) catch |err| log.warn("nemochonk slab_pool free failed: {t}", .{err});
-
-        const slab_map = try gpa.create([num_total_moe_slots][num_experts]u16);
-        errdefer gpa.destroy(slab_map);
-        for (slab_map) |*row| @memset(row, cold_sentinel);
-
-        const slab_owners = try gpa.alloc(SlabOwner, num_slabs);
-        errdefer gpa.free(slab_owners);
-        @memset(slab_owners, .{});
-
-        const slab_last_used = try gpa.alloc(u64, num_slabs);
-        errdefer gpa.free(slab_last_used);
-        @memset(slab_last_used, 0);
-
-        const promote_stage = try cuda.memory.allocHost(slab_total_bytes);
-        errdefer cuda.memory.freeHost(promote_stage) catch |err| log.warn("nemochonk promote_stage free failed: {t}", .{err});
+        // Auto-size W-TinyLFU hot-expert VRAM slab cache + ephemeral PCIe cold ring under `vram_ceiling_bytes`
+        var cache = try ExpertCache.init(gpa, cfg.hot_expert_budget_mib, cfg.vram_ceiling_bytes, cfg.mtp_pin_slabs);
+        errdefer cache.deinit();
 
         const host_xfer = try cuda.memory.allocHost(512 * 1024);
         errdefer cuda.memory.freeHost(host_xfer) catch |err| log.warn("nemochonk host_xfer free failed: {t}", .{err});
 
-        const cpu_pool = CpuMxfp4Pool.init(gpa, io, cfg.cpu_threads) catch return error.OutOfMemory;
+        const n_workers = cache_mod.resolveWorkerCount(cfg.cold_policy, cfg.cpu_threads);
+        const spin_wait = cache_mod.resolveSpinWait(cfg.cold_policy, cfg.cpu_spin_wait);
+        if (cfg.cold_policy == .silent) {
+            _ = std.os.linux.prctl(29, 1_000, 0, 0, 0);
+        }
+        const cpu_pool = CpuMxfp4Pool.initWithOptions(gpa, io, n_workers, spin_wait) catch return error.OutOfMemory;
         errdefer cpu_pool.deinit();
+
+        const num_slabs = cache.policy.num_cache_slabs;
+        const slab_pool = cache.slab_pool;
 
         var eng = NemoChonkEngine{
             .gpa = gpa,
@@ -449,7 +470,9 @@ pub const NemoChonkEngine = struct {
             .k = k,
             .dsa_k = dsa_k,
             .stream = stream,
+            .sync_ev = sync_ev,
             .cpu_pool = cpu_pool,
+            .kv_mode = kv_mode,
             .use_kv_q8 = use_kv_q8,
             .mqa_kv_layer_stride = mqa_kv_layer_stride,
             .dsa_state = dsa_state,
@@ -489,6 +512,12 @@ pub const NemoChonkEngine = struct {
             .d_hot_toks = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_toks"),
             .d_hot_out_slots = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_out_slots"),
             .d_hot_weights = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_weights"),
+            .d_cold_meta = scratch_buf + o_cold_meta,
+            .d_cold_slabs = scratch_buf + o_cold_meta + @offsetOf(HotBatchMeta, "uniq_slabs"),
+            .d_cold_counts = scratch_buf + o_cold_meta + @offsetOf(HotBatchMeta, "uniq_counts"),
+            .d_cold_toks = scratch_buf + o_cold_meta + @offsetOf(HotBatchMeta, "uniq_toks"),
+            .d_cold_out_slots = scratch_buf + o_cold_meta + @offsetOf(HotBatchMeta, "uniq_out_slots"),
+            .d_cold_weights = scratch_buf + o_cold_meta + @offsetOf(HotBatchMeta, "uniq_weights"),
             .d_hot_h1 = scratch_buf + o_hot_h1,
             .d_hot_h1_q8 = scratch_buf + o_hot_h1_q8,
             .d_hot_h1_sc = scratch_buf + o_hot_h1_sc,
@@ -498,18 +527,17 @@ pub const NemoChonkEngine = struct {
             .d_logits = scratch_buf + o_logits,
             .d_am_val = scratch_buf + o_am_val,
             .d_am_idx = scratch_buf + o_am_idx,
-            .d_best_id = scratch_buf + o_best_id,
-            .d_best_val = scratch_buf + o_best_val,
+            .d_am_val2 = scratch_buf + o_am_val2,
+            .d_best_id = scratch_buf + o_best_pack,
+            .d_best_val = scratch_buf + o_best_pack + max_batch * 4,
+            .d_best_margin = scratch_buf + o_best_pack + max_batch * 8,
             .d_target_h = scratch_buf + o_target_h,
             .d_mtp_emb = scratch_buf + o_mtp_emb,
             .d_mtp_res = scratch_buf + o_mtp_res,
             .d_mtp_h_out = scratch_buf + o_mtp_h_out,
+            .cache = cache,
             .slab_pool = slab_pool,
             .num_slabs = num_slabs,
-            .slab_map = slab_map,
-            .slab_owners = slab_owners,
-            .slab_last_used = slab_last_used,
-            .promote_stage = promote_stage,
             .host_xfer = host_xfer,
         };
         try eng.resetState();
@@ -517,16 +545,19 @@ pub const NemoChonkEngine = struct {
         const final_mem = try cuda.memInfo();
         const final_used_mib = (final_mem.total - final_mem.free) / (1024 * 1024);
         log.info(
-            "NemoChonk ready: dense={d} MiB, max_ctx={d} ({s} KV + int8 DSA={d} MiB), hot_slabs={d} ({d} MiB, {d:.1}% of 14336 experts), cpu_workers={d}, total_vram={d} MiB",
+            "NemoChonk ready: dense={d} MiB, max_ctx={d} ({s} KV + int8 DSA={d} MiB), hot_slabs={d} (mtp_pin={d}, ring={d}, {d} MiB), policy={t} (cpu_workers={d}, spin={}), total_vram={d} MiB",
             .{
                 (ckpt.gpu_q8_bytes + ckpt.gpu_f32_bytes) / (1024 * 1024),
                 cfg.max_ctx,
-                if (use_kv_q8) "Q8_0" else "F16",
+                dsa_mod.kvModeName(kv_mode),
                 (2 * mqa_kv_bytes + 2 * mtp_kv_bytes + dsa_total_bytes) / (1024 * 1024),
                 num_slabs,
-                (@as(u64, num_slabs) * slab_total_bytes) / (1024 * 1024),
-                @as(f64, @floatFromInt(num_slabs)) * 100.0 / @as(f64, num_moe_blocks * num_experts),
+                eng.cache.policy.mtp_pin_slabs,
+                eng.cache.policy.num_ring,
+                (@as(u64, eng.cache.policy.total_slabs) * slab_total_bytes) / (1024 * 1024),
+                cfg.cold_policy,
                 cpu_pool.n_workers,
+                spin_wait,
                 final_used_mib,
             },
         );
@@ -541,11 +572,7 @@ pub const NemoChonkEngine = struct {
         }
         self.cpu_pool.deinit();
         cuda.memory.freeHost(self.host_xfer) catch |err| log.warn("nemochonk host_xfer free failed: {t}", .{err});
-        cuda.memory.freeHost(self.promote_stage) catch |err| log.warn("nemochonk promote_stage free failed: {t}", .{err});
-        self.gpa.free(self.slab_last_used);
-        self.gpa.free(self.slab_owners);
-        self.gpa.destroy(self.slab_map);
-        if (self.slab_pool != 0) cuda.memory.free(self.slab_pool) catch |err| log.warn("nemochonk slab_pool free failed: {t}", .{err});
+        self.cache.deinit();
         cuda.memory.free(self.scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
         self.dsa_state.deinit();
         cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
@@ -556,14 +583,33 @@ pub const NemoChonkEngine = struct {
         cuda.memory.free(self.gdp_conv_snap) catch |err| log.warn("nemochonk gdp_conv_snap free failed: {t}", .{err});
         cuda.memory.free(self.gdp_ssm_state) catch |err| log.warn("nemochonk gdp_ssm free failed: {t}", .{err});
         cuda.memory.free(self.gdp_conv_state) catch |err| log.warn("nemochonk gdp_conv free failed: {t}", .{err});
+        self.sync_ev.destroy() catch |err| log.warn("nemochonk sync_ev destroy failed: {t}", .{err});
         self.stream.destroy() catch |err| log.warn("nemochonk stream destroy failed: {t}", .{err});
         self.module.unload() catch |err| log.warn("nemochonk module unload failed: {t}", .{err});
         self.ckpt.deinit();
         self.* = undefined;
     }
 
+    /// Synchronizes `self.stream`: uses a low-latency 15 us `nanosleep` poll
+    /// (with 1 us Linux hrtimer slack) in `.silent` mode so host CPU stays low
+    /// without `CU_EVENT_BLOCKING_SYNC`'s ~180 us IRQ wakeup penalty.
+    pub fn syncStream(self: *const NemoChonkEngine) cuda.Error!void {
+        if (self.cfg.cold_policy == .silent) {
+            try self.sync_ev.record(self.stream);
+            while (!(try self.sync_ev.query())) {
+                var ts = std.os.linux.timespec{ .sec = 0, .nsec = 15_000 };
+                _ = std.os.linux.nanosleep(&ts, null);
+            }
+        } else {
+            try self.stream.synchronize();
+        }
+    }
+
     /// Zeroes all 32 GDP recurrent/conv states and DSA radix counters (call before a new sequence).
     pub fn resetState(self: *NemoChonkEngine) cuda.Error!void {
+        try self.cache.drainAsync();
+        self.cache.policy.decayAll(0.85);
+        self.next_free_slab = self.cache.policy.filledSlabs();
         try cuda.memory.memsetD8(self.gdp_conv_state, 0, num_gdp_blocks * 16896 * 3 * 4);
         try cuda.memory.memsetD8(self.gdp_ssm_state, 0, num_gdp_blocks * 24 * 64 * 128 * 4);
         try self.dsa_state.reset();
@@ -614,46 +660,31 @@ pub const NemoChonkEngine = struct {
 
     /// Promotes one cold expert `(moe_slot, expert_id)` from `mmap` into a GPU VRAM slab.
     pub fn promoteExpert(self: *NemoChonkEngine, moe_slot: u8, expert_id: u16) cuda.Error!bool {
-        if (self.num_slabs == 0) return false;
-        if (self.slab_map[moe_slot][expert_id] != cold_sentinel) return false;
+        const ok = try self.cache.promoteSync(&self.ckpt, moe_slot, expert_id, false);
+        self.next_free_slab = self.cache.policy.filledSlabs();
+        return ok;
+    }
 
-        var slab_idx: u32 = undefined;
-        if (self.next_free_slab < self.num_slabs) {
-            slab_idx = self.next_free_slab;
-            self.next_free_slab += 1;
-        } else {
-            // Find least-recently-used slab (linear scan over ~4k slabs = ~3 us on CPU)
-            var best_idx: u32 = 0;
-            var best_tick: u64 = self.slab_last_used[0];
-            for (1..self.num_slabs) |i| {
-                if (self.slab_last_used[i] < best_tick) {
-                    best_tick = self.slab_last_used[i];
-                    best_idx = @intCast(i);
-                }
-            }
-            const old = self.slab_owners[best_idx];
-            if (old.valid) self.slab_map[old.moe_slot][old.expert_id] = cold_sentinel;
-            slab_idx = best_idx;
+    /// Updates `self.next_free_slab` telemetry mirror from `self.cache.policy`.
+    pub fn syncSlabTelemetry(self: *NemoChonkEngine) void {
+        self.next_free_slab = self.cache.policy.filledSlabs();
+    }
+
+    /// Reconfigures `cold_policy` (`.silent` / `.balanced` / `.max`), CPU worker
+    /// count, and spin-wait mode live without reloading model weights.
+    pub fn setColdPolicy(self: *NemoChonkEngine, policy: ColdPolicy, cpu_threads_override: usize, spin_override: ?bool) Error!void {
+        const nw = cache_mod.resolveWorkerCount(policy, cpu_threads_override);
+        const sw = cache_mod.resolveSpinWait(policy, spin_override);
+        const next_pool = CpuMxfp4Pool.initWithOptions(self.gpa, self.io, nw, sw) catch return error.OutOfMemory;
+        self.cpu_pool.deinit();
+        self.cpu_pool = next_pool;
+        self.cfg.cold_policy = policy;
+        self.cfg.cpu_threads = cpu_threads_override;
+        self.cfg.cpu_spin_wait = spin_override;
+        if (policy == .silent) {
+            // Tighten Linux hrtimer slack from 50 us -> 1 us so 15 us quiet polling has ~7 us avg jitter!
+            _ = std.os.linux.prctl(29, 1_000, 0, 0, 0);
         }
-
-        const ptrs = self.ckpt.experts[moe_slot][expert_id];
-        const w1q_len: usize = 4096 * 384;
-        const w1s_len: usize = 4096 * 24;
-        const w2q_len: usize = 768 * 2048;
-        const w2s_len: usize = 768 * 128;
-        @memcpy(self.promote_stage[0..w1q_len], ptrs.w1_q[0..w1q_len]);
-        @memcpy(self.promote_stage[w1q_len..][0..w1s_len], ptrs.w1_s[0..w1s_len]);
-        @memcpy(self.promote_stage[w1q_len + w1s_len ..][0..w2q_len], ptrs.w2_q[0..w2q_len]);
-        @memcpy(self.promote_stage[w1q_len + w1s_len + w2q_len ..][0..w2s_len], ptrs.w2_s[0..w2s_len]);
-
-        const dst = self.slab_pool + @as(usize, slab_idx) * slab_total_bytes;
-        try cuda.memory.copyHtoDAsync(dst, self.promote_stage, self.stream);
-        try self.stream.synchronize();
-
-        self.slab_owners[slab_idx] = .{ .moe_slot = moe_slot, .expert_id = expert_id, .valid = true };
-        self.slab_last_used[slab_idx] = self.lru_tick;
-        self.slab_map[moe_slot][expert_id] = @intCast(slab_idx);
-        return true;
     }
 
     /// Runs one full 40-block forward pass for `token_id` at sequence position `pos`.
@@ -678,9 +709,13 @@ pub const NemoChonkEngine = struct {
         for (self.ckpt.blocks, 0..) |bw, bi| {
             const sp = bw.spec;
             var n_hot: u32 = 0;
-            var n_cold: usize = 0;
+            var n_pcie: u32 = 0;
+            var n_cpu: usize = 0;
             var hot_slabs: [10]u32 = undefined;
             var hot_weights: [10]f32 = undefined;
+            var pcie_eids: [10]u16 = undefined;
+            var pcie_slabs: [10]u32 = undefined;
+            var pcie_weights: [10]f32 = undefined;
 
             // --- A. Shortcut MoE Prologue (PRE-attention!) -> dispatch CPU cold experts EARLY ---
             if (sp.ffn == .moe) {
@@ -700,7 +735,7 @@ pub const NemoChonkEngine = struct {
                 try self.launchQuantQ8(self.d_routed_in, self.d_routed_in_q8, self.d_routed_in_sc, 768);
                 // Single contiguous pinned DtoH transfer of (top_ids @ +0, top_weights @ +256, routed_in @ +512)!
                 try cuda.memory.copyDtoHAsync(self.host_xfer[0 .. 512 + 768 * 4], self.d_top_ids, self.stream);
-                try self.stream.synchronize();
+                try self.syncStream();
 
                 const top_ids: *const [10]u32 = @ptrCast(@alignCast(self.host_xfer[0..40].ptr));
                 const top_weights: *const [10]f32 = @ptrCast(@alignCast(self.host_xfer[256..296].ptr));
@@ -711,41 +746,71 @@ pub const NemoChonkEngine = struct {
                     cap.router_weights[sp.moe_slot] = top_weights.*;
                 }
 
-                self.lru_tick += 1;
-                var cold_jobs: [10]ColdJob = undefined;
+                _ = try self.cache.pollAsync();
+                self.cache.policy.decaySlot(sp.moe_slot, 1);
+
+                var all_cold_eids: [10]u16 = undefined;
+                var all_cold_wts: [10]f32 = undefined;
+                var n_cold_total: usize = 0;
+
                 for (0..10) |ki| {
                     const eid: u16 = @intCast(top_ids[ki]);
                     const wt = top_weights[ki];
-                    const slab = self.slab_map[sp.moe_slot][eid];
+                    self.cache.policy.recordAccess(sp.moe_slot, eid, wt);
+                    const slab = self.cache.policy.slab_map[sp.moe_slot][eid];
                     if (slab != cold_sentinel) {
-                        self.slab_last_used[slab] = self.lru_tick;
                         hot_slabs[n_hot] = slab;
                         hot_weights[n_hot] = wt;
                         n_hot += 1;
                     } else {
+                        all_cold_eids[n_cold_total] = eid;
+                        all_cold_wts[n_cold_total] = wt;
+                        n_cold_total += 1;
+                    }
+                }
+
+                var cold_jobs: [10]ColdJob = undefined;
+                const has_ring = self.cache.policy.num_ring > 0;
+                for (0..n_cold_total) |ci| {
+                    const eid = all_cold_eids[ci];
+                    const use_pcie = cache_mod.shouldUsePcieCold(
+                        self.cfg.cold_policy,
+                        eid,
+                        self.cpu_pool.n_workers,
+                        has_ring,
+                    ) and n_pcie < self.cache.policy.num_ring;
+                    if (use_pcie) {
+                        pcie_eids[n_pcie] = eid;
+                        pcie_weights[n_pcie] = all_cold_wts[ci];
+                        n_pcie += 1;
+                    } else {
                         const ptrs = self.ckpt.experts[sp.moe_slot][eid];
-                        cold_jobs[n_cold] = .{
+                        cold_jobs[n_cpu] = .{
                             .w1_q = ptrs.w1_q,
                             .w1_s = ptrs.w1_s,
                             .w2_q = ptrs.w2_q,
                             .w2_s = ptrs.w2_s,
-                            .weight = wt,
+                            .weight = all_cold_wts[ci],
                         };
-                        n_cold += 1;
-                        if (self.cfg.enable_promotion and promote_len < promote_queue.len) {
-                            promote_queue[promote_len] = .{ .slot = sp.moe_slot, .eid = eid };
-                            promote_len += 1;
+                        n_cpu += 1;
+                        if (self.cfg.enable_promotion) {
+                            if (self.cfg.async_promotion) {
+                                self.cache.policy.enqueueCandidate(sp.moe_slot, eid);
+                            } else if (promote_len < promote_queue.len) {
+                                promote_queue[promote_len] = .{ .slot = sp.moe_slot, .eid = eid };
+                                promote_len += 1;
+                            }
                         }
                     }
                 }
                 stats.hot_experts += n_hot;
-                stats.cold_experts += @intCast(n_cold);
+                stats.cold_experts += @intCast(n_cold_total);
                 self.total_hot += n_hot;
-                self.total_cold += n_cold;
+                self.total_cold += n_cold_total;
 
                 // DISPATCH CPU COLD EXPERTS NOW — OVERLAPS WITH ENTIRE ATTENTION + SHARED + HOT!
-                if (n_cold > 0) {
-                    self.cpu_pool.dispatch(routed_in, cold_jobs[0..n_cold]);
+                if (n_cpu > 0) {
+                    self.cpu_pool.dispatch(routed_in, cold_jobs[0..n_cpu]);
                 }
             }
 
@@ -841,6 +906,9 @@ pub const NemoChonkEngine = struct {
                     .block = .{ .x = 256 },
                     .stream = self.stream,
                 }, .{ self.d_streams, self.d_shared_out, self.d_shared_out, bw.dense_ffn.write_logit, bw.dense_ffn.ret_logit, @as(u32, 0) });
+                if (self.cfg.enable_promotion and self.cfg.async_promotion and self.cache.policy.hasQueuedCandidates()) {
+                    stats.promoted += try self.cache.pumpAsync(&self.ckpt, self.stream, 1, false);
+                }
             } else if (sp.ffn == .moe) {
                 // Post-attention Shared Expert
                 try cuda.launch(self.k.wide_read_norm_q8, .{
@@ -870,11 +938,48 @@ pub const NemoChonkEngine = struct {
                         .grid = .{ .x = 192 },
                         .block = .{ .x = 128 },
                         .stream = self.stream,
-                    }, .{ self.slab_pool, self.d_hot_slabs, self.d_hot_weights, self.d_hot_h1_q8, self.d_hot_h1_sc, self.d_gpu_acc, n_hot });
+                    }, .{ self.slab_pool, self.d_hot_slabs, self.d_hot_weights, self.d_hot_h1_q8, self.d_hot_h1_sc, self.d_gpu_acc, n_hot, @as(u32, 0) });
+                }
+
+                // PCIe DMA-streamed cold experts -> GPU ephemeral ring (`ColdPolicy`: .silent / .balanced / .max)
+                // Runs 4-chunk pipelined pack+HtoD right after Attention+Shared+Hot are queued on `self.stream`!
+                if (n_pcie > 0) {
+                    for (0..n_pcie) |p| {
+                        pcie_slabs[p] = try self.cache.stageColdToRing(&self.ckpt, p, sp.moe_slot, pcie_eids[p], self.cfg.cold_policy == .silent);
+                    }
+                    const cs_off: usize = 4096 + 3200;
+                    const cw_off: usize = cs_off + 64;
+                    @memcpy(self.host_xfer[cs_off..][0 .. n_pcie * 4], std.mem.sliceAsBytes(pcie_slabs[0..n_pcie]));
+                    @memcpy(self.host_xfer[cw_off..][0 .. n_pcie * 4], std.mem.sliceAsBytes(pcie_weights[0..n_pcie]));
+                    try cuda.memory.copyHtoDAsync(self.d_cold_slabs, self.host_xfer[cs_off..][0 .. n_pcie * 4], self.stream);
+                    try cuda.memory.copyHtoDAsync(self.d_cold_weights, self.host_xfer[cw_off..][0 .. n_pcie * 4], self.stream);
+                    for (0..n_pcie) |p| try self.cache.waitColdRingH2D(self.stream, p);
+                    try cuda.launch(self.k.mxfp4_hot_w1, .{
+                        .grid = .{ .x = 1024, .y = n_pcie },
+                        .block = .{ .x = 128 },
+                        .stream = self.stream,
+                    }, .{ self.slab_pool, self.d_cold_slabs, self.d_routed_in_q8, self.d_routed_in_sc, self.d_hot_h1 });
+                    try self.launchQuantQ8(self.d_hot_h1, self.d_hot_h1_q8, self.d_hot_h1_sc, n_pcie * 4096);
+                    try cuda.launch(self.k.mxfp4_hot_w2_accum, .{
+                        .grid = .{ .x = 192 },
+                        .block = .{ .x = 128 },
+                        .stream = self.stream,
+                    }, .{ self.slab_pool, self.d_cold_slabs, self.d_cold_weights, self.d_hot_h1_q8, self.d_hot_h1_sc, self.d_gpu_acc, n_pcie, @as(u32, if (n_hot > 0) 1 else 0) });
+                    for (0..n_pcie) |p| {
+                        if (self.cfg.enable_promotion) {
+                            if (self.cache.policy.tryClaimRingPromotion(p, sp.moe_slot, pcie_eids[p])) {
+                                stats.promoted += 1;
+                            }
+                        }
+                        try self.cache.recordColdRingComp(self.stream, p);
+                    }
+                } else if (n_cpu == 0 and self.cfg.enable_promotion and self.cfg.async_promotion and self.cache.policy.hasQueuedCandidates()) {
+                    // Idle DDR4 + copy_stream layer -> opportunistic zero-stall async promotion!
+                    stats.promoted += try self.cache.pumpAsync(&self.ckpt, self.stream, 1, false);
                 }
 
                 // Join CPU cold experts (overlapped across Attention + Shared + GPU Hot!)
-                if (n_cold > 0) {
+                if (n_cpu > 0) {
                     const t_w0 = std.Io.Clock.awake.now(self.io).nanoseconds;
                     const cpu_acc = self.cpu_pool.wait();
                     const t_w1 = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -889,7 +994,7 @@ pub const NemoChonkEngine = struct {
                     .grid = .{ .x = 1 },
                     .block = .{ .x = 256 },
                     .stream = self.stream,
-                }, .{ self.d_gpu_acc, self.d_cpu_acc, bw.moe_ffn.latent_norm, self.d_x_q8, self.d_x_sc, @as(u32, if (n_hot > 0) 1 else 0), @as(u32, if (n_cold > 0) 1 else 0), eps });
+                }, .{ self.d_gpu_acc, self.d_cpu_acc, bw.moe_ffn.latent_norm, self.d_x_q8, self.d_x_sc, @as(u32, if (n_hot + n_pcie > 0) 1 else 0), @as(u32, if (n_cpu > 0) 1 else 0), eps });
                 try self.launchGemvQ8(bw.moe_ffn.up_proj, self.d_x_q8, self.d_x_sc, self.d_routed_out, dim, 768, 0);
                 try cuda.launch(self.k.wide_write, .{
                     .grid = .{ .x = 12 },
@@ -925,7 +1030,7 @@ pub const NemoChonkEngine = struct {
             .stream = self.stream,
         }, .{ self.d_am_val, self.d_am_idx, self.d_best_id, self.d_best_val });
 
-        try self.stream.synchronize();
+        try self.syncStream();
 
         var best_id: [1]u32 = undefined;
         var best_val: [1]f32 = undefined;
@@ -939,18 +1044,23 @@ pub const NemoChonkEngine = struct {
             if (cap.logits) |dst| try cuda.memory.copyDtoH(std.mem.sliceAsBytes(dst), self.d_logits);
         }
 
-        // 4. Online hot-expert promotion into VRAM slabs (bounded per token)
+        // 4. Online hot-expert promotion into VRAM slabs (zero-stall async polls only; sync fallback)
         if (self.cfg.enable_promotion and self.num_slabs > 0) {
-            const limit: usize = if (self.cfg.max_promote_per_token == 0)
-                promote_len
-            else
-                @min(promote_len, self.cfg.max_promote_per_token);
-            for (promote_queue[0..limit]) |item| {
-                if (try self.promoteExpert(item.slot, item.eid)) {
-                    stats.promoted += 1;
+            if (self.cfg.async_promotion) {
+                stats.promoted += try self.cache.pollAsync();
+            } else {
+                const limit: usize = if (self.cfg.max_promote_per_token == 0)
+                    promote_len
+                else
+                    @min(promote_len, self.cfg.max_promote_per_token);
+                for (promote_queue[0..limit]) |item| {
+                    if (try self.promoteExpert(item.slot, item.eid)) {
+                        stats.promoted += 1;
+                    }
                 }
             }
         }
+        self.syncSlabTelemetry();
 
         return stats;
     }

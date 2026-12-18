@@ -57,6 +57,7 @@ pub const ChatRequest = struct {
     temperature: ?f32 = null,
     top_p: ?f32 = null,
     top_k: ?u32 = null,
+    min_p: ?f32 = null,
     stream: ?bool = null,
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
@@ -96,6 +97,7 @@ pub const CompletionRequest = struct {
     temperature: ?f32 = null,
     top_p: ?f32 = null,
     top_k: ?u32 = null,
+    min_p: ?f32 = null,
     stream: ?bool = null,
     seed: ?u64 = null,
     stop: ?std.json.Value = null,
@@ -691,13 +693,15 @@ pub fn formatChatResponseForModel(
     try appendUsageJson(gpa, out, stats);
     try out.print(
         gpa,
-        ",\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
+        ",\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"prefill_tok_s\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"decode_tok_s\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n",
         .{
             stats.ttft_ms,
+            stats.prompt_per_second,
             stats.prompt_per_second,
             stats.cached_tokens,
             stats.ttft_ms,
             stats.decode_ms,
+            stats.tok_per_sec,
             stats.tok_per_sec,
             stats.mtp_accepted,
             stats.mtp_drafted,

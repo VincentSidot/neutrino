@@ -521,6 +521,7 @@ export fn mxfp4HotW2AccumKernel(
     h1_sc: [*]const f32, // [n_hot * 128]
     routed_acc: [*]f32, // [768]
     n_hot: u32,
+    accum_mode: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tid = @workItemId(0);
@@ -558,7 +559,13 @@ export fn mxfp4HotW2AccumKernel(
         if (lane == 0) total_out = @mulAdd(f32, dot, hot_weights[hi], total_out);
     }
 
-    if (lane == 0) routed_acc[row] = total_out;
+    if (lane == 0) {
+        if (accum_mode != 0) {
+            routed_acc[row] += total_out;
+        } else {
+            routed_acc[row] = total_out;
+        }
+    }
 }
 
 // ---- 8. Routed Epilogue (GPU + CPU Partial Sum + Latent RMSNorm + Q8) -------
@@ -629,6 +636,7 @@ export fn routedEpilogueNormQ8Kernel(
 
 var smem_am_val: [8]f32 addrspace(.shared) = undefined;
 var smem_am_idx: [8]u32 addrspace(.shared) = undefined;
+var smem_am_val2: [8]f32 addrspace(.shared) = undefined;
 
 /// Stage 1: reduces `logits [n_vocab]` into `256` `(val, idx)` partial winners.
 /// Grid: `(256, 1, 1)`, Block: `(256, 1, 1)`.
@@ -1484,6 +1492,7 @@ export fn mxfp4HotW2AccumBatchKernel(
     routed_acc: [*]f32, // [W * 768]
     n_uniq: u32,
     n_tok: u32,
+    accum_mode: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tid = @workItemId(0);
@@ -1569,10 +1578,17 @@ export fn mxfp4HotW2AccumBatchKernel(
     }
 
     if (lane == 0) {
-        routed_acc[row] = tot0;
-        if (n_tok > 1) routed_acc[768 + row] = tot1;
-        if (n_tok > 2) routed_acc[2 * 768 + row] = tot2;
-        if (n_tok > 3) routed_acc[3 * 768 + row] = tot3;
+        if (accum_mode != 0) {
+            routed_acc[row] += tot0;
+            if (n_tok > 1) routed_acc[768 + row] += tot1;
+            if (n_tok > 2) routed_acc[2 * 768 + row] += tot2;
+            if (n_tok > 3) routed_acc[3 * 768 + row] += tot3;
+        } else {
+            routed_acc[row] = tot0;
+            if (n_tok > 1) routed_acc[768 + row] = tot1;
+            if (n_tok > 2) routed_acc[2 * 768 + row] = tot2;
+            if (n_tok > 3) routed_acc[3 * 768 + row] = tot3;
+        }
     }
 }
 
@@ -1641,12 +1657,13 @@ export fn routedEpilogueBatchKernel(
     }
 }
 
-/// Batched Stage 1 argmax over `W` rows of `logits [W, n_vocab]`.
+/// Batched Stage 1 exact top-2 argmax over `W` rows of `logits [W, n_vocab]`.
 /// Grid: `(256, W, 1)`, Block: `(256, 1, 1)`.
 export fn argmaxStage1BatchKernel(
     logits: [*]const f32,
     part_val: [*]f32, // [W * 256]
     part_idx: [*]u32, // [W * 256]
+    part_val2: [*]f32, // [W * 256]
     n_vocab: u32,
 ) callconv(.kernel) void {
     const tid = @workItemId(0);
@@ -1658,83 +1675,118 @@ export fn argmaxStage1BatchKernel(
 
     var best_v: f32 = -1e30;
     var best_i: u32 = 0;
+    var second_v: f32 = -1e30;
     var i = gid * 256 + tid;
     while (i < n_vocab) : (i += 256 * 256) {
         const v = lg[i];
         if (v > best_v) {
+            second_v = best_v;
             best_v = v;
             best_i = i;
+        } else if (v > second_v) {
+            second_v = v;
         }
     }
     comptime var step: u32 = 16;
     inline while (step >= 1) : (step /= 2) {
         const ov = prim.shflBflyF32(best_v, step);
         const oi: u32 = @bitCast(prim.shflBflyI32(@bitCast(best_i), step));
+        const os = prim.shflBflyF32(second_v, step);
         if (ov > best_v or (ov == best_v and oi < best_i)) {
+            second_v = @max(best_v, os);
             best_v = ov;
             best_i = oi;
+        } else if (oi != best_i) {
+            second_v = @max(second_v, ov);
         }
     }
     if (lane == 0) {
         smem_am_val[warp] = best_v;
         smem_am_idx[warp] = best_i;
+        smem_am_val2[warp] = second_v;
     }
     prim.barSync();
     if (tid == 0) {
         var gv = smem_am_val[0];
         var gi = smem_am_idx[0];
+        var gv2 = smem_am_val2[0];
         var w: u32 = 1;
         while (w < 8) : (w += 1) {
-            if (smem_am_val[w] > gv or (smem_am_val[w] == gv and smem_am_idx[w] < gi)) {
-                gv = smem_am_val[w];
-                gi = smem_am_idx[w];
+            const wv = smem_am_val[w];
+            const wi = smem_am_idx[w];
+            const ws = smem_am_val2[w];
+            if (wv > gv or (wv == gv and wi < gi)) {
+                gv2 = @max(gv, ws);
+                gv = wv;
+                gi = wi;
+            } else {
+                gv2 = @max(gv2, wv);
             }
         }
         part_val[@as(usize, tok) * 256 + gid] = gv;
         part_idx[@as(usize, tok) * 256 + gid] = gi;
+        part_val2[@as(usize, tok) * 256 + gid] = gv2;
     }
 }
 
-/// Batched Stage 2 argmax over `W` rows. Grid: `(W, 1, 1)`, Block: `(256, 1, 1)`.
+/// Batched Stage 2 exact top-2 argmax over `W` rows, outputting `out_margin = top1 - top2`.
+/// Grid: `(W, 1, 1)`, Block: `(256, 1, 1)`.
 export fn argmaxStage2BatchKernel(
     part_val: [*]const f32,
     part_idx: [*]const u32,
+    part_val2: [*]const f32,
     out_id: [*]u32, // [W]
     out_val: [*]f32, // [W]
+    out_margin: [*]f32, // [W]
 ) callconv(.kernel) void {
     const tok = @workGroupId(0);
     const tid = @workItemId(0);
     const lane = tid & 31;
     const warp = tid >> 5;
 
-    var best_v = part_val[@as(usize, tok) * 256 + tid];
-    var best_i = part_idx[@as(usize, tok) * 256 + tid];
+    const base = @as(usize, tok) * 256 + tid;
+    var best_v = part_val[base];
+    var best_i = part_idx[base];
+    var second_v = part_val2[base];
     comptime var step: u32 = 16;
     inline while (step >= 1) : (step /= 2) {
         const ov = prim.shflBflyF32(best_v, step);
         const oi: u32 = @bitCast(prim.shflBflyI32(@bitCast(best_i), step));
+        const os = prim.shflBflyF32(second_v, step);
         if (ov > best_v or (ov == best_v and oi < best_i)) {
+            second_v = @max(best_v, os);
             best_v = ov;
             best_i = oi;
+        } else if (oi != best_i) {
+            second_v = @max(second_v, ov);
         }
     }
     if (lane == 0) {
         smem_am_val[warp] = best_v;
         smem_am_idx[warp] = best_i;
+        smem_am_val2[warp] = second_v;
     }
     prim.barSync();
     if (tid == 0) {
         var gv = smem_am_val[0];
         var gi = smem_am_idx[0];
+        var gv2 = smem_am_val2[0];
         var w: u32 = 1;
         while (w < 8) : (w += 1) {
-            if (smem_am_val[w] > gv or (smem_am_val[w] == gv and smem_am_idx[w] < gi)) {
-                gv = smem_am_val[w];
-                gi = smem_am_idx[w];
+            const wv = smem_am_val[w];
+            const wi = smem_am_idx[w];
+            const ws = smem_am_val2[w];
+            if (wv > gv or (wv == gv and wi < gi)) {
+                gv2 = @max(gv, ws);
+                gv = wv;
+                gi = wi;
+            } else {
+                gv2 = @max(gv2, wv);
             }
         }
         out_id[tok] = gi;
         out_val[tok] = gv;
+        out_margin[tok] = gv - gv2;
     }
 }
 
@@ -3792,4 +3844,425 @@ export fn mxfp4HotW2ImmaKernel(
             hot_out[dst1 + c1] = acc[ni][3];
         }
     }
+}
+
+// ---- 13. SealKV Compact 4-bit MQA KV Cache (RHT256 + Q4_1 + Sink16) --------
+
+const mqa_q4_row_bytes: usize = 160; // 128 B nibbles + 8 x (f16 scale, f16 min), 32-byte aligned
+const mqa_q4_params_off: usize = 128;
+const sealkv_flash_splits: u32 = 16; // 16 splits x 16 heads = 256 warp CTAs across 82 SMs
+const sealkv_inv_sqrt_256: f32 = 1.0 / 16.0;
+
+/// Packed 256-bit deterministic `RHT256` diagonal signs (`D`), bit-exact with
+/// `src/blocks/qwen4/sealkv.zig` (`state = 0x5E41_4B56`). Bit `i` of `mask[lane]`
+/// is `1` iff `signs[lane * 8 + i] == -1.0`.
+const sealkv_sign_masks: [32]u8 = blk: {
+    var out: [32]u8 = @splat(0);
+    var state: u32 = 0x5E41_4B56;
+    for (0..256) |d| {
+        state = state *% 1664525 +% 1013904223;
+        if ((state >> 31) != 0) {
+            out[d >> 3] |= @as(u8, 1) << @as(u3, @intCast(d & 7));
+        }
+    }
+    break :blk out;
+};
+
+/// In-register 8-point unnormalized Walsh-Hadamard transform (3 stages).
+inline fn sealkvFwht8(v: *[8]f32) void {
+    inline for (0..4) |i| {
+        const a = v[2 * i];
+        const b = v[2 * i + 1];
+        v[2 * i] = a + b;
+        v[2 * i + 1] = a - b;
+    }
+    inline for (0..2) |grp| {
+        const base = grp * 4;
+        inline for (0..2) |j| {
+            const a = v[base + j];
+            const b = v[base + j + 2];
+            v[base + j] = a + b;
+            v[base + j + 2] = a - b;
+        }
+    }
+    inline for (0..4) |j| {
+        const a = v[j];
+        const b = v[j + 4];
+        v[j] = a + b;
+        v[j + 4] = a - b;
+    }
+}
+
+/// Warp-level 256-point unnormalized FWHT (`32` lanes × `8` contiguous elems/lane,
+/// zero SMEM and zero `barSync`).
+inline fn sealkvFwht256Warp(v: *[8]f32, lane: u32) void {
+    sealkvFwht8(v);
+    comptime var mask: u32 = 1;
+    inline while (mask < 32) : (mask *= 2) {
+        const s: f32 = if ((lane & mask) != 0) -1.0 else 1.0;
+        inline for (0..8) |i| {
+            const peer = prim.shflBflyF32(v[i], mask);
+            v[i] = @mulAdd(f32, s, v[i], peer);
+        }
+    }
+}
+
+/// Forward `RHT256` (`H_256 D / 16`) across a 32-lane warp (8 contiguous dims/lane).
+inline fn sealkvRht256Warp(v: *[8]f32, lane: u32) void {
+    const sm: u32 = sealkv_sign_masks[lane];
+    inline for (0..8) |i| {
+        const flip: u32 = ((sm >> @as(u5, @intCast(i))) & 1) << 31;
+        v[i] = @bitCast(@as(u32, @bitCast(v[i])) ^ flip);
+    }
+    sealkvFwht256Warp(v, lane);
+    inline for (0..8) |i| v[i] *= sealkv_inv_sqrt_256;
+}
+
+/// Inverse `RHT256` (`D H_256 / 16`) across a 32-lane warp (8 contiguous dims/lane).
+inline fn sealkvInvRht256Warp(v: *[8]f32, lane: u32) void {
+    sealkvFwht256Warp(v, lane);
+    const sm: u32 = sealkv_sign_masks[lane];
+    inline for (0..8) |i| {
+        const scaled = v[i] * sealkv_inv_sqrt_256;
+        const flip: u32 = ((sm >> @as(u5, @intCast(i))) & 1) << 31;
+        v[i] = @bitCast(@as(u32, @bitCast(scaled)) ^ flip);
+    }
+}
+
+inline fn sealkvPackF16Pair(lo: f16, hi: f16) u32 {
+    const lo_b: u32 = @as(u16, @bitCast(lo));
+    const hi_b: u32 = @as(u16, @bitCast(hi));
+    return lo_b | (hi_b << 16);
+}
+
+inline fn sealkvQuantU4(val: f32, xmin: f32, inv_scale: f32) u32 {
+    const clamped = @max(0.0, @min(15.0, @round((val - xmin) * inv_scale)));
+    return @intFromFloat(clamped);
+}
+
+/// Rotates `W` new `(k, v)` vectors via `RHT256` and writes both:
+/// - Exact rotated `F32` into `sink_k`/`sink_v` whenever `pos < sink_tokens` (`Sink16`)
+/// - Compact asymmetric `Q4_1` (`160 B/vec`: `32 x u32` nibbles + `8 x (f16 scale, f16 min)`)
+///   into `k_cache`/`v_cache` at `pos0 .. pos0 + W - 1`.
+/// Grid: `(W, 2, 1)` (`y=0` K, `y=1` V), Block: `(32, 1, 1)` (`1` warp = `32 x 8` dims).
+export fn mqaWriteKvQ4BatchKernel(
+    k_in: [*]const f32, // [W * 256]
+    v_in: [*]const f32, // [W * 256]
+    k_cache: [*]u8, // [max_ctx * 160]
+    v_cache: [*]u8, // [max_ctx * 160]
+    sink_k: [*]f32, // [16 * 256] rotated F32
+    sink_v: [*]f32, // [16 * 256] rotated F32
+    pos0: u32,
+    sink_tokens: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const tok = @workGroupId(0);
+    const is_v = @workGroupId(1);
+    const lane = @workItemId(0); // 0..31
+    const cur_pos = pos0 + tok;
+
+    const src = (if (is_v == 0) k_in else v_in) + @as(usize, tok) * 256 + @as(usize, lane) * 8;
+    const v0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(src))).*;
+    const v1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(src + 4))).*;
+    var v: [8]f32 = .{ v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3] };
+
+    sealkvRht256Warp(&v, lane);
+
+    if (cur_pos < sink_tokens) {
+        const sink_dst = (if (is_v == 0) sink_k else sink_v) + @as(usize, cur_pos) * 256 + @as(usize, lane) * 8;
+        @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(sink_dst))).* = .{ v[0], v[1], v[2], v[3] };
+        @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(sink_dst + 4))).* = .{ v[4], v[5], v[6], v[7] };
+    }
+
+    // Asymmetric `q4_1` per 32-element sub-block (4 consecutive lanes × 8 elems/lane)
+    var lmin: f32 = v[0];
+    var lmax: f32 = v[0];
+    inline for (1..8) |i| {
+        lmin = @min(lmin, v[i]);
+        lmax = @max(lmax, v[i]);
+    }
+    var bmin = @min(lmin, prim.shflBflyF32(lmin, 1));
+    bmin = @min(bmin, prim.shflBflyF32(bmin, 2));
+    var bmax = @max(lmax, prim.shflBflyF32(lmax, 1));
+    bmax = @max(bmax, prim.shflBflyF32(bmax, 2));
+
+    const bmin_f16: f16 = @floatCast(bmin);
+    const bmin_q: f32 = @floatCast(bmin_f16);
+    const span = @max(bmax - bmin_q, 0.0);
+    const scale_f16: f16 = @floatCast(span * (1.0 / 15.0));
+    const scale_q: f32 = @floatCast(scale_f16);
+    const inv_s: f32 = if (scale_q > 0.0) 1.0 / scale_q else 0.0;
+
+    var word: u32 = 0;
+    inline for (0..8) |i| {
+        word |= sealkvQuantU4(v[i], bmin_q, inv_s) << @as(u5, @intCast(i * 4));
+    }
+
+    const dst_base = (if (is_v == 0) k_cache else v_cache) + @as(usize, cur_pos) * mqa_q4_row_bytes;
+    const words_ptr: [*]align(4) u32 = @ptrCast(@alignCast(dst_base));
+    words_ptr[lane] = word;
+    if ((lane & 3) == 0) {
+        const params_ptr: [*]align(4) u32 = @ptrCast(@alignCast(dst_base + mqa_q4_params_off));
+        params_ptr[lane >> 2] = sealkvPackF16Pair(scale_f16, bmin_f16);
+    }
+}
+
+/// Shared inner-loop step for SealKV (`RHT256 + Q4_1 + Sink16`) warp-per-head MQA attention.
+inline fn sealkvMqaStepWarp(
+    qv: *const [8]f32,
+    q_sum: f32,
+    t: u32,
+    lane: u32,
+    k_cache: [*]const u8,
+    v_cache: [*]const u8,
+    sink_k: [*]const f32,
+    sink_v: [*]const f32,
+    sink_tokens: u32,
+    m_max: *f32,
+    l_sum: *f32,
+    acc: *[8]f32,
+) void {
+    if (t < sink_tokens) {
+        const sk_ptr = sink_k + @as(usize, t) * 256 + @as(usize, lane) * 8;
+        const sv_ptr = sink_v + @as(usize, t) * 256 + @as(usize, lane) * 8;
+        const sk0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sk_ptr))).*;
+        const sk1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sk_ptr + 4))).*;
+        const sv0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sv_ptr))).*;
+        const sv1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sv_ptr + 4))).*;
+        var dot: f32 = 0.0;
+        inline for (0..4) |i| {
+            dot = @mulAdd(f32, qv[i], sk0[i], dot);
+            dot = @mulAdd(f32, qv[4 + i], sk1[i], dot);
+        }
+        const score = prim.warpSum(dot);
+        const new_max = @max(m_max.*, score);
+        const alpha = prim.fastExp(m_max.* - new_max);
+        const p = prim.fastExp(score - new_max);
+        inline for (0..4) |i| {
+            acc[i] = @mulAdd(f32, acc[i], alpha, p * sv0[i]);
+            acc[4 + i] = @mulAdd(f32, acc[4 + i], alpha, p * sv1[i]);
+        }
+        l_sum.* = @mulAdd(f32, l_sum.*, alpha, p);
+        m_max.* = new_max;
+    } else {
+        const row_off = @as(usize, t) * mqa_q4_row_bytes;
+        const kr = k_cache + row_off;
+        const vr = v_cache + row_off;
+        const k_words: [*]align(4) const u32 = @ptrCast(@alignCast(kr));
+        const k_params: [*]align(4) const u32 = @ptrCast(@alignCast(kr + mqa_q4_params_off));
+        const v_words: [*]align(4) const u32 = @ptrCast(@alignCast(vr));
+        const v_params: [*]align(4) const u32 = @ptrCast(@alignCast(vr + mqa_q4_params_off));
+
+        const kw = k_words[lane];
+        const kp = k_params[lane >> 2];
+        const k_scale = prim.f16ToF32(@truncate(kp));
+        const k_min = prim.f16ToF32(@truncate(kp >> 16));
+
+        var q_dot: f32 = 0.0;
+        inline for (0..8) |i| {
+            const nib: f32 = @floatFromInt((kw >> @as(u5, @intCast(i * 4))) & 0xF);
+            q_dot = @mulAdd(f32, qv[i], nib, q_dot);
+        }
+        const score = prim.warpSum(@mulAdd(f32, q_dot, k_scale, q_sum * k_min));
+
+        const vw = v_words[lane];
+        const vp = v_params[lane >> 2];
+        const v_scale = prim.f16ToF32(@truncate(vp));
+        const v_min = prim.f16ToF32(@truncate(vp >> 16));
+
+        const new_max = @max(m_max.*, score);
+        const alpha = prim.fastExp(m_max.* - new_max);
+        const p = prim.fastExp(score - new_max);
+        const ps = p * v_scale;
+        const pm = p * v_min;
+        inline for (0..8) |i| {
+            const nib: f32 = @floatFromInt((vw >> @as(u5, @intCast(i * 4))) & 0xF);
+            acc[i] = @mulAdd(f32, ps, nib, @mulAdd(f32, acc[i], alpha, pm));
+        }
+        l_sum.* = @mulAdd(f32, l_sum.*, alpha, p);
+        m_max.* = new_max;
+    }
+}
+
+/// Single-stage causal NoPE MQA attention reading SealKV (`RHT256 + Q4_1 + Sink16`)
+/// KV cache (`160 B/vec`, fits `1M` ctx across all `9` layers in `2.81 GiB` VRAM!).
+/// Zero `barSync`, zero SMEM: 1 warp per `(head, tok)` rotates `Q` once on entry and
+/// unrotates `O` once on exit.
+/// Grid: `(16, W, 1)`, Block: `(32, 1, 1)`.
+export fn mqaAttnQ4BatchKernel(
+    q_in: [*]const f32, // [W * 16 * 256]
+    k_cache: [*]const u8, // [max_ctx * 160]
+    v_cache: [*]const u8, // [max_ctx * 160]
+    sink_k: [*]const f32, // [16 * 256] rotated F32
+    sink_v: [*]const f32, // [16 * 256] rotated F32
+    sel_pos: [*]const u32, // [W * 2048]
+    out: [*]f32, // [W * 16 * 256]
+    pos0: u32,
+    use_sparse: u32,
+    sink_tokens: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const h = @workGroupId(0);
+    const tok = @workGroupId(1);
+    const lane = @workItemId(0); // 0..31
+    const cur_pos = pos0 + tok;
+    const n_vis = cur_pos + 1;
+    const is_sparse = (use_sparse != 0) and (n_vis > dsa_topk);
+    const total_steps: u32 = if (is_sparse) dsa_topk else n_vis;
+    const sel_row = sel_pos + @as(usize, tok) * dsa_topk;
+
+    const q_ptr = q_in + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + @as(usize, lane) * 8;
+    const q0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+    const q1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr + 4))).*;
+    var qv: [8]f32 = .{
+        q0[0] * 0.0625, q0[1] * 0.0625, q0[2] * 0.0625, q0[3] * 0.0625,
+        q1[0] * 0.0625, q1[1] * 0.0625, q1[2] * 0.0625, q1[3] * 0.0625,
+    };
+    sealkvRht256Warp(&qv, lane);
+    var q_sum: f32 = 0.0;
+    inline for (0..8) |i| q_sum += qv[i];
+
+    var m_max: f32 = -1e30;
+    var l_sum: f32 = 0.0;
+    var acc: [8]f32 = @splat(0.0);
+
+    var step: u32 = 0;
+    while (step < total_steps) : (step += 1) {
+        const t = if (is_sparse) sel_row[step] else step;
+        sealkvMqaStepWarp(&qv, q_sum, t, lane, k_cache, v_cache, sink_k, sink_v, sink_tokens, &m_max, &l_sum, &acc);
+    }
+
+    const inv_l = if (l_sum > 0.0) 1.0 / l_sum else 0.0;
+    inline for (0..8) |i| acc[i] *= inv_l;
+    sealkvInvRht256Warp(&acc, lane);
+
+    const out_ptr = out + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + @as(usize, lane) * 8;
+    var o0: [4]f32 = undefined;
+    var o1: [4]f32 = undefined;
+    inline for (0..4) |i| {
+        o0[i] = prim.bf16ToF32(prim.f32ToBf16(acc[i]));
+        o1[i] = prim.bf16ToF32(prim.f32ToBf16(acc[4 + i]));
+    }
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr))).* = o0;
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr + 4))).* = o1;
+}
+
+/// Split-K FlashDecoding Stage 1 for SealKV (`RHT256 + Q4_1 + Sink16`) NoPE MQA
+/// (`16` splits × `16` heads = `256 * W` warp CTAs, zero `barSync`, zero SMEM).
+/// Accumulates `part_o` in the rotated `RHT256` domain so `mqaAttnQ4ReduceKernel`
+/// applies `invRht256` ONCE per head after combining splits.
+/// Grid: `(16, 16, W)`, Block: `(32, 1, 1)`.
+export fn mqaAttnQ4SplitKernel(
+    q_in: [*]const f32, // [W * 16 * 256]
+    k_cache: [*]const u8, // [max_ctx * 160]
+    v_cache: [*]const u8, // [max_ctx * 160]
+    sink_k: [*]const f32, // [16 * 256] rotated F32
+    sink_v: [*]const f32, // [16 * 256] rotated F32
+    sel_pos: [*]const u32, // [W * 2048]
+    part_o: [*]f32, // [W * 16 * 16 * 256] (rotated domain)
+    part_m: [*]f32, // [W * 16 * 16]
+    part_l: [*]f32, // [W * 16 * 16]
+    pos0: u32,
+    use_sparse: u32,
+    sink_tokens: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const h = @workGroupId(0);
+    const split = @workGroupId(1);
+    const tok = @workGroupId(2);
+    const lane = @workItemId(0); // 0..31
+    const cur_pos = pos0 + tok;
+    const n_vis = cur_pos + 1;
+    const is_sparse = (use_sparse != 0) and (n_vis > dsa_topk);
+    const total_steps: u32 = if (is_sparse) dsa_topk else n_vis;
+    const chunk: u32 = (total_steps + sealkv_flash_splits - 1) / sealkv_flash_splits;
+    const s_start: u32 = split * chunk;
+    const s_end: u32 = @min(s_start + chunk, total_steps);
+    const sel_row = sel_pos + @as(usize, tok) * dsa_topk;
+
+    const q_ptr = q_in + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + @as(usize, lane) * 8;
+    const q0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+    const q1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr + 4))).*;
+    var qv: [8]f32 = .{
+        q0[0] * 0.0625, q0[1] * 0.0625, q0[2] * 0.0625, q0[3] * 0.0625,
+        q1[0] * 0.0625, q1[1] * 0.0625, q1[2] * 0.0625, q1[3] * 0.0625,
+    };
+    sealkvRht256Warp(&qv, lane);
+    var q_sum: f32 = 0.0;
+    inline for (0..8) |i| q_sum += qv[i];
+
+    var m_max: f32 = -1e30;
+    var l_sum: f32 = 0.0;
+    var acc: [8]f32 = @splat(0.0);
+
+    var step: u32 = s_start;
+    while (step < s_end) : (step += 1) {
+        const t = if (is_sparse) sel_row[step] else step;
+        sealkvMqaStepWarp(&qv, q_sum, t, lane, k_cache, v_cache, sink_k, sink_v, sink_tokens, &m_max, &l_sum, &acc);
+    }
+
+    const slot = (@as(usize, tok) * 16 + @as(usize, h)) * sealkv_flash_splits + @as(usize, split);
+    const dst = part_o + slot * 256 + @as(usize, lane) * 8;
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(dst))).* = .{ acc[0], acc[1], acc[2], acc[3] };
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(dst + 4))).* = .{ acc[4], acc[5], acc[6], acc[7] };
+    if (lane == 0) {
+        part_m[slot] = m_max;
+        part_l[slot] = l_sum;
+    }
+}
+
+/// Split-K FlashDecoding Stage 2 for SealKV: exact log-sum-exp combine across `16`
+/// splits followed by a single in-register `invRht256Warp` unrotation per head.
+/// Grid: `(16, W, 1)`, Block: `(32, 1, 1)`.
+export fn mqaAttnQ4ReduceKernel(
+    part_o: [*]const f32, // [W * 16 * 16 * 256] (rotated domain)
+    part_m: [*]const f32, // [W * 16 * 16]
+    part_l: [*]const f32, // [W * 16 * 16]
+    out: [*]f32, // [W * 16 * 256]
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const h = @workGroupId(0);
+    const tok = @workGroupId(1);
+    const lane = @workItemId(0); // 0..31
+    const base_slot = (@as(usize, tok) * 16 + @as(usize, h)) * sealkv_flash_splits;
+
+    var g_max: f32 = -1e30;
+    inline for (0..sealkv_flash_splits) |s| {
+        const l = part_l[base_slot + s];
+        if (l > 0.0) {
+            const m = part_m[base_slot + s];
+            if (m > g_max) g_max = m;
+        }
+    }
+
+    var total_l: f32 = 0.0;
+    var total_o: [8]f32 = @splat(0.0);
+    inline for (0..sealkv_flash_splits) |s| {
+        const l = part_l[base_slot + s];
+        if (l > 0.0) {
+            const w = prim.fastExp(part_m[base_slot + s] - g_max);
+            total_l = @mulAdd(f32, w, l, total_l);
+            const src = part_o + (base_slot + s) * 256 + @as(usize, lane) * 8;
+            const p0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(src))).*;
+            const p1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(src + 4))).*;
+            inline for (0..4) |i| {
+                total_o[i] = @mulAdd(f32, w, p0[i], total_o[i]);
+                total_o[4 + i] = @mulAdd(f32, w, p1[i], total_o[4 + i]);
+            }
+        }
+    }
+
+    const inv_l = if (total_l > 0.0) 1.0 / total_l else 0.0;
+    inline for (0..8) |i| total_o[i] *= inv_l;
+    sealkvInvRht256Warp(&total_o, lane);
+
+    const out_ptr = out + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + @as(usize, lane) * 8;
+    var o0: [4]f32 = undefined;
+    var o1: [4]f32 = undefined;
+    inline for (0..4) |i| {
+        o0[i] = prim.bf16ToF32(prim.f32ToBf16(total_o[i]));
+        o1[i] = prim.bf16ToF32(prim.f32ToBf16(total_o[4 + i]));
+    }
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr))).* = o0;
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr + 4))).* = o1;
 }

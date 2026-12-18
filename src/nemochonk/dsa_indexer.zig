@@ -36,10 +36,33 @@ pub const mtp_slot: usize = 8;
 pub const max_batch: usize = 4;
 /// Model hidden dimension (`dim`).
 pub const dim: u32 = 3072;
+/// MQA KV cache storage format (`F16`, compact `Q8_0`, or `SealKV RHT256 + Q4_1 + Sink16`).
+pub const KvMode = enum {
+    f16,
+    q8_0,
+    sealkv_q4_1,
+};
+
 /// Byte stride per token of one compact `Q8_0` MQA K or V vector (`256 x i8 + 8 x f16`, 16-byte aligned).
 pub const kv_q8_row_bytes: usize = 272;
 /// Byte stride per token of one `F16` MQA K or V vector (`256 x f16`).
 pub const kv_f16_row_bytes: usize = 512;
+/// Byte stride per token of one SealKV `Q4_1` MQA K or V vector (`128 B` nibbles + `8 x (f16 scale, f16 min)`, 32-byte aligned).
+pub const kv_sealkv_q4_row_bytes: usize = 160;
+/// MQA head dimension (`head_dim = 256`, NoPE) handled by SealKV `RHT256` and `Q4_1`.
+pub const sealkv_head_dim: u32 = 256;
+/// Number of initial attention-sink tokens kept in exact rotated `F32` VRAM (`288 KiB` total across 9 layers).
+pub const sealkv_sink_tokens: u32 = 16;
+/// Elements per asymmetric `Q4_1` sub-block (`32`).
+pub const sealkv_sub_elems: u32 = 32;
+/// Sub-blocks per 256-dim MQA vector (`8`).
+pub const sealkv_subs_per_head: u32 = sealkv_head_dim / sealkv_sub_elems;
+/// Byte offset of the 8 `(f16 scale, f16 min)` pairs inside a 160-byte `Q4_1` vector.
+pub const sealkv_params_offset: usize = sealkv_head_dim / 2;
+/// Byte size of one layer's rotated `F32` Sink16 buffer (`16 * 256 * 4 = 16384 B`).
+pub const sealkv_sink_layer_bytes: usize = sealkv_sink_tokens * sealkv_head_dim * @sizeOf(f32);
+/// Number of Split-K FlashDecoding splits for SealKV `Q4_1` (`16` splits × `16` heads = `256` warp CTAs).
+pub const sealkv_flash_splits: u32 = 16;
 /// Maximum threshold-bucket candidates buffered between Filter and Finalize stages.
 pub const max_eq_cands: u32 = 16384;
 /// Default context length threshold above which `kv_q8` is enabled automatically.
@@ -48,6 +71,24 @@ pub const auto_kv_q8_threshold: u32 = 65_536;
 pub const flash_splits: u32 = 8;
 /// Context position threshold above which Split-K FlashDecoding activates (`128` CTAs on 82 SMs).
 pub const flash_split_threshold: u32 = 512;
+
+/// Returns the per-token byte stride for one K or V vector under `mode`.
+pub fn kvRowBytes(mode: KvMode) usize {
+    return switch (mode) {
+        .f16 => kv_f16_row_bytes,
+        .q8_0 => kv_q8_row_bytes,
+        .sealkv_q4_1 => kv_sealkv_q4_row_bytes,
+    };
+}
+
+/// Returns a short display label for `mode`.
+pub fn kvModeName(mode: KvMode) []const u8 {
+    return switch (mode) {
+        .f16 => "F16",
+        .q8_0 => "Q8_0",
+        .sealkv_q4_1 => "SealKV-Q4_1",
+    };
+}
 
 /// Device pointers for one layer's ML5 DSA Lightning Indexer weights.
 pub const IndexerWeights = struct {
@@ -72,8 +113,12 @@ pub const DsaKernels = struct {
     mqa_attn_q8_split: cuda.Function,
     mqa_attn_f16_split: cuda.Function,
     mqa_attn_reduce: cuda.Function,
+    mqa_write_kv_q4_batch: cuda.Function,
+    mqa_attn_q4_batch: cuda.Function,
+    mqa_attn_q4_split: cuda.Function,
+    mqa_attn_q4_reduce: cuda.Function,
 
-    /// Resolves all DSA and compact `Q8_0` KV kernel handles from the compiled module.
+    /// Resolves all DSA, compact `Q8_0`, and SealKV `Q4_1` kernel handles from the compiled module.
     pub fn load(module: *cuda.Module) cuda.Error!DsaKernels {
         return .{
             .layer_norm_q8_batch = try module.function("dsaLayerNormQ8BatchKernel"),
@@ -87,6 +132,10 @@ pub const DsaKernels = struct {
             .mqa_attn_q8_split = try module.function("mqaAttnQ8SplitKernel"),
             .mqa_attn_f16_split = try module.function("mqaAttnF16SplitKernel"),
             .mqa_attn_reduce = try module.function("mqaAttnReduceKernel"),
+            .mqa_write_kv_q4_batch = try module.function("mqaWriteKvQ4BatchKernel"),
+            .mqa_attn_q4_batch = try module.function("mqaAttnQ4BatchKernel"),
+            .mqa_attn_q4_split = try module.function("mqaAttnQ4SplitKernel"),
+            .mqa_attn_q4_reduce = try module.function("mqaAttnQ4ReduceKernel"),
         };
     }
 };
@@ -113,17 +162,24 @@ pub fn totalStateBytes(max_ctx: u32) usize {
     scratch += align256(max_batch * 2048 * 4); // d_hist
     scratch += align256(max_batch * 16 * 4); // d_meta
     scratch += align256(max_batch * (topk + max_eq_cands) * 2 * 4); // d_cands
-    scratch += align256(max_batch * 16 * flash_splits * 256 * 4); // d_mqa_part_o (512 KiB)
-    scratch += align256(max_batch * 16 * flash_splits * 4); // d_mqa_part_m
-    scratch += align256(max_batch * 16 * flash_splits * 4); // d_mqa_part_l
+    scratch += align256(max_batch * 16 * sealkv_flash_splits * 256 * 4); // d_mqa_part_o (1 MiB)
+    scratch += align256(max_batch * 16 * sealkv_flash_splits * 4); // d_mqa_part_m
+    scratch += align256(max_batch * 16 * sealkv_flash_splits * 4); // d_mqa_part_l
+    scratch += align256(num_indexers * sealkv_sink_layer_bytes); // d_sink_k (144 KiB)
+    scratch += align256(num_indexers * sealkv_sink_layer_bytes); // d_sink_v (144 KiB)
     return k_q8_bytes + k_sc_bytes + scratch;
 }
 
 /// Computes the total VRAM footprint (`bytes`) of all 9 MQA layers' KV caches
 /// (`8` backbone + `1` MTP) for `max_ctx` tokens in either `Q8_0` or `F16` mode.
 pub fn totalKvCacheBytes(max_ctx: u32, use_kv_q8: bool) usize {
-    const row_b: usize = if (use_kv_q8) kv_q8_row_bytes else kv_f16_row_bytes;
-    return num_indexers * 2 * @as(usize, max_ctx) * row_b;
+    return totalKvCacheBytesForMode(max_ctx, if (use_kv_q8) .q8_0 else .f16);
+}
+
+/// Computes the total VRAM footprint (`bytes`) of all 9 MQA layers' KV caches
+/// (`8` backbone + `1` MTP) for `max_ctx` tokens under `mode`.
+pub fn totalKvCacheBytesForMode(max_ctx: u32, mode: KvMode) usize {
+    return num_indexers * 2 * @as(usize, max_ctx) * kvRowBytes(mode);
 }
 
 /// Holds the 9-layer per-vector `int8` indexer K cache (`132 B/tok/layer`) and
@@ -146,9 +202,13 @@ pub const DsaState = struct {
     d_hist: DevicePtr, // [4 * 2048] u32
     d_meta: DevicePtr, // [4 * 16] u32
     d_cands: DevicePtr, // [4 * (2048 + 16384) * 2] u32
-    d_mqa_part_o: DevicePtr, // [4 * 16 * 8 * 256] f32
-    d_mqa_part_m: DevicePtr, // [4 * 16 * 8] f32
-    d_mqa_part_l: DevicePtr, // [4 * 16 * 8] f32
+    d_mqa_part_o: DevicePtr, // [4 * 16 * 16 * 256] f32
+    d_mqa_part_m: DevicePtr, // [4 * 16 * 16] f32
+    d_mqa_part_l: DevicePtr, // [4 * 16 * 16] f32
+    d_sink_k: DevicePtr, // [9 * 16 * 256] rotated f32 (144 KiB)
+    d_sink_v: DevicePtr, // [9 * 16 * 256] rotated f32 (144 KiB)
+    /// Number of initial sink tokens kept in rotated `F32` under SealKV (`16` default; `0` for pure-Q4 diagnostics).
+    sealkv_sink_limit: u32 = sealkv_sink_tokens,
 
     /// Allocates the 9-layer indexer K cache and contiguous DSA scratch workspace.
     pub fn init(max_ctx: u32) cuda.Error!DsaState {
@@ -180,9 +240,11 @@ pub const DsaState = struct {
         const o_hist = alloc_off(&off, max_batch * 2048 * 4);
         const o_meta = alloc_off(&off, max_batch * 16 * 4);
         const o_cands = alloc_off(&off, max_batch * (topk + max_eq_cands) * 2 * 4);
-        const o_part_o = alloc_off(&off, max_batch * 16 * flash_splits * 256 * 4);
-        const o_part_m = alloc_off(&off, max_batch * 16 * flash_splits * 4);
-        const o_part_l = alloc_off(&off, max_batch * 16 * flash_splits * 4);
+        const o_part_o = alloc_off(&off, max_batch * 16 * sealkv_flash_splits * 256 * 4);
+        const o_part_m = alloc_off(&off, max_batch * 16 * sealkv_flash_splits * 4);
+        const o_part_l = alloc_off(&off, max_batch * 16 * sealkv_flash_splits * 4);
+        const o_sink_k = alloc_off(&off, num_indexers * sealkv_sink_layer_bytes);
+        const o_sink_v = alloc_off(&off, num_indexers * sealkv_sink_layer_bytes);
 
         const scratch_buf = try cuda.memory.alloc(off);
         errdefer cuda.memory.free(scratch_buf) catch |err| log.warn("dsa scratch free failed: {t}", .{err});
@@ -207,6 +269,8 @@ pub const DsaState = struct {
             .d_mqa_part_o = scratch_buf + o_part_o,
             .d_mqa_part_m = scratch_buf + o_part_m,
             .d_mqa_part_l = scratch_buf + o_part_l,
+            .d_sink_k = scratch_buf + o_sink_k,
+            .d_sink_v = scratch_buf + o_sink_v,
         };
         try st.reset();
         return st;
@@ -224,6 +288,21 @@ pub const DsaState = struct {
     pub fn reset(self: *DsaState) cuda.Error!void {
         try cuda.memory.memsetD8(self.d_hist, 0, max_batch * 2048 * 4);
         try cuda.memory.memsetD8(self.d_meta, 0, max_batch * 16 * 4);
+    }
+
+    /// Device pointer to `idx_slot`'s rotated `F16` Sink16 K buffer (`[16 * 256] u16`).
+    pub fn layerSinkK(self: *const DsaState, idx_slot: usize) DevicePtr {
+        return self.d_sink_k + idx_slot * sealkv_sink_layer_bytes;
+    }
+
+    /// Device pointer to `idx_slot`'s rotated `F16` Sink16 V buffer (`[16 * 256] u16`).
+    pub fn layerSinkV(self: *const DsaState, idx_slot: usize) DevicePtr {
+        return self.d_sink_v + idx_slot * sealkv_sink_layer_bytes;
+    }
+
+    fn inferLayerSlot(eng: anytype, kc_ptr: DevicePtr) usize {
+        if (kc_ptr == eng.mtp_k_cache) return mtp_slot;
+        return (kc_ptr - eng.mqa_k_cache) / eng.mqa_kv_layer_stride;
     }
 
     /// Device pointer to `idx_slot`'s `int8` indexer K cache (`[max_ctx * 128] u8`).
@@ -315,8 +394,55 @@ pub const DsaState = struct {
         return true;
     }
 
-    /// Dispatches KV cache write + dense/sparse NoPE MQA attention in either
-    /// compact `Q8_0` (`272 B/vec`) or `F16` (`512 B/vec`) KV format.
+    /// Writes `n_tok` new `(k, v)` vectors at `pos0 .. pos0 + n_tok - 1` into the
+    /// active MQA KV cache format (`F16`, `Q8_0`, or `SealKV RHT256 + Q4_1 + Sink16`).
+    pub fn writeMqaKv(
+        self: *const DsaState,
+        eng: anytype,
+        d_k_raw: DevicePtr,
+        d_v_raw: DevicePtr,
+        kc_ptr: DevicePtr,
+        vc_ptr: DevicePtr,
+        pos0: u32,
+        n_tok: u32,
+    ) cuda.Error!void {
+        switch (eng.kv_mode) {
+            .sealkv_q4_1 => {
+                const layer_slot = inferLayerSlot(eng, kc_ptr);
+                try cuda.launch(eng.dsa_k.mqa_write_kv_q4_batch, .{
+                    .grid = .{ .x = n_tok, .y = 2 },
+                    .block = .{ .x = 32 },
+                    .stream = eng.stream,
+                }, .{
+                    d_k_raw,
+                    d_v_raw,
+                    kc_ptr,
+                    vc_ptr,
+                    self.layerSinkK(layer_slot),
+                    self.layerSinkV(layer_slot),
+                    pos0,
+                    self.sealkv_sink_limit,
+                });
+            },
+            .q8_0 => {
+                try cuda.launch(eng.dsa_k.mqa_write_kv_q8_batch, .{
+                    .grid = .{ .x = n_tok, .y = 2 },
+                    .block = .{ .x = 256 },
+                    .stream = eng.stream,
+                }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
+            },
+            .f16 => {
+                try cuda.launch(eng.k.mqa_write_kv_batch, .{
+                    .grid = .{ .x = n_tok },
+                    .block = .{ .x = 256 },
+                    .stream = eng.stream,
+                }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
+            },
+        }
+    }
+
+    /// Dispatches KV cache write + dense/sparse NoPE MQA attention in `F16` (`512 B/vec`),
+    /// compact `Q8_0` (`272 B/vec`), or `SealKV RHT256 + Q4_1 + Sink16` (`160 B/vec`).
     pub fn runMqaAttention(
         self: *const DsaState,
         eng: anytype,
@@ -333,64 +459,97 @@ pub const DsaState = struct {
         const sparse_flag: u32 = if (use_sparse) 1 else 0;
         // Use Split-K FlashDecoding (`128 * W` CTAs) whenever `pos0 >= 512` (deterministic across W=1..4!).
         const use_split: bool = (pos0 >= flash_split_threshold);
-        if (eng.use_kv_q8) {
-            try cuda.launch(eng.dsa_k.mqa_write_kv_q8_batch, .{
-                .grid = .{ .x = n_tok, .y = 2 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
-            if (use_split) {
-                try cuda.launch(eng.dsa_k.mqa_attn_q8_split, .{
-                    .grid = .{ .x = 16, .y = flash_splits, .z = n_tok },
+        switch (eng.kv_mode) {
+            .sealkv_q4_1 => {
+                const layer_slot = inferLayerSlot(eng, kc_ptr);
+                const sink_k = self.layerSinkK(layer_slot);
+                const sink_v = self.layerSinkV(layer_slot);
+                try cuda.launch(eng.dsa_k.mqa_write_kv_q4_batch, .{
+                    .grid = .{ .x = n_tok, .y = 2 },
+                    .block = .{ .x = 32 },
+                    .stream = eng.stream,
+                }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, sink_k, sink_v, pos0, self.sealkv_sink_limit });
+                if (use_split) {
+                    try cuda.launch(eng.dsa_k.mqa_attn_q4_split, .{
+                        .grid = .{ .x = 16, .y = sealkv_flash_splits, .z = n_tok },
+                        .block = .{ .x = 32 },
+                        .stream = eng.stream,
+                    }, .{ d_q_raw, kc_ptr, vc_ptr, sink_k, sink_v, self.d_sel_pos, self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, pos0, sparse_flag, self.sealkv_sink_limit });
+                    try cuda.launch(eng.dsa_k.mqa_attn_q4_reduce, .{
+                        .grid = .{ .x = 16, .y = n_tok },
+                        .block = .{ .x = 32 },
+                        .stream = eng.stream,
+                    }, .{ self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, d_attn_out });
+                } else {
+                    try cuda.launch(eng.dsa_k.mqa_attn_q4_batch, .{
+                        .grid = .{ .x = 16, .y = n_tok },
+                        .block = .{ .x = 32 },
+                        .stream = eng.stream,
+                    }, .{ d_q_raw, kc_ptr, vc_ptr, sink_k, sink_v, self.d_sel_pos, d_attn_out, pos0, sparse_flag, self.sealkv_sink_limit });
+                }
+            },
+            .q8_0 => {
+                try cuda.launch(eng.dsa_k.mqa_write_kv_q8_batch, .{
+                    .grid = .{ .x = n_tok, .y = 2 },
                     .block = .{ .x = 256 },
                     .stream = eng.stream,
-                }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, pos0, sparse_flag });
-                try cuda.launch(eng.dsa_k.mqa_attn_reduce, .{
-                    .grid = .{ .x = 16, .y = n_tok },
-                    .block = .{ .x = 256 },
-                    .stream = eng.stream,
-                }, .{ self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, d_attn_out });
-            } else {
-                try cuda.launch(eng.dsa_k.mqa_attn_q8_batch, .{
-                    .grid = .{ .x = 16, .y = n_tok },
-                    .block = .{ .x = 256 },
-                    .stream = eng.stream,
-                }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, sparse_flag });
-            }
-        } else if (use_split) {
-            try cuda.launch(eng.k.mqa_write_kv_batch, .{
-                .grid = .{ .x = n_tok },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
-            try cuda.launch(eng.dsa_k.mqa_attn_f16_split, .{
-                .grid = .{ .x = 16, .y = flash_splits, .z = n_tok },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, pos0, sparse_flag });
-            try cuda.launch(eng.dsa_k.mqa_attn_reduce, .{
-                .grid = .{ .x = 16, .y = n_tok },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, d_attn_out });
-        } else if (n_tok == 1) {
-            const n_sel: u32 = if (use_sparse) topk else 0;
-            try cuda.launch(eng.k.mqa_attn, .{
-                .grid = .{ .x = 16 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ d_q_raw, d_k_raw, d_v_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, n_sel });
-        } else {
-            try cuda.launch(eng.k.mqa_write_kv_batch, .{
-                .grid = .{ .x = n_tok },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
-            try cuda.launch(eng.k.mqa_attn_batch, .{
-                .grid = .{ .x = 16, .y = n_tok },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, sparse_flag });
+                }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
+                if (use_split) {
+                    try cuda.launch(eng.dsa_k.mqa_attn_q8_split, .{
+                        .grid = .{ .x = 16, .y = flash_splits, .z = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, pos0, sparse_flag });
+                    try cuda.launch(eng.dsa_k.mqa_attn_reduce, .{
+                        .grid = .{ .x = 16, .y = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, d_attn_out });
+                } else {
+                    try cuda.launch(eng.dsa_k.mqa_attn_q8_batch, .{
+                        .grid = .{ .x = 16, .y = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, sparse_flag });
+                }
+            },
+            .f16 => {
+                if (use_split) {
+                    try cuda.launch(eng.k.mqa_write_kv_batch, .{
+                        .grid = .{ .x = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
+                    try cuda.launch(eng.dsa_k.mqa_attn_f16_split, .{
+                        .grid = .{ .x = 16, .y = flash_splits, .z = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, pos0, sparse_flag });
+                    try cuda.launch(eng.dsa_k.mqa_attn_reduce, .{
+                        .grid = .{ .x = 16, .y = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, d_attn_out });
+                } else if (n_tok == 1) {
+                    const n_sel: u32 = if (use_sparse) topk else 0;
+                    try cuda.launch(eng.k.mqa_attn, .{
+                        .grid = .{ .x = 16 },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ d_q_raw, d_k_raw, d_v_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, n_sel });
+                } else {
+                    try cuda.launch(eng.k.mqa_write_kv_batch, .{
+                        .grid = .{ .x = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
+                    try cuda.launch(eng.k.mqa_attn_batch, .{
+                        .grid = .{ .x = 16, .y = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, sparse_flag });
+                }
+            },
         }
     }
 };
@@ -513,4 +672,173 @@ test "DSA CPU reference scoring, ReLU weighting, and deterministic top-2048 sele
         }
         try std.testing.expect(found);
     }
+}
+
+/// Deterministic `±1.0` RHT256 diagonal signs (`D`), bit-exact with `src/blocks/qwen4/sealkv.zig`.
+pub const sealkv_signs: [sealkv_head_dim]f32 = blk: {
+    var out: [sealkv_head_dim]f32 = undefined;
+    var state: u32 = 0x5E41_4B56;
+    for (&out) |*dst| {
+        state = state *% 1664525 +% 1013904223;
+        dst.* = if ((state >> 31) == 0) 1.0 else -1.0;
+    }
+    break :blk out;
+};
+
+fn cpuFwht256InPlace(v: *[sealkv_head_dim]f32) void {
+    var step: usize = 1;
+    while (step < sealkv_head_dim) : (step *= 2) {
+        var base: usize = 0;
+        while (base < sealkv_head_dim) : (base += step * 2) {
+            for (0..step) |j| {
+                const a = v[base + j];
+                const b = v[base + j + step];
+                v[base + j] = a + b;
+                v[base + j + step] = a - b;
+            }
+        }
+    }
+}
+
+/// CPU reference forward `RHT256` (`H_256 D / 16`) in place.
+pub fn cpuRht256(v: *[sealkv_head_dim]f32) void {
+    for (0..sealkv_head_dim) |i| v[i] *= sealkv_signs[i];
+    cpuFwht256InPlace(v);
+    for (0..sealkv_head_dim) |i| v[i] *= 1.0 / 16.0;
+}
+
+/// CPU reference inverse `RHT256` (`D H_256 / 16`) in place.
+pub fn cpuInvRht256(v: *[sealkv_head_dim]f32) void {
+    cpuFwht256InPlace(v);
+    for (0..sealkv_head_dim) |i| v[i] *= (1.0 / 16.0) * sealkv_signs[i];
+}
+
+/// CPU reference SealKV asymmetric `Q4_1` packer (`160 B/vec`), bit-exact with `mqaWriteKvQ4BatchKernel`.
+pub fn cpuQuantQ4Row(v: *const [sealkv_head_dim]f32, out: *[kv_sealkv_q4_row_bytes]u8) void {
+    const words: *[32]u32 = @ptrCast(@alignCast(out[0..sealkv_params_offset]));
+    const params: *[sealkv_subs_per_head]u32 = @ptrCast(@alignCast(out[sealkv_params_offset..kv_sealkv_q4_row_bytes]));
+    for (0..sealkv_subs_per_head) |sub| {
+        const base = sub * sealkv_sub_elems;
+        var bmin_raw: f32 = v[base];
+        var bmax: f32 = v[base];
+        for (1..sealkv_sub_elems) |k| {
+            bmin_raw = @min(bmin_raw, v[base + k]);
+            bmax = @max(bmax, v[base + k]);
+        }
+        const bmin_f16: f16 = @floatCast(bmin_raw);
+        const bmin_q: f32 = @floatCast(bmin_f16);
+        const span = @max(bmax - bmin_q, 0.0);
+        const scale_f16: f16 = @floatCast(span * (1.0 / 15.0));
+        const scale_q: f32 = @floatCast(scale_f16);
+        const inv_s: f32 = if (scale_q > 0.0) 1.0 / scale_q else 0.0;
+        const s_bits: u32 = @as(u16, @bitCast(scale_f16));
+        const m_bits: u32 = @as(u16, @bitCast(bmin_f16));
+        params[sub] = s_bits | (m_bits << 16);
+        for (0..4) |lane_in_sub| {
+            const lane = sub * 4 + lane_in_sub;
+            var word: u32 = 0;
+            for (0..8) |i| {
+                const qf = @max(0.0, @min(15.0, @round((v[lane * 8 + i] - bmin_q) * inv_s)));
+                const nib: u32 = @intFromFloat(qf);
+                word |= nib << @as(u5, @intCast(i * 4));
+            }
+            words[lane] = word;
+        }
+    }
+}
+
+/// CPU reference SealKV asymmetric `Q4_1` unpacker (`160 B/vec -> 256 x f32`).
+pub fn cpuDequantQ4Row(row: *const [kv_sealkv_q4_row_bytes]u8, out: *[sealkv_head_dim]f32) void {
+    const words: *const [32]u32 = @ptrCast(@alignCast(row[0..sealkv_params_offset]));
+    const params: *const [sealkv_subs_per_head]u32 = @ptrCast(@alignCast(row[sealkv_params_offset..kv_sealkv_q4_row_bytes]));
+    for (0..sealkv_subs_per_head) |sub| {
+        const raw = params[sub];
+        const scale: f32 = @floatCast(@as(f16, @bitCast(@as(u16, @truncate(raw)))));
+        const xmin: f32 = @floatCast(@as(f16, @bitCast(@as(u16, @truncate(raw >> 16)))));
+        for (0..4) |lane_in_sub| {
+            const lane = sub * 4 + lane_in_sub;
+            const word = words[lane];
+            for (0..8) |i| {
+                const nib: f32 = @floatFromInt((word >> @as(u5, @intCast(i * 4))) & 0xF);
+                out[lane * 8 + i] = nib * scale + xmin;
+            }
+        }
+    }
+}
+
+test "SealKV RHT256 orthogonality (R^T R = I < 1e-5) and inner-product invariance" {
+    var prng = std.Random.DefaultPrng.init(0x5E41_4B56);
+    const rng = prng.random();
+    var q: [sealkv_head_dim]f32 = undefined;
+    var k: [sealkv_head_dim]f32 = undefined;
+    for (&q, &k) |*qv, *kv| {
+        qv.* = rng.floatNorm(f32);
+        kv.* = rng.floatNorm(f32);
+    }
+    var dot_orig: f64 = 0.0;
+    for (q, k) |qv, kv| dot_orig += @as(f64, qv) * @as(f64, kv);
+
+    var q_rot = q;
+    var k_rot = k;
+    cpuRht256(&q_rot);
+    cpuRht256(&k_rot);
+
+    var dot_rot: f64 = 0.0;
+    for (q_rot, k_rot) |qv, kv| dot_rot += @as(f64, qv) * @as(f64, kv);
+    try std.testing.expectApproxEqAbs(dot_orig, dot_rot, 1e-4);
+
+    var q_back = q_rot;
+    cpuInvRht256(&q_back);
+    for (q, q_back) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+
+    // Check full basis columns: R^T R e_j == e_j to < 1e-5 for representative axes
+    for ([_]usize{ 0, 1, 7, 31, 64, 127, 255 }) |axis| {
+        var e: [sealkv_head_dim]f32 = @splat(0.0);
+        e[axis] = 1.0;
+        cpuRht256(&e);
+        cpuInvRht256(&e);
+        for (0..sealkv_head_dim) |i| {
+            const expected: f32 = if (i == axis) 1.0 else 0.0;
+            try std.testing.expectApproxEqAbs(expected, e[i], 1e-5);
+        }
+    }
+}
+
+test "SealKV Q4_1 quant/dequant round-trip accuracy and 1M VRAM budget" {
+    var prng = std.Random.DefaultPrng.init(0xCAFE_4100);
+    const rng = prng.random();
+    var v: [sealkv_head_dim]f32 = undefined;
+    for (&v, 0..) |*slot, i| {
+        // Include strong channel outliers (mimicking NoPE MQA KV spikes) to verify RHT256 spreading!
+        const outlier: f32 = if (i == 3 or i == 117) 25.0 else 1.0;
+        slot.* = rng.floatNorm(f32) * outlier + 0.75;
+    }
+    var v_rot = v;
+    cpuRht256(&v_rot);
+
+    var buf: [kv_sealkv_q4_row_bytes]u8 align(16) = undefined;
+    cpuQuantQ4Row(&v_rot, &buf);
+
+    var deq_rot: [sealkv_head_dim]f32 = undefined;
+    cpuDequantQ4Row(&buf, &deq_rot);
+
+    var deq = deq_rot;
+    cpuInvRht256(&deq);
+
+    var err_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (v, deq) |a, b| {
+        const d = @as(f64, a) - @as(f64, b);
+        err_sq += d * d;
+        ref_sq += @as(f64, a) * @as(f64, a);
+    }
+    const rel_l2 = @sqrt(err_sq / ref_sq);
+    try std.testing.expect(rel_l2 < 0.08);
+
+    // Verify 1M-context VRAM savings: Q4_1 (`2880 MiB`) saves `2016 MiB` (`+632` hot slabs) vs Q8_0 (`4896 MiB`)!
+    const ctx_1m: u32 = 1_048_576;
+    const q4_bytes = totalKvCacheBytesForMode(ctx_1m, .sealkv_q4_1);
+    const q8_bytes = totalKvCacheBytesForMode(ctx_1m, .q8_0);
+    try std.testing.expectEqual(@as(usize, 2880 * 1024 * 1024), q4_bytes);
+    try std.testing.expectEqual(@as(usize, 2016 * 1024 * 1024), q8_bytes - q4_bytes);
 }

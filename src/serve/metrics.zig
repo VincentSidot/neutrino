@@ -39,6 +39,15 @@ pub const RequestRecord = struct {
     }
 };
 
+/// Detailed VRAM + host-mmap breakdown exposed by hybrid MoE backends (e.g. NemoChonk).
+pub const VramBreakdown = struct {
+    dense_mib: u64 = 0,
+    kv_dsa_mib: u64 = 0,
+    hot_slabs_mib: u64 = 0,
+    cold_mmap_mib: u64 = 0,
+    hot_hit_pct: f64 = 0.0,
+};
+
 /// Live server snapshot passed into `renderJson` alongside historical metrics.
 pub const ServerSnapshot = struct {
     model: []const u8,
@@ -64,6 +73,7 @@ pub const ServerSnapshot = struct {
     aux_pinned_mib: u64 = 0,
     prefetch_hits: u64 = 0,
     prefetch_wasted: u64 = 0,
+    vram_breakdown: ?VramBreakdown = null,
 };
 
 /// Fixed-capacity ring buffer of recent requests + lifetime counters.
@@ -188,7 +198,7 @@ pub const MetricsStore = struct {
                 "\"shared_prefix_pages\":{d},\"aggregate_decode_tps\":{d:.2},\"aggregate_prefill_tps\":{d:.1}," ++
                 "\"elastic_enabled\":{},\"auto_vram\":{},\"moe_vram_mib\":{d}," ++
                 "\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4},\"moe_policy\":\"{s}\"," ++
-                "\"aux_vram_mib\":{d},\"aux_pinned_mib\":{d},\"prefetch_hits\":{d},\"prefetch_wasted\":{d}}},",
+                "\"aux_vram_mib\":{d},\"aux_pinned_mib\":{d},\"prefetch_hits\":{d},\"prefetch_wasted\":{d}",
             .{
                 uptime_s,                  srv.max_ctx,             srv.prefill_rows,
                 srv.vram_used_mib,         srv.vram_total_mib,      srv.active_slots,
@@ -200,6 +210,14 @@ pub const MetricsStore = struct {
                 srv.prefetch_hits,         srv.prefetch_wasted,
             },
         );
+        if (srv.vram_breakdown) |vb| {
+            try out.print(
+                gpa,
+                ",\"vram_breakdown\":{{\"dense_mib\":{d},\"kv_dsa_mib\":{d},\"hot_slabs_mib\":{d},\"cold_mmap_mib\":{d},\"hot_hit_pct\":{d:.2}}}",
+                .{ vb.dense_mib, vb.kv_dsa_mib, vb.hot_slabs_mib, vb.cold_mmap_mib, vb.hot_hit_pct },
+            );
+        }
+        try out.appendSlice(gpa, "},");
 
         try out.print(
             gpa,

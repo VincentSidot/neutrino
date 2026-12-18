@@ -137,6 +137,7 @@ pub fn handleChatCompletions(
             .temperature = payload.temperature orelse 0.0,
             .top_p = payload.top_p orelse 0.95,
             .top_k = payload.top_k orelse 40,
+            .min_p = payload.min_p orelse 0.0,
             .seed = payload.seed orelse 0,
         },
         .reasoning_effort = effort,
@@ -344,6 +345,7 @@ pub fn handleCompletions(
             .temperature = payload.temperature orelse 0.0,
             .top_p = payload.top_p orelse 0.95,
             .top_k = payload.top_k orelse 40,
+            .min_p = payload.min_p orelse 0.0,
             .seed = payload.seed orelse 0,
         },
         .reasoning_effort = .off,
@@ -518,13 +520,15 @@ pub fn formatChatFinalSseChunk(
     try openai.appendUsageJson(gpa, out, stats);
     try out.print(
         gpa,
-        ",\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
+        ",\"timings\":{{\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"prefill_tok_s\":{d:.2},\"cached_tokens\":{d},\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"decode_tok_s\":{d:.2},\"mtp_accepted\":{d},\"mtp_drafted\":{d}}}}}\n\ndata: [DONE]\n\n",
         .{
             stats.ttft_ms,
+            stats.prompt_per_second,
             stats.prompt_per_second,
             stats.cached_tokens,
             stats.ttft_ms,
             stats.decode_ms,
+            stats.tok_per_sec,
             stats.tok_per_sec,
             stats.mtp_accepted,
             stats.mtp_drafted,

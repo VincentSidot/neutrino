@@ -22,6 +22,12 @@
     .reasoning_effort = "high", // "off" | "low" | "high" | "xhigh"
     .mtp = true,
     .prefill_chunk = 0, // 0 = full compiled prefill_rows
+    // --- NemoChonk-Nano-95B-A7B (Mistral Large 5 safetensors mode, skips Qwen4 GGUF, #121) ---
+    // .nemochonk_dir = "~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/<rev>",
+    // .nemochonk_ctx = 32768, // 512..1048576 (auto SealKV-Q4_1 > 65536, 1M all-in-VRAM)
+    // .nemochonk_mtp = 2, // 0 = off, 1..3 = native lossless MTP speculative depth
+    // .nemochonk_cold_policy = "max", // "silent" (0 CPU), "balanced" (3-4 cores), or "max"
+    // .nemochonk_kv_mode = "auto", // "auto", "f16", "q8_0", or "sealkv_q4_1"
 
     // --- Vision (0 MiB VRAM at rest) ---
     // .mmproj = "~/.local/share/llamacpp-models/Qwen4-35B-A3B-mmproj-BF16.gguf",

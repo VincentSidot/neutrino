@@ -1,7 +1,7 @@
 ---
 id: 122
 title: NemoChonk Phase 3: Adaptive MTP depth, W-TinyLFU + zero-stall async PCIe expert swap, and configurable CPU/GPU cold_policy budget
-status: OPEN
+status: CLOSED
 priority: medium
 area: perf
 target: lot18-nemochonk-serve
@@ -43,6 +43,8 @@ Follow-up performance & desktop-ergonomics pass for `NemoChonk-Nano-95B-A7B` (`s
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 note: All 4 Phase 3 pillars delivered & verified on RTX 3090 (0 spills, 100% bit-exact parity): W-TinyLFU + prefill warm-start + zero-stall async PCIe swap (Prose 96.4% / Code 90.7% hit, Code +30.5% -> 110.9 tok/s), ColdPolicy .silent (0 CPU workers, 91.8 tok/s Prose) / .balanced (106.7 tok/s Prose @ ~1.6 cores) / .max, Adaptive MTP K in {1..3}, and mtp_layers.0 hot pinning — wired into neutrino-serve (--nemochonk-cold-policy).
+- 2026-12-18 OPEN -> CLOSED
 
 ## Attachments
 

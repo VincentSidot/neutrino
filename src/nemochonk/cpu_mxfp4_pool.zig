@@ -920,6 +920,7 @@ pub const CpuMxfp4Pool = struct {
     gpa: Allocator,
     io: std.Io,
     n_workers: usize,
+    spin_wait: bool = true,
     threads: [max_workers]?std.Thread = @splat(null),
 
     stop_flag: std.atomic.Value(bool) = .init(false),
@@ -956,22 +957,21 @@ pub const CpuMxfp4Pool = struct {
 
     /// Spawns `num_threads` persistent workers (`0` auto-selects `min(cpus - 1, 8)`).
     pub fn init(gpa: Allocator, io: std.Io, num_threads: usize) (Allocator.Error || std.Thread.SpawnError)!*CpuMxfp4Pool {
-        const self = try gpa.create(CpuMxfp4Pool);
-        errdefer gpa.destroy(self);
-
         const hw = std.Thread.getCpuCount() catch 4;
         const nw: usize = if (num_threads == 0)
             @max(@as(usize, 1), @min(hw -| 1, 8))
         else
             @min(num_threads, max_workers);
+        return initWithOptions(gpa, io, nw, true);
+    }
 
-        self.* = .{
-            .gpa = gpa,
-            .io = io,
-            .n_workers = nw,
-        };
+    /// Spawns `exact_workers` persistent workers (`0` spawns none for silent GPU-only mode) with configurable spin-wait.
+    pub fn initWithOptions(gpa: Allocator, io: std.Io, exact_workers: usize, spin_wait: bool) (Allocator.Error || std.Thread.SpawnError)!*CpuMxfp4Pool {
+        const self = try gpa.create(CpuMxfp4Pool);
+        errdefer gpa.destroy(self);
+        const nw: usize = @min(exact_workers, max_workers);
+        self.* = .{ .gpa = gpa, .io = io, .n_workers = nw, .spin_wait = spin_wait };
         errdefer self.deinit();
-
         for (0..nw) |tid| {
             self.threads[tid] = try std.Thread.spawn(.{}, workerMain, .{ self, tid });
         }
@@ -1001,6 +1001,7 @@ pub const CpuMxfp4Pool = struct {
     /// Ensures reusable prefill scratch buffers are sized for at least `max_toks` tokens.
     pub fn ensurePrefillCapacity(self: *CpuMxfp4Pool, max_toks: usize) Allocator.Error!void {
         std.debug.assert(!self.in_flight);
+        if (self.n_workers == 0) return;
         if (self.prefill_scratch) |ps| {
             if (ps.max_toks >= max_toks) return;
             const next = try PrefillScratch.init(self.gpa, max_toks, self.n_workers);
@@ -1113,10 +1114,11 @@ pub const CpuMxfp4Pool = struct {
     fn waitDone(self: *CpuMxfp4Pool) void {
         if (!self.in_flight) return;
         const nw: u32 = @intCast(self.n_workers);
+        const spin_limit: u32 = if (self.spin_wait) 4096 else 64;
         var spins: u32 = 0;
         while (self.stage_b_done.load(.acquire) < nw) {
             spins += 1;
-            if (spins < 4096) {
+            if (spins < spin_limit) {
                 std.atomic.spinLoopHint();
             } else {
                 self.done_mu.lockUncancelable(self.io);
@@ -1240,7 +1242,7 @@ pub const CpuMxfp4Pool = struct {
         while (!self.stop_flag.load(.acquire)) {
             // Brief spin (2 ms) between layers of an active decode, then park at 0% CPU.
             var gen = self.job_gen.load(.acquire);
-            if (gen == seen_gen) {
+            if (gen == seen_gen and self.spin_wait) {
                 var spins: u32 = 0;
                 while (spins < 65_536) : (spins += 1) {
                     if (self.stop_flag.load(.acquire)) return;

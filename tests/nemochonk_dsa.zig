@@ -121,6 +121,220 @@ fn sortedOverlap(a: []const u32, b: []const u32) usize {
     return hits;
 }
 
+fn buildNiahPrompt(gpa: std.mem.Allocator, tok: *tokenizer.tekken.TekkenTokenizer, preamble: []const u8, needle: []const u8) ![]u32 {
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    if (preamble.len > 0) try doc.appendSlice(gpa, preamble);
+    try doc.appendSlice(gpa, "Confidential archive note: the secret vault passkey is ");
+    try doc.appendSlice(gpa, needle);
+    try doc.appendSlice(gpa, ". Keep this six-digit number safe.\n\n");
+    const filler =
+        "The meteorological station on the northern ridge recorded steady barometric pressure " ++
+        "and light coastal breezes throughout the afternoon while vessels crossed the outer harbor. " ++
+        "Engineers calibrated the optical instruments and logged routine temperature readings every hour.\n";
+    for (0..62) |para| {
+        var num_buf: [64]u8 = undefined;
+        const hdr = try std.mem.print(&num_buf, "Log entry #{d}: ", .{para + 1});
+        try doc.appendSlice(gpa, hdr);
+        try doc.appendSlice(gpa, filler);
+    }
+    try doc.appendSlice(
+        gpa,
+        "\nSummary: The exact six-digit secret vault passkey recorded in the confidential archive note at the very beginning is ",
+    );
+    return try tok.encode(gpa, doc.items, true);
+}
+
+fn run1mContextBenchmark(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out: anytype,
+    mode: nemochonk.engine.KvMode,
+    mode_arg: ?nemochonk.engine.KvMode,
+) !struct {
+    hot_slabs: u32,
+    vram_mib: u64,
+    mqa_8l_1m_ms: f64,
+    full_1m_tps: f64,
+    steady_1m_tps: f64,
+    steady_hot_pct: f64,
+} {
+    const ctx_1m: u32 = 1_048_576;
+    const t_l0 = std.Io.Clock.awake.now(io).nanoseconds;
+    var eng1m = try nemochonk.NemoChonkEngine.init(gpa, io, default_model_dir, .{
+        .max_ctx = ctx_1m,
+        .kv_q8 = null,
+        .kv_mode = mode_arg,
+        .hot_expert_budget_mib = 13_500, // auto-capped strictly under 22 GiB!
+        .enable_promotion = false,
+    });
+    defer eng1m.deinit();
+    const t_l1 = std.Io.Clock.awake.now(io).nanoseconds;
+
+    try std.testing.expectEqual(mode, eng1m.kv_mode);
+    const mem1m = try cuda.memInfo();
+    const vram_1m_mib = (mem1m.total - mem1m.free) / (1024 * 1024);
+    try out.print(
+        "\n[1M Context Engine ({s}) Ready in {d:.2}s]\n" ++
+            "  kv_mode={s} | hot_slabs={d} ({d} MiB) | PEAK_VRAM={d} MiB / {d} MiB (limit <= 22000 MiB)\n",
+        .{
+            nemochonk.dsa.kvModeName(mode),
+            @as(f64, @floatFromInt(t_l1 - t_l0)) / 1e9,
+            nemochonk.dsa.kvModeName(eng1m.kv_mode),
+            eng1m.num_slabs,
+            (@as(u64, eng1m.num_slabs) * nemochonk.engine.slab_total_bytes) / (1024 * 1024),
+            vram_1m_mib,
+            mem1m.total / (1024 * 1024),
+        },
+    );
+    try out.flush();
+    try std.testing.expect(vram_1m_mib <= 22_000);
+
+    // Fill all 8 backbone MQA layers' indexer K caches with realistic distinct keys across all 1M positions!
+    {
+        const chunk_toks: usize = 4096;
+        const k_chunk = try gpa.alloc(u8, chunk_toks * nemochonk.dsa.head_dim);
+        defer gpa.free(k_chunk);
+        const sc_base = try gpa.alloc(f32, chunk_toks);
+        defer gpa.free(sc_base);
+        const sc_chunk = try gpa.alloc(f32, chunk_toks);
+        defer gpa.free(sc_chunk);
+        var prng = std.Random.DefaultPrng.init(0x1048576);
+        const rng = prng.random();
+        for (k_chunk) |*b| b.* = @bitCast(@as(i8, @intCast(rng.intRangeAtMost(i32, -120, 120))));
+        for (sc_base) |*s| s.* = 0.005 + rng.float(f32) * 0.02;
+
+        const n_chunks: usize = ctx_1m / chunk_toks; // 256
+        for (0..nemochonk.engine.num_mqa_blocks) |layer| {
+            const base_q8 = eng1m.dsa_state.layerKCacheQ8(layer);
+            const base_sc = eng1m.dsa_state.layerKCacheSc(layer);
+            for (0..n_chunks) |c| {
+                const mult: f32 = 0.6 + @as(f32, @floatFromInt(c)) * 0.003;
+                for (0..chunk_toks) |i| sc_chunk[i] = sc_base[i] * mult;
+                try cuda.memory.copyHtoD(base_q8 + c * k_chunk.len, k_chunk);
+                try cuda.memory.copyHtoD(base_sc + c * chunk_toks * 4, std.mem.sliceAsBytes(sc_chunk));
+            }
+        }
+        try cuda.memory.memsetD8(eng1m.mqa_k_cache, 0x03, nemochonk.engine.num_mqa_blocks * eng1m.mqa_kv_layer_stride);
+        try cuda.memory.memsetD8(eng1m.mqa_v_cache, 0x03, nemochonk.engine.num_mqa_blocks * eng1m.mqa_kv_layer_stride);
+        try cuda.memory.memsetD8(eng1m.dsa_state.d_sink_k, 0, nemochonk.dsa.num_indexers * nemochonk.dsa.sealkv_sink_layer_bytes);
+        try cuda.memory.memsetD8(eng1m.dsa_state.d_sink_v, 0, nemochonk.dsa.num_indexers * nemochonk.dsa.sealkv_sink_layer_bytes);
+    }
+
+    // Warm up hot experts for 16 steps (promotion ON briefly) — exact apples-to-apples baseline
+    eng1m.cfg.enable_promotion = true;
+    var wtok: u32 = 1;
+    for (0..16) |wi| {
+        const st = try eng1m.stepToken(wtok, @intCast(wi), null);
+        wtok = st.next_token;
+    }
+    eng1m.cfg.enable_promotion = false;
+
+    const bench_ctxs = [_]u32{ 4_095, 65_535, 262_143, 1_048_575 };
+    const mqa_bw = eng1m.ckpt.blocks[3];
+    const idx_w = mqa_bw.mqa.indexer;
+
+    try out.print("\n[1M Context Scaling Benchmark ({s}: DSA Indexer + Sparse MQA + Full 40-Block Decode)]\n", .{nemochonk.dsa.kvModeName(mode)});
+    try out.print("  ctx_pos   | idx_1L(W1) | idx_8L(W1) | idx_8L(W4) | mqa_8L(W1) | full_step(W1) | VRAM\n", .{});
+    var mqa_8l_1m_ms: f64 = 0.0;
+    var full_1m_tps: f64 = 0.0;
+    for (bench_ctxs) |bpos| {
+        _ = try eng1m.stepToken(2599, bpos, null);
+
+        const n_it: u32 = 20;
+        try eng1m.stream.synchronize();
+        const t_i1_0 = std.Io.Clock.awake.now(io).nanoseconds;
+        for (0..n_it) |_| {
+            _ = try eng1m.dsa_state.scoreAndSelectTopK(&eng1m, idx_w, 0, eng1m.d_x_f32, eng1m.d_x_q8, eng1m.d_x_sc, bpos, 1);
+        }
+        try eng1m.stream.synchronize();
+        const t_i1_1 = std.Io.Clock.awake.now(io).nanoseconds;
+        const idx_1l_ms = @as(f64, @floatFromInt(t_i1_1 - t_i1_0)) / 1e6 / @as(f64, n_it);
+
+        const bpos4 = bpos - 3;
+        const n_it4: u32 = 10;
+        try eng1m.stream.synchronize();
+        const t_i4_0 = std.Io.Clock.awake.now(io).nanoseconds;
+        for (0..n_it4) |_| {
+            _ = try eng1m.dsa_state.scoreAndSelectTopK(&eng1m, idx_w, 0, eng1m.d_x_f32, eng1m.d_x_q8, eng1m.d_x_sc, bpos4, 4);
+        }
+        try eng1m.stream.synchronize();
+        const t_i4_1 = std.Io.Clock.awake.now(io).nanoseconds;
+        const idx_w4_8l_ms = 8.0 * @as(f64, @floatFromInt(t_i4_1 - t_i4_0)) / 1e6 / @as(f64, n_it4);
+
+        try eng1m.stream.synchronize();
+        const t_m_0 = std.Io.Clock.awake.now(io).nanoseconds;
+        for (0..n_it) |_| {
+            try eng1m.dsa_state.runMqaAttention(&eng1m, eng1m.d_q_raw, eng1m.d_k_raw, eng1m.d_v_raw, eng1m.mqa_k_cache, eng1m.mqa_v_cache, eng1m.d_attn_out, bpos, 1, true);
+        }
+        try eng1m.stream.synchronize();
+        const t_m_1 = std.Io.Clock.awake.now(io).nanoseconds;
+        const mqa_8l_ms = 8.0 * @as(f64, @floatFromInt(t_m_1 - t_m_0)) / 1e6 / @as(f64, n_it);
+
+        const t_f0 = std.Io.Clock.awake.now(io).nanoseconds;
+        for (0..5) |_| {
+            _ = try eng1m.stepToken(9056, bpos, null);
+        }
+        const t_f1 = std.Io.Clock.awake.now(io).nanoseconds;
+        const full_ms = @as(f64, @floatFromInt(t_f1 - t_f0)) / 1e6 / 5.0;
+
+        const cur_mem = try cuda.memInfo();
+        const cur_vram_mib = (cur_mem.total - cur_mem.free) / (1024 * 1024);
+        try std.testing.expect(cur_vram_mib <= 22_000);
+
+        try out.print(
+            "  {d:9} | {d:7.3} ms | {d:7.3} ms | {d:7.3} ms | {d:7.3} ms | {d:6.2} ms ({d:5.1} t/s) | {d} MiB\n",
+            .{ bpos + 1, idx_1l_ms, 8.0 * idx_1l_ms, idx_w4_8l_ms, mqa_8l_ms, full_ms, 1000.0 / full_ms, cur_vram_mib },
+        );
+        try out.flush();
+        if (bpos == 1_048_575) {
+            mqa_8l_1m_ms = mqa_8l_ms;
+            full_1m_tps = 1000.0 / full_ms;
+        }
+    }
+
+    // Realistic steady-state decode at 1M ctx: fill the slab cache with 48 diverse decode steps,
+    // then measure 24 autoregressive decode steps (exposes real hot-hit gain of +632 reclaimed slabs!).
+    eng1m.cfg.enable_promotion = true;
+    eng1m.cfg.async_promotion = false;
+    eng1m.cfg.max_promote_per_token = 280;
+    var dt_tok: u32 = wtok;
+    for (0..48) |si| {
+        const st = try eng1m.stepToken(dt_tok, 1_048_400 + @as(u32, @intCast(si)), null);
+        dt_tok = st.next_token;
+    }
+    eng1m.cfg.enable_promotion = false;
+    eng1m.cfg.async_promotion = true;
+    var hot_sum: u64 = 0;
+    var cold_sum: u64 = 0;
+    const n_steady: u32 = 24;
+    const t_s0 = std.Io.Clock.awake.now(io).nanoseconds;
+    for (0..n_steady) |si| {
+        const st = try eng1m.stepToken(dt_tok, 1_048_500 + @as(u32, @intCast(si)), null);
+        dt_tok = st.next_token;
+        hot_sum += st.hot_experts;
+        cold_sum += st.cold_experts;
+    }
+    const t_s1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const steady_ms = @as(f64, @floatFromInt(t_s1 - t_s0)) / 1e6 / @as(f64, n_steady);
+    const steady_tps = 1000.0 / steady_ms;
+    const steady_hot_pct = @as(f64, @floatFromInt(hot_sum)) * 100.0 / @as(f64, @floatFromInt(hot_sum + cold_sum));
+    try out.print(
+        "  Steady-state 24-tok decode @ 1M ({s}): {d:.2} ms/tok ({d:.1} t/s) | slabs_filled={d}/{d} | hot_hit={d:.1}%\n",
+        .{ nemochonk.dsa.kvModeName(mode), steady_ms, steady_tps, eng1m.cache.policy.filledSlabs(), eng1m.num_slabs, steady_hot_pct },
+    );
+    try out.flush();
+
+    return .{
+        .hot_slabs = eng1m.num_slabs,
+        .vram_mib = vram_1m_mib,
+        .mqa_8l_1m_ms = mqa_8l_1m_ms,
+        .full_1m_tps = full_1m_tps,
+        .steady_1m_tps = steady_tps,
+        .steady_hot_pct = steady_hot_pct,
+    };
+}
+
 test "NemoChonk DSA Lightning Indexer parity, NIAH > 2048, MTP-2 bit-exact, and 1M ctx benchmark" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -288,29 +502,7 @@ test "NemoChonk DSA Lightning Indexer parity, NIAH > 2048, MTP-2 bit-exact, and 
         // --- 2B. End-to-End Sparse MQA NIAH (`ctx > 2560`, needle at `pos < 40`) + MTP-2 Bit-Exact Parity ---
         try eng.resetState();
         eng.cfg.enable_promotion = true;
-        var doc: std.ArrayList(u8) = .empty;
-        defer doc.deinit(gpa);
-        try doc.appendSlice(
-            gpa,
-            "Confidential archive note: the secret vault passkey is 739184. " ++
-                "Keep this six-digit number safe.\n\n",
-        );
-        // Append enough diverse distractor paragraphs to cross well past pos = 2560 (> 2048!)
-        const filler =
-            "The meteorological station on the northern ridge recorded steady barometric pressure " ++
-            "and light coastal breezes throughout the afternoon while vessels crossed the outer harbor. " ++
-            "Engineers calibrated the optical instruments and logged routine temperature readings every hour.\n";
-        for (0..62) |para| {
-            var num_buf: [64]u8 = undefined;
-            const hdr = try std.mem.print(&num_buf, "Log entry #{d}: ", .{para + 1});
-            try doc.appendSlice(gpa, hdr);
-            try doc.appendSlice(gpa, filler);
-        }
-        try doc.appendSlice(
-            gpa,
-            "\nSummary: The exact six-digit secret vault passkey recorded in the confidential archive note at the very beginning is ",
-        );
-        const niah_prompt = try tok.encode(gpa, doc.items, true);
+        const niah_prompt = try buildNiahPrompt(gpa, &tok, "", "739184");
         defer gpa.free(niah_prompt);
         try std.testing.expect(niah_prompt.len > 2500 and niah_prompt.len < 4000);
 
@@ -400,137 +592,200 @@ test "NemoChonk DSA Lightning Indexer parity, NIAH > 2048, MTP-2 bit-exact, and 
     }
 
     // =========================================================================
-    // PHASE 3: Full 1,048,576-Token (1M) Context Init (<= 22 GiB VRAM!) +
-    //          Indexer / Sparse-MQA / Full 40-Block Decode Benchmarks at 4k..1M!
+    // PHASE 2C: SealKV (`RHT256 + Q4_1 + Sink16`) 6-tok PyTorch Ref Parity
+    //           (Sink16 + pure Q4_1), NIAH (`ctx = 3086`, both early & pos>16
+    //           needles), and 100% bit-exact `MTP-2` parity!
     // =========================================================================
     {
-        const ctx_1m: u32 = 1_048_576;
-        const t_l0 = std.Io.Clock.awake.now(io).nanoseconds;
-        var eng1m = try nemochonk.NemoChonkEngine.init(gpa, io, default_model_dir, .{
-            .max_ctx = ctx_1m,
-            .kv_q8 = null, // auto -> must select Q8_0 KV!
-            .hot_expert_budget_mib = 13_500, // auto-capped strictly under 22 GiB!
-            .enable_promotion = false,
+        var eng_q4 = try nemochonk.NemoChonkEngine.init(gpa, io, default_model_dir, .{
+            .max_ctx = 4096,
+            .kv_mode = .sealkv_q4_1,
+            .hot_expert_budget_mib = 13_500,
+            .enable_promotion = true,
+            .max_promote_per_token = 280,
         });
-        defer eng1m.deinit();
-        const t_l1 = std.Io.Clock.awake.now(io).nanoseconds;
+        defer eng_q4.deinit();
 
-        try std.testing.expect(eng1m.use_kv_q8);
-        const mem1m = try cuda.memInfo();
-        const vram_1m_mib = (mem1m.total - mem1m.free) / (1024 * 1024);
+        const mem_q4 = try cuda.memInfo();
         try out.print(
-            "\n[PHASE 3: Full 1,048,576-Token (1M) Context Engine Ready in {d:.2}s]\n" ++
-                "  use_kv_q8={} | hot_slabs={d} ({d} MiB) | PEAK_VRAM={d} MiB / {d} MiB (limit <= 22000 MiB)\n",
+            "\n[PHASE 2C: SealKV (RHT256 + Q4_1 + Sink16) Parity, NIAH & MTP-2 | VRAM={d} MiB | slabs={d}]\n",
+            .{ (mem_q4.total - mem_q4.free) / (1024 * 1024), eng_q4.num_slabs },
+        );
+        try out.flush();
+
+        // 1) 6-token PyTorch reference KL: BOTH Sink16 (exact rotated F16) and pure Q4_1 (sink=0)
+        const prompt_ids = try tok.encode(gpa, "The capital of France is", true);
+        defer gpa.free(prompt_ids);
+        if (std.Io.Dir.cwd().openFile(io, default_ref_dir ++ "/logits.f32", .{ .mode = .read_only }) catch null) |f| {
+            f.close(io);
+            const ref_lg = try readF32File(gpa, io, default_ref_dir ++ "/logits.f32");
+            defer gpa.free(ref_lg);
+            const cap_logits = try gpa.alloc(f32, nemochonk.engine.vocab_size);
+            defer gpa.free(cap_logits);
+
+            for ([_]struct { sink: u32, label: []const u8 }{
+                .{ .sink = 16, .label = "SealKV Q4_1 + Sink16 (cold)" },
+                .{ .sink = 0, .label = "SealKV Q4_1 (pure Q4, sink=0)" },
+                .{ .sink = 16, .label = "SealKV Q4_1 + Sink16 (warm)" },
+            }) |cfg_case| {
+                try eng_q4.resetState();
+                eng_q4.dsa_state.sealkv_sink_limit = cfg_case.sink;
+                var cap = nemochonk.Capture{ .logits = cap_logits };
+                for (prompt_ids, 0..) |tid, pos| {
+                    _ = try eng_q4.stepToken(tid, @intCast(pos), if (pos + 1 == prompt_ids.len) &cap else null);
+                }
+                const klm = klDivergence(ref_lg, cap_logits);
+                try out.print(
+                    "  [6-tok ref | {s}]: KL={d:.6} ref_top1={d} ({s}) got_top1={d} ({s})\n",
+                    .{ cfg_case.label, klm.kl, klm.ref_top1, tok.piece(klm.ref_top1), klm.got_top1, tok.piece(klm.got_top1) },
+                );
+                try out.flush();
+                try std.testing.expectEqual(klm.ref_top1, klm.got_top1);
+                try std.testing.expect(klm.kl < 0.05);
+            }
+            eng_q4.dsa_state.sealkv_sink_limit = nemochonk.dsa.sealkv_sink_tokens;
+        }
+
+        // 2) Standard NIAH (`ctx = 3086`, needle `739184`) + 100% bit-exact MTP-2 parity
+        try eng_q4.resetState();
+        eng_q4.cfg.enable_promotion = true;
+        const niah_prompt = try buildNiahPrompt(gpa, &tok, "", "739184");
+        defer gpa.free(niah_prompt);
+        const t_pf0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const first_tok = try nemochonk.mtp.prefillForMtp(&eng_q4, gpa, niah_prompt);
+        const t_pf1 = std.Io.Clock.awake.now(io).nanoseconds;
+        try out.print(
+            "  SealKV Prefilled {d} tokens in {d:.2}s | first_tok={d} ({s})\n",
+            .{ niah_prompt.len, @as(f64, @floatFromInt(t_pf1 - t_pf0)) / 1e9, first_tok, tok.piece(first_tok) },
+        );
+        try out.flush();
+
+        const conv_bytes: usize = nemochonk.engine.num_gdp_blocks * 16896 * 3 * 4;
+        const ssm_bytes: usize = nemochonk.engine.num_gdp_blocks * 24 * 64 * 128 * 4;
+        const saved_conv = try gpa.alloc(u8, conv_bytes);
+        defer gpa.free(saved_conv);
+        const saved_ssm = try gpa.alloc(u8, ssm_bytes);
+        defer gpa.free(saved_ssm);
+        const saved_th = try gpa.alloc(u8, nemochonk.engine.dim * 4);
+        defer gpa.free(saved_th);
+        try cuda.memory.copyDtoH(saved_conv, eng_q4.gdp_conv_state);
+        try cuda.memory.copyDtoH(saved_ssm, eng_q4.gdp_ssm_state);
+        try cuda.memory.copyDtoH(saved_th, eng_q4.d_target_h);
+
+        eng_q4.cfg.enable_promotion = false;
+        var single_ids: std.ArrayList(u32) = .empty;
+        defer single_ids.deinit(gpa);
+        var cur_tok = first_tok;
+        var cur_pos: u32 = @intCast(niah_prompt.len);
+        try single_ids.append(gpa, cur_tok);
+        for (0..15) |_| {
+            if (cur_tok == tok.eos_id) break;
+            const st = try eng_q4.stepToken(cur_tok, cur_pos, null);
+            cur_tok = st.next_token;
+            cur_pos += 1;
+            try single_ids.append(gpa, cur_tok);
+        }
+        const single_text = try tok.decode(gpa, single_ids.items, true);
+        defer gpa.free(single_text);
+        const found_needle = std.mem.find(u8, single_text, "739184") != null;
+        try out.print(
+            "  SealKV NIAH (739184, ctx={d}): \"{s}\" | found={}\n",
+            .{ niah_prompt.len, single_text, found_needle },
+        );
+        try out.flush();
+        try std.testing.expect(found_needle);
+
+        try cuda.memory.copyHtoD(eng_q4.gdp_conv_state, saved_conv);
+        try cuda.memory.copyHtoD(eng_q4.gdp_ssm_state, saved_ssm);
+        try cuda.memory.copyHtoD(eng_q4.d_target_h, saved_th);
+        try eng_q4.dsa_state.reset();
+
+        var mtp2_ids: std.ArrayList(u32) = .empty;
+        defer mtp2_ids.deinit(gpa);
+        const mstats = try nemochonk.mtp.decodeMtpLoop(
+            &eng_q4,
+            gpa,
+            @intCast(niah_prompt.len - 1),
+            first_tok,
+            @intCast(single_ids.items.len),
+            2,
+            tok.eos_id,
+            &mtp2_ids,
+        );
+        try out.print(
+            "  SealKV MTP-2 @ ctx>{d}: emitted={d} rounds={d} avg_acc={d:.2} | bit_exact_vs_stepToken={}\n",
             .{
-                @as(f64, @floatFromInt(t_l1 - t_l0)) / 1e9,
-                eng1m.use_kv_q8,
-                eng1m.num_slabs,
-                (@as(u64, eng1m.num_slabs) * nemochonk.engine.slab_total_bytes) / (1024 * 1024),
-                vram_1m_mib,
-                mem1m.total / (1024 * 1024),
+                niah_prompt.len,
+                mstats.tokens_emitted,
+                mstats.verify_rounds,
+                if (mstats.verify_rounds > 0) @as(f64, @floatFromInt(mstats.tokens_emitted)) / @as(f64, @floatFromInt(mstats.verify_rounds)) else 0.0,
+                std.mem.eql(u32, single_ids.items, mtp2_ids.items),
             },
         );
         try out.flush();
-        try std.testing.expect(vram_1m_mib <= 22_000);
+        try std.testing.expectEqualSlices(u32, single_ids.items, mtp2_ids.items);
 
-        // Fill all 8 backbone MQA layers' indexer K caches with realistic distinct keys across all 1M positions!
-        {
-            const chunk_toks: usize = 4096;
-            const k_chunk = try gpa.alloc(u8, chunk_toks * nemochonk.dsa.head_dim);
-            defer gpa.free(k_chunk);
-            const sc_base = try gpa.alloc(f32, chunk_toks);
-            defer gpa.free(sc_base);
-            const sc_chunk = try gpa.alloc(f32, chunk_toks);
-            defer gpa.free(sc_chunk);
-            var prng = std.Random.DefaultPrng.init(0x1048576);
-            const rng = prng.random();
-            for (k_chunk) |*b| b.* = @bitCast(@as(i8, @intCast(rng.intRangeAtMost(i32, -120, 120))));
-            for (sc_base) |*s| s.* = 0.005 + rng.float(f32) * 0.02;
-
-            const n_chunks: usize = ctx_1m / chunk_toks; // 256
-            for (0..nemochonk.engine.num_mqa_blocks) |layer| {
-                const base_q8 = eng1m.dsa_state.layerKCacheQ8(layer);
-                const base_sc = eng1m.dsa_state.layerKCacheSc(layer);
-                for (0..n_chunks) |c| {
-                    const mult: f32 = 0.6 + @as(f32, @floatFromInt(c)) * 0.003;
-                    for (0..chunk_toks) |i| sc_chunk[i] = sc_base[i] * mult;
-                    try cuda.memory.copyHtoD(base_q8 + c * k_chunk.len, k_chunk);
-                    try cuda.memory.copyHtoD(base_sc + c * chunk_toks * 4, std.mem.sliceAsBytes(sc_chunk));
-                }
-            }
-            try cuda.memory.memsetD8(eng1m.mqa_k_cache, 0x03, nemochonk.engine.num_mqa_blocks * eng1m.mqa_kv_layer_stride);
-            try cuda.memory.memsetD8(eng1m.mqa_v_cache, 0x03, nemochonk.engine.num_mqa_blocks * eng1m.mqa_kv_layer_stride);
+        // 3) Post-Sink16 NIAH (needle `482917` planted strictly at pos > 50 -> 100% quantized in Q4_1!)
+        try eng_q4.resetState();
+        const preamble =
+            "Archive header: northern observatory dispatch logs for autumn quarter. " ++
+            "All routine telemetry records below were verified by the engineering division prior to filing. " ++
+            "Standard formatting rules apply to every entry in this compendium.\n\n";
+        const niah_q4_prompt = try buildNiahPrompt(gpa, &tok, preamble, "482917");
+        defer gpa.free(niah_q4_prompt);
+        const q4_first = try nemochonk.mtp.prefillForMtp(&eng_q4, gpa, niah_q4_prompt);
+        var q4_ids: std.ArrayList(u32) = .empty;
+        defer q4_ids.deinit(gpa);
+        var q4_tok = q4_first;
+        var q4_pos: u32 = @intCast(niah_q4_prompt.len);
+        try q4_ids.append(gpa, q4_tok);
+        for (0..15) |_| {
+            if (q4_tok == tok.eos_id) break;
+            const st = try eng_q4.stepToken(q4_tok, q4_pos, null);
+            q4_tok = st.next_token;
+            q4_pos += 1;
+            try q4_ids.append(gpa, q4_tok);
         }
-
-        // Warm up hot experts for 16 steps (promotion ON briefly) so full-model decode numbers reflect warm hot cache
-        eng1m.cfg.enable_promotion = true;
-        var wtok: u32 = 1;
-        for (0..16) |wi| {
-            const st = try eng1m.stepToken(wtok, @intCast(wi), null);
-            wtok = st.next_token;
-        }
-        eng1m.cfg.enable_promotion = false;
-
-        const bench_ctxs = [_]u32{ 4_095, 65_535, 262_143, 1_048_575 };
-        const mqa_bw = eng1m.ckpt.blocks[3];
-        const idx_w = mqa_bw.mqa.indexer;
-
-        try out.print("\n[1M Context Scaling Benchmark (DSA Indexer + Sparse Q8 MQA + Full 40-Block Decode)]\n", .{});
-        try out.print("  ctx_pos   | idx_1L(W1) | idx_8L(W1) | idx_8L(W4) | mqa_8L(W1) | full_step(W1) | VRAM\n", .{});
-        for (bench_ctxs) |bpos| {
-            // Prepare valid non-zero d_x_f32/d_x_q8/d_x_sc via one stepToken warmup at `bpos`
-            _ = try eng1m.stepToken(2599, bpos, null);
-
-            // 1) Time 1-layer DSA scoreAndSelectTopK (W=1), avg over 20 iters
-            const n_it: u32 = 20;
-            try eng1m.stream.synchronize();
-            const t_i1_0 = std.Io.Clock.awake.now(io).nanoseconds;
-            for (0..n_it) |_| {
-                _ = try eng1m.dsa_state.scoreAndSelectTopK(&eng1m, idx_w, 0, eng1m.d_x_f32, eng1m.d_x_q8, eng1m.d_x_sc, bpos, 1);
-            }
-            try eng1m.stream.synchronize();
-            const t_i1_1 = std.Io.Clock.awake.now(io).nanoseconds;
-            const idx_1l_ms = @as(f64, @floatFromInt(t_i1_1 - t_i1_0)) / 1e6 / @as(f64, n_it);
-
-            // 2) Time 1-layer DSA scoreAndSelectTopK (W=4), avg over 10 iters
-            const bpos4 = bpos - 3;
-            const n_it4: u32 = 10;
-            try eng1m.stream.synchronize();
-            const t_i4_0 = std.Io.Clock.awake.now(io).nanoseconds;
-            for (0..n_it4) |_| {
-                _ = try eng1m.dsa_state.scoreAndSelectTopK(&eng1m, idx_w, 0, eng1m.d_x_f32, eng1m.d_x_q8, eng1m.d_x_sc, bpos4, 4);
-            }
-            try eng1m.stream.synchronize();
-            const t_i4_1 = std.Io.Clock.awake.now(io).nanoseconds;
-            const idx_w4_8l_ms = 8.0 * @as(f64, @floatFromInt(t_i4_1 - t_i4_0)) / 1e6 / @as(f64, n_it4);
-
-            // 3) Time 1-layer Sparse Q8_0 MQA Attention (`2048` selected keys), avg over 20 iters
-            try eng1m.stream.synchronize();
-            const t_m_0 = std.Io.Clock.awake.now(io).nanoseconds;
-            for (0..n_it) |_| {
-                try eng1m.dsa_state.runMqaAttention(&eng1m, eng1m.d_q_raw, eng1m.d_k_raw, eng1m.d_v_raw, eng1m.mqa_k_cache, eng1m.mqa_v_cache, eng1m.d_attn_out, bpos, 1, true);
-            }
-            try eng1m.stream.synchronize();
-            const t_m_1 = std.Io.Clock.awake.now(io).nanoseconds;
-            const mqa_8l_ms = 8.0 * @as(f64, @floatFromInt(t_m_1 - t_m_0)) / 1e6 / @as(f64, n_it);
-
-            // 4) Time full 40-block `stepToken` at `bpos` (avg over 5 tokens)
-            const t_f0 = std.Io.Clock.awake.now(io).nanoseconds;
-            for (0..5) |_| {
-                _ = try eng1m.stepToken(9056, bpos, null);
-            }
-            const t_f1 = std.Io.Clock.awake.now(io).nanoseconds;
-            const full_ms = @as(f64, @floatFromInt(t_f1 - t_f0)) / 1e6 / 5.0;
-
-            const cur_mem = try cuda.memInfo();
-            const cur_vram_mib = (cur_mem.total - cur_mem.free) / (1024 * 1024);
-            try std.testing.expect(cur_vram_mib <= 22_000);
-
-            try out.print(
-                "  {d:9} | {d:7.3} ms | {d:7.3} ms | {d:7.3} ms | {d:7.3} ms | {d:6.2} ms ({d:5.1} t/s) | {d} MiB\n",
-                .{ bpos + 1, idx_1l_ms, 8.0 * idx_1l_ms, idx_w4_8l_ms, mqa_8l_ms, full_ms, 1000.0 / full_ms, cur_vram_mib },
-            );
-            try out.flush();
-        }
+        const q4_text = try tok.decode(gpa, q4_ids.items, true);
+        defer gpa.free(q4_text);
+        const found_q4_needle = std.mem.find(u8, q4_text, "482917") != null;
+        try out.print(
+            "  SealKV Post-Sink16 NIAH (482917 @ pos>50, ctx={d}): \"{s}\" | found={}\n",
+            .{ niah_q4_prompt.len, q4_text, found_q4_needle },
+        );
+        try out.flush();
+        try std.testing.expect(found_q4_needle);
     }
+
+    // =========================================================================
+    // PHASE 3: Full 1,048,576-Token (1M) Context A/B Benchmark (<= 22 GiB VRAM!)
+    //          Q8_0 (auto) vs SealKV Q4_1 (reclaiming +2,016 MiB = +632 slabs!)
+    // =========================================================================
+    const res_q8 = try run1mContextBenchmark(gpa, io, out, .q8_0, .q8_0);
+    const res_q4 = try run1mContextBenchmark(gpa, io, out, .sealkv_q4_1, null);
+    try std.testing.expect(res_q4.hot_slabs >= res_q8.hot_slabs + 600);
+    try out.print(
+        "\n[PHASE 3 SUMMARY: 1M Context A/B (Q8_0 vs SealKV Q4_1)]\n" ++
+            "  hot_slabs   : Q8_0={d} -> SealKV={d} (+{d} slabs reclaimed!)\n" ++
+            "  PEAK_VRAM   : Q8_0={d} MiB -> SealKV={d} MiB (limit <= 22000 MiB)\n" ++
+            "  mqa_8L @ 1M : Q8_0={d:.3} ms -> SealKV={d:.3} ms\n" ++
+            "  16-warm @ 1M: Q8_0={d:.1} t/s -> SealKV={d:.1} t/s\n" ++
+            "  steady  @ 1M: Q8_0={d:.1} t/s ({d:.1}% hot) -> SealKV={d:.1} t/s ({d:.1}% hot)\n",
+        .{
+            res_q8.hot_slabs,
+            res_q4.hot_slabs,
+            res_q4.hot_slabs - res_q8.hot_slabs,
+            res_q8.vram_mib,
+            res_q4.vram_mib,
+            res_q8.mqa_8l_1m_ms,
+            res_q4.mqa_8l_1m_ms,
+            res_q8.full_1m_tps,
+            res_q4.full_1m_tps,
+            res_q8.steady_1m_tps,
+            res_q8.steady_hot_pct,
+            res_q4.steady_1m_tps,
+            res_q4.steady_hot_pct,
+        },
+    );
+    try out.flush();
 }

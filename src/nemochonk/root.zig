@@ -5,6 +5,8 @@
 pub const loader = @import("loader.zig");
 /// Persistent multi-threaded AVX2 CPU worker pool for cold MXFP4 experts.
 pub const cpu_mxfp4_pool = @import("cpu_mxfp4_pool.zig");
+/// W-TinyLFU expert slab cache, zero-stall async PCIe swap, and PCIe DMA cold-expert streaming (`#122`).
+pub const expert_cache = @import("expert_cache.zig");
 /// Hybrid GPU/CPU inference engine with dynamic VRAM hot-expert slab cache.
 pub const engine = @import("engine.zig");
 /// Multi-token verify (`W <= 4`) + native sequential MTP-3 speculative decoder.
@@ -13,11 +15,19 @@ pub const mtp = @import("mtp.zig");
 pub const dsa = @import("dsa_indexer.zig");
 /// High-throughput batched prefill (`r = 32..2048`) with `IMMA.16832` Q8_0/MXFP4 GEMMs.
 pub const prefill = @import("prefill.zig");
+/// Server adapter for `neutrino-serve` (prefix KV reuse, streaming MTP, `VramArbiter` hooks).
+pub const serve_adapter = @import("serve_adapter.zig");
 
 /// Main NemoChonk-Nano-95B-A7B inference engine.
 pub const NemoChonkEngine = engine.NemoChonkEngine;
 /// Configuration for `NemoChonkEngine.init`.
 pub const Config = engine.Config;
+/// MQA KV cache format (`.f16`, `.q8_0`, `.sealkv_q4_1`).
+pub const KvMode = engine.KvMode;
+/// Configurable CPU/GPU cold-expert execution policy (`.silent`, `.balanced`, `.max`).
+pub const ColdPolicy = expert_cache.ColdPolicy;
+/// Adaptive MTP-3 depth thresholds (`K in {1, 2, 3}`).
+pub const AdaptiveMtpConfig = engine.AdaptiveMtpConfig;
 /// Per-step inference telemetry returned by `stepToken`.
 pub const StepStats = engine.StepStats;
 /// Optional intermediate tensor & router capture hooks for parity verification.
@@ -26,5 +36,6 @@ pub const Capture = engine.Capture;
 test {
     _ = loader;
     _ = cpu_mxfp4_pool;
+    _ = expert_cache;
     _ = dsa;
 }

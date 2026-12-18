@@ -26,6 +26,7 @@ const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const control_http = @import("control_http.zig");
 const chat_http = @import("chat_http.zig");
+const nemochonk_backend = @import("nemochonk_backend.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -257,8 +258,97 @@ pub fn serve(
         };
         defer stream.close(io);
         transport.setSocketReadTimeout(stream, @min(config.read_timeout_sec, 10));
-        handleConnection(gpa, io, .{ .sess = sess }, &mstore, config, stream, &req_seq, false);
+        handleConnection(gpa, io, Backend{ .sess = sess }, &mstore, config, stream, &req_seq, false);
     }
+}
+
+const NemoChonkConnCtx = struct {
+    gpa: Allocator,
+    io: std.Io,
+    nc: *nemochonk_backend.NemoChonkBackend,
+    mstore: *metrics.MetricsStore,
+    config: Config,
+    req_seq: *std.atomic.Value(u64),
+    active_connections: *std.atomic.Value(u32),
+};
+
+/// Starts the concurrent HTTP/1.1 + SSE server backed by `NemoChonkBackend` (`#121`).
+/// Non-GPU control/telemetry endpoints (`/health`, `/v1/models`, `/v1/capabilities`,
+/// `/v1/metrics`, `/v1/vram/status`) respond immediately without blocking behind
+/// active streaming completions.
+pub fn serveNemoChonk(
+    gpa: Allocator,
+    io: std.Io,
+    nc: *nemochonk_backend.NemoChonkBackend,
+    config: Config,
+) Error!void {
+    const addr = std.Io.net.IpAddress.parse(config.host, config.port) catch return error.InvalidAddress;
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    const t = nc.telemetry();
+    log.info(
+        "neutrino-serve (nemochonk) listening on http://{s}:{d} (model={s}, max_ctx={d}, mtp={d}, vram={d}/{d} MiB)",
+        .{ config.host, config.port, nc.modelName(), nc.maxContext(), nc.adapter.mtp_depth, t.vram_used_mib, t.vram_total_mib },
+    );
+
+    var mstore = metrics.MetricsStore.init(io);
+    var req_seq: std.atomic.Value(u64) = .init(0);
+    var active_connections: std.atomic.Value(u32) = .init(0);
+    var stopping: std.atomic.Value(bool) = .init(false);
+
+    if (config.auto_vram) {
+        const wd = std.Thread.spawn(.{}, nemoChonkAutoVramLoop, .{ nc, &stopping }) catch return error.OutOfMemory;
+        wd.detach();
+    }
+    defer stopping.store(true, .release);
+
+    const busy_resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 45\r\n\r\n{\"error\":{\"message\":\"too many connections\"}}\n";
+    var conn_ctx: NemoChonkConnCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .nc = nc,
+        .mstore = &mstore,
+        .config = config,
+        .req_seq = &req_seq,
+        .active_connections = &active_connections,
+    };
+
+    while (true) {
+        const stream = listener.accept(io) catch |err| {
+            log.err("accept failed: {t}", .{err});
+            continue;
+        };
+        const cur = active_connections.fetchAdd(1, .acq_rel);
+        if (cur >= config.max_connections) {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            transport.writeRawHttpAndClose(io, stream, busy_resp);
+            continue;
+        }
+        const worker = std.Thread.spawn(.{}, handleNemoChonkConnection, .{ &conn_ctx, stream }) catch |err| {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            log.err("nemochonk worker spawn failed: {t}", .{err});
+            stream.close(io);
+            continue;
+        };
+        worker.detach();
+    }
+}
+
+fn nemoChonkAutoVramLoop(nc: *nemochonk_backend.NemoChonkBackend, stopping: *const std.atomic.Value(bool)) void {
+    while (!stopping.load(.acquire)) {
+        nc.io.sleep(.fromMilliseconds(250), .awake) catch |err| log.debug("nemochonk auto-vram sleep interrupted: {t}", .{err});
+        if (stopping.load(.acquire)) break;
+        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(nc.io, .real).toNanoseconds(), 1_000_000));
+        _ = nc.arbiter.tickAutoVram(now_ms);
+    }
+}
+
+fn handleNemoChonkConnection(ctx: *NemoChonkConnCtx, stream: std.Io.net.Stream) void {
+    defer _ = ctx.active_connections.fetchSub(1, .acq_rel);
+    defer stream.close(ctx.io);
+    transport.setSocketReadTimeout(stream, ctx.config.read_timeout_sec);
+    handleConnection(ctx.gpa, ctx.io, ctx.nc, ctx.mstore, ctx.config, stream, ctx.req_seq, true);
 }
 
 fn autoVramWatchdogLoop(hub: *MultiClientHub) void {
@@ -299,13 +389,13 @@ fn handleMultiConnection(hub: *MultiClientHub, stream: std.Io.net.Stream) void {
     defer _ = hub.active_connections.fetchSub(1, .acq_rel);
     defer stream.close(hub.io);
     transport.setSocketReadTimeout(stream, hub.config.read_timeout_sec);
-    handleConnection(hub.gpa, hub.io, .{ .hub = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq, true);
+    handleConnection(hub.gpa, hub.io, Backend{ .hub = hub }, &hub.metrics_store, hub.config, stream, &hub.req_seq, true);
 }
 
 fn handleConnection(
     gpa: Allocator,
     io: std.Io,
-    backend: Backend,
+    backend: anytype,
     mstore: *metrics.MetricsStore,
     config: Config,
     stream: std.Io.net.Stream,
@@ -355,7 +445,7 @@ fn handleConnection(
 fn dispatchRequest(
     gpa: Allocator,
     io: std.Io,
-    backend: Backend,
+    backend: anytype,
     mstore: *metrics.MetricsStore,
     config: Config,
     req: *std.http.Server.Request,
@@ -365,6 +455,8 @@ fn dispatchRequest(
     stream_fd: std.posix.fd_t,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const B = @TypeOf(backend);
+    const BackendT = if (@typeInfo(B) == .pointer) @typeInfo(B).pointer.child else B;
     const host_hdr = transport.findRequestHeader(req, "host");
     if (!transport.isAllowedHost(host_hdr, config.host, config.port)) {
         try transport.respondControlError(req, .forbidden, "invalid Host header");
@@ -445,12 +537,20 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id);
+        if (comptime @hasDecl(BackendT, "handleChatCompletions")) {
+            try backend.handleChatCompletions(gpa, io, mstore, config, req, req_id);
+        } else {
+            try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id);
+        }
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try chat_http.handleCompletions(gpa, io, backend, mstore, req, req_id);
+        if (comptime @hasDecl(BackendT, "handleCompletions")) {
+            try backend.handleCompletions(gpa, io, mstore, req, req_id);
+        } else {
+            try chat_http.handleCompletions(gpa, io, backend, mstore, req, req_id);
+        }
         return;
     }
 
@@ -465,21 +565,27 @@ fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/vision/score")) {
-        try vision_http.handleScore(gpa, io, backend, req, req_id);
+        if (comptime @hasDecl(BackendT, "tok")) {
+            try vision_http.handleScore(gpa, io, backend, req, req_id);
+        } else {
+            try transport.respondError(req, .bad_request, "vision score requires a Qwen4 --mmproj backend");
+        }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/sessions") or std.mem.startsWith(u8, path, "/v1/sessions/")) {
-        if (comptime scheduler.is_multi_client) {
+        if (comptime @hasDecl(BackendT, "multiHub")) {
             try control_http.handleSessions(gpa, backend, config, req, method, path);
         } else {
-            try transport.respondError(req, .bad_request, "sessions API requires multi-client build (-Dmax-slots > 1)");
+            try transport.respondError(req, .bad_request, "sessions API requires multi-client Qwen4 backend (-Dmax-slots > 1)");
         }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/budget")) {
-        if (comptime scheduler.is_multi_client) {
+        if (comptime @hasDecl(BackendT, "handleVramBudget")) {
+            try backend.handleVramBudget(gpa, req, method);
+        } else if (comptime @hasDecl(BackendT, "multiHub")) {
             try control_http.handleVramBudget(gpa, backend, req, method);
         } else {
             try transport.respondError(req, .bad_request, "VRAM budget API requires multi-client build (-Dmax-slots > 1 -Delastic-vram=true)");
@@ -488,7 +594,9 @@ fn dispatchRequest(
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/status")) {
-        if (comptime scheduler.is_multi_client) {
+        if (comptime @hasDecl(BackendT, "handleVramStatus")) {
+            try backend.handleVramStatus(gpa, req, method);
+        } else if (comptime @hasDecl(BackendT, "multiHub")) {
             try control_http.handleVramStatus(gpa, backend, req, method);
         } else {
             try transport.respondControlError(req, .bad_request, "VRAM status API requires multi-client build (-Dmax-slots > 1)");
@@ -497,28 +605,28 @@ fn dispatchRequest(
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/policy")) {
-        if (comptime scheduler.is_multi_client) {
+        if (comptime @hasDecl(BackendT, "multiHub")) {
             try control_http.handleVramPolicy(gpa, backend, req, method);
         } else {
-            try transport.respondControlError(req, .bad_request, "VRAM policy API requires multi-client build (-Dmax-slots > 1)");
+            try transport.respondControlError(req, .bad_request, "VRAM policy API requires multi-client Qwen4 build (-Dmax-slots > 1)");
         }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/vram/workflows")) {
-        if (comptime scheduler.is_multi_client) {
+        if (comptime @hasDecl(BackendT, "multiHub")) {
             try control_http.handleVramWorkflows(gpa, backend, req, method);
         } else {
-            try transport.respondControlError(req, .bad_request, "VRAM workflows API requires multi-client build (-Dmax-slots > 1)");
+            try transport.respondControlError(req, .bad_request, "VRAM workflows API requires multi-client Qwen4 build (-Dmax-slots > 1)");
         }
         return;
     }
 
     if (std.mem.eql(u8, path, "/v1/cache") or std.mem.startsWith(u8, path, "/v1/cache/")) {
-        if (comptime scheduler.is_multi_client) {
+        if (comptime @hasDecl(BackendT, "multiHub")) {
             try control_http.handleCache(gpa, backend, req, method, path);
         } else {
-            try transport.respondControlError(req, .bad_request, "cache lifecycle API requires multi-client build (-Dmax-slots > 1)");
+            try transport.respondControlError(req, .bad_request, "cache lifecycle API requires multi-client Qwen4 build (-Dmax-slots > 1)");
         }
         return;
     }

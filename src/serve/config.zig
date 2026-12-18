@@ -52,6 +52,11 @@ pub const FileConfig = struct {
     reasoning_effort: ?[]const u8 = null,
     mtp: ?bool = null,
     prefill_chunk: ?u32 = null,
+    nemochonk_dir: ?[]const u8 = null,
+    nemochonk_ctx: ?u32 = null,
+    nemochonk_mtp: ?u32 = null,
+    nemochonk_cold_policy: ?[]const u8 = null,
+    nemochonk_kv_mode: ?[]const u8 = null,
 
     // Vision
     mmproj: ?[]const u8 = null,
@@ -111,6 +116,11 @@ pub const ServeConfig = struct {
     reasoning_effort: tokenizer.ReasoningEffort = .high,
     mtp: bool = true,
     prefill_chunk: u32 = 0,
+    nemochonk_dir: ?[]const u8 = null,
+    nemochonk_ctx: u32 = 32_768,
+    nemochonk_mtp: u32 = 2,
+    nemochonk_cold_policy: []const u8 = "max",
+    nemochonk_kv_mode: []const u8 = "auto",
 
     // Vision
     mmproj: ?[]const u8 = null,
@@ -336,6 +346,11 @@ pub fn applyFileConfig(
     }
     if (file_cfg.mtp) |v| cfg.mtp = v;
     if (file_cfg.prefill_chunk) |v| cfg.prefill_chunk = v;
+    if (file_cfg.nemochonk_dir) |v| cfg.nemochonk_dir = try expandTilde(arena, v, home_dir);
+    if (file_cfg.nemochonk_ctx) |v| cfg.nemochonk_ctx = v;
+    if (file_cfg.nemochonk_mtp) |v| cfg.nemochonk_mtp = v;
+    if (file_cfg.nemochonk_cold_policy) |v| cfg.nemochonk_cold_policy = try arena.dupe(u8, v);
+    if (file_cfg.nemochonk_kv_mode) |v| cfg.nemochonk_kv_mode = try arena.dupe(u8, v);
 
     if (file_cfg.mmproj) |v| cfg.mmproj = try expandTilde(arena, v, home_dir);
     if (file_cfg.no_vision) |v| cfg.no_vision = v;
@@ -396,6 +411,11 @@ fn flagTakesValue(arg: []const u8) bool {
         "--vram-budget",
         "--vram-policy",
         "--prefill-chunk",
+        "--nemochonk-dir",
+        "--nemochonk-ctx",
+        "--nemochonk-mtp",
+        "--nemochonk-cold-policy",
+        "--nemochonk-kv-mode",
         "--ui-dir",
         "--api-key",
         "--log-level",
@@ -509,6 +529,26 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.prefill_chunk = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--nemochonk-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.nemochonk_dir = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--nemochonk-ctx")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.nemochonk_ctx = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--nemochonk-mtp")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.nemochonk_mtp = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--nemochonk-cold-policy")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.nemochonk_cold_policy = args[i];
+        } else if (std.mem.eql(u8, arg, "--nemochonk-kv-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.nemochonk_kv_mode = args[i];
         } else if (std.mem.eql(u8, arg, "--ui-dir")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -635,8 +675,22 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
     if (cfg.port == 0) {
         return failValidation(log_errors, "port must be in 1..65535", .{}, error.InvalidPort);
     }
-    if (cfg.model.len == 0) {
+    if (cfg.model.len == 0 and cfg.nemochonk_dir == null) {
         return failValidation(log_errors, "model path must not be empty", .{}, error.InvalidConfig);
+    }
+    if (cfg.nemochonk_dir != null) {
+        if (cfg.nemochonk_ctx < 512 or cfg.nemochonk_ctx > 1_048_576) {
+            return failValidation(log_errors, "--nemochonk-ctx ({d}) must be in 512..1048576", .{cfg.nemochonk_ctx}, error.InvalidConfig);
+        }
+        if (cfg.nemochonk_mtp > 3) {
+            return failValidation(log_errors, "--nemochonk-mtp ({d}) must be in 0..3", .{cfg.nemochonk_mtp}, error.InvalidConfig);
+        }
+        if (!std.mem.eql(u8, cfg.nemochonk_cold_policy, "max") and !std.mem.eql(u8, cfg.nemochonk_cold_policy, "balanced") and !std.mem.eql(u8, cfg.nemochonk_cold_policy, "silent")) {
+            return failValidation(log_errors, "--nemochonk-cold-policy ('{s}') must be silent, balanced, or max", .{cfg.nemochonk_cold_policy}, error.InvalidConfig);
+        }
+        if (!std.mem.eql(u8, cfg.nemochonk_kv_mode, "auto") and !std.mem.eql(u8, cfg.nemochonk_kv_mode, "f16") and !std.mem.eql(u8, cfg.nemochonk_kv_mode, "q8_0") and !std.mem.eql(u8, cfg.nemochonk_kv_mode, "sealkv_q4_1")) {
+            return failValidation(log_errors, "--nemochonk-kv-mode ('{s}') must be auto, f16, q8_0, or sealkv_q4_1", .{cfg.nemochonk_kv_mode}, error.InvalidConfig);
+        }
     }
     if (cfg.log_level) |spec| {
         _ = log_mod.Filter.parse(spec) catch {
@@ -669,7 +723,7 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
             error.InvalidConfig,
         );
     }
-    if (!caps.elastic_vram) {
+    if (!caps.elastic_vram and cfg.nemochonk_dir == null) {
         if (cfg.auto_vram) {
             return failValidation(
                 log_errors,
@@ -688,8 +742,8 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
         }
     }
 
-    // Multi-client-only subsystems would be silently dropped in solo builds.
-    if (!caps.multi_client) {
+    // Multi-client-only subsystems would be silently dropped in solo Qwen4 builds.
+    if (!caps.multi_client and cfg.nemochonk_dir == null) {
         if (cfg.mmproj != null) {
             return failValidation(log_errors, "--mmproj requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
         }
@@ -881,6 +935,9 @@ pub fn printUsage() void {
         \\  --reasoning-effort <off|low|high|xhigh> Default chat reasoning effort (default: high)
         \\  --no-mtp / --mtp            Disable or re-enable native MTP speculative decoding
         \\  --prefill-chunk <tokens>    Max tokens per interleaved prefill chunk (default: full prefill-rows)
+        \\  --nemochonk-dir <path>      Serve NemoChonk-Nano-95B-A7B safetensors dir (skips Qwen4 GGUF, #121)
+        \\  --nemochonk-ctx <tokens>    NemoChonk context window 512..1048576 (default: 32768; auto kv_q8 > 65536)
+        \\  --nemochonk-mtp <0..3>      NemoChonk native lossless MTP speculative depth (default: 2; 0 = off)
         \\  --auto-vram / --no-auto-vram Override elastic VRAM Auto-Guard (default: on when -Delastic-vram=true)
         \\  --vram-ceiling <MiB>        Primary card-wide VRAM ceiling in MiB (default: 22000; auto-raises --vram-max)
         \\  --vram-budget <MiB>         Optional initial elastic MoE VRAM budget in MiB (0 = full, must be <= ceiling)
@@ -1353,4 +1410,21 @@ test "validate catches contradictory, incomplete, and profile-incompatible flags
         try std.testing.expectEqualStrings("/ideo.st", loaded.config.image2_dit.?);
         try std.testing.expectEqualStrings("/fvae.st", loaded.config.image2_vae.?);
     }
+
+    // 10. NemoChonk CLI flags parse and validate bounds cleanly (#121).
+    {
+        var loaded = try loadFromArgs(gpa, io, &.{
+            "neutrino-serve", "--nemochonk-dir", "~/models/nemochonk", "--nemochonk-ctx", "1048576", "--nemochonk-mtp", "3",
+        }, .{ .default_model_path = "/m.gguf", .home_dir = "/home/tester", .log_errors = false });
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("/home/tester/models/nemochonk", loaded.config.nemochonk_dir.?);
+        try std.testing.expectEqual(@as(u32, 1_048_576), loaded.config.nemochonk_ctx);
+        try std.testing.expectEqual(@as(u32, 3), loaded.config.nemochonk_mtp);
+    }
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--nemochonk-dir", "/nc", "--nemochonk-mtp", "4",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
+    try std.testing.expectError(error.InvalidConfig, loadFromArgs(gpa, io, &.{
+        "neutrino-serve", "--nemochonk-dir", "/nc", "--nemochonk-ctx", "128",
+    }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
 }

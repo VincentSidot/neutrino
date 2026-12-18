@@ -23,7 +23,178 @@ const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
 const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 
-const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
+const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.nemochonk_backend.Error || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
+
+/// Shared container owning optional auxiliary multimodal engines (STT/TTS/Jev/ImageGen)
+/// registered with a `VramArbiter` (used by both Qwen4 multi-client and NemoChonk modes).
+const AuxEngines = struct {
+    stt_engine: ?audio.stt.cohere2.Cohere2Stt = null,
+    stt_backend: ?audio.SttBackend = null,
+    tts_engine: ?audio.tts.voxtream3.Voxtream3Tts = null,
+    tts_backend: ?audio.TtsBackend = null,
+    jev_engine: ?audio.jev.engine.JevEngine = null,
+    jev_backend: ?audio.DecideBackend = null,
+    image_pipe: ?image_gen.AutoPipeline = null,
+    image_backend: ?image_gen.ImageGenBackend = null,
+    image_pipe2: ?image_gen.AutoPipeline = null,
+    image_backend2: ?image_gen.ImageGenBackend = null,
+
+    fn deinit(self: *AuxEngines, gpa: std.mem.Allocator) void {
+        if (self.image_pipe2) |*p| p.deinit(gpa);
+        if (self.image_pipe) |*p| p.deinit(gpa);
+        if (self.jev_engine) |*e| e.deinit();
+        if (self.tts_engine) |*e| e.deinit();
+        if (self.stt_engine) |*e| e.deinit();
+    }
+
+    /// Opens configured auxiliary engines in-place and registers their residency hooks
+    /// with `arbiter` (0 MiB VRAM at rest).
+    fn open(
+        self: *AuxEngines,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        cfg: serve.config.ServeConfig,
+        arbiter: *serve.vram_arbiter.VramArbiter,
+    ) Error!void {
+        if (comptime serve_options.enable_stt) {
+            if (cfg.stt_model) |sp| {
+                const stt_img: [:0]const u8 = @embedFile("stt_kernel_image");
+                self.stt_engine = try audio.stt.cohere2.Cohere2Stt.open(gpa, io, sp, stt_img);
+                self.stt_engine.?.keep_warm_in_vram = cfg.stt_ttl_s > 0;
+                self.stt_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
+                self.stt_engine.?.residency_hook = arbiter.asResourceHook(.stt);
+                arbiter.register(.stt, .{
+                    .initial_state = .cold,
+                    .pinned_bytes = self.stt_engine.?.weights_bytes,
+                    .typical_vram_bytes = self.stt_engine.?.weights_bytes,
+                    .idle_ttl_ms = cfg.stt_ttl_s * 1000,
+                    .reload_cost_ms = 25.0,
+                    .evict_ctx = &self.stt_engine.?,
+                    .evictFn = audio.stt.cohere2.Cohere2Stt.evictCallback,
+                    .preloadAsyncFn = audio.stt.cohere2.Cohere2Stt.preloadCallback,
+                });
+                self.stt_backend = self.stt_engine.?.asSttBackend();
+                log.info("loaded Cohere Transcribe 2.0 Nano STT from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ sp, cfg.stt_ttl_s });
+            }
+        }
+
+        if (comptime serve_options.enable_tts) {
+            if (cfg.tts_dir) |td| {
+                const mimi_path = cfg.tts_mimi orelse return error.InvalidArguments;
+                const tts_img: [:0]const u8 = @embedFile("tts_kernel_image");
+                self.tts_engine = try audio.tts.voxtream3.Voxtream3Tts.open(gpa, io, .{
+                    .model_dir = td,
+                    .mimi_path = mimi_path,
+                    .voices_dir = cfg.tts_voices_dir,
+                    .lexicon_path = cfg.tts_lexicon,
+                    .default_voice = cfg.tts_voice,
+                }, tts_img);
+                self.tts_engine.?.keep_warm_in_vram = cfg.tts_ttl_s > 0;
+                self.tts_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
+                self.tts_engine.?.residency_hook = arbiter.asResourceHook(.tts);
+                arbiter.register(.tts, .{
+                    .initial_state = .cold,
+                    .pinned_bytes = self.tts_engine.?.requiredVramBytes(),
+                    .typical_vram_bytes = self.tts_engine.?.requiredVramBytes(),
+                    .idle_ttl_ms = cfg.tts_ttl_s * 1000,
+                    .reload_cost_ms = 90.0,
+                    .evict_ctx = &self.tts_engine.?,
+                    .evictFn = audio.tts.voxtream3.Voxtream3Tts.evictCallback,
+                    .preloadAsyncFn = audio.tts.voxtream3.Voxtream3Tts.preloadCallback,
+                });
+                self.tts_backend = self.tts_engine.?.asBackend();
+                log.info("loaded VoXtream3 + Mimi TTS from {s} (0 MiB VRAM at rest, voice={s}, ttl={d}s)", .{ td, cfg.tts_voice, cfg.tts_ttl_s });
+            }
+        }
+
+        if (cfg.jev_model) |jp| {
+            self.jev_engine = try audio.jev.engine.JevEngine.open(gpa, io, jp, jev_kernel_image);
+            self.jev_engine.?.keep_warm_in_vram = cfg.jev_ttl_s > 0;
+            self.jev_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
+            self.jev_engine.?.residency_hook = arbiter.asResourceHook(.audio_decide);
+            arbiter.register(.audio_decide, .{
+                .initial_state = .cold,
+                .pinned_bytes = self.jev_engine.?.weights_bytes,
+                .typical_vram_bytes = self.jev_engine.?.weights_bytes,
+                .idle_ttl_ms = cfg.jev_ttl_s * 1000,
+                .reload_cost_ms = 35.0,
+                .streaming_fallback_bytes = 120 << 20,
+                .evict_ctx = &self.jev_engine.?,
+                .evictFn = audio.jev.engine.JevEngine.evictCallback,
+                .preloadAsyncFn = audio.jev.engine.JevEngine.preloadCallback,
+            });
+            self.jev_backend = self.jev_engine.?.asBackend();
+            log.info("loaded Qwen-Audio-3.1-Jev-Tiny from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ jp, cfg.jev_ttl_s });
+        }
+
+        var image_arbiter_registered = false;
+        if (cfg.image_dit) |dp| {
+            const tp = cfg.image_te orelse return error.InvalidArguments;
+            const vp = cfg.image_vae orelse return error.InvalidArguments;
+            const tk = cfg.image_tokenizer orelse return error.InvalidArguments;
+            self.image_pipe = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
+                .dit_path = dp,
+                .te_path = tp,
+                .vae_path = vp,
+                .tokenizer_dir = tk,
+                .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
+                .vram_hooks = arbiter.asResourceHook(.image_gen),
+            });
+            arbiter.register(.image_gen, .{
+                .initial_state = .cold,
+                .mode = .ephemeral,
+                .pinned_bytes = 0,
+                .idle_ttl_ms = 0,
+                .reload_cost_ms = 1100.0,
+            });
+            image_arbiter_registered = true;
+            self.image_backend = self.image_pipe.?.backend();
+            log.info("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ self.image_pipe.?.familyName(), dp });
+        }
+
+        if (cfg.image2_dit) |dp2| {
+            const tp2 = (cfg.image2_te orelse cfg.image_te) orelse return error.InvalidArguments;
+            const vp2 = cfg.image2_vae orelse return error.InvalidArguments;
+            const tk2 = (cfg.image2_tokenizer orelse cfg.image_tokenizer) orelse return error.InvalidArguments;
+            self.image_pipe2 = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
+                .dit_path = dp2,
+                .te_path = tp2,
+                .vae_path = vp2,
+                .tokenizer_dir = tk2,
+                .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
+                .vram_hooks = arbiter.asResourceHook(.image_gen),
+            });
+            if (!image_arbiter_registered) {
+                arbiter.register(.image_gen, .{
+                    .initial_state = .cold,
+                    .mode = .ephemeral,
+                    .pinned_bytes = 0,
+                    .idle_ttl_ms = 0,
+                    .reload_cost_ms = 1100.0,
+                });
+            }
+            self.image_backend2 = self.image_pipe2.?.backend();
+            log.info("loaded secondary {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ self.image_pipe2.?.familyName(), dp2 });
+        }
+    }
+
+    fn audioCtx(self: *const AuxEngines) serve.audio_http.AudioContext {
+        return .{
+            .stt = self.stt_backend,
+            .tts = self.tts_backend,
+            .decide = self.jev_backend,
+            .stt_compiled = serve_options.enable_stt,
+            .tts_compiled = serve_options.enable_tts,
+        };
+    }
+
+    fn imageCtx(self: *const AuxEngines) serve.image_http.ImageContext {
+        return .{
+            .backend = self.image_backend,
+            .extra_backends = .{ self.image_backend2, null, null },
+        };
+    }
+};
 
 /// Entry point for `neutrino-serve`.
 pub fn main(init: std.process.Init) Error!void {
@@ -61,6 +232,69 @@ pub fn main(init: std.process.Init) Error!void {
     }
     if (loaded.config_path) |cp| {
         log.info("loaded server config from {s}", .{cp});
+    }
+
+    // NemoChonk-Nano-95B-A7B mode (`--nemochonk-dir`, `#121` Scope #4): skips Qwen4 GGUF!
+    if (cfg.nemochonk_dir) |nc_dir| {
+        log.info("loading NemoChonk-Nano-95B-A7B from {s} (ctx={d}, mtp={d}, vram_ceiling={d} MiB, auto_vram={})...", .{
+            nc_dir,
+            cfg.nemochonk_ctx,
+            cfg.nemochonk_mtp,
+            cfg.vram_ceiling,
+            cfg.auto_vram,
+        });
+        const nc_cold_policy: serve.nemochonk_backend.ColdPolicy = if (std.mem.eql(u8, cfg.nemochonk_cold_policy, "silent"))
+            .silent
+        else if (std.mem.eql(u8, cfg.nemochonk_cold_policy, "balanced"))
+            .balanced
+        else
+            .max;
+        const nc_kv_mode: ?serve.nemochonk_backend.KvMode = if (std.mem.eql(u8, cfg.nemochonk_kv_mode, "f16"))
+            .f16
+        else if (std.mem.eql(u8, cfg.nemochonk_kv_mode, "q8_0"))
+            .q8_0
+        else if (std.mem.eql(u8, cfg.nemochonk_kv_mode, "sealkv_q4_1"))
+            .sealkv_q4_1
+        else
+            null;
+        const nc = try serve.nemochonk_backend.NemoChonkBackend.init(gpa, io, .{
+            .model_dir = nc_dir,
+            .model_name = cfg.model_name,
+            .max_ctx = cfg.nemochonk_ctx,
+            .mtp_depth = cfg.nemochonk_mtp,
+            .prefill_chunk = cfg.prefill_chunk,
+            .vram_ceiling_mib = cfg.vram_ceiling,
+            .vram_max_mib = cfg.vram_max,
+            .hot_expert_budget_mib = cfg.vram_budget,
+            .cold_policy = nc_cold_policy,
+            .kv_mode = nc_kv_mode,
+            .cpu_threads = cfg.hybrid_cpu_threads,
+            .auto_vram = cfg.auto_vram,
+        });
+        defer nc.deinit();
+
+        var aux: AuxEngines = .{};
+        defer aux.deinit(gpa);
+        try aux.open(gpa, io, cfg, &nc.arbiter);
+
+        var dma_worker = serve.vram_dma_worker.DmaWorker.init(io);
+        try dma_worker.start(&nc.arbiter, nc.context);
+        defer dma_worker.stop();
+
+        try serve.http.serveNemoChonk(gpa, io, nc, .{
+            .host = cfg.host,
+            .port = cfg.port,
+            .default_reasoning_effort = cfg.reasoning_effort,
+            .auto_vram = cfg.auto_vram,
+            .vram_high_water_mib = cfg.vram_ceiling,
+            .vram_low_water_mib = if (cfg.vram_ceiling > 800) cfg.vram_ceiling - 800 else cfg.vram_ceiling,
+            .ui_dir = cfg.ui_dir,
+            .api_key = cfg.api_key,
+            .max_vram_ceiling_mib = cfg.vram_max,
+            .audio_ctx = aux.audioCtx(),
+            .image_ctx = aux.imageCtx(),
+        });
+        return;
     }
 
     // Auto-enable ephemeral vision encoder (0 MiB VRAM at rest) when the default
@@ -106,141 +340,9 @@ pub fn main(init: std.process.Init) Error!void {
         }, main_images, mtp_images, prefill_images);
         defer sched.deinit();
 
-        var stt_engine: ?audio.stt.cohere2.Cohere2Stt = null;
-        defer if (stt_engine) |*e| e.deinit();
-        var stt_backend: ?audio.SttBackend = null;
-        if (comptime serve_options.enable_stt) {
-            if (cfg.stt_model) |sp| {
-                const stt_img: [:0]const u8 = @embedFile("stt_kernel_image");
-                stt_engine = try audio.stt.cohere2.Cohere2Stt.open(gpa, io, sp, stt_img);
-                stt_engine.?.keep_warm_in_vram = cfg.stt_ttl_s > 0;
-                stt_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
-                stt_engine.?.residency_hook = sched.arbiter.asResourceHook(.stt);
-                sched.arbiter.register(.stt, .{
-                    .initial_state = .cold,
-                    .pinned_bytes = stt_engine.?.weights_bytes,
-                    .typical_vram_bytes = stt_engine.?.weights_bytes,
-                    .idle_ttl_ms = cfg.stt_ttl_s * 1000,
-                    .reload_cost_ms = 25.0,
-                    .evict_ctx = &stt_engine.?,
-                    .evictFn = audio.stt.cohere2.Cohere2Stt.evictCallback,
-                    .preloadAsyncFn = audio.stt.cohere2.Cohere2Stt.preloadCallback,
-                });
-                stt_backend = stt_engine.?.asSttBackend();
-                log.info("loaded Cohere Transcribe 2.0 Nano STT from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ sp, cfg.stt_ttl_s });
-            }
-        }
-
-        var tts_engine: ?audio.tts.voxtream3.Voxtream3Tts = null;
-        defer if (tts_engine) |*e| e.deinit();
-        var tts_backend: ?audio.TtsBackend = null;
-        if (comptime serve_options.enable_tts) {
-            if (cfg.tts_dir) |td| {
-                const mimi_path = cfg.tts_mimi orelse return error.InvalidArguments;
-                const tts_img: [:0]const u8 = @embedFile("tts_kernel_image");
-                tts_engine = try audio.tts.voxtream3.Voxtream3Tts.open(gpa, io, .{
-                    .model_dir = td,
-                    .mimi_path = mimi_path,
-                    .voices_dir = cfg.tts_voices_dir,
-                    .lexicon_path = cfg.tts_lexicon,
-                    .default_voice = cfg.tts_voice,
-                }, tts_img);
-                tts_engine.?.keep_warm_in_vram = cfg.tts_ttl_s > 0;
-                tts_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
-                tts_engine.?.residency_hook = sched.arbiter.asResourceHook(.tts);
-                sched.arbiter.register(.tts, .{
-                    .initial_state = .cold,
-                    .pinned_bytes = tts_engine.?.requiredVramBytes(),
-                    .typical_vram_bytes = tts_engine.?.requiredVramBytes(),
-                    .idle_ttl_ms = cfg.tts_ttl_s * 1000,
-                    .reload_cost_ms = 90.0,
-                    .evict_ctx = &tts_engine.?,
-                    .evictFn = audio.tts.voxtream3.Voxtream3Tts.evictCallback,
-                    .preloadAsyncFn = audio.tts.voxtream3.Voxtream3Tts.preloadCallback,
-                });
-                tts_backend = tts_engine.?.asBackend();
-                log.info("loaded VoXtream3 + Mimi TTS from {s} (0 MiB VRAM at rest, voice={s}, ttl={d}s)", .{ td, cfg.tts_voice, cfg.tts_ttl_s });
-            }
-        }
-
-        var jev_engine: ?audio.jev.engine.JevEngine = null;
-        defer if (jev_engine) |*e| e.deinit();
-        var jev_backend: ?audio.DecideBackend = null;
-        if (cfg.jev_model) |jp| {
-            jev_engine = try audio.jev.engine.JevEngine.open(gpa, io, jp, jev_kernel_image);
-            jev_engine.?.keep_warm_in_vram = cfg.jev_ttl_s > 0;
-            jev_engine.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
-            jev_engine.?.residency_hook = sched.arbiter.asResourceHook(.audio_decide);
-            sched.arbiter.register(.audio_decide, .{
-                .initial_state = .cold,
-                .pinned_bytes = jev_engine.?.weights_bytes,
-                .typical_vram_bytes = jev_engine.?.weights_bytes,
-                .idle_ttl_ms = cfg.jev_ttl_s * 1000,
-                .reload_cost_ms = 35.0,
-                .streaming_fallback_bytes = 120 << 20,
-                .evict_ctx = &jev_engine.?,
-                .evictFn = audio.jev.engine.JevEngine.evictCallback,
-                .preloadAsyncFn = audio.jev.engine.JevEngine.preloadCallback,
-            });
-            jev_backend = jev_engine.?.asBackend();
-            log.info("loaded Qwen-Audio-3.1-Jev-Tiny from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ jp, cfg.jev_ttl_s });
-        }
-
-        var image_pipe: ?image_gen.AutoPipeline = null;
-        defer if (image_pipe) |*p| p.deinit(gpa);
-        var image_backend: ?image_gen.ImageGenBackend = null;
-        var image_arbiter_registered = false;
-        if (cfg.image_dit) |dp| {
-            const tp = cfg.image_te orelse return error.InvalidArguments;
-            const vp = cfg.image_vae orelse return error.InvalidArguments;
-            const tk = cfg.image_tokenizer orelse return error.InvalidArguments;
-            image_pipe = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
-                .dit_path = dp,
-                .te_path = tp,
-                .vae_path = vp,
-                .tokenizer_dir = tk,
-                .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
-                .vram_hooks = sched.arbiter.asResourceHook(.image_gen),
-            });
-            sched.arbiter.register(.image_gen, .{
-                .initial_state = .cold,
-                .mode = .ephemeral,
-                .pinned_bytes = 0,
-                .idle_ttl_ms = 0,
-                .reload_cost_ms = 1100.0,
-            });
-            image_arbiter_registered = true;
-            image_backend = image_pipe.?.backend();
-            log.info("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ image_pipe.?.familyName(), dp });
-        }
-
-        var image_pipe2: ?image_gen.AutoPipeline = null;
-        defer if (image_pipe2) |*p| p.deinit(gpa);
-        var image_backend2: ?image_gen.ImageGenBackend = null;
-        if (cfg.image2_dit) |dp2| {
-            const tp2 = (cfg.image2_te orelse cfg.image_te) orelse return error.InvalidArguments;
-            const vp2 = cfg.image2_vae orelse return error.InvalidArguments;
-            const tk2 = (cfg.image2_tokenizer orelse cfg.image_tokenizer) orelse return error.InvalidArguments;
-            image_pipe2 = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
-                .dit_path = dp2,
-                .te_path = tp2,
-                .vae_path = vp2,
-                .tokenizer_dir = tk2,
-                .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
-                .vram_hooks = sched.arbiter.asResourceHook(.image_gen),
-            });
-            if (!image_arbiter_registered) {
-                sched.arbiter.register(.image_gen, .{
-                    .initial_state = .cold,
-                    .mode = .ephemeral,
-                    .pinned_bytes = 0,
-                    .idle_ttl_ms = 0,
-                    .reload_cost_ms = 1100.0,
-                });
-            }
-            image_backend2 = image_pipe2.?.backend();
-            log.info("loaded secondary {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ image_pipe2.?.familyName(), dp2 });
-        }
+        var aux: AuxEngines = .{};
+        defer aux.deinit(gpa);
+        try aux.open(gpa, io, cfg, &sched.arbiter);
 
         // Start dedicated background `copy_stream` DMA worker AFTER all auxiliary
         // engines so `defer dma_worker.stop()` joins cleanly before any engine deinit (`#88` Lot 3.4).
@@ -258,17 +360,8 @@ pub fn main(init: std.process.Init) Error!void {
             .ui_dir = cfg.ui_dir,
             .api_key = cfg.api_key,
             .max_vram_ceiling_mib = cfg.vram_max,
-            .audio_ctx = .{
-                .stt = stt_backend,
-                .tts = tts_backend,
-                .decide = jev_backend,
-                .stt_compiled = serve_options.enable_stt,
-                .tts_compiled = serve_options.enable_tts,
-            },
-            .image_ctx = .{
-                .backend = image_backend,
-                .extra_backends = .{ image_backend2, null, null },
-            },
+            .audio_ctx = aux.audioCtx(),
+            .image_ctx = aux.imageCtx(),
         });
     } else {
         const mtp_prefill_images = @import("mtp_prefill_images").images;

@@ -10,7 +10,11 @@
 //! merging per pre-tokenized chunk using a `StringHashMapUnmanaged` rank table.
 
 const std = @import("std");
+const root_tok = @import("root.zig");
 const Allocator = std.mem.Allocator;
+
+/// Reasoning effort mode shared with the serving layer (`off`, `low`, `high`, `xhigh`/`max`).
+pub const ReasoningEffort = root_tok.ReasoningEffort;
 
 /// Errors returned while loading or using a Tekken tokenizer.
 pub const Error = error{
@@ -20,6 +24,32 @@ pub const Error = error{
     InvalidBase64,
     InvalidVocab,
     OutOfMemory,
+};
+
+/// One historical assistant tool call formatted in Tekken v15 chat templates.
+pub const ChatToolCall = struct {
+    id: []const u8 = "",
+    name: []const u8,
+    arguments: []const u8 = "{}",
+};
+
+/// One message in a Tekken v15 multi-turn conversation.
+pub const ChatMessage = struct {
+    role: []const u8,
+    content: []const u8 = "",
+    reasoning_content: []const u8 = "",
+    tool_calls: []const ChatToolCall = &.{},
+    tool_call_id: []const u8 = "",
+    name: []const u8 = "",
+};
+
+/// Options for `TekkenTokenizer.encodeChatMessages`.
+pub const ChatOptions = struct {
+    reasoning_effort: ReasoningEffort = .high,
+    /// Optional JSON array string of OpenAI tool definitions (`[{"type":"function",...}]`).
+    tools_json: ?[]const u8 = null,
+    /// When true (default), emits the prompt ready for assistant completion.
+    add_generation_prompt: bool = true,
 };
 
 /// Loaded Tekken v15 tokenizer (`special_tokens` + base64 byte BPE `vocab`).
@@ -32,8 +62,20 @@ pub const TekkenTokenizer = struct {
     eos_id: u32,
     inst_open_id: u32,
     inst_close_id: u32,
+    tools_open_id: u32,
+    tools_close_id: u32,
+    tool_results_open_id: u32,
+    tool_results_close_id: u32,
+    tool_calls_id: u32,
     sys_open_id: u32,
     sys_close_id: u32,
+    tool_content_id: u32,
+    args_id: u32,
+    call_id_tok: u32,
+    think_open_id: u32,
+    think_close_id: u32,
+    settings_open_id: u32,
+    settings_close_id: u32,
     /// `token_bytes[id]` holds the raw UTF-8/byte payload for `id < vocab_size`.
     id_to_bytes: [][]const u8,
     /// `is_special[id]` is true for `id < num_special`.
@@ -141,8 +183,20 @@ pub const TekkenTokenizer = struct {
             .eos_id = special_to_id.get("</s>") orelse 2,
             .inst_open_id = special_to_id.get("[INST]") orelse 3,
             .inst_close_id = special_to_id.get("[/INST]") orelse 4,
+            .tools_open_id = special_to_id.get("[AVAILABLE_TOOLS]") orelse 5,
+            .tools_close_id = special_to_id.get("[/AVAILABLE_TOOLS]") orelse 6,
+            .tool_results_open_id = special_to_id.get("[TOOL_RESULTS]") orelse 7,
+            .tool_results_close_id = special_to_id.get("[/TOOL_RESULTS]") orelse 8,
+            .tool_calls_id = special_to_id.get("[TOOL_CALLS]") orelse 9,
             .sys_open_id = special_to_id.get("[SYSTEM_PROMPT]") orelse 17,
             .sys_close_id = special_to_id.get("[/SYSTEM_PROMPT]") orelse 18,
+            .tool_content_id = special_to_id.get("[TOOL_CONTENT]") orelse 19,
+            .args_id = special_to_id.get("[ARGS]") orelse 32,
+            .call_id_tok = special_to_id.get("[CALL_ID]") orelse 33,
+            .think_open_id = special_to_id.get("[THINK]") orelse 34,
+            .think_close_id = special_to_id.get("[/THINK]") orelse 35,
+            .settings_open_id = special_to_id.get("[MODEL_SETTINGS]") orelse 36,
+            .settings_close_id = special_to_id.get("[/MODEL_SETTINGS]") orelse 37,
             .id_to_bytes = id_to_bytes,
             .is_special = is_special,
             .bytes_to_rank = bytes_to_rank,
@@ -159,19 +213,27 @@ pub const TekkenTokenizer = struct {
         self.* = undefined;
     }
 
+    /// Conservative pre-BPE byte ceiling check (1 token is at most ~32 bytes in Tekken).
+    pub fn exceedsMaxContextBytes(_: *const TekkenTokenizer, byte_len: usize, max_ctx: u32) bool {
+        return byte_len > @as(usize, max_ctx) * 32;
+    }
+
+    /// Appends plain BPE-encoded `text` into `out` (never matches special control tokens; anti-injection safe).
+    pub fn encodeInto(self: *const TekkenTokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) Allocator.Error!void {
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const end = nextChunkEnd(text, pos);
+            try self.encodeChunk(gpa, text[pos..end], out);
+            pos = end;
+        }
+    }
+
     /// Encodes `text` into Tekken token IDs (optionally prepending BOS `<s>`).
     pub fn encode(self: *const TekkenTokenizer, gpa: Allocator, text: []const u8, add_bos: bool) Allocator.Error![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
         if (add_bos) try out.append(gpa, self.bos_id);
-
-        // Split into Tekken-compatible word/number/punct/whitespace chunks and BPE-merge each.
-        var pos: usize = 0;
-        while (pos < text.len) {
-            const end = nextChunkEnd(text, pos);
-            try self.encodeChunk(gpa, text[pos..end], &out);
-            pos = end;
-        }
+        try self.encodeInto(gpa, text, &out);
         return out.toOwnedSlice(gpa);
     }
 
@@ -182,13 +244,114 @@ pub const TekkenTokenizer = struct {
         errdefer out.deinit(gpa);
         try out.append(gpa, self.bos_id);
         try out.append(gpa, self.inst_open_id);
-        var pos: usize = 0;
-        while (pos < prompt.len) {
-            const end = nextChunkEnd(prompt, pos);
-            try self.encodeChunk(gpa, prompt[pos..end], &out);
-            pos = end;
-        }
+        try self.encodeInto(gpa, prompt, &out);
         try out.append(gpa, self.inst_close_id);
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Encodes a full multi-turn Mistral v15 (Tekken v15) conversation with
+    /// `[MODEL_SETTINGS]` (`reasoning_effort` = `low`/`high`/`max`), `[SYSTEM_PROMPT]`,
+    /// `[AVAILABLE_TOOLS]`, `[INST]`/`[/INST]`, `[THINK]`/`[/THINK]`,
+    /// `[TOOL_CALLS]`/`[CALL_ID]`/`[ARGS]`, and `[TOOL_RESULTS]`/`[TOOL_CONTENT]`.
+    pub fn encodeChatMessages(
+        self: *const TekkenTokenizer,
+        gpa: Allocator,
+        messages: []const ChatMessage,
+        opts: ChatOptions,
+    ) (Allocator.Error || error{InvalidRole})![]u32 {
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(gpa);
+
+        try out.append(gpa, self.bos_id);
+
+        // 1. Optional `[MODEL_SETTINGS]` block for Mistral 5 tunable reasoning effort.
+        // `tekken.json` declares `model_settings_builder.reasoning_effort = ["low", "high", "max"]`
+        // with `accepts_none = true`, `default = "high"`.
+        const settings_json: ?[]const u8 = switch (opts.reasoning_effort) {
+            .low => "{\"reasoning_effort\":\"low\"}",
+            .high => "{\"reasoning_effort\":\"high\"}",
+            .xhigh => "{\"reasoning_effort\":\"max\"}",
+            .off => "{\"reasoning_effort\":null}",
+        };
+        if (settings_json) |sj| {
+            try out.append(gpa, self.settings_open_id);
+            try self.encodeInto(gpa, sj, &out);
+            try out.append(gpa, self.settings_close_id);
+        }
+
+        // 2. Leading system / developer messages merged into one `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`.
+        var idx: usize = 0;
+        var has_leading_sys = false;
+        while (idx < messages.len and (std.mem.eql(u8, messages[idx].role, "system") or std.mem.eql(u8, messages[idx].role, "developer"))) : (idx += 1) {
+            if (messages[idx].content.len == 0) continue;
+            if (!has_leading_sys) {
+                try out.append(gpa, self.sys_open_id);
+                has_leading_sys = true;
+            } else {
+                try self.encodeInto(gpa, "\n\n", &out);
+            }
+            try self.encodeInto(gpa, messages[idx].content, &out);
+        }
+        if (has_leading_sys) {
+            try out.append(gpa, self.sys_close_id);
+        }
+
+        // 3. Optional `[AVAILABLE_TOOLS]<json_array>[/AVAILABLE_TOOLS]`.
+        if (opts.tools_json) |tj| {
+            if (tj.len > 0) {
+                try out.append(gpa, self.tools_open_id);
+                try self.encodeInto(gpa, tj, &out);
+                try out.append(gpa, self.tools_close_id);
+            }
+        }
+
+        // 4. Conversation turns.
+        while (idx < messages.len) : (idx += 1) {
+            const msg = messages[idx];
+            if (std.mem.eql(u8, msg.role, "user")) {
+                try out.append(gpa, self.inst_open_id);
+                try self.encodeInto(gpa, msg.content, &out);
+                try out.append(gpa, self.inst_close_id);
+            } else if (std.mem.eql(u8, msg.role, "assistant")) {
+                if (msg.reasoning_content.len > 0) {
+                    try out.append(gpa, self.think_open_id);
+                    try self.encodeInto(gpa, msg.reasoning_content, &out);
+                    try out.append(gpa, self.think_close_id);
+                }
+                if (msg.content.len > 0) {
+                    try self.encodeInto(gpa, msg.content, &out);
+                }
+                for (msg.tool_calls) |tc| {
+                    try out.append(gpa, self.tool_calls_id);
+                    try self.encodeInto(gpa, tc.name, &out);
+                    if (tc.id.len > 0) {
+                        try out.append(gpa, self.call_id_tok);
+                        try self.encodeInto(gpa, tc.id, &out);
+                    }
+                    try out.append(gpa, self.args_id);
+                    const args = if (tc.arguments.len > 0) tc.arguments else "{}";
+                    try self.encodeInto(gpa, args, &out);
+                }
+                try out.append(gpa, self.eos_id);
+            } else if (std.mem.eql(u8, msg.role, "tool")) {
+                try out.append(gpa, self.tool_results_open_id);
+                if (msg.tool_call_id.len > 0) {
+                    try out.append(gpa, self.call_id_tok);
+                    try self.encodeInto(gpa, msg.tool_call_id, &out);
+                }
+                try out.append(gpa, self.tool_content_id);
+                try self.encodeInto(gpa, msg.content, &out);
+                try out.append(gpa, self.tool_results_close_id);
+            } else if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
+                try out.append(gpa, self.sys_open_id);
+                try self.encodeInto(gpa, msg.content, &out);
+                try out.append(gpa, self.sys_close_id);
+            } else {
+                return error.InvalidRole;
+            }
+        }
+
+        _ = opts.add_generation_prompt;
         return out.toOwnedSlice(gpa);
     }
 
@@ -309,16 +472,397 @@ fn nextChunkEnd(s: []const u8, start: usize) usize {
     return i;
 }
 
+/// Zero-allocation incremental UTF-8 decoder buffering incomplete multi-byte
+/// sequences split across byte-level Tekken BPE tokens.
+pub const Utf8StreamDecoder = struct {
+    pending: [4]u8 = @splat(0),
+    pending_len: u8 = 0,
+
+    /// Decodes `bytes` together with any buffered trailing prefix into `out`,
+    /// guaranteeing `out` receives only valid UTF-8 sequences.
+    pub fn push(self: *Utf8StreamDecoder, gpa: Allocator, bytes: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
+        if (bytes.len == 0) return;
+
+        // Fast path: no buffered tail and `bytes` is pure valid UTF-8.
+        if (self.pending_len == 0 and std.unicode.utf8ValidateSlice(bytes)) {
+            try out.appendSlice(gpa, bytes);
+            return;
+        }
+
+        // Stack-fast path for typical token pieces (<= 252 bytes).
+        var stack_buf: [256]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |hb| gpa.free(hb);
+
+        const total_len: usize = @as(usize, self.pending_len) + bytes.len;
+        const combined: []u8 = if (total_len <= stack_buf.len)
+            stack_buf[0..total_len]
+        else blk: {
+            const hb = try gpa.alloc(u8, total_len);
+            heap_buf = hb;
+            break :blk hb;
+        };
+
+        if (self.pending_len > 0) {
+            @memcpy(combined[0..self.pending_len], self.pending[0..self.pending_len]);
+        }
+        @memcpy(combined[self.pending_len..], bytes);
+        self.pending_len = 0;
+
+        var pos: usize = 0;
+        while (pos < combined.len) {
+            const b = combined[pos];
+            if (b < 0x80) {
+                try out.append(gpa, b);
+                pos += 1;
+                continue;
+            }
+            const seq_len: usize = std.unicode.utf8ByteSequenceLength(b) catch {
+                try out.appendSlice(gpa, "\u{FFFD}");
+                pos += 1;
+                continue;
+            };
+            if (pos + seq_len > combined.len) {
+                const rem = combined.len - pos;
+                // Only buffer valid continuation prefix bytes; emit replacement if already corrupt.
+                var valid_prefix = true;
+                for (combined[pos + 1 ..]) |cb| {
+                    if ((cb & 0xC0) != 0x80) {
+                        valid_prefix = false;
+                        break;
+                    }
+                }
+                if (valid_prefix and rem < self.pending.len) {
+                    @memcpy(self.pending[0..rem], combined[pos..]);
+                    self.pending_len = @intCast(rem);
+                    break;
+                }
+                try out.appendSlice(gpa, "\u{FFFD}");
+                pos += 1;
+                continue;
+            }
+            if (std.unicode.utf8ValidateSlice(combined[pos .. pos + seq_len])) {
+                try out.appendSlice(gpa, combined[pos .. pos + seq_len]);
+                pos += seq_len;
+            } else {
+                try out.appendSlice(gpa, "\u{FFFD}");
+                pos += 1;
+            }
+        }
+    }
+
+    /// Flushes any dangling incomplete UTF-8 sequence at stream end as U+FFFD.
+    pub fn flush(self: *Utf8StreamDecoder, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
+        if (self.pending_len > 0) {
+            self.pending_len = 0;
+            try out.appendSlice(gpa, "\u{FFFD}");
+        }
+    }
+};
+
+/// A parsed Tekken v15 tool call (`[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}`).
+pub const ParsedToolCall = struct {
+    id: []u8,
+    name: []u8,
+    arguments: []u8,
+
+    /// Releases owned buffers.
+    pub fn deinit(self: *ParsedToolCall, gpa: Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.name);
+        gpa.free(self.arguments);
+    }
+};
+
+/// Token-ID-driven streaming parser for Mistral v15 (Tekken v15) responses.
+///
+/// Splits `[THINK]...[/THINK]` into `reasoning` vs `content` channels with
+/// UTF-8 boundary buffering and extracts `[TOOL_CALLS]<name>[CALL_ID]<id>[ARGS]<json>`
+/// (plus JSON-array fallback `[TOOL_CALLS][{"name":...,"arguments":...}]`) into
+/// structured `ParsedToolCall`s.
+pub const StreamParser = struct {
+    /// Current token stream channel / accumulation state.
+    pub const State = enum {
+        content,
+        thinking,
+        tool_name,
+        tool_call_id,
+        tool_args,
+    };
+
+    gpa: Allocator,
+    state: State = .content,
+    utf8_dec: Utf8StreamDecoder = .{},
+    utf8_scratch: std.ArrayList(u8) = .empty,
+    tool_name_buf: std.ArrayList(u8) = .empty,
+    tool_id_buf: std.ArrayList(u8) = .empty,
+    tool_args_buf: std.ArrayList(u8) = .empty,
+    call_count: u32 = 0,
+    thinking_tokens: u32 = 0,
+
+    /// Initializes a Tekken v15 streaming parser.
+    pub fn init(gpa: Allocator) StreamParser {
+        return .{ .gpa = gpa };
+    }
+
+    /// Releases all internal accumulation buffers.
+    pub fn deinit(self: *StreamParser) void {
+        self.utf8_scratch.deinit(self.gpa);
+        self.tool_name_buf.deinit(self.gpa);
+        self.tool_id_buf.deinit(self.gpa);
+        self.tool_args_buf.deinit(self.gpa);
+    }
+
+    /// Feeds one generated token ID, invoking callbacks immediately for UTF-8
+    /// reasoning/content chunks or completed tool calls.
+    pub fn feedToken(
+        self: *StreamParser,
+        tok: *const TekkenTokenizer,
+        tid: u32,
+        ctx: anytype,
+        onReasoning: fn (@TypeOf(ctx), []const u8) anyerror!void,
+        onContent: fn (@TypeOf(ctx), []const u8) anyerror!void,
+        onToolCall: fn (@TypeOf(ctx), u32, *const ParsedToolCall) anyerror!void,
+    ) anyerror!void {
+        if (tid == tok.think_open_id) {
+            try self.flushText(ctx, onReasoning, onContent);
+            self.state = .thinking;
+            return;
+        }
+        if (tid == tok.think_close_id) {
+            try self.flushText(ctx, onReasoning, onContent);
+            self.state = .content;
+            return;
+        }
+        if (tid == tok.tool_calls_id) {
+            try self.flushText(ctx, onReasoning, onContent);
+            if (self.isInTool()) {
+                try self.emitPendingTools(ctx, onToolCall);
+            }
+            self.clearToolBuffers();
+            self.state = .tool_name;
+            return;
+        }
+        if (tid == tok.call_id_tok and self.state == .tool_name) {
+            self.state = .tool_call_id;
+            return;
+        }
+        if (tid == tok.args_id and (self.state == .tool_name or self.state == .tool_call_id)) {
+            self.state = .tool_args;
+            return;
+        }
+        if (tid >= tok.vocab_size or tok.is_special[tid]) {
+            return;
+        }
+
+        const piece_bytes = tok.piece(tid);
+        switch (self.state) {
+            .thinking => {
+                self.thinking_tokens += 1;
+                self.utf8_scratch.clearRetainingCapacity();
+                try self.utf8_dec.push(self.gpa, piece_bytes, &self.utf8_scratch);
+                if (self.utf8_scratch.items.len > 0) {
+                    try onReasoning(ctx, self.utf8_scratch.items);
+                }
+            },
+            .content => {
+                self.utf8_scratch.clearRetainingCapacity();
+                try self.utf8_dec.push(self.gpa, piece_bytes, &self.utf8_scratch);
+                if (self.utf8_scratch.items.len > 0) {
+                    try onContent(ctx, self.utf8_scratch.items);
+                }
+            },
+            .tool_name => try self.tool_name_buf.appendSlice(self.gpa, piece_bytes),
+            .tool_call_id => try self.tool_id_buf.appendSlice(self.gpa, piece_bytes),
+            .tool_args => try self.tool_args_buf.appendSlice(self.gpa, piece_bytes),
+        }
+    }
+
+    /// Flushes any trailing UTF-8 bytes and emits any pending tool call(s) at EOS.
+    pub fn finish(
+        self: *StreamParser,
+        ctx: anytype,
+        onReasoning: fn (@TypeOf(ctx), []const u8) anyerror!void,
+        onContent: fn (@TypeOf(ctx), []const u8) anyerror!void,
+        onToolCall: fn (@TypeOf(ctx), u32, *const ParsedToolCall) anyerror!void,
+    ) anyerror!void {
+        try self.flushText(ctx, onReasoning, onContent);
+        if (self.isInTool()) {
+            try self.emitPendingTools(ctx, onToolCall);
+            self.clearToolBuffers();
+            self.state = .content;
+        }
+    }
+
+    fn isInTool(self: *const StreamParser) bool {
+        return self.state == .tool_name or self.state == .tool_call_id or self.state == .tool_args;
+    }
+
+    fn clearToolBuffers(self: *StreamParser) void {
+        self.tool_name_buf.clearRetainingCapacity();
+        self.tool_id_buf.clearRetainingCapacity();
+        self.tool_args_buf.clearRetainingCapacity();
+    }
+
+    fn flushText(
+        self: *StreamParser,
+        ctx: anytype,
+        onReasoning: fn (@TypeOf(ctx), []const u8) anyerror!void,
+        onContent: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) anyerror!void {
+        self.utf8_scratch.clearRetainingCapacity();
+        try self.utf8_dec.flush(self.gpa, &self.utf8_scratch);
+        if (self.utf8_scratch.items.len == 0) return;
+        switch (self.state) {
+            .thinking => try onReasoning(ctx, self.utf8_scratch.items),
+            .content => try onContent(ctx, self.utf8_scratch.items),
+            .tool_name, .tool_call_id, .tool_args => {},
+        }
+    }
+
+    fn emitPendingTools(
+        self: *StreamParser,
+        ctx: anytype,
+        onToolCall: fn (@TypeOf(ctx), u32, *const ParsedToolCall) anyerror!void,
+    ) anyerror!void {
+        const raw_name = std.mem.trim(u8, self.tool_name_buf.items, " \t\r\n");
+        const raw_id = std.mem.trim(u8, self.tool_id_buf.items, " \t\r\n");
+        const raw_args = std.mem.trim(u8, self.tool_args_buf.items, " \t\r\n");
+        if (raw_name.len == 0) return;
+
+        // Fallback: legacy/JSON array format `[TOOL_CALLS][{"name":...,"arguments":...}]` without `[ARGS]`.
+        if (self.state == .tool_name and (raw_name[0] == '[' or raw_name[0] == '{')) {
+            if (try self.tryEmitJsonTools(raw_name, ctx, onToolCall)) return;
+        }
+
+        // Native Mistral v11-v15 format: `[TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json>`.
+        const id_owned: []u8 = if (raw_id.len > 0)
+            try self.gpa.dupe(u8, raw_id)
+        else blk: {
+            var id_buf: [32]u8 = undefined;
+            const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
+            break :blk try self.gpa.dupe(u8, s);
+        };
+        errdefer self.gpa.free(id_owned);
+
+        const name_owned = try self.gpa.dupe(u8, raw_name);
+        errdefer self.gpa.free(name_owned);
+
+        const args_owned = try normalizeArgsJson(self.gpa, raw_args);
+        errdefer self.gpa.free(args_owned);
+
+        var call: ParsedToolCall = .{
+            .id = id_owned,
+            .name = name_owned,
+            .arguments = args_owned,
+        };
+        defer call.deinit(self.gpa);
+
+        const idx = self.call_count;
+        self.call_count += 1;
+        try onToolCall(ctx, idx, &call);
+    }
+
+    fn tryEmitJsonTools(
+        self: *StreamParser,
+        raw: []const u8,
+        ctx: anytype,
+        onToolCall: fn (@TypeOf(ctx), u32, *const ParsedToolCall) anyerror!void,
+    ) anyerror!bool {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return false;
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .array => |arr| {
+                var emitted = false;
+                for (arr.items) |item| {
+                    if (try self.emitOneJsonToolObject(item, ctx, onToolCall)) emitted = true;
+                }
+                return emitted;
+            },
+            .object => return self.emitOneJsonToolObject(parsed.value, ctx, onToolCall),
+            else => return false,
+        }
+    }
+
+    fn emitOneJsonToolObject(
+        self: *StreamParser,
+        val: std.json.Value,
+        ctx: anytype,
+        onToolCall: fn (@TypeOf(ctx), u32, *const ParsedToolCall) anyerror!void,
+    ) anyerror!bool {
+        if (val != .object) return false;
+        const obj = val.object;
+        const name_v = obj.get("name") orelse return false;
+        if (name_v != .string or name_v.string.len == 0) return false;
+
+        const id_owned: []u8 = if (obj.get("id")) |iv| (if (iv == .string and iv.string.len > 0)
+            try self.gpa.dupe(u8, iv.string)
+        else blk: {
+            var id_buf: [32]u8 = undefined;
+            const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
+            break :blk try self.gpa.dupe(u8, s);
+        }) else blk: {
+            var id_buf: [32]u8 = undefined;
+            const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
+            break :blk try self.gpa.dupe(u8, s);
+        };
+        errdefer self.gpa.free(id_owned);
+
+        const name_owned = try self.gpa.dupe(u8, name_v.string);
+        errdefer self.gpa.free(name_owned);
+
+        const args_owned: []u8 = if (obj.get("arguments")) |av| switch (av) {
+            .object => try std.json.Stringify.valueAlloc(self.gpa, av, .{}),
+            .string => |s| try normalizeArgsJson(self.gpa, s),
+            else => try self.gpa.dupe(u8, "{}"),
+        } else try self.gpa.dupe(u8, "{}");
+        errdefer self.gpa.free(args_owned);
+
+        var call: ParsedToolCall = .{
+            .id = id_owned,
+            .name = name_owned,
+            .arguments = args_owned,
+        };
+        defer call.deinit(self.gpa);
+
+        const idx = self.call_count;
+        self.call_count += 1;
+        try onToolCall(ctx, idx, &call);
+        return true;
+    }
+};
+
+fn normalizeArgsJson(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return gpa.dupe(u8, "{}");
+    if (std.unicode.utf8ValidateSlice(trimmed)) return gpa.dupe(u8, trimmed);
+    return gpa.dupe(u8, "{}");
+}
+
 test "TekkenTokenizer parses minimal JSON and round-trips BPE" {
     const gpa = std.testing.allocator;
     const sample =
         \\{
-        \\  "config": { "default_num_special_tokens": 10, "default_vocab_size": 20 },
+        \\  "config": { "default_num_special_tokens": 40, "default_vocab_size": 50 },
         \\  "special_tokens": [
         \\    { "rank": 1, "token_str": "<s>", "is_control": true },
         \\    { "rank": 2, "token_str": "</s>", "is_control": true },
         \\    { "rank": 3, "token_str": "[INST]", "is_control": true },
-        \\    { "rank": 4, "token_str": "[/INST]", "is_control": true }
+        \\    { "rank": 4, "token_str": "[/INST]", "is_control": true },
+        \\    { "rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": true },
+        \\    { "rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": true },
+        \\    { "rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true },
+        \\    { "rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true },
+        \\    { "rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true },
+        \\    { "rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true },
+        \\    { "rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true },
+        \\    { "rank": 19, "token_str": "[TOOL_CONTENT]", "is_control": true },
+        \\    { "rank": 32, "token_str": "[ARGS]", "is_control": true },
+        \\    { "rank": 33, "token_str": "[CALL_ID]", "is_control": true },
+        \\    { "rank": 34, "token_str": "[THINK]", "is_control": false },
+        \\    { "rank": 35, "token_str": "[/THINK]", "is_control": false },
+        \\    { "rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true },
+        \\    { "rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true }
         \\  ],
         \\  "vocab": [
         \\    { "rank": 0, "token_bytes": "aA==" },
@@ -333,9 +877,198 @@ test "TekkenTokenizer parses minimal JSON and round-trips BPE" {
 
     const ids = try tok.encode(gpa, "hi hi", true);
     defer gpa.free(ids);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 13, 12, 13 }, ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 43, 42, 43 }, ids);
 
     const dec = try tok.decode(gpa, ids, true);
     defer gpa.free(dec);
     try std.testing.expectEqualStrings("hi hi", dec);
+}
+
+test "Tekken v15 encodeChatMessages formats multi-turn, reasoning_effort, and tools" {
+    const gpa = std.testing.allocator;
+    // Build a tiny synthetic Tekken v15 vocab containing all 128 ASCII bytes so any text encodes cleanly.
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(gpa);
+    try json_buf.appendSlice(gpa,
+        \\{"config":{"default_num_special_tokens":40,"default_vocab_size":200},
+        \\"special_tokens":[
+        \\  {"rank":1,"token_str":"<s>","is_control":true},
+        \\  {"rank":2,"token_str":"</s>","is_control":true},
+        \\  {"rank":3,"token_str":"[INST]","is_control":true},
+        \\  {"rank":4,"token_str":"[/INST]","is_control":true},
+        \\  {"rank":5,"token_str":"[AVAILABLE_TOOLS]","is_control":true},
+        \\  {"rank":6,"token_str":"[/AVAILABLE_TOOLS]","is_control":true},
+        \\  {"rank":7,"token_str":"[TOOL_RESULTS]","is_control":true},
+        \\  {"rank":8,"token_str":"[/TOOL_RESULTS]","is_control":true},
+        \\  {"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},
+        \\  {"rank":17,"token_str":"[SYSTEM_PROMPT]","is_control":true},
+        \\  {"rank":18,"token_str":"[/SYSTEM_PROMPT]","is_control":true},
+        \\  {"rank":19,"token_str":"[TOOL_CONTENT]","is_control":true},
+        \\  {"rank":32,"token_str":"[ARGS]","is_control":true},
+        \\  {"rank":33,"token_str":"[CALL_ID]","is_control":true},
+        \\  {"rank":34,"token_str":"[THINK]","is_control":false},
+        \\  {"rank":35,"token_str":"[/THINK]","is_control":false},
+        \\  {"rank":36,"token_str":"[MODEL_SETTINGS]","is_control":true},
+        \\  {"rank":37,"token_str":"[/MODEL_SETTINGS]","is_control":true}
+        \\],"vocab":[
+    );
+    const enc = std.base64.standard.Encoder;
+    for (0..128) |b| {
+        if (b > 0) try json_buf.append(gpa, ',');
+        var b64: [4]u8 = undefined;
+        const src = [_]u8{@intCast(b)};
+        const s = enc.encode(&b64, &src);
+        try json_buf.print(gpa, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, s });
+    }
+    try json_buf.appendSlice(gpa, "]}");
+
+    var tok = try TekkenTokenizer.parseSlice(gpa, json_buf.items);
+    defer tok.deinit();
+
+    const msgs = [_]ChatMessage{
+        .{ .role = "system", .content = "Be concise." },
+        .{ .role = "user", .content = "Weather in Paris?" },
+        .{
+            .role = "assistant",
+            .reasoning_content = "call tool",
+            .tool_calls = &.{.{ .id = "abc123", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}" }},
+        },
+        .{ .role = "tool", .tool_call_id = "abc123", .content = "18C sunny" },
+        .{ .role = "assistant", .content = "18C and sunny." },
+        .{ .role = "user", .content = "Thanks!" },
+    };
+    const ids = try tok.encodeChatMessages(gpa, &msgs, .{
+        .reasoning_effort = .xhigh,
+        .tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}]",
+    });
+    defer gpa.free(ids);
+
+    // Decode WITH special tokens so we can verify the exact wire structure.
+    const wire = try tok.decode(gpa, ids, false);
+    defer gpa.free(wire);
+    try std.testing.expectEqualStrings(
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\":\"max\"}[/MODEL_SETTINGS]" ++
+            "[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT]" ++
+            "[AVAILABLE_TOOLS][{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}][/AVAILABLE_TOOLS]" ++
+            "[INST]Weather in Paris?[/INST]" ++
+            "[THINK]call tool[/THINK][TOOL_CALLS]get_weather[CALL_ID]abc123[ARGS]{\"city\":\"Paris\"}</s>" ++
+            "[TOOL_RESULTS][CALL_ID]abc123[TOOL_CONTENT]18C sunny[/TOOL_RESULTS]" ++
+            "18C and sunny.</s>" ++
+            "[INST]Thanks![/INST]",
+        wire,
+    );
+}
+
+test "Tekken StreamParser splits [THINK], [TOOL_CALLS] native/JSON, and multi-byte UTF-8" {
+    const gpa = std.testing.allocator;
+    // Build synthetic vocab with raw byte tokens for all 256 byte values (tests split multi-byte UTF-8!).
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(gpa);
+    try json_buf.appendSlice(gpa,
+        \\{"config":{"default_num_special_tokens":40,"default_vocab_size":300},
+        \\"special_tokens":[
+        \\  {"rank":1,"token_str":"<s>","is_control":true},
+        \\  {"rank":2,"token_str":"</s>","is_control":true},
+        \\  {"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},
+        \\  {"rank":32,"token_str":"[ARGS]","is_control":true},
+        \\  {"rank":33,"token_str":"[CALL_ID]","is_control":true},
+        \\  {"rank":34,"token_str":"[THINK]","is_control":false},
+        \\  {"rank":35,"token_str":"[/THINK]","is_control":false}
+        \\],"vocab":[
+    );
+    const enc = std.base64.standard.Encoder;
+    for (0..256) |b| {
+        if (b > 0) try json_buf.append(gpa, ',');
+        var b64: [4]u8 = undefined;
+        const src = [_]u8{@intCast(b)};
+        const s = enc.encode(&b64, &src);
+        try json_buf.print(gpa, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, s });
+    }
+    try json_buf.appendSlice(gpa, "]}");
+
+    var tok = try TekkenTokenizer.parseSlice(gpa, json_buf.items);
+    defer tok.deinit();
+
+    const Sink = struct {
+        gpa: Allocator,
+        reasoning: std.ArrayList(u8) = .empty,
+        content: std.ArrayList(u8) = .empty,
+        calls: std.ArrayList(ParsedToolCall) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.reasoning.deinit(self.gpa);
+            self.content.deinit(self.gpa);
+            for (self.calls.items) |*c| c.deinit(self.gpa);
+            self.calls.deinit(self.gpa);
+        }
+
+        fn onR(self: *@This(), s: []const u8) anyerror!void {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(s));
+            try self.reasoning.appendSlice(self.gpa, s);
+        }
+        fn onC(self: *@This(), s: []const u8) anyerror!void {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(s));
+            try self.content.appendSlice(self.gpa, s);
+        }
+        fn onT(self: *@This(), _: u32, call: *const ParsedToolCall) anyerror!void {
+            const id_d = try self.gpa.dupe(u8, call.id);
+            errdefer self.gpa.free(id_d);
+            const nm_d = try self.gpa.dupe(u8, call.name);
+            errdefer self.gpa.free(nm_d);
+            const ar_d = try self.gpa.dupe(u8, call.arguments);
+            errdefer self.gpa.free(ar_d);
+            try self.calls.append(self.gpa, .{ .id = id_d, .name = nm_d, .arguments = ar_d });
+        }
+    };
+
+    // Case 1: [THINK]café[/THINK]résumé[TOOL_CALLS]ls[CALL_ID]c1[ARGS]{"p":"."}[TOOL_CALLS]pwd[ARGS]{}
+    var seq: std.ArrayList(u32) = .empty;
+    defer seq.deinit(gpa);
+    try seq.append(gpa, tok.think_open_id);
+    for ("caf\xc3\xa9") |b| try seq.append(gpa, tok.num_special + b);
+    try seq.append(gpa, tok.think_close_id);
+    for ("r\xc3\xa9sum\xc3\xa9") |b| try seq.append(gpa, tok.num_special + b);
+    try seq.append(gpa, tok.tool_calls_id);
+    for ("ls") |b| try seq.append(gpa, tok.num_special + b);
+    try seq.append(gpa, tok.call_id_tok);
+    for ("c1") |b| try seq.append(gpa, tok.num_special + b);
+    try seq.append(gpa, tok.args_id);
+    for ("{\"p\":\".\"}") |b| try seq.append(gpa, tok.num_special + b);
+    try seq.append(gpa, tok.tool_calls_id);
+    for ("pwd") |b| try seq.append(gpa, tok.num_special + b);
+    try seq.append(gpa, tok.args_id);
+    for ("{}") |b| try seq.append(gpa, tok.num_special + b);
+
+    var sink: Sink = .{ .gpa = gpa };
+    defer sink.deinit();
+    var sp = StreamParser.init(gpa);
+    defer sp.deinit();
+    for (seq.items) |tid| {
+        try sp.feedToken(&tok, tid, &sink, Sink.onR, Sink.onC, Sink.onT);
+    }
+    try sp.finish(&sink, Sink.onR, Sink.onC, Sink.onT);
+
+    try std.testing.expectEqualStrings("café", sink.reasoning.items);
+    try std.testing.expectEqualStrings("résumé", sink.content.items);
+    try std.testing.expectEqual(@as(usize, 2), sink.calls.items.len);
+    try std.testing.expectEqualStrings("c1", sink.calls.items[0].id);
+    try std.testing.expectEqualStrings("ls", sink.calls.items[0].name);
+    try std.testing.expectEqualStrings("{\"p\":\".\"}", sink.calls.items[0].arguments);
+    try std.testing.expectEqualStrings("call_2", sink.calls.items[1].id);
+    try std.testing.expectEqualStrings("pwd", sink.calls.items[1].name);
+    try std.testing.expectEqualStrings("{}", sink.calls.items[1].arguments);
+
+    // Case 2: JSON-array fallback `[TOOL_CALLS][{"name":"ping","arguments":{"host":"127.0.0.1"}}]`
+    var sink2: Sink = .{ .gpa = gpa };
+    defer sink2.deinit();
+    var sp2 = StreamParser.init(gpa);
+    defer sp2.deinit();
+    try sp2.feedToken(&tok, tok.tool_calls_id, &sink2, Sink.onR, Sink.onC, Sink.onT);
+    for ("{\"name\":\"ping\",\"arguments\":{\"host\":\"127.0.0.1\"}}") |b| {
+        try sp2.feedToken(&tok, tok.num_special + b, &sink2, Sink.onR, Sink.onC, Sink.onT);
+    }
+    try sp2.finish(&sink2, Sink.onR, Sink.onC, Sink.onT);
+    try std.testing.expectEqual(@as(usize, 1), sink2.calls.items.len);
+    try std.testing.expectEqualStrings("ping", sink2.calls.items[0].name);
+    try std.testing.expectEqualStrings("{\"host\":\"127.0.0.1\"}", sink2.calls.items[0].arguments);
 }

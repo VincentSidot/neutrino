@@ -474,15 +474,18 @@ fn routeAndDispatchPrefillMoE(
     promote_len: *usize,
     stats: *PrefillStats,
 ) cuda.Error!struct { n_uniq_hot: u32, n_stream: u32, n_cold_jobs: usize } {
-    eng.lru_tick += 1;
+    // Gentle bounded decay per prefill chunk so multi-chunk prefills of the same
+    // prompt do not wipe out chunk 0's scores on chunk 1.
+    eng.cache.policy.decaySlot(moe_slot, @min(n_tok, 16));
 
-    // Pass 1: O(R * 10) histogram over 512 experts
+    // Pass 1: O(R * 10) histogram over 512 experts + W-TinyLFU prefill score accumulation
     var counts: [num_experts]u32 = @splat(0);
     var active_eids: [num_experts]u16 = undefined;
     var n_active: usize = 0;
 
-    for (top_ids[0 .. n_tok * 10]) |raw_eid| {
+    for (top_ids[0 .. n_tok * 10], top_weights[0 .. n_tok * 10]) |raw_eid, wt| {
         const eid: u16 = @intCast(raw_eid);
+        eng.cache.policy.recordPrefillAccess(moe_slot, eid, wt);
         if (counts[eid] == 0) {
             active_eids[n_active] = eid;
             n_active += 1;
@@ -510,9 +513,8 @@ fn routeAndDispatchPrefillMoE(
 
     for (active_eids[0..n_active]) |eid| {
         const cnt = counts[eid];
-        const slab = eng.slab_map[moe_slot][eid];
+        const slab = eng.cache.policy.slab_map[moe_slot][eid];
         if (slab != cold_sentinel) {
-            eng.slab_last_used[slab] = eng.lru_tick;
             is_gpu[eid] = true;
             h_slabs[n_uniq_hot] = slab;
             h_offsets[n_uniq_hot] = gpu_slot_cur;
@@ -543,8 +545,9 @@ fn routeAndDispatchPrefillMoE(
     // Adaptive GPU/CPU cold split: offload heavy cold experts (`cnt >= pcie_stream_min_cnt`)
     // to 4-slab dedicated `copy_stream` PCIe streaming (`~0.55 ms/expert` overlapped with
     // Mixer + Shared + Hot GPU + previous streamed expert's `w1/w2`!) vs 8-core CPU AVX2.
+    const effective_pcie_min: u32 = if (eng.cpu_pool.n_workers == 0) 1 else pcie_stream_min_cnt;
     var n_stream: u32 = 0;
-    if (pcie_stream_min_cnt == 1) {
+    if (effective_pcie_min == 1) {
         // Force ALL cold experts onto GPU PCIe streaming (diagnostic / pure-PCIe mode!)
         for (cold_list[0..n_cold_total]) |c| {
             is_gpu[c.eid] = true;
@@ -556,14 +559,14 @@ fn routeAndDispatchPrefillMoE(
             ws.stream_ptrs[n_stream] = eng.ckpt.experts[moe_slot][c.eid];
             n_stream += 1;
         }
-    } else if (pcie_stream_min_cnt > 1) {
+    } else if (effective_pcie_min > 1) {
         var rem_cpu_ms: f32 = 0.0;
         for (cold_list[0..n_cold_total]) |c| {
             rem_cpu_ms += 0.085 + 0.015 * @as(f32, @floatFromInt(c.cnt));
         }
         var gpu_stream_ms: f32 = 0.0;
         for (cold_list[0..n_cold_total]) |c| {
-            if (c.cnt < pcie_stream_min_cnt) break;
+            if (c.cnt < effective_pcie_min) break;
             const c_cpu_ms = 0.085 + 0.015 * @as(f32, @floatFromInt(c.cnt));
             const next_gpu_ms = gpu_stream_ms + 0.44;
             if (next_gpu_ms > rem_cpu_ms - c_cpu_ms) break;
@@ -640,7 +643,7 @@ fn routeAndDispatchPrefillMoE(
     // Frequency-prioritized, thrash-free promotion candidates (already sorted descending by `cnt`!)
     if (eng.cfg.enable_promotion and eng.num_slabs > 0 and n_cold_total > 0) {
         const per_layer_cap: usize = if (free_slabs_at_start > 0)
-            @max(@as(usize, 1), (@as(usize, free_slabs_at_start) + num_moe_blocks - 1) / num_moe_blocks)
+            @max(@as(usize, 1), @as(usize, free_slabs_at_start) / num_moe_blocks)
         else
             4;
         const min_cnt: u32 = if (free_slabs_at_start > 0) 1 else 4;
@@ -914,19 +917,7 @@ fn mtpPopulateKvChunk(
     }, .{ ws.d_mtp_res, ws.d_mtp_res, ws.d_mtp_res, mtp.attn_norm, ws.d_x_f32, ws.d_x_q8, ws.d_x_sc, @as(u32, 0), eps });
     try launchGemmQ8(eng, mtp.wk, ws.d_x_q8, ws.d_x_sc, ws.d_mtp_k_raw, 256, dim, m_u32, 0);
     try launchGemmQ8(eng, mtp.wv, ws.d_x_q8, ws.d_x_sc, ws.d_mtp_v_raw, 256, dim, m_u32, 0);
-    if (eng.use_kv_q8) {
-        try cuda.launch(eng.dsa_k.mqa_write_kv_q8_batch, .{
-            .grid = .{ .x = m_u32, .y = 2 },
-            .block = .{ .x = 256 },
-            .stream = eng.stream,
-        }, .{ ws.d_mtp_k_raw, ws.d_mtp_v_raw, eng.mtp_k_cache, eng.mtp_v_cache, mtp_pos0 });
-    } else {
-        try cuda.launch(eng.k.mqa_write_kv_batch, .{
-            .grid = .{ .x = m_u32 },
-            .block = .{ .x = 256 },
-            .stream = eng.stream,
-        }, .{ ws.d_mtp_k_raw, ws.d_mtp_v_raw, eng.mtp_k_cache, eng.mtp_v_cache, mtp_pos0 });
-    }
+    try eng.dsa_state.writeMqaKv(eng, ws.d_mtp_k_raw, ws.d_mtp_v_raw, eng.mtp_k_cache, eng.mtp_v_cache, mtp_pos0, m_u32);
     // Also populate MTP DSA indexer K cache (slot 8) so MTP works seamlessly past ctx > 2048!
     try launchGemmQ8(eng, mtp.indexer.wk_wproj, ws.d_x_q8, ws.d_x_sc, ws.d_mtp_k_raw, dsa_mod.head_dim + dsa_mod.n_heads, dim, m_u32, 0);
     try cuda.launch(eng.dsa_k.prep_qk_write_cache_batch, .{
@@ -960,11 +951,15 @@ pub fn prefillBatched(
     if (@as(usize, pos0) + prompt_ids.len > eng.cfg.max_ctx) return error.ContextFull;
 
     const t0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
+    try eng.cache.drainAsync();
     const chunk_cap: u32 = @max(@as(u32, 1), @min(cfg.chunk_size, max_supported_chunk));
     const ws = try ensureWorkspace(eng, @intCast(@min(prompt_ids.len, chunk_cap)));
 
     var stats = PrefillStats{};
     var offset: usize = 0;
+    if (eng.cfg.enable_promotion and eng.num_slabs > 0) {
+        eng.cache.policy.beginPrefillHistogram();
+    }
 
     while (offset < prompt_ids.len) {
         const n_tok: usize = @min(@as(usize, chunk_cap), prompt_ids.len - offset);
@@ -973,11 +968,7 @@ pub fn prefillBatched(
         const is_last_chunk = (offset + n_tok == prompt_ids.len);
         const chunk_toks = prompt_ids[offset .. offset + n_tok];
 
-        const chunk_start_tick = eng.lru_tick;
-        const free_slabs_at_start: u32 = if (eng.num_slabs > eng.next_free_slab)
-            eng.num_slabs - eng.next_free_slab
-        else
-            0;
+        const free_slabs_at_start: u32 = eng.cache.policy.freeBackboneSlabs();
         var promote_len: usize = 0;
 
         // 1. CPU mmap embeddings -> pinned async HtoD -> GPU 3-stream broadcast
@@ -1098,7 +1089,7 @@ pub fn prefillBatched(
                 const kc_ptr = eng.mqa_k_cache + @as(usize, sp.mixer_slot) * eng.mqa_kv_layer_stride;
                 const vc_ptr = eng.mqa_v_cache + @as(usize, sp.mixer_slot) * eng.mqa_kv_layer_stride;
 
-                if (!eng.use_kv_q8 and chunk_pos0 + r_u32 <= dsa_mod.topk) {
+                if (eng.kv_mode == .f16 and chunk_pos0 + r_u32 <= dsa_mod.topk) {
                     // Populate DSA indexer K cache (int8) in 2 batched launches before wq overwrites d_q_raw
                     try launchGemmQ8(eng, bw.mqa.indexer.wk_wproj, ws.d_x_q8, ws.d_x_sc, ws.d_q_raw, dsa_mod.head_dim + dsa_mod.n_heads, dim, r_u32, 0);
                     try cuda.launch(eng.dsa_k.prep_qk_write_cache_batch, .{
@@ -1357,25 +1348,24 @@ pub fn prefillBatched(
             try eng.stream.synchronize();
         }
 
-        // 5. Thrash-free online hot-expert promotion
+        // 5. Layer-balanced W-TinyLFU prefill warm-start bulk promotion (pipelined double-buffered DMA!)
         if (eng.cfg.enable_promotion and eng.num_slabs > 0 and promote_len > 0) {
             const limit: usize = if (eng.cfg.max_promote_per_token == 0)
                 promote_len
             else
                 @min(promote_len, @as(usize, eng.cfg.max_promote_per_token) * n_tok);
-            for (ws.promote_queue[0..limit]) |item| {
-                if (eng.next_free_slab >= eng.num_slabs) {
-                    if (free_slabs_at_start > 0) break;
-                    var min_tick = eng.slab_last_used[0];
-                    for (1..eng.num_slabs) |si| {
-                        if (eng.slab_last_used[si] < min_tick) min_tick = eng.slab_last_used[si];
-                    }
-                    if (min_tick >= chunk_start_tick) break;
-                }
-                if (try eng.promoteExpert(item.slot, item.eid)) {
-                    stats.promoted += 1;
-                }
+            const cands = eng.cache.warm_buf[0..limit];
+            for (ws.promote_queue[0..limit], 0..) |item, i| {
+                cands[i] = .{ .slot = item.slot, .eid = item.eid, .score = @floatFromInt(item.count) };
             }
+            stats.promoted += try eng.cache.promoteListPipelined(
+                &eng.ckpt,
+                eng.stream,
+                cands,
+                free_slabs_at_start > 0,
+                free_slabs_at_start > 0,
+            );
+            eng.syncSlabTelemetry();
         }
 
         stats.tokens_processed += r_u32;

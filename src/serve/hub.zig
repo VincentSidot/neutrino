@@ -74,6 +74,7 @@ pub const TelemetrySnapshot = struct {
     moe_policy: elastic_moe.Policy = .auto,
     vision_enabled: bool = false,
     aux: vram_arbiter.Snapshot = .{},
+    vram_breakdown: ?metrics.VramBreakdown = null,
 };
 
 /// Thread-safe, ref-counted per-request delta channel bridging an HTTP worker

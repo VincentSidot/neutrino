@@ -82,12 +82,15 @@ pub const PrefillConfig = struct {
     capture_logits: ?[]f32 = null,
     /// Optional per-block `[3 * 3072]` stream captures for the final token of the final chunk.
     capture_block_streams: ?*const [engine_mod.num_blocks]?[]f32 = null,
+    /// Optional cooperative cancellation flag polled between prefill chunks (`POST /v1/cancel`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Telemetry returned by `prefillBatched` / `prefillForMtpBatched`.
 pub const PrefillStats = struct {
     next_token: u32 = 0,
     max_logit: f32 = 0.0,
+    cancelled: bool = false,
     tokens_processed: u32 = 0,
     chunks: u32 = 0,
     hot_experts: u64 = 0,
@@ -999,6 +1002,12 @@ pub fn prefillBatched(
     }
 
     while (offset < prompt_ids.len) {
+        if (cfg.cancel_flag) |flag| {
+            if (flag.load(.acquire)) {
+                stats.cancelled = true;
+                break;
+            }
+        }
         const n_tok: usize = @min(@as(usize, chunk_cap), prompt_ids.len - offset);
         const r_u32: u32 = @intCast(n_tok);
         const chunk_pos0: u32 = pos0 + @as(u32, @intCast(offset));
@@ -1387,24 +1396,35 @@ pub fn prefillBatched(
             try eng.stream.synchronize();
         }
 
-        // 5. Layer-balanced W-TinyLFU prefill warm-start bulk promotion (pipelined double-buffered DMA!)
+        // 5. Layer-balanced W-TinyLFU prefill warm-start promotion:
+        //    - While free slabs remain (`free_slabs_at_start > 0`), bulk-fill empty slabs synchronously.
+        //    - Once full (`free_slabs_at_start == 0`) with `async_promotion` enabled, enqueue the
+        //      top prefill candidates into the zero-stall async queue on the last chunk instead of
+        //      synchronously thrashing PCIe for 1.2–25 s on every turn (`#134`).
         if (eng.cfg.enable_promotion and eng.num_slabs > 0 and promote_len > 0) {
-            const limit: usize = if (eng.cfg.max_promote_per_token == 0)
-                promote_len
-            else
-                @min(promote_len, @as(usize, eng.cfg.max_promote_per_token) * n_tok);
-            const cands = eng.cache.warm_buf[0..limit];
-            for (ws.promote_queue[0..limit], 0..) |item, i| {
-                cands[i] = .{ .slot = item.slot, .eid = item.eid, .score = @floatFromInt(item.count) };
+            if (free_slabs_at_start > 0 or !eng.cfg.async_promotion) {
+                const limit: usize = if (eng.cfg.max_promote_per_token == 0)
+                    promote_len
+                else
+                    @min(promote_len, @as(usize, eng.cfg.max_promote_per_token) * n_tok);
+                const cands = eng.cache.warm_buf[0..limit];
+                for (ws.promote_queue[0..limit], 0..) |item, i| {
+                    cands[i] = .{ .slot = item.slot, .eid = item.eid, .score = @floatFromInt(item.count) };
+                }
+                stats.promoted += try eng.cache.promoteListPipelined(
+                    &eng.ckpt,
+                    eng.stream,
+                    cands,
+                    free_slabs_at_start > 0,
+                    free_slabs_at_start > 0,
+                );
+                eng.syncSlabTelemetry();
+            } else if (is_last_chunk) {
+                const enq_lim = @min(promote_len, @as(usize, 64));
+                for (ws.promote_queue[0..enq_lim]) |item| {
+                    eng.cache.policy.enqueueCandidate(item.slot, item.eid);
+                }
             }
-            stats.promoted += try eng.cache.promoteListPipelined(
-                &eng.ckpt,
-                eng.stream,
-                cands,
-                free_slabs_at_start > 0,
-                free_slabs_at_start > 0,
-            );
-            eng.syncSlabTelemetry();
         }
 
         stats.tokens_processed += r_u32;

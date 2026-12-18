@@ -91,6 +91,7 @@ pub const NemoChonkBackend = struct {
     last_prefill_tps: f64 = 0.0,
     active_requests: std.atomic.Value(u32) = .init(0),
     queued_requests: std.atomic.Value(u32) = .init(0),
+    cancel_requested: std.atomic.Value(bool) = .init(false),
 
     const vtable: llm_backend.LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -110,6 +111,7 @@ pub const NemoChonkBackend = struct {
         .applyVramWorkflows = applyVramWorkflowsImpl,
         .wantsAutoVramWatchdog = wantsWatchdogImpl,
         .tickAutoVram = tickAutoVramImpl,
+        .cancelActive = cancelActiveImpl,
     };
 
     /// Initializes CUDA context, loads Tekken v15 tokenizer & NemoChonk engine,
@@ -234,7 +236,9 @@ pub const NemoChonkBackend = struct {
             .ctx = self,
             .currentMoeMib = currentMoeMibHook,
             .setMoeMib = setMoeMibHook,
-            .slab_bytes = nemochonk.engine.slab_total_bytes,
+            // Logical 256 MiB auto-VRAM quantum: NemoChonk's `resizeHotSlabs` reallocates the
+            // unified slab pool, so tiny 3 MiB Hyprland VRAM wiggles must not trigger pool wipes.
+            .slab_bytes = 256 << 20,
             .max_moe_mib = self.adapter.maxHotSlabsMib(),
             .hitRateFn = hitRateHook,
         });
@@ -257,9 +261,19 @@ pub const NemoChonkBackend = struct {
         return self.cached_breakdown.hot_slabs_mib;
     }
 
-    fn setMoeMibHook(ctx: *anyopaque, target_mib: u64, _: bool) void {
+    fn setMoeMibHook(ctx: *anyopaque, target_mib: u64, sync: bool) void {
         const self = cast(ctx);
-        self.engine_mu.lockUncancelable(self.io);
+        if (!sync) {
+            // Avoid wiping 4,000+ warm hot slabs over tiny desktop VRAM wiggles and
+            // never block `arbiter.mu` on `engine_mu` during active generation (prevents
+            // `/v1/metrics` stalls & `CLOSE-WAIT` worker pileups, `#134`).
+            const cur_mib = currentMoeMibHook(ctx);
+            if (target_mib >= cur_mib and target_mib - cur_mib < 512) return;
+            if (target_mib < cur_mib and cur_mib - target_mib < 128) return;
+            if (!self.engine_mu.tryLock()) return;
+        } else {
+            self.engine_mu.lockUncancelable(self.io);
+        }
         defer self.engine_mu.unlock(self.io);
         self.context.setCurrent() catch |err| {
             log.warn("setMoeMibHook setCurrent failed: {t}", .{err});
@@ -351,7 +365,7 @@ pub const NemoChonkBackend = struct {
             .kv_host_mib = 0,
             .moe_resident_pct = resident_pct,
             .moe_hit_rate = vb.hot_hit_pct / 100.0,
-            .moe_policy = .lru,
+            .moe_policy = .wtinylfu,
             .vision_enabled = self.has_vision,
             .aux = self.arbiter.snapshot(),
             .vram_breakdown = .{
@@ -610,6 +624,13 @@ pub const NemoChonkBackend = struct {
         _ = self.arbiter.tickAutoVram(now_ms);
     }
 
+    fn cancelActiveImpl(ptr: *anyopaque) bool {
+        const self = cast(ptr);
+        const busy = self.active_requests.load(.acquire) > 0;
+        self.cancel_requested.store(true, .release);
+        return busy;
+    }
+
     fn nowMs(self: *const NemoChonkBackend) i64 {
         return @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
     }
@@ -661,7 +682,9 @@ pub const NemoChonkBackend = struct {
 
         try self.context.setCurrent();
 
+        self.cancel_requested.store(false, .release);
         var gen_req = gen_req_in;
+        gen_req.cancel_flag = &self.cancel_requested;
         var eff_prompt: []const u32 = prompt_ids;
         var expanded_owned: ?[]u32 = null;
         defer if (expanded_owned) |buf| self.gpa.free(buf);

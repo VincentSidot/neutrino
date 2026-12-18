@@ -86,6 +86,8 @@ pub const GenerateRequest = struct {
     vision_embeds: ?[]const [dim]f32 = null,
     /// Placeholder token ID replaced by `vision_embeds` (`10` = `[IMG]` in Tekken v15).
     image_token_id: u32 = 10,
+    /// Optional cooperative cancellation flag polled between prefill chunks & decode steps (`POST /v1/cancel`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Telemetry returned by `ServeAdapter.generate`.
@@ -390,7 +392,13 @@ pub const ServeAdapter = struct {
                 .chunk_size = self.prefill_chunk,
                 .populate_mtp = use_mtp,
                 .compute_last_logits = true,
+                .cancel_flag = req.cancel_flag,
             });
+            if (pstats.cancelled) {
+                self.cached_tokens.clearRetainingCapacity();
+                self.has_last_target_h = false;
+                return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = @intCast(cached_len) };
+            }
             try self.cached_tokens.appendSlice(self.gpa, suffix);
         } else {
             try self.eng.resetState();
@@ -404,7 +412,13 @@ pub const ServeAdapter = struct {
                 .populate_mtp = use_mtp,
                 .compute_last_logits = true,
                 .vision = vis_override,
+                .cancel_flag = req.cancel_flag,
             });
+            if (pstats.cancelled) {
+                self.cached_tokens.clearRetainingCapacity();
+                self.has_last_target_h = false;
+                return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = 0 };
+            }
             try self.cached_tokens.appendSlice(self.gpa, prompt_ids);
         }
         self.cum_hot += pstats.hot_experts;
@@ -463,6 +477,9 @@ pub const ServeAdapter = struct {
         if (!use_mtp) {
             var cur_tok = first_tok;
             while (res.completion_tokens < req.max_tokens and cur_pos + 1 < self.eng.cfg.max_ctx) {
+                if (req.cancel_flag) |flag| {
+                    if (flag.load(.acquire)) break;
+                }
                 self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
                 cur_pos += 1;
                 const vres = try mtp_mod.stepBatch(&self.eng, &.{cur_tok}, cur_pos);
@@ -494,6 +511,12 @@ pub const ServeAdapter = struct {
             var hit_eos_or_stop = false;
 
             while (res.completion_tokens < req.max_tokens and cur_pos + 1 < self.eng.cfg.max_ctx) {
+                if (req.cancel_flag) |flag| {
+                    if (flag.load(.acquire)) {
+                        hit_eos_or_stop = true;
+                        break;
+                    }
+                }
                 self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
                 const rem = req.max_tokens - res.completion_tokens;
                 const ctx_rem = self.eng.cfg.max_ctx - (cur_pos + 1);
@@ -518,7 +541,9 @@ pub const ServeAdapter = struct {
                 res.mtp_drafted += @intCast(k_draft);
 
                 // Compute verified predictions (greedy GPU argmax or exact position-keyed rejection sampling).
+                // Early-exit on the first rejected draft so discarded verify slots skip CPU logit scanning (`#134`).
                 var preds: [max_batch]u32 = vres.preds;
+                var acc: usize = 0;
                 if (use_sampler) {
                     const hl = try self.ensureHostLogits();
                     try cuda.memory.copyDtoH(std.mem.sliceAsBytes(hl[0 .. w * vocab_size]), self.eng.d_logits);
@@ -527,11 +552,15 @@ pub const ServeAdapter = struct {
                             hl[slot * vocab_size .. (slot + 1) * vocab_size],
                             @as(usize, cur_pos) + 1 + slot,
                         );
+                        if (slot < k_draft and preds[slot] == drafts[slot]) {
+                            acc = slot + 1;
+                        } else {
+                            break;
+                        }
                     }
+                } else {
+                    while (acc < k_draft and preds[acc] == drafts[acc]) : (acc += 1) {}
                 }
-
-                var acc: usize = 0;
-                while (acc < k_draft and preds[acc] == drafts[acc]) : (acc += 1) {}
                 res.mtp_accepted += @intCast(acc);
 
                 // Emit accepted drafts one by one, checking EOS / stop / max_tokens after each.

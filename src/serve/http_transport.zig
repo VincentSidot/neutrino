@@ -74,7 +74,8 @@ pub fn isControlPath(path: []const u8) bool {
         std.mem.eql(u8, path, "/v1/sessions") or
         std.mem.startsWith(u8, path, "/v1/sessions/") or
         std.mem.eql(u8, path, "/v1/cache") or
-        std.mem.startsWith(u8, path, "/v1/cache/");
+        std.mem.startsWith(u8, path, "/v1/cache/") or
+        std.mem.eql(u8, path, "/v1/cancel");
 }
 
 /// True when `host` is a standard loopback hostname or literal address.
@@ -387,6 +388,7 @@ test "security validators block DNS rebinding, cross-origin control, non-JSON PO
     try std.testing.expect(isControlPath("/v1/vram/status"));
     try std.testing.expect(isControlPath("/v1/vram/policy"));
     try std.testing.expect(isControlPath("/v1/vram/workflows"));
+    try std.testing.expect(isControlPath("/v1/cancel"));
     try std.testing.expect(!isControlPath("/v1/chat/completions"));
 }
 

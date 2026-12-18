@@ -293,6 +293,8 @@ pub const LlmBackend = struct {
         stopEventLoop: ?*const fn (ptr: *anyopaque) void = null,
         /// Optional control-plane RPC dispatcher for `/v1/sessions*` and `/v1/cache*`.
         runControl: ?*const fn (ptr: *anyopaque, op: hub_mod.ControlOp) hub_mod.ControlResult = null,
+        /// Optional lock-free cancellation signal for an active generation (`POST /v1/cancel`).
+        cancelActive: ?*const fn (ptr: *anyopaque) bool = null,
         /// Optional Qwen4 BPE tokenizer hook for native `/v1/vision/score` (`VQAScore`, `#113`).
         qwen4Tokenizer: ?*const fn (ptr: *anyopaque) ?*const tokenizer.Tokenizer = null,
     };
@@ -399,6 +401,12 @@ pub const LlmBackend = struct {
     pub fn restorePrefix(self: LlmBackend, snapshot_id: PrefixSnapshotId) common.Error!u32 {
         const f = self.vtable.restorePrefix orelse return error.CallbackFailed;
         return f(self.ptr, snapshot_id);
+    }
+
+    /// Signals cooperative cancellation of an active generation (`POST /v1/cancel`).
+    pub fn cancelActive(self: LlmBackend) bool {
+        const f = self.vtable.cancelActive orelse return false;
+        return f(self.ptr);
     }
 
     /// Returns a `VramArbiter v2` status snapshot when supported.

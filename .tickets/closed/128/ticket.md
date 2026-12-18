@@ -1,7 +1,7 @@
 ---
 id: 128
 title: NemoChonk Pixtral Vision encoder (0 MiB at rest under VramArbiter)
-status: OPEN
+status: CLOSED
 priority: medium
 area: vision
 target: nemochonk
@@ -38,6 +38,7 @@ Implement native multimodal image understanding (Vision) for **NemoChonk-Nano-95
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-18 OPEN -> CLOSED: Merged in 2cf7f9e: ephemeral double-buffered layer-streamed Pixtral Vision encoder for NemoChonk-Nano-95B (cos=0.999843 vs PyTorch FP32, 399-454ms cold encode, 135 MiB peak VRAM delta with 0 hot-slab eviction, 0 MiB VRAM/pinned RAM at rest under VramArbiter, 11 0-spill kernels, 0 Qwen4 PTX diff, E2E GPU + live HTTP nemochonk.zon image_url PASS).
 
 ## Attachments
 

@@ -53,16 +53,21 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `denoise` in `0.05..1.0`, and single-window multi-seed macro-batching
      `seeds`/`n` in `1..8`), and `GET /v1/capabilities`.
 3. **NemoChonk-Nano-95B-A7B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, Mistral
-   Large 5 / ML5, `src/nemochonk/`, `#116`, `#121`, `#122`)**: 40-block hybrid
+   Large 5 / ML5, `src/nemochonk/`, `#116`, `#121`, `#122`, `#124`–`#128`)**: 40-block hybrid
    architecture (32 GDP `H=3` Householder linear attention + 8 NoPE Sparse MQA
    with DSA Lightning Indexer `topk=2048` + 4 Dense FFN + 28 Shortcut Latent MoE
    with 512 native OCP `MXFP4` experts top-10, 3-stream Wide Residual,
    `clamped_relu2(16.0)`, Tekken v15 `262k` tokenizer, native `mtp_layers.0`
-   MTP-3 drafter + `432 MiB` `Q4_0` draft LM head), served live via
-   `neutrino-serve --nemochonk-dir <dir>` (OpenAI `/v1/chat/completions` SSE,
-   `[THINK]` `reasoning_content`, native Tekken v15 `tool_calls`, `min_p`,
-   multi-turn prefix KV + GDP host checkpoint, `VramArbiter` `resizeHotSlabs`,
-   `--nemochonk-cold-policy silent|balanced|max`, `--nemochonk-kv-mode auto|f16|q8_0|sealkv_q4_1`):
+   MTP-3 drafter + `432 MiB` `Q4_0` draft LM head, built-in 30-layer Pixtral
+   Vision), backed by the shared `lot19-multi-model-platform` core (`src/blocks/ops/`
+   shared NVPTX ops `#124`, `src/engine/hybrid_moe_cache.zig` `#125`, unified
+   `src/serve/llm_backend.zig` `#126`, and `src/weights/safetensors_loader.zig`
+   multi-threaded SIMD loader `#127` cutting startup from `7.60 s` to **`1.04 s`
+   warm / `1.11 s` @ `1M` SealKV**), served live via `neutrino-serve --nemochonk-dir <dir>`
+   (OpenAI `/v1/chat/completions` SSE + `image_url`, `[THINK]` `reasoning_content`,
+   native Tekken v15 `tool_calls`, `min_p`, multi-turn prefix KV + GDP host checkpoint,
+   `VramArbiter` `resizeHotSlabs`, `--nemochonk-cold-policy silent|balanced|max`,
+   `--nemochonk-kv-mode auto|f16|q8_0|sealkv_q4_1`):
    - **Decode (`W=1` & Lossless Native MTP, `4k–32k` F16 KV, `19,951–20,278 MiB` VRAM)**:
      - Raw `W=1`: **`82.0–83.6 tok/s`** (`11.96–12.20 ms/tok`, `1950–1965 MHz`).
      - **MTP-2 / Adaptive MTP (`K in {1..3}`, W-TinyLFU + zero-stall async PCIe swap + pinned `mtp_layers.0`, `80/80` Prose & `128/128` Code bit-exact)**:

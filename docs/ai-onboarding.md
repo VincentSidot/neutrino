@@ -60,10 +60,10 @@ Read [AGENTS.md](../AGENTS.md) and [docs/STATE.md](STATE.md) before modifying co
 ### Module map
 - `src/quant/`, `src/model/`, `src/runtime/`, `src/mathx/`, `src/blocks/`, `src/models/` — shared host+GPU (`comptime` model-as-data).
 - `src/kernels/` — NVPTX primitives (`prim.zig`) & launchers.
-- `src/cuda/`, `src/weights/`, `src/tokenizer/`, `src/engine/`, `src/bench/`, `src/validate/` — host CUDA Driver API, GGUF/Safetensors/PLE, BPE + Tekken v15, execution & validation.
-- `src/serve/` — HTTP/SSE server, `ContinuousScheduler(Spec)`, `NemoChonkBackend`, `VramArbiter`, `ElasticExpertPool`, Radix + L3 disk KV.
-- `src/nemochonk/` — Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU `MXFP4` engine (`kernels.zig`, `expert_cache.zig`, `prefill.zig`, `dsa_indexer.zig`, `mtp.zig`, `serve_adapter.zig`).
-- `src/vision/`, `src/audio/` (`stt/`, `tts/`, `jev/`), `src/image_gen/` — pure-Zig NVPTX auxiliary engines (`0 MiB` VRAM at rest).
+- `src/cuda/`, `src/weights/` (`safetensors_loader.zig`), `src/tokenizer/`, `src/engine/` (`hybrid_moe_cache.zig`), `src/bench/`, `src/validate/` — host CUDA Driver API, GGUF/Safetensors/PLE, BPE + Tekken v15, generic MoE cache, execution & validation.
+- `src/serve/` — unified HTTP/SSE server over `LlmBackend` (`llm_backend.zig`), `ContinuousScheduler(Spec)`, `NemoChonkBackend` (auto-detecting `PixtralEncoder`), `VramArbiter`, `ElasticExpertPool`, Radix + L3 disk KV.
+- `src/nemochonk/` — Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU `MXFP4` engine (`kernels.zig` on `src/blocks/ops/`, `expert_cache.zig`, `loader.zig`, `prefill.zig`, `dsa_indexer.zig`, `mtp.zig`, `serve_adapter.zig`).
+- `src/vision/` (Qwen4 `encoder.zig` + NemoChonk `pixtral.zig`), `src/audio/` (`stt/`, `tts/`, `jev/`), `src/image_gen/` — pure-Zig NVPTX auxiliary engines (`0 MiB` VRAM at rest).
 
 ### Hard rules
 1. Hooks: `git config core.hooksPath .githooks`.
@@ -82,5 +82,6 @@ python3 tools/check.py --model qwen4         # GPU numerical fingerprints
 zig build test-nemochonk -Doptimize=ReleaseFast  # NemoChonk parity + MTP + ColdPolicy A/B
 zig build test-nemochonk-prefill -Doptimize=ReleaseFast  # NemoChonk IMMA prefill
 zig build test-nemochonk-dsa -Doptimize=ReleaseFast      # NemoChonk DSA 1M + SealKV
+zig build test-nemochonk-vision -Doptimize=ReleaseFast   # NemoChonk Pixtral Vision parity + E2E
 python3 tools/doc_drift.py --strict          # docs <-> code alignment
 ```

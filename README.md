@@ -10,7 +10,7 @@ Models are described at `comptime` as data (`ServeSpec` + reusable block ops). E
 
 | Subsystem | Model | Measured Speed (RTX 3090) | VRAM (Rest -> Warm) |
 |---|---|---|---|
-| **LLM** (`src/nemochonk/`) | **NemoChonk-Nano-95B-A7B** (Mistral 5, native `MXFP4`, `1M` ctx) | **`83.6 tok/s`** raw · **`112–123.6 tok/s`** MTP-2/Adaptive (prose) · **`110.9 tok/s`** code · **`1,404 tok/s`** IMMA prefill · **`52.4–59.7 tok/s`** @ `1M` SealKV (`91.8 tok/s` `.silent` @ `0` CPU workers) | `19.95–21.89 GiB` (W-TinyLFU hot slabs + `mmap` cold + `1M` SealKV all-in-VRAM) |
+| **LLM** (`src/nemochonk/`) | **NemoChonk-Nano-95B-A7B** (Mistral 5, native `MXFP4`, `1M` ctx + Pixtral Vision) | **`83.6 tok/s`** raw · **`112–123.6 tok/s`** MTP-2/Adaptive (prose) · **`110.9 tok/s`** code · **`1,404 tok/s`** IMMA prefill · **`61.1 tok/s`** @ `1M` SealKV (`1.04 s` warm load, `399 ms` Pixtral Vision) | `19.95–21.89 GiB` (W-TinyLFU hot slabs + `mmap` cold + `1M` SealKV + `0 MiB` Vision at rest) |
 | **LLM** (`src/blocks/qwen4/`) | **Qwen4-35B-A3B** (`UD-IQ4_XS`, 1M ctx) | **`185.6 tok/s`** decode · **`241–343 tok/s`** native MTP · **`4,591 tok/s`** prefill · **`415 tok/s`** `B=8` | `12.9–22.0 GiB` (Elastic MoE + 2-tier KV) |
 | **LLM** (`src/blocks/inkling/`) | **Inkling 2 Mini** (`NVFP4`) | **`98 tok/s`** (`1.65×` llama.cpp) | `<= 22 GiB` |
 | **Vision** (`src/vision/`) | `Qwen4 mmproj` (INT8 `RHT128`) | **`82.5 ms`** (`640×488`) / **`177.7 ms`** (`1280×720`, `6.14×` vs BF16) | `0 -> 454 MiB` |

@@ -32,6 +32,7 @@ Because dimensions, slot counts, KV format, and context ceiling are `comptime` p
 - **W-TinyLFU Hot Slab Cache, Zero-Stall Async Swap & `ColdPolicy`:** Dynamic VRAM slabs (`~3.19 MiB` each) adapt continuously on a dedicated `.non_blocking` `copy_stream` with zero decode stalls, prefill-histogram warm-start, and 3 desktop-ergonomic CPU/GPU budgets (`--nemochonk-cold-policy`: `silent` = 0 CPU workers 100% PCIe→GPU, `balanced` = 3–4 quiet CPU cores + PCIe split, `max` = full CPU+PCIe overlap).
 - **1M Context All-in-VRAM (`DSA` + `SealKV`):** 32 GDP layers use a fixed `30.2 MiB` FP32 state; the 8+1 NoPE MQA layers use a 4-head `int8` DSA Lightning Indexer (`topk = 2048`, `1.16 GiB` @ 1M) paired with pure-warp Split-K `SealKV` (`RHT256 + Q4_1 + F32 Sink16`, `2.81 GiB` @ 1M) — keeping full `1,048,576`-token context resident under `22 GiB` VRAM alongside `3,432+` hot expert slabs.
 - **Native MTP-3 & Adaptive Depth (`K in {1..3}`):** `mtp_layers.0` (with pinned hot slabs and a `432 MiB` `Q4_0` draft LM head) adapts draft depth from `top1 - top2` logit margin and verifies losslessly via exact GDP state snapshots & rollback.
+- **Ephemeral Layer-Streamed Pixtral Vision (`0 MiB` at rest):** Auto-detected from shard 3 (`consolidated-00003-of-00004.safetensors`), streams `2 × 55.3 MiB` `Q8_0` layer weights (`~135 MiB` peak VRAM delta, zero hot-slab eviction) and injects visual embeddings directly into NoPE batched prefill via `LlmBackend.prefillMultimodal`.
 
 ---
 

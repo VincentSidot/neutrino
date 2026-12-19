@@ -13,8 +13,14 @@ const tokenizer = @import("tokenizer");
 const sampler = @import("sampler.zig");
 const page_cache = @import("page_cache.zig");
 const tool_mask = @import("tool_mask.zig");
+const loop_detector = @import("loop_detector.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Explicit termination cause (`choices[0].stop_reason`, `#156`).
+pub const StopReason = loop_detector.StopReason;
+/// Diagnostic metrics captured when a streaming repetition loop triggers (`#156`).
+pub const LoopMetrics = loop_detector.LoopMetrics;
 
 /// Base errors shared by `DefaultSession` and `ContinuousScheduler`.
 pub const Error = error{
@@ -106,6 +112,8 @@ pub const GenerateOptions = struct {
     latent_min_entropy: f32 = 0.0,
     /// Stop-token probability threshold (`</think>` / `eos`) to switch to explicit CoT (`#99`).
     latent_stop_prob: f32 = 0.5,
+    /// Enable zero-alloc streaming repetition-loop detector (`#156`; `true` by default on chat).
+    loop_detection: bool = true,
 };
 
 /// Timing and acceptance statistics returned after `generate`.
@@ -123,6 +131,12 @@ pub const GenerateStats = struct {
     mtp_drafted: u32 = 0,
     mtp_accepted: u32 = 0,
     finish_reason: FinishReason = .stop,
+    /// Explicit machine-readable stop reason (`choices[0].stop_reason`, `#156`).
+    stop_reason: StopReason = .eos,
+    /// True when `thinking_budget_tokens` force-closed the thinking block (`#156`).
+    thinking_budget_hit: bool = false,
+    /// Diagnostic metrics populated when `stop_reason == .repetition_loop` (`#156`).
+    loop_metrics: ?LoopMetrics = null,
     /// Raw logits for `opts.probe_logit_ids` captured on the first decode step (`#113`).
     probe_logits: ?[2]f32 = null,
     /// Raw 3-way logits for `opts.probe_logit_ids3` captured on step 0 (`POST /v1/judge`, `#141`).

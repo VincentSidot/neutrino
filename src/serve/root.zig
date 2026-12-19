@@ -53,6 +53,8 @@ pub const judge_http = @import("judge_http.zig");
 pub const json_schema_mask = @import("json_schema_mask.zig");
 /// Unified per-request decode policy (sampler + tool mask + JSON schema + MTP boundary).
 pub const decode_policy = @import("decode_policy.zig");
+/// Zero-allocation streaming repetition-loop detector & explicit stop_reason contract (`#156`).
+pub const loop_detector = @import("loop_detector.zig");
 /// Zero-PTX-diff DFlash-2 target-model tap hooks for Qwen4-35B-A3B (`#151`).
 pub const dflash_hooks = @import("dflash_hooks.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
@@ -110,6 +112,7 @@ test {
     _ = judge_http;
     _ = json_schema_mask;
     _ = decode_policy;
+    _ = loop_detector;
     _ = @import("nemochonk_vision.zig");
     _ = http_transport;
     _ = dflash_hooks;

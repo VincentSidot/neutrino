@@ -200,7 +200,7 @@ pub fn handleChatCompletions(
     defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
 
     const gen_opts: common.GenerateOptions = .{
-        .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 10240,
+        .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 16384,
         .sampling = resolveSampling(
             io,
             info,
@@ -220,6 +220,7 @@ pub fn handleChatCompletions(
         .latent_temp = payload.latent_temp orelse 1.0,
         .latent_min_entropy = payload.latent_min_entropy orelse 0.0,
         .latent_stop_prob = payload.latent_stop_prob orelse 0.5,
+        .loop_detection = payload.loop_detection orelse true,
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
@@ -578,6 +579,7 @@ fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: common.Generat
         100.0 * @as(f64, @floatFromInt(stats.mtp_accepted)) / @as(f64, @floatFromInt(stats.mtp_drafted))
     else
         0.0;
+    const stop_str = stats.stop_reason.resolve(stats.finish_reason == .length, false).asStr();
     log.info(
         "[#{d}] {s} stream={} prompt={d} cached={d} ({d:.1} tok/s) gen={d} ttft={d:.1}ms dec={d:.1}ms ({d:.1} tok/s) mtp_acc={d:.1}% ({d}/{d}) stop={s}",
         .{
@@ -594,7 +596,7 @@ fn logStats(kind: []const u8, streamed: bool, req_id: u64, stats: common.Generat
             acc_pct,
             stats.mtp_accepted,
             stats.mtp_drafted,
-            stats.finish_reason.asStr(),
+            stop_str,
         },
     );
 }
@@ -667,10 +669,11 @@ pub fn formatChatFinalSseChunk(
         .{ req_id, created },
     );
     try openai.appendJsonString(gpa, out, model);
+    const stop_reason = stats.stop_reason.resolve(stats.finish_reason == .length, std.mem.eql(u8, finish_str, "tool_calls"));
     try out.print(
         gpa,
-        ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":",
-        .{finish_str},
+        ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\",\"stop_reason\":\"{s}\"}}],\"usage\":",
+        .{ finish_str, stop_reason.asStr() },
     );
     try openai.appendUsageJson(gpa, out, stats);
     try out.print(

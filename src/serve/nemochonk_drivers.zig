@@ -10,6 +10,7 @@ const sampler = @import("sampler.zig");
 const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
 const llm_backend = @import("llm_backend.zig");
+const loop_detector = @import("loop_detector.zig");
 
 const Allocator = std.mem.Allocator;
 const TekkenTokenizer = tokenizer.tekken.TekkenTokenizer;
@@ -18,6 +19,7 @@ const TekkenTokenizer = tokenizer.tekken.TekkenTokenizer;
 pub const SamplerAdapter = struct {
     policy: decode_policy.DecodePolicy,
     tok: *const TekkenTokenizer,
+    last_entropy: ?f32 = null,
 
     /// Returns a `SampleHook` vtable pointing to `self`.
     pub fn asHook(self: *SamplerAdapter) nemochonk.serve_adapter.SampleHook {
@@ -75,8 +77,10 @@ pub const SamplerAdapter = struct {
         pos: usize,
         in_thinking: bool,
     ) ?nemochonk.serve_adapter.VerifyOutcome {
+        const self = castSelf(ctx);
         const d = fromAdapterDraft(draft);
-        const res = castSelf(ctx).policy.verifyDraftDistTopK(&d, ids, vals, pos, in_thinking) orelse return null;
+        const res = self.policy.verifyDraftDistTopK(&d, ids, vals, pos, in_thinking) orelse return null;
+        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
         return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
     }
 
@@ -90,17 +94,21 @@ pub const SamplerAdapter = struct {
         const self = castSelf(ctx);
         const d = fromAdapterDraft(draft);
         const res = self.policy.verifyDraftDistLogits(&d, logits, pos, self.vocabView(), in_thinking);
+        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
         return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
     }
 
     fn sampleTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?nemochonk.serve_adapter.SampleOutcome {
-        const res = castSelf(ctx).policy.sampleTopK(ids, vals, pos, in_thinking) orelse return null;
+        const self = castSelf(ctx);
+        const res = self.policy.sampleTopK(ids, vals, pos, in_thinking) orelse return null;
+        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
         return .{ .token = res.token, .entropy = res.entropy };
     }
 
     fn sampleFn(ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) nemochonk.serve_adapter.SampleOutcome {
         const self = castSelf(ctx);
         const res = self.policy.sampleLogits(logits, pos, self.vocabView(), in_thinking);
+        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
         return .{ .token = res.token, .entropy = res.entropy };
     }
 
@@ -169,6 +177,9 @@ pub const ChatTokenDriver = struct {
     sink: ?llm_backend.StreamSink,
     parser: tokenizer.tekken.StreamParser,
     stop_matcher: common.StopMatcher,
+    loop_det: loop_detector.LoopDetector = .{},
+    samp: ?*SamplerAdapter = null,
+    loop_hit: ?loop_detector.LoopMetrics = null,
 
     /// Releases stop-matcher and stream parser buffers.
     pub fn deinit(self: *ChatTokenDriver) void {
@@ -206,7 +217,17 @@ pub const ChatTokenDriver = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CallbackFailed,
         };
-        return if (self.stop_matcher.matched) .stop else .cont;
+        if (self.stop_matcher.matched) return .stop;
+        const step_ent: ?f32 = if (self.samp) |s| blk: {
+            const v = s.last_entropy;
+            s.last_entropy = null;
+            break :blk v;
+        } else null;
+        if (self.loop_det.push(tid, step_ent)) |lm| {
+            self.loop_hit = lm;
+            return .stop;
+        }
+        return .cont;
     }
 
     /// Flushes any buffered UTF-8 bytes or pending tool-call state at end of generation.
@@ -226,6 +247,9 @@ pub const CompletionTokenDriver = struct {
     utf8_dec: tokenizer.tekken.Utf8StreamDecoder = .{},
     utf8_buf: std.ArrayList(u8) = .empty,
     stop_matcher: common.StopMatcher,
+    loop_det: loop_detector.LoopDetector = .{},
+    samp: ?*SamplerAdapter = null,
+    loop_hit: ?loop_detector.LoopMetrics = null,
 
     /// Releases stop-matcher and UTF-8 scratch buffers.
     pub fn deinit(self: *CompletionTokenDriver) void {
@@ -250,7 +274,17 @@ pub const CompletionTokenDriver = struct {
                 else => return error.CallbackFailed,
             };
         }
-        return if (self.stop_matcher.matched) .stop else .cont;
+        if (self.stop_matcher.matched) return .stop;
+        const step_ent: ?f32 = if (self.samp) |s| blk: {
+            const v = s.last_entropy;
+            s.last_entropy = null;
+            break :blk v;
+        } else null;
+        if (self.loop_det.push(tid, step_ent)) |lm| {
+            self.loop_hit = lm;
+            return .stop;
+        }
+        return .cont;
     }
 
     /// Flushes any buffered UTF-8 bytes or stop-matcher tail at end of generation.

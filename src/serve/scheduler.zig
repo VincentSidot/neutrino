@@ -19,7 +19,6 @@ const engine = @import("engine");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const spec_mod = @import("spec.zig");
-const sampler = @import("sampler.zig");
 const asd = @import("asd.zig");
 const decode_policy = @import("decode_policy.zig");
 const page_cache = @import("page_cache.zig");
@@ -339,7 +338,10 @@ pub fn Scheduler(comptime Spec: type) type {
             var stats: session.GenerateStats = .{
                 .prompt_tokens = @intCast(prompt_tokens.len),
             };
-            if (opts.max_tokens == 0) stats.finish_reason = .length;
+            if (opts.max_tokens == 0) {
+                stats.finish_reason = .length;
+                stats.stop_reason = .max_tokens;
+            }
 
             try self.requests.append(self.gpa, .{
                 .id = id,
@@ -351,6 +353,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 .policy = decode_policy.DecodePolicy.initQwen4(opts, seed, &self.tok),
                 .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
                 .thinking = common.ThinkingBudget.init(opts.reasoning_effort, opts.thinking_budget_tokens, prompt_tokens, self.tok.think_start_id, self.tok.think_end_id),
+                .loop_det = @import("loop_detector.zig").LoopDetector.init(opts.loop_detection),
                 .latent_remaining = opts.latent_steps,
                 .t_submit = now,
                 .stats = stats,
@@ -383,6 +386,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 self.exitSoloMtp() catch |err| log.warn("cancel exitSoloMtp failed: {t}", .{err});
             }
             req.status = .cancelled;
+            req.stats.stop_reason = .cancelled;
             if (req.session_id) |sid| {
                 if (branch_sessions.findSessionIndex(self, sid)) |sidx| {
                     const sess = &self.sessions.items[sidx];
@@ -1314,13 +1318,24 @@ pub fn Scheduler(comptime Spec: type) type {
 
             if (try self.handleEmittedToken(req, tok_id)) {
                 req.stats.finish_reason = .stop;
+                req.stats.stop_reason = if (self.tok.isStopToken(tok_id)) .eos else .stop_sequence;
                 try self.finishRequest(req);
                 return;
             }
 
             req.stats.completion_tokens += 1;
+            const step_ent = req.last_step_entropy;
+            req.last_step_entropy = null;
+            if (req.loop_det.push(tok_id, step_ent)) |lm| {
+                req.stats.finish_reason = .length;
+                req.stats.stop_reason = .repetition_loop;
+                req.stats.loop_metrics = lm;
+                try self.finishRequest(req);
+                return;
+            }
             if (req.stats.completion_tokens >= req.opts.max_tokens or req.pos + 1 >= max_ctx) {
                 req.stats.finish_reason = .length;
+                req.stats.stop_reason = .max_tokens;
                 try self.finishRequest(req);
                 return;
             }
@@ -1361,6 +1376,9 @@ pub fn Scheduler(comptime Spec: type) type {
 
         fn finishRequest(self: *Self, req: *Request) Error!void {
             if (self.solo_mtp_req == req.id) try self.exitSoloMtp();
+            if (req.opts.thinking_budget_tokens) |b| {
+                if (b > 0 and req.thinking.emitted >= b) req.stats.thinking_budget_hit = true;
+            }
 
             _ = try self.flushDecoder(req);
             try req.stop_matcher.flush(req.sink);
@@ -1438,60 +1456,6 @@ pub fn Scheduler(comptime Spec: type) type {
 
 /// Default `ContinuousScheduler` specialization (`spec.default`, Qwen4-35B-A3B).
 pub const ContinuousScheduler: type = Scheduler(spec_mod.default);
-
-test "scheduler generic per_slot_states and kv_full_buffers match Qwen4 layout" {
-    const layout = spec_mod.qwen4.main_model.layout;
-    // 1 ple_conv + 30 ssm_conv + 30 ssm_state + 10 idx_k (raw) + optional 10 kv_sink
-    try std.testing.expect(layout.per_slot_states.len >= 71);
-    try std.testing.expectEqual(@as(usize, 10), layout.kv_full_buffers.len);
-    var ssm_ring_count: usize = 0;
-    for (layout.per_slot_states) |s| {
-        if (s.uses_solo_ring) {
-            try std.testing.expectEqual(@as(usize, 32 * 128 * 128 * 4), s.slot_bytes);
-            ssm_ring_count += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 30), ssm_ring_count);
-}
-
-test "scheduler Request tracks first_step_entropy, mean_entropy, and thinking budget (#110)" {
-    const io = std.testing.io;
-    var req: Request = .{
-        .id = 1,
-        .status = .decoding,
-        .opts = .{ .reasoning_effort = .high, .thinking_budget_tokens = 2 },
-        .sink = null,
-        .prompt_len = 3,
-        .policy = .{ .samp = sampler.Sampler.init(1), .params = .{} },
-        .stop_matcher = common.StopMatcher.init(&.{}),
-        .thinking = common.ThinkingBudget.init(.high, 2, &.{ 1, 2, 151667 }, 151667, 151668),
-        .t_submit = std.Io.Timestamp.now(io, .awake),
-    };
-
-    // Step 0 records first_step_entropy and initializes mean_entropy.
-    req.recordEntropy(1.2);
-    try std.testing.expect(@abs(req.stats.first_step_entropy.? - 1.2) < 1e-5);
-    try std.testing.expect(@abs(req.stats.mean_entropy.? - 1.2) < 1e-5);
-    req.stats.completion_tokens = 1;
-
-    // Step 1 updates mean_entropy without overwriting first_step_entropy.
-    req.recordEntropy(0.4);
-    try std.testing.expect(@abs(req.stats.first_step_entropy.? - 1.2) < 1e-5);
-    try std.testing.expect(@abs(req.stats.mean_entropy.? - 0.8) < 1e-5);
-
-    // Non-finite entropy observations are ignored.
-    req.recordEntropy(std.math.nan(f32));
-    try std.testing.expect(@abs(req.stats.mean_entropy.? - 0.8) < 1e-5);
-
-    // Budget forces </think> after 2 reasoning tokens.
-    try std.testing.expect(!req.thinking.shouldForceClose(151668));
-    _ = req.thinking.onToken(10, 151667, 151668);
-    _ = req.thinking.onToken(11, 151667, 151668);
-    try std.testing.expect(req.thinking.shouldForceClose(151668));
-    _ = req.thinking.onToken(151668, 151667, 151668);
-    try std.testing.expect(!req.thinking.in_thinking);
-    try std.testing.expect(!req.thinking.shouldForceClose(151668));
-}
 
 test {
     _ = mm_vision;

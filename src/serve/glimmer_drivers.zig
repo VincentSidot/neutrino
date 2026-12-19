@@ -12,6 +12,7 @@ const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const llm_backend = @import("llm_backend.zig");
+const loop_detector = @import("loop_detector.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,6 +20,7 @@ const Allocator = std.mem.Allocator;
 pub const SamplerBridge = struct {
     policy: decode_policy.DecodePolicy,
     tok: *const glimmer.GlimmerTokenizer,
+    last_entropy: ?f32 = null,
 
     /// Initializes a `SamplerBridge` over `opts` and `tok`.
     pub fn init(opts: common.GenerateOptions, tok: *const glimmer.GlimmerTokenizer) SamplerBridge {
@@ -59,6 +61,7 @@ pub const SamplerBridge = struct {
     fn sampleFn(ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) glimmer.serve_adapter.SampleOutcome {
         const s = castSelf(ctx);
         const r = s.policy.sampleLogits(logits, pos, s.vocabView(), in_thinking);
+        if (std.math.isFinite(r.entropy)) s.last_entropy = r.entropy;
         return .{ .token = r.token, .entropy = r.entropy };
     }
 
@@ -78,6 +81,7 @@ pub const SamplerBridge = struct {
             .probs = draft.probs,
         };
         const r = s.policy.verifyDraftDistLogits(&sd, logits, pos, s.vocabView(), in_thinking);
+        if (std.math.isFinite(r.entropy)) s.last_entropy = r.entropy;
         return .{ .accepted = r.accepted, .token = r.token, .entropy = r.entropy };
     }
 
@@ -151,6 +155,9 @@ pub const StreamDriver = struct {
     utf8_dec: tokenizer.StreamDecoder = .{},
     utf8_buf: std.ArrayList(u8) = .empty,
     stop_matcher: common.StopMatcher,
+    loop_det: loop_detector.LoopDetector = .{},
+    samp: ?*SamplerBridge = null,
+    loop_hit: ?loop_detector.LoopMetrics = null,
 
     /// Releases stop-matcher, UTF-8 buffer, and ATEM stream parser state.
     pub fn deinit(self: *StreamDriver) void {
@@ -196,7 +203,17 @@ pub const StreamDriver = struct {
                     return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
             }
         }
-        return if (self.stop_matcher.matched) .stop else .cont;
+        if (self.stop_matcher.matched) return .stop;
+        const step_ent: ?f32 = if (self.samp) |s| blk: {
+            const v = s.last_entropy;
+            s.last_entropy = null;
+            break :blk v;
+        } else null;
+        if (self.loop_det.push(tid, step_ent)) |lm| {
+            self.loop_hit = lm;
+            return .stop;
+        }
+        return .cont;
     }
 
     /// Flushes any buffered UTF-8 bytes, pending ATEM tool calls, and stop-matcher tail.

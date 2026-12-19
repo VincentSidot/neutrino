@@ -347,6 +347,8 @@ pub const GlimmerBackend = struct {
             .is_chat = is_chat,
             .parser = glimmer.AtemStreamParser.init(self.gpa, starts_user),
             .stop_matcher = common.StopMatcher.init(req.opts.stop_sequences),
+            .loop_det = @import("loop_detector.zig").LoopDetector.init(req.opts.loop_detection),
+            .samp = &samp_bridge,
         };
         defer driver.deinit();
 
@@ -375,6 +377,20 @@ pub const GlimmerBackend = struct {
         self.last_prefill_tps = res.prompt_per_second;
         self.stats_mu.unlock(self.io);
 
+        const cancelled = if (gen_req.cancel_flag) |cf| cf.load(.acquire) else false;
+        const budget_hit = if (req.opts.thinking_budget_tokens) |b| b > 0 and res.thinking_tokens >= b else false;
+        const is_length = res.hit_length or driver.loop_hit != null;
+        const stop_reason: common.StopReason = if (driver.loop_hit != null)
+            .repetition_loop
+        else if (cancelled)
+            .cancelled
+        else if (driver.stop_matcher.matched)
+            .stop_sequence
+        else if (res.hit_length)
+            .max_tokens
+        else
+            .eos;
+
         return .{
             .prompt_tokens = res.prompt_tokens,
             .cached_tokens = res.cached_tokens,
@@ -386,7 +402,10 @@ pub const GlimmerBackend = struct {
             .tok_per_sec = res.tok_per_sec,
             .mtp_drafted = res.dflash_drafted,
             .mtp_accepted = res.dflash_accepted,
-            .finish_reason = if (res.hit_length) .length else .stop,
+            .finish_reason = if (is_length) .length else .stop,
+            .stop_reason = stop_reason,
+            .thinking_budget_hit = budget_hit,
+            .loop_metrics = driver.loop_hit,
             .first_step_entropy = res.first_step_entropy,
             .mean_entropy = res.mean_entropy,
         };

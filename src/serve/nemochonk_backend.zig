@@ -591,6 +591,8 @@ pub const NemoChonkBackend = struct {
                     .sink = sink,
                     .parser = tokenizer.tekken.StreamParser.init(self.gpa),
                     .stop_matcher = common.StopMatcher.init(req.opts.stop_sequences),
+                    .loop_det = @import("loop_detector.zig").LoopDetector.init(req.opts.loop_detection),
+                    .samp = if (need_hook) &samp_holder else null,
                 };
                 defer driver.deinit();
 
@@ -598,7 +600,9 @@ pub const NemoChonkBackend = struct {
                     return mapAdapterError(err);
                 };
                 driver.finish() catch |err| return mapStreamError(err);
-                return toCommonStats(gen_res, driver.parser.thinking_tokens);
+                const cancelled = if (req.opts.cancel_flag) |cf| cf.load(.acquire) else false;
+                const budget_hit = if (req.opts.thinking_budget_tokens) |b| b > 0 and driver.parser.thinking_tokens >= b else false;
+                return toCommonStats(gen_res, driver.parser.thinking_tokens, driver.loop_hit, driver.stop_matcher.matched, cancelled, budget_hit);
             },
             .completion => {
                 var driver: CompletionTokenDriver = .{
@@ -606,6 +610,8 @@ pub const NemoChonkBackend = struct {
                     .tok = &self.tok,
                     .sink = sink,
                     .stop_matcher = common.StopMatcher.init(req.opts.stop_sequences),
+                    .loop_det = @import("loop_detector.zig").LoopDetector.init(req.opts.loop_detection),
+                    .samp = if (need_hook) &samp_holder else null,
                 };
                 defer driver.deinit();
 
@@ -613,7 +619,8 @@ pub const NemoChonkBackend = struct {
                     return mapAdapterError(err);
                 };
                 driver.finish() catch |err| return mapStreamError(err);
-                return toCommonStats(gen_res, 0);
+                const cancelled = if (req.opts.cancel_flag) |cf| cf.load(.acquire) else false;
+                return toCommonStats(gen_res, 0, driver.loop_hit, driver.stop_matcher.matched, cancelled, false);
             },
         }
     }
@@ -1104,7 +1111,25 @@ pub fn stripTekkenTurnPrefix(
     return tokens[pos..];
 }
 
-fn toCommonStats(r: nemochonk.serve_adapter.GenerateResult, thinking_tokens: u32) common.GenerateStats {
+fn toCommonStats(
+    r: nemochonk.serve_adapter.GenerateResult,
+    thinking_tokens: u32,
+    loop_hit: ?common.LoopMetrics,
+    stopped_by_seq: bool,
+    cancelled: bool,
+    thinking_budget_hit: bool,
+) common.GenerateStats {
+    const is_length = r.hit_length or loop_hit != null;
+    const stop_reason: common.StopReason = if (loop_hit != null)
+        .repetition_loop
+    else if (cancelled)
+        .cancelled
+    else if (stopped_by_seq)
+        .stop_sequence
+    else if (r.hit_length)
+        .max_tokens
+    else
+        .eos;
     return .{
         .prompt_tokens = r.prompt_tokens,
         .cached_tokens = r.cached_tokens,
@@ -1116,7 +1141,10 @@ fn toCommonStats(r: nemochonk.serve_adapter.GenerateResult, thinking_tokens: u32
         .tok_per_sec = r.tok_per_sec,
         .mtp_drafted = r.mtp_drafted,
         .mtp_accepted = r.mtp_accepted,
-        .finish_reason = if (r.hit_length) .length else .stop,
+        .finish_reason = if (is_length) .length else .stop,
+        .stop_reason = stop_reason,
+        .thinking_budget_hit = thinking_budget_hit,
+        .loop_metrics = loop_hit,
         .first_step_entropy = r.first_step_entropy,
         .mean_entropy = r.mean_entropy,
         .latent_steps_used = r.latent_steps_used,

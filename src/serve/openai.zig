@@ -89,6 +89,8 @@ pub const ChatRequest = struct {
     tool_mode: ?[]const u8 = null,
     /// Optional OpenAI structured output constraint (`text` | `json_object` | `json_schema`, `#143`).
     response_format: ?std.json.Value = null,
+    /// Enable streaming repetition-loop detector (`#156`; defaults to `true` on `/v1/chat/completions`).
+    loop_detection: ?bool = null,
 };
 
 /// Parsed OpenAI `/v1/completions` request payload.
@@ -117,6 +119,8 @@ pub const CompletionRequest = struct {
     tool_mode: ?[]const u8 = null,
     /// Optional OpenAI structured output constraint (`text` | `json_object` | `json_schema`, `#143`).
     response_format: ?std.json.Value = null,
+    /// Enable streaming repetition-loop detector (`#156`; defaults to `true` on `/v1/chat/completions`).
+    loop_detection: ?bool = null,
 };
 
 /// Parsed `POST /v1/cache/pin` request payload (`#69`).
@@ -683,6 +687,22 @@ pub fn appendUsageJson(
         }
         try out.append(gpa, ']');
     }
+    if (stats.thinking_budget_hit) {
+        try out.appendSlice(gpa, ",\"thinking_budget_hit\":true");
+    }
+    if (stats.loop_metrics) |lm| {
+        try out.print(
+            gpa,
+            ",\"loop_metrics\":{{\"window_tokens\":{d},\"unique_ngram_ratio\":{d:.4},\"period_tokens\":{d}",
+            .{ lm.window_tokens, lm.unique_ngram_ratio, lm.period_tokens },
+        );
+        if (lm.mean_entropy) |me| {
+            if (std.math.isFinite(me)) {
+                try out.print(gpa, ",\"mean_entropy\":{d:.4}", .{me});
+            }
+        }
+        try out.append(gpa, '}');
+    }
     try out.append(gpa, '}');
 }
 
@@ -734,7 +754,8 @@ pub fn formatChatResponseForModel(
         "tool_calls"
     else
         stats.finish_reason.asStr();
-    try out.print(gpa, "}},\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_str});
+    const stop_reason = stats.stop_reason.resolve(stats.finish_reason == .length, tool_calls.len > 0);
+    try out.print(gpa, "}},\"finish_reason\":\"{s}\",\"stop_reason\":\"{s}\"}}],\"usage\":", .{ finish_str, stop_reason.asStr() });
     try appendUsageJson(gpa, out, stats);
     try out.print(
         gpa,
@@ -1158,4 +1179,54 @@ test "formatChatResponse includes thinking_tokens and entropy signals in usage w
     try std.testing.expectEqual(@as(i64, 30), usage.get("thinking_tokens").?.integer);
     try std.testing.expect(@abs(usage.get("first_step_entropy").?.float - 0.625) < 1e-3);
     try std.testing.expect(@abs(usage.get("mean_entropy").?.float - 0.4125) < 1e-3);
+}
+
+test "formatChatResponse and SSE final chunk emit stop_reason, thinking_budget_hit, and loop_metrics (#156)" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    const req_json =
+        \\{"messages":[{"role":"user","content":"hi"}],"loop_detection":false}
+    ;
+    const req_p = try std.json.parseFromSlice(ChatRequest, gpa, req_json, .{ .ignore_unknown_fields = true });
+    defer req_p.deinit();
+    try std.testing.expectEqual(@as(?bool, false), req_p.value.loop_detection);
+
+    const stats: session.GenerateStats = .{
+        .prompt_tokens = 20,
+        .completion_tokens = 256,
+        .thinking_tokens = 64,
+        .finish_reason = .length,
+        .stop_reason = .repetition_loop,
+        .thinking_budget_hit = true,
+        .loop_metrics = .{
+            .window_tokens = 256,
+            .unique_ngram_ratio = 0.1400,
+            .period_tokens = 32,
+            .mean_entropy = 0.0125,
+        },
+    };
+    try formatChatResponse(gpa, &out, 77, 1700000077, "loop...", "", &.{}, stats);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+
+    const choice = parsed.value.object.get("choices").?.array.items[0].object;
+    try std.testing.expectEqualStrings("length", choice.get("finish_reason").?.string);
+    try std.testing.expectEqualStrings("repetition_loop", choice.get("stop_reason").?.string);
+
+    const usage = parsed.value.object.get("usage").?.object;
+    try std.testing.expectEqual(true, usage.get("thinking_budget_hit").?.bool);
+    const lm = usage.get("loop_metrics").?.object;
+    try std.testing.expectEqual(@as(i64, 256), lm.get("window_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 32), lm.get("period_tokens").?.integer);
+    try std.testing.expect(@abs(lm.get("unique_ngram_ratio").?.float - 0.14) < 1e-3);
+    try std.testing.expect(@abs(lm.get("mean_entropy").?.float - 0.0125) < 1e-3);
+
+    // Verify SSE final chunk matches the exact same contract.
+    out.clearRetainingCapacity();
+    try @import("chat_http.zig").formatChatFinalSseChunk(gpa, &out, "qwen4-35b-a3b", 77, 1700000077, "length", stats);
+    try std.testing.expect(std.mem.find(u8, out.items, "\"finish_reason\":\"length\",\"stop_reason\":\"repetition_loop\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "\"thinking_budget_hit\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "\"period_tokens\":32") != null);
 }

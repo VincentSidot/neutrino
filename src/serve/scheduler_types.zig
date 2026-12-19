@@ -13,6 +13,7 @@ const vram_arbiter = @import("vram_arbiter.zig");
 const common = @import("common.zig");
 const mm_vision = @import("mm_vision.zig");
 const later = @import("later.zig");
+const loop_detector = @import("loop_detector.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -218,6 +219,10 @@ pub const Request = struct {
     /// Running top-k logit entropy accumulator (`#110`).
     entropy_sum: f64 = 0.0,
     entropy_steps: u32 = 0,
+    /// Most recent host-side step logit entropy for hybrid loop detection (`#156`).
+    last_step_entropy: ?f32 = null,
+    /// Zero-alloc streaming repetition-loop detector (`#156`).
+    loop_det: loop_detector.LoopDetector = .{},
     /// Training-free LaTER remaining latent steps + continuous soft embeddings (`#99`).
     latent_remaining: u32 = 0,
     latent_embd: []f32 = &.{},
@@ -265,6 +270,7 @@ pub const Request = struct {
     /// Records one host-side top-k logit Shannon entropy observation (nats, `#110`).
     pub fn recordEntropy(self: *Request, h: f32) void {
         if (!std.math.isFinite(h)) return;
+        self.last_step_entropy = h;
         if (self.stats.first_step_entropy == null and self.stats.completion_tokens == 0) {
             self.stats.first_step_entropy = h;
         }
@@ -326,3 +332,52 @@ pub const StateCounts = struct {
     swapped: u32 = 0,
     finished: u32 = 0,
 };
+
+test "scheduler generic per_slot_states and kv_full_buffers match Qwen4 layout" {
+    const layout = @import("spec.zig").qwen4.main_model.layout;
+    try std.testing.expect(layout.per_slot_states.len >= 71);
+    try std.testing.expectEqual(@as(usize, 10), layout.kv_full_buffers.len);
+    var ssm_ring_count: usize = 0;
+    for (layout.per_slot_states) |s| {
+        if (s.uses_solo_ring) {
+            try std.testing.expectEqual(@as(usize, 32 * 128 * 128 * 4), s.slot_bytes);
+            ssm_ring_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 30), ssm_ring_count);
+}
+
+test "scheduler Request tracks first_step_entropy, mean_entropy, and thinking budget (#110)" {
+    const io = std.testing.io;
+    var req: Request = .{
+        .id = 1,
+        .status = .decoding,
+        .opts = .{ .reasoning_effort = .high, .thinking_budget_tokens = 2 },
+        .sink = null,
+        .prompt_len = 3,
+        .policy = .{ .samp = @import("sampler.zig").Sampler.init(1), .params = .{} },
+        .stop_matcher = common.StopMatcher.init(&.{}),
+        .thinking = common.ThinkingBudget.init(.high, 2, &.{ 1, 2, 151667 }, 151667, 151668),
+        .t_submit = std.Io.Timestamp.now(io, .awake),
+    };
+
+    req.recordEntropy(1.2);
+    try std.testing.expect(@abs(req.stats.first_step_entropy.? - 1.2) < 1e-5);
+    try std.testing.expect(@abs(req.stats.mean_entropy.? - 1.2) < 1e-5);
+    req.stats.completion_tokens = 1;
+
+    req.recordEntropy(0.4);
+    try std.testing.expect(@abs(req.stats.first_step_entropy.? - 1.2) < 1e-5);
+    try std.testing.expect(@abs(req.stats.mean_entropy.? - 0.8) < 1e-5);
+
+    req.recordEntropy(std.math.nan(f32));
+    try std.testing.expect(@abs(req.stats.mean_entropy.? - 0.8) < 1e-5);
+
+    try std.testing.expect(!req.thinking.shouldForceClose(151668));
+    _ = req.thinking.onToken(10, 151667, 151668);
+    _ = req.thinking.onToken(11, 151667, 151668);
+    try std.testing.expect(req.thinking.shouldForceClose(151668));
+    _ = req.thinking.onToken(151668, 151667, 151668);
+    try std.testing.expect(!req.thinking.in_thinking);
+    try std.testing.expect(!req.thinking.shouldForceClose(151668));
+}

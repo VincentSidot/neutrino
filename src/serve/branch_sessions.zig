@@ -428,6 +428,7 @@ pub fn submitOnSessionMultimodal(
             self.tok.think_start_id,
             self.tok.think_end_id,
         ),
+        .loop_det = @import("loop_detector.zig").LoopDetector.init(opts.loop_detection),
         .t_submit = now,
         .stats = stats,
         .images = combined_imgs,

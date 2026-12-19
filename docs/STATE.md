@@ -204,6 +204,14 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `W=8`/`W=16` vs `W=1` **`max_abs_diff = 0.000e0`** `16/16` top-1 with LoRA
      active, `23.7–24.7 tok/s`, `17,833 MiB` solo / `19,330 MiB` with DFlash-2,
      dynamic `setLoraScale(0.0)` bit-exact bypass).
+8. **Streaming Repetition-Loop Guard & Explicit `stop_reason` Contract (`src/serve/loop_detector.zig`, `#156`)**:
+   Zero-allocation hybrid detector (`unique_8gram_ratio` over trailing 256–512
+   tokens + exact period lock or `mean_logit_entropy < 0.08` autopilot lock, `0`
+   extra D2H on greedy decode, default `loop_detection = true`, default chat
+   `max_tokens = 16384`) wired uniformly across Qwen4, NemoChonk, and
+   Muse-Glimmer, emitting `choices[0].stop_reason` (`eos` | `stop_sequence` |
+   `tool_calls` | `max_tokens` | `repetition_loop` | `cancelled`),
+   `usage.thinking_budget_hit`, and `usage.loop_metrics` on SSE & JSON responses.
 
 ## Qwen4-35B-A3B
 

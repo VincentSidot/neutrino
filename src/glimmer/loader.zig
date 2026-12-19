@@ -31,7 +31,7 @@ pub const Error = error{
     VramLimitExceeded,
     MmapFailed,
     OutOfMemory,
-} || cfg_mod.ConfigError || weights.gguf.ParseFileError || cuda.transfer.UploadError || cuda.Error;
+} || cfg_mod.ConfigError || weights.gguf.ParseFileError || cuda.transfer.UploadError || cuda.Error || weights.lora.Error;
 
 /// Options controlling weight residency during `planLayoutWithOptions` / `GlimmerWeights.loadWithOptions`.
 pub const LoadOptions = struct {
@@ -626,4 +626,212 @@ fn rebaseLayer(lw: *LayerWeights, base: DevicePtr) void {
     lw.ffn_up = rebaseWeight(lw.ffn_up, base);
     lw.ffn_down = rebaseWeight(lw.ffn_down, base);
     lw.post_ffw_norm = rebaseNorm(lw.post_ffw_norm, base);
+}
+
+// ============================================================================
+// Runtime FP16 LoRA Arena (`#153`)
+// ============================================================================
+
+/// One GPU-resident FP16 LoRA factor pair (`A: [rank, in_dim]`, `B_T: [rank, out_dim]`).
+pub const RuntimeLoraSlot = struct {
+    a_dev: DevicePtr = 0,
+    b_t_dev: DevicePtr = 0,
+    rank: u32 = 0,
+    /// `alpha / r` (or `alpha / sqrt(r)` for rsLoRA); multiplied by dynamic `user_scale` at launch.
+    base_scale: f32 = 0.0,
+};
+
+/// Per-layer runtime FP16 LoRA slots across all 7 linear projections of a Muse-Glimmer layer.
+pub const LayerLoraSlots = struct {
+    attn_q: RuntimeLoraSlot = .{},
+    attn_k: RuntimeLoraSlot = .{},
+    attn_v: RuntimeLoraSlot = .{},
+    attn_output: RuntimeLoraSlot = .{},
+    ffn_gate: RuntimeLoraSlot = .{},
+    ffn_up: RuntimeLoraSlot = .{},
+    ffn_down: RuntimeLoraSlot = .{},
+
+    /// Returns `true` if any pre-attention projection (`Q/K/V`) has an attached LoRA adapter.
+    pub fn hasAttnIn(self: LayerLoraSlots) bool {
+        return self.attn_q.rank > 0 or self.attn_k.rank > 0 or self.attn_v.rank > 0;
+    }
+
+    /// Returns `true` if any pre-FFN projection (`gate/up`) has an attached LoRA adapter.
+    pub fn hasFfnIn(self: LayerLoraSlots) bool {
+        return self.ffn_gate.rank > 0 or self.ffn_up.rank > 0;
+    }
+};
+
+/// Contiguous GPU FP16 LoRA weight slab (`~29.7 MiB` for 104 `r=8` Muse-Glimmer adapters),
+/// preserving base `Q4_K` QAT weights untouched while supporting dynamic runtime scaling.
+pub const RuntimeLoraArena = struct {
+    arena_ptr: DevicePtr,
+    vram_bytes: u64,
+    max_rank: u32,
+    matched_count: usize,
+    layers: [cfg_mod.max_layers]LayerLoraSlots,
+
+    /// Loads a PEFT or GGUF LoRA adapter, verifies 100% target matching (`0 unmatched`),
+    /// checks the VRAM safety ceiling, packs `(A, B^T)` into FP16, and uploads to GPU.
+    pub fn load(
+        gpa: Allocator,
+        io: std.Io,
+        lora_path: []const u8,
+        cfg: *const GlimmerConfig,
+        vram_ceiling_bytes: u64,
+    ) Error!RuntimeLoraArena {
+        var adapter = try weights.lora.LoraAdapter.open(gpa, io, lora_path);
+        defer adapter.deinit();
+        var tracker = try weights.lora.MatchTracker.init(gpa, &adapter);
+        defer tracker.deinit();
+
+        const h = cfg.hidden_size;
+        const qd = cfg.qDim();
+        const kvd = cfg.kvDim();
+        const inter = cfg.intermediate_size;
+
+        const TargetSpec = struct {
+            suffix: []const u8,
+            in_dim: u32,
+            out_dim: u32,
+            field: enum { attn_q, attn_k, attn_v, attn_output, ffn_gate, ffn_up, ffn_down },
+        };
+        const targets = [_]TargetSpec{
+            .{ .suffix = "attn_q.weight", .in_dim = h, .out_dim = qd, .field = .attn_q },
+            .{ .suffix = "attn_k.weight", .in_dim = h, .out_dim = kvd, .field = .attn_k },
+            .{ .suffix = "attn_v.weight", .in_dim = h, .out_dim = kvd, .field = .attn_v },
+            .{ .suffix = "attn_output.weight", .in_dim = qd, .out_dim = h, .field = .attn_output },
+            .{ .suffix = "ffn_gate.weight", .in_dim = h, .out_dim = inter, .field = .ffn_gate },
+            .{ .suffix = "ffn_up.weight", .in_dim = h, .out_dim = inter, .field = .ffn_up },
+            .{ .suffix = "ffn_down.weight", .in_dim = inter, .out_dim = h, .field = .ffn_down },
+        };
+
+        const PendingUpload = struct {
+            pair: *const weights.lora.LoraPair,
+            a_off: u64,
+            b_t_off: u64,
+        };
+        var uploads: std.ArrayList(PendingUpload) = .empty;
+        defer uploads.deinit(gpa);
+
+        var layers: [cfg_mod.max_layers]LayerLoraSlots = @splat(.{});
+        var cursor: u64 = 0;
+        var max_rank: u32 = 0;
+        var name_buf: [96]u8 = undefined;
+
+        for (0..cfg.num_layers) |li| {
+            for (targets) |t| {
+                const key = std.mem.print(&name_buf, "blk.{d}.{s}", .{ li, t.suffix }) catch return error.InvalidAdapter;
+                const pair = tracker.take(key) orelse continue;
+                if (pair.in_dim != t.in_dim or pair.out_dim != t.out_dim) {
+                    return error.ShapeMismatch;
+                }
+                const a_off = std.mem.alignForward(u64, cursor, tensor_alignment);
+                const a_bytes: u64 = @as(u64, pair.rank) * @as(u64, pair.in_dim) * 2;
+                cursor = a_off + a_bytes;
+
+                const b_t_off = std.mem.alignForward(u64, cursor, tensor_alignment);
+                const b_bytes: u64 = @as(u64, pair.rank) * @as(u64, pair.out_dim) * 2;
+                cursor = b_t_off + b_bytes;
+
+                if (pair.rank > max_rank) max_rank = pair.rank;
+                try uploads.append(gpa, .{ .pair = pair, .a_off = a_off, .b_t_off = b_t_off });
+
+                const slot: RuntimeLoraSlot = .{
+                    .a_dev = a_off,
+                    .b_t_dev = b_t_off,
+                    .rank = pair.rank,
+                    .base_scale = pair.effectiveScale(1.0),
+                };
+                switch (t.field) {
+                    .attn_q => layers[li].attn_q = slot,
+                    .attn_k => layers[li].attn_k = slot,
+                    .attn_v => layers[li].attn_v = slot,
+                    .attn_output => layers[li].attn_output = slot,
+                    .ffn_gate => layers[li].ffn_gate = slot,
+                    .ffn_up => layers[li].ffn_up = slot,
+                    .ffn_down => layers[li].ffn_down = slot,
+                }
+            }
+        }
+
+        // Fail fast BEFORE GPU allocation if any adapter tensor was left unmatched.
+        try tracker.verifyAllMatched("muse-glimmer");
+
+        const total_bytes = std.mem.alignForward(u64, cursor, tensor_alignment);
+        if (total_bytes == 0 or max_rank == 0) return error.InvalidAdapter;
+        try cuda.transfer.checkVramCeiling(vram_ceiling_bytes, total_bytes);
+
+        const host_stage = try gpa.alloc(u8, @intCast(total_bytes));
+        defer gpa.free(host_stage);
+        @memset(host_stage, 0);
+
+        for (uploads.items) |u| {
+            const p = u.pair;
+            const r_count: usize = p.rank;
+            const in_d: usize = p.in_dim;
+            const out_d: usize = p.out_dim;
+
+            const a_dst: []u16 = @alignCast(std.mem.bytesAsSlice(u16, host_stage[@intCast(u.a_off)..][0 .. r_count * in_d * 2]));
+            for (0..r_count) |r| {
+                for (0..in_d) |k| {
+                    const v: f16 = @floatCast(p.readA(r, k));
+                    a_dst[r * in_d + k] = @bitCast(v);
+                }
+            }
+
+            // Pre-transpose `B [out_dim, rank]` -> `B_T [rank, out_dim]` FP16 for coalesced GPU adds.
+            const b_dst: []u16 = @alignCast(std.mem.bytesAsSlice(u16, host_stage[@intCast(u.b_t_off)..][0 .. r_count * out_d * 2]));
+            for (0..out_d) |o| {
+                for (0..r_count) |r| {
+                    const v: f16 = @floatCast(p.readB(o, r));
+                    b_dst[r * out_d + o] = @bitCast(v);
+                }
+            }
+        }
+
+        const arena_ptr = try cuda.memory.alloc(@intCast(total_bytes));
+        errdefer cuda.memory.free(arena_ptr) catch |err| log.warn("glimmer lora arena free: {t}", .{err});
+        try cuda.memory.copyHtoD(arena_ptr, host_stage);
+
+        for (0..cfg.num_layers) |li| {
+            rebaseLoraSlot(&layers[li].attn_q, arena_ptr);
+            rebaseLoraSlot(&layers[li].attn_k, arena_ptr);
+            rebaseLoraSlot(&layers[li].attn_v, arena_ptr);
+            rebaseLoraSlot(&layers[li].attn_output, arena_ptr);
+            rebaseLoraSlot(&layers[li].ffn_gate, arena_ptr);
+            rebaseLoraSlot(&layers[li].ffn_up, arena_ptr);
+            rebaseLoraSlot(&layers[li].ffn_down, arena_ptr);
+        }
+
+        log.info("LoRA (muse-glimmer): loaded {d}/{d} runtime FP16 adapters (max_rank={d}, {d:.1} MiB VRAM)", .{
+            uploads.items.len,
+            adapter.pairs.len,
+            max_rank,
+            @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
+        });
+
+        return .{
+            .arena_ptr = arena_ptr,
+            .vram_bytes = total_bytes,
+            .max_rank = max_rank,
+            .matched_count = uploads.items.len,
+            .layers = layers,
+        };
+    }
+
+    /// Releases the GPU FP16 LoRA slab.
+    pub fn deinit(self: *RuntimeLoraArena) void {
+        if (self.arena_ptr != 0) {
+            cuda.memory.free(self.arena_ptr) catch |err| log.warn("glimmer lora arena free: {t}", .{err});
+        }
+        self.* = undefined;
+    }
+};
+
+fn rebaseLoraSlot(slot: *RuntimeLoraSlot, base: DevicePtr) void {
+    if (slot.rank > 0) {
+        slot.a_dev += base;
+        slot.b_t_dev += base;
+    }
 }

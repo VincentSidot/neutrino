@@ -489,6 +489,9 @@ pub const ModelManagerBackend = struct {
             .external_context = ctx,
             .external_arbiter = &self.arbiter,
             .dflash_path = nc.dflash_path,
+            .lora_path = nc.lora_path,
+            .lora_scale = nc.lora_scale,
+            .lora_mode = nc.lora_mode,
         });
         return .{ .nemochonk = backend };
     }
@@ -520,6 +523,9 @@ pub const ModelManagerBackend = struct {
             .auto_vram = d.auto_vram,
             .external_context = ctx,
             .external_arbiter = &self.arbiter,
+            .lora_path = gl.lora_path,
+            .lora_scale = gl.lora_scale,
+            .lora_mode = gl.lora_mode,
         });
         return .{ .glimmer = backend };
     }
@@ -558,6 +564,9 @@ pub const ModelManagerBackend = struct {
                 .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
                 .external_context = ctx,
                 .external_arbiter = &self.arbiter,
+                .lora_path = q4.lora_path,
+                .lora_scale = q4.lora_scale,
+                .lora_mode = q4.lora_mode,
             }, self.kernels.main, self.kernels.mtp, self.kernels.prefill);
             errdefer slot.sched.deinit();
 

@@ -28,6 +28,11 @@ const default_dflash_path =
     "snapshots/916bf4e6737f6e99751310a7d4c569f21da516aa/" ++
     "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 
+const default_lora_path =
+    "/home/vsidot/.cache/huggingface/hub/" ++
+    "models--meepen--Muse-Glimmer-1.5-30B-heretic-v2-lora/" ++
+    "snapshots/e4092260f28f795d9a9f68b91c160e264e355a98";
+
 const vram_limit_mib: u64 = 22_000;
 const parity_tokens: usize = 16;
 const gen_tokens: u32 = 64;
@@ -114,6 +119,7 @@ test "Muse-Glimmer-1.5-30B W=1 vs W=8/W=16 parity and DFlash-2 W=16 bit-exact th
     }
 
     const dflash_path: ?[]const u8 = if (fileExists(io, default_dflash_path)) default_dflash_path else null;
+    const lora_path: ?[]const u8 = if (fileExists(io, default_lora_path ++ "/adapter_model.safetensors")) default_lora_path else null;
 
     try cuda.init();
     const dev = try cuda.Device.get(0);
@@ -144,6 +150,9 @@ test "Muse-Glimmer-1.5-30B W=1 vs W=8/W=16 parity and DFlash-2 W=16 bit-exact th
         .host_token_embd = true,
         .max_batch_rows = 64,
         .vram_ceiling_bytes = vram_limit_mib * (1 << 20),
+        .lora_path = lora_path,
+        .lora_scale = 0.0, // Starts bypassed for bit-exact baseline tests 1..4, then flipped to 1.0 in test 5!
+        .lora_mode = .auto,
     }, dflash_path, null);
     defer adapter.deinit();
     const t_load1 = std.Io.Clock.awake.now(io).nanoseconds;
@@ -307,5 +316,77 @@ test "Muse-Glimmer-1.5-30B W=1 vs W=8/W=16 parity and DFlash-2 W=16 bit-exact th
 
         try std.testing.expectEqualSlices(u32, w1_col.ids.items, df_col.ids.items);
         try std.testing.expect(vram_df <= vram_limit_mib);
+    }
+
+    // 7. Test 5: Runtime FP16 LoRA (`scale = 1.0`) — W=1 vs W=8/W=16 parity, logit shift, and throughput delta (`#153`).
+    if (lora_path != null) {
+        adapter.eng.setLoraScale(1.0);
+        const lora_logits = try gpa.alloc(f32, test_slice.len * v);
+        defer gpa.free(lora_logits);
+        const lora_top1 = try gpa.alloc(u32, test_slice.len);
+        defer gpa.free(lora_top1);
+
+        adapter.eng.reset();
+        var max_shift: f32 = 0.0;
+        for (test_slice, 0..) |tid, pos| {
+            const dres = try adapter.eng.forwardDecode(tid, @intCast(pos), null);
+            lora_top1[pos] = dres.next_token;
+            try adapter.eng.copyLogitsToHost(0, lora_logits[pos * v ..][0..v]);
+            const base_row = ref_logits[pos * v ..][0..v];
+            const lora_row = lora_logits[pos * v ..][0..v];
+            for (base_row, lora_row) |bv, lv| {
+                try std.testing.expect(std.math.isFinite(lv));
+                const d = @abs(lv - bv);
+                if (d > max_shift) max_shift = d;
+            }
+        }
+        const lp8 = try compareBlockWidth(&adapter.eng, test_slice, 8, lora_logits, lora_top1, row_buf);
+        const lp16 = try compareBlockWidth(&adapter.eng, test_slice, 16, lora_logits, lora_top1, row_buf);
+
+        adapter.resetCache();
+        var lora_col: TokenCollector = .{ .gpa = gpa };
+        defer lora_col.deinit();
+        const lora_res = try adapter.generate(prompt_ids, .{
+            .max_tokens = gen_tokens,
+            .special = tok.special,
+            .is_greedy = true,
+            .starts_in_user_channel = true,
+            .use_dflash = false,
+        }, lora_col.asSink());
+        const lora_text = try tok.decodeText(gpa, lora_col.ids.items);
+        defer gpa.free(lora_text);
+        const vram_lora = try queryUsedVramMiB();
+        const delta_pct: f64 = if (w1_res.tok_per_sec > 0.0)
+            ((lora_res.tok_per_sec - w1_res.tok_per_sec) / w1_res.tok_per_sec) * 100.0
+        else
+            0.0;
+
+        try out.print(
+            "[LoRA]   matched={d} ({d:.1} MiB FP16) | shift_vs_base={e:.3} | W=8 diff={e:.3} ({d}/{d}) | W=16 diff={e:.3} ({d}/{d})\n" ++
+                "         W=1 decode={d:.2} tok/s ({d:.2}% vs base) | VRAM={d} MiB\n" ++
+                "         text: {s}\n",
+            .{
+                adapter.eng.lora_arena.?.matched_count,
+                @as(f64, @floatFromInt(adapter.eng.lora_arena.?.vram_bytes)) / (1024.0 * 1024.0),
+                max_shift,
+                lp8.max_abs_diff,
+                lp8.top1_matches,
+                test_slice.len,
+                lp16.max_abs_diff,
+                lp16.top1_matches,
+                test_slice.len,
+                lora_res.tok_per_sec,
+                delta_pct,
+                vram_lora,
+                lora_text,
+            },
+        );
+        try out.flush();
+        try std.testing.expect(max_shift > 1.0e-3);
+        try std.testing.expect(lp8.max_abs_diff < 1.0e-2);
+        try std.testing.expectEqual(test_slice.len, lp8.top1_matches);
+        try std.testing.expect(lp16.max_abs_diff < 1.0e-2);
+        try std.testing.expectEqual(test_slice.len, lp16.top1_matches);
+        try std.testing.expect(vram_lora <= vram_limit_mib);
     }
 }

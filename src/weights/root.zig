@@ -13,6 +13,8 @@ pub const ple = @import("ple.zig");
 pub const safetensors = @import("safetensors.zig");
 /// Unified multi-shard / single-file Safetensors `mmap` loader, parallel quant pool, and VRAM guard (`#127`).
 pub const safetensors_loader = @import("safetensors_loader.zig");
+/// Generic host-only LoRA adapter abstraction (PEFT & GGUF, loadtime merge + runtime pack, `#153`).
+pub const lora = @import("lora.zig");
 
 /// See `gguf.Header`.
 pub const Header = gguf.Header;
@@ -28,6 +30,7 @@ test {
     _ = ple;
     _ = safetensors;
     _ = safetensors_loader;
+    _ = lora;
     _ = @import("gguf_test.zig");
     _ = @import("qa_test.zig");
 }

@@ -427,6 +427,9 @@ pub fn main(init: std.process.Init) Error!void {
             .auto_vram = cfg.auto_vram,
             .kv_disk_dir = cfg.kv_disk_dir,
             .kv_disk_max_bytes = cfg.kv_disk_max_gib * (1 << 30),
+            .lora_path = cfg.lora_path,
+            .lora_scale = cfg.lora_scale,
+            .lora_mode = cfg.lora_mode,
         });
         defer nc.deinit();
 
@@ -496,6 +499,9 @@ pub fn main(init: std.process.Init) Error!void {
             .vision_kernel_image = if (cfg.mmproj != null) vision_kernel_image else null,
             .kv_disk_dir = cfg.kv_disk_dir,
             .kv_disk_max_bytes = cfg.kv_disk_max_gib * (1 << 30),
+            .lora_path = cfg.lora_path,
+            .lora_scale = cfg.lora_scale,
+            .lora_mode = cfg.lora_mode,
         }, main_images, mtp_images, prefill_images);
         defer sched.deinit();
 
@@ -537,6 +543,9 @@ pub fn main(init: std.process.Init) Error!void {
             .ple_mode = cfg.ple,
             .enable_mtp = cfg.mtp,
             .mtp_prefill_images = mtp_prefill_images,
+            .lora_path = cfg.lora_path,
+            .lora_scale = cfg.lora_scale,
+            .lora_mode = cfg.lora_mode,
         }, main_images, mtp_images, prefill_images);
         defer sess.deinit();
 

@@ -104,6 +104,12 @@ pub const Config = struct {
     external_context: ?cuda.Context = null,
     /// Optional daemon-owned `VramArbiter` shared with auxiliary engines (`null` = own private arbiter, `#148`).
     external_arbiter: ?*vram_arbiter.VramArbiter = null,
+    /// Optional LoRA adapter path (PEFT dir or GGUF LoRA file, `#153`).
+    lora_path: ?[]const u8 = null,
+    /// User LoRA scale multiplier (`0.0` = identity/no-op, `1.0` = nominal, `#153`).
+    lora_scale: f32 = 1.0,
+    /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
+    lora_mode: weights.lora.ApplyMode = .auto,
 };
 
 /// Opaque unique identifier assigned to each submitted request.

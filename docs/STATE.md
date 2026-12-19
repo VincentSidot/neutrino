@@ -159,7 +159,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    `39` local `SWA-2048` + GPT-J RoPE + `13` global Full NoPE, GQA `16:1`,
    `embed_norm`, QK-Norm `3.87`, sigmoid output gate, sandwich RMSNorm,
    `202k` `o200k` BPE + ATEM multi-recipient reasoning/tool-calling protocol)
-   with **22 NVPTX kernels (`0` register spills / `0 B` stack)**, paired with
+   with **24 NVPTX kernels (`0` register spills / `0 B` stack)**, paired with
    the model-agnostic pure-Zig NVPTX **DFlash-2** block-diffusion speculative
    drafter (`src/dflash/`, **16 NVPTX kernels, `0` spills**, Safetensors + GGUF
    loaders, dynamic grouped causal conv, zero-VRAM mmap BF16 SIMD
@@ -183,6 +183,27 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      card VRAM, `63/64` with 1-ULP tie). Pass-2 DFlash-2 acceptance parity,
      Muse-Glimmer `Q4_K IMMA.16832` prefill/verify & Vision, and Qwen4 `W=8`
      DFlash-2 decode loop are tracked in `#154`.
+7. **Generic LoRA Adapter Abstraction (`src/weights/lora.zig`, `--lora` / `--lora-scale` / `--lora-mode`, `#153`)**:
+   Model-agnostic PEFT (`.safetensors` + `adapter_config.json`, `rslora`,
+   `rank_pattern`, `alpha_pattern`) and GGUF LoRA (`general.type == "adapter"`)
+   loader with fail-fast `MatchTracker.verifyAllMatched` (`error.UnmatchedLoraTargets`
+   on any unmapped tensor) and automatic `.auto` mode selection across all 3
+   production LLM architectures:
+   - **Qwen4-35B-A3B (`.loadtime` `Q8_0` merge, `0 MiB` extra VRAM, `0 %` overhead)**:
+     Automatic GGUF-metadata-driven GDN `ssm_out` input-column transpose
+     `(16, 2, 128) -> (2, 16, 128)` yields **100 % bit-identical** weights and
+     live GPU greedy outputs between PEFT (`v2/trial-38`) and GGUF LoRA
+     (`80/80` matched, `~2.4 s` merge, `scale=0.0` bit-identical to baseline,
+     `21,250 MiB <= 22 GiB`).
+   - **NemoChonk-Nano-95B-A7B (`.loadtime` `BF16 -> Q8_0` merge, `0 MiB` extra VRAM, `0 %` overhead)**:
+     Online merge inside `PipelinedUploader.uploadQ8` (`53/53` matched, `3.31 s`
+     total startup, `21,358 MiB <= 22 GiB`, verified Heretic `r=12` A/B shift).
+   - **Muse-Glimmer-1.5-30B (`.runtime` FP16 `RuntimeLoraArena`, `29.7 MiB` VRAM, `< 1.5 %` delta)**:
+     Pre-transposed `B^T` + 2 zero-spill NVPTX kernels (`glimmerLoraProjectA`,
+     `glimmerLoraAddB`) preserving `Q4_K` QAT calibration (`104/104` matched,
+     `W=8`/`W=16` vs `W=1` **`max_abs_diff = 0.000e0`** `16/16` top-1 with LoRA
+     active, `23.7–24.7 tok/s`, `17,833 MiB` solo / `19,330 MiB` with DFlash-2,
+     dynamic `setLoraScale(0.0)` bit-exact bypass).
 
 ## Qwen4-35B-A3B
 

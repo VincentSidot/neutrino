@@ -8,6 +8,7 @@ const std = @import("std");
 const log = std.log.scoped(.nemochonk);
 const dflash = @import("dflash");
 const cuda = @import("cuda");
+const weights = @import("weights");
 const loader_mod = @import("loader.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
 const cache_mod = @import("expert_cache.zig");
@@ -126,6 +127,12 @@ pub const Config = struct {
     dflash_path: ?[]const u8 = null,
     /// GPU weight format for `dflash_path` (`.q4_0` ~510 MiB default, or `.q8_0` ~850 MiB).
     dflash_weight_format: dflash.WeightFormat = .q4_0,
+    /// Optional load-time LoRA adapter path (PEFT dir or GGUF LoRA, `#153`).
+    lora_path: ?[]const u8 = null,
+    /// User LoRA scale multiplier (`0.0` = identity/no-op, `1.0` = nominal, `#153`).
+    lora_scale: f32 = 1.0,
+    /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
+    lora_mode: weights.lora.ApplyMode = .auto,
 };
 
 /// Per-step telemetry returned by `stepToken`.
@@ -328,6 +335,9 @@ pub const NemoChonkEngine = struct {
     pub fn init(gpa: Allocator, io: std.Io, model_dir: []const u8, cfg: Config) Error!NemoChonkEngine {
         var ckpt = try Checkpoint.loadWithOptions(gpa, io, model_dir, cfg.vram_ceiling_bytes, .{
             .load_mtp = !cfg.disable_native_mtp,
+            .lora_path = cfg.lora_path,
+            .lora_scale = cfg.lora_scale,
+            .lora_mode = cfg.lora_mode,
         });
         errdefer ckpt.deinit();
 

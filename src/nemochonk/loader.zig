@@ -58,7 +58,7 @@ pub const Error = error{
     TensorNotFound,
     VramLimitExceeded,
     OutOfMemory,
-} || cuda.Error || weights.safetensors.Error || sf_loader.Error;
+} || cuda.Error || weights.safetensors.Error || sf_loader.Error || weights.lora.Error;
 
 /// Attention mixer type for one decoder block.
 pub const MixerKind = enum { gdp, mqa };
@@ -279,6 +279,11 @@ const PipelinedUploader = struct {
     used: usize = 0,
     pending: [256]PendingCopy = undefined,
     n_pending: usize = 0,
+    lora_tracker: ?*weights.lora.MatchTracker = null,
+    lora_scale: f32 = 1.0,
+    lora_mode: weights.lora.ApplyMode = .auto,
+    lora_a_scratch: []f32 = &.{},
+    lora_row_scratch: []f32 = &.{},
 
     fn init(gpa: Allocator, io: std.Io, loader: *const SafetensorsLoader) Error!PipelinedUploader {
         const pool = try QuantPool.init(gpa, io, 0);
@@ -389,6 +394,10 @@ const PipelinedUploader = struct {
         const row_dst = sf_loader.q8RowBytes(cols);
         const row_src = cols * 2;
         if (ts.bytes.len != rows * row_src) return error.OutOfBounds;
+        const lora_pair = if (self.lora_tracker) |tr| tr.take(name) else null;
+        if (lora_pair != null and self.lora_mode.resolve(.bf16) != .loadtime) {
+            return error.UnsupportedMergeFormat;
+        }
 
         var r: usize = 0;
         while (r < rows) {
@@ -404,10 +413,30 @@ const PipelinedUploader = struct {
             const n_bytes = take * row_dst;
             const src_chunk = ts.bytes[r * row_src ..][0 .. take * row_src];
             const dst_chunk = self.bufs[self.slot][off..][0..n_bytes];
-            switch (ts.info.dtype) {
-                .bf16 => self.pool.quantizeBf16ToQ80(src_chunk, dst_chunk, take, cols),
-                .f16 => self.pool.quantizeF16ToQ80(src_chunk, dst_chunk, take, cols),
-                .f32, .i8, .u8, .i16, .i32, .i64 => return error.UnsupportedDType,
+            if (lora_pair) |pair| {
+                const is_bf16 = switch (ts.info.dtype) {
+                    .bf16 => true,
+                    .f16 => false,
+                    .f32, .i8, .u8, .i16, .i32, .i64 => return error.UnsupportedDType,
+                };
+                try weights.lora.mergeFloat16ToSplitQ8Rows(
+                    pair,
+                    self.lora_scale,
+                    is_bf16,
+                    src_chunk,
+                    dst_chunk,
+                    r,
+                    take,
+                    cols,
+                    self.lora_a_scratch,
+                    self.lora_row_scratch,
+                );
+            } else {
+                switch (ts.info.dtype) {
+                    .bf16 => self.pool.quantizeBf16ToQ80(src_chunk, dst_chunk, take, cols),
+                    .f16 => self.pool.quantizeF16ToQ80(src_chunk, dst_chunk, take, cols),
+                    .f32, .i8, .u8, .i16, .i32, .i64 => return error.UnsupportedDType,
+                }
             }
             self.queueCopy(off, dst + r * row_dst, n_bytes);
             self.used = off + n_bytes;
@@ -464,6 +493,12 @@ pub const LoadOptions = struct {
     /// Load native `mtp_layers.0` + compact `Q4_0` draft LM head (`432 MiB` + `~85 MiB`).
     /// Set to `false` when attaching an external DFlash-2 drafter (`#151`) to reclaim VRAM.
     load_mtp: bool = true,
+    /// Optional load-time LoRA adapter path (PEFT dir or GGUF LoRA, `#153`).
+    lora_path: ?[]const u8 = null,
+    /// User LoRA scale multiplier (`0.0` = identity/no-op, `1.0` = nominal, `#153`).
+    lora_scale: f32 = 1.0,
+    /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
+    lora_mode: weights.lora.ApplyMode = .auto,
 };
 
 /// Holds `mmap`'d safetensors shards, GPU dense weights, and CPU/GPU expert tables.
@@ -827,8 +862,38 @@ pub const Checkpoint = struct {
         }
 
         // 5. Parallel streaming BF16 -> Q8_0/Q4_0/F32 + double-buffered async HtoD upload
+        var lora_adapter: ?weights.lora.LoraAdapter = null;
+        defer if (lora_adapter) |*la| la.deinit();
+        var lora_tracker: ?weights.lora.MatchTracker = null;
+        defer if (lora_tracker) |*lt| lt.deinit();
+        var lora_a_scratch: []f32 = &.{};
+        defer if (lora_a_scratch.len > 0) gpa.free(lora_a_scratch);
+        var lora_row_scratch: []f32 = &.{};
+        defer if (lora_row_scratch.len > 0) gpa.free(lora_row_scratch);
+        const lora_t0 = std.Io.Clock.awake.now(io);
+        if (opts.lora_path) |lp| {
+            lora_adapter = try weights.lora.LoraAdapter.open(gpa, io, lp);
+            lora_tracker = try weights.lora.MatchTracker.init(gpa, &lora_adapter.?);
+            var max_ae: usize = 1;
+            var max_in: usize = 1;
+            for (lora_adapter.?.pairs) |p| {
+                const ae: usize = @as(usize, p.rank) * @as(usize, p.in_dim);
+                if (ae > max_ae) max_ae = ae;
+                if (p.in_dim > max_in) max_in = p.in_dim;
+            }
+            lora_a_scratch = try gpa.alloc(f32, max_ae);
+            lora_row_scratch = try gpa.alloc(f32, max_in);
+        }
+
         var up = try PipelinedUploader.init(gpa, io, &sf);
         defer up.deinit();
+        if (lora_tracker != null) {
+            up.lora_tracker = &lora_tracker.?;
+            up.lora_scale = opts.lora_scale;
+            up.lora_mode = opts.lora_mode;
+            up.lora_a_scratch = lora_a_scratch;
+            up.lora_row_scratch = lora_row_scratch;
+        }
 
         for (blocks) |bw| {
             const ms = bw.spec.mixer_sublayer;
@@ -931,6 +996,16 @@ pub const Checkpoint = struct {
         }
 
         try up.finish();
+        if (lora_tracker) |*lt| {
+            try lt.verifyAllMatched("nemochonk");
+            const dt_ms = @as(f64, @floatFromInt(lora_t0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+            log.info("LoRA (nemochonk): loadtime-merged {d}/{d} tensors in {d:.1} ms (scale={d:.3}, 0 MiB extra VRAM)", .{
+                lora_adapter.?.pairs.len,
+                lora_adapter.?.pairs.len,
+                dt_ms,
+                opts.lora_scale,
+            });
+        }
 
         return .{
             .gpa = gpa,

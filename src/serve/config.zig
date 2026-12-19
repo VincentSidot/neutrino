@@ -57,6 +57,9 @@ pub const FileConfig = struct {
     nemochonk_mtp: ?u32 = null,
     nemochonk_cold_policy: ?[]const u8 = null,
     nemochonk_kv_mode: ?[]const u8 = null,
+    lora: ?[]const u8 = null,
+    lora_scale: ?f32 = null,
+    lora_mode: ?[]const u8 = null,
 
     // Vision
     mmproj: ?[]const u8 = null,
@@ -128,6 +131,9 @@ pub const ServeConfig = struct {
     nemochonk_cold_policy: []const u8 = "max",
     nemochonk_kv_mode: []const u8 = "auto",
     dflash_path: ?[]const u8 = null,
+    lora_path: ?[]const u8 = null,
+    lora_scale: f32 = 1.0,
+    lora_mode: weights.lora.ApplyMode = .auto,
 
     // Vision
     mmproj: ?[]const u8 = null,
@@ -364,6 +370,14 @@ pub fn applyFileConfig(
     if (file_cfg.nemochonk_mtp) |v| cfg.nemochonk_mtp = v;
     if (file_cfg.nemochonk_cold_policy) |v| cfg.nemochonk_cold_policy = try arena.dupe(u8, v);
     if (file_cfg.nemochonk_kv_mode) |v| cfg.nemochonk_kv_mode = try arena.dupe(u8, v);
+    if (file_cfg.lora) |v| cfg.lora_path = try expandTilde(arena, v, home_dir);
+    if (file_cfg.lora_scale) |v| cfg.lora_scale = v;
+    if (file_cfg.lora_mode) |v| {
+        cfg.lora_mode = weights.lora.ApplyMode.parse(v) orelse {
+            if (log_errors) log.err("invalid config value for 'lora_mode': {s}", .{v});
+            return error.InvalidConfig;
+        };
+    }
 
     if (file_cfg.mmproj) |v| cfg.mmproj = try expandTilde(arena, v, home_dir);
     if (file_cfg.no_vision) |v| cfg.no_vision = v;
@@ -570,6 +584,18 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.nemochonk_kv_mode = args[i];
+        } else if (std.mem.eql(u8, arg, "--lora")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.lora_path = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--lora-scale")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.lora_scale = std.fmt.parseFloat(f32, args[i]) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--lora-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.lora_mode = weights.lora.ApplyMode.parse(args[i]) orelse return error.InvalidConfig;
         } else if (std.mem.eql(u8, arg, "--ui-dir")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -738,6 +764,11 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
     // Vision contradiction check.
     if (cfg.no_vision and cfg.mmproj != null) {
         return failValidation(log_errors, "--mmproj cannot be combined with --no-vision", .{}, error.InvalidConfig);
+    }
+
+    // LoRA scale sanity check.
+    if (!std.math.isFinite(cfg.lora_scale)) {
+        return failValidation(log_errors, "--lora-scale must be finite", .{}, error.InvalidConfig);
     }
 
     // VRAM semantics & bounds.

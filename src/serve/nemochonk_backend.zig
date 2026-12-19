@@ -9,6 +9,7 @@
 const std = @import("std");
 const log = std.log.scoped(.nemochonk_http);
 const cuda = @import("cuda");
+const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const nemochonk = @import("nemochonk");
@@ -86,6 +87,12 @@ pub const InitOptions = struct {
     dflash_weight_format: nemochonk.dflash.WeightFormat = .q4_0,
     /// Explicitly skip loading native `mtp_layers.0` + `lm_head_q4` + `160` pinned MTP slabs (`~944+ MiB` VRAM saved).
     disable_native_mtp: bool = false,
+    /// Optional load-time LoRA adapter path (PEFT dir or GGUF LoRA, `#153`).
+    lora_path: ?[]const u8 = null,
+    /// User LoRA scale multiplier (`0.0` = identity/no-op, `1.0` = nominal, `#153`).
+    lora_scale: f32 = 1.0,
+    /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
+    lora_mode: weights.lora.ApplyMode = .auto,
 };
 
 /// Live serving backend wrapping `NemoChonkEngine` (`ServeAdapter`), `TekkenTokenizer`,
@@ -181,6 +188,9 @@ pub const NemoChonkBackend = struct {
             .tap_capture_enabled = opts.dflash_path != null,
             .dflash_path = opts.dflash_path,
             .dflash_weight_format = opts.dflash_weight_format,
+            .lora_path = opts.lora_path,
+            .lora_scale = opts.lora_scale,
+            .lora_mode = opts.lora_mode,
         }, if (skip_native_mtp) 0 else opts.mtp_depth, opts.prefill_chunk);
         errdefer adapter.deinit();
         if (opts.kv_disk_dir) |kd| adapter.attachDiskCache(kd, opts.kv_disk_max_bytes) catch |err| {

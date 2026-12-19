@@ -423,11 +423,18 @@ pub const EngineConfig = struct {
     rope_neox_override: ?bool = null,
     /// Optional override for sandwich norm weight offset (`null` = use GGUF `0.0`).
     norm_weight_offset_override: ?f32 = null,
+    /// Optional runtime FP16 LoRA adapter path (PEFT dir or GGUF LoRA, `#153`).
+    lora_path: ?[]const u8 = null,
+    /// User LoRA scale multiplier (`0.0` = bit-exact bypass, `1.0` = nominal, `#153`).
+    lora_scale: f32 = 1.0,
+    /// LoRA application mode (`auto`/`runtime` supported on Q4_K QAT; `loadtime` rejected, `#153`).
+    lora_mode: weights.lora.ApplyMode = .auto,
 };
 
 /// Detailed GPU memory breakdown reported by `GlimmerEngine.vramBreakdown`.
 pub const VramBreakdown = struct {
     weights_bytes: u64 = 0,
+    lora_bytes: u64 = 0,
     swa_kv_bytes: u64 = 0,
     full_kv_bytes: u64 = 0,
     full_sink_bytes: u64 = 0,

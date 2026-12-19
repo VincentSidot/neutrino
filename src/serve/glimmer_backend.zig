@@ -8,6 +8,7 @@
 const std = @import("std");
 const log = std.log.scoped(.glimmer_http);
 const cuda = @import("cuda");
+const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const glimmer = @import("glimmer");
 const common = @import("common.zig");
@@ -54,6 +55,12 @@ pub const InitOptions = struct {
     external_context: ?cuda.Context = null,
     /// Optional daemon-owned `VramArbiter` shared across hot-swapped models & auxiliaries (`#148`).
     external_arbiter: ?*vram_arbiter.VramArbiter = null,
+    /// Optional runtime FP16 LoRA adapter path (PEFT dir or GGUF LoRA, `#153`).
+    lora_path: ?[]const u8 = null,
+    /// User LoRA scale multiplier (`0.0` = bit-exact bypass, `1.0` = nominal, `#153`).
+    lora_scale: f32 = 1.0,
+    /// LoRA application mode (`auto`, `runtime`, or `loadtime`, `#153`).
+    lora_mode: weights.lora.ApplyMode = .auto,
 };
 
 /// Live serving backend wrapping `glimmer.ServeAdapter`, `glimmer.GlimmerTokenizer`, and `VramArbiter`.
@@ -123,6 +130,9 @@ pub const GlimmerBackend = struct {
             .host_token_embd = opts.host_token_embd,
             .max_batch_rows = opts.max_batch_rows,
             .vram_ceiling_bytes = opts.vram_ceiling_mib * (1 << 20),
+            .lora_path = opts.lora_path,
+            .lora_scale = opts.lora_scale,
+            .lora_mode = opts.lora_mode,
         }, opts.dflash_path, null);
         errdefer adapter.deinit();
 

@@ -23,7 +23,14 @@ pub const Error = error{
     ContextExceeded,
     InvalidPleShardPath,
     CallbackFailed,
-} || cuda.Error || engine.Error || weights.gguf.ParseFileError || weights.gguf.VerifyError || weights.arena.ReadFromHeaderError || weights.ple.ConfigError || weights.ple.OpenError || weights.ple.ReadError || tokenizer.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.StatError;
+} || cuda.Error || engine.Error || weights.gguf.ParseFileError || weights.gguf.VerifyError || weights.arena.ReadFromHeaderWithLoraError || weights.ple.ConfigError || weights.ple.OpenError || weights.ple.ReadError || tokenizer.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.StatError;
+
+/// Optional load-time LoRA adapter specification passed to `loadWeightsArenaWithLora` (`#153`).
+pub const LoraLoadOptions = struct {
+    path: ?[]const u8 = null,
+    scale: f32 = 1.0,
+    mode: weights.lora.ApplyMode = .auto,
+};
 
 /// Stream channel for emitted text deltas.
 pub const DeltaKind = enum {
@@ -663,6 +670,22 @@ pub fn loadWeightsArena(
     comptime DraftModel: type,
     comptime Layout: type,
 ) Error![]align(runtime.layout.buffer_align) u8 {
+    return loadWeightsArenaWithLora(gpa, io, model_path, header, MainModel, DraftModel, Layout, .{});
+}
+
+/// Like `loadWeightsArena`, optionally merging a LoRA adapter at load time
+/// (`0 MiB` extra VRAM, `0 %` runtime overhead) and failing fast if any target
+/// tensor in the adapter is left unmatched (`#153`).
+pub fn loadWeightsArenaWithLora(
+    gpa: Allocator,
+    io: std.Io,
+    model_path: []const u8,
+    header: *const weights.gguf.Header,
+    comptime MainModel: type,
+    comptime DraftModel: type,
+    comptime Layout: type,
+    lora_opts: LoraLoadOptions,
+) Error![]align(runtime.layout.buffer_align) u8 {
     const arena = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), Layout.weights_bytes);
     errdefer gpa.free(arena);
     @memset(arena, 0);
@@ -697,6 +720,43 @@ pub fn loadWeightsArena(
                 try weights.arena.readFromHeader(io, file, header, (&placed)[0..1], arena, scratch);
             }
         }
+    } else if (lora_opts.path) |lora_path| {
+        const t0 = std.Io.Clock.awake.now(io);
+        var adapter = try weights.lora.LoraAdapter.open(gpa, io, lora_path);
+        defer adapter.deinit();
+        var tracker = try weights.lora.MatchTracker.init(gpa, &adapter);
+        defer tracker.deinit();
+
+        var max_a_elems: usize = 0;
+        var max_in_dim: usize = 0;
+        for (adapter.pairs) |p| {
+            const ae: usize = @as(usize, p.rank) * @as(usize, p.in_dim);
+            if (ae > max_a_elems) max_a_elems = ae;
+            if (p.in_dim > max_in_dim) max_in_dim = p.in_dim;
+        }
+        const a_scratch = try gpa.alloc(f32, @max(max_a_elems, 1));
+        defer gpa.free(a_scratch);
+        const row_scratch = try gpa.alloc(f32, @max(max_in_dim, 1));
+        defer gpa.free(row_scratch);
+
+        var lctx: weights.arena.LoraLoadContext = .{
+            .tracker = &tracker,
+            .scale = lora_opts.scale,
+            .mode = lora_opts.mode,
+            .a_scratch = a_scratch,
+            .row_scratch = row_scratch,
+        };
+        try weights.arena.readFromHeaderWithLora(io, file, header, Layout.placements, arena, scratch, &lctx);
+        try tracker.verifyAllMatched(MainModel.desc.name);
+        const dt_ms = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+        log.info("LoRA ({s}): loadtime-merged {d}/{d} tensors in {d:.1} ms (scale={d:.3}, fmt={s}, 0 MiB extra VRAM)", .{
+            MainModel.desc.name,
+            adapter.pairs.len,
+            adapter.pairs.len,
+            dt_ms,
+            lora_opts.scale,
+            @tagName(adapter.source_format),
+        });
     } else {
         try weights.arena.readFromHeader(io, file, header, Layout.placements, arena, scratch);
     }

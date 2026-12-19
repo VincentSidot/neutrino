@@ -1252,3 +1252,77 @@ export fn glimmerArgmaxStage2(
     const row_pi = part_idx + @as(usize, tok) * 256;
     ops.reduce_argmax.argmaxStage2Top1(256, row_pv, row_pi, &out_idx[tok], &out_val[tok], tid, &argmax_smem_v, &argmax_smem_i);
 }
+
+// ============================================================================
+// 14. Runtime FP16 LoRA (`y += eff_scale * B(A * x)`, `#153`)
+// ============================================================================
+// Preserves Q4_K QAT calibration (`~29.7 MiB` VRAM for 104 r=8 adapters) with
+// 0 SASS register spills and 100% coalesced warp reads on pre-transposed `B_T`.
+
+var lora_a_smem: [8]f32 addrspace(.shared) = undefined;
+
+/// Stage 1: `z[tok, r] = sum_{k=0..in_dim-1} A_f16[r, k] * x_f32[tok, k]`.
+/// Grid: `(rank, n_tok, 1)`, Block: `(256, 1, 1)` (8 warps).
+export fn glimmerLoraProjectA(
+    a_f16: [*]const u16,
+    x_f32: [*]const f32,
+    z_f32: [*]f32,
+    rank: u32,
+    in_dim: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const r: u32 = @workGroupId(0);
+    const tok: u32 = @workGroupId(1);
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const a_row = a_f16 + @as(usize, r) * in_dim;
+    const x_row = x_f32 + @as(usize, tok) * in_dim;
+
+    var acc: f32 = 0.0;
+    var k: u32 = tid;
+    while (k < in_dim) : (k += 256) {
+        const av: f32 = @floatCast(@as(f16, @bitCast(a_row[k])));
+        acc = @mulAdd(f32, av, x_row[k], acc);
+    }
+
+    acc = warpSum(acc);
+    if (lane == 0) lora_a_smem[warp] = acc;
+    barSync();
+
+    if (warp == 0) {
+        var total: f32 = if (lane < 8) lora_a_smem[lane] else 0.0;
+        total = warpSum(total);
+        if (lane == 0) {
+            z_f32[@as(usize, tok) * rank + r] = total;
+        }
+    }
+}
+
+/// Stage 2: `y[tok, out] += eff_scale * sum_{r=0..rank-1} B_T_f16[r, out] * z[tok, r]`.
+/// `B_T_f16` is pre-transposed `[rank, out_dim]` at load time for coalesced warp reads.
+/// Grid: `(ceil(out_dim / 256), n_tok, 1)`, Block: `(256, 1, 1)`.
+export fn glimmerLoraAddB(
+    b_t_f16: [*]const u16,
+    z_f32: [*]const f32,
+    y_f32: [*]f32,
+    eff_scale: f32,
+    rank: u32,
+    out_dim: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const out: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const tok: u32 = @workGroupId(1);
+    if (out >= out_dim) return;
+
+    const z_row = z_f32 + @as(usize, tok) * rank;
+    var acc: f32 = 0.0;
+    var r: u32 = 0;
+    while (r < rank) : (r += 1) {
+        const bv: f32 = @floatCast(@as(f16, @bitCast(b_t_f16[@as(usize, r) * out_dim + out])));
+        acc = @mulAdd(f32, bv, z_row[r], acc);
+    }
+    const y_idx: usize = @as(usize, tok) * out_dim + out;
+    y_f32[y_idx] = @mulAdd(f32, eff_scale, acc, y_f32[y_idx]);
+}

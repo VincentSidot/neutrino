@@ -44,6 +44,12 @@ pub const Config = struct {
     mtp_prefill_images: ?[]const [:0]const u8 = null,
     /// Opt-in Approximate Speculative Decoding config (`#93`; disabled by default).
     asd: asd.AsdConfig = .{},
+    /// Optional LoRA adapter path (PEFT dir or GGUF LoRA file, `#153`).
+    lora_path: ?[]const u8 = null,
+    /// User LoRA scale multiplier (`0.0` = identity/no-op, `1.0` = nominal, `#153`).
+    lora_scale: f32 = 1.0,
+    /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
+    lora_mode: weights.lora.ApplyMode = .auto,
 };
 
 /// Opt-in Approximate Speculative Decoding configuration (`#93`).
@@ -167,7 +173,11 @@ pub fn Session(comptime Spec: type) type {
 
             // Load backbone weights into a temporary host arena, upload to GPU, then free host RAM.
             var main_gpu = blk: {
-                const main_arena = try loadArena(gpa, io, config.model_path, &header, main_layout);
+                const main_arena = try common.loadWeightsArenaWithLora(gpa, io, config.model_path, &header, main_model, mtp_model, main_layout, .{
+                    .path = config.lora_path,
+                    .scale = config.lora_scale,
+                    .mode = config.lora_mode,
+                });
                 defer gpa.free(main_arena);
                 break :blk try engine.Engine(main_layout).init(main_images, main_arena, .{
                     .vram_limit = config.vram_limit,

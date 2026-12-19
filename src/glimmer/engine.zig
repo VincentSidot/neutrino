@@ -16,6 +16,7 @@ const cuda = @import("cuda");
 const weights = @import("weights");
 const cfg_mod = @import("config.zig");
 const loader_mod = @import("loader.zig");
+const scratch_mod = @import("scratch.zig");
 const kernels_image: [:0]const u8 = @embedFile("glimmer_kernel_image");
 
 const Allocator = std.mem.Allocator;
@@ -26,10 +27,10 @@ const KvMode = cfg_mod.KvMode;
 const VramBreakdown = cfg_mod.VramBreakdown;
 const GlimmerWeights = loader_mod.GlimmerWeights;
 const WeightTensor = loader_mod.WeightTensor;
+const ScratchArena = scratch_mod.ScratchArena;
 
-const max_attn_splits: u32 = 32;
-const argmax_stage1_blocks: u32 = 256;
-const scratch_align: u64 = 256;
+const max_attn_splits: u32 = scratch_mod.max_attn_splits;
+const argmax_stage1_blocks: u32 = scratch_mod.argmax_stage1_blocks;
 
 /// Errors returned by `GlimmerEngine`.
 pub const Error = error{
@@ -119,6 +120,8 @@ const Kernels = struct {
     copy_tap: cuda.Function,
     argmax_s1: cuda.Function,
     argmax_s2: cuda.Function,
+    lora_project_a: cuda.Function,
+    lora_add_b: cuda.Function,
 
     fn load(mod: cuda.Module) cuda.Error!Kernels {
         return .{
@@ -144,111 +147,11 @@ const Kernels = struct {
             .copy_tap = try mod.function("glimmerCopyTap"),
             .argmax_s1 = try mod.function("glimmerArgmaxStage1"),
             .argmax_s2 = try mod.function("glimmerArgmaxStage2"),
+            .lora_project_a = try mod.function("glimmerLoraProjectA"),
+            .lora_add_b = try mod.function("glimmerLoraAddB"),
         };
     }
 };
-
-const ScratchArena = struct {
-    base: DevicePtr = 0,
-    total_bytes: u64 = 0,
-    hidden: DevicePtr = 0,
-    norm_f32: DevicePtr = 0,
-    branch: DevicePtr = 0,
-    q: DevicePtr = 0,
-    k: DevicePtr = 0,
-    v: DevicePtr = 0,
-    attn_out: DevicePtr = 0,
-    attn_gate: DevicePtr = 0,
-    ffn_gate: DevicePtr = 0,
-    ffn_up: DevicePtr = 0,
-    x_q8: DevicePtr = 0,
-    x_sc: DevicePtr = 0,
-    x_sum: DevicePtr = 0,
-    part_o: DevicePtr = 0,
-    part_m: DevicePtr = 0,
-    part_l: DevicePtr = 0,
-    logits: DevicePtr = 0,
-    token_ids: DevicePtr = 0,
-    pos_ids: DevicePtr = 0,
-    argmax_pv: DevicePtr = 0,
-    argmax_pi: DevicePtr = 0,
-    argmax_val: DevicePtr = 0,
-    argmax_idx: DevicePtr = 0,
-    rope_inv_freq: DevicePtr = 0,
-
-    fn plan(cfg: *const GlimmerConfig, max_rows: u32) ScratchArena {
-        var s: ScratchArena = .{};
-        var off: u64 = 0;
-        const r: u64 = max_rows;
-        const h: u64 = cfg.hidden_size;
-        const inter: u64 = cfg.intermediate_size;
-        const qd: u64 = cfg.qDim();
-        const kvd: u64 = cfg.kvDim();
-        const max_q8_cols: u64 = @max(h, @max(qd, inter));
-        const max_q8_blocks: u64 = max_q8_cols / 32;
-
-        s.hidden = bump(&off, r * h * @sizeOf(f32));
-        s.norm_f32 = bump(&off, r * h * @sizeOf(f32));
-        s.branch = bump(&off, r * h * @sizeOf(f32));
-        s.q = bump(&off, r * qd * @sizeOf(f32));
-        s.k = bump(&off, r * kvd * @sizeOf(f32));
-        s.v = bump(&off, r * kvd * @sizeOf(f32));
-        s.attn_out = bump(&off, r * qd * @sizeOf(f32));
-        s.attn_gate = bump(&off, r * qd * @sizeOf(f32));
-        s.ffn_gate = bump(&off, r * inter * @sizeOf(f32));
-        s.ffn_up = bump(&off, r * inter * @sizeOf(f32));
-        s.x_q8 = bump(&off, r * max_q8_cols);
-        s.x_sc = bump(&off, r * max_q8_blocks * @sizeOf(f32));
-        s.x_sum = bump(&off, r * max_q8_blocks * @sizeOf(f32));
-        s.part_o = bump(&off, r * @as(u64, cfg.num_heads) * max_attn_splits * @as(u64, cfg.head_dim) * @sizeOf(f32));
-        s.part_m = bump(&off, r * @as(u64, cfg.num_heads) * max_attn_splits * @sizeOf(f32));
-        s.part_l = bump(&off, r * @as(u64, cfg.num_heads) * max_attn_splits * @sizeOf(f32));
-        s.logits = bump(&off, r * @as(u64, cfg.vocab_size) * @sizeOf(f32));
-        s.token_ids = bump(&off, r * @sizeOf(u32));
-        s.pos_ids = bump(&off, r * @sizeOf(u32));
-        s.argmax_pv = bump(&off, r * argmax_stage1_blocks * @sizeOf(f32));
-        s.argmax_pi = bump(&off, r * argmax_stage1_blocks * @sizeOf(u32));
-        s.argmax_val = bump(&off, r * @sizeOf(f32));
-        s.argmax_idx = bump(&off, r * @sizeOf(u32));
-        s.rope_inv_freq = bump(&off, (cfg.head_dim / 2) * @sizeOf(f32));
-        s.total_bytes = std.mem.alignForward(u64, off, scratch_align);
-        return s;
-    }
-
-    fn rebase(self: *ScratchArena, base: DevicePtr) void {
-        self.base = base;
-        self.hidden += base;
-        self.norm_f32 += base;
-        self.branch += base;
-        self.q += base;
-        self.k += base;
-        self.v += base;
-        self.attn_out += base;
-        self.attn_gate += base;
-        self.ffn_gate += base;
-        self.ffn_up += base;
-        self.x_q8 += base;
-        self.x_sc += base;
-        self.x_sum += base;
-        self.part_o += base;
-        self.part_m += base;
-        self.part_l += base;
-        self.logits += base;
-        self.token_ids += base;
-        self.pos_ids += base;
-        self.argmax_pv += base;
-        self.argmax_pi += base;
-        self.argmax_val += base;
-        self.argmax_idx += base;
-        self.rope_inv_freq += base;
-    }
-};
-
-fn bump(off: *u64, bytes: u64) u64 {
-    const start = std.mem.alignForward(u64, off.*, scratch_align);
-    off.* = start + bytes;
-    return start;
-}
 
 /// Core pure-Zig CUDA inference engine for Muse-Glimmer-1.5-30B.
 pub const GlimmerEngine = struct {
@@ -266,6 +169,8 @@ pub const GlimmerEngine = struct {
     seq_len: u32,
 
     model_weights: GlimmerWeights,
+    lora_arena: ?loader_mod.RuntimeLoraArena = null,
+    lora_scale: f32 = 1.0,
     module: cuda.Module,
     kernels: Kernels,
     stream: cuda.Stream,
@@ -312,6 +217,16 @@ pub const GlimmerEngine = struct {
         if (engine_cfg.rope_neox_override) |v| cfg.rope_neox = v;
         if (engine_cfg.norm_weight_offset_override) |v| cfg.norm_weight_offset = v;
 
+        var lora_arena: ?loader_mod.RuntimeLoraArena = null;
+        errdefer if (lora_arena) |*la| la.deinit();
+        if (engine_cfg.lora_path) |lp| {
+            if (engine_cfg.lora_mode == .loadtime) {
+                log.warn("LoRA (muse-glimmer): Q4_K QAT weights require --lora-mode auto or runtime (loadtime merge degrades QAT)", .{});
+                return error.UnsupportedMergeFormat;
+            }
+            lora_arena = try loader_mod.RuntimeLoraArena.load(gpa, io, lp, &cfg, engine_cfg.vram_ceiling_bytes);
+        }
+
         const max_ctx = @min(engine_cfg.max_ctx, cfg.max_position_embeddings);
         const max_batch_rows = @max(engine_cfg.max_batch_rows, cfg_mod.default_max_block_rows);
         const kv_mode = engine_cfg.kv_mode orelse KvMode.autoForContext(max_ctx);
@@ -325,7 +240,8 @@ pub const GlimmerEngine = struct {
         const swa_kv_bytes = cfg.swaKvBytes(max_batch_rows);
         const full_kv_bytes = cfg.fullKvBytes(kv_cap, kv_mode);
         const full_sink_bytes = cfg.fullSinkBytes(max_ctx, kv_mode);
-        var scratch = ScratchArena.plan(&cfg, max_batch_rows);
+        const max_lora_rank: u32 = if (lora_arena) |la| la.max_rank else 0;
+        var scratch = ScratchArena.plan(&cfg, max_batch_rows, max_lora_rank);
 
         const extra_vram = swa_kv_bytes + full_kv_bytes + full_sink_bytes + scratch.total_bytes;
         try cuda.transfer.checkVramCeiling(engine_cfg.vram_ceiling_bytes, extra_vram);
@@ -387,6 +303,8 @@ pub const GlimmerEngine = struct {
             .kv_mode = kv_mode,
             .seq_len = 0,
             .model_weights = model_weights,
+            .lora_arena = lora_arena,
+            .lora_scale = engine_cfg.lora_scale,
             .module = module,
             .kernels = kernels,
             .stream = stream,
@@ -440,8 +358,14 @@ pub const GlimmerEngine = struct {
         }
         self.stream.destroy() catch |err| log.warn("stream destroy: {t}", .{err});
         self.module.unload() catch |err| log.warn("module unload: {t}", .{err});
+        if (self.lora_arena) |*la| la.deinit();
         self.model_weights.deinit();
         self.* = undefined;
+    }
+
+    /// Updates the runtime LoRA user scale multiplier (`0.0` = bit-exact bypass, zero reload).
+    pub fn setLoraScale(self: *GlimmerEngine, scale: f32) void {
+        self.lora_scale = scale;
     }
 
     /// Resets logical sequence position to `0` without reallocating VRAM.
@@ -815,13 +739,15 @@ pub const GlimmerEngine = struct {
 
     /// Returns exact GPU VRAM breakdown across weights, SWA KV, Full NoPE KV, Sink16, and scratch.
     pub fn vramBreakdown(self: *const GlimmerEngine) VramBreakdown {
+        const lora_bytes: u64 = if (self.lora_arena) |la| la.vram_bytes else 0;
         return .{
             .weights_bytes = self.model_weights.vram_bytes,
+            .lora_bytes = lora_bytes,
             .swa_kv_bytes = self.swa_kv_bytes,
             .full_kv_bytes = self.full_kv_bytes,
             .full_sink_bytes = self.full_sink_bytes,
             .scratch_bytes = self.scratch.total_bytes,
-            .total_bytes = self.model_weights.vram_bytes + self.swa_kv_bytes +
+            .total_bytes = self.model_weights.vram_bytes + lora_bytes + self.swa_kv_bytes +
                 self.full_kv_bytes + self.full_sink_bytes + self.scratch.total_bytes,
         };
     }
@@ -1004,14 +930,20 @@ pub const GlimmerEngine = struct {
         const full_splits = chooseFullSplits(max_pos_in_batch + 1);
 
         // 2. 52 Decoder Layers
+        const lora_active = self.lora_arena != null and self.lora_scale != 0.0;
         var layer_idx: u32 = 0;
         while (layer_idx < self.cfg.num_layers) : (layer_idx += 1) {
             const lw = &self.model_weights.layers[layer_idx];
+            const ll: ?*const loader_mod.LayerLoraSlots = if (lora_active)
+                &self.lora_arena.?.layers[layer_idx]
+            else
+                null;
             const is_swa = self.cfg.isSlidingAttention(layer_idx);
 
-            // 2a. Pre-attention RMSNorm -> Q8_1 (+ optional F32 if any attn proj is non-Q4_K)
+            // 2a. Pre-attention RMSNorm -> Q8_1 (+ optional F32 if any attn proj is non-Q4_K or LoRA-targeted)
             const need_attn_f32 = lw.attn_q.format != .q4_k or lw.attn_k.format != .q4_k or
-                lw.attn_v.format != .q4_k or lw.attn_gate.format != .q4_k;
+                lw.attn_v.format != .q4_k or lw.attn_gate.format != .q4_k or
+                (ll != null and ll.?.hasAttnIn());
             try cuda.launch(self.kernels.rms_norm_q8, .{
                 .grid = .{ .x = n_tok },
                 .block = .{ .x = 256 },
@@ -1029,10 +961,13 @@ pub const GlimmerEngine = struct {
                 weights.gguf.ggmlTypeOf(lw.attn_norm.format),
             });
 
-            // 2b. Q, K, V, and Attention Output Gate projections
+            // 2b. Q, K, V, and Attention Output Gate projections (+ optional runtime FP16 LoRA)
             try self.launchLinear(lw.attn_q, self.scratch.norm_f32, self.scratch.q, q_dim, h, n_tok);
+            if (ll) |l| try self.applyLoraSlot(l.attn_q, self.scratch.norm_f32, self.scratch.q, h, q_dim, n_tok);
             try self.launchLinear(lw.attn_k, self.scratch.norm_f32, self.scratch.k, kv_dim, h, n_tok);
+            if (ll) |l| try self.applyLoraSlot(l.attn_k, self.scratch.norm_f32, self.scratch.k, h, kv_dim, n_tok);
             try self.launchLinear(lw.attn_v, self.scratch.norm_f32, self.scratch.v, kv_dim, h, n_tok);
+            if (ll) |l| try self.applyLoraSlot(l.attn_v, self.scratch.norm_f32, self.scratch.v, h, kv_dim, n_tok);
             try self.launchLinear(lw.attn_gate, self.scratch.norm_f32, self.scratch.attn_gate, q_dim, h, n_tok);
 
             // 2c. Per-head FP32 QK-Norm (+ qk_scale_factor) + RoPE (SWA) / NoPE (Full)
@@ -1195,8 +1130,9 @@ pub const GlimmerEngine = struct {
                 q_dim,
             });
 
-            // 2f. Output projection + fused Post-Attention Sandwich RMSNorm + Residual Add
+            // 2f. Output projection (+ optional runtime FP16 LoRA) + fused Post-Attention Sandwich RMSNorm + Residual Add
             try self.launchLinear(lw.attn_output, self.scratch.attn_out, self.scratch.branch, h, q_dim, n_tok);
+            if (ll) |l| try self.applyLoraSlot(l.attn_output, self.scratch.attn_out, self.scratch.branch, q_dim, h, n_tok);
             try cuda.launch(self.kernels.post_norm_res, .{
                 .grid = .{ .x = n_tok },
                 .block = .{ .x = 256 },
@@ -1212,7 +1148,8 @@ pub const GlimmerEngine = struct {
             });
 
             // 2g. Pre-FFN RMSNorm -> Q8_1
-            const need_ffn_f32 = lw.ffn_gate.format != .q4_k or lw.ffn_up.format != .q4_k;
+            const need_ffn_f32 = lw.ffn_gate.format != .q4_k or lw.ffn_up.format != .q4_k or
+                (ll != null and ll.?.hasFfnIn());
             try cuda.launch(self.kernels.rms_norm_q8, .{
                 .grid = .{ .x = n_tok },
                 .block = .{ .x = 256 },
@@ -1230,9 +1167,11 @@ pub const GlimmerEngine = struct {
                 weights.gguf.ggmlTypeOf(lw.ffn_norm.format),
             });
 
-            // 2h. SwiGLU MLP (`gate`, `up`, fused `silu(gate)*up -> Q8_1`, `down`)
+            // 2h. SwiGLU MLP (`gate`, `up`, fused `silu(gate)*up -> Q8_1`, `down` + optional runtime FP16 LoRA)
             try self.launchLinear(lw.ffn_gate, self.scratch.norm_f32, self.scratch.ffn_gate, inter, h, n_tok);
+            if (ll) |l| try self.applyLoraSlot(l.ffn_gate, self.scratch.norm_f32, self.scratch.ffn_gate, h, inter, n_tok);
             try self.launchLinear(lw.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, inter, h, n_tok);
+            if (ll) |l| try self.applyLoraSlot(l.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, h, inter, n_tok);
             try cuda.launch(self.kernels.swiglu_q8, .{
                 .grid = .{ .x = n_tok },
                 .block = .{ .x = 256 },
@@ -1246,6 +1185,7 @@ pub const GlimmerEngine = struct {
                 inter,
             });
             try self.launchLinear(lw.ffn_down, self.scratch.ffn_gate, self.scratch.branch, h, inter, n_tok);
+            if (ll) |l| try self.applyLoraSlot(l.ffn_down, self.scratch.ffn_gate, self.scratch.branch, inter, h, n_tok);
 
             // 2i. Fused Post-FFN Sandwich RMSNorm + Residual Add
             try cuda.launch(self.kernels.post_norm_res, .{
@@ -1345,6 +1285,43 @@ pub const GlimmerEngine = struct {
             self.scratch.argmax_pi,
             self.scratch.argmax_val,
             self.scratch.argmax_idx,
+        });
+    }
+
+    fn applyLoraSlot(
+        self: *GlimmerEngine,
+        slot: loader_mod.RuntimeLoraSlot,
+        x_f32: DevicePtr,
+        y_f32: DevicePtr,
+        in_dim: u32,
+        out_dim: u32,
+        n_tok: u32,
+    ) cuda.Error!void {
+        if (slot.rank == 0) return;
+        const eff_scale = slot.base_scale * self.lora_scale;
+        if (eff_scale == 0.0) return;
+        try cuda.launch(self.kernels.lora_project_a, .{
+            .grid = .{ .x = slot.rank, .y = n_tok },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            slot.a_dev,
+            x_f32,
+            self.scratch.lora_z,
+            slot.rank,
+            in_dim,
+        });
+        try cuda.launch(self.kernels.lora_add_b, .{
+            .grid = .{ .x = divCeil(out_dim, 256), .y = n_tok },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            slot.b_t_dev,
+            self.scratch.lora_z,
+            y_f32,
+            eff_scale,
+            slot.rank,
+            out_dim,
         });
     }
 

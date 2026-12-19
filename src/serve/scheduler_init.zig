@@ -83,7 +83,11 @@ pub fn init(
     const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
 
     var main_gpu = blk: {
-        const main_arena = try common.loadWeightsArena(gpa, io, config.model_path, &header, main_model, mtp_model, main_layout);
+        const main_arena = try common.loadWeightsArenaWithLora(gpa, io, config.model_path, &header, main_model, mtp_model, main_layout, .{
+            .path = config.lora_path,
+            .scale = config.lora_scale,
+            .mode = config.lora_mode,
+        });
         defer gpa.free(main_arena);
         break :blk try engine.Engine(main_layout).init(main_images, main_arena, .{
             .vram_limit = config.vram_limit,

@@ -92,6 +92,9 @@ pub const DaemonFileConfig = struct {
 pub const NemoChonkModelFile = struct {
     dir: []const u8,
     dflash_path: ?[]const u8 = null,
+    lora: ?[]const u8 = null,
+    lora_scale: ?f32 = null,
+    lora_mode: ?[]const u8 = null,
     ctx: ?u32 = null,
     mtp: ?u32 = null,
     cold_policy: ?[]const u8 = null,
@@ -105,6 +108,9 @@ pub const NemoChonkModelFile = struct {
 pub const Qwen4ModelFile = struct {
     model: []const u8,
     dflash_path: ?[]const u8 = null,
+    lora: ?[]const u8 = null,
+    lora_scale: ?f32 = null,
+    lora_mode: ?[]const u8 = null,
     ple_path: ?[]const u8 = null,
     mmproj: ?[]const u8 = null,
     no_vision: ?bool = null,
@@ -120,6 +126,9 @@ pub const Qwen4ModelFile = struct {
 pub const GlimmerModelFile = struct {
     model: []const u8,
     dflash_path: ?[]const u8 = null,
+    lora: ?[]const u8 = null,
+    lora_scale: ?f32 = null,
+    lora_mode: ?[]const u8 = null,
     mmproj: ?[]const u8 = null,
     ctx: ?u32 = null,
     initial_kv_cap: ?u32 = null,
@@ -143,6 +152,9 @@ pub const ModelFileConfig = struct {
 pub const NemoChonkSpec = struct {
     dir: []const u8,
     dflash_path: ?[]const u8 = null,
+    lora_path: ?[]const u8 = null,
+    lora_scale: f32 = 1.0,
+    lora_mode: weights.lora.ApplyMode = .auto,
     ctx: u32 = 1_048_576,
     mtp: u32 = 3,
     cold_policy: []const u8 = "max",
@@ -156,6 +168,9 @@ pub const NemoChonkSpec = struct {
 pub const Qwen4Spec = struct {
     model: []const u8,
     dflash_path: ?[]const u8 = null,
+    lora_path: ?[]const u8 = null,
+    lora_scale: f32 = 1.0,
+    lora_mode: weights.lora.ApplyMode = .auto,
     ple_path: ?[]const u8 = null,
     mmproj: ?[]const u8 = null,
     no_vision: bool = false,
@@ -171,6 +186,9 @@ pub const Qwen4Spec = struct {
 pub const GlimmerSpec = struct {
     model: []const u8,
     dflash_path: ?[]const u8 = null,
+    lora_path: ?[]const u8 = null,
+    lora_scale: f32 = 1.0,
+    lora_mode: weights.lora.ApplyMode = .auto,
     mmproj: ?[]const u8 = null,
     ctx: u32 = 1_048_576,
     initial_kv_cap: u32 = 65_536,
@@ -413,6 +431,9 @@ pub const LoadedDaemonConfig = struct {
             .nemochonk => |nc| {
                 sc.nemochonk_dir = nc.dir;
                 sc.dflash_path = nc.dflash_path;
+                sc.lora_path = nc.lora_path;
+                sc.lora_scale = nc.lora_scale;
+                sc.lora_mode = nc.lora_mode;
                 sc.nemochonk_ctx = nc.ctx;
                 sc.nemochonk_mtp = nc.mtp;
                 sc.nemochonk_cold_policy = nc.cold_policy;
@@ -424,6 +445,9 @@ pub const LoadedDaemonConfig = struct {
             .qwen4 => |q4| {
                 sc.model = q4.model;
                 sc.dflash_path = q4.dflash_path;
+                sc.lora_path = q4.lora_path;
+                sc.lora_scale = q4.lora_scale;
+                sc.lora_mode = q4.lora_mode;
                 sc.ple_path = q4.ple_path;
                 sc.mmproj = q4.mmproj;
                 sc.no_vision = q4.no_vision;
@@ -437,6 +461,9 @@ pub const LoadedDaemonConfig = struct {
             .glimmer => |gl| {
                 sc.model = gl.model;
                 sc.dflash_path = gl.dflash_path;
+                sc.lora_path = gl.lora_path;
+                sc.lora_scale = gl.lora_scale;
+                sc.lora_mode = gl.lora_mode;
                 sc.mmproj = gl.mmproj;
                 sc.prefill_chunk = gl.prefill_chunk;
             },
@@ -772,9 +799,19 @@ fn resolveModelPreset(
             if (log_errors) log.err("model '{s}' ({s}): invalid nemochonk.kv_mode '{s}'", .{ raw.id, source_path, kv_m });
             return error.InvalidConfig;
         }
+        const nc_lora_mode: weights.lora.ApplyMode = if (nc.lora_mode) |ms|
+            weights.lora.ApplyMode.parse(ms) orelse {
+                if (log_errors) log.err("model '{s}' ({s}): invalid nemochonk.lora_mode '{s}'", .{ raw.id, source_path, ms });
+                return error.InvalidConfig;
+            }
+        else
+            .auto;
         break :blk .{ .nemochonk = .{
             .dir = try config.expandTilde(aa, nc.dir, home),
             .dflash_path = try expandOpt(aa, nc.dflash_path, home),
+            .lora_path = try expandOpt(aa, nc.lora, home),
+            .lora_scale = nc.lora_scale orelse 1.0,
+            .lora_mode = nc_lora_mode,
             .ctx = ctx,
             .mtp = mtp,
             .cold_policy = cold_pol,
@@ -795,9 +832,19 @@ fn resolveModelPreset(
             }
         else
             .mmap;
+        const q4_lora_mode: weights.lora.ApplyMode = if (q4.lora_mode) |ms|
+            weights.lora.ApplyMode.parse(ms) orelse {
+                if (log_errors) log.err("model '{s}' ({s}): invalid qwen4.lora_mode '{s}'", .{ raw.id, source_path, ms });
+                return error.InvalidConfig;
+            }
+        else
+            .auto;
         break :blk .{ .qwen4 = .{
             .model = try config.expandTilde(aa, q4.model, home),
             .dflash_path = try expandOpt(aa, q4.dflash_path, home),
+            .lora_path = try expandOpt(aa, q4.lora, home),
+            .lora_scale = q4.lora_scale orelse 1.0,
+            .lora_mode = q4_lora_mode,
             .ple_path = try expandOpt(aa, q4.ple_path, home),
             .mmproj = try expandOpt(aa, q4.mmproj, home),
             .no_vision = q4.no_vision orelse false,
@@ -824,9 +871,19 @@ fn resolveModelPreset(
             if (log_errors) log.err("model '{s}' ({s}): invalid glimmer.kv_mode '{s}'", .{ raw.id, source_path, kv_m });
             return error.InvalidConfig;
         }
+        const gl_lora_mode: weights.lora.ApplyMode = if (gl.lora_mode) |ms|
+            weights.lora.ApplyMode.parse(ms) orelse {
+                if (log_errors) log.err("model '{s}' ({s}): invalid glimmer.lora_mode '{s}'", .{ raw.id, source_path, ms });
+                return error.InvalidConfig;
+            }
+        else
+            .auto;
         break :blk .{ .glimmer = .{
             .model = try config.expandTilde(aa, gl.model, home),
             .dflash_path = try expandOpt(aa, gl.dflash_path, home),
+            .lora_path = try expandOpt(aa, gl.lora, home),
+            .lora_scale = gl.lora_scale orelse 1.0,
+            .lora_mode = gl_lora_mode,
             .mmproj = try expandOpt(aa, gl.mmproj, home),
             .ctx = ctx,
             .initial_kv_cap = gl.initial_kv_cap orelse 65_536,
@@ -1184,4 +1241,66 @@ test "parseDaemonAndModels parses and expands dflash_path for NemoChonk and Qwen
     try std.testing.expectEqualStrings("/home/tester/models/Qwen4-35B-A3B-DFlash2", q4_preset.arch.qwen4.dflash_path.?);
     const sc_q4 = try loaded.toServeConfig("qwen4-dflash", .{}, false);
     try std.testing.expectEqualStrings("/home/tester/models/Qwen4-35B-A3B-DFlash2", sc_q4.dflash_path.?);
+}
+
+test "parseDaemonAndModels parses and expands lora options for all 3 model architectures" {
+    const gpa = std.testing.allocator;
+    const daemon_zon = ".{ .port = 13703 }";
+    const nc_zon =
+        \\.{
+        \\    .id = "nc-lora",
+        \\    .nemochonk = .{
+        \\        .dir = "~/models/nc",
+        \\        .lora = "~/loras/nc-heretic",
+        \\        .lora_scale = 0.75,
+        \\        .lora_mode = "loadtime",
+        \\    },
+        \\}
+    ;
+    const q4_zon =
+        \\.{
+        \\    .id = "q4-lora",
+        \\    .qwen4 = .{
+        \\        .model = "~/models/q4.gguf",
+        \\        .lora = "~/loras/q4-heretic.gguf",
+        \\        .lora_scale = 1.0,
+        \\        .lora_mode = "auto",
+        \\    },
+        \\}
+    ;
+    const gl_zon =
+        \\.{
+        \\    .id = "gl-lora",
+        \\    .glimmer = .{
+        \\        .model = "~/models/glimmer.gguf",
+        \\        .lora = "~/loras/glimmer-heretic",
+        \\        .lora_scale = 0.5,
+        \\        .lora_mode = "runtime",
+        \\    },
+        \\}
+    ;
+
+    var loaded = try parseDaemonAndModels(gpa, daemon_zon, &.{
+        .{ .path = "10-nc.zon", .bytes = nc_zon },
+        .{ .path = "20-q4.zon", .bytes = q4_zon },
+        .{ .path = "30-gl.zon", .bytes = gl_zon },
+    }, .{
+        .home_dir = "/home/tester",
+        .log_errors = false,
+    });
+    defer loaded.deinit();
+
+    const sc_nc = try loaded.toServeConfig("nc-lora", .{}, false);
+    try std.testing.expectEqualStrings("/home/tester/loras/nc-heretic", sc_nc.lora_path.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), sc_nc.lora_scale, 1e-6);
+    try std.testing.expectEqual(weights.lora.ApplyMode.loadtime, sc_nc.lora_mode);
+
+    const sc_q4 = try loaded.toServeConfig("q4-lora", .{}, false);
+    try std.testing.expectEqualStrings("/home/tester/loras/q4-heretic.gguf", sc_q4.lora_path.?);
+    try std.testing.expectEqual(weights.lora.ApplyMode.auto, sc_q4.lora_mode);
+
+    const sc_gl = try loaded.toServeConfig("gl-lora", .{}, false);
+    try std.testing.expectEqualStrings("/home/tester/loras/glimmer-heretic", sc_gl.lora_path.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), sc_gl.lora_scale, 1e-6);
+    try std.testing.expectEqual(weights.lora.ApplyMode.runtime, sc_gl.lora_mode);
 }

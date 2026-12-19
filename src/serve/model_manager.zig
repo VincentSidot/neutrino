@@ -736,16 +736,18 @@ pub const ModelManagerBackend = struct {
     fn tickAutoVramImpl(ptr: *anyopaque, now_ms: i64) void {
         const self = cast(ptr);
         const idle_s = self.loaded.daemon.idle_unload_s;
+        // Always compare `last_activity_ms` against the same `.awake` monotonic clock (`self.nowMs()`).
+        const mono_now_ms = self.nowMs();
 
         // 1. Enforce idle_unload_s when no requests are in flight.
         self.state_mu.lockUncancelable(self.io);
-        const expired = shouldIdleUnload(self.active != .unloaded, self.in_flight, self.last_activity_ms, now_ms, idle_s);
+        const expired = shouldIdleUnload(self.active != .unloaded, self.in_flight, self.last_activity_ms, mono_now_ms, idle_s);
         self.state_mu.unlock(self.io);
         if (expired) {
             if (self.lifecycle_mu.tryLock()) {
                 defer self.lifecycle_mu.unlock(self.io);
                 self.state_mu.lockUncancelable(self.io);
-                const still_expired = shouldIdleUnload(self.active != .unloaded, self.in_flight, self.last_activity_ms, now_ms, idle_s);
+                const still_expired = shouldIdleUnload(self.active != .unloaded, self.in_flight, self.last_activity_ms, mono_now_ms, idle_s);
                 self.state_mu.unlock(self.io);
                 if (still_expired) {
                     log.info("idle_unload_s ({d}s) reached; auto-unloading active LLM to 0 MiB", .{idle_s});

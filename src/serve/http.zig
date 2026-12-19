@@ -171,7 +171,8 @@ fn autoVramWatchdogLoop(rt: *ServerRuntime) void {
     while (!rt.stopping.load(.acquire)) {
         rt.io.sleep(.fromMilliseconds(200), .awake) catch |err| log.debug("auto-vram watchdog sleep interrupted: {t}", .{err});
         if (rt.stopping.load(.acquire)) break;
-        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(rt.io, .real).toNanoseconds(), 1_000_000));
+        // Must match `Clock.awake` used by `ModelManagerBackend.nowMs()` and `VramArbiter` TTL/cooldowns.
+        const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(rt.io).nanoseconds, std.time.ns_per_ms));
         rt.backend.tickAutoVram(now_ms);
     }
 }

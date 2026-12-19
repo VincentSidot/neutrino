@@ -6,6 +6,7 @@ const tokenizer = @import("tokenizer");
 const nemochonk = @import("nemochonk");
 const common = @import("common.zig");
 const decode_policy = @import("decode_policy.zig");
+const sampler = @import("sampler.zig");
 const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
 const llm_backend = @import("llm_backend.zig");
@@ -24,6 +25,9 @@ pub const SamplerAdapter = struct {
             .ctx = self,
             .sampleFn = sampleFn,
             .sampleTopKFn = sampleTopKFn,
+            .sampleDraftTopKFn = sampleDraftTopKFn,
+            .verifyDraftTopKFn = verifyDraftTopKFn,
+            .verifyDraftFullFn = verifyDraftFullFn,
             .needsHostLogitsFn = needsHostLogitsFn,
             .blocksTop1Fn = blocksTop1Fn,
             .triggersBoundaryFn = triggersBoundaryFn,
@@ -37,6 +41,56 @@ pub const SamplerAdapter = struct {
 
     fn vocabView(self: *const SamplerAdapter) decode_policy.VocabView {
         return .{ .tekken = .{ .bytes = self.tok.id_to_bytes, .is_special = self.tok.is_special } };
+    }
+
+    fn toAdapterDraft(d: sampler.DraftDist) nemochonk.serve_adapter.DraftDist {
+        return .{
+            .token = d.token,
+            .token_prob = d.token_prob,
+            .len = d.len,
+            .ids = d.ids,
+            .probs = d.probs,
+        };
+    }
+
+    fn fromAdapterDraft(d: *const nemochonk.serve_adapter.DraftDist) sampler.DraftDist {
+        return .{
+            .token = d.token,
+            .token_prob = d.token_prob,
+            .len = d.len,
+            .ids = d.ids,
+            .probs = d.probs,
+        };
+    }
+
+    fn sampleDraftTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize) nemochonk.serve_adapter.DraftDist {
+        return toAdapterDraft(castSelf(ctx).policy.sampleDraftTopK(ids, vals, pos));
+    }
+
+    fn verifyDraftTopKFn(
+        ctx: *anyopaque,
+        draft: *const nemochonk.serve_adapter.DraftDist,
+        ids: []const u32,
+        vals: []const f32,
+        pos: usize,
+        in_thinking: bool,
+    ) ?nemochonk.serve_adapter.VerifyOutcome {
+        const d = fromAdapterDraft(draft);
+        const res = castSelf(ctx).policy.verifyDraftDistTopK(&d, ids, vals, pos, in_thinking) orelse return null;
+        return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
+    }
+
+    fn verifyDraftFullFn(
+        ctx: *anyopaque,
+        draft: *const nemochonk.serve_adapter.DraftDist,
+        logits: []f32,
+        pos: usize,
+        in_thinking: bool,
+    ) nemochonk.serve_adapter.VerifyOutcome {
+        const self = castSelf(ctx);
+        const d = fromAdapterDraft(draft);
+        const res = self.policy.verifyDraftDistLogits(&d, logits, pos, self.vocabView(), in_thinking);
+        return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
     }
 
     fn sampleTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?nemochonk.serve_adapter.SampleOutcome {

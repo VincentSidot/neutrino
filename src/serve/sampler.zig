@@ -60,6 +60,25 @@ pub const SpecOutcomeWithEntropy = struct {
     entropy: f32,
 };
 
+/// Compact stack-resident stochastic draft proposal distribution `q(x)` over a
+/// GPU top-64 shortlist for exact lossless Leviathan speculative rejection sampling
+/// (`0` heap allocations, `524 B` on stack).
+pub const DraftDist = struct {
+    token: u32 = 0,
+    token_prob: f32 = 1.0,
+    len: u8 = 0,
+    ids: [64]u32 = @splat(0),
+    probs: [64]f32 = @splat(0.0),
+
+    /// Returns the draft proposal probability `q(tok_id)` (`0.0` outside support).
+    pub fn probOf(self: *const DraftDist, tok_id: u32) f32 {
+        for (0..self.len) |i| {
+            if (self.ids[i] == tok_id) return self.probs[i];
+        }
+        return 0.0;
+    }
+};
+
 /// Default number of top logits used for host-side Shannon entropy (`#110`).
 pub const entropy_top_k: usize = 8;
 
@@ -278,6 +297,162 @@ pub const Sampler = struct {
         return drawFrom(buf[0..kept], uniformAt(self.seed, @intCast(pos)));
     }
 
+    /// Samples a stochastic draft token `d ~ q` from a descending-sorted GPU top-K
+    /// drafter shortlist (`ids[0..k]`, `vals[0..k]`) and records the exact normalized
+    /// proposal distribution `q` for lossless Leviathan rejection verification.
+    pub fn sampleDraftFromTopK(
+        self: *const Sampler,
+        ids: []const u32,
+        vals: []const f32,
+        params: Params,
+        pos: usize,
+    ) DraftDist {
+        var dist: DraftDist = .{};
+        if (ids.len == 0 or ids.len != vals.len) return dist;
+        if (params.isGreedy()) {
+            dist.token = ids[0];
+            dist.token_prob = 1.0;
+            dist.len = 1;
+            dist.ids[0] = ids[0];
+            dist.probs[0] = 1.0;
+            return dist;
+        }
+        var buf: [64]Candidate = undefined;
+        const limit: usize = if (params.top_k > 0) @min(@as(usize, params.top_k), @min(ids.len, buf.len)) else @min(ids.len, buf.len);
+        var valid: usize = 0;
+        for (0..limit) |i| {
+            if (!std.math.isFinite(vals[i])) continue;
+            buf[valid] = .{ .id = ids[i], .logit = vals[i] };
+            valid += 1;
+        }
+        if (valid == 0) {
+            dist.token = ids[0];
+            dist.token_prob = 1.0;
+            dist.len = 1;
+            dist.ids[0] = ids[0];
+            dist.probs[0] = 1.0;
+            return dist;
+        }
+        const kept = finalizeSortedCandidates(buf[0..valid], params, null);
+        // Independent draft RNG stream so draft draw & verification accept/residual draws stay uncorrelated.
+        const tok = drawFrom(buf[0..kept], uniformAt(self.seed ^ 0x94d049bb133111eb, @intCast(pos)));
+        dist.token = tok;
+        dist.len = @intCast(kept);
+        for (0..kept) |i| {
+            dist.ids[i] = buf[i].id;
+            dist.probs[i] = buf[i].prob;
+            if (buf[i].id == tok) dist.token_prob = buf[i].prob;
+        }
+        return dist;
+    }
+
+    /// Exact lossless Leviathan speculative verification against a descending-sorted
+    /// GPU target top-K shortlist (`ids[0..k]`, `vals[0..k]`).
+    /// Accepts `draft.token` with probability `min(1, p(d) / q(d))`; on rejection,
+    /// draws from the exact residual distribution `norm(max(0, p(x) - q(x)))`,
+    /// guaranteeing output distribution == exact `p(x)` while keeping stochastic
+    /// acceptance high (`~70–85 %` vs `~45 %` for argmax-draft equality).
+    /// Returns `null` when the full vocabulary is needed to guarantee exact `p(x)`.
+    pub fn verifyDraftFromTopK(
+        self: *const Sampler,
+        draft: *const DraftDist,
+        ids: []const u32,
+        vals: []const f32,
+        params: Params,
+        pos: usize,
+        entropy_out: ?*f32,
+    ) ?SpecOutcome {
+        if (ids.len == 0 or ids.len != vals.len) return null;
+        if (params.isGreedy()) {
+            if (entropy_out) |eo| eo.* = logitsEntropy(vals[0..@min(vals.len, entropy_top_k)]);
+            return .{ .accepted = ids[0] == draft.token, .token = ids[0] };
+        }
+        const temp_clamped: f32 = @max(params.temperature, 1e-4);
+        var count: usize = 0;
+        if (params.top_k > 0 and params.top_k <= ids.len) {
+            count = @as(usize, params.top_k);
+        } else if (params.top_k == 0 and params.min_p > 0.0 and params.min_p < 1.0) {
+            const min_logit: f32 = vals[0] + temp_clamped * @as(f32, @floatCast(@log(@as(f64, params.min_p))));
+            if (!std.math.isFinite(vals[0]) or vals[vals.len - 1] >= min_logit) return null;
+            count = ids.len;
+        } else {
+            return null;
+        }
+        var buf: [64]Candidate = undefined;
+        if (count > buf.len) return null;
+        var valid: usize = 0;
+        for (0..count) |i| {
+            if (!std.math.isFinite(vals[i])) continue;
+            buf[valid] = .{ .id = ids[i], .logit = vals[i] };
+            valid += 1;
+        }
+        if (valid == 0) return null;
+        const kept = finalizeSortedCandidates(buf[0..valid], params, entropy_out);
+        return self.leviathanVerifyCandidates(draft, buf[0..kept], pos);
+    }
+
+    /// Exact lossless Leviathan speculative verification against full-vocabulary
+    /// `target_logits` (fallback when GPU top-K shortlist cannot certify exact `p(x)`).
+    pub fn verifyDraftDistAtWithEntropy(
+        self: *const Sampler,
+        draft: *const DraftDist,
+        target_logits: []const f32,
+        params: Params,
+        pos: usize,
+    ) SpecOutcomeWithEntropy {
+        if (target_logits.len == 0) return .{ .accepted = false, .token = 0, .entropy = 0.0 };
+        if (params.isGreedy()) {
+            const tok = argmax(target_logits);
+            return .{ .accepted = tok == draft.token, .token = tok, .entropy = topKEntropy(target_logits, entropy_top_k) };
+        }
+        if (params.top_k == 0 and params.top_p >= 1.0) {
+            const out = verifyFullVocabLeviathan(self.seed, draft, target_logits, params.temperature, params.min_p, pos);
+            return .{ .accepted = out.accepted, .token = out.token, .entropy = topKEntropy(target_logits, entropy_top_k) };
+        }
+        var buf: [Params.max_top_k]Candidate = undefined;
+        var ent: f32 = 0.0;
+        const kept = buildDistribution(target_logits, params, &buf, &ent);
+        const out = self.leviathanVerifyCandidates(draft, buf[0..kept], pos);
+        return .{ .accepted = out.accepted, .token = out.token, .entropy = ent };
+    }
+
+    fn leviathanVerifyCandidates(
+        self: *const Sampler,
+        draft: *const DraftDist,
+        p_cands: []const Candidate,
+        pos: usize,
+    ) SpecOutcome {
+        var p_d: f32 = 0.0;
+        for (p_cands) |c| {
+            if (c.id == draft.token) {
+                p_d = c.prob;
+                break;
+            }
+        }
+        const alpha: f32 = if (draft.token_prob > 0.0) @min(@as(f32, 1.0), p_d / draft.token_prob) else 0.0;
+        const u_acc = uniformAt(self.seed ^ 0x517cc1b727220a95, @intCast(pos));
+        if (u_acc < alpha) {
+            return .{ .accepted = true, .token = draft.token };
+        }
+
+        // Exact residual distribution `r(x) = max(0, p(x) - q(x)) / Z`.
+        var res_sum: f64 = 0.0;
+        var res_buf: [Params.max_top_k]Candidate = undefined;
+        const n = @min(p_cands.len, res_buf.len);
+        for (0..n) |i| {
+            const diff = @max(@as(f32, 0.0), p_cands[i].prob - draft.probOf(p_cands[i].id));
+            res_buf[i] = .{ .id = p_cands[i].id, .logit = p_cands[i].logit, .prob = diff };
+            res_sum += @as(f64, diff);
+        }
+        const u_res = uniformAt(self.seed, @intCast(pos));
+        if (res_sum > 1e-12) {
+            const inv: f32 = @floatCast(1.0 / res_sum);
+            for (res_buf[0..n]) |*c| c.prob *= inv;
+            return .{ .accepted = false, .token = drawFrom(res_buf[0..n], u_res) };
+        }
+        return .{ .accepted = false, .token = drawFrom(p_cands, u_res) };
+    }
+
     /// Verifies greedy `draft_tok` against `target_logits` at exact token position `pos`.
     /// Uses the same `(seed, pos)` draw as `sampleAt` so fixed-seed output is 100%
     /// invariant to solo vs batched mode, lookup vs MTP drafting, and draft count (`#59`).
@@ -366,6 +541,86 @@ fn sampleFullVocab(logits: []const f32, temperature: f32, min_p: f32, u: f32) u3
         }
     }
     return last_valid;
+}
+
+/// Exact two-pass full-vocabulary Leviathan rejection verification (`top_k == 0`, `top_p >= 1.0`).
+fn verifyFullVocabLeviathan(
+    seed: u64,
+    draft: *const DraftDist,
+    logits: []const f32,
+    temperature: f32,
+    min_p: f32,
+    pos: usize,
+) SpecOutcome {
+    var max_logit: f32 = -std.math.inf(f32);
+    for (logits) |v| {
+        if (std.math.isFinite(v) and v > max_logit) max_logit = v;
+    }
+    if (!std.math.isFinite(max_logit)) {
+        const tok = argmax(logits);
+        return .{ .accepted = tok == draft.token, .token = tok };
+    }
+
+    const temp: f32 = @max(temperature, 1e-4);
+    const inv_temp: f32 = 1.0 / temp;
+    const clamped_min_p: f32 = if (min_p > 0.0 and min_p < 1.0) min_p else 0.0;
+    const min_logit: f32 = if (clamped_min_p > 0.0)
+        max_logit + temp * @as(f32, @floatCast(@log(@as(f64, clamped_min_p))))
+    else
+        -std.math.inf(f32);
+
+    var sum_exp: f64 = 0.0;
+    for (logits) |v| {
+        if (!std.math.isFinite(v) or v < min_logit) continue;
+        sum_exp += @exp(@as(f64, (v - max_logit) * inv_temp));
+    }
+    if (!(sum_exp > 0.0)) {
+        const tok = argmax(logits);
+        return .{ .accepted = tok == draft.token, .token = tok };
+    }
+
+    const inv_sum: f64 = 1.0 / sum_exp;
+    var p_d: f32 = 0.0;
+    if (draft.token < logits.len) {
+        const vd = logits[draft.token];
+        if (std.math.isFinite(vd) and vd >= min_logit) {
+            p_d = @floatCast(@exp(@as(f64, (vd - max_logit) * inv_temp)) * inv_sum);
+        }
+    }
+    const alpha: f32 = if (draft.token_prob > 0.0) @min(@as(f32, 1.0), p_d / draft.token_prob) else 0.0;
+    const u_acc = uniformAt(seed ^ 0x517cc1b727220a95, @intCast(pos));
+    if (u_acc < alpha) {
+        return .{ .accepted = true, .token = draft.token };
+    }
+
+    // Residual pass: `r(x) = max(0, p(x) - q(x))`.
+    var res_sum: f64 = 0.0;
+    for (logits, 0..) |v, idx| {
+        if (!std.math.isFinite(v) or v < min_logit) continue;
+        const p_x = @exp(@as(f64, (v - max_logit) * inv_temp)) * inv_sum;
+        const q_x: f64 = @floatCast(draft.probOf(@intCast(idx)));
+        const diff = p_x - q_x;
+        if (diff > 0.0) res_sum += diff;
+    }
+    const u_res = uniformAt(seed, @intCast(pos));
+    if (!(res_sum > 1e-12)) {
+        return .{ .accepted = false, .token = sampleFullVocab(logits, temperature, min_p, u_res) };
+    }
+    const target = @as(f64, u_res) * res_sum;
+    var cdf: f64 = 0.0;
+    var last_valid: u32 = 0;
+    for (logits, 0..) |v, idx| {
+        if (!std.math.isFinite(v) or v < min_logit) continue;
+        const p_x = @exp(@as(f64, (v - max_logit) * inv_temp)) * inv_sum;
+        const q_x: f64 = @floatCast(draft.probOf(@intCast(idx)));
+        const diff = p_x - q_x;
+        if (diff > 0.0) {
+            last_valid = @intCast(idx);
+            cdf += diff;
+            if (target < cdf) return .{ .accepted = false, .token = last_valid };
+        }
+    }
+    return .{ .accepted = false, .token = last_valid };
 }
 
 inline fn isWorseItem(a: HeapItem, b: HeapItem) bool {
@@ -691,4 +946,55 @@ test "min_p sampling filters low-probability tail across full-vocab and top-k/to
     try std.testing.expectEqual(@as(usize, 2), kept);
     try std.testing.expectEqual(@as(u32, 0), buf[0].id);
     try std.testing.expectEqual(@as(u32, 1), buf[1].id);
+}
+
+test "Leviathan stochastic rejection sampling preserves exact target distribution and boosts acceptance" {
+    // Target p over 4 tokens: logits [3.0, 2.5, 2.0, 1.0] at T=1.0 (sharp enough to have ~44% argmax prob).
+    // Mismatched drafter q: logits [2.8, 2.6, 1.9, 1.4] (close to p, realistic MTP-1 head).
+    const p_logits = [_]f32{ 3.0, 2.5, 2.0, 1.0, -40.0 };
+    const q_ids = [_]u32{ 0, 1, 2, 3, 4 };
+    const q_vals = [_]f32{ 2.8, 2.6, 1.9, 1.4, -40.0 };
+    const p_ids = [_]u32{ 0, 1, 2, 3, 4 };
+    const params: Params = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.005 };
+
+    // Exact target probabilities over tokens 0..3.
+    var p_exact: [4]f64 = undefined;
+    var p_sum: f64 = 0.0;
+    for (0..4) |i| {
+        p_exact[i] = @exp(@as(f64, p_logits[i] - 3.0));
+        p_sum += p_exact[i];
+    }
+    for (0..4) |i| p_exact[i] /= p_sum;
+
+    const samp = Sampler.init(1337);
+    const n_trials: usize = 20_000;
+    var counts_topk = [_]usize{ 0, 0, 0, 0 };
+    var counts_full = [_]usize{ 0, 0, 0, 0 };
+    var acc_topk: usize = 0;
+    var acc_full: usize = 0;
+    for (0..n_trials) |pos| {
+        const draft = samp.sampleDraftFromTopK(&q_ids, &q_vals, params, pos);
+        const out_tk = samp.verifyDraftFromTopK(&draft, &p_ids, &p_logits, params, pos, null).?;
+        if (out_tk.accepted) acc_topk += 1;
+        try std.testing.expect(out_tk.token < 4);
+        counts_topk[out_tk.token] += 1;
+
+        const out_full = samp.verifyDraftDistAtWithEntropy(&draft, &p_logits, params, pos);
+        if (out_full.accepted) acc_full += 1;
+        try std.testing.expect(out_full.token < 4);
+        counts_full[out_full.token] += 1;
+    }
+
+    // Both top-K and full-vocab Leviathan paths must match exact target probabilities within 1.5%.
+    for (0..4) |i| {
+        const emp_tk = @as(f64, @floatFromInt(counts_topk[i])) / @as(f64, @floatFromInt(n_trials));
+        const emp_full = @as(f64, @floatFromInt(counts_full[i])) / @as(f64, @floatFromInt(n_trials));
+        try std.testing.expect(@abs(emp_tk - p_exact[i]) < 0.015);
+        try std.testing.expect(@abs(emp_full - p_exact[i]) < 0.015);
+    }
+    // Acceptance rate with aligned drafter must be > 85% (vs ~47% for greedy-argmax draft equality!).
+    const acc_rate_tk = @as(f64, @floatFromInt(acc_topk)) / @as(f64, @floatFromInt(n_trials));
+    const acc_rate_full = @as(f64, @floatFromInt(acc_full)) / @as(f64, @floatFromInt(n_trials));
+    try std.testing.expect(acc_rate_tk > 0.85);
+    try std.testing.expect(acc_rate_full > 0.85);
 }

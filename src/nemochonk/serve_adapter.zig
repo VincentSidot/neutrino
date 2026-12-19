@@ -21,6 +21,7 @@ const expert_cache_mod = @import("expert_cache.zig");
 const session_store_mod = @import("session_store.zig");
 const disk_cache_mod = @import("disk_cache.zig");
 const later_mod = @import("later.zig");
+const serve_hooks = @import("serve_hooks.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -50,15 +51,17 @@ pub const Error = error{
 } || engine_mod.Error;
 
 /// Live VRAM and host-mmap breakdown for NemoChonk-Nano-95B-A7B.
-pub const VramBreakdown = struct {
-    dense_mib: u64 = 0,
-    kv_dsa_mib: u64 = 0,
-    hot_slabs_mib: u64 = 0,
-    cold_mmap_mib: u64 = 0,
-    hot_hit_pct: f64 = 0.0,
-    hot_slabs: u32 = 0,
-    total_experts: u32 = num_moe_blocks * num_experts,
-};
+pub const VramBreakdown = serve_hooks.VramBreakdown;
+/// Result of one host-side sampling call (`#130`).
+pub const SampleOutcome = serve_hooks.SampleOutcome;
+/// Stack-resident stochastic draft proposal distribution `q(x)` for lossless Leviathan verification.
+pub const DraftDist = serve_hooks.DraftDist;
+/// Result of verifying one speculative draft proposal against target logits.
+pub const VerifyOutcome = serve_hooks.VerifyOutcome;
+/// Pluggable host-side token sampler & dynamic logit mask hook (`#130`).
+pub const SampleHook = serve_hooks.SampleHook;
+/// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`).
+pub const ProgressHook = serve_hooks.ProgressHook;
 
 /// Flow-control signal returned by `TokenSink.onTokenFn`.
 pub const TokenAction = enum {
@@ -74,58 +77,6 @@ pub const TokenSink = struct {
     /// Delivers one accepted token ID to the caller.
     pub fn onToken(self: TokenSink, tid: u32) Error!TokenAction {
         return self.onTokenFn(self.ctx, tid);
-    }
-};
-
-/// Result of one host-side sampling call (`#130`).
-pub const SampleOutcome = struct {
-    token: u32,
-    /// Top-k raw-logit Shannon entropy in nats (`NaN` when not computed).
-    entropy: f32 = std.math.nan(f32),
-};
-
-/// Pluggable host-side token sampler & dynamic logit mask hook (`#130`).
-pub const SampleHook = struct {
-    ctx: *anyopaque,
-    sampleFn: *const fn (ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome,
-    sampleTopKFn: ?*const fn (ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleOutcome = null,
-    needsHostLogitsFn: ?*const fn (ctx: *anyopaque, in_thinking: bool) bool = null,
-    blocksTop1Fn: ?*const fn (ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool = null,
-    triggersBoundaryFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool = null,
-    onCommittedFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) void = null,
-
-    /// Fast GPU top-64 shortlist sampler (`88 us` / `2 KiB` DtoH, `#134`); returns `null` to fall back to full logits.
-    pub fn sampleTopK(self: SampleHook, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleOutcome {
-        if (self.sampleTopKFn) |f| return f(self.ctx, ids, vals, pos, in_thinking);
-        return null;
-    }
-
-    /// Draws one token ID from mutable `logits` at sequence position `pos`.
-    pub fn sample(self: SampleHook, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome {
-        return self.sampleFn(self.ctx, logits, pos, in_thinking);
-    }
-
-    /// True when the current decode step requires reading host logits (masking / sampling).
-    pub fn needsHostLogits(self: SampleHook, in_thinking: bool) bool {
-        if (self.needsHostLogitsFn) |f| return f(self.ctx, in_thinking);
-        return false;
-    }
-
-    /// True when a greedy GPU `top1` token is forbidden by an active mask.
-    pub fn blocksTop1(self: SampleHook, top1_tok: u32, in_thinking: bool) bool {
-        if (self.blocksTop1Fn) |f| return f(self.ctx, top1_tok, in_thinking);
-        return false;
-    }
-
-    /// True when committing `tok_id` enters a masked boundary requiring `k_draft = 0` on the next token.
-    pub fn triggersBoundary(self: SampleHook, tok_id: u32, in_thinking: bool) bool {
-        if (self.triggersBoundaryFn) |f| return f(self.ctx, tok_id, in_thinking);
-        return false;
-    }
-
-    /// Notifies the hook that `tok_id` has been committed to the output stream.
-    pub fn onCommitted(self: SampleHook, tok_id: u32, in_thinking: bool) void {
-        if (self.onCommittedFn) |f| f(self.ctx, tok_id, in_thinking);
     }
 };
 
@@ -166,15 +117,6 @@ pub const GenerateRequest = struct {
     latent: later_mod.Config = .{},
     /// Optional 3-way logit probe captured at step 0 (`POST /v1/judge`, `#141`).
     probe_logit_ids3: ?[3]u32 = null,
-};
-
-/// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`).
-pub const ProgressHook = struct {
-    ctx: *anyopaque,
-    onPrefillStartFn: *const fn (ctx: *anyopaque, total_new: u32, cached: u32) void,
-    onPrefillChunkFn: *const fn (ctx: *anyopaque, done: u32, total: u32) void,
-    onDecodeStartFn: *const fn (ctx: *anyopaque) void,
-    onDecodeTokenFn: *const fn (ctx: *anyopaque, generated: u32) void,
 };
 
 /// Telemetry returned by `ServeAdapter.generate`.
@@ -395,6 +337,36 @@ pub const ServeAdapter = struct {
         const hl = try self.gpa.alloc(f32, max_batch * vocab_size);
         self.host_logits = hl;
         return hl;
+    }
+
+    const NextDraft = struct { dist: DraftDist, margin: f32 };
+
+    fn sampleNextDraft(
+        self: *ServeAdapter,
+        tokens: []const u32,
+        d_h_in: DevicePtr,
+        mtp_pos0: u32,
+        verify_pos: usize,
+        use_stochastic: bool,
+        sampler_hook: ?SampleHook,
+    ) engine_mod.Error!NextDraft {
+        const dr = try mtp_mod.mtpStepBatchWithMargin(&self.eng, tokens, d_h_in, mtp_pos0, true, false);
+        if (use_stochastic) {
+            if (sampler_hook) |hook| {
+                if (hook.sampleDraftTopKFn != null) {
+                    var tk_ids: [max_batch][64]u32 = undefined;
+                    var tk_vals: [max_batch][64]f32 = undefined;
+                    try self.eng.extractTopKLogits(1, &tk_ids, &tk_vals);
+                    if (hook.sampleDraftTopK(&tk_ids[0], &tk_vals[0], verify_pos)) |dist| {
+                        return .{ .dist = dist, .margin = dr.margin };
+                    }
+                }
+            }
+        }
+        var greedy_dist: DraftDist = .{ .token = dr.token, .token_prob = 1.0, .len = 1 };
+        greedy_dist.ids[0] = dr.token;
+        greedy_dist.probs[0] = 1.0;
+        return .{ .dist = greedy_dist, .margin = dr.margin };
     }
 
     fn saveTargetH(self: *ServeAdapter, slot_idx: usize) cuda.Error!void {
@@ -1162,9 +1134,13 @@ pub const ServeAdapter = struct {
             res.hit_length = (res.completion_tokens >= req.max_tokens) or (cur_pos + 1 >= self.eng.cfg.max_ctx);
         } else {
             var base_tok = first_tok;
-            var d1 = try mtp_mod.mtpStepBatch(&self.eng, &.{base_tok}, self.eng.d_target_h, cur_pos, true);
+            var d1_next = try self.sampleNextDraft(&.{base_tok}, self.eng.d_target_h, cur_pos, @as(usize, cur_pos) + 1, use_stochastic, req.sampler);
             var mtp_h1_ptr: DevicePtr = self.eng.d_mtp_h_out;
             var hit_eos_or_stop = false;
+            // Instantaneous MoE hot-hit EMA: below 80% hit rate, extra verify tokens multiply cold CPU
+            // experts faster than conditional d2/d3 acceptance pays back, so cap adaptive depth at K=1!
+            const init_tot = self.cum_hot + self.cum_cold;
+            var ema_hit: f32 = if (init_tot > 0) @floatCast(@as(f64, @floatFromInt(self.cum_hot)) / @as(f64, @floatFromInt(init_tot))) else 0.5;
 
             while (res.completion_tokens < req.max_tokens and cur_pos + 1 < self.eng.cfg.max_ctx) {
                 if (req.cancel_flag) |flag| {
@@ -1177,25 +1153,40 @@ pub const ServeAdapter = struct {
                 self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
                 const rem = req.max_tokens - res.completion_tokens;
                 const ctx_rem = self.eng.cfg.max_ctx - (cur_pos + 1);
-                var k_draft: usize = @intCast(@min(self.mtp_depth, @min(rem -| 1, ctx_rem -| 1)));
+                var max_k: usize = @intCast(@min(self.mtp_depth, @min(rem -| 1, ctx_rem -| 1)));
 
                 // Cap speculative drafting at thinking budget & active mask boundaries (`#130`).
                 if (thinking.shouldForceClose()) {
-                    k_draft = 0;
+                    max_k = 0;
                 } else {
-                    k_draft = thinking.maxDraftTokens(k_draft);
+                    max_k = thinking.maxDraftTokens(max_k);
                 }
-                if (k_draft > 0) {
+                if (max_k > 0) {
                     if (req.sampler) |hook| {
-                        if (hook.needsHostLogits(thinking.in_thinking)) k_draft = 0;
+                        if (hook.needsHostLogits(thinking.in_thinking)) max_k = 0;
                     }
                 }
 
-                var drafts: [3]u32 = .{ d1, 0, 0 };
-                if (k_draft >= 2) {
-                    drafts[1] = try mtp_mod.mtpStepBatch(&self.eng, &.{drafts[0]}, mtp_h1_ptr, cur_pos + 1, true);
-                    if (k_draft >= 3) {
-                        drafts[2] = try mtp_mod.mtpStepBatch(&self.eng, &.{drafts[1]}, self.eng.d_mtp_h_out, cur_pos + 2, true);
+                // Hit-rate & confidence adaptive MTP (`K in {1..max_k}`):
+                // - `< 80%` hot hit: stay at `K = 1` (`W = 2`, 0 extra drafter pass, minimal cold CPU experts!)
+                // - `>= 80%` hot hit & `margin >= tau1`: extend to `K = 2` (`W = 3`)
+                // - `>= 88%` hot hit & high margins: extend to `K = 3` (`W = 4`)
+                var draft_dists: [3]DraftDist = .{ d1_next.dist, .{}, .{} };
+                var drafts: [3]u32 = .{ d1_next.dist.token, 0, 0 };
+                var k_draft: usize = if (max_k == 0) 0 else 1;
+                if (max_k >= 2 and ema_hit >= 0.80) {
+                    const adapt = self.eng.cfg.adaptive_mtp;
+                    if (d1_next.margin >= adapt.tau1) {
+                        const d2_next = try self.sampleNextDraft(&.{drafts[0]}, mtp_h1_ptr, cur_pos + 1, @as(usize, cur_pos) + 2, use_stochastic, req.sampler);
+                        draft_dists[1] = d2_next.dist;
+                        drafts[1] = d2_next.dist.token;
+                        k_draft = 2;
+                        if (max_k >= 3 and ema_hit >= 0.88 and d1_next.margin >= adapt.tau2_a and d2_next.margin >= adapt.tau2_b) {
+                            const d3_next = try self.sampleNextDraft(&.{drafts[1]}, self.eng.d_mtp_h_out, cur_pos + 2, @as(usize, cur_pos) + 3, use_stochastic, req.sampler);
+                            draft_dists[2] = d3_next.dist;
+                            drafts[2] = d3_next.dist.token;
+                            k_draft = 3;
+                        }
                     }
                 }
 
@@ -1207,10 +1198,15 @@ pub const ServeAdapter = struct {
                 const vres = try mtp_mod.stepBatch(&self.eng, verify_toks[0..w], cur_pos + 1);
                 self.cum_hot += vres.hot_experts;
                 self.cum_cold += vres.cold_experts;
+                const step_tot = vres.hot_experts + vres.cold_experts;
+                if (step_tot > 0) {
+                    const step_hit: f32 = @as(f32, @floatFromInt(vres.hot_experts)) / @as(f32, @floatFromInt(step_tot));
+                    ema_hit = 0.85 * ema_hit + 0.15 * step_hit;
+                }
                 res.mtp_drafted += @intCast(k_draft);
 
-                // Verify slots sequentially with exact thinking-budget & tool-mask guards.
-                // Fast path (`#134`): GPU Top-K64 (`88 us` / `2 KiB` DtoH) when no full-vocab mask is active.
+                // Verify slots sequentially: exact lossless Leviathan rejection in stochastic mode,
+                // bit-exact top-1 equality in greedy mode, with thinking-budget & tool-mask guards.
                 var preds: [max_batch]u32 = vres.preds;
                 var slot_ent: [max_batch]f32 = @splat(std.math.nan(f32));
                 var acc: usize = 0;
@@ -1222,62 +1218,80 @@ pub const ServeAdapter = struct {
                 var hl_slice: []f32 = &.{};
 
                 for (0..w) |slot| {
+                    var accepted_slot = false;
+                    const slot_pos = @as(usize, cur_pos) + 1 + slot;
                     if (sim_think.shouldForceClose()) {
                         preds[slot] = req.think_close_id;
+                        accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
                     } else if (req.sampler) |hook| {
-                        const need_host = use_stochastic or
-                            hook.needsHostLogits(sim_think.in_thinking) or
-                            hook.blocksTop1(preds[slot], sim_think.in_thinking);
-                        if (need_host) {
+                        const need_mask = hook.needsHostLogits(sim_think.in_thinking);
+                        const use_leviathan = use_stochastic and slot < k_draft and !need_mask and hook.verifyDraftTopKFn != null;
+                        if (use_leviathan) {
                             var used_topk = false;
-                            if (hook.sampleTopKFn != null and !hook.needsHostLogits(sim_think.in_thinking)) {
-                                if (!copied_topk) {
-                                    try self.eng.extractTopKLogits(w, &tk_ids, &tk_vals);
-                                    copied_topk = true;
-                                }
-                                if (hook.sampleTopK(&tk_ids[slot], &tk_vals[slot], @as(usize, cur_pos) + 1 + slot, sim_think.in_thinking)) |out| {
-                                    preds[slot] = out.token;
-                                    slot_ent[slot] = out.entropy;
-                                    used_topk = true;
-                                }
+                            if (!copied_topk) {
+                                try self.eng.extractTopKLogits(w, &tk_ids, &tk_vals);
+                                copied_topk = true;
+                            }
+                            if (hook.verifyDraftTopK(&draft_dists[slot], &tk_ids[slot], &tk_vals[slot], slot_pos, sim_think.in_thinking)) |vo| {
+                                preds[slot] = vo.token;
+                                slot_ent[slot] = vo.entropy;
+                                accepted_slot = vo.accepted;
+                                used_topk = true;
                             }
                             if (!used_topk) {
                                 if (!copied_host_logits) {
                                     hl_slice = try self.ensureHostLogits();
-                                    try cuda.memory.copyDtoHAsync(
-                                        std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]),
-                                        self.eng.d_logits,
-                                        self.eng.stream,
-                                    );
+                                    try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]), self.eng.d_logits, self.eng.stream);
                                     try self.eng.stream.synchronize();
                                     copied_host_logits = true;
                                 }
-                                const out = hook.sample(
-                                    hl_slice[slot * vocab_size .. (slot + 1) * vocab_size],
-                                    @as(usize, cur_pos) + 1 + slot,
-                                    sim_think.in_thinking,
-                                );
-                                preds[slot] = out.token;
-                                slot_ent[slot] = out.entropy;
+                                if (hook.verifyDraftFull(&draft_dists[slot], hl_slice[slot * vocab_size .. (slot + 1) * vocab_size], slot_pos, sim_think.in_thinking)) |vo| {
+                                    preds[slot] = vo.token;
+                                    slot_ent[slot] = vo.entropy;
+                                    accepted_slot = vo.accepted;
+                                }
                             }
+                        } else {
+                            const need_host = use_stochastic or need_mask or hook.blocksTop1(preds[slot], sim_think.in_thinking);
+                            if (need_host) {
+                                var used_topk = false;
+                                if (hook.sampleTopKFn != null and !need_mask) {
+                                    if (!copied_topk) {
+                                        try self.eng.extractTopKLogits(w, &tk_ids, &tk_vals);
+                                        copied_topk = true;
+                                    }
+                                    if (hook.sampleTopK(&tk_ids[slot], &tk_vals[slot], slot_pos, sim_think.in_thinking)) |out| {
+                                        preds[slot] = out.token;
+                                        slot_ent[slot] = out.entropy;
+                                        used_topk = true;
+                                    }
+                                }
+                                if (!used_topk) {
+                                    if (!copied_host_logits) {
+                                        hl_slice = try self.ensureHostLogits();
+                                        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]), self.eng.d_logits, self.eng.stream);
+                                        try self.eng.stream.synchronize();
+                                        copied_host_logits = true;
+                                    }
+                                    const out = hook.sample(hl_slice[slot * vocab_size .. (slot + 1) * vocab_size], slot_pos, sim_think.in_thinking);
+                                    preds[slot] = out.token;
+                                    slot_ent[slot] = out.entropy;
+                                }
+                            }
+                            accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
                         }
+                    } else {
+                        accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
                     }
 
-                    if (slot < k_draft and preds[slot] == drafts[slot]) {
+                    if (accepted_slot) {
                         const prev_in_think = sim_think.in_thinking;
-                        const triggers_mask = if (req.sampler) |hook|
-                            hook.triggersBoundary(drafts[slot], prev_in_think)
-                        else
-                            false;
+                        const triggers_mask = if (req.sampler) |hook| hook.triggersBoundary(drafts[slot], prev_in_think) else false;
                         sim_think.onToken(drafts[slot]);
                         const next_needs_boundary = triggers_mask or
                             sim_think.shouldForceClose() or
                             (if (req.sampler) |hook| hook.needsHostLogits(sim_think.in_thinking) else false);
-                        if (next_needs_boundary) {
-                            // Stop draft acceptance right BEFORE this token so it is emitted as `bonus`,
-                            // GDP rolls back to `slot`, and the next step starts cleanly with `k_draft = 0`.
-                            break;
-                        }
+                        if (next_needs_boundary) break;
                         acc = slot + 1;
                     } else {
                         break;
@@ -1360,7 +1374,7 @@ pub const ServeAdapter = struct {
                 var catchup_toks: [max_batch]u32 = undefined;
                 for (0..acc) |i| catchup_toks[i] = drafts[i];
                 catchup_toks[acc] = bonus;
-                d1 = try mtp_mod.mtpStepBatch(&self.eng, catchup_toks[0 .. acc + 1], self.eng.d_target_h, cur_pos + 1, true);
+                d1_next = try self.sampleNextDraft(catchup_toks[0 .. acc + 1], self.eng.d_target_h, cur_pos + 1, @as(usize, cur_pos) + acc + 2, use_stochastic, req.sampler);
                 mtp_h1_ptr = self.eng.d_mtp_h_out + acc * dim * 4;
                 cur_pos += @intCast(acc + 1);
                 base_tok = bonus;

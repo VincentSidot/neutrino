@@ -238,6 +238,41 @@ pub const DecodePolicy = struct {
         return .{ .token = self.samp.sampleAt(logits, self.params, pos) };
     }
 
+    /// Samples a stochastic draft proposal `d ~ q` over a GPU top-K drafter shortlist
+    /// for exact lossless Leviathan speculative rejection sampling.
+    pub fn sampleDraftTopK(self: *const DecodePolicy, ids: []const u32, vals: []const f32, pos: usize) sampler.DraftDist {
+        return self.samp.sampleDraftFromTopK(ids, vals, self.params, pos);
+    }
+
+    /// Exact lossless Leviathan verification over a GPU target top-K shortlist
+    /// (returns `null` when masking is active or full-vocab target `p(x)` is needed).
+    pub fn verifyDraftDistTopK(
+        self: *const DecodePolicy,
+        draft: *const sampler.DraftDist,
+        ids: []const u32,
+        vals: []const f32,
+        pos: usize,
+        in_thinking: bool,
+    ) ?sampler.SpecOutcomeWithEntropy {
+        if (self.tool_mask.masksAnyToken(in_thinking) or self.json_mask.needsHostLogits(in_thinking)) return null;
+        var ent: f32 = std.math.nan(f32);
+        const out = self.samp.verifyDraftFromTopK(draft, ids, vals, self.params, pos, if (self.compute_entropy) &ent else null) orelse return null;
+        return .{ .accepted = out.accepted, .token = out.token, .entropy = ent };
+    }
+
+    /// Masks `logits` and performs exact lossless Leviathan verification against a draft distribution.
+    pub fn verifyDraftDistLogits(
+        self: *const DecodePolicy,
+        draft: *const sampler.DraftDist,
+        logits: []f32,
+        pos: usize,
+        vocab: VocabView,
+        in_thinking: bool,
+    ) sampler.SpecOutcomeWithEntropy {
+        self.applyMasks(logits, vocab, in_thinking);
+        return self.samp.verifyDraftDistAtWithEntropy(draft, logits, self.params, pos);
+    }
+
     /// Masks `logits` and performs exact lossless speculative draft verification.
     pub fn verifyDraft(self: *DecodePolicy, draft_tok: u32, logits: []f32, pos: usize, vocab: VocabView, in_thinking: bool) sampler.SpecOutcomeWithEntropy {
         self.applyMasks(logits, vocab, in_thinking);

@@ -333,7 +333,7 @@ pub const ServeAdapter = struct {
         errdefer eng.deinit();
 
         const eff_chunk: u32 = if (prefill_chunk == 0)
-            1024
+            8192
         else
             @min(prefill_chunk, prefill_mod.max_supported_chunk);
 
@@ -408,8 +408,8 @@ pub const ServeAdapter = struct {
     /// Returns the exact live VRAM + cold-mmap breakdown for telemetry endpoints.
     pub fn vramBreakdown(self: *const ServeAdapter) VramBreakdown {
         const dense_bytes: u64 = @intCast(self.eng.ckpt.gpu_q8_bytes + self.eng.ckpt.gpu_f32_bytes);
-        const kv_bytes: u64 = @intCast(dsa_mod.totalKvCacheBytesForMode(self.eng.cfg.max_ctx, self.eng.kv_mode));
-        const dsa_bytes: u64 = @intCast(dsa_mod.totalStateBytes(self.eng.cfg.max_ctx));
+        const kv_bytes: u64 = @intCast(dsa_mod.totalKvCacheBytesForMode(self.eng.kv_cap, self.eng.kv_mode));
+        const dsa_bytes: u64 = @intCast(dsa_mod.totalStateBytes(self.eng.kv_cap));
         const gdp_bytes: u64 = @intCast((gdp_conv_bytes + gdp_ssm_bytes) * (1 + max_batch));
         const hot_bytes: u64 = @as(u64, self.eng.cache.policy.total_slabs) * slab_total_bytes;
         const total_expert_bytes: u64 = @as(u64, num_total_moe_slots) * @as(u64, num_experts) * slab_total_bytes;
@@ -579,6 +579,7 @@ pub const ServeAdapter = struct {
             entry.tokens,
             entry.vision_hash,
         );
+        try self.eng.ensureKvCapacity(@intCast(entry.tokens.len));
         try kv.restoreToEngine(&self.eng, @intCast(entry.tokens.len), range.mqa_start, range.mtp_start);
         try gdp.restoreToEngine(&self.eng);
 

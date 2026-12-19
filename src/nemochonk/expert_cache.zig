@@ -11,12 +11,15 @@ const std = @import("std");
 const cuda = @import("cuda");
 const engine = @import("engine");
 const loader_mod = @import("loader.zig");
+const pinned_l2 = @import("pinned_l2.zig");
 
 const hybrid_cache = engine.hybrid_moe_cache;
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const Checkpoint = loader_mod.Checkpoint;
 const ExpertMmapPtrs = loader_mod.ExpertMmapPtrs;
+/// Lazy chunked `cuMemAllocHost` L2 expert cache (`#138`).
+pub const PinnedHostL2Cache = pinned_l2.PinnedHostL2Cache;
 
 /// Total MoE slots (`28` backbone + `1` native MTP-3 drafter = `29`).
 pub const num_total_moe_slots = loader_mod.num_total_moe_slots;
@@ -126,13 +129,22 @@ pub fn streamPackExpertHtoD(
 
 const Mxfp4Packer = struct {
     ckpt: *const Checkpoint,
+    l2: ?*PinnedHostL2Cache = null,
 
-    /// Packs one MXFP4 expert's 4 mmap tensors into `dst`.
+    /// Packs one MXFP4 expert's 4 tensors into `dst` (fast-path from pinned L2 if resident).
     pub inline fn packToStage(self: Mxfp4Packer, dst: []u8, slot: u8, eid: u16) void {
+        if (self.l2) |l2| {
+            if (l2.lookup(slot, eid)) |pinned| {
+                l2.hits += 1;
+                @memcpy(dst, pinned);
+                return;
+            }
+        }
         packExpertToStage(dst, self.ckpt.experts[slot][eid]);
     }
 
-    /// Streams one MXFP4 expert over 4 pipelined chunks onto `copy_stream`.
+    /// Streams one MXFP4 expert onto `copy_stream` using direct zero-CPU pinned L2 DMA (`#138`)
+    /// when available, falling back to 4-chunk pipelined staging on low-RAM hosts.
     pub inline fn streamPackHtoD(
         self: Mxfp4Packer,
         dst_dev: DevicePtr,
@@ -141,6 +153,11 @@ const Mxfp4Packer = struct {
         eid: u16,
         copy_stream: cuda.Stream,
     ) cuda.Error!void {
+        if (self.l2) |l2| {
+            if ((try l2.streamToDevice(dst_dev, self.ckpt.experts[slot][eid], slot, eid, copy_stream)) != null) {
+                return;
+            }
+        }
         try streamPackExpertHtoD(dst_dev, stage, self.ckpt.experts[slot][eid], copy_stream);
     }
 };
@@ -353,23 +370,31 @@ pub const Policy = struct {
 pub const ExpertCache = struct {
     policy: Policy,
     gpu: CoreCache.GpuSwapEngine,
+    l2: PinnedHostL2Cache,
     slab_pool: DevicePtr,
     copy_stream: cuda.Stream,
     cold_ring_cursor: usize = 0,
     warm_buf: []Candidate,
 
     /// Allocates the unified GPU slab pool (cache + ephemeral cold ring), pinned
-    /// write-combined staging buffers, dedicated `.non_blocking` `copy_stream`, and events.
+    /// write-combined staging buffers, lazy pinned L2 host cache (`#138`),
+    /// dedicated `.non_blocking` `copy_stream`, and events.
     pub fn init(
         gpa: Allocator,
         hot_budget_mib: u32,
         vram_ceiling_bytes: u64,
         want_mtp_pin: u32,
     ) (Allocator.Error || cuda.Error)!ExpertCache {
-        const pair = try CoreCache.GpuSwapEngine.init(gpa, hot_budget_mib, vram_ceiling_bytes, want_mtp_pin);
+        var pair = try CoreCache.GpuSwapEngine.init(gpa, hot_budget_mib, vram_ceiling_bytes, want_mtp_pin);
+        errdefer {
+            pair.gpu.deinit(&pair.policy);
+            pair.policy.deinit();
+        }
+        const l2 = try PinnedHostL2Cache.init(gpa, null);
         return .{
             .policy = Policy.fromCore(pair.policy),
             .gpu = pair.gpu,
+            .l2 = l2,
             .slab_pool = pair.gpu.slab_pool,
             .copy_stream = pair.gpu.copy_stream,
             .warm_buf = pair.gpu.warm_buf,
@@ -379,6 +404,7 @@ pub const ExpertCache = struct {
     /// Drains any pending async transfers and releases all GPU/host cache resources.
     pub fn deinit(self: *ExpertCache) void {
         self.gpu.deinit(&self.policy.core);
+        self.l2.deinit();
         self.policy.deinit();
         self.slab_pool = 0;
     }
@@ -408,7 +434,7 @@ pub const ExpertCache = struct {
     ) cuda.Error!u32 {
         const published = try self.gpu.pumpAsync(
             &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt },
+            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
             compute_stream,
             max_launches,
             compute_already_synced,
@@ -427,7 +453,7 @@ pub const ExpertCache = struct {
     ) cuda.Error!bool {
         const ok = try self.gpu.promoteSync(
             &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt },
+            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
             moe_slot,
             expert_id,
             allow_single_hit,
@@ -447,7 +473,7 @@ pub const ExpertCache = struct {
     ) cuda.Error!u32 {
         const promoted = try self.gpu.promoteListPipelined(
             &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt },
+            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
             compute_stream,
             cands,
             allow_single_hit,
@@ -467,7 +493,7 @@ pub const ExpertCache = struct {
     ) cuda.Error!u32 {
         const promoted = try self.gpu.warmStartFromPrefill(
             &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt },
+            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
             compute_stream,
             max_promote,
             allow_single_hit,
@@ -477,6 +503,8 @@ pub const ExpertCache = struct {
     }
 
     /// Stages one cold expert into ephemeral PCIe ring slot `ring_pos` and starts async HtoD DMA.
+    /// When the lazy pinned L2 host cache (`#138`) is active, bypasses ephemeral staging waits
+    /// and issues direct `12.54 GB/s` zero-CPU `copyHtoDAsync` on L2 hits!
     pub fn stageColdToRing(
         self: *ExpertCache,
         ckpt: *const Checkpoint,
@@ -485,9 +513,21 @@ pub const ExpertCache = struct {
         expert_id: u16,
         quiet_wait: bool,
     ) cuda.Error!u32 {
+        if (self.l2.isEnabled()) {
+            std.debug.assert(ring_pos < self.policy.core.num_ring);
+            if (self.gpu.cold_comp_armed[ring_pos]) {
+                try self.gpu.copy_stream.waitEvent(self.gpu.ev_cold_comp[ring_pos]);
+            }
+            const slab_idx = self.policy.core.ring_slabs[ring_pos];
+            const dst = self.gpu.slab_pool + @as(usize, slab_idx) * slab_total_bytes;
+            if ((try self.l2.streamToDevice(dst, ckpt.experts[moe_slot][expert_id], moe_slot, expert_id, self.gpu.copy_stream)) != null) {
+                try self.gpu.ev_cold_h2d[ring_pos].record(self.gpu.copy_stream);
+                return slab_idx;
+            }
+        }
         return self.gpu.stageColdToRing(
             &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt },
+            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
             ring_pos,
             moe_slot,
             expert_id,

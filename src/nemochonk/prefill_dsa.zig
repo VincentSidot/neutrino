@@ -154,7 +154,7 @@ pub fn runMqaMixerPrefill(
         const n_keys_max: u32 = chunk_pos0 + r_u32;
         const score_stride_max: u32 = (n_keys_max + 15) & ~@as(u32, 15);
         const per_tok_scores: usize = @as(usize, score_stride_max) * 4;
-        const qkv_bytes: usize = @as(usize, ws.max_chunk) * 16896 * 4;
+        const qkv_bytes: usize = @as(usize, ws.sub_cap) * 16896 * 4;
         const max_s_single: usize = qkv_bytes / per_tok_scores;
 
         // When enough tokens run in parallel (`>= 16` CTAs) and `n_keys <= 131k`,

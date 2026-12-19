@@ -88,6 +88,18 @@ pub fn hostDevicePointer(buf: HostBuffer) Error!DevicePtr {
     return ptr;
 }
 
+/// `cuMemHostRegister_v2`: page-locks an existing host allocation (or read-only
+/// `mmap` range when `flags.read_only = true`) for zero-copy async PCIe DMA (`#138`).
+pub fn hostRegister(ptr: *anyopaque, bytes: usize, flags: driver.HostRegisterFlags) Error!void {
+    if (bytes == 0) return;
+    try check(driver.cuMemHostRegister_v2(ptr, bytes, flags));
+}
+
+/// `cuMemHostUnregister`: releases page-locking registered via `hostRegister` (`#138`).
+pub fn hostUnregister(ptr: *anyopaque) Error!void {
+    try check(driver.cuMemHostUnregister(ptr));
+}
+
 /// `cuMemcpyHtoD`: synchronous with respect to the host for pageable `src`.
 pub fn copyHtoD(dst: DevicePtr, src: []const u8) Error!void {
     if (src.len == 0) return;

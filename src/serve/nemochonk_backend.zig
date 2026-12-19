@@ -142,7 +142,7 @@ pub const NemoChonkBackend = struct {
         const hot_budget: u32 = if (opts.hot_expert_budget_mib > 0)
             @intCast(@min(opts.hot_expert_budget_mib, std.math.maxInt(u32)))
         else
-            13_500;
+            15_500;
 
         var adapter = try ServeAdapter.init(gpa, io, opts.model_dir, .{
             .vram_ceiling_bytes = opts.vram_ceiling_mib * (1 << 20),

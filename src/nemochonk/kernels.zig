@@ -1107,6 +1107,189 @@ export fn gemvQ8Batch4Kernel(
     }
 }
 
+/// Shared warp-coalesced `Q8_0` dot-product helper for `1..4` tokens (`LDG.E.128` + `dp4a`).
+/// Returns the 4 warp-reduced token sums (only lane 0 holds valid reduced values).
+inline fn gemvQ8WarpDotBatch(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    row: u32,
+    lane: u32,
+    k_cols: u32,
+    n_tok: u32,
+) [4]f32 {
+    const n_blocks = k_cols >> 5;
+    const row_bytes: usize = @as(usize, k_cols) + @as(usize, n_blocks) * 2;
+    const row_ptr = w_base + @as(usize, row) * row_bytes;
+    const w_scales: [*]const u16 = @ptrCast(@alignCast(row_ptr + k_cols));
+    const x_bytes: [*]const u8 = @ptrCast(x_q8);
+    const x_stride_b: usize = k_cols;
+    const sc_stride: usize = n_blocks;
+
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
+
+    var blk: u32 = lane;
+    while (blk < n_blocks) : (blk += 32) {
+        const boff = @as(usize, blk) * 32;
+        const w0: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(row_ptr + boff))).*;
+        const w1: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(row_ptr + boff + 16))).*;
+        const ws = prim.f16ToF32(w_scales[blk]);
+
+        {
+            const xb = x_bytes + boff;
+            const x0: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb))).*;
+            const x1: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb + 16))).*;
+            var s: i32 = 0;
+            inline for (0..4) |j| s = dp4a(w0[j], x0[j], s);
+            inline for (0..4) |j| s = dp4a(w1[j], x1[j], s);
+            acc0 = @mulAdd(f32, @floatFromInt(s), ws * x_sc[blk], acc0);
+        }
+        if (n_tok > 1) {
+            const xb = x_bytes + x_stride_b + boff;
+            const x0: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb))).*;
+            const x1: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb + 16))).*;
+            var s: i32 = 0;
+            inline for (0..4) |j| s = dp4a(w0[j], x0[j], s);
+            inline for (0..4) |j| s = dp4a(w1[j], x1[j], s);
+            acc1 = @mulAdd(f32, @floatFromInt(s), ws * x_sc[sc_stride + blk], acc1);
+        }
+        if (n_tok > 2) {
+            const xb = x_bytes + 2 * x_stride_b + boff;
+            const x0: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb))).*;
+            const x1: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb + 16))).*;
+            var s: i32 = 0;
+            inline for (0..4) |j| s = dp4a(w0[j], x0[j], s);
+            inline for (0..4) |j| s = dp4a(w1[j], x1[j], s);
+            acc2 = @mulAdd(f32, @floatFromInt(s), ws * x_sc[2 * sc_stride + blk], acc2);
+        }
+        if (n_tok > 3) {
+            const xb = x_bytes + 3 * x_stride_b + boff;
+            const x0: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb))).*;
+            const x1: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(xb + 16))).*;
+            var s: i32 = 0;
+            inline for (0..4) |j| s = dp4a(w0[j], x0[j], s);
+            inline for (0..4) |j| s = dp4a(w1[j], x1[j], s);
+            acc3 = @mulAdd(f32, @floatFromInt(s), ws * x_sc[3 * sc_stride + blk], acc3);
+        }
+    }
+
+    var sums: [4]f32 = .{ prim.warpSum(acc0), 0.0, 0.0, 0.0 };
+    if (n_tok > 1) sums[1] = prim.warpSum(acc1);
+    if (n_tok > 2) sums[2] = prim.warpSum(acc2);
+    if (n_tok > 3) sums[3] = prim.warpSum(acc3);
+    return sums;
+}
+
+inline fn storeTokenSlice(dst: [*]f32, stride: usize, col: usize, sums: [4]f32, n_tok: u32) void {
+    dst[col] = sums[0];
+    if (n_tok > 1) dst[stride + col] = sums[1];
+    if (n_tok > 2) dst[2 * stride + col] = sums[2];
+    if (n_tok > 3) dst[3 * stride + col] = sums[3];
+}
+
+/// Fused 6-way GDP input `Q8_0` GEMV (`wq[3072] + wk[9216] + wv[4608] + wo_gate[1536] +
+/// w_decay[24] + w_beta[72] = 18528` contiguous rows, `#137`). Saves `5 x 32 = 160` launches/tok!
+/// Grid: `(18528 / 4, 1, 1) = (4632, 1, 1)`, Block: `(128, 1, 1)`.
+export fn gemvQ8FusedGdpKernel(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    q_out: [*]f32,
+    k_out: [*]f32,
+    v_out: [*]f32,
+    gate_out: [*]f32,
+    decay_out: [*]f32,
+    beta_out: [*]f32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const tid = @workItemId(0);
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const row = @workGroupId(0) * 4 + warp;
+    if (row >= 18528) return;
+
+    const sums = gemvQ8WarpDotBatch(w_base, x_q8, x_sc, row, lane, k_cols, n_tok);
+    if (lane == 0) {
+        if (row < 3072) {
+            storeTokenSlice(q_out, 3072, row, sums, n_tok);
+        } else if (row < 3072 + 9216) {
+            storeTokenSlice(k_out, 9216, row - 3072, sums, n_tok);
+        } else if (row < 3072 + 9216 + 4608) {
+            storeTokenSlice(v_out, 4608, row - (3072 + 9216), sums, n_tok);
+        } else if (row < 3072 + 9216 + 4608 + 1536) {
+            storeTokenSlice(gate_out, 1536, row - (3072 + 9216 + 4608), sums, n_tok);
+        } else if (row < 3072 + 9216 + 4608 + 1536 + 24) {
+            storeTokenSlice(decay_out, 24, row - (3072 + 9216 + 4608 + 1536), sums, n_tok);
+        } else {
+            storeTokenSlice(beta_out, 72, row - (3072 + 9216 + 4608 + 1536 + 24), sums, n_tok);
+        }
+    }
+}
+
+/// Fused 3-way MQA input `Q8_0` GEMV (`wq[4096] + wk[256] + wv[256] = 4608` contiguous rows, `#137`).
+/// Saves `2 x 9 = 18` launches/tok! Grid: `(4608 / 4, 1, 1) = (1152, 1, 1)`, Block: `(128, 1, 1)`.
+export fn gemvQ8FusedMqaKernel(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    q_out: [*]f32,
+    k_out: [*]f32,
+    v_out: [*]f32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const tid = @workItemId(0);
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const row = @workGroupId(0) * 4 + warp;
+    if (row >= 4608) return;
+
+    const sums = gemvQ8WarpDotBatch(w_base, x_q8, x_sc, row, lane, k_cols, n_tok);
+    if (lane == 0) {
+        if (row < 4096) {
+            storeTokenSlice(q_out, 4096, row, sums, n_tok);
+        } else if (row < 4096 + 256) {
+            storeTokenSlice(k_out, 256, row - 4096, sums, n_tok);
+        } else {
+            storeTokenSlice(v_out, 256, row - (4096 + 256), sums, n_tok);
+        }
+    }
+}
+
+/// Fused 2-way Shortcut MoE prologue `Q8_0` GEMV (`gate[512] + down_proj[768] = 1280` contiguous rows, `#137`).
+/// Saves `29` launches/tok! Grid: `(1280 / 4, 1, 1) = (320, 1, 1)`, Block: `(128, 1, 1)`.
+export fn gemvQ8FusedMoeProKernel(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    router_out: [*]f32,
+    routed_in_out: [*]f32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const tid = @workItemId(0);
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const row = @workGroupId(0) * 4 + warp;
+    if (row >= 1280) return;
+
+    const sums = gemvQ8WarpDotBatch(w_base, x_q8, x_sc, row, lane, k_cols, n_tok);
+    if (lane == 0) {
+        if (row < 512) {
+            storeTokenSlice(router_out, 512, row, sums, n_tok);
+        } else {
+            storeTokenSlice(routed_in_out, 768, row - 512, sums, n_tok);
+        }
+    }
+}
+
 /// Compact symmetric `Q4_0` single-token GEMV (`LDG.E.128` + borrow-free nib decode + `dp4a`)
 /// for the `432 MiB` lossless MTP draft LM head (`~2x` faster than `Q8_0` `output.weight`!).
 /// Grid: `(ceil(n_rows / 4), 1, 1)`, Block: `(128, 1, 1)`.

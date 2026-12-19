@@ -7,6 +7,8 @@ pub const loader = @import("loader.zig");
 pub const cpu_mxfp4_pool = @import("cpu_mxfp4_pool.zig");
 /// W-TinyLFU expert slab cache, zero-stall async PCIe swap, and PCIe DMA cold-expert streaming (`#122`).
 pub const expert_cache = @import("expert_cache.zig");
+/// Lazy chunked `cuMemAllocHost` L2 expert cache for zero-CPU direct PCIe DMA (`#138`).
+pub const pinned_l2 = @import("pinned_l2.zig");
 /// Hybrid GPU/CPU inference engine with dynamic VRAM hot-expert slab cache.
 pub const engine = @import("engine.zig");
 /// Multi-token verify (`W <= 4`) + native sequential MTP-3 speculative decoder.
@@ -41,6 +43,7 @@ test {
     _ = loader;
     _ = cpu_mxfp4_pool;
     _ = expert_cache;
+    _ = pinned_l2;
     _ = dsa;
     _ = session_store;
     _ = disk_cache;

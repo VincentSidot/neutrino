@@ -836,6 +836,7 @@ test "NemoChonk-Nano-95B-A7B batched prefill parity, MTP continuation, and RTX 3
         try eng_q4.resetState();
         _ = try nemochonk.prefill.prefillBatched(&eng_q4, prompt_40k[0..96], 0, .{
             .chunk_size = 32,
+            .pcie_stream_min_cnt = 0,
             .compute_last_logits = true,
             .capture_final_norm = got_fn,
             .capture_logits = got_lg,
@@ -947,11 +948,17 @@ test "NemoChonk-Nano-95B-A7B batched prefill parity, MTP continuation, and RTX 3
             try std.testing.expect(found);
         }
 
-        // 2c. SealKV 2k, 8k, and 40k batched prefill throughput + 48-tok delta TTFT @ 40k (`#134`)!
+        // 2c. SealKV 2k, 8k, 16k, and 40k batched prefill throughput across `chunk = 2048, 4096, 8192` (`#134`, `#139`)!
+        var tok_8k_ref: ?u32 = null;
         for ([_]struct { len: usize, chunk: u32, label: []const u8 }{
             .{ .len = 2_048, .chunk = 2048, .label = "SealKV 2k (dense)" },
             .{ .len = 8_192, .chunk = 2048, .label = "SealKV 8k (sparse DSA)" },
-            .{ .len = 40_960, .chunk = 2048, .label = "SealKV 40k (sparse DSA)" },
+            .{ .len = 8_192, .chunk = 4096, .label = "SealKV 8k (super 4k)" },
+            .{ .len = 8_192, .chunk = 8192, .label = "SealKV 8k (super 8k)" },
+            .{ .len = 16_384, .chunk = 4096, .label = "SealKV 16k (super 4k)" },
+            .{ .len = 16_384, .chunk = 8192, .label = "SealKV 16k (super 8k)" },
+            .{ .len = 40_960, .chunk = 4096, .label = "SealKV 40k (super 4k)" },
+            .{ .len = 40_960, .chunk = 8192, .label = "SealKV 40k (super 8k)" },
         }) |bc| {
             try eng_q4.resetState();
             const pst = try nemochonk.prefill.prefillBatched(&eng_q4, prompt_40k[0..bc.len], 0, .{
@@ -960,13 +967,20 @@ test "NemoChonk-Nano-95B-A7B batched prefill parity, MTP continuation, and RTX 3
                 .populate_mtp = true,
                 .compute_last_logits = true,
             });
+            if (bc.len == 8_192) {
+                if (tok_8k_ref) |ref_t| {
+                    try std.testing.expectEqual(ref_t, pst.next_token);
+                } else {
+                    tok_8k_ref = pst.next_token;
+                }
+            }
             const sec = @as(f64, @floatFromInt(pst.total_ns)) / 1e9;
             const tok_s = @as(f64, @floatFromInt(pst.tokens_processed)) / sec;
             const mem = try cuda.memInfo();
             const used_mib = (mem.total - mem.free) / (1024 * 1024);
             try out.print(
-                "[SEALKV-BENCH] {s:24} (chunk={d:4}): {d:7.1} tok/s ({d:7.1} ms) | cpu_w={d:6.1}ms | VRAM={d} MiB\n",
-                .{ bc.label, bc.chunk, tok_s, sec * 1000.0, @as(f64, @floatFromInt(pst.cpu_wait_us)) / 1000.0, used_mib },
+                "[SEALKV-BENCH] {s:24} (chunk={d:4}, chunks={d:2}): {d:7.1} tok/s ({d:7.1} ms) | cpu_w={d:6.1}ms | VRAM={d} MiB\n",
+                .{ bc.label, bc.chunk, pst.chunks, tok_s, sec * 1000.0, @as(f64, @floatFromInt(pst.cpu_wait_us)) / 1000.0, used_mib },
             );
             try out.flush();
             try std.testing.expect(used_mib <= 22_000);
@@ -988,5 +1002,9 @@ test "NemoChonk-Nano-95B-A7B batched prefill parity, MTP continuation, and RTX 3
         );
         try out.flush();
         try std.testing.expect(used_d_mib <= 22_000);
+        try std.testing.expectEqual(@as(u32, 65_536), eng_q4.kv_cap);
+        try eng_q4.resetState();
+        try eng_q4.reclaimKvToInitial();
+        try std.testing.expectEqual(@as(u32, 16_384), eng_q4.kv_cap);
     }
 }

@@ -236,6 +236,19 @@ pub const HostAllocFlags = packed struct(c_uint) {
     reserved: u29 = 0,
 };
 
+/// `CU_MEMHOSTREGISTER_*` flags of `cuMemHostRegister` (`#138`).
+pub const HostRegisterFlags = packed struct(c_uint) {
+    /// 0x01: pinned for every context, not only the current one.
+    portable: bool = false,
+    /// 0x02: mapped into the device address space.
+    devicemap: bool = false,
+    /// 0x04: memory is I/O memory.
+    io_memory: bool = false,
+    /// 0x08: memory is read-only (`MAP_SHARED` `PROT_READ` file mappings).
+    read_only: bool = false,
+    reserved: u28 = 0,
+};
+
 /// `CUstream_flags` of `cuStreamCreate`.
 pub const StreamFlags = packed struct(c_uint) {
     /// 0x1: no implicit synchronisation with the legacy default stream.
@@ -343,6 +356,10 @@ pub extern "cuda" fn cuMemHostAlloc(pp: *?*anyopaque, bytesize: usize, flags: Ho
 /// `cuMemHostGetDevicePointer` (header: `cuMemHostGetDevicePointer_v2`).
 /// `flags` must be 0.
 pub extern "cuda" fn cuMemHostGetDevicePointer_v2(pdptr: *DevicePtr, ptr: *anyopaque, flags: c_uint) callconv(.c) Result;
+/// `cuMemHostRegister` (header: `cuMemHostRegister_v2`): page-locks an existing host range (`#138`).
+pub extern "cuda" fn cuMemHostRegister_v2(ptr: *anyopaque, bytesize: usize, flags: HostRegisterFlags) callconv(.c) Result;
+/// `cuMemHostUnregister`: unpins a range registered with `cuMemHostRegister_v2` (`#138`).
+pub extern "cuda" fn cuMemHostUnregister(ptr: *anyopaque) callconv(.c) Result;
 
 /// `cuMemcpyHtoD` (header: `cuMemcpyHtoD_v2`).
 pub extern "cuda" fn cuMemcpyHtoD_v2(dst_device: DevicePtr, src_host: *const anyopaque, byte_count: usize) callconv(.c) Result;

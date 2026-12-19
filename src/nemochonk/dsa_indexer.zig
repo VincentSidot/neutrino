@@ -292,6 +292,32 @@ pub const DsaState = struct {
         self.* = undefined;
     }
 
+    /// Reallocates DSA indexer K caches & scoring scratch to `new_max_ctx`, preserving
+    /// live `[0..copy_len)` per-layer indexer keys and rotated Sink16 buffers via `DtoDAsync` (`#140`).
+    pub fn grow(self: *DsaState, new_max_ctx: u32, copy_len: u32, stream: cuda.Stream) cuda.Error!void {
+        if (new_max_ctx == self.max_ctx) return;
+        const sink_limit = self.sealkv_sink_limit;
+        var next = try DsaState.init(new_max_ctx);
+        errdefer next.deinit();
+        next.sealkv_sink_limit = sink_limit;
+
+        const keep = @min(copy_len, @min(self.max_ctx, new_max_ctx));
+        if (keep > 0) {
+            const q8_copy: usize = @as(usize, keep) * head_dim;
+            const sc_copy: usize = @as(usize, keep) * 4;
+            for (0..num_indexers) |l| {
+                try cuda.memory.copyDtoDAsync(next.layerKCacheQ8(l), self.layerKCacheQ8(l), q8_copy, stream);
+                try cuda.memory.copyDtoDAsync(next.layerKCacheSc(l), self.layerKCacheSc(l), sc_copy, stream);
+            }
+            const sink_bytes: usize = num_indexers * sealkv_sink_layer_bytes;
+            try cuda.memory.copyDtoDAsync(next.d_sink_k, self.d_sink_k, sink_bytes, stream);
+            try cuda.memory.copyDtoDAsync(next.d_sink_v, self.d_sink_v, sink_bytes, stream);
+            try stream.synchronize();
+        }
+        self.deinit();
+        self.* = next;
+    }
+
     /// Zeroes global radix histogram and atomic arrival counters before a new sequence.
     pub fn reset(self: *DsaState) cuda.Error!void {
         try cuda.memory.memsetD8(self.d_hist, 0, max_batch * 2048 * 4);

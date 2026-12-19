@@ -80,12 +80,17 @@ pub const Config = struct {
     vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes,
     /// Maximum context length for the 8 NoPE MQA + 1 MTP KV caches (`4096`..`1_048_576`).
     max_ctx: u32 = 4096,
+    /// Grow KV/DSA caches on demand from `initial_kv_cap` up to `max_ctx` so unused
+    /// context VRAM dynamically serves as extra hot MoE slabs at short/medium ctx (`#140`).
+    dynamic_kv_pool: bool = true,
+    /// Initial committed KV/DSA capacity when `dynamic_kv_pool` is enabled (`16,384` default).
+    initial_kv_cap: u32 = 16_384,
     /// Legacy compact `Q8_0` MQA KV toggle (`null` = automatic: `F16` <= 64k, `SealKV-Q4_1` > 64k).
     kv_q8: ?bool = null,
     /// Explicit MQA KV cache mode (`.f16`, `.q8_0`, `.sealkv_q4_1`); overrides `kv_q8` when set.
     kv_mode: ?KvMode = null,
     /// Desired VRAM budget for the dynamic MXFP4 hot-expert slab cache (`0` = all-cold MoE).
-    hot_expert_budget_mib: u32 = 13_500,
+    hot_expert_budget_mib: u32 = 15_500,
     /// CPU/GPU cold-expert execution budget (`.silent`, `.balanced`, `.max`).
     cold_policy: ColdPolicy = .max,
     /// Number of persistent CPU AVX2 worker threads (`0` = auto from `cold_policy`).
@@ -158,6 +163,9 @@ const Kernels = struct {
     wide_write_batch: cuda.Function,
     gemv_q8_batch: cuda.Function,
     gemv_q8_batch4: cuda.Function,
+    gemv_q8_fused_gdp: cuda.Function,
+    gemv_q8_fused_mqa: cuda.Function,
+    gemv_q8_fused_moe_pro: cuda.Function,
     gdp_conv_silu_batch: cuda.Function,
     gdp_delta_fast: cuda.Function,
     gdp_o_norm_q8: cuda.Function,
@@ -200,9 +208,14 @@ pub const NemoChonkEngine = struct {
     dsa_k: dsa_mod.DsaKernels,
     stream: cuda.Stream,
     sync_ev: cuda.Event,
+    router_ev: cuda.Event,
     cpu_pool: *CpuMxfp4Pool,
     kv_mode: KvMode,
     use_kv_q8: bool,
+    /// Currently committed GPU KV/DSA capacity (`<= cfg.max_ctx`, grows on demand via `#140`).
+    kv_cap: u32,
+    /// Highest token count written into KV/DSA since `resetState` (bounded copy length on grow).
+    kv_used_len: u32 = 0,
     mqa_kv_layer_stride: usize,
     dsa_state: dsa_mod.DsaState,
 
@@ -316,6 +329,9 @@ pub const NemoChonkEngine = struct {
             .wide_write_batch = try module.function("wideWriteBatchKernel"),
             .gemv_q8_batch = try module.function("gemvQ8BatchKernel"),
             .gemv_q8_batch4 = try module.function("gemvQ8Batch4Kernel"),
+            .gemv_q8_fused_gdp = try module.function("gemvQ8FusedGdpKernel"),
+            .gemv_q8_fused_mqa = try module.function("gemvQ8FusedMqaKernel"),
+            .gemv_q8_fused_moe_pro = try module.function("gemvQ8FusedMoeProKernel"),
             .gdp_conv_silu_batch = try module.function("gdpConvSiluBatchKernel"),
             .gdp_delta_fast = try module.function("gdpDeltaFastKernel"),
             .gdp_o_norm_q8 = try module.function("gdpONormQ8Kernel"),
@@ -351,8 +367,11 @@ pub const NemoChonkEngine = struct {
         errdefer stream.destroy() catch |err| log.warn("nemochonk stream destroy failed: {t}", .{err});
         const sync_ev = try cuda.Event.create(.{ .disable_timing = true });
         errdefer sync_ev.destroy() catch |err| log.warn("nemochonk sync_ev destroy failed: {t}", .{err});
+        const router_ev = try cuda.Event.create(.{ .disable_timing = true });
+        errdefer router_ev.destroy() catch |err| log.warn("nemochonk router_ev destroy failed: {t}", .{err});
 
-        // Allocate recurrent + KV states (F16, compact Q8_0, or SealKV Q4_1) + DSA indexer K cache
+        // Allocate recurrent + KV states (F16, compact Q8_0, or SealKV Q4_1) + DSA indexer K cache.
+        // KV format is locked to `cfg.max_ctx` so growing `kv_cap` (`#140`) never changes quant format!
         const kv_mode: KvMode = cfg.kv_mode orelse if (cfg.kv_q8) |q8|
             (if (q8) KvMode.q8_0 else KvMode.f16)
         else if (cfg.max_ctx > dsa_mod.auto_kv_q8_threshold)
@@ -360,13 +379,17 @@ pub const NemoChonkEngine = struct {
         else
             KvMode.f16;
         const use_kv_q8 = (kv_mode == .q8_0);
+        const init_kv_cap: u32 = if (cfg.dynamic_kv_pool and cfg.max_ctx > cfg.initial_kv_cap)
+            @max(@as(u32, 4096), cfg.initial_kv_cap)
+        else
+            cfg.max_ctx;
         const kv_row_bytes: usize = dsa_mod.kvRowBytes(kv_mode);
-        const mqa_kv_layer_stride: usize = @as(usize, cfg.max_ctx) * kv_row_bytes;
+        const mqa_kv_layer_stride: usize = @as(usize, init_kv_cap) * kv_row_bytes;
         const gdp_conv_bytes: usize = num_gdp_blocks * 16896 * 3 * 4;
         const gdp_ssm_bytes: usize = num_gdp_blocks * 24 * 64 * 128 * 4;
         const mqa_kv_bytes: usize = num_mqa_blocks * mqa_kv_layer_stride;
         const mtp_kv_bytes: usize = mqa_kv_layer_stride;
-        const dsa_total_bytes: usize = dsa_mod.totalStateBytes(cfg.max_ctx);
+        const dsa_total_bytes: usize = dsa_mod.totalStateBytes(init_kv_cap);
 
         // Enforce strict VRAM safety BEFORE allocating KV + DSA caches!
         {
@@ -395,7 +418,7 @@ pub const NemoChonkEngine = struct {
         errdefer cuda.memory.free(mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
         const mtp_v_cache = try cuda.memory.alloc(mtp_kv_bytes);
         errdefer cuda.memory.free(mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
-        var dsa_state = try dsa_mod.DsaState.init(cfg.max_ctx);
+        var dsa_state = try dsa_mod.DsaState.init(init_kv_cap);
         errdefer dsa_state.deinit();
 
         // Plan contiguous scratch buffer sized for `W <= 4` batched verify + MTP-3
@@ -482,9 +505,11 @@ pub const NemoChonkEngine = struct {
             .dsa_k = dsa_k,
             .stream = stream,
             .sync_ev = sync_ev,
+            .router_ev = router_ev,
             .cpu_pool = cpu_pool,
             .kv_mode = kv_mode,
             .use_kv_q8 = use_kv_q8,
+            .kv_cap = init_kv_cap,
             .mqa_kv_layer_stride = mqa_kv_layer_stride,
             .dsa_state = dsa_state,
             .gdp_conv_state = gdp_conv_state,
@@ -560,10 +585,11 @@ pub const NemoChonkEngine = struct {
         const final_mem = try cuda.memInfo();
         const final_used_mib = (final_mem.total - final_mem.free) / (1024 * 1024);
         log.info(
-            "NemoChonk ready: dense={d} MiB, max_ctx={d} ({s} KV + int8 DSA={d} MiB), hot_slabs={d} (mtp_pin={d}, ring={d}, {d} MiB), policy={t} (cpu_workers={d}, spin={}), total_vram={d} MiB",
+            "NemoChonk ready: dense={d} MiB, max_ctx={d} (kv_cap={d}, {s} KV + int8 DSA={d} MiB), hot_slabs={d} (mtp_pin={d}, ring={d}, {d} MiB), policy={t} (cpu_workers={d}, spin={}), total_vram={d} MiB",
             .{
                 (ckpt.gpu_q8_bytes + ckpt.gpu_f32_bytes) / (1024 * 1024),
                 cfg.max_ctx,
+                init_kv_cap,
                 dsa_mod.kvModeName(kv_mode),
                 (2 * mqa_kv_bytes + 2 * mtp_kv_bytes + dsa_total_bytes) / (1024 * 1024),
                 num_slabs,
@@ -598,11 +624,25 @@ pub const NemoChonkEngine = struct {
         cuda.memory.free(self.gdp_conv_snap) catch |err| log.warn("nemochonk gdp_conv_snap free failed: {t}", .{err});
         cuda.memory.free(self.gdp_ssm_state) catch |err| log.warn("nemochonk gdp_ssm free failed: {t}", .{err});
         cuda.memory.free(self.gdp_conv_state) catch |err| log.warn("nemochonk gdp_conv free failed: {t}", .{err});
+        self.router_ev.destroy() catch |err| log.warn("nemochonk router_ev destroy failed: {t}", .{err});
         self.sync_ev.destroy() catch |err| log.warn("nemochonk sync_ev destroy failed: {t}", .{err});
         self.stream.destroy() catch |err| log.warn("nemochonk stream destroy failed: {t}", .{err});
         self.module.unload() catch |err| log.warn("nemochonk module unload failed: {t}", .{err});
         self.ckpt.deinit();
         self.* = undefined;
+    }
+
+    /// Synchronizes `ev` without blocking `self.stream`'s subsequent work: uses
+    /// low-latency 15 us `nanosleep` polling in `.silent` mode, `ev.synchronize()` otherwise (`#137`).
+    pub fn syncEvent(self: *const NemoChonkEngine, ev: cuda.Event) cuda.Error!void {
+        if (self.cfg.cold_policy == .silent) {
+            while (!(try ev.query())) {
+                var ts = std.os.linux.timespec{ .sec = 0, .nsec = 15_000 };
+                _ = std.os.linux.nanosleep(&ts, null);
+            }
+        } else {
+            try ev.synchronize();
+        }
     }
 
     /// Synchronizes `self.stream`: uses a low-latency 15 us `nanosleep` poll
@@ -611,13 +651,125 @@ pub const NemoChonkEngine = struct {
     pub fn syncStream(self: *const NemoChonkEngine) cuda.Error!void {
         if (self.cfg.cold_policy == .silent) {
             try self.sync_ev.record(self.stream);
-            while (!(try self.sync_ev.query())) {
-                var ts = std.os.linux.timespec{ .sec = 0, .nsec = 15_000 };
-                _ = std.os.linux.nanosleep(&ts, null);
-            }
+            try self.syncEvent(self.sync_ev);
         } else {
             try self.stream.synchronize();
         }
+    }
+
+    /// Dynamically grows GPU KV + DSA caches when sequence length exceeds `self.kv_cap`,
+    /// reclaiming only the needed slabs from `ExpertCache` under `vram_ceiling_bytes` (`#140`).
+    /// Fast path (`needed_ctx <= self.kv_cap`) is a single integer branch (`0` overhead).
+    pub fn ensureKvCapacity(self: *NemoChonkEngine, needed_ctx: u32) Error!void {
+        if (needed_ctx <= self.kv_cap) return;
+        if (needed_ctx > self.cfg.max_ctx) return error.ContextFull;
+
+        var new_cap: u32 = @max(self.kv_cap, 4096);
+        while (new_cap < needed_ctx and new_cap < self.cfg.max_ctx) {
+            const doubled = @as(u64, new_cap) * 2;
+            new_cap = if (doubled >= self.cfg.max_ctx) self.cfg.max_ctx else @intCast(doubled);
+        }
+        try self.resizeKvCapacity(new_cap, self.kv_used_len);
+    }
+
+    /// Shrinks KV/DSA caches back to `initial_kv_cap` (call after `resetState` when
+    /// ending a long context) so freed VRAM immediately returns to hot MoE slabs (`#140`).
+    pub fn reclaimKvToInitial(self: *NemoChonkEngine) Error!void {
+        if (!self.cfg.dynamic_kv_pool) return;
+        const target = @min(self.cfg.max_ctx, @max(@as(u32, 4096), self.cfg.initial_kv_cap));
+        if (self.kv_cap <= target) return;
+        try self.resizeKvCapacity(target, 0);
+    }
+
+    fn resizeKvCapacity(self: *NemoChonkEngine, new_cap: u32, copy_len: u32) Error!void {
+        if (new_cap == self.kv_cap) return;
+        const old_cap = self.kv_cap;
+        const old_slabs = self.num_slabs;
+        const kv_row_bytes: usize = dsa_mod.kvRowBytes(self.kv_mode);
+        const new_stride: usize = @as(usize, new_cap) * kv_row_bytes;
+        const new_mqa_bytes: usize = num_mqa_blocks * new_stride;
+        const new_mtp_bytes: usize = new_stride;
+        const new_dsa_bytes: usize = dsa_mod.totalStateBytes(new_cap);
+        const new_total_bytes: u64 = @intCast(2 * new_mqa_bytes + 2 * new_mtp_bytes + new_dsa_bytes);
+
+        try self.stream.synchronize();
+        try self.cache.drainAsync();
+        if (self.prefill_ws) |ws| {
+            ws.deinit(self.gpa);
+            self.prefill_ws = null;
+        }
+
+        // Ensure peak VRAM during `old -> new` DtoD copy stays strictly `<= vram_ceiling_bytes`!
+        // Only touch `self.cache` when headroom is insufficient (or when reclaiming on shrink),
+        // so growing `16k -> 32k -> 64k` inside existing headroom preserves 100% of warm MoE slabs (`#140`)!
+        const mem0 = try cuda.memInfo();
+        const used0 = mem0.total - mem0.free;
+        const safety: u64 = 64 * 1024 * 1024;
+        var did_shrink_cache = false;
+        if (used0 + new_total_bytes + safety > self.cfg.vram_ceiling_bytes) {
+            _ = try self.cache.resizeHotSlabs(0, self.cfg.vram_ceiling_bytes, self.cfg.mtp_pin_slabs, self.stream);
+            self.slab_pool = self.cache.slab_pool;
+            self.num_slabs = self.cache.policy.num_cache_slabs;
+            self.syncSlabTelemetry();
+            did_shrink_cache = true;
+        }
+
+        const mem1 = try cuda.memInfo();
+        const used1 = mem1.total - mem1.free;
+        if (used1 + new_total_bytes > self.cfg.vram_ceiling_bytes) return error.VramLimitExceeded;
+
+        const new_mqa_k = try cuda.memory.alloc(new_mqa_bytes);
+        errdefer cuda.memory.free(new_mqa_k) catch |err| log.warn("nemochonk new_mqa_k free failed: {t}", .{err});
+        const new_mqa_v = try cuda.memory.alloc(new_mqa_bytes);
+        errdefer cuda.memory.free(new_mqa_v) catch |err| log.warn("nemochonk new_mqa_v free failed: {t}", .{err});
+        const new_mtp_k = try cuda.memory.alloc(new_mtp_bytes);
+        errdefer cuda.memory.free(new_mtp_k) catch |err| log.warn("nemochonk new_mtp_k free failed: {t}", .{err});
+        const new_mtp_v = try cuda.memory.alloc(new_mtp_bytes);
+        errdefer cuda.memory.free(new_mtp_v) catch |err| log.warn("nemochonk new_mtp_v free failed: {t}", .{err});
+
+        const keep = @min(copy_len, @min(old_cap, new_cap));
+        if (keep > 0) {
+            const copy_b: usize = @as(usize, keep) * kv_row_bytes;
+            for (0..num_mqa_blocks) |l| {
+                try cuda.memory.copyDtoDAsync(new_mqa_k + l * new_stride, self.mqa_k_cache + l * self.mqa_kv_layer_stride, copy_b, self.stream);
+                try cuda.memory.copyDtoDAsync(new_mqa_v + l * new_stride, self.mqa_v_cache + l * self.mqa_kv_layer_stride, copy_b, self.stream);
+            }
+            try cuda.memory.copyDtoDAsync(new_mtp_k, self.mtp_k_cache, copy_b, self.stream);
+            try cuda.memory.copyDtoDAsync(new_mtp_v, self.mtp_v_cache, copy_b, self.stream);
+            try self.stream.synchronize();
+        }
+
+        cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk old mtp_v free failed: {t}", .{err});
+        cuda.memory.free(self.mtp_k_cache) catch |err| log.warn("nemochonk old mtp_k free failed: {t}", .{err});
+        cuda.memory.free(self.mqa_v_cache) catch |err| log.warn("nemochonk old mqa_v free failed: {t}", .{err});
+        cuda.memory.free(self.mqa_k_cache) catch |err| log.warn("nemochonk old mqa_k free failed: {t}", .{err});
+        self.mqa_k_cache = new_mqa_k;
+        self.mqa_v_cache = new_mqa_v;
+        self.mtp_k_cache = new_mtp_k;
+        self.mtp_v_cache = new_mtp_v;
+        self.mqa_kv_layer_stride = new_stride;
+        self.kv_cap = new_cap;
+        self.kv_used_len = keep;
+
+        try self.dsa_state.grow(new_cap, keep, self.stream);
+
+        // Reclaim freed old-KV VRAM back into hot MoE slabs ONLY when we shrank the cache
+        // (or explicitly shrank `kv_cap` on `reclaimKvToInitial`), preserving warm slabs otherwise!
+        if (did_shrink_cache or new_cap < old_cap) {
+            _ = try self.cache.resizeHotSlabs(self.cfg.hot_expert_budget_mib, self.cfg.vram_ceiling_bytes, self.cfg.mtp_pin_slabs, self.stream);
+            self.slab_pool = self.cache.slab_pool;
+            self.num_slabs = self.cache.policy.num_cache_slabs;
+            self.syncSlabTelemetry();
+        }
+
+        log.info("NemoChonk dynamic KV pool: kv_cap {d} -> {d} ({s}, kept {d} tok), hot_slabs {d} -> {d}", .{
+            old_cap,
+            new_cap,
+            dsa_mod.kvModeName(self.kv_mode),
+            keep,
+            old_slabs,
+            self.num_slabs,
+        });
     }
 
     /// Zeroes all 32 GDP recurrent/conv states and DSA radix counters (call before a new sequence).
@@ -625,6 +777,7 @@ pub const NemoChonkEngine = struct {
         try self.cache.drainAsync();
         self.cache.policy.decayAll(0.85);
         self.next_free_slab = self.cache.policy.filledSlabs();
+        self.kv_used_len = 0;
         try cuda.memory.memsetD8(self.gdp_conv_state, 0, num_gdp_blocks * 16896 * 3 * 4);
         try cuda.memory.memsetD8(self.gdp_ssm_state, 0, num_gdp_blocks * 24 * 64 * 128 * 4);
         try self.dsa_state.reset();
@@ -661,6 +814,33 @@ pub const NemoChonkEngine = struct {
                 .stream = self.stream,
             }, .{ w, x_q8, x_sc, out, n_rows, k_cols, n_tok, act_mode });
         }
+    }
+
+    /// Launches fused 6-way GDP input `Q8_0` GEMV (`18528` contiguous rows, `#137`).
+    pub fn launchGemvQ8FusedGdp(self: *NemoChonkEngine, wq: DevicePtr, n_tok: u32) cuda.Error!void {
+        try cuda.launch(self.k.gemv_q8_fused_gdp, .{
+            .grid = .{ .x = 18528 / 4 },
+            .block = .{ .x = 128 },
+            .stream = self.stream,
+        }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, self.d_gate, self.d_decay, self.d_beta, @as(u32, dim), n_tok });
+    }
+
+    /// Launches fused 3-way MQA input `Q8_0` GEMV (`4608` contiguous rows, `#137`).
+    pub fn launchGemvQ8FusedMqa(self: *NemoChonkEngine, wq: DevicePtr, n_tok: u32) cuda.Error!void {
+        try cuda.launch(self.k.gemv_q8_fused_mqa, .{
+            .grid = .{ .x = 4608 / 4 },
+            .block = .{ .x = 128 },
+            .stream = self.stream,
+        }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, @as(u32, dim), n_tok });
+    }
+
+    /// Launches fused 2-way Shortcut MoE prologue `Q8_0` GEMV (`1280` contiguous rows, `#137`).
+    pub fn launchGemvQ8FusedMoePro(self: *NemoChonkEngine, gate: DevicePtr, n_tok: u32) cuda.Error!void {
+        try cuda.launch(self.k.gemv_q8_fused_moe_pro, .{
+            .grid = .{ .x = 1280 / 4 },
+            .block = .{ .x = 128 },
+            .stream = self.stream,
+        }, .{ gate, self.d_x_q8, self.d_x_sc, self.d_router_logits, self.d_routed_in, @as(u32, dim), n_tok });
     }
 
     /// Quantizes `n_elems` FP32 values into `(out_q8, out_sc)` (`n_elems` multiple of 32).
@@ -740,6 +920,8 @@ pub const NemoChonkEngine = struct {
     /// Runs one full 40-block forward pass for `token_id` at sequence position `pos`.
     pub fn stepToken(self: *NemoChonkEngine, token_id: u32, pos: u32, capture: ?*Capture) Error!StepStats {
         if (pos >= self.cfg.max_ctx) return error.ContextFull;
+        try self.ensureKvCapacity(pos + 1);
+        self.kv_used_len = @max(self.kv_used_len, pos + 1);
 
         var stats = StepStats{};
         var promote_queue: [num_moe_blocks * 10]struct { slot: u8, eid: u16 } = undefined;
@@ -767,7 +949,7 @@ pub const NemoChonkEngine = struct {
             var pcie_slabs: [10]u32 = undefined;
             var pcie_weights: [10]f32 = undefined;
 
-            // --- A. Shortcut MoE Prologue (PRE-attention!) -> dispatch CPU cold experts EARLY ---
+            // --- A. Shortcut MoE Prologue (PRE-attention, ZERO-BUBBLE async `#137`!) ---
             if (sp.ffn == .moe) {
                 try cuda.launch(self.k.wide_read_norm_q8, .{
                     .grid = .{ .x = 1 },
@@ -775,17 +957,120 @@ pub const NemoChonkEngine = struct {
                     .stream = self.stream,
                 }, .{ self.d_streams, bw.moe_ffn.shortcut_read_logit, bw.moe_ffn.shortcut_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
 
-                try self.launchGemvQ8(bw.moe_ffn.gate, self.d_x_q8, self.d_x_sc, self.d_router_logits, 512, dim, 0);
+                try self.launchGemvQ8FusedMoePro(bw.moe_ffn.gate, 1);
                 try cuda.launch(self.k.router_topk, .{
                     .grid = .{ .x = 1 },
                     .block = .{ .x = 512 },
                     .stream = self.stream,
                 }, .{ self.d_router_logits, bw.moe_ffn.router_biases, self.d_top_ids, self.d_top_weights, routed_scale });
-                try self.launchGemvQ8(bw.moe_ffn.down_proj, self.d_x_q8, self.d_x_sc, self.d_routed_in, 768, dim, 0);
                 try self.launchQuantQ8(self.d_routed_in, self.d_routed_in_q8, self.d_routed_in_sc, 768);
-                // Single contiguous pinned DtoH transfer of (top_ids @ +0, top_weights @ +256, routed_in @ +512)!
+                // Single contiguous pinned DtoH transfer of (top_ids @ +0, top_weights @ +256, routed_in @ +512);
+                // record `router_ev` WITHOUT stalling the stream so Attention/GDP + Shared launch immediately!
                 try cuda.memory.copyDtoHAsync(self.host_xfer[0 .. 512 + 768 * 4], self.d_top_ids, self.stream);
-                try self.syncStream();
+                try self.router_ev.record(self.stream);
+            }
+
+            // --- B. Attention / Mixer (GDP or NoPE Sparse MQA) — queued immediately with ZERO GPU bubble! ---
+            try cuda.launch(self.k.wide_read_norm_q8, .{
+                .grid = .{ .x = 1 },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{ self.d_streams, bw.attn_read_logit, bw.attn_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
+
+            if (sp.mixer == .gdp) {
+                try self.launchGemvQ8FusedGdp(bw.gdp.wq, 1);
+
+                const conv_ptr = self.gdp_conv_state + @as(usize, sp.mixer_slot) * 16896 * 3 * 4;
+                const ssm_ptr = self.gdp_ssm_state + @as(usize, sp.mixer_slot) * 24 * 64 * 128 * 4;
+
+                try cuda.launch(self.k.gdp_conv_silu, .{
+                    .grid = .{ .x = 66 },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{ self.d_q_raw, self.d_k_raw, self.d_v_raw, conv_ptr, bw.gdp.conv_w, self.d_qkv_act });
+
+                try cuda.launch(self.k.gdp_delta_fast, .{
+                    .grid = .{ .x = 24, .y = 4 },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{ self.d_qkv_act, self.d_decay, self.d_beta, bw.gdp.a_log, bw.gdp.dt_bias, ssm_ptr, ssm_ptr, self.d_attn_out, @as(u32, 1), @as(u32, 0) });
+
+                try cuda.launch(self.k.gdp_o_norm_q8, .{
+                    .grid = .{ .x = 24, .y = 1 },
+                    .block = .{ .x = 64 },
+                    .stream = self.stream,
+                }, .{ self.d_attn_out, self.d_gate, bw.gdp.o_norm, self.d_x_q8, self.d_x_sc, eps });
+                try self.launchGemvQ8(bw.gdp.wo, self.d_x_q8, self.d_x_sc, self.d_mixer_out, dim, 1536, 0);
+            } else {
+                try self.launchGemvQ8FusedMqa(bw.mqa.wq, 1);
+
+                const use_sparse = try self.dsa_state.scoreAndSelectTopK(
+                    self,
+                    bw.mqa.indexer,
+                    sp.mixer_slot,
+                    self.d_x_f32,
+                    self.d_x_q8,
+                    self.d_x_sc,
+                    pos,
+                    1,
+                );
+                const kc_ptr = self.mqa_k_cache + @as(usize, sp.mixer_slot) * self.mqa_kv_layer_stride;
+                const vc_ptr = self.mqa_v_cache + @as(usize, sp.mixer_slot) * self.mqa_kv_layer_stride;
+                try self.dsa_state.runMqaAttention(
+                    self,
+                    self.d_q_raw,
+                    self.d_k_raw,
+                    self.d_v_raw,
+                    kc_ptr,
+                    vc_ptr,
+                    self.d_attn_out,
+                    pos,
+                    1,
+                    use_sparse,
+                );
+
+                try self.launchQuantQ8(self.d_attn_out, self.d_x_q8, self.d_x_sc, 4096);
+                try self.launchGemvQ8(bw.mqa.wo, self.d_x_q8, self.d_x_sc, self.d_mixer_out, dim, 4096, 0);
+            }
+
+            // Write mixer_out into 3-stream wide residual
+            try cuda.launch(self.k.wide_write, .{
+                .grid = .{ .x = 12 },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{ self.d_streams, self.d_mixer_out, self.d_mixer_out, bw.attn_write_logit, bw.attn_ret_logit, @as(u32, 0) });
+
+            // --- C. FFN (Dense or Shared + Hot GPU MoE + CPU Cold MoE join) ---
+            if (sp.ffn == .dense) {
+                try cuda.launch(self.k.wide_read_norm_q8, .{
+                    .grid = .{ .x = 1 },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{ self.d_streams, bw.dense_ffn.read_logit, bw.dense_ffn.norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
+                try self.launchGemvQ8(bw.dense_ffn.w1, self.d_x_q8, self.d_x_sc, self.d_ffn_h1, 12288, dim, 1);
+                try self.launchQuantQ8(self.d_ffn_h1, self.d_x_q8, self.d_x_sc, 12288);
+                try self.launchGemvQ8(bw.dense_ffn.w2, self.d_x_q8, self.d_x_sc, self.d_shared_out, dim, 12288, 0);
+                try cuda.launch(self.k.wide_write, .{
+                    .grid = .{ .x = 12 },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{ self.d_streams, self.d_shared_out, self.d_shared_out, bw.dense_ffn.write_logit, bw.dense_ffn.ret_logit, @as(u32, 0) });
+                if (self.cfg.enable_promotion and self.cfg.async_promotion and self.cache.policy.hasQueuedCandidates()) {
+                    stats.promoted += try self.cache.pumpAsync(&self.ckpt, self.stream, 1, false);
+                }
+            } else if (sp.ffn == .moe) {
+                // Post-attention Shared Expert — queued BEFORE waiting on `router_ev` so GPU stays 100% fed!
+                try cuda.launch(self.k.wide_read_norm_q8, .{
+                    .grid = .{ .x = 1 },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{ self.d_streams, bw.moe_ffn.ffn_read_logit, bw.moe_ffn.ffn_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
+                try self.launchGemvQ8(bw.moe_ffn.shared_w1, self.d_x_q8, self.d_x_sc, self.d_ffn_h1, 4096, dim, 1);
+                try self.launchQuantQ8(self.d_ffn_h1, self.d_x_q8, self.d_x_sc, 4096);
+                try self.launchGemvQ8(bw.moe_ffn.shared_w2, self.d_x_q8, self.d_x_sc, self.d_shared_out, dim, 4096, 0);
+
+                // Wait ONLY on `router_ev` (GPU is already executing Mixer + Shared Expert in parallel!)
+                try self.syncEvent(self.router_ev);
 
                 const top_ids: *const [10]u32 = @ptrCast(@alignCast(self.host_xfer[0..40].ptr));
                 const top_weights: *const [10]f32 = @ptrCast(@alignCast(self.host_xfer[256..296].ptr));
@@ -858,117 +1143,10 @@ pub const NemoChonkEngine = struct {
                 self.total_hot += n_hot;
                 self.total_cold += n_cold_total;
 
-                // DISPATCH CPU COLD EXPERTS NOW — OVERLAPS WITH ENTIRE ATTENTION + SHARED + HOT!
+                // DISPATCH CPU COLD EXPERTS NOW — OVERLAPS WITH ATTENTION + SHARED + HOT!
                 if (n_cpu > 0) {
                     self.cpu_pool.dispatch(routed_in, cold_jobs[0..n_cpu]);
                 }
-            }
-
-            // --- B. Attention / Mixer (GDP or NoPE Sparse MQA) ---
-            try cuda.launch(self.k.wide_read_norm_q8, .{
-                .grid = .{ .x = 1 },
-                .block = .{ .x = 256 },
-                .stream = self.stream,
-            }, .{ self.d_streams, bw.attn_read_logit, bw.attn_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
-
-            if (sp.mixer == .gdp) {
-                try self.launchGemvQ8(bw.gdp.wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, 3072, dim, 0);
-                try self.launchGemvQ8(bw.gdp.wk, self.d_x_q8, self.d_x_sc, self.d_k_raw, 9216, dim, 0);
-                try self.launchGemvQ8(bw.gdp.wv, self.d_x_q8, self.d_x_sc, self.d_v_raw, 4608, dim, 0);
-                try self.launchGemvQ8(bw.gdp.wo_gate, self.d_x_q8, self.d_x_sc, self.d_gate, 1536, dim, 0);
-                try self.launchGemvQ8(bw.gdp.w_decay, self.d_x_q8, self.d_x_sc, self.d_decay, 24, dim, 0);
-                try self.launchGemvQ8(bw.gdp.w_beta, self.d_x_q8, self.d_x_sc, self.d_beta, 72, dim, 0);
-
-                const conv_ptr = self.gdp_conv_state + @as(usize, sp.mixer_slot) * 16896 * 3 * 4;
-                const ssm_ptr = self.gdp_ssm_state + @as(usize, sp.mixer_slot) * 24 * 64 * 128 * 4;
-
-                try cuda.launch(self.k.gdp_conv_silu, .{
-                    .grid = .{ .x = 66 },
-                    .block = .{ .x = 256 },
-                    .stream = self.stream,
-                }, .{ self.d_q_raw, self.d_k_raw, self.d_v_raw, conv_ptr, bw.gdp.conv_w, self.d_qkv_act });
-
-                try cuda.launch(self.k.gdp_delta_fast, .{
-                    .grid = .{ .x = 24, .y = 4 },
-                    .block = .{ .x = 128 },
-                    .stream = self.stream,
-                }, .{ self.d_qkv_act, self.d_decay, self.d_beta, bw.gdp.a_log, bw.gdp.dt_bias, ssm_ptr, ssm_ptr, self.d_attn_out, @as(u32, 1), @as(u32, 0) });
-
-                try cuda.launch(self.k.gdp_o_norm_q8, .{
-                    .grid = .{ .x = 24, .y = 1 },
-                    .block = .{ .x = 64 },
-                    .stream = self.stream,
-                }, .{ self.d_attn_out, self.d_gate, bw.gdp.o_norm, self.d_x_q8, self.d_x_sc, eps });
-                try self.launchGemvQ8(bw.gdp.wo, self.d_x_q8, self.d_x_sc, self.d_mixer_out, dim, 1536, 0);
-            } else {
-                try self.launchGemvQ8(bw.mqa.wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, 4096, dim, 0);
-                try self.launchGemvQ8(bw.mqa.wk, self.d_x_q8, self.d_x_sc, self.d_k_raw, 256, dim, 0);
-                try self.launchGemvQ8(bw.mqa.wv, self.d_x_q8, self.d_x_sc, self.d_v_raw, 256, dim, 0);
-
-                const use_sparse = try self.dsa_state.scoreAndSelectTopK(
-                    self,
-                    bw.mqa.indexer,
-                    sp.mixer_slot,
-                    self.d_x_f32,
-                    self.d_x_q8,
-                    self.d_x_sc,
-                    pos,
-                    1,
-                );
-                const kc_ptr = self.mqa_k_cache + @as(usize, sp.mixer_slot) * self.mqa_kv_layer_stride;
-                const vc_ptr = self.mqa_v_cache + @as(usize, sp.mixer_slot) * self.mqa_kv_layer_stride;
-                try self.dsa_state.runMqaAttention(
-                    self,
-                    self.d_q_raw,
-                    self.d_k_raw,
-                    self.d_v_raw,
-                    kc_ptr,
-                    vc_ptr,
-                    self.d_attn_out,
-                    pos,
-                    1,
-                    use_sparse,
-                );
-
-                try self.launchQuantQ8(self.d_attn_out, self.d_x_q8, self.d_x_sc, 4096);
-                try self.launchGemvQ8(bw.mqa.wo, self.d_x_q8, self.d_x_sc, self.d_mixer_out, dim, 4096, 0);
-            }
-
-            // Write mixer_out into 3-stream wide residual
-            try cuda.launch(self.k.wide_write, .{
-                .grid = .{ .x = 12 },
-                .block = .{ .x = 256 },
-                .stream = self.stream,
-            }, .{ self.d_streams, self.d_mixer_out, self.d_mixer_out, bw.attn_write_logit, bw.attn_ret_logit, @as(u32, 0) });
-
-            // --- C. FFN (Dense or Shared + Hot GPU MoE + CPU Cold MoE join) ---
-            if (sp.ffn == .dense) {
-                try cuda.launch(self.k.wide_read_norm_q8, .{
-                    .grid = .{ .x = 1 },
-                    .block = .{ .x = 256 },
-                    .stream = self.stream,
-                }, .{ self.d_streams, bw.dense_ffn.read_logit, bw.dense_ffn.norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
-                try self.launchGemvQ8(bw.dense_ffn.w1, self.d_x_q8, self.d_x_sc, self.d_ffn_h1, 12288, dim, 1);
-                try self.launchQuantQ8(self.d_ffn_h1, self.d_x_q8, self.d_x_sc, 12288);
-                try self.launchGemvQ8(bw.dense_ffn.w2, self.d_x_q8, self.d_x_sc, self.d_shared_out, dim, 12288, 0);
-                try cuda.launch(self.k.wide_write, .{
-                    .grid = .{ .x = 12 },
-                    .block = .{ .x = 256 },
-                    .stream = self.stream,
-                }, .{ self.d_streams, self.d_shared_out, self.d_shared_out, bw.dense_ffn.write_logit, bw.dense_ffn.ret_logit, @as(u32, 0) });
-                if (self.cfg.enable_promotion and self.cfg.async_promotion and self.cache.policy.hasQueuedCandidates()) {
-                    stats.promoted += try self.cache.pumpAsync(&self.ckpt, self.stream, 1, false);
-                }
-            } else if (sp.ffn == .moe) {
-                // Post-attention Shared Expert
-                try cuda.launch(self.k.wide_read_norm_q8, .{
-                    .grid = .{ .x = 1 },
-                    .block = .{ .x = 256 },
-                    .stream = self.stream,
-                }, .{ self.d_streams, bw.moe_ffn.ffn_read_logit, bw.moe_ffn.ffn_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
-                try self.launchGemvQ8(bw.moe_ffn.shared_w1, self.d_x_q8, self.d_x_sc, self.d_ffn_h1, 4096, dim, 1);
-                try self.launchQuantQ8(self.d_ffn_h1, self.d_x_q8, self.d_x_sc, 4096);
-                try self.launchGemvQ8(bw.moe_ffn.shared_w2, self.d_x_q8, self.d_x_sc, self.d_shared_out, dim, 4096, 0);
 
                 // GPU Hot-Cache MXFP4 experts (still overlapping with CPU cold experts!)
                 if (n_hot > 0) {

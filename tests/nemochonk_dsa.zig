@@ -172,15 +172,24 @@ fn run1mContextBenchmark(
     const t_l1 = std.Io.Clock.awake.now(io).nanoseconds;
 
     try std.testing.expectEqual(mode, eng1m.kv_mode);
+    const init_slabs = eng1m.num_slabs;
+    try std.testing.expectEqual(@as(u32, 16_384), eng1m.kv_cap);
+    const t_g0 = std.Io.Clock.awake.now(io).nanoseconds;
+    try eng1m.ensureKvCapacity(ctx_1m);
+    const t_g1 = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectEqual(ctx_1m, eng1m.kv_cap);
+
     const mem1m = try cuda.memInfo();
     const vram_1m_mib = (mem1m.total - mem1m.free) / (1024 * 1024);
     try out.print(
-        "\n[1M Context Engine ({s}) Ready in {d:.2}s]\n" ++
-            "  kv_mode={s} | hot_slabs={d} ({d} MiB) | PEAK_VRAM={d} MiB / {d} MiB (limit <= 22000 MiB)\n",
+        "\n[1M Context Engine ({s}) Ready in {d:.2}s | dynamic grow 16k->1M in {d:.1} ms]\n" ++
+            "  kv_mode={s} | hot_slabs@16k={d} -> hot_slabs@1M={d} ({d} MiB) | PEAK_VRAM={d} MiB / {d} MiB (limit <= 22000 MiB)\n",
         .{
             nemochonk.dsa.kvModeName(mode),
             @as(f64, @floatFromInt(t_l1 - t_l0)) / 1e9,
+            @as(f64, @floatFromInt(t_g1 - t_g0)) / 1e6,
             nemochonk.dsa.kvModeName(eng1m.kv_mode),
+            init_slabs,
             eng1m.num_slabs,
             (@as(u64, eng1m.num_slabs) * nemochonk.engine.slab_total_bytes) / (1024 * 1024),
             vram_1m_mib,
@@ -189,6 +198,7 @@ fn run1mContextBenchmark(
     );
     try out.flush();
     try std.testing.expect(vram_1m_mib <= 22_000);
+    try std.testing.expect(init_slabs > eng1m.num_slabs + 600);
 
     // Fill all 8 backbone MQA layers' indexer K caches with realistic distinct keys across all 1M positions!
     {
@@ -325,8 +335,14 @@ fn run1mContextBenchmark(
     );
     try out.flush();
 
+    const hot_slabs_1m = eng1m.num_slabs;
+    try eng1m.resetState();
+    try eng1m.reclaimKvToInitial();
+    try std.testing.expectEqual(@as(u32, 16_384), eng1m.kv_cap);
+    try std.testing.expect(eng1m.num_slabs + 32 >= init_slabs);
+
     return .{
-        .hot_slabs = eng1m.num_slabs,
+        .hot_slabs = hot_slabs_1m,
         .vram_mib = vram_1m_mib,
         .mqa_8l_1m_ms = mqa_8l_1m_ms,
         .full_1m_tps = full_1m_tps,

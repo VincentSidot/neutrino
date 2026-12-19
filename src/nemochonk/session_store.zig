@@ -276,6 +276,7 @@ pub const KvBlob = struct {
         mtp_start_pos: u32,
     ) cuda.Error!void {
         const eff_len: usize = @min(restore_len, self.token_len);
+        eng.kv_used_len = @max(eng.kv_used_len, @as(u32, @intCast(eff_len)));
         const mqa_from: usize = @min(mqa_start_pos, eff_len);
         const mtp_from: usize = @min(mtp_start_pos, eff_len);
 

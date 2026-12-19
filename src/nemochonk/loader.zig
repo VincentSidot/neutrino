@@ -536,6 +536,7 @@ pub const Checkpoint = struct {
             f32_off += f32Bytes(dim);
 
             if (sp.mixer == .gdp) {
+                const row_b = sf_loader.q8RowBytes(3072);
                 bw.gdp.wq = q8_off;
                 q8_off += q8Bytes(3072, 3072);
                 bw.gdp.wk = q8_off;
@@ -548,6 +549,12 @@ pub const Checkpoint = struct {
                 q8_off += q8Bytes(24, 3072);
                 bw.gdp.w_beta = q8_off;
                 q8_off += q8Bytes(72, 3072);
+                // Zero-gap contiguity required by `gemvQ8FusedGdpKernel` (`#137`).
+                std.debug.assert(bw.gdp.wk == bw.gdp.wq + 3072 * row_b);
+                std.debug.assert(bw.gdp.wv == bw.gdp.wk + 9216 * row_b);
+                std.debug.assert(bw.gdp.wo_gate == bw.gdp.wv + 4608 * row_b);
+                std.debug.assert(bw.gdp.w_decay == bw.gdp.wo_gate + 1536 * row_b);
+                std.debug.assert(bw.gdp.w_beta == bw.gdp.w_decay + 24 * row_b);
                 bw.gdp.wo = q8_off;
                 q8_off += q8Bytes(3072, 1536);
 
@@ -560,12 +567,16 @@ pub const Checkpoint = struct {
                 bw.gdp.o_norm = f32_off;
                 f32_off += f32Bytes(1536);
             } else {
+                const row_b = sf_loader.q8RowBytes(3072);
                 bw.mqa.wq = q8_off;
                 q8_off += q8Bytes(4096, 3072);
                 bw.mqa.wk = q8_off;
                 q8_off += q8Bytes(256, 3072);
                 bw.mqa.wv = q8_off;
                 q8_off += q8Bytes(256, 3072);
+                // Zero-gap contiguity required by `gemvQ8FusedMqaKernel` (`#137`).
+                std.debug.assert(bw.mqa.wk == bw.mqa.wq + 4096 * row_b);
+                std.debug.assert(bw.mqa.wv == bw.mqa.wk + 256 * row_b);
                 bw.mqa.wo = q8_off;
                 q8_off += q8Bytes(3072, 4096);
                 bw.mqa.indexer.q_ln_w = f32_off;
@@ -617,6 +628,8 @@ pub const Checkpoint = struct {
                 q8_off += q8Bytes(512, 3072);
                 bw.moe_ffn.down_proj = q8_off;
                 q8_off += q8Bytes(768, 3072);
+                // Zero-gap contiguity required by `gemvQ8FusedMoeProKernel` (`#137`).
+                std.debug.assert(bw.moe_ffn.down_proj == bw.moe_ffn.gate + 512 * sf_loader.q8RowBytes(3072));
                 bw.moe_ffn.up_proj = q8_off;
                 q8_off += q8Bytes(3072, 768);
                 bw.moe_ffn.shared_w1 = q8_off;
@@ -663,12 +676,15 @@ pub const Checkpoint = struct {
         q8_off += q8Bytes(256, dim);
         mtp.wv = q8_off;
         q8_off += q8Bytes(256, dim);
+        std.debug.assert(mtp.wk == mtp.wq + 4096 * sf_loader.q8RowBytes(dim));
+        std.debug.assert(mtp.wv == mtp.wk + 256 * sf_loader.q8RowBytes(dim));
         mtp.wo = q8_off;
         q8_off += q8Bytes(dim, 4096);
         mtp.gate = q8_off;
         q8_off += q8Bytes(512, dim);
         mtp.down_proj = q8_off;
         q8_off += q8Bytes(768, dim);
+        std.debug.assert(mtp.down_proj == mtp.gate + 512 * sf_loader.q8RowBytes(dim));
         mtp.up_proj = q8_off;
         q8_off += q8Bytes(dim, 768);
         mtp.shared_w1 = q8_off;

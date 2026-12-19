@@ -48,21 +48,6 @@ inline fn clampedRelu2(x: f32) f32 {
     return c * c;
 }
 
-inline fn pack4i8(v0: i8, v1: i8, v2: i8, v3: i8) u32 {
-    const b0: u32 = @as(u8, @bitCast(v0));
-    const b1: u32 = @as(u8, @bitCast(v1));
-    const b2: u32 = @as(u8, @bitCast(v2));
-    const b3: u32 = @as(u8, @bitCast(v3));
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-}
-
-inline fn quantF32ToI8(v: f32, inv_scale: f32) i8 {
-    const s = v * inv_scale;
-    const r = @round(s);
-    const c = @max(-127.0, @min(127.0, r));
-    return @intFromFloat(c);
-}
-
 // ---- 1. Wide Residual Read + RMSNorm + Q8_0 Quantization --------------------
 
 var smem_wr_reduce: [32]f32 addrspace(.shared) = undefined;
@@ -81,8 +66,6 @@ export fn wideReadNormQ8Kernel(
     eps: f32,
 ) callconv(.kernel) void {
     const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
 
     const r0 = sigmoidF32(read_logit[0]);
     const r1 = sigmoidF32(read_logit[1]);
@@ -99,40 +82,19 @@ export fn wideReadNormQ8Kernel(
         sq_sum = @mulAdd(f32, m_bf, m_bf, sq_sum);
     }
 
-    const w_sq = prim.warpSum(sq_sum);
-    if (lane == 0) smem_wr_reduce[warp] = w_sq;
-    prim.barSync();
-
-    var total_sq: f32 = 0.0;
-    if (warp == 0) {
-        const v: f32 = if (lane < 8) smem_wr_reduce[lane] else 0.0;
-        total_sq = prim.warpSum(v);
-        if (lane == 0) smem_wr_reduce[0] = prim.fastRsqrt(total_sq * (1.0 / 3072.0) + eps);
-    }
-    prim.barSync();
-
-    const rstd = smem_wr_reduce[0];
-
-    // Write normalized FP32 and quantize each 32-element block per warp (96 blocks / 8 warps = 12 blocks/warp)
-    var blk: u32 = warp;
-    while (blk < 96) : (blk += 8) {
-        const elem = blk * 32 + lane;
-        const val = prim.bf16ToF32(prim.f32ToBf16(smem_wr_buf[elem] * rstd)) * norm_w[elem];
-        out_f32[elem] = val;
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) out_sc[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        // Gather 4 lanes into 1 u32 using warp shuffles (lane 0,4,8,... writes)
-        const q0: i8 = q;
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            out_q8[blk * 8 + (lane >> 2)] = pack4i8(q0, q1, q2, q3);
-        }
-    }
+    ops.norm.rmsNormSmemBf16Q8Packed(
+        3072,
+        true,
+        sq_sum,
+        &smem_wr_buf,
+        &smem_wr_reduce,
+        norm_w,
+        out_f32,
+        out_q8,
+        out_sc,
+        eps,
+        tid,
+    );
 }
 
 /// 3-stream Wide Residual write: `stream[s] = stream[s] * ret[s] + upd * wr[s]`.
@@ -168,25 +130,7 @@ export fn quantizeQ8Kernel(
     out_sc: [*]f32,
     n_elems: u32,
 ) callconv(.kernel) void {
-    const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
-    const blk = @workGroupId(0) * 8 + warp;
-    if (blk * 32 >= n_elems) return;
-
-    const val = src[blk * 32 + lane];
-    const amax = prim.warpMax(@abs(val));
-    const sc = amax * (1.0 / 127.0);
-    const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-    if (lane == 0) out_sc[blk] = sc;
-
-    const q = quantF32ToI8(val, inv);
-    const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-    const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-    const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-    if ((lane & 3) == 0) {
-        out_q8[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-    }
+    ops.elem.quantQ8PackedBatch(src, out_q8, out_sc, n_elems);
 }
 
 // ---- 3. Warp-Coalesced Q8_0 GEMV (LDG.E.128 + dp4a) -------------------------
@@ -558,8 +502,6 @@ export fn routedEpilogueNormQ8Kernel(
     eps: f32,
 ) callconv(.kernel) void {
     const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
 
     var sq: f32 = 0.0;
     var i: u32 = tid;
@@ -572,35 +514,19 @@ export fn routedEpilogueNormQ8Kernel(
         sq = @mulAdd(f32, v_bf, v_bf, sq);
     }
 
-    const ws = prim.warpSum(sq);
-    if (lane == 0) smem_ep_red[warp] = ws;
-    prim.barSync();
-
-    if (warp == 0) {
-        const vv: f32 = if (lane < 8) smem_ep_red[lane] else 0.0;
-        const tot = prim.warpSum(vv);
-        if (lane == 0) smem_ep_red[0] = prim.fastRsqrt(tot * (1.0 / 768.0) + eps);
-    }
-    prim.barSync();
-
-    const rstd = smem_ep_red[0];
-    // 24 blocks of 32 elems across 8 warps = 3 blocks/warp
-    var blk: u32 = warp;
-    while (blk < 24) : (blk += 8) {
-        const elem = blk * 32 + lane;
-        const val = prim.bf16ToF32(prim.f32ToBf16(smem_ep_buf[elem] * rstd)) * norm_w[elem];
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) out_sc[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            out_q8[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-        }
-    }
+    ops.norm.rmsNormSmemBf16Q8Packed(
+        768,
+        false,
+        sq,
+        &smem_ep_buf,
+        &smem_ep_red,
+        norm_w,
+        null,
+        out_q8,
+        out_sc,
+        eps,
+        tid,
+    );
 }
 
 // ---- 9. Two-Stage GPU Logits Argmax (262,144 vocab) -------------------------
@@ -666,8 +592,6 @@ export fn wideReadNormQ8BatchKernel(
 ) callconv(.kernel) void {
     const tok = @workGroupId(0);
     const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
     const st = streams + @as(usize, tok) * 3 * 3072;
 
     const r0 = sigmoidF32(read_logit[0]);
@@ -683,39 +607,19 @@ export fn wideReadNormQ8BatchKernel(
         sq_sum = @mulAdd(f32, m_bf, m_bf, sq_sum);
     }
 
-    const w_sq = prim.warpSum(sq_sum);
-    if (lane == 0) smem_wr_reduce[warp] = w_sq;
-    prim.barSync();
-
-    if (warp == 0) {
-        const v: f32 = if (lane < 8) smem_wr_reduce[lane] else 0.0;
-        const tot = prim.warpSum(v);
-        if (lane == 0) smem_wr_reduce[0] = prim.fastRsqrt(tot * (1.0 / 3072.0) + eps);
-    }
-    prim.barSync();
-
-    const rstd = smem_wr_reduce[0];
-    const of = out_f32 + @as(usize, tok) * 3072;
-    const oq = out_q8 + @as(usize, tok) * 768;
-    const os = out_sc + @as(usize, tok) * 96;
-
-    var blk: u32 = warp;
-    while (blk < 96) : (blk += 8) {
-        const elem = blk * 32 + lane;
-        const val = prim.bf16ToF32(prim.f32ToBf16(smem_wr_buf[elem] * rstd)) * norm_w[elem];
-        of[elem] = val;
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) os[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            oq[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-        }
-    }
+    ops.norm.rmsNormSmemBf16Q8Packed(
+        3072,
+        true,
+        sq_sum,
+        &smem_wr_buf,
+        &smem_wr_reduce,
+        norm_w,
+        out_f32 + @as(usize, tok) * 3072,
+        out_q8 + @as(usize, tok) * 768,
+        out_sc + @as(usize, tok) * 96,
+        eps,
+        tid,
+    );
 }
 
 /// Batched 3-stream Wide Residual write. Grid: `(12, W, 1)`, Block: `(256, 1, 1)`.
@@ -1018,18 +922,7 @@ export fn gdpONormQ8Kernel(
     const val = prim.bf16ToF32(prim.f32ToBf16(g_val * rstd)) * o_norm_w[@as(usize, h) * 64 + tid];
 
     const blk = @as(usize, tok) * 48 + @as(usize, h) * 2 + warp;
-    const amax = prim.warpMax(@abs(val));
-    const sc = amax * (1.0 / 127.0);
-    const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-    if (lane == 0) out_sc[blk] = sc;
-
-    const q = quantF32ToI8(val, inv);
-    const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-    const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-    const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-    if ((lane & 3) == 0) {
-        out_q8[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-    }
+    ops.elem.warpQuantQ8Packed(val, out_q8, out_sc, blk, lane);
 }
 
 /// Dedicated branchless `W = 4` `Q8_0` GEMV (`LDG.E.128` + `dp4a`, zero `n_tok` branches in inner loop!).
@@ -1704,8 +1597,6 @@ export fn routedEpilogueBatchKernel(
 ) callconv(.kernel) void {
     const tok = @workGroupId(0);
     const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
     const bit: u32 = @as(u32, 1) << @intCast(tok);
     const hg = (has_gpu_mask & bit) != 0;
     const hc = (has_cpu_mask & bit) != 0;
@@ -1723,36 +1614,19 @@ export fn routedEpilogueBatchKernel(
         sq = @mulAdd(f32, v_bf, v_bf, sq);
     }
 
-    const ws = prim.warpSum(sq);
-    if (lane == 0) smem_ep_red[warp] = ws;
-    prim.barSync();
-
-    if (warp == 0) {
-        const vv: f32 = if (lane < 8) smem_ep_red[lane] else 0.0;
-        const tot = prim.warpSum(vv);
-        if (lane == 0) smem_ep_red[0] = prim.fastRsqrt(tot * (1.0 / 768.0) + eps);
-    }
-    prim.barSync();
-
-    const rstd = smem_ep_red[0];
-    const oq = out_q8 + @as(usize, tok) * 192;
-    const os = out_sc + @as(usize, tok) * 24;
-    var blk: u32 = warp;
-    while (blk < 24) : (blk += 8) {
-        const elem = blk * 32 + lane;
-        const val = prim.bf16ToF32(prim.f32ToBf16(smem_ep_buf[elem] * rstd)) * norm_w[elem];
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) os[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            oq[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-        }
-    }
+    ops.norm.rmsNormSmemBf16Q8Packed(
+        768,
+        false,
+        sq,
+        &smem_ep_buf,
+        &smem_ep_red,
+        norm_w,
+        null,
+        out_q8 + @as(usize, tok) * 192,
+        out_sc + @as(usize, tok) * 24,
+        eps,
+        tid,
+    );
 }
 
 /// Batched Stage 1 exact top-2 argmax over `W` rows of `logits [W, n_vocab]`.
@@ -1825,8 +1699,6 @@ export fn mtpInputPrepKernel(
     const tok = @workGroupId(0);
     const half = @workGroupId(1); // 0 = emb, 1 = h
     const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
 
     const src = (if (half == 0) emb_in else h_in) + @as(usize, tok) * 3072;
     const nw = if (half == 0) norm_e else norm_h;
@@ -1838,35 +1710,20 @@ export fn mtpInputPrepKernel(
         smem_wr_buf[i] = v;
         sq = @mulAdd(f32, v, v, sq);
     }
-    const ws = prim.warpSum(sq);
-    if (lane == 0) smem_wr_reduce[warp] = ws;
-    prim.barSync();
-    if (warp == 0) {
-        const v: f32 = if (lane < 8) smem_wr_reduce[lane] else 0.0;
-        const tot = prim.warpSum(v);
-        if (lane == 0) smem_wr_reduce[0] = prim.fastRsqrt(tot * (1.0 / 3072.0) + eps);
-    }
-    prim.barSync();
 
-    const rstd = smem_wr_reduce[0];
-    const oq = out_q8 + @as(usize, tok) * 1536 + @as(usize, half) * 768;
-    const os = out_sc + @as(usize, tok) * 192 + @as(usize, half) * 96;
-    var blk: u32 = warp;
-    while (blk < 96) : (blk += 8) {
-        const elem = blk * 32 + lane;
-        const val = prim.bf16ToF32(prim.f32ToBf16(smem_wr_buf[elem] * rstd)) * nw[elem];
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) os[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            oq[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-        }
-    }
+    ops.norm.rmsNormSmemBf16Q8Packed(
+        3072,
+        false,
+        sq,
+        &smem_wr_buf,
+        &smem_wr_reduce,
+        nw,
+        null,
+        out_q8 + @as(usize, tok) * 1536 + @as(usize, half) * 768,
+        out_sc + @as(usize, tok) * 192 + @as(usize, half) * 96,
+        eps,
+        tid,
+    );
 }
 
 /// Single-stream fused residual add (`res += add1 (+ add2)`) + RMSNorm(3072) + FP32 + Q8_0.
@@ -1885,8 +1742,6 @@ export fn rmsNormQ8BatchKernel(
 ) callconv(.kernel) void {
     const tok = @workGroupId(0);
     const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
     const r_ptr = res + @as(usize, tok) * 3072;
     const a1_ptr = add1 + @as(usize, tok) * 3072;
     const a2_ptr = add2 + @as(usize, tok) * 3072;
@@ -1907,37 +1762,20 @@ export fn rmsNormQ8BatchKernel(
         smem_wr_buf[i] = v;
         sq = @mulAdd(f32, v, v, sq);
     }
-    const ws = prim.warpSum(sq);
-    if (lane == 0) smem_wr_reduce[warp] = ws;
-    prim.barSync();
-    if (warp == 0) {
-        const v: f32 = if (lane < 8) smem_wr_reduce[lane] else 0.0;
-        const tot = prim.warpSum(v);
-        if (lane == 0) smem_wr_reduce[0] = prim.fastRsqrt(tot * (1.0 / 3072.0) + eps);
-    }
-    prim.barSync();
 
-    const rstd = smem_wr_reduce[0];
-    const of = out_f32 + @as(usize, tok) * 3072;
-    const oq = out_q8 + @as(usize, tok) * 768;
-    const os = out_sc + @as(usize, tok) * 96;
-    var blk: u32 = warp;
-    while (blk < 96) : (blk += 8) {
-        const elem = blk * 32 + lane;
-        const val = prim.bf16ToF32(prim.f32ToBf16(smem_wr_buf[elem] * rstd)) * norm_w[elem];
-        of[elem] = val;
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) os[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            oq[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-        }
-    }
+    ops.norm.rmsNormSmemBf16Q8Packed(
+        3072,
+        true,
+        sq,
+        &smem_wr_buf,
+        &smem_wr_reduce,
+        norm_w,
+        out_f32 + @as(usize, tok) * 3072,
+        out_q8 + @as(usize, tok) * 768,
+        out_sc + @as(usize, tok) * 96,
+        eps,
+        tid,
+    );
 }
 
 // ---- 11. DSA Lightning Indexer & Compact Q8_0 KV Kernels (#121 Scope #2) ----
@@ -1976,16 +1814,7 @@ export fn dsaLayerNormQ8BatchKernel(
         smem_wr_buf[i] = v;
         sum += v;
     }
-    const w_sum = prim.warpSum(sum);
-    if (lane == 0) smem_wr_reduce[warp] = w_sum;
-    prim.barSync();
-    if (warp == 0) {
-        const v: f32 = if (lane < 8) smem_wr_reduce[lane] else 0.0;
-        const tot = prim.warpSum(v);
-        if (lane == 0) smem_wr_reduce[0] = tot * (1.0 / 3072.0);
-    }
-    prim.barSync();
-    const mean = smem_wr_reduce[0];
+    const mean = ops.norm.blockSum256(sum, &smem_wr_reduce, tid) * (1.0 / 3072.0);
 
     // Pass 2: variance
     var var_sum: f32 = 0.0;
@@ -1994,16 +1823,7 @@ export fn dsaLayerNormQ8BatchKernel(
         const d = smem_wr_buf[i] - mean;
         var_sum = @mulAdd(f32, d, d, var_sum);
     }
-    const w_var = prim.warpSum(var_sum);
-    if (lane == 0) smem_wr_reduce[warp] = w_var;
-    prim.barSync();
-    if (warp == 0) {
-        const v: f32 = if (lane < 8) smem_wr_reduce[lane] else 0.0;
-        const tot = prim.warpSum(v);
-        if (lane == 0) smem_wr_reduce[0] = prim.fastRsqrt(tot * (1.0 / 3072.0) + eps);
-    }
-    prim.barSync();
-    const rstd = smem_wr_reduce[0];
+    const rstd = prim.fastRsqrt(ops.norm.blockSum256(var_sum, &smem_wr_reduce, tid) * (1.0 / 3072.0) + eps);
 
     // Pass 3: affine + BF16 rounding + warp Q8_0 quantization
     const oq = out_q8 + @as(usize, tok) * 768;
@@ -2013,17 +1833,7 @@ export fn dsaLayerNormQ8BatchKernel(
         const elem = blk * 32 + lane;
         const raw = @mulAdd(f32, (smem_wr_buf[elem] - mean) * rstd, ln_w[elem], ln_b[elem]);
         const val = prim.bf16ToF32(prim.f32ToBf16(raw));
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) os[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            oq[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-        }
+        ops.elem.warpQuantQ8Packed(val, oq, os, blk, lane);
     }
 }
 
@@ -2074,13 +1884,13 @@ export fn dsaPrepQKWriteCacheBatchKernel(
     const k_sc = k_amax * (1.0 / 127.0);
     const k_inv = if (k_sc > 0.0) 1.0 / k_sc else 0.0;
 
-    const kq = quantF32ToI8(k_normed, k_inv);
+    const kq = ops.elem.quantI8(k_normed, k_inv);
     const kq1: i8 = @truncate(prim.shflBflyI32(@as(i32, kq), 1));
     const kq2: i8 = @truncate(prim.shflBflyI32(@as(i32, kq), 2));
     const kq3: i8 = @truncate(prim.shflBflyI32(@as(i32, kq2), 1));
     const dst_pos = @as(usize, pos0 + tok);
     if ((lane & 3) == 0) {
-        k_cache_q8[dst_pos * 32 + (tid >> 2)] = pack4i8(kq, kq1, kq2, kq3);
+        k_cache_q8[dst_pos * 32 + (tid >> 2)] = ops.elem.pack4i8(kq, kq1, kq2, kq3);
     }
     if (tid == 0) {
         k_cache_sc[dst_pos] = k_sc;
@@ -2096,11 +1906,11 @@ export fn dsaPrepQKWriteCacheBatchKernel(
     const q_amax = prim.warpMax(@max(@max(@abs(q0), @abs(q1)), @max(@abs(q2), @abs(q3))));
     const q_sc = q_amax * (1.0 / 127.0);
     const q_inv = if (q_sc > 0.0) 1.0 / q_sc else 0.0;
-    q_q8_out[(@as(usize, tok) * 4 + @as(usize, warp)) * 32 + lane] = pack4i8(
-        quantF32ToI8(q0, q_inv),
-        quantF32ToI8(q1, q_inv),
-        quantF32ToI8(q2, q_inv),
-        quantF32ToI8(q3, q_inv),
+    q_q8_out[(@as(usize, tok) * 4 + @as(usize, warp)) * 32 + lane] = ops.elem.pack4i8(
+        ops.elem.quantI8(q0, q_inv),
+        ops.elem.quantI8(q1, q_inv),
+        ops.elem.quantI8(q2, q_inv),
+        ops.elem.quantI8(q3, q_inv),
     );
     if (lane == 0) {
         const w_raw = prim.bf16ToF32(prim.f32ToBf16(kw_row[128 + warp]));
@@ -2850,8 +2660,6 @@ export fn routedEpiloguePrefillKernel(
 ) callconv(.kernel) void {
     const tok = @workGroupId(0);
     const tid = @workItemId(0);
-    const lane = tid & 31;
-    const warp = tid >> 5;
     const hbase = hot_out + @as(usize, tok) * 10 * 768;
     const wbase = top_weights + @as(usize, tok) * 10;
     const ca = cpu_acc + @as(usize, tok) * 768;
@@ -2879,36 +2687,19 @@ export fn routedEpiloguePrefillKernel(
         sq = @mulAdd(f32, v_bf, v_bf, sq);
     }
 
-    const ws = prim.warpSum(sq);
-    if (lane == 0) smem_ep_red[warp] = ws;
-    prim.barSync();
-
-    if (warp == 0) {
-        const vv: f32 = if (lane < 8) smem_ep_red[lane] else 0.0;
-        const tot = prim.warpSum(vv);
-        if (lane == 0) smem_ep_red[0] = prim.fastRsqrt(tot * (1.0 / 768.0) + eps);
-    }
-    prim.barSync();
-
-    const rstd = smem_ep_red[0];
-    const oq = out_q8 + @as(usize, tok) * 192;
-    const os = out_sc + @as(usize, tok) * 24;
-    var blk: u32 = warp;
-    while (blk < 24) : (blk += 8) {
-        const elem = blk * 32 + lane;
-        const val = prim.bf16ToF32(prim.f32ToBf16(smem_ep_buf[elem] * rstd)) * norm_w[elem];
-        const amax = prim.warpMax(@abs(val));
-        const sc = amax * (1.0 / 127.0);
-        const inv = if (sc > 0.0) 1.0 / sc else 0.0;
-        if (lane == 0) os[blk] = sc;
-        const q = quantF32ToI8(val, inv);
-        const q1: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 1));
-        const q2: i8 = @truncate(prim.shflBflyI32(@as(i32, q), 2));
-        const q3: i8 = @truncate(prim.shflBflyI32(@as(i32, q2), 1));
-        if ((lane & 3) == 0) {
-            oq[blk * 8 + (lane >> 2)] = pack4i8(q, q1, q2, q3);
-        }
-    }
+    ops.norm.rmsNormSmemBf16Q8Packed(
+        768,
+        false,
+        sq,
+        &smem_ep_buf,
+        &smem_ep_red,
+        norm_w,
+        null,
+        out_q8 + @as(usize, tok) * 192,
+        out_sc + @as(usize, tok) * 24,
+        eps,
+        tid,
+    );
 }
 
 var smem_mqa_k: [8 * 256]f32 addrspace(.shared) = undefined;

@@ -8,7 +8,6 @@
 //! All kernels target `0` SASS register spills and support packed variable-length
 //! batches (`seq_offsets`, `tok_to_seq`, `pos_ids`) with zero padding waste.
 
-const std = @import("std");
 const builtin = @import("builtin");
 const prim = @import("prim");
 const ops = @import("ops");
@@ -19,22 +18,8 @@ comptime {
     }
 }
 
-inline fn barSync() void {
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-}
-
-inline fn warpSum(val: f32) f32 {
-    return prim.warpSum(val);
-}
-
-inline fn warpMax(val: f32) f32 {
-    return prim.warpMax(val);
-}
-
-inline fn quantI8(val: f32, inv_scale: f32) i8 {
-    const clamped = std.math.clamp(@round(val * inv_scale), -127.0, 127.0);
-    return @intFromFloat(clamped);
-}
+const barSync = prim.barSync;
+const warpSum = prim.warpSum;
 
 // ============================================================================
 // 1. Fused RMSNorm + block-32 dynamic Q8_0 activation quantization
@@ -51,45 +36,18 @@ export fn ragRmsNormQ8(
     d: u32,
     eps: f32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const row: u32 = @workGroupId(0);
-    const tid: u32 = @workItemId(0);
-    const warp: u32 = tid >> 5;
-    const lane: u32 = tid & 31;
-
-    const src = x + @as(usize, row) * d;
-
-    var sq_sum: f32 = 0.0;
-    var i: u32 = tid;
-    while (i < d) : (i += 256) {
-        const v = src[i];
-        sq_sum = @mulAdd(f32, v, v, sq_sum);
-    }
-    sq_sum = warpSum(sq_sum);
-    if (lane == 0) rms_smem[warp] = sq_sum;
-    barSync();
-    var tot: f32 = if (tid < 8) rms_smem[tid] else 0.0;
-    if (warp == 0) {
-        tot = warpSum(tot);
-        if (lane == 0) rms_smem[0] = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(d)) + eps);
-    }
-    barSync();
-    const rstd: f32 = rms_smem[0];
-
-    const n_blocks: u32 = d >> 5;
-    const dst_q = out_q8 + @as(usize, row) * d;
-    const dst_s = out_sc + @as(usize, row) * n_blocks;
-
-    var b: u32 = warp;
-    while (b < n_blocks) : (b += 8) {
-        const idx: u32 = b * 32 + lane;
-        const y = src[idx] * rstd * weight[idx];
-        const amax = warpMax(@abs(y));
-        const scale: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
-        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-        if (lane == 0) dst_s[b] = scale;
-        dst_q[idx] = @bitCast(quantI8(y, inv));
-    }
+    ops.norm.rmsNormBatch(
+        .{ .write_f32 = false, .write_q8 = true },
+        &rms_smem,
+        x,
+        weight,
+        null,
+        out_q8,
+        out_sc,
+        d,
+        eps,
+        1,
+    );
 }
 
 // ============================================================================
@@ -103,20 +61,7 @@ export fn ragQuantQ8(
     out_sc: [*]f32,
     n_blocks: u32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const tid: u32 = @workItemId(0);
-    const warp: u32 = tid >> 5;
-    const lane: u32 = tid & 31;
-    const blk: u32 = @workGroupId(0) * 8 + warp;
-    if (blk >= n_blocks) return;
-
-    const idx: usize = @as(usize, blk) * 32 + lane;
-    const y = x[idx];
-    const amax = warpMax(@abs(y));
-    const scale: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
-    const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-    if (lane == 0) out_sc[blk] = scale;
-    out_q8[idx] = @bitCast(quantI8(y, inv));
+    ops.elem.quantQ8Batch(x, out_q8, out_sc, n_blocks);
 }
 
 // ============================================================================
@@ -214,44 +159,19 @@ export fn ragQkNormRopePacked(
     num_heads_kv: u32,
     eps: f32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const tok: u32 = @workGroupId(0);
-    const h_all: u32 = @workGroupId(1);
-    const d: u32 = @workItemId(0); // 0..127
-    const warp: u32 = d >> 5;
-    const lane: u32 = d & 31;
-
-    const is_q = h_all < num_heads_q;
-    const h: u32 = if (is_q) h_all else (h_all - num_heads_q);
-    const n_heads: u32 = if (is_q) num_heads_q else num_heads_kv;
-    const base = (if (is_q) q else k) + (@as(usize, tok) * n_heads + h) * 128;
-    const nw = if (is_q) q_norm else k_norm;
-
-    const v = base[d];
-    const sq = warpSum(v * v);
-    if (lane == 0) qk_red[warp] = sq;
-    barSync();
-    var tot: f32 = if (d < 4) qk_red[d] else 0.0;
-    if (warp == 0) {
-        tot = warpSum(tot);
-        if (lane == 0) qk_red[0] = 1.0 / @sqrt(tot * (1.0 / 128.0) + eps);
-    }
-    barSync();
-    const rstd = qk_red[0];
-
-    qk_smem[d] = v * rstd * nw[d];
-    barSync();
-
-    if (d < 64) {
-        const pos_f: f32 = @floatFromInt(pos_ids[tok]);
-        const angle: f32 = pos_f * inv_freq[d];
-        const c = prim.fastCos(angle);
-        const s = prim.fastSin(angle);
-        const x0 = qk_smem[d];
-        const x1 = qk_smem[d + 64];
-        base[d] = x0 * c - x1 * s;
-        base[d + 64] = x1 * c + x0 * s;
-    }
+    ops.norm.qkNormRopeSplitHalf128(
+        &qk_smem,
+        &qk_red,
+        q,
+        k,
+        q_norm,
+        k_norm,
+        pos_ids,
+        inv_freq,
+        num_heads_q,
+        num_heads_kv,
+        eps,
+    );
 }
 
 // ============================================================================
@@ -330,29 +250,7 @@ export fn ragSwigluQuantQ8(
     out_sc: [*]f32,
     inter_dim: u32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const row: u32 = @workGroupId(0);
-    const tid: u32 = @workItemId(0);
-    const warp: u32 = tid >> 5;
-    const lane: u32 = tid & 31;
-
-    const n_blocks: u32 = inter_dim >> 5;
-    const g_row = gate + @as(usize, row) * inter_dim;
-    const u_row = up + @as(usize, row) * inter_dim;
-    const dst_q = out_q8 + @as(usize, row) * inter_dim;
-    const dst_s = out_sc + @as(usize, row) * n_blocks;
-
-    var b: u32 = warp;
-    while (b < n_blocks) : (b += 8) {
-        const idx: u32 = b * 32 + lane;
-        const g = g_row[idx];
-        const y = g * prim.sigmoid(g) * u_row[idx];
-        const amax = warpMax(@abs(y));
-        const scale: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
-        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-        if (lane == 0) dst_s[b] = scale;
-        dst_q[idx] = @bitCast(quantI8(y, inv));
-    }
+    ops.elem.swigluQuantQ8Batch(gate, up, out_q8, out_sc, inter_dim);
 }
 
 // ============================================================================
@@ -365,10 +263,7 @@ export fn ragAddResidual(
     src: [*]const f32,
     n_elems: u32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
-    if (idx >= n_elems) return;
-    dst[idx] += src[idx];
+    ops.elem.addResidualBatch(dst, src, n_elems);
 }
 
 // ============================================================================
@@ -390,8 +285,6 @@ export fn ragFinalNormPool(
     @setFloatMode(.optimized);
     const b: u32 = @workGroupId(0);
     const tid: u32 = @workItemId(0);
-    const warp: u32 = tid >> 5;
-    const lane: u32 = tid & 31;
 
     const tok: u32 = last_tok_idx[b];
     const src = x + @as(usize, tok) * d;
@@ -404,16 +297,8 @@ export fn ragFinalNormPool(
         const v = src[i];
         sq_sum = @mulAdd(f32, v, v, sq_sum);
     }
-    sq_sum = warpSum(sq_sum);
-    if (lane == 0) pool_smem[warp] = sq_sum;
-    barSync();
-    var tot: f32 = if (tid < 8) pool_smem[tid] else 0.0;
-    if (warp == 0) {
-        tot = warpSum(tot);
-        if (lane == 0) pool_smem[0] = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(d)) + eps);
-    }
-    barSync();
-    const rstd: f32 = pool_smem[0];
+    const tot = ops.norm.blockSum256(sq_sum, &pool_smem, tid);
+    const rstd: f32 = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(d)) + eps);
 
     // Pass 2: apply norm weight (+ accumulate L2 norm if requested)
     var l2_sq: f32 = 0.0;
@@ -425,19 +310,9 @@ export fn ragFinalNormPool(
     }
 
     if (normalize_l2 != 0) {
-        l2_sq = warpSum(l2_sq);
-        if (lane == 0) pool_smem[warp] = l2_sq;
-        barSync();
-        var l2_tot: f32 = if (tid < 8) pool_smem[tid] else 0.0;
-        if (warp == 0) {
-            l2_tot = warpSum(l2_tot);
-            if (lane == 0) {
-                const nrm = @sqrt(l2_tot);
-                pool_smem[0] = if (nrm > 1.0e-12) 1.0 / nrm else 0.0;
-            }
-        }
-        barSync();
-        const inv_l2: f32 = pool_smem[0];
+        const l2_tot = ops.norm.blockSum256(l2_sq, &pool_smem, tid);
+        const nrm = @sqrt(l2_tot);
+        const inv_l2: f32 = if (nrm > 1.0e-12) 1.0 / nrm else 0.0;
         i = tid;
         while (i < d) : (i += 256) {
             dst[i] *= inv_l2;

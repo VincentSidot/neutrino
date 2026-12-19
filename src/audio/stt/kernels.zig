@@ -240,7 +240,7 @@ export fn sttQkNormRope(
     if (apply_rope == 0) return;
 
     // Ensure all lanes finish writing normalized values before cross-half RoPE reads.
-    asm volatile ("bar.warp.sync 0xffffffff;" ::: .{ .memory = true });
+    prim.barWarpSync();
 
     // 2. Half-split 1D RoPE (NeoX / Cohere style: pairs `(d, d + head_dim/2)`).
     const half: u32 = head_dim >> 1;

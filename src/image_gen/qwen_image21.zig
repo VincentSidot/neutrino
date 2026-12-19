@@ -24,6 +24,9 @@ const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const SafetensorsFile = weights.safetensors.SafetensorsFile;
 const KernelFns = root.KernelFns;
+const LinearI8Offsets = root.LinearI8Offsets;
+const alignUp = root.alignUp;
+const bf16Round = root.bf16Round;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
 pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
@@ -69,11 +72,6 @@ pub const SampleConfig = struct {
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
     /// Takes precedence over `taylorseer` when both are enabled.
     dicache: dicache.Config = .disabled,
-};
-
-const LinearI8Offsets = struct {
-    w_q: u64,
-    w_s: u64,
 };
 
 const BlockOffsets = struct {
@@ -913,11 +911,7 @@ const WorkScratch = struct {
 };
 
 fn launchBf16Gemm(fns: *const KernelFns, x: DevicePtr, w: DevicePtr, out: DevicePtr, n: u32, m: u32, k: u32, act: u32, stream: ?cuda.Stream) cuda.Error!void {
-    try cuda.launch(fns.dit_bf16_gemm, .{
-        .grid = .{ .x = (m + 63) / 64, .y = (n + 63) / 64 },
-        .block = .{ .x = 128 },
-        .stream = stream,
-    }, .{ x, w, out, n, m, k, act });
+    try fns.launchBf16Gemm(x, w, out, n, m, k, act, stream);
 }
 
 fn launchCastBf16(fns: *const KernelFns, f32_ptr: DevicePtr, bf16_ptr: DevicePtr, n_elems: u32, to_bf16: bool, stream: ?cuda.Stream) cuda.Error!void {
@@ -1084,79 +1078,45 @@ fn fillSinusoid(out: *[256]f32, t: f32) void {
     }
 }
 
-fn bf16Round(x: f32) f32 {
-    const bits: u32 = @bitCast(x);
-    const lsb: u32 = (bits >> 16) & 1;
-    const rounded: u32 = (bits +% (0x7fff + lsb)) & 0xffff_0000;
-    return @bitCast(rounded);
-}
-
 // ============================================================================
 // Weight Layout & Direct Safetensors -> VRAM Uploader (0 MiB pinned RAM at rest)
 // ============================================================================
 
-const LayoutBuilder = struct {
-    sf: *const SafetensorsFile,
-    gpa: Allocator,
-    ops: std.ArrayList(cuda.transfer.FileSpan) = .empty,
-    cur: u64 = 0,
-
-    fn deinit(self: *LayoutBuilder) void {
-        self.ops.deinit(self.gpa);
-    }
-
-    fn addRaw(self: *LayoutBuilder, name: []const u8, expected_dtype: weights.safetensors.DType, expected_bytes: u64) Error!u64 {
-        const info = try self.sf.get(name);
-        if (info.dtype != expected_dtype or info.byte_len != expected_bytes) return error.InvalidDitShape;
-        const off = alignUp(self.cur, 256);
-        self.cur = alignUp(off + info.byte_len, 256);
-        try self.ops.append(self.gpa, .{
-            .file_off = self.sf.data_offset + info.offset,
-            .dev_off = off,
-            .n_bytes = info.byte_len,
-        });
-        return off;
-    }
-
-    fn addLinearI8(self: *LayoutBuilder, prefix: []const u8, m_cols: u64, k_dim: u64) Error!LinearI8Offsets {
-        var b0: [128]u8 = undefined;
-        var b1: [128]u8 = undefined;
-        const w_name = std.mem.print(&b0, "{s}.weight", .{prefix}) catch return error.InvalidDitShape;
-        const s_name = std.mem.print(&b1, "{s}.weight_scale", .{prefix}) catch return error.InvalidDitShape;
-        const w_q = try self.addRaw(w_name, .i8, m_cols * k_dim);
-        const w_s = try self.addRaw(s_name, .f32, m_cols * @sizeOf(f32));
-        return .{ .w_q = w_q, .w_s = w_s };
-    }
-};
+fn mapSpanErr(err: root.SpanLayoutError) Error {
+    return switch (err) {
+        error.ShapeMismatch, error.NameTooLong => error.InvalidDitShape,
+        else => |e| e,
+    };
+}
 
 fn buildWeightLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!WeightLayout {
-    var b: LayoutBuilder = .{ .sf = sf, .gpa = gpa };
+    var b: root.SpanLayoutBuilder = .{ .sf = sf, .gpa = gpa };
     errdefer b.deinit();
 
-    const img_in = try b.addRaw("img_in.weight", .bf16, inner_dim * latent_channels * 2);
-    const txt_norm = try b.addRaw("txt_in.text_norm.weight", .bf16, inner_dim * 2);
-    const txt_in_layer = try b.addRaw("txt_in.in_layer.weight", .bf16, inner_dim * inner_dim * 2);
-    const txt_out_layer = try b.addRaw("txt_in.out_layer.weight", .bf16, inner_dim * inner_dim * 2);
-    const time_l1 = try b.addRaw("time_text_embed.timestep_embedder.linear_1.weight", .bf16, inner_dim * 256 * 2);
-    const time_l2 = try b.addRaw("time_text_embed.timestep_embedder.linear_2.weight", .bf16, inner_dim * inner_dim * 2);
-    const modulation = try b.addRaw("modulation.1.weight", .bf16, 4 * inner_dim * inner_dim * 2);
-    const norm_out_linear = try b.addRaw("norm_out.linear.weight", .bf16, inner_dim * inner_dim * 2);
-    const proj_out = try b.addRaw("proj_out.weight", .bf16, latent_channels * inner_dim * 2);
+    const img_in = b.addRaw("img_in.weight", .bf16, inner_dim * latent_channels * 2) catch |err| return mapSpanErr(err);
+    const txt_norm = b.addRaw("txt_in.text_norm.weight", .bf16, inner_dim * 2) catch |err| return mapSpanErr(err);
+    const txt_in_layer = b.addRaw("txt_in.in_layer.weight", .bf16, inner_dim * inner_dim * 2) catch |err| return mapSpanErr(err);
+    const txt_out_layer = b.addRaw("txt_in.out_layer.weight", .bf16, inner_dim * inner_dim * 2) catch |err| return mapSpanErr(err);
+    const time_l1 = b.addRaw("time_text_embed.timestep_embedder.linear_1.weight", .bf16, inner_dim * 256 * 2) catch |err| return mapSpanErr(err);
+    const time_l2 = b.addRaw("time_text_embed.timestep_embedder.linear_2.weight", .bf16, inner_dim * inner_dim * 2) catch |err| return mapSpanErr(err);
+    const modulation = b.addRaw("modulation.1.weight", .bf16, 4 * inner_dim * inner_dim * 2) catch |err| return mapSpanErr(err);
+    const norm_out_linear = b.addRaw("norm_out.linear.weight", .bf16, inner_dim * inner_dim * 2) catch |err| return mapSpanErr(err);
+    const proj_out = b.addRaw("proj_out.weight", .bf16, latent_channels * inner_dim * 2) catch |err| return mapSpanErr(err);
 
     var blocks: [num_layers]BlockOffsets = undefined;
     var pbuf: [128]u8 = undefined;
     for (0..num_layers) |li| {
         const nq_n = std.mem.print(&pbuf, "transformer_blocks.{d}.attn.norm_q.weight", .{li}) catch return error.InvalidDitShape;
-        const norm_q = try b.addRaw(nq_n, .bf16, head_dim * 2);
+        const norm_q = b.addRaw(nq_n, .bf16, head_dim * 2) catch |err| return mapSpanErr(err);
         const nk_n = std.mem.print(&pbuf, "transformer_blocks.{d}.attn.norm_k.weight", .{li}) catch return error.InvalidDitShape;
-        const norm_k = try b.addRaw(nk_n, .bf16, head_dim * 2);
+        const norm_k = b.addRaw(nk_n, .bf16, head_dim * 2) catch |err| return mapSpanErr(err);
 
-        const to_q = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_q", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
-        const to_k = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_k", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
-        const to_v = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_v", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
-        const to_out = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_out.0", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim);
-        const gate_up = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.img_mlp.gate_up", .{li}) catch return error.InvalidDitShape, 2 * mlp_hidden, inner_dim);
-        const mlp_out = try b.addLinearI8(std.mem.print(&pbuf, "transformer_blocks.{d}.img_mlp.out", .{li}) catch return error.InvalidDitShape, inner_dim, mlp_hidden);
+        const to_q = b.addLinearI8Checked(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_q", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim) catch |err| return mapSpanErr(err);
+        const to_k = b.addLinearI8Checked(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_k", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim) catch |err| return mapSpanErr(err);
+        const to_v = b.addLinearI8Checked(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_v", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim) catch |err| return mapSpanErr(err);
+        const to_out = b.addLinearI8Checked(std.mem.print(&pbuf, "transformer_blocks.{d}.attn.to_out.0", .{li}) catch return error.InvalidDitShape, inner_dim, inner_dim) catch |err| return mapSpanErr(err);
+        const gate_up = b.addLinearI8Checked(std.mem.print(&pbuf, "transformer_blocks.{d}.img_mlp.gate_up", .{li}) catch return error.InvalidDitShape, 2 * mlp_hidden, inner_dim) catch |err| return mapSpanErr(err);
+        const mlp_out = b.addLinearI8Checked(std.mem.print(&pbuf, "transformer_blocks.{d}.img_mlp.out", .{li}) catch return error.InvalidDitShape, inner_dim, mlp_hidden) catch |err| return mapSpanErr(err);
 
         blocks[li] = .{
             .norm_q = norm_q,
@@ -1182,12 +1142,8 @@ fn buildWeightLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!WeightLay
         .proj_out = proj_out,
         .blocks = blocks,
         .total_bytes = b.cur,
-        .ops = try b.ops.toOwnedSlice(gpa),
+        .ops = try b.toOwnedSlice(),
     };
-}
-
-fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
 }
 
 test "FlowMatch sigma schedule endpoints and monotonicity" {

@@ -12,6 +12,7 @@
 const std = @import("std");
 const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
+const weights = @import("weights");
 
 /// Ephemeral `Qwen-Image-2.1` RGB/RGBA 2D VAE (decoder + encoder, `0 MiB` at rest).
 pub const vae = @import("vae.zig");
@@ -50,7 +51,97 @@ pub const Ideogram46Pipeline = pipeline.Ideogram46Pipeline;
 /// See `pipeline.AutoPipeline`.
 pub const AutoPipeline = pipeline.AutoPipeline;
 
+const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
+const SafetensorsFile = weights.safetensors.SafetensorsFile;
+
+/// Device byte offsets of one `int8_convrot` linear layer (`weight` + per-row `weight_scale`).
+pub const LinearI8Offsets = struct {
+    w_q: u64,
+    w_s: u64,
+};
+
+/// Errors returned by `SpanLayoutBuilder`.
+pub const SpanLayoutError = error{
+    ShapeMismatch,
+    NameTooLong,
+    OutOfMemory,
+} || weights.safetensors.Error;
+
+/// Builds a 256-byte-aligned contiguous GPU weight arena layout (`FileSpan` list)
+/// from a `SafetensorsFile` (shared across `Qwen3VlEncoder`, `QwenImage21Dit`, `Ideogram46Dit`).
+pub const SpanLayoutBuilder = struct {
+    sf: *const SafetensorsFile,
+    gpa: Allocator,
+    ops: std.ArrayList(cuda.transfer.FileSpan) = .empty,
+    cur: u64 = 0,
+
+    /// Releases the internal span list if not transferred via `toOwnedSlice`.
+    pub fn deinit(self: *SpanLayoutBuilder) void {
+        self.ops.deinit(self.gpa);
+    }
+
+    /// Appends tensor `name` at the next 256-byte boundary and returns its device offset.
+    pub fn addTensor(self: *SpanLayoutBuilder, name: []const u8) SpanLayoutError!u64 {
+        const info = try self.sf.get(name);
+        const off = alignUp(self.cur, 256);
+        self.cur = alignUp(off + info.byte_len, 256);
+        try self.ops.append(self.gpa, .{
+            .file_off = self.sf.data_offset + info.offset,
+            .dev_off = off,
+            .n_bytes = info.byte_len,
+        });
+        return off;
+    }
+
+    /// Appends tensor `name` after validating `expected_dtype` and `expected_bytes`.
+    pub fn addRaw(
+        self: *SpanLayoutBuilder,
+        name: []const u8,
+        expected_dtype: weights.safetensors.DType,
+        expected_bytes: u64,
+    ) SpanLayoutError!u64 {
+        const info = try self.sf.get(name);
+        if (info.dtype != expected_dtype or info.byte_len != expected_bytes) return error.ShapeMismatch;
+        const off = alignUp(self.cur, 256);
+        self.cur = alignUp(off + info.byte_len, 256);
+        try self.ops.append(self.gpa, .{
+            .file_off = self.sf.data_offset + info.offset,
+            .dev_off = off,
+            .n_bytes = info.byte_len,
+        });
+        return off;
+    }
+
+    /// Appends `{prefix}.weight` and `{prefix}.weight_scale` without shape checks.
+    pub fn addLinearI8(self: *SpanLayoutBuilder, prefix: []const u8) SpanLayoutError!LinearI8Offsets {
+        var b0: [128]u8 = undefined;
+        var b1: [128]u8 = undefined;
+        const wn = std.mem.print(&b0, "{s}.weight", .{prefix}) catch return error.NameTooLong;
+        const sn = std.mem.print(&b1, "{s}.weight_scale", .{prefix}) catch return error.NameTooLong;
+        return .{
+            .w_q = try self.addTensor(wn),
+            .w_s = try self.addTensor(sn),
+        };
+    }
+
+    /// Appends `{prefix}.weight` (`i8`, `m_cols * k_dim`) and `{prefix}.weight_scale` (`f32`, `m_cols * 4`).
+    pub fn addLinearI8Checked(self: *SpanLayoutBuilder, prefix: []const u8, m_cols: u64, k_dim: u64) SpanLayoutError!LinearI8Offsets {
+        var b0: [128]u8 = undefined;
+        var b1: [128]u8 = undefined;
+        const wn = std.mem.print(&b0, "{s}.weight", .{prefix}) catch return error.NameTooLong;
+        const sn = std.mem.print(&b1, "{s}.weight_scale", .{prefix}) catch return error.NameTooLong;
+        return .{
+            .w_q = try self.addRaw(wn, .i8, m_cols * k_dim),
+            .w_s = try self.addRaw(sn, .f32, m_cols * @sizeOf(f32)),
+        };
+    }
+
+    /// Transfers ownership of the accumulated `FileSpan` slice to the caller.
+    pub fn toOwnedSlice(self: *SpanLayoutBuilder) Allocator.Error![]cuda.transfer.FileSpan {
+        return self.ops.toOwnedSlice(self.gpa);
+    }
+};
 
 /// ConvRot orthogonal rotation group size (`256 = 4^4`).
 pub const convrot_group_size: usize = 256;
@@ -237,6 +328,74 @@ pub const KernelFns = struct {
             epilogue,
             stream,
         );
+    }
+
+    /// Launch `convrotGemmInt8Imma` for a `LinearI8Offsets` weight pair with optional ungated residual.
+    pub fn launchLinearI8(
+        self: *const KernelFns,
+        xq: DevicePtr,
+        xs: DevicePtr,
+        w_dev: DevicePtr,
+        lin: LinearI8Offsets,
+        residual: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        m_cols: u32,
+        k_dim: u32,
+        epilogue: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try self.launchConvrotGemmInt8(
+            xq,
+            xs,
+            w_dev + lin.w_q,
+            w_dev + lin.w_s,
+            residual,
+            0,
+            0,
+            out,
+            n_rows,
+            m_cols,
+            k_dim,
+            0,
+            epilogue,
+            stream,
+        );
+    }
+
+    /// Launch dense BF16-weight GEMM (`ditBf16Gemm`) with optional fused activation (`act`: 0=none, 1=SiLU, 2=GELU-tanh).
+    pub fn launchBf16Gemm(
+        self: *const KernelFns,
+        x: DevicePtr,
+        w: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        m_cols: u32,
+        k_dim: u32,
+        act: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.launch(self.dit_bf16_gemm, .{
+            .grid = .{ .x = (m_cols + 63) / 64, .y = (n_rows + 63) / 64 },
+            .block = .{ .x = 128 },
+            .stream = stream,
+        }, .{ x, w, out, n_rows, m_cols, k_dim, act });
+    }
+
+    /// Launch broadcast row-bias addition (`ditAddBiasF32`: `x[r, c] += bias[c]`).
+    pub fn launchAddBiasF32(
+        self: *const KernelFns,
+        x: DevicePtr,
+        bias: DevicePtr,
+        n_rows: u32,
+        dim: u32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.launch(self.dit_add_bias_f32, .{
+            .grid = .{ .x = (n_rows * dim + 255) / 256 },
+            .block = .{ .x = 256 },
+            .stream = stream,
+        }, .{ x, bias, n_rows, dim });
     }
 
     /// CTA tile height (`M`, output pixels) for `vaeConv2dHmma`.
@@ -566,8 +725,62 @@ pub const KernelFns = struct {
     }
 };
 
-fn alignUp(v: u64, a: u64) u64 {
+/// Rounds `v` up to a power-of-two alignment boundary `a`.
+pub fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
+}
+
+/// Rounds an `f32` value to raw IEEE-754 BF16 bits using round-to-nearest-even.
+pub fn f32ToBf16Bits(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const lsb = (bits >> 16) & 1;
+    return @truncate((bits +% (0x7fff + lsb)) >> 16);
+}
+
+/// Rounds an `f32` value to the nearest representable BF16 value (returned as `f32`).
+pub fn bf16Round(x: f32) f32 {
+    return @bitCast(@as(u32, f32ToBf16Bits(x)) << 16);
+}
+
+/// Reads scalar element `idx` from raw Safetensors bytes as BF16 bits.
+/// When `round_rne` is `true`, `F32`/`F16` values use round-to-nearest-even; otherwise they truncate.
+pub fn readScalarBf16(raw: []const u8, dtype: weights.safetensors.DType, idx: usize, comptime round_rne: bool) u16 {
+    return switch (dtype) {
+        .bf16 => std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little),
+        .f32 => if (round_rne)
+            f32ToBf16Bits(@bitCast(std.mem.readInt(u32, raw[idx * 4 ..][0..4], .little)))
+        else
+            @truncate(std.mem.readInt(u32, raw[idx * 4 ..][0..4], .little) >> 16),
+        .f16 => blk: {
+            const f: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little))));
+            break :blk if (round_rne) f32ToBf16Bits(f) else @truncate(@as(u32, @bitCast(f)) >> 16);
+        },
+        .i8, .u8, .i16, .i32, .i64 => 0,
+    };
+}
+
+/// Repacks `[c_out, c_in, n_taps]` Safetensors conv weights into `[c_out, n_taps, alignUp(c_in, 16)]` BF16
+/// for `vaeConv2dHmma` (`HMMA.16816` implicit-GEMM layout).
+pub fn packConvWeightsBf16(
+    raw: []const u8,
+    dtype: weights.safetensors.DType,
+    c_out: usize,
+    c_in: usize,
+    n_taps: usize,
+    out_u16: []u16,
+    comptime round_rne: bool,
+) void {
+    const c_in_pad: usize = @intCast(alignUp(c_in, 16));
+    std.debug.assert(out_u16.len == c_out * n_taps * c_in_pad);
+    @memset(out_u16, 0);
+    for (0..c_out) |oc| {
+        for (0..c_in) |ic| {
+            const src_base = (oc * c_in + ic) * n_taps;
+            for (0..n_taps) |tap| {
+                out_u16[(oc * n_taps + tap) * c_in_pad + ic] = readScalarBf16(raw, dtype, src_base + tap, round_rne);
+            }
+        }
+    }
 }
 
 /// CPU reference implementation of ComfyUI `convrot` (`H_256 = (1/16) * H_4^{otimes 4}`)

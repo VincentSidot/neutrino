@@ -97,23 +97,20 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         try self.main_gpu.enqueue(.phases_graph);
 
         var next_tok: u32 = 0;
-        if (req.opts.sampling.isGreedy() and !req.tool_mask.needsHostLogits(req.thinking.in_thinking)) {
+        const vocab: @import("decode_policy.zig").VocabView = .{ .slice = self.tok.vocab };
+        if (req.opts.sampling.isGreedy() and !req.policy.needsHostLogits(req.thinking.in_thinking)) {
             var top1: [2]u32 = undefined;
             try self.main_gpu.readInts("top1", &top1);
             next_tok = top1[0];
-            if (req.tool_mask.blocksTop1(next_tok, req.thinking.in_thinking)) {
+            if (req.policy.blocksTop1(next_tok, req.thinking.in_thinking)) {
                 try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
-                req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.thinking.in_thinking);
-                const sampled = req.samp.sampleAtWithEntropy(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
+                const sampled = req.policy.sampleLogits(self.logits_batch[0..vocab_size], req.pos, vocab, req.thinking.in_thinking);
                 next_tok = sampled.token;
                 req.recordEntropy(sampled.entropy);
             }
         } else {
             try self.main_gpu.readRows("logits", self.logits_batch[0..vocab_size]);
-            if (req.tool_mask.isEnabled()) {
-                req.tool_mask.applyMask(self.logits_batch[0..vocab_size], self.tok.vocab, req.thinking.in_thinking);
-            }
-            const sampled = req.samp.sampleAtWithEntropy(self.logits_batch[0..vocab_size], req.opts.sampling, req.pos);
+            const sampled = req.policy.sampleLogits(self.logits_batch[0..vocab_size], req.pos, vocab, req.thinking.in_thinking);
             next_tok = sampled.token;
             req.recordEntropy(sampled.entropy);
         }
@@ -251,7 +248,7 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
     var accepted: u32 = 0;
     var emitted: [max_rows]u32 = undefined;
     var emitted_entropy: [max_rows]f32 = @splat(std.math.nan(f32));
-    const mask_on = req.tool_mask.isEnabled();
+    const vocab: @import("decode_policy.zig").VocabView = .{ .slice = self.tok.vocab };
     var sim_thinking = req.thinking.in_thinking;
     if (req.opts.sampling.isGreedy()) {
         var verify_top1: [2 * max_rows]u32 = undefined;
@@ -260,26 +257,17 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         var i: u32 = 0;
         while (i < actual_k) : (i += 1) {
             var top = verify_top1[2 * i];
-            if (mask_on and req.tool_mask.blocksTop1(top, sim_thinking)) {
+            if (req.policy.blocksTop1(top, sim_thinking)) {
                 if (!have_host_logits) {
                     try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
                     have_host_logits = true;
                 }
                 const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
-                req.tool_mask.applyMask(row_logits, self.tok.vocab, sim_thinking);
-                top = req.samp.sampleAt(row_logits, req.opts.sampling, req.pos + i);
+                top = req.policy.sampleLogits(row_logits, req.pos + i, vocab, sim_thinking).token;
             }
             emitted[i] = top;
-            var next_thinking = sim_thinking;
-            if (self.tok.think_start_id) |ts| {
-                if (top == ts) next_thinking = true;
-            }
-            if (self.tok.think_end_id) |te| {
-                if (top == te) next_thinking = false;
-            }
-            const must_mask_next = mask_on and
-                (req.tool_mask.triggersHeaderOnToken(top, sim_thinking) or
-                    (sim_thinking and !next_thinking and ((req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0) or req.json_mask.isEnabled())));
+            const next_thinking = advanceThinking(sim_thinking, top, self.tok.think_start_id, self.tok.think_end_id);
+            const must_mask_next = req.policy.triggersMtpBoundary(top, sim_thinking, next_thinking);
             sim_thinking = next_thinking;
             if (must_mask_next) break;
             if (top == pass_tokens[i + 1]) {
@@ -290,13 +278,12 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         }
         if (accepted == actual_k) {
             var bonus = verify_top1[2 * actual_k];
-            if (mask_on and req.tool_mask.blocksTop1(bonus, sim_thinking)) {
+            if (req.policy.blocksTop1(bonus, sim_thinking)) {
                 if (!have_host_logits) {
                     try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
                 }
                 const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
-                req.tool_mask.applyMask(bonus_logits, self.tok.vocab, sim_thinking);
-                bonus = req.samp.sampleAt(bonus_logits, req.opts.sampling, req.pos + actual_k);
+                bonus = req.policy.sampleLogits(bonus_logits, req.pos + actual_k, vocab, sim_thinking).token;
             }
             emitted[actual_k] = bonus;
         }
@@ -305,20 +292,11 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         var i: u32 = 0;
         while (i < actual_k) : (i += 1) {
             const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
-            if (mask_on) req.tool_mask.applyMask(row_logits, self.tok.vocab, sim_thinking);
-            const outcome = req.samp.verifyDraftAtWithEntropy(pass_tokens[i + 1], row_logits, req.opts.sampling, req.pos + i);
+            const outcome = req.policy.verifyDraft(pass_tokens[i + 1], row_logits, req.pos + i, vocab, sim_thinking);
             emitted[i] = outcome.token;
             emitted_entropy[i] = outcome.entropy;
-            var next_thinking = sim_thinking;
-            if (self.tok.think_start_id) |ts| {
-                if (outcome.token == ts) next_thinking = true;
-            }
-            if (self.tok.think_end_id) |te| {
-                if (outcome.token == te) next_thinking = false;
-            }
-            const must_mask_next = mask_on and
-                (req.tool_mask.triggersHeaderOnToken(outcome.token, sim_thinking) or
-                    (sim_thinking and !next_thinking and ((req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0) or req.json_mask.isEnabled())));
+            const next_thinking = advanceThinking(sim_thinking, outcome.token, self.tok.think_start_id, self.tok.think_end_id);
+            const must_mask_next = req.policy.triggersMtpBoundary(outcome.token, sim_thinking, next_thinking);
             sim_thinking = next_thinking;
             if (must_mask_next) break;
             if (outcome.accepted) {
@@ -329,8 +307,7 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         }
         if (accepted == actual_k) {
             const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
-            if (mask_on) req.tool_mask.applyMask(bonus_logits, self.tok.vocab, sim_thinking);
-            const bonus = req.samp.sampleAtWithEntropy(bonus_logits, req.opts.sampling, req.pos + actual_k);
+            const bonus = req.policy.sampleLogits(bonus_logits, req.pos + actual_k, vocab, sim_thinking);
             emitted[actual_k] = bonus.token;
             emitted_entropy[actual_k] = bonus.entropy;
         }
@@ -393,4 +370,15 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
         }
     }
     return committed;
+}
+
+fn advanceThinking(in_thinking: bool, tok: u32, start_id: ?u32, end_id: ?u32) bool {
+    var next = in_thinking;
+    if (start_id) |ts| if (tok == ts) {
+        next = true;
+    };
+    if (end_id) |te| if (tok == te) {
+        next = false;
+    };
+    return next;
 }

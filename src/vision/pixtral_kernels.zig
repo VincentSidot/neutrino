@@ -33,11 +33,9 @@ const bf16ToF32 = prim.bf16ToF32;
 const f16ToF32 = prim.f16ToF32;
 const shflBflyF32 = prim.shflBflyF32;
 const warpSum = prim.warpSum;
-const warpMax = prim.warpMax;
 const fastExp = prim.fastExp;
 const fastSin = prim.fastSin;
 const fastCos = prim.fastCos;
-const silu = prim.silu;
 const geluTanh = prim.geluTanh;
 
 inline fn f32ToTf32(x: f32) u32 {
@@ -117,11 +115,6 @@ inline fn tf32MmaAcc(acc: *[4]f32, a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, 
     acc[3] = d3;
 }
 
-inline fn quantI8(val: f32, inv_scale: f32) i8 {
-    const clamped = std.math.clamp(@round(val * inv_scale), -127.0, 127.0);
-    return @intFromFloat(clamped);
-}
-
 // ============================================================================
 // 1. Patch Conv 14x14 (`[3, H, W]` F32 x `[2048, 3, 14, 14]` BF16 -> `[ph*pw, 2048]` F32)
 // ============================================================================
@@ -196,53 +189,18 @@ export fn pixtralRmsNormBatch(
     eps: f32,
     also_q8: u32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const row: u32 = @workGroupId(0);
-    const tid: u32 = @workItemId(0);
-    const warp: u32 = tid >> 5;
-    const lane: u32 = tid & 31;
-
-    const src = x + @as(usize, row) * d;
-    const dst = out_f32 + @as(usize, row) * d;
-
-    var sq_sum: f32 = 0.0;
-    var i: u32 = tid;
-    while (i < d) : (i += 256) {
-        const v = src[i];
-        sq_sum = @mulAdd(f32, v, v, sq_sum);
-    }
-    sq_sum = warpSum(sq_sum);
-    if (lane == 0) rms_smem[warp] = sq_sum;
-    barSync();
-    var tot: f32 = if (tid < 8) rms_smem[tid] else 0.0;
-    if (warp == 0) {
-        tot = warpSum(tot);
-        if (lane == 0) rms_smem[0] = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(d)) + eps);
-    }
-    barSync();
-    const rstd: f32 = rms_smem[0];
-
-    if (also_q8 == 0) {
-        i = tid;
-        while (i < d) : (i += 256) {
-            dst[i] = src[i] * rstd * weight[i];
-        }
-    } else {
-        const n_blocks: u32 = d >> 5;
-        const dst_q = out_q8 + @as(usize, row) * d;
-        const dst_s = out_sc + @as(usize, row) * n_blocks;
-        var b: u32 = warp;
-        while (b < n_blocks) : (b += 8) {
-            const idx: u32 = b * 32 + lane;
-            const y = src[idx] * rstd * weight[idx];
-            dst[idx] = y;
-            const amax = warpMax(@abs(y));
-            const scale: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
-            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-            if (lane == 0) dst_s[b] = scale;
-            dst_q[idx] = @bitCast(quantI8(y, inv));
-        }
-    }
+    ops.norm.rmsNormBatch(
+        .{ .write_f32 = true, .write_q8 = true, .runtime_q8_toggle = true },
+        &rms_smem,
+        x,
+        weight,
+        out_f32,
+        out_q8,
+        out_sc,
+        d,
+        eps,
+        also_q8,
+    );
 }
 
 // ============================================================================
@@ -256,20 +214,7 @@ export fn pixtralQuantQ8Batch(
     out_sc: [*]f32,
     n_blocks: u32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const tid: u32 = @workItemId(0);
-    const warp: u32 = tid >> 5;
-    const lane: u32 = tid & 31;
-    const blk: u32 = @workGroupId(0) * 8 + warp;
-    if (blk >= n_blocks) return;
-
-    const idx: usize = @as(usize, blk) * 32 + lane;
-    const y = x[idx];
-    const amax = warpMax(@abs(y));
-    const scale: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
-    const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-    if (lane == 0) out_sc[blk] = scale;
-    out_q8[idx] = @bitCast(quantI8(y, inv));
+    ops.elem.quantQ8Batch(x, out_q8, out_sc, n_blocks);
 }
 
 // ============================================================================
@@ -768,10 +713,7 @@ export fn pixtralSwigluBatch(
     out: [*]f32,
     n_elems: u32,
 ) callconv(.kernel) void {
-    @setFloatMode(.optimized);
-    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
-    if (idx >= n_elems) return;
-    out[idx] = silu(gate[idx]) * up[idx];
+    ops.elem.swigluBatch(gate, up, out, n_elems);
 }
 
 export fn pixtralAddBatch(
@@ -779,9 +721,7 @@ export fn pixtralAddBatch(
     src: [*]const f32,
     n_elems: u32,
 ) callconv(.kernel) void {
-    const idx: u32 = @workGroupId(0) * 256 + @workItemId(0);
-    if (idx >= n_elems) return;
-    dst[idx] += src[idx];
+    ops.elem.addResidualBatch(dst, src, n_elems);
 }
 
 // ============================================================================

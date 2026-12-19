@@ -18,6 +18,7 @@ const DevicePtr = cuda.DevicePtr;
 const SafetensorsFile = weights.safetensors.SafetensorsFile;
 const TensorInfo = weights.safetensors.TensorInfo;
 const KernelFns = root.KernelFns;
+const alignUp = root.alignUp;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
 pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
@@ -757,9 +758,7 @@ fn populatePackBuffer(
                 try sf.readTensorInto(io, file, v.info, raw);
                 const d0: usize = @intCast(v.dst_off);
                 const out: []f32 = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(dst[d0 .. d0 + @as(usize, v.n_elems) * 4])));
-                for (0..v.n_elems) |i| {
-                    out[i] = readScalarF32(raw, v.info.dtype, i);
-                }
+                weights.safetensors_loader.convertBytesToF32(v.info.dtype, raw, out) catch return error.InvalidVaeShape;
             },
             .conv_bf16 => |c| {
                 const raw = stage[0..@intCast(c.info.byte_len)];
@@ -768,44 +767,8 @@ fn populatePackBuffer(
                 const d0: usize = @intCast(c.dst_off);
                 const out_len: usize = @as(usize, c.c_out) * c.n_taps * c_in_pad;
                 const out_u16: []u16 = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(dst[d0 .. d0 + out_len * 2])));
-                @memset(out_u16, 0);
-
-                // Source layout: [c_out, c_in, n_taps] -> Destination layout: [c_out, n_taps, c_in_pad] BF16.
-                for (0..c.c_out) |oc| {
-                    for (0..c.c_in) |ic| {
-                        const src_base = (oc * c.c_in + ic) * c.n_taps;
-                        for (0..c.n_taps) |tap| {
-                            const bf = readScalarBf16(raw, c.info.dtype, src_base + tap);
-                            out_u16[(oc * c.n_taps + tap) * c_in_pad + ic] = bf;
-                        }
-                    }
-                }
+                root.packConvWeightsBf16(raw, c.info.dtype, c.c_out, c.c_in, c.n_taps, out_u16, false);
             },
         }
     }
-}
-
-fn readScalarF32(raw: []const u8, dtype: weights.safetensors.DType, idx: usize) f32 {
-    return switch (dtype) {
-        .f32 => @bitCast(std.mem.readInt(u32, raw[idx * 4 ..][0..4], .little)),
-        .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little)) << 16),
-        .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little)))),
-        .i8, .u8, .i16, .i32, .i64 => 0.0,
-    };
-}
-
-fn readScalarBf16(raw: []const u8, dtype: weights.safetensors.DType, idx: usize) u16 {
-    return switch (dtype) {
-        .bf16 => std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little),
-        .f32 => @truncate(std.mem.readInt(u32, raw[idx * 4 ..][0..4], .little) >> 16),
-        .f16 => blk: {
-            const f: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little))));
-            break :blk @truncate(@as(u32, @bitCast(f)) >> 16);
-        },
-        .i8, .u8, .i16, .i32, .i64 => 0,
-    };
-}
-
-fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
 }

@@ -442,6 +442,28 @@ pub const TtsBackend = struct {
     }
 };
 
+/// Rounds `v` up to a power-of-two alignment boundary `a`.
+pub fn alignUp(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/// Reads exactly `dst.len` bytes from an open file starting at `start_off`.
+pub fn readOpenFileRangeExact(io: std.Io, file: *std.Io.File, dst: []u8, start_off: u64) error{ReadFailed}!void {
+    var done: usize = 0;
+    while (done < dst.len) {
+        const n = file.readPositionalAll(io, dst[done..], start_off + done) catch return error.ReadFailed;
+        if (n == 0) return error.ReadFailed;
+        done += n;
+    }
+}
+
+/// Opens `path` read-only and reads exactly `dst.len` bytes starting at `start_off`.
+pub fn readFileRangeExact(io: std.Io, path: []const u8, dst: []u8, start_off: u64) error{ReadFailed}!void {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.ReadFailed;
+    defer file.close(io);
+    try readOpenFileRangeExact(io, &file, dst, start_off);
+}
+
 test {
     _ = wav;
     _ = mel;

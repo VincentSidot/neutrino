@@ -12,7 +12,9 @@
 //!   and the 3 Jev decision heads (`choice`, `noul`, `score`).
 
 const std = @import("std");
+const audio_root = @import("../root.zig");
 const Allocator = std.mem.Allocator;
+const alignUp = audio_root.alignUp;
 
 /// Number of `Qwen3` blocks in `JevTinyAudioEncoder`.
 pub const audio_num_layers: u32 = 5;
@@ -514,7 +516,3 @@ const FileReader = struct {
         }
     }
 };
-
-fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
-}

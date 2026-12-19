@@ -767,9 +767,9 @@ fn printDevStats(gpa: Allocator, label: []const u8, ptr: DevicePtr, n: u32) Erro
     log.debug("{s}: n={d} rms={d:.5} min={d:.4} max={d:.4} nans={d}", .{ label, n, rms, min_v, max_v, nans });
 }
 
-fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
-}
+const alignUp = audio.alignUp;
+const readFileRangeExact = audio.readFileRangeExact;
+const readOpenFileRangeExact = audio.readOpenFileRangeExact;
 
 fn computeScratchLayout(p: gguf_mod.HyperParams, n_mel_frames: u32) ScratchLayout {
     const f0: u64 = p.mel_cfg.n_mels;
@@ -894,21 +894,6 @@ fn computeFoldedBatchNorm(
         }
     }
     return .{ .scale = scales, .bias = biases };
-}
-
-fn readFileRangeExact(io: std.Io, path: []const u8, dst: []u8, start_off: u64) Error!void {
-    var file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.ReadFailed;
-    defer file.close(io);
-    try readOpenFileRangeExact(io, &file, dst, start_off);
-}
-
-fn readOpenFileRangeExact(io: std.Io, file: *std.Io.File, dst: []u8, start_off: u64) Error!void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const n = file.readPositionalAll(io, dst[done..], start_off + done) catch return error.ReadFailed;
-        if (n == 0) return error.ReadFailed;
-        done += n;
-    }
 }
 
 test "computeScratchLayout stays compact (< 96 MiB) for a 15-second clip" {

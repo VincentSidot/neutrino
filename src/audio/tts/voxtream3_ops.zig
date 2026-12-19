@@ -7,6 +7,8 @@
 const std = @import("std");
 const log = std.log.scoped(.tts);
 const cuda = @import("cuda");
+const st_loader = @import("weights").safetensors_loader;
+const audio_root = @import("../root.zig");
 const phonemizer = @import("phonemizer.zig");
 const safetensors = @import("safetensors.zig");
 const gguf_mod = @import("voxtream3_gguf.zig");
@@ -599,29 +601,31 @@ pub fn frameHasSpeech(pcm: []const f32) bool {
 /// Accumulates one BF16 row from `blob[table_off + row_idx * cols * 2]` into `dst[0..cols]`.
 pub fn addBf16Row(dst: []f32, blob: []const u8, table_off: u64, row_idx: u32, cols: u32) void {
     const start: usize = @intCast(table_off + @as(u64, row_idx) * @as(u64, cols) * 2);
-    for (0..cols) |c| {
-        const bits: u16 = std.mem.readInt(u16, blob[start + c * 2 ..][0..2], .little);
-        const val: f32 = @bitCast(@as(u32, bits) << 16);
-        dst[c] += val;
+    var tmp: [256]f32 = undefined;
+    var off: usize = 0;
+    while (off < cols) {
+        const take: usize = @min(tmp.len, @as(usize, cols) - off);
+        st_loader.bf16BytesToF32(blob[start + off * 2 ..][0 .. take * 2], tmp[0..take]);
+        for (0..take) |i| dst[off + i] += tmp[i];
+        off += take;
     }
 }
 
 /// Computes the Frobenius norm of `mog_codebooks[0]` (`2048 × 256` BF16) for Mimi latent rescaling.
 pub fn computeMogCodebook0Norm(gpa: Allocator, io: std.Io, cpu_sf: *const SafetensorsFile) PackError!f64 {
     const info = try cpu_sf.get("mog_codebooks");
-    const cb0_bytes: usize = mimi_vocab_size * mog_latent_dim * 2;
+    const n_elems: usize = mimi_vocab_size * mog_latent_dim;
+    const cb0_bytes: usize = n_elems * 2;
     if (info.dtype != .bf16 or info.byte_len < cb0_bytes) return error.InvalidConfig;
     const raw = try gpa.alloc(u8, cb0_bytes);
     defer gpa.free(raw);
-    const file = std.Io.Dir.cwd().openFile(io, cpu_sf.path, .{ .mode = .read_only }) catch return error.ReadFailed;
-    defer file.close(io);
-    const n = file.readPositionalAll(io, raw, cpu_sf.data_offset + info.offset) catch return error.ReadFailed;
-    if (n != cb0_bytes) return error.ReadFailed;
+    try audio_root.readFileRangeExact(io, cpu_sf.path, raw, cpu_sf.data_offset + info.offset);
     var norm_sq: f64 = 0.0;
-    for (0..mimi_vocab_size * mog_latent_dim) |i| {
-        const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-        const v: f32 = @bitCast(@as(u32, bits) << 16);
-        norm_sq += @as(f64, v) * @as(f64, v);
+    var tmp: [256]f32 = undefined;
+    var off: usize = 0;
+    while (off < n_elems) : (off += tmp.len) {
+        st_loader.bf16BytesToF32(raw[off * 2 ..][0 .. tmp.len * 2], &tmp);
+        for (tmp) |v| norm_sq += @as(f64, v) * @as(f64, v);
     }
     return @sqrt(norm_sq);
 }
@@ -655,7 +659,7 @@ pub fn restorePrefixKv(wl: WorkLayout, pk: DevicePtr, pv: DevicePtr, prefix_len:
 
 /// Rounds `v` up to a 256-byte GPU buffer alignment boundary.
 pub fn align256(v: u64) u64 {
-    return (v + 255) & ~@as(u64, 255);
+    return audio_root.alignUp(v, 256);
 }
 
 fn fmtBuf(buf: *[128]u8, comptime fmt: []const u8, args: anytype) PackError![]const u8 {
@@ -673,10 +677,9 @@ fn allocSfQ80(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) PackEr
     const info = try sf.get(name);
     if (info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidConfig;
     const n_cols = info.shape[0];
-    const k_dim = info.shape[1];
-    const row_bytes = k_dim + (k_dim / 32) * 2;
+    const k_dim: usize = @intCast(info.shape[1]);
     const off = align256(cursor.*);
-    cursor.* = off + n_cols * row_bytes;
+    cursor.* = off + n_cols * @as(u64, st_loader.q8RowBytes(k_dim));
     return off;
 }
 
@@ -743,33 +746,11 @@ fn packSfBf16ToQ80(raw: []const u8, sf: *const SafetensorsFile, name: []const u8
     if (info.dtype != .bf16 or info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidConfig;
     const n_cols: usize = @intCast(info.shape[0]);
     const k_dim: usize = @intCast(info.shape[1]);
-    const n_blocks: usize = k_dim / 32;
-    const dst_row_bytes: usize = k_dim + n_blocks * 2;
+    if (info.byte_len != n_cols * k_dim * 2) return error.InvalidConfig;
+    const dst_row_bytes: usize = st_loader.q8RowBytes(k_dim);
     const src = raw[@intCast(info.offset)..][0..@intCast(info.byte_len)];
     const base: usize = @intCast(dst_off);
-
-    for (0..n_cols) |r| {
-        const srow = src[r * k_dim * 2 ..][0 .. k_dim * 2];
-        const drow = dst[base + r * dst_row_bytes ..][0..dst_row_bytes];
-        for (0..n_blocks) |blk| {
-            var vals: [32]f32 = undefined;
-            var amax: f32 = 0.0;
-            for (0..32) |j| {
-                const bits = std.mem.readInt(u16, srow[(blk * 32 + j) * 2 ..][0..2], .little);
-                const fv: f32 = @bitCast(@as(u32, bits) << 16);
-                vals[j] = fv;
-                amax = @max(amax, @abs(fv));
-            }
-            const scale_f16: f16 = @floatCast(amax / 127.0);
-            const eff_scale: f32 = @floatCast(scale_f16);
-            const inv: f32 = if (eff_scale > 0.0) 1.0 / eff_scale else 0.0;
-            for (0..32) |j| {
-                const clamped: i32 = @intFromFloat(std.math.clamp(@round(vals[j] * inv), -127.0, 127.0));
-                drow[blk * 32 + j] = @bitCast(@as(i8, @intCast(clamped)));
-            }
-            std.mem.writeInt(u16, drow[k_dim + blk * 2 ..][0..2], @bitCast(scale_f16), .little);
-        }
-    }
+    st_loader.quantizeBf16ToQ80Parallel(src, dst[base .. base + n_cols * dst_row_bytes], n_cols, k_dim, 0);
 }
 
 /// Copies host-only embedding tables into the contiguous host buffer `dst`.
@@ -1058,14 +1039,9 @@ pub fn launchRmsNorm(
     unit_offset: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    var a_i = inp;
-    var a_w = w;
-    var a_o = out;
-    var a_d = dim;
-    var a_e = eps;
-    var a_u = unit_offset;
-    var params = [_]?*anyopaque{ &a_i, &a_w, &a_o, &a_d, &a_e, &a_u };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 }, .stream = stream }, .{
+        inp, w, out, dim, eps, unit_offset,
+    });
 }
 
 /// Launches `ttsRopeInterleaved` over `(batch_size, seq_len, n_heads, head_dim)`.
@@ -1084,18 +1060,9 @@ pub fn launchRope(
     pos_flags: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    var a_b = buf;
-    var a_rf = rope_freqs;
-    var a_sl = seq_len;
-    var a_nh = n_heads;
-    var a_hd = head_dim;
-    var a_ps = pos_start;
-    var a_th = rope_theta;
-    var a_uf = use_freqs;
-    var a_pp = pos_ptr;
-    var a_pf = pos_flags;
-    var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf, &a_pp, &a_pf };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 }, .stream = stream }, .{
+        buf, rope_freqs, seq_len, n_heads, head_dim, pos_start, rope_theta, use_freqs, pos_ptr, pos_flags,
+    });
 }
 
 /// Launches `ttsCopyToKv` to write projected K/V rows into the KV cache.
@@ -1112,19 +1079,10 @@ pub fn launchCopyToKv(
     use_dev_pos: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const total = batch_size * seq_len * kv_dim;
-    const grid = (total + 255) / 256;
-    var a_s = src;
-    var a_c = cache;
-    var a_b = batch_size;
-    var a_sl = seq_len;
-    var a_kd = kv_dim;
-    var a_ms = max_seq;
-    var a_ps = pos_start;
-    var a_pp = pos_ptr;
-    var a_dp = use_dev_pos;
-    var params = [_]?*anyopaque{ &a_s, &a_c, &a_b, &a_sl, &a_kd, &a_ms, &a_ps, &a_pp, &a_dp };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    const grid = (batch_size * seq_len * kv_dim + 255) / 256;
+    try cuda.launch(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, .{
+        src, cache, batch_size, seq_len, kv_dim, max_seq, pos_start, pos_ptr, use_dev_pos,
+    });
 }
 
 /// Launches `ttsGqaBatched` causal / sliding-window / look-ahead GQA.
@@ -1151,26 +1109,9 @@ pub fn launchGqa(
     dev_mode: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    var a_q = q;
-    var a_k = k_cache;
-    var a_v = v_cache;
-    var a_o = out;
-    var a_ql = q_len;
-    var a_kl = kv_len;
-    var a_ms = max_seq;
-    var a_qo = q_pos_offset;
-    var a_la = look_ahead;
-    var a_w = window;
-    var a_pl = prompt_len;
-    var a_pb = prompt_bias;
-    var a_nh = n_heads;
-    var a_nkv = n_kv_heads;
-    var a_hd = head_dim;
-    var a_sc = scale;
-    var a_pp = params_ptr;
-    var a_dm = dev_mode;
-    var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc, &a_pp, &a_dm };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 }, .stream = stream }, .{
+        q, k_cache, v_cache, out, q_len, kv_len, max_seq, q_pos_offset, look_ahead, window, prompt_len, prompt_bias, n_heads, n_kv_heads, head_dim, scale, params_ptr, dev_mode,
+    });
 }
 
 /// Launches `ttsAddScale` residual addition (`dst += src * scale`).
@@ -1184,15 +1125,9 @@ pub fn launchAddScale(
     has_scale: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const grid = (n_elems + 255) / 256;
-    var a_d = dst;
-    var a_s = src;
-    var a_sc = scale;
-    var a_n = n_elems;
-    var a_st = stride;
-    var a_hs = has_scale;
-    var params = [_]?*anyopaque{ &a_d, &a_s, &a_sc, &a_n, &a_st, &a_hs };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (n_elems + 255) / 256 }, .block = .{ .x = 256 }, .stream = stream }, .{
+        dst, src, scale, n_elems, stride, has_scale,
+    });
 }
 
 /// Launches `ttsMatmulQ80Dp4a` (or `ttsMatmulQ40Dp4a`) quantized projection.
@@ -1208,18 +1143,9 @@ pub fn launchMatmulQ80(
     has_bias: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    const gy = (m_rows + 7) / 8;
-    var a_x = x;
-    var a_w = w;
-    var a_b = bias;
-    var a_y = y;
-    var a_m = m_rows;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var a_hb = has_bias;
-    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (n_cols + 3) / 4, .y = (m_rows + 7) / 8 }, .block = .{ .x = 128 }, .stream = stream }, .{
+        x, w, bias, y, m_rows, n_cols, k_dim, has_bias,
+    });
 }
 
 /// Launches `ttsMatmulBf16` dense BF16 linear projection.
@@ -1236,19 +1162,9 @@ pub fn launchMatmulBf16(
     trans: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    const gy = (m_rows + 7) / 8;
-    var a_x = x;
-    var a_w = w;
-    var a_b = bias;
-    var a_y = y;
-    var a_m = m_rows;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var a_hb = has_bias;
-    var a_tr = trans;
-    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb, &a_tr };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (n_cols + 3) / 4, .y = (m_rows + 7) / 8 }, .block = .{ .x = 128 }, .stream = stream }, .{
+        x, w, bias, y, m_rows, n_cols, k_dim, has_bias, trans,
+    });
 }
 
 /// Launches `ttsMatmulSplitQ8` MoG split-Q8 projection.
@@ -1262,15 +1178,9 @@ pub fn launchMatmulSplitQ8(
     k_dim: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    var a_x = x;
-    var a_v = vals;
-    var a_s = scales;
-    var a_y = y;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var params = [_]?*anyopaque{ &a_x, &a_v, &a_s, &a_y, &a_n, &a_k };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx }, .block = .{ .x = 128 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (n_cols + 3) / 4 }, .block = .{ .x = 128 }, .stream = stream }, .{
+        x, vals, scales, y, n_cols, k_dim,
+    });
 }
 
 /// Launches `ttsGatedAct` SwiGLU (`use_gelu=0`) or Gemma2 GeGLU tanh (`use_gelu=1`).
@@ -1283,14 +1193,9 @@ pub fn launchGatedAct(
     use_gelu: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const grid = (n_elems + 255) / 256;
-    var a_g = gate;
-    var a_u = up;
-    var a_o = out;
-    var a_n = n_elems;
-    var a_ug = use_gelu;
-    var params = [_]?*anyopaque{ &a_g, &a_u, &a_o, &a_n, &a_ug };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (n_elems + 255) / 256 }, .block = .{ .x = 256 }, .stream = stream }, .{
+        gate, up, out, n_elems, use_gelu,
+    });
 }
 
 /// Unused import guard for Mimi types referenced by callers.

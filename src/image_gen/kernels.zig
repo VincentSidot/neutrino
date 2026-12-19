@@ -17,6 +17,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const prim = @import("prim");
+const ops = @import("ops");
 
 comptime {
     if (builtin.cpu.arch != .nvptx64) {
@@ -92,34 +93,9 @@ inline fn imma16832Acc(
     b0: u32,
     b1: u32,
 ) void {
-    var d0 = acc[0];
-    var d1 = acc[1];
-    var d2 = acc[2];
-    var d3 = acc[3];
-    asm volatile ("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 " ++
-            "{%[d0], %[d1], %[d2], %[d3]}, " ++
-            "{%[a0], %[a1], %[a2], %[a3]}, " ++
-            "{%[b0], %[b1]}, " ++
-            "{%[c0], %[c1], %[c2], %[c3]};"
-        : [d0] "=r" (d0),
-          [d1] "=r" (d1),
-          [d2] "=r" (d2),
-          [d3] "=r" (d3),
-        : [a0] "r" (a0),
-          [a1] "r" (a1),
-          [a2] "r" (a2),
-          [a3] "r" (a3),
-          [b0] "r" (b0),
-          [b1] "r" (b1),
-          [c0] "r" (d0),
-          [c1] "r" (d1),
-          [c2] "r" (d2),
-          [c3] "r" (d3),
-    );
-    acc[0] = d0;
-    acc[1] = d1;
-    acc[2] = d2;
-    acc[3] = d3;
+    var out: ops.imma_gemm.ImmaOut = .{ .d0 = acc[0], .d1 = acc[1], .d2 = acc[2], .d3 = acc[3] };
+    ops.imma_gemm.imma16832Acc(&out, a0, a1, a2, a3, b0, b1);
+    acc.* = .{ out.d0, out.d1, out.d2, out.d3 };
 }
 
 // ============================================================================
@@ -976,14 +952,8 @@ export fn flashAttnInt8Imma128(
 
             const q01: u32 = quantU8Byte(p0, p_inv_scale) | (quantU8Byte(p1, p_inv_scale) << 8);
             const q23: u32 = quantU8Byte(p2, p_inv_scale) | (quantU8Byte(p3, p_inv_scale) << 8);
-            const peer01 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
-                : [out] "=r" (-> u32),
-                : [in] "r" (q01),
-            );
-            const peer23 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
-                : [out] "=r" (-> u32),
-                : [in] "r" (q23),
-            );
+            const peer01: u32 = @bitCast(prim.shflBflyI32(@bitCast(q01), 1));
+            const peer23: u32 = @bitCast(prim.shflBflyI32(@bitCast(q23), 1));
             if ((tid4 & 1) == 0) {
                 const w_col: u32 = @as(u32, @intCast(ni)) * 2 + (tid4 >> 1);
                 const c4: u32 = w_col >> 2;
@@ -3396,14 +3366,8 @@ export fn flashAttnInt8Imma256(
 
             const q01: u32 = quantU8Byte(p0, p_inv_scale) | (quantU8Byte(p1, p_inv_scale) << 8);
             const q23: u32 = quantU8Byte(p2, p_inv_scale) | (quantU8Byte(p3, p_inv_scale) << 8);
-            const peer01 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
-                : [out] "=r" (-> u32),
-                : [in] "r" (q01),
-            );
-            const peer23 = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], 1, 0x1f, 0xffffffff;"
-                : [out] "=r" (-> u32),
-                : [in] "r" (q23),
-            );
+            const peer01: u32 = @bitCast(prim.shflBflyI32(@bitCast(q01), 1));
+            const peer23: u32 = @bitCast(prim.shflBflyI32(@bitCast(q23), 1));
             if ((tid4 & 1) == 0) {
                 const w_col: u32 = @as(u32, @intCast(ni)) * 2 + (tid4 >> 1);
                 const c4: u32 = w_col >> 2;

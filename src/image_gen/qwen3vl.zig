@@ -17,10 +17,11 @@ const weights = @import("weights");
 const root = @import("root.zig");
 
 const Allocator = std.mem.Allocator;
-const DevicePtr = cuda.DevicePtr;
 const SafetensorsFile = weights.safetensors.SafetensorsFile;
 const TensorInfo = weights.safetensors.TensorInfo;
 const KernelFns = root.KernelFns;
+const LinearI8Offsets = root.LinearI8Offsets;
+const alignUp = root.alignUp;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
 pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
@@ -83,11 +84,6 @@ pub const ConditionResult = struct {
         gpa.free(self.hidden);
         self.* = undefined;
     }
-};
-
-const LinearI8Offsets = struct {
-    w_q: u64,
-    w_s: u64,
 };
 
 const LayerOffsets = struct {
@@ -260,9 +256,9 @@ pub const Qwen3VlEncoder = struct {
             }, .{ x_dev, w_dev + ly.in_norm, xq_dev, xs_dev, hidden_size });
 
             // Q, K, V projections (`IMMA.16832`)
-            try launchGemmI8(fns, xq_dev, xs_dev, w_dev, ly.q_proj, 0, q_dev, n_seq, hidden_size, hidden_size, 0, stream);
-            try launchGemmI8(fns, xq_dev, xs_dev, w_dev, ly.k_proj, 0, k_dev, n_seq, num_heads_kv * head_dim, hidden_size, 0, stream);
-            try launchGemmI8(fns, xq_dev, xs_dev, w_dev, ly.v_proj, 0, v_dev, n_seq, num_heads_kv * head_dim, hidden_size, 0, stream);
+            try fns.launchLinearI8(xq_dev, xs_dev, w_dev, ly.q_proj, 0, q_dev, n_seq, hidden_size, hidden_size, 0, stream);
+            try fns.launchLinearI8(xq_dev, xs_dev, w_dev, ly.k_proj, 0, k_dev, n_seq, num_heads_kv * head_dim, hidden_size, 0, stream);
+            try fns.launchLinearI8(xq_dev, xs_dev, w_dev, ly.v_proj, 0, v_dev, n_seq, num_heads_kv * head_dim, hidden_size, 0, stream);
 
             // Q/K RMSNorm + split-half RoPE
             try cuda.launch(fns.llm_rms_rope_half, .{
@@ -310,8 +306,8 @@ pub const Qwen3VlEncoder = struct {
             }, .{ x_dev, w_dev + ly.post_norm, xq_dev, xs_dev, hidden_size });
 
             // SwiGLU MLP: gate_proj & up_proj -> fused SiLU*up + ConvRot-256 -> down_proj + residual!
-            try launchGemmI8(fns, xq_dev, xs_dev, w_dev, ly.gate_proj, 0, gate_dev, n_seq, intermediate_size, hidden_size, 0, stream);
-            try launchGemmI8(fns, xq_dev, xs_dev, w_dev, ly.up_proj, 0, up_dev, n_seq, intermediate_size, hidden_size, 0, stream);
+            try fns.launchLinearI8(xq_dev, xs_dev, w_dev, ly.gate_proj, 0, gate_dev, n_seq, intermediate_size, hidden_size, 0, stream);
+            try fns.launchLinearI8(xq_dev, xs_dev, w_dev, ly.up_proj, 0, up_dev, n_seq, intermediate_size, hidden_size, 0, stream);
 
             try cuda.launch(fns.llm_swiglu_sep_convrot, .{
                 .grid = .{ .x = n_seq },
@@ -319,7 +315,7 @@ pub const Qwen3VlEncoder = struct {
                 .stream = stream,
             }, .{ gate_dev, up_dev, xq_dev, xs_dev, intermediate_size });
 
-            try launchGemmI8(fns, xq_dev, xs_dev, w_dev, ly.down_proj, x_dev, x_dev, n_seq, hidden_size, intermediate_size, 2, stream);
+            try fns.launchLinearI8(xq_dev, xs_dev, w_dev, ly.down_proj, x_dev, x_dev, n_seq, hidden_size, intermediate_size, 2, stream);
 
             // Capture multi-layer tap if requested (Ideogram 4 / 4.6: permute (n_taps, seq, 4096) -> (seq, 4096, n_taps)).
             if (next_tap < n_taps and opts.tap_layers[next_tap] == li) {
@@ -345,15 +341,16 @@ pub const Qwen3VlEncoder = struct {
             if (opts.apply_final_norm) {
                 // Apply CPU RMSNorm using `model.norm.weight` if requested.
                 var norm_bf16: [hidden_size]u16 = undefined;
+                var norm_w: [hidden_size]f32 = undefined;
                 try cuda.memory.copyDtoH(std.mem.sliceAsBytes(&norm_bf16), w_dev + self.layout.final_norm);
+                weights.safetensors_loader.bf16BytesToF32(std.mem.sliceAsBytes(&norm_bf16), &norm_w);
                 for (0..keep_tokens) |ti| {
                     const row = out[ti * hidden_size ..][0..hidden_size];
                     var ss: f64 = 0.0;
                     for (row) |v| ss += @as(f64, v) * @as(f64, v);
                     const inv_rms: f32 = @floatCast(1.0 / @sqrt(ss / @as(f64, hidden_size) + 1e-6));
                     for (0..hidden_size) |c| {
-                        const w: f32 = @bitCast(@as(u32, norm_bf16[c]) << 16);
-                        row[c] = row[c] * inv_rms * w;
+                        row[c] = row[c] * inv_rms * norm_w[c];
                     }
                 }
             }
@@ -415,38 +412,6 @@ const ScratchLayout = struct {
     }
 };
 
-fn launchGemmI8(
-    fns: *const KernelFns,
-    xq: DevicePtr,
-    xs: DevicePtr,
-    w_dev: DevicePtr,
-    lin: LinearI8Offsets,
-    residual: DevicePtr,
-    out: DevicePtr,
-    n_rows: u32,
-    m_cols: u32,
-    k_dim: u32,
-    epilogue: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    try fns.launchConvrotGemmInt8(
-        xq,
-        xs,
-        w_dev + lin.w_q,
-        w_dev + lin.w_s,
-        residual,
-        0,
-        0,
-        out,
-        n_rows,
-        m_cols,
-        k_dim,
-        0,
-        epilogue,
-        stream,
-    );
-}
-
 fn buildTextRopeTable(gpa: Allocator, n_seq: u32) error{OutOfMemory}![]f32 {
     const out = try gpa.alloc(f32, @as(usize, n_seq) * 128);
     const log_theta = @log(rope_theta);
@@ -466,39 +431,12 @@ fn buildTextRopeTable(gpa: Allocator, n_seq: u32) error{OutOfMemory}![]f32 {
     return out;
 }
 
-const LayoutBuilder = struct {
-    sf: *const SafetensorsFile,
-    gpa: Allocator,
-    ops: std.ArrayList(cuda.transfer.FileSpan) = .empty,
-    cur: u64 = 0,
-
-    fn deinit(self: *LayoutBuilder) void {
-        self.ops.deinit(self.gpa);
-    }
-
-    fn addRaw(self: *LayoutBuilder, name: []const u8, expected_dtype: weights.safetensors.DType, expected_bytes: u64) Error!u64 {
-        const info = try self.sf.get(name);
-        if (info.dtype != expected_dtype or info.byte_len != expected_bytes) return error.InvalidEncoderShape;
-        const off = alignUp(self.cur, 256);
-        self.cur = alignUp(off + info.byte_len, 256);
-        try self.ops.append(self.gpa, .{
-            .file_off = self.sf.data_offset + info.offset,
-            .dev_off = off,
-            .n_bytes = info.byte_len,
-        });
-        return off;
-    }
-
-    fn addLinearI8(self: *LayoutBuilder, prefix: []const u8, m_cols: u64, k_dim: u64) Error!LinearI8Offsets {
-        var b0: [128]u8 = undefined;
-        var b1: [128]u8 = undefined;
-        const wn = std.mem.print(&b0, "{s}.weight", .{prefix}) catch return error.InvalidEncoderShape;
-        const sn = std.mem.print(&b1, "{s}.weight_scale", .{prefix}) catch return error.InvalidEncoderShape;
-        const w_q = try self.addRaw(wn, .i8, m_cols * k_dim);
-        const w_s = try self.addRaw(sn, .f32, m_cols * @sizeOf(f32));
-        return .{ .w_q = w_q, .w_s = w_s };
-    }
-};
+fn mapSpanErr(err: root.SpanLayoutError) Error {
+    return switch (err) {
+        error.ShapeMismatch, error.NameTooLong => error.InvalidEncoderShape,
+        else => |e| e,
+    };
+}
 
 fn buildLlmLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!LlmLayout {
     const embed_w = try sf.get("model.embed_tokens.weight");
@@ -506,26 +444,26 @@ fn buildLlmLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!LlmLayout {
     if (embed_w.dtype != .i8 or embed_w.byte_len != @as(u64, vocab_size) * hidden_size) return error.InvalidEncoderShape;
     if (embed_s.dtype != .f32 or embed_s.byte_len != @as(u64, vocab_size) * @sizeOf(f32)) return error.InvalidEncoderShape;
 
-    var b: LayoutBuilder = .{ .sf = sf, .gpa = gpa };
+    var b: root.SpanLayoutBuilder = .{ .sf = sf, .gpa = gpa };
     errdefer b.deinit();
 
-    const final_norm = try b.addRaw("model.norm.weight", .bf16, hidden_size * 2);
+    const final_norm = b.addRaw("model.norm.weight", .bf16, hidden_size * 2) catch |err| return mapSpanErr(err);
 
     var layers: [num_layers]LayerOffsets = undefined;
     var pbuf: [128]u8 = undefined;
     for (0..num_layers) |li| {
-        const in_norm = try b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, hidden_size * 2);
-        const post_norm = try b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, hidden_size * 2);
-        const q_norm = try b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, head_dim * 2);
-        const k_norm = try b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, head_dim * 2);
+        const in_norm = b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, hidden_size * 2) catch |err| return mapSpanErr(err);
+        const post_norm = b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, hidden_size * 2) catch |err| return mapSpanErr(err);
+        const q_norm = b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, head_dim * 2) catch |err| return mapSpanErr(err);
+        const k_norm = b.addRaw(std.mem.print(&pbuf, "model.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidEncoderShape, .bf16, head_dim * 2) catch |err| return mapSpanErr(err);
 
-        const q_proj = try b.addLinearI8(std.mem.print(&pbuf, "model.layers.{d}.self_attn.q_proj", .{li}) catch return error.InvalidEncoderShape, hidden_size, hidden_size);
-        const k_proj = try b.addLinearI8(std.mem.print(&pbuf, "model.layers.{d}.self_attn.k_proj", .{li}) catch return error.InvalidEncoderShape, num_heads_kv * head_dim, hidden_size);
-        const v_proj = try b.addLinearI8(std.mem.print(&pbuf, "model.layers.{d}.self_attn.v_proj", .{li}) catch return error.InvalidEncoderShape, num_heads_kv * head_dim, hidden_size);
-        const o_proj = try b.addLinearI8(std.mem.print(&pbuf, "model.layers.{d}.self_attn.o_proj", .{li}) catch return error.InvalidEncoderShape, hidden_size, hidden_size);
-        const gate_proj = try b.addLinearI8(std.mem.print(&pbuf, "model.layers.{d}.mlp.gate_proj", .{li}) catch return error.InvalidEncoderShape, intermediate_size, hidden_size);
-        const up_proj = try b.addLinearI8(std.mem.print(&pbuf, "model.layers.{d}.mlp.up_proj", .{li}) catch return error.InvalidEncoderShape, intermediate_size, hidden_size);
-        const down_proj = try b.addLinearI8(std.mem.print(&pbuf, "model.layers.{d}.mlp.down_proj", .{li}) catch return error.InvalidEncoderShape, hidden_size, intermediate_size);
+        const q_proj = b.addLinearI8Checked(std.mem.print(&pbuf, "model.layers.{d}.self_attn.q_proj", .{li}) catch return error.InvalidEncoderShape, hidden_size, hidden_size) catch |err| return mapSpanErr(err);
+        const k_proj = b.addLinearI8Checked(std.mem.print(&pbuf, "model.layers.{d}.self_attn.k_proj", .{li}) catch return error.InvalidEncoderShape, num_heads_kv * head_dim, hidden_size) catch |err| return mapSpanErr(err);
+        const v_proj = b.addLinearI8Checked(std.mem.print(&pbuf, "model.layers.{d}.self_attn.v_proj", .{li}) catch return error.InvalidEncoderShape, num_heads_kv * head_dim, hidden_size) catch |err| return mapSpanErr(err);
+        const o_proj = b.addLinearI8Checked(std.mem.print(&pbuf, "model.layers.{d}.self_attn.o_proj", .{li}) catch return error.InvalidEncoderShape, hidden_size, hidden_size) catch |err| return mapSpanErr(err);
+        const gate_proj = b.addLinearI8Checked(std.mem.print(&pbuf, "model.layers.{d}.mlp.gate_proj", .{li}) catch return error.InvalidEncoderShape, intermediate_size, hidden_size) catch |err| return mapSpanErr(err);
+        const up_proj = b.addLinearI8Checked(std.mem.print(&pbuf, "model.layers.{d}.mlp.up_proj", .{li}) catch return error.InvalidEncoderShape, intermediate_size, hidden_size) catch |err| return mapSpanErr(err);
+        const down_proj = b.addLinearI8Checked(std.mem.print(&pbuf, "model.layers.{d}.mlp.down_proj", .{li}) catch return error.InvalidEncoderShape, hidden_size, intermediate_size) catch |err| return mapSpanErr(err);
 
         layers[li] = .{
             .in_norm = in_norm,
@@ -548,10 +486,6 @@ fn buildLlmLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!LlmLayout {
         .final_norm = final_norm,
         .layers = layers,
         .total_bytes = b.cur,
-        .ops = try b.ops.toOwnedSlice(gpa),
+        .ops = try b.toOwnedSlice(),
     };
-}
-
-fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
 }

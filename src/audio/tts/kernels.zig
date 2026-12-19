@@ -27,6 +27,7 @@
 
 const builtin = @import("builtin");
 const prim = @import("prim");
+const ops = @import("ops");
 
 comptime {
     if (builtin.cpu.arch != .nvptx64) {
@@ -50,14 +51,7 @@ const silu = prim.silu;
 const geluTanh = prim.geluTanh;
 const geluErf = prim.geluErf;
 
-inline fn dp4a(a: u32, b: u32, acc: i32) i32 {
-    return asm volatile ("dp4a.s32.s32 %[out], %[a], %[b], %[acc];"
-        : [out] "=r" (-> i32),
-        : [a] "r" (a),
-          [b] "r" (b),
-          [acc] "r" (acc),
-    );
-}
+const dp4a = ops.imma_gemm.dp4a;
 
 inline fn cvtRniS32(x: f32) i32 {
     return asm volatile ("cvt.rni.s32.f32 %[out], %[in];"

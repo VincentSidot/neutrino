@@ -4,9 +4,7 @@ const std = @import("std");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
-const sampler = @import("sampler.zig");
-const tool_mask = @import("tool_mask.zig");
-const json_schema_mask = @import("json_schema_mask.zig");
+const decode_policy = @import("decode_policy.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
@@ -199,10 +197,8 @@ pub const Request = struct {
     swapped_snap: ?page_cache.RecurrentSnapshot = null,
     /// Optional persistent session (`#28`) that owns this request's lineage.
     session_id: ?SessionId = null,
-    /// Per-request RNG, dynamic tool-name mask (`#70`), & streaming text state.
-    samp: sampler.Sampler,
-    tool_mask: tool_mask.ToolMask = .{},
-    json_mask: json_schema_mask.JsonSchemaMask = .{},
+    /// Unified per-request sampler, tool-name mask (`#70`), & JSON-schema mask (`#143`).
+    policy: decode_policy.DecodePolicy,
     stream_dec: tokenizer.StreamDecoder = .{},
     stop_matcher: common.StopMatcher,
     /// Mid-generation thinking state & optional soft `</think>` token budget (`#110`).

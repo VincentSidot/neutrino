@@ -1201,9 +1201,7 @@ fn softmaxSlice(logits: []const f32, out: []f32) void {
     for (out) |*p| p.* *= inv;
 }
 
-fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
-}
+const alignUp = audio_root.alignUp;
 
 test "coarseMoodLabel maps fine FR/EN prosody labels to 4 coarse classes" {
     try std.testing.expectEqualStrings("neutral", coarseMoodLabel("neutral"));

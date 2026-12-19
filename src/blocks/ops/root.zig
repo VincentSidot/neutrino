@@ -20,6 +20,10 @@ pub const kv_compact = @import("kv_compact.zig");
 pub const sparse_topk = @import("sparse_topk.zig");
 /// Reusable two-stage vocabulary argmax returning `(top1_id, top1_val, margin = top1 - top2)`.
 pub const reduce_argmax = @import("reduce_argmax.zig");
+/// Reusable RMSNorm, QK-RMSNorm + split-half 1D RoPE, and 256-thread CTA reductions.
+pub const norm = @import("norm.zig");
+/// Reusable elementwise SwiGLU, residual add, and block-32 dynamic `Q8_0` quantization.
+pub const elem = @import("elem.zig");
 
 test {
     _ = rope;
@@ -30,4 +34,6 @@ test {
     _ = kv_compact;
     _ = sparse_topk;
     _ = reduce_argmax;
+    _ = norm;
+    _ = elem;
 }

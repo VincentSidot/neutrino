@@ -23,6 +23,8 @@ const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const SafetensorsFile = weights.safetensors.SafetensorsFile;
 const KernelFns = root.KernelFns;
+const LinearI8Offsets = root.LinearI8Offsets;
+const alignUp = root.alignUp;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
 pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
@@ -169,11 +171,6 @@ pub fn computeSigmas(gpa: Allocator, steps: u32, width: u32, height: u32, mu: f6
     sigmas[steps] = 0.0;
     return sigmas;
 }
-
-const LinearI8Offsets = struct {
-    w_q: u64,
-    w_s: u64,
-};
 
 const LayerOffsets = struct {
     adaln_mod: LinearI8Offsets,
@@ -341,17 +338,8 @@ pub const Ideogram46Dit = struct {
             .stream = stream,
         }, .{ arena + off_in, arena + off_norm, arena + off_in, llm_features_dim, @as(f32, 1e-6) });
 
-        try cuda.launch(fns.dit_bf16_gemm, .{
-            .grid = .{ .x = (emb_dim + 63) / 64, .y = (l_text + 63) / 64 },
-            .block = .{ .x = 128 },
-            .stream = stream,
-        }, .{ arena + off_in, arena + off_proj, arena + off_out, l_text, emb_dim, llm_features_dim, @as(u32, 0) });
-
-        try cuda.launch(fns.dit_add_bias_f32, .{
-            .grid = .{ .x = (l_text * emb_dim + 255) / 256 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ arena + off_out, arena + off_bias, l_text, emb_dim });
+        try fns.launchBf16Gemm(arena + off_in, arena + off_proj, arena + off_out, l_text, emb_dim, llm_features_dim, 0, stream);
+        try fns.launchAddBiasF32(arena + off_out, arena + off_bias, l_text, emb_dim, stream);
 
         if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
 
@@ -719,16 +707,8 @@ const RunState = struct {
             const ref_in_dev = arena + off_ff1; // safe temporary scratch before step loop
             const ref_out_dev = arena + off_cond_emb + @as(u64, l_text) * emb_dim * @sizeOf(f32);
             try cuda.memory.copyHtoD(ref_in_dev, std.mem.sliceAsBytes(ref_toks.items));
-            try cuda.launch(sess.fns.dit_bf16_gemm, .{
-                .grid = .{ .x = (emb_dim + 63) / 64, .y = (l_ref + 63) / 64 },
-                .block = .{ .x = 128 },
-                .stream = stream,
-            }, .{ ref_in_dev, sess.w_dev + sess.layout.ref_proj_w, ref_out_dev, l_ref, emb_dim, ref_in_channels, @as(u32, 0) });
-            try cuda.launch(sess.fns.dit_add_bias_f32, .{
-                .grid = .{ .x = (l_ref * emb_dim + 255) / 256 },
-                .block = .{ .x = 256 },
-                .stream = stream,
-            }, .{ ref_out_dev, arena + off_biases + b_ref_off, l_ref, emb_dim });
+            try sess.fns.launchBf16Gemm(ref_in_dev, sess.w_dev + sess.layout.ref_proj_w, ref_out_dev, l_ref, emb_dim, ref_in_channels, 0, stream);
+            try sess.fns.launchAddBiasF32(ref_out_dev, arena + off_biases + b_ref_off, l_ref, emb_dim, stream);
         }
 
         return .{
@@ -801,16 +781,8 @@ const RunState = struct {
         try cuda.memory.copyHtoD(a + self.off_t_sin, std.mem.sliceAsBytes(&t_sin));
 
         // t_cond = mlp_out(SiLU(mlp_in(t_sin) + b_t_in)) + b_t_out
-        try cuda.launch(fns.dit_bf16_gemm, .{
-            .grid = .{ .x = (emb_dim + 63) / 64, .y = 1 },
-            .block = .{ .x = 128 },
-            .stream = stream,
-        }, .{ a + self.off_t_sin, w_dev + sess.layout.t_mlp_in_w, a + self.off_t_tmp, @as(u32, 1), emb_dim, emb_dim, @as(u32, 0) });
-        try cuda.launch(fns.dit_add_bias_f32, .{
-            .grid = .{ .x = (emb_dim + 255) / 256 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ a + self.off_t_tmp, a + self.off_biases + self.b_t_in_off, @as(u32, 1), emb_dim });
+        try fns.launchBf16Gemm(a + self.off_t_sin, w_dev + sess.layout.t_mlp_in_w, a + self.off_t_tmp, 1, emb_dim, emb_dim, 0, stream);
+        try fns.launchAddBiasF32(a + self.off_t_tmp, a + self.off_biases + self.b_t_in_off, 1, emb_dim, stream);
         // Apply SiLU on CPU (4608 floats = 5 us) and also compute SiLU(adaln_in) cleanly!
         // Even cleaner: copy 4608 floats? No, let's check: `t_mlp_in` + `bias` -> SiLU -> `t_mlp_out` + `bias` -> `adaln_proj` + `bias` -> SiLU!
         // We can do SiLU on CPU for `[4608]` & `[512]` (20 KiB total, < 0.05 ms!) OR sync once:
@@ -820,28 +792,12 @@ const RunState = struct {
         for (&t_buf) |*v| v.* = siluF32(v.*);
         try cuda.memory.copyHtoD(a + self.off_t_tmp, std.mem.sliceAsBytes(&t_buf));
 
-        try cuda.launch(fns.dit_bf16_gemm, .{
-            .grid = .{ .x = (emb_dim + 63) / 64, .y = 1 },
-            .block = .{ .x = 128 },
-            .stream = stream,
-        }, .{ a + self.off_t_tmp, w_dev + sess.layout.t_mlp_out_w, a + self.off_t_sin, @as(u32, 1), emb_dim, emb_dim, @as(u32, 0) });
-        try cuda.launch(fns.dit_add_bias_f32, .{
-            .grid = .{ .x = (emb_dim + 255) / 256 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ a + self.off_t_sin, a + self.off_biases + self.b_t_out_off, @as(u32, 1), emb_dim });
+        try fns.launchBf16Gemm(a + self.off_t_tmp, w_dev + sess.layout.t_mlp_out_w, a + self.off_t_sin, 1, emb_dim, emb_dim, 0, stream);
+        try fns.launchAddBiasF32(a + self.off_t_sin, a + self.off_biases + self.b_t_out_off, 1, emb_dim, stream);
 
         // adaln_input = SiLU(adaln_proj(t_cond) + b_adaln)
-        try cuda.launch(fns.dit_bf16_gemm, .{
-            .grid = .{ .x = (adaln_dim + 63) / 64, .y = 1 },
-            .block = .{ .x = 128 },
-            .stream = stream,
-        }, .{ a + self.off_t_sin, w_dev + sess.layout.adaln_proj_w, a + self.off_adaln_in, @as(u32, 1), adaln_dim, emb_dim, @as(u32, 0) });
-        try cuda.launch(fns.dit_add_bias_f32, .{
-            .grid = .{ .x = (adaln_dim + 255) / 256 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ a + self.off_adaln_in, a + self.off_biases + self.b_adaln_off, @as(u32, 1), adaln_dim });
+        try fns.launchBf16Gemm(a + self.off_t_sin, w_dev + sess.layout.adaln_proj_w, a + self.off_adaln_in, 1, adaln_dim, emb_dim, 0, stream);
+        try fns.launchAddBiasF32(a + self.off_adaln_in, a + self.off_biases + self.b_adaln_off, 1, adaln_dim, stream);
 
         if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
         var adaln_cpu: [adaln_dim]f32 = undefined;
@@ -866,16 +822,8 @@ const RunState = struct {
 
         try cuda.memory.copyHtoD(a + self.off_img_in, std.mem.sliceAsBytes(img_tokens));
         const h_img_dev = h_dev + cond_bytes;
-        try cuda.launch(fns.dit_bf16_gemm, .{
-            .grid = .{ .x = (emb_dim + 63) / 64, .y = (self.l_img + 63) / 64 },
-            .block = .{ .x = 128 },
-            .stream = stream,
-        }, .{ a + self.off_img_in, w_dev + sess.layout.input_proj_w, h_img_dev, self.l_img, emb_dim, in_channels, @as(u32, 0) });
-        try cuda.launch(fns.dit_add_bias_f32, .{
-            .grid = .{ .x = (self.l_img * emb_dim + 255) / 256 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ h_img_dev, a + self.off_biases + self.b_img_off, self.l_img, emb_dim });
+        try fns.launchBf16Gemm(a + self.off_img_in, w_dev + sess.layout.input_proj_w, h_img_dev, self.l_img, emb_dim, in_channels, 0, stream);
+        try fns.launchAddBiasF32(h_img_dev, a + self.off_biases + self.b_img_off, self.l_img, emb_dim, stream);
 
         // 3. Run 34 Single-Stream Transformer Blocks (with optional `#96` DiCache shallow-probe exit)!
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
@@ -917,7 +865,7 @@ const RunState = struct {
                 .stream = stream,
             }, .{ h_dev, w_dev + ly.attn_norm1, scale_msa, a + self.off_xq, a + self.off_xs, emb_dim, block_norm_eps });
 
-            try launchGemmI8(fns, a + self.off_xq, a + self.off_xs, w_dev, ly.qkv, a + self.off_qkv, l_total, 3 * emb_dim, emb_dim, stream);
+            try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.qkv, 0, a + self.off_qkv, l_total, 3 * emb_dim, emb_dim, 0, stream);
 
             // 3c. Fused Q/K RMSNorm(256, 1e-5) + 3D MRoPE + direct INT8 Q quant (`#107`, zero Q/V HBM copy!)
             try cuda.launch(fns.dit_qkv_rms_rope_256, .{
@@ -985,8 +933,8 @@ const RunState = struct {
                 .stream = stream,
             }, .{ h_dev, w_dev + ly.ffn_norm1, scale_mlp, a + self.off_xq, a + self.off_xs, emb_dim, block_norm_eps });
 
-            try launchGemmI8(fns, a + self.off_xq, a + self.off_xs, w_dev, ly.w1, a + self.off_ff1, l_total, intermediate_size, emb_dim, stream);
-            try launchGemmI8(fns, a + self.off_xq, a + self.off_xs, w_dev, ly.w3, a + self.off_ff3, l_total, intermediate_size, emb_dim, stream);
+            try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.w1, 0, a + self.off_ff1, l_total, intermediate_size, emb_dim, 0, stream);
+            try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.w3, 0, a + self.off_ff3, l_total, intermediate_size, emb_dim, 0, stream);
 
             try cuda.launch(fns.llm_swiglu_sep_convrot, .{
                 .grid = .{ .x = l_total },
@@ -994,7 +942,7 @@ const RunState = struct {
                 .stream = stream,
             }, .{ a + self.off_ff1, a + self.off_ff3, a + self.off_xq, a + self.off_xs, intermediate_size });
 
-            try launchGemmI8(fns, a + self.off_xq, a + self.off_xs, w_dev, ly.w2, a + self.off_q, l_total, emb_dim, intermediate_size, stream);
+            try fns.launchLinearI8(a + self.off_xq, a + self.off_xs, w_dev, ly.w2, 0, a + self.off_q, l_total, emb_dim, intermediate_size, 0, stream);
 
             // 3g. Gated post-norm residual (`h += gate_mlp * ffn_norm2(ff_out)`)
             try cuda.launch(fns.dit_rms_gate_res_add, .{
@@ -1018,16 +966,8 @@ const RunState = struct {
         // 4. FinalLayer on image tokens (`h[l_cond .. l_total]`):
         //    scale = final_layer.adaln_modulation(SiLU(adaln_in)) + bias
         //    out = final_layer.linear(LayerNorm(h_img, 1e-6) * (1 + scale)) + bias
-        try cuda.launch(fns.dit_bf16_gemm, .{
-            .grid = .{ .x = (emb_dim + 63) / 64, .y = 1 },
-            .block = .{ .x = 128 },
-            .stream = stream,
-        }, .{ a + self.off_adaln_silu, w_dev + sess.layout.final_adaln_w, a + self.off_fin_scale, @as(u32, 1), emb_dim, adaln_dim, @as(u32, 0) });
-        try cuda.launch(fns.dit_add_bias_f32, .{
-            .grid = .{ .x = (emb_dim + 255) / 256 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ a + self.off_fin_scale, a + self.off_biases + self.b_fin_adaln_off, @as(u32, 1), emb_dim });
+        try fns.launchBf16Gemm(a + self.off_adaln_silu, w_dev + sess.layout.final_adaln_w, a + self.off_fin_scale, 1, emb_dim, adaln_dim, 0, stream);
+        try fns.launchAddBiasF32(a + self.off_fin_scale, a + self.off_biases + self.b_fin_adaln_off, 1, emb_dim, stream);
 
         try cuda.launch(fns.dit_last_ln, .{
             .grid = .{ .x = self.l_img },
@@ -1035,16 +975,8 @@ const RunState = struct {
             .stream = stream,
         }, .{ h_img_dev, a + self.off_fin_scale, a + self.off_ao, emb_dim });
 
-        try cuda.launch(fns.dit_bf16_gemm, .{
-            .grid = .{ .x = (in_channels + 63) / 64, .y = (self.l_img + 63) / 64 },
-            .block = .{ .x = 128 },
-            .stream = stream,
-        }, .{ a + self.off_ao, w_dev + sess.layout.final_linear_w, a + self.off_img_out, self.l_img, in_channels, emb_dim, @as(u32, 0) });
-        try cuda.launch(fns.dit_add_bias_f32, .{
-            .grid = .{ .x = (self.l_img * in_channels + 255) / 256 },
-            .block = .{ .x = 256 },
-            .stream = stream,
-        }, .{ a + self.off_img_out, a + self.off_biases + self.b_fin_lin_off, self.l_img, in_channels });
+        try fns.launchBf16Gemm(a + self.off_ao, w_dev + sess.layout.final_linear_w, a + self.off_img_out, self.l_img, in_channels, emb_dim, 0, stream);
+        try fns.launchAddBiasF32(a + self.off_img_out, a + self.off_biases + self.b_fin_lin_off, self.l_img, in_channels, stream);
 
         if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
         try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_tokens), a + self.off_img_out);
@@ -1097,89 +1029,42 @@ pub fn runSingleStep(
 // Helpers
 // ============================================================================
 
-fn launchGemmI8(
-    fns: *const KernelFns,
-    xq: DevicePtr,
-    xs: DevicePtr,
-    w_dev: DevicePtr,
-    lin: LinearI8Offsets,
-    out: DevicePtr,
-    n_rows: u32,
-    m_cols: u32,
-    k_dim: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    try fns.launchConvrotGemmInt8(
-        xq,
-        xs,
-        w_dev + lin.w_q,
-        w_dev + lin.w_s,
-        0,
-        0,
-        0,
-        out,
-        n_rows,
-        m_cols,
-        k_dim,
-        0,
-        0,
-        stream,
-    );
+fn mapSpanErr(err: root.SpanLayoutError) Error {
+    return switch (err) {
+        error.ShapeMismatch, error.NameTooLong => error.InvalidDitShape,
+        else => |e| e,
+    };
 }
 
 fn buildBackboneLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!BackboneLayout {
-    var ops: std.ArrayList(cuda.transfer.FileSpan) = .empty;
-    errdefer ops.deinit(gpa);
-    var cur: u64 = 0;
+    var b: root.SpanLayoutBuilder = .{ .sf = sf, .gpa = gpa };
+    errdefer b.deinit();
 
-    const add_tensor = struct {
-        fn f(g: Allocator, f_sf: *const SafetensorsFile, list: *std.ArrayList(cuda.transfer.FileSpan), off: *u64, name: []const u8) Error!u64 {
-            const ti = try f_sf.get(name);
-            const d_off = alignUp(off.*, 256);
-            try list.append(g, .{ .file_off = f_sf.data_offset + ti.offset, .dev_off = d_off, .n_bytes = ti.byte_len });
-            off.* = d_off + ti.byte_len;
-            return d_off;
-        }
-    }.f;
-
-    const add_linear_i8 = struct {
-        fn f(g: Allocator, f_sf: *const SafetensorsFile, list: *std.ArrayList(cuda.transfer.FileSpan), off: *u64, prefix: []const u8) Error!LinearI8Offsets {
-            var wb: [128]u8 = undefined;
-            var sb: [128]u8 = undefined;
-            const wn = std.mem.print(&wb, "{s}.weight", .{prefix}) catch return error.InvalidDitShape;
-            const sn = std.mem.print(&sb, "{s}.weight_scale", .{prefix}) catch return error.InvalidDitShape;
-            return .{
-                .w_q = try add_tensor(g, f_sf, list, off, wn),
-                .w_s = try add_tensor(g, f_sf, list, off, sn),
-            };
-        }
-    }.f;
-
-    const input_proj_w = try add_tensor(gpa, sf, &ops, &cur, "input_proj.weight");
-    const ref_proj_w = try add_tensor(gpa, sf, &ops, &cur, "ref_latent_proj.weight");
-    const t_mlp_in_w = try add_tensor(gpa, sf, &ops, &cur, "t_embedding.mlp_in.weight");
-    const t_mlp_out_w = try add_tensor(gpa, sf, &ops, &cur, "t_embedding.mlp_out.weight");
-    const adaln_proj_w = try add_tensor(gpa, sf, &ops, &cur, "adaln_proj.weight");
-    const final_adaln_w = try add_tensor(gpa, sf, &ops, &cur, "final_layer.adaln_modulation.weight");
-    const final_linear_w = try add_tensor(gpa, sf, &ops, &cur, "final_layer.linear.weight");
+    const input_proj_w = b.addTensor("input_proj.weight") catch |err| return mapSpanErr(err);
+    const ref_proj_w = b.addTensor("ref_latent_proj.weight") catch |err| return mapSpanErr(err);
+    const t_mlp_in_w = b.addTensor("t_embedding.mlp_in.weight") catch |err| return mapSpanErr(err);
+    const t_mlp_out_w = b.addTensor("t_embedding.mlp_out.weight") catch |err| return mapSpanErr(err);
+    const adaln_proj_w = b.addTensor("adaln_proj.weight") catch |err| return mapSpanErr(err);
+    const final_adaln_w = b.addTensor("final_layer.adaln_modulation.weight") catch |err| return mapSpanErr(err);
+    const final_linear_w = b.addTensor("final_layer.linear.weight") catch |err| return mapSpanErr(err);
 
     var layers: [num_layers]LayerOffsets = undefined;
     for (0..num_layers) |li| {
-        var b: [128]u8 = undefined;
+        var nb: [128]u8 = undefined;
         layers[li] = .{
-            .adaln_mod = try add_linear_i8(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.adaln_modulation", .{li}) catch return error.InvalidDitShape),
-            .adaln_bias = try add_tensor(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.adaln_modulation.bias", .{li}) catch return error.InvalidDitShape),
-            .attn_norm1 = try add_tensor(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.attention_norm1.weight", .{li}) catch return error.InvalidDitShape),
-            .qkv = try add_linear_i8(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.attention.qkv", .{li}) catch return error.InvalidDitShape),
-            .norm_q = try add_tensor(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.attention.norm_q.weight", .{li}) catch return error.InvalidDitShape),
-            .norm_k = try add_tensor(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.attention.norm_k.weight", .{li}) catch return error.InvalidDitShape),
-            .o = try add_linear_i8(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.attention.o", .{li}) catch return error.InvalidDitShape),
-            .attn_norm2 = try add_tensor(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.attention_norm2.weight", .{li}) catch return error.InvalidDitShape),
-            .ffn_norm1 = try add_tensor(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.ffn_norm1.weight", .{li}) catch return error.InvalidDitShape),
-            .w1 = try add_linear_i8(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.feed_forward.w1", .{li}) catch return error.InvalidDitShape),
-            .w3 = try add_linear_i8(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.feed_forward.w3", .{li}) catch return error.InvalidDitShape),
-            .w2 = try add_linear_i8(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.feed_forward.w2", .{li}) catch return error.InvalidDitShape),
-            .ffn_norm2 = try add_tensor(gpa, sf, &ops, &cur, std.mem.print(&b, "layers.{d}.ffn_norm2.weight", .{li}) catch return error.InvalidDitShape),
+            .adaln_mod = b.addLinearI8(std.mem.print(&nb, "layers.{d}.adaln_modulation", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .adaln_bias = b.addTensor(std.mem.print(&nb, "layers.{d}.adaln_modulation.bias", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .attn_norm1 = b.addTensor(std.mem.print(&nb, "layers.{d}.attention_norm1.weight", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .qkv = b.addLinearI8(std.mem.print(&nb, "layers.{d}.attention.qkv", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .norm_q = b.addTensor(std.mem.print(&nb, "layers.{d}.attention.norm_q.weight", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .norm_k = b.addTensor(std.mem.print(&nb, "layers.{d}.attention.norm_k.weight", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .o = b.addLinearI8(std.mem.print(&nb, "layers.{d}.attention.o", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .attn_norm2 = b.addTensor(std.mem.print(&nb, "layers.{d}.attention_norm2.weight", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .ffn_norm1 = b.addTensor(std.mem.print(&nb, "layers.{d}.ffn_norm1.weight", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .w1 = b.addLinearI8(std.mem.print(&nb, "layers.{d}.feed_forward.w1", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .w3 = b.addLinearI8(std.mem.print(&nb, "layers.{d}.feed_forward.w3", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .w2 = b.addLinearI8(std.mem.print(&nb, "layers.{d}.feed_forward.w2", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
+            .ffn_norm2 = b.addTensor(std.mem.print(&nb, "layers.{d}.ffn_norm2.weight", .{li}) catch return error.InvalidDitShape) catch |err| return mapSpanErr(err),
         };
     }
 
@@ -1192,8 +1077,8 @@ fn buildBackboneLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!Backbon
         .final_adaln_w = final_adaln_w,
         .final_linear_w = final_linear_w,
         .layers = layers,
-        .ops = try ops.toOwnedSlice(gpa),
-        .total_bytes = alignUp(cur, 256),
+        .ops = try b.toOwnedSlice(),
+        .total_bytes = b.cur,
     };
 }
 
@@ -1338,10 +1223,6 @@ fn ndtriF64(p: f64) f64 {
     const q = @sqrt(-2.0 * @log(1.0 - p));
     return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
         ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0);
-}
-
-fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
 }
 
 test "Ideogram 4.6 sigmas match ComfyUI Ideogram4Scheduler" {

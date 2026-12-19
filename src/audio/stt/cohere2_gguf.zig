@@ -10,6 +10,7 @@ const std = @import("std");
 const weights = @import("weights");
 const quant = @import("quant");
 const mel = @import("../mel.zig");
+const audio_root = @import("../root.zig");
 
 const Allocator = std.mem.Allocator;
 const gguf = weights.gguf;
@@ -573,8 +574,8 @@ fn loadFilterbankFromFile(
     const fb_bytes = try gpa.alloc(u8, @intCast(fb_ref.bytes));
     defer gpa.free(fb_bytes);
 
-    readPositionalExact(io, &file, win_bytes, data_offset + win_ref.offset) catch return error.IoFailed;
-    readPositionalExact(io, &file, fb_bytes, data_offset + fb_ref.offset) catch return error.IoFailed;
+    audio_root.readOpenFileRangeExact(io, &file, win_bytes, data_offset + win_ref.offset) catch return error.IoFailed;
+    audio_root.readOpenFileRangeExact(io, &file, fb_bytes, data_offset + fb_ref.offset) catch return error.IoFailed;
 
     const win_f32 = try gpa.alloc(f32, cfg.win_length);
     defer gpa.free(win_f32);
@@ -590,15 +591,6 @@ fn loadFilterbankFromFile(
     }
 
     return mel.Filterbank.fromSlices(gpa, cfg, win_f32, fb_f32);
-}
-
-fn readPositionalExact(io: std.Io, file: *std.Io.File, dst: []u8, start_off: u64) error{IoFailed}!void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const n = file.readPositionalAll(io, dst[done..], start_off + done) catch return error.IoFailed;
-        if (n == 0) return error.IoFailed;
-        done += n;
-    }
 }
 
 fn reqF32(h: *const gguf.Header, name: []const u8, expected_dims: []const u64) Error!TensorRef {

@@ -964,19 +964,7 @@ fn tokenizeIdeogram4Prompt(gpa: Allocator, tok: *const tokenizer.Tokenizer, prom
 }
 
 fn rgbToF3201Crop(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * 3);
-    for (0..target_h) |y| {
-        const sy = @min(y, rgb.height - 1);
-        for (0..target_w) |x| {
-            const sx = @min(x, rgb.width - 1);
-            const sp = (sy * rgb.width + sx) * 3;
-            const dp = (y * target_w + x) * 3;
-            out[dp + 0] = @as(f32, @floatFromInt(rgb.pixels[sp + 0])) / 255.0;
-            out[dp + 1] = @as(f32, @floatFromInt(rgb.pixels[sp + 1])) / 255.0;
-            out[dp + 2] = @as(f32, @floatFromInt(rgb.pixels[sp + 2])) / 255.0;
-        }
-    }
-    return out;
+    return convertRgbImage(gpa, rgb, target_w, target_h, false, false);
 }
 
 const PromptTokens = struct {
@@ -1085,58 +1073,58 @@ fn sampleBilinearRgb01(rgb: vision.image.RgbImage, x_f: f32, y_f: f32) [3]f32 {
     return out;
 }
 
-fn rgbToF3201Resize(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * 3);
-    const sx_scale: f32 = @as(f32, @floatFromInt(rgb.width)) / @as(f32, @floatFromInt(target_w));
-    const sy_scale: f32 = @as(f32, @floatFromInt(rgb.height)) / @as(f32, @floatFromInt(target_h));
+fn convertRgbImage(
+    gpa: Allocator,
+    rgb: vision.image.RgbImage,
+    target_w: u32,
+    target_h: u32,
+    comptime resize: bool,
+    comptime rgba_m11: bool,
+) error{OutOfMemory}![]f32 {
+    const out_ch: usize = if (rgba_m11) 4 else 3;
+    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * out_ch);
+    const sx_scale: f32 = if (resize) @as(f32, @floatFromInt(rgb.width)) / @as(f32, @floatFromInt(target_w)) else 1.0;
+    const sy_scale: f32 = if (resize) @as(f32, @floatFromInt(rgb.height)) / @as(f32, @floatFromInt(target_h)) else 1.0;
     for (0..target_h) |y| {
-        const sy = (@as(f32, @floatFromInt(y)) + 0.5) * sy_scale - 0.5;
+        const sy_f = if (resize) (@as(f32, @floatFromInt(y)) + 0.5) * sy_scale - 0.5 else 0.0;
+        const sy = if (!resize) @min(y, rgb.height - 1) else 0;
         for (0..target_w) |x| {
-            const sx = (@as(f32, @floatFromInt(x)) + 0.5) * sx_scale - 0.5;
-            const c = sampleBilinearRgb01(rgb, sx, sy);
-            const dp = (y * target_w + x) * 3;
-            out[dp + 0] = c[0];
-            out[dp + 1] = c[1];
-            out[dp + 2] = c[2];
+            const c: [3]f32 = if (resize)
+                sampleBilinearRgb01(rgb, (@as(f32, @floatFromInt(x)) + 0.5) * sx_scale - 0.5, sy_f)
+            else blk: {
+                const sp = (sy * rgb.width + @min(x, rgb.width - 1)) * 3;
+                break :blk .{
+                    @as(f32, @floatFromInt(rgb.pixels[sp + 0])) / 255.0,
+                    @as(f32, @floatFromInt(rgb.pixels[sp + 1])) / 255.0,
+                    @as(f32, @floatFromInt(rgb.pixels[sp + 2])) / 255.0,
+                };
+            };
+            const dp = (y * target_w + x) * out_ch;
+            if (rgba_m11) {
+                out[dp + 0] = c[0] * 2.0 - 1.0;
+                out[dp + 1] = c[1] * 2.0 - 1.0;
+                out[dp + 2] = c[2] * 2.0 - 1.0;
+                out[dp + 3] = 1.0;
+            } else {
+                out[dp + 0] = c[0];
+                out[dp + 1] = c[1];
+                out[dp + 2] = c[2];
+            }
         }
     }
     return out;
+}
+
+fn rgbToF3201Resize(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
+    return convertRgbImage(gpa, rgb, target_w, target_h, true, false);
 }
 
 fn rgbToRgbaF32Resize(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * 4);
-    const sx_scale: f32 = @as(f32, @floatFromInt(rgb.width)) / @as(f32, @floatFromInt(target_w));
-    const sy_scale: f32 = @as(f32, @floatFromInt(rgb.height)) / @as(f32, @floatFromInt(target_h));
-    for (0..target_h) |y| {
-        const sy = (@as(f32, @floatFromInt(y)) + 0.5) * sy_scale - 0.5;
-        for (0..target_w) |x| {
-            const sx = (@as(f32, @floatFromInt(x)) + 0.5) * sx_scale - 0.5;
-            const c = sampleBilinearRgb01(rgb, sx, sy);
-            const dp = (y * target_w + x) * 4;
-            out[dp + 0] = c[0] * 2.0 - 1.0;
-            out[dp + 1] = c[1] * 2.0 - 1.0;
-            out[dp + 2] = c[2] * 2.0 - 1.0;
-            out[dp + 3] = 1.0;
-        }
-    }
-    return out;
+    return convertRgbImage(gpa, rgb, target_w, target_h, true, true);
 }
 
 fn rgbToRgbaF32Crop(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * 4);
-    for (0..target_h) |y| {
-        const sy = @min(y, rgb.height - 1);
-        for (0..target_w) |x| {
-            const sx = @min(x, rgb.width - 1);
-            const sp = (sy * rgb.width + sx) * 3;
-            const dp = (y * target_w + x) * 4;
-            out[dp + 0] = (@as(f32, @floatFromInt(rgb.pixels[sp + 0])) / 255.0) * 2.0 - 1.0;
-            out[dp + 1] = (@as(f32, @floatFromInt(rgb.pixels[sp + 1])) / 255.0) * 2.0 - 1.0;
-            out[dp + 2] = (@as(f32, @floatFromInt(rgb.pixels[sp + 2])) / 255.0) * 2.0 - 1.0;
-            out[dp + 3] = 1.0;
-        }
-    }
-    return out;
+    return convertRgbImage(gpa, rgb, target_w, target_h, false, true);
 }
 
 fn fillGaussian(buf: []f32, seed: u64) void {

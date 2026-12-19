@@ -13,10 +13,9 @@ const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const nemochonk = @import("nemochonk");
 const common = @import("common.zig");
-const sampler_mod = @import("sampler.zig");
-const tool_mask_mod = @import("tool_mask.zig");
-const json_schema_mask = @import("json_schema_mask.zig");
+const decode_policy = @import("decode_policy.zig");
 const drivers = @import("nemochonk_drivers.zig");
+const nc_vision = @import("nemochonk_vision.zig");
 const scheduler = @import("scheduler.zig");
 const vision_http = @import("vision_http.zig");
 const metrics = @import("metrics.zig");
@@ -504,28 +503,11 @@ pub const NemoChonkBackend = struct {
         raw_images: []const vision.RgbImage,
     ) common.Error!common.GenerateStats {
         const sampling_params = req.opts.sampling;
-        const mask = tool_mask_mod.TekkenToolMask.init(
-            req.opts.tool_mode,
-            req.opts.allowed_tools,
-            .{
-                .tool_calls_id = self.tok.tool_calls_id,
-                .call_id_tok = self.tok.call_id_tok,
-                .args_id = self.tok.args_id,
-                .think_open_id = self.tok.think_open_id,
-                .think_close_id = self.tok.think_close_id,
-                .eos_id = self.tok.eos_id,
-            },
-            req.opts.reasoning_effort != .off,
-        );
-        const jmask = json_schema_mask.JsonSchemaMask.init(req.opts.json_schema, self.tok.eos_id, self.tok.think_open_id);
-        const need_hook = !sampling_params.isGreedy() or req.opts.include_entropy or mask.isEnabled() or jmask.isEnabled();
+        const policy = decode_policy.DecodePolicy.initTekken(req.opts, &self.tok);
+        const need_hook = !sampling_params.isGreedy() or req.opts.include_entropy or policy.isConstrained();
         var samp_holder: SamplerAdapter = .{
-            .sampler = sampler_mod.Sampler.init(sampling_params.seed),
-            .params = sampling_params,
+            .policy = policy,
             .tok = &self.tok,
-            .tool_mask = mask,
-            .json_mask = jmask,
-            .compute_entropy = req.opts.include_entropy or !sampling_params.isGreedy(),
         };
         var live_bridge: LiveMetricsBridge = if (req.live_metrics) |ms| .{ .ms = ms, .io = self.io } else .{ .ms = null, .io = self.io };
         const gen_req: nemochonk.serve_adapter.GenerateRequest = .{
@@ -629,13 +611,7 @@ pub const NemoChonkBackend = struct {
         if (req.vram_ceiling_mib != null or req.auto_vram != null) {
             self.arbiter.setBounds(req.vram_ceiling_mib, null, null, null, req.auto_vram);
         }
-        const max_moe_mib = self.adapter.maxHotSlabsMib();
-        const target_moe: ?u64 = if (req.moe_vram_mib) |m|
-            m
-        else if (req.free_mib) |f|
-            (if (f >= max_moe_mib) 0 else max_moe_mib - f)
-        else
-            null;
+        const target_moe = llm_backend.resolveTargetMoeMib(req, self.adapter.maxHotSlabsMib());
         if (target_moe) |m| {
             setMoeMibHook(self, m, true);
         }
@@ -732,7 +708,18 @@ pub const NemoChonkBackend = struct {
                 defer if (embeds_owned) |buf| self.gpa.free(buf);
 
                 if (cs.raw_images.len > 0) {
-                    const prep = self.encodeAndExpandImagesLocked(cs.tokens, cs.raw_images) catch |err| {
+                    const prep = nc_vision.encodeAndExpandImages(
+                        self.gpa,
+                        self.io,
+                        &self.pixtral_enc,
+                        self.model_dir,
+                        self.vram_ceiling_mib,
+                        &self.tok,
+                        self.maxContext(),
+                        self.adapter.eng.stream,
+                        cs.tokens,
+                        cs.raw_images,
+                    ) catch |err| {
                         break :blk .{ .err = mapSessionError(err) };
                     };
                     expanded_owned = prep.expanded;
@@ -846,7 +833,7 @@ pub const NemoChonkBackend = struct {
     }
 
     /// Multi-image 1-pass Pixtral `VQAScore` (`#131`, `#144`): acquires ONE `.vision`
-    /// `VramArbiter` lease and encodes all `images` in one `encodeBatch` pass.
+    /// `VramArbiter` lease and delegates to `nemochonk_vision.scoreBatchLocked`.
     fn scoreVisionBatchImpl(
         ptr: *anyopaque,
         ra: Allocator,
@@ -858,8 +845,8 @@ pub const NemoChonkBackend = struct {
         if (!self.has_vision) return error.CallbackFailed;
         if (images.len == 0 or clauses.len == 0 or out_scores.len < images.len * clauses.len) return error.EmptyPrompt;
 
-        const yes_id = resolveTekkenAnswerTokenId(&self.tok, ra, "Yes", " Yes") orelse return error.CallbackFailed;
-        const no_id = resolveTekkenAnswerTokenId(&self.tok, ra, "No", " No") orelse return error.CallbackFailed;
+        const yes_id = nc_vision.resolveAnswerTokenId(&self.tok, ra, "Yes", " Yes") orelse return error.CallbackFailed;
+        const no_id = nc_vision.resolveAnswerTokenId(&self.tok, ra, "No", " No") orelse return error.CallbackFailed;
 
         const est_bytes = vision.PixtralEncoder.estimateVramBytes(images, .q8_tf32);
         const lease = self.arbiter.acquire(.vision, est_bytes, self.nowMs());
@@ -877,50 +864,21 @@ pub const NemoChonkBackend = struct {
         }
 
         self.context.setCurrent() catch return error.CallbackFailed;
-
-        const pe = self.ensurePixtralEncoderLocked() catch |err| return mapAdapterError(err);
-        const encoded = pe.encodeBatch(self.gpa, images, self.adapter.eng.stream, null) catch |err| switch (err) {
-            error.OutOfMemory, error.VramLimitExceeded => return error.OutOfMemory,
-            else => return error.CallbackFailed,
-        };
-        defer {
-            for (encoded) |*img| img.deinit(self.gpa);
-            self.gpa.free(encoded);
-        }
-
-        const suffixes = try ra.alloc([]const u32, clauses.len);
-        for (clauses, 0..) |clause, i| {
-            const prompt_txt = try vision_http.formatClausePrompt(ra, clause);
-            var suf: std.ArrayList(u32) = .empty;
-            errdefer suf.deinit(ra);
-            try self.tok.encodeInto(ra, prompt_txt, &suf);
-            try suf.append(ra, self.tok.inst_close_id);
-            suffixes[i] = try suf.toOwnedSlice(ra);
-        }
-
-        const raw_logits = try ra.alloc([2]f32, clauses.len);
-        var base_prefix: std.ArrayList(u32) = .empty;
-        defer base_prefix.deinit(ra);
-        for (encoded, 0..) |enc, img_i| {
-            const nt = enc.nTokens();
-            const flat_embeds = try ra.alloc([nemochonk.engine.dim]f32, nt);
-            const src_rows: []const [nemochonk.engine.dim]f32 = @alignCast(std.mem.bytesAsSlice([nemochonk.engine.dim]f32, std.mem.sliceAsBytes(enc.embd)));
-            @memcpy(flat_embeds, src_rows[0..nt]);
-
-            base_prefix.clearRetainingCapacity();
-            try base_prefix.append(ra, self.tok.bos_id);
-            try base_prefix.append(ra, self.tok.settings_open_id);
-            try self.tok.encodeInto(ra, "{\"reasoning_effort\":null}", &base_prefix);
-            try base_prefix.append(ra, self.tok.settings_close_id);
-            try base_prefix.append(ra, self.tok.inst_open_id);
-            try self.tok.appendImageGrid(ra, .{ .nx = enc.nx, .ny = enc.ny }, &base_prefix);
-
-            self.adapter.scoreVisionClauses(base_prefix.items, flat_embeds, self.tok.image_token_id, suffixes, yes_id, no_id, raw_logits) catch |err| return mapAdapterError(err);
-            const dst = out_scores[img_i * clauses.len ..][0..clauses.len];
-            for (raw_logits, 0..) |pair, i| {
-                dst[i] = .{ .logit_yes = pair[0], .logit_no = pair[1], .p_yes = vision_http.calibrateYesProbability(pair[0], pair[1]) };
-            }
-        }
+        return nc_vision.scoreBatchLocked(
+            self.gpa,
+            self.io,
+            ra,
+            &self.pixtral_enc,
+            self.model_dir,
+            self.vram_ceiling_mib,
+            &self.tok,
+            &self.adapter,
+            images,
+            clauses,
+            yes_id,
+            no_id,
+            out_scores,
+        );
     }
 
     fn buildSessionInfoLocked(self: *const NemoChonkBackend, e: *const nemochonk.session_store.SessionEntry) scheduler.SessionInfo {
@@ -942,67 +900,8 @@ pub const NemoChonkBackend = struct {
         };
     }
 
-    const ExpandedVision = struct {
-        expanded: []u32,
-        embeds: [][nemochonk.engine.dim]f32,
-    };
-
-    fn encodeAndExpandImagesLocked(
-        self: *NemoChonkBackend,
-        prompt_ids: []const u32,
-        raw_images: []const vision.RgbImage,
-    ) nemochonk.serve_adapter.Error!ExpandedVision {
-        const pe = try self.ensurePixtralEncoderLocked();
-        const encoded = pe.encodeBatch(self.gpa, raw_images, self.adapter.eng.stream, null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.VramLimitExceeded => return error.VramLimitExceeded,
-            else => return error.CallbackFailed,
-        };
-        defer {
-            for (encoded) |*img| img.deinit(self.gpa);
-            self.gpa.free(encoded);
-        }
-
-        const grids = try self.gpa.alloc(tokenizer.tekken.ImageGrid, encoded.len);
-        defer self.gpa.free(grids);
-        var total_img_toks: usize = 0;
-        for (encoded, 0..) |img, i| {
-            grids[i] = .{ .nx = img.nx, .ny = img.ny };
-            total_img_toks += img.nTokens();
-        }
-
-        const expanded = try self.tok.expandImagePlaceholders(self.gpa, prompt_ids, grids);
-        errdefer self.gpa.free(expanded);
-        if (expanded.len >= self.maxContext()) return error.ContextExceeded;
-
-        const flat_embeds = try self.gpa.alloc([nemochonk.engine.dim]f32, total_img_toks);
-        var cursor: usize = 0;
-        for (encoded) |img| {
-            const nt: usize = img.nTokens();
-            const src_rows: []const [nemochonk.engine.dim]f32 = @alignCast(std.mem.bytesAsSlice([nemochonk.engine.dim]f32, std.mem.sliceAsBytes(img.embd)));
-            @memcpy(flat_embeds[cursor .. cursor + nt], src_rows[0..nt]);
-            cursor += nt;
-        }
-        return .{ .expanded = expanded, .embeds = flat_embeds };
-    }
-
     fn nowMs(self: *const NemoChonkBackend) i64 {
         return @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
-    }
-
-    fn ensurePixtralEncoderLocked(self: *NemoChonkBackend) nemochonk.serve_adapter.Error!*vision.PixtralEncoder {
-        if (self.pixtral_enc) |*pe| {
-            pe.vram_ceiling_bytes = self.vram_ceiling_mib << 20;
-            return pe;
-        }
-        var pe = vision.PixtralEncoder.open(self.gpa, self.io, self.model_dir, .q8_tf32, 0) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.VramLimitExceeded => return error.VramLimitExceeded,
-            else => return error.CallbackFailed,
-        };
-        pe.vram_ceiling_bytes = self.vram_ceiling_mib << 20;
-        self.pixtral_enc = pe;
-        return &self.pixtral_enc.?;
     }
 
     fn runLockedGenerate(
@@ -1050,7 +949,18 @@ pub const NemoChonkBackend = struct {
         defer if (session_combined) |buf| self.gpa.free(buf);
 
         if (raw_images.len > 0) {
-            const prep = try self.encodeAndExpandImagesLocked(prompt_ids, raw_images);
+            const prep = try nc_vision.encodeAndExpandImages(
+                self.gpa,
+                self.io,
+                &self.pixtral_enc,
+                self.model_dir,
+                self.vram_ceiling_mib,
+                &self.tok,
+                self.maxContext(),
+                self.adapter.eng.stream,
+                prompt_ids,
+                raw_images,
+            );
             expanded_owned = prep.expanded;
             embeds_owned = prep.embeds;
             eff_prompt = prep.expanded;
@@ -1113,25 +1023,6 @@ fn mapSessionError(err: nemochonk.serve_adapter.Error) scheduler.Error {
         error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
         else => error.CallbackFailed,
     };
-}
-
-fn resolveTekkenAnswerTokenId(
-    tok: *const TekkenTokenizer,
-    ra: Allocator,
-    primary: []const u8,
-    fallback: []const u8,
-) ?u32 {
-    if (tok.encode(ra, primary, false)) |ids| {
-        if (ids.len >= 1) return ids[0];
-    } else |err| {
-        log.debug("primary Tekken answer token encode failed for '{s}': {t}", .{ primary, err });
-    }
-    if (tok.encode(ra, fallback, false)) |ids| {
-        if (ids.len >= 1) return ids[0];
-    } else |err| {
-        log.debug("fallback Tekken answer token encode failed for '{s}': {t}", .{ fallback, err });
-    }
-    return null;
 }
 
 /// Strips leading `<s>` and optional `[MODEL_SETTINGS]...[/MODEL_SETTINGS]` header
@@ -1289,8 +1180,8 @@ test "SamplerAdapter applies TekkenToolMask and computes top-k entropy (#130) & 
     // #131: Yes/No token resolution + VQAScore calibrated probability.
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const yes_id = resolveTekkenAnswerTokenId(&tok, arena.allocator(), "Yes", " Yes").?;
-    const no_id = resolveTekkenAnswerTokenId(&tok, arena.allocator(), "No", " No").?;
+    const yes_id = nc_vision.resolveAnswerTokenId(&tok, arena.allocator(), "Yes", " Yes").?;
+    const no_id = nc_vision.resolveAnswerTokenId(&tok, arena.allocator(), "No", " No").?;
     try std.testing.expectEqual(@as(u32, 40), yes_id);
     try std.testing.expectEqual(@as(u32, 41), no_id);
     try std.testing.expect(vision_http.calibrateYesProbability(4.5, 0.5) > 0.98);
@@ -1298,18 +1189,13 @@ test "SamplerAdapter applies TekkenToolMask and computes top-k entropy (#130) & 
 
     // #130: SamplerAdapter masks [TOOL_CALLS] under mode=none and computes finite top-k entropy.
     var samp: SamplerAdapter = .{
-        .sampler = sampler_mod.Sampler.init(42),
-        .params = .{ .temperature = 0.0 },
+        .policy = decode_policy.DecodePolicy.initTekken(.{
+            .sampling = .{ .temperature = 0.0, .seed = 42 },
+            .tool_mode = .none,
+            .reasoning_effort = .off,
+            .include_entropy = true,
+        }, &tok),
         .tok = &tok,
-        .tool_mask = tool_mask_mod.TekkenToolMask.init(.none, &.{}, .{
-            .tool_calls_id = tok.tool_calls_id,
-            .call_id_tok = tok.call_id_tok,
-            .args_id = tok.args_id,
-            .think_open_id = tok.think_open_id,
-            .think_close_id = tok.think_close_id,
-            .eos_id = tok.eos_id,
-        }, false),
-        .compute_entropy = true,
     };
     const hook = samp.asHook();
     try std.testing.expect(hook.blocksTop1(tok.tool_calls_id, false));

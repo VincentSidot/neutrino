@@ -5,31 +5,18 @@ const std = @import("std");
 const tokenizer = @import("tokenizer");
 const nemochonk = @import("nemochonk");
 const common = @import("common.zig");
-const sampler_mod = @import("sampler.zig");
+const decode_policy = @import("decode_policy.zig");
 const tool_call = @import("tool_call.zig");
-const tool_mask_mod = @import("tool_mask.zig");
-const json_schema_mask = @import("json_schema_mask.zig");
 const metrics = @import("metrics.zig");
 const llm_backend = @import("llm_backend.zig");
 
 const Allocator = std.mem.Allocator;
 const TekkenTokenizer = tokenizer.tekken.TekkenTokenizer;
 
-fn tekkenPieceFn(ctx: *const anyopaque, id: u32) []const u8 {
-    const tok: *const TekkenTokenizer = @ptrCast(@alignCast(ctx));
-    if (id >= tok.vocab_size or tok.is_special[id]) return "";
-    return tok.piece(id);
-}
-
-/// Bridges `Sampler`, `TekkenToolMask` (`#130`), and `JsonSchemaMask` (`#143`)
-/// into `nemochonk.serve_adapter.SampleHook`.
+/// Thin `SampleHook` bridge forwarding NemoChonk sampling & masking to shared `DecodePolicy` (`#130`, `#143`).
 pub const SamplerAdapter = struct {
-    sampler: sampler_mod.Sampler,
-    params: sampler_mod.Params,
+    policy: decode_policy.DecodePolicy,
     tok: *const TekkenTokenizer,
-    tool_mask: tool_mask_mod.TekkenToolMask = .{},
-    json_mask: json_schema_mask.JsonSchemaMask = .{},
-    compute_entropy: bool = false,
 
     /// Returns a `SampleHook` vtable pointing to `self`.
     pub fn asHook(self: *SamplerAdapter) nemochonk.serve_adapter.SampleHook {
@@ -48,50 +35,38 @@ pub const SamplerAdapter = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
+    fn vocabView(self: *const SamplerAdapter) decode_policy.VocabView {
+        return .{ .tekken = .{ .bytes = self.tok.id_to_bytes, .is_special = self.tok.is_special } };
+    }
+
     fn sampleTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?nemochonk.serve_adapter.SampleOutcome {
-        const self = castSelf(ctx);
-        if ((self.tool_mask.isEnabled() or self.json_mask.isEnabled()) and !in_thinking) return null;
-        var ent: f32 = std.math.nan(f32);
-        const tok = self.sampler.sampleFromTopK(ids, vals, self.params, pos, if (self.compute_entropy) &ent else null) orelse return null;
-        return .{ .token = tok, .entropy = ent };
+        const res = castSelf(ctx).policy.sampleTopK(ids, vals, pos, in_thinking) orelse return null;
+        return .{ .token = res.token, .entropy = res.entropy };
     }
 
     fn sampleFn(ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) nemochonk.serve_adapter.SampleOutcome {
         const self = castSelf(ctx);
-        if (self.tool_mask.isEnabled() and !in_thinking) {
-            self.tool_mask.applyMask(logits, self.tok.id_to_bytes, self.tok.is_special, in_thinking);
-        }
-        if (self.json_mask.isEnabled() and !in_thinking) {
-            self.json_mask.applyMask(logits, tekkenPieceFn, self.tok, in_thinking);
-        }
-        if (self.compute_entropy) {
-            const res = self.sampler.sampleAtWithEntropy(logits, self.params, pos);
-            return .{ .token = res.token, .entropy = res.entropy };
-        }
-        return .{ .token = self.sampler.sampleAt(logits, self.params, pos) };
+        const res = self.policy.sampleLogits(logits, pos, self.vocabView(), in_thinking);
+        return .{ .token = res.token, .entropy = res.entropy };
     }
 
     fn needsHostLogitsFn(ctx: *anyopaque, in_thinking: bool) bool {
-        const self = castSelf(ctx);
-        return self.tool_mask.needsHostLogits(in_thinking) or self.json_mask.needsHostLogits(in_thinking);
+        return castSelf(ctx).policy.needsHostLogits(in_thinking);
     }
 
     fn blocksTop1Fn(ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool {
-        const self = castSelf(ctx);
-        return self.tool_mask.blocksTop1(top1_tok, in_thinking) or self.json_mask.needsHostLogits(in_thinking);
+        return castSelf(ctx).policy.blocksTop1(top1_tok, in_thinking);
     }
 
     fn triggersBoundaryFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool {
         const self = castSelf(ctx);
-        if (self.json_mask.isEnabled() and tok_id == self.tok.think_close_id) return true;
-        return self.tool_mask.triggersBoundary(tok_id, in_thinking);
+        const next_thinking = if (tok_id == self.tok.think_close_id) false else if (tok_id == self.tok.think_open_id) true else in_thinking;
+        return self.policy.triggersMtpBoundary(tok_id, in_thinking, next_thinking);
     }
 
     fn onCommittedFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) void {
         const self = castSelf(ctx);
-        const piece = self.tok.piece(tok_id);
-        self.tool_mask.onToken(tok_id, piece, in_thinking);
-        self.json_mask.onCommitted(tok_id, piece, in_thinking);
+        self.policy.onCommitted(tok_id, self.tok.piece(tok_id), in_thinking);
     }
 };
 

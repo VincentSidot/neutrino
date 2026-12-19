@@ -16,7 +16,15 @@
 const std = @import("std");
 const log = std.log.scoped(.tts);
 const cuda = @import("cuda");
+const st_loader = @import("weights").safetensors_loader;
+const audio_root = @import("../root.zig");
 const safetensors = @import("safetensors.zig");
+const ops = @import("voxtream3_ops.zig");
+
+const launchAddScale = ops.launchAddScale;
+const launchRopeInterleaved = ops.launchRope;
+const launchGqaBatched = ops.launchGqa;
+const launchMatmulQ80Dp4a = ops.launchMatmulQ80;
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -544,7 +552,7 @@ pub const MimiDecoder = struct {
         const n_cols: usize = @intCast(info.shape[0]);
         const k_dim: usize = @intCast(info.shape[1]);
         const n_blocks: usize = k_dim / 32;
-        const row_bytes: usize = k_dim + n_blocks * 2;
+        const row_bytes: usize = st_loader.q8RowBytes(k_dim);
 
         const vals = try self.sf.readTensorF32(self.gpa, self.io, name);
         defer self.gpa.free(vals);
@@ -573,12 +581,13 @@ pub const MimiDecoder = struct {
         }
     }
 
-    /// Packs Conv1D `[c_out, c_in, k_size]` F32 weights into coalesced FP16 `[c_out, k_size, c_in]`.
-    fn copyConvWeightFp16Into(self: *const MimiDecoder, dst: []u8, offset: u64, name: []const u8) Error!void {
+    /// Packs Conv1D (`transposed = false`: `[c_out, c_in, k_size]`) or ConvTranspose1D
+    /// (`transposed = true`: `[c_in, c_out, k_size]`) F32 weights into coalesced FP16 `[c_out, k_size, c_in]`.
+    fn copyConvWeightFp16Layout(self: *const MimiDecoder, dst: []u8, offset: u64, name: []const u8, comptime transposed: bool) Error!void {
         const info = try self.sf.get(name);
         if (info.ndim != 3) return error.InvalidMimiWeights;
-        const c_out: usize = @intCast(info.shape[0]);
-        const c_in: usize = @intCast(info.shape[1]);
+        const c_out: usize = @intCast(if (transposed) info.shape[1] else info.shape[0]);
+        const c_in: usize = @intCast(if (transposed) info.shape[0] else info.shape[1]);
         const k_size: usize = @intCast(info.shape[2]);
 
         const vals = try self.sf.readTensorF32(self.gpa, self.io, name);
@@ -587,30 +596,7 @@ pub const MimiDecoder = struct {
         for (0..c_out) |oc| {
             for (0..c_in) |ic| {
                 for (0..k_size) |k| {
-                    const src_idx = (oc * c_in + ic) * k_size + k;
-                    const dst_idx = (oc * k_size + k) * c_in + ic;
-                    const h_bits: u16 = @bitCast(@as(f16, @floatCast(vals[src_idx])));
-                    std.mem.writeInt(u16, dst[base + dst_idx * 2 ..][0..2], h_bits, .little);
-                }
-            }
-        }
-    }
-
-    /// Packs ConvTranspose1D `[c_in, c_out, k_size]` F32 weights into coalesced FP16 `[c_out, k_size, c_in]`.
-    fn copyConvTrWeightFp16Into(self: *const MimiDecoder, dst: []u8, offset: u64, name: []const u8) Error!void {
-        const info = try self.sf.get(name);
-        if (info.ndim != 3) return error.InvalidMimiWeights;
-        const c_in: usize = @intCast(info.shape[0]);
-        const c_out: usize = @intCast(info.shape[1]);
-        const k_size: usize = @intCast(info.shape[2]);
-
-        const vals = try self.sf.readTensorF32(self.gpa, self.io, name);
-        defer self.gpa.free(vals);
-        const base: usize = @intCast(offset);
-        for (0..c_in) |ic| {
-            for (0..c_out) |oc| {
-                for (0..k_size) |k| {
-                    const src_idx = (ic * c_out + oc) * k_size + k;
+                    const src_idx = if (transposed) (ic * c_out + oc) * k_size + k else (oc * c_in + ic) * k_size + k;
                     const dst_idx = (oc * k_size + k) * c_in + ic;
                     const h_bits: u16 = @bitCast(@as(f16, @floatCast(vals[src_idx])));
                     std.mem.writeInt(u16, dst[base + dst_idx * 2 ..][0..2], h_bits, .little);
@@ -621,21 +607,21 @@ pub const MimiDecoder = struct {
 
     fn copyConvFp16Into(self: *const MimiDecoder, dst: []u8, c: ConvOffsets, prefix: []const u8) Error!void {
         var nbuf: [128]u8 = undefined;
-        try self.copyConvWeightFp16Into(dst, c.w, try fmtName(&nbuf, "{s}.weight", .{prefix}));
+        try self.copyConvWeightFp16Layout(dst, c.w, try fmtName(&nbuf, "{s}.weight", .{prefix}), false);
         try self.copyTensorInto(dst, c.b, try fmtName(&nbuf, "{s}.bias", .{prefix}));
     }
 
     fn copyConvTrFp16Into(self: *const MimiDecoder, dst: []u8, c: ConvOffsets, prefix: []const u8) Error!void {
         var nbuf: [128]u8 = undefined;
-        try self.copyConvTrWeightFp16Into(dst, c.w, try fmtName(&nbuf, "{s}.weight", .{prefix}));
+        try self.copyConvWeightFp16Layout(dst, c.w, try fmtName(&nbuf, "{s}.weight", .{prefix}), true);
         try self.copyTensorInto(dst, c.b, try fmtName(&nbuf, "{s}.bias", .{prefix}));
     }
 
     fn copyResFp16Into(self: *const MimiDecoder, dst: []u8, r: ResBlockOffsets, prefix: []const u8) Error!void {
         var nbuf: [128]u8 = undefined;
-        try self.copyConvWeightFp16Into(dst, r.c1.w, try fmtName(&nbuf, "{s}.block.1.conv.conv.weight", .{prefix}));
+        try self.copyConvWeightFp16Layout(dst, r.c1.w, try fmtName(&nbuf, "{s}.block.1.conv.conv.weight", .{prefix}), false);
         try self.copyTensorInto(dst, r.c1.b, try fmtName(&nbuf, "{s}.block.1.conv.conv.bias", .{prefix}));
-        try self.copyConvWeightFp16Into(dst, r.c2.w, try fmtName(&nbuf, "{s}.block.3.conv.conv.weight", .{prefix}));
+        try self.copyConvWeightFp16Layout(dst, r.c2.w, try fmtName(&nbuf, "{s}.block.3.conv.conv.weight", .{prefix}), false);
         try self.copyTensorInto(dst, r.c2.b, try fmtName(&nbuf, "{s}.block.3.conv.conv.bias", .{prefix}));
     }
 };
@@ -645,7 +631,7 @@ fn fmtName(buf: *[128]u8, comptime fmt: []const u8, args: anytype) Error![]const
 }
 
 fn align256(v: u64) u64 {
-    return (v + 255) & ~@as(u64, 255);
+    return audio_root.alignUp(v, 256);
 }
 
 fn allocOffset(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Error!u64 {
@@ -666,10 +652,9 @@ fn allocOffsetQ80(cursor: *u64, sf: *const SafetensorsFile, name: []const u8) Er
     const info = try sf.get(name);
     if (info.ndim != 2 or (info.shape[1] % 32) != 0) return error.InvalidMimiWeights;
     const n_cols = info.shape[0];
-    const k_dim = info.shape[1];
-    const row_bytes = k_dim + (k_dim / 32) * 2;
+    const k_dim: usize = @intCast(info.shape[1]);
     const off = align256(cursor.*);
-    cursor.* = off + n_cols * row_bytes;
+    cursor.* = off + n_cols * @as(u64, st_loader.q8RowBytes(k_dim));
     return off;
 }
 
@@ -838,35 +823,19 @@ fn runStreamingConv1dFp16(
 ) cuda.Error!void {
     const tp: u32 = k_size - 1;
     if (tp > 0) {
-        const total = c_in * (tp + t_len);
-        const grid = (total + 255) / 256;
-        var a_s = prev_in;
-        var a_i = inp;
-        var a_c = cat_buf;
-        var a_n = prev_out;
-        var a_cd = c_in;
-        var a_tp = tp;
-        var a_tl = t_len;
-        var params = [_]?*anyopaque{ &a_s, &a_i, &a_c, &a_n, &a_cd, &a_tp, &a_tl };
-        try cuda.launchRaw(fns.prep_conv_in, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
+        const grid = (c_in * (tp + t_len) + 255) / 256;
+        try cuda.launch(fns.prep_conv_in, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, .{
+            prev_in, inp, cat_buf, prev_out, c_in, tp, t_len,
+        });
     }
     const conv_in = if (tp > 0) cat_buf else inp;
     const t_in: u32 = t_len + tp;
     const gx: u32 = if (c_out == 1) (t_len + 63) / 64 else (c_out + 3) / 4;
     const gy: u32 = if (c_out == 1) 1 else (t_len + 3) / 4;
     const bx: u32 = if (c_out == 1) 64 else 128;
-    var b_i = conv_in;
-    var b_w = w;
-    var b_b = bias;
-    var b_o = out;
-    var b_ci = c_in;
-    var b_ti = t_in;
-    var b_co = c_out;
-    var b_to = t_len;
-    var b_k = k_size;
-    var b_hb: u32 = 1;
-    var params = [_]?*anyopaque{ &b_i, &b_w, &b_b, &b_o, &b_ci, &b_ti, &b_co, &b_to, &b_k, &b_hb };
-    try cuda.launchRaw(fns.causal_conv1d_fp16, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = bx }, .stream = stream }, &params);
+    try cuda.launch(fns.causal_conv1d_fp16, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = bx }, .stream = stream }, .{
+        conv_in, w, bias, out, c_in, t_in, c_out, t_len, k_size, @as(u32, 1),
+    });
 }
 
 fn runResBlock(
@@ -913,22 +882,9 @@ fn launchStreamingConvTrFp16(
 ) cuda.Error!void {
     const t_full = t_in * stride + (k_size - stride);
     const n_blks = (t_full + stride - 1) / stride;
-    const gx = (c_out + 3) / 4;
-    const gz = (n_blks + 3) / 4;
-    var a_i = inp;
-    var a_w = w;
-    var a_b = bias;
-    var a_pi = partial_in;
-    var a_o = out;
-    var a_po = partial_out;
-    var a_ci = c_in;
-    var a_ti = t_in;
-    var a_co = c_out;
-    var a_k = k_size;
-    var a_s = stride;
-    var a_hb = has_bias;
-    var params = [_]?*anyopaque{ &a_i, &a_w, &a_b, &a_pi, &a_o, &a_po, &a_ci, &a_ti, &a_co, &a_k, &a_s, &a_hb };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = stride, .z = gz }, .block = .{ .x = 128 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (c_out + 3) / 4, .y = stride, .z = (n_blks + 3) / 4 }, .block = .{ .x = 128 }, .stream = stream }, .{
+        inp, w, bias, partial_in, out, partial_out, c_in, t_in, c_out, k_size, stride, has_bias,
+    });
 }
 
 fn launchStreamingConvTr(
@@ -949,52 +905,16 @@ fn launchStreamingConvTr(
     stream: ?cuda.Stream,
 ) cuda.Error!void {
     const t_full = t_in * stride + (k_size - stride);
-    const total = c_out * t_full;
-    const grid = (total + 255) / 256;
-    var a_i = inp;
-    var a_w = w;
-    var a_b = bias;
-    var a_pi = partial_in;
-    var a_o = out;
-    var a_po = partial_out;
-    var a_ci = c_in;
-    var a_ti = t_in;
-    var a_co = c_out;
-    var a_k = k_size;
-    var a_s = stride;
-    var a_g = groups;
-    var a_hb = has_bias;
-    var params = [_]?*anyopaque{ &a_i, &a_w, &a_b, &a_pi, &a_o, &a_po, &a_ci, &a_ti, &a_co, &a_k, &a_s, &a_g, &a_hb };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    const grid = (c_out * t_full + 255) / 256;
+    try cuda.launch(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, .{
+        inp, w, bias, partial_in, out, partial_out, c_in, t_in, c_out, k_size, stride, groups, has_bias,
+    });
 }
 
 fn launchElemwise1(func: cuda.Function, buf: DevicePtr, n_elems: u32, stream: ?cuda.Stream) cuda.Error!void {
-    const grid = (n_elems + 255) / 256;
-    var a_b = buf;
-    var a_n = n_elems;
-    var params = [_]?*anyopaque{ &a_b, &a_n };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
-}
-
-fn launchAddScale(
-    func: cuda.Function,
-    dst: DevicePtr,
-    src: DevicePtr,
-    scale: DevicePtr,
-    n_elems: u32,
-    stride: u32,
-    has_scale: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const grid = (n_elems + 255) / 256;
-    var a_d = dst;
-    var a_s = src;
-    var a_sc = scale;
-    var a_n = n_elems;
-    var a_st = stride;
-    var a_hs = has_scale;
-    var params = [_]?*anyopaque{ &a_d, &a_s, &a_sc, &a_n, &a_st, &a_hs };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (n_elems + 255) / 256 }, .block = .{ .x = 256 }, .stream = stream }, .{
+        buf, n_elems,
+    });
 }
 
 fn launchLayerNorm(
@@ -1008,43 +928,9 @@ fn launchLayerNorm(
     eps: f32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    var a_i = inp;
-    var a_w = w;
-    var a_b = b;
-    var a_o = out;
-    var a_d = d_model;
-    var a_e = eps;
-    var params = [_]?*anyopaque{ &a_i, &a_w, &a_b, &a_o, &a_d, &a_e };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 }, .stream = stream }, &params);
-}
-
-fn launchRopeInterleaved(
-    func: cuda.Function,
-    buf: DevicePtr,
-    rope_freqs: DevicePtr,
-    batch_size: u32,
-    seq_len: u32,
-    n_heads: u32,
-    head_dim: u32,
-    pos_start: u32,
-    rope_theta: f32,
-    use_freqs_table: u32,
-    pos_ptr: DevicePtr,
-    pos_flags: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    var a_b = buf;
-    var a_rf = rope_freqs;
-    var a_sl = seq_len;
-    var a_nh = n_heads;
-    var a_hd = head_dim;
-    var a_ps = pos_start;
-    var a_th = rope_theta;
-    var a_uf = use_freqs_table;
-    var a_pp = pos_ptr;
-    var a_pf = pos_flags;
-    var params = [_]?*anyopaque{ &a_b, &a_rf, &a_sl, &a_nh, &a_hd, &a_ps, &a_th, &a_uf, &a_pp, &a_pf };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * seq_len }, .block = .{ .x = 64 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 }, .stream = stream }, .{
+        inp, w, b, out, d_model, eps,
+    });
 }
 
 fn launchSplitQkv(
@@ -1060,64 +946,9 @@ fn launchSplitQkv(
     use_dev_pos: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const total = seq_len * d_model;
-    const grid = (total + 255) / 256;
-    var a_qkv = qkv;
-    var a_q = q_out;
-    var a_k = k_cache;
-    var a_v = v_cache;
-    var a_sl = seq_len;
-    var a_d = d_model;
-    var a_ps = pos_start;
-    var a_pp = pos_ptr;
-    var a_dp = use_dev_pos;
-    var params = [_]?*anyopaque{ &a_qkv, &a_q, &a_k, &a_v, &a_sl, &a_d, &a_ps, &a_pp, &a_dp };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
-}
-
-fn launchGqaBatched(
-    func: cuda.Function,
-    q: DevicePtr,
-    k_cache: DevicePtr,
-    v_cache: DevicePtr,
-    out: DevicePtr,
-    batch_size: u32,
-    q_len: u32,
-    kv_len: u32,
-    max_seq: u32,
-    q_pos_offset: u32,
-    look_ahead: u32,
-    window: u32,
-    prompt_len: u32,
-    prompt_bias: f32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    scale: f32,
-    params_ptr: DevicePtr,
-    dev_mode: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    var a_q = q;
-    var a_k = k_cache;
-    var a_v = v_cache;
-    var a_o = out;
-    var a_ql = q_len;
-    var a_kl = kv_len;
-    var a_ms = max_seq;
-    var a_qo = q_pos_offset;
-    var a_la = look_ahead;
-    var a_w = window;
-    var a_pl = prompt_len;
-    var a_pb = prompt_bias;
-    var a_nh = n_heads;
-    var a_nkv = n_kv_heads;
-    var a_hd = head_dim;
-    var a_sc = scale;
-    var a_pp = params_ptr;
-    var a_dm = dev_mode;
-    var params = [_]?*anyopaque{ &a_q, &a_k, &a_v, &a_o, &a_ql, &a_kl, &a_ms, &a_qo, &a_la, &a_w, &a_pl, &a_pb, &a_nh, &a_nkv, &a_hd, &a_sc, &a_pp, &a_dm };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = n_heads, .y = batch_size * q_len }, .block = .{ .x = 128 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (seq_len * d_model + 255) / 256 }, .block = .{ .x = 256 }, .stream = stream }, .{
+        qkv, q_out, k_cache, v_cache, seq_len, d_model, pos_start, pos_ptr, use_dev_pos,
+    });
 }
 
 fn launchMatmulF32(
@@ -1132,52 +963,13 @@ fn launchMatmulF32(
     has_bias: u32,
     stream: ?cuda.Stream,
 ) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    var a_x = x;
-    var a_w = w;
-    var a_b = bias;
-    var a_y = y;
-    var a_m = m_rows;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var a_hb = has_bias;
-    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = m_rows }, .block = .{ .x = 128 }, .stream = stream }, &params);
-}
-
-fn launchMatmulQ80Dp4a(
-    func: cuda.Function,
-    x: DevicePtr,
-    w: DevicePtr,
-    bias: DevicePtr,
-    y: DevicePtr,
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-    has_bias: u32,
-    stream: ?cuda.Stream,
-) cuda.Error!void {
-    const gx = (n_cols + 3) / 4;
-    const gy = (m_rows + 7) / 8;
-    var a_x = x;
-    var a_w = w;
-    var a_b = bias;
-    var a_y = y;
-    var a_m = m_rows;
-    var a_n = n_cols;
-    var a_k = k_dim;
-    var a_hb = has_bias;
-    var params = [_]?*anyopaque{ &a_x, &a_w, &a_b, &a_y, &a_m, &a_n, &a_k, &a_hb };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 128 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (n_cols + 3) / 4, .y = m_rows }, .block = .{ .x = 128 }, .stream = stream }, .{
+        x, w, bias, y, m_rows, n_cols, k_dim, has_bias,
+    });
 }
 
 fn launchTranspose2d(func: cuda.Function, inp: DevicePtr, out: DevicePtr, rows: u32, cols: u32, stream: ?cuda.Stream) cuda.Error!void {
-    const total = rows * cols;
-    const grid = (total + 255) / 256;
-    var a_i = inp;
-    var a_o = out;
-    var a_r = rows;
-    var a_c = cols;
-    var params = [_]?*anyopaque{ &a_i, &a_o, &a_r, &a_c };
-    try cuda.launchRaw(func, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .stream = stream }, &params);
+    try cuda.launch(func, .{ .grid = .{ .x = (rows * cols + 255) / 256 }, .block = .{ .x = 256 }, .stream = stream }, .{
+        inp, out, rows, cols,
+    });
 }

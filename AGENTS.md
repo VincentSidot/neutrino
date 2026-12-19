@@ -111,6 +111,7 @@ GPU & reference harnesses (pass `-Dmodel=<gguf> -Dref=<ref_dir>` for Qwen4):
   (`-Denable-tts=true`), `test-jev`.
 - Image Gen: `test-image-gen-lot1`, `test-image-gen-vae`, `test-image-gen-dit`,
   `test-image-gen-e2e`, `test-ideogram46`.
+- Local RAG & CPU Guard: `test-rag`, `test-rag-unit`, `sass-rag`, `test-guard`, `test-guard-unit`.
 
 Tickets live in `.tickets/` and are managed with `tools/ticket.py` (`list`,
 `show <id>`, `new`, `note <id>`, `close <id>`, `refs`, `check`). Git hooks in

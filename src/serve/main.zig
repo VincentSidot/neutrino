@@ -5,6 +5,8 @@ const std = @import("std");
 const serve = @import("serve");
 const audio = @import("audio");
 const image_gen = @import("image_gen");
+const rag = @import("rag");
+const guard = @import("guard");
 const serve_options = @import("serve_options");
 
 const log = std.log.scoped(.serve);
@@ -22,8 +24,9 @@ const prefill_images = @import("prefill_images").images;
 const vision_kernel_image: [:0]const u8 = @embedFile("vision_kernel_image");
 const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
 const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
+const rag_kernel_image: [:0]const u8 = @embedFile("rag_kernel_image");
 
-const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.nemochonk_backend.Error || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error;
+const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.nemochonk_backend.Error || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error || rag.engine.Error || guard.deberta_cpu.Error;
 
 /// Shared container owning optional auxiliary multimodal engines (STT/TTS/Jev/ImageGen)
 /// registered with a `VramArbiter` (used by both Qwen4 multi-client and NemoChonk modes).
@@ -38,8 +41,14 @@ const AuxEngines = struct {
     image_backend: ?image_gen.ImageGenBackend = null,
     image_pipe2: ?image_gen.AutoPipeline = null,
     image_backend2: ?image_gen.ImageGenBackend = null,
+    rag_embed: ?rag.Qwen3RagEngine = null,
+    rag_rerank: ?rag.Qwen3RagEngine = null,
+    guard_engine: ?guard.DebertaGuard = null,
 
     fn deinit(self: *AuxEngines, gpa: std.mem.Allocator) void {
+        if (self.guard_engine) |*e| e.deinit();
+        if (self.rag_rerank) |*e| e.deinit();
+        if (self.rag_embed) |*e| e.deinit();
         if (self.image_pipe2) |*p| p.deinit(gpa);
         if (self.image_pipe) |*p| p.deinit(gpa);
         if (self.jev_engine) |*e| e.deinit();
@@ -176,6 +185,58 @@ const AuxEngines = struct {
             self.image_backend2 = self.image_pipe2.?.backend();
             log.info("loaded secondary {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ self.image_pipe2.?.familyName(), dp2 });
         }
+
+        if (cfg.embed_model) |ep| {
+            self.rag_embed = try rag.Qwen3RagEngine.open(gpa, io, ep, rag_kernel_image);
+            self.rag_embed.?.keep_warm_in_vram = cfg.rag_ttl_s > 0;
+            self.rag_embed.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
+            self.rag_embed.?.residency_hook = arbiter.asResourceIdHook(.rag_embed);
+            arbiter.registerResource(.rag_embed, .{
+                .initial_state = .cold,
+                .pinned_bytes = 0,
+                .typical_vram_bytes = self.rag_embed.?.weights_bytes,
+                .idle_ttl_ms = cfg.rag_ttl_s * 1000,
+                .reload_cost_ms = 60.0,
+                .evict_ctx = &self.rag_embed.?,
+                .evictFn = rag.Qwen3RagEngine.evictCallback,
+            });
+            log.info("loaded Qwen3-Embedding RAG from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ ep, cfg.rag_ttl_s });
+        }
+
+        if (cfg.rerank_model) |rp| {
+            self.rag_rerank = try rag.Qwen3RagEngine.open(gpa, io, rp, rag_kernel_image);
+            self.rag_rerank.?.keep_warm_in_vram = cfg.rag_ttl_s > 0;
+            self.rag_rerank.?.vram_ceiling_bytes = cfg.vram_max * (1 << 20);
+            self.rag_rerank.?.residency_hook = arbiter.asResourceIdHook(.rag_rerank);
+            arbiter.registerResource(.rag_rerank, .{
+                .initial_state = .cold,
+                .pinned_bytes = 0,
+                .typical_vram_bytes = self.rag_rerank.?.weights_bytes,
+                .idle_ttl_ms = cfg.rag_ttl_s * 1000,
+                .reload_cost_ms = 60.0,
+                .evict_ctx = &self.rag_rerank.?,
+                .evictFn = rag.Qwen3RagEngine.evictCallback,
+            });
+            log.info("loaded Qwen3-Reranker RAG from {s} (0 MiB VRAM at rest, ttl={d}s)", .{ rp, cfg.rag_ttl_s });
+        }
+
+        if (cfg.guard_model) |gp| {
+            self.guard_engine = try guard.DebertaGuard.open(gpa, io, gp, 0);
+            log.info("loaded DeBERTa CPU prompt-injection guard from {s} (0 MiB VRAM)", .{gp});
+        }
+    }
+
+    fn ragCtx(self: *AuxEngines) serve.rag_http.RagContext {
+        return .{
+            .embed = if (self.rag_embed) |*e| e else null,
+            .rerank = if (self.rag_rerank) |*e| e else null,
+        };
+    }
+
+    fn guardCtx(self: *AuxEngines) serve.guard_http.GuardContext {
+        return .{
+            .engine = if (self.guard_engine) |*e| e else null,
+        };
     }
 
     fn audioCtx(self: *const AuxEngines) serve.audio_http.AudioContext {
@@ -296,6 +357,8 @@ pub fn main(init: std.process.Init) Error!void {
             .max_vram_ceiling_mib = cfg.vram_max,
             .audio_ctx = aux.audioCtx(),
             .image_ctx = aux.imageCtx(),
+            .rag_ctx = aux.ragCtx(),
+            .guard_ctx = aux.guardCtx(),
         });
         return;
     }
@@ -365,6 +428,8 @@ pub fn main(init: std.process.Init) Error!void {
             .max_vram_ceiling_mib = cfg.vram_max,
             .audio_ctx = aux.audioCtx(),
             .image_ctx = aux.imageCtx(),
+            .rag_ctx = aux.ragCtx(),
+            .guard_ctx = aux.guardCtx(),
         };
         var hub = serve.hub.MultiClientHub.init(gpa, io, &sched, http_cfg);
         defer hub.deinit();

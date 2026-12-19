@@ -97,6 +97,12 @@ pub const FileConfig = struct {
     image2_vae: ?[]const u8 = null,
     image2_te: ?[]const u8 = null,
     image2_tokenizer: ?[]const u8 = null,
+
+    // Local RAG & CPU Guard (`#145`, `#142`)
+    embed_model: ?[]const u8 = null,
+    rerank_model: ?[]const u8 = null,
+    rag_ttl_s: ?u64 = null,
+    guard_model: ?[]const u8 = null,
 };
 
 /// Fully resolved `neutrino-serve` runtime configuration.
@@ -160,6 +166,12 @@ pub const ServeConfig = struct {
     image2_vae: ?[]const u8 = null,
     image2_te: ?[]const u8 = null,
     image2_tokenizer: ?[]const u8 = null,
+
+    // Local RAG & CPU Guard (`#145`, `#142`)
+    embed_model: ?[]const u8 = null,
+    rerank_model: ?[]const u8 = null,
+    rag_ttl_s: u64 = 120,
+    guard_model: ?[]const u8 = null,
 
     /// Returns a `ServeConfig` populated with built-in defaults.
     pub fn initDefaults(default_model_path: []const u8) ServeConfig {
@@ -395,6 +407,10 @@ pub fn applyFileConfig(
     if (file_cfg.image2_vae) |v| cfg.image2_vae = try expandTilde(arena, v, home_dir);
     if (file_cfg.image2_te) |v| cfg.image2_te = try expandTilde(arena, v, home_dir);
     if (file_cfg.image2_tokenizer) |v| cfg.image2_tokenizer = try expandTilde(arena, v, home_dir);
+    if (file_cfg.embed_model) |v| cfg.embed_model = try expandTilde(arena, v, home_dir);
+    if (file_cfg.rerank_model) |v| cfg.rerank_model = try expandTilde(arena, v, home_dir);
+    if (file_cfg.rag_ttl_s) |v| cfg.rag_ttl_s = v;
+    if (file_cfg.guard_model) |v| cfg.guard_model = try expandTilde(arena, v, home_dir);
 }
 
 fn flagTakesValue(arg: []const u8) bool {
@@ -441,6 +457,10 @@ fn flagTakesValue(arg: []const u8) bool {
         "--image2-vae",
         "--image2-te",
         "--image2-tokenizer",
+        "--embed-model",
+        "--rerank-model",
+        "--rag-ttl-s",
+        "--guard-model",
     };
     for (value_flags) |f| {
         if (std.mem.eql(u8, arg, f)) return true;
@@ -649,6 +669,22 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.image2_tokenizer = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--embed-model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.embed_model = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--rerank-model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.rerank_model = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--rag-ttl-s")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.rag_ttl_s = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--guard-model")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.guard_model = try expandTilde(arena, args[i], home_dir);
         } else {
             if (log_errors) {
                 log.err("unknown argument: {s}", .{arg});

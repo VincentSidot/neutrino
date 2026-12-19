@@ -68,4 +68,12 @@
     // .image2_vae = "~/models/image/flux2_vae.safetensors",
     // .image2_te = "~/models/image/qwen3_vl_8b_int8.safetensors", // optional: defaults to image_te
     // .image2_tokenizer = "~/models/image/tokenizer", // optional: defaults to image_tokenizer
+
+    // --- Native Local RAG (`POST /v1/embeddings`, `POST /v1/rerank`, 0 MiB VRAM at rest, `#145`) ---
+    // .embed_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/<rev>",
+    // .rerank_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Reranker-0.6B/snapshots/<rev>",
+    // .rag_ttl_s = 120,
+
+    // --- Fast CPU Indirect Prompt-Injection Guard (`POST /v1/guard/scan`, 0 MiB VRAM, `#142`) ---
+    // .guard_model = "~/.cache/huggingface/hub/models--ProtectAI--deberta-v3-base-prompt-injection-v2/snapshots/<rev>",
 }

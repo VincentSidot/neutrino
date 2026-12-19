@@ -1,7 +1,7 @@
 ---
 id: 142
 title: Evaluate & prototype Meta Prompt Guard 2 (22M/86M) fast CPU indirect prompt-injection scanner
-status: OPEN
+status: CLOSED
 priority: low
 area: runtime
 target: agent-security
@@ -20,6 +20,7 @@ Evaluate and optionally prototype **Meta Prompt Guard 2 (`22M` / `86M` DeBERTa/m
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Evaluated & implemented pure-Zig multithreaded SIMD CPU DebertaV2ForSequenceClassification indirect prompt-injection scanner (src/guard/, 0 MiB GPU VRAM, SentencePiece Unigram Viterbi + Q8_0 weights + precomputed relative-position projections, dynamic config.json compatible with both Apache-2.0 ProtectAI/deberta-v3-base-prompt-injection-v2 and gated meta-llama/Llama-Prompt-Guard-2-{22M,86M} which returned HF 403 manual gate). Verified 18/18 (100%) prediction & exact token-count match vs PyTorch FP32 (max_prob_diff=0.030, 60-99 ms on 86M CPU, 0 MiB VRAM). Because English-only ProtectAI v2 showed 8/8 recall but 30% FPR on French/code comments, wired as standalone POST /v1/guard/scan (src/serve/guard_http.zig) + advisory guard_score signal in POST /v1/judge + GET /v1/capabilities guard.prompt_injection, verified live alongside NemoChonk-95B.
 
 ## Attachments
 

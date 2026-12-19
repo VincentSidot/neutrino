@@ -39,6 +39,10 @@ pub const audio_http = @import("audio_http.zig");
 pub const image_http = @import("image_http.zig");
 /// Native 1-pass `VQAScore` `/v1/vision/score` HTTP handler (`#113`).
 pub const vision_http = @import("vision_http.zig");
+/// OpenAI-compatible `/v1/embeddings` and `/v1/rerank` HTTP handlers (`#145`).
+pub const rag_http = @import("rag_http.zig");
+/// Fast CPU indirect prompt-injection `/v1/guard/scan` HTTP handler (`#142`).
+pub const guard_http = @import("guard_http.zig");
 /// Per-request `X-Request-Id` cancellation registry (`#141`).
 pub const cancel_registry = @import("cancel_registry.zig");
 /// Stateless 1-pass calibrated decision judge (`POST /v1/judge`, `#141`).
@@ -88,6 +92,8 @@ test {
     _ = audio_http;
     _ = image_http;
     _ = vision_http;
+    _ = rag_http;
+    _ = guard_http;
     _ = cancel_registry;
     _ = judge_http;
     _ = json_schema_mask;

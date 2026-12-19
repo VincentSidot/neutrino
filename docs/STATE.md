@@ -52,6 +52,29 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `/v1/images/edits` (`"model"` selection, low-denoise `img2img` refinement
      `denoise` in `0.05..1.0`, and single-window multi-seed macro-batching
      `seeds`/`n` in `1..8`), and `GET /v1/capabilities`.
+   - **Native Local RAG (`--embed-model` / `--rerank-model` / `--rag-ttl-s`, `src/rag/`, `#145`)**:
+     Shared pure-Zig NVPTX `Qwen3-0.6B` `Q8_0` (`IMMA.16832`, **9 kernels, `0`
+     SASS spills**, mmap cold `embed_tokens`, packed variable-length batches)
+     powering both OpenAI-compatible `POST /v1/embeddings` (L2-normalized
+     `1024`-dim + MRL `dimensions` truncation, mean cosine **`0.99915`** vs
+     PyTorch FP32, **`64.54 ms` / `35,451 tok/s`** for 64 chunks = `~1.0 ms`/chunk,
+     `579 MiB` active) and `POST /v1/rerank` (`yes`/`no` logit score `0.99998`
+     / `0.87565` / `0.00002`, `<= 0.002` diff vs PyTorch FP32, `23.83 ms` for 4
+     docs), held at **`0.00 MiB` VRAM at rest** under `VramArbiter` (`.rag_embed`,
+     `.rag_rerank`) with live TTL eviction (`21,512 MiB` peak alongside
+     NemoChonk-95B) and advertised via `rag: { embeddings, rerank }` in
+     `GET /v1/capabilities`.
+   - **Fast CPU Indirect Prompt-Injection Guard (`--guard-model`, `src/guard/`, `#142`)**:
+     Zero-VRAM pure-Zig multithreaded SIMD CPU `DebertaV2ForSequenceClassification`
+     (`src/guard/unigram.zig` SentencePiece Unigram Viterbi + `Q8_0` weights +
+     precomputed relative-position projections, dynamic `config.json` compatible
+     with both Apache-2.0 `ProtectAI/deberta-v3-base-prompt-injection-v2` and
+     Meta `Llama-Prompt-Guard-2-{22M,86M}`). Verified **`18/18` (`100 %`)**
+     prediction agreement & exact token-count match vs PyTorch FP32 (`max_prob_diff
+     = 0.030`, `60–99 ms` on 86M CPU = `0 MiB` VRAM; `8/8` recall, `30 %` FPR on
+     French/code on English-only ProtectAI v2, so wired as standalone
+     `POST /v1/guard/scan` + advisory `guard_score` signal inside `POST /v1/judge`,
+     advertised via `guard: { prompt_injection }` in `GET /v1/capabilities`).
 3. **NemoChonk-Nano-95B-A7B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, Mistral
    Large 5 / ML5, `src/nemochonk/`, `#116`, `#121`, `#122`, `#124`–`#132`, `#134`, `#137`–`#140`)**: 40-block hybrid
    architecture (32 GDP `H=3` Householder linear attention + 8 NoPE Sparse MQA

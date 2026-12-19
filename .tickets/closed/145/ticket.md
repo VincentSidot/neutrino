@@ -1,7 +1,7 @@
 ---
 id: 145
 title: Native local RAG primitives (POST /v1/embeddings & POST /v1/rerank, 0 MiB VRAM at rest under VramArbiter)
-status: OPEN
+status: CLOSED
 priority: low
 area: runtime
 target: tau-rag
@@ -25,6 +25,7 @@ Add pure-Zig NVPTX local RAG auxiliary endpoints (`POST /v1/embeddings` OpenAI-c
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Implemented pure-Zig NVPTX Qwen3-0.6B local RAG engine (src/rag/, 9 kernels, 0 SASS spills, Q8_0 IMMA.16832, cold mmap embed_tokens) + POST /v1/embeddings & POST /v1/rerank (src/serve/rag_http.zig) under VramArbiter (.rag_embed, .rag_rerank, 0.00 MiB VRAM at rest). Verified vs PyTorch FP32 (Qwen3-Embedding-0.6B mean cos=0.99915, 64-chunk batch 64.54 ms / 35,451 tok/s, 579 MiB active, 0 MiB eviction leak; Qwen3-Reranker-0.6B 0.99998/0.87565/0.00002, <=0.002 diff, 23.83 ms for 4 docs) and live RTX 3090 E2E alongside NemoChonk-95B (peak 21,512 MiB <= 22 GiB, auto-TTL eviction back to 0 MiB).
 
 ## Attachments
 

@@ -18,9 +18,11 @@ pub const ResourceId = enum(u8) {
     image_te = 6,
     image_dit = 7,
     image_vae = 8,
+    rag_embed = 9,
+    rag_rerank = 10,
 
     /// Total number of atomic resources.
-    pub const count: usize = 9;
+    pub const count: usize = 11;
 
     /// Stable dotted wire name used in `/v1/vram/*` JSON APIs.
     pub fn asStr(self: ResourceId) []const u8 {
@@ -34,10 +36,12 @@ pub const ResourceId = enum(u8) {
             .image_te => "image.te",
             .image_dit => "image.dit",
             .image_vae => "image.vae",
+            .rag_embed => "rag.embed",
+            .rag_rerank => "rag.rerank",
         };
     }
 
-    /// Parses dotted v2 names (`"audio.tts"`, `"image.dit"`, ...) or legacy v1 names
+    /// Parses dotted v2 names (`"audio.tts"`, `"image.dit"`, `"rag.embed"`, ...) or legacy v1 names
     /// (`"vision"`, `"stt"`, `"tts"`, `"image_gen"`, `"audio_decide"`).
     pub fn parse(raw: []const u8) ?ResourceId {
         if (std.mem.eql(u8, raw, "llm.moe")) return .llm_moe;
@@ -49,6 +53,8 @@ pub const ResourceId = enum(u8) {
         if (std.mem.eql(u8, raw, "image.te")) return .image_te;
         if (std.mem.eql(u8, raw, "image.dit") or std.mem.eql(u8, raw, "image_gen")) return .image_dit;
         if (std.mem.eql(u8, raw, "image.vae")) return .image_vae;
+        if (std.mem.eql(u8, raw, "rag.embed")) return .rag_embed;
+        if (std.mem.eql(u8, raw, "rag.rerank")) return .rag_rerank;
         return null;
     }
 

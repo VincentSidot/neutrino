@@ -131,6 +131,13 @@ pub fn build(b: *std.Build) void {
         .register_steps = true,
         .all_kernels_step = model_kernels.all_kernels_step,
     }).image;
+    const rag_image = nvptx.compileAuxKernel(b, gpu_target, aux_prim_mod, has_ptxas, use_cubin, .{
+        .tag = "rag",
+        .src_path = "src/rag/kernels.zig",
+        .label = "Qwen3 Local RAG",
+        .register_steps = true,
+        .all_kernels_step = model_kernels.all_kernels_step,
+    }).image;
 
     // ---- Host modules -------------------------------------------------------
     const quant_mod = quant.module(b, &cache);
@@ -214,6 +221,24 @@ pub fn build(b: *std.Build) void {
         },
     });
     nemochonk_mod.addAnonymousImport("nemochonk_kernel_image", .{ .root_source_file = nemochonk_image });
+    const rag_mod = b.createModule(.{
+        .root_source_file = b.path("src/rag/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "tokenizer", .module = tokenizer_mod },
+        },
+    });
+    const guard_mod = b.createModule(.{
+        .root_source_file = b.path("src/guard/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "weights", .module = weights_mod },
+        },
+    });
     const serve_mod = b.createModule(.{
         .root_source_file = b.path("src/serve/root.zig"),
         .target = target,
@@ -227,6 +252,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "image_gen", .module = image_gen_mod },
             .{ .name = "audio", .module = audio_mod },
             .{ .name = "nemochonk", .module = nemochonk_mod },
+            .{ .name = "rag", .module = rag_mod },
+            .{ .name = "guard", .module = guard_mod },
             .{ .name = "quant", .module = quant_mod },
             .{ .name = "blocks", .module = blocks_mod },
             .{ .name = "runtime", .module = runtime_mod },
@@ -291,6 +318,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "image-gen", .module = image_gen_mod },
         .{ .name = "audio", .module = audio_mod },
         .{ .name = "nemochonk-unit", .module = nemochonk_mod },
+        .{ .name = "rag-unit", .module = rag_mod },
+        .{ .name = "guard-unit", .module = guard_mod },
         .{ .name = "serve", .module = serve_mod },
         .{ .name = "engine", .module = engine_mod },
         .{ .name = "cuda", .module = cuda_mod },
@@ -321,6 +350,7 @@ pub fn build(b: *std.Build) void {
         .image_gen_image = image_gen_image,
         .jev_image = jev_image,
         .nemochonk_image = nemochonk_image,
+        .rag_image = rag_image,
         .test_step = test_step,
         .quant_mod = quant_mod,
         .model_mod = model_mod,
@@ -336,6 +366,8 @@ pub fn build(b: *std.Build) void {
         .image_gen_mod = image_gen_mod,
         .audio_mod = audio_mod,
         .nemochonk_mod = nemochonk_mod,
+        .rag_mod = rag_mod,
+        .guard_mod = guard_mod,
         .serve_mod = serve_mod,
     });
     harnesses.addFmtAndLint(b);

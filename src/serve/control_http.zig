@@ -271,6 +271,8 @@ fn formatCapabilitiesJsonWithCaps(
         gpa,
         "}},\"audio\":{{\"stt\":{},\"tts\":{},\"jev\":{}}}," ++
             "\"vision\":{{\"vqa_score\":{},\"vqa_score_batch\":{}}}," ++
+            "\"rag\":{{\"embeddings\":{},\"rerank\":{}}}," ++
+            "\"guard\":{{\"prompt_injection\":{}}}," ++
             "\"image\":{{",
         .{
             config.audio_ctx.stt != null,
@@ -278,6 +280,9 @@ fn formatCapabilitiesJsonWithCaps(
             config.audio_ctx.decide != null,
             caps.vqa_score,
             caps.vqa_score_batch,
+            config.rag_ctx.hasEmbed(),
+            config.rag_ctx.hasRerank(),
+            config.guard_ctx.isEnabled(),
         },
     );
     var img_buf: [@import("image_http.zig").max_image_backends]@import("image_gen").ImageGenBackend = undefined;

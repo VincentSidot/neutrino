@@ -13,6 +13,8 @@ const elastic_moe = @import("elastic_moe.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const audio_http = @import("audio_http.zig");
 const image_http = @import("image_http.zig");
+const rag_http = @import("rag_http.zig");
+const guard_http = @import("guard_http.zig");
 const page_cache = @import("page_cache.zig");
 const metrics = @import("metrics.zig");
 
@@ -46,6 +48,10 @@ pub const Config = struct {
     audio_ctx: audio_http.AudioContext = .{},
     /// Optional runtime ephemeral image generation handler context (`#83`).
     image_ctx: image_http.ImageContext = .{},
+    /// Optional runtime local RAG embedding & reranking context (`0 MiB` at rest, `#145`).
+    rag_ctx: rag_http.RagContext = .{},
+    /// Optional runtime zero-VRAM CPU prompt-injection guard context (`#142`).
+    guard_ctx: guard_http.GuardContext = .{},
 };
 
 /// Live server telemetry returned by `GET /health`.

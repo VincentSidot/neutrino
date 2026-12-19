@@ -962,15 +962,20 @@ pub const VramArbiter = struct {
 
     /// Returns a `cuda.transfer.ResourceHook` bound to `kind` on this arbiter.
     pub fn asResourceHook(self: *VramArbiter, comptime kind: AuxKind) cuda.transfer.ResourceHook {
+        return self.asResourceIdHook(kind.toResourceId());
+    }
+
+    /// Returns a `cuda.transfer.ResourceHook` bound to any atomic `ResourceId` on this arbiter.
+    pub fn asResourceIdHook(self: *VramArbiter, comptime res: ResourceId) cuda.transfer.ResourceHook {
         const adapter = struct {
             fn acquire(raw_ctx: *anyopaque, need_bytes: u64) bool {
                 const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
-                const lease = arb.acquire(kind, need_bytes, monotonicMs(arb.io));
+                const lease = arb.acquireResource(res, need_bytes, monotonicMs(arb.io));
                 return lease.granted;
             }
             fn release(raw_ctx: *anyopaque, stay_resident: bool) void {
                 const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
-                arb.release(.{ .res = kind.toResourceId(), .kind = kind, .requested_bytes = 0, .granted = true }, stay_resident, monotonicMs(arb.io));
+                arb.release(.{ .res = res, .requested_bytes = 0, .granted = true }, stay_resident, monotonicMs(arb.io));
             }
         };
         return .{

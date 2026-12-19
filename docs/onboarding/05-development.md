@@ -28,7 +28,9 @@ src/
 ├── nemochonk/    # Self-contained Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU MXFP4 engine (kernels.zig)
 ├── vision/       # Self-contained INT8 RHT128 ViT encoder (host + kernels.zig)
 ├── audio/        # Self-contained STT (stt/), Streaming TTS (tts/), Audio Decide (jev/)
-└── image_gen/    # Self-contained ephemeral DiT/VAE/TE pipeline (Qwen-Image-2.1, Ideogram 4.6)
+├── image_gen/    # Self-contained ephemeral DiT/VAE/TE pipeline (Qwen-Image-2.1, Ideogram 4.6)
+├── rag/          # Self-contained NVPTX Qwen3-0.6B local RAG (Embeddings & Rerank, 0 MiB at rest under VramArbiter)
+└── guard/        # Self-contained CPU DeBERTa-v2/v3 indirect prompt-injection scanner (0 MiB VRAM)
 ```
 
 Keep model-specific logic inside `src/models/` and `src/blocks/<model>/`. New auxiliary engines must integrate with `VramArbiter`, `weights`, and `cuda` rather than duplicating plumbing.

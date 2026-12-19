@@ -25,6 +25,7 @@ pub const Context = struct {
     image_gen_image: std.Build.LazyPath,
     jev_image: std.Build.LazyPath,
     nemochonk_image: std.Build.LazyPath,
+    rag_image: std.Build.LazyPath,
     test_step: *std.Build.Step,
     quant_mod: *std.Build.Module,
     model_mod: *std.Build.Module,
@@ -40,6 +41,8 @@ pub const Context = struct {
     image_gen_mod: *std.Build.Module,
     audio_mod: *std.Build.Module,
     nemochonk_mod: *std.Build.Module,
+    rag_mod: *std.Build.Module,
+    guard_mod: *std.Build.Module,
     serve_mod: *std.Build.Module,
 };
 
@@ -111,6 +114,35 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         const jev_run = b.addRunArtifact(b.addTest(.{ .name = "jev-test", .root_module = jev_test_mod }));
         jev_run.has_side_effects = true;
         b.step("test-jev", "Validate Qwen-Audio-3.1-Jev-Tiny mel, audio encoder, and Mood/EOU/Barge-in on GPU (#87)").dependOn(&jev_run.step);
+    }
+
+    // 2a. Standalone Qwen3 Local RAG GPU parity & benchmark harness (`#145`).
+    {
+        const rag_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/rag_test.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "rag", .module = ctx.rag_mod },
+            },
+        });
+        rag_test_mod.addAnonymousImport("rag_kernel_image", .{ .root_source_file = ctx.rag_image });
+        const rag_run = b.addRunArtifact(b.addTest(.{ .name = "rag-gpu", .root_module = rag_test_mod }));
+        rag_run.has_side_effects = true;
+        b.step("test-rag", "Validate Qwen3-Embedding-0.6B & Qwen3-Reranker-0.6B parity, speed, and 0 MiB eviction on GPU (#145)").dependOn(&rag_run.step);
+
+        const guard_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/guard_test.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "guard", .module = ctx.guard_mod },
+            },
+        });
+        const guard_run = b.addRunArtifact(b.addTest(.{ .name = "guard-cpu", .root_module = guard_test_mod }));
+        guard_run.has_side_effects = true;
+        b.step("test-guard", "Validate DeBERTa-v3 prompt-injection guard CPU parity and latency (#142)").dependOn(&guard_run.step);
     }
 
     // 2b. Standalone NemoChonk-Nano-95B-A7B GPU parity & benchmark harness (`#116`).
@@ -418,12 +450,15 @@ pub fn configure(b: *std.Build, ctx: Context) void {
             .{ .name = "vision", .module = ctx.vision_mod },
             .{ .name = "image_gen", .module = ctx.image_gen_mod },
             .{ .name = "audio", .module = ctx.audio_mod },
+            .{ .name = "rag", .module = ctx.rag_mod },
+            .{ .name = "guard", .module = ctx.guard_mod },
         },
     });
     serve_exe_mod.addOptions("serve_options", serve_options);
     serve_exe_mod.addAnonymousImport("vision_kernel_image", .{ .root_source_file = ctx.vision_image });
     serve_exe_mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = ctx.image_gen_image });
     serve_exe_mod.addAnonymousImport("jev_kernel_image", .{ .root_source_file = ctx.jev_image });
+    serve_exe_mod.addAnonymousImport("rag_kernel_image", .{ .root_source_file = ctx.rag_image });
     if (audio_artifacts.stt_image) |stt_img| serve_exe_mod.addAnonymousImport("stt_kernel_image", .{ .root_source_file = stt_img });
     if (audio_artifacts.tts_image) |tts_img| serve_exe_mod.addAnonymousImport("tts_kernel_image", .{ .root_source_file = tts_img });
     serve_exe_mod.addImport("main_images", qwen4_main_imgs);

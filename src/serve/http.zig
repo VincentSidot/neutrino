@@ -20,6 +20,8 @@ const openai = @import("openai.zig");
 const audio_http = @import("audio_http.zig");
 const image_http = @import("image_http.zig");
 const vision_http = @import("vision_http.zig");
+const rag_http = @import("rag_http.zig");
+const guard_http = @import("guard_http.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const control_http = @import("control_http.zig");
@@ -396,7 +398,22 @@ pub fn dispatchRequestWithCancel(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/judge")) {
-        try judge_http.handleJudge(gpa, io, backend, req);
+        try judge_http.handleJudge(gpa, io, backend, config.guard_ctx, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/embeddings")) {
+        try rag_http.handleEmbeddings(gpa, config.rag_ctx, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/rerank")) {
+        try rag_http.handleRerank(gpa, config.rag_ctx, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/guard/scan")) {
+        try guard_http.handleScan(gpa, io, config.guard_ctx, req);
         return;
     }
 

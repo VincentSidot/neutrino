@@ -860,20 +860,19 @@ pub const StreamParser = struct {
             const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
             break :blk try self.gpa.dupe(u8, s);
         };
-        errdefer self.gpa.free(id_owned);
+        defer self.gpa.free(id_owned);
 
         const name_owned = try self.gpa.dupe(u8, eff_name);
-        errdefer self.gpa.free(name_owned);
+        defer self.gpa.free(name_owned);
 
         const args_owned = try normalizeArgsJson(self.gpa, eff_args);
-        errdefer self.gpa.free(args_owned);
+        defer self.gpa.free(args_owned);
 
-        var call: ParsedToolCall = .{
+        const call: ParsedToolCall = .{
             .id = id_owned,
             .name = name_owned,
             .arguments = args_owned,
         };
-        defer call.deinit(self.gpa);
 
         const idx = self.call_count;
         self.call_count += 1;
@@ -923,24 +922,23 @@ pub const StreamParser = struct {
             const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
             break :blk try self.gpa.dupe(u8, s);
         };
-        errdefer self.gpa.free(id_owned);
+        defer self.gpa.free(id_owned);
 
         const name_owned = try self.gpa.dupe(u8, name_v.string);
-        errdefer self.gpa.free(name_owned);
+        defer self.gpa.free(name_owned);
 
         const args_owned: []u8 = if (obj.get("arguments")) |av| switch (av) {
             .object => try std.json.Stringify.valueAlloc(self.gpa, av, .{}),
             .string => |s| try normalizeArgsJson(self.gpa, s),
             else => try self.gpa.dupe(u8, "{}"),
         } else try self.gpa.dupe(u8, "{}");
-        errdefer self.gpa.free(args_owned);
+        defer self.gpa.free(args_owned);
 
-        var call: ParsedToolCall = .{
+        const call: ParsedToolCall = .{
             .id = id_owned,
             .name = name_owned,
             .arguments = args_owned,
         };
-        defer call.deinit(self.gpa);
 
         const idx = self.call_count;
         self.call_count += 1;
@@ -1226,6 +1224,37 @@ test "Tekken StreamParser splits [THINK], [TOOL_CALLS] native/JSON, and multi-by
     try std.testing.expectEqualStrings("eval", sink3.calls.items[2].name);
     try std.testing.expectEqualStrings("call_2", sink3.calls.items[2].id);
     try std.testing.expectEqualStrings("{\"code\":\"*1\"}", sink3.calls.items[2].arguments);
+
+    // Case 4: Failing onToolCall callback (e.g., SSE client disconnect / BrokenPipe) must NOT double-free!
+    const FailSink = struct {
+        attempts: u32 = 0,
+        fn onR(_: *@This(), _: []const u8) anyerror!void {
+            // Ignored during tool-call disconnect test.
+        }
+        fn onC(_: *@This(), _: []const u8) anyerror!void {
+            // Ignored during tool-call disconnect test.
+        }
+        fn onT(self: *@This(), _: u32, _: *const ParsedToolCall) anyerror!void {
+            self.attempts += 1;
+            return error.BrokenPipe;
+        }
+    };
+    var fail_sink: FailSink = .{};
+    var sp4 = StreamParser.init(gpa);
+    defer sp4.deinit();
+    try sp4.feedToken(&tok, tok.tool_calls_id, &fail_sink, FailSink.onR, FailSink.onC, FailSink.onT);
+    for ("eval") |b| try sp4.feedToken(&tok, tok.num_special + b, &fail_sink, FailSink.onR, FailSink.onC, FailSink.onT);
+    try sp4.feedToken(&tok, tok.args_id, &fail_sink, FailSink.onR, FailSink.onC, FailSink.onT);
+    for ("{\"code\":\"1\"}") |b| try sp4.feedToken(&tok, tok.num_special + b, &fail_sink, FailSink.onR, FailSink.onC, FailSink.onT);
+    try std.testing.expectError(error.BrokenPipe, sp4.finish(&fail_sink, FailSink.onR, FailSink.onC, FailSink.onT));
+
+    var sp5 = StreamParser.init(gpa);
+    defer sp5.deinit();
+    try sp5.feedToken(&tok, tok.tool_calls_id, &fail_sink, FailSink.onR, FailSink.onC, FailSink.onT);
+    for ("{\"name\":\"eval\",\"arguments\":{\"code\":\"1\"}}") |b| {
+        try sp5.feedToken(&tok, tok.num_special + b, &fail_sink, FailSink.onR, FailSink.onC, FailSink.onT);
+    }
+    try std.testing.expectError(error.BrokenPipe, sp5.finish(&fail_sink, FailSink.onR, FailSink.onC, FailSink.onT));
 }
 
 test "TekkenTokenizer encodeChatMultimodal and expandImagePlaceholders emit exact Pixtral 2D grid" {

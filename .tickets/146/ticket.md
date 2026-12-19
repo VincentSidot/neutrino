@@ -28,6 +28,7 @@ Once approved:
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-19 note: HF access GRANTED on 2026-12-19 for meta-llama/Llama-Prompt-Guard-2-86M (and 22M via Llama 4 Gating Group Collection). Ready to download & benchmark vs ProtectAI/deberta-v3-base-prompt-injection-v2 whenever scheduled.
 
 ## Attachments
 

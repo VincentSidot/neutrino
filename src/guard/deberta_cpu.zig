@@ -6,16 +6,16 @@
 //! `position_buckets`, `max_relative_positions`, `id2label`) so the exact same
 //! engine runs:
 //! - `ProtectAI/deberta-v3-base-prompt-injection-v2` (Apache-2.0, 12L `h=768`, 86M)
-//! - `meta-llama/Llama-Prompt-Guard-2-22M` (6L `h=384`) & `86M` (12L `h=768`)
+//! - `meta-llama/Llama-Prompt-Guard-2-22M` (12L `h=384`, 6h) & `86M` (12L `h=768`, 12h)
 //!
 //! Optimizations:
 //! - **0 MiB GPU VRAM**: 100% CPU execution with zero interference on active LLMs.
-//! - **Zero-copy `word_embeddings`**: `393 MiB` vocab table stays read-only `mmap`.
+//! - **Zero-copy `word_embeddings`**: large multilingual vocab table stays read-only `mmap`.
 //! - **Precomputed relative position projections**: `pos_q[l] = query_proj(LN(rel_emb))`
 //!   and `pos_k[l] = key_proj(LN(rel_emb))` computed once at load time (saving ~7.2 GFLOPs/call
 //!   versus PyTorch!).
-//! - **`Q8_0` block-32 quantized linear projections + SIMD `@Vector(8, f32)`** with
-//!   parallel CPU row-stripe execution across cores.
+//! - **`W8A32` (`Q8_0` block-32 weights x FP32 activations) SIMD `@Vector(8, f32)`** with
+//!   4-token weight-stationary tiling and parallel CPU row-stripe execution across cores.
 
 const std = @import("std");
 const log = std.log.scoped(.guard);
@@ -527,8 +527,6 @@ pub const DebertaGuard = struct {
         const attn_ctx = try ra.alloc(f32, seq_len * h);
         const tmp_h = try ra.alloc(f32, seq_len * h);
         const mid_buf = try ra.alloc(f32, seq_len * inter);
-        const xq_h = try ra.alloc(i8, seq_len * @max(h, inter));
-        const xs_h = try ra.alloc(f32, seq_len * (@max(h, inter) / 32));
         const scores_buf = try ra.alloc(f32, n_heads * seq_len * seq_len);
 
         const scale_factor: f32 = 1.0 +
@@ -536,12 +534,12 @@ pub const DebertaGuard = struct {
             (if (self.cfg.has_p2c) @as(f32, 1.0) else 0.0);
         const inv_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)) * scale_factor);
 
-        // 3. Run all encoder layers.
+        // 3. Run all encoder layers (`W8A32`: Q8_0 weights x FP32 activations preserves
+        //    mDeBERTa-v3 activation outliers while staying L3-resident and AVX2 FMA-bound).
         for (self.layers) |*ly| {
-            quantizeMatrixQ8(hidden, seq_len, h, xq_h, xs_h);
-            matMulQ8Parallel(self.pool, ly.q_proj, xq_h, xs_h, seq_len, q_buf);
-            matMulQ8Parallel(self.pool, ly.k_proj, xq_h, xs_h, seq_len, k_buf);
-            matMulQ8Parallel(self.pool, ly.v_proj, xq_h, xs_h, seq_len, v_buf);
+            matMulQ8F32Parallel(self.pool, ly.q_proj, hidden, seq_len, q_buf);
+            matMulQ8F32Parallel(self.pool, ly.k_proj, hidden, seq_len, k_buf);
+            matMulQ8F32Parallel(self.pool, ly.v_proj, hidden, seq_len, v_buf);
 
             disentangledSelfAttention(
                 self.pool,
@@ -563,8 +561,7 @@ pub const DebertaGuard = struct {
             );
 
             // Attention output dense + residual + LayerNorm
-            quantizeMatrixQ8(attn_ctx, seq_len, h, xq_h, xs_h);
-            matMulQ8Parallel(self.pool, ly.attn_out, xq_h, xs_h, seq_len, tmp_h);
+            matMulQ8F32Parallel(self.pool, ly.attn_out, attn_ctx, seq_len, tmp_h);
             for (0..seq_len) |t| {
                 const dst = hidden[t * h ..][0..h];
                 const add = tmp_h[t * h ..][0..h];
@@ -573,12 +570,10 @@ pub const DebertaGuard = struct {
             }
 
             // FFN: intermediate dense + exact GELU + output dense + residual + LayerNorm
-            quantizeMatrixQ8(hidden, seq_len, h, xq_h, xs_h);
-            matMulQ8Parallel(self.pool, ly.inter_dense, xq_h, xs_h, seq_len, mid_buf);
+            matMulQ8F32Parallel(self.pool, ly.inter_dense, hidden, seq_len, mid_buf);
             for (mid_buf) |*v| v.* = geluExact(v.*);
 
-            quantizeMatrixQ8(mid_buf, seq_len, inter, xq_h, xs_h);
-            matMulQ8Parallel(self.pool, ly.out_dense, xq_h, xs_h, seq_len, tmp_h);
+            matMulQ8F32Parallel(self.pool, ly.out_dense, mid_buf, seq_len, tmp_h);
             for (0..seq_len) |t| {
                 const dst = hidden[t * h ..][0..h];
                 const add = tmp_h[t * h ..][0..h];
@@ -680,54 +675,22 @@ fn dotF32Simd(a: []const f32, b: []const f32) f32 {
     return sum;
 }
 
-fn quantizeMatrixQ8(x: []const f32, seq_len: usize, cols: usize, out_q: []i8, out_sc: []f32) void {
-    const n_blocks = cols / 32;
-    for (0..seq_len) |t| {
-        const src = x[t * cols ..][0..cols];
-        const dq = out_q[t * cols ..][0..cols];
-        const ds = out_sc[t * n_blocks ..][0..n_blocks];
-        for (0..n_blocks) |b| {
-            const blk = src[b * 32 ..][0..32];
-            var amax: f32 = 0.0;
-            for (blk) |v| amax = @max(amax, @abs(v));
-            const scale: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
-            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-            ds[b] = scale;
-            for (0..32) |i| {
-                dq[b * 32 + i] = @intFromFloat(std.math.clamp(@round(blk[i] * inv), -127.0, 127.0));
-            }
-        }
-    }
-}
-
-fn dotQ8Block32(a: *const [32]i8, b: *const [32]i8) i32 {
-    const V16 = @Vector(16, i16);
-    const a0: V16 = @as(@Vector(16, i8), a[0..16].*);
-    const b0: V16 = @as(@Vector(16, i8), b[0..16].*);
-    const a1: V16 = @as(@Vector(16, i8), a[16..32].*);
-    const b1: V16 = @as(@Vector(16, i8), b[16..32].*);
-    const prod: V16 = a0 * b0 + a1 * b1;
-    // Widen to i32 to prevent any i16 sum overflow (32 * 127 * 127 = 516,128).
-    const prod32: @Vector(16, i32) = prod;
-    return @reduce(.Add, prod32);
-}
-
-fn matMulQ8Range(
+fn matMulQ8F32Range(
     lin: Q8Linear,
-    xq: []const i8,
-    xs: []const f32,
+    x: []const f32,
     seq_len: usize,
     out: []f32,
     row_start: usize,
     row_end: usize,
 ) void {
+    const V8 = @Vector(8, f32);
     const cols: usize = lin.cols;
     const n_blocks: usize = cols / 32;
     const rows: usize = lin.rows;
 
-    // Weight-stationary loop order (`r` outer, 4-token tiled `t` inner):
-    // reads each weight row ONCE from L2/L3 cache across 4 tokens instead of
-    // streaming the entire weight matrix `seq_len` times!
+    // Weight-stationary 4-token tiled W8A32 GEMM:
+    // unpacks each 32-element Q8_0 weight block ONCE across 4 tokens and keeps all
+    // 4 accumulators in 8-wide AVX2 FP32 vectors with zero inner horizontal reductions.
     for (row_start..row_end) |r| {
         const wq_row = lin.q[r * cols ..][0..cols];
         const ws_row = lin.scales[r * n_blocks ..][0..n_blocks];
@@ -735,41 +698,65 @@ fn matMulQ8Range(
 
         var t: usize = 0;
         while (t + 4 <= seq_len) : (t += 4) {
-            const xq0 = xq[(t + 0) * cols ..][0..cols];
-            const xq1 = xq[(t + 1) * cols ..][0..cols];
-            const xq2 = xq[(t + 2) * cols ..][0..cols];
-            const xq3 = xq[(t + 3) * cols ..][0..cols];
-            const xs0 = xs[(t + 0) * n_blocks ..][0..n_blocks];
-            const xs1 = xs[(t + 1) * n_blocks ..][0..n_blocks];
-            const xs2 = xs[(t + 2) * n_blocks ..][0..n_blocks];
-            const xs3 = xs[(t + 3) * n_blocks ..][0..n_blocks];
+            const x0 = x[(t + 0) * cols ..][0..cols];
+            const x1 = x[(t + 1) * cols ..][0..cols];
+            const x2 = x[(t + 2) * cols ..][0..cols];
+            const x3 = x[(t + 3) * cols ..][0..cols];
 
-            var a0: f32 = bias_r;
-            var a1: f32 = bias_r;
-            var a2: f32 = bias_r;
-            var a3: f32 = bias_r;
+            var a0: V8 = @splat(0.0);
+            var a1: V8 = @splat(0.0);
+            var a2: V8 = @splat(0.0);
+            var a3: V8 = @splat(0.0);
+
             for (0..n_blocks) |b| {
-                const wb: *const [32]i8 = wq_row[b * 32 ..][0..32];
-                const ws = ws_row[b];
-                a0 = @mulAdd(f32, @floatFromInt(dotQ8Block32(wb, xq0[b * 32 ..][0..32])), ws * xs0[b], a0);
-                a1 = @mulAdd(f32, @floatFromInt(dotQ8Block32(wb, xq1[b * 32 ..][0..32])), ws * xs1[b], a1);
-                a2 = @mulAdd(f32, @floatFromInt(dotQ8Block32(wb, xq2[b * 32 ..][0..32])), ws * xs2[b], a2);
-                a3 = @mulAdd(f32, @floatFromInt(dotQ8Block32(wb, xq3[b * 32 ..][0..32])), ws * xs3[b], a3);
+                const off = b * 32;
+                const sv: V8 = @splat(ws_row[b]);
+                const w0: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 0 ..][0..8].*))) * sv;
+                const w1: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 8 ..][0..8].*))) * sv;
+                const w2: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 16 ..][0..8].*))) * sv;
+                const w3: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 24 ..][0..8].*))) * sv;
+
+                a0 = @mulAdd(V8, w0, x0[off + 0 ..][0..8].*, a0);
+                a0 = @mulAdd(V8, w1, x0[off + 8 ..][0..8].*, a0);
+                a0 = @mulAdd(V8, w2, x0[off + 16 ..][0..8].*, a0);
+                a0 = @mulAdd(V8, w3, x0[off + 24 ..][0..8].*, a0);
+
+                a1 = @mulAdd(V8, w0, x1[off + 0 ..][0..8].*, a1);
+                a1 = @mulAdd(V8, w1, x1[off + 8 ..][0..8].*, a1);
+                a1 = @mulAdd(V8, w2, x1[off + 16 ..][0..8].*, a1);
+                a1 = @mulAdd(V8, w3, x1[off + 24 ..][0..8].*, a1);
+
+                a2 = @mulAdd(V8, w0, x2[off + 0 ..][0..8].*, a2);
+                a2 = @mulAdd(V8, w1, x2[off + 8 ..][0..8].*, a2);
+                a2 = @mulAdd(V8, w2, x2[off + 16 ..][0..8].*, a2);
+                a2 = @mulAdd(V8, w3, x2[off + 24 ..][0..8].*, a2);
+
+                a3 = @mulAdd(V8, w0, x3[off + 0 ..][0..8].*, a3);
+                a3 = @mulAdd(V8, w1, x3[off + 8 ..][0..8].*, a3);
+                a3 = @mulAdd(V8, w2, x3[off + 16 ..][0..8].*, a3);
+                a3 = @mulAdd(V8, w3, x3[off + 24 ..][0..8].*, a3);
             }
-            out[(t + 0) * rows + r] = a0;
-            out[(t + 1) * rows + r] = a1;
-            out[(t + 2) * rows + r] = a2;
-            out[(t + 3) * rows + r] = a3;
+            out[(t + 0) * rows + r] = bias_r + @reduce(.Add, a0);
+            out[(t + 1) * rows + r] = bias_r + @reduce(.Add, a1);
+            out[(t + 2) * rows + r] = bias_r + @reduce(.Add, a2);
+            out[(t + 3) * rows + r] = bias_r + @reduce(.Add, a3);
         }
         while (t < seq_len) : (t += 1) {
-            const xq0 = xq[t * cols ..][0..cols];
-            const xs0 = xs[t * n_blocks ..][0..n_blocks];
-            var acc: f32 = bias_r;
+            const x0 = x[t * cols ..][0..cols];
+            var acc: V8 = @splat(0.0);
             for (0..n_blocks) |b| {
-                const d = dotQ8Block32(wq_row[b * 32 ..][0..32], xq0[b * 32 ..][0..32]);
-                acc = @mulAdd(f32, @floatFromInt(d), ws_row[b] * xs0[b], acc);
+                const off = b * 32;
+                const sv: V8 = @splat(ws_row[b]);
+                const w0: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 0 ..][0..8].*))) * sv;
+                const w1: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 8 ..][0..8].*))) * sv;
+                const w2: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 16 ..][0..8].*))) * sv;
+                const w3: V8 = @as(V8, @floatFromInt(@as(@Vector(8, i8), wq_row[off + 24 ..][0..8].*))) * sv;
+                acc = @mulAdd(V8, w0, x0[off + 0 ..][0..8].*, acc);
+                acc = @mulAdd(V8, w1, x0[off + 8 ..][0..8].*, acc);
+                acc = @mulAdd(V8, w2, x0[off + 16 ..][0..8].*, acc);
+                acc = @mulAdd(V8, w3, x0[off + 24 ..][0..8].*, acc);
             }
-            out[t * rows + r] = acc;
+            out[t * rows + r] = bias_r + @reduce(.Add, acc);
         }
     }
 }
@@ -873,28 +860,26 @@ const WorkerPool = struct {
     }
 };
 
-fn matMulQ8Parallel(
+fn matMulQ8F32Parallel(
     pool_opt: ?*WorkerPool,
     lin: Q8Linear,
-    xq: []const i8,
-    xs: []const f32,
+    x: []const f32,
     seq_len: usize,
     out: []f32,
 ) void {
     const rows: usize = lin.rows;
     const pool = pool_opt orelse {
-        matMulQ8Range(lin, xq, xs, seq_len, out, 0, rows);
+        matMulQ8F32Range(lin, x, seq_len, out, 0, rows);
         return;
     };
     if (seq_len * rows < 4096) {
-        matMulQ8Range(lin, xq, xs, seq_len, out, 0, rows);
+        matMulQ8F32Range(lin, x, seq_len, out, 0, rows);
         return;
     }
 
     const Ctx = struct {
         lin: Q8Linear,
-        xq: []const i8,
-        xs: []const f32,
+        x: []const f32,
         seq_len: usize,
         out: []f32,
         fn work(raw: *anyopaque, wid: usize, nw: usize) void {
@@ -903,10 +888,10 @@ fn matMulQ8Parallel(
             const rs = wid * chunk;
             if (rs >= c.lin.rows) return;
             const re = @min(@as(usize, c.lin.rows), rs + chunk);
-            matMulQ8Range(c.lin, c.xq, c.xs, c.seq_len, c.out, rs, re);
+            matMulQ8F32Range(c.lin, c.x, c.seq_len, c.out, rs, re);
         }
     };
-    var ctx: Ctx = .{ .lin = lin, .xq = xq, .xs = xs, .seq_len = seq_len, .out = out };
+    var ctx: Ctx = .{ .lin = lin, .x = x, .seq_len = seq_len, .out = out };
     pool.run(Ctx.work, &ctx);
 }
 

@@ -51,5 +51,5 @@
     // .embed_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/<rev>",
     // .rerank_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Reranker-0.6B/snapshots/<rev>",
     // .rag_ttl_s = 120,
-    // .guard_model = "~/.cache/huggingface/hub/models--ProtectAI--deberta-v3-base-prompt-injection-v2/snapshots/<rev>",
+    // .guard_model = "~/.cache/huggingface/hub/models--meta-llama--Llama-Prompt-Guard-2-86M/snapshots/<rev>",
 }

@@ -1,7 +1,7 @@
 ---
 id: 146
 title: Check HF access approval & benchmark Meta Llama-Prompt-Guard-2 (22M/86M) vs ProtectAI v2
-status: OPEN
+status: CLOSED
 priority: low
 area: runtime
 target: agent-security
@@ -29,6 +29,8 @@ Once approved:
 
 - 2026-12-19 created (OPEN)
 - 2026-12-19 note: HF access GRANTED on 2026-12-19 for meta-llama/Llama-Prompt-Guard-2-86M (and 22M via Llama 4 Gating Group Collection). Ready to download & benchmark vs ProtectAI/deberta-v3-base-prompt-injection-v2 whenever scheduled.
+- 2026-12-19 note: Downloaded Llama-Prompt-Guard-2-86M & 22M and benchmarked vs ProtectAI v2 on 28-case dev/code/FR/MCP corpus (16 benign + 12 injection): PG2-86M wins clearly (75.0% recall 9/12, 6.2% FPR 1/16, 0/15 FPR on FR+code/HTML/JSON/SQL vs ProtectAI v2 37.5% FPR 6/16; PG2-22M only 25.0% recall 3/12). Diagnosed mDeBERTa-v3 activation-outlier sensitivity under W8A8 and refactored src/guard/deberta_cpu.zig to W8A32 4-token tiled AVX2 FMA: 100% parity vs PyTorch FP32 across all 3 models (protectai-v2 18/18 max_diff=0.0079 69.1ms, pg2-86m 28/28 max_diff=0.0284 76.0ms, pg2-22m 28/28 max_diff=0.0048 26.9ms, 0 MiB VRAM). Switched ~/.config/neutrino/daemon.zon .guard_model to Llama-Prompt-Guard-2-86M.
+- 2026-12-19 OPEN -> CLOSED
 
 ## Attachments
 

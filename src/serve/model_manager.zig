@@ -478,6 +478,7 @@ pub const ModelManagerBackend = struct {
             .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
             .external_context = ctx,
             .external_arbiter = &self.arbiter,
+            .dflash_path = nc.dflash_path,
         });
         return .{ .nemochonk = backend };
     }

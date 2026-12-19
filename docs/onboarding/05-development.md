@@ -26,6 +26,8 @@ src/
 ├── validate/     # Host: KL/top-1/fingerprint numerical validation helpers
 ├── serve/        # Host: HTTP/SSE server, ContinuousScheduler(Spec), VramArbiter, ElasticExpertPool, Radix/L3 KV
 ├── nemochonk/    # Self-contained Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU MXFP4 engine (kernels.zig)
+├── glimmer/      # Self-contained Muse-Glimmer-1.5-30B dense QAT INT4 Q4_K + 1M SealKV engine (kernels.zig)
+├── dflash/       # Generic 5-layer DFlash-2 block-diffusion speculative drafter & Tree-DFlash2 selector (kernels.zig)
 ├── vision/       # Self-contained INT8 RHT128 ViT encoder (host + kernels.zig)
 ├── audio/        # Self-contained STT (stt/), Streaming TTS (tts/), Audio Decide (jev/)
 ├── image_gen/    # Self-contained ephemeral DiT/VAE/TE pipeline (Qwen-Image-2.1, Ideogram 4.6)

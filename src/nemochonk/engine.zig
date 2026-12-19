@@ -12,6 +12,8 @@ const pool_mod = @import("cpu_mxfp4_pool.zig");
 const cache_mod = @import("expert_cache.zig");
 const dsa_mod = @import("dsa_indexer.zig");
 const prefill_mod = @import("prefill.zig");
+const dflash_hooks = @import("dflash_hooks.zig");
+const mtp_mod = @import("mtp.zig");
 const kernels_image: [:0]const u8 = @embedFile("nemochonk_kernel_image");
 
 const Allocator = std.mem.Allocator;
@@ -37,8 +39,14 @@ pub const num_moe_blocks = loader_mod.num_moe_blocks;
 pub const num_total_moe_slots = loader_mod.num_total_moe_slots;
 /// MoE slot index assigned to `mtp_layers.0.experts.*`.
 pub const mtp_moe_slot = loader_mod.mtp_moe_slot;
-/// Maximum speculative verify batch width (`1` base + `3` MTP-3 drafts).
+/// Maximum speculative verify batch width (`1` base + up to `7` drafts, `W=1..8`).
 pub const max_batch = pool_mod.max_batch_tokens;
+/// Maximum active routed expert slots across a `W <= 8` verify batch (`8 * 10 = 80`).
+pub const max_batch_experts: usize = max_batch * 10;
+/// Aligned byte offset of `d_top_weights` relative to `d_top_ids` for contiguous DtoH (`512 B`).
+pub const router_weights_off: usize = (max_batch_experts * 4 + 255) & ~@as(usize, 255);
+/// Aligned byte offset of `d_routed_in` relative to `d_top_ids` for contiguous DtoH (`1024 B`).
+pub const router_in_off: usize = router_weights_off * 2;
 /// Routed MXFP4 experts per MoE block (`512`).
 pub const num_experts = loader_mod.num_experts;
 /// Model hidden dimension (`3072`).
@@ -109,6 +117,10 @@ pub const Config = struct {
     drafter_hot_only: bool = false,
     /// Drafter logit-margin thresholds when `decodeMtpLoop(..., depth = 0)` runs adaptive MTP depth.
     adaptive_mtp: AdaptiveMtpConfig = .{},
+    /// Skip loading native `mtp_layers.0` + `lm_head_q4` + `mtp_pin_slabs` (`~944+ MiB` VRAM freed for DFlash-2, `#151`).
+    disable_native_mtp: bool = false,
+    /// Enable post-block `block_readout` tap capture at blocks `[0, 10, 19, 29, 39]` into `taps_dev` (`#151`).
+    tap_capture_enabled: bool = false,
 };
 
 /// Per-step telemetry returned by `stepToken`.
@@ -135,13 +147,13 @@ pub const Capture = struct {
     router_weights: [num_moe_blocks][10]f32 = @splat(@splat(0.0)),
 };
 
-/// Contiguous hot-expert routing table uploaded in ONE `copyHtoDAsync` (`2,240 B`) per MoE layer.
+/// Contiguous hot-expert routing table uploaded in ONE `copyHtoDAsync` (`8,320 B`) per MoE layer.
 pub const HotBatchMeta = extern struct {
-    uniq_slabs: [40]u32,
-    uniq_counts: [40]u32,
-    uniq_toks: [40 * 4]u32,
-    uniq_out_slots: [40 * 4]u32,
-    uniq_weights: [40 * 4]f32,
+    uniq_slabs: [max_batch_experts]u32,
+    uniq_counts: [max_batch_experts]u32,
+    uniq_toks: [max_batch_experts * max_batch]u32,
+    uniq_out_slots: [max_batch_experts * max_batch]u32,
+    uniq_weights: [max_batch_experts * max_batch]f32,
 };
 
 const Kernels = struct {
@@ -158,9 +170,10 @@ const Kernels = struct {
     routed_epilogue_norm_q8: cuda.Function,
     argmax_stage1: cuda.Function,
     argmax_stage2: cuda.Function,
-    // Multi-token verify (`W <= 4`) + native MTP-3 kernels (`#121`)
+    // Multi-token verify (`W <= 8`) + native MTP-3 + DFlash-2 tap kernels (`#121`, `#151`)
     wide_read_norm_q8_batch: cuda.Function,
     wide_write_batch: cuda.Function,
+    wide_readout_tap_batch: cuda.Function,
     gemv_q8_batch: cuda.Function,
     gemv_q8_batch4: cuda.Function,
     gemv_q8_fused_gdp: cuda.Function,
@@ -281,13 +294,17 @@ pub const NemoChonkEngine = struct {
     d_topk_part_idx: DevicePtr, // [4 * 64 * 64] u32
     d_topk_out_ids: DevicePtr, // [4 * 64] u32 (contiguous with d_topk_out_vals!)
     d_topk_out_vals: DevicePtr, // [4 * 64] F32
-    // MTP-3 working buffers
-    d_target_h: DevicePtr, // [4 * 3072] F32 saved target final_norm hidden states
-    d_mtp_emb: DevicePtr, // [4 * 3072] F32
-    d_mtp_res: DevicePtr, // [4 * 3072] F32
-    d_mtp_h_out: DevicePtr, // [4 * 3072] F32
+    // MTP-3 & DFlash-2 working buffers
+    d_target_h: DevicePtr, // [8 * 3072] F32 saved target final_norm hidden states
+    d_mtp_emb: DevicePtr, // [8 * 3072] F32
+    d_mtp_res: DevicePtr, // [8 * 3072] F32
+    d_mtp_h_out: DevicePtr, // [8 * 3072] F32
+    /// Reusable GPU tap buffer `[5, max_batch, dim]` FP32 (`480 KiB`) for DFlash-2 blocks `[0, 10, 19, 29, 39]`.
+    taps_dev: DevicePtr,
+    /// When `true`, `stepEmbed` / `stepBatch` captures post-block `block_readout` taps into `taps_dev`.
+    tap_capture_enabled: bool = false,
 
-    // Contiguous pinned host buffer for zero-overhead batched router/routed_in/cpu_acc/hot DMA (~512 KiB)
+    // Contiguous pinned host buffer for zero-overhead batched router/routed_in/cpu_acc/hot DMA (`1 MiB`)
     host_xfer: cuda.memory.HostBuffer,
 
     // W-TinyLFU Hot-Expert Slab Cache + Zero-Stall Async PCIe Swap + Ephemeral Cold Ring (`#122`)
@@ -304,7 +321,9 @@ pub const NemoChonkEngine = struct {
 
     /// Loads checkpoint, compiles/loads NVPTX kernels, allocates states & hot-expert slab cache.
     pub fn init(gpa: Allocator, io: std.Io, model_dir: []const u8, cfg: Config) Error!NemoChonkEngine {
-        var ckpt = try Checkpoint.load(gpa, io, model_dir, cfg.vram_ceiling_bytes);
+        var ckpt = try Checkpoint.loadWithOptions(gpa, io, model_dir, cfg.vram_ceiling_bytes, .{
+            .load_mtp = !cfg.disable_native_mtp,
+        });
         errdefer ckpt.deinit();
 
         var jit: cuda.Jit = .{};
@@ -327,6 +346,7 @@ pub const NemoChonkEngine = struct {
             .argmax_stage2 = try module.function("argmaxStage2Kernel"),
             .wide_read_norm_q8_batch = try module.function("wideReadNormQ8BatchKernel"),
             .wide_write_batch = try module.function("wideWriteBatchKernel"),
+            .wide_readout_tap_batch = try module.function("wideReadoutTapBatchKernel"),
             .gemv_q8_batch = try module.function("gemvQ8BatchKernel"),
             .gemv_q8_batch4 = try module.function("gemvQ8Batch4Kernel"),
             .gemv_q8_fused_gdp = try module.function("gemvQ8FusedGdpKernel"),
@@ -388,7 +408,7 @@ pub const NemoChonkEngine = struct {
         const gdp_conv_bytes: usize = num_gdp_blocks * 16896 * 3 * 4;
         const gdp_ssm_bytes: usize = num_gdp_blocks * 24 * 64 * 128 * 4;
         const mqa_kv_bytes: usize = num_mqa_blocks * mqa_kv_layer_stride;
-        const mtp_kv_bytes: usize = mqa_kv_layer_stride;
+        const mtp_kv_bytes: usize = if (cfg.disable_native_mtp) 0 else mqa_kv_layer_stride;
         const dsa_total_bytes: usize = dsa_mod.totalStateBytes(init_kv_cap);
 
         // Enforce strict VRAM safety BEFORE allocating KV + DSA caches!
@@ -414,14 +434,14 @@ pub const NemoChonkEngine = struct {
         errdefer cuda.memory.free(mqa_k_cache) catch |err| log.warn("nemochonk mqa_k free failed: {t}", .{err});
         const mqa_v_cache = try cuda.memory.alloc(mqa_kv_bytes);
         errdefer cuda.memory.free(mqa_v_cache) catch |err| log.warn("nemochonk mqa_v free failed: {t}", .{err});
-        const mtp_k_cache = try cuda.memory.alloc(mtp_kv_bytes);
-        errdefer cuda.memory.free(mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
-        const mtp_v_cache = try cuda.memory.alloc(mtp_kv_bytes);
-        errdefer cuda.memory.free(mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
+        const mtp_k_cache: DevicePtr = if (mtp_kv_bytes > 0) try cuda.memory.alloc(mtp_kv_bytes) else 0;
+        errdefer if (mtp_k_cache != 0) cuda.memory.free(mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
+        const mtp_v_cache: DevicePtr = if (mtp_kv_bytes > 0) try cuda.memory.alloc(mtp_kv_bytes) else 0;
+        errdefer if (mtp_v_cache != 0) cuda.memory.free(mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
         var dsa_state = try dsa_mod.DsaState.init(init_kv_cap);
         errdefer dsa_state.deinit();
 
-        // Plan contiguous scratch buffer sized for `W <= 4` batched verify + MTP-3
+        // Plan contiguous scratch buffer sized for `W <= 8` batched verify + MTP-3 / DFlash-2
         var off: usize = 0;
         const alloc_off = struct {
             fn f(cur: *usize, bytes: usize) usize {
@@ -450,14 +470,14 @@ pub const NemoChonkEngine = struct {
         const o_top_ids = alloc_off(&off, max_batch * 10 * 4);
         const o_top_weights = alloc_off(&off, max_batch * 10 * 4);
         const o_routed_in = alloc_off(&off, max_batch * 768 * 4);
-        std.debug.assert(o_top_weights == o_top_ids + 256 and o_routed_in == o_top_ids + 512);
+        std.debug.assert(o_top_weights == o_top_ids + router_weights_off and o_routed_in == o_top_ids + router_in_off);
         const o_routed_in_q8 = alloc_off(&off, max_batch * 768);
         const o_routed_in_sc = alloc_off(&off, max_batch * 24 * 4);
         const o_hot_meta = alloc_off(&off, @sizeOf(HotBatchMeta));
         const o_cold_meta = alloc_off(&off, @sizeOf(HotBatchMeta));
-        const o_hot_h1 = alloc_off(&off, 40 * 4096 * 4);
-        const o_hot_h1_q8 = alloc_off(&off, 40 * 4096);
-        const o_hot_h1_sc = alloc_off(&off, 40 * 128 * 4);
+        const o_hot_h1 = alloc_off(&off, max_batch_experts * 4096 * 4);
+        const o_hot_h1_q8 = alloc_off(&off, max_batch_experts * 4096);
+        const o_hot_h1_sc = alloc_off(&off, max_batch_experts * 128 * 4);
         const o_gpu_acc = alloc_off(&off, max_batch * 768 * 4);
         const o_cpu_acc = alloc_off(&off, max_batch * 768 * 4);
         const o_routed_out = alloc_off(&off, max_batch * dim * 4);
@@ -465,23 +485,25 @@ pub const NemoChonkEngine = struct {
         const o_am_val = alloc_off(&off, max_batch * 256 * 4);
         const o_am_idx = alloc_off(&off, max_batch * 256 * 4);
         const o_am_val2 = alloc_off(&off, max_batch * 256 * 4);
-        const o_best_pack = alloc_off(&off, max_batch * 12); // contiguous [id(16B), val(16B), margin(16B)]
+        const o_best_pack = alloc_off(&off, max_batch * 12); // contiguous [id, val, margin]
         const o_topk_part_val = alloc_off(&off, max_batch * 64 * 64 * 4);
         const o_topk_part_idx = alloc_off(&off, max_batch * 64 * 64 * 4);
-        const o_topk_out_pack = alloc_off(&off, max_batch * 64 * 8); // contiguous [ids(1024B), vals(1024B)]
+        const o_topk_out_pack = alloc_off(&off, max_batch * 64 * 8); // contiguous [ids, vals]
         const o_target_h = alloc_off(&off, max_batch * dim * 4);
         const o_mtp_emb = alloc_off(&off, max_batch * dim * 4);
         const o_mtp_res = alloc_off(&off, max_batch * dim * 4);
         const o_mtp_h_out = alloc_off(&off, max_batch * dim * 4);
+        const o_taps = alloc_off(&off, dflash_hooks.total_tap_bytes);
 
         const scratch_buf = try cuda.memory.alloc(off);
         errdefer cuda.memory.free(scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
 
         // Auto-size W-TinyLFU hot-expert VRAM slab cache + ephemeral PCIe cold ring under `vram_ceiling_bytes`
-        var cache = try ExpertCache.init(gpa, cfg.hot_expert_budget_mib, cfg.vram_ceiling_bytes, cfg.mtp_pin_slabs);
+        const eff_mtp_pin: u32 = if (cfg.disable_native_mtp) 0 else cfg.mtp_pin_slabs;
+        var cache = try ExpertCache.init(gpa, cfg.hot_expert_budget_mib, cfg.vram_ceiling_bytes, eff_mtp_pin);
         errdefer cache.deinit();
 
-        const host_xfer = try cuda.memory.allocHost(512 * 1024);
+        const host_xfer = try cuda.memory.allocHost(1024 * 1024);
         errdefer cuda.memory.freeHost(host_xfer) catch |err| log.warn("nemochonk host_xfer free failed: {t}", .{err});
 
         const n_workers = cache_mod.resolveWorkerCount(cfg.cold_policy, cfg.cpu_threads);
@@ -575,6 +597,8 @@ pub const NemoChonkEngine = struct {
             .d_mtp_emb = scratch_buf + o_mtp_emb,
             .d_mtp_res = scratch_buf + o_mtp_res,
             .d_mtp_h_out = scratch_buf + o_mtp_h_out,
+            .taps_dev = scratch_buf + o_taps,
+            .tap_capture_enabled = cfg.tap_capture_enabled,
             .cache = cache,
             .slab_pool = slab_pool,
             .num_slabs = num_slabs,
@@ -616,8 +640,8 @@ pub const NemoChonkEngine = struct {
         self.cache.deinit();
         cuda.memory.free(self.scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
         self.dsa_state.deinit();
-        cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
-        cuda.memory.free(self.mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
+        if (self.mtp_v_cache != 0) cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk mtp_v free failed: {t}", .{err});
+        if (self.mtp_k_cache != 0) cuda.memory.free(self.mtp_k_cache) catch |err| log.warn("nemochonk mtp_k free failed: {t}", .{err});
         cuda.memory.free(self.mqa_v_cache) catch |err| log.warn("nemochonk mqa_v free failed: {t}", .{err});
         cuda.memory.free(self.mqa_k_cache) catch |err| log.warn("nemochonk mqa_k free failed: {t}", .{err});
         cuda.memory.free(self.gdp_ssm_snap) catch |err| log.warn("nemochonk gdp_ssm_snap free failed: {t}", .{err});
@@ -688,7 +712,8 @@ pub const NemoChonkEngine = struct {
         const kv_row_bytes: usize = dsa_mod.kvRowBytes(self.kv_mode);
         const new_stride: usize = @as(usize, new_cap) * kv_row_bytes;
         const new_mqa_bytes: usize = num_mqa_blocks * new_stride;
-        const new_mtp_bytes: usize = new_stride;
+        const new_mtp_bytes: usize = if (self.cfg.disable_native_mtp) 0 else new_stride;
+        const eff_mtp_pin: u32 = if (self.cfg.disable_native_mtp) 0 else self.cfg.mtp_pin_slabs;
         const new_dsa_bytes: usize = dsa_mod.totalStateBytes(new_cap);
         const new_total_bytes: u64 = @intCast(2 * new_mqa_bytes + 2 * new_mtp_bytes + new_dsa_bytes);
 
@@ -707,7 +732,7 @@ pub const NemoChonkEngine = struct {
         const safety: u64 = 64 * 1024 * 1024;
         var did_shrink_cache = false;
         if (used0 + new_total_bytes + safety > self.cfg.vram_ceiling_bytes) {
-            _ = try self.cache.resizeHotSlabs(0, self.cfg.vram_ceiling_bytes, self.cfg.mtp_pin_slabs, self.stream);
+            _ = try self.cache.resizeHotSlabs(0, self.cfg.vram_ceiling_bytes, eff_mtp_pin, self.stream);
             self.slab_pool = self.cache.slab_pool;
             self.num_slabs = self.cache.policy.num_cache_slabs;
             self.syncSlabTelemetry();
@@ -722,10 +747,10 @@ pub const NemoChonkEngine = struct {
         errdefer cuda.memory.free(new_mqa_k) catch |err| log.warn("nemochonk new_mqa_k free failed: {t}", .{err});
         const new_mqa_v = try cuda.memory.alloc(new_mqa_bytes);
         errdefer cuda.memory.free(new_mqa_v) catch |err| log.warn("nemochonk new_mqa_v free failed: {t}", .{err});
-        const new_mtp_k = try cuda.memory.alloc(new_mtp_bytes);
-        errdefer cuda.memory.free(new_mtp_k) catch |err| log.warn("nemochonk new_mtp_k free failed: {t}", .{err});
-        const new_mtp_v = try cuda.memory.alloc(new_mtp_bytes);
-        errdefer cuda.memory.free(new_mtp_v) catch |err| log.warn("nemochonk new_mtp_v free failed: {t}", .{err});
+        const new_mtp_k: DevicePtr = if (new_mtp_bytes > 0) try cuda.memory.alloc(new_mtp_bytes) else 0;
+        errdefer if (new_mtp_k != 0) cuda.memory.free(new_mtp_k) catch |err| log.warn("nemochonk new_mtp_k free failed: {t}", .{err});
+        const new_mtp_v: DevicePtr = if (new_mtp_bytes > 0) try cuda.memory.alloc(new_mtp_bytes) else 0;
+        errdefer if (new_mtp_v != 0) cuda.memory.free(new_mtp_v) catch |err| log.warn("nemochonk new_mtp_v free failed: {t}", .{err});
 
         const keep = @min(copy_len, @min(old_cap, new_cap));
         if (keep > 0) {
@@ -734,13 +759,15 @@ pub const NemoChonkEngine = struct {
                 try cuda.memory.copyDtoDAsync(new_mqa_k + l * new_stride, self.mqa_k_cache + l * self.mqa_kv_layer_stride, copy_b, self.stream);
                 try cuda.memory.copyDtoDAsync(new_mqa_v + l * new_stride, self.mqa_v_cache + l * self.mqa_kv_layer_stride, copy_b, self.stream);
             }
-            try cuda.memory.copyDtoDAsync(new_mtp_k, self.mtp_k_cache, copy_b, self.stream);
-            try cuda.memory.copyDtoDAsync(new_mtp_v, self.mtp_v_cache, copy_b, self.stream);
+            if (new_mtp_k != 0 and self.mtp_k_cache != 0) {
+                try cuda.memory.copyDtoDAsync(new_mtp_k, self.mtp_k_cache, copy_b, self.stream);
+                try cuda.memory.copyDtoDAsync(new_mtp_v, self.mtp_v_cache, copy_b, self.stream);
+            }
             try self.stream.synchronize();
         }
 
-        cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk old mtp_v free failed: {t}", .{err});
-        cuda.memory.free(self.mtp_k_cache) catch |err| log.warn("nemochonk old mtp_k free failed: {t}", .{err});
+        if (self.mtp_v_cache != 0) cuda.memory.free(self.mtp_v_cache) catch |err| log.warn("nemochonk old mtp_v free failed: {t}", .{err});
+        if (self.mtp_k_cache != 0) cuda.memory.free(self.mtp_k_cache) catch |err| log.warn("nemochonk old mtp_k free failed: {t}", .{err});
         cuda.memory.free(self.mqa_v_cache) catch |err| log.warn("nemochonk old mqa_v free failed: {t}", .{err});
         cuda.memory.free(self.mqa_k_cache) catch |err| log.warn("nemochonk old mqa_k free failed: {t}", .{err});
         self.mqa_k_cache = new_mqa_k;
@@ -756,7 +783,7 @@ pub const NemoChonkEngine = struct {
         // Reclaim freed old-KV VRAM back into hot MoE slabs ONLY when we shrank the cache
         // (or explicitly shrank `kv_cap` on `reclaimKvToInitial`), preserving warm slabs otherwise!
         if (did_shrink_cache or new_cap < old_cap) {
-            _ = try self.cache.resizeHotSlabs(self.cfg.hot_expert_budget_mib, self.cfg.vram_ceiling_bytes, self.cfg.mtp_pin_slabs, self.stream);
+            _ = try self.cache.resizeHotSlabs(self.cfg.hot_expert_budget_mib, self.cfg.vram_ceiling_bytes, eff_mtp_pin, self.stream);
             self.slab_pool = self.cache.slab_pool;
             self.num_slabs = self.cache.policy.num_cache_slabs;
             self.syncSlabTelemetry();
@@ -917,6 +944,24 @@ pub const NemoChonkEngine = struct {
         }
     }
 
+    /// Enables or disables DFlash-2 post-block `block_readout` tap capture into `self.taps_dev`.
+    pub fn setTapCapture(self: *NemoChonkEngine, enabled: bool) void {
+        self.tap_capture_enabled = enabled;
+    }
+
+    /// Verifies a speculative draft block `tokens` (`1 <= tokens.len <= 8`) at `pos0`,
+    /// saving GDP `H=3` rollback snapshots (`0..W-1`) and optionally capturing the 5
+    /// post-block `block_readout` taps (`[0, 10, 19, 29, 39]`) into `taps_out`
+    /// (`[5, max_batch, dim]` FP32; pass `self.taps_dev` or a caller GPU buffer).
+    pub fn verifyDraftBlock(
+        self: *NemoChonkEngine,
+        tokens: []const u32,
+        pos0: u32,
+        taps_out: ?DevicePtr,
+    ) Error!mtp_mod.BatchVerifyResult {
+        return mtp_mod.verifyDraftBlock(self, tokens, pos0, taps_out);
+    }
+
     /// Runs one full 40-block forward pass for `token_id` at sequence position `pos`.
     pub fn stepToken(self: *NemoChonkEngine, token_id: u32, pos: u32, capture: ?*Capture) Error!StepStats {
         var emb: [dim]f32 = undefined;
@@ -970,9 +1015,9 @@ pub const NemoChonkEngine = struct {
                     .stream = self.stream,
                 }, .{ self.d_router_logits, bw.moe_ffn.router_biases, self.d_top_ids, self.d_top_weights, routed_scale });
                 try self.launchQuantQ8(self.d_routed_in, self.d_routed_in_q8, self.d_routed_in_sc, 768);
-                // Single contiguous pinned DtoH transfer of (top_ids @ +0, top_weights @ +256, routed_in @ +512);
+                // Single contiguous pinned DtoH transfer of (top_ids @ +0, top_weights @ +512, routed_in @ +1024);
                 // record `router_ev` WITHOUT stalling the stream so Attention/GDP + Shared launch immediately!
-                try cuda.memory.copyDtoHAsync(self.host_xfer[0 .. 512 + 768 * 4], self.d_top_ids, self.stream);
+                try cuda.memory.copyDtoHAsync(self.host_xfer[0 .. router_in_off + 768 * 4], self.d_top_ids, self.stream);
                 try self.router_ev.record(self.stream);
             }
 
@@ -1079,8 +1124,18 @@ pub const NemoChonkEngine = struct {
                 try self.syncEvent(self.router_ev);
 
                 const top_ids: *const [10]u32 = @ptrCast(@alignCast(self.host_xfer[0..40].ptr));
-                const top_weights: *const [10]f32 = @ptrCast(@alignCast(self.host_xfer[256..296].ptr));
-                const routed_in: *const [768]f32 = @ptrCast(@alignCast(self.host_xfer[512 .. 512 + 768 * 4].ptr));
+                const top_weights: *const [10]f32 = @ptrCast(@alignCast(self.host_xfer[router_weights_off..][0..40].ptr));
+                const routed_in: *const [768]f32 = @ptrCast(@alignCast(self.host_xfer[router_in_off..][0 .. 768 * 4].ptr));
+
+                if (self.tap_capture_enabled) {
+                    if (dflash_hooks.tapSlotForBlock(bi)) |tap_idx| {
+                        try cuda.launch(self.k.wide_readout_tap_batch, .{
+                            .grid = .{ .x = 12, .y = 1 },
+                            .block = .{ .x = 256 },
+                            .stream = self.stream,
+                        }, .{ self.d_streams, self.ckpt.wide_readout_logit, self.taps_dev + tap_idx * dflash_hooks.tap_slot_bytes });
+                    }
+                }
 
                 if (capture) |cap| {
                     cap.router_ids[sp.moe_slot] = top_ids.*;
@@ -1235,6 +1290,16 @@ pub const NemoChonkEngine = struct {
                     .block = .{ .x = 256 },
                     .stream = self.stream,
                 }, .{ self.d_streams, self.d_routed_out, self.d_shared_out, bw.moe_ffn.ffn_write_logit, bw.moe_ffn.ffn_ret_logit, @as(u32, 1) });
+            }
+
+            if (self.tap_capture_enabled) {
+                if (dflash_hooks.tapSlotForBlock(bi)) |tap_idx| {
+                    try cuda.launch(self.k.wide_readout_tap_batch, .{
+                        .grid = .{ .x = 12, .y = 1 },
+                        .block = .{ .x = 256 },
+                        .stream = self.stream,
+                    }, .{ self.d_streams, self.ckpt.wide_readout_logit, self.taps_dev + tap_idx * dflash_hooks.tap_slot_bytes });
+                }
             }
 
             if (capture) |cap| {

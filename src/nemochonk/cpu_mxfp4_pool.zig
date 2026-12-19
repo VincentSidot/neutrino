@@ -30,9 +30,9 @@ pub const latent_blocks: usize = latent_dim / 32; // 24
 pub const hidden_blocks: usize = hidden_dim / 32; // 128
 /// Maximum active routed experts per token (`top_k`).
 pub const max_cold_experts: usize = 10;
-/// Maximum verify window width (`1` base + `3` MTP-3 drafts).
-pub const max_batch_tokens: usize = 4;
-/// Maximum unique cold experts across a `W <= 4` batch (`4 * 10`).
+/// Maximum verify window width (`1` base + up to `7` speculative drafts, `W=1..8`).
+pub const max_batch_tokens: usize = 8;
+/// Maximum unique cold experts across a `W <= 8` batch (`8 * 10`).
 pub const max_batch_cold: usize = max_batch_tokens * max_cold_experts;
 /// Maximum CPU worker threads supported by the pool.
 pub const max_workers: usize = 16;
@@ -336,7 +336,7 @@ fn dotRowsW1MultiComptime(
     }
 }
 
-/// Multi-token (`1..4`) exact `w1` dot sharing 1 DDR4 read across tokens (<= 8 YMM accs, 0 spill!).
+/// Multi-token (`1..8`) exact `w1` dot sharing 1 DDR4 read per <=4-token chunk (<= 8 YMM accs, 0 spill!).
 fn dotRowsW1Multi(
     comptime n_blocks: usize,
     qs_base: [*]const u8,
@@ -353,30 +353,36 @@ fn dotRowsW1Multi(
         out[0] = dotRowsW1Quad(n_blocks, qs_base, qs_stride, sc_base, sc_stride, x_eo_ptrs[0], x_sc_ptrs[0], x_bias_ptrs[0]);
         return;
     }
-    inline for (0..2) |half| {
-        const q0 = qs_base + (half * 2) * qs_stride;
-        const q1 = qs_base + (half * 2 + 1) * qs_stride;
-        const s0 = sc_base + (half * 2) * sc_stride;
-        const s1 = sc_base + (half * 2 + 1) * sc_stride;
-        var a0: [max_batch_tokens]@Vector(8, f32) = @splat(@splat(0.0));
-        var a1: [max_batch_tokens]@Vector(8, f32) = @splat(@splat(0.0));
+    var t0: usize = 0;
+    while (t0 < n_tok) : (t0 += 4) {
+        const nt = @min(@as(usize, 4), n_tok - t0);
+        inline for (0..2) |half| {
+            const q0 = qs_base + (half * 2) * qs_stride;
+            const q1 = qs_base + (half * 2 + 1) * qs_stride;
+            const s0 = sc_base + (half * 2) * sc_stride;
+            const s1 = sc_base + (half * 2 + 1) * sc_stride;
+            var a0: [4]@Vector(8, f32) = @splat(@splat(0.0));
+            var a1: [4]@Vector(8, f32) = @splat(@splat(0.0));
 
-        for (0..n_blocks) |b| {
-            const w0 = lookup32U8(mxfp4_u8_lut_32, unpackNibs(q0 + b * 16));
-            const w1 = lookup32U8(mxfp4_u8_lut_32, unpackNibs(q1 + b * 16));
-            const ws0 = quant.mxfp4.scale_half_table[s0[b]];
-            const ws1 = quant.mxfp4.scale_half_table[s1[b]];
-            for (0..n_tok) |t| {
-                const xv: @Vector(32, i8) = (x_eo_ptrs[t] + b * 32)[0..32].*;
-                const xsc = x_sc_ptrs[t][b];
-                const bv: @Vector(8, i32) = x_bias_ptrs[t][b];
-                a0[t] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(w0, xv) - bv), @splat(ws0 * xsc), a0[t]);
-                a1[t] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(w1, xv) - bv), @splat(ws1 * xsc), a1[t]);
+            for (0..n_blocks) |b| {
+                const w0 = lookup32U8(mxfp4_u8_lut_32, unpackNibs(q0 + b * 16));
+                const w1 = lookup32U8(mxfp4_u8_lut_32, unpackNibs(q1 + b * 16));
+                const ws0 = quant.mxfp4.scale_half_table[s0[b]];
+                const ws1 = quant.mxfp4.scale_half_table[s1[b]];
+                for (0..nt) |ti| {
+                    const t = t0 + ti;
+                    const xv: @Vector(32, i8) = (x_eo_ptrs[t] + b * 32)[0..32].*;
+                    const xsc = x_sc_ptrs[t][b];
+                    const bv: @Vector(8, i32) = x_bias_ptrs[t][b];
+                    a0[ti] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(w0, xv) - bv), @splat(ws0 * xsc), a0[ti]);
+                    a1[ti] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(w1, xv) - bv), @splat(ws1 * xsc), a1[ti]);
+                }
             }
-        }
-        for (0..n_tok) |t| {
-            out[t][half * 2] = @reduce(.Add, a0[t]);
-            out[t][half * 2 + 1] = @reduce(.Add, a1[t]);
+            for (0..nt) |ti| {
+                const t = t0 + ti;
+                out[t][half * 2] = @reduce(.Add, a0[ti]);
+                out[t][half * 2 + 1] = @reduce(.Add, a1[ti]);
+            }
         }
     }
 }
@@ -480,7 +486,7 @@ fn dotRowsW2MultiComptime(
     }
 }
 
-/// Multi-token (`1..4`) exact 2-op `w2` dot sharing 1 DDR4 read across tokens (<= 8 YMM accs, 0 spill!).
+/// Multi-token (`1..8`) exact 2-op `w2` dot sharing 1 DDR4 read per <=4-token chunk (<= 8 YMM accs, 0 spill!).
 fn dotRowsW2Multi(
     comptime n_blocks: usize,
     qs_base: [*]const u8,
@@ -496,29 +502,35 @@ fn dotRowsW2Multi(
         out[0] = dotRowsW2Quad(n_blocks, qs_base, qs_stride, sc_base, sc_stride, h_eo_ptrs[0], h_sc_ptrs[0]);
         return;
     }
-    inline for (0..2) |half| {
-        const q0 = qs_base + (half * 2) * qs_stride;
-        const q1 = qs_base + (half * 2 + 1) * qs_stride;
-        const s0 = sc_base + (half * 2) * sc_stride;
-        const s1 = sc_base + (half * 2 + 1) * sc_stride;
-        var a0: [max_batch_tokens]@Vector(8, f32) = @splat(@splat(0.0));
-        var a1: [max_batch_tokens]@Vector(8, f32) = @splat(@splat(0.0));
+    var t0: usize = 0;
+    while (t0 < n_tok) : (t0 += 4) {
+        const nt = @min(@as(usize, 4), n_tok - t0);
+        inline for (0..2) |half| {
+            const q0 = qs_base + (half * 2) * qs_stride;
+            const q1 = qs_base + (half * 2 + 1) * qs_stride;
+            const s0 = sc_base + (half * 2) * sc_stride;
+            const s1 = sc_base + (half * 2 + 1) * sc_stride;
+            var a0: [4]@Vector(8, f32) = @splat(@splat(0.0));
+            var a1: [4]@Vector(8, f32) = @splat(@splat(0.0));
 
-        for (0..n_blocks) |b| {
-            const w0 = lookup32I8(mxfp4_i8_lut_32, unpackNibs(q0 + b * 16));
-            const w1 = lookup32I8(mxfp4_i8_lut_32, unpackNibs(q1 + b * 16));
-            const ws0 = quant.mxfp4.scale_half_table[s0[b]];
-            const ws1 = quant.mxfp4.scale_half_table[s1[b]];
-            for (0..n_tok) |t| {
-                const hv: @Vector(32, u8) = (h_eo_ptrs[t] + b * 32)[0..32].*;
-                const hsc = h_sc_ptrs[t][b];
-                a0[t] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(hv, w0)), @splat(ws0 * hsc), a0[t]);
-                a1[t] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(hv, w1)), @splat(ws1 * hsc), a1[t]);
+            for (0..n_blocks) |b| {
+                const w0 = lookup32I8(mxfp4_i8_lut_32, unpackNibs(q0 + b * 16));
+                const w1 = lookup32I8(mxfp4_i8_lut_32, unpackNibs(q1 + b * 16));
+                const ws0 = quant.mxfp4.scale_half_table[s0[b]];
+                const ws1 = quant.mxfp4.scale_half_table[s1[b]];
+                for (0..nt) |ti| {
+                    const t = t0 + ti;
+                    const hv: @Vector(32, u8) = (h_eo_ptrs[t] + b * 32)[0..32].*;
+                    const hsc = h_sc_ptrs[t][b];
+                    a0[ti] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(hv, w0)), @splat(ws0 * hsc), a0[ti]);
+                    a1[ti] = @mulAdd(@Vector(8, f32), @floatFromInt(dotU8I8Vec32(hv, w1)), @splat(ws1 * hsc), a1[ti]);
+                }
             }
-        }
-        for (0..n_tok) |t| {
-            out[t][half * 2] = @reduce(.Add, a0[t]);
-            out[t][half * 2 + 1] = @reduce(.Add, a1[t]);
+            for (0..nt) |ti| {
+                const t = t0 + ti;
+                out[t][half * 2] = @reduce(.Add, a0[ti]);
+                out[t][half * 2 + 1] = @reduce(.Add, a1[ti]);
+            }
         }
     }
 }
@@ -1016,14 +1028,16 @@ pub const CpuMxfp4Pool = struct {
     pub fn dispatch(self: *CpuMxfp4Pool, x_in: *const [latent_dim]f32, cold_jobs: []const ColdJob) void {
         var bjobs: [max_cold_experts]ColdBatchJob = undefined;
         for (cold_jobs, 0..) |j, i| {
+            var wts: [max_batch_tokens]f32 = @splat(0.0);
+            wts[0] = j.weight;
             bjobs[i] = .{
                 .w1_q = j.w1_q,
                 .w1_s = j.w1_s,
                 .w2_q = j.w2_q,
                 .w2_s = j.w2_s,
                 .n_tok = 1,
-                .tokens = .{ 0, 0, 0, 0 },
-                .weights = .{ j.weight, 0, 0, 0 },
+                .tokens = @splat(0),
+                .weights = wts,
                 .h1_base = @intCast(i),
             };
         }

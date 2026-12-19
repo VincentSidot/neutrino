@@ -240,8 +240,10 @@ pub const KvBlob = struct {
                 eng.stream,
             );
         }
-        try cuda.memory.copyDtoHAsync(self.mtp_k[0..layer_kv], eng.mtp_k_cache, eng.stream);
-        try cuda.memory.copyDtoHAsync(self.mtp_v[0..layer_kv], eng.mtp_v_cache, eng.stream);
+        if (eng.mtp_k_cache != 0) {
+            try cuda.memory.copyDtoHAsync(self.mtp_k[0..layer_kv], eng.mtp_k_cache, eng.stream);
+            try cuda.memory.copyDtoHAsync(self.mtp_v[0..layer_kv], eng.mtp_v_cache, eng.stream);
+        }
 
         for (0..dsa_mod.num_indexers) |l| {
             try cuda.memory.copyDtoHAsync(
@@ -306,7 +308,7 @@ pub const KvBlob = struct {
             }
         }
 
-        if (mtp_from < eff_len) {
+        if (mtp_from < eff_len and eng.mtp_k_cache != 0) {
             const kv_off = mtp_from * row_b;
             const kv_cnt = (eff_len - mtp_from) * row_b;
             const q8_off = mtp_from * dsa_mod.head_dim;

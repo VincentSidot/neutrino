@@ -53,6 +53,8 @@ pub const judge_http = @import("judge_http.zig");
 pub const json_schema_mask = @import("json_schema_mask.zig");
 /// Unified per-request decode policy (sampler + tool mask + JSON schema + MTP boundary).
 pub const decode_policy = @import("decode_policy.zig");
+/// Zero-PTX-diff DFlash-2 target-model tap hooks for Qwen4-35B-A3B (`#151`).
+pub const dflash_hooks = @import("dflash_hooks.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
 pub const scheduler = @import("scheduler.zig");
 /// Stateful single-client streaming session parameterized over `ServeSpec` (`#91`).
@@ -108,6 +110,7 @@ test {
     _ = decode_policy;
     _ = @import("nemochonk_vision.zig");
     _ = http_transport;
+    _ = dflash_hooks;
     _ = scheduler;
     _ = session;
     _ = tool_call;

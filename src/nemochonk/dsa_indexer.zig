@@ -32,8 +32,8 @@ pub const weights_scale: f32 = 0.044194173824159216;
 pub const num_indexers: usize = 9;
 /// Indexer slot assigned to `mtp_layers.0.attention.indexer.*`.
 pub const mtp_slot: usize = 8;
-/// Maximum batch width supported by `stepBatch` / `mtpStepBatch`.
-pub const max_batch: usize = 4;
+/// Maximum batch width supported by `stepBatch` / `verifyDraftBlock` (`W <= 8`).
+pub const max_batch: usize = 8;
 /// Model hidden dimension (`dim`).
 pub const dim: u32 = 3072;
 /// MQA KV cache storage format (`F16`, compact `Q8_0`, or `SealKV RHT256 + Q4_1 + Sink16`).
@@ -335,7 +335,7 @@ pub const DsaState = struct {
     }
 
     fn inferLayerSlot(eng: anytype, kc_ptr: DevicePtr) usize {
-        if (kc_ptr == eng.mtp_k_cache) return mtp_slot;
+        if (eng.mtp_k_cache != 0 and kc_ptr == eng.mtp_k_cache) return mtp_slot;
         return (kc_ptr - eng.mqa_k_cache) / eng.mqa_kv_layer_stride;
     }
 

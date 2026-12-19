@@ -1,0 +1,976 @@
+//! Pure-Zig CUDA inference engine for **Muse-Glimmer-1.5-30B** (`#152`).
+//!
+//! 100% VRAM-resident dense 52-layer Transformer (`~14.60 GiB` Q4_K weights)
+//! supporting:
+//! - Single-token decode (`forwardDecode`, `W = 1`)
+//! - Multi-token block verification (`forwardBlock`, `W = 1..16` with 5 DFlash-2
+//!   hidden-state taps at layers `[1, 13, 25, 37, 49]`)
+//! - Chunked batched prefill (`prefill`, skipping intermediate LM-head projections)
+//! - Hybrid KV cache: 39 local SWA-2048 F16 ring layers (`~80 MiB` fixed) +
+//!   13 global NoPE layers in either F16 (`<= 64k`) or `SealKV-Q4_1`
+//!   (`RHT128 + Q4_1 + FP32 Sink16`, `~1.02 GiB` @ 256k, `~4.06 GiB` @ 1M).
+
+const std = @import("std");
+const log = std.log.scoped(.glimmer);
+const cuda = @import("cuda");
+const weights = @import("weights");
+const cfg_mod = @import("config.zig");
+const loader_mod = @import("loader.zig");
+const kernels_image: [:0]const u8 = @embedFile("glimmer_kernel_image");
+
+const Allocator = std.mem.Allocator;
+const DevicePtr = cuda.DevicePtr;
+const GlimmerConfig = cfg_mod.GlimmerConfig;
+const EngineConfig = cfg_mod.EngineConfig;
+const KvMode = cfg_mod.KvMode;
+const VramBreakdown = cfg_mod.VramBreakdown;
+const GlimmerWeights = loader_mod.GlimmerWeights;
+const WeightTensor = loader_mod.WeightTensor;
+
+const max_attn_splits: u32 = 32;
+const argmax_stage1_blocks: u32 = 256;
+const scratch_align: u64 = 256;
+
+/// Errors returned by `GlimmerEngine`.
+pub const Error = error{
+    EmptyInput,
+    BatchTooLarge,
+    ContextFull,
+    InvalidRowIndex,
+    BufferTooSmall,
+    VramLimitExceeded,
+    OutOfMemory,
+} || loader_mod.Error || cuda.Error;
+
+/// Result of a single-token `forwardDecode` call (`W = 1`).
+pub const DecodeResult = struct {
+    next_token: u32,
+    max_logit: f32,
+    logits_dev_ptr: DevicePtr,
+};
+
+/// Result of a multi-token `forwardBlock` call (`1 <= W <= max_batch_rows`).
+pub const BlockResult = struct {
+    n_tokens: u32,
+    /// Borrowed slices valid until the next forward call on this engine.
+    next_tokens: []const u32,
+    max_logits: []const f32,
+    /// Contiguous `[n_tokens, vocab_size]` FP32 softcapped logits on device.
+    logits_dev_ptr: DevicePtr,
+};
+
+/// Result of a batched `prefill` call.
+pub const PrefillResult = struct {
+    tokens_processed: u32,
+    next_token: u32,
+    max_logit: f32,
+    /// Pointer to the final token's `[vocab_size]` FP32 softcapped logits on device.
+    last_logits_dev_ptr: DevicePtr,
+};
+
+const Kernels = struct {
+    embed_q4k: cuda.Function,
+    embed_generic: cuda.Function,
+    rms_norm_q8: cuda.Function,
+    post_norm_res: cuda.Function,
+    gemm_q4k_w1: cuda.Function,
+    gemm_q4k_multi: cuda.Function,
+    gemm_generic: cuda.Function,
+    qk_norm_rope: cuda.Function,
+    swa_kv_write_f16: cuda.Function,
+    swa_attn_f16: cuda.Function,
+    full_kv_write_f16: cuda.Function,
+    full_kv_write_seal_q4: cuda.Function,
+    full_attn_f16_split: cuda.Function,
+    full_attn_seal_q4_split: cuda.Function,
+    full_attn_reduce: cuda.Function,
+    attn_output_gate_q8: cuda.Function,
+    swiglu_q8: cuda.Function,
+    logit_softcap: cuda.Function,
+    copy_tap: cuda.Function,
+    argmax_s1: cuda.Function,
+    argmax_s2: cuda.Function,
+
+    fn load(mod: cuda.Module) cuda.Error!Kernels {
+        return .{
+            .embed_q4k = try mod.function("glimmerEmbedLookupQ4K"),
+            .embed_generic = try mod.function("glimmerEmbedLookupGeneric"),
+            .rms_norm_q8 = try mod.function("glimmerRmsNormQ81"),
+            .post_norm_res = try mod.function("glimmerPostNormResidualAdd"),
+            .gemm_q4k_w1 = try mod.function("glimmerGemmQ4kW1"),
+            .gemm_q4k_multi = try mod.function("glimmerGemmQ4kMulti"),
+            .gemm_generic = try mod.function("glimmerGemmGeneric"),
+            .qk_norm_rope = try mod.function("glimmerQkNormRope128"),
+            .swa_kv_write_f16 = try mod.function("glimmerSwaKvWriteF16"),
+            .swa_attn_f16 = try mod.function("glimmerSwaAttnF16"),
+            .full_kv_write_f16 = try mod.function("glimmerFullKvWriteF16"),
+            .full_kv_write_seal_q4 = try mod.function("glimmerFullKvWriteSealQ4"),
+            .full_attn_f16_split = try mod.function("glimmerFullAttnF16Split"),
+            .full_attn_seal_q4_split = try mod.function("glimmerFullAttnSealQ4Split"),
+            .full_attn_reduce = try mod.function("glimmerFullAttnReduce"),
+            .attn_output_gate_q8 = try mod.function("glimmerAttnOutputGateQ81"),
+            .swiglu_q8 = try mod.function("glimmerSwigluQ81"),
+            .logit_softcap = try mod.function("glimmerLogitSoftcap"),
+            .copy_tap = try mod.function("glimmerCopyTap"),
+            .argmax_s1 = try mod.function("glimmerArgmaxStage1"),
+            .argmax_s2 = try mod.function("glimmerArgmaxStage2"),
+        };
+    }
+};
+
+const ScratchArena = struct {
+    base: DevicePtr = 0,
+    total_bytes: u64 = 0,
+    hidden: DevicePtr = 0,
+    norm_f32: DevicePtr = 0,
+    branch: DevicePtr = 0,
+    q: DevicePtr = 0,
+    k: DevicePtr = 0,
+    v: DevicePtr = 0,
+    attn_out: DevicePtr = 0,
+    attn_gate: DevicePtr = 0,
+    ffn_gate: DevicePtr = 0,
+    ffn_up: DevicePtr = 0,
+    x_q8: DevicePtr = 0,
+    x_sc: DevicePtr = 0,
+    x_sum: DevicePtr = 0,
+    part_o: DevicePtr = 0,
+    part_m: DevicePtr = 0,
+    part_l: DevicePtr = 0,
+    logits: DevicePtr = 0,
+    token_ids: DevicePtr = 0,
+    pos_ids: DevicePtr = 0,
+    argmax_pv: DevicePtr = 0,
+    argmax_pi: DevicePtr = 0,
+    argmax_val: DevicePtr = 0,
+    argmax_idx: DevicePtr = 0,
+    rope_inv_freq: DevicePtr = 0,
+
+    fn plan(cfg: *const GlimmerConfig, max_rows: u32) ScratchArena {
+        var s: ScratchArena = .{};
+        var off: u64 = 0;
+        const r: u64 = max_rows;
+        const h: u64 = cfg.hidden_size;
+        const inter: u64 = cfg.intermediate_size;
+        const qd: u64 = cfg.qDim();
+        const kvd: u64 = cfg.kvDim();
+        const max_q8_cols: u64 = @max(h, @max(qd, inter));
+        const max_q8_blocks: u64 = max_q8_cols / 32;
+
+        s.hidden = bump(&off, r * h * @sizeOf(f32));
+        s.norm_f32 = bump(&off, r * h * @sizeOf(f32));
+        s.branch = bump(&off, r * h * @sizeOf(f32));
+        s.q = bump(&off, r * qd * @sizeOf(f32));
+        s.k = bump(&off, r * kvd * @sizeOf(f32));
+        s.v = bump(&off, r * kvd * @sizeOf(f32));
+        s.attn_out = bump(&off, r * qd * @sizeOf(f32));
+        s.attn_gate = bump(&off, r * qd * @sizeOf(f32));
+        s.ffn_gate = bump(&off, r * inter * @sizeOf(f32));
+        s.ffn_up = bump(&off, r * inter * @sizeOf(f32));
+        s.x_q8 = bump(&off, r * max_q8_cols);
+        s.x_sc = bump(&off, r * max_q8_blocks * @sizeOf(f32));
+        s.x_sum = bump(&off, r * max_q8_blocks * @sizeOf(f32));
+        s.part_o = bump(&off, r * @as(u64, cfg.num_heads) * max_attn_splits * @as(u64, cfg.head_dim) * @sizeOf(f32));
+        s.part_m = bump(&off, r * @as(u64, cfg.num_heads) * max_attn_splits * @sizeOf(f32));
+        s.part_l = bump(&off, r * @as(u64, cfg.num_heads) * max_attn_splits * @sizeOf(f32));
+        s.logits = bump(&off, r * @as(u64, cfg.vocab_size) * @sizeOf(f32));
+        s.token_ids = bump(&off, r * @sizeOf(u32));
+        s.pos_ids = bump(&off, r * @sizeOf(u32));
+        s.argmax_pv = bump(&off, r * argmax_stage1_blocks * @sizeOf(f32));
+        s.argmax_pi = bump(&off, r * argmax_stage1_blocks * @sizeOf(u32));
+        s.argmax_val = bump(&off, r * @sizeOf(f32));
+        s.argmax_idx = bump(&off, r * @sizeOf(u32));
+        s.rope_inv_freq = bump(&off, (cfg.head_dim / 2) * @sizeOf(f32));
+        s.total_bytes = std.mem.alignForward(u64, off, scratch_align);
+        return s;
+    }
+
+    fn rebase(self: *ScratchArena, base: DevicePtr) void {
+        self.base = base;
+        self.hidden += base;
+        self.norm_f32 += base;
+        self.branch += base;
+        self.q += base;
+        self.k += base;
+        self.v += base;
+        self.attn_out += base;
+        self.attn_gate += base;
+        self.ffn_gate += base;
+        self.ffn_up += base;
+        self.x_q8 += base;
+        self.x_sc += base;
+        self.x_sum += base;
+        self.part_o += base;
+        self.part_m += base;
+        self.part_l += base;
+        self.logits += base;
+        self.token_ids += base;
+        self.pos_ids += base;
+        self.argmax_pv += base;
+        self.argmax_pi += base;
+        self.argmax_val += base;
+        self.argmax_idx += base;
+        self.rope_inv_freq += base;
+    }
+};
+
+fn bump(off: *u64, bytes: u64) u64 {
+    const start = std.mem.alignForward(u64, off.*, scratch_align);
+    off.* = start + bytes;
+    return start;
+}
+
+/// Core pure-Zig CUDA inference engine for Muse-Glimmer-1.5-30B.
+pub const GlimmerEngine = struct {
+    gpa: Allocator,
+    cfg: GlimmerConfig,
+    max_ctx: u32,
+    max_batch_rows: u32,
+    swa_ring_cap: u32,
+    kv_mode: KvMode,
+    seq_len: u32,
+
+    model_weights: GlimmerWeights,
+    module: cuda.Module,
+    kernels: Kernels,
+    stream: cuda.Stream,
+
+    swa_kv_ptr: DevicePtr,
+    swa_kv_bytes: u64,
+    swa_layer_stride: u64,
+
+    full_kv_ptr: DevicePtr,
+    full_kv_bytes: u64,
+    full_layer_stride: u64,
+
+    full_sink_ptr: DevicePtr,
+    full_sink_bytes: u64,
+    full_sink_stride: u64,
+
+    scratch: ScratchArena,
+
+    // Pre-allocated host scratch for zero-allocation steady-state decode/verify.
+    host_pos: []u32,
+    host_next_tokens: []u32,
+    host_max_logits: []f32,
+
+    /// Loads Muse-Glimmer-1.5-30B weights, compiles/loads NVPTX kernels, and allocates
+    /// SWA-2048 ring KV + Full NoPE KV + scratch buffers under `engine_cfg.vram_ceiling_bytes`.
+    pub fn init(
+        gpa: Allocator,
+        io: std.Io,
+        gguf_path: []const u8,
+        engine_cfg: EngineConfig,
+    ) Error!GlimmerEngine {
+        var model_weights = try GlimmerWeights.load(gpa, io, gguf_path, engine_cfg.vram_ceiling_bytes);
+        errdefer model_weights.deinit();
+
+        var cfg = model_weights.cfg;
+        if (engine_cfg.rope_neox_override) |v| cfg.rope_neox = v;
+        if (engine_cfg.norm_weight_offset_override) |v| cfg.norm_weight_offset = v;
+
+        const max_ctx = @min(engine_cfg.max_ctx, cfg.max_position_embeddings);
+        const max_batch_rows = @max(engine_cfg.max_batch_rows, cfg_mod.default_max_block_rows);
+        const kv_mode = engine_cfg.kv_mode orelse KvMode.autoForContext(max_ctx);
+        const swa_ring_cap = cfg.swaRingCap(max_batch_rows);
+
+        const swa_kv_bytes = cfg.swaKvBytes(max_batch_rows);
+        const full_kv_bytes = cfg.fullKvBytes(max_ctx, kv_mode);
+        const full_sink_bytes = cfg.fullSinkBytes(max_ctx, kv_mode);
+        var scratch = ScratchArena.plan(&cfg, max_batch_rows);
+
+        const extra_vram = swa_kv_bytes + full_kv_bytes + full_sink_bytes + scratch.total_bytes;
+        try cuda.transfer.checkVramCeiling(engine_cfg.vram_ceiling_bytes, extra_vram);
+
+        var jit: cuda.Jit = .{};
+        const module = try cuda.Module.loadPtx(kernels_image, &jit);
+        errdefer module.unload() catch |err| log.warn("glimmer module unload failed: {t}", .{err});
+        const kernels = try Kernels.load(module);
+
+        const stream = try cuda.Stream.create(.{ .non_blocking = true });
+        errdefer stream.destroy() catch |err| log.warn("glimmer stream destroy failed: {t}", .{err});
+
+        const swa_kv_ptr: DevicePtr = if (swa_kv_bytes > 0) try cuda.memory.alloc(@intCast(swa_kv_bytes)) else 0;
+        errdefer if (swa_kv_ptr != 0) cuda.memory.free(swa_kv_ptr) catch |err| log.warn("swa kv free: {t}", .{err});
+
+        const full_kv_ptr: DevicePtr = if (full_kv_bytes > 0) try cuda.memory.alloc(@intCast(full_kv_bytes)) else 0;
+        errdefer if (full_kv_ptr != 0) cuda.memory.free(full_kv_ptr) catch |err| log.warn("full kv free: {t}", .{err});
+
+        const full_sink_ptr: DevicePtr = if (full_sink_bytes > 0) try cuda.memory.alloc(@intCast(full_sink_bytes)) else 0;
+        errdefer if (full_sink_ptr != 0) cuda.memory.free(full_sink_ptr) catch |err| log.warn("full sink free: {t}", .{err});
+
+        const scratch_ptr = try cuda.memory.alloc(@intCast(scratch.total_bytes));
+        errdefer cuda.memory.free(scratch_ptr) catch |err| log.warn("scratch free: {t}", .{err});
+        scratch.rebase(scratch_ptr);
+
+        // Upload RoPE inverse frequencies for local SWA layers (`theta = 500,000`).
+        var inv_freq: [64]f32 = undefined;
+        const log_theta: f64 = @log(@as(f64, cfg.rope_theta));
+        for (0..64) |d| {
+            const exp_arg: f64 = -@as(f64, @floatFromInt(2 * d)) / @as(f64, @floatFromInt(cfg.head_dim));
+            inv_freq[d] = @floatCast(@exp(exp_arg * log_theta));
+        }
+        try cuda.memory.copyHtoD(scratch.rope_inv_freq, std.mem.sliceAsBytes(&inv_freq));
+
+        const host_pos = try gpa.alloc(u32, max_batch_rows);
+        errdefer gpa.free(host_pos);
+        const host_next_tokens = try gpa.alloc(u32, max_batch_rows);
+        errdefer gpa.free(host_next_tokens);
+        const host_max_logits = try gpa.alloc(f32, max_batch_rows);
+        errdefer gpa.free(host_max_logits);
+
+        const n_swa: u64 = @max(cfg.numSwaLayers(), 1);
+        const n_full: u64 = @max(cfg.numFullLayers(), 1);
+
+        const self: GlimmerEngine = .{
+            .gpa = gpa,
+            .cfg = cfg,
+            .max_ctx = max_ctx,
+            .max_batch_rows = max_batch_rows,
+            .swa_ring_cap = swa_ring_cap,
+            .kv_mode = kv_mode,
+            .seq_len = 0,
+            .model_weights = model_weights,
+            .module = module,
+            .kernels = kernels,
+            .stream = stream,
+            .swa_kv_ptr = swa_kv_ptr,
+            .swa_kv_bytes = swa_kv_bytes,
+            .swa_layer_stride = swa_kv_bytes / n_swa,
+            .full_kv_ptr = full_kv_ptr,
+            .full_kv_bytes = full_kv_bytes,
+            .full_layer_stride = full_kv_bytes / n_full,
+            .full_sink_ptr = full_sink_ptr,
+            .full_sink_bytes = full_sink_bytes,
+            .full_sink_stride = full_sink_bytes / n_full,
+            .scratch = scratch,
+            .host_pos = host_pos,
+            .host_next_tokens = host_next_tokens,
+            .host_max_logits = host_max_logits,
+        };
+
+        const bd = self.vramBreakdown();
+        log.info("GlimmerEngine ready: max_ctx={d}, kv_mode={t}, total={d:.2} GiB (weights={d:.2}, swa={d:.1} MiB, full={d:.2} GiB)", .{
+            max_ctx,
+            kv_mode,
+            bd.totalGiB(),
+            @as(f64, @floatFromInt(bd.weights_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(bd.swa_kv_bytes)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(bd.full_kv_bytes + bd.full_sink_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        });
+        return self;
+    }
+
+    /// Releases all GPU buffers, CUDA module/stream, and host staging slices.
+    pub fn deinit(self: *GlimmerEngine) void {
+        self.gpa.free(self.host_max_logits);
+        self.gpa.free(self.host_next_tokens);
+        self.gpa.free(self.host_pos);
+        if (self.scratch.base != 0) {
+            cuda.memory.free(self.scratch.base) catch |err| log.warn("scratch free: {t}", .{err});
+        }
+        if (self.full_sink_ptr != 0) {
+            cuda.memory.free(self.full_sink_ptr) catch |err| log.warn("full sink free: {t}", .{err});
+        }
+        if (self.full_kv_ptr != 0) {
+            cuda.memory.free(self.full_kv_ptr) catch |err| log.warn("full kv free: {t}", .{err});
+        }
+        if (self.swa_kv_ptr != 0) {
+            cuda.memory.free(self.swa_kv_ptr) catch |err| log.warn("swa kv free: {t}", .{err});
+        }
+        self.stream.destroy() catch |err| log.warn("stream destroy: {t}", .{err});
+        self.module.unload() catch |err| log.warn("module unload: {t}", .{err});
+        self.model_weights.deinit();
+        self.* = undefined;
+    }
+
+    /// Resets logical sequence position to `0` without reallocating VRAM.
+    pub fn reset(self: *GlimmerEngine) void {
+        self.seq_len = 0;
+    }
+
+    /// Returns exact GPU VRAM breakdown across weights, SWA KV, Full NoPE KV, Sink16, and scratch.
+    pub fn vramBreakdown(self: *const GlimmerEngine) VramBreakdown {
+        return .{
+            .weights_bytes = self.model_weights.vram_bytes,
+            .swa_kv_bytes = self.swa_kv_bytes,
+            .full_kv_bytes = self.full_kv_bytes,
+            .full_sink_bytes = self.full_sink_bytes,
+            .scratch_bytes = self.scratch.total_bytes,
+            .total_bytes = self.model_weights.vram_bytes + self.swa_kv_bytes +
+                self.full_kv_bytes + self.full_sink_bytes + self.scratch.total_bytes,
+        };
+    }
+
+    /// Runs a single-token decode step (`W = 1`) at logical position `pos`.
+    /// When `taps_out` is non-null, writes the 5 DFlash-2 target hidden states
+    /// (`[1, 5 * hidden_size]` FP32) after layers `[1, 13, 25, 37, 49]`.
+    pub fn forwardDecode(
+        self: *GlimmerEngine,
+        token_id: u32,
+        pos: u32,
+        taps_out: ?DevicePtr,
+    ) Error!DecodeResult {
+        const ids = [_]u32{token_id};
+        const res = try self.forwardBlock(&ids, pos, taps_out);
+        return .{
+            .next_token = res.next_tokens[0],
+            .max_logit = res.max_logits[0],
+            .logits_dev_ptr = res.logits_dev_ptr,
+        };
+    }
+
+    /// Runs a multi-token causal forward block (`1 <= token_ids.len <= max_batch_rows`,
+    /// e.g. `W = 1..16` for DFlash-2 parallel draft verification) starting at `start_pos`.
+    /// When `taps_out` is non-null, writes `[W, 5 * hidden_size]` FP32 hidden states
+    /// captured after layers `[1, 13, 25, 37, 49]`.
+    pub fn forwardBlock(
+        self: *GlimmerEngine,
+        token_ids: []const u32,
+        start_pos: u32,
+        taps_out: ?DevicePtr,
+    ) Error!BlockResult {
+        if (token_ids.len == 0) return error.EmptyInput;
+        if (token_ids.len > self.max_batch_rows) return error.BatchTooLarge;
+        const n_tok: u32 = @intCast(token_ids.len);
+        if (start_pos + n_tok > self.max_ctx) return error.ContextFull;
+
+        try self.runTransformerLayers(token_ids, start_pos, taps_out);
+        try self.runLmHeadAndArgmax(n_tok, 0, n_tok);
+
+        try self.stream.synchronize();
+        try cuda.memory.copyDtoH(
+            std.mem.sliceAsBytes(self.host_next_tokens[0..n_tok]),
+            self.scratch.argmax_idx,
+        );
+        try cuda.memory.copyDtoH(
+            std.mem.sliceAsBytes(self.host_max_logits[0..n_tok]),
+            self.scratch.argmax_val,
+        );
+
+        self.seq_len = start_pos + n_tok;
+        return .{
+            .n_tokens = n_tok,
+            .next_tokens = self.host_next_tokens[0..n_tok],
+            .max_logits = self.host_max_logits[0..n_tok],
+            .logits_dev_ptr = self.scratch.logits,
+        };
+    }
+
+    /// Runs chunked batched prefill over `tokens` starting at `self.seq_len`.
+    /// Intermediate chunks skip the LM head; the final token produces softcapped logits & argmax.
+    /// If `taps_out_last` is non-null, captures `[last_chunk_len, 5 * hidden_size]` DFlash-2 taps
+    /// during the final chunk.
+    pub fn prefill(
+        self: *GlimmerEngine,
+        tokens: []const u32,
+        taps_out_last: ?DevicePtr,
+    ) Error!PrefillResult {
+        if (tokens.len == 0) return error.EmptyInput;
+        const total_len: u32 = @intCast(tokens.len);
+        if (self.seq_len + total_len > self.max_ctx) return error.ContextFull;
+
+        var cursor: u32 = 0;
+        while (cursor < total_len) {
+            const take: u32 = @min(self.max_batch_rows, total_len - cursor);
+            const is_last = (cursor + take == total_len);
+            const chunk_taps = if (is_last) taps_out_last else null;
+
+            try self.runTransformerLayers(tokens[cursor .. cursor + take], self.seq_len + cursor, chunk_taps);
+            if (is_last) {
+                // Only project the final prompt token through the 202k LM head.
+                try self.runLmHeadAndArgmax(take, take - 1, 1);
+            }
+            cursor += take;
+        }
+
+        try self.stream.synchronize();
+        try cuda.memory.copyDtoH(
+            std.mem.sliceAsBytes(self.host_next_tokens[0..1]),
+            self.scratch.argmax_idx,
+        );
+        try cuda.memory.copyDtoH(
+            std.mem.sliceAsBytes(self.host_max_logits[0..1]),
+            self.scratch.argmax_val,
+        );
+
+        self.seq_len += total_len;
+        return .{
+            .tokens_processed = total_len,
+            .next_token = self.host_next_tokens[0],
+            .max_logit = self.host_max_logits[0],
+            .last_logits_dev_ptr = self.scratch.logits,
+        };
+    }
+
+    /// Copies the softcapped FP32 logits (`vocab_size` floats) for row `row` to host slice `dst`.
+    pub fn copyLogitsToHost(self: *const GlimmerEngine, row: u32, dst: []f32) Error!void {
+        if (row >= self.max_batch_rows) return error.InvalidRowIndex;
+        if (dst.len < self.cfg.vocab_size) return error.BufferTooSmall;
+        const row_off: u64 = @as(u64, row) * @as(u64, self.cfg.vocab_size) * @sizeOf(f32);
+        try cuda.memory.copyDtoH(
+            std.mem.sliceAsBytes(dst[0..self.cfg.vocab_size]),
+            self.scratch.logits + row_off,
+        );
+    }
+
+    fn runTransformerLayers(
+        self: *GlimmerEngine,
+        token_ids: []const u32,
+        start_pos: u32,
+        taps_out: ?DevicePtr,
+    ) cuda.Error!void {
+        const n_tok: u32 = @intCast(token_ids.len);
+        for (0..n_tok) |i| self.host_pos[i] = start_pos + @as(u32, @intCast(i));
+
+        try cuda.memory.copyHtoDAsync(self.scratch.token_ids, std.mem.sliceAsBytes(token_ids), self.stream);
+        try cuda.memory.copyHtoDAsync(self.scratch.pos_ids, std.mem.sliceAsBytes(self.host_pos[0..n_tok]), self.stream);
+
+        // 1. Token embedding lookup + weightless FP32 embed_norm
+        const apply_emb_norm: u32 = if (self.cfg.normalize_tok_embeddings) 1 else 0;
+        const emb_cfg: cuda.LaunchConfig = .{
+            .grid = .{ .x = n_tok },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        };
+        if (self.model_weights.token_embd.format == .q4_k) {
+            try cuda.launch(self.kernels.embed_q4k, emb_cfg, .{
+                self.model_weights.token_embd.dev_ptr,
+                self.scratch.token_ids,
+                self.scratch.hidden,
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
+                apply_emb_norm,
+            });
+        } else {
+            try cuda.launch(self.kernels.embed_generic, emb_cfg, .{
+                self.model_weights.token_embd.dev_ptr,
+                self.scratch.token_ids,
+                self.scratch.hidden,
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
+                apply_emb_norm,
+                weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
+            });
+        }
+
+        const q_dim = self.cfg.qDim();
+        const kv_dim = self.cfg.kvDim();
+        const h = self.cfg.hidden_size;
+        const inter = self.cfg.intermediate_size;
+        const max_pos_in_batch = start_pos + n_tok - 1;
+        const full_splits = chooseFullSplits(max_pos_in_batch + 1);
+
+        // 2. 52 Decoder Layers
+        var layer_idx: u32 = 0;
+        while (layer_idx < self.cfg.num_layers) : (layer_idx += 1) {
+            const lw = &self.model_weights.layers[layer_idx];
+            const is_swa = self.cfg.isSlidingAttention(layer_idx);
+
+            // 2a. Pre-attention RMSNorm -> Q8_1 (+ optional F32 if any attn proj is non-Q4_K)
+            const need_attn_f32 = lw.attn_q.format != .q4_k or lw.attn_k.format != .q4_k or
+                lw.attn_v.format != .q4_k or lw.attn_gate.format != .q4_k;
+            try cuda.launch(self.kernels.rms_norm_q8, .{
+                .grid = .{ .x = n_tok },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.hidden,
+                lw.attn_norm.dev_ptr,
+                if (need_attn_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
+                self.scratch.x_q8,
+                self.scratch.x_sc,
+                self.scratch.x_sum,
+                h,
+                self.cfg.rms_norm_eps,
+                self.cfg.norm_weight_offset,
+                weights.gguf.ggmlTypeOf(lw.attn_norm.format),
+            });
+
+            // 2b. Q, K, V, and Attention Output Gate projections
+            try self.launchLinear(lw.attn_q, self.scratch.norm_f32, self.scratch.q, q_dim, h, n_tok);
+            try self.launchLinear(lw.attn_k, self.scratch.norm_f32, self.scratch.k, kv_dim, h, n_tok);
+            try self.launchLinear(lw.attn_v, self.scratch.norm_f32, self.scratch.v, kv_dim, h, n_tok);
+            try self.launchLinear(lw.attn_gate, self.scratch.norm_f32, self.scratch.attn_gate, q_dim, h, n_tok);
+
+            // 2c. Per-head FP32 QK-Norm (+ qk_scale_factor) + RoPE (SWA) / NoPE (Full)
+            try cuda.launch(self.kernels.qk_norm_rope, .{
+                .grid = .{ .x = n_tok, .y = self.cfg.num_heads + self.cfg.num_kv_heads },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.q,
+                self.scratch.k,
+                lw.attn_q_norm.dev_ptr,
+                lw.attn_k_norm.dev_ptr,
+                self.scratch.pos_ids,
+                self.scratch.rope_inv_freq,
+                self.cfg.num_heads,
+                self.cfg.num_kv_heads,
+                self.cfg.rms_norm_eps,
+                self.cfg.qk_scale_factor,
+                @as(u32, if (is_swa) 1 else 0),
+                @as(u32, if (self.cfg.rope_neox) 1 else 0),
+            });
+
+            // 2d. KV Write + Causal GQA Attention
+            if (is_swa) {
+                const swa_idx = self.cfg.swaLayerIndex(layer_idx).?;
+                const ring_ptr = self.swa_kv_ptr + @as(u64, swa_idx) * self.swa_layer_stride;
+                try cuda.launch(self.kernels.swa_kv_write_f16, .{
+                    .grid = .{ .x = n_tok, .y = self.cfg.num_kv_heads },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.k,
+                    self.scratch.v,
+                    ring_ptr,
+                    self.scratch.pos_ids,
+                    self.cfg.num_kv_heads,
+                    self.swa_ring_cap,
+                });
+
+                try cuda.launch(self.kernels.swa_attn_f16, .{
+                    .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
+                    .block = .{ .x = 32 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.q,
+                    ring_ptr,
+                    self.scratch.attn_out,
+                    self.scratch.pos_ids,
+                    self.cfg.num_heads,
+                    self.cfg.num_kv_heads,
+                    self.cfg.sliding_window,
+                    self.swa_ring_cap,
+                });
+            } else {
+                const full_idx = self.cfg.fullLayerIndex(layer_idx).?;
+                const kv_ptr = self.full_kv_ptr + @as(u64, full_idx) * self.full_layer_stride;
+                switch (self.kv_mode) {
+                    .f16 => {
+                        try cuda.launch(self.kernels.full_kv_write_f16, .{
+                            .grid = .{ .x = n_tok, .y = self.cfg.num_kv_heads },
+                            .block = .{ .x = 128 },
+                            .stream = self.stream,
+                        }, .{
+                            self.scratch.k,
+                            self.scratch.v,
+                            kv_ptr,
+                            self.scratch.pos_ids,
+                            self.cfg.num_kv_heads,
+                        });
+                        try cuda.launch(self.kernels.full_attn_f16_split, .{
+                            .grid = .{ .x = full_splits, .y = self.cfg.num_heads, .z = n_tok },
+                            .block = .{ .x = 32 },
+                            .stream = self.stream,
+                        }, .{
+                            self.scratch.q,
+                            kv_ptr,
+                            self.scratch.part_o,
+                            self.scratch.part_m,
+                            self.scratch.part_l,
+                            self.scratch.pos_ids,
+                            self.cfg.num_heads,
+                            self.cfg.num_kv_heads,
+                            full_splits,
+                        });
+                        try cuda.launch(self.kernels.full_attn_reduce, .{
+                            .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
+                            .block = .{ .x = 32 },
+                            .stream = self.stream,
+                        }, .{
+                            self.scratch.part_o,
+                            self.scratch.part_m,
+                            self.scratch.part_l,
+                            self.scratch.attn_out,
+                            self.cfg.num_heads,
+                            full_splits,
+                            @as(u32, 0),
+                        });
+                    },
+                    .sealkv_q4_1 => {
+                        const sink_ptr = self.full_sink_ptr + @as(u64, full_idx) * self.full_sink_stride;
+                        const sink_n: u32 = @min(self.max_ctx, cfg_mod.sealkv_sink_tokens);
+                        try cuda.launch(self.kernels.full_kv_write_seal_q4, .{
+                            .grid = .{ .x = n_tok, .y = self.cfg.num_kv_heads * 2 },
+                            .block = .{ .x = 32 },
+                            .stream = self.stream,
+                        }, .{
+                            self.scratch.k,
+                            self.scratch.v,
+                            kv_ptr,
+                            sink_ptr,
+                            self.scratch.pos_ids,
+                            self.cfg.num_kv_heads,
+                            sink_n,
+                        });
+                        try cuda.launch(self.kernels.full_attn_seal_q4_split, .{
+                            .grid = .{ .x = full_splits, .y = self.cfg.num_heads, .z = n_tok },
+                            .block = .{ .x = 32 },
+                            .stream = self.stream,
+                        }, .{
+                            self.scratch.q,
+                            kv_ptr,
+                            sink_ptr,
+                            self.scratch.part_o,
+                            self.scratch.part_m,
+                            self.scratch.part_l,
+                            self.scratch.pos_ids,
+                            self.cfg.num_heads,
+                            self.cfg.num_kv_heads,
+                            sink_n,
+                            full_splits,
+                        });
+                        try cuda.launch(self.kernels.full_attn_reduce, .{
+                            .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
+                            .block = .{ .x = 32 },
+                            .stream = self.stream,
+                        }, .{
+                            self.scratch.part_o,
+                            self.scratch.part_m,
+                            self.scratch.part_l,
+                            self.scratch.attn_out,
+                            self.cfg.num_heads,
+                            full_splits,
+                            @as(u32, 1),
+                        });
+                    },
+                }
+            }
+
+            // 2e. Per-head sigmoid attention output gate + fused Q8_1 quant for `o_proj`
+            try cuda.launch(self.kernels.attn_output_gate_q8, .{
+                .grid = .{ .x = n_tok },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.attn_out,
+                self.scratch.attn_gate,
+                self.scratch.x_q8,
+                self.scratch.x_sc,
+                self.scratch.x_sum,
+                q_dim,
+            });
+
+            // 2f. Output projection + fused Post-Attention Sandwich RMSNorm + Residual Add
+            try self.launchLinear(lw.attn_output, self.scratch.attn_out, self.scratch.branch, h, q_dim, n_tok);
+            try cuda.launch(self.kernels.post_norm_res, .{
+                .grid = .{ .x = n_tok },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.hidden,
+                self.scratch.branch,
+                lw.post_attention_norm.dev_ptr,
+                h,
+                self.cfg.post_norm_eps,
+                self.cfg.norm_weight_offset,
+                weights.gguf.ggmlTypeOf(lw.post_attention_norm.format),
+            });
+
+            // 2g. Pre-FFN RMSNorm -> Q8_1
+            const need_ffn_f32 = lw.ffn_gate.format != .q4_k or lw.ffn_up.format != .q4_k;
+            try cuda.launch(self.kernels.rms_norm_q8, .{
+                .grid = .{ .x = n_tok },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.hidden,
+                lw.ffn_norm.dev_ptr,
+                if (need_ffn_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
+                self.scratch.x_q8,
+                self.scratch.x_sc,
+                self.scratch.x_sum,
+                h,
+                self.cfg.rms_norm_eps,
+                self.cfg.norm_weight_offset,
+                weights.gguf.ggmlTypeOf(lw.ffn_norm.format),
+            });
+
+            // 2h. SwiGLU MLP (`gate`, `up`, fused `silu(gate)*up -> Q8_1`, `down`)
+            try self.launchLinear(lw.ffn_gate, self.scratch.norm_f32, self.scratch.ffn_gate, inter, h, n_tok);
+            try self.launchLinear(lw.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, inter, h, n_tok);
+            try cuda.launch(self.kernels.swiglu_q8, .{
+                .grid = .{ .x = n_tok },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.ffn_gate,
+                self.scratch.ffn_up,
+                self.scratch.x_q8,
+                self.scratch.x_sc,
+                self.scratch.x_sum,
+                inter,
+            });
+            try self.launchLinear(lw.ffn_down, self.scratch.ffn_gate, self.scratch.branch, h, inter, n_tok);
+
+            // 2i. Fused Post-FFN Sandwich RMSNorm + Residual Add
+            try cuda.launch(self.kernels.post_norm_res, .{
+                .grid = .{ .x = n_tok },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.hidden,
+                self.scratch.branch,
+                lw.post_ffw_norm.dev_ptr,
+                h,
+                self.cfg.post_norm_eps,
+                self.cfg.norm_weight_offset,
+                weights.gguf.ggmlTypeOf(lw.post_ffw_norm.format),
+            });
+
+            // 2j. Optional DFlash-2 target hidden-state tap capture (`[1, 13, 25, 37, 49]`)
+            if (taps_out) |taps_ptr| {
+                if (GlimmerConfig.dflashTapSlot(layer_idx)) |tap_slot| {
+                    try cuda.launch(self.kernels.copy_tap, .{
+                        .grid = .{ .x = divCeil(h, 256), .y = n_tok },
+                        .block = .{ .x = 256 },
+                        .stream = self.stream,
+                    }, .{
+                        self.scratch.hidden,
+                        taps_ptr,
+                        h,
+                        tap_slot,
+                        @as(u32, cfg_mod.num_dflash_taps),
+                    });
+                }
+            }
+        }
+    }
+
+    fn runLmHeadAndArgmax(
+        self: *GlimmerEngine,
+        total_rows: u32,
+        start_row: u32,
+        n_rows_out: u32,
+    ) cuda.Error!void {
+        _ = total_rows;
+        const h = self.cfg.hidden_size;
+        const v = self.cfg.vocab_size;
+        const hidden_slice = self.scratch.hidden + @as(u64, start_row) * h * @sizeOf(f32);
+        const need_lm_f32 = self.model_weights.output.format != .q4_k;
+
+        // Final RMSNorm (`output_norm.weight` is ALWAYS absolute: offset = 0.0)
+        try cuda.launch(self.kernels.rms_norm_q8, .{
+            .grid = .{ .x = n_rows_out },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            hidden_slice,
+            self.model_weights.output_norm.dev_ptr,
+            if (need_lm_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
+            self.scratch.x_q8,
+            self.scratch.x_sc,
+            self.scratch.x_sum,
+            h,
+            self.cfg.rms_norm_eps,
+            @as(f32, 0.0),
+            weights.gguf.ggmlTypeOf(self.model_weights.output_norm.format),
+        });
+
+        try self.launchLinear(self.model_weights.output, self.scratch.norm_f32, self.scratch.logits, v, h, n_rows_out);
+
+        const total_logits: u32 = n_rows_out * v;
+        try cuda.launch(self.kernels.logit_softcap, .{
+            .grid = .{ .x = divCeil(total_logits, 256) },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            self.scratch.logits,
+            total_logits,
+            self.cfg.output_multiplier,
+            self.cfg.final_logit_softcapping,
+        });
+
+        try cuda.launch(self.kernels.argmax_s1, .{
+            .grid = .{ .x = argmax_stage1_blocks, .y = n_rows_out },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            self.scratch.logits,
+            self.scratch.argmax_pv,
+            self.scratch.argmax_pi,
+            v,
+        });
+
+        try cuda.launch(self.kernels.argmax_s2, .{
+            .grid = .{ .x = n_rows_out },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            self.scratch.argmax_pv,
+            self.scratch.argmax_pi,
+            self.scratch.argmax_val,
+            self.scratch.argmax_idx,
+        });
+    }
+
+    fn launchLinear(
+        self: *GlimmerEngine,
+        w: WeightTensor,
+        x_f32: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        k_cols: u32,
+        n_tok: u32,
+    ) cuda.Error!void {
+        if (w.format == .q4_k) {
+            if (n_tok == 1) {
+                try cuda.launch(self.kernels.gemm_q4k_w1, .{
+                    .grid = .{ .x = divCeil(n_rows, 4) },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{
+                    w.dev_ptr,
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    out,
+                    n_rows,
+                    k_cols,
+                });
+            } else {
+                try cuda.launch(self.kernels.gemm_q4k_multi, .{
+                    .grid = .{ .x = divCeil(n_rows, 4), .y = divCeil(n_tok, 8) },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{
+                    w.dev_ptr,
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    out,
+                    n_rows,
+                    k_cols,
+                    n_tok,
+                });
+            }
+            return;
+        }
+        try cuda.launch(self.kernels.gemm_generic, .{
+            .grid = .{ .x = divCeil(n_rows, 4), .y = n_tok },
+            .block = .{ .x = 128 },
+            .stream = self.stream,
+        }, .{
+            w.dev_ptr,
+            x_f32,
+            out,
+            n_rows,
+            k_cols,
+            n_tok,
+            weights.gguf.ggmlTypeOf(w.format),
+        });
+    }
+};
+
+fn chooseFullSplits(seq_len: u32) u32 {
+    if (seq_len <= 128) return 1;
+    if (seq_len <= 1024) return 4;
+    if (seq_len <= 8192) return 16;
+    return max_attn_splits;
+}
+
+fn divCeil(n: u32, d: u32) u32 {
+    return (n + d - 1) / d;
+}

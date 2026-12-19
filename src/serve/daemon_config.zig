@@ -91,6 +91,7 @@ pub const DaemonFileConfig = struct {
 /// ZON/JSON schema for a NemoChonk-Nano-95B-A7B model preset inside `models.d/*.zon`.
 pub const NemoChonkModelFile = struct {
     dir: []const u8,
+    dflash_path: ?[]const u8 = null,
     ctx: ?u32 = null,
     mtp: ?u32 = null,
     cold_policy: ?[]const u8 = null,
@@ -103,6 +104,7 @@ pub const NemoChonkModelFile = struct {
 /// ZON/JSON schema for a Qwen4-35B-A3B (GGUF) model preset inside `models.d/*.zon`.
 pub const Qwen4ModelFile = struct {
     model: []const u8,
+    dflash_path: ?[]const u8 = null,
     ple_path: ?[]const u8 = null,
     mmproj: ?[]const u8 = null,
     no_vision: ?bool = null,
@@ -127,6 +129,7 @@ pub const ModelFileConfig = struct {
 /// Resolved NemoChonk preset parameters.
 pub const NemoChonkSpec = struct {
     dir: []const u8,
+    dflash_path: ?[]const u8 = null,
     ctx: u32 = 1_048_576,
     mtp: u32 = 3,
     cold_policy: []const u8 = "max",
@@ -139,6 +142,7 @@ pub const NemoChonkSpec = struct {
 /// Resolved Qwen4 preset parameters.
 pub const Qwen4Spec = struct {
     model: []const u8,
+    dflash_path: ?[]const u8 = null,
     ple_path: ?[]const u8 = null,
     mmproj: ?[]const u8 = null,
     no_vision: bool = false,
@@ -381,6 +385,7 @@ pub const LoadedDaemonConfig = struct {
         switch (preset.arch) {
             .nemochonk => |nc| {
                 sc.nemochonk_dir = nc.dir;
+                sc.dflash_path = nc.dflash_path;
                 sc.nemochonk_ctx = nc.ctx;
                 sc.nemochonk_mtp = nc.mtp;
                 sc.nemochonk_cold_policy = nc.cold_policy;
@@ -391,6 +396,7 @@ pub const LoadedDaemonConfig = struct {
             },
             .qwen4 => |q4| {
                 sc.model = q4.model;
+                sc.dflash_path = q4.dflash_path;
                 sc.ple_path = q4.ple_path;
                 sc.mmproj = q4.mmproj;
                 sc.no_vision = q4.no_vision;
@@ -733,6 +739,7 @@ fn resolveModelPreset(
         }
         break :blk .{ .nemochonk = .{
             .dir = try config.expandTilde(aa, nc.dir, home),
+            .dflash_path = try expandOpt(aa, nc.dflash_path, home),
             .ctx = ctx,
             .mtp = mtp,
             .cold_policy = cold_pol,
@@ -756,6 +763,7 @@ fn resolveModelPreset(
             .mmap;
         break :blk .{ .qwen4 = .{
             .model = try config.expandTilde(aa, q4.model, home),
+            .dflash_path = try expandOpt(aa, q4.dflash_path, home),
             .ple_path = try expandOpt(aa, q4.ple_path, home),
             .mmproj = try expandOpt(aa, q4.mmproj, home),
             .no_vision = q4.no_vision orelse false,
@@ -1073,4 +1081,47 @@ test "loadDaemonConfig reads models.d/*.zon in lexical order and ignores hidden/
     const sc = try loaded.toServeConfig(null, .{}, false);
     try std.testing.expectEqualStrings("beta", sc.model_name.?);
     try std.testing.expectEqualStrings("/tmp/q4.gguf", sc.model);
+}
+
+test "parseDaemonAndModels parses and expands dflash_path for NemoChonk and Qwen4" {
+    const gpa = std.testing.allocator;
+    const daemon_zon = ".{ .port = 13703 }";
+    const nc_zon =
+        \\.{
+        \\    .id = "nemochonk-dflash",
+        \\    .nemochonk = .{
+        \\        .dir = "~/models/nemochonk",
+        \\        .dflash_path = "~/models/NemoChonk-Nano-95B-A7B-DFlash2",
+        \\        .mtp = 0,
+        \\    },
+        \\}
+    ;
+    const q4_json =
+        \\{
+        \\  "id": "qwen4-dflash",
+        \\  "qwen4": {
+        \\    "model": "~/models/qwen4.gguf",
+        \\    "dflash_path": "~/models/Qwen4-35B-A3B-DFlash2"
+        \\  }
+        \\}
+    ;
+
+    var loaded = try parseDaemonAndModels(gpa, daemon_zon, &.{
+        .{ .path = "10-nc.zon", .bytes = nc_zon },
+        .{ .path = "20-q4.json", .bytes = q4_json },
+    }, .{
+        .home_dir = "/home/tester",
+        .log_errors = false,
+    });
+    defer loaded.deinit();
+
+    const nc_preset = loaded.findModel("nemochonk-dflash").?;
+    try std.testing.expectEqualStrings("/home/tester/models/NemoChonk-Nano-95B-A7B-DFlash2", nc_preset.arch.nemochonk.dflash_path.?);
+    const sc_nc = try loaded.toServeConfig("nemochonk-dflash", .{}, false);
+    try std.testing.expectEqualStrings("/home/tester/models/NemoChonk-Nano-95B-A7B-DFlash2", sc_nc.dflash_path.?);
+
+    const q4_preset = loaded.findModel("qwen4-dflash").?;
+    try std.testing.expectEqualStrings("/home/tester/models/Qwen4-35B-A3B-DFlash2", q4_preset.arch.qwen4.dflash_path.?);
+    const sc_q4 = try loaded.toServeConfig("qwen4-dflash", .{}, false);
+    try std.testing.expectEqualStrings("/home/tester/models/Qwen4-35B-A3B-DFlash2", sc_q4.dflash_path.?);
 }

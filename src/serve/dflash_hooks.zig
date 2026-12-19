@@ -1,0 +1,271 @@
+//! Zero-PTX-diff DFlash-2 target-model tap hooks for Qwen4-35B-A3B (`#151`).
+//!
+//! Contract verified from `incoai/Qwen4-35B-A3B-DFlash2` and
+//! `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` `config.json`:
+//! - `target_layer_ids = [19, 23, 27, 31, 35]` (5 post-layer hidden-state taps)
+//! - `block_size = 8`, `hidden_size = 2048` (`res_hc` holds `4 * 2048` mHC streams)
+//!
+//! Why zero PTX diff?
+//! Instead of modifying any Qwen4 kernel or adding branches inside `src/blocks/qwen4/`,
+//! `Qwen4TapPlan` splits `Model.launches(.phases)` at comptime right after visits
+//! `1 + layer_id` (`[20, 24, 28, 32, 36]`). When DFlash-2 is attached, `Qwen4TapRunner`
+//! captures ONE single CUDA Graph interleaving the 6 launch segments with 5 native
+//! `cuMemcpyDtoDAsync` graph memcpy nodes copying `"res_hc"` into a reusable GPU
+//! side-output buffer `taps_dev` (`[5, max_rows, hc_dim]` FP32). When DFlash-2 is
+//! disabled, default builds run completely unchanged (0 bytes PTX diff, 0 bytes VRAM).
+
+const std = @import("std");
+const log = std.log.scoped(.qwen4_dflash);
+const cuda = @import("cuda");
+const runtime = @import("runtime");
+const engine = @import("engine");
+const spec = @import("spec.zig");
+
+/// Target layer indices tapped for `Qwen4-35B-A3B-DFlash2`.
+pub const qwen4_target_layer_ids = [_]u32{ 19, 23, 27, 31, 35 };
+/// Number of hidden-state tap layers (`5`).
+pub const qwen4_num_taps: usize = qwen4_target_layer_ids.len;
+/// DFlash-2 draft block size for Qwen4-35B-A3B (`8`).
+pub const qwen4_block_size: u32 = 8;
+/// Qwen4 hidden dimension (`d_model = 2048`).
+pub const qwen4_hidden_size: usize = 2048;
+/// Qwen4 Hyper-Connections stream multiplicity (`hc_mult = 4`).
+pub const qwen4_hc_mult: usize = 4;
+
+/// Contiguous slice `[first .. first + count)` inside `Model.launches(level)`.
+pub const LaunchRange = struct {
+    first: usize,
+    count: usize,
+};
+
+/// Comptime segmented launch-range plan splitting `Model.launches(level)` right
+/// after each layer in `tap_layers` (visits `1 + layer_id`, since visit `0` is `Embed`).
+/// Produces zero kernel or PTX changes in `Model`.
+pub fn Qwen4TapPlan(comptime Model: type, comptime tap_layers: []const u32) type {
+    comptime {
+        std.debug.assert(tap_layers.len > 0);
+        for (1..tap_layers.len) |i| {
+            std.debug.assert(tap_layers[i - 1] < tap_layers[i]);
+        }
+    }
+
+    const num_taps = tap_layers.len;
+    const num_segments = num_taps + 1;
+    const res_hc_info = Model.register("res_hc");
+
+    return struct {
+        /// Number of tapped layers (`5` for Qwen4 DFlash-2).
+        pub const tap_count: usize = num_taps;
+        /// Number of contiguous launch segments separated by the `tap_count` tap copies (`6`).
+        pub const segment_count: usize = num_segments;
+        /// Visit indices corresponding to `tap_layers` (`1 + layer_id`, skipping visit `0` = `Embed`).
+        pub const tap_visits: [num_taps]u32 = blk: {
+            var out: [num_taps]u32 = undefined;
+            for (tap_layers, 0..) |lid, i| out[i] = 1 + lid;
+            break :blk out;
+        };
+        /// Byte size of one `"res_hc"` row (`4 * 2048 * 4 = 32,768 B`).
+        pub const tap_row_bytes: usize = res_hc_info.row_bytes;
+
+        /// Byte stride of one tap slot `[max_rows, res_hc]` inside `taps_dev`.
+        pub fn tapSlotBytes(max_rows: usize) usize {
+            return max_rows * tap_row_bytes;
+        }
+
+        /// Total byte size of the reusable GPU tap side-output `[tap_count, max_rows, res_hc]`.
+        pub fn totalTapBytes(max_rows: usize) usize {
+            return num_taps * tapSlotBytes(max_rows);
+        }
+
+        /// Byte offset of `(tap_idx, row)` inside `[tap_count, max_rows, res_hc]`.
+        pub fn tapOffsetBytes(tap_idx: usize, row: usize, max_rows: usize) usize {
+            std.debug.assert(tap_idx < num_taps);
+            std.debug.assert(row < max_rows);
+            return (tap_idx * max_rows + row) * tap_row_bytes;
+        }
+
+        /// Computes the `num_segments` exact contiguous launch ranges covering
+        /// `Model.launches(level)` with boundaries placed immediately after each
+        /// tapped layer's final kernel launch.
+        pub fn segments(comptime level: runtime.Level) [num_segments]LaunchRange {
+            return comptime blk: {
+                @setEvalBranchQuota(1_000_000);
+                const launches = Model.launches(level);
+                var out: [num_segments]LaunchRange = undefined;
+                var seg_start: usize = 0;
+
+                for (tap_visits, 0..) |target_visit, ti| {
+                    var last_idx: ?usize = null;
+                    for (launches, 0..) |l, idx| {
+                        if (l.visit == target_visit) last_idx = idx;
+                    }
+                    const end_exclusive = (last_idx orelse @compileError("DFlash tap visit not found in model plan")) + 1;
+                    std.debug.assert(end_exclusive > seg_start);
+                    out[ti] = .{
+                        .first = seg_start,
+                        .count = end_exclusive - seg_start,
+                    };
+                    seg_start = end_exclusive;
+                }
+
+                std.debug.assert(seg_start < launches.len);
+                out[num_taps] = .{
+                    .first = seg_start,
+                    .count = launches.len - seg_start,
+                };
+                break :blk out;
+            };
+        }
+    };
+}
+
+/// Runtime zero-PTX-diff CUDA Graph tap runner for a Qwen4 `engine.Engine(Model)`.
+/// Allocates `taps_dev` and captures tapped graphs ONLY when instantiated (0 overhead when disabled).
+pub fn Qwen4TapRunner(comptime Model: type) type {
+    const plan = Qwen4TapPlan(Model, &qwen4_target_layer_ids);
+    const max_rows: usize = Model.sized_for.max_rows;
+
+    return struct {
+        const Self = @This();
+
+        /// Reusable GPU tap buffer `[5, max_rows, hc_dim]` FP32.
+        taps_dev: cuda.DevicePtr,
+        /// Per-row-count cached CUDA graphs interleaving Qwen4 `.phases` segments + 5 DtoD tap copies.
+        graphs: [max_rows]?cuda.GraphExec = @splat(null),
+
+        /// Allocates the reusable GPU tap side-output buffer under `vram_limit`.
+        pub fn init(vram_limit: u64) engine.Error!Self {
+            const bytes = plan.totalTapBytes(max_rows);
+            const info = try cuda.memInfo();
+            if (info.used() + bytes > vram_limit) return error.VramBudgetExceeded;
+            const taps_dev = try cuda.memory.alloc(bytes);
+            errdefer cuda.memory.free(taps_dev) catch |err| log.warn("qwen4 dflash taps_dev free failed: {t}", .{err});
+            try cuda.memory.memsetD8(taps_dev, 0, bytes);
+            return .{ .taps_dev = taps_dev };
+        }
+
+        /// Destroys all captured tapped graphs and frees `taps_dev`.
+        pub fn deinit(self: *Self) void {
+            for (&self.graphs) |*slot| {
+                if (slot.*) |exec| {
+                    exec.destroy() catch |err| log.warn("qwen4 dflash graph destroy failed: {t}", .{err});
+                    slot.* = null;
+                }
+            }
+            if (self.taps_dev != 0) {
+                cuda.memory.free(self.taps_dev) catch |err| log.warn("qwen4 dflash taps_dev free failed: {t}", .{err});
+                self.taps_dev = 0;
+            }
+        }
+
+        /// Returns the device pointer for `(tap_idx, row)` inside `taps_dev`.
+        pub fn tapPtr(self: *const Self, tap_idx: usize, row: usize) cuda.DevicePtr {
+            return self.taps_dev + plan.tapOffsetBytes(tap_idx, row, max_rows);
+        }
+
+        /// Queues one tapped `.phases` step on `eng.stream` using a single captured CUDA graph
+        /// (lazy capture on first use per `eng.rows`), populating `self.taps_dev[0..5, 0..rows]`.
+        pub fn enqueue(self: *Self, eng: *engine.Engine(Model)) engine.Error!void {
+            std.debug.assert(eng.rows >= 1 and eng.rows <= max_rows);
+            const exec = try self.graphFor(eng);
+            try eng.enqueueGraph(exec);
+        }
+
+        /// Runs one tapped `.phases` step and waits for completion on `eng.stream`.
+        pub fn run(self: *Self, eng: *engine.Engine(Model)) engine.Error!void {
+            try self.enqueue(eng);
+            try eng.wait();
+        }
+
+        fn graphFor(self: *Self, eng: *engine.Engine(Model)) engine.Error!cuda.GraphExec {
+            const slot = &self.graphs[eng.rows - 1];
+            if (slot.*) |exec| return exec;
+            const exec = try self.captureTappedGraph(eng);
+            slot.* = exec;
+            return exec;
+        }
+
+        fn captureTappedGraph(self: *Self, eng: *engine.Engine(Model)) engine.Error!cuda.GraphExec {
+            const segs = comptime plan.segments(.phases);
+            const copy_bytes: usize = @as(usize, eng.rows) * plan.tap_row_bytes;
+            const res_hc_ptr = eng.registerPtr("res_hc", 0);
+
+            try eng.stream.beginCapture(.global);
+            self.recordTappedSegments(eng, &segs, res_hc_ptr, copy_bytes) catch |err| {
+                const partial = eng.stream.endCapture() catch return err;
+                partial.destroy() catch |derr| log.warn("qwen4 dflash partial graph destroy failed: {t}", .{derr});
+                return err;
+            };
+            const captured = try eng.stream.endCapture();
+            defer captured.destroy() catch |err| log.warn("qwen4 dflash graph destroy failed: {t}", .{err});
+            return try captured.instantiate(.{});
+        }
+
+        fn recordTappedSegments(
+            self: *Self,
+            eng: *engine.Engine(Model),
+            segs: *const [plan.segment_count]LaunchRange,
+            res_hc_ptr: cuda.DevicePtr,
+            copy_bytes: usize,
+        ) engine.Error!void {
+            inline for (0..plan.tap_count) |ti| {
+                try eng.enqueuePart(.phases, segs[ti].first, segs[ti].count);
+                try cuda.memory.copyDtoDAsync(
+                    self.taps_dev + ti * plan.tapSlotBytes(max_rows),
+                    res_hc_ptr,
+                    copy_bytes,
+                    eng.stream,
+                );
+            }
+            try eng.enqueuePart(.phases, segs[plan.tap_count].first, segs[plan.tap_count].count);
+        }
+    };
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "Qwen4TapPlan splits qwen4_35b_a3b cleanly at [19, 23, 27, 31, 35] with zero kernel changes" {
+    const qwen4_layout = spec.qwen4.main_model.layout;
+    const plan = Qwen4TapPlan(qwen4_layout, &qwen4_target_layer_ids);
+
+    try std.testing.expectEqual(@as(usize, 5), plan.tap_count);
+    try std.testing.expectEqual(@as(usize, 6), plan.segment_count);
+    try std.testing.expectEqual(@as(usize, qwen4_hc_mult * qwen4_hidden_size * @sizeOf(f32)), plan.tap_row_bytes);
+
+    inline for ([_]runtime.Level{ .phases, .ops }) |level| {
+        const launches = comptime qwen4_layout.launches(level);
+        const segs = comptime plan.segments(level);
+
+        var total: usize = 0;
+        for (segs, 0..) |seg, si| {
+            try std.testing.expect(seg.count > 0);
+            try std.testing.expectEqual(total, seg.first);
+            total += seg.count;
+
+            if (si < plan.tap_count) {
+                const expected_visit: u32 = 1 + qwen4_target_layer_ids[si];
+                const last_in_seg = launches[seg.first + seg.count - 1];
+                const first_in_next = launches[seg.first + seg.count];
+                try std.testing.expectEqual(expected_visit, last_in_seg.visit);
+                try std.testing.expectEqual(expected_visit + 1, first_in_next.visit);
+            }
+        }
+        try std.testing.expectEqual(launches.len, total);
+    }
+
+    // Verify tap buffer offsets across W=8 rows stay strictly monotonic and in-bounds
+    const w8: usize = qwen4_block_size;
+    const total_b = plan.totalTapBytes(w8);
+    try std.testing.expectEqual(@as(usize, 5 * 8 * 4 * 2048 * 4), total_b);
+    var prev: usize = 0;
+    for (0..plan.tap_count) |ti| {
+        for (0..w8) |row| {
+            const off = plan.tapOffsetBytes(ti, row, w8);
+            if (ti > 0 or row > 0) try std.testing.expectEqual(prev + plan.tap_row_bytes, off);
+            try std.testing.expect(off + plan.tap_row_bytes <= total_b);
+            prev = off;
+        }
+    }
+}

@@ -138,6 +138,20 @@ pub fn build(b: *std.Build) void {
         .register_steps = true,
         .all_kernels_step = model_kernels.all_kernels_step,
     }).image;
+    const dflash_image = nvptx.compileAuxKernel(b, gpu_target, aux_prim_mod, has_ptxas, use_cubin, .{
+        .tag = "dflash",
+        .src_path = "src/dflash/kernels.zig",
+        .label = "DFlash-2 Speculative Drafter",
+        .register_steps = true,
+        .all_kernels_step = model_kernels.all_kernels_step,
+    }).image;
+    const glimmer_image = nvptx.compileAuxKernel(b, gpu_target, aux_prim_mod, has_ptxas, use_cubin, .{
+        .tag = "glimmer",
+        .src_path = "src/glimmer/kernels.zig",
+        .label = "Muse-Glimmer-1.5-30B",
+        .register_steps = true,
+        .all_kernels_step = model_kernels.all_kernels_step,
+    }).image;
 
     // ---- Host modules -------------------------------------------------------
     const quant_mod = quant.module(b, &cache);
@@ -239,6 +253,31 @@ pub fn build(b: *std.Build) void {
             .{ .name = "weights", .module = weights_mod },
         },
     });
+    const dflash_mod = b.createModule(.{
+        .root_source_file = b.path("src/dflash/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "quant", .module = quant_mod },
+        },
+    });
+    dflash_mod.addAnonymousImport("dflash_kernel_image", .{ .root_source_file = dflash_image });
+    const glimmer_mod = b.createModule(.{
+        .root_source_file = b.path("src/glimmer/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "cuda", .module = cuda_mod },
+            .{ .name = "weights", .module = weights_mod },
+            .{ .name = "quant", .module = quant_mod },
+            .{ .name = "model", .module = model_mod },
+            .{ .name = "dflash", .module = dflash_mod },
+        },
+    });
+    glimmer_mod.addAnonymousImport("glimmer_kernel_image", .{ .root_source_file = glimmer_image });
+    nemochonk_mod.addImport("dflash", dflash_mod);
     const serve_mod = b.createModule(.{
         .root_source_file = b.path("src/serve/root.zig"),
         .target = target,
@@ -252,6 +291,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "image_gen", .module = image_gen_mod },
             .{ .name = "audio", .module = audio_mod },
             .{ .name = "nemochonk", .module = nemochonk_mod },
+            .{ .name = "glimmer", .module = glimmer_mod },
+            .{ .name = "dflash", .module = dflash_mod },
             .{ .name = "rag", .module = rag_mod },
             .{ .name = "guard", .module = guard_mod },
             .{ .name = "quant", .module = quant_mod },
@@ -318,6 +359,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "image-gen", .module = image_gen_mod },
         .{ .name = "audio", .module = audio_mod },
         .{ .name = "nemochonk-unit", .module = nemochonk_mod },
+        .{ .name = "glimmer-unit", .module = glimmer_mod },
+        .{ .name = "dflash-unit", .module = dflash_mod },
         .{ .name = "rag-unit", .module = rag_mod },
         .{ .name = "guard-unit", .module = guard_mod },
         .{ .name = "serve", .module = serve_mod },

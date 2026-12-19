@@ -459,6 +459,13 @@ const PipelinedUploader = struct {
     }
 };
 
+/// Options controlling which optional sub-modules are loaded into VRAM.
+pub const LoadOptions = struct {
+    /// Load native `mtp_layers.0` + compact `Q4_0` draft LM head (`432 MiB` + `~85 MiB`).
+    /// Set to `false` when attaching an external DFlash-2 drafter (`#151`) to reclaim VRAM.
+    load_mtp: bool = true,
+};
+
 /// Holds `mmap`'d safetensors shards, GPU dense weights, and CPU/GPU expert tables.
 pub const Checkpoint = struct {
     gpa: Allocator,
@@ -467,10 +474,10 @@ pub const Checkpoint = struct {
     /// Raw BF16 `tok_embeddings.weight [262144, 3072]` in CPU `mmap` (`0 MiB` VRAM).
     tok_embeddings_bf16: []const u8,
     /// Direct `mmap` pointers for all `(28 + 1) * 512 = 14,848` routed MXFP4 experts
-    /// (slots `0..27` = backbone MoE, slot `28` = `mtp_layers.0`).
+    /// (slots `0..27` = backbone MoE, slot `28` = `mtp_layers.0` when `has_mtp` is true).
     experts: *[num_total_moe_slots][num_experts]ExpertMmapPtrs,
 
-    /// Single contiguous GPU allocation holding all `Q8_0` dense weights + `output.weight` + MTP dense.
+    /// Single contiguous GPU allocation holding all `Q8_0` dense weights + `output.weight` (+ optional MTP dense).
     gpu_q8_buf: DevicePtr,
     gpu_q8_bytes: usize,
     /// Single contiguous GPU allocation holding all small FP32 norms/logits/conv/biases.
@@ -479,14 +486,27 @@ pub const Checkpoint = struct {
 
     blocks: [num_blocks]BlockWeights,
     mtp: MtpWeights,
+    /// True when `mtp_layers.0` and `lm_head_q4` were loaded into VRAM.
+    has_mtp: bool,
     wide_readout_logit: DevicePtr,
     final_norm: DevicePtr,
     lm_head: DevicePtr,
-    /// Compact `Q4_0` copy (`432 MiB`) of `output.weight` for 2x faster lossless MTP drafting.
+    /// Compact `Q4_0` copy (`432 MiB`) of `output.weight` for 2x faster lossless MTP drafting (`0` when `!has_mtp`).
     lm_head_q4: DevicePtr,
 
     /// Opens the sharded checkpoint directory, `mmap`s shards, and streams dense weights to GPU.
     pub fn load(gpa: Allocator, io: std.Io, model_dir: []const u8, vram_ceiling_bytes: u64) Error!Checkpoint {
+        return loadWithOptions(gpa, io, model_dir, vram_ceiling_bytes, .{});
+    }
+
+    /// Opens the sharded checkpoint directory with configurable optional module loading (`load_mtp`).
+    pub fn loadWithOptions(
+        gpa: Allocator,
+        io: std.Io,
+        model_dir: []const u8,
+        vram_ceiling_bytes: u64,
+        opts: LoadOptions,
+    ) Error!Checkpoint {
         const pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
         const specs = try parseHybridPattern(pattern);
 
@@ -496,7 +516,7 @@ pub const Checkpoint = struct {
 
         const tok_emb = try sf.getTensorBytes("tok_embeddings.weight");
 
-        // 2. Index all (28 backbone + 1 MTP) * 512 routed MXFP4 expert pointers directly in mmap
+        // 2. Index routed MXFP4 expert pointers directly in mmap (28 backbone + optional MTP slot)
         const experts = try gpa.create([num_total_moe_slots][num_experts]ExpertMmapPtrs);
         errdefer gpa.destroy(experts);
 
@@ -511,12 +531,14 @@ pub const Checkpoint = struct {
                 experts[sp.moe_slot][e] = .{ .w1_q = w1q.ptr, .w1_s = w1s.ptr, .w2_q = w2q.ptr, .w2_s = w2s.ptr };
             }
         }
-        for (0..num_experts) |e| {
-            const w1q = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight", .{e}));
-            const w1s = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight_scale", .{e}));
-            const w2q = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight", .{e}));
-            const w2s = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight_scale", .{e}));
-            experts[mtp_moe_slot][e] = .{ .w1_q = w1q.ptr, .w1_s = w1s.ptr, .w2_q = w2q.ptr, .w2_s = w2s.ptr };
+        if (opts.load_mtp) {
+            for (0..num_experts) |e| {
+                const w1q = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight", .{e}));
+                const w1s = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w1.weight_scale", .{e}));
+                const w2q = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight", .{e}));
+                const w2s = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight_scale", .{e}));
+                experts[mtp_moe_slot][e] = .{ .w1_q = w1q.ptr, .w1_s = w1s.ptr, .w2_q = w2q.ptr, .w2_s = w2s.ptr };
+            }
         }
 
         // 3. Plan exact Q8_0 and F32 GPU buffer sizes (256-byte aligned sub-allocations)
@@ -647,62 +669,66 @@ pub const Checkpoint = struct {
         const lm_head_off = q8_off;
         q8_off += q8Bytes(vocab_size, dim);
         const lm_head_q4_off = q8_off;
-        q8_off += q4Bytes(vocab_size, dim);
+        if (opts.load_mtp) {
+            q8_off += q4Bytes(vocab_size, dim);
+        }
 
-        // Native MTP-3 single layer (~85 MiB Q8_0 + ~0.1 MiB F32)
+        // Optional native MTP-3 single layer (~85 MiB Q8_0 + ~0.1 MiB F32; skipped when DFlash-2 attached)
         var mtp = MtpWeights{};
-        mtp.norm_e = f32_off;
-        f32_off += f32Bytes(dim);
-        mtp.norm_h = f32_off;
-        f32_off += f32Bytes(dim);
-        mtp.attn_norm = f32_off;
-        f32_off += f32Bytes(dim);
-        mtp.ffn_norm = f32_off;
-        f32_off += f32Bytes(dim);
-        mtp.shortcut_norm = f32_off;
-        f32_off += f32Bytes(dim);
-        mtp.router_biases = f32_off;
-        f32_off += f32Bytes(512);
-        mtp.latent_norm = f32_off;
-        f32_off += f32Bytes(768);
-        mtp.final_norm = f32_off;
-        f32_off += f32Bytes(dim);
+        if (opts.load_mtp) {
+            mtp.norm_e = f32_off;
+            f32_off += f32Bytes(dim);
+            mtp.norm_h = f32_off;
+            f32_off += f32Bytes(dim);
+            mtp.attn_norm = f32_off;
+            f32_off += f32Bytes(dim);
+            mtp.ffn_norm = f32_off;
+            f32_off += f32Bytes(dim);
+            mtp.shortcut_norm = f32_off;
+            f32_off += f32Bytes(dim);
+            mtp.router_biases = f32_off;
+            f32_off += f32Bytes(512);
+            mtp.latent_norm = f32_off;
+            f32_off += f32Bytes(768);
+            mtp.final_norm = f32_off;
+            f32_off += f32Bytes(dim);
 
-        mtp.linear = q8_off;
-        q8_off += q8Bytes(dim, dim * 2);
-        mtp.wq = q8_off;
-        q8_off += q8Bytes(4096, dim);
-        mtp.wk = q8_off;
-        q8_off += q8Bytes(256, dim);
-        mtp.wv = q8_off;
-        q8_off += q8Bytes(256, dim);
-        std.debug.assert(mtp.wk == mtp.wq + 4096 * sf_loader.q8RowBytes(dim));
-        std.debug.assert(mtp.wv == mtp.wk + 256 * sf_loader.q8RowBytes(dim));
-        mtp.wo = q8_off;
-        q8_off += q8Bytes(dim, 4096);
-        mtp.gate = q8_off;
-        q8_off += q8Bytes(512, dim);
-        mtp.down_proj = q8_off;
-        q8_off += q8Bytes(768, dim);
-        std.debug.assert(mtp.down_proj == mtp.gate + 512 * sf_loader.q8RowBytes(dim));
-        mtp.up_proj = q8_off;
-        q8_off += q8Bytes(dim, 768);
-        mtp.shared_w1 = q8_off;
-        q8_off += q8Bytes(4096, dim);
-        mtp.shared_w2 = q8_off;
-        q8_off += q8Bytes(dim, 4096);
-        mtp.indexer.q_ln_w = f32_off;
-        f32_off += f32Bytes(dim);
-        mtp.indexer.q_ln_b = f32_off;
-        f32_off += f32Bytes(dim);
-        mtp.indexer.k_ln_w = f32_off;
-        f32_off += f32Bytes(dsa.head_dim);
-        mtp.indexer.k_ln_b = f32_off;
-        f32_off += f32Bytes(dsa.head_dim);
-        mtp.indexer.wq_b = q8_off;
-        q8_off += q8Bytes(dsa.n_heads * dsa.head_dim, dim);
-        mtp.indexer.wk_wproj = q8_off;
-        q8_off += q8Bytes(dsa.head_dim + dsa.n_heads, dim);
+            mtp.linear = q8_off;
+            q8_off += q8Bytes(dim, dim * 2);
+            mtp.wq = q8_off;
+            q8_off += q8Bytes(4096, dim);
+            mtp.wk = q8_off;
+            q8_off += q8Bytes(256, dim);
+            mtp.wv = q8_off;
+            q8_off += q8Bytes(256, dim);
+            std.debug.assert(mtp.wk == mtp.wq + 4096 * sf_loader.q8RowBytes(dim));
+            std.debug.assert(mtp.wv == mtp.wk + 256 * sf_loader.q8RowBytes(dim));
+            mtp.wo = q8_off;
+            q8_off += q8Bytes(dim, 4096);
+            mtp.gate = q8_off;
+            q8_off += q8Bytes(512, dim);
+            mtp.down_proj = q8_off;
+            q8_off += q8Bytes(768, dim);
+            std.debug.assert(mtp.down_proj == mtp.gate + 512 * sf_loader.q8RowBytes(dim));
+            mtp.up_proj = q8_off;
+            q8_off += q8Bytes(dim, 768);
+            mtp.shared_w1 = q8_off;
+            q8_off += q8Bytes(4096, dim);
+            mtp.shared_w2 = q8_off;
+            q8_off += q8Bytes(dim, 4096);
+            mtp.indexer.q_ln_w = f32_off;
+            f32_off += f32Bytes(dim);
+            mtp.indexer.q_ln_b = f32_off;
+            f32_off += f32Bytes(dim);
+            mtp.indexer.k_ln_w = f32_off;
+            f32_off += f32Bytes(dsa.head_dim);
+            mtp.indexer.k_ln_b = f32_off;
+            f32_off += f32Bytes(dsa.head_dim);
+            mtp.indexer.wq_b = q8_off;
+            q8_off += q8Bytes(dsa.n_heads * dsa.head_dim, dim);
+            mtp.indexer.wk_wproj = q8_off;
+            q8_off += q8Bytes(dsa.head_dim + dsa.n_heads, dim);
+        }
 
         // 4. Pre-allocation VRAM safety check via shared VramBudgetTracker
         const used_now = try cuda.transfer.usedVramBytes();
@@ -771,32 +797,34 @@ pub const Checkpoint = struct {
         const wide_readout_logit = gpu_f32_buf + wide_readout_off;
         const final_norm = gpu_f32_buf + final_norm_off;
         const lm_head = gpu_q8_buf + lm_head_off;
-        const lm_head_q4 = gpu_q8_buf + lm_head_q4_off;
+        const lm_head_q4: DevicePtr = if (opts.load_mtp) gpu_q8_buf + lm_head_q4_off else 0;
 
-        mtp.norm_e += gpu_f32_buf;
-        mtp.norm_h += gpu_f32_buf;
-        mtp.attn_norm += gpu_f32_buf;
-        mtp.ffn_norm += gpu_f32_buf;
-        mtp.shortcut_norm += gpu_f32_buf;
-        mtp.router_biases += gpu_f32_buf;
-        mtp.latent_norm += gpu_f32_buf;
-        mtp.final_norm += gpu_f32_buf;
-        mtp.linear += gpu_q8_buf;
-        mtp.wq += gpu_q8_buf;
-        mtp.wk += gpu_q8_buf;
-        mtp.wv += gpu_q8_buf;
-        mtp.wo += gpu_q8_buf;
-        mtp.gate += gpu_q8_buf;
-        mtp.down_proj += gpu_q8_buf;
-        mtp.up_proj += gpu_q8_buf;
-        mtp.shared_w1 += gpu_q8_buf;
-        mtp.shared_w2 += gpu_q8_buf;
-        mtp.indexer.q_ln_w += gpu_f32_buf;
-        mtp.indexer.q_ln_b += gpu_f32_buf;
-        mtp.indexer.k_ln_w += gpu_f32_buf;
-        mtp.indexer.k_ln_b += gpu_f32_buf;
-        mtp.indexer.wq_b += gpu_q8_buf;
-        mtp.indexer.wk_wproj += gpu_q8_buf;
+        if (opts.load_mtp) {
+            mtp.norm_e += gpu_f32_buf;
+            mtp.norm_h += gpu_f32_buf;
+            mtp.attn_norm += gpu_f32_buf;
+            mtp.ffn_norm += gpu_f32_buf;
+            mtp.shortcut_norm += gpu_f32_buf;
+            mtp.router_biases += gpu_f32_buf;
+            mtp.latent_norm += gpu_f32_buf;
+            mtp.final_norm += gpu_f32_buf;
+            mtp.linear += gpu_q8_buf;
+            mtp.wq += gpu_q8_buf;
+            mtp.wk += gpu_q8_buf;
+            mtp.wv += gpu_q8_buf;
+            mtp.wo += gpu_q8_buf;
+            mtp.gate += gpu_q8_buf;
+            mtp.down_proj += gpu_q8_buf;
+            mtp.up_proj += gpu_q8_buf;
+            mtp.shared_w1 += gpu_q8_buf;
+            mtp.shared_w2 += gpu_q8_buf;
+            mtp.indexer.q_ln_w += gpu_f32_buf;
+            mtp.indexer.q_ln_b += gpu_f32_buf;
+            mtp.indexer.k_ln_w += gpu_f32_buf;
+            mtp.indexer.k_ln_b += gpu_f32_buf;
+            mtp.indexer.wq_b += gpu_q8_buf;
+            mtp.indexer.wk_wproj += gpu_q8_buf;
+        }
 
         // 5. Parallel streaming BF16 -> Q8_0/Q4_0/F32 + double-buffered async HtoD upload
         var up = try PipelinedUploader.init(gpa, io, &sf);
@@ -867,36 +895,40 @@ pub const Checkpoint = struct {
 
         try up.uploadF32(wide_readout_logit, "wide_residual_readout.read_logit");
         try up.uploadF32(final_norm, "norm.weight");
-        try up.uploadQ8AndQ4(lm_head, lm_head_q4, "output.weight", vocab_size, dim);
+        if (opts.load_mtp) {
+            try up.uploadQ8AndQ4(lm_head, lm_head_q4, "output.weight", vocab_size, dim);
 
-        // Upload MTP-3 dense weights
-        try up.uploadF32(mtp.norm_e, "mtp_norm_e.weight");
-        try up.uploadF32(mtp.norm_h, "mtp_norm_h.weight");
-        try up.uploadF32(mtp.attn_norm, "mtp_layers.0.attention_norm.weight");
-        try up.uploadF32(mtp.ffn_norm, "mtp_layers.0.ffn_norm.weight");
-        try up.uploadF32(mtp.shortcut_norm, "mtp_layers.0.shortcut_moe_pre_norm.weight");
-        try up.uploadF32(mtp.router_biases, "mtp_layers.0.router_biases");
-        try up.uploadF32(mtp.latent_norm, "mtp_layers.0.routed_expert_norm.weight");
-        try up.uploadF32(mtp.final_norm, "mtp_norm.weight");
+            // Upload MTP-3 dense weights
+            try up.uploadF32(mtp.norm_e, "mtp_norm_e.weight");
+            try up.uploadF32(mtp.norm_h, "mtp_norm_h.weight");
+            try up.uploadF32(mtp.attn_norm, "mtp_layers.0.attention_norm.weight");
+            try up.uploadF32(mtp.ffn_norm, "mtp_layers.0.ffn_norm.weight");
+            try up.uploadF32(mtp.shortcut_norm, "mtp_layers.0.shortcut_moe_pre_norm.weight");
+            try up.uploadF32(mtp.router_biases, "mtp_layers.0.router_biases");
+            try up.uploadF32(mtp.latent_norm, "mtp_layers.0.routed_expert_norm.weight");
+            try up.uploadF32(mtp.final_norm, "mtp_norm.weight");
 
-        try up.uploadQ8(mtp.linear, "mtp_linear.weight", dim, dim * 2);
-        try up.uploadQ8(mtp.wq, "mtp_layers.0.attention.wq.weight", 4096, dim);
-        try up.uploadQ8(mtp.wk, "mtp_layers.0.attention.wk.weight", 256, dim);
-        try up.uploadQ8(mtp.wv, "mtp_layers.0.attention.wv.weight", 256, dim);
-        try up.uploadQ8(mtp.wo, "mtp_layers.0.attention.wo.weight", dim, 4096);
-        try up.uploadQ8(mtp.gate, "mtp_layers.0.gate.weight", 512, dim);
-        try up.uploadQ8(mtp.down_proj, "mtp_layers.0.routed_expert_down_proj.weight", 768, dim);
-        try up.uploadQ8(mtp.up_proj, "mtp_layers.0.routed_expert_up_proj.weight", dim, 768);
-        try up.uploadQ8(mtp.shared_w1, "mtp_layers.0.shared_experts.w1.weight", 4096, dim);
-        try up.uploadQ8(mtp.shared_w2, "mtp_layers.0.shared_experts.w2.weight", dim, 4096);
-        try up.uploadF32(mtp.indexer.q_ln_w, "mtp_layers.0.attention.indexer.q_input_norm.weight");
-        try up.uploadF32(mtp.indexer.q_ln_b, "mtp_layers.0.attention.indexer.q_input_norm.bias");
-        try up.uploadF32(mtp.indexer.k_ln_w, "mtp_layers.0.attention.indexer.k_norm.weight");
-        try up.uploadF32(mtp.indexer.k_ln_b, "mtp_layers.0.attention.indexer.k_norm.bias");
-        try up.uploadQ8(mtp.indexer.wq_b, "mtp_layers.0.attention.indexer.wq_b.weight", dsa.n_heads * dsa.head_dim, dim);
-        const mtp_idx_k_q8_bytes = @as(usize, dsa.head_dim) * sf_loader.q8RowBytes(dim);
-        try up.uploadQ8(mtp.indexer.wk_wproj, "mtp_layers.0.attention.indexer.wk.weight", dsa.head_dim, dim);
-        try up.uploadQ8(mtp.indexer.wk_wproj + mtp_idx_k_q8_bytes, "mtp_layers.0.attention.indexer.weights_proj.weight", dsa.n_heads, dim);
+            try up.uploadQ8(mtp.linear, "mtp_linear.weight", dim, dim * 2);
+            try up.uploadQ8(mtp.wq, "mtp_layers.0.attention.wq.weight", 4096, dim);
+            try up.uploadQ8(mtp.wk, "mtp_layers.0.attention.wk.weight", 256, dim);
+            try up.uploadQ8(mtp.wv, "mtp_layers.0.attention.wv.weight", 256, dim);
+            try up.uploadQ8(mtp.wo, "mtp_layers.0.attention.wo.weight", dim, 4096);
+            try up.uploadQ8(mtp.gate, "mtp_layers.0.gate.weight", 512, dim);
+            try up.uploadQ8(mtp.down_proj, "mtp_layers.0.routed_expert_down_proj.weight", 768, dim);
+            try up.uploadQ8(mtp.up_proj, "mtp_layers.0.routed_expert_up_proj.weight", dim, 768);
+            try up.uploadQ8(mtp.shared_w1, "mtp_layers.0.shared_experts.w1.weight", 4096, dim);
+            try up.uploadQ8(mtp.shared_w2, "mtp_layers.0.shared_experts.w2.weight", dim, 4096);
+            try up.uploadF32(mtp.indexer.q_ln_w, "mtp_layers.0.attention.indexer.q_input_norm.weight");
+            try up.uploadF32(mtp.indexer.q_ln_b, "mtp_layers.0.attention.indexer.q_input_norm.bias");
+            try up.uploadF32(mtp.indexer.k_ln_w, "mtp_layers.0.attention.indexer.k_norm.weight");
+            try up.uploadF32(mtp.indexer.k_ln_b, "mtp_layers.0.attention.indexer.k_norm.bias");
+            try up.uploadQ8(mtp.indexer.wq_b, "mtp_layers.0.attention.indexer.wq_b.weight", dsa.n_heads * dsa.head_dim, dim);
+            const mtp_idx_k_q8_bytes = @as(usize, dsa.head_dim) * sf_loader.q8RowBytes(dim);
+            try up.uploadQ8(mtp.indexer.wk_wproj, "mtp_layers.0.attention.indexer.wk.weight", dsa.head_dim, dim);
+            try up.uploadQ8(mtp.indexer.wk_wproj + mtp_idx_k_q8_bytes, "mtp_layers.0.attention.indexer.weights_proj.weight", dsa.n_heads, dim);
+        } else {
+            try up.uploadQ8(lm_head, "output.weight", vocab_size, dim);
+        }
 
         try up.finish();
 
@@ -911,6 +943,7 @@ pub const Checkpoint = struct {
             .gpu_f32_bytes = f32_off,
             .blocks = blocks,
             .mtp = mtp,
+            .has_mtp = opts.load_mtp,
             .wide_readout_logit = wide_readout_logit,
             .final_norm = final_norm,
             .lm_head = lm_head,

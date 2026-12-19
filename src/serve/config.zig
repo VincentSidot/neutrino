@@ -127,6 +127,7 @@ pub const ServeConfig = struct {
     nemochonk_mtp: u32 = 2,
     nemochonk_cold_policy: []const u8 = "max",
     nemochonk_kv_mode: []const u8 = "auto",
+    dflash_path: ?[]const u8 = null,
 
     // Vision
     mmproj: ?[]const u8 = null,

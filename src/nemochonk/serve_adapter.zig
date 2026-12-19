@@ -206,7 +206,7 @@ pub const ServeAdapter = struct {
             .gpa = gpa,
             .io = io,
             .eng = eng,
-            .mtp_depth = @min(mtp_depth, 3),
+            .mtp_depth = if (cfg.disable_native_mtp) 0 else @min(mtp_depth, 3),
             .prefill_chunk = eff_chunk,
             .max_hot_slabs = eng.num_slabs,
             .store = SessionStore.init(gpa, session_store_mod.default_max_auto_branches, session_store_mod.default_max_host_bytes),
@@ -273,7 +273,8 @@ pub const ServeAdapter = struct {
     /// Returns the exact live VRAM + cold-mmap breakdown for telemetry endpoints.
     pub fn vramBreakdown(self: *const ServeAdapter) VramBreakdown {
         const dense_bytes: u64 = @intCast(self.eng.ckpt.gpu_q8_bytes + self.eng.ckpt.gpu_f32_bytes);
-        const kv_bytes: u64 = @intCast(dsa_mod.totalKvCacheBytesForMode(self.eng.kv_cap, self.eng.kv_mode));
+        const kv_layers: usize = if (self.eng.cfg.disable_native_mtp) engine_mod.num_mqa_blocks else dsa_mod.num_indexers;
+        const kv_bytes: u64 = @intCast(kv_layers * 2 * @as(usize, self.eng.kv_cap) * dsa_mod.kvRowBytes(self.eng.kv_mode));
         const dsa_bytes: u64 = @intCast(dsa_mod.totalStateBytes(self.eng.kv_cap));
         const gdp_bytes: u64 = @intCast((gdp_conv_bytes + gdp_ssm_bytes) * (1 + max_batch));
         const hot_bytes: u64 = @as(u64, self.eng.cache.policy.total_slabs) * slab_total_bytes;
@@ -315,11 +316,12 @@ pub const ServeAdapter = struct {
         self.eng.slab_pool = 0;
         self.eng.num_slabs = 0;
 
+        const eff_mtp_pin: u32 = if (self.eng.cfg.disable_native_mtp) 0 else self.eng.cfg.mtp_pin_slabs;
         self.eng.cache = expert_cache_mod.ExpertCache.init(
             self.eng.gpa,
             want_mib,
             self.eng.cfg.vram_ceiling_bytes,
-            self.eng.cfg.mtp_pin_slabs,
+            eff_mtp_pin,
         ) catch |err| switch (err) {
             error.OutOfMemory => return cuda.Error.OutOfMemory,
             else => |e| return e,

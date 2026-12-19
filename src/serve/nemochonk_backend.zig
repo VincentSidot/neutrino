@@ -80,6 +80,10 @@ pub const InitOptions = struct {
     external_context: ?cuda.Context = null,
     /// Optional daemon-owned `VramArbiter` shared across hot-swapped models & auxiliaries (`#148`).
     external_arbiter: ?*vram_arbiter.VramArbiter = null,
+    /// Optional external DFlash-2 drafter checkpoint path (`#151`); when set, skips native `mtp_layers.0` + `lm_head_q4`.
+    dflash_path: ?[]const u8 = null,
+    /// Explicitly skip loading native `mtp_layers.0` + `lm_head_q4` + `160` pinned MTP slabs (`~944+ MiB` VRAM saved).
+    disable_native_mtp: bool = false,
 };
 
 /// Live serving backend wrapping `NemoChonkEngine` (`ServeAdapter`), `TekkenTokenizer`,
@@ -161,6 +165,7 @@ pub const NemoChonkBackend = struct {
         else
             15_500;
 
+        const skip_native_mtp = opts.disable_native_mtp or (opts.dflash_path != null);
         var adapter = try ServeAdapter.init(gpa, io, opts.model_dir, .{
             .vram_ceiling_bytes = opts.vram_ceiling_mib * (1 << 20),
             .max_ctx = opts.max_ctx,
@@ -170,7 +175,9 @@ pub const NemoChonkBackend = struct {
             .cpu_threads = opts.cpu_threads,
             .enable_promotion = true,
             .max_promote_per_token = 280,
-        }, opts.mtp_depth, opts.prefill_chunk);
+            .disable_native_mtp = skip_native_mtp,
+            .tap_capture_enabled = opts.dflash_path != null,
+        }, if (skip_native_mtp) 0 else opts.mtp_depth, opts.prefill_chunk);
         errdefer adapter.deinit();
         if (opts.kv_disk_dir) |kd| adapter.attachDiskCache(kd, opts.kv_disk_max_bytes) catch |err| {
             log.warn("NemoChonk L3 NVMe disk cache disabled ({s}): {t}", .{ kd, err });

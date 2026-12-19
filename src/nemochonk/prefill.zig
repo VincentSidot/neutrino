@@ -21,6 +21,7 @@ const engine_mod = @import("engine.zig");
 const loader_mod = @import("loader.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
 const dsa_mod = @import("dsa_indexer.zig");
+const prefill_dsa = @import("prefill_dsa.zig");
 
 const has_avx2 = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 
@@ -84,6 +85,10 @@ pub const PrefillConfig = struct {
     capture_block_streams: ?*const [engine_mod.num_blocks]?[]f32 = null,
     /// Optional cooperative cancellation flag polled between prefill chunks (`POST /v1/cancel`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional per-chunk progress callback invoked after each chunk completes (`#134`).
+    onChunkFn: ?*const fn (ctx: *anyopaque, done_tokens: u32, total_tokens: u32) void = null,
+    /// Opaque user context pointer passed to `onChunkFn`.
+    on_chunk_ctx: ?*anyopaque = null,
 };
 
 /// Telemetry returned by `prefillBatched` / `prefillForMtpBatched`.
@@ -429,10 +434,8 @@ fn ensureWorkspace(eng: *NemoChonkEngine, want_chunk: u32) engine_mod.Error!*Pre
     try eng.cpu_pool.ensurePrefillCapacity(capped);
     if (eng.prefill_ws) |ws| {
         if (ws.max_chunk >= capped) return ws;
-        const next = try PrefillWorkspace.init(eng.gpa, capped, eng.cfg.vram_ceiling_bytes);
         ws.deinit(eng.gpa);
-        eng.prefill_ws = next;
-        return next;
+        eng.prefill_ws = null;
     }
     const ws = try PrefillWorkspace.init(eng.gpa, capped, eng.cfg.vram_ceiling_bytes);
     eng.prefill_ws = ws;
@@ -442,7 +445,7 @@ fn ensureWorkspace(eng: *NemoChonkEngine, want_chunk: u32) engine_mod.Error!*Pre
 /// Dispatches a Q8_0 dense projection over `n_tok` tokens:
 /// `n_tok <= 4` uses warp-coalesced GEMV, `5..32` uses `IMMA.16832 (BM=32)`,
 /// and `> 32` uses `IMMA.16832 (BM=64)`.
-fn launchGemmQ8(
+pub fn launchGemmQ8(
     eng: *NemoChonkEngine,
     w: DevicePtr,
     x_q8: DevicePtr,
@@ -1133,83 +1136,7 @@ pub fn prefillBatched(
                 }, .{ ws.d_attn_out, ws.d_gate, bw.gdp.o_norm, ws.d_x_q8, ws.d_x_sc, eps });
                 try launchGemmQ8(eng, bw.gdp.wo, ws.d_x_q8, ws.d_x_sc, ws.d_mixer_out, dim, 1536, r_u32, 0);
             } else {
-                const kc_ptr = eng.mqa_k_cache + @as(usize, sp.mixer_slot) * eng.mqa_kv_layer_stride;
-                const vc_ptr = eng.mqa_v_cache + @as(usize, sp.mixer_slot) * eng.mqa_kv_layer_stride;
-
-                if (eng.kv_mode == .f16 and chunk_pos0 + r_u32 <= dsa_mod.topk) {
-                    // Populate DSA indexer K cache (int8) in 2 batched launches before wq overwrites d_q_raw
-                    try launchGemmQ8(eng, bw.mqa.indexer.wk_wproj, ws.d_x_q8, ws.d_x_sc, ws.d_q_raw, dsa_mod.head_dim + dsa_mod.n_heads, dim, r_u32, 0);
-                    try cuda.launch(eng.dsa_k.prep_qk_write_cache_batch, .{
-                        .grid = .{ .x = r_u32 },
-                        .block = .{ .x = 128 },
-                        .stream = eng.stream,
-                    }, .{
-                        ws.d_q_raw,
-                        ws.d_attn_out,
-                        bw.mqa.indexer.k_ln_w,
-                        bw.mqa.indexer.k_ln_b,
-                        eng.dsa_state.layerKCacheQ8(sp.mixer_slot),
-                        eng.dsa_state.layerKCacheSc(sp.mixer_slot),
-                        ws.d_mixer_out,
-                        ws.d_k_raw,
-                        chunk_pos0,
-                        dsa_mod.norm_eps,
-                    });
-
-                    try launchGemmQ8(eng, bw.mqa.wq, ws.d_x_q8, ws.d_x_sc, ws.d_q_raw, 4096, dim, r_u32, 0);
-                    try launchGemmQ8(eng, bw.mqa.wk, ws.d_x_q8, ws.d_x_sc, ws.d_k_raw, 256, dim, r_u32, 0);
-                    try launchGemmQ8(eng, bw.mqa.wv, ws.d_x_q8, ws.d_x_sc, ws.d_v_raw, 256, dim, r_u32, 0);
-
-                    try cuda.launch(eng.k.mqa_write_kv_batch, .{
-                        .grid = .{ .x = r_u32 },
-                        .block = .{ .x = 256 },
-                        .stream = eng.stream,
-                    }, .{ ws.d_k_raw, ws.d_v_raw, kc_ptr, vc_ptr, chunk_pos0 });
-                    try cuda.launch(eng.k.mqa_attn_prefill, .{
-                        .grid = .{ .x = 2, .y = r_u32 },
-                        .block = .{ .x = 256 },
-                        .stream = eng.stream,
-                    }, .{ ws.d_q_raw, ws.d_k_raw, ws.d_v_raw, kc_ptr, vc_ptr, ws.d_attn_out, chunk_pos0 });
-                } else {
-                    // Compact Q8_0 KV and/or sparse DSA top-2048 path (`ctx > 2048` up to `1M`!)
-                    try launchGemmQ8(eng, bw.mqa.wq, ws.d_x_q8, ws.d_x_sc, ws.d_q_raw, 4096, dim, r_u32, 0);
-                    try launchGemmQ8(eng, bw.mqa.wk, ws.d_x_q8, ws.d_x_sc, ws.d_k_raw, 256, dim, r_u32, 0);
-                    try launchGemmQ8(eng, bw.mqa.wv, ws.d_x_q8, ws.d_x_sc, ws.d_v_raw, 256, dim, r_u32, 0);
-
-                    var st: usize = 0;
-                    const r_len: usize = @intCast(r_u32);
-                    while (st < r_len) {
-                        const sub: usize = @min(engine_mod.max_batch, r_len - st);
-                        const sub_u32: u32 = @intCast(sub);
-                        const sub_pos = chunk_pos0 + @as(u32, @intCast(st));
-                        const use_sparse = try eng.dsa_state.scoreAndSelectTopK(
-                            eng,
-                            bw.mqa.indexer,
-                            sp.mixer_slot,
-                            ws.d_x_f32 + st * dim * 4,
-                            ws.d_x_q8 + st * dim,
-                            ws.d_x_sc + st * (dim / 32) * 4,
-                            sub_pos,
-                            sub_u32,
-                        );
-                        try eng.dsa_state.runMqaAttention(
-                            eng,
-                            ws.d_q_raw + st * 4096 * 4,
-                            ws.d_k_raw + st * 256 * 4,
-                            ws.d_v_raw + st * 256 * 4,
-                            kc_ptr,
-                            vc_ptr,
-                            ws.d_attn_out + st * 4096 * 4,
-                            sub_pos,
-                            sub_u32,
-                            use_sparse,
-                        );
-                        st += sub;
-                    }
-                }
-
-                try eng.launchQuantQ8(ws.d_attn_out, ws.d_x_q8, ws.d_x_sc, r_u32 * 4096);
-                try launchGemmQ8(eng, bw.mqa.wo, ws.d_x_q8, ws.d_x_sc, ws.d_mixer_out, dim, 4096, r_u32, 0);
+                try prefill_dsa.runMqaMixerPrefill(eng, ws, bw, sp.mixer_slot, chunk_pos0, r_u32);
             }
 
             try cuda.launch(eng.k.wide_write_batch, .{
@@ -1430,6 +1357,11 @@ pub fn prefillBatched(
         stats.tokens_processed += r_u32;
         stats.chunks += 1;
         offset += n_tok;
+        if (cfg.onChunkFn) |cb| {
+            if (cfg.on_chunk_ctx) |cb_ctx| {
+                cb(cb_ctx, stats.tokens_processed, @intCast(prompt_ids.len));
+            }
+        }
     }
 
     const t1 = std.Io.Clock.awake.now(eng.io).nanoseconds;

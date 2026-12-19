@@ -171,6 +171,8 @@ const Kernels = struct {
     routed_epilogue_batch: cuda.Function,
     argmax_stage1_batch: cuda.Function,
     argmax_stage2_batch: cuda.Function,
+    topk64_stage1_batch: cuda.Function,
+    topk64_stage2_batch: cuda.Function,
     mtp_input_prep: cuda.Function,
     rms_norm_q8_batch: cuda.Function,
     // Batched prefill (`r = 32..2048`, IMMA.16832, `#121`)
@@ -262,6 +264,10 @@ pub const NemoChonkEngine = struct {
     d_best_id: DevicePtr, // [4] u32 (contiguous with d_best_val & d_best_margin!)
     d_best_val: DevicePtr, // [4] F32
     d_best_margin: DevicePtr, // [4] F32
+    d_topk_part_val: DevicePtr, // [4 * 64 * 64] F32
+    d_topk_part_idx: DevicePtr, // [4 * 64 * 64] u32
+    d_topk_out_ids: DevicePtr, // [4 * 64] u32 (contiguous with d_topk_out_vals!)
+    d_topk_out_vals: DevicePtr, // [4 * 64] F32
     // MTP-3 working buffers
     d_target_h: DevicePtr, // [4 * 3072] F32 saved target final_norm hidden states
     d_mtp_emb: DevicePtr, // [4 * 3072] F32
@@ -323,6 +329,8 @@ pub const NemoChonkEngine = struct {
             .routed_epilogue_batch = try module.function("routedEpilogueBatchKernel"),
             .argmax_stage1_batch = try module.function("argmaxStage1BatchKernel"),
             .argmax_stage2_batch = try module.function("argmaxStage2BatchKernel"),
+            .topk64_stage1_batch = try module.function("topk64Stage1BatchKernel"),
+            .topk64_stage2_batch = try module.function("topk64Stage2BatchKernel"),
             .mtp_input_prep = try module.function("mtpInputPrepKernel"),
             .rms_norm_q8_batch = try module.function("rmsNormQ8BatchKernel"),
             .embed_broadcast_prefill = try module.function("embedBroadcastPrefillKernel"),
@@ -435,6 +443,9 @@ pub const NemoChonkEngine = struct {
         const o_am_idx = alloc_off(&off, max_batch * 256 * 4);
         const o_am_val2 = alloc_off(&off, max_batch * 256 * 4);
         const o_best_pack = alloc_off(&off, max_batch * 12); // contiguous [id(16B), val(16B), margin(16B)]
+        const o_topk_part_val = alloc_off(&off, max_batch * 64 * 64 * 4);
+        const o_topk_part_idx = alloc_off(&off, max_batch * 64 * 64 * 4);
+        const o_topk_out_pack = alloc_off(&off, max_batch * 64 * 8); // contiguous [ids(1024B), vals(1024B)]
         const o_target_h = alloc_off(&off, max_batch * dim * 4);
         const o_mtp_emb = alloc_off(&off, max_batch * dim * 4);
         const o_mtp_res = alloc_off(&off, max_batch * dim * 4);
@@ -531,6 +542,10 @@ pub const NemoChonkEngine = struct {
             .d_best_id = scratch_buf + o_best_pack,
             .d_best_val = scratch_buf + o_best_pack + max_batch * 4,
             .d_best_margin = scratch_buf + o_best_pack + max_batch * 8,
+            .d_topk_part_val = scratch_buf + o_topk_part_val,
+            .d_topk_part_idx = scratch_buf + o_topk_part_idx,
+            .d_topk_out_ids = scratch_buf + o_topk_out_pack,
+            .d_topk_out_vals = scratch_buf + o_topk_out_pack + max_batch * 64 * 4,
             .d_target_h = scratch_buf + o_target_h,
             .d_mtp_emb = scratch_buf + o_mtp_emb,
             .d_mtp_res = scratch_buf + o_mtp_res,
@@ -684,6 +699,41 @@ pub const NemoChonkEngine = struct {
         if (policy == .silent) {
             // Tighten Linux hrtimer slack from 50 us -> 1 us so 15 us quiet polling has ~7 us avg jitter!
             _ = std.os.linux.prctl(29, 1_000, 0, 0, 0);
+        }
+    }
+
+    /// Runs a 2-stage GPU Register-Tournament Top-64 reduction over the `w` (`1..4`)
+    /// active logit rows in `self.d_logits` (`vocab_size = 262,144`), copying back ONLY
+    /// `64` descending-sorted `(token_id, logit)` pairs per row (`512 B/row` DtoH instead
+    /// of `3.14 MiB` + scalar CPU scan!). Ties break deterministically by smallest `token_id`.
+    pub fn extractTopKLogits(
+        self: *NemoChonkEngine,
+        w: usize,
+        out_ids: *[max_batch][64]u32,
+        out_vals: *[max_batch][64]f32,
+    ) Error!void {
+        std.debug.assert(w >= 1 and w <= max_batch);
+        const w_u32: u32 = @intCast(w);
+        try cuda.launch(self.k.topk64_stage1_batch, .{
+            .grid = .{ .x = 64, .y = w_u32 },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{ self.d_logits, self.d_topk_part_val, self.d_topk_part_idx, @as(u32, vocab_size) });
+        try cuda.launch(self.k.topk64_stage2_batch, .{
+            .grid = .{ .x = w_u32 },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{ self.d_topk_part_val, self.d_topk_part_idx, self.d_topk_out_ids, self.d_topk_out_vals });
+
+        const pack_bytes: usize = max_batch * 64 * 8;
+        try cuda.memory.copyDtoHAsync(self.host_xfer[0..pack_bytes], self.d_topk_out_ids, self.stream);
+        try self.syncStream();
+
+        const ids_flat: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, self.host_xfer[0 .. max_batch * 64 * 4]));
+        const vals_flat: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, self.host_xfer[max_batch * 64 * 4 .. pack_bytes]));
+        for (0..w) |row| {
+            @memcpy(&out_ids[row], ids_flat[row * 64 .. (row + 1) * 64]);
+            @memcpy(&out_vals[row], vals_flat[row * 64 .. (row + 1) * 64]);
         }
     }
 

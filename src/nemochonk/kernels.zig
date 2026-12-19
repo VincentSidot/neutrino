@@ -2734,6 +2734,7 @@ var smem_mqa_v: [8 * 256]f32 addrspace(.shared) = undefined;
 /// High-throughput 8-Q-head × 8-KV-token tiled causal NoPE MQA prefill kernel:
 /// cuts KV HBM reads by `8x` (sharing 1 KV tile across 8 Q heads per CTA!) and
 /// replaces per-token `barSync` with warp-only `warpSum` (`1` `barSync` per 8 tokens).
+/// Supports both dense (`use_sparse == 0` or `cur_pos < 2048`) and DSA sparse top-2048!
 /// Uses FP32 `(k_in, v_in)` for `t == cur_pos` to match `mqaAttnKernel` bit-for-bit.
 /// Grid: `(2, R, 1)`, Block: `(256, 1, 1)` (`8` warps = `8` Q heads/CTA).
 export fn mqaAttnPrefillKernel(
@@ -2742,8 +2743,10 @@ export fn mqaAttnPrefillKernel(
     v_in: [*]const f32, // [R * 256]
     k_cache: [*]const u16,
     v_cache: [*]const u16,
+    sel_pos: [*]const u32, // [R * 2048] (used when use_sparse != 0 and cur_pos >= 2048)
     out: [*]f32, // [R * 16 * 256]
     pos0: u32,
+    use_sparse: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const h_grp = @workGroupId(0); // 0 or 1 (8 Q heads per CTA)
@@ -2753,6 +2756,10 @@ export fn mqaAttnPrefillKernel(
     const lane = tid & 31; // 0..31
     const h = h_grp * 8 + warp;
     const cur_pos = pos0 + tok;
+    const n_vis = cur_pos + 1;
+    const is_sparse = (use_sparse != 0) and (n_vis > dsa_topk);
+    const total_steps: u32 = if (is_sparse) dsa_topk else n_vis;
+    const sel_row = sel_pos + @as(usize, tok) * dsa_topk;
 
     // Each lane owns 8 contiguous elements (`d0 = lane * 8 .. lane * 8 + 7`) via 2 x LDG.E.128!
     const d0: u32 = lane * 8;
@@ -2769,15 +2776,15 @@ export fn mqaAttnPrefillKernel(
     var l_sum: f32 = 0.0;
     var acc: [8]f32 = @splat(0.0);
 
-    // Tile over past tokens `0 .. cur_pos` in blocks of 8 tokens (`256` threads = `32` threads/tok × `8` elems!)
+    // Tile over attended steps `0 .. total_steps` in blocks of 8 tokens (`256` threads = `32` threads/tok × `8` elems!)
     const load_dt: u32 = warp; // 0..7
     const load_d0: u32 = lane * 8;
-    var t_base: u32 = 0;
-    while (t_base <= cur_pos) : (t_base += 8) {
-        const tile_len: u32 = @min(8, cur_pos - t_base + 1);
+    var step_base: u32 = 0;
+    while (step_base < total_steps) : (step_base += 8) {
+        const tile_len: u32 = @as(u32, @min(@as(u32, 8), total_steps - step_base));
         if (load_dt < tile_len) {
-            const t_abs = t_base + load_dt;
-            const s_off = load_dt * 256 + load_d0;
+            const t_abs = if (is_sparse) sel_row[step_base + load_dt] else (step_base + load_dt);
+            const s_base = load_dt * 256 + lane;
             if (t_abs == cur_pos) {
                 const kp = k_in + @as(usize, tok) * 256 + load_d0;
                 const vp = v_in + @as(usize, tok) * 256 + load_d0;
@@ -2786,19 +2793,19 @@ export fn mqaAttnPrefillKernel(
                 const v0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(vp))).*;
                 const v1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(vp + 4))).*;
                 inline for (0..4) |j| {
-                    smem_mqa_k[s_off + j] = k0[j];
-                    smem_mqa_k[s_off + 4 + j] = k1[j];
-                    smem_mqa_v[s_off + j] = v0[j];
-                    smem_mqa_v[s_off + 4 + j] = v1[j];
+                    smem_mqa_k[s_base + @as(u32, @intCast(j)) * 32] = k0[j];
+                    smem_mqa_k[s_base + @as(u32, @intCast(4 + j)) * 32] = k1[j];
+                    smem_mqa_v[s_base + @as(u32, @intCast(j)) * 32] = v0[j];
+                    smem_mqa_v[s_base + @as(u32, @intCast(4 + j)) * 32] = v1[j];
                 }
             } else {
                 const kc_u32: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(k_cache + @as(usize, t_abs) * 256 + load_d0))).*;
                 const vc_u32: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(v_cache + @as(usize, t_abs) * 256 + load_d0))).*;
                 inline for (0..4) |j| {
-                    smem_mqa_k[s_off + 2 * j] = prim.f16ToF32(@truncate(kc_u32[j]));
-                    smem_mqa_k[s_off + 2 * j + 1] = prim.f16ToF32(@truncate(kc_u32[j] >> 16));
-                    smem_mqa_v[s_off + 2 * j] = prim.f16ToF32(@truncate(vc_u32[j]));
-                    smem_mqa_v[s_off + 2 * j + 1] = prim.f16ToF32(@truncate(vc_u32[j] >> 16));
+                    smem_mqa_k[s_base + @as(u32, @intCast(2 * j)) * 32] = prim.f16ToF32(@truncate(kc_u32[j]));
+                    smem_mqa_k[s_base + @as(u32, @intCast(2 * j + 1)) * 32] = prim.f16ToF32(@truncate(kc_u32[j] >> 16));
+                    smem_mqa_v[s_base + @as(u32, @intCast(2 * j)) * 32] = prim.f16ToF32(@truncate(vc_u32[j]));
+                    smem_mqa_v[s_base + @as(u32, @intCast(2 * j + 1)) * 32] = prim.f16ToF32(@truncate(vc_u32[j] >> 16));
                 }
             }
         }
@@ -2806,17 +2813,17 @@ export fn mqaAttnPrefillKernel(
 
         var dt: u32 = 0;
         while (dt < tile_len) : (dt += 1) {
-            const s_off = dt * 256 + d0;
+            const s_base = dt * 256 + lane;
             var dot: f32 = 0.0;
             inline for (0..8) |j| {
-                dot = @mulAdd(f32, qv[j], smem_mqa_k[s_off + j], dot);
+                dot = @mulAdd(f32, qv[j], smem_mqa_k[s_base + @as(u32, @intCast(j)) * 32], dot);
             }
             const score = prim.warpSum(dot);
             const new_max = @max(m_max, score);
             const alpha = prim.fastExp(m_max - new_max);
             const p = prim.fastExp(score - new_max);
             inline for (0..8) |j| {
-                acc[j] = @mulAdd(f32, acc[j], alpha, p * smem_mqa_v[s_off + j]);
+                acc[j] = @mulAdd(f32, acc[j], alpha, p * smem_mqa_v[s_base + @as(u32, @intCast(j)) * 32]);
             }
             l_sum = @mulAdd(f32, l_sum, alpha, p);
             m_max = new_max;
@@ -3169,4 +3176,1037 @@ export fn mqaAttnQ4ReduceKernel(
     }
     @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr))).* = o0;
     @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr + 4))).* = o1;
+}
+
+// ---- 14. Batched SealKV / Q8_0 MQA Prefill + IMMA.16832 DSA Scorer + GPU Top-K64 (#134) ----
+
+/// High-throughput 8-Q-head × 8-KV-token tiled causal NoPE MQA prefill kernel for
+/// compact `Q8_0` KV cache (`272 B/vec`): cuts KV HBM reads & dequant work by `8x`
+/// across both dense (`cur_pos < 2048`) and sparse DSA top-2048 (`cur_pos >= 2048`)!
+/// Grid: `(2, R, 1)`, Block: `(256, 1, 1)` (`8` warps = `8` Q heads/CTA).
+export fn mqaAttnQ8PrefillKernel(
+    q_in: [*]const f32, // [R * 16 * 256]
+    k_cache: [*]const u8, // [max_ctx * 272]
+    v_cache: [*]const u8, // [max_ctx * 272]
+    sel_pos: [*]const u32, // [R * 2048]
+    out: [*]f32, // [R * 16 * 256]
+    pos0: u32,
+    use_sparse: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const h_grp = @workGroupId(0); // 0 or 1 (8 Q heads per CTA)
+    const tok = @workGroupId(1);
+    const tid = @workItemId(0); // 0..255
+    const warp = tid >> 5; // 0..7
+    const lane = tid & 31; // 0..31
+    const h = h_grp * 8 + warp;
+    const cur_pos = pos0 + tok;
+    const n_vis = cur_pos + 1;
+    const is_sparse = (use_sparse != 0) and (n_vis > dsa_topk);
+    const total_steps: u32 = if (is_sparse) dsa_topk else n_vis;
+    const sel_row = sel_pos + @as(usize, tok) * dsa_topk;
+
+    const d0: u32 = lane * 8;
+    const q_ptr = q_in + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + d0;
+    const q0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+    const q1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr + 4))).*;
+    var qv: [8]f32 = undefined;
+    inline for (0..4) |j| {
+        qv[j] = q0[j] * 0.0625;
+        qv[4 + j] = q1[j] * 0.0625;
+    }
+
+    var m_max: f32 = -1e30;
+    var l_sum: f32 = 0.0;
+    var acc: [8]f32 = @splat(0.0);
+
+    const load_dt: u32 = warp;
+    const blk_idx: u32 = lane >> 2;
+    var step_base: u32 = 0;
+    while (step_base < total_steps) : (step_base += 8) {
+        const tile_len: u32 = @as(u32, @min(@as(u32, 8), total_steps - step_base));
+        if (load_dt < tile_len) {
+            const t_abs = if (is_sparse) sel_row[step_base + load_dt] else (step_base + load_dt);
+            const row_off = @as(usize, t_abs) * mqa_q8_row_bytes;
+            const kr = k_cache + row_off;
+            const vr = v_cache + row_off;
+            const ks_ptr: [*]const u16 = @ptrCast(@alignCast(kr + 256));
+            const vs_ptr: [*]const u16 = @ptrCast(@alignCast(vr + 256));
+            const k_sc = prim.f16ToF32(ks_ptr[blk_idx]);
+            const v_sc = prim.f16ToF32(vs_ptr[blk_idx]);
+            const k_w: [2]u32 = @as(*align(8) const @Vector(2, u32), @ptrCast(@alignCast(kr + d0))).*;
+            const v_w: [2]u32 = @as(*align(8) const @Vector(2, u32), @ptrCast(@alignCast(vr + d0))).*;
+            const s_base = load_dt * 256 + lane;
+            inline for (0..2) |wi| {
+                const kw = k_w[wi];
+                const vw = v_w[wi];
+                inline for (0..4) |bi| {
+                    const sh: u5 = @intCast(bi * 8);
+                    const kb: i8 = @bitCast(@as(u8, @truncate(kw >> sh)));
+                    const vb: i8 = @bitCast(@as(u8, @truncate(vw >> sh)));
+                    const j_off = @as(u32, @intCast(wi * 4 + bi)) * 32;
+                    smem_mqa_k[s_base + j_off] = @as(f32, @floatFromInt(kb)) * k_sc;
+                    smem_mqa_v[s_base + j_off] = @as(f32, @floatFromInt(vb)) * v_sc;
+                }
+            }
+        }
+        prim.barSync();
+
+        var dt: u32 = 0;
+        while (dt < tile_len) : (dt += 1) {
+            const s_base = dt * 256 + lane;
+            var dot: f32 = 0.0;
+            inline for (0..8) |j| {
+                dot = @mulAdd(f32, qv[j], smem_mqa_k[s_base + @as(u32, @intCast(j)) * 32], dot);
+            }
+            const score = prim.warpSum(dot);
+            const new_max = @max(m_max, score);
+            const alpha = prim.fastExp(m_max - new_max);
+            const p = prim.fastExp(score - new_max);
+            inline for (0..8) |j| {
+                acc[j] = @mulAdd(f32, acc[j], alpha, p * smem_mqa_v[s_base + @as(u32, @intCast(j)) * 32]);
+            }
+            l_sum = @mulAdd(f32, l_sum, alpha, p);
+            m_max = new_max;
+        }
+        prim.barSync();
+    }
+
+    const inv_l = if (l_sum > 0.0) 1.0 / l_sum else 0.0;
+    const out_ptr = out + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + d0;
+    var o0: [4]f32 = undefined;
+    var o1: [4]f32 = undefined;
+    inline for (0..4) |j| {
+        o0[j] = prim.bf16ToF32(prim.f32ToBf16(acc[j] * inv_l));
+        o1[j] = prim.bf16ToF32(prim.f32ToBf16(acc[4 + j] * inv_l));
+    }
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr))).* = o0;
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr + 4))).* = o1;
+}
+
+/// High-throughput 8-Q-head × 8-KV-token tiled causal NoPE MQA prefill kernel for
+/// `SealKV` (`RHT256 + Q4_1 + Sink16`, `160 B/vec`): cuts KV HBM reads AND nibble
+/// unpacking by `8x` across both dense (`cur_pos < 2048`) and sparse DSA (`cur_pos >= 2048`)!
+/// Each warp rotates its Q head once on entry and unrotates O once on exit.
+/// Grid: `(2, R, 1)`, Block: `(256, 1, 1)` (`8` warps = `8` Q heads/CTA).
+export fn mqaAttnQ4PrefillKernel(
+    q_in: [*]const f32, // [R * 16 * 256]
+    k_cache: [*]const u8, // [max_ctx * 160]
+    v_cache: [*]const u8, // [max_ctx * 160]
+    sink_k: [*]const f32, // [16 * 256] rotated F32
+    sink_v: [*]const f32, // [16 * 256] rotated F32
+    sel_pos: [*]const u32, // [R * 2048]
+    out: [*]f32, // [R * 16 * 256]
+    pos0: u32,
+    use_sparse: u32,
+    sink_tokens: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const h_grp = @workGroupId(0); // 0 or 1 (8 Q heads per CTA)
+    const tok = @workGroupId(1);
+    const tid = @workItemId(0); // 0..255
+    const warp = tid >> 5; // 0..7
+    const lane = tid & 31; // 0..31
+    const h = h_grp * 8 + warp;
+    const cur_pos = pos0 + tok;
+    const n_vis = cur_pos + 1;
+    const is_sparse = (use_sparse != 0) and (n_vis > dsa_topk);
+    const total_steps: u32 = if (is_sparse) dsa_topk else n_vis;
+    const sel_row = sel_pos + @as(usize, tok) * dsa_topk;
+
+    const d0: u32 = lane * 8;
+    const q_ptr = q_in + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + d0;
+    const q0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr))).*;
+    const q1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(q_ptr + 4))).*;
+    var qv: [8]f32 = .{
+        q0[0] * 0.0625, q0[1] * 0.0625, q0[2] * 0.0625, q0[3] * 0.0625,
+        q1[0] * 0.0625, q1[1] * 0.0625, q1[2] * 0.0625, q1[3] * 0.0625,
+    };
+    ops.kv_compact.rht256Warp(ops.kv_compact.sealkv_seed, &qv, lane);
+
+    var m_max: f32 = -1e30;
+    var l_sum: f32 = 0.0;
+    var acc: [8]f32 = @splat(0.0);
+
+    const load_dt: u32 = warp;
+    const sub_idx: u32 = lane >> 2;
+    var step_base: u32 = 0;
+    while (step_base < total_steps) : (step_base += 8) {
+        const tile_len: u32 = @as(u32, @min(@as(u32, 8), total_steps - step_base));
+        if (load_dt < tile_len) {
+            const t_abs = if (is_sparse) sel_row[step_base + load_dt] else (step_base + load_dt);
+            const s_base = load_dt * 256 + lane;
+            if (t_abs < sink_tokens) {
+                const sk_ptr = sink_k + @as(usize, t_abs) * 256 + d0;
+                const sv_ptr = sink_v + @as(usize, t_abs) * 256 + d0;
+                const sk0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sk_ptr))).*;
+                const sk1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sk_ptr + 4))).*;
+                const sv0: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sv_ptr))).*;
+                const sv1: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(sv_ptr + 4))).*;
+                inline for (0..4) |j| {
+                    smem_mqa_k[s_base + @as(u32, @intCast(j)) * 32] = sk0[j];
+                    smem_mqa_k[s_base + @as(u32, @intCast(4 + j)) * 32] = sk1[j];
+                    smem_mqa_v[s_base + @as(u32, @intCast(j)) * 32] = sv0[j];
+                    smem_mqa_v[s_base + @as(u32, @intCast(4 + j)) * 32] = sv1[j];
+                }
+            } else {
+                const row_off = @as(usize, t_abs) * mqa_q4_row_bytes;
+                const kr = k_cache + row_off;
+                const vr = v_cache + row_off;
+                const kw = (@as([*]align(4) const u32, @ptrCast(@alignCast(kr))))[lane];
+                const kp = (@as([*]align(4) const u32, @ptrCast(@alignCast(kr + ops.kv_compact.q4_params_off))))[sub_idx];
+                const k_sc = prim.f16ToF32(@truncate(kp));
+                const k_mn = prim.f16ToF32(@truncate(kp >> 16));
+                const vw = (@as([*]align(4) const u32, @ptrCast(@alignCast(vr))))[lane];
+                const vp = (@as([*]align(4) const u32, @ptrCast(@alignCast(vr + ops.kv_compact.q4_params_off))))[sub_idx];
+                const v_sc = prim.f16ToF32(@truncate(vp));
+                const v_mn = prim.f16ToF32(@truncate(vp >> 16));
+                inline for (0..8) |i| {
+                    const kn: f32 = @floatFromInt((kw >> @as(u5, @intCast(i * 4))) & 0xF);
+                    const vn: f32 = @floatFromInt((vw >> @as(u5, @intCast(i * 4))) & 0xF);
+                    smem_mqa_k[s_base + @as(u32, @intCast(i)) * 32] = @mulAdd(f32, kn, k_sc, k_mn);
+                    smem_mqa_v[s_base + @as(u32, @intCast(i)) * 32] = @mulAdd(f32, vn, v_sc, v_mn);
+                }
+            }
+        }
+        prim.barSync();
+
+        var dt: u32 = 0;
+        while (dt < tile_len) : (dt += 1) {
+            const s_base = dt * 256 + lane;
+            var dot: f32 = 0.0;
+            inline for (0..8) |j| {
+                dot = @mulAdd(f32, qv[j], smem_mqa_k[s_base + @as(u32, @intCast(j)) * 32], dot);
+            }
+            const score = prim.warpSum(dot);
+            const new_max = @max(m_max, score);
+            const alpha = prim.fastExp(m_max - new_max);
+            const p = prim.fastExp(score - new_max);
+            inline for (0..8) |j| {
+                acc[j] = @mulAdd(f32, acc[j], alpha, p * smem_mqa_v[s_base + @as(u32, @intCast(j)) * 32]);
+            }
+            l_sum = @mulAdd(f32, l_sum, alpha, p);
+            m_max = new_max;
+        }
+        prim.barSync();
+    }
+
+    const inv_l = if (l_sum > 0.0) 1.0 / l_sum else 0.0;
+    inline for (0..8) |j| acc[j] *= inv_l;
+    ops.kv_compact.invRht256Warp(ops.kv_compact.sealkv_seed, &acc, lane);
+
+    const out_ptr = out + (@as(usize, tok) * 16 + @as(usize, h)) * 256 + d0;
+    var o0: [4]f32 = undefined;
+    var o1: [4]f32 = undefined;
+    inline for (0..4) |j| {
+        o0[j] = prim.bf16ToF32(prim.f32ToBf16(acc[j]));
+        o1[j] = prim.bf16ToF32(prim.f32ToBf16(acc[4 + j]));
+    }
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr))).* = o0;
+    @as(*align(16) @Vector(4, f32), @ptrCast(@alignCast(out_ptr + 4))).* = o1;
+}
+
+const dsa_imma_stride: u32 = 36; // 32 u32 (128 B) + 4 u32 pad -> 0 bank conflicts on IMMA loads
+var smem_dsa_sk: [64 * dsa_imma_stride]u32 addrspace(.shared) = undefined;
+var smem_dsa_sq: [64 * dsa_imma_stride]u32 addrspace(.shared) = undefined;
+var smem_dsa_ksc: [64]f32 addrspace(.shared) = undefined;
+var smem_dsa_sw: [64 * 4]f32 addrspace(.shared) = undefined;
+
+/// `BM = 64, BN = 64, K = 128` `IMMA.16832` INT8 Tensor Core batched DSA Lightning
+/// Indexer scorer: reads each 64-key `K_cache` tile ONCE across `64` query tokens × `4`
+/// heads (`16x` fewer HBM reads than `sub = 4`!), computes bit-exact `i32` dot products
+/// + ReLU + `w_eff` sum + `k_sc` scaling + causal masking!
+/// Grid: `(ceil((pos0 + n_tok) / 64), ceil(n_tok / 64), 1)`, Block: `(128, 1, 1)`.
+export fn dsaScoreImma64Kernel(
+    q_q8: [*]const u32, // [n_tok * 4 * 32]
+    w_eff: [*]const f32, // [n_tok * 4]
+    k_cache_q8: [*]const u32, // [max_ctx * 32]
+    k_cache_sc: [*]const f32, // [max_ctx]
+    scores_out: [*]f32, // [n_tok * score_stride]
+    pos0: u32,
+    n_tok: u32,
+    score_stride: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const cta_n: u32 = @workGroupId(0) * 64;
+    const cta_m: u32 = @workGroupId(1) * 64;
+    const n_keys: u32 = pos0 + n_tok;
+    if (cta_m >= n_tok) return;
+    const max_tok_in_cta: u32 = @as(u32, @min(cta_m + 64, n_tok));
+    // CTA-uniform causal early-exit: skip strictly future key tiles!
+    if (cta_n > pos0 + max_tok_in_cta - 1) return;
+
+    const tid: u32 = @workItemId(0);
+    const warp_id: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp_id >> 1) * 32;
+    const warp_n: u32 = (warp_id & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const V4 = @Vector(4, u32);
+    const k_v4: [*]const V4 = @ptrCast(@alignCast(k_cache_q8));
+    const q_v4: [*]const V4 = @ptrCast(@alignCast(q_q8));
+    const row_p: u32 = tid >> 3; // 0..15
+    const c4: u32 = tid & 7; // 0..7 (8 x 16B = 128B per row)
+
+    // 1. Load 64 keys x 128B ONCE into SMEM (reused across all 4 heads & 64 tokens!)
+    inline for (0..4) |p| {
+        const kr: u32 = @as(u32, @intCast(p)) * 16 + row_p;
+        const gk: u32 = cta_n + kr;
+        const vk: V4 = if (gk < n_keys) k_v4[@as(usize, gk) * 8 + c4] else @splat(0);
+        const dst = kr * dsa_imma_stride + c4 * 4;
+        smem_dsa_sk[dst + 0] = vk[0];
+        smem_dsa_sk[dst + 1] = vk[1];
+        smem_dsa_sk[dst + 2] = vk[2];
+        smem_dsa_sk[dst + 3] = vk[3];
+    }
+    if (tid < 64) {
+        const gk: u32 = cta_n + tid;
+        smem_dsa_ksc[tid] = if (gk < n_keys) k_cache_sc[gk] else 0.0;
+    }
+    inline for (0..2) |p| {
+        const wi: u32 = @as(u32, @intCast(p)) * 128 + tid;
+        const gt: u32 = cta_m + (wi >> 2);
+        smem_dsa_sw[wi] = if (gt < n_tok) w_eff[@as(usize, gt) * 4 + (wi & 3)] else 0.0;
+    }
+
+    var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
+
+    // 2. Accumulate ReLU-weighted exact i32 IMMA dot products across all 4 heads
+    var h: u32 = 0;
+    while (h < 4) : (h += 1) {
+        inline for (0..4) |p| {
+            const qr: u32 = @as(u32, @intCast(p)) * 16 + row_p;
+            const gt: u32 = cta_m + qr;
+            const vq: V4 = if (gt < n_tok)
+                q_v4[(@as(usize, gt) * 4 + @as(usize, h)) * 8 + c4]
+            else
+                @splat(0);
+            const dst = qr * dsa_imma_stride + c4 * 4;
+            smem_dsa_sq[dst + 0] = vq[0];
+            smem_dsa_sq[dst + 1] = vq[1];
+            smem_dsa_sq[dst + 2] = vq[2];
+            smem_dsa_sq[dst + 3] = vq[3];
+        }
+        prim.barSync();
+
+        inline for (0..4) |ni| {
+            const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
+            inline for (0..2) |mi| {
+                const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
+                const r1 = r0 + 8;
+                var d = ops.imma_gemm.ImmaOut{ .d0 = 0, .d1 = 0, .d2 = 0, .d3 = 0 };
+                inline for (0..4) |ks| {
+                    const col0: u32 = @as(u32, @intCast(ks)) * 8 + tid4;
+                    const col1: u32 = col0 + 4;
+                    ops.imma_gemm.imma16832Acc(
+                        &d,
+                        smem_dsa_sq[r0 * dsa_imma_stride + col0],
+                        smem_dsa_sq[r1 * dsa_imma_stride + col0],
+                        smem_dsa_sq[r0 * dsa_imma_stride + col1],
+                        smem_dsa_sq[r1 * dsa_imma_stride + col1],
+                        smem_dsa_sk[n0 * dsa_imma_stride + col0],
+                        smem_dsa_sk[n0 * dsa_imma_stride + col1],
+                    );
+                }
+                const w0 = smem_dsa_sw[r0 * 4 + h];
+                const w1 = smem_dsa_sw[r1 * 4 + h];
+                if (d.d0 > 0) acc[mi][ni][0] = @mulAdd(f32, @floatFromInt(d.d0), w0, acc[mi][ni][0]);
+                if (d.d1 > 0) acc[mi][ni][1] = @mulAdd(f32, @floatFromInt(d.d1), w0, acc[mi][ni][1]);
+                if (d.d2 > 0) acc[mi][ni][2] = @mulAdd(f32, @floatFromInt(d.d2), w1, acc[mi][ni][2]);
+                if (d.d3 > 0) acc[mi][ni][3] = @mulAdd(f32, @floatFromInt(d.d3), w1, acc[mi][ni][3]);
+            }
+        }
+        prim.barSync();
+    }
+
+    // 3. Apply key scale `k_sc` and causal mask, write `[n_tok, score_stride]`
+    inline for (0..2) |mi| {
+        const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
+        const r1 = r0 + 8;
+        inline for (0..4) |ni| {
+            const lc0 = warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const c0 = cta_n + lc0;
+            const c1 = c0 + 1;
+            const ks0 = smem_dsa_ksc[lc0];
+            const ks1 = smem_dsa_ksc[lc0 + 1];
+            if (r0 < n_tok) {
+                const cur_pos = pos0 + r0;
+                const row_off = @as(usize, r0) * @as(usize, score_stride);
+                if (c0 < n_keys) scores_out[row_off + c0] = if (c0 <= cur_pos) acc[mi][ni][0] * ks0 else -1e30;
+                if (c1 < n_keys) scores_out[row_off + c1] = if (c1 <= cur_pos) acc[mi][ni][1] * ks1 else -1e30;
+            }
+            if (r1 < n_tok) {
+                const cur_pos = pos0 + r1;
+                const row_off = @as(usize, r1) * @as(usize, score_stride);
+                if (c0 < n_keys) scores_out[row_off + c0] = if (c0 <= cur_pos) acc[mi][ni][2] * ks0 else -1e30;
+                if (c1 < n_keys) scores_out[row_off + c1] = if (c1 <= cur_pos) acc[mi][ni][3] * ks1 else -1e30;
+            }
+        }
+    }
+}
+
+inline fn dsaWarpSumU32(val: u32) u32 {
+    var s = val;
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 16)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 8)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 4)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 2)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 1)));
+    return s;
+}
+
+inline fn dsaWarpBallot(pred: bool) u32 {
+    const p: u32 = @intFromBool(pred);
+    return asm volatile (
+        \\{
+        \\  .reg .pred %p;
+        \\  setp.ne.u32 %p, %[in], 0;
+        \\  vote.sync.ballot.b32 %[out], %p, 0xffffffff;
+        \\}
+        : [out] "=r" (-> u32),
+        : [in] "r" (p),
+    );
+}
+
+inline fn dsaFindHistThresh(comptime n_bins: u32, init_acc: u32, tid: u32) struct { bin: u32, acc: u32, cnt: u32 } {
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const bins_per_warp: u32 = n_bins / 8;
+    const bins_per_lane: u32 = bins_per_warp / 32;
+    const base = warp * bins_per_warp + lane * bins_per_lane;
+    var s: u32 = 0;
+    inline for (0..bins_per_lane) |j| s += smem_dsa_fin_hist[base + @as(u32, @intCast(j))];
+    s = dsaWarpSumU32(s);
+    if (lane == 0) smem_dsa_warp_cnt[warp] = s;
+    prim.barSync();
+
+    if (tid == 0) {
+        var acc = init_acc;
+        var w: u32 = 7;
+        while (true) {
+            const ws = smem_dsa_warp_cnt[w];
+            if (acc + ws >= dsa_topk or w == 0) {
+                var b: u32 = (w + 1) * bins_per_warp - 1;
+                const b_lo: u32 = w * bins_per_warp;
+                while (true) {
+                    const c = smem_dsa_fin_hist[b];
+                    if (acc + c >= dsa_topk or b == b_lo) {
+                        smem_dsa_fin_meta[0] = b;
+                        smem_dsa_fin_meta[1] = acc;
+                        smem_dsa_fin_meta[2] = c;
+                        break;
+                    }
+                    acc += c;
+                    b -= 1;
+                }
+                break;
+            }
+            acc += ws;
+            w -= 1;
+        }
+    }
+    prim.barSync();
+    return .{ .bin = smem_dsa_fin_meta[0], .acc = smem_dsa_fin_meta[1], .cnt = smem_dsa_fin_meta[2] };
+}
+
+/// Single-CTA-per-token exact in-SMEM IEEE-754 Radix Top-2048 + Bitonic ascending sort
+/// for batched DSA prefill (`cur_s >= 16`): replaces `64x` multi-CTA global-atomic
+/// histogram/filter passes with `1` launch and **zero** global `hist`/`meta`/`cands` buffers!
+/// Bit-for-bit identical output to `dsaTopkHist + Filter + Finalize`.
+/// Grid: `(cur_s, 1, 1)`, Block: `(256, 1, 1)`.
+export fn dsaTopkSingleCtaKernel(
+    scores_all: [*]const f32, // [cur_s * score_stride]
+    sel_pos_all: [*]u32, // [cur_s * 2048]
+    pos0: u32,
+    score_stride: u32,
+) callconv(.kernel) void {
+    const tok = @workGroupId(0);
+    const tid = @workItemId(0);
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const n_vis = pos0 + tok + 1;
+    const sel_row = sel_pos_all + @as(usize, tok) * dsa_topk;
+
+    if (n_vis <= dsa_topk) {
+        var i = tid;
+        while (i < n_vis) : (i += 256) sel_row[i] = i;
+        return;
+    }
+
+    const scores = scores_all + @as(usize, tok) * @as(usize, score_stride);
+    const n_quads = n_vis >> 2;
+
+    // Pass 1: top 11-bit MSB histogram [31:21]
+    var bi = tid;
+    while (bi < 2048) : (bi += 256) smem_dsa_fin_hist[bi] = 0;
+    if (tid == 0) smem_dsa_fin_meta[7] = 0; // write_idx
+    prim.barSync();
+
+    var zero_cnt: u32 = 0;
+    var q = tid;
+    while (q < n_quads) : (q += 256) {
+        const v4 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(scores + @as(usize, q) * 4))).*;
+        inline for (0..4) |j| {
+            if (v4[j] == 0.0) {
+                zero_cnt += 1;
+            } else {
+                const k = ops.sparse_topk.floatOrderKey(v4[j]);
+                _ = @atomicRmw(u32, &smem_dsa_fin_hist[k >> 21], .Add, 1, .monotonic);
+            }
+        }
+    }
+    if (tid < (n_vis & 3)) {
+        const v = scores[(n_quads << 2) + tid];
+        if (v == 0.0) {
+            zero_cnt += 1;
+        } else {
+            const k = ops.sparse_topk.floatOrderKey(v);
+            _ = @atomicRmw(u32, &smem_dsa_fin_hist[k >> 21], .Add, 1, .monotonic);
+        }
+    }
+    zero_cnt = dsaWarpSumU32(zero_cnt);
+    if (lane == 0 and zero_cnt > 0) _ = @atomicRmw(u32, &smem_dsa_fin_hist[1024], .Add, zero_cnt, .monotonic);
+    prim.barSync();
+
+    const r0 = dsaFindHistThresh(2048, 0, tid);
+    const thresh_b0 = r0.bin;
+    const gt0 = r0.acc;
+
+    // Pass 2: emit `b0 > thresh_b0`, build middle 11-bit histogram [20:10] within `b0 == thresh_b0`
+    bi = tid;
+    while (bi < 2048) : (bi += 256) smem_dsa_fin_hist[bi] = 0;
+    prim.barSync();
+
+    zero_cnt = 0;
+    q = tid;
+    while (q < n_quads) : (q += 256) {
+        const v4 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(scores + @as(usize, q) * 4))).*;
+        const p_base = q << 2;
+        inline for (0..4) |j| {
+            const v = v4[j];
+            if (thresh_b0 > 1024 and v == 0.0) {
+                // strictly below threshold
+            } else if (thresh_b0 == 1024 and v == 0.0) {
+                zero_cnt += 1;
+            } else {
+                const k = ops.sparse_topk.floatOrderKey(v);
+                const b0 = k >> 21;
+                if (b0 > thresh_b0) {
+                    const slot = @atomicRmw(u32, &smem_dsa_fin_meta[7], .Add, 1, .monotonic);
+                    if (slot < dsa_topk) smem_dsa_top_ids[slot] = p_base + @as(u32, @intCast(j));
+                } else if (b0 == thresh_b0) {
+                    _ = @atomicRmw(u32, &smem_dsa_fin_hist[(k >> 10) & 0x7FF], .Add, 1, .monotonic);
+                }
+            }
+        }
+    }
+    if (tid < (n_vis & 3)) {
+        const p = (n_quads << 2) + tid;
+        const v = scores[p];
+        if (thresh_b0 == 1024 and v == 0.0) {
+            zero_cnt += 1;
+        } else if (!(thresh_b0 > 1024 and v == 0.0)) {
+            const k = ops.sparse_topk.floatOrderKey(v);
+            const b0 = k >> 21;
+            if (b0 > thresh_b0) {
+                const slot = @atomicRmw(u32, &smem_dsa_fin_meta[7], .Add, 1, .monotonic);
+                if (slot < dsa_topk) smem_dsa_top_ids[slot] = p;
+            } else if (b0 == thresh_b0) {
+                _ = @atomicRmw(u32, &smem_dsa_fin_hist[(k >> 10) & 0x7FF], .Add, 1, .monotonic);
+            }
+        }
+    }
+    zero_cnt = dsaWarpSumU32(zero_cnt);
+    if (lane == 0 and zero_cnt > 0) _ = @atomicRmw(u32, &smem_dsa_fin_hist[0], .Add, zero_cnt, .monotonic);
+    prim.barSync();
+
+    const r1 = dsaFindHistThresh(2048, gt0, tid);
+    const thresh_b1 = r1.bin;
+    const gt1 = r1.acc;
+    const hi22 = (thresh_b0 << 11) | thresh_b1;
+    const is_zero_hi22 = (hi22 == (@as(u32, 1024) << 11));
+
+    // Pass 3: emit `(b0 == thresh_b0 && b1 > thresh_b1)`, build low 10-bit histogram [9:0] within `hi22`
+    bi = tid;
+    while (bi < 1024) : (bi += 256) smem_dsa_fin_hist[bi] = 0;
+    prim.barSync();
+
+    zero_cnt = 0;
+    q = tid;
+    while (q < n_quads) : (q += 256) {
+        const v4 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(scores + @as(usize, q) * 4))).*;
+        const p_base = q << 2;
+        inline for (0..4) |j| {
+            const v = v4[j];
+            if (thresh_b0 > 1024 and v == 0.0) {
+                // skip
+            } else if (is_zero_hi22 and v == 0.0) {
+                zero_cnt += 1;
+            } else {
+                const k = ops.sparse_topk.floatOrderKey(v);
+                if ((k >> 21) == thresh_b0) {
+                    const b1 = (k >> 10) & 0x7FF;
+                    if (b1 > thresh_b1) {
+                        const slot = @atomicRmw(u32, &smem_dsa_fin_meta[7], .Add, 1, .monotonic);
+                        if (slot < dsa_topk) smem_dsa_top_ids[slot] = p_base + @as(u32, @intCast(j));
+                    } else if (b1 == thresh_b1) {
+                        _ = @atomicRmw(u32, &smem_dsa_fin_hist[k & 0x3FF], .Add, 1, .monotonic);
+                    }
+                }
+            }
+        }
+    }
+    if (tid < (n_vis & 3)) {
+        const p = (n_quads << 2) + tid;
+        const v = scores[p];
+        if (is_zero_hi22 and v == 0.0) {
+            zero_cnt += 1;
+        } else if (!(thresh_b0 > 1024 and v == 0.0)) {
+            const k = ops.sparse_topk.floatOrderKey(v);
+            if ((k >> 21) == thresh_b0) {
+                const b1 = (k >> 10) & 0x7FF;
+                if (b1 > thresh_b1) {
+                    const slot = @atomicRmw(u32, &smem_dsa_fin_meta[7], .Add, 1, .monotonic);
+                    if (slot < dsa_topk) smem_dsa_top_ids[slot] = p;
+                } else if (b1 == thresh_b1) {
+                    _ = @atomicRmw(u32, &smem_dsa_fin_hist[k & 0x3FF], .Add, 1, .monotonic);
+                }
+            }
+        }
+    }
+    zero_cnt = dsaWarpSumU32(zero_cnt);
+    if (lane == 0 and zero_cnt > 0) _ = @atomicRmw(u32, &smem_dsa_fin_hist[0], .Add, zero_cnt, .monotonic);
+    prim.barSync();
+
+    const r2 = dsaFindHistThresh(1024, gt1, tid);
+    const thresh_key = (hi22 << 10) | r2.bin;
+    const need_eq: u32 = if (r2.acc < dsa_topk) dsa_topk - r2.acc else 0;
+    const take_all_eq = (r2.cnt <= need_eq);
+
+    // Pass 4: emit remaining strictly > `thresh_key` (plus == `thresh_key` if no partial tie)
+    q = tid;
+    while (q < n_quads) : (q += 256) {
+        const v4 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(scores + @as(usize, q) * 4))).*;
+        const p_base = q << 2;
+        inline for (0..4) |j| {
+            const v = v4[j];
+            if (!(thresh_b0 > 1024 and v == 0.0)) {
+                const k = ops.sparse_topk.floatOrderKey(v);
+                if ((k >> 10) == hi22) {
+                    if (k > thresh_key or (take_all_eq and k == thresh_key)) {
+                        const slot = @atomicRmw(u32, &smem_dsa_fin_meta[7], .Add, 1, .monotonic);
+                        if (slot < dsa_topk) smem_dsa_top_ids[slot] = p_base + @as(u32, @intCast(j));
+                    }
+                }
+            }
+        }
+    }
+    if (tid < (n_vis & 3)) {
+        const p = (n_quads << 2) + tid;
+        const v = scores[p];
+        if (!(thresh_b0 > 1024 and v == 0.0)) {
+            const k = ops.sparse_topk.floatOrderKey(v);
+            if ((k >> 10) == hi22) {
+                if (k > thresh_key or (take_all_eq and k == thresh_key)) {
+                    const slot = @atomicRmw(u32, &smem_dsa_fin_meta[7], .Add, 1, .monotonic);
+                    if (slot < dsa_topk) smem_dsa_top_ids[slot] = p;
+                }
+            }
+        }
+    }
+    prim.barSync();
+
+    // Deterministic smallest-position tie-break if partial tie at exact rank-2048 cutoff
+    if (!take_all_eq and need_eq > 0) {
+        var rem: u32 = need_eq;
+        var base: u32 = 0;
+        while (base < n_vis and rem > 0) : (base += 256) {
+            const p = base + tid;
+            const hit = (p < n_vis) and (ops.sparse_topk.floatOrderKey(scores[p]) == thresh_key);
+            const mask = dsaWarpBallot(hit);
+            const w_cnt: u32 = @popCount(mask);
+            if (lane == 0) smem_dsa_warp_cnt[warp] = w_cnt;
+            prim.barSync();
+
+            var w_off: u32 = 0;
+            var w_tot: u32 = 0;
+            inline for (0..8) |w| {
+                const c = smem_dsa_warp_cnt[w];
+                if (w < warp) w_off += c;
+                w_tot += c;
+            }
+            if (hit) {
+                const low_mask = (@as(u32, 1) << @as(u5, @intCast(lane))) - 1;
+                const rank = w_off + @popCount(mask & low_mask);
+                if (rank < rem) {
+                    const dst = smem_dsa_fin_meta[7] + rank;
+                    if (dst < dsa_topk) smem_dsa_top_ids[dst] = p;
+                }
+            }
+            const taken = @min(w_tot, rem);
+            prim.barSync();
+            if (tid == 0) smem_dsa_fin_meta[7] += taken;
+            rem -= taken;
+            prim.barSync();
+        }
+    }
+
+    // Parallel Bitonic ascending sort + coalesced write of `sel_pos[0..2048]`
+    ops.sparse_topk.bitonicSortAsc(dsa_topk, 256, &smem_dsa_top_ids, tid);
+    var oi = tid;
+    while (oi < dsa_topk) : (oi += 256) {
+        sel_row[oi] = smem_dsa_top_ids[oi];
+    }
+}
+
+const topk64_sentinel: u32 = 0xffff_ffff;
+var smem_rk_hist: [2048]u32 addrspace(.shared) = undefined;
+var smem_rk_wsum: [8]u32 addrspace(.shared) = undefined;
+var smem_rk_val: [64]f32 addrspace(.shared) = undefined;
+var smem_rk_idx: [64]u32 addrspace(.shared) = undefined;
+var smem_rk_meta: [8]u32 addrspace(.shared) = undefined;
+
+inline fn topk64IsBetter(va: f32, ia: u32, vb: f32, ib: u32) bool {
+    if (ia == topk64_sentinel) return false;
+    if (ib == topk64_sentinel) return true;
+    return (va > vb) or (va == vb and ia < ib);
+}
+
+inline fn topk64FindHistThresh(comptime n_bins: u32, init_acc: u32, tid: u32) struct { bin: u32, acc: u32, cnt: u32 } {
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const bins_per_warp: u32 = n_bins / 8;
+    const bins_per_lane: u32 = bins_per_warp / 32;
+    const base = warp * bins_per_warp + lane * bins_per_lane;
+    var s: u32 = 0;
+    inline for (0..bins_per_lane) |j| s += smem_rk_hist[base + @as(u32, @intCast(j))];
+    // Warp sum (u32)
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 16)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 8)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 4)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 2)));
+    s += @as(u32, @bitCast(prim.shflBflyI32(@bitCast(s), 1)));
+    if (lane == 0) smem_rk_wsum[warp] = s;
+    prim.barSync();
+
+    if (tid == 0) {
+        var acc = init_acc;
+        var w: u32 = 7;
+        while (true) {
+            const ws = smem_rk_wsum[w];
+            if (acc + ws >= 64 or w == 0) {
+                var b: u32 = (w + 1) * bins_per_warp - 1;
+                const b_lo: u32 = w * bins_per_warp;
+                while (true) {
+                    const c = smem_rk_hist[b];
+                    if (acc + c >= 64 or b == b_lo) {
+                        smem_rk_meta[0] = b;
+                        smem_rk_meta[1] = acc;
+                        smem_rk_meta[2] = c;
+                        break;
+                    }
+                    acc += c;
+                    b -= 1;
+                }
+                break;
+            }
+            acc += ws;
+            w -= 1;
+        }
+    }
+    prim.barSync();
+    return .{ .bin = smem_rk_meta[0], .acc = smem_rk_meta[1], .cnt = smem_rk_meta[2] };
+}
+
+/// Exact 3-pass in-SMEM IEEE-754 Radix Top-64 selector over `256 × 16 = 4,096`
+/// register-resident `(val, id)` elements (`10` barriers total, `0` spills!).
+/// Populates `smem_rk_val[0..64]` & `smem_rk_idx[0..64]`; when `sort_desc` is true,
+/// finishes with a 64-element parallel Bitonic descending sort (smallest `id` wins ties).
+inline fn smemRadixTop64(
+    vals: [16]f32,
+    ids: [16]u32,
+    dead_mask: u32,
+    tid: u32,
+    comptime sort_desc: bool,
+) void {
+    // Precompute order-preserving 32-bit radix keys in registers (dead -> 0)
+    var keys: [16]u32 = undefined;
+    inline for (0..16) |j| {
+        keys[j] = if ((dead_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) == 0)
+            ops.sparse_topk.floatOrderKey(vals[j])
+        else
+            0;
+    }
+
+    if (tid < 64) {
+        smem_rk_val[tid] = -1e30;
+        smem_rk_idx[tid] = topk64_sentinel;
+    }
+    if (tid == 0) smem_rk_meta[5] = 0; // write_cnt
+
+    // Pass 1: top 11 bits [31:21]
+    var bi: u32 = tid;
+    while (bi < 2048) : (bi += 256) smem_rk_hist[bi] = 0;
+    prim.barSync();
+
+    inline for (0..16) |j| {
+        if ((dead_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) == 0) {
+            _ = @atomicRmw(u32, &smem_rk_hist[keys[j] >> 21], .Add, 1, .monotonic);
+        }
+    }
+    prim.barSync();
+    const r0 = topk64FindHistThresh(2048, 0, tid);
+    const thresh_b0 = r0.bin;
+    const gt0 = r0.acc;
+
+    // Emit strictly > thresh_b0 and build Pass 2 histogram [20:10] within thresh_b0
+    bi = tid;
+    while (bi < 2048) : (bi += 256) smem_rk_hist[bi] = 0;
+    prim.barSync();
+
+    inline for (0..16) |j| {
+        if ((dead_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) == 0) {
+            const b0 = keys[j] >> 21;
+            if (b0 > thresh_b0) {
+                const slot = @atomicRmw(u32, &smem_rk_meta[5], .Add, 1, .monotonic);
+                if (slot < 64) {
+                    smem_rk_val[slot] = vals[j];
+                    smem_rk_idx[slot] = ids[j];
+                }
+            } else if (b0 == thresh_b0) {
+                _ = @atomicRmw(u32, &smem_rk_hist[(keys[j] >> 10) & 0x7FF], .Add, 1, .monotonic);
+            }
+        }
+    }
+    prim.barSync();
+    const r1 = topk64FindHistThresh(2048, gt0, tid);
+    const thresh_b1 = r1.bin;
+    const gt1 = r1.acc;
+    const hi22 = (thresh_b0 << 11) | thresh_b1;
+
+    // Emit (b0 == thresh_b0 && b1 > thresh_b1) and build Pass 3 histogram [9:0] within hi22
+    bi = tid;
+    while (bi < 1024) : (bi += 256) smem_rk_hist[bi] = 0;
+    prim.barSync();
+
+    inline for (0..16) |j| {
+        if ((dead_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) == 0) {
+            const k = keys[j];
+            if ((k >> 21) == thresh_b0) {
+                const b1 = (k >> 10) & 0x7FF;
+                if (b1 > thresh_b1) {
+                    const slot = @atomicRmw(u32, &smem_rk_meta[5], .Add, 1, .monotonic);
+                    if (slot < 64) {
+                        smem_rk_val[slot] = vals[j];
+                        smem_rk_idx[slot] = ids[j];
+                    }
+                } else if (b1 == thresh_b1) {
+                    _ = @atomicRmw(u32, &smem_rk_hist[k & 0x3FF], .Add, 1, .monotonic);
+                }
+            }
+        }
+    }
+    prim.barSync();
+    const r2 = topk64FindHistThresh(1024, gt1, tid);
+    const thresh_key = (hi22 << 10) | r2.bin;
+    const need_eq: u32 = if (r2.acc < 64) 64 - r2.acc else 0;
+    const take_all_eq = (r2.cnt <= need_eq);
+
+    // Emit remaining strictly > thresh_key (plus == thresh_key when no partial tie at cutoff!)
+    inline for (0..16) |j| {
+        if ((dead_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) == 0) {
+            const k = keys[j];
+            if ((k >> 10) == hi22) {
+                if (k > thresh_key or (take_all_eq and k == thresh_key)) {
+                    const slot = @atomicRmw(u32, &smem_rk_meta[5], .Add, 1, .monotonic);
+                    if (slot < 64) {
+                        smem_rk_val[slot] = vals[j];
+                        smem_rk_idx[slot] = ids[j];
+                    }
+                }
+            }
+        }
+    }
+    prim.barSync();
+
+    // Rare partial tie at exact rank-64 cutoff: pick `need_eq` smallest token IDs deterministically!
+    if (!take_all_eq and need_eq > 0) {
+        const lane = tid & 31;
+        const warp = tid >> 5;
+        var tie_mask: u32 = 0;
+        var tie_val: f32 = -1e30;
+        inline for (0..16) |j| {
+            if ((dead_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) == 0 and keys[j] == thresh_key) {
+                tie_mask |= (@as(u32, 1) << @as(u5, @intCast(j)));
+                tie_val = vals[j];
+            }
+        }
+        var t_iter: u32 = 0;
+        while (t_iter < need_eq) : (t_iter += 1) {
+            var best_id: u32 = topk64_sentinel;
+            if (tie_mask != 0) {
+                inline for (0..16) |j| {
+                    if ((tie_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) != 0) {
+                        if (ids[j] < best_id) best_id = ids[j];
+                    }
+                }
+            }
+            // Warp min
+            comptime var step: u32 = 16;
+            inline while (step >= 1) : (step /= 2) {
+                const oi: u32 = @bitCast(prim.shflBflyI32(@bitCast(best_id), step));
+                if (oi < best_id) best_id = oi;
+            }
+            if (lane == 0) smem_rk_wsum[warp] = best_id;
+            prim.barSync();
+            if (tid == 0) {
+                var gmin = smem_rk_wsum[0];
+                inline for (1..8) |w| {
+                    if (smem_rk_wsum[w] < gmin) gmin = smem_rk_wsum[w];
+                }
+                smem_rk_meta[6] = gmin;
+            }
+            prim.barSync();
+            const win_id = smem_rk_meta[6];
+            if (win_id == topk64_sentinel) break;
+            if (tie_mask != 0) {
+                inline for (0..16) |j| {
+                    if ((tie_mask & (@as(u32, 1) << @as(u5, @intCast(j)))) != 0 and ids[j] == win_id) {
+                        tie_mask &= ~(@as(u32, 1) << @as(u5, @intCast(j)));
+                        const slot = @atomicRmw(u32, &smem_rk_meta[5], .Add, 1, .monotonic);
+                        if (slot < 64) {
+                            smem_rk_val[slot] = tie_val;
+                            smem_rk_idx[slot] = win_id;
+                        }
+                    }
+                }
+            }
+            prim.barSync();
+        }
+    }
+
+    // Optional parallel 64-element Bitonic sort descending by val, ascending by idx!
+    if (comptime sort_desc) {
+        var k_len: u32 = 2;
+        while (k_len <= 64) : (k_len <<= 1) {
+            var j_step: u32 = k_len >> 1;
+            while (j_step > 0) : (j_step >>= 1) {
+                if (tid < 32) {
+                    const mask = j_step - 1;
+                    const i = ((tid & ~mask) << 1) | (tid & mask);
+                    const ixj = i | j_step;
+                    const va = smem_rk_val[i];
+                    const ia = smem_rk_idx[i];
+                    const vb = smem_rk_val[ixj];
+                    const ib = smem_rk_idx[ixj];
+                    const want_b_first = topk64IsBetter(vb, ib, va, ia);
+                    const desc_dir = (i & k_len) == 0;
+                    if ((desc_dir and want_b_first) or (!desc_dir and !want_b_first and (ia != ib))) {
+                        smem_rk_val[i] = vb;
+                        smem_rk_idx[i] = ib;
+                        smem_rk_val[ixj] = va;
+                        smem_rk_idx[ixj] = ia;
+                    }
+                }
+                prim.barSync();
+            }
+        }
+    }
+}
+
+/// Stage 1 of 2-stage Radix GPU Top-64 over `W` rows of `logits [W, n_vocab]`
+/// (`n_vocab <= 262,144`): each of 64 CTAs holds `4,096` logits (`16` per thread in registers,
+/// `0` spills!) and emits its exact top-64 `(val, idx)` candidates in 10 barriers!
+/// Grid: `(64, W, 1)`, Block: `(256, 1, 1)`.
+export fn topk64Stage1BatchKernel(
+    logits: [*]const f32, // [W * n_vocab]
+    part_val: [*]f32, // [W * 64 * 64]
+    part_idx: [*]u32, // [W * 64 * 64]
+    n_vocab: u32,
+) callconv(.kernel) void {
+    const gid = @workGroupId(0);
+    const tok = @workGroupId(1);
+    const tid = @workItemId(0);
+    const row = logits + @as(usize, tok) * @as(usize, n_vocab);
+    const base = gid * 4096 + tid * 4;
+
+    var vals: [16]f32 = @splat(-1e30);
+    var ids: [16]u32 = @splat(topk64_sentinel);
+    var dead_mask: u32 = 0;
+
+    inline for (0..4) |v| {
+        const off = base + @as(u32, @intCast(v)) * 1024;
+        if (off + 3 < n_vocab) {
+            const vec: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(row + off))).*;
+            inline for (0..4) |c| {
+                const j = v * 4 + c;
+                const x = vec[c];
+                vals[j] = x;
+                ids[j] = off + @as(u32, @intCast(c));
+                if (x != x) dead_mask |= (@as(u32, 1) << @as(u5, @intCast(j)));
+            }
+        } else {
+            inline for (0..4) |c| {
+                const j = v * 4 + c;
+                const idx = off + @as(u32, @intCast(c));
+                if (idx < n_vocab) {
+                    const x = row[idx];
+                    vals[j] = x;
+                    ids[j] = idx;
+                    if (x != x) dead_mask |= (@as(u32, 1) << @as(u5, @intCast(j)));
+                } else {
+                    dead_mask |= (@as(u32, 1) << @as(u5, @intCast(j)));
+                }
+            }
+        }
+    }
+
+    smemRadixTop64(vals, ids, dead_mask, tid, false);
+
+    if (tid < 64) {
+        const dst_base = (@as(usize, tok) * 64 + @as(usize, gid)) * 64;
+        part_val[dst_base + tid] = smem_rk_val[tid];
+        part_idx[dst_base + tid] = smem_rk_idx[tid];
+    }
+}
+
+/// Stage 2 of 2-stage Radix GPU Top-64: reduces `64 × 64 = 4,096` Stage 1 candidates
+/// per row into the exact global descending-sorted top-64 `(token_id, logit)` pairs!
+/// Grid: `(W, 1, 1)`, Block: `(256, 1, 1)`.
+export fn topk64Stage2BatchKernel(
+    part_val: [*]const f32, // [W * 4096]
+    part_idx: [*]const u32, // [W * 4096]
+    out_ids: [*]u32, // [W * 64]
+    out_vals: [*]f32, // [W * 64]
+) callconv(.kernel) void {
+    const tok = @workGroupId(0);
+    const tid = @workItemId(0);
+    const pv = part_val + @as(usize, tok) * 4096;
+    const pi = part_idx + @as(usize, tok) * 4096;
+
+    var vals: [16]f32 = undefined;
+    var ids: [16]u32 = undefined;
+    var dead_mask: u32 = 0;
+
+    inline for (0..4) |v| {
+        const off = @as(u32, @intCast(v)) * 1024 + tid * 4;
+        const vv: [4]f32 = @as(*align(16) const @Vector(4, f32), @ptrCast(@alignCast(pv + off))).*;
+        const vi: [4]u32 = @as(*align(16) const @Vector(4, u32), @ptrCast(@alignCast(pi + off))).*;
+        inline for (0..4) |c| {
+            const j = v * 4 + c;
+            vals[j] = vv[c];
+            ids[j] = vi[c];
+            if (vi[c] == topk64_sentinel) dead_mask |= (@as(u32, 1) << @as(u5, @intCast(j)));
+        }
+    }
+
+    smemRadixTop64(vals, ids, dead_mask, tid, true);
+
+    if (tid < 64) {
+        const dst_base = @as(usize, tok) * 64;
+        out_ids[dst_base + tid] = smem_rk_idx[tid];
+        out_vals[dst_base + tid] = smem_rk_val[tid];
+    }
 }

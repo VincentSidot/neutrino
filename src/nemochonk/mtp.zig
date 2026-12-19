@@ -31,6 +31,8 @@ const max_batch = engine_mod.max_batch;
 pub const BatchVerifyResult = struct {
     /// Verified greedy next-token predictions `pred[0..n_tok]`.
     preds: [max_batch]u32 = @splat(0),
+    /// Exact logit confidence margins `top1 - top2` for each slot `0..n_tok`.
+    margins: [max_batch]f32 = @splat(0.0),
     hot_experts: u32 = 0,
     cold_experts: u32 = 0,
     uniq_hot: u32 = 0,
@@ -734,10 +736,15 @@ fn stepBatchInternal(
         .stream = eng.stream,
     }, .{ eng.d_am_val, eng.d_am_idx, eng.d_am_val2, eng.d_best_id, eng.d_best_val, eng.d_best_margin });
 
-    try cuda.memory.copyDtoHAsync(eng.host_xfer[0 .. n_tok * 4], eng.d_best_id, eng.stream);
+    // Single 48-byte contiguous DtoH copy: [id(0..16), val(16..32), margin(32..48)]
+    try cuda.memory.copyDtoHAsync(eng.host_xfer[0 .. max_batch * 12], eng.d_best_id, eng.stream);
     try eng.syncStream();
-    const ids_out: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, eng.host_xfer[0 .. n_tok * 4]));
-    for (0..n_tok) |t| res.preds[t] = ids_out[t];
+    const ids_out: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, eng.host_xfer[0 .. max_batch * 4]));
+    const margins_out: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, eng.host_xfer[max_batch * 8 .. max_batch * 12]));
+    for (0..n_tok) |t| {
+        res.preds[t] = ids_out[t];
+        res.margins[t] = margins_out[t];
+    }
 
     // Optional online promotion: async mode ONLY polls finished swaps here (`0.00 ms` stall;
     // all launches overlap inside Dense & 100%-hot MoE layers above!).

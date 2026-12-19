@@ -3,6 +3,8 @@
 
 /// Configuration loader (`--config <path>` ZON/JSON + CLI overrides, `#81`).
 pub const config = @import("config.zig");
+/// Split daemon + per-model `models.d/*.zon` configuration loader (`#147`).
+pub const daemon_config = @import("daemon_config.zig");
 /// Zero-allocation structured logger & runtime `NEUTRINO_LOG` filter (`#103`).
 pub const log = @import("log.zig");
 /// Comptime serving specifications decoupling `src/serve/` from concrete models (`#30`).
@@ -76,6 +78,7 @@ pub const http = @import("http.zig");
 
 test {
     _ = config;
+    _ = daemon_config;
     _ = log;
     _ = common;
     _ = sampler;

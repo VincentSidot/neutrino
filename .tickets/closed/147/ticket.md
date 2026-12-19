@@ -1,7 +1,7 @@
 ---
 id: 147
 title: Unified AI Daemon: Native daemon.zon + models.d/*.zon typed per-model config loader
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot21-daemon
@@ -37,6 +37,7 @@ Split Neutrino serving configuration into a shared daemon config (`daemon.zon`) 
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Implemented src/serve/daemon_config.zig (typed DaemonFileConfig + per-arch models.d/*.zon loader with lexical scan, duplicate-ID hard-fail, ~ expansion, relative models_dir, --daemon/--models-dir/--model-id/--list-models CLI), configs/daemon.example.zon + configs/models.d/ templates, and live ~/.config/neutrino/{daemon.zon,models.d/}. Verified lint, unit tests, doc_drift --strict, and ReleaseFast --daemon --list-models.
 
 ## Attachments
 

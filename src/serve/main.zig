@@ -271,28 +271,60 @@ pub fn main(init: std.process.Init) Error!void {
         try serve.log.configure(null, no_color);
     }
 
-    var loaded = try serve.config.loadFromArgs(gpa, io, args, .{
-        .default_model_path = serve_options.default_model_path,
-        .home_dir = init.environ_map.get("HOME"),
-        .capabilities = .{
-            .multi_client = serve.scheduler.is_multi_client,
-            .elastic_vram = serve.elastic_moe.enabled,
-            .enable_stt = serve_options.enable_stt,
-            .enable_tts = serve_options.enable_tts,
-        },
-    });
-    defer loaded.deinit();
-    if (loaded.show_help) {
-        serve.config.printUsage();
-        return;
-    }
+    const caps: serve.config.BuildCapabilities = .{
+        .multi_client = serve.scheduler.is_multi_client,
+        .elastic_vram = serve.elastic_moe.enabled,
+        .enable_stt = serve_options.enable_stt,
+        .enable_tts = serve_options.enable_tts,
+    };
+    const home_dir = init.environ_map.get("HOME");
 
-    var cfg = loaded.config;
-    if (cfg.log_level) |spec| {
-        try serve.log.configure(spec, no_color);
-    }
-    if (loaded.config_path) |cp| {
-        log.info("loaded server config from {s}", .{cp});
+    var loaded_single: ?serve.config.LoadedConfig = null;
+    defer if (loaded_single) |*ls| ls.deinit();
+    var loaded_daemon: ?serve.daemon_config.LoadedDaemonConfig = null;
+    defer if (loaded_daemon) |*ld| ld.deinit();
+
+    var cfg: serve.config.ServeConfig = undefined;
+    if (try serve.daemon_config.parseDaemonCli(args, true)) |dcli| {
+        var ld = try serve.daemon_config.loadDaemonConfig(gpa, io, dcli.daemon_path, .{
+            .home_dir = home_dir,
+            .models_dir_override = dcli.models_dir,
+            .capabilities = caps,
+        });
+        if (dcli.host) |h| ld.daemon.host = h;
+        if (dcli.port) |p| ld.daemon.port = p;
+        if (dcli.log_level) |ll| ld.daemon.log_level = ll;
+        loaded_daemon = ld;
+        if (dcli.list_models) {
+            serve.daemon_config.printModelCatalog(io, &loaded_daemon.?);
+            return;
+        }
+        cfg = try loaded_daemon.?.toServeConfig(dcli.model_id, caps, true);
+        if (cfg.log_level) |spec| try serve.log.configure(spec, no_color);
+        log.info("loaded daemon config from {s} ({d} model preset(s) in {s})", .{
+            loaded_daemon.?.daemon_path,
+            loaded_daemon.?.models.len,
+            loaded_daemon.?.models_dir,
+        });
+    } else {
+        var loaded = try serve.config.loadFromArgs(gpa, io, args, .{
+            .default_model_path = serve_options.default_model_path,
+            .home_dir = home_dir,
+            .capabilities = caps,
+        });
+        if (loaded.show_help) {
+            loaded.deinit();
+            serve.config.printUsage();
+            return;
+        }
+        loaded_single = loaded;
+        cfg = loaded_single.?.config;
+        if (cfg.log_level) |spec| {
+            try serve.log.configure(spec, no_color);
+        }
+        if (loaded_single.?.config_path) |cp| {
+            log.info("loaded server config from {s}", .{cp});
+        }
     }
 
     // NemoChonk-Nano-95B-A7B mode (`--nemochonk-dir`, `#121` Scope #4): skips Qwen4 GGUF!

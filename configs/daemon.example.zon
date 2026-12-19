@@ -1,0 +1,55 @@
+// Example shared configuration for the Neutrino Unified AI Daemon (`#147`).
+//
+// Pair with per-model ZON presets in `models.d/*.zon` (loaded natively in lexical
+// order — no shell concatenation needed, strict per-architecture typing).
+//
+// Usage:
+//   ./zig-out/bin/neutrino-serve --daemon ~/.config/neutrino/daemon.zon --list-models
+//   ./zig-out/bin/neutrino-serve --daemon ~/.config/neutrino/daemon.zon --model-id nemochonk-nano-95b-a7b
+.{
+    // Server (13703 = fine-structure constant 1/137.036)
+    .host = "127.0.0.1",
+    .port = 13703,
+    .log_level = "info",
+
+    // Model catalog & lifecycle
+    .models_dir = "models.d", // relative to this file, or absolute / ~/...
+    .default_model = null, // null = boot unloaded at 0 MiB VRAM (#148)
+    .autoload_on_request = true,
+    .idle_unload_s = 900, // auto-unload LLM to 0 MiB VRAM after 15 min idle (0 = manual only)
+
+    // Strict VRAM & RAM governance (RTX 3090 24 GiB + 64 GiB host RAM)
+    .auto_vram = true,
+    .vram_ceiling = 22000,
+    .vram_policy = "auto",
+    .ram_min_free_mib = 12288, // preserve >= 12 GiB free host RAM for desktop / OS / builds
+
+    // Shared L3 NVMe KV cold store (instant <1 s resume across model swaps & restarts)
+    .kv_disk_dir = "~/.cache/neutrino-kv",
+    .kv_disk_max_gib = 24,
+
+    // Shared multimodal auxiliary engines (declared ONCE, 0 MiB VRAM at rest under VramArbiter)
+    // .stt_model = "~/.local/share/neutrino/models/cohere-transcribe-2-nano-q4_k.gguf",
+    // .stt_ttl_s = 120,
+    // .tts_dir = "~/.cache/huggingface/hub/models--herimor--voxtream3/snapshots/<rev>",
+    // .tts_mimi = "~/.cache/huggingface/hub/models--kyutai--moshiko-pytorch-bf16/snapshots/<rev>/tokenizer-e351c8d8-checkpoint125.safetensors",
+    // .tts_voices_dir = "~/.local/share/neutrino/voices",
+    // .tts_voice = "amy",
+    // .tts_ttl_s = 120,
+    // .jev_model = "~/.local/share/neutrino/models/qwen-audio-3.1-jev-tiny-q8_0.gguf",
+    // .jev_ttl_s = 120,
+
+    // Ephemeral Image Generation (primary + optional secondary DiT)
+    // .image_dit = "~/probe/ComfyUI/models/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+    // .image_te = "~/probe/ComfyUI/models/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+    // .image_vae = "~/probe/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors",
+    // .image_tokenizer = "~/.cache/huggingface/hub/models--Qwen--Qwen3-VL-4B-Instruct/snapshots/<rev>",
+    // .image2_dit = "~/probe/ComfyUI/models/diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+    // .image2_vae = "~/probe/ComfyUI/models/vae/flux2-vae.safetensors",
+
+    // Local RAG (POST /v1/embeddings + POST /v1/rerank) & CPU Prompt-Injection Guard (POST /v1/guard/scan)
+    // .embed_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/<rev>",
+    // .rerank_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Reranker-0.6B/snapshots/<rev>",
+    // .rag_ttl_s = 120,
+    // .guard_model = "~/.cache/huggingface/hub/models--ProtectAI--deberta-v3-base-prompt-injection-v2/snapshots/<rev>",
+}

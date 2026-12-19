@@ -136,12 +136,15 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
 4. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).
-5. **Neutrino Unified AI Daemon (`--daemon <daemon.zon>`, `src/serve/{daemon_config,model_manager}.zig`, `#147`, `#148`)**:
+5. **Neutrino Unified AI Daemon (`--daemon <daemon.zon>`, `src/serve/{daemon_config,model_manager}.zig`, `configs/systemd/neutrino.service`, `#147`–`#149`)**:
    native split `daemon.zon` + `models.d/*.zon` per-architecture catalog (`--list-models`,
    default port `13703`) backed by `ModelManagerBackend` with a single shared
    `VramArbiter` + daemon `cuda.Context`, strict unload-before-load hot swapping
    (`POST /v1/models/{load,unload}`, `/models/{load,unload}`, inference-only
-   `autoload_on_request`, zero autoload on any `GET`), Linux `madvise(MADV_DONTNEED)`
+   `autoload_on_request`, zero autoload on any `GET`), drop-in `alfred`/rofi/waybar
+   router endpoints (`GET /models`, wait-free `GET /slots` live prefill/decode progress,
+   Prometheus `GET /metrics?autoload=false&model=...` `llamacpp:*` + `neutrino_*` text
+   with browser HTML content negotiation), Linux `madvise(MADV_DONTNEED)`
    + `posix_fadvise(POSIX_FADV_DONTNEED)` weight page-cache reclamation, and automatic
    `idle_unload_s` LLM release. Verified live on RTX 3090: boots unloaded with all 8
    multimodal auxiliaries ready in **`1.61 s`** (`+263 MiB` shared CUDA ctx, `0 MiB`

@@ -94,6 +94,7 @@ pub const Phase = enum(u8) {
 
 /// Point-in-time snapshot of the currently active request's live progress (`#134`).
 pub const LiveSnapshot = struct {
+    task_id: u64 = 0,
     phase: Phase = .idle,
     prefill_done: u32 = 0,
     prefill_total: u32 = 0,
@@ -110,6 +111,7 @@ pub const LiveSnapshot = struct {
 /// tear-free, allocation-free, and wait-free.
 pub const LiveProgress = struct {
     seq: std.atomic.Value(u32) = .init(0),
+    task_id: std.atomic.Value(u64) = .init(0),
     phase: std.atomic.Value(u8) = .init(@backingInt(Phase.idle)),
     prefill_done: std.atomic.Value(u32) = .init(0),
     prefill_total: std.atomic.Value(u32) = .init(0),
@@ -121,6 +123,7 @@ pub const LiveProgress = struct {
     /// Marks the start of a prefill phase for `total_tokens` (with `cached_tokens` reused).
     pub fn beginPrefill(self: *LiveProgress, total_tokens: u32, cached_tokens: u32, now_ms: i64) void {
         _ = self.seq.fetchAdd(1, .acq_rel);
+        _ = self.task_id.fetchAdd(1, .monotonic);
         self.phase.store(@backingInt(Phase.prefilling), .monotonic);
         self.prefill_done.store(0, .monotonic);
         self.prefill_total.store(total_tokens, .monotonic);
@@ -159,6 +162,23 @@ pub const LiveProgress = struct {
         _ = self.seq.fetchAdd(1, .release);
     }
 
+    /// Fallback live-decode bump for backends that emit per-token text deltas without
+    /// driving `live_metrics` directly (e.g. Qwen4 multi-client `#149`).
+    pub fn noteFallbackDecodeDelta(self: *LiveProgress, now_ms: i64) void {
+        _ = self.seq.fetchAdd(1, .acq_rel);
+        if (self.phase.load(.monotonic) != @backingInt(Phase.decoding)) {
+            const total = self.prefill_total.load(.monotonic);
+            if (total > 0) self.prefill_done.store(total, .monotonic);
+            self.phase_start_ms.store(now_ms, .monotonic);
+            self.phase.store(@backingInt(Phase.decoding), .monotonic);
+            self.decode_tokens.store(1, .monotonic);
+        } else {
+            _ = self.decode_tokens.fetchAdd(1, .monotonic);
+        }
+        self.last_update_ms.store(now_ms, .monotonic);
+        _ = self.seq.fetchAdd(1, .release);
+    }
+
     /// Resets the live progress tracker back to `.idle`.
     pub fn finish(self: *LiveProgress) void {
         _ = self.seq.fetchAdd(1, .acq_rel);
@@ -174,6 +194,7 @@ pub const LiveProgress = struct {
 
     /// Reads a consistent lock-free snapshot of the active request progress at `now_ms`.
     pub fn snapshot(self: *const LiveProgress, now_ms: i64) LiveSnapshot {
+        var tid: u64 = 0;
         var raw_phase: u8 = @backingInt(Phase.idle);
         var prefill_done: u32 = 0;
         var prefill_total: u32 = 0;
@@ -188,6 +209,7 @@ pub const LiveProgress = struct {
                 std.atomic.spinLoopHint();
                 continue;
             }
+            tid = self.task_id.load(.acquire);
             raw_phase = self.phase.load(.acquire);
             prefill_done = self.prefill_done.load(.acquire);
             prefill_total = self.prefill_total.load(.acquire);
@@ -204,7 +226,7 @@ pub const LiveProgress = struct {
             @backingInt(Phase.decoding) => .decoding,
             else => .idle,
         };
-        if (phase == .idle) return .{};
+        if (phase == .idle) return .{ .task_id = tid };
 
         const effective_now: i64 = @max(now_ms, last_ms);
         const elapsed_i64: i64 = if (effective_now > start_ms) effective_now - start_ms else 0;
@@ -221,6 +243,7 @@ pub const LiveProgress = struct {
             0.0;
 
         return .{
+            .task_id = tid,
             .phase = phase,
             .prefill_done = prefill_done,
             .prefill_total = prefill_total,
@@ -279,6 +302,11 @@ pub const MetricsStore = struct {
     /// Lock-free: records generated decode tokens after a decode step.
     pub fn updateDecode(self: *MetricsStore, generated_tokens: u32, now_ms: i64) void {
         self.live.updateDecode(generated_tokens, now_ms);
+    }
+
+    /// Lock-free: fallback decode progress increment for backends without direct `live_metrics` hooks.
+    pub fn noteFallbackDecodeDelta(self: *MetricsStore, now_ms: i64) void {
+        self.live.noteFallbackDecodeDelta(now_ms);
     }
 
     /// Lock-free: resets the live request tracker back to `.idle`.
@@ -454,6 +482,142 @@ pub const MetricsStore = struct {
             );
         }
         try out.appendSlice(gpa, "]}\n");
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Renders a wait-free llama.cpp-compatible `/slots` JSON array for live prefill/decode
+    /// progress widgets (e.g. `alfred` waybar module, `#149`). Never triggers autoload.
+    pub fn renderSlotsJson(self: *const MetricsStore, gpa: Allocator, srv: ServerSnapshot) Allocator.Error![]u8 {
+        const live = self.liveSnapshot(nowMs(self.io));
+        const n_slots: u32 = @min(@max(srv.max_slots, @as(u32, 1)), 8);
+        const slot0_busy = live.phase != .idle or srv.active_slots > 0;
+        const prompt_done: u32 = if (live.phase == .prefilling or live.phase == .decoding) live.prefill_done else 0;
+        const n_decoded: u32 = if (live.phase == .decoding) live.decode_tokens else 0;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.append(gpa, '[');
+        for (0..n_slots) |idx| {
+            if (idx > 0) try out.append(gpa, ',');
+            if (idx == 0) {
+                try out.print(
+                    gpa,
+                    "{{\"id\":0,\"id_task\":{d},\"is_processing\":{},\"n_prompt_tokens_processed\":{d},\"next_token\":[{{\"n_decoded\":{d}}}]}}",
+                    .{ live.task_id, slot0_busy, prompt_done, n_decoded },
+                );
+            } else {
+                const busy_i = idx < srv.active_slots;
+                try out.print(
+                    gpa,
+                    "{{\"id\":{d},\"id_task\":-1,\"is_processing\":{},\"n_prompt_tokens_processed\":0,\"next_token\":[{{\"n_decoded\":0}}]}}",
+                    .{ idx, busy_i },
+                );
+            }
+        }
+        try out.appendSlice(gpa, "]\n");
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Renders Prometheus text exposition (`GET /metrics?autoload=false&model=...`, `#149`)
+    /// compatible with `alfred` (`llamacpp:*` metrics) plus native `neutrino_*` VRAM/KV gauges.
+    pub fn renderPrometheus(self: *MetricsStore, gpa: Allocator, srv: ServerSnapshot) Allocator.Error![]u8 {
+        self.mu.lockUncancelable(self.io);
+        const tot_req = self.total_requests;
+        const tot_prompt = self.total_prompt_tokens;
+        const tot_comp = self.total_completion_tokens;
+        var sum_pre: f64 = 0.0;
+        var n_pre: usize = 0;
+        var sum_dec: f64 = 0.0;
+        var n_dec: usize = 0;
+        const n = self.count;
+        const oldest = if (n < capacity) 0 else self.write_idx;
+        for (0..n) |i| {
+            const r = self.ring[(oldest + i) % capacity];
+            if (r.prompt_tps > 0) {
+                sum_pre += r.prompt_tps;
+                n_pre += 1;
+            }
+            if (r.decode_tps > 0) {
+                sum_dec += r.decode_tps;
+                n_dec += 1;
+            }
+        }
+        self.mu.unlock(self.io);
+
+        const live = self.liveSnapshot(nowMs(self.io));
+        const req_processing: u32 = @max(srv.active_slots, @as(u32, if (live.phase != .idle) 1 else 0));
+        const live_prompt: u64 = if (live.phase == .prefilling) live.prefill_done else 0;
+        const live_decoded: u64 = if (live.phase == .decoding) live.decode_tokens else 0;
+        const prompt_total: u64 = tot_prompt + live_prompt;
+        const predicted_total: u64 = tot_comp + live_decoded;
+        const n_decode_total: u64 = tot_req + predicted_total;
+
+        const avg_pre: f64 = if (n_pre > 0) sum_pre / @as(f64, @floatFromInt(n_pre)) else 0.0;
+        const avg_dec: f64 = if (n_dec > 0) sum_dec / @as(f64, @floatFromInt(n_dec)) else 0.0;
+        const prompt_tps: f64 = if (live.phase == .prefilling and live.live_tps > 0)
+            live.live_tps
+        else if (srv.aggregate_prefill_tps > 0)
+            srv.aggregate_prefill_tps
+        else
+            avg_pre;
+        const decode_tps: f64 = if (live.phase == .decoding and live.live_tps > 0)
+            live.live_tps
+        else if (srv.aggregate_decode_tps > 0)
+            srv.aggregate_decode_tps
+        else
+            avg_dec;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.print(
+            gpa,
+            "# HELP llamacpp:requests_processing Number of requests currently processing.\n" ++
+                "# TYPE llamacpp:requests_processing gauge\n" ++
+                "llamacpp:requests_processing {d}\n" ++
+                "# HELP llamacpp:requests_deferred Number of queued requests waiting for a slot.\n" ++
+                "# TYPE llamacpp:requests_deferred gauge\n" ++
+                "llamacpp:requests_deferred {d}\n" ++
+                "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n" ++
+                "# TYPE llamacpp:prompt_tokens_total counter\n" ++
+                "llamacpp:prompt_tokens_total {d}\n" ++
+                "# HELP llamacpp:tokens_predicted_total Number of generated tokens predicted.\n" ++
+                "# TYPE llamacpp:tokens_predicted_total counter\n" ++
+                "llamacpp:tokens_predicted_total {d}\n" ++
+                "# HELP llamacpp:n_decode_total Total decode steps executed.\n" ++
+                "# TYPE llamacpp:n_decode_total counter\n" ++
+                "llamacpp:n_decode_total {d}\n" ++
+                "# HELP llamacpp:prompt_tokens_seconds Prompt evaluation throughput in tokens per second.\n" ++
+                "# TYPE llamacpp:prompt_tokens_seconds gauge\n" ++
+                "llamacpp:prompt_tokens_seconds {d:.2}\n" ++
+                "# HELP llamacpp:predicted_tokens_seconds Generation throughput in tokens per second.\n" ++
+                "# TYPE llamacpp:predicted_tokens_seconds gauge\n" ++
+                "llamacpp:predicted_tokens_seconds {d:.2}\n" ++
+                "# HELP neutrino_vram_used_mib Current card VRAM usage in MiB.\n" ++
+                "# TYPE neutrino_vram_used_mib gauge\n" ++
+                "neutrino_vram_used_mib {d}\n" ++
+                "# HELP neutrino_vram_total_mib Total card VRAM in MiB.\n" ++
+                "# TYPE neutrino_vram_total_mib gauge\n" ++
+                "neutrino_vram_total_mib {d}\n" ++
+                "# HELP neutrino_kv_used_tokens Active KV cache token occupancy.\n" ++
+                "# TYPE neutrino_kv_used_tokens gauge\n" ++
+                "neutrino_kv_used_tokens {d}\n" ++
+                "# HELP neutrino_kv_total_tokens Maximum configured KV cache capacity in tokens.\n" ++
+                "# TYPE neutrino_kv_total_tokens gauge\n" ++
+                "neutrino_kv_total_tokens {d}\n",
+            .{
+                req_processing,
+                srv.queued_requests,
+                prompt_total,
+                predicted_total,
+                n_decode_total,
+                prompt_tps,
+                decode_tps,
+                srv.vram_used_mib,
+                srv.vram_total_mib,
+                srv.kv_used_tokens,
+                srv.kv_total_tokens,
+            },
+        );
         return out.toOwnedSlice(gpa);
     }
 };
@@ -699,6 +863,54 @@ test "MetricsStore live progress handles clock skew and direct decode" {
     try std.testing.expectEqual(@as(u32, 25), s1.decode_tokens);
     try std.testing.expectEqual(@as(u64, 500), s1.elapsed_ms);
     try std.testing.expectApproxEqAbs(@as(f64, 50.0), s1.live_tps, 1e-6);
+
+    store.finishLive();
+}
+
+test "MetricsStore renderSlotsJson and renderPrometheus match alfred router contract" {
+    const gpa = std.testing.allocator;
+    var store = MetricsStore.init(std.testing.io);
+    const t0 = nowMs(std.testing.io) - 1_000;
+
+    store.beginPrefill(4096, 0, t0);
+    store.updatePrefill(2048, t0 + 500);
+    {
+        const slots_json = try store.renderSlotsJson(gpa, testServerSnapshot());
+        defer gpa.free(slots_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, slots_json, .{});
+        defer parsed.deinit();
+        const arr = parsed.value.array.items;
+        try std.testing.expect(arr.len >= 1);
+        const s0 = arr[0].object;
+        try std.testing.expectEqual(@as(i64, 0), s0.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), s0.get("id_task").?.integer);
+        try std.testing.expect(s0.get("is_processing").?.bool);
+        try std.testing.expectEqual(@as(i64, 2048), s0.get("n_prompt_tokens_processed").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), s0.get("next_token").?.array.items[0].object.get("n_decoded").?.integer);
+    }
+
+    store.noteFallbackDecodeDelta(t0 + 1_000);
+    store.noteFallbackDecodeDelta(t0 + 1_020);
+    {
+        const slots_json = try store.renderSlotsJson(gpa, testServerSnapshot());
+        defer gpa.free(slots_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, slots_json, .{});
+        defer parsed.deinit();
+        const s0 = parsed.value.array.items[0].object;
+        try std.testing.expect(s0.get("is_processing").?.bool);
+        try std.testing.expectEqual(@as(i64, 4096), s0.get("n_prompt_tokens_processed").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), s0.get("next_token").?.array.items[0].object.get("n_decoded").?.integer);
+
+        const prom = try store.renderPrometheus(gpa, testServerSnapshot());
+        defer gpa.free(prom);
+        try std.testing.expect(std.mem.find(u8, prom, "llamacpp:requests_processing ") != null);
+        try std.testing.expect(std.mem.find(u8, prom, "llamacpp:prompt_tokens_total ") != null);
+        try std.testing.expect(std.mem.find(u8, prom, "llamacpp:tokens_predicted_total ") != null);
+        try std.testing.expect(std.mem.find(u8, prom, "llamacpp:n_decode_total ") != null);
+        try std.testing.expect(std.mem.find(u8, prom, "llamacpp:prompt_tokens_seconds ") != null);
+        try std.testing.expect(std.mem.find(u8, prom, "llamacpp:predicted_tokens_seconds ") != null);
+        try std.testing.expect(std.mem.find(u8, prom, "neutrino_vram_used_mib ") != null);
+    }
 
     store.finishLive();
 }

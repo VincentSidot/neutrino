@@ -802,6 +802,10 @@ pub const ModelManagerBackend = struct {
                     "\"input\":{s},\"capabilities\":{{\"vision\":{}}},\"status\":{{\"value\":\"{s}\"}}",
                 .{ m.arch.name(), max_len, input_json, has_vis, status_str },
             );
+            if (is_loaded and cur_backend != null) {
+                const snap = cur_backend.?.telemetry();
+                try out.print(gpa, ",\"vram_mib\":{d}", .{snap.vram_used_mib});
+            }
             if (m.description) |desc| {
                 try out.appendSlice(gpa, ",\"description\":");
                 try openai.appendJsonString(gpa, &out, desc);

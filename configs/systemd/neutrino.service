@@ -1,0 +1,36 @@
+# Neutrino Unified AI Daemon — systemd --user unit (`#149`).
+#
+# Install:
+#   zig build build-serve -Dprofile=voice-1m -Doptimize=ReleaseFast -Dstrip=true
+#   install -Dm755 zig-out/bin/neutrino-serve ~/.local/bin/neutrino-serve
+#   mkdir -p ~/.config/neutrino/models.d ~/.config/systemd/user
+#   cp configs/daemon.example.zon ~/.config/neutrino/daemon.zon
+#   cp configs/models.d/*.example.zon ~/.config/neutrino/models.d/
+#   cp configs/systemd/neutrino.service ~/.config/systemd/user/neutrino.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now neutrino.service
+#
+# Inspect:
+#   journalctl --user -u neutrino.service -f
+#   curl -s http://127.0.0.1:13703/v1/models | jq .
+
+[Unit]
+Description=Neutrino Unified AI Daemon (LLM Hot-Swap + Multimodal Auxiliaries)
+Documentation=https://github.com/vsidot/neutrino
+After=graphical-session.target network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/neutrino-serve --daemon %h/.config/neutrino/daemon.zon
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+# Required for CUDA pinned host RAM (`cuMemAllocHost`) & multi-shard mmap files.
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Environment=NEUTRINO_LOG=info
+Environment=NO_COLOR=1
+
+[Install]
+WantedBy=default.target

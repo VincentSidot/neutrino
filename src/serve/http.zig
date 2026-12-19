@@ -350,7 +350,22 @@ pub fn dispatchRequestWithCancel(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/metrics")) {
-        try control_http.respondUiFile(gpa, io, config, req, "metrics.html", metrics_html);
+        const accept_hdr = transport.findRequestHeader(req, "accept");
+        const wants_html = query.len == 0 and accept_hdr != null and std.mem.find(u8, accept_hdr.?, "text/html") != null;
+        if (wants_html) {
+            try control_http.respondUiFile(gpa, io, config, req, "metrics.html", metrics_html);
+        } else {
+            const body = try mstore.renderPrometheus(gpa, backend.metricsSnapshot());
+            defer gpa.free(body);
+            try req.respond(body, .{ .status = .ok, .extra_headers = &transport.prometheus_headers });
+        }
+        return;
+    }
+
+    if (method == .GET and (std.mem.eql(u8, path, "/slots") or std.mem.eql(u8, path, "/v1/slots"))) {
+        const body = try mstore.renderSlotsJson(gpa, backend.metricsSnapshot());
+        defer gpa.free(body);
+        try req.respond(body, .{ .status = .ok, .extra_headers = &transport.json_headers });
         return;
     }
 

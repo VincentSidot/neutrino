@@ -1,7 +1,7 @@
 ---
 id: 149
 title: Unified AI Daemon: Drop-in alfred/rofi/waybar router API (/models, /slots, /metrics) + systemd user service (:13703)
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: lot21-daemon
@@ -33,6 +33,7 @@ Expose drop-in router endpoints compatible with `alfred` (`Super+L` rofi picker 
 
 - 2026-12-19 created (OPEN)
 - 2026-12-19 depends -> 148
+- 2026-12-19 OPEN -> CLOSED: Added drop-in alfred/rofi/waybar router compatibility: wait-free GET /slots (/v1/slots) with monotonic id_task + live prefill/decode counters (NemoChonk & Qwen4), Prometheus GET /metrics (llamacpp:* + neutrino_* with browser Accept: text/html content negotiation), vram_mib on loaded /models entry, quiet poll logging, configs/systemd/neutrino.service reference unit, and AGENTS.md/STATE.md/onboarding doc updates. Verified live RTX 3090 E2E (0 autoload on GET, live /slots seen_busy=True max_n_decoded=118, unload back to 2908 vs 2914 MiB baseline, 0 poll spam) and tools/qa.py --fast.
 
 ## Attachments
 

@@ -84,7 +84,8 @@ zig build qa-full                            # full QA suite (+ SASS 0-spill bud
 zig build profiles                           # list ZON build profiles in profiles/
 zig build build-serve -Dprofile=voice-1m     # build zig-out/bin/neutrino-serve (see profiles/)
 zig build serve -Dprofile=solo-32k -- …      # build and launch OpenAI-compatible HTTP/SSE server
-./zig-out/bin/neutrino-serve --config …      # launch from .zon/.json config (template: configs/serve.example.zon)
+./zig-out/bin/neutrino-serve --config …      # launch single-model server (template: configs/serve.example.zon)
+./zig-out/bin/neutrino-serve --daemon …      # launch Unified AI Daemon on :13703 (templates: configs/daemon.example.zon + configs/models.d/*.zon, systemd: configs/systemd/neutrino.service)
 ```
 
 Key build options (combinable or selected via `-Dprofile=<name>`):

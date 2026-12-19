@@ -254,6 +254,7 @@ pub fn handleChatCompletions(
         // Stack-backed fallback allocator keeps per-token SSE chunk formatting 0-alloc (#77).
         var sse_sfa = transport.StackFallback(2048).init(gpa);
         const sse_alloc = sse_sfa.allocator();
+        const fallback_ms: ?*metrics.MetricsStore = if (caps.max_slots > 1) mstore else null;
         var sse_ctx: SseChatContext = .{
             .gpa = sse_alloc,
             .bw = &bw,
@@ -263,6 +264,8 @@ pub fn handleChatCompletions(
             .scratch = .empty,
             .use_xml_tool_parser = use_xml_tool_parser,
             .tool_parser = tool_call.StreamParser.initWithTools(gpa, use_xml_tool_parser, payload.tools),
+            .fallback_mstore = fallback_ms,
+            .fallback_io = if (fallback_ms != null) io else null,
         };
         defer sse_ctx.scratch.deinit(sse_alloc);
         defer sse_ctx.tool_parser.deinit();
@@ -290,7 +293,12 @@ pub fn handleChatCompletions(
         logStats("chat", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, sse_ctx.totalToolCalls(), finish_str);
     } else {
-        var acc: CollectContext = .{ .gpa = gpa };
+        const fallback_ms: ?*metrics.MetricsStore = if (caps.max_slots > 1) mstore else null;
+        var acc: CollectContext = .{
+            .gpa = gpa,
+            .fallback_mstore = fallback_ms,
+            .fallback_io = if (fallback_ms != null) io else null,
+        };
         defer acc.deinit();
 
         const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
@@ -512,7 +520,12 @@ pub fn handleCompletions(
         logStats("cmpl", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
     } else {
-        var acc: CollectContext = .{ .gpa = gpa };
+        const fallback_ms: ?*metrics.MetricsStore = if (backend.capabilities().max_slots > 1) mstore else null;
+        var acc: CollectContext = .{
+            .gpa = gpa,
+            .fallback_mstore = fallback_ms,
+            .fallback_io = if (fallback_ms != null) io else null,
+        };
         defer acc.deinit();
 
         const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
@@ -591,6 +604,8 @@ const CollectContext = struct {
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     native_calls: std.ArrayList(tool_call.ToolCall) = .empty,
+    fallback_mstore: ?*metrics.MetricsStore = null,
+    fallback_io: ?std.Io = null,
 
     fn deinit(self: *CollectContext) void {
         self.content.deinit(self.gpa);
@@ -609,6 +624,9 @@ const CollectContext = struct {
 
     fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
         const self: *CollectContext = @ptrCast(@alignCast(ctx));
+        if (self.fallback_mstore) |ms| {
+            if (self.fallback_io) |io| ms.noteFallbackDecodeDelta(metrics.nowMs(io));
+        }
         switch (kind) {
             .content => try self.content.appendSlice(self.gpa, text),
             .reasoning => try self.reasoning.appendSlice(self.gpa, text),
@@ -683,6 +701,8 @@ const SseChatContext = struct {
     use_xml_tool_parser: bool,
     tool_parser: tool_call.StreamParser,
     native_tool_calls: u32 = 0,
+    fallback_mstore: ?*metrics.MetricsStore = null,
+    fallback_io: ?std.Io = null,
 
     fn asStreamSink(self: *SseChatContext) llm_backend.StreamSink {
         return .{
@@ -740,6 +760,9 @@ const SseChatContext = struct {
 
     fn onDelta(ctx: *anyopaque, kind: common.DeltaKind, text: []const u8) common.Error!void {
         const self: *SseChatContext = @ptrCast(@alignCast(ctx));
+        if (self.fallback_mstore) |ms| {
+            if (self.fallback_io) |io| ms.noteFallbackDecodeDelta(metrics.nowMs(io));
+        }
         switch (kind) {
             .reasoning => {
                 self.scratch.clearRetainingCapacity();

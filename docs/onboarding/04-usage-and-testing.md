@@ -11,6 +11,10 @@ Precedence: `built-in defaults < --config <file.zon|file.json> < explicit CLI fl
   --nemochonk-ctx 32768 --nemochonk-mtp 2 --nemochonk-cold-policy balanced --vram-ceiling 22000
 # Build + launch directly:
 zig build serve -Dprofile=solo-32k -- --config serve.zon
+# Unified AI Daemon (`127.0.0.1:13703`, split `daemon.zon` + `models.d/*.zon`, hot swap + `idle_unload_s`):
+./zig-out/bin/neutrino-serve --daemon ~/.config/neutrino/daemon.zon --list-models
+./zig-out/bin/neutrino-serve --daemon ~/.config/neutrino/daemon.zon
+# systemd --user service unit: configs/systemd/neutrino.service
 # Full CLI flag reference:
 ./zig-out/bin/neutrino-serve --help
 ```
@@ -21,9 +25,11 @@ Structured logging is filtered at runtime via `NEUTRINO_LOG` or `--log-level` (e
 
 ## 2. HTTP / SSE API Surface
 
-### Health, Models & Telemetry
-- `GET /health`, `GET /v1/models`, `GET /v1/capabilities`
-- `GET /` (embedded Web UI), `GET /metrics` (HTML dashboard), `GET /v1/metrics` (JSON)
+### Health, Models, Router & Telemetry
+- `GET /health`, `GET /v1/models` (`GET /models`), `GET /v1/capabilities`
+- `POST /v1/models/load` (`/models/load`), `POST /v1/models/unload` (`/models/unload`) — hot-swap / unload LLM in `--daemon` mode (`0` autoload on any `GET`)
+- `GET /slots` (`/v1/slots`) — live llama.cpp-compatible slot progress for status bars (e.g. `alfred` waybar)
+- `GET /` (embedded Web UI), `GET /metrics` (HTML dashboard for browsers, Prometheus `llamacpp:*` + `neutrino_*` text for CLI/scrapers), `GET /v1/metrics` (JSON)
 
 ### Chat, Vision & Completions
 - `POST /v1/chat/completions`, `POST /v1/completions` (JSON or `stream: true` SSE).

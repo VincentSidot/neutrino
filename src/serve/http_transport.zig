@@ -37,6 +37,12 @@ pub const html_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "cache-control", .value = "no-cache" },
 };
 
+/// Prometheus text exposition headers (`GET /metrics?autoload=false&model=...`, `#149`).
+pub const prometheus_headers = cors_headers ++ [_]std.http.Header{
+    .{ .name = "content-type", .value = "text/plain; version=0.0.4; charset=utf-8" },
+    .{ .name = "cache-control", .value = "no-cache" },
+};
+
 /// Server-Sent Events (SSE) response headers for token streaming.
 pub const sse_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },

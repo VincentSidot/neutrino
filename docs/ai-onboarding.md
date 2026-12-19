@@ -42,14 +42,19 @@ NEUTRINO_LOG=info,http=debug ./zig-out/bin/neutrino-serve --config serve.zon
 # NemoChonk-Nano-95B-A7B (Mistral Large 5 safetensors, skips Qwen4 GGUF):
 ./zig-out/bin/neutrino-serve --nemochonk-dir <snapshot_dir> --port 8081 \
   --nemochonk-ctx 32768 --nemochonk-mtp 2 --nemochonk-cold-policy balanced --nemochonk-kv-mode auto
+# Unified AI Daemon (`127.0.0.1:13703`, boots unloaded at 0 MiB LLM VRAM, hot-swaps models.d/*.zon):
+./zig-out/bin/neutrino-serve --daemon ~/.config/neutrino/daemon.zon --list-models
+./zig-out/bin/neutrino-serve --daemon ~/.config/neutrino/daemon.zon
+# systemd --user reference unit: configs/systemd/neutrino.service
 ```
 
 ### HTTP surface
-- **Inference:** `POST /v1/chat/completions` (SSE, tool calling, `allowed_tools`, `tool_mode`, `thinking_budget_tokens`, `include_entropy`, opt-in LaTER `latent_steps`, `image_url`, `cache_namespace`, `cache_policy`), `POST /v1/completions`, `POST /v1/vision/score` (1-pass `VQAScore`)
+- **Inference:** `POST /v1/chat/completions` (SSE, tool calling, `allowed_tools`, `tool_mode`, `thinking_budget_tokens`, `include_entropy`, opt-in LaTER `latent_steps`, `image_url`, `cache_namespace`, `cache_policy`), `POST /v1/completions`, `POST /v1/judge`, `POST /v1/vision/score` (1-pass `VQAScore`)
 - **Sessions / KV:** `POST /v1/sessions`, `POST /v1/sessions/:id/fork`, `POST /v1/sessions/merge`, `POST /v1/cache/pin`, `DELETE /v1/cache/namespace/:ns`
 - **Audio (`0 MiB` at rest):** `POST /v1/audio/transcriptions` (`?mood=true`), `POST /v1/audio/speech`, `POST /v1/audio/speech/stream`, `POST /v1/audio/decide`
 - **Images (`0 MiB` at rest):** `POST /v1/images/generations`, `POST /v1/images/edits` (`model`, `denoise`, `seeds`/`n`, `taylorseer`, `dicache`)
-- **Control:** `GET /health`, `GET /v1/models`, `GET /v1/capabilities`, `GET /v1/vram/status`, `POST /v1/vram/{budget,policy,workflows}`, `GET /metrics`, `GET /`
+- **RAG & Guard (`0 MiB` at rest):** `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/guard/scan`
+- **Control & Router (`alfred`/rofi/waybar compatible, zero autoload on `GET`):** `GET /health`, `GET /v1/models` (`/models`), `POST /v1/models/{load,unload}` (`/models/{load,unload}`), `GET /slots` (`/v1/slots`), `GET /metrics` (HTML for browsers, Prometheus `llamacpp:*` + `neutrino_*` for scrapers/CLI), `GET /v1/metrics` (JSON), `GET /v1/capabilities`, `GET /v1/vram/status`, `POST /v1/vram/{budget,policy,workflows}`, `POST /v1/cancel`, `GET /`
 
 ---
 

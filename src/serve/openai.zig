@@ -465,13 +465,15 @@ pub const ToolControl = struct {
 };
 
 /// Resolves dynamic `tool_mode` and `allowed_tools` from `payload`, optional
-/// `X-Neutrino-Tool-Mode` header, and standard OpenAI `tool_choice` (`"auto"`,
-/// `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`).
+/// `X-Neutrino-Tool-Mode` header, standard OpenAI `tool_choice` (`"auto"`,
+/// `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`),
+/// and declared OpenAI `tools` (auto-constraining tool names on `[TOOL_CALLS]` /
+/// `<tool_call>` with 0 overhead in normal decode).
 pub fn resolveToolControl(
+    ra: Allocator,
     payload: ChatRequest,
     hdr_tool_mode: ?[]const u8,
-    single_tool_buf: *[1][]const u8,
-) error{InvalidToolMode}!ToolControl {
+) (Allocator.Error || error{InvalidToolMode})!ToolControl {
     var mode: tool_mask.ToolMode = .auto;
     var mode_explicit = false;
     var allowed: []const []const u8 = &.{};
@@ -492,8 +494,9 @@ pub fn resolveToolControl(
                             if (nv == .string and nv.string.len > 0) {
                                 mode = .required;
                                 mode_explicit = true;
-                                single_tool_buf[0] = nv.string;
-                                allowed = single_tool_buf[0..1];
+                                const one = try ra.alloc([]const u8, 1);
+                                one[0] = nv.string;
+                                allowed = one;
                             }
                         }
                     }
@@ -509,9 +512,47 @@ pub fn resolveToolControl(
         } else {
             allowed = at;
         }
+    } else if (allowed.len == 0 and mode != .none) {
+        if (payload.tools) |tools| {
+            if (tools.len > 0) {
+                allowed = try extractDeclaredToolNames(ra, tools);
+            }
+        }
     }
 
     return .{ .mode = mode, .allowed_tools = allowed };
+}
+
+fn extractDeclaredToolNames(ra: Allocator, tools: []const std.json.Value) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer names.deinit(ra);
+    try names.ensureTotalCapacity(ra, tools.len);
+
+    for (tools) |item| {
+        if (item != .object) {
+            names.deinit(ra);
+            return &.{};
+        }
+        const name_str: ?[]const u8 = blk: {
+            if (item.object.get("function")) |fv| {
+                if (fv == .object) {
+                    if (fv.object.get("name")) |nv| {
+                        if (nv == .string and nv.string.len > 0) break :blk nv.string;
+                    }
+                }
+            }
+            if (item.object.get("name")) |nv| {
+                if (nv == .string and nv.string.len > 0) break :blk nv.string;
+            }
+            break :blk null;
+        };
+        const name = name_str orelse {
+            names.deinit(ra);
+            return &.{};
+        };
+        names.appendAssumeCapacity(name);
+    }
+    return names.toOwnedSlice(ra);
 }
 
 /// Formats one SSE `data: {...}\n\n` chunk for `/v1/chat/completions` using the default spec `model_id`.
@@ -963,17 +1004,19 @@ test "ChatRequest parses cache_namespace, session_key, and cache_policy (#69)" {
     try std.testing.expectEqual(@as(u64, 0), disk_cache.hashNamespace(null));
 }
 
-test "resolveToolControl handles allowed_tools, tool_mode, and OpenAI tool_choice (#70)" {
+test "resolveToolControl handles allowed_tools, tool_mode, OpenAI tool_choice, and declared tools (#70)" {
     const gpa = std.testing.allocator;
-    var single_buf: [1][]const u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ra = arena.allocator();
 
-    // 1. Explicit tool_mode + allowed_tools
+    // 1. Explicit tool_mode + allowed_tools overrides declared tools
     const r1 =
-        \\{"messages":[{"role":"user","content":"hi"}],"tool_mode":"required","allowed_tools":["read_file","grep"]}
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"read_file"}}],"tool_mode":"required","allowed_tools":["read_file","grep"]}
     ;
     const p1 = try std.json.parseFromSlice(ChatRequest, gpa, r1, .{ .ignore_unknown_fields = true });
     defer p1.deinit();
-    const c1 = try resolveToolControl(p1.value, null, &single_buf);
+    const c1 = try resolveToolControl(ra, p1.value, null);
     try std.testing.expectEqual(tool_mask.ToolMode.required, c1.mode);
     try std.testing.expectEqual(@as(usize, 2), c1.allowed_tools.len);
     try std.testing.expectEqualStrings("read_file", c1.allowed_tools[0]);
@@ -985,8 +1028,9 @@ test "resolveToolControl handles allowed_tools, tool_mode, and OpenAI tool_choic
     const p2 = try std.json.parseFromSlice(ChatRequest, gpa, r2, .{ .ignore_unknown_fields = true });
     defer p2.deinit();
     try std.testing.expect(toolsEnabled(p2.value));
-    const c2 = try resolveToolControl(p2.value, null, &single_buf);
+    const c2 = try resolveToolControl(ra, p2.value, null);
     try std.testing.expectEqual(tool_mask.ToolMode.none, c2.mode);
+    try std.testing.expectEqual(@as(usize, 0), c2.allowed_tools.len);
 
     // 3. OpenAI tool_choice object forces single tool
     const r3 =
@@ -994,7 +1038,7 @@ test "resolveToolControl handles allowed_tools, tool_mode, and OpenAI tool_choic
     ;
     const p3 = try std.json.parseFromSlice(ChatRequest, gpa, r3, .{ .ignore_unknown_fields = true });
     defer p3.deinit();
-    const c3 = try resolveToolControl(p3.value, null, &single_buf);
+    const c3 = try resolveToolControl(ra, p3.value, null);
     try std.testing.expectEqual(tool_mask.ToolMode.required, c3.mode);
     try std.testing.expectEqual(@as(usize, 1), c3.allowed_tools.len);
     try std.testing.expectEqualStrings("edit", c3.allowed_tools[0]);
@@ -1005,7 +1049,7 @@ test "resolveToolControl handles allowed_tools, tool_mode, and OpenAI tool_choic
     ;
     const p4 = try std.json.parseFromSlice(ChatRequest, gpa, r4, .{ .ignore_unknown_fields = true });
     defer p4.deinit();
-    const c4 = try resolveToolControl(p4.value, null, &single_buf);
+    const c4 = try resolveToolControl(ra, p4.value, null);
     try std.testing.expectEqual(tool_mask.ToolMode.none, c4.mode);
 
     // 5. Invalid tool_mode returns error.InvalidToolMode
@@ -1014,7 +1058,19 @@ test "resolveToolControl handles allowed_tools, tool_mode, and OpenAI tool_choic
     ;
     const p5 = try std.json.parseFromSlice(ChatRequest, gpa, r5, .{ .ignore_unknown_fields = true });
     defer p5.deinit();
-    try std.testing.expectError(error.InvalidToolMode, resolveToolControl(p5.value, null, &single_buf));
+    try std.testing.expectError(error.InvalidToolMode, resolveToolControl(ra, p5.value, null));
+
+    // 6. Standard OpenAI tools in auto mode auto-populate allowed_tools to prevent malformed tool names
+    const r6 =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"eval"}},{"type":"function","function":{"name":"read_file"}}]}
+    ;
+    const p6 = try std.json.parseFromSlice(ChatRequest, gpa, r6, .{ .ignore_unknown_fields = true });
+    defer p6.deinit();
+    const c6 = try resolveToolControl(ra, p6.value, null);
+    try std.testing.expectEqual(tool_mask.ToolMode.auto, c6.mode);
+    try std.testing.expectEqual(@as(usize, 2), c6.allowed_tools.len);
+    try std.testing.expectEqualStrings("eval", c6.allowed_tools[0]);
+    try std.testing.expectEqualStrings("read_file", c6.allowed_tools[1]);
 }
 
 test "formatChatResponseForModel and formatChatSseChunkForModel emit and escape custom model names" {

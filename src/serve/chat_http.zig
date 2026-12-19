@@ -159,10 +159,12 @@ pub fn handleChatCompletions(
         .normal;
     const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
 
-    var single_tool_buf: [1][]const u8 = undefined;
-    const tool_ctrl = openai.resolveToolControl(payload, hdr_tool_mode, &single_tool_buf) catch {
-        try transport.respondError(req, .bad_request, "invalid tool_mode or tool_choice (expected: auto, none, required)");
-        return;
+    const tool_ctrl = openai.resolveToolControl(ra, payload, hdr_tool_mode) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidToolMode => {
+            try transport.respondError(req, .bad_request, "invalid tool_mode or tool_choice (expected: auto, none, required)");
+            return;
+        },
     };
     const compiled_schema = json_schema_mask.compileResponseFormat(ra, payload.response_format) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

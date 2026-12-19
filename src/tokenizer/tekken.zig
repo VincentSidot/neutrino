@@ -827,9 +827,34 @@ pub const StreamParser = struct {
             if (try self.tryEmitJsonTools(raw_name, ctx, onToolCall)) return;
         }
 
+        // Defensive recovery for malformed Tekken outputs when the model omits `[ARGS]`
+        // (`[TOOL_CALLS]eval{"code":"..."}`) or emits `?` instead of `[CALL_ID]`
+        // (`[TOOL_CALLS]eval?call_1[ARGS]{...}`).
+        var eff_name = raw_name;
+        var eff_id = raw_id;
+        var eff_args = raw_args;
+        if (eff_args.len == 0) {
+            if (std.mem.findScalar(u8, eff_name, '{')) |brace_idx| {
+                const candidate_name = std.mem.trim(u8, eff_name[0..brace_idx], " \t\r\n");
+                if (candidate_name.len > 0) {
+                    eff_args = std.mem.trim(u8, eff_name[brace_idx..], " \t\r\n");
+                    eff_name = candidate_name;
+                }
+            }
+        }
+        if (eff_id.len == 0) {
+            if (std.mem.findScalar(u8, eff_name, '?')) |q_idx| {
+                const candidate_name = std.mem.trim(u8, eff_name[0..q_idx], " \t\r\n");
+                if (candidate_name.len > 0) {
+                    eff_id = std.mem.trim(u8, eff_name[q_idx + 1 ..], " \t\r\n");
+                    eff_name = candidate_name;
+                }
+            }
+        }
+
         // Native Mistral v11-v15 format: `[TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json>`.
-        const id_owned: []u8 = if (raw_id.len > 0)
-            try self.gpa.dupe(u8, raw_id)
+        const id_owned: []u8 = if (eff_id.len > 0)
+            try self.gpa.dupe(u8, eff_id)
         else blk: {
             var id_buf: [32]u8 = undefined;
             const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
@@ -837,10 +862,10 @@ pub const StreamParser = struct {
         };
         errdefer self.gpa.free(id_owned);
 
-        const name_owned = try self.gpa.dupe(u8, raw_name);
+        const name_owned = try self.gpa.dupe(u8, eff_name);
         errdefer self.gpa.free(name_owned);
 
-        const args_owned = try normalizeArgsJson(self.gpa, raw_args);
+        const args_owned = try normalizeArgsJson(self.gpa, eff_args);
         errdefer self.gpa.free(args_owned);
 
         var call: ParsedToolCall = .{
@@ -1163,6 +1188,44 @@ test "Tekken StreamParser splits [THINK], [TOOL_CALLS] native/JSON, and multi-by
     try std.testing.expectEqual(@as(usize, 1), sink2.calls.items.len);
     try std.testing.expectEqualStrings("ping", sink2.calls.items[0].name);
     try std.testing.expectEqualStrings("{\"host\":\"127.0.0.1\"}", sink2.calls.items[0].arguments);
+
+    // Case 3: Malformed Tekken outputs recovered defensively:
+    //   (a) Missing [ARGS]: `[TOOL_CALLS]eval{"code":"(+ 10 20)"}`
+    //   (b) `?` instead of [CALL_ID]: `[TOOL_CALLS]eval?call_1[ARGS]{"code":"(+ 1 2)"}`
+    //   (c) Both missing [CALL_ID] and [ARGS]: `[TOOL_CALLS]eval?call_2{"code":"*1"}`
+    var sink3: Sink = .{ .gpa = gpa };
+    defer sink3.deinit();
+    var sp3 = StreamParser.init(gpa);
+    defer sp3.deinit();
+
+    try sp3.feedToken(&tok, tok.tool_calls_id, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    for ("eval{\"code\":\"(+ 10 20)\"}") |b| {
+        try sp3.feedToken(&tok, tok.num_special + b, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    }
+    try sp3.feedToken(&tok, tok.tool_calls_id, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    for ("eval?call_1") |b| {
+        try sp3.feedToken(&tok, tok.num_special + b, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    }
+    try sp3.feedToken(&tok, tok.args_id, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    for ("{\"code\":\"(+ 1 2)\"}") |b| {
+        try sp3.feedToken(&tok, tok.num_special + b, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    }
+    try sp3.feedToken(&tok, tok.tool_calls_id, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    for ("eval?call_2{\"code\":\"*1\"}") |b| {
+        try sp3.feedToken(&tok, tok.num_special + b, &sink3, Sink.onR, Sink.onC, Sink.onT);
+    }
+    try sp3.finish(&sink3, Sink.onR, Sink.onC, Sink.onT);
+
+    try std.testing.expectEqual(@as(usize, 3), sink3.calls.items.len);
+    try std.testing.expectEqualStrings("eval", sink3.calls.items[0].name);
+    try std.testing.expectEqualStrings("call_1", sink3.calls.items[0].id);
+    try std.testing.expectEqualStrings("{\"code\":\"(+ 10 20)\"}", sink3.calls.items[0].arguments);
+    try std.testing.expectEqualStrings("eval", sink3.calls.items[1].name);
+    try std.testing.expectEqualStrings("call_1", sink3.calls.items[1].id);
+    try std.testing.expectEqualStrings("{\"code\":\"(+ 1 2)\"}", sink3.calls.items[1].arguments);
+    try std.testing.expectEqualStrings("eval", sink3.calls.items[2].name);
+    try std.testing.expectEqualStrings("call_2", sink3.calls.items[2].id);
+    try std.testing.expectEqualStrings("{\"code\":\"*1\"}", sink3.calls.items[2].arguments);
 }
 
 test "TekkenTokenizer encodeChatMultimodal and expandImagePlaceholders emit exact Pixtral 2D grid" {

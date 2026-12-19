@@ -75,6 +75,18 @@ pub const ToolMaskUnion = union(enum) {
         };
     }
 
+    /// True if any token logit is masked at the current step (requiring full host logits
+    /// instead of unmasked GPU top-K shortlist sampling). In `mode == .auto` with
+    /// `allowed_tools`, `.normal` state masks 0 tokens so GPU top-K stays at full speed.
+    pub fn masksAnyToken(self: ToolMaskUnion, in_thinking: bool) bool {
+        if (in_thinking) return false;
+        return switch (self) {
+            .none => false,
+            .qwen4 => |m| m.isEnabled() and (m.needsHostLogits(false) or m.mode == .none),
+            .tekken => |m| m.isEnabled() and (m.needsHostLogits(false) or m.mode == .none),
+        };
+    }
+
     /// True if committing `tok_id` enters a constrained header/mode transition that
     /// should stop speculative MTP verification on the current step.
     pub fn triggersBoundary(self: ToolMaskUnion, tok_id: u32, prev_thinking: bool, next_thinking: bool) bool {
@@ -207,9 +219,10 @@ pub const DecodePolicy = struct {
         }
     }
 
-    /// Attempts fast GPU Top-K sampling (returns `null` whenever host logit masking is active).
+    /// Attempts fast GPU Top-K sampling (returns `null` only when the current step
+    /// actively masks logits, keeping 0-overhead GPU top-K on 99.9% of tokens in `mode == .auto`).
     pub fn sampleTopK(self: *DecodePolicy, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleResult {
-        if (self.isConstrained() and !in_thinking) return null;
+        if (self.tool_mask.masksAnyToken(in_thinking) or self.json_mask.needsHostLogits(in_thinking)) return null;
         var ent: f32 = std.math.nan(f32);
         const tok = self.samp.sampleFromTopK(ids, vals, self.params, pos, if (self.compute_entropy) &ent else null) orelse return null;
         return .{ .token = tok, .entropy = ent };
@@ -262,4 +275,31 @@ test "DecodePolicy enforces json_schema boundary on </think> even without tool_m
     var logits = [_]f32{ 10.0, 1.0, 5.0, 8.0 };
     const out = pol.sampleLogits(&logits, 0, vv, false);
     try std.testing.expectEqual(@as(u32, 1), out.token); // forced `{`
+}
+
+test "DecodePolicy keeps fast GPU Top-K active in Tekken auto mode until [TOOL_CALLS]" {
+    const allowed = [_][]const u8{"eval"};
+    var pol: DecodePolicy = .{
+        .samp = sampler.Sampler.init(42),
+        .params = .{ .temperature = 0.7, .top_k = 4, .top_p = 1.0 },
+        .tool_mask = .{ .tekken = tool_mask.TekkenToolMask.init(.auto, &allowed, .{}, true) },
+    };
+    const ids = [_]u32{ 100, 101, 102, 103 };
+    const vals = [_]f32{ 8.0, 2.0, 1.0, 0.0 };
+
+    // Normal state: zero tokens masked, so fast GPU Top-K succeeds without full host logits.
+    try std.testing.expect(!pol.needsHostLogits(false));
+    try std.testing.expect(pol.sampleTopK(&ids, &vals, 0, false) != null);
+
+    // Committing [TOOL_CALLS] (9) triggers boundary and switches to host logit masking.
+    try std.testing.expect(pol.triggersMtpBoundary(9, false, false));
+    pol.onCommitted(9, "[TOOL_CALLS]", false);
+    try std.testing.expect(pol.needsHostLogits(false));
+    try std.testing.expect(pol.sampleTopK(&ids, &vals, 1, false) == null);
+
+    // Committing "eval" + [ARGS] (32) returns to normal fast path.
+    pol.onCommitted(100, "eval", false);
+    pol.onCommitted(32, "[ARGS]", false);
+    try std.testing.expect(!pol.needsHostLogits(false));
+    try std.testing.expect(pol.sampleTopK(&ids, &vals, 3, false) != null);
 }

@@ -23,6 +23,8 @@ pub const session_store = @import("session_store.zig");
 pub const disk_cache = @import("disk_cache.zig");
 /// Server adapter for `neutrino-serve` (prefix KV reuse, streaming MTP, `VramArbiter` hooks).
 pub const serve_adapter = @import("serve_adapter.zig");
+/// Training-free LaTER continuous latent-then-explicit reasoning (`#133`).
+pub const later = @import("later.zig");
 
 /// Main NemoChonk-Nano-95B-A7B inference engine.
 pub const NemoChonkEngine = engine.NemoChonkEngine;
@@ -48,4 +50,5 @@ test {
     _ = session_store;
     _ = disk_cache;
     _ = serve_adapter;
+    _ = later;
 }

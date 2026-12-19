@@ -528,6 +528,7 @@ pub const NemoChonkBackend = struct {
             .cache_ephemeral = req.opts.cache_policy == .ephemeral,
             .cache_pinned = req.opts.cache_policy == .pin,
             .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
+            .latent = .{ .steps = req.opts.latent_steps, .top_k = req.opts.latent_top_k, .temp = req.opts.latent_temp, .min_entropy = req.opts.latent_min_entropy, .stop_prob = req.opts.latent_stop_prob },
         };
 
         switch (req.kind) {
@@ -1158,6 +1159,7 @@ fn toCommonStats(r: nemochonk.serve_adapter.GenerateResult, thinking_tokens: u32
         .finish_reason = if (r.hit_length) .length else .stop,
         .first_step_entropy = r.first_step_entropy,
         .mean_entropy = r.mean_entropy,
+        .latent_steps_used = r.latent_steps_used,
     };
 }
 

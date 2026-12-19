@@ -919,6 +919,14 @@ pub const NemoChonkEngine = struct {
 
     /// Runs one full 40-block forward pass for `token_id` at sequence position `pos`.
     pub fn stepToken(self: *NemoChonkEngine, token_id: u32, pos: u32, capture: ?*Capture) Error!StepStats {
+        var emb: [dim]f32 = undefined;
+        self.ckpt.lookupEmbedF32(token_id, &emb);
+        return self.stepEmbed(&emb, pos, capture);
+    }
+
+    /// Runs one full 40-block forward pass from an explicit continuous embedding vector
+    /// `emb [dim]f32` at sequence position `pos` (used by `stepToken` and LaTER `#133`).
+    pub fn stepEmbed(self: *NemoChonkEngine, emb: *const [dim]f32, pos: u32, capture: ?*Capture) Error!StepStats {
         if (pos >= self.cfg.max_ctx) return error.ContextFull;
         try self.ensureKvCapacity(pos + 1);
         self.kv_used_len = @max(self.kv_used_len, pos + 1);
@@ -927,10 +935,8 @@ pub const NemoChonkEngine = struct {
         var promote_queue: [num_moe_blocks * 10]struct { slot: u8, eid: u16 } = undefined;
         var promote_len: usize = 0;
 
-        // 1. CPU mmap embedding lookup -> broadcast to all 3 residual streams on GPU (via pinned async copy on `self.stream`)
-        var emb: [dim]f32 = undefined;
-        self.ckpt.lookupEmbedF32(token_id, &emb);
-        const emb_bytes = std.mem.sliceAsBytes(&emb);
+        // 1. Broadcast embedding to all 3 residual streams on GPU (via pinned async copy on `self.stream`)
+        const emb_bytes = std.mem.sliceAsBytes(emb);
         const st_off: usize = 8192;
         @memcpy(self.host_xfer[st_off..][0 .. dim * 4], emb_bytes);
         @memcpy(self.host_xfer[st_off + dim * 4 ..][0 .. dim * 4], emb_bytes);

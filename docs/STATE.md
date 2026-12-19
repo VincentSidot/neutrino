@@ -67,7 +67,9 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    (OpenAI `/v1/chat/completions` SSE + `image_url`, `[THINK]` `reasoning_content`,
    native Tekken v15 parallel `tool_calls`, `min_p` + `71–88 us` GPU Top-K64 sampling,
    `thinking_budget_tokens` soft `[/THINK]` + SSE top-k entropy + zero-invalidation
-   `allowed_tools`/`tool_mode` `#130`, multi-branch host-RAM `SessionStore` + `1.5 us`
+   `allowed_tools`/`tool_mode` `#130`, opt-in training-free LaTER `latent_steps` (`src/nemochonk/later.zig`,
+   `71 us` GPU Top-K64 + `stepEmbed` + MTP KV sync, `6/6` at `L=8 T=1.0` & `L=16 T=1.6` vs `5/6` base `#133`),
+   multi-branch host-RAM `SessionStore` + `1.5 us`
    `/v1/sessions` zero-cost fork/merge `#129`, L3 NVMe `--kv-disk-dir` cold store
    `16.2 ms` / `2.88 GB/s` restart reload `21.4×` faster than re-prefill `#132`,
    lock-free `/v1/metrics` `"live"` progress `< 1.7 ms` + `POST /v1/cancel`,

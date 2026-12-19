@@ -20,6 +20,7 @@ const dsa_mod = @import("dsa_indexer.zig");
 const expert_cache_mod = @import("expert_cache.zig");
 const session_store_mod = @import("session_store.zig");
 const disk_cache_mod = @import("disk_cache.zig");
+const later_mod = @import("later.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -128,94 +129,10 @@ pub const SampleHook = struct {
     }
 };
 
-/// Mid-generation thinking budget tracker for Tekken v15 `[THINK]` (`34`) / `[/THINK]` (`35`) (`#130`).
-pub const ThinkingBudgetState = struct {
-    budget: ?u32 = null,
-    think_open_id: u32 = 34,
-    think_close_id: u32 = 35,
-    emitted: u32 = 0,
-    in_thinking: bool = false,
-
-    /// Initializes thinking state by inspecting whether the prompt tail ends inside `[THINK]`.
-    pub fn init(budget: ?u32, prompt_ids: []const u32, think_open_id: u32, think_close_id: u32) ThinkingBudgetState {
-        const eff_budget: ?u32 = if (budget) |b| (if (b > 0) b else null) else null;
-        var in_think = false;
-        const scan = @min(prompt_ids.len, 4);
-        var i: usize = prompt_ids.len;
-        const stop_at = prompt_ids.len - scan;
-        while (i > stop_at) {
-            i -= 1;
-            const tid = prompt_ids[i];
-            if (tid == think_close_id) {
-                in_think = false;
-                break;
-            }
-            if (tid == think_open_id) {
-                in_think = true;
-                break;
-            }
-        }
-        return .{
-            .budget = eff_budget,
-            .think_open_id = think_open_id,
-            .think_close_id = think_close_id,
-            .in_thinking = in_think,
-        };
-    }
-
-    /// True when the next emitted token must be forced to `think_close_id` (`[/THINK]`).
-    pub fn shouldForceClose(self: ThinkingBudgetState) bool {
-        const b = self.budget orelse return false;
-        return self.in_thinking and self.emitted >= b;
-    }
-
-    /// Caps MTP draft count `max_k` so speculative verify never overshoots `budget`.
-    pub fn maxDraftTokens(self: ThinkingBudgetState, max_k: usize) usize {
-        const b = self.budget orelse return max_k;
-        if (!self.in_thinking) return max_k;
-        const rem: usize = if (b > self.emitted) @as(usize, b - self.emitted) else 0;
-        if (rem <= 1) return 0;
-        return @min(max_k, rem - 1);
-    }
-
-    /// Advances thinking state after emitting `tid`.
-    pub fn onToken(self: *ThinkingBudgetState, tid: u32) void {
-        if (tid == self.think_open_id) {
-            self.in_thinking = true;
-            return;
-        }
-        if (tid == self.think_close_id) {
-            self.in_thinking = false;
-            return;
-        }
-        if (self.in_thinking) {
-            self.emitted += 1;
-        }
-    }
-};
-
+/// Mid-generation thinking budget tracker for Tekken v15 `[THINK]` / `[/THINK]` (`#130`).
+pub const ThinkingBudgetState = later_mod.ThinkingBudgetState;
 /// Running top-k Shannon entropy accumulator over emitted tokens (`#130`).
-pub const EntropyAccumulator = struct {
-    first: ?f32 = null,
-    sum: f64 = 0.0,
-    max: ?f32 = null,
-    count: u32 = 0,
-
-    /// Records one finite entropy observation (in nats). Non-finite values are ignored.
-    pub fn record(self: *EntropyAccumulator, h: f32) void {
-        if (!std.math.isFinite(h)) return;
-        if (self.first == null) self.first = h;
-        self.sum += @as(f64, h);
-        self.count += 1;
-        if (self.max == null or h > self.max.?) self.max = h;
-    }
-
-    /// Returns the mean entropy across recorded observations, or `null` if none recorded.
-    pub fn mean(self: EntropyAccumulator) ?f32 {
-        if (self.count == 0) return null;
-        return @floatCast(self.sum / @as(f64, @floatFromInt(self.count)));
-    }
-};
+pub const EntropyAccumulator = later_mod.EntropyAccumulator;
 
 /// Parameters for one `ServeAdapter.generate` call.
 pub const GenerateRequest = struct {
@@ -245,6 +162,8 @@ pub const GenerateRequest = struct {
     cache_pinned: bool = false,
     /// Optional lock-free live progress hook for `/v1/metrics` (`#134`).
     progress: ?ProgressHook = null,
+    /// Opt-in training-free LaTER continuous latent reasoning config (`#133`).
+    latent: later_mod.Config = .{},
 };
 
 /// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`).
@@ -271,6 +190,7 @@ pub const GenerateResult = struct {
     first_step_entropy: ?f32 = null,
     mean_entropy: ?f32 = null,
     max_entropy: ?f32 = null,
+    latent_steps_used: u32 = 0,
 };
 
 /// Result of merging explicit sessions via `ServeAdapter.mergeSessions` (`#129`).
@@ -1049,23 +969,54 @@ pub const ServeAdapter = struct {
         );
         var ent_acc: EntropyAccumulator = .{};
 
-        // Determine first generated token (`pred[P - 1]`).
+        // Determine first generated token (`pred[P - 1]`), running optional LaTER latent steps (`#133`).
+        var cur_pos: u32 = @intCast(prompt_ids.len - 1);
         var first_tok: u32 = pstats.next_token;
         var first_entropy: f32 = std.math.nan(f32);
+        var latent_used: u32 = 0;
+        var emitted_pre_think = false;
+        if (req.latent.steps > 0 and req.max_tokens > 0 and !thinking.shouldForceClose()) {
+            const open_think = (first_tok == req.think_open_id);
+            if (open_think) {
+                thinking.onToken(first_tok);
+                if (req.sampler) |hook| hook.onCommitted(first_tok, false);
+                const act_th = try sink.onToken(first_tok);
+                emitted_pre_think = true;
+                if (act_th == .stop or req.max_tokens == 1) {
+                    try self.saveTargetH(0);
+                    return .{
+                        .prompt_tokens = @intCast(prompt_ids.len),
+                        .cached_tokens = @intCast(cached_len),
+                        .completion_tokens = 1,
+                        .hit_length = (act_th != .stop and req.max_tokens == 1),
+                    };
+                }
+            }
+            const lres = if (open_think)
+                try later_mod.stepTokenThenRunLatent(&self.eng, first_tok, req.latent, cur_pos, req.think_close_id, req.eos_id, use_mtp, req.cancel_flag)
+            else
+                try later_mod.runLatentSteps(&self.eng, req.latent, cur_pos, first_tok, req.think_close_id, req.eos_id, use_mtp, req.cancel_flag);
+            cur_pos = lres.final_pos;
+            first_tok = lres.final_next_token;
+            latent_used = lres.steps_used;
+            self.cum_hot += lres.hot_experts;
+            self.cum_cold += lres.cold_experts;
+            if (latent_used > 0) {
+                self.cached_tokens.clearRetainingCapacity();
+                self.live_ephemeral = true;
+            }
+        }
         if (thinking.shouldForceClose()) {
             first_tok = req.think_close_id;
         } else if (req.sampler) |hook| {
-            const need_host = use_stochastic or
-                req.include_entropy or
-                hook.needsHostLogits(thinking.in_thinking) or
-                hook.blocksTop1(first_tok, thinking.in_thinking);
+            const need_host = use_stochastic or req.include_entropy or hook.needsHostLogits(thinking.in_thinking) or hook.blocksTop1(first_tok, thinking.in_thinking);
             if (need_host) {
                 var used_topk = false;
                 if (hook.sampleTopKFn != null and !hook.needsHostLogits(thinking.in_thinking)) {
                     var tk_ids: [max_batch][64]u32 = undefined;
                     var tk_vals: [max_batch][64]f32 = undefined;
                     try self.eng.extractTopKLogits(1, &tk_ids, &tk_vals);
-                    if (hook.sampleTopK(&tk_ids[0], &tk_vals[0], prompt_ids.len - 1, thinking.in_thinking)) |out| {
+                    if (hook.sampleTopK(&tk_ids[0], &tk_vals[0], cur_pos, thinking.in_thinking)) |out| {
                         first_tok = out.token;
                         first_entropy = out.entropy;
                         used_topk = true;
@@ -1075,7 +1026,7 @@ pub const ServeAdapter = struct {
                     const hl = try self.ensureHostLogits();
                     try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits, self.eng.stream);
                     try self.eng.stream.synchronize();
-                    const out = hook.sample(hl[0..vocab_size], prompt_ids.len - 1, thinking.in_thinking);
+                    const out = hook.sample(hl[0..vocab_size], cur_pos, thinking.in_thinking);
                     first_tok = out.token;
                     first_entropy = out.entropy;
                 }
@@ -1089,8 +1040,10 @@ pub const ServeAdapter = struct {
         var res: GenerateResult = .{
             .prompt_tokens = @intCast(prompt_ids.len),
             .cached_tokens = @intCast(cached_len),
+            .completion_tokens = if (emitted_pre_think) 1 else 0,
             .ttft_ms = @as(f64, @floatFromInt(prefill_ns)) / 1e6,
             .prompt_per_second = @as(f64, @floatFromInt(new_prompt_tokens)) * 1e9 / @as(f64, @floatFromInt(prefill_ns)),
+            .latent_steps_used = latent_used,
         };
 
         if (req.max_tokens == 0) {
@@ -1105,7 +1058,7 @@ pub const ServeAdapter = struct {
             return res;
         }
 
-        res.completion_tokens = 1;
+        res.completion_tokens += 1;
         {
             const was_in_thinking = thinking.in_thinking;
             thinking.onToken(first_tok);
@@ -1125,7 +1078,6 @@ pub const ServeAdapter = struct {
         self.eng.cfg.max_promote_per_token = 16;
         self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
         const t_dec0 = std.Io.Clock.awake.now(self.io).nanoseconds;
-        var cur_pos: u32 = @intCast(prompt_ids.len - 1);
 
         if (!use_mtp) {
             var cur_tok = first_tok;
@@ -1427,59 +1379,4 @@ test "firstDiffPos finds exact first diverging token index" {
     const b = [_]u32{ 1, 24, 500, 777, 25 };
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(&a, &b));
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(a[0..3], &a));
-}
-
-test "ThinkingBudgetState enforces soft [/THINK] at exact budget and caps MTP drafts (#130)" {
-    // 1. Prompt ends with [/INST] (4) -> enters thinking when model emits [THINK] (34).
-    var tb = ThinkingBudgetState.init(4, &.{ 1, 3, 100, 4 }, 34, 35);
-    try std.testing.expect(!tb.in_thinking);
-    try std.testing.expect(!tb.shouldForceClose());
-    try std.testing.expectEqual(@as(usize, 3), tb.maxDraftTokens(3));
-
-    tb.onToken(34); // [THINK]
-    try std.testing.expect(tb.in_thinking);
-    try std.testing.expectEqual(@as(u32, 0), tb.emitted);
-    try std.testing.expectEqual(@as(usize, 3), tb.maxDraftTokens(3)); // rem=4 -> max 3 drafts
-
-    tb.onToken(1001);
-    tb.onToken(1002);
-    try std.testing.expectEqual(@as(u32, 2), tb.emitted);
-    try std.testing.expectEqual(@as(usize, 1), tb.maxDraftTokens(3)); // rem=2 -> max 1 draft
-
-    tb.onToken(1003);
-    try std.testing.expectEqual(@as(usize, 0), tb.maxDraftTokens(3)); // rem=1 -> 0 drafts
-    try std.testing.expect(!tb.shouldForceClose());
-
-    tb.onToken(1004);
-    try std.testing.expectEqual(@as(u32, 4), tb.emitted);
-    try std.testing.expect(tb.shouldForceClose()); // exact budget hit -> force [/THINK]!
-
-    // Emitting [/THINK] (35) exits thinking cleanly and restores full MTP drafting.
-    tb.onToken(35);
-    try std.testing.expect(!tb.in_thinking);
-    try std.testing.expect(!tb.shouldForceClose());
-    try std.testing.expectEqual(@as(usize, 3), tb.maxDraftTokens(3));
-
-    // 2. Prompt ending directly with [THINK] starts inside thinking immediately.
-    const tb2 = ThinkingBudgetState.init(2, &.{ 1, 3, 100, 4, 34 }, 34, 35);
-    try std.testing.expect(tb2.in_thinking);
-    try std.testing.expectEqual(@as(usize, 1), tb2.maxDraftTokens(3));
-}
-
-test "EntropyAccumulator tracks first, mean, and max ignoring NaN/Inf (#130)" {
-    var acc: EntropyAccumulator = .{};
-    try std.testing.expect(acc.first == null);
-    try std.testing.expect(acc.mean() == null);
-    try std.testing.expect(acc.max == null);
-
-    acc.record(std.math.nan(f32));
-    acc.record(std.math.inf(f32));
-    try std.testing.expectEqual(@as(u32, 0), acc.count);
-
-    acc.record(1.2);
-    acc.record(0.4);
-    acc.record(2.0);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.2), acc.first.?, 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.2), acc.mean().?, 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 2.0), acc.max.?, 1e-5);
 }

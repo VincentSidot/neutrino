@@ -26,6 +26,7 @@ created: 2026-12-18
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-19 note: Track 1 (LaTER latent_steps): GO — implemented in src/nemochonk/later.zig + engine.stepEmbed + ServeAdapter/NemoChonkBackend (0 kernel/PTX changes, 71 us GPU Top-K64 soft-embed + MTP KV sync + [THINK]-aware handoff). Verified via zig build test-nemochonk-later (21,873 MiB <= 22 GiB, stepEmbed bit-exact vs stepToken, MTP-2 intact ~72-77%): across 6 reasoning cases, L=0=5/6 (1273 tok), L=8 T=1.0=6/6 (1235 tok), L=16 T=1.0=4/6 (sharp greedy drift), L=16 T=1.6=6/6 (1139 tok, -10.5% emitted tokens). Track 2 (multi-slot B=2..4 A/B) remains open.
 
 ## Attachments
 

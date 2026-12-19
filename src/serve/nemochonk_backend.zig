@@ -21,6 +21,7 @@ const vision_http = @import("vision_http.zig");
 const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
+const disk_cache = @import("disk_cache.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const llm_backend = @import("llm_backend.zig");
 
@@ -67,6 +68,10 @@ pub const InitOptions = struct {
     kv_mode: ?nemochonk.KvMode = null,
     /// Enable sovereign periodic `VramArbiter` auto-governance.
     auto_vram: bool = false,
+    /// Optional L3 NVMe KV/GDP cold store directory (`--kv-disk-dir`, `#132`).
+    kv_disk_dir: ?[]const u8 = null,
+    /// Maximum disk footprint in bytes for `kv_disk_dir` (`--kv-disk-max-gib`).
+    kv_disk_max_bytes: u64 = 24 * (1 << 30),
 };
 
 /// Live serving backend wrapping `NemoChonkEngine` (`ServeAdapter`), `TekkenTokenizer`,
@@ -150,6 +155,9 @@ pub const NemoChonkBackend = struct {
             .max_promote_per_token = 280,
         }, opts.mtp_depth, opts.prefill_chunk);
         errdefer adapter.deinit();
+        if (opts.kv_disk_dir) |kd| adapter.attachDiskCache(kd, opts.kv_disk_max_bytes) catch |err| {
+            log.warn("NemoChonk L3 NVMe disk cache disabled ({s}): {t}", .{ kd, err });
+        };
 
         const dir_owned = try gpa.dupe(u8, opts.model_dir);
         errdefer gpa.free(dir_owned);
@@ -783,24 +791,27 @@ pub const NemoChonkBackend = struct {
                         .checkpoint_bytes = st.unique_bytes,
                         .max_checkpoint_bytes = st.max_host_bytes,
                     },
-                    .disk = .{},
+                    .disk = if (self.adapter.disk_cache) |dc| disk_cache.Stats.fromCheckpointStore(dc.stats()) else .{},
                 } };
             },
             .evict_cache_namespace => |ns_hash| blk: {
                 self.engine_mu.lockUncancelable(self.io);
                 defer self.engine_mu.unlock(self.io);
                 const ev = self.adapter.store.evictNamespace(ns_hash);
+                const disk_freed: u64 = if (self.adapter.disk_cache) |dc| dc.evictNamespace(ns_hash) else 0;
                 break :blk .{ .cache_evicted = .{
                     .ram_pages_freed = @intCast((ev.tokens_freed + 63) / 64),
                     .ram_checkpoints_freed = ev.entries_freed,
                     .ram_bytes_freed = ev.bytes_freed,
+                    .disk_bytes_freed = disk_freed,
                 } };
             },
             .pin_cache_namespace => |p| blk: {
                 self.engine_mu.lockUncancelable(self.io);
                 defer self.engine_mu.unlock(self.io);
                 const upd = self.adapter.store.pinNamespace(p.ns_hash, p.pinned);
-                break :blk .{ .cache_pinned = .{ .ram_nodes_updated = upd } };
+                const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;
+                break :blk .{ .cache_pinned = .{ .ram_nodes_updated = upd, .disk_blocks_updated = disk_upd } };
             },
             else => .none,
         };

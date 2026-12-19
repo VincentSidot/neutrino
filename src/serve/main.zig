@@ -236,12 +236,13 @@ pub fn main(init: std.process.Init) Error!void {
 
     // NemoChonk-Nano-95B-A7B mode (`--nemochonk-dir`, `#121` Scope #4): skips Qwen4 GGUF!
     if (cfg.nemochonk_dir) |nc_dir| {
-        log.info("loading NemoChonk-Nano-95B-A7B from {s} (ctx={d}, mtp={d}, vram_ceiling={d} MiB, auto_vram={})...", .{
+        log.info("loading NemoChonk-Nano-95B-A7B from {s} (ctx={d}, mtp={d}, vram_ceiling={d} MiB, auto_vram={}, disk_cache={s})...", .{
             nc_dir,
             cfg.nemochonk_ctx,
             cfg.nemochonk_mtp,
             cfg.vram_ceiling,
             cfg.auto_vram,
+            cfg.kv_disk_dir orelse "off",
         });
         const nc_cold_policy: serve.nemochonk_backend.ColdPolicy = if (std.mem.eql(u8, cfg.nemochonk_cold_policy, "silent"))
             .silent
@@ -270,6 +271,8 @@ pub fn main(init: std.process.Init) Error!void {
             .kv_mode = nc_kv_mode,
             .cpu_threads = cfg.hybrid_cpu_threads,
             .auto_vram = cfg.auto_vram,
+            .kv_disk_dir = cfg.kv_disk_dir,
+            .kv_disk_max_bytes = cfg.kv_disk_max_gib * (1 << 30),
         });
         defer nc.deinit();
 

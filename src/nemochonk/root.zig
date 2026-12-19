@@ -17,6 +17,8 @@ pub const dsa = @import("dsa_indexer.zig");
 pub const prefill = @import("prefill.zig");
 /// Multi-branch host-RAM prefix cache & CoW `/v1/sessions` store (`#129`).
 pub const session_store = @import("session_store.zig");
+/// L3 NVMe KV & GDP checkpoint cold store (`--kv-disk-dir`, `#132`).
+pub const disk_cache = @import("disk_cache.zig");
 /// Server adapter for `neutrino-serve` (prefix KV reuse, streaming MTP, `VramArbiter` hooks).
 pub const serve_adapter = @import("serve_adapter.zig");
 
@@ -41,5 +43,6 @@ test {
     _ = expert_cache;
     _ = dsa;
     _ = session_store;
+    _ = disk_cache;
     _ = serve_adapter;
 }

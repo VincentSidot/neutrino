@@ -52,6 +52,23 @@ pub const Stats = struct {
     bytes_read: u64 = 0,
     bytes_written: u64 = 0,
     pending_writes: u32 = 0,
+
+    /// Converts an external L3 checkpoint store summary (e.g. NemoChonk `DiskCache.Stats`) into `/v1/cache/stats` format.
+    pub fn fromCheckpointStore(s: anytype) Stats {
+        return .{
+            .enabled = s.enabled,
+            .blocks = s.entries,
+            .snaps = s.entries,
+            .used_bytes = s.bytes,
+            .max_bytes = s.max_bytes,
+            .hits = s.hits,
+            .misses = s.misses,
+            .evictions = s.evictions,
+            .bytes_read = s.bytes_read,
+            .bytes_written = s.bytes_written,
+            .pending_writes = 0,
+        };
+    }
 };
 
 /// Longest persisted prefix match returned by `DiskCache.matchLongest`.

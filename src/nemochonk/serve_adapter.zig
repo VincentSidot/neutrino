@@ -19,6 +19,7 @@ const prefill_mod = @import("prefill.zig");
 const dsa_mod = @import("dsa_indexer.zig");
 const expert_cache_mod = @import("expert_cache.zig");
 const session_store_mod = @import("session_store.zig");
+const disk_cache_mod = @import("disk_cache.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -292,6 +293,7 @@ pub const ServeAdapter = struct {
     prefill_chunk: u32,
     max_hot_slabs: u32,
     store: SessionStore,
+    disk_cache: ?*disk_cache_mod.DiskCache = null,
     cached_tokens: std.ArrayList(u32) = .empty,
     last_target_h: [dim]f32 = @splat(0.0),
     has_last_target_h: bool = false,
@@ -346,8 +348,20 @@ pub const ServeAdapter = struct {
         };
     }
 
+    /// Opens and attaches the L3 NVMe KV/GDP checkpoint store (`--kv-disk-dir`, `#132`).
+    pub fn attachDiskCache(self: *ServeAdapter, dir_path: []const u8, max_bytes: u64) disk_cache_mod.Error!void {
+        if (self.disk_cache) |dc| dc.deinit();
+        self.disk_cache = try disk_cache_mod.DiskCache.open(self.gpa, self.io, dir_path, .{
+            .max_bytes = max_bytes,
+            .kv_mode = self.eng.kv_mode,
+            .max_ctx = self.eng.cfg.max_ctx,
+            .has_mtp = self.mtp_depth > 0,
+        });
+    }
+
     /// Releases all GPU buffers, host snapshots, staging buffers, and mmap'd shards.
     pub fn deinit(self: *ServeAdapter) void {
+        if (self.disk_cache) |dc| dc.deinit();
         self.store.deinit();
         if (self.host_logits) |hl| {
             self.gpa.free(hl);
@@ -518,6 +532,9 @@ pub const ServeAdapter = struct {
             self.live_namespace_hash,
             self.live_pinned,
         );
+        if (self.disk_cache) |dc| if (live_len >= disk_cache_mod.default_min_persist_tokens) {
+            _ = dc.save(self.cached_tokens.items, self.cached_vision_hash, self.live_namespace_hash, self.live_pinned, live_gdp, kv_blob) catch |err| log.warn("L3 archive save failed: {t}", .{err});
+        };
 
         // Also preserve `prompt_ckpt` sharing the exact same `kv_blob` (0 extra KV bytes, 0 extra DtoH!)
         // so follow-up turns that stripped reasoning_content still achieve a 100% prompt prefix hit.
@@ -545,6 +562,9 @@ pub const ServeAdapter = struct {
                 self.live_namespace_hash,
                 self.live_pinned,
             );
+            if (self.disk_cache) |dc| if (self.prompt_ckpt_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
+                _ = dc.save(self.prompt_ckpt_tokens.items, self.ckpt_vision_hash, self.live_namespace_hash, self.live_pinned, ckpt_gdp, kv_blob) catch |err| log.warn("L3 ckpt save failed: {t}", .{err});
+            };
         }
     }
 
@@ -634,6 +654,9 @@ pub const ServeAdapter = struct {
         const gdp_blob = try GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h);
         defer gdp_blob.release(self.gpa);
 
+        if (self.disk_cache) |dc| if (prompt_ids.len >= disk_cache_mod.default_min_persist_tokens) {
+            _ = dc.save(prompt_ids, req_vis_hash, 0, true, gdp_blob, kv_blob) catch |err| log.warn("L3 createSession save failed: {t}", .{err});
+        };
         return try self.store.createExplicit(prompt_ids, req_vis_hash, gdp_blob, kv_blob);
     }
 
@@ -840,8 +863,8 @@ pub const ServeAdapter = struct {
             std.mem.eql(u32, prompt_ids[0..ckpt_len], self.prompt_ckpt_tokens.items) and
             (req_vis_hash == 0 or std.mem.findScalar(u32, prompt_ids[ckpt_len..], image_token_id) == null);
 
-        // Search multi-branch `SessionStore` for any longer or divergent matching branch (`#129`).
-        const store_match_id: ?u64 = if (!live_hit) blk: {
+        // Search multi-branch `SessionStore` (L2 RAM) or L3 NVMe `DiskCache` (`#129`, `#132`).
+        var store_match_id: ?u64 = if (!live_hit) blk: {
             if (self.store.findBestPrefix(prompt_ids, req_vis_hash, image_token_id)) |best| {
                 if (!ckpt_hit or best.tokens.len > ckpt_len) {
                     break :blk best.id;
@@ -849,13 +872,21 @@ pub const ServeAdapter = struct {
             }
             break :blk null;
         } else null;
+        var archived_for_disk = false;
+        if (!live_hit and !ckpt_hit and store_match_id == null) {
+            if (self.disk_cache) |dc| if (dc.findBestPrefixIndex(prompt_ids, req_vis_hash, image_token_id) != null) {
+                try self.archiveLiveBranch();
+                archived_for_disk = true;
+                store_match_id = try dc.promoteIntoStore(&self.store, prompt_ids, req_vis_hash, image_token_id);
+            };
+        }
 
         var cached_len: usize = 0;
         var pstats = prefill_mod.PrefillStats{};
 
         if (live_hit or ckpt_hit or store_match_id != null) {
             if (store_match_id) |hit_id| {
-                try self.archiveLiveBranch();
+                if (!archived_for_disk) try self.archiveLiveBranch();
                 // Re-lookup by ID after potential array growth during archiving.
                 const hit_entry = blk: {
                     for (self.store.entries.items) |*e| {
@@ -962,7 +993,10 @@ pub const ServeAdapter = struct {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
         if (prompt_ids.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
 
+        var persist_on_exit = false;
+        defer if (persist_on_exit) if (self.disk_cache) |dc| dc.saveLiveAdapter(self);
         errdefer {
+            persist_on_exit = false;
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = 0;
             self.ckpt_vision_hash = 0;
@@ -1004,6 +1038,7 @@ pub const ServeAdapter = struct {
 
         // Snapshot GDP + target_h at the end of this prompt (30.2 MiB host RAM, 0 MiB VRAM).
         try self.savePromptCheckpoint(prompt_ids, use_mtp);
+        persist_on_exit = !req.cache_ephemeral and self.disk_cache != null;
 
         var thinking = ThinkingBudgetState.init(
             req.thinking_budget_tokens,
@@ -1095,7 +1130,10 @@ pub const ServeAdapter = struct {
             var cur_tok = first_tok;
             while (res.completion_tokens < req.max_tokens and cur_pos + 1 < self.eng.cfg.max_ctx) {
                 if (req.cancel_flag) |flag| {
-                    if (flag.load(.acquire)) break;
+                    if (flag.load(.acquire)) {
+                        persist_on_exit = false;
+                        break;
+                    }
                 }
                 self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
                 cur_pos += 1;
@@ -1159,6 +1197,7 @@ pub const ServeAdapter = struct {
             while (res.completion_tokens < req.max_tokens and cur_pos + 1 < self.eng.cfg.max_ctx) {
                 if (req.cancel_flag) |flag| {
                     if (flag.load(.acquire)) {
+                        persist_on_exit = false;
                         hit_eos_or_stop = true;
                         break;
                     }

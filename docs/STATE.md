@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-18.
+2026-12-19.
 
 ## Where the project is
 
@@ -53,7 +53,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `denoise` in `0.05..1.0`, and single-window multi-seed macro-batching
      `seeds`/`n` in `1..8`), and `GET /v1/capabilities`.
 3. **NemoChonk-Nano-95B-A7B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, Mistral
-   Large 5 / ML5, `src/nemochonk/`, `#116`, `#121`, `#122`, `#124`–`#128`)**: 40-block hybrid
+   Large 5 / ML5, `src/nemochonk/`, `#116`, `#121`, `#122`, `#124`–`#132`, `#134`)**: 40-block hybrid
    architecture (32 GDP `H=3` Householder linear attention + 8 NoPE Sparse MQA
    with DSA Lightning Indexer `topk=2048` + 4 Dense FFN + 28 Shortcut Latent MoE
    with 512 native OCP `MXFP4` experts top-10, 3-stream Wide Residual,
@@ -65,7 +65,12 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    multi-threaded SIMD loader `#127` cutting startup from `7.60 s` to **`1.04 s`
    warm / `1.11 s` @ `1M` SealKV**), served live via `neutrino-serve --nemochonk-dir <dir>`
    (OpenAI `/v1/chat/completions` SSE + `image_url`, `[THINK]` `reasoning_content`,
-   native Tekken v15 `tool_calls`, `min_p`, multi-turn prefix KV + GDP host checkpoint,
+   native Tekken v15 parallel `tool_calls`, `min_p` + `88 us` GPU Top-K64 sampling,
+   `thinking_budget_tokens` soft `[/THINK]` + SSE top-k entropy + zero-invalidation
+   `allowed_tools`/`tool_mode` `#130`, multi-branch host-RAM `SessionStore` + `1.5 us`
+   `/v1/sessions` zero-cost fork/merge `#129`, L3 NVMe `--kv-disk-dir` cold store
+   `16.2 ms` / `2.88 GB/s` restart reload `21.4×` faster than re-prefill `#132`,
+   lock-free `/v1/metrics` `"live"` progress `< 1.7 ms` + `POST /v1/cancel`,
    `VramArbiter` `resizeHotSlabs`, `--nemochonk-cold-policy silent|balanced|max`,
    `--nemochonk-kv-mode auto|f16|q8_0|sealkv_q4_1`):
    - **Decode (`W=1` & Lossless Native MTP, `4k–32k` F16 KV, `19,951–20,278 MiB` VRAM)**:
@@ -74,9 +79,11 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
        - **`.max`**: **`112–123.6 tok/s`** Prose (`96.4 %` hot hit) & **`110.9 tok/s`** Zig Code (`90.7 %` hot hit, `+30.5 %` vs LRU baseline).
        - **`.balanced`** (3–4 quiet CPU cores + PCIe split): **`106.7 tok/s`** Prose / **`94.8 tok/s`** Code at **`1.6–2.6` CPU cores** (~4× lower CPU).
        - **`.silent`** (`0` CPU workers, 100 % PCIe→GPU): **`91.8 tok/s`** Prose / **`66.6 tok/s`** Code at **`0.46–0.68` CPU core** (`cpu_wait = 0.00 ms`).
-   - **Batched Prefill (`src/nemochonk/prefill.zig`, `IMMA.16832` Q8_0 + MXFP4 Tensor Cores + Hybrid 4-slab async PCIe & CPU AVX2)**:
-     **`1,391–1,404 tok/s`** on `2048` tokens (`chunk=2048`, `1.46–1.47 s`, **`7.8×`** vs `W=4`,
+   - **Batched Prefill (`src/nemochonk/prefill.zig`, `prefill_dsa.zig`, `#134`, `IMMA.16832` Q8_0 + MXFP4 + DSA Indexer + Hybrid 4-slab async PCIe & CPU AVX2)**:
+     **`1,391–1,404 tok/s`** F16 on `2048` tokens (`chunk=2048`, `1.46–1.47 s`, **`7.8×`** vs `W=4`,
      **`16.1×`** vs `W=1`, `cpu_wait 8.8–13.6 ms` = **`99.1–99.4 %` overlap**, `20,471 MiB` VRAM);
+     **`1,102–1,123 tok/s`** flat across `2k–40k` sparse DSA `SealKV-Q4_1` (`1,426.7 tok/s` warm live `256k`,
+     **`189 ms`** TTFT on `48`-tok agentic delta @ `40k`, `KL = 4.98e-5`, NIAH PASS);
      `100 %` bit-exact chunk invariance (`chunk=32 == 64 == 96`), `32/32` MTP-2 match vs `W=4`.
    - **DSA Lightning Indexer + `1M` Context All-in-VRAM (`src/nemochonk/dsa_indexer.zig`, auto `SealKV RHT256 + Q4_1 + F32 Sink16` > `64k`)**:
      exact 4-head NoPE `int8` indexer (`score_cos 0.99977–0.99988`, `top2048_recall 99.0–99.7 %`,
@@ -85,15 +92,16 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      - `SealKV-Q4_1` (`160 B/vec` = **`2.81 GiB`** @ `1M`, reclaiming **`+652..696` hot slabs** vs `Q8_0` `4.78 GiB`):
        **`52.4–59.7 tok/s`** (`W=1` steady-state @ `1,048,576` tokens, `85–90 %` hot hit, **`21,886–21,889 MiB` peak VRAM `<= 22 GiB`**),
        **`KL = 0.001263`** (`+F32 Sink16`) / `0.00255` (`pure Q4_1`), **100 % NIAH (`739184` & post-Sink16 `482917`) + `MTP-2` bit-exact past `2048`**.
-   - **Pixtral Vision (`src/vision/pixtral.zig`, `#128`, `0 MiB` VRAM at rest under `VramArbiter`)**:
+   - **Pixtral Vision & Native 1-Pass `VQAScore` (`src/vision/pixtral.zig`, `#128`, `#131`, `0 MiB` VRAM at rest under `VramArbiter`)**:
      double-buffered layer-streamed 30-layer Pixtral ViT + `2×2` `F.unfold` patch merger + `gelu_tanh`
      adapter (`2 × 55.3 MiB` GPU weight slots, `~135 MiB` ephemeral peak VRAM, `0 MiB` VRAM & `0 MiB`
      pinned RAM at rest, `11` NVPTX kernels with `0` register spills, auto-detected from `model_dir`
      in `neutrino-serve`): **`399 ms`** (`336×224`, `384` patches → `96` tokens), **`cos 0.999843`**
      vs PyTorch FP32 (`.q8_tf32`) / `0.9863` (`.q8_imma` via `#124` `ops.imma_gemm`), live OpenAI
-     `/v1/chat/completions` `image_url` + MTP-2 decode verified end-to-end (`<= 21.4 GiB` card VRAM).
-   - **Correctness & SASS**: `58` NVPTX kernels, **`0` register spills** (`137`
-     `LDG.E.128`, `248` `IDP.4A`, `40` `IMMA.16832`); verified against official
+     `/v1/chat/completions` `image_url` + MTP-2 decode + 1-pass `POST /v1/vision/score` `VQAScore`
+     (`red circle 0.9927`, `yellow square 0.9972`, `green triangle 0.0001`) verified end-to-end (`<= 21.4 GiB` card VRAM).
+   - **Correctness & SASS**: `64` NVPTX kernels, **`0` register spills**, `0 B` stack (`137`
+     `LDG.E.128`, `248` `IDP.4A`, `40+` `IMMA.16832`, plus `75.7 us` 2-stage radix GPU Top-K64); verified against official
      PyTorch BF16+MXFP4 reference (`block_0..39 cos 0.99997..0.99957`,
      `final_norm cos 0.99968`, logits **`KL = 0.001077`** F16 / **`0.001263`** SealKV / `0.00282` Q8_0).
 4. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps

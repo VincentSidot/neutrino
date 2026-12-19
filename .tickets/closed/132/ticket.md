@@ -1,7 +1,7 @@
 ---
 id: 132
 title: NemoChonk: L3 NVMe KV & GDP checkpoint cold store (--kv-disk-dir)
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: nemochonk-parity
@@ -25,6 +25,7 @@ created: 2026-12-18
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Merged in 43066cb: isolated L3 NVMe cold store (<kv_disk_dir>/nemochonk/*.nckv, NCKV1 binary + dual Wyhash checksums, atomic tmp+rename, LRU cap, namespace pin/evict, 0.0 ms startup scan). Live RTX 3090 restart E2E PASS: 4,154-tok SealKV+GDP checkpoint (46.6 MiB) reloaded in 16.2 ms (2.88 GB/s), TTFT 313.8 ms (21.4x faster than fresh prefill), 100% bit-exact continuation parity, VRAM 21,627 MiB <= 22 GiB.
 
 ## Attachments
 

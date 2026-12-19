@@ -39,6 +39,12 @@ pub const audio_http = @import("audio_http.zig");
 pub const image_http = @import("image_http.zig");
 /// Native 1-pass `VQAScore` `/v1/vision/score` HTTP handler (`#113`).
 pub const vision_http = @import("vision_http.zig");
+/// Per-request `X-Request-Id` cancellation registry (`#141`).
+pub const cancel_registry = @import("cancel_registry.zig");
+/// Stateless 1-pass calibrated decision judge (`POST /v1/judge`, `#141`).
+pub const judge_http = @import("judge_http.zig");
+/// Sampler-level `response_format` (`json_object` / `json_schema`) logit mask (`#143`).
+pub const json_schema_mask = @import("json_schema_mask.zig");
 /// Iteration-level continuous batching scheduler with chunked prefill and CoW radix pages.
 pub const scheduler = @import("scheduler.zig");
 /// Stateful single-client streaming session parameterized over `ServeSpec` (`#91`).
@@ -82,6 +88,9 @@ test {
     _ = audio_http;
     _ = image_http;
     _ = vision_http;
+    _ = cancel_registry;
+    _ = judge_http;
+    _ = json_schema_mask;
     _ = http_transport;
     _ = scheduler;
     _ = session;

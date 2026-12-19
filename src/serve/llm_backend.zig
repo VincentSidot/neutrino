@@ -75,6 +75,18 @@ pub const Capabilities = struct {
     /// through `StreamSink.onToolCall` (e.g. Tekken v15 `[TOOL_CALLS]`).
     /// When `false`, `chat_http` applies the Qwen XML `<tool_call>` stream parser.
     native_tool_calls: bool = false,
+    /// Real concurrent slot capacity (`1` for NemoChonk / solo, `max_slots` for Qwen4 multi-client, `#141`).
+    max_slots: u32 = 1,
+    /// True when `POST /v1/cancel {"request_id":"..."}` cancels only the targeted request (`#141`).
+    cancel_by_request_id: bool = false,
+    /// True when `POST /v1/judge` stateless 1-pass calibrated decision judge is available (`#141`).
+    judge: bool = false,
+    /// True when training-free LaTER (`latent_steps`) is supported (`#99`, `#133`).
+    latent_steps: bool = false,
+    /// True when sampler-level `response_format: { type: "json_schema" }` is enforced (`#143`).
+    json_schema: bool = false,
+    /// True when `POST /v1/vision/score` supports batched `images: [...]` under one `VramArbiter` lease (`#144`).
+    vqa_score_batch: bool = false,
 };
 
 /// Errors returned while formatting/tokenizing chat or completion prompts.
@@ -314,6 +326,14 @@ pub const LlmBackend = struct {
             clauses: []const []const u8,
             out_scores: []VisionClauseScore,
         ) common.Error!void = null,
+        /// Optional multi-image batch `VQAScore` hook under a single `VramArbiter` lease (`#144`).
+        scoreVisionBatch: ?*const fn (
+            ptr: *anyopaque,
+            ra: Allocator,
+            images: []const vision.RgbImage,
+            clauses: []const []const u8,
+            out_scores: []VisionClauseScore,
+        ) common.Error!void = null,
     };
 
     /// Returns static model metadata and default sampling parameters.
@@ -518,6 +538,23 @@ pub const LlmBackend = struct {
         const f = self.vtable.scoreVision orelse return error.CallbackFailed;
         return f(self.ptr, ra, image, clauses, out_scores);
     }
+
+    /// Evaluates 1-pass `VQAScore` clauses for a batch of `images` under one `VramArbiter` lease (`#144`).
+    pub fn scoreVisionBatch(
+        self: LlmBackend,
+        ra: Allocator,
+        images: []const vision.RgbImage,
+        clauses: []const []const u8,
+        out_scores: []VisionClauseScore,
+    ) common.Error!void {
+        if (self.vtable.scoreVisionBatch) |f| {
+            return f(self.ptr, ra, images, clauses, out_scores);
+        }
+        const f = self.vtable.scoreVision orelse return error.CallbackFailed;
+        for (images, 0..) |*img, idx| {
+            try f(self.ptr, ra, img, clauses, out_scores[idx * clauses.len ..][0..clauses.len]);
+        }
+    }
 };
 
 /// Converts a `TelemetrySnapshot` into a `metrics.ServerSnapshot` for `/v1/metrics`.
@@ -690,12 +727,18 @@ pub const MultiClientAdapter = if (scheduler.is_multi_client) struct {
         return .{
             .vision = has_vis,
             .vqa_score = has_vis,
+            .vqa_score_batch = has_vis,
             .elastic_vram = self.hub.sched.elasticStats() != null,
             .vram_arbiter = true,
             .sessions = true,
             .cache_control = true,
             .concurrent_http = true,
             .native_tool_calls = false,
+            .max_slots = scheduler.ContinuousScheduler.max_slots,
+            .cancel_by_request_id = true,
+            .judge = true,
+            .latent_steps = true,
+            .json_schema = true,
         };
     }
 
@@ -918,6 +961,9 @@ pub const SoloSessionAdapter = if (!scheduler.is_multi_client) struct {
             .cache_control = false,
             .concurrent_http = false,
             .native_tool_calls = false,
+            .max_slots = 1,
+            .cancel_by_request_id = true,
+            .judge = true,
         };
     }
 
@@ -1033,10 +1079,16 @@ const MockBackend = struct {
         return .{
             .vision = has_vis,
             .vqa_score = has_vis,
+            .vqa_score_batch = has_vis,
             .elastic_vram = true,
             .vram_arbiter = true,
             .concurrent_http = true,
             .native_tool_calls = true,
+            .max_slots = 4,
+            .cancel_by_request_id = true,
+            .judge = true,
+            .latent_steps = true,
+            .json_schema = true,
         };
     }
     fn telemetryImpl(ptr: *anyopaque) hub_mod.TelemetrySnapshot {

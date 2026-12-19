@@ -24,6 +24,8 @@ const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const control_http = @import("control_http.zig");
 const chat_http = @import("chat_http.zig");
+const judge_http = @import("judge_http.zig");
+const cancel_registry = @import("cancel_registry.zig");
 const llm_backend = @import("llm_backend.zig");
 
 const Allocator = std.mem.Allocator;
@@ -96,6 +98,7 @@ const ServerRuntime = struct {
     req_seq: std.atomic.Value(u64) = .init(0),
     active_connections: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
+    cancel_reg: cancel_registry.CancelRegistry = .{},
     concurrent: bool,
 };
 
@@ -181,7 +184,7 @@ fn acceptLoop(rt: *ServerRuntime) void {
         if (!rt.concurrent) {
             defer stream.close(rt.io);
             transport.setSocketReadTimeout(stream, @min(rt.config.read_timeout_sec, 10));
-            handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, false);
+            handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, false);
             continue;
         }
         const cur = rt.active_connections.fetchAdd(1, .acq_rel);
@@ -204,7 +207,7 @@ fn handleWorkerConnection(rt: *ServerRuntime, stream: std.Io.net.Stream) void {
     defer _ = rt.active_connections.fetchSub(1, .acq_rel);
     defer stream.close(rt.io);
     transport.setSocketReadTimeout(stream, rt.config.read_timeout_sec);
-    handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, true);
+    handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, true);
 }
 
 fn handleConnection(
@@ -215,6 +218,7 @@ fn handleConnection(
     config: Config,
     stream: std.Io.net.Stream,
     req_seq: *std.atomic.Value(u64),
+    cancel_reg: *cancel_registry.CancelRegistry,
     allow_keep_alive: bool,
 ) void {
     var read_buf: [16384]u8 = undefined;
@@ -249,7 +253,7 @@ fn handleConnection(
         const query = if (q_idx) |q| full_target[q + 1 ..] else "";
 
         const req_id = req_seq.fetchAdd(1, .monotonic) + 1;
-        dispatchRequest(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id) catch |err| {
+        dispatchRequestWithCancel(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id, cancel_reg) catch |err| {
             log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
@@ -270,6 +274,24 @@ pub fn dispatchRequest(
     query: []const u8,
     stream_fd: std.posix.fd_t,
     req_id: u64,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    return dispatchRequestWithCancel(gpa, io, backend, mstore, config, req, method, path, query, stream_fd, req_id, null);
+}
+
+/// Dispatches one validated HTTP request with optional per-request cancellation tracking (`#141`).
+pub fn dispatchRequestWithCancel(
+    gpa: Allocator,
+    io: std.Io,
+    backend: LlmBackend,
+    mstore: *metrics.MetricsStore,
+    config: Config,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+    query: []const u8,
+    stream_fd: std.posix.fd_t,
+    req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     const host_hdr = transport.findRequestHeader(req, "host");
     if (!transport.isAllowedHost(host_hdr, config.host, config.port)) {
@@ -305,10 +327,11 @@ pub fn dispatchRequest(
 
     if (method == .POST and std.mem.startsWith(u8, path, "/v1/")) {
         const is_fork = std.mem.startsWith(u8, path, "/v1/sessions/") and std.mem.endsWith(u8, path, "/fork");
+        const is_cancel = std.mem.eql(u8, path, "/v1/cancel");
         const is_audio_upload = std.mem.eql(u8, path, "/v1/audio/transcriptions") or
             std.mem.eql(u8, path, "/v1/audio/speech/stream") or
             std.mem.eql(u8, path, "/v1/audio/decide");
-        if (!is_fork and !is_audio_upload and !transport.isJsonContentType(req.head.content_type)) {
+        if (!is_fork and !is_cancel and !is_audio_upload and !transport.isJsonContentType(req.head.content_type)) {
             if (control) {
                 try transport.respondControlError(req, .unsupported_media_type, "Content-Type must be application/json");
             } else {
@@ -351,19 +374,39 @@ pub fn dispatchRequest(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/cancel")) {
-        const cancelled = backend.cancelActive();
-        const body = if (cancelled) "{\"cancelled\":true}\n" else "{\"cancelled\":false}\n";
-        try req.respond(body, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        const body_opt = transport.readBodyLimited(gpa, req, 4096) catch null;
+        defer if (body_opt) |b| gpa.free(b);
+        const body_bytes = body_opt orelse "";
+        if (cancel_registry.parseCancelRequestId(gpa, body_bytes)) |target_id| {
+            defer gpa.free(target_id);
+            const matched = if (cancel_reg) |reg| reg.cancelById(io, target_id) else false;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            try out.print(gpa, "{{\"cancelled\":{},\"request_id\":", .{matched});
+            try openai.appendJsonString(gpa, &out, target_id);
+            try out.appendSlice(gpa, "}\n");
+            try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        } else {
+            const reg_cancelled = if (cancel_reg) |reg| reg.cancelAll(io) else false;
+            const cancelled = reg_cancelled or backend.cancelActive();
+            const body = if (cancelled) "{\"cancelled\":true}\n" else "{\"cancelled\":false}\n";
+            try req.respond(body, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        }
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/judge")) {
+        try judge_http.handleJudge(gpa, io, backend, req);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id);
+        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id, cancel_reg);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try chat_http.handleCompletions(gpa, io, backend, mstore, req, req_id);
+        try chat_http.handleCompletions(gpa, io, backend, mstore, req, req_id, cancel_reg);
         return;
     }
 

@@ -14,8 +14,9 @@ const vision = @import("vision");
 const nemochonk = @import("nemochonk");
 const common = @import("common.zig");
 const sampler_mod = @import("sampler.zig");
-const tool_call = @import("tool_call.zig");
 const tool_mask_mod = @import("tool_mask.zig");
+const json_schema_mask = @import("json_schema_mask.zig");
+const drivers = @import("nemochonk_drivers.zig");
 const scheduler = @import("scheduler.zig");
 const vision_http = @import("vision_http.zig");
 const metrics = @import("metrics.zig");
@@ -28,6 +29,10 @@ const llm_backend = @import("llm_backend.zig");
 const Allocator = std.mem.Allocator;
 const TekkenTokenizer = tokenizer.tekken.TekkenTokenizer;
 const ServeAdapter = nemochonk.serve_adapter.ServeAdapter;
+const SamplerAdapter = drivers.SamplerAdapter;
+const LiveMetricsBridge = drivers.LiveMetricsBridge;
+const ChatTokenDriver = drivers.ChatTokenDriver;
+const CompletionTokenDriver = drivers.CompletionTokenDriver;
 const VramBreakdown = nemochonk.serve_adapter.VramBreakdown;
 
 /// Default OpenAI model ID advertised by `/v1/models` and chat responses.
@@ -122,6 +127,7 @@ pub const NemoChonkBackend = struct {
         .runControl = runControlImpl,
         .cancelActive = cancelActiveImpl,
         .scoreVision = scoreVisionImpl,
+        .scoreVisionBatch = scoreVisionBatchImpl,
     };
 
     /// Initializes CUDA context, loads Tekken v15 tokenizer & NemoChonk engine,
@@ -414,12 +420,18 @@ pub const NemoChonkBackend = struct {
         return .{
             .vision = self.has_vision,
             .vqa_score = self.has_vision,
+            .vqa_score_batch = self.has_vision,
             .elastic_vram = true,
             .vram_arbiter = true,
             .sessions = true,
             .cache_control = true,
             .concurrent_http = true,
             .native_tool_calls = true,
+            .max_slots = 1,
+            .cancel_by_request_id = true,
+            .judge = true,
+            .latent_steps = true,
+            .json_schema = true,
         };
     }
 
@@ -505,12 +517,14 @@ pub const NemoChonkBackend = struct {
             },
             req.opts.reasoning_effort != .off,
         );
-        const need_hook = !sampling_params.isGreedy() or req.opts.include_entropy or mask.isEnabled();
+        const jmask = json_schema_mask.JsonSchemaMask.init(req.opts.json_schema, self.tok.eos_id, self.tok.think_open_id);
+        const need_hook = !sampling_params.isGreedy() or req.opts.include_entropy or mask.isEnabled() or jmask.isEnabled();
         var samp_holder: SamplerAdapter = .{
             .sampler = sampler_mod.Sampler.init(sampling_params.seed),
             .params = sampling_params,
             .tok = &self.tok,
             .tool_mask = mask,
+            .json_mask = jmask,
             .compute_entropy = req.opts.include_entropy or !sampling_params.isGreedy(),
         };
         var live_bridge: LiveMetricsBridge = if (req.live_metrics) |ms| .{ .ms = ms, .io = self.io } else .{ .ms = null, .io = self.io };
@@ -529,6 +543,8 @@ pub const NemoChonkBackend = struct {
             .cache_pinned = req.opts.cache_policy == .pin,
             .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
             .latent = .{ .steps = req.opts.latent_steps, .top_k = req.opts.latent_top_k, .temp = req.opts.latent_temp, .min_entropy = req.opts.latent_min_entropy, .stop_prob = req.opts.latent_stop_prob },
+            .probe_logit_ids3 = req.opts.probe_logit_ids3,
+            .cancel_flag = req.opts.cancel_flag,
         };
 
         switch (req.kind) {
@@ -818,10 +834,6 @@ pub const NemoChonkBackend = struct {
         };
     }
 
-    /// Native 1-pass Pixtral `VQAScore` (`POST /v1/vision/score`, `#131`):
-    /// encodes `image` once under an ephemeral `.vision` lease (`0 MiB` at rest),
-    /// prefills the shared image prefix once, then evaluates each clause suffix
-    /// with a single forward pass + direct 8-byte `"Yes"`/`"No"` logit softmax.
     fn scoreVisionImpl(
         ptr: *anyopaque,
         ra: Allocator,
@@ -829,15 +841,27 @@ pub const NemoChonkBackend = struct {
         clauses: []const []const u8,
         out_scores: []llm_backend.VisionClauseScore,
     ) common.Error!void {
+        const one = [_]vision.RgbImage{image.*};
+        return scoreVisionBatchImpl(ptr, ra, &one, clauses, out_scores);
+    }
+
+    /// Multi-image 1-pass Pixtral `VQAScore` (`#131`, `#144`): acquires ONE `.vision`
+    /// `VramArbiter` lease and encodes all `images` in one `encodeBatch` pass.
+    fn scoreVisionBatchImpl(
+        ptr: *anyopaque,
+        ra: Allocator,
+        images: []const vision.RgbImage,
+        clauses: []const []const u8,
+        out_scores: []llm_backend.VisionClauseScore,
+    ) common.Error!void {
         const self = cast(ptr);
         if (!self.has_vision) return error.CallbackFailed;
-        if (clauses.len == 0 or out_scores.len < clauses.len) return error.EmptyPrompt;
+        if (images.len == 0 or clauses.len == 0 or out_scores.len < images.len * clauses.len) return error.EmptyPrompt;
 
         const yes_id = resolveTekkenAnswerTokenId(&self.tok, ra, "Yes", " Yes") orelse return error.CallbackFailed;
         const no_id = resolveTekkenAnswerTokenId(&self.tok, ra, "No", " No") orelse return error.CallbackFailed;
 
-        const img_arr = [_]vision.RgbImage{image.*};
-        const est_bytes = vision.PixtralEncoder.estimateVramBytes(&img_arr, .q8_tf32);
+        const est_bytes = vision.PixtralEncoder.estimateVramBytes(images, .q8_tf32);
         const lease = self.arbiter.acquire(.vision, est_bytes, self.nowMs());
         if (!lease.granted) return error.OutOfMemory;
         defer self.arbiter.release(lease, false, self.nowMs());
@@ -855,7 +879,7 @@ pub const NemoChonkBackend = struct {
         self.context.setCurrent() catch return error.CallbackFailed;
 
         const pe = self.ensurePixtralEncoderLocked() catch |err| return mapAdapterError(err);
-        const encoded = pe.encodeBatch(self.gpa, &img_arr, self.adapter.eng.stream, null) catch |err| switch (err) {
+        const encoded = pe.encodeBatch(self.gpa, images, self.adapter.eng.stream, null) catch |err| switch (err) {
             error.OutOfMemory, error.VramLimitExceeded => return error.OutOfMemory,
             else => return error.CallbackFailed,
         };
@@ -864,23 +888,6 @@ pub const NemoChonkBackend = struct {
             self.gpa.free(encoded);
         }
 
-        const enc0 = encoded[0];
-        const nt = enc0.nTokens();
-        const flat_embeds = try ra.alloc([nemochonk.engine.dim]f32, nt);
-        const src_rows: []const [nemochonk.engine.dim]f32 = @alignCast(std.mem.bytesAsSlice([nemochonk.engine.dim]f32, std.mem.sliceAsBytes(enc0.embd)));
-        @memcpy(flat_embeds, src_rows[0..nt]);
-
-        // Build shared image prefix: `<s>[MODEL_SETTINGS]{"reasoning_effort":null}[/MODEL_SETTINGS][INST]<grid>`.
-        var base_prefix: std.ArrayList(u32) = .empty;
-        defer base_prefix.deinit(ra);
-        try base_prefix.append(ra, self.tok.bos_id);
-        try base_prefix.append(ra, self.tok.settings_open_id);
-        try self.tok.encodeInto(ra, "{\"reasoning_effort\":null}", &base_prefix);
-        try base_prefix.append(ra, self.tok.settings_close_id);
-        try base_prefix.append(ra, self.tok.inst_open_id);
-        try self.tok.appendImageGrid(ra, .{ .nx = enc0.nx, .ny = enc0.ny }, &base_prefix);
-
-        // Build compact per-clause suffixes: `<clause prompt>[/INST]`.
         const suffixes = try ra.alloc([]const u32, clauses.len);
         for (clauses, 0..) |clause, i| {
             const prompt_txt = try vision_http.formatClausePrompt(ra, clause);
@@ -892,22 +899,27 @@ pub const NemoChonkBackend = struct {
         }
 
         const raw_logits = try ra.alloc([2]f32, clauses.len);
-        self.adapter.scoreVisionClauses(
-            base_prefix.items,
-            flat_embeds,
-            self.tok.image_token_id,
-            suffixes,
-            yes_id,
-            no_id,
-            raw_logits,
-        ) catch |err| return mapAdapterError(err);
+        var base_prefix: std.ArrayList(u32) = .empty;
+        defer base_prefix.deinit(ra);
+        for (encoded, 0..) |enc, img_i| {
+            const nt = enc.nTokens();
+            const flat_embeds = try ra.alloc([nemochonk.engine.dim]f32, nt);
+            const src_rows: []const [nemochonk.engine.dim]f32 = @alignCast(std.mem.bytesAsSlice([nemochonk.engine.dim]f32, std.mem.sliceAsBytes(enc.embd)));
+            @memcpy(flat_embeds, src_rows[0..nt]);
 
-        for (raw_logits, 0..) |pair, i| {
-            out_scores[i] = .{
-                .logit_yes = pair[0],
-                .logit_no = pair[1],
-                .p_yes = vision_http.calibrateYesProbability(pair[0], pair[1]),
-            };
+            base_prefix.clearRetainingCapacity();
+            try base_prefix.append(ra, self.tok.bos_id);
+            try base_prefix.append(ra, self.tok.settings_open_id);
+            try self.tok.encodeInto(ra, "{\"reasoning_effort\":null}", &base_prefix);
+            try base_prefix.append(ra, self.tok.settings_close_id);
+            try base_prefix.append(ra, self.tok.inst_open_id);
+            try self.tok.appendImageGrid(ra, .{ .nx = enc.nx, .ny = enc.ny }, &base_prefix);
+
+            self.adapter.scoreVisionClauses(base_prefix.items, flat_embeds, self.tok.image_token_id, suffixes, yes_id, no_id, raw_logits) catch |err| return mapAdapterError(err);
+            const dst = out_scores[img_i * clauses.len ..][0..clauses.len];
+            for (raw_logits, 0..) |pair, i| {
+                dst[i] = .{ .logit_yes = pair[0], .logit_no = pair[1], .p_yes = vision_http.calibrateYesProbability(pair[0], pair[1]) };
+            }
         }
     }
 
@@ -1014,6 +1026,7 @@ pub const NemoChonkBackend = struct {
             self.arbiter.release(lease, false, self.nowMs());
         };
 
+        if (gen_req_in.cancel_flag) |cf| if (cf.load(.acquire)) return .{ .prompt_tokens = @intCast(prompt_ids.len) };
         _ = self.queued_requests.fetchAdd(1, .acq_rel);
         self.engine_mu.lockUncancelable(self.io);
         _ = self.queued_requests.fetchSub(1, .acq_rel);
@@ -1023,12 +1036,11 @@ pub const NemoChonkBackend = struct {
             _ = self.active_requests.fetchSub(1, .acq_rel);
             self.engine_mu.unlock(self.io);
         }
-
+        if (gen_req_in.cancel_flag) |cf| if (cf.load(.acquire)) return .{ .prompt_tokens = @intCast(prompt_ids.len) };
         try self.context.setCurrent();
-
         self.cancel_requested.store(false, .release);
         var gen_req = gen_req_in;
-        gen_req.cancel_flag = &self.cancel_requested;
+        if (gen_req.cancel_flag == null) gen_req.cancel_flag = &self.cancel_requested;
         var eff_prompt: []const u32 = prompt_ids;
         var expanded_owned: ?[]u32 = null;
         defer if (expanded_owned) |buf| self.gpa.free(buf);
@@ -1160,6 +1172,7 @@ fn toCommonStats(r: nemochonk.serve_adapter.GenerateResult, thinking_tokens: u32
         .first_step_entropy = r.first_step_entropy,
         .mean_entropy = r.mean_entropy,
         .latent_steps_used = r.latent_steps_used,
+        .probe_logits3 = r.probe_logits3,
     };
 }
 
@@ -1205,190 +1218,6 @@ pub fn buildTekkenMessages(
     }
     return out;
 }
-
-const SamplerAdapter = struct {
-    sampler: sampler_mod.Sampler,
-    params: sampler_mod.Params,
-    tok: *const TekkenTokenizer,
-    tool_mask: tool_mask_mod.TekkenToolMask = .{},
-    compute_entropy: bool = false,
-
-    fn asHook(self: *SamplerAdapter) nemochonk.serve_adapter.SampleHook {
-        return .{
-            .ctx = self,
-            .sampleFn = sampleFn,
-            .sampleTopKFn = sampleTopKFn,
-            .needsHostLogitsFn = needsHostLogitsFn,
-            .blocksTop1Fn = blocksTop1Fn,
-            .triggersBoundaryFn = triggersBoundaryFn,
-            .onCommittedFn = onCommittedFn,
-        };
-    }
-
-    fn castSelf(ctx: *anyopaque) *SamplerAdapter {
-        return @ptrCast(@alignCast(ctx));
-    }
-
-    fn sampleTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?nemochonk.serve_adapter.SampleOutcome {
-        const self = castSelf(ctx);
-        if (self.tool_mask.isEnabled() and !in_thinking) return null;
-        var ent: f32 = std.math.nan(f32);
-        const tok = self.sampler.sampleFromTopK(ids, vals, self.params, pos, if (self.compute_entropy) &ent else null) orelse return null;
-        return .{ .token = tok, .entropy = ent };
-    }
-
-    fn sampleFn(ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) nemochonk.serve_adapter.SampleOutcome {
-        const self = castSelf(ctx);
-        if (self.tool_mask.isEnabled() and !in_thinking) {
-            self.tool_mask.applyMask(logits, self.tok.id_to_bytes, self.tok.is_special, in_thinking);
-        }
-        if (self.compute_entropy) {
-            const res = self.sampler.sampleAtWithEntropy(logits, self.params, pos);
-            return .{ .token = res.token, .entropy = res.entropy };
-        }
-        return .{ .token = self.sampler.sampleAt(logits, self.params, pos) };
-    }
-
-    fn needsHostLogitsFn(ctx: *anyopaque, in_thinking: bool) bool {
-        return castSelf(ctx).tool_mask.needsHostLogits(in_thinking);
-    }
-
-    fn blocksTop1Fn(ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool {
-        return castSelf(ctx).tool_mask.blocksTop1(top1_tok, in_thinking);
-    }
-
-    fn triggersBoundaryFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool {
-        return castSelf(ctx).tool_mask.triggersBoundary(tok_id, in_thinking);
-    }
-
-    fn onCommittedFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) void {
-        const self = castSelf(ctx);
-        self.tool_mask.onToken(tok_id, self.tok.piece(tok_id), in_thinking);
-    }
-};
-
-const LiveMetricsBridge = struct {
-    ms: ?*metrics.MetricsStore,
-    io: std.Io,
-
-    fn asHook(self: *LiveMetricsBridge) nemochonk.serve_adapter.ProgressHook {
-        return .{ .ctx = self, .onPrefillStartFn = onPrefillStart, .onPrefillChunkFn = onPrefillChunk, .onDecodeStartFn = onDecodeStart, .onDecodeTokenFn = onDecodeToken };
-    }
-    fn onPrefillStart(ctx: *anyopaque, total_new: u32, cached: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.beginPrefill(total_new, cached, metrics.nowMs(s.io));
-    }
-    fn onPrefillChunk(ctx: *anyopaque, done: u32, _: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.updatePrefill(done, metrics.nowMs(s.io));
-    }
-    fn onDecodeStart(ctx: *anyopaque) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.beginDecode(metrics.nowMs(s.io));
-    }
-    fn onDecodeToken(ctx: *anyopaque, gen: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.updateDecode(gen, metrics.nowMs(s.io));
-    }
-};
-
-/// Streams Tekken v15 `[THINK]`, content (stop-matched), and `[TOOL_CALLS]` directly
-/// into a unified `llm_backend.StreamSink` (serving both SSE and non-streaming JSON).
-const ChatTokenDriver = struct {
-    gpa: Allocator,
-    tok: *const TekkenTokenizer,
-    sink: ?llm_backend.StreamSink,
-    parser: tokenizer.tekken.StreamParser,
-    stop_matcher: common.StopMatcher,
-
-    fn deinit(self: *ChatTokenDriver) void {
-        self.stop_matcher.deinit(self.gpa);
-        self.parser.deinit();
-    }
-
-    fn asTokenSink(self: *ChatTokenDriver) nemochonk.serve_adapter.TokenSink {
-        return .{ .ctx = self, .onTokenFn = onToken };
-    }
-
-    fn onReasoning(self: *ChatTokenDriver, text: []const u8) anyerror!void {
-        if (self.sink) |s| try s.emitDelta(.reasoning, text);
-    }
-
-    fn onContent(self: *ChatTokenDriver, text: []const u8) anyerror!void {
-        const delta_sink: ?common.DeltaSink = if (self.sink) |s| s.asDeltaSink() else null;
-        _ = try self.stop_matcher.push(self.gpa, .content, text, delta_sink);
-    }
-
-    fn onToolCall(self: *ChatTokenDriver, idx: u32, call: *const tokenizer.tekken.ParsedToolCall) anyerror!void {
-        const s = self.sink orelse return;
-        const tc: tool_call.ToolCall = .{
-            .id = call.id,
-            .name = call.name,
-            .arguments = call.arguments,
-        };
-        try s.emitToolCall(idx, &tc);
-    }
-
-    fn onToken(ctx: *anyopaque, tid: u32) nemochonk.serve_adapter.Error!nemochonk.serve_adapter.TokenAction {
-        const self: *ChatTokenDriver = @ptrCast(@alignCast(ctx));
-        self.parser.feedToken(self.tok, tid, self, onReasoning, onContent, onToolCall) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.CallbackFailed,
-        };
-        return if (self.stop_matcher.matched) .stop else .cont;
-    }
-
-    fn finish(self: *ChatTokenDriver) anyerror!void {
-        try self.parser.finish(self, onReasoning, onContent, onToolCall);
-        const delta_sink: ?common.DeltaSink = if (self.sink) |s| s.asDeltaSink() else null;
-        try self.stop_matcher.flush(delta_sink);
-    }
-};
-
-/// Streams raw Tekken UTF-8 pieces (skipping special tokens, stop-matched) into
-/// a unified `llm_backend.StreamSink` for `/v1/completions`.
-const CompletionTokenDriver = struct {
-    gpa: Allocator,
-    tok: *const TekkenTokenizer,
-    sink: ?llm_backend.StreamSink,
-    utf8_dec: tokenizer.tekken.Utf8StreamDecoder = .{},
-    utf8_buf: std.ArrayList(u8) = .empty,
-    stop_matcher: common.StopMatcher,
-
-    fn deinit(self: *CompletionTokenDriver) void {
-        self.stop_matcher.deinit(self.gpa);
-        self.utf8_buf.deinit(self.gpa);
-    }
-
-    fn asTokenSink(self: *CompletionTokenDriver) nemochonk.serve_adapter.TokenSink {
-        return .{ .ctx = self, .onTokenFn = onToken };
-    }
-
-    fn onToken(ctx: *anyopaque, tid: u32) nemochonk.serve_adapter.Error!nemochonk.serve_adapter.TokenAction {
-        const self: *CompletionTokenDriver = @ptrCast(@alignCast(ctx));
-        if (tid >= self.tok.vocab_size or self.tok.is_special[tid]) return .cont;
-        self.utf8_buf.clearRetainingCapacity();
-        try self.utf8_dec.push(self.gpa, self.tok.piece(tid), &self.utf8_buf);
-        if (self.utf8_buf.items.len > 0) {
-            const delta_sink: ?common.DeltaSink = if (self.sink) |s| s.asDeltaSink() else null;
-            _ = self.stop_matcher.push(self.gpa, .content, self.utf8_buf.items, delta_sink) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.CallbackFailed,
-            };
-        }
-        return if (self.stop_matcher.matched) .stop else .cont;
-    }
-
-    fn finish(self: *CompletionTokenDriver) anyerror!void {
-        const delta_sink: ?common.DeltaSink = if (self.sink) |s| s.asDeltaSink() else null;
-        self.utf8_buf.clearRetainingCapacity();
-        try self.utf8_dec.flush(self.gpa, &self.utf8_buf);
-        if (self.utf8_buf.items.len > 0) {
-            _ = try self.stop_matcher.push(self.gpa, .content, self.utf8_buf.items, delta_sink);
-        }
-        try self.stop_matcher.flush(delta_sink);
-    }
-};
 
 test "buildTekkenMessages converts OpenAI tool_calls and tool results" {
     const gpa = std.testing.allocator;

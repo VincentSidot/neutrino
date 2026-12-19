@@ -397,6 +397,7 @@ pub fn stepSoloMtpAsd(self: anytype, req_idx: usize) types.Error!u32 {
         !self.solo_mtp_have_h or
         !req.opts.sampling.isGreedy() or
         req.tool_mask.isEnabled() or
+        req.json_mask.isEnabled() or
         req.thinking.remaining(self.tok.think_end_id) != null)
     {
         return solo_mtp.stepSoloMtp(self, req_idx);

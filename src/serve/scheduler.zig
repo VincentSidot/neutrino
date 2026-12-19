@@ -22,6 +22,7 @@ const spec_mod = @import("spec.zig");
 const sampler = @import("sampler.zig");
 const asd = @import("asd.zig");
 const tool_mask = @import("tool_mask.zig");
+const json_schema_mask = @import("json_schema_mask.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
@@ -348,19 +349,9 @@ pub fn Scheduler(comptime Spec: type) type {
                 .prompt_len = prompt_tokens.len,
                 .samp = sampler.Sampler.init(seed),
                 .stop_matcher = session.StopMatcher.init(opts.stop_sequences),
-                .tool_mask = tool_mask.ToolMask.init(
-                    opts.tool_mode,
-                    opts.allowed_tools,
-                    self.tok.tool_call_start_id,
-                    self.tok.tool_call_end_id,
-                ),
-                .thinking = common.ThinkingBudget.init(
-                    opts.reasoning_effort,
-                    opts.thinking_budget_tokens,
-                    prompt_tokens,
-                    self.tok.think_start_id,
-                    self.tok.think_end_id,
-                ),
+                .tool_mask = tool_mask.ToolMask.init(opts.tool_mode, opts.allowed_tools, self.tok.tool_call_start_id, self.tok.tool_call_end_id),
+                .json_mask = json_schema_mask.JsonSchemaMask.init(opts.json_schema, self.tok.eos_id, self.tok.think_start_id),
+                .thinking = common.ThinkingBudget.init(opts.reasoning_effort, opts.thinking_budget_tokens, prompt_tokens, self.tok.think_start_id, self.tok.think_end_id),
                 .latent_remaining = opts.latent_steps,
                 .t_submit = now,
                 .stats = stats,
@@ -645,7 +636,9 @@ pub fn Scheduler(comptime Spec: type) type {
         /// 3. Runs **1 decode step** across up to `max_rows` active `.decoding` clients.
         pub fn step(self: *Self) Error!StepSummary {
             var summary: StepSummary = .{};
-
+            for (self.requests.items) |*r| {
+                if (r.status != .finished and r.status != .cancelled) if (r.opts.cancel_flag) |cf| if (cf.load(.acquire)) self.cancel(r.id);
+            }
             try self.admitPending();
 
             if (self.pickPrefillIndex()) |pref_idx| {
@@ -672,8 +665,10 @@ pub fn Scheduler(comptime Spec: type) type {
                         break :blk rem_gen >= 2 and
                             (req.pos + 2 < max_ctx) and
                             !req.tool_mask.needsHostLogits(req.thinking.in_thinking) and
+                            !req.json_mask.needsHostLogits(req.thinking.in_thinking) and
                             !req.thinking.shouldForceClose(self.tok.think_end_id) and
                             (req.opts.probe_logit_ids == null or req.stats.probe_logits != null) and
+                            (req.opts.probe_logit_ids3 == null or req.stats.probe_logits3 != null) and
                             (!req.opts.include_entropy or req.stats.first_step_entropy != null or !req.opts.sampling.isGreedy()) and
                             (!req.opts.include_hidden_state or req.stats.hidden_state != null) and
                             req.latent_remaining == 0 and
@@ -1119,7 +1114,9 @@ pub fn Scheduler(comptime Spec: type) type {
                 const force_think_end = req.thinking.shouldForceClose(self.tok.think_end_id);
                 if (req.latent_remaining > 0 or (!force_think_end and (!req.opts.sampling.isGreedy() or
                     req.tool_mask.needsHostLogits(req.thinking.in_thinking) or
+                    req.json_mask.needsHostLogits(req.thinking.in_thinking) or
                     (req.opts.probe_logit_ids != null and req.stats.probe_logits == null) or
+                    (req.opts.probe_logit_ids3 != null and req.stats.probe_logits3 == null) or
                     (req.opts.include_entropy and req.stats.first_step_entropy == null))))
                 {
                     need_host_logits = true;
@@ -1251,15 +1248,23 @@ pub fn Scheduler(comptime Spec: type) type {
                         next_toks[bi] = self.tok.think_end_id.?;
                         continue;
                     }
-                    if (req.opts.probe_logit_ids) |pids| {
-                        if (req.stats.probe_logits == null) {
-                            const l0 = if (pids[0] < vocab_size_c) row_logits[pids[0]] else -std.math.inf(f32);
-                            const l1 = if (pids[1] < vocab_size_c) row_logits[pids[1]] else -std.math.inf(f32);
-                            req.stats.probe_logits = .{ l0, l1 };
-                        }
-                    }
-                    if (req.tool_mask.isEnabled()) {
-                        req.tool_mask.applyMask(row_logits, self.tok.vocab, req.thinking.in_thinking);
+                    if (req.opts.probe_logit_ids) |pids| if (req.stats.probe_logits == null) {
+                        req.stats.probe_logits = .{
+                            if (pids[0] < vocab_size_c) row_logits[pids[0]] else -std.math.inf(f32),
+                            if (pids[1] < vocab_size_c) row_logits[pids[1]] else -std.math.inf(f32),
+                        };
+                    };
+                    if (req.opts.probe_logit_ids3) |p3| if (req.stats.probe_logits3 == null) {
+                        req.stats.probe_logits3 = .{
+                            if (p3[0] < vocab_size_c) row_logits[p3[0]] else -std.math.inf(f32),
+                            if (p3[1] < vocab_size_c) row_logits[p3[1]] else -std.math.inf(f32),
+                            if (p3[2] < vocab_size_c) row_logits[p3[2]] else -std.math.inf(f32),
+                        };
+                    };
+                    if (req.tool_mask.isEnabled()) req.tool_mask.applyMask(row_logits, self.tok.vocab, req.thinking.in_thinking);
+                    if (req.json_mask.isEnabled()) {
+                        const vctx: json_schema_mask.VocabSliceCtx = .{ .vocab = self.tok.vocab };
+                        req.json_mask.applyMask(row_logits, json_schema_mask.vocabSlicePiece, &vctx, req.thinking.in_thinking);
                     }
                     const sampled = req.samp.sampleAtWithEntropy(row_logits, req.opts.sampling, req.pos);
                     next_toks[bi] = sampled.token;
@@ -1341,9 +1346,8 @@ pub fn Scheduler(comptime Spec: type) type {
             const ev = req.thinking.onToken(id, self.tok.think_start_id, self.tok.think_end_id);
             if (ev == .reasoning_token) req.stats.thinking_tokens = req.thinking.emitted;
             const piece = self.tok.tokenBytes(id);
-            if (req.tool_mask.isEnabled()) {
-                req.tool_mask.onToken(id, piece, req.thinking.in_thinking);
-            }
+            if (req.tool_mask.isEnabled()) req.tool_mask.onToken(id, piece, req.thinking.in_thinking);
+            if (req.json_mask.isEnabled()) req.json_mask.onCommitted(id, piece, req.thinking.in_thinking);
             self.delta_buf.clearRetainingCapacity();
             try req.stream_dec.push(piece, self.gpa, &self.delta_buf);
             const kind: session.DeltaKind = if (req.thinking.in_thinking) .reasoning else .content;

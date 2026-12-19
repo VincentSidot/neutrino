@@ -20,11 +20,15 @@ const Allocator = std.mem.Allocator;
 
 /// Maximum number of atomic clauses accepted in a single `POST /v1/vision/score` call.
 pub const max_clauses: usize = 32;
+/// Maximum number of images accepted in a batched `POST /v1/vision/score` call (`#144`).
+pub const max_images: usize = 8;
 
-/// Parsed `POST /v1/vision/score` JSON request payload (`#113`).
+/// Parsed `POST /v1/vision/score` JSON request payload (`#113`, `#144`).
 pub const VisionScoreRequest = struct {
-    /// Base64 image data URI (`data:image/...;base64,...`) or raw base64 payload.
-    image: []const u8,
+    /// Single base64 image data URI or raw base64 payload (legacy / single mode).
+    image: ?[]const u8 = null,
+    /// Optional multi-image batch (`1..8` data URIs or raw base64 payloads) scored under one `VramArbiter` lease (`#144`).
+    images: ?[]const []const u8 = null,
     /// Atomic yes/no verification clauses (`1..32` non-empty UTF-8 strings).
     clauses: []const []const u8,
 };
@@ -34,6 +38,7 @@ pub const ParseError = error{
     OutOfMemory,
     InvalidJson,
     EmptyImage,
+    TooManyImages,
     EmptyClauses,
     TooManyClauses,
     InvalidClause,
@@ -58,7 +63,17 @@ pub fn parseScoreRequest(gpa: Allocator, body: []const u8) ParseError!std.json.P
     errdefer parsed.deinit();
 
     const p = parsed.value;
-    if (std.mem.trim(u8, p.image, " \t\r\n").len == 0) return error.EmptyImage;
+    if (p.images) |imgs| {
+        if (imgs.len == 0) return error.EmptyImage;
+        if (imgs.len > max_images) return error.TooManyImages;
+        for (imgs) |im| {
+            if (std.mem.trim(u8, im, " \t\r\n").len == 0) return error.EmptyImage;
+        }
+    } else if (p.image) |im| {
+        if (std.mem.trim(u8, im, " \t\r\n").len == 0) return error.EmptyImage;
+    } else {
+        return error.EmptyImage;
+    }
     if (p.clauses.len == 0) return error.EmptyClauses;
     if (p.clauses.len > max_clauses) return error.TooManyClauses;
     for (p.clauses) |c| {
@@ -96,6 +111,44 @@ pub fn formatClausePrompt(gpa: Allocator, clause: []const u8) Allocator.Error![]
 
 fn finiteOrZero(v: f32) f64 {
     return if (std.math.isFinite(v)) @floatCast(v) else 0.0;
+}
+
+/// Per-image result entry in a batched `POST /v1/vision/score` response (`#144`).
+pub const ImageScoreResult = struct {
+    scores: []const ClauseScore,
+    mean_score: f64,
+};
+
+/// Formats the batched `POST /v1/vision/score` JSON response payload (`#144`).
+pub fn formatBatchScoreResponseJson(
+    gpa: Allocator,
+    model: []const u8,
+    results: []const ImageScoreResult,
+    elapsed_ms: f64,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    try out.appendSlice(gpa, "{\"model\":");
+    try openai.appendJsonString(gpa, &out, model);
+    try out.appendSlice(gpa, ",\"results\":[");
+    for (results, 0..) |res, r_idx| {
+        if (r_idx > 0) try out.append(gpa, ',');
+        try out.appendSlice(gpa, "{\"scores\":[");
+        for (res.scores, 0..) |s, idx| {
+            if (idx > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, "{\"clause\":");
+            try openai.appendJsonString(gpa, &out, s.clause);
+            try out.print(
+                gpa,
+                ",\"p_yes\":{d:.6},\"logit_yes\":{d:.4},\"logit_no\":{d:.4}}}",
+                .{ s.p_yes, finiteOrZero(s.logit_yes), finiteOrZero(s.logit_no) },
+            );
+        }
+        try out.print(gpa, "],\"mean_score\":{d:.6}}}", .{res.mean_score});
+    }
+    try out.print(gpa, "],\"elapsed_ms\":{d:.2}}}\n", .{elapsed_ms});
+    return out.toOwnedSlice(gpa);
 }
 
 /// Formats the `POST /v1/vision/score` JSON response payload (`#113`).
@@ -177,7 +230,11 @@ pub fn handleScore(
             return;
         },
         error.EmptyImage => {
-            try transport.respondError(req, .bad_request, "image must not be empty");
+            try transport.respondError(req, .bad_request, "image or images must not be empty");
+            return;
+        },
+        error.TooManyImages => {
+            try transport.respondError(req, .bad_request, "images exceeds maximum of 8");
             return;
         },
         error.EmptyClauses => {
@@ -204,100 +261,109 @@ pub fn handleScore(
         return;
     };
 
-    // Decode image once on `gpa` so ownership can transfer to `MultiClientHub.generate`.
-    var base_img = vision.image.decodeDataUri(gpa, payload.image) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: base64 PNG, baseline JPEG, BMP, PPM)");
-            return;
-        },
-    };
-    defer if (base_img.pixels.len > 0) base_img.deinit(gpa);
+    const is_batch = (payload.images != null);
+    var single_img_arr = [_][]const u8{payload.image orelse ""};
+    const raw_b64_list: []const []const u8 = payload.images orelse &single_img_arr;
 
-    var scores_buf: [max_clauses]ClauseScore = undefined;
-    var score_sum: f64 = 0.0;
+    var all_scores = try ra.alloc(ClauseScore, raw_b64_list.len * payload.clauses.len);
+    var img_results = try ra.alloc(ImageScoreResult, raw_b64_list.len);
 
-    for (payload.clauses, 0..) |clause, idx| {
-        const clause_prompt = try formatClausePrompt(ra, clause);
-        const parts = [_]tokenizer.ContentPart{
-            .image,
-            .{ .text = clause_prompt },
+    for (raw_b64_list, 0..) |b64_img, img_idx| {
+        // Decode image once on `gpa` so ownership can transfer to `MultiClientHub.generate`.
+        var base_img = vision.image.decodeDataUri(gpa, b64_img) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                return;
+            },
         };
-        const msgs = [_]tokenizer.ChatMessage{.{
-            .role = "user",
-            .content = clause_prompt,
-            .content_parts = &parts,
-        }};
+        defer if (base_img.pixels.len > 0) base_img.deinit(gpa);
 
-        const prompt_ids = backend.tok().encodeChat(ra, &msgs, .{
-            .reasoning_effort = .off,
-            .add_generation_prompt = true,
-        }) catch {
-            try transport.respondError(req, .bad_request, "failed to tokenize clause prompt");
-            return;
-        };
-        if (prompt_ids.len >= backend.maxContext()) {
-            try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
-            return;
-        }
+        const row_scores = all_scores[img_idx * payload.clauses.len ..][0..payload.clauses.len];
+        var score_sum: f64 = 0.0;
 
-        const is_last = (idx + 1 == payload.clauses.len);
-        var img_slice = [_]vision.RgbImage{if (is_last) blk: {
-            const moved = base_img;
-            base_img.pixels = &.{};
-            break :blk moved;
-        } else .{
-            .width = base_img.width,
-            .height = base_img.height,
-            .pixels = try gpa.dupe(u8, base_img.pixels),
-        }};
-        defer if (img_slice[0].pixels.len > 0) img_slice[0].deinit(gpa);
-
-        const gen_opts: common.GenerateOptions = .{
-            .max_tokens = 1,
-            .sampling = .{ .temperature = 0.0 },
-            .reasoning_effort = .off,
-            .cache_policy = if (idx == 0) .normal else .ephemeral,
-            .probe_logit_ids = .{ yes_id, no_id },
-        };
-
-        const stats = backend.generate(prompt_ids, gen_opts, null, null, &img_slice) catch |err| {
-            log.err("vision score #{d} clause {d} failed: {t}", .{ req_id, idx, err });
-            const msg = switch (err) {
-                error.ContextExceeded => "prompt exceeds max_ctx",
-                error.EmptyPrompt => "empty prompt",
-                else => "vision scoring failed",
+        for (payload.clauses, 0..) |clause, idx| {
+            const clause_prompt = try formatClausePrompt(ra, clause);
+            const parts = [_]tokenizer.ContentPart{
+                .image,
+                .{ .text = clause_prompt },
             };
-            try transport.respondError(req, .bad_request, msg);
-            return;
-        };
+            const msgs = [_]tokenizer.ChatMessage{.{
+                .role = "user",
+                .content = clause_prompt,
+                .content_parts = &parts,
+            }};
 
-        const logits = stats.probe_logits orelse [2]f32{ 0.0, 0.0 };
-        const p_yes = calibrateYesProbability(logits[0], logits[1]);
-        scores_buf[idx] = .{
-            .clause = clause,
-            .p_yes = p_yes,
-            .logit_yes = logits[0],
-            .logit_no = logits[1],
+            const prompt_ids = backend.tok().encodeChat(ra, &msgs, .{
+                .reasoning_effort = .off,
+                .add_generation_prompt = true,
+            }) catch {
+                try transport.respondError(req, .bad_request, "failed to tokenize clause prompt");
+                return;
+            };
+            if (prompt_ids.len >= backend.maxContext()) {
+                try transport.respondError(req, .bad_request, "prompt exceeds max_ctx");
+                return;
+            }
+
+            const is_last = (idx + 1 == payload.clauses.len);
+            var img_slice = [_]vision.RgbImage{if (is_last) blk: {
+                const moved = base_img;
+                base_img.pixels = &.{};
+                break :blk moved;
+            } else .{
+                .width = base_img.width,
+                .height = base_img.height,
+                .pixels = try gpa.dupe(u8, base_img.pixels),
+            }};
+            defer if (img_slice[0].pixels.len > 0) img_slice[0].deinit(gpa);
+
+            const gen_opts: common.GenerateOptions = .{
+                .max_tokens = 1,
+                .sampling = .{ .temperature = 0.0 },
+                .reasoning_effort = .off,
+                .cache_policy = if (idx == 0 and !is_batch) .normal else .ephemeral,
+                .probe_logit_ids = .{ yes_id, no_id },
+            };
+
+            const stats = backend.generate(prompt_ids, gen_opts, null, null, &img_slice) catch |err| {
+                log.err("vision score #{d} img {d} clause {d} failed: {t}", .{ req_id, img_idx, idx, err });
+                const msg = switch (err) {
+                    error.ContextExceeded => "prompt exceeds max_ctx",
+                    error.EmptyPrompt => "empty prompt",
+                    else => "vision scoring failed",
+                };
+                try transport.respondError(req, .bad_request, msg);
+                return;
+            };
+
+            const logits = stats.probe_logits orelse [2]f32{ 0.0, 0.0 };
+            const p_yes = calibrateYesProbability(logits[0], logits[1]);
+            row_scores[idx] = .{
+                .clause = clause,
+                .p_yes = p_yes,
+                .logit_yes = logits[0],
+                .logit_no = logits[1],
+            };
+            score_sum += p_yes;
+        }
+        img_results[img_idx] = .{
+            .scores = row_scores,
+            .mean_score = score_sum / @as(f64, @floatFromInt(payload.clauses.len)),
         };
-        score_sum += p_yes;
     }
 
     const elapsed_ns: u64 = @intCast(@max(@as(i96, 1), t0.untilNow(io, .awake).toNanoseconds()));
     const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1e6;
-    const mean_score = score_sum / @as(f64, @floatFromInt(payload.clauses.len));
 
-    const resp_body = try formatScoreResponseJson(
-        ra,
-        backend.modelName(),
-        scores_buf[0..payload.clauses.len],
-        mean_score,
-        elapsed_ms,
-    );
+    const resp_body = if (is_batch)
+        try formatBatchScoreResponseJson(ra, backend.modelName(), img_results, elapsed_ms)
+    else
+        try formatScoreResponseJson(ra, backend.modelName(), img_results[0].scores, img_results[0].mean_score, elapsed_ms);
     try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.json_headers });
     log.info(
-        "vision score #{d}: clauses={d} mean={d:.4} elapsed={d:.1}ms",
-        .{ req_id, payload.clauses.len, mean_score, elapsed_ms },
+        "vision score #{d}: images={d} clauses={d} elapsed={d:.1}ms",
+        .{ req_id, raw_b64_list.len, payload.clauses.len, elapsed_ms },
     );
 }
 
@@ -379,7 +445,11 @@ pub fn handleScoreBackend(
                 return;
             },
             error.EmptyImage => {
-                try transport.respondError(req, .bad_request, "image must not be empty");
+                try transport.respondError(req, .bad_request, "image or images must not be empty");
+                return;
+            },
+            error.TooManyImages => {
+                try transport.respondError(req, .bad_request, "images exceeds maximum of 8");
                 return;
             },
             error.EmptyClauses => {
@@ -396,18 +466,29 @@ pub fn handleScoreBackend(
             },
         };
         const payload = parsed.value;
+        const is_batch = (payload.images != null);
+        var single_img_arr = [_][]const u8{payload.image orelse ""};
+        const raw_b64_list: []const []const u8 = payload.images orelse &single_img_arr;
 
-        var base_img = vision.image.decodeDataUri(gpa, payload.image) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: base64 PNG, baseline JPEG, BMP, PPM)");
-                return;
-            },
-        };
-        defer if (base_img.pixels.len > 0) base_img.deinit(gpa);
+        const decoded = try gpa.alloc(vision.RgbImage, raw_b64_list.len);
+        var decoded_cnt: usize = 0;
+        defer {
+            for (decoded[0..decoded_cnt]) |*im| im.deinit(gpa);
+            gpa.free(decoded);
+        }
+        for (raw_b64_list) |b64_img| {
+            decoded[decoded_cnt] = vision.image.decodeDataUri(gpa, b64_img) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                    return;
+                },
+            };
+            decoded_cnt += 1;
+        }
 
-        var raw_scores: [max_clauses]llm_backend.VisionClauseScore = undefined;
-        backend.scoreVision(ra, &base_img, payload.clauses, raw_scores[0..payload.clauses.len]) catch |err| {
+        const raw_scores = try ra.alloc(llm_backend.VisionClauseScore, decoded.len * payload.clauses.len);
+        backend.scoreVisionBatch(ra, decoded, payload.clauses, raw_scores) catch |err| {
             log.err("vision score #{d} failed: {t}", .{ req_id, err });
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
@@ -418,34 +499,34 @@ pub fn handleScoreBackend(
             return;
         };
 
-        var scores_buf: [max_clauses]ClauseScore = undefined;
-        var score_sum: f64 = 0.0;
-        for (payload.clauses, 0..) |clause, idx| {
-            const rs = raw_scores[idx];
-            scores_buf[idx] = .{
-                .clause = clause,
-                .p_yes = rs.p_yes,
-                .logit_yes = rs.logit_yes,
-                .logit_no = rs.logit_no,
+        const all_scores = try ra.alloc(ClauseScore, decoded.len * payload.clauses.len);
+        const img_results = try ra.alloc(ImageScoreResult, decoded.len);
+        for (0..decoded.len) |img_i| {
+            const dst_row = all_scores[img_i * payload.clauses.len ..][0..payload.clauses.len];
+            const src_row = raw_scores[img_i * payload.clauses.len ..][0..payload.clauses.len];
+            var sum: f64 = 0.0;
+            for (payload.clauses, 0..) |clause, idx| {
+                const rs = src_row[idx];
+                dst_row[idx] = .{ .clause = clause, .p_yes = rs.p_yes, .logit_yes = rs.logit_yes, .logit_no = rs.logit_no };
+                sum += rs.p_yes;
+            }
+            img_results[img_i] = .{
+                .scores = dst_row,
+                .mean_score = sum / @as(f64, @floatFromInt(payload.clauses.len)),
             };
-            score_sum += rs.p_yes;
         }
 
         const elapsed_ns: u64 = @intCast(@max(@as(i96, 1), t0.untilNow(io, .awake).toNanoseconds()));
         const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1e6;
-        const mean_score = score_sum / @as(f64, @floatFromInt(payload.clauses.len));
 
-        const resp_body = try formatScoreResponseJson(
-            ra,
-            backend.modelName(),
-            scores_buf[0..payload.clauses.len],
-            mean_score,
-            elapsed_ms,
-        );
+        const resp_body = if (is_batch)
+            try formatBatchScoreResponseJson(ra, backend.modelName(), img_results, elapsed_ms)
+        else
+            try formatScoreResponseJson(ra, backend.modelName(), img_results[0].scores, img_results[0].mean_score, elapsed_ms);
         try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.json_headers });
         log.info(
-            "vision score #{d}: clauses={d} mean={d:.4} elapsed={d:.1}ms",
-            .{ req_id, payload.clauses.len, mean_score, elapsed_ms },
+            "vision score #{d}: images={d} clauses={d} elapsed={d:.1}ms",
+            .{ req_id, decoded.len, payload.clauses.len, elapsed_ms },
         );
         return;
     }
@@ -479,7 +560,7 @@ test "parseScoreRequest accepts valid payloads and rejects invalid inputs (#113)
     {
         const parsed = try parseScoreRequest(gpa, "{\"image\":\"AAAA\",\"clauses\":[\"a cat\"]}");
         defer parsed.deinit();
-        try std.testing.expectEqualStrings("AAAA", parsed.value.image);
+        try std.testing.expectEqualStrings("AAAA", parsed.value.image.?);
     }
 
     // Rejections.
@@ -550,4 +631,32 @@ test "formatClausePrompt and formatScoreResponseJson emit valid JSON (#113)" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.94), arr[0].object.get("p_yes").?.float, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 3.25), arr[0].object.get("logit_yes").?.float, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f64, 0.5), arr[0].object.get("logit_no").?.float, 1e-4);
+}
+
+test "parseScoreRequest and formatBatchScoreResponseJson support multi-image batch (#144)" {
+    const gpa = std.testing.allocator;
+
+    const p = try parseScoreRequest(gpa, "{\"images\":[\"AAAA\",\"BBBB\"],\"clauses\":[\"a red circle\"]}");
+    defer p.deinit();
+    try std.testing.expectEqual(@as(usize, 2), p.value.images.?.len);
+    try std.testing.expectError(error.EmptyImage, parseScoreRequest(gpa, "{\"images\":[],\"clauses\":[\"x\"]}"));
+    try std.testing.expectError(
+        error.TooManyImages,
+        parseScoreRequest(gpa, "{\"images\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"],\"clauses\":[\"x\"]}"),
+    );
+
+    const s0 = [_]ClauseScore{.{ .clause = "a red circle", .p_yes = 0.99, .logit_yes = 5.0, .logit_no = 0.4 }};
+    const s1 = [_]ClauseScore{.{ .clause = "a red circle", .p_yes = 0.01, .logit_yes = -2.0, .logit_no = 2.6 }};
+    const results = [_]ImageScoreResult{
+        .{ .scores = &s0, .mean_score = 0.99 },
+        .{ .scores = &s1, .mean_score = 0.01 },
+    };
+    const json = try formatBatchScoreResponseJson(gpa, "nemochonk-nano-95b-a7b", &results, 412.5);
+    defer gpa.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+    defer parsed.deinit();
+    const res_arr = parsed.value.object.get("results").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), res_arr.len);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.99), res_arr[0].object.get("mean_score").?.float, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.01), res_arr[1].object.get("mean_score").?.float, 1e-6);
 }

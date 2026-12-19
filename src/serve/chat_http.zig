@@ -13,6 +13,8 @@ const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
+const cancel_registry = @import("cancel_registry.zig");
+const json_schema_mask = @import("json_schema_mask.zig");
 const llm_backend = @import("llm_backend.zig");
 
 const Allocator = std.mem.Allocator;
@@ -53,8 +55,9 @@ pub fn handleChatCompletions(
     config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    // Capture optional cache & tool-mode headers before reading body (readerExpectContinue invalidates head strings).
+    // Capture optional cache, tool-mode & X-Request-Id headers before reading body (readerExpectContinue invalidates head strings).
     var hdr_policy_buf: [32]u8 = undefined;
     const hdr_policy = transport.copyRequestHeader(req, "x-neutrino-cache-policy", &hdr_policy_buf);
     var hdr_ns_buf: [128]u8 = undefined;
@@ -62,6 +65,8 @@ pub fn handleChatCompletions(
         transport.copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
     var hdr_tool_mode_buf: [16]u8 = undefined;
     const hdr_tool_mode = transport.copyRequestHeader(req, "x-neutrino-tool-mode", &hdr_tool_mode_buf);
+    var hdr_req_id_buf: [cancel_registry.max_id_len]u8 = undefined;
+    const hdr_client_req_id = transport.copyRequestHeader(req, "x-request-id", &hdr_req_id_buf);
 
     var req_arena = std.heap.ArenaAllocator.init(gpa);
     defer req_arena.deinit();
@@ -159,6 +164,19 @@ pub fn handleChatCompletions(
         try transport.respondError(req, .bad_request, "invalid tool_mode or tool_choice (expected: auto, none, required)");
         return;
     };
+    const compiled_schema = json_schema_mask.compileResponseFormat(ra, payload.response_format) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try transport.respondError(req, .bad_request, "invalid response_format or unsupported json_schema");
+            return;
+        },
+    };
+
+    var local_cancel_flag = std.atomic.Value(bool).init(false);
+    var fallback_id_buf: [32]u8 = undefined;
+    const eff_req_id = hdr_client_req_id orelse (std.mem.print(&fallback_id_buf, "req-{d}", .{req_id}) catch "");
+    const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
+    defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
 
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 10240,
@@ -186,6 +204,8 @@ pub fn handleChatCompletions(
         .cache_namespace_hash = cache_ns_hash,
         .tool_mode = tool_ctrl.mode,
         .allowed_tools = tool_ctrl.allowed_tools,
+        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+        .json_schema = compiled_schema,
     };
     const gen_req: llm_backend.GenerateRequest = .{
         .kind = .chat,
@@ -329,12 +349,15 @@ pub fn handleCompletions(
     mstore: *metrics.MetricsStore,
     req: *std.http.Server.Request,
     req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     var hdr_policy_buf: [32]u8 = undefined;
     const hdr_policy = transport.copyRequestHeader(req, "x-neutrino-cache-policy", &hdr_policy_buf);
     var hdr_ns_buf: [128]u8 = undefined;
     const hdr_ns = transport.copyRequestHeader(req, "x-neutrino-namespace", &hdr_ns_buf) orelse
         transport.copyRequestHeader(req, "x-session-key", &hdr_ns_buf);
+    var hdr_req_id_buf: [cancel_registry.max_id_len]u8 = undefined;
+    const hdr_client_req_id = transport.copyRequestHeader(req, "x-request-id", &hdr_req_id_buf);
 
     var req_arena = std.heap.ArenaAllocator.init(gpa);
     defer req_arena.deinit();
@@ -384,6 +407,12 @@ pub fn handleCompletions(
         .normal;
     const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
 
+    var local_cancel_flag = std.atomic.Value(bool).init(false);
+    var fallback_id_buf: [32]u8 = undefined;
+    const eff_req_id = hdr_client_req_id orelse (std.mem.print(&fallback_id_buf, "req-{d}", .{req_id}) catch "");
+    const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
+    defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
+
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_tokens orelse 256,
         .sampling = resolveSampling(
@@ -400,6 +429,7 @@ pub fn handleCompletions(
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
+        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
     };
     const gen_req: llm_backend.GenerateRequest = .{
         .kind = .completion,

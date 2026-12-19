@@ -87,6 +87,8 @@ pub const ChatRequest = struct {
     allowed_tools: ?[]const []const u8 = null,
     /// Optional dynamic tool-calling mode (`"auto"`, `"none"`, `"required"`, `#70`).
     tool_mode: ?[]const u8 = null,
+    /// Optional OpenAI structured output constraint (`text` | `json_object` | `json_schema`, `#143`).
+    response_format: ?std.json.Value = null,
 };
 
 /// Parsed OpenAI `/v1/completions` request payload.
@@ -113,6 +115,8 @@ pub const CompletionRequest = struct {
     allowed_tools: ?[]const []const u8 = null,
     /// Optional dynamic tool-calling mode (`"auto"`, `"none"`, `"required"`, `#70`).
     tool_mode: ?[]const u8 = null,
+    /// Optional OpenAI structured output constraint (`text` | `json_object` | `json_schema`, `#143`).
+    response_format: ?std.json.Value = null,
 };
 
 /// Parsed `POST /v1/cache/pin` request payload (`#69`).

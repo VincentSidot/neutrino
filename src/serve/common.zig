@@ -69,6 +69,12 @@ pub const GenerateOptions = struct {
     /// first decode step (`#113` 1-pass VQAScore). `null` keeps the fast GPU-only
     /// `top1` path untouched with zero extra D2H traffic.
     probe_logit_ids: ?[2]u32 = null,
+    /// Optional 3-way logit probe `[allow_id, deny_id, uncertain_id]` captured on step 0 (`POST /v1/judge`, `#141`).
+    probe_logit_ids3: ?[3]u32 = null,
+    /// Optional cooperative per-request cancellation flag (`X-Request-Id` + `POST /v1/cancel`, `#141`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional compiled JSON Schema enforced at sampler level with zero KV invalidation (`#143`).
+    json_schema: ?@import("json_schema_mask.zig").CompiledSchema = null,
     /// Optional mid-generation cap on emitted thinking tokens (`#110`).
     /// When non-null and `> 0` while `in_thinking == true`, reaching the cap
     /// cleanly force-emits `</think>` on the next decode step and flips
@@ -112,6 +118,8 @@ pub const GenerateStats = struct {
     finish_reason: FinishReason = .stop,
     /// Raw logits for `opts.probe_logit_ids` captured on the first decode step (`#113`).
     probe_logits: ?[2]f32 = null,
+    /// Raw 3-way logits for `opts.probe_logit_ids3` captured on step 0 (`POST /v1/judge`, `#141`).
+    probe_logits3: ?[3]f32 = null,
     /// Top-k raw-logit Shannon entropy (in nats) of decode step 0 (`#110`), or `null`
     /// when step 0 ran on the 0-copy GPU `top1` fast path without host logits.
     first_step_entropy: ?f32 = null,

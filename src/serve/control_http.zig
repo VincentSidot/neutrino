@@ -225,15 +225,18 @@ pub fn formatCapabilitiesJson(
     t: TelemetrySnapshot,
     config: Config,
 ) Allocator.Error![]u8 {
-    return formatCapabilitiesJsonWithVqa(gpa, active_model, max_ctx, has_vision, has_vision, t, config);
+    return formatCapabilitiesJsonWithCaps(gpa, active_model, max_ctx, .{
+        .vision = has_vision,
+        .vqa_score = has_vision,
+        .max_slots = @max(@as(u32, 1), t.max_slots),
+    }, t, config);
 }
 
-fn formatCapabilitiesJsonWithVqa(
+fn formatCapabilitiesJsonWithCaps(
     gpa: Allocator,
     active_model: []const u8,
     max_ctx: u32,
-    has_vision: bool,
-    has_vqa_score: bool,
+    caps: llm_backend.Capabilities,
     t: TelemetrySnapshot,
     config: Config,
 ) Allocator.Error![]u8 {
@@ -243,12 +246,18 @@ fn formatCapabilitiesJsonWithVqa(
     try openai.appendJsonString(gpa, &out, active_model);
     try out.print(
         gpa,
-        ",\"max_ctx\":{d},\"vision\":{},\"elastic_vram\":{},\"vram_ceiling_mib\":{d}",
+        ",\"max_ctx\":{d},\"max_slots\":{d},\"vision\":{},\"elastic_vram\":{},\"vram_ceiling_mib\":{d}," ++
+            "\"cancel_by_request_id\":{},\"judge\":{},\"latent_steps\":{},\"json_schema\":{}",
         .{
             max_ctx,
-            has_vision,
+            @max(@as(u32, 1), caps.max_slots),
+            caps.vision,
             t.elastic_enabled,
             t.vram_ceiling_mib,
+            caps.cancel_by_request_id,
+            caps.judge,
+            caps.latent_steps,
+            caps.json_schema,
         },
     );
     if (t.vram_breakdown) |vb| {
@@ -261,13 +270,14 @@ fn formatCapabilitiesJsonWithVqa(
     try out.print(
         gpa,
         "}},\"audio\":{{\"stt\":{},\"tts\":{},\"jev\":{}}}," ++
-            "\"vision\":{{\"vqa_score\":{}}}," ++
+            "\"vision\":{{\"vqa_score\":{},\"vqa_score_batch\":{}}}," ++
             "\"image\":{{",
         .{
             config.audio_ctx.stt != null,
             config.audio_ctx.tts != null,
             config.audio_ctx.decide != null,
-            has_vqa_score,
+            caps.vqa_score,
+            caps.vqa_score_batch,
         },
     );
     var img_buf: [@import("image_http.zig").max_image_backends]@import("image_gen").ImageGenBackend = undefined;
@@ -310,12 +320,11 @@ pub fn handleCapabilities(
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     const caps = backend.capabilities();
-    const body = try formatCapabilitiesJsonWithVqa(
+    const body = try formatCapabilitiesJsonWithCaps(
         gpa,
         backend.modelName(),
         backend.maxContext(),
-        backend.hasVision(),
-        caps.vqa_score,
+        caps,
         backend.telemetry(),
         config,
     );

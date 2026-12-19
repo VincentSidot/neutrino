@@ -6,6 +6,7 @@ const log = std.log.scoped(.http);
 const runtime = @import("runtime");
 const sampler = @import("sampler.zig");
 const tool_mask = @import("tool_mask.zig");
+const json_schema_mask = @import("json_schema_mask.zig");
 const page_cache = @import("page_cache.zig");
 const common = @import("common.zig");
 const mm_vision = @import("mm_vision.zig");
@@ -429,6 +430,7 @@ pub fn submitOnSessionMultimodal(
             self.tok.tool_call_start_id,
             self.tok.tool_call_end_id,
         ),
+        .json_mask = json_schema_mask.JsonSchemaMask.init(opts.json_schema, self.tok.eos_id, self.tok.think_start_id),
         .thinking = common.ThinkingBudget.init(
             opts.reasoning_effort,
             opts.thinking_budget_tokens,

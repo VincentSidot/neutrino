@@ -164,6 +164,8 @@ pub const GenerateRequest = struct {
     progress: ?ProgressHook = null,
     /// Opt-in training-free LaTER continuous latent reasoning config (`#133`).
     latent: later_mod.Config = .{},
+    /// Optional 3-way logit probe captured at step 0 (`POST /v1/judge`, `#141`).
+    probe_logit_ids3: ?[3]u32 = null,
 };
 
 /// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`).
@@ -191,6 +193,7 @@ pub const GenerateResult = struct {
     mean_entropy: ?f32 = null,
     max_entropy: ?f32 = null,
     latent_steps_used: u32 = 0,
+    probe_logits3: ?[3]f32 = null,
 };
 
 /// Result of merging explicit sessions via `ServeAdapter.mergeSessions` (`#129`).
@@ -958,8 +961,23 @@ pub const ServeAdapter = struct {
         const pstats = prep.pstats;
 
         // Snapshot GDP + target_h at the end of this prompt (30.2 MiB host RAM, 0 MiB VRAM).
-        try self.savePromptCheckpoint(prompt_ids, use_mtp);
+        // Skip on `cache_ephemeral` (e.g. `POST /v1/judge`) so the live chat session's prompt_ckpt stays intact (`#141`).
+        if (!req.cache_ephemeral) {
+            try self.savePromptCheckpoint(prompt_ids, use_mtp);
+        }
         persist_on_exit = !req.cache_ephemeral and self.disk_cache != null;
+
+        var probe_logits3: ?[3]f32 = null;
+        if (req.probe_logit_ids3) |pids| {
+            var pl: [3]f32 = .{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+            for (pids, 0..) |pid, pi| {
+                if (pid < vocab_size) {
+                    try cuda.memory.copyDtoHAsync(std.mem.asBytes(&pl[pi]), self.eng.d_logits + @as(usize, pid) * 4, self.eng.stream);
+                }
+            }
+            try self.eng.stream.synchronize();
+            probe_logits3 = pl;
+        }
 
         var thinking = ThinkingBudgetState.init(
             req.thinking_budget_tokens,
@@ -1044,6 +1062,7 @@ pub const ServeAdapter = struct {
             .ttft_ms = @as(f64, @floatFromInt(prefill_ns)) / 1e6,
             .prompt_per_second = @as(f64, @floatFromInt(new_prompt_tokens)) * 1e9 / @as(f64, @floatFromInt(prefill_ns)),
             .latent_steps_used = latent_used,
+            .probe_logits3 = probe_logits3,
         };
 
         if (req.max_tokens == 0) {

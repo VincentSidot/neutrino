@@ -279,7 +279,7 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
             }
             const must_mask_next = mask_on and
                 (req.tool_mask.triggersHeaderOnToken(top, sim_thinking) or
-                    (sim_thinking and !next_thinking and req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0));
+                    (sim_thinking and !next_thinking and ((req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0) or req.json_mask.isEnabled())));
             sim_thinking = next_thinking;
             if (must_mask_next) break;
             if (top == pass_tokens[i + 1]) {
@@ -318,7 +318,7 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
             }
             const must_mask_next = mask_on and
                 (req.tool_mask.triggersHeaderOnToken(outcome.token, sim_thinking) or
-                    (sim_thinking and !next_thinking and req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0));
+                    (sim_thinking and !next_thinking and ((req.tool_mask.mode == .required and req.tool_mask.tool_calls_started == 0) or req.json_mask.isEnabled())));
             sim_thinking = next_thinking;
             if (must_mask_next) break;
             if (outcome.accepted) {

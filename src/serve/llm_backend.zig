@@ -260,6 +260,28 @@ pub const VramWorkflowsUpdate = struct {
     reset_learning: bool = false,
 };
 
+/// Errors returned by `LlmBackend` dynamic model lifecycle operations (`#148`).
+pub const ModelOpError = error{
+    UnknownModel,
+    ModelBusy,
+    LoadFailed,
+    NoModelLoaded,
+    OutOfMemory,
+};
+
+/// Scoped in-flight inference lease returned by `LlmBackend.ensureModelLoaded` (`#148`).
+/// Keeps the active model pinned against concurrent unload/swap until released.
+pub const ModelLease = struct {
+    backend: LlmBackend,
+    active: bool = false,
+
+    /// Releases the in-flight inference reference on the active model.
+    pub fn release(self: ModelLease) void {
+        if (!self.active) return;
+        if (self.backend.vtable.releaseModel) |f| f(self.backend.ptr);
+    }
+};
+
 /// Thin host-side polymorphic interface over any LLM inference backend served by
 /// `neutrino-serve` (`#126`).
 pub const LlmBackend = struct {
@@ -334,6 +356,16 @@ pub const LlmBackend = struct {
             clauses: []const []const u8,
             out_scores: []VisionClauseScore,
         ) common.Error!void = null,
+        /// Optional multi-model catalog JSON renderer for `GET /v1/models` & `GET /models` (`#148`).
+        listModelsJson: ?*const fn (ptr: *anyopaque, gpa: Allocator) Allocator.Error![]u8 = null,
+        /// Optional explicit model load/swap hook for `POST /v1/models/load` (`#148`).
+        loadModel: ?*const fn (ptr: *anyopaque, id: []const u8) ModelOpError!void = null,
+        /// Optional explicit model unload hook for `POST /v1/models/unload` (`#148`).
+        unloadModel: ?*const fn (ptr: *anyopaque, id: ?[]const u8, force: bool) ModelOpError!void = null,
+        /// Optional inference-time model acquire / autoload hook (`#148`). Never called by `GET` routes.
+        ensureModelLoaded: ?*const fn (ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!void = null,
+        /// Optional release paired with `ensureModelLoaded` (`#148`).
+        releaseModel: ?*const fn (ptr: *anyopaque) void = null,
     };
 
     /// Returns static model metadata and default sampling parameters.
@@ -508,6 +540,38 @@ pub const LlmBackend = struct {
     /// Signals the backend's blocking main-thread GPU scheduler loop to stop.
     pub fn stopEventLoop(self: LlmBackend) void {
         if (self.vtable.stopEventLoop) |f| f(self.ptr);
+    }
+
+    /// True when the backend supports dynamic multi-model load/unload (`--daemon`, `#148`).
+    pub fn hasModelManager(self: LlmBackend) bool {
+        return self.vtable.loadModel != null;
+    }
+
+    /// Renders a custom multi-model `/v1/models` JSON payload if supported, or `null` for single-model default.
+    pub fn listModelsJson(self: LlmBackend, gpa: Allocator) Allocator.Error!?[]u8 {
+        const f = self.vtable.listModelsJson orelse return null;
+        return try f(self.ptr, gpa);
+    }
+
+    /// Loads or hot-swaps to `id` (`POST /v1/models/load`, `#148`).
+    pub fn loadModel(self: LlmBackend, id: []const u8) ModelOpError!void {
+        if (self.vtable.loadModel) |f| return f(self.ptr, id);
+        if (std.mem.eql(u8, id, self.modelName())) return;
+        return error.UnknownModel;
+    }
+
+    /// Unloads the active model (`POST /v1/models/unload`, `#148`).
+    pub fn unloadModel(self: LlmBackend, id: ?[]const u8, force: bool) ModelOpError!void {
+        const f = self.vtable.unloadModel orelse return error.ModelBusy;
+        return f(self.ptr, id, force);
+    }
+
+    /// Ensures the requested (or active/default) model is loaded for an inference call and
+    /// returns a scoped `ModelLease` pinning it until the request finishes (`#148`).
+    pub fn ensureModelLoaded(self: LlmBackend, requested_model: ?[]const u8) ModelOpError!ModelLease {
+        const f = self.vtable.ensureModelLoaded orelse return .{ .backend = self, .active = false };
+        try f(self.ptr, requested_model);
+        return .{ .backend = self, .active = true };
     }
 
     /// Executes a multi-client session/cache control RPC when supported.
@@ -776,7 +840,7 @@ pub const MultiClientAdapter = if (scheduler.is_multi_client) struct {
     }
 
     fn arbiterImpl(ptr: *anyopaque) ?*vram_arbiter.VramArbiter {
-        return &cast(ptr).hub.sched.arbiter;
+        return cast(ptr).hub.sched.activeArbiter();
     }
 
     fn vramStatusImpl(ptr: *anyopaque) ?vram_arbiter.StatusSnapshot {

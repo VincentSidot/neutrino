@@ -641,7 +641,7 @@ fn prefillSessionToEnd(self: anytype, sess: *Session, slot: u32) Error!void {
     const is_multimodal = sess.images.items.len > 0;
     while (sess.kv_pos < target) {
         const remaining = target - sess.kv_pos;
-        const eff_chunk: u32 = if (self.arbiter.isAudioActive()) @min(self.prefill_chunk, 128) else self.prefill_chunk;
+        const eff_chunk: u32 = if (self.activeArbiter().isAudioActive()) @min(self.prefill_chunk, 128) else self.prefill_chunk;
         const max_c: usize = if (self.prefill_gpu != null) eff_chunk else 1;
         const raw_chunk = @min(max_c, remaining);
         const chunk = if (self.prefill_gpu != null) Self.prefill_ladder.snap(raw_chunk) else raw_chunk;

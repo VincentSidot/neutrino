@@ -226,6 +226,58 @@ pub const DaemonConfig = struct {
     rerank_model: ?[]const u8 = null,
     rag_ttl_s: u64 = 120,
     guard_model: ?[]const u8 = null,
+
+    /// True when at least one GPU-backed auxiliary engine is configured (requires a
+    /// persistent daemon-level CUDA context so pinned host buffers stay valid across LLM swaps).
+    pub fn hasGpuAux(self: DaemonConfig) bool {
+        return self.stt_model != null or
+            self.tts_dir != null or
+            self.jev_model != null or
+            self.image_dit != null or
+            self.image2_dit != null or
+            self.embed_model != null or
+            self.rerank_model != null;
+    }
+
+    /// Materializes shared daemon + auxiliary settings into a `ServeConfig` view for `AuxEngines.open`.
+    pub fn toAuxServeConfig(self: DaemonConfig) config.ServeConfig {
+        return .{
+            .host = self.host,
+            .port = self.port,
+            .api_key = self.api_key,
+            .ui_dir = self.ui_dir,
+            .log_level = self.log_level,
+            .model = "",
+            .auto_vram = self.auto_vram,
+            .vram_ceiling = self.vram_ceiling,
+            .vram_max = self.vram_max,
+            .vram_policy = self.vram_policy,
+            .kv_disk_dir = self.kv_disk_dir,
+            .kv_disk_max_gib = self.kv_disk_max_gib,
+            .stt_model = self.stt_model,
+            .stt_ttl_s = self.stt_ttl_s,
+            .tts_dir = self.tts_dir,
+            .tts_mimi = self.tts_mimi,
+            .tts_voices_dir = self.tts_voices_dir,
+            .tts_lexicon = self.tts_lexicon,
+            .tts_voice = self.tts_voice,
+            .tts_ttl_s = self.tts_ttl_s,
+            .jev_model = self.jev_model,
+            .jev_ttl_s = self.jev_ttl_s,
+            .image_dit = self.image_dit,
+            .image_te = self.image_te,
+            .image_vae = self.image_vae,
+            .image_tokenizer = self.image_tokenizer,
+            .image2_dit = self.image2_dit,
+            .image2_vae = self.image2_vae,
+            .image2_te = self.image2_te,
+            .image2_tokenizer = self.image2_tokenizer,
+            .embed_model = self.embed_model,
+            .rerank_model = self.rerank_model,
+            .rag_ttl_s = self.rag_ttl_s,
+            .guard_model = self.guard_model,
+        };
+    }
 };
 
 /// Options controlling `loadDaemonConfig`.

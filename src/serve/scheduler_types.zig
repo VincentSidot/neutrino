@@ -1,6 +1,7 @@
 //! Public and internal data structures for `ContinuousScheduler` (`#89`).
 
 const std = @import("std");
+const cuda = @import("cuda");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
@@ -8,6 +9,7 @@ const decode_policy = @import("decode_policy.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const elastic_moe = @import("elastic_moe.zig");
+const vram_arbiter = @import("vram_arbiter.zig");
 const common = @import("common.zig");
 const mm_vision = @import("mm_vision.zig");
 const later = @import("later.zig");
@@ -98,6 +100,10 @@ pub const Config = struct {
     kv_disk_dir: ?[]const u8 = null,
     /// Maximum L3 disk cache size in bytes when `kv_disk_dir != null` (default `24 GiB`).
     kv_disk_max_bytes: u64 = 24 * (1 << 30),
+    /// Optional daemon-owned CUDA context (`null` = create and own a private context, `#148`).
+    external_context: ?cuda.Context = null,
+    /// Optional daemon-owned `VramArbiter` shared with auxiliary engines (`null` = own private arbiter, `#148`).
+    external_arbiter: ?*vram_arbiter.VramArbiter = null,
 };
 
 /// Opaque unique identifier assigned to each submitted request.

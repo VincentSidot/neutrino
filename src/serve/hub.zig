@@ -320,7 +320,7 @@ pub const MultiClientHub = struct {
         sched.bindArbiterElastic();
         const ps = sched.poolStats();
         const es = sched.elasticStats();
-        sched.arbiter.configureAutoVram(
+        sched.activeArbiter().configureAutoVram(
             config.auto_vram and es != null,
             config.vram_high_water_mib,
             config.max_vram_ceiling_mib,
@@ -464,14 +464,14 @@ pub const MultiClientHub = struct {
             self.vram_ceiling_mib = std.math.clamp(ceil, @as(u64, 4096), hard_ceil);
             self.auto_vram_enabled = req_b.auto_vram orelse true;
             self.low_water_since = null;
-            self.sched.arbiter.setBounds(self.vram_ceiling_mib, null, null, null, self.auto_vram_enabled);
+            self.sched.activeArbiter().setBounds(self.vram_ceiling_mib, null, null, null, self.auto_vram_enabled);
             const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
             return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
         }
         if (req_b.target_moe_mib) |manual_moe| {
             self.auto_vram_enabled = req_b.auto_vram orelse false;
             self.low_water_since = null;
-            self.sched.arbiter.setBounds(null, null, null, null, self.auto_vram_enabled);
+            self.sched.activeArbiter().setBounds(null, null, null, null, self.auto_vram_enabled);
             // Clamp manual growth so total card VRAM cannot exceed `max_vram_ceiling_mib` (#44).
             const safe_moe = blk: {
                 const mi = cuda.memInfo() catch break :blk manual_moe;
@@ -489,7 +489,7 @@ pub const MultiClientHub = struct {
         if (req_b.auto_vram) |en| {
             self.auto_vram_enabled = en;
             self.low_water_since = null;
-            self.sched.arbiter.setBounds(null, null, null, null, en);
+            self.sched.activeArbiter().setBounds(null, null, null, null, en);
             if (en) {
                 const target_moe = self.computeTargetMoeForCeiling(self.vram_ceiling_mib, es);
                 return self.sched.setVramBudget(target_moe, req_b.policy, req_b.sync_hydrate);
@@ -502,7 +502,8 @@ pub const MultiClientHub = struct {
         self.sched.bindArbiterElastic();
         const ts = std.Io.Clock.awake.now(self.io);
         const now_ms: i64 = @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
-        const tick = self.sched.arbiter.tickAutoVram(now_ms);
+        const arb = self.sched.activeArbiter();
+        const tick = arb.tickAutoVram(now_ms);
         if (tick.card_total_mib > 0) {
             self.sched.vram_used_mib = tick.card_used_mib;
             self.sched.vram_total_mib = tick.card_total_mib;
@@ -510,12 +511,12 @@ pub const MultiClientHub = struct {
         if (tick.shrunk_moe) {
             vram_log.info(
                 "shrink (ceil={d} MiB): card={d} MiB -> moe={d} MiB",
-                .{ self.sched.arbiter.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
+                .{ arb.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
             );
         } else if (tick.grew_moe) {
             vram_log.info(
                 "grow (ceil={d} MiB): card={d} MiB -> moe={d} MiB (async hydrate)",
-                .{ self.sched.arbiter.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
+                .{ arb.vram_ceiling_mib, tick.card_used_mib, tick.new_moe_mib },
             );
         }
         self.updateTelemetry(0, ema_decode_tps, ema_prefill_tps);
@@ -757,27 +758,29 @@ pub const MultiClientHub = struct {
                     .set_vram_budget => |b| if (self.applyVramControl(b)) |br| .{ .vram_budget = br } else |err| .{ .err = err },
                     .get_vram_status => blk: {
                         self.sched.bindArbiterElastic();
-                        break :blk .{ .vram_status = self.sched.arbiter.statusSnapshot() };
+                        break :blk .{ .vram_status = self.sched.activeArbiter().statusSnapshot() };
                     },
                     .set_vram_policy => |pol| blk: {
                         self.sched.bindArbiterElastic();
-                        if (pol.preset) |pr| _ = self.sched.arbiter.applyPreset(pr);
-                        self.sched.arbiter.setBounds(pol.ceiling_mib, pol.moe_min_mib, pol.kv_hot_min_mib, pol.max_pinned_mib, pol.auto_vram);
-                        if (pol.ceiling_mib != null) self.vram_ceiling_mib = self.sched.arbiter.vram_ceiling_mib;
-                        if (pol.auto_vram != null) self.auto_vram_enabled = self.sched.arbiter.auto_vram_enabled;
-                        for (pol.modes) |mu| self.sched.arbiter.setResourceMode(mu.res, mu.mode);
-                        for (pol.evict) |ev_r| _ = self.sched.arbiter.evictResource(ev_r);
+                        const arb = self.sched.activeArbiter();
+                        if (pol.preset) |pr| _ = arb.applyPreset(pr);
+                        arb.setBounds(pol.ceiling_mib, pol.moe_min_mib, pol.kv_hot_min_mib, pol.max_pinned_mib, pol.auto_vram);
+                        if (pol.ceiling_mib != null) self.vram_ceiling_mib = arb.vram_ceiling_mib;
+                        if (pol.auto_vram != null) self.auto_vram_enabled = arb.auto_vram_enabled;
+                        for (pol.modes) |mu| arb.setResourceMode(mu.res, mu.mode);
+                        for (pol.evict) |ev_r| _ = arb.evictResource(ev_r);
                         const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
-                        for (pol.preload) |pl_r| _ = self.sched.arbiter.preloadResource(pl_r, now_ms);
-                        break :blk .{ .vram_status = self.sched.arbiter.statusSnapshot() };
+                        for (pol.preload) |pl_r| _ = arb.preloadResource(pl_r, now_ms);
+                        break :blk .{ .vram_status = arb.statusSnapshot() };
                     },
                     .set_vram_workflows => |wf| blk: {
+                        const arb = self.sched.activeArbiter();
                         if (wf.preset) |pr| {
-                            _ = self.sched.arbiter.applyWorkflowPreset(pr, wf.replace);
+                            _ = arb.applyWorkflowPreset(pr, wf.replace);
                         } else {
-                            _ = self.sched.arbiter.setWorkflowRules(wf.rules, wf.replace, wf.reset_learning);
+                            _ = arb.setWorkflowRules(wf.rules, wf.replace, wf.reset_learning);
                         }
-                        break :blk .{ .vram_status = self.sched.arbiter.statusSnapshot() };
+                        break :blk .{ .vram_status = arb.statusSnapshot() };
                     },
                     .get_cache_stats => .{ .cache_stats = self.sched.cacheStats() },
                     .evict_cache_namespace => |ns_hash| .{ .cache_evicted = self.sched.evictCacheNamespace(ns_hash) },

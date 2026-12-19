@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const log = std.log.scoped(.safetensors);
 const quant = @import("quant");
 const safetensors = @import("safetensors.zig");
 
@@ -298,9 +299,15 @@ pub const SafetensorsLoader = struct {
         };
     }
 
-    /// Unmaps every shard and frees all host metadata.
+    /// Unmaps every shard (hinting `MADV_DONTNEED` on Linux so PTEs drop immediately)
+    /// and frees all host metadata.
     pub fn deinit(self: *SafetensorsLoader) void {
         for (self.shards) |*sh| {
+            if (comptime builtin.os.tag == .linux) {
+                std.posix.madvise(@constCast(sh.mapped.ptr), sh.mapped.len, std.posix.MADV.DONTNEED) catch |err| {
+                    log.debug("madvise DONTNEED failed on shard {s}: {t}", .{ sh.name, err });
+                };
+            }
             std.posix.munmap(sh.mapped);
             sh.sf.deinit();
             self.gpa.free(sh.name);

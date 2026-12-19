@@ -330,10 +330,11 @@ pub fn dispatchRequestWithCancel(
     if (method == .POST and std.mem.startsWith(u8, path, "/v1/")) {
         const is_fork = std.mem.startsWith(u8, path, "/v1/sessions/") and std.mem.endsWith(u8, path, "/fork");
         const is_cancel = std.mem.eql(u8, path, "/v1/cancel");
+        const is_unload = std.mem.eql(u8, path, "/v1/models/unload");
         const is_audio_upload = std.mem.eql(u8, path, "/v1/audio/transcriptions") or
             std.mem.eql(u8, path, "/v1/audio/speech/stream") or
             std.mem.eql(u8, path, "/v1/audio/decide");
-        if (!is_fork and !is_cancel and !is_audio_upload and !transport.isJsonContentType(req.head.content_type)) {
+        if (!is_fork and !is_cancel and !is_unload and !is_audio_upload and !transport.isJsonContentType(req.head.content_type)) {
             if (control) {
                 try transport.respondControlError(req, .unsupported_media_type, "Content-Type must be application/json");
             } else {
@@ -365,8 +366,18 @@ pub fn dispatchRequestWithCancel(
         return;
     }
 
-    if (method == .GET and std.mem.eql(u8, path, "/v1/models")) {
+    if (method == .GET and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
         try control_http.handleModels(gpa, backend, req);
+        return;
+    }
+
+    if (method == .POST and (std.mem.eql(u8, path, "/v1/models/load") or std.mem.eql(u8, path, "/models/load"))) {
+        try control_http.handleModelLoad(gpa, backend, req);
+        return;
+    }
+
+    if (method == .POST and (std.mem.eql(u8, path, "/v1/models/unload") or std.mem.eql(u8, path, "/models/unload"))) {
+        try control_http.handleModelUnload(gpa, backend, req);
         return;
     }
 

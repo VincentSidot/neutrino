@@ -44,6 +44,19 @@ fn resolveSampling(
     };
 }
 
+fn respondModelAcquireError(
+    req: *std.http.Server.Request,
+    err: llm_backend.ModelOpError,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownModel => try transport.respondError(req, .not_found, "unknown model"),
+        error.NoModelLoaded => try transport.respondError(req, .service_unavailable, "no model loaded (use POST /v1/models/load)"),
+        error.ModelBusy => try transport.respondError(req, .conflict, "model swap blocked by active requests"),
+        error.LoadFailed => try transport.respondError(req, .internal_server_error, "failed to load requested model"),
+    }
+}
+
 /// Handles `POST /v1/chat/completions` (streaming SSE and non-streaming JSON,
 /// multimodal `image_url`, reasoning split, and OpenAI tool calling) for any
 /// `LlmBackend` (`#126`).
@@ -86,6 +99,12 @@ pub fn handleChatCompletions(
         try transport.respondError(req, .bad_request, "messages must not be empty");
         return;
     }
+
+    const model_lease = backend.ensureModelLoaded(payload.model) catch |err| {
+        try respondModelAcquireError(req, err);
+        return;
+    };
+    defer model_lease.release();
 
     // Raw decoded RGB pixel buffers stay on `gpa` because `MultiClientHub.generate`
     // may transfer ownership of `img.pixels` to the GPU scheduler thread.
@@ -374,6 +393,11 @@ pub fn handleCompletions(
         return;
     };
     const payload = parsed.value;
+    const model_lease = backend.ensureModelLoaded(payload.model) catch |err| {
+        try respondModelAcquireError(req, err);
+        return;
+    };
+    defer model_lease.release();
     const info = backend.modelInfo();
 
     const prompt_ids = backend.encodeText(ra, payload.prompt, true) catch |err| switch (err) {

@@ -26,7 +26,7 @@ const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image"
 const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 const rag_kernel_image: [:0]const u8 = @embedFile("rag_kernel_image");
 
-const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.nemochonk_backend.Error || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error || rag.engine.Error || guard.deberta_cpu.Error;
+const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.nemochonk_backend.Error || serve.model_manager.Error || serve.llm_backend.ModelOpError || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error || rag.engine.Error || guard.deberta_cpu.Error;
 
 /// Shared container owning optional auxiliary multimodal engines (STT/TTS/Jev/ImageGen)
 /// registered with a `VramArbiter` (used by both Qwen4 multi-client and NemoChonk modes).
@@ -299,13 +299,74 @@ pub fn main(init: std.process.Init) Error!void {
             serve.daemon_config.printModelCatalog(io, &loaded_daemon.?);
             return;
         }
-        cfg = try loaded_daemon.?.toServeConfig(dcli.model_id, caps, true);
-        if (cfg.log_level) |spec| try serve.log.configure(spec, no_color);
-        log.info("loaded daemon config from {s} ({d} model preset(s) in {s})", .{
-            loaded_daemon.?.daemon_path,
-            loaded_daemon.?.models.len,
-            loaded_daemon.?.models_dir,
+        const d = loaded_daemon.?.daemon;
+        if (d.log_level) |spec| try serve.log.configure(spec, no_color);
+        log.info(
+            "starting Neutrino Unified AI Daemon from {s} ({d} preset(s) in {s}, idle_unload={d}s, autoload={}, vram_ceiling={d} MiB)",
+            .{
+                loaded_daemon.?.daemon_path,
+                loaded_daemon.?.models.len,
+                loaded_daemon.?.models_dir,
+                d.idle_unload_s,
+                d.autoload_on_request,
+                d.vram_ceiling,
+            },
+        );
+
+        const persistent_cuda = d.hasGpuAux();
+        const mgr = try serve.model_manager.ModelManagerBackend.init(gpa, io, &loaded_daemon.?, .{
+            .main = main_images,
+            .mtp = mtp_images,
+            .prefill = prefill_images,
+            .vision = vision_kernel_image,
+        }, .{
+            .persistent_cuda = persistent_cuda,
+            .enable_cuda = true,
         });
+        defer mgr.deinit();
+
+        var aux: AuxEngines = .{};
+        defer aux.deinit(gpa);
+        try aux.open(gpa, io, d.toAuxServeConfig(), mgr.activeArbiter());
+
+        var dma_worker: ?serve.vram_dma_worker.DmaWorker = null;
+        if (mgr.cudaContext()) |ctx| {
+            dma_worker = serve.vram_dma_worker.DmaWorker.init(io);
+            try dma_worker.?.start(mgr.activeArbiter(), ctx);
+        }
+        defer if (dma_worker) |*dw| dw.stop();
+
+        const initial_model_id = dcli.model_id orelse d.default_model;
+        const default_effort = if (initial_model_id) |mid|
+            if (loaded_daemon.?.findModel(mid)) |preset| preset.reasoning_effort else .high
+        else
+            .high;
+
+        const http_cfg: serve.http.Config = .{
+            .host = d.host,
+            .port = d.port,
+            .default_reasoning_effort = default_effort,
+            .auto_vram = d.auto_vram,
+            .vram_high_water_mib = d.vram_ceiling,
+            .vram_low_water_mib = if (d.vram_ceiling > 800) d.vram_ceiling - 800 else d.vram_ceiling,
+            .ui_dir = d.ui_dir,
+            .api_key = d.api_key,
+            .max_vram_ceiling_mib = d.vram_max,
+            .audio_ctx = aux.audioCtx(),
+            .image_ctx = aux.imageCtx(),
+            .rag_ctx = aux.ragCtx(),
+            .guard_ctx = aux.guardCtx(),
+        };
+        mgr.setHttpConfig(http_cfg);
+
+        if (initial_model_id) |mid| {
+            try mgr.loadModel(mid);
+        } else {
+            log.info("daemon ready unloaded (0 MiB LLM VRAM); load via POST /v1/models/load or inference request", .{});
+        }
+
+        try serve.http.serveHttp(gpa, io, mgr.asLlmBackend(), http_cfg);
+        return;
     } else {
         var loaded = try serve.config.loadFromArgs(gpa, io, args, .{
             .default_model_path = serve_options.default_model_path,

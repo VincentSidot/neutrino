@@ -425,6 +425,19 @@ pub fn handleScoreBackend(
     req: *std.http.Server.Request,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const model_lease = backend.ensureModelLoaded(null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoModelLoaded => {
+            try transport.respondError(req, .service_unavailable, "no model loaded (use POST /v1/models/load)");
+            return;
+        },
+        else => {
+            try transport.respondError(req, .internal_server_error, "failed to acquire model for vision scoring");
+            return;
+        },
+    };
+    defer model_lease.release();
+
     if (!backend.hasVision() or !backend.capabilities().vqa_score) {
         try transport.respondError(req, .not_implemented, "vision scoring requires a vision-enabled backend");
         return;

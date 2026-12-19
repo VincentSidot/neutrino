@@ -171,6 +171,7 @@ pub fn Scheduler(comptime Spec: type) type {
         /// Lazy GGUF `token_embd.weight` reader for training-free LaTER (`#99`; `null` until used).
         later_reader: ?later.TokenEmbdReader = null,
         context: cuda.Context,
+        owns_context: bool = true,
         /// GGUF BPE tokenizer (public for callers encoding chat templates / prompts).
         tok: tokenizer.Tokenizer,
         ple: if (Spec.has_ple) PleSource else void,
@@ -229,6 +230,7 @@ pub fn Scheduler(comptime Spec: type) type {
         moe_log_buf: []u32 = &.{},
         // Unified auxiliary GPU VRAM residency manager (`vision`, `stt`, `tts`, `#72`).
         arbiter: vram_arbiter.VramArbiter,
+        ext_arbiter: ?*vram_arbiter.VramArbiter = null,
         // Optional ephemeral GPU vision encoder (`--mmproj`, `#67`, 0 MiB VRAM at rest)
         // + 64 MiB host-RAM LRU cache of encoded image embeddings (0 MiB VRAM, 0 ms repeat turns).
         vision_enc: ?vision.VisionEncoder = null,
@@ -537,9 +539,14 @@ pub fn Scheduler(comptime Spec: type) type {
             return null;
         }
 
+        /// Returns the active `VramArbiter` (daemon-shared when provided, else local).
+        pub fn activeArbiter(self: *Self) *vram_arbiter.VramArbiter {
+            return self.ext_arbiter orelse &self.arbiter;
+        }
+
         /// Returns live auxiliary GPU residency telemetry (`vision`, `stt`, `tts`, `#72`).
         pub fn auxTelemetry(self: *Self) vram_arbiter.Snapshot {
-            return self.arbiter.snapshot();
+            return self.activeArbiter().snapshot();
         }
 
         /// Evicts any idle TTL-resident auxiliary GPU engines and restores MoE VRAM slabs (`#72`).
@@ -547,13 +554,14 @@ pub fn Scheduler(comptime Spec: type) type {
             self.bindArbiterElastic();
             const ts = std.Io.Clock.awake.now(self.io);
             const now_ms: i64 = @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
-            return self.arbiter.tickEvictions(now_ms);
+            return self.activeArbiter().tickEvictions(now_ms);
         }
 
         /// Binds `arbiter` to live `cuda.memInfo()` and the active `ElasticExpertPool`
         /// so all VRAM decisions go through one sovereign controller (`#88`).
         pub fn bindArbiterElastic(self: *Self) void {
-            self.arbiter.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+            const arb = self.activeArbiter();
+            arb.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
             if (comptime Spec.is_moe) {
                 if (self.elastic_pool != null) {
                     const adapter = struct {
@@ -574,7 +582,7 @@ pub fn Scheduler(comptime Spec: type) type {
                             }
                         }
                     };
-                    self.arbiter.setElasticHook(.{
+                    arb.setElasticHook(.{
                         .ctx = self,
                         .currentMoeMib = adapter.current,
                         .setMoeMib = adapter.set,
@@ -585,7 +593,7 @@ pub fn Scheduler(comptime Spec: type) type {
                     return;
                 }
             }
-            self.arbiter.setElasticHook(null);
+            arb.setElasticHook(null);
         }
 
         /// Returns combined L2 (`RadixPageCache`) and L3 (`DiskCache`) telemetry (`#68`, `#69`).
@@ -924,7 +932,7 @@ pub fn Scheduler(comptime Spec: type) type {
             }
 
             const remaining = prefill_end - req.pos;
-            const eff_chunk: u32 = if (self.arbiter.isAudioActive()) @min(self.prefill_chunk, 128) else self.prefill_chunk;
+            const eff_chunk: u32 = if (self.activeArbiter().isAudioActive()) @min(self.prefill_chunk, 128) else self.prefill_chunk;
             const max_c: usize = if (self.prefill_gpu != null) eff_chunk else 1;
             var chunk = @min(max_c, remaining);
 

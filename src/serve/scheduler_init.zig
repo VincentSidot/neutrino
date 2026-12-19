@@ -69,10 +69,17 @@ pub fn init(
         @as(void, {});
     errdefer if (comptime spec.has_ple) ple.deinit(gpa, io);
 
-    try cuda.init();
+    const owns_ctx = config.external_context == null;
+    var context: cuda.Context = if (config.external_context) |ext| blk: {
+        try ext.setCurrent();
+        break :blk ext;
+    } else blk: {
+        try cuda.init();
+        const dev = try cuda.Device.get(0);
+        break :blk try cuda.Context.create(dev, .{});
+    };
+    errdefer if (owns_ctx) release(context.destroy());
     const device = try cuda.Device.get(0);
-    var context = try cuda.Context.create(device, .{});
-    errdefer release(context.destroy());
     const sms: u32 = @intCast(try device.attribute(.multiprocessor_count));
 
     var main_gpu = blk: {
@@ -269,12 +276,13 @@ pub fn init(
         @max(1, @min(config.prefill_chunk, prefill_rows));
 
     var arbiter = vram_arbiter.VramArbiter.init(io, config.vram_limit >> 20);
+    const target_arb: *vram_arbiter.VramArbiter = config.external_arbiter orelse &arbiter;
     var vision_enc: ?vision.VisionEncoder = null;
     if (config.mmproj_path) |mp| {
         if (config.vision_kernel_image) |vk| {
             var enc = try vision.VisionEncoder.open(gpa, io, mp, vk);
             enc.vram_ceiling_bytes = config.vram_limit;
-            arbiter.register(.vision, .{
+            target_arb.register(.vision, .{
                 .initial_state = .pinned_host,
                 .pinned_bytes = enc.weights_bytes,
                 .idle_ttl_ms = 0,
@@ -293,6 +301,7 @@ pub fn init(
         .model_name = model_name,
         .model_path = model_path_owned,
         .context = context,
+        .owns_context = owns_ctx,
         .tok = tok,
         .ple = ple,
         .main_gpu = main_gpu,
@@ -317,6 +326,7 @@ pub fn init(
         .elastic_pool = elastic_pool,
         .moe_log_buf = moe_log_buf,
         .arbiter = arbiter,
+        .ext_arbiter = config.external_arbiter,
         .vision_enc = vision_enc,
     };
 }
@@ -359,9 +369,14 @@ pub fn deinit(self: anytype) void {
     self.main_gpu.deinit();
     if (comptime spec.has_ple) self.ple.deinit(self.gpa, self.io);
     self.tok.deinit();
+    if (self.ext_arbiter) |arb| {
+        arb.setElasticHook(null);
+    }
     if (self.later_reader) |*lr| lr.deinit(self.gpa, self.io);
     self.gpa.free(self.model_path);
     self.gpa.free(self.model_name);
-    release(self.context.destroy());
+    if (self.owns_context) {
+        release(self.context.destroy());
+    }
     self.* = undefined;
 }

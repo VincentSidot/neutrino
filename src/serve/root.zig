@@ -73,12 +73,15 @@ pub const http_transport = @import("http_transport.zig");
 pub const llm_backend = @import("llm_backend.zig");
 /// `LlmBackend` serving adapter for NemoChonk-Nano-95B-A7B (`#121`, `#126`).
 pub const nemochonk_backend = @import("nemochonk_backend.zig");
+/// Dynamic multi-model lifecycle manager for `--daemon` hot load/unload/swap (`#148`).
+pub const model_manager = @import("model_manager.zig");
 /// OpenAI-compatible HTTP/1.1 + SSE server.
 pub const http = @import("http.zig");
 
 test {
     _ = config;
     _ = daemon_config;
+    _ = model_manager;
     _ = log;
     _ = common;
     _ = sampler;

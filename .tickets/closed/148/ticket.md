@@ -1,7 +1,7 @@
 ---
 id: 148
 title: Unified AI Daemon: ModelManagerBackend hot load/unload/swap (NemoChonk <-> Qwen4 <-> 0 MiB) + RAM/VRAM governor
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: lot21-daemon
@@ -35,6 +35,7 @@ Implement `ModelManagerBackend` (`src/serve/model_manager.zig`) implementing `Ll
 
 - 2026-12-19 created (OPEN)
 - 2026-12-19 depends -> 147
+- 2026-12-19 OPEN -> CLOSED: Implemented ModelManagerBackend (src/serve/model_manager.zig) + LlmBackend lifecycle hooks + POST /v1/models/{load,unload} + shared daemon CUDA context/VramArbiter + Linux madvise/posix_fadvise RAM reclamation + idle_unload_s watchdog. Verified live RTX 3090 E2E: unloaded boot 1.61s (+263 MiB CUDA ctx for 8 aux engines), Guard 24ms & RAG alive unloaded, NemoChonk-95B load 1.77s (21360 MiB), hot auto-swap NemoChonk->Qwen4-35B 29.44s (20760 MiB peak <= 22 GiB), unload 2.74s back to 3275 MiB VRAM & 10089 MiB RAM (0 MiB leak). tools/qa.py --fast all green.
 
 ## Attachments
 

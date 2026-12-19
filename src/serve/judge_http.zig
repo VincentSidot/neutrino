@@ -341,6 +341,19 @@ pub fn handleJudge(
         }
     }
 
+    const model_lease = backend.ensureModelLoaded(null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoModelLoaded => {
+            try transport.respondError(req, .service_unavailable, "no model loaded for /v1/judge (use POST /v1/models/load)");
+            return;
+        },
+        else => {
+            try transport.respondError(req, .internal_server_error, "failed to acquire model for /v1/judge");
+            return;
+        },
+    };
+    defer model_lease.release();
+
     const id_a = resolveSingleToken(backend, ra, "Yes", " Yes") orelse {
         try transport.respondError(req, .internal_server_error, "judge failed to resolve ALLOW probe token");
         return;

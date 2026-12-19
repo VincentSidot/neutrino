@@ -269,7 +269,7 @@ pub fn encodeAndSpliceImages(
         // Sync backbone stream before borrowing elastic slabs / allocating ephemeral vision arena.
         try self.main_gpu.wait();
         self.bindArbiterElastic();
-        const fresh = try ve.encodeBatch(self.gpa, self.io, miss_imgs.items, null, self.arbiter.asResourceHook(.vision));
+        const fresh = try ve.encodeBatch(self.gpa, self.io, miss_imgs.items, null, self.activeArbiter().asResourceHook(.vision));
         defer self.gpa.free(fresh);
         for (fresh, miss_indices.items) |enc, dst_i| {
             encoded[dst_i] = enc;

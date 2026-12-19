@@ -91,7 +91,8 @@ fn parseMeminfoKib(rest: []const u8) ?u64 {
     return std.fmt.parseInt(u64, trimmed[0..end], 10) catch null;
 }
 
-fn readSystemRamMib(io: std.Io) SystemRamMib {
+/// Reads current system host RAM usage (`MemTotal` and `MemTotal - MemAvailable`) on Linux.
+pub fn readSystemRamMib(io: std.Io) SystemRamMib {
     if (comptime builtin.os.tag != .linux) return .{};
     const file = std.Io.Dir.openFileAbsolute(io, "/proc/meminfo", .{}) catch return .{};
     defer file.close(io);
@@ -193,12 +194,18 @@ pub fn handleHealth(
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
 }
 
-/// Handles `GET /v1/models` returning OpenAI-compatible model metadata.
+/// Handles `GET /v1/models` and `GET /models` returning OpenAI/router-compatible model metadata.
+/// Never triggers model autoload (`#148`).
 pub fn handleModels(
     gpa: Allocator,
     backend: LlmBackend,
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    if (try backend.listModelsJson(gpa)) |custom_json| {
+        defer gpa.free(custom_json);
+        try req.respond(custom_json, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        return;
+    }
     const active_model = backend.modelName();
     const has_vis = backend.hasVision();
     const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
@@ -214,6 +221,95 @@ pub fn handleModels(
         .{ backend.maxContext(), input_json, has_vis },
     );
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+}
+
+fn respondControlModelOpError(
+    req: *std.http.Server.Request,
+    err: llm_backend.ModelOpError,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownModel => try transport.respondControlError(req, .not_found, "unknown model id"),
+        error.ModelBusy => try transport.respondControlError(req, .conflict, "model busy or unload unsupported in single-model mode"),
+        error.NoModelLoaded => try transport.respondControlError(req, .service_unavailable, "no model currently loaded"),
+        error.LoadFailed => try transport.respondControlError(req, .internal_server_error, "failed to load model"),
+    }
+}
+
+/// Handles `POST /v1/models/load` and `POST /models/load` (`{"model":"<id>"}`, `#148`).
+pub fn handleModelLoad(
+    gpa: Allocator,
+    backend: LlmBackend,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+    defer gpa.free(body);
+
+    const Payload = struct { model: []const u8 };
+    const parsed = std.json.parseFromSlice(Payload, gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try transport.respondControlError(req, .bad_request, "expected JSON body {\"model\":\"<id>\"}");
+        return;
+    };
+    defer parsed.deinit();
+
+    if (parsed.value.model.len == 0) {
+        try transport.respondControlError(req, .bad_request, "model id must not be empty");
+        return;
+    }
+
+    backend.loadModel(parsed.value.model) catch |err| {
+        try respondControlModelOpError(req, err);
+        return;
+    };
+
+    var sfa = transport.StackFallback(256).init(gpa);
+    const a = sfa.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.appendSlice(a, "{\"success\":true,\"model\":");
+    try openai.appendJsonString(a, &out, parsed.value.model);
+    try out.appendSlice(a, "}\n");
+    try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+}
+
+/// Handles `POST /v1/models/unload` and `POST /models/unload` (`{"model":"<id>","force":false}` or empty, `#148`).
+pub fn handleModelUnload(
+    gpa: Allocator,
+    backend: LlmBackend,
+    req: *std.http.Server.Request,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    const body_opt = transport.readBodyLimited(gpa, req, 4096) catch null;
+    defer if (body_opt) |b| gpa.free(b);
+
+    const UnloadPayload = struct { model: ?[]const u8 = null, force: ?bool = null };
+    var target_model: ?[]const u8 = null;
+    var force = false;
+    var parsed_opt: ?std.json.Parsed(UnloadPayload) = null;
+    defer if (parsed_opt) |*p| p.deinit();
+
+    if (body_opt) |b| {
+        const trimmed = std.mem.trim(u8, b, " \t\r\n");
+        if (trimmed.len > 0) {
+            const parsed = std.json.parseFromSlice(UnloadPayload, gpa, trimmed, .{
+                .ignore_unknown_fields = true,
+            }) catch {
+                try transport.respondControlError(req, .bad_request, "invalid JSON payload for unload");
+                return;
+            };
+            parsed_opt = parsed;
+            target_model = parsed.value.model;
+            force = parsed.value.force orelse false;
+        }
+    }
+
+    backend.unloadModel(target_model, force) catch |err| {
+        try respondControlModelOpError(req, err);
+        return;
+    };
+
+    try req.respond("{\"success\":true}\n", .{ .status = .ok, .extra_headers = &transport.control_json_headers });
 }
 
 /// Formats `GET /v1/capabilities` JSON describing active LLM/Vision, Audio, and Image models (`#111`).

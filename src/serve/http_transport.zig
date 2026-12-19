@@ -75,7 +75,11 @@ pub fn isControlPath(path: []const u8) bool {
         std.mem.startsWith(u8, path, "/v1/sessions/") or
         std.mem.eql(u8, path, "/v1/cache") or
         std.mem.startsWith(u8, path, "/v1/cache/") or
-        std.mem.eql(u8, path, "/v1/cancel");
+        std.mem.eql(u8, path, "/v1/cancel") or
+        std.mem.eql(u8, path, "/v1/models/load") or
+        std.mem.eql(u8, path, "/v1/models/unload") or
+        std.mem.eql(u8, path, "/models/load") or
+        std.mem.eql(u8, path, "/models/unload");
 }
 
 /// True when `host` is a standard loopback hostname or literal address.

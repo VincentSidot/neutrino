@@ -136,6 +136,19 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
 4. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).
+5. **Neutrino Unified AI Daemon (`--daemon <daemon.zon>`, `src/serve/{daemon_config,model_manager}.zig`, `#147`, `#148`)**:
+   native split `daemon.zon` + `models.d/*.zon` per-architecture catalog (`--list-models`,
+   default port `13703`) backed by `ModelManagerBackend` with a single shared
+   `VramArbiter` + daemon `cuda.Context`, strict unload-before-load hot swapping
+   (`POST /v1/models/{load,unload}`, `/models/{load,unload}`, inference-only
+   `autoload_on_request`, zero autoload on any `GET`), Linux `madvise(MADV_DONTNEED)`
+   + `posix_fadvise(POSIX_FADV_DONTNEED)` weight page-cache reclamation, and automatic
+   `idle_unload_s` LLM release. Verified live on RTX 3090: boots unloaded with all 8
+   multimodal auxiliaries ready in **`1.61 s`** (`+263 MiB` shared CUDA ctx, `0 MiB`
+   LLM VRAM; CPU Guard `24 ms` & GPU RAG Embeddings live while unloaded), loads
+   `NemoChonk-Nano-95B-A7B` in **`1.77 s`** (`21,360 MiB`), hot auto-swaps
+   `NemoChonk -> Qwen4-35B-A3B` + responds in **`29.44 s`** (`20,760 MiB <= 22 GiB`),
+   and unloads in **`2.74 s`** back to baseline with **`0 MiB` LLM VRAM / host RAM leak**.
 
 ## Qwen4-35B-A3B
 

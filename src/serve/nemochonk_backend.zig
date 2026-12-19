@@ -76,6 +76,10 @@ pub const InitOptions = struct {
     kv_disk_dir: ?[]const u8 = null,
     /// Maximum disk footprint in bytes for `kv_disk_dir` (`--kv-disk-max-gib`).
     kv_disk_max_bytes: u64 = 24 * (1 << 30),
+    /// Optional daemon-owned CUDA context to share instead of creating/destroying a private one (`#148`).
+    external_context: ?cuda.Context = null,
+    /// Optional daemon-owned `VramArbiter` shared across hot-swapped models & auxiliaries (`#148`).
+    external_arbiter: ?*vram_arbiter.VramArbiter = null,
 };
 
 /// Live serving backend wrapping `NemoChonkEngine` (`ServeAdapter`), `TekkenTokenizer`,
@@ -84,9 +88,11 @@ pub const NemoChonkBackend = struct {
     gpa: Allocator,
     io: std.Io,
     context: cuda.Context,
+    owns_context: bool = true,
     tok: TekkenTokenizer,
     adapter: ServeAdapter,
     arbiter: vram_arbiter.VramArbiter,
+    ext_arbiter: ?*vram_arbiter.VramArbiter = null,
     model_dir: []u8,
     model_name: []u8,
     has_vision: bool = false,
@@ -132,10 +138,16 @@ pub const NemoChonkBackend = struct {
     /// Initializes CUDA context, loads Tekken v15 tokenizer & NemoChonk engine,
     /// and wires `VramArbiter` hooks for auxiliary engines.
     pub fn init(gpa: Allocator, io: std.Io, opts: InitOptions) Error!*NemoChonkBackend {
-        try cuda.init();
-        const dev = try cuda.Device.get(0);
-        var ctx = try cuda.Context.create(dev, .{});
-        errdefer ctx.destroy() catch |err| log.warn("nemochonk ctx destroy failed: {t}", .{err});
+        const owns_ctx = opts.external_context == null;
+        var ctx = if (opts.external_context) |ext| blk: {
+            try ext.setCurrent();
+            break :blk ext;
+        } else blk: {
+            try cuda.init();
+            const dev = try cuda.Device.get(0);
+            break :blk try cuda.Context.create(dev, .{});
+        };
+        errdefer if (owns_ctx) ctx.destroy() catch |err| log.warn("nemochonk ctx destroy failed: {t}", .{err});
 
         const tok_path = try std.Io.Dir.path.join(gpa, &.{ opts.model_dir, "tekken.json" });
         defer gpa.free(tok_path);
@@ -176,9 +188,12 @@ pub const NemoChonkBackend = struct {
         errdefer gpa.destroy(self);
 
         var arbiter = vram_arbiter.VramArbiter.init(io, opts.vram_ceiling_mib);
-        arbiter.configureAutoVram(opts.auto_vram, opts.vram_ceiling_mib, opts.vram_max_mib, 512, 2_000);
+        if (opts.external_arbiter == null) {
+            arbiter.configureAutoVram(opts.auto_vram, opts.vram_ceiling_mib, opts.vram_max_mib, 512, 2_000);
+        }
+        const target_arb = opts.external_arbiter orelse &arbiter;
         if (has_vision) {
-            arbiter.register(.vision, .{
+            target_arb.register(.vision, .{
                 .initial_state = .cold,
                 .mode = .ephemeral,
                 .pinned_bytes = 0,
@@ -191,9 +206,11 @@ pub const NemoChonkBackend = struct {
             .gpa = gpa,
             .io = io,
             .context = ctx,
+            .owns_context = owns_ctx,
             .tok = tok,
             .adapter = adapter,
             .arbiter = arbiter,
+            .ext_arbiter = opts.external_arbiter,
             .model_dir = dir_owned,
             .model_name = name_owned,
             .has_vision = has_vision,
@@ -224,15 +241,27 @@ pub const NemoChonkBackend = struct {
         return self;
     }
 
-    /// Releases GPU buffers, tokenizer, CUDA context, and backend allocation.
+    /// Returns the active `VramArbiter` (daemon-shared if configured, else local).
+    pub fn activeArbiter(self: *NemoChonkBackend) *vram_arbiter.VramArbiter {
+        return self.ext_arbiter orelse &self.arbiter;
+    }
+
+    /// Releases GPU buffers, tokenizer, CUDA context (when owned), and backend allocation.
     pub fn deinit(self: *NemoChonkBackend) void {
+        self.activeArbiter().setElasticHook(null);
+        if (self.ext_arbiter != null) {
+            // Restore generic CUDA memInfo hook so the daemon arbiter doesn't dereference freed `self`.
+            self.activeArbiter().setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+        }
         self.context.setCurrent() catch |err| log.warn("nemochonk deinit setCurrent failed: {t}", .{err});
         if (self.pixtral_enc) |*pe| pe.deinit();
         self.adapter.deinit();
         self.tok.deinit();
         self.gpa.free(self.model_name);
         self.gpa.free(self.model_dir);
-        self.context.destroy() catch |err| log.warn("nemochonk ctx destroy failed: {t}", .{err});
+        if (self.owns_context) {
+            self.context.destroy() catch |err| log.warn("nemochonk ctx destroy failed: {t}", .{err});
+        }
         self.gpa.destroy(self);
     }
 
@@ -246,11 +275,12 @@ pub const NemoChonkBackend = struct {
     }
 
     fn attachArbiterHooks(self: *NemoChonkBackend) void {
-        self.arbiter.setMemInfoHook(.{
+        const arb = self.activeArbiter();
+        arb.setMemInfoHook(.{
             .ctx = self,
             .queryFn = queryCardMemHook,
         });
-        self.arbiter.setElasticHook(.{
+        arb.setElasticHook(.{
             .ctx = self,
             .currentMoeMib = currentMoeMibHook,
             .setMoeMib = setMoeMibHook,
@@ -385,7 +415,7 @@ pub const NemoChonkBackend = struct {
             .moe_hit_rate = vb.hot_hit_pct / 100.0,
             .moe_policy = .wtinylfu,
             .vision_enabled = self.has_vision,
-            .aux = self.arbiter.snapshot(),
+            .aux = self.activeArbiter().snapshot(),
             .vram_breakdown = .{
                 .dense_mib = vb.dense_mib,
                 .kv_dsa_mib = vb.kv_dsa_mib,
@@ -565,11 +595,11 @@ pub const NemoChonkBackend = struct {
     }
 
     fn arbiterImpl(ptr: *anyopaque) ?*vram_arbiter.VramArbiter {
-        return &cast(ptr).arbiter;
+        return cast(ptr).activeArbiter();
     }
 
     fn vramStatusImpl(ptr: *anyopaque) ?vram_arbiter.StatusSnapshot {
-        return cast(ptr).arbiter.statusSnapshot();
+        return cast(ptr).activeArbiter().statusSnapshot();
     }
 
     fn elasticStatusImpl(ptr: *anyopaque) ?llm_backend.ElasticStatus {
@@ -602,14 +632,15 @@ pub const NemoChonkBackend = struct {
     ) llm_backend.ElasticResizeError!llm_backend.ElasticResizeResult {
         const self = cast(ptr);
         const t0 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const arb = self.activeArbiter();
         if (req.vram_ceiling_mib) |c| {
-            self.vram_ceiling_mib = @min(c, self.arbiter.hard_ceiling_mib);
+            self.vram_ceiling_mib = @min(c, arb.hard_ceiling_mib);
         }
         if (req.auto_vram) |av| {
             self.auto_vram = av;
         }
         if (req.vram_ceiling_mib != null or req.auto_vram != null) {
-            self.arbiter.setBounds(req.vram_ceiling_mib, null, null, null, req.auto_vram);
+            arb.setBounds(req.vram_ceiling_mib, null, null, null, req.auto_vram);
         }
         const target_moe = llm_backend.resolveTargetMoeMib(req, self.adapter.maxHotSlabsMib());
         if (target_moe) |m| {
@@ -636,14 +667,15 @@ pub const NemoChonkBackend = struct {
 
     fn applyVramPolicyImpl(ptr: *anyopaque, upd: llm_backend.VramPolicyUpdate) ?vram_arbiter.StatusSnapshot {
         const self = cast(ptr);
-        const st = llm_backend.applyPolicyToArbiter(&self.arbiter, self.io, upd);
-        if (upd.ceiling_mib != null) self.vram_ceiling_mib = self.arbiter.vram_ceiling_mib;
-        if (upd.auto_vram != null) self.auto_vram = self.arbiter.auto_vram_enabled;
+        const arb = self.activeArbiter();
+        const st = llm_backend.applyPolicyToArbiter(arb, self.io, upd);
+        if (upd.ceiling_mib != null) self.vram_ceiling_mib = arb.vram_ceiling_mib;
+        if (upd.auto_vram != null) self.auto_vram = arb.auto_vram_enabled;
         return st;
     }
 
     fn applyVramWorkflowsImpl(ptr: *anyopaque, upd: llm_backend.VramWorkflowsUpdate) ?vram_arbiter.StatusSnapshot {
-        return llm_backend.applyWorkflowsToArbiter(&cast(ptr).arbiter, upd);
+        return llm_backend.applyWorkflowsToArbiter(cast(ptr).activeArbiter(), upd);
     }
 
     fn wantsWatchdogImpl(_: *anyopaque, _: bool) bool {
@@ -652,8 +684,9 @@ pub const NemoChonkBackend = struct {
 
     fn tickAutoVramImpl(ptr: *anyopaque, now_ms: i64) void {
         const self = cast(ptr);
-        if (!self.auto_vram and !self.arbiter.auto_vram_enabled) return;
-        _ = self.arbiter.tickAutoVram(now_ms);
+        const arb = self.activeArbiter();
+        if (!self.auto_vram and !arb.auto_vram_enabled) return;
+        _ = arb.tickAutoVram(now_ms);
     }
 
     fn cancelActiveImpl(ptr: *anyopaque) bool {
@@ -688,11 +721,11 @@ pub const NemoChonkBackend = struct {
                 if (cs.raw_images.len > 0) {
                     if (!self.has_vision) break :blk .{ .err = error.VisionNotConfigured };
                     const est_bytes = vision.PixtralEncoder.estimateVramBytes(cs.raw_images, .q8_tf32);
-                    const lease = self.arbiter.acquire(.vision, est_bytes, self.nowMs());
+                    const lease = self.activeArbiter().acquire(.vision, est_bytes, self.nowMs());
                     if (!lease.granted) break :blk .{ .err = error.OutOfMemory };
                     vis_lease = lease;
                 }
-                defer if (vis_lease) |lease| self.arbiter.release(lease, false, self.nowMs());
+                defer if (vis_lease) |lease| self.activeArbiter().release(lease, false, self.nowMs());
 
                 self.engine_mu.lockUncancelable(self.io);
                 defer {
@@ -849,9 +882,9 @@ pub const NemoChonkBackend = struct {
         const no_id = nc_vision.resolveAnswerTokenId(&self.tok, ra, "No", " No") orelse return error.CallbackFailed;
 
         const est_bytes = vision.PixtralEncoder.estimateVramBytes(images, .q8_tf32);
-        const lease = self.arbiter.acquire(.vision, est_bytes, self.nowMs());
+        const lease = self.activeArbiter().acquire(.vision, est_bytes, self.nowMs());
         if (!lease.granted) return error.OutOfMemory;
-        defer self.arbiter.release(lease, false, self.nowMs());
+        defer self.activeArbiter().release(lease, false, self.nowMs());
 
         _ = self.queued_requests.fetchAdd(1, .acq_rel);
         self.engine_mu.lockUncancelable(self.io);
@@ -917,12 +950,12 @@ pub const NemoChonkBackend = struct {
         var vis_lease: ?vram_arbiter.Lease = null;
         if (raw_images.len > 0) {
             const est_bytes = vision.PixtralEncoder.estimateVramBytes(raw_images, .q8_tf32);
-            const lease = self.arbiter.acquire(.vision, est_bytes, self.nowMs());
+            const lease = self.activeArbiter().acquire(.vision, est_bytes, self.nowMs());
             if (!lease.granted) return error.VramLimitExceeded;
             vis_lease = lease;
         }
         defer if (vis_lease) |lease| {
-            self.arbiter.release(lease, false, self.nowMs());
+            self.activeArbiter().release(lease, false, self.nowMs());
         };
 
         if (gen_req_in.cancel_flag) |cf| if (cf.load(.acquire)) return .{ .prompt_tokens = @intCast(prompt_ids.len) };

@@ -806,7 +806,7 @@ fn uploadLinear(
                 },
                 .f16 => switch (fmt) {
                     .q8_0 => pool.quantizeF16ToQ80(ts.bytes, dst, rows, cols),
-                    .q4_0 => pool.quantizeF16ToQ40(ts.bytes, dst, rows, cols),
+                    .q4_0 => weights.safetensors_loader.quantizeF16ToQ40Parallel(ts.bytes, dst, rows, cols, pool.n_workers),
                     .q4_k => return error.UnsupportedDType,
                 },
                 else => return error.UnsupportedDType,
@@ -836,7 +836,7 @@ fn uploadLinear(
                     const dst = stage[0..n_bytes];
                     switch (t.format) {
                         .bf16 => pool.quantizeBf16ToQ40(raw, dst, rows, cols),
-                        .f16 => pool.quantizeF16ToQ40(raw, dst, rows, cols),
+                        .f16 => weights.safetensors_loader.quantizeF16ToQ40Parallel(raw, dst, rows, cols, pool.n_workers),
                         else => return error.UnsupportedDType,
                     }
                     try cuda.memory.copyHtoD(dev, dst);

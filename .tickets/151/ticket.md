@@ -19,6 +19,7 @@ Integrate generic `DFlash2Engine` (`#150`) into **NemoChonk-Nano-95B-A7B** (`Ten
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-19 note: NemoChonk DFlash-2 live on RTX 3090 (disable_native_mtp saves 944 MiB, .q8_0 IMMA.16832 drafter 820 MiB + 128 MiB KV <= 21.4 GiB card VRAM, 63/64 parity with 1-ULP near-tie on 'a' vs 'the', 1.58 tok/rd, 9.9 ms/rd draft) and Qwen4 Qwen4TapRunner [19,23,27,31,35] hooks landed with 0 PTX diff. Kept dflash_path commented out in live daemon presets until Pass-2 acceptance parity & Qwen4 W=8 decode loop land in #154.
 
 ## Attachments
 

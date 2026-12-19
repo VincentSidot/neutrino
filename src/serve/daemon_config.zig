@@ -116,14 +116,27 @@ pub const Qwen4ModelFile = struct {
     hybrid_cpu_threads: ?usize = null,
 };
 
+/// ZON/JSON schema for a Muse-Glimmer-1.5-30B (GGUF) model preset inside `models.d/*.zon`.
+pub const GlimmerModelFile = struct {
+    model: []const u8,
+    dflash_path: ?[]const u8 = null,
+    mmproj: ?[]const u8 = null,
+    ctx: ?u32 = null,
+    initial_kv_cap: ?u32 = null,
+    kv_mode: ?[]const u8 = null,
+    host_token_embd: ?bool = null,
+    prefill_chunk: ?u32 = null,
+};
+
 /// ZON/JSON schema for one per-model file inside `models.d/*.zon`.
-/// Exactly one architecture payload (`nemochonk` or `qwen4`) must be set.
+/// Exactly one architecture payload (`nemochonk`, `qwen4`, or `glimmer`) must be set.
 pub const ModelFileConfig = struct {
     id: []const u8,
     description: ?[]const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     nemochonk: ?NemoChonkModelFile = null,
     qwen4: ?Qwen4ModelFile = null,
+    glimmer: ?GlimmerModelFile = null,
 };
 
 /// Resolved NemoChonk preset parameters.
@@ -154,16 +167,30 @@ pub const Qwen4Spec = struct {
     hybrid_cpu_threads: usize = 0,
 };
 
+/// Resolved Muse-Glimmer-1.5-30B preset parameters.
+pub const GlimmerSpec = struct {
+    model: []const u8,
+    dflash_path: ?[]const u8 = null,
+    mmproj: ?[]const u8 = null,
+    ctx: u32 = 1_048_576,
+    initial_kv_cap: u32 = 65_536,
+    kv_mode: []const u8 = "auto",
+    host_token_embd: bool = true,
+    prefill_chunk: u32 = 64,
+};
+
 /// Tagged architecture payload for a resolved `ModelPreset`.
 pub const ModelArch = union(enum) {
     nemochonk: NemoChonkSpec,
     qwen4: Qwen4Spec,
+    glimmer: GlimmerSpec,
 
     /// Canonical architecture identifier string for `/v1/models` and logs.
     pub fn name(self: ModelArch) []const u8 {
         return switch (self) {
             .nemochonk => "nemochonk",
             .qwen4 => "qwen4",
+            .glimmer => "glimmer",
         };
     }
 };
@@ -406,6 +433,12 @@ pub const LoadedDaemonConfig = struct {
                 sc.vram_budget = q4.vram_budget;
                 sc.hybrid_cpu_moe = q4.hybrid_cpu_moe;
                 sc.hybrid_cpu_threads = q4.hybrid_cpu_threads;
+            },
+            .glimmer => |gl| {
+                sc.model = gl.model;
+                sc.dflash_path = gl.dflash_path;
+                sc.mmproj = gl.mmproj;
+                sc.prefill_chunk = gl.prefill_chunk;
             },
         }
 
@@ -703,11 +736,13 @@ fn resolveModelPreset(
     else
         .high;
 
-    const has_nc = raw.nemochonk != null;
-    const has_q4 = raw.qwen4 != null;
-    if (has_nc == has_q4) {
+    const arch_count: u8 =
+        @as(u8, @intFromBool(raw.nemochonk != null)) +
+        @as(u8, @intFromBool(raw.qwen4 != null)) +
+        @as(u8, @intFromBool(raw.glimmer != null));
+    if (arch_count != 1) {
         if (log_errors) {
-            log.err("model '{s}' ({s}) must specify exactly one architecture block (.nemochonk or .qwen4)", .{ raw.id, source_path });
+            log.err("model '{s}' ({s}) must specify exactly one architecture block (.nemochonk, .qwen4, or .glimmer)", .{ raw.id, source_path });
         }
         return error.InvalidConfig;
     }
@@ -748,8 +783,7 @@ fn resolveModelPreset(
             .vram_budget = nc.vram_budget orelse 0,
             .cpu_threads = nc.cpu_threads orelse 0,
         } };
-    } else blk: {
-        const q4 = raw.qwen4.?;
+    } else if (raw.qwen4) |q4| blk: {
         if (q4.model.len == 0) {
             if (log_errors) log.err("model '{s}' ({s}): qwen4.model must be non-empty", .{ raw.id, source_path });
             return error.InvalidConfig;
@@ -773,6 +807,32 @@ fn resolveModelPreset(
             .vram_budget = q4.vram_budget orelse 0,
             .hybrid_cpu_moe = q4.hybrid_cpu_moe orelse false,
             .hybrid_cpu_threads = q4.hybrid_cpu_threads orelse 0,
+        } };
+    } else blk: {
+        const gl = raw.glimmer.?;
+        if (gl.model.len == 0) {
+            if (log_errors) log.err("model '{s}' ({s}): glimmer.model must be non-empty", .{ raw.id, source_path });
+            return error.InvalidConfig;
+        }
+        const ctx = gl.ctx orelse 1_048_576;
+        if (ctx < 4096 or ctx > 1_048_576) {
+            if (log_errors) log.err("model '{s}' ({s}): glimmer.ctx ({d}) must be in 4096..1048576", .{ raw.id, source_path, ctx });
+            return error.InvalidConfig;
+        }
+        const kv_m = gl.kv_mode orelse "auto";
+        if (!std.mem.eql(u8, kv_m, "auto") and !std.mem.eql(u8, kv_m, "f16") and !std.mem.eql(u8, kv_m, "sealkv_q4_1")) {
+            if (log_errors) log.err("model '{s}' ({s}): invalid glimmer.kv_mode '{s}'", .{ raw.id, source_path, kv_m });
+            return error.InvalidConfig;
+        }
+        break :blk .{ .glimmer = .{
+            .model = try config.expandTilde(aa, gl.model, home),
+            .dflash_path = try expandOpt(aa, gl.dflash_path, home),
+            .mmproj = try expandOpt(aa, gl.mmproj, home),
+            .ctx = ctx,
+            .initial_kv_cap = gl.initial_kv_cap orelse 65_536,
+            .kv_mode = kv_m,
+            .host_token_embd = gl.host_token_embd orelse true,
+            .prefill_chunk = gl.prefill_chunk orelse 64,
         } };
     };
 

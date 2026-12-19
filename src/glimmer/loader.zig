@@ -29,8 +29,16 @@ pub const Error = error{
     UnsupportedTensorFormat,
     TensorShapeMismatch,
     VramLimitExceeded,
+    MmapFailed,
     OutOfMemory,
 } || cfg_mod.ConfigError || weights.gguf.ParseFileError || cuda.transfer.UploadError || cuda.Error;
+
+/// Options controlling weight residency during `planLayoutWithOptions` / `GlimmerWeights.loadWithOptions`.
+pub const LoadOptions = struct {
+    /// Keep untied `token_embd.weight` (`~721 MiB`) host-mmap'd instead of uploading to VRAM.
+    /// Automatically ignored if `output.weight` is absent (`tied_lm_head`).
+    host_token_embd: bool = false,
+};
 
 /// One linear weight tensor resident in GPU VRAM.
 pub const WeightTensor = struct {
@@ -92,6 +100,10 @@ pub const LayoutPlan = struct {
     layers: [cfg_mod.max_layers]LayerWeights,
     /// `true` if `output.weight` was absent and tied to `token_embd.weight`.
     tied_lm_head: bool,
+    /// `true` if `token_embd.weight` is kept host-mmap'd (`token_embd.dev_ptr == 0`, saves `~721 MiB` VRAM).
+    host_token_embd: bool,
+    /// Absolute byte offset of `token_embd.weight` in the GGUF file (for host mmap lookup).
+    token_embd_file_off: u64,
 
     /// Releases the span list allocated by `planLayout`.
     pub fn deinit(self: *LayoutPlan, gpa: Allocator) void {
@@ -100,7 +112,8 @@ pub const LayoutPlan = struct {
     }
 };
 
-/// GPU-resident Muse-Glimmer-1.5-30B weights backed by one contiguous CUDA allocation.
+/// GPU-resident Muse-Glimmer-1.5-30B weights backed by one contiguous CUDA allocation
+/// (plus an optional zero-VRAM read-only host `mmap` for `token_embd.weight`).
 pub const GlimmerWeights = struct {
     cfg: GlimmerConfig,
     arena_ptr: DevicePtr,
@@ -111,6 +124,10 @@ pub const GlimmerWeights = struct {
     output: WeightTensor,
     output_norm: NormTensor,
     layers: [cfg_mod.max_layers]LayerWeights,
+    /// Backing read-only `mmap` for host-resident `token_embd.weight` (`null` when resident on GPU).
+    host_embd_mmap: ?[]align(std.heap.page_size_min) const u8 = null,
+    /// Slice inside `host_embd_mmap` pointing directly to `token_embd.weight` payload bytes.
+    host_embd_bytes: []const u8 = &.{},
 
     /// Loads all Muse-Glimmer weights from `gguf_path` directly into GPU VRAM,
     /// checking `used_vram + total_vram_bytes <= vram_ceiling_bytes` before allocation.
@@ -120,11 +137,22 @@ pub const GlimmerWeights = struct {
         gguf_path: []const u8,
         vram_ceiling_bytes: u64,
     ) Error!GlimmerWeights {
+        return loadWithOptions(gpa, io, gguf_path, vram_ceiling_bytes, .{});
+    }
+
+    /// Loads Muse-Glimmer weights from `gguf_path` with explicit `LoadOptions` (e.g. `host_token_embd`).
+    pub fn loadWithOptions(
+        gpa: Allocator,
+        io: std.Io,
+        gguf_path: []const u8,
+        vram_ceiling_bytes: u64,
+        opts: LoadOptions,
+    ) Error!GlimmerWeights {
         var diag: weights.gguf.Diagnostic = .{};
         var header = try parseGgufPath(gpa, io, gguf_path, &diag);
         defer header.deinit();
 
-        var plan = try planLayout(gpa, &header);
+        var plan = try planLayoutWithOptions(gpa, &header, opts);
         defer plan.deinit(gpa);
 
         try cuda.transfer.checkVramCeiling(vram_ceiling_bytes, plan.total_vram_bytes);
@@ -142,31 +170,151 @@ pub const GlimmerWeights = struct {
             cuda.transfer.default_stage_bytes,
         );
 
+        var host_mmap: ?[]align(std.heap.page_size_min) const u8 = null;
+        var host_bytes: []const u8 = &.{};
+        if (plan.host_token_embd) {
+            const mapped = try mmapFileSpanReadOnly(io, gguf_path, plan.token_embd_file_off, plan.token_embd.bytes);
+            host_mmap = mapped.mapping;
+            host_bytes = mapped.slice;
+        }
+        errdefer if (host_mmap) |m| unmapReadOnly(m);
+
         var out: GlimmerWeights = .{
             .cfg = plan.cfg,
             .arena_ptr = arena_ptr,
             .vram_bytes = plan.total_vram_bytes,
             .tensor_count = plan.tensor_count,
             .tied_lm_head = plan.tied_lm_head,
-            .token_embd = rebaseWeight(plan.token_embd, arena_ptr),
+            .token_embd = if (plan.host_token_embd) plan.token_embd else rebaseWeight(plan.token_embd, arena_ptr),
             .output = rebaseWeight(plan.output, arena_ptr),
             .output_norm = rebaseNorm(plan.output_norm, arena_ptr),
             .layers = plan.layers,
+            .host_embd_mmap = host_mmap,
+            .host_embd_bytes = host_bytes,
         };
         for (0..out.cfg.num_layers) |i| {
             rebaseLayer(&out.layers[i], arena_ptr);
         }
 
-        log.info("loaded Muse-Glimmer GGUF: {d} layers, {d} tensors, {d:.2} MiB VRAM", .{
+        log.info("loaded Muse-Glimmer GGUF: {d} layers, {d} GPU tensors, {d:.2} MiB VRAM (host_embd={any})", .{
             out.cfg.num_layers,
             out.tensor_count,
             @as(f64, @floatFromInt(out.vram_bytes)) / (1024.0 * 1024.0),
+            plan.host_token_embd,
         });
         return out;
     }
 
-    /// Frees the GPU weight arena.
+    /// Returns `true` when `token_embd.weight` is served from zero-VRAM host `mmap`.
+    pub fn isHostTokenEmbd(self: *const GlimmerWeights) bool {
+        return self.host_embd_mmap != null;
+    }
+
+    /// Dequantizes one token embedding row (`token_id`) from host-mmap'd `token_embd.weight`
+    /// into `dst[0..hidden_size]`, optionally applying Muse-Glimmer's weightless FP32 `embed_norm`.
+    /// Exact bit-compatible twin of `glimmerEmbedLookupQ4K` / `glimmerEmbedLookupGeneric` (`< 5 us`).
+    pub fn dequantHostTokenEmbed(
+        self: *const GlimmerWeights,
+        token_id: u32,
+        apply_norm: bool,
+        eps: f32,
+        dst: []f32,
+    ) void {
+        const h: usize = self.cfg.hidden_size;
+        std.debug.assert(self.host_embd_bytes.len > 0);
+        std.debug.assert(dst.len >= h);
+        const tid: usize = @min(token_id, self.cfg.vocab_size - 1);
+        const out = dst[0..h];
+
+        var sq_sum: f64 = 0.0;
+        switch (self.token_embd.format) {
+            .q4_k => {
+                const n_blocks: usize = h / 256;
+                const row_bytes: usize = n_blocks * 144;
+                const row = self.host_embd_bytes[tid * row_bytes ..][0..row_bytes];
+                for (0..n_blocks) |blk| {
+                    const bp = row[blk * 144 ..][0..144];
+                    const d_super: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
+                    const dmin_super: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[2..4], .little))));
+                    const scales = bp[4..16];
+                    const qs = bp[16..144];
+
+                    var sc: [8]f32 = undefined;
+                    var mn: [8]f32 = undefined;
+                    for (0..4) |j| {
+                        sc[j] = d_super * @as(f32, @floatFromInt(scales[j] & 63));
+                        mn[j] = dmin_super * @as(f32, @floatFromInt(scales[j + 4] & 63));
+                    }
+                    for (4..8) |j| {
+                        const s_code: u8 = (scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4);
+                        const m_code: u8 = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+                        sc[j] = d_super * @as(f32, @floatFromInt(s_code));
+                        mn[j] = dmin_super * @as(f32, @floatFromInt(m_code));
+                    }
+
+                    for (0..4) |p| {
+                        const d_lo = sc[p * 2];
+                        const m_lo = mn[p * 2];
+                        const d_hi = sc[p * 2 + 1];
+                        const m_hi = mn[p * 2 + 1];
+                        const q_chunk = qs[p * 32 ..][0..32];
+                        const base_lo = blk * 256 + p * 64;
+                        const base_hi = base_lo + 32;
+                        for (0..32) |i| {
+                            const b = q_chunk[i];
+                            const v_lo: f32 = d_lo * @as(f32, @floatFromInt(b & 0x0f)) - m_lo;
+                            const v_hi: f32 = d_hi * @as(f32, @floatFromInt(b >> 4)) - m_hi;
+                            out[base_lo + i] = v_lo;
+                            out[base_hi + i] = v_hi;
+                            sq_sum += @as(f64, v_lo) * @as(f64, v_lo) + @as(f64, v_hi) * @as(f64, v_hi);
+                        }
+                    }
+                }
+            },
+            .f16 => {
+                const row = self.host_embd_bytes[tid * h * 2 ..][0 .. h * 2];
+                for (0..h) |i| {
+                    const bits = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
+                    const v: f32 = @floatCast(@as(f16, @bitCast(bits)));
+                    out[i] = v;
+                    sq_sum += @as(f64, v) * @as(f64, v);
+                }
+            },
+            .bf16 => {
+                const row = self.host_embd_bytes[tid * h * 2 ..][0 .. h * 2];
+                for (0..h) |i| {
+                    const bits = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
+                    const v: f32 = @bitCast(@as(u32, bits) << 16);
+                    out[i] = v;
+                    sq_sum += @as(f64, v) * @as(f64, v);
+                }
+            },
+            .f32 => {
+                const row = self.host_embd_bytes[tid * h * 4 ..][0 .. h * 4];
+                for (0..h) |i| {
+                    const bits = std.mem.readInt(u32, row[i * 4 ..][0..4], .little);
+                    const v: f32 = @bitCast(bits);
+                    out[i] = v;
+                    sq_sum += @as(f64, v) * @as(f64, v);
+                }
+            },
+            else => unreachable,
+        }
+
+        if (apply_norm) {
+            const mean_sq: f64 = sq_sum / @as(f64, @floatFromInt(h));
+            const rstd: f32 = @floatCast(1.0 / @sqrt(mean_sq + @as(f64, eps)));
+            for (out) |*v| v.* *= rstd;
+        }
+    }
+
+    /// Frees the GPU weight arena and unmaps any host-resident `token_embd.weight`.
     pub fn deinit(self: *GlimmerWeights) void {
+        if (self.host_embd_mmap) |m| {
+            unmapReadOnly(m);
+            self.host_embd_mmap = null;
+            self.host_embd_bytes = &.{};
+        }
         if (self.arena_ptr != 0) {
             cuda.memory.free(self.arena_ptr) catch |err| {
                 log.warn("glimmer weights deinit cuda free failed: {t}", .{err});
@@ -197,6 +345,15 @@ pub fn parseGgufPath(
 /// Computes the complete GPU arena layout and file copy spans from a parsed GGUF header
 /// without touching CUDA (used both by `GlimmerWeights.load` and CPU unit tests).
 pub fn planLayout(gpa: Allocator, header: *const weights.gguf.Header) Error!LayoutPlan {
+    return planLayoutWithOptions(gpa, header, .{});
+}
+
+/// Computes the GPU arena layout with explicit `LoadOptions` (e.g. `host_token_embd`).
+pub fn planLayoutWithOptions(
+    gpa: Allocator,
+    header: *const weights.gguf.Header,
+    opts: LoadOptions,
+) Error!LayoutPlan {
     const cfg = try GlimmerConfig.fromGgufHeader(header);
 
     var spans_list: std.ArrayList(cuda.transfer.FileSpan) = .empty;
@@ -207,15 +364,31 @@ pub fn planLayout(gpa: Allocator, header: *const weights.gguf.Header) Error!Layo
     var payload: u64 = 0;
 
     const tok_t = findRequired(header, &.{"token_embd.weight"}) orelse return error.MissingTensor;
-    const token_embd = try placeWeight(gpa, &spans_list, header.data_offset, tok_t, cfg.hidden_size, cfg.vocab_size, &cursor, &payload);
-
-    var tied_lm_head = false;
-    const output = if (findOptional(header, &.{"output.weight"})) |out_t|
-        try placeWeight(gpa, &spans_list, header.data_offset, out_t, cfg.hidden_size, cfg.vocab_size, &cursor, &payload)
-    else blk: {
-        tied_lm_head = true;
-        break :blk token_embd;
+    const out_t_opt = findOptional(header, &.{"output.weight"});
+    const tied_lm_head = (out_t_opt == null);
+    const use_host_embd = opts.host_token_embd and !tied_lm_head and switch (tok_t.format) {
+        .q4_k, .f16, .bf16, .f32 => true,
+        else => false,
     };
+    const token_embd_file_off: u64 = header.data_offset + tok_t.offset;
+
+    const token_embd: WeightTensor = if (use_host_embd) blk: {
+        if (tok_t.shape.len != 2 or tok_t.shape[0] != cfg.hidden_size or tok_t.shape[1] != cfg.vocab_size) {
+            return error.TensorShapeMismatch;
+        }
+        break :blk .{
+            .dev_ptr = 0,
+            .format = tok_t.format,
+            .cols = cfg.hidden_size,
+            .rows = cfg.vocab_size,
+            .bytes = tok_t.bytes,
+        };
+    } else try placeWeight(gpa, &spans_list, header.data_offset, tok_t, cfg.hidden_size, cfg.vocab_size, &cursor, &payload);
+
+    const output = if (out_t_opt) |out_t|
+        try placeWeight(gpa, &spans_list, header.data_offset, out_t, cfg.hidden_size, cfg.vocab_size, &cursor, &payload)
+    else
+        token_embd;
 
     const out_norm_t = findRequired(header, &.{"output_norm.weight"}) orelse return error.MissingTensor;
     const output_norm = try placeNorm(gpa, &spans_list, header.data_offset, out_norm_t, cfg.hidden_size, &cursor, &payload);
@@ -288,7 +461,47 @@ pub fn planLayout(gpa: Allocator, header: *const weights.gguf.Header) Error!Layo
         .output_norm = output_norm,
         .layers = layers,
         .tied_lm_head = tied_lm_head,
+        .host_token_embd = use_host_embd,
+        .token_embd_file_off = token_embd_file_off,
     };
+}
+
+const MappedSpan = struct {
+    mapping: []align(std.heap.page_size_min) const u8,
+    slice: []const u8,
+};
+
+fn mmapFileSpanReadOnly(io: std.Io, path: []const u8, file_off: u64, n_bytes: u64) Error!MappedSpan {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.MmapFailed;
+    defer file.close(io);
+
+    const page: u64 = std.heap.page_size_min;
+    const aligned_off: u64 = file_off & ~(page - 1);
+    const delta: usize = @intCast(file_off - aligned_off);
+    const map_len: usize = @intCast(@as(u64, delta) + n_bytes);
+    const mapped = std.posix.mmap(
+        null,
+        map_len,
+        .{ .READ = true },
+        .{ .TYPE = .PRIVATE },
+        file.handle,
+        @intCast(aligned_off),
+    ) catch return error.MmapFailed;
+    // Advise random access since token lookups touch sparse rows across the 202k vocab.
+    std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.RANDOM) catch |err| {
+        log.debug("glimmer madvise(RANDOM) skipped: {t}", .{err});
+    };
+    return .{
+        .mapping = mapped,
+        .slice = mapped[delta..][0..@intCast(n_bytes)],
+    };
+}
+
+fn unmapReadOnly(mapping: []align(std.heap.page_size_min) const u8) void {
+    std.posix.madvise(@constCast(mapping.ptr), mapping.len, std.posix.MADV.DONTNEED) catch |err| {
+        log.debug("glimmer madvise(DONTNEED) skipped: {t}", .{err});
+    };
+    std.posix.munmap(mapping);
 }
 
 fn isSupportedMatrixFormat(fmt: quant.Format) bool {

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const log = std.log.scoped(.nemochonk);
+const dflash = @import("dflash");
 const cuda = @import("cuda");
 const loader_mod = @import("loader.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
@@ -121,6 +122,10 @@ pub const Config = struct {
     disable_native_mtp: bool = false,
     /// Enable post-block `block_readout` tap capture at blocks `[0, 10, 19, 29, 39]` into `taps_dev` (`#151`).
     tap_capture_enabled: bool = false,
+    /// Optional external DFlash-2 drafter checkpoint directory (`ServeAdapter` wires `DFlashDrafter` & sets `disable_native_mtp = true`).
+    dflash_path: ?[]const u8 = null,
+    /// GPU weight format for `dflash_path` (`.q4_0` ~510 MiB default, or `.q8_0` ~850 MiB).
+    dflash_weight_format: dflash.WeightFormat = .q4_0,
 };
 
 /// Per-step telemetry returned by `stepToken`.
@@ -1126,16 +1131,6 @@ pub const NemoChonkEngine = struct {
                 const top_ids: *const [10]u32 = @ptrCast(@alignCast(self.host_xfer[0..40].ptr));
                 const top_weights: *const [10]f32 = @ptrCast(@alignCast(self.host_xfer[router_weights_off..][0..40].ptr));
                 const routed_in: *const [768]f32 = @ptrCast(@alignCast(self.host_xfer[router_in_off..][0 .. 768 * 4].ptr));
-
-                if (self.tap_capture_enabled) {
-                    if (dflash_hooks.tapSlotForBlock(bi)) |tap_idx| {
-                        try cuda.launch(self.k.wide_readout_tap_batch, .{
-                            .grid = .{ .x = 12, .y = 1 },
-                            .block = .{ .x = 256 },
-                            .stream = self.stream,
-                        }, .{ self.d_streams, self.ckpt.wide_readout_logit, self.taps_dev + tap_idx * dflash_hooks.tap_slot_bytes });
-                    }
-                }
 
                 if (capture) |cap| {
                     cap.router_ids[sp.moe_slot] = top_ids.*;

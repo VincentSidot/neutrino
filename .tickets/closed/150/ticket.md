@@ -1,7 +1,7 @@
 ---
 id: 150
 title: Generic DFlash-2 block-diffusion speculative drafter engine (5L SWA/NoPE + dynamic conv + bilinear CandidateSelector + Tree-DFlash2)
-status: OPEN
+status: CLOSED
 priority: high
 area: mtp
 target: lot22-dflash-glimmer
@@ -23,6 +23,7 @@ Build a generic, pure-Zig NVPTX **DFlash-2** (`DFlash2DraftModel`) block-diffusi
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Generic pure-Zig NVPTX DFlash2DraftModel engine (src/dflash/) complete and verified live on RTX 3090: 16 NVPTX kernels (0 SASS spills / 0 B stack), Safetensors + GGUF loaders validated on all 3 real checkpoints, SIMD mmap BF16 CandidateSelector + Tree-DFlash2, live on both NemoChonk and Muse-Glimmer. Pass-2 acceptance parity & kernel tuning tracked in #154.
 
 ## Attachments
 

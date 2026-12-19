@@ -106,8 +106,10 @@ GPU & reference harnesses (pass `-Dmodel=<gguf> -Dref=<ref_dir>` for Qwen4):
   `test-qwen4-multiclient`, `test-qwen4-scheduler`, `test-qwen4-elastic`,
   `test-qwen4-vision`.
 - NemoChonk (Mistral Large 5 Nano 95B): `test-nemochonk`, `test-nemochonk-prefill`,
-  `test-nemochonk-dsa` (`-Doptimize=ReleaseFast`), `test-nemochonk-vision`,
-  `test-nemochonk-unit`, `sass-nemochonk`, `sass-pixtral_vision`.
+  `test-nemochonk-dsa` (`-Doptimize=ReleaseFast`), `test-nemochonk-dflash`,
+  `test-nemochonk-vision`, `test-nemochonk-unit`, `sass-nemochonk`, `sass-pixtral_vision`.
+- Muse-Glimmer-1.5-30B & DFlash-2: `test-glimmer`, `build-test-glimmer`,
+  `test-glimmer-unit`, `sass-glimmer`, `sass-dflash`.
 - Audio: `test-qwen4-stt` (`-Denable-stt=true`), `test-qwen4-tts`
   (`-Denable-tts=true`), `test-jev`.
 - Image Gen: `test-image-gen-lot1`, `test-image-gen-vae`, `test-image-gen-dit`,

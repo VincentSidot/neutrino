@@ -902,6 +902,14 @@ pub const QuantPool = struct {
         self.dispatch(.{ .kind = .bf16_to_q40, .src = bf16_bytes, .dst_u8 = dst_q4, .rows = rows, .cols = cols });
     }
 
+    /// Quantizes F16 `[rows, cols]` -> `Q4_0` using the persistent worker pool.
+    pub fn quantizeF16ToQ40(self: *QuantPool, f16_bytes: []const u8, dst_q4: []u8, rows: usize, cols: usize) void {
+        std.debug.assert(cols % block_elems == 0);
+        std.debug.assert(f16_bytes.len == rows * cols * 2);
+        std.debug.assert(dst_q4.len == rows * q4RowBytes(cols));
+        self.dispatch(.{ .kind = .f16_to_q40, .src = f16_bytes, .dst_u8 = dst_q4, .rows = rows, .cols = cols });
+    }
+
     /// Quantizes BF16 `[rows, cols]` into both `Q8_0` and `Q4_0` in a single read pass.
     pub fn quantizeBf16ToQ80AndQ40(
         self: *QuantPool,

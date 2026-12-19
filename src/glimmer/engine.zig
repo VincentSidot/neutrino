@@ -37,10 +37,38 @@ pub const Error = error{
     BatchTooLarge,
     ContextFull,
     InvalidRowIndex,
+    InvalidRollback,
     BufferTooSmall,
+    SnapshotMismatch,
     VramLimitExceeded,
     OutOfMemory,
 } || loader_mod.Error || cuda.Error;
+
+/// Host-RAM snapshot of a live Muse-Glimmer KV session (39 local SWA-2048 ring layers +
+/// 13 global NoPE Full KV layers + optional SealKV Sink16), enabling fast (~80 ms @ 256k)
+/// multi-session / agent-fork switching over PCIe with zero GPU memory cost at rest.
+pub const KvSnapshot = struct {
+    seq_len: u32,
+    kv_mode: KvMode,
+    swa_ring_cap: u32,
+    full_per_layer_bytes: u64,
+    swa_bytes: []u8,
+    full_bytes: []u8,
+    sink_bytes: []u8,
+
+    /// Releases all host-RAM buffers owned by this snapshot.
+    pub fn deinit(self: *KvSnapshot, gpa: Allocator) void {
+        if (self.sink_bytes.len > 0) gpa.free(self.sink_bytes);
+        if (self.full_bytes.len > 0) gpa.free(self.full_bytes);
+        if (self.swa_bytes.len > 0) gpa.free(self.swa_bytes);
+        self.* = undefined;
+    }
+
+    /// Total host RAM bytes occupied by this KV snapshot.
+    pub fn totalBytes(self: *const KvSnapshot) usize {
+        return self.swa_bytes.len + self.full_bytes.len + self.sink_bytes.len;
+    }
+};
 
 /// Result of a single-token `forwardDecode` call (`W = 1`).
 pub const DecodeResult = struct {
@@ -73,6 +101,7 @@ const Kernels = struct {
     embed_generic: cuda.Function,
     rms_norm_q8: cuda.Function,
     post_norm_res: cuda.Function,
+    quant_q8: cuda.Function,
     gemm_q4k_w1: cuda.Function,
     gemm_q4k_multi: cuda.Function,
     gemm_generic: cuda.Function,
@@ -97,6 +126,7 @@ const Kernels = struct {
             .embed_generic = try mod.function("glimmerEmbedLookupGeneric"),
             .rms_norm_q8 = try mod.function("glimmerRmsNormQ81"),
             .post_norm_res = try mod.function("glimmerPostNormResidualAdd"),
+            .quant_q8 = try mod.function("glimmerQuantQ81"),
             .gemm_q4k_w1 = try mod.function("glimmerGemmQ4kW1"),
             .gemm_q4k_multi = try mod.function("glimmerGemmQ4kMulti"),
             .gemm_generic = try mod.function("glimmerGemmGeneric"),
@@ -225,6 +255,11 @@ pub const GlimmerEngine = struct {
     gpa: Allocator,
     cfg: GlimmerConfig,
     max_ctx: u32,
+    /// Current allocated capacity of the 13 global NoPE Full KV caches (`initial_kv_cap <= kv_cap <= max_ctx`).
+    kv_cap: u32,
+    /// Baseline Full-KV capacity reclaimed on session reset (`reclaimKvToInitial`).
+    initial_kv_cap: u32,
+    vram_ceiling_bytes: u64,
     max_batch_rows: u32,
     swa_ring_cap: u32,
     kv_mode: KvMode,
@@ -253,16 +288,24 @@ pub const GlimmerEngine = struct {
     host_pos: []u32,
     host_next_tokens: []u32,
     host_max_logits: []f32,
+    /// Pre-allocated host embedding staging buffer (`[max_batch_rows * hidden_size]`) when `host_token_embd = true`.
+    host_embed_buf: []f32,
 
     /// Loads Muse-Glimmer-1.5-30B weights, compiles/loads NVPTX kernels, and allocates
-    /// SWA-2048 ring KV + Full NoPE KV + scratch buffers under `engine_cfg.vram_ceiling_bytes`.
+    /// SWA-2048 ring KV + initial dynamic Full NoPE KV + scratch buffers under `engine_cfg.vram_ceiling_bytes`.
     pub fn init(
         gpa: Allocator,
         io: std.Io,
         gguf_path: []const u8,
         engine_cfg: EngineConfig,
     ) Error!GlimmerEngine {
-        var model_weights = try GlimmerWeights.load(gpa, io, gguf_path, engine_cfg.vram_ceiling_bytes);
+        var model_weights = try GlimmerWeights.loadWithOptions(
+            gpa,
+            io,
+            gguf_path,
+            engine_cfg.vram_ceiling_bytes,
+            .{ .host_token_embd = engine_cfg.host_token_embd },
+        );
         errdefer model_weights.deinit();
 
         var cfg = model_weights.cfg;
@@ -272,10 +315,15 @@ pub const GlimmerEngine = struct {
         const max_ctx = @min(engine_cfg.max_ctx, cfg.max_position_embeddings);
         const max_batch_rows = @max(engine_cfg.max_batch_rows, cfg_mod.default_max_block_rows);
         const kv_mode = engine_cfg.kv_mode orelse KvMode.autoForContext(max_ctx);
+        const initial_kv_cap: u32 = if (engine_cfg.initial_kv_cap == 0)
+            max_ctx
+        else
+            @min(max_ctx, @max(engine_cfg.initial_kv_cap, max_batch_rows));
+        const kv_cap = initial_kv_cap;
         const swa_ring_cap = cfg.swaRingCap(max_batch_rows);
 
         const swa_kv_bytes = cfg.swaKvBytes(max_batch_rows);
-        const full_kv_bytes = cfg.fullKvBytes(max_ctx, kv_mode);
+        const full_kv_bytes = cfg.fullKvBytes(kv_cap, kv_mode);
         const full_sink_bytes = cfg.fullSinkBytes(max_ctx, kv_mode);
         var scratch = ScratchArena.plan(&cfg, max_batch_rows);
 
@@ -318,6 +366,11 @@ pub const GlimmerEngine = struct {
         errdefer gpa.free(host_next_tokens);
         const host_max_logits = try gpa.alloc(f32, max_batch_rows);
         errdefer gpa.free(host_max_logits);
+        const host_embed_buf: []f32 = if (model_weights.isHostTokenEmbd())
+            try gpa.alloc(f32, @as(usize, max_batch_rows) * cfg.hidden_size)
+        else
+            &.{};
+        errdefer if (host_embed_buf.len > 0) gpa.free(host_embed_buf);
 
         const n_swa: u64 = @max(cfg.numSwaLayers(), 1);
         const n_full: u64 = @max(cfg.numFullLayers(), 1);
@@ -326,6 +379,9 @@ pub const GlimmerEngine = struct {
             .gpa = gpa,
             .cfg = cfg,
             .max_ctx = max_ctx,
+            .kv_cap = kv_cap,
+            .initial_kv_cap = initial_kv_cap,
+            .vram_ceiling_bytes = engine_cfg.vram_ceiling_bytes,
             .max_batch_rows = max_batch_rows,
             .swa_ring_cap = swa_ring_cap,
             .kv_mode = kv_mode,
@@ -347,12 +403,15 @@ pub const GlimmerEngine = struct {
             .host_pos = host_pos,
             .host_next_tokens = host_next_tokens,
             .host_max_logits = host_max_logits,
+            .host_embed_buf = host_embed_buf,
         };
 
         const bd = self.vramBreakdown();
-        log.info("GlimmerEngine ready: max_ctx={d}, kv_mode={t}, total={d:.2} GiB (weights={d:.2}, swa={d:.1} MiB, full={d:.2} GiB)", .{
+        log.info("GlimmerEngine ready: max_ctx={d} (kv_cap={d}), kv_mode={t}, host_embd={any}, total={d:.2} GiB (weights={d:.2}, swa={d:.1} MiB, full={d:.2} GiB)", .{
             max_ctx,
+            kv_cap,
             kv_mode,
+            self.model_weights.isHostTokenEmbd(),
             bd.totalGiB(),
             @as(f64, @floatFromInt(bd.weights_bytes)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(bd.swa_kv_bytes)) / (1024.0 * 1024.0),
@@ -363,6 +422,7 @@ pub const GlimmerEngine = struct {
 
     /// Releases all GPU buffers, CUDA module/stream, and host staging slices.
     pub fn deinit(self: *GlimmerEngine) void {
+        if (self.host_embed_buf.len > 0) self.gpa.free(self.host_embed_buf);
         self.gpa.free(self.host_max_logits);
         self.gpa.free(self.host_next_tokens);
         self.gpa.free(self.host_pos);
@@ -387,6 +447,370 @@ pub const GlimmerEngine = struct {
     /// Resets logical sequence position to `0` without reallocating VRAM.
     pub fn reset(self: *GlimmerEngine) void {
         self.seq_len = 0;
+    }
+
+    /// Rewinds logical sequence position back to `new_seq_len` (O(1) rollback for speculative decode / prefix reuse).
+    pub fn rollback(self: *GlimmerEngine, new_seq_len: u32) Error!void {
+        if (new_seq_len > self.seq_len) return error.InvalidRollback;
+        self.seq_len = new_seq_len;
+    }
+
+    /// Returns `true` when rolling back from `self.seq_len` to `prefix_len` preserves all
+    /// tokens still inside the 39 local SWA-2048 ring KV caches (and all 13 global NoPE KV caches).
+    pub fn isPrefixIntact(self: *const GlimmerEngine, prefix_len: u32) bool {
+        return isSwaPrefixIntact(self.seq_len, prefix_len, self.cfg.sliding_window, self.swa_ring_cap);
+    }
+
+    /// Dynamically grows the 13 global NoPE Full KV caches to hold at least `needed_tokens`
+    /// (`<= max_ctx`), doubling capacity up to `max_ctx` (`64k -> 128k -> 256k -> 512k -> 1M`).
+    /// Preserves all `[0..seq_len)` live KV rows via async D2D copy; if transient VRAM overlap
+    /// would exceed `vram_ceiling_bytes`, cleanly stages live rows through host RAM and frees
+    /// the old GPU buffer first so peak VRAM never spikes above `net_delta`.
+    pub fn ensureKvCap(self: *GlimmerEngine, needed_tokens: u32) Error!void {
+        if (needed_tokens <= self.kv_cap) return;
+        if (needed_tokens > self.max_ctx) return error.ContextFull;
+
+        var new_cap: u32 = @max(self.kv_cap, 1);
+        while (new_cap < needed_tokens and new_cap < self.max_ctx) {
+            const doubled: u64 = @as(u64, new_cap) * 2;
+            new_cap = @intCast(@min(doubled, @as(u64, self.max_ctx)));
+        }
+        if (new_cap < needed_tokens) new_cap = self.max_ctx;
+
+        const n_full: u64 = @max(self.cfg.numFullLayers(), 1);
+        const new_bytes = self.cfg.fullKvBytes(new_cap, self.kv_mode);
+        const new_stride = new_bytes / n_full;
+        const per_tok_bytes = self.fullKvBytesPerTokenPerLayer();
+        const live_layer_bytes: usize = @intCast(@as(u64, self.seq_len) * per_tok_bytes);
+
+        try self.stream.synchronize();
+
+        // Check whether transient overlap (old + new) fits under `vram_ceiling_bytes`.
+        const mem = try cuda.memInfo();
+        const used_now: u64 = mem.total - mem.free;
+        const net_after: u64 = (used_now -| self.full_kv_bytes) + new_bytes;
+        if (net_after > self.vram_ceiling_bytes) return error.VramLimitExceeded;
+
+        if (used_now + new_bytes <= self.vram_ceiling_bytes) {
+            // Fast path: direct GPU-to-GPU copy with zero host staging.
+            const new_ptr = try cuda.memory.alloc(@intCast(new_bytes));
+            errdefer cuda.memory.free(new_ptr) catch |err| log.warn("grow full kv rollback free: {t}", .{err});
+            if (live_layer_bytes > 0 and self.full_kv_ptr != 0) {
+                for (0..@as(usize, @intCast(n_full))) |l| {
+                    try cuda.memory.copyDtoDAsync(
+                        new_ptr + @as(u64, l) * new_stride,
+                        self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
+                        live_layer_bytes,
+                        self.stream,
+                    );
+                }
+                try self.stream.synchronize();
+            }
+            if (self.full_kv_ptr != 0) {
+                cuda.memory.free(self.full_kv_ptr) catch |err| log.warn("old full kv free: {t}", .{err});
+            }
+            self.full_kv_ptr = new_ptr;
+        } else {
+            // Tight VRAM path (e.g. 512k -> 1M): stage live KV in host RAM, free old VRAM first, then allocate new.
+            const total_live: usize = live_layer_bytes * @as(usize, @intCast(n_full));
+            const host_stage: []u8 = if (total_live > 0) try self.gpa.alloc(u8, total_live) else &.{};
+            defer if (host_stage.len > 0) self.gpa.free(host_stage);
+
+            if (live_layer_bytes > 0 and self.full_kv_ptr != 0) {
+                for (0..@as(usize, @intCast(n_full))) |l| {
+                    try cuda.memory.copyDtoH(
+                        host_stage[l * live_layer_bytes ..][0..live_layer_bytes],
+                        self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
+                    );
+                }
+            }
+            const old_ptr = self.full_kv_ptr;
+            self.full_kv_ptr = 0;
+            self.full_kv_bytes = 0;
+            if (old_ptr != 0) {
+                cuda.memory.free(old_ptr) catch |err| log.warn("old full kv staged free: {t}", .{err});
+            }
+            const new_ptr = try cuda.memory.alloc(@intCast(new_bytes));
+            errdefer cuda.memory.free(new_ptr) catch |err| log.warn("staged grow full kv free: {t}", .{err});
+            if (live_layer_bytes > 0) {
+                for (0..@as(usize, @intCast(n_full))) |l| {
+                    try cuda.memory.copyHtoDAsync(
+                        new_ptr + @as(u64, l) * new_stride,
+                        host_stage[l * live_layer_bytes ..][0..live_layer_bytes],
+                        self.stream,
+                    );
+                }
+                try self.stream.synchronize();
+            }
+            self.full_kv_ptr = new_ptr;
+        }
+
+        const old_cap = self.kv_cap;
+        self.kv_cap = new_cap;
+        self.full_kv_bytes = new_bytes;
+        self.full_layer_stride = new_stride;
+        log.info("Glimmer dynamic Full-KV pool grew: {d} -> {d} ({t}, {d:.1} MiB, kept {d} tok)", .{
+            old_cap,
+            new_cap,
+            self.kv_mode,
+            @as(f64, @floatFromInt(new_bytes)) / (1024.0 * 1024.0),
+            self.seq_len,
+        });
+    }
+
+    /// Shrinks the 13 global NoPE Full KV caches back down to `initial_kv_cap` when
+    /// the session is reset (`seq_len == 0`), immediately returning up to `~3.8 GiB` VRAM.
+    pub fn reclaimKvToInitial(self: *GlimmerEngine) Error!void {
+        if (self.kv_cap <= self.initial_kv_cap or self.seq_len != 0) return;
+        const n_full: u64 = @max(self.cfg.numFullLayers(), 1);
+        const new_bytes = self.cfg.fullKvBytes(self.initial_kv_cap, self.kv_mode);
+        const new_stride = new_bytes / n_full;
+
+        try self.stream.synchronize();
+        const old_cap = self.kv_cap;
+        if (self.full_kv_ptr != 0) {
+            cuda.memory.free(self.full_kv_ptr) catch |err| log.warn("reclaim full kv free: {t}", .{err});
+            self.full_kv_ptr = 0;
+        }
+        self.full_kv_ptr = if (new_bytes > 0) try cuda.memory.alloc(@intCast(new_bytes)) else 0;
+        self.kv_cap = self.initial_kv_cap;
+        self.full_kv_bytes = new_bytes;
+        self.full_layer_stride = new_stride;
+        log.info("Glimmer dynamic Full-KV pool reclaimed: {d} -> {d} ({d:.1} MiB)", .{
+            old_cap,
+            self.kv_cap,
+            @as(f64, @floatFromInt(new_bytes)) / (1024.0 * 1024.0),
+        });
+    }
+
+    /// Snapshots the live KV state (`39` SWA ring layers + `13` Full NoPE layers `[0..seq_len)` +
+    /// optional SealKV Sink16) into host RAM for fast multi-session / agent-fork restore.
+    pub fn saveKvSnapshot(self: *GlimmerEngine, gpa: Allocator) Error!KvSnapshot {
+        try self.stream.synchronize();
+        const n_full: usize = @intCast(@max(self.cfg.numFullLayers(), 1));
+        const per_tok = self.fullKvBytesPerTokenPerLayer();
+        const full_per_layer: u64 = @as(u64, self.seq_len) * per_tok;
+        const full_total: usize = @intCast(full_per_layer * n_full);
+
+        const swa_len: usize = if (self.seq_len > 0) @intCast(self.swa_kv_bytes) else 0;
+        const sink_len: usize = if (self.seq_len > 0 and self.full_sink_ptr != 0) @intCast(self.full_sink_bytes) else 0;
+
+        const swa_bytes: []u8 = if (swa_len > 0) try gpa.alloc(u8, swa_len) else &.{};
+        errdefer if (swa_bytes.len > 0) gpa.free(swa_bytes);
+        const full_bytes: []u8 = if (full_total > 0) try gpa.alloc(u8, full_total) else &.{};
+        errdefer if (full_bytes.len > 0) gpa.free(full_bytes);
+        const sink_bytes: []u8 = if (sink_len > 0) try gpa.alloc(u8, sink_len) else &.{};
+        errdefer if (sink_bytes.len > 0) gpa.free(sink_bytes);
+
+        if (swa_len > 0) {
+            try cuda.memory.copyDtoH(swa_bytes, self.swa_kv_ptr);
+        }
+        if (full_per_layer > 0) {
+            const per_layer_usize: usize = @intCast(full_per_layer);
+            for (0..n_full) |l| {
+                try cuda.memory.copyDtoH(
+                    full_bytes[l * per_layer_usize ..][0..per_layer_usize],
+                    self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
+                );
+            }
+        }
+        if (sink_len > 0) {
+            try cuda.memory.copyDtoH(sink_bytes, self.full_sink_ptr);
+        }
+
+        return .{
+            .seq_len = self.seq_len,
+            .kv_mode = self.kv_mode,
+            .swa_ring_cap = self.swa_ring_cap,
+            .full_per_layer_bytes = full_per_layer,
+            .swa_bytes = swa_bytes,
+            .full_bytes = full_bytes,
+            .sink_bytes = sink_bytes,
+        };
+    }
+
+    /// Restores a host-RAM `KvSnapshot` back into GPU VRAM (growing the dynamic Full-KV
+    /// pool first if `snap.seq_len > self.kv_cap`) and sets `self.seq_len = snap.seq_len`.
+    pub fn restoreKvSnapshot(self: *GlimmerEngine, snap: *const KvSnapshot) Error!void {
+        if (snap.kv_mode != self.kv_mode or snap.swa_ring_cap != self.swa_ring_cap) {
+            return error.SnapshotMismatch;
+        }
+        if (snap.seq_len > self.max_ctx) return error.ContextFull;
+
+        // Reset `seq_len = 0` before growing so `ensureKvCap` skips copying stale KV rows.
+        self.seq_len = 0;
+        if (snap.seq_len > self.kv_cap) {
+            try self.ensureKvCap(snap.seq_len);
+        }
+
+        const n_full: usize = @intCast(@max(self.cfg.numFullLayers(), 1));
+        if (snap.swa_bytes.len > 0) {
+            if (snap.swa_bytes.len != self.swa_kv_bytes) return error.SnapshotMismatch;
+            try cuda.memory.copyHtoDAsync(self.swa_kv_ptr, snap.swa_bytes, self.stream);
+        }
+        if (snap.full_per_layer_bytes > 0) {
+            const per_layer_usize: usize = @intCast(snap.full_per_layer_bytes);
+            if (snap.full_bytes.len != per_layer_usize * n_full) return error.SnapshotMismatch;
+            for (0..n_full) |l| {
+                try cuda.memory.copyHtoDAsync(
+                    self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
+                    snap.full_bytes[l * per_layer_usize ..][0..per_layer_usize],
+                    self.stream,
+                );
+            }
+        }
+        if (snap.sink_bytes.len > 0) {
+            if (self.full_sink_ptr == 0 or snap.sink_bytes.len != self.full_sink_bytes) return error.SnapshotMismatch;
+            try cuda.memory.copyHtoDAsync(self.full_sink_ptr, snap.sink_bytes, self.stream);
+        }
+        try self.stream.synchronize();
+        self.seq_len = snap.seq_len;
+    }
+
+    fn fullKvBytesPerTokenPerLayer(self: *const GlimmerEngine) u64 {
+        const kv_h: u64 = self.cfg.num_kv_heads;
+        return switch (self.kv_mode) {
+            .f16 => 2 * kv_h * @as(u64, self.cfg.head_dim) * @sizeOf(f16),
+            .sealkv_q4_1 => 2 * kv_h * cfg_mod.sealkv_q4_head_bytes,
+        };
+    }
+
+    /// Looks up the raw un-normalized token embedding (`apply_norm = 0`, matching DFlash-2's
+    /// raw `token_embd.weight` input contract without `embed_norm`) into host slice `dst`.
+    /// When `host_token_embd = true`, runs directly on CPU in `< 5 us` with zero GPU launch!
+    pub fn lookupRawEmbed(self: *GlimmerEngine, token_id: u32, dst: []f32) Error!void {
+        if (dst.len < self.cfg.hidden_size) return error.BufferTooSmall;
+        if (self.model_weights.isHostTokenEmbd()) {
+            self.model_weights.dequantHostTokenEmbed(token_id, false, self.cfg.rms_norm_eps, dst);
+            return;
+        }
+        const ids = [_]u32{token_id};
+        try cuda.memory.copyHtoDAsync(self.scratch.token_ids, std.mem.sliceAsBytes(&ids), self.stream);
+        const emb_cfg: cuda.LaunchConfig = .{
+            .grid = .{ .x = 1 },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        };
+        if (self.model_weights.token_embd.format == .q4_k) {
+            try cuda.launch(self.kernels.embed_q4k, emb_cfg, .{
+                self.model_weights.token_embd.dev_ptr,
+                self.scratch.token_ids,
+                self.scratch.hidden,
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
+                @as(u32, 0),
+            });
+        } else {
+            try cuda.launch(self.kernels.embed_generic, emb_cfg, .{
+                self.model_weights.token_embd.dev_ptr,
+                self.scratch.token_ids,
+                self.scratch.hidden,
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
+                @as(u32, 0),
+                weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
+            });
+        }
+        try self.stream.synchronize();
+        try cuda.memory.copyDtoH(
+            std.mem.sliceAsBytes(dst[0..self.cfg.hidden_size]),
+            self.scratch.hidden,
+        );
+    }
+
+    /// Projects `n_rows` already-normalized FP32 hidden states (`[n_rows, hidden_size]` on GPU)
+    /// through the target `output.weight` (`Q4_K` / generic) LM head into host buffer `dst_logits`
+    /// (`[n_rows * vocab_size]`), optionally applying target `output_multiplier` + tanh softcap.
+    pub fn projectLmHeadLogits(
+        self: *GlimmerEngine,
+        hidden_dev: DevicePtr,
+        n_rows: u32,
+        apply_softcap: bool,
+        dst_logits: []f32,
+    ) Error!void {
+        if (n_rows == 0) return error.EmptyInput;
+        if (n_rows > self.max_batch_rows) return error.BatchTooLarge;
+        const v: u32 = self.cfg.vocab_size;
+        const h: u32 = self.cfg.hidden_size;
+        const total_elems: usize = @as(usize, n_rows) * @as(usize, v);
+        if (dst_logits.len < total_elems) return error.BufferTooSmall;
+
+        if (self.model_weights.output.format == .q4_k) {
+            const n_blocks: u32 = (n_rows * h) >> 5;
+            try cuda.launch(self.kernels.quant_q8, .{
+                .grid = .{ .x = divCeil(n_blocks, 8) },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                hidden_dev,
+                self.scratch.x_q8,
+                self.scratch.x_sc,
+                self.scratch.x_sum,
+                n_blocks,
+            });
+        }
+        try self.launchLinear(self.model_weights.output, hidden_dev, self.scratch.logits, v, h, n_rows);
+
+        if (apply_softcap) {
+            const total_u32: u32 = n_rows * v;
+            try cuda.launch(self.kernels.logit_softcap, .{
+                .grid = .{ .x = divCeil(total_u32, 256) },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.logits,
+                total_u32,
+                self.cfg.output_multiplier,
+                self.cfg.final_logit_softcapping,
+            });
+        }
+        try self.stream.synchronize();
+        try cuda.memory.copyDtoH(
+            std.mem.sliceAsBytes(dst_logits[0..total_elems]),
+            self.scratch.logits,
+        );
+    }
+
+    /// Processes a single prefill chunk (`1 <= tokens.len <= max_batch_rows`) starting at `start_pos`.
+    /// When `taps_out` is non-null, captures `[tokens.len, 5 * hidden_size]` FP32 DFlash-2 taps.
+    /// When `compute_last_logits` is true, projects the final token of the chunk through the LM head
+    /// and returns its `DecodeResult`; otherwise returns `null` after synchronizing `self.stream`.
+    pub fn prefillChunk(
+        self: *GlimmerEngine,
+        tokens: []const u32,
+        start_pos: u32,
+        compute_last_logits: bool,
+        taps_out: ?DevicePtr,
+    ) Error!?DecodeResult {
+        if (tokens.len == 0) return error.EmptyInput;
+        if (tokens.len > self.max_batch_rows) return error.BatchTooLarge;
+        const take: u32 = @intCast(tokens.len);
+        if (start_pos + take > self.max_ctx) return error.ContextFull;
+        try self.ensureKvCap(start_pos + take);
+
+        try self.runTransformerLayers(tokens, start_pos, taps_out);
+        if (compute_last_logits) {
+            try self.runLmHeadAndArgmax(take, take - 1, 1);
+            try self.stream.synchronize();
+            try cuda.memory.copyDtoH(
+                std.mem.sliceAsBytes(self.host_next_tokens[0..1]),
+                self.scratch.argmax_idx,
+            );
+            try cuda.memory.copyDtoH(
+                std.mem.sliceAsBytes(self.host_max_logits[0..1]),
+                self.scratch.argmax_val,
+            );
+            self.seq_len = start_pos + take;
+            return .{
+                .next_token = self.host_next_tokens[0],
+                .max_logit = self.host_max_logits[0],
+                .logits_dev_ptr = self.scratch.logits,
+            };
+        }
+
+        try self.stream.synchronize();
+        self.seq_len = start_pos + take;
+        return null;
     }
 
     /// Returns exact GPU VRAM breakdown across weights, SWA KV, Full NoPE KV, Sink16, and scratch.
@@ -434,6 +858,7 @@ pub const GlimmerEngine = struct {
         if (token_ids.len > self.max_batch_rows) return error.BatchTooLarge;
         const n_tok: u32 = @intCast(token_ids.len);
         if (start_pos + n_tok > self.max_ctx) return error.ContextFull;
+        try self.ensureKvCap(start_pos + n_tok);
 
         try self.runTransformerLayers(token_ids, start_pos, taps_out);
         try self.runLmHeadAndArgmax(n_tok, 0, n_tok);
@@ -523,35 +948,52 @@ pub const GlimmerEngine = struct {
         const n_tok: u32 = @intCast(token_ids.len);
         for (0..n_tok) |i| self.host_pos[i] = start_pos + @as(u32, @intCast(i));
 
-        try cuda.memory.copyHtoDAsync(self.scratch.token_ids, std.mem.sliceAsBytes(token_ids), self.stream);
         try cuda.memory.copyHtoDAsync(self.scratch.pos_ids, std.mem.sliceAsBytes(self.host_pos[0..n_tok]), self.stream);
 
-        // 1. Token embedding lookup + weightless FP32 embed_norm
-        const apply_emb_norm: u32 = if (self.cfg.normalize_tok_embeddings) 1 else 0;
-        const emb_cfg: cuda.LaunchConfig = .{
-            .grid = .{ .x = n_tok },
-            .block = .{ .x = 256 },
-            .stream = self.stream,
-        };
-        if (self.model_weights.token_embd.format == .q4_k) {
-            try cuda.launch(self.kernels.embed_q4k, emb_cfg, .{
-                self.model_weights.token_embd.dev_ptr,
-                self.scratch.token_ids,
+        // 1. Token embedding lookup + weightless FP32 embed_norm (host-mmap `-721 MiB` or GPU kernel)
+        if (self.model_weights.isHostTokenEmbd()) {
+            const h_us: usize = self.cfg.hidden_size;
+            for (token_ids, 0..) |tid, i| {
+                self.model_weights.dequantHostTokenEmbed(
+                    tid,
+                    self.cfg.normalize_tok_embeddings,
+                    self.cfg.rms_norm_eps,
+                    self.host_embed_buf[i * h_us ..][0..h_us],
+                );
+            }
+            try cuda.memory.copyHtoDAsync(
                 self.scratch.hidden,
-                self.cfg.hidden_size,
-                self.cfg.rms_norm_eps,
-                apply_emb_norm,
-            });
+                std.mem.sliceAsBytes(self.host_embed_buf[0 .. @as(usize, n_tok) * h_us]),
+                self.stream,
+            );
         } else {
-            try cuda.launch(self.kernels.embed_generic, emb_cfg, .{
-                self.model_weights.token_embd.dev_ptr,
-                self.scratch.token_ids,
-                self.scratch.hidden,
-                self.cfg.hidden_size,
-                self.cfg.rms_norm_eps,
-                apply_emb_norm,
-                weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
-            });
+            try cuda.memory.copyHtoDAsync(self.scratch.token_ids, std.mem.sliceAsBytes(token_ids), self.stream);
+            const apply_emb_norm: u32 = if (self.cfg.normalize_tok_embeddings) 1 else 0;
+            const emb_cfg: cuda.LaunchConfig = .{
+                .grid = .{ .x = n_tok },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            };
+            if (self.model_weights.token_embd.format == .q4_k) {
+                try cuda.launch(self.kernels.embed_q4k, emb_cfg, .{
+                    self.model_weights.token_embd.dev_ptr,
+                    self.scratch.token_ids,
+                    self.scratch.hidden,
+                    self.cfg.hidden_size,
+                    self.cfg.rms_norm_eps,
+                    apply_emb_norm,
+                });
+            } else {
+                try cuda.launch(self.kernels.embed_generic, emb_cfg, .{
+                    self.model_weights.token_embd.dev_ptr,
+                    self.scratch.token_ids,
+                    self.scratch.hidden,
+                    self.cfg.hidden_size,
+                    self.cfg.rms_norm_eps,
+                    apply_emb_norm,
+                    weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
+                });
+            }
         }
 
         const q_dim = self.cfg.qDim();
@@ -963,6 +1405,17 @@ pub const GlimmerEngine = struct {
         });
     }
 };
+
+/// Returns `true` when rolling back a ring-buffered SWA KV cache (`ring_cap >= sliding_window`)
+/// from `cur_seq_len` back to `prefix_len` leaves every token in `[prefix_len -| sliding_window, prefix_len)`
+/// intact (un-overwritten by later ring wraps).
+pub fn isSwaPrefixIntact(cur_seq_len: u32, prefix_len: u32, sliding_window: u32, ring_cap: u32) bool {
+    if (prefix_len == 0) return true;
+    if (prefix_len > cur_seq_len) return false;
+    if (sliding_window == 0 or ring_cap == 0) return true;
+    const oldest_needed: u64 = prefix_len -| sliding_window;
+    return @as(u64, cur_seq_len) <= oldest_needed + @as(u64, ring_cap);
+}
 
 fn chooseFullSplits(seq_len: u32) u32 {
     if (seq_len <= 128) return 1;

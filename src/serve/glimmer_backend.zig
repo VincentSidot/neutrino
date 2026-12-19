@@ -1,0 +1,432 @@
+//! Thin `LlmBackend` serving adapter for **Muse-Glimmer-1.5-30B** (`#152`).
+//!
+//! Bridges `glimmer.ServeAdapter` (100% VRAM-resident 52-layer Q4_K engine +
+//! optional `DFlash-2` `W=1..16` drafter) and `glimmer.chat` (BPE + ATEM
+//! reasoning/tool template & stream parser) into neutrino's shared HTTP/SSE,
+//! `DecodePolicy`, `VramArbiter`, and `ModelManagerBackend` plumbing (`<= 450` L).
+
+const std = @import("std");
+const log = std.log.scoped(.glimmer_http);
+const cuda = @import("cuda");
+const tokenizer = @import("tokenizer");
+const glimmer = @import("glimmer");
+const common = @import("common.zig");
+const drivers = @import("glimmer_drivers.zig");
+const metrics = @import("metrics.zig");
+const openai = @import("openai.zig");
+const hub_mod = @import("hub.zig");
+const vram_arbiter = @import("vram_arbiter.zig");
+const llm_backend = @import("llm_backend.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Default OpenAI model ID advertised by `/v1/models` and chat responses.
+pub const default_model_id = "muse-glimmer-1.5-30b";
+
+/// Errors returned while initializing `GlimmerBackend`.
+pub const Error = error{OutOfMemory} || cuda.Error || glimmer.chat.Error || glimmer.serve_adapter.Error;
+
+/// Configuration options for `GlimmerBackend.init`.
+pub const InitOptions = struct {
+    /// Path to `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`.
+    gguf_path: []const u8,
+    /// Optional path to `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`W=1..16` drafter).
+    dflash_path: ?[]const u8 = null,
+    /// Optional advertised model name override (defaults to `default_model_id`).
+    model_name: ?[]const u8 = null,
+    /// Context ceiling in tokens (`4096..1_048_576`; auto F16 <= 64k, SealKV-Q4_1 > 64k).
+    max_ctx: u32 = 32_768,
+    /// Initial dynamic Full-KV pool cap (`<= max_ctx`; grows on demand up to `max_ctx` and reclaims on reset).
+    initial_kv_cap: u32 = 65_536,
+    /// Explicit global NoPE KV mode (`null` = automatic).
+    kv_mode: ?glimmer.KvMode = null,
+    /// Keep untied `token_embd.weight` (`~721 MiB`) host-mmap'd instead of VRAM-resident (`0.00 ms` overhead).
+    host_token_embd: bool = true,
+    /// Batched prefill chunk size (`>= 16`, default `64`).
+    max_batch_rows: u32 = glimmer.config.default_prefill_chunk,
+    /// Card-wide VRAM ceiling in MiB (`<= 22_000` recommended for desktop safety).
+    vram_ceiling_mib: u64 = 22_000,
+    /// Hard VRAM ceiling in MiB writable via `/v1/vram/policy`.
+    vram_max_mib: u64 = 22 * 1024,
+    /// Enable sovereign `VramArbiter` auto-governance.
+    auto_vram: bool = false,
+    /// Optional daemon-owned CUDA context (`ModelManagerBackend`, `#148`).
+    external_context: ?cuda.Context = null,
+    /// Optional daemon-owned `VramArbiter` shared across hot-swapped models & auxiliaries (`#148`).
+    external_arbiter: ?*vram_arbiter.VramArbiter = null,
+};
+
+/// Live serving backend wrapping `glimmer.ServeAdapter`, `glimmer.GlimmerTokenizer`, and `VramArbiter`.
+pub const GlimmerBackend = struct {
+    gpa: Allocator,
+    io: std.Io,
+    context: cuda.Context,
+    owns_context: bool = true,
+    tok: glimmer.GlimmerTokenizer,
+    adapter: glimmer.ServeAdapter,
+    force_user_toks: []u32,
+    arbiter: vram_arbiter.VramArbiter,
+    ext_arbiter: ?*vram_arbiter.VramArbiter = null,
+    model_name: []u8,
+    vram_ceiling_mib: u64,
+    auto_vram: bool,
+    engine_mu: std.Io.Mutex = .init,
+    stats_mu: std.Io.Mutex = .init,
+    cached_breakdown: glimmer.serve_adapter.AdapterVramBreakdown = .{},
+    cached_kv_used: u64 = 0,
+    cached_vram_used_mib: u64 = 0,
+    cached_vram_total_mib: u64 = 0,
+    last_decode_tps: f64 = 0.0,
+    last_prefill_tps: f64 = 0.0,
+    active_requests: std.atomic.Value(u32) = .init(0),
+    queued_requests: std.atomic.Value(u32) = .init(0),
+    cancel_requested: std.atomic.Value(bool) = .init(false),
+
+    const vtable: llm_backend.LlmBackend.VTable = .{
+        .modelInfo = modelInfoImpl,
+        .capabilities = capabilitiesImpl,
+        .telemetry = telemetryImpl,
+        .vramBreakdown = vramBreakdownImpl,
+        .chatFormat = chatFormatImpl,
+        .encodeText = encodeTextImpl,
+        .prefillDelta = prefillDeltaImpl,
+        .arbiter = arbiterImpl,
+        .vramStatus = vramStatusImpl,
+        .applyVramPolicy = applyVramPolicyImpl,
+        .applyVramWorkflows = applyVramWorkflowsImpl,
+        .cancelActive = cancelActiveImpl,
+    };
+
+    /// Initializes CUDA context (or attaches `external_context`), loads the GGUF tokenizer,
+    /// target `GlimmerEngine`, and optional `DFlash-2` drafter under `vram_ceiling_mib`.
+    pub fn init(gpa: Allocator, io: std.Io, opts: InitOptions) Error!*GlimmerBackend {
+        const owns_ctx = opts.external_context == null;
+        var ctx = if (opts.external_context) |ext| blk: {
+            try ext.setCurrent();
+            break :blk ext;
+        } else blk: {
+            try cuda.init();
+            break :blk try cuda.Context.create(try cuda.Device.get(0), .{});
+        };
+        errdefer if (owns_ctx) ctx.destroy() catch |err| log.warn("glimmer ctx destroy failed: {t}", .{err});
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        var tok = try glimmer.GlimmerTokenizer.loadFromGgufPath(gpa, io, opts.gguf_path);
+        errdefer tok.deinit(gpa);
+        const force_user_toks = try tok.encodeForceUserChannel(gpa);
+        errdefer gpa.free(force_user_toks);
+
+        var adapter = try glimmer.ServeAdapter.init(gpa, io, opts.gguf_path, .{
+            .max_ctx = opts.max_ctx,
+            .initial_kv_cap = opts.initial_kv_cap,
+            .kv_mode = opts.kv_mode,
+            .host_token_embd = opts.host_token_embd,
+            .max_batch_rows = opts.max_batch_rows,
+            .vram_ceiling_bytes = opts.vram_ceiling_mib * (1 << 20),
+        }, opts.dflash_path, null);
+        errdefer adapter.deinit();
+
+        const name_owned = try gpa.dupe(u8, opts.model_name orelse default_model_id);
+        errdefer gpa.free(name_owned);
+        const self = try gpa.create(GlimmerBackend);
+        errdefer gpa.destroy(self);
+
+        var arbiter = vram_arbiter.VramArbiter.init(io, opts.vram_ceiling_mib);
+        if (opts.external_arbiter == null) {
+            arbiter.configureAutoVram(opts.auto_vram, opts.vram_ceiling_mib, opts.vram_max_mib, 512, 2_000);
+        }
+
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .context = ctx,
+            .owns_context = owns_ctx,
+            .tok = tok,
+            .adapter = adapter,
+            .force_user_toks = force_user_toks,
+            .arbiter = arbiter,
+            .ext_arbiter = opts.external_arbiter,
+            .model_name = name_owned,
+            .vram_ceiling_mib = opts.vram_ceiling_mib,
+            .auto_vram = opts.auto_vram,
+        };
+        self.refreshCachedStatsLocked();
+        self.activeArbiter().setMemInfoHook(.{ .ctx = self, .queryFn = queryCardMemHook });
+
+        const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+        log.info("Muse-Glimmer ready in {d:.2}s | model={s} ctx={d} dflash_w={d} | VRAM={d}/{d} MiB", .{
+            @as(f64, @floatFromInt(t1 - t0)) / 1.0e9,
+            self.model_name,
+            self.adapter.eng.max_ctx,
+            self.adapter.draftDepth(),
+            self.cached_vram_used_mib,
+            self.cached_vram_total_mib,
+        });
+        return self;
+    }
+
+    /// Returns the active `VramArbiter` (daemon-shared if attached, else local).
+    pub fn activeArbiter(self: *GlimmerBackend) *vram_arbiter.VramArbiter {
+        return self.ext_arbiter orelse &self.arbiter;
+    }
+
+    /// Releases GPU engines, tokenizer, CUDA context (when owned), and backend allocation.
+    pub fn deinit(self: *GlimmerBackend) void {
+        if (self.ext_arbiter != null) {
+            self.activeArbiter().setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+        }
+        self.context.setCurrent() catch |err| log.warn("glimmer deinit setCurrent failed: {t}", .{err});
+        self.adapter.deinit();
+        self.gpa.free(self.force_user_toks);
+        self.tok.deinit(self.gpa);
+        self.gpa.free(self.model_name);
+        if (self.owns_context) self.context.destroy() catch |err| log.warn("glimmer ctx destroy failed: {t}", .{err});
+        self.gpa.destroy(self);
+    }
+
+    /// Returns the polymorphic `LlmBackend` view for `serveHttp` and `ModelManagerBackend`.
+    pub fn asLlmBackend(self: *GlimmerBackend) llm_backend.LlmBackend {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn cast(ptr: *anyopaque) *GlimmerBackend {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn queryCardMemHook(ctx: *anyopaque) ?vram_arbiter.CardMemSample {
+        const self = cast(ctx);
+        self.context.setCurrent() catch return null;
+        const mem = cuda.memInfo() catch return null;
+        return .{ .used_mib = (mem.total - mem.free) >> 20, .total_mib = mem.total >> 20 };
+    }
+
+    fn refreshCachedStatsLocked(self: *GlimmerBackend) void {
+        const vb = self.adapter.vramBreakdown();
+        var used_mib = self.cached_vram_used_mib;
+        var total_mib = self.cached_vram_total_mib;
+        if (cuda.memInfo()) |mem| {
+            used_mib = (mem.total - mem.free) >> 20;
+            total_mib = mem.total >> 20;
+        } else |err| log.debug("glimmer cuda.memInfo failed: {t}", .{err});
+        self.stats_mu.lockUncancelable(self.io);
+        defer self.stats_mu.unlock(self.io);
+        self.cached_breakdown = vb;
+        self.cached_kv_used = self.adapter.cachedTokenCount();
+        self.cached_vram_used_mib = used_mib;
+        self.cached_vram_total_mib = total_mib;
+    }
+
+    fn telemetry(self: *GlimmerBackend) hub_mod.TelemetrySnapshot {
+        self.stats_mu.lockUncancelable(self.io);
+        const vb = self.cached_breakdown;
+        const kv_used = self.cached_kv_used;
+        const used_mib = self.cached_vram_used_mib;
+        const total_mib = self.cached_vram_total_mib;
+        const dec_tps = self.last_decode_tps;
+        const pre_tps = self.last_prefill_tps;
+        self.stats_mu.unlock(self.io);
+
+        const kv_bytes = vb.engine.swa_kv_bytes + vb.engine.full_kv_bytes + vb.engine.full_sink_bytes;
+        const dense_bytes = vb.engine.weights_bytes + vb.engine.scratch_bytes + vb.dflash_bytes;
+        return .{
+            .max_ctx = self.adapter.eng.max_ctx,
+            .prefill_rows = self.adapter.eng.max_batch_rows,
+            .vram_used_mib = used_mib,
+            .vram_total_mib = total_mib,
+            .active_slots = self.active_requests.load(.acquire),
+            .max_slots = 1,
+            .queued_requests = self.queued_requests.load(.acquire),
+            .kv_used_tokens = kv_used,
+            .kv_total_tokens = self.adapter.eng.max_ctx,
+            .aggregate_decode_tps = dec_tps,
+            .aggregate_prefill_tps = pre_tps,
+            .auto_vram = self.auto_vram,
+            .vram_ceiling_mib = self.vram_ceiling_mib,
+            .kv_vram_mib = kv_bytes >> 20,
+            .aux = self.activeArbiter().snapshot(),
+            .vram_breakdown = .{ .dense_mib = dense_bytes >> 20, .kv_dsa_mib = kv_bytes >> 20, .hot_hit_pct = 100.0 },
+        };
+    }
+
+    fn modelInfoImpl(ptr: *anyopaque) llm_backend.ModelInfo {
+        const self = cast(ptr);
+        return .{
+            .model_name = self.model_name,
+            .max_ctx = self.adapter.eng.max_ctx,
+            .mtp_depth = self.adapter.draftDepth(),
+            .prefill_chunk = self.adapter.eng.max_batch_rows,
+            .default_chat_sampling = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 64, .min_p = 0.0, .seed = 0 },
+            .default_completion_sampling = .{ .temperature = 0.0, .top_p = 0.95, .top_k = 64, .min_p = 0.0, .seed = 0 },
+            .random_seed_when_omitted = true,
+        };
+    }
+
+    fn capabilitiesImpl(_: *anyopaque) llm_backend.Capabilities {
+        return .{
+            .vram_arbiter = true,
+            .concurrent_http = true,
+            .native_tool_calls = true,
+            .max_slots = 1,
+            .cancel_by_request_id = true,
+            .json_schema = true,
+        };
+    }
+
+    fn telemetryImpl(ptr: *anyopaque) hub_mod.TelemetrySnapshot {
+        return cast(ptr).telemetry();
+    }
+
+    fn vramBreakdownImpl(ptr: *anyopaque) ?metrics.VramBreakdown {
+        return cast(ptr).telemetry().vram_breakdown;
+    }
+
+    fn chatFormatImpl(ptr: *anyopaque, ra: Allocator, req: llm_backend.ChatFormatRequest) llm_backend.EncodeError![]u32 {
+        const self = cast(ptr);
+        const msgs = try drivers.buildGlimmerMessages(ra, req.raw_messages, req.messages);
+        var total_bytes: usize = 0;
+        for (msgs) |m| {
+            total_bytes += m.content.len + m.reasoning_content.len;
+            for (m.tool_calls) |tc| total_bytes += tc.name.len + tc.arguments_json.len;
+        }
+        if (self.tok.exceedsMaxContextBytes(total_bytes, self.adapter.eng.max_ctx)) return error.ContextExceeded;
+        return glimmer.chat.encodeChat(&self.tok, ra, msgs, .{
+            .reasoning_effort = glimmer.chat.ReasoningEffort.fromTokenizer(req.reasoning_effort),
+            .add_generation_prompt = req.add_generation_prompt,
+            .tools = req.tools,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidRole => return error.InvalidRole,
+            else => return error.TokenizeFailed,
+        };
+    }
+
+    fn encodeTextImpl(ptr: *anyopaque, ra: Allocator, text: []const u8, add_special: bool) llm_backend.EncodeError![]u32 {
+        const self = cast(ptr);
+        if (self.tok.exceedsMaxContextBytes(text.len, self.adapter.eng.max_ctx)) return error.ContextExceeded;
+        return self.tok.encodeText(ra, text, add_special) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.TokenizeFailed,
+        };
+    }
+
+    fn prefillDeltaImpl(ptr: *anyopaque, req: llm_backend.GenerateRequest, sink: ?llm_backend.StreamSink) common.Error!common.GenerateStats {
+        const self = cast(ptr);
+        var samp_bridge = drivers.SamplerBridge.init(req.opts, &self.tok);
+        var live_bridge: drivers.LiveMetricsBridge = .{ .ms = req.live_metrics, .io = self.io };
+        const is_chat = req.kind == .chat;
+        const starts_user = is_chat and req.opts.reasoning_effort == .off;
+        const gen_req: glimmer.serve_adapter.GenerateRequest = .{
+            .max_tokens = req.opts.max_tokens,
+            .special = self.tok.special,
+            .is_greedy = req.opts.sampling.isGreedy(),
+            .temperature = req.opts.sampling.temperature,
+            .sampling_seed = req.opts.sampling.seed,
+            .sampler = samp_bridge.asHook(),
+            .cancel_flag = req.opts.cancel_flag orelse &self.cancel_requested,
+            .thinking_budget_tokens = req.opts.thinking_budget_tokens,
+            .force_user_channel_tokens = self.force_user_toks,
+            .starts_in_user_channel = starts_user,
+            .include_entropy = req.opts.include_entropy,
+            .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
+        };
+
+        var driver: drivers.StreamDriver = .{
+            .gpa = self.gpa,
+            .tok = &self.tok,
+            .sink = sink,
+            .is_chat = is_chat,
+            .parser = glimmer.AtemStreamParser.init(self.gpa, starts_user),
+            .stop_matcher = common.StopMatcher.init(req.opts.stop_sequences),
+        };
+        defer driver.deinit();
+
+        _ = self.queued_requests.fetchAdd(1, .acq_rel);
+        self.engine_mu.lockUncancelable(self.io);
+        _ = self.queued_requests.fetchSub(1, .acq_rel);
+        _ = self.active_requests.fetchAdd(1, .acq_rel);
+        self.cancel_requested.store(false, .release);
+        defer {
+            _ = self.active_requests.fetchSub(1, .acq_rel);
+            self.engine_mu.unlock(self.io);
+        }
+
+        try self.context.setCurrent();
+        const res = self.adapter.generate(req.prompt_ids, gen_req, driver.asTokenSink()) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.EmptyPrompt => error.EmptyPrompt,
+            error.ContextExceeded, error.ContextFull => error.ContextExceeded,
+            else => error.CallbackFailed,
+        };
+        driver.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
+
+        self.refreshCachedStatsLocked();
+        self.stats_mu.lockUncancelable(self.io);
+        self.last_decode_tps = res.tok_per_sec;
+        self.last_prefill_tps = res.prompt_per_second;
+        self.stats_mu.unlock(self.io);
+
+        return .{
+            .prompt_tokens = res.prompt_tokens,
+            .cached_tokens = res.cached_tokens,
+            .completion_tokens = res.completion_tokens,
+            .thinking_tokens = res.thinking_tokens,
+            .ttft_ms = res.ttft_ms,
+            .prompt_per_second = res.prompt_per_second,
+            .decode_ms = res.decode_ms,
+            .tok_per_sec = res.tok_per_sec,
+            .mtp_drafted = res.dflash_drafted,
+            .mtp_accepted = res.dflash_accepted,
+            .finish_reason = if (res.hit_length) .length else .stop,
+            .first_step_entropy = res.first_step_entropy,
+            .mean_entropy = res.mean_entropy,
+        };
+    }
+
+    fn arbiterImpl(ptr: *anyopaque) ?*vram_arbiter.VramArbiter {
+        return cast(ptr).activeArbiter();
+    }
+    fn vramStatusImpl(ptr: *anyopaque) ?vram_arbiter.StatusSnapshot {
+        return cast(ptr).activeArbiter().statusSnapshot();
+    }
+    fn applyVramPolicyImpl(ptr: *anyopaque, upd: llm_backend.VramPolicyUpdate) ?vram_arbiter.StatusSnapshot {
+        const self = cast(ptr);
+        const arb = self.activeArbiter();
+        if (upd.ceiling_mib) |c| self.vram_ceiling_mib = @min(c, arb.hard_ceiling_mib);
+        if (upd.auto_vram) |av| self.auto_vram = av;
+        return llm_backend.applyPolicyToArbiter(arb, self.io, upd);
+    }
+    fn applyVramWorkflowsImpl(ptr: *anyopaque, upd: llm_backend.VramWorkflowsUpdate) ?vram_arbiter.StatusSnapshot {
+        return llm_backend.applyWorkflowsToArbiter(cast(ptr).activeArbiter(), upd);
+    }
+    fn cancelActiveImpl(ptr: *anyopaque) bool {
+        const self = cast(ptr);
+        if (self.active_requests.load(.acquire) == 0) return false;
+        self.cancel_requested.store(true, .release);
+        return true;
+    }
+};
+
+test "GlimmerBackend message conversion preserves roles, tool calls, and tool_call_id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tc_arr = [_]openai.ToolCallJson{.{
+        .id = "call_42",
+        .type = "function",
+        .function = .{ .name = "lookup", .arguments = .{ .string = "{\"q\":\"zig\"}" } },
+    }};
+    const raw = [_]openai.MessageJson{
+        .{ .role = "user", .content = .{ .string = "hi" } },
+        .{ .role = "assistant", .reasoning_content = "thinking", .tool_calls = &tc_arr },
+        .{ .role = "tool", .tool_call_id = "call_42", .content = .{ .string = "ok" } },
+    };
+    const ext = [_]tokenizer.ChatMessage{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "" },
+        .{ .role = "tool", .content = "ok" },
+    };
+    const msgs = try drivers.buildGlimmerMessages(arena.allocator(), &raw, &ext);
+    try std.testing.expectEqual(@as(usize, 3), msgs.len);
+    try std.testing.expectEqualStrings("thinking", msgs[1].reasoning_content);
+    try std.testing.expectEqualStrings("lookup", msgs[1].tool_calls[0].name);
+    try std.testing.expectEqualStrings("call_42", msgs[2].tool_call_id.?);
+}

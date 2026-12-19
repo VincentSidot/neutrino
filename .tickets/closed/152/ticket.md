@@ -1,7 +1,7 @@
 ---
 id: 152
 title: 4th LLM architecture: Muse-Glimmer-1.5-30B dense QAT INT4 Q4_K + 1M SealKV + DFlash-2 + Vision + daemon preset
-status: OPEN
+status: CLOSED
 priority: high
 area: engine
 target: lot22-dflash-glimmer
@@ -28,6 +28,7 @@ Implement **Muse-Glimmer-1.5-30B** (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, QAT
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Muse-Glimmer-1.5-30B (4th LLM architecture, src/glimmer/) complete and verified live on RTX 3090: 22 NVPTX kernels (0 SASS spills / 0 B stack), GPT-J RoPE, 0.000e0 W=8/W=16 parity, coherent ATEM/BPE output, host-mmap token_embd (-721 MiB VRAM at 0.00 ms), dynamic 64k->1M SealKV-Q4_1 pool + reclaimKvToInitial (19.18 GiB card VRAM with DFlash-2, 17.64 GiB solo -> full 1M ctx fits <= 22 GiB), 28 ms/22.5 ms host-RAM KvSnapshot save/restore with exact top-1 parity, GlimmerBackend + ModelManagerBackend daemon preset (configs/models.d/30-muse-glimmer.example.zon). Pass-2 Q4_K IMMA.16832 prefill/verify & Vision tracked in #154.
 
 ## Attachments
 

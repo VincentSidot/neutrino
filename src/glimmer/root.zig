@@ -11,6 +11,14 @@ pub const config = @import("config.zig");
 pub const loader = @import("loader.zig");
 /// Core CUDA inference engine (`forwardDecode`, `forwardBlock`, `prefill`, `vramBreakdown`).
 pub const engine = @import("engine.zig");
+/// Byte-level BPE tokenizer and exact `o200k` / Llama-4 pre-tokenizer chunker.
+pub const bpe = @import("bpe.zig");
+/// ATEM chat/reasoning/tool template formatter and streaming channel parser.
+pub const chat = @import("chat.zig");
+/// DFlash-2 (`W = 1..16`) speculative drafter bridge over `dflash.DFlash2Engine`.
+pub const dflash_decode = @import("dflash_decode.zig");
+/// Stateful serving adapter with prefix KV reuse, DFlash-2 speculative loop, and thinking budget.
+pub const serve_adapter = @import("serve_adapter.zig");
 
 /// Model architecture hyperparameters.
 pub const GlimmerConfig = config.GlimmerConfig;
@@ -30,11 +38,23 @@ pub const DecodeResult = engine.DecodeResult;
 pub const BlockResult = engine.BlockResult;
 /// Batched prefill output.
 pub const PrefillResult = engine.PrefillResult;
+/// Muse-Glimmer BPE tokenizer with ATEM special IDs and `o200k` / Llama-4 chunking.
+pub const GlimmerTokenizer = chat.GlimmerTokenizer;
+/// Streaming ATEM channel & tool-call parser (`to=self`, `to=user`, `to=<tool>`).
+pub const AtemStreamParser = chat.AtemStreamParser;
+/// DFlash-2 speculative drafter bridge attached to `GlimmerEngine`.
+pub const DFlashBridge = dflash_decode.DFlashBridge;
+/// Stateful serving adapter combining `GlimmerEngine` + optional `DFlashBridge`.
+pub const ServeAdapter = serve_adapter.ServeAdapter;
 
 test {
     const std = @import("std");
     std.testing.refAllDecls(config);
     std.testing.refAllDecls(loader);
     std.testing.refAllDecls(engine);
+    std.testing.refAllDecls(bpe);
+    std.testing.refAllDecls(chat);
+    std.testing.refAllDecls(dflash_decode);
+    std.testing.refAllDecls(serve_adapter);
     _ = @import("unit_test.zig");
 }

@@ -273,6 +273,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "quant", .module = quant_mod },
             .{ .name = "model", .module = model_mod },
+            .{ .name = "tokenizer", .module = tokenizer_mod },
             .{ .name = "dflash", .module = dflash_mod },
         },
     });
@@ -409,6 +410,8 @@ pub fn build(b: *std.Build) void {
         .image_gen_mod = image_gen_mod,
         .audio_mod = audio_mod,
         .nemochonk_mod = nemochonk_mod,
+        .glimmer_mod = glimmer_mod,
+        .dflash_mod = dflash_mod,
         .rag_mod = rag_mod,
         .guard_mod = guard_mod,
         .serve_mod = serve_mod,

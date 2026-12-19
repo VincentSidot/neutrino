@@ -35,6 +35,8 @@ const daemon_config = @import("daemon_config.zig");
 const control_http = @import("control_http.zig");
 const llm_backend = @import("llm_backend.zig");
 const nemochonk_backend = @import("nemochonk_backend.zig");
+const glimmer_backend = @import("glimmer_backend.zig");
+const glimmer = @import("glimmer");
 
 const Allocator = std.mem.Allocator;
 const LlmBackend = llm_backend.LlmBackend;
@@ -103,12 +105,14 @@ const ActiveLlm = union(enum) {
     unloaded,
     nemochonk: *nemochonk_backend.NemoChonkBackend,
     qwen4: *Qwen4Slot,
+    glimmer: *glimmer_backend.GlimmerBackend,
 
     fn asBackend(self: ActiveLlm) ?LlmBackend {
         return switch (self) {
             .unloaded => null,
             .nemochonk => |nc| nc.asLlmBackend(),
             .qwen4 => |q| if (comptime scheduler.is_multi_client) q.adapter.asLlmBackend() else null,
+            .glimmer => |gl| gl.asLlmBackend(),
         };
     }
 };
@@ -339,6 +343,11 @@ pub const ModelManagerBackend = struct {
                 self.maybeDestroyLazyContext();
                 return error.LoadFailed;
             },
+            .glimmer => |gl| self.initGlimmer(preset, gl, ctx) catch |err| {
+                log.err("failed to load Muse-Glimmer preset '{s}': {t}", .{ preset.id, err });
+                self.maybeDestroyLazyContext();
+                return error.LoadFailed;
+            },
         };
 
         const elapsed_s = @as(f64, @floatFromInt(@max(@as(i64, 0), self.nowMs() - t0))) / 1000.0;
@@ -395,6 +404,7 @@ pub const ModelManagerBackend = struct {
             .unloaded => {},
             .nemochonk => |nc| nc.deinit(),
             .qwen4 => |q| q.stopAndDeinit(self.gpa),
+            .glimmer => |gl| gl.deinit(),
         }
 
         // Reclaim Linux file page cache of unloaded weights so RAM stays bounded on 64 GiB hosts.
@@ -481,6 +491,37 @@ pub const ModelManagerBackend = struct {
             .dflash_path = nc.dflash_path,
         });
         return .{ .nemochonk = backend };
+    }
+
+    fn initGlimmer(
+        self: *ModelManagerBackend,
+        preset: *const daemon_config.ModelPreset,
+        gl: daemon_config.GlimmerSpec,
+        ctx: cuda.Context,
+    ) glimmer_backend.Error!ActiveLlm {
+        const d = self.loaded.daemon;
+        const kv_mode: ?glimmer.KvMode = if (std.mem.eql(u8, gl.kv_mode, "f16"))
+            .f16
+        else if (std.mem.eql(u8, gl.kv_mode, "sealkv_q4_1"))
+            .sealkv_q4_1
+        else
+            null;
+        const backend = try glimmer_backend.GlimmerBackend.init(self.gpa, self.io, .{
+            .gguf_path = gl.model,
+            .dflash_path = gl.dflash_path,
+            .model_name = preset.id,
+            .max_ctx = gl.ctx,
+            .initial_kv_cap = gl.initial_kv_cap,
+            .kv_mode = kv_mode,
+            .host_token_embd = gl.host_token_embd,
+            .max_batch_rows = if (gl.prefill_chunk > 0) gl.prefill_chunk else glimmer.config.default_prefill_chunk,
+            .vram_ceiling_mib = d.vram_ceiling,
+            .vram_max_mib = d.vram_max,
+            .auto_vram = d.auto_vram,
+            .external_context = ctx,
+            .external_arbiter = &self.arbiter,
+        });
+        return .{ .glimmer = backend };
     }
 
     fn initQwen4(
@@ -785,12 +826,14 @@ pub const ModelManagerBackend = struct {
             const max_len: u32 = switch (m.arch) {
                 .nemochonk => |nc| nc.ctx,
                 .qwen4 => scheduler.ContinuousScheduler.max_ctx,
+                .glimmer => |gl| gl.ctx,
             };
             const has_vis: bool = if (is_loaded and cur_backend != null)
                 cur_backend.?.hasVision()
             else switch (m.arch) {
                 .nemochonk => true,
                 .qwen4 => |q4| !q4.no_vision and q4.mmproj != null,
+                .glimmer => false,
             };
             const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
 
@@ -914,6 +957,11 @@ pub fn adviseDontNeedPreset(gpa: Allocator, io: std.Io, preset: *const daemon_co
             adviseFileDontNeed(io, q4.model);
             if (q4.ple_path) |pp| adviseFileDontNeed(io, pp);
             if (q4.mmproj) |mp| adviseFileDontNeed(io, mp);
+        },
+        .glimmer => |gl| {
+            adviseFileDontNeed(io, gl.model);
+            if (gl.dflash_path) |dp| adviseFileDontNeed(io, dp);
+            if (gl.mmproj) |mp| adviseFileDontNeed(io, mp);
         },
     }
 }

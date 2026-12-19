@@ -58,6 +58,8 @@ pub const EngineOptions = struct {
     residency_hook: ?cuda.transfer.ResourceHook = null,
     /// CPU threads for parallel `BF16 -> Q8_0/Q4_0` upload (`0` = auto).
     quant_threads: usize = 0,
+    /// Optional override for RoPE pairing (`true` = NeoX split-half, `false` = GPT-J interleaved).
+    rope_neox_override: ?bool = null,
 };
 
 /// Callback invoking the target model's `lm_head` on `n_slots` draft hidden states
@@ -121,6 +123,12 @@ pub const DraftParams = struct {
     new_ctx_taps: ?ContextTaps = null,
     /// Linear-chain or Tree-DFlash2 selection mode.
     mode: DraftMode = .{ .linear = .{} },
+    /// Optional cap on active draft slots evaluated through `selector_hidden`, `lm_head`,
+    /// and `CandidateSelector` (`0` = all `block_size - 1` slots). The full `block_size`
+    /// backbone always runs so bidirectional block attention & grouped conv remain exact,
+    /// while capping `lm_head` to `W - 1` cuts target LM-head traffic with bit-identical
+    /// linear output on slots `0 .. max_slots - 1`.
+    max_slots: u32 = 0,
 };
 
 /// Output returned by `DFlash2Engine.draftBlock`.
@@ -263,6 +271,7 @@ pub const DFlash2Engine = struct {
     ) Error!DFlash2Engine {
         var ckpt = try HostCheckpoint.open(gpa, io, checkpoint_path);
         errdefer ckpt.deinit();
+        if (opts.rope_neox_override) |v| ckpt.config.rope_is_neox_style = v;
 
         const c = &ckpt.config;
         const max_chunk: u32 = @max(opts.ctx_chunk_tokens, c.block_size);
@@ -400,6 +409,16 @@ pub const DFlash2Engine = struct {
         return self.ctx_len;
     }
 
+    /// Returns the minimum ring-buffer KV capacity across all draft layers (`0` if empty).
+    pub fn minKvCap(self: *const DFlash2Engine) u32 {
+        if (self.kv_layers.len == 0) return 0;
+        var cap = self.kv_layers[0].cache_cap;
+        for (self.kv_layers[1..]) |kv| {
+            if (kv.cache_cap < cap) cap = kv.cache_cap;
+        }
+        return cap;
+    }
+
     /// Resets the draft KV cursor to `0` for a fresh sequence without reallocating.
     pub fn reset(self: *DFlash2Engine) void {
         self.ctx_len = 0;
@@ -519,9 +538,48 @@ pub const DFlash2Engine = struct {
                     c.head_dim,
                     c.rms_norm_eps,
                     apply_rope,
+                    @as(u32, if (c.rope_is_neox_style) 1 else 0),
                 },
             );
         }
+    }
+
+    /// Zero-allocation linear-chain `draftBlock` into caller-provided buffers, returning
+    /// the number of active draft slots written (`slots <= c.draftSlots()`).
+    /// Requires `out_tokens.len >= slots`, `out_q_probs.len >= slots * top_k`,
+    /// `out_cand_ids.len >= slots * top_k`, and `out_unary_logits.len >= slots * top_k`.
+    pub fn draftBlockLinearInto(
+        self: *DFlash2Engine,
+        params: DraftParams,
+        out_tokens: []u32,
+        out_q_probs: []f32,
+        out_cand_ids: []u32,
+        out_unary_logits: []f32,
+    ) Error!u32 {
+        const lin = switch (params.mode) {
+            .linear => |l| l,
+            .tree => return error.InvalidInput,
+        };
+        const c = &self.ckpt.config;
+        const slots = self.resolveActiveSlots(params.max_slots);
+        const k: usize = c.selector_top_k;
+        const s: usize = slots;
+        if (out_tokens.len < s or out_q_probs.len < s * k or out_cand_ids.len < s * k or out_unary_logits.len < s * k) {
+            return error.InvalidInput;
+        }
+        try self.runForwardAndBuildLattice(params, slots, out_cand_ids[0 .. s * k], out_unary_logits[0 .. s * k]);
+        const unif: []const f32 = if (!lin.greedy and lin.uniforms.len >= s) lin.uniforms[0..s] else lin.uniforms;
+        try self.selector.walkLinear(
+            out_cand_ids[0 .. s * k],
+            self.h_scores[0 .. s * k * k],
+            slots,
+            lin.greedy,
+            lin.temperature,
+            unif,
+            out_tokens[0..s],
+            out_q_probs[0 .. s * k],
+        );
+        return slots;
     }
 
     /// Runs one full parallel DFlash-2 block forward pass (`block_size` tokens = anchor + masks),
@@ -530,9 +588,84 @@ pub const DFlash2Engine = struct {
     /// or a Tree-DFlash2 candidate tree.
     pub fn draftBlock(self: *DFlash2Engine, params: DraftParams) Error!DraftOutput {
         const c = &self.ckpt.config;
+        const slots = self.resolveActiveSlots(params.max_slots);
+        const k: u32 = c.selector_top_k;
+        const s_k: usize = @as(usize, slots) * k;
+
+        const cand_ids = try self.gpa.alloc(u32, s_k);
+        errdefer self.gpa.free(cand_ids);
+        const unary_logits = try self.gpa.alloc(f32, s_k);
+        errdefer self.gpa.free(unary_logits);
+
+        try self.runForwardAndBuildLattice(params, slots, cand_ids, unary_logits);
+
+        const linear_tokens = try self.gpa.alloc(u32, slots);
+        errdefer self.gpa.free(linear_tokens);
+
+        const scores = self.h_scores[0 .. s_k * k];
+        switch (params.mode) {
+            .linear => |lin| {
+                const q_probs = try self.gpa.alloc(f32, s_k);
+                errdefer self.gpa.free(q_probs);
+                const unif: []const f32 = if (!lin.greedy and lin.uniforms.len >= slots) lin.uniforms[0..slots] else lin.uniforms;
+                try self.selector.walkLinear(
+                    cand_ids,
+                    scores,
+                    slots,
+                    lin.greedy,
+                    lin.temperature,
+                    unif,
+                    linear_tokens,
+                    q_probs,
+                );
+                return .{
+                    .anchor_token_id = params.anchor_token_id,
+                    .linear_tokens = linear_tokens,
+                    .linear_q_probs = q_probs,
+                    .candidate_ids = cand_ids,
+                    .unary_logits = unary_logits,
+                    .tree = null,
+                };
+            },
+            .tree => |tcfg| {
+                var tree = try self.selector.buildTree(
+                    self.gpa,
+                    params.anchor_token_id,
+                    cand_ids,
+                    scores,
+                    slots,
+                    tcfg,
+                );
+                errdefer tree.deinit(self.gpa);
+                @memset(linear_tokens, c.mask_token_id);
+                _ = tree.extractBestChain(linear_tokens);
+                return .{
+                    .anchor_token_id = params.anchor_token_id,
+                    .linear_tokens = linear_tokens,
+                    .linear_q_probs = &.{},
+                    .candidate_ids = cand_ids,
+                    .unary_logits = unary_logits,
+                    .tree = tree,
+                };
+            },
+        }
+    }
+
+    fn resolveActiveSlots(self: *const DFlash2Engine, max_slots: u32) u32 {
+        const full_slots: u32 = self.ckpt.config.draftSlots();
+        return if (max_slots > 0) @min(max_slots, full_slots) else full_slots;
+    }
+
+    fn runForwardAndBuildLattice(
+        self: *DFlash2Engine,
+        params: DraftParams,
+        slots: u32,
+        cand_ids: []u32,
+        unary_logits: []f32,
+    ) Error!void {
+        const c = &self.ckpt.config;
         const h: usize = c.hidden_size;
         const b_size: u32 = c.block_size;
-        const slots: u32 = c.draftSlots();
         const k: u32 = c.selector_top_k;
 
         if (params.anchor_embed.len != h or params.mask_embed.len != h) return error.InvalidInput;
@@ -598,7 +731,7 @@ pub const DFlash2Engine = struct {
             try cuda.launch(
                 self.kernels.qk_norm_rope,
                 .{ .grid = .{ .x = b_size, .y = c.num_attention_heads + c.num_key_value_heads }, .block = .{ .x = 128 }, .stream = self.stream },
-                .{ self.scratch.q, self.scratch.k, lw.q_norm, lw.k_norm, self.scratch.inv_freq, self.ctx_len, c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rms_norm_eps, apply_rope },
+                .{ self.scratch.q, self.scratch.k, lw.q_norm, lw.k_norm, self.scratch.inv_freq, self.ctx_len, c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rms_norm_eps, apply_rope, @as(u32, if (c.rope_is_neox_style) 1 else 0) },
             );
 
             try cuda.launch(
@@ -688,20 +821,17 @@ pub const DFlash2Engine = struct {
 
         try self.launchGemm(self.weights.aux_fmt, self.weights.selector_hidden, active_q8_dev, active_sc_dev, self.scratch.sel_proj, c.selector_rank, h_u32, slots);
 
-        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(self.h_final_hidden), active_hidden_dev, self.stream);
-        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(self.h_sel_proj), self.scratch.sel_proj, self.stream);
+        const active_hidden_host = self.h_final_hidden[0 .. @as(usize, slots) * h];
+        const active_sel_proj = self.h_sel_proj[0 .. @as(usize, slots) * c.selector_rank];
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(active_hidden_host), active_hidden_dev, self.stream);
+        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(active_sel_proj), self.scratch.sel_proj, self.stream);
         try self.stream.synchronize();
 
         // 4. Invoke target lm_head callback to obtain top-K unary candidates & logits.
-        const cand_ids = try self.gpa.alloc(u32, @as(usize, slots) * k);
-        errdefer self.gpa.free(cand_ids);
-        const unary_logits = try self.gpa.alloc(f32, @as(usize, slots) * k);
-        errdefer self.gpa.free(unary_logits);
-
         params.lm_head.topKFn(
             params.lm_head.ctx,
             active_hidden_dev,
-            self.h_final_hidden,
+            active_hidden_host,
             slots,
             k,
             cand_ids,
@@ -715,59 +845,10 @@ pub const DFlash2Engine = struct {
             params.anchor_token_id,
             cand_ids,
             unary_logits,
-            self.h_sel_proj,
+            active_sel_proj,
             slots,
-            self.h_scores,
+            self.h_scores[0 .. @as(usize, slots) * k * k],
         );
-
-        const linear_tokens = try self.gpa.alloc(u32, slots);
-        errdefer self.gpa.free(linear_tokens);
-
-        switch (params.mode) {
-            .linear => |lin| {
-                const q_probs = try self.gpa.alloc(f32, @as(usize, slots) * k);
-                errdefer self.gpa.free(q_probs);
-                try self.selector.walkLinear(
-                    cand_ids,
-                    self.h_scores,
-                    slots,
-                    lin.greedy,
-                    lin.temperature,
-                    lin.uniforms,
-                    linear_tokens,
-                    q_probs,
-                );
-                return .{
-                    .anchor_token_id = params.anchor_token_id,
-                    .linear_tokens = linear_tokens,
-                    .linear_q_probs = q_probs,
-                    .candidate_ids = cand_ids,
-                    .unary_logits = unary_logits,
-                    .tree = null,
-                };
-            },
-            .tree => |tcfg| {
-                var tree = try self.selector.buildTree(
-                    self.gpa,
-                    params.anchor_token_id,
-                    cand_ids,
-                    self.h_scores,
-                    slots,
-                    tcfg,
-                );
-                errdefer tree.deinit(self.gpa);
-                @memset(linear_tokens, c.mask_token_id);
-                _ = tree.extractBestChain(linear_tokens);
-                return .{
-                    .anchor_token_id = params.anchor_token_id,
-                    .linear_tokens = linear_tokens,
-                    .linear_q_probs = &.{},
-                    .candidate_ids = cand_ids,
-                    .unary_logits = unary_logits,
-                    .tree = tree,
-                };
-            },
-        }
     }
 
     fn launchGemm(

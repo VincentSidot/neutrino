@@ -264,7 +264,7 @@ export fn dflashGroupedConvAddResidual(
 var qk_smem: [256]f32 addrspace(.shared) = undefined;
 var qk_red: [4]f32 addrspace(.shared) = undefined;
 
-/// Per-head QK-RMSNorm + optional NeoX split-half 1D RoPE (`head_dim <= 256`, even).
+/// Per-head QK-RMSNorm + optional 1D RoPE (`head_dim <= 256`, even; `rope_neox = 1` split-half, `0` GPT-J interleaved).
 /// When `apply_rope == 0` (e.g. `no_rope_layers`), RoPE is skipped cleanly.
 /// Grid: `(n_tok, num_heads_q + num_heads_kv, 1)`, Block: `(128, 1, 1)`.
 export fn dflashQkNormRope(
@@ -279,6 +279,7 @@ export fn dflashQkNormRope(
     head_dim: u32,
     eps: f32,
     apply_rope: u32,
+    rope_neox: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tok: u32 = @workGroupId(0);
@@ -332,17 +333,24 @@ export fn dflashQkNormRope(
         const angle = pos_f * inv_freq[d];
         const c = prim.fastCos(angle);
         const s = prim.fastSin(angle);
-        const x0 = qk_smem[d];
-        const x1 = qk_smem[d + half];
-        base[d] = x0 * c - x1 * s;
-        base[d + half] = x1 * c + x0 * s;
+        if (rope_neox != 0) {
+            const x0 = qk_smem[d];
+            const x1 = qk_smem[d + half];
+            base[d] = x0 * c - x1 * s;
+            base[d + half] = x1 * c + x0 * s;
+        } else {
+            const x0 = qk_smem[2 * d];
+            const x1 = qk_smem[2 * d + 1];
+            base[2 * d] = x0 * c - x1 * s;
+            base[2 * d + 1] = x1 * c + x0 * s;
+        }
     }
 }
 
 var kwrite_smem: [256]f32 addrspace(.shared) = undefined;
 var kwrite_red: [4]f32 addrspace(.shared) = undefined;
 
-/// Context KV update kernel: applies per-head `k_norm` + optional NeoX RoPE to `k_in`,
+/// Context KV update kernel: applies per-head `k_norm` + optional 1D RoPE to `k_in`,
 /// converts `(k, v)` to BF16 (`u16`), and stores into ring slots `(pos0 + tok) % cache_cap`.
 /// Grid: `(n_tok, num_heads_kv, 1)`, Block: `(128, 1, 1)`.
 export fn dflashKNormRopeWriteKv(
@@ -358,6 +366,7 @@ export fn dflashKNormRopeWriteKv(
     head_dim: u32,
     eps: f32,
     apply_rope: u32,
+    rope_neox: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tok: u32 = @workGroupId(0);
@@ -413,10 +422,17 @@ export fn dflashKNormRopeWriteKv(
         const angle = pos_f * inv_freq[d];
         const c = prim.fastCos(angle);
         const s = prim.fastSin(angle);
-        const x0 = kwrite_smem[d];
-        const x1 = kwrite_smem[d + half];
-        k_cache[dst_off + d] = prim.f32ToBf16(x0 * c - x1 * s);
-        k_cache[dst_off + d + half] = prim.f32ToBf16(x1 * c + x0 * s);
+        if (rope_neox != 0) {
+            const x0 = kwrite_smem[d];
+            const x1 = kwrite_smem[d + half];
+            k_cache[dst_off + d] = prim.f32ToBf16(x0 * c - x1 * s);
+            k_cache[dst_off + d + half] = prim.f32ToBf16(x1 * c + x0 * s);
+        } else {
+            const x0 = kwrite_smem[2 * d];
+            const x1 = kwrite_smem[2 * d + 1];
+            k_cache[dst_off + 2 * d] = prim.f32ToBf16(x0 * c - x1 * s);
+            k_cache[dst_off + 2 * d + 1] = prim.f32ToBf16(x1 * c + x0 * s);
+        }
     }
 }
 
@@ -692,7 +708,7 @@ export fn dflashGemmQ4(
     }
 }
 
-/// Native GGUF `Q4_K` batched GEMM (4 tokens/CTA tile, zero re-quantization loss).
+/// Native GGUF `Q4_K` batched GEMM (4 tokens/CTA tile, high SM occupancy, zero re-quantization loss).
 /// Reads raw 144-byte `block_q4_K` super-blocks directly (`k_cols % 256 == 0`).
 /// Grid: `(ceil(n_rows / 4), ceil(n_tok / 4), 1)`, Block: `(128, 1, 1)`.
 export fn dflashGemmQ4K(

@@ -135,9 +135,9 @@ pub const GlimmerConfig = struct {
     /// `output_norm.weight` is always absolute (`offset = 0.0`) in both formats.
     norm_weight_offset: f32 = 0.0,
     /// RoPE element pairing on local SWA layers:
-    /// - `true`: NeoX split-half `[d, d + head_dim / 2]` (`ref_hf_muse_glimmer.py`).
-    /// - `false`: GPT-J interleaved adjacent pairs `[2*d, 2*d + 1]` (vendor / llama.cpp NORM).
-    rope_neox: bool = true,
+    /// - `false` (default): GPT-J interleaved adjacent pairs `[2*d, 2*d + 1]` (vendor / SGLang / GGUF NORM).
+    /// - `true`: NeoX split-half `[d, d + head_dim / 2]`.
+    rope_neox: bool = false,
     /// Per-layer boolean mask: `true` = local SWA + RoPE, `false` = global Full NoPE.
     sliding_window_pattern: [max_layers]bool = defaultSlidingPattern(),
 
@@ -406,10 +406,15 @@ pub fn estimateScratchBytes(cfg: *const GlimmerConfig, max_rows: u32) u64 {
 
 /// Runtime options passed to `GlimmerEngine.init`.
 pub const EngineConfig = struct {
-    /// Maximum context length allocated in the 13 global NoPE KV caches (`4096`..`1_048_576`).
+    /// Maximum context length supported by the 13 global NoPE KV caches (`4096`..`1_048_576`).
     max_ctx: u32 = 32_768,
+    /// Initial dynamic Full-KV pool capacity (`<= max_ctx`); grows on demand up to `max_ctx`
+    /// (`64k -> 128k -> 256k -> 512k -> 1M`) and reclaims on session reset (`0` = allocate `max_ctx` eagerly).
+    initial_kv_cap: u32 = 65_536,
     /// Explicit KV storage mode for global NoPE layers (`null` = automatic `.f16` <= 64k, `.sealkv_q4_1` > 64k).
     kv_mode: ?KvMode = null,
+    /// Keep untied `token_embd.weight` (`721 MiB`) host-mmap'd instead of resident in VRAM (`0.00 ms` lookup cost).
+    host_token_embd: bool = true,
     /// Maximum batch chunk size for `forwardBlock` / `prefill` (`>= 16` for DFlash-2 `W=16` verify).
     max_batch_rows: u32 = default_prefill_chunk,
     /// Hard VRAM safety ceiling (`22 GiB` default for desktop safety).

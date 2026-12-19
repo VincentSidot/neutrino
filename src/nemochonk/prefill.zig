@@ -21,6 +21,7 @@ const loader_mod = @import("loader.zig");
 const cache_mod = @import("expert_cache.zig");
 const pool_mod = @import("cpu_mxfp4_pool.zig");
 const dsa_mod = @import("dsa_indexer.zig");
+const dflash_hooks = @import("dflash_hooks.zig");
 const prefill_super = @import("prefill_super.zig");
 
 const Allocator = std.mem.Allocator;
@@ -62,6 +63,23 @@ pub const VisionOverride = struct {
     image_token_id: u32 = 10,
 };
 
+/// Optional GPU tap sink populated during `prefillBatched` for DFlash-2 context KV (`#151`).
+pub const DFlashTapSink = struct {
+    ctx: *anyopaque,
+    /// Caller-owned GPU buffer `[5, max_tokens, dim]` FP32 (`5 * max_tokens * 3072 * 4` B).
+    taps_dev: DevicePtr,
+    /// Maximum tokens captured per chunk (`prefillBatched` caps chunk size to `max_tokens`).
+    max_tokens: u32,
+    /// Invoked once per chunk after block 39 (with `eng.stream` synchronized) so the caller
+    /// can ingest `[5]DevicePtr` (each `[n_tok, dim]` FP32) into `DFlash2Engine`.
+    onChunkFn: *const fn (
+        ctx: *anyopaque,
+        tap_ptrs: [dflash_hooks.num_taps]DevicePtr,
+        n_tok: u32,
+        start_pos: u32,
+    ) cuda.Error!void,
+};
+
 /// Configuration for `prefillBatched`.
 pub const PrefillConfig = struct {
     /// Tokens processed per chunk (`1..2048`; `512..2048` recommended for max throughput).
@@ -89,6 +107,8 @@ pub const PrefillConfig = struct {
     onChunkFn: ?*const fn (ctx: *anyopaque, done_tokens: u32, total_tokens: u32) void = null,
     /// Opaque user context pointer passed to `onChunkFn`.
     on_chunk_ctx: ?*anyopaque = null,
+    /// Optional DFlash-2 prefill tap capture sink (`#151`).
+    dflash_taps: ?DFlashTapSink = null,
 };
 
 /// Telemetry returned by `prefillBatched` / `prefillForMtpBatched`.
@@ -1018,7 +1038,8 @@ pub fn prefillBatched(
     const t0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
     try eng.cache.drainAsync();
     try eng.ensureKvCapacity(@intCast(end_pos_usize));
-    const chunk_cap: u32 = @max(@as(u32, 1), @min(cfg.chunk_size, max_supported_chunk));
+    const raw_chunk_cap: u32 = @max(@as(u32, 1), @min(cfg.chunk_size, max_supported_chunk));
+    const chunk_cap: u32 = if (cfg.dflash_taps) |sink| @max(@as(u32, 1), @min(raw_chunk_cap, sink.max_tokens)) else raw_chunk_cap;
     const ws = try ensureWorkspace(eng, @intCast(@min(prompt_ids.len, chunk_cap)));
     const eff_chunk_cap: u32 = @min(chunk_cap, ws.max_chunk);
 
@@ -1192,6 +1213,17 @@ pub fn prefillBatched(
                 }
             }
 
+            if (cfg.dflash_taps) |sink| {
+                if (dflash_hooks.tapSlotForBlock(bi)) |tap_idx| {
+                    const slot_stride_bytes: usize = @as(usize, sink.max_tokens) * dim * 4;
+                    try cuda.launch(eng.k.wide_readout_tap_batch, .{
+                        .grid = .{ .x = 12, .y = r_u32 },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ ws.d_streams, eng.ckpt.wide_readout_logit, sink.taps_dev + tap_idx * slot_stride_bytes });
+                }
+            }
+
             if (is_last_chunk) {
                 if (cfg.capture_block_streams) |cbs| {
                     if (cbs[bi]) |dst| {
@@ -1201,6 +1233,17 @@ pub fn prefillBatched(
                     }
                 }
             }
+        }
+
+        // 2b. Optional DFlash-2 context KV ingestion for this chunk (`#151`).
+        if (cfg.dflash_taps) |sink| {
+            try eng.stream.synchronize();
+            const slot_stride_bytes: usize = @as(usize, sink.max_tokens) * dim * 4;
+            var tap_ptrs: [dflash_hooks.num_taps]DevicePtr = undefined;
+            inline for (0..dflash_hooks.num_taps) |ti| {
+                tap_ptrs[ti] = sink.taps_dev + ti * slot_stride_bytes;
+            }
+            try sink.onChunkFn(sink.ctx, tap_ptrs, r_u32, chunk_pos0);
         }
 
         // 3. Optional batched MTP KV cache population for this chunk (sub-batched at `ws.sub_cap`)

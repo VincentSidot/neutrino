@@ -22,6 +22,7 @@ const session_store_mod = @import("session_store.zig");
 const disk_cache_mod = @import("disk_cache.zig");
 const later_mod = @import("later.zig");
 const serve_hooks = @import("serve_hooks.zig");
+const dflash_decode = @import("dflash_decode.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -48,7 +49,7 @@ pub const Error = error{
     CallbackFailed,
     SessionNotFound,
     EmptyMerge,
-} || engine_mod.Error;
+} || engine_mod.Error || dflash_decode.Error;
 
 /// Live VRAM and host-mmap breakdown for NemoChonk-Nano-95B-A7B.
 pub const VramBreakdown = serve_hooks.VramBreakdown;
@@ -117,6 +118,10 @@ pub const GenerateRequest = struct {
     latent: later_mod.Config = .{},
     /// Optional 3-way logit probe captured at step 0 (`POST /v1/judge`, `#141`).
     probe_logit_ids3: ?[3]u32 = null,
+    /// Draft sampling temperature forwarded to DFlash-2 in stochastic mode.
+    draft_temperature: f32 = 1.0,
+    /// Deterministic RNG seed forwarded to DFlash-2 in stochastic mode.
+    draft_seed: u64 = 0,
 };
 
 /// Telemetry returned by `ServeAdapter.generate`.
@@ -154,6 +159,7 @@ pub const ServeAdapter = struct {
     gpa: Allocator,
     io: std.Io,
     eng: NemoChonkEngine,
+    dflash: ?*dflash_decode.DFlashDrafter = null,
     mtp_depth: u32,
     prefill_chunk: u32,
     max_hot_slabs: u32,
@@ -185,7 +191,8 @@ pub const ServeAdapter = struct {
     cum_hot: u64 = 0,
     cum_cold: u64 = 0,
 
-    /// Loads `NemoChonkEngine` and prepares serving state.
+    /// Loads `NemoChonkEngine` (and optional external `DFlashDrafter` when `cfg.dflash_path != null`,
+    /// saving net VRAM by disabling native MTP-3) and prepares serving state.
     pub fn init(
         gpa: Allocator,
         io: std.Io,
@@ -193,9 +200,28 @@ pub const ServeAdapter = struct {
         cfg: engine_mod.Config,
         mtp_depth: u32,
         prefill_chunk: u32,
-    ) engine_mod.Error!ServeAdapter {
-        var eng = try NemoChonkEngine.init(gpa, io, model_dir, cfg);
+    ) Error!ServeAdapter {
+        var eff_cfg = cfg;
+        var df_ptr: ?*dflash_decode.DFlashDrafter = null;
+        if (cfg.dflash_path) |df_path| {
+            const df = try gpa.create(dflash_decode.DFlashDrafter);
+            errdefer gpa.destroy(df);
+            df.* = try dflash_decode.DFlashDrafter.init(gpa, io, df_path, .{
+                .weight_format = cfg.dflash_weight_format,
+                .vram_ceiling_bytes = cfg.vram_ceiling_bytes,
+            });
+            df_ptr = df;
+            eff_cfg.disable_native_mtp = true;
+            eff_cfg.tap_capture_enabled = true;
+        }
+        errdefer if (df_ptr) |df| {
+            df.deinit();
+            gpa.destroy(df);
+        };
+
+        var eng = try NemoChonkEngine.init(gpa, io, model_dir, eff_cfg);
         errdefer eng.deinit();
+        if (df_ptr) |df| df.prepareMaskEmbed(&eng);
 
         const eff_chunk: u32 = if (prefill_chunk == 0)
             8192
@@ -206,7 +232,8 @@ pub const ServeAdapter = struct {
             .gpa = gpa,
             .io = io,
             .eng = eng,
-            .mtp_depth = if (cfg.disable_native_mtp) 0 else @min(mtp_depth, 3),
+            .dflash = df_ptr,
+            .mtp_depth = if (eff_cfg.disable_native_mtp) 0 else @min(mtp_depth, 3),
             .prefill_chunk = eff_chunk,
             .max_hot_slabs = eng.num_slabs,
             .store = SessionStore.init(gpa, session_store_mod.default_max_auto_branches, session_store_mod.default_max_host_bytes),
@@ -243,6 +270,10 @@ pub const ServeAdapter = struct {
         self.prompt_ckpt_tokens.deinit(self.gpa);
         self.cached_tokens.deinit(self.gpa);
         self.eng.deinit();
+        if (self.dflash) |df| {
+            df.deinit();
+            self.gpa.destroy(df);
+        }
         self.* = undefined;
     }
 
@@ -272,9 +303,11 @@ pub const ServeAdapter = struct {
 
     /// Returns the exact live VRAM + cold-mmap breakdown for telemetry endpoints.
     pub fn vramBreakdown(self: *const ServeAdapter) VramBreakdown {
-        const dense_bytes: u64 = @intCast(self.eng.ckpt.gpu_q8_bytes + self.eng.ckpt.gpu_f32_bytes);
+        const df_w: u64 = if (self.dflash) |df| df.weightsAndScratchVramBytes() else 0;
+        const df_kv: u64 = if (self.dflash) |df| df.kvVramBytes() else 0;
+        const dense_bytes: u64 = @as(u64, @intCast(self.eng.ckpt.gpu_q8_bytes + self.eng.ckpt.gpu_f32_bytes)) + df_w;
         const kv_layers: usize = if (self.eng.cfg.disable_native_mtp) engine_mod.num_mqa_blocks else dsa_mod.num_indexers;
-        const kv_bytes: u64 = @intCast(kv_layers * 2 * @as(usize, self.eng.kv_cap) * dsa_mod.kvRowBytes(self.eng.kv_mode));
+        const kv_bytes: u64 = @as(u64, @intCast(kv_layers * 2 * @as(usize, self.eng.kv_cap) * dsa_mod.kvRowBytes(self.eng.kv_mode))) + df_kv;
         const dsa_bytes: u64 = @intCast(dsa_mod.totalStateBytes(self.eng.kv_cap));
         const gdp_bytes: u64 = @intCast((gdp_conv_bytes + gdp_ssm_bytes) * (1 + max_batch));
         const hot_bytes: u64 = @as(u64, self.eng.cache.policy.total_slabs) * slab_total_bytes;
@@ -490,6 +523,7 @@ pub const ServeAdapter = struct {
         self.live_namespace_hash = entry.namespace_hash;
         self.live_ephemeral = false;
         self.live_pinned = entry.pinned;
+        if (self.dflash) |df| df.onBranchSwitch();
     }
 
     fn hashVisionEmbeds(vis_opt: ?[]const [dim]f32) u64 {
@@ -684,6 +718,7 @@ pub const ServeAdapter = struct {
         if (!base_already_live) {
             try self.archiveLiveBranch();
             try self.eng.resetState();
+            if (self.dflash) |df| df.onBranchSwitch();
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = vis_hash;
             self.ckpt_vision_hash = 0;
@@ -800,8 +835,10 @@ pub const ServeAdapter = struct {
                 }
                 try self.restorePromptCheckpoint();
                 cached_len = ckpt_len;
+                if (self.dflash) |df| df.onPromptCkptRestore(@intCast(ckpt_len));
             } else {
                 cached_len = live_len;
+                if (self.dflash) |df| df.onLivePrefixHit(@intCast(live_len));
             }
 
             const suffix = prompt_ids[cached_len..];
@@ -818,6 +855,7 @@ pub const ServeAdapter = struct {
                 .cancel_flag = cancel_flag,
                 .onChunkFn = if (progress) |p| p.onPrefillChunkFn else null,
                 .on_chunk_ctx = if (progress) |p| p.ctx else null,
+                .dflash_taps = if (self.dflash) |df| df.prefillTapSink() else null,
             });
             if (pstats.cancelled) {
                 self.cached_tokens.clearRetainingCapacity();
@@ -852,6 +890,7 @@ pub const ServeAdapter = struct {
             }
             try self.archiveLiveBranch();
             try self.eng.resetState();
+            if (self.dflash) |df| df.onFreshPrefill();
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = req_vis_hash;
             self.ckpt_vision_hash = 0;
@@ -866,6 +905,7 @@ pub const ServeAdapter = struct {
                 .cancel_flag = cancel_flag,
                 .onChunkFn = if (progress) |p| p.onPrefillChunkFn else null,
                 .on_chunk_ctx = if (progress) |p| p.ctx else null,
+                .dflash_taps = if (self.dflash) |df| df.prefillTapSink() else null,
             });
             if (pstats.cancelled) {
                 self.cached_tokens.clearRetainingCapacity();
@@ -996,6 +1036,7 @@ pub const ServeAdapter = struct {
             if (latent_used > 0) {
                 self.cached_tokens.clearRetainingCapacity();
                 self.live_ephemeral = true;
+                if (self.dflash) |df| df.onBranchSwitch();
             }
         }
         if (thinking.shouldForceClose()) {
@@ -1072,7 +1113,30 @@ pub const ServeAdapter = struct {
         self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
         const t_dec0 = std.Io.Clock.awake.now(self.io).nanoseconds;
 
-        if (!use_mtp) {
+        if (self.dflash) |df| {
+            var sink_box = sink;
+            const dout = try df.runServeDecodeLoop(
+                &self.eng,
+                first_tok,
+                cur_pos,
+                res.completion_tokens,
+                &self.cached_tokens,
+                &thinking,
+                &ent_acc,
+                .{ .max_tokens = req.max_tokens, .eos_id = req.eos_id, .is_greedy = req.is_greedy, .draft_temperature = req.draft_temperature, .draft_seed = req.draft_seed, .sampler = req.sampler, .cancel_flag = req.cancel_flag, .think_close_id = req.think_close_id, .progress = req.progress },
+                &self.host_logits,
+                .{ .ctx = &sink_box, .onTokenFn = emitTokenForDFlash },
+                self.cum_hot,
+                self.cum_cold,
+            );
+            res.completion_tokens = dout.completion_tokens;
+            res.mtp_drafted += dout.drafted;
+            res.mtp_accepted += dout.accepted;
+            self.cum_hot += dout.hot_experts;
+            self.cum_cold += dout.cold_experts;
+            res.hit_length = dout.hit_length;
+            if (dout.cancelled) persist_on_exit = false;
+        } else if (!use_mtp) {
             var cur_tok = first_tok;
             while (res.completion_tokens < req.max_tokens and cur_pos + 1 < self.eng.cfg.max_ctx) {
                 if (req.cancel_flag) |flag| {
@@ -1396,6 +1460,11 @@ pub const ServeAdapter = struct {
         return res;
     }
 };
+
+fn emitTokenForDFlash(ctx: *anyopaque, tid: u32) anyerror!bool {
+    const s: *TokenSink = @ptrCast(@alignCast(ctx));
+    return (try s.onToken(tid)) == .cont;
+}
 
 fn applyEntropyStats(res: *GenerateResult, acc: EntropyAccumulator) void {
     res.first_step_entropy = acc.first;

@@ -41,6 +41,8 @@ pub const Context = struct {
     image_gen_mod: *std.Build.Module,
     audio_mod: *std.Build.Module,
     nemochonk_mod: *std.Build.Module,
+    glimmer_mod: *std.Build.Module,
+    dflash_mod: *std.Build.Module,
     rag_mod: *std.Build.Module,
     guard_mod: *std.Build.Module,
     serve_mod: *std.Build.Module,
@@ -217,6 +219,38 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         const nc_later_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-later-gpu", .root_module = nc_later_mod }));
         nc_later_run.has_side_effects = true;
         b.step("test-nemochonk-later", "A/B evaluate LaTER continuous latent reasoning on NemoChonk-Nano-95B-A7B (#133)").dependOn(&nc_later_run.step);
+
+        const nc_dflash_mod = b.createModule(.{
+            .root_source_file = b.path("src/nemochonk/test_dflash.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+            },
+        });
+        const nc_dflash_test = b.addTest(.{ .name = "nemochonk-dflash-gpu", .root_module = nc_dflash_mod });
+        const nc_dflash_run = b.addRunArtifact(nc_dflash_test);
+        nc_dflash_run.has_side_effects = true;
+        b.step("build-test-nemochonk-dflash", "Compile NemoChonk DFlash-2 GPU parity & benchmark harness without running GPU (#150/#151)").dependOn(&nc_dflash_test.step);
+        b.step("test-nemochonk-dflash", "Validate NemoChonk-Nano-95B-A7B + DFlash-2 lossless parity and decode speed on RTX 3090 (#150/#151)").dependOn(&nc_dflash_run.step);
+
+        const glimmer_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/glimmer/test_main.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "glimmer", .module = ctx.glimmer_mod },
+                .{ .name = "dflash", .module = ctx.dflash_mod },
+            },
+        });
+        const glimmer_test_bin = b.addTest(.{ .name = "glimmer-gpu", .root_module = glimmer_test_mod });
+        const glimmer_run = b.addRunArtifact(glimmer_test_bin);
+        glimmer_run.has_side_effects = true;
+        b.step("test-glimmer", "Validate Muse-Glimmer-1.5-30B W=1 vs W=8/W=16 parity and DFlash-2 throughput on RTX 3090 (#152)").dependOn(&glimmer_run.step);
+        b.step("build-test-glimmer", "Compile the Muse-Glimmer-1.5-30B GPU parity/speed harness without executing GPU (#152)").dependOn(&glimmer_test_bin.step);
     }
 
     // 3. Low-level CUDA smoke, levels, and grid-barrier tests (`test-gpu`, `test-barrier`).

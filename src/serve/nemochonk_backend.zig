@@ -44,7 +44,7 @@ pub const KvMode = nemochonk.KvMode;
 /// Errors returned while initializing or operating `NemoChonkBackend`.
 pub const Error = error{
     OutOfMemory,
-} || cuda.Error || tokenizer.tekken.Error || nemochonk.engine.Error;
+} || cuda.Error || tokenizer.tekken.Error || nemochonk.serve_adapter.Error;
 
 /// Configuration options for `NemoChonkBackend.init`.
 pub const InitOptions = struct {
@@ -82,6 +82,8 @@ pub const InitOptions = struct {
     external_arbiter: ?*vram_arbiter.VramArbiter = null,
     /// Optional external DFlash-2 drafter checkpoint path (`#151`); when set, skips native `mtp_layers.0` + `lm_head_q4`.
     dflash_path: ?[]const u8 = null,
+    /// GPU weight format for `dflash_path` (`.q4_0` ~510 MiB default, or `.q8_0` ~850 MiB).
+    dflash_weight_format: nemochonk.dflash.WeightFormat = .q4_0,
     /// Explicitly skip loading native `mtp_layers.0` + `lm_head_q4` + `160` pinned MTP slabs (`~944+ MiB` VRAM saved).
     disable_native_mtp: bool = false,
 };
@@ -177,6 +179,8 @@ pub const NemoChonkBackend = struct {
             .max_promote_per_token = 280,
             .disable_native_mtp = skip_native_mtp,
             .tap_capture_enabled = opts.dflash_path != null,
+            .dflash_path = opts.dflash_path,
+            .dflash_weight_format = opts.dflash_weight_format,
         }, if (skip_native_mtp) 0 else opts.mtp_depth, opts.prefill_chunk);
         errdefer adapter.deinit();
         if (opts.kv_disk_dir) |kd| adapter.attachDiskCache(kd, opts.kv_disk_max_bytes) catch |err| {
@@ -230,12 +234,13 @@ pub const NemoChonkBackend = struct {
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const vb = self.cached_breakdown;
         log.info(
-            "NemoChonk ready in {d:.2}s | model={s} ctx={d} mtp={d} vision={} | VRAM={d}/{d} MiB (dense={d} kv_dsa={d} hot_slabs={d} cold_mmap={d} MiB)",
+            "NemoChonk ready in {d:.2}s | model={s} ctx={d} mtp={d} dflash={} vision={} | VRAM={d}/{d} MiB (dense={d} kv_dsa={d} hot_slabs={d} cold_mmap={d} MiB)",
             .{
                 @as(f64, @floatFromInt(t1 - t0)) / 1e9,
                 self.model_name,
                 opts.max_ctx,
                 self.adapter.mtp_depth,
+                self.adapter.dflash != null,
                 self.has_vision,
                 self.cached_vram_used_mib,
                 self.cached_vram_total_mib,
@@ -564,6 +569,8 @@ pub const NemoChonkBackend = struct {
             .latent = .{ .steps = req.opts.latent_steps, .top_k = req.opts.latent_top_k, .temp = req.opts.latent_temp, .min_entropy = req.opts.latent_min_entropy, .stop_prob = req.opts.latent_stop_prob },
             .probe_logit_ids3 = req.opts.probe_logit_ids3,
             .cancel_flag = req.opts.cancel_flag,
+            .draft_temperature = sampling_params.temperature,
+            .draft_seed = sampling_params.seed,
         };
 
         switch (req.kind) {

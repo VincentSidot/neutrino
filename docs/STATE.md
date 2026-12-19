@@ -7,8 +7,9 @@ Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
 
 ## Where the project is
 
-Three LLM architectures and a full multimodal GPU serving stack run end to end on
-one **RTX 3090** (sm_86, 24 GB, 936 GB/s HBM, PCIe Gen3 x16 ~12.7 GB/s,
+Four LLM architectures, a generic **DFlash-2** block-diffusion speculative
+drafter engine, and a full multimodal GPU serving stack run end to end on one
+**RTX 3090** (sm_86, 24 GB, 936 GB/s HBM, PCIe Gen3 x16 ~12.7 GB/s,
 strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
 
 1. **Qwen4-35B-A3B (`qwen4exp`, Unsloth `UD-IQ4_XS`, active serving target)**:
@@ -152,6 +153,36 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    `NemoChonk-Nano-95B-A7B` in **`1.77 s`** (`21,360 MiB`), hot auto-swaps
    `NemoChonk -> Qwen4-35B-A3B` + responds in **`29.44 s`** (`20,760 MiB <= 22 GiB`),
    and unloads in **`2.74 s`** back to baseline with **`0 MiB` LLM VRAM / host RAM leak**.
+
+6. **Muse-Glimmer-1.5-30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, `src/glimmer/`, `#152`) & Generic DFlash-2 (`src/dflash/`, `#150`, `#151`)**:
+   4th LLM architecture — 29.6B dense QAT INT4 `Q4_K` Transformer (`52` layers =
+   `39` local `SWA-2048` + GPT-J RoPE + `13` global Full NoPE, GQA `16:1`,
+   `embed_norm`, QK-Norm `3.87`, sigmoid output gate, sandwich RMSNorm,
+   `202k` `o200k` BPE + ATEM multi-recipient reasoning/tool-calling protocol)
+   with **22 NVPTX kernels (`0` register spills / `0 B` stack)**, paired with
+   the model-agnostic pure-Zig NVPTX **DFlash-2** block-diffusion speculative
+   drafter (`src/dflash/`, **16 NVPTX kernels, `0` spills**, Safetensors + GGUF
+   loaders, dynamic grouped causal conv, zero-VRAM mmap BF16 SIMD
+   `CandidateSelector` + Tree-DFlash2) and daemon preset
+   `configs/models.d/30-muse-glimmer.example.zon`:
+   - **VRAM & 1M Context (`SealKV-Q4_1` + dynamic pool + host-mmap `token_embd` + `KvSnapshot`)**:
+     `host_token_embd = true` saves **`-721 MiB`** VRAM (`14,225.7 MiB` weights,
+     `0.00 ms` lookup cost); dynamic `64k -> 1M` `SealKV-Q4_1` Full-KV pool starts
+     at **`260.4 MiB`** (`65,536` ctx, **`19,178 MiB`** card VRAM with DFlash-2 /
+     **`17,635 MiB`** solo, leaving `4.36 GiB` headroom so full **`1M` SealKV
+     (`4.06 GiB`)** fits `<= 22 GiB`!), grows on demand (`64k -> 128k` verified
+     at `19,438 MiB`) and reclaims on session reset (`reclaimKvToInitial`);
+     host-RAM `KvSnapshot` saves in **`28.0 ms`** and restores in **`22.5 ms`**
+     (`81.8 MiB`) with exact post-restore top-1 parity.
+   - **Parity & Speed (`test-glimmer`, `test-nemochonk-dflash`)**:
+     Muse-Glimmer `W=8` and `W=16` match `W=1` to **`max_abs_diff = 0.000e0`**
+     (`16/16` top-1), coherent `W=1` decode at **`24.3–24.6 tok/s`** (`58.2 tok/s`
+     prefill, loads in `6.1–6.8 s`), `64/64` bit-exact `DFlash-2` (`W=16`) parity
+     (`1.85–1.91 tok/rd`); NemoChonk DFlash-2 live under `disable_native_mtp`
+     (`-944 MiB`, `.q8_0` `IMMA.16832` drafter `820 MiB + 128 MiB KV`, `<= 21.4 GiB`
+     card VRAM, `63/64` with 1-ULP tie). Pass-2 DFlash-2 acceptance parity,
+     Muse-Glimmer `Q4_K IMMA.16832` prefill/verify & Vision, and Qwen4 `W=8`
+     DFlash-2 decode loop are tracked in `#154`.
 
 ## Qwen4-35B-A3B
 

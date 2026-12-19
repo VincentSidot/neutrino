@@ -413,7 +413,7 @@ export fn glimmerGemmQ4kW1(
     if (lane == 0) out[out_row] = total;
 }
 
-/// Multi-row `Q4_K x Q8_1` GEMM (`TM = 8` tokens/tile; `W = 16` DFlash-2 verify = 2 tiles).
+/// Multi-row `Q4_K x Q8_1` GEMM (`TM = 8` tokens/tile; higher SM occupancy than `TM = 16`).
 /// Grid: `(ceil(n_rows / 4), ceil(n_tok / 8), 1)`, Block: `(128, 1, 1)`.
 export fn glimmerGemmQ4kMulti(
     w_base: [*]const u8,

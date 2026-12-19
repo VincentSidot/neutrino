@@ -86,10 +86,17 @@ pub const SampleOutcome = struct {
 pub const SampleHook = struct {
     ctx: *anyopaque,
     sampleFn: *const fn (ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome,
+    sampleTopKFn: ?*const fn (ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleOutcome = null,
     needsHostLogitsFn: ?*const fn (ctx: *anyopaque, in_thinking: bool) bool = null,
     blocksTop1Fn: ?*const fn (ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool = null,
     triggersBoundaryFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool = null,
     onCommittedFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) void = null,
+
+    /// Fast GPU top-64 shortlist sampler (`88 us` / `2 KiB` DtoH, `#134`); returns `null` to fall back to full logits.
+    pub fn sampleTopK(self: SampleHook, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleOutcome {
+        if (self.sampleTopKFn) |f| return f(self.ctx, ids, vals, pos, in_thinking);
+        return null;
+    }
 
     /// Draws one token ID from mutable `logits` at sequence position `pos`.
     pub fn sample(self: SampleHook, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome {
@@ -235,6 +242,17 @@ pub const GenerateRequest = struct {
     cache_ephemeral: bool = false,
     /// When `true`, pins this request's archived branch against auto-LRU eviction.
     cache_pinned: bool = false,
+    /// Optional lock-free live progress hook for `/v1/metrics` (`#134`).
+    progress: ?ProgressHook = null,
+};
+
+/// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`).
+pub const ProgressHook = struct {
+    ctx: *anyopaque,
+    onPrefillStartFn: *const fn (ctx: *anyopaque, total_new: u32, cached: u32) void,
+    onPrefillChunkFn: *const fn (ctx: *anyopaque, done: u32, total: u32) void,
+    onDecodeStartFn: *const fn (ctx: *anyopaque) void,
+    onDecodeTokenFn: *const fn (ctx: *anyopaque, generated: u32) void,
 };
 
 /// Telemetry returned by `ServeAdapter.generate`.
@@ -313,7 +331,7 @@ pub const ServeAdapter = struct {
         errdefer eng.deinit();
 
         const eff_chunk: u32 = if (prefill_chunk == 0)
-            prefill_mod.default_chunk_size
+            1024
         else
             @min(prefill_chunk, prefill_mod.max_supported_chunk);
 
@@ -605,6 +623,7 @@ pub const ServeAdapter = struct {
                 use_mtp,
                 false,
                 null,
+                null,
             );
             if (prepared.cancelled) return error.CallbackFailed;
             if (use_mtp) try self.saveTargetH(0);
@@ -804,6 +823,7 @@ pub const ServeAdapter = struct {
         use_mtp: bool,
         compute_last_logits: bool,
         cancel_flag: ?*const std.atomic.Value(bool),
+        progress: ?ProgressHook,
     ) Error!PrefillPrepResult {
         const live_len = self.cached_tokens.items.len;
         const live_hit = live_len > 0 and
@@ -856,6 +876,7 @@ pub const ServeAdapter = struct {
             }
 
             const suffix = prompt_ids[cached_len..];
+            if (progress) |p| p.onPrefillStartFn(p.ctx, @intCast(suffix.len), @intCast(cached_len));
             if (use_mtp and self.has_last_target_h) {
                 @memcpy(self.eng.host_xfer[0 .. dim * 4], std.mem.sliceAsBytes(&self.last_target_h));
                 try cuda.memory.copyHtoDAsync(self.eng.d_target_h, self.eng.host_xfer[0 .. dim * 4], self.eng.stream);
@@ -866,6 +887,8 @@ pub const ServeAdapter = struct {
                 .populate_mtp = use_mtp,
                 .compute_last_logits = compute_last_logits,
                 .cancel_flag = cancel_flag,
+                .onChunkFn = if (progress) |p| p.onPrefillChunkFn else null,
+                .on_chunk_ctx = if (progress) |p| p.ctx else null,
             });
             if (pstats.cancelled) {
                 self.cached_tokens.clearRetainingCapacity();
@@ -905,12 +928,15 @@ pub const ServeAdapter = struct {
             self.ckpt_vision_hash = 0;
             self.has_last_target_h = false;
             self.has_prompt_ckpt = false;
+            if (progress) |p| p.onPrefillStartFn(p.ctx, @intCast(prompt_ids.len), 0);
             pstats = try prefill_mod.prefillBatched(&self.eng, prompt_ids, 0, .{
                 .chunk_size = self.prefill_chunk,
                 .populate_mtp = use_mtp,
                 .compute_last_logits = compute_last_logits,
                 .vision = vis_override,
                 .cancel_flag = cancel_flag,
+                .onChunkFn = if (progress) |p| p.onPrefillChunkFn else null,
+                .on_chunk_ctx = if (progress) |p| p.ctx else null,
             });
             if (pstats.cancelled) {
                 self.cached_tokens.clearRetainingCapacity();
@@ -964,6 +990,7 @@ pub const ServeAdapter = struct {
             use_mtp,
             true,
             req.cancel_flag,
+            req.progress,
         );
         if (prep.cancelled) {
             return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = @intCast(prep.cached_len) };
@@ -997,12 +1024,25 @@ pub const ServeAdapter = struct {
                 hook.needsHostLogits(thinking.in_thinking) or
                 hook.blocksTop1(first_tok, thinking.in_thinking);
             if (need_host) {
-                const hl = try self.ensureHostLogits();
-                try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits, self.eng.stream);
-                try self.eng.stream.synchronize();
-                const out = hook.sample(hl[0..vocab_size], prompt_ids.len - 1, thinking.in_thinking);
-                first_tok = out.token;
-                first_entropy = out.entropy;
+                var used_topk = false;
+                if (hook.sampleTopKFn != null and !hook.needsHostLogits(thinking.in_thinking)) {
+                    var tk_ids: [max_batch][64]u32 = undefined;
+                    var tk_vals: [max_batch][64]f32 = undefined;
+                    try self.eng.extractTopKLogits(1, &tk_ids, &tk_vals);
+                    if (hook.sampleTopK(&tk_ids[0], &tk_vals[0], prompt_ids.len - 1, thinking.in_thinking)) |out| {
+                        first_tok = out.token;
+                        first_entropy = out.entropy;
+                        used_topk = true;
+                    }
+                }
+                if (!used_topk) {
+                    const hl = try self.ensureHostLogits();
+                    try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits, self.eng.stream);
+                    try self.eng.stream.synchronize();
+                    const out = hook.sample(hl[0..vocab_size], prompt_ids.len - 1, thinking.in_thinking);
+                    first_tok = out.token;
+                    first_entropy = out.entropy;
+                }
             }
         }
 
@@ -1044,6 +1084,8 @@ pub const ServeAdapter = struct {
         }
 
         // 2. Decode loop (`W = 1` when `mtp_depth == 0`, or streaming `MTP-1..3`).
+        if (req.progress) |p| p.onDecodeStartFn(p.ctx);
+        if (req.progress) |p| p.onDecodeTokenFn(p.ctx, res.completion_tokens);
         self.eng.cfg.max_promote_per_token = 16;
         self.eng.cfg.enable_promotion = (self.eng.num_slabs > 0);
         const t_dec0 = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -1071,18 +1113,32 @@ pub const ServeAdapter = struct {
                         hook.needsHostLogits(thinking.in_thinking) or
                         hook.blocksTop1(next_tok, thinking.in_thinking);
                     if (need_host) {
-                        const hl = try self.ensureHostLogits();
-                        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits, self.eng.stream);
-                        try self.eng.stream.synchronize();
-                        const out = hook.sample(hl[0..vocab_size], cur_pos, thinking.in_thinking);
-                        next_tok = out.token;
-                        step_ent = out.entropy;
+                        var used_topk = false;
+                        if (hook.sampleTopKFn != null and !hook.needsHostLogits(thinking.in_thinking)) {
+                            var tk_ids: [max_batch][64]u32 = undefined;
+                            var tk_vals: [max_batch][64]f32 = undefined;
+                            try self.eng.extractTopKLogits(1, &tk_ids, &tk_vals);
+                            if (hook.sampleTopK(&tk_ids[0], &tk_vals[0], cur_pos, thinking.in_thinking)) |out| {
+                                next_tok = out.token;
+                                step_ent = out.entropy;
+                                used_topk = true;
+                            }
+                        }
+                        if (!used_topk) {
+                            const hl = try self.ensureHostLogits();
+                            try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl[0..vocab_size]), self.eng.d_logits, self.eng.stream);
+                            try self.eng.stream.synchronize();
+                            const out = hook.sample(hl[0..vocab_size], cur_pos, thinking.in_thinking);
+                            next_tok = out.token;
+                            step_ent = out.entropy;
+                        }
                     }
                 }
 
                 ent_acc.record(step_ent);
                 if (next_tok == req.eos_id) break;
                 res.completion_tokens += 1;
+                if (req.progress) |p| p.onDecodeTokenFn(p.ctx, res.completion_tokens);
                 {
                     const was_in_thinking = thinking.in_thinking;
                     thinking.onToken(next_tok);
@@ -1143,11 +1199,15 @@ pub const ServeAdapter = struct {
                 res.mtp_drafted += @intCast(k_draft);
 
                 // Verify slots sequentially with exact thinking-budget & tool-mask guards.
+                // Fast path (`#134`): GPU Top-K64 (`88 us` / `2 KiB` DtoH) when no full-vocab mask is active.
                 var preds: [max_batch]u32 = vres.preds;
                 var slot_ent: [max_batch]f32 = @splat(std.math.nan(f32));
                 var acc: usize = 0;
                 var sim_think = thinking;
                 var copied_host_logits = false;
+                var copied_topk = false;
+                var tk_ids: [max_batch][64]u32 = undefined;
+                var tk_vals: [max_batch][64]f32 = undefined;
                 var hl_slice: []f32 = &.{};
 
                 for (0..w) |slot| {
@@ -1158,23 +1218,37 @@ pub const ServeAdapter = struct {
                             hook.needsHostLogits(sim_think.in_thinking) or
                             hook.blocksTop1(preds[slot], sim_think.in_thinking);
                         if (need_host) {
-                            if (!copied_host_logits) {
-                                hl_slice = try self.ensureHostLogits();
-                                try cuda.memory.copyDtoHAsync(
-                                    std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]),
-                                    self.eng.d_logits,
-                                    self.eng.stream,
-                                );
-                                try self.eng.stream.synchronize();
-                                copied_host_logits = true;
+                            var used_topk = false;
+                            if (hook.sampleTopKFn != null and !hook.needsHostLogits(sim_think.in_thinking)) {
+                                if (!copied_topk) {
+                                    try self.eng.extractTopKLogits(w, &tk_ids, &tk_vals);
+                                    copied_topk = true;
+                                }
+                                if (hook.sampleTopK(&tk_ids[slot], &tk_vals[slot], @as(usize, cur_pos) + 1 + slot, sim_think.in_thinking)) |out| {
+                                    preds[slot] = out.token;
+                                    slot_ent[slot] = out.entropy;
+                                    used_topk = true;
+                                }
                             }
-                            const out = hook.sample(
-                                hl_slice[slot * vocab_size .. (slot + 1) * vocab_size],
-                                @as(usize, cur_pos) + 1 + slot,
-                                sim_think.in_thinking,
-                            );
-                            preds[slot] = out.token;
-                            slot_ent[slot] = out.entropy;
+                            if (!used_topk) {
+                                if (!copied_host_logits) {
+                                    hl_slice = try self.ensureHostLogits();
+                                    try cuda.memory.copyDtoHAsync(
+                                        std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]),
+                                        self.eng.d_logits,
+                                        self.eng.stream,
+                                    );
+                                    try self.eng.stream.synchronize();
+                                    copied_host_logits = true;
+                                }
+                                const out = hook.sample(
+                                    hl_slice[slot * vocab_size .. (slot + 1) * vocab_size],
+                                    @as(usize, cur_pos) + 1 + slot,
+                                    sim_think.in_thinking,
+                                );
+                                preds[slot] = out.token;
+                                slot_ent[slot] = out.entropy;
+                            }
                         }
                     }
 
@@ -1270,6 +1344,7 @@ pub const ServeAdapter = struct {
                     break;
                 }
 
+                if (req.progress) |p| p.onDecodeTokenFn(p.ctx, res.completion_tokens);
                 // Fused MTP KV catch-up + next Draft 1 in one batched 1-layer pass!
                 var catchup_toks: [max_batch]u32 = undefined;
                 for (0..acc) |i| catchup_toks[i] = drafts[i];

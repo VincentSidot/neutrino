@@ -505,6 +505,7 @@ pub const NemoChonkBackend = struct {
             .tool_mask = mask,
             .compute_entropy = req.opts.include_entropy or !sampling_params.isGreedy(),
         };
+        var live_bridge: LiveMetricsBridge = if (req.live_metrics) |ms| .{ .ms = ms, .io = self.io } else .{ .ms = null, .io = self.io };
         const gen_req: nemochonk.serve_adapter.GenerateRequest = .{
             .max_tokens = req.opts.max_tokens,
             .eos_id = self.tok.eos_id,
@@ -518,6 +519,7 @@ pub const NemoChonkBackend = struct {
             .cache_namespace_hash = req.opts.cache_namespace_hash,
             .cache_ephemeral = req.opts.cache_policy == .ephemeral,
             .cache_pinned = req.opts.cache_policy == .pin,
+            .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
         };
 
         switch (req.kind) {
@@ -578,8 +580,8 @@ pub const NemoChonkBackend = struct {
             .max_slabs = self.adapter.max_hot_slabs,
             .resident_experts = hot_slabs,
             .total_experts = total_experts,
-            .policy = .lru,
-            .active_policy = .lru,
+            .policy = .wtinylfu,
+            .active_policy = .wtinylfu,
             .hit_rate = vb.hot_hit_pct / 100.0,
             .vram_ceiling_mib = t.vram_ceiling_mib,
             .vram_used_mib = t.vram_used_mib,
@@ -1202,6 +1204,7 @@ const SamplerAdapter = struct {
         return .{
             .ctx = self,
             .sampleFn = sampleFn,
+            .sampleTopKFn = sampleTopKFn,
             .needsHostLogitsFn = needsHostLogitsFn,
             .blocksTop1Fn = blocksTop1Fn,
             .triggersBoundaryFn = triggersBoundaryFn,
@@ -1211,6 +1214,14 @@ const SamplerAdapter = struct {
 
     fn castSelf(ctx: *anyopaque) *SamplerAdapter {
         return @ptrCast(@alignCast(ctx));
+    }
+
+    fn sampleTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?nemochonk.serve_adapter.SampleOutcome {
+        const self = castSelf(ctx);
+        if (self.tool_mask.isEnabled() and !in_thinking) return null;
+        var ent: f32 = std.math.nan(f32);
+        const tok = self.sampler.sampleFromTopK(ids, vals, self.params, pos, if (self.compute_entropy) &ent else null) orelse return null;
+        return .{ .token = tok, .entropy = ent };
     }
 
     fn sampleFn(ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) nemochonk.serve_adapter.SampleOutcome {
@@ -1240,6 +1251,31 @@ const SamplerAdapter = struct {
     fn onCommittedFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) void {
         const self = castSelf(ctx);
         self.tool_mask.onToken(tok_id, self.tok.piece(tok_id), in_thinking);
+    }
+};
+
+const LiveMetricsBridge = struct {
+    ms: ?*metrics.MetricsStore,
+    io: std.Io,
+
+    fn asHook(self: *LiveMetricsBridge) nemochonk.serve_adapter.ProgressHook {
+        return .{ .ctx = self, .onPrefillStartFn = onPrefillStart, .onPrefillChunkFn = onPrefillChunk, .onDecodeStartFn = onDecodeStart, .onDecodeTokenFn = onDecodeToken };
+    }
+    fn onPrefillStart(ctx: *anyopaque, total_new: u32, cached: u32) void {
+        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
+        if (s.ms) |m| m.beginPrefill(total_new, cached, metrics.nowMs(s.io));
+    }
+    fn onPrefillChunk(ctx: *anyopaque, done: u32, _: u32) void {
+        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
+        if (s.ms) |m| m.updatePrefill(done, metrics.nowMs(s.io));
+    }
+    fn onDecodeStart(ctx: *anyopaque) void {
+        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
+        if (s.ms) |m| m.beginDecode(metrics.nowMs(s.io));
+    }
+    fn onDecodeToken(ctx: *anyopaque, gen: u32) void {
+        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
+        if (s.ms) |m| m.updateDecode(gen, metrics.nowMs(s.io));
     }
 };
 

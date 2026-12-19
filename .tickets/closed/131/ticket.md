@@ -1,7 +1,7 @@
 ---
 id: 131
 title: NemoChonk: Native 1-pass Pixtral VQAScore (POST /v1/vision/score)
-status: OPEN
+status: CLOSED
 priority: medium
 area: vision
 target: nemochonk-parity
@@ -25,6 +25,7 @@ created: 2026-12-18
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Merged in 36847cf + live RTX 3090 E2E PASS: 1-pass Pixtral VQAScore via POST /v1/vision/score (red circle p_yes=0.9927, yellow square p_yes=0.9972, green triangle p_yes=0.000101), vision.vqa_score=true in /v1/capabilities, 0 MiB vision VRAM at rest (card 21,437 MiB <= 22 GiB).
 
 ## Attachments
 

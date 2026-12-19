@@ -145,6 +145,8 @@ pub const GenerateRequest = struct {
     /// backends (Qwen4 Vision, NemoChonk Pixtral `#128`) plug in without
     /// touching HTTP/OpenAI parsing.
     raw_images: []vision.RgbImage = &.{},
+    /// Optional lock-free `MetricsStore` updated live across prefill chunks & decode steps (`#134`).
+    live_metrics: ?*metrics.MetricsStore = null,
 };
 
 /// Parameters for an explicit host-driven speculative decode step (`stepSpeculative`).

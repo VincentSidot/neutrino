@@ -237,6 +237,47 @@ pub const Sampler = struct {
         return .{ .token = drawFrom(buf[0..count], u), .entropy = ent };
     }
 
+    /// Samples one token from a descending-sorted GPU top-K shortlist (`ids[0..k]`, `vals[0..k]`)
+    /// when mathematically guaranteed bit-exact with `sampleAt(full_logits, params, pos)` (`#134`).
+    /// Returns `null` when the full vocabulary is needed (`top_k == 0` with flat distribution
+    /// surviving past `vals[k-1]`, or `top_k > k`).
+    pub fn sampleFromTopK(
+        self: *const Sampler,
+        ids: []const u32,
+        vals: []const f32,
+        params: Params,
+        pos: usize,
+        entropy_out: ?*f32,
+    ) ?u32 {
+        if (ids.len == 0 or ids.len != vals.len) return null;
+        if (params.isGreedy()) {
+            if (entropy_out) |eo| eo.* = logitsEntropy(vals[0..@min(vals.len, entropy_top_k)]);
+            return ids[0];
+        }
+        const temp_clamped: f32 = @max(params.temperature, 1e-4);
+        var count: usize = 0;
+        if (params.top_k > 0 and params.top_k <= ids.len) {
+            count = @as(usize, params.top_k);
+        } else if (params.top_k == 0 and params.min_p > 0.0 and params.min_p < 1.0) {
+            const min_logit: f32 = vals[0] + temp_clamped * @as(f32, @floatCast(@log(@as(f64, params.min_p))));
+            if (!std.math.isFinite(vals[0]) or vals[vals.len - 1] >= min_logit) return null;
+            count = ids.len;
+        } else {
+            return null;
+        }
+        var buf: [64]Candidate = undefined;
+        if (count > buf.len) return null;
+        var valid: usize = 0;
+        for (0..count) |i| {
+            if (!std.math.isFinite(vals[i])) continue;
+            buf[valid] = .{ .id = ids[i], .logit = vals[i] };
+            valid += 1;
+        }
+        if (valid == 0) return null;
+        const kept = finalizeSortedCandidates(buf[0..valid], params, entropy_out);
+        return drawFrom(buf[0..kept], uniformAt(self.seed, @intCast(pos)));
+    }
+
     /// Verifies greedy `draft_tok` against `target_logits` at exact token position `pos`.
     /// Uses the same `(seed, pos)` draw as `sampleAt` so fixed-seed output is 100%
     /// invariant to solo vs batched mode, lookup vs MTP drafting, and draft count (`#59`).
@@ -426,6 +467,11 @@ fn buildDistribution(logits: []const f32, params: Params, buf: *[Params.max_top_
         }
     }.lessThan);
 
+    return finalizeSortedCandidates(buf[0..count], params, entropy_out);
+}
+
+fn finalizeSortedCandidates(buf: []Candidate, params: Params, entropy_out: ?*f32) usize {
+    const count = buf.len;
     if (entropy_out) |eo| {
         var top_vals: [entropy_top_k]f32 = undefined;
         const n_ent = @min(count, entropy_top_k);
@@ -479,6 +525,36 @@ test "greedy sampling and exact speculative rejection distribution match target"
     const logits = [_]f32{ 1.0, 2.0, 1.5, 0.5 };
     var sampler = Sampler.init(42);
     try std.testing.expectEqual(@as(u32, 1), sampler.sample(&logits, .{ .temperature = 0.0 }));
+
+    // Verify `sampleFromTopK` is 100% bit-exact vs `sampleAtWithEntropy` for both explicit `top_k <= 64`
+    // and `top_k == 0, min_p > 0` when the min-p cutoff falls strictly inside the 64-entry shortlist.
+    {
+        var full: [128]f32 = undefined;
+        var ids: [64]u32 = undefined;
+        var vals: [64]f32 = undefined;
+        for (0..128) |i| full[i] = -@as(f32, @floatFromInt(i)) * 0.25 + 10.0;
+        for (0..64) |i| {
+            ids[i] = @intCast(i);
+            vals[i] = full[i];
+        }
+        const cases = [_]Params{
+            .{ .temperature = 0.7, .top_p = 0.95, .top_k = 40, .min_p = 0.05 },
+            .{ .temperature = 0.6, .top_p = 0.95, .top_k = 0, .min_p = 0.05 },
+            .{ .temperature = 0.0, .top_k = 0 },
+        };
+        for (cases) |p| {
+            for (0..32) |pos| {
+                const ref = sampler.sampleAtWithEntropy(&full, p, pos);
+                var ent: f32 = 0.0;
+                const got = sampler.sampleFromTopK(&ids, &vals, p, pos, &ent) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(ref.token, got);
+                try std.testing.expectApproxEqAbs(ref.entropy, ent, 1e-5);
+            }
+        }
+        // Flat distribution with `top_k == 0, min_p = 0.05` must safely return `null` (fallback to full vocab).
+        var flat_vals: [64]f32 = @splat(5.0);
+        try std.testing.expect(sampler.sampleFromTopK(&ids, &flat_vals, .{ .temperature = 0.7, .top_k = 0, .min_p = 0.05 }, 0, null) == null);
+    }
 
     // Empirical check: 40,000 draws of `verifyDraft(draft=0)` must match exact softmax probabilities.
     const params: Params = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 4 };

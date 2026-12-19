@@ -193,7 +193,10 @@ pub fn handleChatCompletions(
         .opts = gen_opts,
         .session_id = payload.session_id,
         .raw_images = raw_images.items,
+        .live_metrics = mstore,
     };
+    mstore.beginPrefill(@intCast(prompt_ids.len), 0, metrics.nowMs(io));
+    defer mstore.finishLive();
 
     const use_xml_tool_parser = has_tools and !caps.native_tool_calls;
     const is_stream = payload.stream orelse false;
@@ -403,7 +406,10 @@ pub fn handleCompletions(
         .prompt_ids = prompt_ids,
         .opts = gen_opts,
         .session_id = payload.session_id,
+        .live_metrics = mstore,
     };
+    mstore.beginPrefill(@intCast(prompt_ids.len), 0, metrics.nowMs(io));
+    defer mstore.finishLive();
     const is_stream = payload.stream orelse false;
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
 

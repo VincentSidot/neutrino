@@ -1,7 +1,7 @@
 ---
 id: 130
 title: NemoChonk: thinking_budget_tokens soft [/THINK] & allowed_tools/tool_mode zero-invalidation masking
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: nemochonk-parity
@@ -29,6 +29,7 @@ created: 2026-12-18
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Merged in 36847cf + live RTX 3090 E2E PASS: ThinkingBudgetState soft [/THINK] closes deterministically at exact budget (think_toks=20 -> clean content), top-k Shannon entropy (mean_entropy=0.3436) on SSE usage, and zero-invalidation TekkenToolMask (tool_mode=none -> 0 tool calls).
 
 ## Attachments
 

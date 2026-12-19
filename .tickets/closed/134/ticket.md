@@ -1,7 +1,7 @@
 ---
 id: 134
 title: NemoChonk Live Serve Perf: GPU sampling + batched SealKV/DSA prefill + adaptive MTP + non-blocking metrics
-status: OPEN
+status: CLOSED
 priority: high
 area: perf
 target: nemochonk-parity
@@ -37,6 +37,7 @@ Observed during a real 20-turn agentic session (`41,148` tokens ctx, `19` tool c
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Merged in 5b32fb8 + f0f4f42 + glue + live RTX 3090 E2E PASS: batched SealKV/DSA prefill hits 1,122.8 tok/s @ 40k ctx (1,426.7 tok/s live 256k warm prefill, 189 ms 48-tok delta TTFT, KL=4.98e-5, NIAH PASS), GPU Top-K64 75.7 us / 88.4 us wall (bit-exact sampleFromTopK), lock-free /v1/metrics live phase & progress bar (max 1.70 ms latency during active generation, 0 CLOSE-WAIT, 64 kernels 0 SASS spills, 0 Qwen4 PTX diff).
 
 ## Attachments
 

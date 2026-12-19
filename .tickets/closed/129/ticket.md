@@ -1,7 +1,7 @@
 ---
 id: 129
 title: NemoChonk: Multi-branch prefix cache & Zero-Cost Fork/Merge (/v1/sessions)
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: nemochonk-parity
@@ -27,6 +27,7 @@ Because NemoChonk's entire 32-layer GDP recurrent state is only **`30.2 MiB`** i
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-19 OPEN -> CLOSED: Merged in 36847cf + live RTX 3090 E2E PASS: CoW refcounted SessionStore (0 MiB extra VRAM, 30.2 MiB GDP + incremental LCP KvBlob restore), alternating Branch A/B multi-branch prefix hit 99.0% (147ms) & 99.5% (121ms), explicit /v1/sessions fork in 1.5 us.
 
 ## Attachments
 

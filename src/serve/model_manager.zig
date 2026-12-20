@@ -846,7 +846,7 @@ pub const ModelManagerBackend = struct {
             else switch (m.arch) {
                 .nemochonk => true,
                 .qwen4 => |q4| !q4.no_vision and q4.mmproj != null,
-                .glimmer => false,
+                .glimmer => |gl| gl.mmproj != null,
             };
             const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
 

@@ -15,6 +15,7 @@ const log = std.log.scoped(.glimmer);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const cfg_mod = @import("config.zig");
+const kv_pool_mod = @import("kv_pool.zig");
 const loader_mod = @import("loader.zig");
 const scratch_mod = @import("scratch.zig");
 const kernels_image: [:0]const u8 = @embedFile("glimmer_kernel_image");
@@ -48,28 +49,7 @@ pub const Error = error{
 /// Host-RAM snapshot of a live Muse-Glimmer KV session (39 local SWA-2048 ring layers +
 /// 13 global NoPE Full KV layers + optional SealKV Sink16), enabling fast (~80 ms @ 256k)
 /// multi-session / agent-fork switching over PCIe with zero GPU memory cost at rest.
-pub const KvSnapshot = struct {
-    seq_len: u32,
-    kv_mode: KvMode,
-    swa_ring_cap: u32,
-    full_per_layer_bytes: u64,
-    swa_bytes: []u8,
-    full_bytes: []u8,
-    sink_bytes: []u8,
-
-    /// Releases all host-RAM buffers owned by this snapshot.
-    pub fn deinit(self: *KvSnapshot, gpa: Allocator) void {
-        if (self.sink_bytes.len > 0) gpa.free(self.sink_bytes);
-        if (self.full_bytes.len > 0) gpa.free(self.full_bytes);
-        if (self.swa_bytes.len > 0) gpa.free(self.swa_bytes);
-        self.* = undefined;
-    }
-
-    /// Total host RAM bytes occupied by this KV snapshot.
-    pub fn totalBytes(self: *const KvSnapshot) usize {
-        return self.swa_bytes.len + self.full_bytes.len + self.sink_bytes.len;
-    }
-};
+pub const KvSnapshot = kv_pool_mod.KvSnapshot;
 
 /// Optional visual/external embedding override for `<|patch|>` tokens during prefill (`#154`).
 pub const ExtEmbeds = struct {
@@ -405,218 +385,24 @@ pub const GlimmerEngine = struct {
         return isSwaPrefixIntact(self.seq_len, prefix_len, self.cfg.sliding_window, self.swa_ring_cap);
     }
 
-    /// Dynamically grows the 13 global NoPE Full KV caches to hold at least `needed_tokens`
-    /// (`<= max_ctx`), doubling capacity up to `max_ctx` (`64k -> 128k -> 256k -> 512k -> 1M`).
-    /// Preserves all `[0..seq_len)` live KV rows via async D2D copy; if transient VRAM overlap
-    /// would exceed `vram_ceiling_bytes`, cleanly stages live rows through host RAM and frees
-    /// the old GPU buffer first so peak VRAM never spikes above `net_delta`.
+    /// Dynamically grows the 13 global NoPE Full KV caches to hold at least `needed_tokens` (`<= max_ctx`).
     pub fn ensureKvCap(self: *GlimmerEngine, needed_tokens: u32) Error!void {
-        if (needed_tokens <= self.kv_cap) return;
-        if (needed_tokens > self.max_ctx) return error.ContextFull;
-
-        var new_cap: u32 = @max(self.kv_cap, 1);
-        while (new_cap < needed_tokens and new_cap < self.max_ctx) {
-            const doubled: u64 = @as(u64, new_cap) * 2;
-            new_cap = @intCast(@min(doubled, @as(u64, self.max_ctx)));
-        }
-        if (new_cap < needed_tokens) new_cap = self.max_ctx;
-
-        const n_full: u64 = @max(self.cfg.numFullLayers(), 1);
-        const new_bytes = self.cfg.fullKvBytes(new_cap, self.kv_mode);
-        const new_stride = new_bytes / n_full;
-        const per_tok_bytes = self.fullKvBytesPerTokenPerLayer();
-        const live_layer_bytes: usize = @intCast(@as(u64, self.seq_len) * per_tok_bytes);
-
-        try self.stream.synchronize();
-
-        // Check whether transient overlap (old + new) fits under `vram_ceiling_bytes`.
-        const mem = try cuda.memInfo();
-        const used_now: u64 = mem.total - mem.free;
-        const net_after: u64 = (used_now -| self.full_kv_bytes) + new_bytes;
-        if (net_after > self.vram_ceiling_bytes) return error.VramLimitExceeded;
-
-        if (used_now + new_bytes <= self.vram_ceiling_bytes) {
-            // Fast path: direct GPU-to-GPU copy with zero host staging.
-            const new_ptr = try cuda.memory.alloc(@intCast(new_bytes));
-            errdefer cuda.memory.free(new_ptr) catch |err| log.warn("grow full kv rollback free: {t}", .{err});
-            if (live_layer_bytes > 0 and self.full_kv_ptr != 0) {
-                for (0..@as(usize, @intCast(n_full))) |l| {
-                    try cuda.memory.copyDtoDAsync(
-                        new_ptr + @as(u64, l) * new_stride,
-                        self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
-                        live_layer_bytes,
-                        self.stream,
-                    );
-                }
-                try self.stream.synchronize();
-            }
-            if (self.full_kv_ptr != 0) {
-                cuda.memory.free(self.full_kv_ptr) catch |err| log.warn("old full kv free: {t}", .{err});
-            }
-            self.full_kv_ptr = new_ptr;
-        } else {
-            // Tight VRAM path (e.g. 512k -> 1M): stage live KV in host RAM, free old VRAM first, then allocate new.
-            const total_live: usize = live_layer_bytes * @as(usize, @intCast(n_full));
-            const host_stage: []u8 = if (total_live > 0) try self.gpa.alloc(u8, total_live) else &.{};
-            defer if (host_stage.len > 0) self.gpa.free(host_stage);
-
-            if (live_layer_bytes > 0 and self.full_kv_ptr != 0) {
-                for (0..@as(usize, @intCast(n_full))) |l| {
-                    try cuda.memory.copyDtoH(
-                        host_stage[l * live_layer_bytes ..][0..live_layer_bytes],
-                        self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
-                    );
-                }
-            }
-            const old_ptr = self.full_kv_ptr;
-            self.full_kv_ptr = 0;
-            self.full_kv_bytes = 0;
-            if (old_ptr != 0) {
-                cuda.memory.free(old_ptr) catch |err| log.warn("old full kv staged free: {t}", .{err});
-            }
-            const new_ptr = try cuda.memory.alloc(@intCast(new_bytes));
-            errdefer cuda.memory.free(new_ptr) catch |err| log.warn("staged grow full kv free: {t}", .{err});
-            if (live_layer_bytes > 0) {
-                for (0..@as(usize, @intCast(n_full))) |l| {
-                    try cuda.memory.copyHtoDAsync(
-                        new_ptr + @as(u64, l) * new_stride,
-                        host_stage[l * live_layer_bytes ..][0..live_layer_bytes],
-                        self.stream,
-                    );
-                }
-                try self.stream.synchronize();
-            }
-            self.full_kv_ptr = new_ptr;
-        }
-
-        const old_cap = self.kv_cap;
-        self.kv_cap = new_cap;
-        self.full_kv_bytes = new_bytes;
-        self.full_layer_stride = new_stride;
-        log.info("Glimmer dynamic Full-KV pool grew: {d} -> {d} ({t}, {d:.1} MiB, kept {d} tok)", .{
-            old_cap,
-            new_cap,
-            self.kv_mode,
-            @as(f64, @floatFromInt(new_bytes)) / (1024.0 * 1024.0),
-            self.seq_len,
-        });
+        return kv_pool_mod.ensureKvCap(self, needed_tokens);
     }
 
-    /// Shrinks the 13 global NoPE Full KV caches back down to `initial_kv_cap` when
-    /// the session is reset (`seq_len == 0`), immediately returning up to `~3.8 GiB` VRAM.
+    /// Shrinks the 13 global NoPE Full KV caches back down to `initial_kv_cap` when reset (`seq_len == 0`).
     pub fn reclaimKvToInitial(self: *GlimmerEngine) Error!void {
-        if (self.kv_cap <= self.initial_kv_cap or self.seq_len != 0) return;
-        const n_full: u64 = @max(self.cfg.numFullLayers(), 1);
-        const new_bytes = self.cfg.fullKvBytes(self.initial_kv_cap, self.kv_mode);
-        const new_stride = new_bytes / n_full;
-
-        try self.stream.synchronize();
-        const old_cap = self.kv_cap;
-        if (self.full_kv_ptr != 0) {
-            cuda.memory.free(self.full_kv_ptr) catch |err| log.warn("reclaim full kv free: {t}", .{err});
-            self.full_kv_ptr = 0;
-        }
-        self.full_kv_ptr = if (new_bytes > 0) try cuda.memory.alloc(@intCast(new_bytes)) else 0;
-        self.kv_cap = self.initial_kv_cap;
-        self.full_kv_bytes = new_bytes;
-        self.full_layer_stride = new_stride;
-        log.info("Glimmer dynamic Full-KV pool reclaimed: {d} -> {d} ({d:.1} MiB)", .{
-            old_cap,
-            self.kv_cap,
-            @as(f64, @floatFromInt(new_bytes)) / (1024.0 * 1024.0),
-        });
+        return kv_pool_mod.reclaimKvToInitial(self);
     }
 
-    /// Snapshots the live KV state (`39` SWA ring layers + `13` Full NoPE layers `[0..seq_len)` +
-    /// optional SealKV Sink16) into host RAM for fast multi-session / agent-fork restore.
+    /// Snapshots the live KV state (`39` SWA + `13` Full `[0..seq_len)` + Sink16) into host RAM.
     pub fn saveKvSnapshot(self: *GlimmerEngine, gpa: Allocator) Error!KvSnapshot {
-        try self.stream.synchronize();
-        const n_full: usize = @intCast(@max(self.cfg.numFullLayers(), 1));
-        const per_tok = self.fullKvBytesPerTokenPerLayer();
-        const full_per_layer: u64 = @as(u64, self.seq_len) * per_tok;
-        const full_total: usize = @intCast(full_per_layer * n_full);
-
-        const swa_len: usize = if (self.seq_len > 0) @intCast(self.swa_kv_bytes) else 0;
-        const sink_len: usize = if (self.seq_len > 0 and self.full_sink_ptr != 0) @intCast(self.full_sink_bytes) else 0;
-
-        const swa_bytes: []u8 = if (swa_len > 0) try gpa.alloc(u8, swa_len) else &.{};
-        errdefer if (swa_bytes.len > 0) gpa.free(swa_bytes);
-        const full_bytes: []u8 = if (full_total > 0) try gpa.alloc(u8, full_total) else &.{};
-        errdefer if (full_bytes.len > 0) gpa.free(full_bytes);
-        const sink_bytes: []u8 = if (sink_len > 0) try gpa.alloc(u8, sink_len) else &.{};
-        errdefer if (sink_bytes.len > 0) gpa.free(sink_bytes);
-
-        if (swa_len > 0) {
-            try cuda.memory.copyDtoH(swa_bytes, self.swa_kv_ptr);
-        }
-        if (full_per_layer > 0) {
-            const per_layer_usize: usize = @intCast(full_per_layer);
-            for (0..n_full) |l| {
-                try cuda.memory.copyDtoH(
-                    full_bytes[l * per_layer_usize ..][0..per_layer_usize],
-                    self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
-                );
-            }
-        }
-        if (sink_len > 0) {
-            try cuda.memory.copyDtoH(sink_bytes, self.full_sink_ptr);
-        }
-
-        return .{
-            .seq_len = self.seq_len,
-            .kv_mode = self.kv_mode,
-            .swa_ring_cap = self.swa_ring_cap,
-            .full_per_layer_bytes = full_per_layer,
-            .swa_bytes = swa_bytes,
-            .full_bytes = full_bytes,
-            .sink_bytes = sink_bytes,
-        };
+        return kv_pool_mod.saveKvSnapshot(self, gpa);
     }
 
-    /// Restores a host-RAM `KvSnapshot` back into GPU VRAM (growing the dynamic Full-KV
-    /// pool first if `snap.seq_len > self.kv_cap`) and sets `self.seq_len = snap.seq_len`.
+    /// Restores a host-RAM `KvSnapshot` back into GPU VRAM (growing Full-KV if needed).
     pub fn restoreKvSnapshot(self: *GlimmerEngine, snap: *const KvSnapshot) Error!void {
-        if (snap.kv_mode != self.kv_mode or snap.swa_ring_cap != self.swa_ring_cap) {
-            return error.SnapshotMismatch;
-        }
-        if (snap.seq_len > self.max_ctx) return error.ContextFull;
-
-        // Reset `seq_len = 0` before growing so `ensureKvCap` skips copying stale KV rows.
-        self.seq_len = 0;
-        if (snap.seq_len > self.kv_cap) {
-            try self.ensureKvCap(snap.seq_len);
-        }
-
-        const n_full: usize = @intCast(@max(self.cfg.numFullLayers(), 1));
-        if (snap.swa_bytes.len > 0) {
-            if (snap.swa_bytes.len != self.swa_kv_bytes) return error.SnapshotMismatch;
-            try cuda.memory.copyHtoDAsync(self.swa_kv_ptr, snap.swa_bytes, self.stream);
-        }
-        if (snap.full_per_layer_bytes > 0) {
-            const per_layer_usize: usize = @intCast(snap.full_per_layer_bytes);
-            if (snap.full_bytes.len != per_layer_usize * n_full) return error.SnapshotMismatch;
-            for (0..n_full) |l| {
-                try cuda.memory.copyHtoDAsync(
-                    self.full_kv_ptr + @as(u64, l) * self.full_layer_stride,
-                    snap.full_bytes[l * per_layer_usize ..][0..per_layer_usize],
-                    self.stream,
-                );
-            }
-        }
-        if (snap.sink_bytes.len > 0) {
-            if (self.full_sink_ptr == 0 or snap.sink_bytes.len != self.full_sink_bytes) return error.SnapshotMismatch;
-            try cuda.memory.copyHtoDAsync(self.full_sink_ptr, snap.sink_bytes, self.stream);
-        }
-        try self.stream.synchronize();
-        self.seq_len = snap.seq_len;
-    }
-
-    fn fullKvBytesPerTokenPerLayer(self: *const GlimmerEngine) u64 {
-        const kv_h: u64 = self.cfg.num_kv_heads;
-        return switch (self.kv_mode) {
-            .f16 => 2 * kv_h * @as(u64, self.cfg.head_dim) * @sizeOf(f16),
-            .sealkv_q4_1 => 2 * kv_h * cfg_mod.sealkv_q4_head_bytes,
-        };
+        return kv_pool_mod.restoreKvSnapshot(self, snap);
     }
 
     /// Looks up a token embedding into host slice `dst`, optionally applying `embed_norm`.

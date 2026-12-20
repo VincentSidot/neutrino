@@ -268,6 +268,21 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         glimmer_run.has_side_effects = true;
         b.step("test-glimmer", "Validate Muse-Glimmer-1.5-30B W=1 vs W=8/W=16 parity and DFlash-2 throughput on RTX 3090 (#152)").dependOn(&glimmer_run.step);
         b.step("build-test-glimmer", "Compile the Muse-Glimmer-1.5-30B GPU parity/speed harness without executing GPU (#152)").dependOn(&glimmer_test_bin.step);
+
+        const glimmer_p3_mod = b.createModule(.{
+            .root_source_file = b.path("src/glimmer/test_pass3.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "glimmer", .module = ctx.glimmer_mod },
+                .{ .name = "dflash", .module = ctx.dflash_mod },
+            },
+        });
+        const glimmer_p3_bin = b.addTest(.{ .name = "glimmer-pass3", .root_module = glimmer_p3_mod });
+        const glimmer_p3_run = b.addRunArtifact(glimmer_p3_bin);
+        glimmer_p3_run.has_side_effects = true;
+        b.step("test-glimmer-pass3", "Diagnose Muse-Glimmer Pass 3 DFlash-2 acceptance & kernel latency (#157)").dependOn(&glimmer_p3_run.step);
     }
 
     // 3. Low-level CUDA smoke, levels, and grid-barrier tests (`test-gpu`, `test-barrier`).

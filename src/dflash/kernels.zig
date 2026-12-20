@@ -796,16 +796,13 @@ export fn dflashGemmQ4K(
     }
 }
 
-var q4k16_sa: [16 * 65]u32 addrspace(.shared) = undefined;
-var q4k16_sb: [32 * 65]u32 addrspace(.shared) = undefined;
-var q4k16_xs: [8 * 16]f32 addrspace(.shared) = undefined;
-var q4k16_xm: [8 * 16]f32 addrspace(.shared) = undefined;
-var q4k16_ws: [8 * 32]f32 addrspace(.shared) = undefined;
-var q4k16_wm: [8 * 32]f32 addrspace(.shared) = undefined;
+var q4k16d_sa: [2 * 16 * 65]u32 addrspace(.shared) = undefined;
+var q4k16d_xs: [2 * 8 * 16]f32 addrspace(.shared) = undefined;
+var q4k16d_xm: [2 * 8 * 16]f32 addrspace(.shared) = undefined;
 
-/// Superblock-coalesced GGUF `Q4_K` `IMMA.16832` GEMM (`BM = 16, BN = 32, BK = 256`, `#154`).
-/// Accelerates DFlash-2 `B = 8..16` block drafting on `sm_86` Tensor Cores.
-/// Grid: `(ceil(n_rows / 32), ceil(n_tok / 16), 1)`, Block: `(128, 1, 1)`.
+/// Register-direct GGUF `Q4_K` `IMMA.16832` GEMM (`BM = 16, BN = 64, BK = 256`, `#157`).
+/// Accelerates DFlash-2 `B = 8..16` block drafting with 8 warps/CTA (`2×` SM occupancy).
+/// Grid: `(ceil(n_rows / 64), ceil(n_tok / 16), 1)`, Block: `(256, 1, 1)`.
 export fn dflashGemmQ4kImma16(
     w_base: [*]const u8,
     x_q8: [*]const u32,
@@ -815,20 +812,100 @@ export fn dflashGemmQ4kImma16(
     k_cols: u32,
     n_tok: u32,
 ) callconv(.kernel) void {
-    ops.imma_gemm.gemmQ4kImma16(
+    ops.imma_gemm.gemmQ4kImma16Direct(
+        16,
         false,
-        &q4k16_sa,
-        &q4k16_sb,
-        &q4k16_xs,
-        &q4k16_xm,
-        &q4k16_ws,
-        &q4k16_wm,
+        &q4k16d_sa,
+        &q4k16d_xs,
+        &q4k16d_xm,
         w_base,
         x_q8,
         x_sc,
         null,
         out,
         n_rows,
+        k_cols,
+        n_tok,
+    );
+}
+
+var q4k16d_dual_sa: [2 * 16 * 65]u32 addrspace(.shared) = undefined;
+var q4k16d_dual_xs: [2 * 8 * 16]f32 addrspace(.shared) = undefined;
+var q4k16d_dual_xm: [2 * 8 * 16]f32 addrspace(.shared) = undefined;
+
+/// Fused Dual-matrix (`MLP Gate + Up`) `Q4_K` `IMMA.16832` GEMM (`n0 % 64 == 0`, `#157`).
+/// Grid: `(ceil((n0 + n1) / 64), ceil(n_tok / 16), 1)`, Block: `(256, 1, 1)`.
+export fn dflashGemmQ4kImma16Dual(
+    w0: [*]const u8,
+    w1: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    out0: [*]f32,
+    out1: [*]f32,
+    n0: u32,
+    n1: u32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    ops.imma_gemm.gemmQ4kImma16DirectDual(
+        16,
+        false,
+        &q4k16d_dual_sa,
+        &q4k16d_dual_xs,
+        &q4k16d_dual_xm,
+        w0,
+        w1,
+        x_q8,
+        x_sc,
+        null,
+        out0,
+        out1,
+        n0,
+        n1,
+        k_cols,
+        n_tok,
+    );
+}
+
+var q4k16d_triple_sa: [2 * 16 * 65]u32 addrspace(.shared) = undefined;
+var q4k16d_triple_xs: [2 * 8 * 16]f32 addrspace(.shared) = undefined;
+var q4k16d_triple_xm: [2 * 8 * 16]f32 addrspace(.shared) = undefined;
+
+/// Fused Triple-matrix (`Q + K + V`) `Q4_K` `IMMA.16832` GEMM (`n0,n1 % 64 == 0`, `#157`).
+/// Grid: `(ceil((n0 + n1 + n2) / 64), ceil(n_tok / 16), 1)`, Block: `(256, 1, 1)`.
+export fn dflashGemmQ4kImma16Triple(
+    w0: [*]const u8,
+    w1: [*]const u8,
+    w2: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    out0: [*]f32,
+    out1: [*]f32,
+    out2: [*]f32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    ops.imma_gemm.gemmQ4kImma16DirectTriple(
+        16,
+        false,
+        &q4k16d_triple_sa,
+        &q4k16d_triple_xs,
+        &q4k16d_triple_xm,
+        w0,
+        w1,
+        w2,
+        x_q8,
+        x_sc,
+        null,
+        out0,
+        out1,
+        out2,
+        n0,
+        n1,
+        n2,
         k_cols,
         n_tok,
     );

@@ -185,6 +185,9 @@ pub const GenerateRequest = struct {
     use_dflash: bool = true,
     /// Optional upper bound on DFlash-2 verification block width (`1..16`).
     max_draft_width: u32 = 16,
+    /// When `true` and `max_draft_width > 8`, starts at `W=8` (`34 ms` verify) and promotes to
+    /// `max_draft_width` (`16`) automatically on high-acceptance streaks (`>= 6` accepted, `#157`).
+    adaptive_draft_width: bool = true,
     /// Optional flattened `[n_img_tokens * hidden_size]` FP32 normalized visual embeddings (`#154`).
     image_embeds: ?[]const f32 = null,
     /// Placeholder token ID replaced with `image_embeds` (`200_092` = `<|patch|>`).
@@ -506,6 +509,7 @@ pub const ServeAdapter = struct {
         const t_decode_start = std.Io.Clock.awake.now(self.io).nanoseconds;
 
         // 4. Autoregressive W=1 or DFlash-2 W=1..16 decode loop.
+        var cur_draft_w: u32 = if (req.adaptive_draft_width and req.max_draft_width > 8) 8 else req.max_draft_width;
         var stopped = false;
         while (!stopped and res.completion_tokens < req.max_tokens) {
             if (isCancelled(req.cancel_flag)) break;
@@ -531,9 +535,17 @@ pub const ServeAdapter = struct {
 
             if (can_spec) {
                 const df = &self.dflash.?;
-                const max_w = @min(df.blockSize(), @min(@max(req.max_draft_width, 1), @min(rem_toks, rem_ctx)));
+                const target_w = if (req.adaptive_draft_width) cur_draft_w else req.max_draft_width;
+                const max_w = @min(df.blockSize(), @min(@max(target_w, 1), @min(rem_toks, rem_ctx)));
                 if (max_w >= 2) {
                     const step_res = try self.stepDFlashRound(anchor_tok, pos, max_w, req, &tracker, &ent, &res, sink);
+                    if (req.adaptive_draft_width and req.max_draft_width > 8) {
+                        if (cur_draft_w <= 8 and step_res.accepted >= 5) {
+                            cur_draft_w = req.max_draft_width;
+                        } else if (cur_draft_w > 8 and step_res.accepted < 4) {
+                            cur_draft_w = 8;
+                        }
+                    }
                     if (step_res.next_anchor) |na| {
                         anchor_tok = na;
                     } else {
@@ -580,6 +592,7 @@ pub const ServeAdapter = struct {
 
     const RoundOutcome = struct {
         next_anchor: ?u32,
+        accepted: u32 = 0,
     };
 
     fn stepDFlashRound(
@@ -731,7 +744,7 @@ pub const ServeAdapter = struct {
         }
         const prev_th = tracker.in_thinking;
         const committed_bonus = try self.commitEmittedToken(bonus_tok, req, tracker, res, sink, prev_th);
-        return .{ .next_anchor = committed_bonus };
+        return .{ .next_anchor = committed_bonus, .accepted = accepted };
     }
 
     fn injectForceUserChannel(

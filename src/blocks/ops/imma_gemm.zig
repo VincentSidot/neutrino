@@ -485,6 +485,7 @@ inline fn decodeQ4kSubScaleMin(hdr: @Vector(4, u32), d_f: f32, dmin_f: f32, sub:
 }
 
 inline fn mmaWaveK64Q4k(
+    comptime bm: u32,
     comptime m_tiles: u32,
     comptime n_tiles: u32,
     comptime stride_u32: u32,
@@ -500,50 +501,45 @@ inline fn mmaWaveK64Q4k(
     tid4: u32,
     acc: *[m_tiles][n_tiles][4]f32,
 ) void {
-    inline for (0..2) |ks| {
-        const k_off: u32 = @as(u32, @intCast(ks)) * 8;
+    var ks: u32 = 0;
+    while (ks < 2) : (ks += 1) {
+        const k_off: u32 = ks * 8;
         const col0: u32 = k_off + tid4;
         const col1: u32 = col0 + 4;
-        const sc_base: u32 = @as(u32, @intCast(ks)) * 64;
+        const x_sc_base: u32 = ks * bm;
+        const w_sc_base: u32 = ks * 64;
 
-        var a_frag: [m_tiles][4]u32 = undefined;
-        var xs0_arr: [m_tiles]f32 = undefined;
-        var xs1_arr: [m_tiles]f32 = undefined;
-        var xm0_arr: [m_tiles]f32 = undefined;
-        var xm1_arr: [m_tiles]f32 = undefined;
         inline for (0..m_tiles) |mi| {
             const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
             const r1 = r0 + 8;
-            a_frag[mi][0] = smem_sa[r0 * stride_u32 + col0];
-            a_frag[mi][1] = smem_sa[r1 * stride_u32 + col0];
-            a_frag[mi][2] = smem_sa[r0 * stride_u32 + col1];
-            a_frag[mi][3] = smem_sa[r1 * stride_u32 + col1];
-            xs0_arr[mi] = smem_xs[sc_base + r0];
-            xs1_arr[mi] = smem_xs[sc_base + r1];
-            xm0_arr[mi] = smem_xm[sc_base + r0];
-            xm1_arr[mi] = smem_xm[sc_base + r1];
-        }
+            const a0 = smem_sa[r0 * stride_u32 + col0];
+            const a1 = smem_sa[r1 * stride_u32 + col0];
+            const a2 = smem_sa[r0 * stride_u32 + col1];
+            const a3 = smem_sa[r1 * stride_u32 + col1];
+            const xs0 = smem_xs[x_sc_base + r0];
+            const xs1 = smem_xs[x_sc_base + r1];
+            const xm0 = smem_xm[x_sc_base + r0];
+            const xm1 = smem_xm[x_sc_base + r1];
 
-        inline for (0..n_tiles) |ni| {
-            const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
-            const b0 = smem_sb[n0 * stride_u32 + col0];
-            const b1 = smem_sb[n0 * stride_u32 + col1];
-            const lc0 = warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
-            const ws0 = smem_ws[sc_base + lc0];
-            const ws1 = smem_ws[sc_base + lc0 + 1];
-            const wm0 = smem_wm[sc_base + lc0];
-            const wm1 = smem_wm[sc_base + lc0 + 1];
+            inline for (0..n_tiles) |ni| {
+                const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
+                const b0 = smem_sb[n0 * stride_u32 + col0];
+                const b1 = smem_sb[n0 * stride_u32 + col1];
+                const lc0 = warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+                const ws0 = smem_ws[w_sc_base + lc0];
+                const ws1 = smem_ws[w_sc_base + lc0 + 1];
+                const wm0 = smem_wm[w_sc_base + lc0];
+                const wm1 = smem_wm[w_sc_base + lc0 + 1];
 
-            inline for (0..m_tiles) |mi| {
-                const d = imma16832(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
-                const c0 = @mulAdd(f32, -xm0_arr[mi], wm0, acc[mi][ni][0]);
-                const c1 = @mulAdd(f32, -xm0_arr[mi], wm1, acc[mi][ni][1]);
-                const c2 = @mulAdd(f32, -xm1_arr[mi], wm0, acc[mi][ni][2]);
-                const c3 = @mulAdd(f32, -xm1_arr[mi], wm1, acc[mi][ni][3]);
-                acc[mi][ni][0] = @mulAdd(f32, @floatFromInt(d.d0), xs0_arr[mi] * ws0, c0);
-                acc[mi][ni][1] = @mulAdd(f32, @floatFromInt(d.d1), xs0_arr[mi] * ws1, c1);
-                acc[mi][ni][2] = @mulAdd(f32, @floatFromInt(d.d2), xs1_arr[mi] * ws0, c2);
-                acc[mi][ni][3] = @mulAdd(f32, @floatFromInt(d.d3), xs1_arr[mi] * ws1, c3);
+                const d = imma16832(a0, a1, a2, a3, b0, b1);
+                const c0 = @mulAdd(f32, -xm0, wm0, acc[mi][ni][0]);
+                const c1 = @mulAdd(f32, -xm0, wm1, acc[mi][ni][1]);
+                const c2 = @mulAdd(f32, -xm1, wm0, acc[mi][ni][2]);
+                const c3 = @mulAdd(f32, -xm1, wm1, acc[mi][ni][3]);
+                acc[mi][ni][0] = @mulAdd(f32, @floatFromInt(d.d0), xs0 * ws0, c0);
+                acc[mi][ni][1] = @mulAdd(f32, @floatFromInt(d.d1), xs0 * ws1, c1);
+                acc[mi][ni][2] = @mulAdd(f32, @floatFromInt(d.d2), xs1 * ws0, c2);
+                acc[mi][ni][3] = @mulAdd(f32, @floatFromInt(d.d3), xs1 * ws1, c3);
             }
         }
     }
@@ -768,13 +764,15 @@ pub inline fn gemmQ4kImma16(
     }
 }
 
-/// Native GGUF `Q4_K` × `Q8_1`/`Q8_0` `sm_86` `IMMA.16832` INT8 Tensor Core GEMM (`#154`).
-/// Unpacks 4-bit unsigned nibbles `[0..15]` into positive `i8` operands for `mma.sync.m16n8k32`
-/// and applies exact per-32-element `d * scale * dot - dmin * m * sum(x)` affine scaling.
-/// Requires `k_cols % 256 == 0` and `block = (128, 1, 1)`.
-/// - `cfg.bm == 64`: `2 × 2` warp layout (`m_tiles = 2, n_tiles = 4`) — peak Tensor Core prefill throughput,
-///   with 8-lane coalesced `32 B` `Q4_K` row loads and once-per-superblock header decode.
-pub inline fn gemmQ4kImma(
+/// 8-warp (`256`-thread, `4 × 2` warp layout) L2-swizzled GGUF `Q4_K` × `Q8_1`/`Q8_0` `sm_86`
+/// `IMMA.16832` prefill GEMM core (`BM ∈ {64, 128}, BN = 64, BK = 64`, `#157`).
+///
+/// - `BM = 128` (`m_tiles = 2, n_tiles = 4`, `32 × 32`/warp, `21 KiB` SMEM): halves weight traffic,
+///   halves `smem_sb`/`ws`/`wm` `LDS` per IMMA, and halves barriers/IMMA (`16` IMMAs per chunk).
+/// - `BM = 64` (`m_tiles = 1, n_tiles = 4`, `16 × 32`/warp, `15 KiB` SMEM): peak occupancy for
+///   smaller batches (`17..64` tokens).
+/// - Grid: `(ceil(n_rows / 64) * ceil(n_tok / BM), 1, 1)`, Block: `(256, 1, 1)`.
+pub inline fn gemmQ4kImma64Core(
     comptime cfg: Q4kGemmConfig,
     smem_sa: [*]addrspace(.shared) u32,
     smem_sb: [*]addrspace(.shared) u32,
@@ -788,21 +786,22 @@ pub inline fn gemmQ4kImma(
     x_sum: ?[*]const f32,
     out: [*]f32,
     n_rows: u32,
+    local_cta_n: u32,
+    cta_m: u32,
     k_cols: u32,
     n_tok: u32,
 ) void {
     @setFloatMode(.optimized);
-    comptime std.debug.assert(cfg.bm == 64 and cfg.bn == 64);
-    const m_tiles: u32 = 2;
+    comptime std.debug.assert((cfg.bm == 64 or cfg.bm == 128) and cfg.bn == 64);
+    const m_tiles: u32 = cfg.bm / 64; // 1 for BM=64, 2 for BM=128
     const n_tiles: u32 = 4;
 
-    const cta_n: u32 = @workGroupId(0) * cfg.bn;
-    const cta_m: u32 = @workGroupId(1) * cfg.bm;
-    const tid: u32 = @workItemId(0);
+    const cta_n: u32 = local_cta_n;
+    const tid: u32 = @workItemId(0); // 0..255 (8 warps)
     const warp_id: u32 = tid >> 5;
     const lane: u32 = tid & 31;
-    const warp_m: u32 = (warp_id >> 1) * 32;
-    const warp_n: u32 = (warp_id & 1) * 32;
+    const warp_m: u32 = (warp_id >> 1) * (m_tiles * 16); // 0, 16, 32, 48 (BM=64) or 0, 32, 64, 96 (BM=128)
+    const warp_n: u32 = (warp_id & 1) * 32; // 0, 32
     const group: u32 = lane >> 2;
     const tid4: u32 = lane & 3;
 
@@ -813,33 +812,57 @@ pub inline fn gemmQ4kImma(
     const n_sb: u32 = k_cols >> 8;
     const row_bytes: usize = @as(usize, n_sb) * 144;
 
-    const ar: u32 = tid >> 2;
-    const ac4: u32 = tid & 3;
-    // 8 consecutive lanes read one row's 32 B chunk (`100%` 32 B L2 sector coalescing).
-    const wr16: u32 = tid >> 3;
-    const wc8: u32 = tid & 7;
+    // `X`: `m_tiles` passes of 256 threads loading `64 × 4` V4s each (`1` or `2` `LDG.E.128`/thread).
+    const ar: u32 = tid >> 2; // 0..63
+    const ac4: u32 = tid & 3; // 0..3
+    var x_valid: [m_tiles]bool = undefined;
+    var x_row_v4: [m_tiles][*]const V4 = undefined;
+    var sa_off: [m_tiles]u32 = undefined;
+    inline for (0..m_tiles) |p| {
+        const mr: u32 = @as(u32, @intCast(p)) * 64 + ar;
+        const gr_x: u32 = cta_m + mr;
+        x_valid[p] = gr_x < n_tok;
+        x_row_v4[p] = x_v4 + @as(usize, if (x_valid[p]) gr_x else 0) * k_v4 + ac4;
+        sa_off[p] = mr * cfg.stride_u32 + ac4 * 4;
+    }
+
+    // `W`: 256 threads = 32 rows × 8 lanes (`100%` 32 B L2 sector coalescing), 2 passes for 64 rows.
+    const wr32: u32 = tid >> 3; // 0..31
+    const wc8: u32 = tid & 7; // 0..7
+    const gn0: u32 = cta_n + wr32;
+    const gn1: u32 = gn0 + 32;
+    const w_valid0: bool = gn0 < n_rows;
+    const w_valid1: bool = gn1 < n_rows;
+    const w_ptr0 = w_base + @as(usize, if (w_valid0) gn0 else (n_rows - 1)) * row_bytes;
+    const w_ptr1 = w_base + @as(usize, if (w_valid1) gn1 else (n_rows - 1)) * row_bytes;
+    const sb_base0: u32 = wr32 * cfg.stride_u32 + wc8;
+    const sb_base1: u32 = (wr32 + 32) * cfg.stride_u32 + wc8;
+
+    // `X` scale/sum (`2 * BM` floats: `128` for BM=64 -> `tid < 128`; `256` for BM=128 -> all 256 threads!).
+    const s_active: bool = (cfg.bm == 128) or (tid < 128);
+    const s_half: u32 = if (comptime cfg.bm == 128) (tid >> 7) else ((tid >> 6) & 1);
+    const s_r: u32 = if (comptime cfg.bm == 128) (tid & 127) else (tid & 63);
+    const s_gr: u32 = cta_m + s_r;
+    const s_valid: bool = s_active and (s_gr < n_tok);
+    const s_row_base: usize = @as(usize, if (s_valid) s_gr else 0) * n_blocks + s_half;
 
     var acc: [m_tiles][n_tiles][4]f32 = @splat(@splat(@splat(0.0)));
 
     var sb: u32 = 0;
     while (sb < n_sb) : (sb += 1) {
-        // Decode all 64 rows × 8 sub-block (d, m) pairs into SMEM ONCE per superblock.
-        inline for (0..4) |p| {
-            const nr: u32 = @as(u32, @intCast(p)) * 16 + wr16;
-            const gn: u32 = cta_n + nr;
-            if (gn < n_rows) {
-                const bp = w_base + @as(usize, gn) * row_bytes + @as(usize, sb) * 144;
-                const hdr: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp))).*;
-                const d_f = f16ToF32(@truncate(hdr[0]));
-                const dmin_f = f16ToF32(@truncate(hdr[0] >> 16));
-                const fm = decodeQ4kSubScaleMin(hdr, d_f, dmin_f, wc8);
-                smem_ws[wc8 * 64 + nr] = fm.d;
-                smem_wm[wc8 * 64 + nr] = fm.m;
-            } else {
-                smem_ws[wc8 * 64 + nr] = 0.0;
-                smem_wm[wc8 * 64 + nr] = 0.0;
-            }
-        }
+        const sb_off: usize = @as(usize, sb) * 144;
+
+        // Decode all 64 rows × 8 sub-block (d, m) pairs into SMEM ONCE per superblock (branchless).
+        const bp0 = w_ptr0 + sb_off;
+        const bp1 = w_ptr1 + sb_off;
+        const hdr0: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp0))).*;
+        const hdr1: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp1))).*;
+        const fm0 = decodeQ4kSubScaleMin(hdr0, f16ToF32(@truncate(hdr0[0])), f16ToF32(@truncate(hdr0[0] >> 16)), wc8);
+        const fm1 = decodeQ4kSubScaleMin(hdr1, f16ToF32(@truncate(hdr1[0])), f16ToF32(@truncate(hdr1[0] >> 16)), wc8);
+        smem_ws[wc8 * 64 + wr32] = if (w_valid0) fm0.d else 0.0;
+        smem_wm[wc8 * 64 + wr32] = if (w_valid0) fm0.m else 0.0;
+        smem_ws[wc8 * 64 + wr32 + 32] = if (w_valid1) fm1.d else 0.0;
+        smem_wm[wc8 * 64 + wr32 + 32] = if (w_valid1) fm1.m else 0.0;
 
         var chunk: u32 = 0;
         while (chunk < 4) : (chunk += 1) {
@@ -849,45 +872,30 @@ pub inline fn gemmQ4kImma(
             const ws_chunk = smem_ws + @as(usize, chunk) * 128;
             const wm_chunk = smem_wm + @as(usize, chunk) * 128;
 
-            // 1. Load X tile (`64 x 64` i8) via coalesced `LDG.E.128`.
-            inline for (0..2) |p| {
-                const mr: u32 = @as(u32, @intCast(p)) * 32 + ar;
-                const gr: u32 = cta_m + mr;
-                const va: V4 = if (gr < n_tok)
-                    x_v4[@as(usize, gr) * k_v4 + k_v4_base + ac4]
-                else
-                    @splat(0);
-                const sa_off = mr * cfg.stride_u32 + ac4 * 4;
-                smem_sa[sa_off + 0] = va[0];
-                smem_sa[sa_off + 1] = va[1];
-                smem_sa[sa_off + 2] = va[2];
-                smem_sa[sa_off + 3] = va[3];
+            // 1. Load X tile (`BM × 64` i8) via coalesced `LDG.E.128`.
+            inline for (0..m_tiles) |p| {
+                const va: V4 = if (x_valid[p]) x_row_v4[p][k_v4_base] else @splat(0);
+                smem_sa[sa_off[p] + 0] = va[0];
+                smem_sa[sa_off[p] + 1] = va[1];
+                smem_sa[sa_off[p] + 2] = va[2];
+                smem_sa[sa_off[p] + 3] = va[3];
             }
 
-            // 2. Load + unpack `64 x 64` `Q4_K` nibbles (`8` coalesced lanes/row × `4` passes).
-            inline for (0..4) |p| {
-                const nr: u32 = @as(u32, @intCast(p)) * 16 + wr16;
-                const gn: u32 = cta_n + nr;
-                const sb_base: u32 = nr * cfg.stride_u32 + wc8;
-                if (gn < n_rows) {
-                    const bp = w_base + @as(usize, gn) * row_bytes + @as(usize, sb) * 144;
-                    const qs_ptr: [*]align(4) const u32 = @ptrCast(@alignCast(bp + 16 + @as(usize, chunk) * 32));
-                    const qw: u32 = qs_ptr[wc8];
-                    smem_sb[sb_base] = qw & 0x0f0f_0f0f;
-                    smem_sb[sb_base + 8] = (qw >> 4) & 0x0f0f_0f0f;
-                } else {
-                    smem_sb[sb_base] = 0;
-                    smem_sb[sb_base + 8] = 0;
-                }
-            }
+            // 2. Load + unpack `64 × 64` `Q4_K` nibbles (`2` coalesced `LDG.E.32` per thread, branchless).
+            const chunk_off: usize = 16 + @as(usize, chunk) * 32;
+            const qs0_ptr: [*]align(4) const u32 = @ptrCast(@alignCast(bp0 + chunk_off));
+            const qs1_ptr: [*]align(4) const u32 = @ptrCast(@alignCast(bp1 + chunk_off));
+            const qw0: u32 = if (w_valid0) qs0_ptr[wc8] else 0;
+            const qw1: u32 = if (w_valid1) qs1_ptr[wc8] else 0;
+            smem_sb[sb_base0] = qw0 & 0x0f0f_0f0f;
+            smem_sb[sb_base0 + 8] = (qw0 >> 4) & 0x0f0f_0f0f;
+            smem_sb[sb_base1] = qw1 & 0x0f0f_0f0f;
+            smem_sb[sb_base1 + 8] = (qw1 >> 4) & 0x0f0f_0f0f;
 
             // 3. Stage per-32 X scales and sums (`smem_xs`, `smem_xm`).
-            {
-                const half: u32 = tid >> 6;
-                const r: u32 = tid & 63;
-                const gr: u32 = cta_m + r;
-                if (gr < n_tok) {
-                    const bidx: usize = @as(usize, gr) * n_blocks + blk0 + half;
+            if (s_active) {
+                if (s_valid) {
+                    const bidx: usize = s_row_base + blk0;
                     const xs = x_sc[bidx];
                     smem_xs[tid] = xs;
                     if (comptime cfg.has_x_sum) {
@@ -905,7 +913,7 @@ pub inline fn gemmQ4kImma(
             }
 
             barSync();
-            mmaWaveK64Q4k(m_tiles, n_tiles, cfg.stride_u32, smem_sa, smem_sb, smem_xs, smem_xm, ws_chunk, wm_chunk, warp_m, warp_n, group, tid4, &acc);
+            mmaWaveK64Q4k(cfg.bm, m_tiles, n_tiles, cfg.stride_u32, smem_sa, smem_sb, smem_xs, smem_xm, ws_chunk, wm_chunk, warp_m, warp_n, group, tid4, &acc);
             barSync();
         }
     }
@@ -926,6 +934,821 @@ pub inline fn gemmQ4kImma(
                 if (c0 < n_rows) out[row_off + c0] = acc[mi][ni][2];
                 if (c1 < n_rows) out[row_off + c1] = acc[mi][ni][3];
             }
+        }
+    }
+}
+
+/// Single-matrix L2-swizzled `BM ∈ {64, 128}, BN = 64` `Q4_K` `IMMA.16832` GEMM (`block = 256`).
+/// Grid: `(ceil(n_rows / 64) * ceil(n_tok / BM), 1, 1)`.
+pub inline fn gemmQ4kImma(
+    comptime cfg: Q4kGemmConfig,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_sb: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    smem_ws: [*]addrspace(.shared) f32,
+    smem_wm: [*]addrspace(.shared) f32,
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    const tok_tiles: u32 = (n_tok + cfg.bm - 1) / cfg.bm;
+    const cta_id: u32 = @workGroupId(0);
+    const row_cta: u32 = cta_id / tok_tiles;
+    const tok_tile: u32 = cta_id - row_cta * tok_tiles;
+    gemmQ4kImma64Core(cfg, smem_sa, smem_sb, smem_xs, smem_xm, smem_ws, smem_wm, w_base, x_q8, x_sc, x_sum, out, n_rows, row_cta * 64, tok_tile * cfg.bm, k_cols, n_tok);
+}
+
+/// Fused Dual-matrix (`FFN Gate + Up`) L2-swizzled `BM ∈ {64, 128}, BN = 64` `IMMA.16832` GEMM (`n0 % 64 == 0`, `block = 256`).
+pub inline fn gemmQ4kImma64Dual(
+    comptime cfg: Q4kGemmConfig,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_sb: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    smem_ws: [*]addrspace(.shared) f32,
+    smem_wm: [*]addrspace(.shared) f32,
+    w0: [*]const u8,
+    w1: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out0: [*]f32,
+    out1: [*]f32,
+    n0: u32,
+    n1: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    const tok_tiles: u32 = (n_tok + cfg.bm - 1) / cfg.bm;
+    const cta_id: u32 = @workGroupId(0);
+    const row_cta: u32 = cta_id / tok_tiles;
+    const tok_tile: u32 = cta_id - row_cta * tok_tiles;
+    const g_cta_n: u32 = row_cta * 64;
+    const cta_m: u32 = tok_tile * cfg.bm;
+    const use_0 = g_cta_n < n0;
+    const w_sel = if (use_0) w0 else w1;
+    const out_sel = if (use_0) out0 else out1;
+    const n_sel = if (use_0) n0 else n1;
+    const local_n = if (use_0) g_cta_n else (g_cta_n - n0);
+    gemmQ4kImma64Core(cfg, smem_sa, smem_sb, smem_xs, smem_xm, smem_ws, smem_wm, w_sel, x_q8, x_sc, x_sum, out_sel, n_sel, local_n, cta_m, k_cols, n_tok);
+}
+
+/// Fused Quad-matrix (`Q + K + V + Gate`) L2-swizzled `BM ∈ {64, 128}, BN = 64` `IMMA.16832` GEMM (`n0,n1,n2 % 64 == 0`, `block = 256`).
+pub inline fn gemmQ4kImma64Quad(
+    comptime cfg: Q4kGemmConfig,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_sb: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    smem_ws: [*]addrspace(.shared) f32,
+    smem_wm: [*]addrspace(.shared) f32,
+    w0: [*]const u8,
+    w1: [*]const u8,
+    w2: [*]const u8,
+    w3: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out0: [*]f32,
+    out1: [*]f32,
+    out2: [*]f32,
+    out3: [*]f32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    n3: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    const tok_tiles: u32 = (n_tok + cfg.bm - 1) / cfg.bm;
+    const cta_id: u32 = @workGroupId(0);
+    const row_cta: u32 = cta_id / tok_tiles;
+    const tok_tile: u32 = cta_id - row_cta * tok_tiles;
+    const g_cta_n: u32 = row_cta * 64;
+    const cta_m: u32 = tok_tile * cfg.bm;
+    const b1: u32 = n0 + n1;
+    const b2: u32 = b1 + n2;
+    var w_sel = w3;
+    var out_sel = out3;
+    var n_sel = n3;
+    var local_n = g_cta_n - b2;
+    if (g_cta_n < n0) {
+        w_sel = w0;
+        out_sel = out0;
+        n_sel = n0;
+        local_n = g_cta_n;
+    } else if (g_cta_n < b1) {
+        w_sel = w1;
+        out_sel = out1;
+        n_sel = n1;
+        local_n = g_cta_n - n0;
+    } else if (g_cta_n < b2) {
+        w_sel = w2;
+        out_sel = out2;
+        n_sel = n2;
+        local_n = g_cta_n - b1;
+    }
+    gemmQ4kImma64Core(cfg, smem_sa, smem_sb, smem_xs, smem_xm, smem_ws, smem_wm, w_sel, x_q8, x_sc, x_sum, out_sel, n_sel, local_n, cta_m, k_cols, n_tok);
+}
+
+inline fn warpSumF32(val: f32) f32 {
+    var x = val;
+    inline for (.{ 16, 8, 4, 2, 1 }) |off| {
+        const bits: u32 = @bitCast(x);
+        const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[off], 0x1f, 0xffffffff;"
+            : [out] "=r" (-> u32),
+            : [in] "r" (bits),
+              [off] "r" (@as(u32, off)),
+        );
+        x += @as(f32, @bitCast(other));
+    }
+    return x;
+}
+
+inline fn shflIdxF32(val: f32, src_lane: u32) f32 {
+    const bits: u32 = @bitCast(val);
+    const other = asm volatile ("shfl.sync.idx.b32 %[out], %[in], %[src], 0x1f, 0xffffffff;"
+        : [out] "=r" (-> u32),
+        : [in] "r" (bits),
+          [src] "r" (src_lane),
+    );
+    return @bitCast(other);
+}
+
+inline fn shflBflyU32(val: u32, off: u32) u32 {
+    return asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[off], 0x1f, 0xffffffff;"
+        : [out] "=r" (-> u32),
+        : [in] "r" (val),
+          [off] "r" (off),
+    );
+}
+
+/// Transposes a `4 × 4` matrix of `u32` words held across 4 consecutive lanes (`tid4 = 0..3`)
+/// in 4 `SHFL.BFLY` instructions and zero SMEM, turning `LDG.E.128` `64 B` row loads into
+/// `IMMA.16832` `B`-operand register layout.
+inline fn transpose4x4U32(v: @Vector(4, u32), tid4: u32) [4]u32 {
+    const p1: bool = (tid4 & 1) != 0;
+    const r0 = shflBflyU32(if (p1) v[0] else v[1], 1);
+    const r2 = shflBflyU32(if (p1) v[2] else v[3], 1);
+    const t0: u32 = if (p1) r0 else v[0];
+    const t1: u32 = if (p1) v[1] else r0;
+    const t2: u32 = if (p1) r2 else v[2];
+    const t3: u32 = if (p1) v[3] else r2;
+
+    const p2: bool = (tid4 & 2) != 0;
+    const y0 = shflBflyU32(if (p2) t0 else t2, 2);
+    const y1 = shflBflyU32(if (p2) t1 else t3, 2);
+    return .{
+        if (p2) y0 else t0,
+        if (p2) y1 else t1,
+        if (p2) t2 else y0,
+        if (p2) t3 else y1,
+    };
+}
+
+/// Software-pipelined register-direct GGUF `Q4_K` × `Q8_1`/`Q8_0` `sm_86` `IMMA.16832` GEMM
+/// (`BM = max_m ∈ {8, 16}`, `BN = 64` = `8` warps/CTA (`256` threads), `BK = 256`, double-buffered
+/// `X` SMEM = `1` `barSync` per superblock, `LDG.E.128` weight loads + 4×4 `SHFL.BFLY` transpose, `#157`).
+///
+/// Using `8` warps/CTA (`256` threads) shares one `10.1 KiB` (`max_m=16`) or `5.1 KiB` (`max_m=8`)
+/// `X` tile across `2×` more warps -> doubles SM occupancy (`32–40` warps/SM) and halves `X` traffic.
+/// Supports arbitrary `(w_base, out, n_rows, local_cta_n)` for single, dual (`Gate+Up`), and quad
+/// (`Q+K+V+Gate`) fused projections.
+pub inline fn gemmQ4kImma16DirectCore(
+    comptime max_m: u32,
+    comptime has_x_sum: bool,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    local_cta_n: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    @setFloatMode(.optimized);
+    comptime std.debug.assert(max_m == 8 or max_m == 16);
+    const row_stride_u32: u32 = 65;
+    const sa_buf_u32: u32 = max_m * row_stride_u32;
+    const sc_buf_f32: u32 = 8 * max_m;
+
+    const cta_n: u32 = local_cta_n;
+    const cta_m: u32 = @workGroupId(1) * max_m;
+    const tid: u32 = @workItemId(0); // 0..255 (8 warps)
+    const warp_id: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_n: u32 = warp_id * 8;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const V4 = @Vector(4, u32);
+    const x_v4: [*]const V4 = @ptrCast(@alignCast(x_q8));
+    const k_v4: u32 = k_cols >> 4;
+    const n_blocks: u32 = k_cols >> 5;
+    const n_sb: u32 = k_cols >> 8;
+    const row_bytes: usize = @as(usize, n_sb) * 144;
+
+    // `X` staging: `max_m * 16` V4s (256 for max_m=16 -> 1/thread; 128 for max_m=8 -> tid < 128).
+    const xr: u32 = tid >> 4;
+    const xc4: u32 = tid & 15;
+    const load_x: bool = (max_m == 16) or (tid < 128);
+    const gr_x: u32 = cta_m + xr;
+    const x_valid: bool = load_x and (gr_x < n_tok);
+    const x_ptr = x_v4 + @as(usize, if (x_valid) gr_x else 0) * k_v4 + xc4;
+    const sa_off: u32 = xr * row_stride_u32 + xc4 * 4;
+
+    // Scale/sum staging: `max_m * 8` floats (128 for max_m=16, 64 for max_m=8).
+    const sr: u32 = tid >> 3;
+    const ss: u32 = tid & 7;
+    const load_s: bool = tid < sc_buf_f32;
+    const gr_s: u32 = cta_m + sr;
+    const s_valid: bool = load_s and (gr_s < n_tok);
+    const s_row_base: usize = @as(usize, if (s_valid) gr_s else 0) * n_blocks + ss;
+    const sc_store_idx: u32 = ss * max_m + sr;
+
+    const my_gn: u32 = cta_n + warp_n + group;
+    const my_gn_safe: u32 = if (my_gn < n_rows) my_gn else (n_rows - 1);
+    const my_row_ptr = w_base + @as(usize, my_gn_safe) * row_bytes;
+
+    const r0: u32 = group;
+    const r1: u32 = r0 + 8;
+    const sa_r0: u32 = r0 * row_stride_u32;
+    const sa_r1: u32 = if (comptime max_m == 16) r1 * row_stride_u32 else 0;
+    const src_lane0: u32 = (tid4 * 2) * 4;
+    const src_lane1: u32 = (tid4 * 2 + 1) * 4;
+
+    const n_acc: usize = if (comptime max_m == 16) 4 else 2;
+    var acc: [n_acc]f32 = @splat(0.0);
+    if (n_sb == 0) return;
+
+    // Prologue: load superblock 0 (`3 × LDG.E.128` weights + `X`) into buffer 0.
+    var hdr_cur: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(my_row_ptr))).*;
+    const qs0_v4: [*]align(16) const V4 = @ptrCast(@alignCast(my_row_ptr + 16));
+    var qs_lo_cur: V4 = qs0_v4[tid4];
+    var qs_hi_cur: V4 = qs0_v4[4 + tid4];
+    {
+        if (load_x) {
+            const va: V4 = if (x_valid) x_ptr[0] else @splat(0);
+            smem_sa[sa_off + 0] = va[0];
+            smem_sa[sa_off + 1] = va[1];
+            smem_sa[sa_off + 2] = va[2];
+            smem_sa[sa_off + 3] = va[3];
+        }
+        if (load_s) {
+            const xs_val: f32 = if (s_valid) x_sc[s_row_base] else 0.0;
+            const xm_val: f32 = if (s_valid) blk_xm0: {
+                if (comptime has_x_sum) {
+                    break :blk_xm0 x_sum.?[s_row_base];
+                } else {
+                    const xr_p = x_q8 + s_row_base * 8;
+                    var si: i32 = 0;
+                    inline for (0..8) |w_i| si = dp4a(0x0101_0101, xr_p[w_i], si);
+                    break :blk_xm0 @as(f32, @floatFromInt(si)) * xs_val;
+                }
+            } else 0.0;
+            smem_xs[sc_store_idx] = xs_val;
+            smem_xm[sc_store_idx] = xm_val;
+        }
+    }
+    barSync();
+
+    var cur_buf: u32 = 0;
+    var sb: u32 = 0;
+    while (sb < n_sb) : (sb += 1) {
+        const nxt_buf: u32 = cur_buf ^ 1;
+        const sa_cur = smem_sa + cur_buf * sa_buf_u32;
+        const xs_cur = smem_xs + cur_buf * sc_buf_f32;
+        const xm_cur = smem_xm + cur_buf * sc_buf_f32;
+
+        const d_f = f16ToF32(@truncate(hdr_cur[0]));
+        const dm_f = f16ToF32(@truncate(hdr_cur[0] >> 16));
+
+        // Phase A: transpose `qs_lo_cur` (4 SHFL) and compute pairs 0..1 (`sub = 0..3`).
+        const qt_lo = transpose4x4U32(qs_lo_cur, tid4);
+        inline for (0..2) |c| {
+            const ql = qt_lo[c * 2];
+            const qh = qt_lo[c * 2 + 1];
+            inline for (0..2) |ks| {
+                const sub: u32 = @as(u32, @intCast(c * 2 + ks));
+                const b0: u32 = if (ks == 0) (ql & 0x0f0f_0f0f) else ((ql >> 4) & 0x0f0f_0f0f);
+                const b1: u32 = if (ks == 0) (qh & 0x0f0f_0f0f) else ((qh >> 4) & 0x0f0f_0f0f);
+                const fm = decodeQ4kSubScaleMin(hdr_cur, d_f, dm_f, sub);
+                const ws0 = shflIdxF32(fm.d, src_lane0);
+                const ws1 = shflIdxF32(fm.d, src_lane1);
+                const wm0 = shflIdxF32(fm.m, src_lane0);
+                const wm1 = shflIdxF32(fm.m, src_lane1);
+                const a_col0: u32 = sub * 8 + tid4;
+                const a_col1: u32 = a_col0 + 4;
+                const d = imma16832(
+                    sa_cur[sa_r0 + a_col0],
+                    if (comptime max_m == 16) sa_cur[sa_r1 + a_col0] else 0,
+                    sa_cur[sa_r0 + a_col1],
+                    if (comptime max_m == 16) sa_cur[sa_r1 + a_col1] else 0,
+                    b0,
+                    b1,
+                );
+                const xs0 = xs_cur[sub * max_m + r0];
+                const xm0 = xm_cur[sub * max_m + r0];
+                const c0 = @mulAdd(f32, -xm0, wm0, acc[0]);
+                const c1 = @mulAdd(f32, -xm0, wm1, acc[1]);
+                acc[0] = @mulAdd(f32, @floatFromInt(d.d0), xs0 * ws0, c0);
+                acc[1] = @mulAdd(f32, @floatFromInt(d.d1), xs0 * ws1, c1);
+                if (comptime max_m == 16) {
+                    const xs1 = xs_cur[sub * max_m + r1];
+                    const xm1 = xm_cur[sub * max_m + r1];
+                    const c2 = @mulAdd(f32, -xm1, wm0, acc[2]);
+                    const c3 = @mulAdd(f32, -xm1, wm1, acc[3]);
+                    acc[2] = @mulAdd(f32, @floatFromInt(d.d2), xs1 * ws0, c2);
+                    acc[3] = @mulAdd(f32, @floatFromInt(d.d3), xs1 * ws1, c3);
+                }
+            }
+        }
+
+        // Prefetch superblock `sb + 1` in 3 coalesced `LDG.E.128` weight loads while Phase B computes!
+        const sb_nxt: u32 = if (sb + 1 < n_sb) (sb + 1) else sb;
+        const sb_nxt_off: usize = @as(usize, sb_nxt) * 144;
+        const bp_nxt = my_row_ptr + sb_nxt_off;
+        const hdr_nxt: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp_nxt))).*;
+        const qs_nxt_v4: [*]align(16) const V4 = @ptrCast(@alignCast(bp_nxt + 16));
+        const qs_lo_nxt: V4 = qs_nxt_v4[tid4];
+        const qs_hi_nxt: V4 = qs_nxt_v4[4 + tid4];
+        const va_nxt: V4 = if (x_valid) x_ptr[@as(usize, sb_nxt) * 16] else @splat(0);
+        const bidx_nxt: usize = s_row_base + @as(usize, sb_nxt) * 8;
+        const xs_nxt_val: f32 = if (s_valid) x_sc[bidx_nxt] else 0.0;
+        const xm_nxt_val: f32 = if (s_valid) blk_xmn: {
+            if (comptime has_x_sum) {
+                break :blk_xmn x_sum.?[bidx_nxt];
+            } else {
+                const xr_p = x_q8 + bidx_nxt * 8;
+                var si: i32 = 0;
+                inline for (0..8) |w_i| si = dp4a(0x0101_0101, xr_p[w_i], si);
+                break :blk_xmn @as(f32, @floatFromInt(si)) * xs_nxt_val;
+            }
+        } else 0.0;
+
+        // Phase B: transpose `qs_hi_cur` (4 SHFL) and compute pairs 2..3 (`sub = 4..7`) overlapping HBM!
+        const qt_hi = transpose4x4U32(qs_hi_cur, tid4);
+        inline for (0..2) |c| {
+            const ql = qt_hi[c * 2];
+            const qh = qt_hi[c * 2 + 1];
+            inline for (0..2) |ks| {
+                const sub: u32 = @as(u32, @intCast(4 + c * 2 + ks));
+                const b0: u32 = if (ks == 0) (ql & 0x0f0f_0f0f) else ((ql >> 4) & 0x0f0f_0f0f);
+                const b1: u32 = if (ks == 0) (qh & 0x0f0f_0f0f) else ((qh >> 4) & 0x0f0f_0f0f);
+                const fm = decodeQ4kSubScaleMin(hdr_cur, d_f, dm_f, sub);
+                const ws0 = shflIdxF32(fm.d, src_lane0);
+                const ws1 = shflIdxF32(fm.d, src_lane1);
+                const wm0 = shflIdxF32(fm.m, src_lane0);
+                const wm1 = shflIdxF32(fm.m, src_lane1);
+                const a_col0: u32 = sub * 8 + tid4;
+                const a_col1: u32 = a_col0 + 4;
+                const d = imma16832(
+                    sa_cur[sa_r0 + a_col0],
+                    if (comptime max_m == 16) sa_cur[sa_r1 + a_col0] else 0,
+                    sa_cur[sa_r0 + a_col1],
+                    if (comptime max_m == 16) sa_cur[sa_r1 + a_col1] else 0,
+                    b0,
+                    b1,
+                );
+                const xs0 = xs_cur[sub * max_m + r0];
+                const xm0 = xm_cur[sub * max_m + r0];
+                const c0 = @mulAdd(f32, -xm0, wm0, acc[0]);
+                const c1 = @mulAdd(f32, -xm0, wm1, acc[1]);
+                acc[0] = @mulAdd(f32, @floatFromInt(d.d0), xs0 * ws0, c0);
+                acc[1] = @mulAdd(f32, @floatFromInt(d.d1), xs0 * ws1, c1);
+                if (comptime max_m == 16) {
+                    const xs1 = xs_cur[sub * max_m + r1];
+                    const xm1 = xm_cur[sub * max_m + r1];
+                    const c2 = @mulAdd(f32, -xm1, wm0, acc[2]);
+                    const c3 = @mulAdd(f32, -xm1, wm1, acc[3]);
+                    acc[2] = @mulAdd(f32, @floatFromInt(d.d2), xs1 * ws0, c2);
+                    acc[3] = @mulAdd(f32, @floatFromInt(d.d3), xs1 * ws1, c3);
+                }
+            }
+        }
+
+        // Stage next `X` into `nxt_buf` and sync ONCE per superblock!
+        const sa_nxt = smem_sa + nxt_buf * sa_buf_u32;
+        const xs_nxt = smem_xs + nxt_buf * sc_buf_f32;
+        const xm_nxt = smem_xm + nxt_buf * sc_buf_f32;
+        if (load_x) {
+            sa_nxt[sa_off + 0] = va_nxt[0];
+            sa_nxt[sa_off + 1] = va_nxt[1];
+            sa_nxt[sa_off + 2] = va_nxt[2];
+            sa_nxt[sa_off + 3] = va_nxt[3];
+        }
+        if (load_s) {
+            xs_nxt[sc_store_idx] = xs_nxt_val;
+            xm_nxt[sc_store_idx] = xm_nxt_val;
+        }
+
+        hdr_cur = hdr_nxt;
+        qs_lo_cur = qs_lo_nxt;
+        qs_hi_cur = qs_hi_nxt;
+        cur_buf = nxt_buf;
+        barSync();
+    }
+
+    const gr0: u32 = cta_m + group;
+    const gc0: u32 = cta_n + warp_n + tid4 * 2;
+    const gc1: u32 = gc0 + 1;
+    if (gr0 < n_tok) {
+        const row_off = @as(usize, gr0) * n_rows;
+        if (gc0 < n_rows) out[row_off + gc0] = acc[0];
+        if (gc1 < n_rows) out[row_off + gc1] = acc[1];
+    }
+    if (comptime max_m == 16) {
+        const gr1: u32 = gr0 + 8;
+        if (gr1 < n_tok) {
+            const row_off = @as(usize, gr1) * n_rows;
+            if (gc0 < n_rows) out[row_off + gc0] = acc[2];
+            if (gc1 < n_rows) out[row_off + gc1] = acc[3];
+        }
+    }
+}
+
+/// Single-matrix entry point for `gemmQ4kImma16DirectCore` (`BN = 64`, `block = 256`).
+pub inline fn gemmQ4kImma16Direct(
+    comptime max_m: u32,
+    comptime has_x_sum: bool,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    gemmQ4kImma16DirectCore(max_m, has_x_sum, smem_sa, smem_xs, smem_xm, w_base, x_q8, x_sc, x_sum, out, n_rows, @workGroupId(0) * 64, k_cols, n_tok);
+}
+
+/// Fused Dual-matrix (`FFN Gate + Up`) entry point for `gemmQ4kImma16DirectCore` (`n0 % 64 == 0`, `BN = 64`, `block = 256`).
+pub inline fn gemmQ4kImma16DirectDual(
+    comptime max_m: u32,
+    comptime has_x_sum: bool,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    w0: [*]const u8,
+    w1: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out0: [*]f32,
+    out1: [*]f32,
+    n0: u32,
+    n1: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    const g_cta_n: u32 = @workGroupId(0) * 64;
+    const use_0 = g_cta_n < n0;
+    const w_sel = if (use_0) w0 else w1;
+    const out_sel = if (use_0) out0 else out1;
+    const n_sel = if (use_0) n0 else n1;
+    const local_n = if (use_0) g_cta_n else (g_cta_n - n0);
+    gemmQ4kImma16DirectCore(max_m, has_x_sum, smem_sa, smem_xs, smem_xm, w_sel, x_q8, x_sc, x_sum, out_sel, n_sel, local_n, k_cols, n_tok);
+}
+
+/// Fused Triple-matrix (`Q + K + V`) entry point for `gemmQ4kImma16DirectCore` (`n0,n1 % 64 == 0`, `BN = 64`, `block = 256`).
+pub inline fn gemmQ4kImma16DirectTriple(
+    comptime max_m: u32,
+    comptime has_x_sum: bool,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    w0: [*]const u8,
+    w1: [*]const u8,
+    w2: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out0: [*]f32,
+    out1: [*]f32,
+    out2: [*]f32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    const g_cta_n: u32 = @workGroupId(0) * 64;
+    const b1: u32 = n0 + n1;
+    var w_sel = w2;
+    var out_sel = out2;
+    var n_sel = n2;
+    var local_n = g_cta_n - b1;
+    if (g_cta_n < n0) {
+        w_sel = w0;
+        out_sel = out0;
+        n_sel = n0;
+        local_n = g_cta_n;
+    } else if (g_cta_n < b1) {
+        w_sel = w1;
+        out_sel = out1;
+        n_sel = n1;
+        local_n = g_cta_n - n0;
+    }
+    gemmQ4kImma16DirectCore(max_m, has_x_sum, smem_sa, smem_xs, smem_xm, w_sel, x_q8, x_sc, x_sum, out_sel, n_sel, local_n, k_cols, n_tok);
+}
+
+/// Fused Quad-matrix (`Q + K + V + Gate`) entry point for `gemmQ4kImma16DirectCore` (`n0,n1,n2 % 64 == 0`, `BN = 64`, `block = 256`).
+pub inline fn gemmQ4kImma16DirectQuad(
+    comptime max_m: u32,
+    comptime has_x_sum: bool,
+    smem_sa: [*]addrspace(.shared) u32,
+    smem_xs: [*]addrspace(.shared) f32,
+    smem_xm: [*]addrspace(.shared) f32,
+    w0: [*]const u8,
+    w1: [*]const u8,
+    w2: [*]const u8,
+    w3: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out0: [*]f32,
+    out1: [*]f32,
+    out2: [*]f32,
+    out3: [*]f32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    n3: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    const g_cta_n: u32 = @workGroupId(0) * 64;
+    const b1: u32 = n0 + n1;
+    const b2: u32 = b1 + n2;
+    var w_sel = w3;
+    var out_sel = out3;
+    var n_sel = n3;
+    var local_n = g_cta_n - b2;
+    if (g_cta_n < n0) {
+        w_sel = w0;
+        out_sel = out0;
+        n_sel = n0;
+        local_n = g_cta_n;
+    } else if (g_cta_n < b1) {
+        w_sel = w1;
+        out_sel = out1;
+        n_sel = n1;
+        local_n = g_cta_n - n0;
+    } else if (g_cta_n < b2) {
+        w_sel = w2;
+        out_sel = out2;
+        n_sel = n2;
+        local_n = g_cta_n - b1;
+    }
+    gemmQ4kImma16DirectCore(max_m, has_x_sum, smem_sa, smem_xs, smem_xm, w_sel, x_q8, x_sc, x_sum, out_sel, n_sel, local_n, k_cols, n_tok);
+}
+
+inline fn shflBflyI32Mask(val: i32, off: u32, mask: u32) i32 {
+    const bits: u32 = @bitCast(val);
+    const other = asm volatile ("shfl.sync.bfly.b32 %[out], %[in], %[off], 0x1f, %[mask];"
+        : [out] "=r" (-> u32),
+        : [in] "r" (bits),
+          [off] "r" (off),
+          [mask] "r" (mask),
+    );
+    return @bitCast(other);
+}
+
+/// Single-row `W=1` `LDG.E.128` `Q4_K` GEMV core for arbitrary `(w_base, out, local_row)`.
+pub inline fn mmvqQ4kW1Row(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: [*]const f32,
+    out: [*]f32,
+    out_row: u32,
+    n_rows: u32,
+    k_cols: u32,
+) void {
+    @setFloatMode(.optimized);
+    if (out_row >= n_rows) return;
+    const V4 = @Vector(4, u32);
+    const lane: u32 = @workItemId(0) & 31;
+    const n_sb: u32 = k_cols >> 8;
+    const row_ptr = w_base + @as(usize, out_row) * @as(usize, n_sb) * 144;
+    const x_v4: [*]const V4 = @ptrCast(@alignCast(x_q8));
+
+    const g: u32 = lane >> 3;
+    const l8: u32 = lane & 7;
+    const pair: u32 = l8 >> 1;
+    const half: u32 = l8 & 1;
+    const sub_lo: u32 = pair * 2;
+    const sub_hi: u32 = sub_lo + 1;
+    const qs_byte_off: usize = 16 + @as(usize, l8) * 16;
+
+    var acc: f32 = 0.0;
+    var blk: u32 = g;
+    while (blk < n_sb) : (blk += 4) {
+        const bp = row_ptr + @as(usize, blk) * 144;
+        const hdr: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp))).*;
+        const qw: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp + qs_byte_off))).*;
+
+        const s_lo: usize = @as(usize, blk) * 8 + sub_lo;
+        const s_hi: usize = s_lo + 1;
+        const x_lo: V4 = x_v4[s_lo * 2 + half];
+        const x_hi: V4 = x_v4[s_hi * 2 + half];
+
+        var dp_lo: i32 = 0;
+        dp_lo = dp4a(qw[0] & 0x0f0f_0f0f, x_lo[0], dp_lo);
+        dp_lo = dp4a(qw[1] & 0x0f0f_0f0f, x_lo[1], dp_lo);
+        dp_lo = dp4a(qw[2] & 0x0f0f_0f0f, x_lo[2], dp_lo);
+        dp_lo = dp4a(qw[3] & 0x0f0f_0f0f, x_lo[3], dp_lo);
+
+        var dp_hi: i32 = 0;
+        dp_hi = dp4a((qw[0] >> 4) & 0x0f0f_0f0f, x_hi[0], dp_hi);
+        dp_hi = dp4a((qw[1] >> 4) & 0x0f0f_0f0f, x_hi[1], dp_hi);
+        dp_hi = dp4a((qw[2] >> 4) & 0x0f0f_0f0f, x_hi[2], dp_hi);
+        dp_hi = dp4a((qw[3] >> 4) & 0x0f0f_0f0f, x_hi[3], dp_hi);
+
+        // Combine `(half=0, half=1)` in exact `i32` so each 32-elem sub-block matches `IMMA.16832`
+        // bit-for-bit before FP32 scaling, while halving FP32 FMAs and scale/sum loads.
+        const grp_mask: u32 = @as(u32, 0xff) << @as(u5, @intCast(g * 8));
+        const dp_lo_32: i32 = dp_lo + shflBflyI32Mask(dp_lo, 1, grp_mask);
+        const dp_hi_32: i32 = dp_hi + shflBflyI32Mask(dp_hi, 1, grp_mask);
+        if (half == 0) {
+            const d_f = f16ToF32(@truncate(hdr[0]));
+            const dm_f = f16ToF32(@truncate(hdr[0] >> 16));
+            const f_lo = decodeQ4kSubScaleMin(hdr, d_f, dm_f, sub_lo);
+            const f_hi = decodeQ4kSubScaleMin(hdr, d_f, dm_f, sub_hi);
+            const c_lo = @mulAdd(f32, -x_sum[s_lo], f_lo.m, acc);
+            const c_lo2 = @mulAdd(f32, @floatFromInt(dp_lo_32), x_sc[s_lo] * f_lo.d, c_lo);
+            const c_hi = @mulAdd(f32, -x_sum[s_hi], f_hi.m, c_lo2);
+            acc = @mulAdd(f32, @floatFromInt(dp_hi_32), x_sc[s_hi] * f_hi.d, c_hi);
+        }
+    }
+    const tot = warpSumF32(acc);
+    if (lane == 0) out[out_row] = tot;
+}
+
+/// Coalesced `LDG.E.128` GGUF `Q4_K` × `Q8_1`/`Q8_0` `dp4a` GEMV / small-batch MMVQ (`#157`).
+///
+/// Designed for memory-bandwidth-bound `W = 1..16` decode & DFlash-2 verify/draft on `sm_86`:
+/// - `1` warp (`32` lanes) computes `1` output row (`4` warps/CTA = `4` rows/CTA, `0 B` SMEM, `0` barriers).
+/// - `4` groups of `8` lanes process `4` consecutive `Q4_K` superblocks (`1,024` K-elems) in parallel:
+///   each 8-lane group loads one full `128 B` `qs` array in ONE `100%`-coalesced `LDG.E.128` wave
+///   plus ONE L1-broadcast `LDG.E.128` header load, issuing `8` `IDP4A` instructions per `LDG.E.128` per token.
+/// - L2-friendly 1D CTA ordering (`row_cta = cta_id / tok_tiles`, `tok_tile = cta_id % tok_tiles`)
+///   so `W = 16` (`tok_tiles = 2`) reuses the same weight rows from L2 cache across token tiles.
+/// - Zero inner-loop branches (safe for arbitrary `n_tok >= 1` and any `k_cols % 256 == 0`).
+/// - Grid: `(ceil(n_rows / 4) * ceil(n_tok / tile_m), 1, 1)`, Block: `(128, 1, 1)`.
+pub inline fn mmvqQ4k(
+    comptime tile_m: u32,
+    comptime has_x_sum: bool,
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: ?[*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    k_cols: u32,
+    n_tok: u32,
+) void {
+    @setFloatMode(.optimized);
+    comptime std.debug.assert(tile_m >= 1 and tile_m <= 8);
+    const V4 = @Vector(4, u32);
+
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+
+    const tok_tiles: u32 = if (comptime tile_m == 1) n_tok else (n_tok + tile_m - 1) / tile_m;
+    const cta_id: u32 = @workGroupId(0);
+    const row_cta: u32 = if (comptime tile_m == 1) cta_id else cta_id / tok_tiles;
+    const tok_tile: u32 = if (comptime tile_m == 1) 0 else cta_id - row_cta * tok_tiles;
+
+    const out_row: u32 = row_cta * 4 + warp;
+    if (out_row >= n_rows) return;
+    const tok_base: u32 = tok_tile * tile_m;
+
+    const n_sb: u32 = k_cols >> 8;
+    const n_sub32: usize = k_cols >> 5;
+    const k_v4: usize = k_cols >> 4;
+    const row_ptr = w_base + @as(usize, out_row) * @as(usize, n_sb) * 144;
+    const x_v4: [*]const V4 = @ptrCast(@alignCast(x_q8));
+
+    // 4 groups of 8 lanes: `g` selects superblock lane (0..3), `l8` selects 16 B slice of 128 B `qs`.
+    const g: u32 = lane >> 3;
+    const l8: u32 = lane & 7;
+    const pair: u32 = l8 >> 1; // 0..3
+    const half: u32 = l8 & 1; // 0 = elems 0..15, 1 = elems 16..31
+    const sub_lo: u32 = pair * 2;
+    const sub_hi: u32 = sub_lo + 1;
+    const qs_byte_off: usize = 16 + @as(usize, l8) * 16;
+
+    // Precompute clamped token offsets once outside the K-loop (zero branches inside K-loop).
+    var tok_q_off: [tile_m]usize = undefined;
+    var tok_s_off: [tile_m]usize = undefined;
+    inline for (0..tile_m) |r| {
+        const tr: usize = @min(tok_base + @as(u32, @intCast(r)), n_tok - 1);
+        tok_q_off[r] = tr * k_v4;
+        tok_s_off[r] = tr * n_sub32;
+    }
+
+    var acc: [tile_m]f32 = @splat(0.0);
+
+    var blk: u32 = g;
+    while (blk < n_sb) : (blk += 4) {
+        const bp = row_ptr + @as(usize, blk) * 144;
+        const hdr: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp))).*;
+        const qw: V4 = @as(*align(16) const V4, @ptrCast(@alignCast(bp + qs_byte_off))).*;
+
+        const d_f = f16ToF32(@truncate(hdr[0]));
+        const dm_f = f16ToF32(@truncate(hdr[0] >> 16));
+        const f_lo = decodeQ4kSubScaleMin(hdr, d_f, dm_f, sub_lo);
+        const f_hi = decodeQ4kSubScaleMin(hdr, d_f, dm_f, sub_hi);
+
+        const w_lo0: u32 = qw[0] & 0x0f0f_0f0f;
+        const w_lo1: u32 = qw[1] & 0x0f0f_0f0f;
+        const w_lo2: u32 = qw[2] & 0x0f0f_0f0f;
+        const w_lo3: u32 = qw[3] & 0x0f0f_0f0f;
+        const w_hi0: u32 = (qw[0] >> 4) & 0x0f0f_0f0f;
+        const w_hi1: u32 = (qw[1] >> 4) & 0x0f0f_0f0f;
+        const w_hi2: u32 = (qw[2] >> 4) & 0x0f0f_0f0f;
+        const w_hi3: u32 = (qw[3] >> 4) & 0x0f0f_0f0f;
+
+        const s_lo: usize = @as(usize, blk) * 8 + sub_lo;
+        const s_hi: usize = s_lo + 1;
+        const v4_lo: usize = s_lo * 2 + half;
+        const v4_hi: usize = s_hi * 2 + half;
+
+        inline for (0..tile_m) |r| {
+            const x_lo: V4 = x_v4[tok_q_off[r] + v4_lo];
+            const x_hi: V4 = x_v4[tok_q_off[r] + v4_hi];
+
+            var dp_lo: i32 = 0;
+            dp_lo = dp4a(w_lo0, x_lo[0], dp_lo);
+            dp_lo = dp4a(w_lo1, x_lo[1], dp_lo);
+            dp_lo = dp4a(w_lo2, x_lo[2], dp_lo);
+            dp_lo = dp4a(w_lo3, x_lo[3], dp_lo);
+
+            var dp_hi: i32 = 0;
+            dp_hi = dp4a(w_hi0, x_hi[0], dp_hi);
+            dp_hi = dp4a(w_hi1, x_hi[1], dp_hi);
+            dp_hi = dp4a(w_hi2, x_hi[2], dp_hi);
+            dp_hi = dp4a(w_hi3, x_hi[3], dp_hi);
+
+            const sc_lo = x_sc[tok_s_off[r] + s_lo];
+            const sc_hi = x_sc[tok_s_off[r] + s_hi];
+
+            const grp_mask: u32 = @as(u32, 0xff) << @as(u5, @intCast(g * 8));
+            if (comptime has_x_sum) {
+                const dp_lo_32: i32 = dp_lo + shflBflyI32Mask(dp_lo, 1, grp_mask);
+                const dp_hi_32: i32 = dp_hi + shflBflyI32Mask(dp_hi, 1, grp_mask);
+                if (half == 0) {
+                    const c_lo = @mulAdd(f32, -x_sum.?[tok_s_off[r] + s_lo], f_lo.m, acc[r]);
+                    const c_lo2 = @mulAdd(f32, @floatFromInt(dp_lo_32), sc_lo * f_lo.d, c_lo);
+                    const c_hi = @mulAdd(f32, -x_sum.?[tok_s_off[r] + s_hi], f_hi.m, c_lo2);
+                    acc[r] = @mulAdd(f32, @floatFromInt(dp_hi_32), sc_hi * f_hi.d, c_hi);
+                }
+            } else {
+                var sum_lo: i32 = 0;
+                sum_lo = dp4a(0x0101_0101, x_lo[0], sum_lo);
+                sum_lo = dp4a(0x0101_0101, x_lo[1], sum_lo);
+                sum_lo = dp4a(0x0101_0101, x_lo[2], sum_lo);
+                sum_lo = dp4a(0x0101_0101, x_lo[3], sum_lo);
+                var sum_hi: i32 = 0;
+                sum_hi = dp4a(0x0101_0101, x_hi[0], sum_hi);
+                sum_hi = dp4a(0x0101_0101, x_hi[1], sum_hi);
+                sum_hi = dp4a(0x0101_0101, x_hi[2], sum_hi);
+                sum_hi = dp4a(0x0101_0101, x_hi[3], sum_hi);
+                const dp_lo_32: i32 = dp_lo + shflBflyI32Mask(dp_lo, 1, grp_mask);
+                const dp_hi_32: i32 = dp_hi + shflBflyI32Mask(dp_hi, 1, grp_mask);
+                const sum_lo_32: i32 = sum_lo + shflBflyI32Mask(sum_lo, 1, grp_mask);
+                const sum_hi_32: i32 = sum_hi + shflBflyI32Mask(sum_hi, 1, grp_mask);
+                if (half == 0) {
+                    const c_lo = @mulAdd(f32, @floatFromInt(-sum_lo_32), sc_lo * f_lo.m, acc[r]);
+                    const c_lo2 = @mulAdd(f32, @floatFromInt(dp_lo_32), sc_lo * f_lo.d, c_lo);
+                    const c_hi = @mulAdd(f32, @floatFromInt(-sum_hi_32), sc_hi * f_hi.m, c_lo2);
+                    acc[r] = @mulAdd(f32, @floatFromInt(dp_hi_32), sc_hi * f_hi.d, c_hi);
+                }
+            }
+        }
+    }
+
+    inline for (0..tile_m) |r| {
+        const tot = warpSumF32(acc[r]);
+        const tr: u32 = tok_base + @as(u32, @intCast(r));
+        if (lane == 0 and tr < n_tok) {
+            out[@as(usize, tr) * n_rows + out_row] = tot;
         }
     }
 }

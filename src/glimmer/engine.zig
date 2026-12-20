@@ -16,6 +16,9 @@ const cuda = @import("cuda");
 const weights = @import("weights");
 const cfg_mod = @import("config.zig");
 const kv_pool_mod = @import("kv_pool.zig");
+const graph_mod = @import("graph.zig");
+const forward_ops = @import("forward_ops.zig");
+const Kernels = @import("runtime_kernels.zig").Kernels;
 const loader_mod = @import("loader.zig");
 const scratch_mod = @import("scratch.zig");
 const kernels_image: [:0]const u8 = @embedFile("glimmer_kernel_image");
@@ -31,7 +34,6 @@ const WeightTensor = loader_mod.WeightTensor;
 const ScratchArena = scratch_mod.ScratchArena;
 
 const max_attn_splits: u32 = scratch_mod.max_attn_splits;
-const argmax_stage1_blocks: u32 = scratch_mod.argmax_stage1_blocks;
 
 /// Errors returned by `GlimmerEngine`.
 pub const Error = error{
@@ -87,70 +89,6 @@ pub const PrefillResult = struct {
     last_logits_dev_ptr: DevicePtr,
 };
 
-const Kernels = struct {
-    embed_q4k: cuda.Function,
-    embed_generic: cuda.Function,
-    rms_norm_q8: cuda.Function,
-    post_norm_res: cuda.Function,
-    quant_q8: cuda.Function,
-    gemm_q4k_w1: cuda.Function,
-    gemm_q4k_multi: cuda.Function,
-    gemm_q4k_imma16: cuda.Function,
-    gemm_q4k_imma64: cuda.Function,
-    gemm_generic: cuda.Function,
-    qk_norm_rope: cuda.Function,
-    swa_kv_write_f16: cuda.Function,
-    swa_attn_f16: cuda.Function,
-    full_kv_write_f16: cuda.Function,
-    full_kv_write_seal_q4: cuda.Function,
-    full_attn_f16_split: cuda.Function,
-    full_attn_seal_q4_split: cuda.Function,
-    full_attn_reduce: cuda.Function,
-    attn_output_gate_q8: cuda.Function,
-    swiglu_q8: cuda.Function,
-    logit_softcap: cuda.Function,
-    copy_tap: cuda.Function,
-    argmax_s1: cuda.Function,
-    argmax_s2: cuda.Function,
-    topk16_s1: cuda.Function,
-    topk16_s2: cuda.Function,
-    lora_project_a: cuda.Function,
-    lora_add_b: cuda.Function,
-
-    fn load(mod: cuda.Module) cuda.Error!Kernels {
-        return .{
-            .embed_q4k = try mod.function("glimmerEmbedLookupQ4K"),
-            .embed_generic = try mod.function("glimmerEmbedLookupGeneric"),
-            .rms_norm_q8 = try mod.function("glimmerRmsNormQ81"),
-            .post_norm_res = try mod.function("glimmerPostNormResidualAdd"),
-            .quant_q8 = try mod.function("glimmerQuantQ81"),
-            .gemm_q4k_w1 = try mod.function("glimmerGemmQ4kW1"),
-            .gemm_q4k_multi = try mod.function("glimmerGemmQ4kMulti"),
-            .gemm_q4k_imma16 = try mod.function("glimmerGemmQ4kImma16"),
-            .gemm_q4k_imma64 = try mod.function("glimmerGemmQ4kImma64"),
-            .gemm_generic = try mod.function("glimmerGemmGeneric"),
-            .qk_norm_rope = try mod.function("glimmerQkNormRope128"),
-            .swa_kv_write_f16 = try mod.function("glimmerSwaKvWriteF16"),
-            .swa_attn_f16 = try mod.function("glimmerSwaAttnF16"),
-            .full_kv_write_f16 = try mod.function("glimmerFullKvWriteF16"),
-            .full_kv_write_seal_q4 = try mod.function("glimmerFullKvWriteSealQ4"),
-            .full_attn_f16_split = try mod.function("glimmerFullAttnF16Split"),
-            .full_attn_seal_q4_split = try mod.function("glimmerFullAttnSealQ4Split"),
-            .full_attn_reduce = try mod.function("glimmerFullAttnReduce"),
-            .attn_output_gate_q8 = try mod.function("glimmerAttnOutputGateQ81"),
-            .swiglu_q8 = try mod.function("glimmerSwigluQ81"),
-            .logit_softcap = try mod.function("glimmerLogitSoftcap"),
-            .copy_tap = try mod.function("glimmerCopyTap"),
-            .argmax_s1 = try mod.function("glimmerArgmaxStage1"),
-            .argmax_s2 = try mod.function("glimmerArgmaxStage2"),
-            .topk16_s1 = try mod.function("glimmerTopK16Stage1"),
-            .topk16_s2 = try mod.function("glimmerTopK16Stage2"),
-            .lora_project_a = try mod.function("glimmerLoraProjectA"),
-            .lora_add_b = try mod.function("glimmerLoraAddB"),
-        };
-    }
-};
-
 /// Core pure-Zig CUDA inference engine for Muse-Glimmer-1.5-30B.
 pub const GlimmerEngine = struct {
     gpa: Allocator,
@@ -195,6 +133,8 @@ pub const GlimmerEngine = struct {
     host_embed_buf: []f32,
     /// Post-layer indices captured as DFlash-2 context taps (`[1, 13, 25, 37, 49]` default).
     dflash_tap_layers: [cfg_mod.num_dflash_taps]u32 = cfg_mod.dflash_tap_layers,
+    /// Captured CUDA graph cache for `W=1` decode and `W=2..16` DFlash-2 verify (`#157`).
+    graph_cache: graph_mod.GraphCache = .{},
 
     /// Loads Muse-Glimmer-1.5-30B weights, compiles/loads NVPTX kernels, and allocates
     /// SWA-2048 ring KV + initial dynamic Full NoPE KV + scratch buffers under `engine_cfg.vram_ceiling_bytes`.
@@ -340,6 +280,7 @@ pub const GlimmerEngine = struct {
 
     /// Releases all GPU buffers, CUDA module/stream, and host staging slices.
     pub fn deinit(self: *GlimmerEngine) void {
+        self.graph_cache.clear();
         if (self.host_embed_buf.len > 0) self.gpa.free(self.host_embed_buf);
         self.gpa.free(self.host_max_logits);
         self.gpa.free(self.host_next_tokens);
@@ -610,7 +551,7 @@ pub const GlimmerEngine = struct {
 
         try self.runTransformerLayers(tokens, start_pos, taps_out, ext_embeds);
         if (compute_last_logits) {
-            try self.runLmHeadAndArgmax(take, take - 1, 1);
+            try forward_ops.runLmHeadAndArgmax(self, take - 1, 1);
             try self.stream.synchronize();
             try cuda.memory.copyDtoH(
                 std.mem.sliceAsBytes(self.host_next_tokens[0..1]),
@@ -682,8 +623,43 @@ pub const GlimmerEngine = struct {
         if (start_pos + n_tok > self.max_ctx) return error.ContextFull;
         try self.ensureKvCap(start_pos + n_tok);
 
-        try self.runTransformerLayers(token_ids, start_pos, taps_out, null);
-        try self.runLmHeadAndArgmax(n_tok, 0, n_tok);
+        if (n_tok <= 16) {
+            try self.prepareInputsToDevice(token_ids, start_pos, null);
+            const full_splits = chooseFullSplits(start_pos + n_tok);
+            const lora_bits: u32 = @bitCast(if (self.lora_arena != null) self.lora_scale else @as(f32, 0.0));
+            const key: graph_mod.GraphKey = .{
+                .n_tok = n_tok,
+                .full_splits = full_splits,
+                .taps_out = taps_out orelse 0,
+                .full_kv_ptr = self.full_kv_ptr,
+                .lora_scale_bits = lora_bits,
+            };
+            if (self.graph_cache.find(key)) |exec| {
+                try exec.launch(self.stream);
+            } else {
+                try self.stream.beginCapture(.thread_local);
+                var capturing = true;
+                errdefer if (capturing) {
+                    if (self.stream.endCapture()) |g_err| {
+                        g_err.destroy() catch |err| log.warn("aborted graph destroy: {t}", .{err});
+                    } else |err| {
+                        log.warn("aborted graph endCapture: {t}", .{err});
+                    }
+                };
+                try self.launchGpuEmbedIfNeeded(n_tok);
+                try self.runDecoderLayersGpu(n_tok, full_splits, taps_out);
+                try forward_ops.runLmHeadAndArgmax(self, 0, n_tok);
+                const g = try self.stream.endCapture();
+                capturing = false;
+                defer g.destroy() catch |err| log.warn("captured graph destroy: {t}", .{err});
+                const exec = try g.instantiate(.{});
+                self.graph_cache.put(key, exec);
+                try exec.launch(self.stream);
+            }
+        } else {
+            try self.runTransformerLayers(token_ids, start_pos, taps_out, null);
+            try forward_ops.runLmHeadAndArgmax(self, 0, n_tok);
+        }
 
         try self.stream.synchronize();
         try cuda.memory.copyDtoH(
@@ -723,10 +699,10 @@ pub const GlimmerEngine = struct {
             const is_last = (cursor + take == total_len);
             const chunk_taps = if (is_last) taps_out_last else null;
 
-            try self.runTransformerLayers(tokens[cursor .. cursor + take], self.seq_len + cursor, chunk_taps);
+            try self.runTransformerLayers(tokens[cursor .. cursor + take], self.seq_len + cursor, chunk_taps, null);
             if (is_last) {
                 // Only project the final prompt token through the 202k LM head.
-                try self.runLmHeadAndArgmax(take, take - 1, 1);
+                try forward_ops.runLmHeadAndArgmax(self, take - 1, 1);
             }
             cursor += take;
         }
@@ -761,11 +737,10 @@ pub const GlimmerEngine = struct {
         );
     }
 
-    fn runTransformerLayers(
+    fn prepareInputsToDevice(
         self: *GlimmerEngine,
         token_ids: []const u32,
         start_pos: u32,
-        taps_out: ?DevicePtr,
         ext_embeds: ?ExtEmbeds,
     ) cuda.Error!void {
         const n_tok: u32 = @intCast(token_ids.len);
@@ -773,8 +748,6 @@ pub const GlimmerEngine = struct {
 
         try cuda.memory.copyHtoDAsync(self.scratch.pos_ids, std.mem.sliceAsBytes(self.host_pos[0..n_tok]), self.stream);
 
-        // 1. Token embedding lookup + weightless FP32 embed_norm (host-mmap `-721 MiB` or GPU kernel),
-        //    splicing pre-normalized external visual embeddings for `<|patch|>` placeholders (`#154`).
         const h_us: usize = self.cfg.hidden_size;
         if (self.model_weights.isHostTokenEmbd()) {
             for (token_ids, 0..) |tid, i| {
@@ -800,32 +773,51 @@ pub const GlimmerEngine = struct {
             );
         } else {
             try cuda.memory.copyHtoDAsync(self.scratch.token_ids, std.mem.sliceAsBytes(token_ids), self.stream);
-            const apply_emb_norm: u32 = if (self.cfg.normalize_tok_embeddings) 1 else 0;
-            const emb_cfg: cuda.LaunchConfig = .{
-                .grid = .{ .x = n_tok },
-                .block = .{ .x = 256 },
-                .stream = self.stream,
-            };
-            if (self.model_weights.token_embd.format == .q4_k) {
-                try cuda.launch(self.kernels.embed_q4k, emb_cfg, .{
-                    self.model_weights.token_embd.dev_ptr,
-                    self.scratch.token_ids,
-                    self.scratch.hidden,
-                    self.cfg.hidden_size,
-                    self.cfg.rms_norm_eps,
-                    apply_emb_norm,
-                });
-            } else {
-                try cuda.launch(self.kernels.embed_generic, emb_cfg, .{
-                    self.model_weights.token_embd.dev_ptr,
-                    self.scratch.token_ids,
-                    self.scratch.hidden,
-                    self.cfg.hidden_size,
-                    self.cfg.rms_norm_eps,
-                    apply_emb_norm,
-                    weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
-                });
-            }
+        }
+    }
+
+    fn launchGpuEmbedIfNeeded(self: *GlimmerEngine, n_tok: u32) cuda.Error!void {
+        if (self.model_weights.isHostTokenEmbd()) return;
+        const apply_emb_norm: u32 = if (self.cfg.normalize_tok_embeddings) 1 else 0;
+        const emb_cfg: cuda.LaunchConfig = .{
+            .grid = .{ .x = n_tok },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        };
+        if (self.model_weights.token_embd.format == .q4_k) {
+            try cuda.launch(self.kernels.embed_q4k, emb_cfg, .{
+                self.model_weights.token_embd.dev_ptr,
+                self.scratch.token_ids,
+                self.scratch.hidden,
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
+                apply_emb_norm,
+            });
+        } else {
+            try cuda.launch(self.kernels.embed_generic, emb_cfg, .{
+                self.model_weights.token_embd.dev_ptr,
+                self.scratch.token_ids,
+                self.scratch.hidden,
+                self.cfg.hidden_size,
+                self.cfg.rms_norm_eps,
+                apply_emb_norm,
+                weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
+            });
+        }
+    }
+
+    fn runTransformerLayers(
+        self: *GlimmerEngine,
+        token_ids: []const u32,
+        start_pos: u32,
+        taps_out: ?DevicePtr,
+        ext_embeds: ?ExtEmbeds,
+    ) cuda.Error!void {
+        const n_tok: u32 = @intCast(token_ids.len);
+        try self.prepareInputsToDevice(token_ids, start_pos, ext_embeds);
+        if (!self.model_weights.isHostTokenEmbd()) {
+            try self.launchGpuEmbedIfNeeded(n_tok);
+            const h_us: usize = self.cfg.hidden_size;
             if (ext_embeds) |ext| {
                 for (token_ids, 0..) |tid, i| {
                     if (tid == ext.image_token_id and (ext.cursor.* + 1) * h_us <= ext.embeds.len) {
@@ -840,16 +832,24 @@ pub const GlimmerEngine = struct {
                 }
             }
         }
+        const full_splits = chooseFullSplits(start_pos + n_tok);
+        try self.runDecoderLayersGpu(n_tok, full_splits, taps_out);
+    }
 
+    fn runDecoderLayersGpu(
+        self: *GlimmerEngine,
+        n_tok: u32,
+        full_splits: u32,
+        taps_out: ?DevicePtr,
+    ) cuda.Error!void {
         const q_dim = self.cfg.qDim();
         const kv_dim = self.cfg.kvDim();
         const h = self.cfg.hidden_size;
         const inter = self.cfg.intermediate_size;
-        const max_pos_in_batch = start_pos + n_tok - 1;
-        const full_splits = chooseFullSplits(max_pos_in_batch + 1);
 
         // 2. 52 Decoder Layers
         const lora_active = self.lora_arena != null and self.lora_scale != 0.0;
+        var attn_norm_prefused = false;
         var layer_idx: u32 = 0;
         while (layer_idx < self.cfg.num_layers) : (layer_idx += 1) {
             const lw = &self.model_weights.layers[layer_idx];
@@ -859,35 +859,86 @@ pub const GlimmerEngine = struct {
                 null;
             const is_swa = self.cfg.isSlidingAttention(layer_idx);
 
-            // 2a. Pre-attention RMSNorm -> Q8_1 (+ optional F32 if any attn proj is non-Q4_K or LoRA-targeted)
-            const need_attn_f32 = lw.attn_q.format != .q4_k or lw.attn_k.format != .q4_k or
-                lw.attn_v.format != .q4_k or lw.attn_gate.format != .q4_k or
-                (ll != null and ll.?.hasAttnIn());
-            try cuda.launch(self.kernels.rms_norm_q8, .{
-                .grid = .{ .x = n_tok },
-                .block = .{ .x = 256 },
-                .stream = self.stream,
-            }, .{
-                self.scratch.hidden,
-                lw.attn_norm.dev_ptr,
-                if (need_attn_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
-                self.scratch.x_q8,
-                self.scratch.x_sc,
-                self.scratch.x_sum,
-                h,
-                self.cfg.rms_norm_eps,
-                self.cfg.norm_weight_offset,
-                weights.gguf.ggmlTypeOf(lw.attn_norm.format),
-            });
+            // 2a. Pre-attention RMSNorm -> Q8_1 (skipped when already fused into previous layer's Post-FFN norm)
+            const attn_all_q4k = lw.attn_q.format == .q4_k and lw.attn_k.format == .q4_k and
+                lw.attn_v.format == .q4_k and lw.attn_gate.format == .q4_k;
+            const need_attn_f32 = !attn_all_q4k or (ll != null and ll.?.hasAttnIn());
+            if (!attn_norm_prefused) {
+                try cuda.launch(self.kernels.rms_norm_q8, .{
+                    .grid = .{ .x = n_tok },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.hidden,
+                    lw.attn_norm.dev_ptr,
+                    if (need_attn_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    h,
+                    self.cfg.rms_norm_eps,
+                    self.cfg.norm_weight_offset,
+                    weights.gguf.ggmlTypeOf(lw.attn_norm.format),
+                });
+            }
+            attn_norm_prefused = false;
 
-            // 2b. Q, K, V, and Attention Output Gate projections (+ optional runtime FP16 LoRA)
-            try self.launchLinear(lw.attn_q, self.scratch.norm_f32, self.scratch.q, q_dim, h, n_tok);
-            if (ll) |l| try self.applyLoraSlot(l.attn_q, self.scratch.norm_f32, self.scratch.q, h, q_dim, n_tok);
-            try self.launchLinear(lw.attn_k, self.scratch.norm_f32, self.scratch.k, kv_dim, h, n_tok);
-            if (ll) |l| try self.applyLoraSlot(l.attn_k, self.scratch.norm_f32, self.scratch.k, h, kv_dim, n_tok);
-            try self.launchLinear(lw.attn_v, self.scratch.norm_f32, self.scratch.v, kv_dim, h, n_tok);
-            if (ll) |l| try self.applyLoraSlot(l.attn_v, self.scratch.norm_f32, self.scratch.v, h, kv_dim, n_tok);
-            try self.launchLinear(lw.attn_gate, self.scratch.norm_f32, self.scratch.attn_gate, q_dim, h, n_tok);
+            // 2b. Q, K, V, and Attention Output Gate projections (fused Quad for Q4_K W=1..16 + optional LoRA)
+            if (attn_all_q4k and n_tok == 1 and (q_dim & 3) == 0 and (kv_dim & 3) == 0) {
+                try cuda.launch(self.kernels.gemm_q4k_w1_quad, .{
+                    .grid = .{ .x = divCeil(q_dim + kv_dim + kv_dim + q_dim, 4) },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{
+                    lw.attn_q.dev_ptr, lw.attn_k.dev_ptr, lw.attn_v.dev_ptr,      lw.attn_gate.dev_ptr,
+                    self.scratch.x_q8, self.scratch.x_sc, self.scratch.x_sum,     self.scratch.q,
+                    self.scratch.k,    self.scratch.v,    self.scratch.attn_gate, q_dim,
+                    kv_dim,            kv_dim,            q_dim,                  h,
+                });
+            } else if (attn_all_q4k and n_tok <= 16 and (q_dim & 63) == 0 and (kv_dim & 63) == 0) {
+                const use_m8 = n_tok <= 8;
+                try cuda.launch(
+                    if (use_m8) self.kernels.gemm_q4k_imma8_quad else self.kernels.gemm_q4k_imma16_quad,
+                    .{
+                        .grid = .{ .x = divCeil(q_dim + kv_dim + kv_dim + q_dim, 64), .y = 1 },
+                        .block = .{ .x = 256 },
+                        .stream = self.stream,
+                    },
+                    .{
+                        lw.attn_q.dev_ptr, lw.attn_k.dev_ptr, lw.attn_v.dev_ptr,      lw.attn_gate.dev_ptr,
+                        self.scratch.x_q8, self.scratch.x_sc, self.scratch.x_sum,     self.scratch.q,
+                        self.scratch.k,    self.scratch.v,    self.scratch.attn_gate, q_dim,
+                        kv_dim,            kv_dim,            q_dim,                  h,
+                        n_tok,
+                    },
+                );
+            } else if (attn_all_q4k and n_tok > 16 and (q_dim & 63) == 0 and (kv_dim & 63) == 0) {
+                try cuda.launch(
+                    self.kernels.gemm_q4k_imma64_quad,
+                    .{
+                        .grid = .{ .x = divCeil(q_dim + kv_dim + kv_dim + q_dim, 64) * divCeil(n_tok, 128) },
+                        .block = .{ .x = 256 },
+                        .stream = self.stream,
+                    },
+                    .{
+                        lw.attn_q.dev_ptr, lw.attn_k.dev_ptr, lw.attn_v.dev_ptr,      lw.attn_gate.dev_ptr,
+                        self.scratch.x_q8, self.scratch.x_sc, self.scratch.x_sum,     self.scratch.q,
+                        self.scratch.k,    self.scratch.v,    self.scratch.attn_gate, q_dim,
+                        kv_dim,            kv_dim,            q_dim,                  h,
+                        n_tok,
+                    },
+                );
+            } else {
+                try self.launchLinear(lw.attn_q, self.scratch.norm_f32, self.scratch.q, q_dim, h, n_tok);
+                try self.launchLinear(lw.attn_k, self.scratch.norm_f32, self.scratch.k, kv_dim, h, n_tok);
+                try self.launchLinear(lw.attn_v, self.scratch.norm_f32, self.scratch.v, kv_dim, h, n_tok);
+                try self.launchLinear(lw.attn_gate, self.scratch.norm_f32, self.scratch.attn_gate, q_dim, h, n_tok);
+            }
+            if (ll) |l| {
+                try self.applyLoraSlot(l.attn_q, self.scratch.norm_f32, self.scratch.q, h, q_dim, n_tok);
+                try self.applyLoraSlot(l.attn_k, self.scratch.norm_f32, self.scratch.k, h, kv_dim, n_tok);
+                try self.applyLoraSlot(l.attn_v, self.scratch.norm_f32, self.scratch.v, h, kv_dim, n_tok);
+            }
 
             // 2c. Per-head FP32 QK-Norm (+ qk_scale_factor) + RoPE (SWA) / NoPE (Full)
             try cuda.launch(self.kernels.qk_norm_rope, .{
@@ -926,20 +977,39 @@ pub const GlimmerEngine = struct {
                     self.swa_ring_cap,
                 });
 
-                try cuda.launch(self.kernels.swa_attn_f16, .{
-                    .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
-                    .block = .{ .x = 32 },
-                    .stream = self.stream,
-                }, .{
-                    self.scratch.q,
-                    ring_ptr,
-                    self.scratch.attn_out,
-                    self.scratch.pos_ids,
-                    self.cfg.num_heads,
-                    self.cfg.num_kv_heads,
-                    self.cfg.sliding_window,
-                    self.swa_ring_cap,
-                });
+                const use_flash = n_tok >= 32 and self.cfg.num_heads == self.cfg.num_kv_heads * 16;
+                if (use_flash) {
+                    try cuda.launch(self.kernels.swa_flash_attn_f16, .{
+                        .grid = .{ .x = divCeil(n_tok, 4), .y = self.cfg.num_kv_heads },
+                        .block = .{ .x = 128 },
+                        .stream = self.stream,
+                    }, .{
+                        self.scratch.q,
+                        ring_ptr,
+                        self.scratch.attn_out,
+                        self.scratch.pos_ids,
+                        n_tok,
+                        self.cfg.num_heads,
+                        self.cfg.num_kv_heads,
+                        self.cfg.sliding_window,
+                        self.swa_ring_cap,
+                    });
+                } else {
+                    try cuda.launch(self.kernels.swa_attn_f16, .{
+                        .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
+                        .block = .{ .x = 32 },
+                        .stream = self.stream,
+                    }, .{
+                        self.scratch.q,
+                        ring_ptr,
+                        self.scratch.attn_out,
+                        self.scratch.pos_ids,
+                        self.cfg.num_heads,
+                        self.cfg.num_kv_heads,
+                        self.cfg.sliding_window,
+                        self.swa_ring_cap,
+                    });
+                }
             } else {
                 const full_idx = self.cfg.fullLayerIndex(layer_idx).?;
                 const kv_ptr = self.full_kv_ptr + @as(u64, full_idx) * self.full_layer_stride;
@@ -956,34 +1026,51 @@ pub const GlimmerEngine = struct {
                             self.scratch.pos_ids,
                             self.cfg.num_kv_heads,
                         });
-                        try cuda.launch(self.kernels.full_attn_f16_split, .{
-                            .grid = .{ .x = full_splits, .y = self.cfg.num_heads, .z = n_tok },
-                            .block = .{ .x = 32 },
-                            .stream = self.stream,
-                        }, .{
-                            self.scratch.q,
-                            kv_ptr,
-                            self.scratch.part_o,
-                            self.scratch.part_m,
-                            self.scratch.part_l,
-                            self.scratch.pos_ids,
-                            self.cfg.num_heads,
-                            self.cfg.num_kv_heads,
-                            full_splits,
-                        });
-                        try cuda.launch(self.kernels.full_attn_reduce, .{
-                            .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
-                            .block = .{ .x = 32 },
-                            .stream = self.stream,
-                        }, .{
-                            self.scratch.part_o,
-                            self.scratch.part_m,
-                            self.scratch.part_l,
-                            self.scratch.attn_out,
-                            self.cfg.num_heads,
-                            full_splits,
-                            @as(u32, 0),
-                        });
+                        const use_full_flash = n_tok >= 32 and self.cfg.num_heads == self.cfg.num_kv_heads * 16;
+                        if (use_full_flash) {
+                            try cuda.launch(self.kernels.full_flash_attn_f16, .{
+                                .grid = .{ .x = divCeil(n_tok, 4), .y = self.cfg.num_kv_heads },
+                                .block = .{ .x = 128 },
+                                .stream = self.stream,
+                            }, .{
+                                self.scratch.q,
+                                kv_ptr,
+                                self.scratch.attn_out,
+                                self.scratch.pos_ids,
+                                n_tok,
+                                self.cfg.num_heads,
+                                self.cfg.num_kv_heads,
+                            });
+                        } else {
+                            try cuda.launch(self.kernels.full_attn_f16_split, .{
+                                .grid = .{ .x = full_splits, .y = self.cfg.num_heads, .z = n_tok },
+                                .block = .{ .x = 32 },
+                                .stream = self.stream,
+                            }, .{
+                                self.scratch.q,
+                                kv_ptr,
+                                self.scratch.part_o,
+                                self.scratch.part_m,
+                                self.scratch.part_l,
+                                self.scratch.pos_ids,
+                                self.cfg.num_heads,
+                                self.cfg.num_kv_heads,
+                                full_splits,
+                            });
+                            try cuda.launch(self.kernels.full_attn_reduce, .{
+                                .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
+                                .block = .{ .x = 32 },
+                                .stream = self.stream,
+                            }, .{
+                                self.scratch.part_o,
+                                self.scratch.part_m,
+                                self.scratch.part_l,
+                                self.scratch.attn_out,
+                                self.cfg.num_heads,
+                                full_splits,
+                                @as(u32, 0),
+                            });
+                        }
                     },
                     .sealkv_q4_1 => {
                         const sink_ptr = self.full_sink_ptr + @as(u64, full_idx) * self.full_sink_stride;
@@ -1001,36 +1088,55 @@ pub const GlimmerEngine = struct {
                             self.cfg.num_kv_heads,
                             sink_n,
                         });
-                        try cuda.launch(self.kernels.full_attn_seal_q4_split, .{
-                            .grid = .{ .x = full_splits, .y = self.cfg.num_heads, .z = n_tok },
-                            .block = .{ .x = 32 },
-                            .stream = self.stream,
-                        }, .{
-                            self.scratch.q,
-                            kv_ptr,
-                            sink_ptr,
-                            self.scratch.part_o,
-                            self.scratch.part_m,
-                            self.scratch.part_l,
-                            self.scratch.pos_ids,
-                            self.cfg.num_heads,
-                            self.cfg.num_kv_heads,
-                            sink_n,
-                            full_splits,
-                        });
-                        try cuda.launch(self.kernels.full_attn_reduce, .{
-                            .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
-                            .block = .{ .x = 32 },
-                            .stream = self.stream,
-                        }, .{
-                            self.scratch.part_o,
-                            self.scratch.part_m,
-                            self.scratch.part_l,
-                            self.scratch.attn_out,
-                            self.cfg.num_heads,
-                            full_splits,
-                            @as(u32, 1),
-                        });
+                        const use_seal_flash = n_tok >= 32 and self.cfg.num_heads == self.cfg.num_kv_heads * 16;
+                        if (use_seal_flash) {
+                            try cuda.launch(self.kernels.full_flash_attn_seal_q4, .{
+                                .grid = .{ .x = divCeil(n_tok, 4), .y = self.cfg.num_kv_heads },
+                                .block = .{ .x = 128 },
+                                .stream = self.stream,
+                            }, .{
+                                self.scratch.q,
+                                kv_ptr,
+                                sink_ptr,
+                                self.scratch.attn_out,
+                                self.scratch.pos_ids,
+                                n_tok,
+                                self.cfg.num_heads,
+                                self.cfg.num_kv_heads,
+                                sink_n,
+                            });
+                        } else {
+                            try cuda.launch(self.kernels.full_attn_seal_q4_split, .{
+                                .grid = .{ .x = full_splits, .y = self.cfg.num_heads, .z = n_tok },
+                                .block = .{ .x = 32 },
+                                .stream = self.stream,
+                            }, .{
+                                self.scratch.q,
+                                kv_ptr,
+                                sink_ptr,
+                                self.scratch.part_o,
+                                self.scratch.part_m,
+                                self.scratch.part_l,
+                                self.scratch.pos_ids,
+                                self.cfg.num_heads,
+                                self.cfg.num_kv_heads,
+                                sink_n,
+                                full_splits,
+                            });
+                            try cuda.launch(self.kernels.full_attn_reduce, .{
+                                .grid = .{ .x = self.cfg.num_heads, .y = n_tok },
+                                .block = .{ .x = 32 },
+                                .stream = self.stream,
+                            }, .{
+                                self.scratch.part_o,
+                                self.scratch.part_m,
+                                self.scratch.part_l,
+                                self.scratch.attn_out,
+                                self.cfg.num_heads,
+                                full_splits,
+                                @as(u32, 1),
+                            });
+                        }
                     },
                 }
             }
@@ -1049,48 +1155,118 @@ pub const GlimmerEngine = struct {
                 q_dim,
             });
 
-            // 2f. Output projection (+ optional runtime FP16 LoRA) + fused Post-Attention Sandwich RMSNorm + Residual Add
+            // 2f+2g. Output projection + fused Post-Attention Norm + Residual + Pre-FFN Norm -> Q8_1
             try self.launchLinear(lw.attn_output, self.scratch.attn_out, self.scratch.branch, h, q_dim, n_tok);
             if (ll) |l| try self.applyLoraSlot(l.attn_output, self.scratch.attn_out, self.scratch.branch, q_dim, h, n_tok);
-            try cuda.launch(self.kernels.post_norm_res, .{
-                .grid = .{ .x = n_tok },
-                .block = .{ .x = 256 },
-                .stream = self.stream,
-            }, .{
-                self.scratch.hidden,
-                self.scratch.branch,
-                lw.post_attention_norm.dev_ptr,
-                h,
-                self.cfg.post_norm_eps,
-                self.cfg.norm_weight_offset,
-                weights.gguf.ggmlTypeOf(lw.post_attention_norm.format),
-            });
+            const ffn_in_q4k = lw.ffn_gate.format == .q4_k and lw.ffn_up.format == .q4_k;
+            const need_ffn_f32 = !ffn_in_q4k or (ll != null and ll.?.hasFfnIn());
+            if (!need_ffn_f32 and lw.post_attention_norm.format == .f32 and lw.ffn_norm.format == .f32) {
+                try cuda.launch(self.kernels.post_norm_res_pre_norm_q8, .{
+                    .grid = .{ .x = n_tok },
+                    .block = .{ .x = 512 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.hidden,
+                    self.scratch.branch,
+                    lw.post_attention_norm.dev_ptr,
+                    lw.ffn_norm.dev_ptr,
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    h,
+                    self.cfg.post_norm_eps,
+                    self.cfg.rms_norm_eps,
+                    self.cfg.norm_weight_offset,
+                    self.cfg.norm_weight_offset,
+                });
+            } else {
+                try cuda.launch(self.kernels.post_norm_res, .{
+                    .grid = .{ .x = n_tok },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.hidden,
+                    self.scratch.branch,
+                    lw.post_attention_norm.dev_ptr,
+                    h,
+                    self.cfg.post_norm_eps,
+                    self.cfg.norm_weight_offset,
+                    weights.gguf.ggmlTypeOf(lw.post_attention_norm.format),
+                });
+                try cuda.launch(self.kernels.rms_norm_q8, .{
+                    .grid = .{ .x = n_tok },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.hidden,
+                    lw.ffn_norm.dev_ptr,
+                    if (need_ffn_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    h,
+                    self.cfg.rms_norm_eps,
+                    self.cfg.norm_weight_offset,
+                    weights.gguf.ggmlTypeOf(lw.ffn_norm.format),
+                });
+            }
 
-            // 2g. Pre-FFN RMSNorm -> Q8_1
-            const need_ffn_f32 = lw.ffn_gate.format != .q4_k or lw.ffn_up.format != .q4_k or
-                (ll != null and ll.?.hasFfnIn());
-            try cuda.launch(self.kernels.rms_norm_q8, .{
-                .grid = .{ .x = n_tok },
-                .block = .{ .x = 256 },
-                .stream = self.stream,
-            }, .{
-                self.scratch.hidden,
-                lw.ffn_norm.dev_ptr,
-                if (need_ffn_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
-                self.scratch.x_q8,
-                self.scratch.x_sc,
-                self.scratch.x_sum,
-                h,
-                self.cfg.rms_norm_eps,
-                self.cfg.norm_weight_offset,
-                weights.gguf.ggmlTypeOf(lw.ffn_norm.format),
-            });
-
-            // 2h. SwiGLU MLP (`gate`, `up`, fused `silu(gate)*up -> Q8_1`, `down` + optional runtime FP16 LoRA)
-            try self.launchLinear(lw.ffn_gate, self.scratch.norm_f32, self.scratch.ffn_gate, inter, h, n_tok);
-            if (ll) |l| try self.applyLoraSlot(l.ffn_gate, self.scratch.norm_f32, self.scratch.ffn_gate, h, inter, n_tok);
-            try self.launchLinear(lw.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, inter, h, n_tok);
-            if (ll) |l| try self.applyLoraSlot(l.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, h, inter, n_tok);
+            // 2h. SwiGLU MLP (fused Dual `gate+up` for Q4_K W=1..16, fused `silu(gate)*up -> Q8_1`, `down`)
+            if (ffn_in_q4k and n_tok == 1 and (inter & 3) == 0) {
+                try cuda.launch(self.kernels.gemm_q4k_w1_dual, .{
+                    .grid = .{ .x = divCeil(inter + inter, 4) },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{
+                    lw.ffn_gate.dev_ptr, lw.ffn_up.dev_ptr,
+                    self.scratch.x_q8,   self.scratch.x_sc,
+                    self.scratch.x_sum,  self.scratch.ffn_gate,
+                    self.scratch.ffn_up, inter,
+                    inter,               h,
+                });
+            } else if (ffn_in_q4k and n_tok <= 16 and (inter & 63) == 0) {
+                const use_m8 = n_tok <= 8;
+                try cuda.launch(
+                    if (use_m8) self.kernels.gemm_q4k_imma8_dual else self.kernels.gemm_q4k_imma16_dual,
+                    .{
+                        .grid = .{ .x = divCeil(inter + inter, 64), .y = 1 },
+                        .block = .{ .x = 256 },
+                        .stream = self.stream,
+                    },
+                    .{
+                        lw.ffn_gate.dev_ptr, lw.ffn_up.dev_ptr,
+                        self.scratch.x_q8,   self.scratch.x_sc,
+                        self.scratch.x_sum,  self.scratch.ffn_gate,
+                        self.scratch.ffn_up, inter,
+                        inter,               h,
+                        n_tok,
+                    },
+                );
+            } else if (ffn_in_q4k and n_tok > 16 and (inter & 63) == 0) {
+                try cuda.launch(
+                    self.kernels.gemm_q4k_imma64_dual,
+                    .{
+                        .grid = .{ .x = divCeil(inter + inter, 64) * divCeil(n_tok, 128) },
+                        .block = .{ .x = 256 },
+                        .stream = self.stream,
+                    },
+                    .{
+                        lw.ffn_gate.dev_ptr, lw.ffn_up.dev_ptr,
+                        self.scratch.x_q8,   self.scratch.x_sc,
+                        self.scratch.x_sum,  self.scratch.ffn_gate,
+                        self.scratch.ffn_up, inter,
+                        inter,               h,
+                        n_tok,
+                    },
+                );
+            } else {
+                try self.launchLinear(lw.ffn_gate, self.scratch.norm_f32, self.scratch.ffn_gate, inter, h, n_tok);
+                try self.launchLinear(lw.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, inter, h, n_tok);
+            }
+            if (ll) |l| {
+                try self.applyLoraSlot(l.ffn_gate, self.scratch.norm_f32, self.scratch.ffn_gate, h, inter, n_tok);
+                try self.applyLoraSlot(l.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, h, inter, n_tok);
+            }
             try cuda.launch(self.kernels.swiglu_q8, .{
                 .grid = .{ .x = divCeil(inter, 256), .y = n_tok },
                 .block = .{ .x = 256 },
@@ -1106,20 +1282,56 @@ pub const GlimmerEngine = struct {
             try self.launchLinear(lw.ffn_down, self.scratch.ffn_gate, self.scratch.branch, h, inter, n_tok);
             if (ll) |l| try self.applyLoraSlot(l.ffn_down, self.scratch.ffn_gate, self.scratch.branch, inter, h, n_tok);
 
-            // 2i. Fused Post-FFN Sandwich RMSNorm + Residual Add
-            try cuda.launch(self.kernels.post_norm_res, .{
-                .grid = .{ .x = n_tok },
-                .block = .{ .x = 256 },
-                .stream = self.stream,
-            }, .{
-                self.scratch.hidden,
-                self.scratch.branch,
-                lw.post_ffw_norm.dev_ptr,
-                h,
-                self.cfg.post_norm_eps,
-                self.cfg.norm_weight_offset,
-                weights.gguf.ggmlTypeOf(lw.post_ffw_norm.format),
-            });
+            // 2i. Fused Post-FFN Norm + Residual Add (+ next layer's Pre-Attn Norm -> Q8_1 when eligible)
+            const can_fuse_next_attn: bool = blk_fn: {
+                if (layer_idx + 1 >= self.cfg.num_layers) break :blk_fn false;
+                if (lw.post_ffw_norm.format != .f32) break :blk_fn false;
+                const nlw = &self.model_weights.layers[layer_idx + 1];
+                if (nlw.attn_norm.format != .f32) break :blk_fn false;
+                const nll: ?*const loader_mod.LayerLoraSlots = if (lora_active)
+                    &self.lora_arena.?.layers[layer_idx + 1]
+                else
+                    null;
+                const next_q4k = nlw.attn_q.format == .q4_k and nlw.attn_k.format == .q4_k and
+                    nlw.attn_v.format == .q4_k and nlw.attn_gate.format == .q4_k;
+                break :blk_fn next_q4k and (nll == null or !nll.?.hasAttnIn());
+            };
+            if (can_fuse_next_attn) {
+                const nlw = &self.model_weights.layers[layer_idx + 1];
+                try cuda.launch(self.kernels.post_norm_res_pre_norm_q8, .{
+                    .grid = .{ .x = n_tok },
+                    .block = .{ .x = 512 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.hidden,
+                    self.scratch.branch,
+                    lw.post_ffw_norm.dev_ptr,
+                    nlw.attn_norm.dev_ptr,
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    h,
+                    self.cfg.post_norm_eps,
+                    self.cfg.rms_norm_eps,
+                    self.cfg.norm_weight_offset,
+                    self.cfg.norm_weight_offset,
+                });
+                attn_norm_prefused = true;
+            } else {
+                try cuda.launch(self.kernels.post_norm_res, .{
+                    .grid = .{ .x = n_tok },
+                    .block = .{ .x = 256 },
+                    .stream = self.stream,
+                }, .{
+                    self.scratch.hidden,
+                    self.scratch.branch,
+                    lw.post_ffw_norm.dev_ptr,
+                    h,
+                    self.cfg.post_norm_eps,
+                    self.cfg.norm_weight_offset,
+                    weights.gguf.ggmlTypeOf(lw.post_ffw_norm.format),
+                });
+            }
 
             // 2j. Optional DFlash-2 target hidden-state tap capture (`[1, 13, 25, 37, 49]`)
             if (taps_out) |taps_ptr| {
@@ -1147,73 +1359,6 @@ pub const GlimmerEngine = struct {
         }
     }
 
-    fn runLmHeadAndArgmax(
-        self: *GlimmerEngine,
-        total_rows: u32,
-        start_row: u32,
-        n_rows_out: u32,
-    ) cuda.Error!void {
-        _ = total_rows;
-        const h = self.cfg.hidden_size;
-        const v = self.cfg.vocab_size;
-        const hidden_slice = self.scratch.hidden + @as(u64, start_row) * h * @sizeOf(f32);
-        const need_lm_f32 = self.model_weights.output.format != .q4_k;
-
-        // Final RMSNorm (`output_norm.weight` is ALWAYS absolute: offset = 0.0)
-        try cuda.launch(self.kernels.rms_norm_q8, .{
-            .grid = .{ .x = n_rows_out },
-            .block = .{ .x = 256 },
-            .stream = self.stream,
-        }, .{
-            hidden_slice,
-            self.model_weights.output_norm.dev_ptr,
-            if (need_lm_f32) self.scratch.norm_f32 else @as(DevicePtr, 0),
-            self.scratch.x_q8,
-            self.scratch.x_sc,
-            self.scratch.x_sum,
-            h,
-            self.cfg.rms_norm_eps,
-            @as(f32, 0.0),
-            weights.gguf.ggmlTypeOf(self.model_weights.output_norm.format),
-        });
-
-        try self.launchLinear(self.model_weights.output, self.scratch.norm_f32, self.scratch.logits, v, h, n_rows_out);
-
-        const total_logits: u32 = n_rows_out * v;
-        try cuda.launch(self.kernels.logit_softcap, .{
-            .grid = .{ .x = divCeil(total_logits, 256) },
-            .block = .{ .x = 256 },
-            .stream = self.stream,
-        }, .{
-            self.scratch.logits,
-            total_logits,
-            self.cfg.output_multiplier,
-            self.cfg.final_logit_softcapping,
-        });
-
-        try cuda.launch(self.kernels.argmax_s1, .{
-            .grid = .{ .x = argmax_stage1_blocks, .y = n_rows_out },
-            .block = .{ .x = 256 },
-            .stream = self.stream,
-        }, .{
-            self.scratch.logits,
-            self.scratch.argmax_pv,
-            self.scratch.argmax_pi,
-            v,
-        });
-
-        try cuda.launch(self.kernels.argmax_s2, .{
-            .grid = .{ .x = n_rows_out },
-            .block = .{ .x = 256 },
-            .stream = self.stream,
-        }, .{
-            self.scratch.argmax_pv,
-            self.scratch.argmax_pi,
-            self.scratch.argmax_val,
-            self.scratch.argmax_idx,
-        });
-    }
-
     fn applyLoraSlot(
         self: *GlimmerEngine,
         slot: loader_mod.RuntimeLoraSlot,
@@ -1223,32 +1368,7 @@ pub const GlimmerEngine = struct {
         out_dim: u32,
         n_tok: u32,
     ) cuda.Error!void {
-        if (slot.rank == 0) return;
-        const eff_scale = slot.base_scale * self.lora_scale;
-        if (eff_scale == 0.0) return;
-        try cuda.launch(self.kernels.lora_project_a, .{
-            .grid = .{ .x = slot.rank, .y = n_tok },
-            .block = .{ .x = 256 },
-            .stream = self.stream,
-        }, .{
-            slot.a_dev,
-            x_f32,
-            self.scratch.lora_z,
-            slot.rank,
-            in_dim,
-        });
-        try cuda.launch(self.kernels.lora_add_b, .{
-            .grid = .{ .x = divCeil(out_dim, 256), .y = n_tok },
-            .block = .{ .x = 256 },
-            .stream = self.stream,
-        }, .{
-            slot.b_t_dev,
-            self.scratch.lora_z,
-            y_f32,
-            eff_scale,
-            slot.rank,
-            out_dim,
-        });
+        return forward_ops.applyLoraSlot(self, slot, x_f32, y_f32, in_dim, out_dim, n_tok);
     }
 
     fn launchLinear(
@@ -1260,82 +1380,7 @@ pub const GlimmerEngine = struct {
         k_cols: u32,
         n_tok: u32,
     ) cuda.Error!void {
-        if (w.format == .q4_k) {
-            if (n_tok == 1) {
-                try cuda.launch(self.kernels.gemm_q4k_w1, .{
-                    .grid = .{ .x = divCeil(n_rows, 4) },
-                    .block = .{ .x = 128 },
-                    .stream = self.stream,
-                }, .{
-                    w.dev_ptr,
-                    self.scratch.x_q8,
-                    self.scratch.x_sc,
-                    self.scratch.x_sum,
-                    out,
-                    n_rows,
-                    k_cols,
-                });
-            } else if (n_tok <= 16 and n_rows <= 512) {
-                try cuda.launch(self.kernels.gemm_q4k_multi, .{
-                    .grid = .{ .x = divCeil(n_rows, 4), .y = divCeil(n_tok, 8) },
-                    .block = .{ .x = 128 },
-                    .stream = self.stream,
-                }, .{
-                    w.dev_ptr,
-                    self.scratch.x_q8,
-                    self.scratch.x_sc,
-                    self.scratch.x_sum,
-                    out,
-                    n_rows,
-                    k_cols,
-                    n_tok,
-                });
-            } else if (n_tok <= 16) {
-                try cuda.launch(self.kernels.gemm_q4k_imma16, .{
-                    .grid = .{ .x = divCeil(n_rows, 32), .y = divCeil(n_tok, 16) },
-                    .block = .{ .x = 128 },
-                    .stream = self.stream,
-                }, .{
-                    w.dev_ptr,
-                    self.scratch.x_q8,
-                    self.scratch.x_sc,
-                    self.scratch.x_sum,
-                    out,
-                    n_rows,
-                    k_cols,
-                    n_tok,
-                });
-            } else {
-                try cuda.launch(self.kernels.gemm_q4k_imma64, .{
-                    .grid = .{ .x = divCeil(n_rows, 64), .y = divCeil(n_tok, 64) },
-                    .block = .{ .x = 128 },
-                    .stream = self.stream,
-                }, .{
-                    w.dev_ptr,
-                    self.scratch.x_q8,
-                    self.scratch.x_sc,
-                    self.scratch.x_sum,
-                    out,
-                    n_rows,
-                    k_cols,
-                    n_tok,
-                });
-            }
-            return;
-        }
-        try cuda.launch(self.kernels.gemm_generic, .{
-            .grid = .{ .x = divCeil(n_rows, 4), .y = n_tok },
-            .block = .{ .x = 128 },
-            .stream = self.stream,
-        }, .{
-            w.dev_ptr,
-            x_f32,
-            out,
-            n_rows,
-            k_cols,
-            n_tok,
-            weights.gguf.ggmlTypeOf(w.format),
-        });
+        return forward_ops.launchLinear(self, w, x_f32, out, n_rows, k_cols, n_tok);
     }
 };
 

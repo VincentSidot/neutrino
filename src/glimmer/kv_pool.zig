@@ -136,6 +136,7 @@ pub fn ensureKvCap(eng: *GlimmerEngine, needed_tokens: u32) Error!void {
     eng.kv_cap = new_cap;
     eng.full_kv_bytes = new_bytes;
     eng.full_layer_stride = new_stride;
+    eng.graph_cache.clear();
     log.info("Glimmer dynamic Full-KV pool grew: {d} -> {d} ({t}, {d:.1} MiB, kept {d} tok)", .{
         old_cap,
         new_cap,
@@ -154,6 +155,7 @@ pub fn reclaimKvToInitial(eng: *GlimmerEngine) Error!void {
     const new_stride = new_bytes / n_full;
 
     try eng.stream.synchronize();
+    eng.graph_cache.clear();
     const old_cap = eng.kv_cap;
     if (eng.full_kv_ptr != 0) {
         cuda.memory.free(eng.full_kv_ptr) catch |err| log.warn("reclaim full kv free: {t}", .{err});

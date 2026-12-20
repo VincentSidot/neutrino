@@ -174,6 +174,8 @@ const KernelFns = struct {
     gemm_q4: cuda.Function,
     gemm_q4k: cuda.Function,
     gemm_q4k_16: cuda.Function,
+    gemm_q4k_16_dual: cuda.Function,
+    gemm_q4k_16_triple: cuda.Function,
     gemm_q4k_64: cuda.Function,
     swiglu_q8: cuda.Function,
     add_residual: cuda.Function,
@@ -199,6 +201,8 @@ const KernelFns = struct {
             .gemm_q4 = try module.function("dflashGemmQ4"),
             .gemm_q4k = try module.function("dflashGemmQ4K"),
             .gemm_q4k_16 = try module.function("dflashGemmQ4kImma16"),
+            .gemm_q4k_16_dual = try module.function("dflashGemmQ4kImma16Dual"),
+            .gemm_q4k_16_triple = try module.function("dflashGemmQ4kImma16Triple"),
             .gemm_q4k_64 = try module.function("dflashGemmQ4kImma64"),
             .swiglu_q8 = try module.function("dflashSwigluQuantQ8"),
             .add_residual = try module.function("dflashAddResidual"),
@@ -733,9 +737,17 @@ pub const DFlash2Engine = struct {
                 );
             }
 
-            try self.launchGemm(self.weights.main_fmt, lw.q_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.q, q_dim, h_u32, b_size);
-            try self.launchGemm(self.weights.main_fmt, lw.k_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.k, kv_dim, h_u32, b_size);
-            try self.launchGemm(self.weights.main_fmt, lw.v_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.v, kv_dim, h_u32, b_size);
+            if (self.weights.main_fmt == .q4_k and b_size > 1 and b_size <= 16 and (q_dim & 63) == 0 and (kv_dim & 63) == 0) {
+                try cuda.launch(
+                    self.kernels.gemm_q4k_16_triple,
+                    .{ .grid = .{ .x = (q_dim + kv_dim + kv_dim + 63) / 64, .y = 1 }, .block = .{ .x = 256 }, .stream = self.stream },
+                    .{ lw.q_proj, lw.k_proj, lw.v_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.q, self.scratch.k, self.scratch.v, q_dim, kv_dim, kv_dim, h_u32, b_size },
+                );
+            } else {
+                try self.launchGemm(self.weights.main_fmt, lw.q_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.q, q_dim, h_u32, b_size);
+                try self.launchGemm(self.weights.main_fmt, lw.k_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.k, kv_dim, h_u32, b_size);
+                try self.launchGemm(self.weights.main_fmt, lw.v_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.v, kv_dim, h_u32, b_size);
+            }
 
             try cuda.launch(
                 self.kernels.qk_norm_rope,
@@ -792,8 +804,16 @@ pub const DFlash2Engine = struct {
                 );
             }
 
-            try self.launchGemm(self.weights.main_fmt, lw.gate_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.mlp_gate, inter, h_u32, b_size);
-            try self.launchGemm(self.weights.main_fmt, lw.up_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.mlp_up, inter, h_u32, b_size);
+            if (self.weights.main_fmt == .q4_k and b_size > 1 and b_size <= 16 and (inter & 63) == 0) {
+                try cuda.launch(
+                    self.kernels.gemm_q4k_16_dual,
+                    .{ .grid = .{ .x = (inter + inter + 63) / 64, .y = 1 }, .block = .{ .x = 256 }, .stream = self.stream },
+                    .{ lw.gate_proj, lw.up_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.mlp_gate, self.scratch.mlp_up, inter, inter, h_u32, b_size },
+                );
+            } else {
+                try self.launchGemm(self.weights.main_fmt, lw.gate_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.mlp_gate, inter, h_u32, b_size);
+                try self.launchGemm(self.weights.main_fmt, lw.up_proj, self.scratch.act_q8, self.scratch.act_sc, self.scratch.mlp_up, inter, h_u32, b_size);
+            }
             try cuda.launch(
                 self.kernels.swiglu_q8,
                 .{ .grid = .{ .x = b_size }, .block = .{ .x = 256 }, .stream = self.stream },
@@ -904,13 +924,13 @@ pub const DFlash2Engine = struct {
                 } else if (n_tok <= 16) {
                     try cuda.launch(
                         self.kernels.gemm_q4k_16,
-                        .{ .grid = .{ .x = (n_rows + 31) / 32, .y = (n_tok + 15) / 16 }, .block = .{ .x = 128 }, .stream = self.stream },
+                        .{ .grid = .{ .x = (n_rows + 63) / 64, .y = (n_tok + 15) / 16 }, .block = .{ .x = 256 }, .stream = self.stream },
                         .{ w_ptr, x_q8, x_sc, out_ptr, n_rows, k_cols, n_tok },
                     );
                 } else {
                     try cuda.launch(
                         self.kernels.gemm_q4k_64,
-                        .{ .grid = .{ .x = (n_rows + 63) / 64, .y = (n_tok + 63) / 64 }, .block = .{ .x = 128 }, .stream = self.stream },
+                        .{ .grid = .{ .x = ((n_rows + 63) / 64) * ((n_tok + 63) / 64) }, .block = .{ .x = 256 }, .stream = self.stream },
                         .{ w_ptr, x_q8, x_sc, out_ptr, n_rows, k_cols, n_tok },
                     );
                 }

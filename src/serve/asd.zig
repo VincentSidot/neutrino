@@ -444,7 +444,7 @@ pub fn stepSoloMtpAsd(self: anytype, req_idx: usize) types.Error!u32 {
                 try mtp.setRows(self.solo_mtp_pending);
                 try mtp.writeRows("tokens", std.mem.sliceAsBytes(self.solo_mtp_pending_toks[0..self.solo_mtp_pending]));
                 try cuda.memory.copyDtoDAsync(mtp.registerPtr("mtp_h", 0), self.main_gpu.registerPtr("res_hc", 0), self.solo_mtp_pending * hc_row_bytes, mtp.stream);
-                try mtp.runGraph(self.catchup_graphs[self.solo_mtp_pending - 1].?);
+                try mtp.runGraph(try self.ensureCatchupGraph(self.solo_mtp_pending));
             } else {
                 try mtp.wait();
             }
@@ -559,7 +559,7 @@ pub fn stepSoloMtpAsd(self: anytype, req_idx: usize) types.Error!u32 {
             try mtp.setPosition(self.solo_mtp_pos);
             try mtp.setRows(catch_rows);
             try mtp.writeRows("tokens", std.mem.sliceAsBytes(pass_tokens[0..catch_rows]));
-            try mtp.runGraph(self.catchup_graphs[catch_rows - 1].?);
+            try mtp.runGraph(try self.ensureCatchupGraph(catch_rows));
             self.solo_mtp_pos += n_emit;
             self.solo_mtp_pending = 0;
             self.solo_mtp_pending_from_main = false;

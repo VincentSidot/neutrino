@@ -706,14 +706,14 @@ pub fn loadWeightsArenaWithLora(
 
     const file = try std.Io.Dir.cwd().openFile(io, model_path, .{});
     defer file.close(io);
-    const scratch = try gpa.alloc(u8, 4 << 20);
-    defer gpa.free(scratch);
 
     if (Layout == DraftModel.layout and DraftModel.head_q4k) {
         const src_output = comptime blk: {
             @setEvalBranchQuota(100_000);
             break :blk MainModel.profile.find("output.weight").?;
         };
+        const scratch = try gpa.alloc(u8, 4 << 20);
+        defer gpa.free(scratch);
         for (Layout.placements) |placed| {
             if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
                 const got_output = header.findTensor("output.weight") orelse return error.TensorMissing;
@@ -721,14 +721,14 @@ pub fn loadWeightsArenaWithLora(
                 if (!std.mem.eql(u64, got_output.shape, src_output.shape)) return error.TensorShapeMismatch;
                 if (got_output.bytes != src_output.bytes) return error.TensorBytesMismatch;
                 const dest = arena[placed.arena_offset..][0..placed.device_bytes];
-                try weights.arena.requantQ6ToSoaQ4(
+                try weights.arena.requantQ6ToSoaQ4Parallel(
+                    gpa,
                     io,
                     file,
                     header.data_offset + got_output.offset,
                     dest,
                     @intCast(got_output.shape[0]),
                     DraftModel.draft_vocab,
-                    scratch,
                 );
             } else {
                 try weights.arena.readFromHeader(io, file, header, (&placed)[0..1], arena, scratch);
@@ -760,7 +760,7 @@ pub fn loadWeightsArenaWithLora(
             .a_scratch = a_scratch,
             .row_scratch = row_scratch,
         };
-        try weights.arena.readFromHeaderWithLora(io, file, header, Layout.placements, arena, scratch, &lctx);
+        try weights.arena.readFromHeaderWithLoraParallel(gpa, io, file, header, Layout.placements, arena, &lctx);
         try tracker.verifyAllMatched(MainModel.desc.name);
         const dt_ms = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
         log.info("LoRA ({s}): loadtime-merged {d}/{d} tensors in {d:.1} ms (scale={d:.3}, fmt={s}, 0 MiB extra VRAM)", .{
@@ -772,7 +772,7 @@ pub fn loadWeightsArenaWithLora(
             @tagName(adapter.source_format),
         });
     } else {
-        try weights.arena.readFromHeader(io, file, header, Layout.placements, arena, scratch);
+        try weights.arena.readFromHeaderParallel(gpa, io, file, header, Layout.placements, arena);
     }
     return arena;
 }

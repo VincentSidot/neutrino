@@ -27,7 +27,7 @@ pub fn serializeDiskBlock(self: anytype, phys_pages: []const u32) Error![]u8 {
         for (Self.main_layout.kv_full_buffers) |kv| {
             const page_bytes: usize = @intCast(@as(u64, page_cache.page_size) * kv.pos_bytes);
             if (kv.is_host) {
-                const host = self.main_gpu.host_state.?;
+                const host = self.main_gpu.host_state.?.buf;
                 const src_off: usize = @intCast(kv.offset + @as(u64, p) * page_bytes);
                 @memcpy(buf[off .. off + page_bytes], host[src_off .. src_off + page_bytes]);
             } else {
@@ -87,7 +87,7 @@ pub fn deserializeDiskBlock(self: anytype, phys_pages: []const u32, buf: []const
         for (Self.main_layout.kv_full_buffers) |kv| {
             const page_bytes: usize = @intCast(@as(u64, page_cache.page_size) * kv.pos_bytes);
             if (kv.is_host) {
-                const host = self.main_gpu.host_state.?;
+                const host = self.main_gpu.host_state.?.buf;
                 const dst_off: usize = @intCast(kv.offset + @as(u64, p) * page_bytes);
                 @memcpy(host[dst_off .. dst_off + page_bytes], buf[off .. off + page_bytes]);
             } else {

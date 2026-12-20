@@ -275,6 +275,18 @@ pub fn Scheduler(comptime Spec: type) type {
             self.asd_stats.reset();
         }
 
+        /// Returns the cached MTP catch-up CUDA graph for `rows` (`1..max_rows`),
+        /// capturing it lazily on first use (`#155`). Caller must have set
+        /// `mtp_gpu` rows to `rows` first.
+        pub fn ensureCatchupGraph(self: *Self, rows: u32) Error!cuda.GraphExec {
+            const idx = rows - 1;
+            if (self.catchup_graphs[idx]) |exec| return exec;
+            const mtp = &self.mtp_gpu.?;
+            const exec = try mtp.captureRange(.phases, 0, mtp_model.catchup_launches);
+            self.catchup_graphs[idx] = exec;
+            return exec;
+        }
+
         /// Ephemerally encodes `raw_images` on GPU (using the 64 MiB host-RAM LRU cache)
         /// and expands each `<|image_pad|>` marker in `prompt_tokens` into `nx * ny` tokens.
         pub fn encodeAndSpliceImages(

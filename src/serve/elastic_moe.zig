@@ -14,6 +14,7 @@
 const std = @import("std");
 const log = std.log.scoped(.elastic);
 const cuda = @import("cuda");
+const quant = @import("quant");
 const engine = @import("engine");
 const weights = @import("weights");
 const spec_mod = @import("spec.zig");
@@ -201,8 +202,8 @@ pub fn Pool(comptime Spec: type) type {
         io: std.Io,
         main_weights_dev: cuda.DevicePtr,
 
-        /// Full pinned zero-copy host mirror of all routed experts.
-        host_mirror: cuda.memory.HostBuffer,
+        /// Full pinned zero-copy host mirror of all routed experts (`mmap` + `hostRegister`, `#155`).
+        host_mirror: cuda.memory.MappedHostBuffer,
         host_dev: cuda.DevicePtr,
 
         /// Elastic VRAM slabs (`0 .. table.allocated_slabs - 1` are live `cuMemAlloc` buffers).
@@ -260,28 +261,39 @@ pub fn Pool(comptime Spec: type) type {
         ) Error!Self {
             if (comptime !Self.enabled) return error.ElasticVramNotEnabled;
 
-            const host_mirror = try cuda.memory.hostAlloc(mirror_b, .{ .devicemap = true });
-            errdefer release(cuda.memory.freeHost(host_mirror));
-            const host_dev = try cuda.memory.hostDevicePointer(host_mirror);
+            const t_init0 = std.Io.Clock.awake.now(io);
+            var host_mirror = try cuda.memory.MappedHostBuffer.allocPageable(mirror_b);
+            errdefer release(host_mirror.deinit());
 
-            // Load and repack all elastic MoE expert tensors into unified per-(layer, expert) slots.
+            // Validate and unpack all elastic MoE expert tensors directly into per-(layer, expert)
+            // mirror slots across CPU worker threads (zero tmp_tensor double-copy, parallel page fault).
+            const t_unpack0 = std.Io.Clock.awake.now(io);
             {
                 const file = try std.Io.Dir.cwd().openFile(io, model_path, .{});
                 defer file.close(io);
-                const scratch = try gpa.alloc(u8, 4 << 20);
-                defer gpa.free(scratch);
-                const max_tensor_bytes = @max(gate_b, @max(up_b, down_b)) * ne;
-                const tmp_tensor = try gpa.alloc(u8, max_tensor_bytes);
-                defer gpa.free(tmp_tensor);
 
-                const mirror_bytes: [*]u8 = @ptrCast(host_mirror.ptr);
-                for (main_layout.elastic_placements) |placed| {
-                    const parsed = parseElasticName(placed.tensor.name);
-                    var local_placed = placed;
-                    local_placed.arena_offset = 0;
-                    try weights.arena.readFromHeader(io, file, header, (&local_placed)[0..1], tmp_tensor[0..placed.device_bytes], scratch);
-
-                    const exp_bytes: usize = switch (parsed.kind) {
+                const TensorDesc = struct {
+                    file_start: u64,
+                    layer: usize,
+                    mat_off: usize,
+                    exp_file_bytes: usize,
+                    exp_dev_bytes: usize,
+                    row_elems: u64,
+                    file_row: usize,
+                    dev_row: usize,
+                    rows_per_exp: usize,
+                    format: @TypeOf(main_layout.elastic_placements[0].tensor.format),
+                    verbatim: bool,
+                };
+                var descs: [main_layout.elastic_placements.len]TensorDesc = undefined;
+                for (main_layout.elastic_placements, 0..) |placed, pi| {
+                    const want = placed.tensor;
+                    const got = header.findTensor(want.name) orelse return error.TensorMissing;
+                    if (got.format != want.format) return error.TensorFormatMismatch;
+                    if (!std.mem.eql(u64, got.shape, want.shape)) return error.TensorShapeMismatch;
+                    if (got.bytes != want.bytes) return error.TensorBytesMismatch;
+                    const parsed = parseElasticName(want.name);
+                    const exp_dev_bytes: usize = switch (parsed.kind) {
                         .gate => gate_b,
                         .up => up_b,
                         .down => down_b,
@@ -291,14 +303,133 @@ pub fn Pool(comptime Spec: type) type {
                         .up => gate_b,
                         .down => gate_b + up_b,
                     };
-                    for (0..ne) |e| {
-                        const key = parsed.layer * ne + e;
-                        const dst = mirror_bytes[key * slot_b + mat_off ..][0..exp_bytes];
-                        const src = tmp_tensor[e * exp_bytes ..][0..exp_bytes];
-                        @memcpy(dst, src);
-                    }
+                    const row_elems = want.shape[0];
+                    const file_row: usize = @intCast(want.format.bytesFor(row_elems));
+                    const dev_row: usize = @intCast(want.format.deviceBytes(row_elems, 1));
+                    const exp_file_bytes: usize = @intCast(want.bytes / ne);
+                    descs[pi] = .{
+                        .file_start = header.data_offset + got.offset,
+                        .layer = parsed.layer,
+                        .mat_off = mat_off,
+                        .exp_file_bytes = exp_file_bytes,
+                        .exp_dev_bytes = exp_dev_bytes,
+                        .row_elems = row_elems,
+                        .file_row = file_row,
+                        .dev_row = dev_row,
+                        .rows_per_exp = exp_file_bytes / file_row,
+                        .format = want.format,
+                        .verbatim = want.format.deviceLayout() == .verbatim,
+                    };
                 }
+
+                const exp_chunk: usize = 32;
+                const chunks_per_tensor: usize = (ne + exp_chunk - 1) / exp_chunk;
+                const total_tasks: usize = descs.len * chunks_per_tensor;
+                const hw = std.Thread.getCpuCount() catch 4;
+                const n_threads: usize = @max(@as(usize, 1), @min(total_tasks, @min(hw, 16)));
+                const max_exp_file_bytes: usize = blk: {
+                    var m: usize = 0;
+                    for (descs) |d| if (d.exp_file_bytes > m) {
+                        m = d.exp_file_bytes;
+                    };
+                    break :blk m;
+                };
+
+                const Shared = struct {
+                    gpa: Allocator,
+                    io: std.Io,
+                    file: std.Io.File,
+                    descs: []const TensorDesc,
+                    mirror_bytes: [*]u8,
+                    max_exp_file_bytes: usize,
+                    next_task: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+                    err_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+                    err_mu: std.Io.Mutex = .init,
+                    first_err: ?Error = null,
+
+                    fn recordErr(s: *@This(), err: Error) void {
+                        s.err_flag.store(true, .release);
+                        s.err_mu.lockUncancelable(s.io);
+                        if (s.first_err == null) s.first_err = err;
+                        s.err_mu.unlock(s.io);
+                    }
+
+                    fn worker(s: *@This()) void {
+                        const raw_buf = s.gpa.alloc(u8, s.max_exp_file_bytes) catch {
+                            s.recordErr(error.OutOfMemory);
+                            return;
+                        };
+                        defer s.gpa.free(raw_buf);
+
+                        while (!s.err_flag.load(.acquire)) {
+                            const tid = s.next_task.fetchAdd(1, .monotonic);
+                            if (tid >= total_tasks) break;
+                            const pi = tid / chunks_per_tensor;
+                            const ci = tid % chunks_per_tensor;
+                            const d = s.descs[pi];
+                            const e0 = ci * exp_chunk;
+                            const e1 = @min(ne, e0 + exp_chunk);
+                            for (e0..e1) |e| {
+                                const key = d.layer * ne + e;
+                                const dst = s.mirror_bytes[key * slot_b + d.mat_off ..][0..d.exp_dev_bytes];
+                                const file_off = d.file_start + @as(u64, e) * d.exp_file_bytes;
+                                if (d.verbatim) {
+                                    const n = s.file.readPositionalAll(s.io, dst, file_off) catch |err| {
+                                        s.recordErr(err);
+                                        return;
+                                    };
+                                    if (n != dst.len) {
+                                        s.recordErr(error.Truncated);
+                                        return;
+                                    }
+                                } else {
+                                    const raw = raw_buf[0..d.exp_file_bytes];
+                                    const n = s.file.readPositionalAll(s.io, raw, file_off) catch |err| {
+                                        s.recordErr(err);
+                                        return;
+                                    };
+                                    if (n != raw.len) {
+                                        s.recordErr(error.Truncated);
+                                        return;
+                                    }
+                                    for (0..d.rows_per_exp) |r| {
+                                        quant.unpack.rowToDevice(
+                                            d.format,
+                                            raw[r * d.file_row ..][0..d.file_row],
+                                            dst[r * d.dev_row ..][0..d.dev_row],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                var shared: Shared = .{
+                    .gpa = gpa,
+                    .io = io,
+                    .file = file,
+                    .descs = &descs,
+                    .mirror_bytes = @ptrCast(host_mirror.buf.ptr),
+                    .max_exp_file_bytes = max_exp_file_bytes,
+                };
+                var handles: [16]?std.Thread = @splat(null);
+                var spawned: usize = 0;
+                for (1..n_threads) |_| {
+                    handles[spawned] = std.Thread.spawn(.{}, Shared.worker, .{&shared}) catch null;
+                    if (handles[spawned] != null) spawned += 1;
+                }
+                shared.worker();
+                for (handles[0..spawned]) |maybe_h| {
+                    if (maybe_h) |h| h.join();
+                }
+                if (shared.first_err) |err| return err;
             }
+            const t_unpack_ms = @as(f64, @floatFromInt(t_unpack0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+
+            const t_reg0 = std.Io.Clock.awake.now(io);
+            const host_dev = try host_mirror.registerDeviceMap();
+            const t_alloc_ms = @as(f64, @floatFromInt(t_reg0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
 
             var swap_queue = try CoreCache.QuarantineSwapQueue.init();
             errdefer swap_queue.deinit();
@@ -339,9 +470,20 @@ pub fn Pool(comptime Spec: type) type {
             }
 
             // Allocate initial VRAM slabs and hydrate synchronously so the first token is fast.
+            const t_hyd0 = std.Io.Clock.awake.now(io);
             const target_slabs = CoreCache.slabsForMib(initial_moe_mib);
             try self.growSlabsSync(target_slabs);
             try self.flushDirtyPtrs(null);
+            const t_hyd_ms = @as(f64, @floatFromInt(t_hyd0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+            const t_tot_ms = @as(f64, @floatFromInt(t_init0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+            log.info("elastic_moe init: alloc={d:.1}ms unpack={d:.1}ms hydrate={d:.1}ms ({d}/{d} slabs) total={d:.1}ms", .{
+                t_alloc_ms,
+                t_unpack_ms,
+                t_hyd_ms,
+                target_slabs,
+                max_sl,
+                t_tot_ms,
+            });
             return self;
         }
 
@@ -363,7 +505,7 @@ pub fn Pool(comptime Spec: type) type {
             self.table.deinit(self.gpa);
             self.gpa.destroy(self.spac);
             self.gpa.destroy(self.host_ptrs);
-            release(cuda.memory.freeHost(self.host_mirror));
+            release(self.host_mirror.deinit());
             self.* = undefined;
         }
 
@@ -493,7 +635,7 @@ pub fn Pool(comptime Spec: type) type {
             }
 
             // 2. Start copies for slots that completed their 1-step quarantine (guaranteed race-free!).
-            try self.swap_queue.launchQuarantined(&self.slabs, @ptrCast(self.host_mirror.ptr));
+            try self.swap_queue.launchQuarantined(&self.slabs, @ptrCast(self.host_mirror.buf.ptr));
 
             // 3. Update cache tracker from the real routed expert IDs of this step.
             if (self.spac.cfg.enabled) self.spac.advanceStep();
@@ -654,7 +796,7 @@ pub fn Pool(comptime Spec: type) type {
             var newly_created = false;
             if (enable and self.cpu_pool == null) {
                 const workers = if (n_workers == 0) cpu_moe.default_workers else n_workers;
-                self.cpu_pool = try CpuPool.init(self.gpa, self.io, @ptrCast(self.host_mirror.ptr), workers);
+                self.cpu_pool = try CpuPool.init(self.gpa, self.io, @ptrCast(self.host_mirror.buf.ptr), workers);
                 newly_created = true;
             }
             const cp = self.cpu_pool orelse {
@@ -890,7 +1032,7 @@ pub fn Pool(comptime Spec: type) type {
             const scales_host = try self.gpa.alloc(f32, tot_exp);
             defer self.gpa.free(scales_host);
 
-            const mirror_bytes: [*]const u8 = @ptrCast(self.host_mirror.ptr);
+            const mirror_bytes: [*]const u8 = @ptrCast(self.host_mirror.buf.ptr);
             for (0..nl) |l| {
                 const layer_slice = scales_host[l * ne ..][0..ne];
                 for (0..ne) |e| {
@@ -922,7 +1064,7 @@ pub fn Pool(comptime Spec: type) type {
             if (self.table.popFreeSlot()) |free_sid| {
                 const dec = CoreCache.decodeSlot(free_sid);
                 const dst = self.slabs[dec.slab] + @as(u64, dec.sub) * slot_b;
-                const src_ptr: [*]const u8 = @as([*]const u8, @ptrCast(self.host_mirror.ptr)) + @as(usize, expert_key) * slot_b;
+                const src_ptr: [*]const u8 = @as([*]const u8, @ptrCast(self.host_mirror.buf.ptr)) + @as(usize, expert_key) * slot_b;
                 const ok = self.swap_queue.enqueueImmediate(expert_key, free_sid, dst, src_ptr[0..slot_b]) catch |err| {
                     log.warn("elastic_moe enqueueImmediate failed: {t}", .{err});
                     self.table.pushFreeSlot(self.gpa, free_sid) catch |aerr| log.warn("elastic_moe free_slots restore failed: {t}", .{aerr});
@@ -975,7 +1117,7 @@ pub fn Pool(comptime Spec: type) type {
             }
 
             // Fill newly allocated slabs evenly across all layers (cold experts -> VRAM).
-            const mirror_bytes: [*]const u8 = @ptrCast(self.host_mirror.ptr);
+            const mirror_bytes: [*]const u8 = @ptrCast(self.host_mirror.buf.ptr);
             var next_slab: usize = start_slab;
             var next_sub: usize = 0;
 

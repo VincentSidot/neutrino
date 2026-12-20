@@ -50,6 +50,7 @@ pub fn init(
 
     if (comptime !Self.multi_client) return error.PagedModeRequired;
 
+    const t_all0 = std.Io.Clock.awake.now(io);
     var diag: weights.gguf.Diagnostic = .{};
     var header = try weights.gguf.parseFile(gpa, io, .cwd(), config.model_path, &diag);
     defer header.deinit();
@@ -68,7 +69,9 @@ pub fn init(
     else
         @as(void, {});
     errdefer if (comptime spec.has_ple) ple.deinit(gpa, io);
+    const t_hdr_ms = @as(f64, @floatFromInt(t_all0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
 
+    const t_main0 = std.Io.Clock.awake.now(io);
     const owns_ctx = config.external_context == null;
     var context: cuda.Context = if (config.external_context) |ext| blk: {
         try ext.setCurrent();
@@ -96,7 +99,9 @@ pub fn init(
         });
     };
     errdefer main_gpu.deinit();
+    const t_main_ms = @as(f64, @floatFromInt(t_main0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
 
+    const t_pf0 = std.Io.Clock.awake.now(io);
     var prefill_gpu: ?engine.Engine(prefill_layout) = null;
     errdefer if (prefill_gpu) |*p| p.deinit();
     if (prefill_images) |imgs| {
@@ -116,6 +121,9 @@ pub fn init(
             );
         }
     }
+    const t_pf_ms = @as(f64, @floatFromInt(t_pf0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+
+    const t_mtp0 = std.Io.Clock.awake.now(io);
 
     var use_mtp = config.enable_mtp and mtp_images != null and max_rows > 1;
     if (use_mtp) {
@@ -147,16 +155,13 @@ pub fn init(
             });
         };
         prev_h_dev = try cuda.memory.alloc(hc_row_bytes);
-        for (1..max_rows + 1) |r| {
-            try mtp_gpu.?.setRows(@intCast(r));
-            catchup_graphs[r - 1] = try mtp_gpu.?.captureRange(.phases, 0, mtp_model.catchup_launches);
-        }
-        for (1..max_rows + 1) |r| {
-            try mtp_gpu.?.setRows(@intCast(r));
-            try mtp_gpu.?.reset();
-            try mtp_gpu.?.run(.phases_graph);
-        }
+        // Defer r=2..max_rows and catchup_graphs to lazy first-use capture (#155);
+        // keep only r=1 warm so the first draft token has zero capture jitter.
+        try mtp_gpu.?.setRows(1);
+        try mtp_gpu.?.reset();
+        try mtp_gpu.?.run(.phases_graph);
     }
+    const t_mtp_ms = @as(f64, @floatFromInt(t_mtp0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
 
     var pool = try page_cache.PagePool.init(gpa, main_layout.max_pages);
     errdefer pool.deinit(gpa);
@@ -204,6 +209,7 @@ pub fn init(
     var ngram_index = try common.NgramIndex.init(gpa);
     errdefer ngram_index.deinit(gpa);
 
+    const t_el0 = std.Io.Clock.awake.now(io);
     var elastic_pool: if (spec.is_moe) ?ElasticPool else void = if (comptime spec.is_moe) null else @as(void, {});
     errdefer if (comptime spec.is_moe) {
         if (elastic_pool) |*ep| ep.deinit();
@@ -239,8 +245,11 @@ pub fn init(
         moe_log_buf = try gpa.alloc(u32, ElasticPool.n_layers * max_rows * ElasticPool.top_k);
         @memset(moe_log_buf, 0);
     }
+    const t_el_ms = @as(f64, @floatFromInt(t_el0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
 
-    // Pre-capture multi-client decode graphs for `B = 1..max_rows` on zeroed state.
+    const t_gr0 = std.Io.Clock.awake.now(io);
+    // Pre-capture only r=1 decode graph at startup; r=2..max_rows and prefill
+    // `ops_graph` rungs capture lazily on first use (`Engine.graphFor`, `#155`).
     // Zeroed page table maps logical page 0 -> physical page 0 cleanly.
     try main_gpu.reset();
     const zero_rows: [max_rows]u32 = @splat(0);
@@ -248,10 +257,8 @@ pub fn init(
     try main_gpu.writeRowPositionsAsync(&zero_rows);
     try main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&zero_rows));
     try main_gpu.writeRowsAsync("row_prev_slot", std.mem.sliceAsBytes(&zero_rows));
-    for (1..max_rows + 1) |r| {
-        try main_gpu.setRows(@intCast(r));
-        try main_gpu.run(.phases_graph);
-    }
+    try main_gpu.setRows(1);
+    try main_gpu.run(.phases_graph);
     try main_gpu.reset();
     if (comptime spec.is_moe) {
         if (config.hybrid_cpu_moe) {
@@ -260,19 +267,9 @@ pub fn init(
             }
         }
     }
+    const t_gr_ms = @as(f64, @floatFromInt(t_gr0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
 
-    if (prefill_gpu) |*p| {
-        const slot0 = [_]u32{0};
-        try p.setStepFlagsAsync(runtime.abi.Step.flag_slot_direct);
-        try p.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot0));
-        inline for (Self.prefill_graph_sizes) |sz| {
-            try p.setRows(sz);
-            try p.setPosition(0);
-            try p.run(.ops_graph);
-        }
-        try main_gpu.reset();
-    }
-
+    const t_vis0 = std.Io.Clock.awake.now(io);
     const mem_info = try cuda.memInfo();
     const clamped_chunk: u32 = if (config.prefill_chunk == 0)
         prefill_rows
@@ -295,6 +292,18 @@ pub fn init(
         }
     }
     errdefer if (vision_enc) |*ve| ve.deinit(gpa);
+    const t_vis_ms = @as(f64, @floatFromInt(t_vis0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+    const t_all_ms = @as(f64, @floatFromInt(t_all0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
+    log.info("scheduler init: hdr={d:.1}ms main={d:.1}ms prefill={d:.1}ms mtp={d:.1}ms elastic={d:.1}ms graphs={d:.1}ms vision={d:.1}ms total={d:.1}ms", .{
+        t_hdr_ms,
+        t_main_ms,
+        t_pf_ms,
+        t_mtp_ms,
+        t_el_ms,
+        t_gr_ms,
+        t_vis_ms,
+        t_all_ms,
+    });
 
     const model_path_owned = try gpa.dupe(u8, config.model_path);
     errdefer gpa.free(model_path_owned);

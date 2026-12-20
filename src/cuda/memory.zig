@@ -100,6 +100,116 @@ pub fn hostUnregister(ptr: *anyopaque) Error!void {
     try check(driver.cuMemHostUnregister(ptr));
 }
 
+/// Fast page-locked, device-mapped host buffer backed by anonymous `mmap` +
+/// `cuMemHostRegister(DEVICEMAP)` (`#155`).
+///
+/// Faulting multi-gigabyte anonymous mappings across CPU worker threads (e.g.
+/// while unpacking weights or zero-touching) and registering afterwards cuts
+/// `16.25 GiB` pinned allocation on RTX 3090 from `~5.17 s` (`cuMemHostAlloc`)
+/// down to `~0.31 s`, and `unmap` teardown from `~1.34 s` down to `~0.32 s`.
+pub const MappedHostBuffer = struct {
+    buf: HostBuffer,
+    backing: enum { mmap_registered, mmap_unregistered, cuda_alloc },
+
+    /// Allocates `bytes` of pageable anonymous memory (`0 ms`, zero upfront page
+    /// faults) ready to be populated in parallel across CPU threads before calling
+    /// `registerDeviceMap()`. Falls back to `hostAlloc` if `mmap` fails.
+    pub fn allocPageable(bytes: usize) Error!MappedHostBuffer {
+        if (bytes == 0) return error.InvalidValue;
+        const mapped = std.posix.mmap(
+            null,
+            bytes,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        ) catch {
+            const fb = try hostAlloc(bytes, .{ .devicemap = true });
+            return .{ .buf = fb, .backing = .cuda_alloc };
+        };
+        return .{ .buf = mapped, .backing = .mmap_unregistered };
+    }
+
+    /// Faults every 4 KiB page of an unregistered anonymous mapping in parallel
+    /// across `max_threads` CPU threads (Linux `MAP_ANONYMOUS` guarantees zero
+    /// fill; writing 0 to each page commits backing frames before `hostRegister`).
+    pub fn touchZeroParallel(self: *MappedHostBuffer, max_threads: usize) void {
+        if (self.backing != .mmap_unregistered or self.buf.len == 0) return;
+        const page = std.heap.page_size_min;
+        const n_pages = (self.buf.len + page - 1) / page;
+        const hw = std.Thread.getCpuCount() catch 4;
+        const n_threads = @max(@as(usize, 1), @min(max_threads, @min(hw, n_pages)));
+        if (n_threads <= 1 or self.buf.len < (16 << 20)) {
+            touchRange(self.buf, 0, self.buf.len);
+            return;
+        }
+        const touch_worker = struct {
+            fn run(slice: []u8, start: usize, end: usize) void {
+                touchRange(slice, start, end);
+            }
+        };
+        var handles: [16]?std.Thread = @splat(null);
+        const eff_threads = @min(n_threads, handles.len);
+        const chunk = std.mem.alignForward(usize, (self.buf.len + eff_threads - 1) / eff_threads, page);
+        var spawned: usize = 0;
+        for (1..eff_threads) |t| {
+            const start = t * chunk;
+            if (start >= self.buf.len) break;
+            const end = @min(self.buf.len, start + chunk);
+            handles[spawned] = std.Thread.spawn(.{}, touch_worker.run, .{ self.buf, start, end }) catch null;
+            if (handles[spawned] != null) {
+                spawned += 1;
+            } else {
+                touchRange(self.buf, start, end);
+            }
+        }
+        touchRange(self.buf, 0, @min(self.buf.len, chunk));
+        for (handles[0..spawned]) |maybe_h| {
+            if (maybe_h) |h| h.join();
+        }
+    }
+
+    fn touchRange(slice: []u8, start: usize, end: usize) void {
+        const page = std.heap.page_size_min;
+        var off = start;
+        while (off < end) : (off += page) {
+            const p: *volatile u8 = &slice[off];
+            p.* = 0;
+        }
+    }
+
+    /// Pins and maps the host buffer into the GPU virtual address space
+    /// (`CU_MEMHOSTREGISTER_DEVICEMAP`) and returns its `DevicePtr`.
+    pub fn registerDeviceMap(self: *MappedHostBuffer) Error!DevicePtr {
+        if (self.backing == .mmap_unregistered) {
+            try hostRegister(self.buf.ptr, self.buf.len, .{ .devicemap = true });
+            self.backing = .mmap_registered;
+        }
+        return try hostDevicePointer(self.buf);
+    }
+
+    /// Unregisters and releases the underlying host buffer.
+    pub fn deinit(self: *MappedHostBuffer) Error!void {
+        switch (self.backing) {
+            .mmap_registered => {
+                const unreg_res = hostUnregister(self.buf.ptr);
+                std.posix.munmap(self.buf);
+                self.* = undefined;
+                try unreg_res;
+            },
+            .mmap_unregistered => {
+                std.posix.munmap(self.buf);
+                self.* = undefined;
+            },
+            .cuda_alloc => {
+                const b = self.buf;
+                self.* = undefined;
+                try freeHost(b);
+            },
+        }
+    }
+};
+
 /// `cuMemcpyHtoD`: synchronous with respect to the host for pageable `src`.
 pub fn copyHtoD(dst: DevicePtr, src: []const u8) Error!void {
     if (src.len == 0) return;

@@ -24,6 +24,15 @@ pub const ReadFromHeaderError = ReadError || error{
 /// Errors of `readFromHeaderWithLora`.
 pub const ReadFromHeaderWithLoraError = ReadFromHeaderError || lora.Error;
 
+/// Errors of `readFromHeaderParallel`.
+pub const ReadParallelError = ReadFromHeaderError || std.mem.Allocator.Error;
+
+/// Errors of `readFromHeaderWithLoraParallel`.
+pub const ReadLoraParallelError = ReadFromHeaderWithLoraError || std.mem.Allocator.Error;
+
+/// Errors of `requantQ6ToSoaQ4Parallel`.
+pub const RequantParallelError = ReadError || std.mem.Allocator.Error;
+
 /// Optional load-time LoRA merge context passed to `readFromHeaderWithLora` (`#153`).
 pub const LoraLoadContext = struct {
     tracker: *lora.MatchTracker,
@@ -229,4 +238,350 @@ pub fn requantQ6ToSoaQ4(io: std.Io, file: std.Io.File, start: u64, dest: []u8, r
         }
         row += count;
     }
+}
+
+/// Multi-threaded variant of `readFromHeader` (`#155`): validates all placements
+/// upfront, splits large tensors into balanced row chunks, and reads/repacks in
+/// parallel using thread-safe positional `pread`.
+pub fn readFromHeaderParallel(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    header: *const gguf.Header,
+    placements: []const model.resolve.Placed,
+    arena: []u8,
+) ReadParallelError!void {
+    readFromHeaderWithLoraParallel(gpa, io, file, header, placements, arena, null) catch |err| switch (err) {
+        error.OutOfMemory,
+        error.TensorMissing,
+        error.TensorFormatMismatch,
+        error.TensorShapeMismatch,
+        error.TensorBytesMismatch,
+        error.Truncated,
+        => |e| return e,
+        else => |e| {
+            if (@TypeOf(e) == ReadParallelError) return e;
+            return error.Truncated;
+        },
+    };
+}
+
+/// Multi-threaded variant of `readFromHeaderWithLora` (`#155`): resolves all
+/// LoRA matches upfront on the calling thread (`MatchTracker` remains single-threaded),
+/// then runs GGUF reads, load-time LoRA merges, and device-layout repacking in
+/// parallel across `min(cpu_count, 12)` worker threads.
+pub fn readFromHeaderWithLoraParallel(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    header: *const gguf.Header,
+    placements: []const model.resolve.Placed,
+    arena: []u8,
+    lora_ctx: ?*LoraLoadContext,
+) ReadLoraParallelError!void {
+    const RowTask = struct {
+        placed_idx: usize,
+        file_start: u64,
+        row_start: u64,
+        row_count: u64,
+        pair: ?*const lora.LoraPair,
+        in_transpose: ?lora.InputBlockTranspose,
+    };
+
+    var tasks: std.ArrayList(RowTask) = .empty;
+    defer tasks.deinit(gpa);
+    try tasks.ensureTotalCapacity(gpa, placements.len * 2);
+
+    var total_bytes: u64 = 0;
+    for (placements, 0..) |placed, pi| {
+        const want = placed.tensor;
+        const got = header.findTensor(want.name) orelse return error.TensorMissing;
+        if (got.format != want.format) return error.TensorFormatMismatch;
+        if (!std.mem.eql(u64, got.shape, want.shape)) return error.TensorShapeMismatch;
+        if (got.bytes != want.bytes) return error.TensorBytesMismatch;
+        total_bytes += got.bytes;
+
+        const pair = if (lora_ctx) |ctx| ctx.tracker.take(want.name) else null;
+        const in_transpose = if (pair != null and lora_ctx != null)
+            lora.gdnInputTransposeFromGguf(header, lora_ctx.?.tracker.adapter.source_format, want.name, @intCast(want.shape[0]))
+        else
+            null;
+        if (pair != null and lora_ctx != null) {
+            if (lora_ctx.?.mode.resolve(want.format) != .loadtime) return error.UnsupportedMergeFormat;
+            if (want.format.deviceLayout() == .verbatim) {
+                switch (want.format) {
+                    .f32, .f16, .bf16 => {},
+                    .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => return error.UnsupportedMergeFormat,
+                }
+                if (in_transpose != null) return error.UnsupportedMergeFormat;
+            } else if (want.format != .q8_0) {
+                return error.UnsupportedMergeFormat;
+            }
+        }
+
+        const file_start = header.data_offset + got.offset;
+        const row_elems = want.shape[0];
+        const file_row = want.format.bytesFor(row_elems);
+        const rows = want.bytes / file_row;
+        const target_chunk_bytes: u64 = if (pair != null) (2 << 20) else (8 << 20);
+        const max_rows_per_task: u64 = if (pair != null)
+            @max(@as(u64, 1), @min(@as(u64, 512), target_chunk_bytes / @max(file_row, 1)))
+        else
+            @max(@as(u64, 1), target_chunk_bytes / @max(file_row, 1));
+
+        var r: u64 = 0;
+        while (r < rows) {
+            const cnt = @min(max_rows_per_task, rows - r);
+            try tasks.append(gpa, .{
+                .placed_idx = pi,
+                .file_start = file_start,
+                .row_start = r,
+                .row_count = cnt,
+                .pair = pair,
+                .in_transpose = in_transpose,
+            });
+            r += cnt;
+        }
+    }
+    if (tasks.items.len == 0) return;
+
+    const hw = std.Thread.getCpuCount() catch 4;
+    const n_threads: usize = if (total_bytes < (16 << 20) or tasks.items.len <= 1)
+        1
+    else
+        @min(tasks.items.len, @min(hw, 12));
+
+    const Shared = struct {
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        file: std.Io.File,
+        placements: []const model.resolve.Placed,
+        arena: []u8,
+        tasks: []const RowTask,
+        lora_scale: f32,
+        a_scratch_len: usize,
+        row_scratch_len: usize,
+        next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        err_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        err_mu: std.Io.Mutex = .init,
+        first_err: ?ReadLoraParallelError = null,
+
+        fn recordErr(s: *@This(), err: ReadLoraParallelError) void {
+            s.err_flag.store(true, .release);
+            s.err_mu.lockUncancelable(s.io);
+            if (s.first_err == null) s.first_err = err;
+            s.err_mu.unlock(s.io);
+        }
+
+        fn worker(s: *@This()) void {
+            const scratch = s.gpa.alloc(u8, 2 << 20) catch {
+                s.recordErr(error.OutOfMemory);
+                return;
+            };
+            defer s.gpa.free(scratch);
+            const a_buf: []f32 = if (s.a_scratch_len > 0) (s.gpa.alloc(f32, s.a_scratch_len) catch {
+                s.recordErr(error.OutOfMemory);
+                return;
+            }) else &.{};
+            defer if (a_buf.len > 0) s.gpa.free(a_buf);
+            const r_buf: []f32 = if (s.row_scratch_len > 0) (s.gpa.alloc(f32, s.row_scratch_len) catch {
+                s.recordErr(error.OutOfMemory);
+                return;
+            }) else &.{};
+            defer if (r_buf.len > 0) s.gpa.free(r_buf);
+
+            while (!s.err_flag.load(.acquire)) {
+                const ti = s.next_idx.fetchAdd(1, .monotonic);
+                if (ti >= s.tasks.len) break;
+                const t = s.tasks[ti];
+                const placed = s.placements[t.placed_idx];
+                runTask(s.io, s.file, placed, s.arena, t.file_start, t.row_start, t.row_count, t.pair, t.in_transpose, s.lora_scale, scratch, a_buf, r_buf) catch |err| {
+                    s.recordErr(err);
+                    return;
+                };
+            }
+        }
+
+        fn runTask(
+            t_io: std.Io,
+            t_file: std.Io.File,
+            placed: model.resolve.Placed,
+            t_arena: []u8,
+            file_start: u64,
+            row_start: u64,
+            row_count: u64,
+            pair_opt: ?*const lora.LoraPair,
+            in_transpose: ?lora.InputBlockTranspose,
+            lora_scale: f32,
+            scratch: []u8,
+            a_buf: []f32,
+            r_buf: []f32,
+        ) ReadFromHeaderWithLoraError!void {
+            const tensor = placed.tensor;
+            const dest = t_arena[placed.arena_offset..][0..placed.device_bytes];
+            const row_elems = tensor.shape[0];
+            const file_row = tensor.format.bytesFor(row_elems);
+
+            if (tensor.format.deviceLayout() == .verbatim) {
+                const byte_off = row_start * file_row;
+                const byte_len = row_count * file_row;
+                const dst_slice = dest[byte_off..][0..byte_len];
+                if (try t_file.readPositionalAll(t_io, dst_slice, file_start + byte_off) != byte_len) return error.Truncated;
+                if (pair_opt) |pair| {
+                    const mdt: lora.MatrixDType = switch (tensor.format) {
+                        .f32 => .f32,
+                        .f16 => .f16,
+                        .bf16 => .bf16,
+                        .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => return error.UnsupportedMergeFormat,
+                    };
+                    try lora.mergeFloatRows(
+                        pair,
+                        lora_scale,
+                        mdt,
+                        dst_slice,
+                        @intCast(row_start),
+                        @intCast(row_count),
+                        @intCast(row_elems),
+                        a_buf,
+                        r_buf,
+                    );
+                }
+                return;
+            }
+
+            const device_row = tensor.format.deviceBytes(row_elems, 1);
+            const per_read = @max(@as(u64, 1), scratch.len / file_row);
+            var done: u64 = 0;
+            while (done < row_count) {
+                const count = @min(per_read, row_count - done);
+                const cur_row = row_start + done;
+                const chunk = scratch[0 .. count * file_row];
+                if (try t_file.readPositionalAll(t_io, chunk, file_start + cur_row * file_row) != chunk.len) return error.Truncated;
+                if (pair_opt) |pair| {
+                    try lora.mergeGgufQ80Rows(
+                        pair,
+                        lora_scale,
+                        in_transpose,
+                        chunk,
+                        @intCast(cur_row),
+                        @intCast(count),
+                        @intCast(row_elems),
+                        a_buf,
+                        r_buf,
+                    );
+                }
+                for (0..count) |idx| {
+                    quant.unpack.rowToDevice(tensor.format, chunk[idx * file_row ..][0..file_row], dest[(cur_row + idx) * device_row ..][0..device_row]);
+                }
+                done += count;
+            }
+        }
+    };
+
+    var shared: Shared = .{
+        .gpa = gpa,
+        .io = io,
+        .file = file,
+        .placements = placements,
+        .arena = arena,
+        .tasks = tasks.items,
+        .lora_scale = if (lora_ctx) |c| c.scale else 0.0,
+        .a_scratch_len = if (lora_ctx) |c| c.a_scratch.len else 0,
+        .row_scratch_len = if (lora_ctx) |c| c.row_scratch.len else 0,
+    };
+
+    var handles: [12]?std.Thread = @splat(null);
+    var spawned: usize = 0;
+    for (1..n_threads) |_| {
+        handles[spawned] = std.Thread.spawn(.{}, Shared.worker, .{&shared}) catch null;
+        if (handles[spawned] != null) spawned += 1;
+    }
+    shared.worker();
+    for (handles[0..spawned]) |maybe_h| {
+        if (maybe_h) |h| h.join();
+    }
+    if (shared.first_err) |err| return err;
+}
+
+/// Multi-threaded variant of `requantQ6ToSoaQ4` (`#155`): splits `rows` across
+/// up to 12 CPU threads using thread-safe positional `pread`.
+pub fn requantQ6ToSoaQ4Parallel(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    start: u64,
+    dest: []u8,
+    row_elems: usize,
+    rows: u64,
+) RequantParallelError!void {
+    const hw = std.Thread.getCpuCount() catch 4;
+    const chunk_rows: u64 = 1024;
+    const n_chunks: usize = @intCast((rows + chunk_rows - 1) / chunk_rows);
+    const n_threads: usize = if (rows < 2048 or n_chunks <= 1) 1 else @min(n_chunks, @min(hw, 12));
+
+    const Shared = struct {
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        file: std.Io.File,
+        start: u64,
+        dest: []u8,
+        row_elems: usize,
+        rows: u64,
+        next_chunk: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        n_chunks: usize,
+        err_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        err_mu: std.Io.Mutex = .init,
+        first_err: ?RequantParallelError = null,
+
+        fn recordErr(s: *@This(), err: RequantParallelError) void {
+            s.err_flag.store(true, .release);
+            s.err_mu.lockUncancelable(s.io);
+            if (s.first_err == null) s.first_err = err;
+            s.err_mu.unlock(s.io);
+        }
+
+        fn worker(s: *@This()) void {
+            const file_row: usize = @intCast(quant.Format.q6_k.bytesFor(s.row_elems));
+            const device_row: usize = @intCast(quant.Format.q4_k.deviceBytes(s.row_elems, 1));
+            const scratch = s.gpa.alloc(u8, @max(@as(usize, 1 << 20), file_row * 64)) catch {
+                s.recordErr(error.OutOfMemory);
+                return;
+            };
+            defer s.gpa.free(scratch);
+            while (!s.err_flag.load(.acquire)) {
+                const ci = s.next_chunk.fetchAdd(1, .monotonic);
+                if (ci >= s.n_chunks) break;
+                const row0: u64 = @as(u64, ci) * chunk_rows;
+                const cnt: u64 = @min(chunk_rows, s.rows - row0);
+                const dst_slice = s.dest[row0 * device_row ..][0 .. cnt * device_row];
+                requantQ6ToSoaQ4(s.io, s.file, s.start + row0 * file_row, dst_slice, s.row_elems, cnt, scratch) catch |err| {
+                    s.recordErr(err);
+                    return;
+                };
+            }
+        }
+    };
+
+    var shared: Shared = .{
+        .gpa = gpa,
+        .io = io,
+        .file = file,
+        .start = start,
+        .dest = dest,
+        .row_elems = row_elems,
+        .rows = rows,
+        .n_chunks = n_chunks,
+    };
+
+    var handles: [12]?std.Thread = @splat(null);
+    var spawned: usize = 0;
+    for (1..n_threads) |_| {
+        handles[spawned] = std.Thread.spawn(.{}, Shared.worker, .{&shared}) catch null;
+        if (handles[spawned] != null) spawned += 1;
+    }
+    shared.worker();
+    for (handles[0..spawned]) |maybe_h| {
+        if (maybe_h) |h| h.join();
+    }
+    if (shared.first_err) |err| return err;
 }

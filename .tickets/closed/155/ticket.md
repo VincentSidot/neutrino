@@ -1,7 +1,7 @@
 ---
 id: 155
 title: Fast Qwen4 hot-swap startup (24-28s -> <=6s): parallel elastic MoE unpack, lazy/non-monolithic host mirror & deferred graph capture
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: qwen4-fast-load
@@ -38,6 +38,8 @@ Bring **Qwen4-35B-A3B** daemon hot-swap load time (`POST /v1/models/load`) down 
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-20 note: Qwen4 hot-swap 26.19s -> 5.63s stock (4.65x) and ~28.2s -> 5.93s Heretic LoRA (4.75x): MappedHostBuffer mmap+cuMemHostRegister(DEVICEMAP) (alloc 3.90s -> 0.52s), 16-thread direct-to-mirror elastic unpack (15.34s -> 2.42s), parallel weights.arena/LoRA/requantQ6ToSoaQ4 (main 3.24s -> 0.99-1.17s, LoRA 2.45s -> 347ms, mtp 0.82s -> 0.24-0.29s), and deferred .thread_local CUDA graph capture (graphs 1.66s -> 21ms). Verified 0 PTX diff, full tools/check.py --model qwen4 fingerprints, and live 194.0 tok/s MTP at 20,309 MiB <= 22 GiB.
+- 2026-12-20 OPEN -> CLOSED
 
 ## Attachments
 

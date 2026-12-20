@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-19.
+2026-12-20.
 
 ## Where the project is
 
@@ -155,9 +155,13 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    `idle_unload_s` LLM release. Verified live on RTX 3090: boots unloaded with all 8
    multimodal auxiliaries ready in **`1.61 s`** (`+263 MiB` shared CUDA ctx, `0 MiB`
    LLM VRAM; CPU Guard `24 ms` & GPU RAG Embeddings live while unloaded), loads
-   `NemoChonk-Nano-95B-A7B` in **`1.77 s`** (`21,360 MiB`), hot auto-swaps
-   `NemoChonk -> Qwen4-35B-A3B` + responds in **`29.44 s`** (`20,760 MiB <= 22 GiB`),
-   and unloads in **`2.74 s`** back to baseline with **`0 MiB` LLM VRAM / host RAM leak**.
+   `NemoChonk-Nano-95B-A7B` in **`1.77 s`** (`21,360 MiB`), hot-loads
+   `Qwen4-35B-A3B` in **`5.63 s`** stock / **`5.93 s`** Heretic LoRA (`4.65–4.75×`
+   faster vs `26.19–28.2 s` via `MappedHostBuffer` `mmap` + `cuMemHostRegister(DEVICEMAP)`,
+   16-thread direct-to-mirror `IQ4_XS`/`Q4_K` unpack, parallel `weights.arena` +
+   `requantQ6ToSoaQ4`, and deferred `.thread_local` CUDA graph capture `#155`;
+   `19,744–20,309 MiB <= 22 GiB`, `0` PTX diff, `194.0 tok/s` live MTP),
+   and unloads in **`< 1.5 s`** back to baseline with **`0 MiB` LLM VRAM / host RAM leak**.
 
 6. **Muse-Glimmer-1.5-30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, `src/glimmer/`, `#152`) & Generic DFlash-2 (`src/dflash/`, `#150`, `#151`)**:
    4th LLM architecture — 29.6B dense QAT INT4 `Q4_K` Transformer (`52` layers =
@@ -198,8 +202,8 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      Automatic GGUF-metadata-driven GDN `ssm_out` input-column transpose
      `(16, 2, 128) -> (2, 16, 128)` yields **100 % bit-identical** weights and
      live GPU greedy outputs between PEFT (`v2/trial-38`) and GGUF LoRA
-     (`80/80` matched, `~2.4 s` merge, `scale=0.0` bit-identical to baseline,
-     `21,250 MiB <= 22 GiB`).
+     (`80/80` matched, `347 ms` parallel merge vs `2.45 s` prior `#155`,
+     `scale=0.0` bit-identical to baseline, `21,250 MiB <= 22 GiB`).
    - **NemoChonk-Nano-95B-A7B (`.loadtime` `BF16 -> Q8_0` merge, `0 MiB` extra VRAM, `0 %` overhead)**:
      Online merge inside `PipelinedUploader.uploadQ8` (`53/53` matched, `3.31 s`
      total startup, `21,358 MiB <= 22 GiB`, verified Heretic `r=12` A/B shift).

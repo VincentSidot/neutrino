@@ -99,7 +99,7 @@ pub fn Engine(comptime Model: type) type {
         /// `abi.Step` followed by `abi.Ctx`, in one small buffer.
         control: cuda.DevicePtr,
         /// Optional zero-copy pinned host-RAM backing store for `.kv_full` when `kv_host` is true.
-        host_state: ?cuda.memory.HostBuffer = null,
+        host_state: ?cuda.memory.MappedHostBuffer = null,
         /// Device-mapped address of `host_state` (`0` when unused).
         host_state_dev: cuda.DevicePtr = 0,
         /// Optional device page table `u32[max_slots][max_pages]` (`0` when `max_slots == 1`).
@@ -320,9 +320,12 @@ pub fn Engine(comptime Model: type) type {
                 self.weights = try cuda.memory.alloc(Model.weights_bytes);
                 self.state = try cuda.memory.alloc(Model.state_bytes);
                 if (comptime Model.host_state_bytes > 0) {
-                    const hbuf = try cuda.memory.hostAlloc(Model.host_state_bytes, .{ .devicemap = true });
+                    var hbuf = try cuda.memory.MappedHostBuffer.allocPageable(Model.host_state_bytes);
+                    errdefer release(hbuf.deinit());
+                    hbuf.touchZeroParallel(8);
+                    const dev_ptr = try hbuf.registerDeviceMap();
                     self.host_state = hbuf;
-                    self.host_state_dev = try cuda.memory.hostDevicePointer(hbuf);
+                    self.host_state_dev = dev_ptr;
                 }
                 if (comptime Model.page_table_bytes > 0) {
                     self.page_table = try cuda.memory.alloc(Model.page_table_bytes);
@@ -379,7 +382,7 @@ pub fn Engine(comptime Model: type) type {
             if (self.owns_state and self.state != 0) release(cuda.memory.free(self.state));
             self.state = 0;
             if (self.owns_host_state) {
-                if (self.host_state) |hbuf| release(cuda.memory.freeHost(hbuf));
+                if (self.host_state) |*hbuf| release(hbuf.deinit());
             }
             self.host_state = null;
             self.host_state_dev = 0;
@@ -592,7 +595,7 @@ pub fn Engine(comptime Model: type) type {
         /// Captures `count` consecutive launches of `level` starting at `first`
         /// for `self.rows` into a standalone CUDA graph (caller owns it).
         pub fn captureRange(self: *Self, comptime level: runtime.Level, first: usize, count: usize) Error!cuda.GraphExec {
-            try self.stream.beginCapture(.global);
+            try self.stream.beginCapture(.thread_local);
             self.enqueuePart(level, first, count) catch |err| {
                 // Leave capture mode; the launch error is the one to report.
                 const partial = self.stream.endCapture() catch return err;

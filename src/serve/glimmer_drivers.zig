@@ -256,6 +256,7 @@ pub fn buildGlimmerMessages(
             .tool_calls = tcs,
             .tool_call_id = rm.tool_call_id,
             .name = rm.name,
+            .parts = if (i < ext.len and ext[i].content_parts.len > 0) ext[i].content_parts else null,
         };
     }
     return out;

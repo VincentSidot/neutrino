@@ -796,6 +796,82 @@ export fn dflashGemmQ4K(
     }
 }
 
+var q4k16_sa: [16 * 65]u32 addrspace(.shared) = undefined;
+var q4k16_sb: [32 * 65]u32 addrspace(.shared) = undefined;
+var q4k16_xs: [8 * 16]f32 addrspace(.shared) = undefined;
+var q4k16_xm: [8 * 16]f32 addrspace(.shared) = undefined;
+var q4k16_ws: [8 * 32]f32 addrspace(.shared) = undefined;
+var q4k16_wm: [8 * 32]f32 addrspace(.shared) = undefined;
+
+/// Superblock-coalesced GGUF `Q4_K` `IMMA.16832` GEMM (`BM = 16, BN = 32, BK = 256`, `#154`).
+/// Accelerates DFlash-2 `B = 8..16` block drafting on `sm_86` Tensor Cores.
+/// Grid: `(ceil(n_rows / 32), ceil(n_tok / 16), 1)`, Block: `(128, 1, 1)`.
+export fn dflashGemmQ4kImma16(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    ops.imma_gemm.gemmQ4kImma16(
+        false,
+        &q4k16_sa,
+        &q4k16_sb,
+        &q4k16_xs,
+        &q4k16_xm,
+        &q4k16_ws,
+        &q4k16_wm,
+        w_base,
+        x_q8,
+        x_sc,
+        null,
+        out,
+        n_rows,
+        k_cols,
+        n_tok,
+    );
+}
+
+var q4k64_sa: [64 * 20]u32 addrspace(.shared) = undefined;
+var q4k64_sb: [64 * 20]u32 addrspace(.shared) = undefined;
+var q4k64_xs: [128]f32 addrspace(.shared) = undefined;
+var q4k64_xm: [128]f32 addrspace(.shared) = undefined;
+var q4k64_ws: [8 * 64]f32 addrspace(.shared) = undefined;
+var q4k64_wm: [8 * 64]f32 addrspace(.shared) = undefined;
+
+/// Native GGUF `Q4_K` `IMMA.16832` INT8 Tensor Core GEMM (`BM = 64, BN = 64, BK = 64`, `#154`).
+/// Accelerates DFlash-2 context KV prefill chunks (`n_tok > 16`).
+/// Grid: `(ceil(n_rows / 64), ceil(n_tok / 64), 1)`, Block: `(128, 1, 1)`.
+export fn dflashGemmQ4kImma64(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    ops.imma_gemm.gemmQ4kImma(
+        .{ .bm = 64, .bn = 64, .stride_u32 = 20, .has_x_sum = false },
+        &q4k64_sa,
+        &q4k64_sb,
+        &q4k64_xs,
+        &q4k64_xm,
+        &q4k64_ws,
+        &q4k64_wm,
+        w_base,
+        x_q8,
+        x_sc,
+        null,
+        out,
+        n_rows,
+        k_cols,
+        n_tok,
+    );
+}
+
 // ============================================================================
 // 7. Fused SwiGLU + Q8_0 Quantization & In-Place Residual Add
 // ============================================================================
@@ -820,4 +896,132 @@ export fn dflashAddResidual(
     n_elems: u32,
 ) callconv(.kernel) void {
     ops.elem.addResidualBatch(dst, src, n_elems);
+}
+
+// ============================================================================
+// 8. Qwen4 mHC Stream-Mean Tap Reduction & Generic 2-Stage GPU Top-16 (`#151`/`#154`)
+// ============================================================================
+
+/// Collapses Qwen4's 4-stream Hyper-Connection residual `res_hc` (`[n_tok, 4, hidden_size]`)
+/// via exact mean `0.25 * (s0 + s1 + s2 + s3)` into contiguous DFlash-2 tap slot `tap_idx`
+/// inside `taps_out` (`[n_tok, num_taps, hidden_size]`, `#151`).
+/// Grid: `(ceil(hidden_size / 256), n_tok, 1)`, Block: `(256, 1, 1)`.
+export fn dflashReduceHcMeanTap(
+    res_hc: [*]const f32,
+    taps_out: [*]f32,
+    hidden_size: u32,
+    tap_idx: u32,
+    num_taps: u32,
+) callconv(.kernel) void {
+    @setFloatMode(.optimized);
+    const col: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const tok: u32 = @workGroupId(1);
+    if (col >= hidden_size) return;
+
+    const h: usize = hidden_size;
+    const base = res_hc + @as(usize, tok) * (4 * h) + col;
+    const mean_v: f32 = ((base[0] + base[h]) + (base[2 * h] + base[3 * h])) * 0.25;
+    taps_out[(@as(usize, tok) * num_taps + tap_idx) * h + col] = mean_v;
+}
+
+var topk16_smem_v: [8]f32 addrspace(.shared) = undefined;
+var topk16_smem_i: [8]u32 addrspace(.shared) = undefined;
+var topk16_win_i: u32 addrspace(.shared) = undefined;
+
+/// Stage 1 of two-stage GPU Top-16 over vocabulary (`64` CTAs × `16` = `1024` candidates/row).
+/// Single `u32` per-thread bitmask supports `vocab_size <= 524,288` with **0 SASS spills**.
+/// Grid: `(64, n_tok, 1)`, Block: `(256, 1, 1)`.
+export fn dflashTopK16Stage1(
+    logits: [*]const f32,
+    part_val: [*]f32,
+    part_idx: [*]u32,
+    vocab_size: u32,
+) callconv(.kernel) void {
+    const gid: u32 = @workGroupId(0);
+    const tok: u32 = @workGroupId(1);
+    const tid: u32 = @workItemId(0);
+
+    const chunk: u32 = (vocab_size + 63) / 64;
+    const start: u32 = gid * chunk;
+    const end: u32 = @as(u32, @min(start + chunk, vocab_size));
+    const row = logits + @as(usize, tok) * vocab_size;
+    const dst_v = part_val + (@as(usize, tok) * 64 + gid) * 16;
+    const dst_i = part_idx + (@as(usize, tok) * 64 + gid) * 16;
+
+    var taken_mask: u32 = 0;
+    var k: u32 = 0;
+    while (k < 16) : (k += 1) {
+        var best: ops.reduce_argmax.Top1 = .{ .val = -1.0e30, .idx = 0xFFFF_FFFF };
+        var pos: u32 = start + tid;
+        var bit: u32 = 1;
+        while (pos < end) : ({
+            pos += 256;
+            bit <<= 1;
+        }) {
+            if ((taken_mask & bit) == 0) {
+                best = ops.reduce_argmax.mergeTop1(best, .{ .val = row[pos], .idx = pos });
+            }
+        }
+        const win = ops.reduce_argmax.blockReduceTop1(8, best, &topk16_smem_v, &topk16_smem_i, tid);
+        if (tid == 0) {
+            dst_v[k] = win.val;
+            dst_i[k] = win.idx;
+            topk16_win_i = win.idx;
+        }
+        barSync();
+        const w_idx = topk16_win_i;
+        if (w_idx >= start and w_idx < end) {
+            const rel: u32 = w_idx - start;
+            if ((rel & 255) == tid) {
+                const shift: u5 = @intCast(rel >> 8);
+                taken_mask |= (@as(u32, 1) << shift);
+            }
+        }
+    }
+}
+
+/// Stage 2 of two-stage GPU Top-16: merges `1024` Stage-1 candidates into exact global descending top-16.
+/// Grid: `(n_tok, 1, 1)`, Block: `(256, 1, 1)`.
+export fn dflashTopK16Stage2(
+    part_val: [*]const f32,
+    part_idx: [*]const u32,
+    out_ids: [*]u32,
+    out_vals: [*]f32,
+) callconv(.kernel) void {
+    const tok: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const pv = part_val + @as(usize, tok) * 1024;
+    const pi = part_idx + @as(usize, tok) * 1024;
+    const oi = out_ids + @as(usize, tok) * 16;
+    const ov = out_vals + @as(usize, tok) * 16;
+
+    var local_v: [4]f32 = undefined;
+    var local_i: [4]u32 = undefined;
+    inline for (0..4) |j| {
+        const off: u32 = @as(u32, @intCast(j)) * 256 + tid;
+        local_v[j] = pv[off];
+        local_i[j] = pi[off];
+    }
+
+    var k: u32 = 0;
+    while (k < 16) : (k += 1) {
+        var best: ops.reduce_argmax.Top1 = .{ .val = -1.0e30, .idx = 0xFFFF_FFFF };
+        inline for (0..4) |j| {
+            best = ops.reduce_argmax.mergeTop1(best, .{ .val = local_v[j], .idx = local_i[j] });
+        }
+        const win = ops.reduce_argmax.blockReduceTop1(8, best, &topk16_smem_v, &topk16_smem_i, tid);
+        if (tid == 0) {
+            ov[k] = win.val;
+            oi[k] = win.idx;
+            topk16_win_i = win.idx;
+        }
+        barSync();
+        const w_idx = topk16_win_i;
+        inline for (0..4) |j| {
+            if (local_i[j] == w_idx) {
+                local_v[j] = -1.0e30;
+                local_i[j] = 0xFFFF_FFFF;
+            }
+        }
+    }
 }

@@ -71,6 +71,16 @@ pub const KvSnapshot = struct {
     }
 };
 
+/// Optional visual/external embedding override for `<|patch|>` tokens during prefill (`#154`).
+pub const ExtEmbeds = struct {
+    /// Placeholder token ID replaced with the next row from `embeds` (`200_092` = `<|patch|>`).
+    image_token_id: u32,
+    /// Flattened `[n_img_tokens * hidden_size]` FP32 normalized visual embeddings.
+    embeds: []const f32,
+    /// Running token cursor incremented for each matched `image_token_id` across prefill chunks.
+    cursor: *usize,
+};
+
 /// Result of a single-token `forwardDecode` call (`W = 1`).
 pub const DecodeResult = struct {
     next_token: u32,
@@ -105,6 +115,8 @@ const Kernels = struct {
     quant_q8: cuda.Function,
     gemm_q4k_w1: cuda.Function,
     gemm_q4k_multi: cuda.Function,
+    gemm_q4k_imma16: cuda.Function,
+    gemm_q4k_imma64: cuda.Function,
     gemm_generic: cuda.Function,
     qk_norm_rope: cuda.Function,
     swa_kv_write_f16: cuda.Function,
@@ -120,6 +132,8 @@ const Kernels = struct {
     copy_tap: cuda.Function,
     argmax_s1: cuda.Function,
     argmax_s2: cuda.Function,
+    topk16_s1: cuda.Function,
+    topk16_s2: cuda.Function,
     lora_project_a: cuda.Function,
     lora_add_b: cuda.Function,
 
@@ -132,6 +146,8 @@ const Kernels = struct {
             .quant_q8 = try mod.function("glimmerQuantQ81"),
             .gemm_q4k_w1 = try mod.function("glimmerGemmQ4kW1"),
             .gemm_q4k_multi = try mod.function("glimmerGemmQ4kMulti"),
+            .gemm_q4k_imma16 = try mod.function("glimmerGemmQ4kImma16"),
+            .gemm_q4k_imma64 = try mod.function("glimmerGemmQ4kImma64"),
             .gemm_generic = try mod.function("glimmerGemmGeneric"),
             .qk_norm_rope = try mod.function("glimmerQkNormRope128"),
             .swa_kv_write_f16 = try mod.function("glimmerSwaKvWriteF16"),
@@ -147,6 +163,8 @@ const Kernels = struct {
             .copy_tap = try mod.function("glimmerCopyTap"),
             .argmax_s1 = try mod.function("glimmerArgmaxStage1"),
             .argmax_s2 = try mod.function("glimmerArgmaxStage2"),
+            .topk16_s1 = try mod.function("glimmerTopK16Stage1"),
+            .topk16_s2 = try mod.function("glimmerTopK16Stage2"),
             .lora_project_a = try mod.function("glimmerLoraProjectA"),
             .lora_add_b = try mod.function("glimmerLoraAddB"),
         };
@@ -195,6 +213,8 @@ pub const GlimmerEngine = struct {
     host_max_logits: []f32,
     /// Pre-allocated host embedding staging buffer (`[max_batch_rows * hidden_size]`) when `host_token_embd = true`.
     host_embed_buf: []f32,
+    /// Post-layer indices captured as DFlash-2 context taps (`[1, 13, 25, 37, 49]` default).
+    dflash_tap_layers: [cfg_mod.num_dflash_taps]u32 = cfg_mod.dflash_tap_layers,
 
     /// Loads Muse-Glimmer-1.5-30B weights, compiles/loads NVPTX kernels, and allocates
     /// SWA-2048 ring KV + initial dynamic Full NoPE KV + scratch buffers under `engine_cfg.vram_ceiling_bytes`.
@@ -599,13 +619,12 @@ pub const GlimmerEngine = struct {
         };
     }
 
-    /// Looks up the raw un-normalized token embedding (`apply_norm = 0`, matching DFlash-2's
-    /// raw `token_embd.weight` input contract without `embed_norm`) into host slice `dst`.
+    /// Looks up a token embedding into host slice `dst`, optionally applying `embed_norm`.
     /// When `host_token_embd = true`, runs directly on CPU in `< 5 us` with zero GPU launch!
-    pub fn lookupRawEmbed(self: *GlimmerEngine, token_id: u32, dst: []f32) Error!void {
+    pub fn lookupEmbed(self: *GlimmerEngine, token_id: u32, apply_norm: bool, dst: []f32) Error!void {
         if (dst.len < self.cfg.hidden_size) return error.BufferTooSmall;
         if (self.model_weights.isHostTokenEmbd()) {
-            self.model_weights.dequantHostTokenEmbed(token_id, false, self.cfg.rms_norm_eps, dst);
+            self.model_weights.dequantHostTokenEmbed(token_id, apply_norm, self.cfg.rms_norm_eps, dst);
             return;
         }
         const ids = [_]u32{token_id};
@@ -615,6 +634,7 @@ pub const GlimmerEngine = struct {
             .block = .{ .x = 256 },
             .stream = self.stream,
         };
+        const norm_u32: u32 = if (apply_norm) 1 else 0;
         if (self.model_weights.token_embd.format == .q4_k) {
             try cuda.launch(self.kernels.embed_q4k, emb_cfg, .{
                 self.model_weights.token_embd.dev_ptr,
@@ -622,7 +642,7 @@ pub const GlimmerEngine = struct {
                 self.scratch.hidden,
                 self.cfg.hidden_size,
                 self.cfg.rms_norm_eps,
-                @as(u32, 0),
+                norm_u32,
             });
         } else {
             try cuda.launch(self.kernels.embed_generic, emb_cfg, .{
@@ -631,7 +651,7 @@ pub const GlimmerEngine = struct {
                 self.scratch.hidden,
                 self.cfg.hidden_size,
                 self.cfg.rms_norm_eps,
-                @as(u32, 0),
+                norm_u32,
                 weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
             });
         }
@@ -640,6 +660,11 @@ pub const GlimmerEngine = struct {
             std.mem.sliceAsBytes(dst[0..self.cfg.hidden_size]),
             self.scratch.hidden,
         );
+    }
+
+    /// Looks up the raw un-normalized token embedding (`apply_norm = false`).
+    pub fn lookupRawEmbed(self: *GlimmerEngine, token_id: u32, dst: []f32) Error!void {
+        return self.lookupEmbed(token_id, false, dst);
     }
 
     /// Projects `n_rows` already-normalized FP32 hidden states (`[n_rows, hidden_size]` on GPU)
@@ -695,6 +720,78 @@ pub const GlimmerEngine = struct {
         );
     }
 
+    /// Projects `n_rows <= 16` normalized FP32 hidden states through `output.weight` and
+    /// extracts exact descending top-16 `(out_ids, out_vals)` entirely on GPU (`#154`),
+    /// copying only `n_rows * 128 B` DtoH instead of `n_rows * 808 KiB`.
+    pub fn projectLmHeadTopK16(
+        self: *GlimmerEngine,
+        hidden_dev: DevicePtr,
+        n_rows: u32,
+        apply_softcap: bool,
+        out_ids: []u32,
+        out_vals: []f32,
+    ) Error!void {
+        if (n_rows == 0) return error.EmptyInput;
+        if (n_rows > 16 or n_rows > self.max_batch_rows) return error.BatchTooLarge;
+        const need: usize = @as(usize, n_rows) * 16;
+        if (out_ids.len < need or out_vals.len < need) return error.BufferTooSmall;
+        const v: u32 = self.cfg.vocab_size;
+        const h: u32 = self.cfg.hidden_size;
+
+        if (self.model_weights.output.format == .q4_k) {
+            const n_blocks: u32 = (n_rows * h) >> 5;
+            try cuda.launch(self.kernels.quant_q8, .{
+                .grid = .{ .x = divCeil(n_blocks, 8) },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                hidden_dev,
+                self.scratch.x_q8,
+                self.scratch.x_sc,
+                self.scratch.x_sum,
+                n_blocks,
+            });
+        }
+        try self.launchLinear(self.model_weights.output, hidden_dev, self.scratch.logits, v, h, n_rows);
+
+        if (apply_softcap) {
+            const total_u32: u32 = n_rows * v;
+            try cuda.launch(self.kernels.logit_softcap, .{
+                .grid = .{ .x = divCeil(total_u32, 256) },
+                .block = .{ .x = 256 },
+                .stream = self.stream,
+            }, .{
+                self.scratch.logits,
+                total_u32,
+                self.cfg.output_multiplier,
+                self.cfg.final_logit_softcapping,
+            });
+        }
+        try cuda.launch(self.kernels.topk16_s1, .{
+            .grid = .{ .x = 64, .y = n_rows },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            self.scratch.logits,
+            self.scratch.topk_pv,
+            self.scratch.topk_pi,
+            v,
+        });
+        try cuda.launch(self.kernels.topk16_s2, .{
+            .grid = .{ .x = n_rows },
+            .block = .{ .x = 256 },
+            .stream = self.stream,
+        }, .{
+            self.scratch.topk_pv,
+            self.scratch.topk_pi,
+            self.scratch.topk_out_i,
+            self.scratch.topk_out_v,
+        });
+        try self.stream.synchronize();
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_ids[0..need]), self.scratch.topk_out_i);
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_vals[0..need]), self.scratch.topk_out_v);
+    }
+
     /// Processes a single prefill chunk (`1 <= tokens.len <= max_batch_rows`) starting at `start_pos`.
     /// When `taps_out` is non-null, captures `[tokens.len, 5 * hidden_size]` FP32 DFlash-2 taps.
     /// When `compute_last_logits` is true, projects the final token of the chunk through the LM head
@@ -706,13 +803,26 @@ pub const GlimmerEngine = struct {
         compute_last_logits: bool,
         taps_out: ?DevicePtr,
     ) Error!?DecodeResult {
+        return self.prefillChunkWithEmbeds(tokens, start_pos, compute_last_logits, taps_out, null);
+    }
+
+    /// Variant of `prefillChunk` that splices normalized visual embeddings from `ext_embeds`
+    /// wherever `tokens[i] == ext_embeds.image_token_id` (`#154`).
+    pub fn prefillChunkWithEmbeds(
+        self: *GlimmerEngine,
+        tokens: []const u32,
+        start_pos: u32,
+        compute_last_logits: bool,
+        taps_out: ?DevicePtr,
+        ext_embeds: ?ExtEmbeds,
+    ) Error!?DecodeResult {
         if (tokens.len == 0) return error.EmptyInput;
         if (tokens.len > self.max_batch_rows) return error.BatchTooLarge;
         const take: u32 = @intCast(tokens.len);
         if (start_pos + take > self.max_ctx) return error.ContextFull;
         try self.ensureKvCap(start_pos + take);
 
-        try self.runTransformerLayers(tokens, start_pos, taps_out);
+        try self.runTransformerLayers(tokens, start_pos, taps_out, ext_embeds);
         if (compute_last_logits) {
             try self.runLmHeadAndArgmax(take, take - 1, 1);
             try self.stream.synchronize();
@@ -786,7 +896,7 @@ pub const GlimmerEngine = struct {
         if (start_pos + n_tok > self.max_ctx) return error.ContextFull;
         try self.ensureKvCap(start_pos + n_tok);
 
-        try self.runTransformerLayers(token_ids, start_pos, taps_out);
+        try self.runTransformerLayers(token_ids, start_pos, taps_out, null);
         try self.runLmHeadAndArgmax(n_tok, 0, n_tok);
 
         try self.stream.synchronize();
@@ -870,21 +980,31 @@ pub const GlimmerEngine = struct {
         token_ids: []const u32,
         start_pos: u32,
         taps_out: ?DevicePtr,
+        ext_embeds: ?ExtEmbeds,
     ) cuda.Error!void {
         const n_tok: u32 = @intCast(token_ids.len);
         for (0..n_tok) |i| self.host_pos[i] = start_pos + @as(u32, @intCast(i));
 
         try cuda.memory.copyHtoDAsync(self.scratch.pos_ids, std.mem.sliceAsBytes(self.host_pos[0..n_tok]), self.stream);
 
-        // 1. Token embedding lookup + weightless FP32 embed_norm (host-mmap `-721 MiB` or GPU kernel)
+        // 1. Token embedding lookup + weightless FP32 embed_norm (host-mmap `-721 MiB` or GPU kernel),
+        //    splicing pre-normalized external visual embeddings for `<|patch|>` placeholders (`#154`).
+        const h_us: usize = self.cfg.hidden_size;
         if (self.model_weights.isHostTokenEmbd()) {
-            const h_us: usize = self.cfg.hidden_size;
             for (token_ids, 0..) |tid, i| {
+                const dst_row = self.host_embed_buf[i * h_us ..][0..h_us];
+                if (ext_embeds) |ext| {
+                    if (tid == ext.image_token_id and (ext.cursor.* + 1) * h_us <= ext.embeds.len) {
+                        @memcpy(dst_row, ext.embeds[ext.cursor.* * h_us ..][0..h_us]);
+                        ext.cursor.* += 1;
+                        continue;
+                    }
+                }
                 self.model_weights.dequantHostTokenEmbed(
                     tid,
                     self.cfg.normalize_tok_embeddings,
                     self.cfg.rms_norm_eps,
-                    self.host_embed_buf[i * h_us ..][0..h_us],
+                    dst_row,
                 );
             }
             try cuda.memory.copyHtoDAsync(
@@ -919,6 +1039,19 @@ pub const GlimmerEngine = struct {
                     apply_emb_norm,
                     weights.gguf.ggmlTypeOf(self.model_weights.token_embd.format),
                 });
+            }
+            if (ext_embeds) |ext| {
+                for (token_ids, 0..) |tid, i| {
+                    if (tid == ext.image_token_id and (ext.cursor.* + 1) * h_us <= ext.embeds.len) {
+                        const dst_ptr = self.scratch.hidden + @as(u64, i) * h_us * @sizeOf(f32);
+                        try cuda.memory.copyHtoDAsync(
+                            dst_ptr,
+                            std.mem.sliceAsBytes(ext.embeds[ext.cursor.* * h_us ..][0..h_us]),
+                            self.stream,
+                        );
+                        ext.cursor.* += 1;
+                    }
+                }
             }
         }
 
@@ -1118,7 +1251,7 @@ pub const GlimmerEngine = struct {
 
             // 2e. Per-head sigmoid attention output gate + fused Q8_1 quant for `o_proj`
             try cuda.launch(self.kernels.attn_output_gate_q8, .{
-                .grid = .{ .x = n_tok },
+                .grid = .{ .x = divCeil(q_dim, 256), .y = n_tok },
                 .block = .{ .x = 256 },
                 .stream = self.stream,
             }, .{
@@ -1173,7 +1306,7 @@ pub const GlimmerEngine = struct {
             try self.launchLinear(lw.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, inter, h, n_tok);
             if (ll) |l| try self.applyLoraSlot(l.ffn_up, self.scratch.norm_f32, self.scratch.ffn_up, h, inter, n_tok);
             try cuda.launch(self.kernels.swiglu_q8, .{
-                .grid = .{ .x = n_tok },
+                .grid = .{ .x = divCeil(inter, 256), .y = n_tok },
                 .block = .{ .x = 256 },
                 .stream = self.stream,
             }, .{
@@ -1204,7 +1337,14 @@ pub const GlimmerEngine = struct {
 
             // 2j. Optional DFlash-2 target hidden-state tap capture (`[1, 13, 25, 37, 49]`)
             if (taps_out) |taps_ptr| {
-                if (GlimmerConfig.dflashTapSlot(layer_idx)) |tap_slot| {
+                var maybe_slot: ?u32 = null;
+                for (self.dflash_tap_layers, 0..) |tl, idx| {
+                    if (layer_idx == tl) {
+                        maybe_slot = @intCast(idx);
+                        break;
+                    }
+                }
+                if (maybe_slot) |tap_slot| {
                     try cuda.launch(self.kernels.copy_tap, .{
                         .grid = .{ .x = divCeil(h, 256), .y = n_tok },
                         .block = .{ .x = 256 },
@@ -1349,9 +1489,39 @@ pub const GlimmerEngine = struct {
                     n_rows,
                     k_cols,
                 });
-            } else {
+            } else if (n_tok <= 16 and n_rows <= 512) {
                 try cuda.launch(self.kernels.gemm_q4k_multi, .{
                     .grid = .{ .x = divCeil(n_rows, 4), .y = divCeil(n_tok, 8) },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{
+                    w.dev_ptr,
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    out,
+                    n_rows,
+                    k_cols,
+                    n_tok,
+                });
+            } else if (n_tok <= 16) {
+                try cuda.launch(self.kernels.gemm_q4k_imma16, .{
+                    .grid = .{ .x = divCeil(n_rows, 32), .y = divCeil(n_tok, 16) },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{
+                    w.dev_ptr,
+                    self.scratch.x_q8,
+                    self.scratch.x_sc,
+                    self.scratch.x_sum,
+                    out,
+                    n_rows,
+                    k_cols,
+                    n_tok,
+                });
+            } else {
+                try cuda.launch(self.kernels.gemm_q4k_imma64, .{
+                    .grid = .{ .x = divCeil(n_rows, 64), .y = divCeil(n_tok, 64) },
                     .block = .{ .x = 128 },
                     .stream = self.stream,
                 }, .{

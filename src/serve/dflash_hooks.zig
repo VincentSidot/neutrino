@@ -17,9 +17,12 @@
 const std = @import("std");
 const log = std.log.scoped(.qwen4_dflash);
 const cuda = @import("cuda");
+const dflash = @import("dflash");
 const runtime = @import("runtime");
 const engine = @import("engine");
 const spec = @import("spec.zig");
+
+const Allocator = std.mem.Allocator;
 
 /// Target layer indices tapped for `Qwen4-35B-A3B-DFlash2`.
 pub const qwen4_target_layer_ids = [_]u32{ 19, 23, 27, 31, 35 };
@@ -58,10 +61,15 @@ pub fn Qwen4TapPlan(comptime Model: type, comptime tap_layers: []const u32) type
         pub const tap_count: usize = num_taps;
         /// Number of contiguous launch segments separated by the `tap_count` tap copies (`6`).
         pub const segment_count: usize = num_segments;
-        /// Visit indices corresponding to `tap_layers` (`1 + layer_id`, skipping visit `0` = `Embed`).
+        /// Visit indices corresponding to pre-layer `tap_layers` (`visit = layer_id`, i.e.,
+        /// immediately after `layer_id - 1`, matching SGLang `if i in layers_to_capture`
+        /// captured right before layer `i` executes; visit `0` is `Embed`).
         pub const tap_visits: [num_taps]u32 = blk: {
             var out: [num_taps]u32 = undefined;
-            for (tap_layers, 0..) |lid, i| out[i] = 1 + lid;
+            for (tap_layers, 0..) |lid, i| {
+                std.debug.assert(lid >= 1);
+                out[i] = lid;
+            }
             break :blk out;
         };
         /// Byte size of one `"res_hc"` row (`4 * 2048 * 4 = 32,768 B`).
@@ -114,6 +122,22 @@ pub fn Qwen4TapPlan(comptime Model: type, comptime tap_layers: []const u32) type
                     .count = launches.len - seg_start,
                 };
                 break :blk out;
+            };
+        }
+
+        /// Launch index in `Model.launches(.ops)` of `head_quant` immediately followed by `result_output`.
+        pub fn headQuantOpsIndex() usize {
+            return comptime blk: {
+                @setEvalBranchQuota(1_000_000);
+                const launches = Model.launches(.ops);
+                for (launches, 0..) |l, idx| {
+                    if (std.mem.eql(u8, Model.kernels[l.kernel].phase.name, "head_quant")) {
+                        std.debug.assert(idx + 1 < launches.len);
+                        std.debug.assert(std.mem.eql(u8, Model.kernels[launches[idx + 1].kernel].phase.name, "result_output"));
+                        break :blk idx;
+                    }
+                }
+                @compileError("head_quant phase not found in Model.launches(.ops)");
             };
         }
     };
@@ -222,6 +246,338 @@ pub fn Qwen4TapRunner(comptime Model: type) type {
     };
 }
 
+/// Complete zero-PTX-diff DFlash-2 bridge for Qwen4-35B-A3B (`#151`/`#154`).
+///
+/// Combines:
+/// - `dflash.DFlash2Engine` (`incoai/Qwen4-35B-A3B-DFlash2` or `...-Agent`,
+///   `block_size = 8`, `SWA = 2048`, `~280 MiB` VRAM in `Q8_0`),
+/// - Segmented CUDA Graph tap capture (`[19, 23, 27, 31, 35]`) with in-graph
+///   `dflashReduceHcMeanTap` collapsing Qwen4's 4 mHC streams (`0.25 * sum`),
+/// - Zero-duplication reuse of `main_gpu`'s own `Embed` (launch 0) and
+///   `head_quant + result_output` (`Q6_K` `output.weight`) + 0-spill GPU Top-16.
+pub fn Qwen4DFlashBridge(comptime Model: type) type {
+    const plan = Qwen4TapPlan(Model, &qwen4_target_layer_ids);
+    const max_rows: usize = Model.sized_for.max_rows;
+    const head_quant_idx: usize = plan.headQuantOpsIndex();
+
+    return struct {
+        const Self = @This();
+
+        /// Errors returned by `Qwen4DFlashBridge`.
+        pub const BridgeError = error{
+            ConfigMismatch,
+            OutOfMemory,
+            VramLimitExceeded,
+        } || dflash.engine.Error || engine.Error || cuda.Error;
+
+        gpa: Allocator,
+        drafter: dflash.DFlash2Engine,
+        reduce_hc_tap: cuda.Function,
+        topk16_s1: cuda.Function,
+        topk16_s2: cuda.Function,
+        /// Reusable `[max_taps_rows, 5 * 2048]` FP32 reduced tap buffer (`40 KiB / tok`).
+        taps_dev: cuda.DevicePtr,
+        taps_cap_rows: u32,
+        taps_bytes: u64,
+        /// Compact GPU Top-16 scratch for up to `block_size` draft slots (`~130 KiB`).
+        topk_pv: cuda.DevicePtr,
+        topk_pi: cuda.DevicePtr,
+        topk_out_i: cuda.DevicePtr,
+        topk_out_v: cuda.DevicePtr,
+        /// Per-row-count tapped CUDA graphs for `main_gpu` (`1..max_rows`).
+        graphs: [max_rows]?cuda.GraphExec = @splat(null),
+        mask_embed: [qwen4_hidden_size]f32 = @splat(0.0),
+        anchor_embed: [qwen4_hidden_size]f32 = @splat(0.0),
+
+        /// Initializes the Qwen4 DFlash-2 bridge under `vram_limit`, caching `mask_token_id` embedding.
+        pub fn init(
+            gpa: Allocator,
+            io: std.Io,
+            main_gpu: *engine.Engine(Model),
+            dflash_path: []const u8,
+            taps_cap_rows: u32,
+            vram_limit: u64,
+        ) BridgeError!Self {
+            const eff_taps_rows: u32 = @max(taps_cap_rows, @as(u32, @intCast(max_rows)));
+            var drafter = try dflash.DFlash2Engine.init(gpa, io, dflash_path, .{
+                .weight_format = .q4_0,
+                .max_full_ctx = 4096,
+                .ctx_chunk_tokens = eff_taps_rows,
+                .vram_ceiling_bytes = vram_limit,
+            });
+            errdefer drafter.deinit();
+
+            const dc = drafter.config();
+            if (dc.hidden_size != qwen4_hidden_size or
+                dc.num_target_taps != qwen4_num_taps or
+                dc.vocab_size != spec.qwen4.vocab_size)
+            {
+                return error.ConfigMismatch;
+            }
+
+            const reduce_hc_tap = try drafter.kernelFn("dflashReduceHcMeanTap");
+            const topk16_s1 = try drafter.kernelFn("dflashTopK16Stage1");
+            const topk16_s2 = try drafter.kernelFn("dflashTopK16Stage2");
+
+            const taps_bytes: u64 = @as(u64, eff_taps_rows) * qwen4_num_taps * qwen4_hidden_size * @sizeOf(f32);
+            const slots_cap: usize = @max(dc.draftSlots(), 8);
+            const pv_bytes: usize = slots_cap * 1024 * @sizeOf(f32);
+            const out_bytes: usize = slots_cap * 16 * @sizeOf(f32);
+            const extra_bytes: u64 = taps_bytes + 2 * pv_bytes + 2 * out_bytes;
+            try cuda.transfer.checkVramCeiling(vram_limit, extra_bytes);
+
+            const taps_dev = try cuda.memory.alloc(@intCast(taps_bytes));
+            errdefer cuda.memory.free(taps_dev) catch |err| log.warn("qwen4 dflash taps_dev free failed: {t}", .{err});
+            const topk_pv = try cuda.memory.alloc(pv_bytes);
+            errdefer cuda.memory.free(topk_pv) catch |err| log.warn("qwen4 dflash topk_pv free failed: {t}", .{err});
+            const topk_pi = try cuda.memory.alloc(pv_bytes);
+            errdefer cuda.memory.free(topk_pi) catch |err| log.warn("qwen4 dflash topk_pi free failed: {t}", .{err});
+            const topk_out_i = try cuda.memory.alloc(out_bytes);
+            errdefer cuda.memory.free(topk_out_i) catch |err| log.warn("qwen4 dflash topk_out_i free failed: {t}", .{err});
+            const topk_out_v = try cuda.memory.alloc(out_bytes);
+            errdefer cuda.memory.free(topk_out_v) catch |err| log.warn("qwen4 dflash topk_out_v free failed: {t}", .{err});
+
+            var self: Self = .{
+                .gpa = gpa,
+                .drafter = drafter,
+                .reduce_hc_tap = reduce_hc_tap,
+                .topk16_s1 = topk16_s1,
+                .topk16_s2 = topk16_s2,
+                .taps_dev = taps_dev,
+                .taps_cap_rows = eff_taps_rows,
+                .taps_bytes = taps_bytes,
+                .topk_pv = topk_pv,
+                .topk_pi = topk_pi,
+                .topk_out_i = topk_out_i,
+                .topk_out_v = topk_out_v,
+            };
+            try self.lookupEmbed(main_gpu, dc.mask_token_id, &self.mask_embed);
+            log.info("Qwen4 DFlash-2 bridge ready: block={d} top_k={d} mask_id={d} drafter={d:.1} MiB", .{
+                dc.block_size,
+                dc.selector_top_k,
+                dc.mask_token_id,
+                @as(f64, @floatFromInt(drafter.total_vram_bytes + extra_bytes)) / (1024.0 * 1024.0),
+            });
+            return self;
+        }
+
+        /// Releases all GPU buffers, CUDA graphs, and drafter state.
+        pub fn deinit(self: *Self) void {
+            for (&self.graphs) |*slot| {
+                if (slot.*) |exec| {
+                    exec.destroy() catch |err| log.warn("qwen4 dflash graph destroy failed: {t}", .{err});
+                    slot.* = null;
+                }
+            }
+            inline for (.{ self.topk_out_v, self.topk_out_i, self.topk_pi, self.topk_pv, self.taps_dev }) |ptr| {
+                if (ptr != 0) cuda.memory.free(ptr) catch |err| log.warn("qwen4 dflash buf free failed: {t}", .{err});
+            }
+            self.drafter.deinit();
+            self.* = undefined;
+        }
+
+        /// Resets DFlash-2 KV cache cursor to `0`.
+        pub fn reset(self: *Self) void {
+            self.drafter.reset();
+        }
+
+        /// Rewinds DFlash-2 KV cursor to `new_ctx_len`.
+        pub fn rollbackKv(self: *Self, new_ctx_len: u32) BridgeError!void {
+            try self.drafter.rollbackKv(new_ctx_len);
+        }
+
+        /// Looks up one raw FP32 token embedding `[2048]` via `main_gpu`'s own `Embed` launch 0.
+        pub fn lookupEmbed(
+            self: *Self,
+            main_gpu: *engine.Engine(Model),
+            token_id: u32,
+            dst: *[qwen4_hidden_size]f32,
+        ) BridgeError!void {
+            _ = self;
+            try main_gpu.setStepFlagsAsync(0);
+            try main_gpu.setStepAsync(0, 1);
+            try main_gpu.writeRowsAsync("tokens", std.mem.asBytes(&token_id));
+            try main_gpu.enqueuePart(.ops, 0, 1);
+            try main_gpu.wait();
+            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(dst), main_gpu.registerPtr("embd", 0));
+        }
+
+        /// Enqueues one tapped `.phases` step on `main_gpu` using a captured CUDA graph
+        /// (lazy capture per `main_gpu.rows`), writing mean-reduced taps `[rows, 5 * 2048]` into `self.taps_dev`.
+        pub fn enqueueMainTapped(self: *Self, main_gpu: *engine.Engine(Model)) BridgeError!void {
+            std.debug.assert(main_gpu.rows >= 1 and main_gpu.rows <= max_rows);
+            const slot = &self.graphs[main_gpu.rows - 1];
+            if (slot.* == null) {
+                slot.* = try self.captureMainTappedGraph(main_gpu);
+            }
+            try main_gpu.enqueueGraph(slot.*.?);
+        }
+
+        /// Runs one tapped `.ops` chunk on any Qwen4 engine (e.g. `prefill_gpu`), writing
+        /// mean-reduced `[rows, 5 * 2048]` taps into `self.taps_dev` and ingesting them into DFlash-2 KV.
+        pub fn runPrefillTapped(
+            self: *Self,
+            comptime PrefillModel: type,
+            pf_gpu: *engine.Engine(PrefillModel),
+            start_pos: u32,
+        ) BridgeError!void {
+            const pf_plan = Qwen4TapPlan(PrefillModel, &qwen4_target_layer_ids);
+            const segs = comptime pf_plan.segments(.ops);
+            const rows: u32 = pf_gpu.rows;
+            std.debug.assert(rows <= self.taps_cap_rows);
+            const res_hc_ptr = pf_gpu.registerPtr("res_hc", 0);
+
+            inline for (0..pf_plan.tap_count) |ti| {
+                try pf_gpu.enqueuePart(.ops, segs[ti].first, segs[ti].count);
+                try cuda.launch(self.reduce_hc_tap, .{
+                    .grid = .{ .x = (qwen4_hidden_size + 255) / 256, .y = rows },
+                    .block = .{ .x = 256 },
+                    .stream = pf_gpu.stream,
+                }, .{
+                    res_hc_ptr,
+                    self.taps_dev,
+                    @as(u32, qwen4_hidden_size),
+                    @as(u32, @intCast(ti)),
+                    @as(u32, qwen4_num_taps),
+                });
+            }
+            try pf_gpu.enqueuePart(.ops, segs[pf_plan.tap_count].first, segs[pf_plan.tap_count].count);
+            try pf_gpu.wait();
+            try self.ingestTaps(rows, start_pos);
+        }
+
+        /// Ingests `n_tokens` contiguous mean-reduced taps from `self.taps_dev` into DFlash-2 KV.
+        pub fn ingestTaps(self: *Self, n_tokens: u32, start_pos: u32) BridgeError!void {
+            if (n_tokens == 0) return;
+            try self.drafter.updateContextKv(self.taps_dev, n_tokens, start_pos);
+            try self.drafter.stream.synchronize();
+        }
+
+        /// Drafts up to `max_slots` (`<= 7`) tokens via DFlash-2 anchored at `anchor_token_id`.
+        pub fn draftBlock(
+            self: *Self,
+            main_gpu: *engine.Engine(Model),
+            anchor_token_id: u32,
+            max_slots: u32,
+            greedy: bool,
+            temperature: f32,
+            uniforms: []const f32,
+        ) BridgeError!dflash.DraftOutput {
+            try self.lookupEmbed(main_gpu, anchor_token_id, &self.anchor_embed);
+            var cb_ctx: LmHeadCbCtx = .{
+                .bridge = self,
+                .main_gpu = main_gpu,
+            };
+            return self.drafter.draftBlock(.{
+                .anchor_token_id = anchor_token_id,
+                .anchor_embed = &self.anchor_embed,
+                .mask_embed = &self.mask_embed,
+                .lm_head = .{
+                    .ctx = &cb_ctx,
+                    .topKFn = LmHeadCbCtx.topKFn,
+                },
+                .new_ctx_taps = null,
+                .max_slots = max_slots,
+                .mode = .{
+                    .linear = .{
+                        .greedy = greedy,
+                        .temperature = if (temperature > 0.0) temperature else 1.0,
+                        .uniforms = uniforms,
+                    },
+                },
+            });
+        }
+
+        const LmHeadCbCtx = struct {
+            bridge: *Self,
+            main_gpu: *engine.Engine(Model),
+
+            fn topKFn(
+                ctx: *anyopaque,
+                hidden_dev: cuda.DevicePtr,
+                _: []const f32,
+                n_slots: u32,
+                top_k: u32,
+                out_ids: []u32,
+                out_logits: []f32,
+            ) anyerror!void {
+                const self: *LmHeadCbCtx = @ptrCast(@alignCast(ctx));
+                std.debug.assert(top_k == 16 and n_slots <= max_rows);
+                const mg = self.main_gpu;
+                const b = self.bridge;
+                const v: u32 = spec.qwen4.vocab_size;
+
+                // Copy `[n_slots, 2048]` FP32 into `main_gpu`'s `result_norm`, run `head_quant + result_output`!
+                try mg.setStepFlagsAsync(0);
+                try mg.setStepAsync(0, n_slots);
+                try cuda.memory.copyDtoDAsync(
+                    mg.registerPtr("result_norm", 0),
+                    hidden_dev,
+                    @as(usize, n_slots) * qwen4_hidden_size * @sizeOf(f32),
+                    mg.stream,
+                );
+                try mg.enqueuePart(.ops, head_quant_idx, 2);
+
+                try cuda.launch(b.topk16_s1, .{
+                    .grid = .{ .x = 64, .y = n_slots },
+                    .block = .{ .x = 256 },
+                    .stream = mg.stream,
+                }, .{ mg.registerPtr("logits", 0), b.topk_pv, b.topk_pi, v });
+                try cuda.launch(b.topk16_s2, .{
+                    .grid = .{ .x = n_slots },
+                    .block = .{ .x = 256 },
+                    .stream = mg.stream,
+                }, .{ b.topk_pv, b.topk_pi, b.topk_out_i, b.topk_out_v });
+                try mg.wait();
+
+                const need: usize = @as(usize, n_slots) * 16;
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_ids[0..need]), b.topk_out_i);
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out_logits[0..need]), b.topk_out_v);
+            }
+        };
+
+        fn captureMainTappedGraph(self: *Self, main_gpu: *engine.Engine(Model)) BridgeError!cuda.GraphExec {
+            const segs = comptime plan.segments(.phases);
+            const res_hc_ptr = main_gpu.registerPtr("res_hc", 0);
+            const rows: u32 = main_gpu.rows;
+
+            try main_gpu.stream.beginCapture(.thread_local);
+            self.recordMainTapped(main_gpu, &segs, res_hc_ptr, rows) catch |err| {
+                const partial = main_gpu.stream.endCapture() catch return err;
+                partial.destroy() catch |derr| log.warn("qwen4 dflash partial graph destroy failed: {t}", .{derr});
+                return err;
+            };
+            const captured = try main_gpu.stream.endCapture();
+            defer captured.destroy() catch |err| log.warn("qwen4 dflash graph destroy failed: {t}", .{err});
+            return try captured.instantiate(.{});
+        }
+
+        fn recordMainTapped(
+            self: *Self,
+            main_gpu: *engine.Engine(Model),
+            segs: *const [plan.segment_count]LaunchRange,
+            res_hc_ptr: cuda.DevicePtr,
+            rows: u32,
+        ) BridgeError!void {
+            inline for (0..plan.tap_count) |ti| {
+                try main_gpu.enqueuePart(.phases, segs[ti].first, segs[ti].count);
+                try cuda.launch(self.reduce_hc_tap, .{
+                    .grid = .{ .x = (qwen4_hidden_size + 255) / 256, .y = rows },
+                    .block = .{ .x = 256 },
+                    .stream = main_gpu.stream,
+                }, .{
+                    res_hc_ptr,
+                    self.taps_dev,
+                    @as(u32, qwen4_hidden_size),
+                    @as(u32, @intCast(ti)),
+                    @as(u32, qwen4_num_taps),
+                });
+            }
+            try main_gpu.enqueuePart(.phases, segs[plan.tap_count].first, segs[plan.tap_count].count);
+        }
+    };
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -245,7 +601,7 @@ test "Qwen4TapPlan splits qwen4_35b_a3b cleanly at [19, 23, 27, 31, 35] with zer
             total += seg.count;
 
             if (si < plan.tap_count) {
-                const expected_visit: u32 = 1 + qwen4_target_layer_ids[si];
+                const expected_visit: u32 = qwen4_target_layer_ids[si];
                 const last_in_seg = launches[seg.first + seg.count - 1];
                 const first_in_next = launches[seg.first + seg.count];
                 try std.testing.expectEqual(expected_visit, last_in_seg.visit);

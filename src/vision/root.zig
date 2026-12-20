@@ -8,6 +8,8 @@ pub const image = @import("image.zig");
 pub const encoder = @import("encoder.zig");
 /// Ephemeral double-buffered layer-streamed Pixtral Vision encoder for NemoChonk (`#128`).
 pub const pixtral = @import("pixtral.zig");
+/// Ephemeral layer-streamed pure-Zig Vision encoder for Muse-Glimmer-1.5-30B (`#154`).
+pub const glimmer_vision = @import("glimmer_vision.zig");
 /// Hardware NVDEC H.264/HEVC/MJPEG video decoder (`libnvcuvid.so.1`, dynamic).
 pub const nvdec = @import("nvdec.zig");
 /// Hardware Optical Flow Accelerator (`libnvidia-opticalflow.so.1`) and motion gating / ROI detector.
@@ -25,6 +27,8 @@ pub const PreprocessedImage = image.PreprocessedImage;
 pub const VisionEncoder = encoder.VisionEncoder;
 /// Ephemeral double-buffered Pixtral Vision encoder instance (`0 MiB` VRAM at rest, `#128`).
 pub const PixtralEncoder = pixtral.PixtralEncoder;
+/// Ephemeral layer-streamed Muse-Glimmer Vision encoder (`0 MiB` VRAM at rest, `#154`).
+pub const GlimmerVisionEncoder = glimmer_vision.GlimmerVisionEncoder;
 /// Weight & activation quantization mode for `VisionEncoder` (`int8_rht`, `int8`, `bf16`).
 pub const QuantMode = encoder.QuantMode;
 /// YUV -> RGB color matrix selector (`bt709_limited`, `bt601_limited`, `bt709_full`, `bt601_full`).
@@ -61,6 +65,7 @@ test {
     _ = image;
     _ = encoder;
     _ = pixtral;
+    _ = glimmer_vision;
     _ = nvdec;
     _ = ofa;
     _ = stream;

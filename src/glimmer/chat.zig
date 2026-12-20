@@ -89,6 +89,8 @@ pub const ChatMessage = struct {
     name: ?[]const u8 = null,
     /// Optional explicit assistant recipient (`"user"`, `"self"`, `"commentary"`, or tool name).
     recipient: ?[]const u8 = null,
+    /// Optional structured multimodal content parts (emits `<|patch|>` for `.image`, `#154`).
+    parts: ?[]const tokenizer.ContentPart = null,
 };
 
 /// Options controlling `formatChat` / `encodeChat`.
@@ -622,7 +624,14 @@ pub fn formatChat(gpa: Allocator, messages: []const ChatMessage, opts: FormatOpt
             try out.appendSlice(gpa, "<|eot|>");
         } else if (std.mem.eql(u8, role, "user")) {
             try out.appendSlice(gpa, "<|start|>user<|message|>");
-            try appendEsc(gpa, &out, msg.content);
+            if (msg.parts) |parts| {
+                for (parts) |part| switch (part) {
+                    .image => try out.appendSlice(gpa, "<|patch|>"),
+                    .text => |t| try appendEsc(gpa, &out, t),
+                };
+            } else {
+                try appendEsc(gpa, &out, msg.content);
+            }
             try out.appendSlice(gpa, "<|eot|>");
         } else if (std.mem.eql(u8, role, "tool")) {
             const tname = resolveToolName(messages, msg) orelse return error.MissingToolName;

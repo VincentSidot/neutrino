@@ -79,8 +79,8 @@ pub const sealkv_rht128_seed: u32 = 0x474C_4D4B;
 pub const max_layers: usize = 64;
 /// Default maximum speculative verification block width (`W = 1..16` for DFlash-2).
 pub const default_max_block_rows: u32 = 16;
-/// Default prefill chunk size in tokens.
-pub const default_prefill_chunk: u32 = 64;
+/// Default prefill chunk size in tokens (tuned for `IMMA.16832` `BM=64` Tensor Cores, `#154`).
+pub const default_prefill_chunk: u32 = 256;
 
 /// Storage precision for the 13 global NoPE full-attention KV caches.
 pub const KvMode = enum {

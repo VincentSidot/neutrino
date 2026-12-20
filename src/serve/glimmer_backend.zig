@@ -10,6 +10,7 @@ const log = std.log.scoped(.glimmer_http);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
+const vision = @import("vision");
 const glimmer = @import("glimmer");
 const common = @import("common.zig");
 const drivers = @import("glimmer_drivers.zig");
@@ -33,6 +34,8 @@ pub const InitOptions = struct {
     gguf_path: []const u8,
     /// Optional path to `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`W=1..16` drafter).
     dflash_path: ?[]const u8 = null,
+    /// Optional path to `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (ephemeral `0 MiB` at rest, `#154`).
+    mmproj_path: ?[]const u8 = null,
     /// Optional advertised model name override (defaults to `default_model_id`).
     model_name: ?[]const u8 = null,
     /// Context ceiling in tokens (`4096..1_048_576`; auto F16 <= 64k, SealKV-Q4_1 > 64k).
@@ -71,6 +74,8 @@ pub const GlimmerBackend = struct {
     owns_context: bool = true,
     tok: glimmer.GlimmerTokenizer,
     adapter: glimmer.ServeAdapter,
+    mmproj_path: ?[]u8 = null,
+    vision_enc: ?vision.GlimmerVisionEncoder = null,
     force_user_toks: []u32,
     arbiter: vram_arbiter.VramArbiter,
     ext_arbiter: ?*vram_arbiter.VramArbiter = null,
@@ -138,12 +143,24 @@ pub const GlimmerBackend = struct {
 
         const name_owned = try gpa.dupe(u8, opts.model_name orelse default_model_id);
         errdefer gpa.free(name_owned);
+        const mmproj_owned: ?[]u8 = if (opts.mmproj_path) |mp| try gpa.dupe(u8, mp) else null;
+        errdefer if (mmproj_owned) |mp| gpa.free(mp);
         const self = try gpa.create(GlimmerBackend);
         errdefer gpa.destroy(self);
 
         var arbiter = vram_arbiter.VramArbiter.init(io, opts.vram_ceiling_mib);
         if (opts.external_arbiter == null) {
             arbiter.configureAutoVram(opts.auto_vram, opts.vram_ceiling_mib, opts.vram_max_mib, 512, 2_000);
+        }
+        const target_arb = opts.external_arbiter orelse &arbiter;
+        if (mmproj_owned != null) {
+            target_arb.register(.vision, .{
+                .initial_state = .cold,
+                .mode = .ephemeral,
+                .pinned_bytes = 0,
+                .typical_vram_bytes = 256 << 20,
+                .idle_ttl_ms = 0,
+            });
         }
 
         self.* = .{
@@ -153,6 +170,7 @@ pub const GlimmerBackend = struct {
             .owns_context = owns_ctx,
             .tok = tok,
             .adapter = adapter,
+            .mmproj_path = mmproj_owned,
             .force_user_toks = force_user_toks,
             .arbiter = arbiter,
             .ext_arbiter = opts.external_arbiter,
@@ -164,11 +182,12 @@ pub const GlimmerBackend = struct {
         self.activeArbiter().setMemInfoHook(.{ .ctx = self, .queryFn = queryCardMemHook });
 
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
-        log.info("Muse-Glimmer ready in {d:.2}s | model={s} ctx={d} dflash_w={d} | VRAM={d}/{d} MiB", .{
+        log.info("Muse-Glimmer ready in {d:.2}s | model={s} ctx={d} dflash_w={d} vision={} | VRAM={d}/{d} MiB", .{
             @as(f64, @floatFromInt(t1 - t0)) / 1.0e9,
             self.model_name,
             self.adapter.eng.max_ctx,
             self.adapter.draftDepth(),
+            self.mmproj_path != null,
             self.cached_vram_used_mib,
             self.cached_vram_total_mib,
         });
@@ -186,6 +205,8 @@ pub const GlimmerBackend = struct {
             self.activeArbiter().setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
         }
         self.context.setCurrent() catch |err| log.warn("glimmer deinit setCurrent failed: {t}", .{err});
+        if (self.vision_enc) |*ve| ve.deinit();
+        if (self.mmproj_path) |mp| self.gpa.free(mp);
         self.adapter.deinit();
         self.gpa.free(self.force_user_toks);
         self.tok.deinit(self.gpa);
@@ -271,8 +292,10 @@ pub const GlimmerBackend = struct {
         };
     }
 
-    fn capabilitiesImpl(_: *anyopaque) llm_backend.Capabilities {
+    fn capabilitiesImpl(ptr: *anyopaque) llm_backend.Capabilities {
+        const self = cast(ptr);
         return .{
+            .vision = self.mmproj_path != null,
             .vram_arbiter = true,
             .concurrent_http = true,
             .native_tool_calls = true,
@@ -363,7 +386,79 @@ pub const GlimmerBackend = struct {
         }
 
         try self.context.setCurrent();
-        const res = self.adapter.generate(req.prompt_ids, gen_req, driver.asTokenSink()) catch |err| return switch (err) {
+
+        var vis_lease: ?vram_arbiter.Lease = null;
+        var expanded_prompt: ?[]u32 = null;
+        defer if (expanded_prompt) |ep| self.gpa.free(ep);
+        var flat_embeds: ?[]f32 = null;
+        defer if (flat_embeds) |fe| self.gpa.free(fe);
+        var eff_prompt: []const u32 = req.prompt_ids;
+        var eff_gen_req = gen_req;
+
+        if (req.raw_images.len > 0) {
+            const mp = self.mmproj_path orelse return error.CallbackFailed;
+            const est_bytes = vision.GlimmerVisionEncoder.estimateVramBytes(req.raw_images);
+            const lease = self.activeArbiter().acquire(.vision, est_bytes, metrics.nowMs(self.io));
+            if (!lease.granted) return error.OutOfMemory;
+            vis_lease = lease;
+            defer if (vis_lease) |l| {
+                self.activeArbiter().release(l, false, metrics.nowMs(self.io));
+            };
+
+            if (self.vision_enc == null) {
+                self.vision_enc = vision.GlimmerVisionEncoder.open(
+                    self.gpa,
+                    self.io,
+                    mp,
+                    self.vram_ceiling_mib << 20,
+                ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
+            }
+            const ve = &self.vision_enc.?;
+            ve.vram_ceiling_bytes = self.vram_ceiling_mib << 20;
+            const encoded = ve.encodeBatch(self.gpa, req.raw_images, self.adapter.eng.stream, null) catch |err| return switch (err) {
+                error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
+                else => error.CallbackFailed,
+            };
+            defer {
+                for (encoded) |*img| img.deinit(self.gpa);
+                self.gpa.free(encoded);
+            }
+
+            // Expand each `<|patch|>` (200_092) token to `img.nTokens()` copies & flatten embeddings.
+            const patch_id = self.tok.special.patch;
+            var total_img_toks: usize = 0;
+            for (encoded) |img| total_img_toks += img.nTokens();
+            var exp_list: std.ArrayList(u32) = .empty;
+            errdefer exp_list.deinit(self.gpa);
+            try exp_list.ensureTotalCapacity(self.gpa, req.prompt_ids.len + total_img_toks);
+            var img_idx: usize = 0;
+            for (req.prompt_ids) |tid| {
+                if (tid == patch_id and img_idx < encoded.len) {
+                    const nt = encoded[img_idx].nTokens();
+                    try exp_list.appendNTimes(self.gpa, patch_id, nt);
+                    img_idx += 1;
+                } else {
+                    try exp_list.append(self.gpa, tid);
+                }
+            }
+            expanded_prompt = try exp_list.toOwnedSlice(self.gpa);
+            if (expanded_prompt.?.len >= self.adapter.eng.max_ctx) return error.ContextExceeded;
+
+            const d_h: usize = self.adapter.eng.cfg.hidden_size;
+            const fe = try self.gpa.alloc(f32, total_img_toks * d_h);
+            var cur: usize = 0;
+            for (encoded) |img| {
+                const n_f = img.nTokens() * d_h;
+                @memcpy(fe[cur .. cur + n_f], img.embd[0..n_f]);
+                cur += n_f;
+            }
+            flat_embeds = fe;
+            eff_prompt = expanded_prompt.?;
+            eff_gen_req.image_embeds = fe;
+            eff_gen_req.image_token_id = patch_id;
+        }
+
+        const res = self.adapter.generate(eff_prompt, eff_gen_req, driver.asTokenSink()) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.EmptyPrompt => error.EmptyPrompt,
             error.ContextExceeded, error.ContextFull => error.ContextExceeded,

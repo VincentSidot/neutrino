@@ -80,6 +80,8 @@ pub const Config = struct {
     vram_limit: u64 = 22 << 30,
     /// Enable dynamic solo MTP (`blk.40`) when `B == 1` and `mtp_images != null`.
     enable_mtp: bool = true,
+    /// Optional path to a Qwen4 DFlash-2 drafter checkpoint (`#151`/`#154`; skips `blk.40` MTP).
+    dflash_path: ?[]const u8 = null,
     /// Host-RAM budget in bytes for `RadixPageCache` recurrent checkpoints (default 2 GiB; 0 disables).
     radix_checkpoint_bytes: usize = 2 << 30,
     /// Maximum tokens processed per interleaved prefill chunk (`0` = model's `prefill_rows`).

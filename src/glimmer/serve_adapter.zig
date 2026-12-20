@@ -185,6 +185,10 @@ pub const GenerateRequest = struct {
     use_dflash: bool = true,
     /// Optional upper bound on DFlash-2 verification block width (`1..16`).
     max_draft_width: u32 = 16,
+    /// Optional flattened `[n_img_tokens * hidden_size]` FP32 normalized visual embeddings (`#154`).
+    image_embeds: ?[]const f32 = null,
+    /// Placeholder token ID replaced with `image_embeds` (`200_092` = `<|patch|>`).
+    image_token_id: u32 = 200_092,
     /// Optional live progress hook forwarded into `MetricsStore`.
     progress: ?ProgressHook = null,
 };
@@ -202,6 +206,9 @@ pub const GenerateResult = struct {
     dflash_drafted: u32 = 0,
     dflash_accepted: u32 = 0,
     dflash_rounds: u32 = 0,
+    dflash_draft_ms: f64 = 0.0,
+    dflash_verify_ms: f64 = 0.0,
+    dflash_ingest_ms: f64 = 0.0,
     hit_length: bool = false,
     first_step_entropy: ?f32 = null,
     mean_entropy: ?f32 = null,
@@ -413,8 +420,9 @@ pub const ServeAdapter = struct {
         const use_df = (self.dflash != null) and req.use_dflash;
 
         // 1. Prefix KV reuse (keeping at least 1 trailing prompt token for fresh step-0 logits).
+        //    Disable prefix reuse when visual embeddings are attached so fresh image features are never stale.
         var prefix_len: u32 = 0;
-        if (self.cached_tokens.items.len > 0 and prompt_tokens.len > 1) {
+        if (req.image_embeds == null and self.cached_tokens.items.len > 0 and prompt_tokens.len > 1) {
             const raw_lcp = commonPrefixLen(self.cached_tokens.items, prompt_tokens);
             const cand: u32 = @min(raw_lcp, @as(u32, @intCast(prompt_tokens.len - 1)));
             const target_ok = self.eng.isPrefixIntact(cand);
@@ -438,9 +446,15 @@ pub const ServeAdapter = struct {
         const total_new: u32 = @intCast(delta_tokens.len);
         if (req.progress) |p| p.onPrefillStart(total_new, prefix_len);
 
-        // 2. Chunked delta prefill (+ full-context tap ingestion for DFlash-2).
+        // 2. Chunked delta prefill (+ full-context tap ingestion for DFlash-2 + optional visual embeddings).
         var prefill_last: engine_mod.DecodeResult = undefined;
         var cursor: u32 = 0;
+        var img_cursor: usize = 0;
+        const ext_opt: ?engine_mod.ExtEmbeds = if (req.image_embeds) |em| .{
+            .image_token_id = req.image_token_id,
+            .embeds = em,
+            .cursor = &img_cursor,
+        } else null;
         while (cursor < total_new) {
             if (isCancelled(req.cancel_flag)) {
                 return .{
@@ -454,7 +468,7 @@ pub const ServeAdapter = struct {
             const taps_ptr: ?cuda.DevicePtr = if (use_df) self.dflash.?.taps_dev else null;
 
             const chunk = delta_tokens[cursor .. cursor + take];
-            const maybe_res = try self.eng.prefillChunk(chunk, start_pos, is_last, taps_ptr);
+            const maybe_res = try self.eng.prefillChunkWithEmbeds(chunk, start_pos, is_last, taps_ptr, ext_opt);
             if (use_df) {
                 try self.dflash.?.ingestTaps(take, start_pos);
             }
@@ -580,24 +594,29 @@ pub const ServeAdapter = struct {
         sink: ?TokenSink,
     ) Error!RoundOutcome {
         const df = &self.dflash.?;
-        const slots: u32 = df.blockSize() - 1;
+        const n_drafts: u32 = width - 1;
         var uniforms_buf: [32]f32 = @splat(0.5);
-        const uniforms = uniforms_buf[0..@min(slots, 32)];
+        const uniforms = uniforms_buf[0..@min(n_drafts, 32)];
         if (!req.is_greedy) {
             dflash_mod.fillDeterministicUniforms(req.sampling_seed, pos, uniforms);
         }
 
-        var draft_out = try df.draftBlock(&self.eng, anchor_tok, req.is_greedy, req.temperature, uniforms);
+        const t0 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        var draft_out = try df.draftBlock(&self.eng, anchor_tok, n_drafts, req.is_greedy, req.temperature, uniforms);
         defer draft_out.deinit(self.gpa);
+        const t1 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        res.dflash_draft_ms += @as(f64, @floatFromInt(t1 - t0)) / 1.0e6;
 
         var block_ids: [32]u32 = undefined;
         block_ids[0] = anchor_tok;
-        const n_drafts: u32 = width - 1;
         for (0..n_drafts) |i| {
             block_ids[1 + i] = draft_out.linear_tokens[i];
         }
 
+        const t2 = std.Io.Clock.awake.now(self.io).nanoseconds;
         const bres = try self.eng.forwardBlock(block_ids[0..width], pos, df.taps_dev);
+        const t3 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        res.dflash_verify_ms += @as(f64, @floatFromInt(t3 - t2)) / 1.0e6;
         res.dflash_rounds += 1;
         res.dflash_drafted += n_drafts;
 
@@ -701,7 +720,10 @@ pub const ServeAdapter = struct {
         // Commit `block_ids[0 .. accepted + 1]` (anchor + accepted drafts) into target KV + DFlash-2 KV.
         const n_committed: u32 = accepted + 1;
         try self.eng.rollback(pos + n_committed);
+        const ti0 = std.Io.Clock.awake.now(self.io).nanoseconds;
         try df.ingestTaps(n_committed, pos);
+        const ti1 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        res.dflash_ingest_ms += @as(f64, @floatFromInt(ti1 - ti0)) / 1.0e6;
         try self.cached_tokens.appendSlice(self.gpa, block_ids[0..n_committed]);
 
         if (isStopTok(bonus_tok, req.special)) {

@@ -1,7 +1,7 @@
 ---
 id: 154
 title: Pass 2: DFlash-2 acceptance parity, Muse-Glimmer Q4_K IMMA.16832 prefill/verify & Vision, Qwen4 W=8 DFlash-2
-status: OPEN
+status: CLOSED
 priority: medium
 area: perf
 target: lot22-dflash-glimmer
@@ -15,6 +15,8 @@ Pass 2: DFlash-2 acceptance parity, Muse-Glimmer Q4_K IMMA.16832 prefill/verify 
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-20 note: Muse-Glimmer Q4_K IMMA.16832 (0 spills, prefill 11.6x to 765.7 tok/s, W=1 30.93 tok/s, DFlash-2 W=8 40.83 tok/s = 1.32x net speedup at 2.70-2.86 tok/rd with apply_target_softcap=false & 0-spill GPU Top-16), ephemeral Muse-Glimmer Vision (11 NVPTX kernels 0 spills, 0 MiB VRAM at rest, exact red QA), and Qwen4 W=8 DFlash-2 bridge/solo_dflash landed.
+- 2026-12-20 OPEN -> CLOSED
 
 ## Attachments
 

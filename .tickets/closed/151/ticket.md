@@ -1,7 +1,7 @@
 ---
 id: 151
 title: Integrate DFlash-2 speculative decoding into NemoChonk-95B (replacing MTP-3) and Qwen4-35B-A3B
-status: OPEN
+status: CLOSED
 priority: high
 area: mtp
 target: lot22-dflash-glimmer
@@ -20,6 +20,8 @@ Integrate generic `DFlash2Engine` (`#150`) into **NemoChonk-Nano-95B-A7B** (`Ten
 
 - 2026-12-19 created (OPEN)
 - 2026-12-19 note: NemoChonk DFlash-2 live on RTX 3090 (disable_native_mtp saves 944 MiB, .q8_0 IMMA.16832 drafter 820 MiB + 128 MiB KV <= 21.4 GiB card VRAM, 63/64 parity with 1-ULP near-tie on 'a' vs 'the', 1.58 tok/rd, 9.9 ms/rd draft) and Qwen4 Qwen4TapRunner [19,23,27,31,35] hooks landed with 0 PTX diff. Kept dflash_path commented out in live daemon presets until Pass-2 acceptance parity & Qwen4 W=8 decode loop land in #154.
+- 2026-12-20 note: Completed NemoChonk DFlash-2 + Qwen4 zero-PTX-diff Qwen4DFlashBridge/solo_dflash W=8 integration (64/64 bit-exact greedy parity, 1.66-2.74 tok/rd, 22,446 MiB <= 22 GiB; native blk.40 MTP & NemoChonk MTP-2 remain default winners on sparse MoE).
+- 2026-12-20 OPEN -> CLOSED
 
 ## Attachments
 

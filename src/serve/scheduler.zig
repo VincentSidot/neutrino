@@ -32,6 +32,8 @@ const mm_vision = @import("mm_vision.zig");
 const slot_ops = @import("slot_ops.zig");
 const disk_io = @import("disk_io.zig");
 const solo_mtp = @import("solo_mtp.zig");
+const solo_dflash = @import("solo_dflash.zig");
+const dflash_hooks = @import("dflash_hooks.zig");
 const later = @import("later.zig");
 const branch_sessions = @import("branch_sessions.zig");
 const scheduler_init = @import("scheduler_init.zig");
@@ -177,6 +179,8 @@ pub fn Scheduler(comptime Spec: type) type {
         main_gpu: engine.Engine(main_layout),
         prefill_gpu: ?engine.Engine(prefill_layout),
         mtp_gpu: ?engine.Engine(mtp_layout),
+        /// Optional zero-PTX-diff Qwen4 DFlash-2 bridge (`#151`/`#154`; `null` when disabled).
+        dflash_bridge: if (Spec == spec_mod.qwen4) ?dflash_hooks.Qwen4DFlashBridge(main_layout) else void = if (Spec == spec_mod.qwen4) null else @as(void, {}),
         prev_h_dev: cuda.DevicePtr,
         catchup_graphs: [max_rows_c]?cuda.GraphExec,
         pool: page_cache.PagePool,
@@ -673,8 +677,10 @@ pub fn Scheduler(comptime Spec: type) type {
 
             if (batch_len > 0) {
                 const counts = self.countStates();
+                const has_dflash = comptime (Spec == spec_mod.qwen4);
+                const dflash_active = if (has_dflash) self.dflash_bridge != null else false;
                 const solo_mtp_eligible = (batch_len == 1) and
-                    (self.mtp_gpu != null) and
+                    (self.mtp_gpu != null or dflash_active) and
                     (counts.prefilling == 0) and
                     (counts.queued == 0) and
                     (counts.swapped == 0) and
@@ -696,7 +702,9 @@ pub fn Scheduler(comptime Spec: type) type {
                     };
 
                 if (solo_mtp_eligible) {
-                    const emitted = if (self.asd_cfg.isActive())
+                    const emitted = if (dflash_active)
+                        (if (comptime Spec == spec_mod.qwen4) try solo_dflash.stepSoloDFlash(self, batch_indices[0]) else unreachable)
+                    else if (self.asd_cfg.isActive())
                         try asd.stepSoloMtpAsd(self, batch_indices[0])
                     else
                         try solo_mtp.stepSoloMtp(self, batch_indices[0]);

@@ -490,6 +490,83 @@ export fn glimmerGemmQ4kMulti(
     }
 }
 
+var q4k16_sa: [16 * 65]u32 addrspace(.shared) = undefined;
+var q4k16_sb: [32 * 65]u32 addrspace(.shared) = undefined;
+var q4k16_xs: [8 * 16]f32 addrspace(.shared) = undefined;
+var q4k16_xm: [8 * 16]f32 addrspace(.shared) = undefined;
+var q4k16_ws: [8 * 32]f32 addrspace(.shared) = undefined;
+var q4k16_wm: [8 * 32]f32 addrspace(.shared) = undefined;
+
+/// Superblock-coalesced GGUF `Q4_K x Q8_1` `IMMA.16832` GEMM (`BM = 16, BN = 32, BK = 256`).
+/// Grid: `(ceil(n_rows / 32), ceil(n_tok / 16), 1)`, Block: `(128, 1, 1)`.
+export fn glimmerGemmQ4kImma16(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: [*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    ops.imma_gemm.gemmQ4kImma16(
+        true,
+        &q4k16_sa,
+        &q4k16_sb,
+        &q4k16_xs,
+        &q4k16_xm,
+        &q4k16_ws,
+        &q4k16_wm,
+        w_base,
+        x_q8,
+        x_sc,
+        x_sum,
+        out,
+        n_rows,
+        k_cols,
+        n_tok,
+    );
+}
+
+var q4k64_sa: [64 * 20]u32 addrspace(.shared) = undefined;
+var q4k64_sb: [64 * 20]u32 addrspace(.shared) = undefined;
+var q4k64_xs: [128]f32 addrspace(.shared) = undefined;
+var q4k64_xm: [128]f32 addrspace(.shared) = undefined;
+var q4k64_ws: [8 * 64]f32 addrspace(.shared) = undefined;
+var q4k64_wm: [8 * 64]f32 addrspace(.shared) = undefined;
+
+/// Native GGUF `Q4_K x Q8_1` `IMMA.16832` INT8 Tensor Core GEMM (`BM = 64, BN = 64, BK = 64`).
+/// Peak Tensor Core throughput for batched prefill (`n_tok > 16`).
+/// Grid: `(ceil(n_rows / 64), ceil(n_tok / 64), 1)`, Block: `(128, 1, 1)`.
+export fn glimmerGemmQ4kImma64(
+    w_base: [*]const u8,
+    x_q8: [*]const u32,
+    x_sc: [*]const f32,
+    x_sum: [*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    k_cols: u32,
+    n_tok: u32,
+) callconv(.kernel) void {
+    ops.imma_gemm.gemmQ4kImma(
+        .{ .bm = 64, .bn = 64, .stride_u32 = 20, .has_x_sum = true },
+        &q4k64_sa,
+        &q4k64_sb,
+        &q4k64_xs,
+        &q4k64_xm,
+        &q4k64_ws,
+        &q4k64_wm,
+        w_base,
+        x_q8,
+        x_sc,
+        x_sum,
+        out,
+        n_rows,
+        k_cols,
+        n_tok,
+    );
+}
+
 /// Generic fallback multi-row GEMM for non-Q4_K GGUF matrices (`fmt_code`: `8`=Q8_0, `1`=F16, `30`=BF16, `0`=F32).
 /// Grid: `(ceil(n_rows / 4), n_tok, 1)`, Block: `(128, 1, 1)`.
 export fn glimmerGemmGeneric(
@@ -1098,7 +1175,7 @@ export fn glimmerFullAttnReduce(
 // ============================================================================
 // 9. Per-Head Sigmoid Attention Output Gate + fused Q8_1 Quantization
 // ============================================================================
-// Grid: (n_tok, 1, 1), Block: (256, 1, 1) (8 warps).
+// Grid: (ceil(q_dim / 256), n_tok, 1), Block: (256, 1, 1) (8 warps = 8 Q8_1 blocks/CTA).
 // Computes y = attn_out * sigmoid(gate) and quantizes to block-32 Q8_1 for `o_proj`.
 
 export fn glimmerAttnOutputGateQ81(
@@ -1110,31 +1187,30 @@ export fn glimmerAttnOutputGateQ81(
     q_dim: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
-    const row: u32 = @workGroupId(0);
     const tid: u32 = @workItemId(0);
     const warp: u32 = tid >> 5;
     const lane: u32 = tid & 31;
-
     const n_blocks: u32 = q_dim >> 5;
+    const blk: u32 = @workGroupId(0) * 8 + warp;
+    if (blk >= n_blocks) return;
+
+    const row: u32 = @workGroupId(1);
     const a_row = attn_out + @as(usize, row) * q_dim;
     const g_row = gate + @as(usize, row) * q_dim;
     const dst_q = out_q8 + @as(usize, row) * (q_dim >> 2);
     const dst_sc = out_sc + @as(usize, row) * n_blocks;
     const dst_sm = out_sum + @as(usize, row) * n_blocks;
 
-    var blk: u32 = warp;
-    while (blk < n_blocks) : (blk += 8) {
-        const idx: u32 = blk * 32 + lane;
-        const y = a_row[idx] * prim.sigmoid(g_row[idx]);
-        a_row[idx] = y;
-        warpQuantQ81(y, dst_q, dst_sc, dst_sm, blk, lane);
-    }
+    const idx: u32 = blk * 32 + lane;
+    const y = a_row[idx] * prim.sigmoid(g_row[idx]);
+    a_row[idx] = y;
+    warpQuantQ81(y, dst_q, dst_sc, dst_sm, blk, lane);
 }
 
 // ============================================================================
 // 10. Fused SwiGLU (`silu(gate) * up`) + block-32 Q8_1 Quantization
 // ============================================================================
-// Grid: (n_tok, 1, 1), Block: (256, 1, 1) (8 warps).
+// Grid: (ceil(inter_dim / 256), n_tok, 1), Block: (256, 1, 1) (8 warps = 8 Q8_1 blocks/CTA).
 
 export fn glimmerSwigluQ81(
     gate: [*]f32,
@@ -1145,25 +1221,24 @@ export fn glimmerSwigluQ81(
     inter_dim: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
-    const row: u32 = @workGroupId(0);
     const tid: u32 = @workItemId(0);
     const warp: u32 = tid >> 5;
     const lane: u32 = tid & 31;
-
     const n_blocks: u32 = inter_dim >> 5;
+    const blk: u32 = @workGroupId(0) * 8 + warp;
+    if (blk >= n_blocks) return;
+
+    const row: u32 = @workGroupId(1);
     const g_row = gate + @as(usize, row) * inter_dim;
     const u_row = up + @as(usize, row) * inter_dim;
     const dst_q = out_q8 + @as(usize, row) * (inter_dim >> 2);
     const dst_sc = out_sc + @as(usize, row) * n_blocks;
     const dst_sm = out_sum + @as(usize, row) * n_blocks;
 
-    var blk: u32 = warp;
-    while (blk < n_blocks) : (blk += 8) {
-        const idx: u32 = blk * 32 + lane;
-        const y = prim.silu(g_row[idx]) * u_row[idx];
-        g_row[idx] = y;
-        warpQuantQ81(y, dst_q, dst_sc, dst_sm, blk, lane);
-    }
+    const idx: u32 = blk * 32 + lane;
+    const y = prim.silu(g_row[idx]) * u_row[idx];
+    g_row[idx] = y;
+    warpQuantQ81(y, dst_q, dst_sc, dst_sm, blk, lane);
 }
 
 // ============================================================================
@@ -1251,6 +1326,109 @@ export fn glimmerArgmaxStage2(
     const row_pv = part_val + @as(usize, tok) * 256;
     const row_pi = part_idx + @as(usize, tok) * 256;
     ops.reduce_argmax.argmaxStage2Top1(256, row_pv, row_pi, &out_idx[tok], &out_val[tok], tid, &argmax_smem_v, &argmax_smem_i);
+}
+
+var topk16_smem_v: [8]f32 addrspace(.shared) = undefined;
+var topk16_smem_i: [8]u32 addrspace(.shared) = undefined;
+var topk16_win_i: u32 addrspace(.shared) = undefined;
+
+/// Stage 1 of two-stage GPU Top-16 over vocabulary (`64` CTAs × `16` = `1024` candidates/row, `#154`).
+/// Uses a single `u32` per-thread bitmask (handles `vocab_size <= 524,288`) over L1-resident logits
+/// for **0 SASS register spills**.
+/// Grid: `(64, n_tok, 1)`, Block: `(256, 1, 1)`.
+export fn glimmerTopK16Stage1(
+    logits: [*]const f32,
+    part_val: [*]f32,
+    part_idx: [*]u32,
+    vocab_size: u32,
+) callconv(.kernel) void {
+    const gid: u32 = @workGroupId(0);
+    const tok: u32 = @workGroupId(1);
+    const tid: u32 = @workItemId(0);
+
+    const chunk: u32 = (vocab_size + 63) / 64;
+    const start: u32 = gid * chunk;
+    const end: u32 = @as(u32, @min(start + chunk, vocab_size));
+    const row = logits + @as(usize, tok) * vocab_size;
+    const dst_v = part_val + (@as(usize, tok) * 64 + gid) * 16;
+    const dst_i = part_idx + (@as(usize, tok) * 64 + gid) * 16;
+
+    var taken_mask: u32 = 0;
+    var k: u32 = 0;
+    while (k < 16) : (k += 1) {
+        var best: ops.reduce_argmax.Top1 = .{ .val = -1.0e30, .idx = 0xFFFF_FFFF };
+        var pos: u32 = start + tid;
+        var bit: u32 = 1;
+        while (pos < end) : ({
+            pos += 256;
+            bit <<= 1;
+        }) {
+            if ((taken_mask & bit) == 0) {
+                best = ops.reduce_argmax.mergeTop1(best, .{ .val = row[pos], .idx = pos });
+            }
+        }
+        const win = ops.reduce_argmax.blockReduceTop1(8, best, &topk16_smem_v, &topk16_smem_i, tid);
+        if (tid == 0) {
+            dst_v[k] = win.val;
+            dst_i[k] = win.idx;
+            topk16_win_i = win.idx;
+        }
+        barSync();
+        const w_idx = topk16_win_i;
+        if (w_idx >= start and w_idx < end) {
+            const rel: u32 = w_idx - start;
+            if ((rel & 255) == tid) {
+                const shift: u5 = @intCast(rel >> 8);
+                taken_mask |= (@as(u32, 1) << shift);
+            }
+        }
+    }
+}
+
+/// Stage 2 of two-stage GPU Top-16: merges `1024` Stage-1 candidates into exact global descending top-16.
+/// Grid: `(n_tok, 1, 1)`, Block: `(256, 1, 1)`.
+export fn glimmerTopK16Stage2(
+    part_val: [*]const f32,
+    part_idx: [*]const u32,
+    out_ids: [*]u32,
+    out_vals: [*]f32,
+) callconv(.kernel) void {
+    const tok: u32 = @workGroupId(0);
+    const tid: u32 = @workItemId(0);
+    const pv = part_val + @as(usize, tok) * 1024;
+    const pi = part_idx + @as(usize, tok) * 1024;
+    const oi = out_ids + @as(usize, tok) * 16;
+    const ov = out_vals + @as(usize, tok) * 16;
+
+    var local_v: [4]f32 = undefined;
+    var local_i: [4]u32 = undefined;
+    inline for (0..4) |j| {
+        const off: u32 = @as(u32, @intCast(j)) * 256 + tid;
+        local_v[j] = pv[off];
+        local_i[j] = pi[off];
+    }
+
+    var k: u32 = 0;
+    while (k < 16) : (k += 1) {
+        var best: ops.reduce_argmax.Top1 = .{ .val = -1.0e30, .idx = 0xFFFF_FFFF };
+        inline for (0..4) |j| {
+            best = ops.reduce_argmax.mergeTop1(best, .{ .val = local_v[j], .idx = local_i[j] });
+        }
+        const win = ops.reduce_argmax.blockReduceTop1(8, best, &topk16_smem_v, &topk16_smem_i, tid);
+        if (tid == 0) {
+            ov[k] = win.val;
+            oi[k] = win.idx;
+            topk16_win_i = win.idx;
+        }
+        barSync();
+        const w_idx = topk16_win_i;
+        inline for (0..4) |j| {
+            if (local_i[j] == w_idx) {
+                local_v[j] = -1.0e30;
+                local_i[j] = 0xFFFF_FFFF;
+            }
+        }
+    }
 }
 
 // ============================================================================

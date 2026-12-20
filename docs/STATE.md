@@ -163,35 +163,48 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    `19,744–20,309 MiB <= 22 GiB`, `0` PTX diff, `194.0 tok/s` live MTP),
    and unloads in **`< 1.5 s`** back to baseline with **`0 MiB` LLM VRAM / host RAM leak**.
 
-6. **Muse-Glimmer-1.5-30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, `src/glimmer/`, `#152`) & Generic DFlash-2 (`src/dflash/`, `#150`, `#151`)**:
+6. **Muse-Glimmer-1.5-30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, `src/glimmer/`, `#152`, `#154`) & Generic DFlash-2 (`src/dflash/`, `#150`, `#151`, `#154`)**:
    4th LLM architecture — 29.6B dense QAT INT4 `Q4_K` Transformer (`52` layers =
    `39` local `SWA-2048` + GPT-J RoPE + `13` global Full NoPE, GQA `16:1`,
    `embed_norm`, QK-Norm `3.87`, sigmoid output gate, sandwich RMSNorm,
    `202k` `o200k` BPE + ATEM multi-recipient reasoning/tool-calling protocol)
-   with **24 NVPTX kernels (`0` register spills / `0 B` stack)**, paired with
+   with **28 NVPTX kernels (`0` register spills / `0 B` stack)**, paired with
    the model-agnostic pure-Zig NVPTX **DFlash-2** block-diffusion speculative
-   drafter (`src/dflash/`, **16 NVPTX kernels, `0` spills**, Safetensors + GGUF
+   drafter (`src/dflash/`, **21 NVPTX kernels, `0` spills**, Safetensors + GGUF
    loaders, dynamic grouped causal conv, zero-VRAM mmap BF16 SIMD
    `CandidateSelector` + Tree-DFlash2) and daemon preset
    `configs/models.d/30-muse-glimmer.example.zon`:
    - **VRAM & 1M Context (`SealKV-Q4_1` + dynamic pool + host-mmap `token_embd` + `KvSnapshot`)**:
      `host_token_embd = true` saves **`-721 MiB`** VRAM (`14,225.7 MiB` weights,
      `0.00 ms` lookup cost); dynamic `64k -> 1M` `SealKV-Q4_1` Full-KV pool starts
-     at **`260.4 MiB`** (`65,536` ctx, **`19,178 MiB`** card VRAM with DFlash-2 /
-     **`17,635 MiB`** solo, leaving `4.36 GiB` headroom so full **`1M` SealKV
+     at **`260.4 MiB`** (`65,536` ctx, **`18,664 MiB`** card VRAM with DFlash-2 /
+     **`17,084 MiB`** solo, leaving `4.9 GiB` headroom so full **`1M` SealKV
      (`4.06 GiB`)** fits `<= 22 GiB`!), grows on demand (`64k -> 128k` verified
-     at `19,438 MiB`) and reclaims on session reset (`reclaimKvToInitial`);
-     host-RAM `KvSnapshot` saves in **`28.0 ms`** and restores in **`22.5 ms`**
-     (`81.8 MiB`) with exact post-restore top-1 parity.
-   - **Parity & Speed (`test-glimmer`, `test-nemochonk-dflash`)**:
-     Muse-Glimmer `W=8` and `W=16` match `W=1` to **`max_abs_diff = 0.000e0`**
-     (`16/16` top-1), coherent `W=1` decode at **`24.3–24.6 tok/s`** (`58.2 tok/s`
-     prefill, loads in `6.1–6.8 s`), `64/64` bit-exact `DFlash-2` (`W=16`) parity
-     (`1.85–1.91 tok/rd`); NemoChonk DFlash-2 live under `disable_native_mtp`
-     (`-944 MiB`, `.q8_0` `IMMA.16832` drafter `820 MiB + 128 MiB KV`, `<= 21.4 GiB`
-     card VRAM, `63/64` with 1-ULP tie). Pass-2 DFlash-2 acceptance parity,
-     Muse-Glimmer `Q4_K IMMA.16832` prefill/verify & Vision, and Qwen4 `W=8`
-     DFlash-2 decode loop are tracked in `#154`.
+     at `18,924 MiB`) and reclaims on session reset (`reclaimKvToInitial`);
+     host-RAM `KvSnapshot` saves in **`11.9 ms`** and restores in **`23.4 ms`**
+     (`89.1 MiB`) with exact post-restore top-1 parity.
+   - **Pass-2 `Q4_K IMMA.16832` & DFlash-2 (`test-glimmer`, `test-nemochonk-dflash`, `test-qwen4-dflash`, `#154`)**:
+     Superblock-coalesced bank-conflict-free `gemmQ4kImma16` (`BM=16, BN=32, BK=256`,
+     `0` spills, `1.788e-6` max diff vs `W=1`) + `gemmQ4kImma64` (`BM=64, BN=64`,
+     `0` spills) + parallel `glimmerSwigluQ81`/`glimmerAttnOutputGateQ81` + 0-spill
+     2-stage GPU Top-16 (`glimmerTopK16Stage1/2`) + exact `apply_target_softcap = false`
+     boosted Muse-Glimmer prefill **`11.6×` (`65.8 -> 765.7 tok/s`)**, `W=1` decode
+     to **`30.93 tok/s`** (LoRA `30.14 tok/s`), and DFlash-2 (`W=8`) to **`40.83 tok/s`
+     (`1.32×` net speedup over `W=1`, `2.70–2.86 tok/rd`, `draft=9.6 ms / verify=55.3 ms / ingest=0.8 ms`, `18,664 MiB <= 22 GiB`)**.
+     `Qwen4DFlashBridge` (`src/serve/dflash_hooks.zig`, `solo_dflash.zig`, `test-qwen4-dflash`)
+     integrates `incoai/Qwen4-35B-A3B-DFlash2` (`W=8`, pre-layer `[19,23,27,31,35]`
+     4-stream mHC mean taps, `0` Qwen4 PTX diff, `64/64` bit-exact parity,
+     `1.66–2.74 tok/rd`, `49.9–88.0 tok/s`, `22,446 MiB <= 22 GiB`); on sparse MoE
+     (`8/128` Qwen4, `10/128` NemoChonk) native `blk.40` MTP (`194–343 tok/s`) and
+     NemoChonk MTP-2/Adaptive (`112–123.6 tok/s`) remain the faster defaults due to
+     `W=8` unique-expert amplification (`verify=18.3 ms` vs `W=1` `7.4 ms`).
+   - **Muse-Glimmer Vision (`src/vision/glimmer_vision.zig`, `glimmer_vision_kernels.zig`, `#154`)**:
+     Ephemeral layer-streamed pure-Zig NVPTX ViT-G/14 (`50` layers, `Q4_1`/`Q8_0`
+     `IMMA.16832`, 2D NeoX RoPE `(w+1,h+1)`, window+full attn, `2×2` channel-major
+     pixel shuffle, 3-layer `BF16` TF32 projector `6144->4096->4096->6656`, weightless
+     `perception_emb_norm`, **11 NVPTX kernels, `0` spills**). Verified E2E in
+     `test-glimmer` (`emb_rms = 1.0000`, `224×224 -> 64` visual tokens in `835.9 ms`,
+     **`0 MiB` VRAM at rest** under `VramArbiter`, exact `"red"` visual QA answer).
 7. **Generic LoRA Adapter Abstraction (`src/weights/lora.zig`, `--lora` / `--lora-scale` / `--lora-mode`, `#153`)**:
    Model-agnostic PEFT (`.safetensors` + `adapter_config.json`, `rslora`,
    `rank_pattern`, `alpha_pattern`) and GGUF LoRA (`general.type == "adapter"`)

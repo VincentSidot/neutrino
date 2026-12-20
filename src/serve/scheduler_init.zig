@@ -14,6 +14,8 @@ const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const common = @import("common.zig");
+const dflash_hooks = @import("dflash_hooks.zig");
+const spec_mod = @import("spec.zig");
 const slot_ops = @import("slot_ops.zig");
 const types = @import("scheduler_types.zig");
 
@@ -125,7 +127,7 @@ pub fn init(
 
     const t_mtp0 = std.Io.Clock.awake.now(io);
 
-    var use_mtp = config.enable_mtp and mtp_images != null and max_rows > 1;
+    var use_mtp = config.enable_mtp and config.dflash_path == null and mtp_images != null and max_rows > 1;
     if (use_mtp) {
         common.verifyDraftCompatible(&header, main_model, mtp_model, &diag) catch |err| {
             log.warn("GGUF lacks compatible blk.40 MTP tensors ({t}); disabling MTP", .{err});
@@ -160,6 +162,26 @@ pub fn init(
         try mtp_gpu.?.setRows(1);
         try mtp_gpu.?.reset();
         try mtp_gpu.?.run(.phases_graph);
+    }
+    var dflash_bridge: if (spec == spec_mod.qwen4) ?dflash_hooks.Qwen4DFlashBridge(main_layout) else void =
+        if (comptime spec == spec_mod.qwen4) null else @as(void, {});
+    errdefer if (comptime spec == spec_mod.qwen4) {
+        if (dflash_bridge) |*df| df.deinit();
+    };
+    if (comptime spec == spec_mod.qwen4) {
+        if (config.dflash_path) |dp| {
+            dflash_bridge = dflash_hooks.Qwen4DFlashBridge(main_layout).init(
+                gpa,
+                io,
+                &main_gpu,
+                dp,
+                max_rows,
+                config.vram_limit,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CallbackFailed,
+            };
+        }
     }
     const t_mtp_ms = @as(f64, @floatFromInt(t_mtp0.untilNow(io, .awake).toNanoseconds())) / 1.0e6;
 
@@ -320,6 +342,7 @@ pub fn init(
         .main_gpu = main_gpu,
         .prefill_gpu = prefill_gpu,
         .mtp_gpu = mtp_gpu,
+        .dflash_bridge = dflash_bridge,
         .prev_h_dev = prev_h_dev,
         .catchup_graphs = catchup_graphs,
         .pool = pool,
@@ -377,6 +400,9 @@ pub fn deinit(self: anytype) void {
         slot.* = null;
     }
     if (self.prev_h_dev != 0) release(cuda.memory.free(self.prev_h_dev));
+    if (comptime spec == spec_mod.qwen4) {
+        if (self.dflash_bridge) |*df| df.deinit();
+    }
     if (self.mtp_gpu) |*m| m.deinit();
     if (self.prefill_gpu) |*p| p.deinit();
     self.main_gpu.deinit();

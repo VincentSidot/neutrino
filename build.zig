@@ -112,6 +112,13 @@ pub fn build(b: *std.Build) void {
         .register_steps = true,
         .all_kernels_step = model_kernels.all_kernels_step,
     }).image;
+    const glimmer_vision_image = nvptx.compileAuxKernel(b, gpu_target, aux_prim_mod, has_ptxas, use_cubin, .{
+        .tag = "glimmer_vision",
+        .src_path = "src/vision/glimmer_vision_kernels.zig",
+        .label = "Muse-Glimmer Vision",
+        .register_steps = true,
+        .all_kernels_step = model_kernels.all_kernels_step,
+    }).image;
     const image_gen_image = nvptx.compileAuxKernel(b, gpu_target, aux_prim_mod, has_ptxas, use_cubin, .{
         .tag = "image_gen",
         .src_path = "src/image_gen/kernels.zig",
@@ -200,6 +207,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "cuda", .module = cuda_mod }, .{ .name = "weights", .module = weights_mod } },
     });
     vision_mod.addAnonymousImport("pixtral_vision_kernel_image", .{ .root_source_file = pixtral_vision_image });
+    vision_mod.addAnonymousImport("glimmer_vision_kernel_image", .{ .root_source_file = glimmer_vision_image });
     const image_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/image_gen/root.zig"),
         .target = target,

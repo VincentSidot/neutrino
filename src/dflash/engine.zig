@@ -173,6 +173,8 @@ const KernelFns = struct {
     gemm_q8_64: cuda.Function,
     gemm_q4: cuda.Function,
     gemm_q4k: cuda.Function,
+    gemm_q4k_16: cuda.Function,
+    gemm_q4k_64: cuda.Function,
     swiglu_q8: cuda.Function,
     add_residual: cuda.Function,
 
@@ -196,6 +198,8 @@ const KernelFns = struct {
             .gemm_q8_64 = try module.function("dflashGemmQ8Imma64"),
             .gemm_q4 = try module.function("dflashGemmQ4"),
             .gemm_q4k = try module.function("dflashGemmQ4K"),
+            .gemm_q4k_16 = try module.function("dflashGemmQ4kImma16"),
+            .gemm_q4k_64 = try module.function("dflashGemmQ4kImma64"),
             .swiglu_q8 = try module.function("dflashSwigluQuantQ8"),
             .add_residual = try module.function("dflashAddResidual"),
         };
@@ -428,6 +432,11 @@ pub const DFlash2Engine = struct {
     pub fn rollbackKv(self: *DFlash2Engine, new_ctx_len: u32) Error!void {
         if (new_ctx_len > self.ctx_len) return error.InvalidRollback;
         self.ctx_len = new_ctx_len;
+    }
+
+    /// Looks up an auxiliary kernel function from the already-loaded DFlash-2 NVPTX module.
+    pub fn kernelFn(self: *const DFlash2Engine, name: [:0]const u8) cuda.Error!cuda.Function {
+        return self.kernels.module.function(name);
     }
 
     /// Projects `n_tokens` contiguous target hidden-state taps (`[n_tokens, fcInDim()]` FP32
@@ -886,11 +895,25 @@ pub const DFlash2Engine = struct {
                 );
             },
             .q4_k => {
-                try cuda.launch(
-                    self.kernels.gemm_q4k,
-                    .{ .grid = .{ .x = (n_rows + 3) / 4, .y = (n_tok + 3) / 4 }, .block = .{ .x = 128 }, .stream = self.stream },
-                    .{ w_ptr, x_q8, x_sc, out_ptr, n_rows, k_cols, n_tok },
-                );
+                if (n_tok <= 1) {
+                    try cuda.launch(
+                        self.kernels.gemm_q4k,
+                        .{ .grid = .{ .x = (n_rows + 3) / 4, .y = (n_tok + 3) / 4 }, .block = .{ .x = 128 }, .stream = self.stream },
+                        .{ w_ptr, x_q8, x_sc, out_ptr, n_rows, k_cols, n_tok },
+                    );
+                } else if (n_tok <= 16) {
+                    try cuda.launch(
+                        self.kernels.gemm_q4k_16,
+                        .{ .grid = .{ .x = (n_rows + 31) / 32, .y = (n_tok + 15) / 16 }, .block = .{ .x = 128 }, .stream = self.stream },
+                        .{ w_ptr, x_q8, x_sc, out_ptr, n_rows, k_cols, n_tok },
+                    );
+                } else {
+                    try cuda.launch(
+                        self.kernels.gemm_q4k_64,
+                        .{ .grid = .{ .x = (n_rows + 63) / 64, .y = (n_tok + 63) / 64 }, .block = .{ .x = 128 }, .stream = self.stream },
+                        .{ w_ptr, x_q8, x_sc, out_ptr, n_rows, k_cols, n_tok },
+                    );
+                }
             },
         }
     }

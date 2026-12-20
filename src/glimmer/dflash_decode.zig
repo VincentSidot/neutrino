@@ -50,6 +50,8 @@ pub const DFlashBridge = struct {
     draft_logits_host: []f32,
     /// True when the DFlash GGUF omitted target softcap/multiplier so `lm_head` applies them.
     apply_target_softcap: bool,
+    /// Whether to apply Muse-Glimmer `embed_norm` to anchor & mask embeddings.
+    apply_embed_norm: bool = false,
 
     /// Loads the DFlash-2 drafter checkpoint, allocates the reusable GPU tap buffer under
     /// `vram_ceiling_bytes`, and caches the raw un-normalized embedding of `mask_token_id`.
@@ -97,7 +99,10 @@ pub const DFlashBridge = struct {
         // Cache raw un-normalized mask token embedding once (`apply_norm = 0`).
         try eng.lookupRawEmbed(dc.mask_token_id, mask_embed);
 
-        const apply_target_softcap = (dc.final_logit_softcapping == null and dc.output_multiplier == 1.0);
+        // DFlash-2 computes raw `lm_head(final_h)` logits and applies ONLY `draft_config`'s
+        // own `output_multiplier` / `final_logit_softcapping` (never the target's softcap,
+        // which would crush unary logits relative to CandidateSelector bilinear scores; #154).
+        const apply_target_softcap = false;
         log.info("Muse-Glimmer DFlash-2 bridge ready: block={d} top_k={d} mask_id={d} taps={d:.2} MiB drafter={d:.1} MiB", .{
             dc.block_size,
             dc.selector_top_k,
@@ -187,11 +192,15 @@ pub const DFlashBridge = struct {
         self: *DFlashBridge,
         eng: *GlimmerEngine,
         anchor_token_id: u32,
+        max_slots: u32,
         greedy: bool,
         temperature: f32,
         uniforms: []const f32,
     ) Error!dflash.DraftOutput {
-        try eng.lookupRawEmbed(anchor_token_id, self.anchor_embed);
+        try eng.lookupEmbed(anchor_token_id, self.apply_embed_norm, self.anchor_embed);
+        if (self.apply_embed_norm) {
+            try eng.lookupEmbed(self.drafter.config().mask_token_id, true, self.mask_embed);
+        }
 
         var cb_ctx: LmHeadCtx = .{
             .eng = eng,
@@ -207,6 +216,7 @@ pub const DFlashBridge = struct {
                 .topKFn = LmHeadCtx.topKFn,
             },
             .new_ctx_taps = null,
+            .max_slots = max_slots,
             .mode = .{
                 .linear = .{
                     .greedy = greedy,
@@ -233,6 +243,10 @@ const LmHeadCtx = struct {
         out_logits: []f32,
     ) anyerror!void {
         const self: *LmHeadCtx = @ptrCast(@alignCast(ctx));
+        if (top_k == 16 and n_slots <= 16) {
+            try self.eng.projectLmHeadTopK16(hidden_dev, n_slots, self.apply_softcap, out_ids, out_logits);
+            return;
+        }
         const v: usize = self.eng.cfg.vocab_size;
         try self.eng.projectLmHeadLogits(hidden_dev, n_slots, self.apply_softcap, self.logits_host);
         for (0..n_slots) |s| {

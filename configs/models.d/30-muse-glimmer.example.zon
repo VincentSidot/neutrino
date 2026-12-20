@@ -2,12 +2,14 @@
 // Copy to `~/.config/neutrino/models.d/30-muse-glimmer.zon` and adjust paths.
 .{
     .id = "muse-glimmer-1.5-30b",
-    .description = "Muse-Glimmer-1.5-30B (QAT INT4 Q4_K, 1M SealKV-Q4_1, host-mmap token_embd)",
+    .description = "Muse-Glimmer-1.5-30B (QAT INT4 Q4_K, DFlash-2, Vision 0 MiB, 1M SealKV-Q4_1)",
     .reasoning_effort = "high",
     .glimmer = .{
         .model = "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-GGUF/snapshots/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-        // Optional DFlash-2 W=16 drafter (leave null until Pass-2 IMMA.16832 verify/acceptance lands):
-        // .dflash_path = "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-GGUF/snapshots/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        // Optional DFlash-2 W=8..16 drafter (40.8 tok/s = 1.32x vs W=1, #154):
+        .dflash_path = "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-GGUF/snapshots/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        // Optional ephemeral Vision mmproj (0 MiB VRAM at rest under VramArbiter, #154):
+        .mmproj = "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-GGUF/snapshots/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
         // Optional runtime FP16 LoRA adapter (~29.7 MiB VRAM, preserves Q4_K QAT calibration, `#153`):
         // .lora = "~/.cache/huggingface/hub/models--meepen--Muse-Glimmer-1.5-30B-heretic-v2-lora/snapshots/<rev>",
         // .lora_scale = 1.0,
@@ -16,6 +18,6 @@
         .initial_kv_cap = 65_536,
         .kv_mode = "sealkv_q4_1",
         .host_token_embd = true,
-        .prefill_chunk = 64,
+        .prefill_chunk = 256,
     },
 }

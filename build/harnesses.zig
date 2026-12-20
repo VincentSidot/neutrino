@@ -244,6 +244,8 @@ pub fn configure(b: *std.Build, ctx: Context) void {
                 .{ .name = "cuda", .module = ctx.cuda_mod },
                 .{ .name = "glimmer", .module = ctx.glimmer_mod },
                 .{ .name = "dflash", .module = ctx.dflash_mod },
+                .{ .name = "vision", .module = ctx.vision_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
             },
         });
         const glimmer_test_bin = b.addTest(.{ .name = "glimmer-gpu", .root_module = glimmer_test_mod });
@@ -441,6 +443,7 @@ pub fn configure(b: *std.Build, ctx: Context) void {
     };
     for ([_]Qwen4TestSpec{
         .{ .name = "qwen4-mtp", .step = "test-qwen4-mtp", .about = "Verify and benchmark Qwen4 native MTP (blk.40) lossless speculative decoding (GPU)", .src = "tests/qwen4_mtp.zig", .imports = &core_imports, .has_mtp_opts = true, .img_mtp = true },
+        .{ .name = "qwen4-dflash", .step = "test-qwen4-dflash", .about = "Verify and benchmark Qwen4 DFlash-2 W=8 lossless speculative decoding (GPU)", .src = "tests/qwen4_dflash.zig", .imports = &(core_imports ++ [_]std.Build.Module.Import{ .{ .name = "tokenizer", .module = ctx.tokenizer_mod }, .{ .name = "serve", .module = ctx.serve_mod } }) },
         .{ .name = "qwen4-prefill", .step = "test-qwen4-prefill", .about = "Verify and benchmark Qwen4 batched prefill (GPU)", .src = "tests/qwen4_prefill.zig", .imports = &core_imports, .img_mtp = true, .img_prefill = true, .img_mtp_prefill = true },
         .{ .name = "qwen4-kv2tier", .step = "test-qwen4-kv2tier", .about = "Verify 2-tier KV bit-exactness and benchmark 256k-1M decode (GPU)", .src = "tests/qwen4_kv2tier.zig", .imports = &core_imports },
         .{ .name = "qwen4-multiclient", .step = "test-qwen4-multiclient", .about = "Verify paged multi-client 1M ctx bit-exactness and free fork (GPU)", .src = "tests/qwen4_multiclient.zig", .imports = &(core_imports ++ [_]std.Build.Module.Import{ .{ .name = "model", .module = ctx.model_mod }, .{ .name = "blocks", .module = ctx.blocks_mod } }), .img_prefill = true },

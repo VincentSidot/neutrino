@@ -236,6 +236,21 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         b.step("build-test-nemochonk-dflash", "Compile NemoChonk DFlash-2 GPU parity & benchmark harness without running GPU (#150/#151)").dependOn(&nc_dflash_test.step);
         b.step("test-nemochonk-dflash", "Validate NemoChonk-Nano-95B-A7B + DFlash-2 lossless parity and decode speed on RTX 3090 (#150/#151)").dependOn(&nc_dflash_run.step);
 
+        const nc_ms_mod = b.createModule(.{
+            .root_source_file = b.path("src/nemochonk/test_multislot.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+            },
+        });
+        const nc_ms_test = b.addTest(.{ .name = "nemochonk-multislot", .root_module = nc_ms_mod });
+        const nc_ms_run = b.addRunArtifact(nc_ms_test);
+        nc_ms_run.has_side_effects = true;
+        b.step("test-nemochonk-multislot", "A/B evaluate NemoChonk-95B multi-slot B=2..4 vs sequential Adaptive MTP on RTX 3090 (#133)").dependOn(&nc_ms_run.step);
+
         const glimmer_test_mod = b.createModule(.{
             .root_source_file = b.path("src/glimmer/test_main.zig"),
             .target = ctx.target,

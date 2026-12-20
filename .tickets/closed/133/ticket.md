@@ -1,7 +1,7 @@
 ---
 id: 133
 title: NemoChonk: R&D LaTER latent_steps & multi-slot decode A/B evaluation
-status: OPEN
+status: CLOSED
 priority: low
 area: runtime
 target: nemochonk-parity
@@ -27,6 +27,8 @@ created: 2026-12-18
 
 - 2026-12-18 created (OPEN)
 - 2026-12-19 note: Track 1 (LaTER latent_steps): GO — implemented in src/nemochonk/later.zig + engine.stepEmbed + ServeAdapter/NemoChonkBackend (0 kernel/PTX changes, 71 us GPU Top-K64 soft-embed + MTP KV sync + [THINK]-aware handoff). Verified via zig build test-nemochonk-later (21,873 MiB <= 22 GiB, stepEmbed bit-exact vs stepToken, MTP-2 intact ~72-77%): across 6 reasoning cases, L=0=5/6 (1273 tok), L=8 T=1.0=6/6 (1235 tok), L=16 T=1.0=4/6 (sharp greedy drift), L=16 T=1.6=6/6 (1139 tok, -10.5% emitted tokens). Track 2 (multi-slot B=2..4 A/B) remains open.
+- 2026-12-20 note: Track 2 (multi-slot B=2..4 A/B): NO-GO (src/nemochonk/test_multislot.zig, zig build test-nemochonk-multislot -Doptimize=ReleaseFast). RTX 3090 55-57 C, 21,289-21,360 MiB <= 22 GiB, 4,197 hot slabs, 4 unrelated agent prompts (prose/code/math/sys, 128 tok/agent) with 4-prompt warmup + alternating Seq-A1/A2 + ground-truth independent router_ids[28][10] traces: B=1 uniq=10.00/10 (6.86 hot, 3.14 cold), B=2 uniq=19.46/20 (12.61 hot, 6.85 cold, 2.7% overlap), B=4 uniq=36.85/40 (24.10 hot, 12.75 cold, 7.9% overlap, 4.06x cold CPU amplification). Baseline Seq B=1 + Adaptive MTP mean = 51.69 tok/s (A1=48.58, A2=54.81, acc=1.97-2.03 tok/rd, hot=76.7-77.7%, cpu_wait=20.51-23.95 ms/rd; math reaches 80.22 tok/s and longer single-domain turns reach 106-123 tok/s). Even under a 0-MiB extra-slot-VRAM upper bound (ignoring 3x246..894 MiB extra GDP+KV slab loss and per-slot gather overhead), Coherent B=2 projects 41.90 tok/s (-18.9%, 20.95/slot) and Coherent B=4 projects 63.51 tok/s (+22.9%, 15.88/slot) -- both fail the >= +25% GO threshold. Keep max_slots=1 + Adaptive MTP + #129 zero-VRAM CoW /v1/sessions fork/merge on NemoChonk; use 100%-resident Qwen4-35B (305 tok/s @ B=4) for concurrent multi-slot batching.
+- 2026-12-20 OPEN -> CLOSED
 
 ## Attachments
 

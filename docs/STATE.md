@@ -139,6 +139,17 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `IDP.4A`, `IMMA.16832`, fused GDP/MQA/MoE Q8 GEMVs, plus `71.5–84.5 us` 2-stage radix GPU Top-K64); verified against official
      PyTorch BF16+MXFP4 reference (`block_0..39 cos 0.99997..0.99957`,
      `final_norm cos 0.99968`, logits **`KL = 0.001077`** F16 / **`0.001263`** SealKV / `0.00282` Q8_0).
+   - **Multi-Slot Decode A/B (`#133` Track 2 — `test-nemochonk-multislot`, NO-GO)**:
+     Across 4 unrelated coherent agent prompts (`prose`/`code`/`math`/`sys`, 128 tok/agent,
+     RTX 3090 `55–57 °C`, `21,289–21,360 MiB <= 22 GiB`, `4,197` hot slabs), ground-truth
+     independent `router_ids[28][10]` traces show only `2.7 %` (`B=2`: `19.46/20` uniq, `6.85` cold/L)
+     to `7.9 %` (`B=4`: `36.85/40` uniq, `12.75` cold/L) cross-agent expert overlap (`4.06×` cold CPU
+     amplification vs `B=1` `3.14` cold/L). Even under a `0 MiB` extra-slot-VRAM upper bound,
+     coherent `B=2` (`41.90 tok/s`, **`-18.9 %`**) and `B=4` (`63.51 tok/s`, **`+22.9 %`**,
+     `15.88 tok/s/slot`) both fail the `>= +25 %` GO criterion against alternating sequential
+     `B=1 + Adaptive MTP` (`51.69 tok/s` mean: `A1=48.58`, `A2=54.81`, `1.97–2.03 tok/rd`; `80–123 tok/s`
+     on longer single-domain turns). Production multi-agent serving keeps `max_slots = 1` +
+     Adaptive MTP + zero-VRAM host-RAM CoW `/v1/sessions` fork/merge (`#129`).
 4. **Inkling 2 Mini (`-Dtarget-model=inkling2_mini`, original target)**: steps
    1–6 closed (`98 tok/s`, `1.65x llama.cpp`); step 7 has bit-exact multi-row
    passes (`-Dmax-rows=4`) and stand-in draft transactions (`docs/design/step7.md`).
@@ -518,6 +529,14 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
 - **Auxiliary GPU residency (`#72`)**: every non-LLM engine (Vision, STT, TTS,
   Jev-Tiny, Image Gen) keeps **`0 MiB` VRAM at rest** and allocates/evicts via
   `VramArbiter` (`--vram-ceiling`, idle TTL, or ephemeral stage-by-stage drop).
+- **NemoChonk multi-slot decode (`#133` Track 2)**: **NO-GO** — concurrent
+  unrelated agents amplify cold CPU MXFP4 experts nearly linearly (`3.14 -> 6.85
+  -> 12.75` unique cold/L across `B=1/2/4`), so `B=2` (`-18.9 %`) and even the
+  0-VRAM-penalty `B=4` upper bound (`+22.9 %`, `15.88 tok/s/slot`) miss the
+  `>= +25 %` threshold vs `Seq B=1 + Adaptive MTP` (`51.69 tok/s` mixed /
+  `106–123 tok/s` warm); keep `max_slots=1` + Adaptive MTP + `#129` CoW branch
+  fork/merge on NemoChonk and use 100%-resident Qwen4-35B (`305 tok/s` @ `B=4`)
+  for concurrent multi-slot batching.
 
 ### Known holes
 - **Qwen4 kernel audit (`#57`)**: **closed** (`2026-12-15`, 100% line-by-line audit across 26 files / 18,053 lines; fixed missing `.memory = true` clobbers on `bar.sync`/`atom.global.acq_rel`, `qsaKvFill` solo `live >= 5` off-by-one guard, `ctx.zig` `stateRows()`, `prim.floatGemv` `u64` offset, `ops/attn` `align(2)`, and `ple.zig` `io_uring` CQE drain; full Inkling + Qwen4 `tools/check.py` green). Remaining minor notes tracked in `#57`: dead `moeTopKWarp` cleanup, `moe_exp_active` explicit width, and `gdnDeltaUpdateSq` distinct-slot-per-row invariant in multi-client mode.

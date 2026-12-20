@@ -510,58 +510,193 @@ pub const TekkenTokenizer = struct {
     }
 };
 
-fn isAsciiAlpha(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c >= 0x80;
+const CpClass = enum {
+    upper,
+    lower,
+    other_letter, // \p{Lo}, \p{Lm}, \p{M}: matches both upper-like and lower-like runs
+    digit,
+    newline,
+    space, // whitespace other than \r / \n
+    other, // punctuation & symbols
+};
+
+const DecodedCp = struct {
+    cp: u21,
+    len: u3,
+    class: CpClass,
+};
+
+fn classifyCp(cp: u21) CpClass {
+    if (cp < 0x80) {
+        return switch (@as(u8, @intCast(cp))) {
+            'A'...'Z' => .upper,
+            'a'...'z' => .lower,
+            '0'...'9' => .digit,
+            '\r', '\n' => .newline,
+            ' ', '\t', 0x0B, 0x0C => .space,
+            else => .other,
+        };
+    }
+    // Common Unicode whitespace
+    if (cp == 0x00A0 or (cp >= 0x2000 and cp <= 0x200A) or cp == 0x202F or cp == 0x205F or cp == 0x3000) {
+        return .space;
+    }
+    if (cp == 0x0085 or cp == 0x2028 or cp == 0x2029) return .newline;
+    // Latin-1 Supplement punctuation/symbols vs letters
+    if (cp < 0x00C0) return .other;
+    if (cp <= 0x00FF) {
+        if (cp == 0x00D7 or cp == 0x00F7) return .other; // ×, ÷
+        if (cp <= 0x00DE) return .upper;
+        return .lower;
+    }
+    // General punctuation, math, arrows, box drawing, dingbats, emojis -> punctuation/symbols
+    if ((cp >= 0x2000 and cp <= 0x2BFF) or (cp >= 0x3001 and cp <= 0x303F) or cp >= 0x1F000) {
+        return .other;
+    }
+    // Remaining non-ASCII scripts (Latin Extended, Greek, Cyrillic, CJK, combining marks)
+    return .other_letter;
 }
 
-fn isAsciiDigit(c: u8) bool {
-    return c >= '0' and c <= '9';
+fn decodeCpAt(s: []const u8, pos: usize) DecodedCp {
+    const b0 = s[pos];
+    if (b0 < 0x80) {
+        return .{ .cp = b0, .len = 1, .class = classifyCp(b0) };
+    }
+    const seq_len: usize = std.unicode.utf8ByteSequenceLength(b0) catch {
+        return .{ .cp = 0xFFFD, .len = 1, .class = .other };
+    };
+    if (pos + seq_len > s.len) {
+        return .{ .cp = 0xFFFD, .len = 1, .class = .other };
+    }
+    const cp: u21 = switch (seq_len) {
+        2 => std.unicode.utf8Decode2(s[pos..][0..2].*) catch return .{ .cp = 0xFFFD, .len = 1, .class = .other },
+        3 => std.unicode.utf8Decode3(s[pos..][0..3].*) catch return .{ .cp = 0xFFFD, .len = 1, .class = .other },
+        4 => std.unicode.utf8Decode4(s[pos..][0..4].*) catch return .{ .cp = 0xFFFD, .len = 1, .class = .other },
+        else => return .{ .cp = 0xFFFD, .len = 1, .class = .other },
+    };
+    return .{ .cp = cp, .len = @intCast(seq_len), .class = classifyCp(cp) };
 }
 
-fn isSpace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+fn isLetterClass(c: CpClass) bool {
+    return c == .upper or c == .lower or c == .other_letter;
 }
 
-/// Fast ASCII+UTF-8 pre-tokenizer approximating Tekken's regex pattern.
+fn isUpperLike(c: CpClass) bool {
+    return c == .upper or c == .other_letter;
+}
+
+fn isLowerLike(c: CpClass) bool {
+    return c == .lower or c == .other_letter;
+}
+
+fn isWhitespaceClass(c: CpClass) bool {
+    return c == .space or c == .newline;
+}
+
+fn isWordPrefixClass(c: CpClass) bool {
+    return c != .newline and !isLetterClass(c) and c != .digit;
+}
+
+/// Exact Tekken v15 pre-tokenizer matching `tekken.json`'s `config.pattern`:
+///   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+/// | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+/// | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+/// |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+/// | \s*[\r\n]+ | \s+(?!\S) | \s+
+///
+/// Faithfully merges ` ?<punct>` (e.g. `" ="`, `" ("`, `" -"`, `" '"`) into single
+/// chunks so code and tool results never emit spurious standalone space tokens.
 fn nextChunkEnd(s: []const u8, start: usize) usize {
     const n = s.len;
-    const c0 = s[start];
-    // Optional leading space + word
-    if (c0 == ' ' and start + 1 < n and isAsciiAlpha(s[start + 1])) {
-        var i = start + 2;
-        while (i < n and isAsciiAlpha(s[i])) : (i += 1) {}
-        return i;
-    }
-    if (isAsciiAlpha(c0)) {
-        var i = start + 1;
-        while (i < n and isAsciiAlpha(s[i])) : (i += 1) {}
-        return i;
-    }
-    // 1..3 digits
-    if (isAsciiDigit(c0)) {
-        var i = start + 1;
-        while (i < n and i - start < 3 and isAsciiDigit(s[i])) : (i += 1) {}
-        return i;
-    }
-    // Newlines
-    if (c0 == '\r' or c0 == '\n') {
-        var i = start + 1;
-        while (i < n and (s[i] == '\r' or s[i] == '\n')) : (i += 1) {}
-        return i;
-    }
-    // Whitespace run (keep trailing space attached to next word)
-    if (isSpace(c0)) {
-        var i = start + 1;
-        while (i < n and (s[i] == ' ' or s[i] == '\t')) : (i += 1) {}
-        if (i - start > 1 and i < n and s[i - 1] == ' ' and isAsciiAlpha(s[i])) {
-            return i - 1;
+    const d0 = decodeCpAt(s, start);
+
+    // Branches 1 & 2: optional non-[\r\n\p{L}\p{N}] prefix + letter word.
+    {
+        const body_start: usize = if (isWordPrefixClass(d0.class)) start + d0.len else start;
+        if (body_start < n) {
+            const first = decodeCpAt(s, body_start);
+            if (isLetterClass(first.class)) {
+                // Branch 1: [\p{Lu}\p{Lo}\p{M}]*[\p{Ll}\p{Lo}\p{M}]+
+                var i = body_start;
+                while (i < n) {
+                    const d = decodeCpAt(s, i);
+                    if (!isUpperLike(d.class)) break;
+                    i += d.len;
+                }
+                const after_upper = i;
+                while (i < n) {
+                    const d = decodeCpAt(s, i);
+                    if (!isLowerLike(d.class)) break;
+                    i += d.len;
+                }
+                if (i > after_upper) return i;
+                // If upper_like consumed `other_letter`s (e.g. CJK) that also satisfy lower_like:
+                if (after_upper > body_start) {
+                    // Check if at least the last char in upper_like was `other_letter` (Branch 1)
+                    // or pure upper (Branch 2): both return `after_upper`!
+                    return after_upper;
+                }
+            }
         }
+    }
+
+    // Branches 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+    if (d0.class == .digit) {
+        var i = start;
+        var count: usize = 0;
+        while (i < n) {
+            const d = decodeCpAt(s, i);
+            if (d.class != .digit) break;
+            i += d.len;
+            count += 1;
+        }
+        const take: usize = if (count % 3 == 0) 3 else count % 3;
+        var end = start;
+        for (0..take) |_| {
+            end += decodeCpAt(s, end).len;
+        }
+        return end;
+    }
+
+    // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    {
+        const punct_start: usize = if (d0.cp == ' ') start + 1 else start;
+        if (punct_start < n) {
+            const p0 = decodeCpAt(s, punct_start);
+            if (p0.class == .other) {
+                var i = punct_start + p0.len;
+                while (i < n) {
+                    const d = decodeCpAt(s, i);
+                    if (d.class != .other) break;
+                    i += d.len;
+                }
+                while (i < n and (s[i] == '\r' or s[i] == '\n' or s[i] == '/')) : (i += 1) {}
+                return i;
+            }
+        }
+    }
+
+    // Branches 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (isWhitespaceClass(d0.class)) {
+        var i = start;
+        var last_nl_end: usize = 0;
+        var prev_ws_start: usize = start;
+        while (i < n) {
+            const d = decodeCpAt(s, i);
+            if (!isWhitespaceClass(d.class)) break;
+            prev_ws_start = i;
+            i += d.len;
+            if (d.class == .newline) last_nl_end = i;
+        }
+        // Branch 6: \s*[\r\n]+
+        if (last_nl_end > start) return last_nl_end;
+        // Branch 7: \s+(?!\S) — keep trailing space attached to following non-space chunk
+        if (i < n and prev_ws_start > start) return prev_ws_start;
+        // Branch 8: \s+
         return i;
     }
-    // Punctuation run (optional leading space already handled if space+punct)
-    var i = start + 1;
-    while (i < n and !isAsciiAlpha(s[i]) and !isAsciiDigit(s[i]) and !isSpace(s[i])) : (i += 1) {}
-    return i;
+
+    return start + d0.len;
 }
 
 /// Zero-allocation incremental UTF-8 decoder buffering incomplete multi-byte
@@ -1311,4 +1446,62 @@ test "TekkenTokenizer encodeChatMultimodal and expandImagePlaceholders emit exac
     const inst_pos = std.mem.findScalar(u32, direct, tok.inst_open_id).?;
     const expected_grid = [_]u32{ 10, 10, 10, 12, 10, 10, 10, 13 };
     try std.testing.expectEqualSlices(u32, &expected_grid, direct[inst_pos + 1 ..][0..expected_grid.len]);
+}
+
+test "Tekken v15 nextChunkEnd merges space+punct, splits camelCase, and preserves double-space distinction" {
+    const collect = struct {
+        fn run(gpa: Allocator, s: []const u8) ![]const []const u8 {
+            var chunks: std.ArrayList([]const u8) = .empty;
+            errdefer chunks.deinit(gpa);
+            var pos: usize = 0;
+            while (pos < s.len) {
+                const end = nextChunkEnd(s, pos);
+                try std.testing.expect(end > pos);
+                try chunks.append(gpa, s[pos..end]);
+                pos = end;
+            }
+            return chunks.toOwnedSlice(gpa);
+        }
+    }.run;
+
+    const gpa = std.testing.allocator;
+
+    // 1. Single space vs double space before punctuation (regression for spurious "  " in tool calls).
+    {
+        const c1 = try collect(gpa, "end = s.index('void learnLook( const Ped& p, int index);', start)\n");
+        defer gpa.free(c1);
+        const exp1 = [_][]const u8{
+            "end",  " =",     " s",   ".index", "('", "void", " learn", "Look",
+            "(",    " const", " Ped", "&",      " p", ",",    " int",   " index",
+            ");',", " start", ")\n",
+        };
+        try std.testing.expectEqual(exp1.len, c1.len);
+        for (exp1, c1) |e, a| try std.testing.expectEqualStrings(e, a);
+    }
+    {
+        const c2 = try collect(gpa, "end  =");
+        defer gpa.free(c2);
+        try std.testing.expectEqual(@as(usize, 3), c2.len);
+        try std.testing.expectEqualStrings("end", c2[0]);
+        try std.testing.expectEqualStrings(" ", c2[1]);
+        try std.testing.expectEqualStrings(" =", c2[2]);
+    }
+
+    // 2. Shell command with space+quotes / space+flags / space+path.
+    {
+        const c3 = try collect(gpa, "printf '%s' -n /tmp");
+        defer gpa.free(c3);
+        const exp3 = [_][]const u8{ "printf", " '%", "s", "'", " -", "n", " /", "tmp" };
+        try std.testing.expectEqual(exp3.len, c3.len);
+        for (exp3, c3) |e, a| try std.testing.expectEqualStrings(e, a);
+    }
+
+    // 3. Indentation before punctuation, trailing newlines, right-grouped digits, and French UTF-8.
+    {
+        const c4 = try collect(gpa, "    = 12345\nfoo:\nÉté L’API");
+        defer gpa.free(c4);
+        const exp4 = [_][]const u8{ "   ", " =", " ", "12", "345", "\n", "foo", ":\n", "Été", " L", "’API" };
+        try std.testing.expectEqual(exp4.len, c4.len);
+        for (exp4, c4) |e, a| try std.testing.expectEqualStrings(e, a);
+    }
 }

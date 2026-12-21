@@ -396,7 +396,7 @@ pub const Tokenizer = struct {
         var merge_table: std.AutoHashMapUnmanaged(u64, MergeVal) = .{};
         try merge_table.ensureTotalCapacity(a, @intCast(merges.len));
         var concat_tmp: std.ArrayList(u8) = .empty;
-        defer concat_tmp.deinit(gpa);
+        defer concat_tmp.deinit(a);
         for (merges, 0..) |rule, rank| {
             try insertCompiledMerge(a, &bpe_to_id, &merge_table, rule, @intCast(rank), &concat_tmp);
         }
@@ -613,7 +613,7 @@ pub const Tokenizer = struct {
         }
         try merge_table.ensureTotalCapacity(a, line_count);
         var concat_tmp: std.ArrayList(u8) = .empty;
-        defer concat_tmp.deinit(gpa);
+        defer concat_tmp.deinit(a);
         var rank: u32 = 0;
         var mit = std.mem.splitScalar(u8, merges_bytes, '\n');
         while (mit.next()) |raw_line| {

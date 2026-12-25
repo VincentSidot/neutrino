@@ -214,6 +214,12 @@ pub fn formatOf(ggml_type: u32) ?quant.Format {
     return null;
 }
 
+/// File byte range of a top-level `uint8` metadata array (e.g. `audiocpp.embedded_files.data`, `#166`).
+pub const ByteRange = struct {
+    offset: u64,
+    len: u64,
+};
+
 /// A parsed GGUF header. Owns its memory; release it with `deinit`.
 pub const Header = struct {
     arena: std.heap.ArenaAllocator,
@@ -225,6 +231,8 @@ pub const Header = struct {
     file_size: u64,
     /// Metadata in file order.
     metadata: std.array_hash_map.String(Value),
+    /// File byte ranges for top-level `uint8` metadata arrays (`#166`).
+    byte_array_ranges: std.StringHashMapUnmanaged(ByteRange) = .empty,
     /// Tensor directory in file order; offsets are relative to `data_offset`.
     tensors: []const model.profile.Tensor,
     /// SHA-256 of the file bytes `[0, data_offset)`.
@@ -241,6 +249,11 @@ pub const Header = struct {
     /// Raw metadata value, or null if the key is absent.
     pub fn get(self: *const Header, key: []const u8) ?Value {
         return self.metadata.get(key);
+    }
+
+    /// Returns the raw file byte range `(offset, len)` of a top-level `uint8` metadata array, if present (`#166`).
+    pub fn findByteArrayRange(self: *const Header, key: []const u8) ?ByteRange {
+        return self.byte_array_ranges.get(key);
     }
 
     /// Integer metadata value converted to `T`. Accepts any GGUF integer type,
@@ -415,6 +428,7 @@ const Parser = struct {
     diag: *Diagnostic,
     pos: u64 = 0,
     hasher: Sha256 = .init(.{}),
+    last_uint8_range: ?ByteRange = null,
 
     fn remaining(self: *const Parser) u64 {
         return self.file_size -| self.pos;
@@ -504,6 +518,9 @@ const Parser = struct {
             inline .uint8, .int8, .uint16, .int16, .uint32, .int32, .float32, .uint64, .int64, .float64 => |tag| {
                 const Elem = @typeInfo(@FieldType(Array, @tagName(tag))).pointer.child;
                 try self.checkFits(count, @sizeOf(Elem));
+                if (comptime tag == .uint8) {
+                    if (depth == 0) self.last_uint8_range = .{ .offset = self.pos, .len = count };
+                }
                 const items = try self.arena.alloc(Elem, @intCast(count));
                 try self.readInto(std.mem.sliceAsBytes(items));
                 if (@import("builtin").cpu.arch.endian() == .big) {
@@ -534,6 +551,8 @@ const Parser = struct {
         var metadata: std.array_hash_map.String(Value) = .empty;
         errdefer metadata.deinit(self.arena);
         try metadata.ensureTotalCapacity(self.arena, @intCast(kv_count));
+        var byte_array_ranges: std.StringHashMapUnmanaged(ByteRange) = .empty;
+        errdefer byte_array_ranges.deinit(self.arena);
         for (0..@intCast(kv_count)) |_| {
             const key_pos = self.pos;
             const key = try self.readString();
@@ -544,7 +563,11 @@ const Parser = struct {
                 self.diag.pos = key_pos;
                 return error.DuplicateKey;
             }
+            self.last_uint8_range = null;
             entry.value_ptr.* = try self.readValue(try self.readValueType());
+            if (self.last_uint8_range) |rng| {
+                try byte_array_ranges.put(self.arena, key, rng);
+            }
         }
         self.diag.subject_len = 0;
 
@@ -580,6 +603,7 @@ const Parser = struct {
             .data_offset = data_offset,
             .file_size = self.file_size,
             .metadata = metadata,
+            .byte_array_ranges = byte_array_ranges,
             .tensors = tensors,
             .sha256 = digest,
             .sha256_hex = digest_hex,

@@ -21,6 +21,7 @@
 const std = @import("std");
 const log = std.log.scoped(.nemochonk_l2);
 const cuda = @import("cuda");
+const weights = @import("weights");
 const loader_mod = @import("loader.zig");
 const cache_mod = @import("expert_cache.zig");
 
@@ -61,18 +62,9 @@ const L2Owner = struct {
     last_seq: u64 = 0,
 };
 
-/// Parses `MemAvailable:` (in KiB) from `/proc/meminfo` text; returns `null` if absent.
+/// Parses `MemAvailable:` (in KiB) from `/proc/meminfo` text via `weights.mmap` (`#166`).
 pub fn parseProcMemAvailableKib(text: []const u8) ?u64 {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
-        var rest = std.mem.trimStart(u8, line["MemAvailable:".len..], " \t");
-        var end: usize = 0;
-        while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
-        if (end == 0) return null;
-        return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
-    }
-    return null;
+    return weights.mmap.parseProcMeminfo(text).available_kib;
 }
 
 /// Computes a safe pinned L2 chunk budget given `available_mib` and optional `requested_mib`
@@ -89,16 +81,7 @@ pub fn computeMaxChunks(available_mib: u64, requested_mib: ?u32) usize {
 }
 
 fn readHostMemAvailableMib() u64 {
-    const fd = std.os.linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY }, 0);
-    if (@as(isize, @bitCast(fd)) < 0) return 0;
-    defer _ = std.os.linux.close(@intCast(fd));
-
-    var buf: [4096]u8 = undefined;
-    const n_raw = std.os.linux.read(@intCast(fd), &buf, buf.len);
-    const n_signed: isize = @bitCast(n_raw);
-    if (n_signed <= 0) return 0;
-    const kib = parseProcMemAvailableKib(buf[0..@intCast(n_signed)]) orelse return 0;
-    return kib / 1024;
+    return weights.mmap.readProcMeminfoDirect().availableMib();
 }
 
 /// Lazy chunked `cuMemAllocHost` L2 expert cache enabling `12.54 GB/s` zero-CPU

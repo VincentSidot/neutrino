@@ -472,36 +472,12 @@ const MappedSpan = struct {
 };
 
 fn mmapFileSpanReadOnly(io: std.Io, path: []const u8, file_off: u64, n_bytes: u64) Error!MappedSpan {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.MmapFailed;
-    defer file.close(io);
-
-    const page: u64 = std.heap.page_size_min;
-    const aligned_off: u64 = file_off & ~(page - 1);
-    const delta: usize = @intCast(file_off - aligned_off);
-    const map_len: usize = @intCast(@as(u64, delta) + n_bytes);
-    const mapped = std.posix.mmap(
-        null,
-        map_len,
-        .{ .READ = true },
-        .{ .TYPE = .PRIVATE },
-        file.handle,
-        @intCast(aligned_off),
-    ) catch return error.MmapFailed;
-    // Advise random access since token lookups touch sparse rows across the 202k vocab.
-    std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.RANDOM) catch |err| {
-        log.debug("glimmer madvise(RANDOM) skipped: {t}", .{err});
-    };
-    return .{
-        .mapping = mapped,
-        .slice = mapped[delta..][0..@intCast(n_bytes)],
-    };
+    const span = weights.mmap.mapSpanReadOnly(io, path, file_off, n_bytes, .private, .random) catch return error.MmapFailed;
+    return .{ .mapping = span.mapping, .slice = span.slice };
 }
 
 fn unmapReadOnly(mapping: []align(std.heap.page_size_min) const u8) void {
-    std.posix.madvise(@constCast(mapping.ptr), mapping.len, std.posix.MADV.DONTNEED) catch |err| {
-        log.debug("glimmer madvise(DONTNEED) skipped: {t}", .{err});
-    };
-    std.posix.munmap(mapping);
+    weights.mmap.unmapReadOnly(mapping, true);
 }
 
 fn isSupportedMatrixFormat(fmt: quant.Format) bool {

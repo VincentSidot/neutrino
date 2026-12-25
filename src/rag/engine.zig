@@ -332,7 +332,7 @@ const ScratchLayout = struct {
 };
 
 fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
+    return std.mem.alignForward(u64, v, a);
 }
 
 /// Pure-Zig NVPTX `Qwen3-0.6B` RAG engine supporting both Embedding & Reranking

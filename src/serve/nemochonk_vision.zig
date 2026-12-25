@@ -5,7 +5,6 @@
 //! modular while preserving `0 MiB` VRAM at rest under `VramArbiter`.
 
 const std = @import("std");
-const log = std.log.scoped(.nemochonk_http);
 const cuda = @import("cuda");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
@@ -93,24 +92,14 @@ pub fn encodeAndExpandImages(
     return .{ .expanded = expanded, .embeds = flat_embeds };
 }
 
-/// Resolves a single-token Yes/No answer ID in `TekkenTokenizer`.
+/// Resolves a single-token Yes/No answer ID in `TekkenTokenizer` via shared `vision_http.resolveAnswerTokenId` (`#166`).
 pub fn resolveAnswerTokenId(
     tok: *const TekkenTokenizer,
     ra: Allocator,
     primary: []const u8,
     fallback: []const u8,
 ) ?u32 {
-    if (tok.encode(ra, primary, false)) |ids| {
-        if (ids.len >= 1) return ids[0];
-    } else |err| {
-        log.debug("primary Tekken answer token encode failed for '{s}': {t}", .{ primary, err });
-    }
-    if (tok.encode(ra, fallback, false)) |ids| {
-        if (ids.len >= 1) return ids[0];
-    } else |err| {
-        log.debug("fallback Tekken answer token encode failed for '{s}': {t}", .{ fallback, err });
-    }
-    return null;
+    return vision_http.resolveAnswerTokenId(ra, tok, primary, fallback);
 }
 
 /// Executes 1-pass multi-image Pixtral `VQAScore` across `images x clauses` (`#131`, `#144`).

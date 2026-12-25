@@ -184,9 +184,10 @@ pub fn formatScoreResponseJson(
     return out.toOwnedSlice(gpa);
 }
 
-fn resolveAnswerTokenId(
+/// Resolves a single-token Yes/No answer ID across any tokenizer exposing `encode(ra, text, false)` (`#166`).
+pub fn resolveAnswerTokenId(
     ra: Allocator,
-    tok: *const tokenizer.Tokenizer,
+    tok: anytype,
     primary: []const u8,
     fallback: []const u8,
 ) ?u32 {

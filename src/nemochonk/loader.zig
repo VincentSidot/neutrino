@@ -531,14 +531,10 @@ fn mmapG8i8Layer(io: std.Io, full_path: []const u8, expected_layer_id: u32) Erro
     defer f.close(io);
     const stat = f.stat(io) catch return error.ReadFailed;
     if (stat.size != expected_size) return error.InvalidArchitecture;
-    const mapped = std.posix.mmap(
-        null,
-        expected_size,
-        .{ .READ = true },
-        .{ .TYPE = .SHARED },
-        f.handle,
-        0,
-    ) catch return error.MmapFailed;
+    const mapped = weights.mmap.mapFileReadOnly(io, full_path, expected_size, .shared) catch |err| return switch (err) {
+        error.OpenFailed => error.OpenFailed,
+        else => error.MmapFailed,
+    };
     errdefer std.posix.munmap(mapped);
 
     if (!std.mem.eql(u8, mapped[0..8], "NCG8I801")) return error.InvalidArchitecture;

@@ -1004,7 +1004,7 @@ fn take(cur: *u64, nbytes: u64) u64 {
 }
 
 fn alignUpU64(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
+    return std.mem.alignForward(u64, v, a);
 }
 
 fn divCeil(n: u32, d: u32) u32 {
@@ -1044,11 +1044,10 @@ fn parseGgufFile(gpa: Allocator, io: std.Io, path: []const u8, diag: *weights.gg
 }
 
 fn mmapReadOnly(io: std.Io, path: []const u8, len: usize) Error![]align(std.heap.page_size_min) const u8 {
-    if (len == 0) return error.MapFailed;
-    var f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.OpenFailed;
-    defer f.close(io);
-    const mapped = std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0) catch return error.MapFailed;
-    return mapped;
+    return weights.mmap.mapFileReadOnly(io, path, len, .private) catch |err| return switch (err) {
+        error.OpenFailed => error.OpenFailed,
+        else => error.MapFailed,
+    };
 }
 
 // ============================================================================

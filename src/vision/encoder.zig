@@ -499,11 +499,11 @@ pub const VisionEncoder = struct {
     }
 
     fn alignUp(v: u64, a: u64) u64 {
-        return (v + a - 1) & ~(a - 1);
+        return std.mem.alignForward(u64, v, a);
     }
 
     fn alignUp32(v: u32, a: u32) u32 {
-        return (v + a - 1) & ~(a - 1);
+        return std.mem.alignForward(u32, v, a);
     }
 
     const ScratchLayout = struct {

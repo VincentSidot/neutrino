@@ -17,6 +17,7 @@ const std = @import("std");
 const log = std.log.scoped(.lora);
 const quant = @import("quant");
 const gguf = @import("gguf.zig");
+const mmap_mod = @import("mmap.zig");
 const safetensors = @import("safetensors.zig");
 const safetensors_loader = @import("safetensors_loader.zig");
 
@@ -988,16 +989,10 @@ fn lookupPatternF32(pat: *const std.StringHashMapUnmanaged(f32), raw_mod: []cons
 }
 
 fn mmapWholeReadOnly(io: std.Io, path: []const u8, file_size: u64) Error![]align(std.heap.page_size_min) const u8 {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.OpenFailed;
-    defer file.close(io);
-    return std.posix.mmap(
-        null,
-        @intCast(file_size),
-        .{ .READ = true },
-        .{ .TYPE = .PRIVATE },
-        file.handle,
-        0,
-    ) catch return error.MmapFailed;
+    return mmap_mod.mapFileReadOnly(io, path, @intCast(file_size), .private) catch |err| return switch (err) {
+        error.OpenFailed => error.OpenFailed,
+        else => error.MmapFailed,
+    };
 }
 
 inline fn readScalar(bytes: []const u8, dtype: MatrixDType, idx: usize) f32 {

@@ -1,7 +1,7 @@
 ---
 id: 166
 title: Replace custom GGUF parser in audio/jev/gguf.zig with weights.gguf & centralize read-only mmap/meminfo/align helpers
-status: OPEN
+status: CLOSED
 priority: medium
 area: weights
 target: refactor-dedup
@@ -16,13 +16,14 @@ Remove the remaining hand-rolled GGUF parser and repeated OS/math utility boiler
 2. **Centralize read-only `mmap` helper** (`src/weights/mmap.zig`) across the 9+ `std.posix.mmap` call sites, deduplicate `/proc/meminfo` parsing (`control_http.zig` vs `nemochonk/pinned_l2.zig`), deduplicate `resolveAnswerTokenId` (`vision_http.zig` vs `nemochonk_vision.zig`), and replace ad-hoc `alignUp` copies with `std.mem.alignForward`.
 
 ### Acceptance Criteria
-- [ ] Zero duplicate GGUF parsers in `src/` (`audio/jev/gguf.zig` uses `weights.gguf`).
-- [ ] Shared read-only `MappedFile` helper and single `/proc/meminfo` parser.
-- [ ] `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
+- [x] Zero duplicate GGUF parsers in `src/` (`audio/jev/gguf.zig` uses `weights.gguf`).
+- [x] Shared read-only `MappedFile` helper and single `/proc/meminfo` parser.
+- [x] `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
 
 ## Log
 
 - 2026-12-25 created (OPEN)
+- 2026-12-25 OPEN -> CLOSED: Replaced hand-rolled GGUF v3 parser in src/audio/jev/gguf.zig with weights.gguf (+ findByteArrayRange), centralized read-only mmap & /proc/meminfo in src/weights/mmap.zig, unified resolveAnswerTokenId, and switched ad-hoc alignUp helpers to std.mem.alignForward.
 
 ## Attachments
 

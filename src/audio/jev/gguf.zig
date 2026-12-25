@@ -1,10 +1,11 @@
-//! Self-contained GGUF v3 loader for `Qwen-Audio-3.1-Jev-Tiny` (`#87`).
+//! Self-contained GGUF v3 loader for `Qwen-Audio-3.1-Jev-Tiny` (`#87`),
+//! backed by canonical `weights.gguf` (`#166`).
 //!
 //! Reads the pinned `qwen-audio-3.1-jev-tiny-q8_0.gguf` (`1.26 GB`, `390` tensors)
 //! with **0 MiB VRAM at rest**:
 //! - Extracts the 4 embedded HuggingFace files (`mel_filters.npz`, `vocab.json`,
 //!   `merges.txt`, `tokenizer_config.json`) directly from `audiocpp.embedded_files.*`
-//!   so no external directory or Python files are required.
+//!   using `weights.gguf.Header.findByteArrayRange` (0 RAM held at rest).
 //! - Keeps `language_model.embed_tokens.weight` (`508 MiB` F16) on disk for direct
 //!   positional CPU row lookups (`0 MiB` VRAM).
 //! - Builds a contiguous 256-byte-aligned GPU arena layout (`~687 MiB`) for the
@@ -12,9 +13,9 @@
 //!   and the 3 Jev decision heads (`choice`, `noul`, `score`).
 
 const std = @import("std");
-const audio_root = @import("../root.zig");
+const weights = @import("weights");
+
 const Allocator = std.mem.Allocator;
-const alignUp = audio_root.alignUp;
 
 /// Number of `Qwen3` blocks in `JevTinyAudioEncoder`.
 pub const audio_num_layers: u32 = 5;
@@ -127,12 +128,6 @@ const EmbeddedEntry = struct {
     n_bytes: u64,
 };
 
-const TensorEntry = struct {
-    ttype: u32,
-    n_bytes: u64,
-    file_off: u64,
-};
-
 /// Parsed `Qwen-Audio-3.1-Jev-Tiny` GGUF archive (`0 MiB` VRAM, `< 1 MiB` host metadata).
 pub const JevGguf = struct {
     path: []u8,
@@ -140,102 +135,20 @@ pub const JevGguf = struct {
     layout: WeightsLayout,
     embedded: []EmbeddedEntry,
 
-    /// Parse the GGUF v3 header, locate embedded HF files, and construct the GPU upload layout.
+    /// Parse the GGUF v3 header via canonical `weights.gguf`, locate embedded HF files,
+    /// and construct the contiguous 256-byte-aligned GPU upload layout.
     pub fn open(gpa: Allocator, io: std.Io, path: []const u8) Error!JevGguf {
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.OpenFailed;
-        defer file.close(io);
+        var diag: weights.gguf.Diagnostic = .{};
+        var header = weights.gguf.parseFile(gpa, io, .cwd(), path, &diag) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FileNotFound, error.AccessDenied => error.OpenFailed,
+            error.ReadFailed => error.ReadFailed,
+            else => error.InvalidGguf,
+        };
+        defer header.deinit();
 
-        var r = FileReader{ .file = file, .io = io, .pos = 0 };
-        var magic: [4]u8 = undefined;
-        try r.readExact(&magic);
-        if (!std.mem.eql(u8, &magic, "GGUF")) return error.InvalidGguf;
-        const ver = try r.readU32();
-        if (ver < 2 or ver > 3) return error.InvalidGguf;
-        const n_tensors = try r.readU64();
-        const n_kv = try r.readU64();
-
-        var emb_names: std.ArrayList([]u8) = .empty;
-        defer {
-            for (emb_names.items) |s| gpa.free(s);
-            emb_names.deinit(gpa);
-        }
-        var emb_offs: std.ArrayList(u64) = .empty;
-        defer emb_offs.deinit(gpa);
-        var emb_data_file_off: ?u64 = null;
-
-        for (0..n_kv) |_| {
-            const key = try r.readStringAlloc(gpa);
-            defer gpa.free(key);
-            const vtype = try r.readU32();
-
-            if (std.mem.eql(u8, key, "audiocpp.embedded_files.names") and vtype == 9) {
-                const et = try r.readU32();
-                const cnt = try r.readU64();
-                if (et != 8) return error.InvalidGguf;
-                for (0..@intCast(cnt)) |_| {
-                    try emb_names.append(gpa, try r.readStringAlloc(gpa));
-                }
-            } else if (std.mem.eql(u8, key, "audiocpp.embedded_files.offsets") and vtype == 9) {
-                const et = try r.readU32();
-                const cnt = try r.readU64();
-                for (0..@intCast(cnt)) |_| {
-                    const v: u64 = switch (et) {
-                        4 => try r.readU32(),
-                        5 => @intCast(try r.readI32()),
-                        10 => try r.readU64(),
-                        11 => @intCast(try r.readI64()),
-                        else => return error.InvalidGguf,
-                    };
-                    try emb_offs.append(gpa, v);
-                }
-            } else if (std.mem.eql(u8, key, "audiocpp.embedded_files.data") and vtype == 9) {
-                const et = try r.readU32();
-                const cnt = try r.readU64();
-                if (et != 0) return error.InvalidGguf;
-                emb_data_file_off = r.pos;
-                r.pos += cnt;
-            } else {
-                try r.skipValue(vtype);
-            }
-        }
-
-        // Parse all tensor headers.
-        var map = std.StringHashMap(TensorEntry).init(gpa);
-        defer {
-            var it = map.keyIterator();
-            while (it.next()) |kp| gpa.free(kp.*);
-            map.deinit();
-        }
-        var raw_names: std.ArrayList([]u8) = .empty;
-        defer raw_names.deinit(gpa);
-
-        const RawRec = struct { name: []u8, ttype: u32, n_bytes: u64, rel_off: u64 };
-        var recs: std.ArrayList(RawRec) = .empty;
-        defer recs.deinit(gpa);
-
-        for (0..@intCast(n_tensors)) |_| {
-            const tname = try r.readStringAlloc(gpa);
-            errdefer gpa.free(tname);
-            const ndim = try r.readU32();
-            var numel: u64 = 1;
-            for (0..ndim) |_| numel *= try r.readU64();
-            const ttype = try r.readU32();
-            const rel_off = try r.readU64();
-            const n_bytes = tensorByteSize(ttype, numel) orelse return error.InvalidGguf;
-            try recs.append(gpa, .{ .name = tname, .ttype = ttype, .n_bytes = n_bytes, .rel_off = rel_off });
-        }
-
-        const data_base = alignUp(r.pos, 32);
-        for (recs.items) |rec| {
-            try map.put(rec.name, .{
-                .ttype = rec.ttype,
-                .n_bytes = rec.n_bytes,
-                .file_off = data_base + rec.rel_off,
-            });
-        }
-
-        const embed_entry = map.get("language_model.embed_tokens.weight") orelse return error.MissingTensor;
-        const layout = try buildWeightsLayout(gpa, &map);
+        const embed_t = header.findTensor("language_model.embed_tokens.weight") orelse return error.MissingTensor;
+        const layout = try buildWeightsLayout(gpa, &header);
         errdefer gpa.free(layout.ops);
 
         var embedded: std.ArrayList(EmbeddedEntry) = .empty;
@@ -243,23 +156,36 @@ pub const JevGguf = struct {
             for (embedded.items) |e| gpa.free(e.name);
             embedded.deinit(gpa);
         }
-        if (emb_data_file_off) |base| {
-            if (emb_offs.items.len == emb_names.items.len + 1) {
-                for (emb_names.items, 0..) |nm, i| {
-                    const start = emb_offs.items[i];
-                    const end = emb_offs.items[i + 1];
-                    try embedded.append(gpa, .{
-                        .name = try gpa.dupe(u8, nm),
-                        .file_off = base + start,
-                        .n_bytes = end - start,
-                    });
+
+        if (header.findByteArrayRange("audiocpp.embedded_files.data")) |data_rng| {
+            const names_arr = header.getArray("audiocpp.embedded_files.names") catch null;
+            const offs_arr = header.getArray("audiocpp.embedded_files.offsets") catch null;
+            if (names_arr != null and offs_arr != null) {
+                const names = switch (names_arr.?) {
+                    .string => |s| s,
+                    else => return error.InvalidGguf,
+                };
+                if (offs_arr.?.len() == names.len + 1) {
+                    for (names, 0..) |nm, i| {
+                        const start = try readOffsetElem(offs_arr.?, i);
+                        const end = try readOffsetElem(offs_arr.?, i + 1);
+                        if (end < start or end > data_rng.len) return error.InvalidGguf;
+                        try embedded.append(gpa, .{
+                            .name = try gpa.dupe(u8, nm),
+                            .file_off = data_rng.offset + start,
+                            .n_bytes = end - start,
+                        });
+                    }
                 }
             }
         }
 
+        const path_owned = try gpa.dupe(u8, path);
+        errdefer gpa.free(path_owned);
+
         return .{
-            .path = try gpa.dupe(u8, path),
-            .embed_file_off = embed_entry.file_off,
+            .path = path_owned,
+            .embed_file_off = header.data_offset + embed_t.offset,
             .layout = layout,
             .embedded = try embedded.toOwnedSlice(gpa),
         };
@@ -324,94 +250,104 @@ pub const JevGguf = struct {
     }
 };
 
-fn buildWeightsLayout(gpa: Allocator, map: *const std.StringHashMap(TensorEntry)) Error!WeightsLayout {
+fn readOffsetElem(arr: weights.gguf.Array, idx: usize) Error!u64 {
+    return switch (arr) {
+        .uint32 => |s| s[idx],
+        .int32 => |s| std.math.cast(u64, s[idx]) orelse error.InvalidGguf,
+        .uint64 => |s| s[idx],
+        .int64 => |s| std.math.cast(u64, s[idx]) orelse error.InvalidGguf,
+        else => error.InvalidGguf,
+    };
+}
+
+fn buildWeightsLayout(gpa: Allocator, header: *const weights.gguf.Header) Error!WeightsLayout {
     var ops: std.ArrayList(UploadOp) = .empty;
     errdefer ops.deinit(gpa);
     var cur: u64 = 0;
 
     const add = struct {
-        fn f(g: Allocator, m: *const std.StringHashMap(TensorEntry), list: *std.ArrayList(UploadOp), off: *u64, name: []const u8) Error!u64 {
-            const e = m.get(name) orelse return error.MissingTensor;
-            const d_off = alignUp(off.*, 256);
-            try list.append(g, .{ .file_off = e.file_off, .dev_off = d_off, .n_bytes = e.n_bytes });
-            off.* = d_off + e.n_bytes;
+        fn f(g: Allocator, h: *const weights.gguf.Header, list: *std.ArrayList(UploadOp), off: *u64, name: []const u8) Error!u64 {
+            const t = h.findTensor(name) orelse return error.MissingTensor;
+            const d_off = std.mem.alignForward(u64, off.*, 256);
+            try list.append(g, .{ .file_off = h.data_offset + t.offset, .dev_off = d_off, .n_bytes = t.bytes });
+            off.* = d_off + t.bytes;
             return d_off;
         }
     }.f;
 
-    const conv1_w = try add(gpa, map, &ops, &cur, "audio_encoder.conv1.conv.weight");
-    const conv1_b = try add(gpa, map, &ops, &cur, "audio_encoder.conv1.conv.bias");
-    const conv2_w = try add(gpa, map, &ops, &cur, "audio_encoder.conv2.conv.weight");
-    const conv2_b = try add(gpa, map, &ops, &cur, "audio_encoder.conv2.conv.bias");
+    const conv1_w = try add(gpa, header, &ops, &cur, "audio_encoder.conv1.conv.weight");
+    const conv1_b = try add(gpa, header, &ops, &cur, "audio_encoder.conv1.conv.bias");
+    const conv2_w = try add(gpa, header, &ops, &cur, "audio_encoder.conv2.conv.weight");
+    const conv2_b = try add(gpa, header, &ops, &cur, "audio_encoder.conv2.conv.bias");
 
     var audio_layers: [audio_num_layers]AudioLayerOffsets = undefined;
     for (0..audio_num_layers) |li| {
         var b: [128]u8 = undefined;
         audio_layers[li] = .{
-            .in_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidGguf),
-            .q_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.InvalidGguf),
-            .k_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.InvalidGguf),
-            .v_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.InvalidGguf),
-            .o_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.InvalidGguf),
-            .q_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidGguf),
-            .k_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidGguf),
-            .post_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidGguf),
-            .gate_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidGguf),
-            .up_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidGguf),
-            .down_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidGguf),
+            .in_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidGguf),
+            .q_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.InvalidGguf),
+            .k_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.InvalidGguf),
+            .v_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.InvalidGguf),
+            .o_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.InvalidGguf),
+            .q_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidGguf),
+            .k_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidGguf),
+            .post_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidGguf),
+            .gate_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidGguf),
+            .up_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidGguf),
+            .down_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "audio_encoder.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidGguf),
         };
     }
 
-    const audio_norm = try add(gpa, map, &ops, &cur, "audio_encoder.norm.weight");
-    const adaptor_l1_w = try add(gpa, map, &ops, &cur, "audio_adaptor.linear1.weight");
-    const adaptor_l1_b = try add(gpa, map, &ops, &cur, "audio_adaptor.linear1.bias");
-    const adaptor_l2_w = try add(gpa, map, &ops, &cur, "audio_adaptor.linear2.weight");
-    const adaptor_l2_b = try add(gpa, map, &ops, &cur, "audio_adaptor.linear2.bias");
+    const audio_norm = try add(gpa, header, &ops, &cur, "audio_encoder.norm.weight");
+    const adaptor_l1_w = try add(gpa, header, &ops, &cur, "audio_adaptor.linear1.weight");
+    const adaptor_l1_b = try add(gpa, header, &ops, &cur, "audio_adaptor.linear1.bias");
+    const adaptor_l2_w = try add(gpa, header, &ops, &cur, "audio_adaptor.linear2.weight");
+    const adaptor_l2_b = try add(gpa, header, &ops, &cur, "audio_adaptor.linear2.bias");
 
     var text_layers: [text_num_layers]TextLayerOffsets = undefined;
     for (0..text_num_layers) |li| {
         var b: [128]u8 = undefined;
         if ((li % 4) == 3) {
             text_layers[li] = .{ .full = .{
-                .in_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidGguf),
-                .q_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.InvalidGguf),
-                .k_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.InvalidGguf),
-                .v_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.InvalidGguf),
-                .o_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.InvalidGguf),
-                .q_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidGguf),
-                .k_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidGguf),
-                .post_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidGguf),
-                .gate_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidGguf),
-                .up_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidGguf),
-                .down_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidGguf),
+                .in_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidGguf),
+                .q_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.InvalidGguf),
+                .k_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.InvalidGguf),
+                .v_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.InvalidGguf),
+                .o_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.InvalidGguf),
+                .q_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidGguf),
+                .k_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidGguf),
+                .post_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidGguf),
+                .gate_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidGguf),
+                .up_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidGguf),
+                .down_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidGguf),
             } };
         } else {
             text_layers[li] = .{ .delta = .{
-                .in_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidGguf),
-                .in_proj_qkv = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{li}) catch return error.InvalidGguf),
-                .in_proj_z = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_z.weight", .{li}) catch return error.InvalidGguf),
-                .in_proj_a = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_a.weight", .{li}) catch return error.InvalidGguf),
-                .in_proj_b = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_b.weight", .{li}) catch return error.InvalidGguf),
-                .conv1d_w = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.conv1d.weight", .{li}) catch return error.InvalidGguf),
-                .a_log = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.A_log", .{li}) catch return error.InvalidGguf),
-                .dt_bias = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.dt_bias", .{li}) catch return error.InvalidGguf),
-                .norm_w = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.norm.weight", .{li}) catch return error.InvalidGguf),
-                .out_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.out_proj.weight", .{li}) catch return error.InvalidGguf),
-                .post_norm = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidGguf),
-                .gate_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidGguf),
-                .up_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidGguf),
-                .down_proj = try add(gpa, map, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidGguf),
+                .in_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidGguf),
+                .in_proj_qkv = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{li}) catch return error.InvalidGguf),
+                .in_proj_z = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_z.weight", .{li}) catch return error.InvalidGguf),
+                .in_proj_a = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_a.weight", .{li}) catch return error.InvalidGguf),
+                .in_proj_b = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.in_proj_b.weight", .{li}) catch return error.InvalidGguf),
+                .conv1d_w = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.conv1d.weight", .{li}) catch return error.InvalidGguf),
+                .a_log = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.A_log", .{li}) catch return error.InvalidGguf),
+                .dt_bias = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.dt_bias", .{li}) catch return error.InvalidGguf),
+                .norm_w = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.norm.weight", .{li}) catch return error.InvalidGguf),
+                .out_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.linear_attn.out_proj.weight", .{li}) catch return error.InvalidGguf),
+                .post_norm = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidGguf),
+                .gate_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidGguf),
+                .up_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidGguf),
+                .down_proj = try add(gpa, header, &ops, &cur, std.mem.print(&b, "language_model.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidGguf),
             } };
         }
     }
 
-    const text_norm = try add(gpa, map, &ops, &cur, "language_model.norm.weight");
-    const head_choice_w = try add(gpa, map, &ops, &cur, "jev_decision_head.choice.weight");
-    const head_choice_b = try add(gpa, map, &ops, &cur, "jev_decision_head.choice.bias");
-    const head_noul_w = try add(gpa, map, &ops, &cur, "jev_decision_head.noul.weight");
-    const head_noul_b = try add(gpa, map, &ops, &cur, "jev_decision_head.noul.bias");
-    const head_score_w = try add(gpa, map, &ops, &cur, "jev_decision_head.score.weight");
-    const head_score_b = try add(gpa, map, &ops, &cur, "jev_decision_head.score.bias");
+    const text_norm = try add(gpa, header, &ops, &cur, "language_model.norm.weight");
+    const head_choice_w = try add(gpa, header, &ops, &cur, "jev_decision_head.choice.weight");
+    const head_choice_b = try add(gpa, header, &ops, &cur, "jev_decision_head.choice.bias");
+    const head_noul_w = try add(gpa, header, &ops, &cur, "jev_decision_head.noul.weight");
+    const head_noul_b = try add(gpa, header, &ops, &cur, "jev_decision_head.noul.bias");
+    const head_score_w = try add(gpa, header, &ops, &cur, "jev_decision_head.score.weight");
+    const head_score_b = try add(gpa, header, &ops, &cur, "jev_decision_head.score.bias");
 
     return .{
         .conv1_w = conv1_w,
@@ -433,86 +369,6 @@ fn buildWeightsLayout(gpa: Allocator, map: *const std.StringHashMap(TensorEntry)
         .head_score_w = head_score_w,
         .head_score_b = head_score_b,
         .ops = try ops.toOwnedSlice(gpa),
-        .total_bytes = alignUp(cur, 256),
+        .total_bytes = std.mem.alignForward(u64, cur, 256),
     };
 }
-
-fn tensorByteSize(ttype: u32, numel: u64) ?u64 {
-    return switch (ttype) {
-        0 => numel * 4, // F32
-        1, 30 => numel * 2, // F16, BF16
-        8 => (numel / 32) * 34, // Q8_0 (2-byte f16 scale + 32 i8)
-        else => null,
-    };
-}
-
-const FileReader = struct {
-    file: std.Io.File,
-    io: std.Io,
-    pos: u64,
-
-    fn readExact(self: *FileReader, buf: []u8) Error!void {
-        const n = self.file.readPositionalAll(self.io, buf, self.pos) catch return error.ReadFailed;
-        if (n != buf.len) return error.ReadFailed;
-        self.pos += buf.len;
-    }
-
-    fn readU32(self: *FileReader) Error!u32 {
-        var b: [4]u8 = undefined;
-        try self.readExact(&b);
-        return std.mem.readInt(u32, &b, .little);
-    }
-
-    fn readI32(self: *FileReader) Error!i32 {
-        var b: [4]u8 = undefined;
-        try self.readExact(&b);
-        return std.mem.readInt(i32, &b, .little);
-    }
-
-    fn readU64(self: *FileReader) Error!u64 {
-        var b: [8]u8 = undefined;
-        try self.readExact(&b);
-        return std.mem.readInt(u64, &b, .little);
-    }
-
-    fn readI64(self: *FileReader) Error!i64 {
-        var b: [8]u8 = undefined;
-        try self.readExact(&b);
-        return std.mem.readInt(i64, &b, .little);
-    }
-
-    fn readStringAlloc(self: *FileReader, gpa: Allocator) Error![]u8 {
-        const len = try self.readU64();
-        const buf = try gpa.alloc(u8, @intCast(len));
-        errdefer gpa.free(buf);
-        try self.readExact(buf);
-        return buf;
-    }
-
-    fn skipValue(self: *FileReader, vtype: u32) Error!void {
-        switch (vtype) {
-            0, 1, 7 => self.pos += 1,
-            2, 3 => self.pos += 2,
-            4, 5, 6 => self.pos += 4,
-            10, 11, 12 => self.pos += 8,
-            8 => {
-                const len = try self.readU64();
-                self.pos += len;
-            },
-            9 => {
-                const et = try self.readU32();
-                const cnt = try self.readU64();
-                switch (et) {
-                    0, 1, 7 => self.pos += cnt,
-                    2, 3 => self.pos += cnt * 2,
-                    4, 5, 6 => self.pos += cnt * 4,
-                    10, 11, 12 => self.pos += cnt * 8,
-                    else => {
-                        for (0..@intCast(cnt)) |_| try self.skipValue(et);
-                    },
-                }
-            },
-            else => return error.InvalidGguf,
-        }
-    }
-};

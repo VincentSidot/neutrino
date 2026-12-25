@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const mmap_mod = @import("mmap.zig");
 const log = std.log.scoped(.safetensors);
 const quant = @import("quant");
 const safetensors = @import("safetensors.zig");
@@ -140,17 +141,10 @@ fn openAndMmapShard(gpa: Allocator, io: std.Io, full_path: []const u8, label: []
     var sf = try SafetensorsFile.open(gpa, io, full_path);
     errdefer sf.deinit();
 
-    const shard_file = std.Io.Dir.cwd().openFile(io, full_path, .{ .mode = .read_only }) catch return error.OpenFailed;
-    defer shard_file.close(io);
-
-    const mapped = std.posix.mmap(
-        null,
-        @intCast(sf.file_size),
-        .{ .READ = true },
-        .{ .TYPE = .SHARED },
-        shard_file.handle,
-        0,
-    ) catch return error.MmapFailed;
+    const mapped = mmap_mod.mapFileReadOnly(io, full_path, @intCast(sf.file_size), .shared) catch |err| return switch (err) {
+        error.OpenFailed => error.OpenFailed,
+        else => error.MmapFailed,
+    };
     errdefer std.posix.munmap(mapped);
 
     const name_dup = try gpa.dupe(u8, label);

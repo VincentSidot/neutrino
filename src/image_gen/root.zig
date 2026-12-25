@@ -727,7 +727,7 @@ pub const KernelFns = struct {
 
 /// Rounds `v` up to a power-of-two alignment boundary `a`.
 pub fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
+    return std.mem.alignForward(u64, v, a);
 }
 
 /// Rounds an `f32` value to raw IEEE-754 BF16 bits using round-to-nearest-even.

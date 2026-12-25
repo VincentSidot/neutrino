@@ -142,17 +142,10 @@ pub const HostCheckpoint = struct {
 
         const cfg = try DFlashConfig.fromGgufHeader(&hdr);
 
-        const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.OpenFailed;
-        defer file.close(io);
-
-        const mapped = std.posix.mmap(
-            null,
-            @intCast(hdr.file_size),
-            .{ .READ = true },
-            .{ .TYPE = .SHARED },
-            file.handle,
-            0,
-        ) catch return error.MmapFailed;
+        const mapped = weights.mmap.mapFileReadOnly(io, path, @intCast(hdr.file_size), .shared) catch |err| return switch (err) {
+            error.OpenFailed => error.OpenFailed,
+            else => error.MmapFailed,
+        };
         errdefer std.posix.munmap(mapped);
 
         const pred_bytes = try ggufTensorSlice(&hdr, mapped, "selector_predecessor.weight", .bf16);
@@ -685,7 +678,7 @@ const ArenaLayout = struct {
 };
 
 fn alignUp256(x: u64) u64 {
-    return (x + 255) & ~@as(u64, 255);
+    return std.mem.alignForward(u64, x, 256);
 }
 
 fn addSpan(total: *u64, max_bytes: *usize, n_bytes: usize) void {

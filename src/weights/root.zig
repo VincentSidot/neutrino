@@ -15,6 +15,8 @@ pub const safetensors = @import("safetensors.zig");
 pub const safetensors_loader = @import("safetensors_loader.zig");
 /// Generic host-only LoRA adapter abstraction (PEFT & GGUF, loadtime merge + runtime pack, `#153`).
 pub const lora = @import("lora.zig");
+/// Shared POSIX read-only `mmap` helpers and Linux `/proc/meminfo` reader (`#166`).
+pub const mmap = @import("mmap.zig");
 
 /// See `gguf.Header`.
 pub const Header = gguf.Header;
@@ -31,6 +33,7 @@ test {
     _ = safetensors;
     _ = safetensors_loader;
     _ = lora;
+    _ = mmap;
     _ = @import("gguf_test.zig");
     _ = @import("qa_test.zig");
 }

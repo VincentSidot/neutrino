@@ -101,7 +101,7 @@ pub const EncodedImage = encoder.EncodedImage;
 pub const VramBorrowHook = encoder.VramBorrowHook;
 
 fn alignUp(v: usize, a: usize) usize {
-    return (v + a - 1) & ~(a - 1);
+    return std.mem.alignForward(usize, v, a);
 }
 
 const LayerSlotLayout = struct {

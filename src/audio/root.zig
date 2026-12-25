@@ -444,7 +444,7 @@ pub const TtsBackend = struct {
 
 /// Rounds `v` up to a power-of-two alignment boundary `a`.
 pub fn alignUp(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
+    return std.mem.alignForward(u64, v, a);
 }
 
 /// Reads exactly `dst.len` bytes from an open file starting at `start_off`.

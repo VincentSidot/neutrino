@@ -3,7 +3,7 @@
 //! `/v1/sessions*`, and `/v1/cache*`.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const weights = @import("weights");
 const vision = @import("vision");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
@@ -75,53 +75,22 @@ pub const SystemRamMib = struct {
 };
 
 /// Parses Linux `/proc/meminfo` bytes into total and used MiB (`MemTotal - MemAvailable`),
-/// matching `free`/`htop`/`btop` accounting so reclaimable page cache is not counted as used.
+/// delegating to canonical `weights.mmap.parseProcMeminfo` (`#166`).
 pub fn parseProcMeminfo(raw: []const u8) SystemRamMib {
-    var total_kib: ?u64 = null;
-    var avail_kib: ?u64 = null;
-    var free_kib: ?u64 = null;
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "MemTotal:")) {
-            total_kib = parseMeminfoKib(line["MemTotal:".len..]);
-        } else if (std.mem.startsWith(u8, line, "MemAvailable:")) {
-            avail_kib = parseMeminfoKib(line["MemAvailable:".len..]);
-        } else if (std.mem.startsWith(u8, line, "MemFree:")) {
-            free_kib = parseMeminfoKib(line["MemFree:".len..]);
-        }
-        if (total_kib != null and avail_kib != null) break;
-    }
-    const tot = total_kib orelse return .{};
-    const av = avail_kib orelse free_kib orelse 0;
+    const info = weights.mmap.parseProcMeminfo(raw);
     return .{
-        .total_mib = tot >> 10,
-        .used_mib = (tot -| av) >> 10,
+        .total_mib = info.totalMib(),
+        .used_mib = info.usedMib(),
     };
 }
 
-fn parseMeminfoKib(rest: []const u8) ?u64 {
-    const trimmed = std.mem.trimStart(u8, rest, " \t");
-    var end: usize = 0;
-    while (end < trimmed.len and trimmed[end] >= '0' and trimmed[end] <= '9') : (end += 1) {}
-    if (end == 0) return null;
-    return std.fmt.parseInt(u64, trimmed[0..end], 10) catch null;
-}
-
-/// Reads current system host RAM usage (`MemTotal` and `MemTotal - MemAvailable`) on Linux.
+/// Reads current system host RAM usage (`MemTotal` and `MemTotal - MemAvailable`) on Linux (`#166`).
 pub fn readSystemRamMib(io: std.Io) SystemRamMib {
-    if (comptime builtin.os.tag != .linux) return .{};
-    const file = std.Io.Dir.openFileAbsolute(io, "/proc/meminfo", .{}) catch return .{};
-    defer file.close(io);
-    var buf: [2048]u8 = undefined;
-    var reader = file.readerStreaming(io, &.{});
-    var filled: usize = 0;
-    while (filled < buf.len) {
-        var slices = [_][]u8{buf[filled..]};
-        const n = reader.interface.readVec(&slices) catch break;
-        if (n == 0) break;
-        filled += n;
-    }
-    return parseProcMeminfo(buf[0..filled]);
+    const info = weights.mmap.readProcMeminfo(io);
+    return .{
+        .total_mib = info.totalMib(),
+        .used_mib = info.usedMib(),
+    };
 }
 
 /// Handles `GET /health` with VRAM, Host RAM, elastic MoE, KV, and `VramArbiter` auxiliary status.

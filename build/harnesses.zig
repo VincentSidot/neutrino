@@ -233,6 +233,22 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         const nc_dflash_test = b.addTest(.{ .name = "nemochonk-dflash-gpu", .root_module = nc_dflash_mod });
         const nc_dflash_run = b.addRunArtifact(nc_dflash_test);
         nc_dflash_run.has_side_effects = true;
+
+        const nc_engram_mod = b.createModule(.{
+            .root_source_file = b.path("src/nemochonk/test_engram_graft.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+                .{ .name = "weights", .module = ctx.weights_mod },
+                .{ .name = "quant", .module = ctx.quant_mod },
+            },
+        });
+        const nc_engram_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-engram-graft", .root_module = nc_engram_mod }));
+        nc_engram_run.has_side_effects = true;
+        b.step("test-nemochonk-engram", "Experimental NemoChonk-95B + LongCat-Engram (31.4B) statistical GPU benchmark").dependOn(&nc_engram_run.step);
         b.step("build-test-nemochonk-dflash", "Compile NemoChonk DFlash-2 GPU parity & benchmark harness without running GPU (#150/#151)").dependOn(&nc_dflash_test.step);
         b.step("test-nemochonk-dflash", "Validate NemoChonk-Nano-95B-A7B + DFlash-2 lossless parity and decode speed on RTX 3090 (#150/#151)").dependOn(&nc_dflash_run.step);
 
@@ -283,6 +299,23 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         const glimmer_p3_run = b.addRunArtifact(glimmer_p3_bin);
         glimmer_p3_run.has_side_effects = true;
         b.step("test-glimmer-pass3", "Diagnose Muse-Glimmer Pass 3 DFlash-2 acceptance & kernel latency (#157)").dependOn(&glimmer_p3_run.step);
+
+        const glimmer_engram_mod = b.createModule(.{
+            .root_source_file = b.path("src/glimmer/test_engram_graft.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "glimmer", .module = ctx.glimmer_mod },
+                .{ .name = "weights", .module = ctx.weights_mod },
+                .{ .name = "quant", .module = ctx.quant_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+            },
+        });
+        const glimmer_engram_bin = b.addTest(.{ .name = "glimmer-engram-graft", .root_module = glimmer_engram_mod });
+        const glimmer_engram_run = b.addRunArtifact(glimmer_engram_bin);
+        glimmer_engram_run.has_side_effects = true;
+        b.step("test-glimmer-engram", "Experimental Muse-Glimmer + Qwen4-PLE cross-tokenizer Engram graft POC").dependOn(&glimmer_engram_run.step);
     }
 
     // 3. Low-level CUDA smoke, levels, and grid-barrier tests (`test-gpu`, `test-barrier`).
@@ -479,6 +512,8 @@ pub fn configure(b: *std.Build, ctx: Context) void {
         .{ .name = "qwen4-multiclient", .step = "test-qwen4-multiclient", .about = "Verify paged multi-client 1M ctx bit-exactness and free fork (GPU)", .src = "tests/qwen4_multiclient.zig", .imports = &(core_imports ++ [_]std.Build.Module.Import{ .{ .name = "model", .module = ctx.model_mod }, .{ .name = "blocks", .module = ctx.blocks_mod } }), .img_prefill = true },
         .{ .name = "qwen4-scheduler", .step = "test-qwen4-scheduler", .about = "Verify continuous batching scheduler (12 clients, CoW radix, swapOut, solo MTP) on GPU", .src = "tests/qwen4_scheduler.zig", .imports = &.{ .{ .name = "models", .module = ctx.models_mod }, .{ .name = "validate", .module = ctx.validate_mod }, .{ .name = "serve", .module = ctx.serve_mod } }, .img_mtp = true, .img_prefill = true },
         .{ .name = "qwen4-moe-trace", .step = "test-qwen4-moe-trace", .about = "Capture 2048-token Qwen4 MoE routing trace for #22 cache simulation (GPU)", .src = "tests/qwen4_moe_trace.zig", .imports = &core_imports },
+        .{ .name = "qwen4-moe-cal", .step = "test-qwen4-moe-cal", .about = "Capture 2048-token disjoint Qwen4 MoE calibration activations + top-k for offline quantization (GPU)", .src = "tests/qwen4_moe_cal.zig", .imports = &(core_imports ++ [_]std.Build.Module.Import{.{ .name = "tokenizer", .module = ctx.tokenizer_mod }}) },
+        .{ .name = "qwen4-ple-probe", .step = "test-qwen4-ple-probe", .about = "Experimental Qwen4-35B PLE gate, mHC RMS, and 3-arm NLL ablation probe (GPU)", .src = "tests/qwen4_ple_probe.zig", .imports = &(core_imports ++ [_]std.Build.Module.Import{.{ .name = "tokenizer", .module = ctx.tokenizer_mod }}) },
         .{ .name = "qwen4-elastic", .step = "test-qwen4-elastic", .about = "Verify dynamic elastic MoE VRAM shrink/grow bit-exactness and speed (GPU)", .src = "tests/qwen4_elastic.zig", .imports = &.{ .{ .name = "cuda", .module = ctx.cuda_mod }, .{ .name = "models", .module = ctx.models_mod }, .{ .name = "validate", .module = ctx.validate_mod }, .{ .name = "serve", .module = ctx.serve_mod } }, .img_prefill = true },
         .{ .name = "qwen4-vision", .step = "test-qwen4-vision", .about = "Validate Qwen4 ephemeral vision encoder + multimodal prefill/decode against llama.cpp (GPU)", .src = "tests/qwen4_vision.zig", .imports = &(core_imports ++ [_]std.Build.Module.Import{ .{ .name = "vision", .module = ctx.vision_mod }, .{ .name = "serve", .module = ctx.serve_mod }, .{ .name = "tokenizer", .module = ctx.tokenizer_mod } }), .img_prefill = true, .img_vision = true },
         .{ .name = "qwen4-tokenizer", .step = "test-qwen4-tokenizer", .about = "Validate GGUF BPE tokenizer round-trip against llama.cpp Qwen4 reference tokens", .src = "tests/tokenizer_qwen4.zig", .imports = &.{ .{ .name = "weights", .module = ctx.weights_mod }, .{ .name = "tokenizer", .module = ctx.tokenizer_mod }, .{ .name = "validate", .module = ctx.validate_mod } }, .img_main = false, .side_effects = false },

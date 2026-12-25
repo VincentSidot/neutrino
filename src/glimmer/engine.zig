@@ -131,6 +131,8 @@ pub const GlimmerEngine = struct {
     host_max_logits: []f32,
     /// Pre-allocated host embedding staging buffer (`[max_batch_rows * hidden_size]`) when `host_token_embd = true`.
     host_embed_buf: []f32,
+    /// Optional experimental Layer-0 Engram injection delta (`[n_tok * hidden_size]`, `exp/engram-probes`).
+    engram_delta: ?[]const f32 = null,
     /// Post-layer indices captured as DFlash-2 context taps (`[1, 13, 25, 37, 49]` default).
     dflash_tap_layers: [cfg_mod.num_dflash_taps]u32 = cfg_mod.dflash_tap_layers,
     /// Captured CUDA graph cache for `W=1` decode and `W=2..16` DFlash-2 verify (`#157`).
@@ -765,6 +767,13 @@ pub const GlimmerEngine = struct {
                     self.cfg.rms_norm_eps,
                     dst_row,
                 );
+                if (self.engram_delta) |delta| {
+                    const off = i * h_us;
+                    if (off + h_us <= delta.len) {
+                        const drow = delta[off..][0..h_us];
+                        for (dst_row, drow) |*dst_v, dv| dst_v.* += dv;
+                    }
+                }
             }
             try cuda.memory.copyHtoDAsync(
                 self.scratch.hidden,

@@ -54,13 +54,7 @@ pub const Error = error{
     OutOfMemory,
 } || cuda.Error || weights.safetensors.Error;
 
-const ConvOffsets = struct {
-    w: u64,
-    b: u64,
-    c_in: u32,
-    c_out: u32,
-    k_size: u32,
-};
+const ConvOffsets = root.ConvOffsets;
 
 const ResBlockOffsets = struct {
     norm1_g: u64,

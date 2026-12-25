@@ -725,6 +725,15 @@ pub const KernelFns = struct {
     }
 };
 
+/// Shared packed VAE Conv2D weight/bias offsets and dimensions (`vae.zig`, `flux2_vae.zig`, `#167`).
+pub const ConvOffsets = struct {
+    w: u64,
+    b: u64,
+    c_in: u32,
+    c_out: u32,
+    k_size: u32,
+};
+
 /// Rounds `v` up to a power-of-two alignment boundary `a`.
 pub fn alignUp(v: u64, a: u64) u64 {
     return std.mem.alignForward(u64, v, a);

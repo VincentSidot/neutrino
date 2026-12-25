@@ -266,6 +266,71 @@ pub const QwenImage21Config = struct {
 const system_prefix = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n";
 const assistant_suffix = "<|im_end|>\n<|im_start|>assistant\n";
 
+const SharedHostResources = struct {
+    fns: root.KernelFns,
+    tok: tokenizer.Tokenizer,
+    te: te_mod.Qwen3VlEncoder,
+    cuda_ctx: ?cuda.Context,
+
+    fn open(gpa: Allocator, io: std.Io, kernel_image: [:0]const u8, cfg: QwenImage21Config) Error!SharedHostResources {
+        const cuda_ctx = cuda.Context.current() catch null;
+        var fns = try root.KernelFns.load(kernel_image);
+        errdefer fns.unload();
+
+        var tok = try tokenizer.Tokenizer.fromHfDir(gpa, io, cfg.tokenizer_dir);
+        errdefer tok.deinit();
+
+        var te = try te_mod.Qwen3VlEncoder.open(gpa, io, cfg.te_path);
+        errdefer te.deinit(gpa);
+        te.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+
+        return .{ .fns = fns, .tok = tok, .te = te, .cuda_ctx = cuda_ctx };
+    }
+
+    fn deinit(self: *SharedHostResources, gpa: Allocator) void {
+        self.te.deinit(gpa);
+        self.tok.deinit();
+        self.fns.unload();
+    }
+};
+
+fn validateBatchRequest(req: GenerateRequest, default_steps: u32) Error!u32 {
+    if (req.prompt.len == 0) return error.InvalidPrompt;
+    if (req.width < 64 or req.height < 64 or req.width > 2048 or req.height > 2048) return error.InvalidDimensions;
+    if (req.width % 16 != 0 or req.height % 16 != 0) return error.InvalidDimensions;
+    const steps = req.steps orelse default_steps;
+    if (steps == 0 or steps > 100) return error.InvalidDimensions;
+    if (!std.math.isFinite(req.denoise) or req.denoise < 0.05 or req.denoise > 1.0) return error.InvalidDimensions;
+    if (req.seeds.len > max_batch_seeds) return error.InvalidDimensions;
+    return steps;
+}
+
+fn generateSingleFromBatch(self: anytype, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
+    var single = req;
+    single.seeds = &.{};
+    const batch = try self.generateBatch(gpa, io, single);
+    defer gpa.free(batch.items);
+    return .{
+        .png_bytes = batch.items[0].png_bytes,
+        .width = batch.width,
+        .height = batch.height,
+        .seed = batch.items[0].seed,
+        .te_ms = batch.te_ms,
+        .dit_ms = batch.dit_ms,
+        .vae_ms = batch.vae_ms,
+    };
+}
+
+fn acquireVramHook(vram_hooks: ?VramHooks, need_bytes: u64) Error!void {
+    if (vram_hooks) |h| {
+        if (!h.acquire(need_bytes)) return error.VramLimitExceeded;
+    }
+}
+
+fn releaseVramHook(vram_hooks: ?VramHooks) void {
+    if (vram_hooks) |h| h.release(false);
+}
+
 /// Ephemeral `Qwen-Image-2.1` T2I + multi-ref Edit pipeline (`0 MiB` VRAM at rest).
 pub const QwenImage21Pipeline = struct {
     fns: root.KernelFns,
@@ -281,16 +346,8 @@ pub const QwenImage21Pipeline = struct {
 
     /// Load kernel module, HF BPE tokenizer, and parse all 3 Safetensors headers (`0 MiB` weight VRAM).
     pub fn open(gpa: Allocator, io: std.Io, kernel_image: [:0]const u8, cfg: QwenImage21Config) Error!QwenImage21Pipeline {
-        const cuda_ctx = cuda.Context.current() catch null;
-        var fns = try root.KernelFns.load(kernel_image);
-        errdefer fns.unload();
-
-        var tok = try tokenizer.Tokenizer.fromHfDir(gpa, io, cfg.tokenizer_dir);
-        errdefer tok.deinit();
-
-        var te = try te_mod.Qwen3VlEncoder.open(gpa, io, cfg.te_path);
-        errdefer te.deinit(gpa);
-        te.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+        var shared = try SharedHostResources.open(gpa, io, kernel_image, cfg);
+        errdefer shared.deinit(gpa);
 
         var dit = try dit_mod.QwenImage21Dit.open(gpa, io, cfg.dit_path);
         errdefer dit.deinit(gpa);
@@ -301,13 +358,13 @@ pub const QwenImage21Pipeline = struct {
         vae.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
 
         return .{
-            .fns = fns,
-            .tok = tok,
-            .te = te,
+            .fns = shared.fns,
+            .tok = shared.tok,
+            .te = shared.te,
             .dit = dit,
             .vae = vae,
             .model_name = cfg.model_name,
-            .cuda_ctx = cuda_ctx,
+            .cuda_ctx = shared.cuda_ctx,
             .vram_hooks = cfg.vram_hooks,
         };
     }
@@ -352,31 +409,13 @@ pub const QwenImage21Pipeline = struct {
 
     /// Execute one serialized ephemeral T2I or multi-ref Edit request (`0 MiB` VRAM on return).
     pub fn generate(self: *QwenImage21Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
-        var single = req;
-        single.seeds = &.{};
-        const batch = try self.generateBatch(gpa, io, single);
-        defer gpa.free(batch.items);
-        return .{
-            .png_bytes = batch.items[0].png_bytes,
-            .width = batch.width,
-            .height = batch.height,
-            .seed = batch.items[0].seed,
-            .te_ms = batch.te_ms,
-            .dit_ms = batch.dit_ms,
-            .vae_ms = batch.vae_ms,
-        };
+        return generateSingleFromBatch(self, gpa, io, req);
     }
 
     /// Execute a serialized multi-seed macro-batch (`1..8` seeds) in ONE Ref-VAE window, ONE TE pass,
     /// ONE DiT `VramArbiter` residency window, and ONE VAE-decode residency window (`#112`, `0 MiB` VRAM on return).
     pub fn generateBatch(self: *QwenImage21Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
-        if (req.prompt.len == 0) return error.InvalidPrompt;
-        if (req.width < 64 or req.height < 64 or req.width > 2048 or req.height > 2048) return error.InvalidDimensions;
-        if (req.width % 16 != 0 or req.height % 16 != 0) return error.InvalidDimensions;
-        const steps = req.steps orelse 6;
-        if (steps == 0 or steps > 100) return error.InvalidDimensions;
-        if (!std.math.isFinite(req.denoise) or req.denoise < 0.05 or req.denoise > 1.0) return error.InvalidDimensions;
-        if (req.seeds.len > max_batch_seeds) return error.InvalidDimensions;
+        const steps = try validateBatchRequest(req, 6);
 
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -576,13 +615,11 @@ pub const QwenImage21Pipeline = struct {
     }
 
     fn acquireVram(self: *const QwenImage21Pipeline, need_bytes: u64) Error!void {
-        if (self.vram_hooks) |h| {
-            if (!h.acquire(need_bytes)) return error.VramLimitExceeded;
-        }
+        return acquireVramHook(self.vram_hooks, need_bytes);
     }
 
     fn releaseVram(self: *const QwenImage21Pipeline) void {
-        if (self.vram_hooks) |h| h.release(false);
+        releaseVramHook(self.vram_hooks);
     }
 };
 
@@ -601,16 +638,8 @@ pub const Ideogram46Pipeline = struct {
 
     /// Load kernel module, HF BPE tokenizer, and parse all 3 Safetensors headers (`0 MiB` weight VRAM).
     pub fn open(gpa: Allocator, io: std.Io, kernel_image: [:0]const u8, cfg: QwenImage21Config) Error!Ideogram46Pipeline {
-        const cuda_ctx = cuda.Context.current() catch null;
-        var fns = try root.KernelFns.load(kernel_image);
-        errdefer fns.unload();
-
-        var tok = try tokenizer.Tokenizer.fromHfDir(gpa, io, cfg.tokenizer_dir);
-        errdefer tok.deinit();
-
-        var te = try te_mod.Qwen3VlEncoder.open(gpa, io, cfg.te_path);
-        errdefer te.deinit(gpa);
-        te.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
+        var shared = try SharedHostResources.open(gpa, io, kernel_image, cfg);
+        errdefer shared.deinit(gpa);
 
         var dit = try ideogram_mod.Ideogram46Dit.open(gpa, io, cfg.dit_path);
         errdefer dit.deinit(gpa);
@@ -621,13 +650,13 @@ pub const Ideogram46Pipeline = struct {
         vae.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
 
         return .{
-            .fns = fns,
-            .tok = tok,
-            .te = te,
+            .fns = shared.fns,
+            .tok = shared.tok,
+            .te = shared.te,
             .dit = dit,
             .vae = vae,
             .model_name = cfg.model_name,
-            .cuda_ctx = cuda_ctx,
+            .cuda_ctx = shared.cuda_ctx,
             .vram_hooks = cfg.vram_hooks,
         };
     }
@@ -672,34 +701,13 @@ pub const Ideogram46Pipeline = struct {
 
     /// Run one ephemeral `Ideogram 4.6` generation or multi-ref edit (`0 MiB` VRAM on return).
     pub fn generate(self: *Ideogram46Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
-        var single = req;
-        single.seeds = &.{};
-        const batch = try self.generateBatch(gpa, io, single);
-        defer gpa.free(batch.items);
-        return .{
-            .png_bytes = batch.items[0].png_bytes,
-            .width = batch.width,
-            .height = batch.height,
-            .seed = batch.items[0].seed,
-            .te_ms = batch.te_ms,
-            .dit_ms = batch.dit_ms,
-            .vae_ms = batch.vae_ms,
-        };
+        return generateSingleFromBatch(self, gpa, io, req);
     }
 
     /// Execute a serialized multi-seed `Ideogram 4.6` macro-batch (`1..8` seeds) in ONE Ref-VAE window,
     /// ONE TE pass, ONE DiT `VramArbiter` residency window, and ONE Flux.2 VAE-decode residency window (`#112`).
     pub fn generateBatch(self: *Ideogram46Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
-        if (req.prompt.len == 0) return error.InvalidPrompt;
-        if (req.width < 64 or req.height < 64 or req.width > 2048 or req.height > 2048 or
-            req.width % 16 != 0 or req.height % 16 != 0)
-        {
-            return error.InvalidDimensions;
-        }
-        const steps = req.steps orelse 12;
-        if (steps == 0 or steps > 100) return error.InvalidDimensions;
-        if (!std.math.isFinite(req.denoise) or req.denoise < 0.05 or req.denoise > 1.0) return error.InvalidDimensions;
-        if (req.seeds.len > max_batch_seeds) return error.InvalidDimensions;
+        const steps = try validateBatchRequest(req, 12);
 
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -892,13 +900,11 @@ pub const Ideogram46Pipeline = struct {
     }
 
     fn acquireVram(self: *const Ideogram46Pipeline, need_bytes: u64) Error!void {
-        if (self.vram_hooks) |h| {
-            if (!h.acquire(need_bytes)) return error.VramLimitExceeded;
-        }
+        return acquireVramHook(self.vram_hooks, need_bytes);
     }
 
     fn releaseVram(self: *const Ideogram46Pipeline) void {
-        if (self.vram_hooks) |h| h.release(false);
+        releaseVramHook(self.vram_hooks);
     }
 };
 

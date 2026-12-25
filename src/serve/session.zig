@@ -817,10 +817,7 @@ pub fn Session(comptime Spec: type) type {
         }
 
         fn longestCommonPrefix(a: []const u32, b: []const u32, cap: usize) usize {
-            const limit = @min(@min(a.len, b.len), cap);
-            var i: usize = 0;
-            while (i < limit and a[i] == b[i]) : (i += 1) {}
-            return i;
+            return @min(common.longestCommonPrefix(a, b), cap);
         }
 
         const gdn_conv_bytes: usize = (main_model.dims.ssm_conv_kernel - 1 + max_rows) * main_model.dims.ssmConvChannels() * @sizeOf(f32);

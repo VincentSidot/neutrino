@@ -15,7 +15,6 @@
 //!   256-bit `MXFP4` (`E2M1 x E8M0`) for `#116` NemoChonk-Nano-95B-A7B.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const cuda = @import("cuda");
 const quant = @import("quant");
 const blocks = @import("blocks");
@@ -27,8 +26,7 @@ const Allocator = std.mem.Allocator;
 /// Shared GPU/CPU pinned-mailbox byte offsets and `moe_probs` control constants.
 pub const mailbox = blocks.ops.moe.hybrid_mailbox;
 
-const has_avx2: bool = builtin.cpu.arch == .x86_64 and
-    std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+const has_avx2: bool = quant.avx2.has_avx2;
 
 /// Maximum worker threads supported by `CpuMoePool`.
 pub const max_workers: usize = 16;
@@ -85,121 +83,17 @@ const iq4_lut_32: @Vector(32, i8) = blk: {
     break :blk v;
 };
 
-/// 16-entry `2 * E2M1` exact signed `i8` LUT (`-12..12`) for OCP `MXFP4`
-/// (`#116` NemoChonk-Nano-95B-A7B), replicated across both 128-bit lanes.
-/// Value represented is `lut[nibble] * 0.5 * 2^(e8m0 - 127)`.
-pub const mxfp4_x2_lut_16 = [16]i8{
-    0, 1,  2,  3,  4,  6,  8,  12,
-    0, -1, -2, -3, -4, -6, -8, -12,
-};
+/// 16-entry `2 * E2M1` exact signed `i8` LUT (`-12..12`) for OCP `MXFP4` (`quant.avx2`, `#167`).
+pub const mxfp4_x2_lut_16 = quant.avx2.mxfp4_x2_lut_16;
 
-const mxfp4_lut_32: @Vector(32, i8) = blk: {
-    var v: [32]i8 = undefined;
-    for (0..16) |i| {
-        v[i] = mxfp4_x2_lut_16[i];
-        v[16 + i] = mxfp4_x2_lut_16[i];
-    }
-    break :blk v;
-};
+const mxfp4_lut_32: @Vector(32, i8) = quant.avx2.mxfp4_i8_lut_32;
+const lookup32 = quant.avx2.lookup32I8;
+const dotSigned32Vec = quant.avx2.dotSigned32Vec;
+const dotSigned32 = quant.avx2.dotSigned32;
+const dotSigned32Exact = quant.avx2.dotSigned32Exact;
 
-const ones_i16_16: @Vector(16, i16) = @splat(1);
-
-/// 32-way in-lane byte table lookup (`vpshufb ymm, lut, idx`) mapping 4-bit
-/// nibbles (`0..15`) to signed `i8` codebook weights in 1 cycle on AVX2.
-inline fn lookup32(lut: @Vector(32, i8), nibs: @Vector(32, u8)) @Vector(32, i8) {
-    if (comptime has_avx2) {
-        return asm ("vpshufb %[idx], %[lut], %[out]"
-            : [out] "=x" (-> @Vector(32, i8)),
-            : [lut] "x" (lut),
-              [idx] "x" (nibs),
-        );
-    }
-    var out: [32]i8 = undefined;
-    const l_arr: [32]i8 = lut;
-    const n_arr: [32]u8 = nibs;
-    inline for (0..32) |i| out[i] = l_arr[n_arr[i] & 0x0f];
-    return out;
-}
-
-/// Returns the raw 8-lane `i32` partial sums (`lanes 0..3` = sub0, `lanes 4..7` = sub1)
-/// between signed `i8` weights (`|w| <= 127`) and signed `i8` activations (`|x| <= 127`),
-/// avoiding per-subblock horizontal extracts so callers can accumulate in `@Vector(8, f32)`.
-inline fn dotSigned32Vec(w: @Vector(32, i8), x: @Vector(32, i8)) @Vector(8, i32) {
-    if (comptime has_avx2) {
-        var t0: @Vector(32, u8) = undefined;
-        var t1: @Vector(32, i8) = undefined;
-        var p32: @Vector(8, i32) = undefined;
-        asm (
-            \\vpabsb %[w], %[t0]
-            \\vpsignb %[w], %[x], %[t1]
-            \\vpmaddubsw %[t1], %[t0], %[t0]
-            \\vpmaddwd %[ones], %[t0], %[out]
-            : [out] "=&x" (p32),
-              [t0] "=&x" (t0),
-              [t1] "=&x" (t1),
-            : [w] "x" (w),
-              [x] "x" (x),
-              [ones] "x" (ones_i16_16),
-        );
-        return p32;
-    }
-    const d = dotSigned32Exact(w, x);
-    return .{ d[0], 0, 0, 0, d[1], 0, 0, 0 };
-}
-
-/// Computes two exact 16-element `i32` dot products (`[lane0_sum, lane1_sum]`)
-/// between signed `i8` weights (`|w| <= 127`, NEVER `-128`) and signed `i8`
-/// activations (`|x| <= 127`, NEVER `-128`): `vpabsb + vpsignb + vpmaddubsw + vpmaddwd`.
-inline fn dotSigned32(w: @Vector(32, i8), x: @Vector(32, i8)) [2]i32 {
-    if (comptime has_avx2) {
-        const p32 = dotSigned32Vec(w, x);
-        return .{
-            (p32[0] + p32[1]) + (p32[2] + p32[3]),
-            (p32[4] + p32[5]) + (p32[6] + p32[7]),
-        };
-    }
-    return dotSigned32Exact(w, x);
-}
-
-/// Exact full-range `[-128, 127] x [-128, 127]` two-lane 16-element dot product
-/// (needed for `act_bits == 16` low limbs which can equal `-128`, where `vpsignb`
-/// would wrap `-(-128)` to `-128`). LLVM lowers to `vpmovsxbw + vpmaddwd`.
-inline fn dotSigned32Exact(w: @Vector(32, i8), x: @Vector(32, i8)) [2]i32 {
-    const w_lo: @Vector(16, i8) = @shuffle(i8, w, undefined, [16]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
-    const w_hi: @Vector(16, i8) = @shuffle(i8, w, undefined, [16]i32{ 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 });
-    const x_lo: @Vector(16, i8) = @shuffle(i8, x, undefined, [16]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
-    const x_hi: @Vector(16, i8) = @shuffle(i8, x, undefined, [16]i32{ 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 });
-    const p0: @Vector(16, i32) = @as(@Vector(16, i32), w_lo) * @as(@Vector(16, i32), x_lo);
-    const p1: @Vector(16, i32) = @as(@Vector(16, i32), w_hi) * @as(@Vector(16, i32), x_hi);
-    return .{ @reduce(.Add, p0), @reduce(.Add, p1) };
-}
-
-/// Returns the raw 8-lane `i32` partial sums (`lanes 0..3` = sub0, `lanes 4..7` = sub1)
-/// between unsigned 4-bit weights (`0..15`) and signed `i8` activations (`-128..127`).
 inline fn dotUnsigned32Vec(w_u8: @Vector(32, u8), x: @Vector(32, i8)) @Vector(8, i32) {
-    if (comptime has_avx2) {
-        var t0: @Vector(16, i16) = undefined;
-        var p32: @Vector(8, i32) = undefined;
-        asm (
-            \\vpmaddubsw %[x], %[w], %[t0]
-            \\vpmaddwd %[ones], %[t0], %[out]
-            : [out] "=&x" (p32),
-              [t0] "=&x" (t0),
-            : [w] "x" (w_u8),
-              [x] "x" (x),
-              [ones] "x" (ones_i16_16),
-        );
-        return p32;
-    }
-    const wa: [32]u8 = w_u8;
-    const xa: [32]i8 = x;
-    var s0: i32 = 0;
-    var s1: i32 = 0;
-    inline for (0..16) |i| {
-        s0 += @as(i32, wa[i]) * @as(i32, xa[i]);
-        s1 += @as(i32, wa[16 + i]) * @as(i32, xa[16 + i]);
-    }
-    return .{ s0, 0, 0, 0, s1, 0, 0, 0 };
+    return quant.avx2.dotU8I8Vec32(w_u8, x);
 }
 
 /// Computes two exact 16-element `i32` dot products (`[lane0_sum, lane1_sum]`)

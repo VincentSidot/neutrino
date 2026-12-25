@@ -30,6 +30,8 @@ pub const q6_k = @import("q6_k.zig");
 pub const k_quants = @import("k_quants.zig");
 /// Gauss8D-i8-63 (`g8i8`) 2.0625 bpw 8D vector-quantised Ampere-native format.
 pub const g8i8 = @import("g8i8.zig");
+/// Shared 256-bit AVX2 / portable SIMD primitives and MXFP4 LUTs for CPU MoE pools (`#167`).
+pub const avx2 = @import("avx2.zig");
 /// Row conversion from file layout to device layout, and the value formula
 /// of each device layout.
 pub const unpack = @import("unpack.zig");
@@ -186,6 +188,7 @@ test {
     _ = q6_k;
     _ = k_quants;
     _ = g8i8;
+    _ = avx2;
     _ = unpack;
 }
 

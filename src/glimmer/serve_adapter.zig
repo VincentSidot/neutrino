@@ -13,6 +13,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const dflash = @import("dflash");
+const l3_cache = @import("l3_cache");
 const cfg_mod = @import("config.zig");
 const engine_mod = @import("engine.zig");
 const chat_mod = @import("chat.zig");
@@ -194,12 +195,9 @@ pub const GlimmerThinkingTracker = struct {
 
 const EntropyAccumulator = shared_hooks.EntropyAccumulator;
 
-/// Computes longest common prefix length between two token ID slices.
+/// Computes longest common prefix length between two token ID slices (`l3_cache`, `#167`).
 pub fn commonPrefixLen(a: []const u32, b: []const u32) u32 {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return @intCast(i);
+    return @intCast(l3_cache.longestCommonPrefix(a, b));
 }
 
 /// Stateful serving adapter combining `GlimmerEngine`, optional `DFlashBridge`, and prefix KV reuse.

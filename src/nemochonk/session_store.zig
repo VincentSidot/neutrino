@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const engine_mod = @import("engine.zig");
 const dsa_mod = @import("dsa_indexer.zig");
 
@@ -436,12 +437,9 @@ pub fn computeRestoreRange(
     };
 }
 
-/// Length of the longest identical prefix shared by `a` and `b`.
+/// Length of the longest identical prefix shared by `a` and `b` (`l3_cache`, `#167`).
 pub fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return i;
+    return l3_cache.longestCommonPrefix(a, b);
 }
 
 /// Result of planning a Longest-Branch CoW + Exact Delta Replay merge across branches.

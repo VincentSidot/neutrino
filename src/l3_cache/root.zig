@@ -26,7 +26,17 @@ pub const formatHexName = blob_io.formatHexName;
 /// Returns current real wall-clock timestamp in milliseconds.
 pub const nowWallMs = blob_io.nowWallMs;
 
+/// Returns the length of the longest common prefix of two token-ID slices (`#167`).
+pub fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) : (i += 1) {}
+    return i;
+}
+
 test {
     _ = blob_io;
     _ = checkpoint_store;
+    try @import("std").testing.expectEqual(@as(usize, 3), longestCommonPrefix(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 9 }));
+    try @import("std").testing.expectEqual(@as(usize, 0), longestCommonPrefix(&.{1}, &.{}));
 }

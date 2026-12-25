@@ -1,7 +1,7 @@
 ---
 id: 167
 title: Unify host session branch stores, Image-Gen pipeline/VAE builders & shared AVX2 CPU MoE SIMD primitives
-status: OPEN
+status: CLOSED
 priority: medium
 area: serve
 target: refactor-dedup
@@ -21,13 +21,14 @@ Unify remaining medium-priority structural duplications and resolve the `src/nem
    - Deduplicate `longestCommonPrefix` (defined 3×) and share CoW branch merge / LRU / namespace helpers across `serve/branch_sessions.zig` and `nemochonk/session_store.zig`.
 
 ### Acceptance Criteria
-- [ ] `src/nemochonk/cpu_mxfp4_pool.zig` and `src/nemochonk/engine.zig` drop cleanly under 1,500 L (`tools/qa.py` host file-size budget passes with 0 violations).
-- [ ] Shared AVX2 SIMD helpers, `longestCommonPrefix`, and Image-Gen pipeline/VAE plumbing.
-- [ ] `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
+- [x] `src/nemochonk/cpu_mxfp4_pool.zig` and `src/nemochonk/engine.zig` drop cleanly under 1,500 L (`tools/qa.py` host file-size budget passes with 0 violations).
+- [x] Shared AVX2 SIMD helpers, `longestCommonPrefix`, and Image-Gen pipeline/VAE plumbing.
+- [x] `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
 
 ## Log
 
 - 2026-12-25 created (OPEN)
+- 2026-12-25 OPEN -> CLOSED: Extracted shared AVX2 SIMD primitives to src/quant/avx2.zig, split NemoChonk prefill CSR kernels to cpu_mxfp4_prefill.zig (cpu_mxfp4_pool.zig 1621->1011 L) and host launch/KV-resize helpers to engine_ops.zig (engine.zig 1564->1327 L), unified longestCommonPrefix in src/l3_cache/root.zig, and factored shared Image-Gen pipeline/VAE helpers.
 
 ## Attachments
 

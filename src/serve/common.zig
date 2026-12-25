@@ -6,6 +6,7 @@
 const std = @import("std");
 const log = std.log.scoped(.serve);
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const runtime = @import("runtime");
 const engine = @import("engine");
 const weights = @import("weights");
@@ -777,12 +778,9 @@ pub fn loadWeightsArenaWithLora(
     return arena;
 }
 
-/// Length of the longest identical prefix shared by `a` and `b`.
+/// Length of the longest identical prefix shared by `a` and `b` (`l3_cache`, `#167`).
 pub fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
-    const lim = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < lim and a[i] == b[i]) : (i += 1) {}
-    return i;
+    return l3_cache.longestCommonPrefix(a, b);
 }
 
 /// Logs any CUDA error returned during `deinit` / `errdefer` cleanup.

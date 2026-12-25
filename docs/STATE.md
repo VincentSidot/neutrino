@@ -563,6 +563,19 @@ See `AGENTS.md` for all commands, build options, and `profiles/`. Key tools:
   fork/merge on NemoChonk and use 100%-resident Qwen4-35B (`305 tok/s` @ `B=4`)
   for concurrent multi-slot batching.
 
+- **Cross-model centralization wave (`#161`–`#167`, `2026-12-25`)**: unified
+  L3 NVMe KV cold cache across Qwen4/NemoChonk/Glimmer in `src/l3_cache/`
+  (unblocking `#160` AEAD encryption), shared serving hooks/trackers/LaTER in
+  `src/dflash/serve_hooks.zig` + `src/serve/backend_drivers.zig`, unified BPE
+  core & UTF-8 `StreamDecoder` (`src/tokenizer/{bpe_core,utf8}.zig`), unified
+  `solo_spec.zig` + `dflash/sampling.zig` (fixing stochastic drift in
+  `solo_dflash.zig`), shared ZON/JSON config I/O (`src/serve/config_io.zig`),
+  replaced the last duplicate GGUF parser (`audio/jev/gguf.zig` ->
+  `weights.gguf`) + centralized `src/weights/mmap.zig`, and extracted shared
+  AVX2 SIMD primitives (`src/quant/avx2.zig`) + NemoChonk prefill/ops splits
+  bringing all host files cleanly under the `1,500 L` QA ceiling (`0`
+  violations, `0` PTX diff).
+
 ### Known holes
 - **Qwen4 kernel audit (`#57`)**: **closed** (`2026-12-15`, 100% line-by-line audit across 26 files / 18,053 lines; fixed missing `.memory = true` clobbers on `bar.sync`/`atom.global.acq_rel`, `qsaKvFill` solo `live >= 5` off-by-one guard, `ctx.zig` `stateRows()`, `prim.floatGemv` `u64` offset, `ops/attn` `align(2)`, and `ple.zig` `io_uring` CQE drain; full Inkling + Qwen4 `tools/check.py` green). Remaining minor notes tracked in `#57`: dead `moeTopKWarp` cleanup, `moe_exp_active` explicit width, and `gdnDeltaUpdateSq` distinct-slot-per-row invariant in multi-client mode.
 - **Inkling grid barrier**: verified by stress test and `barrier-fence` mutation,

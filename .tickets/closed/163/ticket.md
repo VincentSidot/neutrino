@@ -1,7 +1,7 @@
 ---
 id: 163
 title: Centralize BPE encodeChunk, UTF-8 StreamDecoder & Unicode tables across tokenizer, tekken, and glimmer/bpe
-status: OPEN
+status: CLOSED
 priority: high
 area: tokenizer
 target: refactor-dedup
@@ -18,14 +18,15 @@ Eliminate ~350–400 LOC of duplicated BPE encoding, UTF-8 streaming boundary de
    - Expose `encodeChunk` / `EncodeScratch` (1-byte, 2-byte, stack fast path, doubly-linked list + `PriorityQueue` merger) so `src/glimmer/bpe.zig` reuses it with `nextGlimmerChunk` instead of copying ~135 LOC verbatim.
 
 ### Acceptance Criteria
-- [ ] `src/tokenizer/tekken.zig` drops below the 1,500 L QA ceiling (`1,507 L -> < 1,400 L`).
-- [ ] `src/tokenizer/root.zig` drops below 1,500 L (`1,956 L -> < 1,500 L`), allowing removal of its 2,000 L QA ratchet in `tools/qa.py`.
-- [ ] `src/glimmer/bpe.zig` delegates core BPE merge execution to `src/tokenizer/`.
-- [ ] All tokenizer unit tests (`zig build test`) pass with bit-identical encode/decode outputs.
+- [x] `src/tokenizer/tekken.zig` drops below the 1,500 L QA ceiling (`1,507 L -> < 1,400 L`).
+- [x] `src/tokenizer/root.zig` drops below 1,500 L (`1,956 L -> < 1,500 L`), allowing removal of its 2,000 L QA ratchet in `tools/qa.py`.
+- [x] `src/glimmer/bpe.zig` delegates core BPE merge execution to `src/tokenizer/`.
+- [x] All tokenizer unit tests (`zig build test`) pass with bit-identical encode/decode outputs.
 
 ## Log
 
 - 2026-12-25 created (OPEN)
+- 2026-12-25 OPEN -> CLOSED: Extracted shared src/tokenizer/utf8.zig (StreamDecoder, Unicode classifiers, nextQwenChunk) and src/tokenizer/bpe_core.zig (byte_table, encodeChunk, EncodeScratch), bringing tekken.zig (1,437 L) and tokenizer/root.zig (1,480 L) under 1,500 L, removing the root.zig QA ratchet, and trimming 224 L from glimmer/bpe.zig.
 
 ## Attachments
 

@@ -41,7 +41,6 @@ WARN_RE = re.compile(r"^warning |^x [0-9]+ warning", re.MULTILINE)
 # without `ptx_same.py`, so `kernels.zig` and `src/blocks/` are exempted).
 HOST_LINE_LIMIT = 1500
 HOST_RATCHETS: Dict[str, int] = {
-    "src/tokenizer/root.zig": 2000,
     "src/serve/vram_arbiter.zig": 1600,
     "src/audio/tts/voxtream3.zig": 2600,
 }

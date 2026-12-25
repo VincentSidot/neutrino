@@ -10,6 +10,7 @@
 //! merging per pre-tokenized chunk using a `StringHashMapUnmanaged` rank table.
 
 const std = @import("std");
+const utf8 = @import("utf8.zig");
 const root_tok = @import("root.zig");
 const Allocator = std.mem.Allocator;
 
@@ -700,90 +701,19 @@ fn nextChunkEnd(s: []const u8, start: usize) usize {
 }
 
 /// Zero-allocation incremental UTF-8 decoder buffering incomplete multi-byte
-/// sequences split across byte-level Tekken BPE tokens.
+/// sequences split across byte-level Tekken BPE tokens (delegates to `utf8.StreamDecoder`, `#163`).
 pub const Utf8StreamDecoder = struct {
-    pending: [4]u8 = @splat(0),
-    pending_len: u8 = 0,
+    inner: utf8.StreamDecoder = .{},
 
     /// Decodes `bytes` together with any buffered trailing prefix into `out`,
     /// guaranteeing `out` receives only valid UTF-8 sequences.
     pub fn push(self: *Utf8StreamDecoder, gpa: Allocator, bytes: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
-        if (bytes.len == 0) return;
-
-        // Fast path: no buffered tail and `bytes` is pure valid UTF-8.
-        if (self.pending_len == 0 and std.unicode.utf8ValidateSlice(bytes)) {
-            try out.appendSlice(gpa, bytes);
-            return;
-        }
-
-        // Stack-fast path for typical token pieces (<= 252 bytes).
-        var stack_buf: [256]u8 = undefined;
-        var heap_buf: ?[]u8 = null;
-        defer if (heap_buf) |hb| gpa.free(hb);
-
-        const total_len: usize = @as(usize, self.pending_len) + bytes.len;
-        const combined: []u8 = if (total_len <= stack_buf.len)
-            stack_buf[0..total_len]
-        else blk: {
-            const hb = try gpa.alloc(u8, total_len);
-            heap_buf = hb;
-            break :blk hb;
-        };
-
-        if (self.pending_len > 0) {
-            @memcpy(combined[0..self.pending_len], self.pending[0..self.pending_len]);
-        }
-        @memcpy(combined[self.pending_len..], bytes);
-        self.pending_len = 0;
-
-        var pos: usize = 0;
-        while (pos < combined.len) {
-            const b = combined[pos];
-            if (b < 0x80) {
-                try out.append(gpa, b);
-                pos += 1;
-                continue;
-            }
-            const seq_len: usize = std.unicode.utf8ByteSequenceLength(b) catch {
-                try out.appendSlice(gpa, "\u{FFFD}");
-                pos += 1;
-                continue;
-            };
-            if (pos + seq_len > combined.len) {
-                const rem = combined.len - pos;
-                // Only buffer valid continuation prefix bytes; emit replacement if already corrupt.
-                var valid_prefix = true;
-                for (combined[pos + 1 ..]) |cb| {
-                    if ((cb & 0xC0) != 0x80) {
-                        valid_prefix = false;
-                        break;
-                    }
-                }
-                if (valid_prefix and rem < self.pending.len) {
-                    @memcpy(self.pending[0..rem], combined[pos..]);
-                    self.pending_len = @intCast(rem);
-                    break;
-                }
-                try out.appendSlice(gpa, "\u{FFFD}");
-                pos += 1;
-                continue;
-            }
-            if (std.unicode.utf8ValidateSlice(combined[pos .. pos + seq_len])) {
-                try out.appendSlice(gpa, combined[pos .. pos + seq_len]);
-                pos += seq_len;
-            } else {
-                try out.appendSlice(gpa, "\u{FFFD}");
-                pos += 1;
-            }
-        }
+        return self.inner.push(bytes, gpa, out);
     }
 
     /// Flushes any dangling incomplete UTF-8 sequence at stream end as U+FFFD.
     pub fn flush(self: *Utf8StreamDecoder, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
-        if (self.pending_len > 0) {
-            self.pending_len = 0;
-            try out.appendSlice(gpa, "\u{FFFD}");
-        }
+        return self.inner.flush(gpa, out);
     }
 };
 

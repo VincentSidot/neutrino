@@ -36,44 +36,6 @@ pub const Error = error{
     UnknownToken,
 } || tokenizer.Error || weights.gguf.ParseFileError;
 
-const invalid_tok_id: u32 = std.math.maxInt(u32);
-
-const BpeNode = struct {
-    tok_id: u32,
-    prev: u32,
-    next: u32,
-    ver: u32,
-    alive: bool,
-};
-
-const BpeCand = struct {
-    rank: u32,
-    merged_id: u32,
-    left: u32,
-    right: u32,
-    left_ver: u32,
-    right_ver: u32,
-};
-
-fn bpeCandOrder(_: void, a: BpeCand, b: BpeCand) std.math.Order {
-    if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
-    return std.math.order(a.left, b.left);
-}
-
-const EncodeScratch = struct {
-    nodes_heap: std.ArrayList(BpeNode) = .empty,
-    pq: std.PriorityQueue(BpeCand, void, bpeCandOrder) = .empty,
-
-    fn deinit(self: *EncodeScratch, gpa: Allocator) void {
-        self.nodes_heap.deinit(gpa);
-        self.pq.deinit(gpa);
-    }
-};
-
-inline fn pairKey(left_id: u32, right_id: u32) u64 {
-    return (@as(u64, left_id) << 32) | @as(u64, right_id);
-}
-
 /// Byte-level BPE tokenizer for Muse-Glimmer-1.5-30B wrapping `tokenizer.Tokenizer`.
 pub const GlimmerTokenizer = struct {
     base: tokenizer.Tokenizer,
@@ -241,160 +203,13 @@ pub const GlimmerTokenizer = struct {
     }
 
     fn encodePlain(self: *const GlimmerTokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) Error!void {
-        var scratch: EncodeScratch = .{};
+        var scratch: tokenizer.EncodeScratch = .{};
         defer scratch.deinit(gpa);
         var pos: usize = 0;
         while (pos < text.len) {
             const chunk = nextGlimmerChunk(text[pos..]);
-            try self.encodeChunk(gpa, chunk, &scratch, out);
+            try self.base.encodeChunk(gpa, chunk, &scratch, out);
             pos += chunk.len;
-        }
-    }
-
-    fn encodeChunk(
-        self: *const GlimmerTokenizer,
-        gpa: Allocator,
-        chunk: []const u8,
-        scratch: *EncodeScratch,
-        out: *std.ArrayList(u32),
-    ) Error!void {
-        if (chunk.len == 0) return;
-
-        if (chunk.len == 1) {
-            const id = self.base.byte_token_id[chunk[0]];
-            if (id == invalid_tok_id) return error.UnknownToken;
-            try out.append(gpa, id);
-            return;
-        }
-
-        if (chunk.len == 2) {
-            const a_id = self.base.byte_token_id[chunk[0]];
-            const b_id = self.base.byte_token_id[chunk[1]];
-            if (a_id == invalid_tok_id or b_id == invalid_tok_id) return error.UnknownToken;
-            if (self.base.merge_table.get(pairKey(a_id, b_id))) |mv| {
-                try out.append(gpa, mv.merged_id);
-            } else {
-                try out.ensureUnusedCapacity(gpa, 2);
-                out.appendAssumeCapacity(a_id);
-                out.appendAssumeCapacity(b_id);
-            }
-            return;
-        }
-
-        if (chunk.len <= 24) {
-            var ids: [24]u32 = undefined;
-            var n: usize = chunk.len;
-            for (chunk, 0..) |b, i| {
-                const id = self.base.byte_token_id[b];
-                if (id == invalid_tok_id) return error.UnknownToken;
-                ids[i] = id;
-            }
-            while (n > 1) {
-                var best_rank: u32 = std.math.maxInt(u32);
-                var best_merged: u32 = 0;
-                var best_pos: usize = n;
-                var i: usize = 0;
-                while (i + 1 < n) : (i += 1) {
-                    if (self.base.merge_table.get(pairKey(ids[i], ids[i + 1]))) |mv| {
-                        if (mv.rank < best_rank) {
-                            best_rank = mv.rank;
-                            best_merged = mv.merged_id;
-                            best_pos = i;
-                        }
-                    }
-                }
-                if (best_pos == n) break;
-                ids[best_pos] = best_merged;
-                var j: usize = best_pos + 1;
-                while (j + 1 < n) : (j += 1) ids[j] = ids[j + 1];
-                n -= 1;
-            }
-            try out.appendSlice(gpa, ids[0..n]);
-            return;
-        }
-
-        const none: u32 = std.math.maxInt(u32);
-        var stack_nodes: [64]BpeNode = undefined;
-        const nodes: []BpeNode = if (chunk.len <= stack_nodes.len)
-            stack_nodes[0..chunk.len]
-        else blk: {
-            scratch.nodes_heap.clearRetainingCapacity();
-            try scratch.nodes_heap.resize(gpa, chunk.len);
-            break :blk scratch.nodes_heap.items;
-        };
-
-        for (chunk, 0..) |b, i| {
-            const id = self.base.byte_token_id[b];
-            if (id == invalid_tok_id) return error.UnknownToken;
-            nodes[i] = .{
-                .tok_id = id,
-                .prev = if (i == 0) none else @intCast(i - 1),
-                .next = if (i + 1 == chunk.len) none else @intCast(i + 1),
-                .ver = 0,
-                .alive = true,
-            };
-        }
-
-        scratch.pq.clearRetainingCapacity();
-        for (0..chunk.len - 1) |i| {
-            const left: u32 = @intCast(i);
-            const right: u32 = @intCast(i + 1);
-            if (self.base.merge_table.get(pairKey(nodes[left].tok_id, nodes[right].tok_id))) |mv| {
-                try scratch.pq.push(gpa, .{
-                    .rank = mv.rank,
-                    .merged_id = mv.merged_id,
-                    .left = left,
-                    .right = right,
-                    .left_ver = 0,
-                    .right_ver = 0,
-                });
-            }
-        }
-
-        while (scratch.pq.pop()) |cand| {
-            const left_node = &nodes[cand.left];
-            const right_node = &nodes[cand.right];
-            if (!left_node.alive or !right_node.alive) continue;
-            if (left_node.next != cand.right) continue;
-            if (left_node.ver != cand.left_ver or right_node.ver != cand.right_ver) continue;
-
-            left_node.tok_id = cand.merged_id;
-            left_node.ver += 1;
-            right_node.alive = false;
-            const after = right_node.next;
-            left_node.next = after;
-            if (after != none) nodes[after].prev = cand.left;
-
-            if (left_node.prev != none) {
-                const prev = left_node.prev;
-                if (self.base.merge_table.get(pairKey(nodes[prev].tok_id, left_node.tok_id))) |mv| {
-                    try scratch.pq.push(gpa, .{
-                        .rank = mv.rank,
-                        .merged_id = mv.merged_id,
-                        .left = prev,
-                        .right = cand.left,
-                        .left_ver = nodes[prev].ver,
-                        .right_ver = left_node.ver,
-                    });
-                }
-            }
-            if (after != none) {
-                if (self.base.merge_table.get(pairKey(left_node.tok_id, nodes[after].tok_id))) |mv| {
-                    try scratch.pq.push(gpa, .{
-                        .rank = mv.rank,
-                        .merged_id = mv.merged_id,
-                        .left = cand.left,
-                        .right = after,
-                        .left_ver = left_node.ver,
-                        .right_ver = nodes[after].ver,
-                    });
-                }
-            }
-        }
-
-        var cur: u32 = 0;
-        while (cur != none) : (cur = nodes[cur].next) {
-            try out.append(gpa, nodes[cur].tok_id);
         }
     }
 };
@@ -403,24 +218,11 @@ pub const GlimmerTokenizer = struct {
 // Exact Muse-Glimmer (`o200k` / Llama-4) Pre-Tokenizer Chunker
 // ============================================================================
 
-const Cp = struct { cp: u21, len: usize };
-
-fn decodeCp(slice: []const u8) ?u21 {
-    return switch (slice.len) {
-        1 => if (slice[0] < 0x80) slice[0] else null,
-        2 => std.unicode.utf8Decode2(slice[0..2].*) catch null,
-        3 => std.unicode.utf8Decode3(slice[0..3].*) catch null,
-        4 => std.unicode.utf8Decode4(slice[0..4].*) catch null,
-        else => null,
-    };
-}
-
-fn nextCp(s: []const u8, pos: usize) Cp {
-    const len = std.unicode.utf8ByteSequenceLength(s[pos]) catch return .{ .cp = s[pos], .len = 1 };
-    if (pos + len > s.len) return .{ .cp = s[pos], .len = 1 };
-    const cp = decodeCp(s[pos .. pos + len]) orelse return .{ .cp = s[pos], .len = 1 };
-    return .{ .cp = cp, .len = len };
-}
+const nextCp = tokenizer.utf8.nextCp;
+const isNumber = tokenizer.utf8.isNumber;
+const isSpace = tokenizer.utf8.isSpace;
+const isNewline = tokenizer.utf8.isNewline;
+const matchContraction = tokenizer.utf8.matchContraction;
 
 fn isUpperOrTitle(cp: u21) bool {
     if (cp >= 'A' and cp <= 'Z') return true;
@@ -462,32 +264,6 @@ fn isUpperClass(cp: u21) bool {
 
 fn isLowerClass(cp: u21) bool {
     return isLower(cp) or isOtherLetterOrMark(cp);
-}
-
-fn isNumber(cp: u21) bool {
-    return (cp >= '0' and cp <= '9') or (cp >= 0xFF10 and cp <= 0xFF19);
-}
-
-fn isSpace(cp: u21) bool {
-    return switch (cp) {
-        ' ', '\t', '\n', '\r', 0x0B, 0x0C, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
-        else => false,
-    };
-}
-
-fn isNewline(cp: u21) bool {
-    return cp == '\r' or cp == '\n';
-}
-
-fn matchContraction(s: []const u8) usize {
-    if (s.len < 2 or s[0] != '\'') return 0;
-    const c1 = std.ascii.toLower(s[1]);
-    if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return 2;
-    if (s.len >= 3) {
-        const c2 = std.ascii.toLower(s[2]);
-        if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) return 3;
-    }
-    return 0;
 }
 
 fn matchWordBranch(s: []const u8, start: usize, require_lower: bool) usize {

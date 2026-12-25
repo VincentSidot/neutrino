@@ -15,9 +15,13 @@ pub const selector = @import("selector.zig");
 pub const engine = @import("engine.zig");
 /// Shared `DraftDist`, descending top-K extraction, and SplitMix64 uniform helpers (`#164`).
 pub const sampling = @import("sampling.zig");
+/// Shared serving hook interfaces, entropy/thinking trackers, and LaTER top-K analysis (`#162`).
+pub const serve_hooks = @import("serve_hooks.zig");
 
 /// Compact stack-resident stochastic draft proposal distribution `q(x)`.
 pub const DraftDist = sampling.DraftDist;
+/// Generic token callback sink parameterized on adapter error type (`#162`).
+pub const TokenSink = serve_hooks.TokenSink;
 
 /// Parsed `DFlash2DraftModel` configuration.
 pub const DFlashConfig = config.DFlashConfig;
@@ -65,4 +69,5 @@ test {
     _ = selector;
     _ = engine;
     _ = sampling;
+    _ = serve_hooks;
 }

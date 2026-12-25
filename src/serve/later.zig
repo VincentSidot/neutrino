@@ -13,44 +13,22 @@
 //! - Completely lazy (`0` RAM, `0` file handles, `0` latency overhead when `latent_steps == 0`).
 
 const std = @import("std");
+const dflash = @import("dflash");
 const quant = @import("quant");
 const weights = @import("weights");
 const common = @import("common.zig");
 
 const Allocator = std.mem.Allocator;
+const shared_later = dflash.serve_hooks.later;
 
 /// Maximum top-K vocabulary entries mixed into a single continuous soft token.
-pub const max_top_k: usize = 32;
+pub const max_top_k: usize = shared_later.max_top_k;
 
-/// Per-request training-free LaTER configuration (`#99`).
-pub const Config = struct {
-    /// Maximum continuous latent exploration steps before explicit CoT (`0` disables).
-    steps: u32 = 0,
-    /// Number of top logits mixed into the soft input embedding (`1..32`).
-    top_k: u32 = 16,
-    /// Softmax temperature applied when weighting top-K embeddings.
-    temp: f32 = 1.0,
-    /// Early-exit threshold on top-K Shannon entropy (nats): when `min_entropy > 0` and
-    /// `H < min_entropy`, exit latent mode early. Default `0.0` disables single-step
-    /// entropy early-exit (subword continuations like `"Let"` -> `"'s"` drop below `0.05`
-    /// on step 1 and abort exploration prematurely).
-    min_entropy: f32 = 0.0,
-    /// Early-exit threshold on stop-token probability (`P(</think>)` or `P(eos)`).
-    stop_prob: f32 = 0.5,
-};
+/// Per-request training-free LaTER configuration (`#99`, canonical `dflash.serve_hooks.later.Config`, `#162`).
+pub const Config = shared_later.Config;
 
-/// Result of analyzing one step's logits for a LaTER latent transition.
-pub const StepDecision = struct {
-    /// `true` to feed the synthesized continuous soft embedding back into the next step;
-    /// `false` to exit latent mode and emit a discrete explicit token.
-    continue_latent: bool,
-    /// Top-K Shannon entropy (nats).
-    entropy: f32,
-    /// Highest-probability stop token probability (`max(P(</think>), P(eos))`).
-    stop_prob: f32,
-    /// Argmax token ID (`top_ids[0]`), used for PLE history alignment.
-    top1: u32,
-};
+/// Result of analyzing one step's logits for a LaTER latent transition (`#162`).
+pub const StepDecision = shared_later.StepDecision;
 
 /// Errors returned by `TokenEmbdReader`.
 pub const Error = weights.gguf.ParseFileError || std.Io.File.ReadPositionalError || error{
@@ -149,7 +127,7 @@ pub const TopKStats = struct {
 };
 
 /// Extracts top-K token IDs, temperature-scaled probabilities, Shannon entropy, and
-/// stop-token probability (`</think>` / `eos`) in a single linear pass over `logits`.
+/// stop-token probability (`</think>` / `eos`) via shared `dflash.sampling` + `dflash.serve_hooks` (`#162`).
 pub fn extractTopK(
     logits: []const f32,
     k_req: u32,
@@ -160,74 +138,29 @@ pub fn extractTopK(
     const k: usize = @max(@as(usize, 1), @min(@as(usize, k_req), @min(max_top_k, logits.len)));
     var ids: [max_top_k]u32 = @splat(0);
     var vals: [max_top_k]f32 = @splat(-std.math.inf(f32));
+    dflash.sampling.extractTopK(logits, k, ids[0..k], vals[0..k]);
 
-    // Track smallest entry in the K-element buffer so O(V) scan stays branch-light.
-    var min_idx: usize = 0;
-    var min_val: f32 = -std.math.inf(f32);
-    for (logits, 0..) |v, vi| {
-        if (v > min_val) {
-            vals[min_idx] = v;
-            ids[min_idx] = @intCast(vi);
-            min_idx = 0;
-            min_val = vals[0];
-            for (1..k) |j| {
-                if (vals[j] < min_val) {
-                    min_val = vals[j];
-                    min_idx = j;
-                }
-            }
-        }
-    }
-
-    // Insertion-sort descending by logit (K <= 32).
-    for (1..k) |i| {
-        const kv = vals[i];
-        const ki = ids[i];
-        var j = i;
-        while (j > 0 and vals[j - 1] < kv) : (j -= 1) {
-            vals[j] = vals[j - 1];
-            ids[j] = ids[j - 1];
-        }
-        vals[j] = kv;
-        ids[j] = ki;
-    }
-
-    const inv_t: f32 = if (temp > 1e-4) 1.0 / temp else 1.0;
-    const max_l = vals[0];
+    const extra_stop: [2]?f32 = .{
+        if (think_end_id) |sid| (if (sid < logits.len) logits[sid] else null) else null,
+        if (eos_id) |sid| (if (sid < logits.len) logits[sid] else null) else null,
+    };
     var probs: [max_top_k]f32 = @splat(0);
-    var sum_w: f64 = 0.0;
-    for (0..k) |i| {
-        const w = @exp(@as(f64, (vals[i] - max_l) * inv_t));
-        probs[i] = @floatCast(w);
-        sum_w += w;
-    }
-    if (sum_w <= 0.0) sum_w = 1.0;
-
-    var entropy: f64 = 0.0;
-    for (0..k) |i| {
-        const p = @as(f64, probs[i]) / sum_w;
-        probs[i] = @floatCast(p);
-        if (p > 1e-12) entropy -= p * @log(p);
-    }
-
-    // Estimate stop-token probabilities relative to the top-K partition function.
-    var stop_p: f32 = 0.0;
-    inline for (.{ think_end_id, eos_id }) |sid_opt| {
-        if (sid_opt) |sid| {
-            if (sid < logits.len) {
-                const sw = @exp(@as(f64, (logits[sid] - max_l) * inv_t));
-                const sp: f32 = @floatCast(sw / sum_w);
-                if (sp > stop_p) stop_p = sp;
-            }
-        }
-    }
+    const dec = shared_later.analyzeTopK(
+        ids[0..k],
+        vals[0..k],
+        .{ .top_k = @intCast(k), .temp = temp },
+        think_end_id,
+        eos_id,
+        extra_stop,
+        &probs,
+    );
 
     return .{
-        .k = k,
+        .k = dec.effective_k,
         .ids = ids,
         .probs = probs,
-        .entropy = @floatCast(entropy),
-        .stop_prob = @min(stop_p, 1.0),
+        .entropy = dec.entropy,
+        .stop_prob = dec.stop_prob,
     };
 }
 
@@ -247,12 +180,24 @@ pub fn synthesizeSoftStep(
     out_ple: ?[]f32,
 ) (Error || common.Error)!StepDecision {
     const tk = extractTopK(logits, cfg.top_k, cfg.temp, think_end_id, eos_id);
-    if (tk.entropy < cfg.min_entropy or tk.stop_prob >= cfg.stop_prob) {
+    if (cfg.min_entropy > 0.0 and tk.entropy < cfg.min_entropy) {
         return .{
             .continue_latent = false,
+            .exit_reason = .low_entropy,
             .entropy = tk.entropy,
             .stop_prob = tk.stop_prob,
             .top1 = tk.ids[0],
+            .effective_k = tk.k,
+        };
+    }
+    if (tk.stop_prob >= cfg.stop_prob) {
+        return .{
+            .continue_latent = false,
+            .exit_reason = .stop_token,
+            .entropy = tk.entropy,
+            .stop_prob = tk.stop_prob,
+            .top1 = tk.ids[0],
+            .effective_k = tk.k,
         };
     }
 
@@ -284,9 +229,11 @@ pub fn synthesizeSoftStep(
 
     return .{
         .continue_latent = true,
+        .exit_reason = .budget_reached,
         .entropy = tk.entropy,
         .stop_prob = tk.stop_prob,
         .top1 = tk.ids[0],
+        .effective_k = tk.k,
     };
 }
 

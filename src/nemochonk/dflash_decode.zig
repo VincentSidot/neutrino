@@ -171,13 +171,6 @@ pub fn resolveDecodeWidth(
     return adaptive.selectWidth(@min(rem_tokens, ctx_rem), block_size);
 }
 
-fn ensureHostLogitsBuf(gpa: Allocator, slot: *?[]f32) Allocator.Error![]f32 {
-    if (slot.*) |hl| return hl;
-    const hl = try gpa.alloc(f32, max_batch * vocab_size);
-    slot.* = hl;
-    return hl;
-}
-
 const LmHeadCtx = struct {
     eng: *NemoChonkEngine,
 };
@@ -549,94 +542,22 @@ pub const DFlashDrafter = struct {
 
             var preds: [max_batch]u32 = vres.preds;
             var slot_ent: [max_batch]f32 = @splat(std.math.nan(f32));
-            var acc: usize = 0;
-            var sim_think = thinking.*;
-            var copied_host_logits = false;
-            var copied_topk = false;
-            var tk_ids: [max_batch][64]u32 = undefined;
-            var tk_vals: [max_batch][64]f32 = undefined;
-            var hl_slice: []f32 = &.{};
-
-            for (0..w) |slot| {
-                var accepted_slot = false;
-                const slot_pos = @as(usize, cur_pos) + 1 + slot;
-                if (sim_think.shouldForceClose()) {
-                    preds[slot] = params.think_close_id;
-                    accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
-                } else if (params.sampler) |hook| {
-                    const need_mask = hook.needsHostLogits(sim_think.in_thinking);
-                    const use_leviathan = use_stochastic and slot < k_draft and !need_mask and hook.verifyDraftTopKFn != null;
-                    if (use_leviathan) {
-                        var used_topk = false;
-                        if (!copied_topk) {
-                            try eng.extractTopKLogits(w, &tk_ids, &tk_vals);
-                            copied_topk = true;
-                        }
-                        if (hook.verifyDraftTopK(&draft_dists[slot], &tk_ids[slot], &tk_vals[slot], slot_pos, sim_think.in_thinking)) |vo| {
-                            preds[slot] = vo.token;
-                            slot_ent[slot] = vo.entropy;
-                            accepted_slot = vo.accepted;
-                            used_topk = true;
-                        }
-                        if (!used_topk) {
-                            if (!copied_host_logits) {
-                                hl_slice = try ensureHostLogitsBuf(self.gpa, host_logits);
-                                try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]), eng.d_logits, eng.stream);
-                                try eng.stream.synchronize();
-                                copied_host_logits = true;
-                            }
-                            if (hook.verifyDraftFull(&draft_dists[slot], hl_slice[slot * vocab_size .. (slot + 1) * vocab_size], slot_pos, sim_think.in_thinking)) |vo| {
-                                preds[slot] = vo.token;
-                                slot_ent[slot] = vo.entropy;
-                                accepted_slot = vo.accepted;
-                            }
-                        }
-                    } else {
-                        const need_host = use_stochastic or need_mask or hook.blocksTop1(preds[slot], sim_think.in_thinking);
-                        if (need_host) {
-                            var used_topk = false;
-                            if (hook.sampleTopKFn != null and !need_mask) {
-                                if (!copied_topk) {
-                                    try eng.extractTopKLogits(w, &tk_ids, &tk_vals);
-                                    copied_topk = true;
-                                }
-                                if (hook.sampleTopK(&tk_ids[slot], &tk_vals[slot], slot_pos, sim_think.in_thinking)) |out| {
-                                    preds[slot] = out.token;
-                                    slot_ent[slot] = out.entropy;
-                                    used_topk = true;
-                                }
-                            }
-                            if (!used_topk) {
-                                if (!copied_host_logits) {
-                                    hl_slice = try ensureHostLogitsBuf(self.gpa, host_logits);
-                                    try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]), eng.d_logits, eng.stream);
-                                    try eng.stream.synchronize();
-                                    copied_host_logits = true;
-                                }
-                                const out = hook.sample(hl_slice[slot * vocab_size .. (slot + 1) * vocab_size], slot_pos, sim_think.in_thinking);
-                                preds[slot] = out.token;
-                                slot_ent[slot] = out.entropy;
-                            }
-                        }
-                        accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
-                    }
-                } else {
-                    accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
-                }
-
-                if (accepted_slot) {
-                    const prev_in_think = sim_think.in_thinking;
-                    const triggers_mask = if (params.sampler) |hook| hook.triggersBoundary(drafts[slot], prev_in_think) else false;
-                    sim_think.onToken(drafts[slot]);
-                    const next_needs_boundary = triggers_mask or
-                        sim_think.shouldForceClose() or
-                        (if (params.sampler) |hook| hook.needsHostLogits(sim_think.in_thinking) else false);
-                    if (next_needs_boundary) break;
-                    acc = slot + 1;
-                } else {
-                    break;
-                }
-            }
+            const acc = try serve_hooks.verifyBatchSlots(
+                self.gpa,
+                eng,
+                host_logits,
+                cur_pos,
+                w,
+                k_draft,
+                drafts[0..k_draft],
+                draft_dists[0..k_draft],
+                use_stochastic,
+                params.sampler,
+                params.think_close_id,
+                thinking.*,
+                &preds,
+                &slot_ent,
+            );
             outcome.accepted += @intCast(acc);
 
             // Emit accepted drafts sequentially, tracking exact `keep_acc` for rollback.

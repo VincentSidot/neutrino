@@ -1,12 +1,19 @@
-//! Pluggable sampling, Leviathan speculative verification, progress, and VRAM
-//! telemetry hook types for `NemoChonkEngine` (`ServeAdapter`).
+//! NemoChonk serving hook re-exports (canonical `dflash.serve_hooks`, `#162`),
+//! VRAM breakdown telemetry, and shared multi-slot speculative verification helper
+//! reused by both native `MTP-1..3` (`serve_adapter.zig`) and `DFlash-2` (`dflash_decode.zig`).
 
 const std = @import("std");
+const cuda = @import("cuda");
 const dflash = @import("dflash");
+const engine_mod = @import("engine.zig");
 const loader_mod = @import("loader.zig");
 
+const Allocator = std.mem.Allocator;
+const NemoChonkEngine = engine_mod.NemoChonkEngine;
 const num_moe_blocks = loader_mod.num_moe_blocks;
 const num_experts = loader_mod.num_experts;
+const max_batch = engine_mod.max_batch;
+const vocab_size = engine_mod.vocab_size;
 
 /// Live VRAM and host-mmap breakdown for NemoChonk-Nano-95B-A7B.
 pub const VramBreakdown = struct {
@@ -19,94 +26,135 @@ pub const VramBreakdown = struct {
     total_experts: u32 = num_moe_blocks * num_experts,
 };
 
-/// Result of one host-side sampling call (`#130`).
-pub const SampleOutcome = struct {
-    token: u32,
-    /// Top-k raw-logit Shannon entropy in nats (`NaN` when not computed).
-    entropy: f32 = std.math.nan(f32),
-};
-
-/// Stack-resident stochastic draft proposal distribution `q(x)` (canonical `dflash.DraftDist`, `#162`, `#164`).
+/// Result of one host-side sampling call (`#130`, `#162`).
+pub const SampleOutcome = dflash.serve_hooks.SampleOutcome;
+/// Stack-resident stochastic draft proposal distribution `q(x)` (`#162`, `#164`).
 pub const DraftDist = dflash.DraftDist;
+/// Result of verifying one speculative draft proposal against target logits (`#162`).
+pub const VerifyOutcome = dflash.serve_hooks.VerifyOutcome;
+/// Pluggable host-side token sampler & dynamic logit mask hook (`#130`, `#162`).
+pub const SampleHook = dflash.serve_hooks.SampleHook;
+/// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`, `#162`).
+pub const ProgressHook = dflash.serve_hooks.ProgressHook;
+/// Flow-control signal returned by `TokenSink.onTokenFn` (`#162`).
+pub const TokenAction = dflash.serve_hooks.TokenAction;
+/// Mid-generation thinking budget tracker (`#130`, `#162`).
+pub const ThinkingBudgetState = dflash.serve_hooks.ThinkingBudgetState;
 
-/// Result of verifying one speculative draft proposal against target logits.
-pub const VerifyOutcome = struct {
-    accepted: bool,
-    token: u32,
-    entropy: f32 = std.math.nan(f32),
-};
+/// Lazily allocates or returns the reusable `[max_batch * vocab_size]f32` host logits buffer.
+pub fn ensureHostLogitsBuf(gpa: Allocator, host_logits: *?[]f32) Allocator.Error![]f32 {
+    if (host_logits.*) |hl| return hl;
+    const buf = try gpa.alloc(f32, max_batch * vocab_size);
+    host_logits.* = buf;
+    return buf;
+}
 
-/// Pluggable host-side token sampler & dynamic logit mask hook (`#130`).
-pub const SampleHook = struct {
-    ctx: *anyopaque,
-    sampleFn: *const fn (ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome,
-    sampleTopKFn: ?*const fn (ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleOutcome = null,
-    sampleDraftTopKFn: ?*const fn (ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize) DraftDist = null,
-    verifyDraftTopKFn: ?*const fn (ctx: *anyopaque, draft: *const DraftDist, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?VerifyOutcome = null,
-    verifyDraftFullFn: ?*const fn (ctx: *anyopaque, draft: *const DraftDist, logits: []f32, pos: usize, in_thinking: bool) VerifyOutcome = null,
-    needsHostLogitsFn: ?*const fn (ctx: *anyopaque, in_thinking: bool) bool = null,
-    blocksTop1Fn: ?*const fn (ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool = null,
-    triggersBoundaryFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool = null,
-    onCommittedFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) void = null,
+/// Verifies `k_draft` speculative draft tokens across `w = 1 + k_draft` target rows in
+/// `eng.d_logits` (`preds[0..w]` pre-filled with GPU argmax). Supports exact lossless
+/// Leviathan rejection sampling (GPU top-64 fast path + full-vocab fallback), greedy
+/// top-1 equality, `ThinkingBudgetState` soft close, and mask boundary stops (`#162`).
+pub fn verifyBatchSlots(
+    gpa: Allocator,
+    eng: *NemoChonkEngine,
+    host_logits: *?[]f32,
+    cur_pos: u32,
+    w: usize,
+    k_draft: usize,
+    drafts: []const u32,
+    draft_dists: []const DraftDist,
+    use_stochastic: bool,
+    sampler: ?SampleHook,
+    think_close_id: u32,
+    thinking_start: ThinkingBudgetState,
+    preds: *[max_batch]u32,
+    slot_ent: *[max_batch]f32,
+) engine_mod.Error!usize {
+    var acc: usize = 0;
+    var sim_think = thinking_start;
+    var copied_host_logits = false;
+    var copied_topk = false;
+    var tk_ids: [max_batch][64]u32 = undefined;
+    var tk_vals: [max_batch][64]f32 = undefined;
+    var hl_slice: []f32 = &.{};
 
-    /// Fast GPU top-64 shortlist sampler (`88 us` / `2 KiB` DtoH, `#134`); returns `null` to fall back to full logits.
-    pub fn sampleTopK(self: SampleHook, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?SampleOutcome {
-        if (self.sampleTopKFn) |f| return f(self.ctx, ids, vals, pos, in_thinking);
-        return null;
+    for (0..w) |slot| {
+        var accepted_slot = false;
+        const slot_pos = @as(usize, cur_pos) + 1 + slot;
+        if (sim_think.shouldForceClose()) {
+            preds[slot] = think_close_id;
+            accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
+        } else if (sampler) |hook| {
+            const need_mask = hook.needsHostLogits(sim_think.in_thinking);
+            const use_leviathan = use_stochastic and slot < k_draft and !need_mask and hook.verifyDraftTopKFn != null;
+            if (use_leviathan) {
+                var used_topk = false;
+                if (!copied_topk) {
+                    try eng.extractTopKLogits(w, &tk_ids, &tk_vals);
+                    copied_topk = true;
+                }
+                if (hook.verifyDraftTopK(&draft_dists[slot], &tk_ids[slot], &tk_vals[slot], slot_pos, sim_think.in_thinking)) |vo| {
+                    preds[slot] = vo.token;
+                    slot_ent[slot] = vo.entropy;
+                    accepted_slot = vo.accepted;
+                    used_topk = true;
+                }
+                if (!used_topk) {
+                    if (!copied_host_logits) {
+                        hl_slice = try ensureHostLogitsBuf(gpa, host_logits);
+                        try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]), eng.d_logits, eng.stream);
+                        try eng.stream.synchronize();
+                        copied_host_logits = true;
+                    }
+                    const vo = hook.verifyDraftFull(&draft_dists[slot], hl_slice[slot * vocab_size .. (slot + 1) * vocab_size], slot_pos, sim_think.in_thinking);
+                    preds[slot] = vo.token;
+                    slot_ent[slot] = vo.entropy;
+                    accepted_slot = vo.accepted;
+                }
+            } else {
+                const need_host = use_stochastic or need_mask or hook.blocksTop1(preds[slot], sim_think.in_thinking);
+                if (need_host) {
+                    var used_topk = false;
+                    if (hook.sampleTopKFn != null and !need_mask) {
+                        if (!copied_topk) {
+                            try eng.extractTopKLogits(w, &tk_ids, &tk_vals);
+                            copied_topk = true;
+                        }
+                        if (hook.sampleTopK(&tk_ids[slot], &tk_vals[slot], slot_pos, sim_think.in_thinking)) |out| {
+                            preds[slot] = out.token;
+                            slot_ent[slot] = out.entropy;
+                            used_topk = true;
+                        }
+                    }
+                    if (!used_topk) {
+                        if (!copied_host_logits) {
+                            hl_slice = try ensureHostLogitsBuf(gpa, host_logits);
+                            try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(hl_slice[0 .. w * vocab_size]), eng.d_logits, eng.stream);
+                            try eng.stream.synchronize();
+                            copied_host_logits = true;
+                        }
+                        const out = hook.sample(hl_slice[slot * vocab_size .. (slot + 1) * vocab_size], slot_pos, sim_think.in_thinking);
+                        preds[slot] = out.token;
+                        slot_ent[slot] = out.entropy;
+                    }
+                }
+                accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
+            }
+        } else {
+            accepted_slot = (slot < k_draft and preds[slot] == drafts[slot]);
+        }
+
+        if (accepted_slot) {
+            const prev_in_think = sim_think.in_thinking;
+            sim_think.onToken(drafts[slot]);
+            const triggers_mask = if (sampler) |hook| hook.triggersBoundary(drafts[slot], prev_in_think, sim_think.in_thinking) else false;
+            const next_needs_boundary = triggers_mask or
+                sim_think.shouldForceClose() or
+                (if (sampler) |hook| hook.needsHostLogits(sim_think.in_thinking) else false);
+            if (next_needs_boundary) break;
+            acc = slot + 1;
+        } else {
+            break;
+        }
     }
-
-    /// Samples a stochastic draft token + normalized proposal distribution `q(x)` from GPU top-64 drafter logits.
-    pub fn sampleDraftTopK(self: SampleHook, ids: []const u32, vals: []const f32, pos: usize) ?DraftDist {
-        if (self.sampleDraftTopKFn) |f| return f(self.ctx, ids, vals, pos);
-        return null;
-    }
-
-    /// Exact lossless Leviathan verification against a GPU target top-64 shortlist (`null` -> full vocab fallback).
-    pub fn verifyDraftTopK(self: SampleHook, draft: *const DraftDist, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?VerifyOutcome {
-        if (self.verifyDraftTopKFn) |f| return f(self.ctx, draft, ids, vals, pos, in_thinking);
-        return null;
-    }
-
-    /// Exact lossless Leviathan verification against full-vocabulary mutable `logits`.
-    pub fn verifyDraftFull(self: SampleHook, draft: *const DraftDist, logits: []f32, pos: usize, in_thinking: bool) ?VerifyOutcome {
-        if (self.verifyDraftFullFn) |f| return f(self.ctx, draft, logits, pos, in_thinking);
-        return null;
-    }
-
-    /// Draws one token ID from mutable `logits` at sequence position `pos`.
-    pub fn sample(self: SampleHook, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome {
-        return self.sampleFn(self.ctx, logits, pos, in_thinking);
-    }
-
-    /// True when the current decode step requires reading host logits (masking / sampling).
-    pub fn needsHostLogits(self: SampleHook, in_thinking: bool) bool {
-        if (self.needsHostLogitsFn) |f| return f(self.ctx, in_thinking);
-        return false;
-    }
-
-    /// True when a greedy GPU `top1` token is forbidden by an active mask.
-    pub fn blocksTop1(self: SampleHook, top1_tok: u32, in_thinking: bool) bool {
-        if (self.blocksTop1Fn) |f| return f(self.ctx, top1_tok, in_thinking);
-        return false;
-    }
-
-    /// True when committing `tok_id` enters a masked boundary requiring `k_draft = 0` on the next token.
-    pub fn triggersBoundary(self: SampleHook, tok_id: u32, in_thinking: bool) bool {
-        if (self.triggersBoundaryFn) |f| return f(self.ctx, tok_id, in_thinking);
-        return false;
-    }
-
-    /// Notifies the hook that `tok_id` has been committed to the output stream.
-    pub fn onCommitted(self: SampleHook, tok_id: u32, in_thinking: bool) void {
-        if (self.onCommittedFn) |f| f(self.ctx, tok_id, in_thinking);
-    }
-};
-
-/// Live request phase progress callbacks forwarded into `MetricsStore` (`#134`).
-pub const ProgressHook = struct {
-    ctx: *anyopaque,
-    onPrefillStartFn: *const fn (ctx: *anyopaque, total_new: u32, cached: u32) void,
-    onPrefillChunkFn: *const fn (ctx: *anyopaque, done: u32, total: u32) void,
-    onDecodeStartFn: *const fn (ctx: *anyopaque) void,
-    onDecodeTokenFn: *const fn (ctx: *anyopaque, generated: u32) void,
-};
+    return acc;
+}

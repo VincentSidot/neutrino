@@ -1,7 +1,7 @@
 ---
 id: 162
 title: Unify serving hooks (DraftDist/SampleHook/TokenSink), backend stream drivers, SingleSlotBackendBase & LaTER/thinking trackers
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: refactor-dedup
@@ -22,14 +22,15 @@ Eliminate duplicated serving hook types, stream/sampler driver boilerplate, `Llm
    - Unify `Config`, `ExitReason`, `StepDecision`, `analyzeTopK`, `ThinkingBudgetState`, and `EntropyAccumulator` across `serve/later.zig`, `nemochonk/later.zig`, and `glimmer/serve_adapter.zig`.
 
 ### Acceptance Criteria
-- [ ] Single `DraftDist` and hook types across `serve`, `nemochonk`, and `glimmer`.
-- [ ] `nemochonk_drivers.zig` + `glimmer_drivers.zig` delegate shared logic to unified driver helpers.
-- [ ] `nemochonk/serve_adapter.zig` drops cleanly below the 1,400 L watch threshold.
-- [ ] `zig build fmt`, `zig build lint`, `zig build test` pass with zero regressions.
+- [x] Single `DraftDist` and hook types across `serve`, `nemochonk`, and `glimmer`.
+- [x] `nemochonk_drivers.zig` + `glimmer_drivers.zig` delegate shared logic to unified driver helpers.
+- [x] `nemochonk/serve_adapter.zig` drops cleanly below the 1,400 L watch threshold.
+- [x] `zig build fmt`, `zig build lint`, `zig build test` pass with zero regressions.
 
 ## Log
 
 - 2026-12-25 created (OPEN)
+- 2026-12-25 OPEN -> CLOSED: Unified SampleHook/ProgressHook/TokenSink/EntropyAccumulator/ThinkingBudgetState/LaTER core in src/dflash/serve_hooks.zig, factored shared SingleSlotBase/LiveMetricsBridge/GenericSamplerBridge in src/serve/backend_drivers.zig, deduplicated NemoChonk verifyBatchSlots (dropping nemochonk/serve_adapter.zig to 1399 L).
 
 ## Attachments
 

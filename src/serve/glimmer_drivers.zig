@@ -1,7 +1,8 @@
-//! Streaming token driver, live metrics bridge, and `DecodePolicy` sampler adapter
-//! for `GlimmerBackend` (`#152`, mirroring `nemochonk_drivers.zig`).
+//! Streaming token driver and `DecodePolicy` sampler adapter for `GlimmerBackend`
+//! (`#152`), delegating shared sampler/metrics/loop plumbing to `backend_drivers.zig` (`#162`).
 
 const std = @import("std");
+const dflash = @import("dflash");
 const tokenizer = @import("tokenizer");
 const glimmer = @import("glimmer");
 const common = @import("common.zig");
@@ -9,133 +10,49 @@ const decode_policy = @import("decode_policy.zig");
 const json_schema_mask = @import("json_schema_mask.zig");
 const sampler = @import("sampler.zig");
 const tool_call = @import("tool_call.zig");
-const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const llm_backend = @import("llm_backend.zig");
 const loop_detector = @import("loop_detector.zig");
+const backend_drivers = @import("backend_drivers.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Thin `SampleHook` bridge forwarding Muse-Glimmer sampling & JSON schema masking to `DecodePolicy`.
-pub const SamplerBridge = struct {
-    policy: decode_policy.DecodePolicy,
-    tok: *const glimmer.GlimmerTokenizer,
-    last_entropy: ?f32 = null,
+const glimmer_sampler_traits = struct {
+    /// Glimmer runs full-vocab host logits verification rather than Top-64 GPU shortlist.
+    pub const supports_topk = false;
+    /// Exposes raw token pieces for `GlimmerThinkingTracker`.
+    pub const supports_piece = true;
 
-    /// Initializes a `SamplerBridge` over `opts` and `tok`.
-    pub fn init(opts: common.GenerateOptions, tok: *const glimmer.GlimmerTokenizer) SamplerBridge {
-        return .{
-            .policy = .{
-                .samp = sampler.Sampler.init(opts.sampling.seed),
-                .params = opts.sampling,
-                .json_mask = json_schema_mask.JsonSchemaMask.init(opts.json_schema, tok.special.eot, null),
-                .compute_entropy = opts.include_entropy or !opts.sampling.isGreedy(),
-                .think_close_id = tok.special.eom,
-            },
-            .tok = tok,
-        };
+    /// Returns a `DecodePolicy` vocabulary view over `tok`.
+    pub fn vocabView(tok: *const glimmer.GlimmerTokenizer) decode_policy.VocabView {
+        return .{ .tekken = .{ .bytes = tok.base.vocab, .is_special = tok.is_special_table } };
     }
 
-    /// Returns a `SampleHook` vtable pointing to `self`.
-    pub fn asHook(self: *SamplerBridge) glimmer.serve_adapter.SampleHook {
-        return .{
-            .ctx = self,
-            .sampleFn = sampleFn,
-            .verifyDraftFullFn = verifyDraftFullFn,
-            .needsHostLogitsFn = needsHostLogitsFn,
-            .blocksTop1Fn = blocksTop1Fn,
-            .triggersBoundaryFn = triggersBoundaryFn,
-            .onCommittedFn = onCommittedFn,
-            .pieceFn = pieceFn,
-        };
-    }
-
-    fn castSelf(ctx: *anyopaque) *SamplerBridge {
-        return @ptrCast(@alignCast(ctx));
-    }
-
-    fn vocabView(self: *const SamplerBridge) decode_policy.VocabView {
-        return .{ .tekken = .{ .bytes = self.tok.base.vocab, .is_special = self.tok.is_special_table } };
-    }
-
-    fn sampleFn(ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) glimmer.serve_adapter.SampleOutcome {
-        const s = castSelf(ctx);
-        const r = s.policy.sampleLogits(logits, pos, s.vocabView(), in_thinking);
-        if (std.math.isFinite(r.entropy)) s.last_entropy = r.entropy;
-        return .{ .token = r.token, .entropy = r.entropy };
-    }
-
-    fn verifyDraftFullFn(
-        ctx: *anyopaque,
-        draft: *const glimmer.serve_adapter.DraftDist,
-        logits: []f32,
-        pos: usize,
-        in_thinking: bool,
-    ) glimmer.serve_adapter.VerifyOutcome {
-        const s = castSelf(ctx);
-        const r = s.policy.verifyDraftDistLogits(draft, logits, pos, s.vocabView(), in_thinking);
-        if (std.math.isFinite(r.entropy)) s.last_entropy = r.entropy;
-        return .{ .accepted = r.accepted, .token = r.token, .entropy = r.entropy };
-    }
-
-    fn needsHostLogitsFn(ctx: *anyopaque, in_thinking: bool) bool {
-        return castSelf(ctx).policy.needsHostLogits(in_thinking);
-    }
-
-    fn blocksTop1Fn(ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool {
-        return castSelf(ctx).policy.blocksTop1(top1_tok, in_thinking);
-    }
-
-    fn triggersBoundaryFn(ctx: *anyopaque, tok_id: u32, prev_t: bool, next_t: bool) bool {
-        return castSelf(ctx).policy.triggersMtpBoundary(tok_id, prev_t, next_t);
-    }
-
-    fn onCommittedFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) void {
-        const s = castSelf(ctx);
-        s.policy.onCommitted(tok_id, s.tok.tokenBytes(tok_id), in_thinking);
-    }
-
-    fn pieceFn(ctx: *anyopaque, tok_id: u32) []const u8 {
-        return castSelf(ctx).tok.tokenBytes(tok_id);
+    /// Returns the raw byte piece for `tid`.
+    pub fn piece(tok: *const glimmer.GlimmerTokenizer, tid: u32) []const u8 {
+        return tok.tokenBytes(tid);
     }
 };
 
-/// Forwards prefill/decode progress callbacks into lock-free `MetricsStore`.
-pub const LiveMetricsBridge = struct {
-    ms: ?*metrics.MetricsStore,
-    io: std.Io,
+/// Thin `SampleHook` bridge forwarding Muse-Glimmer sampling & JSON schema masking to `DecodePolicy` (`#162`).
+pub const SamplerBridge = backend_drivers.GenericSamplerBridge(glimmer.GlimmerTokenizer, glimmer_sampler_traits);
 
-    /// Returns a `ProgressHook` vtable pointing to `self`.
-    pub fn asHook(self: *LiveMetricsBridge) glimmer.serve_adapter.ProgressHook {
-        return .{
-            .ctx = self,
-            .onPrefillStartFn = onP0,
-            .onPrefillChunkFn = onPC,
-            .onDecodeStartFn = onD0,
-            .onDecodeTokenFn = onDT,
-        };
-    }
+/// Initializes a `SamplerBridge` configured for `GlimmerBackend` (`#152`, `#162`).
+pub fn initGlimmerSampler(opts: common.GenerateOptions, tok: *const glimmer.GlimmerTokenizer) SamplerBridge {
+    return .{
+        .policy = .{
+            .samp = sampler.Sampler.init(opts.sampling.seed),
+            .params = opts.sampling,
+            .json_mask = json_schema_mask.JsonSchemaMask.init(opts.json_schema, tok.special.eot, null),
+            .compute_entropy = opts.include_entropy or !opts.sampling.isGreedy(),
+            .think_close_id = tok.special.eom,
+        },
+        .tok = tok,
+    };
+}
 
-    fn onP0(ctx: *anyopaque, n: u32, c: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.beginPrefill(n, c, metrics.nowMs(s.io));
-    }
-
-    fn onPC(ctx: *anyopaque, d: u32, _: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.updatePrefill(d, metrics.nowMs(s.io));
-    }
-
-    fn onD0(ctx: *anyopaque) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.beginDecode(metrics.nowMs(s.io));
-    }
-
-    fn onDT(ctx: *anyopaque, g: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.updateDecode(g, metrics.nowMs(s.io));
-    }
-};
+/// Forwards prefill/decode progress callbacks into lock-free `MetricsStore` (`#162`).
+pub const LiveMetricsBridge = backend_drivers.LiveMetricsBridge;
 
 /// Streams ATEM chat channels (`to=self`, `to=user`, `to=<tool>`) or raw completion UTF-8
 /// pieces (stop-matched) into a unified `llm_backend.StreamSink`.
@@ -183,7 +100,7 @@ pub const StreamDriver = struct {
         try s.emitToolCall(idx, &tc);
     }
 
-    fn onToken(ctx: *anyopaque, tid: u32) glimmer.serve_adapter.Error!glimmer.serve_adapter.TokenAction {
+    fn onToken(ctx: *anyopaque, tid: u32) dflash.serve_hooks.TokenSinkError!glimmer.serve_adapter.TokenAction {
         const self: *StreamDriver = @ptrCast(@alignCast(ctx));
         if (self.is_chat) {
             self.parser.feedToken(self.tok, tid, self, onReasoning, onContent, onToolCall) catch |err|
@@ -196,17 +113,13 @@ pub const StreamDriver = struct {
                     return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
             }
         }
-        if (self.stop_matcher.matched) return .stop;
-        const step_ent: ?f32 = if (self.samp) |s| blk: {
-            const v = s.last_entropy;
-            s.last_entropy = null;
-            break :blk v;
-        } else null;
-        if (self.loop_det.push(tid, step_ent)) |lm| {
-            self.loop_hit = lm;
-            return .stop;
-        }
-        return .cont;
+        return backend_drivers.postTokenCheck(
+            self.stop_matcher.matched,
+            &self.loop_det,
+            &self.loop_hit,
+            if (self.samp) |s| &s.last_entropy else null,
+            tid,
+        );
     }
 
     /// Flushes any buffered UTF-8 bytes, pending ATEM tool calls, and stop-matcher tail.
@@ -235,10 +148,7 @@ pub fn buildGlimmerMessages(
         if (rm.tool_calls) |raw_tcs| if (raw_tcs.len > 0) {
             tcs = try ra.alloc(glimmer.chat.ToolCallInput, raw_tcs.len);
             for (raw_tcs, 0..) |rtc, ti| {
-                const args_str: []const u8 = if (rtc.function.arguments) |av| switch (av) {
-                    .string => |s| s,
-                    else => try std.json.Stringify.valueAlloc(ra, av, .{}),
-                } else "{}";
+                const args_str = try backend_drivers.stringifyToolCallArgs(ra, rtc.function.arguments);
                 tcs[ti] = .{ .id = rtc.id, .name = rtc.function.name, .arguments_json = args_str };
             }
         };

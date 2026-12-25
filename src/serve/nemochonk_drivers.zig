@@ -1,150 +1,42 @@
-//! Streaming token drivers, live metrics bridge, and sampler/mask adapter for
-//! `NemoChonkBackend` (`#121`, `#130`, `#134`, `#143`).
+//! Streaming token drivers and sampler adapter for `NemoChonkBackend` (`#121`, `#130`, `#134`, `#143`),
+//! delegating shared sampler/metrics/loop plumbing to `backend_drivers.zig` (`#162`).
 
 const std = @import("std");
+const dflash = @import("dflash");
 const tokenizer = @import("tokenizer");
 const nemochonk = @import("nemochonk");
 const common = @import("common.zig");
 const decode_policy = @import("decode_policy.zig");
 const tool_call = @import("tool_call.zig");
-const metrics = @import("metrics.zig");
 const llm_backend = @import("llm_backend.zig");
 const loop_detector = @import("loop_detector.zig");
+const backend_drivers = @import("backend_drivers.zig");
 
 const Allocator = std.mem.Allocator;
 const TekkenTokenizer = tokenizer.tekken.TekkenTokenizer;
 
-/// Thin `SampleHook` bridge forwarding NemoChonk sampling & masking to shared `DecodePolicy` (`#130`, `#143`).
-pub const SamplerAdapter = struct {
-    policy: decode_policy.DecodePolicy,
-    tok: *const TekkenTokenizer,
-    last_entropy: ?f32 = null,
+const tekken_sampler_traits = struct {
+    /// Enables GPU Top-64 shortlist sampling & verification callbacks.
+    pub const supports_topk = true;
+    /// Tekken does not require raw token piece callbacks in `SampleHook`.
+    pub const supports_piece = false;
 
-    /// Returns a `SampleHook` vtable pointing to `self`.
-    pub fn asHook(self: *SamplerAdapter) nemochonk.serve_adapter.SampleHook {
-        return .{
-            .ctx = self,
-            .sampleFn = sampleFn,
-            .sampleTopKFn = sampleTopKFn,
-            .sampleDraftTopKFn = sampleDraftTopKFn,
-            .verifyDraftTopKFn = verifyDraftTopKFn,
-            .verifyDraftFullFn = verifyDraftFullFn,
-            .needsHostLogitsFn = needsHostLogitsFn,
-            .blocksTop1Fn = blocksTop1Fn,
-            .triggersBoundaryFn = triggersBoundaryFn,
-            .onCommittedFn = onCommittedFn,
-        };
+    /// Returns a `DecodePolicy` vocabulary view over `tok`.
+    pub fn vocabView(tok: *const TekkenTokenizer) decode_policy.VocabView {
+        return .{ .tekken = .{ .bytes = tok.id_to_bytes, .is_special = tok.is_special } };
     }
 
-    fn castSelf(ctx: *anyopaque) *SamplerAdapter {
-        return @ptrCast(@alignCast(ctx));
-    }
-
-    fn vocabView(self: *const SamplerAdapter) decode_policy.VocabView {
-        return .{ .tekken = .{ .bytes = self.tok.id_to_bytes, .is_special = self.tok.is_special } };
-    }
-
-    fn sampleDraftTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize) nemochonk.serve_adapter.DraftDist {
-        return castSelf(ctx).policy.sampleDraftTopK(ids, vals, pos);
-    }
-
-    fn verifyDraftTopKFn(
-        ctx: *anyopaque,
-        draft: *const nemochonk.serve_adapter.DraftDist,
-        ids: []const u32,
-        vals: []const f32,
-        pos: usize,
-        in_thinking: bool,
-    ) ?nemochonk.serve_adapter.VerifyOutcome {
-        const self = castSelf(ctx);
-        const res = self.policy.verifyDraftDistTopK(draft, ids, vals, pos, in_thinking) orelse return null;
-        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
-        return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
-    }
-
-    fn verifyDraftFullFn(
-        ctx: *anyopaque,
-        draft: *const nemochonk.serve_adapter.DraftDist,
-        logits: []f32,
-        pos: usize,
-        in_thinking: bool,
-    ) nemochonk.serve_adapter.VerifyOutcome {
-        const self = castSelf(ctx);
-        const res = self.policy.verifyDraftDistLogits(draft, logits, pos, self.vocabView(), in_thinking);
-        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
-        return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
-    }
-
-    fn sampleTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize, in_thinking: bool) ?nemochonk.serve_adapter.SampleOutcome {
-        const self = castSelf(ctx);
-        const res = self.policy.sampleTopK(ids, vals, pos, in_thinking) orelse return null;
-        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
-        return .{ .token = res.token, .entropy = res.entropy };
-    }
-
-    fn sampleFn(ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) nemochonk.serve_adapter.SampleOutcome {
-        const self = castSelf(ctx);
-        const res = self.policy.sampleLogits(logits, pos, self.vocabView(), in_thinking);
-        if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
-        return .{ .token = res.token, .entropy = res.entropy };
-    }
-
-    fn needsHostLogitsFn(ctx: *anyopaque, in_thinking: bool) bool {
-        return castSelf(ctx).policy.needsHostLogits(in_thinking);
-    }
-
-    fn blocksTop1Fn(ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool {
-        return castSelf(ctx).policy.blocksTop1(top1_tok, in_thinking);
-    }
-
-    fn triggersBoundaryFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) bool {
-        const self = castSelf(ctx);
-        const next_thinking = if (tok_id == self.tok.think_close_id) false else if (tok_id == self.tok.think_open_id) true else in_thinking;
-        return self.policy.triggersMtpBoundary(tok_id, in_thinking, next_thinking);
-    }
-
-    fn onCommittedFn(ctx: *anyopaque, tok_id: u32, in_thinking: bool) void {
-        const self = castSelf(ctx);
-        self.policy.onCommitted(tok_id, self.tok.piece(tok_id), in_thinking);
+    /// Returns the raw byte piece for `tid`.
+    pub fn piece(tok: *const TekkenTokenizer, tid: u32) []const u8 {
+        return tok.piece(tid);
     }
 };
 
-/// Forwards prefill/decode progress callbacks into lock-free `MetricsStore` (`#134`).
-pub const LiveMetricsBridge = struct {
-    ms: ?*metrics.MetricsStore,
-    io: std.Io,
+/// Thin `SampleHook` bridge forwarding NemoChonk sampling & masking to shared `DecodePolicy` (`#130`, `#143`, `#162`).
+pub const SamplerAdapter = backend_drivers.GenericSamplerBridge(TekkenTokenizer, tekken_sampler_traits);
 
-    /// Returns a `ProgressHook` vtable pointing to `self`.
-    pub fn asHook(self: *LiveMetricsBridge) nemochonk.serve_adapter.ProgressHook {
-        return .{
-            .ctx = self,
-            .onPrefillStartFn = onPrefillStart,
-            .onPrefillChunkFn = onPrefillChunk,
-            .onDecodeStartFn = onDecodeStart,
-            .onDecodeTokenFn = onDecodeToken,
-        };
-    }
-
-    fn onPrefillStart(ctx: *anyopaque, total_new: u32, cached: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.beginPrefill(total_new, cached, metrics.nowMs(s.io));
-    }
-
-    fn onPrefillChunk(ctx: *anyopaque, done: u32, _: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.updatePrefill(done, metrics.nowMs(s.io));
-    }
-
-    fn onDecodeStart(ctx: *anyopaque) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.beginDecode(metrics.nowMs(s.io));
-    }
-
-    fn onDecodeToken(ctx: *anyopaque, gen: u32) void {
-        const s: *LiveMetricsBridge = @ptrCast(@alignCast(ctx));
-        if (s.ms) |m| m.updateDecode(gen, metrics.nowMs(s.io));
-    }
-};
+/// Forwards prefill/decode progress callbacks into lock-free `MetricsStore` (`#134`, `#162`).
+pub const LiveMetricsBridge = backend_drivers.LiveMetricsBridge;
 
 /// Streams Tekken v15 `[THINK]`, content (stop-matched), and `[TOOL_CALLS]` directly
 /// into a unified `llm_backend.StreamSink` (serving both SSE and non-streaming JSON).
@@ -188,23 +80,19 @@ pub const ChatTokenDriver = struct {
         try s.emitToolCall(idx, &tc);
     }
 
-    fn onToken(ctx: *anyopaque, tid: u32) nemochonk.serve_adapter.Error!nemochonk.serve_adapter.TokenAction {
+    fn onToken(ctx: *anyopaque, tid: u32) dflash.serve_hooks.TokenSinkError!nemochonk.serve_adapter.TokenAction {
         const self: *ChatTokenDriver = @ptrCast(@alignCast(ctx));
         self.parser.feedToken(self.tok, tid, self, onReasoning, onContent, onToolCall) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CallbackFailed,
         };
-        if (self.stop_matcher.matched) return .stop;
-        const step_ent: ?f32 = if (self.samp) |s| blk: {
-            const v = s.last_entropy;
-            s.last_entropy = null;
-            break :blk v;
-        } else null;
-        if (self.loop_det.push(tid, step_ent)) |lm| {
-            self.loop_hit = lm;
-            return .stop;
-        }
-        return .cont;
+        return backend_drivers.postTokenCheck(
+            self.stop_matcher.matched,
+            &self.loop_det,
+            &self.loop_hit,
+            if (self.samp) |s| &s.last_entropy else null,
+            tid,
+        );
     }
 
     /// Flushes any buffered UTF-8 bytes or pending tool-call state at end of generation.
@@ -239,7 +127,7 @@ pub const CompletionTokenDriver = struct {
         return .{ .ctx = self, .onTokenFn = onToken };
     }
 
-    fn onToken(ctx: *anyopaque, tid: u32) nemochonk.serve_adapter.Error!nemochonk.serve_adapter.TokenAction {
+    fn onToken(ctx: *anyopaque, tid: u32) dflash.serve_hooks.TokenSinkError!nemochonk.serve_adapter.TokenAction {
         const self: *CompletionTokenDriver = @ptrCast(@alignCast(ctx));
         if (tid >= self.tok.vocab_size or self.tok.is_special[tid]) return .cont;
         self.utf8_buf.clearRetainingCapacity();
@@ -251,17 +139,13 @@ pub const CompletionTokenDriver = struct {
                 else => return error.CallbackFailed,
             };
         }
-        if (self.stop_matcher.matched) return .stop;
-        const step_ent: ?f32 = if (self.samp) |s| blk: {
-            const v = s.last_entropy;
-            s.last_entropy = null;
-            break :blk v;
-        } else null;
-        if (self.loop_det.push(tid, step_ent)) |lm| {
-            self.loop_hit = lm;
-            return .stop;
-        }
-        return .cont;
+        return backend_drivers.postTokenCheck(
+            self.stop_matcher.matched,
+            &self.loop_det,
+            &self.loop_hit,
+            if (self.samp) |s| &s.last_entropy else null,
+            tid,
+        );
     }
 
     /// Flushes any buffered UTF-8 bytes or stop-matcher tail at end of generation.

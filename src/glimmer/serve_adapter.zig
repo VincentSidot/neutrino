@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const cuda = @import("cuda");
+const dflash = @import("dflash");
 const cfg_mod = @import("config.zig");
 const engine_mod = @import("engine.zig");
 const chat_mod = @import("chat.zig");
@@ -33,124 +34,19 @@ pub const Error = error{
     OutOfMemory,
 } || engine_mod.Error || dflash_mod.Error;
 
-/// Result of one host-side sampling call.
-pub const SampleOutcome = struct {
-    token: u32,
-    entropy: f32 = std.math.nan(f32),
-};
-
-/// Result of verifying one speculative draft proposal against target logits.
-pub const VerifyOutcome = struct {
-    accepted: bool,
-    token: u32,
-    entropy: f32 = std.math.nan(f32),
-};
-
-/// Pluggable host-side token sampler, logit mask, and Leviathan verifier hook
-/// (implemented by `serve.glimmer_backend` over shared `decode_policy.DecodePolicy`).
-pub const SampleHook = struct {
-    ctx: *anyopaque,
-    sampleFn: *const fn (ctx: *anyopaque, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome,
-    verifyDraftFullFn: ?*const fn (
-        ctx: *anyopaque,
-        draft: *const DraftDist,
-        logits: []f32,
-        pos: usize,
-        in_thinking: bool,
-    ) VerifyOutcome = null,
-    needsHostLogitsFn: ?*const fn (ctx: *anyopaque, in_thinking: bool) bool = null,
-    blocksTop1Fn: ?*const fn (ctx: *anyopaque, top1_tok: u32, in_thinking: bool) bool = null,
-    triggersBoundaryFn: ?*const fn (ctx: *anyopaque, tok_id: u32, prev_thinking: bool, next_thinking: bool) bool = null,
-    onCommittedFn: ?*const fn (ctx: *anyopaque, tok_id: u32, in_thinking: bool) void = null,
-    pieceFn: ?*const fn (ctx: *anyopaque, tok_id: u32) []const u8 = null,
-
-    /// Samples one token from full host `logits`.
-    pub fn sample(self: SampleHook, logits: []f32, pos: usize, in_thinking: bool) SampleOutcome {
-        return self.sampleFn(self.ctx, logits, pos, in_thinking);
-    }
-
-    /// Performs exact Leviathan speculative verification against full host `logits`.
-    pub fn verifyDraftFull(self: SampleHook, draft: *const DraftDist, logits: []f32, pos: usize, in_thinking: bool) VerifyOutcome {
-        if (self.verifyDraftFullFn) |f| return f(self.ctx, draft, logits, pos, in_thinking);
-        const s = self.sampleFn(self.ctx, logits, pos, in_thinking);
-        return .{ .accepted = s.token == draft.token, .token = s.token, .entropy = s.entropy };
-    }
-
-    /// True if full host logits are required at this step.
-    pub fn needsHostLogits(self: SampleHook, in_thinking: bool) bool {
-        if (self.needsHostLogitsFn) |f| return f(self.ctx, in_thinking);
-        return false;
-    }
-
-    /// True if greedy GPU `top1_tok` is disallowed by an active logit mask.
-    pub fn blocksTop1(self: SampleHook, top1_tok: u32, in_thinking: bool) bool {
-        if (self.blocksTop1Fn) |f| return f(self.ctx, top1_tok, in_thinking);
-        return false;
-    }
-
-    /// True if committing `tok_id` crosses a constrained mask boundary.
-    pub fn triggersBoundary(self: SampleHook, tok_id: u32, prev_thinking: bool, next_thinking: bool) bool {
-        if (self.triggersBoundaryFn) |f| return f(self.ctx, tok_id, prev_thinking, next_thinking);
-        return false;
-    }
-
-    /// Advances sampler/mask automata after `tok_id` is committed.
-    pub fn onCommitted(self: SampleHook, tok_id: u32, in_thinking: bool) void {
-        if (self.onCommittedFn) |f| f(self.ctx, tok_id, in_thinking);
-    }
-
-    /// Returns the raw byte piece for `tok_id` (used by `GlimmerThinkingTracker`).
-    pub fn piece(self: SampleHook, tok_id: u32) []const u8 {
-        if (self.pieceFn) |f| return f(self.ctx, tok_id);
-        return "";
-    }
-};
-
-/// Live request progress callbacks forwarded into `MetricsStore`.
-pub const ProgressHook = struct {
-    ctx: *anyopaque,
-    onPrefillStartFn: *const fn (ctx: *anyopaque, total_new: u32, cached: u32) void,
-    onPrefillChunkFn: *const fn (ctx: *anyopaque, done: u32, total_new: u32) void,
-    onDecodeStartFn: *const fn (ctx: *anyopaque) void,
-    onDecodeTokenFn: *const fn (ctx: *anyopaque, generated: u32) void,
-
-    /// Reports start of delta prefill.
-    pub fn onPrefillStart(self: ProgressHook, total_new: u32, cached: u32) void {
-        self.onPrefillStartFn(self.ctx, total_new, cached);
-    }
-
-    /// Reports completion of one prefill chunk.
-    pub fn onPrefillChunk(self: ProgressHook, done: u32, total_new: u32) void {
-        self.onPrefillChunkFn(self.ctx, done, total_new);
-    }
-
-    /// Reports transition from prefill to decode.
-    pub fn onDecodeStart(self: ProgressHook) void {
-        self.onDecodeStartFn(self.ctx);
-    }
-
-    /// Reports cumulative generated completion tokens.
-    pub fn onDecodeToken(self: ProgressHook, generated: u32) void {
-        self.onDecodeTokenFn(self.ctx, generated);
-    }
-};
-
-/// Flow-control signal returned by `TokenSink.onTokenFn`.
-pub const TokenAction = enum {
-    cont,
-    stop,
-};
-
-/// Callback invoked immediately for every accepted/generated token ID.
-pub const TokenSink = struct {
-    ctx: *anyopaque,
-    onTokenFn: *const fn (ctx: *anyopaque, tid: u32) Error!TokenAction,
-
-    /// Delivers one committed token ID to the caller.
-    pub fn onToken(self: TokenSink, tid: u32) Error!TokenAction {
-        return self.onTokenFn(self.ctx, tid);
-    }
-};
+const shared_hooks = dflash.serve_hooks;
+/// Result of one host-side sampling call (`dflash.serve_hooks`, `#162`).
+pub const SampleOutcome = shared_hooks.SampleOutcome;
+/// Result of verifying one speculative draft proposal against target logits (`#162`).
+pub const VerifyOutcome = shared_hooks.VerifyOutcome;
+/// Pluggable host-side token sampler, logit mask, and Leviathan verifier hook (`#162`).
+pub const SampleHook = shared_hooks.SampleHook;
+/// Live request progress callbacks forwarded into `MetricsStore` (`#162`).
+pub const ProgressHook = shared_hooks.ProgressHook;
+/// Flow-control signal returned by `TokenSink.onTokenFn` (`#162`).
+pub const TokenAction = shared_hooks.TokenAction;
+/// Callback invoked immediately for every accepted/generated token ID (`#162`).
+pub const TokenSink = shared_hooks.TokenSink;
 
 /// Combined GPU VRAM breakdown including optional DFlash-2 drafter & tap buffers.
 pub const AdapterVramBreakdown = struct {
@@ -296,23 +192,7 @@ pub const GlimmerThinkingTracker = struct {
     }
 };
 
-const EntropyAccum = struct {
-    first: ?f32 = null,
-    sum: f64 = 0.0,
-    count: u32 = 0,
-
-    fn record(self: *EntropyAccum, val: f32) void {
-        if (!std.math.isFinite(val)) return;
-        if (self.first == null) self.first = val;
-        self.sum += @as(f64, val);
-        self.count += 1;
-    }
-
-    fn mean(self: EntropyAccum) ?f32 {
-        if (self.count == 0) return null;
-        return @floatCast(self.sum / @as(f64, @floatFromInt(self.count)));
-    }
-};
+const EntropyAccumulator = shared_hooks.EntropyAccumulator;
 
 /// Computes longest common prefix length between two token ID slices.
 pub fn commonPrefixLen(a: []const u32, b: []const u32) u32 {
@@ -563,7 +443,7 @@ pub const ServeAdapter = struct {
         if (req.max_tokens == 0 or isCancelled(req.cancel_flag)) return res;
 
         var tracker = GlimmerThinkingTracker.init(req.special, req.thinking_budget_tokens, req.starts_in_user_channel);
-        var ent: EntropyAccum = .{};
+        var ent: EntropyAccumulator = .{};
 
         // 3. Step-0 token selection from prefill's final-token logits.
         const step0_tok = try self.selectTokenFromRow(0, prefill_last.next_token, self.eng.seq_len, req, &tracker, &ent, req.include_entropy);
@@ -670,7 +550,7 @@ pub const ServeAdapter = struct {
         width: u32,
         req: GenerateRequest,
         tracker: *GlimmerThinkingTracker,
-        ent: *EntropyAccum,
+        ent: *EntropyAccumulator,
         res: *GenerateResult,
         sink: ?TokenSink,
     ) Error!RoundOutcome {
@@ -821,7 +701,7 @@ pub const ServeAdapter = struct {
         use_df: bool,
         req: GenerateRequest,
         tracker: *GlimmerThinkingTracker,
-        ent: *EntropyAccum,
+        ent: *EntropyAccumulator,
         res: *GenerateResult,
         sink: ?TokenSink,
     ) Error!?u32 {
@@ -872,7 +752,7 @@ pub const ServeAdapter = struct {
         pos: usize,
         req: GenerateRequest,
         tracker: *const GlimmerThinkingTracker,
-        ent: *EntropyAccum,
+        ent: *EntropyAccumulator,
         force_entropy: bool,
     ) Error!u32 {
         const need_host = !req.is_greedy or

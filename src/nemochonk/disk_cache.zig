@@ -44,6 +44,8 @@ pub const OpenOptions = struct {
     max_ctx: u32 = 32_768,
     /// Whether native MTP KV cache & `target_h` are enabled in the active engine.
     has_mtp: bool = true,
+    /// Optional daemon-scoped L3 `KeyRing` for streaming `Aegis256` encryption (`#160`).
+    key_ring: ?*l3_cache.KeyRing = null,
 };
 
 /// Snapshot hydrated on demand from an `.nckv` file on NVMe.
@@ -79,6 +81,8 @@ pub const LiveSaveSpec = struct {
     ckpt_target_h: [engine_mod.dim]f32 = @splat(0.0),
     ckpt_has_target_h: bool = false,
     min_tokens: usize = default_min_persist_tokens,
+    /// Optional L3 `KeyRing` key ID (`#160`).
+    kv_key_id: ?[]const u8 = null,
 };
 
 /// Computes a deterministic non-zero 64-bit content key for `(tokens, vision_hash)`.
@@ -142,6 +146,7 @@ pub const DiskCache = struct {
             .schema_fp = computeSchemaFp(opts.kv_mode, opts.has_mtp),
             .max_bytes = opts.max_bytes,
             .max_ctx = opts.max_ctx,
+            .key_ring = opts.key_ring,
         });
         errdefer store.deinit();
 
@@ -174,6 +179,21 @@ pub const DiskCache = struct {
         return self.store.contains(tokens, vision_hash);
     }
 
+    /// Returns `true` if an exact `(tokens, vision_hash)` checkpoint is indexed under `kv_key_id` (`#160`).
+    pub fn containsForKey(self: *const DiskCache, tokens: []const u32, vision_hash: u64, kv_key_id: ?[]const u8) bool {
+        return self.store.containsForKey(tokens, vision_hash, kv_key_id);
+    }
+
+    /// Indexes previously locked encrypted checkpoints matching `key_id_hash` (`#160`).
+    pub fn unlockKey(self: *DiskCache, key_id_hash: u64) Error!u32 {
+        return self.store.unlockKey(key_id_hash);
+    }
+
+    /// Moves unlocked encrypted checkpoints back to locked state on key lock (`#160`).
+    pub fn lockKey(self: *DiskCache, key_id_hash: ?u64) u32 {
+        return self.store.lockKey(key_id_hash);
+    }
+
     /// Atomically persists a NemoChonk `(GdpBlob, KvBlob)` snapshot to `<dir>/nemochonk/<hash>.nckv`.
     /// Supports sub-prefix writes (`kv.token_len >= tokens.len`) with zero extra blob copies.
     pub fn save(
@@ -182,6 +202,20 @@ pub const DiskCache = struct {
         vision_hash: u64,
         namespace_hash: u64,
         pinned: bool,
+        gdp: *const GdpBlob,
+        kv: *const KvBlob,
+    ) Error!bool {
+        return self.saveForKey(tokens, vision_hash, namespace_hash, pinned, null, gdp, kv);
+    }
+
+    /// Atomically persists a NemoChonk `(GdpBlob, KvBlob)` snapshot under `kv_key_id` (`#160`).
+    pub fn saveForKey(
+        self: *DiskCache,
+        tokens: []const u32,
+        vision_hash: u64,
+        namespace_hash: u64,
+        pinned: bool,
+        kv_key_id: ?[]const u8,
         gdp: *const GdpBlob,
         kv: *const KvBlob,
     ) Error!bool {
@@ -263,20 +297,25 @@ pub const DiskCache = struct {
             .pinned = pinned,
             .user_flags = if (gdp.has_target_h) flag_has_target_h else 0,
             .model_meta = encodeModelMeta(gdp.conv.len, gdp.ssm.len, kv_payload_len),
+            .kv_key_id = kv_key_id,
         }, slices[0..n]);
     }
 
     /// Captures and persists the live branch (and shorter `prompt_ckpt` sharing the
     /// same single GPU KV capture) to NVMe when `>= min_tokens` and not yet cached.
     pub fn saveFromEngine(self: *DiskCache, eng: *const NemoChonkEngine, spec: LiveSaveSpec) void {
+        var key_res = self.store.resolveKey(spec.kv_key_id);
+        defer key_res.wipe();
+        if (key_res == .skip_missing_key or key_res == .skip_require_key) return;
+
         const want_live = spec.tokens.len >= spec.min_tokens and
-            !self.contains(spec.tokens, spec.vision_hash);
+            !self.containsForKey(spec.tokens, spec.vision_hash, spec.kv_key_id);
         const want_ckpt = spec.ckpt_tokens.len >= spec.min_tokens and
             spec.ckpt_tokens.len < spec.tokens.len and
             spec.ckpt_vision_hash == spec.vision_hash and
             spec.ckpt_conv != null and
             spec.ckpt_ssm != null and
-            !self.contains(spec.ckpt_tokens, spec.ckpt_vision_hash);
+            !self.containsForKey(spec.ckpt_tokens, spec.ckpt_vision_hash, spec.kv_key_id);
         if (!want_live and !want_ckpt) return;
 
         const kv_blob = KvBlob.captureFromEngine(self.gpa, eng, @intCast(spec.tokens.len)) catch |err| {
@@ -288,7 +327,7 @@ pub const DiskCache = struct {
         if (want_live) {
             if (GdpBlob.captureFromEngine(self.gpa, eng, spec.target_h, spec.has_target_h)) |live_gdp| {
                 defer live_gdp.release(self.gpa);
-                _ = self.save(spec.tokens, spec.vision_hash, spec.namespace_hash, spec.pinned, live_gdp, kv_blob) catch |err| {
+                _ = self.saveForKey(spec.tokens, spec.vision_hash, spec.namespace_hash, spec.pinned, spec.kv_key_id, live_gdp, kv_blob) catch |err| {
                     log.warn("L3 save live checkpoint failed ({d} tok): {t}", .{ spec.tokens.len, err });
                 };
             } else |err| {
@@ -304,16 +343,16 @@ pub const DiskCache = struct {
                 .target_h = spec.ckpt_target_h,
                 .has_target_h = spec.ckpt_has_target_h,
             };
-            _ = self.save(spec.ckpt_tokens, spec.ckpt_vision_hash, spec.namespace_hash, spec.pinned, &ckpt_gdp, kv_blob) catch |err| {
+            _ = self.saveForKey(spec.ckpt_tokens, spec.ckpt_vision_hash, spec.namespace_hash, spec.pinned, spec.kv_key_id, &ckpt_gdp, kv_blob) catch |err| {
                 log.warn("L3 save prompt checkpoint failed ({d} tok): {t}", .{ spec.ckpt_tokens.len, err });
             };
         }
     }
 
     /// Convenience bridge for `ServeAdapter`: persists the live branch and shorter
-    /// `prompt_ckpt` to NVMe when non-ephemeral and `>= default_min_persist_tokens`.
+    /// `prompt_ckpt` to NVMe when non-ephemeral, disk-cache-enabled, and `>= default_min_persist_tokens`.
     pub fn saveLiveAdapter(self: *DiskCache, adapter: anytype) void {
-        if (adapter.live_ephemeral) return;
+        if (adapter.live_ephemeral or adapter.live_no_disk_cache) return;
         self.saveFromEngine(&adapter.eng, .{
             .tokens = adapter.cached_tokens.items,
             .vision_hash = adapter.cached_vision_hash,
@@ -327,6 +366,7 @@ pub const DiskCache = struct {
             .ckpt_ssm = adapter.prompt_ckpt_ssm,
             .ckpt_target_h = adapter.prompt_ckpt_target_h,
             .ckpt_has_target_h = adapter.prompt_ckpt_has_target_h,
+            .kv_key_id = adapter.liveKvKeyId(),
         });
     }
 
@@ -338,7 +378,19 @@ pub const DiskCache = struct {
         req_vis_hash: u64,
         image_token_id: u32,
     ) Allocator.Error!?u64 {
-        var snap = (self.findBestPrefixAndLoad(store.gpa, prompt_ids, req_vis_hash, image_token_id) catch |err| switch (err) {
+        return self.promoteIntoStoreForKey(store, prompt_ids, req_vis_hash, image_token_id, null);
+    }
+
+    /// Loads the longest matching L3 NVMe checkpoint for `kv_key_id` and promotes it into `store` (`#160`).
+    pub fn promoteIntoStoreForKey(
+        self: *DiskCache,
+        store: *session_store_mod.SessionStore,
+        prompt_ids: []const u32,
+        req_vis_hash: u64,
+        image_token_id: u32,
+        kv_key_id: ?[]const u8,
+    ) Allocator.Error!?u64 {
+        var snap = (self.findBestPrefixAndLoadForKey(store.gpa, prompt_ids, req_vis_hash, image_token_id, kv_key_id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         }) orelse return null;
@@ -360,9 +412,18 @@ pub const DiskCache = struct {
         return self.store.findBestPrefixIndex(prompt_ids, vision_hash, image_token_id);
     }
 
-    /// Finds the longest matching persisted prefix for `(prompt_ids, vision_hash)`,
-    /// loads and checksum-verifies its `.nckv` blob from NVMe on demand, and returns
-    /// the hydrated `LoadedSnapshot`. Corrupt files are unlinked and skipped cleanly.
+    /// Finds the index of the longest strict prefix matching `(prompt_ids, vision_hash)` under `kv_key_id` (`#160`).
+    pub fn findBestPrefixIndexForKey(
+        self: *const DiskCache,
+        prompt_ids: []const u32,
+        vision_hash: u64,
+        image_token_id: u32,
+        kv_key_id: ?[]const u8,
+    ) ?usize {
+        return self.store.findBestPrefixIndexForKey(prompt_ids, vision_hash, image_token_id, kv_key_id);
+    }
+
+    /// Finds the longest matching persisted prefix for `(prompt_ids, vision_hash)`.
     pub fn findBestPrefixAndLoad(
         self: *DiskCache,
         gpa: Allocator,
@@ -370,8 +431,21 @@ pub const DiskCache = struct {
         vision_hash: u64,
         image_token_id: u32,
     ) Error!?LoadedSnapshot {
+        return self.findBestPrefixAndLoadForKey(gpa, prompt_ids, vision_hash, image_token_id, null);
+    }
+
+    /// Finds the longest matching persisted prefix under `kv_key_id`, loads and verifies
+    /// its `.nckv` blob from NVMe on demand, and returns `LoadedSnapshot` (`#160`).
+    pub fn findBestPrefixAndLoadForKey(
+        self: *DiskCache,
+        gpa: Allocator,
+        prompt_ids: []const u32,
+        vision_hash: u64,
+        image_token_id: u32,
+        kv_key_id: ?[]const u8,
+    ) Error!?LoadedSnapshot {
         while (true) {
-            const idx = self.store.findBestPrefixIndex(prompt_ids, vision_hash, image_token_id) orelse {
+            const idx = self.store.findBestPrefixIndexForKey(prompt_ids, vision_hash, image_token_id, kv_key_id) orelse {
                 self.store.recordMiss();
                 return null;
             };
@@ -386,6 +460,7 @@ pub const DiskCache = struct {
                 return snap;
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.KeyLocked => return null,
                 else => self.store.dropCorruptEntry(idx),
             }
         }

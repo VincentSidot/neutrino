@@ -98,6 +98,10 @@ pub const GenerateRequest = struct {
     cache_ephemeral: bool = false,
     /// Marks persisted L3 NVMe snapshots as pinned (`#161`).
     cache_pinned: bool = false,
+    /// Hard opt-out of L3 NVMe reads/writes while preserving VRAM/L2 RAM prefix reuse (`#160`).
+    no_disk_cache: bool = false,
+    /// Optional L3 `KeyRing` key ID (`#160`).
+    kv_key_id: ?[]const u8 = null,
 };
 
 /// Timing, acceptance, and entropy statistics returned by `ServeAdapter.generate`.
@@ -254,12 +258,23 @@ pub const ServeAdapter = struct {
 
     /// Attaches an L3 NVMe KV snapshot store under `<dir_path>/glimmer/` (`#161`).
     pub fn attachDiskCache(self: *ServeAdapter, dir_path: []const u8, max_bytes: u64) disk_cache_mod.Error!void {
+        return self.attachDiskCacheWithKeyRing(dir_path, max_bytes, null);
+    }
+
+    /// Attaches an L3 NVMe KV snapshot store bound to an optional daemon `KeyRing` (`#160`).
+    pub fn attachDiskCacheWithKeyRing(
+        self: *ServeAdapter,
+        dir_path: []const u8,
+        max_bytes: u64,
+        key_ring: ?*l3_cache.KeyRing,
+    ) disk_cache_mod.Error!void {
         if (self.disk_cache) |dc| dc.deinit();
         self.disk_cache = try disk_cache_mod.DiskCache.open(self.gpa, self.io, dir_path, .{
             .max_bytes = max_bytes,
             .kv_mode = self.eng.kv_mode,
             .max_ctx = self.eng.max_ctx,
             .swa_ring_cap = self.eng.swa_ring_cap,
+            .key_ring = key_ring,
         });
     }
 
@@ -337,12 +352,12 @@ pub const ServeAdapter = struct {
             }
         }
 
-        // Check L3 NVMe checkpoint store if a strictly longer prefix is persisted on disk (`#161`).
-        if (req.image_embeds == null and prompt_tokens.len > 1) {
+        // Check L3 NVMe checkpoint store if a strictly longer prefix is persisted on disk (`#161`, `#160`).
+        if (!req.no_disk_cache and req.image_embeds == null and prompt_tokens.len > 1) {
             if (self.disk_cache) |dc| {
-                if (dc.store.findBestPrefixIndex(prompt_tokens, 0, null)) |l3_idx| {
+                if (dc.store.findBestPrefixIndexForKey(prompt_tokens, 0, null, req.kv_key_id)) |l3_idx| {
                     if (dc.store.entries.items[l3_idx].tokens.len > prefix_len) {
-                        if (dc.findBestPrefixAndLoad(self.gpa, prompt_tokens)) |maybe_snap| {
+                        if (dc.findBestPrefixAndLoadForKey(self.gpa, prompt_tokens, req.kv_key_id)) |maybe_snap| {
                             if (maybe_snap) |loaded_val| {
                                 var loaded = loaded_val;
                                 defer loaded.deinit(self.gpa);
@@ -373,15 +388,18 @@ pub const ServeAdapter = struct {
             }
         }
 
-        const persist_l3 = !req.cache_ephemeral and req.image_embeds == null and self.disk_cache != null;
+        const persist_l3 = !req.no_disk_cache and !req.cache_ephemeral and req.image_embeds == null and self.disk_cache != null;
         defer if (persist_l3) {
             if (self.disk_cache) |dc| {
                 const toks = self.cached_tokens.items;
-                if (toks.len >= disk_cache_mod.default_min_persist_tokens and !dc.contains(toks)) {
+                var kres = dc.store.resolveKey(req.kv_key_id);
+                defer kres.wipe();
+                const key_ok = (kres != .skip_missing_key and kres != .skip_require_key);
+                if (key_ok and toks.len >= disk_cache_mod.default_min_persist_tokens and !dc.containsForKey(toks, req.kv_key_id)) {
                     if (self.saveKvSnapshot(self.gpa)) |snap_val| {
                         var snap = snap_val;
                         defer snap.deinit(self.gpa);
-                        _ = dc.save(toks, req.cache_namespace_hash, req.cache_pinned, &snap) catch |err| {
+                        _ = dc.saveForKey(toks, req.cache_namespace_hash, req.cache_pinned, req.kv_key_id, &snap) catch |err| {
                             std.log.scoped(.glimmer).warn("Glimmer L3 save failed ({d} tok): {t}", .{ toks.len, err });
                         };
                     } else |err| {

@@ -5,6 +5,7 @@ const std = @import("std");
 const log = std.log.scoped(.http);
 const vram_log = std.log.scoped(.vram);
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const session = @import("common.zig");
@@ -52,6 +53,8 @@ pub const Config = struct {
     rag_ctx: rag_http.RagContext = .{},
     /// Optional runtime zero-VRAM CPU prompt-injection guard context (`#142`).
     guard_ctx: guard_http.GuardContext = .{},
+    /// Optional daemon-scoped L3 NVMe `KeyRing` for `POST/DELETE/GET /v1/cache/key` (`#160`).
+    kv_key_ring: ?*l3_cache.KeyRing = null,
 };
 
 /// Live server telemetry returned by `GET /health`.
@@ -175,6 +178,7 @@ const Submission = struct {
     opts: session.GenerateOptions,
     owned_stops: [][]u8,
     owned_allowed_tools: [][]u8 = &.{},
+    owned_kv_key_id: ?[]u8 = null,
     raw_images: []vision.RgbImage = &.{},
     session_id: ?scheduler.SessionId = null,
 
@@ -184,6 +188,7 @@ const Submission = struct {
         if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
         for (self.owned_allowed_tools) |s| gpa.free(s);
         if (self.owned_allowed_tools.len > 0) gpa.free(self.owned_allowed_tools);
+        if (self.owned_kv_key_id) |kid| gpa.free(kid);
         for (self.raw_images) |*img| img.deinit(gpa);
         if (self.raw_images.len > 0) gpa.free(self.raw_images);
     }
@@ -195,6 +200,8 @@ pub const ControlOp = union(enum) {
     create_session: struct {
         tokens: []const u32,
         raw_images: []const vision.RgbImage = &.{},
+        no_disk_cache: bool = false,
+        kv_key_id: ?[]const u8 = null,
     },
     fork_session: scheduler.SessionId,
     merge_sessions: struct {
@@ -234,6 +241,8 @@ pub const ControlOp = union(enum) {
         ns_hash: u64,
         pinned: bool,
     },
+    unlock_cache_key: u64,
+    lock_cache_key: ?u64,
 };
 
 /// Per-resource mode update submitted via `POST /v1/vram/policy` (`#88`).
@@ -256,6 +265,8 @@ pub const ControlResult = union(enum) {
     cache_stats: scheduler.CacheStats,
     cache_evicted: scheduler.CacheEvictResult,
     cache_pinned: scheduler.CachePinResult,
+    cache_key_unlocked: u32,
+    cache_key_locked: u32,
     err: scheduler.Error,
 };
 
@@ -272,6 +283,7 @@ const ActiveEntry = struct {
     channel: *Channel,
     owned_stops: [][]u8,
     owned_allowed_tools: [][]u8 = &.{},
+    owned_kv_key_id: ?[]u8 = null,
     hub: *MultiClientHub,
 
     fn sink(self: *ActiveEntry) session.DeltaSink {
@@ -288,6 +300,7 @@ const ActiveEntry = struct {
         if (self.owned_stops.len > 0) gpa.free(self.owned_stops);
         for (self.owned_allowed_tools) |s| gpa.free(s);
         if (self.owned_allowed_tools.len > 0) gpa.free(self.owned_allowed_tools);
+        if (self.owned_kv_key_id) |kid| gpa.free(kid);
     }
 };
 
@@ -593,9 +606,26 @@ pub const MultiClientHub = struct {
             };
         }
 
+        var owned_kv_key_id: ?[]u8 = null;
+        if (opts.kv_key_id) |kid| {
+            if (kid.len > 0) {
+                owned_kv_key_id = self.gpa.dupe(u8, kid) catch {
+                    if (owned_imgs.len > 0) self.gpa.free(owned_imgs);
+                    for (owned_allowed_tools) |s| self.gpa.free(s);
+                    if (owned_allowed_tools.len > 0) self.gpa.free(owned_allowed_tools);
+                    for (owned_stops) |s| self.gpa.free(s);
+                    if (owned_stops.len > 0) self.gpa.free(owned_stops);
+                    self.gpa.free(prompt_copy);
+                    ch.release(self.gpa);
+                    return error.OutOfMemory;
+                };
+            }
+        }
+
         var owned_opts = opts;
         owned_opts.stop_sequences = owned_stops;
         owned_opts.allowed_tools = owned_allowed_tools;
+        owned_opts.kv_key_id = owned_kv_key_id;
 
         self.mu.lockUncancelable(self.io);
         self.inbox.append(self.gpa, .{
@@ -604,10 +634,12 @@ pub const MultiClientHub = struct {
             .opts = owned_opts,
             .owned_stops = owned_stops,
             .owned_allowed_tools = owned_allowed_tools,
+            .owned_kv_key_id = owned_kv_key_id,
             .raw_images = owned_imgs,
             .session_id = session_id,
         }) catch {
             self.mu.unlock(self.io);
+            if (owned_kv_key_id) |kid| self.gpa.free(kid);
             if (owned_imgs.len > 0) self.gpa.free(owned_imgs);
             for (owned_allowed_tools) |s| self.gpa.free(s);
             if (owned_allowed_tools.len > 0) self.gpa.free(owned_allowed_tools);
@@ -785,6 +817,8 @@ pub const MultiClientHub = struct {
                     .get_cache_stats => .{ .cache_stats = self.sched.cacheStats() },
                     .evict_cache_namespace => |ns_hash| .{ .cache_evicted = self.sched.evictCacheNamespace(ns_hash) },
                     .pin_cache_namespace => |p| .{ .cache_pinned = self.sched.pinCacheNamespace(p.ns_hash, p.pinned) },
+                    .unlock_cache_key => |kid_hash| .{ .cache_key_unlocked = self.sched.unlockCacheKey(kid_hash) },
+                    .lock_cache_key => |kid_hash| .{ .cache_key_locked = self.sched.lockCacheKey(kid_hash) },
                 };
                 ctrl.mu.lockUncancelable(self.io);
                 ctrl.result = res;
@@ -813,6 +847,7 @@ pub const MultiClientHub = struct {
                     .channel = sub.channel,
                     .owned_stops = sub.owned_stops,
                     .owned_allowed_tools = sub.owned_allowed_tools,
+                    .owned_kv_key_id = sub.owned_kv_key_id,
                     .hub = self,
                 };
                 var final_prompt: []const u32 = sub.prompt_ids;

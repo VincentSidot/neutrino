@@ -87,6 +87,10 @@ pub const Capabilities = struct {
     json_schema: bool = false,
     /// True when `POST /v1/vision/score` supports batched `images: [...]` under one `VramArbiter` lease (`#144`).
     vqa_score_batch: bool = false,
+    /// True when `no_disk_cache: true` is supported to forbid L3 NVMe reads/writes (`#160`).
+    no_disk_cache: bool = true,
+    /// True when streaming `Aegis256` L3 NVMe encryption & `/v1/cache/key` are supported (`#160`).
+    kv_encryption: bool = true,
 };
 
 /// Errors returned while formatting/tokenizing chat or completion prompts.

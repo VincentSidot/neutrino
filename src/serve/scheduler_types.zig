@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
@@ -103,6 +104,8 @@ pub const Config = struct {
     kv_disk_dir: ?[]const u8 = null,
     /// Maximum L3 disk cache size in bytes when `kv_disk_dir != null` (default `24 GiB`).
     kv_disk_max_bytes: u64 = 24 * (1 << 30),
+    /// Optional daemon-scoped L3 `KeyRing` for encrypted `NKVE0001`/`NKSE0001` blocks (`#160`).
+    kv_key_ring: ?*l3_cache.KeyRing = null,
     /// Optional daemon-owned CUDA context (`null` = create and own a private context, `#148`).
     external_context: ?cuda.Context = null,
     /// Optional daemon-owned `VramArbiter` shared with auxiliary engines (`null` = own private arbiter, `#148`).

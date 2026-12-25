@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const log = std.log.scoped(.http);
+const l3_cache = @import("l3_cache");
 const vision = @import("vision");
 const common = @import("common.zig");
 const sampler = @import("sampler.zig");
@@ -43,6 +44,25 @@ fn resolveSampling(
         .min_p = min_p orelse defaults.min_p,
         .seed = seed,
     };
+}
+
+const KvKeyCheck = enum { ok, missing, strict_locked, invalid };
+
+fn checkRequestKvKey(config: Config, no_disk_cache: bool, kv_key_id: ?[]const u8, strict: bool) KvKeyCheck {
+    const raw = kv_key_id orelse return .ok;
+    if (raw.len == 0) return .ok;
+    if (!l3_cache.crypto.isValidKeyId(raw)) return .invalid;
+    if (no_disk_cache) return .ok;
+    const have_key = if (config.kv_key_ring) |ring| blk: {
+        if (ring.getById(raw)) |rk_val| {
+            var rk = rk_val;
+            rk.wipe();
+            break :blk true;
+        }
+        break :blk false;
+    } else false;
+    if (have_key) return .ok;
+    return if (strict) .strict_locked else .missing;
 }
 
 fn respondModelAcquireError(
@@ -188,6 +208,21 @@ pub fn handleChatCompletions(
     else
         .normal;
     const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
+    const no_disk_cache = payload.no_disk_cache orelse false;
+    const kv_key_strict = payload.kv_key_strict orelse false;
+    const kv_key_status = checkRequestKvKey(config, no_disk_cache, payload.kv_key_id, kv_key_strict);
+    switch (kv_key_status) {
+        .invalid => {
+            try transport.respondError(req, .bad_request, "invalid kv_key_id (expected 1..64 ASCII [a-zA-Z0-9._:-])");
+            return;
+        },
+        .strict_locked => {
+            try transport.respondError(req, .locked, "kv_key_locked: requested L3 kv_key_id is not loaded");
+            return;
+        },
+        .ok, .missing => {},
+    }
+    const kv_key_missing = (kv_key_status == .missing);
 
     const tool_ctrl = openai.resolveToolControl(ra, payload, hdr_tool_mode) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -235,6 +270,9 @@ pub fn handleChatCompletions(
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
+        .no_disk_cache = no_disk_cache,
+        .kv_key_id = payload.kv_key_id,
+        .kv_key_strict = kv_key_strict,
         .tool_mode = tool_ctrl.mode,
         .allowed_tools = tool_ctrl.allowed_tools,
         .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
@@ -260,7 +298,7 @@ pub fn handleChatCompletions(
         var bw = try req.respondStreaming(&stream_buf, .{
             .respond_options = .{
                 .status = .ok,
-                .extra_headers = &transport.sse_headers,
+                .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
             },
         });
         // Stack-backed fallback allocator keeps per-token SSE chunk formatting 0-alloc (#77).
@@ -369,7 +407,10 @@ pub fn handleChatCompletions(
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try openai.formatChatResponseForModel(gpa, &out, info.model_name, req_id, created, content_to_emit, acc.reasoning.items, calls_to_emit, stats);
-        try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        try req.respond(out.items, .{
+            .status = .ok,
+            .extra_headers = if (kv_key_missing) &transport.json_headers_kv_missing else &transport.json_headers,
+        });
         const finish_str = if (stats.finish_reason == .length)
             "length"
         else if (calls_to_emit.len > 0)
@@ -388,6 +429,7 @@ pub fn handleCompletions(
     io: std.Io,
     backend: LlmBackend,
     mstore: *metrics.MetricsStore,
+    config: Config,
     req: *std.http.Server.Request,
     req_id: u64,
     cancel_reg: ?*cancel_registry.CancelRegistry,
@@ -452,6 +494,21 @@ pub fn handleCompletions(
     else
         .normal;
     const cache_ns_hash = disk_cache.hashNamespace(payload.cache_namespace orelse payload.session_key orelse hdr_ns);
+    const no_disk_cache = payload.no_disk_cache orelse false;
+    const kv_key_strict = payload.kv_key_strict orelse false;
+    const kv_key_status = checkRequestKvKey(config, no_disk_cache, payload.kv_key_id, kv_key_strict);
+    switch (kv_key_status) {
+        .invalid => {
+            try transport.respondError(req, .bad_request, "invalid kv_key_id (expected 1..64 ASCII [a-zA-Z0-9._:-])");
+            return;
+        },
+        .strict_locked => {
+            try transport.respondError(req, .locked, "kv_key_locked: requested L3 kv_key_id is not loaded");
+            return;
+        },
+        .ok, .missing => {},
+    }
+    const kv_key_missing = (kv_key_status == .missing);
 
     var local_cancel_flag = std.atomic.Value(bool).init(false);
     var fallback_id_buf: [32]u8 = undefined;
@@ -475,6 +532,9 @@ pub fn handleCompletions(
         .stop_sequences = stop_seqs,
         .cache_policy = cache_policy,
         .cache_namespace_hash = cache_ns_hash,
+        .no_disk_cache = no_disk_cache,
+        .kv_key_id = payload.kv_key_id,
+        .kv_key_strict = kv_key_strict,
         .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
     };
     const gen_req: llm_backend.GenerateRequest = .{
@@ -494,7 +554,7 @@ pub fn handleCompletions(
         var bw = try req.respondStreaming(&stream_buf, .{
             .respond_options = .{
                 .status = .ok,
-                .extra_headers = &transport.sse_headers,
+                .extra_headers = if (kv_key_missing) &transport.sse_headers_kv_missing else &transport.sse_headers,
             },
         });
         var sse_sfa = transport.StackFallback(2048).init(gpa);
@@ -552,7 +612,10 @@ pub fn handleCompletions(
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try openai.formatCompletionResponseForModel(gpa, &out, info.model_name, req_id, created, acc.content.items, stats);
-        try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
+        try req.respond(out.items, .{
+            .status = .ok,
+            .extra_headers = if (kv_key_missing) &transport.json_headers_kv_missing else &transport.json_headers,
+        });
         logStats("cmpl", false, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());
     }
@@ -922,4 +985,20 @@ test "formatChatFinalSseChunk emits OpenAI usage with optional thinking_tokens a
     try std.testing.expect(usage2.get("thinking_tokens") == null);
     try std.testing.expect(usage2.get("first_step_entropy") == null);
     try std.testing.expect(usage2.get("mean_entropy") == null);
+}
+
+test "checkRequestKvKey enforces private no_disk_cache, missing-key header, strict 423, and key_id validation (#160)" {
+    const io = std.testing.io;
+    var ring = l3_cache.KeyRing.init(io, false);
+    defer ring.deinit();
+    const cfg: Config = .{ .kv_key_ring = &ring };
+
+    try std.testing.expectEqual(KvKeyCheck.invalid, checkRequestKvKey(cfg, false, "bad key!", false));
+    try std.testing.expectEqual(KvKeyCheck.ok, checkRequestKvKey(cfg, true, "vault:0123456789abcdef", true));
+    try std.testing.expectEqual(KvKeyCheck.missing, checkRequestKvKey(cfg, false, "vault:0123456789abcdef", false));
+    try std.testing.expectEqual(KvKeyCheck.strict_locked, checkRequestKvKey(cfg, false, "vault:0123456789abcdef", true));
+
+    const key: [l3_cache.crypto.key_bytes]u8 = @splat(0x23);
+    _ = try ring.setKey("vault:0123456789abcdef", &key);
+    try std.testing.expectEqual(KvKeyCheck.ok, checkRequestKvKey(cfg, false, "vault:0123456789abcdef", true));
 }

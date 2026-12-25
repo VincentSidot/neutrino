@@ -13,6 +13,7 @@
 const std = @import("std");
 const log = std.log.scoped(.nemochonk_serve);
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const dflash = @import("dflash");
 const engine_mod = @import("engine.zig");
 const mtp_mod = @import("mtp.zig");
@@ -101,6 +102,10 @@ pub const GenerateRequest = struct {
     cache_ephemeral: bool = false,
     /// When `true`, pins this request's archived branch against auto-LRU eviction.
     cache_pinned: bool = false,
+    /// Hard opt-out of L3 NVMe reads/writes while preserving VRAM/L2 RAM prefix reuse (`#160`).
+    no_disk_cache: bool = false,
+    /// Optional L3 `KeyRing` key ID (`#160`).
+    kv_key_id: ?[]const u8 = null,
     /// Optional lock-free live progress hook for `/v1/metrics` (`#134`).
     progress: ?ProgressHook = null,
     /// Opt-in training-free LaTER continuous latent reasoning config (`#133`).
@@ -174,6 +179,9 @@ pub const ServeAdapter = struct {
     live_namespace_hash: u64 = 0,
     live_ephemeral: bool = false,
     live_pinned: bool = false,
+    live_no_disk_cache: bool = false,
+    live_kv_key_id_len: u8 = 0,
+    live_kv_key_id_buf: [l3_cache.crypto.max_key_id_len]u8 = @splat(0),
     /// Lazily allocated `[max_batch * vocab_size]f32` staging buffer for sampling/masking.
     host_logits: ?[]f32 = null,
     /// Cumulative MTP-verify + single-step hot/cold counters (includes `stepBatch`!).
@@ -229,14 +237,42 @@ pub const ServeAdapter = struct {
         };
     }
 
+    /// Returns the active live branch's optional `kv_key_id` slice (`#160`).
+    pub fn liveKvKeyId(self: *const ServeAdapter) ?[]const u8 {
+        if (self.live_kv_key_id_len == 0) return null;
+        return self.live_kv_key_id_buf[0..self.live_kv_key_id_len];
+    }
+
+    fn setLiveKvKeyId(self: *ServeAdapter, kid: ?[]const u8) void {
+        if (kid) |k| {
+            if (k.len > 0 and k.len <= self.live_kv_key_id_buf.len) {
+                @memcpy(self.live_kv_key_id_buf[0..k.len], k);
+                self.live_kv_key_id_len = @intCast(k.len);
+                return;
+            }
+        }
+        self.live_kv_key_id_len = 0;
+    }
+
     /// Opens and attaches the L3 NVMe KV/GDP checkpoint store (`--kv-disk-dir`, `#132`).
     pub fn attachDiskCache(self: *ServeAdapter, dir_path: []const u8, max_bytes: u64) disk_cache_mod.Error!void {
+        return self.attachDiskCacheWithKeyRing(dir_path, max_bytes, null);
+    }
+
+    /// Opens and attaches the L3 NVMe KV/GDP checkpoint store bound to a daemon `KeyRing` (`#160`).
+    pub fn attachDiskCacheWithKeyRing(
+        self: *ServeAdapter,
+        dir_path: []const u8,
+        max_bytes: u64,
+        key_ring: ?*l3_cache.KeyRing,
+    ) disk_cache_mod.Error!void {
         if (self.disk_cache) |dc| dc.deinit();
         self.disk_cache = try disk_cache_mod.DiskCache.open(self.gpa, self.io, dir_path, .{
             .max_bytes = max_bytes,
             .kv_mode = self.eng.kv_mode,
             .max_ctx = self.eng.cfg.max_ctx,
             .has_mtp = self.mtp_depth > 0,
+            .key_ring = key_ring,
         });
     }
 
@@ -448,9 +484,11 @@ pub const ServeAdapter = struct {
             self.live_namespace_hash,
             self.live_pinned,
         );
-        if (self.disk_cache) |dc| if (live_len >= disk_cache_mod.default_min_persist_tokens) {
-            _ = dc.save(self.cached_tokens.items, self.cached_vision_hash, self.live_namespace_hash, self.live_pinned, live_gdp, kv_blob) catch |err| log.warn("L3 archive save failed: {t}", .{err});
-        };
+        if (!self.live_no_disk_cache) {
+            if (self.disk_cache) |dc| if (live_len >= disk_cache_mod.default_min_persist_tokens) {
+                _ = dc.saveForKey(self.cached_tokens.items, self.cached_vision_hash, self.live_namespace_hash, self.live_pinned, self.liveKvKeyId(), live_gdp, kv_blob) catch |err| log.warn("L3 archive save failed: {t}", .{err});
+            };
+        }
 
         // Also preserve `prompt_ckpt` sharing the exact same `kv_blob` (0 extra KV bytes, 0 extra DtoH!)
         // so follow-up turns that stripped reasoning_content still achieve a 100% prompt prefix hit.
@@ -478,9 +516,11 @@ pub const ServeAdapter = struct {
                 self.live_namespace_hash,
                 self.live_pinned,
             );
-            if (self.disk_cache) |dc| if (self.prompt_ckpt_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
-                _ = dc.save(self.prompt_ckpt_tokens.items, self.ckpt_vision_hash, self.live_namespace_hash, self.live_pinned, ckpt_gdp, kv_blob) catch |err| log.warn("L3 ckpt save failed: {t}", .{err});
-            };
+            if (!self.live_no_disk_cache) {
+                if (self.disk_cache) |dc| if (self.prompt_ckpt_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
+                    _ = dc.saveForKey(self.prompt_ckpt_tokens.items, self.ckpt_vision_hash, self.live_namespace_hash, self.live_pinned, self.liveKvKeyId(), ckpt_gdp, kv_blob) catch |err| log.warn("L3 ckpt save failed: {t}", .{err});
+                };
+            }
         }
     }
 
@@ -535,6 +575,18 @@ pub const ServeAdapter = struct {
         vision_embeds: ?[]const [dim]f32,
         image_token_id: u32,
     ) Error!u64 {
+        return self.createSessionWithPrivacy(prompt_ids, vision_embeds, image_token_id, false, null);
+    }
+
+    /// Creates a new explicit `/v1/sessions` snapshot with explicit L3 privacy options (`#160`).
+    pub fn createSessionWithPrivacy(
+        self: *ServeAdapter,
+        prompt_ids: []const u32,
+        vision_embeds: ?[]const [dim]f32,
+        image_token_id: u32,
+        no_disk_cache: bool,
+        kv_key_id: ?[]const u8,
+    ) Error!u64 {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
         if (prompt_ids.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
 
@@ -562,6 +614,8 @@ pub const ServeAdapter = struct {
                 false,
                 null,
                 null,
+                no_disk_cache,
+                kv_key_id,
             );
             if (prepared.cancelled) return error.CallbackFailed;
             if (use_mtp) try self.saveTargetH(0);
@@ -572,9 +626,11 @@ pub const ServeAdapter = struct {
         const gdp_blob = try GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h);
         defer gdp_blob.release(self.gpa);
 
-        if (self.disk_cache) |dc| if (prompt_ids.len >= disk_cache_mod.default_min_persist_tokens) {
-            _ = dc.save(prompt_ids, req_vis_hash, 0, true, gdp_blob, kv_blob) catch |err| log.warn("L3 createSession save failed: {t}", .{err});
-        };
+        if (!no_disk_cache) {
+            if (self.disk_cache) |dc| if (prompt_ids.len >= disk_cache_mod.default_min_persist_tokens) {
+                _ = dc.saveForKey(prompt_ids, req_vis_hash, 0, true, kv_key_id, gdp_blob, kv_blob) catch |err| log.warn("L3 createSession save failed: {t}", .{err});
+            };
+        }
         return try self.store.createExplicit(prompt_ids, req_vis_hash, gdp_blob, kv_blob);
     }
 
@@ -766,6 +822,8 @@ pub const ServeAdapter = struct {
         compute_last_logits: bool,
         cancel_flag: ?*const std.atomic.Value(bool),
         progress: ?ProgressHook,
+        no_disk_cache: bool,
+        kv_key_id: ?[]const u8,
     ) Error!PrefillPrepResult {
         const live_len = self.cached_tokens.items.len;
         const live_hit = live_len > 0 and
@@ -792,11 +850,11 @@ pub const ServeAdapter = struct {
             break :blk null;
         } else null;
         var archived_for_disk = false;
-        if (!live_hit and !ckpt_hit and store_match_id == null) {
-            if (self.disk_cache) |dc| if (dc.findBestPrefixIndex(prompt_ids, req_vis_hash, image_token_id) != null) {
+        if (!no_disk_cache and !live_hit and !ckpt_hit and store_match_id == null) {
+            if (self.disk_cache) |dc| if (dc.findBestPrefixIndexForKey(prompt_ids, req_vis_hash, image_token_id, kv_key_id) != null) {
                 try self.archiveLiveBranch();
                 archived_for_disk = true;
-                store_match_id = try dc.promoteIntoStore(&self.store, prompt_ids, req_vis_hash, image_token_id);
+                store_match_id = try dc.promoteIntoStoreForKey(&self.store, prompt_ids, req_vis_hash, image_token_id, kv_key_id);
             };
         }
 
@@ -949,6 +1007,8 @@ pub const ServeAdapter = struct {
             true,
             req.cancel_flag,
             req.progress,
+            req.no_disk_cache,
+            req.kv_key_id,
         );
         if (prep.cancelled) {
             return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = @intCast(prep.cached_len) };
@@ -956,6 +1016,8 @@ pub const ServeAdapter = struct {
         self.live_namespace_hash = req.cache_namespace_hash;
         self.live_ephemeral = req.cache_ephemeral;
         self.live_pinned = req.cache_pinned;
+        self.live_no_disk_cache = req.no_disk_cache;
+        self.setLiveKvKeyId(req.kv_key_id);
 
         const cached_len = prep.cached_len;
         const pstats = prep.pstats;
@@ -965,7 +1027,7 @@ pub const ServeAdapter = struct {
         if (!req.cache_ephemeral) {
             try self.savePromptCheckpoint(prompt_ids, use_mtp);
         }
-        persist_on_exit = !req.cache_ephemeral and self.disk_cache != null;
+        persist_on_exit = !req.cache_ephemeral and !req.no_disk_cache and self.disk_cache != null;
 
         var probe_logits3: ?[3]f32 = null;
         if (req.probe_logit_ids3) |pids| {

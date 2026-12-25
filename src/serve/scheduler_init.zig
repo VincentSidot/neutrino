@@ -207,12 +207,13 @@ pub fn init(
     errdefer if (disk_store) |dc| dc.deinit();
     if (config.kv_disk_dir) |dir_path| {
         if (config.kv_disk_max_bytes > 0 and lay.disk_seg_bytes > 0) {
-            disk_store = try disk_cache.DiskCache.open(
+            disk_store = try disk_cache.DiskCache.openWithKeyRing(
                 gpa,
                 io,
                 dir_path,
                 disk_schema_fp,
                 config.kv_disk_max_bytes,
+                config.kv_key_ring,
             );
         }
     }

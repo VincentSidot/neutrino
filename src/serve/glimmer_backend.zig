@@ -8,6 +8,7 @@
 const std = @import("std");
 const log = std.log.scoped(.glimmer_http);
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
@@ -69,6 +70,8 @@ pub const InitOptions = struct {
     kv_disk_dir: ?[]const u8 = null,
     /// Maximum disk footprint in bytes for `kv_disk_dir` (`--kv-disk-max-gib`).
     kv_disk_max_bytes: u64 = 24 * (1 << 30),
+    /// Optional daemon-scoped L3 `KeyRing` for streaming `Aegis256` encryption (`#160`).
+    kv_key_ring: ?*l3_cache.KeyRing = null,
 };
 
 /// Live serving backend wrapping `glimmer.ServeAdapter`, `glimmer.GlimmerTokenizer`, and `VramArbiter`.
@@ -125,7 +128,7 @@ pub const GlimmerBackend = struct {
         errdefer adapter.deinit();
 
         if (opts.kv_disk_dir) |kd| {
-            adapter.attachDiskCache(kd, opts.kv_disk_max_bytes) catch |err| {
+            adapter.attachDiskCacheWithKeyRing(kd, opts.kv_disk_max_bytes, opts.kv_key_ring) catch |err| {
                 log.warn("Glimmer L3 disk cache disabled ({s}): {t}", .{ kd, err });
             };
         }
@@ -328,6 +331,8 @@ pub const GlimmerBackend = struct {
             .cache_namespace_hash = req.opts.cache_namespace_hash,
             .cache_ephemeral = req.opts.cache_policy == .ephemeral,
             .cache_pinned = req.opts.cache_policy == .pin,
+            .no_disk_cache = req.opts.no_disk_cache,
+            .kv_key_id = req.opts.kv_key_id,
         };
 
         var driver: drivers.StreamDriver = .{
@@ -499,6 +504,14 @@ pub const GlimmerBackend = struct {
             .pin_cache_namespace => |p| blk: {
                 const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;
                 break :blk .{ .cache_pinned = .{ .disk_blocks_updated = disk_upd } };
+            },
+            .unlock_cache_key => |kid_hash| blk: {
+                const unlocked: u32 = if (self.adapter.disk_cache) |dc| (dc.unlockKey(kid_hash) catch 0) else 0;
+                break :blk .{ .cache_key_unlocked = unlocked };
+            },
+            .lock_cache_key => |kid_hash| blk: {
+                const dropped: u32 = if (self.adapter.disk_cache) |dc| dc.lockKey(kid_hash) else 0;
+                break :blk .{ .cache_key_locked = dropped };
             },
             else => .none,
         };

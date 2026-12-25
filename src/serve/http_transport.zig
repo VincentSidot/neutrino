@@ -25,6 +25,11 @@ pub const json_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "content-type", .value = "application/json" },
 };
 
+/// JSON response headers signaling a missing L3 `kv_key_id` (`X-Neutrino-Kv-Key-Status: missing`, `#160`).
+pub const json_headers_kv_missing = json_headers ++ [_]std.http.Header{
+    .{ .name = "x-neutrino-kv-key-status", .value = "missing" },
+};
+
 /// Same-origin JSON headers (no wildcard CORS) for state-changing control routes
 /// (`/v1/vram/budget`, `/v1/sessions*`, `/v1/cache*`, `#44`).
 pub const control_json_headers = [_]std.http.Header{
@@ -67,6 +72,11 @@ pub const sse_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
     .{ .name = "cache-control", .value = "no-cache" },
     .{ .name = "x-accel-buffering", .value = "no" },
+};
+
+/// SSE response headers signaling a missing L3 `kv_key_id` (`X-Neutrino-Kv-Key-Status: missing`, `#160`).
+pub const sse_headers_kv_missing = sse_headers ++ [_]std.http.Header{
+    .{ .name = "x-neutrino-kv-key-status", .value = "missing" },
 };
 
 /// Applies `SO_RCVTIMEO` on Linux so idle sockets cannot pin server threads indefinitely.

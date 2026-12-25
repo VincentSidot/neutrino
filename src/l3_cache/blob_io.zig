@@ -15,6 +15,7 @@ pub const Error = error{
     CorruptOrMissing,
     IoFailed,
     Incompatible,
+    KeyLocked,
 };
 
 /// Unified live telemetry snapshot for any L3 NVMe KV disk cache
@@ -32,6 +33,10 @@ pub const Stats = struct {
     bytes_read: u64 = 0,
     bytes_written: u64 = 0,
     pending_writes: u32 = 0,
+    encrypted_entries: u32 = 0,
+    locked_entries: u32 = 0,
+    keys_loaded: u32 = 0,
+    require_key: bool = false,
 };
 
 /// Hashes a user-provided namespace string into a non-zero `u64` (`0` = default).

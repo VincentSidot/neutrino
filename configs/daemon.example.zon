@@ -27,6 +27,8 @@
     // Shared L3 NVMe KV cold store (instant <1 s resume across model swaps & restarts)
     .kv_disk_dir = "~/.cache/neutrino-kv",
     .kv_disk_max_gib = 24,
+    // Forbid cleartext L3 NVMe writes unless an encryption key is loaded (`POST /v1/cache/key` or `--kv-key-fd`, `#160`)
+    .kv_require_key = false,
 
     // Shared multimodal auxiliary engines (declared ONCE, 0 MiB VRAM at rest under VramArbiter)
     // .stt_model = "~/.local/share/neutrino/models/cohere-transcribe-2-nano-q4_k.gguf",

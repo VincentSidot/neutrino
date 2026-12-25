@@ -59,6 +59,7 @@ pub const DaemonFileConfig = struct {
     // Shared L3 NVMe KV cold store
     kv_disk_dir: ?[]const u8 = null,
     kv_disk_max_gib: ?u64 = null,
+    kv_require_key: ?bool = null,
 
     // Shared multimodal auxiliary engines (declared ONCE, 0 MiB VRAM at rest under VramArbiter)
     stt_model: ?[]const u8 = null,
@@ -250,6 +251,7 @@ pub const DaemonConfig = struct {
     // Shared L3 NVMe KV cold store
     kv_disk_dir: ?[]const u8 = null,
     kv_disk_max_gib: u64 = 24,
+    kv_require_key: bool = false,
 
     // Shared multimodal auxiliary engines
     stt_model: ?[]const u8 = null,
@@ -306,6 +308,7 @@ pub const DaemonConfig = struct {
             .vram_policy = self.vram_policy,
             .kv_disk_dir = self.kv_disk_dir,
             .kv_disk_max_gib = self.kv_disk_max_gib,
+            .kv_require_key = self.kv_require_key,
             .stt_model = self.stt_model,
             .stt_ttl_s = self.stt_ttl_s,
             .tts_dir = self.tts_dir,
@@ -406,6 +409,7 @@ pub const LoadedDaemonConfig = struct {
             .vram_policy = self.daemon.vram_policy,
             .kv_disk_dir = self.daemon.kv_disk_dir,
             .kv_disk_max_gib = self.daemon.kv_disk_max_gib,
+            .kv_require_key = self.daemon.kv_require_key,
             .stt_model = self.daemon.stt_model,
             .stt_ttl_s = self.daemon.stt_ttl_s,
             .tts_dir = self.daemon.tts_dir,
@@ -654,6 +658,7 @@ fn resolveDaemonConfig(
 
     d.kv_disk_dir = try expandOpt(aa, raw.kv_disk_dir, home);
     if (raw.kv_disk_max_gib) |v| d.kv_disk_max_gib = v;
+    if (raw.kv_require_key) |v| d.kv_require_key = v;
 
     d.stt_model = try expandOpt(aa, raw.stt_model, home);
     if (raw.stt_ttl_s) |v| d.stt_ttl_s = v;
@@ -896,6 +901,8 @@ pub const DaemonCli = struct {
     host: ?[]const u8 = null,
     port: ?u16 = null,
     log_level: ?[]const u8 = null,
+    kv_key_fd: ?i32 = null,
+    kv_require_key: bool = false,
     list_models: bool = false,
 };
 
@@ -942,6 +949,12 @@ pub fn parseDaemonCli(args: []const []const u8, log_errors: bool) config.Error!?
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cli.log_level = args[i];
+        } else if (std.mem.eql(u8, arg, "--kv-key-fd")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cli.kv_key_fd = std.fmt.parseInt(i32, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--kv-require-key")) {
+            cli.kv_require_key = true;
         } else if (std.mem.eql(u8, arg, "--list-models")) {
             cli.list_models = true;
         } else {

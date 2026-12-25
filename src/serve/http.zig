@@ -510,7 +510,7 @@ pub fn dispatchRequestWithRuntime(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/completions")) {
-        try chat_http.handleCompletions(gpa, io, backend, mstore, req, req_id, cancel_reg);
+        try chat_http.handleCompletions(gpa, io, backend, mstore, config, req, req_id, cancel_reg);
         return;
     }
 
@@ -577,8 +577,8 @@ pub fn dispatchRequestWithRuntime(
     }
 
     if (std.mem.eql(u8, path, "/v1/cache") or std.mem.startsWith(u8, path, "/v1/cache/")) {
-        if (caps.cache_control) {
-            try control_http.handleCache(gpa, backend, req, method, path);
+        if (caps.cache_control or std.mem.eql(u8, path, "/v1/cache/key")) {
+            try control_http.handleCache(gpa, backend, config, req, method, path, query);
         } else {
             try transport.respondControlError(req, .bad_request, "cache lifecycle API requires multi-client Qwen4 build (-Dmax-slots > 1)");
         }

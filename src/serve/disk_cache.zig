@@ -30,8 +30,12 @@ pub const segment_tokens: u32 = segment_pages * page_cache.page_size;
 
 const block_magic: [8]u8 = "NKVB0001".*;
 const snap_magic: [8]u8 = "NKVS0001".*;
+const enc_block_magic: [8]u8 = "NKVE0001".*;
+const enc_snap_magic: [8]u8 = "NKSE0001".*;
 const header_bytes: usize = 64;
+const enc_header_bytes: usize = 128;
 const max_pending_jobs: usize = 16;
+const keyed_merkle_domain: u64 = 0x4e4b_5645_3031_5354;
 
 /// Errors returned by `DiskCache`.
 pub const Error = error{
@@ -92,6 +96,16 @@ pub fn stepHash(parent_hash: u64, schema_fp: u64, tokens: []const u32) u64 {
     return if (v == 0) 1 else v;
 }
 
+/// Computes the next cryptographically keyed cumulative Merkle hash (`HMAC-SHA256`)
+/// for an encrypted `1,024`-token segment (`#160`).
+pub fn stepHashKeyed(parent_hash: u64, schema_fp: u64, key: *const [l3_cache.crypto.key_bytes]u8, tokens: []const u32) u64 {
+    std.debug.assert(tokens.len == segment_tokens);
+    return l3_cache.crypto.deriveKeyedHash(key, schema_fp ^ keyed_merkle_domain, &.{
+        std.mem.asBytes(&parent_hash),
+        std.mem.sliceAsBytes(tokens),
+    });
+}
+
 /// Hashes a user-provided namespace string into a non-zero `u64` (`0` = default).
 pub const hashNamespace = l3_cache.hashNamespace;
 
@@ -137,6 +151,62 @@ const FileHeader = struct {
     }
 };
 
+/// Unencrypted 128-byte outer header for encrypted `NKVE0001`/`NKSE0001` files (`#160`).
+const EncFileHeader = struct {
+    magic: [8]u8,
+    schema_fp: u64,
+    seg_hash: u64,
+    parent_hash: u64,
+    depth: u32,
+    flags: u32,
+    namespace_hash: u64,
+    key_id_hash: u64,
+    payload_bytes: u64,
+    file_nonce: [l3_cache.crypto.nonce_bytes]u8,
+
+    fn encode(self: EncFileHeader) [enc_header_bytes]u8 {
+        var buf: [enc_header_bytes]u8 = @splat(0);
+        @memcpy(buf[0..8], &self.magic);
+        std.mem.writeInt(u64, buf[8..16], self.schema_fp, .little);
+        std.mem.writeInt(u64, buf[16..24], self.seg_hash, .little);
+        std.mem.writeInt(u64, buf[24..32], self.parent_hash, .little);
+        std.mem.writeInt(u32, buf[32..36], self.depth, .little);
+        std.mem.writeInt(u32, buf[36..40], self.flags, .little);
+        std.mem.writeInt(u64, buf[40..48], self.namespace_hash, .little);
+        std.mem.writeInt(u64, buf[48..56], self.key_id_hash, .little);
+        std.mem.writeInt(u64, buf[56..64], self.payload_bytes, .little);
+        @memcpy(buf[64..96], &self.file_nonce);
+        return buf;
+    }
+
+    fn decode(buf: *const [enc_header_bytes]u8) EncFileHeader {
+        return .{
+            .magic = buf[0..8].*,
+            .schema_fp = std.mem.readInt(u64, buf[8..16], .little),
+            .seg_hash = std.mem.readInt(u64, buf[16..24], .little),
+            .parent_hash = std.mem.readInt(u64, buf[24..32], .little),
+            .depth = std.mem.readInt(u32, buf[32..36], .little),
+            .flags = std.mem.readInt(u32, buf[36..40], .little),
+            .namespace_hash = std.mem.readInt(u64, buf[40..48], .little),
+            .key_id_hash = std.mem.readInt(u64, buf[48..56], .little),
+            .payload_bytes = std.mem.readInt(u64, buf[56..64], .little),
+            .file_nonce = buf[64..96].*,
+        };
+    }
+
+    fn encodeAad(self: EncFileHeader) [96]u8 {
+        var copy = self;
+        copy.flags &= ~FileHeader.flag_pinned;
+        const full = copy.encode();
+        return full[0..96].*;
+    }
+
+    fn expectedFileSize(self: EncFileHeader) ?u64 {
+        const enc_len = l3_cache.crypto.encryptedPayloadSize(self.payload_bytes) orelse return null;
+        return std.math.add(u64, enc_header_bytes, enc_len) catch null;
+    }
+};
+
 const BlockMeta = struct {
     parent_hash: u64,
     depth: u32,
@@ -148,6 +218,8 @@ const BlockMeta = struct {
     child_count: u32 = 0,
     pinned: bool = false,
     namespace_hash: u64 = 0,
+    /// `0` for plaintext (`NKVB0001`/`NKVS0001`), non-zero `hashKeyId` for encrypted (`NKVE0001`/`NKSE0001`).
+    key_id_hash: u64 = 0,
 };
 
 const WriteKind = enum {
@@ -162,6 +234,7 @@ const WriteJob = struct {
     depth: u32,
     pinned: bool,
     namespace_hash: u64,
+    key_id_hash: u64 = 0,
     payload: []u8,
 };
 
@@ -174,6 +247,7 @@ pub const DiskCache = struct {
     snaps_dir: std.Io.Dir,
     schema_fp: u64,
     max_bytes: u64,
+    key_ring: ?*l3_cache.KeyRing = null,
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -195,15 +269,25 @@ pub const DiskCache = struct {
 
     writer_thread: ?std.Thread = null,
 
-    /// Opens (or creates) an L3 disk cache directory, cleans leftover `.tmp`
-    /// files, indexes valid blocks/snapshots matching `schema_fp`, and spawns
-    /// the background async writer thread.
+    /// Opens (or creates) an L3 disk cache directory without a `KeyRing` (cleartext default).
     pub fn open(
         gpa: Allocator,
         io: std.Io,
         dir_path: []const u8,
         schema_fp: u64,
         max_bytes: u64,
+    ) Error!*DiskCache {
+        return openWithKeyRing(gpa, io, dir_path, schema_fp, max_bytes, null);
+    }
+
+    /// Opens (or creates) an L3 disk cache directory attached to an optional daemon `KeyRing` (`#160`).
+    pub fn openWithKeyRing(
+        gpa: Allocator,
+        io: std.Io,
+        dir_path: []const u8,
+        schema_fp: u64,
+        max_bytes: u64,
+        key_ring: ?*l3_cache.KeyRing,
     ) Error!*DiskCache {
         std.Io.Dir.cwd().createDirPath(io, dir_path) catch return error.IoFailed;
         var root_dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return error.IoFailed;
@@ -226,6 +310,7 @@ pub const DiskCache = struct {
             .snaps_dir = snaps_dir,
             .schema_fp = schema_fp,
             .max_bytes = max_bytes,
+            .key_ring = key_ring,
         };
         errdefer self.index.deinit(gpa);
 
@@ -234,6 +319,41 @@ pub const DiskCache = struct {
 
         self.writer_thread = std.Thread.spawn(.{}, writerLoop, .{self}) catch return error.OutOfMemory;
         return self;
+    }
+
+    /// Resolves encryption policy for a request (`#160`).
+    pub fn resolveKey(self: *const DiskCache, kv_key_id: ?[]const u8) l3_cache.crypto.KeyResolution {
+        if (self.key_ring) |ring| return ring.resolveForRequest(kv_key_id);
+        if (kv_key_id) |kid| {
+            if (kid.len > 0) return .skip_missing_key;
+        }
+        return .plaintext;
+    }
+
+    /// Counts indexed encrypted blocks matching `key_id_hash` now unlocked (`0 ms`, `#160`).
+    pub fn unlockKey(self: *DiskCache, key_id_hash: u64) u32 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var n: u32 = 0;
+        var it = self.index.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.key_id_hash == key_id_hash and e.value_ptr.has_block) n += 1;
+        }
+        return n;
+    }
+
+    /// Counts indexed encrypted blocks matching `key_id_hash` (or all encrypted when `null`) now locked (`#160`).
+    pub fn lockKey(self: *DiskCache, key_id_hash: ?u64) u32 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var n: u32 = 0;
+        var it = self.index.iterator();
+        while (it.next()) |e| {
+            const kh = e.value_ptr.key_id_hash;
+            if (kh == 0 or !e.value_ptr.has_block) continue;
+            if (key_id_hash == null or key_id_hash.? == kh) n += 1;
+        }
+        return n;
     }
 
     /// Flushes pending async writes, joins the background thread, and releases resources.
@@ -303,6 +423,21 @@ pub const DiskCache = struct {
         namespace_hash: u64,
         payload: []u8,
     ) void {
+        self.enqueueBlockForKey(seg_hash, parent_hash, depth, pinned, namespace_hash, 0, payload);
+    }
+
+    /// Enqueues an owned `payload` buffer for async atomic persistence as a KV+`idx_k`
+    /// Merkle block under `key_id_hash` (`0` = plaintext, non-zero = `Aegis256`, `#160`).
+    pub fn enqueueBlockForKey(
+        self: *DiskCache,
+        seg_hash: u64,
+        parent_hash: u64,
+        depth: u32,
+        pinned: bool,
+        namespace_hash: u64,
+        key_id_hash: u64,
+        payload: []u8,
+    ) void {
         self.enqueueJob(.{
             .kind = .block,
             .seg_hash = seg_hash,
@@ -310,6 +445,7 @@ pub const DiskCache = struct {
             .depth = depth,
             .pinned = pinned,
             .namespace_hash = namespace_hash,
+            .key_id_hash = key_id_hash,
             .payload = payload,
         });
     }
@@ -325,6 +461,21 @@ pub const DiskCache = struct {
         namespace_hash: u64,
         payload: []u8,
     ) void {
+        self.enqueueSnapshotForKey(seg_hash, parent_hash, depth, pinned, namespace_hash, 0, payload);
+    }
+
+    /// Enqueues an owned `payload` buffer for async atomic persistence as a
+    /// `RecurrentSnapshot` under `key_id_hash` (`0` = plaintext, non-zero = `Aegis256`, `#160`).
+    pub fn enqueueSnapshotForKey(
+        self: *DiskCache,
+        seg_hash: u64,
+        parent_hash: u64,
+        depth: u32,
+        pinned: bool,
+        namespace_hash: u64,
+        key_id_hash: u64,
+        payload: []u8,
+    ) void {
         self.enqueueJob(.{
             .kind = .snap,
             .seg_hash = seg_hash,
@@ -332,12 +483,17 @@ pub const DiskCache = struct {
             .depth = depth,
             .pinned = pinned,
             .namespace_hash = namespace_hash,
+            .key_id_hash = key_id_hash,
             .payload = payload,
         });
     }
 
     fn enqueueJob(self: *DiskCache, job: WriteJob) void {
-        if (self.max_bytes == 0 or job.payload.len + header_bytes > self.max_bytes) {
+        const est_bytes: u64 = if (job.key_id_hash != 0)
+            (l3_cache.crypto.encryptedPayloadSize(job.payload.len) orelse std.math.maxInt(u64)) +| enc_header_bytes
+        else
+            job.payload.len + header_bytes;
+        if (self.max_bytes == 0 or est_bytes > self.max_bytes) {
             self.gpa.free(job.payload);
             return;
         }
@@ -377,9 +533,30 @@ pub const DiskCache = struct {
     }
 
     /// Walks `seg_hashes` (`0 .. n-1`, computed via `stepHash`) and returns the
-    /// longest unbroken Merkle prefix whose every block is persisted on disk and
-    /// whose tail has a valid persisted `RecurrentSnapshot`.
+    /// longest unbroken plaintext Merkle prefix with a persisted snapshot at the tail.
     pub fn matchLongest(self: *DiskCache, seg_hashes: []const u64) DiskMatch {
+        return self.matchLongestForKey(seg_hashes, 0);
+    }
+
+    /// Walks `seg_hashes` (`0 .. n-1`) strictly isolated to `key_id_hash` (`0` = plaintext,
+    /// non-zero = encrypted vault key that must currently be unlocked in `key_ring`, `#160`).
+    pub fn matchLongestForKey(self: *DiskCache, seg_hashes: []const u64, key_id_hash: u64) DiskMatch {
+        if (key_id_hash != 0) {
+            const ring = self.key_ring orelse {
+                self.mu.lockUncancelable(self.io);
+                self.misses += 1;
+                self.mu.unlock(self.io);
+                return .{};
+            };
+            var rk = ring.getByHash(key_id_hash) orelse {
+                self.mu.lockUncancelable(self.io);
+                self.misses += 1;
+                self.mu.unlock(self.io);
+                return .{};
+            };
+            rk.wipe();
+        }
+
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
@@ -396,7 +573,7 @@ pub const DiskCache = struct {
 
         for (seg_hashes, 0..) |h, i| {
             const ptr = self.index.getPtr(h) orelse break;
-            if (!ptr.has_block or ptr.parent_hash != prev) break;
+            if (!ptr.has_block or ptr.parent_hash != prev or ptr.key_id_hash != key_id_hash) break;
             ptr.last_access = now;
             if (ptr.has_snap) {
                 best_segs = i + 1;
@@ -418,12 +595,12 @@ pub const DiskCache = struct {
         return .{};
     }
 
-    /// Reads and checksum-verifies the KV+`idx_k` payload of `seg_hash` into `dst`.
+    /// Reads and checksum/AEAD-verifies the KV+`idx_k` payload of `seg_hash` into `dst`.
     pub fn readBlock(self: *DiskCache, seg_hash: u64, dst: []u8) Error!void {
         return self.readChecked(.block, seg_hash, dst);
     }
 
-    /// Reads and checksum-verifies the `RecurrentSnapshot` payload of `seg_hash` into `dst`.
+    /// Reads and checksum/AEAD-verifies the `RecurrentSnapshot` payload of `seg_hash` into `dst`.
     pub fn readSnapshot(self: *DiskCache, seg_hash: u64, dst: []u8) Error!void {
         return self.readChecked(.snap, seg_hash, dst);
     }
@@ -433,12 +610,66 @@ pub const DiskCache = struct {
         const name = formatFilename(&name_buf, seg_hash, if (kind == .block) ".nkv" else ".nsnp");
         const dir = if (kind == .block) self.blocks_dir else self.snaps_dir;
         const expected_magic = if (kind == .block) block_magic else snap_magic;
+        const expected_enc_magic = if (kind == .block) enc_block_magic else enc_snap_magic;
 
         const file = dir.openFile(self.io, name, .{}) catch {
             self.dropEntryOnError(kind, seg_hash);
             return error.CorruptOrMissing;
         };
         defer file.close(self.io);
+
+        var magic_buf: [8]u8 = undefined;
+        const mn = file.readPositionalAll(self.io, &magic_buf, 0) catch {
+            self.dropEntryOnError(kind, seg_hash);
+            return error.CorruptOrMissing;
+        };
+        if (mn != 8) {
+            self.dropEntryOnError(kind, seg_hash);
+            return error.CorruptOrMissing;
+        }
+
+        if (std.mem.eql(u8, &magic_buf, &expected_enc_magic)) {
+            var ehdr_buf: [enc_header_bytes]u8 = undefined;
+            const en = file.readPositionalAll(self.io, &ehdr_buf, 0) catch return error.CorruptOrMissing;
+            if (en != enc_header_bytes) return error.CorruptOrMissing;
+            const ehdr = EncFileHeader.decode(&ehdr_buf);
+            if (ehdr.schema_fp != self.schema_fp or ehdr.seg_hash != seg_hash or ehdr.payload_bytes != dst.len or ehdr.key_id_hash == 0) {
+                self.dropEntryOnError(kind, seg_hash);
+                return error.CorruptOrMissing;
+            }
+            // Do NOT delete encrypted file if key is merely locked!
+            const ring = self.key_ring orelse return error.CorruptOrMissing;
+            var rk = ring.getByHash(ehdr.key_id_hash) orelse return error.CorruptOrMissing;
+            defer rk.wipe();
+
+            const outer_aad = ehdr.encodeAad();
+            const dsts = [_][]u8{dst};
+            const consumed = l3_cache.crypto.readDecryptedIntoSlices(
+                self.gpa,
+                self.io,
+                file,
+                enc_header_bytes,
+                dst.len,
+                &outer_aad,
+                &rk.key,
+                &ehdr.file_nonce,
+                &dsts,
+            ) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                dir.deleteFile(self.io, name) catch |derr| log.warn("disk_cache delete tampered enc file failed: {t}", .{derr});
+                self.dropEntryOnError(kind, seg_hash);
+                return error.CorruptOrMissing;
+            };
+
+            self.mu.lockUncancelable(self.io);
+            self.bytes_read += enc_header_bytes + consumed;
+            if (self.index.getPtr(seg_hash)) |meta| {
+                self.tick += 1;
+                meta.last_access = self.tick;
+            }
+            self.mu.unlock(self.io);
+            return;
+        }
 
         var hdr_buf: [header_bytes]u8 = undefined;
         const hdr_n = file.readPositionalAll(self.io, &hdr_buf, 0) catch {
@@ -563,6 +794,24 @@ pub const DiskCache = struct {
     pub fn stats(self: *DiskCache) Stats {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        var enc_unlocked: u32 = 0;
+        var enc_locked: u32 = 0;
+        var it = self.index.iterator();
+        while (it.next()) |e| {
+            const m = e.value_ptr.*;
+            if (!m.has_block or m.key_id_hash == 0) continue;
+            if (self.key_ring) |ring| {
+                if (ring.getByHash(m.key_id_hash)) |rk_val| {
+                    var rk = rk_val;
+                    rk.wipe();
+                    enc_unlocked += 1;
+                } else {
+                    enc_locked += 1;
+                }
+            } else {
+                enc_locked += 1;
+            }
+        }
         return .{
             .enabled = true,
             .blocks = self.block_count,
@@ -575,6 +824,10 @@ pub const DiskCache = struct {
             .bytes_read = self.bytes_read,
             .bytes_written = self.bytes_written,
             .pending_writes = @intCast(self.queue.items.len),
+            .encrypted_entries = enc_unlocked,
+            .locked_entries = enc_locked,
+            .keys_loaded = if (self.key_ring) |ring| ring.count() else 0,
+            .require_key = if (self.key_ring) |ring| ring.require_key else false,
         };
     }
 
@@ -612,6 +865,60 @@ pub const DiskCache = struct {
         const final_name = formatFilename(&final_buf, job.seg_hash, ext);
         const tmp_name = formatFilename(&tmp_buf, job.seg_hash, ".tmp");
 
+        if (job.key_id_hash != 0) {
+            // Never downgrade an encrypted job to plaintext if key was locked while queued!
+            const ring = self.key_ring orelse return;
+            var rk = ring.getByHash(job.key_id_hash) orelse return;
+            defer rk.wipe();
+
+            var file_nonce: [l3_cache.crypto.nonce_bytes]u8 = undefined;
+            self.io.random(&file_nonce);
+            const ehdr: EncFileHeader = .{
+                .magic = if (job.kind == .block) enc_block_magic else enc_snap_magic,
+                .schema_fp = self.schema_fp,
+                .seg_hash = job.seg_hash,
+                .parent_hash = job.parent_hash,
+                .depth = job.depth,
+                .flags = if (job.pinned) FileHeader.flag_pinned else 0,
+                .namespace_hash = job.namespace_hash,
+                .key_id_hash = job.key_id_hash,
+                .payload_bytes = job.payload.len,
+                .file_nonce = file_nonce,
+            };
+            const ehdr_raw = ehdr.encode();
+            const outer_aad = ehdr.encodeAad();
+            const file_bytes = l3_cache.crypto.writeEncryptedSlicesAtomic(
+                self.gpa,
+                self.io,
+                dir,
+                tmp_name,
+                final_name,
+                &ehdr_raw,
+                &.{},
+                null,
+                &outer_aad,
+                &rk.key,
+                &file_nonce,
+                &.{job.payload},
+            ) catch return;
+
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.registerFileLocked(
+                job.kind,
+                ehdr.seg_hash,
+                ehdr.parent_hash,
+                ehdr.depth,
+                ehdr.flags,
+                ehdr.namespace_hash,
+                ehdr.key_id_hash,
+                file_bytes,
+            ) catch return;
+            self.bytes_written += file_bytes;
+            self.enforceCapLocked();
+            return;
+        }
+
         const hdr: FileHeader = .{
             .magic = if (job.kind == .block) block_magic else snap_magic,
             .schema_fp = self.schema_fp,
@@ -629,7 +936,16 @@ pub const DiskCache = struct {
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        self.registerFileLocked(job.kind, hdr, file_bytes) catch return;
+        self.registerFileLocked(
+            job.kind,
+            hdr.seg_hash,
+            hdr.parent_hash,
+            hdr.depth,
+            hdr.flags,
+            hdr.namespace_hash,
+            0,
+            file_bytes,
+        ) catch return;
         self.bytes_written += file_bytes;
         self.enforceCapLocked();
     }
@@ -653,6 +969,7 @@ pub const DiskCache = struct {
 
     fn scanDir(self: *DiskCache, kind: WriteKind, dir: std.Io.Dir) Error!void {
         const expected_magic = if (kind == .block) block_magic else snap_magic;
+        const expected_enc_magic = if (kind == .block) enc_block_magic else enc_snap_magic;
         const expected_ext = if (kind == .block) ".nkv" else ".nsnp";
         var iter = dir.iterate();
         while (iter.next(self.io) catch return error.IoFailed) |entry| {
@@ -668,6 +985,41 @@ pub const DiskCache = struct {
                 file.close(self.io);
                 continue;
             };
+            var magic_buf: [8]u8 = undefined;
+            const mn = file.readPositionalAll(self.io, &magic_buf, 0) catch {
+                file.close(self.io);
+                continue;
+            };
+            if (mn != 8) {
+                file.close(self.io);
+                continue;
+            }
+
+            if (std.mem.eql(u8, &magic_buf, &expected_enc_magic)) {
+                var ehdr_buf: [enc_header_bytes]u8 = undefined;
+                const en = file.readPositionalAll(self.io, &ehdr_buf, 0) catch {
+                    file.close(self.io);
+                    continue;
+                };
+                file.close(self.io);
+                if (en != enc_header_bytes) continue;
+                const ehdr = EncFileHeader.decode(&ehdr_buf);
+                if (ehdr.schema_fp != self.schema_fp or ehdr.key_id_hash == 0) continue;
+                const exp_sz = ehdr.expectedFileSize() orelse continue;
+                if (st.size != exp_sz) continue;
+                try self.registerFileLocked(
+                    kind,
+                    ehdr.seg_hash,
+                    ehdr.parent_hash,
+                    ehdr.depth,
+                    ehdr.flags,
+                    ehdr.namespace_hash,
+                    ehdr.key_id_hash,
+                    st.size,
+                );
+                continue;
+            }
+
             var hdr_buf: [header_bytes]u8 = undefined;
             const n = file.readPositionalAll(self.io, &hdr_buf, 0) catch {
                 file.close(self.io);
@@ -679,38 +1031,59 @@ pub const DiskCache = struct {
             const hdr = FileHeader.decode(&hdr_buf);
             if (!std.mem.eql(u8, &hdr.magic, &expected_magic) or hdr.schema_fp != self.schema_fp) continue;
             if (st.size != header_bytes + hdr.payload_bytes) continue;
-            try self.registerFileLocked(kind, hdr, header_bytes + hdr.payload_bytes);
+            try self.registerFileLocked(
+                kind,
+                hdr.seg_hash,
+                hdr.parent_hash,
+                hdr.depth,
+                hdr.flags,
+                hdr.namespace_hash,
+                0,
+                header_bytes + hdr.payload_bytes,
+            );
         }
     }
 
-    fn registerFileLocked(self: *DiskCache, kind: WriteKind, hdr: FileHeader, file_bytes: u64) Allocator.Error!void {
+    fn registerFileLocked(
+        self: *DiskCache,
+        kind: WriteKind,
+        seg_hash: u64,
+        parent_hash: u64,
+        depth: u32,
+        flags: u32,
+        namespace_hash: u64,
+        key_id_hash: u64,
+        file_bytes: u64,
+    ) Allocator.Error!void {
         self.tick += 1;
-        const gop = try self.index.getOrPut(self.gpa, hdr.seg_hash);
+        const gop = try self.index.getOrPut(self.gpa, seg_hash);
         const was_new = !gop.found_existing;
         if (was_new) {
             gop.value_ptr.* = .{
-                .parent_hash = hdr.parent_hash,
-                .depth = hdr.depth,
+                .parent_hash = parent_hash,
+                .depth = depth,
                 .last_access = self.tick,
-                .pinned = (hdr.flags & FileHeader.flag_pinned) != 0,
-                .namespace_hash = hdr.namespace_hash,
+                .pinned = (flags & FileHeader.flag_pinned) != 0,
+                .namespace_hash = namespace_hash,
+                .key_id_hash = key_id_hash,
             };
-            if (hdr.parent_hash != 0) {
-                if (self.index.getPtr(hdr.parent_hash)) |parent| {
+            if (parent_hash != 0) {
+                if (self.index.getPtr(parent_hash)) |parent| {
                     parent.child_count += 1;
                 }
             }
             // Re-link any existing children that scanned before their parent.
             var it = self.index.iterator();
             while (it.next()) |e| {
-                if (e.key_ptr.* != hdr.seg_hash and e.value_ptr.parent_hash == hdr.seg_hash) {
+                if (e.key_ptr.* != seg_hash and e.value_ptr.parent_hash == seg_hash) {
                     gop.value_ptr.child_count += 1;
                 }
             }
         } else {
             gop.value_ptr.last_access = self.tick;
-            if ((hdr.flags & FileHeader.flag_pinned) != 0) gop.value_ptr.pinned = true;
-            if (hdr.namespace_hash != 0) gop.value_ptr.namespace_hash = hdr.namespace_hash;
+            if ((flags & FileHeader.flag_pinned) != 0) gop.value_ptr.pinned = true;
+            if (namespace_hash != 0) gop.value_ptr.namespace_hash = namespace_hash;
+            if (key_id_hash != 0) gop.value_ptr.key_id_hash = key_id_hash;
         }
 
         switch (kind) {
@@ -919,5 +1292,81 @@ test "DiskCache Merkle CoW persistence across restart, namespace eviction, and c
         defer dc.deinit();
         var rb: [256]u8 = undefined;
         try std.testing.expectError(error.CorruptOrMissing, dc.readBlock(ha1, &rb));
+    }
+}
+
+test "DiskCache NKVE0001/NKSE0001 keyed Merkle AEAD encryption, locked boot, and tamper guard (#160)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir_path = "zig-out/test_disk_cache_160_enc";
+    std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+
+    const sha = "bf29c0ed4c61b48f292a4892e6a788cdc146279f247cbddab51aadf2714910eb";
+    const fp = computeSchemaFingerprint(sha, 2, 8, 5120, 2112, 1024);
+    const kid = "vault:abcdef0123456789";
+    const kid_hash = l3_cache.crypto.hashKeyId(kid);
+    const key_a: [l3_cache.crypto.key_bytes]u8 = @splat(0x5A);
+    const key_wrong: [l3_cache.crypto.key_bytes]u8 = @splat(0xA5);
+
+    var tok_s0: [segment_tokens]u32 = undefined;
+    for (0..segment_tokens) |i| tok_s0[i] = @intCast(100 + i);
+    const h0 = stepHashKeyed(0, fp, &key_a, &tok_s0);
+
+    // 1. Persist encrypted block + snapshot (>64 KiB block spans 2 streaming AEAD chunks)
+    {
+        var ring = l3_cache.KeyRing.init(io, false);
+        defer ring.deinit();
+        _ = try ring.setKey(kid, &key_a);
+
+        var dc = try DiskCache.openWithKeyRing(gpa, io, dir_path, fp, 16 << 20, &ring);
+        defer dc.deinit();
+
+        const blk = try gpa.alloc(u8, 75_000);
+        for (blk, 0..) |*b, i| b.* = @truncate(i * 19 + 3);
+        dc.enqueueBlockForKey(h0, 0, 1, false, 0, kid_hash, blk);
+
+        const snp = try gpa.alloc(u8, 512);
+        @memset(snp, 0x77);
+        dc.enqueueSnapshotForKey(h0, 0, 1, false, 0, kid_hash, snp);
+        dc.flush();
+
+        const st = dc.stats();
+        try std.testing.expectEqual(@as(u32, 1), st.encrypted_entries);
+        try std.testing.expectEqual(@as(u32, 0), st.locked_entries);
+    }
+
+    // 2. Reopen locked (empty KeyRing): file is preserved as locked_entries & unreadable until unlocked!
+    {
+        var ring = l3_cache.KeyRing.init(io, true);
+        defer ring.deinit();
+
+        var dc = try DiskCache.openWithKeyRing(gpa, io, dir_path, fp, 16 << 20, &ring);
+        defer dc.deinit();
+
+        try std.testing.expectEqual(@as(u32, 0), dc.stats().encrypted_entries);
+        try std.testing.expectEqual(@as(u32, 1), dc.stats().locked_entries);
+        try std.testing.expectEqual(@as(usize, 0), dc.matchLongestForKey(&.{h0}, kid_hash).matched_segments);
+
+        // Unlock with valid key -> instant match & exact decrypt!
+        _ = try ring.setKey(kid, &key_a);
+        try std.testing.expectEqual(@as(u32, 1), dc.unlockKey(kid_hash));
+        try std.testing.expectEqual(@as(u32, 1), dc.stats().encrypted_entries);
+        try std.testing.expectEqual(@as(usize, 1), dc.matchLongestForKey(&.{h0}, kid_hash).matched_segments);
+        // Plaintext lookup cannot match encrypted block!
+        try std.testing.expectEqual(@as(usize, 0), dc.matchLongest(&.{h0}).matched_segments);
+
+        const rb = try gpa.alloc(u8, 75_000);
+        defer gpa.free(rb);
+        try dc.readBlock(h0, rb);
+        for (rb, 0..) |b, i| try std.testing.expectEqual(@as(u8, @truncate(i * 19 + 3)), b);
+
+        var rs: [512]u8 = undefined;
+        try dc.readSnapshot(h0, &rs);
+        try std.testing.expectEqual(@as(u8, 0x77), rs[0]);
+
+        // Wrong key under same key_id fails AEAD auth cleanly!
+        _ = try ring.setKey(kid, &key_wrong);
+        try std.testing.expectError(error.CorruptOrMissing, dc.readBlock(h0, rb));
     }
 }

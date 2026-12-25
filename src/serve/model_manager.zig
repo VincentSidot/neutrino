@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const log = std.log.scoped(.model_manager);
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const common = @import("common.zig");
@@ -137,6 +138,8 @@ pub const ModelManagerBackend = struct {
     ctx: ?cuda.Context = null,
     arbiter: vram_arbiter.VramArbiter,
     metrics_store: metrics.MetricsStore,
+    /// Daemon-scoped L3 NVMe `KeyRing` surviving LLM unloads and hot-swaps (`#160`).
+    kv_key_ring: l3_cache.KeyRing,
 
     /// Serializes all load/unload/swap transitions (never held during HTTP streaming).
     lifecycle_mu: std.Io.Mutex = .init,
@@ -218,20 +221,27 @@ pub const ModelManagerBackend = struct {
             .ctx = ctx,
             .arbiter = arb,
             .metrics_store = metrics.MetricsStore.init(io),
+            .kv_key_ring = l3_cache.KeyRing.init(io, loaded.daemon.kv_require_key),
         };
         return self;
     }
 
-    /// Unloads any resident LLM, destroys owned CUDA context, and frees the manager.
+    /// Unloads any resident LLM, destroys owned CUDA context, zeroizes L3 keys, and frees the manager.
     pub fn deinit(self: *ModelManagerBackend) void {
         self.unloadModel(null, true) catch |err| {
             log.warn("model_manager deinit unload failed: {t}", .{err});
         };
+        self.kv_key_ring.deinit();
         if (self.ctx) |*c| {
             c.destroy() catch |err| log.warn("daemon ctx destroy failed: {t}", .{err});
             self.ctx = null;
         }
         self.gpa.destroy(self);
+    }
+
+    /// Returns the daemon's persistent L3 NVMe `KeyRing` (`#160`).
+    pub fn kvKeyRing(self: *ModelManagerBackend) *l3_cache.KeyRing {
+        return &self.kv_key_ring;
     }
 
     /// Returns the polymorphic `LlmBackend` handle for `serveHttp`.
@@ -545,6 +555,7 @@ pub const ModelManagerBackend = struct {
             .auto_vram = d.auto_vram,
             .kv_disk_dir = d.kv_disk_dir,
             .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
+            .kv_key_ring = &self.kv_key_ring,
             .external_context = ctx,
             .external_arbiter = &self.arbiter,
             .dflash_path = nc.dflash_path,
@@ -589,6 +600,7 @@ pub const ModelManagerBackend = struct {
             .lora_mode = gl.lora_mode,
             .kv_disk_dir = d.kv_disk_dir,
             .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
+            .kv_key_ring = &self.kv_key_ring,
         });
         return .{ .glimmer = backend };
     }
@@ -626,6 +638,7 @@ pub const ModelManagerBackend = struct {
                 .vision_kernel_image = if (mmproj_opt != null) self.kernels.vision else null,
                 .kv_disk_dir = d.kv_disk_dir,
                 .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
+                .kv_key_ring = &self.kv_key_ring,
                 .external_context = ctx,
                 .external_arbiter = &self.arbiter,
                 .lora_path = q4.lora_path,
@@ -689,6 +702,7 @@ pub const ModelManagerBackend = struct {
         if (b) |active| return active.capabilities();
         return .{
             .vram_arbiter = true,
+            .cache_control = true,
             .concurrent_http = true,
             .max_slots = 1,
         };
@@ -850,8 +864,21 @@ pub const ModelManagerBackend = struct {
         const self = cast(ptr);
         self.lifecycle_mu.lockUncancelable(self.io);
         defer self.lifecycle_mu.unlock(self.io);
-        const active = self.active.asBackend() orelse return .{ .err = error.CallbackFailed };
-        return active.runControl(op) orelse .{ .err = error.CallbackFailed };
+        if (self.active.asBackend()) |active| {
+            return active.runControl(op) orelse .{ .err = error.CallbackFailed };
+        }
+        return switch (op) {
+            .get_cache_stats => .{ .cache_stats = .{
+                .radix = .{},
+                .disk = .{
+                    .keys_loaded = self.kv_key_ring.count(),
+                    .require_key = self.kv_key_ring.require_key,
+                },
+            } },
+            .unlock_cache_key => .{ .cache_key_unlocked = 0 },
+            .lock_cache_key => .{ .cache_key_locked = 0 },
+            else => .{ .err = error.CallbackFailed },
+        };
     }
 
     fn cancelActiveImpl(ptr: *anyopaque) bool {
@@ -1183,4 +1210,32 @@ test "ModelManagerBackend latches sticky CUDA poison and blocks wedged loads (#1
     try std.testing.expect(mgr.isCudaPoisoned());
     try std.testing.expectError(error.CudaContextPoisoned, mgr.loadModel("nemochonk-nano-95b-a7b"));
     try std.testing.expectError(error.CudaContextPoisoned, mgr.asLlmBackend().ensureModelLoaded("nemochonk-nano-95b-a7b"));
+}
+
+test "ModelManagerBackend KeyRing survives unloaded state and advertises kv_encryption/no_disk_cache (#160)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ld = try makeTestDaemon(gpa, true, null);
+    defer ld.deinit();
+
+    const mgr = try ModelManagerBackend.init(gpa, io, &ld, .{}, .{ .enable_cuda = false, .exit_on_cuda_poison = false });
+    defer mgr.deinit();
+
+    const backend = mgr.asLlmBackend();
+    const caps = backend.capabilities();
+    try std.testing.expect(caps.cache_control);
+    try std.testing.expect(caps.no_disk_cache);
+    try std.testing.expect(caps.kv_encryption);
+
+    const key: [l3_cache.crypto.key_bytes]u8 = @splat(0x77);
+    const set_res = try mgr.kvKeyRing().setKey("vault:1122334455667788", &key);
+    try std.testing.expectEqual(@as(u32, 1), set_res.keys_loaded);
+
+    const stats_res = backend.runControl(.get_cache_stats).?;
+    try std.testing.expectEqual(@as(u32, 1), stats_res.cache_stats.disk.keys_loaded);
+
+    const cap_json = try control_http.formatCapabilitiesJson(gpa, "none", 0, false, backend.telemetry(), .{ .kv_key_ring = mgr.kvKeyRing() });
+    defer gpa.free(cap_json);
+    try std.testing.expect(std.mem.find(u8, cap_json, "\"no_disk_cache\":true") != null);
+    try std.testing.expect(std.mem.find(u8, cap_json, "\"kv_encryption\":true") != null);
 }

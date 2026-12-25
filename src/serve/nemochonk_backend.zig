@@ -9,6 +9,7 @@
 const std = @import("std");
 const log = std.log.scoped(.nemochonk_http);
 const cuda = @import("cuda");
+const l3_cache = @import("l3_cache");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
@@ -78,6 +79,8 @@ pub const InitOptions = struct {
     kv_disk_dir: ?[]const u8 = null,
     /// Maximum disk footprint in bytes for `kv_disk_dir` (`--kv-disk-max-gib`).
     kv_disk_max_bytes: u64 = 24 * (1 << 30),
+    /// Optional daemon-scoped L3 `KeyRing` for streaming `Aegis256` encryption (`#160`).
+    kv_key_ring: ?*l3_cache.KeyRing = null,
     /// Optional daemon-owned CUDA context to share instead of creating/destroying a private one (`#148`).
     external_context: ?cuda.Context = null,
     /// Optional daemon-owned `VramArbiter` shared across hot-swapped models & auxiliaries (`#148`).
@@ -174,7 +177,7 @@ pub const NemoChonkBackend = struct {
             .lora_mode = opts.lora_mode,
         }, if (skip_native_mtp) 0 else opts.mtp_depth, opts.prefill_chunk);
         errdefer adapter.deinit();
-        if (opts.kv_disk_dir) |kd| adapter.attachDiskCache(kd, opts.kv_disk_max_bytes) catch |err| {
+        if (opts.kv_disk_dir) |kd| adapter.attachDiskCacheWithKeyRing(kd, opts.kv_disk_max_bytes, opts.kv_key_ring) catch |err| {
             log.warn("NemoChonk L3 NVMe disk cache disabled ({s}): {t}", .{ kd, err });
         };
 
@@ -517,6 +520,8 @@ pub const NemoChonkBackend = struct {
             .cache_namespace_hash = req.opts.cache_namespace_hash,
             .cache_ephemeral = req.opts.cache_policy == .ephemeral,
             .cache_pinned = req.opts.cache_policy == .pin,
+            .no_disk_cache = req.opts.no_disk_cache,
+            .kv_key_id = req.opts.kv_key_id,
             .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
             .latent = .{ .steps = req.opts.latent_steps, .top_k = req.opts.latent_top_k, .temp = req.opts.latent_temp, .min_entropy = req.opts.latent_min_entropy, .stop_prob = req.opts.latent_stop_prob },
             .probe_logit_ids3 = req.opts.probe_logit_ids3,
@@ -725,7 +730,13 @@ pub const NemoChonkBackend = struct {
                     eff_prompt = prep.expanded;
                 }
 
-                const sid = self.adapter.createSession(eff_prompt, embeds_owned, self.tok.image_token_id) catch |err| {
+                const sid = self.adapter.createSessionWithPrivacy(
+                    eff_prompt,
+                    embeds_owned,
+                    self.tok.image_token_id,
+                    cs.no_disk_cache,
+                    cs.kv_key_id,
+                ) catch |err| {
                     break :blk .{ .err = mapSessionError(err) };
                 };
                 const entry = self.adapter.store.findExplicit(sid) orelse break :blk .{ .err = error.SessionNotFound };
@@ -814,6 +825,18 @@ pub const NemoChonkBackend = struct {
                 const upd = self.adapter.store.pinNamespace(p.ns_hash, p.pinned);
                 const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;
                 break :blk .{ .cache_pinned = .{ .ram_nodes_updated = upd, .disk_blocks_updated = disk_upd } };
+            },
+            .unlock_cache_key => |kid_hash| blk: {
+                self.base.engine_mu.lockUncancelable(self.base.io);
+                defer self.base.engine_mu.unlock(self.base.io);
+                const unlocked: u32 = if (self.adapter.disk_cache) |dc| (dc.unlockKey(kid_hash) catch 0) else 0;
+                break :blk .{ .cache_key_unlocked = unlocked };
+            },
+            .lock_cache_key => |kid_hash| blk: {
+                self.base.engine_mu.lockUncancelable(self.base.io);
+                defer self.base.engine_mu.unlock(self.base.io);
+                const dropped: u32 = if (self.adapter.disk_cache) |dc| dc.lockKey(kid_hash) else 0;
+                break :blk .{ .cache_key_locked = dropped };
             },
             else => .none,
         };

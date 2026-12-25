@@ -9,7 +9,9 @@
 
 /// Shared atomic scatter-gather file I/O, hashing, and telemetry primitives.
 pub const blob_io = @import("blob_io.zig");
-/// Generic session-checkpoint L3 NVMe cold store (`NL3C0001`).
+/// Streaming `Aegis256` AEAD encryption, keyed Merkle hashing, and daemon `KeyRing` (`#160`).
+pub const crypto = @import("crypto.zig");
+/// Generic session-checkpoint L3 NVMe cold store (`NL3C0001` / `NL3E0001`).
 pub const checkpoint_store = @import("checkpoint_store.zig");
 
 /// Errors returned by L3 NVMe disk cache operations.
@@ -18,6 +20,8 @@ pub const Error = blob_io.Error;
 pub const Stats = blob_io.Stats;
 /// Generic session-checkpoint cold store.
 pub const CheckpointStore = checkpoint_store.CheckpointStore;
+/// Thread-safe daemon-scoped L3 key ring (`#160`).
+pub const KeyRing = crypto.KeyRing;
 
 /// Hashes a user-provided namespace string into a non-zero `u64` (`0` = default).
 pub const hashNamespace = blob_io.hashNamespace;
@@ -36,6 +40,7 @@ pub fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
 
 test {
     _ = blob_io;
+    _ = crypto;
     _ = checkpoint_store;
     try @import("std").testing.expectEqual(@as(usize, 3), longestCommonPrefix(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 9 }));
     try @import("std").testing.expectEqual(@as(usize, 0), longestCommonPrefix(&.{1}, &.{}));

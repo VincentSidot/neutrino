@@ -174,7 +174,14 @@ pub fn persistPrefixToDisk(
     const Self = @TypeOf(self.*);
     const lay = slot_ops.Layout(Self.spec);
     const dc = self.disk_cache_store orelse return;
-    if (req.opts.cache_policy == .ephemeral or lay.disk_seg_bytes == 0 or lay.disk_snap_bytes == 0) return;
+    if (req.opts.no_disk_cache or req.opts.cache_policy == .ephemeral or lay.disk_seg_bytes == 0 or lay.disk_snap_bytes == 0) return;
+    var key_res = dc.resolveKey(req.opts.kv_key_id);
+    defer key_res.wipe();
+    if (key_res == .skip_missing_key or key_res == .skip_require_key) return;
+    const key_id_hash: u64 = switch (key_res) {
+        .encrypted => |rk| rk.key_id_hash,
+        else => 0,
+    };
     const seg_tok = disk_cache.segment_tokens;
     const total_segs = upto_pos / seg_tok;
     if (total_segs == 0) return;
@@ -188,12 +195,15 @@ pub fn persistPrefixToDisk(
     var tail_parent_h: u64 = 0;
     for (0..total_segs) |s| {
         const seg_keys = keys[s * seg_tok .. (s + 1) * seg_tok];
-        const h = disk_cache.stepHash(parent_h, self.disk_schema_fp, seg_keys);
+        const h = switch (key_res) {
+            .encrypted => |rk| disk_cache.stepHashKeyed(parent_h, self.disk_schema_fp, &rk.key, seg_keys),
+            else => disk_cache.stepHash(parent_h, self.disk_schema_fp, seg_keys),
+        };
         if (s >= req.last_disk_seg and !dc.hasBlock(h)) {
             const p0 = s * disk_cache.segment_pages;
             const phys = req.pages.items[p0 .. p0 + disk_cache.segment_pages];
             const payload = try serializeDiskBlock(self, phys);
-            dc.enqueueBlock(h, parent_h, @intCast(s + 1), pinned, ns_hash, payload);
+            dc.enqueueBlockForKey(h, parent_h, @intCast(s + 1), pinned, ns_hash, key_id_hash, payload);
         }
         tail_parent_h = parent_h;
         tail_h = h;
@@ -207,7 +217,7 @@ pub fn persistPrefixToDisk(
             !dc.hasSnapshot(tail_h))
         {
             const snap_buf = try serializeSnapshot(self, sp);
-            dc.enqueueSnapshot(tail_h, tail_parent_h, @intCast(total_segs), pinned, ns_hash, snap_buf);
+            dc.enqueueSnapshotForKey(tail_h, tail_parent_h, @intCast(total_segs), pinned, ns_hash, key_id_hash, snap_buf);
             req.last_disk_snap_seg = total_segs;
         }
     }
@@ -223,7 +233,15 @@ pub fn tryRestoreFromDisk(
     const Self = @TypeOf(self.*);
     const lay = slot_ops.Layout(Self.spec);
     const dc = self.disk_cache_store orelse return false;
-    if (lay.disk_seg_bytes == 0 or lay.disk_snap_bytes == 0 or req.prompt_len <= disk_cache.segment_tokens) return false;
+    if (req.opts.no_disk_cache or lay.disk_seg_bytes == 0 or lay.disk_snap_bytes == 0 or req.prompt_len <= disk_cache.segment_tokens) return false;
+
+    var key_res = dc.resolveKey(req.opts.kv_key_id);
+    defer key_res.wipe();
+    if (key_res == .skip_missing_key or key_res == .skip_require_key) return false;
+    const key_id_hash: u64 = switch (key_res) {
+        .encrypted => |rk| rk.key_id_hash,
+        else => 0,
+    };
 
     const max_segs = @min((req.prompt_len - 1) / disk_cache.segment_tokens, self.disk_seg_hashes_scratch.len);
     if (max_segs * disk_cache.segment_tokens <= ram_match_tokens) return false;
@@ -233,11 +251,14 @@ pub fn tryRestoreFromDisk(
     var parent_h: u64 = 0;
     for (0..max_segs) |s| {
         const seg_keys = keys[s * disk_cache.segment_tokens .. (s + 1) * disk_cache.segment_tokens];
-        parent_h = disk_cache.stepHash(parent_h, self.disk_schema_fp, seg_keys);
+        parent_h = switch (key_res) {
+            .encrypted => |rk| disk_cache.stepHashKeyed(parent_h, self.disk_schema_fp, &rk.key, seg_keys),
+            else => disk_cache.stepHash(parent_h, self.disk_schema_fp, seg_keys),
+        };
         self.disk_seg_hashes_scratch[s] = parent_h;
     }
 
-    const dm = dc.matchLongest(self.disk_seg_hashes_scratch[0..max_segs]);
+    const dm = dc.matchLongestForKey(self.disk_seg_hashes_scratch[0..max_segs], key_id_hash);
     if (dm.matched_segments == 0 or dm.matched_tokens <= ram_match_tokens) return false;
 
     const snap_buf = try self.gpa.alloc(u8, lay.disk_snap_bytes);

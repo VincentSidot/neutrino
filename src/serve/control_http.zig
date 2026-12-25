@@ -3,6 +3,7 @@
 //! `/v1/sessions*`, and `/v1/cache*`.
 
 const std = @import("std");
+const l3_cache = @import("l3_cache");
 const weights = @import("weights");
 const vision = @import("vision");
 const scheduler = @import("scheduler.zig");
@@ -329,7 +330,8 @@ fn formatCapabilitiesJsonWithCaps(
     try out.print(
         gpa,
         ",\"max_ctx\":{d},\"max_slots\":{d},\"vision\":{},\"elastic_vram\":{},\"vram_ceiling_mib\":{d}," ++
-            "\"cancel_by_request_id\":{},\"judge\":{},\"latent_steps\":{},\"json_schema\":{}",
+            "\"cancel_by_request_id\":{},\"judge\":{},\"latent_steps\":{},\"json_schema\":{}," ++
+            "\"no_disk_cache\":{},\"kv_encryption\":{}",
         .{
             max_ctx,
             @max(@as(u32, 1), caps.max_slots),
@@ -340,6 +342,8 @@ fn formatCapabilitiesJsonWithCaps(
             caps.judge,
             caps.latent_steps,
             caps.json_schema,
+            caps.no_disk_cache,
+            caps.kv_encryption,
         },
     );
     if (t.vram_breakdown) |vb| {
@@ -899,9 +903,33 @@ pub fn handleSessions(
             return;
         }
 
+        const no_disk_cache = p.no_disk_cache orelse false;
+        if (p.kv_key_id) |kid| {
+            if (kid.len > 0 and !l3_cache.crypto.isValidKeyId(kid)) {
+                try transport.respondControlError(req, .bad_request, "invalid kv_key_id");
+                return;
+            }
+            if (!no_disk_cache and (p.kv_key_strict orelse false) and kid.len > 0) {
+                const have_key = if (config.kv_key_ring) |ring| blk_k: {
+                    if (ring.getById(kid)) |rk_val| {
+                        var rk = rk_val;
+                        rk.wipe();
+                        break :blk_k true;
+                    }
+                    break :blk_k false;
+                } else false;
+                if (!have_key) {
+                    try transport.respondControlError(req, .locked, "kv_key_locked: requested L3 kv_key_id is not loaded");
+                    return;
+                }
+            }
+        }
+
         switch (backend.runControl(.{ .create_session = .{
             .tokens = prompt_ids,
             .raw_images = raw_images.items,
+            .no_disk_cache = no_disk_cache,
+            .kv_key_id = p.kv_key_id,
         } }) orelse .none) {
             .created => |info| {
                 var buf: [384]u8 = undefined;
@@ -1004,22 +1032,134 @@ pub fn handleSessions(
     try transport.respondError(req, .not_found, "unknown sessions endpoint");
 }
 
-/// Handles `/v1/cache` (stats, namespace eviction, namespace pinning).
+/// Extracts `?key_id=<value>` from an HTTP query string (`#160`).
+fn extractQueryKeyId(query: []const u8) ?[]const u8 {
+    if (query.len == 0) return null;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        if (std.mem.startsWith(u8, pair, "key_id=")) {
+            const val = pair["key_id=".len..];
+            if (val.len > 0) return val;
+        }
+    }
+    return null;
+}
+
+/// Handles `/v1/cache` (stats, namespace eviction, namespace pinning, L3 encryption keys `#160`).
 pub fn handleCache(
     gpa: Allocator,
     backend: LlmBackend,
+    config: Config,
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
+    query: []const u8,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (std.mem.eql(u8, path, "/v1/cache/key")) {
+        const ring = config.kv_key_ring orelse {
+            try transport.respondControlError(req, .service_unavailable, "L3 key ring not configured");
+            return;
+        };
+        if (method == .GET) {
+            var id_slices: [l3_cache.crypto.max_keys][]const u8 = undefined;
+            var str_buf: [l3_cache.crypto.max_keys * l3_cache.crypto.max_key_id_len]u8 = undefined;
+            const st = ring.status(&id_slices, &str_buf);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            try out.print(gpa, "{{\"kv_encryption\":true,\"require_key\":{},\"keys_loaded\":{d},\"key_ids\":[", .{
+                st.require_key,
+                st.keys_loaded,
+            });
+            for (st.key_ids, 0..) |kid, i| {
+                if (i > 0) try out.append(gpa, ',');
+                try openai.appendJsonString(gpa, &out, kid);
+            }
+            try out.appendSlice(gpa, "]}\n");
+            try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            return;
+        }
+        if (method == .POST) {
+            const body = (try transport.readBodyOr413(gpa, req, true)) orelse return;
+            defer {
+                std.crypto.secureZero(u8, body);
+                gpa.free(body);
+            }
+            const parsed = std.json.parseFromSlice(openai.CacheKeyRequest, gpa, body, .{ .ignore_unknown_fields = true }) catch {
+                try transport.respondControlError(req, .bad_request, "invalid JSON payload");
+                return;
+            };
+            defer parsed.deinit();
+
+            const kid = parsed.value.key_id orelse l3_cache.crypto.default_key_id;
+            if (!l3_cache.crypto.isValidKeyId(kid)) {
+                try transport.respondControlError(req, .bad_request, "invalid key_id (expected 1..64 ASCII [a-zA-Z0-9._:-])");
+                return;
+            }
+            var raw_key = l3_cache.crypto.decodeKeyBase64(parsed.value.key_b64) catch {
+                try transport.respondControlError(req, .bad_request, "invalid key_b64 (expected base64-encoded 32-byte key)");
+                return;
+            };
+            defer std.crypto.secureZero(u8, &raw_key);
+
+            const set_res = ring.setKey(kid, &raw_key) catch |err| switch (err) {
+                error.KeyRingFull => {
+                    try transport.respondControlError(req, .conflict, "key ring capacity reached");
+                    return;
+                },
+                else => {
+                    try transport.respondControlError(req, .bad_request, "failed to register key");
+                    return;
+                },
+            };
+            const indexed: u32 = switch (backend.runControl(.{ .unlock_cache_key = set_res.key_id_hash }) orelse .none) {
+                .cache_key_unlocked => |n| n,
+                else => 0,
+            };
+
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            try out.appendSlice(gpa, "{\"status\":\"unlocked\",\"key_id\":");
+            try openai.appendJsonString(gpa, &out, kid);
+            try out.print(gpa, ",\"keys_loaded\":{d},\"indexed_entries\":{d}}}\n", .{ set_res.keys_loaded, indexed });
+            try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            return;
+        }
+        if (method == .DELETE) {
+            const opt_kid = extractQueryKeyId(query);
+            if (opt_kid) |kid| {
+                if (!l3_cache.crypto.isValidKeyId(kid)) {
+                    try transport.respondControlError(req, .bad_request, "invalid key_id query parameter");
+                    return;
+                }
+            }
+            const rem = ring.removeKey(opt_kid);
+            const dropped: u32 = switch (backend.runControl(.{ .lock_cache_key = rem.key_id_hash }) orelse .none) {
+                .cache_key_locked => |n| n,
+                else => 0,
+            };
+            var buf: [192]u8 = undefined;
+            const resp = std.mem.print(
+                &buf,
+                "{{\"status\":\"locked\",\"keys_loaded\":{d},\"entries_dropped\":{d}}}\n",
+                .{ rem.keys_loaded, dropped },
+            ) catch "{}\n";
+            try req.respond(resp, .{ .status = .ok, .extra_headers = &transport.control_json_headers });
+            return;
+        }
+        try transport.respondControlError(req, .method_not_allowed, "expected GET, POST, or DELETE /v1/cache/key");
+        return;
+    }
+
     if (method == .GET and (std.mem.eql(u8, path, "/v1/cache/stats") or std.mem.eql(u8, path, "/v1/cache"))) {
         switch (backend.runControl(.get_cache_stats) orelse .none) {
             .cache_stats => |cs| {
-                var buf: [1024]u8 = undefined;
+                const keys_loaded: u32 = if (config.kv_key_ring) |ring| ring.count() else cs.disk.keys_loaded;
+                const require_key: bool = if (config.kv_key_ring) |ring| ring.require_key else cs.disk.require_key;
+                var buf: [1280]u8 = undefined;
                 const resp_body = std.mem.print(
                     &buf,
                     "{{\"radix\":{{\"cached_pages\":{d},\"pinned_pages\":{d},\"checkpoints\":{d},\"checkpoint_bytes\":{d},\"max_checkpoint_bytes\":{d}}}," ++
-                        "\"disk\":{{\"enabled\":{},\"blocks\":{d},\"snaps\":{d},\"used_bytes\":{d},\"max_bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d},\"bytes_read\":{d},\"bytes_written\":{d},\"pending_writes\":{d}}}}}\n",
+                        "\"disk\":{{\"enabled\":{},\"blocks\":{d},\"snaps\":{d},\"used_bytes\":{d},\"max_bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d},\"bytes_read\":{d},\"bytes_written\":{d},\"pending_writes\":{d},\"encrypted_entries\":{d},\"locked_entries\":{d},\"keys_loaded\":{d},\"require_key\":{}}}}}\n",
                     .{
                         cs.radix.cached_pages,
                         cs.radix.pinned_pages,
@@ -1037,6 +1177,10 @@ pub fn handleCache(
                         cs.disk.bytes_read,
                         cs.disk.bytes_written,
                         cs.disk.pending_writes,
+                        cs.disk.encrypted_entries,
+                        cs.disk.locked_entries,
+                        keys_loaded,
+                        require_key,
                     },
                 ) catch "{}\n";
                 try req.respond(resp_body, .{ .status = .ok, .extra_headers = &transport.control_json_headers });

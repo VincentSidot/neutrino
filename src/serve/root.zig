@@ -27,6 +27,8 @@ pub const page_cache = @import("page_cache.zig");
 pub const gatesight = @import("gatesight.zig");
 /// L3 Disk Cold Store: content-addressed Merkle CoW KV + snapshot cache (`#68`).
 pub const disk_cache = @import("disk_cache.zig");
+/// Shared L3 NVMe KV cold store & streaming AEAD encryption (`#160`, `#161`).
+pub const l3_cache = @import("l3_cache");
 /// Elastic MoE expert VRAM slabs, zero-copy pinned mirror, and adaptive auto cache (`#22`).
 pub const elastic_moe = @import("elastic_moe.zig");
 /// Hybrid GPU hot-cache + CPU AVX2 cold-expert MoE execution pool (`#117`).

@@ -84,6 +84,12 @@ pub const ChatRequest = struct {
     session_key: ?[]const u8 = null,
     /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
     cache_policy: ?[]const u8 = null,
+    /// Hard opt-out of L3 NVMe reads/writes while preserving VRAM/L2 RAM speed (`--private`, `#160`).
+    no_disk_cache: ?bool = null,
+    /// Optional L3 `KeyRing` key ID (`#160`; e.g. `"vault:..."`). Never falls back to cleartext.
+    kv_key_id: ?[]const u8 = null,
+    /// When `true` and `kv_key_id` is locked/missing, return `423 Locked` (`#160`).
+    kv_key_strict: ?bool = null,
     /// Optional dynamic subset of allowed tool names enforced at sampling time (`#70`).
     allowed_tools: ?[]const []const u8 = null,
     /// Optional dynamic tool-calling mode (`"auto"`, `"none"`, `"required"`, `#70`).
@@ -114,6 +120,12 @@ pub const CompletionRequest = struct {
     session_key: ?[]const u8 = null,
     /// Optional prefix cache policy (`"normal"`, `"ephemeral"`, `"pin"`, `#69`).
     cache_policy: ?[]const u8 = null,
+    /// Hard opt-out of L3 NVMe reads/writes while preserving VRAM/L2 RAM speed (`--private`, `#160`).
+    no_disk_cache: ?bool = null,
+    /// Optional L3 `KeyRing` key ID (`#160`; e.g. `"vault:..."`). Never falls back to cleartext.
+    kv_key_id: ?[]const u8 = null,
+    /// When `true` and `kv_key_id` is locked/missing, return `423 Locked` (`#160`).
+    kv_key_strict: ?bool = null,
     /// Optional dynamic subset of allowed tool names enforced at sampling time (`#70`).
     allowed_tools: ?[]const []const u8 = null,
     /// Optional dynamic tool-calling mode (`"auto"`, `"none"`, `"required"`, `#70`).
@@ -130,6 +142,14 @@ pub const CachePinRequest = struct {
     pinned: ?bool = null,
 };
 
+/// Parsed `POST /v1/cache/key` request payload (`#160`).
+pub const CacheKeyRequest = struct {
+    /// Standard base64-encoded 32-byte L3 encryption key. Never logged!
+    key_b64: []const u8,
+    /// Optional opaque ASCII key identifier (`1..64` chars, defaults to `"default"`).
+    key_id: ?[]const u8 = null,
+};
+
 /// Parsed `POST /v1/sessions` payload (creates a persistent branchable session).
 pub const CreateSessionRequest = struct {
     prompt: ?[]const u8 = null,
@@ -139,6 +159,9 @@ pub const CreateSessionRequest = struct {
     enable_thinking: ?bool = null,
     chat_template_kwargs: ?ChatTemplateKwargsJson = null,
     thinking_budget_tokens: ?i64 = null,
+    no_disk_cache: ?bool = null,
+    kv_key_id: ?[]const u8 = null,
+    kv_key_strict: ?bool = null,
 };
 
 /// Parsed `POST /v1/sessions/merge` payload (Longest-Branch CoW + Exact Delta Replay).
@@ -1264,4 +1287,22 @@ test "formatChatResponse and SSE final chunk emit stop_reason, thinking_budget_h
     try std.testing.expect(std.mem.find(u8, out.items, "\"finish_reason\":\"length\",\"stop_reason\":\"repetition_loop\"") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\"thinking_budget_hit\":true") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\"period_tokens\":32") != null);
+}
+
+test "ChatRequest and CacheKeyRequest parse no_disk_cache, kv_key_id, kv_key_strict (#160)" {
+    const body =
+        \\{"messages":[{"role":"user","content":"secret"}],"no_disk_cache":true,"kv_key_id":"vault:0123456789abcdef","kv_key_strict":true}
+    ;
+    const parsed = try std.json.parseFromSlice(ChatRequest, std.testing.allocator, body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?bool, true), parsed.value.no_disk_cache);
+    try std.testing.expectEqualStrings("vault:0123456789abcdef", parsed.value.kv_key_id.?);
+    try std.testing.expectEqual(@as(?bool, true), parsed.value.kv_key_strict);
+
+    const kbody =
+        \\{"key_b64":"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=","key_id":"vault:0123456789abcdef"}
+    ;
+    const kparsed = try std.json.parseFromSlice(CacheKeyRequest, std.testing.allocator, kbody, .{ .ignore_unknown_fields = true });
+    defer kparsed.deinit();
+    try std.testing.expectEqualStrings("vault:0123456789abcdef", kparsed.value.key_id.?);
 }

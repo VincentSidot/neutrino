@@ -77,6 +77,7 @@ pub const FileConfig = struct {
     // KV Disk
     kv_disk_dir: ?[]const u8 = null,
     kv_disk_max_gib: ?u64 = null,
+    kv_require_key: ?bool = null,
 
     // Audio
     stt_model: ?[]const u8 = null,
@@ -152,6 +153,8 @@ pub const ServeConfig = struct {
     // KV Disk
     kv_disk_dir: ?[]const u8 = null,
     kv_disk_max_gib: u64 = 24,
+    kv_key_fd: ?i32 = null,
+    kv_require_key: bool = false,
 
     // Audio
     stt_model: ?[]const u8 = null,
@@ -344,6 +347,7 @@ pub fn applyFileConfig(
 
     if (file_cfg.kv_disk_dir) |v| cfg.kv_disk_dir = try expandTilde(arena, v, home_dir);
     if (file_cfg.kv_disk_max_gib) |v| cfg.kv_disk_max_gib = v;
+    if (file_cfg.kv_require_key) |v| cfg.kv_require_key = v;
 
     if (file_cfg.stt_model) |v| cfg.stt_model = try expandTilde(arena, v, home_dir);
     if (file_cfg.stt_ttl_s) |v| cfg.stt_ttl_s = v;
@@ -571,6 +575,12 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.kv_disk_max_gib = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--kv-key-fd")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.kv_key_fd = std.fmt.parseInt(i32, args[i], 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--kv-require-key")) {
+            cfg.kv_require_key = true;
         } else if (std.mem.eql(u8, arg, "--stt-model")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;

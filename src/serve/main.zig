@@ -26,7 +26,15 @@ const image_gen_kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image"
 const jev_kernel_image: [:0]const u8 = @embedFile("jev_kernel_image");
 const rag_kernel_image: [:0]const u8 = @embedFile("rag_kernel_image");
 
-const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.nemochonk_backend.Error || serve.model_manager.Error || serve.llm_backend.ModelOpError || serve.http.Error || serve.vram_dma_worker.Error || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error || rag.engine.Error || guard.deberta_cpu.Error;
+const Error = serve.log.Error || serve.config.Error || serve.session.Error || serve.scheduler.Error || serve.nemochonk_backend.Error || serve.model_manager.Error || serve.llm_backend.ModelOpError || serve.http.Error || serve.vram_dma_worker.Error || serve.l3_cache.crypto.KeyError || audio.stt.cohere2.Error || audio.tts.voxtream3.Error || audio.jev.engine.Error || image_gen.pipeline.Error || rag.engine.Error || guard.deberta_cpu.Error;
+
+fn loadStartupKvKey(ring: *serve.l3_cache.KeyRing, fd_opt: ?i32) serve.l3_cache.crypto.KeyError!void {
+    const fd = fd_opt orelse return;
+    var key = try serve.l3_cache.crypto.readKeyFromFd(fd);
+    defer std.crypto.secureZero(u8, &key);
+    _ = try ring.setKey(serve.l3_cache.crypto.default_key_id, &key);
+    log.info("loaded startup L3 KV encryption key from fd={d} (key_id={s})", .{ fd, serve.l3_cache.crypto.default_key_id });
+}
 
 /// Shared container owning optional auxiliary multimodal engines (STT/TTS/Jev/ImageGen)
 /// registered with a `VramArbiter` (used by both Qwen4 multi-client and NemoChonk modes).
@@ -294,6 +302,7 @@ pub fn main(init: std.process.Init) Error!void {
         if (dcli.host) |h| ld.daemon.host = h;
         if (dcli.port) |p| ld.daemon.port = p;
         if (dcli.log_level) |ll| ld.daemon.log_level = ll;
+        if (dcli.kv_require_key) ld.daemon.kv_require_key = true;
         loaded_daemon = ld;
         if (dcli.list_models) {
             serve.daemon_config.printModelCatalog(io, &loaded_daemon.?);
@@ -324,6 +333,7 @@ pub fn main(init: std.process.Init) Error!void {
             .enable_cuda = true,
         });
         defer mgr.deinit();
+        try loadStartupKvKey(mgr.kvKeyRing(), dcli.kv_key_fd);
 
         var aux: AuxEngines = .{};
         defer aux.deinit(gpa);
@@ -356,6 +366,7 @@ pub fn main(init: std.process.Init) Error!void {
             .image_ctx = aux.imageCtx(),
             .rag_ctx = aux.ragCtx(),
             .guard_ctx = aux.guardCtx(),
+            .kv_key_ring = mgr.kvKeyRing(),
         };
         mgr.setHttpConfig(http_cfg);
 
@@ -412,6 +423,10 @@ pub fn main(init: std.process.Init) Error!void {
             .sealkv_q4_1
         else
             null;
+        var kv_key_ring = serve.l3_cache.KeyRing.init(io, cfg.kv_require_key);
+        defer kv_key_ring.deinit();
+        try loadStartupKvKey(&kv_key_ring, cfg.kv_key_fd);
+
         const nc = try serve.nemochonk_backend.NemoChonkBackend.init(gpa, io, .{
             .model_dir = nc_dir,
             .model_name = cfg.model_name,
@@ -427,6 +442,7 @@ pub fn main(init: std.process.Init) Error!void {
             .auto_vram = cfg.auto_vram,
             .kv_disk_dir = cfg.kv_disk_dir,
             .kv_disk_max_bytes = cfg.kv_disk_max_gib * (1 << 30),
+            .kv_key_ring = &kv_key_ring,
             .lora_path = cfg.lora_path,
             .lora_scale = cfg.lora_scale,
             .lora_mode = cfg.lora_mode,
@@ -456,6 +472,7 @@ pub fn main(init: std.process.Init) Error!void {
             .image_ctx = aux.imageCtx(),
             .rag_ctx = aux.ragCtx(),
             .guard_ctx = aux.guardCtx(),
+            .kv_key_ring = &kv_key_ring,
         });
         return;
     }
@@ -484,6 +501,10 @@ pub fn main(init: std.process.Init) Error!void {
     });
 
     if (comptime serve.scheduler.is_multi_client) {
+        var kv_key_ring = serve.l3_cache.KeyRing.init(io, cfg.kv_require_key);
+        defer kv_key_ring.deinit();
+        try loadStartupKvKey(&kv_key_ring, cfg.kv_key_fd);
+
         var sched = try serve.scheduler.ContinuousScheduler.init(gpa, io, .{
             .model_path = cfg.model,
             .ple_path = cfg.ple_path,
@@ -500,6 +521,7 @@ pub fn main(init: std.process.Init) Error!void {
             .vision_kernel_image = if (cfg.mmproj != null) vision_kernel_image else null,
             .kv_disk_dir = cfg.kv_disk_dir,
             .kv_disk_max_bytes = cfg.kv_disk_max_gib * (1 << 30),
+            .kv_key_ring = &kv_key_ring,
             .lora_path = cfg.lora_path,
             .lora_scale = cfg.lora_scale,
             .lora_mode = cfg.lora_mode,
@@ -530,6 +552,7 @@ pub fn main(init: std.process.Init) Error!void {
             .image_ctx = aux.imageCtx(),
             .rag_ctx = aux.ragCtx(),
             .guard_ctx = aux.guardCtx(),
+            .kv_key_ring = &kv_key_ring,
         };
         var hub = serve.hub.MultiClientHub.init(gpa, io, &sched, http_cfg);
         defer hub.deinit();

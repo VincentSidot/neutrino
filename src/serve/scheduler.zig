@@ -648,6 +648,16 @@ pub fn Scheduler(comptime Spec: type) type {
             };
         }
 
+        /// Returns indexed encrypted L3 block count now unlocked for `key_id_hash` (`#160`).
+        pub fn unlockCacheKey(self: *Self, key_id_hash: u64) u32 {
+            return if (self.disk_cache_store) |dc| dc.unlockKey(key_id_hash) else 0;
+        }
+
+        /// Returns indexed encrypted L3 block count locked for `key_id_hash` (`#160`).
+        pub fn lockCacheKey(self: *Self, key_id_hash: ?u64) u32 {
+            return if (self.disk_cache_store) |dc| dc.lockKey(key_id_hash) else 0;
+        }
+
         /// Runs `step()` in a loop until all submitted requests finish or are cancelled.
         pub fn runUntilIdle(self: *Self) Error!void {
             while (self.hasPending()) {
@@ -848,7 +858,7 @@ pub fn Scheduler(comptime Spec: type) type {
 
                 const ram_match = self.radix.matchPrefix(req.cacheKeySlice(req.prompt_len), self.match_pages_scratch);
                 var restored_from_disk = false;
-                if (self.disk_cache_store != null) {
+                if (self.disk_cache_store != null and !req.opts.no_disk_cache) {
                     const max_disk_tok = ((req.prompt_len - 1) / disk_cache.segment_tokens) * disk_cache.segment_tokens;
                     if (max_disk_tok > ram_match.matched_tokens) {
                         restored_from_disk = try disk_io.tryRestoreFromDisk(self, req, slot, ram_match.matched_tokens);
@@ -966,7 +976,7 @@ pub fn Scheduler(comptime Spec: type) type {
                 const last_im = req.images[req.images.len - 1];
                 break :blk ((last_im.token_offset + last_im.nTokens()) / page_size) * page_size;
             } else 0;
-            const persist_disk = (self.disk_cache_store != null) and (req.opts.cache_policy != .ephemeral);
+            const persist_disk = (self.disk_cache_store != null) and !req.opts.no_disk_cache and (req.opts.cache_policy != .ephemeral);
             if (img_page_tok > req.pos and req.pos + chunk > img_page_tok) {
                 chunk = img_page_tok - req.pos;
             } else if (persist_disk and deepest_seg_tok > req.pos and req.pos + chunk > deepest_seg_tok) {
@@ -1425,7 +1435,7 @@ pub fn Scheduler(comptime Spec: type) type {
                         req.pos >= page_size and
                         (req.pos % page_size) == 0 and
                         req.pos > req.last_checkpoint_pos;
-                    const persist_disk = self.disk_cache_store != null;
+                    const persist_disk = self.disk_cache_store != null and !req.opts.no_disk_cache;
                     const cur_segs = req.pos / disk_cache.segment_tokens;
                     const at_seg_boundary = req.pos >= disk_cache.segment_tokens and (req.pos % disk_cache.segment_tokens) == 0;
                     const want_l3_snap = persist_disk and at_seg_boundary and cur_segs > req.last_disk_snap_seg;

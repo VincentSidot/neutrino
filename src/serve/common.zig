@@ -75,6 +75,12 @@ pub const GenerateOptions = struct {
     cache_policy: page_cache.CachePolicy = .normal,
     /// Optional owner namespace hash (`0` = default) for `/v1/cache/*` lifecycle control (`#69`).
     cache_namespace_hash: u64 = 0,
+    /// Hard opt-out of L3 NVMe reads/writes while keeping VRAM/L2 RAM prefix speed (`--private`, `#160`).
+    no_disk_cache: bool = false,
+    /// Optional L3 `KeyRing` key ID (`#160`; e.g. `"vault:..."`). Never falls back to cleartext when locked.
+    kv_key_id: ?[]const u8 = null,
+    /// When `true` and `kv_key_id` is locked/missing, reject request with `423 Locked` (`#160`).
+    kv_key_strict: bool = false,
     /// Dynamic tool-calling mode enforced in the sampler without altering the prompt (`#70`).
     tool_mode: tool_mask.ToolMode = .auto,
     /// Optional subset of tool names permitted inside `<tool_call><function=<name>>` (`#70`).

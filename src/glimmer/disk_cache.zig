@@ -35,6 +35,8 @@ pub const OpenOptions = struct {
     max_ctx: u32 = 32_768,
     /// SWA-2048 ring capacity (`swa_ring_cap` must match on reload).
     swa_ring_cap: u32 = 2048,
+    /// Optional daemon-scoped L3 `KeyRing` for streaming `Aegis256` encryption (`#160`).
+    key_ring: ?*l3_cache.KeyRing = null,
 };
 
 /// Hydrated Muse-Glimmer KV snapshot loaded from NVMe.
@@ -104,6 +106,7 @@ pub const DiskCache = struct {
             .schema_fp = computeSchemaFp(opts.kv_mode, opts.swa_ring_cap),
             .max_bytes = opts.max_bytes,
             .max_ctx = opts.max_ctx,
+            .key_ring = opts.key_ring,
         });
         errdefer store.deinit();
 
@@ -136,12 +139,39 @@ pub const DiskCache = struct {
         return self.store.contains(tokens, 0);
     }
 
+    /// Returns `true` if `tokens` is persisted under `kv_key_id` (`#160`).
+    pub fn containsForKey(self: *const DiskCache, tokens: []const u32, kv_key_id: ?[]const u8) bool {
+        return self.store.containsForKey(tokens, 0, kv_key_id);
+    }
+
+    /// Indexes previously locked encrypted checkpoints matching `key_id_hash` (`#160`).
+    pub fn unlockKey(self: *DiskCache, key_id_hash: u64) Error!u32 {
+        return self.store.unlockKey(key_id_hash);
+    }
+
+    /// Moves unlocked encrypted checkpoints back to locked state on key lock (`#160`).
+    pub fn lockKey(self: *DiskCache, key_id_hash: ?u64) u32 {
+        return self.store.lockKey(key_id_hash);
+    }
+
     /// Atomically persists a `KvSnapshot` to `<dir>/glimmer/<hash>.glkv`.
     pub fn save(
         self: *DiskCache,
         tokens: []const u32,
         namespace_hash: u64,
         pinned: bool,
+        snap: *const kv_pool.KvSnapshot,
+    ) Error!bool {
+        return self.saveForKey(tokens, namespace_hash, pinned, null, snap);
+    }
+
+    /// Atomically persists a `KvSnapshot` under `kv_key_id` (`#160`).
+    pub fn saveForKey(
+        self: *DiskCache,
+        tokens: []const u32,
+        namespace_hash: u64,
+        pinned: bool,
+        kv_key_id: ?[]const u8,
         snap: *const kv_pool.KvSnapshot,
     ) Error!bool {
         if (tokens.len == 0 or snap.seq_len != tokens.len) return error.Incompatible;
@@ -154,6 +184,7 @@ pub const DiskCache = struct {
             .namespace_hash = namespace_hash,
             .pinned = pinned,
             .model_meta = encodeMeta(snap.swa_bytes.len, snap.full_bytes.len, snap.sink_bytes.len, snap.full_per_layer_bytes),
+            .kv_key_id = kv_key_id,
         }, &slices);
     }
 
@@ -163,8 +194,18 @@ pub const DiskCache = struct {
         gpa: Allocator,
         prompt_ids: []const u32,
     ) Error!?LoadedSnapshot {
+        return self.findBestPrefixAndLoadForKey(gpa, prompt_ids, null);
+    }
+
+    /// Finds the longest matching persisted prefix under `kv_key_id` and hydrates its `KvSnapshot` (`#160`).
+    pub fn findBestPrefixAndLoadForKey(
+        self: *DiskCache,
+        gpa: Allocator,
+        prompt_ids: []const u32,
+        kv_key_id: ?[]const u8,
+    ) Error!?LoadedSnapshot {
         while (true) {
-            const idx = self.store.findBestPrefixIndex(prompt_ids, 0, null) orelse {
+            const idx = self.store.findBestPrefixIndexForKey(prompt_ids, 0, null, kv_key_id) orelse {
                 self.store.recordMiss();
                 return null;
             };
@@ -179,6 +220,7 @@ pub const DiskCache = struct {
                 return loaded;
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.KeyLocked => return null,
                 else => self.store.dropCorruptEntry(idx),
             }
         }

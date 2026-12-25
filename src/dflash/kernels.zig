@@ -979,6 +979,27 @@ export fn dflashAddResidual(
 // 8. Qwen4 mHC Stream-Mean Tap Reduction & Generic 2-Stage GPU Top-16 (`#151`/`#154`)
 // ============================================================================
 
+/// Copies one strided `[n_tok, row_stride_f32]` FP32 register (e.g. Qwen4 `cur` entry 0
+/// produced by post-layer `hc_gate_mix` / `hc_mix`) into contiguous DFlash-2 tap slot
+/// `tap_idx` inside `taps_out` (`[n_tok, num_taps, hidden_size]`).
+/// Grid: `(ceil(hidden_size / 256), n_tok, 1)`, Block: `(256, 1, 1)`.
+export fn dflashCopyStridedTap(
+    src: [*]const f32,
+    taps_out: [*]f32,
+    row_stride_f32: u32,
+    hidden_size: u32,
+    tap_idx: u32,
+    num_taps: u32,
+) callconv(.kernel) void {
+    const col: u32 = @workGroupId(0) * 256 + @workItemId(0);
+    const tok: u32 = @workGroupId(1);
+    if (col >= hidden_size) return;
+
+    const h: usize = hidden_size;
+    taps_out[(@as(usize, tok) * num_taps + tap_idx) * h + col] =
+        src[@as(usize, tok) * row_stride_f32 + col];
+}
+
 /// Collapses Qwen4's 4-stream Hyper-Connection residual `res_hc` (`[n_tok, 4, hidden_size]`)
 /// via exact mean `0.25 * (s0 + s1 + s2 + s3)` into contiguous DFlash-2 tap slot `tap_idx`
 /// inside `taps_out` (`[n_tok, num_taps, hidden_size]`, `#151`).

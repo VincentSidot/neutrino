@@ -150,6 +150,14 @@ test "Qwen4-35B-A3B DFlash-2 W=8 lossless parity and acceptance benchmark" {
             .label = "code",
             .text = "<|im_start|>user\nWrite a Zig function that implements binary search on a sorted slice of u32 values and returns ?usize.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         },
+        .{
+            .label = "think",
+            .text = "<|im_start|>user\nExplain how speculative decoding works in large language models in one clear paragraph.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        },
+        .{
+            .label = "json",
+            .text = "<|im_start|>user\nOutput a JSON array of 5 objects with keys id, name, role, active for a software engineering team.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        },
     };
 
     const ple_dim = main_model.dims.ple_dim;
@@ -338,6 +346,13 @@ test "Qwen4-35B-A3B DFlash-2 W=8 lossless parity and acceptance benchmark" {
         );
         try out.flush();
 
+        for (0..gen_tokens) |gi| {
+            if (ref_ids[gi] != df_ids[gi]) {
+                try out.print("  [parity-diff] first diff at {d}: ref={d} df={d}\n", .{ gi, ref_ids[gi], df_ids[gi] });
+                try out.flush();
+                break;
+            }
+        }
         // 100% lossless bit-exact greedy parity vs W=1!
         try testing.expectEqualSlices(u32, &ref_ids, &df_ids);
         try testing.expect(vram_peak <= 22 * 1024);

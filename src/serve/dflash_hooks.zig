@@ -68,7 +68,7 @@ pub fn Qwen4TapPlan(comptime Model: type, comptime tap_layers: []const u32) type
             var out: [num_taps]u32 = undefined;
             for (tap_layers, 0..) |lid, i| {
                 std.debug.assert(lid >= 1);
-                out[i] = lid;
+                out[i] = lid + 1;
             }
             break :blk out;
         };
@@ -121,6 +121,42 @@ pub fn Qwen4TapPlan(comptime Model: type, comptime tap_layers: []const u32) type
                     .first = seg_start,
                     .count = launches.len - seg_start,
                 };
+                break :blk out;
+            };
+        }
+
+        /// Computes `num_segments` launch ranges splitting immediately after the
+        /// `hc_idx`-th (`0` = attn `hcMix` -> `"cur"` entry 0, `1` = ffn `hcMix` -> `"cur"` entry 1)
+        /// `hc_gate_mix` launch of `visit = lid + visit_offset`.
+        pub fn segmentsAtHcMix(comptime level: runtime.Level, comptime visit_offset: u32, comptime hc_idx: u32) [num_segments]LaunchRange {
+            return comptime blk: {
+                @setEvalBranchQuota(1_000_000);
+                const launches = Model.launches(level);
+                var out: [num_segments]LaunchRange = undefined;
+                var seg_start: usize = 0;
+
+                for (tap_layers, 0..) |lid, ti| {
+                    const target_visit = lid + visit_offset;
+                    var hit_idx: ?usize = null;
+                    var seen: u32 = 0;
+                    for (launches, 0..) |l, idx| {
+                        const pname = Model.kernels[l.kernel].phase.name;
+                        if (l.visit == target_visit and (std.mem.eql(u8, pname, "hc_gate_mix") or std.mem.eql(u8, pname, "hc_mixed"))) {
+                            if (seen == hc_idx) {
+                                hit_idx = idx;
+                                break;
+                            }
+                            seen += 1;
+                        }
+                    }
+                    const end_exclusive = (hit_idx orelse @compileError("DFlash hc_gate_mix visit not found")) + 1;
+                    std.debug.assert(end_exclusive > seg_start);
+                    out[ti] = .{ .first = seg_start, .count = end_exclusive - seg_start };
+                    seg_start = end_exclusive;
+                }
+
+                std.debug.assert(seg_start < launches.len);
+                out[num_taps] = .{ .first = seg_start, .count = launches.len - seg_start };
                 break :blk out;
             };
         }
@@ -272,7 +308,7 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
 
         gpa: Allocator,
         drafter: dflash.DFlash2Engine,
-        reduce_hc_tap: cuda.Function,
+        copy_strided_tap: cuda.Function,
         topk16_s1: cuda.Function,
         topk16_s2: cuda.Function,
         /// Reusable `[max_taps_rows, 5 * 2048]` FP32 reduced tap buffer (`40 KiB / tok`).
@@ -300,7 +336,7 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
         ) BridgeError!Self {
             const eff_taps_rows: u32 = @max(taps_cap_rows, @as(u32, @intCast(max_rows)));
             var drafter = try dflash.DFlash2Engine.init(gpa, io, dflash_path, .{
-                .weight_format = .q4_0,
+                .weight_format = .q8_0,
                 .max_full_ctx = 4096,
                 .ctx_chunk_tokens = eff_taps_rows,
                 .vram_ceiling_bytes = vram_limit,
@@ -315,7 +351,7 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
                 return error.ConfigMismatch;
             }
 
-            const reduce_hc_tap = try drafter.kernelFn("dflashReduceHcMeanTap");
+            const copy_strided_tap = try drafter.kernelFn("dflashCopyStridedTap");
             const topk16_s1 = try drafter.kernelFn("dflashTopK16Stage1");
             const topk16_s2 = try drafter.kernelFn("dflashTopK16Stage2");
 
@@ -340,7 +376,7 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
             var self: Self = .{
                 .gpa = gpa,
                 .drafter = drafter,
-                .reduce_hc_tap = reduce_hc_tap,
+                .copy_strided_tap = copy_strided_tap,
                 .topk16_s1 = topk16_s1,
                 .topk16_s2 = topk16_s2,
                 .taps_dev = taps_dev,
@@ -413,8 +449,9 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
             try main_gpu.enqueueGraph(slot.*.?);
         }
 
-        /// Runs one tapped `.ops` chunk on any Qwen4 engine (e.g. `prefill_gpu`), writing
-        /// mean-reduced `[rows, 5 * 2048]` taps into `self.taps_dev` and ingesting them into DFlash-2 KV.
+        /// Runs one tapped `.ops` chunk on any Qwen4 engine (e.g. `prefill_gpu`), copying
+        /// post-layer `hc_mix` (`cur` entry 0) `[rows, 5 * 2048]` taps into `self.taps_dev`
+        /// and ingesting them into DFlash-2 KV.
         pub fn runPrefillTapped(
             self: *Self,
             comptime PrefillModel: type,
@@ -422,20 +459,22 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
             start_pos: u32,
         ) BridgeError!void {
             const pf_plan = Qwen4TapPlan(PrefillModel, &qwen4_target_layer_ids);
-            const segs = comptime pf_plan.segments(.ops);
+            const segs = comptime pf_plan.segmentsAtHcMix(.ops, 2, 0);
             const rows: u32 = pf_gpu.rows;
             std.debug.assert(rows <= self.taps_cap_rows);
-            const res_hc_ptr = pf_gpu.registerPtr("res_hc", 0);
+            const cur_ptr = pf_gpu.registerPtr("cur", 0);
+            const cur_stride_f32: u32 = @intCast(comptime PrefillModel.register("cur").row_bytes / @sizeOf(f32));
 
             inline for (0..pf_plan.tap_count) |ti| {
                 try pf_gpu.enqueuePart(.ops, segs[ti].first, segs[ti].count);
-                try cuda.launch(self.reduce_hc_tap, .{
+                try cuda.launch(self.copy_strided_tap, .{
                     .grid = .{ .x = (qwen4_hidden_size + 255) / 256, .y = rows },
                     .block = .{ .x = 256 },
                     .stream = pf_gpu.stream,
                 }, .{
-                    res_hc_ptr,
+                    cur_ptr,
                     self.taps_dev,
+                    cur_stride_f32,
                     @as(u32, qwen4_hidden_size),
                     @as(u32, @intCast(ti)),
                     @as(u32, qwen4_num_taps),
@@ -537,12 +576,13 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
         };
 
         fn captureMainTappedGraph(self: *Self, main_gpu: *engine.Engine(Model)) BridgeError!cuda.GraphExec {
-            const segs = comptime plan.segments(.phases);
-            const res_hc_ptr = main_gpu.registerPtr("res_hc", 0);
+            const segs = comptime plan.segmentsAtHcMix(.phases, 2, 0);
+            const cur_ptr = main_gpu.registerPtr("cur", 0);
+            const cur_stride_f32: u32 = @intCast(comptime Model.register("cur").row_bytes / @sizeOf(f32));
             const rows: u32 = main_gpu.rows;
 
             try main_gpu.stream.beginCapture(.thread_local);
-            self.recordMainTapped(main_gpu, &segs, res_hc_ptr, rows) catch |err| {
+            self.recordMainTappedCur(main_gpu, &segs, cur_ptr, cur_stride_f32, rows) catch |err| {
                 const partial = main_gpu.stream.endCapture() catch return err;
                 partial.destroy() catch |derr| log.warn("qwen4 dflash partial graph destroy failed: {t}", .{derr});
                 return err;
@@ -552,22 +592,24 @@ pub fn Qwen4DFlashBridge(comptime Model: type) type {
             return try captured.instantiate(.{});
         }
 
-        fn recordMainTapped(
+        fn recordMainTappedCur(
             self: *Self,
             main_gpu: *engine.Engine(Model),
             segs: *const [plan.segment_count]LaunchRange,
-            res_hc_ptr: cuda.DevicePtr,
+            cur_ptr: cuda.DevicePtr,
+            cur_stride_f32: u32,
             rows: u32,
         ) BridgeError!void {
             inline for (0..plan.tap_count) |ti| {
                 try main_gpu.enqueuePart(.phases, segs[ti].first, segs[ti].count);
-                try cuda.launch(self.reduce_hc_tap, .{
+                try cuda.launch(self.copy_strided_tap, .{
                     .grid = .{ .x = (qwen4_hidden_size + 255) / 256, .y = rows },
                     .block = .{ .x = 256 },
                     .stream = main_gpu.stream,
                 }, .{
-                    res_hc_ptr,
+                    cur_ptr,
                     self.taps_dev,
+                    cur_stride_f32,
                     @as(u32, qwen4_hidden_size),
                     @as(u32, @intCast(ti)),
                     @as(u32, qwen4_num_taps),
@@ -601,7 +643,7 @@ test "Qwen4TapPlan splits qwen4_35b_a3b cleanly at [19, 23, 27, 31, 35] with zer
             total += seg.count;
 
             if (si < plan.tap_count) {
-                const expected_visit: u32 = qwen4_target_layer_ids[si];
+                const expected_visit: u32 = qwen4_target_layer_ids[si] + 1;
                 const last_in_seg = launches[seg.first + seg.count - 1];
                 const first_in_next = launches[seg.first + seg.count];
                 try std.testing.expectEqual(expected_visit, last_in_seg.visit);
@@ -609,6 +651,20 @@ test "Qwen4TapPlan splits qwen4_35b_a3b cleanly at [19, 23, 27, 31, 35] with zer
             }
         }
         try std.testing.expectEqual(launches.len, total);
+
+        // Verify post-layer `hc_mix` (`cur` entry 0) split at layer `lid + 1` (`visit = lid + 2`).
+        const hc_segs = comptime plan.segmentsAtHcMix(level, 2, 0);
+        var hc_total: usize = 0;
+        for (hc_segs, 0..) |seg, si| {
+            try std.testing.expect(seg.count > 0);
+            try std.testing.expectEqual(hc_total, seg.first);
+            hc_total += seg.count;
+            if (si < plan.tap_count) {
+                const last_in_seg = launches[seg.first + seg.count - 1];
+                try std.testing.expectEqual(qwen4_target_layer_ids[si] + 2, last_in_seg.visit);
+            }
+        }
+        try std.testing.expectEqual(launches.len, hc_total);
     }
 
     // Verify tap buffer offsets across W=8 rows stay strictly monotonic and in-bounds

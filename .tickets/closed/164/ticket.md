@@ -1,7 +1,7 @@
 ---
 id: 164
 title: Unify Qwen4 solo speculative verify loops (solo_mtp/solo_dflash) & shared DFlash-2 draft-dist helpers
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: refactor-dedup
@@ -19,13 +19,14 @@ Unify duplicated speculative decoding verification loops and DFlash-2 draft-dist
    - Move `buildDraftDist`, `fillDeterministicUniforms`, and `extractTopK` out of `nemochonk/dflash_decode.zig` and `glimmer/dflash_decode.zig` into `src/dflash/`.
 
 ### Acceptance Criteria
-- [ ] `solo_mtp.zig` and `solo_dflash.zig` share one verified step/verify/commit path.
-- [ ] `nemochonk/dflash_decode.zig` and `glimmer/dflash_decode.zig` reuse shared DFlash-2 draft-distribution helpers from `src/dflash/`.
-- [ ] `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
+- [x] `solo_mtp.zig` and `solo_dflash.zig` share one verified step/verify/commit path.
+- [x] `nemochonk/dflash_decode.zig` and `glimmer/dflash_decode.zig` reuse shared DFlash-2 draft-distribution helpers from `src/dflash/`.
+- [x] `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
 
 ## Log
 
 - 2026-12-25 created (OPEN)
+- 2026-12-25 OPEN -> CLOSED: Unified Qwen4 solo speculative loops in src/serve/solo_spec.zig (fixing stochastic drift in solo_dflash.zig) and shared DraftDist/extractTopK/buildDraftDist/uniform helpers in src/dflash/sampling.zig.
 
 ## Attachments
 

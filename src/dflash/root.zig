@@ -13,6 +13,11 @@ pub const loader = @import("loader.zig");
 pub const selector = @import("selector.zig");
 /// `DFlash2Engine` public runtime API (`updateContextKv`, `rollbackKv`, `draftBlock`).
 pub const engine = @import("engine.zig");
+/// Shared `DraftDist`, descending top-K extraction, and SplitMix64 uniform helpers (`#164`).
+pub const sampling = @import("sampling.zig");
+
+/// Compact stack-resident stochastic draft proposal distribution `q(x)`.
+pub const DraftDist = sampling.DraftDist;
 
 /// Parsed `DFlash2DraftModel` configuration.
 pub const DFlashConfig = config.DFlashConfig;
@@ -59,4 +64,5 @@ test {
     _ = loader;
     _ = selector;
     _ = engine;
+    _ = sampling;
 }

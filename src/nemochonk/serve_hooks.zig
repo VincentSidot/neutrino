@@ -2,6 +2,7 @@
 //! telemetry hook types for `NemoChonkEngine` (`ServeAdapter`).
 
 const std = @import("std");
+const dflash = @import("dflash");
 const loader_mod = @import("loader.zig");
 
 const num_moe_blocks = loader_mod.num_moe_blocks;
@@ -25,15 +26,8 @@ pub const SampleOutcome = struct {
     entropy: f32 = std.math.nan(f32),
 };
 
-/// Stack-resident stochastic draft proposal distribution `q(x)` over a GPU top-64
-/// drafter shortlist for exact lossless Leviathan speculative verification.
-pub const DraftDist = struct {
-    token: u32 = 0,
-    token_prob: f32 = 1.0,
-    len: u8 = 0,
-    ids: [64]u32 = @splat(0),
-    probs: [64]f32 = @splat(0.0),
-};
+/// Stack-resident stochastic draft proposal distribution `q(x)` (canonical `dflash.DraftDist`, `#162`, `#164`).
+pub const DraftDist = dflash.DraftDist;
 
 /// Result of verifying one speculative draft proposal against target logits.
 pub const VerifyOutcome = struct {

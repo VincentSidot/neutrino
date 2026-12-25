@@ -140,52 +140,18 @@ pub fn engineTapPtrs(eng: *const NemoChonkEngine) [dflash_hooks.num_taps]DeviceP
     return ptrs;
 }
 
-/// Computes a deterministic uniform sample `u in [0, 1)` from `(seed, pos)` for reproducible
-/// stochastic DFlash-2 linear walks.
+/// Computes a deterministic uniform sample `u in [0, 1)` from `(seed, pos)` (`dflash.sampling`, `#164`).
 pub fn deterministicUniform(seed: u64, pos: u64) f32 {
-    var z: u64 = seed ^ (pos *% 0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03;
-    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
-    z = z ^ (z >> 31);
-    const mantissa: u32 = @truncate(z >> 40); // 24-bit uniform in [0, 2^24)
-    return @as(f32, @floatFromInt(mantissa)) * (1.0 / 16777216.0);
+    return dflash.sampling.deterministicUniform(seed, pos);
 }
 
-/// Converts one slot's realized DFlash-2 selector output (`cand_ids[0..top_k]`,
-/// `q_probs[0..top_k]`, chosen `token`) into a stack-resident `DraftDist` ready for
-/// exact lossless Leviathan rejection sampling (`SampleHook.verifyDraftTopK/Full`).
+/// Converts one slot's realized DFlash-2 selector output into a stack-resident `DraftDist` (`#164`).
 pub fn buildDraftDistFromSelector(
     chosen_token: u32,
     cand_ids: []const u32,
     q_probs: []const f32,
 ) DraftDist {
-    const n: usize = @min(cand_ids.len, @min(q_probs.len, 64));
-    var dist: DraftDist = .{
-        .token = chosen_token,
-        .token_prob = 0.0,
-        .len = @intCast(n),
-    };
-    var sum_p: f32 = 0.0;
-    for (0..n) |i| {
-        dist.ids[i] = cand_ids[i];
-        dist.probs[i] = q_probs[i];
-        sum_p += q_probs[i];
-        if (cand_ids[i] == chosen_token) {
-            dist.token_prob += q_probs[i];
-        }
-    }
-    if (sum_p > 0.0 and @abs(sum_p - 1.0) > 1e-4) {
-        const inv = 1.0 / sum_p;
-        for (0..n) |i| dist.probs[i] *= inv;
-        dist.token_prob *= inv;
-    }
-    if (dist.token_prob <= 0.0 and n == 0) {
-        dist.len = 1;
-        dist.ids[0] = chosen_token;
-        dist.probs[0] = 1.0;
-        dist.token_prob = 1.0;
-    }
-    return dist;
+    return dflash.sampling.buildDraftDistFromSlices(chosen_token, cand_ids, q_probs);
 }
 
 /// Selects the target verify width `W in 1..max_batch` from adaptive or fixed policy,

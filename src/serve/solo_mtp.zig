@@ -5,8 +5,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const page_cache = @import("page_cache.zig");
 const common = @import("common.zig");
-const slot_ops = @import("slot_ops.zig");
-const branch_sessions = @import("branch_sessions.zig");
+const solo_spec = @import("solo_spec.zig");
 const types = @import("scheduler_types.zig");
 
 const Error = types.Error;
@@ -16,20 +15,10 @@ const page_shift: u5 = std.math.log2_int(u32, page_cache.page_size);
 /// Transitions the scheduler into exclusive solo-MTP mode for `req`, copying its
 /// recurrent state into the ring slot expected by the multi-row backbone graph.
 pub fn enterSoloMtp(self: anytype, req: *Request) Error!void {
-    const Self = @TypeOf(self.*);
     if (self.solo_mtp_req == req.id) return;
     if (self.solo_mtp_req != null) try exitSoloMtp(self);
 
-    const slot = req.slot.?;
-    // Solo MTP uses the multi-slot `ssm_state` ring buffer; assert exclusivity (#61).
-    std.debug.assert(!branch_sessions.hasResidentIdleSession(self));
-    for (self.slot_owner, 0..) |owner, s| {
-        if (s != slot) std.debug.assert(owner == null);
-    }
-    const ring_slot: u32 = @intCast((req.pos + Self.ssm_slots - 1) % Self.ssm_slots);
-    if (slot != ring_slot) {
-        try slot_ops.copySsmStateOnlyAsync(self, slot, ring_slot);
-    }
+    try solo_spec.syncRingOnEnter(self, req);
     try self.mtp_gpu.?.reset();
     self.solo_mtp_req = req.id;
     self.solo_mtp_pos = 0;
@@ -41,21 +30,12 @@ pub fn enterSoloMtp(self: anytype, req: *Request) Error!void {
 /// Exits exclusive solo-MTP mode, copying the latest recurrent ring slot back
 /// into the active client's dedicated VRAM slot (`~75 us` D2D).
 pub fn exitSoloMtp(self: anytype) Error!void {
-    const Self = @TypeOf(self.*);
     const id = self.solo_mtp_req orelse return;
     self.solo_mtp_req = null;
     self.solo_mtp_have_h = false;
     self.solo_mtp_pending = 0;
     self.solo_mtp_pending_from_main = false;
-
-    const idx = self.findReqIndex(id) orelse return;
-    const req = &self.requests.items[idx];
-    const slot = req.slot orelse return;
-    const ring_slot: u32 = @intCast((req.pos + Self.ssm_slots - 1) % Self.ssm_slots);
-    if (slot != ring_slot) {
-        try slot_ops.copySsmStateOnlyAsync(self, ring_slot, slot);
-    }
-    try self.main_gpu.wait();
+    try solo_spec.syncRingOnExit(self, id);
 }
 
 /// Executes one speculative solo-MTP (prompt-lookup + native `blk.40` draft +
@@ -218,117 +198,16 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
     }
 
     const verify_rows = 1 + actual_k;
-    const first_lp = req.pos >> page_shift;
-    const last_lp = (req.pos + verify_rows - 1) >> page_shift;
-    try self.ensureWritablePages(req, first_lp, last_lp);
-
-    if (comptime spec.has_ple) {
-        // Gather PLE using a local sliding window so speculative tokens are hashed accurately.
-        var local_win: [2 + max_rows]u32 = undefined;
-        const prefix_len = @min(@as(usize, 2), req.pos);
-        for (0..prefix_len) |i| local_win[i] = req.tokens.items[req.pos - prefix_len + i];
-        for (0..verify_rows) |i| local_win[prefix_len + i] = pass_tokens[i];
-        for (0..verify_rows) |i| {
-            const pv = try self.ple.gather(self.io, local_win[0 .. prefix_len + verify_rows], prefix_len + i);
-            @memcpy(self.ple_batch[i * ple_dim ..][0..ple_dim], pv);
-        }
-    }
-
-    try self.main_gpu.setStepFlagsAsync(0);
-    try self.main_gpu.setRopeDeltaAsync(req.rope_delta);
-    try self.main_gpu.writeRowsAsync("row_slot", std.mem.sliceAsBytes(&slot_arr));
-    try self.main_gpu.setStepAsync(@intCast(req.pos), verify_rows);
-    try self.main_gpu.writeRowsAsync("tokens", std.mem.sliceAsBytes(pass_tokens[0..verify_rows]));
-    if (comptime spec.has_ple) try self.main_gpu.writeRowsAsync("ple_embd", std.mem.sliceAsBytes(self.ple_batch[0 .. verify_rows * ple_dim]));
-    if (comptime spec.is_moe) {
-        if (self.elastic_pool) |*ep| ep.armHybridIfActive();
-    }
+    try solo_spec.prepareVerifyInputs(self, req, slot, &pass_tokens, verify_rows);
     try self.main_gpu.enqueue(.phases_graph);
 
-    var accepted: u32 = 0;
-    var emitted: [max_rows]u32 = undefined;
-    var emitted_entropy: [max_rows]f32 = @splat(std.math.nan(f32));
-    const vocab: @import("decode_policy.zig").VocabView = .{ .slice = self.tok.vocab };
-    var sim_thinking = req.thinking.in_thinking;
-    if (req.opts.sampling.isGreedy()) {
-        var verify_top1: [2 * max_rows]u32 = undefined;
-        try self.main_gpu.readInts("top1", verify_top1[0 .. 2 * verify_rows]);
-        var have_host_logits = false;
-        var i: u32 = 0;
-        while (i < actual_k) : (i += 1) {
-            var top = verify_top1[2 * i];
-            if (req.policy.blocksTop1(top, sim_thinking)) {
-                if (!have_host_logits) {
-                    try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
-                    have_host_logits = true;
-                }
-                const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
-                top = req.policy.sampleLogits(row_logits, req.pos + i, vocab, sim_thinking).token;
-            }
-            emitted[i] = top;
-            const next_thinking = advanceThinking(sim_thinking, top, self.tok.think_start_id, self.tok.think_end_id);
-            const must_mask_next = req.policy.triggersMtpBoundary(top, sim_thinking, next_thinking);
-            sim_thinking = next_thinking;
-            if (must_mask_next) break;
-            if (top == pass_tokens[i + 1]) {
-                accepted += 1;
-            } else {
-                break;
-            }
-        }
-        if (accepted == actual_k) {
-            var bonus = verify_top1[2 * actual_k];
-            if (req.policy.blocksTop1(bonus, sim_thinking)) {
-                if (!have_host_logits) {
-                    try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
-                }
-                const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
-                bonus = req.policy.sampleLogits(bonus_logits, req.pos + actual_k, vocab, sim_thinking).token;
-            }
-            emitted[actual_k] = bonus;
-        }
-    } else {
-        try self.main_gpu.readRows("logits", self.logits_batch[0 .. verify_rows * vocab_size]);
-        var i: u32 = 0;
-        while (i < actual_k) : (i += 1) {
-            const row_logits = self.logits_batch[i * vocab_size ..][0..vocab_size];
-            const outcome = req.policy.verifyDraft(pass_tokens[i + 1], row_logits, req.pos + i, vocab, sim_thinking);
-            emitted[i] = outcome.token;
-            emitted_entropy[i] = outcome.entropy;
-            const next_thinking = advanceThinking(sim_thinking, outcome.token, self.tok.think_start_id, self.tok.think_end_id);
-            const must_mask_next = req.policy.triggersMtpBoundary(outcome.token, sim_thinking, next_thinking);
-            sim_thinking = next_thinking;
-            if (must_mask_next) break;
-            if (outcome.accepted) {
-                accepted += 1;
-            } else {
-                break;
-            }
-        }
-        if (accepted == actual_k) {
-            const bonus_logits = self.logits_batch[actual_k * vocab_size ..][0..vocab_size];
-            const bonus = req.policy.sampleLogits(bonus_logits, req.pos + actual_k, vocab, sim_thinking);
-            emitted[actual_k] = bonus.token;
-            emitted_entropy[actual_k] = bonus.entropy;
-        }
-    }
-
+    const vr = try solo_spec.verifyDraftRows(self, req, &pass_tokens, actual_k, null);
+    const accepted = vr.accepted;
     const n_emit = 1 + accepted;
     req.stats.mtp_drafted += actual_k;
     req.stats.mtp_accepted += accepted;
 
-    // Advance `req.pos` one token at a time alongside `commitEmittedToken`
-    // so an early stop token (EOS / stop sequence / max_tokens) on `emitted[i]`
-    // calls `finishRequest` with exact `req.pos` (matching `req.tokens.items`
-    // and the `ssm_state` ring slot for token `i`, never overshooting past EOS).
-    var committed: u32 = 0;
-    for (0..n_emit) |i| {
-        req.recordEntropy(emitted_entropy[i]);
-        req.pos += 1;
-        committed += 1;
-        try self.commitEmittedToken(req, emitted[i]);
-        if (req.status != .decoding) break;
-    }
+    const committed = try solo_spec.commitVerifiedTokens(self, req, &vr.emitted, &vr.emitted_entropy, n_emit);
 
     if (req.status == .decoding) {
         if (lookup_k > 0) {
@@ -361,24 +240,6 @@ pub fn stepSoloMtp(self: anytype, req_idx: usize) Error!u32 {
             for (0..accepted) |i| self.solo_mtp_pending_toks[i] = pass_tokens[i + 1];
         }
     }
-    if (comptime spec.is_moe) {
-        if (self.elastic_pool) |*ep| {
-            if (!ep.isFullyResident()) {
-                try self.main_gpu.readMoeLog(self.moe_log_buf);
-                try ep.onDecodeStep(self.moe_log_buf, max_rows, verify_rows, self.main_gpu.stream);
-            }
-        }
-    }
+    try solo_spec.notifyElasticStep(self, verify_rows);
     return committed;
-}
-
-fn advanceThinking(in_thinking: bool, tok: u32, start_id: ?u32, end_id: ?u32) bool {
-    var next = in_thinking;
-    if (start_id) |ts| if (tok == ts) {
-        next = true;
-    };
-    if (end_id) |te| if (tok == te) {
-        next = false;
-    };
-    return next;
 }

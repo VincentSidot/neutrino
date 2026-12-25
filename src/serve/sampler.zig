@@ -18,6 +18,7 @@
 //!   batched mode, prompt-lookup vs MTP drafting, and draft count (`#59`).
 
 const std = @import("std");
+const dflash = @import("dflash");
 
 /// Sampling hyperparameters for one generation request.
 pub const Params = struct {
@@ -62,22 +63,8 @@ pub const SpecOutcomeWithEntropy = struct {
 
 /// Compact stack-resident stochastic draft proposal distribution `q(x)` over a
 /// GPU top-64 shortlist for exact lossless Leviathan speculative rejection sampling
-/// (`0` heap allocations, `524 B` on stack).
-pub const DraftDist = struct {
-    token: u32 = 0,
-    token_prob: f32 = 1.0,
-    len: u8 = 0,
-    ids: [64]u32 = @splat(0),
-    probs: [64]f32 = @splat(0.0),
-
-    /// Returns the draft proposal probability `q(tok_id)` (`0.0` outside support).
-    pub fn probOf(self: *const DraftDist, tok_id: u32) f32 {
-        for (0..self.len) |i| {
-            if (self.ids[i] == tok_id) return self.probs[i];
-        }
-        return 0.0;
-    }
-};
+/// (canonical type in `dflash.DraftDist`, `#162`, `#164`).
+pub const DraftDist = dflash.DraftDist;
 
 /// Default number of top logits used for host-side Shannon entropy (`#110`).
 pub const entropy_top_k: usize = 8;

@@ -73,14 +73,7 @@ pub const SamplerBridge = struct {
         in_thinking: bool,
     ) glimmer.serve_adapter.VerifyOutcome {
         const s = castSelf(ctx);
-        const sd: sampler.DraftDist = .{
-            .token = draft.token,
-            .token_prob = draft.token_prob,
-            .len = draft.len,
-            .ids = draft.ids,
-            .probs = draft.probs,
-        };
-        const r = s.policy.verifyDraftDistLogits(&sd, logits, pos, s.vocabView(), in_thinking);
+        const r = s.policy.verifyDraftDistLogits(draft, logits, pos, s.vocabView(), in_thinking);
         if (std.math.isFinite(r.entropy)) s.last_entropy = r.entropy;
         return .{ .accepted = r.accepted, .token = r.token, .entropy = r.entropy };
     }

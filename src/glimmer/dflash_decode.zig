@@ -29,15 +29,8 @@ pub const Error = error{
     OutOfMemory,
 } || dflash.engine.Error || engine_mod.Error || cuda.Error;
 
-/// Compact stack-resident draft proposal distribution `q(x)` over up to 64 candidates
-/// (mirrors `serve.sampler.DraftDist` for zero-copy Leviathan verification).
-pub const DraftDist = struct {
-    token: u32 = 0,
-    token_prob: f32 = 1.0,
-    len: u8 = 0,
-    ids: [64]u32 = @splat(0),
-    probs: [64]f32 = @splat(0.0),
-};
+/// Compact stack-resident draft proposal distribution `q(x)` (canonical `dflash.DraftDist`, `#162`, `#164`).
+pub const DraftDist = dflash.DraftDist;
 
 /// DFlash-2 speculative drafter bridge attached to a `GlimmerEngine`.
 pub const DFlashBridge = struct {
@@ -258,87 +251,11 @@ const LmHeadCtx = struct {
     }
 };
 
-/// Fast descending top-`k` extraction over `logits` (`k <= 64`, 0 heap allocations).
-/// Uses a running threshold so >99.9% of vocabulary entries exit on a single comparison.
-pub fn extractTopK(logits: []const f32, k: usize, out_ids: []u32, out_vals: []f32) void {
-    std.debug.assert(k > 0 and k <= out_ids.len and k <= out_vals.len and k <= logits.len);
-    for (0..k) |i| {
-        out_ids[i] = 0;
-        out_vals[i] = -std.math.inf(f32);
-    }
-    var min_val: f32 = -std.math.inf(f32);
-    var min_idx: usize = 0;
+/// Fast descending top-`k` extraction over `logits` (`dflash.sampling.extractTopK`, `#164`).
+pub const extractTopK = dflash.sampling.extractTopK;
 
-    for (logits, 0..) |val, tok_i| {
-        if (!(val > min_val)) continue;
-        out_vals[min_idx] = val;
-        out_ids[min_idx] = @intCast(tok_i);
-
-        // Refresh minimum entry in the k-element shortlist.
-        var new_min_val = out_vals[0];
-        var new_min_idx: usize = 0;
-        for (1..k) |j| {
-            if (out_vals[j] < new_min_val) {
-                new_min_val = out_vals[j];
-                new_min_idx = j;
-            }
-        }
-        min_val = new_min_val;
-        min_idx = new_min_idx;
-    }
-
-    // Insertion-sort the k elements descending by logit (tie-break by smaller token ID).
-    for (1..k) |i| {
-        const kv = out_vals[i];
-        const ki = out_ids[i];
-        var j: usize = i;
-        while (j > 0 and (out_vals[j - 1] < kv or (out_vals[j - 1] == kv and out_ids[j - 1] > ki))) : (j -= 1) {
-            out_vals[j] = out_vals[j - 1];
-            out_ids[j] = out_ids[j - 1];
-        }
-        out_vals[j] = kv;
-        out_ids[j] = ki;
-    }
-}
-
-/// Converts slot `slot` of a `dflash.DraftOutput` into a stack-resident `DraftDist`
-/// ready for exact lossless Leviathan rejection sampling.
-pub fn buildDraftDist(
-    draft_out: *const dflash.DraftOutput,
-    slot: usize,
-    top_k: usize,
-) DraftDist {
-    var dist: DraftDist = .{
-        .token = draft_out.linear_tokens[slot],
-        .token_prob = 0.0,
-        .len = 0,
-    };
-    const count: usize = @min(top_k, dist.ids.len);
-    const base = slot * top_k;
-    if (base + count > draft_out.candidate_ids.len or base + count > draft_out.linear_q_probs.len) {
-        dist.len = 1;
-        dist.ids[0] = dist.token;
-        dist.probs[0] = 1.0;
-        dist.token_prob = 1.0;
-        return dist;
-    }
-    var sum: f32 = 0.0;
-    for (0..count) |i| {
-        const id = draft_out.candidate_ids[base + i];
-        const p = @max(draft_out.linear_q_probs[base + i], 0.0);
-        dist.ids[i] = id;
-        dist.probs[i] = p;
-        sum += p;
-        if (id == dist.token) dist.token_prob = p;
-    }
-    dist.len = @intCast(count);
-    if (sum > 0.0 and @abs(sum - 1.0) > 1e-4) {
-        const inv = 1.0 / sum;
-        for (0..count) |i| dist.probs[i] *= inv;
-        dist.token_prob *= inv;
-    }
-    return dist;
-}
+/// Converts slot `slot` of a `dflash.DraftOutput` into a stack-resident `DraftDist` (`#164`).
+pub const buildDraftDist = dflash.sampling.buildDraftDist;
 
 /// Returns `true` when rolling back DFlash-2's ring-buffered SWA KV cache (`cap == swa_window`)
 /// from `cur_ctx_len` to `prefix_len` preserves all entries needed at `prefix_len`.
@@ -346,17 +263,8 @@ pub fn isDflashPrefixIntact(cur_ctx_len: u32, prefix_len: u32, swa_window: u32) 
     return engine_mod.isSwaPrefixIntact(cur_ctx_len, prefix_len, swa_window, swa_window);
 }
 
-/// Fills `out` with deterministic SplitMix64 uniform draws in `(0, 1)` keyed by `(seed, step_pos)`.
-pub fn fillDeterministicUniforms(seed: u64, step_pos: u32, out: []f32) void {
-    for (out, 0..) |*dst, idx| {
-        var z: u64 = seed ^ (@as(u64, step_pos) *% 0x9E37_79B9_7F4A_7C15) ^ (@as(u64, idx) *% 0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
-        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
-        z = z ^ (z >> 31);
-        const u: f64 = (@as(f64, @floatFromInt(z >> 11)) + 0.5) * (1.0 / 9007199254740992.0);
-        dst.* = @floatCast(u);
-    }
-}
+/// Fills `out` with deterministic SplitMix64 uniform draws in `(0, 1)` (`#164`).
+pub const fillDeterministicUniforms = dflash.sampling.fillDeterministicUniforms;
 
 // ============================================================================
 // Unit Tests (CPU-Only)

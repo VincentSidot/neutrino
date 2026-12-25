@@ -6,7 +6,6 @@ const tokenizer = @import("tokenizer");
 const nemochonk = @import("nemochonk");
 const common = @import("common.zig");
 const decode_policy = @import("decode_policy.zig");
-const sampler = @import("sampler.zig");
 const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
 const llm_backend = @import("llm_backend.zig");
@@ -45,28 +44,8 @@ pub const SamplerAdapter = struct {
         return .{ .tekken = .{ .bytes = self.tok.id_to_bytes, .is_special = self.tok.is_special } };
     }
 
-    fn toAdapterDraft(d: sampler.DraftDist) nemochonk.serve_adapter.DraftDist {
-        return .{
-            .token = d.token,
-            .token_prob = d.token_prob,
-            .len = d.len,
-            .ids = d.ids,
-            .probs = d.probs,
-        };
-    }
-
-    fn fromAdapterDraft(d: *const nemochonk.serve_adapter.DraftDist) sampler.DraftDist {
-        return .{
-            .token = d.token,
-            .token_prob = d.token_prob,
-            .len = d.len,
-            .ids = d.ids,
-            .probs = d.probs,
-        };
-    }
-
     fn sampleDraftTopKFn(ctx: *anyopaque, ids: []const u32, vals: []const f32, pos: usize) nemochonk.serve_adapter.DraftDist {
-        return toAdapterDraft(castSelf(ctx).policy.sampleDraftTopK(ids, vals, pos));
+        return castSelf(ctx).policy.sampleDraftTopK(ids, vals, pos);
     }
 
     fn verifyDraftTopKFn(
@@ -78,8 +57,7 @@ pub const SamplerAdapter = struct {
         in_thinking: bool,
     ) ?nemochonk.serve_adapter.VerifyOutcome {
         const self = castSelf(ctx);
-        const d = fromAdapterDraft(draft);
-        const res = self.policy.verifyDraftDistTopK(&d, ids, vals, pos, in_thinking) orelse return null;
+        const res = self.policy.verifyDraftDistTopK(draft, ids, vals, pos, in_thinking) orelse return null;
         if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
         return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
     }
@@ -92,8 +70,7 @@ pub const SamplerAdapter = struct {
         in_thinking: bool,
     ) nemochonk.serve_adapter.VerifyOutcome {
         const self = castSelf(ctx);
-        const d = fromAdapterDraft(draft);
-        const res = self.policy.verifyDraftDistLogits(&d, logits, pos, self.vocabView(), in_thinking);
+        const res = self.policy.verifyDraftDistLogits(draft, logits, pos, self.vocabView(), in_thinking);
         if (std.math.isFinite(res.entropy)) self.last_entropy = res.entropy;
         return .{ .accepted = res.accepted, .token = res.token, .entropy = res.entropy };
     }

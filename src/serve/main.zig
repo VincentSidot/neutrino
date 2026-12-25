@@ -436,10 +436,10 @@ pub fn main(init: std.process.Init) Error!void {
 
         var aux: AuxEngines = .{};
         defer aux.deinit(gpa);
-        try aux.open(gpa, io, cfg, &nc.arbiter);
+        try aux.open(gpa, io, cfg, nc.activeArbiter());
 
         var dma_worker = serve.vram_dma_worker.DmaWorker.init(io);
-        try dma_worker.start(&nc.arbiter, nc.context);
+        try dma_worker.start(nc.activeArbiter(), nc.base.context);
         defer dma_worker.stop();
 
         try serve.http.serveHttp(gpa, io, nc.asLlmBackend(), .{

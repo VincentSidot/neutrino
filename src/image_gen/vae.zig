@@ -758,7 +758,7 @@ fn populatePackBuffer(
                 try sf.readTensorInto(io, file, v.info, raw);
                 const d0: usize = @intCast(v.dst_off);
                 const out: []f32 = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(dst[d0 .. d0 + @as(usize, v.n_elems) * 4])));
-                weights.safetensors_loader.convertBytesToF32(v.info.dtype, raw, out) catch return error.InvalidVaeShape;
+                try convertPrefixToF32(v.info.dtype, raw, out);
             },
             .conv_bf16 => |c| {
                 const raw = stage[0..@intCast(c.info.byte_len)];
@@ -771,4 +771,29 @@ fn populatePackBuffer(
             },
         }
     }
+}
+
+fn convertPrefixToF32(dtype: weights.safetensors.DType, raw: []const u8, out: []f32) error{InvalidVaeShape}!void {
+    // Prefix-slice `raw` to `out.len`: encoder `conv1.bias` stores `[2 * z_dim]`
+    // (`mu` + `logvar`), while `buildEncoderLayout` packs only the first `z_dim` (`mu`).
+    const need_bytes = out.len * dtype.elemBytes();
+    if (raw.len < need_bytes) return error.InvalidVaeShape;
+    weights.safetensors_loader.convertBytesToF32(dtype, raw[0..need_bytes], out) catch return error.InvalidVaeShape;
+}
+
+test "convertPrefixToF32 unpacks mu prefix from 2*z_dim encoder conv1.bias" {
+    const testing = std.testing;
+    // Simulate BF16 `conv1.bias` with 128 elems (64 `mu` + 64 `logvar`), packing only first 64.
+    var raw: [128 * 2]u8 = undefined;
+    for (0..128) |i| {
+        const val: f32 = @floatFromInt(i);
+        const bf16: u16 = @truncate(@as(u32, @bitCast(val)) >> 16);
+        std.mem.writeInt(u16, raw[i * 2 ..][0..2], bf16, .little);
+    }
+    var out: [64]f32 = undefined;
+    try convertPrefixToF32(.bf16, &raw, &out);
+    for (0..64) |i| {
+        try testing.expectApproxEqAbs(@as(f32, @floatFromInt(i)), out[i], 1e-2);
+    }
+    try testing.expectError(error.InvalidVaeShape, convertPrefixToF32(.bf16, raw[0..64], &out));
 }

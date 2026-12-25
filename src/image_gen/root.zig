@@ -848,6 +848,7 @@ test {
     _ = png;
     _ = taylorseer;
     _ = dicache;
+    _ = vae;
     _ = qwen_image21;
     _ = pipeline;
 }

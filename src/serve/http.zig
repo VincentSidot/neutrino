@@ -29,6 +29,7 @@ const chat_http = @import("chat_http.zig");
 const judge_http = @import("judge_http.zig");
 const cancel_registry = @import("cancel_registry.zig");
 const llm_backend = @import("llm_backend.zig");
+const media_store_mod = @import("media_store.zig");
 
 const Allocator = std.mem.Allocator;
 const LlmBackend = llm_backend.LlmBackend;
@@ -101,6 +102,7 @@ const ServerRuntime = struct {
     active_connections: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     cancel_reg: cancel_registry.CancelRegistry = .{},
+    media_store: media_store_mod.MediaStore,
     concurrent: bool,
 };
 
@@ -140,11 +142,13 @@ pub fn serveHttp(
         .mstore = mstore,
         .config = config,
         .listener = &listener,
+        .media_store = media_store_mod.MediaStore.init(gpa),
         .concurrent = caps.concurrent_http,
     };
     defer {
         rt.stopping.store(true, .release);
         backend.stopEventLoop();
+        rt.media_store.deinit();
     }
 
     if (backend.wantsAutoVramWatchdog(config.auto_vram)) {
@@ -187,7 +191,7 @@ fn acceptLoop(rt: *ServerRuntime) void {
         if (!rt.concurrent) {
             defer stream.close(rt.io);
             transport.setSocketReadTimeout(stream, @min(rt.config.read_timeout_sec, 10));
-            handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, false);
+            handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, &rt.media_store, false);
             continue;
         }
         const cur = rt.active_connections.fetchAdd(1, .acq_rel);
@@ -210,7 +214,7 @@ fn handleWorkerConnection(rt: *ServerRuntime, stream: std.Io.net.Stream) void {
     defer _ = rt.active_connections.fetchSub(1, .acq_rel);
     defer stream.close(rt.io);
     transport.setSocketReadTimeout(stream, rt.config.read_timeout_sec);
-    handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, true);
+    handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, &rt.media_store, true);
 }
 
 fn handleConnection(
@@ -222,6 +226,7 @@ fn handleConnection(
     stream: std.Io.net.Stream,
     req_seq: *std.atomic.Value(u64),
     cancel_reg: *cancel_registry.CancelRegistry,
+    media_store: *media_store_mod.MediaStore,
     allow_keep_alive: bool,
 ) void {
     var read_buf: [16384]u8 = undefined;
@@ -256,7 +261,7 @@ fn handleConnection(
         const query = if (q_idx) |q| full_target[q + 1 ..] else "";
 
         const req_id = req_seq.fetchAdd(1, .monotonic) + 1;
-        dispatchRequestWithCancel(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id, cancel_reg) catch |err| {
+        dispatchRequestWithRuntime(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id, cancel_reg, media_store) catch |err| {
             log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
@@ -278,7 +283,7 @@ pub fn dispatchRequest(
     stream_fd: std.posix.fd_t,
     req_id: u64,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
-    return dispatchRequestWithCancel(gpa, io, backend, mstore, config, req, method, path, query, stream_fd, req_id, null);
+    return dispatchRequestWithRuntime(gpa, io, backend, mstore, config, req, method, path, query, stream_fd, req_id, null, null);
 }
 
 /// Dispatches one validated HTTP request with optional per-request cancellation tracking (`#141`).
@@ -295,6 +300,25 @@ pub fn dispatchRequestWithCancel(
     stream_fd: std.posix.fd_t,
     req_id: u64,
     cancel_reg: ?*cancel_registry.CancelRegistry,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    return dispatchRequestWithRuntime(gpa, io, backend, mstore, config, req, method, path, query, stream_fd, req_id, cancel_reg, null);
+}
+
+/// Dispatches one validated HTTP request with optional cancellation registry and content-addressed `MediaStore` (`#159`).
+pub fn dispatchRequestWithRuntime(
+    gpa: Allocator,
+    io: std.Io,
+    backend: LlmBackend,
+    mstore: *metrics.MetricsStore,
+    config: Config,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+    query: []const u8,
+    stream_fd: std.posix.fd_t,
+    req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
+    media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     const host_hdr = transport.findRequestHeader(req, "host");
     if (!transport.isAllowedHost(host_hdr, config.host, config.port)) {
@@ -335,7 +359,8 @@ pub fn dispatchRequestWithCancel(
         const is_audio_upload = std.mem.eql(u8, path, "/v1/audio/transcriptions") or
             std.mem.eql(u8, path, "/v1/audio/speech/stream") or
             std.mem.eql(u8, path, "/v1/audio/decide");
-        if (!is_fork and !is_cancel and !is_unload and !is_audio_upload and !transport.isJsonContentType(req.head.content_type)) {
+        const is_media_upload = std.mem.eql(u8, path, "/v1/media");
+        if (!is_fork and !is_cancel and !is_unload and !is_audio_upload and !is_media_upload and !transport.isJsonContentType(req.head.content_type)) {
             if (control) {
                 try transport.respondControlError(req, .unsupported_media_type, "Content-Type must be application/json");
             } else {
@@ -474,8 +499,13 @@ pub fn dispatchRequestWithCancel(
         return;
     }
 
+    if (std.mem.eql(u8, path, "/v1/media") or std.mem.startsWith(u8, path, "/v1/media/")) {
+        try media_store_mod.dispatch(gpa, io, media_store, req, method, path);
+        return;
+    }
+
     if (method == .POST and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id, cancel_reg);
+        try chat_http.handleChatCompletions(gpa, io, backend, mstore, config, req, req_id, cancel_reg, media_store);
         return;
     }
 
@@ -490,12 +520,12 @@ pub fn dispatchRequestWithCancel(
     }
 
     if (std.mem.startsWith(u8, path, "/v1/images/")) {
-        try image_http.dispatch(gpa, io, config.image_ctx, req, method, path);
+        try image_http.dispatch(gpa, io, config.image_ctx, req, method, path, media_store);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/vision/score")) {
-        try vision_http.handleScoreBackend(gpa, io, backend, req, req_id);
+        try vision_http.handleScoreBackend(gpa, io, backend, req, req_id, media_store);
         return;
     }
 
@@ -503,7 +533,7 @@ pub fn dispatchRequestWithCancel(
 
     if (std.mem.eql(u8, path, "/v1/sessions") or std.mem.startsWith(u8, path, "/v1/sessions/")) {
         if (caps.sessions) {
-            try control_http.handleSessions(gpa, backend, config, req, method, path);
+            try control_http.handleSessions(gpa, io, backend, config, req, method, path, media_store);
         } else {
             try transport.respondError(req, .bad_request, "sessions API requires multi-client Qwen4 backend (-Dmax-slots > 1)");
         }
@@ -563,4 +593,5 @@ test {
     _ = chat_http;
     _ = control_http;
     _ = vision_http;
+    _ = media_store_mod;
 }

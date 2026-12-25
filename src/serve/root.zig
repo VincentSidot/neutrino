@@ -41,6 +41,8 @@ pub const audio_http = @import("audio_http.zig");
 pub const image_http = @import("image_http.zig");
 /// Native 1-pass `VQAScore` `/v1/vision/score` HTTP handler (`#113`).
 pub const vision_http = @import("vision_http.zig");
+/// Content-addressed host-RAM media store & `/v1/media` HTTP handlers (`#159`).
+pub const media_store = @import("media_store.zig");
 /// OpenAI-compatible `/v1/embeddings` and `/v1/rerank` HTTP handlers (`#145`).
 pub const rag_http = @import("rag_http.zig");
 /// Fast CPU indirect prompt-injection `/v1/guard/scan` HTTP handler (`#142`).
@@ -106,6 +108,7 @@ test {
     _ = audio_http;
     _ = image_http;
     _ = vision_http;
+    _ = media_store;
     _ = rag_http;
     _ = guard_http;
     _ = cancel_registry;

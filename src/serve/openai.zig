@@ -11,6 +11,7 @@ const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const tool_call = @import("tool_call.zig");
 const tool_mask = @import("tool_mask.zig");
+const media_store_mod = @import("media_store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -309,16 +310,19 @@ pub const OwnedChatMessages = struct {
     }
 };
 
-/// Extracts UTF-8 text and optional `image_url` data URIs from an OpenAI message
-/// `content` field. When images are present, populates `parts_out` with structured
-/// `tokenizer.ContentPart`s so user text remains anti-injection safe while images
-/// emit native `<|vision_start|><|image_pad|><|vision_end|>` control tokens (`#67`).
+/// Extracts UTF-8 text and optional `image_url` data URIs or `neutrino://media/<sha256>`
+/// handles (`#159`) from an OpenAI message `content` field. When images are present,
+/// populates `parts_out` with structured `tokenizer.ContentPart`s so user text remains
+/// anti-injection safe while images emit native `<|vision_start|><|image_pad|><|vision_end|>`
+/// control tokens (`#67`).
 fn extractMessageContent(
     gpa: Allocator,
+    io: ?std.Io,
     val: ?std.json.Value,
     raw_images: ?*std.ArrayList(vision.RgbImage),
     parts_out: ?*std.ArrayList(tokenizer.ContentPart),
-) (Allocator.Error || vision.image.Error)!?[]u8 {
+    media_store: ?*media_store_mod.MediaStore,
+) media_store_mod.ResolveError!?[]u8 {
     const v = val orelse return null;
     switch (v) {
         .null => return null,
@@ -343,7 +347,12 @@ fn extractMessageContent(
                             },
                             else => return error.InvalidImage,
                         };
-                        var rgb = try vision.image.decodeDataUri(gpa, url);
+                        var rgb = if (io) |io_val|
+                            try media_store_mod.resolveImageUrl(media_store, io_val, gpa, url)
+                        else if (media_store_mod.isMediaUri(url))
+                            return error.MediaNotFound
+                        else
+                            try vision.image.decodeDataUri(gpa, url);
                         errdefer rgb.deinit(gpa);
                         try imgs.append(gpa, rgb);
                         if (parts_out) |po| try po.append(gpa, .image);
@@ -377,18 +386,44 @@ fn extractMessageContent(
 /// Extracts plain UTF-8 text from an OpenAI message `content` field (string,
 /// array of `{"type":"text","text":"..."}` parts, or null).
 pub fn extractMessageText(gpa: Allocator, val: ?std.json.Value) Allocator.Error!?[]u8 {
-    return extractMessageContent(gpa, val, null, null) catch |err| switch (err) {
+    return extractMessageContent(gpa, null, val, null, null, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable,
     };
 }
 
-/// Converts OpenAI JSON messages into tokenizer `ChatMessage`s and decoded `RgbImage`s.
+/// Converts OpenAI JSON messages into tokenizer `ChatMessage`s and decoded `RgbImage`s
+/// (inline data URIs only; use `buildChatMessagesWithMedia` to resolve `neutrino://media/<sha256>`).
 pub fn buildChatMessages(
     gpa: Allocator,
     raw_msgs: []const MessageJson,
     raw_images: ?*std.ArrayList(vision.RgbImage),
 ) (Allocator.Error || vision.image.Error)!OwnedChatMessages {
+    return buildChatMessagesInner(gpa, null, raw_msgs, raw_images, null) catch |err| switch (err) {
+        error.MediaNotFound, error.InvalidMediaUri => error.InvalidImage,
+        else => |e| e,
+    };
+}
+
+/// Converts OpenAI JSON messages into tokenizer `ChatMessage`s and decoded `RgbImage`s,
+/// resolving both inline data URIs and lightweight `neutrino://media/<sha256>` handles (`#159`).
+pub fn buildChatMessagesWithMedia(
+    gpa: Allocator,
+    io: std.Io,
+    raw_msgs: []const MessageJson,
+    raw_images: ?*std.ArrayList(vision.RgbImage),
+    media_store: ?*media_store_mod.MediaStore,
+) media_store_mod.ResolveError!OwnedChatMessages {
+    return buildChatMessagesInner(gpa, io, raw_msgs, raw_images, media_store);
+}
+
+fn buildChatMessagesInner(
+    gpa: Allocator,
+    io: ?std.Io,
+    raw_msgs: []const MessageJson,
+    raw_images: ?*std.ArrayList(vision.RgbImage),
+    media_store: ?*media_store_mod.MediaStore,
+) media_store_mod.ResolveError!OwnedChatMessages {
     var result: OwnedChatMessages = .{
         .msgs = try gpa.alloc(tokenizer.ChatMessage, raw_msgs.len),
     };
@@ -397,7 +432,7 @@ pub fn buildChatMessages(
     for (raw_msgs, result.msgs) |src, *dst| {
         var parts_list: std.ArrayList(tokenizer.ContentPart) = .empty;
         errdefer parts_list.deinit(gpa);
-        const content_slice: []const u8 = if (try extractMessageContent(gpa, src.content, raw_images, &parts_list)) |owned_txt| blk: {
+        const content_slice: []const u8 = if (try extractMessageContent(gpa, io, src.content, raw_images, &parts_list, media_store)) |owned_txt| blk: {
             try result.owned.append(gpa, owned_txt);
             break :blk owned_txt;
         } else "";

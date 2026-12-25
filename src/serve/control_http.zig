@@ -14,6 +14,7 @@ const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const llm_backend = @import("llm_backend.zig");
+const media_store_mod = @import("media_store.zig");
 
 const Allocator = std.mem.Allocator;
 const Config = hub_mod.Config;
@@ -381,7 +382,7 @@ fn formatCapabilitiesJsonWithCaps(
     try out.print(
         gpa,
         "}},\"audio\":{{\"stt\":{},\"tts\":{},\"jev\":{}}}," ++
-            "\"vision\":{{\"vqa_score\":{},\"vqa_score_batch\":{}}}," ++
+            "\"vision\":{{\"vqa_score\":{},\"vqa_score_batch\":{},\"media_refs\":true,\"media_uri_prefix\":\"{s}\",\"media_endpoint\":\"/v1/media\"}}," ++
             "\"rag\":{{\"embeddings\":{},\"rerank\":{}}}," ++
             "\"guard\":{{\"prompt_injection\":{}}}," ++
             "\"image\":{{",
@@ -391,6 +392,7 @@ fn formatCapabilitiesJsonWithCaps(
             config.audio_ctx.decide != null,
             caps.vqa_score,
             caps.vqa_score_batch,
+            media_store_mod.uri_prefix,
             config.rag_ctx.hasEmbed(),
             config.rag_ctx.hasRerank(),
             config.guard_ctx.isEnabled(),
@@ -803,11 +805,13 @@ pub fn handleVramWorkflows(
 /// Handles `/v1/sessions` (list, create, fork, merge, delete).
 pub fn handleSessions(
     gpa: Allocator,
+    io: std.Io,
     backend: LlmBackend,
     config: Config,
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
+    media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (method == .GET and std.mem.eql(u8, path, "/v1/sessions")) {
         switch (backend.runControl(.list_sessions) orelse .none) {
@@ -860,10 +864,18 @@ pub fn handleSessions(
                 try transport.respondError(req, .bad_request, "messages must not be empty");
                 return;
             }
-            var built = openai.buildChatMessages(gpa, raw_msgs, &raw_images) catch |err| switch (err) {
+            var built = openai.buildChatMessagesWithMedia(gpa, io, raw_msgs, &raw_images, media_store) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.MediaNotFound => {
+                    try media_store_mod.respondCodedError(req, .bad_request, "media_not_found", "media handle not found (re-upload via POST /v1/media)");
+                    return;
+                },
+                error.InvalidMediaUri => {
+                    try media_store_mod.respondCodedError(req, .bad_request, "invalid_media_uri", "invalid neutrino://media/<sha256> URI (expected 64 hex chars)");
+                    return;
+                },
                 else => {
-                    try transport.respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                    try transport.respondError(req, .bad_request, "invalid or unsupported image in image_url (supported: neutrino://media/<sha256>, base64 PNG, baseline JPEG, BMP, PPM)");
                     return;
                 },
             };
@@ -1239,6 +1251,9 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
     const root = parsed.value.object;
     try std.testing.expect(root.get("llm").?.object.get("vision").?.bool);
     try std.testing.expect(root.get("vision").?.object.get("vqa_score").?.bool);
+    try std.testing.expect(root.get("vision").?.object.get("media_refs").?.bool);
+    try std.testing.expectEqualStrings("neutrino://media/", root.get("vision").?.object.get("media_uri_prefix").?.string);
+    try std.testing.expectEqualStrings("/v1/media", root.get("vision").?.object.get("media_endpoint").?.string);
     const img = root.get("image").?.object;
     try std.testing.expect(img.get("enabled").?.bool);
     try std.testing.expectEqualStrings("qwen-image-2.1-turbo", img.get("default_model").?.string);

@@ -14,6 +14,7 @@ const std = @import("std");
 const image_gen = @import("image_gen");
 const openai = @import("openai.zig");
 const transport = @import("http_transport.zig");
+const media_store_mod = @import("media_store.zig");
 const Allocator = std.mem.Allocator;
 
 const readBodyLimited = transport.readBodyLimited;
@@ -128,13 +129,14 @@ pub fn dispatch(
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
+    media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (method == .POST and std.mem.eql(u8, path, "/v1/images/generations")) {
-        try handleImageRequest(gpa, io, ctx, req, false);
+        try handleImageRequest(gpa, io, ctx, req, false, media_store);
         return;
     }
     if (method == .POST and std.mem.eql(u8, path, "/v1/images/edits")) {
-        try handleImageRequest(gpa, io, ctx, req, true);
+        try handleImageRequest(gpa, io, ctx, req, true, media_store);
         return;
     }
     try respondJsonError(gpa, req, .not_found, "unknown image endpoint");
@@ -146,6 +148,7 @@ fn handleImageRequest(
     ctx: ImageContext,
     req: *std.http.Server.Request,
     is_edit: bool,
+    media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (!ctx.hasAny()) {
         try respondJsonError(gpa, req, .not_implemented, "no image generation model loaded (start neutrino-serve with --image-dit/--image-te/--image-vae/--image-tokenizer)");
@@ -194,18 +197,40 @@ fn handleImageRequest(
                     try respondJsonError(gpa, req, .bad_request, "each element of `images` must be a string");
                     return;
                 }
-                const decoded = decodeBase64OrDataUri(gpa, item.string) catch {
-                    try respondJsonError(gpa, req, .bad_request, "invalid base64 image in `images`");
-                    return;
+                const decoded = media_store_mod.resolveImageRawBytes(media_store, io, gpa, item.string) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.MediaNotFound => {
+                        try media_store_mod.respondCodedError(req, .bad_request, "media_not_found", "media handle not found (re-upload via POST /v1/media)");
+                        return;
+                    },
+                    error.InvalidMediaUri => {
+                        try media_store_mod.respondCodedError(req, .bad_request, "invalid_media_uri", "invalid neutrino://media/<sha256> URI (expected 64 hex chars)");
+                        return;
+                    },
+                    else => {
+                        try respondJsonError(gpa, req, .bad_request, "invalid base64 image in `images`");
+                        return;
+                    },
                 };
                 try ref_owned.append(gpa, decoded);
                 try ref_slices.append(gpa, decoded);
             }
         } else if (parsed.value.object.get("image")) |img_val| {
             if (img_val == .string) {
-                const decoded = decodeBase64OrDataUri(gpa, img_val.string) catch {
-                    try respondJsonError(gpa, req, .bad_request, "invalid base64 image in `image`");
-                    return;
+                const decoded = media_store_mod.resolveImageRawBytes(media_store, io, gpa, img_val.string) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.MediaNotFound => {
+                        try media_store_mod.respondCodedError(req, .bad_request, "media_not_found", "media handle not found (re-upload via POST /v1/media)");
+                        return;
+                    },
+                    error.InvalidMediaUri => {
+                        try media_store_mod.respondCodedError(req, .bad_request, "invalid_media_uri", "invalid neutrino://media/<sha256> URI (expected 64 hex chars)");
+                        return;
+                    },
+                    else => {
+                        try respondJsonError(gpa, req, .bad_request, "invalid base64 image in `image`");
+                        return;
+                    },
                 };
                 try ref_owned.append(gpa, decoded);
                 try ref_slices.append(gpa, decoded);
@@ -277,7 +302,15 @@ fn handleImageRequest(
                 _ = std.base64.standard.Encoder.encode(b64, it.png_bytes);
                 try out.appendSlice(gpa, "{\"b64_json\":\"");
                 try out.appendSlice(gpa, b64);
-                try out.print(gpa, "\",\"seed\":{d}}}", .{it.seed});
+                try out.print(gpa, "\",\"seed\":{d}", .{it.seed});
+                if (media_store) |ms| {
+                    if (ms.putGeneratedBytes(io, it.png_bytes, res.width, res.height)) |digest| {
+                        const hex = media_store_mod.formatHex(digest);
+                        const uri = media_store_mod.formatMediaUri(digest);
+                        try out.print(gpa, ",\"media_id\":\"{s}\",\"media_url\":\"{s}\"", .{ &hex, &uri });
+                    }
+                }
+                try out.append(gpa, '}');
             }
             try out.print(
                 gpa,

@@ -105,9 +105,9 @@ pub fn decode(gpa: Allocator, bytes: []const u8) Error!RgbImage {
     return error.UnsupportedFormat;
 }
 
-/// Decode a `data:image/...;base64,<payload>` URI (or raw base64 bytes) into an
-/// owned 8-bit RGB image.
-pub fn decodeDataUri(gpa: Allocator, uri: []const u8) Error!RgbImage {
+/// Decode a `data:image/...;base64,<payload>` URI (or raw base64 bytes) into its
+/// raw encoded image byte slice (`PNG`, `JPEG`, `BMP`, `PPM`). Caller owns the returned slice.
+pub fn decodeDataUriRaw(gpa: Allocator, uri: []const u8) Error![]u8 {
     var payload = std.mem.trim(u8, uri, " \t\r\n");
     if (std.mem.startsWith(u8, payload, "data:")) {
         const comma = std.mem.findScalar(u8, payload, ',') orelse return error.InvalidBase64;
@@ -124,8 +124,16 @@ pub fn decodeDataUri(gpa: Allocator, uri: []const u8) Error!RgbImage {
     const decoder = std.base64.standard.Decoder;
     const dec_len = decoder.calcSizeForSlice(clean.items) catch return error.InvalidBase64;
     const raw = try gpa.alloc(u8, dec_len);
-    defer gpa.free(raw);
+    errdefer gpa.free(raw);
     decoder.decode(raw, clean.items) catch return error.InvalidBase64;
+    return raw;
+}
+
+/// Decode a `data:image/...;base64,<payload>` URI (or raw base64 bytes) into an
+/// owned 8-bit RGB image.
+pub fn decodeDataUri(gpa: Allocator, uri: []const u8) Error!RgbImage {
+    const raw = try decodeDataUriRaw(gpa, uri);
+    defer gpa.free(raw);
     return decode(gpa, raw);
 }
 

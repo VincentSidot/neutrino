@@ -15,6 +15,7 @@ const openai = @import("openai.zig");
 const transport = @import("http_transport.zig");
 const scheduler = @import("scheduler.zig");
 const llm_backend = @import("llm_backend.zig");
+const media_store_mod = @import("media_store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -209,6 +210,7 @@ pub fn handleScore(
     backend: anytype,
     req: *std.http.Server.Request,
     req_id: u64,
+    media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (!backend.hasVision()) {
         try transport.respondError(req, .not_implemented, "vision scoring requires multi-client build started with --mmproj <mmproj.gguf>");
@@ -270,10 +272,18 @@ pub fn handleScore(
 
     for (raw_b64_list, 0..) |b64_img, img_idx| {
         // Decode image once on `gpa` so ownership can transfer to `MultiClientHub.generate`.
-        var base_img = vision.image.decodeDataUri(gpa, b64_img) catch |err| switch (err) {
+        var base_img = media_store_mod.resolveImageUrl(media_store, io, gpa, b64_img) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.MediaNotFound => {
+                try media_store_mod.respondCodedError(req, .bad_request, "media_not_found", "media handle not found (re-upload via POST /v1/media)");
+                return;
+            },
+            error.InvalidMediaUri => {
+                try media_store_mod.respondCodedError(req, .bad_request, "invalid_media_uri", "invalid neutrino://media/<sha256> URI (expected 64 hex chars)");
+                return;
+            },
             else => {
-                try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: neutrino://media/<sha256>, base64 PNG, baseline JPEG, BMP, PPM)");
                 return;
             },
         };
@@ -424,6 +434,7 @@ pub fn handleScoreBackend(
     backend: llm_backend.LlmBackend,
     req: *std.http.Server.Request,
     req_id: u64,
+    media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     const model_lease = backend.ensureModelLoaded(null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -490,10 +501,18 @@ pub fn handleScoreBackend(
             gpa.free(decoded);
         }
         for (raw_b64_list) |b64_img| {
-            decoded[decoded_cnt] = vision.image.decodeDataUri(gpa, b64_img) catch |err| switch (err) {
+            decoded[decoded_cnt] = media_store_mod.resolveImageUrl(media_store, io, gpa, b64_img) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.MediaNotFound => {
+                    try media_store_mod.respondCodedError(req, .bad_request, "media_not_found", "media handle not found (re-upload via POST /v1/media)");
+                    return;
+                },
+                error.InvalidMediaUri => {
+                    try media_store_mod.respondCodedError(req, .bad_request, "invalid_media_uri", "invalid neutrino://media/<sha256> URI (expected 64 hex chars)");
+                    return;
+                },
                 else => {
-                    try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: base64 PNG, baseline JPEG, BMP, PPM)");
+                    try transport.respondError(req, .bad_request, "invalid or unsupported image (supported: neutrino://media/<sha256>, base64 PNG, baseline JPEG, BMP, PPM)");
                     return;
                 },
             };
@@ -548,7 +567,7 @@ pub fn handleScoreBackend(
         try handleScore(gpa, io, Qwen4ScoreShim{
             .backend = backend,
             .tok_ptr = tok_ptr,
-        }, req, req_id);
+        }, req, req_id, media_store);
         return;
     }
 

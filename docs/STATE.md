@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-20.
+2026-12-25.
 
 ## Where the project is
 
@@ -28,11 +28,16 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    (`/`), and live metrics (`/metrics`).
 2. **Multimodal Auxiliary GPU Stack (all `0 MiB` VRAM at rest under
    `VramArbiter`)**:
-   - **Vision (`--mmproj`, `#67`, `#113`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`
+   - **Vision (`--mmproj`, `#67`, `#113`, `#159`, `49e6f18`)**: INT8 `RHT128` + `IMMA.16832`
      27L ViT + FP16 `HMMA.16816` FlashAttn + M-RoPE (`6.14×` faster, `-47 %`
-     VRAM vs BF16), plus native 1-pass `VQAScore` (`POST /v1/vision/score`,
+     VRAM vs BF16), native 1-pass `VQAScore` (`POST /v1/vision/score`,
      shared image KV prefix + direct `"Yes"`/`"No"` logit readout, `0 MiB`
-     extra VRAM, advertised via `vision.vqa_score` in `GET /v1/capabilities`).
+     extra VRAM, advertised via `vision.vqa_score` in `GET /v1/capabilities`),
+     and content-addressed host-RAM media handles (`POST /v1/media`,
+     `GET|HEAD|DELETE /v1/media/<sha256>`, `neutrino://media/<sha256>` in
+     `/v1/chat/completions`, `/v1/sessions`, `/v1/vision/score`, and
+     `/v1/images/edits`, advertised via `vision.media_refs` with `0` KV prefix
+     invalidation).
    - **STT (`--stt-model`, `#73`)**: Cohere Transcribe 2.0 Nano (`Q4_K`/`Q8_0`,
      24L FastConformer + 4L GQA, `POST /v1/audio/transcriptions`).
    - **Streaming TTS (`--tts-dir`, `#74`, `#80`, `#104`, `#105`, `cbb19fe`)**: VoXtream3 +

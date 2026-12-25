@@ -1,7 +1,7 @@
 ---
 id: 159
 title: Support lightweight image references (file:// or sha256 media handles) in /v1/chat/completions image_url to avoid 32 MiB base64 blowup with zero KV invalidation
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: tau-integration
@@ -33,14 +33,15 @@ Support lightweight image references in `image_url.url` for local/trusted client
 
 ### Acceptance Criteria
 
-- [ ] `POST /v1/chat/completions` resolves lightweight image references (`neutrino://media/<sha256>` and/or loopback-guarded `file://`) inside `image_url.url`.
-- [ ] Prefix hash / KV cache key is identical whether an image is provided inline or via reference (verified by unit test: 0 KV invalidation across turns).
-- [ ] `GET /v1/capabilities` advertises the new capability flag for `tau #31`.
-- [ ] Multi-turn sessions with 10+ `1024x1024` images stay well below 1 MiB per `/v1/chat/completions` request body.
+- [x] `POST /v1/chat/completions` resolves lightweight image references (`neutrino://media/<sha256>` and/or loopback-guarded `file://`) inside `image_url.url`.
+- [x] Prefix hash / KV cache key is identical whether an image is provided inline or via reference (verified by unit test: 0 KV invalidation across turns).
+- [x] `GET /v1/capabilities` advertises the new capability flag for `tau #31`.
+- [x] Multi-turn sessions with 10+ `1024x1024` images stay well below 1 MiB per `/v1/chat/completions` request body.
 
 ## Log
 
 - 2026-12-25 created (OPEN) — paired with `tau #31`
+- 2026-12-25 OPEN -> CLOSED: Implemented content-addressed MediaStore (POST /v1/media, GET|HEAD|DELETE /v1/media/<sha256>, neutrino://media/<sha256>) across /v1/chat/completions, /v1/sessions, /v1/vision/score, and /v1/images/* with vision.media_refs capability advertisement and verified 0 KV invalidation across inline-to-handle turns.
 
 ## Attachments
 

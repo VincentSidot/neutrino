@@ -350,6 +350,36 @@ pub fn dispatchRequestWithCancel(
         return;
     }
 
+    if (method == .GET and (std.mem.eql(u8, path, "/manifest.webmanifest") or std.mem.eql(u8, path, "/manifest.json"))) {
+        try req.respond(control_http.pwa_manifest, .{ .status = .ok, .extra_headers = &transport.manifest_headers });
+        return;
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/sw.js")) {
+        try req.respond(control_http.pwa_sw_js, .{ .status = .ok, .extra_headers = &transport.js_headers });
+        return;
+    }
+
+    if (method == .GET and (std.mem.eql(u8, path, "/apple-touch-icon.png") or
+        std.mem.eql(u8, path, "/apple-touch-icon-precomposed.png") or
+        std.mem.eql(u8, path, "/apple-touch-icon-180x180.png") or
+        std.mem.eql(u8, path, "/apple-touch-icon-180x180-precomposed.png") or
+        std.mem.eql(u8, path, "/favicon.ico")))
+    {
+        try req.respond(control_http.pwa_apple_icon, .{ .status = .ok, .extra_headers = &transport.png_icon_headers });
+        return;
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/icon-192.png")) {
+        try req.respond(control_http.pwa_icon_192, .{ .status = .ok, .extra_headers = &transport.png_icon_headers });
+        return;
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/icon-512.png")) {
+        try req.respond(control_http.pwa_icon_512, .{ .status = .ok, .extra_headers = &transport.png_icon_headers });
+        return;
+    }
+
     if (method == .GET and std.mem.eql(u8, path, "/metrics")) {
         const accept_hdr = transport.findRequestHeader(req, "accept");
         const wants_html = query.len == 0 and accept_hdr != null and std.mem.find(u8, accept_hdr.?, "text/html") != null;

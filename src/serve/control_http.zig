@@ -26,6 +26,21 @@ pub const ui_html: []const u8 = @embedFile("ui.html");
 /// Embedded live metrics dashboard served on `GET /metrics`.
 pub const metrics_html: []const u8 = @embedFile("metrics.html");
 
+/// Embedded PWA Web App Manifest served on `GET /manifest.webmanifest`.
+pub const pwa_manifest: []const u8 = @embedFile("pwa/manifest.webmanifest");
+
+/// Embedded PWA Service Worker served on `GET /sw.js`.
+pub const pwa_sw_js: []const u8 = @embedFile("pwa/sw.js");
+
+/// Embedded 180×180 Apple Touch Icon PNG served on `GET /apple-touch-icon.png`.
+pub const pwa_apple_icon: []const u8 = @embedFile("pwa/apple-touch-icon.png");
+
+/// Embedded 192×192 PWA icon PNG served on `GET /icon-192.png`.
+pub const pwa_icon_192: []const u8 = @embedFile("pwa/icon-192.png");
+
+/// Embedded 512×512 PWA icon PNG served on `GET /icon-512.png`.
+pub const pwa_icon_512: []const u8 = @embedFile("pwa/icon-512.png");
+
 /// Serves an embedded HTML page, checking `config.ui_dir` first for live overrides (`#64`).
 pub fn respondUiFile(
     gpa: Allocator,
@@ -1247,4 +1262,26 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
     const parsed_no_vis = try std.json.parseFromSlice(std.json.Value, gpa, json_no_vis, .{});
     defer parsed_no_vis.deinit();
     try std.testing.expect(!parsed_no_vis.value.object.get("vision").?.object.get("vqa_score").?.bool);
+}
+
+test "embedded PWA manifest, service worker, PNG icons, and mobile UI are valid" {
+    const gpa = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, pwa_manifest, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("neutrino", root.get("name").?.string);
+    try std.testing.expectEqualStrings("standalone", root.get("display").?.string);
+    try std.testing.expectEqualStrings("/", root.get("start_url").?.string);
+    try std.testing.expect(root.get("icons").?.array.items.len >= 2);
+
+    const png_magic = "\x89PNG\r\n\x1a\n";
+    try std.testing.expect(std.mem.startsWith(u8, pwa_apple_icon, png_magic));
+    try std.testing.expect(std.mem.startsWith(u8, pwa_icon_192, png_magic));
+    try std.testing.expect(std.mem.startsWith(u8, pwa_icon_512, png_magic));
+    try std.testing.expect(std.mem.find(u8, pwa_sw_js, "/v1/") != null);
+    try std.testing.expect(std.mem.find(u8, ui_html, "/manifest.webmanifest") != null);
+    try std.testing.expect(std.mem.find(u8, ui_html, "/apple-touch-icon.png") != null);
+    try std.testing.expect(std.mem.find(u8, ui_html, "viewport-fit=cover") != null);
+    try std.testing.expect(std.mem.find(u8, ui_html, "/v1/models/load") != null);
+    try std.testing.expect(std.mem.find(u8, ui_html, "/v1/images/generations") != null);
 }

@@ -37,6 +37,25 @@ pub const html_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "cache-control", .value = "no-cache" },
 };
 
+/// Web App Manifest response headers (`GET /manifest.webmanifest`).
+pub const manifest_headers = cors_headers ++ [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/manifest+json; charset=utf-8" },
+    .{ .name = "cache-control", .value = "no-cache" },
+};
+
+/// Service Worker JavaScript response headers (`GET /sw.js`).
+pub const js_headers = cors_headers ++ [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/javascript; charset=utf-8" },
+    .{ .name = "cache-control", .value = "no-cache" },
+    .{ .name = "service-worker-allowed", .value = "/" },
+};
+
+/// Static PNG icon response headers (`GET /icon-*.png`, `/apple-touch-icon.png`).
+pub const png_icon_headers = cors_headers ++ [_]std.http.Header{
+    .{ .name = "content-type", .value = "image/png" },
+    .{ .name = "cache-control", .value = "public, max-age=86400" },
+};
+
 /// Prometheus text exposition headers (`GET /metrics?autoload=false&model=...`, `#149`).
 pub const prometheus_headers = cors_headers ++ [_]std.http.Header{
     .{ .name = "content-type", .value = "text/plain; version=0.0.4; charset=utf-8" },

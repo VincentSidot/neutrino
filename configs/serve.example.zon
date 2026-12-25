@@ -29,6 +29,7 @@
     // .nemochonk_mtp = 2, // 0 = off, 1..3 = native lossless MTP speculative depth
     // .nemochonk_cold_policy = "max", // "silent" (0 CPU), "balanced" (3-4 cores), or "max"
     // .nemochonk_kv_mode = "auto", // "auto", "f16", "q8_0", or "sealkv_q4_1"
+    // .dflash_path = "~/.local/share/neutrino/dflash/dflash2.gguf", // optional DFlash-2 block-diffusion drafter
     // --- Generic LoRA Adapter (PEFT dir or GGUF LoRA, `#153`) ---
     // .lora = "~/.local/share/neutrino/loras/<adapter-dir-or-gguf>",
     // .lora_scale = 1.0, // 0.0 = identity bypass, 1.0 = nominal

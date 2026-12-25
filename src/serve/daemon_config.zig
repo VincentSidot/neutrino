@@ -22,6 +22,7 @@ const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
 const config = @import("config.zig");
+const config_io = @import("config_io.zig");
 
 const log = std.log.scoped(.serve_daemon);
 const Allocator = std.mem.Allocator;
@@ -558,26 +559,7 @@ pub fn parseDaemonAndModels(
 }
 
 fn readFileAll(aa: Allocator, io: std.Io, path: []const u8, log_errors: bool) config.Error![]u8 {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| {
-        if (log_errors) log.err("failed to open config '{s}': {t}", .{ path, err });
-        return error.ConfigReadFailed;
-    };
-    defer file.close(io);
-    const st = file.stat(io) catch |err| {
-        if (log_errors) log.err("failed to stat config '{s}': {t}", .{ path, err });
-        return error.ConfigReadFailed;
-    };
-    if (st.size > 4 * 1024 * 1024) {
-        if (log_errors) log.err("config '{s}' exceeds 4 MiB limit ({d} bytes)", .{ path, st.size });
-        return error.InvalidConfig;
-    }
-    const buf = try aa.alloc(u8, @intCast(st.size));
-    const n = file.readPositionalAll(io, buf, 0) catch |err| {
-        if (log_errors) log.err("failed to read config '{s}': {t}", .{ path, err });
-        return error.ConfigReadFailed;
-    };
-    if (n != buf.len) return error.ConfigReadFailed;
-    return buf;
+    return config_io.readFileAll(aa, io, path, 4 * 1024 * 1024, log_errors);
 }
 
 fn parseStructBytes(
@@ -588,46 +570,10 @@ fn parseStructBytes(
     bytes: []const u8,
     log_errors: bool,
 ) config.Error!T {
-    const fmt = config.detectFormat(path_hint, bytes) orelse {
-        if (log_errors) log.err("cannot detect config format for '{s}' (expected .zon or .json)", .{path_hint});
-        return error.InvalidConfig;
-    };
-    return switch (fmt) {
-        .zon => blk: {
-            const z = try aa.dupeSentinel(u8, bytes, 0);
-            var diagnostics: std.zon.parse.Diagnostics = undefined;
-            break :blk std.zon.parse.fromSlice(T, .{
-                .gpa = gpa,
-                .arena = aa,
-                .source = z,
-                .diagnostics = &diagnostics,
-            }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.ParseZon => {
-                    if (log_errors) {
-                        log.err("invalid ZON config '{s}':\n{f}", .{ path_hint, diagnostics.fmt(path_hint) });
-                    }
-                    return error.InvalidConfig;
-                },
-            };
-        },
-        .json => std.json.parseFromSliceLeaky(T, aa, bytes, .{
-            .ignore_unknown_fields = false,
-            .allocate = .alloc_always,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                if (log_errors) log.err("invalid JSON config '{s}' ({t})", .{ path_hint, err });
-                return error.InvalidConfig;
-            },
-        },
-    };
+    return config_io.parseStructBytes(T, gpa, aa, path_hint, bytes, log_errors);
 }
 
-fn expandOpt(aa: Allocator, p: ?[]const u8, home: ?[]const u8) Allocator.Error!?[]const u8 {
-    const v = p orelse return null;
-    return try config.expandTilde(aa, v, home);
-}
+const expandOpt = config_io.expandOptionalTilde;
 
 fn resolveRelativeDir(aa: Allocator, daemon_path: []const u8, models_dir: []const u8) Allocator.Error![]const u8 {
     if (std.Io.Dir.path.isAbsolute(models_dir)) return models_dir;
@@ -782,25 +728,10 @@ fn resolveModelPreset(
             return error.InvalidConfig;
         }
         const ctx = nc.ctx orelse 1_048_576;
-        if (ctx < 512 or ctx > 1_048_576) {
-            if (log_errors) log.err("model '{s}' ({s}): nemochonk.ctx ({d}) must be in 512..1048576", .{ raw.id, source_path, ctx });
-            return error.InvalidConfig;
-        }
         const mtp = nc.mtp orelse 3;
-        if (mtp > 3) {
-            if (log_errors) log.err("model '{s}' ({s}): nemochonk.mtp ({d}) must be in 0..3", .{ raw.id, source_path, mtp });
-            return error.InvalidConfig;
-        }
         const cold_pol = nc.cold_policy orelse "max";
-        if (!std.mem.eql(u8, cold_pol, "silent") and !std.mem.eql(u8, cold_pol, "balanced") and !std.mem.eql(u8, cold_pol, "max")) {
-            if (log_errors) log.err("model '{s}' ({s}): invalid nemochonk.cold_policy '{s}'", .{ raw.id, source_path, cold_pol });
-            return error.InvalidConfig;
-        }
         const kv_m = nc.kv_mode orelse "auto";
-        if (!std.mem.eql(u8, kv_m, "auto") and !std.mem.eql(u8, kv_m, "f16") and !std.mem.eql(u8, kv_m, "q8_0") and !std.mem.eql(u8, kv_m, "sealkv_q4_1")) {
-            if (log_errors) log.err("model '{s}' ({s}): invalid nemochonk.kv_mode '{s}'", .{ raw.id, source_path, kv_m });
-            return error.InvalidConfig;
-        }
+        try config_io.validateNemoChonkParams(ctx, mtp, cold_pol, kv_m, source_path, log_errors);
         const nc_lora_mode: weights.lora.ApplyMode = if (nc.lora_mode) |ms|
             weights.lora.ApplyMode.parse(ms) orelse {
                 if (log_errors) log.err("model '{s}' ({s}): invalid nemochonk.lora_mode '{s}'", .{ raw.id, source_path, ms });

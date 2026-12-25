@@ -1,7 +1,7 @@
 ---
 id: 165
 title: Unify single-model config.zig and daemon_config.zig parsers, shared schemas & validation
-status: OPEN
+status: CLOSED
 priority: high
 area: serve
 target: refactor-dedup
@@ -16,13 +16,14 @@ Eliminate ~300–350 LOC of duplicated configuration schemas, ZON/JSON parsers, 
 2. Factor shared config validation (`validateNemoChonkParams`, `parseLoraMode`, `parsePleMode`) and common server/VRAM/auxiliary path fields (and sync `dflash_path` drift in `FileConfig` / `configs/serve.example.zon`).
 
 ### Acceptance Criteria
-- [ ] `src/serve/config.zig` drops cleanly below the 1,500 L QA ceiling (`1,505 L -> <= 1,350 L`).
-- [ ] Shared ZON/JSON struct parser and validation helpers used by both `config.zig` and `daemon_config.zig`.
-- [ ] `tools/doc_drift.py --strict`, `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
+- [x] `src/serve/config.zig` drops cleanly below the 1,500 L QA ceiling (`1,505 L -> <= 1,350 L`).
+- [x] Shared ZON/JSON struct parser and validation helpers used by both `config.zig` and `daemon_config.zig`.
+- [x] `tools/doc_drift.py --strict`, `zig build fmt`, `zig build lint`, `zig build test` pass cleanly.
 
 ## Log
 
 - 2026-12-25 created (OPEN)
+- 2026-12-25 OPEN -> CLOSED: Extracted shared src/serve/config_io.zig (ZON/JSON generic struct parser, tilde expansion, file I/O, NemoChonk validation), wired dflash_path + --nemochonk-g8i8-dir in config.zig, and brought config.zig (1,441 L) under the 1,500 L QA ceiling.
 
 ## Attachments
 

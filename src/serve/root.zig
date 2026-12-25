@@ -1,6 +1,8 @@
 //! Serving layer for neutrino: token sampling, stateful single-client and
 //! continuous-batching inference sessions, and the OpenAI-compatible HTTP/SSE server.
 
+/// Shared ZON/JSON config file I/O, tilde expansion, and validation (`#165`).
+pub const config_io = @import("config_io.zig");
 /// Configuration loader (`--config <path>` ZON/JSON + CLI overrides, `#81`).
 pub const config = @import("config.zig");
 /// Split daemon + per-model `models.d/*.zon` configuration loader (`#147`).
@@ -87,6 +89,7 @@ pub const model_manager = @import("model_manager.zig");
 pub const http = @import("http.zig");
 
 test {
+    _ = config_io;
     _ = config;
     _ = daemon_config;
     _ = model_manager;

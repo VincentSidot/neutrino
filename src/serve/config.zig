@@ -11,6 +11,7 @@ const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
 const log_mod = @import("log.zig");
+const config_io = @import("config_io.zig");
 
 const log = std.log.scoped(.serve);
 
@@ -27,10 +28,7 @@ pub const Error = error{
 };
 
 /// Config file format supported by `--config`.
-pub const Format = enum {
-    zon,
-    json,
-};
+pub const Format = config_io.Format;
 
 /// Schema accepted inside `.zon` and `.json` config files.
 ///
@@ -58,6 +56,7 @@ pub const FileConfig = struct {
     nemochonk_mtp: ?u32 = null,
     nemochonk_cold_policy: ?[]const u8 = null,
     nemochonk_kv_mode: ?[]const u8 = null,
+    dflash_path: ?[]const u8 = null,
     lora: ?[]const u8 = null,
     lora_scale: ?f32 = null,
     lora_mode: ?[]const u8 = null,
@@ -235,37 +234,13 @@ pub fn parsePleMode(s: []const u8) ?weights.ple.Mode {
     return null;
 }
 
-/// Expands a leading `~` or `~/` using `home_dir`.
-///
-/// Leaves paths without a leading `~`, `~user/...` paths, and all paths when
-/// `home_dir` is null/empty unchanged.
-pub fn expandTilde(arena: std.mem.Allocator, path: []const u8, home_dir: ?[]const u8) error{OutOfMemory}![]const u8 {
-    const home = home_dir orelse return path;
-    if (home.len == 0 or path.len == 0 or path[0] != '~') return path;
-    if (path.len == 1) return try arena.dupe(u8, home);
-    if (path[1] != '/') return path;
-
-    const trimmed_home = std.mem.trimEnd(u8, home, "/");
-    return arena.print("{s}{s}", .{ trimmed_home, path[1..] });
-}
-
-fn expandOptionalTilde(arena: std.mem.Allocator, path: ?[]const u8, home_dir: ?[]const u8) error{OutOfMemory}!?[]const u8 {
-    const p = path orelse return null;
-    return try expandTilde(arena, p, home_dir);
-}
+/// Expands a leading `~` or `~/` using `home_dir` (`config_io.expandTilde`, `#165`).
+pub const expandTilde = config_io.expandTilde;
+const expandOptionalTilde = config_io.expandOptionalTilde;
 
 /// Detects config format from the file extension (`.zon` / `.json`), falling
-/// back to inspecting the first non-whitespace token.
-pub fn detectFormat(path_hint: []const u8, bytes: []const u8) ?Format {
-    if (std.mem.endsWith(u8, path_hint, ".zon")) return .zon;
-    if (std.mem.endsWith(u8, path_hint, ".json")) return .json;
-
-    const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    if (trimmed[0] == '{') return .json;
-    if (trimmed[0] == '.' or (trimmed.len >= 2 and trimmed[0] == '/' and trimmed[1] == '/')) return .zon;
-    return null;
-}
+/// back to inspecting the first non-whitespace token (`config_io.detectFormat`, `#165`).
+pub const detectFormat = config_io.detectFormat;
 
 /// Parses a ZON config buffer into `FileConfig` (rejecting unknown fields).
 pub fn parseZon(
@@ -275,21 +250,7 @@ pub fn parseZon(
     source: [:0]const u8,
     log_errors: bool,
 ) Error!FileConfig {
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    return std.zon.parse.fromSlice(FileConfig, .{
-        .gpa = gpa,
-        .arena = arena,
-        .source = source,
-        .diagnostics = &diagnostics,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ParseZon => {
-            if (log_errors) {
-                log.err("invalid ZON config '{s}':\n{f}", .{ path_hint, diagnostics.fmt(path_hint) });
-            }
-            return error.InvalidConfig;
-        },
-    };
+    return config_io.parseZonStruct(FileConfig, gpa, arena, path_hint, source, log_errors);
 }
 
 /// Parses a JSON config buffer into `FileConfig` (rejecting unknown fields).
@@ -299,18 +260,7 @@ pub fn parseJson(
     source: []const u8,
     log_errors: bool,
 ) Error!FileConfig {
-    return std.json.parseFromSliceLeaky(FileConfig, arena, source, .{
-        .ignore_unknown_fields = false,
-        .allocate = .alloc_always,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            if (log_errors) {
-                log.err("invalid JSON config '{s}' ({t})", .{ path_hint, err });
-            }
-            return error.InvalidConfig;
-        },
-    };
+    return config_io.parseJsonStruct(FileConfig, arena, path_hint, source, log_errors);
 }
 
 /// Parses either ZON or JSON config bytes according to `path_hint` or content.
@@ -321,19 +271,7 @@ pub fn parseFileBytes(
     bytes: []const u8,
     log_errors: bool,
 ) Error!FileConfig {
-    const fmt = detectFormat(path_hint, bytes) orelse {
-        if (log_errors) {
-            log.err("unrecognized config format for '{s}' (expected .zon or .json)", .{path_hint});
-        }
-        return error.InvalidConfig;
-    };
-    return switch (fmt) {
-        .zon => blk: {
-            const z = try arena.dupeSentinel(u8, bytes, 0);
-            break :blk parseZon(gpa, arena, path_hint, z, log_errors);
-        },
-        .json => parseJson(arena, path_hint, bytes, log_errors),
-    };
+    return config_io.parseStructBytes(FileConfig, gpa, arena, path_hint, bytes, log_errors);
 }
 
 /// Applies non-null fields from `file_cfg` onto `cfg`, expanding `~/` on paths.
@@ -373,6 +311,7 @@ pub fn applyFileConfig(
     if (file_cfg.nemochonk_mtp) |v| cfg.nemochonk_mtp = v;
     if (file_cfg.nemochonk_cold_policy) |v| cfg.nemochonk_cold_policy = try arena.dupe(u8, v);
     if (file_cfg.nemochonk_kv_mode) |v| cfg.nemochonk_kv_mode = try arena.dupe(u8, v);
+    if (file_cfg.dflash_path) |v| cfg.dflash_path = try expandTilde(arena, v, home_dir);
     if (file_cfg.lora) |v| cfg.lora_path = try expandTilde(arena, v, home_dir);
     if (file_cfg.lora_scale) |v| cfg.lora_scale = v;
     if (file_cfg.lora_mode) |v| {
@@ -446,6 +385,7 @@ fn flagTakesValue(arg: []const u8) bool {
         "--vram-policy",
         "--prefill-chunk",
         "--nemochonk-dir",
+        "--nemochonk-g8i8-dir",
         "--nemochonk-ctx",
         "--nemochonk-mtp",
         "--nemochonk-cold-policy",
@@ -749,18 +689,14 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
         return failValidation(log_errors, "model path must not be empty", .{}, error.InvalidConfig);
     }
     if (cfg.nemochonk_dir != null) {
-        if (cfg.nemochonk_ctx < 512 or cfg.nemochonk_ctx > 1_048_576) {
-            return failValidation(log_errors, "--nemochonk-ctx ({d}) must be in 512..1048576", .{cfg.nemochonk_ctx}, error.InvalidConfig);
-        }
-        if (cfg.nemochonk_mtp > 3) {
-            return failValidation(log_errors, "--nemochonk-mtp ({d}) must be in 0..3", .{cfg.nemochonk_mtp}, error.InvalidConfig);
-        }
-        if (!std.mem.eql(u8, cfg.nemochonk_cold_policy, "max") and !std.mem.eql(u8, cfg.nemochonk_cold_policy, "balanced") and !std.mem.eql(u8, cfg.nemochonk_cold_policy, "silent")) {
-            return failValidation(log_errors, "--nemochonk-cold-policy ('{s}') must be silent, balanced, or max", .{cfg.nemochonk_cold_policy}, error.InvalidConfig);
-        }
-        if (!std.mem.eql(u8, cfg.nemochonk_kv_mode, "auto") and !std.mem.eql(u8, cfg.nemochonk_kv_mode, "f16") and !std.mem.eql(u8, cfg.nemochonk_kv_mode, "q8_0") and !std.mem.eql(u8, cfg.nemochonk_kv_mode, "sealkv_q4_1")) {
-            return failValidation(log_errors, "--nemochonk-kv-mode ('{s}') must be auto, f16, q8_0, or sealkv_q4_1", .{cfg.nemochonk_kv_mode}, error.InvalidConfig);
-        }
+        try config_io.validateNemoChonkParams(
+            cfg.nemochonk_ctx,
+            cfg.nemochonk_mtp,
+            cfg.nemochonk_cold_policy,
+            cfg.nemochonk_kv_mode,
+            "invalid configuration",
+            log_errors,
+        );
     }
     if (cfg.log_level) |spec| {
         _ = log_mod.Filter.parse(spec) catch {

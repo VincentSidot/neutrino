@@ -863,7 +863,7 @@ pub const NemoChonkBackend = struct {
                         .checkpoint_bytes = st.unique_bytes,
                         .max_checkpoint_bytes = st.max_host_bytes,
                     },
-                    .disk = if (self.adapter.disk_cache) |dc| disk_cache.Stats.fromCheckpointStore(dc.stats()) else .{},
+                    .disk = if (self.adapter.disk_cache) |dc| dc.stats() else .{},
                 } };
             },
             .evict_cache_namespace => |ns_hash| blk: {

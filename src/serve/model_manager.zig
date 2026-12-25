@@ -528,6 +528,8 @@ pub const ModelManagerBackend = struct {
             .lora_path = gl.lora_path,
             .lora_scale = gl.lora_scale,
             .lora_mode = gl.lora_mode,
+            .kv_disk_dir = d.kv_disk_dir,
+            .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
         });
         return .{ .glimmer = backend };
     }

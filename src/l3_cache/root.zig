@@ -1,0 +1,32 @@
+//! Shared L3 NVMe KV disk-cache engine (`#161`) used across Qwen4, NemoChonk,
+//! and Muse-Glimmer.
+//!
+//! - `blob_io.zig`: unified `Stats`, atomic scatter-gather `.tmp` + POSIX `rename`
+//!   writes, positional reads, `Wyhash` streaming, hex naming, namespace hashing,
+//!   and in-place flag patching (single seam for `#160` streaming AEAD encryption).
+//! - `checkpoint_store.zig`: generic zero-copy scatter-gather session checkpoint
+//!   store (`NL3C0001`) shared by NemoChonk and Muse-Glimmer.
+
+/// Shared atomic scatter-gather file I/O, hashing, and telemetry primitives.
+pub const blob_io = @import("blob_io.zig");
+/// Generic session-checkpoint L3 NVMe cold store (`NL3C0001`).
+pub const checkpoint_store = @import("checkpoint_store.zig");
+
+/// Errors returned by L3 NVMe disk cache operations.
+pub const Error = blob_io.Error;
+/// Unified live telemetry snapshot for `/v1/cache/stats` & `/health`.
+pub const Stats = blob_io.Stats;
+/// Generic session-checkpoint cold store.
+pub const CheckpointStore = checkpoint_store.CheckpointStore;
+
+/// Hashes a user-provided namespace string into a non-zero `u64` (`0` = default).
+pub const hashNamespace = blob_io.hashNamespace;
+/// Formats a 64-bit hash key as `<16-lowercase-hex><ext>` into `buf`.
+pub const formatHexName = blob_io.formatHexName;
+/// Returns current real wall-clock timestamp in milliseconds.
+pub const nowWallMs = blob_io.nowWallMs;
+
+test {
+    _ = blob_io;
+    _ = checkpoint_store;
+}

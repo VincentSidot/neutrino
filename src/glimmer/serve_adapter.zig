@@ -16,6 +16,7 @@ const cfg_mod = @import("config.zig");
 const engine_mod = @import("engine.zig");
 const chat_mod = @import("chat.zig");
 const dflash_mod = @import("dflash_decode.zig");
+const disk_cache_mod = @import("disk_cache.zig");
 
 const Allocator = std.mem.Allocator;
 const GlimmerEngine = engine_mod.GlimmerEngine;
@@ -194,6 +195,12 @@ pub const GenerateRequest = struct {
     image_token_id: u32 = 200_092,
     /// Optional live progress hook forwarded into `MetricsStore`.
     progress: ?ProgressHook = null,
+    /// Optional L3 disk cache namespace hash (`0` = default, `#161`).
+    cache_namespace_hash: u64 = 0,
+    /// When `true`, skips persisting this turn's KV snapshot to L3 NVMe (`#161`).
+    cache_ephemeral: bool = false,
+    /// Marks persisted L3 NVMe snapshots as pinned (`#161`).
+    cache_pinned: bool = false,
 };
 
 /// Timing, acceptance, and entropy statistics returned by `ServeAdapter.generate`.
@@ -321,6 +328,7 @@ pub const ServeAdapter = struct {
     io: std.Io,
     eng: GlimmerEngine,
     dflash: ?DFlashBridge = null,
+    disk_cache: ?*disk_cache_mod.DiskCache = null,
     cached_tokens: std.ArrayList(u32) = .empty,
     /// Lazily allocated `[vocab_size]f32` staging buffer for host sampling / Leviathan verify / entropy.
     host_logits: ?[]f32 = null,
@@ -350,8 +358,12 @@ pub const ServeAdapter = struct {
         };
     }
 
-    /// Releases GPU engines, host logit scratch, and cached prefix tokens.
+    /// Releases GPU engines, host logit scratch, L3 disk cache, and cached prefix tokens.
     pub fn deinit(self: *ServeAdapter) void {
+        if (self.disk_cache) |dc| {
+            dc.deinit();
+            self.disk_cache = null;
+        }
         if (self.host_logits) |hl| {
             self.gpa.free(hl);
             self.host_logits = null;
@@ -360,6 +372,17 @@ pub const ServeAdapter = struct {
         if (self.dflash) |*df| df.deinit();
         self.eng.deinit();
         self.* = undefined;
+    }
+
+    /// Attaches an L3 NVMe KV snapshot store under `<dir_path>/glimmer/` (`#161`).
+    pub fn attachDiskCache(self: *ServeAdapter, dir_path: []const u8, max_bytes: u64) disk_cache_mod.Error!void {
+        if (self.disk_cache) |dc| dc.deinit();
+        self.disk_cache = try disk_cache_mod.DiskCache.open(self.gpa, self.io, dir_path, .{
+            .max_bytes = max_bytes,
+            .kv_mode = self.eng.kv_mode,
+            .max_ctx = self.eng.max_ctx,
+            .swa_ring_cap = self.eng.swa_ring_cap,
+        });
     }
 
     /// Clears prefix cache state, resets KV cursors to `0`, and reclaims any
@@ -425,6 +448,7 @@ pub const ServeAdapter = struct {
         // 1. Prefix KV reuse (keeping at least 1 trailing prompt token for fresh step-0 logits).
         //    Disable prefix reuse when visual embeddings are attached so fresh image features are never stale.
         var prefix_len: u32 = 0;
+        var restored_from_l3 = false;
         if (req.image_embeds == null and self.cached_tokens.items.len > 0 and prompt_tokens.len > 1) {
             const raw_lcp = commonPrefixLen(self.cached_tokens.items, prompt_tokens);
             const cand: u32 = @min(raw_lcp, @as(u32, @intCast(prompt_tokens.len - 1)));
@@ -435,15 +459,59 @@ pub const ServeAdapter = struct {
             }
         }
 
-        if (prefix_len > 0) {
-            try self.eng.rollback(prefix_len);
-            if (self.dflash) |*df| {
-                if (use_df) try df.rollbackKv(prefix_len) else df.reset();
+        // Check L3 NVMe checkpoint store if a strictly longer prefix is persisted on disk (`#161`).
+        if (req.image_embeds == null and prompt_tokens.len > 1) {
+            if (self.disk_cache) |dc| {
+                if (dc.store.findBestPrefixIndex(prompt_tokens, 0, null)) |l3_idx| {
+                    if (dc.store.entries.items[l3_idx].tokens.len > prefix_len) {
+                        if (dc.findBestPrefixAndLoad(self.gpa, prompt_tokens)) |maybe_snap| {
+                            if (maybe_snap) |loaded_val| {
+                                var loaded = loaded_val;
+                                defer loaded.deinit(self.gpa);
+                                if (self.restoreKvSnapshot(&loaded.kv, loaded.tokens)) {
+                                    prefix_len = @intCast(loaded.tokens.len);
+                                    restored_from_l3 = true;
+                                } else |err| {
+                                    std.log.scoped(.glimmer).warn("L3 restoreKvSnapshot failed: {t}", .{err});
+                                }
+                            }
+                        } else |err| {
+                            std.log.scoped(.glimmer).warn("L3 findBestPrefixAndLoad failed: {t}", .{err});
+                        }
+                    }
+                }
             }
-            self.cached_tokens.items.len = prefix_len;
-        } else {
-            self.resetCache();
         }
+
+        if (!restored_from_l3) {
+            if (prefix_len > 0) {
+                try self.eng.rollback(prefix_len);
+                if (self.dflash) |*df| {
+                    if (use_df) try df.rollbackKv(prefix_len) else df.reset();
+                }
+                self.cached_tokens.items.len = prefix_len;
+            } else {
+                self.resetCache();
+            }
+        }
+
+        const persist_l3 = !req.cache_ephemeral and req.image_embeds == null and self.disk_cache != null;
+        defer if (persist_l3) {
+            if (self.disk_cache) |dc| {
+                const toks = self.cached_tokens.items;
+                if (toks.len >= disk_cache_mod.default_min_persist_tokens and !dc.contains(toks)) {
+                    if (self.saveKvSnapshot(self.gpa)) |snap_val| {
+                        var snap = snap_val;
+                        defer snap.deinit(self.gpa);
+                        _ = dc.save(toks, req.cache_namespace_hash, req.cache_pinned, &snap) catch |err| {
+                            std.log.scoped(.glimmer).warn("Glimmer L3 save failed ({d} tok): {t}", .{ toks.len, err });
+                        };
+                    } else |err| {
+                        std.log.scoped(.glimmer).warn("Glimmer L3 saveKvSnapshot failed: {t}", .{err});
+                    }
+                }
+            }
+        };
 
         const delta_tokens = prompt_tokens[prefix_len..];
         const total_new: u32 = @intCast(delta_tokens.len);

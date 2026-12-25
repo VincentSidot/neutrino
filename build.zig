@@ -231,6 +231,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "tokenizer", .module = tokenizer_mod },
         },
     });
+    const l3_cache_mod = b.createModule(.{
+        .root_source_file = b.path("src/l3_cache/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const nemochonk_mod = b.createModule(.{
         .root_source_file = b.path("src/nemochonk/root.zig"),
         .target = target,
@@ -241,6 +246,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "weights", .module = weights_mod },
             .{ .name = "quant", .module = quant_mod },
             .{ .name = "tokenizer", .module = tokenizer_mod },
+            .{ .name = "l3_cache", .module = l3_cache_mod },
         },
     });
     nemochonk_mod.addAnonymousImport("nemochonk_kernel_image", .{ .root_source_file = nemochonk_image });
@@ -284,6 +290,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "model", .module = model_mod },
             .{ .name = "tokenizer", .module = tokenizer_mod },
             .{ .name = "dflash", .module = dflash_mod },
+            .{ .name = "l3_cache", .module = l3_cache_mod },
         },
     });
     glimmer_mod.addAnonymousImport("glimmer_kernel_image", .{ .root_source_file = glimmer_image });
@@ -309,6 +316,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "blocks", .module = blocks_mod },
             .{ .name = "runtime", .module = runtime_mod },
             .{ .name = "models", .module = models_mod },
+            .{ .name = "l3_cache", .module = l3_cache_mod },
         },
     });
 
@@ -364,6 +372,7 @@ pub fn build(b: *std.Build) void {
     const HostTest = struct { name: []const u8, module: *std.Build.Module };
     for ([_]HostTest{
         .{ .name = "weights", .module = weights_mod },
+        .{ .name = "l3-cache", .module = l3_cache_mod },
         .{ .name = "tokenizer", .module = tokenizer_mod },
         .{ .name = "vision", .module = vision_mod },
         .{ .name = "image-gen", .module = image_gen_mod },

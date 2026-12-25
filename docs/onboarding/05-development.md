@@ -25,6 +25,7 @@ src/
 ├── bench/        # Host: microbenchmark & clock-table helpers
 ├── validate/     # Host: KL/top-1/fingerprint numerical validation helpers
 ├── serve/        # Host: HTTP/SSE server, ContinuousScheduler(Spec), VramArbiter, ElasticExpertPool, Radix/L3 KV
+├── l3_cache/     # Host: Shared L3 NVMe KV disk-cache engine (atomic scatter-gather I/O, CheckpointStore, LRU/pin/evict)
 ├── nemochonk/    # Self-contained Mistral Large 5 / NemoChonk-Nano-95B-A7B hybrid GPU/CPU MXFP4 engine (kernels.zig)
 ├── glimmer/      # Self-contained Muse-Glimmer-1.5-30B dense QAT INT4 Q4_K + 1M SealKV engine (kernels.zig)
 ├── dflash/       # Generic 5-layer DFlash-2 block-diffusion speculative drafter & Tree-DFlash2 selector (kernels.zig)

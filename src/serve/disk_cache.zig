@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const log = std.log.scoped(.disk);
+const l3_cache = @import("l3_cache");
 const page_cache = @import("page_cache.zig");
 
 const Allocator = std.mem.Allocator;
@@ -39,37 +40,8 @@ pub const Error = error{
     IoFailed,
 };
 
-/// Live telemetry snapshot for `DiskCache` (`/v1/cache/stats` & `/health`).
-pub const Stats = struct {
-    enabled: bool = false,
-    blocks: u32 = 0,
-    snaps: u32 = 0,
-    used_bytes: u64 = 0,
-    max_bytes: u64 = 0,
-    hits: u64 = 0,
-    misses: u64 = 0,
-    evictions: u64 = 0,
-    bytes_read: u64 = 0,
-    bytes_written: u64 = 0,
-    pending_writes: u32 = 0,
-
-    /// Converts an external L3 checkpoint store summary (e.g. NemoChonk `DiskCache.Stats`) into `/v1/cache/stats` format.
-    pub fn fromCheckpointStore(s: anytype) Stats {
-        return .{
-            .enabled = s.enabled,
-            .blocks = s.entries,
-            .snaps = s.entries,
-            .used_bytes = s.bytes,
-            .max_bytes = s.max_bytes,
-            .hits = s.hits,
-            .misses = s.misses,
-            .evictions = s.evictions,
-            .bytes_read = s.bytes_read,
-            .bytes_written = s.bytes_written,
-            .pending_writes = 0,
-        };
-    }
-};
+/// Live telemetry snapshot for `DiskCache` (`/v1/cache/stats` & `/health`, unified in `l3_cache`, `#161`).
+pub const Stats = l3_cache.Stats;
 
 /// Longest persisted prefix match returned by `DiskCache.matchLongest`.
 pub const DiskMatch = struct {
@@ -121,12 +93,7 @@ pub fn stepHash(parent_hash: u64, schema_fp: u64, tokens: []const u32) u64 {
 }
 
 /// Hashes a user-provided namespace string into a non-zero `u64` (`0` = default).
-pub fn hashNamespace(ns: ?[]const u8) u64 {
-    const s = ns orelse return 0;
-    if (s.len == 0) return 0;
-    const v = std.hash.Wyhash.hash(0x6e73_3639_7461_7531, s);
-    return if (v == 0) 1 else v;
-}
+pub const hashNamespace = l3_cache.hashNamespace;
 
 const FileHeader = struct {
     magic: [8]u8,
@@ -657,25 +624,9 @@ pub const DiskCache = struct {
             .payload_checksum = std.hash.Wyhash.hash(self.schema_fp, job.payload),
         };
         const hdr_raw = hdr.encode();
+        const slices = [_][]const u8{ &hdr_raw, job.payload };
+        const file_bytes = l3_cache.blob_io.writeSlicesAtomic(self.io, dir, tmp_name, final_name, &slices) catch return;
 
-        const file = dir.createFile(self.io, tmp_name, .{ .truncate = true }) catch return;
-        const ok = blk: {
-            file.writePositionalAll(self.io, &hdr_raw, 0) catch break :blk false;
-            file.writePositionalAll(self.io, job.payload, header_bytes) catch break :blk false;
-            break :blk true;
-        };
-        file.close(self.io);
-        if (!ok) {
-            dir.deleteFile(self.io, tmp_name) catch |err| log.debug("disk_cache delete tmp failed: {t}", .{err});
-            return;
-        }
-        std.Io.Dir.rename(dir, tmp_name, dir, final_name, self.io) catch |rerr| {
-            log.warn("disk_cache rename failed: {t}", .{rerr});
-            dir.deleteFile(self.io, tmp_name) catch |err| log.debug("disk_cache delete tmp after rename failed: {t}", .{err});
-            return;
-        };
-
-        const file_bytes: u64 = header_bytes + job.payload.len;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.registerFileLocked(job.kind, hdr, file_bytes) catch return;
@@ -857,8 +808,7 @@ pub const DiskCache = struct {
     }
 
     fn formatFilename(buf: []u8, seg_hash: u64, ext: []const u8) []const u8 {
-        return std.mem.print(buf, "{x:0>16}{s}", .{ seg_hash, ext }) catch |err|
-            std.debug.panic("disk_cache filename buffer overflow: {t}", .{err});
+        return l3_cache.formatHexName(buf, seg_hash, ext);
     }
 };
 

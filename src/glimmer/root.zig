@@ -17,6 +17,8 @@ pub const bpe = @import("bpe.zig");
 pub const chat = @import("chat.zig");
 /// DFlash-2 (`W = 1..16`) speculative drafter bridge over `dflash.DFlash2Engine`.
 pub const dflash_decode = @import("dflash_decode.zig");
+/// L3 NVMe KV snapshot cold store adapter built on `l3_cache.CheckpointStore` (`#161`).
+pub const disk_cache = @import("disk_cache.zig");
 /// Stateful serving adapter with prefix KV reuse, DFlash-2 speculative loop, and thinking budget.
 pub const serve_adapter = @import("serve_adapter.zig");
 
@@ -55,6 +57,7 @@ test {
     std.testing.refAllDecls(bpe);
     std.testing.refAllDecls(chat);
     std.testing.refAllDecls(dflash_decode);
+    std.testing.refAllDecls(disk_cache);
     std.testing.refAllDecls(serve_adapter);
     _ = @import("unit_test.zig");
 }

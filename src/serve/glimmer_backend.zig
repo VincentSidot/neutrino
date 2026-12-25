@@ -64,6 +64,10 @@ pub const InitOptions = struct {
     lora_scale: f32 = 1.0,
     /// LoRA application mode (`auto`, `runtime`, or `loadtime`, `#153`).
     lora_mode: weights.lora.ApplyMode = .auto,
+    /// Optional L3 NVMe KV snapshot directory (`--kv-disk-dir`, `#161`).
+    kv_disk_dir: ?[]const u8 = null,
+    /// Maximum disk footprint in bytes for `kv_disk_dir` (`--kv-disk-max-gib`).
+    kv_disk_max_bytes: u64 = 24 * (1 << 30),
 };
 
 /// Live serving backend wrapping `glimmer.ServeAdapter`, `glimmer.GlimmerTokenizer`, and `VramArbiter`.
@@ -107,6 +111,7 @@ pub const GlimmerBackend = struct {
         .applyVramPolicy = applyVramPolicyImpl,
         .applyVramWorkflows = applyVramWorkflowsImpl,
         .cancelActive = cancelActiveImpl,
+        .runControl = runControlImpl,
     };
 
     /// Initializes CUDA context (or attaches `external_context`), loads the GGUF tokenizer,
@@ -140,6 +145,12 @@ pub const GlimmerBackend = struct {
             .lora_mode = opts.lora_mode,
         }, opts.dflash_path, null);
         errdefer adapter.deinit();
+
+        if (opts.kv_disk_dir) |kd| {
+            adapter.attachDiskCache(kd, opts.kv_disk_max_bytes) catch |err| {
+                log.warn("Glimmer L3 disk cache disabled ({s}): {t}", .{ kd, err });
+            };
+        }
 
         const name_owned = try gpa.dupe(u8, opts.model_name orelse default_model_id);
         errdefer gpa.free(name_owned);
@@ -299,6 +310,7 @@ pub const GlimmerBackend = struct {
             .vram_arbiter = true,
             .concurrent_http = true,
             .native_tool_calls = true,
+            .cache_control = true,
             .max_slots = 1,
             .cancel_by_request_id = true,
             .json_schema = true,
@@ -361,6 +373,9 @@ pub const GlimmerBackend = struct {
             .starts_in_user_channel = starts_user,
             .include_entropy = req.opts.include_entropy,
             .progress = if (req.live_metrics != null) live_bridge.asHook() else null,
+            .cache_namespace_hash = req.opts.cache_namespace_hash,
+            .cache_ephemeral = req.opts.cache_policy == .ephemeral,
+            .cache_pinned = req.opts.cache_policy == .pin,
         };
 
         var driver: drivers.StreamDriver = .{
@@ -527,6 +542,30 @@ pub const GlimmerBackend = struct {
         if (self.active_requests.load(.acquire) == 0) return false;
         self.cancel_requested.store(true, .release);
         return true;
+    }
+
+    fn runControlImpl(ptr: *anyopaque, op: hub_mod.ControlOp) hub_mod.ControlResult {
+        const self = cast(ptr);
+        self.engine_mu.lockUncancelable(self.io);
+        defer self.engine_mu.unlock(self.io);
+
+        return switch (op) {
+            .get_cache_stats => .{
+                .cache_stats = .{
+                    .radix = .{},
+                    .disk = if (self.adapter.disk_cache) |dc| dc.stats() else .{},
+                },
+            },
+            .evict_cache_namespace => |ns_hash| blk: {
+                const disk_freed: u64 = if (self.adapter.disk_cache) |dc| dc.evictNamespace(ns_hash) else 0;
+                break :blk .{ .cache_evicted = .{ .disk_bytes_freed = disk_freed } };
+            },
+            .pin_cache_namespace => |p| blk: {
+                const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;
+                break :blk .{ .cache_pinned = .{ .disk_blocks_updated = disk_upd } };
+            },
+            else => .none,
+        };
     }
 };
 

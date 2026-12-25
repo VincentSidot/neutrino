@@ -38,7 +38,6 @@ const max_batch = engine_mod.max_batch;
 const num_experts = engine_mod.num_experts;
 const num_moe_blocks = engine_mod.num_moe_blocks;
 const num_total_moe_slots = engine_mod.num_total_moe_slots;
-const slab_total_bytes = engine_mod.slab_total_bytes;
 const gdp_conv_bytes = session_store_mod.gdp_conv_bytes;
 const gdp_ssm_bytes = session_store_mod.gdp_ssm_bytes;
 
@@ -284,12 +283,12 @@ pub const ServeAdapter = struct {
 
     /// Returns current hot-expert slab VRAM footprint in MiB.
     pub fn currentHotSlabsMib(self: *const ServeAdapter) u64 {
-        return (@as(u64, self.eng.num_slabs) * slab_total_bytes) >> 20;
+        return (@as(u64, self.eng.num_slabs) * self.eng.ckpt.expertSlabBytes()) >> 20;
     }
 
     /// Returns maximum hot-expert slab VRAM footprint configured at startup in MiB.
     pub fn maxHotSlabsMib(self: *const ServeAdapter) u64 {
-        return (@as(u64, self.max_hot_slabs) * slab_total_bytes) >> 20;
+        return (@as(u64, self.max_hot_slabs) * self.eng.ckpt.expertSlabBytes()) >> 20;
     }
 
     /// Returns cumulative hot-expert cache hit ratio in `[0.0, 1.0]`.
@@ -310,8 +309,9 @@ pub const ServeAdapter = struct {
         const kv_bytes: u64 = @as(u64, @intCast(kv_layers * 2 * @as(usize, self.eng.kv_cap) * dsa_mod.kvRowBytes(self.eng.kv_mode))) + df_kv;
         const dsa_bytes: u64 = @intCast(dsa_mod.totalStateBytes(self.eng.kv_cap));
         const gdp_bytes: u64 = @intCast((gdp_conv_bytes + gdp_ssm_bytes) * (1 + max_batch));
-        const hot_bytes: u64 = @as(u64, self.eng.cache.policy.total_slabs) * slab_total_bytes;
-        const total_expert_bytes: u64 = @as(u64, num_total_moe_slots) * @as(u64, num_experts) * slab_total_bytes;
+        const slab_b: u64 = self.eng.ckpt.expertSlabBytes();
+        const hot_bytes: u64 = @as(u64, self.eng.cache.policy.total_slabs) * slab_b;
+        const total_expert_bytes: u64 = @as(u64, num_total_moe_slots) * @as(u64, num_experts) * slab_b;
         const embed_bytes: u64 = @intCast(self.eng.ckpt.tok_embeddings_bf16.len);
         const cold_bytes: u64 = (total_expert_bytes -| hot_bytes) + embed_bytes;
 
@@ -329,8 +329,9 @@ pub const ServeAdapter = struct {
     /// Dynamically shrinks or regrows the GPU hot-expert slab pool to `target_mib`
     /// for `VramArbiter` compatibility when auxiliary engines request VRAM headroom.
     pub fn resizeHotSlabs(self: *ServeAdapter, target_mib: u64) cuda.Error!void {
+        const slab_b: u64 = self.eng.ckpt.expertSlabBytes();
         const target_bytes = target_mib << 20;
-        const want_slabs_raw: u64 = target_bytes / slab_total_bytes;
+        const want_slabs_raw: u64 = target_bytes / slab_b;
         const target_slabs: u32 = @intCast(@min(want_slabs_raw, @as(u64, self.max_hot_slabs)));
         if (target_slabs == self.eng.num_slabs) return;
 
@@ -344,17 +345,18 @@ pub const ServeAdapter = struct {
             }
         }
 
-        const want_mib: u32 = @intCast((@as(u64, target_slabs) * slab_total_bytes) >> 20);
+        const want_mib: u32 = @intCast((@as(u64, target_slabs) * slab_b) >> 20);
         self.eng.cache.deinit();
         self.eng.slab_pool = 0;
         self.eng.num_slabs = 0;
 
         const eff_mtp_pin: u32 = if (self.eng.cfg.disable_native_mtp) 0 else self.eng.cfg.mtp_pin_slabs;
-        self.eng.cache = expert_cache_mod.ExpertCache.init(
+        self.eng.cache = expert_cache_mod.ExpertCache.initFormat(
             self.eng.gpa,
             want_mib,
             self.eng.cfg.vram_ceiling_bytes,
             eff_mtp_pin,
+            self.eng.ckpt.is_g8i8,
         ) catch |err| switch (err) {
             error.OutOfMemory => return cuda.Error.OutOfMemory,
             else => |e| return e,
@@ -363,7 +365,7 @@ pub const ServeAdapter = struct {
         self.eng.num_slabs = self.eng.cache.policy.num_cache_slabs;
         log.info("VramArbiter resized NemoChonk hot slabs to {d} slabs ({d} MiB)", .{
             self.eng.num_slabs,
-            (@as(u64, self.eng.num_slabs) * slab_total_bytes) >> 20,
+            (@as(u64, self.eng.num_slabs) * slab_b) >> 20,
         });
     }
 

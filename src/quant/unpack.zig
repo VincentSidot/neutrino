@@ -17,6 +17,7 @@ const q5_0 = @import("q5_0.zig");
 const iq4 = @import("iq4.zig");
 const q6_k = @import("q6_k.zig");
 const k_quants = @import("k_quants.zig");
+const g8i8 = @import("g8i8.zig");
 
 /// Converts one row of `format` from its file layout to its device layout.
 /// `file_row` is `format.bytesFor(n)` bytes and `device_row`
@@ -29,6 +30,7 @@ pub fn rowToDevice(format: quant.Format, file_row: []const u8, device_row: []u8)
     switch (format) {
         .f32, .f16, .bf16, .q4_1, .nvfp4, .q5_k => @memcpy(device_row, file_row),
         .iq4_xs => iq4.repackRowXs(file_row, device_row),
+        .g8i8 => g8i8.repackRow(file_row, device_row),
         .q4_k => k_quants.repackRowQ4(file_row, device_row),
         .q6_k => q6_k.repackRow(file_row, device_row),
         .q8_0 => q8_0.repackRow(file_row, device_row),

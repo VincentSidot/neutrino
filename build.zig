@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) void {
     plan_options.addOption(u8, "act_bits", b.option(u8, "act-bits", "Bits per quantised activation element for dp4a products: 16 (2 limbs, default) or 8 (1 limb, Q8_1-like)") orelse prof.act_bits orelse 16);
     plan_options.addOption(u32, "mtp_draft_vocab", b.option(u32, "mtp-draft-vocab", "Vocabulary prefix size for the MTP draft LM head (0: full vocab; e.g. 65536 or 98304 for 0-VRAM shortlist)") orelse prof.mtp_draft_vocab orelse 0);
     plan_options.addOption(bool, "mtp_head_q4k", b.option(bool, "mtp-head-q4k", "Requantize the MTP draft LM head from Q6_K to full-vocab SoA Q4_K (~273 MiB extra VRAM, zero language bias)") orelse prof.mtp_head_q4k orelse false);
+    plan_options.addOption(bool, "moe_g8i8", b.option(bool, "moe-g8i8", "Use Gauss8D-i8-63 (2.0625 bpw) Ampere-native MoE routed experts for Qwen4-35B-A3B") orelse prof.moe_g8i8 orelse false);
     cache.put(plan_options_name, plan_options.createModule()) catch @panic("OOM");
 
     const profiles_cmd = b.addSystemCommand(&.{ "printf", "%s", profiles.formatListing(b) });
@@ -425,4 +426,21 @@ pub fn build(b: *std.Build) void {
         .serve_mod = serve_mod,
     });
     harnesses.addFmtAndLint(b);
+
+    // Standalone portable NemoChonk-95B MoE calibration binary (for Colab H100/L4 with `-Dcubin=false`).
+    const nemochonk_cal_exe = b.addExecutable(.{
+        .name = "nemochonk-cal",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/colab/nemochonk_cal.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "cuda", .module = cuda_mod },
+                .{ .name = "tokenizer", .module = tokenizer_mod },
+                .{ .name = "nemochonk", .module = nemochonk_mod },
+            },
+        }),
+    });
+    const install_nc_cal = b.addInstallArtifact(nemochonk_cal_exe, .{});
+    b.step("build-nemochonk-cal", "Build standalone NemoChonk-95B MoE calibration CLI").dependOn(&install_nc_cal.step);
 }

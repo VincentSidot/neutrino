@@ -674,15 +674,27 @@ fn routeAndDispatchPrefillMoE(
     var cold_slot_cur: u32 = 0;
     for (0..n_cold_cpu) |i| {
         const c = cold_list[n_stream + i];
-        const ptrs = eng.ckpt.experts[moe_slot][c.eid];
-        ws.cold_jobs[i] = .{
-            .w1_q = ptrs.w1_q,
-            .w1_s = ptrs.w1_s,
-            .w2_q = ptrs.w2_q,
-            .w2_s = ptrs.w2_s,
-            .offset = cold_slot_cur,
-            .count = c.cnt,
-        };
+        if (eng.ckpt.is_g8i8) {
+            const g8p = eng.ckpt.g8i8_experts.?[moe_slot][c.eid];
+            ws.cold_jobs[i] = .{
+                .w1_q = g8p.w1,
+                .w1_s = g8p.w1,
+                .w2_q = g8p.w2,
+                .w2_s = g8p.w2,
+                .offset = cold_slot_cur,
+                .count = c.cnt,
+            };
+        } else {
+            const ptrs = eng.ckpt.experts[moe_slot][c.eid];
+            ws.cold_jobs[i] = .{
+                .w1_q = ptrs.w1_q,
+                .w1_s = ptrs.w1_s,
+                .w2_q = ptrs.w2_q,
+                .w2_s = ptrs.w2_s,
+                .offset = cold_slot_cur,
+                .count = c.cnt,
+            };
+        }
         cursor[c.eid] = cold_slot_cur;
         cold_slot_cur += c.cnt;
     }
@@ -791,8 +803,17 @@ fn stageAndCopyColdExpert(eng: *NemoChonkEngine, ws: *PrefillWorkspace, moe_slot
         try ws.copy_stream.waitEvent(ws.ev_comp_done[slot]);
     }
     const tm0 = std.Io.Clock.awake.now(eng.io).nanoseconds;
-    // 4-chunk pipelined pack + async HtoD DMA so PCIe Copy Engine starts after 768 KiB!
-    try cache_mod.streamPackExpertHtoD(ws.d_stream_slabs[slot], dst, ptrs, ws.copy_stream);
+    if (eng.ckpt.is_g8i8) {
+        try cache_mod.streamPackG8i8ExpertHtoD(
+            ws.d_stream_slabs[slot],
+            dst[0..loader_mod.g8i8_slab_bytes],
+            eng.ckpt.g8i8_experts.?[moe_slot][ws.stream_eids[s]],
+            ws.copy_stream,
+        );
+    } else {
+        // 4-chunk pipelined pack + async HtoD DMA so PCIe Copy Engine starts after 768 KiB!
+        try cache_mod.streamPackExpertHtoD(ws.d_stream_slabs[slot], dst, ptrs, ws.copy_stream);
+    }
     const tm1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
     if (tm1 > tm0) stats.stream_memcpy_us += @intCast(@divTrunc(tm1 - tm0, 1000));
     try ws.ev_h2d_done[slot].record(ws.copy_stream);
@@ -871,18 +892,20 @@ fn launchStreamedColdExperts(
         const slot_base = h_offsets[u];
         const n_slots = h_offsets[u + 1] - slot_base;
 
-        if (n_tok > 4) {
+        if (!eng.ckpt.is_g8i8 and n_tok > 4) {
             try launchImmaTileWaves(eng, ws, d_slab, h_tiles, ws.tile_starts[u], ws.tile_starts[u + 1]);
         } else {
-            try cuda.launch(eng.k.mxfp4_hot_w1_prefill, .{
+            const k_w1_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_prefill else eng.k.mxfp4_hot_w1_prefill;
+            const k_w2_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w2_prefill else eng.k.mxfp4_hot_w2_prefill;
+            try cuda.launch(k_w1_p, .{
                 .grid = .{ .x = 1024, .y = 1 },
                 .block = .{ .x = 128 },
                 .stream = eng.stream,
             }, .{ d_slab, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_routed_in_q8, ws.d_routed_in_sc, ws.d_hot_h1, u, slot_base });
 
-            try eng.launchQuantQ8(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_slots * 4096);
+            try eng.launchMoeInputQuant(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_slots * 4096);
 
-            try cuda.launch(eng.k.mxfp4_hot_w2_prefill, .{
+            try cuda.launch(k_w2_p, .{
                 .grid = .{ .x = 192, .y = 1 },
                 .block = .{ .x = 128 },
                 .stream = eng.stream,
@@ -912,12 +935,14 @@ fn launchHotMoePrefillWaves(
     const h_base = ws.host_buf[ws.h_hot_off..];
     const h_offsets: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, h_base[ws.o_rel_hot_offsets..][0 .. (num_experts + 1) * 4]));
 
-    if (n_tok > 4) {
+    if (!eng.ckpt.is_g8i8 and n_tok > 4) {
         const h_tiles: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, h_base[ws.o_rel_hot_tiles..][0 .. ws.max_hot_tiles * 4]));
         try launchImmaTileWaves(eng, ws, eng.slab_pool, h_tiles, 0, ws.tile_starts[n_uniq_hot]);
         return;
     }
 
+    const k_w1_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_prefill else eng.k.mxfp4_hot_w1_prefill;
+    const k_w2_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w2_prefill else eng.k.mxfp4_hot_w2_prefill;
     var u_start: u32 = 0;
     while (u_start < n_uniq_hot) {
         const slot_base = h_offsets[u_start];
@@ -928,15 +953,15 @@ fn launchHotMoePrefillWaves(
         const n_wave_u = u_end - u_start;
         const n_wave_slots = h_offsets[u_end] - slot_base;
 
-        try cuda.launch(eng.k.mxfp4_hot_w1_prefill, .{
+        try cuda.launch(k_w1_p, .{
             .grid = .{ .x = 1024, .y = n_wave_u },
             .block = .{ .x = 128 },
             .stream = eng.stream,
         }, .{ eng.slab_pool, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_routed_in_q8, ws.d_routed_in_sc, ws.d_hot_h1, u_start, slot_base });
 
-        try eng.launchQuantQ8(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_wave_slots * 4096);
+        try eng.launchMoeInputQuant(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_wave_slots * 4096);
 
-        try cuda.launch(eng.k.mxfp4_hot_w2_prefill, .{
+        try cuda.launch(k_w2_p, .{
             .grid = .{ .x = 192, .y = n_wave_u },
             .block = .{ .x = 128 },
             .stream = eng.stream,
@@ -996,7 +1021,7 @@ pub fn mtpPopulateKvChunk(
 
     try cuda.launch(eng.k.rms_norm_q8_batch, .{
         .grid = .{ .x = m_u32 },
-        .block = .{ .x = 256 },
+        .block = .{ .x = 768 },
         .stream = eng.stream,
     }, .{ ws.d_mtp_res, ws.d_mtp_res, ws.d_mtp_res, mtp.attn_norm, ws.d_x_f32, ws.d_x_q8, ws.d_x_sc, @as(u32, 0), eps });
     try launchGemmQ8(eng, mtp.wk, ws.d_x_q8, ws.d_x_sc, ws.d_mtp_k_raw, 256, dim, m_u32, 0);
@@ -1265,7 +1290,7 @@ pub fn prefillBatched(
             const last_streams = ws.d_streams + (n_tok - 1) * 3 * dim * 4;
             try cuda.launch(eng.k.wide_read_norm_q8, .{
                 .grid = .{ .x = 1 },
-                .block = .{ .x = 256 },
+                .block = .{ .x = 768 },
                 .stream = eng.stream,
             }, .{ last_streams, eng.ckpt.wide_readout_logit, eng.ckpt.final_norm, eng.d_target_h, eng.d_x_q8, eng.d_x_sc, eps });
 

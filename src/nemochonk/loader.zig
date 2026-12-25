@@ -47,6 +47,22 @@ pub const dim: usize = 3072;
 pub const vocab_size: usize = 262_144;
 /// Byte size of one complete MXFP4 expert slab (`w1 + w1_scale + w2 + w2_scale`).
 pub const slab_total_bytes: usize = 3_342_336;
+/// Byte size of one `g8i8` expert `w1` (`4096 * 3 * 66` = `811,008 B`).
+pub const g8i8_w1_bytes: usize = 4096 * 3 * 66;
+/// Byte size of one `g8i8` expert `w2` (`768 * 16 * 66` = `811,008 B`).
+pub const g8i8_w2_bytes: usize = 768 * 16 * 66;
+/// Byte size of one complete `g8i8` expert slab (`w1 + w2` = `1,622,016 B`, `2.06x` smaller than MXFP4).
+pub const g8i8_slab_bytes: usize = g8i8_w1_bytes + g8i8_w2_bytes;
+/// Matrix-level SoA `w1` packed code offset (`0`, 64B-aligned rows).
+pub const g8i8_w1_codes_off: usize = 0;
+/// Matrix-level SoA `w1` F16 scale offset (`786,432`).
+pub const g8i8_w1_scales_off: usize = 4096 * 3 * 64; // 786,432
+/// Matrix-level SoA `w2` packed code offset (`811,008`, 1KiB-aligned rows).
+pub const g8i8_w2_codes_off: usize = g8i8_w1_bytes; // 811,008
+/// Matrix-level SoA `w2` F16 scale offset (`1,597,440`).
+pub const g8i8_w2_scales_off: usize = g8i8_w1_bytes + 768 * 16 * 64; // 1,597,440
+const g8i8_header_bytes: usize = 64;
+const g8i8_expected_lut_prefix: [8]u8 = .{ 0xec, 0x7e, 0x58, 0x84, 0x43, 0x4d, 0x53, 0x27 };
 
 /// Errors returned while loading a NemoChonk checkpoint.
 pub const Error = error{
@@ -82,6 +98,12 @@ pub const ExpertMmapPtrs = struct {
     w1_s: [*]const u8,
     w2_q: [*]const u8,
     w2_s: [*]const u8,
+};
+
+/// Direct `mmap` pointers for one `g8i8` routed expert (`blk.<LL>.g8i8.bin`, on-disk AoS `66 B`/block).
+pub const G8i8ExpertMmapPtrs = struct {
+    w1: [*]const u8, // [4096 * 3 * 66]
+    w2: [*]const u8, // [768 * 16 * 66]
 };
 
 /// Device pointers for one GDP mixer.
@@ -499,7 +521,41 @@ pub const LoadOptions = struct {
     lora_scale: f32 = 1.0,
     /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
     lora_mode: weights.lora.ApplyMode = .auto,
+    /// Optional directory holding quantized `blk.<LL>.g8i8.bin` (+ `blk.mtp.g8i8.bin`) layers (`2.0625 bpw`).
+    g8i8_dir: ?[]const u8 = null,
 };
+
+fn mmapG8i8Layer(io: std.Io, full_path: []const u8, expected_layer_id: u32) Error![]align(std.heap.page_size_min) const u8 {
+    const expected_size: usize = g8i8_header_bytes + num_experts * g8i8_slab_bytes;
+    const f = std.Io.Dir.cwd().openFile(io, full_path, .{ .mode = .read_only }) catch return error.OpenFailed;
+    defer f.close(io);
+    const stat = f.stat(io) catch return error.ReadFailed;
+    if (stat.size != expected_size) return error.InvalidArchitecture;
+    const mapped = std.posix.mmap(
+        null,
+        expected_size,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        f.handle,
+        0,
+    ) catch return error.MmapFailed;
+    errdefer std.posix.munmap(mapped);
+
+    if (!std.mem.eql(u8, mapped[0..8], "NCG8I801")) return error.InvalidArchitecture;
+    const layer_id = std.mem.readInt(u32, mapped[8..12], .little);
+    const n_exp = std.mem.readInt(u32, mapped[12..16], .little);
+    const lat = std.mem.readInt(u32, mapped[16..20], .little);
+    const hid = std.mem.readInt(u32, mapped[20..24], .little);
+    const w1_b = std.mem.readInt(u64, mapped[24..32], .little);
+    const w2_b = std.mem.readInt(u64, mapped[32..40], .little);
+    if (layer_id != expected_layer_id or n_exp != num_experts or lat != 768 or hid != 4096 or
+        w1_b != num_experts * g8i8_w1_bytes or w2_b != num_experts * g8i8_w2_bytes or
+        !std.mem.eql(u8, mapped[40..48], &g8i8_expected_lut_prefix))
+    {
+        return error.InvalidArchitecture;
+    }
+    return mapped;
+}
 
 /// Holds `mmap`'d safetensors shards, GPU dense weights, and CPU/GPU expert tables.
 pub const Checkpoint = struct {
@@ -511,6 +567,12 @@ pub const Checkpoint = struct {
     /// Direct `mmap` pointers for all `(28 + 1) * 512 = 14,848` routed MXFP4 experts
     /// (slots `0..27` = backbone MoE, slot `28` = `mtp_layers.0` when `has_mtp` is true).
     experts: *[num_total_moe_slots][num_experts]ExpertMmapPtrs,
+    /// Optional `mmap`'d `blk.<LL>.g8i8.bin` files when `g8i8_dir` is configured (`0 MiB` VRAM).
+    g8i8_mmaps: [num_total_moe_slots]?[]align(std.heap.page_size_min) const u8 = @splat(null),
+    /// Direct `mmap` pointers for `g8i8` experts when `is_g8i8 == true`.
+    g8i8_experts: ?*[num_total_moe_slots][num_experts]G8i8ExpertMmapPtrs = null,
+    /// True when routed MoE experts are loaded in native `g8i8` (`2.0625 bpw`) format.
+    is_g8i8: bool = false,
 
     /// Single contiguous GPU allocation holding all `Q8_0` dense weights + `output.weight` (+ optional MTP dense).
     gpu_q8_buf: DevicePtr,
@@ -574,6 +636,53 @@ pub const Checkpoint = struct {
                 const w2s = try sf.getTensorBytes(try fmtName(&name_buf, "mtp_layers.0.experts.{d}.w2.weight_scale", .{e}));
                 experts[mtp_moe_slot][e] = .{ .w1_q = w1q.ptr, .w1_s = w1s.ptr, .w2_q = w2q.ptr, .w2_s = w2s.ptr };
             }
+        }
+
+        // 2b. Optional `g8i8` (`2.0625 bpw`) MoE layer overlay (`blk.<LL>.g8i8.bin` + `blk.mtp.g8i8.bin`).
+        var g8i8_mmaps: [num_total_moe_slots]?[]align(std.heap.page_size_min) const u8 = @splat(null);
+        errdefer {
+            for (g8i8_mmaps) |maybe_mm| {
+                if (maybe_mm) |mm| std.posix.munmap(mm);
+            }
+        }
+        var g8i8_experts: ?*[num_total_moe_slots][num_experts]G8i8ExpertMmapPtrs = null;
+        errdefer if (g8i8_experts) |ge| gpa.destroy(ge);
+        if (opts.g8i8_dir) |gdir| {
+            const ge = try gpa.create([num_total_moe_slots][num_experts]G8i8ExpertMmapPtrs);
+            g8i8_experts = ge;
+            for (specs) |sp| {
+                if (sp.ffn != .moe) continue;
+                const path = try std.Io.Dir.path.join(gpa, &.{ gdir, try fmtName(&name_buf, "blk.{d:0>2}.g8i8.bin", .{sp.ffn_sublayer}) });
+                defer gpa.free(path);
+                const mm = try mmapG8i8Layer(io, path, sp.ffn_sublayer);
+                g8i8_mmaps[sp.moe_slot] = mm;
+                const w1_base = mm.ptr + g8i8_header_bytes;
+                const w2_base = w1_base + num_experts * g8i8_w1_bytes;
+                for (0..num_experts) |e| {
+                    ge[sp.moe_slot][e] = .{
+                        .w1 = w1_base + e * g8i8_w1_bytes,
+                        .w2 = w2_base + e * g8i8_w2_bytes,
+                    };
+                }
+            }
+            if (opts.load_mtp) {
+                const mtp_path = try std.Io.Dir.path.join(gpa, &.{ gdir, "blk.mtp.g8i8.bin" });
+                defer gpa.free(mtp_path);
+                const mm = try mmapG8i8Layer(io, mtp_path, 0xFFFF_FFFF);
+                g8i8_mmaps[mtp_moe_slot] = mm;
+                const w1_base = mm.ptr + g8i8_header_bytes;
+                const w2_base = w1_base + num_experts * g8i8_w1_bytes;
+                for (0..num_experts) |e| {
+                    ge[mtp_moe_slot][e] = .{
+                        .w1 = w1_base + e * g8i8_w1_bytes,
+                        .w2 = w2_base + e * g8i8_w2_bytes,
+                    };
+                }
+            }
+            log.info("Loaded NemoChonk g8i8 overlay from {s} ({d} slots, 1.55 MiB/expert)", .{
+                gdir,
+                @as(usize, if (opts.load_mtp) num_total_moe_slots else num_moe_blocks),
+            });
         }
 
         // 3. Plan exact Q8_0 and F32 GPU buffer sizes (256-byte aligned sub-allocations)
@@ -1012,6 +1121,9 @@ pub const Checkpoint = struct {
             .sf = sf,
             .tok_embeddings_bf16 = tok_emb,
             .experts = experts,
+            .g8i8_mmaps = g8i8_mmaps,
+            .g8i8_experts = g8i8_experts,
+            .is_g8i8 = g8i8_experts != null,
             .gpu_q8_buf = gpu_q8_buf,
             .gpu_q8_bytes = q8_off,
             .gpu_f32_buf = gpu_f32_buf,
@@ -1026,10 +1138,19 @@ pub const Checkpoint = struct {
         };
     }
 
+    /// Packed byte size of one expert slab for this checkpoint (`g8i8` or `MXFP4`).
+    pub fn expertSlabBytes(self: *const Checkpoint) usize {
+        return if (self.is_g8i8) g8i8_slab_bytes else slab_total_bytes;
+    }
+
     /// Releases GPU buffers, unmaps safetensors shards, and frees host metadata.
     pub fn deinit(self: *Checkpoint) void {
         cuda.memory.free(self.gpu_q8_buf) catch |err| log.warn("nemochonk gpu_q8 free failed: {t}", .{err});
         cuda.memory.free(self.gpu_f32_buf) catch |err| log.warn("nemochonk gpu_f32 free failed: {t}", .{err});
+        for (self.g8i8_mmaps) |maybe_mm| {
+            if (maybe_mm) |mm| std.posix.munmap(mm);
+        }
+        if (self.g8i8_experts) |ge| self.gpa.destroy(ge);
         self.gpa.destroy(self.experts);
         self.sf.deinit();
         self.* = undefined;

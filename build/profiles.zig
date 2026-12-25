@@ -22,6 +22,7 @@ pub const BuildProfile = struct {
     act_bits: ?u8 = null,
     mtp_draft_vocab: ?u32 = null,
     mtp_head_q4k: ?bool = null,
+    moe_g8i8: ?bool = null,
     mtp_ple: ?[]const u8 = null,
     enable_stt: ?bool = null,
     enable_tts: ?bool = null,

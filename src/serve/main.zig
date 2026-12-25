@@ -430,6 +430,7 @@ pub fn main(init: std.process.Init) Error!void {
             .lora_path = cfg.lora_path,
             .lora_scale = cfg.lora_scale,
             .lora_mode = cfg.lora_mode,
+            .g8i8_dir = cfg.nemochonk_g8i8_dir,
         });
         defer nc.deinit();
 

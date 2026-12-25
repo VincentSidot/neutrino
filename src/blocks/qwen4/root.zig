@@ -156,7 +156,7 @@ pub fn idxRawRing(comptime compress_ratio: u32, comptime max_rows: u32) u32 {
 }
 
 const dense: []const quant.Format = &.{ .q8_0, .q6_k, .q5_k, .q4_k, .iq4_xs };
-const experts: []const quant.Format = &.{ .iq4_xs, .q4_k, .q5_k, .q6_k, .q8_0 };
+const experts: []const quant.Format = &.{ .iq4_xs, .q4_k, .q5_k, .q6_k, .q8_0, .g8i8 };
 const float32: []const quant.Format = &.{.f32};
 const brain16: []const quant.Format = &.{.bf16};
 const float16: []const quant.Format = &.{.f16};

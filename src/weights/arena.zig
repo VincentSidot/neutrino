@@ -141,7 +141,7 @@ fn readOneWithLora(
             .f32 => .f32,
             .f16 => .f16,
             .bf16 => .bf16,
-            .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => return error.UnsupportedMergeFormat,
+            .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4, .g8i8 => return error.UnsupportedMergeFormat,
         };
         if (in_transpose != null) return error.UnsupportedMergeFormat;
         try lora.mergeFloatRows(
@@ -311,7 +311,7 @@ pub fn readFromHeaderWithLoraParallel(
             if (want.format.deviceLayout() == .verbatim) {
                 switch (want.format) {
                     .f32, .f16, .bf16 => {},
-                    .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => return error.UnsupportedMergeFormat,
+                    .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4, .g8i8 => return error.UnsupportedMergeFormat,
                 }
                 if (in_transpose != null) return error.UnsupportedMergeFormat;
             } else if (want.format != .q8_0) {
@@ -432,7 +432,7 @@ pub fn readFromHeaderWithLoraParallel(
                         .f32 => .f32,
                         .f16 => .f16,
                         .bf16 => .bf16,
-                        .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => return error.UnsupportedMergeFormat,
+                        .q4_1, .q8_0, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4, .g8i8 => return error.UnsupportedMergeFormat,
                     };
                     try lora.mergeFloatRows(
                         pair,

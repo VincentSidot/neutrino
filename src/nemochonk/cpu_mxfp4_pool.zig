@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const quant = @import("quant");
+const cpu_g8i8 = @import("cpu_g8i8.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -950,14 +951,17 @@ pub const CpuMxfp4Pool = struct {
     job_mode: JobMode = .batch4,
 
     // Active job payload (written before `job_gen` release, read by workers).
+    is_g8i8: bool = false,
     n_jobs: usize = 0,
     n_batch_toks: usize = 1,
     jobs: [max_batch_cold]ColdBatchJob = undefined,
     x_q: [max_batch_tokens][latent_dim]i8 align(32) = undefined,
     x_sc: [max_batch_tokens][latent_blocks]f32 = undefined,
     x_bias: [max_batch_tokens][latent_blocks][8]i32 align(32) = undefined,
+    x_rot_g8: [max_batch_tokens][latent_dim]f32 = undefined,
     h1_q: [max_batch_cold][hidden_dim]u8 align(32) = undefined,
     h1_sc: [max_batch_cold][hidden_blocks]f32 = undefined,
+    h1_g8: ?*[max_batch_cold][hidden_dim]f32 = null,
     out_acc: [max_batch_tokens][latent_dim]f32 = @splat(@splat(0.0)),
 
     // Lazily allocated arbitrary-batch prefill state (0 bytes until `ensurePrefillCapacity`).
@@ -1007,7 +1011,21 @@ pub const CpuMxfp4Pool = struct {
             ps.deinit(self.gpa);
             self.prefill_scratch = null;
         }
+        if (self.h1_g8) |h1| {
+            self.gpa.destroy(h1);
+            self.h1_g8 = null;
+        }
         self.gpa.destroy(self);
+    }
+
+    /// Enables or disables `g8i8` (`2.0625 bpw`) cold-expert mode, lazily allocating
+    /// the `1.25 MiB` intermediate FP32 scratch buffer when enabled.
+    pub fn setG8i8Mode(self: *CpuMxfp4Pool, enabled: bool) Allocator.Error!void {
+        std.debug.assert(!self.in_flight);
+        if (enabled and self.h1_g8 == null and self.n_workers > 0) {
+            self.h1_g8 = try self.gpa.create([max_batch_cold][hidden_dim]f32);
+        }
+        self.is_g8i8 = enabled;
     }
 
     /// Ensures reusable prefill scratch buffers are sized for at least `max_toks` tokens.
@@ -1058,7 +1076,11 @@ pub const CpuMxfp4Pool = struct {
             return;
         }
         for (cold_jobs, 0..) |job, i| self.jobs[i] = job;
-        for (x_ins, 0..) |*xin, t| quantizeEvenOdd(xin, &self.x_q[t], &self.x_sc[t], &self.x_bias[t]);
+        if (self.is_g8i8) {
+            for (x_ins, 0..) |*xin, t| cpu_g8i8.rht256Blocks(xin, &self.x_rot_g8[t]);
+        } else {
+            for (x_ins, 0..) |*xin, t| quantizeEvenOdd(xin, &self.x_q[t], &self.x_sc[t], &self.x_bias[t]);
+        }
         self.stage_a_done.store(0, .monotonic);
         self.stage_b_done.store(0, .monotonic);
         self.in_flight = true;
@@ -1249,6 +1271,100 @@ pub const CpuMxfp4Pool = struct {
         }
     }
 
+    fn workerPrefillG8i8(self: *CpuMxfp4Pool, tid: usize, nw: u32) void {
+        const ps = self.prefill_scratch.?;
+        const n_tok = self.n_batch_toks;
+        const n_jobs = self.n_jobs;
+        var bar_target: u32 = 0;
+
+        const base = tid * ps.max_toks;
+        const my_out = ps.w_out_acc[base .. base + n_tok];
+        for (my_out) |*row| @memset(row, 0.0);
+
+        var x_rot_buf: [latent_dim]f32 = undefined;
+        var h1_buf: [hidden_dim]f32 = undefined;
+        while (true) {
+            const j = self.prefill_next_job.fetchAdd(1, .monotonic);
+            if (j >= n_jobs) break;
+            const job = self.prefill_jobs[j];
+            const cnt: usize = job.count;
+            const toks = self.prefill_toks[job.offset .. job.offset + cnt];
+            const wts = self.prefill_weights[job.offset .. job.offset + cnt];
+            for (toks, wts) |tok_u16, wt| {
+                const tok: usize = tok_u16;
+                cpu_g8i8.rht256Blocks(&self.prefill_x_ins[tok], &x_rot_buf);
+                cpu_g8i8.evalExpertSingle(job.w1_q, job.w2_q, &x_rot_buf, wt, &h1_buf, &my_out[tok]);
+            }
+        }
+        self.workerBarrier(nw, &bar_target);
+
+        const qt_start = (tid * n_tok) / self.n_workers;
+        const qt_end = ((tid + 1) * n_tok) / self.n_workers;
+        for (qt_start..qt_end) |t| {
+            const dst = &ps.out_acc[t];
+            @memcpy(dst, &ps.w_out_acc[t]);
+            for (1..self.n_workers) |w| {
+                const src = &ps.w_out_acc[w * ps.max_toks + t];
+                var k: usize = 0;
+                while (k < latent_dim) : (k += 8) {
+                    const a: @Vector(8, f32) = dst[k..][0..8].*;
+                    const b: @Vector(8, f32) = src[k..][0..8].*;
+                    dst[k..][0..8].* = a + b;
+                }
+            }
+        }
+    }
+
+    fn workerBatchG8i8(self: *CpuMxfp4Pool, tid: usize, nw: u32) void {
+        const h1_g8 = self.h1_g8.?;
+        // Stage A: w1 (768 -> 4096) + clamped_relu2 + in-place RHT-256 in 256-row blocks (16 per expert).
+        const total_chunks = self.n_jobs * 16;
+        const c_start = (tid * total_chunks) / self.n_workers;
+        const c_end = ((tid + 1) * total_chunks) / self.n_workers;
+        var chunk = c_start;
+        while (chunk < c_end) : (chunk += 1) {
+            const j = chunk / 16;
+            const blk = chunk % 16;
+            const job = &self.jobs[j];
+            const nt: usize = job.n_tok;
+            const row0 = blk * 256;
+            var xp: [max_batch_tokens][*]const f32 = undefined;
+            var hp: [max_batch_tokens][*]f32 = undefined;
+            for (0..nt) |ti| {
+                xp[ti] = &self.x_rot_g8[job.tokens[ti]];
+                hp[ti] = &h1_g8[@as(usize, job.h1_base) + ti];
+            }
+            cpu_g8i8.evalW1Rows(job.w1_q, row0, row0 + 256, xp[0..nt], hp[0..nt]);
+            for (0..nt) |ti| {
+                const slot = @as(usize, job.h1_base) + ti;
+                cpu_g8i8.rht256InPlace(h1_g8[slot][row0..][0..256]);
+            }
+        }
+
+        _ = self.stage_a_done.fetchAdd(1, .acq_rel);
+        while (self.stage_a_done.load(.acquire) < nw) {
+            std.atomic.spinLoopHint();
+        }
+
+        // Stage B: w2 (4096 -> 768) weighted accumulation across this worker's row stripe.
+        const r_start = ((tid * latent_dim) / self.n_workers) & ~@as(usize, 3);
+        const r_end = if (tid + 1 == self.n_workers) latent_dim else (((tid + 1) * latent_dim) / self.n_workers) & ~@as(usize, 3);
+        if (r_start < r_end) {
+            for (0..self.n_batch_toks) |t| @memset(self.out_acc[t][r_start..r_end], 0.0);
+            for (0..self.n_jobs) |j| {
+                const job = &self.jobs[j];
+                const nt: usize = job.n_tok;
+                var hp: [max_batch_tokens][*]const f32 = undefined;
+                var op: [max_batch_tokens][*]f32 = undefined;
+                for (0..nt) |ti| {
+                    hp[ti] = &h1_g8[@as(usize, job.h1_base) + ti];
+                    op[ti] = &self.out_acc[job.tokens[ti]];
+                }
+                cpu_g8i8.evalW2RowsAccum(job.w2_q, r_start, r_end, hp[0..nt], job.weights[0..nt], op[0..nt]);
+            }
+        }
+    }
+
     fn workerMain(self: *CpuMxfp4Pool, tid: usize) void {
         var seen_gen: u64 = 0;
         const nw: u32 = @intCast(self.n_workers);
@@ -1279,7 +1395,13 @@ pub const CpuMxfp4Pool = struct {
             seen_gen = gen;
 
             if (self.job_mode == .prefill) {
-                self.workerPrefill(tid, nw);
+                if (self.is_g8i8) {
+                    self.workerPrefillG8i8(tid, nw);
+                } else {
+                    self.workerPrefill(tid, nw);
+                }
+            } else if (self.is_g8i8) {
+                self.workerBatchG8i8(tid, nw);
             } else {
                 // Stage A: w1 (768 -> 4096) + clamped_relu2 + quantizeEvenOddNonNeg in 32-row chunks.
                 const total_chunks = self.n_jobs * hidden_blocks;

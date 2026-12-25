@@ -8,6 +8,7 @@
 //! lives on host via `weights.ple`).
 
 const std = @import("std");
+const quant = @import("quant");
 const model = @import("model");
 const runtime = @import("runtime");
 const blocks = @import("blocks");
@@ -93,8 +94,50 @@ pub const desc: model.Desc = .{
     },
 };
 
-/// Contents of Shard 1 (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`).
-pub const profile: model.Profile = @import("profiles/qwen4_35b_a3b_ud_iq4_xs.zon");
+const base_profile: model.Profile = @import("profiles/qwen4_35b_a3b_ud_iq4_xs.zon");
+
+fn isBackboneMoeExpert(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, "blk.")) return false;
+    if (std.mem.startsWith(u8, name, "blk.40.")) return false;
+    return std.mem.endsWith(u8, name, ".ffn_gate_exps.weight") or
+        std.mem.endsWith(u8, name, ".ffn_up_exps.weight") or
+        std.mem.endsWith(u8, name, ".ffn_down_exps.weight");
+}
+
+fn makeG8i8Profile(comptime base: model.Profile) model.Profile {
+    @setEvalBranchQuota(200_000);
+    comptime {
+        var tensors: [base.tensors.len]model.profile.Tensor = undefined;
+        for (base.tensors, 0..) |t, i| {
+            if (isBackboneMoeExpert(t.name)) {
+                tensors[i] = .{
+                    .name = t.name,
+                    .format = .g8i8,
+                    .shape = t.shape,
+                    .offset = t.offset,
+                    .bytes = quant.Format.g8i8.bytesFor(t.elems()),
+                };
+            } else {
+                tensors[i] = t;
+            }
+        }
+        const final_tensors = tensors;
+        return .{
+            .arch = base.arch,
+            .file = "Qwen4-35B-A3B-G8I8-00001-of-00002.gguf",
+            .header_sha256 = base.header_sha256,
+            .data_offset = base.data_offset,
+            .tensors = &final_tensors,
+        };
+    }
+}
+
+/// Whether routed MoE experts (`blk.0..39`) use native 2.0625 bpw `g8i8`.
+pub const moe_g8i8: bool = model.desc.moe_g8i8;
+
+/// Contents of Shard 1 (`UD-IQ4_XS` default, or `G8I8` 2.0625 bpw MoE experts
+/// when `-Dmoe-g8i8=true`).
+pub const profile: model.Profile = if (model.desc.moe_g8i8) makeG8i8Profile(base_profile) else base_profile;
 
 /// The 30 embedded MTP (`blk.40.*`) tensors deferred until step 7.
 const mtp_tensors: []const []const u8 = &.{

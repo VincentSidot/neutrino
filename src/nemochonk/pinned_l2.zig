@@ -27,23 +27,29 @@ const cache_mod = @import("expert_cache.zig");
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const ExpertMmapPtrs = loader_mod.ExpertMmapPtrs;
+const G8i8ExpertMmapPtrs = loader_mod.G8i8ExpertMmapPtrs;
 
 const num_total_moe_slots = loader_mod.num_total_moe_slots;
 const num_experts = loader_mod.num_experts;
 const slab_total_bytes = loader_mod.slab_total_bytes;
+const g8i8_slab_bytes = loader_mod.g8i8_slab_bytes;
 
 /// Sentinel value in `slot_map` indicating an expert is not cached in pinned L2 RAM.
 pub const miss_sentinel: u16 = 0xffff;
 /// Number of packed MXFP4 expert slabs per lazy `cuMemAllocHost` chunk (`~63.75 MiB`, ~15 ms alloc).
 pub const slabs_per_chunk: usize = 20;
-/// Byte size of one lazy pinned host chunk (`20 * 3,342,336 = 66,846,720 B`).
+/// Number of packed `g8i8` expert slabs per lazy `cuMemAllocHost` chunk (`~61.88 MiB`).
+pub const g8i8_slabs_per_chunk: usize = 40;
+/// Byte size of one lazy pinned host chunk for MXFP4 (`20 * 3,342,336 = 66,846,720 B`).
 pub const chunk_bytes: usize = slabs_per_chunk * slab_total_bytes;
-/// Maximum number of lazy chunks supported (`64 * 63.75 MiB = 4.0 GiB`, `1,280` slabs).
-pub const max_chunks: usize = 64;
-/// Default ceiling in MiB (`3072 MiB` = `48` chunks = `960` pinned L2 slabs): covers
-/// hot-cold prose+code decode working sets at `12.54 GB/s` while leaving `>= 50 GiB`
-/// host RAM for Linux page cache (`46.2 GiB` `mmap` shards) + desktop!
+/// Byte size of one lazy pinned host chunk for `g8i8` (`40 * 1,622,016 = 64,880,640 B`).
+pub const g8i8_chunk_bytes: usize = g8i8_slabs_per_chunk * g8i8_slab_bytes;
+/// Maximum number of lazy chunks supported (`96 * 61.9 MiB = 5.94 GiB`, `3,840` g8i8 slabs / `1,920` MXFP4 slabs).
+pub const max_chunks: usize = 96;
+/// Default ceiling in MiB for MXFP4 (`3072 MiB` = `48` chunks = `960` pinned L2 slabs).
 pub const default_max_mib: u32 = 3072;
+/// Default ceiling in MiB for `g8i8` (`6144 MiB` = `96` chunks = `3,840` pinned L2 slabs -> `> 90%` of 95B in VRAM+L2!).
+pub const g8i8_default_max_mib: u32 = 6144;
 /// Minimum host `MemAvailable` headroom preserved for Linux page cache (`46.2 GiB` shards + OS).
 const min_host_headroom_mib: u64 = 16 * 1024;
 
@@ -99,6 +105,10 @@ fn readHostMemAvailableMib() u64 {
 /// direct PCIe DMA for cold MXFP4 experts across decode, promotion, and prefill (`#138`).
 pub const PinnedHostL2Cache = struct {
     gpa: Allocator,
+    is_g8i8: bool = false,
+    slab_bytes: usize = slab_total_bytes,
+    slabs_per_chunk_n: usize = slabs_per_chunk,
+    chunk_bytes_n: usize = chunk_bytes,
     max_chunk_count: usize,
     max_slabs: usize,
     alloc_chunks: usize = 0,
@@ -124,15 +134,27 @@ pub const PinnedHostL2Cache = struct {
 
     /// Initializes metadata only (`0 MiB` pinned RAM allocated at startup, `0 ms` latency).
     pub fn init(gpa: Allocator, requested_mib: ?u32) Allocator.Error!PinnedHostL2Cache {
+        return initFormat(gpa, requested_mib, false);
+    }
+
+    /// Initializes metadata for either MXFP4 (`3.19 MiB`) or `g8i8` (`1.55 MiB`) slabs.
+    pub fn initFormat(gpa: Allocator, requested_mib: ?u32, is_g8i8: bool) Allocator.Error!PinnedHostL2Cache {
         const avail_mib = readHostMemAvailableMib();
-        const n_chunks = computeMaxChunks(avail_mib, requested_mib);
-        return initWithMaxChunks(gpa, n_chunks);
+        const eff_req: ?u32 = requested_mib orelse (if (is_g8i8) g8i8_default_max_mib else null);
+        const n_chunks = computeMaxChunks(avail_mib, eff_req);
+        return initWithMaxChunksFormat(gpa, n_chunks, is_g8i8);
     }
 
     /// Initializes metadata with an explicit chunk limit (used by unit tests and `init`).
     pub fn initWithMaxChunks(gpa: Allocator, n_chunks: usize) Allocator.Error!PinnedHostL2Cache {
+        return initWithMaxChunksFormat(gpa, n_chunks, false);
+    }
+
+    /// Initializes metadata with an explicit chunk limit and slab format (`MXFP4` or `g8i8`).
+    pub fn initWithMaxChunksFormat(gpa: Allocator, n_chunks: usize, is_g8i8: bool) Allocator.Error!PinnedHostL2Cache {
         const capped = @min(n_chunks, max_chunks);
-        const max_slabs = capped * slabs_per_chunk;
+        const spc: usize = if (is_g8i8) g8i8_slabs_per_chunk else slabs_per_chunk;
+        const max_slabs = capped * spc;
 
         const slot_map = try gpa.create([num_total_moe_slots][num_experts]u16);
         errdefer gpa.destroy(slot_map);
@@ -144,6 +166,10 @@ pub const PinnedHostL2Cache = struct {
 
         return .{
             .gpa = gpa,
+            .is_g8i8 = is_g8i8,
+            .slab_bytes = if (is_g8i8) g8i8_slab_bytes else slab_total_bytes,
+            .slabs_per_chunk_n = spc,
+            .chunk_bytes_n = if (is_g8i8) g8i8_chunk_bytes else chunk_bytes,
             .max_chunk_count = capped,
             .max_slabs = max_slabs,
             .slot_map = slot_map,
@@ -177,14 +203,14 @@ pub const PinnedHostL2Cache = struct {
 
     /// Total pinned host RAM currently committed in MiB.
     pub fn allocatedMib(self: *const PinnedHostL2Cache) u64 {
-        return (@as(u64, self.alloc_chunks) * chunk_bytes) / (1024 * 1024);
+        return (@as(u64, self.alloc_chunks) * self.chunk_bytes_n) / (1024 * 1024);
     }
 
     fn slotSlice(self: *const PinnedHostL2Cache, l2_idx: usize) []u8 {
-        const ci = l2_idx / slabs_per_chunk;
-        const li = l2_idx % slabs_per_chunk;
+        const ci = l2_idx / self.slabs_per_chunk_n;
+        const li = l2_idx % self.slabs_per_chunk_n;
         const buf = self.chunks[ci].?;
-        return buf[li * slab_total_bytes ..][0..slab_total_bytes];
+        return buf[li * self.slab_bytes ..][0..self.slab_bytes];
     }
 
     /// O(1) lookup returning the contiguous `3,342,336 B` pinned host slice if resident.
@@ -223,12 +249,12 @@ pub const PinnedHostL2Cache = struct {
             return idx;
         }
 
-        // 2. Lazily allocate one more 64 MiB pinned chunk if under host RAM ceiling
+        // 2. Lazily allocate one more ~64 MiB pinned chunk if under host RAM ceiling
         if (!self.disabled_oom and self.alloc_chunks < self.max_chunk_count) {
-            if (cuda.memory.allocHost(chunk_bytes)) |buf| {
+            if (cuda.memory.allocHost(self.chunk_bytes_n)) |buf| {
                 self.chunks[self.alloc_chunks] = buf;
                 self.alloc_chunks += 1;
-                self.alloc_slabs = self.alloc_chunks * slabs_per_chunk;
+                self.alloc_slabs = self.alloc_chunks * self.slabs_per_chunk_n;
                 if (self.alloc_chunks == 1 or (self.alloc_chunks % 8) == 0) {
                     log.debug("pinned L2 grew to {d}/{d} chunks ({d} MiB, {d} slabs)", .{
                         self.alloc_chunks,
@@ -330,6 +356,29 @@ pub const PinnedHostL2Cache = struct {
         self.misses += 1;
         const dst_l2 = self.slotSlice(l2_idx);
         try cache_mod.streamPackExpertHtoD(dst_dev, dst_l2, ptrs, copy_stream);
+        try self.recordGenFence(copy_stream);
+        return false;
+    }
+
+    /// Streams one `g8i8` expert `(moe_slot, eid)` (`1,622,016 B`) to `dst_dev` on `copy_stream`.
+    pub fn streamG8i8ToDevice(
+        self: *PinnedHostL2Cache,
+        dst_dev: DevicePtr,
+        ptrs: G8i8ExpertMmapPtrs,
+        moe_slot: u8,
+        eid: u16,
+        copy_stream: cuda.Stream,
+    ) cuda.Error!?bool {
+        if (self.lookup(moe_slot, eid)) |pinned| {
+            self.hits += 1;
+            try cuda.memory.copyHtoDAsync(dst_dev, pinned, copy_stream);
+            try self.recordGenFence(copy_stream);
+            return true;
+        }
+        const l2_idx = (try self.acquireSlot(moe_slot, eid, copy_stream)) orelse return null;
+        self.misses += 1;
+        const dst_l2 = self.slotSlice(l2_idx);
+        try cache_mod.streamPackG8i8ExpertHtoD(dst_dev, dst_l2, ptrs, copy_stream);
         try self.recordGenFence(copy_stream);
         return false;
     }

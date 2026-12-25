@@ -151,15 +151,23 @@ test "NemoChonk-Nano-95B-A7B DFlash-2 lossless parity and RTX 3090 benchmark" {
     defer drafter.deinit();
 
     // 2. Initialize NemoChonk with native MTP-3 disabled (~944 MiB freed -> net VRAM savings!).
+    const g8i8_dir: ?[]const u8 = if (std.c.getenv("NEMOCHONK_G8I8_DIR")) |p| std.mem.span(p) else null;
+    const cold_pol: nemochonk.ColdPolicy = if (std.c.getenv("NEMOCHONK_COLD_POLICY")) |p| blk: {
+        const s = std.mem.span(p);
+        if (std.mem.eql(u8, s, "silent")) break :blk .silent;
+        if (std.mem.eql(u8, s, "balanced")) break :blk .balanced;
+        break :blk .max;
+    } else if (g8i8_dir != null) .silent else .max;
     var eng = try nemochonk.NemoChonkEngine.init(gpa, io, default_model_dir, .{
         .vram_ceiling_bytes = ceiling_bytes,
         .max_ctx = 4096,
         .hot_expert_budget_mib = 15_000,
-        .cold_policy = .max,
+        .cold_policy = cold_pol,
         .enable_promotion = true,
         .async_promotion = true,
         .disable_native_mtp = true,
         .tap_capture_enabled = true,
+        .g8i8_dir = g8i8_dir,
     });
     defer eng.deinit();
     drafter.prepareMaskEmbed(&eng);
@@ -183,7 +191,7 @@ test "NemoChonk-Nano-95B-A7B DFlash-2 lossless parity and RTX 3090 benchmark" {
 
     // 3. Run greedy W=1 reference vs lossless DFlash-2 (adaptive W=4..8) on Prose + Code prompts.
     for (test_prompts) |p| {
-        const prompt_ids = try tok.encode(gpa, p.text, true);
+        const prompt_ids = try tok.encodeChat(gpa, p.text);
         defer gpa.free(prompt_ids);
 
         const ref_ids = try gpa.alloc(u32, p.gen_tokens);

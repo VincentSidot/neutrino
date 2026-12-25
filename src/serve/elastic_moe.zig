@@ -133,7 +133,7 @@ pub fn Pool(comptime Spec: type) type {
                     .iq4_xs => .iq4_xs,
                     .q4_k => .q4_k,
                     .nvfp4 => .nvfp4,
-                    .f32, .f16, .bf16, .q4_1, .q8_0, .q5_0, .q5_k, .q6_k, .iq4_nl => .q4_k,
+                    .f32, .f16, .bf16, .q4_1, .q8_0, .q5_0, .q5_k, .q6_k, .iq4_nl, .g8i8 => .q4_k,
                 };
             }
         }

@@ -489,6 +489,7 @@ pub const ModelManagerBackend = struct {
             .external_context = ctx,
             .external_arbiter = &self.arbiter,
             .dflash_path = nc.dflash_path,
+            .g8i8_dir = nc.g8i8_dir,
             .lora_path = nc.lora_path,
             .lora_scale = nc.lora_scale,
             .lora_mode = nc.lora_mode,
@@ -964,6 +965,18 @@ pub fn adviseDontNeedPreset(gpa: Allocator, io: std.Io, preset: *const daemon_co
                 const full = std.Io.Dir.path.join(gpa, &.{ nc.dir, ent.name }) catch continue;
                 defer gpa.free(full);
                 adviseFileDontNeed(io, full);
+            }
+            if (nc.g8i8_dir) |gd| {
+                var gdir = std.Io.Dir.cwd().openDir(io, gd, .{ .iterate = true }) catch return;
+                defer gdir.close(io);
+                var git = gdir.iterate();
+                while (git.next(io) catch null) |ent| {
+                    if (ent.kind != .file and ent.kind != .sym_link) continue;
+                    if (!std.mem.endsWith(u8, ent.name, ".g8i8.bin")) continue;
+                    const full = std.Io.Dir.path.join(gpa, &.{ gd, ent.name }) catch continue;
+                    defer gpa.free(full);
+                    adviseFileDontNeed(io, full);
+                }
             }
         },
         .qwen4 => |q4| {

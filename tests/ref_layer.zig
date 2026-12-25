@@ -372,7 +372,11 @@ fn loadArena(gpa: std.mem.Allocator) !?[]align(runtime.layout.buffer_align) u8 {
         else => |other| return other,
     };
     defer header.deinit();
-    try weights.verify(&header, probe.bound.prof, &diag);
+    if (comptime models.qwen4_35b_a3b.moe_g8i8) {
+        try weights.verifyCompatible(&header, probe.bound.prof.arch, layout.placements, &diag);
+    } else {
+        try weights.verify(&header, probe.bound.prof, &diag);
+    }
 
     const arena = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), layout.weights_bytes);
     errdefer gpa.free(arena);
@@ -381,7 +385,11 @@ fn loadArena(gpa: std.mem.Allocator) !?[]align(runtime.layout.buffer_align) u8 {
     defer file.close(io);
     const scratch = try gpa.alloc(u8, 4 << 20);
     defer gpa.free(scratch);
-    try weights.arena.read(io, file, header.data_offset, layout.placements, arena, scratch);
+    if (comptime models.qwen4_35b_a3b.moe_g8i8) {
+        try weights.arena.readFromHeader(io, file, &header, layout.placements, arena, scratch);
+    } else {
+        try weights.arena.read(io, file, header.data_offset, layout.placements, arena, scratch);
+    }
     return arena;
 }
 

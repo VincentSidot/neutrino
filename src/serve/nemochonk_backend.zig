@@ -93,6 +93,8 @@ pub const InitOptions = struct {
     lora_scale: f32 = 1.0,
     /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
     lora_mode: weights.lora.ApplyMode = .auto,
+    /// Optional directory holding quantized `blk.<LL>.g8i8.bin` (+ `blk.mtp.g8i8.bin`) layers (`2.0625 bpw`).
+    g8i8_dir: ?[]const u8 = null,
 };
 
 /// Live serving backend wrapping `NemoChonkEngine` (`ServeAdapter`), `TekkenTokenizer`,
@@ -188,6 +190,8 @@ pub const NemoChonkBackend = struct {
             .tap_capture_enabled = opts.dflash_path != null,
             .dflash_path = opts.dflash_path,
             .dflash_weight_format = opts.dflash_weight_format,
+            .mtp_pin_slabs = if (opts.g8i8_dir != null) 320 else 160,
+            .g8i8_dir = opts.g8i8_dir,
             .lora_path = opts.lora_path,
             .lora_scale = opts.lora_scale,
             .lora_mode = opts.lora_mode,

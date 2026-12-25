@@ -26,6 +26,7 @@
 | `-Dprofile=<name\|path>` | *(none)* | Load defaults from `profiles/<name>.zon` or a `.zon` file path |
 | `-Dtarget-model=<name>` | `toy` | Target for `run`, `test`, `ptx`, `sass`, `assemble` (`toy`, `inkling2_mini`, `qwen4_35b_a3b`, `qwen4_mtp`) |
 | `-Dact-bits=8\|16` | `16` | Activation quantization for `dp4a` (`8` for Qwen4 speed, `16` for Inkling reference parity) |
+| `-Dmoe-g8i8=true` | `false` | Use Ampere-native 2.0625 bpw `Gauss8D-i8-63` (`g8i8`) routed MoE experts for Qwen4-35B-A3B |
 
 ### Scheduling, Batching & Context
 | Flag | Default | Effect |

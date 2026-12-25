@@ -70,7 +70,7 @@ pub const auto_kv_q8_threshold: u32 = 65_536;
 /// Number of Split-K FlashDecoding splits for long/sparse NoPE MQA (`pos >= 512`).
 pub const flash_splits: u32 = 8;
 /// Context position threshold above which Split-K FlashDecoding activates (`128` CTAs on 82 SMs).
-pub const flash_split_threshold: u32 = 512;
+pub const flash_split_threshold: u32 = 64;
 
 /// Returns the per-token byte stride for one K or V vector under `mode`.
 pub fn kvRowBytes(mode: KvMode) usize {
@@ -556,7 +556,7 @@ pub const DsaState = struct {
                     }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
                     try cuda.launch(eng.dsa_k.mqa_attn_f16_split, .{
                         .grid = .{ .x = 16, .y = flash_splits, .z = n_tok },
-                        .block = .{ .x = 256 },
+                        .block = .{ .x = 32 },
                         .stream = eng.stream,
                     }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, self.d_mqa_part_o, self.d_mqa_part_m, self.d_mqa_part_l, pos0, sparse_flag });
                     try cuda.launch(eng.dsa_k.mqa_attn_reduce, .{
@@ -568,7 +568,7 @@ pub const DsaState = struct {
                     const n_sel: u32 = if (use_sparse) topk else 0;
                     try cuda.launch(eng.k.mqa_attn, .{
                         .grid = .{ .x = 16 },
-                        .block = .{ .x = 256 },
+                        .block = .{ .x = 32 },
                         .stream = eng.stream,
                     }, .{ d_q_raw, d_k_raw, d_v_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, n_sel });
                 } else {
@@ -579,7 +579,7 @@ pub const DsaState = struct {
                     }, .{ d_k_raw, d_v_raw, kc_ptr, vc_ptr, pos0 });
                     try cuda.launch(eng.k.mqa_attn_batch, .{
                         .grid = .{ .x = 16, .y = n_tok },
-                        .block = .{ .x = 256 },
+                        .block = .{ .x = 32 },
                         .stream = eng.stream,
                     }, .{ d_q_raw, kc_ptr, vc_ptr, self.d_sel_pos, d_attn_out, pos0, sparse_flag });
                 }

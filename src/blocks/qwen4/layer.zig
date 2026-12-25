@@ -81,6 +81,9 @@ pub fn registers(comptime dims: family.Dims, comptime max_ctx: u32, comptime max
         .{ .name = "cur_q", .width = width / sub * words },
         .{ .name = "cur_s", .width = width / sub },
         .{ .name = "cur_n", .width = width / sub },
+        .{ .name = "moe_cur_q", .width = if (model.desc.moe_g8i8) width / sub * words else 1 },
+        .{ .name = "moe_cur_s", .width = if (model.desc.moe_g8i8) width / sub else 1 },
+        .{ .name = "moe_cur_n", .width = if (model.desc.moe_g8i8) width / sub else 1 },
         // DeltaNet scratch.
         .{ .name = "gdn_qkvz", .width = qkvz_rows },
         .{ .name = "gdn_conv_raw", .width = conv_ch },

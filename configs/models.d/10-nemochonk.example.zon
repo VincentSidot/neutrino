@@ -6,6 +6,8 @@
     .reasoning_effort = "high",
     .nemochonk = .{
         .dir = "~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/<rev>",
+        // Optional 2.0625 bpw Ampere-native Gauss8D-i8-63 (`g8i8`) MoE expert overlay (2.06x more hot slabs):
+        // .g8i8_dir = "~/.local/share/neutrino/nemochonk_g8i8_v1/layers",
         // Optional load-time LoRA adapter (0 MiB extra VRAM, 0% runtime overhead, `#153`):
         // .lora = "~/.local/share/neutrino/loras/nemochonk-nano-95b-heretic-lora",
         // .lora_scale = 1.0,

@@ -8,6 +8,7 @@ const model = @import("model");
 const desc = model.desc;
 const prim = @import("../prim.zig");
 const family = @import("root.zig");
+const sealkv = @import("sealkv.zig");
 const tc = @import("prefill_tc.zig");
 
 const byWarp = prim.byWarp;
@@ -37,17 +38,90 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         // ---- Sparse MoE (`256` routed + `1` shared, expert-grouped!) -------
 
         /// Batched expert-grouped Sparse MoE + shared expert prefill phases.
-        pub const moe_phases: []const desc.Phase = &.{
+        pub const moe_phases: []const desc.Phase = &[_]desc.Phase{
             prefillFloatGemm("ffn_moe_logits", "ffn_gate_inp", dims.n_expert, width, "cur", 1, "moe_logits"),
             prim.alone(byWarp("shexp_g_logit", 1, null, shexpGatePart, shexpGateStore)),
             moeTopkPrefill(),
             moeGroupByExpert(),
             shexpPrefillGateUp(),
             shexpPrefillDown(),
-            moePrefillGateUp(),
-            moePrefillDown(),
-            moeCombinePrefill(),
-        };
+        } ++ (if (model.desc.moe_g8i8)
+            &[_]desc.Phase{
+                rht256QuantPrefillPhase("moe_cur_rht_prefill", "ffn_gate_exps", "cur", 1, width / 256, "moe_cur_q", "moe_cur_s", "moe_cur_n"),
+                moePrefillGateUp(),
+                rht256QuantPrefillPhase("moe_h_rht_prefill", "ffn_down_exps", "moe_hidden", 0, dims.top_k * (dims.d_ff / 256), "moe_hq", "moe_hs", "moe_hn"),
+                moePrefillDown(),
+                moeCombinePrefill(),
+            }
+        else
+            &[_]desc.Phase{
+                moePrefillGateUp(),
+                moePrefillDown(),
+                moeCombinePrefill(),
+            });
+
+        /// Block-256 `sealkv.rht256Warp` + `quantizeSub32` (`Q8_32` for `IMMA.16832`)
+        /// on batched prefill MoE activations when `guard_field` is `.g8i8`.
+        fn rht256QuantPrefillPhase(
+            comptime name: []const u8,
+            comptime guard_field: []const u8,
+            comptime src_reg: []const u8,
+            comptime src_entry: u32,
+            comptime blocks_per_tok: u32,
+            comptime dst_q: []const u8,
+            comptime dst_s: []const u8,
+            comptime dst_n: []const u8,
+        ) desc.Phase {
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * blocks_per_tok * quant.float.row_lanes;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    if (comptime builtin.cpu.arch != .nvptx64 or @TypeOf(b).format(guard_field) != .g8i8) return;
+                    const block_global = item / quant.float.row_lanes;
+                    const token = block_global / blocks_per_tok;
+                    const blk = block_global % blocks_per_tok;
+                    const lane = x.lane;
+                    const src_base = (if (src_entry == 0) b.reg(src_reg, token) else b.regEntry(src_reg, token, src_entry)) + blk * 256;
+                    const smem = x.staged(f32, 0);
+                    var v: [8]f32 = undefined;
+                    inline for (0..8) |i| v[i] = src_base[lane * 8 + @as(u32, @intCast(i))];
+                    sealkv.rht256Warp(&v, lane);
+                    inline for (0..8) |i| smem[lane * 8 + @as(u32, @intCast(i))] = v[i];
+                    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                    if (comptime quant.act.bits == 8) {
+                        if (lane < 8) {
+                            const sub = blk * 16 + lane * 2;
+                            quantizeSub32(
+                                smem + lane * 32,
+                                b.regInts(dst_q, token) + sub * quant.act.words,
+                                b.reg(dst_s, token) + sub,
+                                b.regAs(i32, dst_n, token) + sub,
+                            );
+                        }
+                    } else {
+                        if (lane < 16) {
+                            const sub = blk * 16 + lane;
+                            quant.act.quantizeSub(
+                                quant.rows.act_order,
+                                smem + lane * 16,
+                                b.regInts(dst_q, token) + sub * quant.act.words,
+                                &b.reg(dst_s, token)[sub],
+                                &b.regAs(i32, dst_n, token)[sub],
+                            );
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = name,
+                .lanes = quant.float.row_lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = 256 * 4,
+                .own_grid = true,
+            };
+        }
 
         fn shexpGatePart(b: anytype, token: u32, _: u32, member: u32) f32 {
             return quant.float.rowPartWideWave(16, b.tensor("ffn_gate_inp_shexp"), b.regEntry("cur", token, 1), width, member);
@@ -513,7 +587,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
                         const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                         const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
-                        comptime std.debug.assert((gate_fmt == .iq4_xs and up_fmt == .iq4_xs) or (gate_fmt == .q5_k and up_fmt == .q5_k));
+                        comptime std.debug.assert((gate_fmt == .iq4_xs and up_fmt == .iq4_xs) or (gate_fmt == .q5_k and up_fmt == .q5_k) or (gate_fmt == .g8i8 and up_fmt == .g8i8));
                         const row_stride = comptime gate_fmt.deviceBytes(width, 1);
                         const w_exp = if (is_up == 0)
                             prefillExpertRow(cfg.elastic_vram, b, "ffn_gate_exps", expert, warp_row0, dims.d_ff, row_stride)
@@ -534,7 +608,54 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         var accs_lo: [2 * n_tiles]f32 = @splat(0);
                         var accs_hi: [2 * n_tiles]f32 = @splat(0);
 
-                        if (comptime gate_fmt == .q5_k) {
+                        if (comptime gate_fmt == .g8i8) {
+                            const moe_cur_op: Operand = .{ .words = "moe_cur_q", .scales = "moe_cur_s", .sums = "moe_cur_n" };
+                            const Half = *align(2) addrspace(w_space) const f16;
+                            const lut_smem = x.staged(@Vector(2, u32), act_smem_bytes + 4096);
+                            quant.g8i8.stageLut(lut_smem, x.lane, per_cta * quant.float.row_lanes);
+                            const w_smem_v4 = x.staged(@Vector(4, u32), act_smem_bytes) + warp_local * 64;
+                            const w_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * 256;
+                            const ld_row = member >> 1; // 0..15
+                            const ld_half = member & 1; // 0..1 (each loads 32 B = 2 x LDG.E.128)
+
+                            var blk: u32 = 0;
+                            while (blk < n_blocks) : (blk += 1) {
+                                stageIndirectImmaSuperblock(x, b, moe_cur_op, tile_t, false, items_ptr, offset + k_base, tile_len, 0, blk * 16);
+                                const blk_off = @as(u64, blk) * 64 + @as(u64, ld_half) * 32;
+                                w_smem_v4[ld_row * 4 + ld_half * 2 + 0] = @as(Wide16, @ptrCast(@alignCast(w_exp + @as(u64, ld_row) * row_stride + blk_off))).*;
+                                w_smem_v4[ld_row * 4 + ld_half * 2 + 1] = @as(Wide16, @ptrCast(@alignCast(w_exp + @as(u64, ld_row) * row_stride + blk_off + 16))).*;
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                                const s0: f32 = @as(Half, @ptrCast(@alignCast(w_row0 + 64 * n_blocks + @as(u64, blk) * 2))).*;
+                                const s1: f32 = @as(Half, @ptrCast(@alignCast(w_row1 + 64 * n_blocks + @as(u64, blk) * 2))).*;
+                                inline for (0..8) |sub32| {
+                                    const w0_lo = w_smem_u32[group_id * 16 + sub32 * 2];
+                                    const w0_hi = w_smem_u32[group_id * 16 + sub32 * 2 + 1];
+                                    const w1_lo = w_smem_u32[(group_id + 8) * 16 + sub32 * 2];
+                                    const w1_hi = w_smem_u32[(group_id + 8) * 16 + sub32 * 2 + 1];
+                                    imma1632AccumSub32(
+                                        x,
+                                        tile_t,
+                                        false,
+                                        tile_len,
+                                        @intCast(sub32),
+                                        group_id,
+                                        tid,
+                                        quant.g8i8.decodeQuad4(lut_smem, w0_lo, tid),
+                                        quant.g8i8.decodeQuad4(lut_smem, w1_lo, tid),
+                                        quant.g8i8.decodeQuad4(lut_smem, w0_hi, tid),
+                                        quant.g8i8.decodeQuad4(lut_smem, w1_hi, tid),
+                                        s0,
+                                        s1,
+                                        0,
+                                        0,
+                                        &accs_lo,
+                                        &accs_hi,
+                                    );
+                                }
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                            }
+                        } else if (comptime gate_fmt == .q5_k) {
                             var blk: u32 = 0;
                             while (blk < n_blocks) : (blk += 1) {
                                 stageIndirectImmaSuperblock32(x, b, cur_op, tile_t, true, items_ptr, offset + k_base, tile_len, 0, blk * 16);
@@ -640,7 +761,18 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                             }
                         }
                         asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-                        if (x.lane < tile_len) {
+                        if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) {
+                            var idx_w: u32 = x.lane;
+                            const total_f32 = tile_len * 32;
+                            while (idx_w < total_f32) : (idx_w += per_cta * quant.float.row_lanes) {
+                                const t_idx = idx_w >> 5;
+                                const col = idx_w & 31;
+                                const pk = items_ptr[offset + k_base + t_idx];
+                                const tok = pk >> 3;
+                                const pick = pk & 7;
+                                b.reg("moe_hidden", tok)[pick * dims.d_ff + cta_chunk * 32 + col] = hid[idx_w];
+                            }
+                        } else if (x.lane < tile_len) {
                             const t_idx = x.lane;
                             const pk = items_ptr[offset + k_base + t_idx];
                             const tok = pk >> 3;
@@ -799,7 +931,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const row1 = row0 + 8;
 
                         const down_fmt = comptime @TypeOf(b).format("ffn_down_exps");
-                        comptime std.debug.assert(down_fmt == .q4_k or down_fmt == .q5_k);
+                        comptime std.debug.assert(down_fmt == .q4_k or down_fmt == .q5_k or down_fmt == .g8i8);
                         const row_stride = comptime down_fmt.deviceBytes(dims.d_ff, 1);
                         const down_exp = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, warp_row0, width, row_stride);
                         const down_row0 = prefillExpertRow(cfg.elastic_vram, b, "ffn_down_exps", expert, row0, width, row_stride);
@@ -811,7 +943,54 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         var accs_lo: [2 * n_tiles]f32 = @splat(0);
                         var accs_hi: [2 * n_tiles]f32 = @splat(0);
 
-                        if (comptime down_fmt == .q5_k) {
+                        if (comptime down_fmt == .g8i8) {
+                            const Word = *align(4) addrspace(w_space) const u32;
+                            const Half = *align(2) addrspace(w_space) const f16;
+                            const lut_smem = x.staged(@Vector(2, u32), act_smem_bytes + 4096);
+                            quant.g8i8.stageLut(lut_smem, x.lane, per_cta * quant.float.row_lanes);
+                            const w_smem_u32 = x.staged(u32, act_smem_bytes) + warp_local * 256;
+                            const ld_row = member >> 1; // 0..15
+                            const ld_half = member & 1; // 0..1 -> 8 u32 (32 B)
+
+                            var blk: u32 = 0;
+                            while (blk < n_blocks) : (blk += 1) {
+                                stageIndirectImmaSuperblock(x, b, moe_op, tile_t, false, items_ptr, offset + k_base, tile_len, subs_ff, blk * 16);
+                                const row_ptr = down_exp + @as(u64, ld_row) * row_stride + @as(u64, blk) * 64 + @as(u64, ld_half) * 32;
+                                inline for (0..8) |w_i| {
+                                    w_smem_u32[ld_row * 16 + ld_half * 8 + @as(u32, @intCast(w_i))] = @as(Word, @ptrCast(@alignCast(row_ptr + @as(u64, w_i) * 4))).*;
+                                }
+                                asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+
+                                const s0: f32 = @as(Half, @ptrCast(@alignCast(down_row0 + 64 * n_blocks + @as(u64, blk) * 2))).*;
+                                const s1: f32 = @as(Half, @ptrCast(@alignCast(down_row1 + 64 * n_blocks + @as(u64, blk) * 2))).*;
+                                inline for (0..8) |sub32| {
+                                    const w0_lo = w_smem_u32[group_id * 16 + sub32 * 2];
+                                    const w0_hi = w_smem_u32[group_id * 16 + sub32 * 2 + 1];
+                                    const w1_lo = w_smem_u32[(group_id + 8) * 16 + sub32 * 2];
+                                    const w1_hi = w_smem_u32[(group_id + 8) * 16 + sub32 * 2 + 1];
+                                    imma1632AccumSub32(
+                                        x,
+                                        tile_t,
+                                        false,
+                                        tile_len,
+                                        @intCast(sub32),
+                                        group_id,
+                                        tid,
+                                        quant.g8i8.decodeQuad4(lut_smem, w0_lo, tid),
+                                        quant.g8i8.decodeQuad4(lut_smem, w1_lo, tid),
+                                        quant.g8i8.decodeQuad4(lut_smem, w0_hi, tid),
+                                        quant.g8i8.decodeQuad4(lut_smem, w1_hi, tid),
+                                        s0,
+                                        s1,
+                                        0,
+                                        0,
+                                        &accs_lo,
+                                        &accs_hi,
+                                    );
+                                }
+                                if (blk + 1 < n_blocks) asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                            }
+                        } else if (comptime down_fmt == .q5_k) {
                             var blk: u32 = 0;
                             while (blk < n_blocks) : (blk += 1) {
                                 stageIndirectImmaSuperblock32(x, b, moe_op, tile_t, true, items_ptr, offset + k_base, tile_len, subs_ff, blk * 16);

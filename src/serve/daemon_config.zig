@@ -91,6 +91,7 @@ pub const DaemonFileConfig = struct {
 /// ZON/JSON schema for a NemoChonk-Nano-95B-A7B model preset inside `models.d/*.zon`.
 pub const NemoChonkModelFile = struct {
     dir: []const u8,
+    g8i8_dir: ?[]const u8 = null,
     dflash_path: ?[]const u8 = null,
     lora: ?[]const u8 = null,
     lora_scale: ?f32 = null,
@@ -151,6 +152,7 @@ pub const ModelFileConfig = struct {
 /// Resolved NemoChonk preset parameters.
 pub const NemoChonkSpec = struct {
     dir: []const u8,
+    g8i8_dir: ?[]const u8 = null,
     dflash_path: ?[]const u8 = null,
     lora_path: ?[]const u8 = null,
     lora_scale: f32 = 1.0,
@@ -808,6 +810,7 @@ fn resolveModelPreset(
             .auto;
         break :blk .{ .nemochonk = .{
             .dir = try config.expandTilde(aa, nc.dir, home),
+            .g8i8_dir = try expandOpt(aa, nc.g8i8_dir, home),
             .dflash_path = try expandOpt(aa, nc.dflash_path, home),
             .lora_path = try expandOpt(aa, nc.lora, home),
             .lora_scale = nc.lora_scale orelse 1.0,

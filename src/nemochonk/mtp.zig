@@ -191,15 +191,26 @@ fn routeAndDispatchBatchMoE(
                     }
                 }
                 if (c_idx == n_cold_uniq) {
-                    const ptrs = eng.ckpt.experts[moe_slot][eid];
                     cold_eids[c_idx] = eid;
-                    cold_all[c_idx] = .{
-                        .w1_q = ptrs.w1_q,
-                        .w1_s = ptrs.w1_s,
-                        .w2_q = ptrs.w2_q,
-                        .w2_s = ptrs.w2_s,
-                        .n_tok = 0,
-                    };
+                    if (eng.ckpt.is_g8i8) {
+                        const g8p = eng.ckpt.g8i8_experts.?[moe_slot][eid];
+                        cold_all[c_idx] = .{
+                            .w1_q = g8p.w1,
+                            .w1_s = g8p.w1,
+                            .w2_q = g8p.w2,
+                            .w2_s = g8p.w2,
+                            .n_tok = 0,
+                        };
+                    } else {
+                        const ptrs = eng.ckpt.experts[moe_slot][eid];
+                        cold_all[c_idx] = .{
+                            .w1_q = ptrs.w1_q,
+                            .w1_s = ptrs.w1_s,
+                            .w2_q = ptrs.w2_q,
+                            .w2_s = ptrs.w2_s,
+                            .n_tok = 0,
+                        };
+                    }
                     n_cold_uniq += 1;
                 }
                 const ct = cold_all[c_idx].n_tok;
@@ -371,13 +382,26 @@ fn routeAndDispatchBatchMoE(
         }
     }
 
-    // Upload entire deduplicated GPU hot-expert table in ONE single async HtoD DMA (`8320 B`)!
+    // Build per-token hot slot tables in canonical `slab_id` ascending order for
+    // deterministic L2-resident split-expert reduction in `routedEpilogueSplitBatchKernel`.
+    meta.tok_hot_counts = @splat(0);
+    for (0..n_uniq_hot) |u| {
+        const cnt = meta.uniq_counts[u];
+        for (0..cnt) |c| {
+            const t = meta.uniq_toks[u * max_batch + c];
+            const k = meta.tok_hot_counts[t];
+            meta.tok_hot_slots[t * 10 + k] = meta.uniq_out_slots[u * max_batch + c];
+            meta.tok_hot_counts[t] = k + 1;
+        }
+    }
+
+    // Upload entire deduplicated GPU hot-expert table in ONE single async HtoD DMA (`8672 B`)!
     if (n_uniq_hot > 0) {
         try cuda.memory.copyHtoDAsync(eng.d_hot_meta, eng.host_xfer[65536..][0..@sizeOf(engine_mod.HotBatchMeta)], eng.stream);
     }
 }
 
-/// Streams `pcie_cold.n_pcie` cold experts over `copy_stream` via 4-chunk pipelined
+/// Streams `pcie_cold.n_pcie` cold experts over `copy_stream` via pipelined
 /// pack+HtoD DMA (overlapped with Attention + Shared + Hot GPU MoE already queued on
 /// `eng.stream`!), executes them on GPU, and promotes eligible experts via O(1) swap!
 fn launchPcieColdBatch(
@@ -390,6 +414,11 @@ fn launchPcieColdBatch(
 ) cuda.Error!void {
     if (pcie_cold.n_pcie == 0) return;
     const ring_cap: usize = eng.cache.policy.num_ring;
+    const k_w1_b = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_batch else eng.k.mxfp4_hot_w1_batch;
+    const k_w2_b = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w2_accum_batch else eng.k.mxfp4_hot_w2_accum_batch;
+    const w1_grid_x: u32 = if (eng.ckpt.is_g8i8) 128 else 1024;
+    const w1_block_x: u32 = if (eng.ckpt.is_g8i8) 256 else 128;
+
     var wave_idx: usize = 0;
     var w0: usize = 0;
     while (w0 < pcie_cold.n_pcie) : (wave_idx += 1) {
@@ -421,14 +450,14 @@ fn launchPcieColdBatch(
         try cuda.memory.copyHtoDAsync(eng.d_cold_meta, eng.host_xfer[meta_off..][0..@sizeOf(engine_mod.HotBatchMeta)], eng.stream);
         for (0..wave_n) |r| try eng.cache.waitColdRingH2D(eng.stream, ring_slots[r]);
 
-        try cuda.launch(eng.k.mxfp4_hot_w1_batch, .{
-            .grid = .{ .x = 1024, .y = @intCast(wave_n) },
-            .block = .{ .x = 128 },
+        try cuda.launch(k_w1_b, .{
+            .grid = .{ .x = w1_grid_x, .y = @intCast(wave_n) },
+            .block = .{ .x = w1_block_x },
             .stream = eng.stream,
         }, .{ eng.slab_pool, eng.d_cold_slabs, eng.d_cold_counts, eng.d_cold_toks, eng.d_cold_out_slots, eng.d_routed_in_q8, eng.d_routed_in_sc, eng.d_hot_h1 });
-        try eng.launchQuantQ8(eng.d_hot_h1, eng.d_hot_h1_q8, eng.d_hot_h1_sc, h1_cursor * 4096);
+        try eng.launchMoeInputQuant(eng.d_hot_h1, eng.d_hot_h1_q8, eng.d_hot_h1_sc, h1_cursor * 4096);
         const accum_mode: u32 = if (had_hot or w0 > 0) 1 else 0;
-        try cuda.launch(eng.k.mxfp4_hot_w2_accum_batch, .{
+        try cuda.launch(k_w2_b, .{
             .grid = .{ .x = 384 },
             .block = .{ .x = 64 },
             .stream = eng.stream,
@@ -515,7 +544,8 @@ fn stepBatchInternal(
     }
     try cuda.memory.copyHtoDAsync(eng.d_streams, eng.host_xfer[emb_base..][0 .. n_tok * 3 * dim * 4], eng.stream);
 
-    // 2. Run all 40 decoder blocks
+    // 2. Run all 40 decoder blocks (with fused wideWrite+wideReadNormQ8 across block & stage boundaries!)
+    var prev_read_done: bool = false;
     for (eng.ckpt.blocks, 0..) |bw, bi| {
         const sp = bw.spec;
         var n_uniq_hot: u32 = 0;
@@ -524,22 +554,37 @@ fn stepBatchInternal(
         var has_cpu_mask: u32 = 0;
         var n_cold_jobs: usize = 0;
         var pcie_cold = PcieColdBatch{};
+        const need_tap = active_taps != null and dflash_hooks.tapSlotForBlock(bi) != null;
+
+        // Next block/final readout targets for end-of-block fused write+read (when `!need_tap`)
+        const next_read_logit: DevicePtr = if (bi + 1 < eng.ckpt.blocks.len) blk: {
+            const nbw = eng.ckpt.blocks[bi + 1];
+            break :blk if (nbw.spec.ffn == .moe) nbw.moe_ffn.shortcut_read_logit else nbw.attn_read_logit;
+        } else eng.ckpt.wide_readout_logit;
+        const next_norm: DevicePtr = if (bi + 1 < eng.ckpt.blocks.len) blk: {
+            const nbw = eng.ckpt.blocks[bi + 1];
+            break :blk if (nbw.spec.ffn == .moe) nbw.moe_ffn.shortcut_norm else nbw.attn_norm;
+        } else eng.ckpt.final_norm;
+        const next_out_f32: DevicePtr = if (bi + 1 < eng.ckpt.blocks.len) eng.d_x_f32 else eng.d_target_h;
 
         // --- A. Shortcut MoE Prologue (PRE-attention, ZERO-BUBBLE async `#137`!) ---
         if (sp.ffn == .moe) {
-            try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
-                .grid = .{ .x = w_u32 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ eng.d_streams, bw.moe_ffn.shortcut_read_logit, bw.moe_ffn.shortcut_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
+            if (!prev_read_done) {
+                try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
+                    .grid = .{ .x = w_u32 },
+                    .block = .{ .x = 768 },
+                    .stream = eng.stream,
+                }, .{ eng.d_streams, bw.moe_ffn.shortcut_read_logit, bw.moe_ffn.shortcut_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
+            }
+            prev_read_done = false;
 
             try eng.launchGemvQ8FusedMoePro(bw.moe_ffn.gate, w_u32);
             try cuda.launch(eng.k.router_topk_batch, .{
                 .grid = .{ .x = w_u32 },
-                .block = .{ .x = 512 },
+                .block = .{ .x = 32 },
                 .stream = eng.stream,
             }, .{ eng.d_router_logits, bw.moe_ffn.router_biases, eng.d_top_ids, eng.d_top_weights, routed_scale });
-            try eng.launchQuantQ8(eng.d_routed_in, eng.d_routed_in_q8, eng.d_routed_in_sc, w_u32 * 768);
+            try eng.launchMoeInputQuant(eng.d_routed_in, eng.d_routed_in_q8, eng.d_routed_in_sc, w_u32 * 768);
 
             const rin_b = n_tok * 768 * 4;
             // Single contiguous async DtoH copy of (top_ids @ +0, top_weights @ +512, routed_in @ +1024);
@@ -549,11 +594,14 @@ fn stepBatchInternal(
         }
 
         // --- B. Mixer (GDP with snapshots or NoPE MQA) — queued immediately with ZERO GPU bubble! ---
-        try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
-            .grid = .{ .x = w_u32 },
-            .block = .{ .x = 256 },
-            .stream = eng.stream,
-        }, .{ eng.d_streams, bw.attn_read_logit, bw.attn_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
+        if (!prev_read_done) {
+            try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
+                .grid = .{ .x = w_u32 },
+                .block = .{ .x = 768 },
+                .stream = eng.stream,
+            }, .{ eng.d_streams, bw.attn_read_logit, bw.attn_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
+        }
+        prev_read_done = false;
 
         if (sp.mixer == .gdp) {
             try eng.launchGemvQ8FusedGdp(bw.gdp.wq, w_u32);
@@ -572,7 +620,7 @@ fn stepBatchInternal(
             }, .{ eng.d_q_raw, eng.d_k_raw, eng.d_v_raw, conv_ptr, conv_snap_ptr, bw.gdp.conv_w, eng.d_qkv_act, w_u32 });
 
             try cuda.launch(eng.k.gdp_delta_fast, .{
-                .grid = .{ .x = 24, .y = 4 },
+                .grid = .{ .x = 24, .y = 16 },
                 .block = .{ .x = 128 },
                 .stream = eng.stream,
             }, .{ eng.d_qkv_act, eng.d_decay, eng.d_beta, bw.gdp.a_log, bw.gdp.dt_bias, ssm_ptr, ssm_snap_ptr, eng.d_attn_out, w_u32, @as(u32, 1) });
@@ -615,27 +663,30 @@ fn stepBatchInternal(
             try eng.launchGemvQ8Batch(bw.mqa.wo, eng.d_x_q8, eng.d_x_sc, eng.d_mixer_out, dim, 4096, w_u32, 0);
         }
 
-        try cuda.launch(eng.k.wide_write_batch, .{
-            .grid = .{ .x = 12, .y = w_u32 },
-            .block = .{ .x = 256 },
-            .stream = eng.stream,
-        }, .{ eng.d_streams, eng.d_mixer_out, eng.d_mixer_out, bw.attn_write_logit, bw.attn_ret_logit, @as(u32, 0) });
-
         // --- C. FFN (Dense or Shared + Deduplicated Hot GPU MoE + CPU Cold MoE join) ---
         if (sp.ffn == .dense) {
-            try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
+            try cuda.launch(eng.k.wide_write_read_norm_q8_batch, .{
                 .grid = .{ .x = w_u32 },
-                .block = .{ .x = 256 },
+                .block = .{ .x = 768 },
                 .stream = eng.stream,
-            }, .{ eng.d_streams, bw.dense_ffn.read_logit, bw.dense_ffn.norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
+            }, .{ eng.d_streams, eng.d_mixer_out, eng.d_mixer_out, bw.attn_write_logit, bw.attn_ret_logit, @as(u32, 0), bw.dense_ffn.read_logit, bw.dense_ffn.norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
             try eng.launchGemvQ8Batch(bw.dense_ffn.w1, eng.d_x_q8, eng.d_x_sc, eng.d_ffn_h1, 12288, dim, w_u32, 1);
             try eng.launchQuantQ8(eng.d_ffn_h1, eng.d_x_q8, eng.d_x_sc, w_u32 * 12288);
             try eng.launchGemvQ8Batch(bw.dense_ffn.w2, eng.d_x_q8, eng.d_x_sc, eng.d_shared_out, dim, 12288, w_u32, 0);
-            try cuda.launch(eng.k.wide_write_batch, .{
-                .grid = .{ .x = 12, .y = w_u32 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ eng.d_streams, eng.d_shared_out, eng.d_shared_out, bw.dense_ffn.write_logit, bw.dense_ffn.ret_logit, @as(u32, 0) });
+            if (!need_tap) {
+                try cuda.launch(eng.k.wide_write_read_norm_q8_batch, .{
+                    .grid = .{ .x = w_u32 },
+                    .block = .{ .x = 768 },
+                    .stream = eng.stream,
+                }, .{ eng.d_streams, eng.d_shared_out, eng.d_shared_out, bw.dense_ffn.write_logit, bw.dense_ffn.ret_logit, @as(u32, 0), next_read_logit, next_norm, next_out_f32, eng.d_x_q8, eng.d_x_sc, eps });
+                prev_read_done = true;
+            } else {
+                try cuda.launch(eng.k.wide_write_batch, .{
+                    .grid = .{ .x = 12, .y = w_u32 },
+                    .block = .{ .x = 256 },
+                    .stream = eng.stream,
+                }, .{ eng.d_streams, eng.d_shared_out, eng.d_shared_out, bw.dense_ffn.write_logit, bw.dense_ffn.ret_logit, @as(u32, 0) });
+            }
             // End of Dense blocks (block 11): GPU has ~4.0 ms of queued Dense compute with
             // 0 MoE/DDR4 traffic -> pump up to 2 async swaps with literal 0.00 ms stall!
             if (bw.spec.block_idx == 11 and eng.cfg.enable_promotion and eng.cfg.async_promotion and eng.cache.policy.hasQueuedCandidates()) {
@@ -643,11 +694,11 @@ fn stepBatchInternal(
             }
         } else if (sp.ffn == .moe) {
             // Queue Shared Expert BEFORE waiting on `router_ev` so GPU stays 100% busy!
-            try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
+            try cuda.launch(eng.k.wide_write_read_norm_q8_batch, .{
                 .grid = .{ .x = w_u32 },
-                .block = .{ .x = 256 },
+                .block = .{ .x = 768 },
                 .stream = eng.stream,
-            }, .{ eng.d_streams, bw.moe_ffn.ffn_read_logit, bw.moe_ffn.ffn_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
+            }, .{ eng.d_streams, eng.d_mixer_out, eng.d_mixer_out, bw.attn_write_logit, bw.attn_ret_logit, @as(u32, 0), bw.moe_ffn.ffn_read_logit, bw.moe_ffn.ffn_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, eps });
             try eng.launchGemvQ8Batch(bw.moe_ffn.shared_w1, eng.d_x_q8, eng.d_x_sc, eng.d_ffn_h1, 4096, dim, w_u32, 1);
             try eng.launchQuantQ8(eng.d_ffn_h1, eng.d_x_q8, eng.d_x_sc, w_u32 * 4096);
             try eng.launchGemvQ8Batch(bw.moe_ffn.shared_w2, eng.d_x_q8, eng.d_x_sc, eng.d_shared_out, dim, 4096, w_u32, 0);
@@ -684,22 +735,40 @@ fn stepBatchInternal(
                 &res.uniq_pcie,
             );
 
+            const use_g8_split = eng.ckpt.is_g8i8 and n_uniq_hot > 0;
             if (n_uniq_hot > 0) {
-                try cuda.launch(eng.k.mxfp4_hot_w1_batch, .{
-                    .grid = .{ .x = 1024, .y = n_uniq_hot },
-                    .block = .{ .x = 128 },
+                const k_w1_b = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_batch else eng.k.mxfp4_hot_w1_batch;
+                const w1_grid_x: u32 = if (eng.ckpt.is_g8i8) 128 else 1024;
+                const w1_block_x: u32 = if (eng.ckpt.is_g8i8) 256 else 128;
+                try cuda.launch(k_w1_b, .{
+                    .grid = .{ .x = w1_grid_x, .y = n_uniq_hot },
+                    .block = .{ .x = w1_block_x },
                     .stream = eng.stream,
                 }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_routed_in_q8, eng.d_routed_in_sc, eng.d_hot_h1 });
-                try eng.launchQuantQ8(eng.d_hot_h1, eng.d_hot_h1_q8, eng.d_hot_h1_sc, n_hot_slots * 4096);
-                try cuda.launch(eng.k.mxfp4_hot_w2_accum_batch, .{
-                    .grid = .{ .x = 384 },
-                    .block = .{ .x = 64 },
-                    .stream = eng.stream,
-                }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32, @as(u32, 0) });
+                try eng.launchMoeInputQuant(eng.d_hot_h1, eng.d_hot_h1_q8, eng.d_hot_h1_sc, n_hot_slots * 4096);
+                if (use_g8_split) {
+                    try cuda.launch(eng.k.g8i8_hot_w2_split_batch, .{
+                        .grid = .{ .x = 96, .y = n_uniq_hot },
+                        .block = .{ .x = 256 },
+                        .stream = eng.stream,
+                    }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_hot_w2_part });
+                } else {
+                    try cuda.launch(eng.k.mxfp4_hot_w2_accum_batch, .{
+                        .grid = .{ .x = 384 },
+                        .block = .{ .x = 64 },
+                        .stream = eng.stream,
+                    }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32, @as(u32, 0) });
+                }
             }
 
+            var has_pcie_mask: u32 = 0;
             if (pcie_cold.n_pcie > 0) {
-                try launchPcieColdBatch(eng, sp.moe_slot, w_u32, &pcie_cold, n_uniq_hot > 0, &res.promoted);
+                for (0..pcie_cold.n_pcie) |pi| {
+                    for (0..pcie_cold.counts[pi]) |ti| {
+                        has_pcie_mask |= (@as(u32, 1) << @intCast(pcie_cold.toks[pi][ti]));
+                    }
+                }
+                try launchPcieColdBatch(eng, sp.moe_slot, w_u32, &pcie_cold, !use_g8_split and n_uniq_hot > 0, &res.promoted);
             } else if (n_cold_jobs == 0 and eng.cfg.enable_promotion and eng.cfg.async_promotion and eng.cache.policy.hasQueuedCandidates()) {
                 // 100%-hot MoE layer: CPU is idle while GPU runs Attention + Shared + Hot (~0.35 ms) -> 0.00 ms stall!
                 res.promoted += try eng.cache.pumpAsync(&eng.ckpt, eng.stream, 1, false);
@@ -716,22 +785,55 @@ fn stepBatchInternal(
                 try cuda.memory.copyHtoDAsync(eng.d_cpu_acc, eng.host_xfer[cpu_off..][0..cpu_bytes], eng.stream);
             }
 
-            try cuda.launch(eng.k.routed_epilogue_batch, .{
-                .grid = .{ .x = w_u32 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ eng.d_gpu_acc, eng.d_cpu_acc, bw.moe_ffn.latent_norm, eng.d_x_q8, eng.d_x_sc, has_gpu_mask, has_cpu_mask, eps });
+            if (use_g8_split) {
+                try cuda.launch(eng.k.routed_epilogue_split_batch, .{
+                    .grid = .{ .x = w_u32 },
+                    .block = .{ .x = 256 },
+                    .stream = eng.stream,
+                }, .{ eng.d_hot_w2_part, eng.d_hot_tok_slots, eng.d_hot_tok_counts, eng.d_gpu_acc, eng.d_cpu_acc, bw.moe_ffn.latent_norm, eng.d_x_q8, eng.d_x_sc, has_pcie_mask, has_cpu_mask, eps });
+            } else {
+                try cuda.launch(eng.k.routed_epilogue_batch, .{
+                    .grid = .{ .x = w_u32 },
+                    .block = .{ .x = 256 },
+                    .stream = eng.stream,
+                }, .{ eng.d_gpu_acc, eng.d_cpu_acc, bw.moe_ffn.latent_norm, eng.d_x_q8, eng.d_x_sc, has_gpu_mask, has_cpu_mask, eps });
+            }
             try eng.launchGemvQ8Batch(bw.moe_ffn.up_proj, eng.d_x_q8, eng.d_x_sc, eng.d_routed_out, dim, 768, w_u32, 0);
-            try cuda.launch(eng.k.wide_write_batch, .{
-                .grid = .{ .x = 12, .y = w_u32 },
-                .block = .{ .x = 256 },
-                .stream = eng.stream,
-            }, .{ eng.d_streams, eng.d_routed_out, eng.d_shared_out, bw.moe_ffn.ffn_write_logit, bw.moe_ffn.ffn_ret_logit, @as(u32, 1) });
+            if (!need_tap) {
+                try cuda.launch(eng.k.wide_write_read_norm_q8_batch, .{
+                    .grid = .{ .x = w_u32 },
+                    .block = .{ .x = 768 },
+                    .stream = eng.stream,
+                }, .{ eng.d_streams, eng.d_routed_out, eng.d_shared_out, bw.moe_ffn.ffn_write_logit, bw.moe_ffn.ffn_ret_logit, @as(u32, 1), next_read_logit, next_norm, next_out_f32, eng.d_x_q8, eng.d_x_sc, eps });
+                prev_read_done = true;
+            } else {
+                try cuda.launch(eng.k.wide_write_batch, .{
+                    .grid = .{ .x = 12, .y = w_u32 },
+                    .block = .{ .x = 256 },
+                    .stream = eng.stream,
+                }, .{ eng.d_streams, eng.d_routed_out, eng.d_shared_out, bw.moe_ffn.ffn_write_logit, bw.moe_ffn.ffn_ret_logit, @as(u32, 1) });
+            }
 
             // On cold domain-switch layers (n_cold_jobs >= 2), also pump after CPU workers go idle
             // so cold domains (e.g., Prose -> Code) rapidly converge to 90%+ hit rate!
             if (n_cold_jobs >= 2 and pcie_cold.n_pcie == 0 and eng.cfg.enable_promotion and eng.cfg.async_promotion and eng.cache.policy.hasQueuedCandidates()) {
                 res.promoted += try eng.cache.pumpAsync(&eng.ckpt, eng.stream, 1, false);
+            }
+        } else {
+            // `sp.ffn == .none`: mixer write is the end-of-block write!
+            if (!need_tap) {
+                try cuda.launch(eng.k.wide_write_read_norm_q8_batch, .{
+                    .grid = .{ .x = w_u32 },
+                    .block = .{ .x = 768 },
+                    .stream = eng.stream,
+                }, .{ eng.d_streams, eng.d_mixer_out, eng.d_mixer_out, bw.attn_write_logit, bw.attn_ret_logit, @as(u32, 0), next_read_logit, next_norm, next_out_f32, eng.d_x_q8, eng.d_x_sc, eps });
+                prev_read_done = true;
+            } else {
+                try cuda.launch(eng.k.wide_write_batch, .{
+                    .grid = .{ .x = 12, .y = w_u32 },
+                    .block = .{ .x = 256 },
+                    .stream = eng.stream,
+                }, .{ eng.d_streams, eng.d_mixer_out, eng.d_mixer_out, bw.attn_write_logit, bw.attn_ret_logit, @as(u32, 0) });
             }
         }
 
@@ -748,11 +850,13 @@ fn stepBatchInternal(
     }
 
     // 3. Final Wide Readout + RMSNorm -> save `d_target_h[0..W]` for MTP-3 -> LM Head -> Argmax
-    try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
-        .grid = .{ .x = w_u32 },
-        .block = .{ .x = 256 },
-        .stream = eng.stream,
-    }, .{ eng.d_streams, eng.ckpt.wide_readout_logit, eng.ckpt.final_norm, eng.d_target_h, eng.d_x_q8, eng.d_x_sc, eps });
+    if (!prev_read_done) {
+        try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
+            .grid = .{ .x = w_u32 },
+            .block = .{ .x = 768 },
+            .stream = eng.stream,
+        }, .{ eng.d_streams, eng.ckpt.wide_readout_logit, eng.ckpt.final_norm, eng.d_target_h, eng.d_x_q8, eng.d_x_sc, eps });
+    }
 
     try eng.launchGemvQ8Batch(eng.ckpt.lm_head, eng.d_x_q8, eng.d_x_sc, eng.d_logits, vocab_size, dim, w_u32, 0);
     try cuda.launch(eng.k.argmax_stage1_batch, .{
@@ -851,16 +955,16 @@ pub fn mtpStepBatchWithMargin(
     // 3. Shortcut MoE prologue from PRE-attention `d_mtp_res` (ZERO-BUBBLE async `#137`!)
     try cuda.launch(eng.k.rms_norm_q8_batch, .{
         .grid = .{ .x = w_u32 },
-        .block = .{ .x = 256 },
+        .block = .{ .x = 768 },
         .stream = eng.stream,
     }, .{ eng.d_mtp_res, eng.d_mtp_res, eng.d_mtp_res, mtp.shortcut_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, @as(u32, 0), eps });
     try eng.launchGemvQ8FusedMoePro(mtp.gate, w_u32);
     try cuda.launch(eng.k.router_topk_batch, .{
         .grid = .{ .x = w_u32 },
-        .block = .{ .x = 512 },
+        .block = .{ .x = 32 },
         .stream = eng.stream,
     }, .{ eng.d_router_logits, mtp.router_biases, eng.d_top_ids, eng.d_top_weights, routed_scale });
-    try eng.launchQuantQ8(eng.d_routed_in, eng.d_routed_in_q8, eng.d_routed_in_sc, w_u32 * 768);
+    try eng.launchMoeInputQuant(eng.d_routed_in, eng.d_routed_in_q8, eng.d_routed_in_sc, w_u32 * 768);
 
     const ids_b = n_tok * 10 * 4;
     const wts_b = n_tok * 10 * 4;
@@ -871,7 +975,7 @@ pub fn mtpStepBatchWithMargin(
     // 4. Single-layer NoPE MQA attention + Shared Expert queued BEFORE waiting on `router_ev`!
     try cuda.launch(eng.k.rms_norm_q8_batch, .{
         .grid = .{ .x = w_u32 },
-        .block = .{ .x = 256 },
+        .block = .{ .x = 768 },
         .stream = eng.stream,
     }, .{ eng.d_mtp_res, eng.d_mtp_res, eng.d_mtp_res, mtp.attn_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, @as(u32, 0), eps });
     try eng.launchGemvQ8FusedMqa(mtp.wq, w_u32);
@@ -904,7 +1008,7 @@ pub fn mtpStepBatchWithMargin(
     // 5. Residual add (`d_mtp_res += d_mixer_out`) + ffn_norm -> Shared Expert
     try cuda.launch(eng.k.rms_norm_q8_batch, .{
         .grid = .{ .x = w_u32 },
-        .block = .{ .x = 256 },
+        .block = .{ .x = 768 },
         .stream = eng.stream,
     }, .{ eng.d_mtp_res, eng.d_mixer_out, eng.d_mixer_out, mtp.ffn_norm, eng.d_x_f32, eng.d_x_q8, eng.d_x_sc, @as(u32, 1), eps });
     try eng.launchGemvQ8Batch(mtp.shared_w1, eng.d_x_q8, eng.d_x_sc, eng.d_ffn_h1, 4096, dim, w_u32, 1);
@@ -954,22 +1058,40 @@ pub fn mtpStepBatchWithMargin(
         &d_up,
     );
 
+    const use_g8_split = eng.ckpt.is_g8i8 and n_uniq_hot > 0;
     if (n_uniq_hot > 0) {
-        try cuda.launch(eng.k.mxfp4_hot_w1_batch, .{
-            .grid = .{ .x = 1024, .y = n_uniq_hot },
-            .block = .{ .x = 128 },
+        const k_w1_b = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_batch else eng.k.mxfp4_hot_w1_batch;
+        const w1_grid_x: u32 = if (eng.ckpt.is_g8i8) 128 else 1024;
+        const w1_block_x: u32 = if (eng.ckpt.is_g8i8) 256 else 128;
+        try cuda.launch(k_w1_b, .{
+            .grid = .{ .x = w1_grid_x, .y = n_uniq_hot },
+            .block = .{ .x = w1_block_x },
             .stream = eng.stream,
         }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_routed_in_q8, eng.d_routed_in_sc, eng.d_hot_h1 });
-        try eng.launchQuantQ8(eng.d_hot_h1, eng.d_hot_h1_q8, eng.d_hot_h1_sc, n_hot_slots * 4096);
-        try cuda.launch(eng.k.mxfp4_hot_w2_accum_batch, .{
-            .grid = .{ .x = 384 },
-            .block = .{ .x = 64 },
-            .stream = eng.stream,
-        }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32, @as(u32, 0) });
+        try eng.launchMoeInputQuant(eng.d_hot_h1, eng.d_hot_h1_q8, eng.d_hot_h1_sc, n_hot_slots * 4096);
+        if (use_g8_split) {
+            try cuda.launch(eng.k.g8i8_hot_w2_split_batch, .{
+                .grid = .{ .x = 96, .y = n_uniq_hot },
+                .block = .{ .x = 256 },
+                .stream = eng.stream,
+            }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_hot_w2_part });
+        } else {
+            try cuda.launch(eng.k.mxfp4_hot_w2_accum_batch, .{
+                .grid = .{ .x = 384 },
+                .block = .{ .x = 64 },
+                .stream = eng.stream,
+            }, .{ eng.slab_pool, eng.d_hot_slabs, eng.d_hot_counts, eng.d_hot_toks, eng.d_hot_out_slots, eng.d_hot_weights, eng.d_hot_h1_q8, eng.d_hot_h1_sc, eng.d_gpu_acc, n_uniq_hot, w_u32, @as(u32, 0) });
+        }
     }
 
+    var has_pcie_mask: u32 = 0;
     if (pcie_cold.n_pcie > 0) {
-        try launchPcieColdBatch(eng, engine_mod.mtp_moe_slot, w_u32, &pcie_cold, n_uniq_hot > 0, &d_prom);
+        for (0..pcie_cold.n_pcie) |pi| {
+            for (0..pcie_cold.counts[pi]) |ti| {
+                has_pcie_mask |= (@as(u32, 1) << @intCast(pcie_cold.toks[pi][ti]));
+            }
+        }
+        try launchPcieColdBatch(eng, engine_mod.mtp_moe_slot, w_u32, &pcie_cold, !use_g8_split and n_uniq_hot > 0, &d_prom);
     }
 
     if (n_cold_jobs > 0) {
@@ -980,17 +1102,25 @@ pub fn mtpStepBatchWithMargin(
         try cuda.memory.copyHtoDAsync(eng.d_cpu_acc, eng.host_xfer[cpu_off..][0..cpu_bytes], eng.stream);
     }
 
-    try cuda.launch(eng.k.routed_epilogue_batch, .{
-        .grid = .{ .x = w_u32 },
-        .block = .{ .x = 256 },
-        .stream = eng.stream,
-    }, .{ eng.d_gpu_acc, eng.d_cpu_acc, mtp.latent_norm, eng.d_x_q8, eng.d_x_sc, has_gpu_mask, has_cpu_mask, eps });
+    if (use_g8_split) {
+        try cuda.launch(eng.k.routed_epilogue_split_batch, .{
+            .grid = .{ .x = w_u32 },
+            .block = .{ .x = 256 },
+            .stream = eng.stream,
+        }, .{ eng.d_hot_w2_part, eng.d_hot_tok_slots, eng.d_hot_tok_counts, eng.d_gpu_acc, eng.d_cpu_acc, mtp.latent_norm, eng.d_x_q8, eng.d_x_sc, has_pcie_mask, has_cpu_mask, eps });
+    } else {
+        try cuda.launch(eng.k.routed_epilogue_batch, .{
+            .grid = .{ .x = w_u32 },
+            .block = .{ .x = 256 },
+            .stream = eng.stream,
+        }, .{ eng.d_gpu_acc, eng.d_cpu_acc, mtp.latent_norm, eng.d_x_q8, eng.d_x_sc, has_gpu_mask, has_cpu_mask, eps });
+    }
     try eng.launchGemvQ8Batch(mtp.up_proj, eng.d_x_q8, eng.d_x_sc, eng.d_routed_out, dim, 768, w_u32, 0);
 
     // 6. Final residual add (`d_mtp_res += routed + shared`) + `mtp_norm` -> `d_mtp_h_out` & `d_x_q8`
     try cuda.launch(eng.k.rms_norm_q8_batch, .{
         .grid = .{ .x = w_u32 },
-        .block = .{ .x = 256 },
+        .block = .{ .x = 768 },
         .stream = eng.stream,
     }, .{ eng.d_mtp_res, eng.d_routed_out, eng.d_shared_out, mtp.final_norm, eng.d_mtp_h_out, eng.d_x_q8, eng.d_x_sc, @as(u32, 2), eps });
 

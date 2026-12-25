@@ -40,6 +40,8 @@ pub const ExpertQuant = enum {
     nvfp4,
     /// 8-bit floating-point expert weights.
     fp8,
+    /// Ampere-native 2.0625 bpw Gauss8D-i8-63 8D vector-quantized experts (`g8i8`).
+    g8i8,
 };
 
 /// Comptime geometry and cache policy descriptor for `HybridMoECache`.

@@ -53,6 +53,7 @@ pub const FileConfig = struct {
     mtp: ?bool = null,
     prefill_chunk: ?u32 = null,
     nemochonk_dir: ?[]const u8 = null,
+    nemochonk_g8i8_dir: ?[]const u8 = null,
     nemochonk_ctx: ?u32 = null,
     nemochonk_mtp: ?u32 = null,
     nemochonk_cold_policy: ?[]const u8 = null,
@@ -126,6 +127,7 @@ pub const ServeConfig = struct {
     mtp: bool = true,
     prefill_chunk: u32 = 0,
     nemochonk_dir: ?[]const u8 = null,
+    nemochonk_g8i8_dir: ?[]const u8 = null,
     nemochonk_ctx: u32 = 32_768,
     nemochonk_mtp: u32 = 2,
     nemochonk_cold_policy: []const u8 = "max",
@@ -366,6 +368,7 @@ pub fn applyFileConfig(
     if (file_cfg.mtp) |v| cfg.mtp = v;
     if (file_cfg.prefill_chunk) |v| cfg.prefill_chunk = v;
     if (file_cfg.nemochonk_dir) |v| cfg.nemochonk_dir = try expandTilde(arena, v, home_dir);
+    if (file_cfg.nemochonk_g8i8_dir) |v| cfg.nemochonk_g8i8_dir = try expandTilde(arena, v, home_dir);
     if (file_cfg.nemochonk_ctx) |v| cfg.nemochonk_ctx = v;
     if (file_cfg.nemochonk_mtp) |v| cfg.nemochonk_mtp = v;
     if (file_cfg.nemochonk_cold_policy) |v| cfg.nemochonk_cold_policy = try arena.dupe(u8, v);
@@ -568,6 +571,10 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.nemochonk_dir = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--nemochonk-g8i8-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.nemochonk_g8i8_dir = try expandTilde(arena, args[i], home_dir);
         } else if (std.mem.eql(u8, arg, "--nemochonk-ctx")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;

@@ -55,7 +55,11 @@ fn loadArena(gpa: std.mem.Allocator, comptime Layout: type) !?[]align(runtime.la
         else => |other| return other,
     };
     defer header.deinit();
-    try weights.verify(&header, main_model.profile, &diag);
+    if (comptime main_model.moe_g8i8) {
+        try weights.verifyCompatible(&header, main_model.profile.arch, Layout.placements, &diag);
+    } else {
+        try weights.verify(&header, main_model.profile, &diag);
+    }
 
     const arena = try gpa.alignedAlloc(u8, .fromByteUnits(runtime.layout.buffer_align), Layout.weights_bytes);
     errdefer gpa.free(arena);
@@ -65,10 +69,7 @@ fn loadArena(gpa: std.mem.Allocator, comptime Layout: type) !?[]align(runtime.la
     const scratch = try gpa.alloc(u8, 4 << 20);
     defer gpa.free(scratch);
     if (Layout == mtp_layout and mtp_model.head_q4k) {
-        const src_output = comptime blk: {
-            @setEvalBranchQuota(100_000);
-            break :blk main_model.profile.find("output.weight").?;
-        };
+        const src_output = header.findTensor("output.weight") orelse return error.TensorMissing;
         for (Layout.placements) |placed| {
             if (std.mem.eql(u8, placed.tensor.name, "output.weight")) {
                 const dest = arena[placed.arena_offset..][0..placed.device_bytes];
@@ -82,9 +83,11 @@ fn loadArena(gpa: std.mem.Allocator, comptime Layout: type) !?[]align(runtime.la
                     scratch,
                 );
             } else {
-                try weights.arena.read(io, file, header.data_offset, (&placed)[0..1], arena, scratch);
+                try weights.arena.readFromHeader(io, file, &header, (&placed)[0..1], arena, scratch);
             }
         }
+    } else if (comptime main_model.moe_g8i8) {
+        try weights.arena.readFromHeader(io, file, &header, Layout.placements, arena, scratch);
     } else {
         try weights.arena.read(io, file, header.data_offset, Layout.placements, arena, scratch);
     }

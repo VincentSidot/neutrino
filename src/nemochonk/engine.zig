@@ -133,6 +133,8 @@ pub const Config = struct {
     lora_scale: f32 = 1.0,
     /// LoRA application mode (`auto`, `loadtime`, or `runtime`, `#153`).
     lora_mode: weights.lora.ApplyMode = .auto,
+    /// Optional directory holding quantized `blk.<LL>.g8i8.bin` (+ `blk.mtp.g8i8.bin`) layers (`2.0625 bpw`).
+    g8i8_dir: ?[]const u8 = null,
 };
 
 /// Per-step telemetry returned by `stepToken`.
@@ -157,15 +159,21 @@ pub const Capture = struct {
     router_ids: [num_moe_blocks][10]u32 = @splat(@splat(0)),
     /// Captures routed top-10 weights per MoE block (`moe_slot`).
     router_weights: [num_moe_blocks][10]f32 = @splat(@splat(0.0)),
+    /// Optional capture of normalized 768-dim latent MoE input per MoE block (`moe_slot`).
+    router_latent: ?*[num_moe_blocks][768]f32 = null,
 };
 
-/// Contiguous hot-expert routing table uploaded in ONE `copyHtoDAsync` (`8,320 B`) per MoE layer.
+/// Contiguous hot-expert routing table uploaded in ONE `copyHtoDAsync` (`8,672 B`) per MoE layer.
 pub const HotBatchMeta = extern struct {
     uniq_slabs: [max_batch_experts]u32,
     uniq_counts: [max_batch_experts]u32,
     uniq_toks: [max_batch_experts * max_batch]u32,
     uniq_out_slots: [max_batch_experts * max_batch]u32,
     uniq_weights: [max_batch_experts * max_batch]f32,
+    /// Per-token list of `oslot` indices in canonical `slab_id` ascending order (`[8 * 10] u32`).
+    tok_hot_slots: [max_batch * 10]u32,
+    /// Per-token count of hot slots (`0..10`, `[8] u32`).
+    tok_hot_counts: [max_batch]u32,
 };
 
 const Kernels = struct {
@@ -185,12 +193,26 @@ const Kernels = struct {
     // Multi-token verify (`W <= 8`) + native MTP-3 + DFlash-2 tap kernels (`#121`, `#151`)
     wide_read_norm_q8_batch: cuda.Function,
     wide_write_batch: cuda.Function,
+    wide_write_read_norm_q8_batch: cuda.Function,
     wide_readout_tap_batch: cuda.Function,
     gemv_q8_batch: cuda.Function,
+    gemv_q8_batch2: cuda.Function,
+    gemv_q8_batch3: cuda.Function,
     gemv_q8_batch4: cuda.Function,
+    gemv_q8_k1536: [4]cuda.Function,
+    gemv_q8_k768: [4]cuda.Function,
     gemv_q8_fused_gdp: cuda.Function,
+    gemv_q8_fused_gdp_batch2: cuda.Function,
+    gemv_q8_fused_gdp_batch3: cuda.Function,
+    gemv_q8_fused_gdp_batch4: cuda.Function,
     gemv_q8_fused_mqa: cuda.Function,
+    gemv_q8_fused_mqa_batch2: cuda.Function,
+    gemv_q8_fused_mqa_batch3: cuda.Function,
+    gemv_q8_fused_mqa_batch4: cuda.Function,
     gemv_q8_fused_moe_pro: cuda.Function,
+    gemv_q8_fused_moe_pro_batch2: cuda.Function,
+    gemv_q8_fused_moe_pro_batch3: cuda.Function,
+    gemv_q8_fused_moe_pro_batch4: cuda.Function,
     gdp_conv_silu_batch: cuda.Function,
     gdp_delta_fast: cuda.Function,
     gdp_o_norm_q8: cuda.Function,
@@ -202,6 +224,7 @@ const Kernels = struct {
     mxfp4_hot_w1_batch: cuda.Function,
     mxfp4_hot_w2_accum_batch: cuda.Function,
     routed_epilogue_batch: cuda.Function,
+    routed_epilogue_split_batch: cuda.Function,
     argmax_stage1_batch: cuda.Function,
     argmax_stage2_batch: cuda.Function,
     topk64_stage1_batch: cuda.Function,
@@ -220,6 +243,15 @@ const Kernels = struct {
     mxfp4_hot_w2_imma: cuda.Function,
     routed_epilogue_prefill: cuda.Function,
     mqa_attn_prefill: cuda.Function,
+    // Native `g8i8` (2.0625 bpw) MoE kernels (`1 LDS.64 + 2 dp4a` + `rht256Warp`)
+    rht256_quant_q8: cuda.Function,
+    g8i8_hot_w1: cuda.Function,
+    g8i8_hot_w2_accum: cuda.Function,
+    g8i8_hot_w1_batch: cuda.Function,
+    g8i8_hot_w2_accum_batch: cuda.Function,
+    g8i8_hot_w2_split_batch: cuda.Function,
+    g8i8_hot_w1_prefill: cuda.Function,
+    g8i8_hot_w2_prefill: cuda.Function,
 };
 
 /// Pure-Zig Hybrid GPU/CPU inference engine for `NemoChonk-Nano-95B-A7B`.
@@ -281,8 +313,11 @@ pub const NemoChonkEngine = struct {
     d_hot_slabs: DevicePtr, // [40] u32
     d_hot_counts: DevicePtr, // [40] u32
     d_hot_toks: DevicePtr, // [40 * 4] u32
-    d_hot_out_slots: DevicePtr, // [40 * 4] u32
-    d_hot_weights: DevicePtr, // [40 * 4] F32
+    d_hot_out_slots: DevicePtr, // [80 * 8] u32
+    d_hot_weights: DevicePtr, // [80 * 8] F32
+    d_hot_tok_slots: DevicePtr, // [8 * 10] u32
+    d_hot_tok_counts: DevicePtr, // [8] u32
+    d_hot_w2_part: DevicePtr, // [80 * 768] F32 (240 KiB L2-resident split partials)
     d_cold_meta: DevicePtr, // `HotBatchMeta` (2240 B contiguous) for PCIe-streamed cold experts
     d_cold_slabs: DevicePtr, // [40] u32
     d_cold_counts: DevicePtr, // [40] u32
@@ -338,6 +373,7 @@ pub const NemoChonkEngine = struct {
             .lora_path = cfg.lora_path,
             .lora_scale = cfg.lora_scale,
             .lora_mode = cfg.lora_mode,
+            .g8i8_dir = cfg.g8i8_dir,
         });
         errdefer ckpt.deinit();
 
@@ -361,12 +397,36 @@ pub const NemoChonkEngine = struct {
             .argmax_stage2 = try module.function("argmaxStage2Kernel"),
             .wide_read_norm_q8_batch = try module.function("wideReadNormQ8BatchKernel"),
             .wide_write_batch = try module.function("wideWriteBatchKernel"),
+            .wide_write_read_norm_q8_batch = try module.function("wideWriteReadNormQ8BatchKernel"),
             .wide_readout_tap_batch = try module.function("wideReadoutTapBatchKernel"),
             .gemv_q8_batch = try module.function("gemvQ8BatchKernel"),
+            .gemv_q8_batch2 = try module.function("gemvQ8Batch2Kernel"),
+            .gemv_q8_batch3 = try module.function("gemvQ8Batch3Kernel"),
             .gemv_q8_batch4 = try module.function("gemvQ8Batch4Kernel"),
+            .gemv_q8_k1536 = .{
+                try module.function("gemvQ8K1536W1Kernel"),
+                try module.function("gemvQ8K1536W2Kernel"),
+                try module.function("gemvQ8K1536W3Kernel"),
+                try module.function("gemvQ8K1536W4Kernel"),
+            },
+            .gemv_q8_k768 = .{
+                try module.function("gemvQ8K768W1Kernel"),
+                try module.function("gemvQ8K768W2Kernel"),
+                try module.function("gemvQ8K768W3Kernel"),
+                try module.function("gemvQ8K768W4Kernel"),
+            },
             .gemv_q8_fused_gdp = try module.function("gemvQ8FusedGdpKernel"),
+            .gemv_q8_fused_gdp_batch2 = try module.function("gemvQ8FusedGdpBatch2Kernel"),
+            .gemv_q8_fused_gdp_batch3 = try module.function("gemvQ8FusedGdpBatch3Kernel"),
+            .gemv_q8_fused_gdp_batch4 = try module.function("gemvQ8FusedGdpBatch4Kernel"),
             .gemv_q8_fused_mqa = try module.function("gemvQ8FusedMqaKernel"),
+            .gemv_q8_fused_mqa_batch2 = try module.function("gemvQ8FusedMqaBatch2Kernel"),
+            .gemv_q8_fused_mqa_batch3 = try module.function("gemvQ8FusedMqaBatch3Kernel"),
+            .gemv_q8_fused_mqa_batch4 = try module.function("gemvQ8FusedMqaBatch4Kernel"),
             .gemv_q8_fused_moe_pro = try module.function("gemvQ8FusedMoeProKernel"),
+            .gemv_q8_fused_moe_pro_batch2 = try module.function("gemvQ8FusedMoeProBatch2Kernel"),
+            .gemv_q8_fused_moe_pro_batch3 = try module.function("gemvQ8FusedMoeProBatch3Kernel"),
+            .gemv_q8_fused_moe_pro_batch4 = try module.function("gemvQ8FusedMoeProBatch4Kernel"),
             .gdp_conv_silu_batch = try module.function("gdpConvSiluBatchKernel"),
             .gdp_delta_fast = try module.function("gdpDeltaFastKernel"),
             .gdp_o_norm_q8 = try module.function("gdpONormQ8Kernel"),
@@ -378,6 +438,7 @@ pub const NemoChonkEngine = struct {
             .mxfp4_hot_w1_batch = try module.function("mxfp4HotW1BatchKernel"),
             .mxfp4_hot_w2_accum_batch = try module.function("mxfp4HotW2AccumBatchKernel"),
             .routed_epilogue_batch = try module.function("routedEpilogueBatchKernel"),
+            .routed_epilogue_split_batch = try module.function("routedEpilogueSplitBatchKernel"),
             .argmax_stage1_batch = try module.function("argmaxStage1BatchKernel"),
             .argmax_stage2_batch = try module.function("argmaxStage2BatchKernel"),
             .topk64_stage1_batch = try module.function("topk64Stage1BatchKernel"),
@@ -395,6 +456,14 @@ pub const NemoChonkEngine = struct {
             .mxfp4_hot_w2_imma = try module.function("mxfp4HotW2ImmaKernel"),
             .routed_epilogue_prefill = try module.function("routedEpiloguePrefillKernel"),
             .mqa_attn_prefill = try module.function("mqaAttnPrefillKernel"),
+            .rht256_quant_q8 = try module.function("rht256QuantQ8Kernel"),
+            .g8i8_hot_w1 = try module.function("g8i8HotW1Kernel"),
+            .g8i8_hot_w2_accum = try module.function("g8i8HotW2AccumKernel"),
+            .g8i8_hot_w1_batch = try module.function("g8i8HotW1BatchKernel"),
+            .g8i8_hot_w2_accum_batch = try module.function("g8i8HotW2AccumBatchKernel"),
+            .g8i8_hot_w2_split_batch = try module.function("g8i8HotW2SplitBatchKernel"),
+            .g8i8_hot_w1_prefill = try module.function("g8i8HotW1PrefillKernel"),
+            .g8i8_hot_w2_prefill = try module.function("g8i8HotW2PrefillKernel"),
         };
         const dsa_k = try dsa_mod.DsaKernels.load(&module);
 
@@ -493,6 +562,7 @@ pub const NemoChonkEngine = struct {
         const o_hot_h1 = alloc_off(&off, max_batch_experts * 4096 * 4);
         const o_hot_h1_q8 = alloc_off(&off, max_batch_experts * 4096);
         const o_hot_h1_sc = alloc_off(&off, max_batch_experts * 128 * 4);
+        const o_hot_w2_part = alloc_off(&off, max_batch_experts * 768 * 4);
         const o_gpu_acc = alloc_off(&off, max_batch * 768 * 4);
         const o_cpu_acc = alloc_off(&off, max_batch * 768 * 4);
         const o_routed_out = alloc_off(&off, max_batch * dim * 4);
@@ -515,7 +585,7 @@ pub const NemoChonkEngine = struct {
 
         // Auto-size W-TinyLFU hot-expert VRAM slab cache + ephemeral PCIe cold ring under `vram_ceiling_bytes`
         const eff_mtp_pin: u32 = if (cfg.disable_native_mtp) 0 else cfg.mtp_pin_slabs;
-        var cache = try ExpertCache.init(gpa, cfg.hot_expert_budget_mib, cfg.vram_ceiling_bytes, eff_mtp_pin);
+        var cache = try ExpertCache.initFormat(gpa, cfg.hot_expert_budget_mib, cfg.vram_ceiling_bytes, eff_mtp_pin, ckpt.is_g8i8);
         errdefer cache.deinit();
 
         const host_xfer = try cuda.memory.allocHost(1024 * 1024);
@@ -528,6 +598,7 @@ pub const NemoChonkEngine = struct {
         }
         const cpu_pool = CpuMxfp4Pool.initWithOptions(gpa, io, n_workers, spin_wait) catch return error.OutOfMemory;
         errdefer cpu_pool.deinit();
+        if (ckpt.is_g8i8) try cpu_pool.setG8i8Mode(true);
 
         const num_slabs = cache.policy.num_cache_slabs;
         const slab_pool = cache.slab_pool;
@@ -585,6 +656,9 @@ pub const NemoChonkEngine = struct {
             .d_hot_toks = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_toks"),
             .d_hot_out_slots = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_out_slots"),
             .d_hot_weights = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "uniq_weights"),
+            .d_hot_tok_slots = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "tok_hot_slots"),
+            .d_hot_tok_counts = scratch_buf + o_hot_meta + @offsetOf(HotBatchMeta, "tok_hot_counts"),
+            .d_hot_w2_part = scratch_buf + o_hot_w2_part,
             .d_cold_meta = scratch_buf + o_cold_meta,
             .d_cold_slabs = scratch_buf + o_cold_meta + @offsetOf(HotBatchMeta, "uniq_slabs"),
             .d_cold_counts = scratch_buf + o_cold_meta + @offsetOf(HotBatchMeta, "uniq_counts"),
@@ -624,8 +698,9 @@ pub const NemoChonkEngine = struct {
         const final_mem = try cuda.memInfo();
         const final_used_mib = (final_mem.total - final_mem.free) / (1024 * 1024);
         log.info(
-            "NemoChonk ready: dense={d} MiB, max_ctx={d} (kv_cap={d}, {s} KV + int8 DSA={d} MiB), hot_slabs={d} (mtp_pin={d}, ring={d}, {d} MiB), policy={t} (cpu_workers={d}, spin={}), total_vram={d} MiB",
+            "NemoChonk ready ({s}): dense={d} MiB, max_ctx={d} (kv_cap={d}, {s} KV + int8 DSA={d} MiB), hot_slabs={d} (mtp_pin={d}, ring={d}, {d} MiB), policy={t} (cpu_workers={d}, spin={}), total_vram={d} MiB",
             .{
+                if (ckpt.is_g8i8) "g8i8" else "mxfp4",
                 (ckpt.gpu_q8_bytes + ckpt.gpu_f32_bytes) / (1024 * 1024),
                 cfg.max_ctx,
                 init_kv_cap,
@@ -634,7 +709,7 @@ pub const NemoChonkEngine = struct {
                 num_slabs,
                 eng.cache.policy.mtp_pin_slabs,
                 eng.cache.policy.num_ring,
-                (@as(u64, eng.cache.policy.total_slabs) * slab_total_bytes) / (1024 * 1024),
+                (@as(u64, eng.cache.policy.total_slabs) * ckpt.expertSlabBytes()) / (1024 * 1024),
                 cfg.cold_policy,
                 cpu_pool.n_workers,
                 spin_wait,
@@ -826,63 +901,135 @@ pub const NemoChonkEngine = struct {
     }
 
     fn launchGemvQ8(self: *NemoChonkEngine, w: DevicePtr, x_q8: DevicePtr, x_sc: DevicePtr, out: DevicePtr, n_rows: u32, k_cols: u32, act_mode: u32) cuda.Error!void {
-        const grid_x = (n_rows + 3) / 4;
-        try cuda.launch(self.k.gemv_q8, .{
-            .grid = .{ .x = grid_x },
-            .block = .{ .x = 128 },
-            .stream = self.stream,
-        }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode });
+        return self.launchGemvQ8Batch(w, x_q8, x_sc, out, n_rows, k_cols, 1, act_mode);
     }
 
-    /// Launches batched `Q8_0` GEMV (`W in 1..4`) reading weights ONCE via `LDG.E.128`.
+    /// Launches batched `Q8_0` GEMV (`W in 1..8`) reading weights ONCE via `LDG.E.128`.
+    /// Dispatches zero-idle-lane single-wave sub-warp kernels for `K=1536` (`gdp.wo`)
+    /// and `K=768` (`up_proj`) identically across `W in 1..4` (100% bit-exact!).
     pub fn launchGemvQ8Batch(self: *NemoChonkEngine, w: DevicePtr, x_q8: DevicePtr, x_sc: DevicePtr, out: DevicePtr, n_rows: u32, k_cols: u32, n_tok: u32, act_mode: u32) cuda.Error!void {
+        if (act_mode == 0 and n_tok >= 1 and n_tok <= 4) {
+            if (k_cols == 1536) {
+                return cuda.launch(self.k.gemv_q8_k1536[n_tok - 1], .{
+                    .grid = .{ .x = (n_rows + 7) / 8 },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{ w, x_q8, x_sc, out, n_rows });
+            }
+            if (k_cols == 768) {
+                return cuda.launch(self.k.gemv_q8_k768[n_tok - 1], .{
+                    .grid = .{ .x = (n_rows + 15) / 16 },
+                    .block = .{ .x = 128 },
+                    .stream = self.stream,
+                }, .{ w, x_q8, x_sc, out, n_rows });
+            }
+        }
         const grid_x = (n_rows + 3) / 4;
-        if (n_tok == 1) {
-            try cuda.launch(self.k.gemv_q8, .{
+        switch (n_tok) {
+            1 => try cuda.launch(self.k.gemv_q8, .{
                 .grid = .{ .x = grid_x },
                 .block = .{ .x = 128 },
                 .stream = self.stream,
-            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode });
-        } else if (n_tok == 4) {
-            try cuda.launch(self.k.gemv_q8_batch4, .{
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode }),
+            2 => try cuda.launch(self.k.gemv_q8_batch2, .{
                 .grid = .{ .x = grid_x },
                 .block = .{ .x = 128 },
                 .stream = self.stream,
-            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode });
-        } else {
-            try cuda.launch(self.k.gemv_q8_batch, .{
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode }),
+            3 => try cuda.launch(self.k.gemv_q8_batch3, .{
                 .grid = .{ .x = grid_x },
                 .block = .{ .x = 128 },
                 .stream = self.stream,
-            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, n_tok, act_mode });
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode }),
+            4 => try cuda.launch(self.k.gemv_q8_batch4, .{
+                .grid = .{ .x = grid_x },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, act_mode }),
+            else => try cuda.launch(self.k.gemv_q8_batch, .{
+                .grid = .{ .x = grid_x },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ w, x_q8, x_sc, out, n_rows, k_cols, n_tok, act_mode }),
         }
     }
 
     /// Launches fused 6-way GDP input `Q8_0` GEMV (`18528` contiguous rows, `#137`).
     pub fn launchGemvQ8FusedGdp(self: *NemoChonkEngine, wq: DevicePtr, n_tok: u32) cuda.Error!void {
-        try cuda.launch(self.k.gemv_q8_fused_gdp, .{
-            .grid = .{ .x = 18528 / 4 },
-            .block = .{ .x = 128 },
-            .stream = self.stream,
-        }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, self.d_gate, self.d_decay, self.d_beta, @as(u32, dim), n_tok });
+        switch (n_tok) {
+            2 => try cuda.launch(self.k.gemv_q8_fused_gdp_batch2, .{
+                .grid = .{ .x = 18528 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, self.d_gate, self.d_decay, self.d_beta, @as(u32, dim) }),
+            3 => try cuda.launch(self.k.gemv_q8_fused_gdp_batch3, .{
+                .grid = .{ .x = 18528 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, self.d_gate, self.d_decay, self.d_beta, @as(u32, dim) }),
+            4 => try cuda.launch(self.k.gemv_q8_fused_gdp_batch4, .{
+                .grid = .{ .x = 18528 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, self.d_gate, self.d_decay, self.d_beta, @as(u32, dim) }),
+            else => try cuda.launch(self.k.gemv_q8_fused_gdp, .{
+                .grid = .{ .x = 18528 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, self.d_gate, self.d_decay, self.d_beta, @as(u32, dim), n_tok }),
+        }
     }
 
     /// Launches fused 3-way MQA input `Q8_0` GEMV (`4608` contiguous rows, `#137`).
     pub fn launchGemvQ8FusedMqa(self: *NemoChonkEngine, wq: DevicePtr, n_tok: u32) cuda.Error!void {
-        try cuda.launch(self.k.gemv_q8_fused_mqa, .{
-            .grid = .{ .x = 4608 / 4 },
-            .block = .{ .x = 128 },
-            .stream = self.stream,
-        }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, @as(u32, dim), n_tok });
+        switch (n_tok) {
+            2 => try cuda.launch(self.k.gemv_q8_fused_mqa_batch2, .{
+                .grid = .{ .x = 4608 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, @as(u32, dim) }),
+            3 => try cuda.launch(self.k.gemv_q8_fused_mqa_batch3, .{
+                .grid = .{ .x = 4608 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, @as(u32, dim) }),
+            4 => try cuda.launch(self.k.gemv_q8_fused_mqa_batch4, .{
+                .grid = .{ .x = 4608 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, @as(u32, dim) }),
+            else => try cuda.launch(self.k.gemv_q8_fused_mqa, .{
+                .grid = .{ .x = 4608 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ wq, self.d_x_q8, self.d_x_sc, self.d_q_raw, self.d_k_raw, self.d_v_raw, @as(u32, dim), n_tok }),
+        }
     }
 
     /// Launches fused 2-way Shortcut MoE prologue `Q8_0` GEMV (`1280` contiguous rows, `#137`).
     pub fn launchGemvQ8FusedMoePro(self: *NemoChonkEngine, gate: DevicePtr, n_tok: u32) cuda.Error!void {
-        try cuda.launch(self.k.gemv_q8_fused_moe_pro, .{
-            .grid = .{ .x = 1280 / 4 },
-            .block = .{ .x = 128 },
-            .stream = self.stream,
-        }, .{ gate, self.d_x_q8, self.d_x_sc, self.d_router_logits, self.d_routed_in, @as(u32, dim), n_tok });
+        switch (n_tok) {
+            2 => try cuda.launch(self.k.gemv_q8_fused_moe_pro_batch2, .{
+                .grid = .{ .x = 1280 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ gate, self.d_x_q8, self.d_x_sc, self.d_router_logits, self.d_routed_in, @as(u32, dim) }),
+            3 => try cuda.launch(self.k.gemv_q8_fused_moe_pro_batch3, .{
+                .grid = .{ .x = 1280 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ gate, self.d_x_q8, self.d_x_sc, self.d_router_logits, self.d_routed_in, @as(u32, dim) }),
+            4 => try cuda.launch(self.k.gemv_q8_fused_moe_pro_batch4, .{
+                .grid = .{ .x = 1280 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ gate, self.d_x_q8, self.d_x_sc, self.d_router_logits, self.d_routed_in, @as(u32, dim) }),
+            else => try cuda.launch(self.k.gemv_q8_fused_moe_pro, .{
+                .grid = .{ .x = 1280 / 4 },
+                .block = .{ .x = 128 },
+                .stream = self.stream,
+            }, .{ gate, self.d_x_q8, self.d_x_sc, self.d_router_logits, self.d_routed_in, @as(u32, dim), n_tok }),
+        }
     }
 
     /// Quantizes `n_elems` FP32 values into `(out_q8, out_sc)` (`n_elems` multiple of 32).
@@ -893,6 +1040,21 @@ pub const NemoChonkEngine = struct {
             .block = .{ .x = 256 },
             .stream = self.stream,
         }, .{ src, out_q8, out_sc, n_elems });
+    }
+
+    /// Quantizes MoE expert inputs (`n_elems` multiple of 256) into `(out_q8, out_sc)`:
+    /// applies fused `SealKV RHT-256` before `Q8_0` in `g8i8` mode, or plain `Q8_0` in `MXFP4` mode.
+    pub fn launchMoeInputQuant(self: *NemoChonkEngine, src: DevicePtr, out_q8: DevicePtr, out_sc: DevicePtr, n_elems: u32) cuda.Error!void {
+        if (self.ckpt.is_g8i8) {
+            std.debug.assert((n_elems % 256) == 0);
+            try cuda.launch(self.k.rht256_quant_q8, .{
+                .grid = .{ .x = n_elems / 256 },
+                .block = .{ .x = 32 },
+                .stream = self.stream,
+            }, .{ src, out_q8, out_sc });
+        } else {
+            try self.launchQuantQ8(src, out_q8, out_sc, n_elems);
+        }
     }
 
     /// Promotes one cold expert `(moe_slot, expert_id)` from `mmap` into a GPU VRAM slab.
@@ -913,6 +1075,8 @@ pub const NemoChonkEngine = struct {
         const nw = cache_mod.resolveWorkerCount(policy, cpu_threads_override);
         const sw = cache_mod.resolveSpinWait(policy, spin_override);
         const next_pool = CpuMxfp4Pool.initWithOptions(self.gpa, self.io, nw, sw) catch return error.OutOfMemory;
+        errdefer next_pool.deinit();
+        if (self.ckpt.is_g8i8) try next_pool.setG8i8Mode(true);
         self.cpu_pool.deinit();
         self.cpu_pool = next_pool;
         self.cfg.cold_policy = policy;
@@ -1019,17 +1183,17 @@ pub const NemoChonkEngine = struct {
             if (sp.ffn == .moe) {
                 try cuda.launch(self.k.wide_read_norm_q8, .{
                     .grid = .{ .x = 1 },
-                    .block = .{ .x = 256 },
+                    .block = .{ .x = 768 },
                     .stream = self.stream,
                 }, .{ self.d_streams, bw.moe_ffn.shortcut_read_logit, bw.moe_ffn.shortcut_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
 
                 try self.launchGemvQ8FusedMoePro(bw.moe_ffn.gate, 1);
                 try cuda.launch(self.k.router_topk, .{
                     .grid = .{ .x = 1 },
-                    .block = .{ .x = 512 },
+                    .block = .{ .x = 32 },
                     .stream = self.stream,
                 }, .{ self.d_router_logits, bw.moe_ffn.router_biases, self.d_top_ids, self.d_top_weights, routed_scale });
-                try self.launchQuantQ8(self.d_routed_in, self.d_routed_in_q8, self.d_routed_in_sc, 768);
+                try self.launchMoeInputQuant(self.d_routed_in, self.d_routed_in_q8, self.d_routed_in_sc, 768);
                 // Single contiguous pinned DtoH transfer of (top_ids @ +0, top_weights @ +512, routed_in @ +1024);
                 // record `router_ev` WITHOUT stalling the stream so Attention/GDP + Shared launch immediately!
                 try cuda.memory.copyDtoHAsync(self.host_xfer[0 .. router_in_off + 768 * 4], self.d_top_ids, self.stream);
@@ -1039,7 +1203,7 @@ pub const NemoChonkEngine = struct {
             // --- B. Attention / Mixer (GDP or NoPE Sparse MQA) — queued immediately with ZERO GPU bubble! ---
             try cuda.launch(self.k.wide_read_norm_q8, .{
                 .grid = .{ .x = 1 },
-                .block = .{ .x = 256 },
+                .block = .{ .x = 768 },
                 .stream = self.stream,
             }, .{ self.d_streams, bw.attn_read_logit, bw.attn_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
 
@@ -1056,7 +1220,7 @@ pub const NemoChonkEngine = struct {
                 }, .{ self.d_q_raw, self.d_k_raw, self.d_v_raw, conv_ptr, bw.gdp.conv_w, self.d_qkv_act });
 
                 try cuda.launch(self.k.gdp_delta_fast, .{
-                    .grid = .{ .x = 24, .y = 4 },
+                    .grid = .{ .x = 24, .y = 16 },
                     .block = .{ .x = 128 },
                     .stream = self.stream,
                 }, .{ self.d_qkv_act, self.d_decay, self.d_beta, bw.gdp.a_log, bw.gdp.dt_bias, ssm_ptr, ssm_ptr, self.d_attn_out, @as(u32, 1), @as(u32, 0) });
@@ -1110,7 +1274,7 @@ pub const NemoChonkEngine = struct {
             if (sp.ffn == .dense) {
                 try cuda.launch(self.k.wide_read_norm_q8, .{
                     .grid = .{ .x = 1 },
-                    .block = .{ .x = 256 },
+                    .block = .{ .x = 768 },
                     .stream = self.stream,
                 }, .{ self.d_streams, bw.dense_ffn.read_logit, bw.dense_ffn.norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
                 try self.launchGemvQ8(bw.dense_ffn.w1, self.d_x_q8, self.d_x_sc, self.d_ffn_h1, 12288, dim, 1);
@@ -1128,7 +1292,7 @@ pub const NemoChonkEngine = struct {
                 // Post-attention Shared Expert — queued BEFORE waiting on `router_ev` so GPU stays 100% fed!
                 try cuda.launch(self.k.wide_read_norm_q8, .{
                     .grid = .{ .x = 1 },
-                    .block = .{ .x = 256 },
+                    .block = .{ .x = 768 },
                     .stream = self.stream,
                 }, .{ self.d_streams, bw.moe_ffn.ffn_read_logit, bw.moe_ffn.ffn_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
                 try self.launchGemvQ8(bw.moe_ffn.shared_w1, self.d_x_q8, self.d_x_sc, self.d_ffn_h1, 4096, dim, 1);
@@ -1145,6 +1309,7 @@ pub const NemoChonkEngine = struct {
                 if (capture) |cap| {
                     cap.router_ids[sp.moe_slot] = top_ids.*;
                     cap.router_weights[sp.moe_slot] = top_weights.*;
+                    if (cap.router_latent) |rl| rl[sp.moe_slot] = routed_in.*;
                 }
 
                 _ = try self.cache.pollAsync();
@@ -1185,14 +1350,25 @@ pub const NemoChonkEngine = struct {
                         pcie_weights[n_pcie] = all_cold_wts[ci];
                         n_pcie += 1;
                     } else {
-                        const ptrs = self.ckpt.experts[sp.moe_slot][eid];
-                        cold_jobs[n_cpu] = .{
-                            .w1_q = ptrs.w1_q,
-                            .w1_s = ptrs.w1_s,
-                            .w2_q = ptrs.w2_q,
-                            .w2_s = ptrs.w2_s,
-                            .weight = all_cold_wts[ci],
-                        };
+                        if (self.ckpt.is_g8i8) {
+                            const g8p = self.ckpt.g8i8_experts.?[sp.moe_slot][eid];
+                            cold_jobs[n_cpu] = .{
+                                .w1_q = g8p.w1,
+                                .w1_s = g8p.w1,
+                                .w2_q = g8p.w2,
+                                .w2_s = g8p.w2,
+                                .weight = all_cold_wts[ci],
+                            };
+                        } else {
+                            const ptrs = self.ckpt.experts[sp.moe_slot][eid];
+                            cold_jobs[n_cpu] = .{
+                                .w1_q = ptrs.w1_q,
+                                .w1_s = ptrs.w1_s,
+                                .w2_q = ptrs.w2_q,
+                                .w2_s = ptrs.w2_s,
+                                .weight = all_cold_wts[ci],
+                            };
+                        }
                         n_cpu += 1;
                         if (self.cfg.enable_promotion) {
                             if (self.cfg.async_promotion) {
@@ -1214,21 +1390,38 @@ pub const NemoChonkEngine = struct {
                     self.cpu_pool.dispatch(routed_in, cold_jobs[0..n_cpu]);
                 }
 
-                // GPU Hot-Cache MXFP4 experts (still overlapping with CPU cold experts!)
+                // GPU Hot-Cache MXFP4 / g8i8 experts (still overlapping with CPU cold experts!)
+                const k_hot_w1 = if (self.ckpt.is_g8i8) self.k.g8i8_hot_w1 else self.k.mxfp4_hot_w1;
+                const k_hot_w2 = if (self.ckpt.is_g8i8) self.k.g8i8_hot_w2_accum else self.k.mxfp4_hot_w2_accum;
+                const w1_grid_x: u32 = if (self.ckpt.is_g8i8) 128 else 1024;
+                const w1_block_x: u32 = if (self.ckpt.is_g8i8) 256 else 128;
                 if (n_hot > 0) {
+                    // Canonical slab_id ascending order matches `stepBatch` (`W=1 == W=2..4` FP32 sum order!)
+                    var si: usize = 1;
+                    while (si < n_hot) : (si += 1) {
+                        const ks = hot_slabs[si];
+                        const kw = hot_weights[si];
+                        var sj: usize = si;
+                        while (sj > 0 and hot_slabs[sj - 1] > ks) : (sj -= 1) {
+                            hot_slabs[sj] = hot_slabs[sj - 1];
+                            hot_weights[sj] = hot_weights[sj - 1];
+                        }
+                        hot_slabs[sj] = ks;
+                        hot_weights[sj] = kw;
+                    }
                     const hs_off: usize = 4096;
                     const hw_off: usize = 4096 + 64;
                     @memcpy(self.host_xfer[hs_off..][0 .. n_hot * 4], std.mem.sliceAsBytes(hot_slabs[0..n_hot]));
                     @memcpy(self.host_xfer[hw_off..][0 .. n_hot * 4], std.mem.sliceAsBytes(hot_weights[0..n_hot]));
                     try cuda.memory.copyHtoDAsync(self.d_hot_slabs, self.host_xfer[hs_off..][0 .. n_hot * 4], self.stream);
                     try cuda.memory.copyHtoDAsync(self.d_hot_weights, self.host_xfer[hw_off..][0 .. n_hot * 4], self.stream);
-                    try cuda.launch(self.k.mxfp4_hot_w1, .{
-                        .grid = .{ .x = 1024, .y = n_hot },
-                        .block = .{ .x = 128 },
+                    try cuda.launch(k_hot_w1, .{
+                        .grid = .{ .x = w1_grid_x, .y = n_hot },
+                        .block = .{ .x = w1_block_x },
                         .stream = self.stream,
                     }, .{ self.slab_pool, self.d_hot_slabs, self.d_routed_in_q8, self.d_routed_in_sc, self.d_hot_h1 });
-                    try self.launchQuantQ8(self.d_hot_h1, self.d_hot_h1_q8, self.d_hot_h1_sc, n_hot * 4096);
-                    try cuda.launch(self.k.mxfp4_hot_w2_accum, .{
+                    try self.launchMoeInputQuant(self.d_hot_h1, self.d_hot_h1_q8, self.d_hot_h1_sc, n_hot * 4096);
+                    try cuda.launch(k_hot_w2, .{
                         .grid = .{ .x = 192 },
                         .block = .{ .x = 128 },
                         .stream = self.stream,
@@ -1236,7 +1429,7 @@ pub const NemoChonkEngine = struct {
                 }
 
                 // PCIe DMA-streamed cold experts -> GPU ephemeral ring (`ColdPolicy`: .silent / .balanced / .max)
-                // Runs 4-chunk pipelined pack+HtoD right after Attention+Shared+Hot are queued on `self.stream`!
+                // Runs pipelined pack+HtoD right after Attention+Shared+Hot are queued on `self.stream`!
                 if (n_pcie > 0) {
                     for (0..n_pcie) |p| {
                         pcie_slabs[p] = try self.cache.stageColdToRing(&self.ckpt, p, sp.moe_slot, pcie_eids[p], self.cfg.cold_policy == .silent);
@@ -1248,13 +1441,13 @@ pub const NemoChonkEngine = struct {
                     try cuda.memory.copyHtoDAsync(self.d_cold_slabs, self.host_xfer[cs_off..][0 .. n_pcie * 4], self.stream);
                     try cuda.memory.copyHtoDAsync(self.d_cold_weights, self.host_xfer[cw_off..][0 .. n_pcie * 4], self.stream);
                     for (0..n_pcie) |p| try self.cache.waitColdRingH2D(self.stream, p);
-                    try cuda.launch(self.k.mxfp4_hot_w1, .{
-                        .grid = .{ .x = 1024, .y = n_pcie },
-                        .block = .{ .x = 128 },
+                    try cuda.launch(k_hot_w1, .{
+                        .grid = .{ .x = w1_grid_x, .y = n_pcie },
+                        .block = .{ .x = w1_block_x },
                         .stream = self.stream,
                     }, .{ self.slab_pool, self.d_cold_slabs, self.d_routed_in_q8, self.d_routed_in_sc, self.d_hot_h1 });
-                    try self.launchQuantQ8(self.d_hot_h1, self.d_hot_h1_q8, self.d_hot_h1_sc, n_pcie * 4096);
-                    try cuda.launch(self.k.mxfp4_hot_w2_accum, .{
+                    try self.launchMoeInputQuant(self.d_hot_h1, self.d_hot_h1_q8, self.d_hot_h1_sc, n_pcie * 4096);
+                    try cuda.launch(k_hot_w2, .{
                         .grid = .{ .x = 192 },
                         .block = .{ .x = 128 },
                         .stream = self.stream,
@@ -1318,7 +1511,7 @@ pub const NemoChonkEngine = struct {
         // 3. Final Wide Residual Readout + RMSNorm + Q8 LM Head + GPU Argmax
         try cuda.launch(self.k.wide_read_norm_q8, .{
             .grid = .{ .x = 1 },
-            .block = .{ .x = 256 },
+            .block = .{ .x = 768 },
             .stream = self.stream,
         }, .{ self.d_streams, self.ckpt.wide_readout_logit, self.ckpt.final_norm, self.d_x_f32, self.d_x_q8, self.d_x_sc, eps });
 

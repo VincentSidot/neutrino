@@ -20,6 +20,7 @@ const group = @import("group.zig");
 const iq4 = @import("iq4.zig");
 const k_quants = @import("k_quants.zig");
 const q6_k = @import("q6_k.zig");
+const g8i8 = @import("g8i8.zig");
 const quant = @import("root.zig");
 
 /// Lanes that share one row.
@@ -177,6 +178,7 @@ pub inline fn dotRow(comptime layout: quant.DeviceLayout, row: anytype, comptime
 pub fn FormatShare(comptime format: quant.Format, comptime elems: u32) type {
     return switch (format) {
         .iq4_xs => iq4.RowShareXs(elems),
+        .g8i8 => g8i8.RowShareG8(elems),
         .q4_k => k_quants.RowShareQ4(elems),
         .q5_k => k_quants.RowShareQ5(elems),
         .q6_k => q6_k.RowShareQ6(elems),
@@ -190,6 +192,7 @@ pub fn FormatShare(comptime format: quant.Format, comptime elems: u32) type {
 pub inline fn formatRowPart(comptime format: quant.Format, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
     return switch (format) {
         .iq4_xs => iq4.rowPartXs(row, elems, acts, act_scales, member),
+        .g8i8 => g8i8.rowPartG8(row, elems, acts, act_scales, member),
         .q4_k => k_quants.rowPartQ4(row, elems, acts, act_scales, act_sums, member),
         .q5_k => k_quants.rowPartQ5(row, elems, acts, act_scales, act_sums, member),
         .q6_k => q6_k.rowPartQ6(row, elems, acts, act_scales, member),
@@ -202,6 +205,7 @@ pub inline fn formatRowPart(comptime format: quant.Format, row: anytype, comptim
 pub inline fn formatRowLoad(comptime format: quant.Format, row: anytype, comptime elems: u32, member: u32) FormatShare(format, elems) {
     return switch (format) {
         .iq4_xs => iq4.rowLoadXs(row, elems, member),
+        .g8i8 => g8i8.rowLoadG8(row, elems, member),
         .q4_k => k_quants.rowLoadQ4(row, elems, member),
         .q5_k => k_quants.rowLoadQ5(row, elems, member),
         .q6_k => q6_k.rowLoadQ6(row, elems, member),
@@ -214,6 +218,7 @@ pub inline fn formatRowLoad(comptime format: quant.Format, row: anytype, comptim
 pub inline fn formatRowUse(comptime format: quant.Format, row: anytype, comptime elems: u32, share: FormatShare(format, elems), acts: anytype, act_scales: anytype, act_sums: anytype, member: u32) f32 {
     return switch (format) {
         .iq4_xs => iq4.rowUseXs(elems, share, acts, act_scales, member),
+        .g8i8 => g8i8.rowUseG8(elems, share, acts, act_scales, member),
         .q4_k => k_quants.rowUseQ4(elems, share, acts, act_scales, act_sums, member),
         .q5_k => k_quants.rowUseQ5(elems, share, acts, act_scales, act_sums, member),
         .q6_k => q6_k.rowUseQ6(elems, share, acts, act_scales, member),
@@ -226,6 +231,7 @@ pub inline fn formatRowUse(comptime format: quant.Format, row: anytype, comptime
 pub inline fn formatDotRow(comptime format: quant.Format, row: anytype, comptime elems: u32, acts: anytype, act_scales: anytype, act_sums: anytype) f32 {
     return switch (format) {
         .iq4_xs => iq4.dotRowXs(row, elems, acts, act_scales),
+        .g8i8 => g8i8.dotRowG8(row, elems, acts, act_scales),
         .q4_k => k_quants.dotRowQ4(row, elems, acts, act_scales, act_sums),
         .q5_k => k_quants.dotRowQ5(row, elems, acts, act_scales, act_sums),
         .q6_k => q6_k.dotRowQ6(row, elems, acts, act_scales),

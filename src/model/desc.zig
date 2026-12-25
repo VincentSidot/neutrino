@@ -96,6 +96,10 @@ pub const mtp_draft_vocab: u32 = @import("plan_options").mtp_draft_vocab;
 /// Q4_K (`-Dmtp-head-q4k`).
 pub const mtp_head_q4k: bool = @import("plan_options").mtp_head_q4k;
 
+/// Whether Qwen4-35B-A3B routed MoE experts (`blk.0..39.ffn_{gate,up,down}_exps`)
+/// use the 2.0625 bpw Ampere-native `Gauss8D-i8-63` (`g8i8`) format (`-Dmoe-g8i8=true`).
+pub const moe_g8i8: bool = @import("plan_options").moe_g8i8;
+
 /// Cells of a `kv_ring` when a step writes up to `rows` positions: the
 /// window, plus a cell per row. The rows of a step are written before any is
 /// read back, and none may land on a position a row of the step still sees;

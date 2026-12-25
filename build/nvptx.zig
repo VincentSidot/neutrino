@@ -58,6 +58,9 @@ pub fn compileAuxKernel(
     spec: AuxKernelSpec,
 ) AuxKernel {
     const aux_ops_mod = createAuxOpsModule(b);
+    const aux_quant_mod = b.createModule(.{
+        .root_source_file = b.path("src/quant/root.zig"),
+    });
     const kmod = b.createModule(.{
         .root_source_file = b.path(spec.src_path),
         .target = gpu_target,
@@ -65,6 +68,7 @@ pub fn compileAuxKernel(
         .imports = &.{
             .{ .name = "prim", .module = aux_prim_mod },
             .{ .name = "ops", .module = aux_ops_mod },
+            .{ .name = "quant", .module = aux_quant_mod },
         },
     });
     const obj = b.addObject(.{ .name = b.fmt("kernels_{s}", .{spec.tag}), .root_module = kmod });

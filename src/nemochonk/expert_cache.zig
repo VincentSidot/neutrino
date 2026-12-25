@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const Checkpoint = loader_mod.Checkpoint;
 const ExpertMmapPtrs = loader_mod.ExpertMmapPtrs;
+const G8i8ExpertMmapPtrs = loader_mod.G8i8ExpertMmapPtrs;
 /// Lazy chunked `cuMemAllocHost` L2 expert cache (`#138`).
 pub const PinnedHostL2Cache = pinned_l2.PinnedHostL2Cache;
 
@@ -29,6 +30,8 @@ pub const mtp_moe_slot = loader_mod.mtp_moe_slot;
 pub const num_experts = loader_mod.num_experts;
 /// Packed byte size of one complete MXFP4 routed expert (`w1+w1_s+w2+w2_s`).
 pub const slab_total_bytes = loader_mod.slab_total_bytes;
+/// Packed byte size of one complete `g8i8` routed expert (`w1+w2` = `1,622,016 B`).
+pub const g8i8_slab_bytes = loader_mod.g8i8_slab_bytes;
 /// Sentinel value in `slab_map` marking a non-resident (cold) expert.
 pub const cold_sentinel: u16 = hybrid_cache.cold_sentinel;
 
@@ -56,8 +59,26 @@ pub const layout: hybrid_cache.ExpertLayout = .{
     .max_priority_queue = 64,
 };
 
-/// Unified `HybridMoECache` specialization for NemoChonk-Nano-95B.
+/// Unified `HybridMoECache` specialization for NemoChonk-Nano-95B (`MXFP4`).
 pub const CoreCache: type = hybrid_cache.HybridMoECache(layout);
+
+/// Comptime `ExpertLayout` specializing `HybridMoECache` for NemoChonk-Nano-95B `g8i8` experts (`1.55 MiB`).
+pub const g8i8_layout: hybrid_cache.ExpertLayout = .{
+    .quant = .g8i8,
+    .num_slots = num_total_moe_slots,
+    .num_experts = num_experts,
+    .expert_bytes = g8i8_slab_bytes,
+    .slab_experts = 1,
+    .priority_slot = mtp_moe_slot,
+    .max_ring_slabs = num_ring_slabs,
+    .num_cold_stage_bufs = num_cold_stage_bufs,
+    .num_promote_bufs = num_promote_bufs,
+    .max_async_queue = max_async_queue,
+    .max_priority_queue = 64,
+};
+
+/// Unified `HybridMoECache` specialization for NemoChonk-Nano-95B (`g8i8`).
+pub const CoreG8i8Cache: type = hybrid_cache.HybridMoECache(g8i8_layout);
 
 /// Configurable CPU/GPU cold-expert execution policy (`#122`, `#125`).
 pub const ColdPolicy = hybrid_cache.ColdPolicy;
@@ -127,6 +148,107 @@ pub fn streamPackExpertHtoD(
     try cuda.memory.copyHtoDAsync(dst_dev + w2_off + half_q, stage[w2_off + half_q .. slab_total_bytes], copy_stream);
 }
 
+fn repackG8i8MatrixToSoa(dst_codes: []u8, dst_scales: []u8, src: [*]const u8, n_rows: usize, n_blks: usize) void {
+    const row_in_bytes = n_blks * 66;
+    const row_code_bytes = n_blks * 64;
+    const row_scale_bytes = n_blks * 2;
+    for (0..n_rows) |r| {
+        const s_row = src + r * row_in_bytes;
+        const dc_row = dst_codes[r * row_code_bytes ..][0..row_code_bytes];
+        const ds_row = dst_scales[r * row_scale_bytes ..][0..row_scale_bytes];
+        for (0..n_blks) |b| {
+            const sb = s_row + b * 66;
+            ds_row[b * 2] = sb[0];
+            ds_row[b * 2 + 1] = sb[1];
+            @memcpy(dc_row[b * 64 ..][0..64], sb[2..66]);
+        }
+    }
+}
+
+/// Repacks one `g8i8` expert from disk AoS `[scale(2B), codes(64B)]` into contiguous
+/// Matrix-level SoA `[w1_codes][w1_scales][w2_codes][w2_scales]` (`1,622,016 B` exact, 64B-aligned code rows).
+pub fn packG8i8ExpertToStage(dst: []u8, ptrs: G8i8ExpertMmapPtrs) void {
+    repackG8i8MatrixToSoa(
+        dst[loader_mod.g8i8_w1_codes_off..][0 .. 4096 * 3 * 64],
+        dst[loader_mod.g8i8_w1_scales_off..][0 .. 4096 * 3 * 2],
+        ptrs.w1,
+        4096,
+        3,
+    );
+    repackG8i8MatrixToSoa(
+        dst[loader_mod.g8i8_w2_codes_off..][0 .. 768 * 16 * 64],
+        dst[loader_mod.g8i8_w2_scales_off..][0 .. 768 * 16 * 2],
+        ptrs.w2,
+        768,
+        16,
+    );
+}
+
+/// 2-chunk pipelined repack + async HtoD DMA onto `copy_stream` for one `g8i8` expert (`1.55 MiB`):
+/// starts PCIe transfer of `w1` (`811 KiB`) immediately while CPU repacks `w2` (`811 KiB`).
+pub fn streamPackG8i8ExpertHtoD(
+    dst_dev: DevicePtr,
+    stage: []u8,
+    ptrs: G8i8ExpertMmapPtrs,
+    copy_stream: cuda.Stream,
+) cuda.Error!void {
+    repackG8i8MatrixToSoa(
+        stage[loader_mod.g8i8_w1_codes_off..][0 .. 4096 * 3 * 64],
+        stage[loader_mod.g8i8_w1_scales_off..][0 .. 4096 * 3 * 2],
+        ptrs.w1,
+        4096,
+        3,
+    );
+    try cuda.memory.copyHtoDAsync(dst_dev, stage[0..loader_mod.g8i8_w1_bytes], copy_stream);
+
+    repackG8i8MatrixToSoa(
+        stage[loader_mod.g8i8_w2_codes_off..][0 .. 768 * 16 * 64],
+        stage[loader_mod.g8i8_w2_scales_off..][0 .. 768 * 16 * 2],
+        ptrs.w2,
+        768,
+        16,
+    );
+    try cuda.memory.copyHtoDAsync(
+        dst_dev + loader_mod.g8i8_w1_bytes,
+        stage[loader_mod.g8i8_w1_bytes..g8i8_slab_bytes],
+        copy_stream,
+    );
+}
+
+const G8i8Packer = struct {
+    ckpt: *const Checkpoint,
+    l2: ?*PinnedHostL2Cache = null,
+
+    /// Repacks one `g8i8` expert into `dst` (fast-path from pinned L2 if resident).
+    pub inline fn packToStage(self: G8i8Packer, dst: []u8, slot: u8, eid: u16) void {
+        if (self.l2) |l2| {
+            if (l2.lookup(slot, eid)) |pinned| {
+                l2.hits += 1;
+                @memcpy(dst, pinned);
+                return;
+            }
+        }
+        packG8i8ExpertToStage(dst, self.ckpt.g8i8_experts.?[slot][eid]);
+    }
+
+    /// Streams one `g8i8` expert onto `copy_stream` via pinned L2 DMA or 2-chunk staging.
+    pub inline fn streamPackHtoD(
+        self: G8i8Packer,
+        dst_dev: DevicePtr,
+        stage: []u8,
+        slot: u8,
+        eid: u16,
+        copy_stream: cuda.Stream,
+    ) cuda.Error!void {
+        if (self.l2) |l2| {
+            if ((try l2.streamG8i8ToDevice(dst_dev, self.ckpt.g8i8_experts.?[slot][eid], slot, eid, copy_stream)) != null) {
+                return;
+            }
+        }
+        try streamPackG8i8ExpertHtoD(dst_dev, stage, self.ckpt.g8i8_experts.?[slot][eid], copy_stream);
+    }
+};
+
 const Mxfp4Packer = struct {
     ckpt: *const Checkpoint,
     l2: ?*PinnedHostL2Cache = null,
@@ -162,12 +284,22 @@ const Mxfp4Packer = struct {
     }
 };
 
-/// NemoChonk compatibility facade over `CoreCache.Policy` preserving all exact
-/// field names (`mtp_pin_slabs`, `backbone_slabs`, `filled_backbone`, `filled_mtp`,
-/// `slab_map`, etc.) for `engine.zig`, `mtp.zig`, `prefill.zig`, `serve_adapter.zig`,
-/// and `tests/nemochonk.zig`.
+const PolicyCore = union(enum) {
+    mxfp4: CoreCache.Policy,
+    g8i8: CoreG8i8Cache.Policy,
+};
+
+const GpuSwap = union(enum) {
+    mxfp4: CoreCache.GpuSwapEngine,
+    g8i8: CoreG8i8Cache.GpuSwapEngine,
+};
+
+/// NemoChonk compatibility facade over `CoreCache.Policy` / `CoreG8i8Cache.Policy`
+/// preserving all exact field names (`mtp_pin_slabs`, `backbone_slabs`, `filled_backbone`,
+/// `filled_mtp`, `slab_map`, etc.) for `engine.zig`, `mtp.zig`, `prefill.zig`,
+/// `serve_adapter.zig`, and `tests/nemochonk.zig`.
 pub const Policy = struct {
-    core: CoreCache.Policy,
+    core: PolicyCore,
 
     num_cache_slabs: u32,
     num_ring: u32,
@@ -195,128 +327,164 @@ pub const Policy = struct {
     ring_swapped: u64 = 0,
     admissions_rejected: u64 = 0,
 
-    fn fromCore(core: CoreCache.Policy) Policy {
-        return .{
-            .core = core,
-            .num_cache_slabs = core.num_cache_slabs,
-            .num_ring = core.num_ring,
-            .total_slabs = core.total_slabs,
-            .mtp_pin_slabs = core.priority_pin_slabs,
-            .backbone_slabs = core.regular_slabs,
-            .filled_backbone = core.filled_regular,
-            .filled_mtp = core.filled_priority,
-            .max_score = core.max_score,
-            .slab_map = core.slab_map,
-            .scores = core.scores,
-            .hits = core.hits,
-            .prefill_scores = core.prefill_scores,
-            .in_async_queue = core.in_async_queue,
-            .slab_owners = core.slab_owners,
-            .slab_in_flight = core.slab_in_flight,
-            .slab_is_mtp = core.slab_is_priority,
-            .slab_is_ring = core.slab_is_ring,
-            .ring_slabs = core.ring_slabs,
-            .pending = core.pending,
-            .async_promoted = core.async_promoted,
-            .ring_swapped = core.ring_swapped,
-            .admissions_rejected = core.admissions_rejected,
-        };
+    fn fromCore(core: PolicyCore) Policy {
+        switch (core) {
+            inline else => |c| return .{
+                .core = core,
+                .num_cache_slabs = c.num_cache_slabs,
+                .num_ring = c.num_ring,
+                .total_slabs = c.total_slabs,
+                .mtp_pin_slabs = c.priority_pin_slabs,
+                .backbone_slabs = c.regular_slabs,
+                .filled_backbone = c.filled_regular,
+                .filled_mtp = c.filled_priority,
+                .max_score = c.max_score,
+                .slab_map = c.slab_map,
+                .scores = c.scores,
+                .hits = c.hits,
+                .prefill_scores = c.prefill_scores,
+                .in_async_queue = c.in_async_queue,
+                .slab_owners = c.slab_owners,
+                .slab_in_flight = c.slab_in_flight,
+                .slab_is_mtp = c.slab_is_priority,
+                .slab_is_ring = c.slab_is_ring,
+                .ring_slabs = c.ring_slabs,
+                .pending = c.pending,
+                .async_promoted = c.async_promoted,
+                .ring_swapped = c.ring_swapped,
+                .admissions_rejected = c.admissions_rejected,
+            },
+        }
     }
 
     inline fn syncView(self: *Policy) void {
-        self.num_cache_slabs = self.core.num_cache_slabs;
-        self.num_ring = self.core.num_ring;
-        self.total_slabs = self.core.total_slabs;
-        self.mtp_pin_slabs = self.core.priority_pin_slabs;
-        self.backbone_slabs = self.core.regular_slabs;
-        self.filled_backbone = self.core.filled_regular;
-        self.filled_mtp = self.core.filled_priority;
-        self.slab_owners = self.core.slab_owners;
-        self.slab_in_flight = self.core.slab_in_flight;
-        self.slab_is_mtp = self.core.slab_is_priority;
-        self.slab_is_ring = self.core.slab_is_ring;
-        self.ring_slabs = self.core.ring_slabs;
-        self.pending = self.core.pending;
-        self.async_promoted = self.core.async_promoted;
-        self.ring_swapped = self.core.ring_swapped;
-        self.admissions_rejected = self.core.admissions_rejected;
+        switch (self.core) {
+            inline else => |c| {
+                self.num_cache_slabs = c.num_cache_slabs;
+                self.num_ring = c.num_ring;
+                self.total_slabs = c.total_slabs;
+                self.mtp_pin_slabs = c.priority_pin_slabs;
+                self.backbone_slabs = c.regular_slabs;
+                self.filled_backbone = c.filled_regular;
+                self.filled_mtp = c.filled_priority;
+                self.slab_owners = c.slab_owners;
+                self.slab_in_flight = c.slab_in_flight;
+                self.slab_is_mtp = c.slab_is_priority;
+                self.slab_is_ring = c.slab_is_ring;
+                self.ring_slabs = c.ring_slabs;
+                self.pending = c.pending;
+                self.async_promoted = c.async_promoted;
+                self.ring_swapped = c.ring_swapped;
+                self.admissions_rejected = c.admissions_rejected;
+            },
+        }
     }
 
     /// Initializes the pure-host W-TinyLFU cache policy and slab partition tables.
     pub fn init(gpa: Allocator, num_cache_slabs: u32, num_ring: u32, want_mtp_pin: u32) Allocator.Error!Policy {
         const core = try CoreCache.Policy.init(gpa, num_cache_slabs, num_ring, want_mtp_pin);
-        return fromCore(core);
+        return fromCore(.{ .mxfp4 = core });
     }
 
     /// Releases all host policy tables.
     pub fn deinit(self: *Policy) void {
-        self.core.deinit();
+        switch (self.core) {
+            inline else => |*c| c.deinit(),
+        }
     }
 
     /// Total occupied cache slabs (backbone + pinned MTP).
     pub fn filledSlabs(self: *const Policy) u32 {
-        return self.core.filledSlabs();
+        return switch (self.core) {
+            inline else => |*c| c.filledSlabs(),
+        };
     }
 
     /// Remaining empty (non-in-flight) cache slabs across both partitions.
     pub fn freeSlabs(self: *const Policy) u32 {
-        return self.core.freeSlabs();
+        return switch (self.core) {
+            inline else => |*c| c.freeSlabs(),
+        };
     }
 
     /// Remaining empty slabs available for backbone MoE layers (`slots 0..27`).
     pub fn freeBackboneSlabs(self: *const Policy) u32 {
-        return self.core.freeRegularSlabs();
+        return switch (self.core) {
+            inline else => |*c| c.freeRegularSlabs(),
+        };
     }
 
     /// Applies exponential score decay across ALL slots.
     pub fn decayAll(self: *Policy, factor: f32) void {
-        self.core.decayAll(factor);
+        switch (self.core) {
+            inline else => |*c| c.decayAll(factor),
+        }
     }
 
     /// Applies exponential score decay for `n_tok` tokens routed through `moe_slot`.
     pub fn decaySlot(self: *Policy, moe_slot: u8, n_tok: usize) void {
-        self.core.decaySlot(moe_slot, n_tok);
+        switch (self.core) {
+            inline else => |*c| c.decaySlot(moe_slot, n_tok),
+        }
     }
 
     /// Records one routed access to `(moe_slot, expert_id)` with router weight `wt`.
     pub fn recordAccess(self: *Policy, moe_slot: u8, expert_id: u16, wt: f32) void {
-        self.core.recordAccess(moe_slot, expert_id, wt);
+        switch (self.core) {
+            inline else => |*c| c.recordAccess(moe_slot, expert_id, wt),
+        }
     }
 
     /// Resets the per-prefill weighted histogram before a new prompt prefill.
     pub fn beginPrefillHistogram(self: *Policy) void {
-        self.core.beginPrefillHistogram();
+        switch (self.core) {
+            inline else => |*c| c.beginPrefillHistogram(),
+        }
     }
 
     /// Accumulates `(moe_slot, expert_id, wt)` into both prefill histogram and W-TinyLFU scores.
     pub fn recordPrefillAccess(self: *Policy, moe_slot: u8, expert_id: u16, wt: f32) void {
-        self.core.recordPrefillAccess(moe_slot, expert_id, wt);
+        switch (self.core) {
+            inline else => |*c| c.recordPrefillAccess(moe_slot, expert_id, wt),
+        }
     }
 
     /// Returns true if `(moe_slot, expert_id)` is currently in-flight on `copy_stream`.
     pub fn isPending(self: *const Policy, moe_slot: u8, expert_id: u16) bool {
-        return self.core.isPending(moe_slot, expert_id);
+        return switch (self.core) {
+            inline else => |*c| c.isPending(moe_slot, expert_id),
+        };
     }
 
     /// Enqueues a cold expert into the bounded async promotion queue (O(1) dedup).
     pub fn enqueueCandidate(self: *Policy, moe_slot: u8, expert_id: u16) void {
-        self.core.enqueueCandidate(moe_slot, expert_id);
+        switch (self.core) {
+            inline else => |*c| c.enqueueCandidate(moe_slot, expert_id),
+        }
     }
 
     /// Returns true if either the priority MTP queue or backbone async queue has candidates.
     pub fn hasQueuedCandidates(self: *const Policy) bool {
-        return self.core.hasQueuedCandidates();
+        return switch (self.core) {
+            inline else => |*c| c.hasQueuedCandidates(),
+        };
     }
 
     /// Pops the next candidate (priority MTP queue first, then backbone queue), or `null` if empty.
     pub fn popCandidate(self: *Policy) ?Candidate {
-        return self.core.popCandidate();
+        return switch (self.core) {
+            inline else => |*c| c.popCandidate(),
+        };
     }
 
     /// Selects a free slab or lowest-score unpinned victim slab for `(moe_slot, expert_id)`.
     pub fn selectTargetSlab(self: *Policy, moe_slot: u8, expert_id: u16, allow_single_hit: bool) ?u32 {
-        const res = self.core.selectTargetSlab(moe_slot, expert_id, allow_single_hit);
-        self.admissions_rejected = self.core.admissions_rejected;
+        const res = switch (self.core) {
+            inline else => |*c| c.selectTargetSlab(moe_slot, expert_id, allow_single_hit),
+        };
+        self.admissions_rejected = switch (self.core) {
+            inline else => |c| c.admissions_rejected,
+        };
         return res;
     }
 
@@ -328,28 +496,36 @@ pub const Policy = struct {
         expert_id: u16,
         allow_single_hit: bool,
     ) ?u32 {
-        const res = self.core.beginAsyncSwap(buf_i, moe_slot, expert_id, allow_single_hit);
+        const res = switch (self.core) {
+            inline else => |*c| c.beginAsyncSwap(buf_i, moe_slot, expert_id, allow_single_hit),
+        };
         self.syncView();
         return res;
     }
 
     /// Publishes a completed async promotion in staging buffer `buf_i` into `slab_map`.
     pub fn finishAsyncSwap(self: *Policy, buf_i: usize) bool {
-        const ok = self.core.finishAsyncSwap(buf_i);
+        const ok = switch (self.core) {
+            inline else => |*c| c.finishAsyncSwap(buf_i),
+        };
         self.syncView();
         return ok;
     }
 
     /// O(1) zero-double-copy slab swap promoting a freshly ring-streamed cold expert.
     pub fn tryClaimRingPromotion(self: *Policy, ring_pos: usize, moe_slot: u8, expert_id: u16) bool {
-        const ok = self.core.tryClaimRingPromotion(ring_pos, moe_slot, expert_id);
+        const ok = switch (self.core) {
+            inline else => |*c| c.tryClaimRingPromotion(ring_pos, moe_slot, expert_id),
+        };
         self.syncView();
         return ok;
     }
 
     /// Collects and sorts (descending by `prefill_scores`) all cold experts touched in prefill.
     pub fn collectPrefillWarmStart(self: *const Policy, out_buf: []Candidate) usize {
-        return self.core.collectPrefillWarmStart(out_buf);
+        return switch (self.core) {
+            inline else => |*c| c.collectPrefillWarmStart(out_buf),
+        };
     }
 
     /// Dynamically shrinks or grows hot slabs while preserving learned W-TinyLFU scores/hits.
@@ -359,42 +535,74 @@ pub const Policy = struct {
         new_ring: u32,
         want_mtp_pin: u32,
     ) Allocator.Error!ResizeResult {
-        const res = try self.core.resizeHotSlabs(new_cache_slabs, new_ring, want_mtp_pin);
+        const res = switch (self.core) {
+            inline else => |*c| try c.resizeHotSlabs(new_cache_slabs, new_ring, want_mtp_pin),
+        };
         self.syncView();
         return res;
     }
 };
 
 /// GPU-backed W-TinyLFU expert slab cache + zero-stall async PCIe swapper +
-/// ephemeral PCIe DMA cold-streaming ring (delegating to `CoreCache.GpuSwapEngine`).
+/// ephemeral PCIe DMA cold-streaming ring (delegating to `CoreCache` / `CoreG8i8Cache`).
 pub const ExpertCache = struct {
     policy: Policy,
-    gpu: CoreCache.GpuSwapEngine,
+    gpu: GpuSwap,
     l2: PinnedHostL2Cache,
+    is_g8i8: bool = false,
     slab_pool: DevicePtr,
     copy_stream: cuda.Stream,
     cold_ring_cursor: usize = 0,
     warm_buf: []Candidate,
 
-    /// Allocates the unified GPU slab pool (cache + ephemeral cold ring), pinned
-    /// write-combined staging buffers, lazy pinned L2 host cache (`#138`),
-    /// dedicated `.non_blocking` `copy_stream`, and events.
+    /// Allocates the unified GPU slab pool (MXFP4) and L2 host cache.
     pub fn init(
         gpa: Allocator,
         hot_budget_mib: u32,
         vram_ceiling_bytes: u64,
         want_mtp_pin: u32,
     ) (Allocator.Error || cuda.Error)!ExpertCache {
+        return initFormat(gpa, hot_budget_mib, vram_ceiling_bytes, want_mtp_pin, false);
+    }
+
+    /// Allocates the unified GPU slab pool (`MXFP4` `3.19 MiB` or `g8i8` `1.55 MiB`),
+    /// pinned write-combined staging buffers, lazy pinned L2 host cache (`#138`),
+    /// dedicated `.non_blocking` `copy_stream`, and events.
+    pub fn initFormat(
+        gpa: Allocator,
+        hot_budget_mib: u32,
+        vram_ceiling_bytes: u64,
+        want_mtp_pin: u32,
+        is_g8i8: bool,
+    ) (Allocator.Error || cuda.Error)!ExpertCache {
+        if (is_g8i8) {
+            var pair = try CoreG8i8Cache.GpuSwapEngine.init(gpa, hot_budget_mib, vram_ceiling_bytes, want_mtp_pin);
+            errdefer {
+                pair.gpu.deinit(&pair.policy);
+                pair.policy.deinit();
+            }
+            const l2 = try PinnedHostL2Cache.initFormat(gpa, null, true);
+            return .{
+                .policy = Policy.fromCore(.{ .g8i8 = pair.policy }),
+                .gpu = .{ .g8i8 = pair.gpu },
+                .l2 = l2,
+                .is_g8i8 = true,
+                .slab_pool = pair.gpu.slab_pool,
+                .copy_stream = pair.gpu.copy_stream,
+                .warm_buf = pair.gpu.warm_buf,
+            };
+        }
         var pair = try CoreCache.GpuSwapEngine.init(gpa, hot_budget_mib, vram_ceiling_bytes, want_mtp_pin);
         errdefer {
             pair.gpu.deinit(&pair.policy);
             pair.policy.deinit();
         }
-        const l2 = try PinnedHostL2Cache.init(gpa, null);
+        const l2 = try PinnedHostL2Cache.initFormat(gpa, null, false);
         return .{
-            .policy = Policy.fromCore(pair.policy),
-            .gpu = pair.gpu,
+            .policy = Policy.fromCore(.{ .mxfp4 = pair.policy }),
+            .gpu = .{ .mxfp4 = pair.gpu },
             .l2 = l2,
+            .is_g8i8 = false,
             .slab_pool = pair.gpu.slab_pool,
             .copy_stream = pair.gpu.copy_stream,
             .warm_buf = pair.gpu.warm_buf,
@@ -403,7 +611,10 @@ pub const ExpertCache = struct {
 
     /// Drains any pending async transfers and releases all GPU/host cache resources.
     pub fn deinit(self: *ExpertCache) void {
-        self.gpu.deinit(&self.policy.core);
+        switch (self.gpu) {
+            .mxfp4 => |*g| g.deinit(&self.policy.core.mxfp4),
+            .g8i8 => |*g| g.deinit(&self.policy.core.g8i8),
+        }
         self.l2.deinit();
         self.policy.deinit();
         self.slab_pool = 0;
@@ -412,14 +623,20 @@ pub const ExpertCache = struct {
     /// Non-blocking poll of both double-buffered async promotion slots; publishes any
     /// finished transfer into `slab_map` immediately (`0.00 ms` stall).
     pub fn pollAsync(self: *ExpertCache) cuda.Error!u32 {
-        const published = try self.gpu.pollAsync(&self.policy.core);
+        const published = switch (self.gpu) {
+            .mxfp4 => |*g| try g.pollAsync(&self.policy.core.mxfp4),
+            .g8i8 => |*g| try g.pollAsync(&self.policy.core.g8i8),
+        };
         if (published > 0) self.policy.syncView();
         return published;
     }
 
     /// Blocks until all in-flight async promotion transfers finish and publishes them.
     pub fn drainAsync(self: *ExpertCache) cuda.Error!void {
-        try self.gpu.drainAsync(&self.policy.core);
+        switch (self.gpu) {
+            .mxfp4 => |*g| try g.drainAsync(&self.policy.core.mxfp4),
+            .g8i8 => |*g| try g.drainAsync(&self.policy.core.g8i8),
+        }
         self.policy.syncView();
     }
 
@@ -432,13 +649,22 @@ pub const ExpertCache = struct {
         max_launches: u32,
         compute_already_synced: bool,
     ) cuda.Error!u32 {
-        const published = try self.gpu.pumpAsync(
-            &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
-            compute_stream,
-            max_launches,
-            compute_already_synced,
-        );
+        const published = switch (self.gpu) {
+            .mxfp4 => |*g| try g.pumpAsync(
+                &self.policy.core.mxfp4,
+                Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                compute_stream,
+                max_launches,
+                compute_already_synced,
+            ),
+            .g8i8 => |*g| try g.pumpAsync(
+                &self.policy.core.g8i8,
+                G8i8Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                compute_stream,
+                max_launches,
+                compute_already_synced,
+            ),
+        };
         self.policy.syncView();
         return published;
     }
@@ -451,13 +677,22 @@ pub const ExpertCache = struct {
         expert_id: u16,
         allow_single_hit: bool,
     ) cuda.Error!bool {
-        const ok = try self.gpu.promoteSync(
-            &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
-            moe_slot,
-            expert_id,
-            allow_single_hit,
-        );
+        const ok = switch (self.gpu) {
+            .mxfp4 => |*g| try g.promoteSync(
+                &self.policy.core.mxfp4,
+                Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                moe_slot,
+                expert_id,
+                allow_single_hit,
+            ),
+            .g8i8 => |*g| try g.promoteSync(
+                &self.policy.core.g8i8,
+                G8i8Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                moe_slot,
+                expert_id,
+                allow_single_hit,
+            ),
+        };
         self.policy.syncView();
         return ok;
     }
@@ -471,14 +706,24 @@ pub const ExpertCache = struct {
         allow_single_hit: bool,
         stop_when_backbone_full: bool,
     ) cuda.Error!u32 {
-        const promoted = try self.gpu.promoteListPipelined(
-            &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
-            compute_stream,
-            cands,
-            allow_single_hit,
-            stop_when_backbone_full,
-        );
+        const promoted = switch (self.gpu) {
+            .mxfp4 => |*g| try g.promoteListPipelined(
+                &self.policy.core.mxfp4,
+                Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                compute_stream,
+                cands,
+                allow_single_hit,
+                stop_when_backbone_full,
+            ),
+            .g8i8 => |*g| try g.promoteListPipelined(
+                &self.policy.core.g8i8,
+                G8i8Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                compute_stream,
+                cands,
+                allow_single_hit,
+                stop_when_backbone_full,
+            ),
+        };
         self.policy.syncView();
         return promoted;
     }
@@ -491,20 +736,27 @@ pub const ExpertCache = struct {
         max_promote: u32,
         allow_single_hit: bool,
     ) cuda.Error!u32 {
-        const promoted = try self.gpu.warmStartFromPrefill(
-            &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
-            compute_stream,
-            max_promote,
-            allow_single_hit,
-        );
+        const promoted = switch (self.gpu) {
+            .mxfp4 => |*g| try g.warmStartFromPrefill(
+                &self.policy.core.mxfp4,
+                Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                compute_stream,
+                max_promote,
+                allow_single_hit,
+            ),
+            .g8i8 => |*g| try g.warmStartFromPrefill(
+                &self.policy.core.g8i8,
+                G8i8Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                compute_stream,
+                max_promote,
+                allow_single_hit,
+            ),
+        };
         self.policy.syncView();
         return promoted;
     }
 
     /// Stages one cold expert into ephemeral PCIe ring slot `ring_pos` and starts async HtoD DMA.
-    /// When the lazy pinned L2 host cache (`#138`) is active, bypasses ephemeral staging waits
-    /// and issues direct `12.54 GB/s` zero-CPU `copyHtoDAsync` on L2 hits!
     pub fn stageColdToRing(
         self: *ExpertCache,
         ckpt: *const Checkpoint,
@@ -513,36 +765,66 @@ pub const ExpertCache = struct {
         expert_id: u16,
         quiet_wait: bool,
     ) cuda.Error!u32 {
-        if (self.l2.isEnabled()) {
-            std.debug.assert(ring_pos < self.policy.core.num_ring);
-            if (self.gpu.cold_comp_armed[ring_pos]) {
-                try self.gpu.copy_stream.waitEvent(self.gpu.ev_cold_comp[ring_pos]);
-            }
-            const slab_idx = self.policy.core.ring_slabs[ring_pos];
-            const dst = self.gpu.slab_pool + @as(usize, slab_idx) * slab_total_bytes;
-            if ((try self.l2.streamToDevice(dst, ckpt.experts[moe_slot][expert_id], moe_slot, expert_id, self.gpu.copy_stream)) != null) {
-                try self.gpu.ev_cold_h2d[ring_pos].record(self.gpu.copy_stream);
-                return slab_idx;
-            }
+        switch (self.gpu) {
+            .mxfp4 => |*g| {
+                if (self.l2.isEnabled()) {
+                    std.debug.assert(ring_pos < self.policy.core.mxfp4.num_ring);
+                    if (g.cold_comp_armed[ring_pos]) {
+                        try g.copy_stream.waitEvent(g.ev_cold_comp[ring_pos]);
+                    }
+                    const slab_idx = self.policy.core.mxfp4.ring_slabs[ring_pos];
+                    const dst = g.slab_pool + @as(usize, slab_idx) * slab_total_bytes;
+                    if ((try self.l2.streamToDevice(dst, ckpt.experts[moe_slot][expert_id], moe_slot, expert_id, g.copy_stream)) != null) {
+                        try g.ev_cold_h2d[ring_pos].record(g.copy_stream);
+                        return slab_idx;
+                    }
+                }
+                return g.stageColdToRing(
+                    &self.policy.core.mxfp4,
+                    Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                    ring_pos,
+                    moe_slot,
+                    expert_id,
+                    quiet_wait,
+                );
+            },
+            .g8i8 => |*g| {
+                if (self.l2.isEnabled()) {
+                    std.debug.assert(ring_pos < self.policy.core.g8i8.num_ring);
+                    if (g.cold_comp_armed[ring_pos]) {
+                        try g.copy_stream.waitEvent(g.ev_cold_comp[ring_pos]);
+                    }
+                    const slab_idx = self.policy.core.g8i8.ring_slabs[ring_pos];
+                    const dst = g.slab_pool + @as(usize, slab_idx) * g8i8_slab_bytes;
+                    if ((try self.l2.streamG8i8ToDevice(dst, ckpt.g8i8_experts.?[moe_slot][expert_id], moe_slot, expert_id, g.copy_stream)) != null) {
+                        try g.ev_cold_h2d[ring_pos].record(g.copy_stream);
+                        return slab_idx;
+                    }
+                }
+                return g.stageColdToRing(
+                    &self.policy.core.g8i8,
+                    G8i8Packer{ .ckpt = ckpt, .l2 = &self.l2 },
+                    ring_pos,
+                    moe_slot,
+                    expert_id,
+                    quiet_wait,
+                );
+            },
         }
-        return self.gpu.stageColdToRing(
-            &self.policy.core,
-            Mxfp4Packer{ .ckpt = ckpt, .l2 = &self.l2 },
-            ring_pos,
-            moe_slot,
-            expert_id,
-            quiet_wait,
-        );
     }
 
     /// Makes `compute_stream` wait on the GPU for ring slot `ring_pos`'s HtoD transfer.
     pub fn waitColdRingH2D(self: *const ExpertCache, compute_stream: cuda.Stream, ring_pos: usize) cuda.Error!void {
-        return self.gpu.waitColdRingH2D(compute_stream, ring_pos);
+        return switch (self.gpu) {
+            inline else => |*g| g.waitColdRingH2D(compute_stream, ring_pos),
+        };
     }
 
     /// Records completion of GPU compute reading ring slot `ring_pos` on `compute_stream`.
     pub fn recordColdRingComp(self: *ExpertCache, compute_stream: cuda.Stream, ring_pos: usize) cuda.Error!void {
-        return self.gpu.recordColdRingComp(compute_stream, ring_pos);
+        return switch (self.gpu) {
+            inline else => |*g| g.recordColdRingComp(compute_stream, ring_pos),
+        };
     }
 
     /// Dynamically shrinks or grows the GPU slab pool for `VramArbiter` while preserving
@@ -554,14 +836,25 @@ pub const ExpertCache = struct {
         want_mtp_pin: u32,
         compute_stream: ?cuda.Stream,
     ) (Allocator.Error || cuda.Error)!ResizeResult {
-        const res = try self.gpu.resizeHotSlabs(
-            &self.policy.core,
-            target_budget_mib,
-            vram_ceiling_bytes,
-            want_mtp_pin,
-            compute_stream,
-        );
-        self.slab_pool = self.gpu.slab_pool;
+        const res = switch (self.gpu) {
+            .mxfp4 => |*g| try g.resizeHotSlabs(
+                &self.policy.core.mxfp4,
+                target_budget_mib,
+                vram_ceiling_bytes,
+                want_mtp_pin,
+                compute_stream,
+            ),
+            .g8i8 => |*g| try g.resizeHotSlabs(
+                &self.policy.core.g8i8,
+                target_budget_mib,
+                vram_ceiling_bytes,
+                want_mtp_pin,
+                compute_stream,
+            ),
+        };
+        self.slab_pool = switch (self.gpu) {
+            inline else => |g| g.slab_pool,
+        };
         self.cold_ring_cursor = 0;
         self.policy.syncView();
         return res;

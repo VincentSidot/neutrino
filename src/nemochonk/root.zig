@@ -5,6 +5,8 @@
 pub const loader = @import("loader.zig");
 /// Persistent multi-threaded AVX2 CPU worker pool for cold MXFP4 experts.
 pub const cpu_mxfp4_pool = @import("cpu_mxfp4_pool.zig");
+/// Multi-threaded CPU cold-expert evaluator for `g8i8` (`2.0625 bpw`) experts.
+pub const cpu_g8i8 = @import("cpu_g8i8.zig");
 /// W-TinyLFU expert slab cache, zero-stall async PCIe swap, and PCIe DMA cold-expert streaming (`#122`).
 pub const expert_cache = @import("expert_cache.zig");
 /// Lazy chunked `cuMemAllocHost` L2 expert cache for zero-CPU direct PCIe DMA (`#138`).
@@ -50,6 +52,7 @@ pub const Capture = engine.Capture;
 test {
     _ = loader;
     _ = cpu_mxfp4_pool;
+    _ = cpu_g8i8;
     _ = expert_cache;
     _ = pinned_l2;
     _ = dsa;

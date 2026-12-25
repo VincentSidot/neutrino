@@ -47,7 +47,7 @@ pub const ApplyMode = enum {
             .runtime => .runtime,
             .auto => switch (fmt) {
                 .q8_0, .f16, .bf16, .f32 => .loadtime,
-                .q4_1, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4 => .runtime,
+                .q4_1, .q5_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .nvfp4, .g8i8 => .runtime,
             },
         };
     }

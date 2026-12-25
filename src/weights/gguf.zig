@@ -202,6 +202,7 @@ pub fn ggmlTypeOf(format: quant.Format) u32 {
         .iq4_xs => 23,
         .bf16 => 30,
         .nvfp4 => 40,
+        .g8i8 => 41,
     };
 }
 

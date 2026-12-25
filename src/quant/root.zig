@@ -28,6 +28,8 @@ pub const iq4 = @import("iq4.zig");
 pub const q6_k = @import("q6_k.zig");
 /// Q4_K and Q5_K layouts, reference decoders and conversion to `i8a32_rows`.
 pub const k_quants = @import("k_quants.zig");
+/// Gauss8D-i8-63 (`g8i8`) 2.0625 bpw 8D vector-quantised Ampere-native format.
+pub const g8i8 = @import("g8i8.zig");
 /// Row conversion from file layout to device layout, and the value formula
 /// of each device layout.
 pub const unpack = @import("unpack.zig");
@@ -46,6 +48,7 @@ pub const Format = enum {
     iq4_nl,
     iq4_xs,
     nvfp4,
+    g8i8,
 
     /// Block geometry of the format.
     pub fn geometry(self: Format) Geometry {
@@ -70,6 +73,8 @@ pub const Format = enum {
             .iq4_xs => .{ .block_elems = 256, .block_bytes = 136 },
             // 4 x UE4M3 scales (one per 16 elements) + 32 bytes of E2M1 nibbles
             .nvfp4 => .{ .block_elems = 64, .block_bytes = 36 },
+            // f16 scale + 32 x (u8 idx, u8 sign) 8D codebook vectors (2.0625 bpw)
+            .g8i8 => .{ .block_elems = 256, .block_bytes = 66 },
         };
     }
 
@@ -85,7 +90,7 @@ pub const Format = enum {
     pub fn deviceLayout(self: Format) DeviceLayout {
         return switch (self) {
             .f32, .f16, .bf16, .q4_1, .nvfp4, .q5_k => .verbatim,
-            .q4_k, .q6_k, .iq4_xs => .repacked,
+            .q4_k, .q6_k, .iq4_xs, .g8i8 => .repacked,
             .q8_0, .q5_0, .iq4_nl => .q8_0_rows,
         };
     }
@@ -180,6 +185,7 @@ test {
     _ = iq4;
     _ = q6_k;
     _ = k_quants;
+    _ = g8i8;
     _ = unpack;
 }
 

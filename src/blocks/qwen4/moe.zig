@@ -11,6 +11,7 @@ const ops = @import("../ops/root.zig");
 const family = @import("root.zig");
 const hc = @import("hc.zig");
 const ctx_mod = @import("ctx.zig");
+const sealkv = @import("sealkv.zig");
 
 const each = prim.each;
 const byWarp = prim.byWarp;
@@ -33,15 +34,29 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
 
     return struct {
         /// Level-0 unfused Sparse MoE + shared expert phases.
-        pub const moe_phases: []const desc.Phase = &.{
-            quantise("moe_cur_quant", "cur", 1, width, cur_op, 0),
+        pub const moe_phases: []const desc.Phase = (if (model.desc.moe_g8i8)
+            &[_]desc.Phase{
+                quantise("moe_cur_quant", "cur", 1, width, cur_op, 0),
+                rht256QuantPhase("moe_cur_rht_quant", "ffn_gate_exps", "cur", 1, width / 256, "moe_cur_q", "moe_cur_s", "moe_cur_n", false),
+            }
+        else
+            &[_]desc.Phase{
+                quantise("moe_cur_quant", "cur", 1, width, cur_op, 0),
+            }) ++ &[_]desc.Phase{
             floatGemv("ffn_moe_logits", "ffn_gate_inp", dims.n_expert, width, "cur", 1, "moe_logits", tap("moe_logits")),
             each("ffn_moe_topk", dims.n_expert, tap("moe_topk"), routeTopK),
             each("ffn_moe_weights", 1, null, routeWeights),
             moeExpertGemv("ffn_moe_gate", "ffn_gate_exps", dims.d_ff, width, "cur_q", "cur_s", "cur_n", false, "moe_gate"),
             moeExpertGemv("ffn_moe_up", "ffn_up_exps", dims.d_ff, width, "cur_q", "cur_s", "cur_n", false, "moe_up"),
             each("ffn_moe_swiglu", dims.top_k * dims.d_ff, tap("moe_hidden"), moeSwiglu),
-            each("moe_h_quant", dims.top_k * dims.d_ff / quant.act.sub_elems, null, quantiseMoeHidden),
+        } ++ (if (model.desc.moe_g8i8)
+            &[_]desc.Phase{
+                rht256QuantPhase("moe_h_rht_quant", "ffn_down_exps", "moe_hidden", 0, dims.top_k * (dims.d_ff / 256), "moe_hq", "moe_hs", "moe_hn", true),
+            }
+        else
+            &[_]desc.Phase{
+                each("moe_h_quant", dims.top_k * dims.d_ff / quant.act.sub_elems, null, quantiseMoeHidden),
+            }) ++ &[_]desc.Phase{
             moeExpertGemv("ffn_moe_down", "ffn_down_exps", width, dims.d_ff, "moe_hq", "moe_hs", "moe_hn", true, "moe_down"),
             each("ffn_moe_out", width, tap("moe_out"), moeWeightedSum),
             // Shared expert + sigmoid gate.
@@ -55,11 +70,91 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
         };
 
         /// Level-1 fused Sparse MoE + shared expert phases.
-        pub const moe_fused_phases: []const desc.Phase = &.{
-            routerAndShexpPhase(),
-            moeAndShexpGateUpSwiglu(),
-            moeAndShexpDown(),
-        };
+        pub const moe_fused_phases: []const desc.Phase = if (model.desc.moe_g8i8)
+            &.{
+                rht256QuantPhase("moe_cur_rht_quant", "ffn_gate_exps", "cur", 1, width / 256, "moe_cur_q", "moe_cur_s", "moe_cur_n", false),
+                routerAndShexpPhase(),
+                moeAndShexpGateUpSwiglu(),
+                rht256QuantPhase("moe_h_rht_quant", "ffn_down_exps", "moe_hidden", 0, dims.top_k * (dims.d_ff / 256), "moe_hq", "moe_hs", "moe_hn", false),
+                moeAndShexpDown(),
+            }
+        else
+            &.{
+                routerAndShexpPhase(),
+                moeAndShexpGateUpSwiglu(),
+                moeAndShexpDown(),
+            };
+
+        /// Block-256 Randomized Hadamard Transform (`sealkv.rht256Warp`) + 16-elem
+        /// `act.quantizeSub` for `g8i8` MoE inputs (`cur` and `moe_hidden`).
+        /// Becomes a zero-work no-op on layers whose `guard_field` is not `.g8i8`
+        /// (e.g. `blk.40` MTP), unless `fallback_unrotated` is set (Level-0 `ops`).
+        fn rht256QuantPhase(
+            comptime name: []const u8,
+            comptime guard_field: []const u8,
+            comptime src_reg: []const u8,
+            comptime src_entry: u32,
+            comptime blocks_per_tok: u32,
+            comptime dst_q: []const u8,
+            comptime dst_s: []const u8,
+            comptime dst_n: []const u8,
+            comptime fallback_unrotated: bool,
+        ) desc.Phase {
+            const impl = struct {
+                fn items(rows: u32) u32 {
+                    return rows * blocks_per_tok * quant.float.row_lanes;
+                }
+                fn run(x: anytype, b: anytype, item: u32) void {
+                    const is_g8 = comptime (@TypeOf(b).format(guard_field) == .g8i8);
+                    if (comptime !is_g8 and !fallback_unrotated) return;
+                    const block_global = item / quant.float.row_lanes;
+                    const token = block_global / blocks_per_tok;
+                    const blk = block_global % blocks_per_tok;
+                    const src_base = (if (src_entry == 0) b.reg(src_reg, token) else b.regEntry(src_reg, token, src_entry)) + blk * 256;
+                    if (comptime builtin.cpu.arch == .nvptx64) {
+                        const lane = x.lane;
+                        const smem = x.staged(f32, 0);
+                        var v: [8]f32 = undefined;
+                        inline for (0..8) |i| v[i] = src_base[lane * 8 + @as(u32, @intCast(i))];
+                        if (comptime is_g8) sealkv.rht256Warp(&v, lane);
+                        inline for (0..8) |i| smem[lane * 8 + @as(u32, @intCast(i))] = v[i];
+                        asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+                        if (lane < 16) {
+                            const sub = blk * 16 + lane;
+                            quant.act.quantizeSub(
+                                quant.rows.act_order,
+                                smem + lane * 16,
+                                b.regInts(dst_q, token) + sub * quant.act.words,
+                                &b.reg(dst_s, token)[sub],
+                                &b.regAs(i32, dst_n, token)[sub],
+                            );
+                        }
+                    } else if (x.lane == 0) {
+                        var tmp: [256]f32 = undefined;
+                        for (0..256) |i| tmp[i] = src_base[i];
+                        if (comptime is_g8) sealkv.rht256Cpu(&tmp);
+                        for (0..16) |sub_i| {
+                            const sub = blk * 16 + @as(u32, @intCast(sub_i));
+                            quant.act.quantizeSub(
+                                quant.rows.act_order,
+                                tmp[sub_i * 16 ..].ptr,
+                                b.regInts(dst_q, token) + sub * quant.act.words,
+                                &b.reg(dst_s, token)[sub],
+                                &b.regAs(i32, dst_n, token)[sub],
+                            );
+                        }
+                    }
+                }
+            };
+            return .{
+                .name = name,
+                .lanes = quant.float.row_lanes,
+                .items = impl.items,
+                .run = impl.run,
+                .scratch_bytes = 256 * 4,
+                .own_grid = true,
+            };
+        }
 
         // ---- Sparse MoE (256 experts top-8 Softmax + gated shared expert) --
 
@@ -1124,6 +1219,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             // `moe_hq`/`shexp_hq`, eliminating `moe_quant_weights` (40 launches!).
             const per_cta = 16;
             const hidden_off = prim.stagedBytes(subs);
+            const single_lut_off = std.mem.alignForward(usize, hidden_off + per_cta * 4, 8);
             comptime std.debug.assert(dims.d_ff == dims.d_ff_shared and dims.d_ff % per_cta == 0 and per_cta == quant.act.sub_elems);
             const impl = struct {
                 fn items(rows: u32) u32 {
@@ -1131,9 +1227,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 }
                 fn prepare(x: anytype, b: anytype, first: u32) void {
                     const token = first / total_per_tok;
+                    const pick = (first % total_per_tok) / dims.d_ff;
                     if (comptime cfg.elastic_vram) {
-                        const pick = (first % total_per_tok) / dims.d_ff;
                         if (pick < dims.top_k and b.regInts("moe_topk", token)[pick] >= dims.n_expert) return;
+                    }
+                    const is_g8_in = comptime (@TypeOf(b).format("ffn_gate_exps") == .g8i8);
+                    if (comptime is_g8_in) {
+                        if (pick < dims.top_k) {
+                            prim.stageOperand(x, b.regInts("moe_cur_q", token), b.reg("moe_cur_s", token), b.regAs(i32, "moe_cur_n", token), subs);
+                            quant.g8i8.stageLut(x.staged(@Vector(2, u32), single_lut_off), x.lane, quant.float.row_lanes * per_cta);
+                            return;
+                        }
                     }
                     prim.stageOperand(x, b.regInts("cur_q", token), b.reg("cur_s", token), b.regAs(i32, "cur_n", token), subs);
                 }
@@ -1154,6 +1258,15 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
                         const gate_row = expertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
                         const up_row = expertRow(b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
+                        if (comptime gate_fmt == .g8i8 and up_fmt == .g8i8) {
+                            const lut = x.staged(@Vector(2, u32), single_lut_off);
+                            return .{
+                                quant.g8i8.rowPartG8Lut(gate_row, width, lut, sq, ss, member),
+                                quant.g8i8.rowPartG8Lut(up_row, width, lut, sq, ss, member),
+                                0,
+                                0,
+                            };
+                        }
                         return .{
                             quant.rows.formatRowPart(gate_fmt, gate_row, width, sq, ss, sn, member),
                             quant.rows.formatRowPart(up_fmt, up_row, width, sq, ss, sn, member),
@@ -1172,11 +1285,21 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         0,
                     };
                 }
-                fn stores(x: anytype, _: anytype, item: u32, totals: @Vector(4, f32)) void {
-                    const row = (item % total_per_tok) % dims.d_ff;
+                fn stores(x: anytype, b: anytype, item: u32, totals: @Vector(4, f32)) void {
+                    const token = item / total_per_tok;
+                    const idx = item % total_per_tok;
+                    const pick = idx / dims.d_ff;
+                    const row = idx % dims.d_ff;
                     const gate_val = totals[0];
                     const up_val = totals[1];
-                    x.staged(f32, hidden_off)[row % per_cta] = (gate_val * mathx.fastSigmoid(gate_val)) * up_val;
+                    const act_val = (gate_val * mathx.fastSigmoid(gate_val)) * up_val;
+                    if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) {
+                        if (pick < dims.top_k) {
+                            b.reg("moe_hidden", token)[pick * dims.d_ff + row] = act_val;
+                            return;
+                        }
+                    }
+                    x.staged(f32, hidden_off)[row % per_cta] = act_val;
                 }
                 fn ctaAfter(x: anytype, b: anytype, first: u32) void {
                     if (x.lane == 0) {
@@ -1185,6 +1308,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         const pick = idx / dims.d_ff;
                         const sub_in_pick = (idx % dims.d_ff) / quant.act.sub_elems;
                         if (pick < dims.top_k) {
+                            if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) return;
                             if (comptime cfg.elastic_vram) {
                                 if (b.regInts("moe_topk", token)[pick] >= dims.n_expert) return;
                             }
@@ -1216,7 +1340,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .sums = 2,
                 .parts = impl.parts,
                 .stores = impl.stores,
-                .scratch_bytes = hidden_off + per_cta * 4,
+                .scratch_bytes = if (model.desc.moe_g8i8) single_lut_off + quant.g8i8.lut_bytes else hidden_off + per_cta * 4,
                 .prepare = impl.prepare,
                 .ctaAfter = impl.ctaAfter,
                 .own_grid = true,
@@ -1227,6 +1351,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             // before staging SMEM or touching HBM weights.
             const staged_cur = prim.stagedBytes(subs);
             const shared_hidden_off = cfg.max_rows * staged_cur;
+            const shared_lut_off = std.mem.alignForward(usize, shared_hidden_off + cfg.max_rows * per_cta * 4, 8);
             const subs_ff = dims.d_ff / quant.act.sub_elems;
             const shared = struct {
                 fn items(rows: u32) u32 {
@@ -1242,6 +1367,25 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
                         break :blk b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xff;
                     };
+                    const use_g8 = comptime (@TypeOf(b).format("ffn_gate_exps") == .g8i8);
+                    if (comptime use_g8) {
+                        if (slot > 0) {
+                            quant.g8i8.stageLut(x.staged(@Vector(2, u32), shared_lut_off), x.lane, quant.float.row_lanes * per_cta);
+                            inline for (0..cfg.max_rows) |token| {
+                                if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                                    prim.stageOperandAt(
+                                        x,
+                                        token * staged_cur,
+                                        b.regInts("moe_cur_q", token),
+                                        b.reg("moe_cur_s", token),
+                                        b.regAs(i32, "moe_cur_n", token),
+                                        subs,
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                    }
                     inline for (0..cfg.max_rows) |token| {
                         if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
                             prim.stageOperandAt(
@@ -1294,6 +1438,17 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
                     const gate_row = expertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
                     const up_row = expertRow(b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
+                    if (comptime gate_fmt == .g8i8 and up_fmt == .g8i8) {
+                        const lut = x.staged(@Vector(2, u32), shared_lut_off);
+                        const pair = quant.g8i8.rowPartsG8PairLut(cfg.max_rows, gate_row, up_row, width, row_mask, lut, sqs, sss, member);
+                        inline for (0..cfg.max_rows) |token| {
+                            if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                                out[token * 2] = pair.gate[token];
+                                out[token * 2 + 1] = pair.up[token];
+                            }
+                        }
+                        return;
+                    }
                     if (comptime gate_fmt == .iq4_xs and up_fmt == .iq4_xs) {
                         const pair = quant.iq4.rowPartsXsPair(cfg.max_rows, gate_row, up_row, width, row_mask, sqs, sss, member);
                         inline for (0..cfg.max_rows) |token| {
@@ -1321,13 +1476,27 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const slot = item / dims.d_ff;
                     const row = item % dims.d_ff;
                     const live = b.step().rows;
-                    const row_mask: u32 = if (slot == 0)
+                    const meta: u32 = if (slot == 0)
                         (@as(u32, 1) << @as(u5, @intCast(live))) - 1
                     else blk: {
                         const uniq_idx = slot - 1;
                         if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
-                        break :blk b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xff;
+                        break :blk b.regInts("moe_uniq_meta", 0)[uniq_idx];
                     };
+                    const row_mask = meta & 0xff;
+                    if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) {
+                        if (slot > 0) {
+                            inline for (0..cfg.max_rows) |token| {
+                                if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                                    const pick = (meta >> @intCast(8 + token * 3)) & 0x7;
+                                    const gate_val = totals[token * 2];
+                                    const up_val = totals[token * 2 + 1];
+                                    b.reg("moe_hidden", token)[pick * dims.d_ff + row] = (gate_val * mathx.fastSigmoid(gate_val)) * up_val;
+                                }
+                            }
+                            return;
+                        }
+                    }
                     const hidden = x.staged(f32, shared_hidden_off);
                     const sub_col = row % per_cta;
                     inline for (0..cfg.max_rows) |token| {
@@ -1356,6 +1525,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         }
                         return;
                     }
+                    if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) return;
                     const uniq_idx = slot - 1;
                     if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
                     const meta = b.regInts("moe_uniq_meta", 0)[uniq_idx];
@@ -1432,11 +1602,38 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const uniq_idx = slot - 1;
                     if (uniq_idx >= b.regInts("moe_uniq_count", 0)[0]) return;
                     const expert = b.regInts("moe_uniq_exp", 0)[uniq_idx];
-                    const row_mask = b.regInts("moe_uniq_meta", 0)[uniq_idx] & 0xff;
+                    const meta = b.regInts("moe_uniq_meta", 0)[uniq_idx];
+                    const row_mask = meta & 0xff;
                     const gate_fmt = comptime @TypeOf(b).format("ffn_gate_exps");
                     const up_fmt = comptime @TypeOf(b).format("ffn_up_exps");
                     const gate_row = expertRow(b, "ffn_gate_exps", expert, row, dims.d_ff, comptime gate_fmt.deviceBytes(width, 1));
                     const up_row = expertRow(b, "ffn_up_exps", expert, row, dims.d_ff, comptime up_fmt.deviceBytes(width, 1));
+                    if (comptime gate_fmt == .g8i8 and up_fmt == .g8i8) {
+                        var sqs: [cfg.max_rows]@TypeOf(x.staged(u32, 0)) = undefined;
+                        var sss: [cfg.max_rows]@TypeOf(x.staged(f32, 0)) = undefined;
+                        inline for (0..cfg.max_rows) |token| {
+                            sqs[token] = x.staged(u32, token * staged_cur);
+                            sss[token] = x.staged(f32, token * staged_cur + subs * quant.act.words * 4);
+                        }
+                        const lut = x.staged(@Vector(2, u32), shared_lut_off);
+                        const pair = quant.g8i8.rowPartsG8PairLut(cfg.max_rows, gate_row, up_row, width, row_mask, lut, sqs, sss, member);
+                        inline for (0..cfg.max_rows) |token| {
+                            if ((row_mask & (@as(u32, 1) << @intCast(token))) != 0) {
+                                const gate_val = quant.group.warpSum(quant.float.row_lanes, pair.gate[token]);
+                                const up_val = quant.group.warpSum(quant.float.row_lanes, pair.up[token]);
+                                if (member == 0) {
+                                    const act_val = (gate_val * mathx.fastSigmoid(gate_val)) * up_val;
+                                    if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) {
+                                        const pick = (meta >> @intCast(8 + token * 3)) & 0x7;
+                                        b.reg("moe_hidden", token)[pick * dims.d_ff + row] = act_val;
+                                    } else {
+                                        hidden[token * per_cta + sub_col] = act_val;
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
                     if (comptime gate_fmt == .iq4_xs and up_fmt == .iq4_xs) {
                         var sqs: [cfg.max_rows]@TypeOf(x.staged(u32, 0)) = undefined;
                         var sss: [cfg.max_rows]@TypeOf(x.staged(f32, 0)) = undefined;
@@ -1478,7 +1675,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .lanes = quant.float.row_lanes * per_cta,
                 .items = shared_direct.items,
                 .run = shared_direct.run,
-                .scratch_bytes = shared_hidden_off + cfg.max_rows * per_cta * 4,
+                .scratch_bytes = if (model.desc.moe_g8i8) shared_lut_off + quant.g8i8.lut_bytes else shared_hidden_off + cfg.max_rows * per_cta * 4,
                 .prepare = shared_direct.prepare,
                 .ctaAfter = shared_direct.ctaAfter,
                 .own_grid = true,
@@ -1491,7 +1688,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .sums = 2 * cfg.max_rows,
                 .batchParts = shared.batchParts,
                 .batchStores = shared.batchStores,
-                .scratch_bytes = shared_hidden_off + cfg.max_rows * per_cta * 4,
+                .scratch_bytes = if (model.desc.moe_g8i8) shared_lut_off + quant.g8i8.lut_bytes else shared_hidden_off + cfg.max_rows * per_cta * 4,
                 .prepare = shared.prepare,
                 .ctaAfter = shared.ctaAfter,
                 .own_grid = true,
@@ -1508,6 +1705,8 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const shexp_off = prim.stagedBytes(routed_subs);
             const total_picks = dims.top_k + 1;
             const per_cta = 4;
+            const single_down_base = prim.stagedBytes(routed_subs + subs);
+            const single_down_lut_off = std.mem.alignForward(usize, single_down_base, 8);
             comptime std.debug.assert(dims.d_ff == dims.d_ff_shared and width % per_cta == 0);
             const impl = struct {
                 fn items(rows: u32) u32 {
@@ -1531,6 +1730,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                         b.regAs(i32, "shexp_hn", token),
                         subs,
                     );
+                    if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) {
+                        quant.g8i8.stageLut(x.staged(@Vector(2, u32), single_down_lut_off), x.lane, quant.float.row_lanes * per_cta);
+                    }
                 }
                 fn batchParts(x: anytype, b: anytype, item: u32, member: u32, out: [*]f32) void {
                     const token = item / width;
@@ -1595,6 +1797,38 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         routed_s[sub_off],
                                         routed_n[sub_off],
                                     );
+                                }
+                            }
+                        }
+                    } else if (comptime down_fmt == .g8i8 and dims.d_ff == 512 and dims.top_k == 8) {
+                        const lut = x.staged(@Vector(2, u32), single_down_lut_off);
+                        const space = comptime @typeInfo(@TypeOf(down_base)).pointer.attrs.@"addrspace" orelse .generic;
+                        const Word = *align(4) addrspace(space) const u32;
+                        const Half = *align(2) addrspace(space) const f16;
+                        const block: usize = member / 16;
+                        inline for (0..2) |wave| {
+                            var words: [4]u32 = undefined;
+                            var scales: [4]f32 = undefined;
+                            var active: [4]bool = undefined;
+                            inline for (0..4) |step| {
+                                const pick = wave * 4 + step;
+                                const expert = topk[pick];
+                                active[step] = if (comptime cfg.elastic_vram) expert < dims.n_expert else true;
+                                if (active[step]) {
+                                    const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
+                                    words[step] = @as(Word, @ptrCast(@alignCast(w + @as(usize, member) * 4))).*;
+                                    scales[step] = @as(Half, @ptrCast(@alignCast(w + 128 + block * 2))).*;
+                                }
+                            }
+                            quant.float.loadsIssued();
+                            inline for (0..4) |step| {
+                                const pick = wave * 4 + step;
+                                const sub_off = pick * subs + member;
+                                if (active[step]) {
+                                    const w4 = quant.g8i8.decodeSub16(lut, words[step]);
+                                    out[pick] = @as(f32, @floatFromInt(quant.act.subSum(w4, routed_q + sub_off * quant.act.words))) * (scales[step] * routed_s[sub_off]);
+                                } else {
+                                    out[pick] = 0.0;
                                 }
                             }
                         }
@@ -1674,7 +1908,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .sums = total_picks,
                 .batchParts = impl.batchParts,
                 .batchStores = impl.batchStores,
-                .scratch_bytes = prim.stagedBytes(routed_subs + subs),
+                .scratch_bytes = if (model.desc.moe_g8i8) single_down_lut_off + quant.g8i8.lut_bytes else single_down_base,
                 .prepare = impl.prepare,
                 .ctaAfter = if (cfg.elastic_vram) impl.ctaAfter else null,
                 .own_grid = true,
@@ -1695,6 +1929,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
             const uniq_exp_off = weights_off + max_uniq * 4;
             const uniq_meta_off = uniq_exp_off + max_uniq * 4;
             const shexp_gate_off = uniq_meta_off + max_uniq * 4;
+            const shared_down_lut_off = std.mem.alignForward(usize, shexp_gate_off + cfg.max_rows * 4, 8);
             comptime std.debug.assert(full_ctas <= shared_ctas and cfg.max_rows <= 8);
             const shared = struct {
                 inline fn itemToRow(item: u32) ?u32 {
@@ -1748,6 +1983,9 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     }
                     if (x.lane < live) {
                         x.staged(f32, shexp_gate_off)[x.lane] = mathx.fastSigmoid(b.reg("shexp_g_logit", x.lane)[0]);
+                    }
+                    if (comptime @TypeOf(b).format("ffn_down_exps") == .g8i8) {
+                        quant.g8i8.stageLut(x.staged(@Vector(2, u32), shared_down_lut_off), x.lane, quant.float.row_lanes * shared_per_cta);
                     }
                 }
                 inline fn computeDown(x: anytype, b: anytype, row: u32, member: u32, out_acc: *[cfg.max_rows]f32) void {
@@ -1833,6 +2071,66 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                                         b.reg("moe_hs", token)[sub_off],
                                         b.regAs(i32, "moe_hn", token)[sub_off],
                                     );
+                                    out_acc[token] = @mulAdd(f32, dot, smem_weights[token * dims.top_k + pick], out_acc[token]);
+                                }
+                            }
+                        }
+                    } else if (comptime down_fmt == .g8i8 and dims.d_ff == 512) {
+                        const lut = x.staged(@Vector(2, u32), shared_down_lut_off);
+                        const space = comptime @typeInfo(@TypeOf(down_base)).pointer.attrs.@"addrspace" orelse .generic;
+                        const Word = *align(4) addrspace(space) const u32;
+                        const Half = *align(2) addrspace(space) const f16;
+                        const block: usize = member / 16;
+                        var u_idx: u32 = 0;
+                        while (u_idx + 4 <= n_uniq) : (u_idx += 4) {
+                            var words: [4]u32 = undefined;
+                            var scales: [4]f32 = undefined;
+                            var metas: [4]u32 = undefined;
+                            inline for (0..4) |step| {
+                                const idx = u_idx + @as(u32, @intCast(step));
+                                const expert = uniq_exp[idx];
+                                metas[step] = uniq_meta[idx];
+                                const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
+                                words[step] = @as(Word, @ptrCast(@alignCast(w + @as(usize, member) * 4))).*;
+                                scales[step] = @as(Half, @ptrCast(@alignCast(w + 128 + block * 2))).*;
+                            }
+                            quant.float.loadsIssued();
+                            inline for (0..4) |step| {
+                                const w4 = quant.g8i8.decodeSub16(lut, words[step]);
+                                const sc = scales[step];
+                                const meta = metas[step];
+                                inline for (0..cfg.max_rows) |token| {
+                                    if ((meta & (@as(u32, 1) << @intCast(token))) != 0) {
+                                        const pick = (meta >> @intCast(8 + token * 3)) & 0x7;
+                                        const sub_off = pick * subs + member;
+                                        const dot = if (comptime stage_acts) blk: {
+                                            const base_off = token * per_tok_staged;
+                                            break :blk @as(f32, @floatFromInt(quant.act.subSum(w4, x.staged(u32, base_off) + sub_off * quant.act.words))) *
+                                                (sc * x.staged(f32, base_off + routed_subs * quant.act.words * 4)[sub_off]);
+                                        } else @as(f32, @floatFromInt(quant.act.subSum(w4, b.regInts("moe_hq", token) + sub_off * quant.act.words))) *
+                                            (sc * b.reg("moe_hs", token)[sub_off]);
+                                        out_acc[token] = @mulAdd(f32, dot, smem_weights[token * dims.top_k + pick], out_acc[token]);
+                                    }
+                                }
+                            }
+                        }
+                        while (u_idx < n_uniq) : (u_idx += 1) {
+                            const expert = uniq_exp[u_idx];
+                            const meta = uniq_meta[u_idx];
+                            const w = expertRow(b, "ffn_down_exps", expert, row, width, down_row_bytes);
+                            const word = @as(Word, @ptrCast(@alignCast(w + @as(usize, member) * 4))).*;
+                            const sc = @as(Half, @ptrCast(@alignCast(w + 128 + block * 2))).*;
+                            const w4 = quant.g8i8.decodeSub16(lut, word);
+                            inline for (0..cfg.max_rows) |token| {
+                                if ((meta & (@as(u32, 1) << @intCast(token))) != 0) {
+                                    const pick = (meta >> @intCast(8 + token * 3)) & 0x7;
+                                    const sub_off = pick * subs + member;
+                                    const dot = if (comptime stage_acts) blk: {
+                                        const base_off = token * per_tok_staged;
+                                        break :blk @as(f32, @floatFromInt(quant.act.subSum(w4, x.staged(u32, base_off) + sub_off * quant.act.words))) *
+                                            (sc * x.staged(f32, base_off + routed_subs * quant.act.words * 4)[sub_off]);
+                                    } else @as(f32, @floatFromInt(quant.act.subSum(w4, b.regInts("moe_hq", token) + sub_off * quant.act.words))) *
+                                        (sc * b.reg("moe_hs", token)[sub_off]);
                                     out_acc[token] = @mulAdd(f32, dot, smem_weights[token * dims.top_k + pick], out_acc[token]);
                                 }
                             }
@@ -1966,7 +2264,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .sums = cfg.max_rows,
                 .batchParts = shared.batchParts,
                 .batchStores = shared.batchStores,
-                .scratch_bytes = shexp_gate_off + cfg.max_rows * 4,
+                .scratch_bytes = if (model.desc.moe_g8i8) shared_down_lut_off + quant.g8i8.lut_bytes else shexp_gate_off + cfg.max_rows * 4,
                 .prepare = shared.prepare,
                 .ctaAfter = if (cfg.elastic_vram) shared.ctaAfter else null,
                 .own_grid = true,
@@ -1979,7 +2277,7 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                 .sums = cfg.max_rows,
                 .parts = shared.parts,
                 .stores = shared.stores,
-                .scratch_bytes = shexp_gate_off + cfg.max_rows * 4,
+                .scratch_bytes = if (model.desc.moe_g8i8) shared_down_lut_off + quant.g8i8.lut_bytes else shexp_gate_off + cfg.max_rows * 4,
                 .prepare = shared.prepare,
                 .ctaAfter = if (cfg.elastic_vram) shared.ctaAfter else null,
                 .own_grid = true,
@@ -2121,11 +2419,15 @@ pub fn Ops(comptime cfg: family.LayerConfig) type {
                     const idx = first % total_per_tok;
                     const pick = idx / out_rows;
                     const base = if (per_pick_operand) pick * subs else 0;
+                    const use_rot_cur = comptime (!per_pick_operand and @TypeOf(b).format(field) == .g8i8);
+                    const qn = if (use_rot_cur) "moe_cur_q" else q_reg;
+                    const sn = if (use_rot_cur) "moe_cur_s" else s_reg;
+                    const nn = if (use_rot_cur) "moe_cur_n" else n_reg;
                     prim.stageOperand(
                         x,
-                        b.regInts(q_reg, token) + base * quant.act.words,
-                        b.reg(s_reg, token) + base,
-                        b.regAs(i32, n_reg, token) + base,
+                        b.regInts(qn, token) + base * quant.act.words,
+                        b.reg(sn, token) + base,
+                        b.regAs(i32, nn, token) + base,
                         subs,
                     );
                 }

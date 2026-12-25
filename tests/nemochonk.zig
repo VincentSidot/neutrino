@@ -218,16 +218,23 @@ test "NemoChonk-Nano-95B-A7B reference parity and decode benchmark on RTX 3090" 
     );
     try out.flush();
 
-    // 2. Load NemoChonk engine (Q8_0 dense + mmap MXFP4 cold + 13.5 GiB W-TinyLFU VRAM slabs + 32 MiB cold ring)
+    // 2. Load NemoChonk engine (Q8_0 dense + mmap MXFP4/g8i8 cold + W-TinyLFU VRAM slabs)
+    const g8i8_dir: ?[]const u8 = if (std.c.getenv("NEMOCHONK_G8I8_DIR")) |p| std.mem.span(p) else null;
+    const bench_silent_only: bool = if (std.c.getenv("NEMOCHONK_BENCH_SILENT")) |p| std.mem.eql(u8, std.mem.span(p), "1") else false;
+    const hot_mib: u32 = if (std.c.getenv("NEMOCHONK_HOT_MIB")) |p|
+        std.fmt.parseInt(u32, std.mem.span(p), 10) catch 13_500
+    else
+        13_500;
     const t_load0 = std.Io.Clock.awake.now(io).nanoseconds;
     var eng = try nemochonk.NemoChonkEngine.init(gpa, io, default_model_dir, .{
         .max_ctx = 4096,
-        .hot_expert_budget_mib = 13_500,
-        .cold_policy = .max,
+        .hot_expert_budget_mib = hot_mib,
+        .cold_policy = if (bench_silent_only) .silent else .max,
         .enable_promotion = true,
         .async_promotion = false, // sync fill for initial bootstrap steps
         .max_promote_per_token = 280,
-        .mtp_pin_slabs = 160,
+        .mtp_pin_slabs = if (g8i8_dir != null) 320 else 160,
+        .g8i8_dir = g8i8_dir,
     });
     defer eng.deinit();
     const t_load1 = std.Io.Clock.awake.now(io).nanoseconds;
@@ -302,7 +309,49 @@ test "NemoChonk-Nano-95B-A7B reference parity and decode benchmark on RTX 3090" 
         try out.flush();
 
         try std.testing.expectEqual(klm.ref_top1, klm.got_top1);
-        try std.testing.expect(klm.kl < 0.05);
+        const max_kl: f64 = if (g8i8_dir != null) 0.50 else 0.05;
+        try std.testing.expect(klm.kl < max_kl);
+    }
+
+    // Verify stepBatch(W=1) and stepBatch(W=4,2) match stepToken(W=1) logits numerically on the 6-token prompt!
+    {
+        const batch_lg = try gpa.alloc(f32, nemochonk.engine.vocab_size);
+        defer gpa.free(batch_lg);
+        const saved_prom = eng.cfg.enable_promotion;
+        eng.cfg.enable_promotion = false;
+
+        try eng.resetState();
+        var w1b_pred: u32 = 0;
+        for (prompt_ids, 0..) |tid, p| {
+            const vr = try nemochonk.mtp.stepBatch(&eng, &.{tid}, @intCast(p));
+            w1b_pred = vr.preds[0];
+        }
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(batch_lg), eng.d_logits);
+        var max_d1: f32 = 0.0;
+        for (cap_logits, batch_lg) |a, b| max_d1 = @max(max_d1, @abs(a - b));
+        const bm1 = vecMetrics(cap_logits, batch_lg);
+        try out.print(
+            "[batchW1-vs-w1] cos={d:.6} rel_l2={d:.6} max_abs_diff={d:.6} pred={d} (w1={d})\n",
+            .{ bm1.cos, bm1.rel_l2, max_d1, w1b_pred, last_stats.next_token },
+        );
+
+        try eng.resetState();
+        _ = try nemochonk.mtp.stepBatch(&eng, prompt_ids[0..4], 0);
+        const bvr = try nemochonk.mtp.stepBatch(&eng, prompt_ids[4..6], 4);
+        try cuda.memory.copyDtoH(std.mem.sliceAsBytes(batch_lg), eng.d_logits + nemochonk.engine.vocab_size * 4);
+        var max_diff: f32 = 0.0;
+        for (cap_logits, batch_lg) |a, b| max_diff = @max(max_diff, @abs(a - b));
+        const bm = vecMetrics(cap_logits, batch_lg);
+        try out.print(
+            "[batchW4-vs-w1] cos={d:.6} rel_l2={d:.6} max_abs_diff={d:.6} pred={d} (w1={d})\n",
+            .{ bm.cos, bm.rel_l2, max_diff, bvr.preds[1], last_stats.next_token },
+        );
+        try out.flush();
+        try std.testing.expect(max_diff < 1e-4);
+        // Restore W=1 state at end of prompt for generation below
+        try eng.resetState();
+        eng.cfg.enable_promotion = saved_prom;
+        for (prompt_ids, 0..) |tid, p| _ = try eng.stepToken(tid, @intCast(p), null);
     }
 
     // 4. Greedy generation (32 tokens: first 16 warm hot cache, next 16 timed steady-state!)
@@ -388,6 +437,36 @@ test "NemoChonk-Nano-95B-A7B reference parity and decode benchmark on RTX 3090" 
     defer scratch_ids.deinit(gpa);
 
     try out.print("\n--- PROSE (80 tok, 100% lossless bit-exact parity vs W=1 greedy) ---\n", .{});
+    if (bench_silent_only) {
+        try eng.setColdPolicy(.silent, 0, null);
+        eng.cfg.drafter_hot_only = true;
+        var prose_sil_ref: std.ArrayList(u32) = .empty;
+        defer prose_sil_ref.deinit(gpa);
+        _ = try runMtpCase(out, &eng, gpa, io, "PROSE MTP-2  .silent  ", prompt_ids, 80, 2, tok.eos_id, false, null, &prose_sil_ref);
+        _ = try runMtpCase(out, &eng, gpa, io, "PROSE ADAPT  .silent  ", prompt_ids, 80, 0, tok.eos_id, false, prose_sil_ref.items, &scratch_ids);
+        try std.testing.expectEqualSlices(u32, prose_sil_ref.items, scratch_ids.items);
+
+        const code_prompt = try tok.encodeChat(gpa, "Write a clean Zig function implementing binary search on a sorted slice of u32.");
+        defer gpa.free(code_prompt);
+        try out.print("\n--- CODE (128 tok, silent fast bench) ---\n", .{});
+        var sil_ref: std.ArrayList(u32) = .empty;
+        defer sil_ref.deinit(gpa);
+        _ = try runMtpCase(out, &eng, gpa, io, "CODE  MTP-2  .sil+warm", code_prompt, 128, 2, tok.eos_id, true, null, &scratch_ids);
+        // Settle remaining async promotions so frozen steady-state A/B runs cleanly near ~100% hit.
+        {
+            try eng.resetState();
+            eng.cfg.enable_promotion = true;
+            const fp = try nemochonk.mtp.prefillForMtp(&eng, gpa, code_prompt);
+            scratch_ids.clearRetainingCapacity();
+            _ = try nemochonk.mtp.decodeMtpLoop(&eng, gpa, @intCast(code_prompt.len - 1), fp, 128, 2, tok.eos_id, &scratch_ids);
+        }
+        _ = try runMtpCase(out, &eng, gpa, io, "CODE  MTP-2  .silent  ", code_prompt, 128, 2, tok.eos_id, false, null, &sil_ref);
+        _ = try runMtpCase(out, &eng, gpa, io, "CODE  MTP-3  .silent  ", code_prompt, 128, 3, tok.eos_id, false, sil_ref.items, &scratch_ids);
+        try std.testing.expectEqualSlices(u32, sil_ref.items, scratch_ids.items);
+        _ = try runMtpCase(out, &eng, gpa, io, "CODE  ADAPT  .silent  ", code_prompt, 128, 0, tok.eos_id, false, sil_ref.items, &scratch_ids);
+        try std.testing.expectEqualSlices(u32, sil_ref.items, scratch_ids.items);
+        return;
+    }
     const m3_prose = try runMtpCase(out, &eng, gpa, io, "PROSE MTP-3  .max     ", prompt_ids, 80, 3, tok.eos_id, false, gen_ids.items, &scratch_ids);
     try std.testing.expectEqualSlices(u32, gen_ids.items, scratch_ids.items);
     try printMarginSummary(out, "PROSE", m3_prose);

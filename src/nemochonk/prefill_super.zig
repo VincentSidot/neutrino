@@ -47,18 +47,18 @@ pub fn runMoePrologueSubBatched(
 
         try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
             .grid = .{ .x = cur_u32 },
-            .block = .{ .x = 256 },
+            .block = .{ .x = 768 },
             .stream = eng.stream,
         }, .{ d_streams_sub, bw.moe_ffn.shortcut_read_logit, bw.moe_ffn.shortcut_norm, ws.d_x_f32, ws.d_x_q8, ws.d_x_sc, eps });
 
         try prefill_mod.launchGemmQ8(eng, bw.moe_ffn.gate, ws.d_x_q8, ws.d_x_sc, ws.d_router_logits, 512, dim, cur_u32, 0);
         try cuda.launch(eng.k.router_topk_batch, .{
             .grid = .{ .x = cur_u32 },
-            .block = .{ .x = 512 },
+            .block = .{ .x = 32 },
             .stream = eng.stream,
         }, .{ ws.d_router_logits, bw.moe_ffn.router_biases, d_top_ids_sub, d_top_wts_sub, routed_scale });
         try prefill_mod.launchGemmQ8(eng, bw.moe_ffn.down_proj, ws.d_x_q8, ws.d_x_sc, d_rin_sub, 768, dim, cur_u32, 0);
-        try eng.launchQuantQ8(d_rin_sub, d_rin_q8_sub, d_rin_sc_sub, cur_u32 * 768);
+        try eng.launchMoeInputQuant(d_rin_sub, d_rin_q8_sub, d_rin_sc_sub, cur_u32 * 768);
 
         sub0 += cur;
     }
@@ -84,7 +84,7 @@ pub fn runMixerSubBatched(
 
         try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
             .grid = .{ .x = cur_u32 },
-            .block = .{ .x = 256 },
+            .block = .{ .x = 768 },
             .stream = eng.stream,
         }, .{ d_streams_sub, bw.attn_read_logit, bw.attn_norm, ws.d_x_f32, ws.d_x_q8, ws.d_x_sc, eps });
 
@@ -147,7 +147,7 @@ pub fn runDenseFfnSubBatched(
 
         try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
             .grid = .{ .x = cur_u32 },
-            .block = .{ .x = 256 },
+            .block = .{ .x = 768 },
             .stream = eng.stream,
         }, .{ d_streams_sub, bw.dense_ffn.read_logit, bw.dense_ffn.norm, ws.d_x_f32, ws.d_x_q8, ws.d_x_sc, eps });
         try prefill_mod.launchGemmQ8(eng, bw.dense_ffn.w1, ws.d_x_q8, ws.d_x_sc, ws.d_ffn_h1, 12288, dim, cur_u32, 1);
@@ -188,7 +188,7 @@ pub fn runSharedAndEpilogueSubBatched(
         // 1. Post-attention Shared Expert for this sub-batch
         try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
             .grid = .{ .x = cur_u32 },
-            .block = .{ .x = 256 },
+            .block = .{ .x = 768 },
             .stream = eng.stream,
         }, .{ d_streams_sub, bw.moe_ffn.ffn_read_logit, bw.moe_ffn.ffn_norm, ws.d_x_f32, ws.d_x_q8, ws.d_x_sc, eps });
         try prefill_mod.launchGemmQ8(eng, bw.moe_ffn.shared_w1, ws.d_x_q8, ws.d_x_sc, ws.d_ffn_h1, 4096, dim, cur_u32, 1);
@@ -239,7 +239,7 @@ pub fn runMtpPopulateSubBatched(
 
         try cuda.launch(eng.k.wide_read_norm_q8_batch, .{
             .grid = .{ .x = cur_u32 },
-            .block = .{ .x = 256 },
+            .block = .{ .x = 768 },
             .stream = eng.stream,
         }, .{ d_streams_sub, eng.ckpt.wide_readout_logit, eng.ckpt.final_norm, d_cur_h, ws.d_x_q8, ws.d_x_sc, eps });
 

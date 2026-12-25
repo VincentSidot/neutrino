@@ -555,6 +555,30 @@ pub fn resultFromError(err: Error) ?Result {
     return null;
 }
 
+/// Returns the underlying `cuda.Error` when `err` represents an unrecoverable,
+/// sticky CUDA context fault (such as `CUDA_ERROR_ILLEGAL_ADDRESS` / `700`)
+/// after which all subsequent allocations, frees, and launches in the same
+/// process fail until exit (`#168`), or `null` otherwise.
+pub fn toPoisonError(err: anyerror) ?Error {
+    return switch (err) {
+        error.IllegalAddress => error.IllegalAddress,
+        error.IllegalInstruction => error.IllegalInstruction,
+        error.HardwareStackError => error.HardwareStackError,
+        error.MisalignedAddress => error.MisalignedAddress,
+        error.InvalidAddressSpace => error.InvalidAddressSpace,
+        error.InvalidPc => error.InvalidPc,
+        error.LaunchFailed => error.LaunchFailed,
+        error.DeviceAssert => error.DeviceAssert,
+        error.ContextIsDestroyed => error.ContextIsDestroyed,
+        else => null,
+    };
+}
+
+/// Returns `true` when `err` permanently poisons the active CUDA context (`#168`).
+pub fn isContextPoisonError(err: anyerror) bool {
+    return toPoisonError(err) != null;
+}
+
 /// Turns a `CUresult` into `Error!void`. A code without its own error is
 /// logged (warn, scope `cuda`) with its number and driver name before being
 /// returned as `CudaOther`, so the exact code is never silently lost.
@@ -593,6 +617,17 @@ test "check passes success and maps distinguished codes" {
     try std.testing.expectError(error.InvalidPtx, check(.invalid_ptx));
     try std.testing.expectError(error.IllegalAddress, check(.illegal_address));
     try std.testing.expectError(error.NotReady, check(.not_ready));
+}
+
+test "isContextPoisonError classifies sticky CUDA device faults (#168)" {
+    try std.testing.expect(isContextPoisonError(error.IllegalAddress));
+    try std.testing.expect(isContextPoisonError(error.IllegalInstruction));
+    try std.testing.expect(isContextPoisonError(error.LaunchFailed));
+    try std.testing.expect(isContextPoisonError(error.DeviceAssert));
+    try std.testing.expectEqual(@as(?Error, error.IllegalAddress), toPoisonError(error.IllegalAddress));
+    try std.testing.expect(!isContextPoisonError(error.OutOfMemory));
+    try std.testing.expect(!isContextPoisonError(error.InvalidValue));
+    try std.testing.expectEqual(@as(?Error, null), toPoisonError(error.OutOfMemory));
 }
 
 test "result codes match cuda.h" {

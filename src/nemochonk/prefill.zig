@@ -47,7 +47,7 @@ pub const max_supported_chunk: u32 = 8192;
 pub const sub_batch_cap: u32 = 1024;
 /// Fixed GPU hot-MoE wave slot cap (`2048` slots = `41 MiB`; tile-chunked so even a single
 /// expert receiving `> 2048` tokens out of `8192` never overflows!).
-const max_hot_wave_slots: u32 = 2048;
+pub const max_hot_wave_slots: u32 = 2048;
 /// Minimum tokens routed to a cold expert to be eligible for ring-buffered PCIe GPU streaming.
 const default_stream_min_cnt: u32 = 8;
 /// Number of ring-buffered PCIe streaming slabs (`4 × 3.19 MiB = 12.75 MiB` VRAM).
@@ -865,6 +865,82 @@ fn launchImmaTileWaves(
     }
 }
 
+/// One bounded CSR expert wave slice (`slot_limit - slot_base <= max_hot_wave_slots`).
+pub const ExpertWave = struct {
+    u_base: u32,
+    n_u: u32,
+    slot_base: u32,
+    slot_limit: u32,
+};
+
+/// Slices CSR expert ranges `offsets[u_cur .. u_end_all]` into waves strictly
+/// bounded to `<= max_wave_slots` slots so `d_hot_h1*` never overflows even when
+/// a single expert receives `> 2048` tokens in a `2049..8192`-token super-chunk (`#168`).
+pub fn nextPrefillWave(
+    offsets: []const u32,
+    u_end_all: u32,
+    u_cur: *u32,
+    slot_cur: *u32,
+    max_wave_slots: u32,
+) ?ExpertWave {
+    while (u_cur.* < u_end_all) {
+        const exp_end = offsets[u_cur.* + 1];
+        if (slot_cur.* >= exp_end) {
+            u_cur.* += 1;
+            if (u_cur.* < u_end_all) slot_cur.* = offsets[u_cur.*];
+            continue;
+        }
+        const slot_base = slot_cur.*;
+        const u_base = u_cur.*;
+        if (exp_end - slot_base > max_wave_slots) {
+            const limit = slot_base + max_wave_slots;
+            slot_cur.* = limit;
+            return .{ .u_base = u_base, .n_u = 1, .slot_base = slot_base, .slot_limit = limit };
+        }
+        var u_end = u_base + 1;
+        while (u_end < u_end_all and (offsets[u_end + 1] - slot_base) <= max_wave_slots) {
+            u_end += 1;
+        }
+        const limit = offsets[u_end];
+        u_cur.* = u_end;
+        slot_cur.* = limit;
+        return .{ .u_base = u_base, .n_u = u_end - u_base, .slot_base = slot_base, .slot_limit = limit };
+    }
+    return null;
+}
+
+/// Launches `w1 -> quant -> w2` across CSR experts `[u_beg .. u_end_all)` using
+/// `slab_pool` with every wave strictly bounded to `<= max_hot_wave_slots` (`#168`).
+fn launchScalarMoePrefillWaves(
+    eng: *NemoChonkEngine,
+    ws: *PrefillWorkspace,
+    slab_pool: DevicePtr,
+    h_offsets: []const u32,
+    u_beg: u32,
+    u_end_all: u32,
+) cuda.Error!void {
+    const k_w1_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_prefill else eng.k.mxfp4_hot_w1_prefill;
+    const k_w2_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w2_prefill else eng.k.mxfp4_hot_w2_prefill;
+    var u_cur: u32 = u_beg;
+    var slot_cur: u32 = h_offsets[u_beg];
+    while (nextPrefillWave(h_offsets, u_end_all, &u_cur, &slot_cur, max_hot_wave_slots)) |w| {
+        const n_wave_slots = w.slot_limit - w.slot_base;
+        try cuda.launch(k_w1_p, .{
+            .grid = .{ .x = 1024, .y = w.n_u },
+            .block = .{ .x = 128 },
+            .stream = eng.stream,
+        }, .{ slab_pool, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_routed_in_q8, ws.d_routed_in_sc, ws.d_hot_h1, w.u_base, w.slot_base, w.slot_limit });
+
+        try eng.launchMoeInputQuant(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_wave_slots * 4096);
+
+        try cuda.launch(k_w2_p, .{
+            .grid = .{ .x = 192, .y = w.n_u },
+            .block = .{ .x = 128 },
+            .stream = eng.stream,
+        }, .{ slab_pool, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_hot_h1_q8, ws.d_hot_h1_sc, ws.d_hot_out, w.u_base, w.slot_base, w.slot_limit });
+    }
+}
+
 /// Streams `n_stream` heavy cold experts via 4-slab ring PCIe DMA on `ws.copy_stream`
 /// overlapped with `mxfp4HotW1/W2Prefill` on `eng.stream` AND CPU `CpuMxfp4Pool`!
 /// Assumes the first `min(4, n_stream)` experts were already pre-staged before Mixer!
@@ -889,27 +965,11 @@ fn launchStreamedColdExperts(
 
         const d_slab = ws.d_stream_slabs[slot];
         const u: u32 = n_uniq_hot + @as(u32, @intCast(s));
-        const slot_base = h_offsets[u];
-        const n_slots = h_offsets[u + 1] - slot_base;
 
         if (!eng.ckpt.is_g8i8 and n_tok > 4) {
             try launchImmaTileWaves(eng, ws, d_slab, h_tiles, ws.tile_starts[u], ws.tile_starts[u + 1]);
         } else {
-            const k_w1_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_prefill else eng.k.mxfp4_hot_w1_prefill;
-            const k_w2_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w2_prefill else eng.k.mxfp4_hot_w2_prefill;
-            try cuda.launch(k_w1_p, .{
-                .grid = .{ .x = 1024, .y = 1 },
-                .block = .{ .x = 128 },
-                .stream = eng.stream,
-            }, .{ d_slab, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_routed_in_q8, ws.d_routed_in_sc, ws.d_hot_h1, u, slot_base });
-
-            try eng.launchMoeInputQuant(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_slots * 4096);
-
-            try cuda.launch(k_w2_p, .{
-                .grid = .{ .x = 192, .y = 1 },
-                .block = .{ .x = 128 },
-                .stream = eng.stream,
-            }, .{ d_slab, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_hot_h1_q8, ws.d_hot_h1_sc, ws.d_hot_out, u, slot_base });
+            try launchScalarMoePrefillWaves(eng, ws, d_slab, h_offsets, u, u + 1);
         }
 
         try ws.ev_comp_done[slot].record(eng.stream);
@@ -923,7 +983,7 @@ fn launchStreamedColdExperts(
 
 /// Launches wave-tiled GPU Hot-Expert MXFP4 `w1 -> quant -> w2` bounded to
 /// `max_hot_wave_slots` slots per wave (`IMMA.16832` Tensor Cores for `n_tok > 4`,
-/// bit-exact `dp4a` GEMV for `n_tok <= 4`).
+/// bit-exact `dp4a` GEMV for `n_tok <= 4` and `g8i8`).
 fn launchHotMoePrefillWaves(
     eng: *NemoChonkEngine,
     ws: *PrefillWorkspace,
@@ -941,34 +1001,7 @@ fn launchHotMoePrefillWaves(
         return;
     }
 
-    const k_w1_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w1_prefill else eng.k.mxfp4_hot_w1_prefill;
-    const k_w2_p = if (eng.ckpt.is_g8i8) eng.k.g8i8_hot_w2_prefill else eng.k.mxfp4_hot_w2_prefill;
-    var u_start: u32 = 0;
-    while (u_start < n_uniq_hot) {
-        const slot_base = h_offsets[u_start];
-        var u_end = u_start + 1;
-        while (u_end < n_uniq_hot and (h_offsets[u_end + 1] - slot_base) <= max_hot_wave_slots) {
-            u_end += 1;
-        }
-        const n_wave_u = u_end - u_start;
-        const n_wave_slots = h_offsets[u_end] - slot_base;
-
-        try cuda.launch(k_w1_p, .{
-            .grid = .{ .x = 1024, .y = n_wave_u },
-            .block = .{ .x = 128 },
-            .stream = eng.stream,
-        }, .{ eng.slab_pool, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_routed_in_q8, ws.d_routed_in_sc, ws.d_hot_h1, u_start, slot_base });
-
-        try eng.launchMoeInputQuant(ws.d_hot_h1, ws.d_hot_h1_q8, ws.d_hot_h1_sc, n_wave_slots * 4096);
-
-        try cuda.launch(k_w2_p, .{
-            .grid = .{ .x = 192, .y = n_wave_u },
-            .block = .{ .x = 128 },
-            .stream = eng.stream,
-        }, .{ eng.slab_pool, ws.d_hot_slabs, ws.d_hot_offsets, ws.d_hot_toks, ws.d_hot_h1_q8, ws.d_hot_h1_sc, ws.d_hot_out, u_start, slot_base });
-
-        u_start = u_end;
-    }
+    try launchScalarMoePrefillWaves(eng, ws, eng.slab_pool, h_offsets, 0, n_uniq_hot);
 }
 
 fn fillEmbedChunk(
@@ -1408,4 +1441,47 @@ pub fn prefillForMtpBatched(
         .populate_mtp = true,
         .compute_last_logits = true,
     });
+}
+
+test "nextPrefillWave splits >2048-slot experts cleanly without overflowing wave buffer (#168)" {
+    // Reproduces the #168 failure mode (max_chunk=2999 > max_hot_wave_slots=2048) plus multi-expert packing.
+    const offsets = [_]u32{ 0, 2999, 3500, 7000, 7100 };
+    var u_cur: u32 = 0;
+    var slot_cur: u32 = 0;
+    var covered: u32 = 0;
+    var waves: usize = 0;
+    while (nextPrefillWave(&offsets, 4, &u_cur, &slot_cur, max_hot_wave_slots)) |w| {
+        const span = w.slot_limit - w.slot_base;
+        try std.testing.expect(span > 0 and span <= max_hot_wave_slots);
+        try std.testing.expectEqual(covered, w.slot_base);
+        // Every expert in the wave must intersect [w.slot_base, w.slot_limit) cleanly.
+        var ui: u32 = 0;
+        while (ui < w.n_u) : (ui += 1) {
+            const u = w.u_base + ui;
+            const s = @max(offsets[u], w.slot_base);
+            const e = @min(offsets[u + 1], w.slot_limit);
+            try std.testing.expect(s < e);
+            try std.testing.expect(e - w.slot_base <= max_hot_wave_slots);
+        }
+        covered = w.slot_limit;
+        waves += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 7100), covered);
+    try std.testing.expectEqual(@as(usize, 4), waves);
+
+    // Single streamed cold expert at 8192 slots -> 4 exact 2048-slot waves.
+    const single = [_]u32{ 100, 8292 };
+    u_cur = 0;
+    slot_cur = 100;
+    waves = 0;
+    covered = 100;
+    while (nextPrefillWave(&single, 1, &u_cur, &slot_cur, max_hot_wave_slots)) |w| {
+        try std.testing.expectEqual(@as(u32, 1), w.n_u);
+        try std.testing.expectEqual(@as(u32, max_hot_wave_slots), w.slot_limit - w.slot_base);
+        try std.testing.expectEqual(covered, w.slot_base);
+        covered = w.slot_limit;
+        waves += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 8292), covered);
+    try std.testing.expectEqual(@as(usize, 4), waves);
 }

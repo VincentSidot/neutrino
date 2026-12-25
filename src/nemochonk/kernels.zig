@@ -3003,6 +3003,7 @@ export fn mxfp4HotW1PrefillKernel(
     h1_out: [*]f32, // [max_wave_slots * 4096]
     u_base: u32,
     slot_base: u32,
+    slot_limit: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tid = @workItemId(0);
@@ -3012,8 +3013,8 @@ export fn mxfp4HotW1PrefillKernel(
     const u = u_base + @workGroupId(1);
 
     const slab_idx = uniq_slabs[u];
-    const start = uniq_offsets[u];
-    const end = uniq_offsets[u + 1];
+    const start = @max(uniq_offsets[u], slot_base);
+    const end = @min(uniq_offsets[u + 1], slot_limit);
     const base = slab_pool + @as(usize, slab_idx) * slab_total_bytes;
     const w_row = base + slab_w1_q_off + @as(usize, row) * 384;
     const s_row = base + slab_w1_s_off + @as(usize, row) * 24;
@@ -3061,6 +3062,7 @@ export fn mxfp4HotW2PrefillKernel(
     hot_out: [*]f32, // [R * 10 * 768]
     u_base: u32,
     slot_base: u32,
+    slot_limit: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tid = @workItemId(0);
@@ -3070,8 +3072,8 @@ export fn mxfp4HotW2PrefillKernel(
     const u = u_base + @workGroupId(1);
 
     const slab_idx = uniq_slabs[u];
-    const start = uniq_offsets[u];
-    const end = uniq_offsets[u + 1];
+    const start = @max(uniq_offsets[u], slot_base);
+    const end = @min(uniq_offsets[u + 1], slot_limit);
     const base = slab_pool + @as(usize, slab_idx) * slab_total_bytes;
     const w_row = base + slab_w2_q_off + @as(usize, row) * 2048;
     const s_row = base + slab_w2_s_off + @as(usize, row) * 128;
@@ -5233,6 +5235,7 @@ export fn g8i8HotW1PrefillKernel(
     h1_out: [*]f32, // [max_wave_slots * 4096]
     u_base: u32,
     slot_base: u32,
+    slot_limit: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tid = @workItemId(0);
@@ -5245,8 +5248,8 @@ export fn g8i8HotW1PrefillKernel(
     const u = u_base + @workGroupId(1);
 
     const slab_idx = uniq_slabs[u];
-    const start = uniq_offsets[u];
-    const end = uniq_offsets[u + 1];
+    const start = @max(uniq_offsets[u], slot_base);
+    const end = @min(uniq_offsets[u + 1], slot_limit);
     const base = slab_pool + @as(usize, slab_idx) * g8_slab_bytes;
     const w_row = base + g8_w1_codes_off + @as(usize, row) * 192;
     const s_row: [*]align(2) const f16 = @ptrCast(@alignCast(base + g8_w1_scales_off + @as(usize, row) * 6));
@@ -5293,6 +5296,7 @@ export fn g8i8HotW2PrefillKernel(
     hot_out: [*]f32, // [R * 10 * 768]
     u_base: u32,
     slot_base: u32,
+    slot_limit: u32,
 ) callconv(.kernel) void {
     @setFloatMode(.optimized);
     const tid = @workItemId(0);
@@ -5305,8 +5309,8 @@ export fn g8i8HotW2PrefillKernel(
     const u = u_base + @workGroupId(1);
 
     const slab_idx = uniq_slabs[u];
-    const start = uniq_offsets[u];
-    const end = uniq_offsets[u + 1];
+    const start = @max(uniq_offsets[u], slot_base);
+    const end = @min(uniq_offsets[u + 1], slot_limit);
     const base = slab_pool + @as(usize, slab_idx) * g8_slab_bytes;
     const w_row = base + g8_w2_codes_off + @as(usize, row) * 1024;
     const s_row: [*]align(2) const f16 = @ptrCast(@alignCast(base + g8_w2_scales_off + @as(usize, row) * 32));

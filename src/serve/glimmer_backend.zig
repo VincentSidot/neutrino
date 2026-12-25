@@ -425,11 +425,14 @@ pub const GlimmerBackend = struct {
             eff_gen_req.image_token_id = patch_id;
         }
 
-        const res = self.adapter.generate(eff_prompt, eff_gen_req, driver.asTokenSink()) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.EmptyPrompt => error.EmptyPrompt,
-            error.ContextExceeded, error.ContextFull => error.ContextExceeded,
-            else => error.CallbackFailed,
+        const res = self.adapter.generate(eff_prompt, eff_gen_req, driver.asTokenSink()) catch |err| {
+            if (cuda.toPoisonError(err)) |pe| return pe;
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.EmptyPrompt => error.EmptyPrompt,
+                error.ContextExceeded, error.ContextFull => error.ContextExceeded,
+                else => error.CallbackFailed,
+            };
         };
         driver.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CallbackFailed;
 

@@ -266,6 +266,7 @@ pub const ModelOpError = error{
     ModelBusy,
     LoadFailed,
     NoModelLoaded,
+    CudaContextPoisoned,
     OutOfMemory,
 };
 

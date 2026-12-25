@@ -187,9 +187,26 @@ pub fn configure(b: *std.Build, ctx: Context) void {
                 .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
             },
         });
-        const nc_prefill_run = b.addRunArtifact(b.addTest(.{ .name = "nemochonk-prefill-gpu", .root_module = nc_prefill_mod }));
+        const nc_prefill_test = b.addTest(.{ .name = "nemochonk-prefill-gpu", .root_module = nc_prefill_mod });
+        const nc_prefill_run = b.addRunArtifact(nc_prefill_test);
         nc_prefill_run.has_side_effects = true;
         b.step("test-nemochonk-prefill", "Validate NemoChonk batched prefill parity, MTP continuation, and speed on RTX 3090 (#121)").dependOn(&nc_prefill_run.step);
+
+        const nc_g8i8_prefill_mod = b.createModule(.{
+            .root_source_file = b.path("tests/nemochonk_g8i8_prefill.zig"),
+            .target = ctx.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "cuda", .module = ctx.cuda_mod },
+                .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "nemochonk", .module = ctx.nemochonk_mod },
+            },
+        });
+        const nc_g8i8_prefill_test = b.addTest(.{ .name = "nemochonk-g8i8-prefill-gpu", .root_module = nc_g8i8_prefill_mod });
+        const nc_g8i8_prefill_run = b.addRunArtifact(nc_g8i8_prefill_test);
+        nc_g8i8_prefill_run.has_side_effects = true;
+        b.step("test-nemochonk-g8i8-prefill", "Validate NemoChonk g8i8 + LoRA >=3k-token super-chunk prefill wave slicing (#168)").dependOn(&nc_g8i8_prefill_run.step);
+        b.step("build-test-nemochonk-g8i8-prefill", "Compile NemoChonk g8i8 >=3k-token prefill GPU regression harness (#168)").dependOn(&b.addInstallArtifact(nc_g8i8_prefill_test, .{}).step);
 
         const nc_vision_mod = b.createModule(.{
             .root_source_file = b.path("tests/nemochonk_vision.zig"),

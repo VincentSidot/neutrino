@@ -861,7 +861,7 @@ pub const NemoChonkBackend = struct {
             self.base.engine_mu.unlock(self.base.io);
         }
 
-        self.base.context.setCurrent() catch return error.CallbackFailed;
+        self.base.context.setCurrent() catch |err| return if (cuda.toPoisonError(err)) |pe| pe else error.CallbackFailed;
         return nc_vision.scoreBatchLocked(
             self.base.gpa,
             self.base.io,
@@ -990,6 +990,7 @@ pub const NemoChonkBackend = struct {
 };
 
 fn mapAdapterError(err: nemochonk.serve_adapter.Error) common.Error {
+    if (cuda.toPoisonError(err)) |pe| return pe;
     return switch (err) {
         error.ContextFull, error.ContextExceeded => error.ContextExceeded,
         error.EmptyPrompt => error.EmptyPrompt,
@@ -999,6 +1000,7 @@ fn mapAdapterError(err: nemochonk.serve_adapter.Error) common.Error {
 }
 
 fn mapStreamError(err: anyerror) common.Error {
+    if (cuda.toPoisonError(err)) |pe| return pe;
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.CallbackFailed,
@@ -1006,6 +1008,7 @@ fn mapStreamError(err: anyerror) common.Error {
 }
 
 fn mapSessionError(err: nemochonk.serve_adapter.Error) scheduler.Error {
+    if (cuda.toPoisonError(err)) |pe| return pe;
     return switch (err) {
         error.SessionNotFound => error.SessionNotFound,
         error.EmptyMerge => error.EmptyMerge,

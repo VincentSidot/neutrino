@@ -55,6 +55,7 @@ fn respondModelAcquireError(
         error.NoModelLoaded => try transport.respondError(req, .service_unavailable, "no model loaded (use POST /v1/models/load)"),
         error.ModelBusy => try transport.respondError(req, .conflict, "model swap blocked by active requests"),
         error.LoadFailed => try transport.respondError(req, .internal_server_error, "failed to load requested model"),
+        error.CudaContextPoisoned => try transport.respondError(req, .internal_server_error, "cuda_context_poisoned: GPU context faulted; daemon restart required"),
     }
 }
 

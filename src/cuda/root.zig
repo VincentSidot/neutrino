@@ -26,6 +26,10 @@ pub const Error = driver.Error;
 pub const Result = driver.Result;
 /// Maps a `CUresult` to `Error!void`.
 pub const check = driver.check;
+/// Returns the underlying `cuda.Error` if `err` is a sticky CUDA context poison fault (`#168`).
+pub const toPoisonError = driver.toPoisonError;
+/// Returns `true` when `err` permanently poisons the active CUDA context (`#168`).
+pub const isContextPoisonError = driver.isContextPoisonError;
 
 /// `cuInit(0)`.
 pub const init = device.init;

@@ -59,6 +59,10 @@ pub const InitOptions = struct {
     persistent_cuda: bool = false,
     /// Enable real CUDA initialization (set `false` in host-only CPU unit tests).
     enable_cuda: bool = true,
+    /// Terminate the daemon process with exit code `1` upon detecting a sticky CUDA
+    /// context poison error (`IllegalAddress`, etc.) so `systemd` (`Restart=on-failure`)
+    /// immediately recovers a clean GPU context instead of staying wedged (`#168`).
+    exit_on_cuda_poison: bool = true,
 };
 
 /// Errors returned while constructing `ModelManagerBackend`.
@@ -127,6 +131,8 @@ pub const ModelManagerBackend = struct {
     http_config: hub_mod.Config,
     persistent_cuda: bool,
     enable_cuda: bool,
+    exit_on_cuda_poison: bool,
+    cuda_poisoned: std.atomic.Value(bool) = .init(false),
 
     ctx: ?cuda.Context = null,
     arbiter: vram_arbiter.VramArbiter,
@@ -208,6 +214,7 @@ pub const ModelManagerBackend = struct {
             .http_config = opts.http_config,
             .persistent_cuda = opts.persistent_cuda,
             .enable_cuda = opts.enable_cuda,
+            .exit_on_cuda_poison = opts.exit_on_cuda_poison,
             .ctx = ctx,
             .arbiter = arb,
             .metrics_store = metrics.MetricsStore.init(io),
@@ -249,6 +256,42 @@ pub const ModelManagerBackend = struct {
         return self.active_id;
     }
 
+    /// Returns true once a sticky CUDA context fault (`IllegalAddress`, etc.) was observed (`#168`).
+    pub fn isCudaPoisoned(self: *const ModelManagerBackend) bool {
+        return self.cuda_poisoned.load(.acquire);
+    }
+
+    /// Inspects `err` for a sticky CUDA context poison fault (`#168`).
+    /// When detected, latches `cuda_poisoned`, logs an actionable fatal diagnostic,
+    /// and exits non-zero when `exit_on_cuda_poison` is enabled so `systemd`
+    /// (`Restart=on-failure`) restarts with a clean GPU context and zero leaked VRAM.
+    pub fn observeCudaError(self: *ModelManagerBackend, where: []const u8, err: anyerror) bool {
+        if (!cuda.isContextPoisonError(err)) return false;
+        const first = !self.cuda_poisoned.swap(true, .acq_rel);
+        if (first) {
+            if (self.exit_on_cuda_poison) {
+                log.err(
+                    "FATAL cuda_context_poisoned during {s}: {t} — CUDA context is unrecoverable; daemon must restart to release VRAM",
+                    .{ where, err },
+                );
+            } else {
+                log.warn(
+                    "cuda_context_poisoned during {s}: {t} — CUDA context latched poisoned (exit suppressed)",
+                    .{ where, err },
+                );
+            }
+        }
+        if (self.exit_on_cuda_poison) {
+            // Bypass C/CUDA atexit hooks that can deadlock on a poisoned context.
+            if (comptime builtin.os.tag == .linux) {
+                std.os.linux.exit_group(1);
+            } else {
+                std.process.exit(1);
+            }
+        }
+        return true;
+    }
+
     /// Updates `http_config` after `AuxEngines` are initialized (so Qwen4 hub inherits aux handles).
     pub fn setHttpConfig(self: *ModelManagerBackend, cfg: hub_mod.Config) void {
         self.http_config = cfg;
@@ -285,6 +328,7 @@ pub const ModelManagerBackend = struct {
     }
 
     fn loadModelLockedLifecycle(self: *ModelManagerBackend, preset: *const daemon_config.ModelPreset) ModelOpError!void {
+        if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
         self.state_mu.lockUncancelable(self.io);
         if (self.active != .unloaded and self.active_id != null and std.mem.eql(u8, self.active_id.?, preset.id)) {
             self.last_activity_ms = self.nowMs();
@@ -298,6 +342,7 @@ pub const ModelManagerBackend = struct {
             try self.unloadModelLockedLifecycle(null, false);
         }
 
+        if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
         if (!self.enable_cuda) return error.LoadFailed;
 
         self.state_mu.lockUncancelable(self.io);
@@ -323,10 +368,12 @@ pub const ModelManagerBackend = struct {
         // Ensure daemon CUDA context exists (lazy when !persistent_cuda).
         const ctx = self.ensureCudaContext() catch |err| {
             log.err("daemon CUDA context init failed: {t}", .{err});
+            if (self.observeCudaError("ensureCudaContext", err)) return error.CudaContextPoisoned;
             return error.LoadFailed;
         };
         ctx.setCurrent() catch |err| {
             log.err("daemon CUDA setCurrent failed: {t}", .{err});
+            if (self.observeCudaError("loadModel.setCurrent", err)) return error.CudaContextPoisoned;
             return error.LoadFailed;
         };
 
@@ -335,16 +382,19 @@ pub const ModelManagerBackend = struct {
         const new_active: ActiveLlm = switch (preset.arch) {
             .nemochonk => |nc| self.initNemoChonk(preset, nc, ctx) catch |err| {
                 log.err("failed to load NemoChonk preset '{s}': {t}", .{ preset.id, err });
+                if (self.observeCudaError("initNemoChonk", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
                 return error.LoadFailed;
             },
             .qwen4 => |q4| self.initQwen4(preset, q4, ctx) catch |err| {
                 log.err("failed to load Qwen4 preset '{s}': {t}", .{ preset.id, err });
+                if (self.observeCudaError("initQwen4", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
                 return error.LoadFailed;
             },
             .glimmer => |gl| self.initGlimmer(preset, gl, ctx) catch |err| {
                 log.err("failed to load Muse-Glimmer preset '{s}': {t}", .{ preset.id, err });
+                if (self.observeCudaError("initGlimmer", err)) return error.CudaContextPoisoned;
                 self.maybeDestroyLazyContext();
                 return error.LoadFailed;
             },
@@ -429,6 +479,15 @@ pub const ModelManagerBackend = struct {
             vram.used_mib,
             vram.total_mib,
         });
+        if (self.ctx) |c| {
+            if (c.setCurrent()) |_| {
+                _ = cuda.memInfo() catch |err| {
+                    if (self.observeCudaError("unloadModel.memInfo", err)) return error.CudaContextPoisoned;
+                };
+            } else |err| {
+                if (self.observeCudaError("unloadModel.setCurrent", err)) return error.CudaContextPoisoned;
+            }
+        }
     }
 
     fn ensureCudaContext(self: *ModelManagerBackend) cuda.Error!cuda.Context {
@@ -678,13 +737,21 @@ pub const ModelManagerBackend = struct {
     }
 
     fn prefillDeltaImpl(ptr: *anyopaque, req: llm_backend.GenerateRequest, sink: ?llm_backend.StreamSink) common.Error!common.GenerateStats {
-        const b = cast(ptr).activeBackend() orelse return error.CallbackFailed;
-        return b.prefillDelta(req, sink);
+        const self = cast(ptr);
+        const b = self.activeBackend() orelse return error.CallbackFailed;
+        return b.prefillDelta(req, sink) catch |err| {
+            _ = self.observeCudaError("prefillDelta", err);
+            return err;
+        };
     }
 
     fn prefillMultimodalImpl(ptr: *anyopaque, req: llm_backend.GenerateRequest, sink: ?llm_backend.StreamSink) common.Error!common.GenerateStats {
-        const b = cast(ptr).activeBackend() orelse return error.CallbackFailed;
-        return b.prefillMultimodal(req, sink);
+        const self = cast(ptr);
+        const b = self.activeBackend() orelse return error.CallbackFailed;
+        return b.prefillMultimodal(req, sink) catch |err| {
+            _ = self.observeCudaError("prefillMultimodal", err);
+            return err;
+        };
     }
 
     fn arbiterImpl(ptr: *anyopaque) ?*vram_arbiter.VramArbiter {
@@ -807,8 +874,12 @@ pub const ModelManagerBackend = struct {
         clauses: []const []const u8,
         out_scores: []llm_backend.VisionClauseScore,
     ) common.Error!void {
-        const b = cast(ptr).activeBackend() orelse return error.CallbackFailed;
-        return b.scoreVision(ra, image, clauses, out_scores);
+        const self = cast(ptr);
+        const b = self.activeBackend() orelse return error.CallbackFailed;
+        return b.scoreVision(ra, image, clauses, out_scores) catch |err| {
+            _ = self.observeCudaError("scoreVision", err);
+            return err;
+        };
     }
 
     fn scoreVisionBatchImpl(
@@ -818,8 +889,12 @@ pub const ModelManagerBackend = struct {
         clauses: []const []const u8,
         out_scores: []llm_backend.VisionClauseScore,
     ) common.Error!void {
-        const b = cast(ptr).activeBackend() orelse return error.CallbackFailed;
-        return b.scoreVisionBatch(ra, images, clauses, out_scores);
+        const self = cast(ptr);
+        const b = self.activeBackend() orelse return error.CallbackFailed;
+        return b.scoreVisionBatch(ra, images, clauses, out_scores) catch |err| {
+            _ = self.observeCudaError("scoreVisionBatch", err);
+            return err;
+        };
     }
 
     fn listModelsJsonImpl(ptr: *anyopaque, gpa: Allocator) Allocator.Error![]u8 {
@@ -886,6 +961,7 @@ pub const ModelManagerBackend = struct {
 
     fn ensureModelLoadedImpl(ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!void {
         const self = cast(ptr);
+        if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
         const req_id: ?[]const u8 = if (requested_model) |rm|
             if (rm.len > 0) rm else null
         else
@@ -1083,4 +1159,28 @@ test "ModelManagerBackend enforces autoload_on_request, unknown model, and idle_
     try std.testing.expect(!ModelManagerBackend.shouldIdleUnload(true, 0, 1_000, 900_999, 900));
     try std.testing.expect(ModelManagerBackend.shouldIdleUnload(true, 0, 1_000, 901_000, 900));
     try std.testing.expect(!ModelManagerBackend.shouldIdleUnload(true, 0, 1_000, 2_000_000, 0));
+}
+
+test "ModelManagerBackend latches sticky CUDA poison and blocks wedged loads (#168)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ld = try makeTestDaemon(gpa, true, "nemochonk-nano-95b-a7b");
+    defer ld.deinit();
+
+    const mgr = try ModelManagerBackend.init(gpa, io, &ld, .{}, .{
+        .enable_cuda = false,
+        .exit_on_cuda_poison = false,
+    });
+    defer mgr.deinit();
+
+    try std.testing.expect(!mgr.isCudaPoisoned());
+    // Transient non-poison errors do not trip the sticky latch.
+    try std.testing.expect(!mgr.observeCudaError("test", error.OutOfMemory));
+    try std.testing.expect(!mgr.isCudaPoisoned());
+
+    // Sticky IllegalAddress latches poisoned state and surfaces CudaContextPoisoned.
+    try std.testing.expect(mgr.observeCudaError("test", error.IllegalAddress));
+    try std.testing.expect(mgr.isCudaPoisoned());
+    try std.testing.expectError(error.CudaContextPoisoned, mgr.loadModel("nemochonk-nano-95b-a7b"));
+    try std.testing.expectError(error.CudaContextPoisoned, mgr.asLlmBackend().ensureModelLoaded("nemochonk-nano-95b-a7b"));
 }

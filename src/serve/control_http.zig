@@ -218,6 +218,7 @@ fn respondControlModelOpError(
         error.ModelBusy => try transport.respondControlError(req, .conflict, "model busy or unload unsupported in single-model mode"),
         error.NoModelLoaded => try transport.respondControlError(req, .service_unavailable, "no model currently loaded"),
         error.LoadFailed => try transport.respondControlError(req, .internal_server_error, "failed to load model"),
+        error.CudaContextPoisoned => try transport.respondControlError(req, .internal_server_error, "cuda_context_poisoned: GPU context faulted; daemon restart required"),
     }
 }
 

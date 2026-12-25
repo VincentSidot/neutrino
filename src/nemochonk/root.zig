@@ -48,6 +48,8 @@ pub const AdaptiveMtpConfig = engine.AdaptiveMtpConfig;
 pub const StepStats = engine.StepStats;
 /// Optional intermediate tensor & router capture hooks for parity verification.
 pub const Capture = engine.Capture;
+/// Compiled NVPTX kernel image embedded for NemoChonk GPU execution and sanitizer tests (`#168`).
+pub const kernel_image: [:0]const u8 = @embedFile("nemochonk_kernel_image");
 
 test {
     _ = loader;

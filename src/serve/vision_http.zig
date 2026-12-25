@@ -443,6 +443,10 @@ pub fn handleScoreBackend(
             try transport.respondError(req, .service_unavailable, "no model loaded (use POST /v1/models/load)");
             return;
         },
+        error.CudaContextPoisoned => {
+            try transport.respondError(req, .internal_server_error, "cuda_context_poisoned: GPU context faulted; daemon restart required");
+            return;
+        },
         else => {
             try transport.respondError(req, .internal_server_error, "failed to acquire model for vision scoring");
             return;

@@ -25,6 +25,11 @@ const te_mod = @import("qwen3vl.zig");
 const taylorseer_mod = @import("taylorseer.zig");
 const dicache_mod = @import("dicache.zig");
 const events = @import("events.zig");
+const region_mod = @import("region.zig");
+const schedule_mod = @import("schedule.zig");
+
+/// Re-exported edit region descriptor (`[y0, x0, y1, x1]` on `0..1000`, `#172`).
+pub const Region = region_mod.Region;
 
 /// Re-exported coarse execution stage (`waiting`, `encode`, `denoise`, `decode`, `#170`).
 pub const Stage = events.Stage;
@@ -112,9 +117,12 @@ pub const GenerateRequest = struct {
     prompt: []const u8,
     width: u32 = 1024,
     height: u32 = 1024,
-    /// Optional denoising steps (`null` uses model default: `6` for Qwen-Image-2.1 Turbo, `12` for Ideogram 4.6).
+    /// Optional denoising steps (`null` uses model default: `8` Turbo / `40` Base / `12` Ideogram 4.6).
     steps: ?u32 = null,
-    shift: f32 = 0.69,
+    /// Optional legacy shift override (`null` selects the checkpoint's official schedule, `#177`).
+    shift: ?f32 = null,
+    /// Optional explicit sigma schedule (`2..100` strictly decreasing values <= 1.0, `#177`).
+    sigmas: ?[]const f32 = null,
     seed: ?u64 = null,
     /// Optional multi-seed macro-batch (`1..8` seeds, `#112`). When non-empty, `generateBatch`
     /// runs all seeds in a single `VramArbiter` DiT + VAE residency window.
@@ -128,10 +136,12 @@ pub const GenerateRequest = struct {
     /// Optional target reference-image resolution (`0` = smart auto-cap preserving aspect ratio,
     /// `128..2048` = explicit target area rounded to multiple of 32).
     ref_resolution: u32 = 0,
-    /// Optional ephemeral BF16 DiT LoRA safetensors path (`Qwen-Image-2.1` only, `0 MiB` at rest).
+    /// Optional single ephemeral BF16 DiT LoRA path (`Qwen-Image-2.1`, legacy shorthand for `loras`).
     lora_path: ?[]const u8 = null,
     /// Strength multiplier applied to `lora_path` (`[-4.0, 4.0]`, `0.0` = identity bypass).
     lora_strength: f32 = 1.0,
+    /// Optional multi-LoRA list (`0..4` adapters, `#176`); overrides `lora_path` when non-empty.
+    loras: []const lora_mod.Spec = &.{},
     /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
     taylorseer: taylorseer_mod.Config = .disabled,
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
@@ -140,6 +150,8 @@ pub const GenerateRequest = struct {
     observer: ?StepObserver = null,
     /// Optional cooperative cancel flag checked between stages and Euler steps (`#170`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional edit region `[y0, x0, y1, x1]` on `0..1000` (`#172`; requires `ref_images.len > 0` and matching output size).
+    region: ?Region = null,
 };
 
 /// Result returned by `ImageGenBackend.generate`.
@@ -186,6 +198,8 @@ pub const GenerateBatchResult = struct {
 pub const Error = error{
     InvalidDimensions,
     InvalidPrompt,
+    InvalidRegion,
+    RegionSizeMismatch,
     VramLimitExceeded,
     Cancelled,
     OutOfMemory,
@@ -205,14 +219,15 @@ pub const PromptFormat = enum {
     }
 };
 
-/// Capability metadata advertised per image backend in `GET /v1/capabilities` (`#111`).
+/// Capability metadata advertised per image backend in `GET /v1/capabilities` (`#111`, `#177`).
 pub const BackendMeta = struct {
     family: []const u8 = "Qwen-Image-2.1",
     prompt_format: PromptFormat = .natural_text,
     supports_rgba: bool = false,
     supports_denoise: bool = false,
     supports_lora: bool = false,
-    default_steps: u32 = 6,
+    default_steps: u32 = schedule_mod.qwen21_turbo_default_steps,
+    sizes: schedule_mod.ModelSizeSpec = schedule_mod.qwen21_sizes,
 };
 
 /// Model-agnostic ephemeral image generation handle (used by `src/serve/image_http.zig`).
@@ -316,16 +331,26 @@ const SharedHostResources = struct {
     }
 };
 
-fn validateBatchRequest(req: GenerateRequest, default_steps: u32) Error!u32 {
+fn validateBatchRequest(req: GenerateRequest, default_steps: u32, sizes: schedule_mod.ModelSizeSpec) Error!u32 {
     if (req.prompt.len == 0) return error.InvalidPrompt;
-    if (req.width < 64 or req.height < 64 or req.width > 2048 or req.height > 2048) return error.InvalidDimensions;
-    if (req.width % 16 != 0 or req.height % 16 != 0) return error.InvalidDimensions;
+    schedule_mod.validateSize(sizes, req.width, req.height) catch return error.InvalidDimensions;
+    if (req.sigmas) |cs| {
+        schedule_mod.validateCustomSigmas(cs) catch return error.InvalidDimensions;
+    }
     const steps = req.steps orelse default_steps;
     if (steps == 0 or steps > 100) return error.InvalidDimensions;
     if (!std.math.isFinite(req.denoise) or req.denoise < 0.05 or req.denoise > 1.0) return error.InvalidDimensions;
     if (req.ref_resolution != 0 and (req.ref_resolution < 128 or req.ref_resolution > 2048)) return error.InvalidDimensions;
     if (!std.math.isFinite(req.lora_strength) or req.lora_strength < -4.0 or req.lora_strength > 4.0) return error.InvalidDimensions;
+    if (req.loras.len > lora_mod.max_loras) return error.InvalidDimensions;
+    for (req.loras) |ls| {
+        if (!std.math.isFinite(ls.strength) or ls.strength < -4.0 or ls.strength > 4.0) return error.InvalidDimensions;
+    }
     if (req.seeds.len > max_batch_seeds) return error.InvalidDimensions;
+    if (req.region) |reg| {
+        try reg.validate();
+        if (req.ref_images.len == 0) return error.InvalidRegion;
+    }
     return steps;
 }
 
@@ -406,6 +431,7 @@ pub const QwenImage21Pipeline = struct {
     dit: dit_mod.QwenImage21Dit,
     vae: vae_mod.QwenImage21Vae,
     model_name: []const u8,
+    is_turbo: bool = true,
     cuda_ctx: ?cuda.Context = null,
     vram_hooks: ?VramHooks = null,
     te_cache: PromptCondCache = .{},
@@ -431,6 +457,7 @@ pub const QwenImage21Pipeline = struct {
             .dit = dit,
             .vae = vae,
             .model_name = cfg.model_name,
+            .is_turbo = schedule_mod.isTurboName(cfg.model_name) or schedule_mod.isTurboName(cfg.dit_path),
             .cuda_ctx = shared.cuda_ctx,
             .vram_hooks = cfg.vram_hooks,
         };
@@ -458,7 +485,8 @@ pub const QwenImage21Pipeline = struct {
                 .supports_rgba = true,
                 .supports_denoise = true,
                 .supports_lora = true,
-                .default_steps = 6,
+                .default_steps = if (self.is_turbo) schedule_mod.qwen21_turbo_default_steps else schedule_mod.qwen21_base_default_steps,
+                .sizes = schedule_mod.qwen21_sizes,
             },
             .generateFn = generateErased,
             .generateBatchFn = generateBatchErased,
@@ -483,7 +511,8 @@ pub const QwenImage21Pipeline = struct {
     /// Execute a serialized multi-seed macro-batch (`1..8` seeds) in ONE Ref-VAE window, ONE TE pass,
     /// ONE DiT `VramArbiter` residency window, and ONE VAE-decode residency window (`#112`, `0 MiB` VRAM on return).
     pub fn generateBatch(self: *QwenImage21Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
-        const steps = try validateBatchRequest(req, 6);
+        const def_steps: u32 = if (self.is_turbo) schedule_mod.qwen21_turbo_default_steps else schedule_mod.qwen21_base_default_steps;
+        const steps = try validateBatchRequest(req, def_steps, schedule_mod.qwen21_sizes);
         try events.checkCancel(req.cancel_flag);
 
         self.mu.lockUncancelable(io);
@@ -509,6 +538,8 @@ pub const QwenImage21Pipeline = struct {
         var owned_base_latent: ?[]f32 = null;
         defer if (owned_base_latent) |b| gpa.free(b);
         var base_latent: ?[]const f32 = null;
+        var region_src_rgb: ?[]u8 = null;
+        defer if (region_src_rgb) |b| gpa.free(b);
 
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
@@ -520,7 +551,14 @@ pub const QwenImage21Pipeline = struct {
                 try events.checkCancel(req.cancel_flag);
                 var rgb = try vision.image.decode(gpa, img_bytes);
                 defer rgb.deinit(gpa);
-                const rdims = computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
+                if (ri == 0 and req.region != null) {
+                    if (rgb.width != req.width or rgb.height != req.height) return error.RegionSizeMismatch;
+                    region_src_rgb = try gpa.dupe(u8, rgb.pixels);
+                }
+                const rdims = if (ri == 0 and req.region != null)
+                    RefDims{ .w = req.width, .h = req.height, .needs_resize = false }
+                else
+                    computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
                 if (rdims.needs_resize) {
                     log.debug("auto-resized ref[{d}] {d}x{d} -> {d}x{d} (n_refs={d}, ref_res={d})", .{
                         ri,
@@ -546,9 +584,8 @@ pub const QwenImage21Pipeline = struct {
                 try ref_bufs.append(gpa, z);
                 try ref_latents.append(gpa, .{ .data = z, .h_lat = rh / 16, .w_lat = rw / 16 });
 
-                // For low-denoise img2img (`denoise < 1.0`), `ref_images[0]` is the base image.
-                // Reuse `ref_latents[0]` when dims match, otherwise resize+encode at target `width x height`.
-                if (ri == 0 and req.denoise < 1.0) {
+                // For low-denoise img2img (`denoise < 1.0`) or region-limited edits (`#172`), `ref_images[0]` is the base image.
+                if (ri == 0 and (req.denoise < 1.0 or req.region != null)) {
                     if (rh / 16 == h_lat and rw / 16 == w_lat) {
                         base_latent = z;
                     } else {
@@ -624,14 +661,9 @@ pub const QwenImage21Pipeline = struct {
             noises_init = k + 1;
         }
 
-        const lora_spec: ?lora_mod.Spec = if (req.lora_path) |lp|
-            (if (req.lora_strength != 0.0) .{ .path = lp, .strength = req.lora_strength } else null)
-        else
-            null;
-        const lora_est: lora_mod.VramEstimate = if (lora_spec) |ls|
-            try lora_mod.estimateVram(gpa, io, ls.path)
-        else
-            .{};
+        var single_lora = [1]lora_mod.Spec{.{ .path = req.lora_path orelse "", .strength = req.lora_strength }};
+        const lora_specs: []const lora_mod.Spec = if (req.loras.len > 0) req.loras else if (req.lora_path != null) &single_lora else &.{};
+        const lora_est = try lora_mod.estimateVramMany(gpa, io, lora_specs);
 
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats_norm = blk: {
@@ -647,7 +679,7 @@ pub const QwenImage21Pipeline = struct {
             try acquireVramObserved(self.vram_hooks, est_dit_vram, req);
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.denoise);
-            var sess = try self.dit.loadSessionWithLora(gpa, io, &self.fns, lora_spec);
+            var sess = try self.dit.loadSessionWithLoras(gpa, io, &self.fns, lora_specs);
             defer sess.deinit();
             try events.checkCancel(req.cancel_flag);
             break :blk try sess.sampleBatch(
@@ -662,13 +694,16 @@ pub const QwenImage21Pipeline = struct {
                 tok_res.image_slots,
                 .{
                     .steps = steps,
-                    .shift = req.shift,
+                    .shift = req.shift orelse 0.69,
                     .use_prefix_cache = true,
                     .denoise = req.denoise,
                     .taylorseer = req.taylorseer,
                     .dicache = req.dicache,
                     .observer = req.observer,
                     .cancel_flag = req.cancel_flag,
+                    .region = if (req.region) |reg| reg.toLatentBox(req.width, req.height) else null,
+                    .schedule_mode = if (req.shift != null) .legacy_shift else if (self.is_turbo) .turbo else .base,
+                    .custom_sigmas = req.sigmas,
                 },
                 null,
             );
@@ -696,7 +731,8 @@ pub const QwenImage21Pipeline = struct {
         try events.checkCancel(req.cancel_flag);
         const t_dec0 = std.Io.Timestamp.now(io, .awake);
         const rgbas = blk: {
-            try acquireVramObserved(self.vram_hooks, 5 * 1024 * 1024 * 1024, req);
+            const est_vae_vram = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + 256 * 1024 * 1024;
+            try acquireVramObserved(self.vram_hooks, est_vae_vram, req);
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.decode);
             break :blk try self.vae.decodeBatch(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null);
@@ -716,7 +752,12 @@ pub const QwenImage21Pipeline = struct {
         }
         for (rgbas, seeds, 0..) |rgba, s, k| {
             try events.checkCancel(req.cancel_flag);
-            const png_bytes = try png.encodeFromRgbaF32(gpa, rgba, req.width, req.height, if (req.rgba) .rgba else .rgb);
+            const fmt: png.Format = if (req.rgba) .rgba else .rgb;
+            const png_bytes = if (req.region) |reg| blk_reg: {
+                const comp = try region_mod.compositeRgbaF32ToU8(gpa, rgba, region_src_rgb.?, req.width, req.height, reg, fmt);
+                defer gpa.free(comp);
+                break :blk_reg try png.encodeFromU8(gpa, comp, req.width, req.height, fmt);
+            } else try png.encodeFromRgbaF32(gpa, rgba, req.width, req.height, fmt);
             items[k] = .{ .png_bytes = png_bytes, .seed = s };
             encoded = k + 1;
         }
@@ -743,6 +784,7 @@ pub const Ideogram46Pipeline = struct {
     dit: ideogram_mod.Ideogram46Dit,
     vae: flux2_vae_mod.Flux2Vae,
     model_name: []const u8,
+    is_turbo: bool = true,
     cuda_ctx: ?cuda.Context = null,
     vram_hooks: ?VramHooks = null,
     te_cache: PromptCondCache = .{},
@@ -768,6 +810,7 @@ pub const Ideogram46Pipeline = struct {
             .dit = dit,
             .vae = vae,
             .model_name = cfg.model_name,
+            .is_turbo = schedule_mod.isTurboName(cfg.model_name) or schedule_mod.isTurboName(cfg.dit_path),
             .cuda_ctx = shared.cuda_ctx,
             .vram_hooks = cfg.vram_hooks,
         };
@@ -795,6 +838,7 @@ pub const Ideogram46Pipeline = struct {
                 .supports_rgba = false,
                 .supports_denoise = true,
                 .default_steps = 12,
+                .sizes = schedule_mod.ideogram46_sizes,
             },
             .generateFn = generateErased,
             .generateBatchFn = generateBatchErased,
@@ -819,7 +863,7 @@ pub const Ideogram46Pipeline = struct {
     /// Execute a serialized multi-seed `Ideogram 4.6` macro-batch (`1..8` seeds) in ONE Ref-VAE window,
     /// ONE TE pass, ONE DiT `VramArbiter` residency window, and ONE Flux.2 VAE-decode residency window (`#112`).
     pub fn generateBatch(self: *Ideogram46Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
-        const steps = try validateBatchRequest(req, 12);
+        const steps = try validateBatchRequest(req, 12, schedule_mod.ideogram46_sizes);
         try events.checkCancel(req.cancel_flag);
 
         self.mu.lockUncancelable(io);
@@ -844,6 +888,8 @@ pub const Ideogram46Pipeline = struct {
         var owned_base_latent: ?[]f32 = null;
         defer if (owned_base_latent) |b| gpa.free(b);
         var base_latent: ?[]const f32 = null;
+        var region_src_rgb: ?[]u8 = null;
+        defer if (region_src_rgb) |b| gpa.free(b);
 
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
@@ -855,7 +901,14 @@ pub const Ideogram46Pipeline = struct {
                 try events.checkCancel(req.cancel_flag);
                 var rgb = try vision.image.decode(gpa, img_bytes);
                 defer rgb.deinit(gpa);
-                const rdims = computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
+                if (ri == 0 and req.region != null) {
+                    if (rgb.width != req.width or rgb.height != req.height) return error.RegionSizeMismatch;
+                    region_src_rgb = try gpa.dupe(u8, rgb.pixels);
+                }
+                const rdims = if (ri == 0 and req.region != null)
+                    RefDims{ .w = req.width, .h = req.height, .needs_resize = false }
+                else
+                    computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
                 const rh: u32 = rdims.h;
                 const rw: u32 = rdims.w;
                 const rgb_01 = if (rdims.needs_resize)
@@ -870,8 +923,8 @@ pub const Ideogram46Pipeline = struct {
                 try ref_bufs.append(gpa, z);
                 try ref_latents.append(gpa, .{ .data = z, .h_lat = rh / 16, .w_lat = rw / 16 });
 
-                // For low-denoise img2img (`denoise < 1.0`), `ref_images[0]` is the base image.
-                if (ri == 0 and req.denoise < 1.0) {
+                // For low-denoise img2img (`denoise < 1.0`) or region-limited edits (`#172`), `ref_images[0]` is the base image.
+                if (ri == 0 and (req.denoise < 1.0 or req.region != null)) {
                     if (rh / 16 == h_lat and rw / 16 == w_lat) {
                         base_latent = z;
                     } else {
@@ -975,6 +1028,7 @@ pub const Ideogram46Pipeline = struct {
                     .dicache = req.dicache,
                     .observer = req.observer,
                     .cancel_flag = req.cancel_flag,
+                    .region = if (req.region) |reg| reg.toLatentBox(req.width, req.height) else null,
                 },
                 null,
             );
@@ -1016,7 +1070,11 @@ pub const Ideogram46Pipeline = struct {
         }
         for (rgbs, seeds, 0..) |rgb_out, s, k| {
             try events.checkCancel(req.cancel_flag);
-            const png_bytes = try png.encodeFromRgb01F32(gpa, rgb_out, req.width, req.height);
+            const png_bytes = if (req.region) |reg| blk_reg: {
+                const comp = try region_mod.compositeRgb01F32ToU8(gpa, rgb_out, region_src_rgb.?, req.width, req.height, reg);
+                defer gpa.free(comp);
+                break :blk_reg try png.encodeFromU8(gpa, comp, req.width, req.height, .rgb);
+            } else try png.encodeFromRgb01F32(gpa, rgb_out, req.width, req.height);
             items[k] = .{ .png_bytes = png_bytes, .seed = s };
             encoded = k + 1;
         }

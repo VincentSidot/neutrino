@@ -17,6 +17,7 @@ const transport = @import("http_transport.zig");
 const media_store_mod = @import("media_store.zig");
 const cancel_registry = @import("cancel_registry.zig");
 const image_sse = @import("image_sse.zig");
+const lora_catalog = @import("lora_catalog.zig");
 const Allocator = std.mem.Allocator;
 
 const readBodyLimited = transport.readBodyLimited;
@@ -99,13 +100,23 @@ const png_headers = [_]std.http.Header{
 
 const ResponseFormat = enum { b64_json, png };
 
+const RequestedLora = struct {
+    id: []const u8,
+    strength: f32 = 1.0,
+};
+
 const ParsedImageRequest = struct {
     model: ?[]const u8 = null,
     prompt: []const u8,
     width: u32 = 1024,
     height: u32 = 1024,
+    has_explicit_size: bool = false,
+    aspect: ?[]const u8 = null,
+    tier: ?[]const u8 = null,
     steps: ?u32 = null,
-    shift: f32 = 0.69,
+    shift: ?f32 = null,
+    sigmas_buf: [image_gen.schedule.max_custom_sigmas]f32 = @splat(0),
+    sigmas_len: usize = 0,
     seed: ?u64 = null,
     denoise: f32 = 1.0,
     n: u32 = 1,
@@ -115,7 +126,11 @@ const ParsedImageRequest = struct {
     ref_resolution: u32 = 0,
     lora_name: ?[]const u8 = null,
     lora_strength: f32 = 1.0,
+    loras_buf: [image_gen.lora.max_loras]RequestedLora = undefined,
+    loras_len: usize = 0,
+    region: ?image_gen.Region = null,
     stream: bool = false,
+    preview: image_gen.PreviewMode = .none,
     response_format: ResponseFormat = .b64_json,
     taylorseer: image_gen.taylorseer.Config = .disabled,
     dicache: image_gen.dicache.Config = .disabled,
@@ -124,9 +139,21 @@ const ParsedImageRequest = struct {
         return self.seeds_buf[0..self.seeds_len];
     }
 
+    fn sigmasSlice(self: *const ParsedImageRequest) ?[]const f32 {
+        return if (self.sigmas_len > 0) self.sigmas_buf[0..self.sigmas_len] else null;
+    }
+
+    fn lorasSlice(self: *const ParsedImageRequest) []const RequestedLora {
+        return self.loras_buf[0..self.loras_len];
+    }
+
     fn batchCount(self: *const ParsedImageRequest) usize {
         return if (self.seeds_len > 0) self.seeds_len else @as(usize, self.n);
     }
+};
+
+const busy_headers = transport.json_headers ++ [_]std.http.Header{
+    .{ .name = "retry-after", .value = "2" },
 };
 
 /// Dispatches `/v1/images/*` requests cleanly without bloating `src/serve/http.zig`.
@@ -137,16 +164,42 @@ pub fn dispatch(
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
+    stream_fd: std.posix.fd_t,
     req_id: u64,
     cancel_reg: ?*cancel_registry.CancelRegistry,
     media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    return dispatchWithOptions(gpa, io, ctx, req, method, path, "", stream_fd, req_id, cancel_reg, media_store, null, null);
+}
+
+/// Dispatches `/v1/images/*` requests with optional query string, shared draw lock, and warm `LoraCatalog` (`#176`, `#177`).
+pub fn dispatchWithOptions(
+    gpa: Allocator,
+    io: std.Io,
+    ctx: ImageContext,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+    query: []const u8,
+    stream_fd: std.posix.fd_t,
+    req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
+    media_store: ?*media_store_mod.MediaStore,
+    draw_mu: ?*std.Io.Mutex,
+    catalog: ?*lora_catalog.LoraCatalog,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    if (method == .GET and (std.mem.eql(u8, path, "/v1/images/loras") or std.mem.startsWith(u8, path, "/v1/images/loras/"))) {
+        var bbuf: [max_image_backends]image_gen.ImageGenBackend = undefined;
+        const backends = ctx.listBackends(&bbuf);
+        try lora_catalog.handleGetRoute(gpa, io, catalog, ctx.loras_dir, backends, req, path, query);
+        return;
+    }
     if (method == .POST and std.mem.eql(u8, path, "/v1/images/generations")) {
-        try handleImageRequest(gpa, io, ctx, req, false, req_id, cancel_reg, media_store);
+        try handleImageRequest(gpa, io, ctx, req, false, stream_fd, req_id, cancel_reg, media_store, draw_mu, catalog);
         return;
     }
     if (method == .POST and std.mem.eql(u8, path, "/v1/images/edits")) {
-        try handleImageRequest(gpa, io, ctx, req, true, req_id, cancel_reg, media_store);
+        try handleImageRequest(gpa, io, ctx, req, true, stream_fd, req_id, cancel_reg, media_store, draw_mu, catalog);
         return;
     }
     try respondJsonError(gpa, req, .not_found, "unknown image endpoint");
@@ -158,14 +211,22 @@ fn handleImageRequest(
     ctx: ImageContext,
     req: *std.http.Server.Request,
     is_edit: bool,
+    stream_fd: std.posix.fd_t,
     req_id: u64,
     cancel_reg: ?*cancel_registry.CancelRegistry,
     media_store: ?*media_store_mod.MediaStore,
+    draw_mu: ?*std.Io.Mutex,
+    catalog: ?*lora_catalog.LoraCatalog,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (!ctx.hasAny()) {
         try respondJsonError(gpa, req, .not_implemented, "no image generation model loaded (start neutrino-serve with --image-dit/--image-te/--image-vae/--image-tokenizer)");
         return;
     }
+
+    // Copy `x-request-id` BEFORE `readBodyLimited`: bodies > 16 KiB overwrite `req`'s header
+    // receive buffer in place (`#175`). IDs longer than 128 bytes are ignored.
+    var client_req_id_buf: [128]u8 = undefined;
+    const hdr_client_req_id = transport.copyRequestHeaderExact(req, "x-request-id", &client_req_id_buf);
 
     const body = (try readBodyLimited(gpa, req, max_image_body_bytes)) orelse {
         try respondJsonError(gpa, req, .payload_too_large, "image request body exceeds 64 MiB limit");
@@ -179,8 +240,14 @@ fn handleImageRequest(
     };
     defer parsed.deinit();
 
-    const params = parseImageRequest(parsed.value) catch {
-        try respondJsonError(gpa, req, .bad_request, "invalid image request fields (expected non-empty prompt and valid WxH multiple of 16)");
+    var params = parseImageRequest(parsed.value) catch |err| {
+        switch (err) {
+            error.ConflictingSizeParams => try media_store_mod.respondCodedError(req, .bad_request, "invalid_size_params", "specify either aspect/tier or width/height/size, not both"),
+            error.InvalidSigmas => try media_store_mod.respondCodedError(req, .bad_request, "invalid_sigmas", "sigmas must be 2..100 strictly decreasing values in [0.0, 1.0]"),
+            error.ConflictingLoraParams => try media_store_mod.respondCodedError(req, .bad_request, "invalid_lora_params", "specify either `loras` or `lora`/`lora_strength`, not both"),
+            error.TooManyLoras => try media_store_mod.respondCodedError(req, .bad_request, "too_many_loras", "at most 4 LoRAs are supported per request"),
+            error.InvalidRequest => try respondJsonError(gpa, req, .bad_request, "invalid image request fields"),
+        }
         return;
     };
 
@@ -189,32 +256,78 @@ fn handleImageRequest(
         return;
     };
 
-    var resolved_lora_path: ?[]u8 = null;
-    defer if (resolved_lora_path) |p| gpa.free(p);
-    if (params.lora_name) |lname| {
+    // Resolve `aspect`/`tier` against the selected model's official presets, then enforce per-model limits (`#177`).
+    if (params.aspect) |asp| {
+        const tier_str = params.tier orelse "full";
+        const preset = backend.meta.sizes.findPreset(asp, tier_str) orelse {
+            try media_store_mod.respondCodedError(req, .bad_request, "unknown_aspect", "unknown aspect/tier for selected model (inspect capabilities.image.models[].sizes.presets)");
+            return;
+        };
+        params.width = preset.w;
+        params.height = preset.h;
+    } else if (params.tier != null) {
+        try media_store_mod.respondCodedError(req, .bad_request, "invalid_size_params", "`tier` requires `aspect`");
+        return;
+    }
+    image_gen.schedule.validateSize(backend.meta.sizes, params.width, params.height) catch |serr| {
+        var msg_buf: [128]u8 = undefined;
+        const msg = image_gen.schedule.formatSizeErrorMessage(&msg_buf, backend.meta.sizes, serr);
+        try media_store_mod.respondCodedError(req, .bad_request, image_gen.schedule.sizeErrorCode(serr), msg);
+        return;
+    };
+
+    // Resolve & validate all requested LoRAs BEFORE waiting for the GPU or taking a VRAM lease (`#176`).
+    var resolved_lora_paths: [image_gen.lora.max_loras]?[]u8 = @splat(null);
+    defer for (resolved_lora_paths) |maybe_p| {
+        if (maybe_p) |p| gpa.free(p);
+    };
+    var lora_specs: [image_gen.lora.max_loras]image_gen.lora.Spec = undefined;
+    var applied_loras: [image_gen.lora.max_loras]image_sse.AppliedLora = undefined;
+    const req_loras = params.lorasSlice();
+    if (req_loras.len > 0) {
         if (!backend.meta.supports_lora) {
-            try respondJsonError(gpa, req, .bad_request, "selected image model does not support runtime LoRA");
+            try media_store_mod.respondCodedError(req, .bad_request, "lora_unsupported", "selected image model does not support runtime LoRA");
             return;
         }
         const ldir = ctx.loras_dir orelse {
-            try respondJsonError(gpa, req, .bad_request, "LoRA requested but image_loras_dir is not configured");
+            var mbuf: [192]u8 = undefined;
+            const msg = std.mem.print(&mbuf, "LoRA '{s}' not found (image_loras_dir not configured)", .{req_loras[0].id}) catch "LoRA not found";
+            try media_store_mod.respondCodedError(req, .not_found, "lora_not_found", msg);
             return;
         };
-        resolved_lora_path = resolveLoraPath(gpa, io, ldir, lname) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidLoraName => {
-                try respondJsonError(gpa, req, .bad_request, "invalid LoRA name (relative name only, no '..' or absolute paths)");
+        var local_cat: lora_catalog.LoraCatalog = .{};
+        defer local_cat.deinit(gpa);
+        const cat = catalog orelse &local_cat;
+
+        for (req_loras, 0..) |rl, idx| {
+            const abs_p = resolveLoraPath(gpa, io, ldir, rl.id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidLoraName => {
+                    try media_store_mod.respondCodedError(req, .bad_request, "invalid_lora_name", "invalid LoRA name (relative name only, no '..' or absolute paths)");
+                    return;
+                },
+                error.AmbiguousLoraName => {
+                    try media_store_mod.respondCodedError(req, .bad_request, "ambiguous_lora_name", "ambiguous LoRA name prefix (specify exact id from GET /v1/images/loras)");
+                    return;
+                },
+                error.LoraNotFound => {
+                    var mbuf: [192]u8 = undefined;
+                    const msg = std.mem.print(&mbuf, "LoRA '{s}' not found", .{rl.id}) catch "LoRA not found";
+                    try media_store_mod.respondCodedError(req, .not_found, "lora_not_found", msg);
+                    return;
+                },
+            };
+            resolved_lora_paths[idx] = abs_p;
+            var rbuf: [160]u8 = undefined;
+            const chk = try cat.inspectByPath(gpa, io, rl.id, abs_p, &rbuf);
+            if (!chk.compatible_qwen21) {
+                const reason = if (chk.reason_len > 0) rbuf[0..chk.reason_len] else "made for another model";
+                try media_store_mod.respondCodedError(req, .bad_request, "lora_wrong_model", reason);
                 return;
-            },
-            error.AmbiguousLoraName => {
-                try respondJsonError(gpa, req, .bad_request, "ambiguous LoRA name prefix (specify a more specific name from GET /v1/capabilities)");
-                return;
-            },
-            error.LoraNotFound => {
-                try respondJsonError(gpa, req, .not_found, "LoRA file not found in image_loras_dir");
-                return;
-            },
-        };
+            }
+            lora_specs[idx] = .{ .path = abs_p, .strength = rl.strength };
+            applied_loras[idx] = .{ .id = rl.id, .strength = rl.strength };
+        }
     }
 
     // Decode optional base64 reference images for `/v1/images/edits` (or `"images"` array on either route).
@@ -281,6 +394,10 @@ fn handleImageRequest(
         try respondJsonError(gpa, req, .bad_request, "/v1/images/edits requires at least one base64 image in `images` or `image`");
         return;
     }
+    if (params.region != null and ref_slices.items.len == 0) {
+        try respondJsonError(gpa, req, .bad_request, "`region` edit requires a source image in `images` or `image` on /v1/images/edits");
+        return;
+    }
 
     var derived_seeds: [max_batch_seeds]u64 = undefined;
     const req_seeds: []const u64 = if (params.seeds_len > 0)
@@ -295,10 +412,11 @@ fn handleImageRequest(
 
     var local_cancel_flag = std.atomic.Value(bool).init(false);
     var fallback_id_buf: [32]u8 = undefined;
-    const hdr_client_req_id = transport.findRequestHeader(req, "x-request-id");
     const eff_req_id = hdr_client_req_id orelse (std.mem.print(&fallback_id_buf, "req-{d}", .{req_id}) catch "");
     const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
     defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
+    var disconnect_watcher = transport.PeerDisconnectWatcher.start(stream_fd, &local_cancel_flag);
+    defer disconnect_watcher.stop();
 
     const gen_req: image_gen.pipeline.GenerateRequest = .{
         .prompt = params.prompt,
@@ -306,18 +424,29 @@ fn handleImageRequest(
         .height = params.height,
         .steps = params.steps,
         .shift = params.shift,
+        .sigmas = params.sigmasSlice(),
         .seed = params.seed,
         .seeds = req_seeds,
         .denoise = params.denoise,
         .rgba = params.rgba,
         .ref_images = ref_slices.items,
         .ref_resolution = params.ref_resolution,
-        .lora_path = resolved_lora_path,
-        .lora_strength = params.lora_strength,
+        .loras = lora_specs[0..req_loras.len],
         .taylorseer = params.taylorseer,
         .dicache = params.dicache,
-        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+        .cancel_flag = if (cancel_reg != null or stream_fd >= 0) &local_cancel_flag else null,
+        .region = params.region,
     };
+
+    // Serialize across image backends so a concurrent request on a sibling image model waits its turn (#177).
+    if (draw_mu) |mu| {
+        mu.lockUncancelable(io);
+    }
+    defer if (draw_mu) |mu| mu.unlock(io);
+    if (local_cancel_flag.load(.acquire)) {
+        try respondJsonError(gpa, req, .request_timeout, "image generation cancelled");
+        return;
+    }
 
     if (params.stream) {
         var stream_buf: [4096]u8 = undefined;
@@ -327,21 +456,31 @@ fn handleImageRequest(
                 .extra_headers = &transport.sse_headers,
             },
         });
-        try image_sse.runStreamingRequest(gpa, io, backend, gen_req, &bw.writer, &local_cancel_flag, media_store);
+        try image_sse.runStreamingRequestWithLoras(gpa, io, backend, gen_req, &bw.writer, &local_cancel_flag, media_store, params.preview, applied_loras[0..req_loras.len]);
         bw.end() catch return;
         return;
     }
 
     var res = backend.generateBatch(gpa, io, gen_req) catch |err| {
+        if (err == error.VramLimitExceeded) {
+            try req.respond(
+                "{\"error\":{\"code\":\"gpu_busy\",\"message\":\"image generation waiting for GPU VRAM\",\"retry_after_ms\":2000}}\n",
+                .{ .status = .service_unavailable, .extra_headers = &busy_headers },
+            );
+            return;
+        }
         const status: std.http.Status = switch (err) {
-            error.InvalidDimensions, error.InvalidPrompt, error.InvalidImage, error.UnsupportedFormat, error.InvalidLoraShape, error.UnsupportedLoraFormat => .bad_request,
-            error.VramLimitExceeded => .service_unavailable,
+            error.InvalidDimensions, error.InvalidPrompt, error.InvalidRegion, error.RegionSizeMismatch, error.InvalidImage, error.UnsupportedFormat, error.InvalidLoraShape, error.UnsupportedLoraFormat => .bad_request,
             error.Cancelled => .request_timeout,
             else => .internal_server_error,
         };
         var msg_buf: [128]u8 = undefined;
         const msg = if (err == error.Cancelled)
             "image generation cancelled"
+        else if (err == error.RegionSizeMismatch)
+            "region edit requires output size to equal source image size"
+        else if (err == error.InvalidRegion)
+            "invalid region box (expected [y0, x0, y1, x1] in 0..1000 with y0 < y1 and x0 < x1)"
         else
             std.mem.print(&msg_buf, "image generation failed: {t}", .{err}) catch "image generation failed";
         try respondJsonError(gpa, req, status, msg);
@@ -384,15 +523,34 @@ fn handleImageRequest(
             }
             try out.print(
                 gpa,
-                "],\"width\":{d},\"height\":{d},\"seed\":{d},\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}}}}\n",
-                .{ res.width, res.height, res.items[0].seed, res.te_ms, res.dit_ms, res.vae_ms, res.te_ms + res.dit_ms + res.vae_ms },
+                "],\"width\":{d},\"height\":{d},\"seed\":{d},\"loras\":[",
+                .{ res.width, res.height, res.items[0].seed },
+            );
+            for (applied_loras[0..req_loras.len], 0..) |al, i| {
+                if (i > 0) try out.append(gpa, ',');
+                try out.appendSlice(gpa, "{\"id\":");
+                try openai.appendJsonString(gpa, &out, al.id);
+                try out.print(gpa, ",\"strength\":{d:.2}}}", .{al.strength});
+            }
+            try out.print(
+                gpa,
+                "],\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}}}}\n",
+                .{ res.te_ms, res.dit_ms, res.vae_ms, res.te_ms + res.dit_ms + res.vae_ms },
             );
             try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         },
     }
 }
 
-fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageRequest {
+const ParseImageError = error{
+    InvalidRequest,
+    ConflictingSizeParams,
+    InvalidSigmas,
+    ConflictingLoraParams,
+    TooManyLoras,
+};
+
+fn parseImageRequest(val: std.json.Value) ParseImageError!ParsedImageRequest {
     const obj = switch (val) {
         .object => |o| o,
         else => return error.InvalidRequest,
@@ -415,15 +573,32 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
         const x_pos = std.mem.findScalar(u8, sv.string, 'x') orelse return error.InvalidRequest;
         out.width = std.fmt.parseInt(u32, sv.string[0..x_pos], 10) catch return error.InvalidRequest;
         out.height = std.fmt.parseInt(u32, sv.string[x_pos + 1 ..], 10) catch return error.InvalidRequest;
+        out.has_explicit_size = true;
     }
     if (obj.get("width")) |wv| {
-        if (wv == .integer and wv.integer > 0) out.width = @intCast(wv.integer);
+        if (wv != .integer or wv.integer <= 0) return error.InvalidRequest;
+        out.width = @intCast(wv.integer);
+        out.has_explicit_size = true;
     }
     if (obj.get("height")) |hv| {
-        if (hv == .integer and hv.integer > 0) out.height = @intCast(hv.integer);
+        if (hv != .integer or hv.integer <= 0) return error.InvalidRequest;
+        out.height = @intCast(hv.integer);
+        out.has_explicit_size = true;
     }
-    if (out.width < 64 or out.height < 64 or out.width > 2048 or out.height > 2048 or out.width % 16 != 0 or out.height % 16 != 0) {
-        return error.InvalidRequest;
+    if (obj.get("aspect")) |av| {
+        if (av != .string) return error.InvalidRequest;
+        const trimmed = std.mem.trim(u8, av.string, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidRequest;
+        out.aspect = trimmed;
+    }
+    if (obj.get("tier")) |tv| {
+        if (tv != .string) return error.InvalidRequest;
+        const trimmed = std.mem.trim(u8, tv.string, " \t\r\n");
+        if (!std.mem.eql(u8, trimmed, "full") and !std.mem.eql(u8, trimmed, "draft")) return error.InvalidRequest;
+        out.tier = trimmed;
+    }
+    if (out.has_explicit_size and (out.aspect != null or out.tier != null)) {
+        return error.ConflictingSizeParams;
     }
 
     if (obj.get("steps")) |stv| {
@@ -431,11 +606,27 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
         out.steps = @intCast(stv.integer);
     }
     if (obj.get("shift")) |shv| {
-        out.shift = switch (shv) {
+        const s: f32 = switch (shv) {
             .float => |f| @floatCast(f),
             .integer => |n| @floatFromInt(n),
             else => return error.InvalidRequest,
         };
+        if (!std.math.isFinite(s)) return error.InvalidRequest;
+        out.shift = s;
+    }
+    if (obj.get("sigmas")) |sgv| {
+        if (sgv != .array or sgv.array.items.len < 2 or sgv.array.items.len > image_gen.schedule.max_custom_sigmas) {
+            return error.InvalidSigmas;
+        }
+        for (sgv.array.items, 0..) |item, idx| {
+            out.sigmas_buf[idx] = switch (item) {
+                .float => |f| @floatCast(f),
+                .integer => |n| @floatFromInt(n),
+                else => return error.InvalidSigmas,
+            };
+        }
+        out.sigmas_len = sgv.array.items.len;
+        image_gen.schedule.validateCustomSigmas(out.sigmas_buf[0..out.sigmas_len]) catch return error.InvalidSigmas;
     }
     if (obj.get("seed")) |sdv| {
         if (sdv == .integer and sdv.integer >= 0) out.seed = @intCast(sdv.integer);
@@ -474,6 +665,34 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
         if (rrv.integer != 0 and (rrv.integer < 128 or rrv.integer > 2048)) return error.InvalidRequest;
         out.ref_resolution = @intCast(rrv.integer);
     }
+    const has_legacy_lora = (obj.get("lora") != null and obj.get("lora").? != .null) or obj.get("lora_strength") != null;
+    const has_loras_arr = obj.get("loras") != null and obj.get("loras").? != .null;
+    if (has_legacy_lora and has_loras_arr) return error.ConflictingLoraParams;
+
+    if (obj.get("loras")) |lav| {
+        if (lav != .null) {
+            if (lav != .array) return error.InvalidRequest;
+            if (lav.array.items.len > image_gen.lora.max_loras) return error.TooManyLoras;
+            for (lav.array.items) |item| {
+                if (item != .object) return error.InvalidRequest;
+                const id_v = item.object.get("id") orelse item.object.get("name") orelse return error.InvalidRequest;
+                if (id_v != .string) return error.InvalidRequest;
+                const trimmed = std.mem.trim(u8, id_v.string, " \t\r\n");
+                if (trimmed.len == 0) return error.InvalidRequest;
+                var st_val: f32 = 1.0;
+                if (item.object.get("strength") orelse item.object.get("scale")) |sv| {
+                    st_val = switch (sv) {
+                        .float => |f| @floatCast(f),
+                        .integer => |n| @floatFromInt(n),
+                        else => return error.InvalidRequest,
+                    };
+                    if (!std.math.isFinite(st_val) or st_val < -4.0 or st_val > 4.0) return error.InvalidRequest;
+                }
+                out.loras_buf[out.loras_len] = .{ .id = trimmed, .strength = st_val };
+                out.loras_len += 1;
+            }
+        }
+    }
     if (obj.get("lora_strength")) |lsv| {
         const ls: f32 = switch (lsv) {
             .float => |f| @floatCast(f),
@@ -492,7 +711,7 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
                 out.lora_name = trimmed;
             },
             .object => |lo| {
-                const nv = lo.get("name") orelse return error.InvalidRequest;
+                const nv = lo.get("id") orelse lo.get("name") orelse return error.InvalidRequest;
                 if (nv != .string) return error.InvalidRequest;
                 const trimmed = std.mem.trim(u8, nv.string, " \t\r\n");
                 if (trimmed.len == 0) return error.InvalidRequest;
@@ -509,6 +728,10 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
             },
             else => return error.InvalidRequest,
         }
+    }
+    if (out.lora_name) |ln| {
+        out.loras_buf[0] = .{ .id = ln, .strength = out.lora_strength };
+        out.loras_len = 1;
     }
     if (obj.get("taylorseer")) |tsv| {
         switch (tsv) {
@@ -569,10 +792,39 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
         out.dicache.rel_l1_thresh = thresh;
     }
     if (out.taylorseer.enabled and out.dicache.enabled) return error.InvalidRequest;
+    if (obj.get("region")) |regv| {
+        if (regv != .null) {
+            if (regv != .array or regv.array.items.len != 4) return error.InvalidRequest;
+            var coords: [4]u32 = undefined;
+            for (regv.array.items, 0..) |c, idx| {
+                if (c != .integer or c.integer < 0 or c.integer > 1000) return error.InvalidRequest;
+                coords[idx] = @intCast(c.integer);
+            }
+            var reg: image_gen.Region = .{
+                .y0 = coords[0],
+                .x0 = coords[1],
+                .y1 = coords[2],
+                .x1 = coords[3],
+            };
+            if (obj.get("feather")) |fv| {
+                if (fv != .integer or fv.integer < 0 or fv.integer > 256) return error.InvalidRequest;
+                reg.feather = @intCast(fv.integer);
+            }
+            reg.validate() catch return error.InvalidRequest;
+            out.region = reg;
+        }
+    } else if (obj.get("feather")) |fv| {
+        if (fv != .integer or fv.integer < 0 or fv.integer > 256) return error.InvalidRequest;
+    }
     if (obj.get("stream")) |sv| {
         if (sv != .bool) return error.InvalidRequest;
         out.stream = sv.bool;
     }
+    if (obj.get("preview")) |pv| {
+        if (pv != .string) return error.InvalidRequest;
+        out.preview = image_gen.PreviewMode.parse(pv.string) orelse return error.InvalidRequest;
+    }
+    if (out.preview.isEnabled() and !out.stream) return error.InvalidRequest;
     if (obj.get("response_format")) |rfv| {
         if (rfv != .string) return error.InvalidRequest;
         if (std.mem.eql(u8, rfv.string, "b64_json")) {
@@ -800,7 +1052,12 @@ test "parseImageRequest validates OpenAI fields, size, and defaults" {
 
     var bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"size\":\"100x100\"}", .{});
     defer bad.deinit();
-    try std.testing.expectError(error.InvalidRequest, parseImageRequest(bad.value));
+    const r_bad = try parseImageRequest(bad.value);
+    try std.testing.expectError(error.SizeNotMultiple, image_gen.schedule.validateSize(image_gen.schedule.qwen21_sizes, r_bad.width, r_bad.height));
+
+    var conflict = try std.json.parseFromSlice(std.json.Value, gpa, "{\"prompt\":\"hi\",\"aspect\":\"16:9\",\"width\":1024}", .{});
+    defer conflict.deinit();
+    try std.testing.expectError(error.ConflictingSizeParams, parseImageRequest(conflict.value));
 
     var ts_ok = try std.json.parseFromSlice(
         std.json.Value,
@@ -1043,4 +1300,35 @@ test "resolveLoraPath resolves nested files, stem prefix, and blocks path traver
     }
     try std.testing.expectEqual(@as(usize, 1), listed.len);
     try std.testing.expectEqualStrings("qwen21/bfs_head_v1.1_qwen_2.1", listed[0]);
+}
+
+test "parseImageRequest validates region, feather, stream, and preview combinations (#171, #172)" {
+    const gpa = std.testing.allocator;
+    const cases = struct {
+        fn parse(a: Allocator, json: []const u8) !ParsedImageRequest {
+            var p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+            defer p.deinit();
+            return parseImageRequest(p.value);
+        }
+    };
+
+    // Valid region + feather + stream + preview
+    const ok = try cases.parse(gpa, "{\"prompt\":\"fix hand\",\"region\":[200,300,600,700],\"feather\":24,\"stream\":true,\"preview\":\"auto\"}");
+    try std.testing.expect(ok.region != null);
+    try std.testing.expectEqual(@as(u32, 200), ok.region.?.y0);
+    try std.testing.expectEqual(@as(u32, 300), ok.region.?.x0);
+    try std.testing.expectEqual(@as(u32, 600), ok.region.?.y1);
+    try std.testing.expectEqual(@as(u32, 700), ok.region.?.x1);
+    try std.testing.expectEqual(@as(u32, 24), ok.region.?.feather);
+    try std.testing.expect(ok.stream);
+    try std.testing.expectEqual(image_gen.PreviewMode.auto, ok.preview);
+
+    // preview != none without stream:true must be rejected
+    try std.testing.expectError(error.InvalidRequest, cases.parse(gpa, "{\"prompt\":\"hi\",\"preview\":\"linear\"}"));
+    // invalid preview mode
+    try std.testing.expectError(error.InvalidRequest, cases.parse(gpa, "{\"prompt\":\"hi\",\"stream\":true,\"preview\":\"bogus\"}"));
+    // invalid region boxes
+    try std.testing.expectError(error.InvalidRequest, cases.parse(gpa, "{\"prompt\":\"hi\",\"region\":[500,0,500,100]}"));
+    try std.testing.expectError(error.InvalidRequest, cases.parse(gpa, "{\"prompt\":\"hi\",\"region\":[0,0,1001,100]}"));
+    try std.testing.expectError(error.InvalidRequest, cases.parse(gpa, "{\"prompt\":\"hi\",\"region\":[0,0,500]}"));
 }

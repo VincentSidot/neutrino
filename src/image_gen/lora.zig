@@ -28,12 +28,149 @@ pub const inner_dim: u32 = 4096;
 pub const mlp_hidden: u32 = 12288;
 /// Maximum supported LoRA rank.
 pub const max_rank: u32 = 512;
+/// Maximum simultaneous LoRA adapters per image request (`#176`).
+pub const max_loras: usize = 4;
 
-/// Runtime LoRA attachment specification passed into `QwenImage21Dit.loadSessionWithLora`.
+/// Runtime LoRA attachment specification passed into `QwenImage21Dit.loadSessionWithLoras`.
 pub const Spec = struct {
     path: []const u8,
     strength: f32 = 1.0,
 };
+
+/// Diagnostic compatibility summary parsed from a Safetensors LoRA header (`#176`).
+pub const HeaderSummary = struct {
+    compatible: bool = false,
+    vram_bytes: u64 = 0,
+    rank: u32 = 0,
+    detected_layers: u32 = 0,
+    detected_dim: u32 = 0,
+    mismatch_reason_len: usize = 0,
+    mismatch_reason_buf: [160]u8 = undefined,
+
+    /// Human-readable mismatch explanation (e.g. `"made for another model: 60 layers of 1536, this model has 32 of 4096"`).
+    pub fn mismatchReason(self: *const HeaderSummary) []const u8 {
+        return self.mismatch_reason_buf[0..self.mismatch_reason_len];
+    }
+};
+
+/// Inspects an already-opened Safetensors LoRA header (`0` tensor reads, `0` VRAM) and reports
+/// compatibility with `Qwen-Image-2.1`, rank, VRAM budget, and a concrete mismatch reason (`#176`).
+pub fn inspectSafetensorsHeader(sf: *const SafetensorsFile) HeaderSummary {
+    var out: HeaderSummary = .{};
+    if (ParsedPlan.parseFromSafetensors(sf) catch null) |plan| {
+        out.compatible = true;
+        out.vram_bytes = plan.total_vram_bytes;
+        out.detected_layers = num_layers;
+        out.detected_dim = inner_dim;
+        var max_r: u32 = 0;
+        for (0..num_layers) |li| {
+            for (0..6) |pi| max_r = @max(max_r, plan.blocks[li][pi].rank);
+        }
+        out.rank = max_r;
+        return out;
+    }
+
+    // Incompatible: scan tensor keys & 2D shapes to report concrete layer count, dim, and rank.
+    var max_layer_seen: ?u32 = null;
+    var best_dim: u32 = 0;
+    var best_rank: u32 = 0;
+    var it = sf.tensors.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const info = entry.value_ptr.*;
+        if (extractAnyBlockIndex(key)) |blk_idx| {
+            max_layer_seen = if (max_layer_seen) |prev| @max(prev, blk_idx) else blk_idx;
+        }
+        if (info.ndim == 2) {
+            const is_down = std.mem.endsWith(u8, key, ".lora_A.weight") or
+                std.mem.endsWith(u8, key, ".lora_down.weight") or
+                std.mem.endsWith(u8, key, ".lora_A.default.weight");
+            if (is_down) {
+                const r: u32 = @intCast(@min(info.shape[0], 4096));
+                const k: u32 = @intCast(@min(info.shape[1], 65536));
+                if (r > best_rank and r <= 1024) best_rank = r;
+                if (best_dim == 0 or (std.mem.find(u8, key, "to_q") != null or std.mem.find(u8, key, "qkv") != null)) {
+                    best_dim = k;
+                }
+            }
+        }
+    }
+    const n_layers: u32 = if (max_layer_seen) |ml| ml + 1 else 0;
+    out.detected_layers = n_layers;
+    out.detected_dim = best_dim;
+    out.rank = best_rank;
+    const msg: []const u8 = if (n_layers > 0 and best_dim > 0)
+        std.mem.print(
+            &out.mismatch_reason_buf,
+            "made for another model: {d} layers of {d}, this model has {d} of {d}",
+            .{ n_layers, best_dim, num_layers, inner_dim },
+        ) catch "made for another model"
+    else if (best_dim > 0)
+        std.mem.print(
+            &out.mismatch_reason_buf,
+            "made for another model: dim {d}, this model has {d} layers of {d}",
+            .{ best_dim, num_layers, inner_dim },
+        ) catch "made for another model"
+    else
+        std.mem.print(
+            &out.mismatch_reason_buf,
+            "no compatible Qwen-Image-2.1 transformer LoRA tensors found (expected {d} layers of {d})",
+            .{ num_layers, inner_dim },
+        ) catch "made for another model";
+    out.mismatch_reason_len = msg.len;
+    return out;
+}
+
+fn extractAnyBlockIndex(key: []const u8) ?u32 {
+    const markers = [_][]const u8{
+        "transformer_blocks.",
+        "transformer_blocks_",
+        "double_blocks.",
+        "double_blocks_",
+        "single_blocks.",
+        "single_blocks_",
+        "layers.",
+        "layers_",
+        "blocks.",
+        "blocks_",
+    };
+    for (markers) |m| {
+        if (std.mem.find(u8, key, m)) |pos| {
+            const rest = key[pos + m.len ..];
+            var end: usize = 0;
+            while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
+            if (end > 0) return std.fmt.parseInt(u32, rest[0..end], 10) catch null;
+        }
+    }
+    return null;
+}
+
+/// Canonically sorts active (`strength != 0`) LoRA specs by `(path, strength)` so
+/// multi-LoRA application is bit-for-bit order-independent (`A + B == B + A`, `#176`).
+pub fn canonicalizeSpecs(specs: []const Spec, out_buf: *[max_loras]Spec) Error![]const Spec {
+    if (specs.len > max_loras) return error.InvalidLoraShape;
+    var n: usize = 0;
+    for (specs) |s| {
+        if (s.strength == 0.0) continue;
+        out_buf[n] = s;
+        n += 1;
+    }
+    // Simple insertion sort (n <= 4); guard `n > 1` so `1..0` never underflows!
+    if (n > 1) {
+        for (1..n) |i| {
+            var j = i;
+            while (j > 0) : (j -= 1) {
+                const ord = std.mem.order(u8, out_buf[j - 1].path, out_buf[j].path);
+                const swap = (ord == .gt) or (ord == .eq and out_buf[j - 1].strength > out_buf[j].strength);
+                if (!swap) break;
+                const tmp = out_buf[j - 1];
+                out_buf[j - 1] = out_buf[j];
+                out_buf[j] = tmp;
+            }
+        }
+    }
+    return out_buf[0..n];
+}
 
 /// Errors returned while parsing, rotating, or uploading a DiT LoRA.
 pub const Error = error{
@@ -253,6 +390,18 @@ pub fn estimateVram(gpa: Allocator, io: std.Io, path: []const u8) Error!VramEsti
         .weight_bytes = plan.total_vram_bytes,
         .max_rank_pad = plan.max_rank_pad,
     };
+}
+
+/// Sums GPU VRAM budget across up to `max_loras` active LoRAs (`#176`).
+pub fn estimateVramMany(gpa: Allocator, io: std.Io, specs: []const Spec) Error!VramEstimate {
+    var total: VramEstimate = .{};
+    for (specs) |s| {
+        if (s.strength == 0.0) continue;
+        const e = try estimateVram(gpa, io, s.path);
+        total.weight_bytes += root.alignUp(e.weight_bytes, 256);
+        total.max_rank_pad = @max(total.max_rank_pad, e.max_rank_pad);
+    }
+    return total;
 }
 
 /// GPU device offsets and effective scale for one active LoRA projection.

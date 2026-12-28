@@ -19,6 +19,7 @@ const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
 const audio_http = @import("audio_http.zig");
 const image_http = @import("image_http.zig");
+const lora_catalog_mod = @import("lora_catalog.zig");
 const vision_http = @import("vision_http.zig");
 const rag_http = @import("rag_http.zig");
 const guard_http = @import("guard_http.zig");
@@ -104,6 +105,8 @@ const ServerRuntime = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     cancel_reg: cancel_registry.CancelRegistry = .{},
     media_store: media_store_mod.MediaStore,
+    image_mu: std.Io.Mutex = .init,
+    lora_catalog: lora_catalog_mod.LoraCatalog = .{},
     concurrent: bool,
 };
 
@@ -149,6 +152,7 @@ pub fn serveHttp(
     defer {
         rt.stopping.store(true, .release);
         backend.stopEventLoop();
+        rt.lora_catalog.deinit(gpa);
         rt.media_store.deinit();
     }
 
@@ -192,7 +196,7 @@ fn acceptLoop(rt: *ServerRuntime) void {
         if (!rt.concurrent) {
             defer stream.close(rt.io);
             transport.setSocketReadTimeout(stream, @min(rt.config.read_timeout_sec, 10));
-            handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, &rt.media_store, false);
+            handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, &rt.media_store, &rt.image_mu, &rt.lora_catalog, false);
             continue;
         }
         const cur = rt.active_connections.fetchAdd(1, .acq_rel);
@@ -215,7 +219,7 @@ fn handleWorkerConnection(rt: *ServerRuntime, stream: std.Io.net.Stream) void {
     defer _ = rt.active_connections.fetchSub(1, .acq_rel);
     defer stream.close(rt.io);
     transport.setSocketReadTimeout(stream, rt.config.read_timeout_sec);
-    handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, &rt.media_store, true);
+    handleConnection(rt.gpa, rt.io, rt.backend, rt.mstore, rt.config, stream, &rt.req_seq, &rt.cancel_reg, &rt.media_store, &rt.image_mu, &rt.lora_catalog, true);
 }
 
 fn handleConnection(
@@ -228,6 +232,8 @@ fn handleConnection(
     req_seq: *std.atomic.Value(u64),
     cancel_reg: *cancel_registry.CancelRegistry,
     media_store: *media_store_mod.MediaStore,
+    image_mu: *std.Io.Mutex,
+    lora_cat: *lora_catalog_mod.LoraCatalog,
     allow_keep_alive: bool,
 ) void {
     var read_buf: [16384]u8 = undefined;
@@ -262,7 +268,7 @@ fn handleConnection(
         const query = if (q_idx) |q| full_target[q + 1 ..] else "";
 
         const req_id = req_seq.fetchAdd(1, .monotonic) + 1;
-        dispatchRequestWithRuntime(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id, cancel_reg, media_store) catch |err| {
+        dispatchRequestFull(gpa, io, backend, mstore, config, &req, method, path, query, stream.socket.handle, req_id, cancel_reg, media_store, image_mu, lora_cat) catch |err| {
             log.err("request #{d} {s} {s} failed: {t}", .{ req_id, @tagName(method), path, err });
             return;
         };
@@ -320,6 +326,26 @@ pub fn dispatchRequestWithRuntime(
     req_id: u64,
     cancel_reg: ?*cancel_registry.CancelRegistry,
     media_store: ?*media_store_mod.MediaStore,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
+    return dispatchRequestFull(gpa, io, backend, mstore, config, req, method, path, query, stream_fd, req_id, cancel_reg, media_store, null, null);
+}
+
+fn dispatchRequestFull(
+    gpa: Allocator,
+    io: std.Io,
+    backend: LlmBackend,
+    mstore: *metrics.MetricsStore,
+    config: Config,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+    query: []const u8,
+    stream_fd: std.posix.fd_t,
+    req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
+    media_store: ?*media_store_mod.MediaStore,
+    image_mu: ?*std.Io.Mutex,
+    lora_cat: ?*lora_catalog_mod.LoraCatalog,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     const host_hdr = transport.findRequestHeader(req, "host");
     if (!transport.isAllowedHost(host_hdr, config.host, config.port)) {
@@ -521,7 +547,7 @@ pub fn dispatchRequestWithRuntime(
     }
 
     if (std.mem.startsWith(u8, path, "/v1/images/")) {
-        try image_http.dispatch(gpa, io, config.image_ctx, req, method, path, req_id, cancel_reg, media_store);
+        try image_http.dispatchWithOptions(gpa, io, config.image_ctx, req, method, path, query, stream_fd, req_id, cancel_reg, media_store, image_mu, lora_cat);
         return;
     }
 

@@ -382,7 +382,7 @@ fn formatCapabilitiesJsonWithCaps(
     const img_http = @import("image_http.zig");
     var img_buf: [img_http.max_image_backends]@import("image_gen").ImageGenBackend = undefined;
     const img_backends = config.image_ctx.listBackends(&img_buf);
-    try out.print(gpa, "\"enabled\":{},\"step_events\":true,\"loras_configured\":{},\"default_model\":", .{
+    try out.print(gpa, "\"enabled\":{},\"step_events\":true,\"previews\":true,\"region_edit\":true,\"loras_configured\":{},\"default_model\":", .{
         img_backends.len > 0,
         config.image_ctx.loras_dir != null,
     });
@@ -416,15 +416,29 @@ fn formatCapabilitiesJsonWithCaps(
             gpa,
             ",\"modes\":[\"generate\",\"edit\"],\"prompt_format\":\"{s}\"," ++
                 "\"supports_rgba\":{},\"supports_denoise\":{},\"supports_lora\":{}," ++
-                "\"supports_acceleration\":[\"dicache\",\"taylorseer\"],\"default_steps\":{d}}}",
+                "\"supports_acceleration\":[\"dicache\",\"taylorseer\"],\"default_steps\":{d}," ++
+                "\"sizes\":{{\"multiple\":{d},\"min_side\":{d},\"max_side\":{d},\"max_pixels\":{d},\"max_ratio\":{d:.1}," ++
+                "\"default\":{{\"w\":{d},\"h\":{d}}},\"presets\":[",
             .{
                 b.meta.prompt_format.asStr(),
                 b.meta.supports_rgba,
                 b.meta.supports_denoise,
                 b.meta.supports_lora,
                 b.meta.default_steps,
+                b.meta.sizes.multiple,
+                b.meta.sizes.min_side,
+                b.meta.sizes.max_side,
+                b.meta.sizes.max_pixels,
+                b.meta.sizes.max_ratio,
+                b.meta.sizes.default_w,
+                b.meta.sizes.default_h,
             },
         );
+        for (b.meta.sizes.presets, 0..) |p, pi| {
+            if (pi > 0) try out.append(gpa, ',');
+            try out.print(gpa, "{{\"aspect\":\"{s}\",\"w\":{d},\"h\":{d},\"tier\":\"{s}\"}}", .{ p.aspect, p.w, p.h, p.tier });
+        }
+        try out.appendSlice(gpa, "]}}");
     }
     try out.appendSlice(gpa, "]}}\n");
     return try out.toOwnedSlice(gpa);
@@ -438,7 +452,10 @@ pub fn handleCapabilities(
     config: Config,
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
-    const caps = backend.capabilities();
+    var caps = backend.capabilities();
+    const can_vqa = backend.hasVision() and caps.vqa_score and (backend.hasScoreVisionHook() or backend.qwen4Tokenizer() != null);
+    caps.vqa_score = can_vqa;
+    caps.vqa_score_batch = can_vqa and caps.vqa_score_batch;
     const body = try formatCapabilitiesJsonWithCaps(
         gpa,
         io,

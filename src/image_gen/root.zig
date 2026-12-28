@@ -44,6 +44,16 @@ pub const taylorseer = @import("taylorseer.zig");
 pub const dicache = @import("dicache.zig");
 /// Per-step observer hook, stage lifecycle events, and cancel helpers (`#170`).
 pub const events = @import("events.zig");
+/// Region-limited image editing helpers (latent blending & feathered compositing, `#172`).
+pub const region = @import("region.zig");
+/// See `region.Region`.
+pub const Region = region.Region;
+/// Live denoise `x0` preview decoding (Pass 1 fitted linear maps & slow-client frame dropping, `#171`).
+pub const preview = @import("preview.zig");
+/// See `preview.Mode`.
+pub const PreviewMode = preview.Mode;
+/// Official per-model noise schedules, `denoise` starting-sigma curves, and native size presets (`#177`).
+pub const schedule = @import("schedule.zig");
 /// See `events.Stage`.
 pub const Stage = events.Stage;
 /// See `events.StepEvent`.
@@ -907,6 +917,9 @@ test {
     _ = taylorseer;
     _ = dicache;
     _ = events;
+    _ = region;
+    _ = preview;
+    _ = schedule;
     _ = vae;
     _ = lora;
     _ = qwen_image21;

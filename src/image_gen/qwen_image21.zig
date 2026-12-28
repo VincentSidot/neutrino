@@ -21,6 +21,8 @@ const lora_mod = @import("lora.zig");
 const taylorseer = @import("taylorseer.zig");
 const dicache = @import("dicache.zig");
 const events = @import("events.zig");
+const region_mod = @import("region.zig");
+const schedule_mod = @import("schedule.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -79,6 +81,12 @@ pub const SampleConfig = struct {
     observer: ?events.StepObserver = null,
     /// Optional cooperative cancellation flag checked between steps (`#170`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional latent-space edit region (`#172`): cells outside are re-blended with `base_latent` each step.
+    region: ?region_mod.LatentBox = null,
+    /// Schedule curve selection (`#177`): `.legacy_shift` default preserves direct harness parity; pipeline sets `.turbo`/`.base`.
+    schedule_mode: schedule_mod.Qwen21ScheduleMode = .legacy_shift,
+    /// Optional explicit custom sigma list (`2..100` strictly decreasing values <= 1.0, `#177`).
+    custom_sigmas: ?[]const f32 = null,
 };
 
 const BlockOffsets = struct {
@@ -195,12 +203,10 @@ pub const QwenImage21Dit = struct {
             .dit = self,
             .fns = fns,
             .w_dev = w_dev,
-            .lora = null,
         };
     }
 
-    /// Ephemerally stream the 6.76 GiB base weights plus an optional ConvRot-space BF16 LoRA
-    /// into VRAM and return an RAII GPU session (`session.deinit()` restores `0 MiB` VRAM).
+    /// Ephemerally stream the base weights plus an optional single LoRA into VRAM (`#153`).
     pub fn loadSessionWithLora(
         self: *const QwenImage21Dit,
         gpa: Allocator,
@@ -208,19 +214,25 @@ pub const QwenImage21Dit = struct {
         fns: *const KernelFns,
         lora_spec: ?lora_mod.Spec,
     ) Error!Session {
+        if (lora_spec) |s| return self.loadSessionWithLoras(gpa, io, fns, &.{s});
+        return self.loadSessionWithLoras(gpa, io, fns, &.{});
+    }
+
+    /// Ephemerally stream base weights plus up to `lora.max_loras` canonically sorted LoRAs (`#176`).
+    pub fn loadSessionWithLoras(
+        self: *const QwenImage21Dit,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        lora_specs: []const lora_mod.Spec,
+    ) Error!Session {
         var sess = try self.loadSession(io, fns);
         errdefer sess.deinit();
-
-        if (lora_spec) |spec| {
-            if (spec.strength != 0.0) {
-                sess.lora = try lora_mod.DeviceLora.load(
-                    gpa,
-                    io,
-                    spec.path,
-                    spec.strength,
-                    self.vram_ceiling_bytes,
-                );
-            }
+        var sorted_buf: [lora_mod.max_loras]lora_mod.Spec = undefined;
+        const active = try lora_mod.canonicalizeSpecs(lora_specs, &sorted_buf);
+        for (active) |spec| {
+            sess.loras[sess.loras_len] = try lora_mod.DeviceLora.load(gpa, io, spec.path, spec.strength, self.vram_ceiling_bytes);
+            sess.loras_len += 1;
         }
         return sess;
     }
@@ -230,17 +242,20 @@ pub const QwenImage21Dit = struct {
         dit: *const QwenImage21Dit,
         fns: *const KernelFns,
         w_dev: DevicePtr,
-        lora: ?lora_mod.DeviceLora = null,
+        loras: [lora_mod.max_loras]lora_mod.DeviceLora = undefined,
+        loras_len: usize = 0,
 
         /// Free 100% of GPU weight and ephemeral LoRA VRAM.
         pub fn deinit(self: *Session) void {
-            if (self.lora) |*l| l.deinit();
+            for (self.loras[0..self.loras_len]) |*l| l.deinit();
             cuda.memory.free(self.w_dev) catch |err| log.warn("dit w_dev free failed: {t}", .{err});
             self.* = undefined;
         }
 
         fn maxLoraRankPad(self: *const Session) u32 {
-            return if (self.lora) |l| l.max_rank_pad else 0;
+            var m: u32 = 0;
+            for (self.loras[0..self.loras_len]) |l| m = @max(m, l.max_rank_pad);
+            return m;
         }
 
         /// Execute a single denoising forward pass (`v_pred[h_lat, w_lat, 64]`).
@@ -424,10 +439,29 @@ pub const QwenImage21Dit = struct {
                 }
             }
 
-            const full_sigmas = try computeFlowMatchSigmas(gpa, cfg.steps, cfg.shift);
+            const full_sigmas = if (cfg.custom_sigmas) |cs|
+                schedule_mod.materializeCustomSigmas(gpa, cs) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidSigmas => return error.InvalidDitShape,
+                }
+            else switch (cfg.schedule_mode) {
+                .turbo => try schedule_mod.computeQwen21TurboSigmas(gpa, cfg.steps),
+                .base => try schedule_mod.computeQwen21BaseSigmas(gpa, cfg.steps, h_lat, w_lat),
+                .legacy_shift => try schedule_mod.computeFlowMatchSigmas(gpa, cfg.steps, cfg.shift),
+            };
             defer gpa.free(full_sigmas);
             const use_img2img = base_latent != null and cfg.denoise < 1.0;
-            const sigmas = if (use_img2img) truncateSigmasForDenoise(full_sigmas, cfg.denoise) else full_sigmas;
+            const denoise_owned: ?[]f32 = if (use_img2img and (cfg.schedule_mode != .legacy_shift or cfg.custom_sigmas != null))
+                try schedule_mod.buildDenoiseSigmas(gpa, full_sigmas, cfg.denoise)
+            else
+                null;
+            defer if (denoise_owned) |d| gpa.free(d);
+            const sigmas: []const f32 = if (denoise_owned) |d|
+                d
+            else if (use_img2img)
+                truncateSigmasForDenoise(full_sigmas, cfg.denoise)
+            else
+                full_sigmas;
             const active_steps: u32 = @intCast(sigmas.len - 1);
 
             const results = try gpa.alloc([]f32, init_noises.len);
@@ -437,8 +471,10 @@ pub const QwenImage21Dit = struct {
                 gpa.free(results);
             }
 
-            const ts_cfg = if (cfg.dicache.enabled) taylorseer.Config.disabled else cfg.taylorseer;
-            const v_forecast: []f32 = if ((ts_cfg.enabled and ts_cfg.stride > 1) or cfg.dicache.enabled)
+            // Disable TaylorSeer/DiCache on region-limited edits so every step sees exact boundary context (#172).
+            const eff_dicache = if (cfg.region != null) dicache.Config.disabled else cfg.dicache;
+            const ts_cfg = if (eff_dicache.enabled or cfg.region != null) taylorseer.Config.disabled else cfg.taylorseer;
+            const v_forecast: []f32 = if ((ts_cfg.enabled and ts_cfg.stride > 1) or eff_dicache.enabled)
                 try gpa.alloc(f32, n_lat)
             else
                 &.{};
@@ -458,7 +494,7 @@ pub const QwenImage21Dit = struct {
 
                 var fc = try taylorseer.Forecaster.init(gpa, n_lat, ts_cfg);
                 defer fc.deinit(gpa);
-                var dc = try dicache.Controller.init(gpa, n_lat, cfg.dicache);
+                var dc = try dicache.Controller.init(gpa, n_lat, eff_dicache);
                 defer dc.deinit(gpa);
                 const probe_idx: u32 = dc.cfg.probeLayerIndex(num_layers);
 
@@ -510,6 +546,11 @@ pub const QwenImage21Dit = struct {
                             fc.recordFull(u, v_pred);
                             for (x, v_pred) |*xv, vp| {
                                 xv.* += dt * vp;
+                            }
+                            if (cfg.region) |lbox| {
+                                if (base_latent) |bl| {
+                                    region_mod.blendOutsideRegion(x, bl, init_noise_nhwc, sigma_next, h_lat, w_lat, latent_channels, .nhwc, lbox);
+                                }
                             }
                             if (cfg.observer) |obs| {
                                 obs.emitStep(.{
@@ -793,28 +834,29 @@ pub const QwenImage21Dit = struct {
             epilogue: u32,
             stream: ?cuda.Stream,
         ) cuda.Error!void {
-            const dl = self.lora orelse return;
-            const p = dl.blocks[layer_idx][@backingInt(proj)] orelse return;
-            if (p.scale == 0.0) return;
-            try self.fns.launchDitLoraDelta(
-                xq,
-                xs,
-                dl.dev_buf + p.a_off,
-                dl.dev_buf + p.b_off,
-                sc.lora_h_dev,
-                g_p,
-                g_t,
-                out,
-                n_rows,
-                m_cols,
-                k_dim,
-                p.rank,
-                p.rank_pad,
-                prefix_len,
-                epilogue,
-                p.scale,
-                stream,
-            );
+            for (self.loras[0..self.loras_len]) |dl| {
+                const p = dl.blocks[layer_idx][@backingInt(proj)] orelse continue;
+                if (p.scale == 0.0) continue;
+                try self.fns.launchDitLoraDelta(
+                    xq,
+                    xs,
+                    dl.dev_buf + p.a_off,
+                    dl.dev_buf + p.b_off,
+                    sc.lora_h_dev,
+                    g_p,
+                    g_t,
+                    out,
+                    n_rows,
+                    m_cols,
+                    k_dim,
+                    p.rank,
+                    p.rank_pad,
+                    prefix_len,
+                    epilogue,
+                    p.scale,
+                    stream,
+                );
+            }
         }
 
         fn launchBlockQkv(
@@ -1152,19 +1194,8 @@ fn launchCastBf16(fns: *const KernelFns, f32_ptr: DevicePtr, bf16_ptr: DevicePtr
 // Sequence / 3D RoPE / Timestep / FlowMatch Helpers
 // ============================================================================
 
-/// Compute ComfyUI-compatible `ModelSamplingFlux` FlowMatch sigma schedule
-/// (`steps + 1` values from `1.0` -> `0.0`, using `mu = exp(shift)` so `shift = 0.69`
-/// yields `[1.0, 0.9089, 0.7995, 0.6660, 0.4993, 0.2851, 0.0]`).
-pub fn computeFlowMatchSigmas(gpa: Allocator, steps: u32, shift: f32) error{OutOfMemory}![]f32 {
-    const out = try gpa.alloc(f32, steps + 1);
-    const mu: f32 = @exp(shift);
-    for (0..steps) |i| {
-        const s: f32 = 1.0 - @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
-        out[i] = (mu * s) / (1.0 + (mu - 1.0) * s);
-    }
-    out[steps] = 0.0;
-    return out;
-}
+/// Compute ComfyUI-compatible `ModelSamplingFlux` FlowMatch sigma schedule (`#177`).
+pub const computeFlowMatchSigmas = schedule_mod.computeFlowMatchSigmas;
 
 /// Truncate a descending sigma schedule (`len = steps + 1`, ending in `0.0`) for low-denoise
 /// `img2img` refinement (`denoise` in `[0.05, 1.0]`, `#112`).

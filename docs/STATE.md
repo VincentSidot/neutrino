@@ -50,19 +50,28 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
      `/v1/audio/transcriptions?mood=true`).
-   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`, `#112`, `#170`)**:
+   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
-     shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (Base/Turbo +
-     RGBA VAE + ephemeral ConvRot-space BF16 DiT LoRAs via `--image-loras-dir` /
-     `image_loras_dir`, inline `<imageN>` prompt splicing & smart `ref_resolution`
-     auto-resize) and **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE + JSON bbox)
-     simultaneously in one server via `POST /v1/images/generations`,
-     `/v1/images/edits` (`"model"` selection, low-denoise `img2img` refinement
-     `denoise` in `0.05..1.0`, single-window multi-seed macro-batching
-     `seeds`/`n` in `1..8`, opt-in `"stream": true` SSE `stage`/`step`/`image`/`done`
-     progress via `StepObserver`, and targeted `X-Request-Id` cancel via
-     `CancelRegistry` releasing `0 MiB` within 1 step), and `GET /v1/capabilities`
-     (`image.step_events = true`).
+     shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (official 8-step
+     Turbo & 40-step Base schedules, native 2K sizes up to `2752×1536` /
+     `4,300,800` px with exact `estimateDecodeVramBytes`, starting-sigma
+     `denoise`, RGBA VAE + ephemeral ConvRot-space BF16 multi-LoRA up to 4
+     canonically sorted adapters via `--image-loras-dir` / `image_loras_dir`,
+     inline `<imageN>` prompt splicing & smart `ref_resolution` auto-resize) and
+     **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE + JSON bbox) simultaneously in
+     one server via `POST /v1/images/generations`, `/v1/images/edits` (`"model"`
+     selection, `"aspect"`/`"tier"` presets, custom `"sigmas"`, region-limited
+     `[y0,x0,y1,x1]` + `"feather"` edits with bit-identical outside compositing,
+     single-window multi-seed macro-batching `seeds`/`n` in `1..8`, opt-in
+     `"stream": true` SSE `stage`/`step`/`image`/`done` progress + `0 MiB` VRAM
+     CPU `x0` linear previews `2.50 ms/step` / `0.48 %` Qwen2.1 & `6.35 ms/step`
+     / `0.87 %` Ideogram 4.6 with slow-client frame dropping, targeted
+     `X-Request-Id` cancel + zero-CPU Linux `PeerDisconnectWatcher` cancel on
+     non-stream disconnects, cross-model draw lock + `503 retry_after_ms`),
+     `GET /v1/images/loras[?model=]` & `/v1/images/loras/<id>/thumbnail` (warm
+     `(mtime,size)` metadata cache + sidecar `.json` + pre-GPU validation error
+     codes), and `GET /v1/capabilities` (`image.step_events`, `previews`,
+     `region_edit`, per-model `sizes` & `presets`).
    - **Native Local RAG (`--embed-model` / `--rerank-model` / `--rag-ttl-s`, `src/rag/`, `#145`)**:
      Shared pure-Zig NVPTX `Qwen3-0.6B` `Q8_0` (`IMMA.16832`, **9 kernels, `0`
      SASS spills**, mmap cold `embed_tokens`, packed variable-length batches)

@@ -25,18 +25,30 @@ pub const SseObserver = struct {
     io: std.Io,
     writer: *std.Io.Writer,
     cancel_flag: *std.atomic.Value(bool),
+    preview_mode: image_gen.PreviewMode = .none,
+    preview_family: ?image_gen.preview.Family = null,
+    dropper: image_gen.preview.FrameDropper = .{},
     last_tick_ms: i64,
     write_failed: bool = false,
     oom: bool = false,
     scratch: std.ArrayList(u8) = .empty,
 
-    /// Initializes a streaming observer bound to `writer` and `cancel_flag`.
-    pub fn init(gpa: Allocator, io: std.Io, writer: *std.Io.Writer, cancel_flag: *std.atomic.Value(bool)) SseObserver {
+    /// Initializes a streaming observer bound to `writer`, `cancel_flag`, and optional live preview mode.
+    pub fn init(
+        gpa: Allocator,
+        io: std.Io,
+        writer: *std.Io.Writer,
+        cancel_flag: *std.atomic.Value(bool),
+        preview_mode: image_gen.PreviewMode,
+        preview_family: ?image_gen.preview.Family,
+    ) SseObserver {
         return .{
             .gpa = gpa,
             .io = io,
             .writer = writer,
             .cancel_flag = cancel_flag,
+            .preview_mode = preview_mode,
+            .preview_family = preview_family,
             .last_tick_ms = monotonicMs(io),
         };
     }
@@ -79,17 +91,73 @@ pub const SseObserver = struct {
         const elapsed_ms: u64 = if (now_ms > self.last_tick_ms) @intCast(now_ms - self.last_tick_ms) else 0;
         self.last_tick_ms = now_ms;
 
+        var preview_opt: ?image_gen.preview.DecodedPreview = null;
+        defer if (preview_opt) |*p| p.deinit(self.gpa);
+        const prev_t0 = monotonicMs(self.io);
+        if (self.preview_mode.isEnabled()) {
+            if (self.preview_family) |fam| {
+                if (self.dropper.shouldRender(ev.step, ev.steps)) {
+                    preview_opt = image_gen.preview.renderLinearPreviewPng(self.gpa, fam, ev) catch |err| switch (err) {
+                        error.OutOfMemory => {
+                            self.oom = true;
+                            self.cancel_flag.store(true, .release);
+                            return;
+                        },
+                        error.InvalidDimensions => null,
+                    };
+                }
+            }
+        }
+
         self.scratch.clearRetainingCapacity();
         self.scratch.print(
             self.gpa,
-            "data: {{\"type\":\"step\",\"image\":{d},\"images\":{d},\"step\":{d},\"steps\":{d},\"elapsed_ms\":{d},\"cached\":{}}}\n\n",
+            "data: {{\"type\":\"step\",\"image\":{d},\"images\":{d},\"step\":{d},\"steps\":{d},\"elapsed_ms\":{d},\"cached\":{}",
             .{ ev.image, ev.images, ev.step, ev.steps, elapsed_ms, ev.cached },
         ) catch {
             self.oom = true;
             self.cancel_flag.store(true, .release);
             return;
         };
+        if (preview_opt) |prev| {
+            const b64_len = std.base64.standard.Encoder.calcSize(prev.png_bytes.len);
+            const b64 = self.gpa.alloc(u8, b64_len) catch {
+                self.oom = true;
+                self.cancel_flag.store(true, .release);
+                return;
+            };
+            defer self.gpa.free(b64);
+            _ = std.base64.standard.Encoder.encode(b64, prev.png_bytes);
+            self.scratch.print(
+                self.gpa,
+                ",\"preview\":{{\"mime\":\"image/png\",\"w\":{d},\"h\":{d},\"b64\":\"",
+                .{ prev.width, prev.height },
+            ) catch {
+                self.oom = true;
+                self.cancel_flag.store(true, .release);
+                return;
+            };
+            self.scratch.appendSlice(self.gpa, b64) catch {
+                self.oom = true;
+                self.cancel_flag.store(true, .release);
+                return;
+            };
+            self.scratch.appendSlice(self.gpa, "\"}") catch {
+                self.oom = true;
+                self.cancel_flag.store(true, .release);
+                return;
+            };
+        }
+        self.scratch.appendSlice(self.gpa, "}\n\n") catch {
+            self.oom = true;
+            self.cancel_flag.store(true, .release);
+            return;
+        };
         self.flushScratch();
+        if (preview_opt != null and !self.write_failed) {
+            const prev_t1 = monotonicMs(self.io);
+            self.dropper.recordCostMs(if (prev_t1 > prev_t0) @intCast(prev_t1 - prev_t0) else 0);
+        }
     }
 
     fn flushScratch(self: *SseObserver) void {
@@ -105,7 +173,13 @@ pub const SseObserver = struct {
     }
 };
 
-/// Executes `backend.generateBatch` and streams `stage`, `step`, `image`, and `done`/`error` SSE events (`#170`).
+/// Applied LoRA id + strength echoed in SSE `done` and JSON responses (`#176`).
+pub const AppliedLora = struct {
+    id: []const u8,
+    strength: f32,
+};
+
+/// Executes `backend.generateBatch` and streams `stage`, `step`, `image`, and `done`/`error` SSE events (`#170`, `#171`).
 pub fn runStreamingRequest(
     gpa: Allocator,
     io: std.Io,
@@ -114,8 +188,25 @@ pub fn runStreamingRequest(
     writer: *std.Io.Writer,
     cancel_flag: *std.atomic.Value(bool),
     media_store: ?*media_store_mod.MediaStore,
+    preview_mode: image_gen.PreviewMode,
 ) Allocator.Error!void {
-    var obs = SseObserver.init(gpa, io, writer, cancel_flag);
+    return runStreamingRequestWithLoras(gpa, io, backend, base_req, writer, cancel_flag, media_store, preview_mode, &.{});
+}
+
+/// Executes `backend.generateBatch` and streams SSE events including applied `loras` in `done` (`#176`).
+pub fn runStreamingRequestWithLoras(
+    gpa: Allocator,
+    io: std.Io,
+    backend: image_gen.ImageGenBackend,
+    base_req: image_gen.pipeline.GenerateRequest,
+    writer: *std.Io.Writer,
+    cancel_flag: *std.atomic.Value(bool),
+    media_store: ?*media_store_mod.MediaStore,
+    preview_mode: image_gen.PreviewMode,
+    applied_loras: []const AppliedLora,
+) Allocator.Error!void {
+    const fam = image_gen.preview.Family.fromFamilyName(backend.meta.family);
+    var obs = SseObserver.init(gpa, io, writer, cancel_flag, preview_mode, fam);
     defer obs.deinit();
 
     var req = base_req;
@@ -155,9 +246,16 @@ pub fn runStreamingRequest(
     obs.scratch.clearRetainingCapacity();
     try obs.scratch.print(
         gpa,
-        "data: {{\"type\":\"done\",\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}}}}\n\n",
+        "data: {{\"type\":\"done\",\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}},\"loras\":[",
         .{ res.te_ms, res.dit_ms, res.vae_ms, total_ms },
     );
+    for (applied_loras, 0..) |al, i| {
+        if (i > 0) try obs.scratch.append(gpa, ',');
+        try obs.scratch.appendSlice(gpa, "{\"id\":");
+        try openai.appendJsonString(gpa, &obs.scratch, al.id);
+        try obs.scratch.print(gpa, ",\"strength\":{d:.2}}}", .{al.strength});
+    }
+    try obs.scratch.appendSlice(gpa, "]}\n\n");
     writer.writeAll(obs.scratch.items) catch return;
     writer.flush() catch return;
 }
@@ -256,7 +354,7 @@ const MockImagePipeline = struct {
     fn generateBatch(raw: *anyopaque, gpa: Allocator, io: std.Io, req: image_gen.pipeline.GenerateRequest) image_gen.pipeline.Error!image_gen.pipeline.GenerateBatchResult {
         const self: *MockImagePipeline = @ptrCast(@alignCast(raw));
         const stages = [_]image_gen.Stage{ .waiting, .encode, .denoise, .decode };
-        var dummy_lat = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
+        var dummy_lat: [4 * 64]f32 = @splat(0.1);
 
         for (stages) |st| {
             if (req.observer) |obs| obs.emitStage(st);
@@ -343,7 +441,7 @@ test "image_sse framing preserves exact event order (stage -> step -> image -> d
         .width = 64,
         .height = 64,
         .seeds = &seeds,
-    }, &w, &flag, &ms);
+    }, &w, &flag, &ms, .none);
 
     const out = buf[0..w.end];
     const p_wait = std.mem.find(u8, out, "\"type\":\"stage\",\"stage\":\"waiting\"").?;
@@ -387,7 +485,7 @@ test "image_sse targeted cancel via CancelRegistry aborts in every stage and rel
             .prompt = "cancel test",
             .width = 64,
             .height = 64,
-        }, &w, &flag, null);
+        }, &w, &flag, null, .none);
 
         const out = buf[0..w.end];
         try std.testing.expect(std.mem.find(u8, out, "\"type\":\"error\",\"message\":\"cancelled\"") != null);
@@ -414,7 +512,7 @@ test "image_sse targeted cancel via CancelRegistry aborts in every stage and rel
         .prompt = "mid step cancel",
         .width = 64,
         .height = 64,
-    }, &w, &flag, null);
+    }, &w, &flag, null, .none);
     try std.testing.expectEqual(@as(u32, 2), mock.steps_executed);
     try std.testing.expectEqual(@as(u32, 0), mock.vram_leases_held);
     try std.testing.expect(std.mem.find(u8, buf[0..w.end], "\"type\":\"error\",\"message\":\"cancelled\"") != null);
@@ -433,7 +531,7 @@ test "image_sse client disconnect flips cancel_flag and aborts within one step (
         .prompt = "disconnect test",
         .width = 64,
         .height = 64,
-    }, &w, &flag, null);
+    }, &w, &flag, null, .none);
     try std.testing.expect(flag.load(.acquire));
     try std.testing.expect(mock.steps_executed <= 1);
     try std.testing.expectEqual(@as(u32, 0), mock.vram_leases_held);
@@ -451,8 +549,27 @@ test "image_sse handles OOM cleanly with zero memory leaks (#170)" {
                 .prompt = "oom test",
                 .width = 64,
                 .height = 64,
-            }, &w, &flag, null);
+            }, &w, &flag, null, .linear);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runner.run, .{});
+}
+
+test "image_sse embeds live preview PNG in step events when preview=linear/auto (#171)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var mock: MockImagePipeline = .{ .steps = 2, .n_images = 1 };
+    var flag = std.atomic.Value(bool).init(false);
+
+    var buf: [16384]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try runStreamingRequest(gpa, io, mock.asBackend(), .{
+        .prompt = "preview test",
+        .width = 32,
+        .height = 32,
+    }, &w, &flag, null, .auto);
+
+    const out = buf[0..w.end];
+    try std.testing.expect(std.mem.find(u8, out, "\"preview\":{\"mime\":\"image/png\",\"w\":4,\"h\":4,\"b64\":\"iVBORw0KGgo") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"type\":\"done\"") != null);
 }

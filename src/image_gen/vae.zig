@@ -196,6 +196,21 @@ pub const QwenImage21Vae = struct {
         return outs[0];
     }
 
+    /// Estimates peak GPU VRAM bytes required by `decodeBatch` for `(h_lat, w_lat)` (`#177`).
+    pub fn estimateDecodeVramBytes(self: *const QwenImage21Vae, h_lat: u32, w_lat: u32) u64 {
+        const h_img: u32 = h_lat * 16;
+        const w_img: u32 = w_lat * 16;
+        const peak_elems: u64 = @max(
+            @as(u64, h_img) * w_img * 288,
+            @as(u64, h_lat) * w_lat * 3456,
+        );
+        const buf_bytes: u64 = alignUp(peak_elems * @sizeOf(f32), 256);
+        const stage_save_elems: u64 = @as(u64, h_lat * 8) * (w_lat * 8) * 576;
+        const stage_save_bytes: u64 = alignUp(@max(stage_save_elems, @as(u64, h_lat * 4) * (w_lat * 4) * 1152) * @sizeOf(f32), 256);
+        const w_bytes = alignUp(self.dec.total_bytes, 256);
+        return w_bytes + buf_bytes * 3 + stage_save_bytes;
+    }
+
     /// Decode a batch of latents (`[h_lat, w_lat, 64]` f32 each) in ONE VRAM allocation & ONE
     /// decoder weight upload (`#112`). Frees 100% of VRAM before returning.
     pub fn decodeBatch(

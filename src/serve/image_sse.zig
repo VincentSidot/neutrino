@@ -15,6 +15,7 @@ const std = @import("std");
 const image_gen = @import("image_gen");
 const openai = @import("openai.zig");
 const transport = @import("http_transport.zig");
+const image_errors = @import("image_errors.zig");
 const media_store_mod = @import("media_store.zig");
 const cancel_registry = @import("cancel_registry.zig");
 
@@ -260,23 +261,8 @@ pub fn runStreamingRequestWithSse(
     var res = backend.generateBatch(gpa, io, req) catch |err| {
         if (obs.oom) return error.OutOfMemory;
         if (obs.write_failed) return;
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (err == error.VramTooSmall) {
-            try writeVramTooSmallEvent(gpa, &obs.scratch, sse, shortage_ptr.*);
-            return;
-        }
-        if (err == error.VramLimitExceeded) {
-            obs.scratch.clearRetainingCapacity();
-            try obs.scratch.appendSlice(gpa, "data: {\"type\":\"error\",\"code\":\"gpu_busy\",\"message\":\"image generation waiting for GPU VRAM\",\"retry_after_ms\":2000}\n\n");
-            _ = sse.writeAndFlush(obs.scratch.items);
-            return;
-        }
-        var msg_buf: [128]u8 = undefined;
-        const msg = if (err == error.Cancelled)
-            "cancelled"
-        else
-            std.mem.print(&msg_buf, "image generation failed: {t}", .{err}) catch "image generation failed";
-        try writeErrorEvent(gpa, &obs.scratch, sse, msg);
+        if (err == error.OutOfMemory and shortage_ptr.stage == null and shortage_ptr.need_mib == 0) return error.OutOfMemory;
+        try image_errors.writeSseError(gpa, &obs.scratch, sse, err, .{ .vram_shortage = shortage_ptr.* });
         return;
     };
     defer res.deinit(gpa);
@@ -357,21 +343,6 @@ fn writeImageEvent(
     return sse.writeAndFlush(scratch.items);
 }
 
-fn writeVramTooSmallEvent(
-    gpa: Allocator,
-    scratch: *std.ArrayList(u8),
-    sse: transport.SseWriter,
-    s: image_gen.vram_plan.VramShortage,
-) Allocator.Error!void {
-    scratch.clearRetainingCapacity();
-    try scratch.print(
-        gpa,
-        "data: {{\"type\":\"error\",\"code\":\"vram_too_small\",\"message\":\"requested image size exceeds available GPU VRAM\",\"need_mib\":{d},\"available_mib\":{d},\"max_pixels_now\":{d}}}\n\n",
-        .{ s.need_mib, s.available_mib, s.max_pixels_now },
-    );
-    _ = sse.writeAndFlush(scratch.items);
-}
-
 fn writeErrorEvent(
     gpa: Allocator,
     scratch: *std.ArrayList(u8),
@@ -379,7 +350,7 @@ fn writeErrorEvent(
     msg: []const u8,
 ) Allocator.Error!void {
     scratch.clearRetainingCapacity();
-    try scratch.appendSlice(gpa, "data: {\"type\":\"error\",\"message\":");
+    try scratch.appendSlice(gpa, "data: {\"type\":\"error\",\"code\":\"cancelled\",\"message\":");
     try openai.appendJsonString(gpa, scratch, msg);
     try scratch.appendSlice(gpa, "}\n\n");
     _ = sse.writeAndFlush(scratch.items);
@@ -555,7 +526,7 @@ test "image_sse targeted cancel via CancelRegistry aborts in every stage and rel
         }, &w, &flag, null, .none);
 
         const out = buf[0..w.end];
-        try std.testing.expect(std.mem.find(u8, out, "\"type\":\"error\",\"message\":\"cancelled\"") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"type\":\"error\",\"code\":\"cancelled\",\"message\":\"image generation cancelled\"") != null);
         try std.testing.expect(std.mem.find(u8, out, "\"type\":\"done\"") == null);
         try std.testing.expectEqual(@as(u32, 0), mock.vram_leases_held);
     }
@@ -582,7 +553,7 @@ test "image_sse targeted cancel via CancelRegistry aborts in every stage and rel
     }, &w, &flag, null, .none);
     try std.testing.expectEqual(@as(u32, 2), mock.steps_executed);
     try std.testing.expectEqual(@as(u32, 0), mock.vram_leases_held);
-    try std.testing.expect(std.mem.find(u8, buf[0..w.end], "\"type\":\"error\",\"message\":\"cancelled\"") != null);
+    try std.testing.expect(std.mem.find(u8, buf[0..w.end], "\"type\":\"error\",\"code\":\"cancelled\",\"message\":\"image generation cancelled\"") != null);
 }
 
 test "image_sse client disconnect flips cancel_flag and aborts within one step (#170)" {

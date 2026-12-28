@@ -127,6 +127,7 @@ test {
     _ = @import("vram_arbiter_test.zig");
     _ = audio_http;
     _ = image_http;
+    _ = @import("image_errors.zig");
     _ = lora_catalog;
     _ = @import("image_http_test.zig");
     _ = image_sse;

@@ -12,11 +12,13 @@
 
 const std = @import("std");
 const image_gen = @import("image_gen");
+const vision = @import("vision");
 const openai = @import("openai.zig");
 const transport = @import("http_transport.zig");
 const media_store_mod = @import("media_store.zig");
 const cancel_registry = @import("cancel_registry.zig");
 const image_sse = @import("image_sse.zig");
+const image_errors = @import("image_errors.zig");
 const lora_catalog = @import("lora_catalog.zig");
 const Allocator = std.mem.Allocator;
 
@@ -150,10 +152,6 @@ const ParsedImageRequest = struct {
     fn batchCount(self: *const ParsedImageRequest) usize {
         return if (self.seeds_len > 0) self.seeds_len else @as(usize, self.n);
     }
-};
-
-const busy_headers = transport.json_headers ++ [_]std.http.Header{
-    .{ .name = "retry-after", .value = "2" },
 };
 
 /// Dispatches `/v1/images/*` requests cleanly without bloating `src/serve/http.zig`.
@@ -430,9 +428,42 @@ fn handleImageRequest(
         return;
     }
     if (params.region != null and ref_slices.items.len == 0) {
-        try respondJsonError(gpa, req, .bad_request, "`region` edit requires a source image in `images` or `image` on /v1/images/edits");
+        try respondPreLockImageError(gpa, req, params.stream, error.InvalidRegion, .{});
         return;
     }
+
+    // Early request & image-header validation BEFORE acquiring `draw_mu` or emitting any SSE `stage` event (`#181`).
+    if (params.region) |reg| {
+        reg.validate() catch {
+            try respondPreLockImageError(gpa, req, params.stream, error.InvalidRegion, .{});
+            return;
+        };
+    }
+    var src0_dims: ?vision.image.ImageDimensions = null;
+    for (ref_slices.items, 0..) |img_bytes, ri| {
+        const dims = vision.image.peekDimensions(img_bytes) catch |err| {
+            try respondPreLockImageError(gpa, req, params.stream, err, .{});
+            return;
+        };
+        if (ri == 0) src0_dims = dims;
+    }
+    if (params.region != null) {
+        if (src0_dims) |d| {
+            if (d.width != params.width or d.height != params.height) {
+                try respondPreLockImageError(gpa, req, params.stream, error.RegionSizeMismatch, .{
+                    .expected_w = d.width,
+                    .expected_h = d.height,
+                    .got_w = params.width,
+                    .got_h = params.height,
+                });
+                return;
+            }
+        }
+    }
+    image_gen.schedule.validateSize(backend.meta.sizes, params.width, params.height) catch {
+        try respondPreLockImageError(gpa, req, params.stream, error.InvalidDimensions, .{});
+        return;
+    };
 
     var derived_seeds: [max_batch_seeds]u64 = undefined;
     const req_seeds: []const u64 = if (params.seeds_len > 0)
@@ -512,38 +543,14 @@ fn handleImageRequest(
     }
 
     var res = backend.generateBatch(gpa, io, gen_req) catch |err| {
-        if (err == error.VramTooSmall) {
-            var body_buf: [320]u8 = undefined;
-            const body_json = std.mem.print(
-                &body_buf,
-                "{{\"error\":{{\"code\":\"vram_too_small\",\"message\":\"requested image size exceeds available GPU VRAM\",\"need_mib\":{d},\"available_mib\":{d},\"max_pixels_now\":{d}}}}}\n",
-                .{ vram_shortage.need_mib, vram_shortage.available_mib, vram_shortage.max_pixels_now },
-            ) catch "{\"error\":{\"code\":\"vram_too_small\",\"message\":\"requested image size exceeds available GPU VRAM\"}}\n";
-            try req.respond(body_json, .{ .status = .insufficient_storage, .extra_headers = &json_headers });
-            return;
-        }
-        if (err == error.VramLimitExceeded) {
-            try req.respond(
-                "{\"error\":{\"code\":\"gpu_busy\",\"message\":\"image generation waiting for GPU VRAM\",\"retry_after_ms\":2000}}\n",
-                .{ .status = .service_unavailable, .extra_headers = &busy_headers },
-            );
-            return;
-        }
-        const status: std.http.Status = switch (err) {
-            error.InvalidDimensions, error.InvalidPrompt, error.InvalidRegion, error.RegionSizeMismatch, error.InvalidImage, error.UnsupportedFormat, error.InvalidLoraShape, error.UnsupportedLoraFormat => .bad_request,
-            error.Cancelled => .request_timeout,
-            else => .internal_server_error,
-        };
-        var msg_buf: [128]u8 = undefined;
-        const msg = if (err == error.Cancelled)
-            "image generation cancelled"
-        else if (err == error.RegionSizeMismatch)
-            "region edit requires output size to equal source image size"
-        else if (err == error.InvalidRegion)
-            "invalid region box (expected [y0, x0, y1, x1] in 0..1000 with y0 < y1 and x0 < x1)"
-        else
-            std.mem.print(&msg_buf, "image generation failed: {t}", .{err}) catch "image generation failed";
-        try respondJsonError(gpa, req, status, msg);
+        if (err == error.OutOfMemory and vram_shortage.stage == null and vram_shortage.need_mib == 0) return error.OutOfMemory;
+        try image_errors.respondHttpError(gpa, req, err, .{
+            .vram_shortage = vram_shortage,
+            .expected_w = if (src0_dims) |d| d.width else 0,
+            .expected_h = if (src0_dims) |d| d.height else 0,
+            .got_w = params.width,
+            .got_h = params.height,
+        });
         return;
     };
     defer res.deinit(gpa);
@@ -600,6 +607,30 @@ fn handleImageRequest(
             try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
         },
     }
+}
+
+fn respondPreLockImageError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    stream: bool,
+    err: image_gen.pipeline.Error,
+    details: image_errors.ErrorDetails,
+) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
+    if (stream) {
+        var stream_buf: [1024]u8 = undefined;
+        var bw = try req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &transport.sse_headers,
+            },
+        });
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(gpa);
+        try image_errors.writeSseError(gpa, &scratch, .{ .body_writer = &bw }, err, details);
+        bw.end() catch return;
+        return;
+    }
+    try image_errors.respondHttpError(gpa, req, err, details);
 }
 
 const ParseImageError = error{

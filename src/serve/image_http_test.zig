@@ -100,20 +100,34 @@ const MockImageState = struct {
 };
 
 fn buildSizedEditBody(gpa: Allocator, target_len: usize, stream: bool) ![]u8 {
-    // Prefix + suffix wrap a valid base64 string whose decoded length fills target_len exactly.
+    // Prefix + suffix wrap a valid base64 PNG header + padding whose total HTTP body fills target_len exactly.
+    // 24-byte PNG IHDR header (1024x1024) encodes to exactly 32 base64 chars so #181 pre-lock header validation passes.
+    const png_hdr_24 = [_]u8{
+        0x89, 'P',  'N',  'G',  0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00,
+    };
+    var png_hdr_b64: [32]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&png_hdr_b64, &png_hdr_24);
+
     const stream_str = if (stream) "true" else "false";
     const prefix = try gpa.print("{{\"prompt\":\"retouch\",\"stream\":{s},\"image\":\"", .{stream_str});
     defer gpa.free(prefix);
     const suffix = "\"}";
     const overhead = prefix.len + suffix.len;
-    const pad_len = if (target_len > overhead) target_len - overhead else 4;
+    const pad_len = if (target_len > overhead) target_len - overhead else 32;
     // Base64 string of length multiple of 4 (`'A'` decodes cleanly to zeros); adjust extra JSON spaces for exact target_len.
     const b64_len = (pad_len / 4) * 4;
     const rem_spaces = pad_len - b64_len;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, prefix);
-    try out.appendNTimes(gpa, 'A', b64_len);
+    if (b64_len >= png_hdr_b64.len) {
+        try out.appendSlice(gpa, &png_hdr_b64);
+        try out.appendNTimes(gpa, 'A', b64_len - png_hdr_b64.len);
+    } else {
+        try out.appendNTimes(gpa, 'A', b64_len);
+    }
     try out.appendSlice(gpa, "\"");
     try out.appendNTimes(gpa, ' ', rem_spaces);
     try out.append(gpa, '}');
@@ -923,12 +937,17 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
                 .meta = .{ .family = "Qwen-Image-2.1", .default_steps = 8, .sizes = image_gen.schedule.qwen21_sizes },
                 .generateFn = gen,
                 .maxPixelsNowFn = maxPix,
+                .maxPixelsNowEditFn = maxPixEdit,
             };
         }
 
         fn maxPix(raw: *anyopaque) u64 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return if (self.avail_bytes >= 12_000 << 20) 4_227_072 else 1_048_576;
+        }
+
+        fn maxPixEdit(_: *anyopaque) u64 {
+            return 786_432;
         }
 
         fn gen(
@@ -943,6 +962,7 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
                 self.avail_bytes,
                 .{ .dit_bytes = need_bytes, .decode_bytes = 1800 << 20 },
                 maxPix(raw),
+                maxPixEdit(raw),
                 req.vram_shortage,
             );
             _ = self.steps_run.fetchAdd(1, .monotonic);
@@ -973,15 +993,17 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
     try std.testing.expect(std.mem.find(u8, r507, "\"need_mib\":13500") != null);
     try std.testing.expect(std.mem.find(u8, r507, "\"available_mib\":10000") != null);
     try std.testing.expect(std.mem.find(u8, r507, "\"max_pixels_now\":1048576") != null);
+    try std.testing.expect(std.mem.find(u8, r507, "\"max_pixels_now_edit\":786432") != null);
 
-    // 2. Streaming oversized request -> structured SSE error with code/need_mib/available_mib/max_pixels_now.
+    // 2. Streaming oversized request -> structured SSE error with code/need_mib/available_mib/max_pixels_now/max_pixels_now_edit.
     const rsse = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"prompt\":\"big\",\"width\":2048,\"height\":2048,\"stream\":true}");
     defer gpa.free(rsse);
     try std.testing.expect(std.mem.find(u8, rsse, "\"type\":\"error\",\"code\":\"vram_too_small\"") != null);
     try std.testing.expect(std.mem.find(u8, rsse, "\"max_pixels_now\":1048576") != null);
+    try std.testing.expect(std.mem.find(u8, rsse, "\"max_pixels_now_edit\":786432") != null);
     try std.testing.expectEqual(@as(u32, 0), mock.steps_run.load(.acquire));
 
-    // 3. capabilities.image.models[].sizes.max_pixels_now reports live available max pixels!
+    // 3. capabilities.image.models[].sizes exposes BOTH max_pixels_now AND max_pixels_now_edit!
     const control_http = @import("control_http.zig");
     const caps_json = try control_http.formatCapabilitiesJson(
         gpa,
@@ -992,7 +1014,7 @@ test "oversized image returns 507 vram_too_small in <100ms before step 0, and ca
         .{ .image_ctx = ctx },
     );
     defer gpa.free(caps_json);
-    try std.testing.expect(std.mem.find(u8, caps_json, "\"max_pixels\":4300800,\"max_pixels_now\":1048576") != null);
+    try std.testing.expect(std.mem.find(u8, caps_json, "\"max_pixels\":4300800,\"max_pixels_now\":1048576,\"max_pixels_now_edit\":786432") != null);
 }
 
 test "decode refused once then accepted finishes with 1 DiT run and streams multi-seed images live (#178, #179)" {
@@ -1084,4 +1106,59 @@ test "decode refused once then accepted finishes with 1 DiT run and streams mult
     const first_img0 = std.mem.find(u8, resp, "\"type\":\"image\",\"image\":0").?;
     try std.testing.expect(std.mem.find(u8, resp[first_img0 + 1 ..], "\"type\":\"image\",\"image\":0") == null);
     try std.testing.expect(std.mem.find(u8, resp, "\"type\":\"done\"") != null);
+}
+
+test "region edit size mismatch is refused before draw_mu with zero stage events and identical code/dims (#181)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock: MockImageState = .{};
+    const ctx: image_http.ImageContext = .{ .backend = mock.asBackend() };
+
+    // Minimal valid 24-byte PNG header declaring 1264x848 dimensions (no pixel data needed for header peek!).
+    var png_hdr = [_]u8{
+        0x89, 'P',  'N',  'G',  0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x04, 0xf0, // 1264
+        0x00, 0x00, 0x03, 0x50, // 848
+    };
+    const b64_len = std.base64.standard.Encoder.calcSize(png_hdr.len);
+    const b64 = try gpa.alloc(u8, b64_len);
+    defer gpa.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, &png_hdr);
+
+    // 1. Plain HTTP: 400 region_size_mismatch with expected 1264x848, got 2528x1696, 0 backend calls.
+    const body_plain = try gpa.print(
+        "{{\"prompt\":\"add moon\",\"width\":2528,\"height\":1696,\"region\":[80,550,400,900],\"images\":[\"{s}\"]}}",
+        .{b64},
+    );
+    defer gpa.free(body_plain);
+    const r_plain = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/edits", body_plain);
+    defer gpa.free(r_plain);
+    try std.testing.expect(std.mem.startsWith(u8, r_plain, "HTTP/1.1 400 "));
+    try std.testing.expect(std.mem.find(u8, r_plain, "\"code\":\"region_size_mismatch\"") != null);
+    try std.testing.expect(std.mem.find(u8, r_plain, "\"expected\":{\"w\":1264,\"h\":848}") != null);
+    try std.testing.expect(std.mem.find(u8, r_plain, "\"got\":{\"w\":2528,\"h\":1696}") != null);
+    try std.testing.expectEqual(@as(u32, 0), mock.calls.load(.acquire));
+
+    // 2. Streamed SSE: SAME code/message/expected/got, ZERO `"type":"stage"` events, 0 backend calls!
+    const body_stream = try gpa.print(
+        "{{\"prompt\":\"add moon\",\"width\":2528,\"height\":1696,\"region\":[80,550,400,900],\"images\":[\"{s}\"],\"stream\":true}}",
+        .{b64},
+    );
+    defer gpa.free(body_stream);
+    const r_sse = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/edits", body_stream);
+    defer gpa.free(r_sse);
+    try std.testing.expect(std.mem.find(u8, r_sse, "\"type\":\"stage\"") == null);
+    try std.testing.expect(std.mem.find(u8, r_sse, "\"type\":\"error\",\"code\":\"region_size_mismatch\"") != null);
+    try std.testing.expect(std.mem.find(u8, r_sse, "\"expected\":{\"w\":1264,\"h\":848}") != null);
+    try std.testing.expect(std.mem.find(u8, r_sse, "\"got\":{\"w\":2528,\"h\":1696}") != null);
+    try std.testing.expectEqual(@as(u32, 0), mock.calls.load(.acquire));
+
+    // 3. Unreadable image bytes -> refused before draw_mu with ZERO stage events.
+    const r_bad_img = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/edits", "{\"prompt\":\"fix\",\"images\":[\"Tk9UX0FOX0lNQUdF\"],\"stream\":true}");
+    defer gpa.free(r_bad_img);
+    try std.testing.expect(std.mem.find(u8, r_bad_img, "\"type\":\"stage\"") == null);
+    try std.testing.expect(std.mem.find(u8, r_bad_img, "\"code\":\"unsupported_image_format\"") != null);
+    try std.testing.expectEqual(@as(u32, 0), mock.calls.load(.acquire));
 }

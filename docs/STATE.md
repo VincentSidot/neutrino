@@ -50,7 +50,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
      `/v1/audio/transcriptions?mood=true`).
-   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`)**:
+   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`, `#181`, `#182`, `#183`, `#184`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
      shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (official 8-step
      Turbo & 40-step Base schedules, native 2K sizes up to `2752×1536` /
@@ -60,30 +60,43 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      vs monolithic / `52.11 dB` vs ComfyUI, double-buffered async stage weight
      streaming, starting-sigma `denoise`, ephemeral ConvRot-space BF16 multi-LoRA
      up to 4 canonically sorted adapters via `--image-loras-dir` /
-     `image_loras_dir`, inline `<imageN>` prompt splicing & smart `ref_resolution`
-     auto-resize) and **Ideogram 4.6** (**streamed & 2D overlapping tiled
-     `Flux.2` VAE with 2-pass global `GroupNorm32`** peaking at **`1,272 MiB`
-     VRAM** at 1K/`2048×2048`/`2752×1536` — `10.2×` below `13 GiB` monolithic —
+     `image_loras_dir` with full weight + `max_rank_pad` VRAM accounting, inline
+     `<imageN>` prompt splicing & smart `ref_resolution` auto-resize) and
+     **Ideogram 4.6** (**streamed & 2D overlapping tiled `Flux.2` VAE with 2-pass
+     global `GroupNorm32`** peaking at **`1,272 MiB` VRAM** at
+     1K/`2048×2048`/`2752×1536` — `10.2×` below `13 GiB` monolithic —
      **`PSNR 56.43 dB`** vs monolithic at 1K & `66.72 dB` vs ComfyUI at 256,
      13-tap TE + JSON bbox) simultaneously in one server via
      `POST /v1/images/generations`, `/v1/images/edits` (`"model"` selection,
-     `"aspect"`/`"tier"` presets, custom `"sigmas"`, region-limited
-     `[y0,x0,y1,x1]` + `"feather"` edits with bit-identical outside compositing,
-     single-window multi-seed macro-batching `seeds`/`n` in `1..8`, opt-in
-     `"stream": true` **live two-level flushed SSE** via shared `SseWriter` across
-     `image_sse` & `vram_events` with pre-lock `stage: "queued"` + `10 s` `: ping`
-     keep-alives + immediate per-image `onImageFn` flushing + `0 MiB` VRAM CPU
-     `x0` linear previews `2.50 ms/step` / `0.48 %` Qwen2.1 & `6.35 ms/step` /
-     `0.87 %` Ideogram 4.6 with slow-client frame dropping, targeted
-     `X-Request-Id` cancel + zero-CPU Linux `PeerDisconnectWatcher` cancel on
-     queued/non-stream disconnects, **pre-flight per-stage VRAM check** returning
-     HTTP **`507 vram_too_small`** with `{need_mib, available_mib, max_pixels_now}`
+     `"aspect"`/`"tier"` presets, custom `"sigmas"`, **cropped native-resolution
+     region edits** (`<= 60 %` box -> padded `>= 1 MP` 16-aligned crop, inward
+     latent mask, inward-only adaptive feather + outlier-rejected per-edge border
+     color matching; RTX 3090 `1695 MHz` `2528×1696` dusk edit **`14.46 s`**,
+     `11,672 MiB` peak delta vs `19.5 GiB` full-frame, **`0` outside pixel diffs**,
+     `0.000/255` mean border jump, `2752×1536` scene **`13.43 s`**, full-frame
+     `316×212` live previews), single-window multi-seed macro-batching `seeds`/`n`
+     in `1..8`, opt-in `"stream": true` **live two-level flushed SSE** via shared
+     `SseWriter` across `image_sse` & `vram_events` with pre-lock `stage: "queued"`
+     + `10 s` `: ping` keep-alives + immediate per-image `onImageFn` flushing +
+     `0 MiB` VRAM CPU `x0` linear previews `2.50 ms/step` / `0.48 %` Qwen2.1 &
+     `6.35 ms/step` / `0.87 %` Ideogram 4.6 with slow-client frame dropping,
+     targeted `X-Request-Id` cancel + zero-CPU Linux `PeerDisconnectWatcher`
+     cancel on queued/non-stream disconnects, **unified canonical `image_errors`
+     mapping** across plain HTTP & SSE with pre-lock header-only image/region/LoRA
+     validation (`region_size_mismatch` with `{expected, got}` before any `stage`
+     event), **whole-job `VramArbiter.setGrowHold` inhibiting LLM MoE regrowth**
+     across all image stages + 1-shot stage-start OOM retry with `+512 MiB`
+     headroom & `{stage, need_mib, available_mib}` reporting, **pre-flight
+     per-stage VRAM check** returning HTTP **`507 vram_too_small`** with
+     `{stage, need_mib, available_mib, max_pixels_now, max_pixels_now_edit}`
      before step 0, **decode VRAM wait+retry keeping latents in RAM** without
      re-denoising, cross-model draw lock + `503 gpu_busy retry_after_ms`),
      `GET /v1/images/loras[?model=]` & `/v1/images/loras/<id>/thumbnail` (warm
-     `(mtime,size)` metadata cache + sidecar `.json` + pre-GPU validation error
-     codes), and `GET /v1/capabilities` (`image.step_events`, `previews`,
-     `region_edit`, per-model `sizes` incl. live `max_pixels_now` & `presets`).
+     `(mtime,size)` metadata cache, sidecar-or-stem `title`, optional
+     `trained_as` training name, full `file` path on disk, & pre-GPU validation
+     error codes), and `GET /v1/capabilities` (`image.step_events`, `previews`,
+     `region_edit`, per-model `sizes` incl. live `max_pixels_now`,
+     `max_pixels_now_edit` & `presets`).
    - **Native Local RAG (`--embed-model` / `--rerank-model` / `--rag-ttl-s`, `src/rag/`, `#145`)**:
      Shared pure-Zig NVPTX `Qwen3-0.6B` `Q8_0` (`IMMA.16832`, **9 kernels, `0`
      SASS spills**, mmap cold `embed_tokens`, packed variable-length batches)

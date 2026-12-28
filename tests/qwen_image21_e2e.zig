@@ -8,6 +8,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const image_gen = @import("image_gen");
+const vision = @import("vision");
 
 const kernel_image: [:0]const u8 = @embedFile("image_gen_kernel_image");
 const te_path = "/home/vsidot/probe/ComfyUI/models/text_encoders/qwen3vl_8b_int8_convrot.safetensors";
@@ -728,5 +729,360 @@ test "#176 Multi-LoRA GPU bit-exact + #177 official 8-step Turbo 2048x2048 / 275
         });
     }
     const vram_end = try usedVramMiB();
+    try testing.expect(vram_end - vram_base < 256.0);
+}
+
+fn buildDuskSky4MpPng(gpa: std.mem.Allocator, w: u32, h: u32) ![]u8 {
+    // Smooth twilight dusk gradient at top + dark mountain silhouette & warm sunset glow at bottom.
+    const rgba = try gpa.alloc(f32, @as(usize, w) * h * 4);
+    defer gpa.free(rgba);
+    const wf: f32 = @floatFromInt(w);
+    const hf: f32 = @floatFromInt(h);
+    for (0..h) |y| {
+        const ty: f32 = @as(f32, @floatFromInt(y)) / hf;
+        // Dusk sky: deep indigo at top -> dusty violet -> muted rose near horizon.
+        const sky_r = 0.09 + 0.36 * std.math.pow(f32, ty, 2.2);
+        const sky_g = 0.11 + 0.16 * std.math.pow(f32, ty, 1.8);
+        const sky_b = 0.28 + 0.14 * (1.0 - @abs(ty - 0.55) * 1.4);
+        for (0..w) |x| {
+            const tx: f32 = @as(f32, @floatFromInt(x)) / wf;
+            const ridge = 0.72 + 0.08 * @sin(tx * 7.5 + 0.4) + 0.04 * @cos(tx * 19.0);
+            const idx = (y * w + x) * 4;
+            if (ty > ridge) {
+                // Dark foreground hills.
+                rgba[idx + 0] = 0.04 * 2.0 - 1.0;
+                rgba[idx + 1] = 0.05 * 2.0 - 1.0;
+                rgba[idx + 2] = 0.09 * 2.0 - 1.0;
+            } else {
+                rgba[idx + 0] = std.math.clamp(sky_r, 0.0, 1.0) * 2.0 - 1.0;
+                rgba[idx + 1] = std.math.clamp(sky_g, 0.0, 1.0) * 2.0 - 1.0;
+                rgba[idx + 2] = std.math.clamp(sky_b, 0.0, 1.0) * 2.0 - 1.0;
+            }
+            rgba[idx + 3] = 1.0;
+        }
+    }
+    return image_gen.png.encodeFromRgbaF32(gpa, rgba, w, h, .rgb);
+}
+
+fn inspectRegionOutput(
+    src_rgb: []const u8,
+    out_rgb: []const u8,
+    w: u32,
+    h: u32,
+    pb: image_gen.region.PixelBox,
+) struct { outside_diffs: usize, inside_mean_diff: f64, border_mean_jump: f64, border_max_jump: u8 } {
+    var outside_diffs: usize = 0;
+    var inside_sum: f64 = 0.0;
+    var inside_cnt: usize = 0;
+    for (0..h) |y| {
+        const in_y = y >= pb.y0 and y < pb.y1;
+        for (0..w) |x| {
+            const in_x = x >= pb.x0 and x < pb.x1;
+            const i = (y * w + x) * 3;
+            const d0: i32 = @as(i32, out_rgb[i + 0]) - @as(i32, src_rgb[i + 0]);
+            const d1: i32 = @as(i32, out_rgb[i + 1]) - @as(i32, src_rgb[i + 1]);
+            const d2: i32 = @as(i32, out_rgb[i + 2]) - @as(i32, src_rgb[i + 2]);
+            if (in_x and in_y) {
+                inside_sum += @as(f64, @floatFromInt(@abs(d0) + @abs(d1) + @abs(d2)));
+                inside_cnt += 3;
+            } else if (d0 != 0 or d1 != 0 or d2 != 0) {
+                outside_diffs += 1;
+            }
+        }
+    }
+    // Measure 1-px seam jump across all 4 region edges (just inside vs just outside).
+    var jump_sum: f64 = 0.0;
+    var jump_cnt: usize = 0;
+    var max_jump: u8 = 0;
+    const sample_pair = struct {
+        fn add(a: []const u8, b: []const u8, sum: *f64, cnt: *usize, mx: *u8) void {
+            for (0..3) |c| {
+                const d: u8 = @intCast(@abs(@as(i32, a[c]) - @as(i32, b[c])));
+                sum.* += @floatFromInt(d);
+                cnt.* += 1;
+                if (d > mx.*) mx.* = d;
+            }
+        }
+    }.add;
+    if (pb.y0 > 0) {
+        for (pb.x0..pb.x1) |x| {
+            const idx_in = (@as(usize, pb.y0) * w + x) * 3;
+            const idx_out = (@as(usize, pb.y0 - 1) * w + x) * 3;
+            sample_pair(out_rgb[idx_in..][0..3], out_rgb[idx_out..][0..3], &jump_sum, &jump_cnt, &max_jump);
+        }
+    }
+    if (pb.y1 < h) {
+        for (pb.x0..pb.x1) |x| {
+            const idx_in = (@as(usize, pb.y1 - 1) * w + x) * 3;
+            const idx_out = (@as(usize, pb.y1) * w + x) * 3;
+            sample_pair(out_rgb[idx_in..][0..3], out_rgb[idx_out..][0..3], &jump_sum, &jump_cnt, &max_jump);
+        }
+    }
+    if (pb.x0 > 0) {
+        for (pb.y0..pb.y1) |y| {
+            const idx_in = (y * w + pb.x0) * 3;
+            const idx_out = (y * w + (pb.x0 - 1)) * 3;
+            sample_pair(out_rgb[idx_in..][0..3], out_rgb[idx_out..][0..3], &jump_sum, &jump_cnt, &max_jump);
+        }
+    }
+    if (pb.x1 < w) {
+        for (pb.y0..pb.y1) |y| {
+            const idx_in = (y * w + (pb.x1 - 1)) * 3;
+            const idx_out = (y * w + pb.x1) * 3;
+            sample_pair(out_rgb[idx_in..][0..3], out_rgb[idx_out..][0..3], &jump_sum, &jump_cnt, &max_jump);
+        }
+    }
+    return .{
+        .outside_diffs = outside_diffs,
+        .inside_mean_diff = if (inside_cnt > 0) inside_sum / @as(f64, @floatFromInt(inside_cnt)) else 0.0,
+        .border_mean_jump = if (jump_cnt > 0) jump_sum / @as(f64, @floatFromInt(jump_cnt)) else 0.0,
+        .border_max_jump = max_jump,
+    };
+}
+
+test "#182 cropped 4MP region edit A/B + #183 multi-LoRA grow_hold stability" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tok_dir = "/home/vsidot/probe/ComfyUI/comfy/text_encoders/qwen25_tokenizer";
+    const lora_a = "/home/vsidot/probe/ComfyUI/models/loras/qwen21/grainscape_qwen21.safetensors";
+    const lora_b = "/home/vsidot/probe/ComfyUI/models/loras/qwen21/lenovo_qwen21.safetensors";
+
+    try cuda.init();
+    const dev = try cuda.Device.get(0);
+    const ctx = try cuda.Context.create(dev, .{});
+    defer ctx.destroy() catch |err| std.debug.print("ctx.destroy failed: {t}\n", .{err});
+
+    const vram_base = try usedVramMiB();
+
+    // Track VramHooks grow_hold lifecycle and peak stage requests (#183).
+    const HookSpy = struct {
+        hold_active: bool = false,
+        hold_sets: u32 = 0,
+        hold_clears: u32 = 0,
+        acquires_while_held: u32 = 0,
+        acquires_outside_hold: u32 = 0,
+        max_need_bytes: u64 = 0,
+        peak_vram_mib: f64 = 0.0,
+
+        fn acquire(raw: *anyopaque, need: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.hold_active) self.acquires_while_held += 1 else self.acquires_outside_hold += 1;
+            if (need > self.max_need_bytes) self.max_need_bytes = need;
+            if (usedVramMiB()) |m| {
+                if (m > self.peak_vram_mib) self.peak_vram_mib = m;
+            } else |_| {
+                // Best-effort peak VRAM sampling.
+            }
+            return true;
+        }
+        fn release(raw: *anyopaque, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (usedVramMiB()) |m| {
+                if (m > self.peak_vram_mib) self.peak_vram_mib = m;
+            } else |_| {
+                // Best-effort peak VRAM sampling.
+            }
+        }
+        fn setGrowHold(raw: *anyopaque, hold: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (hold) {
+                self.hold_sets += 1;
+                self.hold_active = true;
+            } else {
+                self.hold_clears += 1;
+                self.hold_active = false;
+            }
+        }
+        fn available(_: *anyopaque) u64 {
+            return 22 * 1024 * 1024 * 1024;
+        }
+        fn asHook(self: *@This()) cuda.transfer.ResourceHook {
+            return .{
+                .ctx = self,
+                .acquireFn = acquire,
+                .releaseFn = release,
+                .maxAvailableBytesFn = available,
+                .setGrowHoldFn = setGrowHold,
+            };
+        }
+    };
+    var spy: HookSpy = .{};
+
+    var pipe = try image_gen.QwenImage21Pipeline.open(gpa, io, kernel_image, .{
+        .te_path = te_path,
+        .dit_path = dit_path,
+        .vae_path = vae_path,
+        .tokenizer_dir = tok_dir,
+        .vram_hooks = spy.asHook(),
+    });
+    defer pipe.deinit(gpa);
+
+    // 1. #182: 4 MP (2528x1696) dusk sky region edit [80, 550, 400, 900], A/B global_ref=false vs true.
+    const w: u32 = 2528;
+    const h: u32 = 1696;
+    const reg: image_gen.region.Region = .{ .y0 = 80, .x0 = 550, .y1 = 400, .x1 = 900 };
+    const pb = reg.toPixelBox(w, h);
+    const src_png = try buildDuskSky4MpPng(gpa, w, h);
+    defer gpa.free(src_png);
+    var src_rgb = try vision.image.decode(gpa, src_png);
+    defer src_rgb.deinit(gpa);
+
+    const PreviewSpy = struct {
+        gpa: std.mem.Allocator,
+        count: u32 = 0,
+        last_w: u32 = 0,
+        last_h: u32 = 0,
+        last_png: ?[]u8 = null,
+        peak_vram_mib: f64 = 0.0,
+        fn onStep(raw: *anyopaque, ev: image_gen.StepEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (usedVramMiB()) |m| {
+                if (m > self.peak_vram_mib) self.peak_vram_mib = m;
+            } else |_| {
+                // Best-effort peak VRAM sampling.
+            }
+            var p = image_gen.preview.renderLinearPreviewPng(self.gpa, .qwen21, ev) catch return;
+            self.count += 1;
+            self.last_w = p.width;
+            self.last_h = p.height;
+            if (self.last_png) |old| self.gpa.free(old);
+            self.last_png = p.png_bytes;
+            p.png_bytes = &.{};
+        }
+        fn deinit(self: *@This()) void {
+            if (self.last_png) |b| self.gpa.free(b);
+        }
+    };
+
+    const refs = [_][]const u8{src_png};
+    {
+        spy = .{};
+        var pspy: PreviewSpy = .{ .gpa = gpa };
+        defer pspy.deinit();
+        const obs: image_gen.StepObserver = .{ .ctx = &pspy, .onStepFn = PreviewSpy.onStep };
+
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var res = try pipe.generate(gpa, io, .{
+            .prompt = "add a glowing golden crescent moon in the dusk sky",
+            .width = w,
+            .height = h,
+            .seed = 18242,
+            .steps = 8,
+            .ref_images = &refs,
+            .region = reg,
+            .observer = obs,
+        });
+        defer res.deinit(gpa);
+        const wall_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+
+        try testing.expectEqual(@as(u32, 1), spy.hold_sets);
+        try testing.expectEqual(@as(u32, 1), spy.hold_clears);
+        try testing.expect(!spy.hold_active);
+        try testing.expectEqual(@as(u32, 0), spy.acquires_outside_hold);
+        try testing.expectEqual(@as(u32, 8), pspy.count);
+        // Full-frame proportion preview: 2528/8 = 316, 1696/8 = 212!
+        try testing.expectEqual(@as(u32, w / 8), pspy.last_w);
+        try testing.expectEqual(@as(u32, h / 8), pspy.last_h);
+
+        var out_rgb = try vision.image.decode(gpa, res.png_bytes);
+        defer out_rgb.deinit(gpa);
+        try testing.expectEqual(w, out_rgb.width);
+        try testing.expectEqual(h, out_rgb.height);
+
+        const stats = inspectRegionOutput(src_rgb.pixels, out_rgb.pixels, w, h, pb);
+        const peak_vram = @max(spy.peak_vram_mib, pspy.peak_vram_mib);
+        const out_path = "zig-out/ref_image21/e2e_182_dusk_v2.png";
+        const f = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, res.png_bytes, 0);
+        if (pspy.last_png) |pp| {
+            const pf = try std.Io.Dir.cwd().createFile(io, "zig-out/ref_image21/e2e_182_dusk_preview.png", .{});
+            defer pf.close(io);
+            try pf.writePositionalAll(io, pp, 0);
+        }
+        std.debug.print(
+            "\n[#182 4MP dusk cropped] wall={d:.0} ms (TE={d:.0} DiT={d:.0} VAE={d:.0}) | peak_vram={d:.0} MiB (delta={d:.0} MiB) | preview={d}x{d} | outside_diff={d} | inside_mean={d:.2}/255 | border_jump mean={d:.3}/255 max={d}/255 -> {s}\n",
+            .{ wall_ms, res.te_ms, res.dit_ms, res.vae_ms, peak_vram, peak_vram - vram_base, pspy.last_w, pspy.last_h, stats.outside_diffs, stats.inside_mean_diff, stats.border_mean_jump, stats.border_max_jump, out_path },
+        );
+        try testing.expectEqual(@as(usize, 0), stats.outside_diffs);
+        try testing.expect(stats.border_mean_jump < 1.0);
+        try testing.expect(stats.inside_mean_diff > 1.0);
+    }
+
+    // 2. #182 on real 4.23 MP textured scene (`e2e_177_2752x1536.png`) if present!
+    if (std.Io.Dir.cwd().openFile(io, "zig-out/ref_image21/e2e_177_2752x1536.png", .{})) |rf| {
+        defer rf.close(io);
+        const rlen: usize = @intCast(try rf.length(io));
+        const rbytes = try gpa.alloc(u8, rlen);
+        defer gpa.free(rbytes);
+        _ = try rf.readPositionalAll(io, rbytes, 0);
+        var rsrc = try vision.image.decode(gpa, rbytes);
+        defer rsrc.deinit(gpa);
+        const reg2: image_gen.region.Region = .{ .y0 = 100, .x0 = 600, .y1 = 460, .x1 = 940 };
+        const pb2 = reg2.toPixelBox(rsrc.width, rsrc.height);
+        const refs2 = [_][]const u8{rbytes};
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var res = try pipe.generate(gpa, io, .{
+            .prompt = "add a small glowing ringed planet in the background",
+            .width = rsrc.width,
+            .height = rsrc.height,
+            .seed = 18299,
+            .steps = 8,
+            .ref_images = &refs2,
+            .region = reg2,
+        });
+        defer res.deinit(gpa);
+        const wall_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+        var out_rgb = try vision.image.decode(gpa, res.png_bytes);
+        defer out_rgb.deinit(gpa);
+        const stats = inspectRegionOutput(rsrc.pixels, out_rgb.pixels, rsrc.width, rsrc.height, pb2);
+        const out_path = "zig-out/ref_image21/e2e_182_scene_v2.png";
+        const f = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, res.png_bytes, 0);
+        std.debug.print(
+            "[#182 4.2MP scene cropped] wall={d:.0} ms (DiT={d:.0}) | outside_diff={d} | inside_mean={d:.2}/255 | border_jump mean={d:.3}/255 max={d}/255 -> {s}\n",
+            .{ wall_ms, res.dit_ms, stats.outside_diffs, stats.inside_mean_diff, stats.border_mean_jump, stats.border_max_jump, out_path },
+        );
+        try testing.expectEqual(@as(usize, 0), stats.outside_diffs);
+    } else |_| {
+        // Optional local scene fixture not present; dusk-sky test above already validated #182.
+    }
+
+    // 3. #183: 1728x1152 multi-LoRA run verifying grow_hold + LoRA VRAM reservation + 0 MiB leak.
+    spy = .{};
+    const lspecs = [_]image_gen.lora.Spec{
+        .{ .path = lora_a, .strength = 0.6 },
+        .{ .path = lora_b, .strength = 0.4 },
+    };
+    const lora_est = try image_gen.lora.estimateVramMany(gpa, io, &lspecs);
+    var res_lora = try pipe.generate(gpa, io, .{
+        .prompt = "cinematic street portrait at dusk, warm film grain",
+        .width = 1728,
+        .height = 1152,
+        .seed = 18301,
+        .steps = 8,
+        .loras = &lspecs,
+    });
+    defer res_lora.deinit(gpa);
+    const vram_end = try usedVramMiB();
+    std.debug.print(
+        "[#183 1728x1152 2xLoRA] TE={d:.0} DiT={d:.0} VAE={d:.0} ms | lora_est={d:.1} MiB (max_rank_pad={d}) | max_reserved={d:.0} MiB | end_delta={d:.1} MiB\n",
+        .{
+            res_lora.te_ms,
+            res_lora.dit_ms,
+            res_lora.vae_ms,
+            @as(f64, @floatFromInt(lora_est.weight_bytes)) / (1024.0 * 1024.0),
+            lora_est.max_rank_pad,
+            @as(f64, @floatFromInt(spy.max_need_bytes)) / (1024.0 * 1024.0),
+            vram_end - vram_base,
+        },
+    );
+    try testing.expectEqual(@as(u32, 1), spy.hold_sets);
+    try testing.expectEqual(@as(u32, 1), spy.hold_clears);
+    try testing.expect(!spy.hold_active);
+    try testing.expectEqual(@as(u32, 0), spy.acquires_outside_hold);
+    try testing.expect(lora_est.weight_bytes > 50 * 1024 * 1024);
     try testing.expect(vram_end - vram_base < 256.0);
 }

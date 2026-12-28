@@ -92,6 +92,7 @@ pub fn configure(b: *std.Build, ctx: Context) void {
                 .{ .name = "cuda", .module = ctx.cuda_mod },
                 .{ .name = "image_gen", .module = ctx.image_gen_mod },
                 .{ .name = "tokenizer", .module = ctx.tokenizer_mod },
+                .{ .name = "vision", .module = ctx.vision_mod },
             },
         });
         mod.addAnonymousImport("image_gen_kernel_image", .{ .root_source_file = ctx.image_gen_image });

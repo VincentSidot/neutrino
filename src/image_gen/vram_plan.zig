@@ -20,11 +20,18 @@ pub const default_decode_retry_attempts: u32 = 60;
 /// Sleep interval between decode VRAM retry attempts in milliseconds.
 pub const default_decode_retry_sleep_ms: u32 = 250;
 
-/// Structured diagnostics populated when pre-flight rejects a request with `error.VramTooSmall` (`#178`).
+/// Extra VRAM headroom requested on a stage-start allocation retry (`#183`).
+pub const stage_retry_extra_bytes: u64 = 512 * 1024 * 1024;
+/// Sleep interval (ms) before retrying a failed stage-start allocation (`#183`).
+pub const stage_retry_sleep_ms: u32 = 250;
+
+/// Structured diagnostics populated on `VramTooSmall`, `VramLimitExceeded`, or stage `OutOfMemory` (`#178`, `#182`, `#183`).
 pub const VramShortage = struct {
     need_mib: u64 = 0,
     available_mib: u64 = 0,
     max_pixels_now: u64 = 0,
+    max_pixels_now_edit: u64 = 0,
+    stage: ?events.Stage = null,
 };
 
 /// Worst-case VRAM requirement across all sequential stages of one image generation request (`#178`).
@@ -37,6 +44,24 @@ pub const StageBudget = struct {
     /// Maximum single-stage VRAM footprint (stages run sequentially with `0 MiB` between them).
     pub fn peakBytes(self: StageBudget) u64 {
         return @max(@max(self.encode_bytes, self.te_bytes), @max(self.dit_bytes, self.decode_bytes));
+    }
+
+    /// Returns the stage responsible for `peakBytes()` (`#183`).
+    pub fn peakStage(self: StageBudget) events.Stage {
+        var best: u64 = self.dit_bytes;
+        var st: events.Stage = .denoise;
+        if (self.decode_bytes > best) {
+            best = self.decode_bytes;
+            st = .decode;
+        }
+        if (self.te_bytes > best) {
+            best = self.te_bytes;
+            st = .encode;
+        }
+        if (self.encode_bytes > best) {
+            st = .encode;
+        }
+        return st;
     }
 };
 
@@ -59,12 +84,13 @@ pub fn queryAvailableVramBytes(hooks: ?cuda.transfer.ResourceHook, ceiling_bytes
     }
 }
 
-/// Verifies that every stage in `budget` can fit inside `avail_bytes` BEFORE denoising starts (`#178`).
-/// Populates `shortage_out` with exact MiB & `max_pixels_now` and returns `error.VramTooSmall` when it cannot fit.
+/// Verifies that every stage in `budget` can fit inside `avail_bytes` BEFORE denoising starts (`#178`, `#182`, `#183`).
+/// Populates `shortage_out` with exact MiB, stage, `max_pixels_now`, and `max_pixels_now_edit` on refusal.
 pub fn checkPreflight(
     avail_bytes: u64,
     budget: StageBudget,
     max_pixels_now: u64,
+    max_pixels_now_edit: u64,
     shortage_out: ?*VramShortage,
 ) error{VramTooSmall}!void {
     const peak = budget.peakBytes();
@@ -74,9 +100,31 @@ pub fn checkPreflight(
                 .need_mib = ceilMib(peak),
                 .available_mib = avail_bytes >> 20,
                 .max_pixels_now = max_pixels_now,
+                .max_pixels_now_edit = max_pixels_now_edit,
+                .stage = budget.peakStage(),
             };
         }
         return error.VramTooSmall;
+    }
+}
+
+/// Records stage-specific VRAM shortage diagnostics when a stage fails with `OutOfMemory` / `VramLimitExceeded` (`#183`).
+pub fn recordStageFailure(
+    shortage_out: ?*VramShortage,
+    stage: events.Stage,
+    need_bytes: u64,
+    avail_bytes: u64,
+    max_pixels_now: u64,
+    max_pixels_now_edit: u64,
+) void {
+    if (shortage_out) |out| {
+        out.* = .{
+            .need_mib = ceilMib(need_bytes),
+            .available_mib = avail_bytes >> 20,
+            .max_pixels_now = max_pixels_now,
+            .max_pixels_now_edit = max_pixels_now_edit,
+            .stage = stage,
+        };
     }
 }
 
@@ -173,6 +221,73 @@ pub fn maxPixelsNowIdeogram46(
     return computeMaxPixelsNow(schedule.ideogram46_sizes, avail, &ctx, Ctx.peak);
 }
 
+/// Computes live `max_pixels_now_edit` for `Qwen-Image-2.1` (1 full-size reference + encode + DiT + decode, `#182`).
+pub fn maxPixelsNowEditQwen21(
+    dit: *const dit_mod.QwenImage21Dit,
+    vae: *const vae_mod.QwenImage21Vae,
+    hooks: ?cuda.transfer.ResourceHook,
+    ceiling_bytes: u64,
+    te_cached: bool,
+) u64 {
+    const Ctx = struct {
+        dit: *const dit_mod.QwenImage21Dit,
+        vae: *const vae_mod.QwenImage21Vae,
+        te_cached: bool,
+        fn peak(raw: *const anyopaque, w: u32, h: u32) u64 {
+            const c: *const @This() = @ptrCast(@alignCast(raw));
+            const h_lat = h / 16;
+            const w_lat = w / 16;
+            const ref = [_]dit_mod.RefLatent{.{ .data = &.{}, .h_lat = h_lat, .w_lat = w_lat }};
+            const enc_b = c.vae.estimateEncodeVramBytes(h, w) + stage_margin_bytes;
+            const dit_b = c.dit.estimateSessionVramBytes(h_lat, w_lat, 128, &ref, true, 0, 0) + stage_margin_bytes;
+            const dec_b = c.vae.estimateDecodeVramBytes(h_lat, w_lat) + stage_margin_bytes;
+            const te_b: u64 = if (c.te_cached) 0 else te_lease_bytes;
+            return @max(@max(enc_b, te_b), @max(dit_b, dec_b));
+        }
+    };
+    const ctx: Ctx = .{ .dit = dit, .vae = vae, .te_cached = te_cached };
+    const avail = queryAvailableVramBytes(hooks, ceiling_bytes);
+    return computeMaxPixelsNow(schedule.qwen21_sizes, avail, &ctx, Ctx.peak);
+}
+
+/// Computes live `max_pixels_now_edit` for `Ideogram 4.6` (1 full-size reference + encode + DiT + decode, `#182`).
+pub fn maxPixelsNowEditIdeogram46(
+    dit: *const ideogram_mod.Ideogram46Dit,
+    vae: *const flux2_vae_mod.Flux2Vae,
+    hooks: ?cuda.transfer.ResourceHook,
+    ceiling_bytes: u64,
+    te_cached: bool,
+) u64 {
+    const Ctx = struct {
+        dit: *const ideogram_mod.Ideogram46Dit,
+        vae: *const flux2_vae_mod.Flux2Vae,
+        te_cached: bool,
+        fn peak(raw: *const anyopaque, w: u32, h: u32) u64 {
+            const c: *const @This() = @ptrCast(@alignCast(raw));
+            const h_lat = h / 16;
+            const w_lat = w / 16;
+            const ref = [_]ideogram_mod.RefLatent{.{ .data = &.{}, .h_lat = h_lat, .w_lat = w_lat }};
+            const enc_b = c.vae.estimateEncodeVramBytes(h, w) + stage_margin_bytes;
+            const dit_b = c.dit.estimateSessionVramBytes(h_lat, w_lat, 128, &ref) + stage_margin_bytes;
+            const dec_b = c.vae.estimateDecodeVramBytes(h_lat, w_lat) + stage_margin_bytes;
+            const te_b: u64 = if (c.te_cached) 0 else te_lease_bytes;
+            return @max(@max(enc_b, te_b), @max(dit_b, dec_b));
+        }
+    };
+    const ctx: Ctx = .{ .dit = dit, .vae = vae, .te_cached = te_cached };
+    const avail = queryAvailableVramBytes(hooks, ceiling_bytes);
+    return computeMaxPixelsNow(schedule.ideogram46_sizes, avail, &ctx, Ctx.peak);
+}
+
+/// Waits briefly for MoE slabs to finish freeing before retrying a failed stage-start allocation (`#183`).
+pub fn waitBeforeStageRetry(io: std.Io, cancel_flag: ?*const std.atomic.Value(bool)) error{Cancelled}!void {
+    try events.checkCancel(cancel_flag);
+    io.sleep(std.Io.Duration.fromMilliseconds(stage_retry_sleep_ms), .awake) catch |err| {
+        log.debug("stage retry sleep interrupted: {t}", .{err});
+    };
+    try events.checkCancel(cancel_flag);
+}
+
 /// Acquires VRAM for VAE decode with bounded wait/retry so a transient VRAM spike
 /// NEVER discards already-denoised latents held in host RAM (`#178`).
 pub fn acquireDecodeWithRetry(
@@ -220,13 +335,15 @@ test "checkPreflight rejects oversized requests before step 0 with shortage deta
     };
     try std.testing.expectError(
         error.VramTooSmall,
-        checkPreflight(10_000 << 20, budget, 1_048_576, &shortage),
+        checkPreflight(10_000 << 20, budget, 1_048_576, 786_432, &shortage),
     );
     try std.testing.expectEqual(@as(u64, 12800), shortage.need_mib);
     try std.testing.expectEqual(@as(u64, 10000), shortage.available_mib);
     try std.testing.expectEqual(@as(u64, 1_048_576), shortage.max_pixels_now);
+    try std.testing.expectEqual(@as(u64, 786_432), shortage.max_pixels_now_edit);
+    try std.testing.expectEqual(@as(?events.Stage, .denoise), shortage.stage);
 
-    try checkPreflight(13_000 << 20, budget, 4_227_072, &shortage);
+    try checkPreflight(13_000 << 20, budget, 4_227_072, 2_097_152, &shortage);
 }
 
 test "computeMaxPixelsNow scales smoothly with available VRAM (#178)" {
@@ -244,6 +361,23 @@ test "computeMaxPixelsNow scales smoothly with available VRAM (#178)" {
     // Intermediate budget (10 GiB -> 2 GiB slack -> ~2.09M pixels) -> between 1 MP and 3 MP.
     const mid = computeMaxPixelsNow(schedule.qwen21_sizes, 10_000 << 20, &dummy, linear_model.peak);
     try std.testing.expect(mid >= 1_500_000 and mid <= 2_200_000);
+
+    // Edit budget (2x per-pixel cost for ref+target KV) is strictly smaller than t2i budget at same VRAM,
+    // and any square size <= max_pixels_now_edit fits while the next 16-aligned square above exceeds avail (#182).
+    const edit_model = struct {
+        fn peak(_: *const anyopaque, w: u32, h: u32) u64 {
+            const pix: u64 = @as(u64, w) * h;
+            return (8000 << 20) + pix * 2048;
+        }
+    };
+    const avail_edit: u64 = 10_500 << 20;
+    const max_edit = computeMaxPixelsNow(schedule.qwen21_sizes, avail_edit, &dummy, edit_model.peak);
+    const max_t2i = computeMaxPixelsNow(schedule.qwen21_sizes, avail_edit, &dummy, linear_model.peak);
+    try std.testing.expect(max_edit > 0 and max_edit < max_t2i);
+    const side_ok: u32 = (@as(u32, @intFromFloat(@sqrt(@as(f64, @floatFromInt(max_edit))))) / 16) * 16;
+    try std.testing.expect(edit_model.peak(&dummy, side_ok, side_ok) <= avail_edit);
+    const side_over: u32 = side_ok + 16;
+    try std.testing.expect(edit_model.peak(&dummy, side_over, side_over) > avail_edit);
 }
 
 test "acquireDecodeWithRetry retries transient refusal without failing (#178)" {

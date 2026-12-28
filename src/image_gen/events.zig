@@ -23,6 +23,22 @@ pub const Stage = enum(u8) {
     }
 };
 
+/// Full-frame context used by `preview.renderLinearPreviewPng` to composite a cropped
+/// region edit's live step preview back into full-image proportions (`#182`).
+pub const RegionPreviewOverlay = struct {
+    full_w: u32,
+    full_h: u32,
+    crop_x0: u32,
+    crop_y0: u32,
+    /// Core edited region pixel box `[x0, x1) x [y0, y1)` in full-image coordinates.
+    reg_x0: u32,
+    reg_y0: u32,
+    reg_x1: u32,
+    reg_y1: u32,
+    /// Pre-downscaled source thumbnail (`[full_h/8, full_w/8, 3]` u8 RGB).
+    src_thumb_rgb: []const u8,
+};
+
 /// Host-side latent snapshot passed to `StepObserver.onStepFn` after each Euler update (`#170`).
 pub const StepEvent = struct {
     /// 0-based index of the current seed image within a macro-batch.
@@ -45,6 +61,8 @@ pub const StepEvent = struct {
     w_lat: u32,
     /// True when this step used cached/forecast velocity (TaylorSeer or DiCache).
     cached: bool = false,
+    /// Optional full-frame overlay for cropped region edits (`#182`).
+    region_overlay: ?RegionPreviewOverlay = null,
 };
 
 /// Completed PNG image payload passed to `StepObserver.onImageFn` as each image finishes VAE decode (`#179`).

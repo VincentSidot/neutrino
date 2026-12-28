@@ -34,6 +34,8 @@ pub const ResourceHook = struct {
     /// Optional probe returning the maximum VRAM bytes currently acquirable
     /// under the card ceiling (free headroom + reclaimable elastic/idle memory, `#178`).
     maxAvailableBytesFn: ?*const fn (ctx: *anyopaque) u64 = null,
+    /// Optional hold inhibiting MoE slab regrowth across multi-stage jobs (e.g. image gen, `#183`).
+    setGrowHoldFn: ?*const fn (ctx: *anyopaque, hold: bool) void = null,
 
     /// Acquire `need_bytes` through this hook.
     pub fn acquire(self: ResourceHook, need_bytes: u64) bool {
@@ -49,6 +51,11 @@ pub const ResourceHook = struct {
     pub fn maxAvailableBytes(self: ResourceHook) ?u64 {
         const f = self.maxAvailableBytesFn orelse return null;
         return f(self.ctx);
+    }
+
+    /// Inhibit (`true`) or re-enable (`false`) elastic MoE regrowth during a multi-stage job (`#183`).
+    pub fn setGrowHold(self: ResourceHook, hold: bool) void {
+        if (self.setGrowHoldFn) |f| f(self.ctx, hold);
     }
 };
 

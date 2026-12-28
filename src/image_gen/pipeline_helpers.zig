@@ -3,8 +3,95 @@
 
 const std = @import("std");
 const vision = @import("vision");
+const events = @import("events.zig");
+const png = @import("png.zig");
+const region_mod = @import("region.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Wraps a `StepObserver` to attach full-frame `RegionPreviewOverlay` onto cropped region step events (`#182`).
+pub const CropPreviewObserver = struct {
+    inner: events.StepObserver,
+    overlay: events.RegionPreviewOverlay,
+
+    /// Returns a `StepObserver` delegating stage/image callbacks directly and enriching step events.
+    pub fn asStepObserver(self: *CropPreviewObserver) events.StepObserver {
+        return .{
+            .ctx = self,
+            .onStepFn = onStep,
+            .onStageFn = onStage,
+            .onImageFn = onImage,
+        };
+    }
+
+    fn onStep(raw: *anyopaque, ev: events.StepEvent) void {
+        const self: *CropPreviewObserver = @ptrCast(@alignCast(raw));
+        var enriched = ev;
+        enriched.region_overlay = self.overlay;
+        self.inner.emitStep(enriched);
+    }
+
+    fn onStage(raw: *anyopaque, stage: events.Stage) void {
+        const self: *CropPreviewObserver = @ptrCast(@alignCast(raw));
+        self.inner.emitStage(stage);
+    }
+
+    fn onImage(raw: *anyopaque, ev: events.ImageEvent) void {
+        const self: *CropPreviewObserver = @ptrCast(@alignCast(raw));
+        self.inner.emitImage(ev);
+    }
+};
+
+/// Shared per-image VAE decode callback encoding each decoded image (and optional cropped/full region
+/// composite) into PNG bytes and flushing it live via `StepObserver.onImageFn` (`#179`, `#182`).
+pub fn DecodePngSink(comptime BatchItemT: type, comptime ErrT: type, comptime is_rgba_m11: bool) type {
+    return struct {
+        gpa: Allocator,
+        width: u32,
+        height: u32,
+        rgba_out: bool,
+        region: ?region_mod.Region,
+        crop: region_mod.PixelBox,
+        region_src: ?[]const u8,
+        seeds: []const u64,
+        observer: ?events.StepObserver,
+        cancel_flag: ?*const std.atomic.Value(bool),
+        items: []BatchItemT,
+        encoded: *usize,
+        err: ?ErrT = null,
+
+        /// Callback invoked by `decodeBatchWithSink` for each decoded image (`#179`, `#182`).
+        pub fn onImg(raw: *anyopaque, idx: usize, decoded: []const f32) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            if (c.err != null) return;
+            events.checkCancel(c.cancel_flag) catch |e| {
+                c.err = e;
+                return e;
+            };
+            const png_bytes = if (c.region) |reg| blk_reg: {
+                if (is_rgba_m11) {
+                    const fmt: png.Format = if (c.rgba_out) .rgba else .rgb;
+                    const comp = try region_mod.compositeCropRgbaF32ToU8(c.gpa, decoded, c.region_src.?, c.width, c.height, c.crop, reg, fmt);
+                    defer c.gpa.free(comp);
+                    break :blk_reg try png.encodeFromU8(c.gpa, comp, c.width, c.height, fmt);
+                } else {
+                    const comp = try region_mod.compositeCropRgb01F32ToU8(c.gpa, decoded, c.region_src.?, c.width, c.height, c.crop, reg);
+                    defer c.gpa.free(comp);
+                    break :blk_reg try png.encodeFromU8(c.gpa, comp, c.width, c.height, .rgb);
+                }
+            } else if (is_rgba_m11)
+                try png.encodeFromRgbaF32(c.gpa, decoded, c.width, c.height, if (c.rgba_out) .rgba else .rgb)
+            else
+                try png.encodeFromRgb01F32(c.gpa, decoded, c.width, c.height);
+
+            c.items[idx] = .{ .png_bytes = png_bytes, .seed = c.seeds[idx] };
+            c.encoded.* = idx + 1;
+            if (c.observer) |obs| {
+                obs.emitImage(.{ .image = @intCast(idx), .seed = c.seeds[idx], .width = c.width, .height = c.height, .png_bytes = png_bytes });
+            }
+        }
+    };
+}
 
 fn sampleBilinearRgb01(rgb: vision.image.RgbImage, x_f: f32, y_f: f32) [3]f32 {
     const max_x: f32 = @floatFromInt(rgb.width - 1);
@@ -136,4 +223,248 @@ test "bilinear resize helpers preserve constant images and output exact ranges (
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), rgba[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), rgba[2], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), rgba[3], 1e-5);
+}
+
+const tokenizer = @import("tokenizer");
+const te_mod = @import("qwen3vl.zig");
+const vae_mod = @import("vae.zig");
+
+const system_prefix = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n";
+const assistant_suffix = "<|im_end|>\n<|im_start|>assistant\n";
+
+/// Host-RAM single-entry prompt conditioning cache (`<= 16 MiB`, `#86`).
+pub const PromptCondCache = struct {
+    /// Hard host-RAM cap (`16 MiB`, covers both Qwen-Image-2.1 and 13-tap Ideogram 4.6 prompts).
+    pub const max_cached_bytes: usize = 16 * 1024 * 1024;
+
+    /// Borrowed view returned on cache hit (valid until the next `storeOwned`/`deinit`).
+    pub const Hit = struct {
+        hidden: []const f32,
+        n_tokens: u32,
+        dim: u32,
+    };
+
+    hash: u64 = 0,
+    tokens: []u32 = &.{},
+    hidden: []f32 = &.{},
+    n_tokens: u32 = 0,
+    dim: u32 = 0,
+
+    /// Free owned token key and cached conditioning tensor.
+    pub fn deinit(self: *PromptCondCache, gpa: Allocator) void {
+        if (self.tokens.len > 0) gpa.free(self.tokens);
+        if (self.hidden.len > 0) gpa.free(self.hidden);
+        self.* = .{};
+    }
+
+    /// Look up cached conditioning by exact token-ID match.
+    pub fn lookup(self: *const PromptCondCache, ids: []const u32) ?Hit {
+        if (ids.len == 0 or self.tokens.len != ids.len or self.hidden.len == 0) return null;
+        if (self.hash != hashIds(ids)) return null;
+        if (!std.mem.eql(u32, self.tokens, ids)) return null;
+        return .{ .hidden = self.hidden, .n_tokens = self.n_tokens, .dim = self.dim };
+    }
+
+    /// Take ownership of `hidden` (`gpa`-allocated) if it fits under `max_cached_bytes`.
+    pub fn storeOwned(
+        self: *PromptCondCache,
+        gpa: Allocator,
+        ids: []const u32,
+        hidden: []f32,
+        n_tokens: u32,
+        dim: u32,
+    ) error{OutOfMemory}!bool {
+        if (ids.len == 0 or hidden.len == 0) return false;
+        if (hidden.len * @sizeOf(f32) > max_cached_bytes) return false;
+        const tok_copy = try gpa.dupe(u32, ids);
+        self.deinit(gpa);
+        self.hash = hashIds(ids);
+        self.tokens = tok_copy;
+        self.hidden = hidden;
+        self.n_tokens = n_tokens;
+        self.dim = dim;
+        return true;
+    }
+
+    fn hashIds(ids: []const u32) u64 {
+        return std.hash.Wyhash.hash(0x517cc1b727220a95, std.mem.sliceAsBytes(ids));
+    }
+};
+
+/// Target dimensions and resize flag computed for one reference image.
+pub const RefDims = struct {
+    w: u32,
+    h: u32,
+    needs_resize: bool,
+};
+
+/// Computes reference image dimensions preserving aspect ratio (`w = round(sqrt(res^2 * ratio) / 32) * 32`).
+pub fn computeRefDimensions(src_w: u32, src_h: u32, n_refs: usize, ref_resolution: u32) RefDims {
+    const safe_w: u32 = @max(src_w, 16);
+    const safe_h: u32 = @max(src_h, 16);
+
+    const target_res: ?u32 = blk: {
+        if (ref_resolution > 0) break :blk ref_resolution;
+        const auto_cap: u32 = if (n_refs >= 5) 512 else if (n_refs >= 3) 768 else 1024;
+        const src_area: u64 = @as(u64, safe_w) * safe_h;
+        const cap_area: u64 = @as(u64, auto_cap) * auto_cap;
+        if (src_area > cap_area) break :blk auto_cap;
+        break :blk null;
+    };
+
+    if (target_res) |res| {
+        const ratio: f64 = @as(f64, @floatFromInt(safe_w)) / @as(f64, @floatFromInt(safe_h));
+        const res_f: f64 = @floatFromInt(res);
+        const raw_w = @sqrt(res_f * res_f * ratio);
+        const raw_h = @sqrt(res_f * res_f / ratio);
+        const w_round: u32 = @intFromFloat(@round(raw_w / 32.0));
+        const h_round: u32 = @intFromFloat(@round(raw_h / 32.0));
+        const w: u32 = std.math.clamp(@max(w_round, 1) * 32, 32, 2048);
+        const h: u32 = std.math.clamp(@max(h_round, 1) * 32, 32, 2048);
+        return .{ .w = w, .h = h, .needs_resize = (w != src_w or h != src_h) };
+    }
+
+    const w: u32 = @max((safe_w / 16) * 16, 16);
+    const h: u32 = @max((safe_h / 16) * 16, 16);
+    return .{ .w = w, .h = h, .needs_resize = false };
+}
+
+/// Tokenizes an Ideogram 4.6 prompt using the ChatML template (anti-injection: user body `allow_special = false`).
+pub fn tokenizeIdeogram4Prompt(gpa: Allocator, tok: *const tokenizer.Tokenizer, prompt: []const u8) tokenizer.Error![]u32 {
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(gpa);
+    const pfx = try tok.encode(gpa, "<|im_start|>user\n", true);
+    defer gpa.free(pfx);
+    try ids.appendSlice(gpa, pfx);
+    const body = try tok.encode(gpa, prompt, false);
+    defer gpa.free(body);
+    try ids.appendSlice(gpa, body);
+    const sfx = try tok.encode(gpa, assistant_suffix, true);
+    defer gpa.free(sfx);
+    try ids.appendSlice(gpa, sfx);
+    return try ids.toOwnedSlice(gpa);
+}
+
+/// Tokenized `Qwen-Image-2.1` prompt IDs and post-crop reference-image splice indices.
+pub const PromptTokens = struct {
+    ids: []u32,
+    image_slots: []u32,
+
+    /// Free owned token IDs and image splice slot indices.
+    pub fn deinit(self: *PromptTokens, gpa: Allocator) void {
+        gpa.free(self.ids);
+        gpa.free(self.image_slots);
+        self.* = undefined;
+    }
+};
+
+/// Format and tokenize a `Qwen-Image-2.1` prompt (T2I or multi-ref edit) using `tok`.
+pub fn tokenizeQwenImage21Prompt(
+    gpa: Allocator,
+    tok: *const tokenizer.Tokenizer,
+    prompt: []const u8,
+    n_refs: usize,
+) tokenizer.Error!PromptTokens {
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(gpa);
+
+    const sys_ids = try tok.encode(gpa, system_prefix, true);
+    defer gpa.free(sys_ids);
+    try ids.appendSlice(gpa, sys_ids);
+
+    var drop: usize = 0;
+    var seen: u32 = 0;
+    for (sys_ids, 0..) |tid, i| {
+        if (tid == te_mod.im_start_token_id) {
+            seen += 1;
+            if (seen == 2) {
+                drop = i;
+                break;
+            }
+        }
+    }
+
+    const slots = try gpa.alloc(u32, n_refs);
+    errdefer gpa.free(slots);
+
+    if (n_refs > 0) {
+        const InlineHit = struct {
+            ref_idx: usize,
+            end_byte: usize,
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                return if (a.end_byte != b.end_byte) a.end_byte < b.end_byte else a.ref_idx < b.ref_idx;
+            }
+        };
+
+        var hits: std.ArrayList(InlineHit) = .empty;
+        defer hits.deinit(gpa);
+        var missing: std.ArrayList(usize) = .empty;
+        defer missing.deinit(gpa);
+
+        var tag_buf: [32]u8 = undefined;
+        for (0..n_refs) |ri| {
+            const needle = std.mem.print(&tag_buf, "<image{d}>", .{ri + 1}) catch return error.OutOfMemory;
+            if (std.mem.find(u8, prompt, needle)) |pos| {
+                try hits.append(gpa, .{ .ref_idx = ri, .end_byte = pos + needle.len });
+            } else {
+                try missing.append(gpa, ri);
+            }
+        }
+
+        for (missing.items, 0..) |ri, mi| {
+            const tag = std.mem.print(&tag_buf, "{s}<image{d}>", .{ if (mi > 0) " " else "", ri + 1 }) catch return error.OutOfMemory;
+            const tag_ids = try tok.encode(gpa, tag, false);
+            defer gpa.free(tag_ids);
+            try ids.appendSlice(gpa, tag_ids);
+            slots[ri] = @intCast(ids.items.len - drop);
+        }
+
+        if (hits.items.len > 0) {
+            std.mem.sort(InlineHit, hits.items, {}, InlineHit.lessThan);
+            var cursor: usize = 0;
+            for (hits.items) |hit| {
+                const chunk = prompt[cursor..hit.end_byte];
+                if (chunk.len > 0) {
+                    const chunk_ids = try tok.encode(gpa, chunk, false);
+                    defer gpa.free(chunk_ids);
+                    try ids.appendSlice(gpa, chunk_ids);
+                }
+                slots[hit.ref_idx] = @intCast(ids.items.len - drop);
+                cursor = hit.end_byte;
+            }
+            if (cursor < prompt.len) {
+                const tail_ids = try tok.encode(gpa, prompt[cursor..], false);
+                defer gpa.free(tail_ids);
+                try ids.appendSlice(gpa, tail_ids);
+            }
+        } else {
+            const body_ids = try tok.encode(gpa, prompt, false);
+            defer gpa.free(body_ids);
+            try ids.appendSlice(gpa, body_ids);
+        }
+    } else {
+        const body_ids = try tok.encode(gpa, prompt, false);
+        defer gpa.free(body_ids);
+        try ids.appendSlice(gpa, body_ids);
+    }
+
+    const suf_ids = try tok.encode(gpa, assistant_suffix, true);
+    defer gpa.free(suf_ids);
+    try ids.appendSlice(gpa, suf_ids);
+
+    return .{
+        .ids = try ids.toOwnedSlice(gpa),
+        .image_slots = slots,
+    };
+}
+
+/// Normalizes a raw `Qwen-Image-2.1` VAE latent `(z - mean) / std` in place.
+pub fn normalizeQwenLatentInPlace(z: []f32, h_lat: u32, w_lat: u32) void {
+    const n_pix: usize = @as(usize, h_lat) * w_lat;
+    for (0..n_pix) |p| {
+        const base = p * 64;
+        for (0..64) |c| {
+            z[base + c] = (z[base + c] - vae_mod.latents_mean[c]) / vae_mod.latents_std[c];
+        }
+    }
 }

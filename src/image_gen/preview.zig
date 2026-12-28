@@ -135,7 +135,36 @@ pub fn renderLinearPreviewPng(
         },
     }
 
-    const png_bytes = try png.encodeFromU8(gpa, rgb_u8, out_w, out_h, .rgb);
+    const png_bytes = if (ev.region_overlay) |ov| blk: {
+        const fw: u32 = ov.full_w / 8;
+        const fh: u32 = ov.full_h / 8;
+        if (fw == 0 or fh == 0 or ov.src_thumb_rgb.len != @as(usize, fw) * fh * 3) {
+            break :blk try png.encodeFromU8(gpa, rgb_u8, out_w, out_h, .rgb);
+        }
+        const full_rgb = try gpa.dupe(u8, ov.src_thumb_rgb);
+        defer gpa.free(full_rgb);
+        const cx0: u32 = ov.crop_x0 / 8;
+        const cy0: u32 = ov.crop_y0 / 8;
+        const rx0: u32 = ov.reg_x0 / 8;
+        const ry0: u32 = ov.reg_y0 / 8;
+        const rx1: u32 = @min(fw, (ov.reg_x1 + 7) / 8);
+        const ry1: u32 = @min(fh, (ov.reg_y1 + 7) / 8);
+        for (0..out_h) |dy| {
+            const fy: u32 = cy0 + @as(u32, @intCast(dy));
+            if (fy < ry0 or fy >= ry1) continue;
+            for (0..out_w) |dx| {
+                const fx: u32 = cx0 + @as(u32, @intCast(dx));
+                if (fx < rx0 or fx >= rx1) continue;
+                const sp = (dy * out_w + dx) * 3;
+                const dp = (@as(usize, fy) * fw + fx) * 3;
+                full_rgb[dp + 0] = rgb_u8[sp + 0];
+                full_rgb[dp + 1] = rgb_u8[sp + 1];
+                full_rgb[dp + 2] = rgb_u8[sp + 2];
+            }
+        }
+        const encoded = try png.encodeFromU8(gpa, full_rgb, fw, fh, .rgb);
+        return .{ .png_bytes = encoded, .width = fw, .height = fh };
+    } else try png.encodeFromU8(gpa, rgb_u8, out_w, out_h, .rgb);
     return .{
         .png_bytes = png_bytes,
         .width = out_w,

@@ -417,7 +417,7 @@ fn formatCapabilitiesJsonWithCaps(
             ",\"modes\":[\"generate\",\"edit\"],\"prompt_format\":\"{s}\"," ++
                 "\"supports_rgba\":{},\"supports_denoise\":{},\"supports_lora\":{}," ++
                 "\"supports_acceleration\":[\"dicache\",\"taylorseer\"],\"default_steps\":{d}," ++
-                "\"sizes\":{{\"multiple\":{d},\"min_side\":{d},\"max_side\":{d},\"max_pixels\":{d},\"max_pixels_now\":{d},\"max_ratio\":{d:.1}," ++
+                "\"sizes\":{{\"multiple\":{d},\"min_side\":{d},\"max_side\":{d},\"max_pixels\":{d},\"max_pixels_now\":{d},\"max_pixels_now_edit\":{d},\"max_ratio\":{d:.1}," ++
                 "\"default\":{{\"w\":{d},\"h\":{d}}},\"presets\":[",
             .{
                 b.meta.prompt_format.asStr(),
@@ -430,6 +430,7 @@ fn formatCapabilitiesJsonWithCaps(
                 b.meta.sizes.max_side,
                 b.meta.sizes.max_pixels,
                 b.maxPixelsNow(),
+                b.maxPixelsNowEdit(),
                 b.meta.sizes.max_ratio,
                 b.meta.sizes.default_w,
                 b.meta.sizes.default_h,

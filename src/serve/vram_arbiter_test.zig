@@ -453,3 +453,67 @@ test "VramArbiter #174: transition event causes, TTL countdown, and ring overflo
     try std.testing.expectEqual(vram_arbiter.EventCause.request, evs[5].cause);
     try std.testing.expectEqual(vram_arbiter.EventCause.unload, evs[6].cause);
 }
+
+test "VramArbiter setGrowHold inhibits MoE regrowth between stages while still allowing shrink (#183)" {
+    const io = std.testing.io;
+    var arb = VramArbiter.init(io, 22_000);
+    arb.configureAutoVram(true, 22_000, 22_000, 520, 100);
+
+    const HoldMockCard = struct {
+        moe_mib: u64 = 12_000,
+        other_mib: u64 = 4_000,
+        grow_count: u32 = 0,
+        shrink_count: u32 = 0,
+        fn curMoe(raw: *anyopaque) u64 {
+            return (@as(*@This(), @ptrCast(@alignCast(raw)))).moe_mib;
+        }
+        fn setMoe(raw: *anyopaque, target: u64, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (target > self.moe_mib) self.grow_count += 1;
+            if (target < self.moe_mib) self.shrink_count += 1;
+            self.moe_mib = target;
+        }
+        fn queryCard(raw: *anyopaque) ?vram_arbiter.CardMemSample {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .used_mib = self.moe_mib + self.other_mib, .total_mib = 24_576 };
+        }
+    };
+    var card: HoldMockCard = .{};
+    arb.setMemInfoHook(.{ .ctx = &card, .queryFn = HoldMockCard.queryCard });
+    arb.setElasticHook(.{
+        .ctx = &card,
+        .max_moe_mib = 16_000,
+        .slab_bytes = 104 << 20,
+        .currentMoeMib = HoldMockCard.curMoe,
+        .setMoeMib = HoldMockCard.setMoe,
+    });
+    arb.register(.image_gen, .{ .initial_state = .cold, .mode = .ephemeral });
+
+    const hook = arb.asResourceHook(.image_gen);
+    // Hold MoE regrowth across an image generation job:
+    hook.setGrowHold(true);
+    // Stage 1: acquire & release -> MoE must NOT regrow!
+    try std.testing.expect(hook.acquire(8_000 << 20));
+    hook.release(false);
+    const moe_after_s1 = card.moe_mib;
+    try std.testing.expectEqual(@as(u32, 0), card.grow_count);
+
+    // Periodic auto-vram ticks while hold is active: low card usage MUST NOT grow MoE!
+    const t1 = arb.tickAutoVram(1_000);
+    const t2 = arb.tickAutoVram(5_000);
+    try std.testing.expect(!t1.grew_moe and !t2.grew_moe);
+    try std.testing.expectEqual(moe_after_s1, card.moe_mib);
+    try std.testing.expectEqual(@as(u32, 0), card.grow_count);
+
+    // Pressure spike over ceiling while hold is active: MoE STILL shrinks safely!
+    card.other_mib = 18_000;
+    const t3 = arb.tickAutoVram(6_000);
+    try std.testing.expect(t3.shrunk_moe);
+    try std.testing.expect(card.moe_mib < moe_after_s1);
+
+    // Releasing hold when card is quiet allows MoE to regrow cleanly ONCE!
+    card.other_mib = 4_000;
+    hook.setGrowHold(false);
+    try std.testing.expect(card.grow_count >= 1);
+    try std.testing.expect(card.moe_mib > moe_after_s1);
+}

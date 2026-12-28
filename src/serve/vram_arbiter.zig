@@ -159,8 +159,23 @@ pub const VramArbiter = struct {
 
     /// Lock-free count of active real-time audio (`stt`/`tts`/`jev`) GPU leases.
     audio_active: std.atomic.Value(u32) = .init(0),
+    /// Active multi-stage job holds inhibiting MoE regrowth (shrinking remains allowed, `#183`).
+    grow_hold_count: u32 = 0,
     preload_cond: std.Io.Condition = .init,
     dma_worker: ?*dma_worker_mod.DmaWorker = null,
+
+    /// Inhibits (`true`) or re-enables (`false`) elastic MoE regrowth across multi-stage jobs (`#183`).
+    pub fn setGrowHold(self: *VramArbiter, hold: bool) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (hold) {
+            self.grow_hold_count += 1;
+            self.low_water_since_ms = null;
+        } else if (self.grow_hold_count > 0) {
+            self.grow_hold_count -= 1;
+            if (self.grow_hold_count == 0) self.regrowMoeToCeilingLocked(true);
+        }
+    }
 
     /// Attaches or detaches the background `copy_stream` DMA worker (`#88` Lot 3.4).
     pub fn attachDmaWorker(self: *VramArbiter, worker: ?*dma_worker_mod.DmaWorker) void {
@@ -790,7 +805,7 @@ pub const VramArbiter = struct {
             return res;
         }
 
-        if (sample.used_mib < low_water_mib and cur_moe_mib < hook.max_moe_mib) {
+        if (self.grow_hold_count == 0 and sample.used_mib < low_water_mib and cur_moe_mib < hook.max_moe_mib) {
             if (self.low_water_since_ms) |since| {
                 const elapsed: u64 = if (now_ms > since) @intCast(now_ms - since) else 0;
                 if (elapsed >= self.vram_grow_cooldown_ms) {
@@ -947,11 +962,13 @@ pub const VramArbiter = struct {
                 arb.release(.{ .res = res, .requested_bytes = 0, .granted = true }, stay_resident, monotonicMs(arb.io));
             }
             fn maxAvail(raw_ctx: *anyopaque) u64 {
-                const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
-                return arb.maxAvailableBytes(res);
+                return (@as(*VramArbiter, @ptrCast(@alignCast(raw_ctx)))).maxAvailableBytes(res);
+            }
+            fn setHold(raw_ctx: *anyopaque, hold: bool) void {
+                (@as(*VramArbiter, @ptrCast(@alignCast(raw_ctx)))).setGrowHold(hold);
             }
         };
-        return .{ .ctx = self, .acquireFn = adapter.acquire, .releaseFn = adapter.release, .maxAvailableBytesFn = adapter.maxAvail };
+        return .{ .ctx = self, .acquireFn = adapter.acquire, .releaseFn = adapter.release, .maxAvailableBytesFn = adapter.maxAvail, .setGrowHoldFn = adapter.setHold };
     }
 
     // ---- Internal Orchestration Helpers -------------------------------------
@@ -1310,25 +1327,21 @@ pub const VramArbiter = struct {
                 }
                 return;
             }
-            if (cur_moe >= h.max_moe_mib or sample.used_mib >= target_card) return;
+            if (self.grow_hold_count > 0 or cur_moe >= h.max_moe_mib or sample.used_mib >= target_card) return;
             const avail = target_card - sample.used_mib;
             if (avail < slab_mib) return;
-            const aligned_add = (avail / slab_mib) * slab_mib;
-            const next_moe = @min(h.max_moe_mib, cur_moe + aligned_add);
+            const next_moe = @min(h.max_moe_mib, cur_moe + (avail / slab_mib) * slab_mib);
             if (next_moe > cur_moe) {
                 h.setMoeMib(h.ctx, next_moe, sync);
                 self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = next_moe << 20;
             }
             return;
         }
-
-        if (cur_moe >= h.max_moe_mib) return;
-
-        // Unprobed fallback (unit tests without a MemInfoHook): regrow up to `max_moe_mib - aux`.
+        if (self.grow_hold_count > 0 or cur_moe >= h.max_moe_mib) return;
         const aux_mib = self.totalAuxVramMibLocked();
         const cap = @min(self.vram_ceiling_mib, h.max_moe_mib);
         const target_moe = if (aux_mib == 0) cap else cap -| (aux_mib + slab_mib);
-        if (target_moe != cur_moe) {
+        if (target_moe > cur_moe) {
             h.setMoeMib(h.ctx, target_moe, sync);
             self.slots[@backingInt(ResourceId.llm_moe)].vram_bytes = target_moe << 20;
         }
@@ -1379,13 +1392,8 @@ pub const VramArbiter = struct {
 
         var ok = true;
         if (ctx_opt) |ctx| {
-            if (async_cb) |f| {
-                ok = f(ctx, copy_stream);
-            } else if (sync_cb) |f| {
-                ok = f(ctx);
-            }
+            if (async_cb) |f| ok = f(ctx, copy_stream) else if (sync_cb) |f| ok = f(ctx);
         }
-
         var cancel_hook: struct { ctx: ?*anyopaque = null, cb: ?EvictFn = null } = .{};
         self.mu.lockUncancelable(self.io);
         const sl = &self.slots[@backingInt(target)];
@@ -1401,9 +1409,7 @@ pub const VramArbiter = struct {
                 sl.vram_bytes = need_bytes;
                 sl.last_used_ms = issued_ms;
                 sl.total_reloads += 1;
-                if (prev_state != .reclaimable) {
-                    self.pushEventLocked(target, prev_state, .reclaimable, need_bytes, sl.pinned_bytes, .preload, issued_ms);
-                }
+                if (prev_state != .reclaimable) self.pushEventLocked(target, prev_state, .reclaimable, need_bytes, sl.pinned_bytes, .preload, issued_ms);
                 self.predictor.recordPrefetchIssued(src, target, issued_ms);
                 outcome = .completed;
             }
@@ -1411,10 +1417,7 @@ pub const VramArbiter = struct {
         sl.in_flight_preload = false;
         self.preload_cond.broadcast(self.io);
         self.mu.unlock(self.io);
-
-        if (cancel_hook.cb) |cb| {
-            if (cancel_hook.ctx) |cx| cb(cx);
-        }
+        if (cancel_hook.cb) |cb| if (cancel_hook.ctx) |cx| cb(cx);
         return outcome;
     }
 
@@ -1449,15 +1452,11 @@ pub const VramArbiter = struct {
                 continue;
             }
             switch (act.kind) {
-                .offload => {
-                    _ = self.evictResource(act.target);
-                },
-                .preload => {
-                    if (self.preloadResource(act.target, now_ms)) {
-                        self.mu.lockUncancelable(self.io);
-                        self.predictor.recordPrefetchIssued(src, act.target, now_ms);
-                        self.mu.unlock(self.io);
-                    }
+                .offload => _ = self.evictResource(act.target),
+                .preload => if (self.preloadResource(act.target, now_ms)) {
+                    self.mu.lockUncancelable(self.io);
+                    self.predictor.recordPrefetchIssued(src, act.target, now_ms);
+                    self.mu.unlock(self.io);
                 },
                 .regrow_moe => {
                     self.mu.lockUncancelable(self.io);

@@ -51,6 +51,8 @@ pub const vram_dma_worker = @import("vram_dma_worker.zig");
 pub const audio_http = @import("audio_http.zig");
 /// OpenAI-compatible `/v1/images/*` HTTP handlers (`#83`).
 pub const image_http = @import("image_http.zig");
+/// SSE streaming progress and cancellation bridge for `/v1/images/*` (`#170`).
+pub const image_sse = @import("image_sse.zig");
 /// Native 1-pass `VQAScore` `/v1/vision/score` HTTP handler (`#113`).
 pub const vision_http = @import("vision_http.zig");
 /// Content-addressed host-RAM media store & `/v1/media` HTTP handlers (`#159`).
@@ -123,6 +125,7 @@ test {
     _ = @import("vram_arbiter_test.zig");
     _ = audio_http;
     _ = image_http;
+    _ = image_sse;
     _ = vision_http;
     _ = media_store;
     _ = rag_http;

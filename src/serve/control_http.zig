@@ -382,7 +382,7 @@ fn formatCapabilitiesJsonWithCaps(
     const img_http = @import("image_http.zig");
     var img_buf: [img_http.max_image_backends]@import("image_gen").ImageGenBackend = undefined;
     const img_backends = config.image_ctx.listBackends(&img_buf);
-    try out.print(gpa, "\"enabled\":{},\"loras_configured\":{},\"default_model\":", .{
+    try out.print(gpa, "\"enabled\":{},\"step_events\":true,\"loras_configured\":{},\"default_model\":", .{
         img_backends.len > 0,
         config.image_ctx.loras_dir != null,
     });

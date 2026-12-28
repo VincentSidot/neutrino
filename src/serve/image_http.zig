@@ -15,6 +15,8 @@ const image_gen = @import("image_gen");
 const openai = @import("openai.zig");
 const transport = @import("http_transport.zig");
 const media_store_mod = @import("media_store.zig");
+const cancel_registry = @import("cancel_registry.zig");
+const image_sse = @import("image_sse.zig");
 const Allocator = std.mem.Allocator;
 
 const readBodyLimited = transport.readBodyLimited;
@@ -113,6 +115,7 @@ const ParsedImageRequest = struct {
     ref_resolution: u32 = 0,
     lora_name: ?[]const u8 = null,
     lora_strength: f32 = 1.0,
+    stream: bool = false,
     response_format: ResponseFormat = .b64_json,
     taylorseer: image_gen.taylorseer.Config = .disabled,
     dicache: image_gen.dicache.Config = .disabled,
@@ -134,14 +137,16 @@ pub fn dispatch(
     req: *std.http.Server.Request,
     method: std.http.Method,
     path: []const u8,
+    req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
     media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (method == .POST and std.mem.eql(u8, path, "/v1/images/generations")) {
-        try handleImageRequest(gpa, io, ctx, req, false, media_store);
+        try handleImageRequest(gpa, io, ctx, req, false, req_id, cancel_reg, media_store);
         return;
     }
     if (method == .POST and std.mem.eql(u8, path, "/v1/images/edits")) {
-        try handleImageRequest(gpa, io, ctx, req, true, media_store);
+        try handleImageRequest(gpa, io, ctx, req, true, req_id, cancel_reg, media_store);
         return;
     }
     try respondJsonError(gpa, req, .not_found, "unknown image endpoint");
@@ -153,6 +158,8 @@ fn handleImageRequest(
     ctx: ImageContext,
     req: *std.http.Server.Request,
     is_edit: bool,
+    req_id: u64,
+    cancel_reg: ?*cancel_registry.CancelRegistry,
     media_store: ?*media_store_mod.MediaStore,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error || std.Io.Reader.LimitedAllocError)!void {
     if (!ctx.hasAny()) {
@@ -286,7 +293,14 @@ fn handleImageRequest(
         break :blk derived_seeds[0..params.n];
     } else &.{};
 
-    var res = backend.generateBatch(gpa, io, .{
+    var local_cancel_flag = std.atomic.Value(bool).init(false);
+    var fallback_id_buf: [32]u8 = undefined;
+    const hdr_client_req_id = transport.findRequestHeader(req, "x-request-id");
+    const eff_req_id = hdr_client_req_id orelse (std.mem.print(&fallback_id_buf, "req-{d}", .{req_id}) catch "");
+    const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
+    defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
+
+    const gen_req: image_gen.pipeline.GenerateRequest = .{
         .prompt = params.prompt,
         .width = params.width,
         .height = params.height,
@@ -302,14 +316,34 @@ fn handleImageRequest(
         .lora_strength = params.lora_strength,
         .taylorseer = params.taylorseer,
         .dicache = params.dicache,
-    }) catch |err| {
+        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+    };
+
+    if (params.stream) {
+        var stream_buf: [4096]u8 = undefined;
+        var bw = try req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &transport.sse_headers,
+            },
+        });
+        try image_sse.runStreamingRequest(gpa, io, backend, gen_req, &bw.writer, &local_cancel_flag, media_store);
+        bw.end() catch return;
+        return;
+    }
+
+    var res = backend.generateBatch(gpa, io, gen_req) catch |err| {
         const status: std.http.Status = switch (err) {
             error.InvalidDimensions, error.InvalidPrompt, error.InvalidImage, error.UnsupportedFormat, error.InvalidLoraShape, error.UnsupportedLoraFormat => .bad_request,
             error.VramLimitExceeded => .service_unavailable,
+            error.Cancelled => .request_timeout,
             else => .internal_server_error,
         };
         var msg_buf: [128]u8 = undefined;
-        const msg = std.mem.print(&msg_buf, "image generation failed: {t}", .{err}) catch "image generation failed";
+        const msg = if (err == error.Cancelled)
+            "image generation cancelled"
+        else
+            std.mem.print(&msg_buf, "image generation failed: {t}", .{err}) catch "image generation failed";
         try respondJsonError(gpa, req, status, msg);
         return;
     };
@@ -535,6 +569,10 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
         out.dicache.rel_l1_thresh = thresh;
     }
     if (out.taylorseer.enabled and out.dicache.enabled) return error.InvalidRequest;
+    if (obj.get("stream")) |sv| {
+        if (sv != .bool) return error.InvalidRequest;
+        out.stream = sv.bool;
+    }
     if (obj.get("response_format")) |rfv| {
         if (rfv != .string) return error.InvalidRequest;
         if (std.mem.eql(u8, rfv.string, "b64_json")) {

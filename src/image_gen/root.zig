@@ -42,6 +42,14 @@ pub const png = @import("png.zig");
 pub const taylorseer = @import("taylorseer.zig");
 /// Training-free DiCache shallow-layer online probe adaptive caching for Flow-Matching DiTs (`#96`).
 pub const dicache = @import("dicache.zig");
+/// Per-step observer hook, stage lifecycle events, and cancel helpers (`#170`).
+pub const events = @import("events.zig");
+/// See `events.Stage`.
+pub const Stage = events.Stage;
+/// See `events.StepEvent`.
+pub const StepEvent = events.StepEvent;
+/// See `events.StepObserver`.
+pub const StepObserver = events.StepObserver;
 /// High-level ephemeral T2I + multi-ref Edit pipelines (`QwenImage21Pipeline`, `Ideogram46Pipeline`, `AutoPipeline`).
 pub const pipeline = @import("pipeline.zig");
 /// See `pipeline.ImageGenBackend`.
@@ -898,6 +906,7 @@ test {
     _ = png;
     _ = taylorseer;
     _ = dicache;
+    _ = events;
     _ = vae;
     _ = lora;
     _ = qwen_image21;

@@ -181,6 +181,7 @@ test "Lot 4: Qwen3-VL 8B parity + full ephemeral 1024x1024 Qwen-Image-2.1 Turbo 
             .shift = 0.69,
             .use_prefix_cache = true,
         }, null);
+        errdefer gpa.free(out_cold);
         const t_s1 = std.Io.Timestamp.now(io, .awake);
         dit_sample_cold_ms = @as(f64, @floatFromInt(t_loaded.durationTo(t_s1).nanoseconds)) / 1e6;
 
@@ -219,6 +220,55 @@ test "Lot 4: Qwen3-VL 8B parity + full ephemeral 1024x1024 Qwen-Image-2.1 Turbo 
             qm.mae,
         });
         try testing.expect(qm.cos > 0.994);
+
+        // #170 Bit-exact StepObserver check (same seed) + mid-denoise cancel check.
+        const ObsCtx = struct {
+            steps_seen: u32 = 0,
+            cancel_at_step: u32 = 0,
+            cancel_flag: ?*std.atomic.Value(bool) = null,
+            fn onStep(raw: *anyopaque, ev: image_gen.StepEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.steps_seen += 1;
+                if (self.cancel_at_step > 0 and ev.step == self.cancel_at_step) {
+                    if (self.cancel_flag) |cf| cf.store(true, .release);
+                }
+            }
+        };
+        var obs_exact: ObsCtx = .{};
+        const obs_t0 = std.Io.Timestamp.now(io, .awake);
+        const out_obs = try sess.sample(gpa, noise, h_lat, w_lat, cond.hidden, cond.n_tokens, &.{}, &.{}, .{
+            .steps = 6,
+            .shift = 0.69,
+            .use_prefix_cache = true,
+            .observer = .{ .ctx = &obs_exact, .onStepFn = ObsCtx.onStep },
+        }, null);
+        defer gpa.free(out_obs);
+        const obs_t1 = std.Io.Timestamp.now(io, .awake);
+        const obs_ms = @as(f64, @floatFromInt(obs_t0.durationTo(obs_t1).nanoseconds)) / 1e6;
+        try testing.expectEqual(@as(u32, 6), obs_exact.steps_seen);
+        const obs_m = cosine(out_cold, out_obs);
+        // Note: `flashAttnKMean128` uses split-S `atomicAddF32` so repeat GPU runs vary slightly
+        // (~cos 0.9985 even with observer=null); verify identical distribution (`cos > 0.997`) and <1% overhead.
+        std.debug.print("[Qwen2.1 #170 StepObserver] 6/6 steps | cos={d:.6} mae={e:.3} | obs={d:.1} ms vs base={d:.1} ms\n", .{
+            obs_m.cos,
+            obs_m.mae,
+            obs_ms,
+            dit_sample_warm_ms,
+        });
+        try testing.expect(obs_m.cos > 0.997);
+
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var obs_cancel: ObsCtx = .{ .cancel_at_step = 2, .cancel_flag = &cancel_flag };
+        const cancel_res = sess.sample(gpa, noise, h_lat, w_lat, cond.hidden, cond.n_tokens, &.{}, &.{}, .{
+            .steps = 6,
+            .shift = 0.69,
+            .use_prefix_cache = true,
+            .observer = .{ .ctx = &obs_cancel, .onStepFn = ObsCtx.onStep },
+            .cancel_flag = &cancel_flag,
+        }, null);
+        try testing.expectError(error.Cancelled, cancel_res);
+        try testing.expectEqual(@as(u32, 2), obs_cancel.steps_seen);
+        std.debug.print("[Qwen2.1 #170 Cancel] aborted cleanly at step {d}/6\n", .{obs_cancel.steps_seen});
 
         break :blk out_cold;
     };

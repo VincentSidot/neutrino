@@ -521,7 +521,7 @@ pub fn dispatchRequestWithRuntime(
     }
 
     if (std.mem.startsWith(u8, path, "/v1/images/")) {
-        try image_http.dispatch(gpa, io, config.image_ctx, req, method, path, media_store);
+        try image_http.dispatch(gpa, io, config.image_ctx, req, method, path, req_id, cancel_reg, media_store);
         return;
     }
 

@@ -18,6 +18,7 @@ const root = @import("root.zig");
 const taylorseer = @import("taylorseer.zig");
 const dicache = @import("dicache.zig");
 const flow = @import("qwen_image21.zig");
+const events = @import("events.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -100,6 +101,7 @@ pub const latent_shift: [128]f32 = .{
 pub const Error = error{
     InvalidDitShape,
     VramLimitExceeded,
+    Cancelled,
     OutOfMemory,
 } || cuda.Error || weights.safetensors.Error;
 
@@ -124,6 +126,10 @@ pub const SampleOptions = struct {
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
     /// Takes precedence over `taylorseer` when both are enabled.
     dicache: dicache.Config = .disabled,
+    /// Optional per-step host observer (`null` = zero-cost bit-exact path, `#170`).
+    observer: ?events.StepObserver = null,
+    /// Optional cooperative cancellation flag checked between steps (`#170`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Convert Flux.2 VAE latent (`[128, h_lat, w_lat]`) -> Ideogram 4.6 DiT latent space in-place.
@@ -437,6 +443,8 @@ pub const Ideogram46Dit = struct {
         defer gpa.free(img_tokens);
         const out_tokens = try gpa.alloc(f32, n_lat);
         defer gpa.free(out_tokens);
+        const v_obs: []f32 = if (opts.observer != null) try gpa.alloc(f32, n_lat) else &.{};
+        defer if (v_obs.len > 0) gpa.free(v_obs);
         const ts_cfg = if (opts.dicache.enabled) taylorseer.Config.disabled else opts.taylorseer;
 
         const results = try gpa.alloc([]f32, init_noises.len);
@@ -447,6 +455,7 @@ pub const Ideogram46Dit = struct {
         }
 
         for (init_noises, 0..) |noise_nchw, seed_idx| {
+            try events.checkCancel(opts.cancel_flag);
             const x = try gpa.alloc(f32, n_lat);
             errdefer gpa.free(x);
             if (use_img2img) {
@@ -461,24 +470,45 @@ pub const Ideogram46Dit = struct {
             defer dc.deinit(gpa);
 
             for (0..active_steps) |step| {
+                try events.checkCancel(opts.cancel_flag);
                 const step_u32: u32 = @intCast(step);
                 const sigma = sigmas[step];
                 const sigma_next = sigmas[step + 1];
                 const dt = sigma_next - sigma;
                 const u = fc.coordFor(step_u32, sigma);
+                var is_cached = false;
 
                 if (fc.shouldComputeFull(step_u32, active_steps)) {
                     imgToTokens(x, h_lat, w_lat, img_tokens);
                     const skipped = try run.forwardStep(self, &sess, img_tokens, sigma, out_tokens, &dc, step_u32, active_steps, stream);
+                    is_cached = skipped;
                     if (!skipped) {
                         dc.recordFullOutput(out_tokens);
                         fc.recordFull(u, out_tokens);
                     }
                 } else {
                     fc.forecast(u, out_tokens);
+                    is_cached = true;
                 }
                 // Model output is `-tokens_to_img(out_tokens)`; Euler update: x += v * dt.
-                applyNegTokensEuler(out_tokens, h_lat, w_lat, dt, x);
+                if (opts.observer) |obs| {
+                    applyNegTokensEulerWithVel(out_tokens, h_lat, w_lat, dt, x, v_obs);
+                    obs.emitStep(.{
+                        .image = @intCast(seed_idx),
+                        .images = @intCast(init_noises.len),
+                        .step = step_u32 + 1,
+                        .steps = active_steps,
+                        .sigma_next = sigma_next,
+                        .x = x,
+                        .v = v_obs,
+                        .h_lat = h_lat,
+                        .w_lat = w_lat,
+                        .cached = is_cached,
+                    });
+                } else {
+                    applyNegTokensEuler(out_tokens, h_lat, w_lat, dt, x);
+                }
+                try events.checkCancel(opts.cancel_flag);
             }
             if (dc.isActive()) {
                 log.info("Ideogram46 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{
@@ -1123,6 +1153,28 @@ fn applyNegTokensEuler(out_toks: []const f32, gh: u32, gw: u32, dt: f32, x_nchw:
     }
 }
 
+fn applyNegTokensEulerWithVel(out_toks: []const f32, gh: u32, gw: u32, dt: f32, x_nchw: []f32, v_nchw: []f32) void {
+    const n_pix: usize = @as(usize, gh) * gw;
+    const neg_dt = -dt;
+    for (0..gh) |r| {
+        for (0..gw) |col| {
+            const tok = r * gw + col;
+            const src = out_toks[tok * 128 ..][0..128];
+            for (0..2) |pi| {
+                for (0..2) |pj| {
+                    const p_off = (pi * 2 + pj) * 32;
+                    for (0..32) |c| {
+                        const ch128 = (c * 2 + pi) * 2 + pj;
+                        const idx = ch128 * n_pix + tok;
+                        v_nchw[idx] = -src[p_off + c];
+                        x_nchw[idx] += src[p_off + c] * neg_dt;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `_ref_to_tokens`: NCHW `[128, h_r, w_r]` (zero-padded to even) -> `[rh*rw, 512]` in `(rc, pi, cc, pj, c)` order.
 fn refToTokens(r: RefLatent, rh: u32, rw: u32, dst: []f32) void {
     const n_pix: usize = @as(usize, r.h_lat) * r.w_lat;
@@ -1243,4 +1295,28 @@ test "Ideogram 4.6 sigmas match ComfyUI Ideogram4Scheduler" {
     try std.testing.expectEqual(@as(usize, 4), trunc.len);
     try std.testing.expectApproxEqAbs(sigmas[9], trunc[0], 1e-6);
     try std.testing.expectEqual(@as(f32, 0.0), trunc[3]);
+}
+
+test "applyNegTokensEulerWithVel is bit-exact with applyNegTokensEuler (#170)" {
+    const gh: u32 = 2;
+    const gw: u32 = 3;
+    const n_lat: usize = @as(usize, gh) * gw * in_channels;
+    var out_toks: [n_lat]f32 = undefined;
+    var x_base: [n_lat]f32 = undefined;
+    var x_obs: [n_lat]f32 = undefined;
+    var v_obs: [n_lat]f32 = undefined;
+    for (0..n_lat) |i| {
+        out_toks[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.125;
+        x_base[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.25;
+        x_obs[i] = x_base[i];
+    }
+    const dt: f32 = -0.083333336;
+    applyNegTokensEuler(&out_toks, gh, gw, dt, &x_base);
+    applyNegTokensEulerWithVel(&out_toks, gh, gw, dt, &x_obs, &v_obs);
+    try std.testing.expectEqualSlices(f32, &x_base, &x_obs);
+    // Verify velocity sign: x_after - x_before == v * dt.
+    for (0..n_lat) |i| {
+        const x0 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.25;
+        try std.testing.expectApproxEqAbs(x_obs[i] - x0, v_obs[i] * dt, 1e-6);
+    }
 }

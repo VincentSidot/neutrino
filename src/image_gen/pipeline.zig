@@ -24,6 +24,14 @@ const ideogram_mod = @import("ideogram46.zig");
 const te_mod = @import("qwen3vl.zig");
 const taylorseer_mod = @import("taylorseer.zig");
 const dicache_mod = @import("dicache.zig");
+const events = @import("events.zig");
+
+/// Re-exported coarse execution stage (`waiting`, `encode`, `denoise`, `decode`, `#170`).
+pub const Stage = events.Stage;
+/// Re-exported per-step latent event (`#170`).
+pub const StepEvent = events.StepEvent;
+/// Re-exported host step/stage observer (`#170`).
+pub const StepObserver = events.StepObserver;
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.image_gen);
@@ -128,6 +136,10 @@ pub const GenerateRequest = struct {
     taylorseer: taylorseer_mod.Config = .disabled,
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
     dicache: dicache_mod.Config = .disabled,
+    /// Optional per-step & stage host observer (`null` = bit-exact zero-cost path, `#170`).
+    observer: ?StepObserver = null,
+    /// Optional cooperative cancel flag checked between stages and Euler steps (`#170`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Result returned by `ImageGenBackend.generate`.
@@ -175,6 +187,7 @@ pub const Error = error{
     InvalidDimensions,
     InvalidPrompt,
     VramLimitExceeded,
+    Cancelled,
     OutOfMemory,
 } || dit_mod.Error || ideogram_mod.Error || te_mod.Error || vae_mod.Error || flux2_vae_mod.Error || tokenizer.Error || vision.image.Error;
 
@@ -471,9 +484,11 @@ pub const QwenImage21Pipeline = struct {
     /// ONE DiT `VramArbiter` residency window, and ONE VAE-decode residency window (`#112`, `0 MiB` VRAM on return).
     pub fn generateBatch(self: *QwenImage21Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
         const steps = try validateBatchRequest(req, 6);
+        try events.checkCancel(req.cancel_flag);
 
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        try events.checkCancel(req.cancel_flag);
         // Bind the main CUDA context on HTTP worker threads before any arbiter/GPU calls.
         if (self.cuda_ctx) |c| try c.setCurrent();
 
@@ -498,9 +513,11 @@ pub const QwenImage21Pipeline = struct {
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
             const t_enc0 = std.Io.Timestamp.now(io, .awake);
-            try self.acquireVram(4 * 1024 * 1024 * 1024);
+            try acquireVramObserved(self.vram_hooks, 4 * 1024 * 1024 * 1024, req);
             defer self.releaseVram();
+            if (req.observer) |obs| obs.emitStage(.encode);
             for (req.ref_images, 0..) |img_bytes, ri| {
+                try events.checkCancel(req.cancel_flag);
                 var rgb = try vision.image.decode(gpa, img_bytes);
                 defer rgb.deinit(gpa);
                 const rdims = computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
@@ -554,6 +571,7 @@ pub const QwenImage21Pipeline = struct {
         defer tok_res.deinit(gpa);
 
         // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB), skipped on prompt cache hit (`#86`).
+        try events.checkCancel(req.cancel_flag);
         var uncached_cond: ?te_mod.ConditionResult = null;
         defer if (uncached_cond) |*c| c.deinit(gpa);
 
@@ -561,14 +579,18 @@ pub const QwenImage21Pipeline = struct {
         var cond_n_tokens: u32 = 0;
         var te_ms: f64 = 0.0;
         if (self.te_cache.lookup(tok_res.ids)) |hit| {
+            if (req.ref_images.len == 0) {
+                if (req.observer) |obs| obs.emitStage(.encode);
+            }
             cond_hidden = hit.hidden;
             cond_n_tokens = hit.n_tokens;
             log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
         } else {
             const t_te0 = std.Io.Timestamp.now(io, .awake);
             const cond = blk: {
-                try self.acquireVram(7600 * 1024 * 1024);
+                try acquireVramObserved(self.vram_hooks, 7600 * 1024 * 1024, req);
                 defer self.releaseVram();
+                if (req.observer) |obs| obs.emitStage(.encode);
                 break :blk try self.te.encodeTokens(gpa, io, &self.fns, tok_res.ids, .{ .crop_system_turn = true }, null);
             };
             const t_te1 = std.Io.Timestamp.now(io, .awake);
@@ -622,10 +644,12 @@ pub const QwenImage21Pipeline = struct {
                 lora_est.weight_bytes,
                 lora_est.max_rank_pad,
             ) + 256 * 1024 * 1024;
-            try self.acquireVram(est_dit_vram);
+            try acquireVramObserved(self.vram_hooks, est_dit_vram, req);
             defer self.releaseVram();
+            if (req.observer) |obs| obs.emitStage(.denoise);
             var sess = try self.dit.loadSessionWithLora(gpa, io, &self.fns, lora_spec);
             defer sess.deinit();
+            try events.checkCancel(req.cancel_flag);
             break :blk try sess.sampleBatch(
                 gpa,
                 noise_views[0..batch_k],
@@ -643,6 +667,8 @@ pub const QwenImage21Pipeline = struct {
                     .denoise = req.denoise,
                     .taylorseer = req.taylorseer,
                     .dicache = req.dicache,
+                    .observer = req.observer,
+                    .cancel_flag = req.cancel_flag,
                 },
                 null,
             );
@@ -667,10 +693,12 @@ pub const QwenImage21Pipeline = struct {
         }
 
         // 5. Ephemeral Qwen-Image-2.1 RGBA VAE decode (~4.5 GiB -> 0 MiB) in ONE residency window + PNG encode.
+        try events.checkCancel(req.cancel_flag);
         const t_dec0 = std.Io.Timestamp.now(io, .awake);
         const rgbas = blk: {
-            try self.acquireVram(5 * 1024 * 1024 * 1024);
+            try acquireVramObserved(self.vram_hooks, 5 * 1024 * 1024 * 1024, req);
             defer self.releaseVram();
+            if (req.observer) |obs| obs.emitStage(.decode);
             break :blk try self.vae.decodeBatch(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null);
         };
         defer {
@@ -687,6 +715,7 @@ pub const QwenImage21Pipeline = struct {
             gpa.free(items);
         }
         for (rgbas, seeds, 0..) |rgba, s, k| {
+            try events.checkCancel(req.cancel_flag);
             const png_bytes = try png.encodeFromRgbaF32(gpa, rgba, req.width, req.height, if (req.rgba) .rgba else .rgb);
             items[k] = .{ .png_bytes = png_bytes, .seed = s };
             encoded = k + 1;
@@ -699,10 +728,6 @@ pub const QwenImage21Pipeline = struct {
             .dit_ms = dit_ms,
             .vae_ms = vae_ms,
         };
-    }
-
-    fn acquireVram(self: *const QwenImage21Pipeline, need_bytes: u64) Error!void {
-        return acquireVramHook(self.vram_hooks, need_bytes);
     }
 
     fn releaseVram(self: *const QwenImage21Pipeline) void {
@@ -795,9 +820,11 @@ pub const Ideogram46Pipeline = struct {
     /// ONE TE pass, ONE DiT `VramArbiter` residency window, and ONE Flux.2 VAE-decode residency window (`#112`).
     pub fn generateBatch(self: *Ideogram46Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
         const steps = try validateBatchRequest(req, 12);
+        try events.checkCancel(req.cancel_flag);
 
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        try events.checkCancel(req.cancel_flag);
         if (self.cuda_ctx) |c| try c.setCurrent();
 
         const h_lat: u32 = req.height / 16;
@@ -821,9 +848,11 @@ pub const Ideogram46Pipeline = struct {
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
             const t_enc0 = std.Io.Timestamp.now(io, .awake);
-            try self.acquireVram(3500 * 1024 * 1024);
+            try acquireVramObserved(self.vram_hooks, 3500 * 1024 * 1024, req);
             defer self.releaseVram();
+            if (req.observer) |obs| obs.emitStage(.encode);
             for (req.ref_images, 0..) |img_bytes, ri| {
+                try events.checkCancel(req.cancel_flag);
                 var rgb = try vision.image.decode(gpa, img_bytes);
                 defer rgb.deinit(gpa);
                 const rdims = computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
@@ -866,6 +895,7 @@ pub const Ideogram46Pipeline = struct {
 
         // 3. Ephemeral Qwen3-VL 8B 13-layer tap encoder (`[seq, 53248]`, `~7.4 GiB -> 0 MiB`),
         //    skipped completely on prompt cache hit (`0.0 ms`, `#86`).
+        try events.checkCancel(req.cancel_flag);
         var uncached_cond: ?te_mod.ConditionResult = null;
         defer if (uncached_cond) |*c| c.deinit(gpa);
 
@@ -873,14 +903,18 @@ pub const Ideogram46Pipeline = struct {
         var cond_n_tokens: u32 = 0;
         var te_ms: f64 = 0.0;
         if (self.te_cache.lookup(ids)) |hit| {
+            if (req.ref_images.len == 0) {
+                if (req.observer) |obs| obs.emitStage(.encode);
+            }
             cond_hidden = hit.hidden;
             cond_n_tokens = hit.n_tokens;
             log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
         } else {
             const t_te0 = std.Io.Timestamp.now(io, .awake);
             const cond = blk: {
-                try self.acquireVram(7600 * 1024 * 1024);
+                try acquireVramObserved(self.vram_hooks, 7600 * 1024 * 1024, req);
                 defer self.releaseVram();
+                if (req.observer) |obs| obs.emitStage(.encode);
                 break :blk try self.te.encodeTokens(gpa, io, &self.fns, ids, .{
                     .crop_system_turn = false,
                     .tap_layers = &te_mod.ideogram4_tap_layers,
@@ -920,8 +954,9 @@ pub const Ideogram46Pipeline = struct {
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats = blk: {
             const est_vram: u64 = if (ref_latents.items.len > 0) 11 * 1024 * 1024 * 1024 else 10 * 1024 * 1024 * 1024;
-            try self.acquireVram(est_vram);
+            try acquireVramObserved(self.vram_hooks, est_vram, req);
             defer self.releaseVram();
+            if (req.observer) |obs| obs.emitStage(.denoise);
             break :blk try self.dit.sampleBatch(
                 gpa,
                 io,
@@ -938,6 +973,8 @@ pub const Ideogram46Pipeline = struct {
                     .denoise = req.denoise,
                     .taylorseer = req.taylorseer,
                     .dicache = req.dicache,
+                    .observer = req.observer,
+                    .cancel_flag = req.cancel_flag,
                 },
                 null,
             );
@@ -956,10 +993,12 @@ pub const Ideogram46Pipeline = struct {
         }
 
         // 5. Ephemeral Flux.2 VAE decode (`~3.0 GiB -> 0 MiB`) in ONE residency window + PNG encode.
+        try events.checkCancel(req.cancel_flag);
         const t_dec0 = std.Io.Timestamp.now(io, .awake);
         const rgbs = blk: {
-            try self.acquireVram(3500 * 1024 * 1024);
+            try acquireVramObserved(self.vram_hooks, 3500 * 1024 * 1024, req);
             defer self.releaseVram();
+            if (req.observer) |obs| obs.emitStage(.decode);
             break :blk try self.vae.decodeBatch(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null);
         };
         defer {
@@ -976,6 +1015,7 @@ pub const Ideogram46Pipeline = struct {
             gpa.free(items);
         }
         for (rgbs, seeds, 0..) |rgb_out, s, k| {
+            try events.checkCancel(req.cancel_flag);
             const png_bytes = try png.encodeFromRgb01F32(gpa, rgb_out, req.width, req.height);
             items[k] = .{ .png_bytes = png_bytes, .seed = s };
             encoded = k + 1;
@@ -990,14 +1030,22 @@ pub const Ideogram46Pipeline = struct {
         };
     }
 
-    fn acquireVram(self: *const Ideogram46Pipeline, need_bytes: u64) Error!void {
-        return acquireVramHook(self.vram_hooks, need_bytes);
-    }
-
     fn releaseVram(self: *const Ideogram46Pipeline) void {
         releaseVramHook(self.vram_hooks);
     }
 };
+
+fn acquireVramObserved(hooks: ?VramHooks, need_bytes: u64, req: GenerateRequest) Error!void {
+    try events.checkCancel(req.cancel_flag);
+    if (hooks != null) {
+        if (req.observer) |obs| obs.emitStage(.waiting);
+    }
+    try acquireVramHook(hooks, need_bytes);
+    if (events.isCancelled(req.cancel_flag)) {
+        releaseVramHook(hooks);
+        return error.Cancelled;
+    }
+}
 
 /// Auto-detecting ephemeral image generation pipeline (`Qwen-Image-2.1` or `Ideogram 4.6`).
 pub const AutoPipeline = union(enum) {

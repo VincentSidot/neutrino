@@ -20,6 +20,7 @@ const root = @import("root.zig");
 const lora_mod = @import("lora.zig");
 const taylorseer = @import("taylorseer.zig");
 const dicache = @import("dicache.zig");
+const events = @import("events.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -49,6 +50,7 @@ pub const latent_channels: u32 = 64;
 pub const Error = error{
     InvalidDitShape,
     VramLimitExceeded,
+    Cancelled,
     OutOfMemory,
 } || cuda.Error || weights.safetensors.Error || lora_mod.Error;
 
@@ -73,6 +75,10 @@ pub const SampleConfig = struct {
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
     /// Takes precedence over `taylorseer` when both are enabled.
     dicache: dicache.Config = .disabled,
+    /// Optional per-step host observer (`null` = zero-cost bit-exact path, `#170`).
+    observer: ?events.StepObserver = null,
+    /// Optional cooperative cancellation flag checked between steps (`#170`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 const BlockOffsets = struct {
@@ -441,6 +447,7 @@ pub const QwenImage21Dit = struct {
             const target_rope = scratch.rope_cs + @as(u64, plan.prefix_len) * 128 * @sizeOf(f32);
 
             for (init_noises, 0..) |init_noise_nhwc, seed_idx| {
+                try events.checkCancel(cfg.cancel_flag);
                 const x = try gpa.alloc(f32, n_lat);
                 errdefer gpa.free(x);
                 if (use_img2img) {
@@ -456,6 +463,7 @@ pub const QwenImage21Dit = struct {
                 const probe_idx: u32 = dc.cfg.probeLayerIndex(num_layers);
 
                 for (0..active_steps) |step| {
+                    try events.checkCancel(cfg.cancel_flag);
                     const step_u32: u32 = @intCast(step);
                     const sigma = sigmas[step];
                     const sigma_next = sigmas[step + 1];
@@ -503,10 +511,38 @@ pub const QwenImage21Dit = struct {
                             for (x, v_pred) |*xv, vp| {
                                 xv.* += dt * vp;
                             }
+                            if (cfg.observer) |obs| {
+                                obs.emitStep(.{
+                                    .image = @intCast(seed_idx),
+                                    .images = @intCast(init_noises.len),
+                                    .step = step_u32 + 1,
+                                    .steps = active_steps,
+                                    .sigma_next = sigma_next,
+                                    .x = x,
+                                    .v = v_pred,
+                                    .h_lat = h_lat,
+                                    .w_lat = w_lat,
+                                    .cached = false,
+                                });
+                            }
                         } else {
                             dc.emitCachedOutput(v_forecast);
                             for (x, v_forecast) |*xv, vp| {
                                 xv.* += dt * vp;
+                            }
+                            if (cfg.observer) |obs| {
+                                obs.emitStep(.{
+                                    .image = @intCast(seed_idx),
+                                    .images = @intCast(init_noises.len),
+                                    .step = step_u32 + 1,
+                                    .steps = active_steps,
+                                    .sigma_next = sigma_next,
+                                    .x = x,
+                                    .v = v_forecast,
+                                    .h_lat = h_lat,
+                                    .w_lat = w_lat,
+                                    .cached = true,
+                                });
                             }
                         }
                     } else {
@@ -514,7 +550,22 @@ pub const QwenImage21Dit = struct {
                         for (x, v_forecast) |*xv, vp| {
                             xv.* += dt * vp;
                         }
+                        if (cfg.observer) |obs| {
+                            obs.emitStep(.{
+                                .image = @intCast(seed_idx),
+                                .images = @intCast(init_noises.len),
+                                .step = step_u32 + 1,
+                                .steps = active_steps,
+                                .sigma_next = sigma_next,
+                                .x = x,
+                                .v = v_forecast,
+                                .h_lat = h_lat,
+                                .w_lat = w_lat,
+                                .cached = true,
+                            });
+                        }
                     }
+                    try events.checkCancel(cfg.cancel_flag);
                 }
                 if (dc.isActive()) {
                     log.info("QwenImage21 DiCache: {d}/{d} full steps ({d} skipped, last_rel_l1={d:.4})", .{

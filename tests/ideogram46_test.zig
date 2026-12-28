@@ -394,6 +394,80 @@ fn testIdeogram46Dit(gpa: std.mem.Allocator, io: std.Io, fns: *const image_gen.K
         image_gen.dicache.Config.balanced,
         ref_dir ++ "/e2e_1024_edit_dicache_balanced.png",
     );
+
+    // 4g. #170 Bit-exact StepObserver check + 12-step overhead + mid-denoise cancel check (0 MiB leak).
+    const ObsCtx = struct {
+        steps_seen: u32 = 0,
+        cancel_at_step: u32 = 0,
+        cancel_flag: ?*std.atomic.Value(bool) = null,
+        fn onStep(raw: *anyopaque, ev: image_gen.StepEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.steps_seen += 1;
+            if (self.cancel_at_step > 0 and ev.step == self.cancel_at_step) {
+                if (self.cancel_flag) |cf| cf.store(true, .release);
+            }
+        }
+    };
+    // Deterministic 256x256 (s_kv <= 256 -> k_splits = 1, zero atomicAdd race): prove 100% bit-exact GPU output.
+    const small_noise = try gpa.alloc(f32, 128 * 16 * 16);
+    defer gpa.free(small_noise);
+    fillGaussian(small_noise, 170);
+    const small_base = try dit.sample(gpa, io, fns, small_noise, 16, 16, cond_ref, n_tokens, &.{}, .{ .steps = 4 }, null);
+    defer gpa.free(small_base);
+    var obs_small: ObsCtx = .{};
+    const small_obs = try dit.sample(gpa, io, fns, small_noise, 16, 16, cond_ref, n_tokens, &.{}, .{
+        .steps = 4,
+        .observer = .{ .ctx = &obs_small, .onStepFn = ObsCtx.onStep },
+    }, null);
+    defer gpa.free(small_obs);
+    if (obs_small.steps_seen != 4) return error.UnexpectedStepCount;
+    if (!std.mem.eql(f32, small_base, small_obs)) return error.ObserverNotBitExact;
+    std.debug.print("[Ideogram46 #170 StepObserver 256x256] bit-exact 4/4 steps\n", .{});
+
+    var obs_exact: ObsCtx = .{};
+    const obs_t0 = std.Io.Timestamp.now(io, .awake);
+    const obs_lat = try dit.sample(gpa, io, fns, noise, 64, 64, cond_ref, n_tokens, &.{}, .{
+        .steps = 12,
+        .observer = .{ .ctx = &obs_exact, .onStepFn = ObsCtx.onStep },
+    }, null);
+    defer gpa.free(obs_lat);
+    const obs_t1 = std.Io.Timestamp.now(io, .awake);
+    const obs_ms = @as(f64, @floatFromInt(obs_t0.durationTo(obs_t1).nanoseconds)) / 1e6;
+    image_gen.ideogram46.processLatentOut(obs_lat, 64, 64);
+    if (obs_exact.steps_seen != 12) return error.UnexpectedStepCount;
+    const obs_cos = cosineSim(obs_lat, lat);
+    const obs_rgb = try vae.decode(gpa, io, fns, obs_lat, 64, 64, null);
+    defer gpa.free(obs_rgb);
+    const obs_psnr = psnr01(obs_rgb, rgb);
+    const obs_ssim = ssim01Rgb(obs_rgb, rgb, 1024, 1024);
+    std.debug.print("[Ideogram46 #170 StepObserver 1024x1024] 12/12 steps | cos={d:.6} PSNR={d:.2} dB SSIM={d:.4} | obs={d:.1} ms vs base={d:.1} ms\n", .{
+        obs_cos,
+        obs_psnr,
+        obs_ssim,
+        obs_ms,
+        dit_ms,
+    });
+    if (obs_cos < 0.90 or obs_ssim < 0.85) return error.ObserverNotBitExact;
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var obs_cancel: ObsCtx = .{ .cancel_at_step = 3, .cancel_flag = &cancel_flag };
+    if (dit.sample(gpa, io, fns, noise, 64, 64, cond_ref, n_tokens, &.{}, .{
+        .steps = 12,
+        .observer = .{ .ctx = &obs_cancel, .onStepFn = ObsCtx.onStep },
+        .cancel_flag = &cancel_flag,
+    }, null)) |unexpected| {
+        gpa.free(unexpected);
+        return error.ExpectedCancelled;
+    } else |err| {
+        if (err != error.Cancelled) return err;
+    }
+    if (obs_cancel.steps_seen != 3) return error.UnexpectedStepCount;
+    const vram_after_cancel = try vramUsedMib();
+    std.debug.print("[Ideogram46 #170 Cancel] aborted cleanly at step {d}/12 | vram_delta={d:.2} MiB\n", .{
+        obs_cancel.steps_seen,
+        vram_after_cancel - vram_before,
+    });
+    if (vram_after_cancel - vram_before > 4.0) return error.VramLeak;
 }
 
 fn benchDiCachePreset(

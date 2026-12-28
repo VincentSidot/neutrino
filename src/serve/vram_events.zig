@@ -301,15 +301,27 @@ pub const StatusProvider = struct {
     statusFn: *const fn (ctx: *anyopaque) ?vram_arbiter.StatusSnapshot,
 };
 
-/// Streams transition events and change-only compact status snapshots as SSE to `writer`.
-/// Never blocks on `lifecycle_mu` (`statusFn` uses `tryLock` in `ModelManagerBackend`).
-/// Exits cleanly on any write error (client disconnect) with zero leaked memory.
+/// Streams transition events and change-only compact status snapshots as SSE to `writer` (tests).
 pub fn streamEvents(
     gpa: Allocator,
     io: std.Io,
     arbiter: *vram_arbiter.VramArbiter,
     status_provider: StatusProvider,
     writer: *std.Io.Writer,
+    after_seq: u64,
+    opts: StreamOptions,
+) Allocator.Error!void {
+    return streamEventsWithSse(gpa, io, arbiter, status_provider, .{ .raw_writer = writer }, after_seq, opts);
+}
+
+/// Streams transition events and change-only compact status snapshots through `transport.SseWriter`,
+/// flushing both `BodyWriter` layers on every frame (`#174`, `#180`).
+pub fn streamEventsWithSse(
+    gpa: Allocator,
+    io: std.Io,
+    arbiter: *vram_arbiter.VramArbiter,
+    status_provider: StatusProvider,
+    sse: transport.SseWriter,
     after_seq: u64,
     opts: StreamOptions,
 ) Allocator.Error!void {
@@ -329,13 +341,12 @@ pub fn streamEvents(
             "event: overflow\ndata: {{\"requested_after\":{d},\"oldest_seq\":{d},\"latest_seq\":{d}}}\n\n",
             .{ after_seq, initial.oldest_seq, initial.latest_seq },
         );
-        writer.writeAll(scratch.items) catch return;
-        writer.flush() catch return;
+        if (!sse.writeAndFlush(scratch.items)) return;
         frames_sent += 1;
         if (opts.max_frames > 0 and frames_sent >= opts.max_frames) return;
     }
     for (ev_buf[0..initial.count]) |ev| {
-        if (!try writeEventFrame(gpa, &scratch, writer, ev)) return;
+        if (!try writeEventFrame(gpa, &scratch, sse, ev)) return;
         cursor = ev.seq;
         frames_sent += 1;
         if (opts.max_frames > 0 and frames_sent >= opts.max_frames) return;
@@ -347,7 +358,7 @@ pub fn streamEvents(
     var has_last_fp = false;
     var last_status_ms: i64 = monotonicMs(io);
     if (status_provider.statusFn(status_provider.ctx)) |st| {
-        if (!try writeStatusFrame(gpa, &scratch, writer, st)) return;
+        if (!try writeStatusFrame(gpa, &scratch, sse, st)) return;
         last_fp = statusFingerprint(st);
         has_last_fp = true;
         frames_sent += 1;
@@ -368,7 +379,7 @@ pub fn streamEvents(
 
         const batch = arbiter.readEventsAfter(cursor, &ev_buf);
         for (ev_buf[0..batch.count]) |ev| {
-            if (!try writeEventFrame(gpa, &scratch, writer, ev)) return;
+            if (!try writeEventFrame(gpa, &scratch, sse, ev)) return;
             cursor = ev.seq;
             frames_sent += 1;
             if (opts.max_frames > 0 and frames_sent >= opts.max_frames) return;
@@ -380,7 +391,7 @@ pub fn streamEvents(
             if (status_provider.statusFn(status_provider.ctx)) |st| {
                 const fp = statusFingerprint(st);
                 if (!has_last_fp or fp != last_fp) {
-                    if (!try writeStatusFrame(gpa, &scratch, writer, st)) return;
+                    if (!try writeStatusFrame(gpa, &scratch, sse, st)) return;
                     last_fp = fp;
                     has_last_fp = true;
                     frames_sent += 1;
@@ -394,31 +405,27 @@ pub fn streamEvents(
 fn writeEventFrame(
     gpa: Allocator,
     scratch: *std.ArrayList(u8),
-    writer: *std.Io.Writer,
+    sse: transport.SseWriter,
     ev: VramEvent,
 ) Allocator.Error!bool {
     scratch.clearRetainingCapacity();
     try scratch.print(gpa, "id: {d}\nevent: transition\ndata: ", .{ev.seq});
     try appendEventJson(gpa, scratch, ev);
     try scratch.appendSlice(gpa, "\n\n");
-    writer.writeAll(scratch.items) catch return false;
-    writer.flush() catch return false;
-    return true;
+    return sse.writeAndFlush(scratch.items);
 }
 
 fn writeStatusFrame(
     gpa: Allocator,
     scratch: *std.ArrayList(u8),
-    writer: *std.Io.Writer,
+    sse: transport.SseWriter,
     st: vram_arbiter.StatusSnapshot,
 ) Allocator.Error!bool {
     scratch.clearRetainingCapacity();
     try scratch.appendSlice(gpa, "event: status\ndata: ");
     try appendVramStatusJson(gpa, scratch, st);
     try scratch.appendSlice(gpa, "\n\n");
-    writer.writeAll(scratch.items) catch return false;
-    writer.flush() catch return false;
-    return true;
+    return sse.writeAndFlush(scratch.items);
 }
 
 /// Handles `GET /v1/vram/events?after=<seq>` SSE stream (`#174`).
@@ -457,12 +464,12 @@ pub fn handleVramEvents(
     };
     var ctx: StatusAdapter = .{ .backend = backend };
 
-    try streamEvents(
+    try streamEventsWithSse(
         gpa,
         io,
         arb,
         .{ .ctx = &ctx, .statusFn = StatusAdapter.status },
-        &bw.writer,
+        .{ .body_writer = &bw },
         after_seq,
         .{},
     );

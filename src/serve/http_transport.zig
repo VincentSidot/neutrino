@@ -239,6 +239,38 @@ pub fn copyRequestHeaderExact(req: *const std.http.Server.Request, name: []const
     return buf[0..trimmed.len];
 }
 
+/// Unified Server-Sent Events (SSE) frame writer shared across all streaming routes (`#180`).
+/// Always flushes BOTH `BodyWriter.writer` AND `BodyWriter` (`http_protocol_output`) on every
+/// frame so small SSE events reach the TCP socket immediately rather than sitting in the 16 KiB
+/// HTTP output buffer until the response finishes.
+pub const SseWriter = union(enum) {
+    body_writer: *std.http.BodyWriter,
+    raw_writer: *std.Io.Writer,
+
+    /// Writes `bytes` and flushes every buffering layer down to the underlying socket/writer.
+    /// Returns `false` on any write/flush error (e.g. client disconnect).
+    pub fn writeAndFlush(self: SseWriter, bytes: []const u8) bool {
+        switch (self) {
+            .body_writer => |bw| {
+                bw.writer.writeAll(bytes) catch return false;
+                bw.writer.flush() catch return false;
+                bw.flush() catch return false;
+                return true;
+            },
+            .raw_writer => |w| {
+                w.writeAll(bytes) catch return false;
+                w.flush() catch return false;
+                return true;
+            },
+        }
+    }
+
+    /// Emits a flushed SSE keep-alive comment (`: ping\n\n`, `#180`).
+    pub fn sendPing(self: SseWriter) bool {
+        return self.writeAndFlush(": ping\n\n");
+    }
+};
+
 /// Zero-CPU Linux peer-disconnect watcher (`#175`, `#177`):
 /// monitors a client socket with `poll(POLLRDHUP|POLLHUP|POLLERR|POLLIN)` while a long
 /// non-streaming or streaming GPU job runs, flipping `cancel_flag` as soon as the peer

@@ -205,6 +205,41 @@ pub fn dispatchWithOptions(
     try respondJsonError(gpa, req, .not_found, "unknown image endpoint");
 }
 
+fn acquireDrawLockCancelable(
+    io: std.Io,
+    mu: *std.Io.Mutex,
+    cancel_flag: *std.atomic.Value(bool),
+    sse_opt: ?transport.SseWriter,
+) bool {
+    if (cancel_flag.load(.acquire)) return false;
+    if (mu.tryLock()) return true;
+
+    // Another drawing holds `draw_mu`: announce `queued` immediately on SSE streams and ping every 10 s (#180).
+    if (sse_opt) |sse| {
+        if (!sse.writeAndFlush("data: {\"type\":\"stage\",\"stage\":\"queued\"}\n\n")) {
+            cancel_flag.store(true, .release);
+            return false;
+        }
+    }
+    var last_ping_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const ping_interval_ns: i96 = 10 * std.time.ns_per_s;
+    while (true) {
+        if (cancel_flag.load(.acquire)) return false;
+        if (mu.tryLock()) return true;
+        if (sse_opt) |sse| {
+            const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+            if (now_ns - last_ping_ns >= ping_interval_ns) {
+                last_ping_ns = now_ns;
+                if (!sse.sendPing()) {
+                    cancel_flag.store(true, .release);
+                    return false;
+                }
+            }
+        }
+        io.sleep(.fromMilliseconds(25), .awake) catch return false;
+    }
+}
+
 fn handleImageRequest(
     gpa: Allocator,
     io: std.Io,
@@ -418,6 +453,7 @@ fn handleImageRequest(
     var disconnect_watcher = transport.PeerDisconnectWatcher.start(stream_fd, &local_cancel_flag);
     defer disconnect_watcher.stop();
 
+    var vram_shortage: image_gen.vram_plan.VramShortage = .{};
     const gen_req: image_gen.pipeline.GenerateRequest = .{
         .prompt = params.prompt,
         .width = params.width,
@@ -436,19 +472,12 @@ fn handleImageRequest(
         .dicache = params.dicache,
         .cancel_flag = if (cancel_reg != null or stream_fd >= 0) &local_cancel_flag else null,
         .region = params.region,
+        .vram_shortage = &vram_shortage,
     };
 
-    // Serialize across image backends so a concurrent request on a sibling image model waits its turn (#177).
-    if (draw_mu) |mu| {
-        mu.lockUncancelable(io);
-    }
-    defer if (draw_mu) |mu| mu.unlock(io);
-    if (local_cancel_flag.load(.acquire)) {
-        try respondJsonError(gpa, req, .request_timeout, "image generation cancelled");
-        return;
-    }
-
     if (params.stream) {
+        // Send HTTP 200 SSE headers BEFORE waiting on `draw_mu` so queued clients immediately
+        // receive `stage: "queued"` + periodic `: ping` keep-alives and free their slot on disconnect (#180).
         var stream_buf: [4096]u8 = undefined;
         var bw = try req.respondStreaming(&stream_buf, .{
             .respond_options = .{
@@ -456,12 +485,43 @@ fn handleImageRequest(
                 .extra_headers = &transport.sse_headers,
             },
         });
-        try image_sse.runStreamingRequestWithLoras(gpa, io, backend, gen_req, &bw.writer, &local_cancel_flag, media_store, params.preview, applied_loras[0..req_loras.len]);
+        const sse: transport.SseWriter = .{ .body_writer = &bw };
+        if (draw_mu) |mu| {
+            if (!acquireDrawLockCancelable(io, mu, &local_cancel_flag, sse)) {
+                bw.end() catch return;
+                return;
+            }
+        }
+        defer if (draw_mu) |mu| mu.unlock(io);
+        try image_sse.runStreamingRequestWithLoras(gpa, io, backend, gen_req, &bw, &local_cancel_flag, media_store, params.preview, applied_loras[0..req_loras.len]);
         bw.end() catch return;
         return;
     }
 
+    // Serialize across image backends so a concurrent request on a sibling image model waits its turn (#177).
+    if (draw_mu) |mu| {
+        if (!acquireDrawLockCancelable(io, mu, &local_cancel_flag, null)) {
+            try respondJsonError(gpa, req, .request_timeout, "image generation cancelled");
+            return;
+        }
+    }
+    defer if (draw_mu) |mu| mu.unlock(io);
+    if (local_cancel_flag.load(.acquire)) {
+        try respondJsonError(gpa, req, .request_timeout, "image generation cancelled");
+        return;
+    }
+
     var res = backend.generateBatch(gpa, io, gen_req) catch |err| {
+        if (err == error.VramTooSmall) {
+            var body_buf: [320]u8 = undefined;
+            const body_json = std.mem.print(
+                &body_buf,
+                "{{\"error\":{{\"code\":\"vram_too_small\",\"message\":\"requested image size exceeds available GPU VRAM\",\"need_mib\":{d},\"available_mib\":{d},\"max_pixels_now\":{d}}}}}\n",
+                .{ vram_shortage.need_mib, vram_shortage.available_mib, vram_shortage.max_pixels_now },
+            ) catch "{\"error\":{\"code\":\"vram_too_small\",\"message\":\"requested image size exceeds available GPU VRAM\"}}\n";
+            try req.respond(body_json, .{ .status = .insufficient_storage, .extra_headers = &json_headers });
+            return;
+        }
         if (err == error.VramLimitExceeded) {
             try req.respond(
                 "{\"error\":{\"code\":\"gpu_busy\",\"message\":\"image generation waiting for GPU VRAM\",\"retry_after_ms\":2000}}\n",

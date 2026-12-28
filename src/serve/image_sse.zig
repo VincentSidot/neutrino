@@ -14,6 +14,7 @@
 const std = @import("std");
 const image_gen = @import("image_gen");
 const openai = @import("openai.zig");
+const transport = @import("http_transport.zig");
 const media_store_mod = @import("media_store.zig");
 const cancel_registry = @import("cancel_registry.zig");
 
@@ -23,21 +24,23 @@ const Allocator = std.mem.Allocator;
 pub const SseObserver = struct {
     gpa: Allocator,
     io: std.Io,
-    writer: *std.Io.Writer,
+    sse: transport.SseWriter,
     cancel_flag: *std.atomic.Value(bool),
+    media_store: ?*media_store_mod.MediaStore = null,
     preview_mode: image_gen.PreviewMode = .none,
     preview_family: ?image_gen.preview.Family = null,
     dropper: image_gen.preview.FrameDropper = .{},
     last_tick_ms: i64,
+    images_emitted: u32 = 0,
     write_failed: bool = false,
     oom: bool = false,
     scratch: std.ArrayList(u8) = .empty,
 
-    /// Initializes a streaming observer bound to `writer`, `cancel_flag`, and optional live preview mode.
+    /// Initializes a streaming observer bound to `sse`, `cancel_flag`, and optional live preview mode.
     pub fn init(
         gpa: Allocator,
         io: std.Io,
-        writer: *std.Io.Writer,
+        sse: transport.SseWriter,
         cancel_flag: *std.atomic.Value(bool),
         preview_mode: image_gen.PreviewMode,
         preview_family: ?image_gen.preview.Family,
@@ -45,7 +48,7 @@ pub const SseObserver = struct {
         return .{
             .gpa = gpa,
             .io = io,
-            .writer = writer,
+            .sse = sse,
             .cancel_flag = cancel_flag,
             .preview_mode = preview_mode,
             .preview_family = preview_family,
@@ -64,7 +67,34 @@ pub const SseObserver = struct {
             .ctx = self,
             .onStepFn = onStepTrampoline,
             .onStageFn = onStageTrampoline,
+            .onImageFn = onImageTrampoline,
         };
+    }
+
+    fn onImageTrampoline(raw: *anyopaque, ev: image_gen.events.ImageEvent) void {
+        const self: *SseObserver = @ptrCast(@alignCast(raw));
+        if (self.write_failed or self.oom) return;
+        const ok = writeImageEvent(
+            self.gpa,
+            self.io,
+            &self.scratch,
+            self.sse,
+            self.media_store,
+            ev.image,
+            ev.width,
+            ev.height,
+            .{ .png_bytes = @constCast(ev.png_bytes), .seed = ev.seed },
+        ) catch {
+            self.oom = true;
+            self.cancel_flag.store(true, .release);
+            return;
+        };
+        if (!ok) {
+            self.write_failed = true;
+            self.cancel_flag.store(true, .release);
+            return;
+        }
+        self.images_emitted += 1;
     }
 
     fn onStageTrampoline(raw: *anyopaque, stage: image_gen.Stage) void {
@@ -161,15 +191,10 @@ pub const SseObserver = struct {
     }
 
     fn flushScratch(self: *SseObserver) void {
-        self.writer.writeAll(self.scratch.items) catch {
+        if (!self.sse.writeAndFlush(self.scratch.items)) {
             self.write_failed = true;
             self.cancel_flag.store(true, .release);
-            return;
-        };
-        self.writer.flush() catch {
-            self.write_failed = true;
-            self.cancel_flag.store(true, .release);
-        };
+        }
     }
 };
 
@@ -190,39 +215,68 @@ pub fn runStreamingRequest(
     media_store: ?*media_store_mod.MediaStore,
     preview_mode: image_gen.PreviewMode,
 ) Allocator.Error!void {
-    return runStreamingRequestWithLoras(gpa, io, backend, base_req, writer, cancel_flag, media_store, preview_mode, &.{});
+    return runStreamingRequestWithSse(gpa, io, backend, base_req, .{ .raw_writer = writer }, cancel_flag, media_store, preview_mode, &.{});
 }
 
-/// Executes `backend.generateBatch` and streams SSE events including applied `loras` in `done` (`#176`).
+/// Executes `backend.generateBatch` on an HTTP `BodyWriter`, flushing both HTTP layers after every SSE frame (`#176`, `#180`).
 pub fn runStreamingRequestWithLoras(
     gpa: Allocator,
     io: std.Io,
     backend: image_gen.ImageGenBackend,
     base_req: image_gen.pipeline.GenerateRequest,
-    writer: *std.Io.Writer,
+    bw: *std.http.BodyWriter,
+    cancel_flag: *std.atomic.Value(bool),
+    media_store: ?*media_store_mod.MediaStore,
+    preview_mode: image_gen.PreviewMode,
+    applied_loras: []const AppliedLora,
+) Allocator.Error!void {
+    return runStreamingRequestWithSse(gpa, io, backend, base_req, .{ .body_writer = bw }, cancel_flag, media_store, preview_mode, applied_loras);
+}
+
+/// Executes `backend.generateBatch` and streams SSE frames via `transport.SseWriter` (`#180`).
+pub fn runStreamingRequestWithSse(
+    gpa: Allocator,
+    io: std.Io,
+    backend: image_gen.ImageGenBackend,
+    base_req: image_gen.pipeline.GenerateRequest,
+    sse: transport.SseWriter,
     cancel_flag: *std.atomic.Value(bool),
     media_store: ?*media_store_mod.MediaStore,
     preview_mode: image_gen.PreviewMode,
     applied_loras: []const AppliedLora,
 ) Allocator.Error!void {
     const fam = image_gen.preview.Family.fromFamilyName(backend.meta.family);
-    var obs = SseObserver.init(gpa, io, writer, cancel_flag, preview_mode, fam);
+    var obs = SseObserver.init(gpa, io, sse, cancel_flag, preview_mode, fam);
+    obs.media_store = media_store;
     defer obs.deinit();
 
+    var local_shortage: image_gen.vram_plan.VramShortage = .{};
     var req = base_req;
     req.observer = obs.asStepObserver();
     req.cancel_flag = cancel_flag;
+    const shortage_ptr = req.vram_shortage orelse &local_shortage;
+    req.vram_shortage = shortage_ptr;
 
     var res = backend.generateBatch(gpa, io, req) catch |err| {
         if (obs.oom) return error.OutOfMemory;
         if (obs.write_failed) return;
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.VramTooSmall) {
+            try writeVramTooSmallEvent(gpa, &obs.scratch, sse, shortage_ptr.*);
+            return;
+        }
+        if (err == error.VramLimitExceeded) {
+            obs.scratch.clearRetainingCapacity();
+            try obs.scratch.appendSlice(gpa, "data: {\"type\":\"error\",\"code\":\"gpu_busy\",\"message\":\"image generation waiting for GPU VRAM\",\"retry_after_ms\":2000}\n\n");
+            _ = sse.writeAndFlush(obs.scratch.items);
+            return;
+        }
         var msg_buf: [128]u8 = undefined;
         const msg = if (err == error.Cancelled)
             "cancelled"
         else
             std.mem.print(&msg_buf, "image generation failed: {t}", .{err}) catch "image generation failed";
-        try writeErrorEvent(gpa, &obs.scratch, writer, msg);
+        try writeErrorEvent(gpa, &obs.scratch, sse, msg);
         return;
     };
     defer res.deinit(gpa);
@@ -230,12 +284,14 @@ pub fn runStreamingRequestWithLoras(
     if (obs.oom) return error.OutOfMemory;
     if (obs.write_failed) return;
 
+    // Emit any remaining images not already flushed live via `StepObserver.onImageFn` (`#179`).
     for (res.items, 0..) |it, idx| {
+        if (idx < obs.images_emitted) continue;
         if (cancel_flag.load(.acquire)) {
-            try writeErrorEvent(gpa, &obs.scratch, writer, "cancelled");
+            try writeErrorEvent(gpa, &obs.scratch, sse, "cancelled");
             return;
         }
-        const ok = try writeImageEvent(gpa, io, &obs.scratch, writer, media_store, @intCast(idx), res.width, res.height, it);
+        const ok = try writeImageEvent(gpa, io, &obs.scratch, sse, media_store, @intCast(idx), res.width, res.height, it);
         if (!ok) {
             cancel_flag.store(true, .release);
             return;
@@ -256,15 +312,14 @@ pub fn runStreamingRequestWithLoras(
         try obs.scratch.print(gpa, ",\"strength\":{d:.2}}}", .{al.strength});
     }
     try obs.scratch.appendSlice(gpa, "]}\n\n");
-    writer.writeAll(obs.scratch.items) catch return;
-    writer.flush() catch return;
+    _ = sse.writeAndFlush(obs.scratch.items);
 }
 
 fn writeImageEvent(
     gpa: Allocator,
     io: std.Io,
     scratch: *std.ArrayList(u8),
-    writer: *std.Io.Writer,
+    sse: transport.SseWriter,
     media_store: ?*media_store_mod.MediaStore,
     image_idx: u32,
     width: u32,
@@ -299,23 +354,35 @@ fn writeImageEvent(
         try scratch.appendSlice(gpa, "null");
     }
     try scratch.appendSlice(gpa, "}\n\n");
-    writer.writeAll(scratch.items) catch return false;
-    writer.flush() catch return false;
-    return true;
+    return sse.writeAndFlush(scratch.items);
+}
+
+fn writeVramTooSmallEvent(
+    gpa: Allocator,
+    scratch: *std.ArrayList(u8),
+    sse: transport.SseWriter,
+    s: image_gen.vram_plan.VramShortage,
+) Allocator.Error!void {
+    scratch.clearRetainingCapacity();
+    try scratch.print(
+        gpa,
+        "data: {{\"type\":\"error\",\"code\":\"vram_too_small\",\"message\":\"requested image size exceeds available GPU VRAM\",\"need_mib\":{d},\"available_mib\":{d},\"max_pixels_now\":{d}}}\n\n",
+        .{ s.need_mib, s.available_mib, s.max_pixels_now },
+    );
+    _ = sse.writeAndFlush(scratch.items);
 }
 
 fn writeErrorEvent(
     gpa: Allocator,
     scratch: *std.ArrayList(u8),
-    writer: *std.Io.Writer,
+    sse: transport.SseWriter,
     msg: []const u8,
 ) Allocator.Error!void {
     scratch.clearRetainingCapacity();
     try scratch.appendSlice(gpa, "data: {\"type\":\"error\",\"message\":");
     try openai.appendJsonString(gpa, scratch, msg);
     try scratch.appendSlice(gpa, "}\n\n");
-    writer.writeAll(scratch.items) catch return;
-    writer.flush() catch return;
+    _ = sse.writeAndFlush(scratch.items);
 }
 
 fn monotonicMs(io: std.Io) i64 {

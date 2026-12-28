@@ -735,3 +735,353 @@ test "image LoRAs early pre-GPU validation refuses all 4 error codes with 0 back
         try std.testing.expect(std.mem.find(u8, r_th, "\x89PNG\r\n\x1a\n") != null);
     }
 }
+
+test "image SSE flushes step 1 over real TCP before step 2 starts and streams queued stage + disconnect (#180)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const SlowStepBackend = struct {
+        step1_done: std.atomic.Value(bool) = .init(false),
+        step2_started: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn asBackend(self: *@This()) image_gen.ImageGenBackend {
+            return .{
+                .ctx = self,
+                .model_name = "qwen-image-2.1-turbo",
+                .meta = .{ .family = "Qwen-Image-2.1", .default_steps = 2, .sizes = image_gen.schedule.qwen21_sizes },
+                .generateFn = gen,
+            };
+        }
+
+        fn gen(
+            ptr: *anyopaque,
+            a: Allocator,
+            cio: std.Io,
+            req: image_gen.pipeline.GenerateRequest,
+        ) image_gen.pipeline.Error!image_gen.pipeline.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            if (req.observer) |obs| {
+                obs.emitStage(.denoise);
+                obs.emitStep(.{ .image = 0, .images = 1, .step = 1, .steps = 2, .sigma_next = 0.5, .h_lat = 0, .w_lat = 0, .x = &.{}, .v = &.{} });
+                self.step1_done.store(true, .release);
+                // Sleep 250 ms before step 2 so client MUST receive step 1 live over TCP before step 2 runs.
+                cio.sleep(.fromMilliseconds(250), .awake) catch {};
+                self.step2_started.store(true, .release);
+                obs.emitStep(.{ .image = 0, .images = 1, .step = 2, .steps = 2, .sigma_next = 0.0, .h_lat = 0, .w_lat = 0, .x = &.{}, .v = &.{} });
+                obs.emitStage(.decode);
+            }
+            return .{
+                .png_bytes = try a.dupe(u8, "\x89PNG\r\n\x1a\nLIVE"),
+                .width = req.width,
+                .height = req.height,
+                .seed = 42,
+                .te_ms = 1.0,
+                .dit_ms = 250.0,
+                .vae_ms = 1.0,
+            };
+        }
+    };
+
+    // 1. Live step-1 arrival BEFORE step-2 starts over a real 16 KiB-buffered TCP HTTP server!
+    {
+        var slow: SlowStepBackend = .{};
+        const img_ctx: image_http.ImageContext = .{ .backend = slow.asBackend() };
+        const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try bind_addr.listen(io, .{ .reuse_address = true });
+        defer listener.deinit(io);
+        const listen_addr = listener.socket.address;
+
+        var done = std.atomic.Value(bool).init(false);
+        var cancel_reg: cancel_registry.CancelRegistry = .{};
+        const srv_thread = try std.Thread.spawn(.{}, runOneShotImageServer, .{
+            gpa,
+            io,
+            &listener,
+            img_ctx,
+            &cancel_reg,
+            &done,
+        });
+        defer srv_thread.join();
+
+        const conn = try listen_addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        const body = "{\"prompt\":\"live test\",\"stream\":true}";
+        var wbuf: [1024]u8 = undefined;
+        var sw = conn.writer(io, &wbuf);
+        try sw.interface.print(
+            "POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        try sw.interface.flush();
+
+        // Read incrementally from the socket until we see `"step":1`!
+        var acc: std.ArrayList(u8) = .empty;
+        defer acc.deinit(gpa);
+        var saw_step1_before_step2 = false;
+        var chunk: [1024]u8 = undefined;
+        while (true) {
+            const rc = std.os.linux.read(conn.socket.handle, &chunk, chunk.len);
+            const signed: isize = @bitCast(rc);
+            if (signed <= 0) break;
+            try acc.appendSlice(gpa, chunk[0..@intCast(signed)]);
+            if (!saw_step1_before_step2 and std.mem.find(u8, acc.items, "\"step\":1") != null) {
+                saw_step1_before_step2 = !slow.step2_started.load(.acquire);
+            }
+        }
+        try std.testing.expect(saw_step1_before_step2);
+        try std.testing.expect(std.mem.find(u8, acc.items, "\"step\":2") != null);
+        try std.testing.expect(std.mem.find(u8, acc.items, "\"type\":\"done\"") != null);
+    }
+
+    // 2. Queued SSE stream emits `stage: "queued"` immediately before draw_mu unlocks,
+    //    and client disconnect while queued frees the thread immediately with 0 backend calls!
+    {
+        var slow: SlowStepBackend = .{};
+        const img_ctx: image_http.ImageContext = .{ .backend = slow.asBackend() };
+        var draw_mu: std.Io.Mutex = .init;
+        draw_mu.lockUncancelable(io);
+        defer draw_mu.unlock(io);
+
+        const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try bind_addr.listen(io, .{ .reuse_address = true });
+        defer listener.deinit(io);
+        const listen_addr = listener.socket.address;
+
+        var done = std.atomic.Value(bool).init(false);
+        const SrvCtx = struct {
+            gpa: Allocator,
+            io: std.Io,
+            listener: *std.Io.net.Server,
+            ctx: image_http.ImageContext,
+            mu: *std.Io.Mutex,
+            done: *std.atomic.Value(bool),
+            fn run(s: *@This()) void {
+                defer s.done.store(true, .release);
+                const stream = s.listener.accept(s.io) catch return;
+                defer stream.close(s.io);
+                var rb: [16384]u8 = undefined;
+                var wb: [16384]u8 = undefined;
+                var sr = stream.reader(s.io, &rb);
+                var sw2 = stream.writer(s.io, &wb);
+                var hsrv = std.http.Server.init(&sr.interface, &sw2.interface);
+                var req = hsrv.receiveHead() catch return;
+                req.head.keep_alive = false;
+                image_http.dispatchWithOptions(s.gpa, s.io, s.ctx, &req, .POST, "/v1/images/generations", "", stream.socket.handle, 1, null, null, s.mu, null) catch return;
+            }
+        };
+        var sctx: SrvCtx = .{ .gpa = gpa, .io = io, .listener = &listener, .ctx = img_ctx, .mu = &draw_mu, .done = &done };
+        const srv_thread = try std.Thread.spawn(.{}, SrvCtx.run, .{&sctx});
+        defer srv_thread.join();
+
+        {
+            const conn = try listen_addr.connect(io, .{ .mode = .stream });
+            defer conn.close(io);
+            const body = "{\"prompt\":\"queued test\",\"stream\":true}";
+            var wbuf: [1024]u8 = undefined;
+            var sw = conn.writer(io, &wbuf);
+            try sw.interface.print(
+                "POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ body.len, body },
+            );
+            try sw.interface.flush();
+
+            var acc: std.ArrayList(u8) = .empty;
+            defer acc.deinit(gpa);
+            var chunk: [1024]u8 = undefined;
+            while (std.mem.find(u8, acc.items, "\"stage\":\"queued\"") == null) {
+                const rc = std.os.linux.read(conn.socket.handle, &chunk, chunk.len);
+                const signed: isize = @bitCast(rc);
+                if (signed <= 0) break;
+                try acc.appendSlice(gpa, chunk[0..@intCast(signed)]);
+            }
+            try std.testing.expect(std.mem.find(u8, acc.items, "\"stage\":\"queued\"") != null);
+        } // Close client socket while draw_mu is STILL locked!
+
+        for (0..200) |_| {
+            if (done.load(.acquire)) break;
+            io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
+        try std.testing.expect(done.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), slow.calls.load(.acquire));
+    }
+}
+
+test "oversized image returns 507 vram_too_small in <100ms before step 0, and capabilities exposes max_pixels_now (#178)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const PreflightMock = struct {
+        steps_run: std.atomic.Value(u32) = .init(0),
+        avail_bytes: u64 = 10_000 << 20,
+
+        fn asBackend(self: *@This()) image_gen.ImageGenBackend {
+            return .{
+                .ctx = self,
+                .model_name = "qwen-image-2.1-turbo",
+                .meta = .{ .family = "Qwen-Image-2.1", .default_steps = 8, .sizes = image_gen.schedule.qwen21_sizes },
+                .generateFn = gen,
+                .maxPixelsNowFn = maxPix,
+            };
+        }
+
+        fn maxPix(raw: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return if (self.avail_bytes >= 12_000 << 20) 4_227_072 else 1_048_576;
+        }
+
+        fn gen(
+            raw: *anyopaque,
+            a: Allocator,
+            _: std.Io,
+            req: image_gen.pipeline.GenerateRequest,
+        ) image_gen.pipeline.Error!image_gen.pipeline.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const need_bytes: u64 = if (@as(u64, req.width) * req.height > 1_048_576) 13_500 << 20 else 9_000 << 20;
+            try image_gen.vram_plan.checkPreflight(
+                self.avail_bytes,
+                .{ .dit_bytes = need_bytes, .decode_bytes = 1800 << 20 },
+                maxPix(raw),
+                req.vram_shortage,
+            );
+            _ = self.steps_run.fetchAdd(1, .monotonic);
+            return .{
+                .png_bytes = try a.dupe(u8, "\x89PNG\r\n\x1a\nOK"),
+                .width = req.width,
+                .height = req.height,
+                .seed = 1,
+                .te_ms = 1.0,
+                .dit_ms = 1.0,
+                .vae_ms = 1.0,
+            };
+        }
+    };
+
+    var mock: PreflightMock = .{};
+    const ctx: image_http.ImageContext = .{ .backend = mock.asBackend() };
+
+    // 1. Non-stream oversized request -> 507 vram_too_small in < 100 ms with 0 steps executed!
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const r507 = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"prompt\":\"big\",\"width\":2048,\"height\":2048}");
+    defer gpa.free(r507);
+    const elapsed_ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 100);
+    try std.testing.expectEqual(@as(u32, 0), mock.steps_run.load(.acquire));
+    try std.testing.expect(std.mem.startsWith(u8, r507, "HTTP/1.1 507 "));
+    try std.testing.expect(std.mem.find(u8, r507, "\"code\":\"vram_too_small\"") != null);
+    try std.testing.expect(std.mem.find(u8, r507, "\"need_mib\":13500") != null);
+    try std.testing.expect(std.mem.find(u8, r507, "\"available_mib\":10000") != null);
+    try std.testing.expect(std.mem.find(u8, r507, "\"max_pixels_now\":1048576") != null);
+
+    // 2. Streaming oversized request -> structured SSE error with code/need_mib/available_mib/max_pixels_now.
+    const rsse = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"prompt\":\"big\",\"width\":2048,\"height\":2048,\"stream\":true}");
+    defer gpa.free(rsse);
+    try std.testing.expect(std.mem.find(u8, rsse, "\"type\":\"error\",\"code\":\"vram_too_small\"") != null);
+    try std.testing.expect(std.mem.find(u8, rsse, "\"max_pixels_now\":1048576") != null);
+    try std.testing.expectEqual(@as(u32, 0), mock.steps_run.load(.acquire));
+
+    // 3. capabilities.image.models[].sizes.max_pixels_now reports live available max pixels!
+    const control_http = @import("control_http.zig");
+    const caps_json = try control_http.formatCapabilitiesJson(
+        gpa,
+        "qwen4",
+        32768,
+        false,
+        .{ .max_ctx = 32768, .prefill_rows = 256, .vram_used_mib = 12000, .vram_total_mib = 24576 },
+        .{ .image_ctx = ctx },
+    );
+    defer gpa.free(caps_json);
+    try std.testing.expect(std.mem.find(u8, caps_json, "\"max_pixels\":4300800,\"max_pixels_now\":1048576") != null);
+}
+
+test "decode refused once then accepted finishes with 1 DiT run and streams multi-seed images live (#178, #179)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const RetryDecodeBackend = struct {
+        dit_runs: std.atomic.Value(u32) = .init(0),
+        decode_acquire_calls: std.atomic.Value(u32) = .init(0),
+        fail_first_decode: std.atomic.Value(bool) = .init(true),
+        img0_emitted: std.atomic.Value(bool) = .init(false),
+        img1_started: std.atomic.Value(bool) = .init(false),
+
+        fn acquireHook(raw: *anyopaque, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.decode_acquire_calls.fetchAdd(1, .monotonic);
+            if (self.fail_first_decode.swap(false, .acq_rel)) return false;
+            return true;
+        }
+        fn releaseHook(_: *anyopaque, _: bool) void {
+            // Mock hook: no GPU resource to release.
+        }
+
+        fn asBackend(self: *@This()) image_gen.ImageGenBackend {
+            return .{
+                .ctx = self,
+                .model_name = "qwen-image-2.1-turbo",
+                .meta = .{ .family = "Qwen-Image-2.1", .default_steps = 1, .sizes = image_gen.schedule.qwen21_sizes },
+                .generateFn = genSingle,
+                .generateBatchFn = genBatch,
+            };
+        }
+
+        fn genSingle(raw: *anyopaque, a: Allocator, cio: std.Io, req: image_gen.pipeline.GenerateRequest) image_gen.pipeline.Error!image_gen.pipeline.GenerateResult {
+            const b = try genBatch(raw, a, cio, req);
+            defer a.free(b.items);
+            return .{
+                .png_bytes = b.items[0].png_bytes,
+                .width = b.width,
+                .height = b.height,
+                .seed = b.items[0].seed,
+                .te_ms = b.te_ms,
+                .dit_ms = b.dit_ms,
+                .vae_ms = b.vae_ms,
+            };
+        }
+
+        fn genBatch(raw: *anyopaque, a: Allocator, cio: std.Io, req: image_gen.pipeline.GenerateRequest) image_gen.pipeline.Error!image_gen.pipeline.GenerateBatchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // 1. Run DiT ONCE; latents stay in RAM.
+            _ = self.dit_runs.fetchAdd(1, .monotonic);
+            // 2. Acquire VRAM for decode with retry: first attempt refused -> retries without re-running DiT!
+            const hook: @import("cuda").transfer.ResourceHook = .{
+                .ctx = self,
+                .acquireFn = acquireHook,
+                .releaseFn = releaseHook,
+            };
+            try image_gen.vram_plan.acquireDecodeWithRetry(cio, hook, 1800 << 20, req.observer, req.cancel_flag, 5, 1);
+            defer hook.release(false);
+
+            const n_imgs = if (req.seeds.len > 0) req.seeds.len else 1;
+            const items = try a.alloc(image_gen.pipeline.BatchItem, n_imgs);
+            for (0..n_imgs) |i| {
+                if (i == 1) self.img1_started.store(true, .release);
+                const png_b = try a.dupe(u8, "\x89PNG\r\n\x1a\nRETRY");
+                const seed: u64 = if (req.seeds.len > 0) req.seeds[i] else 7;
+                items[i] = .{ .png_bytes = png_b, .seed = seed };
+                if (req.observer) |obs| {
+                    obs.emitImage(.{ .image = @intCast(i), .seed = seed, .width = req.width, .height = req.height, .png_bytes = png_b });
+                    if (i == 0) self.img0_emitted.store(true, .release);
+                }
+            }
+            return .{ .items = items, .width = req.width, .height = req.height, .te_ms = 1.0, .dit_ms = 2.0, .vae_ms = 3.0 };
+        }
+    };
+
+    var mock: RetryDecodeBackend = .{};
+    const ctx: image_http.ImageContext = .{ .backend = mock.asBackend() };
+    const resp = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"prompt\":\"retry\",\"n\":2,\"stream\":true}");
+    defer gpa.free(resp);
+
+    // Produced both images with exactly 1 DiT run and 2 decode acquire attempts (1 refusal + 1 success)!
+    try std.testing.expectEqual(@as(u32, 1), mock.dit_runs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), mock.decode_acquire_calls.load(.acquire));
+    try std.testing.expect(mock.img0_emitted.load(.acquire));
+    try std.testing.expect(std.mem.find(u8, resp, "\"type\":\"image\",\"image\":0") != null);
+    try std.testing.expect(std.mem.find(u8, resp, "\"type\":\"image\",\"image\":1") != null);
+    // Verify no duplicate `"image":0` events were emitted after live sink emission!
+    const first_img0 = std.mem.find(u8, resp, "\"type\":\"image\",\"image\":0").?;
+    try std.testing.expect(std.mem.find(u8, resp[first_img0 + 1 ..], "\"type\":\"image\",\"image\":0") == null);
+    try std.testing.expect(std.mem.find(u8, resp, "\"type\":\"done\"") != null);
+}

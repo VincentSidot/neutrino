@@ -19,6 +19,7 @@ const taylorseer = @import("taylorseer.zig");
 const dicache = @import("dicache.zig");
 const flow = @import("qwen_image21.zig");
 const events = @import("events.zig");
+const region_mod = @import("region.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -130,6 +131,8 @@ pub const SampleOptions = struct {
     observer: ?events.StepObserver = null,
     /// Optional cooperative cancellation flag checked between steps (`#170`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional latent-space edit region (`#172`): cells outside are re-blended with `base_latent` each step.
+    region: ?region_mod.LatentBox = null,
 };
 
 /// Convert Flux.2 VAE latent (`[128, h_lat, w_lat]`) -> Ideogram 4.6 DiT latent space in-place.
@@ -445,7 +448,9 @@ pub const Ideogram46Dit = struct {
         defer gpa.free(out_tokens);
         const v_obs: []f32 = if (opts.observer != null) try gpa.alloc(f32, n_lat) else &.{};
         defer if (v_obs.len > 0) gpa.free(v_obs);
-        const ts_cfg = if (opts.dicache.enabled) taylorseer.Config.disabled else opts.taylorseer;
+        // Disable TaylorSeer/DiCache on region-limited edits so every step sees exact boundary context (#172).
+        const eff_dicache = if (opts.region != null) dicache.Config.disabled else opts.dicache;
+        const ts_cfg = if (eff_dicache.enabled or opts.region != null) taylorseer.Config.disabled else opts.taylorseer;
 
         const results = try gpa.alloc([]f32, init_noises.len);
         var completed: usize = 0;
@@ -466,7 +471,7 @@ pub const Ideogram46Dit = struct {
 
             var fc = try taylorseer.Forecaster.init(gpa, out_tokens.len, ts_cfg);
             defer fc.deinit(gpa);
-            var dc = try dicache.Controller.init(gpa, out_tokens.len, opts.dicache);
+            var dc = try dicache.Controller.init(gpa, out_tokens.len, eff_dicache);
             defer dc.deinit(gpa);
 
             for (0..active_steps) |step| {
@@ -493,6 +498,11 @@ pub const Ideogram46Dit = struct {
                 // Model output is `-tokens_to_img(out_tokens)`; Euler update: x += v * dt.
                 if (opts.observer) |obs| {
                     applyNegTokensEulerWithVel(out_tokens, h_lat, w_lat, dt, x, v_obs);
+                    if (opts.region) |lbox| {
+                        if (base_latent) |bl| {
+                            region_mod.blendOutsideRegion(x, bl, noise_nchw, sigma_next, h_lat, w_lat, in_channels, .nchw, lbox);
+                        }
+                    }
                     obs.emitStep(.{
                         .image = @intCast(seed_idx),
                         .images = @intCast(init_noises.len),
@@ -507,6 +517,11 @@ pub const Ideogram46Dit = struct {
                     });
                 } else {
                     applyNegTokensEuler(out_tokens, h_lat, w_lat, dt, x);
+                    if (opts.region) |lbox| {
+                        if (base_latent) |bl| {
+                            region_mod.blendOutsideRegion(x, bl, noise_nchw, sigma_next, h_lat, w_lat, in_channels, .nchw, lbox);
+                        }
+                    }
                 }
                 try events.checkCancel(opts.cancel_flag);
             }

@@ -159,4 +159,67 @@ test "Lot 2: Qwen-Image-2.1 RGBA VAE decode and encode match ComfyUI and stay ep
         );
         try testing.expect(vram_end - vram_base < 4.0);
     }
+
+    // -------------------------------------------------------------------------
+    // 4. Optional offline linear-preview calibration dump (`tools/fit_preview_linear.py`, `#171`).
+    // Runs only when `zig-out/preview_cal/run_dump.flag` exists.
+    // -------------------------------------------------------------------------
+    if (std.Io.Dir.cwd().access(io, "zig-out/preview_cal/run_dump.flag", .{})) |_| {
+        const flux2_path = "/home/vsidot/probe/ComfyUI/models/vae/flux2-vae.safetensors";
+        var flux2 = try image_gen.Flux2Vae.open(gpa, io, flux2_path);
+        defer flux2.deinit();
+
+        const manifest = try readFileAll(gpa, io, "zig-out/preview_cal/inputs/manifest.txt");
+        defer gpa.free(manifest);
+        var it = std.mem.splitScalar(u8, manifest, '\n');
+        var dumped: usize = 0;
+        while (it.next()) |raw_name| {
+            const name = std.mem.trim(u8, raw_name, " \r\t");
+            if (name.len == 0) continue;
+            var path_buf: [256]u8 = undefined;
+            const in_path = try std.mem.print(&path_buf, "zig-out/preview_cal/inputs/{s}.rgb", .{name});
+            const rgb_bin = try readFileAll(gpa, io, in_path);
+            defer gpa.free(rgb_bin);
+            const w = std.mem.readInt(u32, rgb_bin[0..4], .little);
+            const h = std.mem.readInt(u32, rgb_bin[4..8], .little);
+            const pix = rgb_bin[8..];
+            const n_pix: usize = @as(usize, w) * h;
+
+            const rgba_m1 = try gpa.alloc(f32, n_pix * 4);
+            defer gpa.free(rgba_m1);
+            const rgb_01 = try gpa.alloc(f32, n_pix * 3);
+            defer gpa.free(rgb_01);
+            for (0..n_pix) |p| {
+                const r01 = @as(f32, @floatFromInt(pix[p * 3 + 0])) / 255.0;
+                const g01 = @as(f32, @floatFromInt(pix[p * 3 + 1])) / 255.0;
+                const b01 = @as(f32, @floatFromInt(pix[p * 3 + 2])) / 255.0;
+                rgb_01[p * 3 + 0] = r01;
+                rgb_01[p * 3 + 1] = g01;
+                rgb_01[p * 3 + 2] = b01;
+                rgba_m1[p * 4 + 0] = r01 * 2.0 - 1.0;
+                rgba_m1[p * 4 + 1] = g01 * 2.0 - 1.0;
+                rgba_m1[p * 4 + 2] = b01 * 2.0 - 1.0;
+                rgba_m1[p * 4 + 3] = 1.0;
+            }
+
+            const zq = try vae.encode(gpa, io, &fns, rgba_m1, h, w, null);
+            defer gpa.free(zq);
+            const zf = try flux2.encode(gpa, io, &fns, rgb_01, h, w, null);
+            defer gpa.free(zf);
+
+            const q_out = try std.mem.print(&path_buf, "zig-out/preview_cal/pairs/{s}_qwen.f32", .{name});
+            const qf = try std.Io.Dir.cwd().createFile(io, q_out, .{});
+            defer qf.close(io);
+            try qf.writePositionalAll(io, std.mem.sliceAsBytes(zq), 0);
+
+            const f_out = try std.mem.print(&path_buf, "zig-out/preview_cal/pairs/{s}_flux2.f32", .{name});
+            const ff = try std.Io.Dir.cwd().createFile(io, f_out, .{});
+            defer ff.close(io);
+            try ff.writePositionalAll(io, std.mem.sliceAsBytes(zf), 0);
+            dumped += 1;
+        }
+        std.debug.print("[image_gen] #171 preview calibration dumped {d} Qwen2.1 + Flux2 latent pairs\n", .{dumped});
+    } else |_| {
+        // Calibration flag absent during normal VAE test runs.
+    }
 }

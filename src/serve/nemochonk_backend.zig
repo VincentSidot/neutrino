@@ -269,7 +269,13 @@ pub const NemoChonkBackend = struct {
 
     fn attachArbiterHooks(self: *NemoChonkBackend) void {
         self.base.attachMemInfoHook();
-        self.activeArbiter().setElasticHook(.{
+        const arb = self.activeArbiter();
+        arb.setModelState(self.base.model_name, null);
+        arb.setLlmFootprintHook(.{
+            .ctx = self,
+            .queryFn = llmFootprintHook,
+        });
+        arb.setElasticHook(.{
             .ctx = self,
             .currentMoeMib = currentMoeMibHook,
             .setMoeMib = setMoeMibHook,
@@ -279,6 +285,17 @@ pub const NemoChonkBackend = struct {
             .max_moe_mib = self.adapter.maxHotSlabsMib(),
             .hitRateFn = hitRateHook,
         });
+    }
+
+    fn llmFootprintHook(ctx: *anyopaque) vram_arbiter.LlmFootprint {
+        const self = cast(ctx);
+        self.base.stats_mu.lockUncancelable(self.base.io);
+        defer self.base.stats_mu.unlock(self.base.io);
+        return .{
+            .dense_vram_mib = self.cached_breakdown.dense_mib,
+            .moe_host_mib = self.cached_breakdown.cold_mmap_mib,
+            .kv_vram_mib = self.cached_breakdown.kv_dsa_mib,
+        };
     }
 
     fn currentMoeMibHook(ctx: *anyopaque) u64 {

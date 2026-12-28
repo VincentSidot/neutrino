@@ -163,7 +163,11 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
 5. **Neutrino Unified AI Daemon (`--daemon <daemon.zon>`, `src/serve/{daemon_config,model_manager}.zig`, `configs/systemd/neutrino.service`, `#147`–`#149`)**:
    native split `daemon.zon` + `models.d/*.zon` per-architecture catalog (`--list-models`,
    default port `13703`) backed by `ModelManagerBackend` with a single shared
-   `VramArbiter` + daemon `cuda.Context`, 3-level per-request sampling resolution
+   `VramArbiter` + daemon `cuda.Context`, complete live VRAM/RAM accounting &
+   zero-alloc transition ring + SSE stream (`GET /v1/vram/status`, `GET /v1/vram/events?after=<seq>`,
+   `llm.dense` + LLM host copies, `ram_used_mib`/`other_vram_mib`/`active_model`/`loading_model`,
+   `last_used_ms_ago`/`expires_in_ms`, and stale elastic slot cleanup on unload in
+   `src/serve/{vram_arbiter,vram_events}.zig`, `#174`), 3-level per-request sampling resolution
    (`HTTP request > preset .zon .sampling/.sampling_thinking/.sampling_non_thinking > model-family × reasoning_effort`
    in `src/serve/sampling_presets.zig`, `#169`, preserving explicit `temperature: 0` greedy fast path),
    strict unload-before-load hot swapping

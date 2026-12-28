@@ -285,11 +285,15 @@ pub const SingleSlotBase = struct {
         });
     }
 
-    /// Restores generic `VramArbiter` hooks before freeing the owning backend.
+    /// Restores generic `VramArbiter` hooks before freeing the owning backend (`#174`).
     pub fn detachArbiterHooks(self: *SingleSlotBase, clear_elastic: bool) void {
-        if (clear_elastic) self.activeArbiter().setElasticHook(null);
+        const arb = self.activeArbiter();
+        if (clear_elastic) arb.setElasticHook(null);
+        arb.setKvElasticHook(null);
+        arb.setLlmFootprintHook(null);
+        arb.setModelState(null, null);
         if (self.ext_arbiter != null) {
-            self.activeArbiter().setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
+            arb.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
         }
     }
 

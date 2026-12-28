@@ -275,3 +275,181 @@ test "VramArbiter v2 sovereign tickAutoVram shrinks on spike and regrows after c
     try std.testing.expect(t3.new_moe_mib > t1.new_moe_mib);
     try std.testing.expect(card.usedMib() <= 22_000);
 }
+
+test "VramArbiter #174: detach clears stale elastic/dense slots and accounts for card_used_mib across 3 states" {
+    const MockEnv = struct {
+        card: MockCard = .{ .external_mib = 1_667, .moe_mib = 0, .kv_mib = 0 },
+        dense_vram_mib: u64 = 0,
+        dense_host_mib: u64 = 0,
+        moe_host_mib: u64 = 0,
+        kv_vram_mib: u64 = 0,
+        kv_host_mib: u64 = 0,
+        ram_used_mib: u64 = 18_400,
+        ram_total_mib: u64 = 65_536,
+
+        fn queryMem(raw: *anyopaque) ?CardMemSample {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const sum = self.card.usedMib() + self.dense_vram_mib + self.kv_vram_mib;
+            return .{ .used_mib = sum, .total_mib = self.card.total_mib };
+        }
+        fn queryRam(raw: *anyopaque) vram_arbiter.RamInfoSample {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .used_mib = self.ram_used_mib, .total_mib = self.ram_total_mib };
+        }
+        fn queryFootprint(raw: *anyopaque) vram_arbiter.LlmFootprint {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{
+                .dense_vram_mib = self.dense_vram_mib,
+                .dense_host_mib = self.dense_host_mib,
+                .moe_host_mib = self.moe_host_mib,
+                .kv_vram_mib = self.kv_vram_mib,
+                .kv_host_mib = self.kv_host_mib,
+            };
+        }
+        fn sumAccounted(st: vram_arbiter.StatusSnapshot) u64 {
+            var s: u64 = 0;
+            for (st.resources) |r| s += r.vram_bytes >> 20;
+            return s;
+        }
+    };
+
+    var env: MockEnv = .{};
+    var arb = VramArbiter.init(std.testing.io, 22_000);
+    arb.setMemInfoHook(.{ .ctx = &env, .queryFn = MockEnv.queryMem });
+    arb.setRamInfoHook(.{ .ctx = &env, .queryFn = MockEnv.queryRam });
+
+    // State 1: Empty (no model loaded).
+    const st_empty = arb.statusSnapshotAt(1_000);
+    try std.testing.expectEqual(@as(u64, 1_667), st_empty.card_used_mib);
+    try std.testing.expectEqual(@as(u64, 1_667), st_empty.other_vram_mib);
+    try std.testing.expectEqual(@as(u64, 18_400), st_empty.ram_used_mib);
+    try std.testing.expectEqual(@as(u64, 65_536), st_empty.ram_total_mib);
+    try std.testing.expect(st_empty.activeModel() == null);
+    try std.testing.expect(st_empty.loadingModel() == null);
+    try std.testing.expectEqual(st_empty.card_used_mib, MockEnv.sumAccounted(st_empty) + st_empty.other_vram_mib);
+
+    // State 2: Chat MoE + dense + host copies loaded.
+    env.card.moe_mib = 12_000;
+    env.dense_vram_mib = 3_200;
+    env.kv_vram_mib = 1_100;
+    env.moe_host_mib = 16_640;
+    env.kv_host_mib = 4_096;
+    arb.setModelState("qwen4-35b-a3b", null);
+    arb.setElasticHook(.{
+        .ctx = &env.card,
+        .currentMoeMib = MockCard.currentMoe,
+        .setMoeMib = MockCard.setMoe,
+        .slab_bytes = 104 << 20,
+        .max_moe_mib = 16_640,
+    });
+    arb.setLlmFootprintHook(.{ .ctx = &env, .queryFn = MockEnv.queryFootprint });
+
+    const st_chat = arb.statusSnapshotAt(2_000);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", st_chat.activeModel().?);
+    try std.testing.expectEqual(@as(u64, 12_000 << 20), st_chat.resources[@backingInt(ResourceId.llm_moe)].vram_bytes);
+    try std.testing.expectEqual(@as(u64, 16_640 << 20), st_chat.resources[@backingInt(ResourceId.llm_moe)].pinned_bytes);
+    try std.testing.expectEqual(@as(u64, 3_200 << 20), st_chat.resources[@backingInt(ResourceId.llm_dense)].vram_bytes);
+    try std.testing.expectEqual(@as(u64, 1_100 << 20), st_chat.resources[@backingInt(ResourceId.llm_kv_hot)].vram_bytes);
+    try std.testing.expectEqual(@as(u64, 4_096 << 20), st_chat.resources[@backingInt(ResourceId.llm_kv_hot)].pinned_bytes);
+    try std.testing.expectEqual(@as(u64, 1_667), st_chat.other_vram_mib);
+    try std.testing.expectEqual(st_chat.card_used_mib, MockEnv.sumAccounted(st_chat) + st_chat.other_vram_mib);
+
+    // State 3: Image DiT active during chat.
+    arb.registerResource(.image_dit, .{ .initial_state = .cold, .idle_ttl_ms = 0 });
+    const l_img = arb.acquireResource(.image_dit, 4_000 << 20, 3_000);
+    try std.testing.expect(l_img.granted);
+    env.card.aux_vram_mib[@backingInt(ResourceId.image_dit)] = 4_000;
+    const st_img = arb.statusSnapshotAt(3_100);
+    try std.testing.expectEqual(st_img.card_used_mib, MockEnv.sumAccounted(st_img) + st_img.other_vram_mib);
+    try std.testing.expectEqual(@as(u64, 1_667), st_img.other_vram_mib);
+    env.card.aux_vram_mib[@backingInt(ResourceId.image_dit)] = 0;
+    arb.release(l_img, false, 3_500);
+
+    // Detach / unload: NO stale llm.moe, llm.kv_hot, or llm.dense VRAM remains!
+    env.card.moe_mib = 0;
+    env.dense_vram_mib = 0;
+    env.kv_vram_mib = 0;
+    arb.setElasticHook(null);
+    arb.setKvElasticHook(null);
+    arb.setLlmFootprintHook(null);
+    arb.setModelState(null, null);
+
+    const st_unloaded = arb.statusSnapshotAt(4_000);
+    for ([_]ResourceId{ .llm_moe, .llm_kv_hot, .llm_dense }) |rid| {
+        const slot = st_unloaded.resources[@backingInt(rid)];
+        try std.testing.expect(!slot.registered);
+        try std.testing.expectEqual(Residency.cold, slot.state);
+        try std.testing.expectEqual(@as(u64, 0), slot.vram_bytes);
+        try std.testing.expectEqual(@as(u64, 0), slot.pinned_bytes);
+    }
+    try std.testing.expectEqual(@as(u64, 1_667), st_unloaded.other_vram_mib);
+    try std.testing.expectEqual(st_unloaded.card_used_mib, MockEnv.sumAccounted(st_unloaded) + st_unloaded.other_vram_mib);
+}
+
+test "VramArbiter #174: transition event causes, TTL countdown, and ring overflow" {
+    const preload_mock = struct {
+        fn onPreload(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    var arb = VramArbiter.init(std.testing.io, 22_000);
+
+    arb.registerResource(.audio_tts, .{
+        .initial_state = .pinned_host,
+        .pinned_bytes = 500 << 20,
+        .typical_vram_bytes = 500 << 20,
+        .idle_ttl_ms = 60_000,
+        .evict_ctx = &dummy_ctx,
+        .preloadFn = preload_mock.onPreload,
+    });
+
+    // 1. Preload -> cause = .preload
+    try std.testing.expect(arb.preloadResource(.audio_tts, 1_000));
+    // 2. Acquire -> cause = .request
+    const l = arb.acquireResource(.audio_tts, 500 << 20, 2_000);
+    try std.testing.expect(l.granted);
+    // While active lease is held, expires_in_ms must be null.
+    const st_active = arb.statusSnapshotAt(5_000);
+    try std.testing.expectEqual(@as(?u64, 3_000), st_active.resources[@backingInt(ResourceId.audio_tts)].last_used_ms_ago);
+    try std.testing.expect(st_active.resources[@backingInt(ResourceId.audio_tts)].expires_in_ms == null);
+
+    // 3. Release with stay_resident=true -> TTL countdown starts (60_000 ms from t=10_000).
+    arb.release(l, true, 10_000);
+    const st_ttl = arb.statusSnapshotAt(30_000);
+    try std.testing.expectEqual(@as(?u64, 20_000), st_ttl.resources[@backingInt(ResourceId.audio_tts)].last_used_ms_ago);
+    try std.testing.expectEqual(@as(?u64, 40_000), st_ttl.resources[@backingInt(ResourceId.audio_tts)].expires_in_ms);
+
+    // 4. Expire TTL -> cause = .idle_ttl
+    try std.testing.expectEqual(@as(u32, 1), arb.tickEvictions(75_000));
+
+    // 5. Swap detach -> cause = .swap; normal unload -> cause = .unload
+    var card: MockCard = .{ .moe_mib = 8_000 };
+    arb.setSwapInProgress(true);
+    arb.setElasticHook(.{
+        .ctx = &card,
+        .currentMoeMib = MockCard.currentMoe,
+        .setMoeMib = MockCard.setMoe,
+        .slab_bytes = 104 << 20,
+    });
+    arb.setElasticHook(null);
+    arb.setSwapInProgress(false);
+    arb.setElasticHook(.{
+        .ctx = &card,
+        .currentMoeMib = MockCard.currentMoe,
+        .setMoeMib = MockCard.setMoe,
+        .slab_bytes = 104 << 20,
+    });
+    arb.setElasticHook(null);
+
+    var evs: [64]vram_arbiter.VramEvent = undefined;
+    const r = arb.readEventsAfter(0, &evs);
+    try std.testing.expectEqual(@as(usize, 7), r.count);
+    try std.testing.expectEqual(vram_arbiter.EventCause.preload, evs[0].cause);
+    try std.testing.expectEqual(vram_arbiter.EventCause.request, evs[1].cause);
+    try std.testing.expectEqual(vram_arbiter.EventCause.idle_ttl, evs[2].cause);
+    try std.testing.expectEqual(vram_arbiter.EventCause.swap, evs[3].cause);
+    try std.testing.expectEqual(vram_arbiter.EventCause.swap, evs[4].cause);
+    try std.testing.expectEqual(vram_arbiter.EventCause.request, evs[5].cause);
+    try std.testing.expectEqual(vram_arbiter.EventCause.unload, evs[6].cause);
+}

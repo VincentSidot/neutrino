@@ -165,6 +165,12 @@ pub const GlimmerBackend = struct {
         if (mmproj_owned != null) self.base.registerEphemeralVision(256 << 20);
         self.refreshCachedStatsLocked();
         self.base.attachMemInfoHook();
+        const arb = self.activeArbiter();
+        arb.setModelState(self.base.model_name, null);
+        arb.setLlmFootprintHook(.{
+            .ctx = self,
+            .queryFn = llmFootprintHook,
+        });
 
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         log.info("Muse-Glimmer ready in {d:.2}s | model={s} ctx={d} dflash_w={d} vision={} | VRAM={d}/{d} MiB", .{
@@ -205,6 +211,19 @@ pub const GlimmerBackend = struct {
 
     fn cast(ptr: *anyopaque) *GlimmerBackend {
         return @ptrCast(@alignCast(ptr));
+    }
+
+    fn llmFootprintHook(ctx: *anyopaque) vram_arbiter.LlmFootprint {
+        const self = cast(ctx);
+        self.base.stats_mu.lockUncancelable(self.base.io);
+        const vb = self.cached_breakdown;
+        self.base.stats_mu.unlock(self.base.io);
+        const kv_bytes = vb.engine.swa_kv_bytes + vb.engine.full_kv_bytes + vb.engine.full_sink_bytes;
+        const dense_bytes = vb.engine.weights_bytes + vb.engine.scratch_bytes + vb.dflash_bytes;
+        return .{
+            .dense_vram_mib = dense_bytes >> 20,
+            .kv_vram_mib = kv_bytes >> 20,
+        };
     }
 
     fn refreshCachedStatsLocked(self: *GlimmerBackend) void {

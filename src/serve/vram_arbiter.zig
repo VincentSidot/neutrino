@@ -8,10 +8,13 @@
 
 const std = @import("std");
 const cuda = @import("cuda");
+const weights = @import("weights");
 const predictor_mod = @import("vram_predictor.zig");
 const dma_worker_mod = @import("vram_dma_worker.zig");
+const types = @import("vram_types.zig");
+const events_mod = @import("vram_events.zig");
 
-/// Atomic GPU/Pinned-RAM resource identifier (`llm.moe`, `audio.tts`, `image.dit`, ...).
+/// Atomic GPU/Pinned-RAM resource identifier (`llm.moe`, `llm.dense`, `audio.tts`, `image.dit`, ...).
 pub const ResourceId = predictor_mod.ResourceId;
 /// Stage lifecycle phase (`start`, `progress`, `done`).
 pub const StageEvent = predictor_mod.StageEvent;
@@ -19,234 +22,57 @@ pub const StageEvent = predictor_mod.StageEvent;
 pub const WorkflowRule = predictor_mod.WorkflowRule;
 /// Predictive action kind (`preload`, `offload`, `regrow_moe`).
 pub const ActionKind = predictor_mod.ActionKind;
+/// Transition cause recorded in the VRAM event ring (`#174`).
+pub const EventCause = events_mod.EventCause;
+/// Single resource residency transition event (`#174`).
+pub const VramEvent = events_mod.VramEvent;
+/// Fixed-size zero-alloc circular buffer of `VramEvent` (`#174`).
+pub const EventRing = events_mod.EventRing;
+/// Result returned by `readEventsAfter` (`#174`).
+pub const EventReadResult = events_mod.EventReadResult;
 
-/// Legacy v1 auxiliary engine category (mapped 1:1 onto `ResourceId`).
-pub const AuxKind = enum(u8) {
-    vision = 0,
-    stt = 1,
-    tts = 2,
-    image_gen = 3,
-    audio_decide = 4,
-
-    /// Number of legacy auxiliary slots.
-    pub const count: usize = 5;
-
-    /// Stable lowercase JSON/telemetry name.
-    pub fn asStr(self: AuxKind) []const u8 {
-        return switch (self) {
-            .vision => "vision",
-            .stt => "stt",
-            .tts => "tts",
-            .image_gen => "image_gen",
-            .audio_decide => "audio_decide",
-        };
-    }
-
-    /// Maps a legacy `AuxKind` onto its canonical atomic `ResourceId`.
-    pub fn toResourceId(self: AuxKind) ResourceId {
-        return switch (self) {
-            .vision => .vision_vit,
-            .stt => .audio_stt,
-            .tts => .audio_tts,
-            .image_gen => .image_dit,
-            .audio_decide => .audio_jev,
-        };
-    }
-};
-
-/// Residency tier of a resource managed by `VramArbiter v2`.
-pub const Residency = enum(u8) {
-    /// On disk only (`0 MiB` pinned RAM, `0 MiB` VRAM).
-    cold,
-    /// Staged in page-locked host RAM (`0 MiB` VRAM).
-    pinned_host,
-    /// Soft-evicted in VRAM: zero DMA cost to reuse if uncontested, immediately
-    /// evicted on GDSF priority when another resource or `llm.moe` needs space.
-    reclaimable,
-    /// Active or within warm TTL in GPU VRAM.
-    gpu_resident,
-
-    /// Stable lowercase JSON/telemetry name.
-    pub fn asStr(self: Residency) []const u8 {
-        return switch (self) {
-            .cold => "cold",
-            .pinned_host => "pinned_host",
-            .reclaimable => "reclaimable",
-            .gpu_resident => "gpu_resident",
-        };
-    }
-};
-
-/// Explicit per-resource residency policy (`POST /v1/vram/policy`).
-pub const ResourceMode = enum(u8) {
-    /// Managed automatically by GDSF eviction, TTL, and Markov/workflow prefetch.
-    auto,
-    /// Strictly protected from automatic eviction (counts against ceiling).
-    pinned,
-    /// Immediately freed on lease release (`0 MiB` at rest).
-    ephemeral,
-    /// Disabled: `acquire` returns `granted = false` and existing residency is evicted.
-    off,
-
-    /// Parses `"auto"`, `"pinned"`, `"ephemeral"`, or `"off"`.
-    pub fn parse(raw: []const u8) ?ResourceMode {
-        if (std.mem.eql(u8, raw, "auto")) return .auto;
-        if (std.mem.eql(u8, raw, "pinned")) return .pinned;
-        if (std.mem.eql(u8, raw, "ephemeral")) return .ephemeral;
-        if (std.mem.eql(u8, raw, "off")) return .off;
-        return null;
-    }
-
-    /// Canonical lowercase JSON string.
-    pub fn asStr(self: ResourceMode) []const u8 {
-        return @tagName(self);
-    }
-};
-
-/// Callback invoked when `VramArbiter` evicts a `.gpu_resident` / `.reclaimable`
-/// resource's GPU buffers back to `.pinned_host` / `.cold`.
-pub const EvictFn = *const fn (ctx: *anyopaque) void;
-
-/// Optional callback invoked when `VramArbiter` drops pinned host RAM (`max_pinned_mib`).
-pub const EvictPinnedFn = *const fn (ctx: *anyopaque) void;
-
-/// Optional callback invoked to preload a resource onto GPU synchronously.
-pub const PreloadFn = *const fn (ctx: *anyopaque) bool;
-
-/// Optional non-reentrant callback invoked on `DmaWorker`'s `copy_stream` (`#88` Lot 3.4).
-pub const PreloadAsyncFn = *const fn (ctx: *anyopaque, stream: ?cuda.Stream) bool;
-
-/// Card-wide VRAM sample returned by `MemInfoHook`.
-pub const CardMemSample = struct {
-    used_mib: u64,
-    total_mib: u64,
-};
-
-/// Injectable card VRAM probe (`cuda.memInfo()` in production, deterministic mock in tests).
-pub const MemInfoHook = struct {
-    ctx: *anyopaque,
-    queryFn: *const fn (ctx: *anyopaque) ?CardMemSample,
-};
-
-/// Bridge to `ElasticExpertPool` (`llm.moe`) for sovereign shrink/grow control.
-pub const ElasticHook = struct {
-    ctx: *anyopaque,
-    /// Returns current resident MoE VRAM budget in MiB.
-    currentMoeMib: *const fn (ctx: *anyopaque) u64,
-    /// Adjusts resident MoE VRAM budget to `target_mib`.
-    setMoeMib: *const fn (ctx: *anyopaque, target_mib: u64, sync: bool) void,
-    /// Single elastic slab granularity in bytes.
-    slab_bytes: u64,
-    /// Maximum possible resident MoE VRAM in MiB (`0` = unknown / do not auto-grow past current).
-    max_moe_mib: u64 = 16_640,
-    /// Optional live cache hit-rate probe (`[0.0, 1.0]`) for cheap-knee & PCIe congestion checks.
-    hitRateFn: ?*const fn (ctx: *anyopaque) f64 = null,
-};
-
-/// Optional bridge to elastic `llm.kv_hot` VRAM hot-pool sizing.
-pub const KvElasticHook = struct {
-    ctx: *anyopaque,
-    currentKvMib: *const fn (ctx: *anyopaque) u64,
-    setKvMib: *const fn (ctx: *anyopaque, target_mib: u64) void,
-};
-
+/// Legacy v1 auxiliary engine category.
+pub const AuxKind = types.AuxKind;
+/// Residency tier of a managed resource (`cold`, `pinned_host`, `reclaimable`, `gpu_resident`).
+pub const Residency = types.Residency;
+/// Explicit per-resource residency policy (`auto`, `pinned`, `ephemeral`, `off`).
+pub const ResourceMode = types.ResourceMode;
+/// GPU eviction callback signature.
+pub const EvictFn = types.EvictFn;
+/// Pinned host-RAM eviction callback signature.
+pub const EvictPinnedFn = types.EvictPinnedFn;
+/// Synchronous GPU preload callback signature.
+pub const PreloadFn = types.PreloadFn;
+/// Asynchronous `DmaWorker` GPU preload callback signature.
+pub const PreloadAsyncFn = types.PreloadAsyncFn;
+/// Card-wide VRAM sample (`used_mib`, `total_mib`).
+pub const CardMemSample = types.CardMemSample;
+/// Injectable card VRAM probe hook.
+pub const MemInfoHook = types.MemInfoHook;
+/// System host RAM sample (`used_mib`, `total_mib`).
+pub const RamInfoSample = types.RamInfoSample;
+/// Injectable host RAM probe hook.
+pub const RamInfoHook = types.RamInfoHook;
+/// Live GPU + host-RAM footprint of the active LLM.
+pub const LlmFootprint = types.LlmFootprint;
+/// Live probe reporting dense + host-RAM copies of the active LLM.
+pub const LlmFootprintHook = types.LlmFootprintHook;
+/// Bridge to `ElasticExpertPool` (`llm.moe`).
+pub const ElasticHook = types.ElasticHook;
+/// Bridge to elastic `llm.kv_hot` VRAM pool sizing.
+pub const KvElasticHook = types.KvElasticHook;
 /// Registration parameters for a managed resource slot.
-pub const RegisterConfig = struct {
-    /// Initial residency tier.
-    initial_state: Residency = .pinned_host,
-    /// Policy mode (`auto`, `pinned`, `ephemeral`, `off`).
-    mode: ResourceMode = .auto,
-    /// Bytes held in page-locked host RAM (`0` if `.cold`).
-    pinned_bytes: u64 = 0,
-    /// Expected GPU VRAM footprint when resident (used for preload headroom planning).
-    typical_vram_bytes: u64 = 0,
-    /// Idle timeout in ms before transitioning `.gpu_resident -> .reclaimable` (`0` = ephemeral).
-    idle_ttl_ms: u64 = 0,
-    /// Estimated PCIe/NVMe reload cost in ms (drives GDSF eviction priority and prefetch lead window).
-    reload_cost_ms: f32 = 40.0,
-    /// Optional layer-streaming fallback VRAM footprint in bytes (e.g. `120 MiB` for `audio.jev`).
-    streaming_fallback_bytes: u64 = 0,
-    /// Callback releasing GPU VRAM buffers.
-    evict_ctx: ?*anyopaque = null,
-    evictFn: ?EvictFn = null,
-    /// Optional callback releasing pinned host RAM buffers.
-    evictPinnedFn: ?EvictPinnedFn = null,
-    /// Optional callback preloading GPU VRAM buffers ahead of use.
-    preloadFn: ?PreloadFn = null,
-    /// Optional non-reentrant async preload hook executed on `DmaWorker.copy_stream`.
-    preloadAsyncFn: ?PreloadAsyncFn = null,
-};
-
+pub const RegisterConfig = types.RegisterConfig;
 /// Active VRAM lease token returned by `acquire` / `acquireResource`.
-pub const Lease = struct {
-    res: ResourceId = .vision_vit,
-    kind: AuxKind = .vision,
-    requested_bytes: u64 = 0,
-    granted: bool = true,
-    /// True when the full footprint could not fit and the caller should run in
-    /// low-VRAM layer-streaming fallback mode (e.g. `audio.jev` `< 120 MiB`).
-    streaming_fallback: bool = false,
-};
-
+pub const Lease = types.Lease;
 /// Read-only telemetry for one resource slot.
-pub const SlotTelemetry = struct {
-    id: ResourceId = .vision_vit,
-    registered: bool = false,
-    state: Residency = .cold,
-    mode: ResourceMode = .auto,
-    pinned_bytes: u64 = 0,
-    vram_bytes: u64 = 0,
-    idle_ttl_ms: u64 = 0,
-    active_leases: u32 = 0,
-    total_reloads: u64 = 0,
-    total_evictions: u64 = 0,
-    gdsf_score: f32 = 0.0,
-};
-
-/// Legacy 5-slot telemetry snapshot for `/health` & `/v1/metrics` backward compatibility.
-pub const Snapshot = struct {
-    vision: SlotTelemetry = .{},
-    stt: SlotTelemetry = .{},
-    tts: SlotTelemetry = .{},
-    image_gen: SlotTelemetry = .{},
-    audio_decide: SlotTelemetry = .{},
-    total_aux_vram_mib: u64 = 0,
-    total_aux_pinned_mib: u64 = 0,
-    prefetch_hits: u64 = 0,
-    prefetch_wasted: u64 = 0,
-};
-
-/// Full `GET /v1/vram/status` telemetry snapshot covering all 9 atomic resources.
-pub const StatusSnapshot = struct {
-    card_used_mib: u64 = 0,
-    card_total_mib: u64 = 0,
-    vram_ceiling_mib: u64 = 22_000,
-    hard_ceiling_mib: u64 = 22 * 1024,
-    auto_vram_enabled: bool = false,
-    moe_vram_mib: u64 = 0,
-    moe_max_mib: u64 = 0,
-    moe_min_mib: u64 = 0,
-    moe_hit_rate: f64 = 1.0,
-    kv_hot_mib: u64 = 0,
-    kv_hot_min_mib: u64 = 0,
-    total_aux_vram_mib: u64 = 0,
-    total_pinned_mib: u64 = 0,
-    max_pinned_mib: u64 = 0,
-    prefetch_hits: u64 = 0,
-    prefetch_wasted: u64 = 0,
-    workflow_rules: usize = 0,
-    resources: [ResourceId.count]SlotTelemetry = undefined,
-};
-
+pub const SlotTelemetry = types.SlotTelemetry;
+/// Legacy 5-slot telemetry snapshot for `/health`.
+pub const Snapshot = types.Snapshot;
+/// Full `GET /v1/vram/status` telemetry snapshot covering all atomic resources.
+pub const StatusSnapshot = types.StatusSnapshot;
 /// Result of one `tickAutoVram` periodic governance cycle.
-pub const AutoVramTickResult = struct {
-    card_used_mib: u64 = 0,
-    card_total_mib: u64 = 0,
-    evicted_aux: u32 = 0,
-    shrunk_moe: bool = false,
-    grew_moe: bool = false,
-    new_moe_mib: u64 = 0,
-};
+pub const AutoVramTickResult = types.AutoVramTickResult;
 
 const ResourceSlot = struct {
     registered: bool = false,
@@ -315,9 +141,17 @@ pub const VramArbiter = struct {
     elastic: ?ElasticHook = null,
     kv_elastic: ?KvElasticHook = null,
     mem_info: ?MemInfoHook = null,
+    ram_info: ?RamInfoHook = null,
+    llm_footprint: ?LlmFootprintHook = null,
 
     slots: [ResourceId.count]ResourceSlot = @splat(.{}),
     predictor: predictor_mod.Predictor = predictor_mod.Predictor.init(),
+    event_ring: EventRing = .{},
+    swap_in_progress: bool = false,
+    active_model_buf: [128]u8 = @splat(0),
+    active_model_len: u8 = 0,
+    loading_model_buf: [128]u8 = @splat(0),
+    loading_model_len: u8 = 0,
 
     /// Last observed card VRAM sample (cached for `/v1/vram/status`).
     last_card_used_mib: u64 = 0,
@@ -375,6 +209,56 @@ pub const VramArbiter = struct {
         self.mem_info = hook;
     }
 
+    /// Attaches or clears a custom host RAM probe (defaults to `/proc/meminfo` when `null`, `#174`).
+    pub fn setRamInfoHook(self: *VramArbiter, hook: ?RamInfoHook) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.ram_info = hook;
+    }
+
+    /// Marks whether an active model hot-swap is in progress so detach/attach events emit `cause="swap"` (`#174`).
+    pub fn setSwapInProgress(self: *VramArbiter, active: bool) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.swap_in_progress = active;
+    }
+
+    /// Records the currently loaded and/or loading LLM model IDs for `/v1/vram/status` (`#174`).
+    pub fn setModelState(self: *VramArbiter, active_model: ?[]const u8, loading_model: ?[]const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        copyFixedLabel(&self.active_model_buf, &self.active_model_len, active_model);
+        copyFixedLabel(&self.loading_model_buf, &self.loading_model_len, loading_model);
+    }
+
+    /// Reads buffered transition events with `seq > after_seq` (non-blocking, `#174`).
+    pub fn readEventsAfter(self: *VramArbiter, after_seq: u64, out: []VramEvent) EventReadResult {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.event_ring.readAfter(after_seq, out);
+    }
+
+    /// Attaches or clears the live LLM dense + host-copy footprint probe (`#174`).
+    pub fn setLlmFootprintHook(self: *VramArbiter, hook: ?LlmFootprintHook) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const now_ms = monotonicMs(self.io);
+        const cause: EventCause = if (self.swap_in_progress) .swap else if (hook == null) .unload else .request;
+        self.llm_footprint = hook;
+        if (hook) |h| {
+            self.applyLlmFootprintLocked(h.queryFn(h.ctx), cause, now_ms);
+        } else {
+            // Clear dense slot and host-copy accounting on unload/detach.
+            self.clearLlmSlotLocked(.llm_dense, cause, now_ms);
+            self.slots[@backingInt(ResourceId.llm_moe)].pinned_bytes = 0;
+            if (self.kv_elastic == null) {
+                self.clearLlmSlotLocked(.llm_kv_hot, cause, now_ms);
+            } else {
+                self.slots[@backingInt(ResourceId.llm_kv_hot)].pinned_bytes = 0;
+            }
+        }
+    }
+
     /// Returns a production `MemInfoHook` backed by `cuda.memInfo()`.
     pub fn defaultCudaMemInfoHook() MemInfoHook {
         const adapter = struct {
@@ -392,28 +276,46 @@ pub const VramArbiter = struct {
     }
 
     /// Attaches or clears the `ElasticExpertPool` (`llm.moe`) slab handoff hook.
+    /// Detaching (`null`) clears stale VRAM/state so unloaded models never report resident VRAM (`#174`).
     pub fn setElasticHook(self: *VramArbiter, hook: ?ElasticHook) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        const now_ms = monotonicMs(self.io);
         self.elastic = hook;
         const s = &self.slots[@backingInt(ResourceId.llm_moe)];
-        s.registered = hook != null;
         if (hook) |h| {
+            const prev = s.state;
+            s.registered = true;
             s.state = .gpu_resident;
             s.vram_bytes = h.currentMoeMib(h.ctx) << 20;
+            s.last_used_ms = now_ms;
+            if (prev != .gpu_resident) {
+                self.pushEventLocked(.llm_moe, prev, .gpu_resident, s.vram_bytes, s.pinned_bytes, if (self.swap_in_progress) .swap else .request, now_ms);
+            }
+        } else {
+            self.clearLlmSlotLocked(.llm_moe, if (self.swap_in_progress) .swap else .unload, now_ms);
         }
     }
 
     /// Attaches or clears the optional elastic `llm.kv_hot` VRAM pool hook.
+    /// Detaching (`null`) clears stale VRAM/state so unloaded models never report resident VRAM (`#174`).
     pub fn setKvElasticHook(self: *VramArbiter, hook: ?KvElasticHook) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        const now_ms = monotonicMs(self.io);
         self.kv_elastic = hook;
         const s = &self.slots[@backingInt(ResourceId.llm_kv_hot)];
-        s.registered = hook != null;
         if (hook) |h| {
+            const prev = s.state;
+            s.registered = true;
             s.state = .gpu_resident;
             s.vram_bytes = h.currentKvMib(h.ctx) << 20;
+            s.last_used_ms = now_ms;
+            if (prev != .gpu_resident) {
+                self.pushEventLocked(.llm_kv_hot, prev, .gpu_resident, s.vram_bytes, s.pinned_bytes, if (self.swap_in_progress) .swap else .request, now_ms);
+            }
+        } else {
+            self.clearLlmSlotLocked(.llm_kv_hot, if (self.swap_in_progress) .swap else .unload, now_ms);
         }
     }
 
@@ -498,7 +400,8 @@ pub const VramArbiter = struct {
         const decay_f: f32 = @exp(-dt_s / 60.0);
         s.ewma_freq = s.ewma_freq * decay_f + 1.0;
 
-        const was_in_vram = (s.state == .gpu_resident or s.state == .reclaimable);
+        const prev_state = s.state;
+        const was_in_vram = (prev_state == .gpu_resident or prev_state == .reclaimable);
         const extra_bytes: u64 = if (need_bytes > s.vram_bytes) need_bytes - s.vram_bytes else 0;
         const extra_mib: u64 = (extra_bytes + (1 << 20) - 1) >> 20;
 
@@ -507,13 +410,13 @@ pub const VramArbiter = struct {
         _ = self.predictor.onStageEvent(res, .start, 0.0, now_ms, bus);
 
         if (extra_mib > 0) {
-            const ok = self.ensureVramRoomLocked(res, extra_mib);
+            const ok = self.ensureVramRoomLocked(res, extra_mib, now_ms);
             if (!ok) {
                 // Step 5: try layer-streaming fallback (e.g. audio.jev < 120 MiB) if configured.
                 if (s.streaming_fallback_bytes > 0 and s.streaming_fallback_bytes < need_bytes) {
                     const fb_extra: u64 = if (s.streaming_fallback_bytes > s.vram_bytes) s.streaming_fallback_bytes - s.vram_bytes else 0;
                     const fb_mib: u64 = (fb_extra + (1 << 20) - 1) >> 20;
-                    if (fb_mib == 0 or self.ensureVramRoomLocked(res, fb_mib)) {
+                    if (fb_mib == 0 or self.ensureVramRoomLocked(res, fb_mib, now_ms)) {
                         s.registered = true;
                         s.active_leases += 1;
                         if (res.isRealTimeAudio()) _ = self.audio_active.fetchAdd(1, .acq_rel);
@@ -524,6 +427,9 @@ pub const VramArbiter = struct {
                             s.total_reloads += 1;
                         } else {
                             s.state = .gpu_resident;
+                        }
+                        if (prev_state != .gpu_resident) {
+                            self.pushEventLocked(res, prev_state, .gpu_resident, s.vram_bytes, s.pinned_bytes, .request, now_ms);
                         }
                         self.mu.unlock(self.io);
                         return .{
@@ -548,6 +454,9 @@ pub const VramArbiter = struct {
             s.total_reloads += 1;
         }
         s.state = .gpu_resident;
+        if (prev_state != .gpu_resident) {
+            self.pushEventLocked(res, prev_state, .gpu_resident, s.vram_bytes, s.pinned_bytes, .request, now_ms);
+        }
         self.mu.unlock(self.io);
 
         return .{
@@ -574,9 +483,13 @@ pub const VramArbiter = struct {
 
         const force_ephemeral = (!stay_resident) or (s.mode == .ephemeral) or (s.mode == .off);
         if (force_ephemeral and s.active_leases == 0 and (s.state == .gpu_resident or s.state == .reclaimable)) {
+            const prev_state = s.state;
+            const next_state: Residency = if (s.pinned_bytes > 0) .pinned_host else .cold;
             s.vram_bytes = 0;
-            s.state = if (s.pinned_bytes > 0) .pinned_host else .cold;
+            s.state = next_state;
             s.total_evictions += 1;
+            const cause: EventCause = if (!stay_resident) .request else .policy;
+            self.pushEventLocked(res, prev_state, next_state, 0, s.pinned_bytes, cause, now_ms);
             self.regrowMoeToCeilingLocked(true);
         }
 
@@ -606,6 +519,10 @@ pub const VramArbiter = struct {
     /// `.pinned_host` (or `.cold`), invoking its `evictFn` and regrowing MoE up to
     /// the live card ceiling.
     pub fn evictResource(self: *VramArbiter, res: ResourceId) bool {
+        return self.evictResourceWithCause(res, .policy, monotonicMs(self.io));
+    }
+
+    fn evictResourceWithCause(self: *VramArbiter, res: ResourceId, cause: EventCause, now_ms: i64) bool {
         var evict_hook: struct { ctx: ?*anyopaque = null, cb: ?EvictFn = null } = .{};
 
         self.mu.lockUncancelable(self.io);
@@ -616,11 +533,14 @@ pub const VramArbiter = struct {
                 self.mu.unlock(self.io);
                 return false;
             }
+            const prev_state = s.state;
+            const next_state: Residency = if (s.pinned_bytes > 0) .pinned_host else .cold;
             evict_hook = .{ .ctx = s.evict_ctx, .cb = s.evictFn };
             s.vram_bytes = 0;
-            s.state = if (s.pinned_bytes > 0) .pinned_host else .cold;
+            s.state = next_state;
             s.total_evictions += 1;
             self.predictor.recordPrefetchWasted(res);
+            self.pushEventLocked(res, prev_state, next_state, 0, s.pinned_bytes, cause, now_ms);
         }
         self.mu.unlock(self.io);
 
@@ -648,7 +568,7 @@ pub const VramArbiter = struct {
         }
         need_bytes = if (s.typical_vram_bytes > 0) s.typical_vram_bytes else s.pinned_bytes;
         const need_mib = (need_bytes + (1 << 20) - 1) >> 20;
-        if (need_mib > 0 and !self.ensureVramRoomLocked(res, need_mib)) {
+        if (need_mib > 0 and !self.ensureVramRoomLocked(res, need_mib, now_ms)) {
             self.mu.unlock(self.io);
             return false;
         }
@@ -664,10 +584,14 @@ pub const VramArbiter = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const slot = &self.slots[@backingInt(res)];
+        const prev_state = slot.state;
         slot.state = .reclaimable;
         slot.vram_bytes = need_bytes;
         slot.last_used_ms = now_ms;
         slot.total_reloads += 1;
+        if (prev_state != .reclaimable) {
+            self.pushEventLocked(res, prev_state, .reclaimable, need_bytes, slot.pinned_bytes, .preload, now_ms);
+        }
         return true;
     }
 
@@ -792,7 +716,7 @@ pub const VramArbiter = struct {
         };
         for (&self.slots, 0..) |*s, idx| {
             const res: ResourceId = @fromBackingInt(@intCast(idx));
-            if (res.isElastic() or s.mode == .pinned) continue;
+            if (res.isLlm() or s.mode == .pinned) continue;
             if (s.state == .gpu_resident and s.active_leases == 0 and s.idle_ttl_ms > 0) {
                 const elapsed: i64 = now_ms - s.last_used_ms;
                 if (elapsed >= @as(i64, @intCast(s.idle_ttl_ms))) {
@@ -801,6 +725,7 @@ pub const VramArbiter = struct {
                     } else {
                         // Soft-evict: zero DMA wasted while card has spare headroom.
                         s.state = .reclaimable;
+                        self.pushEventLocked(res, .gpu_resident, .reclaimable, s.vram_bytes, s.pinned_bytes, .idle_ttl, now_ms);
                     }
                 }
             }
@@ -810,7 +735,7 @@ pub const VramArbiter = struct {
         var evicted: u32 = 0;
         for (to_evict, 0..) |do_evict, idx| {
             if (do_evict) {
-                if (self.evictResource(@fromBackingInt(@intCast(idx)))) evicted += 1;
+                if (self.evictResourceWithCause(@fromBackingInt(@intCast(idx)), .idle_ttl, now_ms)) evicted += 1;
             }
         }
         return evicted;
@@ -849,7 +774,7 @@ pub const VramArbiter = struct {
         if (sample.used_mib > ceiling_mib) {
             const raw_excess = sample.used_mib - target_card_mib;
             // First try evicting any `.reclaimable` discrete slots before hurting MoE.
-            const reclaimed = self.evictReclaimableLocked(null, raw_excess);
+            const reclaimed = self.evictReclaimableLocked(null, raw_excess, now_ms);
             const rem_excess = raw_excess -| reclaimed;
             if (rem_excess > 0 and cur_moe_mib > self.moe_min_mib) {
                 const drop = @max(slab_mib, ((rem_excess + slab_mib - 1) / slab_mib) * slab_mib);
@@ -895,20 +820,23 @@ pub const VramArbiter = struct {
     pub fn snapshot(self: *VramArbiter) Snapshot {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        const now_ms = monotonicMs(self.io);
 
         var total_vram: u64 = 0;
         var total_pinned: u64 = 0;
         for (self.slots, 0..) |s, i| {
             const rid: ResourceId = @fromBackingInt(@intCast(i));
-            if (!rid.isElastic()) total_vram += s.vram_bytes;
-            total_pinned += s.pinned_bytes;
+            if (!rid.isLlm()) {
+                total_vram += s.vram_bytes;
+                total_pinned += s.pinned_bytes;
+            }
         }
         return .{
-            .vision = self.slotTelemetryLocked(.vision_vit),
-            .stt = self.slotTelemetryLocked(.audio_stt),
-            .tts = self.slotTelemetryLocked(.audio_tts),
-            .image_gen = self.slotTelemetryLocked(.image_dit),
-            .audio_decide = self.slotTelemetryLocked(.audio_jev),
+            .vision = self.slotTelemetryLocked(.vision_vit, now_ms),
+            .stt = self.slotTelemetryLocked(.audio_stt, now_ms),
+            .tts = self.slotTelemetryLocked(.audio_tts, now_ms),
+            .image_gen = self.slotTelemetryLocked(.image_dit, now_ms),
+            .audio_decide = self.slotTelemetryLocked(.audio_jev, now_ms),
             .total_aux_vram_mib = total_vram >> 20,
             .total_aux_pinned_mib = total_pinned >> 20,
             .prefetch_hits = self.predictor.total_prefetch_hits,
@@ -916,18 +844,30 @@ pub const VramArbiter = struct {
         };
     }
 
-    /// Returns the full unified `GET /v1/vram/status` snapshot across all 9 atomic resources.
+    /// Returns the full unified `GET /v1/vram/status` snapshot across all atomic resources (`#88`, `#174`).
     pub fn statusSnapshot(self: *VramArbiter) StatusSnapshot {
+        return self.statusSnapshotAt(monotonicMs(self.io));
+    }
+
+    /// Deterministic variant of `statusSnapshot` evaluated at `now_ms` (for TTL countdown & activity tests, `#174`).
+    pub fn statusSnapshotAt(self: *VramArbiter, now_ms: i64) StatusSnapshot {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
         _ = self.queryCardMemLocked();
+        const ram = self.queryRamLocked();
         var out: StatusSnapshot = .{
             .card_used_mib = self.last_card_used_mib,
             .card_total_mib = self.last_card_total_mib,
+            .ram_used_mib = ram.used_mib,
+            .ram_total_mib = ram.total_mib,
             .vram_ceiling_mib = self.vram_ceiling_mib,
             .hard_ceiling_mib = self.hard_ceiling_mib,
             .auto_vram_enabled = self.auto_vram_enabled,
+            .active_model_buf = self.active_model_buf,
+            .active_model_len = self.active_model_len,
+            .loading_model_buf = self.loading_model_buf,
+            .loading_model_len = self.loading_model_len,
             .moe_min_mib = self.moe_min_mib,
             .kv_hot_min_mib = self.kv_hot_min_mib,
             .max_pinned_mib = self.max_pinned_mib,
@@ -945,16 +885,25 @@ pub const VramArbiter = struct {
             out.kv_hot_mib = kh.currentKvMib(kh.ctx);
             self.slots[@backingInt(ResourceId.llm_kv_hot)].vram_bytes = out.kv_hot_mib << 20;
         }
+        if (self.llm_footprint) |fh| {
+            self.applyLlmFootprintLocked(fh.queryFn(fh.ctx), null, now_ms);
+            if (self.kv_elastic == null) {
+                out.kv_hot_mib = self.slots[@backingInt(ResourceId.llm_kv_hot)].vram_bytes >> 20;
+            }
+        }
 
         var aux_vram: u64 = 0;
         var total_pinned: u64 = 0;
+        var accounted_vram_mib: u64 = 0;
         for (0..ResourceId.count) |i| {
             const rid: ResourceId = @fromBackingInt(@intCast(i));
-            const tel = self.slotTelemetryLocked(rid);
+            const tel = self.slotTelemetryLocked(rid, now_ms);
             out.resources[i] = tel;
-            if (!rid.isElastic()) aux_vram += tel.vram_bytes;
+            accounted_vram_mib += tel.vram_bytes >> 20;
+            if (!rid.isLlm()) aux_vram += tel.vram_bytes;
             total_pinned += tel.pinned_bytes;
         }
+        out.other_vram_mib = out.card_used_mib -| accounted_vram_mib;
         out.total_aux_vram_mib = aux_vram >> 20;
         out.total_pinned_mib = total_pinned >> 20;
         return out;
@@ -987,8 +936,16 @@ pub const VramArbiter = struct {
 
     // ---- Internal Orchestration Helpers -------------------------------------
 
-    fn slotTelemetryLocked(self: *const VramArbiter, rid: ResourceId) SlotTelemetry {
+    fn slotTelemetryLocked(self: *const VramArbiter, rid: ResourceId, now_ms: i64) SlotTelemetry {
         const s = self.slots[@backingInt(rid)];
+        const ago: ?u64 = if (s.last_used_ms > 0)
+            (if (now_ms > s.last_used_ms) @intCast(now_ms - s.last_used_ms) else 0)
+        else
+            null;
+        const expires: ?u64 = if (!rid.isLlm() and s.state == .gpu_resident and s.active_leases == 0 and s.idle_ttl_ms > 0 and s.mode != .pinned and ago != null)
+            s.idle_ttl_ms -| ago.?
+        else
+            null;
         return .{
             .id = rid,
             .registered = s.registered,
@@ -997,11 +954,107 @@ pub const VramArbiter = struct {
             .pinned_bytes = s.pinned_bytes,
             .vram_bytes = s.vram_bytes,
             .idle_ttl_ms = s.idle_ttl_ms,
+            .last_used_ms_ago = ago,
+            .expires_in_ms = expires,
             .active_leases = s.active_leases,
             .total_reloads = s.total_reloads,
             .total_evictions = s.total_evictions,
             .gdsf_score = s.gdsfScore(),
         };
+    }
+
+    fn queryRamLocked(self: *const VramArbiter) RamInfoSample {
+        if (self.ram_info) |hook| return hook.queryFn(hook.ctx);
+        const info = weights.mmap.readProcMeminfo(self.io);
+        return .{ .used_mib = info.usedMib(), .total_mib = info.totalMib() };
+    }
+
+    fn pushEventLocked(
+        self: *VramArbiter,
+        res: ResourceId,
+        from: Residency,
+        to: Residency,
+        vram_bytes: u64,
+        pinned_bytes: u64,
+        cause: EventCause,
+        now_ms: i64,
+    ) void {
+        _ = self.event_ring.push(.{
+            .ts_ms = now_ms,
+            .resource = res,
+            .from = from,
+            .to = to,
+            .vram_mib = vram_bytes >> 20,
+            .pinned_mib = pinned_bytes >> 20,
+            .cause = cause,
+        });
+    }
+
+    fn clearLlmSlotLocked(self: *VramArbiter, res: ResourceId, cause: EventCause, now_ms: i64) void {
+        const s = &self.slots[@backingInt(res)];
+        const prev = s.state;
+        const had_res = prev != .cold or s.vram_bytes > 0 or s.pinned_bytes > 0;
+        s.registered = false;
+        s.state = .cold;
+        s.vram_bytes = 0;
+        s.pinned_bytes = 0;
+        s.active_leases = 0;
+        s.last_used_ms = 0;
+        if (had_res and prev != .cold) {
+            self.pushEventLocked(res, prev, .cold, 0, 0, cause, now_ms);
+        }
+    }
+
+    fn applyLlmFootprintLocked(self: *VramArbiter, fp: LlmFootprint, emit_cause: ?EventCause, now_ms: i64) void {
+        // 1. llm.dense: covers dense models (Glimmer) and non-MoE weights of MoE models (Qwen4/NemoChonk).
+        const sd = &self.slots[@backingInt(ResourceId.llm_dense)];
+        const prev_d = sd.state;
+        const next_d: Residency = if (fp.dense_vram_mib > 0)
+            .gpu_resident
+        else if (fp.dense_host_mib > 0)
+            .pinned_host
+        else
+            .cold;
+        sd.registered = (next_d != .cold);
+        sd.state = next_d;
+        sd.vram_bytes = fp.dense_vram_mib << 20;
+        sd.pinned_bytes = fp.dense_host_mib << 20;
+        if (next_d != .cold and sd.last_used_ms == 0) sd.last_used_ms = now_ms;
+        if (emit_cause) |c| {
+            if (prev_d != next_d) {
+                self.pushEventLocked(.llm_dense, prev_d, next_d, sd.vram_bytes, sd.pinned_bytes, c, now_ms);
+            }
+        }
+
+        // 2. llm.moe host copy (`moe_host_mib` / `cold_mmap_mib`).
+        const sm = &self.slots[@backingInt(ResourceId.llm_moe)];
+        sm.pinned_bytes = fp.moe_host_mib << 20;
+        if (self.elastic == null and fp.moe_host_mib > 0 and sm.state == .cold) {
+            sm.registered = true;
+            sm.state = .pinned_host;
+        }
+
+        // 3. llm.kv_hot VRAM (when no KvElasticHook) & host copy (`kv_host_mib`).
+        const sk = &self.slots[@backingInt(ResourceId.llm_kv_hot)];
+        sk.pinned_bytes = fp.kv_host_mib << 20;
+        if (self.kv_elastic == null) {
+            const prev_k = sk.state;
+            const next_k: Residency = if (fp.kv_vram_mib > 0)
+                .gpu_resident
+            else if (fp.kv_host_mib > 0)
+                .pinned_host
+            else
+                .cold;
+            sk.registered = (next_k != .cold);
+            sk.state = next_k;
+            sk.vram_bytes = fp.kv_vram_mib << 20;
+            if (next_k != .cold and sk.last_used_ms == 0) sk.last_used_ms = now_ms;
+            if (emit_cause) |c| {
+                if (prev_k != next_k) {
+                    self.pushEventLocked(.llm_kv_hot, prev_k, next_k, sk.vram_bytes, sk.pinned_bytes, c, now_ms);
+                }
+            }
+        }
     }
 
     fn queryCardMemLocked(self: *VramArbiter) ?CardMemSample {
@@ -1044,7 +1097,7 @@ pub const VramArbiter = struct {
     }
 
     /// Cost-aware eviction cascade attempting to free `need_mib` without exceeding `vram_ceiling_mib`.
-    fn ensureVramRoomLocked(self: *VramArbiter, requester: ResourceId, need_mib: u64) bool {
+    fn ensureVramRoomLocked(self: *VramArbiter, requester: ResourceId, need_mib: u64, now_ms: i64) bool {
         var deficit = self.computeDeficitMibLocked(need_mib);
         if (deficit == 0) return true;
 
@@ -1071,9 +1124,9 @@ pub const VramArbiter = struct {
 
         // Pass 2: Evict idle non-pinned discrete units in ascending GDSF score order
         // (`.reclaimable` first, then idle `.gpu_resident`).
-        deficit -|= self.evictDiscreteByGdsfLocked(requester, deficit, true);
+        deficit -|= self.evictDiscreteByGdsfLocked(requester, deficit, true, now_ms);
         if (deficit == 0) return true;
-        deficit -|= self.evictDiscreteByGdsfLocked(requester, deficit, false);
+        deficit -|= self.evictDiscreteByGdsfLocked(requester, deficit, false, now_ms);
         if (deficit == 0) return true;
 
         // Pass 3: Shrink `llm.moe` down to hard floor `moe_min_mib`, then `llm.kv_hot` to `kv_hot_min_mib`.
@@ -1111,18 +1164,18 @@ pub const VramArbiter = struct {
         return deficit == 0;
     }
 
-    fn evictReclaimableLocked(self: *VramArbiter, skip: ?ResourceId, need_mib: u64) u64 {
-        return self.evictDiscreteByGdsfLocked(skip, need_mib, true);
+    fn evictReclaimableLocked(self: *VramArbiter, skip: ?ResourceId, need_mib: u64, now_ms: i64) u64 {
+        return self.evictDiscreteByGdsfLocked(skip, need_mib, true, now_ms);
     }
 
-    fn evictDiscreteByGdsfLocked(self: *VramArbiter, skip: ?ResourceId, need_mib: u64, reclaimable_only: bool) u64 {
+    fn evictDiscreteByGdsfLocked(self: *VramArbiter, skip: ?ResourceId, need_mib: u64, reclaimable_only: bool, now_ms: i64) u64 {
         const Candidate = struct { idx: usize, score: f32 };
         var cands: [ResourceId.count]Candidate = undefined;
         var n_cands: usize = 0;
 
         for (self.slots, 0..) |s, i| {
             const rid: ResourceId = @fromBackingInt(@intCast(i));
-            if (rid.isElastic()) continue;
+            if (rid.isLlm()) continue;
             if (skip != null and rid == skip.?) continue;
             if (s.mode == .pinned or s.active_leases > 0 or s.vram_bytes == 0) continue;
             if (reclaimable_only) {
@@ -1134,7 +1187,7 @@ pub const VramArbiter = struct {
             n_cands += 1;
         }
 
-        // Insertion sort ascending by GDSF score (`N <= 7`).
+        // Insertion sort ascending by GDSF score (`N <= 9`).
         var i: usize = 1;
         while (i < n_cands) : (i += 1) {
             const key = cands[i];
@@ -1148,14 +1201,18 @@ pub const VramArbiter = struct {
         var freed_mib: u64 = 0;
         for (cands[0..n_cands]) |c| {
             if (freed_mib >= need_mib) break;
+            const rid: ResourceId = @fromBackingInt(@intCast(c.idx));
             const s = &self.slots[c.idx];
+            const prev_state = s.state;
+            const next_state: Residency = if (s.pinned_bytes > 0) .pinned_host else .cold;
             const bytes = s.vram_bytes;
             const cb = s.evictFn;
             const ctx = s.evict_ctx;
             s.vram_bytes = 0;
-            s.state = if (s.pinned_bytes > 0) .pinned_host else .cold;
+            s.state = next_state;
             s.total_evictions += 1;
-            self.predictor.recordPrefetchWasted(@fromBackingInt(@intCast(c.idx)));
+            self.predictor.recordPrefetchWasted(rid);
+            self.pushEventLocked(rid, prev_state, next_state, 0, s.pinned_bytes, .pressure, now_ms);
             if (cb) |f| {
                 if (ctx) |cx| f(cx);
             }
@@ -1196,13 +1253,17 @@ pub const VramArbiter = struct {
 
         for (cands[0..n_cands]) |c| {
             if (total_mib <= target_mib) break;
+            const rid: ResourceId = @fromBackingInt(@intCast(c.idx));
             const s = &self.slots[c.idx];
             const dropped_mib = s.pinned_bytes >> 20;
             if (s.evictPinnedFn) |f| {
                 if (s.evict_ctx) |cx| f(cx);
             }
             s.pinned_bytes = 0;
-            if (s.state == .pinned_host) s.state = .cold;
+            if (s.state == .pinned_host) {
+                s.state = .cold;
+                self.pushEventLocked(rid, .pinned_host, .cold, 0, 0, .pressure, monotonicMs(self.io));
+            }
             total_mib -|= dropped_mib;
         }
     }
@@ -1290,7 +1351,7 @@ pub const VramArbiter = struct {
         }
         const need_bytes = if (slot.typical_vram_bytes > 0) slot.typical_vram_bytes else slot.pinned_bytes;
         const need_mib = (need_bytes + (1 << 20) - 1) >> 20;
-        if (need_mib > 0 and !self.ensureVramRoomLocked(target, need_mib)) return finish_abort(self, slot, .skipped_or_failed);
+        if (need_mib > 0 and !self.ensureVramRoomLocked(target, need_mib, issued_ms)) return finish_abort(self, slot, .skipped_or_failed);
         const ctx_opt = slot.evict_ctx;
         const async_cb = slot.preloadAsyncFn;
         const sync_cb = slot.preloadFn;
@@ -1315,10 +1376,14 @@ pub const VramArbiter = struct {
                 self.predictor.recordPrefetchWasted(target);
                 outcome = .cancelled;
             } else {
+                const prev_state = sl.state;
                 sl.state = .reclaimable;
                 sl.vram_bytes = need_bytes;
                 sl.last_used_ms = issued_ms;
                 sl.total_reloads += 1;
+                if (prev_state != .reclaimable) {
+                    self.pushEventLocked(target, prev_state, .reclaimable, need_bytes, sl.pinned_bytes, .preload, issued_ms);
+                }
                 self.predictor.recordPrefetchIssued(src, target, issued_ms);
                 outcome = .completed;
             }
@@ -1387,11 +1452,21 @@ pub const VramArbiter = struct {
         var sum: u64 = 0;
         for (self.slots, 0..) |s, i| {
             const rid: ResourceId = @fromBackingInt(@intCast(i));
-            if (!rid.isElastic()) sum += s.vram_bytes;
+            if (!rid.isLlm()) sum += s.vram_bytes;
         }
         return (sum + (1 << 20) - 1) >> 20;
     }
 };
+
+fn copyFixedLabel(dst: *[128]u8, dst_len: *u8, src: ?[]const u8) void {
+    if (src) |s| {
+        const n = @min(s.len, dst.len);
+        @memcpy(dst[0..n], s[0..n]);
+        dst_len.* = @intCast(n);
+    } else {
+        dst_len.* = 0;
+    }
+}
 
 fn monotonicMs(io: std.Io) i64 {
     const ts = std.Io.Clock.awake.now(io);

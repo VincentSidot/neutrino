@@ -350,8 +350,10 @@ pub const ModelManagerBackend = struct {
         self.state_mu.unlock(self.io);
 
         if (need_unload) {
+            self.arbiter.setSwapInProgress(true);
             try self.unloadModelLockedLifecycle(null, false);
         }
+        defer self.arbiter.setSwapInProgress(false);
 
         if (self.isCudaPoisoned()) return error.CudaContextPoisoned;
         if (!self.enable_cuda) return error.LoadFailed;
@@ -359,10 +361,15 @@ pub const ModelManagerBackend = struct {
         self.state_mu.lockUncancelable(self.io);
         self.loading_id = preset.id;
         self.state_mu.unlock(self.io);
+        self.arbiter.setModelState(null, preset.id);
         errdefer {
             self.state_mu.lockUncancelable(self.io);
             self.loading_id = null;
             self.state_mu.unlock(self.io);
+            self.arbiter.setElasticHook(null);
+            self.arbiter.setKvElasticHook(null);
+            self.arbiter.setLlmFootprintHook(null);
+            self.arbiter.setModelState(null, null);
         }
 
         // Check host RAM headroom before loading a multi-gigabyte model.
@@ -419,6 +426,7 @@ pub const ModelManagerBackend = struct {
         self.loading_id = null;
         self.last_activity_ms = self.nowMs();
         self.state_mu.unlock(self.io);
+        self.arbiter.setModelState(preset.id, null);
 
         log.info("daemon loaded model '{s}' in {d:.2}s", .{ preset.id, elapsed_s });
     }
@@ -477,8 +485,11 @@ pub const ModelManagerBackend = struct {
             }
         }
 
-        // Detach LLM-specific elastic hook and restore generic card memInfo hook.
+        // Detach LLM-specific hooks so unloaded models never report stale VRAM (`#174`).
         self.arbiter.setElasticHook(null);
+        self.arbiter.setKvElasticHook(null);
+        self.arbiter.setLlmFootprintHook(null);
+        self.arbiter.setModelState(null, null);
         if (self.ctx != null) {
             self.arbiter.setMemInfoHook(vram_arbiter.VramArbiter.defaultCudaMemInfoHook());
         }

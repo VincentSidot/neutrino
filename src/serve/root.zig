@@ -37,8 +37,12 @@ pub const elastic_moe = @import("elastic_moe.zig");
 pub const cpu_moe_pool = @import("cpu_moe_pool.zig");
 /// Predictive Markov + workflow transition graph for `VramArbiter v2` (`#88`).
 pub const vram_predictor = @import("vram_predictor.zig");
+/// Shared telemetry, hook, and residency types for `VramArbiter v2` (`#88`, `#174`).
+pub const vram_types = @import("vram_types.zig");
 /// Unified auxiliary GPU VRAM residency manager (`VramArbiter v2`, `#72`, `#88`).
 pub const vram_arbiter = @import("vram_arbiter.zig");
+/// Fixed-size VRAM transition event ring & `GET /v1/vram/events` SSE handler (`#174`).
+pub const vram_events = @import("vram_events.zig");
 /// Dedicated background CUDA `copy_stream` DMA worker (`#88` Lot 3.4).
 pub const vram_dma_worker = @import("vram_dma_worker.zig");
 /// OpenAI-compatible `/v1/audio/*` HTTP handlers (`#72`).
@@ -111,6 +115,7 @@ test {
     _ = cpu_moe_pool;
     _ = vram_predictor;
     _ = vram_arbiter;
+    _ = vram_events;
     _ = vram_dma_worker;
     _ = @import("vram_arbiter_test.zig");
     _ = audio_http;

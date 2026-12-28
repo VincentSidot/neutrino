@@ -9,6 +9,7 @@ const vision = @import("vision");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
+const vram_events = @import("vram_events.zig");
 const vram_predictor = @import("vram_predictor.zig");
 const disk_cache = @import("disk_cache.zig");
 const openai = @import("openai.zig");
@@ -542,61 +543,8 @@ pub fn handleVramBudget(
     try transport.respondControlError(req, .method_not_allowed, "use GET or POST");
 }
 
-/// Formats a `VramArbiter v2` `StatusSnapshot` as JSON for `/v1/vram/*` (`#88`).
-pub fn renderVramStatusJson(gpa: Allocator, st: vram_arbiter.StatusSnapshot) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.print(
-        gpa,
-        "{{\"card_used_mib\":{d},\"card_total_mib\":{d},\"vram_ceiling_mib\":{d},\"hard_ceiling_mib\":{d}," ++
-            "\"auto_vram\":{},\"moe_vram_mib\":{d},\"moe_max_mib\":{d},\"moe_min_mib\":{d},\"moe_hit_rate\":{d:.4}," ++
-            "\"kv_hot_mib\":{d},\"kv_hot_min_mib\":{d},\"total_aux_vram_mib\":{d},\"total_pinned_mib\":{d}," ++
-            "\"max_pinned_mib\":{d},\"prefetch_hits\":{d},\"prefetch_wasted\":{d},\"workflow_rules\":{d},\"resources\":[",
-        .{
-            st.card_used_mib,
-            st.card_total_mib,
-            st.vram_ceiling_mib,
-            st.hard_ceiling_mib,
-            st.auto_vram_enabled,
-            st.moe_vram_mib,
-            st.moe_max_mib,
-            st.moe_min_mib,
-            st.moe_hit_rate,
-            st.kv_hot_mib,
-            st.kv_hot_min_mib,
-            st.total_aux_vram_mib,
-            st.total_pinned_mib,
-            st.max_pinned_mib,
-            st.prefetch_hits,
-            st.prefetch_wasted,
-            st.workflow_rules,
-        },
-    );
-    for (st.resources, 0..) |r, idx| {
-        if (idx > 0) try out.append(gpa, ',');
-        try out.print(
-            gpa,
-            "{{\"id\":\"{s}\",\"registered\":{},\"state\":\"{s}\",\"mode\":\"{s}\"," ++
-                "\"vram_mib\":{d},\"pinned_mib\":{d},\"idle_ttl_ms\":{d}," ++
-                "\"active_leases\":{d},\"reloads\":{d},\"evictions\":{d},\"gdsf_score\":{d:.3}}}",
-            .{
-                r.id.asStr(),
-                r.registered,
-                r.state.asStr(),
-                r.mode.asStr(),
-                r.vram_bytes >> 20,
-                r.pinned_bytes >> 20,
-                r.idle_ttl_ms,
-                r.active_leases,
-                r.total_reloads,
-                r.total_evictions,
-                r.gdsf_score,
-            },
-        );
-    }
-    try out.appendSlice(gpa, "]}\n");
-    return out.toOwnedSlice(gpa);
-}
+/// Formats a `VramArbiter v2` `StatusSnapshot` as JSON for `/v1/vram/*` (`#88`, `#174`).
+pub const renderVramStatusJson = vram_events.renderVramStatusJson;
 
 /// Handles `GET /v1/vram/status` returning the unified `VramArbiter v2` snapshot (`#88`, `#126`).
 pub fn handleVramStatus(

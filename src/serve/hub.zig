@@ -336,13 +336,19 @@ pub const MultiClientHub = struct {
         sched.bindArbiterElastic();
         const ps = sched.poolStats();
         const es = sched.elasticStats();
-        sched.activeArbiter().configureAutoVram(
+        const arb = sched.activeArbiter();
+        arb.configureAutoVram(
             config.auto_vram and es != null,
             config.vram_high_water_mib,
             config.max_vram_ceiling_mib,
             config.vram_step_mib,
             config.vram_grow_cooldown_ms,
         );
+        arb.setModelState(sched.model_name, null);
+        arb.setLlmFootprintHook(.{
+            .ctx = sched,
+            .queryFn = qwen4LlmFootprintHook,
+        });
         return .{
             .gpa = gpa,
             .io = io,
@@ -381,12 +387,30 @@ pub const MultiClientHub = struct {
 
     /// Releases queued submissions and hub containers.
     pub fn deinit(self: *MultiClientHub) void {
+        const arb = self.sched.activeArbiter();
+        arb.setElasticHook(null);
+        arb.setKvElasticHook(null);
+        arb.setLlmFootprintHook(null);
+        arb.setModelState(null, null);
         for (self.inbox.items) |*sub| {
             sub.freeOwned(self.gpa);
             sub.channel.release(self.gpa);
         }
         self.inbox.deinit(self.gpa);
         self.control_inbox.deinit(self.gpa);
+    }
+
+    fn qwen4LlmFootprintHook(raw: *anyopaque) vram_arbiter.LlmFootprint {
+        const sched: *scheduler.ContinuousScheduler = @ptrCast(@alignCast(raw));
+        const es = sched.elasticStats();
+        const layout = scheduler.ContinuousScheduler.main_layout;
+        const dense_bytes = layout.weights_bytes + layout.registers_bytes + layout.page_table_bytes;
+        return .{
+            .dense_vram_mib = dense_bytes >> 20,
+            .moe_host_mib = if (es != null) elastic_moe.host_mirror_bytes >> 20 else 0,
+            .kv_vram_mib = layout.state_bytes >> 20,
+            .kv_host_mib = layout.host_state_bytes >> 20,
+        };
     }
 
     /// Synchronously executes a control-plane RPC on the GPU scheduler thread.

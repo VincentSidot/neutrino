@@ -20,15 +20,17 @@ pub const ResourceId = enum(u8) {
     image_vae = 8,
     rag_embed = 9,
     rag_rerank = 10,
+    llm_dense = 11,
 
     /// Total number of atomic resources.
-    pub const count: usize = 11;
+    pub const count: usize = 12;
 
     /// Stable dotted wire name used in `/v1/vram/*` JSON APIs.
     pub fn asStr(self: ResourceId) []const u8 {
         return switch (self) {
             .llm_moe => "llm.moe",
             .llm_kv_hot => "llm.kv_hot",
+            .llm_dense => "llm.dense",
             .vision_vit => "vision.vit",
             .audio_stt => "audio.stt",
             .audio_tts => "audio.tts",
@@ -46,6 +48,7 @@ pub const ResourceId = enum(u8) {
     pub fn parse(raw: []const u8) ?ResourceId {
         if (std.mem.eql(u8, raw, "llm.moe")) return .llm_moe;
         if (std.mem.eql(u8, raw, "llm.kv_hot")) return .llm_kv_hot;
+        if (std.mem.eql(u8, raw, "llm.dense")) return .llm_dense;
         if (std.mem.eql(u8, raw, "vision.vit") or std.mem.eql(u8, raw, "vision")) return .vision_vit;
         if (std.mem.eql(u8, raw, "audio.stt") or std.mem.eql(u8, raw, "stt")) return .audio_stt;
         if (std.mem.eql(u8, raw, "audio.tts") or std.mem.eql(u8, raw, "tts")) return .audio_tts;
@@ -61,6 +64,11 @@ pub const ResourceId = enum(u8) {
     /// True for elastic resources that support partial slab/block resizing.
     pub fn isElastic(self: ResourceId) bool {
         return self == .llm_moe or self == .llm_kv_hot;
+    }
+
+    /// True for any core LLM resource (`llm.moe`, `llm.kv_hot`, `llm.dense`).
+    pub fn isLlm(self: ResourceId) bool {
+        return self == .llm_moe or self == .llm_kv_hot or self == .llm_dense;
     }
 
     /// True for latency-critical real-time voice resources.

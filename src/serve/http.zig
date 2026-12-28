@@ -25,6 +25,7 @@ const guard_http = @import("guard_http.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const control_http = @import("control_http.zig");
+const vram_events = @import("vram_events.zig");
 const chat_http = @import("chat_http.zig");
 const judge_http = @import("judge_http.zig");
 const cancel_registry = @import("cancel_registry.zig");
@@ -554,6 +555,15 @@ pub fn dispatchRequestWithRuntime(
             try control_http.handleVramStatus(gpa, backend, req, method);
         } else {
             try transport.respondControlError(req, .bad_request, "VRAM status API requires a VramArbiter-enabled backend");
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, path, "/v1/vram/events")) {
+        if (caps.vram_arbiter) {
+            try vram_events.handleVramEvents(gpa, io, backend, req, method, query);
+        } else {
+            try transport.respondControlError(req, .bad_request, "VRAM events API requires a VramArbiter-enabled backend");
         }
         return;
     }

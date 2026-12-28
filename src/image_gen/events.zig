@@ -47,13 +47,29 @@ pub const StepEvent = struct {
     cached: bool = false,
 };
 
-/// Optional host-side callback interface for live progress, SSE events, and previews (`#170`).
+/// Completed PNG image payload passed to `StepObserver.onImageFn` as each image finishes VAE decode (`#179`).
+pub const ImageEvent = struct {
+    /// 0-based index of the finished image within a macro-batch.
+    image: u32,
+    /// Seed used for this image.
+    seed: u64,
+    /// Output width in pixels.
+    width: u32,
+    /// Output height in pixels.
+    height: u32,
+    /// Encoded PNG bytes (borrowed for the duration of the callback).
+    png_bytes: []const u8,
+};
+
+/// Optional host-side callback interface for live progress, SSE events, and previews (`#170`, `#179`).
 pub const StepObserver = struct {
     ctx: *anyopaque,
     /// Invoked on the host immediately after each Euler step update.
     onStepFn: *const fn (ctx: *anyopaque, ev: StepEvent) void,
     /// Optional callback invoked on coarse stage transitions (`waiting`, `encode`, `denoise`, `decode`).
     onStageFn: ?*const fn (ctx: *anyopaque, stage: Stage) void = null,
+    /// Optional callback invoked immediately as each image finishes VAE decode + PNG encode (`#179`).
+    onImageFn: ?*const fn (ctx: *anyopaque, ev: ImageEvent) void = null,
 
     /// Dispatches a completed Euler step event to `onStepFn`.
     pub inline fn emitStep(self: StepObserver, ev: StepEvent) void {
@@ -63,6 +79,11 @@ pub const StepObserver = struct {
     /// Dispatches a coarse stage transition to `onStageFn` when installed.
     pub inline fn emitStage(self: StepObserver, stage: Stage) void {
         if (self.onStageFn) |f| f(self.ctx, stage);
+    }
+
+    /// Dispatches a decoded image event to `onImageFn` when installed (`#179`).
+    pub inline fn emitImage(self: StepObserver, ev: ImageEvent) void {
+        if (self.onImageFn) |f| f(self.ctx, ev);
     }
 };
 

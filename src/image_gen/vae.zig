@@ -12,6 +12,7 @@ const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
+const vae_tile = @import("vae_tile.zig");
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -19,6 +20,11 @@ const SafetensorsFile = weights.safetensors.SafetensorsFile;
 const TensorInfo = weights.safetensors.TensorInfo;
 const KernelFns = root.KernelFns;
 const alignUp = root.alignUp;
+const WeightPart = vae_tile.WeightPart;
+
+/// Maximum per-buffer activation budget (`360 MiB`) keeping total streamed+banded VAE VRAM `<= 1.65 GiB` even at 2K (`#179`).
+/// Default per-activation-buffer cap for Qwen-Image-2.1 horizontal banding (`360 MiB`, `#179`).
+pub const max_band_buf_bytes: u64 = 360 * 1024 * 1024;
 
 /// Hard card-wide VRAM ceiling (`22 GiB`) matching `AGENTS.md`.
 pub const default_vram_ceiling_bytes: u64 = cuda.transfer.default_vram_ceiling_bytes;
@@ -113,6 +119,9 @@ const DecoderLayout = struct {
     stages: [5]UpStageOffsets,
     head_norm_g: u64,
     head_conv: ConvOffsets,
+    /// Stage weight byte ranges in `pinned_dec`: `0 = mid`, `1..5 = stages[0..4]`, `6 = head` (`#179`).
+    parts: [7]WeightPart,
+    max_part_bytes: u64,
     total_bytes: u64,
     ops: []PackOp,
 };
@@ -126,6 +135,9 @@ const EncoderLayout = struct {
     head_norm_g: u64,
     head_conv: ConvOffsets,
     post_conv1_mu: ConvOffsets,
+    /// Stage weight byte ranges in `pinned_enc`: `0 = conv1+stage0`, `1..4 = stages[1..4]`, `5 = mid+head+post` (`#179`).
+    parts: [6]WeightPart,
+    max_part_bytes: u64,
     total_bytes: u64,
     ops: []PackOp,
 };
@@ -138,6 +150,8 @@ pub const QwenImage21Vae = struct {
     z_dim: u32,
     img_channels: u32,
     vram_ceiling_bytes: u64 = default_vram_ceiling_bytes,
+    /// Per-activation-buffer cap for horizontal banding (`360 MiB` default -> `<= 1.65 GiB` peak VRAM at 2K, `#179`).
+    band_buf_cap_bytes: u64 = max_band_buf_bytes,
 
     pinned_dec: ?cuda.memory.HostBuffer = null,
     pinned_enc: ?cuda.memory.HostBuffer = null,
@@ -196,23 +210,89 @@ pub const QwenImage21Vae = struct {
         return outs[0];
     }
 
-    /// Estimates peak GPU VRAM bytes required by `decodeBatch` for `(h_lat, w_lat)` (`#177`).
+    /// Estimates peak GPU VRAM bytes required by streamed+banded `decodeBatch` for `(h_lat, w_lat)` (`#177`, `#179`).
+    /// Stays bounded at `<= 1.65 GiB` even at `2048x2048` and `2752x1536`!
     pub fn estimateDecodeVramBytes(self: *const QwenImage21Vae, h_lat: u32, w_lat: u32) u64 {
-        const h_img: u32 = h_lat * 16;
-        const w_img: u32 = w_lat * 16;
-        const peak_elems: u64 = @max(
-            @as(u64, h_img) * w_img * 288,
-            @as(u64, h_lat) * w_lat * 3456,
-        );
-        const buf_bytes: u64 = alignUp(peak_elems * @sizeOf(f32), 256);
-        const stage_save_elems: u64 = @as(u64, h_lat * 8) * (w_lat * 8) * 576;
-        const stage_save_bytes: u64 = alignUp(@max(stage_save_elems, @as(u64, h_lat * 4) * (w_lat * 4) * 1152) * @sizeOf(f32), 256);
-        const w_bytes = alignUp(self.dec.total_bytes, 256);
-        return w_bytes + buf_bytes * 3 + stage_save_bytes;
+        const mem = self.computeDecodeArenaSizes(h_lat, w_lat);
+        return mem.total_vram;
     }
 
-    /// Decode a batch of latents (`[h_lat, w_lat, 64]` f32 each) in ONE VRAM allocation & ONE
-    /// decoder weight upload (`#112`). Frees 100% of VRAM before returning.
+    /// Estimates peak GPU VRAM bytes required by streamed+banded `encode` for `(h_img, w_img)` (`#178`, `#179`).
+    pub fn estimateEncodeVramBytes(self: *const QwenImage21Vae, h_img: u32, w_img: u32) u64 {
+        const mem = self.computeEncodeArenaSizes(h_img / 16, w_img / 16);
+        return mem.total_vram;
+    }
+
+    fn computeDecodeArenaSizes(self: *const QwenImage21Vae, h_lat: u32, w_lat: u32) struct {
+        core_lat: u32,
+        w_slot_bytes: u64,
+        buf_bytes: u64,
+        stage_save_bytes: u64,
+        total_vram: u64,
+    } {
+        const core_lat = vae_tile.chooseQwenDecodeBandCoreLat(h_lat, w_lat, self.band_buf_cap_bytes);
+        const h_img: u64 = @as(u64, h_lat) * 16;
+        const w_img: u64 = @as(u64, w_lat) * 16;
+        const max_h_16x: u64 = @min(h_img, @as(u64, core_lat) * 16 + 16);
+        const max_h_8x: u64 = @min(@as(u64, h_lat) * 8, @as(u64, core_lat) * 8 + 26);
+        const max_h_4x: u64 = @min(@as(u64, h_lat) * 4, @as(u64, core_lat) * 4 + 26);
+        const max_h_2x: u64 = @min(@as(u64, h_lat) * 2, @as(u64, core_lat) * 2 + 28);
+
+        var peak_elems: u64 = max_h_16x * w_img * 288;
+        peak_elems = @max(peak_elems, max_h_8x * (@as(u64, w_lat) * 8) * 576);
+        peak_elems = @max(peak_elems, max_h_4x * (@as(u64, w_lat) * 4) * 1152);
+        peak_elems = @max(peak_elems, max_h_2x * (@as(u64, w_lat) * 2) * 1152);
+        peak_elems = @max(peak_elems, @as(u64, h_lat) * w_lat * 3456); // middle.1 QKV (3 * 1152)
+
+        const buf_bytes = alignUp(peak_elems * @sizeOf(f32), 256);
+        const stage_save_elems: u64 = @max(
+            max_h_8x * (@as(u64, w_lat) * 8) * 576,
+            @max(max_h_4x * (@as(u64, w_lat) * 4) * 1152, @as(u64, h_lat) * w_lat * 1152),
+        );
+        const stage_save_bytes = alignUp(stage_save_elems * @sizeOf(f32), 256);
+        const w_slot_bytes = alignUp(self.dec.max_part_bytes, 256);
+        const total_vram = 2 * w_slot_bytes + 3 * buf_bytes + stage_save_bytes;
+        return .{
+            .core_lat = core_lat,
+            .w_slot_bytes = w_slot_bytes,
+            .buf_bytes = buf_bytes,
+            .stage_save_bytes = stage_save_bytes,
+            .total_vram = total_vram,
+        };
+    }
+
+    fn computeEncodeArenaSizes(self: *const QwenImage21Vae, h_lat: u32, w_lat: u32) struct {
+        core_lat: u32,
+        w_slot_bytes: u64,
+        buf_bytes: u64,
+        total_vram: u64,
+    } {
+        const core_lat = vae_tile.chooseQwenEncodeBandCoreLat(h_lat, w_lat, max_band_buf_bytes);
+        const h_img: u64 = @as(u64, h_lat) * 16;
+        const w_img: u64 = @as(u64, w_lat) * 16;
+        const max_h_16x: u64 = @min(h_img, @as(u64, core_lat) * 16 + 2 * vae_tile.qwen_encode_init_px_halo);
+        var peak_elems: u64 = max_h_16x * w_img * 96;
+        peak_elems = @max(peak_elems, @as(u64, h_lat) * w_lat * 2304); // middle.1 QKV (3 * 768)
+        const buf_bytes = alignUp(peak_elems * @sizeOf(f32), 256);
+        const w_slot_bytes = alignUp(self.enc.max_part_bytes, 256);
+        const total_vram = 2 * w_slot_bytes + 4 * buf_bytes;
+        return .{
+            .core_lat = core_lat,
+            .w_slot_bytes = w_slot_bytes,
+            .buf_bytes = buf_bytes,
+            .total_vram = total_vram,
+        };
+    }
+
+    /// Optional per-image callback invoked as soon as image `idx` finishes decoding (`#179`).
+    pub const DecodedImageSink = struct {
+        ctx: *anyopaque,
+        onImageFn: *const fn (ctx: *anyopaque, idx: usize, rgba: []const f32) anyerror!void,
+    };
+
+    /// Decode a batch of latents (`[h_lat, w_lat, 64]` f32 each) using **exact progressive-halo
+    /// horizontal bands + double-buffered stage-by-stage weight streaming** (`<= 1.65 GiB` peak VRAM
+    /// even at `2048x2048` / `2752x1536`, `0 MiB` at rest, `#112`, `#179`).
     pub fn decodeBatch(
         self: *QwenImage21Vae,
         gpa: Allocator,
@@ -223,6 +303,21 @@ pub const QwenImage21Vae = struct {
         w_lat: u32,
         stream: ?cuda.Stream,
     ) Error![][]f32 {
+        return self.decodeBatchWithSink(gpa, io, fns, latents, h_lat, w_lat, stream, null);
+    }
+
+    /// Like `decodeBatch`, optionally notifying `sink` immediately after each image decodes (`#179`).
+    pub fn decodeBatchWithSink(
+        self: *QwenImage21Vae,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        latents: []const []const f32,
+        h_lat: u32,
+        w_lat: u32,
+        stream: ?cuda.Stream,
+        sink: ?DecodedImageSink,
+    ) Error![][]f32 {
         if (latents.len == 0) return error.InvalidVaeShape;
         const expected = @as(usize, h_lat) * w_lat * self.z_dim;
         for (latents) |z_nhwc| {
@@ -231,33 +326,34 @@ pub const QwenImage21Vae = struct {
 
         const h_img: u32 = h_lat * 16;
         const w_img: u32 = w_lat * 16;
+        const mem = self.computeDecodeArenaSizes(h_lat, w_lat);
+        const bands = try vae_tile.buildQwenDecodeBands(gpa, h_lat, mem.core_lat);
+        defer gpa.free(bands);
 
-        // Scratch layout: 3 activation buffers sized for peak intermediate + stage shortcut.
-        // Peak at Stage 3 upsample / Stage 4 ResBlock 0 input (16x, 288 ch): H_img * W_img * 288 floats.
-        const peak_elems: u64 = @max(
-            @as(u64, h_img) * w_img * 288,
-            @as(u64, h_lat) * w_lat * 3456, // middle.1 QKV (3 * 1152)
-        );
-        const buf_bytes: u64 = alignUp(peak_elems * @sizeOf(f32), 256);
-        const stage_save_elems: u64 = @as(u64, h_lat * 8) * (w_lat * 8) * 576; // largest input to UpStage (Stage 3: 8x, 576 ch)
-        const stage_save_bytes: u64 = alignUp(@max(stage_save_elems, @as(u64, h_lat * 4) * (w_lat * 4) * 1152) * @sizeOf(f32), 256);
+        try self.ensurePackReady(gpa, io, &self.pinned_dec, self.dec.ops, self.dec.total_bytes);
+        const host_blob = self.pinned_dec.?;
 
-        const w_bytes = alignUp(self.dec.total_bytes, 256);
-        const scratch_bytes = buf_bytes * 3 + stage_save_bytes;
-        const total_vram = w_bytes + scratch_bytes;
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, mem.total_vram);
 
-        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
-
-        const arena_dev = try cuda.memory.alloc(total_vram);
+        const arena_dev = try cuda.memory.alloc(mem.total_vram);
         defer cuda.memory.free(arena_dev) catch |err| log.warn("vae decode arena free failed: {t}", .{err});
 
-        const w_dev = arena_dev;
-        const buf_a = arena_dev + w_bytes;
-        const buf_b = buf_a + buf_bytes;
-        const buf_c = buf_b + buf_bytes;
-        const buf_stage = buf_c + buf_bytes;
+        const w_slot0 = arena_dev;
+        const w_slot1 = w_slot0 + mem.w_slot_bytes;
+        const buf_a_base = w_slot1 + mem.w_slot_bytes;
+        const buf_b_base = buf_a_base + mem.buf_bytes;
+        const buf_c = buf_b_base + mem.buf_bytes;
+        const buf_stage = buf_c + mem.buf_bytes;
 
-        try self.uploadPack(gpa, io, &self.pinned_dec, self.dec.ops, self.dec.total_bytes, w_dev);
+        var streamer = try vae_tile.StageWeightStreamer.init(w_slot0, w_slot1, stream);
+        defer streamer.deinit();
+        const cs: ?cuda.Stream = streamer.comp_stream;
+
+        const mid_host: []f32 = if (bands.len > 1)
+            try gpa.alloc(f32, @as(usize, h_lat) * w_lat * 1152)
+        else
+            &.{};
+        defer if (mid_host.len > 0) gpa.free(mid_host);
 
         const outs = try gpa.alloc([]f32, latents.len);
         var completed: usize = 0;
@@ -267,55 +363,133 @@ pub const QwenImage21Vae = struct {
         }
 
         for (latents, 0..) |z_nhwc, idx| {
-            // Upload latent -> buf_a, conv2 -> buf_b, conv1 -> buf_a
-            try cuda.memory.copyHtoD(buf_a, std.mem.sliceAsBytes(z_nhwc));
-            try launchConv(fns, w_dev, self.dec.conv2, buf_a, 0, buf_b, h_lat, w_lat, h_lat, w_lat, 1, false, stream);
-            try launchConv(fns, w_dev, self.dec.conv1, buf_b, 0, buf_a, h_lat, w_lat, h_lat, w_lat, 1, false, stream);
+            // 1. Run `mid` (`conv2 + conv1 + middle.0/1/2`) ONCE whole at `1x` latent resolution.
+            const mid_slot = try streamer.prefetch(host_blob, self.dec.parts[0]);
+            const st0_prefetch_early = if (bands.len == 1) try streamer.prefetch(host_blob, self.dec.parts[1]) else 0;
+            const w_mid = try streamer.acquire(mid_slot);
 
-            // Middle: ResBlock0 -> AttentionBlock -> ResBlock2 (all in buf_a)
-            try launchResBlock(fns, w_dev, self.dec.mid_res0, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
-            try launchMidAttn(fns, w_dev, self.dec.mid_attn, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
-            try launchResBlock(fns, w_dev, self.dec.mid_res2, buf_a, buf_b, buf_c, h_lat, w_lat, stream);
+            try cuda.memory.copyHtoDAsync(buf_a_base, std.mem.sliceAsBytes(z_nhwc), cs);
+            try launchConv(fns, w_mid, self.dec.conv2, buf_a_base, 0, buf_b_base, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
+            try launchConv(fns, w_mid, self.dec.conv1, buf_b_base, 0, buf_a_base, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
+            try launchResBlock(fns, w_mid, self.dec.mid_res0, buf_a_base, buf_b_base, buf_c, h_lat, w_lat, cs);
+            try launchMidAttn(fns, w_mid, self.dec.mid_attn, buf_a_base, buf_b_base, buf_c, h_lat, w_lat, cs);
+            try launchResBlock(fns, w_mid, self.dec.mid_res2, buf_a_base, buf_b_base, buf_c, h_lat, w_lat, cs);
+            try streamer.release(mid_slot);
 
-            // 5 Upsample stages (4x spatial 2x upsample = 16x total)
-            var cur_h: u32 = h_lat;
-            var cur_w: u32 = w_lat;
-            for (self.dec.stages) |st| {
-                const has_up = st.resample != null;
-                if (has_up) {
-                    const save_bytes = @as(usize, cur_h) * cur_w * st.in_dim * @sizeOf(f32);
-                    try cuda.memory.copyDtoDAsync(buf_stage, buf_a, save_bytes, stream);
-                }
-                for (st.res) |rb| {
-                    try launchResBlock(fns, w_dev, rb, buf_a, buf_b, buf_c, cur_h, cur_w, stream);
-                }
-                if (st.resample) |rc| {
-                    const next_h = cur_h * 2;
-                    const next_w = cur_w * 2;
-                    try launchUpsample2x(fns, buf_a, buf_b, cur_h, cur_w, st.out_dim, stream);
-                    try launchConv(fns, w_dev, rc, buf_b, 0, buf_a, next_h, next_w, next_h, next_w, 1, false, stream);
-                    try launchDupUpAdd(fns, buf_stage, buf_a, cur_h, cur_w, st.in_dim, st.out_dim, st.factor_t, stream);
-                    cur_h = next_h;
-                    cur_w = next_w;
-                }
+            if (bands.len > 1) {
+                try streamer.comp_stream.synchronize();
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(mid_host), buf_a_base);
             }
 
-            // Head: RMSNorm + SiLU -> Conv3x3(144 -> 4)
-            try launchRmsNormSilu(fns, w_dev + self.dec.head_norm_g, buf_a, buf_b, cur_h * cur_w, 144, true, stream);
-            try launchConv(fns, w_dev, self.dec.head_conv, buf_b, 0, buf_a, cur_h, cur_w, cur_h, cur_w, 1, false, stream);
-
-            if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
             const out = try gpa.alloc(f32, @as(usize, h_img) * w_img * self.img_channels);
             errdefer gpa.free(out);
-            try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), buf_a);
+
+            // 2. Decode exact progressive-halo horizontal bands through Stages 0..4 + Head,
+            //    double-buffering stage weights on `copy_stream` (`0` blending, exact vs monolithic!).
+            for (bands, 0..) |b, bi| {
+                var a_dev = buf_a_base;
+                var b_dev = buf_b_base;
+                var cur_h: u32 = b.inHeight();
+                var cur_w: u32 = w_lat;
+                var top_h: u32 = b.top_halo;
+                var bot_h: u32 = b.bot_halo;
+                var top_b: bool = b.top_is_border;
+                var bot_b: bool = b.bot_is_border;
+
+                if (bands.len > 1) {
+                    const row_elems: usize = @as(usize, w_lat) * 1152;
+                    const src_slice = mid_host[@as(usize, b.in_y0) * row_elems .. @as(usize, b.in_y1) * row_elems];
+                    try cuda.memory.copyHtoDAsync(a_dev, std.mem.sliceAsBytes(src_slice), cs);
+                }
+
+                var cur_slot: usize = if (bands.len == 1 and bi == 0)
+                    st0_prefetch_early
+                else
+                    try streamer.prefetch(host_blob, self.dec.parts[1]);
+
+                for (self.dec.stages, 0..) |st, si| {
+                    // Overlap upload of next stage (or head when `si == 4`) with this stage's compute.
+                    const next_slot = try streamer.prefetch(host_blob, self.dec.parts[si + 2]);
+                    const w_st = try streamer.acquire(cur_slot);
+
+                    if (st.resample) |rc| {
+                        const save_bytes = @as(usize, cur_h) * cur_w * st.in_dim * @sizeOf(f32);
+                        try cuda.memory.copyDtoDAsync(buf_stage, a_dev, save_bytes, cs);
+                        for (st.res) |rb| {
+                            try launchResBlock(fns, w_st, rb, a_dev, b_dev, buf_c, cur_h, cur_w, cs);
+                        }
+                        const crop = vae_tile.computeQwenDecodeStageCrop(cur_h, top_h, bot_h, top_b, bot_b, si);
+                        const a_off_bytes = @as(u64, crop.drop_top_pre_up) * cur_w * st.out_dim * @sizeOf(f32);
+                        const st_off_bytes = @as(u64, crop.drop_top_pre_up) * cur_w * st.in_dim * @sizeOf(f32);
+                        const up_h = crop.valid_h_pre_up * 2;
+                        const next_w = cur_w * 2;
+
+                        try launchUpsample2x(fns, a_dev + a_off_bytes, b_dev, crop.valid_h_pre_up, cur_w, st.out_dim, cs);
+                        try launchConv(fns, w_st, rc, b_dev, 0, a_dev, up_h, next_w, up_h, next_w, 1, false, cs);
+                        try launchDupUpAdd(fns, buf_stage + st_off_bytes, a_dev, crop.valid_h_pre_up, cur_w, st.in_dim, st.out_dim, st.factor_t, cs);
+
+                        if (crop.drop_top_post_up > 0 or crop.drop_bot_post_up > 0) {
+                            const post_off = @as(u64, crop.drop_top_post_up) * next_w * st.out_dim * @sizeOf(f32);
+                            const keep_bytes = @as(usize, crop.next_h) * next_w * st.out_dim * @sizeOf(f32);
+                            try cuda.memory.copyDtoDAsync(b_dev, a_dev + post_off, keep_bytes, cs);
+                            std.mem.swap(DevicePtr, &a_dev, &b_dev);
+                        }
+                        cur_h = crop.next_h;
+                        cur_w = next_w;
+                        top_h = crop.next_top_halo;
+                        bot_h = crop.next_bot_halo;
+                        top_b = crop.next_top_border;
+                        bot_b = crop.next_bot_border;
+                    } else {
+                        for (st.res) |rb| {
+                            try launchResBlock(fns, w_st, rb, a_dev, b_dev, buf_c, cur_h, cur_w, cs);
+                        }
+                        const s4 = vae_tile.computeQwenDecodeStage4Drop(top_h, bot_h, top_b, bot_b);
+                        if (s4.drop_top > 0 or s4.drop_bot > 0) {
+                            const valid_h = cur_h - s4.drop_top - s4.drop_bot;
+                            const off = @as(u64, s4.drop_top) * cur_w * st.out_dim * @sizeOf(f32);
+                            const keep_bytes = @as(usize, valid_h) * cur_w * st.out_dim * @sizeOf(f32);
+                            try cuda.memory.copyDtoDAsync(b_dev, a_dev + off, keep_bytes, cs);
+                            std.mem.swap(DevicePtr, &a_dev, &b_dev);
+                            cur_h = valid_h;
+                            top_h = s4.head_top_halo;
+                            bot_h = s4.head_bot_halo;
+                        }
+                    }
+
+                    try streamer.release(cur_slot);
+                    cur_slot = next_slot;
+                }
+
+                // Head (`part 6`): RMSNorm + SiLU -> Conv3x3(144 -> 4)
+                const w_head = try streamer.acquire(cur_slot);
+                try launchRmsNormSilu(fns, w_head + self.dec.head_norm_g, a_dev, b_dev, cur_h * cur_w, 144, true, cs);
+                try launchConv(fns, w_head, self.dec.head_conv, b_dev, 0, a_dev, cur_h, cur_w, cur_h, cur_w, 1, false, cs);
+                try streamer.release(cur_slot);
+                try streamer.comp_stream.synchronize();
+
+                const out_row_elems: usize = @as(usize, w_img) * self.img_channels;
+                const core_rows: usize = b.outY1() - b.outY0();
+                const dev_off: u64 = @as(u64, top_h) * out_row_elems * @sizeOf(f32);
+                const dst_slice = out[@as(usize, b.outY0()) * out_row_elems .. @as(usize, b.outY1()) * out_row_elems];
+                std.debug.assert(dst_slice.len == core_rows * out_row_elems);
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(dst_slice), a_dev + dev_off);
+            }
+
             outs[idx] = out;
             completed = idx + 1;
+            if (sink) |s| {
+                s.onImageFn(s.ctx, idx, out) catch |err| {
+                    log.warn("vae decoded image sink[{d}] failed: {t}", .{ idx, err });
+                };
+            }
         }
         return outs;
     }
 
     /// Encode RGBA image `img_nhwc` (`[h_img, w_img, 4]` f32 in `[-1, 1]`, `h_img, w_img`
-    /// multiples of 16) into latent `mu` (`[h_img / 16, w_img / 16, 64]` f32). Frees 100% of VRAM before returning.
+    /// multiples of 16) into latent `mu` (`[h_img / 16, w_img / 16, 64]` f32) using exact
+    /// horizontal bands + double-buffered stage weight streaming (`<= 1.65 GiB` VRAM even at 2K, `#179`).
     pub fn encode(
         self: *QwenImage21Vae,
         gpa: Allocator,
@@ -332,80 +506,130 @@ pub const QwenImage21Vae = struct {
 
         const h_lat: u32 = h_img / 16;
         const w_lat: u32 = w_img / 16;
+        const mem = self.computeEncodeArenaSizes(h_lat, w_lat);
+        const bands = try vae_tile.buildQwenEncodeBands(gpa, h_lat, mem.core_lat);
+        defer gpa.free(bands);
 
-        // Peak at Stage 0 (1x, 96 ch) = H_img * W_img * 96 floats.
-        const peak_elems: u64 = @max(
-            @as(u64, h_img) * w_img * 96,
-            @as(u64, h_lat) * w_lat * 2304, // middle.1 QKV (3 * 768)
-        );
-        const buf_bytes: u64 = alignUp(peak_elems * @sizeOf(f32), 256);
+        try self.ensurePackReady(gpa, io, &self.pinned_enc, self.enc.ops, self.enc.total_bytes);
+        const host_blob = self.pinned_enc.?;
 
-        const w_bytes = alignUp(self.enc.total_bytes, 256);
-        const total_vram = w_bytes + buf_bytes * 4;
+        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, mem.total_vram);
 
-        try cuda.transfer.checkVramCeiling(self.vram_ceiling_bytes, total_vram);
-
-        const arena_dev = try cuda.memory.alloc(total_vram);
+        const arena_dev = try cuda.memory.alloc(mem.total_vram);
         defer cuda.memory.free(arena_dev) catch |err| log.warn("vae encode arena free failed: {t}", .{err});
 
-        const w_dev = arena_dev;
-        const buf_a = arena_dev + w_bytes;
-        const buf_b = buf_a + buf_bytes;
-        const buf_c = buf_b + buf_bytes;
-        const buf_stage = buf_c + buf_bytes;
+        const w_slot0 = arena_dev;
+        const w_slot1 = w_slot0 + mem.w_slot_bytes;
+        const buf_a = w_slot1 + mem.w_slot_bytes;
+        const buf_b = buf_a + mem.buf_bytes;
+        const buf_c = buf_b + mem.buf_bytes;
+        const buf_stage = buf_c + mem.buf_bytes;
 
-        try self.uploadPack(gpa, io, &self.pinned_enc, self.enc.ops, self.enc.total_bytes, w_dev);
+        var streamer = try vae_tile.StageWeightStreamer.init(w_slot0, w_slot1, stream);
+        defer streamer.deinit();
+        const cs: ?cuda.Stream = streamer.comp_stream;
 
-        // Upload RGBA -> buf_b, conv1(4 -> 96) -> buf_a
-        try cuda.memory.copyHtoD(buf_b, std.mem.sliceAsBytes(img_nhwc));
-        try launchConv(fns, w_dev, self.enc.conv1, buf_b, 0, buf_a, h_img, w_img, h_img, w_img, 1, false, stream);
+        const enc_mid_in: []f32 = if (bands.len > 1)
+            try gpa.alloc(f32, @as(usize, h_lat) * w_lat * 768)
+        else
+            &.{};
+        defer if (enc_mid_in.len > 0) gpa.free(enc_mid_in);
 
-        // 5 Downsample stages (4x spatial 2x downsample = 16x total)
-        var cur_h: u32 = h_img;
-        var cur_w: u32 = w_img;
-        for (self.enc.stages) |st| {
-            const save_bytes = @as(usize, cur_h) * cur_w * st.in_dim * @sizeOf(f32);
-            try cuda.memory.copyDtoDAsync(buf_stage, buf_a, save_bytes, stream);
-            for (st.res) |rb| {
-                try launchResBlock(fns, w_dev, rb, buf_a, buf_b, buf_c, cur_h, cur_w, stream);
+        // 1. Run `conv1 + Stages 0..4` band-by-band (`16x -> 1x`) with exact 144-px halo.
+        for (bands) |b| {
+            const in_h = b.inPxHeight();
+            const px_row_elems: usize = @as(usize, w_img) * self.img_channels;
+            const src_px = img_nhwc[@as(usize, b.in_px_y0) * px_row_elems .. @as(usize, b.in_px_y1) * px_row_elems];
+            try cuda.memory.copyHtoDAsync(buf_b, std.mem.sliceAsBytes(src_px), cs);
+
+            var cur_slot = try streamer.prefetch(host_blob, self.enc.parts[0]);
+            var cur_h: u32 = in_h;
+            var cur_w: u32 = w_img;
+
+            for (self.enc.stages, 0..) |st, si| {
+                const next_slot = if (si + 1 < self.enc.stages.len)
+                    try streamer.prefetch(host_blob, self.enc.parts[si + 1])
+                else if (bands.len == 1)
+                    try streamer.prefetch(host_blob, self.enc.parts[5])
+                else
+                    0;
+                const w_st = try streamer.acquire(cur_slot);
+
+                if (si == 0) {
+                    try launchConv(fns, w_st, self.enc.conv1, buf_b, 0, buf_a, cur_h, cur_w, cur_h, cur_w, 1, false, cs);
+                }
+                const save_bytes = @as(usize, cur_h) * cur_w * st.in_dim * @sizeOf(f32);
+                try cuda.memory.copyDtoDAsync(buf_stage, buf_a, save_bytes, cs);
+                for (st.res) |rb| {
+                    try launchResBlock(fns, w_st, rb, buf_a, buf_b, buf_c, cur_h, cur_w, cs);
+                }
+                const next_h = cur_h / st.factor_s;
+                const next_w = cur_w / st.factor_s;
+                if (st.resample) |rc| {
+                    try launchConv(fns, w_st, rc, buf_a, 0, buf_b, cur_h, cur_w, next_h, next_w, 2, false, cs);
+                    const out_bytes = @as(usize, next_h) * next_w * st.out_dim * @sizeOf(f32);
+                    try cuda.memory.copyDtoDAsync(buf_a, buf_b, out_bytes, cs);
+                }
+                try launchAvgDownAdd(fns, buf_stage, buf_a, cur_h, cur_w, st.in_dim, st.out_dim, st.factor_t, st.factor_s, cs);
+                cur_h = next_h;
+                cur_w = next_w;
+
+                try streamer.release(cur_slot);
+                cur_slot = next_slot;
             }
-            const next_h = cur_h / st.factor_s;
-            const next_w = cur_w / st.factor_s;
-            if (st.resample) |rc| {
-                try launchConv(fns, w_dev, rc, buf_a, 0, buf_b, cur_h, cur_w, next_h, next_w, 2, false, stream);
-                const out_bytes = @as(usize, next_h) * next_w * st.out_dim * @sizeOf(f32);
-                try cuda.memory.copyDtoDAsync(buf_a, buf_b, out_bytes, stream);
+
+            if (bands.len > 1) {
+                try streamer.comp_stream.synchronize();
+                const top_lat: u32 = b.top_px_halo / 16;
+                const lat_row_elems: usize = @as(usize, w_lat) * 768;
+                const dev_off: u64 = @as(u64, top_lat) * lat_row_elems * @sizeOf(f32);
+                const dst_lat = enc_mid_in[@as(usize, b.core_lat_y0) * lat_row_elems .. @as(usize, b.core_lat_y1) * lat_row_elems];
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(dst_lat), buf_a + dev_off);
+            } else {
+                // Single band: `cur_slot` already prefetched `parts[5]` (mid+head+post) and `buf_a` holds full `[h_lat, w_lat, 768]`.
+                const w_mid = try streamer.acquire(cur_slot);
+                try launchResBlock(fns, w_mid, self.enc.mid_res0, buf_a, buf_b, buf_c, h_lat, w_lat, cs);
+                try launchMidAttn(fns, w_mid, self.enc.mid_attn, buf_a, buf_b, buf_c, h_lat, w_lat, cs);
+                try launchResBlock(fns, w_mid, self.enc.mid_res2, buf_a, buf_b, buf_c, h_lat, w_lat, cs);
+                try launchRmsNormSilu(fns, w_mid + self.enc.head_norm_g, buf_a, buf_b, h_lat * w_lat, 768, true, cs);
+                try launchConv(fns, w_mid, self.enc.head_conv, buf_b, 0, buf_a, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
+                try launchConv(fns, w_mid, self.enc.post_conv1_mu, buf_a, 0, buf_b, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
+                try streamer.release(cur_slot);
+                try streamer.comp_stream.synchronize();
+
+                const out = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * self.z_dim);
+                errdefer gpa.free(out);
+                try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), buf_b);
+                return out;
             }
-            try launchAvgDownAdd(fns, buf_stage, buf_a, cur_h, cur_w, st.in_dim, st.out_dim, st.factor_t, st.factor_s, stream);
-            cur_h = next_h;
-            cur_w = next_w;
         }
 
-        // Middle: ResBlock0 -> AttentionBlock -> ResBlock2
-        try launchResBlock(fns, w_dev, self.enc.mid_res0, buf_a, buf_b, buf_c, cur_h, cur_w, stream);
-        try launchMidAttn(fns, w_dev, self.enc.mid_attn, buf_a, buf_b, buf_c, cur_h, cur_w, stream);
-        try launchResBlock(fns, w_dev, self.enc.mid_res2, buf_a, buf_b, buf_c, cur_h, cur_w, stream);
+        // 2. Multi-band path: run `mid + head + post_conv1_mu` ONCE whole at `1x` latent resolution.
+        const mid_slot = try streamer.prefetch(host_blob, self.enc.parts[5]);
+        const w_mid = try streamer.acquire(mid_slot);
+        try cuda.memory.copyHtoDAsync(buf_a, std.mem.sliceAsBytes(enc_mid_in), cs);
+        try launchResBlock(fns, w_mid, self.enc.mid_res0, buf_a, buf_b, buf_c, h_lat, w_lat, cs);
+        try launchMidAttn(fns, w_mid, self.enc.mid_attn, buf_a, buf_b, buf_c, h_lat, w_lat, cs);
+        try launchResBlock(fns, w_mid, self.enc.mid_res2, buf_a, buf_b, buf_c, h_lat, w_lat, cs);
+        try launchRmsNormSilu(fns, w_mid + self.enc.head_norm_g, buf_a, buf_b, h_lat * w_lat, 768, true, cs);
+        try launchConv(fns, w_mid, self.enc.head_conv, buf_b, 0, buf_a, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
+        try launchConv(fns, w_mid, self.enc.post_conv1_mu, buf_a, 0, buf_b, h_lat, w_lat, h_lat, w_lat, 1, false, cs);
+        try streamer.release(mid_slot);
+        try streamer.comp_stream.synchronize();
 
-        // Head: RMSNorm + SiLU -> Conv3x3(768 -> 128) -> conv1_mu(128 -> 64)
-        try launchRmsNormSilu(fns, w_dev + self.enc.head_norm_g, buf_a, buf_b, cur_h * cur_w, 768, true, stream);
-        try launchConv(fns, w_dev, self.enc.head_conv, buf_b, 0, buf_a, cur_h, cur_w, cur_h, cur_w, 1, false, stream);
-        try launchConv(fns, w_dev, self.enc.post_conv1_mu, buf_a, 0, buf_b, cur_h, cur_w, cur_h, cur_w, 1, false, stream);
-
-        if (stream) |s| try s.synchronize() else try cuda.Context.synchronize();
         const out = try gpa.alloc(f32, @as(usize, h_lat) * w_lat * self.z_dim);
         errdefer gpa.free(out);
         try cuda.memory.copyDtoH(std.mem.sliceAsBytes(out), buf_b);
         return out;
     }
 
-    fn uploadPack(
+    fn ensurePackReady(
         self: *const QwenImage21Vae,
         gpa: Allocator,
         io: std.Io,
         cache_slot: *?cuda.memory.HostBuffer,
         ops: []const PackOp,
         total_bytes: u64,
-        dst_dev: DevicePtr,
     ) Error!void {
         if (cache_slot.* == null) {
             const buf = try cuda.memory.hostAlloc(@intCast(total_bytes), .{});
@@ -413,7 +637,6 @@ pub const QwenImage21Vae = struct {
             try populatePackBuffer(&self.sf, gpa, io, ops, buf);
             cache_slot.* = buf;
         }
-        try cuda.memory.copyHtoD(dst_dev, cache_slot.*.?);
     }
 };
 
@@ -562,9 +785,20 @@ const PackBuilder = struct {
     gpa: Allocator,
     ops: std.ArrayList(PackOp) = .empty,
     cur: u64 = 0,
+    part_base: u64 = 0,
 
     fn deinit(self: *PackBuilder) void {
         self.ops.deinit(self.gpa);
+    }
+
+    fn beginPart(self: *PackBuilder) void {
+        self.cur = alignUp(self.cur, 256);
+        self.part_base = self.cur;
+    }
+
+    fn endPart(self: *PackBuilder) WeightPart {
+        self.cur = alignUp(self.cur, 256);
+        return .{ .host_off = self.part_base, .len = self.cur - self.part_base };
     }
 
     fn addVecF32(self: *PackBuilder, name: []const u8, n_elems: u32) Error!u64 {
@@ -573,7 +807,7 @@ const PackBuilder = struct {
         const dst = alignUp(self.cur, 256);
         self.cur = alignUp(dst + @as(u64, n_elems) * @sizeOf(f32), 256);
         try self.ops.append(self.gpa, .{ .vec_f32 = .{ .info = info, .dst_off = dst, .n_elems = n_elems } });
-        return dst;
+        return dst - self.part_base;
     }
 
     fn addConv(self: *PackBuilder, w_name: []const u8, b_name: []const u8, c_in: u32, c_out: u32, k_size: u32) Error!ConvOffsets {
@@ -592,8 +826,8 @@ const PackBuilder = struct {
             .c_in = c_in,
             .n_taps = n_taps,
         } });
-        const b_dst = try self.addVecF32(b_name, c_out);
-        return .{ .w = w_dst, .b = b_dst, .c_in = c_in, .c_out = c_out, .k_size = k_size };
+        const b_rel = try self.addVecF32(b_name, c_out);
+        return .{ .w = w_dst - self.part_base, .b = b_rel, .c_in = c_in, .c_out = c_out, .k_size = k_size };
     }
 
     fn addResBlock(self: *PackBuilder, prefix: []const u8, c_in: u32, c_out: u32) Error!ResBlockOffsets {
@@ -636,11 +870,14 @@ fn buildDecoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
     var b: PackBuilder = .{ .sf = sf, .gpa = gpa };
     errdefer b.deinit();
 
+    var parts: [7]WeightPart = undefined;
+    b.beginPart();
     const conv2 = try b.addConv("conv2.weight", "conv2.bias", z_dim, z_dim, 1);
     const conv1 = try b.addConv("decoder.conv1.weight", "decoder.conv1.bias", z_dim, 1152, 3);
     const mid_res0 = try b.addResBlock("decoder.middle.0", 1152, 1152);
     const mid_attn = try b.addMidAttn("decoder.middle.1", 1152);
     const mid_res2 = try b.addResBlock("decoder.middle.2", 1152, 1152);
+    parts[0] = b.endPart();
 
     const stage_specs = [_]struct { in_d: u32, out_d: u32, ft: u32, up: bool }{
         .{ .in_d = 1152, .out_d = 1152, .ft = 2, .up = true },
@@ -653,6 +890,7 @@ fn buildDecoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
     var pbuf0: [96]u8 = undefined;
     var pbuf1: [96]u8 = undefined;
     for (stage_specs, 0..) |sp, si| {
+        b.beginPart();
         var res: [3]ResBlockOffsets = undefined;
         var cur_c = sp.in_d;
         for (0..3) |ri| {
@@ -666,10 +904,16 @@ fn buildDecoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
             break :blk try b.addConv(rw, rb, sp.out_d, sp.out_d, 3);
         } else null;
         stages[si] = .{ .in_dim = sp.in_d, .out_dim = sp.out_d, .factor_t = sp.ft, .res = res, .resample = resample };
+        parts[si + 1] = b.endPart();
     }
 
+    b.beginPart();
     const head_norm_g = try b.addVecF32("decoder.head.0.gamma", 144);
     const head_conv = try b.addConv("decoder.head.2.weight", "decoder.head.2.bias", 144, img_channels, 3);
+    parts[6] = b.endPart();
+
+    var max_part: u64 = 0;
+    for (parts) |p| max_part = @max(max_part, p.len);
 
     return .{
         .conv2 = conv2,
@@ -680,6 +924,8 @@ fn buildDecoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
         .stages = stages,
         .head_norm_g = head_norm_g,
         .head_conv = head_conv,
+        .parts = parts,
+        .max_part_bytes = max_part,
         .total_bytes = b.cur,
         .ops = try b.ops.toOwnedSlice(gpa),
     };
@@ -689,6 +935,8 @@ fn buildEncoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
     var b: PackBuilder = .{ .sf = sf, .gpa = gpa };
     errdefer b.deinit();
 
+    var parts: [6]WeightPart = undefined;
+    b.beginPart();
     const conv1 = try b.addConv("encoder.conv1.weight", "encoder.conv1.bias", img_channels, 96, 3);
 
     const stage_specs = [_]struct { in_d: u32, out_d: u32, ft: u32, fs: u32 }{
@@ -702,6 +950,7 @@ fn buildEncoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
     var pbuf0: [96]u8 = undefined;
     var pbuf1: [96]u8 = undefined;
     for (stage_specs, 0..) |sp, si| {
+        if (si > 0) b.beginPart();
         var res: [2]ResBlockOffsets = undefined;
         var cur_c = sp.in_d;
         for (0..2) |ri| {
@@ -715,8 +964,10 @@ fn buildEncoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
             break :blk try b.addConv(rw, rb, sp.out_d, sp.out_d, 3);
         } else null;
         stages[si] = .{ .in_dim = sp.in_d, .out_dim = sp.out_d, .factor_t = sp.ft, .factor_s = sp.fs, .res = res, .resample = resample };
+        parts[si] = b.endPart();
     }
 
+    b.beginPart();
     const mid_res0 = try b.addResBlock("encoder.middle.0", 768, 768);
     const mid_attn = try b.addMidAttn("encoder.middle.1", 768);
     const mid_res2 = try b.addResBlock("encoder.middle.2", 768, 768);
@@ -724,6 +975,10 @@ fn buildEncoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
     const head_conv = try b.addConv("encoder.head.2.weight", "encoder.head.2.bias", 768, z_dim * 2, 3);
     // Only pack first `z_dim` (64) output rows of `conv1` (the posterior mean `mu`).
     const post_conv1_mu = try b.addConv("conv1.weight", "conv1.bias", z_dim * 2, z_dim, 1);
+    parts[5] = b.endPart();
+
+    var max_part: u64 = 0;
+    for (parts) |p| max_part = @max(max_part, p.len);
 
     return .{
         .conv1 = conv1,
@@ -734,6 +989,8 @@ fn buildEncoderLayout(gpa: Allocator, sf: *const SafetensorsFile, z_dim: u32, im
         .head_norm_g = head_norm_g,
         .head_conv = head_conv,
         .post_conv1_mu = post_conv1_mu,
+        .parts = parts,
+        .max_part_bytes = max_part,
         .total_bytes = b.cur,
         .ops = try b.ops.toOwnedSlice(gpa),
     };

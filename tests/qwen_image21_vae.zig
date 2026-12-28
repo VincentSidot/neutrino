@@ -161,6 +161,118 @@ test "Lot 2: Qwen-Image-2.1 RGBA VAE decode and encode match ComfyUI and stay ep
     }
 
     // -------------------------------------------------------------------------
+    // 3b. #179 Exact monolithic-vs-banded parity (same latent!) + 2K peak VRAM <= 2.0 GiB
+    //     for BOTH Qwen-Image-2.1 VAE and Flux.2 VAE!
+    // -------------------------------------------------------------------------
+    {
+        const two_gib: u64 = 2 * 1024 * 1024 * 1024;
+        // Build a structured high-contrast 1024x1024 latent (gradients + high-freq ripples)
+        const z_q = try gpa.alloc(f32, 64 * 64 * 64);
+        defer gpa.free(z_q);
+        for (0..64) |y| {
+            for (0..64) |x| {
+                const yf = @as(f32, @floatFromInt(y)) / 64.0;
+                const xf = @as(f32, @floatFromInt(x)) / 64.0;
+                for (0..64) |c| {
+                    const cf = @as(f32, @floatFromInt(c)) * 0.27;
+                    z_q[(y * 64 + x) * 64 + c] = 0.8 * @sin(xf * 9.0 + cf) * @cos(yf * 7.0 - cf) + 0.3 * (xf - yf);
+                }
+            }
+        }
+        const img_q_banded = try vae.decode(gpa, io, &fns, z_q, 64, 64, null);
+        defer gpa.free(img_q_banded);
+        vae.band_buf_cap_bytes = 2 * 1024 * 1024 * 1024;
+        const img_q_mono = try vae.decode(gpa, io, &fns, z_q, 64, 64, null);
+        defer gpa.free(img_q_mono);
+        vae.band_buf_cap_bytes = image_gen.vae.max_band_buf_bytes;
+
+        var mse_q: f64 = 0;
+        var max_q: f64 = 0;
+        for (img_q_banded, img_q_mono) |a, b| {
+            const d: f64 = @abs(@as(f64, a) - @as(f64, b));
+            mse_q += d * d;
+            if (d > max_q) max_q = d;
+        }
+        mse_q /= @as(f64, @floatFromInt(img_q_banded.len));
+        // Qwen VAE output is in [-1, 1] (dynamic range 2.0) -> PSNR = 10*log10(4.0 / mse).
+        const psnr_q: f64 = if (mse_q <= 1e-18) 120.0 else 10.0 * @log10(4.0 / mse_q);
+        const q_est_1k = vae.estimateDecodeVramBytes(64, 64);
+        const q_est_2k = vae.estimateDecodeVramBytes(128, 128);
+        const q_est_169 = vae.estimateDecodeVramBytes(96, 172);
+        std.debug.print(
+            "[#179 Qwen2.1 VAE] banded vs mono 1024x1024: PSNR={d:.2} dB max_err={e:.2} | VRAM est: 1K={d} MiB, 2048x2048={d} MiB, 2752x1536={d} MiB\n",
+            .{ psnr_q, max_q, q_est_1k >> 20, q_est_2k >> 20, q_est_169 >> 20 },
+        );
+        try testing.expect(psnr_q >= 60.0);
+        try testing.expect(q_est_2k <= two_gib);
+        try testing.expect(q_est_169 <= two_gib);
+
+        // Flux.2 VAE: monolithic vs tiled on the EXACT SAME 1024x1024 latent + 2K VRAM check!
+        const flux2_path = "/home/vsidot/probe/ComfyUI/models/vae/flux2-vae.safetensors";
+        var flux2 = try image_gen.Flux2Vae.open(gpa, io, flux2_path);
+        defer flux2.deinit();
+
+        const z_f = try gpa.alloc(f32, 128 * 64 * 64);
+        defer gpa.free(z_f);
+        for (0..128) |c| {
+            const cf = @as(f32, @floatFromInt(c)) * 0.19;
+            for (0..64) |y| {
+                const yf = @as(f32, @floatFromInt(y)) / 64.0;
+                for (0..64) |x| {
+                    const xf = @as(f32, @floatFromInt(x)) / 64.0;
+                    z_f[(c * 64 + y) * 64 + x] = 0.6 * @sin(xf * 8.0 + cf) * @cos(yf * 6.0 - cf) + 0.25 * (xf + yf - 1.0);
+                }
+            }
+        }
+        const tf0 = std.Io.Timestamp.now(io, .awake);
+        const img_f_tiled = try flux2.decode(gpa, io, &fns, z_f, 64, 64, null);
+        defer gpa.free(img_f_tiled);
+        const tf1 = std.Io.Timestamp.now(io, .awake);
+        const f_tiled_ms = @as(f64, @floatFromInt(tf0.durationTo(tf1).nanoseconds)) / 1e6;
+
+        flux2.tile_lat_limit = 64;
+        const tf2 = std.Io.Timestamp.now(io, .awake);
+        const img_f_mono = try flux2.decode(gpa, io, &fns, z_f, 64, 64, null);
+        defer gpa.free(img_f_mono);
+        const tf3 = std.Io.Timestamp.now(io, .awake);
+        const f_mono_ms = @as(f64, @floatFromInt(tf2.durationTo(tf3).nanoseconds)) / 1e6;
+        flux2.tile_lat_limit = image_gen.flux2_vae.max_tile_lat;
+
+        var mse_f: f64 = 0;
+        var max_f: f64 = 0;
+        for (img_f_tiled, img_f_mono) |a, b| {
+            const d: f64 = @abs(@as(f64, a) - @as(f64, b));
+            mse_f += d * d;
+            if (d > max_f) max_f = d;
+        }
+        mse_f /= @as(f64, @floatFromInt(img_f_tiled.len));
+        const psnr_f: f64 = if (mse_f <= 1e-18) 120.0 else 10.0 * @log10(1.0 / mse_f);
+        const f_est_1k = flux2.estimateDecodeVramBytes(64, 64);
+        const f_est_2k = flux2.estimateDecodeVramBytes(128, 128);
+        const f_est_169 = flux2.estimateDecodeVramBytes(96, 172);
+
+        // Also run a real 2048x2048 decode on Flux2 VAE to verify bounded VRAM + 0 MiB leak!
+        const z_f2k = try gpa.alloc(f32, 128 * 128 * 128);
+        defer gpa.free(z_f2k);
+        @memset(z_f2k, 0.05);
+        const tf4 = std.Io.Timestamp.now(io, .awake);
+        const img_f2k = try flux2.decode(gpa, io, &fns, z_f2k, 128, 128, null);
+        defer gpa.free(img_f2k);
+        const tf5 = std.Io.Timestamp.now(io, .awake);
+        const f_2k_ms = @as(f64, @floatFromInt(tf4.durationTo(tf5).nanoseconds)) / 1e6;
+        const vram_f_end = try usedVramMiB();
+
+        std.debug.print(
+            "[#179 Flux2 VAE] tiled vs mono 1024x1024: PSNR={d:.2} dB max_err={e:.2} | tiled={d:.1} ms vs mono={d:.1} ms | 2048x2048={d:.1} ms | VRAM est: 1K={d} MiB, 2048x2048={d} MiB, 2752x1536={d} MiB | end_VRAM_delta={d:.2} MiB\n",
+            .{ psnr_f, max_f, f_tiled_ms, f_mono_ms, f_2k_ms, f_est_1k >> 20, f_est_2k >> 20, f_est_169 >> 20, vram_f_end - vram_base },
+        );
+        try testing.expect(f_est_2k <= two_gib);
+        try testing.expect(f_est_169 <= two_gib);
+        try testing.expect(vram_f_end - vram_base < 16.0);
+        try testing.expect(psnr_f >= 45.0);
+    }
+
+    // -------------------------------------------------------------------------
     // 4. Optional offline linear-preview calibration dump (`tools/fit_preview_linear.py`, `#171`).
     // Runs only when `zig-out/preview_cal/run_dump.flag` exists.
     // -------------------------------------------------------------------------

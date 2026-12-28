@@ -338,13 +338,17 @@ pub fn handleScore(
             };
 
             const stats = backend.generate(prompt_ids, gen_opts, null, null, &img_slice) catch |err| {
-                log.err("vision score #{d} img {d} clause {d} failed: {t}", .{ req_id, img_idx, idx, err });
+                log.warn("vision score #{d} img {d} clause {d} failed: {t}", .{ req_id, img_idx, idx, err });
+                const status: std.http.Status = switch (err) {
+                    error.ContextExceeded, error.EmptyPrompt => .bad_request,
+                    else => .internal_server_error,
+                };
                 const msg = switch (err) {
                     error.ContextExceeded => "prompt exceeds max_ctx",
                     error.EmptyPrompt => "empty prompt",
                     else => "vision scoring failed",
                 };
-                try transport.respondError(req, .bad_request, msg);
+                try transport.respondError(req, status, msg);
                 return;
             };
 
@@ -526,13 +530,17 @@ pub fn handleScoreBackend(
 
         const raw_scores = try ra.alloc(llm_backend.VisionClauseScore, decoded.len * payload.clauses.len);
         backend.scoreVisionBatch(ra, decoded, payload.clauses, raw_scores) catch |err| {
-            log.err("vision score #{d} failed: {t}", .{ req_id, err });
+            log.warn("vision score #{d} failed: {t}", .{ req_id, err });
+            const status: std.http.Status = switch (err) {
+                error.ContextExceeded, error.EmptyPrompt => .bad_request,
+                else => .internal_server_error,
+            };
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 error.EmptyPrompt => "empty prompt",
                 else => "vision scoring failed",
             };
-            try transport.respondError(req, .bad_request, msg);
+            try transport.respondError(req, status, msg);
             return;
         };
 

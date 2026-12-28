@@ -112,6 +112,7 @@ const ActiveLlm = union(enum) {
     nemochonk: *nemochonk_backend.NemoChonkBackend,
     qwen4: *Qwen4Slot,
     glimmer: *glimmer_backend.GlimmerBackend,
+    custom: LlmBackend,
 
     fn asBackend(self: ActiveLlm) ?LlmBackend {
         return switch (self) {
@@ -119,6 +120,7 @@ const ActiveLlm = union(enum) {
             .nemochonk => |nc| nc.asLlmBackend(),
             .qwen4 => |q| if (comptime scheduler.is_multi_client) q.adapter.asLlmBackend() else null,
             .glimmer => |gl| gl.asLlmBackend(),
+            .custom => |b| b,
         };
     }
 };
@@ -183,6 +185,7 @@ pub const ModelManagerBackend = struct {
         .unloadModel = unloadModelImpl,
         .ensureModelLoaded = ensureModelLoadedImpl,
         .releaseModel = releaseModelImpl,
+        .hasHook = hasHookImpl,
     };
 
     /// Creates a heap-allocated `ModelManagerBackend` (stable pointer for `VramArbiter`
@@ -477,6 +480,7 @@ pub const ModelManagerBackend = struct {
             .nemochonk => |nc| nc.deinit(),
             .qwen4 => |q| q.stopAndDeinit(self.gpa),
             .glimmer => |gl| gl.deinit(),
+            .custom => {},
         }
 
         // Reclaim Linux file page cache of unloaded weights so RAM stays bounded on 64 GiB hosts.
@@ -686,6 +690,14 @@ pub const ModelManagerBackend = struct {
         };
     }
 
+    /// Installs a custom in-memory `LlmBackend` for host unit tests without GPU weights (`#175`).
+    pub fn setCustomActiveForTest(self: *ModelManagerBackend, backend: LlmBackend) void {
+        self.state_mu.lockUncancelable(self.io);
+        defer self.state_mu.unlock(self.io);
+        self.active = .{ .custom = backend };
+        self.active_id = backend.modelName();
+    }
+
     /// Acquires a short snapshot of the active backend (caller must hold `in_flight` lease
     /// or `lifecycle_mu` for blocking operations).
     fn activeBackend(self: *ModelManagerBackend) ?LlmBackend {
@@ -725,12 +737,30 @@ pub const ModelManagerBackend = struct {
         self.state_mu.lockUncancelable(self.io);
         const b = self.active.asBackend();
         self.state_mu.unlock(self.io);
-        if (b) |active| return active.capabilities();
+        if (b) |active| {
+            var caps = active.capabilities();
+            const can_vqa = active.hasVision() and caps.vqa_score and (active.hasScoreVisionHook() or active.qwen4Tokenizer() != null);
+            caps.vqa_score = can_vqa;
+            caps.vqa_score_batch = can_vqa and caps.vqa_score_batch;
+            return caps;
+        }
         return .{
             .vram_arbiter = true,
             .cache_control = true,
             .concurrent_http = true,
             .max_slots = 1,
+        };
+    }
+
+    fn hasHookImpl(ptr: *anyopaque, hook: llm_backend.OptionalHook) bool {
+        const b = cast(ptr).activeBackend() orelse return false;
+        return switch (hook) {
+            .prefill_multimodal => b.hasMultimodalPrefill(),
+            .score_vision => b.hasScoreVisionHook(),
+            .score_vision_batch => b.hasScoreVisionBatchHook(),
+            .step_speculative => b.vtable.stepSpeculative != null,
+            .snapshot_prefix => b.vtable.snapshotPrefix != null,
+            .restore_prefix => b.vtable.restorePrefix != null,
         };
     }
 

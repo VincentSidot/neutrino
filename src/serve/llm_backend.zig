@@ -296,6 +296,17 @@ pub const ModelLease = struct {
     }
 };
 
+/// Optional `LlmBackend` hooks that wrapper backends (`ModelManagerBackend`) must report
+/// dynamically based on the currently loaded model (`#175`).
+pub const OptionalHook = enum {
+    prefill_multimodal,
+    score_vision,
+    score_vision_batch,
+    step_speculative,
+    snapshot_prefix,
+    restore_prefix,
+};
+
 /// Thin host-side polymorphic interface over any LLM inference backend served by
 /// `neutrino-serve` (`#126`).
 pub const LlmBackend = struct {
@@ -380,6 +391,8 @@ pub const LlmBackend = struct {
         ensureModelLoaded: ?*const fn (ptr: *anyopaque, requested_model: ?[]const u8) ModelOpError!void = null,
         /// Optional release paired with `ensureModelLoaded` (`#148`).
         releaseModel: ?*const fn (ptr: *anyopaque) void = null,
+        /// Optional dynamic hook predicate for wrapper backends (`ModelManagerBackend`, `#175`).
+        hasHook: ?*const fn (ptr: *anyopaque, hook: OptionalHook) bool = null,
     };
 
     /// Returns static model metadata and default sampling parameters.
@@ -404,11 +417,12 @@ pub const LlmBackend = struct {
 
     /// True when multimodal vision inputs are enabled and `prefillMultimodal` is wired.
     pub fn hasVision(self: LlmBackend) bool {
-        return self.capabilities().vision and self.vtable.prefillMultimodal != null;
+        return self.capabilities().vision and self.hasMultimodalPrefill();
     }
 
-    /// True when the backend registered a `prefillMultimodal` hook.
+    /// True when the active backend supports `prefillMultimodal` (`#175`).
     pub fn hasMultimodalPrefill(self: LlmBackend) bool {
+        if (self.vtable.hasHook) |f| return f(self.ptr, .prefill_multimodal);
         return self.vtable.prefillMultimodal != null;
     }
 
@@ -600,9 +614,16 @@ pub const LlmBackend = struct {
         return f(self.ptr);
     }
 
-    /// True when the backend implements the unified `scoreVision` hook (`#131`).
+    /// True when the active backend implements the unified `scoreVision` hook (`#131`, `#175`).
     pub fn hasScoreVisionHook(self: LlmBackend) bool {
+        if (self.vtable.hasHook) |f| return f(self.ptr, .score_vision);
         return self.vtable.scoreVision != null;
+    }
+
+    /// True when the active backend implements the batched `scoreVisionBatch` hook (`#144`, `#175`).
+    pub fn hasScoreVisionBatchHook(self: LlmBackend) bool {
+        if (self.vtable.hasHook) |f| return f(self.ptr, .score_vision_batch);
+        return self.vtable.scoreVisionBatch != null;
     }
 
     /// Evaluates 1-pass `VQAScore` clauses against `image` via `vtable.scoreVision` (`#131`).

@@ -188,13 +188,35 @@ pub fn checkBearerAuth(auth_hdr: ?[]const u8, expected_key: []const u8) bool {
     return diff == 0;
 }
 
-/// Finds the first header matching `name` (ASCII case-insensitive), or `null`.
-pub fn findRequestHeader(req: *const std.http.Server.Request, name: []const u8) ?[]const u8 {
-    var it = req.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+/// Safe, non-looping header lookup on raw HTTP/1.1 head bytes (`#175`).
+/// Never assumes valid CRLF framing: strictly advances `pos` on every iteration
+/// and always terminates on arbitrary or corrupted byte slices.
+pub fn findHeaderInBytes(bytes: []const u8, name: []const u8) ?[]const u8 {
+    if (name.len == 0 or bytes.len < 4) return null;
+    const first_crlf = std.mem.findPosLinear(u8, bytes, 0, "\r\n") orelse return null;
+    var pos: usize = first_crlf + 2;
+    while (pos < bytes.len) {
+        const line_end = std.mem.findPosLinear(u8, bytes, pos, "\r\n") orelse break;
+        // Empty line marks end of HTTP header block (`\r\n\r\n`).
+        if (line_end == pos) break;
+        const line = bytes[pos..line_end];
+        pos = line_end + 2;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        const h_name = line[0..colon];
+        if (h_name.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(h_name, name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
     }
     return null;
+}
+
+/// Finds the first header matching `name` (ASCII case-insensitive), or `null`.
+/// Returns `null` if body reading has already started (preventing walks over
+/// overwritten `read_buf` body bytes, `#175`).
+pub fn findRequestHeader(req: *const std.http.Server.Request, name: []const u8) ?[]const u8 {
+    if (req.server.reader.state != .received_head) return null;
+    return findHeaderInBytes(req.head_buffer, name);
 }
 
 /// Copies a trimmed header value into caller-provided `buf` before body reads invalidate head strings.
@@ -206,6 +228,109 @@ pub fn copyRequestHeader(req: *const std.http.Server.Request, name: []const u8, 
     @memcpy(buf[0..n], trimmed[0..n]);
     return buf[0..n];
 }
+
+/// Copies a trimmed header value into `buf` only when it fits completely (`trimmed.len <= buf.len`).
+/// Values exceeding `buf.len` are ignored (`null`) rather than truncated into colliding IDs (`#175`).
+pub fn copyRequestHeaderExact(req: *const std.http.Server.Request, name: []const u8, buf: []u8) ?[]const u8 {
+    const val = findRequestHeader(req, name) orelse return null;
+    const trimmed = std.mem.trim(u8, val, " \t");
+    if (trimmed.len == 0 or trimmed.len > buf.len) return null;
+    @memcpy(buf[0..trimmed.len], trimmed);
+    return buf[0..trimmed.len];
+}
+
+/// Zero-CPU Linux peer-disconnect watcher (`#175`, `#177`):
+/// monitors a client socket with `poll(POLLRDHUP|POLLHUP|POLLERR|POLLIN)` while a long
+/// non-streaming or streaming GPU job runs, flipping `cancel_flag` as soon as the peer
+/// closes the connection, and exits cleanly via `eventfd` when `stop()` is called.
+pub const PeerDisconnectWatcher = struct {
+    wake_fd: std.posix.fd_t = -1,
+    client_fd: std.posix.fd_t = -1,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    thread: ?std.Thread = null,
+
+    /// Starts watching `client_fd` for peer close; no-op when `client_fd < 0` or on non-Linux.
+    pub fn start(client_fd: std.posix.fd_t, cancel_flag: *std.atomic.Value(bool)) PeerDisconnectWatcher {
+        if (comptime builtin.os.tag != .linux) return .{};
+        if (client_fd < 0) return .{};
+        const rc = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
+        const efd_signed: isize = @bitCast(rc);
+        if (efd_signed < 0) return .{};
+        const wake_fd: std.posix.fd_t = @intCast(efd_signed);
+        var self = PeerDisconnectWatcher{
+            .wake_fd = wake_fd,
+            .client_fd = client_fd,
+            .cancel_flag = cancel_flag,
+        };
+        self.thread = std.Thread.spawn(.{}, watchLoop, .{ client_fd, wake_fd, cancel_flag }) catch {
+            _ = std.os.linux.close(wake_fd);
+            return .{};
+        };
+        return self;
+    }
+
+    /// Signals the watcher to exit, joins the thread, and closes the `eventfd`.
+    pub fn stop(self: *PeerDisconnectWatcher) void {
+        if (comptime builtin.os.tag != .linux) return;
+        if (self.wake_fd >= 0) {
+            const one: u64 = 1;
+            _ = std.os.linux.write(self.wake_fd, std.mem.asBytes(&one), @sizeOf(u64));
+        }
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        if (self.wake_fd >= 0) {
+            _ = std.os.linux.close(self.wake_fd);
+            self.wake_fd = -1;
+        }
+    }
+
+    fn watchLoop(client_fd: std.posix.fd_t, wake_fd: std.posix.fd_t, cancel_flag: *std.atomic.Value(bool)) void {
+        const linux = std.os.linux;
+        const poll_rdhup: i16 = 0x2000;
+        var fds = [_]linux.pollfd{
+            .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = client_fd, .events = poll_rdhup | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            const rc = linux.poll(&fds, fds.len, -1);
+            const signed: isize = @bitCast(rc);
+            if (signed < 0) {
+                const err = linux.errno(rc);
+                if (err == .INTR) continue;
+                return;
+            }
+            if ((fds[0].revents & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.NVAL)) != 0) return;
+            if ((fds[1].revents & (poll_rdhup | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
+                cancel_flag.store(true, .release);
+                return;
+            }
+            if ((fds[1].revents & linux.POLL.IN) != 0) {
+                var peek: [1]u8 = undefined;
+                const prc = linux.recvfrom(client_fd, &peek, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+                const psigned: isize = @bitCast(prc);
+                if (psigned == 0) {
+                    // Clean FIN from peer.
+                    cancel_flag.store(true, .release);
+                    return;
+                }
+                if (psigned < 0) {
+                    const perr = linux.errno(prc);
+                    if (perr != .AGAIN and perr != .INTR) {
+                        cancel_flag.store(true, .release);
+                        return;
+                    }
+                } else {
+                    // Pipelined unread bytes present; drop POLL.IN to avoid busy-spin, keep watching RDHUP/HUP/ERR.
+                    fds[1].events = poll_rdhup | linux.POLL.HUP | linux.POLL.ERR;
+                }
+            }
+        }
+    }
+};
 
 /// Reads the full request body up to `max_bytes`, returning `null` if the body exceeds `max_bytes`.
 pub fn readBodyLimited(
@@ -445,4 +570,24 @@ test "StackFallback serves small buffers with zero heap allocations and spills c
     const big = try a.alloc(u8, 1024);
     defer a.free(big);
     try std.testing.expect(!sfa.inStack(big.ptr));
+}
+
+test "findHeaderInBytes parses valid headers and always terminates on random or corrupted bytes (#175)" {
+    const head = "POST /v1/images/edits HTTP/1.1\r\nHost: 127.0.0.1:13703\r\nX-Request-Id:   edit-42  \r\nContent-Type: application/json\r\n\r\n{\"ignored\":1}";
+    try std.testing.expectEqualStrings("edit-42", findHeaderInBytes(head, "x-request-id").?);
+    try std.testing.expectEqualStrings("127.0.0.1:13703", findHeaderInBytes(head, "HOST").?);
+    try std.testing.expect(findHeaderInBytes(head, "missing") == null);
+    try std.testing.expect(findHeaderInBytes("", "x-request-id") == null);
+    try std.testing.expect(findHeaderInBytes("no crlf at all", "x-request-id") == null);
+    try std.testing.expect(findHeaderInBytes("GET / HTTP/1.1\r\n: emptyname\r\nno-colon-line\r\n", "x-request-id") == null);
+
+    // Random corrupted bytes (e.g. PNG/JPEG body overwriting read_buf): must ALWAYS terminate.
+    var prng = std.Random.DefaultPrng.init(0x175_CAFE);
+    const rng = prng.random();
+    var buf: [512]u8 = undefined;
+    for (0..512) |trial| {
+        const len = (trial % buf.len);
+        rng.bytes(buf[0..len]);
+        _ = findHeaderInBytes(buf[0..len], "x-request-id");
+    }
 }

@@ -57,6 +57,19 @@ pub const CancelRegistry = struct {
         self.slots[idx].flag = null;
     }
 
+    /// Returns `true` when at least one active request is registered under `request_id` (`#175`).
+    pub fn isActive(self: *CancelRegistry, io: std.Io, request_id: []const u8) bool {
+        if (request_id.len == 0) return false;
+        const target = request_id[0..@min(request_id.len, max_id_len)];
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        for (&self.slots) |*s| {
+            if (!s.active) continue;
+            if (std.mem.eql(u8, s.id_buf[0..s.id_len], target)) return true;
+        }
+        return false;
+    }
+
     /// Cancels every active request matching `request_id`. Returns `true` if at least one matched.
     pub fn cancelById(self: *CancelRegistry, io: std.Io, request_id: []const u8) bool {
         if (request_id.len == 0) return false;

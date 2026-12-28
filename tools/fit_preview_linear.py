@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -154,15 +155,62 @@ def prepare(cal_dir: Path) -> None:
     print(f"Prepared {len(names)} calibration image(s) in {in_dir}: {', '.join(names)}")
 
 
-def solve_ridge(x_mat: np.ndarray, y_mat: np.ndarray, alpha: float = 1e-3) -> tuple[np.ndarray, np.ndarray]:
-    """Fits `Y ≈ X @ W^T + b` via ridge-regularized least squares."""
-    n, d = x_mat.shape
-    x_aug = np.concatenate([x_mat, np.ones((n, 1), dtype=np.float64)], axis=1)
-    reg = np.eye(d + 1, dtype=np.float64) * alpha
-    reg[d, d] = 0.0
-    theta = np.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ y_mat)
-    w = theta[:d, :].T  # [out_dim, in_dim]
-    b = theta[d, :]  # [out_dim]
+def parse_zig_f32_array(path: Path, const_name: str, expected_len: int) -> np.ndarray:
+    """Extracts a `pub const <const_name>: [...]f32 = .{ ... };` array from a Zig source file."""
+    src = path.read_text(encoding="utf-8")
+    m = re.search(rf"pub const {re.escape(const_name)}\b.*?=\s*\.\{{(.*?)\}};", src, re.S)
+    if not m:
+        raise ValueError(f"Could not find `pub const {const_name}` in {path}")
+    vals = np.array([float(x) for x in re.findall(r"-?\d+\.\d+(?:[eE][+-]?\d+)?", m.group(1))], dtype=np.float64)
+    if vals.size != expected_len:
+        raise ValueError(f"{const_name} in {path}: expected {expected_len} floats, got {vals.size}")
+    return vals
+
+
+def solve_dc_free(
+    xs: list[np.ndarray],
+    ys: list[np.ndarray],
+    z_anchor: np.ndarray,
+    alpha_mean: float = 1e-2,
+    alpha_det: float = 1e5,
+    lam_dc: float = 1e5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fits `Y ≈ X @ W^T + b` with DC-invariant 2x2 sub-cell detail (`#185`).
+
+    Decomposes targets into cell-average RGB (`3`) and zero-sum 2x2 sub-cell detail (`12`):
+    - Cell-average weights `(W_m, b_m)` are fit freely via ridge OLS to preserve full color PSNR.
+    - Sub-cell detail weights `dW` are fit on within-image spatially centered latents with strong
+      DC-nullspace regularization over per-image means, global mean, and `z = 0`, and anchored with
+      `db = -(dW @ z_anchor)` so all 4 pixels agree identically on the mean latent and never draw
+      a period-2 mesh when DiT or early-step latent means shift away from `vae.encode` means.
+    """
+    x_all = np.concatenate(xs, axis=0)
+    y_all = np.concatenate(ys, axis=0)
+    d = x_all.shape[1]
+
+    y4 = y_all.reshape(-1, 4, 3)
+    y_mean = y4.mean(axis=1)  # [N, 3]
+    y_det = (y4 - y_mean[:, None, :]).reshape(-1, 12)  # [N, 12]
+
+    x_aug = np.concatenate([x_all, np.ones((len(x_all), 1), dtype=np.float64)], axis=1)
+    reg_m = np.eye(d + 1, dtype=np.float64) * alpha_mean
+    reg_m[d, d] = 0.0
+    th_m = np.linalg.solve(x_aug.T @ x_aug + reg_m, x_aug.T @ y_mean)
+    w_m = th_m[:d, :].T  # [3, d]
+    b_m = th_m[d, :]  # [3]
+
+    x_within = np.concatenate([xi - xi.mean(axis=0, keepdims=True) for xi in xs], axis=0)
+    dc_dirs = [xi.mean(axis=0) - z_anchor for xi in xs] + [x_all.mean(axis=0) - z_anchor, -z_anchor]
+    m_dc = np.stack(dc_dirs, axis=0)
+    lhs = x_within.T @ x_within + np.eye(d, dtype=np.float64) * alpha_det + lam_dc * (m_dc.T @ m_dc)
+    dw = np.linalg.solve(lhs, x_within.T @ y_det).T  # [12, d]
+    dw4 = dw.reshape(4, 3, d)
+    dw4 -= dw4.mean(axis=0, keepdims=True)
+    dw = dw4.reshape(12, d)
+    db = -(dw @ z_anchor)
+
+    w = np.tile(w_m, (4, 1)) + dw
+    b = np.tile(b_m, 4) + db
     return w, b
 
 
@@ -176,13 +224,32 @@ def eval_psnr(pred: np.ndarray, target: np.ndarray) -> tuple[float, float]:
     return psnr, r2
 
 
+def eval_mesh_levels(pred_12: np.ndarray, hl: int, wl: int) -> float:
+    """Returns max signed period-2 row/column alternating strength in 0..255 levels."""
+    img = np.clip(pred_12, 0.0, 1.0).reshape(hl, wl, 2, 2, 3).transpose(0, 2, 1, 3, 4).reshape(hl * 2, wl * 2, 3) * 255.0
+    row_p2 = float(np.max(np.abs(np.mean(img[0::2] - img[1::2], axis=(0, 1)))))
+    col_p2 = float(np.max(np.abs(np.mean(img[:, 0::2] - img[:, 1::2], axis=(0, 1)))))
+    return max(row_p2, col_p2)
+
+
+def subpixel_spread_levels(w: np.ndarray, b: np.ndarray, z: np.ndarray) -> float:
+    """Returns max channel spread across the 4 pixels of a cell at latent `z` in 0..255 levels."""
+    p = (w @ z + b).reshape(4, 3) * 255.0
+    return float(np.max(np.ptp(p, axis=0)))
+
+
 def fit(cal_dir: Path) -> None:
     in_dir = cal_dir / "inputs"
     pair_dir = cal_dir / "pairs"
     manifest = [ln.strip() for ln in (in_dir / "manifest.txt").read_text().splitlines() if ln.strip()]
 
-    q_xs, q_ys = [], []
-    f_xs, f_ys = [], []
+    q_anchor = parse_zig_f32_array(Path("src/image_gen/vae.zig"), "latents_mean", 64)
+    f_shift = parse_zig_f32_array(Path("src/image_gen/ideogram46.zig"), "latent_shift", 128)
+    f_scale = parse_zig_f32_array(Path("src/image_gen/ideogram46.zig"), "latent_scale", 128)
+    f_anchor = -f_shift / f_scale
+
+    q_xs, q_ys, q_shapes = [], [], []
+    f_xs, f_ys, f_shapes = [], [], []
 
     for name in manifest:
         rgb_raw = (in_dir / f"{name}.rgb").read_bytes()
@@ -199,6 +266,7 @@ def fit(cal_dir: Path) -> None:
             zq = np.fromfile(q_path, dtype=np.float32).reshape(hl * wl, 64).astype(np.float64)
             q_xs.append(zq)
             q_ys.append(sub.reshape(hl * wl, 12))
+            q_shapes.append((hl, wl))
 
         f_path = pair_dir / f"{name}_flux2.f32"
         if f_path.is_file():
@@ -206,35 +274,52 @@ def fit(cal_dir: Path) -> None:
             zf = np.fromfile(f_path, dtype=np.float32).reshape(128, hl, wl).transpose(1, 2, 0).reshape(hl * wl, 128).astype(np.float64)
             f_xs.append(zf)
             f_ys.append(sub.reshape(hl * wl, 12))
+            f_shapes.append((hl, wl))
 
     if not q_xs or not f_xs:
         sys.exit(f"Missing dumped latents in {pair_dir}; run `zig build test-image-gen-vae` first.")
 
-    # Hold out the last real image (or last image) for unbiased validation PSNR.
+    # Hold out the last real image (or last image) for unbiased validation PSNR & mesh check.
     val_idx = len(q_xs) - 1
-    q_x_tr = np.concatenate([x for i, x in enumerate(q_xs) if i != val_idx], axis=0)
-    q_y_tr = np.concatenate([y for i, y in enumerate(q_ys) if i != val_idx], axis=0)
-    q_w, q_b = solve_ridge(q_x_tr, q_y_tr, alpha=1e-2)
-    q_tr_psnr, q_tr_r2 = eval_psnr(q_x_tr @ q_w.T + q_b, q_y_tr)
-    q_va_psnr, q_va_r2 = eval_psnr(q_xs[val_idx] @ q_w.T + q_b, q_ys[val_idx])
+    q_x_tr_list = [x for i, x in enumerate(q_xs) if i != val_idx]
+    q_y_tr_list = [y for i, y in enumerate(q_ys) if i != val_idx]
+    q_w, q_b = solve_dc_free(q_x_tr_list, q_y_tr_list, q_anchor, alpha_mean=1e-2, alpha_det=1e5, lam_dc=1e5)
+    q_tr_psnr, q_tr_r2 = eval_psnr(np.concatenate(q_x_tr_list) @ q_w.T + q_b, np.concatenate(q_y_tr_list))
+    q_va_pred = q_xs[val_idx] @ q_w.T + q_b
+    q_va_psnr, q_va_r2 = eval_psnr(q_va_pred, q_ys[val_idx])
+    q_va_mesh = eval_mesh_levels(q_va_pred, *q_shapes[val_idx])
 
     # Refit on all images for production table.
-    q_w_all, q_b_all = solve_ridge(np.concatenate(q_xs, axis=0), np.concatenate(q_ys, axis=0), alpha=1e-2)
+    q_w_all, q_b_all = solve_dc_free(q_xs, q_ys, q_anchor, alpha_mean=1e-2, alpha_det=1e5, lam_dc=1e5)
 
-    f_x_tr = np.concatenate([x for i, x in enumerate(f_xs) if i != val_idx], axis=0)
-    f_y_tr = np.concatenate([y for i, y in enumerate(f_ys) if i != val_idx], axis=0)
-    f_w, f_b = solve_ridge(f_x_tr, f_y_tr, alpha=1e-2)
-    f_tr_psnr, f_tr_r2 = eval_psnr(f_x_tr @ f_w.T + f_b, f_y_tr)
-    f_va_psnr, f_va_r2 = eval_psnr(f_xs[val_idx] @ f_w.T + f_b, f_ys[val_idx])
+    f_x_tr_list = [x for i, x in enumerate(f_xs) if i != val_idx]
+    f_y_tr_list = [y for i, y in enumerate(f_ys) if i != val_idx]
+    f_w, f_b = solve_dc_free(f_x_tr_list, f_y_tr_list, f_anchor, alpha_mean=1e-2, alpha_det=1e4, lam_dc=1e5)
+    f_tr_psnr, f_tr_r2 = eval_psnr(np.concatenate(f_x_tr_list) @ f_w.T + f_b, np.concatenate(f_y_tr_list))
+    f_va_pred = f_xs[val_idx] @ f_w.T + f_b
+    f_va_psnr, f_va_r2 = eval_psnr(f_va_pred, f_ys[val_idx])
+    f_va_mesh = eval_mesh_levels(f_va_pred, *f_shapes[val_idx])
 
-    f_w_all, f_b_all = solve_ridge(np.concatenate(f_xs, axis=0), np.concatenate(f_ys, axis=0), alpha=1e-2)
+    f_w_all, f_b_all = solve_dc_free(f_xs, f_ys, f_anchor, alpha_mean=1e-2, alpha_det=1e4, lam_dc=1e5)
 
-    print(f"[Qwen-Image-2.1 64->12] train PSNR={q_tr_psnr:.2f} dB (R2={q_tr_r2:.4f}) | val({manifest[val_idx]}) PSNR={q_va_psnr:.2f} dB (R2={q_va_r2:.4f})")
-    print(f"[Ideogram 4.6/Flux2 128->12] train PSNR={f_tr_psnr:.2f} dB (R2={f_tr_r2:.4f}) | val({manifest[val_idx]}) PSNR={f_va_psnr:.2f} dB (R2={f_va_r2:.4f})")
+    q_mean_all = np.concatenate(q_xs, axis=0).mean(axis=0)
+    f_mean_all = np.concatenate(f_xs, axis=0).mean(axis=0)
+    print(
+        f"[Qwen-Image-2.1 64->12] train PSNR={q_tr_psnr:.2f} dB (R2={q_tr_r2:.4f}) | "
+        f"val({manifest[val_idx]}) PSNR={q_va_psnr:.2f} dB (R2={q_va_r2:.4f}, mesh={q_va_mesh:.2f}/255) | "
+        f"spread @latents_mean={subpixel_spread_levels(q_w_all, q_b_all, q_anchor):.3f} "
+        f"@train_mean={subpixel_spread_levels(q_w_all, q_b_all, q_mean_all):.3f}"
+    )
+    print(
+        f"[Ideogram 4.6/Flux2 128->12] train PSNR={f_tr_psnr:.2f} dB (R2={f_tr_r2:.4f}) | "
+        f"val({manifest[val_idx]}) PSNR={f_va_psnr:.2f} dB (R2={f_va_r2:.4f}, mesh={f_va_mesh:.2f}/255) | "
+        f"spread @z_mean={subpixel_spread_levels(f_w_all, f_b_all, f_anchor):.3f} "
+        f"@train_mean={subpixel_spread_levels(f_w_all, f_b_all, f_mean_all):.3f}"
+    )
 
     out_zig = cal_dir / "preview_tables.zig"
     lines = [
-        "//! Auto-generated by `tools/fit_preview_linear.py` (offline ridge OLS on real RTX 3090 VAEs, `#171`).",
+        "//! Auto-generated by `tools/fit_preview_linear.py` (DC-invariant ridge OLS on real RTX 3090 VAEs, `#171`, `#185`).",
         "",
         "/// Linear latent-to-2x2-RGB weights for Qwen-Image-2.1 (un-normalized 64-ch NHWC -> 4xRGB in [0, 1]).",
         "pub const qwen21_w: [12][64]f32 = .{",

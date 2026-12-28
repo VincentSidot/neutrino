@@ -4,9 +4,10 @@
 //! - Computes the denoised `x0` estimate directly from each `StepEvent` (`x`, `v`, `sigma_next`),
 //!   handling model-specific normalization & layout (`Qwen-Image-2.1` 64-ch NHWC un-normalized via
 //!   `vae.latents_std/mean`; `Ideogram 4.6` 128-ch NCHW un-normalized via `ideogram46.latent_scale/shift`).
-//! - Applies offline ridge-OLS linear latent-to-2x2-RGB matrices (`preview_tables.zig`, fitted via
-//!   `tools/fit_preview_linear.py`: `25.06 dB` val PSNR on Qwen-Image-2.1, `22.05 dB` on Ideogram 4.6)
-//!   to produce a crisp `128x128` RGB PNG for a `1024x1024` generation.
+//! - Applies offline DC-invariant ridge-OLS linear latent-to-2x2-RGB matrices (`preview_tables.zig`,
+//!   fitted via `tools/fit_preview_linear.py`: `25.04 dB` val PSNR on Qwen-Image-2.1, `22.01 dB` on
+//!   Ideogram 4.6, `<= 1/255` 2x2 subpixel spread at mean latent, `#171`, `#185`) to produce a crisp
+//!   mesh-free `128x128` RGB PNG for a `1024x1024` generation.
 //!
 //! Pass 2 (tiny neural decoders — evaluated in `#171`):
 //! - `madebyollin/taef2` (FLUX.2 32-ch, MIT, 10.7 MB) and `vladmandic/MicroDecoder` (Qwen-Image 64-ch)
@@ -368,4 +369,115 @@ test "FrameDropper drops intermediate frames when client writes exceed budget an
     try std.testing.expect(fd.shouldRender(6, 6));
     fd.recordCostMs(5); // fast again -> resets backoff
     try std.testing.expectEqual(@as(u32, 0), fd.backoff_steps);
+}
+
+test "2x2 preview subpixels agree within 1 level on mean latent and keep period-2 mesh under 2 levels (#185)" {
+    // 1. Mean latent check (`x = 0, v = 0` -> `vae.latents_mean` for Qwen2.1, `-shift/scale` for Ideogram 4.6).
+    const h_lat: u32 = 8;
+    const w_lat: u32 = 8;
+    const out_w: usize = w_lat * 2;
+    const out_h: usize = h_lat * 2;
+    var rgb_u8: [out_h * out_w * 3]u8 = undefined;
+
+    // Qwen-Image-2.1 on mean latent (`x0_norm = 0`)
+    {
+        const zeros_q: [h_lat * w_lat * 64]f32 = @splat(0.0);
+        decodeQwen21Cells(&zeros_q, &zeros_q, 0.0, h_lat, w_lat, &rgb_u8);
+        for (0..3) |c| {
+            const p00: i32 = rgb_u8[(0 * out_w + 0) * 3 + c];
+            const p01: i32 = rgb_u8[(0 * out_w + 1) * 3 + c];
+            const p10: i32 = rgb_u8[(1 * out_w + 0) * 3 + c];
+            const p11: i32 = rgb_u8[(1 * out_w + 1) * 3 + c];
+            const lo = @min(@min(p00, p01), @min(p10, p11));
+            const hi = @max(@max(p00, p01), @max(p10, p11));
+            try std.testing.expect(hi - lo <= 1);
+        }
+        // Bias-only (`z = 0`) agreement across the 4 subpixels
+        for (0..3) |c| {
+            var lo: f32 = tables.qwen21_b[c];
+            var hi: f32 = tables.qwen21_b[c];
+            for (1..4) |s| {
+                const v = tables.qwen21_b[s * 3 + c];
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            }
+            try std.testing.expect((hi - lo) * 255.0 <= 1.0);
+        }
+    }
+
+    // Ideogram 4.6 / Flux.2 on mean latent (`x0_ideo = 0`)
+    {
+        const zeros_f: [h_lat * w_lat * 128]f32 = @splat(0.0);
+        decodeIdeogram46Cells(&zeros_f, &zeros_f, 0.0, h_lat, w_lat, &rgb_u8);
+        for (0..3) |c| {
+            const p00: i32 = rgb_u8[(0 * out_w + 0) * 3 + c];
+            const p01: i32 = rgb_u8[(0 * out_w + 1) * 3 + c];
+            const p10: i32 = rgb_u8[(1 * out_w + 0) * 3 + c];
+            const p11: i32 = rgb_u8[(1 * out_w + 1) * 3 + c];
+            const lo = @min(@min(p00, p01), @min(p10, p11));
+            const hi = @max(@max(p00, p01), @max(p10, p11));
+            try std.testing.expect(hi - lo <= 1);
+        }
+    }
+
+    // 2. Period-2 alternating row/column mesh on realistic zero-mean & smooth-gradient latents
+    //    must stay strictly < 2.0 levels out of 255 for both families (old Qwen table was ~22 levels!).
+    const measure_max_period2 = struct {
+        fn calc(buf: []const u8, h: usize, w: usize) f64 {
+            var max_p2: f64 = 0.0;
+            for (0..3) |c| {
+                var r_sum: f64 = 0.0;
+                var r_cnt: f64 = 0.0;
+                var y: usize = 0;
+                while (y + 1 < h) : (y += 2) {
+                    for (0..w) |x| {
+                        r_sum += @as(f64, @floatFromInt(buf[(y * w + x) * 3 + c])) - @as(f64, @floatFromInt(buf[((y + 1) * w + x) * 3 + c]));
+                        r_cnt += 1.0;
+                    }
+                }
+                var c_sum: f64 = 0.0;
+                var c_cnt: f64 = 0.0;
+                for (0..h) |yy| {
+                    var x: usize = 0;
+                    while (x + 1 < w) : (x += 2) {
+                        c_sum += @as(f64, @floatFromInt(buf[(yy * w + x) * 3 + c])) - @as(f64, @floatFromInt(buf[(yy * w + x + 1) * 3 + c]));
+                        c_cnt += 1.0;
+                    }
+                }
+                max_p2 = @max(max_p2, @max(@abs(r_sum / r_cnt), @abs(c_sum / c_cnt)));
+            }
+            return max_p2;
+        }
+    }.calc;
+
+    var smooth_q: [h_lat * w_lat * 64]f32 = undefined;
+    const zeros_q: [h_lat * w_lat * 64]f32 = @splat(0.0);
+    for (0..h_lat) |r| {
+        for (0..w_lat) |c| {
+            const rf: f32 = @as(f32, @floatFromInt(r)) / @as(f32, @floatFromInt(h_lat));
+            const cf: f32 = @as(f32, @floatFromInt(c)) / @as(f32, @floatFromInt(w_lat));
+            for (0..64) |k| {
+                const kf: f32 = @floatFromInt(k + 1);
+                smooth_q[(r * w_lat + c) * 64 + k] = 0.5 * @sin(rf * 6.283185 + kf * 0.7) * @cos(cf * 6.283185 + kf * 0.3);
+            }
+        }
+    }
+    decodeQwen21Cells(&smooth_q, &zeros_q, 0.0, h_lat, w_lat, &rgb_u8);
+    try std.testing.expect(measure_max_period2(&rgb_u8, out_h, out_w) < 2.0);
+
+    var smooth_f: [h_lat * w_lat * 128]f32 = undefined;
+    const zeros_f: [h_lat * w_lat * 128]f32 = @splat(0.0);
+    const n_cells_f: usize = h_lat * w_lat;
+    for (0..128) |k| {
+        const kf: f32 = @floatFromInt(k + 1);
+        for (0..h_lat) |r| {
+            const rf: f32 = @as(f32, @floatFromInt(r)) / @as(f32, @floatFromInt(h_lat));
+            for (0..w_lat) |c| {
+                const cf: f32 = @as(f32, @floatFromInt(c)) / @as(f32, @floatFromInt(w_lat));
+                smooth_f[k * n_cells_f + r * w_lat + c] = 0.5 * @sin(rf * 6.283185 + kf * 0.7) * @cos(cf * 6.283185 + kf * 0.3);
+            }
+        }
+    }
+    decodeIdeogram46Cells(&smooth_f, &zeros_f, 0.0, h_lat, w_lat, &rgb_u8);
+    try std.testing.expect(measure_max_period2(&rgb_u8, out_h, out_w) < 2.0);
 }

@@ -34,6 +34,7 @@ pub const Entry = struct {
     id: []u8,
     abs_path: []u8,
     title: []u8,
+    trained_as: ?[]u8 = null,
     trained_on: ?[]u8 = null,
     note: ?[]u8 = null,
     triggers: [][]u8,
@@ -57,6 +58,7 @@ pub const Entry = struct {
         gpa.free(self.id);
         gpa.free(self.abs_path);
         gpa.free(self.title);
+        if (self.trained_as) |t| gpa.free(t);
         if (self.trained_on) |t| gpa.free(t);
         if (self.note) |n| gpa.free(n);
         for (self.triggers) |tr| gpa.free(tr);
@@ -349,6 +351,8 @@ fn parseLoraEntry(
 
     var title: []u8 = try gpa.dupe(u8, basename);
     errdefer gpa.free(title);
+    var trained_as: ?[]u8 = null;
+    errdefer if (trained_as) |t| gpa.free(t);
     var trained_on: ?[]u8 = null;
     errdefer if (trained_on) |t| gpa.free(t);
     var note: ?[]u8 = null;
@@ -381,9 +385,9 @@ fn parseLoraEntry(
                 if (parsed.value.object.get("__metadata__")) |mv| {
                     if (mv == .object) {
                         const meta = mv.object;
+                        // Keep training metadata in `trained_as` only — never override user filename `title` (#184).
                         if (getNonEmptyStr(meta, "modelspec.title") orelse getNonEmptyStr(meta, "ss_output_name")) |t_str| {
-                            gpa.free(title);
-                            title = try gpa.dupe(u8, t_str);
+                            trained_as = try gpa.dupe(u8, t_str);
                         }
                         if (getNonEmptyStr(meta, "modelspec.architecture") orelse
                             getNonEmptyStr(meta, "ss_base_model_version") orelse
@@ -467,6 +471,14 @@ fn parseLoraEntry(
         }
     }
 
+    // Only keep `trained_as` when it differs from the final `title` (`#184`).
+    if (trained_as) |ta| {
+        if (std.mem.eql(u8, ta, title)) {
+            gpa.free(ta);
+            trained_as = null;
+        }
+    }
+
     const reason_copy = try gpa.dupe(u8, summary.mismatchReason());
     errdefer gpa.free(reason_copy);
     const trig_slice = try triggers.toOwnedSlice(gpa);
@@ -478,6 +490,7 @@ fn parseLoraEntry(
         .id = id_copy,
         .abs_path = path_copy,
         .title = title,
+        .trained_as = trained_as,
         .trained_on = trained_on,
         .note = note,
         .triggers = trig_slice,
@@ -583,6 +596,12 @@ fn appendEntryJson(
     try openai.appendJsonString(gpa, out, e.id);
     try out.appendSlice(gpa, ",\"title\":");
     try openai.appendJsonString(gpa, out, e.title);
+    try out.appendSlice(gpa, ",\"file\":");
+    try openai.appendJsonString(gpa, out, e.abs_path);
+    if (e.trained_as) |ta| {
+        try out.appendSlice(gpa, ",\"trained_as\":");
+        try openai.appendJsonString(gpa, out, ta);
+    }
     try out.appendSlice(gpa, ",\"models\":[");
     for (compat_models, 0..) |m, i| {
         if (i > 0) try out.append(gpa, ',');
@@ -895,10 +914,14 @@ test "LoraCatalog parses metadata fixtures, sidecar overrides, thumbnails, broke
     defer gpa.free(list1);
     try std.testing.expectEqual(@as(u64, 4), cat.parse_count.load(.acquire));
 
-    // Verify JSON fields across all 4 fixtures.
-    try std.testing.expect(std.mem.find(u8, list1, "\"title\":\"Good Style\"") != null);
+    // Verify JSON fields across all 4 fixtures (#176, #184):
+    // `title` is filename stem (or sidecar override), never training metadata; `trained_as` carries differing metadata; `file` carries full path.
+    try std.testing.expect(std.mem.find(u8, list1, "\"title\":\"good_qwen21\"") != null);
+    try std.testing.expect(std.mem.find(u8, list1, "\"trained_as\":\"Good Style\"") != null);
+    try std.testing.expect(std.mem.find(u8, list1, "good_qwen21.safetensors\"") != null);
     try std.testing.expect(std.mem.find(u8, list1, "\"triggers\":[\"cinematic glow\",\"soft light\"]") != null);
-    try std.testing.expect(std.mem.find(u8, list1, "\"title\":\"MossChar\"") != null);
+    try std.testing.expect(std.mem.find(u8, list1, "\"title\":\"other_model\"") != null);
+    try std.testing.expect(std.mem.find(u8, list1, "\"trained_as\":\"MossChar\"") != null);
     try std.testing.expect(std.mem.find(u8, list1, "\"triggers\":[\"char_alpha\",\"portrait\"]") != null);
     try std.testing.expect(std.mem.find(u8, list1, "\"title\":\"Custom Title\"") != null);
     try std.testing.expect(std.mem.find(u8, list1, "\"note\":\"tested ok\"") != null);

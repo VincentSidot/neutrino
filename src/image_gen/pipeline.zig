@@ -27,9 +27,20 @@ const dicache_mod = @import("dicache.zig");
 const events = @import("events.zig");
 const region_mod = @import("region.zig");
 const schedule_mod = @import("schedule.zig");
+const vram_plan = @import("vram_plan.zig");
+const helpers = @import("pipeline_helpers.zig");
+const rgbToF3201Resize = helpers.rgbToF3201Resize;
+const rgbToF3201Crop = helpers.rgbToF3201Crop;
+const rgbToRgbaF32Resize = helpers.rgbToRgbaF32Resize;
+const rgbToRgbaF32Crop = helpers.rgbToRgbaF32Crop;
+const fillGaussian = helpers.fillGaussian;
 
 /// Re-exported edit region descriptor (`[y0, x0, y1, x1]` on `0..1000`, `#172`).
 pub const Region = region_mod.Region;
+/// Re-exported VRAM shortage diagnostics for HTTP `507 vram_too_small` (`#178`).
+pub const VramShortage = vram_plan.VramShortage;
+/// Re-exported decoded image event for per-image SSE flushing (`#179`).
+pub const ImageEvent = events.ImageEvent;
 
 /// Re-exported coarse execution stage (`waiting`, `encode`, `denoise`, `decode`, `#170`).
 pub const Stage = events.Stage;
@@ -152,6 +163,8 @@ pub const GenerateRequest = struct {
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     /// Optional edit region `[y0, x0, y1, x1]` on `0..1000` (`#172`; requires `ref_images.len > 0` and matching output size).
     region: ?Region = null,
+    /// Optional out-param populated when pre-flight rejects the request with `error.VramTooSmall` (`#178`).
+    vram_shortage: ?*VramShortage = null,
 };
 
 /// Result returned by `ImageGenBackend.generate`.
@@ -201,6 +214,7 @@ pub const Error = error{
     InvalidRegion,
     RegionSizeMismatch,
     VramLimitExceeded,
+    VramTooSmall,
     Cancelled,
     OutOfMemory,
 } || dit_mod.Error || ideogram_mod.Error || te_mod.Error || vae_mod.Error || flux2_vae_mod.Error || tokenizer.Error || vision.image.Error;
@@ -237,6 +251,14 @@ pub const ImageGenBackend = struct {
     meta: BackendMeta = .{},
     generateFn: *const fn (ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult,
     generateBatchFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult = null,
+    /// Optional live `max_pixels_now` probe accounting for current VRAM ceiling & other programs (`#178`).
+    maxPixelsNowFn: ?*const fn (ctx: *anyopaque) u64 = null,
+
+    /// Returns the largest pixel count that currently fits in available VRAM (capped at `meta.sizes.max_pixels`, `#178`).
+    pub fn maxPixelsNow(self: ImageGenBackend) u64 {
+        if (self.maxPixelsNowFn) |f| return @min(self.meta.sizes.max_pixels, f(self.ctx));
+        return self.meta.sizes.max_pixels;
+    }
 
     /// Run one ephemeral generation or multi-ref edit and return PNG bytes.
     pub fn generate(self: ImageGenBackend, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
@@ -490,7 +512,18 @@ pub const QwenImage21Pipeline = struct {
             },
             .generateFn = generateErased,
             .generateBatchFn = generateBatchErased,
+            .maxPixelsNowFn = maxPixelsNowErased,
         };
+    }
+
+    /// Returns the largest pixel count that currently fits in available VRAM (`#178`).
+    pub fn maxPixelsNow(self: *const QwenImage21Pipeline) u64 {
+        return vram_plan.maxPixelsNowQwen21(&self.dit, &self.vae, self.vram_hooks, self.dit.vram_ceiling_bytes, false);
+    }
+
+    fn maxPixelsNowErased(ctx: *anyopaque) u64 {
+        const self: *const QwenImage21Pipeline = @ptrCast(@alignCast(ctx));
+        return self.maxPixelsNow();
     }
 
     fn generateErased(ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
@@ -527,6 +560,39 @@ pub const QwenImage21Pipeline = struct {
         const seeds: []const u64 = if (req.seeds.len > 0) req.seeds else &single_seed;
         const batch_k = seeds.len;
 
+        // Pre-flight check BEFORE any GPU work (`#178`): tokenize prompt + LoRA estimate + exact stage VRAM.
+        var tok_res = try tokenizeQwenImage21Prompt(gpa, &self.tok, req.prompt, req.ref_images.len);
+        defer tok_res.deinit(gpa);
+        var single_lora = [1]lora_mod.Spec{.{ .path = req.lora_path orelse "", .strength = req.lora_strength }};
+        const lora_specs: []const lora_mod.Spec = if (req.loras.len > 0) req.loras else if (req.lora_path != null) &single_lora else &.{};
+        const lora_est = try lora_mod.estimateVramMany(gpa, io, lora_specs);
+        const te_hit_preflight = self.te_cache.lookup(tok_res.ids);
+        const est_enc_preflight: u64 = if (req.ref_images.len > 0)
+            self.vae.estimateEncodeVramBytes(@max(req.height, 1024), @max(req.width, 1024)) + vram_plan.stage_margin_bytes
+        else
+            0;
+        const est_dec_vram: u64 = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + vram_plan.stage_margin_bytes;
+        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytes(
+            h_lat,
+            w_lat,
+            @intCast(@max(tok_res.ids.len, 1)),
+            &.{},
+            true,
+            lora_est.weight_bytes,
+            lora_est.max_rank_pad,
+        ) + vram_plan.stage_margin_bytes;
+        try vram_plan.checkPreflight(
+            vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
+            .{
+                .encode_bytes = est_enc_preflight,
+                .te_bytes = if (te_hit_preflight != null) 0 else vram_plan.te_lease_bytes,
+                .dit_bytes = est_dit_preflight,
+                .decode_bytes = est_dec_vram,
+            },
+            self.maxPixelsNow(),
+            req.vram_shortage,
+        );
+
         // 1. Optional reference images: decode via `vision.image` & encode ONCE via ephemeral VAE.
         var ref_bufs: std.ArrayList([]f32) = .empty;
         defer {
@@ -544,7 +610,7 @@ pub const QwenImage21Pipeline = struct {
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
             const t_enc0 = std.Io.Timestamp.now(io, .awake);
-            try acquireVramObserved(self.vram_hooks, 4 * 1024 * 1024 * 1024, req);
+            try acquireVramObserved(self.vram_hooks, est_enc_preflight, req);
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.encode);
             for (req.ref_images, 0..) |img_bytes, ri| {
@@ -603,10 +669,6 @@ pub const QwenImage21Pipeline = struct {
             vae_ms += @as(f64, @floatFromInt(t_enc0.durationTo(t_enc1).nanoseconds)) / 1e6;
         }
 
-        // 2. Tokenize prompt with QwenImage21 ChatML template (recording exact image_slots after `<imageN>`).
-        var tok_res = try tokenizeQwenImage21Prompt(gpa, &self.tok, req.prompt, req.ref_images.len);
-        defer tok_res.deinit(gpa);
-
         // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB), skipped on prompt cache hit (`#86`).
         try events.checkCancel(req.cancel_flag);
         var uncached_cond: ?te_mod.ConditionResult = null;
@@ -661,10 +723,6 @@ pub const QwenImage21Pipeline = struct {
             noises_init = k + 1;
         }
 
-        var single_lora = [1]lora_mod.Spec{.{ .path = req.lora_path orelse "", .strength = req.lora_strength }};
-        const lora_specs: []const lora_mod.Spec = if (req.loras.len > 0) req.loras else if (req.lora_path != null) &single_lora else &.{};
-        const lora_est = try lora_mod.estimateVramMany(gpa, io, lora_specs);
-
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats_norm = blk: {
             const est_dit_vram: u64 = self.dit.estimateSessionVramBytes(
@@ -675,7 +733,13 @@ pub const QwenImage21Pipeline = struct {
                 true,
                 lora_est.weight_bytes,
                 lora_est.max_rank_pad,
-            ) + 256 * 1024 * 1024;
+            ) + vram_plan.stage_margin_bytes;
+            try vram_plan.checkPreflight(
+                vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
+                .{ .dit_bytes = est_dit_vram, .decode_bytes = est_dec_vram },
+                self.maxPixelsNow(),
+                req.vram_shortage,
+            );
             try acquireVramObserved(self.vram_hooks, est_dit_vram, req);
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.denoise);
@@ -727,15 +791,68 @@ pub const QwenImage21Pipeline = struct {
             lat_views[k] = lat_norm;
         }
 
-        // 5. Ephemeral Qwen-Image-2.1 RGBA VAE decode (~4.5 GiB -> 0 MiB) in ONE residency window + PNG encode.
+        // 5. Ephemeral streamed & banded Qwen-Image-2.1 VAE decode (`<= 1.9 GiB -> 0 MiB`, `#179`, `#178`).
+        //    Latents remain in host RAM; transient VRAM refusals wait and retry without re-denoising!
         try events.checkCancel(req.cancel_flag);
+        const items = try gpa.alloc(BatchItem, batch_k);
+        var encoded_count: usize = 0;
+        errdefer {
+            for (items[0..encoded_count]) |it| gpa.free(it.png_bytes);
+            gpa.free(items);
+        }
+        const SinkCtx = struct {
+            gpa: Allocator,
+            req: GenerateRequest,
+            seeds: []const u64,
+            region_src: ?[]const u8,
+            items: []BatchItem,
+            encoded: *usize,
+            err: ?Error = null,
+            fn onImg(raw: *anyopaque, idx: usize, rgba: []const f32) anyerror!void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.err != null) return;
+                events.checkCancel(c.req.cancel_flag) catch |e| {
+                    c.err = e;
+                    return e;
+                };
+                const fmt: png.Format = if (c.req.rgba) .rgba else .rgb;
+                const png_bytes = (if (c.req.region) |reg| blk_reg: {
+                    const comp = try region_mod.compositeRgbaF32ToU8(c.gpa, rgba, c.region_src.?, c.req.width, c.req.height, reg, fmt);
+                    defer c.gpa.free(comp);
+                    break :blk_reg try png.encodeFromU8(c.gpa, comp, c.req.width, c.req.height, fmt);
+                } else try png.encodeFromRgbaF32(c.gpa, rgba, c.req.width, c.req.height, fmt));
+                c.items[idx] = .{ .png_bytes = png_bytes, .seed = c.seeds[idx] };
+                c.encoded.* = idx + 1;
+                if (c.req.observer) |obs| {
+                    obs.emitImage(.{ .image = @intCast(idx), .seed = c.seeds[idx], .width = c.req.width, .height = c.req.height, .png_bytes = png_bytes });
+                }
+            }
+        };
+        var sink_ctx: SinkCtx = .{
+            .gpa = gpa,
+            .req = req,
+            .seeds = seeds,
+            .region_src = region_src_rgb,
+            .items = items,
+            .encoded = &encoded_count,
+        };
         const t_dec0 = std.Io.Timestamp.now(io, .awake);
         const rgbas = blk: {
-            const est_vae_vram = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + 256 * 1024 * 1024;
-            try acquireVramObserved(self.vram_hooks, est_vae_vram, req);
+            try vram_plan.acquireDecodeWithRetry(
+                io,
+                self.vram_hooks,
+                est_dec_vram,
+                req.observer,
+                req.cancel_flag,
+                vram_plan.default_decode_retry_attempts,
+                vram_plan.default_decode_retry_sleep_ms,
+            );
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.decode);
-            break :blk try self.vae.decodeBatch(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null);
+            break :blk try self.vae.decodeBatchWithSink(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null, .{
+                .ctx = &sink_ctx,
+                .onImageFn = SinkCtx.onImg,
+            });
         };
         defer {
             for (rgbas) |r| gpa.free(r);
@@ -743,24 +860,8 @@ pub const QwenImage21Pipeline = struct {
         }
         const t_dec1 = std.Io.Timestamp.now(io, .awake);
         vae_ms += @as(f64, @floatFromInt(t_dec0.durationTo(t_dec1).nanoseconds)) / 1e6;
-
-        const items = try gpa.alloc(BatchItem, batch_k);
-        var encoded: usize = 0;
-        errdefer {
-            for (items[0..encoded]) |it| gpa.free(it.png_bytes);
-            gpa.free(items);
-        }
-        for (rgbas, seeds, 0..) |rgba, s, k| {
-            try events.checkCancel(req.cancel_flag);
-            const fmt: png.Format = if (req.rgba) .rgba else .rgb;
-            const png_bytes = if (req.region) |reg| blk_reg: {
-                const comp = try region_mod.compositeRgbaF32ToU8(gpa, rgba, region_src_rgb.?, req.width, req.height, reg, fmt);
-                defer gpa.free(comp);
-                break :blk_reg try png.encodeFromU8(gpa, comp, req.width, req.height, fmt);
-            } else try png.encodeFromRgbaF32(gpa, rgba, req.width, req.height, fmt);
-            items[k] = .{ .png_bytes = png_bytes, .seed = s };
-            encoded = k + 1;
-        }
+        if (sink_ctx.err) |e| return e;
+        if (encoded_count < batch_k) return error.OutOfMemory;
         return .{
             .items = items,
             .width = req.width,
@@ -842,7 +943,18 @@ pub const Ideogram46Pipeline = struct {
             },
             .generateFn = generateErased,
             .generateBatchFn = generateBatchErased,
+            .maxPixelsNowFn = maxPixelsNowErased,
         };
+    }
+
+    /// Returns the largest pixel count that currently fits in available VRAM (`#178`).
+    pub fn maxPixelsNow(self: *const Ideogram46Pipeline) u64 {
+        return vram_plan.maxPixelsNowIdeogram46(&self.dit, &self.vae, self.vram_hooks, self.dit.vram_ceiling_bytes, false);
+    }
+
+    fn maxPixelsNowErased(ctx: *anyopaque) u64 {
+        const self: *const Ideogram46Pipeline = @ptrCast(@alignCast(ctx));
+        return self.maxPixelsNow();
     }
 
     fn generateErased(ctx: *anyopaque, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
@@ -877,6 +989,33 @@ pub const Ideogram46Pipeline = struct {
         const seeds: []const u64 = if (req.seeds.len > 0) req.seeds else &single_seed;
         const batch_k = seeds.len;
 
+        // Pre-flight check BEFORE any GPU work (`#178`): tokenize prompt + exact stage VRAM.
+        const ids = try tokenizeIdeogram4Prompt(gpa, &self.tok, req.prompt);
+        defer gpa.free(ids);
+        const te_hit_preflight = self.te_cache.lookup(ids);
+        const est_enc_vram: u64 = if (req.ref_images.len > 0)
+            self.vae.estimateEncodeVramBytes(@max(req.height, 1024), @max(req.width, 1024)) + vram_plan.stage_margin_bytes
+        else
+            0;
+        const est_dec_vram: u64 = self.vae.estimateDecodeVramBytes(h_lat, w_lat) + vram_plan.stage_margin_bytes;
+        const est_dit_preflight: u64 = self.dit.estimateSessionVramBytes(
+            h_lat,
+            w_lat,
+            @intCast(@max(ids.len, 1)),
+            &.{},
+        ) + vram_plan.stage_margin_bytes;
+        try vram_plan.checkPreflight(
+            vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
+            .{
+                .encode_bytes = est_enc_vram,
+                .te_bytes = if (te_hit_preflight != null) 0 else vram_plan.te_lease_bytes,
+                .dit_bytes = est_dit_preflight,
+                .decode_bytes = est_dec_vram,
+            },
+            self.maxPixelsNow(),
+            req.vram_shortage,
+        );
+
         // 1. Optional reference images: decode via `vision.image` & encode ONCE via ephemeral Flux.2 VAE.
         var ref_bufs: std.ArrayList([]f32) = .empty;
         defer {
@@ -894,7 +1033,7 @@ pub const Ideogram46Pipeline = struct {
         var vae_ms: f64 = 0.0;
         if (req.ref_images.len > 0) {
             const t_enc0 = std.Io.Timestamp.now(io, .awake);
-            try acquireVramObserved(self.vram_hooks, 3500 * 1024 * 1024, req);
+            try acquireVramObserved(self.vram_hooks, est_enc_vram, req);
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.encode);
             for (req.ref_images, 0..) |img_bytes, ri| {
@@ -941,10 +1080,6 @@ pub const Ideogram46Pipeline = struct {
             const t_enc1 = std.Io.Timestamp.now(io, .awake);
             vae_ms += @as(f64, @floatFromInt(t_enc0.durationTo(t_enc1).nanoseconds)) / 1e6;
         }
-
-        // 2. Tokenize prompt with Ideogram 4 ChatML template (anti-injection: user text allow_special=false).
-        const ids = try tokenizeIdeogram4Prompt(gpa, &self.tok, req.prompt);
-        defer gpa.free(ids);
 
         // 3. Ephemeral Qwen3-VL 8B 13-layer tap encoder (`[seq, 53248]`, `~7.4 GiB -> 0 MiB`),
         //    skipped completely on prompt cache hit (`0.0 ms`, `#86`).
@@ -1006,7 +1141,13 @@ pub const Ideogram46Pipeline = struct {
 
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats = blk: {
-            const est_vram: u64 = if (ref_latents.items.len > 0) 11 * 1024 * 1024 * 1024 else 10 * 1024 * 1024 * 1024;
+            const est_vram: u64 = self.dit.estimateSessionVramBytes(h_lat, w_lat, cond_n_tokens, ref_latents.items) + vram_plan.stage_margin_bytes;
+            try vram_plan.checkPreflight(
+                vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
+                .{ .dit_bytes = est_vram, .decode_bytes = est_dec_vram },
+                self.maxPixelsNow(),
+                req.vram_shortage,
+            );
             try acquireVramObserved(self.vram_hooks, est_vram, req);
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.denoise);
@@ -1046,14 +1187,67 @@ pub const Ideogram46Pipeline = struct {
             lat_views[k] = lat;
         }
 
-        // 5. Ephemeral Flux.2 VAE decode (`~3.0 GiB -> 0 MiB`) in ONE residency window + PNG encode.
+        // 5. Ephemeral streamed & tiled Flux.2 VAE decode (`<= 1.6 GiB -> 0 MiB`, `#179`, `#178`).
+        //    Latents remain in host RAM; transient VRAM refusals wait and retry without re-denoising!
         try events.checkCancel(req.cancel_flag);
+        const items = try gpa.alloc(BatchItem, batch_k);
+        var encoded_count: usize = 0;
+        errdefer {
+            for (items[0..encoded_count]) |it| gpa.free(it.png_bytes);
+            gpa.free(items);
+        }
+        const SinkCtx = struct {
+            gpa: Allocator,
+            req: GenerateRequest,
+            seeds: []const u64,
+            region_src: ?[]const u8,
+            items: []BatchItem,
+            encoded: *usize,
+            err: ?Error = null,
+            fn onImg(raw: *anyopaque, idx: usize, rgb_out: []const f32) anyerror!void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                if (c.err != null) return;
+                events.checkCancel(c.req.cancel_flag) catch |e| {
+                    c.err = e;
+                    return e;
+                };
+                const png_bytes = (if (c.req.region) |reg| blk_reg: {
+                    const comp = try region_mod.compositeRgb01F32ToU8(c.gpa, rgb_out, c.region_src.?, c.req.width, c.req.height, reg);
+                    defer c.gpa.free(comp);
+                    break :blk_reg try png.encodeFromU8(c.gpa, comp, c.req.width, c.req.height, .rgb);
+                } else try png.encodeFromRgb01F32(c.gpa, rgb_out, c.req.width, c.req.height));
+                c.items[idx] = .{ .png_bytes = png_bytes, .seed = c.seeds[idx] };
+                c.encoded.* = idx + 1;
+                if (c.req.observer) |obs| {
+                    obs.emitImage(.{ .image = @intCast(idx), .seed = c.seeds[idx], .width = c.req.width, .height = c.req.height, .png_bytes = png_bytes });
+                }
+            }
+        };
+        var sink_ctx: SinkCtx = .{
+            .gpa = gpa,
+            .req = req,
+            .seeds = seeds,
+            .region_src = region_src_rgb,
+            .items = items,
+            .encoded = &encoded_count,
+        };
         const t_dec0 = std.Io.Timestamp.now(io, .awake);
         const rgbs = blk: {
-            try acquireVramObserved(self.vram_hooks, 3500 * 1024 * 1024, req);
+            try vram_plan.acquireDecodeWithRetry(
+                io,
+                self.vram_hooks,
+                est_dec_vram,
+                req.observer,
+                req.cancel_flag,
+                vram_plan.default_decode_retry_attempts,
+                vram_plan.default_decode_retry_sleep_ms,
+            );
             defer self.releaseVram();
             if (req.observer) |obs| obs.emitStage(.decode);
-            break :blk try self.vae.decodeBatch(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null);
+            break :blk try self.vae.decodeBatchWithSink(gpa, io, &self.fns, lat_views[0..batch_k], h_lat, w_lat, null, .{
+                .ctx = &sink_ctx,
+                .onImageFn = SinkCtx.onImg,
+            });
         };
         defer {
             for (rgbs) |r| gpa.free(r);
@@ -1061,23 +1255,8 @@ pub const Ideogram46Pipeline = struct {
         }
         const t_dec1 = std.Io.Timestamp.now(io, .awake);
         vae_ms += @as(f64, @floatFromInt(t_dec0.durationTo(t_dec1).nanoseconds)) / 1e6;
-
-        const items = try gpa.alloc(BatchItem, batch_k);
-        var encoded: usize = 0;
-        errdefer {
-            for (items[0..encoded]) |it| gpa.free(it.png_bytes);
-            gpa.free(items);
-        }
-        for (rgbs, seeds, 0..) |rgb_out, s, k| {
-            try events.checkCancel(req.cancel_flag);
-            const png_bytes = if (req.region) |reg| blk_reg: {
-                const comp = try region_mod.compositeRgb01F32ToU8(gpa, rgb_out, region_src_rgb.?, req.width, req.height, reg);
-                defer gpa.free(comp);
-                break :blk_reg try png.encodeFromU8(gpa, comp, req.width, req.height, .rgb);
-            } else try png.encodeFromRgb01F32(gpa, rgb_out, req.width, req.height);
-            items[k] = .{ .png_bytes = png_bytes, .seed = s };
-            encoded = k + 1;
-        }
+        if (sink_ctx.err) |e| return e;
+        if (encoded_count < batch_k) return error.OutOfMemory;
         return .{
             .items = items,
             .width = req.width,
@@ -1164,10 +1343,6 @@ fn tokenizeIdeogram4Prompt(gpa: Allocator, tok: *const tokenizer.Tokenizer, prom
     defer gpa.free(sfx);
     try ids.appendSlice(gpa, sfx);
     return try ids.toOwnedSlice(gpa);
-}
-
-fn rgbToF3201Crop(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    return convertRgbImage(gpa, rgb, target_w, target_h, false, false);
 }
 
 /// Tokenized `Qwen-Image-2.1` prompt IDs and post-crop reference-image splice indices.
@@ -1302,198 +1477,4 @@ fn normalizeQwenLatentInPlace(z: []f32, h_lat: u32, w_lat: u32) void {
             z[base + c] = (z[base + c] - vae_mod.latents_mean[c]) / vae_mod.latents_std[c];
         }
     }
-}
-
-fn sampleBilinearRgb01(rgb: vision.image.RgbImage, x_f: f32, y_f: f32) [3]f32 {
-    const max_x: f32 = @floatFromInt(rgb.width - 1);
-    const max_y: f32 = @floatFromInt(rgb.height - 1);
-    const cx = std.math.clamp(x_f, 0.0, max_x);
-    const cy = std.math.clamp(y_f, 0.0, max_y);
-    const x0: usize = @intFromFloat(@floor(cx));
-    const y0: usize = @intFromFloat(@floor(cy));
-    const x1: usize = @min(x0 + 1, rgb.width - 1);
-    const y1: usize = @min(y0 + 1, rgb.height - 1);
-    const fx = cx - @as(f32, @floatFromInt(x0));
-    const fy = cy - @as(f32, @floatFromInt(y0));
-    const w00 = (1.0 - fx) * (1.0 - fy);
-    const w10 = fx * (1.0 - fy);
-    const w01 = (1.0 - fx) * fy;
-    const w11 = fx * fy;
-    const p00 = (y0 * rgb.width + x0) * 3;
-    const p10 = (y0 * rgb.width + x1) * 3;
-    const p01 = (y1 * rgb.width + x0) * 3;
-    const p11 = (y1 * rgb.width + x1) * 3;
-    var out: [3]f32 = undefined;
-    for (0..3) |c| {
-        const v00: f32 = @as(f32, @floatFromInt(rgb.pixels[p00 + c])) / 255.0;
-        const v10: f32 = @as(f32, @floatFromInt(rgb.pixels[p10 + c])) / 255.0;
-        const v01: f32 = @as(f32, @floatFromInt(rgb.pixels[p01 + c])) / 255.0;
-        const v11: f32 = @as(f32, @floatFromInt(rgb.pixels[p11 + c])) / 255.0;
-        out[c] = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-    }
-    return out;
-}
-
-fn convertRgbImage(
-    gpa: Allocator,
-    rgb: vision.image.RgbImage,
-    target_w: u32,
-    target_h: u32,
-    comptime resize: bool,
-    comptime rgba_m11: bool,
-) error{OutOfMemory}![]f32 {
-    const out_ch: usize = if (rgba_m11) 4 else 3;
-    const out = try gpa.alloc(f32, @as(usize, target_h) * target_w * out_ch);
-    const sx_scale: f32 = if (resize) @as(f32, @floatFromInt(rgb.width)) / @as(f32, @floatFromInt(target_w)) else 1.0;
-    const sy_scale: f32 = if (resize) @as(f32, @floatFromInt(rgb.height)) / @as(f32, @floatFromInt(target_h)) else 1.0;
-    for (0..target_h) |y| {
-        const sy_f = if (resize) (@as(f32, @floatFromInt(y)) + 0.5) * sy_scale - 0.5 else 0.0;
-        const sy = if (!resize) @min(y, rgb.height - 1) else 0;
-        for (0..target_w) |x| {
-            const c: [3]f32 = if (resize)
-                sampleBilinearRgb01(rgb, (@as(f32, @floatFromInt(x)) + 0.5) * sx_scale - 0.5, sy_f)
-            else blk: {
-                const sp = (sy * rgb.width + @min(x, rgb.width - 1)) * 3;
-                break :blk .{
-                    @as(f32, @floatFromInt(rgb.pixels[sp + 0])) / 255.0,
-                    @as(f32, @floatFromInt(rgb.pixels[sp + 1])) / 255.0,
-                    @as(f32, @floatFromInt(rgb.pixels[sp + 2])) / 255.0,
-                };
-            };
-            const dp = (y * target_w + x) * out_ch;
-            if (rgba_m11) {
-                out[dp + 0] = c[0] * 2.0 - 1.0;
-                out[dp + 1] = c[1] * 2.0 - 1.0;
-                out[dp + 2] = c[2] * 2.0 - 1.0;
-                out[dp + 3] = 1.0;
-            } else {
-                out[dp + 0] = c[0];
-                out[dp + 1] = c[1];
-                out[dp + 2] = c[2];
-            }
-        }
-    }
-    return out;
-}
-
-fn rgbToF3201Resize(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    return convertRgbImage(gpa, rgb, target_w, target_h, true, false);
-}
-
-fn rgbToRgbaF32Resize(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    return convertRgbImage(gpa, rgb, target_w, target_h, true, true);
-}
-
-fn rgbToRgbaF32Crop(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, target_h: u32) error{OutOfMemory}![]f32 {
-    return convertRgbImage(gpa, rgb, target_w, target_h, false, true);
-}
-
-fn fillGaussian(buf: []f32, seed: u64) void {
-    var rng = std.Random.DefaultPrng.init(seed);
-    const r = rng.random();
-    var i: usize = 0;
-    while (i + 1 < buf.len) : (i += 2) {
-        const rv1 = @max(r.float(f64), 1e-12);
-        const rv2 = r.float(f64);
-        const mag = @sqrt(-2.0 * @log(rv1));
-        const ang = 2.0 * std.math.pi * rv2;
-        buf[i] = @floatCast(mag * @cos(ang));
-        buf[i + 1] = @floatCast(mag * @sin(ang));
-    }
-    if (i < buf.len) buf[i] = 0.0;
-}
-
-test "PromptCondCache hit, miss, replacement, and size cap" {
-    const gpa = std.testing.allocator;
-    var cache: PromptCondCache = .{};
-    defer cache.deinit(gpa);
-
-    const k1 = [_]u32{ 10, 20, 30 };
-    const k2 = [_]u32{ 10, 20, 31 };
-    try std.testing.expect(cache.lookup(&k1) == null);
-
-    const h1 = try gpa.alloc(f32, 6);
-    @memcpy(h1, &[_]f32{ 1, 2, 3, 4, 5, 6 });
-    try std.testing.expect(try cache.storeOwned(gpa, &k1, h1, 3, 2));
-
-    const hit1 = cache.lookup(&k1) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 3), hit1.n_tokens);
-    try std.testing.expectEqual(@as(u32, 2), hit1.dim);
-    try std.testing.expectEqual(@as(f32, 6.0), hit1.hidden[5]);
-    try std.testing.expect(cache.lookup(&k2) == null);
-
-    // Replace previous entry without leaking `h1` or `k1`.
-    const h2 = try gpa.alloc(f32, 4);
-    @memcpy(h2, &[_]f32{ 9, 8, 7, 6 });
-    try std.testing.expect(try cache.storeOwned(gpa, &k2, h2, 2, 2));
-    try std.testing.expect(cache.lookup(&k1) == null);
-    const hit2 = cache.lookup(&k2) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(f32, 9.0), hit2.hidden[0]);
-
-    // Reject oversized tensors (> 16 MiB) while leaving existing entry intact.
-    const big = try gpa.alloc(f32, PromptCondCache.max_cached_bytes / @sizeOf(f32) + 1);
-    defer gpa.free(big);
-    try std.testing.expect(!try cache.storeOwned(gpa, &k1, big, 1024, 4096));
-    try std.testing.expect(cache.lookup(&k2) != null);
-}
-
-test "bilinear resize helpers preserve constant images and output exact ranges (#112)" {
-    const gpa = std.testing.allocator;
-    var pixels = [_]u8{
-        255, 128, 0, 255, 128, 0,
-        255, 128, 0, 255, 128, 0,
-    };
-    const img: vision.image.RgbImage = .{ .width = 2, .height = 2, .pixels = &pixels };
-
-    const rgb01 = try rgbToF3201Resize(gpa, img, 4, 4);
-    defer gpa.free(rgb01);
-    try std.testing.expectEqual(@as(usize, 4 * 4 * 3), rgb01.len);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rgb01[0], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 128.0 / 255.0), rgb01[1], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), rgb01[2], 1e-5);
-
-    const rgba = try rgbToRgbaF32Resize(gpa, img, 4, 4);
-    defer gpa.free(rgba);
-    try std.testing.expectEqual(@as(usize, 4 * 4 * 4), rgba.len);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rgba[0], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, -1.0), rgba[2], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rgba[3], 1e-5);
-}
-
-fn mockGenerateSingle(_: *anyopaque, gpa: Allocator, _: std.Io, req: GenerateRequest) Error!GenerateResult {
-    const s = req.seed orelse 7;
-    const bytes = try gpa.dupe(u8, "PNG");
-    return .{
-        .png_bytes = bytes,
-        .width = req.width,
-        .height = req.height,
-        .seed = s,
-        .te_ms = 1.0,
-        .dit_ms = 2.0,
-        .vae_ms = 3.0,
-    };
-}
-
-test "ImageGenBackend.generateBatch fallback runs all requested seeds (#112)" {
-    const gpa = std.testing.allocator;
-    var dummy: u8 = 0;
-    const b: ImageGenBackend = .{
-        .ctx = &dummy,
-        .model_name = "mock-img",
-        .meta = .{ .supports_denoise = true },
-        .generateFn = mockGenerateSingle,
-    };
-    const seeds = [_]u64{ 11, 22, 33 };
-    var res = try b.generateBatch(gpa, std.testing.io, .{
-        .prompt = "test",
-        .width = 512,
-        .height = 512,
-        .seeds = &seeds,
-    });
-    defer res.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 3), res.items.len);
-    try std.testing.expectEqual(@as(u64, 11), res.items[0].seed);
-    try std.testing.expectEqual(@as(u64, 22), res.items[1].seed);
-    try std.testing.expectEqual(@as(u64, 33), res.items[2].seed);
-    try std.testing.expectEqualStrings("PNG", res.items[0].png_bytes);
 }

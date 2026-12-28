@@ -539,6 +539,36 @@ pub const Ideogram46Dit = struct {
         return results;
     }
 
+    /// Estimate total ephemeral VRAM required by `sampleBatch` (34L backbone + `RunState` scratch + `AttnScratch`, `#178`).
+    pub fn estimateSessionVramBytes(
+        self: *const Ideogram46Dit,
+        h_lat: u32,
+        w_lat: u32,
+        l_text: u32,
+        refs: []const RefLatent,
+    ) u64 {
+        var l_ref: u32 = 0;
+        for (refs) |r| {
+            const rh: u32 = (r.h_lat + 1) / 2;
+            const rw: u32 = (r.w_lat + 1) / 2;
+            l_ref += rh * rw;
+        }
+        const l_cond: u32 = l_text + l_ref;
+        const l_img: u32 = h_lat * w_lat;
+        const l_total: u32 = l_cond + l_img;
+        const attn_sc = KernelFns.AttnScratch.initForDim(l_total, l_total, num_heads, head_dim);
+
+        var scratch: u64 = 0;
+        scratch = alignUp(scratch + @as(u64, l_cond) * emb_dim * @sizeOf(f32), 256);
+        scratch = alignUp(scratch + @as(u64, l_total) * 7 * emb_dim * @sizeOf(f32), 256);
+        scratch = alignUp(scratch + @as(u64, l_total) * 2 * intermediate_size * @sizeOf(f32), 256);
+        scratch = alignUp(scratch + @as(u64, l_total) * intermediate_size, 256);
+        scratch = alignUp(scratch + @as(u64, l_total) * 257 * @sizeOf(f32), 256);
+        scratch = alignUp(scratch + @as(u64, l_img) * 2 * in_channels * @sizeOf(f32), 256);
+        scratch = alignUp(scratch + 16 * 1024 * 1024, 256);
+        return alignUp(self.layout.total_bytes, 256) + scratch + attn_sc.total_bytes;
+    }
+
     /// Stream the 34-layer `int8_convrot` backbone (`~8.44 GiB`) into ephemeral VRAM.
     pub fn loadSession(self: *const Ideogram46Dit, io: std.Io, fns: *const KernelFns) Error!Session {
         const w_bytes = alignUp(self.layout.total_bytes, 256);

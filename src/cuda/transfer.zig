@@ -31,6 +31,9 @@ pub const ResourceHook = struct {
     /// Release an acquired VRAM lease (`stay_resident = true` keeps GPU buffers
     /// warm until idle TTL expires; `false` releases immediately).
     releaseFn: *const fn (ctx: *anyopaque, stay_resident: bool) void,
+    /// Optional probe returning the maximum VRAM bytes currently acquirable
+    /// under the card ceiling (free headroom + reclaimable elastic/idle memory, `#178`).
+    maxAvailableBytesFn: ?*const fn (ctx: *anyopaque) u64 = null,
 
     /// Acquire `need_bytes` through this hook.
     pub fn acquire(self: ResourceHook, need_bytes: u64) bool {
@@ -40,6 +43,12 @@ pub const ResourceHook = struct {
     /// Release an acquired lease through this hook.
     pub fn release(self: ResourceHook, stay_resident: bool) void {
         self.releaseFn(self.ctx, stay_resident);
+    }
+
+    /// Query the maximum VRAM bytes currently acquirable under the arbiter ceiling (`#178`).
+    pub fn maxAvailableBytes(self: ResourceHook) ?u64 {
+        const f = self.maxAvailableBytesFn orelse return null;
+        return f(self.ctx);
     }
 };
 

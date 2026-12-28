@@ -16,6 +16,8 @@ const weights = @import("weights");
 
 /// Ephemeral `Qwen-Image-2.1` RGB/RGBA 2D VAE (decoder + encoder, `0 MiB` at rest).
 pub const vae = @import("vae.zig");
+/// Shared VAE banding, 2D tiling, feather blending, and stage weight streaming (`#179`).
+pub const vae_tile = @import("vae_tile.zig");
 /// See `vae.QwenImage21Vae`.
 pub const QwenImage21Vae = vae.QwenImage21Vae;
 /// Ephemeral `Flux.2` / `Ideogram 4.6` 32-channel `AutoencoderKL` VAE (`0 MiB` at rest).
@@ -54,6 +56,8 @@ pub const preview = @import("preview.zig");
 pub const PreviewMode = preview.Mode;
 /// Official per-model noise schedules, `denoise` starting-sigma curves, and native size presets (`#177`).
 pub const schedule = @import("schedule.zig");
+/// Per-stage VRAM pre-flight planning, decode retry, and live `max_pixels_now` (`#178`).
+pub const vram_plan = @import("vram_plan.zig");
 /// See `events.Stage`.
 pub const Stage = events.Stage;
 /// See `events.StepEvent`.
@@ -920,9 +924,12 @@ test {
     _ = region;
     _ = preview;
     _ = schedule;
+    _ = vram_plan;
     _ = vae;
+    _ = vae_tile;
     _ = lora;
     _ = qwen_image21;
     _ = pipeline;
+    _ = @import("pipeline_helpers.zig");
     _ = @import("pipeline_test.zig");
 }

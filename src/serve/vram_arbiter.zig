@@ -914,24 +914,44 @@ pub const VramArbiter = struct {
         return self.asResourceIdHook(kind.toResourceId());
     }
 
+    /// Returns the maximum VRAM bytes `res` can currently acquire under `vram_ceiling_mib` (`#178`).
+    pub fn maxAvailableBytes(self: *VramArbiter, res: ResourceId) u64 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.slots[@backingInt(res)].mode == .off) return 0;
+        var reclaim_mib: u64 = 0;
+        if (self.elastic) |h| reclaim_mib += h.currentMoeMib(h.ctx) -| self.moe_min_mib;
+        if (self.kv_elastic) |kh| reclaim_mib += kh.currentKvMib(kh.ctx) -| self.kv_hot_min_mib;
+        for (self.slots, 0..) |slot, i| {
+            const rid: ResourceId = @fromBackingInt(@intCast(i));
+            if (rid.isLlm() or rid == res or slot.mode == .pinned or slot.active_leases > 0) continue;
+            if (slot.state == .gpu_resident or slot.state == .reclaimable) reclaim_mib += slot.vram_bytes >> 20;
+        }
+        if (self.queryCardMemLocked()) |sample| return ((self.vram_ceiling_mib -| sample.used_mib) + reclaim_mib) << 20;
+        if (self.elastic) |h| {
+            const cap = @min(self.vram_ceiling_mib, h.max_moe_mib);
+            return ((cap -| (h.currentMoeMib(h.ctx) + self.totalAuxVramMibLocked())) + reclaim_mib) << 20;
+        }
+        return self.vram_ceiling_mib << 20;
+    }
+
     /// Returns a `cuda.transfer.ResourceHook` bound to any atomic `ResourceId` on this arbiter.
     pub fn asResourceIdHook(self: *VramArbiter, comptime res: ResourceId) cuda.transfer.ResourceHook {
         const adapter = struct {
             fn acquire(raw_ctx: *anyopaque, need_bytes: u64) bool {
                 const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
-                const lease = arb.acquireResource(res, need_bytes, monotonicMs(arb.io));
-                return lease.granted;
+                return arb.acquireResource(res, need_bytes, monotonicMs(arb.io)).granted;
             }
             fn release(raw_ctx: *anyopaque, stay_resident: bool) void {
                 const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
                 arb.release(.{ .res = res, .requested_bytes = 0, .granted = true }, stay_resident, monotonicMs(arb.io));
             }
+            fn maxAvail(raw_ctx: *anyopaque) u64 {
+                const arb: *VramArbiter = @ptrCast(@alignCast(raw_ctx));
+                return arb.maxAvailableBytes(res);
+            }
         };
-        return .{
-            .ctx = self,
-            .acquireFn = adapter.acquire,
-            .releaseFn = adapter.release,
-        };
+        return .{ .ctx = self, .acquireFn = adapter.acquire, .releaseFn = adapter.release, .maxAvailableBytesFn = adapter.maxAvail };
     }
 
     // ---- Internal Orchestration Helpers -------------------------------------

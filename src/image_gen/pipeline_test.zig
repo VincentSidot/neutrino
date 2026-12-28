@@ -121,3 +121,73 @@ test "tokenizeQwenImage21Prompt supports inline, repeated, out-of-order, and pre
     try std.testing.expectEqual(@as(u32, 6 + 8), part.image_slots[1]);
     try std.testing.expectEqual(@as(u32, 6 + 8 + 16), part.image_slots[0]);
 }
+
+test "PromptCondCache hit, miss, replacement, and size cap" {
+    const gpa = std.testing.allocator;
+    var cache: pipeline.PromptCondCache = .{};
+    defer cache.deinit(gpa);
+
+    const k1 = [_]u32{ 10, 20, 30 };
+    const k2 = [_]u32{ 10, 20, 31 };
+    try std.testing.expect(cache.lookup(&k1) == null);
+
+    const h1 = try gpa.alloc(f32, 6);
+    @memcpy(h1, &[_]f32{ 1, 2, 3, 4, 5, 6 });
+    try std.testing.expect(try cache.storeOwned(gpa, &k1, h1, 3, 2));
+
+    const hit1 = cache.lookup(&k1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 3), hit1.n_tokens);
+    try std.testing.expectEqual(@as(u32, 2), hit1.dim);
+    try std.testing.expectEqual(@as(f32, 6.0), hit1.hidden[5]);
+    try std.testing.expect(cache.lookup(&k2) == null);
+
+    const h2 = try gpa.alloc(f32, 4);
+    @memcpy(h2, &[_]f32{ 9, 8, 7, 6 });
+    try std.testing.expect(try cache.storeOwned(gpa, &k2, h2, 2, 2));
+    try std.testing.expect(cache.lookup(&k1) == null);
+    const hit2 = cache.lookup(&k2) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f32, 9.0), hit2.hidden[0]);
+
+    const big = try gpa.alloc(f32, pipeline.PromptCondCache.max_cached_bytes / @sizeOf(f32) + 1);
+    defer gpa.free(big);
+    try std.testing.expect(!try cache.storeOwned(gpa, &k1, big, 1024, 4096));
+    try std.testing.expect(cache.lookup(&k2) != null);
+}
+
+fn mockGenerateSingle(_: *anyopaque, gpa: Allocator, _: std.Io, req: pipeline.GenerateRequest) pipeline.Error!pipeline.GenerateResult {
+    const s = req.seed orelse 7;
+    const bytes = try gpa.dupe(u8, "PNG");
+    return .{
+        .png_bytes = bytes,
+        .width = req.width,
+        .height = req.height,
+        .seed = s,
+        .te_ms = 1.0,
+        .dit_ms = 2.0,
+        .vae_ms = 3.0,
+    };
+}
+
+test "ImageGenBackend.generateBatch fallback runs all requested seeds (#112)" {
+    const gpa = std.testing.allocator;
+    var dummy: u8 = 0;
+    const b: pipeline.ImageGenBackend = .{
+        .ctx = &dummy,
+        .model_name = "mock-img",
+        .meta = .{ .supports_denoise = true },
+        .generateFn = mockGenerateSingle,
+    };
+    const seeds = [_]u64{ 11, 22, 33 };
+    var res = try b.generateBatch(gpa, std.testing.io, .{
+        .prompt = "test",
+        .width = 512,
+        .height = 512,
+        .seeds = &seeds,
+    });
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), res.items.len);
+    try std.testing.expectEqual(@as(u64, 11), res.items[0].seed);
+    try std.testing.expectEqual(@as(u64, 22), res.items[1].seed);
+    try std.testing.expectEqual(@as(u64, 33), res.items[2].seed);
+    try std.testing.expectEqualStrings("PNG", res.items[0].png_bytes);
+}

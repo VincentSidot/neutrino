@@ -20,6 +20,10 @@
     // .model_name = "qwen4-35b-a3b",
     .ple = "mmap", // "mmap" | "prefetch" | "direct"
     .reasoning_effort = "high", // "off" | "low" | "high" | "xhigh"
+    // Optional per-model sampling defaults (HTTP request > preset > model-family x reasoning_effort, `#169`):
+    // .sampling = .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20, .min_p = 0.0 },
+    // .sampling_thinking = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
+    // .sampling_non_thinking = .{ .temperature = 0.7, .top_p = 0.8, .top_k = 20 },
     .mtp = true,
     .prefill_chunk = 0, // 0 = full compiled prefill_rows
     // --- NemoChonk-Nano-95B-A7B (Mistral Large 5 safetensors mode, skips Qwen4 GGUF, #121) ---

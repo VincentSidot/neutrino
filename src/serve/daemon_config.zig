@@ -23,6 +23,7 @@ const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
 const config = @import("config.zig");
 const config_io = @import("config_io.zig");
+const sampling_presets = @import("sampling_presets.zig");
 
 const log = std.log.scoped(.serve_daemon);
 const Allocator = std.mem.Allocator;
@@ -147,6 +148,9 @@ pub const ModelFileConfig = struct {
     id: []const u8,
     description: ?[]const u8 = null,
     reasoning_effort: ?[]const u8 = null,
+    sampling: ?sampling_presets.SamplingOverride = null,
+    sampling_thinking: ?sampling_presets.SamplingOverride = null,
+    sampling_non_thinking: ?sampling_presets.SamplingOverride = null,
     nemochonk: ?NemoChonkModelFile = null,
     qwen4: ?Qwen4ModelFile = null,
     glimmer: ?GlimmerModelFile = null,
@@ -224,6 +228,7 @@ pub const ModelPreset = struct {
     description: ?[]const u8 = null,
     source_path: []const u8 = "",
     reasoning_effort: tokenizer.ReasoningEffort = .high,
+    sampling_presets: sampling_presets.PresetOverrides = .{},
     arch: ModelArch,
 };
 
@@ -406,6 +411,7 @@ pub const LoadedDaemonConfig = struct {
             .model = "",
             .model_name = preset.id,
             .reasoning_effort = preset.reasoning_effort,
+            .sampling_presets = preset.sampling_presets,
             .auto_vram = self.daemon.auto_vram,
             .vram_ceiling = self.daemon.vram_ceiling,
             .vram_max = self.daemon.vram_max,
@@ -721,6 +727,13 @@ fn resolveModelPreset(
     else
         .high;
 
+    const presets: sampling_presets.PresetOverrides = .{
+        .base = raw.sampling orelse .{},
+        .thinking = raw.sampling_thinking orelse .{},
+        .non_thinking = raw.sampling_non_thinking orelse .{},
+    };
+    try sampling_presets.validatePresets(presets, source_path, log_errors);
+
     const arch_count: u8 =
         @as(u8, @intFromBool(raw.nemochonk != null)) +
         @as(u8, @intFromBool(raw.qwen4 != null)) +
@@ -842,6 +855,7 @@ fn resolveModelPreset(
         .description = raw.description,
         .source_path = try aa.dupe(u8, source_path),
         .reasoning_effort = effort,
+        .sampling_presets = presets,
         .arch = arch,
     };
 }

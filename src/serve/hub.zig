@@ -18,6 +18,7 @@ const rag_http = @import("rag_http.zig");
 const guard_http = @import("guard_http.zig");
 const page_cache = @import("page_cache.zig");
 const metrics = @import("metrics.zig");
+const sampling_presets = @import("sampling_presets.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,6 +27,8 @@ pub const Config = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 8081,
     default_reasoning_effort: tokenizer.ReasoningEffort = .high,
+    /// Optional server-level `.zon` sampling overrides (`#169`; overridden by per-model presets and HTTP fields).
+    sampling_presets: sampling_presets.PresetOverrides = .{},
     /// Enable proactive VRAM Auto-Guard (`--auto-vram`, `#29`): monitors card
     /// VRAM every 200 ms and adapts elastic MoE slabs to keep total card VRAM
     /// right below `vram_high_water_mib`.

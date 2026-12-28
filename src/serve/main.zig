@@ -450,6 +450,7 @@ pub fn main(init: std.process.Init) Error!void {
             .lora_scale = cfg.lora_scale,
             .lora_mode = cfg.lora_mode,
             .g8i8_dir = cfg.nemochonk_g8i8_dir,
+            .sampling_presets = cfg.sampling_presets,
         });
         defer nc.deinit();
 
@@ -465,6 +466,7 @@ pub fn main(init: std.process.Init) Error!void {
             .host = cfg.host,
             .port = cfg.port,
             .default_reasoning_effort = cfg.reasoning_effort,
+            .sampling_presets = cfg.sampling_presets,
             .auto_vram = cfg.auto_vram,
             .vram_high_water_mib = cfg.vram_ceiling,
             .vram_low_water_mib = if (cfg.vram_ceiling > 800) cfg.vram_ceiling - 800 else cfg.vram_ceiling,
@@ -545,6 +547,7 @@ pub fn main(init: std.process.Init) Error!void {
             .host = cfg.host,
             .port = cfg.port,
             .default_reasoning_effort = cfg.reasoning_effort,
+            .sampling_presets = cfg.sampling_presets,
             .auto_vram = cfg.auto_vram,
             .vram_high_water_mib = cfg.vram_ceiling,
             .vram_low_water_mib = if (cfg.vram_ceiling > 800) cfg.vram_ceiling - 800 else cfg.vram_ceiling,
@@ -577,10 +580,12 @@ pub fn main(init: std.process.Init) Error!void {
         defer sess.deinit();
 
         var backend_adapter = serve.llm_backend.SoloSessionAdapter.init(&sess);
+        backend_adapter.sampling_presets = cfg.sampling_presets;
         try serve.http.serveHttp(gpa, io, backend_adapter.asLlmBackend(), .{
             .host = cfg.host,
             .port = cfg.port,
             .default_reasoning_effort = cfg.reasoning_effort,
+            .sampling_presets = cfg.sampling_presets,
             .ui_dir = cfg.ui_dir,
             .api_key = cfg.api_key,
             .audio_ctx = .{

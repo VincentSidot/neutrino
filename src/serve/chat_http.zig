@@ -4,9 +4,11 @@
 const std = @import("std");
 const log = std.log.scoped(.http);
 const l3_cache = @import("l3_cache");
+const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const common = @import("common.zig");
 const sampler = @import("sampler.zig");
+const sampling_presets = @import("sampling_presets.zig");
 const page_cache = @import("page_cache.zig");
 const disk_cache = @import("disk_cache.zig");
 const tool_call = @import("tool_call.zig");
@@ -23,27 +25,40 @@ const Allocator = std.mem.Allocator;
 const Config = hub_mod.Config;
 const LlmBackend = llm_backend.LlmBackend;
 
-fn resolveSampling(
-    io: std.Io,
-    info: llm_backend.ModelInfo,
-    defaults: sampler.Params,
-    temperature: ?f32,
-    top_p: ?f32,
-    top_k: ?u32,
-    min_p: ?f32,
-    seed_opt: ?u64,
-) sampler.Params {
-    const seed: u64 = seed_opt orelse if (info.random_seed_when_omitted)
+fn resolveSeed(io: std.Io, info: llm_backend.ModelInfo, default_seed: u64, seed_opt: ?u64) u64 {
+    return seed_opt orelse if (info.random_seed_when_omitted)
         @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())))
     else
-        defaults.seed;
-    return .{
-        .temperature = temperature orelse defaults.temperature,
-        .top_p = top_p orelse defaults.top_p,
-        .top_k = top_k orelse defaults.top_k,
-        .min_p = min_p orelse defaults.min_p,
-        .seed = seed,
-    };
+        default_seed;
+}
+
+/// Resolves 3-level `/v1/chat/completions` sampling parameters (`#169`):
+/// `HTTP request > preset .zon override > model-family x reasoning_effort default`.
+pub fn resolveChatSampling(
+    io: std.Io,
+    info: llm_backend.ModelInfo,
+    config: Config,
+    effort: tokenizer.ReasoningEffort,
+    request: sampling_presets.SamplingOverride,
+    seed_opt: ?u64,
+) sampler.Params {
+    const family_defaults = info.chatSamplingDefaults();
+    const presets = config.sampling_presets.merge(info.sampling_presets);
+    const seed = resolveSeed(io, info, family_defaults.forEffort(effort).seed, seed_opt);
+    return sampling_presets.resolveChat(family_defaults, presets, effort, request, seed);
+}
+
+/// Resolves `/v1/completions` sampling parameters (`HTTP request > preset .sampling > completion default`).
+pub fn resolveCompletionSampling(
+    io: std.Io,
+    info: llm_backend.ModelInfo,
+    config: Config,
+    request: sampling_presets.SamplingOverride,
+    seed_opt: ?u64,
+) sampler.Params {
+    const presets = config.sampling_presets.merge(info.sampling_presets);
+    const seed = resolveSeed(io, info, info.default_completion_sampling.seed, seed_opt);
+    return sampling_presets.resolveCompletion(info.default_completion_sampling, presets.base, request, seed);
 }
 
 const KvKeyCheck = enum { ok, missing, strict_locked, invalid };
@@ -164,7 +179,8 @@ pub fn handleChatCompletions(
     const info = backend.modelInfo();
     const caps = backend.capabilities();
     const has_tools = openai.toolsEnabled(payload);
-    const effort = openai.resolveReasoningEffort(payload, config.default_reasoning_effort);
+    const default_effort = info.default_reasoning_effort orelse config.default_reasoning_effort;
+    const effort = openai.resolveReasoningEffort(payload, default_effort);
 
     const prompt_ids = backend.chatFormat(ra, .{
         .raw_messages = payload.messages,
@@ -247,14 +263,17 @@ pub fn handleChatCompletions(
 
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_completion_tokens orelse payload.max_tokens orelse 16384,
-        .sampling = resolveSampling(
+        .sampling = resolveChatSampling(
             io,
             info,
-            info.default_chat_sampling,
-            payload.temperature,
-            payload.top_p,
-            payload.top_k,
-            payload.min_p,
+            config,
+            effort,
+            .{
+                .temperature = payload.temperature,
+                .top_p = payload.top_p,
+                .top_k = payload.top_k,
+                .min_p = payload.min_p,
+            },
             payload.seed,
         ),
         .reasoning_effort = effort,
@@ -518,14 +537,16 @@ pub fn handleCompletions(
 
     const gen_opts: common.GenerateOptions = .{
         .max_tokens = payload.max_tokens orelse 256,
-        .sampling = resolveSampling(
+        .sampling = resolveCompletionSampling(
             io,
             info,
-            info.default_completion_sampling,
-            payload.temperature,
-            payload.top_p,
-            payload.top_k,
-            payload.min_p,
+            config,
+            .{
+                .temperature = payload.temperature,
+                .top_p = payload.top_p,
+                .top_k = payload.top_k,
+                .min_p = payload.min_p,
+            },
             payload.seed,
         ),
         .reasoning_effort = .off,

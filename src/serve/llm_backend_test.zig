@@ -4,6 +4,10 @@ const std = @import("std");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
 const common = @import("common.zig");
+const sampler = @import("sampler.zig");
+const sampling_presets = @import("sampling_presets.zig");
+const config_mod = @import("config.zig");
+const daemon_config = @import("daemon_config.zig");
 const tool_call = @import("tool_call.zig");
 const metrics = @import("metrics.zig");
 const openai = @import("openai.zig");
@@ -32,6 +36,9 @@ const MockBackend = struct {
     next_snap_id: llm_backend.PrefixSnapshotId = 1,
     last_snap_len: u32 = 0,
     vqa_score_calls: u32 = 0,
+    last_sampling: sampler.Params = .{},
+    last_effort: tokenizer.ReasoningEffort = .off,
+    custom_info: ?llm_backend.ModelInfo = null,
 
     const vtable_with_mm: LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -70,7 +77,8 @@ const MockBackend = struct {
     fn cast(ptr: *anyopaque) *MockBackend {
         return @ptrCast(@alignCast(ptr));
     }
-    fn modelInfoImpl(_: *anyopaque) llm_backend.ModelInfo {
+    fn modelInfoImpl(ptr: *anyopaque) llm_backend.ModelInfo {
+        if (cast(ptr).custom_info) |ci| return ci;
         return .{
             .model_name = "mock-llm-7b",
             .max_ctx = 65_536,
@@ -127,7 +135,10 @@ const MockBackend = struct {
         return ids;
     }
     fn prefillDeltaImpl(ptr: *anyopaque, req: llm_backend.GenerateRequest, sink: ?llm_backend.StreamSink) common.Error!common.GenerateStats {
-        cast(ptr).text_calls += 1;
+        const self = cast(ptr);
+        self.text_calls += 1;
+        self.last_sampling = req.opts.sampling;
+        self.last_effort = req.opts.reasoning_effort;
         if (sink) |s| {
             try s.emitDelta(.reasoning, "plan");
             try s.emitDelta(.content, "hello");
@@ -312,11 +323,12 @@ test "LlmBackend rejects multimodal dispatch cleanly when prefillMultimodal is n
     try std.testing.expectError(error.ElasticVramNotEnabled, llm.resizeElastic(.{ .moe_vram_mib = 4096 }));
 }
 
-fn dispatchInMemoryHttp(
+fn dispatchInMemoryHttpWithConfig(
     gpa: Allocator,
     io: std.Io,
     backend: LlmBackend,
     mstore: *metrics.MetricsStore,
+    cfg: hub_mod.Config,
     raw_http: []const u8,
 ) ![]u8 {
     const http = @import("http.zig");
@@ -336,9 +348,19 @@ fn dispatchInMemoryHttp(
     const path = if (q_idx) |q| full_target[0..q] else full_target;
     const query = if (q_idx) |q| full_target[q + 1 ..] else "";
 
-    try http.dispatchRequest(gpa, io, backend, mstore, .{}, &req, method, path, query, -1, 1);
+    try http.dispatchRequest(gpa, io, backend, mstore, cfg, &req, method, path, query, -1, 1);
     try out.writer.flush();
     return try out.toOwnedSlice();
+}
+
+fn dispatchInMemoryHttp(
+    gpa: Allocator,
+    io: std.Io,
+    backend: LlmBackend,
+    mstore: *metrics.MetricsStore,
+    raw_http: []const u8,
+) ![]u8 {
+    return dispatchInMemoryHttpWithConfig(gpa, io, backend, mstore, .{}, raw_http);
 }
 
 test "unified HTTP router dispatches /health, /v1/models, /v1/capabilities, /v1/vram/*, /v1/chat/completions, /v1/completions, and /v1/metrics (#126)" {
@@ -481,5 +503,180 @@ test "unified HTTP router dispatches /health, /v1/models, /v1/capabilities, /v1/
         defer gpa.free(met);
         try std.testing.expect(std.mem.find(u8, met, "\"model\":\"mock-llm-7b\"") != null);
         try std.testing.expect(std.mem.find(u8, met, "\"total_requests\":4") != null);
+    }
+}
+
+fn postJsonInMemory(
+    gpa: Allocator,
+    io: std.Io,
+    backend: LlmBackend,
+    mstore: *metrics.MetricsStore,
+    cfg: hub_mod.Config,
+    path: []const u8,
+    body: []const u8,
+) ![]u8 {
+    const raw = try gpa.print(
+        "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ path, body.len, body },
+    );
+    defer gpa.free(raw);
+    return dispatchInMemoryHttpWithConfig(gpa, io, backend, mstore, cfg, raw);
+}
+
+test "3-level HTTP sampling resolution: request > preset .zon > model-family x reasoning_effort + explicit 0.0 greedy (#169)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var mstore = metrics.MetricsStore.init(io);
+
+    // 1. Parse models.d/*.zon with .sampling / .sampling_thinking / .sampling_non_thinking overrides.
+    var loaded_daemon = try daemon_config.parseDaemonAndModels(gpa, ".{ .default_model = \"qwen4-custom\" }", &.{
+        .{
+            .path = "10-nemochonk.zon",
+            .bytes =
+            \\.{
+            \\    .id = "nemochonk-nano-95b-a7b",
+            \\    .reasoning_effort = "high",
+            \\    .nemochonk = .{ .dir = "/tmp/nc" },
+            \\}
+            ,
+        },
+        .{
+            .path = "20-qwen4.zon",
+            .bytes =
+            \\.{
+            \\    .id = "qwen4-custom",
+            \\    .reasoning_effort = "high",
+            \\    .sampling = .{ .top_k = 30, .min_p = 0.02 },
+            \\    .sampling_thinking = .{ .temperature = 0.85 },
+            \\    .sampling_non_thinking = .{ .temperature = 0.6 },
+            \\    .qwen4 = .{ .model = "/tmp/qwen4.gguf" },
+            \\}
+            ,
+        },
+    }, .{ .log_errors = false });
+    defer loaded_daemon.deinit();
+
+    const nc_preset = loaded_daemon.findModel("nemochonk-nano-95b-a7b").?;
+    const q4_preset = loaded_daemon.findModel("qwen4-custom").?;
+    try std.testing.expect(nc_preset.sampling_presets.isEmpty());
+    try std.testing.expectEqual(@as(?u32, 30), q4_preset.sampling_presets.base.top_k);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), q4_preset.sampling_presets.thinking.temperature.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), q4_preset.sampling_presets.non_thinking.temperature.?, 1e-6);
+
+    // Also verify single-model FileConfig (.zon) parsing and validation.
+    var cfg_arena = std.heap.ArenaAllocator.init(gpa);
+    defer cfg_arena.deinit();
+    const file_cfg = try config_mod.parseFileBytes(gpa, cfg_arena.allocator(), "serve.zon",
+        \\.{
+        \\    .model = "/tmp/qwen4.gguf",
+        \\    .sampling = .{ .min_p = 0.03 },
+        \\    .sampling_thinking = .{ .temperature = 0.95 },
+        \\    .sampling_non_thinking = .{ .temperature = 0.65, .top_p = 0.82 },
+        \\}
+    , false);
+    var sc = config_mod.ServeConfig.initDefaults("/tmp/default.gguf");
+    try config_mod.applyFileConfig(cfg_arena.allocator(), &sc, file_cfg, null, false);
+    try config_mod.validate(&sc, .{}, false);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.03), sc.sampling_presets.base.min_p.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.95), sc.sampling_presets.thinking.temperature.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.82), sc.sampling_presets.non_thinking.top_p.?, 1e-6);
+
+    // 2. NemoChonk-Nano-95B Level 3 defaults (thinking vs off/none) over HTTP.
+    var mock = MockBackend.init(io, false);
+    mock.custom_info = .{
+        .model_name = "nemochonk-nano-95b-a7b",
+        .max_ctx = 65_536,
+        .default_chat_sampling = sampling_presets.FamilyDefaults.nemochonk.thinking,
+        .default_chat_sampling_off = sampling_presets.FamilyDefaults.nemochonk.non_thinking,
+        .sampling_presets = nc_preset.sampling_presets,
+        .default_reasoning_effort = nc_preset.reasoning_effort,
+    };
+    const llm = mock.asLlmBackend();
+
+    {
+        const r1 = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"max\"}");
+        defer gpa.free(r1);
+        try std.testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.95), mock.last_sampling.top_p, 1e-6);
+        try std.testing.expectEqual(@as(u32, 0), mock.last_sampling.top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.005), mock.last_sampling.min_p, 1e-6);
+        try std.testing.expect(!mock.last_sampling.isGreedy());
+    }
+    {
+        const r2 = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\"}");
+        defer gpa.free(r2);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.7), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.95), mock.last_sampling.top_p, 1e-6);
+        try std.testing.expect(!mock.last_sampling.isGreedy());
+    }
+
+    // 3. Qwen4 with Level 2 preset overrides (thinking & non-thinking) and Level 1 request overrides.
+    mock.custom_info = .{
+        .model_name = "qwen4-custom",
+        .max_ctx = 65_536,
+        .default_chat_sampling = sampling_presets.FamilyDefaults.qwen.thinking,
+        .default_chat_sampling_off = sampling_presets.FamilyDefaults.qwen.non_thinking,
+        .sampling_presets = q4_preset.sampling_presets,
+        .default_reasoning_effort = q4_preset.reasoning_effort,
+    };
+    {
+        // Omitted request sampling + thinking -> preset.thinking.temperature=0.85, family top_p=0.95, preset.base top_k=30/min_p=0.02
+        const r = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"high\"}");
+        defer gpa.free(r);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.85), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.95), mock.last_sampling.top_p, 1e-6);
+        try std.testing.expectEqual(@as(u32, 30), mock.last_sampling.top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.02), mock.last_sampling.min_p, 1e-6);
+    }
+    {
+        // Omitted request sampling + off -> preset.non_thinking.temperature=0.6, Qwen non-thinking top_p=0.8, preset.base top_k=30/min_p=0.02
+        const r = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"off\"}");
+        defer gpa.free(r);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.6), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.8), mock.last_sampling.top_p, 1e-6);
+        try std.testing.expectEqual(@as(u32, 30), mock.last_sampling.top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.02), mock.last_sampling.min_p, 1e-6);
+    }
+    {
+        // Level 1 explicit HTTP request fields always beat Level 2 & Level 3
+        const r = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"high\",\"temperature\":0.4,\"top_p\":0.75,\"top_k\":12,\"min_p\":0.05,\"seed\":77}");
+        defer gpa.free(r);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.4), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.75), mock.last_sampling.top_p, 1e-6);
+        try std.testing.expectEqual(@as(u32, 12), mock.last_sampling.top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.05), mock.last_sampling.min_p, 1e-6);
+        try std.testing.expectEqual(@as(u64, 77), mock.last_sampling.seed);
+    }
+    {
+        // Explicit "temperature": 0 MUST hit the GPU greedy fast path (isGreedy() == true)
+        const r = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"high\",\"temperature\":0}");
+        defer gpa.free(r);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expect(mock.last_sampling.isGreedy());
+    }
+
+    // 4. Other/generic model with minimal ModelInfo defaults: thinking=1.0/0.95, non-thinking=0.7/0.95, completions=0.0 greedy.
+    mock.custom_info = .{
+        .model_name = "other-model-8b",
+        .max_ctx = 32_768,
+    };
+    {
+        const r1 = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"low\"}");
+        defer gpa.free(r1);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.95), mock.last_sampling.top_p, 1e-6);
+        try std.testing.expect(!mock.last_sampling.isGreedy());
+
+        const r2 = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"off\"}");
+        defer gpa.free(r2);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.7), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.95), mock.last_sampling.top_p, 1e-6);
+        try std.testing.expect(!mock.last_sampling.isGreedy());
+
+        const rc = try postJsonInMemory(gpa, io, llm, &mstore, .{}, "/v1/completions", "{\"prompt\":\"hello\"}");
+        defer gpa.free(rc);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), mock.last_sampling.temperature, 1e-6);
+        try std.testing.expect(mock.last_sampling.isGreedy());
     }
 }

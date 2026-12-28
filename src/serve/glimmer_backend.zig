@@ -21,6 +21,7 @@ const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const llm_backend = @import("llm_backend.zig");
+const sampling_presets = @import("sampling_presets.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -72,6 +73,8 @@ pub const InitOptions = struct {
     kv_disk_max_bytes: u64 = 24 * (1 << 30),
     /// Optional daemon-scoped L3 `KeyRing` for streaming `Aegis256` encryption (`#160`).
     kv_key_ring: ?*l3_cache.KeyRing = null,
+    /// Optional per-model `.zon` preset sampling overrides (`#169`).
+    sampling_presets: sampling_presets.PresetOverrides = .{},
 };
 
 /// Live serving backend wrapping `glimmer.ServeAdapter`, `glimmer.GlimmerTokenizer`, and `VramArbiter`.
@@ -83,6 +86,7 @@ pub const GlimmerBackend = struct {
     vision_enc: ?vision.GlimmerVisionEncoder = null,
     force_user_toks: []u32,
     cached_breakdown: glimmer.serve_adapter.AdapterVramBreakdown = .{},
+    sampling_presets: sampling_presets.PresetOverrides = .{},
 
     const vtable: llm_backend.LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -156,6 +160,7 @@ pub const GlimmerBackend = struct {
             .adapter = adapter,
             .mmproj_path = mmproj_owned,
             .force_user_toks = force_user_toks,
+            .sampling_presets = opts.sampling_presets,
         };
         if (mmproj_owned != null) self.base.registerEphemeralVision(256 << 20);
         self.refreshCachedStatsLocked();
@@ -247,12 +252,15 @@ pub const GlimmerBackend = struct {
 
     fn modelInfoImpl(ptr: *anyopaque) llm_backend.ModelInfo {
         const self = cast(ptr);
+        const defaults = sampling_presets.FamilyDefaults.glimmer;
         return .{
             .model_name = self.base.model_name,
             .max_ctx = self.adapter.eng.max_ctx,
             .mtp_depth = self.adapter.draftDepth(),
             .prefill_chunk = self.adapter.eng.max_batch_rows,
-            .default_chat_sampling = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 64, .min_p = 0.0, .seed = 0 },
+            .default_chat_sampling = defaults.thinking,
+            .default_chat_sampling_off = defaults.non_thinking,
+            .sampling_presets = self.sampling_presets,
             .default_completion_sampling = .{ .temperature = 0.0, .top_p = 0.95, .top_k = 64, .min_p = 0.0, .seed = 0 },
             .random_seed_when_omitted = true,
         };

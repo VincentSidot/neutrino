@@ -4,6 +4,10 @@
     .id = "nemochonk-nano-95b-a7b",
     .description = "Mistral Large 5 Nano 95B-A7B native OCP MXFP4 + Pixtral Vision + 1M SealKV",
     .reasoning_effort = "high",
+    // Optional preset sampling overrides (HTTP request > preset > built-in Mistral Large 5 defaults, `#169`):
+    // .sampling = .{ .min_p = 0.005 },
+    // .sampling_thinking = .{ .temperature = 1.0, .top_p = 0.95 },
+    // .sampling_non_thinking = .{ .temperature = 0.7, .top_p = 0.95 },
     .nemochonk = .{
         .dir = "~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/<rev>",
         // Optional 2.0625 bpw Ampere-native Gauss8D-i8-63 (`g8i8`) MoE expert overlay (2.06x more hot slabs):

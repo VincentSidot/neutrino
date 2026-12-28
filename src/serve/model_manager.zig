@@ -149,6 +149,7 @@ pub const ModelManagerBackend = struct {
 
     active: ActiveLlm = .unloaded,
     active_id: ?[]const u8 = null,
+    active_preset: ?*const daemon_config.ModelPreset = null,
     loading_id: ?[]const u8 = null,
     in_flight: u32 = 0,
     last_activity_ms: i64 = 0,
@@ -414,6 +415,7 @@ pub const ModelManagerBackend = struct {
         self.state_mu.lockUncancelable(self.io);
         self.active = new_active;
         self.active_id = preset.id;
+        self.active_preset = preset;
         self.loading_id = null;
         self.last_activity_ms = self.nowMs();
         self.state_mu.unlock(self.io);
@@ -457,6 +459,7 @@ pub const ModelManagerBackend = struct {
         const old_id = self.active_id;
         self.active = .unloaded;
         self.active_id = null;
+        self.active_preset = null;
         self.state_mu.unlock(self.io);
 
         const t0 = self.nowMs();
@@ -563,6 +566,7 @@ pub const ModelManagerBackend = struct {
             .lora_path = nc.lora_path,
             .lora_scale = nc.lora_scale,
             .lora_mode = nc.lora_mode,
+            .sampling_presets = preset.sampling_presets,
         });
         return .{ .nemochonk = backend };
     }
@@ -601,6 +605,7 @@ pub const ModelManagerBackend = struct {
             .kv_disk_dir = d.kv_disk_dir,
             .kv_disk_max_bytes = d.kv_disk_max_gib * (1 << 30),
             .kv_key_ring = &self.kv_key_ring,
+            .sampling_presets = preset.sampling_presets,
         });
         return .{ .glimmer = backend };
     }
@@ -649,6 +654,7 @@ pub const ModelManagerBackend = struct {
 
             var hub_cfg = self.http_config;
             hub_cfg.default_reasoning_effort = preset.reasoning_effort;
+            hub_cfg.sampling_presets = preset.sampling_presets;
             slot.hub = hub_mod.MultiClientHub.init(self.gpa, self.io, &slot.sched, hub_cfg);
             errdefer slot.hub.deinit();
 
@@ -684,8 +690,16 @@ pub const ModelManagerBackend = struct {
         const self = cast(ptr);
         self.state_mu.lockUncancelable(self.io);
         const b = self.active.asBackend();
+        const preset = self.active_preset;
         self.state_mu.unlock(self.io);
-        if (b) |active| return active.modelInfo();
+        if (b) |active| {
+            var info = active.modelInfo();
+            if (preset) |p| {
+                info.default_reasoning_effort = p.reasoning_effort;
+                info.sampling_presets = p.sampling_presets;
+            }
+            return info;
+        }
         return .{
             .model_name = "none",
             .max_ctx = 0,

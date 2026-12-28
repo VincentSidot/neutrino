@@ -14,6 +14,7 @@ const vision = @import("vision");
 const spec_mod = @import("spec.zig");
 const common = @import("common.zig");
 const sampler = @import("sampler.zig");
+const sampling_presets = @import("sampling_presets.zig");
 const tool_call = @import("tool_call.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
@@ -35,14 +36,14 @@ pub const ModelInfo = struct {
     mtp_depth: u32 = 0,
     /// Maximum prefill batch chunk size.
     prefill_chunk: u32 = 0,
-    /// Default sampling parameters for `/v1/chat/completions` when fields are omitted.
-    default_chat_sampling: sampler.Params = .{
-        .temperature = 0.0,
-        .top_p = 0.95,
-        .top_k = 40,
-        .min_p = 0.0,
-        .seed = 0,
-    },
+    /// Default sampling parameters for thinking `/v1/chat/completions` when fields are omitted (`#169`).
+    default_chat_sampling: sampler.Params = sampling_presets.FamilyDefaults.other.thinking,
+    /// Default sampling parameters for non-thinking (`reasoning_effort == .off`) `/v1/chat/completions` (`#169`).
+    default_chat_sampling_off: sampler.Params = sampling_presets.FamilyDefaults.other.non_thinking,
+    /// Optional per-model `.zon` preset sampling overrides layered above model-family defaults (`#169`).
+    sampling_presets: sampling_presets.PresetOverrides = .{},
+    /// Optional per-model default `reasoning_effort` (set by daemon `ModelPreset` on hot-swap).
+    default_reasoning_effort: ?tokenizer.ReasoningEffort = null,
     /// Default sampling parameters for `/v1/completions` when fields are omitted.
     default_completion_sampling: sampler.Params = .{
         .temperature = 0.0,
@@ -53,6 +54,14 @@ pub const ModelInfo = struct {
     },
     /// When `true`, an omitted `seed` draws a fresh wall-clock seed per request.
     random_seed_when_omitted: bool = false,
+
+    /// Returns this model's Level-3 built-in thinking / non-thinking chat sampling defaults (`#169`).
+    pub fn chatSamplingDefaults(self: ModelInfo) sampling_presets.FamilyDefaults {
+        return .{
+            .thinking = self.default_chat_sampling,
+            .non_thinking = self.default_chat_sampling_off,
+        };
+    }
 };
 
 /// Feature flags advertised by an `LlmBackend` to HTTP routers and `/v1/capabilities`.
@@ -789,11 +798,15 @@ pub const MultiClientAdapter = if (scheduler.is_multi_client) struct {
     fn modelInfoImpl(ptr: *anyopaque) ModelInfo {
         const self = cast(ptr);
         const max_rows = spec_mod.default.main_model.limits.max_rows;
+        const defaults = spec_mod.default.sampling_defaults;
         return .{
             .model_name = self.hub.sched.model_name,
             .max_ctx = scheduler.ContinuousScheduler.max_ctx,
             .mtp_depth = if (max_rows > 1) max_rows - 1 else 0,
             .prefill_chunk = scheduler.ContinuousScheduler.max_prefill_rows,
+            .default_chat_sampling = defaults.thinking,
+            .default_chat_sampling_off = defaults.non_thinking,
+            .sampling_presets = self.hub.config.sampling_presets,
         };
     }
 
@@ -985,6 +998,7 @@ pub const MultiClientAdapter = if (scheduler.is_multi_client) struct {
 /// instantiate `DefaultSession` (`#63`).
 pub const SoloSessionAdapter = if (!scheduler.is_multi_client) struct {
     sess: *session.DefaultSession,
+    sampling_presets: sampling_presets.PresetOverrides = .{},
 
     const vtable: LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -1013,11 +1027,15 @@ pub const SoloSessionAdapter = if (!scheduler.is_multi_client) struct {
     fn modelInfoImpl(ptr: *anyopaque) ModelInfo {
         const self = cast(ptr);
         const max_rows = spec_mod.default.main_model.limits.max_rows;
+        const defaults = spec_mod.default.sampling_defaults;
         return .{
             .model_name = self.sess.model_name,
             .max_ctx = session.DefaultSession.maxContext(),
             .mtp_depth = if (max_rows > 1) max_rows - 1 else 0,
             .prefill_chunk = spec_mod.default.prefill_model.limits.max_rows,
+            .default_chat_sampling = defaults.thinking,
+            .default_chat_sampling_off = defaults.non_thinking,
+            .sampling_presets = self.sampling_presets,
         };
     }
 

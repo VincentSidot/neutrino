@@ -12,6 +12,7 @@ const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
 const log_mod = @import("log.zig");
 const config_io = @import("config_io.zig");
+const sampling_presets = @import("sampling_presets.zig");
 
 const log = std.log.scoped(.serve);
 
@@ -48,6 +49,9 @@ pub const FileConfig = struct {
     model_name: ?[]const u8 = null,
     ple: ?[]const u8 = null,
     reasoning_effort: ?[]const u8 = null,
+    sampling: ?sampling_presets.SamplingOverride = null,
+    sampling_thinking: ?sampling_presets.SamplingOverride = null,
+    sampling_non_thinking: ?sampling_presets.SamplingOverride = null,
     mtp: ?bool = null,
     prefill_chunk: ?u32 = null,
     nemochonk_dir: ?[]const u8 = null,
@@ -125,6 +129,7 @@ pub const ServeConfig = struct {
     model_name: ?[]const u8 = null,
     ple: weights.ple.Mode = .mmap,
     reasoning_effort: tokenizer.ReasoningEffort = .high,
+    sampling_presets: sampling_presets.PresetOverrides = .{},
     mtp: bool = true,
     prefill_chunk: u32 = 0,
     nemochonk_dir: ?[]const u8 = null,
@@ -308,6 +313,9 @@ pub fn applyFileConfig(
             return error.InvalidReasoningEffort;
         };
     }
+    if (file_cfg.sampling) |v| cfg.sampling_presets.base = v;
+    if (file_cfg.sampling_thinking) |v| cfg.sampling_presets.thinking = v;
+    if (file_cfg.sampling_non_thinking) |v| cfg.sampling_presets.non_thinking = v;
     if (file_cfg.mtp) |v| cfg.mtp = v;
     if (file_cfg.prefill_chunk) |v| cfg.prefill_chunk = v;
     if (file_cfg.nemochonk_dir) |v| cfg.nemochonk_dir = try expandTilde(arena, v, home_dir);
@@ -731,6 +739,7 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
     if (!std.math.isFinite(cfg.lora_scale)) {
         return failValidation(log_errors, "--lora-scale must be finite", .{}, error.InvalidConfig);
     }
+    try sampling_presets.validatePresets(cfg.sampling_presets, "invalid configuration", log_errors);
 
     // VRAM semantics & bounds.
     if (cfg.vram_ceiling == 0) {

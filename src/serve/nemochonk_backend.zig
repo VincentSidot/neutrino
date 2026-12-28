@@ -27,6 +27,7 @@ const hub_mod = @import("hub.zig");
 const disk_cache = @import("disk_cache.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const llm_backend = @import("llm_backend.zig");
+const sampling_presets = @import("sampling_presets.zig");
 
 const Allocator = std.mem.Allocator;
 const TekkenTokenizer = tokenizer.tekken.TekkenTokenizer;
@@ -99,6 +100,8 @@ pub const InitOptions = struct {
     lora_mode: weights.lora.ApplyMode = .auto,
     /// Optional directory holding quantized `blk.<LL>.g8i8.bin` (+ `blk.mtp.g8i8.bin`) layers (`2.0625 bpw`).
     g8i8_dir: ?[]const u8 = null,
+    /// Optional per-model `.zon` preset sampling overrides (`#169`).
+    sampling_presets: sampling_presets.PresetOverrides = .{},
 };
 
 /// Live serving backend wrapping `NemoChonkEngine` (`ServeAdapter`), `TekkenTokenizer`,
@@ -111,6 +114,7 @@ pub const NemoChonkBackend = struct {
     has_vision: bool = false,
     pixtral_enc: ?vision.PixtralEncoder = null,
     cached_breakdown: VramBreakdown = .{},
+    sampling_presets: sampling_presets.PresetOverrides = .{},
 
     const vtable: llm_backend.LlmBackend.VTable = .{
         .modelInfo = modelInfoImpl,
@@ -208,6 +212,7 @@ pub const NemoChonkBackend = struct {
             .adapter = adapter,
             .model_dir = dir_owned,
             .has_vision = has_vision,
+            .sampling_presets = opts.sampling_presets,
         };
         if (has_vision) self.base.registerEphemeralVision(256 << 20);
         self.refreshCachedStatsLocked();
@@ -399,14 +404,16 @@ pub const NemoChonkBackend = struct {
 
     fn modelInfoImpl(ptr: *anyopaque) llm_backend.ModelInfo {
         const self = cast(ptr);
+        const defaults = sampling_presets.FamilyDefaults.nemochonk;
         return .{
             .model_name = self.base.model_name,
             .max_ctx = self.maxContext(),
             .mtp_depth = self.adapter.mtp_depth,
             .prefill_chunk = self.adapter.prefill_chunk,
-            // Mistral 5 recommended sampling defaults: temperature=1.0, top_p=1.0, min_p=0.005 (greedy when temp=0).
-            .default_chat_sampling = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.005, .seed = 0 },
-            .default_completion_sampling = .{ .temperature = 0.0, .top_p = 1.0, .top_k = 0, .min_p = 0.005, .seed = 0 },
+            .default_chat_sampling = defaults.thinking,
+            .default_chat_sampling_off = defaults.non_thinking,
+            .sampling_presets = self.sampling_presets,
+            .default_completion_sampling = .{ .temperature = 0.0, .top_p = 0.95, .top_k = 0, .min_p = 0.005, .seed = 0 },
             .random_seed_when_omitted = true,
         };
     }

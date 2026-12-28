@@ -6,6 +6,7 @@
 //! without duplicating scheduling, CoW radix paging, or HTTP/SSE code.
 
 const models = @import("models");
+const sampling_presets = @import("sampling_presets.zig");
 
 /// Serving specification for Qwen4-35B-A3B (Hybrid GDN + QSA, MoE 256E/8A,
 /// Host PLE/Engram Shard 2, optional native MTP `blk.40`, optional Elastic MoE).
@@ -55,6 +56,8 @@ pub const qwen4 = struct {
     pub const d_ff: u64 = main_model.dims.d_ff;
     /// Granularity of one elastic VRAM slab in experts (`64` experts = `104 MiB`).
     pub const slab_experts: usize = 64;
+    /// Built-in Level-3 thinking / non-thinking chat sampling defaults (`#169`).
+    pub const sampling_defaults: sampling_presets.FamilyDefaults = sampling_presets.FamilyDefaults.qwen;
 };
 
 /// Default serving specification used by `neutrino serve` and compatibility aliases.

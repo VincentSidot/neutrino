@@ -2145,6 +2145,219 @@ export fn ditBf16Gemm(
     }
 }
 
+/// BF16 Tensor Core (`HMMA.16816`) ConvRot-space LoRA down-projection:
+/// `h_out[n_rows, rank_pad] = (x_q[n_rows, k_dim] @ a_rot[rank, k_dim]^T) * x_scale[n_rows]`
+/// with tail columns `rank..rank_pad` zeroed. Every `i8` value in `[-127, 127]` converts
+/// to BF16 losslessly (7 mantissa bits), so the dot product is exact before `x_scale`.
+/// Grid: (ceil(rank_pad / 64), ceil(n_rows / 64), 1), Block: (128, 1, 1).
+export fn ditLoraDownI8Bf16(
+    x_q: [*]align(16) const u32,
+    x_scale: [*]const f32,
+    a_rot: [*]const u32,
+    h_out: [*]f32,
+    n_rows: u32,
+    rank: u32,
+    rank_pad: u32,
+    k_dim: u32,
+) callconv(.kernel) void {
+    const cta_n: u32 = @workGroupId(0) * dit_bf16_bn;
+    const cta_m: u32 = @workGroupId(1) * dit_bf16_bm;
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp >> 1) * 32;
+    const warp_n: u32 = (warp & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const k_u32: u32 = k_dim >> 1;
+    const k_q_u32: u32 = k_dim >> 2;
+    var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
+
+    var ku: u32 = 0;
+    while (ku < k_u32) : (ku += 8) {
+        // Load 64 x 16 i8 tile from `x_q` (64 x 4 u32) -> 64 x 8 BF16 pairs in `dit_bf16_sa`.
+        var idx_a: u32 = tid;
+        while (idx_a < dit_bf16_bm * 4) : (idx_a += 128) {
+            const r = idx_a >> 2;
+            const c4 = idx_a & 3;
+            const gr = cta_m + r;
+            var p0: u32 = 0;
+            var p1: u32 = 0;
+            if (gr < n_rows) {
+                const word = x_q[@as(usize, gr) * k_q_u32 + (ku >> 1) + c4];
+                const q0: i8 = @bitCast(@as(u8, @truncate(word)));
+                const q1: i8 = @bitCast(@as(u8, @truncate(word >> 8)));
+                const q2: i8 = @bitCast(@as(u8, @truncate(word >> 16)));
+                const q3: i8 = @bitCast(@as(u8, @truncate(word >> 24)));
+                p0 = f32x2ToBf16x2(@floatFromInt(q0), @floatFromInt(q1));
+                p1 = f32x2ToBf16x2(@floatFromInt(q2), @floatFromInt(q3));
+            }
+            dit_bf16_sa[r * dit_bf16_stride + c4 * 2 + 0] = p0;
+            dit_bf16_sa[r * dit_bf16_stride + c4 * 2 + 1] = p1;
+        }
+        // Load 64 x 16 BF16 tile from `a_rot` into `dit_bf16_sb`.
+        var idx_b: u32 = tid;
+        while (idx_b < dit_bf16_bn * 8) : (idx_b += 128) {
+            const r = idx_b >> 3;
+            const cu = idx_b & 7;
+            const wn = cta_n + r;
+            dit_bf16_sb[r * dit_bf16_stride + cu] = if (wn < rank) a_rot[@as(usize, wn) * k_u32 + ku + cu] else 0;
+        }
+        barSync();
+
+        const col0: u32 = tid4;
+        const col1: u32 = tid4 + 4;
+        var a_frag: [2][4]u32 = undefined;
+        inline for (0..2) |mi| {
+            const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
+            const r1 = r0 + 8;
+            a_frag[mi][0] = dit_bf16_sa[r0 * dit_bf16_stride + col0];
+            a_frag[mi][1] = dit_bf16_sa[r1 * dit_bf16_stride + col0];
+            a_frag[mi][2] = dit_bf16_sa[r0 * dit_bf16_stride + col1];
+            a_frag[mi][3] = dit_bf16_sa[r1 * dit_bf16_stride + col1];
+        }
+
+        inline for (0..4) |ni| {
+            const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
+            const b0 = dit_bf16_sb[n0 * dit_bf16_stride + col0];
+            const b1 = dit_bf16_sb[n0 * dit_bf16_stride + col1];
+            inline for (0..2) |mi| {
+                hmma16816Bf16Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
+            }
+        }
+        barSync();
+    }
+
+    inline for (0..2) |mi| {
+        const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
+        const r1 = r0 + 8;
+        const xs0: f32 = if (r0 < n_rows) x_scale[r0] else 0.0;
+        const xs1: f32 = if (r1 < n_rows) x_scale[r1] else 0.0;
+        inline for (0..4) |ni| {
+            const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const c1 = c0 + 1;
+            if (r0 < n_rows) {
+                const row_off = @as(usize, r0) * rank_pad;
+                if (c0 < rank_pad) h_out[row_off + c0] = if (c0 < rank) acc[mi][ni][0] * xs0 else 0.0;
+                if (c1 < rank_pad) h_out[row_off + c1] = if (c1 < rank) acc[mi][ni][1] * xs0 else 0.0;
+            }
+            if (r1 < n_rows) {
+                const row_off = @as(usize, r1) * rank_pad;
+                if (c0 < rank_pad) h_out[row_off + c0] = if (c0 < rank) acc[mi][ni][2] * xs1 else 0.0;
+                if (c1 < rank_pad) h_out[row_off + c1] = if (c1 < rank) acc[mi][ni][3] * xs1 else 0.0;
+            }
+        }
+    }
+}
+
+/// BF16 Tensor Core (`HMMA.16816`) LoRA up-projection + in-place accumulation:
+/// - `epilogue == 0`: `out[r, c] += scale * (h[r, :] @ b_bf16[c, :]^T)`
+/// - `epilogue == 1`: `out[r, c] += scale * gate[r, c] * (h[r, :] @ b_bf16[c, :]^T)`
+///   where `gate` uses `gate_prefix[c]` for `r < prefix_len` and `gate_target[c]` for `r >= prefix_len`.
+/// Requires `rank_pad` multiple of 16 (zero-padded columns `rank..rank_pad`).
+/// Grid: (ceil(m_cols / 64), ceil(n_rows / 64), 1), Block: (128, 1, 1).
+export fn ditLoraUpAddBf16(
+    h: [*]const f32,
+    b_bf16: [*]const u32,
+    gate_prefix: [*]const f32,
+    gate_target: [*]const f32,
+    out: [*]f32,
+    n_rows: u32,
+    m_cols: u32,
+    rank_pad: u32,
+    prefix_len: u32,
+    epilogue: u32,
+    scale: f32,
+) callconv(.kernel) void {
+    const cta_n: u32 = @workGroupId(0) * dit_bf16_bn;
+    const cta_m: u32 = @workGroupId(1) * dit_bf16_bm;
+    const tid: u32 = @workItemId(0);
+    const warp: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const warp_m: u32 = (warp >> 1) * 32;
+    const warp_n: u32 = (warp & 1) * 32;
+    const group: u32 = lane >> 2;
+    const tid4: u32 = lane & 3;
+
+    const k_u32: u32 = rank_pad >> 1;
+    var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
+
+    var ku: u32 = 0;
+    while (ku < k_u32) : (ku += 8) {
+        var idx: u32 = tid;
+        while (idx < dit_bf16_bm * 8) : (idx += 128) {
+            const r = idx >> 3;
+            const cu = idx & 7;
+            const gr = cta_m + r;
+            var pa: u32 = 0;
+            if (gr < n_rows) {
+                const kc0 = (ku + cu) * 2;
+                const base = @as(usize, gr) * rank_pad;
+                pa = f32x2ToBf16x2(h[base + kc0], h[base + kc0 + 1]);
+            }
+            dit_bf16_sa[r * dit_bf16_stride + cu] = pa;
+
+            const wn = cta_n + r;
+            dit_bf16_sb[r * dit_bf16_stride + cu] = if (wn < m_cols) b_bf16[@as(usize, wn) * k_u32 + ku + cu] else 0;
+        }
+        barSync();
+
+        const col0: u32 = tid4;
+        const col1: u32 = tid4 + 4;
+        var a_frag: [2][4]u32 = undefined;
+        inline for (0..2) |mi| {
+            const r0 = warp_m + @as(u32, @intCast(mi)) * 16 + group;
+            const r1 = r0 + 8;
+            a_frag[mi][0] = dit_bf16_sa[r0 * dit_bf16_stride + col0];
+            a_frag[mi][1] = dit_bf16_sa[r1 * dit_bf16_stride + col0];
+            a_frag[mi][2] = dit_bf16_sa[r0 * dit_bf16_stride + col1];
+            a_frag[mi][3] = dit_bf16_sa[r1 * dit_bf16_stride + col1];
+        }
+
+        inline for (0..4) |ni| {
+            const n0 = warp_n + @as(u32, @intCast(ni)) * 8 + group;
+            const b0 = dit_bf16_sb[n0 * dit_bf16_stride + col0];
+            const b1 = dit_bf16_sb[n0 * dit_bf16_stride + col1];
+            inline for (0..2) |mi| {
+                hmma16816Bf16Acc(&acc[mi][ni], a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3], b0, b1);
+            }
+        }
+        barSync();
+    }
+
+    inline for (0..2) |mi| {
+        const r0 = cta_m + warp_m + @as(u32, @intCast(mi)) * 16 + group;
+        const r1 = r0 + 8;
+        inline for (0..4) |ni| {
+            const c0 = cta_n + warp_n + @as(u32, @intCast(ni)) * 8 + tid4 * 2;
+            const c1 = c0 + 1;
+            if (r0 < n_rows) {
+                const row_off = @as(usize, r0) * m_cols;
+                if (epilogue == 1) {
+                    const g_ptr = if (r0 < prefix_len) gate_prefix else gate_target;
+                    if (c0 < m_cols) out[row_off + c0] = @mulAdd(f32, acc[mi][ni][0] * scale, g_ptr[c0], out[row_off + c0]);
+                    if (c1 < m_cols) out[row_off + c1] = @mulAdd(f32, acc[mi][ni][1] * scale, g_ptr[c1], out[row_off + c1]);
+                } else {
+                    if (c0 < m_cols) out[row_off + c0] = @mulAdd(f32, acc[mi][ni][0], scale, out[row_off + c0]);
+                    if (c1 < m_cols) out[row_off + c1] = @mulAdd(f32, acc[mi][ni][1], scale, out[row_off + c1]);
+                }
+            }
+            if (r1 < n_rows) {
+                const row_off = @as(usize, r1) * m_cols;
+                if (epilogue == 1) {
+                    const g_ptr = if (r1 < prefix_len) gate_prefix else gate_target;
+                    if (c0 < m_cols) out[row_off + c0] = @mulAdd(f32, acc[mi][ni][2] * scale, g_ptr[c0], out[row_off + c0]);
+                    if (c1 < m_cols) out[row_off + c1] = @mulAdd(f32, acc[mi][ni][3] * scale, g_ptr[c1], out[row_off + c1]);
+                } else {
+                    if (c0 < m_cols) out[row_off + c0] = @mulAdd(f32, acc[mi][ni][2], scale, out[row_off + c0]);
+                    if (c1 < m_cols) out[row_off + c1] = @mulAdd(f32, acc[mi][ni][3], scale, out[row_off + c1]);
+                }
+            }
+        }
+    }
+}
+
 /// Zero-centered `RMSNorm(x, w_bf16 + 1.0, 1e-6)` (`txt_in.text_norm`).
 /// Grid: (n_rows, 1, 1), Block: (256, 1, 1).
 export fn ditZeroCenteredRmsNorm(

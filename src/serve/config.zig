@@ -96,6 +96,7 @@ pub const FileConfig = struct {
     image_te: ?[]const u8 = null,
     image_vae: ?[]const u8 = null,
     image_tokenizer: ?[]const u8 = null,
+    image_loras_dir: ?[]const u8 = null,
     // Optional secondary Image Gen pipeline (e.g. Ideogram 4.6 alongside Qwen-Image-2.1, `#111`)
     image2_dit: ?[]const u8 = null,
     image2_vae: ?[]const u8 = null,
@@ -173,6 +174,7 @@ pub const ServeConfig = struct {
     image_te: ?[]const u8 = null,
     image_vae: ?[]const u8 = null,
     image_tokenizer: ?[]const u8 = null,
+    image_loras_dir: ?[]const u8 = null,
     image2_dit: ?[]const u8 = null,
     image2_vae: ?[]const u8 = null,
     image2_te: ?[]const u8 = null,
@@ -364,6 +366,7 @@ pub fn applyFileConfig(
     if (file_cfg.image_te) |v| cfg.image_te = try expandTilde(arena, v, home_dir);
     if (file_cfg.image_vae) |v| cfg.image_vae = try expandTilde(arena, v, home_dir);
     if (file_cfg.image_tokenizer) |v| cfg.image_tokenizer = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image_loras_dir) |v| cfg.image_loras_dir = try expandTilde(arena, v, home_dir);
     if (file_cfg.image2_dit) |v| cfg.image2_dit = try expandTilde(arena, v, home_dir);
     if (file_cfg.image2_vae) |v| cfg.image2_vae = try expandTilde(arena, v, home_dir);
     if (file_cfg.image2_te) |v| cfg.image2_te = try expandTilde(arena, v, home_dir);
@@ -415,6 +418,7 @@ fn flagTakesValue(arg: []const u8) bool {
         "--image-te",
         "--image-vae",
         "--image-tokenizer",
+        "--image-loras-dir",
         "--image2-dit",
         "--image2-vae",
         "--image2-te",
@@ -637,6 +641,10 @@ pub fn applyCliArgs(
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cfg.image_tokenizer = try expandTilde(arena, args[i], home_dir);
+        } else if (std.mem.eql(u8, arg, "--image-loras-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            cfg.image_loras_dir = try expandTilde(arena, args[i], home_dir);
         } else if (std.mem.eql(u8, arg, "--image2-dit")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -780,7 +788,7 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
         if (cfg.jev_model != null) {
             return failValidation(log_errors, "--jev-model requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
         }
-        if (cfg.image_dit != null or cfg.image_te != null or cfg.image_vae != null or cfg.image_tokenizer != null or
+        if (cfg.image_dit != null or cfg.image_te != null or cfg.image_vae != null or cfg.image_tokenizer != null or cfg.image_loras_dir != null or
             cfg.image2_dit != null or cfg.image2_vae != null or cfg.image2_te != null or cfg.image2_tokenizer != null)
         {
             return failValidation(log_errors, "--image-* / --image2-* require a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
@@ -1058,6 +1066,7 @@ test "parseZon parses all fields and expands tilde on path fields" {
         \\    .image_te = "~/img/te.safetensors",
         \\    .image_vae = "~/img/vae.safetensors",
         \\    .image_tokenizer = "~/img/tok",
+        \\    .image_loras_dir = "~/img/loras",
         \\}
     ;
 
@@ -1099,6 +1108,7 @@ test "parseZon parses all fields and expands tilde on path fields" {
     try std.testing.expectEqualStrings("/home/vsidot/img/te.safetensors", cfg.image_te.?);
     try std.testing.expectEqualStrings("/home/vsidot/img/vae.safetensors", cfg.image_vae.?);
     try std.testing.expectEqualStrings("/home/vsidot/img/tok", cfg.image_tokenizer.?);
+    try std.testing.expectEqualStrings("/home/vsidot/img/loras", cfg.image_loras_dir.?);
 }
 
 test "parseJson parses subset and preserves built-in defaults" {

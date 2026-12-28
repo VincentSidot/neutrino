@@ -71,6 +71,7 @@
     // .image_te = "~/models/image/qwen3_vl_8b_int8.safetensors",
     // .image_vae = "~/models/image/vae.safetensors",
     // .image_tokenizer = "~/models/image/tokenizer",
+    // .image_loras_dir = "~/models/image/loras", // optional directory for runtime Qwen-Image-2.1 BF16 DiT LoRAs
     // Optional secondary image model (e.g. Ideogram 4.6 alongside Qwen-Image-2.1, `#111`):
     // .image2_dit = "~/models/image/ideogram46_int8.safetensors",
     // .image2_vae = "~/models/image/flux2_vae.safetensors",

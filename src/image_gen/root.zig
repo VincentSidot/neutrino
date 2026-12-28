@@ -26,6 +26,8 @@ pub const Flux2Vae = flux2_vae.Flux2Vae;
 pub const qwen_image21 = @import("qwen_image21.zig");
 /// See `qwen_image21.QwenImage21Dit`.
 pub const QwenImage21Dit = qwen_image21.QwenImage21Dit;
+/// Ephemeral ConvRot-space BF16 DiT LoRA loader for `Qwen-Image-2.1` (`0 MiB` at rest).
+pub const lora = @import("lora.zig");
 /// Ephemeral `Ideogram 4.6` 34L Single-Stream DiT (`0 MiB` at rest, T2I + multi-ref Edit).
 pub const ideogram46 = @import("ideogram46.zig");
 /// See `ideogram46.Ideogram46Dit`.
@@ -166,6 +168,8 @@ pub const KernelFns = struct {
     dit_swiglu_convrot: cuda.Function,
     dit_rms_rope_3d: cuda.Function,
     dit_bf16_gemm: cuda.Function,
+    dit_lora_down: cuda.Function,
+    dit_lora_up_add: cuda.Function,
     dit_zc_rms_norm: cuda.Function,
     dit_last_ln: cuda.Function,
     dit_cast_bf16: cuda.Function,
@@ -211,6 +215,8 @@ pub const KernelFns = struct {
             .dit_swiglu_convrot = try module.function("ditSwigluConvrot256QuantI8"),
             .dit_rms_rope_3d = try module.function("ditRmsNormRope3d"),
             .dit_bf16_gemm = try module.function("ditBf16Gemm"),
+            .dit_lora_down = try module.function("ditLoraDownI8Bf16"),
+            .dit_lora_up_add = try module.function("ditLoraUpAddBf16"),
             .dit_zc_rms_norm = try module.function("ditZeroCenteredRmsNorm"),
             .dit_last_ln = try module.function("ditLastLayerNorm"),
             .dit_cast_bf16 = try module.function("ditCastBf16"),
@@ -380,6 +386,41 @@ pub const KernelFns = struct {
             .block = .{ .x = 128 },
             .stream = stream,
         }, .{ x, w, out, n_rows, m_cols, k_dim, act });
+    }
+
+    /// Launch ConvRot-space BF16 DiT LoRA delta accumulation:
+    /// `out += [gate *] scale * ((x_deq @ a_rot^T) @ b^T)`.
+    pub fn launchDitLoraDelta(
+        self: *const KernelFns,
+        xq: DevicePtr,
+        xs: DevicePtr,
+        a_rot: DevicePtr,
+        b_bf16: DevicePtr,
+        h_scratch: DevicePtr,
+        gate_prefix: DevicePtr,
+        gate_target: DevicePtr,
+        out: DevicePtr,
+        n_rows: u32,
+        m_cols: u32,
+        k_dim: u32,
+        rank: u32,
+        rank_pad: u32,
+        prefix_len: u32,
+        epilogue: u32,
+        scale: f32,
+        stream: ?cuda.Stream,
+    ) cuda.Error!void {
+        try cuda.launch(self.dit_lora_down, .{
+            .grid = .{ .x = (rank_pad + 63) / 64, .y = (n_rows + 63) / 64 },
+            .block = .{ .x = 128 },
+            .stream = stream,
+        }, .{ xq, xs, a_rot, h_scratch, n_rows, rank, rank_pad, k_dim });
+
+        try cuda.launch(self.dit_lora_up_add, .{
+            .grid = .{ .x = (m_cols + 63) / 64, .y = (n_rows + 63) / 64 },
+            .block = .{ .x = 128 },
+            .stream = stream,
+        }, .{ h_scratch, b_bf16, gate_prefix, gate_target, out, n_rows, m_cols, rank_pad, prefix_len, epilogue, scale });
     }
 
     /// Launch broadcast row-bias addition (`ditAddBiasF32`: `x[r, c] += bias[c]`).
@@ -858,6 +899,8 @@ test {
     _ = taylorseer;
     _ = dicache;
     _ = vae;
+    _ = lora;
     _ = qwen_image21;
     _ = pipeline;
+    _ = @import("pipeline_test.zig");
 }

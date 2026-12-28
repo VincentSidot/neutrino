@@ -36,6 +36,8 @@ pub const ImageContext = struct {
     backend: ?image_gen.ImageGenBackend = null,
     /// Optional additional backends selectable via `"model"` (e.g. Qwen-Image-2.1 + Ideogram 4.6, `#111`).
     extra_backends: [max_image_backends - 1]?image_gen.ImageGenBackend = .{ null, null, null },
+    /// Optional directory containing runtime DiT LoRA `.safetensors` files (`image_loras_dir`).
+    loras_dir: ?[]const u8 = null,
 
     /// Collects all registered backends into `buf` (primary first) and returns the populated slice.
     pub fn listBackends(self: ImageContext, buf: *[max_image_backends]image_gen.ImageGenBackend) []const image_gen.ImageGenBackend {
@@ -108,6 +110,9 @@ const ParsedImageRequest = struct {
     seeds_buf: [max_batch_seeds]u64 = @splat(0),
     seeds_len: usize = 0,
     rgba: bool = false,
+    ref_resolution: u32 = 0,
+    lora_name: ?[]const u8 = null,
+    lora_strength: f32 = 1.0,
     response_format: ResponseFormat = .b64_json,
     taylorseer: image_gen.taylorseer.Config = .disabled,
     dicache: image_gen.dicache.Config = .disabled,
@@ -176,6 +181,34 @@ fn handleImageRequest(
         try respondJsonError(gpa, req, .bad_request, "unknown image model (inspect GET /v1/capabilities for loaded models)");
         return;
     };
+
+    var resolved_lora_path: ?[]u8 = null;
+    defer if (resolved_lora_path) |p| gpa.free(p);
+    if (params.lora_name) |lname| {
+        if (!backend.meta.supports_lora) {
+            try respondJsonError(gpa, req, .bad_request, "selected image model does not support runtime LoRA");
+            return;
+        }
+        const ldir = ctx.loras_dir orelse {
+            try respondJsonError(gpa, req, .bad_request, "LoRA requested but image_loras_dir is not configured");
+            return;
+        };
+        resolved_lora_path = resolveLoraPath(gpa, io, ldir, lname) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLoraName => {
+                try respondJsonError(gpa, req, .bad_request, "invalid LoRA name (relative name only, no '..' or absolute paths)");
+                return;
+            },
+            error.AmbiguousLoraName => {
+                try respondJsonError(gpa, req, .bad_request, "ambiguous LoRA name prefix (specify a more specific name from GET /v1/capabilities)");
+                return;
+            },
+            error.LoraNotFound => {
+                try respondJsonError(gpa, req, .not_found, "LoRA file not found in image_loras_dir");
+                return;
+            },
+        };
+    }
 
     // Decode optional base64 reference images for `/v1/images/edits` (or `"images"` array on either route).
     var ref_owned: std.ArrayList([]u8) = .empty;
@@ -264,11 +297,14 @@ fn handleImageRequest(
         .denoise = params.denoise,
         .rgba = params.rgba,
         .ref_images = ref_slices.items,
+        .ref_resolution = params.ref_resolution,
+        .lora_path = resolved_lora_path,
+        .lora_strength = params.lora_strength,
         .taylorseer = params.taylorseer,
         .dicache = params.dicache,
     }) catch |err| {
         const status: std.http.Status = switch (err) {
-            error.InvalidDimensions, error.InvalidPrompt, error.InvalidImage, error.UnsupportedFormat => .bad_request,
+            error.InvalidDimensions, error.InvalidPrompt, error.InvalidImage, error.UnsupportedFormat, error.InvalidLoraShape, error.UnsupportedLoraFormat => .bad_request,
             error.VramLimitExceeded => .service_unavailable,
             else => .internal_server_error,
         };
@@ -399,6 +435,47 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
     if (obj.get("rgba")) |rv| {
         if (rv == .bool) out.rgba = rv.bool;
     }
+    if (obj.get("ref_resolution")) |rrv| {
+        if (rrv != .integer) return error.InvalidRequest;
+        if (rrv.integer != 0 and (rrv.integer < 128 or rrv.integer > 2048)) return error.InvalidRequest;
+        out.ref_resolution = @intCast(rrv.integer);
+    }
+    if (obj.get("lora_strength")) |lsv| {
+        const ls: f32 = switch (lsv) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => return error.InvalidRequest,
+        };
+        if (!std.math.isFinite(ls) or ls < -4.0 or ls > 4.0) return error.InvalidRequest;
+        out.lora_strength = ls;
+    }
+    if (obj.get("lora")) |lv| {
+        switch (lv) {
+            .null => {},
+            .string => |s| {
+                const trimmed = std.mem.trim(u8, s, " \t\r\n");
+                if (trimmed.len == 0) return error.InvalidRequest;
+                out.lora_name = trimmed;
+            },
+            .object => |lo| {
+                const nv = lo.get("name") orelse return error.InvalidRequest;
+                if (nv != .string) return error.InvalidRequest;
+                const trimmed = std.mem.trim(u8, nv.string, " \t\r\n");
+                if (trimmed.len == 0) return error.InvalidRequest;
+                out.lora_name = trimmed;
+                if (lo.get("strength") orelse lo.get("scale")) |sv| {
+                    const ls: f32 = switch (sv) {
+                        .float => |f| @floatCast(f),
+                        .integer => |n| @floatFromInt(n),
+                        else => return error.InvalidRequest,
+                    };
+                    if (!std.math.isFinite(ls) or ls < -4.0 or ls > 4.0) return error.InvalidRequest;
+                    out.lora_strength = ls;
+                }
+            },
+            else => return error.InvalidRequest,
+        }
+    }
     if (obj.get("taylorseer")) |tsv| {
         switch (tsv) {
             .bool => |b| {
@@ -470,6 +547,180 @@ fn parseImageRequest(val: std.json.Value) error{InvalidRequest}!ParsedImageReque
     }
     if (out.response_format == .png and out.batchCount() > 1) return error.InvalidRequest;
     return out;
+}
+
+/// Errors returned by `resolveLoraPath`.
+pub const LoraResolveError = error{
+    InvalidLoraName,
+    LoraNotFound,
+    AmbiguousLoraName,
+    OutOfMemory,
+};
+
+const max_lora_scan_depth: usize = 4;
+const max_lora_list_entries: usize = 128;
+
+fn isSafeRelativeLoraName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 256) return false;
+    if (name[0] == '/' or name[0] == '\\') return false;
+    if (std.mem.findScalar(u8, name, 0) != null) return false;
+    if (std.mem.findScalar(u8, name, '\\') != null) return false;
+    var segs = std.mem.splitScalar(u8, name, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return false;
+    f.close(io);
+    return true;
+}
+
+fn stripSafetensorsExt(s: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, s, ".safetensors"))
+        s[0 .. s.len - ".safetensors".len]
+    else
+        s;
+}
+
+fn collectLoraRelPaths(
+    gpa: Allocator,
+    io: std.Io,
+    base_dir: []const u8,
+    rel_prefix: []const u8,
+    depth: usize,
+    out: *std.ArrayList([]u8),
+) Allocator.Error!void {
+    if (depth > max_lora_scan_depth or out.items.len >= max_lora_list_entries) return;
+    const cur_dir_path = if (rel_prefix.len == 0)
+        try gpa.dupe(u8, base_dir)
+    else
+        try std.Io.Dir.path.join(gpa, &.{ base_dir, rel_prefix });
+    defer gpa.free(cur_dir_path);
+
+    var dir = std.Io.Dir.cwd().openDir(io, cur_dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var iter = dir.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (out.items.len >= max_lora_list_entries) break;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        const child_rel = if (rel_prefix.len == 0)
+            try gpa.dupe(u8, entry.name)
+        else
+            try gpa.print("{s}/{s}", .{ rel_prefix, entry.name });
+
+        if (entry.kind == .directory) {
+            defer gpa.free(child_rel);
+            try collectLoraRelPaths(gpa, io, base_dir, child_rel, depth + 1, out);
+        } else if ((entry.kind == .file or entry.kind == .sym_link) and std.mem.endsWith(u8, entry.name, ".safetensors")) {
+            try out.append(gpa, child_rel);
+        } else {
+            gpa.free(child_rel);
+        }
+    }
+}
+
+/// Lists available `.safetensors` LoRA stems (relative to `loras_dir`, sorted lexically,
+/// capped at 128 entries and depth 4) for `GET /v1/capabilities`.
+pub fn listAvailableLoras(gpa: Allocator, io: std.Io, loras_dir: []const u8) Allocator.Error![][]u8 {
+    var rels: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (rels.items) |r| gpa.free(r);
+        rels.deinit(gpa);
+    }
+    try collectLoraRelPaths(gpa, io, loras_dir, "", 0, &rels);
+
+    // Strip `.safetensors` extension in-place by reallocating clean stems.
+    const stems = try gpa.alloc([]u8, rels.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (stems[0..filled]) |s| gpa.free(s);
+        gpa.free(stems);
+    }
+    for (rels.items, 0..) |rel, idx| {
+        stems[idx] = try gpa.dupe(u8, stripSafetensorsExt(rel));
+        filled = idx + 1;
+    }
+    for (rels.items) |r| gpa.free(r);
+    rels.deinit(gpa);
+
+    std.sort.heap([]u8, stems, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return stems;
+}
+
+/// Safely resolves a client-requested LoRA name inside `loras_dir` with path-traversal protection.
+///
+/// Resolution priority:
+/// 1. Direct file `<loras_dir>/<name>`
+/// 2. Direct file `<loras_dir>/<name>.safetensors`
+/// 3. Recursive exact match on relative path, basename, or filename stem (`qwen21/<name>.safetensors`)
+/// 4. Unique case-insensitive filename-stem prefix match (e.g. `bfs_head_v1.1` -> `qwen21/bfs_head_v1.1_qwen_2.1.safetensors`)
+pub fn resolveLoraPath(gpa: Allocator, io: std.Io, loras_dir: []const u8, name: []const u8) LoraResolveError![]u8 {
+    if (!isSafeRelativeLoraName(name)) return error.InvalidLoraName;
+
+    // 1. Direct `<loras_dir>/<name>`
+    const direct = try std.Io.Dir.path.join(gpa, &.{ loras_dir, name });
+    if (std.mem.endsWith(u8, direct, ".safetensors") and fileExists(io, direct)) {
+        return direct;
+    }
+    gpa.free(direct);
+
+    // 2. Direct `<loras_dir>/<name>.safetensors`
+    if (!std.mem.endsWith(u8, name, ".safetensors")) {
+        const with_ext_name = try gpa.print("{s}.safetensors", .{name});
+        defer gpa.free(with_ext_name);
+        const direct_ext = try std.Io.Dir.path.join(gpa, &.{ loras_dir, with_ext_name });
+        if (fileExists(io, direct_ext)) return direct_ext;
+        gpa.free(direct_ext);
+    }
+
+    // 3. Bounded recursive scan for exact relative/basename/stem match, then unique stem prefix.
+    var rels: std.ArrayList([]u8) = .empty;
+    defer {
+        for (rels.items) |r| gpa.free(r);
+        rels.deinit(gpa);
+    }
+    try collectLoraRelPaths(gpa, io, loras_dir, "", 0, &rels);
+
+    const want_stem = stripSafetensorsExt(name);
+    var exact_match: ?[]const u8 = null;
+    var exact_count: usize = 0;
+    var prefix_match: ?[]const u8 = null;
+    var prefix_count: usize = 0;
+
+    for (rels.items) |rel| {
+        const rel_stem = stripSafetensorsExt(rel);
+        const base = std.Io.Dir.path.basename(rel);
+        const base_stem = stripSafetensorsExt(base);
+        if (std.ascii.eqlIgnoreCase(rel, name) or
+            std.ascii.eqlIgnoreCase(rel_stem, want_stem) or
+            std.ascii.eqlIgnoreCase(base, name) or
+            std.ascii.eqlIgnoreCase(base_stem, want_stem))
+        {
+            exact_match = rel;
+            exact_count += 1;
+        } else if (startsWithIgnoreCase(base_stem, want_stem) or startsWithIgnoreCase(rel_stem, want_stem)) {
+            prefix_match = rel;
+            prefix_count += 1;
+        }
+    }
+
+    if (exact_count == 1) {
+        return try std.Io.Dir.path.join(gpa, &.{ loras_dir, exact_match.? });
+    }
+    if (exact_count > 1) return error.AmbiguousLoraName;
+    if (prefix_count == 1) {
+        return try std.Io.Dir.path.join(gpa, &.{ loras_dir, prefix_match.? });
+    }
+    if (prefix_count > 1) return error.AmbiguousLoraName;
+    return error.LoraNotFound;
 }
 
 fn decodeBase64OrDataUri(gpa: Allocator, raw: []const u8) error{ OutOfMemory, InvalidBase64 }![]u8 {
@@ -675,4 +926,83 @@ test "ImageContext resolves primary, secondary, auto, and alias image models (#1
     try std.testing.expectEqualStrings("ideogram-4.6", ctx.resolve("ideogram").?.model_name);
     try std.testing.expectEqualStrings("qwen-image-2.1-turbo", ctx.resolve("qwen-image-2.1").?.model_name);
     try std.testing.expect(ctx.resolve("flux-unknown") == null);
+}
+
+test "parseImageRequest parses lora string, lora object, lora_strength, and ref_resolution" {
+    const gpa = std.testing.allocator;
+
+    var p1 = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"swap head\",\"lora\":\"bfs_head_v1.1\",\"lora_strength\":0.85,\"ref_resolution\":768}",
+        .{},
+    );
+    defer p1.deinit();
+    const r1 = try parseImageRequest(p1.value);
+    try std.testing.expectEqualStrings("bfs_head_v1.1", r1.lora_name.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), r1.lora_strength, 1e-6);
+    try std.testing.expectEqual(@as(u32, 768), r1.ref_resolution);
+
+    var p2 = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"prompt\":\"swap head\",\"lora\":{\"name\":\"qwen21/bfs_head_v1.1\",\"strength\":1.25}}",
+        .{},
+    );
+    defer p2.deinit();
+    const r2 = try parseImageRequest(p2.value);
+    try std.testing.expectEqualStrings("qwen21/bfs_head_v1.1", r2.lora_name.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), r2.lora_strength, 1e-6);
+
+    const bad_payloads = [_][]const u8{
+        "{\"prompt\":\"hi\",\"lora\":\"\"}",
+        "{\"prompt\":\"hi\",\"lora\":123}",
+        "{\"prompt\":\"hi\",\"lora\":{\"strength\":1.0}}",
+        "{\"prompt\":\"hi\",\"lora_strength\":5.0}",
+        "{\"prompt\":\"hi\",\"ref_resolution\":64}",
+        "{\"prompt\":\"hi\",\"ref_resolution\":4096}",
+    };
+    for (bad_payloads) |payload| {
+        var bad = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        defer bad.deinit();
+        try std.testing.expectError(error.InvalidRequest, parseImageRequest(bad.value));
+    }
+}
+
+test "resolveLoraPath resolves nested files, stem prefix, and blocks path traversal" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "qwen21");
+    const f = try tmp.dir.createFile(io, "qwen21/bfs_head_v1.1_qwen_2.1.safetensors", .{ .truncate = true });
+    f.close(io);
+
+    const base_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base_path);
+
+    // Path traversal & absolute paths must be rejected.
+    try std.testing.expectError(error.InvalidLoraName, resolveLoraPath(gpa, io, base_path, "../secret.safetensors"));
+    try std.testing.expectError(error.InvalidLoraName, resolveLoraPath(gpa, io, base_path, "/etc/passwd"));
+    try std.testing.expectError(error.InvalidLoraName, resolveLoraPath(gpa, io, base_path, "qwen21/../../foo"));
+
+    // Exact subdir + stem match
+    const p_sub = try resolveLoraPath(gpa, io, base_path, "qwen21/bfs_head_v1.1_qwen_2.1");
+    defer gpa.free(p_sub);
+    try std.testing.expect(std.mem.endsWith(u8, p_sub, "qwen21/bfs_head_v1.1_qwen_2.1.safetensors"));
+
+    // Stem prefix match (`bfs_head_v1.1`)
+    const p_pfx = try resolveLoraPath(gpa, io, base_path, "bfs_head_v1.1");
+    defer gpa.free(p_pfx);
+    try std.testing.expectEqualStrings(p_sub, p_pfx);
+
+    // Listing returns sorted relative stem without `.safetensors`
+    const listed = try listAvailableLoras(gpa, io, base_path);
+    defer {
+        for (listed) |s| gpa.free(s);
+        gpa.free(listed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("qwen21/bfs_head_v1.1_qwen_2.1", listed[0]);
 }

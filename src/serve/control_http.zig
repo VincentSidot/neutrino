@@ -308,7 +308,7 @@ pub fn formatCapabilitiesJson(
     t: TelemetrySnapshot,
     config: Config,
 ) Allocator.Error![]u8 {
-    return formatCapabilitiesJsonWithCaps(gpa, active_model, max_ctx, .{
+    return formatCapabilitiesJsonWithCaps(gpa, null, active_model, max_ctx, .{
         .vision = has_vision,
         .vqa_score = has_vision,
         .max_slots = @max(@as(u32, 1), t.max_slots),
@@ -317,6 +317,7 @@ pub fn formatCapabilitiesJson(
 
 fn formatCapabilitiesJsonWithCaps(
     gpa: Allocator,
+    io_opt: ?std.Io,
     active_model: []const u8,
     max_ctx: u32,
     caps: llm_backend.Capabilities,
@@ -372,15 +373,33 @@ fn formatCapabilitiesJsonWithCaps(
             config.guard_ctx.isEnabled(),
         },
     );
-    var img_buf: [@import("image_http.zig").max_image_backends]@import("image_gen").ImageGenBackend = undefined;
+    const img_http = @import("image_http.zig");
+    var img_buf: [img_http.max_image_backends]@import("image_gen").ImageGenBackend = undefined;
     const img_backends = config.image_ctx.listBackends(&img_buf);
-    try out.print(gpa, "\"enabled\":{},\"default_model\":", .{img_backends.len > 0});
+    try out.print(gpa, "\"enabled\":{},\"loras_configured\":{},\"default_model\":", .{
+        img_backends.len > 0,
+        config.image_ctx.loras_dir != null,
+    });
     if (img_backends.len > 0) {
         try openai.appendJsonString(gpa, &out, img_backends[0].model_name);
     } else {
         try out.appendSlice(gpa, "null");
     }
-    try out.appendSlice(gpa, ",\"models\":[");
+    try out.appendSlice(gpa, ",\"loras\":[");
+    if (config.image_ctx.loras_dir) |ldir| {
+        if (io_opt) |io| {
+            const loras = try img_http.listAvailableLoras(gpa, io, ldir);
+            defer {
+                for (loras) |s| gpa.free(s);
+                gpa.free(loras);
+            }
+            for (loras, 0..) |name, idx| {
+                if (idx > 0) try out.append(gpa, ',');
+                try openai.appendJsonString(gpa, &out, name);
+            }
+        }
+    }
+    try out.appendSlice(gpa, "],\"models\":[");
     for (img_backends, 0..) |b, idx| {
         if (idx > 0) try out.append(gpa, ',');
         try out.appendSlice(gpa, "{\"id\":");
@@ -390,12 +409,13 @@ fn formatCapabilitiesJsonWithCaps(
         try out.print(
             gpa,
             ",\"modes\":[\"generate\",\"edit\"],\"prompt_format\":\"{s}\"," ++
-                "\"supports_rgba\":{},\"supports_denoise\":{}," ++
+                "\"supports_rgba\":{},\"supports_denoise\":{},\"supports_lora\":{}," ++
                 "\"supports_acceleration\":[\"dicache\",\"taylorseer\"],\"default_steps\":{d}}}",
             .{
                 b.meta.prompt_format.asStr(),
                 b.meta.supports_rgba,
                 b.meta.supports_denoise,
+                b.meta.supports_lora,
                 b.meta.default_steps,
             },
         );
@@ -407,6 +427,7 @@ fn formatCapabilitiesJsonWithCaps(
 /// Handles `GET /v1/capabilities` returning structured LLM/Vision, Audio, and Image capabilities (`#111`).
 pub fn handleCapabilities(
     gpa: Allocator,
+    io: std.Io,
     backend: LlmBackend,
     config: Config,
     req: *std.http.Server.Request,
@@ -414,6 +435,7 @@ pub fn handleCapabilities(
     const caps = backend.capabilities();
     const body = try formatCapabilitiesJsonWithCaps(
         gpa,
+        io,
         backend.modelName(),
         backend.maxContext(),
         caps,
@@ -1328,6 +1350,7 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
                     .prompt_format = .natural_text,
                     .supports_rgba = true,
                     .supports_denoise = true,
+                    .supports_lora = true,
                     .default_steps = 6,
                 },
                 .generateFn = dummyCapImageGen,
@@ -1376,9 +1399,11 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
     try std.testing.expectEqualStrings("natural_text", models[0].object.get("prompt_format").?.string);
     try std.testing.expect(models[0].object.get("supports_rgba").?.bool);
     try std.testing.expect(models[0].object.get("supports_denoise").?.bool);
+    try std.testing.expect(models[0].object.get("supports_lora").?.bool);
     try std.testing.expectEqualStrings("json_bbox", models[1].object.get("prompt_format").?.string);
     try std.testing.expect(!models[1].object.get("supports_rgba").?.bool);
     try std.testing.expect(models[1].object.get("supports_denoise").?.bool);
+    try std.testing.expect(!models[1].object.get("supports_lora").?.bool);
 
     // When vision is disabled, `vision.vqa_score` must advertise false (#113).
     const json_no_vis = try formatCapabilitiesJson(gpa, "qwen4-35b-a3b", 1_048_576, false, .{

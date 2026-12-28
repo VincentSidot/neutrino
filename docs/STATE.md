@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-25.
+2026-12-28.
 
 ## Where the project is
 
@@ -53,7 +53,9 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`, `#112`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
      shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (Base/Turbo +
-     RGBA VAE) and **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE + JSON bbox)
+     RGBA VAE + ephemeral ConvRot-space BF16 DiT LoRAs via `--image-loras-dir` /
+     `image_loras_dir`, inline `<imageN>` prompt splicing & smart `ref_resolution`
+     auto-resize) and **Ideogram 4.6** (`Flux.2` VAE + 13-tap TE + JSON bbox)
      simultaneously in one server via `POST /v1/images/generations`,
      `/v1/images/edits` (`"model"` selection, low-denoise `img2img` refinement
      `denoise` in `0.05..1.0`, and single-window multi-seed macro-batching

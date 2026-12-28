@@ -19,6 +19,7 @@ const png = @import("png.zig");
 const vae_mod = @import("vae.zig");
 const flux2_vae_mod = @import("flux2_vae.zig");
 const dit_mod = @import("qwen_image21.zig");
+const lora_mod = @import("lora.zig");
 const ideogram_mod = @import("ideogram46.zig");
 const te_mod = @import("qwen3vl.zig");
 const taylorseer_mod = @import("taylorseer.zig");
@@ -116,6 +117,13 @@ pub const GenerateRequest = struct {
     rgba: bool = false,
     /// Optional encoded reference images (PNG/JPEG/BMP/PPM bytes) for editing.
     ref_images: []const []const u8 = &.{},
+    /// Optional target reference-image resolution (`0` = smart auto-cap preserving aspect ratio,
+    /// `128..2048` = explicit target area rounded to multiple of 32).
+    ref_resolution: u32 = 0,
+    /// Optional ephemeral BF16 DiT LoRA safetensors path (`Qwen-Image-2.1` only, `0 MiB` at rest).
+    lora_path: ?[]const u8 = null,
+    /// Strength multiplier applied to `lora_path` (`[-4.0, 4.0]`, `0.0` = identity bypass).
+    lora_strength: f32 = 1.0,
     /// Optional TaylorSeer DiT output forecasting (`#95`; `.disabled` by default -> bit-exact).
     taylorseer: taylorseer_mod.Config = .disabled,
     /// Optional DiCache online shallow-probe adaptive caching (`#96`; `.disabled` by default -> bit-exact).
@@ -190,6 +198,7 @@ pub const BackendMeta = struct {
     prompt_format: PromptFormat = .natural_text,
     supports_rgba: bool = false,
     supports_denoise: bool = false,
+    supports_lora: bool = false,
     default_steps: u32 = 6,
 };
 
@@ -301,8 +310,53 @@ fn validateBatchRequest(req: GenerateRequest, default_steps: u32) Error!u32 {
     const steps = req.steps orelse default_steps;
     if (steps == 0 or steps > 100) return error.InvalidDimensions;
     if (!std.math.isFinite(req.denoise) or req.denoise < 0.05 or req.denoise > 1.0) return error.InvalidDimensions;
+    if (req.ref_resolution != 0 and (req.ref_resolution < 128 or req.ref_resolution > 2048)) return error.InvalidDimensions;
+    if (!std.math.isFinite(req.lora_strength) or req.lora_strength < -4.0 or req.lora_strength > 4.0) return error.InvalidDimensions;
     if (req.seeds.len > max_batch_seeds) return error.InvalidDimensions;
     return steps;
+}
+
+/// Target dimensions and resize flag computed for one reference image.
+pub const RefDims = struct {
+    w: u32,
+    h: u32,
+    needs_resize: bool,
+};
+
+/// Computes reference image dimensions preserving aspect ratio (matching ComfyUI
+/// `TextEncodeQwenImage21`: `w = round(sqrt(res^2 * ratio) / 32) * 32`).
+///
+/// - When `ref_resolution > 0`: targets `ref_resolution x ref_resolution` area explicitly.
+/// - When `ref_resolution == 0`: applies a smart VRAM-safe auto-cap (`1024` for 1–2 refs,
+///   `768` for 3–4 refs, `512` for 5+ refs) only downscaling images whose area exceeds the cap.
+pub fn computeRefDimensions(src_w: u32, src_h: u32, n_refs: usize, ref_resolution: u32) RefDims {
+    const safe_w: u32 = @max(src_w, 16);
+    const safe_h: u32 = @max(src_h, 16);
+
+    const target_res: ?u32 = blk: {
+        if (ref_resolution > 0) break :blk ref_resolution;
+        const auto_cap: u32 = if (n_refs >= 5) 512 else if (n_refs >= 3) 768 else 1024;
+        const src_area: u64 = @as(u64, safe_w) * safe_h;
+        const cap_area: u64 = @as(u64, auto_cap) * auto_cap;
+        if (src_area > cap_area) break :blk auto_cap;
+        break :blk null;
+    };
+
+    if (target_res) |res| {
+        const ratio: f64 = @as(f64, @floatFromInt(safe_w)) / @as(f64, @floatFromInt(safe_h));
+        const res_f: f64 = @floatFromInt(res);
+        const raw_w = @sqrt(res_f * res_f * ratio);
+        const raw_h = @sqrt(res_f * res_f / ratio);
+        const w_round: u32 = @intFromFloat(@round(raw_w / 32.0));
+        const h_round: u32 = @intFromFloat(@round(raw_h / 32.0));
+        const w: u32 = std.math.clamp(@max(w_round, 1) * 32, 32, 2048);
+        const h: u32 = std.math.clamp(@max(h_round, 1) * 32, 32, 2048);
+        return .{ .w = w, .h = h, .needs_resize = (w != src_w or h != src_h) };
+    }
+
+    const w: u32 = @max((safe_w / 16) * 16, 16);
+    const h: u32 = @max((safe_h / 16) * 16, 16);
+    return .{ .w = w, .h = h, .needs_resize = false };
 }
 
 fn generateSingleFromBatch(self: anytype, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
@@ -390,6 +444,7 @@ pub const QwenImage21Pipeline = struct {
                 .prompt_format = .natural_text,
                 .supports_rgba = true,
                 .supports_denoise = true,
+                .supports_lora = true,
                 .default_steps = 6,
             },
             .generateFn = generateErased,
@@ -448,9 +503,24 @@ pub const QwenImage21Pipeline = struct {
             for (req.ref_images, 0..) |img_bytes, ri| {
                 var rgb = try vision.image.decode(gpa, img_bytes);
                 defer rgb.deinit(gpa);
-                const rh: u32 = @max((rgb.height / 16) * 16, 16);
-                const rw: u32 = @max((rgb.width / 16) * 16, 16);
-                const rgba_in = try rgbToRgbaF32Crop(gpa, rgb, rw, rh);
+                const rdims = computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
+                if (rdims.needs_resize) {
+                    log.debug("auto-resized ref[{d}] {d}x{d} -> {d}x{d} (n_refs={d}, ref_res={d})", .{
+                        ri,
+                        rgb.width,
+                        rgb.height,
+                        rdims.w,
+                        rdims.h,
+                        req.ref_images.len,
+                        req.ref_resolution,
+                    });
+                }
+                const rh: u32 = rdims.h;
+                const rw: u32 = rdims.w;
+                const rgba_in = if (rdims.needs_resize)
+                    try rgbToRgbaF32Resize(gpa, rgb, rw, rh)
+                else
+                    try rgbToRgbaF32Crop(gpa, rgb, rw, rh);
                 defer gpa.free(rgba_in);
 
                 const z = try self.vae.encode(gpa, io, &self.fns, rgba_in, rh, rw, null);
@@ -532,12 +602,29 @@ pub const QwenImage21Pipeline = struct {
             noises_init = k + 1;
         }
 
+        const lora_spec: ?lora_mod.Spec = if (req.lora_path) |lp|
+            (if (req.lora_strength != 0.0) .{ .path = lp, .strength = req.lora_strength } else null)
+        else
+            null;
+        const lora_est: lora_mod.VramEstimate = if (lora_spec) |ls|
+            try lora_mod.estimateVram(gpa, io, ls.path)
+        else
+            .{};
+
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats_norm = blk: {
-            const est_dit_vram: u64 = if (ref_latents.items.len > 0) 11 * 1024 * 1024 * 1024 else 8500 * 1024 * 1024;
+            const est_dit_vram: u64 = self.dit.estimateSessionVramBytes(
+                h_lat,
+                w_lat,
+                cond_n_tokens,
+                ref_latents.items,
+                true,
+                lora_est.weight_bytes,
+                lora_est.max_rank_pad,
+            ) + 256 * 1024 * 1024;
             try self.acquireVram(est_dit_vram);
             defer self.releaseVram();
-            var sess = try self.dit.loadSession(io, &self.fns);
+            var sess = try self.dit.loadSessionWithLora(gpa, io, &self.fns, lora_spec);
             defer sess.deinit();
             break :blk try sess.sampleBatch(
                 gpa,
@@ -739,9 +826,13 @@ pub const Ideogram46Pipeline = struct {
             for (req.ref_images, 0..) |img_bytes, ri| {
                 var rgb = try vision.image.decode(gpa, img_bytes);
                 defer rgb.deinit(gpa);
-                const rh: u32 = @max((rgb.height / 16) * 16, 16);
-                const rw: u32 = @max((rgb.width / 16) * 16, 16);
-                const rgb_01 = try rgbToF3201Crop(gpa, rgb, rw, rh);
+                const rdims = computeRefDimensions(rgb.width, rgb.height, req.ref_images.len, req.ref_resolution);
+                const rh: u32 = rdims.h;
+                const rw: u32 = rdims.w;
+                const rgb_01 = if (rdims.needs_resize)
+                    try rgbToF3201Resize(gpa, rgb, rw, rh)
+                else
+                    try rgbToF3201Crop(gpa, rgb, rw, rh);
                 defer gpa.free(rgb_01);
 
                 const z = try self.vae.encode(gpa, io, &self.fns, rgb_01, rh, rw, null);
@@ -973,11 +1064,13 @@ fn rgbToF3201Crop(gpa: Allocator, rgb: vision.image.RgbImage, target_w: u32, tar
     return convertRgbImage(gpa, rgb, target_w, target_h, false, false);
 }
 
-const PromptTokens = struct {
+/// Tokenized `Qwen-Image-2.1` prompt IDs and post-crop reference-image splice indices.
+pub const PromptTokens = struct {
     ids: []u32,
     image_slots: []u32,
 
-    fn deinit(self: *PromptTokens, gpa: Allocator) void {
+    /// Free owned token IDs and image splice slot indices.
+    pub fn deinit(self: *PromptTokens, gpa: Allocator) void {
         gpa.free(self.ids);
         gpa.free(self.image_slots);
         self.* = undefined;
@@ -987,6 +1080,12 @@ const PromptTokens = struct {
 /// Format and tokenize a `Qwen-Image-2.1` prompt (T2I or multi-ref edit) using `tok`.
 /// User prompt bytes are encoded with `allow_special = false` (anti-injection), while
 /// template headers use `allow_special = true`.
+///
+/// When `n_refs > 0`, scans `prompt` for inline `<image1>`, `<image2>`, ..., `<imageN>` tags:
+/// - Any tag present in `prompt` splits tokenization at the exact byte boundary right after its
+///   first occurrence, recording `image_slots[K - 1]` right after `<imageK>` without duplicating it.
+/// - Any tag absent from `prompt` is prepended before `prompt` in ascending order (preserving
+///   100% backwards compatibility for callers that omit `<imageN>` tags).
 pub fn tokenizeQwenImage21Prompt(
     gpa: Allocator,
     tok: *const tokenizer.Tokenizer,
@@ -995,8 +1094,6 @@ pub fn tokenizeQwenImage21Prompt(
 ) tokenizer.Error!PromptTokens {
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(gpa);
-    var slots: std.ArrayList(u32) = .empty;
-    errdefer slots.deinit(gpa);
 
     const sys_ids = try tok.encode(gpa, system_prefix, true);
     defer gpa.free(sys_ids);
@@ -1015,19 +1112,71 @@ pub fn tokenizeQwenImage21Prompt(
         }
     }
 
-    // For multi-ref editing, splice `<image1>`, `<image2>`, ... tags and record exact slot positions.
-    var tag_buf: [32]u8 = undefined;
-    for (0..n_refs) |ri| {
-        const tag = std.mem.print(&tag_buf, "{s}<image{d}>", .{ if (ri > 0) " " else "", ri + 1 }) catch return error.OutOfMemory;
-        const tag_ids = try tok.encode(gpa, tag, false);
-        defer gpa.free(tag_ids);
-        try ids.appendSlice(gpa, tag_ids);
-        try slots.append(gpa, @intCast(ids.items.len - drop));
-    }
+    const slots = try gpa.alloc(u32, n_refs);
+    errdefer gpa.free(slots);
 
-    const body_ids = try tok.encode(gpa, prompt, false);
-    defer gpa.free(body_ids);
-    try ids.appendSlice(gpa, body_ids);
+    if (n_refs > 0) {
+        const InlineHit = struct {
+            ref_idx: usize,
+            end_byte: usize,
+
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                return if (a.end_byte != b.end_byte) a.end_byte < b.end_byte else a.ref_idx < b.ref_idx;
+            }
+        };
+
+        var hits: std.ArrayList(InlineHit) = .empty;
+        defer hits.deinit(gpa);
+        var missing: std.ArrayList(usize) = .empty;
+        defer missing.deinit(gpa);
+
+        var tag_buf: [32]u8 = undefined;
+        for (0..n_refs) |ri| {
+            const needle = std.mem.print(&tag_buf, "<image{d}>", .{ri + 1}) catch return error.OutOfMemory;
+            if (std.mem.find(u8, prompt, needle)) |pos| {
+                try hits.append(gpa, .{ .ref_idx = ri, .end_byte = pos + needle.len });
+            } else {
+                try missing.append(gpa, ri);
+            }
+        }
+
+        // Prepend any missing `<imageK>` tags before `prompt`.
+        for (missing.items, 0..) |ri, mi| {
+            const tag = std.mem.print(&tag_buf, "{s}<image{d}>", .{ if (mi > 0) " " else "", ri + 1 }) catch return error.OutOfMemory;
+            const tag_ids = try tok.encode(gpa, tag, false);
+            defer gpa.free(tag_ids);
+            try ids.appendSlice(gpa, tag_ids);
+            slots[ri] = @intCast(ids.items.len - drop);
+        }
+
+        if (hits.items.len > 0) {
+            std.mem.sort(InlineHit, hits.items, {}, InlineHit.lessThan);
+            var cursor: usize = 0;
+            for (hits.items) |hit| {
+                const chunk = prompt[cursor..hit.end_byte];
+                if (chunk.len > 0) {
+                    const chunk_ids = try tok.encode(gpa, chunk, false);
+                    defer gpa.free(chunk_ids);
+                    try ids.appendSlice(gpa, chunk_ids);
+                }
+                slots[hit.ref_idx] = @intCast(ids.items.len - drop);
+                cursor = hit.end_byte;
+            }
+            if (cursor < prompt.len) {
+                const tail_ids = try tok.encode(gpa, prompt[cursor..], false);
+                defer gpa.free(tail_ids);
+                try ids.appendSlice(gpa, tail_ids);
+            }
+        } else {
+            const body_ids = try tok.encode(gpa, prompt, false);
+            defer gpa.free(body_ids);
+            try ids.appendSlice(gpa, body_ids);
+        }
+    } else {
+        const body_ids = try tok.encode(gpa, prompt, false);
+        defer gpa.free(body_ids);
+        try ids.appendSlice(gpa, body_ids);
+    }
 
     const suf_ids = try tok.encode(gpa, assistant_suffix, true);
     defer gpa.free(suf_ids);
@@ -1035,7 +1184,7 @@ pub fn tokenizeQwenImage21Prompt(
 
     return .{
         .ids = try ids.toOwnedSlice(gpa),
-        .image_slots = try slots.toOwnedSlice(gpa),
+        .image_slots = slots,
     };
 }
 

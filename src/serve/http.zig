@@ -453,7 +453,7 @@ pub fn dispatchRequestWithRuntime(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/v1/capabilities")) {
-        try control_http.handleCapabilities(gpa, backend, config, req);
+        try control_http.handleCapabilities(gpa, io, backend, config, req);
         return;
     }
 

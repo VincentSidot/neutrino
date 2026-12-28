@@ -17,6 +17,7 @@ const log = std.log.scoped(.image_gen);
 const cuda = @import("cuda");
 const weights = @import("weights");
 const root = @import("root.zig");
+const lora_mod = @import("lora.zig");
 const taylorseer = @import("taylorseer.zig");
 const dicache = @import("dicache.zig");
 
@@ -49,7 +50,7 @@ pub const Error = error{
     InvalidDitShape,
     VramLimitExceeded,
     OutOfMemory,
-} || cuda.Error || weights.safetensors.Error;
+} || cuda.Error || weights.safetensors.Error || lora_mod.Error;
 
 /// Reference image latent spliced into the prompt stream for multi-image editing.
 pub const RefLatent = struct {
@@ -112,10 +113,12 @@ const SequencePlan = struct {
     total_len: u32,
     segments: []Segment,
     rope_cs: []f32, // [total_len * 128] (64 pairs x {cos, sin})
+    ref_order: []usize,
 
     fn deinit(self: *SequencePlan, gpa: Allocator) void {
         gpa.free(self.segments);
         gpa.free(self.rope_cs);
+        gpa.free(self.ref_order);
         self.* = undefined;
     }
 };
@@ -144,6 +147,33 @@ pub const QwenImage21Dit = struct {
         self.* = undefined;
     }
 
+    /// Estimate exact peak VRAM bytes required for a DiT session + `WorkScratch`
+    /// given target latent dims, prompt tokens, ref latents, prefix-cache mode, and optional LoRA.
+    pub fn estimateSessionVramBytes(
+        self: *const QwenImage21Dit,
+        h_lat: u32,
+        w_lat: u32,
+        n_txt: u32,
+        ref_latents: []const RefLatent,
+        use_prefix_cache: bool,
+        extra_lora_bytes: u64,
+        max_lora_rank_pad: u32,
+    ) u64 {
+        const img_len: u32 = h_lat * w_lat;
+        var prefix_len: u32 = n_txt;
+        for (ref_latents) |ref| prefix_len += ref.h_lat * ref.w_lat;
+        const total_len: u32 = prefix_len + img_len;
+        const use_cache = use_prefix_cache and prefix_len > 0;
+        const n_scratch: u32 = if (use_cache) @max(prefix_len, img_len) else total_len;
+        const scratch_layout = WorkScratch.computeLayout(
+            n_scratch,
+            total_len,
+            if (use_cache) prefix_len else 0,
+            max_lora_rank_pad,
+        );
+        return alignUp(self.layout.total_bytes, 256) + alignUp(extra_lora_bytes, 256) + scratch_layout.total_bytes;
+    }
+
     /// Ephemerally stream the 6.76 GiB weights to VRAM and return an RAII GPU session.
     /// Caller MUST call `session.deinit()` to restore `0 MiB` VRAM.
     pub fn loadSession(self: *const QwenImage21Dit, io: std.Io, fns: *const KernelFns) Error!Session {
@@ -159,7 +189,34 @@ pub const QwenImage21Dit = struct {
             .dit = self,
             .fns = fns,
             .w_dev = w_dev,
+            .lora = null,
         };
+    }
+
+    /// Ephemerally stream the 6.76 GiB base weights plus an optional ConvRot-space BF16 LoRA
+    /// into VRAM and return an RAII GPU session (`session.deinit()` restores `0 MiB` VRAM).
+    pub fn loadSessionWithLora(
+        self: *const QwenImage21Dit,
+        gpa: Allocator,
+        io: std.Io,
+        fns: *const KernelFns,
+        lora_spec: ?lora_mod.Spec,
+    ) Error!Session {
+        var sess = try self.loadSession(io, fns);
+        errdefer sess.deinit();
+
+        if (lora_spec) |spec| {
+            if (spec.strength != 0.0) {
+                sess.lora = try lora_mod.DeviceLora.load(
+                    gpa,
+                    io,
+                    spec.path,
+                    spec.strength,
+                    self.vram_ceiling_bytes,
+                );
+            }
+        }
+        return sess;
     }
 
     /// Active VRAM-resident inference session for `QwenImage21Dit`.
@@ -167,11 +224,17 @@ pub const QwenImage21Dit = struct {
         dit: *const QwenImage21Dit,
         fns: *const KernelFns,
         w_dev: DevicePtr,
+        lora: ?lora_mod.DeviceLora = null,
 
-        /// Free 100% of GPU weight VRAM.
+        /// Free 100% of GPU weight and ephemeral LoRA VRAM.
         pub fn deinit(self: *Session) void {
+            if (self.lora) |*l| l.deinit();
             cuda.memory.free(self.w_dev) catch |err| log.warn("dit w_dev free failed: {t}", .{err});
             self.* = undefined;
+        }
+
+        fn maxLoraRankPad(self: *const Session) u32 {
+            return if (self.lora) |l| l.max_rank_pad else 0;
         }
 
         /// Execute a single denoising forward pass (`v_pred[h_lat, w_lat, 64]`).
@@ -203,7 +266,13 @@ pub const QwenImage21Dit = struct {
             else
                 plan.total_len;
 
-            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, n_scratch, plan.total_len, if (use_prefix_cache) plan.prefix_len else 0);
+            var scratch = try WorkScratch.alloc(
+                self.dit.vram_ceiling_bytes,
+                n_scratch,
+                plan.total_len,
+                if (use_prefix_cache) plan.prefix_len else 0,
+                self.maxLoraRankPad(),
+            );
             defer scratch.deinit();
 
             // 1. Upload RoPE table and project text + refs into prefix tokens.
@@ -213,7 +282,7 @@ pub const QwenImage21Dit = struct {
             // Project text + refs + target into `scratch.x_dev` (or split prefix/target when caching).
             if (use_prefix_cache and plan.prefix_len > 0) {
                 // Prefix pass (t = 0): populate 32-layer BF16 prefix KV cache.
-                try self.assembleTokens(&scratch, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, true, stream);
+                try self.assembleTokens(&scratch, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, plan.ref_order, true, stream);
                 const prefix_segs = plan.segments[0 .. plan.segments.len - 1];
                 for (0..num_layers) |li| {
                     try self.runBlockPrefix(&scratch, li, plan.prefix_len, prefix_segs, stream);
@@ -226,7 +295,7 @@ pub const QwenImage21Dit = struct {
                 }
                 return try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
             } else {
-                try self.assembleTokens(&scratch, x_nhwc, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
+                try self.assembleTokens(&scratch, x_nhwc, h_lat, w_lat, context, n_txt, ref_latents, image_slots, plan.ref_order, false, stream);
                 for (0..num_layers) |li| {
                     try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
                 }
@@ -253,13 +322,13 @@ pub const QwenImage21Dit = struct {
         ) Error![]f32 {
             var plan = try buildSequencePlan(gpa, h_lat, w_lat, n_txt, &.{}, &.{});
             defer plan.deinit(gpa);
-            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, plan.total_len, plan.total_len, 0);
+            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, plan.total_len, plan.total_len, 0, self.maxLoraRankPad());
             defer scratch.deinit();
             try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
             try self.computeModulation(&scratch, timestep, stream);
             if (out_mod_t) |mt| try cuda.memory.copyDtoH(std.mem.sliceAsBytes(mt), scratch.mod_t);
             if (out_mod_0) |m0| try cuda.memory.copyDtoH(std.mem.sliceAsBytes(m0), scratch.mod_0);
-            try self.assembleTokens(&scratch, x_nhwc, h_lat, w_lat, context, n_txt, &.{}, &.{}, false, stream);
+            try self.assembleTokens(&scratch, x_nhwc, h_lat, w_lat, context, n_txt, &.{}, &.{}, plan.ref_order, false, stream);
             try cuda.Context.synchronize();
             if (out_init_x) |ix| try cuda.memory.copyDtoH(std.mem.sliceAsBytes(ix), scratch.x_dev);
             for (0..n_layers) |li| {
@@ -328,7 +397,13 @@ pub const QwenImage21Dit = struct {
             const use_cache = cfg.use_prefix_cache and plan.prefix_len > 0;
             const n_scratch = if (use_cache) @max(plan.prefix_len, plan.img_len) else plan.total_len;
 
-            var scratch = try WorkScratch.alloc(self.dit.vram_ceiling_bytes, n_scratch, plan.total_len, if (use_cache) plan.prefix_len else 0);
+            var scratch = try WorkScratch.alloc(
+                self.dit.vram_ceiling_bytes,
+                n_scratch,
+                plan.total_len,
+                if (use_cache) plan.prefix_len else 0,
+                self.maxLoraRankPad(),
+            );
             defer scratch.deinit();
 
             try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
@@ -336,7 +411,7 @@ pub const QwenImage21Dit = struct {
             // Pre-compute prefix KV cache ONCE across all 32 blocks (t = 0 modulation) for all seeds.
             if (use_cache) {
                 try self.computeModulation(&scratch, 1.0, stream);
-                try self.assembleTokens(&scratch, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, true, stream);
+                try self.assembleTokens(&scratch, null, h_lat, w_lat, context, n_txt, ref_latents, image_slots, plan.ref_order, true, stream);
                 const prefix_segs = plan.segments[0 .. plan.segments.len - 1];
                 for (0..num_layers) |li| {
                     try self.runBlockPrefix(&scratch, li, plan.prefix_len, prefix_segs, stream);
@@ -405,7 +480,7 @@ pub const QwenImage21Dit = struct {
                             if (skipped_deep) break :blk null;
                             break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
                         } else blk: {
-                            try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, false, stream);
+                            try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, plan.ref_order, false, stream);
                             const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
                             for (0..num_layers) |li| {
                                 try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
@@ -503,6 +578,7 @@ pub const QwenImage21Dit = struct {
             n_txt: u32,
             ref_latents: []const RefLatent,
             image_slots: []const u32,
+            ref_order: []const usize,
             prefix_only: bool,
             stream: ?cuda.Stream,
         ) Error!void {
@@ -518,11 +594,12 @@ pub const QwenImage21Dit = struct {
                 try launchBf16Gemm(self.fns, sc.q_dev, self.w_dev + self.dit.layout.txt_out_layer, sc.attn_out, n_txt, inner_dim, inner_dim, 0, stream);
             }
 
-            // 2. Splice text slices, reference latents, and (if !prefix_only) target latent into `sc.x_dev`.
+            // 2. Splice text slices, reference latents (ordered by slot), and (if !prefix_only) target latent into `sc.x_dev`.
             const row_bytes: u64 = inner_dim * @sizeOf(f32);
             var cur_tok: u32 = 0;
             var prev_slot: u32 = 0;
-            for (ref_latents, 0..) |ref, ri| {
+            for (ref_order) |ri| {
+                const ref = ref_latents[ri];
                 const slot = if (ri < image_slots.len) @min(image_slots[ri], n_txt) else n_txt;
                 if (slot > prev_slot) {
                     const n = slot - prev_slot;
@@ -583,7 +660,7 @@ pub const QwenImage21Dit = struct {
             const blk = self.dit.layout.blocks[layer_idx];
             const m0 = sc.mod0Ptrs();
             // Modulated norm + ConvRot + Q/K/V (all rows use t = 0 -> prefix_len = prefix_len).
-            try self.launchBlockQkv(sc, blk, m0.s1, m0.s1, prefix_len, prefix_len, sc.kv_k, sc.kv_v, sc.rope_cs, stream);
+            try self.launchBlockQkv(sc, layer_idx, blk, m0.s1, m0.s1, prefix_len, prefix_len, sc.kv_k, sc.kv_v, sc.rope_cs, stream);
 
             // Save K and V into this layer's BF16 prefix cache.
             const layer_elems: u32 = prefix_len * inner_dim;
@@ -596,7 +673,7 @@ pub const QwenImage21Dit = struct {
             // Block-causal attention over prefix segments.
             try self.launchSegmentAttn(sc, prefix_segs, stream);
             // Attention output projection + MLP with t = 0 modulation.
-            try self.launchBlockPostAttn(sc, blk, m0.g1, m0.g1, m0.s2, m0.s2, m0.g2, m0.g2, prefix_len, prefix_len, stream);
+            try self.launchBlockPostAttn(sc, layer_idx, blk, m0.g1, m0.g1, m0.s2, m0.s2, m0.g2, m0.g2, prefix_len, prefix_len, stream);
         }
 
         fn runBlockCachedTarget(self: *const Session, sc: *const WorkScratch, layer_idx: usize, prefix_len: u32, img_len: u32, target_rope: DevicePtr, stream: ?cuda.Stream) Error!void {
@@ -607,7 +684,7 @@ pub const QwenImage21Dit = struct {
             const v_tgt = sc.kv_v + @as(u64, prefix_len) * row_bytes;
 
             // Compute target Q -> sc.q_dev, target K -> sc.kv_k[prefix_len..], target V -> sc.kv_v[prefix_len..].
-            try self.launchBlockQkv(sc, blk, mt.s1, mt.s1, 0, img_len, k_tgt, v_tgt, target_rope, stream);
+            try self.launchBlockQkv(sc, layer_idx, blk, mt.s1, mt.s1, 0, img_len, k_tgt, v_tgt, target_rope, stream);
 
             // Restore cached BF16 prefix K/V into sc.kv_k[0..prefix_len], sc.kv_v[0..prefix_len].
             const layer_elems: u32 = prefix_len * inner_dim;
@@ -636,21 +713,63 @@ pub const QwenImage21Dit = struct {
                 stream,
             );
 
-            try self.launchBlockPostAttn(sc, blk, mt.g1, mt.g1, mt.s2, mt.s2, mt.g2, mt.g2, 0, img_len, stream);
+            try self.launchBlockPostAttn(sc, layer_idx, blk, mt.g1, mt.g1, mt.s2, mt.s2, mt.g2, mt.g2, 0, img_len, stream);
         }
 
         fn runBlockUncached(self: *const Session, sc: *const WorkScratch, layer_idx: usize, prefix_len: u32, total_len: u32, segs: []const Segment, stream: ?cuda.Stream) Error!void {
             const blk = self.dit.layout.blocks[layer_idx];
             const m0 = sc.mod0Ptrs();
             const mt = sc.modTPtrs();
-            try self.launchBlockQkv(sc, blk, m0.s1, mt.s1, prefix_len, total_len, sc.kv_k, sc.kv_v, sc.rope_cs, stream);
+            try self.launchBlockQkv(sc, layer_idx, blk, m0.s1, mt.s1, prefix_len, total_len, sc.kv_k, sc.kv_v, sc.rope_cs, stream);
             try self.launchSegmentAttn(sc, segs, stream);
-            try self.launchBlockPostAttn(sc, blk, m0.g1, mt.g1, m0.s2, mt.s2, m0.g2, mt.g2, prefix_len, total_len, stream);
+            try self.launchBlockPostAttn(sc, layer_idx, blk, m0.g1, mt.g1, m0.s2, mt.s2, m0.g2, mt.g2, prefix_len, total_len, stream);
+        }
+
+        fn applyLora(
+            self: *const Session,
+            sc: *const WorkScratch,
+            layer_idx: usize,
+            proj: lora_mod.Proj,
+            xq: DevicePtr,
+            xs: DevicePtr,
+            g_p: DevicePtr,
+            g_t: DevicePtr,
+            out: DevicePtr,
+            n_rows: u32,
+            m_cols: u32,
+            k_dim: u32,
+            prefix_len: u32,
+            epilogue: u32,
+            stream: ?cuda.Stream,
+        ) cuda.Error!void {
+            const dl = self.lora orelse return;
+            const p = dl.blocks[layer_idx][@backingInt(proj)] orelse return;
+            if (p.scale == 0.0) return;
+            try self.fns.launchDitLoraDelta(
+                xq,
+                xs,
+                dl.dev_buf + p.a_off,
+                dl.dev_buf + p.b_off,
+                sc.lora_h_dev,
+                g_p,
+                g_t,
+                out,
+                n_rows,
+                m_cols,
+                k_dim,
+                p.rank,
+                p.rank_pad,
+                prefix_len,
+                epilogue,
+                p.scale,
+                stream,
+            );
         }
 
         fn launchBlockQkv(
             self: *const Session,
             sc: *const WorkScratch,
+            layer_idx: usize,
             blk: BlockOffsets,
             s1_p: DevicePtr,
             s1_t: DevicePtr,
@@ -668,8 +787,11 @@ pub const QwenImage21Dit = struct {
             }, .{ sc.x_dev, s1_p, s1_t, sc.xq_dev, sc.xs_dev, inner_dim, prefix_len });
 
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_q, 0, 0, 0, sc.q_dev, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .to_q, sc.xq_dev, sc.xs_dev, 0, 0, sc.q_dev, n_rows, inner_dim, inner_dim, 0, 0, stream);
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_k, 0, 0, 0, k_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .to_k, sc.xq_dev, sc.xs_dev, 0, 0, k_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.to_v, 0, 0, 0, v_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .to_v, sc.xq_dev, sc.xs_dev, 0, 0, v_dst, n_rows, inner_dim, inner_dim, 0, 0, stream);
 
             try cuda.launch(self.fns.dit_rms_rope_3d, .{
                 .grid = .{ .x = n_rows, .y = num_heads },
@@ -706,6 +828,7 @@ pub const QwenImage21Dit = struct {
         fn launchBlockPostAttn(
             self: *const Session,
             sc: *const WorkScratch,
+            layer_idx: usize,
             blk: BlockOffsets,
             g1_p: DevicePtr,
             g1_t: DevicePtr,
@@ -717,7 +840,7 @@ pub const QwenImage21Dit = struct {
             n_rows: u32,
             stream: ?cuda.Stream,
         ) Error!void {
-            // to_out + gated residual into sc.x_dev (in-place!)
+            // to_out + gated residual into sc.x_dev (in-place!); leaves rotated attn_out in (sc.xq_dev, sc.xs_dev).
             try self.fns.launchConvrotLinear(
                 sc.attn_out,
                 sc.xq_dev,
@@ -735,6 +858,7 @@ pub const QwenImage21Dit = struct {
                 1,
                 stream,
             );
+            try self.applyLora(sc, layer_idx, .to_out, sc.xq_dev, sc.xs_dev, g1_p, g1_t, sc.x_dev, n_rows, inner_dim, inner_dim, prefix_len, 1, stream);
 
             // Modulated norm2 + ConvRot -> gate_up GEMM -> fused SwiGLU+ConvRot -> mlp.out + gated residual!
             try cuda.launch(self.fns.dit_mod_ln_convrot, .{
@@ -744,6 +868,7 @@ pub const QwenImage21Dit = struct {
             }, .{ sc.x_dev, s2_p, s2_t, sc.xq_dev, sc.xs_dev, inner_dim, prefix_len });
 
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.gate_up, 0, 0, 0, sc.gate_up_dev, n_rows, 2 * mlp_hidden, inner_dim, 0, 0, stream);
+            try self.applyLora(sc, layer_idx, .gate_up, sc.xq_dev, sc.xs_dev, 0, 0, sc.gate_up_dev, n_rows, 2 * mlp_hidden, inner_dim, 0, 0, stream);
 
             try cuda.launch(self.fns.dit_swiglu_convrot, .{
                 .grid = .{ .x = n_rows },
@@ -752,6 +877,7 @@ pub const QwenImage21Dit = struct {
             }, .{ sc.gate_up_dev, sc.xq_dev, sc.xs_dev, mlp_hidden });
 
             try self.launchGemmI8(sc.xq_dev, sc.xs_dev, blk.mlp_out, sc.x_dev, g2_p, g2_t, sc.x_dev, n_rows, inner_dim, mlp_hidden, prefix_len, 1, stream);
+            try self.applyLora(sc, layer_idx, .mlp_out, sc.xq_dev, sc.xs_dev, g2_p, g2_t, sc.x_dev, n_rows, inner_dim, mlp_hidden, prefix_len, 1, stream);
         }
 
         fn launchGemmI8(
@@ -836,8 +962,31 @@ const WorkScratch = struct {
     small_b: DevicePtr,
     prefix_k_bf16: DevicePtr,
     prefix_v_bf16: DevicePtr,
+    lora_h_dev: DevicePtr,
 
-    fn alloc(vram_ceiling: u64, n_work: u32, total_len: u32, cache_prefix_len: u32) Error!WorkScratch {
+    const Layout = struct {
+        o_x: u64,
+        o_q: u64,
+        o_kk: u64,
+        o_kv: u64,
+        o_ao: u64,
+        o_gu: u64,
+        o_xq: u64,
+        o_xs: u64,
+        o_as: u64,
+        o_rp: u64,
+        o_mt: u64,
+        o_m0: u64,
+        o_os: u64,
+        o_sa: u64,
+        o_sb: u64,
+        o_pk: u64,
+        o_pv: u64,
+        o_lh: u64,
+        total_bytes: u64,
+    };
+
+    fn computeLayout(n_work: u32, total_len: u32, cache_prefix_len: u32, max_lora_rank_pad: u32) Layout {
         const nw: u64 = n_work;
         const nt: u64 = total_len;
         const ncp: u64 = cache_prefix_len;
@@ -863,28 +1012,54 @@ const WorkScratch = struct {
         const pkv_bytes = @as(u64, num_layers) * ncp * inner_dim * @sizeOf(u16);
         const o_pk = bump(&cur, pkv_bytes);
         const o_pv = bump(&cur, pkv_bytes);
+        const o_lh = bump(&cur, nw * @as(u64, max_lora_rank_pad) * @sizeOf(f32));
+        return .{
+            .o_x = o_x,
+            .o_q = o_q,
+            .o_kk = o_kk,
+            .o_kv = o_kv,
+            .o_ao = o_ao,
+            .o_gu = o_gu,
+            .o_xq = o_xq,
+            .o_xs = o_xs,
+            .o_as = o_as,
+            .o_rp = o_rp,
+            .o_mt = o_mt,
+            .o_m0 = o_m0,
+            .o_os = o_os,
+            .o_sa = o_sa,
+            .o_sb = o_sb,
+            .o_pk = o_pk,
+            .o_pv = o_pv,
+            .o_lh = o_lh,
+            .total_bytes = cur,
+        };
+    }
 
-        try cuda.transfer.checkVramCeiling(vram_ceiling, cur);
-        const arena = try cuda.memory.alloc(cur);
+    fn alloc(vram_ceiling: u64, n_work: u32, total_len: u32, cache_prefix_len: u32, max_lora_rank_pad: u32) Error!WorkScratch {
+        const lay = computeLayout(n_work, total_len, cache_prefix_len, max_lora_rank_pad);
+        try cuda.transfer.checkVramCeiling(vram_ceiling, lay.total_bytes);
+        const arena = try cuda.memory.alloc(lay.total_bytes);
         return .{
             .arena = arena,
-            .x_dev = arena + o_x,
-            .q_dev = arena + o_q,
-            .kv_k = arena + o_kk,
-            .kv_v = arena + o_kv,
-            .attn_out = arena + o_ao,
-            .gate_up_dev = arena + o_gu,
-            .xq_dev = arena + o_xq,
-            .xs_dev = arena + o_xs,
-            .attn_scratch = arena + o_as,
-            .rope_cs = arena + o_rp,
-            .mod_t = arena + o_mt,
-            .mod_0 = arena + o_m0,
-            .out_scale = arena + o_os,
-            .small_a = arena + o_sa,
-            .small_b = arena + o_sb,
-            .prefix_k_bf16 = arena + o_pk,
-            .prefix_v_bf16 = arena + o_pv,
+            .x_dev = arena + lay.o_x,
+            .q_dev = arena + lay.o_q,
+            .kv_k = arena + lay.o_kk,
+            .kv_v = arena + lay.o_kv,
+            .attn_out = arena + lay.o_ao,
+            .gate_up_dev = arena + lay.o_gu,
+            .xq_dev = arena + lay.o_xq,
+            .xs_dev = arena + lay.o_xs,
+            .attn_scratch = arena + lay.o_as,
+            .rope_cs = arena + lay.o_rp,
+            .mod_t = arena + lay.o_mt,
+            .mod_0 = arena + lay.o_m0,
+            .out_scale = arena + lay.o_os,
+            .small_a = arena + lay.o_sa,
+            .small_b = arena + lay.o_sb,
+            .prefix_k_bf16 = arena + lay.o_pk,
+            .prefix_v_bf16 = arena + lay.o_pv,
+            .lora_h_dev = arena + lay.o_lh,
         };
     }
 
@@ -974,11 +1149,28 @@ fn buildSequencePlan(
     var ids_list: std.ArrayList([3]f64) = .empty;
     defer ids_list.deinit(gpa);
 
+    // Order reference splices by `(slot, ref_idx)` so out-of-order inline tags
+    // (e.g. `<image2>` appearing before `<image1>`) splice cleanly in text order.
+    const ref_order = try gpa.alloc(usize, ref_latents.len);
+    errdefer gpa.free(ref_order);
+    for (ref_order, 0..) |*dst, ri| dst.* = ri;
+    const SortCtx = struct {
+        slots: []const u32,
+        n_txt: u32,
+        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            const sa = if (a < ctx.slots.len) @min(ctx.slots[a], ctx.n_txt) else ctx.n_txt;
+            const sb = if (b < ctx.slots.len) @min(ctx.slots[b], ctx.n_txt) else ctx.n_txt;
+            return if (sa != sb) sa < sb else a < b;
+        }
+    };
+    std.mem.sort(usize, ref_order, SortCtx{ .slots = image_slots, .n_txt = n_txt }, SortCtx.lessThan);
+
     var pos: u32 = 0;
     var length: u32 = 0;
     var prev_slot: u32 = 0;
 
-    for (ref_latents, 0..) |ref, ri| {
+    for (ref_order) |ri| {
+        const ref = ref_latents[ri];
         const slot = if (ri < image_slots.len) @min(image_slots[ri], n_txt) else n_txt;
         if (slot > prev_slot) {
             const n = slot - prev_slot;
@@ -1049,6 +1241,7 @@ fn buildSequencePlan(
         .total_len = length,
         .segments = try segs.toOwnedSlice(gpa),
         .rope_cs = rope_cs,
+        .ref_order = ref_order,
     };
 }
 
@@ -1188,4 +1381,29 @@ test "truncateSigmasForDenoise and blendFlowMatchLatent (#112)" {
         const expected = sigma_start * noise[i] + (1.0 - sigma_start) * z_base[i];
         try std.testing.expectApproxEqAbs(expected, blended[i], 1e-6);
     }
+}
+
+test "buildSequencePlan sorts out-of-order inline image_slots cleanly" {
+    const gpa = std.testing.allocator;
+    const ref0: RefLatent = .{ .data = &.{}, .h_lat = 2, .w_lat = 3 }; // 6 tokens
+    const ref1: RefLatent = .{ .data = &.{}, .h_lat = 4, .w_lat = 2 }; // 8 tokens
+    const refs = [_]RefLatent{ ref0, ref1 };
+
+    // `<image2>` appears at token 3, `<image1>` appears at token 7 (out-of-order!).
+    const slots = [_]u32{ 7, 3 };
+    var plan = try buildSequencePlan(gpa, 4, 4, 10, &refs, &slots);
+    defer plan.deinit(gpa);
+
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, plan.ref_order);
+    try std.testing.expectEqual(@as(u32, 10 + 6 + 8), plan.prefix_len);
+    try std.testing.expectEqual(@as(u32, 16), plan.img_len);
+    try std.testing.expectEqual(@as(u32, 10 + 6 + 8 + 16), plan.total_len);
+    // Segments: txt[0..3], ref1[3..11], txt[11..15], ref0[15..21], txt[21..24], tgt[24..40]
+    try std.testing.expectEqual(@as(usize, 6), plan.segments.len);
+    try std.testing.expectEqual(Segment{ .start = 0, .end = 3, .is_causal = true }, plan.segments[0]);
+    try std.testing.expectEqual(Segment{ .start = 3, .end = 11, .is_causal = false }, plan.segments[1]);
+    try std.testing.expectEqual(Segment{ .start = 11, .end = 15, .is_causal = true }, plan.segments[2]);
+    try std.testing.expectEqual(Segment{ .start = 15, .end = 21, .is_causal = false }, plan.segments[3]);
+    try std.testing.expectEqual(Segment{ .start = 21, .end = 24, .is_causal = true }, plan.segments[4]);
+    try std.testing.expectEqual(Segment{ .start = 24, .end = 40, .is_causal = false }, plan.segments[5]);
 }

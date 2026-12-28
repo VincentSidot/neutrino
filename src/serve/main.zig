@@ -49,6 +49,7 @@ const AuxEngines = struct {
     image_backend: ?image_gen.ImageGenBackend = null,
     image_pipe2: ?image_gen.AutoPipeline = null,
     image_backend2: ?image_gen.ImageGenBackend = null,
+    image_loras_dir: ?[]const u8 = null,
     rag_embed: ?rag.Qwen3RagEngine = null,
     rag_rerank: ?rag.Qwen3RagEngine = null,
     guard_engine: ?guard.DebertaGuard = null,
@@ -145,6 +146,7 @@ const AuxEngines = struct {
         }
 
         var image_arbiter_registered = false;
+        self.image_loras_dir = cfg.image_loras_dir;
         if (cfg.image_dit) |dp| {
             const tp = cfg.image_te orelse return error.InvalidArguments;
             const vp = cfg.image_vae orelse return error.InvalidArguments;
@@ -261,6 +263,7 @@ const AuxEngines = struct {
         return .{
             .backend = self.image_backend,
             .extra_backends = .{ self.image_backend2, null, null },
+            .loras_dir = self.image_loras_dir,
         };
     }
 };

@@ -680,3 +680,93 @@ test "3-level HTTP sampling resolution: request > preset .zon > model-family x r
         try std.testing.expect(mock.last_sampling.isGreedy());
     }
 }
+
+test "GET /v1/models exposes defaults for standalone loaded and daemon unloaded models without autoload (#173)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const model_manager = @import("model_manager.zig");
+
+    var mstore = metrics.MetricsStore.init(io);
+    const get_models_req = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n\r\n";
+
+    // 1. Standalone single-model server (`handleModels` in control_http.zig).
+    var mock = MockBackend.init(io, false);
+    mock.custom_info = .{
+        .model_name = "qwen4-35b-a3b",
+        .max_ctx = 65_536,
+        .default_chat_sampling = sampling_presets.FamilyDefaults.qwen.thinking,
+        .default_chat_sampling_off = sampling_presets.FamilyDefaults.qwen.non_thinking,
+        .sampling_presets = .{ .non_thinking = .{ .temperature = 0.65 } },
+        .default_reasoning_effort = .high,
+    };
+    {
+        const raw = try dispatchInMemoryHttp(gpa, io, mock.asLlmBackend(), &mstore, get_models_req);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        const sep = std.mem.find(u8, raw, "\r\n\r\n").?;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw[sep + 4 ..], .{});
+        defer parsed.deinit();
+        const item = parsed.value.object.get("data").?.array.items[0].object;
+        const defs = item.get("defaults").?.object;
+        try std.testing.expectEqualStrings("high", defs.get("reasoning_effort").?.string);
+        try std.testing.expectEqual(@as(usize, 4), defs.get("reasoning_efforts").?.array.items.len);
+        try std.testing.expectEqualStrings("family", defs.get("source").?.object.get("thinking").?.string);
+        try std.testing.expectEqualStrings("preset", defs.get("source").?.object.get("non_thinking").?.string);
+        const t_temp = defs.get("sampling").?.object.get("thinking").?.object.get("temperature").?;
+        const n_temp = defs.get("sampling").?.object.get("non_thinking").?.object.get("temperature").?;
+        const t_val: f64 = if (t_temp == .float) t_temp.float else @floatFromInt(t_temp.integer);
+        const n_val: f64 = if (n_temp == .float) n_temp.float else @floatFromInt(n_temp.integer);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), t_val, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.65), n_val, 1e-5);
+        try std.testing.expect(defs.get("vram").?.object.get("elastic").?.bool);
+    }
+
+    // 2. Daemon ModelManagerBackend with unloaded models (must NEVER trigger autoload).
+    var loaded_cfg = try daemon_config.parseDaemonAndModels(gpa, ".{ .autoload_on_request = true }", &.{
+        .{
+            .path = "10-nc.zon",
+            .bytes =
+            \\.{
+            \\    .id = "nemochonk-nano-95b-a7b",
+            \\    .reasoning_effort = "max",
+            \\    .nemochonk = .{ .dir = "/tmp/nc", .vram_budget = 15000 },
+            \\}
+            ,
+        },
+        .{
+            .path = "30-gl.zon",
+            .bytes =
+            \\.{
+            \\    .id = "muse-glimmer-1.5-30b",
+            \\    .reasoning_effort = "high",
+            \\    .glimmer = .{ .model = "/tmp/glimmer.gguf" },
+            \\}
+            ,
+        },
+    }, .{ .log_errors = false });
+    defer loaded_cfg.deinit();
+    const mm = try model_manager.ModelManagerBackend.init(gpa, io, &loaded_cfg, .{}, .{ .enable_cuda = false });
+    defer mm.deinit();
+
+    const raw_mm = try dispatchInMemoryHttp(gpa, io, mm.asLlmBackend(), &mstore, get_models_req);
+    defer gpa.free(raw_mm);
+    try std.testing.expect(std.mem.startsWith(u8, raw_mm, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(mm.activeModelId() == null); // zero autoload!
+
+    const sep_mm = std.mem.find(u8, raw_mm, "\r\n\r\n").?;
+    var parsed_mm = try std.json.parseFromSlice(std.json.Value, gpa, raw_mm[sep_mm + 4 ..], .{});
+    defer parsed_mm.deinit();
+    const data_mm = parsed_mm.value.object.get("data").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), data_mm.len);
+
+    // NemoChonk unloaded preset
+    const nc_defs = data_mm[0].object.get("defaults").?.object;
+    try std.testing.expectEqualStrings("max", nc_defs.get("reasoning_effort").?.string);
+    try std.testing.expectEqual(@as(i64, 15000), nc_defs.get("vram").?.object.get("budget_mib").?.integer);
+    try std.testing.expect(nc_defs.get("vram").?.object.get("elastic").?.bool);
+
+    // Muse-Glimmer unloaded dense preset: vram must be null
+    const gl_defs = data_mm[1].object.get("defaults").?.object;
+    try std.testing.expectEqualStrings("high", gl_defs.get("reasoning_effort").?.string);
+    try std.testing.expect(gl_defs.get("vram").? == .null);
+}

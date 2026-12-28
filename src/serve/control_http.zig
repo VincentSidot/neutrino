@@ -16,6 +16,7 @@ const openai = @import("openai.zig");
 const hub_mod = @import("hub.zig");
 const transport = @import("http_transport.zig");
 const llm_backend = @import("llm_backend.zig");
+const model_defaults = @import("model_defaults.zig");
 const media_store_mod = @import("media_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -182,10 +183,11 @@ pub fn handleHealth(
 }
 
 /// Handles `GET /v1/models` and `GET /models` returning OpenAI/router-compatible model metadata.
-/// Never triggers model autoload (`#148`).
+/// Never triggers model autoload (`#148`, `#173`).
 pub fn handleModels(
     gpa: Allocator,
     backend: LlmBackend,
+    config: Config,
     req: *std.http.Server.Request,
 ) (std.http.Server.Request.ExpectContinueError || Allocator.Error)!void {
     if (try backend.listModelsJson(gpa)) |custom_json| {
@@ -196,7 +198,8 @@ pub fn handleModels(
     const active_model = backend.modelName();
     const has_vis = backend.hasVision();
     const input_json = if (has_vis) "[\"text\",\"image\"]" else "[\"text\"]";
-    var sfa = transport.StackFallback(1024).init(gpa);
+    const defaults = model_defaults.fromStandaloneBackend(backend, config);
+    var sfa = transport.StackFallback(2048).init(gpa);
     const a = sfa.allocator();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
@@ -204,9 +207,11 @@ pub fn handleModels(
     try openai.appendJsonString(a, &out, active_model);
     try out.print(
         a,
-        ",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}}}}]}}\n",
+        ",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"neutrino\",\"max_model_len\":{d},\"input\":{s},\"capabilities\":{{\"vision\":{}}},",
         .{ backend.maxContext(), input_json, has_vis },
     );
+    try model_defaults.appendDefaultsFieldJson(a, &out, defaults);
+    try out.appendSlice(a, "}]}\n");
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &transport.json_headers });
 }
 

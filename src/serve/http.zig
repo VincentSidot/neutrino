@@ -439,7 +439,7 @@ pub fn dispatchRequestWithRuntime(
     }
 
     if (method == .GET and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
-        try control_http.handleModels(gpa, backend, req);
+        try control_http.handleModels(gpa, backend, config, req);
         return;
     }
 

@@ -17,6 +17,8 @@ pub const common = @import("common.zig");
 pub const sampler = @import("sampler.zig");
 /// 3-level sampling preset resolution (request > preset .zon > model-family x reasoning_effort, `#169`).
 pub const sampling_presets = @import("sampling_presets.zig");
+/// Per-model `defaults` summary published on `GET /v1/models` (`#173`).
+pub const model_defaults = @import("model_defaults.zig");
 /// Opt-in Approximate Speculative Decoding (regret-gated suffix reuse on MTP, `#93`).
 pub const asd = @import("asd.zig");
 /// Opt-in training-free LaTER latent-then-explicit test-time reasoning (`#99`).
@@ -105,6 +107,7 @@ test {
     _ = common;
     _ = sampler;
     _ = sampling_presets;
+    _ = model_defaults;
     _ = asd;
     _ = later;
     _ = prefix_cache;

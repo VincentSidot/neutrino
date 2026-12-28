@@ -35,6 +35,7 @@ const vram_arbiter = @import("vram_arbiter.zig");
 const daemon_config = @import("daemon_config.zig");
 const control_http = @import("control_http.zig");
 const llm_backend = @import("llm_backend.zig");
+const model_defaults = @import("model_defaults.zig");
 const nemochonk_backend = @import("nemochonk_backend.zig");
 const glimmer_backend = @import("glimmer_backend.zig");
 const glimmer = @import("glimmer");
@@ -997,6 +998,9 @@ pub const ModelManagerBackend = struct {
                 try out.appendSlice(gpa, ",\"description\":");
                 try openai.appendJsonString(gpa, &out, desc);
             }
+            const loaded_b: ?llm_backend.LlmBackend = if (is_loaded) cur_backend else null;
+            try out.append(gpa, ',');
+            try model_defaults.appendDefaultsFieldJson(gpa, &out, model_defaults.fromDaemonPreset(m, loaded_b));
             try out.append(gpa, '}');
         }
         try out.appendSlice(gpa, "]}\n");

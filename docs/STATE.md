@@ -169,8 +169,9 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    `last_used_ms_ago`/`expires_in_ms`, and stale elastic slot cleanup on unload in
    `src/serve/{vram_arbiter,vram_events}.zig`, `#174`), 3-level per-request sampling resolution
    (`HTTP request > preset .zon .sampling/.sampling_thinking/.sampling_non_thinking > model-family × reasoning_effort`
-   in `src/serve/sampling_presets.zig`, `#169`, preserving explicit `temperature: 0` greedy fast path),
-   strict unload-before-load hot swapping
+   in `src/serve/sampling_presets.zig`, `#169`, preserving explicit `temperature: 0` greedy fast path)
+   published per loaded/unloaded model under `defaults` on `GET /v1/models` (`src/serve/model_defaults.zig`,
+   `#173`, zero autoload), strict unload-before-load hot swapping
    (`POST /v1/models/{load,unload}`, `/models/{load,unload}`, inference-only
    `autoload_on_request`, zero autoload on any `GET`), drop-in `alfred`/rofi/waybar
    router endpoints (`GET /models`, wait-free `GET /slots` live prefill/decode progress,

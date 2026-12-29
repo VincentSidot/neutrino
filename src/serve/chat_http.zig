@@ -460,6 +460,7 @@ pub fn handleChatCompletions(
             const msg = switch (err) {
                 error.ContextExceeded => "prompt exceeds max_ctx",
                 error.EmptyPrompt => "empty prompt",
+                error.ImageCountMismatch => "image placeholder count in prompt does not match number of attached images",
                 else => "generation failed",
             };
             try transport.respondError(req, .bad_request, msg);

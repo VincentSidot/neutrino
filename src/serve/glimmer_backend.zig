@@ -402,6 +402,14 @@ pub const GlimmerBackend = struct {
 
         if (req.raw_images.len > 0) {
             const mp = self.mmproj_path orelse return error.CallbackFailed;
+            // Reject placeholder/image count mismatches before spending GPU time (`#194`).
+            const patch_id = self.tok.special.patch;
+            var placeholders: usize = 0;
+            for (req.prompt_ids) |tid| {
+                if (tid == patch_id) placeholders += 1;
+            }
+            if (placeholders != req.raw_images.len) return error.ImageCountMismatch;
+
             const Slot = struct { nx: u32 = 0, ny: u32 = 0, embd: []const f32 = &.{}, owned: bool = false };
             const hashes = try self.base.gpa.alloc(u64, req.raw_images.len);
             defer self.base.gpa.free(hashes);
@@ -467,7 +475,6 @@ pub const GlimmerBackend = struct {
             }
 
             // Expand each `<|patch|>` (200_092) token to `img.nTokens()` copies & flatten embeddings.
-            const patch_id = self.tok.special.patch;
             const counts = try self.base.gpa.alloc(usize, slots.len);
             errdefer self.base.gpa.free(counts);
             var total_img_toks: usize = 0;

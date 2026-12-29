@@ -969,6 +969,7 @@ pub const MultiClientHub = struct {
                         const mapped: session.Error = switch (err) {
                             error.OutOfMemory => error.OutOfMemory,
                             error.ContextExceeded => error.ContextExceeded,
+                            error.ImageCountMismatch => error.ImageCountMismatch,
                             else => error.CallbackFailed,
                         };
                         self.gpa.free(sub.prompt_ids);

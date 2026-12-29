@@ -549,6 +549,7 @@ pub fn writeSseErrorAndEnd(bw: *std.http.BodyWriter, err: anyerror) std.Io.Write
     const msg = switch (err) {
         error.ContextExceeded => "prompt exceeds max_ctx",
         error.EmptyPrompt => "empty prompt",
+        error.ImageCountMismatch => "image placeholder count in prompt does not match number of attached images",
         error.UnknownModel => "unknown model",
         error.NoModelLoaded => "no model loaded (use POST /v1/models/load)",
         error.ModelBusy => "model swap blocked by active requests",

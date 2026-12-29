@@ -28,6 +28,7 @@ pub const Error = error{
     OutOfMemory,
     EmptyPrompt,
     ContextExceeded,
+    ImageCountMismatch,
     InvalidPleShardPath,
     CallbackFailed,
 } || cuda.Error || engine.Error || weights.gguf.ParseFileError || weights.gguf.VerifyError || weights.arena.ReadFromHeaderWithLoraError || weights.ple.ConfigError || weights.ple.OpenError || weights.ple.ReadError || tokenizer.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.StatError;

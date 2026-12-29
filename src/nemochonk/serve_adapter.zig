@@ -47,6 +47,7 @@ const gdp_ssm_bytes = session_store_mod.gdp_ssm_bytes;
 pub const Error = error{
     EmptyPrompt,
     ContextExceeded,
+    ImageCountMismatch,
     CallbackFailed,
     SessionNotFound,
     EmptyMerge,

@@ -24,6 +24,7 @@ pub const Error = error{
     InvalidJson,
     InvalidBase64,
     InvalidVocab,
+    ImageCountMismatch,
     OutOfMemory,
 };
 
@@ -289,12 +290,19 @@ pub const TekkenTokenizer = struct {
 
     /// Expands single `[IMG]` placeholder tokens in `prompt_ids` into their full
     /// Pixtral 2D token grids (`nx x [IMG]` + `[IMG_BREAK]`/`[IMG_END]`).
+    /// Returns `error.ImageCountMismatch` if the placeholder count differs from `grids.len` (`#194`).
     pub fn expandImagePlaceholders(
         self: *const TekkenTokenizer,
         gpa: Allocator,
         prompt_ids: []const u32,
         grids: []const ImageGrid,
-    ) Allocator.Error![]u32 {
+    ) (Allocator.Error || error{ImageCountMismatch})![]u32 {
+        var placeholders: usize = 0;
+        for (prompt_ids) |tid| {
+            if (tid == self.image_token_id) placeholders += 1;
+        }
+        if (placeholders != grids.len) return error.ImageCountMismatch;
+
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
         var extra: usize = 0;
@@ -302,7 +310,7 @@ pub const TekkenTokenizer = struct {
         try out.ensureTotalCapacity(gpa, prompt_ids.len + extra);
         var img_idx: usize = 0;
         for (prompt_ids) |tid| {
-            if (tid == self.image_token_id and img_idx < grids.len) {
+            if (tid == self.image_token_id) {
                 try self.appendImageGrid(gpa, grids[img_idx], &out);
                 img_idx += 1;
             } else {
@@ -312,6 +320,36 @@ pub const TekkenTokenizer = struct {
         return out.toOwnedSlice(gpa);
     }
 
+    fn appendContentParts(
+        self: *const TekkenTokenizer,
+        gpa: Allocator,
+        msg: ChatMessage,
+        grids: []const ImageGrid,
+        img_idx: *usize,
+        out: *std.ArrayList(u32),
+    ) (Allocator.Error || error{ImageCountMismatch})!void {
+        if (msg.content_parts.len > 0) {
+            for (msg.content_parts) |part| {
+                switch (part) {
+                    .text => |t| {
+                        if (t.len > 0) try self.encodeInto(gpa, t, out);
+                    },
+                    .image => {
+                        if (grids.len > 0) {
+                            if (img_idx.* >= grids.len) return error.ImageCountMismatch;
+                            try self.appendImageGrid(gpa, grids[img_idx.*], out);
+                            img_idx.* += 1;
+                        } else {
+                            try out.append(gpa, self.image_token_id);
+                        }
+                    },
+                }
+            }
+        } else if (msg.content.len > 0) {
+            try self.encodeInto(gpa, msg.content, out);
+        }
+    }
+
     /// Encodes a single-turn multimodal user instruction with one or more Pixtral
     /// images followed by text in Mistral v15 format (`<s>[MODEL_SETTINGS]...[INST]<images><prompt>[/INST]`).
     pub fn encodeChatMultimodal(
@@ -319,7 +357,7 @@ pub const TekkenTokenizer = struct {
         gpa: Allocator,
         messages: []const ChatMessage,
         opts: ChatOptions,
-    ) (Allocator.Error || error{InvalidRole})![]u32 {
+    ) (Allocator.Error || error{ InvalidRole, ImageCountMismatch })![]u32 {
         return self.encodeChatMessages(gpa, messages, opts);
     }
 
@@ -332,7 +370,7 @@ pub const TekkenTokenizer = struct {
         gpa: Allocator,
         messages: []const ChatMessage,
         opts: ChatOptions,
-    ) (Allocator.Error || error{InvalidRole})![]u32 {
+    ) (Allocator.Error || error{ InvalidRole, ImageCountMismatch })![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
 
@@ -355,16 +393,17 @@ pub const TekkenTokenizer = struct {
 
         // 2. Leading system / developer messages merged into one `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`.
         var idx: usize = 0;
+        var img_idx: usize = 0;
         var has_leading_sys = false;
         while (idx < messages.len and (std.mem.eql(u8, messages[idx].role, "system") or std.mem.eql(u8, messages[idx].role, "developer"))) : (idx += 1) {
-            if (messages[idx].content.len == 0) continue;
+            if (messages[idx].content.len == 0 and messages[idx].content_parts.len == 0) continue;
             if (!has_leading_sys) {
                 try out.append(gpa, self.sys_open_id);
                 has_leading_sys = true;
             } else {
                 try self.encodeInto(gpa, "\n\n", &out);
             }
-            try self.encodeInto(gpa, messages[idx].content, &out);
+            try self.appendContentParts(gpa, messages[idx], opts.image_grids, &img_idx, &out);
         }
         if (has_leading_sys) {
             try out.append(gpa, self.sys_close_id);
@@ -380,30 +419,11 @@ pub const TekkenTokenizer = struct {
         }
 
         // 4. Conversation turns.
-        var img_idx: usize = 0;
         while (idx < messages.len) : (idx += 1) {
             const msg = messages[idx];
             if (std.mem.eql(u8, msg.role, "user")) {
                 try out.append(gpa, self.inst_open_id);
-                if (msg.content_parts.len > 0) {
-                    for (msg.content_parts) |part| {
-                        switch (part) {
-                            .text => |t| {
-                                if (t.len > 0) try self.encodeInto(gpa, t, &out);
-                            },
-                            .image => {
-                                if (img_idx < opts.image_grids.len) {
-                                    try self.appendImageGrid(gpa, opts.image_grids[img_idx], &out);
-                                    img_idx += 1;
-                                } else {
-                                    try out.append(gpa, self.image_token_id);
-                                }
-                            },
-                        }
-                    }
-                } else {
-                    try self.encodeInto(gpa, msg.content, &out);
-                }
+                try self.appendContentParts(gpa, msg, opts.image_grids, &img_idx, &out);
                 try out.append(gpa, self.inst_close_id);
             } else if (std.mem.eql(u8, msg.role, "assistant")) {
                 if (msg.reasoning_content.len > 0) {
@@ -411,8 +431,8 @@ pub const TekkenTokenizer = struct {
                     try self.encodeInto(gpa, msg.reasoning_content, &out);
                     try out.append(gpa, self.think_close_id);
                 }
-                if (msg.content.len > 0) {
-                    try self.encodeInto(gpa, msg.content, &out);
+                if (msg.content.len > 0 or msg.content_parts.len > 0) {
+                    try self.appendContentParts(gpa, msg, opts.image_grids, &img_idx, &out);
                 }
                 for (msg.tool_calls) |tc| {
                     try out.append(gpa, self.tool_calls_id);
@@ -433,15 +453,18 @@ pub const TekkenTokenizer = struct {
                     try self.encodeInto(gpa, msg.tool_call_id, &out);
                 }
                 try out.append(gpa, self.tool_content_id);
-                try self.encodeInto(gpa, msg.content, &out);
+                try self.appendContentParts(gpa, msg, opts.image_grids, &img_idx, &out);
                 try out.append(gpa, self.tool_results_close_id);
             } else if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
                 try out.append(gpa, self.sys_open_id);
-                try self.encodeInto(gpa, msg.content, &out);
+                try self.appendContentParts(gpa, msg, opts.image_grids, &img_idx, &out);
                 try out.append(gpa, self.sys_close_id);
             } else {
                 return error.InvalidRole;
             }
+        }
+        if (opts.image_grids.len > 0 and img_idx != opts.image_grids.len) {
+            return error.ImageCountMismatch;
         }
 
         _ = opts.add_generation_prompt;
@@ -1434,4 +1457,40 @@ test "Tekken v15 nextChunkEnd merges space+punct, splits camelCase, and preserve
         try std.testing.expectEqual(exp4.len, c4.len);
         for (exp4, c4) |e, a| try std.testing.expectEqualStrings(e, a);
     }
+}
+
+test "Tekken tool message images expand in order and mismatch errors (#194)" {
+    const gpa = std.testing.allocator;
+    const sample =
+        \\{"config":{"default_num_special_tokens":40,"default_vocab_size":50},"special_tokens":[
+        \\{"rank":1,"token_str":"<s>"},{"rank":2,"token_str":"</s>"},{"rank":3,"token_str":"[INST]"},
+        \\{"rank":4,"token_str":"[/INST]"},{"rank":7,"token_str":"[TOOL_RESULTS]"},{"rank":8,"token_str":"[/TOOL_RESULTS]"},
+        \\{"rank":10,"token_str":"[IMG]"},{"rank":12,"token_str":"[IMG_BREAK]"},{"rank":13,"token_str":"[IMG_END]"},
+        \\{"rank":19,"token_str":"[TOOL_CONTENT]"},{"rank":33,"token_str":"[CALL_ID]"},{"rank":36,"token_str":"[MODEL_SETTINGS]"},{"rank":37,"token_str":"[/MODEL_SETTINGS]"}
+        \\],"vocab":[{"rank":0,"token_bytes":"aA=="},{"rank":1,"token_bytes":"aQ=="}]}
+    ;
+    var tok = try TekkenTokenizer.parseSlice(gpa, sample);
+    defer tok.deinit();
+
+    const t_parts = [_]ContentPart{ .{ .text = "h" }, .image };
+    const u_parts = [_]ContentPart{ .image, .{ .text = "i" } };
+    const msgs = [_]ChatMessage{
+        .{ .role = "tool", .tool_call_id = "h", .content_parts = &t_parts },
+        .{ .role = "user", .content_parts = &u_parts },
+    };
+    const ph = try tok.encodeChatMessages(gpa, &msgs, .{ .reasoning_effort = .off });
+    defer gpa.free(ph);
+    const grids = [_]ImageGrid{ .{ .nx = 2, .ny = 1 }, .{ .nx = 1, .ny = 2 } };
+    const exp = try tok.expandImagePlaceholders(gpa, ph, &grids);
+    defer gpa.free(exp);
+    const direct = try tok.encodeChatMessages(gpa, &msgs, .{ .reasoning_effort = .off, .image_grids = &grids });
+    defer gpa.free(direct);
+    try std.testing.expectEqualSlices(u32, direct, exp);
+    // Tool grid [10, 10, 13] appears inside [TOOL_RESULTS]...[TOOL_CONTENT]h...[/TOOL_RESULTS], before user grid [10, 12, 10, 13].
+    const p_tool = std.mem.find(u32, exp, &.{ 19, 40, 10, 10, 13, 8 }) orelse return error.TestUnexpectedResult;
+    const p_user = std.mem.find(u32, exp, &.{ 3, 10, 12, 10, 13, 41, 4 }) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(p_tool < p_user);
+    // Mismatch (1 grid for 2 placeholders or 3 grids for 2 placeholders) must error, never silently shift.
+    try std.testing.expectError(error.ImageCountMismatch, tok.expandImagePlaceholders(gpa, ph, grids[0..1]));
+    try std.testing.expectError(error.ImageCountMismatch, tok.encodeChatMessages(gpa, &msgs, .{ .reasoning_effort = .off, .image_grids = grids[0..1] }));
 }

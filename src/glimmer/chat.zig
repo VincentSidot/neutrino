@@ -556,6 +556,17 @@ fn resolveToolName(messages: []const ChatMessage, msg: ChatMessage) ?[]const u8 
     return tcid;
 }
 
+fn appendContent(gpa: Allocator, out: *std.ArrayList(u8), msg: ChatMessage) Allocator.Error!void {
+    if (msg.parts) |parts| {
+        for (parts) |part| switch (part) {
+            .image => try out.appendSlice(gpa, "<|patch|>"),
+            .text => |t| try appendEsc(gpa, out, t),
+        };
+    } else {
+        try appendEsc(gpa, out, msg.content);
+    }
+}
+
 /// Renders `messages` into the exact Muse-Glimmer-1.5 ATEM chat prompt text
 /// (without leading `<|begin_of_text|>`, which `encodeChat` prepends as token `200000`).
 pub fn formatChat(gpa: Allocator, messages: []const ChatMessage, opts: FormatOptions) Error![]u8 {
@@ -620,18 +631,11 @@ pub fn formatChat(gpa: Allocator, messages: []const ChatMessage, opts: FormatOpt
             try out.appendSlice(gpa, "<|start|>");
             try out.appendSlice(gpa, role);
             try out.appendSlice(gpa, "<|message|>");
-            try appendEsc(gpa, &out, msg.content);
+            try appendContent(gpa, &out, msg);
             try out.appendSlice(gpa, "<|eot|>");
         } else if (std.mem.eql(u8, role, "user")) {
             try out.appendSlice(gpa, "<|start|>user<|message|>");
-            if (msg.parts) |parts| {
-                for (parts) |part| switch (part) {
-                    .image => try out.appendSlice(gpa, "<|patch|>"),
-                    .text => |t| try appendEsc(gpa, &out, t),
-                };
-            } else {
-                try appendEsc(gpa, &out, msg.content);
-            }
+            try appendContent(gpa, &out, msg);
             try out.appendSlice(gpa, "<|eot|>");
         } else if (std.mem.eql(u8, role, "tool")) {
             const tname = resolveToolName(messages, msg) orelse return error.MissingToolName;
@@ -640,7 +644,7 @@ pub fn formatChat(gpa: Allocator, messages: []const ChatMessage, opts: FormatOpt
             try out.appendSlice(gpa, "<|message|><tool_output name=\"");
             try appendEscAttr(gpa, &out, tname);
             try out.appendSlice(gpa, "\">\n");
-            try appendEsc(gpa, &out, msg.content);
+            try appendContent(gpa, &out, msg);
             try out.appendSlice(gpa, "\n</tool_output><|eot|>");
         } else if (std.mem.eql(u8, role, "assistant")) {
             if (msg.reasoning_content.len > 0) {
@@ -648,10 +652,11 @@ pub fn formatChat(gpa: Allocator, messages: []const ChatMessage, opts: FormatOpt
                 try appendEsc(gpa, &out, msg.reasoning_content);
                 try out.appendSlice(gpa, "<|eom|>");
             }
+            const has_body = msg.content.len > 0 or (msg.parts != null and msg.parts.?.len > 0);
             if (msg.tool_calls.len > 0) {
-                if (msg.content.len > 0) {
+                if (has_body) {
                     try out.appendSlice(gpa, "<|start|>assistant to=commentary<|message|>");
-                    try appendEsc(gpa, &out, msg.content);
+                    try appendContent(gpa, &out, msg);
                     try out.appendSlice(gpa, "<|eom|>");
                 }
                 for (msg.tool_calls, 0..) |tc, ti| {
@@ -661,13 +666,13 @@ pub fn formatChat(gpa: Allocator, messages: []const ChatMessage, opts: FormatOpt
                     try appendAtemCall(gpa, &out, tc);
                     try out.appendSlice(gpa, if (ti + 1 == msg.tool_calls.len) end_tok else "<|eom|>");
                 }
-            } else if (msg.content.len > 0 or msg.reasoning_content.len == 0) {
+            } else if (has_body or msg.reasoning_content.len == 0) {
                 const recip = msg.recipient orelse "user";
                 const end_turn = std.mem.eql(u8, recip, "user");
                 try out.appendSlice(gpa, "<|start|>assistant to=");
                 try appendEscHeader(gpa, &out, recip);
                 try out.appendSlice(gpa, "<|message|>");
-                try appendEsc(gpa, &out, msg.content);
+                try appendContent(gpa, &out, msg);
                 try out.appendSlice(gpa, if (end_turn) "<|eot|>" else "<|eom|>");
             }
         } else {
@@ -1146,4 +1151,23 @@ test "GlimmerTokenizer loads real Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and parses
     try std.testing.expectEqual(@as(u32, 1), col.tool_count);
     try std.testing.expectEqualStrings("calc", col.tool_name.items);
     try std.testing.expectEqualStrings("{\"expr\":\"2+2\"}", col.tool_args.items);
+}
+
+test "Glimmer formatChat emits <|patch|> inside tool_output in part order (#194)" {
+    const gpa = std.testing.allocator;
+    const tool_parts = [_]tokenizer.ContentPart{ .{ .text = "ok " }, .image };
+    const user_parts = [_]tokenizer.ContentPart{ .image, .{ .text = " compare" } };
+    const msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "draw" },
+        .{ .role = "tool", .name = "draw_img", .parts = &tool_parts },
+        .{ .role = "user", .parts = &user_parts },
+    };
+    const rendered = try formatChat(gpa, &msgs, .{});
+    defer gpa.free(rendered);
+
+    const tool_needle = "<tool_output name=\"draw_img\">\nok <|patch|>\n</tool_output>";
+    const user_needle = "<|start|>user<|message|><|patch|> compare<|eot|>";
+    const p_tool = std.mem.find(u8, rendered, tool_needle) orelse return error.TestUnexpectedResult;
+    const p_user = std.mem.find(u8, rendered, user_needle) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(p_tool < p_user);
 }

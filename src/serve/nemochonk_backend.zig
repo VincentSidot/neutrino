@@ -500,7 +500,10 @@ pub const NemoChonkBackend = struct {
             .reasoning_effort = req.reasoning_effort,
             .tools_json = tools_json,
             .add_generation_prompt = req.add_generation_prompt,
-        });
+        }) catch |err| switch (err) {
+            error.ImageCountMismatch => return error.TokenizeFailed,
+            else => |e| return e,
+        };
     }
 
     fn encodeTextImpl(ptr: *anyopaque, ra: Allocator, text: []const u8, add_special: bool) llm_backend.EncodeError![]u32 {
@@ -1070,6 +1073,7 @@ fn mapAdapterError(err: nemochonk.serve_adapter.Error) common.Error {
     return switch (err) {
         error.ContextFull, error.ContextExceeded => error.ContextExceeded,
         error.EmptyPrompt => error.EmptyPrompt,
+        error.ImageCountMismatch => error.ImageCountMismatch,
         error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
         else => error.CallbackFailed,
     };
@@ -1089,6 +1093,7 @@ fn mapSessionError(err: nemochonk.serve_adapter.Error) scheduler.Error {
         error.SessionNotFound => error.SessionNotFound,
         error.EmptyMerge => error.EmptyMerge,
         error.EmptyPrompt => error.EmptyPrompt,
+        error.ImageCountMismatch => error.ImageCountMismatch,
         error.ContextFull, error.ContextExceeded => error.ContextExceeded,
         error.OutOfMemory, error.VramLimitExceeded => error.OutOfMemory,
         else => error.CallbackFailed,

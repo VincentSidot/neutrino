@@ -107,6 +107,13 @@ pub fn encodeAndExpandImagesWithProgress(
     raw_images: []const vision.RgbImage,
     on_progress: ?vision.VisionProgressHook,
 ) nemochonk.serve_adapter.Error!ExpandedVision {
+    // Reject placeholder/image count mismatches before spending GPU time (`#194`).
+    var placeholders: usize = 0;
+    for (prompt_ids) |tid| {
+        if (tid == tok.image_token_id) placeholders += 1;
+    }
+    if (placeholders != raw_images.len) return error.ImageCountMismatch;
+
     const ImgSlot = struct {
         nx: u32 = 0,
         ny: u32 = 0,

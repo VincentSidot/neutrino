@@ -14,6 +14,7 @@ const loader_mod = @import("loader.zig");
 const pinned_l2 = @import("pinned_l2.zig");
 
 const hybrid_cache = engine.hybrid_moe_cache;
+const log = std.log.scoped(.nemochonk_cache);
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
 const Checkpoint = loader_mod.Checkpoint;
@@ -562,13 +563,29 @@ pub const Policy = struct {
         };
     }
 
+    /// Atomically finds and reserves an unoccupied cache slab for `(moe_slot, expert_id)`
+    /// so batched uploaders can never assign two experts to the same slab (`#207`).
+    /// Call `uncommitFreeSlab` if a subsequent async copy fails.
+    pub fn reserveFreeSlab(self: *Policy, moe_slot: u8, expert_id: u16) ?u32 {
+        const slab_idx = self.findFreeSlab(moe_slot, expert_id) orelse return null;
+        if (!self.commitFreeSlabChecked(slab_idx, moe_slot, expert_id)) return null;
+        return slab_idx;
+    }
+
     /// Commits a previously unoccupied `slab_idx` returned by `findFreeSlab` as hot for
     /// `(moe_slot, expert_id)` after an in-stream GPU `copyDtoDAsync` completes.
     pub fn commitFreeSlab(self: *Policy, slab_idx: u32, moe_slot: u8, expert_id: u16) void {
-        switch (self.core) {
-            inline else => |*c| {
-                std.debug.assert(slab_idx < c.total_slabs and !c.slab_owners[slab_idx].valid);
-                std.debug.assert(!c.slab_is_ring[slab_idx] and !c.slab_in_flight[slab_idx]);
+        _ = self.commitFreeSlabChecked(slab_idx, moe_slot, expert_id);
+    }
+
+    fn commitFreeSlabChecked(self: *Policy, slab_idx: u32, moe_slot: u8, expert_id: u16) bool {
+        const committed = switch (self.core) {
+            inline else => |*c| blk: {
+                // Runtime guard (not just debug assert, which is stripped in ReleaseFast, #207).
+                if (slab_idx >= c.total_slabs or c.slab_owners[slab_idx].valid or c.slab_is_ring[slab_idx] or c.slab_in_flight[slab_idx]) {
+                    log.err("refusing duplicate/invalid slab commit: slab={d} slot={d} eid={d}", .{ slab_idx, moe_slot, expert_id });
+                    break :blk false;
+                }
                 const is_pri = (moe_slot == mtp_moe_slot);
                 c.slab_owners[slab_idx] = .{
                     .moe_slot = moe_slot,
@@ -583,6 +600,31 @@ pub const Policy = struct {
                     c.filled_regular += 1;
                 }
                 c.async_promoted += 1;
+                break :blk true;
+            },
+        };
+        if (committed) self.syncView();
+        return committed;
+    }
+
+    /// Rolls back a slab reservation from `reserveFreeSlab` when its async HtoD copy fails (`#207`).
+    pub fn uncommitFreeSlab(self: *Policy, slab_idx: u32, moe_slot: u8, expert_id: u16) void {
+        switch (self.core) {
+            inline else => |*c| {
+                if (slab_idx >= c.total_slabs) return;
+                const owner = c.slab_owners[slab_idx];
+                if (!owner.valid or owner.moe_slot != moe_slot or owner.expert_id != expert_id) return;
+                c.slab_owners[slab_idx] = .{};
+                if (c.slab_map[moe_slot][expert_id] == @as(u16, @intCast(slab_idx))) {
+                    c.slab_map[moe_slot][expert_id] = cold_sentinel;
+                }
+                if (c.slab_is_priority[slab_idx]) {
+                    c.filled_priority -|= 1;
+                } else {
+                    c.filled_regular -|= 1;
+                }
+                c.slab_is_priority[slab_idx] = false;
+                c.async_promoted -|= 1;
             },
         }
         self.syncView();

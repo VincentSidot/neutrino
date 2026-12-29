@@ -3,7 +3,7 @@
 The page to read first: what is true **now**, rewritten rather than appended to.
 Chronological experiment logs live in `docs/design/architecture.md` (Inkling 2
 Mini) and `docs/design/qwen4-notebook.md` (Qwen4-35B-A3B). Last update:
-2026-12-29.
+2026-12-30.
 
 ## Where the project is
 
@@ -215,12 +215,13 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
        **`1,738.6 tok/s`** `SealKV 16k` (`9.42 s`), **`1,759.4 tok/s`** `SealKV 40k` (`23.28 s` vs `36.5 s`,
        `20,805 MiB <= 22 GiB`, **`190.3 ms`** TTFT on `48`-tok agentic delta @ `40k`);
        `KL = 2.08e-5` sparse @ `2112`, `100 %` NIAH, `chunk=2048 == 4096 == 8192` exact top-1, auto-stepdown if VRAM tight.
-     - **`g8i8` (`2.0625 bpw`, `g8i8HotW1/W2ImmaKernel` `IMMA.16832`, 0 SASS spills, `compute-sanitizer` memcheck/synccheck/racecheck 0 errors, `#198`, `#205`)**:
+     - **`g8i8` (`2.0625 bpw`, `g8i8HotW1/W2ImmaKernel` `IMMA.16832`, 0 SASS spills, `compute-sanitizer` memcheck/synccheck/racecheck 0 errors, `#198`, `#205`, `#207`)**:
        RTX 3090 `1710–1815 MHz` `66–69 °C` (`g8i8-heretic`): **`2,166.6 tok/s`** @ `3k` (`1.57 s`, **`4.69×`** vs `462 tok/s`),
        **`2,266.3 tok/s`** @ `9k` (`4.50 s`, **`5.00×`**), **`2,316.4 tok/s`** @ `12k` (`5.85 s`, **`4.89×`**);
        first 3k read after **any** unload/reload (`2.78 / 2.06 / 2.12 s`) or **Qwen4 → NemoChonk swap (`1.92 s`, `1,581 tok/s`, `8.2×` vs `15.8 s`)**
        via RAM-aware selective `adviseDontNeedPreset` + post-load Qwen4 GGUF cache drop + `mincore(2)`-guided multi-threaded `g8i8_prewarm.zig`
-       + 4-thread double-buffered VRAM slab pre-fill (`~7.5k` slabs in `~2.1 s` at load) + SIMD `@Vector(32, u8)` `repackG8i8MatrixToSoa`;
+       + 4-thread double-buffered VRAM slab pre-fill with immediate atomic slab reservation (`reserveFreeSlab` + `uncommitFreeSlab` rollback + runtime `commitFreeSlabChecked` guard, `#207`, `~7.5k` distinct slabs at load) + SIMD `@Vector(32, u8)` `repackG8i8MatrixToSoa`;
+       L3 NemoChonk cache schema bumped to `NCKVSCH3` to reject/delete `.nckv` entries written before `#207`; pre-install known-answer gate `tools/sanity_models.py` passes **3/3** on all 4 models (`g8i8`, `g8i8-heretic`, `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`) + post-cancel 2k-token recall (`7429` @ `1,562.4 tok/s`);
        `chunk=512 == chunk=3100` exact top-1 (`2005 == 2005`), kernel parity `< 1e-4 rel_l2`.
    - **DSA Lightning Indexer + Dynamic Unified `16k -> 1M` KV/MoE Pool (`src/nemochonk/dsa_indexer.zig`, `#140`, auto `SealKV RHT256 + Q4_1 + F32 Sink16` > `64k`)**:
      exact 4-head NoPE `int8` indexer (`score_cos 0.99977–0.99988`, `top2048_recall 99.0–99.7 %`,

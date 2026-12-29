@@ -90,7 +90,8 @@ pub const LiveSaveSpec = struct {
 pub const computeKeyHash = l3_cache.checkpoint_store.computeKeyHash;
 
 fn computeSchemaFp(kv_mode: dsa_mod.KvMode, has_mtp: bool) u64 {
-    var h = std.hash.Wyhash.init(0x4e43_4b56_5343_4832);
+    // Bumped NCKVSCH2 -> NCKVSCH3 in #207 to refuse/prune any g8i8 checkpoints written by 206eac6.
+    var h = std.hash.Wyhash.init(0x4e43_4b56_5343_4833);
     const meta = [_]u64{
         engine_mod.dim,
         engine_mod.num_mqa_blocks,

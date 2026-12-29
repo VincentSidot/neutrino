@@ -327,35 +327,22 @@ fn slabPackWorker(ctx: *SlabPackCtx, wid: usize) void {
     }
 }
 
-/// Pre-fills ~55-60% of free backbone VRAM slabs with `g8i8` experts during load using
-/// 4-thread parallel repack overlapped with double-buffered PCIe HtoD DMA (`~12 GB/s`,
-/// `~1.0 s`, 0 extra permanent RAM), leaving ~24 slabs/layer free for Chunk-0 direct DtoD
-/// promotion so Request #1 on diverse 3k-token prompts completes in `< 2.5 s` (`#205`).
-pub fn prefillHotSlabsG8i8(ckpt: *const loader_mod.Checkpoint, cache: *cache_mod.ExpertCache) void {
-    if (!ckpt.is_g8i8 or cache.slab_pool == 0) return;
-    const g8_experts = ckpt.g8i8_experts orelse return;
-    const free_slabs = cache.policy.freeBackboneSlabs();
-    const num_backbone: usize = 28;
-    const per_layer_avail = free_slabs / num_backbone;
-    const per_layer: usize = @min(@as(usize, 512), per_layer_avail -| 24);
-    if (per_layer == 0) return;
+fn uncommitRange(policy: *cache_mod.Policy, jobs: []const SlabJob) void {
+    for (jobs) |j| policy.uncommitFreeSlab(j.slab_idx, j.slot, j.eid);
+}
 
+/// Core 4-thread double-buffered `g8i8` slab prefill engine (`#205`, `#207`).
+/// Reserves each slab atomically via `policy.reserveFreeSlab` as it is queued and rolls back
+/// any uncopied reservations via `policy.uncommitFreeSlab` if `sink` reports a failure.
+fn prefillHotSlabsWithSink(
+    policy: *cache_mod.Policy,
+    g8_experts: []const [512]loader_mod.G8i8ExpertMmapPtrs,
+    num_backbone: usize,
+    per_layer: usize,
+    stage_buf: []u8,
+    sink: anytype,
+) usize {
     const slab_bytes = cache_mod.g8i8_slab_bytes;
-    const stage_buf = cuda.memory.allocHost(8 * slab_bytes) catch return;
-    defer cuda.memory.freeHost(stage_buf) catch |err| log.warn("g8i8 slab prefill freeHost failed: {t}", .{err});
-    const copy_stream = cuda.Stream.create(.{ .non_blocking = true }) catch return;
-    defer copy_stream.destroy() catch |err| log.warn("g8i8 slab prefill stream destroy failed: {t}", .{err});
-    const ev: [2]cuda.Event = .{
-        cuda.Event.create(.{ .disable_timing = true }) catch return,
-        cuda.Event.create(.{ .disable_timing = true }) catch return,
-    };
-    defer {
-        ev[0].destroy() catch |err| log.warn("g8i8 slab prefill event 0 destroy failed: {t}", .{err});
-        ev[1].destroy() catch |err| log.warn("g8i8 slab prefill event 1 destroy failed: {t}", .{err});
-    }
-    var ev_armed: [2]bool = .{ false, false };
-
-    const t0 = monotonicNs();
     var ctx: SlabPackCtx = .{ .g8_experts = g8_experts, .stage_base = stage_buf };
     var workers: [3]?std.Thread = @splat(null);
     for (0..3) |i| {
@@ -378,18 +365,23 @@ pub fn prefillHotSlabsG8i8(ckpt: *const loader_mod.Checkpoint, cache: *cache_mod
     var cur_n: usize = 0;
     var buf_idx: usize = 0;
     var filled: usize = 0;
+    var failed = false;
 
     var eid: usize = 0;
-    while (eid < per_layer) : (eid += 1) {
+    outer: while (eid < per_layer) : (eid += 1) {
         var slot: usize = 0;
         while (slot < num_backbone) : (slot += 1) {
-            const slab_idx = cache.policy.findFreeSlab(@intCast(slot), @intCast(eid)) orelse continue;
+            // Reserve immediately so each of the 4 queued jobs gets a distinct slab (#207).
+            const slab_idx = policy.reserveFreeSlab(@intCast(slot), @intCast(eid)) orelse continue;
             cur_jobs[cur_n] = .{ .slot = @intCast(slot), .eid = @intCast(eid), .slab_idx = slab_idx };
             cur_n += 1;
-            if (cur_n == 4 or (eid + 1 == per_layer and slot + 1 == num_backbone)) {
-                if (ev_armed[buf_idx]) {
-                    ev[buf_idx].synchronize() catch break;
-                    ev_armed[buf_idx] = false;
+            const is_last = (eid + 1 == per_layer and slot + 1 == num_backbone);
+            if (cur_n == 4 or is_last) {
+                if (!sink.waitBuf(buf_idx)) {
+                    uncommitRange(policy, cur_jobs[0..cur_n]);
+                    cur_n = 0;
+                    failed = true;
+                    break :outer;
                 }
                 if (n_workers_alive == 3) {
                     ctx.jobs = cur_jobs;
@@ -411,18 +403,95 @@ pub fn prefillHotSlabsG8i8(ckpt: *const loader_mod.Checkpoint, cache: *cache_mod
                 for (0..cur_n) |k| {
                     const j = cur_jobs[k];
                     const src = stage_buf[(buf_idx * 4 + k) * slab_bytes ..][0..slab_bytes];
-                    const dst_dev = cache.slab_pool + @as(usize, j.slab_idx) * slab_bytes;
-                    cuda.memory.copyHtoDAsync(dst_dev, src, copy_stream) catch break;
-                    cache.policy.commitFreeSlab(j.slab_idx, j.slot, j.eid);
+                    if (!sink.copySlab(j.slab_idx, src)) {
+                        uncommitRange(policy, cur_jobs[k..cur_n]);
+                        cur_n = 0;
+                        failed = true;
+                        break :outer;
+                    }
                     filled += 1;
                 }
-                ev[buf_idx].record(copy_stream) catch |err| log.warn("g8i8 slab prefill event record failed: {t}", .{err});
-                ev_armed[buf_idx] = true;
+                sink.recordBuf(buf_idx);
                 buf_idx ^= 1;
                 cur_n = 0;
             }
         }
     }
+    if (!failed and cur_n > 0) {
+        if (sink.waitBuf(buf_idx)) {
+            for (0..cur_n) |k| {
+                const j = cur_jobs[k];
+                const dst = stage_buf[(buf_idx * 4 + k) * slab_bytes ..][0..slab_bytes];
+                cache_mod.packG8i8ExpertToStage(dst, g8_experts[j.slot][j.eid]);
+                if (!sink.copySlab(j.slab_idx, dst)) {
+                    uncommitRange(policy, cur_jobs[k..cur_n]);
+                    break;
+                }
+                filled += 1;
+            }
+            sink.recordBuf(buf_idx);
+        } else {
+            uncommitRange(policy, cur_jobs[0..cur_n]);
+        }
+    }
+    return filled;
+}
+
+/// Pre-fills ~55-60% of free backbone VRAM slabs with `g8i8` experts during load using
+/// 4-thread parallel repack overlapped with double-buffered PCIe HtoD DMA (`~12 GB/s`,
+/// `~1.0 s`, 0 extra permanent RAM), leaving ~24 slabs/layer free for Chunk-0 direct DtoD
+/// promotion so Request #1 on diverse 3k-token prompts completes in `< 2.5 s` (`#205`, `#207`).
+pub fn prefillHotSlabsG8i8(ckpt: *const loader_mod.Checkpoint, cache: *cache_mod.ExpertCache) void {
+    if (!ckpt.is_g8i8 or cache.slab_pool == 0) return;
+    const g8_experts = ckpt.g8i8_experts orelse return;
+    const free_slabs = cache.policy.freeBackboneSlabs();
+    const num_backbone: usize = 28;
+    const per_layer_avail = free_slabs / num_backbone;
+    const per_layer: usize = @min(@as(usize, 512), per_layer_avail -| 24);
+    if (per_layer == 0) return;
+
+    const slab_bytes = cache_mod.g8i8_slab_bytes;
+    const stage_buf = cuda.memory.allocHost(8 * slab_bytes) catch return;
+    defer cuda.memory.freeHost(stage_buf) catch |err| log.warn("g8i8 slab prefill freeHost failed: {t}", .{err});
+    const copy_stream = cuda.Stream.create(.{ .non_blocking = true }) catch return;
+    defer copy_stream.destroy() catch |err| log.warn("g8i8 slab prefill stream destroy failed: {t}", .{err});
+    const ev: [2]cuda.Event = .{
+        cuda.Event.create(.{ .disable_timing = true }) catch return,
+        cuda.Event.create(.{ .disable_timing = true }) catch return,
+    };
+    defer {
+        ev[0].destroy() catch |err| log.warn("g8i8 slab prefill event 0 destroy failed: {t}", .{err});
+        ev[1].destroy() catch |err| log.warn("g8i8 slab prefill event 1 destroy failed: {t}", .{err});
+    }
+
+    const CudaSink = struct {
+        slab_pool: cuda.DevicePtr,
+        copy_stream: cuda.Stream,
+        ev: [2]cuda.Event,
+        ev_armed: [2]bool = .{ false, false },
+
+        fn waitBuf(self: *@This(), bi: usize) bool {
+            if (!self.ev_armed[bi]) return true;
+            self.ev[bi].synchronize() catch return false;
+            self.ev_armed[bi] = false;
+            return true;
+        }
+
+        fn copySlab(self: *@This(), slab_idx: u32, src: []const u8) bool {
+            const dst_dev = self.slab_pool + @as(usize, slab_idx) * cache_mod.g8i8_slab_bytes;
+            cuda.memory.copyHtoDAsync(dst_dev, src, self.copy_stream) catch return false;
+            return true;
+        }
+
+        fn recordBuf(self: *@This(), bi: usize) void {
+            self.ev[bi].record(self.copy_stream) catch |err| log.warn("g8i8 slab prefill event record failed: {t}", .{err});
+            self.ev_armed[bi] = true;
+        }
+    };
+
+    const t0 = monotonicNs();
+    var sink: CudaSink = .{ .slab_pool = cache.slab_pool, .copy_stream = copy_stream, .ev = ev };
+    const filled = prefillHotSlabsWithSink(&cache.policy, g8_experts, num_backbone, per_layer, stage_buf, &sink);
     copy_stream.synchronize() catch |err| log.warn("g8i8 slab prefill stream sync failed: {t}", .{err});
 
     const elapsed_ms = @as(f64, @floatFromInt(@max(@as(i128, 1), monotonicNs() - t0))) / 1.0e6;
@@ -434,6 +503,136 @@ pub fn prefillHotSlabsG8i8(ckpt: *const loader_mod.Checkpoint, cache: *cache_mod
         elapsed_ms,
         gib / (elapsed_ms / 1000.0),
     });
+}
+
+test "prefillHotSlabsWithSink assigns unique slabs with exact expert bytes and rolls back on failure (#207)" {
+    const gpa = std.testing.allocator;
+    const slab_bytes = cache_mod.g8i8_slab_bytes;
+    const num_layers: usize = 3;
+    const per_layer: usize = 3; // 9 experts -> 2 full batches of 4 + 1 trailing expert
+    const total_expected = num_layers * per_layer;
+
+    // Synthesize 9 distinct g8i8 experts (each block stamped with unique (slot, eid)).
+    const w1_raw_len = 4096 * 3 * 66;
+    const w2_raw_len = 768 * 16 * 66;
+    const raw_w1 = try gpa.alloc(u8, total_expected * w1_raw_len);
+    defer gpa.free(raw_w1);
+    const raw_w2 = try gpa.alloc(u8, total_expected * w2_raw_len);
+    defer gpa.free(raw_w2);
+
+    const g8_experts = try gpa.alloc([512]loader_mod.G8i8ExpertMmapPtrs, num_layers);
+    defer gpa.free(g8_experts);
+    for (0..num_layers) |s| {
+        for (0..per_layer) |e| {
+            const idx = s * per_layer + e;
+            const w1s = raw_w1[idx * w1_raw_len ..][0..w1_raw_len];
+            const w2s = raw_w2[idx * w2_raw_len ..][0..w2_raw_len];
+            @memset(w1s, @truncate((s + 1) * 17 + e * 5));
+            @memset(w2s, @truncate((s + 1) * 31 + e * 7));
+            // Unique header tag in first block scale & code bytes so any mix-up fails immediately.
+            w1s[0] = @truncate(s);
+            w1s[1] = @truncate(e);
+            w1s[2] = @truncate(0xA0 + idx);
+            w2s[0] = @truncate(e);
+            w2s[1] = @truncate(s);
+            w2s[2] = @truncate(0x50 + idx);
+            g8_experts[s][e] = .{ .w1 = w1s, .w2 = w2s };
+        }
+    }
+
+    const stage_buf = try gpa.alloc(u8, 8 * slab_bytes);
+    defer gpa.free(stage_buf);
+    const expected_slab = try gpa.alloc(u8, slab_bytes);
+    defer gpa.free(expected_slab);
+
+    const HostSink = struct {
+        pool: []u8,
+        fail_after: ?usize = null,
+        copied: usize = 0,
+
+        fn waitBuf(_: *@This(), _: usize) bool {
+            return true;
+        }
+        fn copySlab(self: *@This(), slab_idx: u32, src: []const u8) bool {
+            if (self.fail_after) |lim| {
+                if (self.copied >= lim) return false;
+            }
+            const dst = self.pool[@as(usize, slab_idx) * cache_mod.g8i8_slab_bytes ..][0..cache_mod.g8i8_slab_bytes];
+            @memcpy(dst, src);
+            self.copied += 1;
+            return true;
+        }
+        fn recordBuf(_: *@This(), _: usize) void {
+            // Host memory sink is synchronous.
+        }
+    };
+
+    // Case 1: Full prefill of 9 experts -> 9 strictly distinct slabs, each with exact bytes!
+    {
+        var policy = try cache_mod.Policy.init(gpa, 16, 2, 0);
+        defer policy.deinit();
+        const host_pool = try gpa.alloc(u8, 18 * slab_bytes);
+        defer gpa.free(host_pool);
+        @memset(host_pool, 0);
+
+        var sink: HostSink = .{ .pool = host_pool };
+        const filled = prefillHotSlabsWithSink(&policy, g8_experts, num_layers, per_layer, stage_buf, &sink);
+        try std.testing.expectEqual(@as(usize, total_expected), filled);
+        try std.testing.expectEqual(@as(u32, total_expected), policy.filledSlabs());
+
+        var seen: [18]bool = @splat(false);
+        for (0..num_layers) |s| {
+            for (0..per_layer) |e| {
+                const raw = policy.slab_map[s][e];
+                try std.testing.expect(raw != cache_mod.cold_sentinel);
+                const slab_idx: usize = raw;
+                try std.testing.expect(!seen[slab_idx]);
+                seen[slab_idx] = true;
+                try std.testing.expect(policy.slab_owners[slab_idx].valid);
+                try std.testing.expectEqual(@as(u8, @intCast(s)), policy.slab_owners[slab_idx].moe_slot);
+                try std.testing.expectEqual(@as(u16, @intCast(e)), policy.slab_owners[slab_idx].expert_id);
+                cache_mod.packG8i8ExpertToStage(expected_slab, g8_experts[s][e]);
+                const got = host_pool[slab_idx * slab_bytes ..][0..slab_bytes];
+                try std.testing.expectEqualSlices(u8, expected_slab, got);
+            }
+        }
+    }
+
+    // Case 2: Copy fails mid-batch on the 6th expert -> first 5 stay valid, failed/unwritten rolled back!
+    {
+        var policy = try cache_mod.Policy.init(gpa, 16, 2, 0);
+        defer policy.deinit();
+        const host_pool = try gpa.alloc(u8, 18 * slab_bytes);
+        defer gpa.free(host_pool);
+        @memset(host_pool, 0);
+
+        var sink: HostSink = .{ .pool = host_pool, .fail_after = 5 };
+        const filled = prefillHotSlabsWithSink(&policy, g8_experts, num_layers, per_layer, stage_buf, &sink);
+        try std.testing.expectEqual(@as(usize, 5), filled);
+        try std.testing.expectEqual(@as(u32, 5), policy.filledSlabs());
+
+        var resident_count: usize = 0;
+        for (0..num_layers) |s| {
+            for (0..per_layer) |e| {
+                const raw = policy.slab_map[s][e];
+                if (raw != cache_mod.cold_sentinel) {
+                    const slab_idx: usize = raw;
+                    resident_count += 1;
+                    try std.testing.expect(policy.slab_owners[slab_idx].valid);
+                    cache_mod.packG8i8ExpertToStage(expected_slab, g8_experts[s][e]);
+                    const got = host_pool[slab_idx * slab_bytes ..][0..slab_bytes];
+                    try std.testing.expectEqualSlices(u8, expected_slab, got);
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 5), resident_count);
+        // Verify rolled-back slabs are clean and reusable.
+        var valid_owners: usize = 0;
+        for (policy.slab_owners) |owner| {
+            if (owner.valid) valid_owners += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 5), valid_owners);
+    }
 }
 
 test "interleaveChunkIndex is a bijection covering both w1 and w2 halves" {

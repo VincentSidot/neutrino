@@ -98,6 +98,16 @@ pub fn mapError(err: image_gen.pipeline.Error, details: ErrorDetails, msg_buf: *
             .code = "invalid_dimensions",
             .message = "invalid image dimensions, steps, denoise, or sigma schedule",
         },
+        error.InvalidSteps => .{
+            .status = .bad_request,
+            .code = "invalid_steps",
+            .message = "requested steps are outside the allowed range for this image model",
+        },
+        error.InvalidGuidance => .{
+            .status = .bad_request,
+            .code = "invalid_guidance",
+            .message = "requested guidance is outside the allowed range for this image model",
+        },
         error.InvalidPrompt => .{
             .status = .bad_request,
             .code = "invalid_prompt",

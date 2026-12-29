@@ -23,6 +23,7 @@ const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
 const config = @import("config.zig");
 const config_io = @import("config_io.zig");
+const image_config = @import("image_config.zig");
 const sampling_presets = @import("sampling_presets.zig");
 
 const log = std.log.scoped(.serve_daemon);
@@ -84,6 +85,7 @@ pub const DaemonFileConfig = struct {
     image2_vae: ?[]const u8 = null,
     image2_te: ?[]const u8 = null,
     image2_tokenizer: ?[]const u8 = null,
+    image_models: ?[]const image_config.ImageModelEntry = null,
 
     // Local RAG & CPU Prompt-Injection Guard
     embed_model: ?[]const u8 = null,
@@ -281,6 +283,7 @@ pub const DaemonConfig = struct {
     image2_vae: ?[]const u8 = null,
     image2_te: ?[]const u8 = null,
     image2_tokenizer: ?[]const u8 = null,
+    image_models: []const image_config.ImageModelEntry = &.{},
 
     // Local RAG & CPU Guard
     embed_model: ?[]const u8 = null,
@@ -296,6 +299,7 @@ pub const DaemonConfig = struct {
             self.jev_model != null or
             self.image_dit != null or
             self.image2_dit != null or
+            self.image_models.len > 0 or
             self.embed_model != null or
             self.rerank_model != null;
     }
@@ -335,6 +339,7 @@ pub const DaemonConfig = struct {
             .image2_vae = self.image2_vae,
             .image2_te = self.image2_te,
             .image2_tokenizer = self.image2_tokenizer,
+            .image_models = self.image_models,
             .embed_model = self.embed_model,
             .rerank_model = self.rerank_model,
             .rag_ttl_s = self.rag_ttl_s,
@@ -438,6 +443,7 @@ pub const LoadedDaemonConfig = struct {
             .image2_vae = self.daemon.image2_vae,
             .image2_te = self.daemon.image2_te,
             .image2_tokenizer = self.daemon.image2_tokenizer,
+            .image_models = self.daemon.image_models,
             .embed_model = self.daemon.embed_model,
             .rerank_model = self.daemon.rerank_model,
             .rag_ttl_s = self.daemon.rag_ttl_s,
@@ -690,6 +696,13 @@ fn resolveDaemonConfig(
     d.image2_vae = try expandOpt(aa, raw.image2_vae, home);
     d.image2_te = try expandOpt(aa, raw.image2_te, home);
     d.image2_tokenizer = try expandOpt(aa, raw.image2_tokenizer, home);
+    if (raw.image_models) |entries| {
+        d.image_models = try image_config.expandEntries(aa, entries, home);
+        image_config.validateEntries(d.image_models, d.image_te, d.image_vae, d.image_tokenizer) catch {
+            if (log_errors) log.err("daemon config: invalid image_models entry", .{});
+            return error.InvalidConfig;
+        };
+    }
 
     d.embed_model = try expandOpt(aa, raw.embed_model, home);
     d.rerank_model = try expandOpt(aa, raw.rerank_model, home);

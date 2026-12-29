@@ -45,10 +45,9 @@ const AuxEngines = struct {
     tts_backend: ?audio.TtsBackend = null,
     jev_engine: ?audio.jev.engine.JevEngine = null,
     jev_backend: ?audio.DecideBackend = null,
-    image_pipe: ?image_gen.AutoPipeline = null,
-    image_backend: ?image_gen.ImageGenBackend = null,
-    image_pipe2: ?image_gen.AutoPipeline = null,
-    image_backend2: ?image_gen.ImageGenBackend = null,
+    image_pipes: [serve.image_http.max_image_backends]?image_gen.AutoPipeline = @splat(null),
+    image_backends: [serve.image_http.max_image_backends]?image_gen.ImageGenBackend = @splat(null),
+    image_count: usize = 0,
     image_loras_dir: ?[]const u8 = null,
     rag_embed: ?rag.Qwen3RagEngine = null,
     rag_rerank: ?rag.Qwen3RagEngine = null,
@@ -58,11 +57,70 @@ const AuxEngines = struct {
         if (self.guard_engine) |*e| e.deinit();
         if (self.rag_rerank) |*e| e.deinit();
         if (self.rag_embed) |*e| e.deinit();
-        if (self.image_pipe2) |*p| p.deinit(gpa);
-        if (self.image_pipe) |*p| p.deinit(gpa);
+        var i: usize = self.image_count;
+        while (i > 0) {
+            i -= 1;
+            if (self.image_pipes[i]) |*p| p.deinit(gpa);
+        }
         if (self.jev_engine) |*e| e.deinit();
         if (self.tts_engine) |*e| e.deinit();
         if (self.stt_engine) |*e| e.deinit();
+    }
+
+    fn openOneImageModel(
+        self: *AuxEngines,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        arbiter: *serve.vram_arbiter.VramArbiter,
+        registered: *bool,
+        vram_max: u64,
+        entry: serve.image_config.ImageModelEntry,
+        fallback_te: ?[]const u8,
+        fallback_vae: ?[]const u8,
+        fallback_tok: ?[]const u8,
+    ) Error!void {
+        if (self.image_count >= serve.image_http.max_image_backends) return error.InvalidArguments;
+        const tp = (entry.te orelse fallback_te) orelse return error.InvalidArguments;
+        const vp = (entry.vae orelse fallback_vae) orelse return error.InvalidArguments;
+        const tk = (entry.tokenizer orelse fallback_tok) orelse return error.InvalidArguments;
+        const slot = self.image_count;
+        const is_turbo_guess = image_gen.schedule.isTurboName(entry.dit);
+        const is_ideo_guess = std.mem.find(u8, entry.dit, "ideogram") != null;
+        const lims = serve.image_config.resolvePipelineLimits(is_ideo_guess, is_turbo_guess, entry.steps, entry.guidance) catch return error.InvalidConfig;
+        self.image_pipes[slot] = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
+            .dit_path = entry.dit,
+            .te_path = tp,
+            .vae_path = vp,
+            .tokenizer_dir = tk,
+            .model_name = entry.id orelse "qwen-image-2.1-turbo",
+            .steps_limits = if (entry.steps != null) lims.steps else null,
+            .guidance_limits = if (entry.guidance != null) lims.guidance else null,
+            .vram_ceiling_bytes = vram_max * (1 << 20),
+            .vram_hooks = arbiter.asResourceHook(.image_gen),
+        });
+        if (!registered.*) {
+            arbiter.register(.image_gen, .{
+                .initial_state = .cold,
+                .mode = .ephemeral,
+                .pinned_bytes = 0,
+                .idle_ttl_ms = 0,
+                .reload_cost_ms = 1100.0,
+            });
+            registered.* = true;
+        }
+        const b = self.image_pipes[slot].?.backend();
+        self.image_backends[slot] = b;
+        self.image_count += 1;
+        log.info("loaded {s} ({s}) ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest, steps={d}..{d} def={d}, guidance={d:.1}..{d:.1})", .{
+            b.model_name,
+            b.meta.family,
+            entry.dit,
+            b.meta.steps.min,
+            b.meta.steps.max,
+            b.meta.steps.default,
+            b.meta.guidance.min,
+            b.meta.guidance.max,
+        });
     }
 
     /// Opens configured auxiliary engines in-place and registers their residency hooks
@@ -147,53 +205,33 @@ const AuxEngines = struct {
 
         var image_arbiter_registered = false;
         self.image_loras_dir = cfg.image_loras_dir;
-        if (cfg.image_dit) |dp| {
-            const tp = cfg.image_te orelse return error.InvalidArguments;
-            const vp = cfg.image_vae orelse return error.InvalidArguments;
-            const tk = cfg.image_tokenizer orelse return error.InvalidArguments;
-            self.image_pipe = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
-                .dit_path = dp,
-                .te_path = tp,
-                .vae_path = vp,
-                .tokenizer_dir = tk,
-                .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
-                .vram_hooks = arbiter.asResourceHook(.image_gen),
-            });
-            arbiter.register(.image_gen, .{
-                .initial_state = .cold,
-                .mode = .ephemeral,
-                .pinned_bytes = 0,
-                .idle_ttl_ms = 0,
-                .reload_cost_ms = 1100.0,
-            });
-            image_arbiter_registered = true;
-            self.image_backend = self.image_pipe.?.backend();
-            log.info("loaded {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ self.image_pipe.?.familyName(), dp });
-        }
-
-        if (cfg.image2_dit) |dp2| {
-            const tp2 = (cfg.image2_te orelse cfg.image_te) orelse return error.InvalidArguments;
-            const vp2 = cfg.image2_vae orelse return error.InvalidArguments;
-            const tk2 = (cfg.image2_tokenizer orelse cfg.image_tokenizer) orelse return error.InvalidArguments;
-            self.image_pipe2 = try image_gen.AutoPipeline.open(gpa, io, image_gen_kernel_image, .{
-                .dit_path = dp2,
-                .te_path = tp2,
-                .vae_path = vp2,
-                .tokenizer_dir = tk2,
-                .vram_ceiling_bytes = cfg.vram_max * (1 << 20),
-                .vram_hooks = arbiter.asResourceHook(.image_gen),
-            });
-            if (!image_arbiter_registered) {
-                arbiter.register(.image_gen, .{
-                    .initial_state = .cold,
-                    .mode = .ephemeral,
-                    .pinned_bytes = 0,
-                    .idle_ttl_ms = 0,
-                    .reload_cost_ms = 1100.0,
-                });
+        if (cfg.image_models.len > 0) {
+            for (cfg.image_models) |entry| {
+                try self.openOneImageModel(gpa, io, arbiter, &image_arbiter_registered, cfg.vram_max, entry, cfg.image_te, cfg.image_vae, cfg.image_tokenizer);
             }
-            self.image_backend2 = self.image_pipe2.?.backend();
-            log.info("loaded secondary {s} ephemeral image_gen pipeline from {s} (0 MiB VRAM at rest)", .{ self.image_pipe2.?.familyName(), dp2 });
+        } else {
+            if (cfg.image_dit) |dp| {
+                try self.openOneImageModel(gpa, io, arbiter, &image_arbiter_registered, cfg.vram_max, .{ .dit = dp }, cfg.image_te, cfg.image_vae, cfg.image_tokenizer);
+                // Auto-expose sibling Qwen-Image-2.1 Base checkpoint when its file is present alongside Turbo (`#187`).
+                if (try serve.image_config.findSiblingQwen21Base(gpa, io, dp)) |base_path| {
+                    defer gpa.free(base_path);
+                    const dup_with_img2 = if (cfg.image2_dit) |dp2| std.mem.eql(u8, dp2, base_path) else false;
+                    if (!dup_with_img2 and self.image_count < serve.image_http.max_image_backends) {
+                        try self.openOneImageModel(gpa, io, arbiter, &image_arbiter_registered, cfg.vram_max, .{
+                            .id = "qwen-image-2.1",
+                            .dit = base_path,
+                        }, cfg.image_te, cfg.image_vae, cfg.image_tokenizer);
+                    }
+                }
+            }
+            if (cfg.image2_dit) |dp2| {
+                try self.openOneImageModel(gpa, io, arbiter, &image_arbiter_registered, cfg.vram_max, .{
+                    .dit = dp2,
+                    .vae = cfg.image2_vae,
+                    .te = cfg.image2_te,
+                    .tokenizer = cfg.image2_tokenizer,
+                }, cfg.image_te, cfg.image_vae, cfg.image_tokenizer);
+            }
         }
 
         if (cfg.embed_model) |ep| {
@@ -261,8 +299,8 @@ const AuxEngines = struct {
 
     fn imageCtx(self: *const AuxEngines) serve.image_http.ImageContext {
         return .{
-            .backend = self.image_backend,
-            .extra_backends = .{ self.image_backend2, null, null },
+            .backend = self.image_backends[0],
+            .extra_backends = .{ self.image_backends[1], self.image_backends[2], self.image_backends[3] },
             .loras_dir = self.image_loras_dir,
         };
     }

@@ -49,6 +49,12 @@
     // .image_loras_dir = "~/probe/ComfyUI/models/loras", // optional directory for runtime Qwen-Image-2.1 BF16 DiT LoRAs
     // .image2_dit = "~/probe/ComfyUI/models/diffusion_models/ideogram_4.6_int8_convrot.safetensors",
     // .image2_vae = "~/probe/ComfyUI/models/vae/flux2-vae.safetensors",
+    // Or declarative `.image_models` with per-model steps/guidance limits (`#187`):
+    // .image_models = .{
+    //     .{ .id = "qwen-image-2.1-turbo", .dit = "~/probe/ComfyUI/models/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors", .steps = .{ .min = 4, .max = 12, .default = 8 }, .guidance = .{ .min = 1.0, .max = 1.0, .default = 1.0 } },
+    //     .{ .id = "qwen-image-2.1", .dit = "~/probe/ComfyUI/models/diffusion_models/qwen_image_2.1_int8_convrot.safetensors", .steps = .{ .min = 4, .max = 60, .default = 40 }, .guidance = .{ .min = 1.0, .max = 6.0, .default = 1.0 } },
+    //     .{ .id = "ideogram-4.6", .dit = "~/probe/ComfyUI/models/diffusion_models/ideogram_4.6_int8_convrot.safetensors", .vae = "~/probe/ComfyUI/models/vae/flux2-vae.safetensors", .steps = .{ .min = 6, .max = 24, .default = 12 }, .guidance = .{ .min = 1.0, .max = 1.0, .default = 1.0 } },
+    // },
 
     // Local RAG (POST /v1/embeddings + POST /v1/rerank) & CPU Prompt-Injection Guard (POST /v1/guard/scan)
     // .embed_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/<rev>",

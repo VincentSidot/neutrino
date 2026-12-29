@@ -6,6 +6,7 @@ const std = @import("std");
 const l3_cache = @import("l3_cache");
 const weights = @import("weights");
 const vision = @import("vision");
+const image_gen = @import("image_gen");
 const scheduler = @import("scheduler.zig");
 const elastic_moe = @import("elastic_moe.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
@@ -416,7 +417,10 @@ fn formatCapabilitiesJsonWithCaps(
             gpa,
             ",\"modes\":[\"generate\",\"edit\"],\"prompt_format\":\"{s}\"," ++
                 "\"supports_rgba\":{},\"supports_denoise\":{},\"supports_lora\":{}," ++
-                "\"supports_acceleration\":[\"dicache\",\"taylorseer\"],\"default_steps\":{d}," ++
+                "\"supports_acceleration\":[\"dicache\",\"taylorseer\"],\"acceleration_min_steps\":{d}," ++
+                "\"default_steps\":{d}," ++
+                "\"steps\":{{\"min\":{d},\"max\":{d},\"default\":{d}}}," ++
+                "\"guidance\":{{\"min\":{d:.1},\"max\":{d:.1},\"default\":{d:.1},\"two_pass_above\":1.0,\"cost_note\":\"guidance above 1 runs two passes per step (~2x time)\"}}," ++
                 "\"sizes\":{{\"multiple\":{d},\"min_side\":{d},\"max_side\":{d},\"max_pixels\":{d},\"max_pixels_now\":{d},\"max_pixels_now_edit\":{d},\"max_ratio\":{d:.1}," ++
                 "\"default\":{{\"w\":{d},\"h\":{d}}},\"presets\":[",
             .{
@@ -424,7 +428,14 @@ fn formatCapabilitiesJsonWithCaps(
                 b.meta.supports_rgba,
                 b.meta.supports_denoise,
                 b.meta.supports_lora,
-                b.meta.default_steps,
+                image_gen.schedule.acceleration_min_safe_steps,
+                b.meta.steps.default,
+                b.meta.steps.min,
+                b.meta.steps.max,
+                b.meta.steps.default,
+                b.meta.guidance.min,
+                b.meta.guidance.max,
+                b.meta.guidance.default,
                 b.meta.sizes.multiple,
                 b.meta.sizes.min_side,
                 b.meta.sizes.max_side,
@@ -1376,6 +1387,16 @@ test "formatCapabilitiesJson emits valid JSON with dual image models (#111)" {
     try std.testing.expect(!models[1].object.get("supports_rgba").?.bool);
     try std.testing.expect(models[1].object.get("supports_denoise").?.bool);
     try std.testing.expect(!models[1].object.get("supports_lora").?.bool);
+    // Per-model steps/guidance limits + acceleration_min_steps (#187).
+    try std.testing.expectEqual(@as(i64, 10), models[0].object.get("acceleration_min_steps").?.integer);
+    const st0 = models[0].object.get("steps").?.object;
+    try std.testing.expectEqual(@as(i64, 4), st0.get("min").?.integer);
+    try std.testing.expectEqual(@as(i64, 12), st0.get("max").?.integer);
+    try std.testing.expectEqual(@as(i64, 8), st0.get("default").?.integer);
+    const g0 = models[0].object.get("guidance").?.object;
+    try std.testing.expectEqual(@as(f64, 1.0), g0.get("min").?.float);
+    try std.testing.expectEqual(@as(f64, 1.0), g0.get("max").?.float);
+    try std.testing.expect(g0.get("cost_note").?.string.len > 0);
 
     // When vision is disabled, `vision.vqa_score` must advertise false (#113).
     const json_no_vis = try formatCapabilitiesJson(gpa, "qwen4-35b-a3b", 1_048_576, false, .{

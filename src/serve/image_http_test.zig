@@ -1162,3 +1162,107 @@ test "region edit size mismatch is refused before draw_mu with zero stage events
     try std.testing.expect(std.mem.find(u8, r_bad_img, "\"code\":\"unsupported_image_format\"") != null);
     try std.testing.expectEqual(@as(u32, 0), mock.calls.load(.acquire));
 }
+
+test "guidance and steps per-model limits return explicit 400 and done returns actual steps/guidance (#187)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const LimitMock = struct {
+        last_steps: u32 = 0,
+        last_guidance: f32 = 0.0,
+        last_neg_len: usize = 0,
+        calls: u32 = 0,
+
+        fn asTurbo(self: *@This()) image_gen.ImageGenBackend {
+            return .{
+                .ctx = self,
+                .model_name = "qwen-image-2.1-turbo",
+                .meta = .{
+                    .family = "Qwen-Image-2.1",
+                    .steps = image_gen.schedule.qwen21_turbo_steps_limits,
+                    .guidance = image_gen.schedule.qwen21_turbo_guidance_limits,
+                    .default_steps = 8,
+                    .sizes = image_gen.schedule.qwen21_sizes,
+                },
+                .generateFn = gen,
+            };
+        }
+
+        fn asBase(self: *@This()) image_gen.ImageGenBackend {
+            return .{
+                .ctx = self,
+                .model_name = "qwen-image-2.1",
+                .meta = .{
+                    .family = "Qwen-Image-2.1",
+                    .steps = image_gen.schedule.qwen21_base_steps_limits,
+                    .guidance = image_gen.schedule.qwen21_base_guidance_limits,
+                    .default_steps = 40,
+                    .sizes = image_gen.schedule.qwen21_sizes,
+                },
+                .generateFn = gen,
+            };
+        }
+
+        fn gen(raw: *anyopaque, a: Allocator, _: std.Io, req: image_gen.pipeline.GenerateRequest) image_gen.pipeline.Error!image_gen.pipeline.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.last_steps = req.steps orelse 40;
+            self.last_guidance = req.guidance orelse 1.0;
+            self.last_neg_len = req.negative_prompt.len;
+            return .{
+                .png_bytes = try a.dupe(u8, "\x89PNG\r\n\x1a\nCFG"),
+                .width = req.width,
+                .height = req.height,
+                .seed = req.seed orelse 42,
+                .steps = self.last_steps,
+                .guidance = self.last_guidance,
+                .te_ms = 1.0,
+                .dit_ms = 2.0,
+                .vae_ms = 3.0,
+            };
+        }
+    };
+
+    var m_turbo: LimitMock = .{};
+    var m_base: LimitMock = .{};
+    const ctx: image_http.ImageContext = .{
+        .backend = m_turbo.asTurbo(),
+        .extra_backends = .{ m_base.asBase(), null, null },
+    };
+
+    // 1. Guidance > 1 on Turbo (fixed 1.0) -> explicit HTTP 400 invalid_guidance, 0 backend calls!
+    const r_bad_g = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"model\":\"qwen-image-2.1-turbo\",\"prompt\":\"cat\",\"guidance\":2.5}");
+    defer gpa.free(r_bad_g);
+    try std.testing.expect(std.mem.startsWith(u8, r_bad_g, "HTTP/1.1 400 "));
+    try std.testing.expect(std.mem.find(u8, r_bad_g, "\"code\":\"invalid_guidance\"") != null);
+    try std.testing.expect(std.mem.find(u8, r_bad_g, "fixed at 1.0") != null);
+    try std.testing.expectEqual(@as(u32, 0), m_turbo.calls);
+
+    // 2. Out-of-range steps (steps=1 < min=4) -> explicit HTTP 400 invalid_steps stating bounds!
+    const r_bad_s = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"model\":\"qwen-image-2.1-turbo\",\"prompt\":\"cat\",\"steps\":1}");
+    defer gpa.free(r_bad_s);
+    try std.testing.expect(std.mem.startsWith(u8, r_bad_s, "HTTP/1.1 400 "));
+    try std.testing.expect(std.mem.find(u8, r_bad_s, "\"code\":\"invalid_steps\"") != null);
+    try std.testing.expect(std.mem.find(u8, r_bad_s, "between 4 and 12") != null);
+    try std.testing.expectEqual(@as(u32, 0), m_turbo.calls);
+
+    // 3. Valid CFG on Base (guidance=2.5, steps=30, negative_prompt) -> forwarded, JSON + SSE done echo actual steps & guidance!
+    const r_ok_json = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"model\":\"qwen-image-2.1\",\"prompt\":\"cat\",\"negative_prompt\":\"blurry\",\"steps\":30,\"guidance\":2.5}");
+    defer gpa.free(r_ok_json);
+    try std.testing.expect(std.mem.startsWith(u8, r_ok_json, "HTTP/1.1 200 "));
+    try std.testing.expectEqual(@as(u32, 30), m_base.last_steps);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), m_base.last_guidance, 1e-6);
+    try std.testing.expectEqual(@as(usize, 6), m_base.last_neg_len);
+    try std.testing.expect(std.mem.find(u8, r_ok_json, "\"steps\":30,\"guidance\":2.50") != null);
+
+    const r_ok_sse = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"model\":\"qwen-image-2.1\",\"prompt\":\"cat\",\"steps\":8,\"guidance\":2.0,\"stream\":true}");
+    defer gpa.free(r_ok_sse);
+    try std.testing.expect(std.mem.find(u8, r_ok_sse, "\"type\":\"done\",\"steps\":8,\"guidance\":2.00") != null);
+
+    // 4. Guidance above Base max (6.0) -> explicit HTTP 400 stating 1.0..6.0!
+    const r_hi_g = try dispatchImageJsonInMemory(gpa, io, ctx, "/v1/images/generations", "{\"model\":\"qwen-image-2.1\",\"prompt\":\"cat\",\"guidance\":9.0}");
+    defer gpa.free(r_hi_g);
+    try std.testing.expect(std.mem.startsWith(u8, r_hi_g, "HTTP/1.1 400 "));
+    try std.testing.expect(std.mem.find(u8, r_hi_g, "\"code\":\"invalid_guidance\"") != null);
+    try std.testing.expect(std.mem.find(u8, r_hi_g, "between 1.0 and 6.0") != null);
+}

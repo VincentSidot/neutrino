@@ -75,13 +75,15 @@ pub const ImageContext = struct {
         const req_m = requested_model orelse return all[0];
         const trimmed = std.mem.trim(u8, req_m, " \t\r\n");
         if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "auto")) return all[0];
-        // Exact id or family match first.
+        // Exact model id match first (so "qwen-image-2.1" selects Base over Turbo's family name, `#187`).
         for (all) |b| {
-            if (std.ascii.eqlIgnoreCase(b.model_name, trimmed) or std.ascii.eqlIgnoreCase(b.meta.family, trimmed)) {
-                return b;
-            }
+            if (std.ascii.eqlIgnoreCase(b.model_name, trimmed)) return b;
         }
-        // Prefix / shorthand alias match (e.g. "qwen-image-2.1", "ideogram", "qwen").
+        // Exact family match second.
+        for (all) |b| {
+            if (std.ascii.eqlIgnoreCase(b.meta.family, trimmed)) return b;
+        }
+        // Prefix / shorthand alias match (e.g. "ideogram", "qwen").
         for (all) |b| {
             if (startsWithIgnoreCase(b.model_name, trimmed) or startsWithIgnoreCase(b.meta.family, trimmed)) {
                 return b;
@@ -116,6 +118,8 @@ const ParsedImageRequest = struct {
     aspect: ?[]const u8 = null,
     tier: ?[]const u8 = null,
     steps: ?u32 = null,
+    guidance: ?f32 = null,
+    negative_prompt: []const u8 = "",
     shift: ?f32 = null,
     sigmas_buf: [image_gen.schedule.max_custom_sigmas]f32 = @splat(0),
     sigmas_len: usize = 0,
@@ -308,6 +312,28 @@ fn handleImageRequest(
         try media_store_mod.respondCodedError(req, .bad_request, image_gen.schedule.sizeErrorCode(serr), msg);
         return;
     };
+    if (params.steps) |st| {
+        if (!backend.meta.steps.contains(st)) {
+            var mbuf: [160]u8 = undefined;
+            const msg = if (backend.meta.steps.min == backend.meta.steps.max)
+                std.mem.print(&mbuf, "steps is fixed at {d} for {s} (got {d})", .{ backend.meta.steps.min, backend.model_name, st }) catch "steps out of range"
+            else
+                std.mem.print(&mbuf, "steps must be between {d} and {d} for {s} (got {d})", .{ backend.meta.steps.min, backend.meta.steps.max, backend.model_name, st }) catch "steps out of range";
+            try media_store_mod.respondCodedError(req, .bad_request, "invalid_steps", msg);
+            return;
+        }
+    }
+    if (params.guidance) |g| {
+        if (!backend.meta.guidance.contains(g)) {
+            var mbuf: [192]u8 = undefined;
+            const msg = if (backend.meta.guidance.min == backend.meta.guidance.max)
+                std.mem.print(&mbuf, "guidance is fixed at {d:.1} for {s} (got {d:.2}); this model does not support guidance", .{ backend.meta.guidance.min, backend.model_name, g }) catch "guidance not supported"
+            else
+                std.mem.print(&mbuf, "guidance must be between {d:.1} and {d:.1} for {s} (got {d:.2})", .{ backend.meta.guidance.min, backend.meta.guidance.max, backend.model_name, g }) catch "guidance out of range";
+            try media_store_mod.respondCodedError(req, .bad_request, "invalid_guidance", msg);
+            return;
+        }
+    }
 
     // Resolve & validate all requested LoRAs BEFORE waiting for the GPU or taking a VRAM lease (`#176`).
     var resolved_lora_paths: [image_gen.lora.max_loras]?[]u8 = @splat(null);
@@ -490,6 +516,8 @@ fn handleImageRequest(
         .width = params.width,
         .height = params.height,
         .steps = params.steps,
+        .guidance = params.guidance,
+        .negative_prompt = params.negative_prompt,
         .shift = params.shift,
         .sigmas = params.sigmasSlice(),
         .seed = params.seed,
@@ -588,10 +616,11 @@ fn handleImageRequest(
                 }
                 try out.append(gpa, '}');
             }
+            const eff_steps: u32 = if (res.steps > 0) res.steps else (params.steps orelse backend.meta.steps.default);
             try out.print(
                 gpa,
-                "],\"width\":{d},\"height\":{d},\"seed\":{d},\"loras\":[",
-                .{ res.width, res.height, res.items[0].seed },
+                "],\"width\":{d},\"height\":{d},\"seed\":{d},\"steps\":{d},\"guidance\":{d:.2},\"loras\":[",
+                .{ res.width, res.height, res.items[0].seed, eff_steps, res.guidance },
             );
             for (applied_loras[0..req_loras.len], 0..) |al, i| {
                 if (i > 0) try out.append(gpa, ',');
@@ -695,6 +724,21 @@ fn parseImageRequest(val: std.json.Value) ParseImageError!ParsedImageRequest {
     if (obj.get("steps")) |stv| {
         if (stv != .integer or stv.integer < 1 or stv.integer > 100) return error.InvalidRequest;
         out.steps = @intCast(stv.integer);
+    }
+    if (obj.get("guidance")) |gv| {
+        const g: f32 = switch (gv) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => return error.InvalidRequest,
+        };
+        if (!std.math.isFinite(g)) return error.InvalidRequest;
+        out.guidance = g;
+    }
+    if (obj.get("negative_prompt")) |npv| {
+        if (npv != .null) {
+            if (npv != .string) return error.InvalidRequest;
+            out.negative_prompt = npv.string;
+        }
     }
     if (obj.get("shift")) |shv| {
         const s: f32 = switch (shv) {

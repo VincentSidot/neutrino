@@ -50,7 +50,7 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      `Qwen-Audio-3.1-Jev-Tiny` (`9.7 ms` warm E2E for semantic EOU, barge-in vs
      backchannel, and FR vocal mood via `POST /v1/audio/decide` and
      `/v1/audio/transcriptions?mood=true`).
-   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`, `#181`, `#182`, `#183`, `#184`, `#185`)**:
+   - **Ephemeral Image Generation & Editing (`--image-dit` / `--image2-dit` / `.image_models`, `#83`, `#111`, `#112`, `#170`, `#171`, `#172`, `#175`, `#176`, `#177`, `#178`, `#179`, `#180`, `#181`, `#182`, `#183`, `#184`, `#185`, `#187`)**:
      `int8_convrot` (`groupsize=256`, `IMMA.16832`) + pure INT8 FlashAttn +
      shared `Qwen3-VL 8B` encoder supporting **Qwen-Image-2.1** (official 8-step
      Turbo & 40-step Base schedules, native 2K sizes up to `2752×1536` /
@@ -93,9 +93,21 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
      re-denoising, cross-model draw lock + `503 gpu_busy retry_after_ms`),
      `GET /v1/images/loras[?model=]` & `/v1/images/loras/<id>/thumbnail` (warm
      `(mtime,size)` metadata cache, sidecar-or-stem `title`, optional
-     `trained_as` training name, full `file` path on disk, & pre-GPU validation
-     error codes), and `GET /v1/capabilities` (`image.step_events`, `previews`,
-     `region_edit`, per-model `sizes` incl. live `max_pixels_now`,
+     `trained_as` training name, full `file` path on disk, optional `suggests`
+     `{steps, guidance, from}` from `metadata`/`note`/`name` without auto-apply,
+     & pre-GPU validation error codes), **two-pass CFG (`guidance` +
+     `negative_prompt`) on Qwen-Image-2.1 Base** (bit-exact at `guidance=1.0`,
+     2-pass `v_uncond + g*(v_cond - v_uncond)` with 2-slot `te_cache` and
+     mid-2nd-pass cancel; RTX 3090 `1935 MHz` `512×512` 8-step `1,884 ms` g=1.0
+     vs `3,005 ms` g=2.5 = `~2.07×` compute/step, `mean_rgb_diff 57.83/255`,
+     4-step+LoRA `2,160 ms`, 40-step Base `5,674 ms`, `0 MiB` VRAM leak),
+     configurable per-model `steps`/`guidance` limits (`.image_models` in ZON +
+     automatic sibling Qwen-Image-2.1 Base registration at `0 MiB` VRAM at rest,
+     explicit HTTP 400 with exact bounds, `dicache`/`taylorseer` auto-disabled
+     below `10` steps or during CFG, `done` & JSON echo actual `steps` &
+     `guidance`), and `GET /v1/capabilities` (`image.step_events`, `previews`,
+     `region_edit`, per-model `steps`/`guidance` limits + two-pass cost note,
+     `acceleration_min_steps`, and `sizes` incl. live `max_pixels_now`,
      `max_pixels_now_edit` & `presets`).
    - **Native Local RAG (`--embed-model` / `--rerank-model` / `--rag-ttl-s`, `src/rag/`, `#145`)**:
      Shared pure-Zig NVPTX `Qwen3-0.6B` `Q8_0` (`IMMA.16832`, **9 kernels, `0`

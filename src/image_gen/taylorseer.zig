@@ -24,6 +24,9 @@ pub const CoordMode = enum {
     sigma,
 };
 
+/// Minimum active step count below which TaylorSeer stays disabled to protect distilled/short schedules (`#187`).
+pub const min_safe_steps: u32 = 10;
+
 /// Opt-in TaylorSeer forecasting configuration (`.disabled` by default -> bit-exact).
 pub const Config = struct {
     /// Enable TaylorSeer step skipping (`false` = 100% exact baseline, 0 allocations).
@@ -68,6 +71,13 @@ pub const Config = struct {
         .damping = 1.0,
         .coord = .step,
     };
+
+    /// Returns `.disabled` when `active_steps < min_safe_steps` so short/distilled schedules
+    /// never skip steps (`#187`).
+    pub fn effectiveForSteps(self: Config, active_steps: u32) Config {
+        if (!self.enabled or active_steps < min_safe_steps) return .disabled;
+        return self;
+    }
 };
 
 /// Reusable host-side TaylorSeer finite-difference state (`0 MiB` GPU VRAM).

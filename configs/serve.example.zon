@@ -81,6 +81,12 @@
     // .image2_vae = "~/models/image/flux2_vae.safetensors",
     // .image2_te = "~/models/image/qwen3_vl_8b_int8.safetensors", // optional: defaults to image_te
     // .image2_tokenizer = "~/models/image/tokenizer", // optional: defaults to image_tokenizer
+    // Optional declarative multi-model list with per-model steps/guidance limits (`#187`):
+    // .image_models = .{
+    //     .{ .id = "qwen-image-2.1-turbo", .dit = "~/models/image/qwen_image_2.1_turbo_int8_convrot.safetensors", .steps = .{ .min = 4, .max = 12, .default = 8 }, .guidance = .{ .min = 1.0, .max = 1.0, .default = 1.0 } },
+    //     .{ .id = "qwen-image-2.1", .dit = "~/models/image/qwen_image_2.1_int8_convrot.safetensors", .steps = .{ .min = 4, .max = 60, .default = 40 }, .guidance = .{ .min = 1.0, .max = 6.0, .default = 1.0 } },
+    //     .{ .id = "ideogram-4.6", .dit = "~/models/image/ideogram_4.6_int8_convrot.safetensors", .vae = "~/models/image/flux2_vae.safetensors", .steps = .{ .min = 6, .max = 24, .default = 12 }, .guidance = .{ .min = 1.0, .max = 1.0, .default = 1.0 } },
+    // },
 
     // --- Native Local RAG (`POST /v1/embeddings`, `POST /v1/rerank`, 0 MiB VRAM at rest, `#145`) ---
     // .embed_model = "~/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/<rev>",

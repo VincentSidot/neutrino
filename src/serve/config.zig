@@ -12,6 +12,7 @@ const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
 const log_mod = @import("log.zig");
 const config_io = @import("config_io.zig");
+const image_config = @import("image_config.zig");
 const sampling_presets = @import("sampling_presets.zig");
 
 const log = std.log.scoped(.serve);
@@ -106,6 +107,8 @@ pub const FileConfig = struct {
     image2_vae: ?[]const u8 = null,
     image2_te: ?[]const u8 = null,
     image2_tokenizer: ?[]const u8 = null,
+    // Optional declarative list of image models with per-model steps/guidance limits (`#187`)
+    image_models: ?[]const image_config.ImageModelEntry = null,
 
     // Local RAG & CPU Guard (`#145`, `#142`)
     embed_model: ?[]const u8 = null,
@@ -184,6 +187,7 @@ pub const ServeConfig = struct {
     image2_vae: ?[]const u8 = null,
     image2_te: ?[]const u8 = null,
     image2_tokenizer: ?[]const u8 = null,
+    image_models: []const image_config.ImageModelEntry = &.{},
 
     // Local RAG & CPU Guard (`#145`, `#142`)
     embed_model: ?[]const u8 = null,
@@ -379,6 +383,7 @@ pub fn applyFileConfig(
     if (file_cfg.image2_vae) |v| cfg.image2_vae = try expandTilde(arena, v, home_dir);
     if (file_cfg.image2_te) |v| cfg.image2_te = try expandTilde(arena, v, home_dir);
     if (file_cfg.image2_tokenizer) |v| cfg.image2_tokenizer = try expandTilde(arena, v, home_dir);
+    if (file_cfg.image_models) |entries| cfg.image_models = try image_config.expandEntries(arena, entries, home_dir);
     if (file_cfg.embed_model) |v| cfg.embed_model = try expandTilde(arena, v, home_dir);
     if (file_cfg.rerank_model) |v| cfg.rerank_model = try expandTilde(arena, v, home_dir);
     if (file_cfg.rag_ttl_s) |v| cfg.rag_ttl_s = v;
@@ -798,7 +803,7 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
             return failValidation(log_errors, "--jev-model requires a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
         }
         if (cfg.image_dit != null or cfg.image_te != null or cfg.image_vae != null or cfg.image_tokenizer != null or cfg.image_loras_dir != null or
-            cfg.image2_dit != null or cfg.image2_vae != null or cfg.image2_te != null or cfg.image2_tokenizer != null)
+            cfg.image2_dit != null or cfg.image2_vae != null or cfg.image2_te != null or cfg.image2_tokenizer != null or cfg.image_models.len > 0)
         {
             return failValidation(log_errors, "--image-* / --image2-* require a multi-client build (-Dmax-slots > 1)", .{}, error.InvalidConfig);
         }
@@ -834,18 +839,24 @@ pub fn validate(cfg: *const ServeConfig, caps: BuildCapabilities, log_errors: bo
         return failValidation(log_errors, "--tts-mimi / --tts-voices-dir require --tts-dir", .{}, error.InvalidConfig);
     }
 
-    // ImageGen bundle completeness (all 4 or none).
-    const img_count: u8 = @as(u8, @intFromBool(cfg.image_dit != null)) +
-        @as(u8, @intFromBool(cfg.image_te != null)) +
-        @as(u8, @intFromBool(cfg.image_vae != null)) +
-        @as(u8, @intFromBool(cfg.image_tokenizer != null));
-    if (img_count > 0 and img_count < 4) {
-        return failValidation(
-            log_errors,
-            "ephemeral image_gen requires all four of --image-dit, --image-te, --image-vae, and --image-tokenizer",
-            .{},
-            error.InvalidConfig,
-        );
+    // ImageGen bundle completeness (all 4 or none, unless `.image_models` supplies explicit models).
+    if (cfg.image_models.len > 0) {
+        image_config.validateEntries(cfg.image_models, cfg.image_te, cfg.image_vae, cfg.image_tokenizer) catch {
+            return failValidation(log_errors, "invalid image_models entry (need dit/te/vae/tokenizer and valid steps/guidance bounds)", .{}, error.InvalidConfig);
+        };
+    } else {
+        const img_count: u8 = @as(u8, @intFromBool(cfg.image_dit != null)) +
+            @as(u8, @intFromBool(cfg.image_te != null)) +
+            @as(u8, @intFromBool(cfg.image_vae != null)) +
+            @as(u8, @intFromBool(cfg.image_tokenizer != null));
+        if (img_count > 0 and img_count < 4) {
+            return failValidation(
+                log_errors,
+                "ephemeral image_gen requires all four of --image-dit, --image-te, --image-vae, and --image-tokenizer",
+                .{},
+                error.InvalidConfig,
+            );
+        }
     }
 
     // Secondary ImageGen pipeline (`#111`): requires --image2-dit + --image2-vae and either

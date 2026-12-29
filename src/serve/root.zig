@@ -3,6 +3,8 @@
 
 /// Shared ZON/JSON config file I/O, tilde expansion, and validation (`#165`).
 pub const config_io = @import("config_io.zig");
+/// Declarative per-model image configuration (paths, steps/guidance limits, Base discovery, `#187`).
+pub const image_config = @import("image_config.zig");
 /// Configuration loader (`--config <path>` ZON/JSON + CLI overrides, `#81`).
 pub const config = @import("config.zig");
 /// Split daemon + per-model `models.d/*.zon` configuration loader (`#147`).
@@ -104,6 +106,7 @@ pub const http = @import("http.zig");
 
 test {
     _ = config_io;
+    _ = image_config;
     _ = config;
     _ = daemon_config;
     _ = model_manager;

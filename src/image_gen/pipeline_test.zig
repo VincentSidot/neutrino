@@ -3,6 +3,11 @@
 const std = @import("std");
 const tokenizer = @import("tokenizer");
 const pipeline = @import("pipeline.zig");
+const dit_mod = @import("qwen_image21.zig");
+const schedule_mod = @import("schedule.zig");
+const dicache = @import("dicache.zig");
+const taylorseer = @import("taylorseer.zig");
+const helpers = @import("pipeline_helpers.zig");
 const te_mod = @import("qwen3vl.zig");
 
 const Allocator = std.mem.Allocator;
@@ -122,13 +127,14 @@ test "tokenizeQwenImage21Prompt supports inline, repeated, out-of-order, and pre
     try std.testing.expectEqual(@as(u32, 6 + 8 + 16), part.image_slots[0]);
 }
 
-test "PromptCondCache hit, miss, replacement, and size cap" {
+test "PromptCondCache 2-slot LRU hit, miss, eviction, and size cap (#187)" {
     const gpa = std.testing.allocator;
     var cache: pipeline.PromptCondCache = .{};
     defer cache.deinit(gpa);
 
     const k1 = [_]u32{ 10, 20, 30 };
     const k2 = [_]u32{ 10, 20, 31 };
+    const k3 = [_]u32{ 10, 20, 32 };
     try std.testing.expect(cache.lookup(&k1) == null);
 
     const h1 = try gpa.alloc(f32, 6);
@@ -141,17 +147,77 @@ test "PromptCondCache hit, miss, replacement, and size cap" {
     try std.testing.expectEqual(@as(f32, 6.0), hit1.hidden[5]);
     try std.testing.expect(cache.lookup(&k2) == null);
 
+    // Second slot holds negative_prompt alongside positive prompt without evicting k1.
     const h2 = try gpa.alloc(f32, 4);
     @memcpy(h2, &[_]f32{ 9, 8, 7, 6 });
     try std.testing.expect(try cache.storeOwned(gpa, &k2, h2, 2, 2));
-    try std.testing.expect(cache.lookup(&k1) == null);
+    try std.testing.expect(cache.lookup(&k1) != null);
     const hit2 = cache.lookup(&k2) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 9.0), hit2.hidden[0]);
 
+    // Touch k1 so k2 becomes LRU; inserting k3 evicts k2 and keeps k1 + k3.
+    try std.testing.expect(cache.lookupTouch(&k1) != null);
+    const h3 = try gpa.alloc(f32, 2);
+    @memcpy(h3, &[_]f32{ 4, 5 });
+    try std.testing.expect(try cache.storeOwned(gpa, &k3, h3, 1, 2));
+    try std.testing.expect(cache.lookup(&k1) != null);
+    try std.testing.expect(cache.lookup(&k2) == null);
+    try std.testing.expect(cache.lookup(&k3) != null);
+
     const big = try gpa.alloc(f32, pipeline.PromptCondCache.max_cached_bytes / @sizeOf(f32) + 1);
     defer gpa.free(big);
-    try std.testing.expect(!try cache.storeOwned(gpa, &k1, big, 1024, 4096));
-    try std.testing.expect(cache.lookup(&k2) != null);
+    try std.testing.expect(!try cache.storeOwned(gpa, &k2, big, 1024, 4096));
+    try std.testing.expect(cache.lookup(&k3) != null);
+}
+
+test "FlowMatch sigma schedule, denoise truncation, CFG blend, and short-step cache guard (#112, #187)" {
+    const gpa = std.testing.allocator;
+    const sigmas = try dit_mod.computeFlowMatchSigmas(gpa, 6, 0.69);
+    defer gpa.free(sigmas);
+    try std.testing.expectEqual(@as(usize, 7), sigmas.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sigmas[0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), sigmas[6]);
+    for (0..6) |i| try std.testing.expect(sigmas[i] > sigmas[i + 1]);
+
+    const s_half = dit_mod.truncateSigmasForDenoise(sigmas, 0.5);
+    try std.testing.expectEqual(@as(usize, 4), s_half.len);
+    try std.testing.expectApproxEqAbs(sigmas[3], s_half[0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), s_half[3]);
+
+    const noise = [_]f32{ 2.0, -4.0, 0.5, 1.0 };
+    const z_base = [_]f32{ 10.0, 6.0, -3.5, 0.0 };
+    var blended: [4]f32 = undefined;
+    dit_mod.blendFlowMatchLatent(&blended, &noise, &z_base, 0.35);
+    for (0..4) |i| {
+        try std.testing.expectApproxEqAbs(0.35 * noise[i] + 0.65 * z_base[i], blended[i], 1e-6);
+    }
+
+    // CFG velocity mix: v = v_u + g * (v_c - v_u)
+    var vc = [_]f32{ 3.0, -1.0, 2.0, 0.5 };
+    const vu = [_]f32{ 1.0, 1.0, 2.0, -0.5 };
+    helpers.combineCfgVelocityInPlace(&vc, &vu, 2.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), vc[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -4.0), vc[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), vc[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), vc[3], 1e-6);
+
+    // Short-step cache guard (#187): disabled below min_safe_steps (10), enabled at >= 10.
+    try std.testing.expect(!dicache.Config.balanced.effectiveForSteps(4).enabled);
+    try std.testing.expect(!dicache.Config.fast.effectiveForSteps(8).enabled);
+    try std.testing.expect(dicache.Config.balanced.effectiveForSteps(10).enabled);
+    try std.testing.expect(!taylorseer.Config.balanced.effectiveForSteps(4).enabled);
+    try std.testing.expect(!taylorseer.Config.fast.effectiveForSteps(8).enabled);
+    try std.testing.expect(taylorseer.Config.balanced.effectiveForSteps(12).enabled);
+
+    // Default model limits sanity checks (#187).
+    try std.testing.expect(schedule_mod.qwen21_turbo_steps_limits.isValid());
+    try std.testing.expect(schedule_mod.qwen21_turbo_guidance_limits.isValid());
+    try std.testing.expect(!schedule_mod.qwen21_turbo_guidance_limits.supportsTwoPass());
+    try std.testing.expect(schedule_mod.qwen21_base_steps_limits.isValid());
+    try std.testing.expect(schedule_mod.qwen21_base_guidance_limits.isValid());
+    try std.testing.expect(schedule_mod.qwen21_base_guidance_limits.supportsTwoPass());
+    try std.testing.expect(schedule_mod.ideogram46_steps_limits.isValid());
+    try std.testing.expect(!schedule_mod.ideogram46_guidance_limits.supportsTwoPass());
 }
 
 fn mockGenerateSingle(_: *anyopaque, gpa: Allocator, _: std.Io, req: pipeline.GenerateRequest) pipeline.Error!pipeline.GenerateResult {

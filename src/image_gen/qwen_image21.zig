@@ -87,6 +87,14 @@ pub const SampleConfig = struct {
     schedule_mode: schedule_mod.Qwen21ScheduleMode = .legacy_shift,
     /// Optional explicit custom sigma list (`2..100` strictly decreasing values <= 1.0, `#177`).
     custom_sigmas: ?[]const f32 = null,
+    /// Optional unconditional text conditioning (`[uncond_n_txt, 4096]`) for two-pass CFG when `guidance_scale > 1.0` (`#187`).
+    uncond_context: ?[]const f32 = null,
+    /// Token count for `uncond_context` (`#187`).
+    uncond_n_txt: u32 = 0,
+    /// Reference-image splice slots for `uncond_context` (`#187`).
+    uncond_image_slots: []const u32 = &.{},
+    /// Optional out-param receiving the actual number of Euler steps executed (`#187`).
+    out_active_steps: ?*u32 = null,
 };
 
 const BlockOffsets = struct {
@@ -411,23 +419,35 @@ pub const QwenImage21Dit = struct {
                 if (z_base.len != n_lat) return error.InvalidDitShape;
             }
             if (context.len != @as(usize, n_txt) * inner_dim) return error.InvalidDitShape;
+            const use_cfg = cfg.guidance_scale > 1.0 and cfg.uncond_context != null;
+            if (use_cfg) {
+                if (cfg.uncond_context.?.len != @as(usize, cfg.uncond_n_txt) * inner_dim) return error.InvalidDitShape;
+            }
 
             var plan = try buildSequencePlan(gpa, h_lat, w_lat, n_txt, ref_latents, image_slots);
             defer plan.deinit(gpa);
+            var uncond_plan_opt: ?SequencePlan = if (use_cfg)
+                try buildSequencePlan(gpa, h_lat, w_lat, cfg.uncond_n_txt, ref_latents, cfg.uncond_image_slots)
+            else
+                null;
+            defer if (uncond_plan_opt) |*up| up.deinit(gpa);
 
-            const use_cache = cfg.use_prefix_cache and plan.prefix_len > 0;
-            const n_scratch = if (use_cache) @max(plan.prefix_len, plan.img_len) else plan.total_len;
+            const use_cache = !use_cfg and cfg.use_prefix_cache and plan.prefix_len > 0;
+            const max_total_len = if (uncond_plan_opt) |up| @max(plan.total_len, up.total_len) else plan.total_len;
+            const n_scratch = if (use_cache) @max(plan.prefix_len, plan.img_len) else max_total_len;
 
             var scratch = try WorkScratch.alloc(
                 self.dit.vram_ceiling_bytes,
                 n_scratch,
-                plan.total_len,
+                max_total_len,
                 if (use_cache) plan.prefix_len else 0,
                 self.maxLoraRankPad(),
             );
             defer scratch.deinit();
 
-            try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
+            if (!use_cfg) {
+                try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
+            }
 
             // Pre-compute prefix KV cache ONCE across all 32 blocks (t = 0 modulation) for all seeds.
             if (use_cache) {
@@ -463,6 +483,7 @@ pub const QwenImage21Dit = struct {
             else
                 full_sigmas;
             const active_steps: u32 = @intCast(sigmas.len - 1);
+            if (cfg.out_active_steps) |out_s| out_s.* = active_steps;
 
             const results = try gpa.alloc([]f32, init_noises.len);
             var completed: usize = 0;
@@ -471,9 +492,9 @@ pub const QwenImage21Dit = struct {
                 gpa.free(results);
             }
 
-            // Disable TaylorSeer/DiCache on region-limited edits so every step sees exact boundary context (#172).
-            const eff_dicache = if (cfg.region != null) dicache.Config.disabled else cfg.dicache;
-            const ts_cfg = if (eff_dicache.enabled or cfg.region != null) taylorseer.Config.disabled else cfg.taylorseer;
+            // Disable TaylorSeer/DiCache on region-limited edits (#172), short schedules (<10 steps, #187), and 2-pass CFG (#187).
+            const eff_dicache = if (cfg.region != null or use_cfg) dicache.Config.disabled else cfg.dicache.effectiveForSteps(active_steps);
+            const ts_cfg = if (eff_dicache.enabled or cfg.region != null or use_cfg) taylorseer.Config.disabled else cfg.taylorseer.effectiveForSteps(active_steps);
             const v_forecast: []f32 = if ((ts_cfg.enabled and ts_cfg.stride > 1) or eff_dicache.enabled)
                 try gpa.alloc(f32, n_lat)
             else
@@ -524,9 +545,11 @@ pub const QwenImage21Dit = struct {
                             if (skipped_deep) break :blk null;
                             break :blk try self.finishHead(gpa, &scratch, scratch.x_dev, img_len, stream);
                         } else blk: {
+                            if (use_cfg) try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(plan.rope_cs));
                             try self.assembleTokens(&scratch, x, h_lat, w_lat, context, n_txt, ref_latents, image_slots, plan.ref_order, false, stream);
                             const target_x = scratch.x_dev + @as(u64, plan.prefix_len) * inner_dim * @sizeOf(f32);
                             for (0..num_layers) |li| {
+                                if (use_cfg) try events.checkCancel(cfg.cancel_flag);
                                 try self.runBlockUncached(&scratch, li, plan.prefix_len, plan.total_len, plan.segments, stream);
                                 if (dc.isActive() and li == probe_idx and (dc.shouldRunProbeOnly(step_u32, active_steps) or step_u32 + 1 < active_steps)) {
                                     const n_probe = try dicache.copyProbeSketchFromDevice(target_x, img_len, inner_dim, dc.probeBuffer(), stream);
@@ -537,7 +560,24 @@ pub const QwenImage21Dit = struct {
                                 }
                             }
                             if (skipped_deep) break :blk null;
-                            break :blk try self.finishHead(gpa, &scratch, target_x, img_len, stream);
+                            const v_cond = try self.finishHead(gpa, &scratch, target_x, img_len, stream);
+                            if (!use_cfg) break :blk v_cond;
+                            errdefer gpa.free(v_cond);
+                            // Second pass (unconditional / negative_prompt) with cooperative cancel checks (#187).
+                            try events.checkCancel(cfg.cancel_flag);
+                            const uplan = uncond_plan_opt.?;
+                            try cuda.memory.copyHtoD(scratch.rope_cs, std.mem.sliceAsBytes(uplan.rope_cs));
+                            try self.assembleTokens(&scratch, x, h_lat, w_lat, cfg.uncond_context.?, cfg.uncond_n_txt, ref_latents, cfg.uncond_image_slots, uplan.ref_order, false, stream);
+                            const utarget_x = scratch.x_dev + @as(u64, uplan.prefix_len) * inner_dim * @sizeOf(f32);
+                            for (0..num_layers) |li| {
+                                try events.checkCancel(cfg.cancel_flag);
+                                try self.runBlockUncached(&scratch, li, uplan.prefix_len, uplan.total_len, uplan.segments, stream);
+                            }
+                            try events.checkCancel(cfg.cancel_flag);
+                            const v_uncond = try self.finishHead(gpa, &scratch, utarget_x, img_len, stream);
+                            defer gpa.free(v_uncond);
+                            for (v_cond, v_uncond) |*vc, vu| vc.* = vu + cfg.guidance_scale * (vc.* - vu);
+                            break :blk v_cond;
                         };
 
                         if (v_pred_opt) |v_pred| {
@@ -1419,73 +1459,4 @@ fn buildWeightLayout(gpa: Allocator, sf: *const SafetensorsFile) Error!WeightLay
         .total_bytes = b.cur,
         .ops = try b.toOwnedSlice(),
     };
-}
-
-test "FlowMatch sigma schedule endpoints and monotonicity" {
-    const gpa = std.testing.allocator;
-    const sigmas = try computeFlowMatchSigmas(gpa, 6, 0.69);
-    defer gpa.free(sigmas);
-    try std.testing.expectEqual(@as(usize, 7), sigmas.len);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sigmas[0], 1e-6);
-    try std.testing.expectEqual(@as(f32, 0.0), sigmas[6]);
-    for (0..6) |i| try std.testing.expect(sigmas[i] > sigmas[i + 1]);
-}
-
-test "truncateSigmasForDenoise and blendFlowMatchLatent (#112)" {
-    const gpa = std.testing.allocator;
-    const full = try computeFlowMatchSigmas(gpa, 6, 0.69);
-    defer gpa.free(full);
-
-    // denoise = 1.0 -> exact full schedule
-    const s_full = truncateSigmasForDenoise(full, 1.0);
-    try std.testing.expectEqual(full.len, s_full.len);
-    try std.testing.expectApproxEqAbs(full[0], s_full[0], 1e-6);
-
-    // denoise = 0.5 -> 3 remaining steps (len = 4), starting at full[3] and ending at 0.0
-    const s_half = truncateSigmasForDenoise(full, 0.5);
-    try std.testing.expectEqual(@as(usize, 4), s_half.len);
-    try std.testing.expectApproxEqAbs(full[3], s_half[0], 1e-6);
-    try std.testing.expectEqual(@as(f32, 0.0), s_half[3]);
-
-    // denoise = 0.05 -> at least 1 step (len = 2), starting at full[5] and ending at 0.0
-    const s_min = truncateSigmasForDenoise(full, 0.05);
-    try std.testing.expectEqual(@as(usize, 2), s_min.len);
-    try std.testing.expectApproxEqAbs(full[5], s_min[0], 1e-6);
-    try std.testing.expectEqual(@as(f32, 0.0), s_min[1]);
-
-    // Flow-matching linear blend: x_t = sigma * noise + (1 - sigma) * z_base
-    const noise = [_]f32{ 2.0, -4.0, 0.5, 1.0 };
-    const z_base = [_]f32{ 10.0, 6.0, -3.5, 0.0 };
-    var blended: [4]f32 = undefined;
-    const sigma_start: f32 = 0.35;
-    blendFlowMatchLatent(&blended, &noise, &z_base, sigma_start);
-    for (0..4) |i| {
-        const expected = sigma_start * noise[i] + (1.0 - sigma_start) * z_base[i];
-        try std.testing.expectApproxEqAbs(expected, blended[i], 1e-6);
-    }
-}
-
-test "buildSequencePlan sorts out-of-order inline image_slots cleanly" {
-    const gpa = std.testing.allocator;
-    const ref0: RefLatent = .{ .data = &.{}, .h_lat = 2, .w_lat = 3 }; // 6 tokens
-    const ref1: RefLatent = .{ .data = &.{}, .h_lat = 4, .w_lat = 2 }; // 8 tokens
-    const refs = [_]RefLatent{ ref0, ref1 };
-
-    // `<image2>` appears at token 3, `<image1>` appears at token 7 (out-of-order!).
-    const slots = [_]u32{ 7, 3 };
-    var plan = try buildSequencePlan(gpa, 4, 4, 10, &refs, &slots);
-    defer plan.deinit(gpa);
-
-    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, plan.ref_order);
-    try std.testing.expectEqual(@as(u32, 10 + 6 + 8), plan.prefix_len);
-    try std.testing.expectEqual(@as(u32, 16), plan.img_len);
-    try std.testing.expectEqual(@as(u32, 10 + 6 + 8 + 16), plan.total_len);
-    // Segments: txt[0..3], ref1[3..11], txt[11..15], ref0[15..21], txt[21..24], tgt[24..40]
-    try std.testing.expectEqual(@as(usize, 6), plan.segments.len);
-    try std.testing.expectEqual(Segment{ .start = 0, .end = 3, .is_causal = true }, plan.segments[0]);
-    try std.testing.expectEqual(Segment{ .start = 3, .end = 11, .is_causal = false }, plan.segments[1]);
-    try std.testing.expectEqual(Segment{ .start = 11, .end = 15, .is_causal = true }, plan.segments[2]);
-    try std.testing.expectEqual(Segment{ .start = 15, .end = 21, .is_causal = false }, plan.segments[3]);
-    try std.testing.expectEqual(Segment{ .start = 21, .end = 24, .is_causal = true }, plan.segments[4]);
-    try std.testing.expectEqual(Segment{ .start = 24, .end = 40, .is_causal = false }, plan.segments[5]);
 }

@@ -285,11 +285,13 @@ pub fn runStreamingRequestWithSse(
     }
 
     const total_ms = res.te_ms + res.dit_ms + res.vae_ms;
+    const eff_steps: u32 = if (res.steps > 0) res.steps else (req.steps orelse backend.meta.steps.default);
+    const eff_guidance: f32 = res.guidance;
     obs.scratch.clearRetainingCapacity();
     try obs.scratch.print(
         gpa,
-        "data: {{\"type\":\"done\",\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}},\"loras\":[",
-        .{ res.te_ms, res.dit_ms, res.vae_ms, total_ms },
+        "data: {{\"type\":\"done\",\"steps\":{d},\"guidance\":{d:.2},\"timings\":{{\"te_ms\":{d:.1},\"dit_ms\":{d:.1},\"vae_ms\":{d:.1},\"total_ms\":{d:.1}}},\"loras\":[",
+        .{ eff_steps, eff_guidance, res.te_ms, res.dit_ms, res.vae_ms, total_ms },
     );
     for (applied_loras, 0..) |al, i| {
         if (i > 0) try obs.scratch.append(gpa, ',');
@@ -491,7 +493,10 @@ test "image_sse framing preserves exact event order (stage -> step -> image -> d
     const p_dec = std.mem.find(u8, out, "\"type\":\"stage\",\"stage\":\"decode\"").?;
     const p_img0 = std.mem.find(u8, out, "\"type\":\"image\",\"image\":0,\"seed\":42").?;
     const p_img1 = std.mem.find(u8, out, "\"type\":\"image\",\"image\":1,\"seed\":43").?;
-    const p_done = std.mem.find(u8, out, "\"type\":\"done\",\"timings\":").?;
+    const p_done = std.mem.find(u8, out, "\"type\":\"done\",").?;
+    try std.testing.expect(std.mem.find(u8, out[p_done..], "\"steps\":") != null);
+    try std.testing.expect(std.mem.find(u8, out[p_done..], "\"guidance\":") != null);
+    try std.testing.expect(std.mem.find(u8, out[p_done..], "\"timings\":") != null);
 
     try std.testing.expect(p_wait < p_enc and p_enc < p_den and p_den < p_s1 and p_s1 < p_s2 and p_s2 < p_dec and p_dec < p_img0 and p_img0 < p_img1 and p_img1 < p_done);
     try std.testing.expect(p_cached > p_s1);

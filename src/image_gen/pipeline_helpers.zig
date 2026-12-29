@@ -40,6 +40,70 @@ pub const CropPreviewObserver = struct {
         const self: *CropPreviewObserver = @ptrCast(@alignCast(raw));
         self.inner.emitImage(ev);
     }
+
+    /// Initializes `wrap` when a cropped region preview overlay is active and returns the effective observer.
+    pub fn wrapOptional(
+        wrap: *CropPreviewObserver,
+        inner: ?events.StepObserver,
+        crop_plan: region_mod.CropPlan,
+        width: u32,
+        height: u32,
+        region_thumb_rgb: ?[]const u8,
+    ) ?events.StepObserver {
+        if (!crop_plan.cropped or inner == null or region_thumb_rgb == null) return inner;
+        wrap.* = .{
+            .inner = inner.?,
+            .overlay = .{
+                .full_w = width,
+                .full_h = height,
+                .crop_x0 = crop_plan.crop.x0,
+                .crop_y0 = crop_plan.crop.y0,
+                .reg_x0 = crop_plan.full_pb.x0,
+                .reg_y0 = crop_plan.full_pb.y0,
+                .reg_x1 = crop_plan.full_pb.x1,
+                .reg_y1 = crop_plan.full_pb.y1,
+                .src_thumb_rgb = region_thumb_rgb.?,
+            },
+        };
+        return wrap.asStepObserver();
+    }
+};
+
+/// Owns a batch of deterministic Gaussian latent noise tensors (`1..8` seeds) plus const views.
+pub const NoiseBatch = struct {
+    owned: [][]f32,
+    views: [8][]const f32,
+
+    /// Allocates and fills `seeds.len` latent noise buffers of length `n_lat`.
+    pub fn init(gpa: Allocator, seeds: []const u64, n_lat: usize) Allocator.Error!NoiseBatch {
+        const owned = try gpa.alloc([]f32, seeds.len);
+        var done: usize = 0;
+        errdefer {
+            for (owned[0..done]) |n| gpa.free(n);
+            gpa.free(owned);
+        }
+        var views: [8][]const f32 = undefined;
+        for (seeds, 0..) |s, k| {
+            const buf = try gpa.alloc(f32, n_lat);
+            fillGaussian(buf, s);
+            owned[k] = buf;
+            views[k] = buf;
+            done = k + 1;
+        }
+        return .{ .owned = owned, .views = views };
+    }
+
+    /// Returns the active slice of read-only noise views.
+    pub fn slice(self: *const NoiseBatch) []const []const f32 {
+        return self.views[0..self.owned.len];
+    }
+
+    /// Releases all owned noise buffers.
+    pub fn deinit(self: *NoiseBatch, gpa: Allocator) void {
+        for (self.owned) |n| gpa.free(n);
+        gpa.free(self.owned);
+        self.* = undefined;
+    }
 };
 
 /// Shared per-image VAE decode callback encoding each decoded image (and optional cropped/full region
@@ -232,37 +296,66 @@ const vae_mod = @import("vae.zig");
 const system_prefix = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n";
 const assistant_suffix = "<|im_end|>\n<|im_start|>assistant\n";
 
-/// Host-RAM single-entry prompt conditioning cache (`<= 16 MiB`, `#86`).
+/// Host-RAM 2-slot LRU prompt conditioning cache (`<= 32 MiB`, `#86`, `#187`).
+/// Holding 2 slots keeps both the active positive prompt and the CFG negative prompt
+/// (typically `""`) warm in host RAM with `0 MiB` VRAM.
 pub const PromptCondCache = struct {
-    /// Hard host-RAM cap (`16 MiB`, covers both Qwen-Image-2.1 and 13-tap Ideogram 4.6 prompts).
+    /// Hard host-RAM cap per entry (`16 MiB`, covers both Qwen-Image-2.1 and 13-tap Ideogram 4.6 prompts).
     pub const max_cached_bytes: usize = 16 * 1024 * 1024;
 
-    /// Borrowed view returned on cache hit (valid until the next `storeOwned`/`deinit`).
+    /// Borrowed view returned on cache hit (valid until that slot is evicted or `deinit`).
     pub const Hit = struct {
         hidden: []const f32,
         n_tokens: u32,
         dim: u32,
     };
 
-    hash: u64 = 0,
-    tokens: []u32 = &.{},
-    hidden: []f32 = &.{},
-    n_tokens: u32 = 0,
-    dim: u32 = 0,
+    const Slot = struct {
+        hash: u64 = 0,
+        tokens: []u32 = &.{},
+        hidden: []f32 = &.{},
+        n_tokens: u32 = 0,
+        dim: u32 = 0,
 
-    /// Free owned token key and cached conditioning tensor.
+        fn deinit(self: *Slot, gpa: Allocator) void {
+            if (self.tokens.len > 0) gpa.free(self.tokens);
+            if (self.hidden.len > 0) gpa.free(self.hidden);
+            self.* = .{};
+        }
+    };
+
+    slots: [2]Slot = .{ .{}, .{} },
+    mru: u1 = 0,
+
+    /// Free owned token keys and cached conditioning tensors.
     pub fn deinit(self: *PromptCondCache, gpa: Allocator) void {
-        if (self.tokens.len > 0) gpa.free(self.tokens);
-        if (self.hidden.len > 0) gpa.free(self.hidden);
+        for (&self.slots) |*s| s.deinit(gpa);
         self.* = .{};
     }
 
-    /// Look up cached conditioning by exact token-ID match.
+    /// Look up cached conditioning by exact token-ID match (const-safe).
     pub fn lookup(self: *const PromptCondCache, ids: []const u32) ?Hit {
-        if (ids.len == 0 or self.tokens.len != ids.len or self.hidden.len == 0) return null;
-        if (self.hash != hashIds(ids)) return null;
-        if (!std.mem.eql(u32, self.tokens, ids)) return null;
-        return .{ .hidden = self.hidden, .n_tokens = self.n_tokens, .dim = self.dim };
+        if (ids.len == 0) return null;
+        const h = hashIds(ids);
+        for (&self.slots) |*s| {
+            if (s.tokens.len == ids.len and s.hidden.len > 0 and s.hash == h and std.mem.eql(u32, s.tokens, ids)) {
+                return .{ .hidden = s.hidden, .n_tokens = s.n_tokens, .dim = s.dim };
+            }
+        }
+        return null;
+    }
+
+    /// Look up cached conditioning and mark the hit slot as MRU (`#187`).
+    pub fn lookupTouch(self: *PromptCondCache, ids: []const u32) ?Hit {
+        if (ids.len == 0) return null;
+        const h = hashIds(ids);
+        for (&self.slots, 0..) |*s, idx| {
+            if (s.tokens.len == ids.len and s.hidden.len > 0 and s.hash == h and std.mem.eql(u32, s.tokens, ids)) {
+                self.mru = @intCast(idx);
+                return .{ .hidden = s.hidden, .n_tokens = s.n_tokens, .dim = s.dim };
+            }
+        }
+        return null;
     }
 
     /// Take ownership of `hidden` (`gpa`-allocated) if it fits under `max_cached_bytes`.
@@ -276,13 +369,29 @@ pub const PromptCondCache = struct {
     ) error{OutOfMemory}!bool {
         if (ids.len == 0 or hidden.len == 0) return false;
         if (hidden.len * @sizeOf(f32) > max_cached_bytes) return false;
+        const h = hashIds(ids);
+        // Reuse existing matching slot, else empty slot, else LRU slot (`1 - mru`).
+        var target_idx: usize = 1 - @as(usize, self.mru);
+        for (&self.slots, 0..) |*s, idx| {
+            if (s.tokens.len == ids.len and s.hash == h and std.mem.eql(u32, s.tokens, ids)) {
+                target_idx = idx;
+                break;
+            }
+            if (s.hidden.len == 0) {
+                target_idx = idx;
+                break;
+            }
+        }
         const tok_copy = try gpa.dupe(u32, ids);
-        self.deinit(gpa);
-        self.hash = hashIds(ids);
-        self.tokens = tok_copy;
-        self.hidden = hidden;
-        self.n_tokens = n_tokens;
-        self.dim = dim;
+        self.slots[target_idx].deinit(gpa);
+        self.slots[target_idx] = .{
+            .hash = h,
+            .tokens = tok_copy,
+            .hidden = hidden,
+            .n_tokens = n_tokens,
+            .dim = dim,
+        };
+        self.mru = @intCast(target_idx);
         return true;
     }
 
@@ -290,6 +399,26 @@ pub const PromptCondCache = struct {
         return std.hash.Wyhash.hash(0x517cc1b727220a95, std.mem.sliceAsBytes(ids));
     }
 };
+
+/// Returns the active region `CropPlan` (or a full-frame uncropped plan when `region == null`).
+pub fn initCropPlan(region: ?region_mod.Region, width: u32, height: u32) region_mod.CropPlan {
+    if (region) |reg| return region_mod.planRegionCrop(reg, width, height);
+    return .{
+        .cropped = false,
+        .crop = .{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height },
+        .full_pb = .{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height },
+        .local_lbox = .{ .lx0 = 0, .ly0 = 0, .lx1 = width / 16, .ly1 = height / 16 },
+    };
+}
+
+/// Combines conditional and unconditional DiT velocities via standard CFG:
+/// `v_cond[i] = v_uncond[i] + guidance * (v_cond[i] - v_uncond[i])` in place (`#187`).
+pub fn combineCfgVelocityInPlace(v_cond: []f32, v_uncond: []const f32, guidance: f32) void {
+    std.debug.assert(v_cond.len == v_uncond.len);
+    for (v_cond, v_uncond) |*vc, vu| {
+        vc.* = vu + guidance * (vc.* - vu);
+    }
+}
 
 /// Target dimensions and resize flag computed for one reference image.
 pub const RefDims = struct {

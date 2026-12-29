@@ -23,6 +23,65 @@ pub const qwen21_turbo_default_steps: u32 = 8;
 pub const qwen21_base_default_steps: u32 = 40;
 /// Maximum number of custom sigma values accepted in a request `"sigmas"` array (`#177`).
 pub const max_custom_sigmas: usize = 100;
+/// Minimum active denoising step count where step-skipping caches (`dicache`, `taylorseer`) are safe (`#187`).
+pub const acceleration_min_safe_steps: u32 = 10;
+
+/// Inclusive `[min, max]` + default bounds for denoising steps (`#187`).
+pub const StepsLimits = struct {
+    min: u32 = 4,
+    max: u32 = 12,
+    default: u32 = qwen21_turbo_default_steps,
+
+    /// Returns `true` when `1 <= min <= default <= max <= max_custom_sigmas`.
+    pub fn isValid(self: StepsLimits) bool {
+        return self.min >= 1 and self.min <= self.default and self.default <= self.max and self.max <= max_custom_sigmas;
+    }
+
+    /// Returns `true` when `value` lies within `[min, max]`.
+    pub fn contains(self: StepsLimits, value: u32) bool {
+        return value >= self.min and value <= self.max;
+    }
+};
+
+/// Inclusive `[min, max]` + default bounds for classifier-free guidance (`#187`).
+/// Fixed-guidance models set `min == max == 1.0`. Any value above `1.0` triggers a second
+/// unconditional DiT pass per step (~2x time per step).
+pub const GuidanceLimits = struct {
+    min: f32 = 1.0,
+    max: f32 = 1.0,
+    default: f32 = 1.0,
+
+    /// Returns `true` when bounds are finite and `1.0 <= min <= default <= max <= 30.0`.
+    pub fn isValid(self: GuidanceLimits) bool {
+        return std.math.isFinite(self.min) and std.math.isFinite(self.max) and std.math.isFinite(self.default) and
+            self.min >= 1.0 and self.min <= self.default and self.default <= self.max and self.max <= 30.0;
+    }
+
+    /// Returns `true` when `value` is finite and lies within `[min, max]`.
+    pub fn contains(self: GuidanceLimits, value: f32) bool {
+        return std.math.isFinite(value) and value >= self.min and value <= self.max;
+    }
+
+    /// Returns `true` when two-pass CFG (`guidance > 1.0`) is permitted by these bounds.
+    pub fn supportsTwoPass(self: GuidanceLimits) bool {
+        return self.max > 1.0;
+    }
+};
+
+/// Default steps bounds for `Qwen-Image-2.1-Turbo` (distilled 8-step `ManualSigmas`, `#187`).
+pub const qwen21_turbo_steps_limits: StepsLimits = .{ .min = 4, .max = 12, .default = qwen21_turbo_default_steps };
+/// Default guidance bounds for `Qwen-Image-2.1-Turbo` (fixed at `1.0`, `#187`).
+pub const qwen21_turbo_guidance_limits: GuidanceLimits = .{ .min = 1.0, .max = 1.0, .default = 1.0 };
+
+/// Default steps bounds for `Qwen-Image-2.1` Base (native 40 steps, down to 4 for distilled LoRAs, `#187`).
+pub const qwen21_base_steps_limits: StepsLimits = .{ .min = 4, .max = 60, .default = qwen21_base_default_steps };
+/// Default guidance bounds for `Qwen-Image-2.1` Base (native CFG `1.0`, up to `6.0` for negative prompts/LoRAs, `#187`).
+pub const qwen21_base_guidance_limits: GuidanceLimits = .{ .min = 1.0, .max = 6.0, .default = 1.0 };
+
+/// Default steps bounds for `Ideogram 4.6` (`Ideogram4Scheduler` tuned for 12 steps, `#187`).
+pub const ideogram46_steps_limits: StepsLimits = .{ .min = 6, .max = 24, .default = 12 };
+/// Default guidance bounds for `Ideogram 4.6` (fixed at `1.0`, no CFG pass, `#187`).
+pub const ideogram46_guidance_limits: GuidanceLimits = .{ .min = 1.0, .max = 1.0, .default = 1.0 };
 
 /// Schedule selection mode for `QwenImage21Dit` (`#177`).
 pub const Qwen21ScheduleMode = enum {

@@ -1086,3 +1086,188 @@ test "#182 cropped 4MP region edit A/B + #183 multi-LoRA grow_hold stability" {
     try testing.expect(lora_est.weight_bytes > 50 * 1024 * 1024);
     try testing.expect(vram_end - vram_base < 256.0);
 }
+
+test "Ticket #187: Qwen-Image-2.1 Base CFG (guidance 1 bit-exact, 2-pass timing, 4/8/40 steps, LoRA, cancel mid-2nd-pass)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const base_dit_path = "/home/vsidot/probe/ComfyUI/models/diffusion_models/qwen_image_2.1_int8_convrot.safetensors";
+    const tok_dir = "/home/vsidot/probe/ComfyUI/comfy/text_encoders/qwen25_tokenizer";
+    const lora_4step = "/home/vsidot/probe/ComfyUI/models/loras/qwen21/Qwen-Image-2.1-viggle-turbo-4step-lora-r64.safetensors";
+
+    try cuda.init();
+    const dev = try cuda.Device.get(0);
+    const ctx = try cuda.Context.create(dev, .{});
+    defer ctx.destroy() catch |err| std.debug.print("ctx.destroy failed: {t}\n", .{err});
+
+    const vram_base = try usedVramMiB();
+
+    // 0. Turbo pipeline refuses guidance > 1.0 cleanly.
+    {
+        var turbo = try image_gen.AutoPipeline.open(gpa, io, kernel_image, .{
+            .dit_path = dit_path,
+            .te_path = te_path,
+            .vae_path = vae_path,
+            .tokenizer_dir = tok_dir,
+        });
+        defer turbo.deinit(gpa);
+        try testing.expectEqualStrings("qwen-image-2.1-turbo", turbo.backend().model_name);
+        try testing.expectError(error.InvalidGuidance, turbo.backend().generate(gpa, io, .{
+            .prompt = "a red apple on a wooden desk",
+            .width = 512,
+            .height = 512,
+            .steps = 8,
+            .guidance = 2.5,
+        }));
+    }
+
+    // Open Qwen-Image-2.1 Base (`0 MiB` VRAM at rest, auto-named `"qwen-image-2.1"`).
+    var base = try image_gen.AutoPipeline.open(gpa, io, kernel_image, .{
+        .dit_path = base_dit_path,
+        .te_path = te_path,
+        .vae_path = vae_path,
+        .tokenizer_dir = tok_dir,
+    });
+    defer base.deinit(gpa);
+    const b = base.backend();
+    try testing.expectEqualStrings("qwen-image-2.1", b.model_name);
+    try testing.expectEqual(@as(u32, 40), b.meta.steps.default);
+    try testing.expect(b.meta.guidance.supportsTwoPass());
+
+    // 1. guidance=1.0 vs default (null -> 1.0): bit-exact at 256x256 (s_kv <= 256 -> k_splits == 1, no atomicAdd race)!
+    var r_def_256 = try b.generate(gpa, io, .{
+        .prompt = "a ceramic coffee mug on a sunny oak table",
+        .width = 256,
+        .height = 256,
+        .steps = 4,
+        .seed = 18700,
+    });
+    defer r_def_256.deinit(gpa);
+    var r_g1_256 = try b.generate(gpa, io, .{
+        .prompt = "a ceramic coffee mug on a sunny oak table",
+        .width = 256,
+        .height = 256,
+        .steps = 4,
+        .guidance = 1.0,
+        .seed = 18700,
+    });
+    defer r_g1_256.deinit(gpa);
+    try testing.expectEqual(@as(u32, 4), r_def_256.steps);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), r_def_256.guidance, 1e-6);
+    try testing.expectEqualSlices(u8, r_def_256.png_bytes, r_g1_256.png_bytes);
+
+    // 2. guidance=1.0 vs guidance=2.5 (two passes per step) at 512x512 (8 steps) with negative_prompt:
+    var r_g1 = try b.generate(gpa, io, .{
+        .prompt = "a ceramic coffee mug on a sunny oak table, studio photo",
+        .width = 512,
+        .height = 512,
+        .steps = 8,
+        .guidance = 1.0,
+        .seed = 18701,
+    });
+    defer r_g1.deinit(gpa);
+    try testing.expectEqual(@as(u32, 8), r_g1.steps);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), r_g1.guidance, 1e-6);
+
+    var r_cfg = try b.generate(gpa, io, .{
+        .prompt = "a ceramic coffee mug on a sunny oak table, studio photo",
+        .negative_prompt = "blurry, monochrome, low contrast",
+        .width = 512,
+        .height = 512,
+        .steps = 8,
+        .guidance = 2.5,
+        .seed = 18701,
+    });
+    defer r_cfg.deinit(gpa);
+    try testing.expectEqual(@as(u32, 8), r_cfg.steps);
+    try testing.expectApproxEqAbs(@as(f32, 2.5), r_cfg.guidance, 1e-6);
+
+    var rgb_g1 = try vision.image.decode(gpa, r_g1.png_bytes);
+    defer rgb_g1.deinit(gpa);
+    var rgb_cfg = try vision.image.decode(gpa, r_cfg.png_bytes);
+    defer rgb_cfg.deinit(gpa);
+    var sum_abs: f64 = 0.0;
+    for (rgb_g1.pixels, rgb_cfg.pixels) |p1, p2| {
+        sum_abs += @abs(@as(f64, @floatFromInt(p1)) - @as(f64, @floatFromInt(p2)));
+    }
+    const mean_diff = sum_abs / @as(f64, @floatFromInt(rgb_g1.pixels.len));
+    std.debug.print(
+        "\n[#187 CFG 512x512 8-step] g=1.0 DiT={d:.0} ms | g=2.5 DiT={d:.0} ms ({d:.2}x) | mean_rgb_diff={d:.2}/255\n",
+        .{ r_g1.dit_ms, r_cfg.dit_ms, r_cfg.dit_ms / @max(r_g1.dit_ms, 1.0), mean_diff },
+    );
+    try testing.expect(mean_diff > 2.0);
+    try testing.expect(r_cfg.dit_ms > r_g1.dit_ms * 1.25);
+
+    // 3. 4-step (with 4-step LoRA) and 40-step Base drawings!
+    const lspecs = [_]image_gen.lora.Spec{.{ .path = lora_4step, .strength = 1.0 }};
+    var r_4 = try b.generate(gpa, io, .{
+        .prompt = "a ceramic coffee mug on a sunny oak table, studio photo",
+        .width = 512,
+        .height = 512,
+        .steps = 4,
+        .seed = 18702,
+        .loras = &lspecs,
+    });
+    defer r_4.deinit(gpa);
+    try testing.expectEqual(@as(u32, 4), r_4.steps);
+
+    var r_40 = try b.generate(gpa, io, .{
+        .prompt = "a ceramic coffee mug on a sunny oak table, studio photo",
+        .width = 512,
+        .height = 512,
+        .steps = 40,
+        .seed = 18703,
+    });
+    defer r_40.deinit(gpa);
+    try testing.expectEqual(@as(u32, 40), r_40.steps);
+    std.debug.print(
+        "[#187 4/40 steps 512x512] 4-step+LoRA DiT={d:.0} ms | 40-step Base DiT={d:.0} ms\n",
+        .{ r_4.dit_ms, r_40.dit_ms },
+    );
+
+    // 4. Cooperative cancel mid-2nd-pass during CFG (`guidance=2.5`, 8 steps).
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const CancelTrigger = struct {
+        flag: *std.atomic.Value(bool),
+        step1_done: std.atomic.Value(bool) = .init(false),
+        fn onStep(raw: *anyopaque, ev: image_gen.StepEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev.step >= 1) self.step1_done.store(true, .release);
+        }
+        fn worker(self: *@This(), w_io: std.Io, delay_ms: u64) void {
+            while (!self.step1_done.load(.acquire)) {
+                w_io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return;
+            }
+            // Wait ~60% of a 2-pass step so cancel lands inside step 2's 2nd (uncond) pass!
+            w_io.sleep(std.Io.Duration.fromMilliseconds(@intCast(delay_ms)), .awake) catch return;
+            self.flag.store(true, .release);
+        }
+    };
+    var trig: CancelTrigger = .{ .flag = &cancel_flag };
+    const step_ms_est: u64 = @max(@as(u64, 50), @as(u64, @intFromFloat((r_cfg.dit_ms / 8.0) * 0.6)));
+    var thr = try std.Thread.spawn(.{}, CancelTrigger.worker, .{ &trig, io, step_ms_est });
+    const t_c0 = std.Io.Timestamp.now(io, .awake);
+    const cancel_res = b.generate(gpa, io, .{
+        .prompt = "a ceramic coffee mug on a sunny oak table, studio photo",
+        .negative_prompt = "blurry, monochrome, low contrast",
+        .width = 512,
+        .height = 512,
+        .steps = 8,
+        .guidance = 2.5,
+        .seed = 18704,
+        .cancel_flag = &cancel_flag,
+        .observer = .{ .ctx = &trig, .onStepFn = CancelTrigger.onStep },
+    });
+    const cancel_ms = @as(f64, @floatFromInt(t_c0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+    trig.step1_done.store(true, .release);
+    thr.join();
+    try testing.expectError(error.Cancelled, cancel_res);
+
+    const vram_end = try usedVramMiB();
+    std.debug.print(
+        "[#187 cancel mid-2nd-pass] cancelled cleanly in {d:.0} ms (delay={d} ms) | VRAM_end_delta={d:.1} MiB\n",
+        .{ cancel_ms, step_ms_est, vram_end - vram_base },
+    );
+    try testing.expect(vram_end - vram_base < 256.0);
+}

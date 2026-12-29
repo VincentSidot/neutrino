@@ -29,6 +29,30 @@ pub const StrengthRange = struct {
     max: f32 = 1.5,
 };
 
+/// Provenance of a LoRA's suggested `steps`/`guidance` (`#187`).
+pub const SuggestSource = enum {
+    metadata,
+    note,
+    name,
+
+    /// Wire label emitted in `GET /v1/images/loras`.
+    pub fn asStr(self: SuggestSource) []const u8 {
+        return switch (self) {
+            .metadata => "metadata",
+            .note => "note",
+            .name => "name",
+        };
+    }
+};
+
+/// Optional sampling hints reported by a LoRA (`metadata` > `note` > `name` guess, `#187`).
+/// Purely informational: neutrino never auto-applies `suggests`.
+pub const Suggests = struct {
+    steps: ?u32 = null,
+    guidance: ?f32 = null,
+    from: SuggestSource,
+};
+
 /// Cached metadata entry for one `.safetensors` LoRA file under `image_loras_dir`.
 pub const Entry = struct {
     id: []u8,
@@ -39,6 +63,7 @@ pub const Entry = struct {
     note: ?[]u8 = null,
     triggers: [][]u8,
     strength: StrengthRange = .{},
+    suggests: ?Suggests = null,
     rank: u32 = 0,
     size_mib: u64 = 0,
     vram_mib: u64 = 0,
@@ -363,6 +388,7 @@ fn parseLoraEntry(
         triggers.deinit(gpa);
     }
     var strength: StrengthRange = .{};
+    var meta_suggests: ?Suggests = null;
     var has_header_thumb = false;
 
     // 1. Inspect tensor compatibility + rank + VRAM via existing `ParsedPlan` (`0` tensor reads).
@@ -411,6 +437,7 @@ fn parseLoraEntry(
                                 }
                             }
                         }
+                        meta_suggests = extractSuggestsFromMetadata(meta);
                     }
                 }
             }
@@ -458,10 +485,17 @@ fn parseLoraEntry(
                             if (parseOptF32(sv.object.get("max"))) |v| strength.max = v;
                         }
                     }
+                    if (extractSuggestsFromSidecar(obj)) |sc_sug| {
+                        meta_suggests = sc_sug;
+                    }
                 }
             }
         }
     }
+
+    const suggests: ?Suggests = meta_suggests orelse
+        (if (note) |n| extractSuggestsFromNote(n) else null) orelse
+        extractSuggestsFromName(basename);
 
     var has_thumb = has_header_thumb;
     if (!has_thumb) {
@@ -495,6 +529,7 @@ fn parseLoraEntry(
         .note = note,
         .triggers = trig_slice,
         .strength = strength,
+        .suggests = suggests,
         .rank = summary.rank,
         .size_mib = size_mib,
         .vram_mib = vram_mib,
@@ -632,7 +667,174 @@ fn appendEntryJson(
     } else {
         try out.appendSlice(gpa, "null");
     }
+    if (e.suggests) |sug| {
+        try out.appendSlice(gpa, ",\"suggests\":{\"steps\":");
+        if (sug.steps) |s| try out.print(gpa, "{d}", .{s}) else try out.appendSlice(gpa, "null");
+        try out.appendSlice(gpa, ",\"guidance\":");
+        if (sug.guidance) |g| try out.print(gpa, "{d:.2}", .{g}) else try out.appendSlice(gpa, "null");
+        try out.print(gpa, ",\"from\":\"{s}\"}}", .{sug.from.asStr()});
+    }
     try out.append(gpa, '}');
+}
+
+fn parseSuggestStepsStr(raw: []const u8) ?u32 {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    const v = std.fmt.parseInt(u32, t, 10) catch return null;
+    return if (v >= 1 and v <= 100) v else null;
+}
+
+fn parseSuggestGuidanceStr(raw: []const u8) ?f32 {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    const v = std.fmt.parseFloat(f32, t) catch return null;
+    return if (std.math.isFinite(v) and v >= 1.0 and v <= 30.0) v else null;
+}
+
+fn parseOptU32(opt_v: ?std.json.Value) ?u32 {
+    const v = opt_v orelse return null;
+    return switch (v) {
+        .integer => |n| if (n >= 1 and n <= 100) @intCast(n) else null,
+        .string => |s| parseSuggestStepsStr(s),
+        else => null,
+    };
+}
+
+fn extractSuggestsFromMetadata(meta: std.json.ObjectMap) ?Suggests {
+    var steps: ?u32 = null;
+    var guidance: ?f32 = null;
+    const step_keys = [_][]const u8{ "modelspec.steps", "recommended_steps", "default_steps", "steps" };
+    for (step_keys) |k| {
+        if (getNonEmptyStr(meta, k)) |s| {
+            if (parseSuggestStepsStr(s)) |v| {
+                steps = v;
+                break;
+            }
+        }
+    }
+    const guid_keys = [_][]const u8{ "modelspec.guidance", "recommended_guidance", "guidance_scale", "true_cfg_scale", "cfg_scale", "guidance", "cfg" };
+    for (guid_keys) |k| {
+        if (getNonEmptyStr(meta, k)) |s| {
+            if (parseSuggestGuidanceStr(s)) |v| {
+                guidance = v;
+                break;
+            }
+        }
+    }
+    if (steps == null and guidance == null) return null;
+    return .{ .steps = steps, .guidance = guidance, .from = .metadata };
+}
+
+fn extractSuggestsFromSidecar(obj: std.json.ObjectMap) ?Suggests {
+    const src_obj = if (obj.get("suggests")) |sv| (if (sv == .object) sv.object else return null) else obj;
+    const steps = parseOptU32(src_obj.get("steps"));
+    const guid_raw = parseOptF32(src_obj.get("guidance"));
+    const guidance: ?f32 = if (guid_raw) |g| (if (g >= 1.0 and g <= 30.0) g else null) else null;
+    if (steps == null and guidance == null) return null;
+    return .{ .steps = steps, .guidance = guidance, .from = .metadata };
+}
+
+fn isDelim(c: u8) bool {
+    return !std.ascii.isAlphanumeric(c);
+}
+
+fn findTokenIgnoreCase(haystack: []const u8, word: []const u8) bool {
+    if (word.len == 0 or word.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + word.len <= haystack.len) : (i += 1) {
+        if (!std.ascii.eqlIgnoreCase(haystack[i .. i + word.len], word)) continue;
+        const left_ok = i == 0 or isDelim(haystack[i - 1]);
+        const right_ok = i + word.len == haystack.len or isDelim(haystack[i + word.len]);
+        if (left_ok and right_ok) return true;
+    }
+    return false;
+}
+
+/// Scans `text` for `<N>step`, `<N>-step`, `<N>_step`, `<N> step(s)` (`N` in `2..60`, `#187`).
+fn findLeadingStepCount(text: []const u8) ?u32 {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (!std.ascii.isDigit(text[i])) continue;
+        if (i > 0 and !isDelim(text[i - 1])) {
+            while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
+            continue;
+        }
+        const start = i;
+        while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
+        const num_str = text[start..i];
+        var j = i;
+        if (j < text.len and (text[j] == '-' or text[j] == '_' or text[j] == ' ')) j += 1;
+        if (j + 4 <= text.len and std.ascii.eqlIgnoreCase(text[j .. j + 4], "step")) {
+            var end = j + 4;
+            if (end < text.len and (text[end] == 's' or text[end] == 'S')) end += 1;
+            if (end == text.len or isDelim(text[end])) {
+                const n = std.fmt.parseInt(u32, num_str, 10) catch continue;
+                if (n >= 2 and n <= 60) return n;
+            }
+        }
+    }
+    return null;
+}
+
+/// Scans note text for `key[:= ]+<number>` (e.g. `steps: 8`, `cfg 2.5`, `guidance=4.0`).
+fn findLabeledNumber(text: []const u8, label: []const u8) ?[]const u8 {
+    if (label.len == 0 or label.len >= text.len) return null;
+    var i: usize = 0;
+    while (i + label.len < text.len) : (i += 1) {
+        if (!std.ascii.eqlIgnoreCase(text[i .. i + label.len], label)) continue;
+        if (i > 0 and !isDelim(text[i - 1])) continue;
+        var j = i + label.len;
+        if (j < text.len and std.ascii.isAlphanumeric(text[j])) continue;
+        while (j < text.len and (text[j] == ' ' or text[j] == ':' or text[j] == '=' or text[j] == '\t')) : (j += 1) {}
+        if (j >= text.len or !std.ascii.isDigit(text[j])) continue;
+        const start = j;
+        var seen_dot = false;
+        while (j < text.len and (std.ascii.isDigit(text[j]) or (!seen_dot and text[j] == '.'))) : (j += 1) {
+            if (text[j] == '.') seen_dot = true;
+        }
+        if (j == text.len or isDelim(text[j])) return text[start..j];
+    }
+    return null;
+}
+
+/// Extracts optional `steps` / `guidance` suggestions from a sidecar `note` (`#187`).
+pub fn extractSuggestsFromNote(note_text: []const u8) ?Suggests {
+    var steps: ?u32 = findLeadingStepCount(note_text);
+    if (steps == null) {
+        if (findLabeledNumber(note_text, "steps") orelse findLabeledNumber(note_text, "step")) |ns| {
+            if (std.fmt.parseInt(u32, ns, 10) catch null) |v| {
+                if (v >= 2 and v <= 60) steps = v;
+            }
+        }
+    }
+    var guidance: ?f32 = null;
+    if (findLabeledNumber(note_text, "guidance") orelse findLabeledNumber(note_text, "cfg")) |gs| {
+        guidance = parseSuggestGuidanceStr(gs);
+    } else if (findTokenIgnoreCase(note_text, "turbo") or findTokenIgnoreCase(note_text, "lightning")) {
+        guidance = 1.0;
+    } else if (steps) |s| {
+        if (s <= 12) guidance = 1.0;
+    }
+    if (steps == null and guidance == null) return null;
+    return .{ .steps = steps, .guidance = guidance, .from = .note };
+}
+
+/// Best-effort filename stem heuristic (`"4step"`, `"8-step"`, `"turbo"`, `"lightning"`, `#187`).
+/// Deliberately ignores unrelated numbers (`v2`, `2.1`, `r64`, dates, `step90000`, `s152`).
+pub fn extractSuggestsFromName(stem: []const u8) ?Suggests {
+    var steps: ?u32 = findLeadingStepCount(stem);
+    var guidance: ?f32 = null;
+    const has_turbo = findTokenIgnoreCase(stem, "turbo");
+    const has_lightning = findTokenIgnoreCase(stem, "lightning");
+    if (steps) |s| {
+        if (s <= 12 or has_turbo or has_lightning) guidance = 1.0;
+    } else if (has_lightning) {
+        steps = 4;
+        guidance = 1.0;
+    } else if (has_turbo) {
+        steps = 8;
+        guidance = 1.0;
+    }
+    if (steps == null and guidance == null) return null;
+    return .{ .steps = steps, .guidance = guidance, .from = .name };
 }
 
 /// Decoded thumbnail bytes + MIME type returned by `loadThumbnail`.
@@ -965,4 +1167,120 @@ test "LoraCatalog parses metadata fixtures, sidecar overrides, thumbnails, broke
     defer th2.deinit(gpa);
     try std.testing.expectEqualStrings("image/png", th2.mime);
     try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\nSIDE", th2.bytes);
+}
+
+test "LoraCatalog suggests extraction from metadata, note, name, and false-positive guard (#187)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Name heuristics: real distilled names match; unrelated numbers produce null!
+    const s_4step = extractSuggestsFromName("Qwen-Image-2.1-viggle-turbo-4step-lora-r64").?;
+    try std.testing.expectEqual(@as(?u32, 4), s_4step.steps);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), s_4step.guidance.?, 1e-6);
+    try std.testing.expectEqual(SuggestSource.name, s_4step.from);
+
+    const s_8step = extractSuggestsFromName("QwenImage_8Step_merge_20260927_105702").?;
+    try std.testing.expectEqual(@as(?u32, 8), s_8step.steps);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), s_8step.guidance.?, 1e-6);
+    try std.testing.expectEqual(SuggestSource.name, s_8step.from);
+
+    const s_dash = extractSuggestsFromName("chatrlabs-omni-turbo-8-step-fp32").?;
+    try std.testing.expectEqual(@as(?u32, 8), s_dash.steps);
+    try std.testing.expectEqual(SuggestSource.name, s_dash.from);
+
+    const s_light = extractSuggestsFromName("my_lightning_style").?;
+    try std.testing.expectEqual(@as(?u32, 4), s_light.steps);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), s_light.guidance.?, 1e-6);
+    try std.testing.expectEqual(SuggestSource.name, s_light.from);
+
+    const s_turbo = extractSuggestsFromName("portrait_turbo_v2").?;
+    try std.testing.expectEqual(@as(?u32, 8), s_turbo.steps);
+    try std.testing.expectEqual(SuggestSource.name, s_turbo.from);
+
+    // Unrelated numbers MUST NOT trigger false positives!
+    try std.testing.expect(extractSuggestsFromName("bfs_head_v1.1_qwen_2.1") == null);
+    try std.testing.expect(extractSuggestsFromName("NSFW Qwen by TheseAlpacas V2") == null);
+    try std.testing.expect(extractSuggestsFromName("nicegirls_v2_qwen21") == null);
+    try std.testing.expect(extractSuggestsFromName("0_MEILLEUR__v12_s234_r8_4e-4_4914vues") == null);
+    try std.testing.expect(extractSuggestsFromName("qwen-image-2.1-step90000-r64") == null);
+
+    // 2. Note extraction.
+    const n1 = extractSuggestsFromNote("Run at 4 steps, cfg 1.0 on Base").?;
+    try std.testing.expectEqual(@as(?u32, 4), n1.steps);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), n1.guidance.?, 1e-6);
+    try std.testing.expectEqual(SuggestSource.note, n1.from);
+
+    const n2 = extractSuggestsFromNote("Best with steps: 30 and guidance=2.5").?;
+    try std.testing.expectEqual(@as(?u32, 30), n2.steps);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), n2.guidance.?, 1e-6);
+    try std.testing.expectEqual(SuggestSource.note, n2.from);
+
+    try std.testing.expect(extractSuggestsFromNote("Trained on 500 portrait photos v2") == null);
+
+    // 3. End-to-end JSON serialization & priority (metadata > note > name > none).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    const a_b: u64 = 16 * 4096 * 2;
+    const b_b: u64 = 4096 * 16 * 2;
+
+    // File A: metadata wins over note and name.
+    const hdr_meta = try gpa.print(
+        "{{\"__metadata__\":{{\"modelspec.steps\":\"12\",\"modelspec.guidance\":\"2.5\"}}," ++
+            "\"diffusion_model.transformer_blocks.0.attn.to_q.lora_A.weight\":{{\"dtype\":\"BF16\",\"shape\":[16,4096],\"data_offsets\":[0,{d}]}}," ++
+            "\"diffusion_model.transformer_blocks.0.attn.to_q.lora_B.weight\":{{\"dtype\":\"BF16\",\"shape\":[4096,16],\"data_offsets\":[{d},{d}]}}}}",
+        .{ a_b, a_b, a_b + b_b },
+    );
+    defer gpa.free(hdr_meta);
+    const p_meta = try std.Io.Dir.path.join(gpa, &.{ dir_path, "meta_4step_lora.safetensors" });
+    defer gpa.free(p_meta);
+    try writeSyntheticSafetensors(io, p_meta, hdr_meta, a_b + b_b);
+
+    // File B: note wins over name.
+    const hdr_plain = try gpa.print(
+        "{{\"diffusion_model.transformer_blocks.0.attn.to_q.lora_A.weight\":{{\"dtype\":\"BF16\",\"shape\":[16,4096],\"data_offsets\":[0,{d}]}}," ++
+            "\"diffusion_model.transformer_blocks.0.attn.to_q.lora_B.weight\":{{\"dtype\":\"BF16\",\"shape\":[4096,16],\"data_offsets\":[{d},{d}]}}}}",
+        .{ a_b, a_b, a_b + b_b },
+    );
+    defer gpa.free(hdr_plain);
+    const p_note = try std.Io.Dir.path.join(gpa, &.{ dir_path, "note_8step_lora.safetensors" });
+    defer gpa.free(p_note);
+    try writeSyntheticSafetensors(io, p_note, hdr_plain, a_b + b_b);
+    {
+        const jf = try tmp.dir.createFile(io, "note_8step_lora.json", .{});
+        defer jf.close(io);
+        try jf.writePositionalAll(io, "{\"note\":\"use 6 steps, guidance 3.0\"}", 0);
+    }
+
+    // File C: name guess only.
+    const p_name = try std.Io.Dir.path.join(gpa, &.{ dir_path, "style_4step_v2.safetensors" });
+    defer gpa.free(p_name);
+    try writeSyntheticSafetensors(io, p_name, hdr_plain, a_b + b_b);
+    // File D: no suggests at all (unrelated numbers in name).
+    const p_none = try std.Io.Dir.path.join(gpa, &.{ dir_path, "portrait_v2_r64_20260927.safetensors" });
+    defer gpa.free(p_none);
+    try writeSyntheticSafetensors(io, p_none, hdr_plain, a_b + b_b);
+
+    var cat: LoraCatalog = .{};
+    defer cat.deinit(gpa);
+    const json = try cat.renderListJson(gpa, io, dir_path, &.{}, null);
+    defer gpa.free(json);
+
+    try std.testing.expect(std.mem.find(u8, json, "\"id\":\"meta_4step_lora\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"suggests\":{\"steps\":12,\"guidance\":2.50,\"from\":\"metadata\"}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"suggests\":{\"steps\":6,\"guidance\":3.00,\"from\":\"note\"}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"suggests\":{\"steps\":4,\"guidance\":1.00,\"from\":\"name\"}") != null);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+    defer parsed.deinit();
+    var checked_d = false;
+    for (parsed.value.object.get("loras").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("id").?.string, "portrait_v2_r64_20260927")) {
+            try std.testing.expect(item.object.get("suggests") == null);
+            checked_d = true;
+        }
+    }
+    try std.testing.expect(checked_d);
 }

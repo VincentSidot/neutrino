@@ -31,6 +31,9 @@ pub const max_probe_rows: u32 = 4;
 /// Upper bound on dynamic probe-ratio trajectory extrapolation (`gamma` in `[0, 1]`).
 pub const max_extrap_gamma: f32 = 1.0;
 
+/// Minimum active step count below which DiCache stays disabled to protect distilled/short schedules (`#187`).
+pub const min_safe_steps: u32 = 10;
+
 /// Opt-in DiCache online shallow-probe caching configuration (`.disabled` by default -> bit-exact).
 pub const Config = struct {
     /// Enable DiCache online probe skipping (`false` = 100% exact baseline, 0 allocations).
@@ -78,6 +81,13 @@ pub const Config = struct {
         if (num_layers == 0) return 0;
         const clamped = @min(@max(self.probe_layers, 1), num_layers);
         return clamped - 1;
+    }
+
+    /// Returns `.disabled` when `active_steps < min_safe_steps` so short/distilled schedules
+    /// never skip steps (`#187`).
+    pub fn effectiveForSteps(self: Config, active_steps: u32) Config {
+        if (!self.enabled or active_steps < min_safe_steps) return .disabled;
+        return self;
     }
 };
 

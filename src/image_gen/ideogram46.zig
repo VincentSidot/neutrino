@@ -133,6 +133,8 @@ pub const SampleOptions = struct {
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     /// Optional latent-space edit region (`#172`): cells outside are re-blended with `base_latent` each step.
     region: ?region_mod.LatentBox = null,
+    /// Optional out-param receiving the actual number of Euler steps executed (`#187`).
+    out_active_steps: ?*u32 = null,
 };
 
 /// Convert Flux.2 VAE latent (`[128, h_lat, w_lat]`) -> Ideogram 4.6 DiT latent space in-place.
@@ -434,6 +436,7 @@ pub const Ideogram46Dit = struct {
         const use_img2img = base_latent != null and opts.denoise < 1.0;
         const sigmas = if (use_img2img) flow.truncateSigmasForDenoise(full_sigmas, opts.denoise) else full_sigmas;
         const active_steps: u32 = @intCast(sigmas.len - 1);
+        if (opts.out_active_steps) |out_s| out_s.* = active_steps;
 
         var sess = try self.loadSession(io, fns);
         defer sess.deinit();
@@ -448,9 +451,9 @@ pub const Ideogram46Dit = struct {
         defer gpa.free(out_tokens);
         const v_obs: []f32 = if (opts.observer != null) try gpa.alloc(f32, n_lat) else &.{};
         defer if (v_obs.len > 0) gpa.free(v_obs);
-        // Disable TaylorSeer/DiCache on region-limited edits so every step sees exact boundary context (#172).
-        const eff_dicache = if (opts.region != null) dicache.Config.disabled else opts.dicache;
-        const ts_cfg = if (eff_dicache.enabled or opts.region != null) taylorseer.Config.disabled else opts.taylorseer;
+        // Disable TaylorSeer/DiCache on region-limited edits (#172) and short schedules (<10 steps, #187).
+        const eff_dicache = if (opts.region != null) dicache.Config.disabled else opts.dicache.effectiveForSteps(active_steps);
+        const ts_cfg = if (eff_dicache.enabled or opts.region != null) taylorseer.Config.disabled else opts.taylorseer.effectiveForSteps(active_steps);
 
         const results = try gpa.alloc([]f32, init_noises.len);
         var completed: usize = 0;

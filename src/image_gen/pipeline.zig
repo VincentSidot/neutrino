@@ -32,7 +32,6 @@ const rgbToF3201Resize = helpers.rgbToF3201Resize;
 const rgbToF3201Crop = helpers.rgbToF3201Crop;
 const rgbToRgbaF32Resize = helpers.rgbToRgbaF32Resize;
 const rgbToRgbaF32Crop = helpers.rgbToRgbaF32Crop;
-const fillGaussian = helpers.fillGaussian;
 
 /// Re-exported edit region descriptor (`[y0, x0, y1, x1]` on `0..1000`, `#172`).
 pub const Region = region_mod.Region;
@@ -77,6 +76,10 @@ pub const GenerateRequest = struct {
     height: u32 = 1024,
     /// Optional denoising steps (`null` uses model default: `8` Turbo / `40` Base / `12` Ideogram 4.6).
     steps: ?u32 = null,
+    /// Optional classifier-free guidance (`null` uses model default; `1.0` = single pass; `> 1.0` = two passes, `#187`).
+    guidance: ?f32 = null,
+    /// Optional negative prompt used for the second CFG pass when `guidance > 1.0` (`""` by default, `#187`).
+    negative_prompt: []const u8 = "",
     /// Optional legacy shift override (`null` selects the checkpoint's official schedule, `#177`).
     shift: ?f32 = null,
     /// Optional explicit sigma schedule (`2..100` strictly decreasing values <= 1.0, `#177`).
@@ -124,6 +127,10 @@ pub const GenerateResult = struct {
     width: u32,
     height: u32,
     seed: u64,
+    /// Actual denoising steps executed (`#187`).
+    steps: u32 = 0,
+    /// Actual guidance scale applied (`#187`).
+    guidance: f32 = 1.0,
     te_ms: f64,
     dit_ms: f64,
     vae_ms: f64,
@@ -146,6 +153,10 @@ pub const GenerateBatchResult = struct {
     items: []BatchItem,
     width: u32,
     height: u32,
+    /// Actual denoising steps executed (`#187`).
+    steps: u32 = 0,
+    /// Actual guidance scale applied (`#187`).
+    guidance: f32 = 1.0,
     te_ms: f64,
     dit_ms: f64,
     vae_ms: f64,
@@ -161,6 +172,8 @@ pub const GenerateBatchResult = struct {
 /// Errors returned by `ImageGenBackend`.
 pub const Error = error{
     InvalidDimensions,
+    InvalidSteps,
+    InvalidGuidance,
     InvalidPrompt,
     InvalidRegion,
     RegionSizeMismatch,
@@ -184,7 +197,7 @@ pub const PromptFormat = enum {
     }
 };
 
-/// Capability metadata advertised per image backend in `GET /v1/capabilities` (`#111`, `#177`).
+/// Capability metadata advertised per image backend in `GET /v1/capabilities` (`#111`, `#177`, `#187`).
 pub const BackendMeta = struct {
     family: []const u8 = "Qwen-Image-2.1",
     prompt_format: PromptFormat = .natural_text,
@@ -192,6 +205,8 @@ pub const BackendMeta = struct {
     supports_denoise: bool = false,
     supports_lora: bool = false,
     default_steps: u32 = schedule_mod.qwen21_turbo_default_steps,
+    steps: schedule_mod.StepsLimits = schedule_mod.qwen21_turbo_steps_limits,
+    guidance: schedule_mod.GuidanceLimits = schedule_mod.qwen21_turbo_guidance_limits,
     sizes: schedule_mod.ModelSizeSpec = schedule_mod.qwen21_sizes,
 };
 
@@ -246,6 +261,8 @@ pub const ImageGenBackend = struct {
         var vae_ms: f64 = 0.0;
         var width: u32 = req.width;
         var height: u32 = req.height;
+        var used_steps: u32 = req.steps orelse self.meta.steps.default;
+        var used_guidance: f32 = req.guidance orelse self.meta.guidance.default;
         for (seeds, 0..) |s, idx| {
             var sub = req;
             sub.seed = if (req.seeds.len > 0 or req.seed != null) s else null;
@@ -255,6 +272,8 @@ pub const ImageGenBackend = struct {
             completed = idx + 1;
             width = one.width;
             height = one.height;
+            if (one.steps > 0) used_steps = one.steps;
+            used_guidance = one.guidance;
             te_ms += one.te_ms;
             dit_ms += one.dit_ms;
             vae_ms += one.vae_ms;
@@ -263,6 +282,8 @@ pub const ImageGenBackend = struct {
             .items = items,
             .width = width,
             .height = height,
+            .steps = used_steps,
+            .guidance = used_guidance,
             .te_ms = te_ms,
             .dit_ms = dit_ms,
             .vae_ms = vae_ms,
@@ -270,13 +291,15 @@ pub const ImageGenBackend = struct {
     }
 };
 
-/// File paths and runtime limits for `QwenImage21Pipeline`.
+/// File paths and runtime limits for `QwenImage21Pipeline` / `Ideogram46Pipeline`.
 pub const QwenImage21Config = struct {
     dit_path: []const u8,
     te_path: []const u8,
     vae_path: []const u8,
     tokenizer_dir: []const u8,
     model_name: []const u8 = "qwen-image-2.1-turbo",
+    steps_limits: ?schedule_mod.StepsLimits = null,
+    guidance_limits: ?schedule_mod.GuidanceLimits = null,
     vram_ceiling_bytes: u64 = dit_mod.default_vram_ceiling_bytes,
     vram_hooks: ?VramHooks = null,
 };
@@ -304,12 +327,21 @@ const SharedHostResources = struct {
     }
 };
 
-fn validateBatchRequest(req: GenerateRequest, default_steps: u32, sizes: schedule_mod.ModelSizeSpec) Error!u32 {
+const ValidatedParams = struct { steps: u32, guidance: f32 };
+
+fn validateBatchRequest(
+    req: GenerateRequest,
+    steps_lim: schedule_mod.StepsLimits,
+    guidance_lim: schedule_mod.GuidanceLimits,
+    sizes: schedule_mod.ModelSizeSpec,
+) Error!ValidatedParams {
     if (req.prompt.len == 0) return error.InvalidPrompt;
     schedule_mod.validateSize(sizes, req.width, req.height) catch return error.InvalidDimensions;
     if (req.sigmas) |cs| schedule_mod.validateCustomSigmas(cs) catch return error.InvalidDimensions;
-    const steps = req.steps orelse default_steps;
-    if (steps == 0 or steps > 100) return error.InvalidDimensions;
+    const steps = req.steps orelse steps_lim.default;
+    if (!steps_lim.contains(steps)) return error.InvalidSteps;
+    const guidance = req.guidance orelse guidance_lim.default;
+    if (!guidance_lim.contains(guidance)) return error.InvalidGuidance;
     if (!std.math.isFinite(req.denoise) or req.denoise < 0.05 or req.denoise > 1.0) return error.InvalidDimensions;
     if (req.ref_resolution != 0 and (req.ref_resolution < 128 or req.ref_resolution > 2048)) return error.InvalidDimensions;
     if (!std.math.isFinite(req.lora_strength) or req.lora_strength < -4.0 or req.lora_strength > 4.0) return error.InvalidDimensions;
@@ -320,7 +352,7 @@ fn validateBatchRequest(req: GenerateRequest, default_steps: u32, sizes: schedul
         try reg.validate();
         if (req.ref_images.len == 0) return error.InvalidRegion;
     }
-    return steps;
+    return .{ .steps = steps, .guidance = guidance };
 }
 
 fn generateSingleFromBatch(self: anytype, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateResult {
@@ -328,7 +360,7 @@ fn generateSingleFromBatch(self: anytype, gpa: Allocator, io: std.Io, req: Gener
     single.seeds = &.{};
     const batch = try self.generateBatch(gpa, io, single);
     defer gpa.free(batch.items);
-    return .{ .png_bytes = batch.items[0].png_bytes, .width = batch.width, .height = batch.height, .seed = batch.items[0].seed, .te_ms = batch.te_ms, .dit_ms = batch.dit_ms, .vae_ms = batch.vae_ms };
+    return .{ .png_bytes = batch.items[0].png_bytes, .width = batch.width, .height = batch.height, .seed = batch.items[0].seed, .steps = batch.steps, .guidance = batch.guidance, .te_ms = batch.te_ms, .dit_ms = batch.dit_ms, .vae_ms = batch.vae_ms };
 }
 
 fn acquireVramHook(vram_hooks: ?VramHooks, need_bytes: u64) Error!void {
@@ -350,6 +382,8 @@ pub const QwenImage21Pipeline = struct {
     vae: vae_mod.QwenImage21Vae,
     model_name: []const u8,
     is_turbo: bool = true,
+    steps_limits: schedule_mod.StepsLimits = schedule_mod.qwen21_turbo_steps_limits,
+    guidance_limits: schedule_mod.GuidanceLimits = schedule_mod.qwen21_turbo_guidance_limits,
     cuda_ctx: ?cuda.Context = null,
     vram_hooks: ?VramHooks = null,
     te_cache: PromptCondCache = .{},
@@ -368,14 +402,21 @@ pub const QwenImage21Pipeline = struct {
         errdefer vae.deinit(gpa);
         vae.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
 
+        const is_turbo = schedule_mod.isTurboName(cfg.dit_path) or (!std.mem.eql(u8, cfg.model_name, "qwen-image-2.1-turbo") and schedule_mod.isTurboName(cfg.model_name));
+        const eff_name = if (!is_turbo and std.mem.eql(u8, cfg.model_name, "qwen-image-2.1-turbo")) "qwen-image-2.1" else cfg.model_name;
+        const def_steps = if (is_turbo) schedule_mod.qwen21_turbo_steps_limits else schedule_mod.qwen21_base_steps_limits;
+        const def_guid = if (is_turbo) schedule_mod.qwen21_turbo_guidance_limits else schedule_mod.qwen21_base_guidance_limits;
+
         return .{
             .fns = shared.fns,
             .tok = shared.tok,
             .te = shared.te,
             .dit = dit,
             .vae = vae,
-            .model_name = cfg.model_name,
-            .is_turbo = schedule_mod.isTurboName(cfg.model_name) or schedule_mod.isTurboName(cfg.dit_path),
+            .model_name = eff_name,
+            .is_turbo = is_turbo,
+            .steps_limits = cfg.steps_limits orelse def_steps,
+            .guidance_limits = cfg.guidance_limits orelse def_guid,
             .cuda_ctx = shared.cuda_ctx,
             .vram_hooks = cfg.vram_hooks,
         };
@@ -403,7 +444,9 @@ pub const QwenImage21Pipeline = struct {
                 .supports_rgba = true,
                 .supports_denoise = true,
                 .supports_lora = true,
-                .default_steps = if (self.is_turbo) schedule_mod.qwen21_turbo_default_steps else schedule_mod.qwen21_base_default_steps,
+                .default_steps = self.steps_limits.default,
+                .steps = self.steps_limits,
+                .guidance = self.guidance_limits,
                 .sizes = schedule_mod.qwen21_sizes,
             },
             .generateFn = generateErased,
@@ -444,8 +487,10 @@ pub const QwenImage21Pipeline = struct {
     /// Execute a serialized multi-seed macro-batch (`1..8` seeds) in ONE Ref-VAE window, ONE TE pass,
     /// ONE DiT `VramArbiter` residency window, and ONE VAE-decode residency window (`#112`, `0 MiB` VRAM on return).
     pub fn generateBatch(self: *QwenImage21Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
-        const def_steps: u32 = if (self.is_turbo) schedule_mod.qwen21_turbo_default_steps else schedule_mod.qwen21_base_default_steps;
-        const steps = try validateBatchRequest(req, def_steps, schedule_mod.qwen21_sizes);
+        const vp = try validateBatchRequest(req, self.steps_limits, self.guidance_limits, schedule_mod.qwen21_sizes);
+        const steps = vp.steps;
+        const guidance = vp.guidance;
+        const use_cfg = guidance > 1.0;
         try events.checkCancel(req.cancel_flag);
 
         self.mu.lockUncancelable(io);
@@ -454,15 +499,7 @@ pub const QwenImage21Pipeline = struct {
         // Bind the main CUDA context on HTTP worker threads before any arbiter/GPU calls.
         if (self.cuda_ctx) |c| try c.setCurrent();
 
-        const crop_plan: region_mod.CropPlan = if (req.region) |reg|
-            region_mod.planRegionCrop(reg, req.width, req.height)
-        else
-            .{
-                .cropped = false,
-                .crop = .{ .x0 = 0, .y0 = 0, .x1 = req.width, .y1 = req.height },
-                .full_pb = .{ .x0 = 0, .y0 = 0, .x1 = req.width, .y1 = req.height },
-                .local_lbox = .{ .lx0 = 0, .ly0 = 0, .lx1 = req.width / 16, .ly1 = req.height / 16 },
-            };
+        const crop_plan = helpers.initCropPlan(req.region, req.width, req.height);
         const work_w: u32 = crop_plan.cropW();
         const work_h: u32 = crop_plan.cropH();
         const h_lat: u32 = work_h / 16;
@@ -473,12 +510,18 @@ pub const QwenImage21Pipeline = struct {
         const batch_k = seeds.len;
 
         // Pre-flight check BEFORE any GPU work (`#178`, `#182`, `#183`): tokenize prompt + LoRAs + exact predicted refs.
-        var tok_res = try tokenizeQwenImage21Prompt(gpa, &self.tok, req.prompt, req.ref_images.len + @as(usize, if (use_global_ref) 1 else 0));
+        const n_eff_refs = req.ref_images.len + @as(usize, if (use_global_ref) 1 else 0);
+        var tok_res = try tokenizeQwenImage21Prompt(gpa, &self.tok, req.prompt, n_eff_refs);
         defer tok_res.deinit(gpa);
+        var uncond_tok_opt: ?PromptTokens = if (use_cfg)
+            try tokenizeQwenImage21Prompt(gpa, &self.tok, req.negative_prompt, n_eff_refs)
+        else
+            null;
+        defer if (uncond_tok_opt) |*ut| ut.deinit(gpa);
         var single_lora = [1]lora_mod.Spec{.{ .path = req.lora_path orelse "", .strength = req.lora_strength }};
         const lora_specs: []const lora_mod.Spec = if (req.loras.len > 0) req.loras else if (req.lora_path != null) &single_lora else &.{};
         const lora_est = try lora_mod.estimateVramMany(gpa, io, lora_specs);
-        const te_hit_preflight = self.te_cache.lookup(tok_res.ids);
+        const te_hit_preflight = self.te_cache.lookup(tok_res.ids) != null and (uncond_tok_opt == null or self.te_cache.lookup(uncond_tok_opt.?.ids) != null);
         var pred_refs: [16]dit_mod.RefLatent = undefined;
         var pred_refs_n: usize = 0;
         var max_enc_h: u32 = 0;
@@ -520,9 +563,9 @@ pub const QwenImage21Pipeline = struct {
         const est_dit_preflight: u64 = self.dit.estimateSessionVramBytes(
             h_lat,
             w_lat,
-            @intCast(@max(tok_res.ids.len, 1)),
+            @intCast(@max(tok_res.ids.len, if (uncond_tok_opt) |ut| ut.ids.len else 1)),
             pred_refs[0..pred_refs_n],
-            true,
+            !use_cfg,
             lora_est.weight_bytes,
             lora_est.max_rank_pad,
         ) + vram_plan.stage_margin_bytes;
@@ -530,7 +573,7 @@ pub const QwenImage21Pipeline = struct {
             vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes),
             .{
                 .encode_bytes = est_enc_preflight,
-                .te_bytes = if (te_hit_preflight != null) 0 else vram_plan.te_lease_bytes,
+                .te_bytes = if (te_hit_preflight) 0 else vram_plan.te_lease_bytes,
                 .dit_bytes = est_dit_preflight,
                 .decode_bytes = est_dec_vram,
             },
@@ -677,108 +720,40 @@ pub const QwenImage21Pipeline = struct {
             vae_ms += @as(f64, @floatFromInt(t_enc0.durationTo(t_enc1).nanoseconds)) / 1e6;
         }
 
-        // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB), skipped on prompt cache hit (`#86`).
+        // 3. Ephemeral Qwen3-VL 8B text encoder (6.75 GiB -> 0 MiB), skipped on 2-slot prompt cache hit (`#86`, `#187`).
         try events.checkCancel(req.cancel_flag);
         var uncached_cond: ?te_mod.ConditionResult = null;
         defer if (uncached_cond) |*c| c.deinit(gpa);
-
-        var cond_hidden: []const f32 = &.{};
-        var cond_n_tokens: u32 = 0;
+        var uncached_uncond: ?te_mod.ConditionResult = null;
+        defer if (uncached_uncond) |*c| c.deinit(gpa);
         var te_ms: f64 = 0.0;
-        if (self.te_cache.lookup(tok_res.ids)) |hit| {
-            if (req.ref_images.len == 0) {
-                if (req.observer) |obs| obs.emitStage(.encode);
-            }
-            cond_hidden = hit.hidden;
-            cond_n_tokens = hit.n_tokens;
-            log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
-        } else {
-            const t_te0 = std.Io.Timestamp.now(io, .awake);
-            const cond = blk: {
-                var te_attempt: u32 = 0;
-                while (true) : (te_attempt += 1) {
-                    const te_need = vram_plan.te_lease_bytes + @as(u64, te_attempt) * vram_plan.stage_retry_extra_bytes;
-                    acquireVramObserved(self.vram_hooks, te_need, req) catch |err| {
-                        if (te_attempt == 0 and err == error.VramLimitExceeded) {
-                            try vram_plan.waitBeforeStageRetry(io, req.cancel_flag);
-                            continue;
-                        }
-                        vram_plan.recordStageFailure(req.vram_shortage, .encode, te_need, vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes), self.maxPixelsNow(), self.maxPixelsNowEdit());
-                        return err;
-                    };
-                    defer self.releaseVram();
-                    if (req.observer) |obs| obs.emitStage(.encode);
-                    const res = self.te.encodeTokens(gpa, io, &self.fns, tok_res.ids, .{ .crop_system_turn = true }, null) catch |err| {
-                        if (te_attempt == 0 and (err == error.OutOfMemory or err == error.VramLimitExceeded)) {
-                            try vram_plan.waitBeforeStageRetry(io, req.cancel_flag);
-                            continue;
-                        }
-                        if (err == error.OutOfMemory or err == error.VramLimitExceeded) {
-                            vram_plan.recordStageFailure(req.vram_shortage, .encode, te_need, vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes), self.maxPixelsNow(), self.maxPixelsNowEdit());
-                        }
-                        return err;
-                    };
-                    break :blk res;
-                }
-            };
-            const t_te1 = std.Io.Timestamp.now(io, .awake);
-            te_ms = @as(f64, @floatFromInt(t_te0.durationTo(t_te1).nanoseconds)) / 1e6;
-            const cached = self.te_cache.storeOwned(gpa, tok_res.ids, cond.hidden, cond.n_tokens, cond.hidden_dim) catch false;
-            if (cached) {
-                const hit = self.te_cache.lookup(tok_res.ids).?;
-                cond_hidden = hit.hidden;
-                cond_n_tokens = hit.n_tokens;
-            } else {
-                cond_hidden = cond.hidden;
-                cond_n_tokens = cond.n_tokens;
-                uncached_cond = cond;
-            }
+        const cond_enc = try self.encodePromptCached(gpa, io, tok_res.ids, req, req.ref_images.len == 0, &uncached_cond, &te_ms);
+        const cond_hidden = cond_enc.hidden;
+        const cond_n_tokens = cond_enc.n_tokens;
+        var uncond_hidden: ?[]const f32 = null;
+        var uncond_n_tokens: u32 = 0;
+        if (uncond_tok_opt) |ut| {
+            try events.checkCancel(req.cancel_flag);
+            const u_enc = try self.encodePromptCached(gpa, io, ut.ids, req, false, &uncached_uncond, &te_ms);
+            uncond_hidden = u_enc.hidden;
+            uncond_n_tokens = u_enc.n_tokens;
         }
 
         // 4. Ephemeral Qwen-Image-2.1 32L DiT denoising (~8-10 GiB -> 0 MiB) in ONE residency window.
-        const n_lat: usize = @as(usize, h_lat) * w_lat * 64;
-        const noises_owned = try gpa.alloc([]f32, batch_k);
-        var noises_init: usize = 0;
-        defer {
-            for (noises_owned[0..noises_init]) |n| gpa.free(n);
-            gpa.free(noises_owned);
-        }
-        var noise_views: [max_batch_seeds][]const f32 = undefined;
-        for (seeds, 0..) |s, k| {
-            const buf = try gpa.alloc(f32, n_lat);
-            fillGaussian(buf, s);
-            noises_owned[k] = buf;
-            noise_views[k] = buf;
-            noises_init = k + 1;
-        }
-
+        var noises = try helpers.NoiseBatch.init(gpa, seeds, @as(usize, h_lat) * w_lat * 64);
+        defer noises.deinit(gpa);
         var crop_obs_wrap: helpers.CropPreviewObserver = undefined;
-        const dit_observer: ?StepObserver = if (crop_plan.cropped and req.observer != null and region_thumb_rgb != null) blk_obs: {
-            crop_obs_wrap = .{
-                .inner = req.observer.?,
-                .overlay = .{
-                    .full_w = req.width,
-                    .full_h = req.height,
-                    .crop_x0 = crop_plan.crop.x0,
-                    .crop_y0 = crop_plan.crop.y0,
-                    .reg_x0 = crop_plan.full_pb.x0,
-                    .reg_y0 = crop_plan.full_pb.y0,
-                    .reg_x1 = crop_plan.full_pb.x1,
-                    .reg_y1 = crop_plan.full_pb.y1,
-                    .src_thumb_rgb = region_thumb_rgb.?,
-                },
-            };
-            break :blk_obs crop_obs_wrap.asStepObserver();
-        } else req.observer;
+        const dit_observer = helpers.CropPreviewObserver.wrapOptional(&crop_obs_wrap, req.observer, crop_plan, req.width, req.height, region_thumb_rgb);
 
+        var actual_steps: u32 = steps;
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats_norm = blk: {
             const est_dit_vram: u64 = self.dit.estimateSessionVramBytes(
                 h_lat,
                 w_lat,
-                cond_n_tokens,
+                @max(cond_n_tokens, uncond_n_tokens),
                 ref_latents.items,
-                true,
+                !use_cfg,
                 lora_est.weight_bytes,
                 lora_est.max_rank_pad,
             ) + vram_plan.stage_margin_bytes;
@@ -816,7 +791,7 @@ pub const QwenImage21Pipeline = struct {
                 try events.checkCancel(req.cancel_flag);
                 const sampled = sess.sampleBatch(
                     gpa,
-                    noise_views[0..batch_k],
+                    noises.slice(),
                     base_latent,
                     h_lat,
                     w_lat,
@@ -827,7 +802,8 @@ pub const QwenImage21Pipeline = struct {
                     .{
                         .steps = steps,
                         .shift = req.shift orelse 0.69,
-                        .use_prefix_cache = true,
+                        .guidance_scale = guidance,
+                        .use_prefix_cache = !use_cfg,
                         .denoise = req.denoise,
                         .taylorseer = req.taylorseer,
                         .dicache = req.dicache,
@@ -836,6 +812,10 @@ pub const QwenImage21Pipeline = struct {
                         .region = if (req.region != null) crop_plan.local_lbox else null,
                         .schedule_mode = if (req.shift != null) .legacy_shift else if (self.is_turbo) .turbo else .base,
                         .custom_sigmas = req.sigmas,
+                        .uncond_context = uncond_hidden,
+                        .uncond_n_txt = uncond_n_tokens,
+                        .uncond_image_slots = if (uncond_tok_opt) |ut| ut.image_slots else &.{},
+                        .out_active_steps = &actual_steps,
                     },
                     null,
                 ) catch |err| {
@@ -928,10 +908,67 @@ pub const QwenImage21Pipeline = struct {
             .items = items,
             .width = req.width,
             .height = req.height,
+            .steps = actual_steps,
+            .guidance = guidance,
             .te_ms = te_ms,
             .dit_ms = dit_ms,
             .vae_ms = vae_ms,
         };
+    }
+
+    fn encodePromptCached(
+        self: *QwenImage21Pipeline,
+        gpa: Allocator,
+        io: std.Io,
+        ids: []const u32,
+        req: GenerateRequest,
+        emit_hit_stage: bool,
+        uncached_out: *?te_mod.ConditionResult,
+        te_ms: *f64,
+    ) Error!struct { hidden: []const f32, n_tokens: u32 } {
+        if (self.te_cache.lookupTouch(ids)) |hit| {
+            if (emit_hit_stage) {
+                if (req.observer) |obs| obs.emitStage(.encode);
+            }
+            log.info("TE prompt cache hit ({d} tok, 0.0 ms)", .{hit.n_tokens});
+            return .{ .hidden = hit.hidden, .n_tokens = hit.n_tokens };
+        }
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        const cond = blk: {
+            var te_attempt: u32 = 0;
+            while (true) : (te_attempt += 1) {
+                const te_need = vram_plan.te_lease_bytes + @as(u64, te_attempt) * vram_plan.stage_retry_extra_bytes;
+                acquireVramObserved(self.vram_hooks, te_need, req) catch |err| {
+                    if (te_attempt == 0 and err == error.VramLimitExceeded) {
+                        try vram_plan.waitBeforeStageRetry(io, req.cancel_flag);
+                        continue;
+                    }
+                    vram_plan.recordStageFailure(req.vram_shortage, .encode, te_need, vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes), self.maxPixelsNow(), self.maxPixelsNowEdit());
+                    return err;
+                };
+                defer self.releaseVram();
+                if (req.observer) |obs| obs.emitStage(.encode);
+                const res = self.te.encodeTokens(gpa, io, &self.fns, ids, .{ .crop_system_turn = true }, null) catch |err| {
+                    if (te_attempt == 0 and (err == error.OutOfMemory or err == error.VramLimitExceeded)) {
+                        try vram_plan.waitBeforeStageRetry(io, req.cancel_flag);
+                        continue;
+                    }
+                    if (err == error.OutOfMemory or err == error.VramLimitExceeded) {
+                        vram_plan.recordStageFailure(req.vram_shortage, .encode, te_need, vram_plan.queryAvailableVramBytes(self.vram_hooks, self.dit.vram_ceiling_bytes), self.maxPixelsNow(), self.maxPixelsNowEdit());
+                    }
+                    return err;
+                };
+                break :blk res;
+            }
+        };
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        te_ms.* += @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+        if (self.te_cache.storeOwned(gpa, ids, cond.hidden, cond.n_tokens, cond.hidden_dim) catch false) {
+            const hit = self.te_cache.lookup(ids).?;
+            return .{ .hidden = hit.hidden, .n_tokens = hit.n_tokens };
+        }
+        uncached_out.* = cond;
+        return .{ .hidden = cond.hidden, .n_tokens = cond.n_tokens };
     }
 
     fn releaseVram(self: *const QwenImage21Pipeline) void {
@@ -948,6 +985,8 @@ pub const Ideogram46Pipeline = struct {
     vae: flux2_vae_mod.Flux2Vae,
     model_name: []const u8,
     is_turbo: bool = true,
+    steps_limits: schedule_mod.StepsLimits = schedule_mod.ideogram46_steps_limits,
+    guidance_limits: schedule_mod.GuidanceLimits = schedule_mod.ideogram46_guidance_limits,
     cuda_ctx: ?cuda.Context = null,
     vram_hooks: ?VramHooks = null,
     te_cache: PromptCondCache = .{},
@@ -974,6 +1013,8 @@ pub const Ideogram46Pipeline = struct {
             .vae = vae,
             .model_name = cfg.model_name,
             .is_turbo = schedule_mod.isTurboName(cfg.model_name) or schedule_mod.isTurboName(cfg.dit_path),
+            .steps_limits = cfg.steps_limits orelse schedule_mod.ideogram46_steps_limits,
+            .guidance_limits = cfg.guidance_limits orelse schedule_mod.ideogram46_guidance_limits,
             .cuda_ctx = shared.cuda_ctx,
             .vram_hooks = cfg.vram_hooks,
         };
@@ -1000,7 +1041,9 @@ pub const Ideogram46Pipeline = struct {
                 .prompt_format = .json_bbox,
                 .supports_rgba = false,
                 .supports_denoise = true,
-                .default_steps = 12,
+                .default_steps = self.steps_limits.default,
+                .steps = self.steps_limits,
+                .guidance = self.guidance_limits,
                 .sizes = schedule_mod.ideogram46_sizes,
             },
             .generateFn = generateErased,
@@ -1041,7 +1084,9 @@ pub const Ideogram46Pipeline = struct {
     /// Execute a serialized multi-seed `Ideogram 4.6` macro-batch (`1..8` seeds) in ONE Ref-VAE window,
     /// ONE TE pass, ONE DiT `VramArbiter` residency window, and ONE Flux.2 VAE-decode residency window (`#112`).
     pub fn generateBatch(self: *Ideogram46Pipeline, gpa: Allocator, io: std.Io, req: GenerateRequest) Error!GenerateBatchResult {
-        const steps = try validateBatchRequest(req, 12, schedule_mod.ideogram46_sizes);
+        const vp = try validateBatchRequest(req, self.steps_limits, self.guidance_limits, schedule_mod.ideogram46_sizes);
+        const steps = vp.steps;
+        const guidance = vp.guidance;
         try events.checkCancel(req.cancel_flag);
 
         self.mu.lockUncancelable(io);
@@ -1049,15 +1094,7 @@ pub const Ideogram46Pipeline = struct {
         try events.checkCancel(req.cancel_flag);
         if (self.cuda_ctx) |c| try c.setCurrent();
 
-        const crop_plan: region_mod.CropPlan = if (req.region) |reg|
-            region_mod.planRegionCrop(reg, req.width, req.height)
-        else
-            .{
-                .cropped = false,
-                .crop = .{ .x0 = 0, .y0 = 0, .x1 = req.width, .y1 = req.height },
-                .full_pb = .{ .x0 = 0, .y0 = 0, .x1 = req.width, .y1 = req.height },
-                .local_lbox = .{ .lx0 = 0, .ly0 = 0, .lx1 = req.width / 16, .ly1 = req.height / 16 },
-            };
+        const crop_plan = helpers.initCropPlan(req.region, req.width, req.height);
         const work_w: u32 = crop_plan.cropW();
         const work_h: u32 = crop_plan.cropH();
         const h_lat: u32 = work_h / 16;
@@ -1255,41 +1292,12 @@ pub const Ideogram46Pipeline = struct {
         }
 
         // 4. Ephemeral Ideogram 4.6 34L DiT denoising (`~9.5 GiB -> 0 MiB`) in ONE residency window.
-        const n_lat: usize = @as(usize, h_lat) * w_lat * ideogram_mod.in_channels;
-        const noises_owned = try gpa.alloc([]f32, batch_k);
-        var noises_init: usize = 0;
-        defer {
-            for (noises_owned[0..noises_init]) |n| gpa.free(n);
-            gpa.free(noises_owned);
-        }
-        var noise_views: [max_batch_seeds][]const f32 = undefined;
-        for (seeds, 0..) |s, k| {
-            const buf = try gpa.alloc(f32, n_lat);
-            fillGaussian(buf, s);
-            noises_owned[k] = buf;
-            noise_views[k] = buf;
-            noises_init = k + 1;
-        }
-
+        var noises = try helpers.NoiseBatch.init(gpa, seeds, @as(usize, h_lat) * w_lat * ideogram_mod.in_channels);
+        defer noises.deinit(gpa);
         var crop_obs_wrap: helpers.CropPreviewObserver = undefined;
-        const dit_observer: ?StepObserver = if (crop_plan.cropped and req.observer != null and region_thumb_rgb != null) blk_obs: {
-            crop_obs_wrap = .{
-                .inner = req.observer.?,
-                .overlay = .{
-                    .full_w = req.width,
-                    .full_h = req.height,
-                    .crop_x0 = crop_plan.crop.x0,
-                    .crop_y0 = crop_plan.crop.y0,
-                    .reg_x0 = crop_plan.full_pb.x0,
-                    .reg_y0 = crop_plan.full_pb.y0,
-                    .reg_x1 = crop_plan.full_pb.x1,
-                    .reg_y1 = crop_plan.full_pb.y1,
-                    .src_thumb_rgb = region_thumb_rgb.?,
-                },
-            };
-            break :blk_obs crop_obs_wrap.asStepObserver();
-        } else req.observer;
+        const dit_observer = helpers.CropPreviewObserver.wrapOptional(&crop_obs_wrap, req.observer, crop_plan, req.width, req.height, region_thumb_rgb);
 
+        var actual_steps: u32 = steps;
         const t_dit0 = std.Io.Timestamp.now(io, .awake);
         const lats = blk: {
             const est_vram: u64 = self.dit.estimateSessionVramBytes(h_lat, w_lat, cond_n_tokens, ref_latents.items) + vram_plan.stage_margin_bytes;
@@ -1317,7 +1325,7 @@ pub const Ideogram46Pipeline = struct {
                     gpa,
                     io,
                     &self.fns,
-                    noise_views[0..batch_k],
+                    noises.slice(),
                     base_latent,
                     h_lat,
                     w_lat,
@@ -1332,6 +1340,7 @@ pub const Ideogram46Pipeline = struct {
                         .observer = dit_observer,
                         .cancel_flag = req.cancel_flag,
                         .region = if (req.region != null) crop_plan.local_lbox else null,
+                        .out_active_steps = &actual_steps,
                     },
                     null,
                 ) catch |err| {
@@ -1418,6 +1427,8 @@ pub const Ideogram46Pipeline = struct {
             .items = items,
             .width = req.width,
             .height = req.height,
+            .steps = actual_steps,
+            .guidance = guidance,
             .te_ms = te_ms,
             .dit_ms = dit_ms,
             .vae_ms = vae_ms,

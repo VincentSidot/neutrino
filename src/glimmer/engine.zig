@@ -45,6 +45,7 @@ pub const Error = error{
     BufferTooSmall,
     SnapshotMismatch,
     VramLimitExceeded,
+    Cancelled,
     OutOfMemory,
 } || loader_mod.Error || cuda.Error;
 
@@ -137,6 +138,8 @@ pub const GlimmerEngine = struct {
     dflash_tap_layers: [cfg_mod.num_dflash_taps]u32 = cfg_mod.dflash_tap_layers,
     /// Captured CUDA graph cache for `W=1` decode and `W=2..16` DFlash-2 verify (`#157`).
     graph_cache: graph_mod.GraphCache = .{},
+    /// Optional cooperative cancellation flag polled every 8 decoder layers during prefill (`#204`).
+    active_cancel_flag: ?*const std.atomic.Value(bool) = null,
 
     /// Loads Muse-Glimmer-1.5-30B weights, compiles/loads NVPTX kernels, and allocates
     /// SWA-2048 ring KV + initial dynamic Full NoPE KV + scratch buffers under `engine_cfg.vram_ceiling_bytes`.
@@ -652,7 +655,7 @@ pub const GlimmerEngine = struct {
                     }
                 };
                 try self.launchGpuEmbedIfNeeded(n_tok);
-                try self.runDecoderLayersGpu(n_tok, full_splits, taps_out);
+                try self.runDecoderLayersGpu(n_tok, full_splits, taps_out, false);
                 try forward_ops.runLmHeadAndArgmax(self, 0, n_tok);
                 const g = try self.stream.endCapture();
                 capturing = false;
@@ -824,7 +827,7 @@ pub const GlimmerEngine = struct {
         start_pos: u32,
         taps_out: ?DevicePtr,
         ext_embeds: ?ExtEmbeds,
-    ) cuda.Error!void {
+    ) (cuda.Error || error{Cancelled})!void {
         const n_tok: u32 = @intCast(token_ids.len);
         try self.prepareInputsToDevice(token_ids, start_pos, ext_embeds);
         if (!self.model_weights.isHostTokenEmbd()) {
@@ -845,7 +848,7 @@ pub const GlimmerEngine = struct {
             }
         }
         const full_splits = chooseFullSplits(start_pos + n_tok);
-        try self.runDecoderLayersGpu(n_tok, full_splits, taps_out);
+        try self.runDecoderLayersGpu(n_tok, full_splits, taps_out, true);
     }
 
     fn runDecoderLayersGpu(
@@ -853,7 +856,8 @@ pub const GlimmerEngine = struct {
         n_tok: u32,
         full_splits: u32,
         taps_out: ?DevicePtr,
-    ) cuda.Error!void {
+        allow_cancel: bool,
+    ) (cuda.Error || error{Cancelled})!void {
         const q_dim = self.cfg.qDim();
         const kv_dim = self.cfg.kvDim();
         const h = self.cfg.hidden_size;
@@ -864,6 +868,14 @@ pub const GlimmerEngine = struct {
         var attn_norm_prefused = false;
         var layer_idx: u32 = 0;
         while (layer_idx < self.cfg.num_layers) : (layer_idx += 1) {
+            if (allow_cancel and (layer_idx & 7) == 0) {
+                if (self.active_cancel_flag) |cf| {
+                    if (cf.load(.acquire)) {
+                        try self.stream.synchronize();
+                        return error.Cancelled;
+                    }
+                }
+            }
             const lw = &self.model_weights.layers[layer_idx];
             const ll: ?*const loader_mod.LayerLoraSlots = if (lora_active)
                 &self.lora_arena.?.layers[layer_idx]

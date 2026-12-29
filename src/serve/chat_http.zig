@@ -243,6 +243,8 @@ pub fn handleChatCompletions(
     const eff_req_id = hdr_client_req_id orelse (std.mem.print(&fallback_id_buf, "req-{d}", .{req_id}) catch "");
     const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
     defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
+    var disconnect_watcher = transport.PeerDisconnectWatcher.start(stream_fd, &local_cancel_flag);
+    defer disconnect_watcher.stop();
 
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
     var req_prog = mstore.beginRequest(req_id, null);
@@ -263,7 +265,7 @@ pub fn handleChatCompletions(
         .created = created,
         .is_chat = true,
         .socket_fd = if (stream_fd >= 0) stream_fd else null,
-        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+        .cancel_flag = if (cancel_reg != null or stream_fd >= 0) &local_cancel_flag else null,
     };
     if (include_progress and model_target == .needs_load) {
         bw_storage = try req.respondStreaming(&stream_buf, .{
@@ -381,7 +383,7 @@ pub fn handleChatCompletions(
         .kv_key_strict = kv_key_strict,
         .tool_mode = tool_ctrl.mode,
         .allowed_tools = tool_ctrl.allowed_tools,
-        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+        .cancel_flag = if (cancel_reg != null or stream_fd >= 0) &local_cancel_flag else null,
         .json_schema = compiled_schema,
     };
     const gen_req: llm_backend.GenerateRequest = .{
@@ -436,6 +438,10 @@ pub fn handleChatCompletions(
 
         const stats = backend.generate(gen_req, sse_ctx.asStreamSink()) catch |err| {
             req_prog.setSink(null);
+            if (local_cancel_flag.load(.acquire)) {
+                req.head.keep_alive = false;
+                return;
+            }
             log.err("chat stream #{d} failed: {t}", .{ req_id, err });
             transport.writeSseErrorAndEnd(bw, err) catch {
                 req.head.keep_alive = false;
@@ -446,14 +452,25 @@ pub fn handleChatCompletions(
         defer if (stats.hidden_state) |h| gpa.free(h);
         req_prog.setSink(null);
 
-        const finish_str = sse_ctx.writeFinal(stats) catch {
+        const finish_str = sse_ctx.writeFinal(stats) catch |err| {
             req.head.keep_alive = false;
-            return error.WriteFailed;
+            if (local_cancel_flag.load(.acquire)) {
+                logStats("chat", true, req_id, stats);
+                recordRequestMetrics(mstore, backend, stats, true, sse_ctx.totalToolCalls(), stats.finish_reason.asStr());
+                return;
+            }
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.WriteFailed;
         };
         bw.end() catch {
             req.head.keep_alive = false;
+            if (local_cancel_flag.load(.acquire)) {
+                logStats("chat", true, req_id, stats);
+                recordRequestMetrics(mstore, backend, stats, true, sse_ctx.totalToolCalls(), finish_str);
+                return;
+            }
             return error.WriteFailed;
         };
+        if (local_cancel_flag.load(.acquire)) req.head.keep_alive = false;
         logStats("chat", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, sse_ctx.totalToolCalls(), finish_str);
     } else {
@@ -517,16 +534,25 @@ pub fn handleChatCompletions(
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try openai.formatChatResponseForModel(gpa, &out, info.model_name, req_id, created, content_to_emit, acc.reasoning.items, calls_to_emit, stats);
-        try req.respond(out.items, .{
-            .status = .ok,
-            .extra_headers = if (kv_key_missing) &transport.json_headers_kv_missing else &transport.json_headers,
-        });
         const finish_str = if (stats.finish_reason == .length)
             "length"
         else if (calls_to_emit.len > 0)
             "tool_calls"
         else
             stats.finish_reason.asStr();
+        req.respond(out.items, .{
+            .status = .ok,
+            .extra_headers = if (kv_key_missing) &transport.json_headers_kv_missing else &transport.json_headers,
+        }) catch |err| {
+            req.head.keep_alive = false;
+            if (local_cancel_flag.load(.acquire)) {
+                logStats("chat", false, req_id, stats);
+                recordRequestMetrics(mstore, backend, stats, false, @intCast(calls_to_emit.len), finish_str);
+                return;
+            }
+            return err;
+        };
+        if (local_cancel_flag.load(.acquire)) req.head.keep_alive = false;
         logStats("chat", false, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, false, @intCast(calls_to_emit.len), finish_str);
     }
@@ -607,6 +633,8 @@ pub fn handleCompletions(
     const eff_req_id = hdr_client_req_id orelse (std.mem.print(&fallback_id_buf, "req-{d}", .{req_id}) catch "");
     const cancel_handle = if (cancel_reg) |reg| reg.register(io, eff_req_id, &local_cancel_flag) else null;
     defer if (cancel_reg) |reg| reg.unregister(io, cancel_handle);
+    var disconnect_watcher = transport.PeerDisconnectWatcher.start(stream_fd, &local_cancel_flag);
+    defer disconnect_watcher.stop();
 
     const created: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
     var req_prog = mstore.beginRequest(req_id, null);
@@ -626,7 +654,7 @@ pub fn handleCompletions(
         .created = created,
         .is_chat = false,
         .socket_fd = if (stream_fd >= 0) stream_fd else null,
-        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+        .cancel_flag = if (cancel_reg != null or stream_fd >= 0) &local_cancel_flag else null,
     };
     if (include_progress and model_target == .needs_load) {
         bw_storage = try req.respondStreaming(&stream_buf, .{
@@ -718,7 +746,7 @@ pub fn handleCompletions(
         .no_disk_cache = no_disk_cache,
         .kv_key_id = payload.kv_key_id,
         .kv_key_strict = kv_key_strict,
-        .cancel_flag = if (cancel_reg != null) &local_cancel_flag else null,
+        .cancel_flag = if (cancel_reg != null or stream_fd >= 0) &local_cancel_flag else null,
     };
     const gen_req: llm_backend.GenerateRequest = .{
         .kind = .completion,
@@ -762,6 +790,10 @@ pub fn handleCompletions(
             .onDeltaFn = SseCompletionContext.onDelta,
         }) catch |err| {
             req_prog.setSink(null);
+            if (local_cancel_flag.load(.acquire)) {
+                req.head.keep_alive = false;
+                return;
+            }
             log.err("completion stream #{d} failed: {t}", .{ req_id, err });
             transport.writeSseErrorAndEnd(bw, err) catch {
                 req.head.keep_alive = false;
@@ -771,14 +803,25 @@ pub fn handleCompletions(
         };
         req_prog.setSink(null);
 
-        sse_ctx.writeFinal(stats) catch {
+        sse_ctx.writeFinal(stats) catch |err| {
             req.head.keep_alive = false;
-            return error.WriteFailed;
+            if (local_cancel_flag.load(.acquire)) {
+                logStats("cmpl", true, req_id, stats);
+                recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
+                return;
+            }
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.WriteFailed;
         };
         bw.end() catch {
             req.head.keep_alive = false;
+            if (local_cancel_flag.load(.acquire)) {
+                logStats("cmpl", true, req_id, stats);
+                recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
+                return;
+            }
             return error.WriteFailed;
         };
+        if (local_cancel_flag.load(.acquire)) req.head.keep_alive = false;
         logStats("cmpl", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, 0, stats.finish_reason.asStr());
     } else {
@@ -797,10 +840,19 @@ pub fn handleCompletions(
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         try openai.formatCompletionResponseForModel(gpa, &out, info.model_name, req_id, created, acc.content.items, stats);
-        try req.respond(out.items, .{
+        req.respond(out.items, .{
             .status = .ok,
             .extra_headers = if (kv_key_missing) &transport.json_headers_kv_missing else &transport.json_headers,
-        });
+        }) catch |err| {
+            req.head.keep_alive = false;
+            if (local_cancel_flag.load(.acquire)) {
+                logStats("cmpl", false, req_id, stats);
+                recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());
+                return;
+            }
+            return err;
+        };
+        if (local_cancel_flag.load(.acquire)) req.head.keep_alive = false;
         logStats("cmpl", false, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, false, 0, stats.finish_reason.asStr());
     }

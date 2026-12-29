@@ -201,6 +201,7 @@ pub fn launchScalarMoePrefillWaves(
 /// When free backbone slabs remain (`direct_promote_budget > 0`), issues an in-stream
 /// `copyDtoDAsync` (936 GB/s HBM, zero extra mmap/repack/PCIe traffic) from
 /// `ws.d_stream_slabs[slot]` directly into a free `eng.slab_pool` slot!
+/// Returns `true` when all experts complete, or `false` if aborted early via `cancel_flag` (`#204`).
 pub fn launchStreamedColdExperts(
     eng: *NemoChonkEngine,
     ws: *PrefillWorkspace,
@@ -209,9 +210,10 @@ pub fn launchStreamedColdExperts(
     n_uniq_hot: u32,
     n_stream: u32,
     direct_promote_budget: u32,
+    cancel_flag: ?*const std.atomic.Value(bool),
     stats: *PrefillStats,
-) cuda.Error!void {
-    if (n_stream == 0) return;
+) cuda.Error!bool {
+    if (n_stream == 0) return true;
 
     const h_base = ws.host_buf[ws.h_hot_off..];
     const h_offsets: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, h_base[ws.o_rel_hot_offsets..][0 .. (num_experts + 1) * 4]));
@@ -219,6 +221,7 @@ pub fn launchStreamedColdExperts(
 
     var promoted_here: u32 = 0;
     for (0..n_stream) |s| {
+        if (cancel_flag) |cf| if (cf.load(.acquire)) return false;
         const slot = s & (num_stream_slabs - 1);
         try eng.stream.waitEvent(ws.ev_h2d_done[slot]);
 
@@ -248,6 +251,7 @@ pub fn launchStreamedColdExperts(
             try stageAndCopyColdExpert(eng, ws, moe_slot, s + num_stream_slabs, stats);
         }
     }
+    return true;
 }
 
 /// Launches wave-tiled GPU Hot-Expert (`MXFP4` or `g8i8`) `w1 -> quant/rht256 -> w2`

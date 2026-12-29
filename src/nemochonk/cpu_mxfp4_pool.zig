@@ -363,6 +363,7 @@ pub const CpuMxfp4Pool = struct {
     prefill_jobs: []const ColdPrefillJob = &.{},
     prefill_toks: []const u16 = &.{},
     prefill_weights: []const f32 = &.{},
+    prefill_cancel_flag: ?*const std.atomic.Value(bool) = null,
 
     /// Spawns `num_threads` persistent workers (`0` auto-selects `min(cpus - 1, 8)`).
     pub fn init(gpa: Allocator, io: std.Io, num_threads: usize) (Allocator.Error || std.Thread.SpawnError)!*CpuMxfp4Pool {
@@ -496,14 +497,31 @@ pub const CpuMxfp4Pool = struct {
         flat_toks: []const u16,
         flat_weights: []const f32,
     ) void {
+        self.dispatchPrefillWithCancel(x_ins, cold_jobs, flat_toks, flat_weights, null);
+    }
+
+    /// Launches deduplicated arbitrary-batch (`1..max_toks`) cold-expert prefill
+    /// computation asynchronously with an optional cooperative `cancel_flag` (`#204`).
+    /// Caller keeps `x_ins`, `cold_jobs`, `flat_toks`, `flat_weights`, and
+    /// `cancel_flag` alive until `waitPrefill()` returns!
+    pub fn dispatchPrefillWithCancel(
+        self: *CpuMxfp4Pool,
+        x_ins: []const [latent_dim]f32,
+        cold_jobs: []const ColdPrefillJob,
+        flat_toks: []const u16,
+        flat_weights: []const f32,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) void {
         std.debug.assert(!self.in_flight);
         const ps = self.prefill_scratch.?;
         std.debug.assert(x_ins.len >= 1 and x_ins.len <= ps.max_toks);
         self.job_mode = .prefill;
         self.n_batch_toks = x_ins.len;
         self.n_jobs = cold_jobs.len;
+        self.prefill_cancel_flag = cancel_flag;
         if (cold_jobs.len == 0) {
             for (0..x_ins.len) |t| @memset(&ps.out_acc[t], 0.0);
+            self.prefill_cancel_flag = null;
             return;
         }
         self.prefill_x_ins = x_ins;
@@ -523,6 +541,11 @@ pub const CpuMxfp4Pool = struct {
         }
     }
 
+    inline fn isPrefillCancelled(self: *const CpuMxfp4Pool) bool {
+        const cf = self.prefill_cancel_flag orelse return false;
+        return cf.load(.acquire);
+    }
+
     /// Blocks until the dispatched 1-token job finishes and returns `&out_acc[0]`.
     pub fn wait(self: *CpuMxfp4Pool) *const [latent_dim]f32 {
         return &self.waitBatch()[0];
@@ -537,6 +560,7 @@ pub const CpuMxfp4Pool = struct {
     /// Blocks until the dispatched prefill job finishes and returns `out_acc[0..n_tok]`.
     pub fn waitPrefill(self: *CpuMxfp4Pool) []const [latent_dim]f32 {
         self.waitDone();
+        self.prefill_cancel_flag = null;
         return self.prefill_scratch.?.out_acc[0..self.n_batch_toks];
     }
 
@@ -602,6 +626,7 @@ pub const CpuMxfp4Pool = struct {
             for (my_out) |*row| @memset(row, 0.0);
 
             while (true) {
+                if (self.isPrefillCancelled()) break;
                 const j = self.prefill_next_job.fetchAdd(1, .monotonic);
                 if (j >= n_jobs) break;
                 const job = self.prefill_jobs[j];
@@ -618,17 +643,19 @@ pub const CpuMxfp4Pool = struct {
             self.workerBarrier(nw, &bar_target);
 
             // 3a. Parallel reduction of `w_out_acc[0..nw]` into `ps.out_acc[0..n_tok]`
-            for (qt_start..qt_end) |t| {
-                const dst = &ps.out_acc[t];
-                const src0 = &ps.w_out_acc[t];
-                @memcpy(dst, src0);
-                for (1..self.n_workers) |w| {
-                    const src = &ps.w_out_acc[w * ps.max_toks + t];
-                    var k: usize = 0;
-                    while (k < latent_dim) : (k += 8) {
-                        const a: @Vector(8, f32) = dst[k..][0..8].*;
-                        const b: @Vector(8, f32) = src[k..][0..8].*;
-                        dst[k..][0..8].* = a + b;
+            if (!self.isPrefillCancelled()) {
+                for (qt_start..qt_end) |t| {
+                    const dst = &ps.out_acc[t];
+                    const src0 = &ps.w_out_acc[t];
+                    @memcpy(dst, src0);
+                    for (1..self.n_workers) |w| {
+                        const src = &ps.w_out_acc[w * ps.max_toks + t];
+                        var k: usize = 0;
+                        while (k < latent_dim) : (k += 8) {
+                            const a: @Vector(8, f32) = dst[k..][0..8].*;
+                            const b: @Vector(8, f32) = src[k..][0..8].*;
+                            dst[k..][0..8].* = a + b;
+                        }
                     }
                 }
             }
@@ -687,6 +714,7 @@ pub const CpuMxfp4Pool = struct {
             for (my_out) |*row| @memset(row, 0.0);
 
             while (true) {
+                if (self.isPrefillCancelled()) break;
                 const j = self.prefill_next_job.fetchAdd(1, .monotonic);
                 if (j >= n_jobs) break;
                 const job = self.prefill_jobs[j];
@@ -703,16 +731,18 @@ pub const CpuMxfp4Pool = struct {
             self.workerBarrier(nw, &bar_target);
 
             // 3a. Parallel reduction of `w_out_acc[0..nw]` into `ps.out_acc[0..n_tok]`
-            for (qt_start..qt_end) |t| {
-                const dst = &ps.out_acc[t];
-                @memcpy(dst, &ps.w_out_acc[t]);
-                for (1..self.n_workers) |w| {
-                    const src = &ps.w_out_acc[w * ps.max_toks + t];
-                    var k: usize = 0;
-                    while (k < latent_dim) : (k += 8) {
-                        const a: @Vector(8, f32) = dst[k..][0..8].*;
-                        const b: @Vector(8, f32) = src[k..][0..8].*;
-                        dst[k..][0..8].* = a + b;
+            if (!self.isPrefillCancelled()) {
+                for (qt_start..qt_end) |t| {
+                    const dst = &ps.out_acc[t];
+                    @memcpy(dst, &ps.w_out_acc[t]);
+                    for (1..self.n_workers) |w| {
+                        const src = &ps.w_out_acc[w * ps.max_toks + t];
+                        var k: usize = 0;
+                        while (k < latent_dim) : (k += 8) {
+                            const a: @Vector(8, f32) = dst[k..][0..8].*;
+                            const b: @Vector(8, f32) = src[k..][0..8].*;
+                            dst[k..][0..8].* = a + b;
+                        }
                     }
                 }
             }
@@ -1050,4 +1080,78 @@ test "CpuMxfp4Pool dispatchPrefill matches single-token dispatch for cnt > 4 and
             for (0..latent_dim) |d| try std.testing.expectApproxEqAbs(ref[d], got_all[t][d], 1e-4);
         }
     }
+}
+
+test "CpuMxfp4Pool dispatchPrefillWithCancel aborts cleanly without deadlock and remains reusable (#204)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var prng: std.Random.DefaultPrng = .init(0x204_cafe);
+    const rng = prng.random();
+
+    const n_exp: usize = 4; // >= 2 workers -> exercises work-stealing cancel path
+    const n_tok: usize = 8;
+
+    var w1_qs: [n_exp][]u8 = undefined;
+    var w1_ss: [n_exp][]u8 = undefined;
+    var w2_qs: [n_exp][]u8 = undefined;
+    var w2_ss: [n_exp][]u8 = undefined;
+    var inited: usize = 0;
+    errdefer for (0..inited) |i| {
+        gpa.free(w1_qs[i]);
+        gpa.free(w1_ss[i]);
+        gpa.free(w2_qs[i]);
+        gpa.free(w2_ss[i]);
+    };
+    for (0..n_exp) |i| {
+        w1_qs[i] = try gpa.alloc(u8, hidden_dim * 384);
+        w1_ss[i] = try gpa.alloc(u8, hidden_dim * 24);
+        w2_qs[i] = try gpa.alloc(u8, latent_dim * 2048);
+        w2_ss[i] = try gpa.alloc(u8, latent_dim * 128);
+        inited = i + 1;
+        rng.bytes(w1_qs[i]);
+        rng.bytes(w2_qs[i]);
+        for (w1_ss[i]) |*s| s.* = 122 + rng.uintLessThan(u8, 4);
+        for (w2_ss[i]) |*s| s.* = 122 + rng.uintLessThan(u8, 4);
+    }
+    defer for (0..n_exp) |i| {
+        gpa.free(w1_qs[i]);
+        gpa.free(w1_ss[i]);
+        gpa.free(w2_qs[i]);
+        gpa.free(w2_ss[i]);
+    };
+
+    const x_ins = try gpa.alloc([latent_dim]f32, n_tok);
+    defer gpa.free(x_ins);
+    for (x_ins) |*row| {
+        for (row) |*v| v.* = rng.floatNorm(f32) * 0.25;
+    }
+
+    const flat_toks = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const flat_wts = [_]f32{ 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 };
+    const pjobs = [_]ColdPrefillJob{
+        .{ .w1_q = w1_qs[0].ptr, .w1_s = w1_ss[0].ptr, .w2_q = w2_qs[0].ptr, .w2_s = w2_ss[0].ptr, .offset = 0, .count = 2 },
+        .{ .w1_q = w1_qs[1].ptr, .w1_s = w1_ss[1].ptr, .w2_q = w2_qs[1].ptr, .w2_s = w2_ss[1].ptr, .offset = 2, .count = 2 },
+        .{ .w1_q = w1_qs[2].ptr, .w1_s = w1_ss[2].ptr, .w2_q = w2_qs[2].ptr, .w2_s = w2_ss[2].ptr, .offset = 4, .count = 2 },
+        .{ .w1_q = w1_qs[3].ptr, .w1_s = w1_ss[3].ptr, .w2_q = w2_qs[3].ptr, .w2_s = w2_ss[3].ptr, .offset = 6, .count = 2 },
+    };
+
+    var pool = try CpuMxfp4Pool.init(gpa, io, 2);
+    defer pool.deinit();
+    try pool.ensurePrefillCapacity(n_tok);
+
+    // 1. Pre-cancelled dispatch must abort before stealing any job and finish waitPrefill cleanly.
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    pool.dispatchPrefillWithCancel(x_ins, &pjobs, &flat_toks, &flat_wts, &cancel_flag);
+    _ = pool.waitPrefill();
+    try std.testing.expectEqual(@as(usize, 0), pool.prefill_next_job.load(.acquire));
+
+    // 2. Subsequent non-cancelled dispatch must execute normally and match single-token reference.
+    pool.dispatchPrefill(x_ins, &pjobs, &flat_toks, &flat_wts);
+    const got_all = try gpa.dupe([latent_dim]f32, pool.waitPrefill());
+    defer gpa.free(got_all);
+
+    const c0 = ColdJob{ .w1_q = w1_qs[0].ptr, .w1_s = w1_ss[0].ptr, .w2_q = w2_qs[0].ptr, .w2_s = w2_ss[0].ptr, .weight = 0.5 };
+    pool.dispatch(&x_ins[0], &.{c0});
+    const ref0 = pool.wait();
+    for (0..latent_dim) |d| try std.testing.expectApproxEqAbs(ref0[d], got_all[0][d], 1e-4);
 }

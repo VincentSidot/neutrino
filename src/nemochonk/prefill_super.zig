@@ -8,6 +8,7 @@
 //! (`dim_latent = 768`), cold MXFP4 expert streaming is amortized `2x–4x` while
 //! shrinking `PrefillWorkspace` VRAM (`4096` fits in `~425 MiB` < old `2048` `495 MiB`!).
 
+const std = @import("std");
 const cuda = @import("cuda");
 const engine_mod = @import("engine.zig");
 const loader_mod = @import("loader.zig");
@@ -66,6 +67,7 @@ pub fn runMoePrologueSubBatched(
 
 /// Sub-batches GDP or NoPE Sparse MQA Mixer + `wide_write_batch` in tiles of `ws.sub_cap`.
 /// Strictly preserves recurrent GDP state order and causal MQA KV visibility (`100%` bit-exact).
+/// Returns `true` when all sub-batches complete, or `false` if aborted early via `cancel_flag` (`#204`).
 pub fn runMixerSubBatched(
     eng: *NemoChonkEngine,
     ws: *PrefillWorkspace,
@@ -73,10 +75,12 @@ pub fn runMixerSubBatched(
     sp: BlockSpec,
     chunk_pos0: u32,
     n_tok: usize,
-) cuda.Error!void {
+    cancel_flag: ?*const std.atomic.Value(bool),
+) cuda.Error!bool {
     const sub_cap: usize = @intCast(ws.sub_cap);
     var sub0: usize = 0;
     while (sub0 < n_tok) {
+        if (cancel_flag) |cf| if (cf.load(.acquire)) return false;
         const cur: usize = @min(sub_cap, n_tok - sub0);
         const cur_u32: u32 = @intCast(cur);
         const sub_pos0: u32 = chunk_pos0 + @as(u32, @intCast(sub0));
@@ -129,18 +133,22 @@ pub fn runMixerSubBatched(
 
         sub0 += cur;
     }
+    return true;
 }
 
 /// Sub-batches Dense FFN (`w1 -> quant -> w2 -> wide_write`) in tiles of `ws.sub_cap`.
+/// Returns `true` when all sub-batches complete, or `false` if aborted early via `cancel_flag` (`#204`).
 pub fn runDenseFfnSubBatched(
     eng: *NemoChonkEngine,
     ws: *PrefillWorkspace,
     bw: BlockWeights,
     n_tok: usize,
-) cuda.Error!void {
+    cancel_flag: ?*const std.atomic.Value(bool),
+) cuda.Error!bool {
     const sub_cap: usize = @intCast(ws.sub_cap);
     var sub0: usize = 0;
     while (sub0 < n_tok) {
+        if (cancel_flag) |cf| if (cf.load(.acquire)) return false;
         const cur: usize = @min(sub_cap, n_tok - sub0);
         const cur_u32: u32 = @intCast(cur);
         const d_streams_sub = ws.d_streams + sub0 * 3 * dim * 4;
@@ -161,6 +169,7 @@ pub fn runDenseFfnSubBatched(
 
         sub0 += cur;
     }
+    return true;
 }
 
 /// Sub-batches post-MoE Shared Expert (`shared_w1/w2`) + Routed Epilogue (`latent_norm + up_proj`)

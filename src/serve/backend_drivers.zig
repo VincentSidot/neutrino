@@ -457,7 +457,14 @@ pub const SingleSlotBase = struct {
             const front_now = if (in_ring) (self.waiter_len > 0 and self.waiters[0] == my_ticket) else (self.waiter_len == 0);
             if (!self.slot_busy and front_now) continue;
             if (cancel_flag) |cf| if (cf.load(.acquire)) continue;
-            self.queue_cond.waitUncancelable(self.io, &self.queue_mu);
+            self.queue_cond.waitTimeout(self.io, &self.queue_mu, .{
+                .duration = .{
+                    .raw = std.Io.Duration.fromMilliseconds(25),
+                    .clock = .awake,
+                },
+            }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
         }
     }
 
@@ -491,10 +498,15 @@ pub const SingleSlotBase = struct {
         self.queue_mu.unlock(self.io);
     }
 
-    /// Signals cooperative cancellation for an active request, returning `true` if busy.
+    /// Signals cooperative cancellation for an active or queued request, returning `true` if busy.
     pub fn cancelActive(self: *SingleSlotBase) bool {
-        if (self.active_requests.load(.acquire) == 0) return false;
-        self.cancel_requested.store(true, .release);
+        const had_active = self.active_requests.load(.acquire) > 0;
+        const had_queued = self.queued_requests.load(.acquire) > 0;
+        if (!had_active and !had_queued) return false;
+        if (had_active) self.cancel_requested.store(true, .release);
+        self.queue_mu.lockUncancelable(self.io);
+        self.queue_cond.broadcast(self.io);
+        self.queue_mu.unlock(self.io);
         return true;
     }
 

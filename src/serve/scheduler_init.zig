@@ -294,8 +294,11 @@ pub fn init(
 
     const t_vis0 = std.Io.Clock.awake.now(io);
     const mem_info = try cuda.memInfo();
+    // Cap auto default prefill chunk at 512 (a pre-captured rung in `common.computeGraphSizes`)
+    // so Qwen4 prefill cancellation stays < 200 ms (#204), while honoring explicit config values.
+    const default_chunk: u32 = @min(@as(u32, prefill_rows), @as(u32, 512));
     const clamped_chunk: u32 = if (config.prefill_chunk == 0)
-        prefill_rows
+        default_chunk
     else
         @max(1, @min(config.prefill_chunk, prefill_rows));
 

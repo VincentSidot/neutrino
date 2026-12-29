@@ -148,6 +148,34 @@ fn align256(v: usize) usize {
     return (v + 255) & ~@as(usize, 255);
 }
 
+inline fn isCancelled(flag: ?*const std.atomic.Value(bool)) bool {
+    const f = flag orelse return false;
+    return f.load(.acquire);
+}
+
+fn drainCancelledChunk(
+    eng: *NemoChonkEngine,
+    ws: *PrefillWorkspace,
+    n_cold_jobs: *usize,
+    stats: *PrefillStats,
+    t0: i96,
+) cuda.Error!PrefillStats {
+    if (n_cold_jobs.* > 0) {
+        _ = eng.cpu_pool.waitPrefill();
+        n_cold_jobs.* = 0;
+    }
+    try ws.copy_stream.synchronize();
+    try eng.stream.synchronize();
+    ws.h2d_armed = @splat(false);
+    ws.comp_armed = @splat(false);
+    eng.syncSlabTelemetry();
+    try eng.dsa_state.reset();
+    stats.cancelled = true;
+    const t1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
+    stats.total_ns = t1 - t0;
+    return stats.*;
+}
+
 /// Reusable GPU + pinned-host + CPU-routing scratch workspace for batched prefill.
 /// Lazily allocated on first `prefillBatched` call and freed by `NemoChonkEngine.deinit`.
 pub const PrefillWorkspace = struct {
@@ -541,6 +569,7 @@ fn routeAndDispatchPrefillMoE(
     top_weights: []const f32,
     routed_in: []const [768]f32,
     promote_len: *usize,
+    cancel_flag: ?*const std.atomic.Value(bool),
     stats: *PrefillStats,
 ) cuda.Error!struct { n_uniq_hot: u32, n_stream: u32, n_cold_jobs: usize } {
     // Gentle bounded decay per prefill chunk so multi-chunk prefills of the same
@@ -767,11 +796,12 @@ fn routeAndDispatchPrefillMoE(
 
     // DISPATCH CPU COLD EXPERTS IMMEDIATELY — OVERLAPS WITH ATTENTION + SHARED + HOT GPU + STREAMED COLD!
     if (n_cold_cpu > 0) {
-        eng.cpu_pool.dispatchPrefill(
+        eng.cpu_pool.dispatchPrefillWithCancel(
             routed_in,
             ws.cold_jobs[0..n_cold_cpu],
             ws.cold_toks[0..cold_slot_cur],
             ws.cold_weights[0..cold_slot_cur],
+            cancel_flag,
         );
     }
 
@@ -893,11 +923,9 @@ pub fn prefillBatched(
     }
 
     while (offset < prompt_ids.len) {
-        if (cfg.cancel_flag) |flag| {
-            if (flag.load(.acquire)) {
-                stats.cancelled = true;
-                break;
-            }
+        if (isCancelled(cfg.cancel_flag)) {
+            stats.cancelled = true;
+            break;
         }
         const n_tok: usize = @min(@as(usize, eff_chunk_cap), prompt_ids.len - offset);
         const r_u32: u32 = @intCast(n_tok);
@@ -914,6 +942,10 @@ pub fn prefillBatched(
             const sub_cap: usize = @intCast(ws.sub_cap);
             var sub0: usize = 0;
             while (sub0 < n_tok) {
+                if (isCancelled(cfg.cancel_flag)) {
+                    var no_cold: usize = 0;
+                    return drainCancelledChunk(eng, ws, &no_cold, &stats, t0);
+                }
                 const cur: usize = @min(sub_cap, n_tok - sub0);
                 const emb_dst: [][dim]f32 = @alignCast(std.mem.bytesAsSlice([dim]f32, ws.host_buf[ws.h_emb_off..][0 .. cur * dim * 4]));
                 fillEmbedChunk(eng, chunk_toks[sub0 .. sub0 + cur], emb_dst, cfg.vision, &vision_cursor);
@@ -931,6 +963,10 @@ pub fn prefillBatched(
 
         // 2. Run all 40 decoder blocks
         for (eng.ckpt.blocks, 0..) |bw, bi| {
+            if (isCancelled(cfg.cancel_flag)) {
+                var no_cold: usize = 0;
+                return drainCancelledChunk(eng, ws, &no_cold, &stats, t0);
+            }
             const sp = bw.spec;
             var n_uniq_hot: u32 = 0;
             var n_stream: u32 = 0;
@@ -948,6 +984,9 @@ pub fn prefillBatched(
                 const dtoh_bytes = ws.o_rel_routed_in + rin_bytes;
                 try cuda.memory.copyDtoHAsync(ws.host_buf[ws.h_dtoh_off..][0..dtoh_bytes], ws.d_top_ids, eng.stream);
                 try eng.stream.synchronize();
+                if (isCancelled(cfg.cancel_flag)) {
+                    return drainCancelledChunk(eng, ws, &n_cold_jobs, &stats, t0);
+                }
 
                 const d_base = ws.host_buf[ws.h_dtoh_off..];
                 const top_ids: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, d_base[0 .. n_tok * 10 * 4]));
@@ -965,6 +1004,7 @@ pub fn prefillBatched(
                     top_wts,
                     routed_in,
                     &promote_len,
+                    cfg.cancel_flag,
                     &stats,
                 );
                 n_uniq_hot = route.n_uniq_hot;
@@ -975,6 +1015,9 @@ pub fn prefillBatched(
                 // PCIe DMA overlaps with the entire GDP/MQA Mixer + Hot GPU MoE!
                 const prefill_n = @min(@as(usize, n_stream), num_stream_slabs);
                 for (0..prefill_n) |s| {
+                    if (isCancelled(cfg.cancel_flag)) {
+                        return drainCancelledChunk(eng, ws, &n_cold_jobs, &stats, t0);
+                    }
                     try prefill_moe.stageAndCopyColdExpert(eng, ws, sp.moe_slot, s, &stats);
                 }
                 if (cfg.profile_stages) {
@@ -985,7 +1028,9 @@ pub fn prefillBatched(
 
             // --- B. Mixer (GDP linear attention or NoPE MQA, sub-batched at `ws.sub_cap`) ---
             const tm_0 = if (cfg.profile_stages) std.Io.Clock.awake.now(eng.io).nanoseconds else 0;
-            try prefill_super.runMixerSubBatched(eng, ws, bw, sp, chunk_pos0, n_tok);
+            if (!try prefill_super.runMixerSubBatched(eng, ws, bw, sp, chunk_pos0, n_tok, cfg.cancel_flag)) {
+                return drainCancelledChunk(eng, ws, &n_cold_jobs, &stats, t0);
+            }
             if (cfg.profile_stages) {
                 try eng.stream.synchronize();
                 const tm_1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
@@ -998,7 +1043,9 @@ pub fn prefillBatched(
             // --- C. FFN (Dense or Super-Chunk Hot/Streamed MoE + CPU join + Sub-batched Shared & Epilogue) ---
             if (sp.ffn == .dense) {
                 const tf0 = if (cfg.profile_stages) std.Io.Clock.awake.now(eng.io).nanoseconds else 0;
-                try prefill_super.runDenseFfnSubBatched(eng, ws, bw, n_tok);
+                if (!try prefill_super.runDenseFfnSubBatched(eng, ws, bw, n_tok, cfg.cancel_flag)) {
+                    return drainCancelledChunk(eng, ws, &n_cold_jobs, &stats, t0);
+                }
                 if (cfg.profile_stages) {
                     try eng.stream.synchronize();
                     const tf1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
@@ -1022,7 +1069,9 @@ pub fn prefillBatched(
                         @max(@as(u32, 1), free_slabs_at_start / @as(u32, num_moe_blocks))
                     else
                         0;
-                    try prefill_moe.launchStreamedColdExperts(eng, ws, sp.moe_slot, r_u32, n_uniq_hot, n_stream, direct_budget, &stats);
+                    if (!try prefill_moe.launchStreamedColdExperts(eng, ws, sp.moe_slot, r_u32, n_uniq_hot, n_stream, direct_budget, cfg.cancel_flag, &stats)) {
+                        return drainCancelledChunk(eng, ws, &n_cold_jobs, &stats, t0);
+                    }
                 }
                 if (cfg.profile_stages) {
                     try eng.stream.synchronize();
@@ -1038,6 +1087,9 @@ pub fn prefillBatched(
                     const t_w1 = std.Io.Clock.awake.now(eng.io).nanoseconds;
                     if (t_w1 > t_w0) stats.cpu_wait_us += @intCast(@divTrunc(t_w1 - t_w0, 1000));
                     n_cold_jobs = 0;
+                    if (isCancelled(cfg.cancel_flag)) {
+                        return drainCancelledChunk(eng, ws, &n_cold_jobs, &stats, t0);
+                    }
                     const cpu_bytes = n_tok * 768 * 4;
                     @memcpy(ws.host_buf[ws.h_cpu_off..][0..cpu_bytes], std.mem.sliceAsBytes(cpu_acc));
                     try cuda.memory.copyHtoDAsync(ws.d_cpu_acc, ws.host_buf[ws.h_cpu_off..][0..cpu_bytes], eng.stream);
@@ -1083,6 +1135,10 @@ pub fn prefillBatched(
 
         // 2b. Optional DFlash-2 context KV ingestion for this chunk (`#151`).
         if (cfg.dflash_taps) |sink| {
+            if (isCancelled(cfg.cancel_flag)) {
+                var no_cold: usize = 0;
+                return drainCancelledChunk(eng, ws, &no_cold, &stats, t0);
+            }
             try eng.stream.synchronize();
             const slot_stride_bytes: usize = @as(usize, sink.max_tokens) * dim * 4;
             var tap_ptrs: [dflash_hooks.num_taps]DevicePtr = undefined;
@@ -1094,6 +1150,10 @@ pub fn prefillBatched(
 
         // 3. Optional batched MTP KV cache population for this chunk (sub-batched at `ws.sub_cap`)
         if (cfg.populate_mtp) {
+            if (isCancelled(cfg.cancel_flag)) {
+                var no_cold: usize = 0;
+                return drainCancelledChunk(eng, ws, &no_cold, &stats, t0);
+            }
             try prefill_super.runMtpPopulateSubBatched(
                 eng,
                 ws,
@@ -1108,6 +1168,10 @@ pub fn prefillBatched(
 
         // 4. Final token readout + LM Head + GPU Argmax (ONLY on the last token of the final chunk!)
         if (is_last_chunk and (cfg.compute_last_logits or cfg.capture_final_norm != null or cfg.capture_logits != null)) {
+            if (isCancelled(cfg.cancel_flag)) {
+                var no_cold: usize = 0;
+                return drainCancelledChunk(eng, ws, &no_cold, &stats, t0);
+            }
             const last_streams = ws.d_streams + (n_tok - 1) * 3 * dim * 4;
             try cuda.launch(eng.k.wide_read_norm_q8, .{
                 .grid = .{ .x = 1 },
@@ -1156,6 +1220,10 @@ pub fn prefillBatched(
         //      a multi-second synchronous `promoteListPipelined`! Instead rank remaining
         //      cold candidates descending by hit count and enqueue them into the
         //      zero-stall async queue (`pumpAsync` fills free slabs seamlessly during decode).
+        if (isCancelled(cfg.cancel_flag)) {
+            var no_cold: usize = 0;
+            return drainCancelledChunk(eng, ws, &no_cold, &stats, t0);
+        }
         if (eng.cfg.enable_promotion and eng.num_slabs > 0) {
             if (promote_len > 0) {
                 if (!eng.cfg.async_promotion) {

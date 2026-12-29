@@ -10,8 +10,72 @@ const device = @import("device.zig");
 const memory = @import("memory.zig");
 const stream_mod = @import("stream.zig");
 
-/// Hard card-wide VRAM safety ceiling (`22 GiB`) matching `AGENTS.md` machine safety.
-pub const default_vram_ceiling_bytes: u64 = 22 * 1024 * 1024 * 1024;
+const log = std.log.scoped(.cuda);
+
+/// Fallback highest allowed VRAM limit in MiB when the GPU cannot be queried (`22 GiB`, `#192`).
+pub const fallback_vram_max_mib: u64 = 22 * 1024;
+/// Fallback default starting VRAM ceiling in MiB when the GPU cannot be queried (`#192`).
+pub const fallback_vram_ceiling_mib: u64 = 22_000;
+/// Single canonical margin kept below `card_total_mib` for `vram_max` (`#192`).
+pub const vram_max_margin_mib: u64 = 512;
+/// Single canonical margin kept below `card_total_mib` for default `vram_ceiling` (`#192`).
+pub const vram_ceiling_margin_mib: u64 = 1024;
+/// Fallback card-wide VRAM safety ceiling in bytes; `checkVramCeiling` resolves this dynamically
+/// against `card_total_mib - vram_max_margin_mib` when a CUDA context is active (`#192`).
+pub const default_vram_ceiling_bytes: u64 = fallback_vram_max_mib * 1024 * 1024;
+
+/// Resolved `(vram_max_mib, vram_ceiling_mib)` derived from the GPU and optional user overrides (`#192`).
+pub const ResolvedVramLimits = struct {
+    vram_max_mib: u64,
+    vram_ceiling_mib: u64,
+};
+
+/// Resolves `(vram_max_mib, vram_ceiling_mib)` from `card_total_mib` (`null` if unreadable) and
+/// optional explicit overrides (`#192`):
+/// 1. `vram_max` unset -> `card_total_mib - 512` (or `22528` fallback when unreadable).
+/// 2. `vram_max` explicit -> obeyed, clamped never above `card_total_mib` when readable.
+/// 3. `vram_ceiling` unset -> `min(card_total_mib - 1024, vram_max)` (or `min(22000, vram_max)`).
+/// 4. `vram_ceiling` explicit -> obeyed (auto-raising unset `vram_max` up to `card_total_mib`,
+///    and clamped never above `vram_max`).
+pub fn resolveCardVramLimits(
+    card_total_mib: ?u64,
+    explicit_vram_max: ?u64,
+    explicit_vram_ceiling: ?u64,
+) ResolvedVramLimits {
+    const min_limit: u64 = 1024;
+    var vmax: u64 = if (explicit_vram_max) |m|
+        if (card_total_mib) |tot| @min(m, tot) else m
+    else if (card_total_mib) |tot|
+        if (tot > vram_max_margin_mib + min_limit) tot - vram_max_margin_mib else tot -| vram_max_margin_mib
+    else
+        fallback_vram_max_mib;
+
+    const default_ceil: u64 = if (card_total_mib) |tot|
+        if (tot > vram_ceiling_margin_mib + min_limit) tot - vram_ceiling_margin_mib else tot -| vram_ceiling_margin_mib
+    else
+        fallback_vram_ceiling_mib;
+
+    var vceil: u64 = explicit_vram_ceiling orelse default_ceil;
+    if (explicit_vram_max == null and vceil > vmax) {
+        vmax = if (card_total_mib) |tot| @min(vceil, tot) else vceil;
+    }
+    if (vceil > vmax) vceil = vmax;
+    return .{ .vram_max_mib = vmax, .vram_ceiling_mib = vceil };
+}
+
+/// Probes `card_total_mib` (`cuMemGetInfo().total >> 20`) from the active CUDA context or a
+/// temporary device-0 context at startup. Returns `null` if the card cannot be read (`#192`).
+pub fn probeCardTotalMib() ?u64 {
+    if (device.memInfo()) |mi| return mi.total >> 20 else |err| {
+        log.debug("probeCardTotalMib active ctx query skipped ({t}); creating probe ctx", .{err});
+    }
+    device.init() catch return null;
+    const dev = device.Device.get(0) catch return null;
+    var ctx = device.Context.create(dev, .{}) catch return null;
+    defer ctx.destroy() catch |err| log.debug("probeCardTotalMib ctx destroy failed: {t}", .{err});
+    const mi = device.memInfo() catch return null;
+    return mi.total >> 20;
+}
 
 /// Default total pinned staging budget (`32 MiB`, split into `2 x 16 MiB`
 /// double-buffered async slots) for file-to-GPU weight streaming (`#86`).
@@ -72,9 +136,16 @@ pub fn usedVramBytes() driver.Error!u64 {
 }
 
 /// Verifies `used_vram + need_bytes <= ceiling_bytes`, returning `error.VramLimitExceeded` otherwise.
+/// When `ceiling_bytes` is `0` or `default_vram_ceiling_bytes`, resolves the limit dynamically
+/// from `card_total_mib - vram_max_margin_mib` (`#192`).
 pub fn checkVramCeiling(ceiling_bytes: u64, need_bytes: u64) CeilingError!void {
-    const used = try usedVramBytes();
-    if (used + need_bytes > ceiling_bytes) return error.VramLimitExceeded;
+    const mi = try device.memInfo();
+    const used = mi.total - mi.free;
+    const eff_ceiling: u64 = if (ceiling_bytes == 0 or ceiling_bytes == default_vram_ceiling_bytes)
+        resolveCardVramLimits(mi.total >> 20, null, null).vram_max_mib << 20
+    else
+        @min(ceiling_bytes, mi.total);
+    if (used + need_bytes > eff_ceiling) return error.VramLimitExceeded;
 }
 
 /// One contiguous byte span to copy from a weight file into a device allocation.
@@ -296,4 +367,41 @@ test "ResourceHook forwards acquire and release calls" {
     hook.release(false);
     try std.testing.expectEqual(@as(u32, 2), mock.released);
     try std.testing.expect(!mock.last_stay);
+}
+
+test "resolveCardVramLimits adapts to 24122, 16000, 8000 MiB cards, unreadable card, and explicit overrides (#192)" {
+    // RTX 3090 (24122 MiB reported by CUDA): max = 23610, ceiling = 23098.
+    const r3090 = resolveCardVramLimits(24_122, null, null);
+    try std.testing.expectEqual(@as(u64, 23_610), r3090.vram_max_mib);
+    try std.testing.expectEqual(@as(u64, 23_098), r3090.vram_ceiling_mib);
+
+    // 16000 MiB card: max = 15488, ceiling = 14976.
+    const r16g = resolveCardVramLimits(16_000, null, null);
+    try std.testing.expectEqual(@as(u64, 15_488), r16g.vram_max_mib);
+    try std.testing.expectEqual(@as(u64, 14_976), r16g.vram_ceiling_mib);
+
+    // 8000 MiB card: max = 7488, ceiling = 6976.
+    const r8g = resolveCardVramLimits(8_000, null, null);
+    try std.testing.expectEqual(@as(u64, 7_488), r8g.vram_max_mib);
+    try std.testing.expectEqual(@as(u64, 6_976), r8g.vram_ceiling_mib);
+
+    // Unreadable card -> fallback defaults (22528 / 22000).
+    const r_null = resolveCardVramLimits(null, null, null);
+    try std.testing.expectEqual(@as(u64, 22_528), r_null.vram_max_mib);
+    try std.testing.expectEqual(@as(u64, 22_000), r_null.vram_ceiling_mib);
+
+    // Explicit vram_max within card total -> obeyed; unset ceiling clamps to it.
+    const r_exp = resolveCardVramLimits(24_122, 20_000, null);
+    try std.testing.expectEqual(@as(u64, 20_000), r_exp.vram_max_mib);
+    try std.testing.expectEqual(@as(u64, 20_000), r_exp.vram_ceiling_mib);
+
+    // Explicit vram_max too high -> clamped to card_total_mib (never above what the card gives).
+    const r_high = resolveCardVramLimits(24_122, 30_000, null);
+    try std.testing.expectEqual(@as(u64, 24_122), r_high.vram_max_mib);
+    try std.testing.expectEqual(@as(u64, 23_098), r_high.vram_ceiling_mib);
+
+    // Explicit vram_ceiling in daemon.zon (22000) obeyed while vram_max comes from card (23610).
+    const r_ceil = resolveCardVramLimits(24_122, null, 22_000);
+    try std.testing.expectEqual(@as(u64, 23_610), r_ceil.vram_max_mib);
+    try std.testing.expectEqual(@as(u64, 22_000), r_ceil.vram_ceiling_mib);
 }

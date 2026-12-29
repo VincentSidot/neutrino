@@ -18,7 +18,8 @@
     .autoload_on_request = true,
     .idle_unload_s = 900, // auto-unload LLM to 0 MiB VRAM after 15 min idle (0 = manual only)
 
-    // Strict VRAM & RAM governance (RTX 3090 24 GiB + 64 GiB host RAM)
+    // Strict VRAM & RAM governance (RTX 3090 24 GiB + 64 GiB host RAM).
+    // Omit `.vram_ceiling` / `.vram_max` to auto-derive `card_total_mib - 1024` / `card_total_mib - 512` from the live GPU (`#192`).
     .auto_vram = true,
     .vram_ceiling = 22000,
     .vram_policy = "auto",

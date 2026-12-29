@@ -7,6 +7,7 @@
 //!     built-in defaults < `--config <file>` < explicit CLI flags
 
 const std = @import("std");
+const cuda = @import("cuda");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
@@ -153,8 +154,10 @@ pub const ServeConfig = struct {
     // VRAM
     auto_vram: bool = false,
     vram_budget: u64 = 0,
-    vram_ceiling: u64 = 22_000,
-    vram_max: u64 = 22 * 1024,
+    vram_ceiling: u64 = cuda.transfer.fallback_vram_ceiling_mib,
+    vram_max: u64 = cuda.transfer.fallback_vram_max_mib,
+    vram_ceiling_explicit: bool = false,
+    vram_max_explicit: bool = false,
     vram_policy: elastic_moe.Policy = .auto,
     hybrid_cpu_moe: bool = false,
     hybrid_cpu_threads: usize = 0,
@@ -194,6 +197,17 @@ pub const ServeConfig = struct {
     rerank_model: ?[]const u8 = null,
     rag_ttl_s: u64 = 120,
     guard_model: ?[]const u8 = null,
+
+    /// Resolves `vram_max` and `vram_ceiling` from the live GPU `card_total_mib` (`#192`).
+    pub fn applyCardVramLimits(self: *ServeConfig, card_total_mib: ?u64) void {
+        const res = cuda.transfer.resolveCardVramLimits(
+            card_total_mib,
+            if (self.vram_max_explicit) self.vram_max else null,
+            if (self.vram_ceiling_explicit) self.vram_ceiling else null,
+        );
+        self.vram_max = res.vram_max_mib;
+        self.vram_ceiling = res.vram_ceiling_mib;
+    }
 
     /// Returns a `ServeConfig` populated with built-in defaults.
     pub fn initDefaults(default_model_path: []const u8) ServeConfig {
@@ -899,6 +913,7 @@ pub fn loadFromArgs(
     // Pass 1: locate `--help`/`-h`, `--config <path>`, and explicit `--vram-max`.
     var raw_config_path: ?[]const u8 = null;
     var cli_vram_max_explicit = false;
+    var cli_vram_ceiling_explicit = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -919,6 +934,9 @@ pub fn loadFromArgs(
         } else if (std.mem.eql(u8, arg, "--vram-max")) {
             cli_vram_max_explicit = true;
             i += 1;
+        } else if (std.mem.eql(u8, arg, "--vram-ceiling")) {
+            cli_vram_ceiling_explicit = true;
+            i += 1;
         } else if (flagTakesValue(arg)) {
             i += 1;
         }
@@ -929,6 +947,7 @@ pub fn loadFromArgs(
     cfg.auto_vram = opts.capabilities.elastic_vram;
     const expanded_config_path = try expandOptionalTilde(alloc, raw_config_path, opts.home_dir);
     var file_vram_max_explicit = false;
+    var file_vram_ceiling_explicit = false;
 
     if (expanded_config_path) |cfg_path| {
         const raw = std.Io.Dir.cwd().readFileAllocOptions(
@@ -946,14 +965,17 @@ pub fn loadFromArgs(
         };
         const file_cfg = try parseFileBytes(gpa, alloc, cfg_path, raw, opts.log_errors);
         file_vram_max_explicit = file_cfg.vram_max != null;
+        file_vram_ceiling_explicit = file_cfg.vram_ceiling != null;
         try applyFileConfig(alloc, &cfg, file_cfg, opts.home_dir, opts.log_errors);
     }
 
     // Pass 2: explicit CLI flags always override config file values.
     try applyCliArgs(alloc, &cfg, args, opts.home_dir, opts.log_errors);
+    cfg.vram_max_explicit = file_vram_max_explicit or cli_vram_max_explicit;
+    cfg.vram_ceiling_explicit = file_vram_ceiling_explicit or cli_vram_ceiling_explicit;
 
     // If `--vram-max` was never explicitly set, keep it >= `vram_ceiling`.
-    if (!file_vram_max_explicit and !cli_vram_max_explicit and cfg.vram_ceiling > cfg.vram_max) {
+    if (!cfg.vram_max_explicit and cfg.vram_ceiling > cfg.vram_max) {
         cfg.vram_max = cfg.vram_ceiling;
     }
 
@@ -1443,19 +1465,8 @@ test "validate catches contradictory, incomplete, and profile-incompatible flags
     }, .{ .default_model_path = "/m.gguf", .log_errors = false }));
     {
         var loaded = try loadFromArgs(gpa, io, &.{
-            "neutrino-serve",
-            "--image-dit",
-            "/qwen.st",
-            "--image-te",
-            "/te.st",
-            "--image-vae",
-            "/qvae.st",
-            "--image-tokenizer",
-            "/tok",
-            "--image2-dit",
-            "/ideo.st",
-            "--image2-vae",
-            "/fvae.st",
+            "neutrino-serve",    "--image-dit", "/qwen.st",     "--image-te", "/te.st",       "--image-vae", "/qvae.st",
+            "--image-tokenizer", "/tok",        "--image2-dit", "/ideo.st",   "--image2-vae", "/fvae.st",
         }, .{ .default_model_path = "/m.gguf", .log_errors = false });
         defer loaded.deinit();
         try std.testing.expectEqualStrings("/ideo.st", loaded.config.image2_dit.?);

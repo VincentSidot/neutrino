@@ -380,7 +380,7 @@ pub const ServeAdapter = struct {
         self.eng.cache = expert_cache_mod.ExpertCache.initFormat(
             self.eng.gpa,
             want_mib,
-            self.eng.cfg.vram_ceiling_bytes,
+            self.eng.cfg.slabCeilingBytes(),
             eff_mtp_pin,
             self.eng.ckpt.is_g8i8,
         ) catch |err| switch (err) {

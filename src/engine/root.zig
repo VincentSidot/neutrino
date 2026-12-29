@@ -234,7 +234,7 @@ pub fn Engine(comptime Model: type) type {
                 .moe_log = 0,
                 .graphs = @splat(@splat(null)),
             };
-            self.stream = try cuda.Stream.create(.{});
+            self.stream = try cuda.Stream.create(.{ .non_blocking = true });
             errdefer release(self.stream.destroy());
             errdefer self.freeBuffers();
 
@@ -308,7 +308,7 @@ pub fn Engine(comptime Model: type) type {
             };
             for (&Model.kernel_info, &self.functions, 0..) |kernel, *function, index| function.* = try modules[index % loaded].function(kernel.name);
 
-            self.stream = try cuda.Stream.create(.{});
+            self.stream = try cuda.Stream.create(.{ .non_blocking = true });
             errdefer release(self.stream.destroy());
             errdefer self.freeBuffers();
             if (share_all) {

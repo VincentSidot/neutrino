@@ -90,7 +90,7 @@ pub fn resizeKvCapacity(self: *NemoChonkEngine, new_cap: u32, copy_len: u32) Err
     try self.dsa_state.grow(new_cap, keep, self.stream);
 
     if (did_shrink_cache or new_cap < old_cap) {
-        _ = try self.cache.resizeHotSlabs(self.cfg.hot_expert_budget_mib, self.cfg.vram_ceiling_bytes, eff_mtp_pin, self.stream);
+        _ = try self.cache.resizeHotSlabs(self.cfg.hot_expert_budget_mib, self.cfg.slabCeilingBytes(), eff_mtp_pin, self.stream);
         self.slab_pool = self.cache.slab_pool;
         self.num_slabs = self.cache.policy.num_cache_slabs;
         self.syncSlabTelemetry();

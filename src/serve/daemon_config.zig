@@ -18,6 +18,7 @@
 //! - Duplicate model `id`s, empty/`"default"` `id`s, or unknown `default_model` fail fast.
 
 const std = @import("std");
+const cuda = @import("cuda");
 const weights = @import("weights");
 const tokenizer = @import("tokenizer");
 const elastic_moe = @import("elastic_moe.zig");
@@ -251,8 +252,10 @@ pub const DaemonConfig = struct {
 
     // VRAM & RAM governance
     auto_vram: bool = true,
-    vram_ceiling: u64 = 22_000,
-    vram_max: u64 = 22 * 1024,
+    vram_ceiling: u64 = cuda.transfer.fallback_vram_ceiling_mib,
+    vram_max: u64 = cuda.transfer.fallback_vram_max_mib,
+    vram_ceiling_explicit: bool = false,
+    vram_max_explicit: bool = false,
     vram_policy: elastic_moe.Policy = .auto,
     ram_min_free_mib: u64 = default_ram_min_free_mib,
 
@@ -290,6 +293,17 @@ pub const DaemonConfig = struct {
     rerank_model: ?[]const u8 = null,
     rag_ttl_s: u64 = 120,
     guard_model: ?[]const u8 = null,
+
+    /// Resolves `vram_max` and `vram_ceiling` from live GPU `card_total_mib` (`#192`).
+    pub fn applyCardVramLimits(self: *DaemonConfig, card_total_mib: ?u64) void {
+        const res = cuda.transfer.resolveCardVramLimits(
+            card_total_mib,
+            if (self.vram_max_explicit) self.vram_max else null,
+            if (self.vram_ceiling_explicit) self.vram_ceiling else null,
+        );
+        self.vram_max = res.vram_max_mib;
+        self.vram_ceiling = res.vram_ceiling_mib;
+    }
 
     /// True when at least one GPU-backed auxiliary engine is configured (requires a
     /// persistent daemon-level CUDA context so pinned host buffers stay valid across LLM swaps).
@@ -659,9 +673,13 @@ fn resolveDaemonConfig(
     if (raw.idle_unload_s) |v| d.idle_unload_s = v;
 
     if (raw.auto_vram) |v| d.auto_vram = v;
-    if (raw.vram_max) |v| d.vram_max = v;
+    if (raw.vram_max) |v| {
+        d.vram_max = v;
+        d.vram_max_explicit = true;
+    }
     if (raw.vram_ceiling) |v| {
         d.vram_ceiling = v;
+        d.vram_ceiling_explicit = true;
         if (raw.vram_max == null and v > d.vram_max) d.vram_max = v;
     }
     if (raw.vram_policy) |v| {
@@ -1282,4 +1300,52 @@ test "parseDaemonAndModels parses and expands lora options for all 3 model archi
     try std.testing.expectEqualStrings("/home/tester/loras/glimmer-heretic", sc_gl.lora_path.?);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), sc_gl.lora_scale, 1e-6);
     try std.testing.expectEqual(weights.lora.ApplyMode.runtime, sc_gl.lora_mode);
+}
+
+test "DaemonConfig.applyCardVramLimits derives limits from 24122/16000/8000/null cards and clamps explicit vram_max (#192)" {
+    const gpa = std.testing.allocator;
+    const model_zon =
+        \\.{
+        \\    .id = "q4",
+        \\    .qwen4 = .{ .model = "~/models/q4.gguf" },
+        \\}
+    ;
+
+    // 1. Unset vram_ceiling & vram_max -> derived from card (24122 -> 23610 / 23098; 16000 -> 15488 / 14976; 8000 -> 7488 / 6976; null -> 22528 / 22000).
+    for ([_]struct { card: ?u64, want_max: u64, want_ceil: u64 }{
+        .{ .card = 24_122, .want_max = 23_610, .want_ceil = 23_098 },
+        .{ .card = 16_000, .want_max = 15_488, .want_ceil = 14_976 },
+        .{ .card = 8_000, .want_max = 7_488, .want_ceil = 6_976 },
+        .{ .card = null, .want_max = 22_528, .want_ceil = 22_000 },
+    }) |tc| {
+        var ld = try parseDaemonAndModels(gpa, ".{}", &.{.{ .path = "10.zon", .bytes = model_zon }}, .{ .home_dir = "/home/t", .log_errors = false });
+        defer ld.deinit();
+        ld.daemon.applyCardVramLimits(tc.card);
+        try std.testing.expectEqual(tc.want_max, ld.daemon.vram_max);
+        try std.testing.expectEqual(tc.want_ceil, ld.daemon.vram_ceiling);
+    }
+
+    // 2. Explicit vram_ceiling=22000 in daemon.zon obeyed while vram_max comes from card (23610).
+    {
+        var ld = try parseDaemonAndModels(gpa, ".{ .vram_ceiling = 22000 }", &.{.{ .path = "10.zon", .bytes = model_zon }}, .{ .home_dir = "/home/t", .log_errors = false });
+        defer ld.deinit();
+        ld.daemon.applyCardVramLimits(24_122);
+        try std.testing.expectEqual(@as(u64, 23_610), ld.daemon.vram_max);
+        try std.testing.expectEqual(@as(u64, 22_000), ld.daemon.vram_ceiling);
+    }
+
+    // 3. Explicit vram_max obeyed within card, clamped when above card_total_mib.
+    {
+        var ld_ok = try parseDaemonAndModels(gpa, ".{ .vram_max = 23000 }", &.{.{ .path = "10.zon", .bytes = model_zon }}, .{ .home_dir = "/home/t", .log_errors = false });
+        defer ld_ok.deinit();
+        ld_ok.daemon.applyCardVramLimits(24_122);
+        try std.testing.expectEqual(@as(u64, 23_000), ld_ok.daemon.vram_max);
+        try std.testing.expectEqual(@as(u64, 23_000), ld_ok.daemon.vram_ceiling);
+
+        var ld_hi = try parseDaemonAndModels(gpa, ".{ .vram_max = 30000 }", &.{.{ .path = "10.zon", .bytes = model_zon }}, .{ .home_dir = "/home/t", .log_errors = false });
+        defer ld_hi.deinit();
+        ld_hi.daemon.applyCardVramLimits(24_122);
+        try std.testing.expectEqual(@as(u64, 24_122), ld_hi.daemon.vram_max);
+        try std.testing.expectEqual(@as(u64, 23_098), ld_hi.daemon.vram_ceiling);
+    }
 }

@@ -102,6 +102,10 @@ pub const Config = struct {
     kv_mode: ?KvMode = null,
     /// Desired VRAM budget for the dynamic MXFP4 hot-expert slab cache (`0` = all-cold MoE).
     hot_expert_budget_mib: u32 = 15_500,
+    /// Extra headroom reserved below `vram_ceiling_bytes` when sizing hot-expert slabs
+    /// (in addition to `hybrid_moe_swap`'s base `640 MiB` prefill margin) so concurrent
+    /// daemon auxiliaries (STT/TTS) fit during active turns without shrinking `hot_slabs`.
+    slab_extra_headroom_mib: u32 = 0,
     /// CPU/GPU cold-expert execution budget (`.silent`, `.balanced`, `.max`).
     cold_policy: ColdPolicy = .max,
     /// Number of persistent CPU AVX2 worker threads (`0` = auto from `cold_policy`).
@@ -138,6 +142,11 @@ pub const Config = struct {
     g8i8_dir: ?[]const u8 = null,
     /// Optional byte-level weight-loading progress hook (`#188`).
     load_progress: ?cuda.transfer.ByteProgressHook = null,
+
+    /// Effective VRAM ceiling for hot-expert slab sizing after reserving `slab_extra_headroom_mib`.
+    pub fn slabCeilingBytes(self: Config) u64 {
+        return self.vram_ceiling_bytes -| (@as(u64, self.slab_extra_headroom_mib) << 20);
+    }
 };
 
 /// Per-step telemetry returned by `stepToken`.
@@ -587,9 +596,9 @@ pub const NemoChonkEngine = struct {
         const scratch_buf = try cuda.memory.alloc(off);
         errdefer cuda.memory.free(scratch_buf) catch |err| log.warn("nemochonk scratch free failed: {t}", .{err});
 
-        // Auto-size W-TinyLFU hot-expert VRAM slab cache + ephemeral PCIe cold ring under `vram_ceiling_bytes`
+        // Auto-size W-TinyLFU hot-expert VRAM slab cache + ephemeral PCIe cold ring under `slabCeilingBytes()`.
         const eff_mtp_pin: u32 = if (cfg.disable_native_mtp) 0 else cfg.mtp_pin_slabs;
-        var cache = try ExpertCache.initFormat(gpa, cfg.hot_expert_budget_mib, cfg.vram_ceiling_bytes, eff_mtp_pin, ckpt.is_g8i8);
+        var cache = try ExpertCache.initFormat(gpa, cfg.hot_expert_budget_mib, cfg.slabCeilingBytes(), eff_mtp_pin, ckpt.is_g8i8);
         errdefer cache.deinit();
 
         const host_xfer = try cuda.memory.allocHost(1024 * 1024);

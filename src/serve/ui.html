@@ -789,7 +789,7 @@ input[type=range]{width:100%;accent-color:var(--cy);cursor:pointer;height:28px}
     </div>
     <div id="elasticField" class="field" style="border-top:1px solid var(--bd);padding-top:12px">
       <div class="frow"><label for="vramSlider">Plafond VRAM</label><strong id="vramVal" style="font-size:12px;color:var(--cy2)">21.5 GiB</strong></div>
-      <input id="vramSlider" type="range" min="8192" max="23552" step="256" value="22000">
+      <input id="vramSlider" type="range" min="4096" max="22528" step="1" value="22000">
       <div class="presets">
         <button type="button" class="chip" data-vram="12288">12 GiB</button>
         <button type="button" class="chip" data-vram="16384">16 GiB</button>
@@ -1439,7 +1439,7 @@ input[type=range]{width:100%;accent-color:var(--cy);cursor:pointer;height:28px}
     if (el) {
       const pct = Math.round(h.moe_resident_pct || 0);
       const ceilMib = h.vram_ceiling_mib || 22000;
-      const maxCap = h.vram_total_mib ? Math.max(12288, Math.floor((h.vram_total_mib - 512) / 256) * 256) : 23552;
+      const maxCap = h.hard_ceiling_mib || (h.vram_total_mib ? Math.max(4096, h.vram_total_mib - 512) : 22528);
       $("moevram").innerHTML = `MoE <strong>${pct}%</strong>`;
       $("moevram").className = pct >= 70 ? "pill ok" : pct >= 40 ? "pill warn" : "pill err";
       $("vramSlider").max = String(maxCap);
@@ -2281,7 +2281,7 @@ input[type=range]{width:100%;accent-color:var(--cy);cursor:pointer;height:28px}
   on("vramAuto", "change", () => applyVramCeiling(null, $("vramAuto").checked, $("vramPolicy").value));
   on("vramPolicy", "change", () => applyVramCeiling(null, null, $("vramPolicy").value));
   Q("[data-vram]").forEach((b) => b.addEventListener("click", () => {
-    const mib = Math.min(+$("vramSlider").max || 23552, +b.dataset.vram);
+    const mib = Math.min(+$("vramSlider").max || 22528, +b.dataset.vram);
     $("vramSlider").value = String(mib); $("vramVal").textContent = `${(mib / 1024).toFixed(1)} GiB max`;
     $("vramAuto").checked = true; applyVramCeiling(mib, true, $("vramPolicy").value);
   }));

@@ -134,6 +134,16 @@ pub fn restorePromptCheckpoint(self: *ServeAdapter) Error!void {
 /// Captures the live GPU branch (and shares its `KvBlob` with `prompt_ckpt` when shorter)
 /// into `self.store` before switching away so alternating branches stay warm (`#129`).
 pub fn archiveLiveBranch(self: *ServeAdapter) Error!void {
+    return archiveLiveBranchInner(self, true);
+}
+
+/// Captures the live GPU branch (and shares its `KvBlob` with `prompt_ckpt` when shorter)
+/// into host-RAM `self.store` ONLY — never touches `disk_cache` (`0` disk bytes for private threads, `#206`).
+pub fn archiveLiveBranchRam(self: *ServeAdapter) Error!void {
+    return archiveLiveBranchInner(self, false);
+}
+
+fn archiveLiveBranchInner(self: *ServeAdapter, write_disk: bool) Error!void {
     const live_len = self.cached_tokens.items.len;
     if (live_len == 0 or self.live_ephemeral) return;
 
@@ -151,7 +161,7 @@ pub fn archiveLiveBranch(self: *ServeAdapter) Error!void {
         self.live_namespace_hash,
         self.live_pinned,
     );
-    if (!self.live_no_disk_cache) {
+    if (write_disk and !self.live_no_disk_cache) {
         if (self.disk_cache) |dc| if (live_len >= disk_cache_mod.default_min_persist_tokens) {
             _ = dc.saveForKey(self.cached_tokens.items, self.cached_vision_hash, self.live_namespace_hash, self.live_pinned, self.liveKvKeyId(), live_gdp, kv_blob) catch |err| log.warn("L3 archive save failed: {t}", .{err});
         };
@@ -183,12 +193,168 @@ pub fn archiveLiveBranch(self: *ServeAdapter) Error!void {
             self.ckpt_namespace_hash,
             self.ckpt_pinned,
         );
-        if (!self.live_no_disk_cache) {
+        if (write_disk and !self.live_no_disk_cache) {
             if (self.disk_cache) |dc| if (self.prompt_ckpt_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
                 _ = dc.saveForKey(self.prompt_ckpt_tokens.items, self.ckpt_vision_hash, self.ckpt_namespace_hash, self.ckpt_pinned, self.liveKvKeyId(), ckpt_gdp, kv_blob) catch |err| log.warn("L3 ckpt save failed: {t}", .{err});
             };
         }
     }
+}
+
+/// Persists the live branch (and shorter `prompt_ckpt`) on `ServeAdapter.generate` exit:
+/// - When `pin_ram and self.live_pinned`, captures `KvBlob` + `GdpBlob` once into `self.store`
+///   even when `no_disk_cache == true` (`0` bytes written to disk for private threads).
+/// - When `persist_disk` is also active, saves those exact same blobs to L3 NVMe (`0` duplicate GPU DtoH, `#206`).
+pub fn persistOnExit(
+    self: *ServeAdapter,
+    pin_ram: bool,
+    persist_disk: bool,
+    progress: ?ProgressHook,
+) void {
+    const live_len = self.cached_tokens.items.len;
+    if (self.live_ephemeral or live_len == 0) return;
+
+    const want_ram = pin_ram and self.live_pinned;
+    const want_disk = persist_disk and
+        !self.live_no_disk_cache and
+        self.disk_cache != null and
+        live_len >= disk_cache_mod.default_min_persist_tokens;
+    if (!want_ram and !want_disk) return;
+
+    if (want_ram) {
+        const n_save: u32 = @intCast(live_len);
+        if (want_disk) if (progress) |p| p.onSave(0, n_save);
+
+        const kv_blob = KvBlob.captureFromEngine(self.gpa, &self.eng, n_save) catch |err| {
+            log.warn("persistOnExit KvBlob capture failed ({d} tok): {t}", .{ live_len, err });
+            return;
+        };
+        defer kv_blob.release(self.gpa);
+
+        const live_gdp = GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h) catch |err| {
+            log.warn("persistOnExit GdpBlob capture failed ({d} tok): {t}", .{ live_len, err });
+            return;
+        };
+        defer live_gdp.release(self.gpa);
+
+        _ = self.store.putAutoBranch(
+            self.cached_tokens.items,
+            self.cached_vision_hash,
+            live_gdp,
+            kv_blob,
+            self.live_namespace_hash,
+            true,
+        ) catch |err| log.warn("persistOnExit putAutoBranch live failed: {t}", .{err});
+
+        const kid = self.liveKvKeyId();
+        if (want_disk) {
+            if (self.disk_cache) |dc| {
+                if (!dc.containsForKey(self.cached_tokens.items, self.cached_vision_hash, kid)) {
+                    _ = dc.saveForKey(
+                        self.cached_tokens.items,
+                        self.cached_vision_hash,
+                        self.live_namespace_hash,
+                        true,
+                        kid,
+                        live_gdp,
+                        kv_blob,
+                    ) catch |err| log.warn("persistOnExit L3 save live failed ({d} tok): {t}", .{ live_len, err });
+                }
+            }
+        }
+
+        if (self.has_prompt_ckpt and
+            self.prompt_ckpt_tokens.items.len > 0 and
+            self.prompt_ckpt_tokens.items.len < live_len and
+            self.ckpt_vision_hash == self.cached_vision_hash and
+            self.prompt_ckpt_conv != null and
+            self.prompt_ckpt_ssm != null)
+        {
+            if (GdpBlob.createFromSlices(
+                self.gpa,
+                self.prompt_ckpt_conv.?,
+                self.prompt_ckpt_ssm.?,
+                self.prompt_ckpt_target_h,
+                self.prompt_ckpt_has_target_h,
+            )) |ckpt_gdp| {
+                defer ckpt_gdp.release(self.gpa);
+                _ = self.store.putAutoBranch(
+                    self.prompt_ckpt_tokens.items,
+                    self.ckpt_vision_hash,
+                    ckpt_gdp,
+                    kv_blob,
+                    self.ckpt_namespace_hash,
+                    self.ckpt_pinned,
+                ) catch |err| log.warn("persistOnExit putAutoBranch ckpt failed: {t}", .{err});
+
+                if (want_disk and self.prompt_ckpt_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
+                    if (self.disk_cache) |dc| {
+                        if (!dc.containsForKey(self.prompt_ckpt_tokens.items, self.ckpt_vision_hash, kid)) {
+                            _ = dc.saveForKey(
+                                self.prompt_ckpt_tokens.items,
+                                self.ckpt_vision_hash,
+                                self.ckpt_namespace_hash,
+                                self.ckpt_pinned,
+                                kid,
+                                ckpt_gdp,
+                                kv_blob,
+                            ) catch |err| log.warn("persistOnExit L3 save ckpt failed ({d} tok): {t}", .{ self.prompt_ckpt_tokens.items.len, err });
+                        }
+                    }
+                }
+            } else |err| {
+                log.warn("persistOnExit ckpt GdpBlob alloc failed: {t}", .{err});
+            }
+        }
+
+        if (want_disk) if (progress) |p| p.onSave(n_save, n_save);
+        return;
+    }
+
+    if (self.disk_cache) |dc| {
+        const n_save: u32 = @intCast(live_len);
+        if (progress) |p| p.onSave(0, n_save);
+        dc.saveLiveAdapter(self);
+        if (progress) |p| p.onSave(n_save, n_save);
+    }
+}
+
+fn dropAllLiveState(self: *ServeAdapter) void {
+    self.cached_tokens.clearRetainingCapacity();
+    self.cached_vision_hash = 0;
+    self.has_last_target_h = false;
+    self.has_prompt_ckpt = false;
+    self.ckpt_vision_hash = 0;
+    self.ckpt_namespace_hash = 0;
+    self.ckpt_pinned = false;
+    self.live_namespace_hash = 0;
+    self.live_ephemeral = false;
+    self.live_pinned = false;
+    self.live_no_disk_cache = false;
+    self.live_kv_key_id_len = 0;
+    if (self.dflash) |df| df.onBranchSwitch();
+    self.eng.resetState() catch |err| log.warn("cancel recovery resetState failed: {t}", .{err});
+}
+
+fn recoverFromCancelledPrefill(self: *ServeAdapter, cached_len: usize) void {
+    if (cached_len > 0 and
+        self.has_prompt_ckpt and
+        self.prompt_ckpt_conv != null and
+        self.prompt_ckpt_ssm != null and
+        self.prompt_ckpt_tokens.items.len <= cached_len)
+    {
+        restorePromptCheckpoint(self) catch |err| {
+            log.warn("cancel recovery restorePromptCheckpoint failed: {t}", .{err});
+            dropAllLiveState(self);
+            return;
+        };
+        const restored_len: u32 = @intCast(self.prompt_ckpt_tokens.items.len);
+        self.eng.kv_used_len = restored_len;
+        self.eng.dsa_state.reset() catch |err| log.warn("cancel recovery dsa reset failed: {t}", .{err});
+        if (self.dflash) |df| df.onPromptCkptRestore(restored_len);
+        return;
+    }
+    dropAllLiveState(self);
 }
 
 /// Restores GPU state from a stored `SessionEntry`, skipping any `[0..lcp)` KV prefix
@@ -362,6 +528,9 @@ pub fn preparePrefixAndPrefill(self: *ServeAdapter, params: PrepareParams) Error
             if (self.dflash) |df| df.onPromptCkptRestore(@intCast(ckpt_len));
             if (params.progress) |p| p.onRestore(@intCast(ckpt_len), @intCast(ckpt_len));
         } else {
+            if (self.live_pinned and !self.live_ephemeral and !self.store.contains(self.cached_tokens.items, self.cached_vision_hash)) {
+                try archiveLiveBranchRam(self);
+            }
             cached_len = live_len;
             if (self.dflash) |df| df.onLivePrefixHit(@intCast(live_len));
         }
@@ -448,9 +617,7 @@ pub fn preparePrefixAndPrefill(self: *ServeAdapter, params: PrepareParams) Error
             .dflash_taps = if (self.dflash) |df| df.prefillTapSink() else null,
         });
         if (p1_stats.cancelled) {
-            self.cached_tokens.clearRetainingCapacity();
-            self.cached_vision_hash = 0;
-            self.has_last_target_h = false;
+            recoverFromCancelledPrefill(self, cached_len);
             return .{ .cached_len = cached_len, .pstats = p1_stats, .cancelled = true };
         }
 
@@ -511,9 +678,7 @@ pub fn preparePrefixAndPrefill(self: *ServeAdapter, params: PrepareParams) Error
         pstats.chunks += p1_stats.chunks;
 
         if (p2_stats.cancelled) {
-            self.cached_tokens.clearRetainingCapacity();
-            self.cached_vision_hash = 0;
-            self.has_last_target_h = false;
+            recoverFromCancelledPrefill(self, cached_len);
             return .{ .cached_len = cached_len, .pstats = pstats, .cancelled = true };
         }
     } else {
@@ -529,9 +694,7 @@ pub fn preparePrefixAndPrefill(self: *ServeAdapter, params: PrepareParams) Error
             .dflash_taps = if (self.dflash) |df| df.prefillTapSink() else null,
         });
         if (pstats.cancelled) {
-            self.cached_tokens.clearRetainingCapacity();
-            self.cached_vision_hash = 0;
-            self.has_last_target_h = false;
+            recoverFromCancelledPrefill(self, cached_len);
             return .{ .cached_len = cached_len, .pstats = pstats, .cancelled = true };
         }
     }

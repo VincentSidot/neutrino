@@ -186,14 +186,20 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    multi-branch host-RAM `SessionStore` + `1.5 us`
    `/v1/sessions` zero-cost fork/merge `#129`, L3 NVMe `--kv-disk-dir` cold store
    `16.2 ms` / `2.88 GB/s` restart reload `21.4×` faster than re-prefill `#132`,
-   **shared fixed rules/tools prefix auto-snapshots** (`src/nemochonk/serve_prefix.zig`, `src/glimmer/serve_adapter.zig`,
-   `flag_shared_prefix` 2-tier LRU, `#196`: single-pass split prefill at system+tools boundary `>= 1000` tok with exact MTP bridge,
-   `namespace_hash=0`, survives thread deletion & model swaps, obeys `no_disk_cache`; RTX 3090: NemoChonk `3,887/3,899` cached in
-   `0.26 s` vs `2.21 s` `8.5×` faster + bit-exact `BANANA`, Glimmer `4,585/4,604` in `0.35 s` vs `6.02 s` `17.2×` faster),
+   **shared fixed rules/tools prefix auto-snapshots & pinned prefix RAM preservation** (`src/nemochonk/serve_prefix.zig`, `src/glimmer/{prefix_cache,serve_adapter}.zig`,
+   `flag_shared_prefix` 2-tier LRU, `#196`, `#206`: single-pass split prefill at system+tools boundary `>= 1000` tok with exact MTP bridge,
+   `namespace_hash=0`, survives thread deletion & model swaps, obeys `no_disk_cache`; pinned entries are persisted in RAM via unified single-DtoH
+   exit snapshot + `live_pinned` pre-overwrite guard + ATEM `<|start|>assistant` rollback so private/deleted threads never wipe a pinned prefix
+   and write `0 B` to disk; RTX 3090: NemoChonk `3,887/3,899` cached in `0.26 s` vs `2.21 s` `8.5×` faster + bit-exact `BANANA`,
+   Glimmer `4,585/4,604` in `0.35 s` vs `6.02 s` `17.2×` faster; `#206` all 5 pin/private/delete rows 100 % hit on both NemoChonk & Glimmer with `0 B` private disk delta),
    **complete namespace deletion** (`DELETE /v1/cache/namespace/:ns`, `#199`: purges live branch, `prompt_ckpt` `30.2 MiB`,
    L2 RAM, L3 disk, and pinned entries uniformly across NemoChonk/Glimmer/Qwen4 so deleted threads never resurrect or re-archive),
-   lock-free `/v1/metrics` `"live"` progress `< 1.7 ms`, targeted `POST /v1/cancel` by `X-Request-Id`
-   (`15.1 ms`) & stateless 1-pass `ephemeral` `POST /v1/judge` (`ALLOW 0.984` / `DENY 0.996`, 0 KV eviction) `#141`,
+   lock-free `/v1/metrics` `"live"` progress `< 1.7 ms`, **sub-200 ms prefill cancellation & client-disconnect abort** (`POST /v1/cancel`,
+   `PeerDisconnectWatcher` in `chat_http.zig`, 25 ms timed `SingleSlotBase.acquireEngineSlot`, intra-chunk layer/sub-batch/per-cold-expert/CPU-pool
+   cancel + clean CUDA stream/DSA drain in `prefill.zig`/`prefill_moe.zig`/`cpu_mxfp4_pool.zig`/`glimmer/engine.zig`, Qwen4 auto `prefill_chunk=512`, `#141`, `#204`:
+   RTX 3090 `1725 MHz` `67 °C` NemoChonk warm `7.6k` speed unchanged at **`2,208.2 tok/s`**, cancel wait `100/500/1000 ms` = **`112.6 / 2.4 / 40.1 ms`**,
+   TCP disconnect = **`1.3 ms`**, cold post-load cancel = **`0.7 ms`** vs `17.2 s`, Glimmer `61.4–69.5 ms`, Qwen4 aborts after 1st chunk, all bit-exact)
+   & stateless 1-pass `ephemeral` `POST /v1/judge` (`ALLOW 0.984` / `DENY 0.996`, 0 KV eviction) `#141`,
    multi-image batch `POST /v1/vision/score` under one `VramArbiter` lease `#144`,
    `VramArbiter` `resizeHotSlabs`, dynamic grow-on-demand KV/DSA ↔ MoE slab pool `#140`,
    lazy chunked `cuMemAllocHost` `PinnedHostL2Cache` (`12.54 GB/s` zero-CPU DMA) `#138`,
@@ -209,11 +215,12 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
        **`1,738.6 tok/s`** `SealKV 16k` (`9.42 s`), **`1,759.4 tok/s`** `SealKV 40k` (`23.28 s` vs `36.5 s`,
        `20,805 MiB <= 22 GiB`, **`190.3 ms`** TTFT on `48`-tok agentic delta @ `40k`);
        `KL = 2.08e-5` sparse @ `2112`, `100 %` NIAH, `chunk=2048 == 4096 == 8192` exact top-1, auto-stepdown if VRAM tight.
-     - **`g8i8` (`2.0625 bpw`, `g8i8HotW1/W2ImmaKernel` `IMMA.16832`, 0 SASS spills, `compute-sanitizer` memcheck/synccheck/racecheck 0 errors, `#198`)**:
-       RTX 3090 `1710–1740 MHz` `66–69 °C` (`g8i8-heretic`): **`2,166.6 tok/s`** @ `3k` (`1.57 s`, **`4.69×`** vs `462 tok/s`),
+     - **`g8i8` (`2.0625 bpw`, `g8i8HotW1/W2ImmaKernel` `IMMA.16832`, 0 SASS spills, `compute-sanitizer` memcheck/synccheck/racecheck 0 errors, `#198`, `#205`)**:
+       RTX 3090 `1710–1815 MHz` `66–69 °C` (`g8i8-heretic`): **`2,166.6 tok/s`** @ `3k` (`1.57 s`, **`4.69×`** vs `462 tok/s`),
        **`2,266.3 tok/s`** @ `9k` (`4.50 s`, **`5.00×`**), **`2,316.4 tok/s`** @ `12k` (`5.85 s`, **`4.89×`**);
-       cold 1st request after load (`3.4k` tok) cut from `15–19 s` (`160–200 tok/s`) to **`3.13 s` (`1,079.1 tok/s`)**
-       via direct Chunk-0 VRAM DtoD slab promotion + non-blocking async Step-5 promotion + load-time `MADV_WILLNEED` readahead;
+       first 3k read after **any** unload/reload (`2.78 / 2.06 / 2.12 s`) or **Qwen4 → NemoChonk swap (`1.92 s`, `1,581 tok/s`, `8.2×` vs `15.8 s`)**
+       via RAM-aware selective `adviseDontNeedPreset` + post-load Qwen4 GGUF cache drop + `mincore(2)`-guided multi-threaded `g8i8_prewarm.zig`
+       + 4-thread double-buffered VRAM slab pre-fill (`~7.5k` slabs in `~2.1 s` at load) + SIMD `@Vector(32, u8)` `repackG8i8MatrixToSoa`;
        `chunk=512 == chunk=3100` exact top-1 (`2005 == 2005`), kernel parity `< 1e-4 rel_l2`.
    - **DSA Lightning Indexer + Dynamic Unified `16k -> 1M` KV/MoE Pool (`src/nemochonk/dsa_indexer.zig`, `#140`, auto `SealKV RHT256 + Q4_1 + F32 Sink16` > `64k`)**:
      exact 4-head NoPE `int8` indexer (`score_cos 0.99977–0.99988`, `top2048_recall 99.0–99.7 %`,

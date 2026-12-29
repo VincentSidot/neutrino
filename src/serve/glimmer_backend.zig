@@ -589,8 +589,10 @@ pub const GlimmerBackend = struct {
                 .cache_stats = .{
                     .radix = .{
                         .cached_pages = @intCast((self.adapter.shared_prefixes.totalTokens() + 63) / 64),
+                        .pinned_pages = @intCast((self.adapter.shared_prefixes.pinnedTokens() + 63) / 64),
                         .checkpoints = self.adapter.shared_prefixes.count(),
                         .checkpoint_bytes = self.adapter.shared_prefixes.totalBytes(),
+                        .max_checkpoint_bytes = self.adapter.shared_prefixes.max_host_bytes,
                     },
                     .disk = if (self.adapter.disk_cache) |dc| dc.stats() else .{},
                 },
@@ -608,11 +610,8 @@ pub const GlimmerBackend = struct {
                 } };
             },
             .pin_cache_namespace => |p| blk: {
-                var ram_upd: u32 = 0;
-                if (p.ns_hash != 0 and self.adapter.cached_tokens.items.len > 0 and self.adapter.live_namespace_hash == p.ns_hash) {
-                    self.adapter.live_pinned = p.pinned;
-                    ram_upd = 1;
-                }
+                self.base.context.setCurrent() catch |err| log.warn("glimmer pin_cache_namespace setCurrent failed: {t}", .{err});
+                const ram_upd = self.adapter.pinNamespace(p.ns_hash, p.pinned);
                 const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;
                 break :blk .{ .cache_pinned = .{ .ram_nodes_updated = ram_upd, .disk_blocks_updated = disk_upd } };
             },

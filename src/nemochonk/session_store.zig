@@ -553,6 +553,14 @@ pub const SessionStore = struct {
         return st;
     }
 
+    /// Returns `true` if any entry in the store has identical `(tokens, vision_hash)` (`#206`).
+    pub fn contains(self: *const SessionStore, tokens: []const u32, vision_hash: u64) bool {
+        for (self.entries.items) |*e| {
+            if (e.vision_hash == vision_hash and std.mem.eql(u32, e.tokens, tokens)) return true;
+        }
+        return false;
+    }
+
     fn nextTick(self: *SessionStore) u64 {
         self.tick += 1;
         return self.tick;
@@ -575,8 +583,8 @@ pub const SessionStore = struct {
             if (e.vision_hash == vision_hash and std.mem.eql(u32, e.tokens, tokens)) {
                 e.last_used_tick = self.nextTick();
                 if (!e.explicit) {
-                    // Never tag a shared-rules entry (`namespace_hash == 0`) with a user namespace (`#196`).
-                    if (namespace_hash != 0 and !e.shared_rules) e.namespace_hash = namespace_hash;
+                    // Never overwrite a shared-rules (`#196`) or already-pinned entry's namespace with an unpinned insert (`#206`).
+                    if (namespace_hash != 0 and !e.shared_rules and !(e.pinned and !pinned)) e.namespace_hash = namespace_hash;
                     if (pinned) e.pinned = true;
                     if (gdp != e.gdp) {
                         if (gdp) |g| g.retain();
@@ -1242,4 +1250,35 @@ test "SessionStore 2-tier shared rules LRU, stale rules eviction, dedup guard, a
     try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 100, 18, 999 }, 0, 10) == null);
     try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 200, 18, 999 }, 0, 10) != null);
     try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 300, 18, 999 }, 0, 10) != null);
+}
+
+test "SessionStore contains and unpinned putAutoBranch never hijacks or unpins a pinned entry (#206)" {
+    const gpa = std.testing.allocator;
+    var store = SessionStore.init(gpa, 4, 64 << 20);
+    defer store.deinit();
+
+    const toks = [_]u32{ 1, 17, 100, 101, 18 };
+    const other = [_]u32{ 1, 17, 200, 201, 18 };
+
+    try std.testing.expect(!store.contains(&toks, 0));
+    const pinned_id = try store.putAutoBranch(&toks, 0, null, null, 0xAA, true);
+    try std.testing.expect(store.contains(&toks, 0));
+    try std.testing.expect(!store.contains(&toks, 0x1234));
+    try std.testing.expect(!store.contains(&other, 0));
+    try std.testing.expectEqual(@as(u32, 1), store.stats().pinned_entries);
+
+    // Unpinned putAutoBranch with identical tokens & different namespace must NOT hijack namespace or unpin!
+    const dup_id = try store.putAutoBranch(&toks, 0, null, null, 0xBB, false);
+    try std.testing.expectEqual(pinned_id, dup_id);
+    try std.testing.expectEqual(@as(u32, 1), store.stats().pinned_entries);
+
+    // Deleting 0xBB must leave the pinned 0xAA entry intact in RAM.
+    try std.testing.expectEqual(@as(u32, 0), store.evictNamespace(0xBB).entries_freed);
+    try std.testing.expect(store.contains(&toks, 0));
+    try std.testing.expectEqual(@as(u32, 1), store.stats().pinned_entries);
+
+    // Deleting its own namespace 0xAA evicts it cleanly.
+    try std.testing.expectEqual(@as(u32, 1), store.evictNamespace(0xAA).entries_freed);
+    try std.testing.expect(!store.contains(&toks, 0));
+    try std.testing.expectEqual(@as(u32, 0), store.stats().pinned_entries);
 }

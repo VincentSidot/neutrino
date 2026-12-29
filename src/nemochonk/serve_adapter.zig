@@ -757,21 +757,21 @@ pub const ServeAdapter = struct {
         if (prompt_ids.len >= self.eng.cfg.max_ctx) return error.ContextExceeded;
 
         var persist_on_exit = false;
-        defer if (persist_on_exit) if (self.disk_cache) |dc| {
-            if (!self.live_ephemeral and !self.live_no_disk_cache and self.cached_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
-                const n_save: u32 = @intCast(self.cached_tokens.items.len);
-                if (req.progress) |p| p.onSave(0, n_save);
-                dc.saveLiveAdapter(self);
-                if (req.progress) |p| p.onSave(n_save, n_save);
-            }
-        };
+        var pin_ram_on_exit = false;
+        defer serve_prefix.persistOnExit(self, pin_ram_on_exit, persist_on_exit, req.progress);
         errdefer {
             persist_on_exit = false;
+            pin_ram_on_exit = false;
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = 0;
             self.ckpt_vision_hash = 0;
             self.ckpt_namespace_hash = 0;
             self.ckpt_pinned = false;
+            self.live_namespace_hash = 0;
+            self.live_ephemeral = false;
+            self.live_pinned = false;
+            self.live_no_disk_cache = false;
+            self.live_kv_key_id_len = 0;
             self.has_last_target_h = false;
             self.has_prompt_ckpt = false;
         }
@@ -817,6 +817,7 @@ pub const ServeAdapter = struct {
         if (!req.cache_ephemeral) {
             try self.savePromptCheckpoint(prompt_ids, use_mtp);
         }
+        pin_ram_on_exit = !req.cache_ephemeral and req.cache_pinned;
         persist_on_exit = !req.cache_ephemeral and !req.no_disk_cache and self.disk_cache != null;
 
         var probe_logits3: ?[3]f32 = null;
@@ -922,6 +923,14 @@ pub const ServeAdapter = struct {
             try self.saveTargetH(0);
             return res;
         }
+        if (req.cancel_flag) |flag| {
+            if (flag.load(.acquire)) {
+                persist_on_exit = false;
+                pin_ram_on_exit = false;
+                try self.saveTargetH(0);
+                return res;
+            }
+        }
 
         ent_acc.record(first_entropy);
         if (first_tok == req.eos_id) {
@@ -973,13 +982,17 @@ pub const ServeAdapter = struct {
             self.cum_hot += dout.hot_experts;
             self.cum_cold += dout.cold_experts;
             res.hit_length = dout.hit_length;
-            if (dout.cancelled) persist_on_exit = false;
+            if (dout.cancelled) {
+                persist_on_exit = false;
+                pin_ram_on_exit = false;
+            }
         } else if (!use_mtp) {
             var cur_tok = first_tok;
             while (res.completion_tokens < req.max_tokens and cur_pos + 1 < self.eng.cfg.max_ctx) {
                 if (req.cancel_flag) |flag| {
                     if (flag.load(.acquire)) {
                         persist_on_exit = false;
+                        pin_ram_on_exit = false;
                         break;
                     }
                 }
@@ -1050,6 +1063,7 @@ pub const ServeAdapter = struct {
                 if (req.cancel_flag) |flag| {
                     if (flag.load(.acquire)) {
                         persist_on_exit = false;
+                        pin_ram_on_exit = false;
                         hit_eos_or_stop = true;
                         break;
                     }

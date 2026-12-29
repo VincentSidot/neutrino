@@ -869,13 +869,22 @@ pub const NemoChonkBackend = struct {
                 defer self.base.engine_mu.unlock(self.base.io);
                 var upd = self.adapter.store.pinNamespace(p.ns_hash, p.pinned);
                 if (p.ns_hash != 0) {
-                    if (self.adapter.cached_tokens.items.len > 0 and self.adapter.live_namespace_hash == p.ns_hash) {
-                        self.adapter.live_pinned = p.pinned;
-                        upd += 1;
-                    }
                     if (self.adapter.has_prompt_ckpt and self.adapter.ckpt_namespace_hash == p.ns_hash) {
                         self.adapter.ckpt_pinned = p.pinned;
                         upd += 1;
+                    }
+                    if (self.adapter.cached_tokens.items.len > 0 and self.adapter.live_namespace_hash == p.ns_hash) {
+                        self.adapter.live_pinned = p.pinned;
+                        upd += 1;
+                        if (p.pinned and !self.adapter.live_ephemeral and !self.adapter.store.contains(self.adapter.cached_tokens.items, self.adapter.cached_vision_hash)) {
+                            if (self.base.context.setCurrent()) {
+                                nemochonk.serve_adapter.serve_prefix.archiveLiveBranchRam(&self.adapter) catch |err| {
+                                    log.warn("pin_cache_namespace archiveLiveBranchRam failed: {t}", .{err});
+                                };
+                            } else |err| {
+                                log.warn("pin_cache_namespace setCurrent failed: {t}", .{err});
+                            }
+                        }
                     }
                 }
                 const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;

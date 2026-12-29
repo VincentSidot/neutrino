@@ -193,6 +193,21 @@ pub const DiskCache = struct {
         kv_key_id: ?[]const u8,
         snap: *const kv_pool.KvSnapshot,
     ) Error!bool {
+        return self.saveForKeyWithFlags(tokens, vision_hash, namespace_hash, pinned, 0, kv_key_id, snap);
+    }
+
+    /// Atomically persists a `KvSnapshot` with `vision_hash` and extra `CheckpointStore`
+    /// caller flags (e.g. `l3_cache.checkpoint_store.flag_shared_prefix`, `#196`) under `kv_key_id`.
+    pub fn saveForKeyWithFlags(
+        self: *DiskCache,
+        tokens: []const u32,
+        vision_hash: u64,
+        namespace_hash: u64,
+        pinned: bool,
+        extra_user_flags: u32,
+        kv_key_id: ?[]const u8,
+        snap: *const kv_pool.KvSnapshot,
+    ) Error!bool {
         if (tokens.len == 0 or snap.seq_len != tokens.len) return error.Incompatible;
         if (snap.kv_mode != self.kv_mode or snap.swa_ring_cap != self.swa_ring_cap) return error.Incompatible;
 
@@ -202,6 +217,7 @@ pub const DiskCache = struct {
             .vision_hash = vision_hash,
             .namespace_hash = namespace_hash,
             .pinned = pinned,
+            .user_flags = extra_user_flags,
             .model_meta = encodeMeta(snap.swa_bytes.len, snap.full_bytes.len, snap.sink_bytes.len, snap.full_per_layer_bytes),
             .kv_key_id = kv_key_id,
         }, &slices);
@@ -256,7 +272,8 @@ pub const DiskCache = struct {
         }
     }
 
-    /// Evicts all unpinned checkpoints belonging to `namespace_hash`. Returns bytes reclaimed.
+    /// Evicts all checkpoints (including pinned ones) belonging to `namespace_hash` (`#199`).
+    /// Never evicts `namespace_hash == 0`. Returns bytes reclaimed.
     pub fn evictNamespace(self: *DiskCache, namespace_hash: u64) u64 {
         return self.store.evictNamespace(namespace_hash);
     }
@@ -348,6 +365,8 @@ test "Glimmer DiskCache round-trip save, reopen, prefix restore, and pin/evict (
         try std.testing.expectEqualSlices(u8, &full_buf, loaded.kv.full_bytes);
         try std.testing.expectEqualSlices(u8, &sink_buf, loaded.kv.sink_bytes);
         try std.testing.expectEqual(@as(u64, 8), loaded.kv.full_per_layer_bytes);
+        // Pin namespace 0x55 and verify explicit evictNamespace still reclaims it (#199).
+        try std.testing.expectEqual(@as(u32, 1), dc.pinNamespace(0x55, true));
         try std.testing.expect(dc.evictNamespace(0x55) > 0);
         try std.testing.expectEqual(@as(u32, 0), dc.stats().blocks);
     }

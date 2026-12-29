@@ -514,6 +514,11 @@ pub const GlimmerBackend = struct {
             eff_gen_req.image_token_id = patch_id;
         }
 
+        if (is_chat) {
+            const shared_len = glimmer.chat.findAtemSharedPrefixLen(&self.tok, eff_prompt);
+            eff_gen_req.shared_prefix_len = @intCast(@min(shared_len, std.math.maxInt(u32)));
+        }
+
         const res = self.adapter.generate(eff_prompt, eff_gen_req, driver.asTokenSink()) catch |err| {
             if (cuda.toPoisonError(err)) |pe| return pe;
             return switch (err) {
@@ -582,17 +587,34 @@ pub const GlimmerBackend = struct {
         return switch (op) {
             .get_cache_stats => .{
                 .cache_stats = .{
-                    .radix = .{},
+                    .radix = .{
+                        .cached_pages = @intCast((self.adapter.shared_prefixes.totalTokens() + 63) / 64),
+                        .checkpoints = self.adapter.shared_prefixes.count(),
+                        .checkpoint_bytes = self.adapter.shared_prefixes.totalBytes(),
+                    },
                     .disk = if (self.adapter.disk_cache) |dc| dc.stats() else .{},
                 },
             },
             .evict_cache_namespace => |ns_hash| blk: {
+                self.base.context.setCurrent() catch |err| log.warn("glimmer evict_cache_namespace setCurrent failed: {t}", .{err});
+                const ev = self.adapter.evictNamespace(ns_hash);
                 const disk_freed: u64 = if (self.adapter.disk_cache) |dc| dc.evictNamespace(ns_hash) else 0;
-                break :blk .{ .cache_evicted = .{ .disk_bytes_freed = disk_freed } };
+                self.refreshCachedStatsLocked();
+                break :blk .{ .cache_evicted = .{
+                    .ram_pages_freed = @intCast((ev.tokens_freed + 63) / 64),
+                    .ram_checkpoints_freed = ev.entries_freed,
+                    .ram_bytes_freed = ev.bytes_freed,
+                    .disk_bytes_freed = disk_freed,
+                } };
             },
             .pin_cache_namespace => |p| blk: {
+                var ram_upd: u32 = 0;
+                if (p.ns_hash != 0 and self.adapter.cached_tokens.items.len > 0 and self.adapter.live_namespace_hash == p.ns_hash) {
+                    self.adapter.live_pinned = p.pinned;
+                    ram_upd = 1;
+                }
                 const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;
-                break :blk .{ .cache_pinned = .{ .disk_blocks_updated = disk_upd } };
+                break :blk .{ .cache_pinned = .{ .ram_nodes_updated = ram_upd, .disk_blocks_updated = disk_upd } };
             },
             .unlock_cache_key => |kid_hash| blk: {
                 const unlocked: u32 = if (self.adapter.disk_cache) |dc| (dc.unlockKey(kid_hash) catch 0) else 0;

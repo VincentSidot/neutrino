@@ -699,6 +699,45 @@ pub fn encodeChat(tok: *const GlimmerTokenizer, gpa: Allocator, messages: []cons
     return out.toOwnedSlice(gpa);
 }
 
+/// Returns the token length of the leading fixed ATEM system/developer prefix
+/// (`[<|begin_of_text|>] (<|start|>(system|developer)<|message|>...<|eot|>)+`)
+/// right before the first conversation turn, or `0` if none is present (`0` heap allocs, `#196`).
+pub fn findAtemSharedPrefixLen(tok: *const GlimmerTokenizer, prompt_ids: []const u32) usize {
+    var pos: usize = 0;
+    if (pos < prompt_ids.len and prompt_ids[pos] == tok.special.bos) {
+        pos += 1;
+    }
+
+    var saw_rules = false;
+    while (pos < prompt_ids.len and prompt_ids[pos] == tok.special.start) {
+        const msg_idx = std.mem.findScalarPos(u32, prompt_ids, pos + 1, tok.special.message) orelse break;
+        var role_buf: [16]u8 = undefined;
+        var role_len: usize = 0;
+        var invalid_role = false;
+        for (prompt_ids[pos + 1 .. msg_idx]) |tid| {
+            if (tok.isSpecial(tid)) {
+                invalid_role = true;
+                break;
+            }
+            const piece = tok.tokenBytes(tid);
+            if (role_len + piece.len > role_buf.len) {
+                invalid_role = true;
+                break;
+            }
+            @memcpy(role_buf[role_len .. role_len + piece.len], piece);
+            role_len += piece.len;
+        }
+        if (invalid_role) break;
+        const role = role_buf[0..role_len];
+        if (!std.mem.eql(u8, role, "system") and !std.mem.eql(u8, role, "developer")) break;
+
+        const eot_idx = std.mem.findScalarPos(u32, prompt_ids, msg_idx + 1, tok.special.eot) orelse break;
+        pos = eot_idx + 1;
+        saw_rules = true;
+    }
+    return if (saw_rules) pos else 0;
+}
+
 // ============================================================================
 // Streaming ATEM Channel & Tool-Call Parser
 // ============================================================================
@@ -716,11 +755,16 @@ pub const AtemStreamParser = struct {
     tool_body: std.ArrayList(u8) = .empty,
     utf8_dec: tokenizer.StreamDecoder = .{},
     utf8_tmp: std.ArrayList(u8) = .empty,
+    id_gen: tokenizer.ToolCallIdGen,
     tool_call_index: u32 = 0,
 
     /// Creates a streaming ATEM parser (`initial_user_channel = true` when prompt prefilled ` to=user<|message|>`).
     pub fn init(gpa: Allocator, initial_user_channel: bool) AtemStreamParser {
-        return .{ .gpa = gpa, .channel = if (initial_user_channel) .content else .header };
+        return .{
+            .gpa = gpa,
+            .channel = if (initial_user_channel) .content else .header,
+            .id_gen = tokenizer.ToolCallIdGen.init(0),
+        };
     }
 
     /// Releases all internal scratch buffers.
@@ -729,6 +773,7 @@ pub const AtemStreamParser = struct {
         self.tool_name.deinit(self.gpa);
         self.tool_body.deinit(self.gpa);
         self.utf8_tmp.deinit(self.gpa);
+        self.id_gen.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -853,8 +898,9 @@ pub const AtemStreamParser = struct {
             self.gpa.free(parsed.name);
             self.gpa.free(parsed.arguments);
         }
-        var id_buf: [32]u8 = undefined;
-        const call_id = std.mem.print(&id_buf, "call_glimmer_{d}", .{self.tool_call_index}) catch "call_glimmer_0";
+        const model_id = extractAttr(self.tool_body.items, "<atem:invoke", "id");
+        const call_id = try self.id_gen.resolve(self.gpa, model_id);
+        defer self.gpa.free(call_id);
         const tc: ParsedToolCall = .{ .id = call_id, .name = parsed.name, .arguments = parsed.arguments };
         try onToolCall(ctx, self.tool_call_index, &tc);
         self.tool_call_index += 1;
@@ -1114,6 +1160,7 @@ test "GlimmerTokenizer loads real Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and parses
         gpa: Allocator,
         reasoning: std.ArrayList(u8) = .empty,
         content: std.ArrayList(u8) = .empty,
+        tool_id: std.ArrayList(u8) = .empty,
         tool_name: std.ArrayList(u8) = .empty,
         tool_args: std.ArrayList(u8) = .empty,
         tool_count: u32 = 0,
@@ -1126,6 +1173,7 @@ test "GlimmerTokenizer loads real Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and parses
         }
         fn onT(c: *@This(), _: u32, tc: *const ParsedToolCall) anyerror!void {
             c.tool_count += 1;
+            try c.tool_id.appendSlice(c.gpa, tc.id);
             try c.tool_name.appendSlice(c.gpa, tc.name);
             try c.tool_args.appendSlice(c.gpa, tc.arguments);
         }
@@ -1135,6 +1183,7 @@ test "GlimmerTokenizer loads real Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and parses
     defer {
         col.reasoning.deinit(gpa);
         col.content.deinit(gpa);
+        col.tool_id.deinit(gpa);
         col.tool_name.deinit(gpa);
         col.tool_args.deinit(gpa);
     }
@@ -1149,6 +1198,7 @@ test "GlimmerTokenizer loads real Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and parses
     try std.testing.expectEqualStrings("Let me check.", col.reasoning.items);
     try std.testing.expectEqualStrings("The answer is 4.", col.content.items);
     try std.testing.expectEqual(@as(u32, 1), col.tool_count);
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(col.tool_id.items));
     try std.testing.expectEqualStrings("calc", col.tool_name.items);
     try std.testing.expectEqualStrings("{\"expr\":\"2+2\"}", col.tool_args.items);
 }
@@ -1170,4 +1220,53 @@ test "Glimmer formatChat emits <|patch|> inside tool_output in part order (#194)
     const p_tool = std.mem.find(u8, rendered, tool_needle) orelse return error.TestUnexpectedResult;
     const p_user = std.mem.find(u8, rendered, user_needle) orelse return error.TestUnexpectedResult;
     try std.testing.expect(p_tool < p_user);
+}
+
+test "findAtemSharedPrefixLen locates leading system and developer ATEM blocks with zero allocs (#196)" {
+    const gpa = std.testing.allocator;
+    var vocab = [_][]const u8{ "sys", "tem", "developer", "user", "rules", "hello" };
+    var is_sp = [_]bool{ false, false, false, false, false, false };
+    const sp: SpecialIds = .{ .bos = 100, .start = 101, .message = 102, .eot = 103, .eos = 104, .pad = 105 };
+    const tok: GlimmerTokenizer = .{
+        .base = .{
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .vocab = &vocab,
+            .bpe_to_id = .empty,
+            .byte_token_id = @splat(0),
+            .merge_table = .empty,
+            .specials = &.{},
+            .eos_id = sp.eos,
+            .pad_id = sp.pad,
+            .bos_id = sp.bos,
+            .add_bos = true,
+            .im_start_id = null,
+            .im_end_id = null,
+            .think_start_id = null,
+            .think_end_id = null,
+            .endoftext_id = null,
+        },
+        .special = sp,
+        .is_special_table = &is_sp,
+    };
+
+    // BOS + multi-token "sys"+"tem" block + user turn.
+    const single_sys = [_]u32{ sp.bos, sp.start, 0, 1, sp.message, 4, 4, sp.eot, sp.start, 3, sp.message, 5, sp.eot };
+    try std.testing.expectEqual(@as(usize, 8), findAtemSharedPrefixLen(&tok, &single_sys));
+
+    // BOS + system + developer + user turn -> stops right before user.
+    const sys_and_dev = [_]u32{ sp.bos, sp.start, 0, 1, sp.message, 4, sp.eot, sp.start, 2, sp.message, 4, sp.eot, sp.start, 3, sp.message, 5, sp.eot };
+    try std.testing.expectEqual(@as(usize, 12), findAtemSharedPrefixLen(&tok, &sys_and_dev));
+
+    // Without leading BOS.
+    const no_bos = [_]u32{ sp.start, 2, sp.message, 4, sp.eot, sp.start, 3, sp.message, 5, sp.eot };
+    try std.testing.expectEqual(@as(usize, 5), findAtemSharedPrefixLen(&tok, &no_bos));
+
+    // User-only (no system/developer block) -> 0.
+    const user_only = [_]u32{ sp.bos, sp.start, 3, sp.message, 5, sp.eot };
+    try std.testing.expectEqual(@as(usize, 0), findAtemSharedPrefixLen(&tok, &user_only));
+
+    // Unclosed system block / empty -> 0.
+    const unclosed = [_]u32{ sp.bos, sp.start, 0, 1, sp.message, 4, 4 };
+    try std.testing.expectEqual(@as(usize, 0), findAtemSharedPrefixLen(&tok, &unclosed));
+    try std.testing.expectEqual(@as(usize, 0), findAtemSharedPrefixLen(&tok, &.{}));
 }

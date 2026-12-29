@@ -25,6 +25,15 @@ const disk_cache_mod = @import("disk_cache.zig");
 const later_mod = @import("later.zig");
 const serve_hooks = @import("serve_hooks.zig");
 const dflash_decode = @import("dflash_decode.zig");
+/// Prefix-cache, prompt checkpoint, namespace eviction (`#199`), and shared-prefix snapshot helpers (`#196`).
+pub const serve_prefix = @import("serve_prefix.zig");
+
+/// Minimum shared rules/tools prefix length in tokens before auto-snapshotting (`#196`).
+pub const min_shared_prefix_tokens = serve_prefix.min_shared_prefix_tokens;
+/// Tekken v15 control token IDs for locating the fixed rules/tools prefix boundary (`#196`).
+pub const TekkenPrefixIds = serve_prefix.TekkenPrefixIds;
+/// Scans a Tekken v15 prompt for its leading fixed rules/tools prefix length (`#196`).
+pub const findTekkenSharedPrefixLen = serve_prefix.findTekkenSharedPrefixLen;
 
 const Allocator = std.mem.Allocator;
 const DevicePtr = cuda.DevicePtr;
@@ -112,6 +121,8 @@ pub const GenerateRequest = struct {
     no_disk_cache: bool = false,
     /// Optional L3 `KeyRing` key ID (`#160`).
     kv_key_id: ?[]const u8 = null,
+    /// Leading fixed rules/tools prefix length in tokens for automatic shared-prefix snapshotting (`#196`).
+    shared_prefix_len: u32 = 0,
     /// Optional lock-free live progress hook for `/v1/metrics` (`#134`).
     progress: ?ProgressHook = null,
     /// Opt-in training-free LaTER continuous latent reasoning config (`#133`).
@@ -181,6 +192,9 @@ pub const ServeAdapter = struct {
     /// so distinct images with identical `[IMG]` token counts never falsely collide in prefix cache.
     cached_vision_hash: u64 = 0,
     ckpt_vision_hash: u64 = 0,
+    /// Namespace/pin metadata for `prompt_ckpt` so explicit namespace deletion reclaims it (`#199`).
+    ckpt_namespace_hash: u64 = 0,
+    ckpt_pinned: bool = false,
     /// Cache metadata for the currently live GPU branch (used when archiving to `SessionStore`).
     live_namespace_hash: u64 = 0,
     live_ephemeral: bool = false,
@@ -439,123 +453,26 @@ pub const ServeAdapter = struct {
         self.has_last_target_h = true;
     }
 
+    /// Evicts all RAM branches, the live GPU branch, and the host prompt checkpoint belonging
+    /// to `ns_hash` (`ns_hash == 0` is a no-op so shared rules are never touched, `#199`).
+    pub fn evictNamespace(self: *ServeAdapter, ns_hash: u64) session_store_mod.EvictStats {
+        return serve_prefix.evictNamespace(self, ns_hash);
+    }
+
     fn savePromptCheckpoint(self: *ServeAdapter, prompt_ids: []const u32, save_target_h: bool) Error!void {
-        if (self.prompt_ckpt_conv == null) {
-            self.prompt_ckpt_conv = try self.gpa.alloc(u8, gdp_conv_bytes);
-        }
-        if (self.prompt_ckpt_ssm == null) {
-            self.prompt_ckpt_ssm = try self.gpa.alloc(u8, gdp_ssm_bytes);
-        }
-        try cuda.memory.copyDtoHAsync(self.prompt_ckpt_conv.?, self.eng.gdp_conv_state, self.eng.stream);
-        try cuda.memory.copyDtoHAsync(self.prompt_ckpt_ssm.?, self.eng.gdp_ssm_state, self.eng.stream);
-        if (save_target_h) {
-            try cuda.memory.copyDtoHAsync(std.mem.sliceAsBytes(&self.prompt_ckpt_target_h), self.eng.d_target_h, self.eng.stream);
-        }
-        try self.eng.stream.synchronize();
-        self.prompt_ckpt_tokens.clearRetainingCapacity();
-        try self.prompt_ckpt_tokens.appendSlice(self.gpa, prompt_ids);
-        self.ckpt_vision_hash = self.cached_vision_hash;
-        self.prompt_ckpt_has_target_h = save_target_h;
-        self.has_prompt_ckpt = true;
+        return serve_prefix.savePromptCheckpoint(self, prompt_ids, save_target_h);
     }
 
     fn restorePromptCheckpoint(self: *ServeAdapter) Error!void {
-        try cuda.memory.copyHtoDAsync(self.eng.gdp_conv_state, self.prompt_ckpt_conv.?, self.eng.stream);
-        try cuda.memory.copyHtoDAsync(self.eng.gdp_ssm_state, self.prompt_ckpt_ssm.?, self.eng.stream);
-        try self.eng.stream.synchronize();
-        self.last_target_h = self.prompt_ckpt_target_h;
-        self.has_last_target_h = self.prompt_ckpt_has_target_h;
-        self.cached_vision_hash = self.ckpt_vision_hash;
-        self.cached_tokens.clearRetainingCapacity();
-        try self.cached_tokens.appendSlice(self.gpa, self.prompt_ckpt_tokens.items);
+        return serve_prefix.restorePromptCheckpoint(self);
     }
 
-    /// Captures the live GPU branch (and shares its `KvBlob` with `prompt_ckpt` when shorter)
-    /// into `self.store` before switching away so alternating branches stay warm (`#129`).
     fn archiveLiveBranch(self: *ServeAdapter) Error!void {
-        const live_len = self.cached_tokens.items.len;
-        if (live_len == 0 or self.live_ephemeral) return;
-
-        const kv_blob = try KvBlob.captureFromEngine(self.gpa, &self.eng, @intCast(live_len));
-        defer kv_blob.release(self.gpa);
-
-        const live_gdp = try GdpBlob.captureFromEngine(self.gpa, &self.eng, self.last_target_h, self.has_last_target_h);
-        defer live_gdp.release(self.gpa);
-
-        _ = try self.store.putAutoBranch(
-            self.cached_tokens.items,
-            self.cached_vision_hash,
-            live_gdp,
-            kv_blob,
-            self.live_namespace_hash,
-            self.live_pinned,
-        );
-        if (!self.live_no_disk_cache) {
-            if (self.disk_cache) |dc| if (live_len >= disk_cache_mod.default_min_persist_tokens) {
-                _ = dc.saveForKey(self.cached_tokens.items, self.cached_vision_hash, self.live_namespace_hash, self.live_pinned, self.liveKvKeyId(), live_gdp, kv_blob) catch |err| log.warn("L3 archive save failed: {t}", .{err});
-            };
-        }
-
-        // Also preserve `prompt_ckpt` sharing the exact same `kv_blob` (0 extra KV bytes, 0 extra DtoH!)
-        // so follow-up turns that stripped reasoning_content still achieve a 100% prompt prefix hit.
-        if (self.has_prompt_ckpt and
-            self.prompt_ckpt_tokens.items.len > 0 and
-            self.prompt_ckpt_tokens.items.len < live_len and
-            self.ckpt_vision_hash == self.cached_vision_hash and
-            self.prompt_ckpt_conv != null and
-            self.prompt_ckpt_ssm != null)
-        {
-            const ckpt_gdp = try GdpBlob.createFromSlices(
-                self.gpa,
-                self.prompt_ckpt_conv.?,
-                self.prompt_ckpt_ssm.?,
-                self.prompt_ckpt_target_h,
-                self.prompt_ckpt_has_target_h,
-            );
-            defer ckpt_gdp.release(self.gpa);
-
-            _ = try self.store.putAutoBranch(
-                self.prompt_ckpt_tokens.items,
-                self.ckpt_vision_hash,
-                ckpt_gdp,
-                kv_blob,
-                self.live_namespace_hash,
-                self.live_pinned,
-            );
-            if (!self.live_no_disk_cache) {
-                if (self.disk_cache) |dc| if (self.prompt_ckpt_tokens.items.len >= disk_cache_mod.default_min_persist_tokens) {
-                    _ = dc.saveForKey(self.prompt_ckpt_tokens.items, self.ckpt_vision_hash, self.live_namespace_hash, self.live_pinned, self.liveKvKeyId(), ckpt_gdp, kv_blob) catch |err| log.warn("L3 ckpt save failed: {t}", .{err});
-                };
-            }
-        }
+        return serve_prefix.archiveLiveBranch(self);
     }
 
-    /// Restores GPU state from a stored `SessionEntry`, skipping any `[0..lcp)` KV prefix
-    /// already bit-exact on GPU (`#129`).
     fn restoreFromEntry(self: *ServeAdapter, entry: *const SessionEntry) Error!void {
-        const gdp = entry.gdp orelse return error.CallbackFailed;
-        const kv = entry.kv orelse return error.CallbackFailed;
-        const range = session_store_mod.computeRestoreRange(
-            self.cached_tokens.items,
-            self.cached_vision_hash,
-            entry.tokens,
-            entry.vision_hash,
-        );
-        try self.eng.ensureKvCapacity(@intCast(entry.tokens.len));
-        try kv.restoreToEngine(&self.eng, @intCast(entry.tokens.len), range.mqa_start, range.mtp_start);
-        try gdp.restoreToEngine(&self.eng);
-
-        self.last_target_h = gdp.target_h;
-        self.has_last_target_h = gdp.has_target_h;
-        self.cached_vision_hash = entry.vision_hash;
-        self.cached_tokens.clearRetainingCapacity();
-        try self.cached_tokens.appendSlice(self.gpa, entry.tokens);
-        self.has_prompt_ckpt = false;
-        self.ckpt_vision_hash = 0;
-        self.live_namespace_hash = entry.namespace_hash;
-        self.live_ephemeral = false;
-        self.live_pinned = entry.pinned;
-        if (self.dflash) |df| df.onBranchSwitch();
+        return serve_prefix.restoreFromEntry(self, entry);
     }
 
     fn buildVisQuery(
@@ -627,7 +544,16 @@ pub const ServeAdapter = struct {
             req_vis_hash == self.cached_vision_hash and
             std.mem.eql(u32, self.cached_tokens.items, prompt_ids);
         if (!exact_live) {
-            const prepared = try self.preparePrefixAndPrefill(prompt_ids, vq.q, vis_override, image_token_id, use_mtp, false, null, null, no_disk_cache, kv_key_id);
+            const prepared = try serve_prefix.preparePrefixAndPrefill(self, .{
+                .prompt_ids = prompt_ids,
+                .vis_query = vq.q,
+                .vis_override = vis_override,
+                .image_token_id = image_token_id,
+                .use_mtp = use_mtp,
+                .compute_last_logits = false,
+                .no_disk_cache = no_disk_cache,
+                .kv_key_id = kv_key_id,
+            });
             if (prepared.cancelled) return error.CallbackFailed;
             if (use_mtp) try self.saveTargetH(0);
         }
@@ -775,6 +701,8 @@ pub const ServeAdapter = struct {
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = vis_hash;
             self.ckpt_vision_hash = 0;
+            self.ckpt_namespace_hash = 0;
+            self.ckpt_pinned = false;
             self.has_last_target_h = false;
             self.has_prompt_ckpt = false;
 
@@ -817,178 +745,6 @@ pub const ServeAdapter = struct {
         try self.restorePromptCheckpoint();
     }
 
-    const PrefillPrepResult = struct {
-        cached_len: usize = 0,
-        pstats: prefill_mod.PrefillStats = .{},
-        cancelled: bool = false,
-    };
-
-    fn preparePrefixAndPrefill(
-        self: *ServeAdapter,
-        prompt_ids: []const u32,
-        vis_query: l3_cache.VisionPrefixQuery,
-        vis_override: ?prefill_mod.VisionOverride,
-        image_token_id: u32,
-        use_mtp: bool,
-        compute_last_logits: bool,
-        cancel_flag: ?*const std.atomic.Value(bool),
-        progress: ?ProgressHook,
-        no_disk_cache: bool,
-        kv_key_id: ?[]const u8,
-    ) Error!PrefillPrepResult {
-        const req_vis_hash = vis_query.fullHash();
-        const live_len = self.cached_tokens.items.len;
-        const live_hit = vis_query.matchesEntry(prompt_ids, self.cached_tokens.items, self.cached_vision_hash);
-
-        const ckpt_len = self.prompt_ckpt_tokens.items.len;
-        const ckpt_hit = !live_hit and self.has_prompt_ckpt and
-            vis_query.matchesEntry(prompt_ids, self.prompt_ckpt_tokens.items, self.ckpt_vision_hash);
-
-        // Search multi-branch `SessionStore` (L2 RAM) or L3 NVMe `DiskCache` (`#129`, `#132`, `#193`).
-        const cur_ram_len: usize = if (live_hit) live_len else if (ckpt_hit) ckpt_len else 0;
-        var store_match_id: ?u64 = blk: {
-            if (self.store.findBestPrefixWithQuery(prompt_ids, vis_query)) |best| {
-                if (best.tokens.len > cur_ram_len) break :blk best.id;
-            }
-            break :blk null;
-        };
-        const best_ram_len: usize = if (store_match_id) |sid| blk: {
-            for (self.store.entries.items) |*e| if (e.id == sid) break :blk e.tokens.len;
-            break :blk cur_ram_len;
-        } else cur_ram_len;
-        var archived_for_disk = false;
-        if (!no_disk_cache) {
-            if (self.disk_cache) |dc| if (dc.findBestPrefixIndexWithQuery(prompt_ids, vis_query, kv_key_id)) |l3_idx| {
-                const l3_toks: u32 = @intCast(dc.store.entries.items[l3_idx].tokens.len);
-                if (l3_toks > best_ram_len) {
-                    if (progress) |p| p.onRestore(0, l3_toks);
-                    try self.archiveLiveBranch();
-                    archived_for_disk = true;
-                    store_match_id = try dc.promoteIntoStoreWithQuery(&self.store, prompt_ids, vis_query, kv_key_id);
-                }
-            };
-        }
-
-        var cached_len: usize = 0;
-        var pstats = prefill_mod.PrefillStats{};
-
-        if (live_hit or ckpt_hit or store_match_id != null) {
-            if (store_match_id) |hit_id| {
-                if (!archived_for_disk) try self.archiveLiveBranch();
-                const hit_entry = blk: {
-                    for (self.store.entries.items) |*e| {
-                        if (e.id == hit_id) break :blk e;
-                    }
-                    return error.CallbackFailed;
-                };
-                const rest_toks: u32 = @intCast(hit_entry.tokens.len);
-                if (!archived_for_disk) if (progress) |p| p.onRestore(0, rest_toks);
-                try self.restoreFromEntry(hit_entry);
-                cached_len = self.cached_tokens.items.len;
-                if (progress) |p| p.onRestore(@intCast(cached_len), @intCast(cached_len));
-            } else if (ckpt_hit) {
-                if (progress) |p| p.onRestore(0, @intCast(ckpt_len));
-                if (live_len > ckpt_len) try self.archiveLiveBranch();
-                try self.restorePromptCheckpoint();
-                cached_len = ckpt_len;
-                if (self.dflash) |df| df.onPromptCkptRestore(@intCast(ckpt_len));
-                if (progress) |p| p.onRestore(@intCast(ckpt_len), @intCast(ckpt_len));
-            } else {
-                cached_len = live_len;
-                if (self.dflash) |df| df.onLivePrefixHit(@intCast(live_len));
-            }
-
-            const k_prefix = vis_query.countPrefixImageTokens(prompt_ids, cached_len) orelse 0;
-            const suffix_vis: ?prefill_mod.VisionOverride = if (vis_override) |vo|
-                (if (k_prefix < vo.embeds.len) .{ .embeds = vo.embeds[k_prefix..], .image_token_id = vo.image_token_id } else null)
-            else
-                null;
-            const suffix = prompt_ids[cached_len..];
-            if (progress) |p| p.onPrefillStartFn(p.ctx, @intCast(suffix.len), @intCast(cached_len));
-            if (use_mtp and self.has_last_target_h) {
-                @memcpy(self.eng.host_xfer[0 .. dim * 4], std.mem.sliceAsBytes(&self.last_target_h));
-                try cuda.memory.copyHtoDAsync(self.eng.d_target_h, self.eng.host_xfer[0 .. dim * 4], self.eng.stream);
-                const emb0_ov: ?*const [dim]f32 = if (suffix[0] == image_token_id)
-                    (if (suffix_vis) |sv| (if (sv.embeds.len > 0) &sv.embeds[0] else null) else null)
-                else
-                    null;
-                _ = try mtp_mod.mtpStepBatchWithEmbed(&self.eng, &.{suffix[0]}, emb0_ov, self.eng.d_target_h, @intCast(cached_len - 1), false);
-            }
-            pstats = try prefill_mod.prefillBatched(&self.eng, suffix, @intCast(cached_len), .{
-                .chunk_size = self.prefill_chunk,
-                .populate_mtp = use_mtp,
-                .compute_last_logits = compute_last_logits,
-                .vision = suffix_vis,
-                .cancel_flag = cancel_flag,
-                .onChunkFn = if (progress) |p| p.onPrefillChunkFn else null,
-                .on_chunk_ctx = if (progress) |p| p.ctx else null,
-                .dflash_taps = if (self.dflash) |df| df.prefillTapSink() else null,
-            });
-            if (pstats.cancelled) {
-                self.cached_tokens.clearRetainingCapacity();
-                self.cached_vision_hash = 0;
-                self.has_last_target_h = false;
-                return .{ .cached_len = cached_len, .pstats = pstats, .cancelled = true };
-            }
-            self.cached_vision_hash = req_vis_hash;
-            try self.cached_tokens.appendSlice(self.gpa, suffix);
-        } else {
-            if (live_len > 0 or (self.has_prompt_ckpt and ckpt_len > 0)) {
-                const live_diff = firstDiffPos(prompt_ids, self.cached_tokens.items);
-                const ckpt_diff = if (self.has_prompt_ckpt) firstDiffPos(prompt_ids, self.prompt_ckpt_tokens.items) else 0;
-                const got_live: i64 = if (live_diff < prompt_ids.len) @intCast(prompt_ids[live_diff]) else -1;
-                const exp_live: i64 = if (live_diff < live_len) @intCast(self.cached_tokens.items[live_diff]) else -1;
-                const got_ckpt: i64 = if (self.has_prompt_ckpt and ckpt_diff < prompt_ids.len) @intCast(prompt_ids[ckpt_diff]) else -1;
-                const exp_ckpt: i64 = if (self.has_prompt_ckpt and ckpt_diff < ckpt_len) @intCast(self.prompt_ckpt_tokens.items[ckpt_diff]) else -1;
-                log.debug(
-                    "prefix cache miss: prompt={d} live={d} ckpt={d} branches={d} vis_match={} | live_diff@{d} ({d} vs {d}) | ckpt_diff@{d} ({d} vs {d})",
-                    .{
-                        prompt_ids.len,
-                        live_len,
-                        if (self.has_prompt_ckpt) ckpt_len else 0,
-                        self.store.entries.items.len,
-                        req_vis_hash == self.cached_vision_hash,
-                        live_diff,
-                        got_live,
-                        exp_live,
-                        ckpt_diff,
-                        got_ckpt,
-                        exp_ckpt,
-                    },
-                );
-            }
-            try self.archiveLiveBranch();
-            try self.eng.resetState();
-            if (self.dflash) |df| df.onFreshPrefill();
-            self.cached_tokens.clearRetainingCapacity();
-            self.cached_vision_hash = req_vis_hash;
-            self.ckpt_vision_hash = 0;
-            self.has_last_target_h = false;
-            self.has_prompt_ckpt = false;
-            if (progress) |p| p.onPrefillStartFn(p.ctx, @intCast(prompt_ids.len), 0);
-            pstats = try prefill_mod.prefillBatched(&self.eng, prompt_ids, 0, .{
-                .chunk_size = self.prefill_chunk,
-                .populate_mtp = use_mtp,
-                .compute_last_logits = compute_last_logits,
-                .vision = vis_override,
-                .cancel_flag = cancel_flag,
-                .onChunkFn = if (progress) |p| p.onPrefillChunkFn else null,
-                .on_chunk_ctx = if (progress) |p| p.ctx else null,
-                .dflash_taps = if (self.dflash) |df| df.prefillTapSink() else null,
-            });
-            if (pstats.cancelled) {
-                self.cached_tokens.clearRetainingCapacity();
-                self.has_last_target_h = false;
-                return .{ .cached_len = 0, .pstats = pstats, .cancelled = true };
-            }
-            try self.cached_tokens.appendSlice(self.gpa, prompt_ids);
-        }
-
-        self.cum_hot += pstats.hot_experts;
-        self.cum_cold += pstats.cold_experts;
-        return .{ .cached_len = cached_len, .pstats = pstats, .cancelled = false };
-    }
-
     /// Runs exact multi-branch prefix-cached prefill + streaming decode (`MTP-1..3` or `W=1`),
     /// enforcing `thinking_budget_tokens`, optional top-k logit entropy, and dynamic tool masking.
     pub fn generate(
@@ -1014,6 +770,8 @@ pub const ServeAdapter = struct {
             self.cached_tokens.clearRetainingCapacity();
             self.cached_vision_hash = 0;
             self.ckpt_vision_hash = 0;
+            self.ckpt_namespace_hash = 0;
+            self.ckpt_pinned = false;
             self.has_last_target_h = false;
             self.has_prompt_ckpt = false;
         }
@@ -1028,7 +786,20 @@ pub const ServeAdapter = struct {
         self.eng.cfg.enable_promotion = self.eng.num_slabs > 0;
         self.eng.cfg.max_promote_per_token = 280;
 
-        const prep = try self.preparePrefixAndPrefill(prompt_ids, vq.q, vis_override, req.image_token_id, use_mtp, true, req.cancel_flag, req.progress, req.no_disk_cache, req.kv_key_id);
+        const prep = try serve_prefix.preparePrefixAndPrefill(self, .{
+            .prompt_ids = prompt_ids,
+            .vis_query = vq.q,
+            .vis_override = vis_override,
+            .image_token_id = req.image_token_id,
+            .use_mtp = use_mtp,
+            .compute_last_logits = true,
+            .cancel_flag = req.cancel_flag,
+            .progress = req.progress,
+            .cache_ephemeral = req.cache_ephemeral,
+            .no_disk_cache = req.no_disk_cache,
+            .kv_key_id = req.kv_key_id,
+            .shared_prefix_len = req.shared_prefix_len,
+        });
         if (prep.cancelled) {
             return .{ .prompt_tokens = @intCast(prompt_ids.len), .cached_tokens = @intCast(prep.cached_len) };
         }
@@ -1109,10 +880,10 @@ pub const ServeAdapter = struct {
         if (thinking.shouldForceClose()) {
             first_tok = req.think_close_id;
         } else if (req.sampler) |hook| {
-            const need_host = use_stochastic or req.include_entropy or hook.needsHostLogits(thinking.in_thinking) or hook.blocksTop1(first_tok, thinking.in_thinking);
+            const need_host = use_stochastic or req.include_entropy or hook.blocksSpeculation(thinking.in_thinking) or hook.blocksTop1(first_tok, thinking.in_thinking);
             if (need_host) {
                 var used_topk = false;
-                if (hook.sampleTopKFn != null and !hook.needsHostLogits(thinking.in_thinking)) {
+                if (hook.sampleTopKFn != null and !hook.blocksSpeculation(thinking.in_thinking)) {
                     var tk_ids: [max_batch][64]u32 = undefined;
                     var tk_vals: [max_batch][64]f32 = undefined;
                     try self.eng.extractTopKLogits(1, &tk_ids, &tk_vals);
@@ -1225,11 +996,11 @@ pub const ServeAdapter = struct {
                     next_tok = req.think_close_id;
                 } else if (req.sampler) |hook| {
                     const need_host = use_stochastic or
-                        hook.needsHostLogits(thinking.in_thinking) or
+                        hook.blocksSpeculation(thinking.in_thinking) or
                         hook.blocksTop1(next_tok, thinking.in_thinking);
                     if (need_host) {
                         var used_topk = false;
-                        if (hook.sampleTopKFn != null and !hook.needsHostLogits(thinking.in_thinking)) {
+                        if (hook.sampleTopKFn != null and !hook.blocksSpeculation(thinking.in_thinking)) {
                             var tk_ids: [max_batch][64]u32 = undefined;
                             var tk_vals: [max_batch][64]f32 = undefined;
                             try self.eng.extractTopKLogits(1, &tk_ids, &tk_vals);
@@ -1288,7 +1059,7 @@ pub const ServeAdapter = struct {
                 const ctx_rem = self.eng.cfg.max_ctx - (cur_pos + 1);
                 var max_k: usize = @intCast(@min(self.mtp_depth, @min(rem -| 1, ctx_rem -| 1)));
 
-                // Cap speculative drafting at thinking budget & active mask boundaries (`#130`).
+                // Cap speculative drafting at thinking budget & active tool-header boundaries (`#130`, `#197`).
                 if (thinking.shouldForceClose()) {
                     max_k = 0;
                 } else {
@@ -1296,18 +1067,33 @@ pub const ServeAdapter = struct {
                 }
                 if (max_k > 0) {
                     if (req.sampler) |hook| {
-                        if (hook.needsHostLogits(thinking.in_thinking)) max_k = 0;
+                        if (hook.blocksSpeculation(thinking.in_thinking)) max_k = 0;
                     }
                 }
 
-                // Hit-rate & confidence adaptive MTP (`K in {1..max_k}`):
+                // Hit-rate & confidence adaptive MTP (`K in {1..max_k}`), with forced deterministic
+                // JSON schema draft extension up to `max_batch - 1` (`#197`):
                 // - `< 80%` hot hit: stay at `K = 1` (`W = 2`, 0 extra drafter pass, minimal cold CPU experts!)
                 // - `>= 80%` hot hit & `margin >= tau1`: extend to `K = 2` (`W = 3`)
                 // - `>= 88%` hot hit & high margins: extend to `K = 3` (`W = 4`)
-                var draft_dists: [3]DraftDist = .{ d1_next.dist, .{}, .{} };
-                var drafts: [3]u32 = .{ d1_next.dist.token, 0, 0 };
+                var draft_dists: [max_batch - 1]DraftDist = @splat(.{});
+                draft_dists[0] = d1_next.dist;
+                var drafts: [max_batch - 1]u32 = @splat(0);
+                drafts[0] = d1_next.dist.token;
                 var k_draft: usize = if (max_k == 0) 0 else 1;
-                if (max_k >= 2 and ema_hit >= 0.80) {
+                const forced_cap: usize = @intCast(@min(@as(u32, max_batch - 1), @min(rem -| 1, ctx_rem -| 1)));
+                const forced_k: ?usize = if (max_k > 0) blk: {
+                    if (req.sampler) |hook| {
+                        if (hook.needsHostLogits(thinking.in_thinking)) {
+                            const f_lim = thinking.maxDraftTokens(forced_cap);
+                            break :blk serve_hooks.extendForcedDrafts(hook, thinking, &drafts, &draft_dists, f_lim);
+                        }
+                    }
+                    break :blk null;
+                } else null;
+                if (forced_k) |fk| {
+                    k_draft = fk;
+                } else if (max_k >= 2 and ema_hit >= 0.80) {
                     const adapt = self.eng.cfg.adaptive_mtp;
                     if (d1_next.margin >= adapt.tau1) {
                         const d2_next = try self.sampleNextDraft(&.{drafts[0]}, mtp_h1_ptr, cur_pos + 1, @as(usize, cur_pos) + 2, use_stochastic, req.sampler);
@@ -1319,6 +1105,11 @@ pub const ServeAdapter = struct {
                             draft_dists[2] = d3_next.dist;
                             drafts[2] = d3_next.dist.token;
                             k_draft = 3;
+                        }
+                    }
+                    if (req.sampler) |hook| {
+                        if (hook.needsHostLogits(thinking.in_thinking)) {
+                            k_draft = serve_hooks.trimDraftsForHook(hook, thinking, &drafts, &draft_dists, k_draft, max_k);
                         }
                     }
                 }
@@ -1477,4 +1268,8 @@ test "firstDiffPos finds exact first diverging token index" {
     const b = [_]u32{ 1, 24, 500, 777, 25 };
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(&a, &b));
     try std.testing.expectEqual(@as(usize, 3), ServeAdapter.firstDiffPos(a[0..3], &a));
+}
+
+test {
+    _ = serve_prefix;
 }

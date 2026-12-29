@@ -48,6 +48,7 @@ test {
     _ = blob_io;
     _ = crypto;
     _ = checkpoint_store;
+    _ = @import("checkpoint_store_test.zig");
     _ = vision_prefix;
     try @import("std").testing.expectEqual(@as(usize, 3), longestCommonPrefix(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 9 }));
     try @import("std").testing.expectEqual(@as(usize, 0), longestCommonPrefix(&.{1}, &.{}));

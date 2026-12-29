@@ -170,14 +170,28 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
    multi-threaded SIMD loader `#127` cutting startup from `7.60 s` to **`1.04 s`
    warm / `1.14 s` @ `1M` SealKV**), served live via `neutrino-serve --nemochonk-dir <dir>`
    (OpenAI `/v1/chat/completions` SSE + `image_url`, `[THINK]` `reasoning_content`,
-   native Tekken v15 parallel `tool_calls`, `min_p` + `71–88 us` GPU Top-K64 sampling,
+   native Tekken v15 parallel `tool_calls` with shared conversation-unique 9-char alphanumeric IDs
+   (`[0-9A-Za-z]{9}`, `src/tokenizer/tool_call_id.zig`, `#195`: shared across Qwen4/NemoChonk/Glimmer
+   + `chat_http.zig` history deduplication keeping unique model-emitted IDs and replacing collisions
+   while preserving exact prefix cache hits across 3+ tool turns on all 3 model families),
+   `min_p` + `71–88 us` GPU Top-K64 sampling,
    `thinking_budget_tokens` soft `[/THINK]` + SSE top-k entropy + zero-invalidation
-   `allowed_tools`/`tool_mode` `#130` + sampler-level `response_format` `json_schema`/`json_object` `#143`,
+   `allowed_tools`/`tool_mode` `#130` + sampler-level `response_format` `json_schema`/`json_object` `#143`
+   with **speculative MTP/DFlash + forced single-choice tokens + 3-tier lazy host logits** (`#197`:
+   `top1 -> top64 -> per-slot DtoH`, `JsonSchemaMask` stack-copyable `Snapshot`/`allowsToken`/`forcedBytes`/`think_done`,
+   NemoChonk `g8i8-heretic` `137.7 tok/s` under JSON schema vs `136.8 tok/s` free = **`100.6 %`** `json == free` bit-exact
+   at `T=0`, forced-mask prose prompt `116.4 tok/s` `mtp=16/17`; Qwen4 `solo_mtp` `161.9 tok/s` under JSON schema vs `144.9–161.3 tok/s` free),
    opt-in training-free LaTER `latent_steps` (`src/nemochonk/later.zig`,
    `71 us` GPU Top-K64 + `stepEmbed` + MTP KV sync, `6/6` at `L=8 T=1.0` & `L=16 T=1.6` vs `5/6` base `#133`),
    multi-branch host-RAM `SessionStore` + `1.5 us`
    `/v1/sessions` zero-cost fork/merge `#129`, L3 NVMe `--kv-disk-dir` cold store
    `16.2 ms` / `2.88 GB/s` restart reload `21.4×` faster than re-prefill `#132`,
+   **shared fixed rules/tools prefix auto-snapshots** (`src/nemochonk/serve_prefix.zig`, `src/glimmer/serve_adapter.zig`,
+   `flag_shared_prefix` 2-tier LRU, `#196`: single-pass split prefill at system+tools boundary `>= 1000` tok with exact MTP bridge,
+   `namespace_hash=0`, survives thread deletion & model swaps, obeys `no_disk_cache`; RTX 3090: NemoChonk `3,887/3,899` cached in
+   `0.26 s` vs `2.21 s` `8.5×` faster + bit-exact `BANANA`, Glimmer `4,585/4,604` in `0.35 s` vs `6.02 s` `17.2×` faster),
+   **complete namespace deletion** (`DELETE /v1/cache/namespace/:ns`, `#199`: purges live branch, `prompt_ckpt` `30.2 MiB`,
+   L2 RAM, L3 disk, and pinned entries uniformly across NemoChonk/Glimmer/Qwen4 so deleted threads never resurrect or re-archive),
    lock-free `/v1/metrics` `"live"` progress `< 1.7 ms`, targeted `POST /v1/cancel` by `X-Request-Id`
    (`15.1 ms`) & stateless 1-pass `ephemeral` `POST /v1/judge` (`ALLOW 0.984` / `DENY 0.996`, 0 KV eviction) `#141`,
    multi-image batch `POST /v1/vision/score` under one `VramArbiter` lease `#144`,
@@ -190,11 +204,17 @@ strict `<= 22 GiB` peak VRAM budget for automated runs) in pure Zig + NVPTX:
        - **`.max`**: **`106.3–123.6 tok/s`** Prose (`93.8–96.4 %` hot hit, `+12.8 %` MTP-3) & **`97.4–110.9 tok/s`** Zig Code (`+14–46 %` domain-switch & warm vs pre-`#137`/`#138`).
        - **`.balanced`** (quiet CPU cores + PCIe split): **`97.1–106.7 tok/s`** Prose (`1.69` CPU cores) / **`91.7–94.8 tok/s`** Code (`2.31` CPU cores).
        - **`.silent`** (`0` CPU workers, 100 % PCIe→GPU via `PinnedHostL2Cache`): **`78.6–91.8 tok/s`** Prose at **`0.25–0.30` CPU core** (**`-47 %` CPU** vs pre-`#138`, `cpu_wait = 0.00 ms`) / **`53.5–66.6 tok/s`** Code (`0.48` core).
-   - **Super-Chunk Batched Prefill (`src/nemochonk/prefill.zig`, `prefill_super.zig`, `prefill_dsa.zig`, `#134`, `#139`, `chunk=4096–8192` sub-batched at `1024` + `IMMA.16832` Q8_0/MXFP4 + 4-slab async PCIe & L2 DMA + CPU AVX2)**:
-     **`1,774.5 tok/s`** `SealKV 8k` (`4.62 s`, **`+57.6–62.4 %`** vs `chunk=2048` `1,126 tok/s`),
-     **`1,738.6 tok/s`** `SealKV 16k` (`9.42 s`), **`1,759.4 tok/s`** `SealKV 40k` (`23.28 s` vs `36.5 s`,
-     `20,805 MiB <= 22 GiB`, **`190.3 ms`** TTFT on `48`-tok agentic delta @ `40k`);
-     `KL = 2.08e-5` sparse @ `2112`, `100 %` NIAH, `chunk=2048 == 4096 == 8192` exact top-1, auto-stepdown if VRAM tight.
+   - **Super-Chunk Batched Prefill (`src/nemochonk/{prefill,prefill_moe,prefill_super,prefill_dsa}.zig`, `#134`, `#139`, `#198`, `chunk=4096–8192` sub-batched at `1024` + `IMMA.16832` Q8_0/MXFP4/`g8i8` + 4-slab async PCIe & L2 DMA + batched AVX2 INT8 CPU)**:
+     - **Native MXFP4**: **`1,774.5 tok/s`** `SealKV 8k` (`4.62 s`, **`+57.6–62.4 %`** vs `chunk=2048` `1,126 tok/s`),
+       **`1,738.6 tok/s`** `SealKV 16k` (`9.42 s`), **`1,759.4 tok/s`** `SealKV 40k` (`23.28 s` vs `36.5 s`,
+       `20,805 MiB <= 22 GiB`, **`190.3 ms`** TTFT on `48`-tok agentic delta @ `40k`);
+       `KL = 2.08e-5` sparse @ `2112`, `100 %` NIAH, `chunk=2048 == 4096 == 8192` exact top-1, auto-stepdown if VRAM tight.
+     - **`g8i8` (`2.0625 bpw`, `g8i8HotW1/W2ImmaKernel` `IMMA.16832`, 0 SASS spills, `compute-sanitizer` memcheck/synccheck/racecheck 0 errors, `#198`)**:
+       RTX 3090 `1710–1740 MHz` `66–69 °C` (`g8i8-heretic`): **`2,166.6 tok/s`** @ `3k` (`1.57 s`, **`4.69×`** vs `462 tok/s`),
+       **`2,266.3 tok/s`** @ `9k` (`4.50 s`, **`5.00×`**), **`2,316.4 tok/s`** @ `12k` (`5.85 s`, **`4.89×`**);
+       cold 1st request after load (`3.4k` tok) cut from `15–19 s` (`160–200 tok/s`) to **`3.13 s` (`1,079.1 tok/s`)**
+       via direct Chunk-0 VRAM DtoD slab promotion + non-blocking async Step-5 promotion + load-time `MADV_WILLNEED` readahead;
+       `chunk=512 == chunk=3100` exact top-1 (`2005 == 2005`), kernel parity `< 1e-4 rel_l2`.
    - **DSA Lightning Indexer + Dynamic Unified `16k -> 1M` KV/MoE Pool (`src/nemochonk/dsa_indexer.zig`, `#140`, auto `SealKV RHT256 + Q4_1 + F32 Sink16` > `64k`)**:
      exact 4-head NoPE `int8` indexer (`score_cos 0.99977–0.99988`, `top2048_recall 99.0–99.7 %`,
      `W1 == W4` bit-exact) + pure-warp Split-K FlashDecoding (`8L` sparse MQA = **`0.486–0.492 ms`**

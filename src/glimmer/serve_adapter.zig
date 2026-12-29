@@ -26,6 +26,15 @@ const DFlashBridge = dflash_mod.DFlashBridge;
 
 /// Stack-resident draft proposal distribution for exact Leviathan verification.
 pub const DraftDist = dflash_mod.DraftDist;
+/// Minimum shared ATEM rules/tools prefix length in tokens before auto-snapshotting (`#196`).
+pub const min_shared_prefix_tokens: u32 = 1000;
+
+/// Reclamation counters returned by `ServeAdapter.evictNamespace` (`#199`).
+pub const EvictStats = struct {
+    entries_freed: u32 = 0,
+    tokens_freed: usize = 0,
+    bytes_freed: usize = 0,
+};
 
 /// Errors returned by `ServeAdapter`.
 pub const Error = error{
@@ -104,6 +113,8 @@ pub const GenerateRequest = struct {
     no_disk_cache: bool = false,
     /// Optional L3 `KeyRing` key ID (`#160`).
     kv_key_id: ?[]const u8 = null,
+    /// Leading fixed ATEM rules/tools prefix length in tokens for shared-prefix snapshotting (`#196`).
+    shared_prefix_len: u32 = 0,
 };
 
 /// Timing, acceptance, and entropy statistics returned by `ServeAdapter.generate`.
@@ -206,6 +217,169 @@ pub fn commonPrefixLen(a: []const u32, b: []const u32) u32 {
     return @intCast(l3_cache.longestCommonPrefix(a, b));
 }
 
+/// 2-slot host-RAM LRU cache of shared fixed ATEM rules/tools KV snapshots
+/// (`0 MiB` VRAM, `namespace_hash = 0`, `#196`).
+pub const SharedPrefixCache = struct {
+    /// Maximum number of shared-rules snapshots retained simultaneously in host RAM.
+    pub const capacity: usize = 2;
+
+    /// One host-RAM shared-rules snapshot slot.
+    pub const Entry = struct {
+        tokens: []u32,
+        vision_hash: u64 = 0,
+        boundaries: []l3_cache.ImageBoundary = &.{},
+        kv: engine_mod.KvSnapshot,
+        last_used_tick: u64 = 0,
+
+        fn deinit(self: *Entry, gpa: Allocator) void {
+            gpa.free(self.tokens);
+            if (self.boundaries.len > 0) gpa.free(self.boundaries);
+            self.kv.deinit(gpa);
+            self.* = undefined;
+        }
+    };
+
+    slots: [capacity]?Entry = @splat(null),
+    tick: u64 = 0,
+
+    /// Releases all cached host-RAM snapshots.
+    pub fn deinit(self: *SharedPrefixCache, gpa: Allocator) void {
+        for (&self.slots) |*slot| {
+            if (slot.*) |*e| {
+                e.deinit(gpa);
+                slot.* = null;
+            }
+        }
+    }
+
+    /// Returns total host-RAM bytes held across populated slots.
+    pub fn totalBytes(self: *const SharedPrefixCache) usize {
+        var total: usize = 0;
+        for (self.slots) |slot| {
+            if (slot) |e| {
+                total += e.tokens.len * @sizeOf(u32) + e.boundaries.len * @sizeOf(l3_cache.ImageBoundary) + e.kv.totalBytes();
+            }
+        }
+        return total;
+    }
+
+    /// Returns the number of populated slots (`0..capacity`).
+    pub fn count(self: *const SharedPrefixCache) u32 {
+        var n: u32 = 0;
+        for (self.slots) |slot| if (slot != null) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// Returns total cached tokens across populated slots.
+    pub fn totalTokens(self: *const SharedPrefixCache) usize {
+        var n: usize = 0;
+        for (self.slots) |slot| if (slot) |e| {
+            n += e.tokens.len;
+        };
+        return n;
+    }
+
+    /// Returns `true` if an exact `(tokens, vision_hash)` snapshot is already cached.
+    pub fn contains(self: *const SharedPrefixCache, tokens: []const u32, vision_hash: u64) bool {
+        for (self.slots) |slot| {
+            if (slot) |e| {
+                if (e.vision_hash == vision_hash and std.mem.eql(u32, e.tokens, tokens)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Finds the longest strict prefix matching `query` (`0` GPU work) and bumps its LRU tick.
+    pub fn findBestMatch(
+        self: *SharedPrefixCache,
+        prompt_ids: []const u32,
+        query: l3_cache.VisionPrefixQuery,
+    ) ?*const Entry {
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        var best_tick: u64 = 0;
+        for (self.slots, 0..) |slot, i| {
+            const e = slot orelse continue;
+            const n = e.tokens.len;
+            if (n == 0 or n >= prompt_ids.len) continue;
+            if (n < best_len) continue;
+            if (n == best_len and e.last_used_tick <= best_tick) continue;
+            if (!query.matchesEntry(prompt_ids, e.tokens, e.vision_hash)) continue;
+            best_idx = i;
+            best_len = n;
+            best_tick = e.last_used_tick;
+        }
+        if (best_idx) |idx| {
+            self.tick += 1;
+            self.slots[idx].?.last_used_tick = self.tick;
+            return &self.slots[idx].?;
+        }
+        return null;
+    }
+
+    /// Inserts or refreshes a shared-prefix snapshot, taking ownership of `kv` on success.
+    /// On allocation failure, caller retains ownership of `kv`.
+    pub fn put(
+        self: *SharedPrefixCache,
+        gpa: Allocator,
+        tokens: []const u32,
+        vision_hash: u64,
+        boundaries: []const l3_cache.ImageBoundary,
+        kv: engine_mod.KvSnapshot,
+    ) Allocator.Error!void {
+        if (tokens.len == 0) {
+            var drop = kv;
+            drop.deinit(gpa);
+            return;
+        }
+        for (&self.slots) |*slot| {
+            if (slot.*) |*e| {
+                if (e.vision_hash == vision_hash and std.mem.eql(u32, e.tokens, tokens)) {
+                    self.tick += 1;
+                    e.last_used_tick = self.tick;
+                    e.kv.deinit(gpa);
+                    e.kv = kv;
+                    return;
+                }
+            }
+        }
+
+        const tok_copy = try gpa.dupe(u32, tokens);
+        errdefer gpa.free(tok_copy);
+        const bounds_copy: []l3_cache.ImageBoundary = if (boundaries.len > 0)
+            try gpa.dupe(l3_cache.ImageBoundary, boundaries)
+        else
+            &.{};
+        errdefer if (bounds_copy.len > 0) gpa.free(bounds_copy);
+
+        var dst_idx: usize = 0;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        for (self.slots, 0..) |slot, i| {
+            if (slot == null) {
+                dst_idx = i;
+                break;
+            }
+            if (slot.?.last_used_tick < oldest_tick) {
+                oldest_tick = slot.?.last_used_tick;
+                dst_idx = i;
+            }
+        }
+        if (self.slots[dst_idx]) |*old| {
+            old.deinit(gpa);
+        }
+        self.tick += 1;
+        self.slots[dst_idx] = .{
+            .tokens = tok_copy,
+            .vision_hash = vision_hash,
+            .boundaries = bounds_copy,
+            .kv = kv,
+            .last_used_tick = self.tick,
+        };
+    }
+};
+
 /// Stateful serving adapter combining `GlimmerEngine`, optional `DFlashBridge`, and prefix KV reuse.
 pub const ServeAdapter = struct {
     gpa: Allocator,
@@ -213,12 +387,17 @@ pub const ServeAdapter = struct {
     eng: GlimmerEngine,
     dflash: ?DFlashBridge = null,
     disk_cache: ?*disk_cache_mod.DiskCache = null,
+    shared_prefixes: SharedPrefixCache = .{},
     cached_tokens: std.ArrayList(u32) = .empty,
     /// Vision hash of all images held in `cached_tokens` (`0` = text-only, `#193`).
     cached_vision_hash: u64 = 0,
     /// Cumulative image boundaries held in `cached_tokens` for safe live rollback (`#193`).
     cached_boundaries: std.ArrayList(l3_cache.ImageBoundary) = .empty,
     cached_image_token_id: u32 = 200_092,
+    /// Namespace/pin metadata for the currently live GPU KV branch (`#199`).
+    live_namespace_hash: u64 = 0,
+    live_pinned: bool = false,
+    live_ephemeral: bool = false,
     /// Lazily allocated `[vocab_size]f32` staging buffer for host sampling / Leviathan verify / entropy.
     host_logits: ?[]f32 = null,
 
@@ -253,6 +432,7 @@ pub const ServeAdapter = struct {
             dc.deinit();
             self.disk_cache = null;
         }
+        self.shared_prefixes.deinit(self.gpa);
         if (self.host_logits) |hl| {
             self.gpa.free(hl);
             self.host_logits = null;
@@ -292,11 +472,29 @@ pub const ServeAdapter = struct {
         self.cached_tokens.clearRetainingCapacity();
         self.cached_vision_hash = 0;
         self.cached_boundaries.clearRetainingCapacity();
+        self.live_namespace_hash = 0;
+        self.live_pinned = false;
+        self.live_ephemeral = false;
         self.eng.reset();
         self.eng.reclaimKvToInitial() catch |err| {
             std.log.scoped(.glimmer).warn("reclaimKvToInitial failed: {t}", .{err});
         };
         if (self.dflash) |*df| df.reset();
+    }
+
+    /// Evicts the live GPU KV branch if it belongs to `ns_hash` (`ns_hash == 0` is a no-op, `#199`).
+    pub fn evictNamespace(self: *ServeAdapter, ns_hash: u64) EvictStats {
+        if (ns_hash == 0) return .{};
+        if (self.cached_tokens.items.len > 0 and self.live_namespace_hash == ns_hash) {
+            const n_toks = self.cached_tokens.items.len;
+            self.resetCache();
+            return .{
+                .entries_freed = 1,
+                .tokens_freed = n_toks,
+                .bytes_freed = n_toks * @sizeOf(u32),
+            };
+        }
+        return .{};
     }
 
     /// Snapshots the live GPU KV cache into host RAM for fast multi-session / agent-fork restore.
@@ -378,9 +576,11 @@ pub const ServeAdapter = struct {
             .legacy_exact_hash = if (self.cached_boundaries.items.len == 0) self.cached_vision_hash else 0,
         };
 
-        // 1. Prefix KV reuse (prefix-local vision hashes + safe boundary rollback, `#193`).
+        // 1. Prefix KV reuse: pick longest match across live rollback, host-RAM SharedPrefixCache (#196),
+        //    and L3 NVMe DiskCache (#161, #160, #193).
+        const PrefixSource = enum { none, live, shared_ram, l3_disk };
         var prefix_len: u32 = 0;
-        var restored_from_l3 = false;
+        var source: PrefixSource = .none;
         if (self.cached_tokens.items.len > 0 and prompt_tokens.len > 1) {
             const cand: u32 = @intCast(l3_cache.vision_prefix.longestValidRollbackPrefix(
                 self.cached_tokens.items,
@@ -392,6 +592,15 @@ pub const ServeAdapter = struct {
             const df_ok = if (use_df) self.dflash.?.isPrefixIntact(cand) else true;
             if (cand > 0 and target_ok and df_ok) {
                 prefix_len = cand;
+                source = .live;
+            }
+        }
+
+        const shared_match = if (prompt_tokens.len > 1) self.shared_prefixes.findBestMatch(prompt_tokens, req_vis_query) else null;
+        if (shared_match) |sm| {
+            if (sm.tokens.len > prefix_len) {
+                prefix_len = @intCast(sm.tokens.len);
+                source = .shared_ram;
             }
         }
 
@@ -413,7 +622,7 @@ pub const ServeAdapter = struct {
                                 }
                                 if (self.restoreKvSnapshotWithVision(&loaded.kv, loaded.tokens, loaded.vision_hash, req_bounds[0..loaded_b_count])) {
                                     prefix_len = @intCast(loaded.tokens.len);
-                                    restored_from_l3 = true;
+                                    source = .l3_disk;
                                     if (req.progress) |p| p.onRestore(prefix_len, prefix_len);
                                 } else |err| {
                                     std.log.scoped(.glimmer).warn("L3 restoreKvSnapshot failed: {t}", .{err});
@@ -427,17 +636,27 @@ pub const ServeAdapter = struct {
             }
         }
 
-        if (!restored_from_l3) {
-            if (prefix_len > 0) {
+        switch (source) {
+            .l3_disk => {},
+            .shared_ram => {
+                const sm = shared_match.?;
+                if (req.progress) |p| p.onRestore(0, prefix_len);
+                try self.restoreKvSnapshotWithVision(&sm.kv, sm.tokens, sm.vision_hash, sm.boundaries);
+                if (req.progress) |p| p.onRestore(prefix_len, prefix_len);
+            },
+            .live => {
                 try self.eng.rollback(prefix_len);
                 if (self.dflash) |*df| {
                     if (use_df) try df.rollbackKv(prefix_len) else df.reset();
                 }
                 self.cached_tokens.items.len = prefix_len;
-            } else {
-                self.resetCache();
-            }
+            },
+            .none => self.resetCache(),
         }
+
+        self.live_namespace_hash = req.cache_namespace_hash;
+        self.live_pinned = req.cache_pinned;
+        self.live_ephemeral = req.cache_ephemeral;
 
         const persist_l3 = !req.no_disk_cache and !req.cache_ephemeral and self.disk_cache != null;
         defer if (persist_l3) {
@@ -476,6 +695,13 @@ pub const ServeAdapter = struct {
             .embeds = em,
             .cursor = &img_cursor,
         } else null;
+        const shared_snap_target: ?u32 = blk: {
+            const s = req.shared_prefix_len;
+            if (req.cache_ephemeral or s < min_shared_prefix_tokens or s >= prompt_tokens.len or prefix_len >= s) break :blk null;
+            if (req_vis_query.expectedHashForPrefix(prompt_tokens, s) == null) break :blk null;
+            break :blk s;
+        };
+
         while (cursor < total_new) {
             if (isCancelled(req.cancel_flag)) {
                 return .{
@@ -483,9 +709,14 @@ pub const ServeAdapter = struct {
                     .cached_tokens = prefix_len,
                 };
             }
-            const take: u32 = @min(self.eng.max_batch_rows, total_new - cursor);
-            const is_last = (cursor + take == total_new);
             const start_pos: u32 = prefix_len + cursor;
+            var take: u32 = @min(self.eng.max_batch_rows, total_new - cursor);
+            if (shared_snap_target) |s_target| {
+                if (start_pos < s_target and start_pos + take > s_target) {
+                    take = s_target - start_pos;
+                }
+            }
+            const is_last = (cursor + take == total_new);
             const taps_ptr: ?cuda.DevicePtr = if (use_df) self.dflash.?.taps_dev else null;
 
             const chunk = delta_tokens[cursor .. cursor + take];
@@ -498,6 +729,58 @@ pub const ServeAdapter = struct {
 
             if (req.progress) |p| p.onPrefillChunk(cursor, total_new);
             if (maybe_res) |r| prefill_last = r;
+
+            // Auto-snapshot shared fixed ATEM rules/tools prefix at S (`namespace_hash = 0`, `#196`).
+            if (shared_snap_target) |s_target| {
+                if (prefix_len + cursor == s_target) {
+                    const s_toks = prompt_tokens[0..s_target];
+                    const s_vis_hash = req_vis_query.expectedHashForPrefix(prompt_tokens, s_target) orelse 0;
+                    const s_k = req_vis_query.countPrefixImageTokens(prompt_tokens, s_target) orelse 0;
+                    var s_b_count: usize = 0;
+                    for (req_bounds) |b| {
+                        if (b.image_tokens <= s_k) s_b_count += 1 else break;
+                    }
+                    const want_ram = !self.shared_prefixes.contains(s_toks, s_vis_hash);
+                    const want_l3 = !req.no_disk_cache and if (self.disk_cache) |dc|
+                        !dc.containsForKeyWithVision(s_toks, s_vis_hash, req.kv_key_id)
+                    else
+                        false;
+                    if (want_ram or want_l3) {
+                        const t_snap0 = std.Io.Clock.awake.now(self.io).nanoseconds;
+                        if (self.saveKvSnapshot(self.gpa)) |snap_val| {
+                            var snap = snap_val;
+                            var snap_owned = true;
+                            defer if (snap_owned) snap.deinit(self.gpa);
+                            if (want_l3) {
+                                if (self.disk_cache) |dc| {
+                                    _ = dc.saveForKeyWithFlags(
+                                        s_toks,
+                                        s_vis_hash,
+                                        0,
+                                        false,
+                                        l3_cache.checkpoint_store.flag_shared_prefix,
+                                        req.kv_key_id,
+                                        &snap,
+                                    ) catch |err| {
+                                        std.log.scoped(.glimmer).warn("Glimmer L3 shared-prefix save failed ({d} tok): {t}", .{ s_target, err });
+                                    };
+                                }
+                            }
+                            if (want_ram) {
+                                if (self.shared_prefixes.put(self.gpa, s_toks, s_vis_hash, req_bounds[0..s_b_count], snap)) {
+                                    snap_owned = false;
+                                } else |err| {
+                                    std.log.scoped(.glimmer).warn("Glimmer SharedPrefixCache put failed: {t}", .{err});
+                                }
+                            }
+                            const snap_ms = @as(f64, @floatFromInt(@max(@as(i96, 0), std.Io.Clock.awake.now(self.io).nanoseconds - t_snap0))) / 1e6;
+                            std.log.scoped(.glimmer).info("shared rules prefix snapshotted: {d} tokens in {d:.1} ms", .{ s_target, snap_ms });
+                        } else |err| {
+                            std.log.scoped(.glimmer).warn("Glimmer shared-prefix saveKvSnapshot failed: {t}", .{err});
+                        }
+                    }
+                }
+            }
         }
         self.cached_vision_hash = req_vis_query.fullHash();
         self.cached_image_token_id = req.image_token_id;
@@ -939,4 +1222,75 @@ test "GlimmerThinkingTracker tracks ATEM to=self spans and enforces thinking_bud
     // User channel tokens do not increment thinking_tokens
     tr.onToken(20, "Answer");
     try std.testing.expectEqual(@as(u32, 3), tr.thinking_tokens);
+}
+
+fn makeDummyKvSnapshot(gpa: Allocator, seq_len: u32, fill: u8) Allocator.Error!engine_mod.KvSnapshot {
+    const swa = try gpa.alloc(u8, 16);
+    errdefer gpa.free(swa);
+    const full = try gpa.alloc(u8, 32);
+    errdefer gpa.free(full);
+    @memset(swa, fill);
+    @memset(full, fill +% 1);
+    return .{
+        .seq_len = seq_len,
+        .kv_mode = .f16,
+        .swa_ring_cap = 2048,
+        .full_per_layer_bytes = 32,
+        .swa_bytes = swa,
+        .full_bytes = full,
+        .sink_bytes = &.{},
+    };
+}
+
+test "SharedPrefixCache 2-slot LRU eviction, longest-prefix match, dedup, and OOM safety (#196)" {
+    const gpa = std.testing.allocator;
+    var cache: SharedPrefixCache = .{};
+    defer cache.deinit(gpa);
+
+    const r1 = [_]u32{ 200_000, 1, 2, 3 };
+    const r2 = [_]u32{ 200_000, 1, 2, 3, 4, 5 };
+    const r3 = [_]u32{ 200_000, 9, 8, 7 };
+
+    const s1 = try makeDummyKvSnapshot(gpa, r1.len, 0x11);
+    try cache.put(gpa, &r1, 0, &.{}, s1);
+    const s2 = try makeDummyKvSnapshot(gpa, r2.len, 0x22);
+    try cache.put(gpa, &r2, 0, &.{}, s2);
+    try std.testing.expectEqual(@as(u32, 2), cache.count());
+    try std.testing.expect(cache.totalBytes() > 0);
+
+    // Longest-prefix selection picks r2 (len 6) over r1 (len 4) and touches r2's LRU tick.
+    const probe_long = [_]u32{ 200_000, 1, 2, 3, 4, 5, 99 };
+    const m_long = cache.findBestMatch(&probe_long, .{}).?;
+    try std.testing.expectEqual(@as(usize, 6), m_long.tokens.len);
+    try std.testing.expectEqual(@as(u8, 0x22), m_long.kv.swa_bytes[0]);
+
+    // Inserting r3 evicts oldest r1 while keeping recently touched r2 and new r3!
+    const s3 = try makeDummyKvSnapshot(gpa, r3.len, 0x33);
+    try cache.put(gpa, &r3, 0, &.{}, s3);
+    try std.testing.expectEqual(@as(u32, 2), cache.count());
+    try std.testing.expect(!cache.contains(&r1, 0));
+    try std.testing.expect(cache.contains(&r2, 0));
+    try std.testing.expect(cache.contains(&r3, 0));
+
+    // Exact length prompt (no suffix token) must not match.
+    try std.testing.expect(cache.findBestMatch(&r2, .{}) == null);
+
+    // Dedup replaces kv cleanly without growing slot count.
+    const s3_new = try makeDummyKvSnapshot(gpa, r3.len, 0x44);
+    try cache.put(gpa, &r3, 0, &.{}, s3_new);
+    try std.testing.expectEqual(@as(u32, 2), cache.count());
+    const probe3 = [_]u32{ 200_000, 9, 8, 7, 100 };
+    try std.testing.expectEqual(@as(u8, 0x44), cache.findBestMatch(&probe3, .{}).?.kv.swa_bytes[0]);
+
+    // Verify clean OOM recovery under std.testing.checkAllAllocationFailures.
+    const oom_fn = struct {
+        fn run(alloc: Allocator) !void {
+            var c: SharedPrefixCache = .{};
+            defer c.deinit(alloc);
+            var k = try makeDummyKvSnapshot(alloc, 3, 0x55);
+            errdefer k.deinit(alloc);
+            try c.put(alloc, &.{ 1, 2, 3 }, 0, &.{}, k);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(gpa, oom_fn, .{});
 }

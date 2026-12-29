@@ -853,8 +853,10 @@ pub const NemoChonkBackend = struct {
             .evict_cache_namespace => |ns_hash| blk: {
                 self.base.engine_mu.lockUncancelable(self.base.io);
                 defer self.base.engine_mu.unlock(self.base.io);
-                const ev = self.adapter.store.evictNamespace(ns_hash);
+                self.base.context.setCurrent() catch |err| log.warn("nemochonk evict_cache_namespace setCurrent failed: {t}", .{err});
+                const ev = self.adapter.evictNamespace(ns_hash);
                 const disk_freed: u64 = if (self.adapter.disk_cache) |dc| dc.evictNamespace(ns_hash) else 0;
+                self.refreshCachedStatsLocked();
                 break :blk .{ .cache_evicted = .{
                     .ram_pages_freed = @intCast((ev.tokens_freed + 63) / 64),
                     .ram_checkpoints_freed = ev.entries_freed,
@@ -865,7 +867,17 @@ pub const NemoChonkBackend = struct {
             .pin_cache_namespace => |p| blk: {
                 self.base.engine_mu.lockUncancelable(self.base.io);
                 defer self.base.engine_mu.unlock(self.base.io);
-                const upd = self.adapter.store.pinNamespace(p.ns_hash, p.pinned);
+                var upd = self.adapter.store.pinNamespace(p.ns_hash, p.pinned);
+                if (p.ns_hash != 0) {
+                    if (self.adapter.cached_tokens.items.len > 0 and self.adapter.live_namespace_hash == p.ns_hash) {
+                        self.adapter.live_pinned = p.pinned;
+                        upd += 1;
+                    }
+                    if (self.adapter.has_prompt_ckpt and self.adapter.ckpt_namespace_hash == p.ns_hash) {
+                        self.adapter.ckpt_pinned = p.pinned;
+                        upd += 1;
+                    }
+                }
                 const disk_upd: u32 = if (self.adapter.disk_cache) |dc| dc.pinNamespace(p.ns_hash, p.pinned) else 0;
                 break :blk .{ .cache_pinned = .{ .ram_nodes_updated = upd, .disk_blocks_updated = disk_upd } };
             },
@@ -1056,6 +1068,18 @@ pub const NemoChonkBackend = struct {
                 eff_prompt = combined;
             }
         }
+
+        const shared_len = nemochonk.serve_adapter.findTekkenSharedPrefixLen(eff_prompt, .{
+            .bos_id = self.tok.bos_id,
+            .settings_open_id = self.tok.settings_open_id,
+            .settings_close_id = self.tok.settings_close_id,
+            .sys_open_id = self.tok.sys_open_id,
+            .sys_close_id = self.tok.sys_close_id,
+            .tools_open_id = self.tok.tools_open_id,
+            .tools_close_id = self.tok.tools_close_id,
+            .inst_open_id = self.tok.inst_open_id,
+        });
+        gen_req.shared_prefix_len = @intCast(@min(shared_len, std.math.maxInt(u32)));
 
         const res = try self.adapter.generate(eff_prompt, gen_req, sink);
         if (session_id) |sid| {

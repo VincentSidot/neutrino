@@ -31,6 +31,8 @@ pub const gdp_conv_bytes: usize = engine_mod.num_gdp_blocks * 16896 * 3 * 4;
 pub const gdp_ssm_bytes: usize = engine_mod.num_gdp_blocks * 24 * 64 * 128 * 4;
 /// Default maximum number of automatic prefix-cache branches retained in host RAM.
 pub const default_max_auto_branches: usize = 8;
+/// Default maximum number of automatic shared-rules prefix snapshots retained in host RAM (`#196`).
+pub const default_max_shared_rules: usize = 2;
 /// Default host-RAM ceiling for cached session snapshots (`4 GiB`).
 pub const default_max_host_bytes: usize = 4 * 1024 * 1024 * 1024;
 
@@ -389,6 +391,8 @@ pub const SessionEntry = struct {
     parent_id: ?u64 = null,
     /// True for explicit `/v1/sessions` entries (never silently LRU-evicted by auto branches).
     explicit: bool = false,
+    /// True for auto-snapshotted shared rules/tools prefixes (`namespace_hash == 0`, `#196`).
+    shared_rules: bool = false,
     pinned: bool = false,
     namespace_hash: u64 = 0,
     tokens: []u32,
@@ -479,6 +483,7 @@ pub const EvictStats = struct {
 pub const SessionStore = struct {
     gpa: Allocator,
     max_auto_branches: usize = default_max_auto_branches,
+    max_shared_rules: usize = default_max_shared_rules,
     max_host_bytes: usize = default_max_host_bytes,
     next_id: u64 = 1,
     tick: u64 = 0,
@@ -570,7 +575,8 @@ pub const SessionStore = struct {
             if (e.vision_hash == vision_hash and std.mem.eql(u32, e.tokens, tokens)) {
                 e.last_used_tick = self.nextTick();
                 if (!e.explicit) {
-                    if (namespace_hash != 0) e.namespace_hash = namespace_hash;
+                    // Never tag a shared-rules entry (`namespace_hash == 0`) with a user namespace (`#196`).
+                    if (namespace_hash != 0 and !e.shared_rules) e.namespace_hash = namespace_hash;
                     if (pinned) e.pinned = true;
                     if (gdp != e.gdp) {
                         if (gdp) |g| g.retain();
@@ -602,6 +608,65 @@ pub const SessionStore = struct {
             .explicit = false,
             .pinned = pinned,
             .namespace_hash = namespace_hash,
+            .tokens = tok_copy,
+            .vision_hash = vision_hash,
+            .gdp = gdp,
+            .kv = kv,
+            .last_used_tick = self.nextTick(),
+        });
+
+        self.evictIfNeeded(id);
+        return id;
+    }
+
+    /// Inserts or refreshes a shared fixed rules/tools prefix snapshot (`namespace_hash = 0`,
+    /// `shared_rules = true`, `#196`), protected from user namespace deletion and Tier-0 LRU churn.
+    pub fn putSharedRules(
+        self: *SessionStore,
+        tokens: []const u32,
+        vision_hash: u64,
+        gdp: ?*GdpBlob,
+        kv: ?*KvBlob,
+    ) Allocator.Error!u64 {
+        if (tokens.len == 0 or self.max_shared_rules == 0) return 0;
+
+        for (self.entries.items) |*e| {
+            if (e.vision_hash == vision_hash and std.mem.eql(u32, e.tokens, tokens)) {
+                e.last_used_tick = self.nextTick();
+                if (!e.explicit) {
+                    e.shared_rules = true;
+                    e.namespace_hash = 0;
+                    if (gdp != e.gdp) {
+                        if (gdp) |g| g.retain();
+                        if (e.gdp) |old| old.release(self.gpa);
+                        e.gdp = gdp;
+                    }
+                    if (kv != e.kv) {
+                        if (kv) |k| k.retain();
+                        if (e.kv) |old| old.release(self.gpa);
+                        e.kv = kv;
+                    }
+                }
+                return e.id;
+            }
+        }
+
+        const tok_copy = try self.gpa.dupe(u32, tokens);
+        errdefer self.gpa.free(tok_copy);
+
+        try self.entries.ensureUnusedCapacity(self.gpa, 1);
+        if (gdp) |g| g.retain();
+        if (kv) |k| k.retain();
+
+        const id = self.next_id;
+        self.next_id += 1;
+        self.entries.appendAssumeCapacity(.{
+            .id = id,
+            .parent_id = null,
+            .explicit = false,
+            .shared_rules = true,
+            .pinned = false,
+            .namespace_hash = 0,
             .tokens = tok_copy,
             .vision_hash = vision_hash,
             .gdp = gdp,
@@ -808,7 +873,10 @@ pub const SessionStore = struct {
         };
     }
 
-    /// Evicts all auto-branches belonging to `namespace_hash` (`0` = evict all unpinned auto-branches).
+    /// Evicts auto-branches belonging to `namespace_hash`:
+    /// - non-zero `namespace_hash`: evicts ALL matching auto-branches (including pinned ones, `#199`),
+    ///   never touching `shared_rules` (`namespace_hash == 0`).
+    /// - `namespace_hash == 0`: evicts all unpinned auto-branches (respecting `pinned`).
     pub fn evictNamespace(self: *SessionStore, namespace_hash: u64) EvictStats {
         const before_bytes = self.totalUniqueBytes();
         var freed_entries: u32 = 0;
@@ -816,7 +884,7 @@ pub const SessionStore = struct {
         var i: usize = 0;
         while (i < self.entries.items.len) {
             const e = &self.entries.items[i];
-            const matches = !e.explicit and (namespace_hash == 0 or e.namespace_hash == namespace_hash);
+            const matches = !e.explicit and (if (namespace_hash == 0) !e.pinned else e.namespace_hash == namespace_hash);
             if (matches) {
                 freed_entries += 1;
                 freed_tokens += e.tokens.len;
@@ -861,13 +929,42 @@ pub const SessionStore = struct {
         return n;
     }
 
+    fn sharedRulesCount(self: *const SessionStore) usize {
+        var n: usize = 0;
+        for (self.entries.items) |*e| {
+            if (!e.explicit and e.shared_rules) n += 1;
+        }
+        return n;
+    }
+
     fn evictIfNeeded(self: *SessionStore, protect_id: u64) void {
-        while (self.autoBranchCount() > self.max_auto_branches or self.totalUniqueBytes() > self.max_host_bytes) {
+        // (a) Cap shared-rules snapshots at `max_shared_rules` so stale rules evict automatically (#196).
+        while (self.sharedRulesCount() > self.max_shared_rules) {
             var victim_idx: ?usize = null;
             var oldest_tick: u64 = std.math.maxInt(u64);
             for (self.entries.items, 0..) |*e, i| {
-                if (e.explicit or e.pinned or e.id == protect_id) continue;
+                if (e.explicit or !e.shared_rules or e.pinned or e.id == protect_id) continue;
                 if (e.last_used_tick < oldest_tick) {
+                    oldest_tick = e.last_used_tick;
+                    victim_idx = i;
+                }
+            }
+            const idx = victim_idx orelse break;
+            var removed = self.entries.orderedRemove(idx);
+            removed.deinit(self.gpa);
+        }
+
+        // (b) Enforce branch & host-RAM caps: evict Tier-0 conversations (`!shared_rules`)
+        //     before Tier-1 shared rules (`shared_rules`) (#196).
+        while (self.autoBranchCount() > self.max_auto_branches or self.totalUniqueBytes() > self.max_host_bytes) {
+            var victim_idx: ?usize = null;
+            var victim_tier: u8 = 2; // 0 = !shared_rules, 1 = shared_rules
+            var oldest_tick: u64 = std.math.maxInt(u64);
+            for (self.entries.items, 0..) |*e, i| {
+                if (e.explicit or e.pinned or e.id == protect_id) continue;
+                const tier: u8 = if (e.shared_rules) 1 else 0;
+                if (tier < victim_tier or (tier == victim_tier and e.last_used_tick < oldest_tick)) {
+                    victim_tier = tier;
                     oldest_tick = e.last_used_tick;
                     victim_idx = i;
                 }
@@ -1099,4 +1196,50 @@ test "SessionStore findBestPrefixWithQuery matches prefix-local vision boundarie
     const prompt_alt1 = p1 ++ [_]u32{61};
     const hit3 = store.findBestPrefixWithQuery(&prompt_alt1, q_alt1) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, p0.len), hit3.tokens.len);
+}
+
+test "SessionStore 2-tier shared rules LRU, stale rules eviction, dedup guard, and pinned namespace evict (#196, #199)" {
+    const gpa = std.testing.allocator;
+    var store = SessionStore.init(gpa, 3, 64 << 20);
+    defer store.deinit();
+
+    const r1 = [_]u32{ 1, 17, 100, 18 };
+    const r2 = [_]u32{ 1, 17, 200, 18 };
+    const r3 = [_]u32{ 1, 17, 300, 18 };
+    const c1 = [_]u32{ 1, 17, 100, 18, 3, 501, 4 };
+    const c2 = [_]u32{ 1, 17, 100, 18, 3, 502, 4 };
+    const c3 = [_]u32{ 1, 17, 100, 18, 3, 503, 4 };
+
+    // 1. Insert oldest shared rules r1 + two conversations c1, c2 (fills max_auto_branches = 3).
+    const id_r1 = try store.putSharedRules(&r1, 0, null, null);
+    _ = try store.putAutoBranch(&c1, 0, null, null, 0xAA, false);
+    _ = try store.putAutoBranch(&c2, 0, null, null, 0xBB, false);
+
+    // Inserting c3 MUST evict Tier-0 conversation c1 (newer than r1), keeping Tier-1 r1!
+    _ = try store.putAutoBranch(&c3, 0, null, null, 0xCC, true);
+    try std.testing.expectEqual(id_r1, store.findBestPrefix(&.{ 1, 17, 100, 18, 999 }, 0, 10).?.id);
+    try std.testing.expectEqual(@as(usize, 4), store.findBestPrefix(&.{ 1, 17, 100, 18, 3, 501, 4, 9 }, 0, 10).?.tokens.len); // c1 evicted -> falls back to r1!
+
+    // 2. Dedup guard: putAutoBranch with matching tokens + ns_hash != 0 MUST NOT overwrite shared_rules namespace_hash = 0!
+    const dup_id = try store.putAutoBranch(&r1, 0, null, null, 0xDD, false);
+    try std.testing.expectEqual(id_r1, dup_id);
+    try std.testing.expectEqual(@as(u32, 0), store.evictNamespace(0xDD).entries_freed);
+    try std.testing.expectEqual(id_r1, store.findBestPrefix(&.{ 1, 17, 100, 18, 999 }, 0, 10).?.id);
+
+    // 3. #199: evictNamespace(0) respects pinned c3; explicit evictNamespace(0xCC) evicts pinned c3!
+    const bulk_ev = store.evictNamespace(0);
+    try std.testing.expect(bulk_ev.entries_freed > 0);
+    try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 100, 18, 3, 503, 4, 9 }, 0, 10) != null); // pinned c3 survived bulk ns=0
+    const pin_ev = store.evictNamespace(0xCC);
+    try std.testing.expectEqual(@as(u32, 1), pin_ev.entries_freed);
+    try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 100, 18, 3, 503, 4, 9 }, 0, 10) == null);
+
+    // 4. Stale shared rules auto-eviction: max_shared_rules = 2 -> inserting r1, r2, r3 evicts oldest r1!
+    _ = try store.putSharedRules(&r1, 0, null, null);
+    _ = try store.putSharedRules(&r2, 0, null, null);
+    _ = try store.putSharedRules(&r3, 0, null, null);
+    try std.testing.expectEqual(@as(usize, 2), store.sharedRulesCount());
+    try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 100, 18, 999 }, 0, 10) == null);
+    try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 200, 18, 999 }, 0, 10) != null);
+    try std.testing.expect(store.findBestPrefix(&.{ 1, 17, 300, 18, 999 }, 0, 10) != null);
 }

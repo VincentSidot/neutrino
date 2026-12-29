@@ -54,6 +54,7 @@ pub const LoadedSnapshot = struct {
     vision_hash: u64,
     namespace_hash: u64,
     pinned: bool,
+    shared_rules: bool = false,
     gdp: *GdpBlob,
     kv: *KvBlob,
 
@@ -219,6 +220,22 @@ pub const DiskCache = struct {
         gdp: *const GdpBlob,
         kv: *const KvBlob,
     ) Error!bool {
+        return self.saveForKeyWithFlags(tokens, vision_hash, namespace_hash, pinned, 0, kv_key_id, gdp, kv);
+    }
+
+    /// Atomically persists a NemoChonk `(GdpBlob, KvBlob)` snapshot under `kv_key_id`
+    /// with optional caller flag bits (e.g. `l3_cache.checkpoint_store.flag_shared_prefix`, `#196`).
+    pub fn saveForKeyWithFlags(
+        self: *DiskCache,
+        tokens: []const u32,
+        vision_hash: u64,
+        namespace_hash: u64,
+        pinned: bool,
+        extra_user_flags: u32,
+        kv_key_id: ?[]const u8,
+        gdp: *const GdpBlob,
+        kv: *const KvBlob,
+    ) Error!bool {
         if (tokens.len == 0 or tokens.len > l3_cache.checkpoint_store.max_supported_tokens) return false;
         if (kv.kv_mode != self.kv_mode) return error.Incompatible;
         if (@as(usize, kv.token_len) < tokens.len) return error.Incompatible;
@@ -295,7 +312,7 @@ pub const DiskCache = struct {
             .vision_hash = vision_hash,
             .namespace_hash = namespace_hash,
             .pinned = pinned,
-            .user_flags = if (gdp.has_target_h) flag_has_target_h else 0,
+            .user_flags = (if (gdp.has_target_h) flag_has_target_h else 0) | extra_user_flags,
             .model_meta = encodeModelMeta(gdp.conv.len, gdp.ssm.len, kv_payload_len),
             .kv_key_id = kv_key_id,
         }, slices[0..n]);
@@ -410,7 +427,10 @@ pub const DiskCache = struct {
         if (snap.gdp.conv.len != session_store_mod.gdp_conv_bytes or snap.gdp.ssm.len != session_store_mod.gdp_ssm_bytes) {
             return null;
         }
-        const id = try store.putAutoBranch(snap.tokens, snap.vision_hash, snap.gdp, snap.kv, snap.namespace_hash, snap.pinned);
+        const id = if (snap.shared_rules)
+            try store.putSharedRules(snap.tokens, snap.vision_hash, snap.gdp, snap.kv)
+        else
+            try store.putAutoBranch(snap.tokens, snap.vision_hash, snap.gdp, snap.kv, snap.namespace_hash, snap.pinned);
         return if (id != 0) id else null;
     }
 
@@ -500,7 +520,8 @@ pub const DiskCache = struct {
         }
     }
 
-    /// Evicts all unpinned checkpoints belonging to `namespace_hash`. Returns bytes reclaimed.
+    /// Evicts all checkpoints (including pinned ones) belonging to `namespace_hash` (`#199`).
+    /// Never evicts `namespace_hash == 0`. Returns bytes reclaimed.
     pub fn evictNamespace(self: *DiskCache, namespace_hash: u64) u64 {
         return self.store.evictNamespace(namespace_hash);
     }
@@ -557,6 +578,7 @@ pub const DiskCache = struct {
             .vision_hash = e.vision_hash,
             .namespace_hash = e.namespace_hash,
             .pinned = e.pinned,
+            .shared_rules = (e.user_flags & l3_cache.checkpoint_store.flag_shared_prefix) != 0,
             .gdp = gdp,
             .kv = kv,
         };
@@ -758,22 +780,25 @@ test "DiskCache LRU eviction, pinned protection across reopen, namespace evict/p
         try std.testing.expect(dc.contains(&t1, 0));
         try std.testing.expect(!dc.contains(&t2, 0));
         try std.testing.expect(dc.contains(&t3, 0));
-
-        try std.testing.expectEqual(@as(u64, 0), dc.evictNamespace(0xAAA));
-        try std.testing.expect(dc.contains(&t1, 0));
     }
 
     {
         var dc = try DiskCache.open(gpa, io, dir_path, .{ .max_bytes = cap_bytes, .kv_mode = .q8_0, .has_mtp = true });
         defer dc.deinit();
         try std.testing.expectEqual(@as(u32, 2), dc.stats().blocks);
-        try std.testing.expectEqual(@as(u64, 0), dc.evictNamespace(0xAAA));
 
-        try std.testing.expectEqual(@as(u32, 1), dc.pinNamespace(0xAAA, false));
+        // Automatic LRU across reopen still respects pinned 0xAAA (evicts unpinned 0xCCC instead).
+        try std.testing.expect(try dc.save(&t2, 0, 0xBBB, false, blobs.gdp, blobs.kv));
+        try std.testing.expect(dc.contains(&t1, 0));
+        try std.testing.expect(dc.contains(&t2, 0));
+        try std.testing.expect(!dc.contains(&t3, 0));
+
+        // Explicit evictNamespace(0) is a no-op; explicit evictNamespace(0xAAA) reclaims EVEN pinned 0xAAA (#199)!
+        try std.testing.expectEqual(@as(u64, 0), dc.evictNamespace(0));
         const freed = dc.evictNamespace(0xAAA);
         try std.testing.expectEqual(one_entry_bytes, freed);
         try std.testing.expect(!dc.contains(&t1, 0));
-        try std.testing.expect(dc.contains(&t3, 0));
+        try std.testing.expect(dc.contains(&t2, 0));
     }
 
     const oom_dir = "zig-out/test_nc_disk_cache_oom";

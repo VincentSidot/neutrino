@@ -38,6 +38,9 @@ pub const enc_flags_offset: u64 = 32;
 const inner_meta_bytes: usize = 64;
 /// Bit 0 of `flags` is reserved by `CheckpointStore` for `pinned`. Bits `1..31` are caller-defined.
 pub const flag_pinned: u32 = 1 << 0;
+/// Bit 31 of `flags` marks a shared fixed rules/tools prefix (`namespace_hash == 0`, `#196`).
+/// Automatic LRU evicts normal unpinned conversations (Tier 0) before shared prefixes (Tier 1).
+pub const flag_shared_prefix: u32 = 1 << 31;
 /// Maximum supported token prefix length per checkpoint (`1M` tokens).
 pub const max_supported_tokens: u32 = 1_048_576;
 /// Fixed model-defined metadata payload embedded in every checkpoint header (`32` bytes).
@@ -568,7 +571,7 @@ pub const CheckpointStore = struct {
             if (e.key_id_hash == 0 and e.key_hash == key_hash and e.vision_hash == spec.vision_hash and std.mem.eql(u32, e.tokens, spec.tokens)) {
                 e.last_used_tick = self.nextTick();
                 e.last_used_ms = blob_io.nowWallMs(self.io);
-                if (spec.namespace_hash != 0 and e.namespace_hash == 0) e.namespace_hash = spec.namespace_hash;
+                if (spec.namespace_hash != 0 and e.namespace_hash == 0 and (e.user_flags & flag_shared_prefix) == 0) e.namespace_hash = spec.namespace_hash;
                 if (spec.pinned and !e.pinned) {
                     e.pinned = true;
                     self.patchPinnedFlagOnDisk(e.key_hash, false, true);
@@ -687,7 +690,7 @@ pub const CheckpointStore = struct {
             if (e.key_id_hash == rk.key_id_hash and e.key_hash == file_hash and e.vision_hash == spec.vision_hash and std.mem.eql(u32, e.tokens, spec.tokens)) {
                 e.last_used_tick = self.nextTick();
                 e.last_used_ms = blob_io.nowWallMs(self.io);
-                if (spec.namespace_hash != 0 and e.namespace_hash == 0) e.namespace_hash = spec.namespace_hash;
+                if (spec.namespace_hash != 0 and e.namespace_hash == 0 and (e.user_flags & flag_shared_prefix) == 0) e.namespace_hash = spec.namespace_hash;
                 if (spec.pinned and !e.pinned) {
                     e.pinned = true;
                     self.patchPinnedFlagOnDisk(e.key_hash, true, true);
@@ -1005,14 +1008,15 @@ pub const CheckpointStore = struct {
         self.removeIndexEntry(idx, true);
     }
 
-    /// Evicts all unpinned checkpoints belonging to `namespace_hash`. Returns bytes reclaimed.
+    /// Evicts all checkpoints (including pinned ones) belonging to `namespace_hash` (`#199`).
+    /// Never evicts `namespace_hash == 0` (shared/default entries). Returns bytes reclaimed.
     pub fn evictNamespace(self: *CheckpointStore, namespace_hash: u64) u64 {
         if (namespace_hash == 0) return 0;
         var freed: u64 = 0;
         var i: usize = 0;
         while (i < self.entries.items.len) {
             const e = self.entries.items[i];
-            if (!e.pinned and e.namespace_hash == namespace_hash) {
+            if (e.namespace_hash == namespace_hash) {
                 freed += e.file_bytes;
                 self.removeIndexEntry(i, true);
             } else {
@@ -1262,10 +1266,14 @@ pub const CheckpointStore = struct {
         while (self.used_bytes > self.max_bytes) {
             var victim_is_locked = false;
             var victim_idx: ?usize = null;
+            // 2-tier LRU (#196): evict Tier 0 (normal unpinned entries) before Tier 1 (unpinned shared rules).
+            var victim_tier: u8 = 2;
             var oldest_tick: u64 = std.math.maxInt(u64);
             for (self.entries.items, 0..) |e, i| {
                 if (e.pinned or e.key_hash == protect_key_hash) continue;
-                if (e.last_used_tick < oldest_tick) {
+                const tier: u8 = if ((e.user_flags & flag_shared_prefix) != 0) 1 else 0;
+                if (tier < victim_tier or (tier == victim_tier and e.last_used_tick < oldest_tick)) {
+                    victim_tier = tier;
                     oldest_tick = e.last_used_tick;
                     victim_idx = i;
                     victim_is_locked = false;
@@ -1273,7 +1281,9 @@ pub const CheckpointStore = struct {
             }
             for (self.locked_files.items, 0..) |lf, i| {
                 if (lf.pinned or lf.key_hash == protect_key_hash) continue;
-                if (lf.last_used_tick < oldest_tick) {
+                const tier: u8 = 0;
+                if (tier < victim_tier or (tier == victim_tier and lf.last_used_tick < oldest_tick)) {
+                    victim_tier = tier;
                     oldest_tick = lf.last_used_tick;
                     victim_idx = i;
                     victim_is_locked = true;
@@ -1293,201 +1303,3 @@ pub const CheckpointStore = struct {
         }
     }
 };
-
-test "CheckpointStore round-trip, prefix match, pin/evict, schema isolation, and corruption guard (#161)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir_path = "zig-out/test_l3_checkpoint_store";
-    std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
-
-    const toks1 = [_]u32{ 1, 2, 3, 4 };
-    const toks2 = [_]u32{ 1, 2, 3, 4, 5, 6 };
-    const p1a = "hello-";
-    const p1b = "world!";
-    const p2 = "longer-payload-data";
-    const ns_a = blob_io.hashNamespace("ns:a");
-    const ns_b = blob_io.hashNamespace("ns:b");
-    var meta1: [model_meta_bytes]u8 = @splat(0);
-    std.mem.writeInt(u64, meta1[0..8], p1a.len, .little);
-    std.mem.writeInt(u64, meta1[8..16], p1b.len, .little);
-
-    {
-        var store = try CheckpointStore.open(gpa, io, dir_path, .{
-            .subdir = "demo",
-            .ext = ".ckv",
-            .schema_fp = 0x11223344,
-            .max_bytes = 1 << 20,
-            .max_ctx = 1024,
-        });
-        defer store.deinit();
-
-        try std.testing.expect(try store.save(.{
-            .tokens = &toks1,
-            .namespace_hash = ns_a,
-            .model_meta = meta1,
-        }, &.{ p1a, p1b }));
-        // Exact dedup returns false.
-        try std.testing.expect(!try store.save(.{
-            .tokens = &toks1,
-            .namespace_hash = ns_a,
-            .model_meta = meta1,
-        }, &.{ p1a, p1b }));
-        try std.testing.expect(try store.save(.{
-            .tokens = &toks2,
-            .namespace_hash = ns_b,
-            .pinned = false,
-        }, &.{p2}));
-        try std.testing.expectEqual(@as(u32, 1), store.pinNamespace(ns_a, true));
-    }
-
-    // Reopen and verify persistence, longest-prefix selection, and pin survival.
-    {
-        var store = try CheckpointStore.open(gpa, io, dir_path, .{
-            .subdir = "demo",
-            .ext = ".ckv",
-            .schema_fp = 0x11223344,
-            .max_bytes = 1 << 20,
-            .max_ctx = 1024,
-        });
-        defer store.deinit();
-        try std.testing.expectEqual(@as(usize, 2), store.entries.items.len);
-
-        const query = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
-        const idx2 = store.findBestPrefixIndex(&query, 0, null).?;
-        try std.testing.expectEqual(@as(usize, 6), store.entries.items[idx2].tokens.len);
-
-        // Evict ns_b (unpinned) -> removed; evict ns_a (pinned) -> protected!
-        try std.testing.expect(store.evictNamespace(ns_b) > 0);
-        try std.testing.expectEqual(@as(u64, 0), store.evictNamespace(ns_a));
-
-        const idx1 = store.findBestPrefixIndex(&query, 0, null).?;
-        var out_toks: [4]u32 = undefined;
-        var out_a: [6]u8 = undefined;
-        var out_b: [6]u8 = undefined;
-        try store.readVerifiedPayload(idx1, &out_toks, &.{ &out_a, &out_b });
-        try std.testing.expectEqualSlices(u32, &toks1, &out_toks);
-        try std.testing.expectEqualStrings(p1a, &out_a);
-        try std.testing.expectEqualStrings(p1b, &out_b);
-    }
-
-    // Schema mismatch prunes incompatible checkpoints cleanly.
-    {
-        var store = try CheckpointStore.open(gpa, io, dir_path, .{
-            .subdir = "demo",
-            .ext = ".ckv",
-            .schema_fp = 0x99887766,
-            .max_bytes = 1 << 20,
-            .max_ctx = 1024,
-        });
-        defer store.deinit();
-        try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
-    }
-}
-
-test "CheckpointStore NL3E0001 AEAD encryption, locked boot preservation, unlock/lock, and tamper guard (#160)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir_path = "zig-out/test_l3_checkpoint_enc";
-    std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
-
-    const key_a: [crypto.key_bytes]u8 = @splat(0x31);
-    const key_wrong: [crypto.key_bytes]u8 = @splat(0x99);
-    const kid = "vault:0123456789abcdef";
-    const toks = [_]u32{ 1111, 2222, 3333, 4444 };
-    const payload = try gpa.alloc(u8, 80_000); // > 64 KiB -> spans 2 streaming AEAD chunks
-    defer gpa.free(payload);
-    for (payload, 0..) |*b, i| b.* = @truncate(i * 29 + 5);
-
-    var saved_file_hash: u64 = 0;
-
-    // 1. Save encrypted checkpoint & verify NO cleartext tokens appear on disk.
-    {
-        var ring = crypto.KeyRing.init(io, false);
-        defer ring.deinit();
-        _ = try ring.setKey(kid, &key_a);
-
-        var store = try CheckpointStore.open(gpa, io, dir_path, .{
-            .subdir = "nc",
-            .ext = ".nckv",
-            .schema_fp = 0xCAFEBABE,
-            .max_bytes = 16 << 20,
-            .max_ctx = 4096,
-            .key_ring = &ring,
-        });
-        defer store.deinit();
-
-        // Unknown key_id NEVER falls back to cleartext (0 files written).
-        try std.testing.expect(!try store.save(.{ .tokens = &toks, .kv_key_id = "vault:missing" }, &.{payload}));
-        try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
-
-        // Known key_id encrypts and persists.
-        try std.testing.expect(try store.save(.{ .tokens = &toks, .kv_key_id = kid }, &.{payload}));
-        try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
-        saved_file_hash = store.entries.items[0].key_hash;
-
-        // Plaintext query cannot see encrypted entry; matching key_id sees it.
-        const query = [_]u32{ 1111, 2222, 3333, 4444, 5555 };
-        try std.testing.expect(store.findBestPrefixIndexForKey(&query, 0, null, null) == null);
-        try std.testing.expect(store.findBestPrefixIndexForKey(&query, 0, null, kid) != null);
-
-        // Verify raw file on disk does NOT contain cleartext token bytes!
-        var nbuf: [32]u8 = undefined;
-        const fname = blob_io.formatHexName(&nbuf, saved_file_hash, ".nckv");
-        const f = try store.dir.openFile(io, fname, .{});
-        defer f.close(io);
-        const raw_head = try gpa.alloc(u8, 512);
-        defer gpa.free(raw_head);
-        _ = try f.readPositionalAll(io, raw_head, 0);
-        try std.testing.expectEqualStrings("NL3E0001", raw_head[0..8]);
-        try std.testing.expect(std.mem.find(u8, raw_head, std.mem.sliceAsBytes(&toks)) == null);
-    }
-
-    // 2. Simulate daemon boot BEFORE unlock: encrypted file MUST be preserved as locked_entries!
-    {
-        var ring = crypto.KeyRing.init(io, true);
-        defer ring.deinit();
-
-        var store = try CheckpointStore.open(gpa, io, dir_path, .{
-            .subdir = "nc",
-            .ext = ".nckv",
-            .schema_fp = 0xCAFEBABE,
-            .max_bytes = 16 << 20,
-            .max_ctx = 4096,
-            .key_ring = &ring,
-        });
-        defer store.deinit();
-
-        try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
-        try std.testing.expectEqual(@as(u32, 1), store.stats().locked_entries);
-
-        // Unlock with valid key -> indexes in < 50 ms & reads bit-exact!
-        const set_res = try ring.setKey(kid, &key_a);
-        const unlocked = try store.unlockKey(set_res.key_id_hash);
-        try std.testing.expectEqual(@as(u32, 1), unlocked);
-        try std.testing.expectEqual(@as(u32, 0), store.stats().locked_entries);
-        try std.testing.expectEqual(@as(u32, 1), store.stats().encrypted_entries);
-
-        const query = [_]u32{ 1111, 2222, 3333, 4444, 5555 };
-        const idx = store.findBestPrefixIndexForKey(&query, 0, null, kid).?;
-        var out_toks: [4]u32 = undefined;
-        const out_payload = try gpa.alloc(u8, payload.len);
-        defer gpa.free(out_payload);
-        try store.readVerifiedPayload(idx, &out_toks, &.{out_payload});
-        try std.testing.expectEqualSlices(u32, &toks, &out_toks);
-        try std.testing.expectEqualSlices(u8, payload, out_payload);
-
-        // Lock drops live RAM index & moves file back to locked_entries without deleting NVMe!
-        _ = ring.removeKey(kid);
-        const dropped = store.lockKey(set_res.key_id_hash);
-        try std.testing.expectEqual(@as(u32, 1), dropped);
-        try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
-        try std.testing.expectEqual(@as(u32, 1), store.stats().locked_entries);
-
-        // Wrong key under same key_id fails AEAD auth cleanly.
-        _ = try ring.setKey(kid, &key_wrong);
-        const unlocked_wrong = try store.unlockKey(set_res.key_id_hash);
-        try std.testing.expectEqual(@as(u32, 0), unlocked_wrong);
-    }
-}

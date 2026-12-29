@@ -746,10 +746,10 @@ pub const DiskCache = struct {
         return updated;
     }
 
-    /// Deletes all unpinned leaf snapshots/blocks exclusively owned by `namespace_hash`
-    /// (including cancelling any unpinned queued writes for that namespace),
-    /// preserving any parent blocks shared with other branches (`child_count > 0`).
-    /// Returns the number of bytes reclaimed on disk.
+    /// Deletes all leaf snapshots/blocks (including pinned ones) exclusively owned by
+    /// `namespace_hash` (and cancels any queued writes for that namespace), preserving
+    /// any parent blocks shared with other branches (`child_count > 0`) (`#199`).
+    /// Never evicts `namespace_hash == 0`. Returns the number of bytes reclaimed on disk.
     pub fn evictNamespace(self: *DiskCache, namespace_hash: u64) u64 {
         if (namespace_hash == 0) return 0;
         self.mu.lockUncancelable(self.io);
@@ -761,11 +761,11 @@ pub const DiskCache = struct {
             self.flush_cond.waitUncancelable(self.io, &self.mu);
         }
 
-        // Drop any queued unpinned jobs targeting this namespace before deleting disk entries.
+        // Drop any queued jobs (including pinned) targeting this namespace before deleting disk entries.
         var qi: usize = 0;
         while (qi < self.queue.items.len) {
             const job = self.queue.items[qi];
-            if (!job.pinned and job.namespace_hash == namespace_hash) {
+            if (job.namespace_hash == namespace_hash) {
                 self.gpa.free(job.payload);
                 _ = self.queue.orderedRemove(qi);
             } else {
@@ -779,7 +779,7 @@ pub const DiskCache = struct {
             var it = self.index.iterator();
             while (it.next()) |entry| {
                 const m = entry.value_ptr.*;
-                if (!m.pinned and m.namespace_hash == namespace_hash and m.child_count == 0) {
+                if (m.namespace_hash == namespace_hash and m.child_count == 0) {
                     victim_hash = entry.key_ptr.*;
                     break;
                 }
@@ -1369,4 +1369,58 @@ test "DiskCache NKVE0001/NKSE0001 keyed Merkle AEAD encryption, locked boot, and
         _ = try ring.setKey(kid, &key_wrong);
         try std.testing.expectError(error.CorruptOrMissing, dc.readBlock(h0, rb));
     }
+}
+
+test "DiskCache LRU respects pinned while explicit evictNamespace reclaims pinned blocks (#199)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir_path = "zig-out/test_disk_cache_199_pinned";
+    std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+
+    const sha = "bf29c0ed4c61b48f292a4892e6a788cdc146279f247cbddab51aadf2714910eb";
+    const fp = computeSchemaFingerprint(sha, 2, 8, 5120, 2112, 1024);
+
+    var tok_a: [segment_tokens]u32 = undefined;
+    var tok_b: [segment_tokens]u32 = undefined;
+    var tok_c: [segment_tokens]u32 = undefined;
+    for (0..segment_tokens) |i| {
+        tok_a[i] = @intCast(100 + i);
+        tok_b[i] = @intCast(2000 + i);
+        tok_c[i] = @intCast(4000 + i);
+    }
+    const ha = stepHash(0, fp, &tok_a);
+    const hb = stepHash(0, fp, &tok_b);
+    const hc = stepHash(0, fp, &tok_c);
+    const ns_a = hashNamespace("ns:pinned");
+    const ns_b = hashNamespace("ns:unpinned");
+    const ns_c = hashNamespace("ns:third");
+
+    // Cap holds 2 blocks (2 * (64 + 256) = 640 B); a 3rd forces LRU eviction.
+    var dc = try DiskCache.open(gpa, io, dir_path, fp, 700);
+    defer dc.deinit();
+
+    const ba = try gpa.alloc(u8, 256);
+    @memset(ba, 0x11);
+    dc.enqueueBlock(ha, 0, 1, true, ns_a, ba);
+
+    const bb = try gpa.alloc(u8, 256);
+    @memset(bb, 0x22);
+    dc.enqueueBlock(hb, 0, 1, false, ns_b, bb);
+    dc.flush();
+
+    // 3rd block triggers LRU: pinned ns_a MUST survive while unpinned ns_b is evicted.
+    const bc = try gpa.alloc(u8, 256);
+    @memset(bc, 0x33);
+    dc.enqueueBlock(hc, 0, 1, false, ns_c, bc);
+    dc.flush();
+    try std.testing.expect(dc.hasBlock(ha));
+    try std.testing.expect(!dc.hasBlock(hb));
+    try std.testing.expect(dc.hasBlock(hc));
+
+    // Explicit evictNamespace(0) is a no-op; explicit evictNamespace(ns_a) MUST evict pinned ns_a!
+    try std.testing.expectEqual(@as(u64, 0), dc.evictNamespace(0));
+    try std.testing.expect(dc.evictNamespace(ns_a) > 0);
+    try std.testing.expect(!dc.hasBlock(ha));
+    try std.testing.expect(dc.hasBlock(hc));
 }

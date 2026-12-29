@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const utf8 = @import("utf8.zig");
+const tool_call_id = @import("tool_call_id.zig");
 const root_tok = @import("root.zig");
 const Allocator = std.mem.Allocator;
 
@@ -779,10 +780,11 @@ pub const StreamParser = struct {
     tool_args_buf: std.ArrayList(u8) = .empty,
     call_count: u32 = 0,
     thinking_tokens: u32 = 0,
+    id_gen: tool_call_id.ToolCallIdGen,
 
     /// Initializes a Tekken v15 streaming parser.
     pub fn init(gpa: Allocator) StreamParser {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .id_gen = tool_call_id.ToolCallIdGen.init(0) };
     }
 
     /// Releases all internal accumulation buffers.
@@ -791,6 +793,7 @@ pub const StreamParser = struct {
         self.tool_name_buf.deinit(self.gpa);
         self.tool_id_buf.deinit(self.gpa);
         self.tool_args_buf.deinit(self.gpa);
+        self.id_gen.deinit(self.gpa);
     }
 
     /// Feeds one generated token ID, invoking callbacks immediately for UTF-8
@@ -941,13 +944,7 @@ pub const StreamParser = struct {
         }
 
         // Native Mistral v11-v15 format: `[TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json>`.
-        const id_owned: []u8 = if (eff_id.len > 0)
-            try self.gpa.dupe(u8, eff_id)
-        else blk: {
-            var id_buf: [32]u8 = undefined;
-            const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
-            break :blk try self.gpa.dupe(u8, s);
-        };
+        const id_owned = try self.id_gen.resolve(self.gpa, if (eff_id.len > 0) eff_id else null);
         defer self.gpa.free(id_owned);
 
         const name_owned = try self.gpa.dupe(u8, eff_name);
@@ -999,17 +996,8 @@ pub const StreamParser = struct {
         const name_v = obj.get("name") orelse return false;
         if (name_v != .string or name_v.string.len == 0) return false;
 
-        const id_owned: []u8 = if (obj.get("id")) |iv| (if (iv == .string and iv.string.len > 0)
-            try self.gpa.dupe(u8, iv.string)
-        else blk: {
-            var id_buf: [32]u8 = undefined;
-            const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
-            break :blk try self.gpa.dupe(u8, s);
-        }) else blk: {
-            var id_buf: [32]u8 = undefined;
-            const s = std.mem.print(&id_buf, "call_{d}", .{self.call_count + 1}) catch "call_0";
-            break :blk try self.gpa.dupe(u8, s);
-        };
+        const raw_id: ?[]const u8 = if (obj.get("id")) |iv| (if (iv == .string and iv.string.len > 0) iv.string else null) else null;
+        const id_owned = try self.id_gen.resolve(self.gpa, raw_id);
         defer self.gpa.free(id_owned);
 
         const name_owned = try self.gpa.dupe(u8, name_v.string);
@@ -1257,7 +1245,8 @@ test "Tekken StreamParser splits [THINK], [TOOL_CALLS] native/JSON, and multi-by
     try std.testing.expectEqualStrings("c1", sink.calls.items[0].id);
     try std.testing.expectEqualStrings("ls", sink.calls.items[0].name);
     try std.testing.expectEqualStrings("{\"p\":\".\"}", sink.calls.items[0].arguments);
-    try std.testing.expectEqualStrings("call_2", sink.calls.items[1].id);
+    try std.testing.expect(tool_call_id.isValidGeneratedId(sink.calls.items[1].id));
+    try std.testing.expect(!std.mem.eql(u8, sink.calls.items[0].id, sink.calls.items[1].id));
     try std.testing.expectEqualStrings("pwd", sink.calls.items[1].name);
     try std.testing.expectEqualStrings("{}", sink.calls.items[1].arguments);
 
@@ -1304,7 +1293,7 @@ test "Tekken StreamParser splits [THINK], [TOOL_CALLS] native/JSON, and multi-by
 
     try std.testing.expectEqual(@as(usize, 3), sink3.calls.items.len);
     try std.testing.expectEqualStrings("eval", sink3.calls.items[0].name);
-    try std.testing.expectEqualStrings("call_1", sink3.calls.items[0].id);
+    try std.testing.expect(tool_call_id.isValidGeneratedId(sink3.calls.items[0].id));
     try std.testing.expectEqualStrings("{\"code\":\"(+ 10 20)\"}", sink3.calls.items[0].arguments);
     try std.testing.expectEqualStrings("eval", sink3.calls.items[1].name);
     try std.testing.expectEqualStrings("call_1", sink3.calls.items[1].id);

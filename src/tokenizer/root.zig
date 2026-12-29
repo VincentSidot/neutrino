@@ -19,6 +19,10 @@ pub const tekken = @import("tekken.zig");
 pub const utf8 = @import("utf8.zig");
 /// Shared byte-level BPE chunk encoder (`#163`).
 pub const bpe_core = @import("bpe_core.zig");
+/// Shared conversation-unique 9-character tool-call ID generator (`#195`).
+pub const tool_call_id = @import("tool_call_id.zig");
+/// Conversation-unique 9-character tool-call ID generator shared across all models (`#195`).
+pub const ToolCallIdGen = tool_call_id.ToolCallIdGen;
 
 const Allocator = std.mem.Allocator;
 
@@ -1477,4 +1481,5 @@ test {
     _ = tekken;
     _ = utf8;
     _ = bpe_core;
+    _ = tool_call_id;
 }

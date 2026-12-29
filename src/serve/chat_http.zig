@@ -395,6 +395,8 @@ pub fn handleChatCompletions(
     };
 
     const use_xml_tool_parser = has_tools and !caps.native_tool_calls;
+    var call_id_gen = try initRequestToolCallIdGen(gpa, req_id, payload.messages);
+    defer call_id_gen.deinit(gpa);
 
     if (is_stream) {
         if (bw_storage == null) {
@@ -415,6 +417,7 @@ pub fn handleChatCompletions(
         const sse_alloc = sse_sfa.allocator();
         var sse_ctx: SseChatContext = .{
             .gpa = sse_alloc,
+            .id_gpa = gpa,
             .io = io,
             .bw = bw,
             .write_mu = if (include_progress) &prog_sink.write_mu else null,
@@ -423,7 +426,8 @@ pub fn handleChatCompletions(
             .created = created,
             .scratch = .empty,
             .use_xml_tool_parser = use_xml_tool_parser,
-            .tool_parser = tool_call.StreamParser.initWithTools(gpa, use_xml_tool_parser, payload.tools),
+            .call_id_gen = &call_id_gen,
+            .tool_parser = tool_call.StreamParser.initWithToolsAndIdGen(gpa, use_xml_tool_parser, payload.tools, &call_id_gen),
         };
         defer sse_ctx.scratch.deinit(sse_alloc);
         defer sse_ctx.tool_parser.deinit();
@@ -453,7 +457,7 @@ pub fn handleChatCompletions(
         logStats("chat", true, req_id, stats);
         recordRequestMetrics(mstore, backend, stats, true, sse_ctx.totalToolCalls(), finish_str);
     } else {
-        var acc: CollectContext = .{ .gpa = gpa };
+        var acc: CollectContext = .{ .gpa = gpa, .call_id_gen = &call_id_gen };
         defer acc.deinit();
 
         const stats = backend.generate(gen_req, acc.asStreamSink()) catch |err| {
@@ -477,7 +481,7 @@ pub fn handleChatCompletions(
         }
 
         const content_to_emit: []const u8 = if (use_xml_tool_parser) blk: {
-            var sp = tool_call.StreamParser.initWithTools(gpa, true, payload.tools);
+            var sp = tool_call.StreamParser.initWithToolsAndIdGen(gpa, true, payload.tools, &call_id_gen);
             defer sp.deinit();
             const CollectSink = struct {
                 gpa: Allocator,
@@ -916,8 +920,27 @@ const SseProgressSink = struct {
     }
 };
 
+fn initRequestToolCallIdGen(
+    gpa: Allocator,
+    req_id: u64,
+    messages: []const openai.MessageJson,
+) Allocator.Error!tokenizer.ToolCallIdGen {
+    var gen = tokenizer.ToolCallIdGen.init(req_id);
+    errdefer gen.deinit(gpa);
+    for (messages) |m| {
+        if (m.tool_call_id) |tid| try gen.recordExisting(gpa, tid);
+        if (m.tool_calls) |tcs| {
+            for (tcs) |tc| {
+                if (tc.id) |cid| try gen.recordExisting(gpa, cid);
+            }
+        }
+    }
+    return gen;
+}
+
 const CollectContext = struct {
     gpa: Allocator,
+    call_id_gen: ?*tokenizer.ToolCallIdGen = null,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     native_calls: std.ArrayList(tool_call.ToolCall) = .empty,
@@ -947,7 +970,11 @@ const CollectContext = struct {
 
     fn onToolCall(ctx: *anyopaque, _: u32, call: *const tool_call.ToolCall) common.Error!void {
         const self: *CollectContext = @ptrCast(@alignCast(ctx));
-        const id_dup = try self.gpa.dupe(u8, call.id);
+        const model_id: ?[]const u8 = if (call.id.len > 0) call.id else null;
+        const id_dup = if (self.call_id_gen) |gen|
+            try gen.resolve(self.gpa, model_id)
+        else
+            try self.gpa.dupe(u8, call.id);
         errdefer self.gpa.free(id_dup);
         const name_dup = try self.gpa.dupe(u8, call.name);
         errdefer self.gpa.free(name_dup);
@@ -1006,6 +1033,7 @@ pub fn formatChatFinalSseChunk(
 
 const SseChatContext = struct {
     gpa: Allocator,
+    id_gpa: Allocator,
     io: std.Io,
     bw: *std.http.BodyWriter,
     write_mu: ?*std.Io.Mutex = null,
@@ -1014,6 +1042,7 @@ const SseChatContext = struct {
     created: i64,
     scratch: std.ArrayList(u8),
     use_xml_tool_parser: bool,
+    call_id_gen: *tokenizer.ToolCallIdGen,
     tool_parser: tool_call.StreamParser,
     native_tool_calls: u32 = 0,
 
@@ -1067,7 +1096,15 @@ const SseChatContext = struct {
     fn onNativeToolCall(ctx: *anyopaque, index: u32, call: *const tool_call.ToolCall) common.Error!void {
         const self: *SseChatContext = @ptrCast(@alignCast(ctx));
         self.native_tool_calls += 1;
-        self.emitToolCallChunk(index, call) catch |err| switch (err) {
+        const model_id: ?[]const u8 = if (call.id.len > 0) call.id else null;
+        const resolved_id = try self.call_id_gen.resolve(self.id_gpa, model_id);
+        defer self.id_gpa.free(resolved_id);
+        const resolved_call: tool_call.ToolCall = .{
+            .id = resolved_id,
+            .name = call.name,
+            .arguments = call.arguments,
+        };
+        self.emitToolCallChunk(index, &resolved_call) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CallbackFailed,
         };
@@ -1238,4 +1275,49 @@ test "checkRequestKvKey enforces private no_disk_cache, missing-key header, stri
     const key: [l3_cache.crypto.key_bytes]u8 = @splat(0x23);
     _ = try ring.setKey("vault:0123456789abcdef", &key);
     try std.testing.expectEqual(KvKeyCheck.ok, checkRequestKvKey(cfg, false, "vault:0123456789abcdef", true));
+}
+
+test "initRequestToolCallIdGen deduplicates model IDs against earlier turns and same-turn calls (#195)" {
+    const gpa = std.testing.allocator;
+    const prev_tcs = [_]openai.ToolCallJson{.{
+        .id = "call_1",
+        .function = .{ .name = "ls" },
+    }};
+    const msgs = [_]openai.MessageJson{
+        .{ .role = "user", .content = .{ .string = "check" } },
+        .{ .role = "assistant", .tool_calls = &prev_tcs },
+        .{ .role = "tool", .tool_call_id = "2BvuO1NRS", .content = .{ .string = "ok" } },
+    };
+
+    var gen = try initRequestToolCallIdGen(gpa, 7, &msgs);
+    defer gen.deinit(gpa);
+
+    var acc: CollectContext = .{ .gpa = gpa, .call_id_gen = &gen };
+    defer acc.deinit();
+    const sink = acc.asStreamSink();
+
+    // Colliding with prior assistant tool_calls[*].id -> replaced with fresh 9-char ID.
+    const c1: tool_call.ToolCall = .{ .id = @constCast("call_1"), .name = @constCast("f1"), .arguments = @constCast("{}") };
+    try sink.emitToolCall(0, &c1);
+    // Colliding with prior tool.tool_call_id -> replaced with fresh 9-char ID.
+    const c2: tool_call.ToolCall = .{ .id = @constCast("2BvuO1NRS"), .name = @constCast("f2"), .arguments = @constCast("{}") };
+    try sink.emitToolCall(1, &c2);
+    // Unique model-emitted ID -> kept verbatim.
+    const c3: tool_call.ToolCall = .{ .id = @constCast("ModelId99"), .name = @constCast("f3"), .arguments = @constCast("{}") };
+    try sink.emitToolCall(2, &c3);
+    // Duplicate of same-turn model ID -> replaced with fresh 9-char ID.
+    const c4: tool_call.ToolCall = .{ .id = @constCast("ModelId99"), .name = @constCast("f4"), .arguments = @constCast("{}") };
+    try sink.emitToolCall(3, &c4);
+
+    try std.testing.expectEqual(@as(usize, 4), acc.native_calls.items.len);
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(acc.native_calls.items[0].id));
+    try std.testing.expect(!std.mem.eql(u8, "call_1", acc.native_calls.items[0].id));
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(acc.native_calls.items[1].id));
+    try std.testing.expect(!std.mem.eql(u8, "2BvuO1NRS", acc.native_calls.items[1].id));
+    try std.testing.expectEqualStrings("ModelId99", acc.native_calls.items[2].id);
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(acc.native_calls.items[3].id));
+    try std.testing.expect(!std.mem.eql(u8, "ModelId99", acc.native_calls.items[3].id));
+    try std.testing.expect(!std.mem.eql(u8, acc.native_calls.items[0].id, acc.native_calls.items[1].id));
+    try std.testing.expect(!std.mem.eql(u8, acc.native_calls.items[0].id, acc.native_calls.items[3].id));
+    try std.testing.expect(!std.mem.eql(u8, acc.native_calls.items[1].id, acc.native_calls.items[3].id));
 }

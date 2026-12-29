@@ -3,6 +3,7 @@
 //! with automatic JSON fallback (`<tool_call>{"name":...,"arguments":...}</tool_call>`).
 
 const std = @import("std");
+const tokenizer = @import("tokenizer");
 const Allocator = std.mem.Allocator;
 
 /// A parsed function tool call ready for OpenAI `tool_calls` JSON serialization.
@@ -126,11 +127,24 @@ pub fn parseToolCallBodyWithTools(
     call_seq: u32,
     tools: ?[]const std.json.Value,
 ) Allocator.Error!?ToolCall {
+    var local_gen = tokenizer.ToolCallIdGen.init(call_seq);
+    defer local_gen.deinit(gpa);
+    return parseToolCallBodyWithIdGen(gpa, raw_body, &local_gen, tools);
+}
+
+/// Same as `parseToolCallBodyWithTools`, using a shared `ToolCallIdGen` so tool-call
+/// IDs stay unique across the entire conversation (`#195`).
+pub fn parseToolCallBodyWithIdGen(
+    gpa: Allocator,
+    raw_body: []const u8,
+    id_gen: *tokenizer.ToolCallIdGen,
+    tools: ?[]const std.json.Value,
+) Allocator.Error!?ToolCall {
     var body = std.mem.trim(u8, raw_body, " \t\r\n");
     if (body.len == 0) return null;
 
     if (std.mem.find(u8, body, "<function=")) |fn_pos| {
-        return parseXmlToolCall(gpa, body[fn_pos..], call_seq, tools);
+        return parseXmlToolCall(gpa, body[fn_pos..], id_gen, tools);
     }
     // Tolerate optional Markdown code fences (e.g. ```json\n{...}\n```) around JSON tool calls.
     if (std.mem.startsWith(u8, body, "```")) {
@@ -143,7 +157,7 @@ pub fn parseToolCallBodyWithTools(
         }
     }
     if (body.len > 0 and body[0] == '{') {
-        return parseJsonToolCall(gpa, body, call_seq);
+        return parseJsonToolCall(gpa, body, id_gen);
     }
     return null;
 }
@@ -189,7 +203,7 @@ fn lookupParamSchemaType(tools: ?[]const std.json.Value, fn_name: []const u8, pa
 fn parseXmlToolCall(
     gpa: Allocator,
     s: []const u8,
-    call_seq: u32,
+    id_gen: *tokenizer.ToolCallIdGen,
     tools: ?[]const std.json.Value,
 ) Allocator.Error!?ToolCall {
     const prefix = "<function=";
@@ -255,10 +269,7 @@ fn parseXmlToolCall(
     }
     try args_json.append(gpa, '}');
 
-    var id_buf: [32]u8 = undefined;
-    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch |err|
-        std.debug.panic("tool call id buffer overflow: {t}", .{err});
-    const id_owned = try gpa.dupe(u8, id_str);
+    const id_owned = try id_gen.resolve(gpa, null);
     errdefer gpa.free(id_owned);
     const name_owned = try gpa.dupe(u8, fn_name);
     errdefer gpa.free(name_owned);
@@ -267,7 +278,7 @@ fn parseXmlToolCall(
     return .{ .id = id_owned, .name = name_owned, .arguments = args_owned };
 }
 
-fn parseJsonToolCall(gpa: Allocator, body: []const u8, call_seq: u32) Allocator.Error!?ToolCall {
+fn parseJsonToolCall(gpa: Allocator, body: []const u8, id_gen: *tokenizer.ToolCallIdGen) Allocator.Error!?ToolCall {
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
@@ -291,10 +302,8 @@ fn parseJsonToolCall(gpa: Allocator, body: []const u8, call_seq: u32) Allocator.
     } else try gpa.dupe(u8, "{}");
     errdefer gpa.free(args_owned);
 
-    var id_buf: [32]u8 = undefined;
-    const id_str = std.mem.print(&id_buf, "call_{d}", .{call_seq}) catch |err|
-        std.debug.panic("tool call id buffer overflow: {t}", .{err});
-    const id_owned = try gpa.dupe(u8, id_str);
+    const model_id: ?[]const u8 = if (obj.get("id")) |iv| (if (iv == .string and iv.string.len > 0) iv.string else null) else null;
+    const id_owned = try id_gen.resolve(gpa, model_id);
     errdefer gpa.free(id_owned);
     const name_owned = try gpa.dupe(u8, name_val.string);
 
@@ -364,23 +373,47 @@ pub const StreamParser = struct {
     tools: ?[]const std.json.Value = null,
     in_tool: bool = false,
     buf: std.ArrayList(u8) = .empty,
-    next_id: u32 = 1,
+    local_id_gen: tokenizer.ToolCallIdGen,
+    external_id_gen: ?*tokenizer.ToolCallIdGen = null,
     call_count: u32 = 0,
 
     /// Initializes a streaming parser without tool schemas.
     pub fn init(gpa: Allocator, enabled: bool) StreamParser {
-        return .{ .gpa = gpa, .enabled = enabled };
+        return .{ .gpa = gpa, .enabled = enabled, .local_id_gen = tokenizer.ToolCallIdGen.init(0) };
     }
 
     /// Initializes a streaming parser with request `tools` schemas for schema-aware
     /// XML parameter typing (`#62`).
     pub fn initWithTools(gpa: Allocator, enabled: bool, tools: ?[]const std.json.Value) StreamParser {
-        return .{ .gpa = gpa, .enabled = enabled, .tools = tools };
+        return .{
+            .gpa = gpa,
+            .enabled = enabled,
+            .tools = tools,
+            .local_id_gen = tokenizer.ToolCallIdGen.init(0),
+        };
     }
 
-    /// Releases the internal streaming accumulation buffer.
+    /// Initializes a streaming parser bound to a request-scoped `ToolCallIdGen`
+    /// carrying earlier conversation IDs (`#195`).
+    pub fn initWithToolsAndIdGen(
+        gpa: Allocator,
+        enabled: bool,
+        tools: ?[]const std.json.Value,
+        id_gen: ?*tokenizer.ToolCallIdGen,
+    ) StreamParser {
+        return .{
+            .gpa = gpa,
+            .enabled = enabled,
+            .tools = tools,
+            .local_id_gen = tokenizer.ToolCallIdGen.init(0),
+            .external_id_gen = id_gen,
+        };
+    }
+
+    /// Releases the internal streaming accumulation buffer and local ID state.
     pub fn deinit(self: *StreamParser) void {
         self.buf.deinit(self.gpa);
+        self.local_id_gen.deinit(self.gpa);
     }
 
     /// Feeds a content delta. Invokes `onText(ctx, slice)` for normal content
@@ -420,12 +453,12 @@ pub const StreamParser = struct {
             } else {
                 if (std.mem.find(u8, self.buf.items, close_tag)) |pos| {
                     const raw_body = self.buf.items[0..pos];
-                    if (try parseToolCallBodyWithTools(self.gpa, raw_body, self.next_id, self.tools)) |parsed| {
+                    const id_gen = self.external_id_gen orelse &self.local_id_gen;
+                    if (try parseToolCallBodyWithIdGen(self.gpa, raw_body, id_gen, self.tools)) |parsed| {
                         var tc = parsed;
                         defer tc.deinit(self.gpa);
                         const idx = self.call_count;
                         self.call_count += 1;
-                        self.next_id += 1;
                         try onCall(ctx, idx, &tc);
                     } else {
                         // Never silently drop an unparsable `<tool_call>...</tool_call>` block (#62, #66):
@@ -494,7 +527,7 @@ test "parseXmlToolCall parses Qwen4 function and typed parameters" {
     ;
     var tc = (try parseToolCallBody(gpa, raw, 7)).?;
     defer tc.deinit(gpa);
-    try std.testing.expectEqualStrings("call_7", tc.id);
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(tc.id));
     try std.testing.expectEqualStrings("read", tc.name);
     try std.testing.expectEqualStrings("{\"path\":\"src/serve/http.zig\",\"limit\":50,\"recursive\":true}", tc.arguments);
 }
@@ -503,7 +536,7 @@ test "parseJsonToolCall parses JSON fallback format" {
     const gpa = std.testing.allocator;
     var tc = (try parseToolCallBody(gpa, "{\"name\":\"bash\",\"arguments\":{\"command\":\"ls -la\"}}", 1)).?;
     defer tc.deinit(gpa);
-    try std.testing.expectEqualStrings("call_1", tc.id);
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(tc.id));
     try std.testing.expectEqualStrings("bash", tc.name);
     try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", tc.arguments);
 }
@@ -621,7 +654,78 @@ test "StreamParser emits truncated and unparsable tool calls as text (#62, #66)"
         try std.testing.expectEqual(@as(usize, 2), sink.calls.items.len);
         try std.testing.expectEqualStrings("f1", sink.calls.items[0].name);
         try std.testing.expectEqualStrings("f2", sink.calls.items[1].name);
+        try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(sink.calls.items[0].id));
+        try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(sink.calls.items[1].id));
+        try std.testing.expect(!std.mem.eql(u8, sink.calls.items[0].id, sink.calls.items[1].id));
     }
+}
+
+test "StreamParser assigns unique 9-char IDs across answers and deduplicates model IDs (#195)" {
+    const gpa = std.testing.allocator;
+    const Sink = struct {
+        calls: std.ArrayList(ToolCall) = .empty,
+        gpa: Allocator,
+
+        fn onText(_: *@This(), _: []const u8) anyerror!void {
+            // Ignored during tool-call ID uniqueness test.
+        }
+        fn onCall(self: *@This(), _: u32, tc: *const ToolCall) anyerror!void {
+            const id_dup = try self.gpa.dupe(u8, tc.id);
+            errdefer self.gpa.free(id_dup);
+            const name_dup = try self.gpa.dupe(u8, tc.name);
+            errdefer self.gpa.free(name_dup);
+            const args_dup = try self.gpa.dupe(u8, tc.arguments);
+            errdefer self.gpa.free(args_dup);
+            try self.calls.append(self.gpa, .{ .id = id_dup, .name = name_dup, .arguments = args_dup });
+        }
+    };
+
+    // Two answers in a row (two fresh parsers) produce two distinct 9-char IDs.
+    var s1: Sink = .{ .gpa = gpa };
+    defer {
+        for (s1.calls.items) |*c| c.deinit(gpa);
+        s1.calls.deinit(gpa);
+    }
+    var p1 = StreamParser.init(gpa, true);
+    defer p1.deinit();
+    try p1.feed("<tool_call><function=ls></function></tool_call>", &s1, Sink.onText, Sink.onCall);
+    try p1.finish(&s1, Sink.onText, Sink.onCall);
+
+    var s2: Sink = .{ .gpa = gpa };
+    defer {
+        for (s2.calls.items) |*c| c.deinit(gpa);
+        s2.calls.deinit(gpa);
+    }
+    var p2 = StreamParser.init(gpa, true);
+    defer p2.deinit();
+    try p2.feed("<tool_call><function=ls></function></tool_call>", &s2, Sink.onText, Sink.onCall);
+    try p2.finish(&s2, Sink.onText, Sink.onCall);
+
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(s1.calls.items[0].id));
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(s2.calls.items[0].id));
+    try std.testing.expect(!std.mem.eql(u8, s1.calls.items[0].id, s2.calls.items[0].id));
+
+    // Model-emitted JSON ID is kept when unique and replaced when colliding with history.
+    var req_gen = tokenizer.ToolCallIdGen.initSeeded(0x195_A1B2);
+    defer req_gen.deinit(gpa);
+    try req_gen.recordExisting(gpa, "prevId123");
+
+    var s3: Sink = .{ .gpa = gpa };
+    defer {
+        for (s3.calls.items) |*c| c.deinit(gpa);
+        s3.calls.deinit(gpa);
+    }
+    var p3 = StreamParser.initWithToolsAndIdGen(gpa, true, null, &req_gen);
+    defer p3.deinit();
+    const raw3 = "<tool_call>{\"id\":\"freshId01\",\"name\":\"f1\",\"arguments\":{}}</tool_call>" ++
+        "<tool_call>{\"id\":\"prevId123\",\"name\":\"f2\",\"arguments\":{}}</tool_call>";
+    try p3.feed(raw3, &s3, Sink.onText, Sink.onCall);
+    try p3.finish(&s3, Sink.onText, Sink.onCall);
+
+    try std.testing.expectEqual(@as(usize, 2), s3.calls.items.len);
+    try std.testing.expectEqualStrings("freshId01", s3.calls.items[0].id);
+    try std.testing.expect(tokenizer.tool_call_id.isValidGeneratedId(s3.calls.items[1].id));
+    try std.testing.expect(!std.mem.eql(u8, "prevId123", s3.calls.items[1].id));
 }
 
 test "parseToolCallBody enforces object arguments and schema-aware typing (#62)" {

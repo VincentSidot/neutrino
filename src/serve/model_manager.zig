@@ -26,6 +26,7 @@ const cuda = @import("cuda");
 const l3_cache = @import("l3_cache");
 const tokenizer = @import("tokenizer");
 const vision = @import("vision");
+const weights = @import("weights");
 const common = @import("common.zig");
 const hub_mod = @import("hub.zig");
 const scheduler = @import("scheduler.zig");
@@ -354,7 +355,7 @@ pub const ModelManagerBackend = struct {
     pub fn unloadModel(self: *ModelManagerBackend, id: ?[]const u8, force: bool) ModelOpError!void {
         self.lifecycle_mu.lockUncancelable(self.io);
         defer self.lifecycle_mu.unlock(self.io);
-        return self.unloadModelLockedLifecycle(id, force);
+        return self.unloadModelLockedLifecycle(id, force, null);
     }
 
     const LoadProgressRelay = struct {
@@ -374,7 +375,7 @@ pub const ModelManagerBackend = struct {
         fn asCudaHook(self: *@This()) cuda.transfer.ByteProgressHook {
             return .{ .ctx = self, .onBytesFn = onBytes };
         }
-        fn asArenaHook(self: *@This()) @import("weights").arena.ByteProgressHook {
+        fn asArenaHook(self: *@This()) weights.arena.ByteProgressHook {
             return .{ .ctx = self, .onBytesFn = onBytes };
         }
     };
@@ -412,7 +413,7 @@ pub const ModelManagerBackend = struct {
         if (need_unload) {
             if (prog) |p| p.room(old_id);
             self.arbiter.setSwapInProgress(true);
-            try self.unloadModelLockedLifecycle(null, false);
+            try self.unloadModelLockedLifecycle(null, false, preset);
         }
         defer self.arbiter.setSwapInProgress(false);
 
@@ -532,7 +533,12 @@ pub const ModelManagerBackend = struct {
         log.info("daemon loaded model '{s}' in {d:.2}s", .{ preset.id, elapsed_s });
     }
 
-    fn unloadModelLockedLifecycle(self: *ModelManagerBackend, id: ?[]const u8, force: bool) ModelOpError!void {
+    fn unloadModelLockedLifecycle(
+        self: *ModelManagerBackend,
+        id: ?[]const u8,
+        force: bool,
+        incoming_preset: ?*const daemon_config.ModelPreset,
+    ) ModelOpError!void {
         if (id) |want_id| {
             if (want_id.len > 0 and self.loaded.findModel(want_id) == null) {
                 return error.UnknownModel;
@@ -580,10 +586,10 @@ pub const ModelManagerBackend = struct {
             .custom => {},
         }
 
-        // Reclaim Linux file page cache of unloaded weights so RAM stays bounded on 64 GiB hosts.
+        // Reclaim Linux file page cache of unloaded weights when host RAM headroom requires it (`#205`).
         if (old_id) |oid| {
             if (self.loaded.findModel(oid)) |preset| {
-                adviseDontNeedPreset(self.gpa, self.io, preset);
+                adviseDontNeedPreset(self.gpa, self.io, preset, incoming_preset, self.loaded.daemon.ram_min_free_mib);
             }
         }
 
@@ -787,7 +793,7 @@ pub const ModelManagerBackend = struct {
         q4: daemon_config.Qwen4Spec,
         ctx: cuda.Context,
         live_bounds: vram_arbiter.PolicyBounds,
-        load_prog: ?@import("weights").arena.ByteProgressHook,
+        load_prog: ?weights.arena.ByteProgressHook,
     ) (scheduler.Error || std.Thread.SpawnError || error{UnsupportedBuild})!ActiveLlm {
         if (comptime !scheduler.is_multi_client) {
             log.err("Qwen4 daemon hot-swap requires a multi-client build (-Dprofile=voice-1m or -Dmax-slots > 1)", .{});
@@ -825,6 +831,8 @@ pub const ModelManagerBackend = struct {
                 .load_progress = load_prog,
             }, self.kernels.main, self.kernels.mtp, self.kernels.prefill);
             errdefer slot.sched.deinit();
+            // Drop load-only GGUF shards (~21 GiB) from Linux page cache now that weights live in VRAM + host_mirror (`#205`).
+            adviseGgufOrShardsDontNeed(q4.model);
 
             var hub_cfg = self.http_config;
             hub_cfg.vram_high_water_mib = live_bounds.ceiling_mib;
@@ -1062,7 +1070,7 @@ pub const ModelManagerBackend = struct {
                 self.state_mu.unlock(self.io);
                 if (still_expired) {
                     log.info("idle_unload_s ({d}s) reached; auto-unloading active LLM to 0 MiB", .{idle_s});
-                    self.unloadModelLockedLifecycle(null, false) catch |err| {
+                    self.unloadModelLockedLifecycle(null, false, null) catch |err| {
                         log.debug("idle auto-unload skipped: {t}", .{err});
                     };
                 }
@@ -1317,53 +1325,153 @@ pub const ModelManagerBackend = struct {
     }
 };
 
-/// Hints Linux to immediately drop clean page-cache pages for `path` (`POSIX_FADV_DONTNEED`).
-pub fn adviseFileDontNeed(io: std.Io, path: []const u8) void {
-    if (comptime builtin.os.tag != .linux) return;
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
-    defer file.close(io);
-    const fd: usize = @bitCast(@as(isize, file.handle));
-    const posix_fadv_dontneed: usize = 4;
-    _ = std.os.linux.syscall4(.fadvise64, fd, 0, 0, posix_fadv_dontneed);
+fn adviseGgufOrShardsDontNeed(path: []const u8) void {
+    weights.mmap.adviseFileDontNeed(path);
+    const split = common.parseSplitSuffix(path) orelse return;
+    var buf: [4096]u8 = undefined;
+    var shard_idx: u32 = 1;
+    while (shard_idx <= split.total) : (shard_idx += 1) {
+        if (shard_idx == split.index) continue;
+        const cand = std.mem.print(&buf, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{
+            split.prefix,
+            shard_idx,
+            split.total,
+        }) catch continue;
+        weights.mmap.adviseFileDontNeed(cand);
+    }
 }
 
-/// Drops Linux page-cache pages for all weight files belonging to `preset` after unload.
-pub fn adviseDontNeedPreset(gpa: Allocator, io: std.Io, preset: *const daemon_config.ModelPreset) void {
+fn adviseDirSuffixDontNeed(gpa: Allocator, io: std.Io, dir_path: []const u8, suffix: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (ent.kind != .file and ent.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, ent.name, suffix)) continue;
+        const full = std.Io.Dir.path.join(gpa, &.{ dir_path, ent.name }) catch continue;
+        defer gpa.free(full);
+        weights.mmap.adviseFileDontNeed(full);
+    }
+}
+
+fn incomingPinnedMib(preset: ?*const daemon_config.ModelPreset) u64 {
+    const p = preset orelse return 0;
+    return switch (p.arch) {
+        .qwen4 => 16_640,
+        .nemochonk => 6_144,
+        .glimmer => 1_024,
+    };
+}
+
+/// Decides whether NemoChonk `*.g8i8.bin` page cache must be dropped on unload or swap (`#205`).
+pub fn shouldDropG8i8PageCache(
+    mem: weights.mmap.MemInfo,
+    incoming_pinned_mib: u64,
+    ram_min_free_mib: u64,
+    is_swap: bool,
+) bool {
+    const total_mib = mem.totalMib();
+    if (total_mib == 0) return true;
+    const avail_mib = mem.availableMib();
+    if (!is_swap) return avail_mib < ram_min_free_mib;
+    const non_cache_mib = total_mib -| avail_mib;
+    return non_cache_mib +| incoming_pinned_mib +| 22_970 +| 2_048 > total_mib;
+}
+
+/// RAM-aware Linux page-cache reclamation for weight files belonging to `preset` after unload (`#205`).
+pub fn adviseDontNeedPreset(
+    gpa: Allocator,
+    io: std.Io,
+    preset: *const daemon_config.ModelPreset,
+    incoming_preset: ?*const daemon_config.ModelPreset,
+    ram_min_free_mib: u64,
+) void {
     if (comptime builtin.os.tag != .linux) return;
+    const mem = weights.mmap.readProcMeminfo(io);
+    const total_mib = mem.totalMib();
+    const avail_mib = mem.availableMib();
+    const non_cache_mib = total_mib -| avail_mib;
+    const incoming_mib = incomingPinnedMib(incoming_preset);
     switch (preset.arch) {
         .nemochonk => |nc| {
-            var dir = std.Io.Dir.cwd().openDir(io, nc.dir, .{ .iterate = true }) catch return;
-            defer dir.close(io);
-            var it = dir.iterate();
-            while (it.next(io) catch null) |ent| {
-                if (ent.kind != .file and ent.kind != .sym_link) continue;
-                if (!std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
-                const full = std.Io.Dir.path.join(gpa, &.{ nc.dir, ent.name }) catch continue;
-                defer gpa.free(full);
-                adviseFileDontNeed(io, full);
-            }
             if (nc.g8i8_dir) |gd| {
-                var gdir = std.Io.Dir.cwd().openDir(io, gd, .{ .iterate = true }) catch return;
-                defer gdir.close(io);
-                var git = gdir.iterate();
-                while (git.next(io) catch null) |ent| {
-                    if (ent.kind != .file and ent.kind != .sym_link) continue;
-                    if (!std.mem.endsWith(u8, ent.name, ".g8i8.bin")) continue;
-                    const full = std.Io.Dir.path.join(gpa, &.{ gd, ent.name }) catch continue;
-                    defer gpa.free(full);
-                    adviseFileDontNeed(io, full);
+                const is_swap = incoming_preset != null;
+                const drop_g8i8 = shouldDropG8i8PageCache(mem, incoming_mib, ram_min_free_mib, is_swap);
+                if (!is_swap) {
+                    if (!drop_g8i8) {
+                        log.info("keeping NemoChonk g8i8 + tok_embeddings page cache warm on unload (avail={d} MiB >= min_free={d} MiB)", .{
+                            avail_mib,
+                            ram_min_free_mib,
+                        });
+                        return;
+                    }
+                    log.info("dropping NemoChonk g8i8 + safetensors page cache on unload (avail={d} MiB < min_free={d} MiB)", .{
+                        avail_mib,
+                        ram_min_free_mib,
+                    });
+                    adviseDirSuffixDontNeed(gpa, io, nc.dir, ".safetensors");
+                    adviseDirSuffixDontNeed(gpa, io, gd, ".g8i8.bin");
+                    return;
                 }
+                // Swap: always drop dense safetensors shards (7.8-9.3 GiB), keep g8i8 unless RAM is tight.
+                adviseDirSuffixDontNeed(gpa, io, nc.dir, ".safetensors");
+                if (drop_g8i8) {
+                    log.info("dropping NemoChonk g8i8 page cache on swap to '{s}' (non_cache={d} + incoming={d} + 25018 > total={d} MiB)", .{
+                        incoming_preset.?.id,
+                        non_cache_mib,
+                        incoming_mib,
+                        total_mib,
+                    });
+                    adviseDirSuffixDontNeed(gpa, io, gd, ".g8i8.bin");
+                } else {
+                    log.info("keeping NemoChonk g8i8 page cache warm across swap to '{s}' (non_cache={d} + incoming={d} + 27596 <= total={d} MiB)", .{
+                        incoming_preset.?.id,
+                        non_cache_mib,
+                        incoming_mib,
+                        total_mib,
+                    });
+                }
+            } else {
+                adviseDirSuffixDontNeed(gpa, io, nc.dir, ".safetensors");
             }
         },
         .qwen4 => |q4| {
-            adviseFileDontNeed(io, q4.model);
-            if (q4.ple_path) |pp| adviseFileDontNeed(io, pp);
-            if (q4.mmproj) |mp| adviseFileDontNeed(io, mp);
+            adviseGgufOrShardsDontNeed(q4.model);
+            if (q4.ple_path) |pp| weights.mmap.adviseFileDontNeed(pp);
+            if (q4.mmproj) |mp| weights.mmap.adviseFileDontNeed(mp);
         },
         .glimmer => |gl| {
-            adviseFileDontNeed(io, gl.model);
-            if (gl.dflash_path) |dp| adviseFileDontNeed(io, dp);
-            if (gl.mmproj) |mp| adviseFileDontNeed(io, mp);
+            adviseGgufOrShardsDontNeed(gl.model);
+            if (gl.dflash_path) |dp| weights.mmap.adviseFileDontNeed(dp);
+            if (gl.mmproj) |mp| weights.mmap.adviseFileDontNeed(mp);
         },
     }
+}
+
+test "shouldDropG8i8PageCache keeps g8i8 warm on plentiful RAM and drops under pressure (#205)" {
+    const plenty: weights.mmap.MemInfo = .{
+        .total_kib = 64_000 << 10,
+        .available_kib = 50_000 << 10,
+        .free_kib = 10_000 << 10,
+        .cached_kib = 38_000 << 10,
+    };
+    try std.testing.expect(!shouldDropG8i8PageCache(plenty, 0, 12_288, false));
+    try std.testing.expect(!shouldDropG8i8PageCache(plenty, 16_640, 12_288, true));
+
+    const tight_swap: weights.mmap.MemInfo = .{
+        .total_kib = 64_000 << 10,
+        .available_kib = 39_000 << 10,
+        .free_kib = 4_000 << 10,
+        .cached_kib = 33_000 << 10,
+    };
+    // non_cache=25000 + qwen4(16640) + 25018 = 66658 > 64000 -> drop on Qwen4 swap, keep on Glimmer swap!
+    try std.testing.expect(shouldDropG8i8PageCache(tight_swap, 16_640, 12_288, true));
+    try std.testing.expect(!shouldDropG8i8PageCache(tight_swap, 1_024, 12_288, true));
+
+    const low_avail: weights.mmap.MemInfo = .{
+        .total_kib = 64_000 << 10,
+        .available_kib = 8_000 << 10,
+    };
+    try std.testing.expect(shouldDropG8i8PageCache(low_avail, 0, 12_288, false));
+    try std.testing.expect(shouldDropG8i8PageCache(.{}, 0, 12_288, false));
 }

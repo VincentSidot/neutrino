@@ -711,6 +711,10 @@ pub const NemoChonkEngine = struct {
             .host_xfer = host_xfer,
         };
         try eng.resetState();
+        if (ckpt.is_g8i8 and eng.num_slabs > 0) {
+            @import("g8i8_prewarm.zig").prefillHotSlabsG8i8(&eng.ckpt, &eng.cache);
+            eng.syncSlabTelemetry();
+        }
 
         const final_mem = try cuda.memInfo();
         const final_used_mib = (final_mem.total - final_mem.free) / (1024 * 1024);

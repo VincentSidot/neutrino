@@ -112,11 +112,12 @@ pub fn unmapReadOnly(mapping: []align(std.heap.page_size_min) const u8, dontneed
     std.posix.munmap(mapping);
 }
 
-/// Parsed Linux `/proc/meminfo` snapshot in KiB (`#166`).
+/// Parsed Linux `/proc/meminfo` snapshot in KiB (`#166`, `#205`).
 pub const MemInfo = struct {
     total_kib: ?u64 = null,
     available_kib: ?u64 = null,
     free_kib: ?u64 = null,
+    cached_kib: u64 = 0,
 
     /// Total system RAM in MiB (`0` when unavailable).
     pub fn totalMib(self: MemInfo) u64 {
@@ -134,11 +135,17 @@ pub const MemInfo = struct {
     pub fn availableMib(self: MemInfo) u64 {
         return (self.available_kib orelse self.free_kib orelse 0) >> 10;
     }
+
+    /// Linux page-cache size in MiB (`Cached:` field from `/proc/meminfo`).
+    pub fn cachedMib(self: MemInfo) u64 {
+        return self.cached_kib >> 10;
+    }
 };
 
-/// Parses `MemTotal`, `MemAvailable`, and `MemFree` (in KiB) from `/proc/meminfo` bytes.
+/// Parses `MemTotal`, `MemAvailable`, `MemFree`, and `Cached` (in KiB) from `/proc/meminfo` bytes.
 pub fn parseProcMeminfo(raw: []const u8) MemInfo {
     var out: MemInfo = .{};
+    var found_cached = false;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "MemTotal:")) {
@@ -147,8 +154,13 @@ pub fn parseProcMeminfo(raw: []const u8) MemInfo {
             out.available_kib = parseKibValue(line["MemAvailable:".len..]);
         } else if (std.mem.startsWith(u8, line, "MemFree:")) {
             out.free_kib = parseKibValue(line["MemFree:".len..]);
+        } else if (std.mem.startsWith(u8, line, "Cached:")) {
+            if (parseKibValue(line["Cached:".len..])) |v| {
+                out.cached_kib = v;
+                found_cached = true;
+            }
         }
-        if (out.total_kib != null and out.available_kib != null and out.free_kib != null) break;
+        if (out.total_kib != null and out.available_kib != null and out.free_kib != null and found_cached) break;
     }
     return out;
 }
@@ -192,18 +204,40 @@ pub fn readProcMeminfoDirect() MemInfo {
     return parseProcMeminfo(buf[0..@intCast(n_signed)]);
 }
 
-test "parseProcMeminfo extracts total, available, and used MiB accurately (#166)" {
+/// Hints Linux to immediately drop clean page-cache pages for `path` (`POSIX_FADV_DONTNEED`, `#205`).
+pub fn adviseFileDontNeed(path: []const u8) void {
+    if (comptime builtin.os.tag != .linux) return;
+    if (path.len == 0 or path.len >= std.os.linux.PATH_MAX) return;
+    if (std.mem.findScalar(u8, path, 0) != null) return;
+    var path_buf: [std.os.linux.PATH_MAX]u8 = undefined;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const path_z: [:0]const u8 = path_buf[0..path.len :0];
+    const fd_raw = std.os.linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd_signed: isize = @bitCast(fd_raw);
+    if (fd_signed < 0) return;
+    const fd: std.os.linux.fd_t = @intCast(fd_signed);
+    defer _ = std.os.linux.close(fd);
+    const posix_fadv_dontneed: usize = 4;
+    _ = std.os.linux.syscall4(.fadvise64, @intCast(fd_signed), 0, 0, posix_fadv_dontneed);
+}
+
+test "parseProcMeminfo extracts total, available, cached, and used MiB accurately (#166, #205)" {
     const sample =
         \\MemTotal:       65536000 kB
         \\MemFree:        10240000 kB
         \\MemAvailable:   40960000 kB
         \\Buffers:          512000 kB
+        \\Cached:         24576000 kB
+        \\SwapCached:       128000 kB
         \\
     ;
     const info = parseProcMeminfo(sample);
     try std.testing.expectEqual(@as(?u64, 65_536_000), info.total_kib);
     try std.testing.expectEqual(@as(?u64, 40_960_000), info.available_kib);
+    try std.testing.expectEqual(@as(u64, 24_576_000), info.cached_kib);
     try std.testing.expectEqual(@as(u64, 64_000), info.totalMib());
     try std.testing.expectEqual(@as(u64, 40_000), info.availableMib());
     try std.testing.expectEqual(@as(u64, 24_000), info.usedMib());
+    try std.testing.expectEqual(@as(u64, 24_000), info.cachedMib());
 }

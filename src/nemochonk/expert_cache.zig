@@ -149,15 +149,16 @@ pub fn streamPackExpertHtoD(
 }
 
 fn repackG8i8MatrixToSoa(dst_codes: []u8, dst_scales: []u8, src: [*]const u8, n_rows: usize, n_blks: usize) void {
+    const Vec32 = @Vector(32, u8);
     const row_in_bytes = n_blks * 66;
     const row_code_bytes = n_blks * 64;
     const row_scale_bytes = n_blks * 2;
     const scales_bytes = n_rows * row_scale_bytes;
     std.debug.assert(scales_bytes <= 24_576 and dst_scales.len == scales_bytes);
-    // Stage 2-byte scales in L1d stack RAM while streaming 64-byte code blocks
+    // Stage 2-byte scales in L1d stack RAM while streaming 2x32B SIMD code stores
     // sequentially to write-combined pinned memory (`dst_codes`), avoiding WC stream
-    // flushes 786 KiB apart, then flush `sc_tmp` sequentially once into `dst_scales`.
-    var sc_tmp: [24_576]u8 = undefined;
+    // flushes 786 KiB apart, then flush `sc_tmp` sequentially in 32B SIMD chunks (`#198`, `#205`).
+    var sc_tmp: [24_576]u8 align(32) = undefined;
     for (0..n_rows) |r| {
         const s_row = src + r * row_in_bytes;
         const dc_row = dst_codes[r * row_code_bytes ..][0..row_code_bytes];
@@ -166,10 +167,21 @@ fn repackG8i8MatrixToSoa(dst_codes: []u8, dst_scales: []u8, src: [*]const u8, n_
             const sb = s_row + b * 66;
             ds_row[b * 2] = sb[0];
             ds_row[b * 2 + 1] = sb[1];
-            @memcpy(dc_row[b * 64 ..][0..64], sb[2..66]);
+            const v0: Vec32 = sb[2..][0..32].*;
+            const v1: Vec32 = sb[34..][0..32].*;
+            const dst_b = dc_row.ptr + b * 64;
+            @as(*align(1) Vec32, @ptrCast(dst_b)).* = v0;
+            @as(*align(1) Vec32, @ptrCast(dst_b + 32)).* = v1;
         }
     }
-    @memcpy(dst_scales, sc_tmp[0..scales_bytes]);
+    var sc_off: usize = 0;
+    while (sc_off + 32 <= scales_bytes) : (sc_off += 32) {
+        const v: Vec32 = sc_tmp[sc_off..][0..32].*;
+        @as(*align(1) Vec32, @ptrCast(dst_scales.ptr + sc_off)).* = v;
+    }
+    if (sc_off < scales_bytes) {
+        @memcpy(dst_scales[sc_off..], sc_tmp[sc_off..scales_bytes]);
+    }
 }
 
 /// Repacks one `g8i8` expert from disk AoS `[scale(2B), codes(64B)]` into contiguous
@@ -1093,6 +1105,34 @@ test "memcpyNonTemporal matches @memcpy exactly" {
     for (&src, 0..) |*b, i| b.* = @truncate(i * 37 + 13);
     memcpyNonTemporal(&dst, &src);
     try std.testing.expectEqualSlices(u8, &src, &dst);
+}
+
+test "repackG8i8MatrixToSoa SIMD repack is bit-exact for w1 and w2 shapes (#205)" {
+    const gpa = std.testing.allocator;
+    const Case = struct { rows: usize, blks: usize };
+    for ([_]Case{ .{ .rows = 19, .blks = 3 }, .{ .rows = 7, .blks = 16 } }) |tc| {
+        const src = try gpa.alloc(u8, tc.rows * tc.blks * 66);
+        defer gpa.free(src);
+        for (src, 0..) |*b, i| b.* = @truncate(i *% 131 +% 17);
+
+        const codes = try gpa.alloc(u8, tc.rows * tc.blks * 64 + 1);
+        defer gpa.free(codes);
+        const scales = try gpa.alloc(u8, tc.rows * tc.blks * 2 + 1);
+        defer gpa.free(scales);
+        // Deliberately test unaligned +1 slice offset to verify alignment safety.
+        repackG8i8MatrixToSoa(codes[1..], scales[1..], src.ptr, tc.rows, tc.blks);
+
+        for (0..tc.rows) |r| {
+            for (0..tc.blks) |b| {
+                const s_off = (r * tc.blks + b) * 66;
+                const sc_off = 1 + (r * tc.blks + b) * 2;
+                const c_off = 1 + (r * tc.blks + b) * 64;
+                try std.testing.expectEqual(src[s_off], scales[sc_off]);
+                try std.testing.expectEqual(src[s_off + 1], scales[sc_off + 1]);
+                try std.testing.expectEqualSlices(u8, src[s_off + 2 ..][0..64], codes[c_off..][0..64]);
+            }
+        }
+    }
 }
 
 test "Two-stage disjoint-set top-2 argmax margin matches exact scalar reference" {

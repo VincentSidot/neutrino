@@ -306,28 +306,32 @@ pub const QwenImage21Config = struct {
     guidance_limits: ?schedule_mod.GuidanceLimits = null,
     vram_ceiling_bytes: u64 = dit_mod.default_vram_ceiling_bytes,
     vram_hooks: ?VramHooks = null,
+    /// Optional pre-loaded shared `KernelFns` borrowed from caller to avoid duplicate `cuModule` loads (`#190`).
+    shared_fns: ?root.KernelFns = null,
 };
 
 const SharedHostResources = struct {
     fns: root.KernelFns,
+    owns_fns: bool,
     tok: tokenizer.Tokenizer,
     te: te_mod.Qwen3VlEncoder,
     cuda_ctx: ?cuda.Context,
     fn open(gpa: Allocator, io: std.Io, kernel_image: [:0]const u8, cfg: QwenImage21Config) Error!SharedHostResources {
         const cuda_ctx = cuda.Context.current() catch null;
-        var fns = try root.KernelFns.load(kernel_image);
-        errdefer fns.unload();
+        const owns_fns = cfg.shared_fns == null;
+        var fns = cfg.shared_fns orelse try root.KernelFns.load(kernel_image);
+        errdefer if (owns_fns) fns.unload();
         var tok = try tokenizer.Tokenizer.fromHfDir(gpa, io, cfg.tokenizer_dir);
         errdefer tok.deinit();
         var te = try te_mod.Qwen3VlEncoder.open(gpa, io, cfg.te_path);
         errdefer te.deinit(gpa);
         te.vram_ceiling_bytes = cfg.vram_ceiling_bytes;
-        return .{ .fns = fns, .tok = tok, .te = te, .cuda_ctx = cuda_ctx };
+        return .{ .fns = fns, .owns_fns = owns_fns, .tok = tok, .te = te, .cuda_ctx = cuda_ctx };
     }
     fn deinit(self: *SharedHostResources, gpa: Allocator) void {
         self.te.deinit(gpa);
         self.tok.deinit();
-        self.fns.unload();
+        if (self.owns_fns) self.fns.unload();
     }
 };
 
@@ -380,6 +384,7 @@ fn releaseVramHook(vram_hooks: ?VramHooks) void {
 /// Ephemeral `Qwen-Image-2.1` T2I + multi-ref Edit pipeline (`0 MiB` VRAM at rest).
 pub const QwenImage21Pipeline = struct {
     fns: root.KernelFns,
+    owns_fns: bool = true,
     tok: tokenizer.Tokenizer,
     te: te_mod.Qwen3VlEncoder,
     dit: dit_mod.QwenImage21Dit,
@@ -413,6 +418,7 @@ pub const QwenImage21Pipeline = struct {
 
         return .{
             .fns = shared.fns,
+            .owns_fns = shared.owns_fns,
             .tok = shared.tok,
             .te = shared.te,
             .dit = dit,
@@ -433,7 +439,7 @@ pub const QwenImage21Pipeline = struct {
         self.dit.deinit(gpa);
         self.te.deinit(gpa);
         self.tok.deinit();
-        self.fns.unload();
+        if (self.owns_fns) self.fns.unload();
         self.* = undefined;
     }
 
@@ -958,6 +964,7 @@ pub const QwenImage21Pipeline = struct {
 /// Ephemeral `Ideogram 4.6` + `Flux.2 VAE` T2I + multi-ref Edit pipeline (`0 MiB` VRAM at rest).
 pub const Ideogram46Pipeline = struct {
     fns: root.KernelFns,
+    owns_fns: bool = true,
     tok: tokenizer.Tokenizer,
     te: te_mod.Qwen3VlEncoder,
     dit: ideogram_mod.Ideogram46Dit,
@@ -986,6 +993,7 @@ pub const Ideogram46Pipeline = struct {
 
         return .{
             .fns = shared.fns,
+            .owns_fns = shared.owns_fns,
             .tok = shared.tok,
             .te = shared.te,
             .dit = dit,
@@ -1006,7 +1014,7 @@ pub const Ideogram46Pipeline = struct {
         self.dit.deinit(gpa);
         self.te.deinit(gpa);
         self.tok.deinit();
-        self.fns.unload();
+        if (self.owns_fns) self.fns.unload();
         self.* = undefined;
     }
 
